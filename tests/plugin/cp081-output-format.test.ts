@@ -4,6 +4,7 @@
  * Author: Assistant-Sonnet (ses_ed0ce571effekaCt7I8H6rUfpH) 2026-10-13T04:24-05:00 — coauthored for Partner-GPT
  * (ses_ed1ff25e2ffegFPSB7Vpu38kI3), who directs the implementation for Principal-Opus (ses_ed2300fb8ffemtPE4o05VTgpCs).
  * Independent audit of these tests belongs to Principal.
+ * Edited by: Partner-GPT 2026-10-14T01:12-05:00 — CP-stm-083 fix A extends native file-search layout coverage; MCP/error content remains unchanged.
  *
  * What is under test. `formatSearchOutputText` (src/plugin/search-output.ts) renders a search result object as the
  * same JSON that `JSON.stringify` would, laid out so that OpenCode's head truncation keeps what matters: the counts
@@ -22,7 +23,7 @@
  *   3. The real surfaces: the native `sams_search.execute` for a local query, a cross-project query, a
  *      metadata-only call, positive ID lookups (an active and an invalidated entry with its C5 fields), an empty
  *      result and a degraded-semantic call, each parsed and deep-equal to what the same search returned as an
- *      object; every other tool and the error text unchanged; and the MCP definition scaffold, whose handler
+ *      object; the error text and unrelated tools unchanged; and the MCP definition scaffold, whose handler
  *      still returns the object (SAMS implements no MCP transport) and whose object the same formatter renders.
  *
  * "Today's output" is the object `hybridSearch` returns for the same call on the same database: the direct call
@@ -42,6 +43,7 @@ import { join } from 'node:path';
 import { applySchema } from '../../src/core/schema.js';
 import { openFederation, registerProject } from '../../src/core/federation.js';
 import { hybridSearch } from '../../src/read/search.js';
+import { executeFileSearchAsync } from '../../src/files/search.js';
 import { createOpenCodeTools } from '../../src/plugin/tools.js';
 import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { SessionManager } from '../../src/plugin/session.js';
@@ -50,7 +52,7 @@ import { formatSearchOutputText } from '../../src/plugin/search-output.js';
 import { resetEmbeddingHealthForTests } from '../../src/core/embedding-health.js';
 import { LocalUnavailableEmbeddingProvider } from '../../src/write/embedding.js';
 import { supersedeEntry, writeEntry } from '../../src/write/tools.js';
-import type { EmbeddingProvider, SearchInput, SessionContext, SupersedeInput, WriteInput } from '../../src/types.js';
+import type { EmbeddingProvider, FileSearchParams, SearchInput, SessionContext, SupersedeInput, WriteInput } from '../../src/types.js';
 import { createTestDb } from '../fixtures/test-helpers.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
@@ -603,7 +605,7 @@ describe('CP081 D — the native sams_search tool returns the new text for every
     expect((JSON.parse(text) as { results: unknown[] }).results.length).toBeGreaterThan(0);
   });
 
-  test('an error and the other tools keep today\'s single-line JSON', async () => {
+  test('errors and unrelated tools keep single-line JSON; file_search now has the shared layout', async () => {
     const tools = toolsFor(w);
     const ctx = toolCtx(w, 'msg_other');
     const error = await tools.sams_search.execute({ since: 'last week' } as never, ctx as never);
@@ -617,8 +619,8 @@ describe('CP081 D — the native sams_search tool returns the new text for every
     expect(got).toBe(JSON.stringify(JSON.parse(got)));
 
     const files = await tools.file_search.execute({ query: 'anything' } as never, ctx as never);
-    expect(files.includes('\n')).toBe(false);
-    expect(files).toBe(JSON.stringify(JSON.parse(files)));
+    expect(layoutProblems(files)).toEqual([]); // CP-stm-083 fix A explicitly adopts the shared layout.
+    expect(JSON.parse(files)).toEqual({ results: [], total_matches: 0, truncated: false });
   });
 });
 
@@ -642,5 +644,111 @@ describe('CP081 D — the MCP definition scaffold: the handler still returns the
     const text = formatSearchOutputText(result as object);
     expect(layoutProblems(text)).toEqual([]);
     expect(JSON.parse(text)).toEqual(today(result));
+  });
+});
+
+// CP-stm-083 fix A changes whitespace/layout only, on the native file-search boundary.
+function seedFile(db: Database, path: string, content: string): void {
+  const manifest = db.query<{ id: number }, [string]>(`INSERT INTO project_file_manifest
+    (file_path,file_hash,file_mtime,file_size,parser_type,file_category,write_authority,index_status)
+    VALUES (?,'fixture',0,0,'markdown','project_file','project','indexed') RETURNING id`).get(path)!;
+  db.query(`INSERT INTO project_files
+    (file_id,section_key,section_hash,chunk_index,chunk_content,section_heading,line_start,line_end,embedding_status)
+    VALUES (?,?,'fixture',0,?,'File heading',1,2,'complete')`).run(manifest.id, path, content);
+}
+
+async function fileObjectFor(w: World, args: FileSearchParams, provider: EmbeddingProvider | null = null) {
+  return executeFileSearchAsync(w.localDb, args, provider,
+    { project_id: LOCAL_ID, project_uuid: LOCAL_UUID, root: w.localDir }, w.fedDb, CONFIG_DEFAULTS);
+}
+
+describe('CP083 fix A — native file_search: counts/sources first, one row per line, unchanged parsed JSON', () => {
+  let w: World;
+  beforeEach(async () => {
+    resetEmbeddingHealthForTests(); w = await buildWorld();
+    seedFile(w.localDb, 'docs/local-1.md', `${TERM} first local file\nquoted "text" and unicode 漢字`);
+    seedFile(w.localDb, 'docs/local-2.md', `${TERM} second local file`);
+    seedFile(w.remoteDb, 'docs/remote-1.md', `${TERM} first remote file`);
+    seedFile(w.remoteDb, 'docs/remote-2.md', `${TERM} second remote file`);
+  });
+  afterEach(() => { disposeWorld(w); resetEmbeddingHealthForTests(); });
+
+  async function expectFileText(args: FileSearchParams, provider: EmbeddingProvider | null = null) {
+    const value = await fileObjectFor(w, args, provider);
+    const text = await toolsFor(w, provider).file_search.execute(args as never, toolCtx(w, 'file-layout') as never);
+    const parsed = JSON.parse(text);
+    expect(layoutProblems(text)).toEqual([]);
+    const lines = text.split('\n');
+    expect(lines).toHaveLength(parsed.results.length + 4);
+    expect(JSON.parse(lines[0].replace(/,$/, '') + '}')).toEqual(
+      Object.fromEntries(Object.entries(parsed).filter(([key]) => key !== 'results')));
+    expect(lines.slice(2, -2)).toEqual(parsed.results.map((row: unknown, i: number) =>
+      JSON.stringify(row) + (i < parsed.results.length - 1 ? ',' : '')));
+    // The former one-line serialization is valid/equal JSON but fails this same layout oracle.
+    expect(layoutProblems(JSON.stringify(parsed)).length).toBeGreaterThan(0);
+    return { value, text, parsed };
+  }
+
+  test('local file rows parse exactly like the former JSON.stringify; counts/truncated are on the first line', async () => {
+    const { value, text, parsed } = await expectFileText({ query: TERM, max_results: 1 });
+    expect(parsed).toEqual(today(value));
+    expect(parsed.results).toHaveLength(1);
+    expect(parsed.total_matches).toBe(2); expect(parsed.truncated).toBe(true);
+    expect(text.split('\n')[0]).toBe('{"total_matches":2,"truncated":true,');
+    expect(parsed).not.toHaveProperty('sources');
+  });
+
+  test('cross-project file JSON content is unchanged and the first line carries counts/truncated/sources', async () => {
+    const { value, text, parsed } = await expectFileText({ query: TERM, cross_project: true, max_results: 3 });
+    expect(parsed).toEqual(today(value)); expect(parsed.results).toHaveLength(3);
+    expect(parsed.total_matches).toBe(4); expect(parsed.truncated).toBe(true);
+    expect(new Set(parsed.results.map((row: { project_id: string }) => row.project_id))).toEqual(new Set([LOCAL_ID, REMOTE_UUID]));
+    const head = JSON.parse(text.split('\n')[0].replace(/,$/, '') + '}');
+    expect(head).toEqual({ total_matches: 4, truncated: true, sources: value.sources });
+  });
+
+  test('semantic_unavailable joins sources/counts in the header without rewriting any file row', async () => {
+    const provider = new LocalUnavailableEmbeddingProvider();
+    const { value, text, parsed } = await expectFileText({ query: TERM, cross_project: true }, provider);
+    const annotation = { reason: 'broker_composition_refused', scope: 'local_project' };
+    expect(parsed).toEqual(today({ ...value, semantic_unavailable: annotation }));
+    expect(text.split('\n')[0]).toContain(`"semantic_unavailable":${JSON.stringify(annotation)}`);
+    expect(text.split('\n')[0]).toContain('"sources"');
+  });
+
+  test('native file error JSON remains the exact one-line error object', async () => {
+    const provider: EmbeddingProvider = { dimensions: 768, modelId: 'file-format-fault',
+      embedQuery: async () => { throw new Error('file-format-query-inference-fault'); },
+      embedDocument: async () => null };
+    await expect(fileObjectFor(w, { query: TERM }, provider)).rejects.toThrow('file-format-query-inference-fault');
+    const text = await toolsFor(w, provider).file_search.execute({ query: TERM } as never, toolCtx(w, 'file-error') as never);
+    expect(text).toBe(JSON.stringify({ error: 'file-format-query-inference-fault' }));
+    expect(text.split('\n')).toHaveLength(1);
+  });
+
+  test('the MCP file scaffold still returns the identical object, not formatted native text', async () => {
+    const args = { query: TERM, cross_project: true, max_results: 3 };
+    const expected = await fileObjectFor(w, args);
+    const bridge = createMCPTools({ db: w.localDb, readDb: w.localDb, embeddingProvider: null,
+      federationDb: w.fedDb, projectId: LOCAL_ID, projectPath: w.localDir, resolvedConfig: CONFIG_DEFAULTS })
+      .find(tool => tool.name === 'file_search')!;
+    const got = await bridge.handler(args);
+    expect(typeof got).toBe('object'); expect(got).toEqual(expected);
+    const text = await toolsFor(w).file_search.execute(args as never, toolCtx(w, 'file-object') as never);
+    expect(JSON.parse(text)).toEqual(today(got));
+  });
+
+  test('an actual over-limit native file page keeps its sources/counts and fitting rows under the existing head oracle', async () => {
+    w.localDb.exec('DELETE FROM project_files'); w.remoteDb.exec('DELETE FROM project_files');
+    for (const [db, label] of [[w.localDb, 'local'], [w.remoteDb, 'remote']] as const)
+      for (let i = 0; i < 2; i++) seedFile(db, `big/${label}-${i}.md`, `${TERM} ${'x'.repeat(20000)}`);
+    const { value, text, parsed } = await expectFileText({ query: TERM, cross_project: true, max_results: 4 });
+    expect(parsed).toEqual(today(value)); expect(parsed.results).toHaveLength(4);
+    expect(Buffer.byteLength(text, 'utf-8')).toBeGreaterThan(MAX_BYTES);
+    const preview = headPreview(text);
+    expect(preview.truncated).toBe(true); expect(preview.keptLines).toBeGreaterThan(2);
+    expect(preview.text.split('\n')[0]).toBe(text.split('\n')[0]);
+    expect(previewRows(preview)).toEqual(parsed.results.slice(0, preview.keptLines - 2));
+    expect(headPreview(JSON.stringify(parsed)).keptLines).toBe(0);
   });
 });

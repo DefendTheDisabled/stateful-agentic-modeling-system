@@ -18,7 +18,9 @@
  *   2. CP-stm-083 deliberately replaces transitional C4: each project's keyword rank r earns 1/(60+r),
  *      with its own importance and preferences. A wrong-K confusable fails the same credit check.
  *   3. CP-stm-083 through the real wrapper: own-score merging, credit in each final row's database,
- *      and no credit for candidates cut from the final page, including a full home candidate set.
+ *      and no credit for candidates cut from the final page, including a full home candidate set. The remote is searched
+ *      under ITS OWN stored phase and counter, which differ from the caller's; the expected pages are built from the
+ *      remote's stored context, and each is shown to differ from the page a borrowed caller context would give.
  *
  * Fixtures. Every history is produced by `writeEntry` / `supersedeEntry`; no row, lineage or audit record is
  * written by hand. Keyword rank is fixed by construction: documents of EQUAL token length (title, content,
@@ -67,6 +69,14 @@ const CONTEXT = { session_index: 25, current_phase: null, project_id: LOCAL_ID, 
 const NUM_TERM = 'quillon'; //      C4 numeric relation
 const SPLIT_TERM = 'marlinspike'; // wrapper fixture: remote rows are delivered
 const FULL_TERM = 'bulwark'; //      wrapper fixture: a full local page delivers none
+
+/**
+ * Wrapper fixtures run the remote under ITS OWN stored context, which differs from the caller's. The caller's phase (home's
+ * project_meta) tags only the SPLIT series and the remote's stored phase only the FULL series, so each query's remote rows take very
+ * different importance ranks under the two phases: a remote search that borrowed the caller's context could not reproduce the pages.
+ */
+const SPLIT_PHASE = 'phase-split'; // caller (home) current_phase
+const FULL_PHASE = 'phase-full'; //   remote's own stored current_phase
 
 type Row = Record<string, unknown>;
 
@@ -145,13 +155,16 @@ interface Series { ranked: string[]; invalid: string }
 /**
  * Six ACTIVE documents whose keyword rank is 1..6 by construction (term frequency 6..1), written by the
  * ordinary writers, plus a seventh with frequency 7 that would take rank 1 if it were counted: the writer
- * supersedes it with the rank-6 document, so it is invalidated and holds no rank slot.
+ * supersedes it with the rank-6 document, so it is invalidated and holds no rank slot. `tags` adds the same extra tags to every
+ * document of the series (every document keeps one length, so term frequency still alone orders BM25); the supersession successor
+ * inherits them. `confidence` defaults to 0.9.
  */
-async function writeSeries(db: Database, term: string): Promise<Series> {
-  const invalid = await create(db, { title: 'Series zulu', section: 'series', tags: ['series'], confidence: 0.9, content: doc(term, 7) });
+async function writeSeries(db: Database, term: string, options: { tags?: string[]; confidence?: number } = {}): Promise<Series> {
+  const tags = ['series', ...(options.tags ?? [])], confidence = options.confidence ?? 0.9;
+  const invalid = await create(db, { title: 'Series zulu', section: 'series', tags, confidence, content: doc(term, 7) });
   const ranked: string[] = [];
   for (let n = 6; n >= 2; n -= 1) {
-    ranked.push(await create(db, { title: SERIES_TITLES[6 - n], section: 'series', tags: ['series'], confidence: 0.9, content: doc(term, n) }));
+    ranked.push(await create(db, { title: SERIES_TITLES[6 - n], section: 'series', tags, confidence, content: doc(term, n) }));
   }
   ranked.push(await supersede(db, invalid, doc(term, 1), SERIES_TITLES[5]));
   return { ranked, invalid };
@@ -526,8 +539,14 @@ async function buildBundle(): Promise<Bundle> {
   for (let n = 7; n >= 1; n -= 1) {
     strongB.push(await create(w.localDb, { title: `Local bastion ${n}`, section: 'bastion', tags: ['bastion'], confidence: 0.95, epistemic_status: 'verified', content: doc(FULL_TERM, n) }));
   }
-  const remoteA = await writeSeries(w.remoteDb, SPLIT_TERM);
-  const remoteB = await writeSeries(w.remoteDb, FULL_TERM);
+  const remoteA = await writeSeries(w.remoteDb, SPLIT_TERM, { tags: [SPLIT_PHASE] });
+  // The FULL series is the remote's stronger one (0.97 against home's 0.95), so a remote row leads that page under the remote's own context.
+  const remoteB = await writeSeries(w.remoteDb, FULL_TERM, { tags: [FULL_PHASE], confidence: 0.97 });
+  // Distinct stored contexts: home's phase tags only the SPLIT series, the remote's own phase only the FULL series, and its counter differs.
+  const setMeta = (db: Database, key: string, value: string): void => { db.query('INSERT OR REPLACE INTO project_meta (key, value) VALUES (?, ?)').run(key, value); };
+  setMeta(w.localDb, 'current_phase', SPLIT_PHASE);
+  setMeta(w.remoteDb, 'current_phase', FULL_PHASE);
+  setMeta(w.remoteDb, 'session_counter', '50');
   const tools = createOpenCodeTools({
     db: w.localDb, readDb: w.localDb, embeddingProvider: null, sessionManager: new SessionManager(),
     federationDb: w.fedDb, projectPath: w.localDir, sessionDb: null, resolvedConfig: CONFIG_DEFAULTS,
@@ -601,15 +620,31 @@ function expectCredit(db: Database, before: Counters, credited: string[]): void 
 
 const idsOf = (rows: Array<{ entry_id?: unknown }>): string[] => rows.map(r => r.entry_id as string);
 const scoresOf = (rows: Array<{ score?: unknown }>): number[] => rows.map(r => r.score as number);
-async function expectedBundlePage(b: Bundle, query: string, max_results: number) {
-  const local = await hybridSearch(b.w.localDb, { query, max_results }, null, CONTEXT, false);
-  const remote = await hybridSearch(b.w.remoteDb, { query, max_results }, null,
-    { ...CONTEXT, project_id: REMOTE_UUID, project_uuid: REMOTE_UUID }, false);
+/** A project's stored current_phase / session_counter, as its own search reads them. */
+const storedMeta = (db: Database, key: string): string | null =>
+  db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get(key)?.value ?? null;
+/** The caller's context as the native tool builds it: home's stored phase (home keeps its own context, as always). */
+const callerContext = (b: Bundle) => ({ ...CONTEXT, current_phase: storedMeta(b.w.localDb, 'current_phase') });
+/** The remote's OWN context, read from the remote: never the caller's. */
+const remoteOwnContext = (b: Bundle) => ({ session_index: Number(storedMeta(b.w.remoteDb, 'session_counter')),
+  current_phase: storedMeta(b.w.remoteDb, 'current_phase'), project_id: REMOTE_UUID, project_uuid: REMOTE_UUID });
+/** The CP-stm-083 merge of each project's own search: score, then scope position, then the project's own order. */
+async function mergedBundlePage(b: Bundle, query: string, max_results: number, remoteContext: ReturnType<typeof remoteOwnContext>) {
+  const local = await hybridSearch(b.w.localDb, { query, max_results }, null, callerContext(b), false);
+  const remote = await hybridSearch(b.w.remoteDb, { query, max_results }, null, remoteContext, false);
   const rows = [...local.results.map((row, order) => ({ row, position: 0, order })),
     ...remote.results.map((row, order) => ({ row, position: 1, order }))]
-    .sort((a, b) => b.row.score! - a.row.score! || a.position - b.position || a.order - b.order)
+    .sort((x, y) => y.row.score! - x.row.score! || x.position - y.position || x.order - y.order)
     .slice(0, max_results).map(candidate => candidate.row);
   return { rows, total_matches: local.total_matches + remote.total_matches };
+}
+async function expectedBundlePage(b: Bundle, query: string, max_results: number) {
+  const expected = await mergedBundlePage(b, query, max_results, remoteOwnContext(b));
+  // The fixture discriminates: the remote searched under the CALLER's context (a borrowed phase and counter) gives another page, so
+  // a page that equals `expected` could not have been produced from a borrowed context.
+  const borrowed = await mergedBundlePage(b, query, max_results, { ...callerContext(b), project_id: REMOTE_UUID, project_uuid: REMOTE_UUID });
+  expect(scoresOf(borrowed.rows)).not.toEqual(scoresOf(expected.rows));
+  return expected;
 }
 
 describe('CP-stm-083 through the real native wrapper — own-score pages and final-page credit', () => {

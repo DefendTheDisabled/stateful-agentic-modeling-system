@@ -16,6 +16,14 @@ import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 const context = { session_index: 25, current_phase: null, project_id: 'cp082-filters' };
 const ids = (out: SearchOutput) => out.results.map(row => row.entry_id).sort();
 
+/** A target's OWN stored context, read the way the cross-project search reads it: its project_meta session_counter and current_phase. */
+function storedContext(db: Database, projectId: string) {
+  const meta = new Map(db.query<{ key: string; value: string }, []>(
+    "SELECT key, value FROM project_meta WHERE key IN ('session_counter', 'current_phase')",
+  ).all().map(row => [row.key, row.value] as const));
+  return { session_index: Number(meta.get('session_counter')), current_phase: meta.get('current_phase') ?? null, project_id: projectId, project_uuid: projectId };
+}
+
 function unit(cosine: number): Float32Array {
   const vector = new Float32Array(768);
   vector[0] = cosine;
@@ -196,7 +204,16 @@ describe('CP-stm-082 metadata filter contract', () => {
     try {
       applySchema(remote);
       seedProjectMeta(db);
+      // The remote's OWN stored context differs from the caller's: counter 40 against 25, phase 'stored-phase' against 'caller-phase'.
+      for (const [key, value] of [['session_counter', '40'], ['current_phase', 'stored-phase']]) {
+        remote.query('INSERT INTO project_meta (key, value) VALUES (?, ?)').run(key, value);
+      }
+      const callerContext = { ...context, current_phase: 'caller-phase' };
       add(remote, 'remote-target', { section: 'Target_%/child', tags: '["alpha","alpha","beta"]' });
+      // Two more rows that pass every filter, each tagged for ONE phase. Their importance order flips with the phase in force, so a
+      // search that borrowed the caller's phase would score this page differently from the remote's own search.
+      add(remote, 'remote-stored-phase', { section: 'Target_%/child', tags: '["alpha","beta","stored-phase"]' });
+      add(remote, 'remote-caller-phase', { section: 'Target_%/child', tags: '["alpha","beta","caller-phase"]' });
       add(remote, 'remote-wrong-actor-type', { actor_type: 'agent' });
       add(remote, 'remote-wrong-actor-id', { actor_id: 'author-B' });
       add(remote, 'remote-wrong-case', { section: 'target_%/child' });
@@ -208,28 +225,34 @@ describe('CP-stm-082 metadata filter contract', () => {
       federation.query('INSERT INTO project_groups(id,name) VALUES (?,?)').run(1, 'filter-group');
       federation.query('INSERT INTO project_group_members(group_id,project_id) VALUES (?,?)').run(1, remoteId);
       const delivery = new Map();
+      const filters: SearchInput = { actor_type: 'user', actor_id: 'author-A', section: 'Target_%', tags: ['alpha', 'beta', 'alpha'], max_results: 10 };
+      const ownContext = storedContext(remote, remoteId); // the oracle's context: read from the remote, never the caller's
       for (const selection of [{ project_ids: ['remote-name'] }, { project_ids: [remoteId] }, { project_group: 'filter-group' }]) {
         for (const query of [undefined, 'quasar']) {
-          const out = await hybridSearch(db, {
-            ...selection, query, actor_type: 'user', actor_id: 'author-A', section: 'Target_%',
-            tags: ['alpha', 'beta', 'alpha'], max_results: 10,
-          }, null, context, false, federation, undefined, delivery);
-          expect(ids(out)).toEqual(['remote-target']);
-          expect(out.total_matches).toBe(1);
-          expect(out.results[0].project_id).toBe(remoteId);
+          const out = await hybridSearch(db, { ...selection, query, ...filters }, null, callerContext, false, federation, undefined, delivery);
+          // Only the three rows that pass every filter; each decoy fails exactly one field.
+          expect(ids(out)).toEqual(['remote-caller-phase', 'remote-stored-phase', 'remote-target']);
+          expect(out.total_matches).toBe(3);
+          expect(out.results.every(row => row.project_id === remoteId)).toBe(true);
+          // The remote's own search under its own stored context: the same page, row for row, scores and order included.
+          const own = await hybridSearch(remote, { query, ...filters }, null, ownContext, false);
+          expect(out.results).toEqual(own.results);
+          expect(out.total_matches).toBe(own.total_matches);
           if (query) {
-            const own = await hybridSearch(remote, { query, actor_type: 'user', actor_id: 'author-A', section: 'Target_%',
-              tags: ['alpha', 'beta', 'alpha'], max_results: 10 }, null, { ...context, project_id: remoteId }, false);
-            expect(out.results[0].score).toBe(own.results[0].score);
-            expect(out.results[0].highlight).toContain('quasar');
-          } else expect(out.results[0]).not.toHaveProperty('highlight');
+            for (const row of out.results) expect(row.highlight).toContain('quasar');
+            // The fixture discriminates: the same filtered search under the CALLER's phase and counter scores this page differently,
+            // so a borrowed context could not have produced the page asserted above.
+            const borrowed = await hybridSearch(remote, { query, ...filters }, null, { ...callerContext, project_id: remoteId }, false);
+            expect(ids(borrowed)).toEqual(ids(out));
+            expect(borrowed.results.map(row => row.score)).not.toEqual(own.results.map(row => row.score));
+          } else for (const row of out.results) expect(row).not.toHaveProperty('highlight');
           expect(delivery.size).toBe(0); // Remote results never earn local delivery credits.
         }
       }
       // A plain request controls the fixture/read-only fan-out; no policy can make this vacuous.
       const plain = await hybridSearch(db, { query: 'quasar', project_ids: [remoteId], max_results: 10 }, null,
         context, false, federation);
-      expect(plain.results).toHaveLength(6);
+      expect(plain.results).toHaveLength(8); // the three passing rows plus the five decoys
       const blocked = await hybridSearch(db, { query: 'quasar', project_ids: [], cross_project: true }, null,
         context, false, federation);
       expect(blocked.results).toEqual([]);

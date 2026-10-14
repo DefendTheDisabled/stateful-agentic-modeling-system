@@ -38,18 +38,22 @@ test('CP-stm-081 static: injection CTE, scoring helpers and shared status multip
     .toBe('8ac35f701a71a563ea26fc8c2a8bea29ed426ab1b9b43f7d2da3dc3aed0036b7');
 });
 
-test('CP-stm-083 static: native/bridge sams_search input surfaces and SearchInput pin the new descriptions without exposing tuning', () => {
+test('CP-stm-083 static: full native/bridge state/file descriptions and input surfaces are pinned without exposing tuning', () => {
   const input = block('types.ts', /export interface SearchInput \{[\s\S]*?\n\}/);
   const native = text('plugin/tools.ts').split('  tools.sams_search = {')[1].split('    execute:')[0];
   const bridge = text('plugin/mcp-bridge.ts').split("      name: 'sams_search',")[1].split('      handler:')[0];
-  // CP-stm-083 C3 changes only scope descriptions and the SearchInput comment; all names/types stay fixed.
-  const withoutDescription = (s: string, indent: string) => s.split('\n').filter(l => !l.startsWith(`${indent}description: '`)).join('\n');
-  expect([hash(input), hash(withoutDescription(native, '    ')), hash(withoutDescription(bridge, '      '))])
+  const nativeFile = text('plugin/tools.ts').split('  tools.file_search = {')[1].split('    execute:')[0];
+  const bridgeFile = text('plugin/mcp-bridge.ts').split("      name: 'file_search',")[1].split('      handler:')[0];
+  // Fix B deliberately replaces the old description-excluding pins with complete descriptor-block pins.
+  // Generated after exact SPEC/source warning parity passed; names/types and CTE/helper pins stay fixed.
+  expect([hash(input), hash(native), hash(bridge), hash(nativeFile), hash(bridgeFile)])
     .toEqual(['06300220a857aa3172cfc1bff7ff042fa9630555d4990f933d5b1b3d4a259549',
-      'f92a9ec15abf01ca4bcbc560d1f6b55986a45dce566d9271af7d60b99f06fe21',
-      '8f804bb50460d4a9e4cab0f7c17360f1f9bfff33359586977817b969be537b78']);
+      '071c77232d2732406a778315a4d4a04e90efbcaafcce6898b9850e57993da46d',
+      '205962988be4e5293e54d1a005f246f2d7746cd222932cd8dea0e56972e1f1b9',
+      '096052cfc70a6ad44622fb98b5390175f6ecd0fe67a43de48650d88e36445f5b',
+      '5377f42aee4c36cdce0a0d1237abd57fbfe1a7c67938a6c304b0d255bb9ada3c']);
   for (const setting of ['idLookup', 'kFts', 'kVector', 'kImportance', 'importanceCredit', 'candidateSource', 'typeBoost', 'minListDepth', 'asOf', 'expectedEntryIds', 'SearchTuning']) {
-    for (const surface of [input, native, bridge, text('plugin/config.ts')]) expect(surface.includes(setting)).toBe(false);
+    for (const surface of [input, native, bridge, nativeFile, bridgeFile, text('plugin/config.ts')]) expect(surface.includes(setting)).toBe(false);
   }
 });
 
