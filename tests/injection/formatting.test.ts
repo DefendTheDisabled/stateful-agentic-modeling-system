@@ -3,7 +3,7 @@
  */
 
 import { describe, test, expect } from 'bun:test';
-import { formatInjection } from '../../src/injection/formatting.js';
+import { formatInjection, formatStateBlock } from '../../src/injection/formatting.js';
 import type { InjectionState, InjectionEntry } from '../../src/types.js';
 
 function makeEntry(overrides: Partial<InjectionEntry>): InjectionEntry {
@@ -29,6 +29,7 @@ function makeState(overrides: Partial<InjectionState> = {}): InjectionState {
     metadata: {
       project_id: 'test-project',
       project_name: 'Test Project',
+      selected_at: '2026-10-14T12:00:00.000Z',
       tokens_used: 1000,
       tokens_remaining: 24000,
       tier_1_entries: 0,
@@ -74,9 +75,9 @@ describe('formatInjection', () => {
     });
 
     const result = formatInjection(state);
-    expect(result).toContain('### Active Constraints');
-    expect(result).toContain('### Recent Observations');
-    expect(result).toContain('### Key Decisions');
+    expect(result).toContain('## Active Constraints');
+    expect(result).toContain('## Recent Observations');
+    expect(result).toContain('## Key Decisions');
   });
 
   test('omits empty sections', () => {
@@ -88,11 +89,11 @@ describe('formatInjection', () => {
     });
 
     const result = formatInjection(state);
-    expect(result).toContain('### Recent Observations');
-    expect(result).not.toContain('### Active Constraints');
-    expect(result).not.toContain('### Key Decisions');
-    expect(result).not.toContain('### Working Model');
-    expect(result).not.toContain('### Agent State');
+    expect(result).toContain('## Recent Observations');
+    expect(result).not.toContain('## Active Constraints');
+    expect(result).not.toContain('## Key Decisions');
+    expect(result).not.toContain('## Working Model');
+    expect(result).not.toContain('## Agent State');
   });
 
   test('shows confidence only when non-default', () => {
@@ -106,9 +107,9 @@ describe('formatInjection', () => {
 
     const result = formatInjection(state);
     // Default confidence (0.8) should not show
-    expect(result).not.toContain('Default conf**: Default conf (confidence: 0.80)');
+    expect(result).not.toContain('· confidence 0.8');
     // Non-default should show
-    expect(result).toContain('confidence: 0.95');
+    expect(result).toContain('· confidence 0.95');
   });
 
   test('includes delta summary when present', () => {
@@ -126,9 +127,10 @@ describe('formatInjection', () => {
     });
 
     const result = formatInjection(state);
-    expect(result).toContain('### Changes Since Last Session');
+    expect(result).toContain('## Changes Since Last Session');
     expect(result).toContain('NEW: new-001 New finding (observation)');
-    expect(result).toContain('UPDATED: upd-001 Updated decision — fields changed: content, tags');
+    expect(result).toContain('UPDATED: upd-001 Updated decision');
+    expect(result).not.toContain('fields changed:');
   });
 
   test('includes available state index', () => {
@@ -149,7 +151,7 @@ describe('formatInjection', () => {
     });
 
     const result = formatInjection(state);
-    expect(result).toContain('### Available State Index');
+    expect(result).toContain('## Available State Index');
     expect(result).toContain('avail-001');
     expect(result).toContain('sams_search');
   });
@@ -167,7 +169,7 @@ describe('formatInjection', () => {
     });
 
     const result = formatInjection(state);
-    expect(result).toContain('### Notifications');
+    expect(result).toContain('## Notifications');
     expect(result).toContain('[context-management]');
     expect(result).toContain('ICM SPEC updated');
   });
@@ -184,7 +186,10 @@ describe('formatInjection', () => {
 
     const result = formatInjection(state);
     expect(result).toContain('SAMS injection complete');
-    expect(result).toContain('5000/25000 tokens');
+    const block = formatStateBlock(state);
+    const measured = Number(/complete\. ([\d.]+) rendered tokens/.exec(result)![1]);
+    expect(measured).toBe(block.length / 4);
+    expect(result).not.toContain('5000/25000 tokens');
     expect(result).toContain('15 additional entries');
   });
 
@@ -203,7 +208,7 @@ describe('formatInjection', () => {
     });
 
     const result = formatInjection(state);
-    expect(result).toContain('### Working Model');
+    expect(result).toContain('## Working Model');
     expect(result).toContain('Case theory');
   });
 
@@ -221,8 +226,8 @@ describe('formatInjection', () => {
     });
 
     const result = formatInjection(state);
-    expect(result).toContain('### Agent State');
-    expect(result).toContain('**Associate-Opus**');
+    expect(result).toContain('## Agent State');
+    expect(result).toContain('### as1 · Associate-Opus · agent_state');
   });
 
   test('handles project_state entries', () => {
@@ -239,7 +244,7 @@ describe('formatInjection', () => {
     });
 
     const result = formatInjection(state);
-    expect(result).toContain('### Project Identity');
+    expect(result).toContain('## Project Identity');
     expect(result).toContain('Discovery phase');
   });
 
@@ -308,9 +313,9 @@ describe('formatInjection', () => {
     expect(result).toContain('SAMS injection complete');
 
     const headings = [
-      '### Project Identity', '### Active Constraints', '### Working Model',
-      '### Key Decisions', '### Recent Observations', '### Agent State',
-      '### Tasks', '### Guides',
+      '## Project Identity', '## Active Constraints', '## Working Model',
+      '## Key Decisions', '## Recent Observations', '## Agent State',
+      '## Tasks', '## Guides',
     ];
     for (let i = 1; i < headings.length; i++) {
       expect(result.indexOf(headings[i - 1])).toBeLessThan(result.indexOf(headings[i]));
@@ -332,7 +337,7 @@ describe('formatInjection', () => {
         }],
       },
     }));
-    expect(result).not.toContain('### Changes Since Last Session');
+    expect(result).not.toContain('## Changes Since Last Session');
     expect(result).not.toContain('RETIRED ONLY DELTA');
   });
 });

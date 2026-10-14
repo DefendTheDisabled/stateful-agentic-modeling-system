@@ -195,15 +195,15 @@ describe('getContext — basic pipeline', () => {
     expect(tier2Ids).not.toContain('test-entry-010');
   });
 
-  test('total tokens within budget', async () => {
+  test('allocation stays bounded while whole rendered tokens are measured independently', async () => {
     const maxTokens = 4000;
     const result = await getContext(db, {
       session_id: 'ses_test',
       max_tokens: maxTokens,
     });
 
-    expect(result.metadata.tokens_used).toBeLessThanOrEqual(maxTokens);
-    expect(result.metadata.tokens_remaining).toBeGreaterThanOrEqual(0);
+    expect(result.metadata.scored_allowance).toBe(Math.max(0, maxTokens -
+      result.metadata.full_pin_estimated_tokens! - result.metadata.listed_pins_tokens!));
     expect(result.metadata.tokens_used + result.metadata.tokens_remaining).toBe(maxTokens);
   });
 
@@ -478,18 +478,9 @@ describe('CP-070 inactive-type quarantine', () => {
 
 // ─── CP-stm-074 C7d / C7g / C8: what Tier-1 budgeting and formatting ACTUALLY do ──────
 //
-// The SPEC described Tier 1 as "compiled into every injection", with a headers-and-counts
-// ultra-compact fallback, and §6.5.1 rule 4 described a second 500-token/500-character
-// truncation at format time. None of that is what the code does. `applyTier1Budget` gives
-// each already-ordered row full content, else a fitting stored `compact_summary`, else
-// nothing; and every formatter calls `truncateContent(entry.content)` with no estimate, so
-// its truncation branch is unreachable.
-//
-// These tests pin that RUNTIME BEHAVIOUR — which is what the corrected SPEC text and the two
-// corrected source comments describe. They do not read the SPEC or those comments, and so
-// cannot detect documentary drift on their own; reverting the prose while leaving behaviour
-// intact would still pass here.
-describe('CP-stm-074: implemented Tier-1 representation, ordering and formatting', () => {
+// CP-stm-085 A3 intentionally replaces CP074's summary-as-held/skip expectations.
+// The no-second-truncation, fitting-later-small and within-population order invariants survive.
+describe('CP-stm-074 preservation / CP-stm-085 full-or-listed representation', () => {
   const TAIL = 'CP074_TAIL_BEYOND_CHAR_500';
   const SUMMARY_MARK = 'CP074_STORED_SUMMARY_MARK';
   const LEGACY_TRUNCATION_MARKER = '... [use sams_get_state for full content]';
@@ -547,7 +538,7 @@ describe('CP-stm-074: implemented Tier-1 representation, ordering and formatting
     { ...CONFIG_DEFAULTS, injection_max_tokens: 25000, tier1_budget_ratio: 1.0, tier1_budget_cap: cap },
   );
 
-  test('one entry yields full content, stored summary, then nothing as the budget shrinks', async () => {
+  test('one entry is full when it fits and always listed, never summary-held or omitted, otherwise', async () => {
     seedTier1([{ id: 'budget-subject' }]);
 
     // 600 ≤ 6000 → full content.
@@ -555,22 +546,20 @@ describe('CP-stm-074: implemented Tier-1 representation, ordering and formatting
     expect(large.tier_1_content.map(e => e.entry_id)).toEqual(['budget-subject']);
     expect(large.tier_1_content[0]!.content).toContain(TAIL);
     expect(large.tier_1_content[0]!.content).not.toContain(SUMMARY_MARK);
-
-    // 600 > 100, but the 11-token stored summary fits → summary, and the body is NOT present.
+    // A3: an overflow summary is navigation, not a held body.
     const intermediate = await contextAtTier1Budget(100);
-    expect(intermediate.tier_1_content.map(e => e.entry_id)).toEqual(['budget-subject']);
-    expect(intermediate.tier_1_content[0]!.content).toContain(SUMMARY_MARK);
-    expect(intermediate.tier_1_content[0]!.content).not.toContain(TAIL);
-
-    // Neither representation fits → the entry is skipped outright. There is no
-    // headers-and-counts substitute, and the available-state index does not rescue it:
-    // that index is built from scored TIER-2 candidates minus selected ids.
+    expect(intermediate.tier_1_content).toEqual([]);
+    expect(intermediate.listed_pins!.map(e => e.entry_id)).toEqual(['budget-subject']);
+    expect(formatInjection(intermediate)).toContain(SUMMARY_MARK);
+    expect(formatInjection(intermediate)).not.toContain(TAIL);
+    // Even below the old summary floor the pin remains listed; no delivery row is created.
     const tiny = await contextAtTier1Budget(5);
     expect(tiny.tier_1_content).toEqual([]);
+    expect(tiny.listed_pins!.map(e => e.entry_id)).toEqual(['budget-subject']);
     expect(tiny.available_state_index.map(e => e.entry_id)).not.toContain('budget-subject');
   });
 
-  test('the confusable control: at the SAME budget, only the summary-bearing twin survives', async () => {
+  test('summary-bearing and missing-summary overflow twins are both listed with truthful, distinct views', async () => {
     // Tested in isolation so neither row can consume budget the other needed. The two runs
     // differ in exactly one field — compact_summary — and must give opposite results. A
     // token-arithmetic assertion alone would not discriminate these.
@@ -580,14 +569,15 @@ describe('CP-stm-074: implemented Tier-1 representation, ordering and formatting
     seedTier1([{ id: 'twin', summary: null }]);
     const withoutSummary = await contextAtTier1Budget(100);
 
-    expect(withSummary.tier_1_content.map(e => e.entry_id)).toEqual(['twin']);
+    expect(withSummary.tier_1_content).toEqual([]);
     expect(withoutSummary.tier_1_content).toEqual([]);
+    expect(withSummary.listed_pins!.map(e => e.entry_id)).toEqual(['twin']);
+    expect(withoutSummary.listed_pins!.map(e => e.entry_id)).toEqual(['twin']);
+    expect(formatInjection(withSummary)).toContain(SUMMARY_MARK);
+    expect(formatInjection(withoutSummary)).toContain('Summary unavailable');
   });
 
-  // `formatInjection` dispatches by entry type to FIVE distinct entry formatters, and the
-  // C8a claim ("the formatter's five entry-formatting functions pass only entry.content")
-  // is about all of them. Exercising one type would leave four call sites free to acquire a
-  // truncating estimate without any test noticing, so each path gets its own case.
+  // The common formatter must preserve full and listed fidelity for every former type path.
   const FORMATTER_PATHS: Array<{ type: string; formatter: string }> = [
     { type: 'project_state', formatter: 'formatProjectStateEntry' },
     { type: 'constraint', formatter: 'formatBulletEntry (shared by constraint/decision/todo/guide)' },
@@ -600,15 +590,12 @@ describe('CP-stm-074: implemented Tier-1 representation, ordering and formatting
     test(`formatInjection applies no second truncation via ${formatter}`, async () => {
       seedTier1([{ id: `format-${type}`, type }]);
 
-      // estimated_tokens is 600 — over the retired rule's 500-token threshold — and the tail
-      // sits past character 900. Both survive, because the formatter never receives an
-      // estimate and its truncation branch is therefore unreachable.
+      // Raw body tail survives full rendering even over the old truncation threshold.
       const full = formatInjection(await contextAtTier1Budget(6000));
       expect(full).toContain(TAIL);
       expect(full).not.toContain(LEGACY_TRUNCATION_MARKER);
 
-      // When the pipeline selected the summary, the formatter renders that and nothing
-      // more; it does not reach back for the body.
+      // A listed pin renders its stored summary, never a partial body or a held summary.
       const summarised = formatInjection(await contextAtTier1Budget(100));
       expect(summarised).toContain(SUMMARY_MARK);
       expect(summarised).not.toContain(TAIL);

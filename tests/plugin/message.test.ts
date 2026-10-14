@@ -1284,16 +1284,15 @@ describe('MessageHandler — CP-051 cold-start sentinel (Change 5 / C5.1)', () =
   });
 
   test("real empty-result first call caches the '' sentinel; turn 2 adds no 'initial' rows (else-branch :391, non-throwing)", async () => {
-    // Non-foundational entries → scored candidates exist (cold_start = false), but a 1-token
-    // budget selects NONE → formatInjectionPayload returns null → handleFirstCall's else-branch
-    // caches '' (the :391 sentinel the manual-state test above bypasses by seeding '' directly).
+    // A3 now preserves index-only output. Disable that index explicitly so this remains
+    // the genuine empty-section sentinel control, rather than discarding valid navigation.
     seedEntries(db, GOLDEN_ENTRIES.filter(e => e.foundational === 0).slice(0, 3));
     const handler = new MessageHandler({
       db,
       embeddingProvider: new MockEmbeddingProvider(),
       sessionManager,
       projectPath: '/test/project',
-      resolvedConfig: { ...CONFIG_DEFAULTS, injection_max_tokens: 1 }, // too small for any entry to fit
+      resolvedConfig: { ...CONFIG_DEFAULTS, injection_max_tokens: 1, index_token_budget: 0 },
     });
 
     // Turn 1 — a REAL pipeline run that produces an empty (non-cold-start) injection.

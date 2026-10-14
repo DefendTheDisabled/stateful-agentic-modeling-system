@@ -18,6 +18,8 @@ import type {
   InjectionEntry,
   InjectionState,
   InjectionMetadata,
+  ListedInjectionEntry,
+  EpistemicStatus,
   DeltaSummary,
   DeltaDetail,
   CrossProjectNotification,
@@ -32,8 +34,6 @@ import {
   TIER_1_BUDGET_RATIO,
   TIER_1_BUDGET_CAP,
   INDEX_TOKEN_BUDGET,
-  STORAGE_STRENGTH_CAP,
-  MODE1_INJECTION_SS_INCREMENT,
   INACTIVITY_RESUME_THRESHOLD_DAYS,
   INACTIVITY_WEIGHTS,
 } from '../constants.js';
@@ -46,7 +46,9 @@ import { fillTier2Budget, type BudgetCandidate } from './budget.js';
 import { checkReintroduction } from './reintroduction.js';
 import { computeContentHash } from './anti-feedback.js';
 import { computeObservedRevision } from './revision.js';
-import { displayEntryId } from './formatting.js';
+import { displayEntryId, formatListedPins, formatStateBlock } from './formatting.js';
+import { projectEntryEventDates, eventAgeDays, eventTimeMs } from '../core/entry-events.js';
+import { findReplacement } from '../core/replacement.js';
 import { samsDebug } from '../core/debug.js';
 
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
@@ -89,6 +91,7 @@ interface Tier1Row {
   title: string | null;
   content: string;
   compact_summary: string | null;
+  metadata: string | null;
   confidence: number;
   estimated_tokens: number | null;
   foundational: number;
@@ -120,8 +123,8 @@ interface NotificationRow {
 
 /**
  * CP-stm-078 §4.2: a start block selected for storage in OpenCode history. Every chosen entry
- * is rendered in full (never a reference or a skip); delivery categories and their strength
- * effects stay as today's rules assign them; each logged row carries the start's notice key and
+ * is rendered in full (never a reference or a skip); delivery categories remain, but CP-stm-085
+ * removes their reinforcement effects; each logged row carries the start's notice key and
  * the entry's revision, and is not held until the stored notice is confirmed.
  */
 export interface StartSelection {
@@ -152,6 +155,8 @@ export async function getContext(
   // CP-050: per-call params.max_tokens overrides; otherwise config; otherwise constant.
   const maxTokens = params.max_tokens ?? config?.injection_max_tokens ?? DEFAULT_MAX_INJECTION_TOKENS;
   const injectionStartMs = Date.now();
+  const selectedAt = new Date(injectionStartMs).toISOString();
+  const eventDates = new Map<string, string | null>();
 
   samsDebug.info('injection', 'Injection pipeline started', { sessionId: params.session_id, maxTokens });
 
@@ -216,7 +221,8 @@ export async function getContext(
   }
 
   // ─── Step 4: LOAD TIER 1 ─────────────────────────────────
-  const tier1Rows = loadTier1(db);
+  const statusRow = loadStatus(db);
+  const tier1Rows = loadTier1(db).filter(row => row.entry_id !== statusRow?.entry_id);
 
   // ─── Step 5: APPLY TIER 1 BUDGET ──────────────────────────
   // CP-050 (1e): tier1_budget_ratio / tier1_budget_cap wired to config (constant fallback).
@@ -224,10 +230,20 @@ export async function getContext(
     maxTokens * (config?.tier1_budget_ratio ?? TIER_1_BUDGET_RATIO),
     config?.tier1_budget_cap ?? TIER_1_BUDGET_CAP,
   );
-  const { entries: tier1Entries, tokensUsed: tier1Tokens } = applyTier1Budget(tier1Rows, tier1Budget);
+  const statusTokens = statusRow ? statusRow.estimated_tokens ?? Math.ceil(statusRow.content.length / 4) : 0;
+  const pins = applyTier1Budget(tier1Rows, Math.max(0, tier1Budget - statusTokens));
+  const tier1Entries = statusRow
+    ? [rowToInjectionEntry(statusRow, statusRow.content, statusTokens), ...pins.entries] : pins.entries;
+  const listedPins = pins.listed;
+  const tier1Tokens = statusTokens + pins.tokensUsed;
+  projectEntryEventDates(db, [...tier1Entries, ...listedPins].map(e => e.entry_id), selectedAt, eventDates);
+  for (const entry of [...tier1Entries, ...listedPins]) {
+    entry.staleness_days = eventAgeDays(eventDates.get(entry.entry_id) ?? null, selectedAt);
+  }
+  const listedSectionTokens = formatListedPins(listedPins, projectName).length / 4;
 
   // ─── Step 6: COMPUTE TIER 2 BUDGET ────────────────────────
-  const remainingTokens = maxTokens - tier1Tokens;
+  const remainingTokens = Math.max(0, maxTokens - tier1Tokens - listedSectionTokens);
 
   // Get current session index and phase for scoring
   const currentSessionIndex = sessionContext?.session_index ??
@@ -267,7 +283,7 @@ export async function getContext(
   const scoredCandidates = await scoreTier2(
     db, currentSessionIndex, currentPhase,
     params.user_prompt ?? null, embeddingProvider,
-    weightOverrides, coldStartScenario, config,
+    weightOverrides, coldStartScenario, config, statusRow?.entry_id ?? null,
   );
 
   samsDebug.debug('injection', 'Scoring complete', { candidateCount: scoredCandidates.length, contentGateRange: scoredCandidates.length > 0 ? [Math.min(...scoredCandidates.map(c => c.relevance_score)).toFixed(3), Math.max(...scoredCandidates.map(c => c.relevance_score)).toFixed(3)] : [0, 0] });
@@ -302,6 +318,13 @@ export async function getContext(
   const availableIndex = buildAvailableStateIndex(
     scoredCandidates, selectedIds, config?.index_token_budget ?? INDEX_TOKEN_BUDGET,
   );
+  projectEntryEventDates(db, [...tier2Entries, ...availableIndex].map(e => e.entry_id), selectedAt, eventDates);
+  for (const entry of tier2Entries) {
+    entry.staleness_days = eventAgeDays(eventDates.get(entry.entry_id) ?? null, selectedAt);
+  }
+  for (const entry of availableIndex) {
+    entry.staleness_days = eventAgeDays(eventDates.get(entry.entry_id) ?? null, selectedAt) ?? null;
+  }
 
   // ─── Step 12: LOG INJECTION ───────────────────────────────
   if (params.session_id) {
@@ -315,8 +338,15 @@ export async function getContext(
   const metadata: InjectionMetadata = {
     project_id: projectId,
     project_name: projectName,
-    tokens_used: tier1Tokens + tier2Tokens,
-    tokens_remaining: maxTokens - tier1Tokens - tier2Tokens,
+    selected_at: selectedAt,
+    status_entry_id: statusRow?.entry_id ?? null,
+    selection_max_tokens: maxTokens,
+    full_pin_estimated_tokens: tier1Tokens,
+    listed_pins_tokens: listedSectionTokens,
+    scored_allowance: remainingTokens,
+    allocation_overage: Math.max(0, tier1Tokens + listedSectionTokens - maxTokens),
+    tokens_used: 0,
+    tokens_remaining: maxTokens,
     tier_1_entries: tier1Entries.length,
     tier_2_entries: tier2Entries.length,
     entries_available: scoredCandidates.length - budgetResult.selected.length,
@@ -329,6 +359,7 @@ export async function getContext(
   const result: InjectionState = {
     tier_1_content: tier1Entries,
     tier_2_content: tier2Entries,
+    listed_pins: listedPins,
     delta_summary: deltaSummary,
     notifications,
     available_state_index: availableIndex,
@@ -336,7 +367,10 @@ export async function getContext(
     metadata,
   };
 
-  samsDebug.info('injection', 'Injection pipeline complete', { tier1: tier1Entries.length, tier2: tier2Entries.length, tokensUsed: tier1Tokens + tier2Tokens, entriesSelected: tier1Entries.length + tier2Entries.length, durationMs: Date.now() - injectionStartMs });
+  // A6 measures the exact shipping wrapper, not allocation estimates or a body-only view.
+  metadata.tokens_used = formatStateBlock(result).length / 4;
+  metadata.tokens_remaining = maxTokens - metadata.tokens_used;
+  samsDebug.info('injection', 'Injection pipeline complete', { tier1: tier1Entries.length, tier2: tier2Entries.length, tokensUsed: metadata.tokens_used, entriesSelected: tier1Entries.length + tier2Entries.length, durationMs: Date.now() - injectionStartMs });
 
   return result;
 }
@@ -396,10 +430,11 @@ function loadTier1(db: Database): Tier1Row[] {
   return db.query<Tier1Row, []>(`
     SELECT id, entry_id, type, section, title, content, compact_summary,
            confidence, estimated_tokens, foundational, epistemic_status,
-           modified_at, tags, subject_type, subject_id
+           modified_at, tags, subject_type, subject_id, metadata
     FROM state_entries
     WHERE injection_priority = 'ALWAYS_LOADED'
       AND invalid_at IS NULL
+      AND epistemic_status NOT IN ('eliminated', 'superseded')
       AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
     ORDER BY
       CASE type
@@ -412,15 +447,30 @@ function loadTier1(db: Database): Tier1Row[] {
   `).all().filter(row => isActiveEntryType(row.type));
 }
 
+/** A5: creation/numeric-row order, no pin requirement and no automatic legacy repair. */
+function loadStatus(db: Database): Tier1Row | null {
+  return db.query<Tier1Row, []>(`
+    SELECT id, entry_id, type, section, title, content, compact_summary,
+           confidence, estimated_tokens, foundational, epistemic_status,
+           modified_at, tags, subject_type, subject_id, metadata
+    FROM state_entries
+    WHERE type = 'project_state' AND section = 'project-status'
+      AND invalid_at IS NULL AND injection_priority != 'ARCHIVE'
+      AND epistemic_status NOT IN ('eliminated', 'superseded')
+    ORDER BY created_at DESC, id DESC LIMIT 1
+  `).get() ?? null;
+}
+
 /**
  * Apply Tier 1 budget cap (Step 5, §6.4).
- * Processes already ordered rows: full content, a fitting compact_summary, or skip.
+ * CP-stm-085 A3: whole bodies fit; every overflow pin is separate navigation.
  */
 function applyTier1Budget(
   rows: Tier1Row[],
   budget: number,
-): { entries: InjectionEntry[]; tokensUsed: number } {
+): { entries: InjectionEntry[]; listed: ListedInjectionEntry[]; tokensUsed: number } {
   const entries: InjectionEntry[] = [];
+  const listed: ListedInjectionEntry[] = [];
   let tokensUsed = 0;
 
   for (const row of rows) {
@@ -430,26 +480,26 @@ function applyTier1Budget(
       // Fits within budget — use full content
       entries.push(rowToInjectionEntry(row, row.content, tokens));
       tokensUsed += tokens;
-    } else if (row.compact_summary) {
-      // Over budget — use compact_summary
-      const summaryTokens = Math.ceil(row.compact_summary.length / 4);
-      if (tokensUsed + summaryTokens <= budget) {
-        entries.push(rowToInjectionEntry(row, row.compact_summary, summaryTokens));
-        tokensUsed += summaryTokens;
-      }
-      // If even compact_summary doesn't fit, skip this entry
+    } else {
+      assertActiveEntryType(row.type, 'entry_id');
+      listed.push({ entry_id: row.entry_id, type: row.type, section: row.section,
+        title: row.title, confidence: row.confidence,
+        epistemic_status: row.epistemic_status as EpistemicStatus,
+        compact_summary: row.compact_summary,
+        compact_summary_source: summarySource(row.metadata) });
     }
-    // No compact_summary and over budget: skip
   }
 
-  return { entries, tokensUsed };
+  return { entries, listed, tokensUsed };
+}
+
+function summarySource(metadata: string | null): string | null {
+  try { return JSON.parse(metadata ?? '{}').compact_summary_source ?? null; }
+  catch { return null; }
 }
 
 function rowToInjectionEntry(row: Tier1Row, content: string, tokens: number): InjectionEntry {
   assertActiveEntryType(row.type, 'entry_id');
-  const now = new Date();
-  const modDate = new Date(row.modified_at);
-  const stalenessDays = Math.floor((now.getTime() - modDate.getTime()) / (1000 * 60 * 60 * 24));
 
   return {
     entry_id: row.entry_id,
@@ -458,8 +508,10 @@ function rowToInjectionEntry(row: Tier1Row, content: string, tokens: number): In
     title: row.title,
     content,
     confidence: row.confidence,
-    staleness_days: stalenessDays,
-    // FIX-V2: Tier 1 content is always full/compact — hash the actual content for injection_log
+    epistemic_status: row.epistemic_status as EpistemicStatus,
+    compact_summary: row.compact_summary,
+    compact_summary_source: summarySource(row.metadata),
+    // Hash raw full content; heading shifts and navigation do not change revision evidence.
     canonical_hash: computeContentHash(content),
     // FIX-V3: Tier 1 entries are always initial injections
     injection_type: 'initial' as const,
@@ -483,6 +535,7 @@ async function scoreTier2(
   weightOverrides?: { retrieval_strength: number; storage_strength: number; access_frequency: number; times_derived: number },
   coldStartScenario?: 'C' | null,
   config?: SamsConfig, // CP-050: in-memory decay authority (local path)
+  excludedStatusId: string | null = null,
 ): Promise<BudgetCandidate[]> {
   // CP-050: local decay authority is the threaded in-memory config (DD-L3). Absent config
   // (legacy/test) falls back to snapshot → legacy project_meta → constants.
@@ -527,6 +580,7 @@ async function scoreTier2(
     FROM (${baseSql}) ij
     JOIN state_entries se ON ij.entry_id = se.entry_id
       AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
+      AND ($excluded_status_id IS NULL OR se.entry_id != $excluded_status_id)
     ${scenarioCFilter}
     ORDER BY ij.base_score DESC, ij.modified_at DESC, ij.entry_id ASC
   `;
@@ -536,6 +590,7 @@ async function scoreTier2(
   ).all({
     $current_session_index: currentSessionIndex,
     $current_phase: currentPhase,
+    $excluded_status_id: excludedStatusId,
     $utility_decay_rate: decayConfig.utility_decay_rate,
     $stability_decay_rate: decayConfig.stability_decay_rate,
     $utility_prior_strength: decayConfig.utility_prior_strength,
@@ -636,7 +691,7 @@ async function scoreTier2(
  * CP-stm-078 §4.2: with `renderInFull` (a stored start block), every selected entry is rendered
  * with its full content — never skipped, referenced or delta-marked — while the delivery
  * category is still decided by the same check: an entry the session was given before counts as
- * a reintroduction (no metered strength increment), exactly as today.
+ * a reintroduction. CP-stm-085 removes strength/access credit from every start category.
  */
 function applyReintroduction(
   db: Database,
@@ -649,9 +704,6 @@ function applyReintroduction(
 
   for (const candidate of selected) {
     assertActiveEntryType(candidate.type, 'entry_id');
-    const now = new Date();
-    const modDate = new Date(candidate.modified_at);
-    const stalenessDays = Math.floor((now.getTime() - modDate.getTime()) / (1000 * 60 * 60 * 24));
 
     // If we have a session, check reintroduction
     let reintroDecision: 'INJECT_FULL' | 'SKIP' | 'INJECT_REFERENCE' | 'INJECT_DELTA' = 'INJECT_FULL';
@@ -681,7 +733,9 @@ function applyReintroduction(
         title: candidate.title,
         content: candidate.content,
         confidence: candidate.confidence,
-        staleness_days: stalenessDays,
+        epistemic_status: candidate.epistemic_status as EpistemicStatus,
+        compact_summary: candidate.compact_summary,
+        compact_summary_source: candidate.compact_summary_source,
         relevance_score: candidate.relevance_score,
         injection_reason: 'start_full_render',
         canonical_hash: computeContentHash(candidate.content),
@@ -728,7 +782,9 @@ function applyReintroduction(
       title: candidate.title,
       content: injectedContent,
       confidence: candidate.confidence,
-      staleness_days: stalenessDays,
+      epistemic_status: candidate.epistemic_status as EpistemicStatus,
+      compact_summary: candidate.compact_summary,
+      compact_summary_source: candidate.compact_summary_source,
       relevance_score: candidate.relevance_score,
       injection_reason: injectionReason,
       // FIX-V2: canonical hash from raw content for injection_log comparison
@@ -750,8 +806,8 @@ function computeDelta(db: Database, since: string): DeltaSummary {
   const details: DeltaDetail[] = [];
 
   // New entries (created after boundary)
-  const newEntries = db.query<{ entry_id: string; type: string; title: string | null }, [string]>(`
-    SELECT entry_id, type, title
+  const newEntries = db.query<{ id: number; entry_id: string; type: string; title: string | null; created_at: string }, [string]>(`
+    SELECT id, entry_id, type, title, created_at
     FROM state_entries
     WHERE created_at > ? AND invalid_at IS NULL
       AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
@@ -764,12 +820,14 @@ function computeDelta(db: Database, since: string): DeltaSummary {
       change_type: 'NEW',
       type: e.type as EntryType,
       title: e.title,
+      state_entry_id: e.id,
+      event_at: e.created_at,
     });
   }
 
   // Updated entries (modified after boundary, but created before)
-  const updatedEntries = db.query<{ entry_id: string; type: string; title: string | null }, [string, string]>(`
-    SELECT entry_id, type, title
+  const updatedEntries = db.query<{ id: number; entry_id: string; type: string; title: string | null; modified_at: string }, [string, string]>(`
+    SELECT id, entry_id, type, title, modified_at
     FROM state_entries
     WHERE modified_at > ? AND created_at <= ? AND invalid_at IS NULL
       AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
@@ -782,35 +840,49 @@ function computeDelta(db: Database, since: string): DeltaSummary {
       change_type: 'UPDATED',
       type: e.type as EntryType,
       title: e.title,
-      fields_changed: ['content'],
+      state_entry_id: e.id,
+      event_at: e.modified_at,
     });
   }
 
-  // Superseded entries (invalidated after boundary)
-  const supersededEntries = db.query<{
-    entry_id: string; type: string; title: string | null; supersedes_id: number | null
+  // Retirement kind comes from the immediate route; only the current destination is named.
+  const retiredEntries = db.query<{
+    id: number; entry_id: string; type: string; title: string | null; invalid_at: string
   }, [string]>(`
-    SELECT entry_id, type, title, supersedes_id
+    SELECT id, entry_id, type, title, invalid_at
     FROM state_entries
     WHERE invalid_at IS NOT NULL AND invalid_at > ?
       AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
     ORDER BY invalid_at DESC
   `).all(since).filter(e => isActiveEntryType(e.type));
 
-  for (const e of supersededEntries) {
+  for (const e of retiredEntries) {
+    const replacement = findReplacement(db, e.id);
     details.push({
       entry_id: e.entry_id,
-      change_type: 'SUPERSEDED',
+      change_type: replacement.immediate?.via === 'supersede' ? 'SUPERSEDED'
+        : replacement.immediate?.via === 'merge' ? 'MERGED' : 'INVALIDATED',
       type: e.type as EntryType,
       title: e.title,
+      state_entry_id: e.id,
+      event_at: e.invalid_at,
+      immediate_replacement: replacement.immediate,
+      current_replacement: replacement.current,
     });
   }
+  details.sort((a, b) => {
+    const time = (eventTimeMs(b.event_at) ?? -Infinity) - (eventTimeMs(a.event_at) ?? -Infinity);
+    if (time !== 0 && !Number.isNaN(time)) return time;
+    return a.entry_id < b.entry_id ? -1 : a.entry_id > b.entry_id ? 1 : 0;
+  });
 
   return {
     since,
     new_entries: newEntries.length,
     updated_entries: updatedEntries.length,
-    superseded_entries: supersededEntries.length,
+    superseded_entries: details.filter(d => d.change_type === 'SUPERSEDED').length,
+    merged_entries: details.filter(d => d.change_type === 'MERGED').length,
+    invalidated_entries: details.filter(d => d.change_type === 'INVALIDATED').length,
     details,
   };
 }
@@ -832,16 +904,13 @@ function buildAvailableStateIndex(
     .sort((a, b) => b.relevance_score - a.relevance_score);
 
   for (const candidate of unloaded) {
-    const now = new Date();
-    const modDate = new Date(candidate.modified_at);
-    const stalenessDays = Math.floor((now.getTime() - modDate.getTime()) / (1000 * 60 * 60 * 24));
     const entryBase = {
       entry_id: candidate.entry_id,
       section: candidate.section,
       title: candidate.title,
       preview: candidate.content.slice(0, 100),
       estimated_tokens: candidate.estimated_tokens,
-      staleness_days: stalenessDays,
+      staleness_days: null,
       relevance_score: candidate.relevance_score,
     };
 
@@ -878,10 +947,7 @@ function buildAvailableStateIndex(
 /**
  * Log injections to injection_log (Step 12, §6.5).
  *
- * CP-041: Split storage_strength updates by injection category:
- *   - Tier 1 (ALWAYS_LOADED): access_count + last_accessed_at only (no SS change)
- *   - Tier 2 reintroductions: access_count + last_accessed_at only (no SS change)
- *   - Tier 2 initial: metered +MODE1_INJECTION_SS_INCREMENT (0.02)
+ * CP-stm-085 A7: delivery evidence only, never access/time/storage reinforcement.
  */
 function logInjections(
   db: Database,
@@ -935,18 +1001,12 @@ function logInjections(
       };
     })();
 
-  // CP-041: Collect row IDs by category for differentiated SS updates
-  const tier1RowIds: number[] = [];
-  const tier2InitialRowIds: number[] = [];
-  const tier2ReintroRowIds: number[] = [];
-
   const writeBatch = db.transaction(() => {
     for (const entry of tier1) {
       const rowIdResult = resolvedRows.get(entry.entry_id)!;
       const contentHash = entry.canonical_hash ?? computeContentHash(entry.content);
       const injectionType = entry.injection_type ?? 'initial';
       stmt.run(sessionId, rowIdResult.id, injectionType, contentHash, entry.observed_revision);
-      tier1RowIds.push(rowIdResult.id);
     }
 
     for (const entry of tier2) {
@@ -954,38 +1014,6 @@ function logInjections(
       const contentHash = entry.canonical_hash ?? computeContentHash(entry.content);
       const injectionType = entry.injection_type ?? 'initial';
       stmt.run(sessionId, rowIdResult.id, injectionType, contentHash, entry.observed_revision);
-      const isInitial = (entry.injection_type ?? 'initial') === 'initial';
-      if (isInitial) {
-        tier2InitialRowIds.push(rowIdResult.id);
-      } else {
-        tier2ReintroRowIds.push(rowIdResult.id);
-      }
-    }
-
-    // CP-041 4c+4b: Tier 1 + reintroductions — access_count + last_accessed_at only (no SS change)
-    const noSsIds = [...tier1RowIds, ...tier2ReintroRowIds];
-    if (noSsIds.length > 0) {
-      const placeholders = noSsIds.map(() => '?').join(',');
-      db.query<null, number[]>(
-        `UPDATE state_entries
-         SET access_count = access_count + 1,
-             last_accessed_at = datetime('now')
-         WHERE id IN (${placeholders})
-           AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`
-      ).run(...noSsIds);
-    }
-
-    // CP-041 4a: Tier 2 initial — metered SS increment (+0.02)
-    if (tier2InitialRowIds.length > 0) {
-      const placeholders = tier2InitialRowIds.map(() => '?').join(',');
-      db.query<null, number[]>(
-        `UPDATE state_entries
-         SET access_count = access_count + 1,
-             last_accessed_at = datetime('now'),
-             storage_strength = MIN(storage_strength + ${MODE1_INJECTION_SS_INCREMENT}, ${STORAGE_STRENGTH_CAP})
-         WHERE id IN (${placeholders})
-           AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`
-      ).run(...tier2InitialRowIds);
     }
   });
 

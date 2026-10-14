@@ -612,6 +612,11 @@ export interface InjectionEntry {
   title: string | null;
   content: string;
   confidence: number;
+  /** CP-stm-085: presentation qualifications, separate from the raw observed revision. */
+  epistemic_status?: EpistemicStatus;
+  compact_summary?: string | null;
+  compact_summary_source?: string | null;
+  /** UTC creation/content/status event age; search staleness stays modification-based. */
   staleness_days?: number;
   relevance_score?: number;
   injection_reason?: string;
@@ -627,6 +632,8 @@ export interface InjectionEntry {
 export interface InjectionState {
   tier_1_content: InjectionEntry[];
   tier_2_content: InjectionEntry[];
+  /** CP-stm-085 A3: navigation only, never passed to delivery logging. */
+  listed_pins?: ListedInjectionEntry[];
   delta_summary: DeltaSummary | null;
   notifications: CrossProjectNotification[];
   available_state_index: AvailableStateEntry[];
@@ -634,21 +641,32 @@ export interface InjectionState {
   metadata: InjectionMetadata;
 }
 
+export type ListedInjectionEntry = Pick<InjectionEntry,
+  'entry_id' | 'type' | 'section' | 'title' | 'confidence' | 'epistemic_status' |
+  'compact_summary' | 'compact_summary_source' | 'staleness_days'>;
+
 export interface DeltaSummary {
   since: string;
   new_entries: number;
   updated_entries: number;
   superseded_entries: number;
+  merged_entries?: number;
+  invalidated_entries?: number;
   details: DeltaDetail[];
 }
 
 export interface DeltaDetail {
   entry_id: string;
-  change_type: 'NEW' | 'UPDATED' | 'SUPERSEDED';
+  change_type: 'NEW' | 'UPDATED' | 'SUPERSEDED' | 'MERGED' | 'INVALIDATED';
   type: EntryType;
   title: string | null;
   fields_changed?: string[];
   superseded_by?: string;
+  /** Numeric predecessor identity is not the display-ID suffix. */
+  state_entry_id?: number;
+  event_at?: string;
+  immediate_replacement?: { id: number; entry_id: string; via: 'supersede' | 'merge' } | null;
+  current_replacement?: string | null;
 }
 
 export interface CrossProjectNotification {
@@ -664,7 +682,7 @@ export interface AvailableStateEntry {
   title: string | null;
   preview: string;
   estimated_tokens: number | null;
-  staleness_days: number;
+  staleness_days: number | null;
   relevance_score: number;
   compact_summary: string | null;
   compact_summary_source: string | null;
@@ -673,6 +691,15 @@ export interface AvailableStateEntry {
 export interface InjectionMetadata {
   project_id: string;
   project_name: string;
+  /** Frozen selection instant for rendering, ages, and new wrapper attributes. */
+  selected_at?: string;
+  status_entry_id?: string | null;
+  /** A6 tokens_used measures the paired block; these allocation estimates are separate. */
+  selection_max_tokens?: number;
+  full_pin_estimated_tokens?: number;
+  listed_pins_tokens?: number;
+  scored_allowance?: number;
+  allocation_overage?: number;
   tokens_used: number;
   tokens_remaining: number;
   tier_1_entries: number;

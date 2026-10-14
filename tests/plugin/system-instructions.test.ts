@@ -598,13 +598,11 @@ describe('buildInstructions', () => {
   //
   // The old passage promised that `todo` + ALWAYS_LOADED + foundational "ensures the entry
   // is injected at the start of every session until resolved". `injection/pipeline.ts`
-  // orders eligible Tier-1 entries and then gives each full content, a fitting summary, or
-  // nothing — `todo` has no first-place priority — so the guarantee was false however
-  // correctly every component behaved. C6a states budgeted priority instead, and routes the
+  // CP085 A3 now renders every eligible pin full or listed, while still routing the
   // resolution/retirement METHOD to state-manager rather than restating it for everyone.
   const REMINDER_REQUEST = 'discuss its content and scope, then task state-manager to record it';
-  const BUDGETED_NOT_GUARANTEED =
-    'These settings give eligible reminders budgeted priority, not guaranteed delivery.';
+  const PINNED_FULL_OR_LISTED =
+    'Session-start selection shows every pinned reminder — in full when it fits, otherwise as a listed line.';
   const HANDOFF = 'assess retirement under its Reminder resolution and retirement guidance';
   const RETIRED_GUARANTEE = 'This ensures the entry is injected at the start of every session until resolved.';
 
@@ -622,7 +620,8 @@ describe('buildInstructions', () => {
   const expectReminderPassage = (composed: string | null) => {
     expect(composed).not.toBeNull();
     expect(composed).toContain(REMINDER_REQUEST);
-    expect(composed).toContain(BUDGETED_NOT_GUARANTEED);
+    expect(composed).toContain(PINNED_FULL_OR_LISTED);
+    expect(composed).not.toContain('These settings give eligible reminders budgeted priority, not guaranteed delivery.');
     expect(composed).toContain(HANDOFF);
 
     // The retired unconditional guarantee must be gone, not merely reworded around.
@@ -688,7 +687,7 @@ describe('buildInstructions', () => {
     const config: StateUpdateAgentsConfig = { kind: 'all' };
     const composed = buildInstructionsRaw('Principal-Opus', config, defaultExcluded, undefined, 'in_progress');
     expect(composed).not.toContain(REMINDER_REQUEST);
-    expect(composed).not.toContain(BUDGETED_NOT_GUARANTEED);
+    expect(composed).not.toContain(PINNED_FULL_OR_LISTED);
     expect(composed).not.toContain(RETIRED_GUARANTEE);
   });
 

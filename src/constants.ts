@@ -651,7 +651,7 @@ export const UTILITY_BOOSTS = {
   marginal: { threshold: 0.1, increment: 0.0 },
 } as const;
 
-/** Mode 1 injection storage_strength increment for Tier 2 initial injections (CP-041, §7.4) */
+/** Historical CP-041 export only; CP-stm-085 removes all start-delivery reinforcement. */
 export const MODE1_INJECTION_SS_INCREMENT = 0.02;
 
 /** Marginal rating threshold — ratings below this do not refresh RS timing (CP-041, §7.4) */

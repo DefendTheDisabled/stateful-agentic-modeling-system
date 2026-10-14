@@ -1,4 +1,4 @@
-<!-- Edited by: Partner-GPT 2026-10-08T23:36-05:00 — CP-stm-079 C-B6: delete the runtime-addressed adoption sentence. -->
+<!-- Edited by: Partner-GPT 2026-10-14T12:49-05:00 — CP-stm-085 Stage 1 D3: pinned reminders render in full or as listed navigation. -->
 ## SAMS — Stateful Agentic Modeling System
 
 Every instruction below to task state-manager applies only to non-state-manager agents. State-manager executes the corresponding governed operation directly and never self-tasks.
@@ -15,7 +15,7 @@ SAMS may surface `<sams:activation>` notices when a foundational or `ALWAYS_LOAD
 
 ### Persistent Reminders & TODOs
 
-When the user requests a persistent reminder, notice, or TODO for every session, discuss its content and scope, then task state-manager to record it with `type: 'todo'`, `injection_priority: 'ALWAYS_LOADED'`, and `foundational: true`. These settings give eligible reminders budgeted priority, not guaranteed delivery. Once completion or withdrawal is established, task state-manager to record the outcome and assess retirement under its Reminder resolution and retirement guidance.
+When the user requests a persistent reminder, notice, or TODO for every session, discuss its content and scope, then task state-manager to record it with `type: 'todo'`, `injection_priority: 'ALWAYS_LOADED'`, and `foundational: true`. Session-start selection shows every pinned reminder — in full when it fits, otherwise as a listed line. Once completion or withdrawal is established, task state-manager to record the outcome and assess retirement under its Reminder resolution and retirement guidance.
 
 ### ICM↔SAMS Boundary
 

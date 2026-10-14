@@ -49,7 +49,7 @@ import {
 } from '../lifecycle/backup.js';
 import { stripSAMSMarkers } from '../activation/stimulus.js';
 import { getContext } from '../injection/pipeline.js';
-import { formatInjection } from '../injection/formatting.js';
+import { formatStateBlock, hasInjectionSections } from '../injection/formatting.js';
 import { checkActivation, collectSemanticCandidates, resetInjectionLogForCompaction } from '../activation/engine.js';
 import {
   acknowledgeChanges,
@@ -1402,13 +1402,7 @@ export class MessageHandler {
    * cold-start text, and its key gives the monitor its bound.
    */
   private formatStartBlock(result: GetContextOutput): string {
-    const entries = [
-      ...(result.tier_1_content || []),
-      ...(result.tier_2_content || []),
-    ];
-    const markdownBody = formatInjection(result);
-    const openTag = `<sams:state project="${result.metadata.project_name}" session="${result.metadata.session_boundary ?? 'new'}" entries="${entries.length}">`;
-    return `${openTag}\n${markdownBody}\n</sams:state>`;
+    return formatStateBlock(result);
   }
 
   /**
@@ -1784,26 +1778,14 @@ export class MessageHandler {
    * Format injection payload as markdown with <sams:state> wrapping (Contract C).
    * Per HM-04-001: Only Contract C does XML wrapping.
    *
-   * Uses the formal formatter (formatting.ts:formatInjection) for spec-compliant
-   * type grouping, confidence display, and entry truncation. Then wraps in
-   * <sams:state> markers with project/session metadata attributes.
+   * Uses the shared deterministic wrapper for addressed entries, navigation and whole size.
+   * Saved, pending and cached payloads keep their existing bytes instead of being rewrapped.
    */
   private formatInjectionPayload(result: GetContextOutput): string | null {
-    const entries = [
-      ...(result.tier_1_content || []),
-      ...(result.tier_2_content || []),
-    ];
-
-    if (entries.length === 0 && !result.metadata.cold_start) {
+    if (!hasInjectionSections(result) && !result.metadata.cold_start) {
       return null;
     }
-
-    // Use the formal formatter for spec-compliant markdown rendering
-    const markdownBody = formatInjection(result);
-
-    // Wrap in <sams:state> markers with metadata attributes
-    const openTag = `<sams:state project="${result.metadata.project_name}" session="${result.metadata.session_boundary ?? 'new'}" entries="${entries.length}">`;
-    return `${openTag}\n${markdownBody}\n</sams:state>`;
+    return formatStateBlock(result);
   }
 
   /**
