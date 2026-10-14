@@ -48,8 +48,8 @@ import {
   type FrozenToastPayload,
   type ToastAdapter,
 } from '../core/embedding-health.js';
-import { scanFilesystem, deleteFromManifest } from '../files/manifest.js';
-import { FileWatcher } from '../files/watcher.js';
+import type { FileWatcher } from '../files/watcher.js';
+import { runFileIndexStartup } from '../files/startup.js';
 import type { EmbeddingProvider, SessionContext } from '../types.js';
 import { ENTRY_TYPES } from '../types.js';
 import { SessionManager } from './session.js';
@@ -68,7 +68,6 @@ import { installTemplates, logInstallResults, resolveOpenCodeConfigDir } from '.
 import { indexSessionPart, createSessionIndexRunner, resolveOpenCodeProjectId, resolveOpenCodeDbPath, getLatestUserAgent, getSessionParentStatus } from '../session/index.js';
 import type { SessionIndexRunner } from '../session/index.js';
 import { createOwnerToken, releaseSingleFlightOwner } from '../core/single-flight-registry.js';
-import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../files/indexer.js';
 import { backfillStateEntryEmbeddings, reconcileStateEntryEmbeddingStatus } from '../lifecycle/state-entry-backfill.js';
 import { createLivenessState, probeSessionPipeline } from './liveness.js';
 import type { SessionPipelineState } from './liveness.js';
@@ -296,63 +295,12 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   }
   samsDebug.info('plugin', 'Database paths resolved', { stateDir, dbPath });
 
-  // ─── Startup compaction — BEFORE opening persistent connections ─
-  // VACUUM requires exclusive access to truncate the file. The 3 persistent
-  // connections held for SAMS's lifetime prevent runtime VACUUM from shrinking
-  // the file. By running VACUUM on a temporary exclusive connection at startup
-  // (before any persistent connections exist), we reclaim dead space from
-  // prior sessions — deleted vec0 data, migration rebuilds, etc.
-  //
-  // This is the standard pattern for persistent-connection SQLite applications.
-  // Maintenance WAL checkpoints (PASSIVE) run during Tier 1 maintenance, and
-  // a TRUNCATE checkpoint runs at shutdown. Startup VACUUM handles file compaction.
-  if (existsSync(dbPath)) {
-    try {
-      const tempDb = new Database(dbPath);
-      try {
-        // busy_timeout lets the checkpoint/VACUUM retry briefly if another
-        // process (e.g. a second OpenCode instance) holds a lock.
-        tempDb.exec('PRAGMA busy_timeout = 3000');
-
-        // Load sqlite-vec on temp connection — VACUUM fails without it if vec0 tables exist
-        try {
-          const sqliteVec = require('sqlite-vec');
-          tempDb.loadExtension(sqliteVec.getLoadablePath());
-        } catch { /* vec0 may not be in use — proceed anyway */ }
-
-        // Checkpoint FIRST — merge WAL into main file before measuring freelist.
-        // Inspect result: [busy, log, checkpointed]. If busy > 0, WAL wasn't
-        // fully merged — freelist measurement may undercount reclaimable space.
-        const cpResult = tempDb.query('PRAGMA wal_checkpoint(TRUNCATE)').get() as any;
-        if (cpResult?.busy > 0) {
-          samsDebug.warn('plugin', 'WAL checkpoint partially blocked — freelist may undercount', {
-            busy: cpResult.busy, log: cpResult.log, checkpointed: cpResult.checkpointed,
-          });
-        }
-
-        const beforePages = (tempDb.query('PRAGMA page_count').get() as any).page_count;
-        const freePages = (tempDb.query('PRAGMA freelist_count').get() as any).freelist_count;
-
-        if (freePages > 100) {
-          // Only VACUUM if meaningful space to reclaim (>100 pages × 8KB = ~800KB)
-          tempDb.exec('VACUUM');
-          const afterPages = (tempDb.query('PRAGMA page_count').get() as any).page_count;
-          samsDebug.info('plugin', 'Startup VACUUM complete', {
-            beforePages,
-            afterPages,
-            freedPages: beforePages - afterPages,
-          });
-        }
-      } finally {
-        tempDb.close();
-      }
-    } catch (err) {
-      samsDebug.warn('plugin', 'Startup compaction failed (non-fatal)', {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  }
-
+  // CP-stm-086 D9: the former startup compaction block (a temporary connection, its sqlite-vec
+  // load, wal_checkpoint(TRUNCATE), the freelist read and VACUUM) is removed. VACUUM rewrote
+  // the whole file (64 s on 1 GB) for no functional need - free pages are reused - and the
+  // checkpoint only served its freelist count while it could wait on another window's reader.
+  // WAL size stays managed by SQLite's automatic checkpoints, maintenance Task 3's PASSIVE
+  // checkpoint and the shutdown TRUNCATE checkpoint.
   // ─── Open databases (3 connections — HM-01-004) ─
   let db: Database;
   let readDb: Database;
@@ -732,6 +680,9 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     onRuntimeReady: () => publishSamsRuntimeReadiness(projectPath),
     // CP-stm-086 D7: maintenance Task 5 starts the background run; it receives no provider.
     startSessionIndexRun: (trigger) => sessionIndexRunner.start(trigger),
+    // CP-stm-086 D8/D14: backup jobs belong to this instance; disposal terminates their Workers.
+    backupOwner: instanceOwner,
+    backgroundSignal: backgroundAbort.signal,
   });
 
   // ─── System Instruction Handler (§2.6) ────────
@@ -745,171 +696,30 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // CP-022.13: Defer file scan + watcher to avoid blocking OpenCode startup.
   // File indexing is supplementary — injection works without it.
   // The fileWatcher field is set asynchronously after the deferred init completes.
+  // CP-stm-086 D15/N5 (files/startup.ts): yields between the scan, the initial flush and the
+  // orphan cleanup, with disposal checks; once per project per process (D14 'file-index').
   let fileWatcher: FileWatcher | null = null;
 
   setTimeout(() => {
-    try {
-      // File config resolved from sams.json (§2.4)
-      const fileIncludePatterns = resolvedConfig.file_include_patterns;
-      const fileExcludePatterns = resolvedConfig.file_exclude_patterns;
-      const fileCategorySuffixes = resolvedConfig.file_category_suffixes;
-      const fileAuthorityPatterns = resolvedConfig.file_authority_patterns;
-      const fileCodeExtensions = resolvedConfig.file_index_code_extensions;
-
-      // Run initial filesystem scan to populate manifest
-      const scanResult = scanFilesystem(
-        db, projectPath, fileIncludePatterns, fileExcludePatterns, fileCodeExtensions,
-      );
-      samsDebug.info('files', 'Initial file scan complete', { newFiles: scanResult.newFiles.length, changedFiles: scanResult.changedFiles.length, deletedFiles: scanResult.deletedFiles.length });
-
-      // Create and start file watcher
-      const watcher = new FileWatcher({
-        db,
-        projectPath,
-        excludePatterns: fileExcludePatterns,
-        includePatterns: fileIncludePatterns,
-        codeExtensions: fileCodeExtensions,
-        // §7.2c: the WATCHER drain → background. Fire-and-forget on a 5 s interval with no
-        // turn waiting on it, so it takes the background class rather than competing for the
-        // foreground reservation §4.7 holds for interactive work.
-        embeddingProvider: backgroundEmbeddingProvider,
-        categorySuffixes: fileCategorySuffixes,
-        authorityPatterns: fileAuthorityPatterns,
-        vecAvailable: vecLoaded,           // CP-049 C-05 — gate the embed drain
-      });
-
-      // Remove deleted files from manifest (stale rows from offline deletions)
-      for (const f of scanResult.deletedFiles) {
-        deleteFromManifest(db, f);
-      }
-
-      // Queue dirty/new files for indexing
-      for (const f of scanResult.newFiles) {
-        watcher.queueFile(f);
-      }
-      for (const f of scanResult.changedFiles) {
-        watcher.queueFile(f);
-      }
-
-      // Start watching for future changes
-      watcher.start();
-
+    void runFileIndexStartup({
+      db,
+      projectPath,
+      config: {
+        // File config resolved from sams.json (§2.4)
+        file_include_patterns: resolvedConfig.file_include_patterns,
+        file_exclude_patterns: resolvedConfig.file_exclude_patterns,
+        file_category_suffixes: resolvedConfig.file_category_suffixes,
+        file_authority_patterns: resolvedConfig.file_authority_patterns,
+        file_index_code_extensions: resolvedConfig.file_index_code_extensions,
+      },
+      embeddingProvider: backgroundEmbeddingProvider,
+      vecAvailable: vecLoaded,
+      owner: instanceOwner,
+      signal: backgroundAbort.signal,
       // Set on state asynchronously (mutable reference — CP-022.13)
-      state.fileWatcher = watcher;
-
-      // Process the startup scan batch immediately so project_files chunks exist
-      // before the deferred embedding backfill starts. Ongoing filesystem changes
-      // still use the normal watcher debounce/interval pipeline.
-      const initialFlushCount = watcher.flushPendingFiles();
-      if (initialFlushCount > 0) {
-        samsDebug.info('files', 'Initial file indexing flush complete', {
-          processedFiles: initialFlushCount,
-        });
-      }
-
-      // CP-049 C-06: drain ALL startup vec0 orphans in one pass — offline deletions
-      // (purged above), section re-chunks/removals from edited files, and re-chunks from
-      // the startup flushPendingFiles() itself all orphan virtual vec_project_files rows
-      // (no FK cascade). Unconditional: one cheap SELECT…NOT IN, returns 0 when clean.
-      const removedOrphans = cleanupFileEmbeddingOrphans(db);
-      if (removedOrphans > 0) {
-        samsDebug.info('files', 'Startup vec0 orphan drain', { removed: removedOrphans });
-      }
-
-      // ─── Startup file embedding backfill (Decision 72 priority) ───
-      if (backgroundEmbeddingProvider && vecLoaded) {
-        const backfillDb = db;
-        // §7.2c: STARTUP file drain → background. Same guard/use pairing as the state drain.
-        const backfillEmbed = backgroundEmbeddingProvider;
-        setTimeout(async () => {
-          try {
-            let totalEmbedded = 0;
-            let batchCount = 0;
-            let consecutiveEmpty = 0;
-            const BATCH_SIZE = EMBEDDING_BATCH_SIZE;
-            const MAX_BATCHES = 500; // Safety cap: 64 × 500 = 32K chunks max
-            const MAX_EMPTY_RETRIES = 3; // Stop after 3 consecutive zero-success batches
-            const RETRY_DELAY_MS = 5000; // Wait 5s between retries (circuit breaker cooldown)
-
-            // Process in batches until no more pending or cap reached
-            while (batchCount < MAX_BATCHES) {
-              const embedded = await backfillFileEmbeddings(backfillDb, backfillEmbed, BATCH_SIZE);
-
-              if (embedded === 0) {
-                // Check if there are actually pending items left
-                const pendingCount = backfillDb.prepare(
-                  "SELECT COUNT(*) as c FROM project_files WHERE embedding_status = 'pending'"
-                ).get() as { c: number };
-
-                if (pendingCount.c === 0) {
-                  // Genuinely done — no more pending items
-                  break;
-                }
-
-                // Items remain but batch failed (circuit breaker, timeout, etc.)
-                consecutiveEmpty++;
-                if (consecutiveEmpty >= MAX_EMPTY_RETRIES) {
-                  samsDebug.warn('files', 'Startup backfill stopping — too many consecutive failures', {
-                    totalEmbedded,
-                    pendingRemaining: pendingCount.c,
-                    consecutiveEmpty,
-                  });
-                  break;
-                }
-
-                // Wait for circuit breaker cooldown before retrying
-                samsDebug.info('files', 'Batch returned 0 — waiting before retry', {
-                  pendingRemaining: pendingCount.c,
-                  retryIn: RETRY_DELAY_MS,
-                  attempt: consecutiveEmpty,
-                });
-                await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS));
-                continue;
-              }
-
-              // Successful batch — reset empty counter
-              consecutiveEmpty = 0;
-              totalEmbedded += embedded;
-              batchCount++;
-
-              // Log progress every 5 batches
-              if (batchCount % 5 === 0) {
-                samsDebug.info('files', 'Embedding backfill progress', {
-                  totalEmbedded,
-                  batchesCompleted: batchCount,
-                });
-              }
-
-              // Yield event loop between batches — let message handlers and hooks
-              // run without competing with the backfill. Without this, the backfill
-              // monopolizes the event loop and causes noticeable latency on prompts.
-              await new Promise(resolve => setTimeout(resolve, 50));
-            }
-
-            // Always log final status
-            const finalPending = backfillDb.prepare(
-              "SELECT COUNT(*) as c FROM project_files WHERE embedding_status = 'pending'"
-            ).get() as { c: number };
-            samsDebug.info('files', 'Startup embedding backfill complete', {
-              totalEmbedded,
-              batchesCompleted: batchCount,
-              pendingRemaining: finalPending.c,
-            });
-          } catch (err) {
-            samsDebug.warn('files', 'Startup embedding backfill failed (non-fatal)', {
-              error: err instanceof Error ? err.message : String(err),
-            });
-          }
-        }, 500); // Delay: let file scan and session backfill settle first
-      }
-    } catch (err) {
-      samsDebug.warn('plugin', 'File indexing init failed (non-fatal)', {
-        error: err instanceof Error ? err.message : String(err),
-      });
-      // File indexing is supplementary — continue without it
-    }
+      setWatcher: (watcher) => { state.fileWatcher = watcher; },
+    });
   }, 0);
-
   // ─── Assemble state ────────────────────────────
   const state: SAMSPluginState = {
     client: null, // Set by samsPlugin() after init (CP-022.08)
@@ -974,9 +784,11 @@ export function shutdownPlugin(state?: SAMSPluginState): void {
   clearSamsRuntimeReadiness(s.projectPath);
 
   // CP-stm-086 D14 shutdown order: (1) abort background runs — each stops at its next
-  // slice, with nothing open; (2) terminate backup Workers; (3) release this instance's
-  // registry entries, so a surviving instance in the process starts work at its next
-  // trigger; then the existing session flush, TRUNCATE checkpoint and closes.
+  // slice, with nothing open; (2) the same abort terminates this instance's backup Workers
+  // (backup-launcher.ts settles each job on it) and stops the file-index startup work at its
+  // next yield; (3) release this instance's registry entries, so a surviving instance in the
+  // process starts work at its next trigger; then the existing session flush, TRUNCATE
+  // checkpoint and closes.
   try { s.backgroundAbort?.abort(); } catch { /* ignore */ }
   if (s.owner) {
     try { releaseSingleFlightOwner(s.owner); } catch { /* ignore */ }
