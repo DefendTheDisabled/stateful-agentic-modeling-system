@@ -560,7 +560,9 @@ describe('CP-059: realtime user indexing and reconciliation', () => {
 
   beforeEach(() => {
     sessionDb = createOpenCodeTestDb();
-    seedOpenCodeData(sessionDb);
+    // CP-stm-086 D2: positions count every message row; OpenCode stores no `system` role
+    // (E14), so these position-asserting tests seed without the synthetic system message.
+    seedOpenCodeData(sessionDb, { includeSystemMessage: false });
 
     const sams = createTestDb();
     samsDb = sams.db;
@@ -1029,13 +1031,25 @@ describe('CP-059: realtime user indexing and reconciliation', () => {
       'SELECT content FROM session_content_fts WHERE rowid = ?'
     ).get(originalId)?.content ?? '';
     expect(originalRowContent).not.toContain('JWT tokens');
-    expect(samsDb.query<{ cnt: number }, [number]>(
-      'SELECT COUNT(*) AS cnt FROM session_content_fts WHERE rowid = ?'
-    ).get(9999)!.cnt).toBe(0);
-    expect(ftsContents(samsDb, SESSION_IDS.S1, 0).join('\n')).toContain('changed replacement content');
+    // CP-stm-086 D1 (intended change): the replace path deletes by the message's own row
+    // ids, never by a key scan, so an orphan FTS row at a FOREIGN row id that happens to
+    // carry the same key is left in place. Live databases hold no own-project keyed orphans
+    // (CP-stm-086 E11); the one-time sweep of stage B (D5) removes the historical ones.
+    expect(samsDb.query<{ content: string }, [number]>(
+      'SELECT content FROM session_content_fts WHERE rowid = ?'
+    ).get(9999)?.content).toBe('stale orphan FTS content for CP059');
+    const newRowId = rows[0]!.id;
+    expect(samsDb.query<{ content: string }, [number]>(
+      'SELECT content FROM session_content_fts WHERE rowid = ?'
+    ).get(newRowId)?.content).toBe('CP059 changed replacement content');
+    // Parity: every embeddings row has its FTS row at the same id; the only extra FTS row
+    // is the planted foreign-id orphan.
+    expect(samsDb.query<{ cnt: number }, []>(
+      'SELECT COUNT(*) AS cnt FROM session_message_embeddings e WHERE NOT EXISTS (SELECT 1 FROM session_content_fts f WHERE f.rowid = e.id)'
+    ).get()!.cnt).toBe(0);
     expect(samsDb.query<{ cnt: number }, []>(
       'SELECT COUNT(*) AS cnt FROM session_message_embeddings'
-    ).get()!.cnt).toBe(samsDb.query<{ cnt: number }, []>(
+    ).get()!.cnt + 1).toBe(samsDb.query<{ cnt: number }, []>(
       'SELECT COUNT(*) AS cnt FROM session_content_fts'
     ).get()!.cnt);
   });

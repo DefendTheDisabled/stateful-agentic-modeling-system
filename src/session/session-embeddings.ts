@@ -269,9 +269,82 @@ function isNonEmptyText(value: unknown): value is string {
 }
 
 /**
- * Resolve `message_index` as the 0-based position among user/assistant messages
- * in one OpenCode session. The ordering is canonical for batch, real-time, and
- * reconciliation: `time_created ASC, id ASC`.
+ * CP-stm-086 D1/D2: the statements behind the per-message index operations shared by real
+ * time, the batch catch-up and reconciliation. Exported so the R2 plan test plans exactly
+ * these texts: no key-based statement on `session_content_fts` (FTS5 cannot index its
+ * UNINDEXED `session_id`/`message_id` columns, so a key lookup scans the whole table), parts
+ * pinned to OpenCode's `part(message_id, id)` index, and positions read from OpenCode's
+ * covering `message(session_id, time_created, id)` index without reading message JSON.
+ */
+export const SESSION_INDEX_SQL = Object.freeze({
+  /** One message's row: PK lookup. The JSON is read only for the role and notice marker. */
+  messageInfo: `SELECT session_id, time_created, data FROM message WHERE id = ?`,
+  /**
+   * Position of one message: how many messages of its session sort before it by
+   * `time_created, id`. A range count on the covering index; grows with the session's length.
+   */
+  messagePosition: `
+    SELECT COUNT(*) AS n
+    FROM message
+    WHERE session_id = ? AND (time_created, id) < (?, ?)`,
+  /** A session's messages in position order, from the covering index (no JSON). */
+  sessionMessageOrder: `
+    SELECT id
+    FROM message
+    WHERE session_id = ?
+    ORDER BY time_created ASC, id ASC`,
+  /**
+   * Text parts of one message. `+p.session_id` keeps the planner off `part_session_idx`,
+   * which `opencode.db` (no `sqlite_stat1`) otherwise picks, walking the whole session.
+   */
+  textPartsBatch: `
+    SELECT p.data AS part_data
+    FROM part p
+    WHERE p.message_id = ?
+      AND +p.session_id = ?
+      AND json_extract(p.data, '$.type') = 'text'
+      AND COALESCE(json_extract(p.data, '$.text'), '') <> ''
+    ORDER BY p.time_created ASC, p.id ASC`,
+  textPartsRoleAwareAssistant: `
+    SELECT p.data AS part_data
+    FROM part p
+    WHERE p.message_id = ?
+      AND +p.session_id = ?
+      AND json_extract(p.data, '$.type') = 'text'
+      AND COALESCE(json_extract(p.data, '$.text'), '') <> ''
+      AND json_extract(p.data, '$.time.end') IS NOT NULL
+    ORDER BY p.time_created ASC, p.id ASC`,
+  /** A message's index rows, by the embeddings table's unique key index. */
+  embeddingsForMessage: `
+    SELECT id, chunk_index, role, content_hash, embedding_status
+    FROM session_message_embeddings
+    WHERE session_id = ? AND message_index = ?
+    ORDER BY chunk_index ASC`,
+  embeddingsDeleteForMessage: `DELETE FROM session_message_embeddings WHERE session_id = ? AND message_index = ?`,
+  embeddingInsertIgnore: `
+    INSERT OR IGNORE INTO session_message_embeddings
+      (session_id, message_index, chunk_index, role, content_hash, content_preview, embedding_status)
+    VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  embeddingIdForChunk: `SELECT id FROM session_message_embeddings WHERE session_id = ? AND message_index = ? AND chunk_index = ?`,
+  /** FTS row at one rowid (point lookup). */
+  ftsRowById: `SELECT content, session_id, message_id, chunk_index FROM session_content_fts WHERE rowid = ?`,
+  ftsDeleteById: `DELETE FROM session_content_fts WHERE rowid = ?`,
+  ftsInsert: `
+    INSERT INTO session_content_fts (rowid, session_id, message_id, chunk_index, content)
+    VALUES (?, ?, ?, ?, ?)`,
+  vecRowById: `SELECT rowid FROM vec_session_messages WHERE rowid = ?`,
+  vecDeleteById: `DELETE FROM vec_session_messages WHERE rowid = ?`,
+});
+
+/**
+ * CP-stm-086 D2: `message_index` is the message's 0-based position among ALL of its session's
+ * messages, ordered `time_created ASC, id ASC`, read from OpenCode's covering index without
+ * parsing JSON. This equals the historical position among user/assistant messages exactly
+ * while every `message` row is `user` or `assistant`: OpenCode's message union has only those
+ * two roles (`packages/schema/src/v1/session.ts`), and none other was found in ~45k sampled
+ * rows (CP-stm-086 E14). Stored notices count, as before, so positions stay aligned with
+ * `session_read`. The batch path builds one map per session per batch (`cache`); real time
+ * uses a range count (`resolveMessagePosition`).
  */
 function resolveSessionMessageIndex(
   sessionDb: Database,
@@ -282,13 +355,8 @@ function resolveSessionMessageIndex(
   let indexMap = cache?.sessionMessageIndices.get(sessionId);
   if (!indexMap) {
     indexMap = new Map<string, number>();
-    const sessionMsgs = sessionDb.query<{ id: string }, [string]>(`
-      SELECT m.id
-      FROM message m
-      WHERE m.session_id = ?
-        AND json_extract(m.data, '$.role') IN ('user', 'assistant')
-      ORDER BY m.time_created ASC, m.id ASC
-    `).all(sessionId);
+    const sessionMsgs = sessionDb.query<{ id: string }, [string]>(SESSION_INDEX_SQL.sessionMessageOrder)
+      .all(sessionId);
 
     sessionMsgs.forEach((row, idx) => {
       indexMap!.set(row.id, idx);
@@ -299,21 +367,43 @@ function resolveSessionMessageIndex(
 }
 
 /**
- * Role of a message whose text is indexed, or null. CP-stm-078 §4.9: a stored notice
- * (`notice` marker, any producer, either kind) is never indexed as conversation, so it
- * has no indexable role. It still counts in `resolveSessionMessageIndex`, so the positions
- * of other messages are unchanged and stay aligned with `session_read`, which shows notices.
+ * CP-stm-086 D2: position of one message by a range count on the covering index — the same
+ * number `resolveSessionMessageIndex` maps it to, without materializing the session's order.
  */
-function getMessageRole(sessionDb: Database, messageId: string): IndexableRole | null {
-  const msgRow = sessionDb.query<{ data: string }, [string]>(
-    `SELECT data FROM message WHERE id = ?`
+function resolveMessagePosition(
+  sessionDb: Database,
+  sessionId: string,
+  messageId: string,
+  timeCreated: number,
+): number {
+  return sessionDb.query<{ n: number }, [string, number, string]>(SESSION_INDEX_SQL.messagePosition)
+    .get(sessionId, timeCreated, messageId)?.n ?? 0;
+}
+
+interface IndexableMessageInfo {
+  role: IndexableRole;
+  sessionId: string;
+  timeCreated: number;
+}
+
+/**
+ * Role and position inputs of a message whose text is indexed, or null. CP-stm-078 §4.9: a
+ * stored notice (`notice` marker, any producer, either kind) is never indexed as conversation,
+ * so it has no indexable role. It still counts in message positions, so the positions of other
+ * messages are unchanged and stay aligned with `session_read`, which shows notices.
+ */
+function getIndexableMessageInfo(sessionDb: Database, messageId: string): IndexableMessageInfo | null {
+  const msgRow = sessionDb.query<{ session_id: string; time_created: number; data: string }, [string]>(
+    SESSION_INDEX_SQL.messageInfo
   ).get(messageId);
   if (!msgRow) return null;
 
   try {
     const msgData = JSON.parse(msgRow.data);
     if (isStoredNotice(msgData)) return null;
-    return toIndexableRole(msgData.role);
+    const role = toIndexableRole(msgData.role);
+    if (!role) return null;
+    return { role, sessionId: msgRow.session_id, timeCreated: msgRow.time_created };
   } catch {
     return null;
   }
@@ -333,20 +423,12 @@ function getMessageTextParts(
   role: IndexableRole,
   mode: 'batch' | 'role-aware',
 ): string[] {
-  const completionFilter = mode === 'role-aware' && role === 'assistant'
-    ? "AND json_extract(p.data, '$.time.end') IS NOT NULL"
-    : '';
+  // CP-stm-086 D2: both texts pin the read to part(message_id, id).
+  const sql = mode === 'role-aware' && role === 'assistant'
+    ? SESSION_INDEX_SQL.textPartsRoleAwareAssistant
+    : SESSION_INDEX_SQL.textPartsBatch;
 
-  const rows = sessionDb.query<RawPartRow, [string, string]>(`
-    SELECT p.data AS part_data
-    FROM part p
-    WHERE p.message_id = ?
-      AND p.session_id = ?
-      AND json_extract(p.data, '$.type') = 'text'
-      AND COALESCE(json_extract(p.data, '$.text'), '') <> ''
-      ${completionFilter}
-    ORDER BY p.time_created ASC, p.id ASC
-  `).all(messageId, sessionId);
+  const rows = sessionDb.query<RawPartRow, [string, string]>(sql).all(messageId, sessionId);
 
   const textParts: string[] = [];
   for (const row of rows) {
@@ -419,12 +501,8 @@ function analyzeIndexState(
   desiredChunks: DesiredChunk[],
   vecAvailable: boolean,
 ): IndexStateAnalysis {
-  const existingRows = samsDb.query<IndexedMessageRow, [string, number]>(`
-    SELECT id, chunk_index, role, content_hash, embedding_status
-    FROM session_message_embeddings
-    WHERE session_id = ? AND message_index = ?
-    ORDER BY chunk_index ASC
-  `).all(sessionId, messageIndex);
+  const existingRows = samsDb.query<IndexedMessageRow, [string, number]>(SESSION_INDEX_SQL.embeddingsForMessage)
+    .all(sessionId, messageIndex);
 
   let contentMatches = existingRows.length === desiredChunks.length && desiredChunks.length > 0;
   if (contentMatches) {
@@ -442,20 +520,17 @@ function analyzeIndexState(
     }
   }
 
+  // CP-stm-086 D1: FTS consistency is checked at each embeddings row id only. The former
+  // key COUNT over (session_id, message_id) — UNINDEXED FTS5 columns, so a whole-table scan
+  // per message — found nothing the row-id checks missed (CP-stm-086 E9/E13); the only keyed
+  // extra rows in live databases belong to other projects (E11).
   let ftsConsistent = contentMatches;
   if (ftsConsistent) {
-    const ftsCount = samsDb.query<{ cnt: number }, [string, number]>(
-      `SELECT COUNT(*) AS cnt FROM session_content_fts WHERE session_id = ? AND message_id = ?`
-    ).get(sessionId, messageIndex)?.cnt ?? 0;
-    if (ftsCount !== desiredChunks.length) {
-      ftsConsistent = false;
-    }
-
     for (let i = 0; ftsConsistent && i < desiredChunks.length; i++) {
       const row = existingRows[i];
       const desired = desiredChunks[i];
       const ftsRow = samsDb.query<{ content: string; session_id: string; message_id: number; chunk_index: number }, [number]>(
-        `SELECT content, session_id, message_id, chunk_index FROM session_content_fts WHERE rowid = ?`
+        SESSION_INDEX_SQL.ftsRowById
       ).get(row.id);
       if (
         !ftsRow
@@ -474,9 +549,7 @@ function analyzeIndexState(
     for (const row of existingRows) {
       if (row.embedding_status !== 'complete') continue;
       try {
-        const vecRow = samsDb.query<{ rowid: number }, [number]>(
-          `SELECT rowid FROM vec_session_messages WHERE rowid = ?`
-        ).get(row.id);
+        const vecRow = samsDb.query<{ rowid: number }, [number]>(SESSION_INDEX_SQL.vecRowById).get(row.id);
         if (!vecRow) {
           vecConsistent = false;
           break;
@@ -497,6 +570,12 @@ function analyzeIndexState(
   };
 }
 
+/**
+ * Write the FTS row at `rowid`, replacing whatever occupies that row id (CP-stm-086 D1).
+ * On a schema without AUTOINCREMENT a reused embeddings id can land on an orphan FTS row
+ * that another session left behind; an insert that kept it would bind this chunk's metadata
+ * to foreign text.
+ */
 function insertFtsRow(
   samsDb: Database,
   rowid: number,
@@ -505,10 +584,9 @@ function insertFtsRow(
   chunkIndex: number,
   content: string,
 ): void {
-  samsDb.query<void, [number, string, number, number, string]>(`
-    INSERT INTO session_content_fts (rowid, session_id, message_id, chunk_index, content)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(rowid, sessionId, messageIndex, chunkIndex, content);
+  samsDb.query<void, [number]>(SESSION_INDEX_SQL.ftsDeleteById).run(rowid);
+  samsDb.query<void, [number, string, number, number, string]>(SESSION_INDEX_SQL.ftsInsert)
+    .run(rowid, sessionId, messageIndex, chunkIndex, content);
 }
 
 function deleteVecRow(samsDb: Database, rowid: number, vecAvailable: boolean): void {
@@ -519,7 +597,7 @@ function deleteVecRow(samsDb: Database, rowid: number, vecAvailable: boolean): v
   // which is exactly the case where the early return below would otherwise strand it.
   deleteVectorAttribution(samsDb, 'vec_session_messages', rowid);
   if (!vecAvailable) return;
-  samsDb.query<void, [number]>(`DELETE FROM vec_session_messages WHERE rowid = ?`).run(rowid);
+  samsDb.query<void, [number]>(SESSION_INDEX_SQL.vecDeleteById).run(rowid);
 }
 
 function indexNormalizedSessionMessage(options: {
@@ -573,22 +651,15 @@ function indexNormalizedSessionMessage(options: {
 
     if (mode === 'insert-ignore' && analysis.existingRows.length > 0 && analysis.contentMatches) {
       const rowIds = analysis.existingRows.map(r => r.id);
-      const keepRowIds = new Set(rowIds);
 
-      // Remove any stale FTS entries for the same (session, message_index) whose rowid
-      // no longer corresponds to current metadata, then repair rowid/content parity.
-      const staleFtsRows = samsDb.query<{ rowid: number }, [string, number]>(
-        `SELECT rowid FROM session_content_fts WHERE session_id = ? AND message_id = ?`
-      ).all(sessionId, messageIndex).filter(r => !keepRowIds.has(r.rowid));
-      for (const row of staleFtsRows) {
-        samsDb.query<void, [number]>(`DELETE FROM session_content_fts WHERE rowid = ?`).run(row.rowid);
-      }
-
+      // Repair rowid/content parity at each existing row id. CP-stm-086 D1: no key select
+      // for "stale" FTS rows under the same (session, message_index) — that was a full scan
+      // of the FTS table per message, and live databases hold no own-project keyed extras.
       for (let i = 0; i < desiredChunks.length; i++) {
         const row = analysis.existingRows[i];
         const desired = desiredChunks[i];
         const ftsRow = samsDb.query<{ session_id: string; message_id: number; chunk_index: number; content: string }, [number]>(
-          `SELECT session_id, message_id, chunk_index, content FROM session_content_fts WHERE rowid = ?`
+          SESSION_INDEX_SQL.ftsRowById
         ).get(row.id);
         if (
           !ftsRow
@@ -597,37 +668,30 @@ function indexNormalizedSessionMessage(options: {
           || ftsRow.chunk_index !== desired.chunkIndex
           || ftsRow.content !== desired.text
         ) {
-          samsDb.query<void, [number]>(`DELETE FROM session_content_fts WHERE rowid = ?`).run(row.id);
           insertFtsRow(samsDb, row.id, sessionId, messageIndex, desired.chunkIndex, desired.text);
           ftsIndexed++;
         }
       }
-      return { ftsIndexed, embeddedQueued: false, changed: ftsIndexed > 0 || staleFtsRows.length > 0, rowIds };
+      return { ftsIndexed, embeddedQueued: false, changed: ftsIndexed > 0, rowIds };
     }
 
     if (mode !== 'insert-ignore') {
-      // Replace changed/inconsistent content atomically, including stale FTS and vec rows.
+      // Replace changed/inconsistent content atomically. CP-stm-086 D1: the FTS rows,
+      // vectors and attribution go by the existing embeddings ids, never by a key scan.
       const rowids = analysis.existingRows.map(r => r.id);
       for (const rowid of rowids) {
         deleteVecRow(samsDb, rowid, vecAvailable);
+        samsDb.query<void, [number]>(SESSION_INDEX_SQL.ftsDeleteById).run(rowid);
       }
-      // Delete by logical key as well as rowid to catch stale FTS rows whose metadata was
-      // already removed by an older replace path.
-      samsDb.query<void, [string, number]>(
-        `DELETE FROM session_content_fts WHERE session_id = ? AND message_id = ?`
-      ).run(sessionId, messageIndex);
-      samsDb.query<void, [string, number]>(
-        `DELETE FROM session_message_embeddings WHERE session_id = ? AND message_index = ?`
-      ).run(sessionId, messageIndex);
+      samsDb.query<void, [string, number]>(SESSION_INDEX_SQL.embeddingsDeleteForMessage)
+        .run(sessionId, messageIndex);
     }
 
     const rowIds: number[] = [];
     for (const desired of desiredChunks) {
-      samsDb.query<void, [string, number, number, string, string, string, string]>(`
-        INSERT OR IGNORE INTO session_message_embeddings
-          (session_id, message_index, chunk_index, role, content_hash, content_preview, embedding_status)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `).run(
+      const inserted = samsDb.query<void, [string, number, number, string, string, string, string]>(
+        SESSION_INDEX_SQL.embeddingInsertIgnore
+      ).run(
         sessionId,
         messageIndex,
         desired.chunkIndex,
@@ -635,20 +699,35 @@ function indexNormalizedSessionMessage(options: {
         desired.contentHash,
         desired.contentPreview,
         embeddingStatus,
-      );
+      ).changes > 0;
 
-      const embRow = samsDb.query<{ id: number }, [string, number, number]>(
-        `SELECT id FROM session_message_embeddings WHERE session_id = ? AND message_index = ? AND chunk_index = ?`
-      ).get(sessionId, messageIndex, desired.chunkIndex);
+      const embRow = samsDb.query<{ id: number }, [string, number, number]>(SESSION_INDEX_SQL.embeddingIdForChunk)
+        .get(sessionId, messageIndex, desired.chunkIndex);
       if (!embRow) continue;
 
       rowIds.push(embRow.id);
-      const ftsRow = samsDb.query<{ content: string }, [number]>(
-        `SELECT content FROM session_content_fts WHERE rowid = ?`
-      ).get(embRow.id);
-      if (!ftsRow) {
+      if (inserted) {
+        // CP-stm-086 D1: a fresh row id may be a reused one (no AUTOINCREMENT) that still
+        // carries an orphan's FTS row, vector or attribution. Clear all three, then write.
+        deleteVecRow(samsDb, embRow.id, vecAvailable);
         insertFtsRow(samsDb, embRow.id, sessionId, messageIndex, desired.chunkIndex, desired.text);
         ftsIndexed++;
+      } else {
+        // Defensive: the row pre-existed (not reachable from the branches above). Repair
+        // its FTS parity at the row id rather than trusting whatever is there.
+        const ftsRow = samsDb.query<{ content: string; session_id: string; message_id: number; chunk_index: number }, [number]>(
+          SESSION_INDEX_SQL.ftsRowById
+        ).get(embRow.id);
+        if (
+          !ftsRow
+          || ftsRow.session_id !== sessionId
+          || ftsRow.message_id !== messageIndex
+          || ftsRow.chunk_index !== desired.chunkIndex
+          || ftsRow.content !== desired.text
+        ) {
+          insertFtsRow(samsDb, embRow.id, sessionId, messageIndex, desired.chunkIndex, desired.text);
+          ftsIndexed++;
+        }
       }
     }
 
@@ -792,7 +871,10 @@ export async function processSessionBatch(options: {
 
         if (textParts.length === 0) continue;
 
-        const fullText = textParts.join('\n');
+        // CP-stm-086 D3: trimmed like real time and reconciliation, so the three paths store
+        // one text form and no later pass re-embeds the whitespace difference.
+        const fullText = textParts.join('\n').trim();
+        if (fullText.length === 0) continue;
         const messageIndex = resolveSessionMessageIndex(sessionDb, msg.session_id, msg.message_id, indexCache);
 
         const indexed = indexNormalizedSessionMessage({
@@ -1013,8 +1095,9 @@ export async function indexSessionPart(options: {
   let ftsIndexed = 0;
 
   try {
-    const role = getMessageRole(sessionDb, part.messageID);
-    if (!role) return 0;
+    const info = getIndexableMessageInfo(sessionDb, part.messageID);
+    if (!info) return 0;
+    const role = info.role;
 
     if (role === 'assistant' && !part.time?.end) {
       return 0;
@@ -1027,7 +1110,8 @@ export async function indexSessionPart(options: {
     const fullText = textParts.join('\n').trim();
     if (fullText.length === 0) return 0;
 
-    const messageIndex = resolveSessionMessageIndex(sessionDb, part.sessionID, part.messageID);
+    // CP-stm-086 D2: a range count on OpenCode's covering index, not a JSON walk of the session.
+    const messageIndex = resolveMessagePosition(sessionDb, part.sessionID, part.messageID, info.timeCreated);
 
     const indexed = indexNormalizedSessionMessage({
       samsDb,
