@@ -6,7 +6,7 @@ import { formatInjection, formatListedPins, formatStateBlock } from '../../src/i
 import { computeContentHash } from '../../src/injection/anti-feedback.js';
 import { computeObservedRevision } from '../../src/injection/revision.js';
 import { confirmNoticeRows } from '../../src/injection/held-state.js';
-import { projectEntryEventDates } from '../../src/core/entry-events.js';
+import { eventAgeDays, eventTimeMs, projectEntryEventDates } from '../../src/core/entry-events.js';
 import { buildInjectionCTE, buildSearchCTE } from '../../src/scoring/cte.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { createOpenCodeTools } from '../../src/plugin/tools.js';
@@ -148,6 +148,42 @@ describe('CP-stm-085 A1 / E1 — addressed raw bodies and frozen event age', () 
     expect(state.tier_1_content.find(e => e.entry_id === 'test-project:1')!.staleness_days).toBe(9);
     expect(state.tier_1_content.find(e => e.entry_id === 'test-project:2')!.staleness_days).toBeUndefined();
     expect(formatInjection(state)).toContain('age unavailable');
+  });
+
+  test('fractional event instants retain UTC precision instead of admitting same-second future events', () => {
+    const selected = Date.parse(T);
+    expect(eventTimeMs(T)).toBe(selected);
+    expect(eventTimeMs('2026-10-14T12:00:00.500Z')).toBe(selected + 500);
+    expect(eventTimeMs('2026-10-14 12:00:00.125')).toBe(selected + 125);
+    expect(eventTimeMs('2026-10-14T07:00:00.500-05:00')).toBe(selected + 500);
+    expect(eventTimeMs('2026-10-14T12:00:00.0005Z')).toBe(selected + 0.5);
+    expect(eventTimeMs('2026-10-14')).toBe(Date.parse('2026-10-14T00:00:00Z'));
+    expect(eventTimeMs('2026-02-30T12:00:00.500Z')).toBeNull();
+    expect(eventTimeMs('2026-10-14T12:00:00.500+25:00')).toBeNull();
+    expect(eventAgeDays('2026-10-14T12:00:00.500Z', T)).toBeUndefined();
+    expect(eventAgeDays('2026-10-14T12:00:00.125Z', '2026-10-14T12:00:00.250Z')).toBe(0);
+    expect(eventAgeDays('2026-10-14T12:00:00.125Z', '2026-10-14T12:00:00.125Z')).toBe(0);
+  });
+
+  test('same-second future history leaves the older age; a valid fractional history stays exact', async () => {
+    const old = seed(1);
+    history(old, 'content', '2026-10-05T23:59:59.125Z', 1);
+    history(old, 'epistemic_status', '2026-10-14T12:00:00.500Z', 2);
+    seed(2, { created: '2026-10-14T12:00:00.500Z' });
+    seed(3, { created: T });
+    const equal = seed(4);
+    history(equal, 'content', T, 1);
+    const state = await select();
+    expect(state.tier_1_content.find(e => e.entry_id === 'test-project:1')!.staleness_days).toBe(9);
+    expect(state.tier_1_content.find(e => e.entry_id === 'test-project:2')!.staleness_days).toBeUndefined();
+    expect(state.tier_1_content.find(e => e.entry_id === 'test-project:3')!.staleness_days).toBe(0);
+    expect(state.tier_1_content.find(e => e.entry_id === 'test-project:4')!.staleness_days).toBe(0);
+    const cache = new Map<string, string | null>();
+    projectEntryEventDates(db, ['test-project:1', 'test-project:2', 'test-project:3', 'test-project:4'], T, cache);
+    expect(cache.get('test-project:1')).toBe('2026-10-05T23:59:59.125Z');
+    expect(cache.get('test-project:2')).toBeNull();
+    expect(cache.get('test-project:3')).toBe(T);
+    expect(cache.get('test-project:4')).toBe(T);
   });
 });
 

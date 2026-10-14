@@ -9,7 +9,12 @@ export function eventTimeMs(value: string | null | undefined): number | null {
   if (!value) return null;
   try {
     const normalized = toSqliteUtcBound(value, 'lower', 'event time');
-    const ms = Date.parse(normalized.replace(' ', 'T') + 'Z');
+    // Filter bounds deliberately discard fractions for SQLite text comparisons. Event
+    // instants must keep them: a later event in the same second is still after selection.
+    // Reuse its strict calendar/offset validation, then restore the validated fraction.
+    const fraction = /\.(\d+)/.exec(value)?.[1];
+    const ms = Date.parse(normalized.replace(' ', 'T') + 'Z')
+      + (fraction === undefined ? 0 : Number(`0.${fraction}`) * 1000);
     return Number.isFinite(ms) ? ms : null;
   } catch {
     return null;
