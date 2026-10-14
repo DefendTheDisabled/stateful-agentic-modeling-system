@@ -1,6 +1,6 @@
 # SAMS v0.21.1 — Formula Concordance & Parameter Registry
 Author: Principal-Partner 2026-03-13
-Edited by: Partner-Opus 2026-10-13T20:01-05:00 — CP-stm-081 final: rank-credit spread corrected (≈ 0.017 at N = 10, audit D6); search's retrieval strength is clamped at distance 0 while Mode 1's is not (C9)
+Edited by: Partner-Opus 2026-10-13T20:50-05:00 — CP-stm-081 final: rank-credit spread corrected (≈ 0.017 at N = 10, audit D6); search's retrieval strength is clamped at distance 0 while Mode 1's is not (C9), the clamp covering the complete session-plus-calendar distance (re-audit R2)
 
 ## Purpose
 Single reference for every formula in SAMS, their canonical definitions, where they appear with different applications, and exact parameters. Resolves which definition is authoritative when the spec uses the same concept in multiple contexts.
@@ -77,7 +77,7 @@ Before implementing any formula, look it up here. The concordance shows the CANO
 - **Defined at**: §7.4 (L3646), full SQL at §6.2 CTE `stability_calc` (L2662-2683)
 - **Used in**: §6.2 (as `current_retrieval_strength` in the CTE — NOT the stored column)
 - **Parameters**: RS_FLOOR=0.05
-- **Implementation note**: ALWAYS dynamically recomputed at scoring time. The stored `retrieval_strength` column is a diagnostic cache only. The search clamp exists because cross-project writes stored the originating project's session index: where it exceeds the current index the distance is negative and the unclamped value grows without bound (about 1e115 measured), pinning an entry atop the importance list. Mode 1 is unclamped (CP-stm-085 bounds its own); SPEC §6.2, *Search-path retrieval-strength cap*.
+- **Implementation note**: ALWAYS dynamically recomputed at scoring time. The stored `retrieval_strength` column is a diagnostic cache only. The search clamp exists because cross-project writes stored the originating project's session index: an index ahead of the counter can make the combined session-plus-calendar distance negative, and the unclamped value then grows without bound (about 1e115 measured), pinning an entry atop the importance list. The clamp covers the complete distance `CASE` (all three branches, `stability_calc` in `scoring/cte.ts`): such an entry has strength 1 while that distance is nonpositive, and calendar aging can restore decay before the counter passes the stored index (one session ahead with 31 days of calendar distance gives −1 + 0.3 · ln 32 ≈ +0.040, which decays). Mode 1 is unclamped (CP-stm-085 bounds its own); SPEC §6.2, *Search-path retrieval-strength cap*.
 
 #### effective_distance (Hybrid Session+Calendar)
 - **Canonical definition**: Three-branch CASE expression:
