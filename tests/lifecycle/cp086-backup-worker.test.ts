@@ -212,9 +212,16 @@ describe('CP-stm-086 D8 - the backup runs in a Worker, off the main thread', () 
   test('the launcher returns at once; the Worker copies while the main connection keeps writing', async () => {
     const p = makeProject(tempRoot('worker'), 8);
     const scratch = tempRoot('worker-scratch');
+    // Audit S3: the gap monitor does no I/O; the concurrent writer has its own interval and the
+    // production `synchronous = NORMAL`, so the gap measures the thread, not this test's fsyncs.
+    p.db.exec('PRAGMA synchronous = NORMAL');
+    // A commit past 1,000 WAL pages checkpoints synchronously, with an fsync that a loaded
+    // disk can stretch past a second - on this thread, unrelated to where the copy runs.
+    p.db.exec('PRAGMA wal_autocheckpoint = 0');
     let writes = 0;
     const insert = p.db.prepare('INSERT INTO cp086_writes (t) VALUES (?)');
-    const monitor = startTickMonitor(() => { insert.run(Date.now()); writes++; });
+    const writer = setInterval(() => { insert.run(Date.now()); writes++; }, 50);
+    const monitor = startTickMonitor();
 
     const before = performance.now();
     const launch = launchBackupJob(request(p, createOwnerToken('t')));
@@ -224,13 +231,16 @@ describe('CP-stm-086 D8 - the backup runs in a Worker, off the main thread', () 
 
     const outcome = await launch.done;
     const duration = performance.now() - before;
-    const { maxGap } = monitor.stop();
+    const { maxGap, ticks } = monitor.stop();
+    clearInterval(writer);
     expect(outcome?.status).toBe('succeeded');
     expect(outcome?.result?.project?.status).toBe('created');
-    expect(writes).toBeGreaterThan(5);
-    // Off the thread: the timer keeps running through the job (the CALIBRATION above shows the
-    // in-thread copy of the same database blocks for most of its duration).
-    expect(maxGap).toBeLessThan(Math.max(100, duration * 0.25));
+    expect(writes).toBeGreaterThan(3);
+    // Off the thread, as a ratio rather than a wall-clock bound (audit S3): the CALIBRATION
+    // above shows the in-thread copy of the same database leaves the timer one gap longer than
+    // half the job; here the thread keeps ticking through it.
+    expect(ticks).toBeGreaterThan(3);
+    expect(maxGap).toBeLessThan(duration * 0.5);
 
     // Metadata from the Worker's own source connection; marker released on success.
     expect(meta(p.db, 'last_backup_session_index')).toBe('25');
@@ -582,5 +592,31 @@ describe('CP-stm-086 D8 - runStartupBackup launches and awaits nothing', () => {
     expect(meta(p.db, 'primary_session_counter')).toBe('7');
     // No project marker was claimed for a federation-only job.
     expect(readBackupMarker(p.db)).toBeNull();
+  });
+});
+
+// ─── Audit S2: the launch claim does not wait on a busy lock ──
+
+describe('CP-stm-086 audit S2 - a busy write lock skips the project launch at once', () => {
+  test('another connection holds the lock: skipped_busy, no Worker, entry released; the next trigger starts', () => {
+    const p = makeProject(tempRoot('busy-claim'));
+    const holder = new Database(p.dbPath);
+    open.push(holder);
+    holder.exec('PRAGMA busy_timeout = 0');
+    holder.exec('BEGIN IMMEDIATE');
+    let created = 0;
+    const factory = () => { created++; return new FakeWorker((w, input) => w.emit('message', { data: okResult(input) })); };
+    const t0 = performance.now();
+    const busy = launchBackupJob(request(p, createOwnerToken('busy'), { workerFactory: factory }));
+    expect(performance.now() - t0).toBeLessThan(1_000); // the old claim waited the 5 s busy timeout
+    expect(busy.status).toBe('skipped_busy');
+    expect(busy.parts.project).toBe('busy');
+    expect(created).toBe(0);
+    expect(singleFlightHolder('backup', p.dbPath)).toBeNull();
+    expect(meta(p.db, 'backup_attempt_at')).toBeNull(); // nothing claimed: no back-off either
+    holder.exec('COMMIT');
+    const next = launchBackupJob(request(p, createOwnerToken('next'), { workerFactory: factory }));
+    expect(next.status).toBe('started');
+    expect(created).toBe(1);
   });
 });

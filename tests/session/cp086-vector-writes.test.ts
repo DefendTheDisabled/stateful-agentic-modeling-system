@@ -326,14 +326,14 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 GPT recheck A1 — progress is commi
 
     // The outer drain sees no committed progress and stops after one pass (no retry loop).
     const drained = await drainPendingSessionEmbeddings({ samsDb, embeddingProvider: new SecondWriteFailsProvider(), slicer: unsliced() });
-    expect(drained).toEqual({ passes: 1, embedded: 0, pendingRemaining: 2, writeFailed: true });
+    expect(drained).toEqual({ passes: 1, embedded: 0, pendingRemaining: 2, writeFailed: true, busyGaveUp: false });
   });
 
   test('CONTROL — valid vectors through the same path complete', async () => {
     const drained = await drainPendingSessionEmbeddings({
       samsDb, embeddingProvider: new GatedProvider(), slicer: createSliceController({ budgetMs: 1e9 }),
     });
-    expect(drained).toEqual({ passes: 2, embedded: 2, pendingRemaining: 0, writeFailed: false });
+    expect(drained).toEqual({ passes: 2, embedded: 2, pendingRemaining: 0, writeFailed: false, busyGaveUp: false });
     for (const id of indexedIds(samsDb)) expect(vecCount(samsDb, id)).toBe(1);
   });
 
@@ -403,7 +403,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 recheck N3 — the drain commits and
     const slicer = createSliceController({ budgetMs: 1, now: () => (clock += 5), sleep: async () => {} });
     const drained = await drainPendingSessionEmbeddings({ samsDb, embeddingProvider: new ThirdWriteFailsProvider(), slicer });
     // One row per sub-transaction: the first two written commit, the third fails and the drain stops.
-    expect(drained).toEqual({ passes: 1, embedded: 2, pendingRemaining: ids.length - 2, writeFailed: true });
+    expect(drained).toEqual({ passes: 1, embedded: 2, pendingRemaining: ids.length - 2, writeFailed: true, busyGaveUp: false });
     const rows = ids.map(id => ({ status: status(samsDb, id), vectors: vecCount(samsDb, id) }));
     expect(rows.filter(r => r.status === 'complete' && r.vectors === 1)).toHaveLength(2);
     expect(rows.filter(r => r.status === 'pending' && r.vectors === 0)).toHaveLength(ids.length - 2);

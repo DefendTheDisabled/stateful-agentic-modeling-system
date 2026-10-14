@@ -21,6 +21,7 @@ import {
   openInternal,
   loadExtensions,
 } from '../core/database.js';
+import { isSqliteBusy, withShortBusyWait } from '../core/short-busy.js';
 import { applySchema, applyVecSchema } from '../core/schema.js';
 import { initializeProjectDatabase } from '../core/migrations.js';
 import { openFederation, registerProject, deactivateStaleProjects, closeCachedTargetDbs } from '../core/federation.js';
@@ -359,12 +360,17 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // Must run AFTER schema migrations (tables may not exist on first run)
   // and BEFORE any setTimeout backfill timers that would process these rows.
   try {
-    const resetFiles = db.prepare("UPDATE project_files SET embedding_status = 'pending' WHERE embedding_status = 'in_progress'").run();
-    const resetSessions = db.prepare("UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE embedding_status = 'in_progress'").run();
+    // CP-stm-086 audit S2: index resets take the write lock with a short wait. When another
+    // window holds it, the reset is skipped (logged below); stuck rows wait for a later start.
+    const resetFiles = withShortBusyWait(db, () => db.prepare("UPDATE project_files SET embedding_status = 'pending' WHERE embedding_status = 'in_progress'").run());
+    const resetSessions = withShortBusyWait(db, () => db.prepare("UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE embedding_status = 'in_progress'").run());
     if (resetFiles.changes > 0 || resetSessions.changes > 0) {
       samsDebug.info('plugin', 'Reset stuck in_progress embeddings', { files: resetFiles.changes, sessions: resetSessions.changes });
     }
-  } catch { /* tables may not exist on first run */ }
+  } catch (err) {
+    // Tables may not exist on first run; or the write lock was busy (audit S2).
+    if (isSqliteBusy(err)) samsDebug.warn('plugin', 'Stuck in_progress reset skipped: write lock busy');
+  }
 
   // Reset stuck/failed state entry embeddings — every startup is a fresh retry opportunity
   try {
@@ -679,7 +685,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     projectRoot: projectPath,
     onRuntimeReady: () => publishSamsRuntimeReadiness(projectPath),
     // CP-stm-086 D7: maintenance Task 5 starts the background run; it receives no provider.
-    startSessionIndexRun: (trigger) => sessionIndexRunner.start(trigger),
+    startSessionIndexRun: (trigger, options) => sessionIndexRunner.start(trigger, options),
     // CP-stm-086 D8/D14: backup jobs belong to this instance; disposal terminates their Workers.
     backupOwner: instanceOwner,
     backgroundSignal: backgroundAbort.signal,

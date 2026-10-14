@@ -38,6 +38,7 @@ import {
   BACKUP_MARKER_MAX_AGE_MS,
   BACKUP_TEMP_MAX_AGE_MS,
 } from '../constants.js';
+import { tryBeginImmediate } from '../core/short-busy.js';
 
 // ─── Types ──────────────────────────────────────────────────
 
@@ -261,8 +262,11 @@ export function evaluateBackupAdmission(db: Database, now: number = Date.now()):
  * Re-check admission and, when admitted, write both markers - all in one short
  * `BEGIN IMMEDIATE` transaction, so two processes cannot both claim.
  */
-export function claimBackupMarker(db: Database, jobId: string, now: number = Date.now()): BackupAdmission {
-  db.exec('BEGIN IMMEDIATE');
+export function claimBackupMarker(db: Database, jobId: string, now: number = Date.now()): BackupAdmission | 'busy' {
+  // CP-stm-086 audit S2: the claim runs on OpenCode's thread at the first reply, so it takes
+  // the lock with a short wait. When another connection holds it, nothing is claimed and the
+  // project part waits for the next trigger.
+  if (!tryBeginImmediate(db)) return 'busy';
   try {
     const admission = evaluateBackupAdmission(db, now);
     if (admission === 'admitted') {

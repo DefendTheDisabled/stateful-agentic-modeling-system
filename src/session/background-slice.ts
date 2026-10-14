@@ -51,6 +51,19 @@ export interface SliceController {
   yield(): Promise<void>;
   /** Yield only when the budget is spent. */
   maybeYield(): Promise<void>;
+  /**
+   * End the current slice and sleep `ms` (a back-off after a deferred write, audit S2), then
+   * start the next slice and check the abort signal. Never call it with a transaction open.
+   */
+  backoff(ms: number): Promise<void>;
+  /**
+   * Before an await that frees the thread (an embedding call, a mutex wait): close the current
+   * slice's work into the stats, so the awaited time is neither counted as work nor rested for
+   * (GPT audit: it was charged twice). Call `resume()` after the await.
+   */
+  pause(): void;
+  /** After such an await: start a fresh slice, then check the abort signal. */
+  resume(): void;
   /** Throw SliceAbortedError if the run was aborted. */
   throwIfAborted(): void;
   /** Close the current slice into the stats (end of run). */
@@ -78,8 +91,14 @@ export function createSliceController(options: SliceControllerOptions = {}): Sli
   const stats: SliceStats = { slices: 0, longestSliceMs: 0, slicesOver50Ms: 0, workMs: 0, restMs: 0 };
   let sliceStart = now();
   let finished = false;
+  let paused = false;
 
   const closeSlice = (): number => {
+    if (paused) {
+      // Already closed by pause(): the time since is an await, not work.
+      paused = false;
+      return 0;
+    }
     const worked = Math.max(0, now() - sliceStart);
     stats.slices += 1;
     stats.workMs += worked;
@@ -109,6 +128,25 @@ export function createSliceController(options: SliceControllerOptions = {}): Sli
       if (controller.shouldYield()) await controller.yield();
       else throwIfAborted();
     },
+    pause() {
+      if (!paused) {
+        closeSlice();
+        paused = true;
+      }
+    },
+    resume() {
+      paused = false;
+      sliceStart = now();
+      throwIfAborted();
+    },
+    async backoff(ms: number) {
+      closeSlice();
+      const restStart = now();
+      await sleep(Math.max(1, Math.ceil(ms)));
+      stats.restMs += Math.max(0, now() - restStart);
+      sliceStart = now();
+      throwIfAborted();
+    },
     throwIfAborted,
     finish() {
       if (!finished) {
@@ -119,4 +157,52 @@ export function createSliceController(options: SliceControllerOptions = {}): Sli
     },
   };
   return controller;
+}
+
+/**
+ * CP-stm-086 audit S2 — back-off for writes deferred on a busy write lock. Waits grow from
+ * `initialMs` to `maxMs` (doubling); after `maxTotalMs` of waiting the caller gives up and the
+ * next trigger (start, maintenance) tries again. Waiting is a sleep, never a blocked thread.
+ */
+export interface BusyBackoff {
+  readonly deferrals: number;
+  readonly waitedMs: number;
+  readonly gaveUp: boolean;
+  /** Sleep before a retry. False when the total wait is spent (give up). */
+  wait(): Promise<boolean>;
+  /** A write succeeded: the next deferral starts from `initialMs` again. */
+  succeeded(): void;
+}
+
+export const BUSY_BACKOFF_INITIAL_MS = 100;
+export const BUSY_BACKOFF_MAX_MS = 5_000;
+export const BUSY_BACKOFF_MAX_TOTAL_MS = 120_000;
+
+export function createBusyBackoff(
+  slicer: SliceController,
+  options: { initialMs?: number; maxMs?: number; maxTotalMs?: number } = {},
+): BusyBackoff {
+  const initialMs = options.initialMs ?? BUSY_BACKOFF_INITIAL_MS;
+  const maxMs = options.maxMs ?? BUSY_BACKOFF_MAX_MS;
+  const maxTotalMs = options.maxTotalMs ?? BUSY_BACKOFF_MAX_TOTAL_MS;
+  let delay = initialMs;
+  const state = { deferrals: 0, waitedMs: 0, gaveUp: false };
+  return {
+    get deferrals() { return state.deferrals; },
+    get waitedMs() { return state.waitedMs; },
+    get gaveUp() { return state.gaveUp; },
+    async wait() {
+      state.deferrals++;
+      if (state.waitedMs >= maxTotalMs) {
+        state.gaveUp = true;
+        return false;
+      }
+      const ms = Math.min(delay, Math.max(1, maxTotalMs - state.waitedMs));
+      await slicer.backoff(ms);
+      state.waitedMs += ms;
+      delay = Math.min(delay * 2, maxMs);
+      return true;
+    },
+    succeeded() { delay = initialMs; },
+  };
 }

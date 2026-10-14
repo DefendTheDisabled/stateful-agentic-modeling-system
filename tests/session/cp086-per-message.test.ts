@@ -118,14 +118,45 @@ describe('CP-stm-086 R2 — plan tests', () => {
     }
   });
 
+  /**
+   * Audit C6: every SQL literal in the source that names session_content_fts, whatever its
+   * alias or column order. A statement is key-based when its WHERE clause names `session_id`
+   * or `message_id` (UNINDEXED in the FTS table); the SELECT/INSERT column lists may.
+   */
+  function ftsLiterals(source: string): string[] {
+    const literals = source.match(/`[^`]*`|'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"/g) ?? [];
+    return literals.map(l => l.slice(1, -1)).filter(l => /\bsession_content_fts\b/.test(l));
+  }
+  function isKeyed(sql: string): boolean {
+    const where = sql.split(/\bWHERE\b/i).slice(1).join(' WHERE ');
+    return /\b(?:\w+\.)?(session_id|message_id)\b/.test(where);
+  }
+
   test('no key-based statement on session_content_fts remains in session-embeddings.ts', () => {
-    const keyed = /session_content_fts\s+WHERE\s+session_id\b/;
-    // Calibration: the 19d18de texts match.
-    expect(keyed.test(OLD_FTS_KEY_COUNT)).toBe(true);
-    expect(keyed.test(OLD_FTS_KEY_DELETE)).toBe(true);
-    expect(keyed.test(SESSION_INDEX_SQL.ftsRowById)).toBe(false);
-    const source = readFileSync(SRC_FILE, 'utf8');
-    expect(keyed.test(source)).toBe(false);
+    // Calibration: the 19d18de texts, an aliased form and a reordered form all count as keyed.
+    for (const old of [
+      OLD_FTS_KEY_COUNT,
+      OLD_FTS_KEY_DELETE,
+      'SELECT f.rowid FROM session_content_fts f WHERE f.session_id = ?',
+      'DELETE FROM session_content_fts WHERE message_id = ? AND session_id = ?',
+    ]) expect({ old, keyed: isKeyed(old) }).toEqual({ old, keyed: true });
+    // ... and the row-id statements do not (their SELECT lists name the key columns).
+    expect(isKeyed(SESSION_INDEX_SQL.ftsRowById)).toBe(false);
+    expect(isKeyed(SESSION_INDEX_SQL.ftsInsert)).toBe(false);
+
+    const literals = ftsLiterals(readFileSync(SRC_FILE, 'utf8'));
+    expect(literals.length).toBeGreaterThan(5); // anti-vacuity: the extractor finds the statements
+    expect(literals.filter(isKeyed)).toEqual([]);
+  });
+
+  test('every inline FTS read or delete in session-embeddings.ts plans as a row-id lookup', () => {
+    const statements = ftsLiterals(readFileSync(SRC_FILE, 'utf8'))
+      .map(s => s.trim())
+      .filter(s => /^(SELECT|DELETE)\b/i.test(s) && !s.includes('${'));
+    expect(statements.length).toBeGreaterThan(3);
+    for (const sql of statements) {
+      expect({ sql, fullScan: isFtsFullScan(plan(samsDb, sql)) }).toEqual({ sql, fullScan: false });
+    }
   });
 
   test('text parts are read through part(message_id, id) in both modes', () => {

@@ -56,7 +56,7 @@ export interface BackupLaunchRequest {
   testExitAfterStep?: BackupStep | null;
 }
 
-export type BackupPartLaunch = 'launched' | 'not_requested' | 'in_flight' | 'marker' | 'backoff' | 'marker_write_failed';
+export type BackupPartLaunch = 'launched' | 'not_requested' | 'in_flight' | 'marker' | 'backoff' | 'busy' | 'marker_write_failed';
 
 export type BackupLaunchStatus =
   | 'started'
@@ -64,6 +64,8 @@ export type BackupLaunchStatus =
   | 'skipped_in_flight'
   | 'skipped_marker'
   | 'skipped_backoff'
+  /** The write lock was busy at the marker claim (audit S2); the next trigger retries. */
+  | 'skipped_busy'
   | 'skipped_disposed'
   | 'skipped_marker_write_failed'
   | 'worker_start_failed';
@@ -97,6 +99,7 @@ function skippedStatus(parts: BackupLaunch['parts']): BackupLaunchStatus {
   if (reasons.includes('in_flight')) return 'skipped_in_flight';
   if (reasons.includes('marker')) return 'skipped_marker';
   if (reasons.includes('backoff')) return 'skipped_backoff';
+  if (reasons.includes('busy')) return 'skipped_busy';
   if (reasons.includes('marker_write_failed')) return 'skipped_marker_write_failed';
   return 'skipped_nothing_due';
 }
@@ -137,7 +140,8 @@ export function launchBackupJob(request: BackupLaunchRequest): BackupLaunch {
           projectLease = null;
           parts.project = admission === 'in_flight' ? 'marker'
             : admission === 'backoff' ? 'backoff'
-              : 'marker_write_failed';
+              : admission === 'busy' ? 'busy'
+                : 'marker_write_failed';
         }
       }
     }

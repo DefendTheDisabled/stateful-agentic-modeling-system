@@ -207,14 +207,45 @@ describe('CP-stm-086 recheck N4 — the batch cursor is safe at same-millisecond
     expect(indexedMessageCount(samsDb, 'ses_tie')).toBe(6);
   });
 
-  test('the integer cursor key stays a plain integer (rollback to 19d18de parses it)', async () => {
+  function rawCursor(): { integer: string; companion: unknown } {
+    const get = (key: string) => samsDb.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get(key)!.value;
+    return { integer: get(SESSION_EMBEDDING_CURSOR_KEY), companion: JSON.parse(get(SESSION_EMBEDDING_CURSOR_ID_KEY)) };
+  }
+
+  test('the integer cursor key stays a plain integer; a stop inside a group writes it one ms back (audit C1)', async () => {
     seedTieGroup(3);
+    // Page [msg_before, msg_tie_0] is full, so the 5000 group may continue past it.
     await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN, batchSize: 2 });
-    const raw = samsDb.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get(SESSION_EMBEDDING_CURSOR_KEY)!.value;
-    expect(raw).toMatch(/^\d+$/);
-    expect(parseInt(raw, 10)).toBe(5_000);
-    const companion = JSON.parse(samsDb.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get(SESSION_EMBEDDING_CURSOR_ID_KEY)!.value);
-    expect(companion).toEqual({ t: 5_000, id: 'msg_tie_0' });
+    const split = rawCursor();
+    expect(split.integer).toMatch(/^\d+$/);
+    expect(parseInt(split.integer, 10)).toBe(4_999);
+    expect(split.companion).toEqual({ t: 5_000, id: 'msg_tie_0' });
+    // This build resumes exactly after msg_tie_0 ...
+    expect(readSessionBatchCursor(samsDb)).toEqual({ time: 5_000, id: 'msg_tie_0' });
+    // ... and an older build (19d18de: `time_created > cursor`) re-reads the whole group, skipping none.
+    const oldBuildNext = sessionDb.query<{ id: string }, [number]>(
+      "SELECT id FROM message WHERE session_id = 'ses_tie' AND time_created > ? ORDER BY time_created, id"
+    ).all(parseInt(split.integer, 10)).map(r => r.id);
+    expect(oldBuildNext).toEqual(['msg_tie_0', 'msg_tie_1', 'msg_tie_2', 'msg_after']);
+  });
+
+  test('a stop where the group is known complete writes the message time itself (audit C1)', async () => {
+    seedTieGroup(3);
+    // A page that is not full ends at msg_after (5001): nothing at 5001 follows it.
+    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN, batchSize: 50 });
+    const done = rawCursor();
+    expect(parseInt(done.integer, 10)).toBe(5_001);
+    expect(done.companion).toEqual({ t: 5_001, id: 'msg_after' });
+    expect(readSessionBatchCursor(samsDb)).toEqual({ time: 5_001, id: 'msg_after' });
+  });
+
+  test('CALIBRATION (audit C1) - with the integer at t, an older build skips the rest of a split group', () => {
+    seedTieGroup(3);
+    // What 90b429d..be9f737 wrote after the same split: integer 5000.
+    const oldBuildNext = sessionDb.query<{ id: string }, [number]>(
+      "SELECT id FROM message WHERE session_id = 'ses_tie' AND time_created > ? ORDER BY time_created, id"
+    ).all(5_000).map(r => r.id);
+    expect(oldBuildNext).toEqual(['msg_after']); // msg_tie_1 and msg_tie_2 skipped
   });
 
   test('a legacy integer-only cursor resumes AT its time; a stale companion is ignored', () => {
@@ -309,6 +340,54 @@ describe('CP-stm-086 GPT recheck A6 — no position map survives a yield', () =>
     expect(indexedMessageCount(samsDb, 'ses_a6')).toBe(5);
   });
 
+  test('a deletion between slices: the semantic and the project-scoped routes return the right message too (audit C6)', async () => {
+    const provider = new GatedProvider();
+    let clock = 0;
+    const slicer = createSliceController({ budgetMs: 1, now: () => (clock += 5), sleep: async () => {} });
+    for (let n = 0; n < 50; n++) {
+      const r = indexSessionBatchSync({ sessionDb, samsDb, embeddingProvider: provider, vecAvailable: VEC_AVAILABLE, projectId: PROJECT_IDS.MAIN, batchSize: 50, slicer });
+      if (r.fetched === 0) break;
+      if (n === 0) sessionDb.exec("DELETE FROM part WHERE message_id = 'msg_a6_1'; DELETE FROM message WHERE id = 'msg_a6_1'");
+    }
+    const { sessionSearch, sessionSearchWithProject, sessionRead } = await import('../../src/session/session-access.js');
+
+    // Project-scoped route: the project's sams.db opened by path, read-only, keyword only.
+    const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { tmpdir } = await import('node:os');
+    const dir = mkdtempSync(join(tmpdir(), 'cp086-c6-'));
+    const samsDbPath = join(dir, 'sams.db');
+    writeFileSync(samsDbPath, samsDb.serialize());
+    const resolved = {
+      scope: 'single' as const, projectPath: '/p', samsDbPath, samsProjectUuid: 'cp086-c6',
+      opencodeProjectId: PROJECT_IDS.MAIN, projectName: 'cp086-c6',
+    };
+    try {
+      for (const [id, expectedPosition] of [['msg_a6_2', 1], ['msg_a6_3', 2], ['msg_a6_4', 3]] as const) {
+        const n = id.slice(-1);
+        const scoped = await sessionSearchWithProject(sessionDb, samsDb, null, { query: `number${n}`, session_id: 'ses_a6', limit: 5 }, resolved, null);
+        const hit = scoped.find(h => h.content_excerpt?.includes(`number${n}`));
+        expect({ id, route: 'project', position: hit?.message_index }).toEqual({ id, route: 'project', position: expectedPosition });
+        expect(sessionRead(sessionDb, { session_id: 'ses_a6', offset: hit!.message_index, limit: 1 })[0]?.message_id).toBe(id);
+      }
+    } finally {
+      try { rmSync(dir, { recursive: true, force: true }); } catch { /* Windows may hold the file briefly */ }
+    }
+
+    if (!VEC_AVAILABLE) return;
+    // Semantic route: vectors for every row, then a query whose vector is the message's own.
+    await drainPendingSessionEmbeddings({ samsDb, embeddingProvider: provider, slicer: createSliceController() });
+    for (const [id, expectedPosition] of [['msg_a6_2', 1], ['msg_a6_3', 2], ['msg_a6_4', 3]] as const) {
+      const n = id.slice(-1);
+      const text = `unique a6 text number${n}`;
+      const hits = await sessionSearch(sessionDb, samsDb, provider, { query: text, session_id: 'ses_a6', limit: 5 });
+      const hit = hits.find(h => h.content_excerpt?.includes(`number${n}`));
+      expect({ id, route: 'semantic', position: hit?.message_index, vector: hit?.match_type !== 'keyword' })
+        .toEqual({ id, route: 'semantic', position: expectedPosition, vector: true });
+      expect(sessionRead(sessionDb, { session_id: 'ses_a6', offset: hit!.message_index, limit: 1 })[0]?.message_id).toBe(id);
+    }
+  });
+
   test('a session moved out of the project between slices is not indexed further', () => {
     runSlices(n => {
       if (n === 1) sessionDb.exec(`UPDATE session SET project_id = '${PROJECT_IDS.OTHER}' WHERE id = 'ses_a6'`);
@@ -398,7 +477,9 @@ describe('CP-stm-086 D12/D6 — the background run is sliced and keeps the threa
     const summary = lastRun(samsDb)!;
     expect(summary.outcome).toBe('complete');
     expect(summary.batch.consumed).toBe(total);
-    expect(summary.batch.slices).toBeGreaterThan(5);
+    expect(summary.batch.slices).toBeGreaterThan(1);
+    // Audit S1: one fetch per page (512), plus the final empty fetch.
+    expect(summary.batch.fetches).toBeLessThanOrEqual(Math.ceil(total / 512) + 1);
     // Responsiveness: no gap near the reconciliation block above; bounded by ~a slice.
     expect(maxGapMs).toBeLessThan(100);
     expect(ticks).toBeGreaterThan(10);
@@ -642,5 +723,315 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 D7 — maintenance returns while the
     });
     expect(result.tasks_run).toContain('session_indexing_backfill:deferred_state_queue');
     expect(indexedMessageCount(samsDb, SESSION_IDS.S1)).toBe(0);
+  });
+});
+
+// ─── Audit S1: production session counts ──────────────────────
+
+/** Count executions of one SQL text through `db.query(sql).all(...)` (old and new code alike). */
+function countingSessionDb(db: Database, sql: string): { db: Database; count: () => number } {
+  let count = 0;
+  const proxy = new Proxy(db, {
+    get(target, prop) {
+      if (prop === 'query') {
+        return (text: string) => {
+          const statement = target.query(text);
+          if (text !== sql) return statement;
+          return new Proxy(statement, {
+            get(st, p) {
+              if (p === 'all') return (...args: unknown[]) => { count++; return (st.all as (...a: unknown[]) => unknown)(...args); };
+              const value = Reflect.get(st, p, st);
+              return typeof value === 'function' ? value.bind(st) : value;
+            },
+          });
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  return { db: proxy as Database, count: () => count };
+}
+
+describe('CP-stm-086 audit S1 - the candidate fetch is paid per page, not per slice', () => {
+  test('3,000 sessions: one fetch per 512-message page; nothing skipped', async () => {
+    const raw = createOpenCodeTestDb();
+    raw.exec(`
+      CREATE INDEX message_session_time_created_id_idx ON message(session_id, time_created, id);
+      CREATE INDEX part_message_id_id_idx ON part(message_id, id);
+      CREATE INDEX part_session_idx ON part(session_id);`);
+    raw.prepare('INSERT INTO project (id, worktree) VALUES (?, ?)').run(PROJECT_IDS.MAIN, '/p');
+    const sessions = 3_000;
+    let total = 0;
+    raw.exec('BEGIN');
+    for (let s = 0; s < sessions; s++) {
+      const sid = `ses_prod_${String(s).padStart(5, '0')}`;
+      insertSession(raw, sid);
+      for (let m = 0; m < 2; m++) {
+        insertTextMessage(raw, sid, `msg_prod_${s}_${m}`, m ? 'assistant' : 'user', 1_000_000 + s * 7 + m, `production-count message ${s} ${m}`);
+        total++;
+      }
+    }
+    raw.exec('COMMIT');
+    const samsDb = createTestDb().db;
+    seedProjectMeta(samsDb);
+    ensureSessionFTS(samsDb);
+    const { SESSION_BATCH_SQL } = await import('../../src/session/session-embeddings.js');
+    const counted = countingSessionDb(raw, SESSION_BATCH_SQL.candidates);
+    try {
+      const runner = createSessionIndexRunner({
+        samsDb, sessionDb: counted.db, dbPath: uniqueDbPath(), projectId: PROJECT_IDS.MAIN, vecAvailable: false,
+        embeddingProvider: null, owner: createOwnerToken('s1'), signal: new AbortController().signal,
+      });
+      expect(runner.start('startup')).toBe('background_started');
+      await runner.whenIdle();
+      expect(indexedMessageCount(samsDb)).toBe(total);
+      // Old code refetched every slice: ~total/32 fetches, each one seek per session.
+      expect(counted.count()).toBeLessThanOrEqual(Math.ceil(total / 512) + 1);
+      const summary = lastRun(samsDb)!;
+      expect(summary.batch.fetches).toBe(counted.count());
+      expect(summary.batch.consumed).toBe(total);
+      // Every page is worked through (at least one write transaction per non-empty page).
+      expect(summary.batch.slices).toBeGreaterThanOrEqual(summary.batch.fetches - 1);
+      expect(summary.batch.fetch_ms_max).toBeGreaterThan(0);
+    } finally {
+      raw.close();
+      cleanupDb(samsDb);
+    }
+  });
+});
+
+// ─── Audit C4: roles other than user and assistant are counted ─
+
+describe('CP-stm-086 audit C4 - the run counts roles outside D2 premise', () => {
+  test('a system-role message is consumed, not indexed, and counted', async () => {
+    const sessionDb = createOpenCodeTestDb();
+    sessionDb.prepare('INSERT INTO project (id, worktree) VALUES (?, ?)').run(PROJECT_IDS.MAIN, '/p');
+    insertSession(sessionDb, 'ses_roles');
+    insertTextMessage(sessionDb, 'ses_roles', 'msg_r0', 'user', 100, 'role check user');
+    sessionDb.prepare('INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)')
+      .run('msg_r1', 'ses_roles', 110, 110, JSON.stringify({ role: 'system' }));
+    insertTextMessage(sessionDb, 'ses_roles', 'msg_r2', 'assistant', 120, 'role check assistant');
+    const samsDb = createTestDb().db;
+    seedProjectMeta(samsDb);
+    ensureSessionFTS(samsDb);
+    try {
+      const runner = createSessionIndexRunner({
+        samsDb, sessionDb, dbPath: uniqueDbPath(), projectId: PROJECT_IDS.MAIN, vecAvailable: false,
+        embeddingProvider: null, owner: createOwnerToken('c4'), signal: new AbortController().signal,
+      });
+      runner.start('startup');
+      await runner.whenIdle();
+      const summary = lastRun(samsDb)!;
+      expect(summary.batch.consumed).toBe(3);
+      expect(summary.batch.other_roles).toBe(1);
+      expect(indexedMessageCount(samsDb, 'ses_roles')).toBe(2);
+    } finally {
+      sessionDb.close();
+      cleanupDb(samsDb);
+    }
+  });
+});
+
+// ─── Audit S4: deleted-session cleanup in the background run ──
+
+describe('CP-stm-086 audit S4 - orphan cleanup is a sliced step of the run', () => {
+  let sessionDb: Database;
+  let samsDb: Database;
+
+  beforeEach(async () => {
+    sessionDb = createOpenCodeTestDb();
+    sessionDb.prepare('INSERT INTO project (id, worktree) VALUES (?, ?)').run(PROJECT_IDS.MAIN, '/p');
+    sessionDb.prepare('INSERT INTO project (id, worktree) VALUES (?, ?)').run(PROJECT_IDS.OTHER, '/o');
+    for (const sid of ['ses_keep', 'ses_gone', 'ses_moved']) {
+      insertSession(sessionDb, sid);
+      for (let m = 0; m < 30; m++) insertTextMessage(sessionDb, sid, `${sid}_${m}`, m % 2 ? 'assistant' : 'user', 1_000 + m, `orphan fixture ${sid} ${m}`);
+    }
+    samsDb = createTestDb().db;
+    seedProjectMeta(samsDb);
+    ensureSessionFTS(samsDb);
+    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN, batchSize: 500 });
+    // Attribution rows on every index row (they must follow the deletions).
+    const { recordVectorAttribution } = await import('../../src/core/schema.js');
+    for (const { id } of samsDb.query<{ id: number }, []>('SELECT id FROM session_message_embeddings').all()) {
+      recordVectorAttribution(samsDb, 'vec_session_messages', id, 'cpu/q8', 'batch');
+    }
+    // OpenCode deletes one session; another moves to a different project.
+    sessionDb.exec("DELETE FROM part WHERE session_id = 'ses_gone'; DELETE FROM message WHERE session_id = 'ses_gone'; DELETE FROM session WHERE id = 'ses_gone'");
+    sessionDb.exec(`UPDATE session SET project_id = '${PROJECT_IDS.OTHER}' WHERE id = 'ses_moved'`);
+  });
+  afterEach(() => {
+    sessionDb.close();
+    cleanupDb(samsDb);
+  });
+
+  const rowsOf = (sid: string) => samsDb.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM session_message_embeddings WHERE session_id = ?').get(sid)!.c;
+  const ftsOf = (sid: string) => samsDb.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM session_content_fts WHERE session_id = ?').get(sid)!.c;
+  const attributionCount = () => samsDb.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM vector_attribution WHERE vec_table = 'vec_session_messages'").get()!.c;
+
+  test('a maintenance run deletes gone and moved sessions in slices; the live session is untouched', async () => {
+    expect(rowsOf('ses_gone')).toBe(30);
+    const runner = createSessionIndexRunner({
+      samsDb, sessionDb, dbPath: uniqueDbPath(), projectId: PROJECT_IDS.MAIN, vecAvailable: VEC_AVAILABLE,
+      embeddingProvider: null, owner: createOwnerToken('s4'), signal: new AbortController().signal,
+      // Tiny slices: the 60 deletions span several transactions.
+      sliceOptions: { budgetMs: 0.01 },
+    });
+    expect(runner.start('maintenance')).toBe('background_started');
+    // Nothing is deleted before the caller's turn ends: the run starts on a yield.
+    expect(rowsOf('ses_gone')).toBe(30);
+    await runner.whenIdle();
+    expect([rowsOf('ses_gone'), ftsOf('ses_gone'), rowsOf('ses_moved'), ftsOf('ses_moved')]).toEqual([0, 0, 0, 0]);
+    expect(rowsOf('ses_keep')).toBe(30);
+    expect(attributionCount()).toBe(30); // only the live session's attribution remains
+    const summary = lastRun(samsDb)!;
+    expect(summary.cleanup).toEqual({ ran: true, orphan_sessions: 2, deleted_rows: 60, deleted_sessions: 2 });
+    expect(summary.slices.count).toBeGreaterThan(3);
+  });
+
+  test('a startup run does not clean up; a cleanup-only run does nothing else', async () => {
+    const base = {
+      samsDb, sessionDb, projectId: PROJECT_IDS.MAIN, vecAvailable: VEC_AVAILABLE,
+      embeddingProvider: null, signal: new AbortController().signal,
+    };
+    const startup = createSessionIndexRunner({ ...base, dbPath: uniqueDbPath(), owner: createOwnerToken('s4a') });
+    startup.start('startup');
+    await startup.whenIdle();
+    expect(rowsOf('ses_gone')).toBe(30);
+    expect(lastRun(samsDb)!.cleanup.ran).toBe(false);
+
+    insertTextMessage(sessionDb, 'ses_keep', 'ses_keep_new', 'user', 5_000, 'a message after the cursor');
+    const cleanupOnly = createSessionIndexRunner({ ...base, dbPath: uniqueDbPath(), owner: createOwnerToken('s4b') });
+    expect(cleanupOnly.start('maintenance', { cleanupOnly: true })).toBe('background_started');
+    await cleanupOnly.whenIdle();
+    const summary = lastRun(samsDb)!;
+    expect(summary.steps).toBe('cleanup_only');
+    expect(summary.cleanup.deleted_rows).toBe(60);
+    expect(summary.batch.fetches).toBe(0);
+    expect(rowsOf('ses_keep')).toBe(30); // the new message waits for a full run
+  });
+
+  test('maintenance Task 6 awaits nothing: it reports the run and returns with the rows still present', async () => {
+    const calls: Array<[string, unknown]> = [];
+    const runner = createSessionIndexRunner({
+      samsDb, sessionDb, dbPath: uniqueDbPath(), projectId: PROJECT_IDS.MAIN, vecAvailable: VEC_AVAILABLE,
+      embeddingProvider: null, owner: createOwnerToken('s4m'), signal: new AbortController().signal,
+    });
+    const result = await runProgrammaticMaintenance(samsDb, 20, {
+      sessionDb, vecAvailable: VEC_AVAILABLE, opencodeProjectId: PROJECT_IDS.MAIN, budgetMs: 10_000,
+      startSessionIndexRun: (trigger, options) => { calls.push([trigger, options]); return runner.start(trigger, options); },
+    });
+    expect(result.tasks_run).toContain('session_indexing_backfill:background_started');
+    expect(result.tasks_run).toContain('session_orphan_cleanup:in_session_index_run');
+    expect(rowsOf('ses_gone')).toBe(30); // nothing deleted on the awaited path
+    await runner.whenIdle();
+    expect(rowsOf('ses_gone')).toBe(0);
+    expect(calls).toEqual([['maintenance', undefined]]);
+  });
+});
+
+// ─── GPT audit (be9f737): fractional times, disposal after an all-null call, BEGIN faults ─
+
+describe('CP-stm-086 GPT audit - fractional time_created never repeats a message', () => {
+  test('imported fractional times (and a fractional tie) progress and index once', async () => {
+    const sessionDb = createOpenCodeTestDb();
+    sessionDb.prepare('INSERT INTO project (id, worktree) VALUES (?, ?)').run(PROJECT_IDS.MAIN, '/p');
+    insertSession(sessionDb, 'ses_frac');
+    insertTextMessage(sessionDb, 'ses_frac', 'msg_f0', 'user', 1_000.5, 'fractional zero');
+    insertTextMessage(sessionDb, 'ses_frac', 'msg_f1', 'assistant', 1_000.5, 'fractional one');
+    insertTextMessage(sessionDb, 'ses_frac', 'msg_f2', 'user', 1_001.25, 'fractional two');
+    const samsDb = createTestDb().db;
+    seedProjectMeta(samsDb);
+    ensureSessionFTS(samsDb);
+    try {
+      const fetched: number[] = [];
+      for (let i = 0; i < 6; i++) {
+        const r = indexSessionBatchSync({ sessionDb, samsDb, embeddingProvider: null, projectId: PROJECT_IDS.MAIN, batchSize: 1 });
+        fetched.push(r.fetched);
+        if (r.fetched === 0) break;
+      }
+      // be9f737 rounded the cursor down and refetched msg_f0 forever: 1, 1, 1, 1, 1, 1.
+      expect(fetched).toEqual([1, 1, 1, 0]);
+      expect(indexedMessageCount(samsDb, 'ses_frac')).toBe(3);
+      expect(readSessionBatchCursor(samsDb)).toEqual({ time: 1_001.25, id: 'msg_f2' });
+    } finally {
+      sessionDb.close();
+      cleanupDb(samsDb);
+    }
+  });
+});
+
+describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 GPT audit - the drain after disposal, BEGIN faults and await accounting', () => {
+  let sessionDb: Database;
+  let samsDb: Database;
+
+  beforeEach(async () => {
+    sessionDb = createOpenCodeTestDb();
+    seedOpenCodeData(sessionDb, { includeSystemMessage: false });
+    samsDb = createTestDb().db;
+    seedProjectMeta(samsDb);
+    ensureSessionFTS(samsDb);
+    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN });
+    samsDb.exec("UPDATE session_message_embeddings SET embedding_status = 'pending'");
+  });
+  afterEach(() => {
+    if (samsDb.inTransaction) samsDb.exec('ROLLBACK');
+    sessionDb.close();
+    cleanupDb(samsDb);
+  });
+
+  const count = (status: string) => samsDb.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM session_message_embeddings WHERE embedding_status = ?').get(status)!.c;
+
+  test('an all-null call that returns after disposal writes nothing and records no summary', async () => {
+    const provider = new GatedProvider();
+    provider.allNull = true;
+    provider.hold();
+    const abort = new AbortController();
+    const runner = createSessionIndexRunner({
+      samsDb, sessionDb, dbPath: uniqueDbPath(), projectId: PROJECT_IDS.MAIN, vecAvailable: true,
+      embeddingProvider: provider, owner: createOwnerToken('null-dispose'), signal: abort.signal,
+    });
+    expect(runner.start('startup')).toBe('background_started');
+    await provider.entered;
+    abort.abort();
+    provider.release();
+    await runner.whenIdle();
+    expect(lastRun(samsDb)).toBeNull();
+    expect(count('complete')).toBe(0);
+    expect(count('failed')).toBe(0);
+  });
+
+  test('a BEGIN fault in the vector write: no foreign rollback, a typed write failure, no rejection', async () => {
+    const provider = new GatedProvider();
+    provider.hold();
+    const drained = drainPendingSessionEmbeddings({ samsDb, embeddingProvider: provider, slicer: createSliceController() });
+    await provider.entered;
+    // Another owner's transaction is open on this connection when the write tries to begin.
+    samsDb.exec('BEGIN');
+    samsDb.exec("INSERT INTO project_meta (key, value) VALUES ('cp086_foreign_tx', '1')");
+    provider.release();
+    const result = await drained; // be9f737: rejected ("cannot start a transaction within a transaction")
+    expect(result.writeFailed).toBe(true);
+    expect(result.embedded).toBe(0);
+    // The foreign transaction is still open and intact; SAMS rolled nothing back.
+    expect(samsDb.inTransaction).toBe(true);
+    expect(samsDb.query<{ value: string }, []>("SELECT value FROM project_meta WHERE key = 'cp086_foreign_tx'").get()?.value).toBe('1');
+    samsDb.exec('COMMIT');
+    expect(count('complete')).toBe(0);
+  });
+
+  test('time spent awaiting the embedding call is neither slice work nor rested for', async () => {
+    const provider = new GatedProvider();
+    provider.hold();
+    const slicer = createSliceController();
+    const drained = drainPendingSessionEmbeddings({ samsDb, embeddingProvider: provider, slicer, maxPasses: 1 });
+    await provider.entered;
+    await sleep(400);
+    provider.release();
+    await drained;
+    const stats = slicer.finish();
+    // be9f737 counted the 400 ms await as work in one slice, then rested at least as long.
+    expect(stats.longestSliceMs).toBeLessThan(200);
+    expect(stats.restMs).toBeLessThan(200);
   });
 });

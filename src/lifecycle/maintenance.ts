@@ -12,7 +12,6 @@
 import { Database } from 'bun:sqlite';
 import type { MaintenanceResult, EmbeddingProvider } from '../types.js';
 import { ENTRY_TYPES, isActiveEntryType } from '../types.js';
-import { cleanupOrphanedEmbeddings } from '../session/index.js';
 import type { SessionIndexRunStarter } from '../session/index.js';
 import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../files/indexer.js';
 import {
@@ -308,6 +307,9 @@ export async function runProgrammaticMaintenance(
     tasksSkipped.push('embedding_backfill');
   }
 
+  // CP-stm-086 audit S4: Task 6 knows whether Task 5 started a run (which includes the cleanup).
+  let sessionRunStarted = false;
+
   // ─── Task 5: Session indexing backfill (§5.8, §7.6.1) ─────
   // ⚠ Lower priority than actionable state embedding backlog; failed rows are not retried here
   // ⚠ FTS5 indexing proceeds regardless of embedding model; vec0 requires model
@@ -347,6 +349,7 @@ export async function runProgrammaticMaintenance(
             // starter was bound to. Reconciliation is not called (D16).
             const started = options.startSessionIndexRun('maintenance');
             tasksRun.push(`session_indexing_backfill:${started}`);
+            sessionRunStarted = started === 'background_started';
           }
         } else {
           tasksRun.push('session_indexing_backfill:deferred_state_queue');
@@ -369,9 +372,19 @@ export async function runProgrammaticMaintenance(
     const sessionDb = options?.sessionDb ?? null;
     if (sessionDb && db) {
       try {
-        const vecAvailable = options?.vecAvailable ?? false;
-        const orphanResult = cleanupOrphanedEmbeddings(sessionDb, db, vecAvailable, options?.opencodeProjectId);
-        tasksRun.push(`session_orphan_cleanup:${orphanResult.deletedRows}d/${orphanResult.deletedSessions.length}s`);
+        // CP-stm-086 audit S4: the cleanup is a sliced step of the session-index background
+        // run, not an awaited transaction here. A run Task 5 started (or found running)
+        // already includes it; otherwise (Task 5 deferred) start a cleanup-only run.
+        if (sessionRunStarted) {
+          tasksRun.push('session_orphan_cleanup:in_session_index_run');
+        } else if (!options?.opencodeProjectId) {
+          tasksRun.push('session_orphan_cleanup:skipped_no_project_id');
+        } else if (!options?.startSessionIndexRun) {
+          tasksRun.push('session_orphan_cleanup:skipped_no_run_starter');
+        } else {
+          const started = options.startSessionIndexRun('maintenance', { cleanupOnly: true });
+          tasksRun.push(`session_orphan_cleanup:${started}`);
+        }
       } catch {
         tasksRun.push('session_orphan_cleanup:error');
       }
