@@ -755,6 +755,184 @@ function indexNormalizedSessionMessage(options: {
 
 // ─── Batch Processing Pipeline ─────────────────────────────────
 
+// ─── Batch cursor (CP-stm-086 recheck N4) ──────────────────────
+
+/** Integer `time_created` of the last message the batch path consumed. */
+export const SESSION_EMBEDDING_CURSOR_KEY = 'session_embedding_cursor';
+/**
+ * Tie-break companion: `{"t": <time>, "id": <message id>}` of that same message. Valid only
+ * while `t` equals the integer key, so a writer that updates the integer alone (older code)
+ * cannot leave a stale id behind.
+ */
+export const SESSION_EMBEDDING_CURSOR_ID_KEY = 'session_embedding_cursor_id';
+
+export interface SessionBatchCursor {
+  time: number;
+  /** '' sorts before every message id, so a legacy cursor resumes AT its time, not after. */
+  id: string;
+}
+
+export function readSessionBatchCursor(samsDb: Database): SessionBatchCursor {
+  const timeRow = samsDb.query<{ value: string }, [string]>(
+    `SELECT value FROM project_meta WHERE key = ?`
+  ).get(SESSION_EMBEDDING_CURSOR_KEY);
+  const parsedTime = timeRow ? parseInt(timeRow.value, 10) : 0;
+  const time = Number.isFinite(parsedTime) ? parsedTime : 0;
+
+  let id = '';
+  const idRow = samsDb.query<{ value: string }, [string]>(
+    `SELECT value FROM project_meta WHERE key = ?`
+  ).get(SESSION_EMBEDDING_CURSOR_ID_KEY);
+  if (idRow) {
+    try {
+      const parsed = JSON.parse(idRow.value) as { t?: unknown; id?: unknown };
+      if (parsed.t === time && typeof parsed.id === 'string') id = parsed.id;
+    } catch { /* invalid companion = absent */ }
+  }
+  return { time, id };
+}
+
+/**
+ * Write both cursor keys. The integer key stays a plain integer string: 19d18de and earlier
+ * read it with `parseInt` and query `time_created > cursor`, so a rollback keeps working (it
+ * only loses the tie-break, which is the old behavior).
+ */
+function writeSessionBatchCursor(samsDb: Database, cursor: SessionBatchCursor): void {
+  const upsert = samsDb.query<void, [string, string]>(`
+    INSERT INTO project_meta (key, value, modified_at) VALUES (?, ?, datetime('now'))
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, modified_at = excluded.modified_at
+  `);
+  upsert.run(SESSION_EMBEDDING_CURSOR_KEY, String(Math.trunc(cursor.time)));
+  upsert.run(SESSION_EMBEDDING_CURSOR_ID_KEY, JSON.stringify({ t: Math.trunc(cursor.time), id: cursor.id }));
+}
+
+/**
+ * Batch catch-up candidates after the cursor, by `(time_created, id)`. Index-only: the
+ * covering `message(session_id, time_created, id)` index serves both the range and the sort,
+ * so the fetch never reads message JSON; the role and notice marker are read per consumed
+ * message by primary key.
+ */
+const BATCH_CANDIDATES_SQL = `
+  SELECT m.id AS message_id, m.session_id, m.time_created
+  FROM message m
+  WHERE (m.time_created, m.id) > (?, ?)
+    AND m.session_id IN (SELECT id FROM session WHERE project_id = ?)
+  ORDER BY m.time_created ASC, m.id ASC
+  LIMIT ?`;
+const BATCH_CANDIDATES_UNSCOPED_SQL = `
+  SELECT m.id AS message_id, m.session_id, m.time_created
+  FROM message m
+  WHERE (m.time_created, m.id) > (?, ?)
+  ORDER BY m.time_created ASC, m.id ASC
+  LIMIT ?`;
+
+export const SESSION_BATCH_SQL = Object.freeze({
+  candidates: BATCH_CANDIDATES_SQL,
+  candidatesUnscoped: BATCH_CANDIDATES_UNSCOPED_SQL,
+});
+
+export interface SessionBatchSliceResult {
+  /** Messages whose text was indexed (or found already indexed). */
+  processed: number;
+  /** FTS rows written. */
+  ftsIndexed: number;
+  /** Candidates fetched after the cursor. */
+  fetched: number;
+  /** Candidates consumed (the cursor moved past them), at most `fetched`. */
+  consumed: number;
+}
+
+/**
+ * One batch of the catch-up, synchronously, in ONE write transaction: fetch up to `batchSize`
+ * candidates after the `(time_created, id)` cursor, index each (insert-ignore), advance the
+ * cursor past every consumed candidate — textless, non-indexable and notices included (CP-040)
+ * — and commit. With a `slicer`, the transaction ends once the slice budget is spent (after
+ * at least one candidate), so the background run holds the thread ~20 ms per slice.
+ *
+ * Recheck N4: the cursor carries the last message id, so a fetch limit or a budget commit
+ * that splits a same-millisecond group never skips the rest of it, and a group larger than
+ * one batch still makes progress.
+ */
+export function indexSessionBatchSync(options: {
+  sessionDb: Database;
+  samsDb: Database;
+  embeddingProvider: EmbeddingProvider | null;
+  vecAvailable?: boolean;
+  projectId?: string | null;
+  batchSize?: number;
+  slicer?: SliceController;
+}): SessionBatchSliceResult {
+  const { sessionDb, samsDb, embeddingProvider, slicer } = options;
+  const vecAvailable = options.vecAvailable ?? false;
+  const batchSize = options.batchSize ?? SESSION_EMBED_BATCH_SIZE;
+  const result: SessionBatchSliceResult = { processed: 0, ftsIndexed: 0, fetched: 0, consumed: 0 };
+
+  if (options.projectId === null) {
+    samsDebug.warn('session-embeddings', 'indexSessionBatchSync called with null projectId — refusing to index unscoped');
+    return result;
+  }
+
+  const cursor = readSessionBatchCursor(samsDb);
+  const candidates = options.projectId
+    ? sessionDb.query<{ message_id: string; session_id: string; time_created: number }, [number, string, string, number]>(
+      BATCH_CANDIDATES_SQL
+    ).all(cursor.time, cursor.id, options.projectId, batchSize)
+    : sessionDb.query<{ message_id: string; session_id: string; time_created: number }, [number, string, number]>(
+      BATCH_CANDIDATES_UNSCOPED_SQL
+    ).all(cursor.time, cursor.id, batchSize);
+  result.fetched = candidates.length;
+  if (candidates.length === 0) return result;
+
+  const indexCache: MessageIndexCache = { sessionMessageIndices: new Map() };
+  let last: SessionBatchCursor | null = null;
+
+  samsDb.exec('BEGIN IMMEDIATE');
+  try {
+    for (const msg of candidates) {
+      // CP-040 audit fix: the cursor moves past every fetched candidate, even textless ones.
+      last = { time: msg.time_created, id: msg.message_id };
+      result.consumed++;
+
+      // Role and notice marker by primary key. CP-stm-078 §4.9: a stored notice is not
+      // conversation; it keeps its place in message positions.
+      const info = getIndexableMessageInfo(sessionDb, msg.message_id);
+      if (info) {
+        // Batch extraction intentionally preserves historical behavior: all non-empty text
+        // parts are indexable, including older assistant rows whose text lacks `time.end`.
+        const textParts = getMessageTextParts(sessionDb, msg.session_id, msg.message_id, info.role, 'batch');
+        // CP-stm-086 D3: trimmed like real time and reconciliation, so the three paths store
+        // one text form and no later pass re-embeds the whitespace difference.
+        const fullText = textParts.join('\n').trim();
+        if (fullText.length > 0) {
+          const messageIndex = resolveSessionMessageIndex(sessionDb, msg.session_id, msg.message_id, indexCache);
+          const indexed = indexNormalizedSessionMessage({
+            samsDb,
+            sessionId: msg.session_id,
+            messageIndex,
+            role: info.role,
+            fullText,
+            embeddingProvider,
+            vecAvailable,
+            mode: 'insert-ignore',
+            manageTransaction: false,
+          });
+          result.ftsIndexed += indexed.ftsIndexed;
+          result.processed++;
+        }
+      }
+
+      if (slicer?.shouldYield()) break;
+    }
+
+    if (last) writeSessionBatchCursor(samsDb, last);
+    samsDb.exec('COMMIT');
+  } catch (txErr) {
+    samsDb.exec('ROLLBACK');
+    throw txErr;
+  }
+  return result;
+}
+
 /**
  * Process a batch of session messages for indexing (§3.21).
  *
@@ -802,111 +980,20 @@ export async function processSessionBatch(options: {
   let ftsIndexed = 0;
 
   try {
-    // Step 1: Get the cursor — last processed timestamp (ms since epoch)
-    const cursorRow = samsDb.query<{ value: string }, [string]>(
-      `SELECT value FROM project_meta WHERE key = ?`
-    ).get('session_embedding_cursor');
-
-    const cursor = cursorRow ? parseInt(cursorRow.value, 10) : 0;
-
-    // Step 2: Query unprocessed messages from OpenCode DB (oldest unprocessed first)
-    // ⚠ Must be ASC order so cursor advances monotonically — DESC with > cursor
-    //   would skip all older messages after the first batch (audit fix: GPT HIGH #4).
-    // ⚠ Project scoping via session.project_id JOIN (audit fix: GPT HIGH #5).
-    // Only user and assistant roles
-    const projectFilter = options.projectId
-      ? 'AND m.session_id IN (SELECT id FROM session WHERE project_id = ?)'
-      : '';
-    const messagesSql = `
-      SELECT
-        m.id AS message_id,
-        m.session_id,
-        json_extract(m.data, '$.role') AS role,
-        json_extract(m.data, '$.notice') IS NOT NULL AS is_notice,
-        m.time_created
-      FROM message m
-      WHERE m.time_created > ?
-        AND json_extract(m.data, '$.role') IN ('user', 'assistant')
-        ${projectFilter}
-      ORDER BY m.time_created ASC, m.id ASC
-      LIMIT ?
-    `;
-
-    const msgParams: (number | string)[] = [cursor];
-    if (options.projectId) msgParams.push(options.projectId);
-    msgParams.push(batchSize);
-
-    const messages = sessionDb.query<RawMessageRow, (number | string)[]>(messagesSql)
-      .all(...msgParams);
-
-    const fetched = messages.length;
-    if (messages.length === 0) return { processed: 0, embedded: 0, ftsIndexed: 0, fetched: 0 };
-
-    const indexCache: MessageIndexCache = { sessionMessageIndices: new Map() };
-
-    // Track the max time_created we process for cursor update
-    let maxTimestamp = cursor;
-
-    // Process each message
-    samsDb.exec('BEGIN IMMEDIATE');
-    try {
-      for (const msg of messages) {
-        // CP-040 audit fix: Always advance cursor past fetched messages, even textless ones.
-        // Without this, textless user/assistant messages stall the cursor and cause the
-        // full backfill loop to re-fetch the same batch up to MAX_BATCHES times.
-        if (msg.time_created > maxTimestamp) {
-          maxTimestamp = msg.time_created;
-        }
-
-        const role = toIndexableRole(msg.role);
-        if (!role) continue;
-
-        // CP-stm-078 §4.9: a stored notice is not conversation. The cursor has already
-        // advanced past it above; it keeps its place in message positions.
-        if (msg.is_notice) continue;
-
-        // Batch extraction intentionally preserves historical behavior: all
-        // non-empty text parts are indexable, including older assistant rows
-        // whose stored text lacks `time.end`.
-        const textParts = getMessageTextParts(sessionDb, msg.session_id, msg.message_id, role, 'batch');
-
-        if (textParts.length === 0) continue;
-
-        // CP-stm-086 D3: trimmed like real time and reconciliation, so the three paths store
-        // one text form and no later pass re-embeds the whitespace difference.
-        const fullText = textParts.join('\n').trim();
-        if (fullText.length === 0) continue;
-        const messageIndex = resolveSessionMessageIndex(sessionDb, msg.session_id, msg.message_id, indexCache);
-
-        const indexed = indexNormalizedSessionMessage({
-          samsDb,
-          sessionId: msg.session_id,
-          messageIndex,
-          role,
-          fullText,
-          embeddingProvider,
-          vecAvailable,
-          mode: 'insert-ignore',
-          manageTransaction: false,
-        });
-        ftsIndexed += indexed.ftsIndexed;
-
-        processed++;
-      }
-
-      // Update cursor
-      if (maxTimestamp > cursor) {
-        samsDb.exec(`
-          INSERT OR REPLACE INTO project_meta (key, value, modified_at)
-          VALUES ('session_embedding_cursor', '${maxTimestamp}', datetime('now'))
-        `);
-      }
-
-      samsDb.exec('COMMIT');
-    } catch (txErr) {
-      samsDb.exec('ROLLBACK');
-      throw txErr;
-    }
+    // CP-stm-086: fetch, index and cursor in one synchronous transaction (see
+    // indexSessionBatchSync); the background run calls the same core in time-bounded slices.
+    const slice = indexSessionBatchSync({
+      sessionDb,
+      samsDb,
+      embeddingProvider,
+      vecAvailable,
+      projectId: options.projectId,
+      batchSize,
+    });
+    processed = slice.processed;
+    ftsIndexed = slice.ftsIndexed;
+    const fetched = slice.fetched;
+    if (fetched === 0) return { processed: 0, embedded: 0, ftsIndexed: 0, fetched: 0 };
 
     // Step 6: Generate embeddings outside transaction (async, potentially slow)
     // ⚠ Embedding MUST be done outside transaction to avoid holding write lock (HM-02-001 pattern)
@@ -1350,6 +1437,21 @@ export async function reconcileMissingSessionMessages(options: {
  * the same pending rows and waste GPU cycles on redundant work.
  */
 let embeddingInProgress = false;
+/** CP-stm-086 D12 step 5: background drains wait for the mutex instead of skipping. */
+const embeddingMutexWaiters: Array<() => void> = [];
+
+function releaseEmbeddingMutex(): void {
+  embeddingInProgress = false;
+  const next = embeddingMutexWaiters.shift();
+  if (next) next();
+}
+
+async function acquireEmbeddingMutexWaiting(): Promise<void> {
+  while (embeddingInProgress) {
+    await new Promise<void>(resolve => embeddingMutexWaiters.push(resolve));
+  }
+  embeddingInProgress = true;
+}
 
 /**
  * Embed pending session message chunks into vec0 (async helper, batched — CP-025).
@@ -1371,8 +1473,58 @@ export async function embedPendingChunks(
   try {
     return await _embedPendingChunksInner(samsDb, embeddingProvider, limit, slicer);
   } finally {
-    embeddingInProgress = false;
+    releaseEmbeddingMutex();
   }
+}
+
+export interface PendingDrainResult {
+  passes: number;
+  embedded: number;
+  /** Rows still `pending` when the drain stopped. */
+  pendingRemaining: number;
+}
+
+/**
+ * CP-stm-086 D12 step 5 — drain the pending backlog in the background.
+ *
+ * Unlike `embedPendingChunks`, it WAITS for the per-process drain mutex rather than skipping,
+ * and loops pass after pass until nothing is pending or a pass embeds nothing (all-null
+ * provider, per-item failures, or only stale claims), so the backlog D10 freed drains in one
+ * run without needing new messages. Each pass's writes are sliced (`writeSessionVectorResults`);
+ * the embedding call itself is async (the broker), and the drain checks abort between passes.
+ */
+export async function drainPendingSessionEmbeddings(options: {
+  samsDb: Database;
+  embeddingProvider: EmbeddingProvider;
+  slicer: SliceController;
+  passSize?: number;
+  maxPasses?: number;
+}): Promise<PendingDrainResult> {
+  const { samsDb, embeddingProvider, slicer } = options;
+  const passSize = options.passSize ?? EMBEDDING_MAX_BATCH_SIZE;
+  const maxPasses = options.maxPasses ?? Number.POSITIVE_INFINITY;
+  const result: PendingDrainResult = { passes: 0, embedded: 0, pendingRemaining: 0 };
+
+  while (result.passes < maxPasses) {
+    slicer.throwIfAborted();
+    await acquireEmbeddingMutexWaiting();
+    let embedded: number;
+    try {
+      slicer.throwIfAborted();
+      embedded = await _embedPendingChunksInner(samsDb, embeddingProvider, passSize, slicer);
+    } finally {
+      releaseEmbeddingMutex();
+    }
+    result.passes++;
+    result.embedded += embedded;
+    if (embedded === 0) break;
+    await slicer.maybeYield();
+  }
+
+  result.pendingRemaining = samsDb.query<{ c: number }, []>(
+    `SELECT COUNT(*) AS c FROM session_message_embeddings WHERE embedding_status = 'pending'`
+  ).get()?.c ?? 0;
+  return result;
 }
 
 async function _embedPendingChunksInner(
@@ -1490,6 +1642,11 @@ async function writeSessionVectorResults(
   slicer: SliceController,
 ): Promise<SessionVectorWriteResult> {
   const result: SessionVectorWriteResult = { embedded: 0, failed: 0, stale: 0, ok: true };
+  if (slicer.signal?.aborted) {
+    // Disposed while the embedding call was out: write nothing to a closing database.
+    for (const row of rows) releaseSessionEmbeddingClaim(samsDb, row.id);
+    slicer.throwIfAborted();
+  }
   let next = 0;
   while (next < rows.length) {
     const txStart = next;
@@ -1524,11 +1681,20 @@ async function writeSessionVectorResults(
             tx.stale++;
           }
         } else {
-          // Per-item failure (provider-confirmed null)
-          samsDb.query<void, [number]>(
-            `UPDATE session_message_embeddings SET embedding_status = 'failed' WHERE id = ? AND embedding_status = 'in_progress'`
-          ).run(row.id);
-          tx.failed++;
+          // Per-item failure (provider-confirmed null). GPT recheck A1: the same D10
+          // predicates as a success — the row still exists and still holds the text that
+          // failed — so a changed row is re-queued, never marked failed for text it no
+          // longer has; and only our own in_progress claim is touched.
+          const fts = samsDb.query<{ content: string }, [number]>(`SELECT content FROM session_content_fts WHERE rowid = ?`).get(row.id);
+          if (fts && fts.content === row.content) {
+            samsDb.query<void, [number]>(
+              `UPDATE session_message_embeddings SET embedding_status = 'failed' WHERE id = ? AND embedding_status = 'in_progress'`
+            ).run(row.id);
+            tx.failed++;
+          } else {
+            releaseSessionEmbeddingClaim(samsDb, row.id);
+            tx.stale++;
+          }
         }
         next++;
       } while (next < rows.length && !slicer.shouldYield());

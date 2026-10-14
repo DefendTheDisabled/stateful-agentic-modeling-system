@@ -65,7 +65,9 @@ import type { SamsConfig } from './config.js';
 import { createOpenCodeTools } from './tools.js';
 import { createWriteToolConfigHook } from './config-hook.js';
 import { installTemplates, logInstallResults, resolveOpenCodeConfigDir } from './installer.js';
-import { indexSessionPart, processSessionBatch, reconcileMissingSessionMessages, resolveOpenCodeProjectId, resolveOpenCodeDbPath, getLatestUserAgent, getSessionParentStatus } from '../session/index.js';
+import { indexSessionPart, createSessionIndexRunner, resolveOpenCodeProjectId, resolveOpenCodeDbPath, getLatestUserAgent, getSessionParentStatus } from '../session/index.js';
+import type { SessionIndexRunner } from '../session/index.js';
+import { createOwnerToken, releaseSingleFlightOwner } from '../core/single-flight-registry.js';
 import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../files/indexer.js';
 import { backfillStateEntryEmbeddings, reconcileStateEntryEmbeddingStatus } from '../lifecycle/state-entry-backfill.js';
 import { createLivenessState, probeSessionPipeline } from './liveness.js';
@@ -137,6 +139,12 @@ export interface SAMSPluginState {
   sessionPipeline: SessionPipelineState;
   /** Plugin initialized flag */
   initialized: boolean;
+  /** CP-stm-086 D14: this instance's owner token in the realm single-flight registry. */
+  owner?: string;
+  /** CP-stm-086 D14: aborted first at shutdown; background runs stop at their next slice. */
+  backgroundAbort?: AbortController;
+  /** CP-stm-086 D12: the session-index background run bound to this instance. */
+  sessionIndexRunner?: SessionIndexRunner | null;
 }
 
 /** Module-level singleton state */
@@ -539,10 +547,27 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   }
 
   // ─── Session Indexing Pipeline Init (§2.7 step 5c) ─
-  // ⚠ Seed cursor if first run, then run initial backfill to catch up on historical sessions.
+  // ⚠ Seed cursor if first run; the session-index background run then catches up on
+  //   messages from before this instance started (CP-stm-086 D12, stage A).
   // ⚠ Real-time indexing handles new messages via event-driven indexSessionPart().
-  // ⚠ This startup backfill catches sessions from before this OpenCode instance started.
   // ⚠ FTS5 indexing proceeds regardless of embedding model; vec0 requires model.
+  // CP-stm-086 D14: one owner token and one disposal signal per plugin instance.
+  const instanceOwner = createOwnerToken('sams-plugin');
+  const backgroundAbort = new AbortController();
+  // §7.2c: the session-index run is fire-and-forget behind a timer and maintenance's
+  // starter, with no turn waiting on it → background class.
+  const sessionIndexEmbedding = backgroundEmbeddingProvider;
+  const sessionIndexRunner: SessionIndexRunner = createSessionIndexRunner({
+    samsDb: db,
+    sessionDb,
+    dbPath,
+    projectId: opencodeProjectId,
+    vecAvailable: vecLoaded,
+    embeddingProvider: sessionIndexEmbedding,
+    sessionPipeline,
+    owner: instanceOwner,
+    signal: backgroundAbort.signal,
+  });
   if (sessionDb && db) {
     try {
       const cursor = db.query<{ value: string }, []>(
@@ -555,83 +580,20 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
         ).run();
       }
 
-      // Startup backfill: process ALL pending session messages from before this instance started.
-      // CP-040: Full drain loop (not single-batch) with project scoping and fail-closed guard.
-      // Deferred to avoid blocking plugin init — same pattern as file indexing (CP-022.13).
-      const backfillDb = db;
-      const backfillSessionDb = sessionDb;
-      // §7.2c: STARTUP session drain → background. Fire-and-forget behind a setTimeout, with
-      // no turn waiting on it, so it must not consume the foreground reservation §4.7 keeps
-      // for interactive work.
-      const backfillEmbedding = backgroundEmbeddingProvider;
-      const backfillVec = vecLoaded;
-      setTimeout(async () => {
-        // CP-040: Fail-closed — no project ID means no session indexing
-        if (!opencodeProjectId) {
+      // CP-stm-086 D12/D7: start the background run (sliced batch catch-up, then the pending
+      // drain) and await nothing. It replaces the former synchronous batch loop and the
+      // CP-059 reconciliation call here (D16: reconciliation is off until stage B).
+      setTimeout(() => {
+        const started = sessionIndexRunner.start('startup');
+        if (started === 'skipped_no_project_id') {
           samsDebug.warn('plugin', 'Session backfill skipped — no OpenCode project ID');
-          return;
-        }
-        // S3: skip startup session backfill when the V1/V2 pipeline has diverged (log once).
-        if (sessionPipeline.status === 'v2-suspected') {
+        } else if (started === 'skipped_v2_suspected') {
           if (!sessionPipeline.indexingSkipLogged) {
             sessionPipeline.indexingSkipLogged = true;
             samsDebug.warn('liveness', 'Skipping startup session backfill — V1/V2 pipeline divergence (v2-suspected)');
           }
-          return;
-        }
-        try {
-          const MAX_BATCHES = 200; // Safety cap — mirrors state entry backfill pattern
-          let totalProcessed = 0;
-          let totalFts = 0;
-          let totalEmbedded = 0;
-          let batchCount = 0;
-          let batch;
-          do {
-            batch = await processSessionBatch({
-              sessionDb: backfillSessionDb,
-              samsDb: backfillDb,
-              embeddingProvider: backfillEmbedding,
-              batchSize: 128,
-              vecAvailable: backfillVec,
-              projectId: opencodeProjectId,
-            });
-            totalProcessed += batch.processed;
-            totalFts += batch.ftsIndexed;
-            totalEmbedded += batch.embedded;
-            batchCount++;
-            // Yield between batches to avoid monopolizing DB
-            if (batch.fetched > 0) await new Promise(r => setTimeout(r, 50));
-          } while (batch.fetched > 0 && batchCount < MAX_BATCHES);
-
-          // CP-059: cursor-independent bounded repair for messages that may have
-          // been skipped behind session_embedding_cursor (e.g. user text without
-          // time.end or text parts that appeared after a cursor-advancing batch).
-          const repaired = await reconcileMissingSessionMessages({
-            sessionDb: backfillSessionDb,
-            samsDb: backfillDb,
-            embeddingProvider: backfillEmbedding,
-            batchSize: 128,
-            scanLimit: 2000,
-            vecAvailable: backfillVec,
-            projectId: opencodeProjectId,
-          });
-
-          if (totalProcessed > 0 || repaired.indexed > 0) {
-            samsDebug.info('plugin', 'Startup session backfill complete', {
-              processed: totalProcessed,
-              ftsIndexed: totalFts,
-              embedded: totalEmbedded + repaired.embedded,
-              batches: batchCount,
-              hitCap: batchCount >= MAX_BATCHES,
-              repaired: repaired.indexed,
-              repairScanned: repaired.scanned,
-              repairFtsIndexed: repaired.ftsIndexed,
-            });
-          }
-        } catch (err) {
-          samsDebug.warn('plugin', 'Startup session backfill failed (non-fatal)', {
-            error: err instanceof Error ? err.message : String(err),
-          });
+        } else {
+          samsDebug.debug('plugin', 'Startup session-index run', { started });
         }
       }, 100); // Small delay to let plugin init complete first
     } catch (err) {
@@ -768,6 +730,8 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     },
     projectRoot: projectPath,
     onRuntimeReady: () => publishSamsRuntimeReadiness(projectPath),
+    // CP-stm-086 D7: maintenance Task 5 starts the background run; it receives no provider.
+    startSessionIndexRun: (trigger) => sessionIndexRunner.start(trigger),
   });
 
   // ─── System Instruction Handler (§2.6) ────────
@@ -970,6 +934,9 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     resolvedConfig,
     sessionPipeline,
     initialized: true,
+    owner: instanceOwner,
+    backgroundAbort,
+    sessionIndexRunner,
   };
 
   pluginState = state;
@@ -1005,6 +972,15 @@ export function shutdownPlugin(state?: SAMSPluginState): void {
   // shutdown removes only its marker so other roots in the same process remain
   // isolated. Publication from successful hooks is intentionally a later phase.
   clearSamsRuntimeReadiness(s.projectPath);
+
+  // CP-stm-086 D14 shutdown order: (1) abort background runs — each stops at its next
+  // slice, with nothing open; (2) terminate backup Workers; (3) release this instance's
+  // registry entries, so a surviving instance in the process starts work at its next
+  // trigger; then the existing session flush, TRUNCATE checkpoint and closes.
+  try { s.backgroundAbort?.abort(); } catch { /* ignore */ }
+  if (s.owner) {
+    try { releaseSingleFlightOwner(s.owner); } catch { /* ignore */ }
+  }
 
   // 0. Stop file watcher
   if (s.fileWatcher) {

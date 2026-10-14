@@ -12,7 +12,8 @@
 import { Database } from 'bun:sqlite';
 import type { MaintenanceResult, EmbeddingProvider } from '../types.js';
 import { ENTRY_TYPES, isActiveEntryType } from '../types.js';
-import { processSessionBatch, reconcileMissingSessionMessages, cleanupOrphanedEmbeddings } from '../session/index.js';
+import { cleanupOrphanedEmbeddings } from '../session/index.js';
+import type { SessionIndexRunStarter } from '../session/index.js';
 import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../files/indexer.js';
 import {
   backfillStateEntryEmbeddings,
@@ -88,6 +89,12 @@ export interface MaintenanceOptions {
    * task (Task 5) is skipped (V1 reads are stale) — all other maintenance tasks are unaffected.
    */
   sessionPipelineStatus?: SessionPipelineStatus;
+  /**
+   * CP-stm-086 D7: starts the session-index background run, bound by the plugin to the
+   * BACKGROUND embedding provider. A starter, not a provider: maintenance stays
+   * class-agnostic (CP-063 §7.2c). Absent → Task 5 reports `skipped_no_run_starter`.
+   */
+  startSessionIndexRun?: SessionIndexRunStarter | null;
 }
 
 // ─── Row types ────────────────────────────────────────────────
@@ -327,34 +334,19 @@ export async function runProgrammaticMaintenance(
         }
 
         if (stateQueueEmpty) {
-          const embeddingProvider = options?.embeddingProvider ?? null;
-          const vecAvailable = options?.vecAvailable ?? false;
           // CP-040: Fail-closed — skip session indexing without project ID
           const opcProjectId = options?.opencodeProjectId;
           if (!opcProjectId) {
             tasksRun.push('session_indexing_backfill:skipped_no_project_id');
+          } else if (!options?.startSessionIndexRun) {
+            tasksRun.push('session_indexing_backfill:skipped_no_run_starter');
           } else {
-            const result = await processSessionBatch({
-              sessionDb,
-              samsDb: db,
-              embeddingProvider,
-              batchSize: 10,
-              vecAvailable,
-              projectId: opcProjectId,
-            });
-            const repaired = await reconcileMissingSessionMessages({
-              sessionDb,
-              samsDb: db,
-              embeddingProvider,
-              batchSize: 10,
-              scanLimit: 200,
-              vecAvailable,
-              projectId: opcProjectId,
-            });
-            tasksRun.push(
-              `session_indexing_backfill:${result.processed}p/${result.ftsIndexed}f/${result.embedded + repaired.embedded}e` +
-              `/repair:${repaired.indexed}r/${repaired.scanned}s/${repaired.ftsIndexed}f`
-            );
+            // CP-stm-086 D7: start the session-index background run (or find it running)
+            // and return. Nothing here awaits session work: the batch catch-up and its
+            // embedding drain run sliced in the background on the background provider the
+            // starter was bound to. Reconciliation is not called (D16).
+            const started = options.startSessionIndexRun('maintenance');
+            tasksRun.push(`session_indexing_backfill:${started}`);
           }
         } else {
           tasksRun.push('session_indexing_backfill:deferred_state_queue');

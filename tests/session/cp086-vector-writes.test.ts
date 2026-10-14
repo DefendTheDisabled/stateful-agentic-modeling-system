@@ -19,6 +19,7 @@ import {
   processSessionBatch,
   indexSessionPart,
   embedPendingChunks,
+  drainPendingSessionEmbeddings,
 } from '../../src/session/session-embeddings.js';
 import { createSliceController } from '../../src/session/background-slice.js';
 import { createTestDb, createMigratedSchemaTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
@@ -278,6 +279,75 @@ for (const schema of SCHEMAS) {
     });
   });
 }
+
+/** Returns a malformed vector (wrong dimension) for the second item: vec0 rejects that write. */
+class SecondWriteFailsProvider extends GatedProvider {
+  override async embedDocumentBatchAttributed(texts: string[]): Promise<ReportedEmbeddings> {
+    const vectors = texts.map((t, i) => (i === 1 ? new Float32Array(3) : vectorFor(t)));
+    return { vectors, bindings: vectors.map(() => 'cpu/q8') } as unknown as ReportedEmbeddings;
+  }
+}
+
+describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 GPT recheck A1 — progress is committed progress', () => {
+  let sessionDb: Database;
+  let samsDb: Database;
+
+  beforeEach(async () => {
+    sessionDb = createOpenCodeTestDb();
+    seedOpenCodeData(sessionDb, { includeSystemMessage: false });
+    samsDb = createTestDb().db;
+    seedProjectMeta(samsDb);
+    ensureSessionFTS(samsDb);
+    // Two user messages (real time indexes user text without time.end).
+    await realTime(sessionDb, samsDb, null, 'part_005', SESSION_IDS.S2, 'msg_005');
+    await realTime(sessionDb, samsDb, null, 'part_007', SESSION_IDS.S2, 'msg_007');
+    samsDb.exec("UPDATE session_message_embeddings SET embedding_status = 'pending'");
+  });
+  afterEach(() => {
+    sessionDb.close();
+    cleanupDb(samsDb);
+  });
+
+  test('the second write fails after the first succeeded: zero vectors, zero progress, the drain stops', async () => {
+    const ids = indexedIds(samsDb);
+    expect(ids).toHaveLength(2);
+    const unsliced = () => createSliceController({ budgetMs: 1e9 });
+    // The first claimed row (newest) gets a valid vector, the second a malformed one.
+    expect(await embedPendingChunks(samsDb, new SecondWriteFailsProvider(), 50, unsliced())).toBe(0);
+    for (const id of ids) expect({ id, status: status(samsDb, id), vectors: vecCount(samsDb, id) }).toEqual({ id, status: 'pending', vectors: 0 });
+
+    // The outer drain sees no committed progress and stops after one pass (no retry loop).
+    const drained = await drainPendingSessionEmbeddings({ samsDb, embeddingProvider: new SecondWriteFailsProvider(), slicer: unsliced() });
+    expect(drained).toEqual({ passes: 1, embedded: 0, pendingRemaining: 2 });
+  });
+
+  test('CONTROL — valid vectors through the same path complete', async () => {
+    const drained = await drainPendingSessionEmbeddings({
+      samsDb, embeddingProvider: new GatedProvider(), slicer: createSliceController({ budgetMs: 1e9 }),
+    });
+    expect(drained).toEqual({ passes: 2, embedded: 2, pendingRemaining: 0 });
+    for (const id of indexedIds(samsDb)) expect(vecCount(samsDb, id)).toBe(1);
+  });
+
+  test('a per-item null for text that has since changed re-queues the row instead of failing it', async () => {
+    // Item 0 gets a null result, item 1 a vector (so the all-null path is not taken).
+    const provider = new GatedProvider();
+    provider.mode = 'per-item-null';
+    provider.hold();
+    const drain = embedPendingChunks(samsDb, provider, 50);
+    await provider.entered;
+    // Both rows' text changes while the embed is out.
+    for (const id of indexedIds(samsDb)) {
+      samsDb.prepare('UPDATE session_content_fts SET content = ? WHERE rowid = ?').run(`changed under the claim ${id}`, id);
+    }
+    provider.release();
+    expect(await drain).toBe(0);
+    // The null was for text the row no longer holds: re-queued, not failed (19d18de: failed).
+    for (const id of indexedIds(samsDb)) {
+      expect({ id, status: status(samsDb, id), vectors: vecCount(samsDb, id) }).toEqual({ id, status: 'pending', vectors: 0 });
+    }
+  });
+});
 
 describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 recheck N3 — the drain commits and yields between slices', () => {
   let sessionDb: Database;

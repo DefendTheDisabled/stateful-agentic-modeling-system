@@ -76,6 +76,7 @@ import {
   readMigrationStatus,
 } from './lifecycle-authority.js';
 import { isAuthoredUserMessage, isStoredNotice, isUserWrittenTextPart } from '../session/notice-marker.js';
+import type { SessionIndexRunStarter } from '../session/session-index-run.js';
 
 /** CP-stm-076: per-process sequence that makes injection message IDs unique. */
 let injectionMessageSequence = 0;
@@ -219,6 +220,11 @@ export interface MessageHandlerDeps {
   sessionPipeline?: SessionPipelineState;
   /** Publish process-local readiness only after a successful adopted hook. */
   onRuntimeReady?: () => void;
+  /**
+   * CP-stm-086 D7: starts the session-index background run. `plugin/index.ts` binds it to the
+   * BACKGROUND embedding provider; maintenance receives the starter, never a provider.
+   */
+  startSessionIndexRun?: SessionIndexRunStarter | null;
 }
 
 // ─── MessageHandler ─────────────────────────────────────────
@@ -1280,6 +1286,7 @@ export class MessageHandler {
           sessionOrphanCloser: this.deps.sessionManager,  // CP-044
           config: this.deps.resolvedConfig,  // CP-050: passive decay authority
           sessionPipelineStatus: this.deps.sessionPipeline?.status,  // S3: skip session indexing if v2-suspected
+          startSessionIndexRun: this.deps.startSessionIndexRun,  // CP-stm-086 D7
         },
       );
     } catch (err) {

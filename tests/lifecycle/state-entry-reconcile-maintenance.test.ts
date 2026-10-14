@@ -17,6 +17,8 @@ import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { applySchema } from '../../src/core/schema.js';
 import { cleanupDb, createTestDb, seedProjectMeta } from '../fixtures/test-helpers.js';
 import { createOpenCodeTestDb, PROJECT_IDS, seedOpenCodeData } from '../session/session-test-helpers.js';
+import { createSessionIndexRunner } from '../../src/session/session-index-run.js';
+import { createOwnerToken } from '../../src/core/single-flight-registry.js';
 
 let db: Database;
 let vecAvailable: boolean;
@@ -237,16 +239,29 @@ describe('CP-stm-080 Part C — maintenance Task 4 reconciles false-complete row
     const sessionDb = createOpenCodeTestDb();
     seedOpenCodeData(sessionDb);
     try {
+      // CP-stm-086 D7: Task 5 starts the session-index background run and returns.
+      const runner = createSessionIndexRunner({
+        samsDb: db,
+        sessionDb,
+        dbPath: `memory-reconcile-${crypto.randomUUID()}`,
+        projectId: PROJECT_IDS.MAIN,
+        vecAvailable: true,
+        embeddingProvider: new MockEmbeddingProvider(),
+        owner: createOwnerToken('reconcile-maintenance-test'),
+        signal: new AbortController().signal,
+      });
       const result = await runProgrammaticMaintenance(db, 20, {
         embeddingProvider: new MockEmbeddingProvider(),
         sessionDb,
         opencodeProjectId: PROJECT_IDS.MAIN,
         vecAvailable: true,
         budgetMs: 10_000,
+        startSessionIndexRun: runner.start,
       });
 
       expect(result.tasks_run).not.toContain('session_indexing_backfill:deferred_state_queue');
-      expect(result.tasks_run.some(task => /^session_indexing_backfill:\d+p\//.test(task))).toBe(true);
+      expect(result.tasks_run).toContain('session_indexing_backfill:background_started');
+      await runner.whenIdle();
       const indexed = db.prepare('SELECT COUNT(*) AS c FROM session_message_embeddings').get() as { c: number };
       expect(indexed.c).toBeGreaterThan(0);
       expect(vectorBytes(blocker)).not.toBeNull();
