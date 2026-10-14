@@ -4,7 +4,7 @@ description: "SAMS backup status, recovery procedures, and restores. Load when a
 ---
 
 # SAMS Backup & Recovery
-Edited by: Partner-GPT 2026-10-11T16:23-05:00 — CP-stm-082 A4: generated-data scope, provider-dependent recovery time and active-current state backfill; invalidated-entry vectors are not automatically restored.
+Edited by: Partner-Opus 2026-10-14T17:16-05:00 — CP-stm-086 stage A: the backup runs in a background Worker; launch-marker keys, failed-attempt check and job temp files.
 
 ## Purpose
 
@@ -20,7 +20,8 @@ SAMS creates automated rotating full-snapshot backups of **irreplaceable SAMS-un
 
 Backup files are **Brotli compressed** (`.db.br` extension) for efficient storage. A typical 24MB uncompressed backup compresses to ~1.3MB (95% reduction). Stored at `{project_root}/.state/backups/`.
 
-**Triggers**: Every 5th primary session (when changes exist) + calendar ceiling (7 days max gap).
+**Triggers**: Every 5th primary session (when changes exist) + calendar ceiling (7 days max gap), plus a first backup when none exists. Federation triggers are checked independently.
+**Execution**: the copy runs in a background Worker launched after a primary session's first selection; nothing waits for it, and on a large database it takes minutes (CP-stm-086). A file ending `.<job id>.tmp` in the backups folder belongs to a running or interrupted job; later jobs remove such files once they are 24 hours old.
 **Rotation**: 10 backups retained, oldest deleted. Legacy uncompressed `.db` backups are also recognized during rotation for backward compatibility.
 
 ---
@@ -35,7 +36,8 @@ SELECT key, value FROM project_meta
 WHERE key IN (
   'last_backup_at', 'last_backup_session_index',
   'last_backup_change_counter', 'backup_change_counter',
-  'backup_count', 'primary_session_counter'
+  'backup_count', 'primary_session_counter',
+  'backup_started_at', 'backup_attempt_at'
 );
 ```
 
@@ -48,8 +50,12 @@ WHERE key IN (
 | `last_backup_change_counter` | Counter snapshot at last backup time |
 | `backup_count` | Lifetime total backups created |
 | `primary_session_counter` | Count of primary (non-subagent) sessions seen |
+| `backup_started_at` | `{"job_id","started_at"}` of the last launched job; removed when that job succeeds or finds nothing to copy, kept if it failed or was interrupted, ignored once 30 minutes old |
+| `backup_attempt_at` | Time of the last launch; a new job waits until it is 30 minutes old unless a backup has succeeded since |
 
 **Changes pending backup**: If `backup_change_counter > last_backup_change_counter`, state changes exist that haven't been backed up yet.
+
+**Last launch without a new backup**: `backup_attempt_at` later than `last_backup_at` means the last job is still running, failed, was interrupted, or found nothing to copy. A job that found nothing to copy removes its `backup_started_at`; one still present long after launch points to a failure or interruption — check the SAMS debug log.
 
 ### List backup files
 
