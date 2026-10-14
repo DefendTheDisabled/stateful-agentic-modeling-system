@@ -185,6 +185,21 @@ describe('CP-stm-085 A1 / E1 — addressed raw bodies and frozen event age', () 
     expect(cache.get('test-project:3')).toBe(T);
     expect(cache.get('test-project:4')).toBe(T);
   });
+
+  test('fractional event cache retains the UTC day on both sides of the Unix epoch', () => {
+    const beforeEpoch = '1969-12-31T23:59:59.9995Z';
+    const afterEpoch = '1970-01-01T00:00:00.0005Z';
+    const before = seed(1, { created: '1960-01-01 00:00:00' });
+    const after = seed(2, { created: '1960-01-01 00:00:00' });
+    history(before, 'content', beforeEpoch, 1);
+    history(after, 'content', afterEpoch, 1);
+    const cache = new Map<string, string | null>();
+    projectEntryEventDates(db, ['test-project:1', 'test-project:2'], T, cache);
+    expect(cache.get('test-project:1')).toBe('1969-12-31T23:59:59.999Z');
+    expect(cache.get('test-project:2')).toBe('1970-01-01T00:00:00.000Z');
+    expect(eventAgeDays(cache.get('test-project:1')!, T)).toBe(eventAgeDays(beforeEpoch, T));
+    expect(eventAgeDays(cache.get('test-project:2')!, T)).toBe(eventAgeDays(afterEpoch, T));
+  });
 });
 
 describe('CP-stm-085 A2 — actual replacement routes and strict delta boundary', () => {

@@ -66,6 +66,7 @@ export function projectEntryEventDates(
         latest = latest === null ? changed : Math.max(latest, changed);
       }
     }
-    cache.set(row.entry_id, latest === null ? null : new Date(latest).toISOString());
+    // Date clips toward zero; floor first to retain a pre-epoch event's UTC day.
+    cache.set(row.entry_id, latest === null ? null : new Date(Math.floor(latest)).toISOString());
   }
 }
