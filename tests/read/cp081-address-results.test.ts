@@ -795,9 +795,11 @@ describe('C2 negatives — identical to the same build with tuning.idLookup = fa
       ['no federation database at all', { cross_project: true }, null],
     ];
     for (const [label, extra, fed] of cases) {
-      const r = await expectOrdinary({ query: `${REMOTE_NAME}:${REMOTE_SEQ()}`, ...extra } as SearchInput, { fed, target: W.R.active });
+      // CP-stm-083 no longer supplies a home decoy to an unrelated named/group scope.
+      const nonEmpty = !extra.project_ids?.length && !extra.project_group;
+      const r = await expectOrdinary({ query: `${REMOTE_NAME}:${REMOTE_SEQ()}`, ...extra } as SearchInput, { fed, target: W.R.active, nonEmpty });
       expect({ label, wrong: r.ids.includes(W.R.active) }).toEqual({ label, wrong: false });
-      const byUuid = await expectOrdinary({ query: W.R.active, ...extra } as SearchInput, { fed, target: W.R.active });
+      const byUuid = await expectOrdinary({ query: W.R.active, ...extra } as SearchInput, { fed, target: W.R.active, nonEmpty });
       expect({ label, wrong: byUuid.ids.includes(W.R.active) }).toEqual({ label, wrong: false });
     }
   });
@@ -821,8 +823,9 @@ describe('C2 negatives — identical to the same build with tuning.idLookup = fa
 
   test('a name claimed by two registry projects fails closed — even when the request scope would single one out', async () => {
     for (const extra of [{ cross_project: true }, { project_ids: [DUP_A_UUID] }, { project_ids: [DUP_NAME] }]) {
-      const r = await expectOrdinary({ query: `${DUP_NAME}:5`, ...extra } as SearchInput, { target: [W.O.dupA, W.O.dupB] });
-      expect(r.ids.length).toBeGreaterThan(0);
+      const r = await expectOrdinary({ query: `${DUP_NAME}:5`, ...extra } as SearchInput,
+        { target: [W.O.dupA, W.O.dupB], nonEmpty: 'cross_project' in extra });
+      expect(r.out).toHaveProperty('sources'); // A rejected address is an ordinary reported search, never a second target lookup.
     }
   });
 

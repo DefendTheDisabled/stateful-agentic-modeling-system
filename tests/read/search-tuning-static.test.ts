@@ -38,16 +38,16 @@ test('CP-stm-081 static: injection CTE, scoring helpers and shared status multip
     .toBe('8ac35f701a71a563ea26fc8c2a8bea29ed426ab1b9b43f7d2da3dc3aed0036b7');
 });
 
-test('CP-stm-081 static: native/bridge sams_search input surfaces and SearchInput retain the exact B0 contract', () => {
+test('CP-stm-083 static: native/bridge sams_search input surfaces and SearchInput pin the new descriptions without exposing tuning', () => {
   const input = block('types.ts', /export interface SearchInput \{[\s\S]*?\n\}/);
   const native = text('plugin/tools.ts').split('  tools.sams_search = {')[1].split('    execute:')[0];
   const bridge = text('plugin/mcp-bridge.ts').split("      name: 'sams_search',")[1].split('      handler:')[0];
-  expect(hash(input)).toBe('78bf4545c8b78b7b71c16691c35c2f9f3dd8988f4b9281591428e436a13bfcc4');
-  // CP-stm-081 C7 rewrites the tool-level description line (tests/plugin/cp081-descriptions.test.ts); the pins are
-  // B0 325bf41's blocks without that one line, so every parameter and its description stay exactly B0's.
+  // CP-stm-083 C3 changes only scope descriptions and the SearchInput comment; all names/types stay fixed.
   const withoutDescription = (s: string, indent: string) => s.split('\n').filter(l => !l.startsWith(`${indent}description: '`)).join('\n');
-  expect(hash(withoutDescription(native, '    '))).toBe('012b878862373de88acfee326d0aeb1f4fc0ce7af6983f454bd4510021965118');
-  expect(hash(withoutDescription(bridge, '      '))).toBe('875a7c1febdee300f15d083842c9b12c2973e2d48ec736bb3ffbfecf87686906');
+  expect([hash(input), hash(withoutDescription(native, '    ')), hash(withoutDescription(bridge, '      '))])
+    .toEqual(['06300220a857aa3172cfc1bff7ff042fa9630555d4990f933d5b1b3d4a259549',
+      'f92a9ec15abf01ca4bcbc560d1f6b55986a45dce566d9271af7d60b99f06fe21',
+      '8f804bb50460d4a9e4cab0f7c17360f1f9bfff33359586977817b969be537b78']);
   for (const setting of ['idLookup', 'kFts', 'kVector', 'kImportance', 'importanceCredit', 'candidateSource', 'typeBoost', 'minListDepth', 'asOf', 'expectedEntryIds', 'SearchTuning']) {
     for (const surface of [input, native, bridge, text('plugin/config.ts')]) expect(surface.includes(setting)).toBe(false);
   }

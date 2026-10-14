@@ -218,7 +218,9 @@ describe('CP-stm-082 metadata filter contract', () => {
           expect(out.total_matches).toBe(1);
           expect(out.results[0].project_id).toBe(remoteId);
           if (query) {
-            expect(out.results[0].score).toBe(0.75 / 61);
+            const own = await hybridSearch(remote, { query, actor_type: 'user', actor_id: 'author-A', section: 'Target_%',
+              tags: ['alpha', 'beta', 'alpha'], max_results: 10 }, null, { ...context, project_id: remoteId }, false);
+            expect(out.results[0].score).toBe(own.results[0].score);
             expect(out.results[0].highlight).toContain('quasar');
           } else expect(out.results[0]).not.toHaveProperty('highlight');
           expect(delivery.size).toBe(0); // Remote results never earn local delivery credits.

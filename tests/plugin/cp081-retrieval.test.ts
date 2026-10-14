@@ -382,7 +382,8 @@ describe('native tool — local results keep their carrier records; credit follo
   test('cross-project include_archived: the local invalidated entry keeps its carrier revision; the remote ones are plain rows at home', async () => {
     const beforeLocal = snapshot(W.localDb, allLocal());
     const beforeRemote = snapshot(W.remoteDb, allRemote());
-    const out = await callTool({ query: 'delta gamma', cross_project: true, project_ids: [REMOTE_NAME], include_archived: true }, 'ses_n8', 'msg_n8');
+    // CP-stm-083 U1: this mixed-home credit fixture must name both projects explicitly.
+    const out = await callTool({ query: 'delta gamma', cross_project: true, project_ids: [LOCAL_NAME, REMOTE_NAME], include_archived: true }, 'ses_n8', 'msg_n8');
     expect(ids(out.results).sort()).toEqual([W.L.old0, W.L.new1, W.R.old0, W.R.new1].sort());
     expect(ledger(W.localDb, 'ses_n8').sort(byEntry)).toEqual([carrierRow(W.L.old0, 'msg_n8'), carrierRow(W.L.new1, 'msg_n8')].sort(byEntry));
     expect(ledger(W.remoteDb, 'ses_n8').sort(byEntry)).toEqual([plainRow(W.remoteDb, W.R.old0), plainRow(W.remoteDb, W.R.new1)].sort(byEntry));
@@ -475,7 +476,7 @@ describe('MCP bridge — no carrier, no revision: the legacy plain record for ac
   test('cross-project include_archived: every row, local and remote, is plain', async () => {
     const beforeLocal = snapshot(W.localDb, allLocal());
     const beforeRemote = snapshot(W.remoteDb, allRemote());
-    const out = await callBridge({ query: 'delta gamma', cross_project: true, project_ids: [REMOTE_NAME], include_archived: true }, 'ses_b8');
+    const out = await callBridge({ query: 'delta gamma', cross_project: true, project_ids: [LOCAL_NAME, REMOTE_NAME], include_archived: true }, 'ses_b8');
     expect(ids(out.results as unknown as Row[]).sort()).toEqual([W.L.old0, W.L.new1, W.R.old0, W.R.new1].sort());
     expect(ledger(W.localDb, 'ses_b8').sort(byEntry)).toEqual([plainRow(W.localDb, W.L.old0), plainRow(W.localDb, W.L.new1)].sort(byEntry));
     expect(ledger(W.remoteDb, 'ses_b8').sort(byEntry)).toEqual([plainRow(W.remoteDb, W.R.old0), plainRow(W.remoteDb, W.R.new1)].sort(byEntry));

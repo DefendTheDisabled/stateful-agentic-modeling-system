@@ -134,13 +134,13 @@ describe('createOpenCodeTools', () => {
     expect(args.target!.description).toBe("Query target: 'project' (default) or 'federation' (maintenance mode is project-only)");
   });
 
-  // CP-stm-075 C12 (T3): only the sams_search selector changes; its field set does not.
-  test('CP-stm-075 C12: sams_search project_ids states the remote restriction and local inclusion', () => {
+  // CP-stm-083: both selectors state exact project scope; the input field set stays unchanged.
+  test('CP-stm-083: state/file project_ids descriptions state exact scope and the empty-list exception', () => {
     const tools = createOpenCodeTools(getDeps());
     const search = tools.sams_search.args as Record<string, { description?: string }>;
     expect(search.project_ids!.description).not.toMatch(/\byou(?:r|rs)?\b/iu);
     expect(search.project_ids!.description).toBe(
-      'Limit remote search to these project names or UUIDs; local results remain included.',
+      'Search exactly these projects (names or UUIDs); this project only if named. An empty list searches this project only; ignored when cross_project is false.',
     );
     expect(Object.keys(tools.sams_search.args)).toEqual([
       'query', 'type', 'section', 'subject_type', 'subject_id', 'epistemic_status', 'include_archived',
@@ -148,9 +148,9 @@ describe('createOpenCodeTools', () => {
       'actor_type', 'actor_id', 'confidence_min', 'tags',
     ]);
 
-    // The similarly worded file_search selector is a different contract and is unchanged.
+    // Both tools use the same scope precedence.
     const files = tools.file_search.args as Record<string, { description?: string }>;
-    expect(files.project_ids!.description).toBe('Limit cross-project search to specific projects');
+    expect(files.project_ids!.description).toBe(search.project_ids!.description);
   });
 
   test('does NOT include sams_get_context (its only representation is the MCP definition scaffold)', () => {

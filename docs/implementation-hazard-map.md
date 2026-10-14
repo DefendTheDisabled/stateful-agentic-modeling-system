@@ -1,6 +1,6 @@
 # SAMS v0.21.1 — Implementation Hazard Map
 Author: Principal-Partner 2026-03-13
-Edited by: Partner-Opus 2026-10-13T20:50-05:00 — CP-stm-081 final: HM-03-006 search's clamped retrieval strength beside Mode 1's (C9; complete session-plus-calendar distance, re-audit R2); HM-04-002 native sams_search line layout (C8)
+Edited by: Partner-GPT 2026-10-13T22:35-05:00 — CP-stm-083 C3/C6: own-score scope/merge and distinct query/metadata tie rules; readonly target context and truthful source status; CP-081 clamp/layout preserved
 
 ---
 
@@ -276,16 +276,16 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Discovered**: CP-006.06, CP-007.06 / Assessments 5-6
 - **Trap**: Omitting tie-breaking from SQL ORDER BY clauses
 - **Wrong**: `ORDER BY base_score DESC` — non-deterministic when scores are equal
-- **Right**: `ORDER BY base_score DESC, modified_at DESC, entry_id ASC` (add `project_id ASC` between modified_at and entry_id for cross-project)
-- **Why**: CP-006.06 added the rule as prose but CP-007.06 had to propagate it to all SQL and pseudocode surfaces. Must appear in: injection ranking, search ranking, available-state index, activation top-N, cross-project merge.
+- **Right**: Own state ranking uses `ORDER BY base_score DESC, modified_at DESC, entry_id ASC` (search uses final score); own file ties keep insertion order. Cross-project query pages merge by each project's final score DESC, then scope position, then its own row order. Cross-project metadata pages use `modified_at DESC`, project ID, entry ID (CP-stm-083 C4), stripping the timestamp sort key before return.
+- **Why**: Different sorts preserve different contracts. Replacing scope-position ties with project-ID ties changes the caller's named-query order; project-first blank-query sorting hides newer remote state. CP-006/007 established deterministic ties; CP-stm-083 defines their cross-project forms.
 
 ### HM-03-013: Cross-project merge — score-based, NOT second RRF
 - **Spec**: §5.4 step 3 (merge contract)
-- **Discovered**: CP-006.07 / Assessment 5; merge contract stated by CP-stm-081 C4
-- **Trap**: Applying a second RRF fusion pass across project result lists; or scoring remote rows on a different K than local ones
-- **Wrong**: RRF-merging per-project results (re-ranking by position); a remote K constant that does not follow the local keyword list's K
-- **Right**: Current-project rows keep `final_score` (× 1.0). A remote row at remote keyword rank r scores `0.75 / (K_FTS + r)` (`0.75 / (60 + r)` with the current constants) — what a local candidate with the same keyword rank, no other list's points and neutral preferences would score, × 0.75 — with the same `K_FTS` as the local list (`hybridSearch` passes its resolved `kFts` to `remoteKeywordSearch`). Order by cross_project_score DESC, then project_id ASC.
-- **Why**: Second RRF destroys each project's internal ranking fidelity. Score-based merge preserves local ranking quality, and one K keeps a remote row's score comparable with the local score it would have earned.
+- **Discovered**: CP-006.07 / Assessment 5; CP-stm-083 supersedes CP-stm-081 C4's transitional remote keyword contract
+- **Trap**: Re-fusing project lists, retaining a remote discount, or borrowing the caller's state-scoring clock/configuration.
+- **Wrong**: A second RRF; a home-score boost or remote × 0.75; target importance calculated at the caller's session counter; a cached writable/migrating target opener on the search path.
+- **Right**: Shared scope precedence for state/files; every scoped project runs its own applicable pipeline on a per-call read-only connection (not `openTargetDb`). State targets use their stored session counter, phase and decay settings. Merge top N by own final score, position, native order, without rescaling. Home, when selected, keeps the caller's context. File sync stays keyword-only; async embeds once for every selected project. `sources` distinguishes absent/mismatched vectors, failed lists and unread projects; roots are supplied, not guessed.
+- **Why**: Own-pipeline equality is checkable, while corpus-relative scores are not proven comparable relevance measures. The provisional merge may exclude a scoped project's rows; `sources` records the search, never an absence proof. The caller's session clock is not a target-project clock.
 
 ---
 

@@ -48,10 +48,12 @@ afterEach(() => {
   try { rmSync(root, { recursive: true, force: true }); } catch { /* supervised bounded-root cleanup */ }
 });
 
-test('CP-stm-081 C1 remote rows use the resolved kFts, exactly 0.75/(kFts+r)', async () => {
+test('CP-stm-083 remote rows use their own full pipeline and the resolved kFts', async () => {
   const id = seed(remote, REMOTE, 1, 'nebula');
   const out = await hybridSearch(local, { query: 'nebula', cross_project: true }, null, context, false, fed, undefined, undefined, { kFts: 10 });
-  expect(out.results.map(r => r.entry_id)).toEqual([id]); expect(out.results[0].score).toBe(0.75 / 11);
+  const own = await hybridSearch(remote, { query: 'nebula' }, null,
+    { ...context, project_id: REMOTE, project_uuid: REMOTE }, false, undefined, undefined, undefined, { kFts: 10 });
+  expect(out.results.map(r => r.entry_id)).toEqual([id]); expect(out.results).toEqual(own.results);
 });
 
 test('CP-stm-081 C1 remote supersession projects filters before the cut, and hides future rows on query and metadata arms', async () => {

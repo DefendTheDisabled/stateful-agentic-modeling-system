@@ -842,11 +842,11 @@ describe('CP-050 threading static-check', () => {
   });
 
   test('DD-L8: search.ts no longer reads the cross_project_score_multiplier override', () => {
-    // The unused project_meta override read was removed; the constant is used directly.
+    // CP-stm-083 retires the discount as well as its previously removed override.
     // Match the actual single-quoted string-literal read (the explanatory comment uses
     // backticks, so this regex targets code, not prose).
     expect(read('read/search.ts')).not.toMatch(/\.get\('cross_project_score_multiplier'\)/);
-    expect(read('read/search.ts')).toMatch(/const multiplier = STATE_CROSS_PROJECT_MULTIPLIER;/);
+    expect(read('read/search.ts')).not.toContain('STATE_CROSS_PROJECT_MULTIPLIER');
   });
 
   test('config.ts no longer exports seedConfigToProjectMeta (retired in Change 3)', () => {

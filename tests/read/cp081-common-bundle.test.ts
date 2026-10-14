@@ -15,22 +15,18 @@
  *   1. C2: a remote project that the real resolver accepted but that cannot be opened by the lookup's own read
  *      falls through to the ordinary search (the Database constructor throws before any handle exists), and a
  *      failure reading the LOCAL addressed row is still thrown.
- *   2. C4: at the default K_FTS (60), the remote row at keyword rank r scores EXACTLY 0.75/(60+r), which is
- *      0.75 x the keyword contribution a local candidate of that rank gets in a real local run (breakdown and
- *      trace) with no other list's points and the local preferences divided out. A wrong-K confusable fails
- *      the same check.
- *   3. C4: through the real wrapper, a fixture where the default delivers remote rows (merged order, credit in
- *      each row's own project database, no credit for rows cut from the page) and its reverse (a full local
- *      page delivers none, and the remote database is untouched).
+ *   2. CP-stm-083 deliberately replaces transitional C4: each project's keyword rank r earns 1/(60+r),
+ *      with its own importance and preferences. A wrong-K confusable fails the same credit check.
+ *   3. CP-stm-083 through the real wrapper: own-score merging, credit in each final row's database,
+ *      and no credit for candidates cut from the final page, including a full home candidate set.
  *
  * Fixtures. Every history is produced by `writeEntry` / `supersedeEntry`; no row, lineage or audit record is
  * written by hand. Keyword rank is fixed by construction: documents of EQUAL token length (title, content,
  * section, tags) whose term frequency alone orders BM25. The one interposition (test group 1) is a `spyOn` of the
  * test's OWN federation Database object, restored in a `finally`; there is no module mock.
  *
- * Assumption, stated: the wrapper fixtures run without an embedding provider, so local rows carry keyword and
- * importance points but no meaning points. The contract compares a remote row with a local candidate that has
- * keyword points only, which is what the numeric tests measure directly.
+ * Assumption, stated: wrapper fixtures run without a provider, so every project carries keyword and
+ * importance points but no meaning points. CP-stm-083 gives remote rows the same applicable pipeline.
  *
  * Run only through CP-064's supervised entrypoint:
  *   bun run test -- tests/read/cp081-common-bundle.test.ts
@@ -46,7 +42,7 @@ import { openFederation, registerProject } from '../../src/core/federation.js';
 import { hybridSearch } from '../../src/read/search.js';
 import type { DeliveredEntryState, SearchTrace, SearchTuning } from '../../src/read/search.js';
 import { resolveActiveStateEndpoint } from '../../src/read/tools.js';
-import { K_FTS, STATE_CROSS_PROJECT_MULTIPLIER } from '../../src/constants.js';
+import { K_FTS } from '../../src/constants.js';
 import { createOpenCodeTools } from '../../src/plugin/tools.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
@@ -231,20 +227,18 @@ async function run(w: World, input: Partial<SearchInput>, tuning?: Partial<Searc
 /** The resolver's registry read (read/tools.ts resolveActiveStateEndpoint): the only `query` of this shape. */
 const RESOLVER_READ = /WHERE \(id = \? OR name = \?\) AND active = 1/;
 /**
- * The registry read that supplies the path the lookup opens (search.ts resolveRemoteProjects, the "all active
- * projects" form). It is matched by its EXACT text: bun:sqlite routes `query()` through `prepare()`, so the
- * resolver's own statement (which also selects `db_relative FROM projects`) passes through a `prepare` spy too,
- * and a looser pattern would consume the rewrite on the resolver and make the lookup silently not run.
+ * The registry read that supplies the path the lookup opens, now the CP-stm-083 shared resolver.
+ * Match its exact SQL, not the endpoint resolver's differently filtered read.
  */
-const REGISTRY_FANOUT_READ = /^\s*SELECT id, path, db_relative FROM projects WHERE active = 1\s*$/;
+const REGISTRY_FANOUT_READ = /^\s*SELECT id, name, path, db_relative FROM projects WHERE active = 1 ORDER BY id\s*$/;
 
 /**
  * Interposes on the test's OWN federation Database object, with the real implementation underneath:
  *   - `query` passes through and records the resolver's registry read;
- *   - the FIRST `prepare` of the fan-out registry read has its rows' `db_relative` replaced, so the lookup's
+ *   - the FIRST shared-scope registry query has its rows' `db_relative` replaced, so the lookup's
  *     second read of the registry names a different path than the resolver just opened; later reads (the
  *     ordinary search that follows a fall-through) are untouched.
- * Both spies are restored in a `finally`. The resolver itself is never altered, so it succeeds for real first.
+ * The spy is restored in a `finally`. The endpoint resolver is never altered, so it succeeds for real first.
  * Callers prove the lookup really ran by the recorded event sequence and by a control that keeps the real path.
  */
 async function withSecondRegistryRead<T>(
@@ -252,14 +246,12 @@ async function withSecondRegistryRead<T>(
 ): Promise<{ result: T; events: string[] }> {
   const events: string[] = [];
   const originalQuery = fed.query.bind(fed);
-  const originalPrepare = fed.prepare.bind(fed);
   let rewritten = false;
   const querySpy = spyOn(fed, 'query').mockImplementation(((sql: string) => {
     if (RESOLVER_READ.test(sql)) events.push('resolver-read');
-    return originalQuery(sql);
-  }) as never);
-  const prepareSpy = spyOn(fed, 'prepare').mockImplementation(((sql: string) => {
-    const statement = originalPrepare(sql);
+    // CP-stm-083's shared resolver uses query(), which can reuse a cached statement;
+    // interpose on that execution path rather than relying on a new prepare each time.
+    const statement = originalQuery(sql);
     if (!REGISTRY_FANOUT_READ.test(sql)) return statement;
     if (rewritten) { events.push('registry-read-untouched'); return statement; }
     rewritten = true;
@@ -273,7 +265,6 @@ async function withSecondRegistryRead<T>(
     return { result: await fn(), events };
   } finally {
     querySpy.mockRestore();
-    prepareSpy.mockRestore();
   }
 }
 
@@ -388,7 +379,7 @@ interface LocalRow {
   importanceContribution: number; typeBoost: number; confidenceMultiplier: number; statusMultiplier: number;
 }
 interface RankedRun {
-  remote: Array<{ title: string; score: number }>; // by descending score = by remote keyword rank 1, 2, ...
+  remote: LocalRow[]; // CP-stm-083: remote rows carry their own full breakdown.
   local: LocalRow[]; //                               by local keyword rank 1, 2, ...
   localFtsByRank: Map<number, number>;
   keywordCandidates: number;
@@ -412,19 +403,19 @@ async function rankedRun(w: World, tuning: Partial<SearchTuning>): Promise<Ranke
   const keywordRank = new Map<string, number>();
   for (const candidate of trace.candidates) if (candidate.fts_rank !== null) keywordRank.set(candidate.entry_id, candidate.fts_rank);
   const local: LocalRow[] = [];
-  const remote: Array<{ title: string; score: number }> = [];
+  const remote: LocalRow[] = [];
+  const remoteRanks = new Map(trace.project_traces![REMOTE_UUID].candidates.map(c => [c.entry_id, c.fts_rank]));
   for (const row of out.results) {
-    if (row.project_id === REMOTE_UUID) { remote.push({ title: row.title as string, score: row.score as number }); continue; }
     const breakdown = row.scoring_breakdown!;
-    local.push({
-      title: row.title as string, rank: keywordRank.get(row.entry_id)!, score: row.score as number,
+    (row.project_id === REMOTE_UUID ? remote : local).push({
+      title: row.title as string, rank: (row.project_id === REMOTE_UUID ? remoteRanks.get(row.entry_id) : keywordRank.get(row.entry_id))!, score: row.score as number,
       ftsContribution: contribution(breakdown.fts_contribution, 'fts_contribution'), vectorContribution: contribution(breakdown.vector_contribution, 'vector_contribution'),
       importanceContribution: contribution(breakdown.importance_score_contribution, 'importance_score_contribution'), typeBoost: breakdown.type_boost,
       confidenceMultiplier: breakdown.confidence_multiplier, statusMultiplier: breakdown.status_multiplier,
     });
   }
   local.sort((a, b) => a.rank - b.rank);
-  remote.sort((a, b) => b.score - a.score);
+  remote.sort((a, b) => a.rank - b.rank);
   return { remote, local, localFtsByRank: new Map(local.map(row => [row.rank, row.ftsContribution])), keywordCandidates: keywordRank.size };
 }
 
@@ -432,21 +423,21 @@ interface RankCheck { rank: number; literal: boolean; relation: boolean }
 
 /**
  * The C4 relation, stated two ways, per remote keyword rank r:
- *   literal  — the remote score is exactly 0.75 x (1/(literalK + r));
- *   relation — it is exactly 0.75 x the keyword contribution a LOCAL run gave the candidate of that rank
+ *   literal  — the remote keyword contribution is exactly 1/(literalK + r);
+ *   relation — it equals the keyword contribution a LOCAL run gave the candidate of that rank
  *              (no K appears in this part: it compares two observed numbers).
  */
-function c4Check(remote: ReadonlyArray<{ score: number }>, localFtsByRank: ReadonlyMap<number, number>, literalK: number): RankCheck[] {
+function c4Check(remote: ReadonlyArray<{ ftsContribution: number }>, localFtsByRank: ReadonlyMap<number, number>, literalK: number): RankCheck[] {
   return remote.map((row, i) => {
     const rank = i + 1;
     const local = localFtsByRank.get(rank);
-    return { rank, literal: row.score === 0.75 * (1 / (literalK + rank)), relation: local !== undefined && row.score === 0.75 * local };
+    return { rank, literal: row.ftsContribution === 1 / (literalK + rank), relation: local !== undefined && row.ftsContribution === local };
   });
 }
 const everyRank = (literal: boolean, relation: boolean, count = 6): RankCheck[] =>
   Array.from({ length: count }, (_, i) => ({ rank: i + 1, literal, relation }));
 
-describe('C4 — a remote keyword row scores 0.75 x what a local candidate of the same keyword rank would, with no other points and neutral preferences', () => {
+describe('CP-stm-083 — each project uses the same keyword rank credit and its own preferences/importance', () => {
   let w: World;
 
   beforeEach(async () => {
@@ -458,9 +449,8 @@ describe('C4 — a remote keyword row scores 0.75 x what a local candidate of th
   });
   afterEach(() => disposeWorld(w));
 
-  test('at the default K_FTS the remote row at keyword rank r scores exactly 0.75/(60+r), and exactly 0.75 x the local run\'s own keyword contribution at rank r', async () => {
+  test('at default K_FTS both projects earn exactly 1/(60+r) keyword credit, without a remote discount', async () => {
     expect(K_FTS).toBe(60); // the R0 values this relation is stated for
-    expect(STATE_CROSS_PROJECT_MULTIPLIER).toBe(0.75);
     const dflt = await rankedRun(w, {});
     // rank is fixed by construction and observed twice: the same six documents, in the same order, in both projects
     expect(dflt.remote.map(row => row.title)).toEqual(SERIES_TITLES);
@@ -469,9 +459,13 @@ describe('C4 — a remote keyword row scores 0.75 x what a local candidate of th
     expect(dflt.keywordCandidates).toBe(6); // the writer-superseded frequency-7 row held no rank slot, locally or remotely
     for (let rank = 1; rank <= 6; rank += 1) expect(dflt.localFtsByRank.get(rank)).toBe(1 / (60 + rank));
     expect(c4Check(dflt.remote, dflt.localFtsByRank, 60)).toEqual(everyRank(true, true));
+    for (const row of dflt.remote) {
+      expect(row.importanceContribution).toBeGreaterThan(0);
+      expect(row.score).toBeCloseTo((row.ftsContribution + row.importanceContribution) * row.typeBoost * row.confidenceMultiplier * row.statusMultiplier, 12);
+    }
   });
 
-  test('the local base is the neutral value: with importance points off, each local score divided by its own type boost, confidence multiplier and status multiplier is that contribution, and 0.75 x it is the remote score', async () => {
+  test('with importance credit off, both projects apply their own real preferences to keyword credit', async () => {
     const off = await rankedRun(w, { importanceCredit: false });
     expect(off.local).toHaveLength(6);
     off.local.forEach((row, i) => {
@@ -480,8 +474,11 @@ describe('C4 — a remote keyword row scores 0.75 x what a local candidate of th
       expect(row.confidenceMultiplier).toBeLessThan(1); // the local preference is real (0.95 x 0.9 + 0.025), not a unit factor
       const neutral = row.score / (row.typeBoost * row.confidenceMultiplier * row.statusMultiplier);
       expect(neutral).toBeCloseTo(row.ftsContribution, 12);
-      expect(off.remote[i].score).toBeCloseTo(0.75 * neutral, 12);
-      expect(off.remote[i].score).toBe(0.75 * row.ftsContribution);
+      const remote = off.remote[i];
+      expect(remote.importanceContribution).toBe(0);
+      expect(remote.vectorContribution).toBe(0);
+      expect(remote.confidenceMultiplier).toBeLessThan(1);
+      expect(remote.score).toBeCloseTo(neutral * remote.typeBoost * remote.confidenceMultiplier * remote.statusMultiplier, 12);
     });
   });
 
@@ -602,36 +599,39 @@ function expectCredit(db: Database, before: Counters, credited: string[]): void 
   }
 }
 
-const idsOf = (rows: Row[]): string[] => rows.map(r => r.entry_id as string);
-const scoresOf = (rows: Row[]): number[] => rows.map(r => r.score as number);
-const remoteScore = (rank: number): number => 0.75 * (1 / (60 + rank));
+const idsOf = (rows: Array<{ entry_id?: unknown }>): string[] => rows.map(r => r.entry_id as string);
+const scoresOf = (rows: Array<{ score?: unknown }>): number[] => rows.map(r => r.score as number);
+async function expectedBundlePage(b: Bundle, query: string, max_results: number) {
+  const local = await hybridSearch(b.w.localDb, { query, max_results }, null, CONTEXT, false);
+  const remote = await hybridSearch(b.w.remoteDb, { query, max_results }, null,
+    { ...CONTEXT, project_id: REMOTE_UUID, project_uuid: REMOTE_UUID }, false);
+  const rows = [...local.results.map((row, order) => ({ row, position: 0, order })),
+    ...remote.results.map((row, order) => ({ row, position: 1, order }))]
+    .sort((a, b) => b.row.score! - a.row.score! || a.position - b.position || a.order - b.order)
+    .slice(0, max_results).map(candidate => candidate.row);
+  return { rows, total_matches: local.total_matches + remote.total_matches };
+}
 
-describe('C4 through the real native wrapper — the default delivers remote rows when the local page has room, and none when it is full', () => {
+describe('CP-stm-083 through the real native wrapper — own-score pages and final-page credit', () => {
   let b: Bundle;
   beforeEach(async () => { b = await buildBundle(); });
   afterEach(() => disposeWorld(b.w));
 
-  test('strong remote, room for every candidate: the page is the strong local rows, then the remote rows in keyword-rank order, then the weak local row; each remote row scores 0.75/(60+r)', async () => {
+  test('room for every candidate: the page merges each project\'s full scores, and credits all returned rows', async () => {
     const beforeLocal = snapshot(b.w.localDb);
     const beforeRemote = snapshot(b.w.remoteDb);
+    const expected = await expectedBundlePage(b, SPLIT_TERM, 10);
     const out = await callTool(b, { query: SPLIT_TERM, cross_project: true, max_results: 10 }, 'ses_cb_room', 'msg_cb_room');
     const rows = out.results;
     const ids = idsOf(rows);
 
     // merged order: by score across both projects, not local-then-remote and not remote-then-local
-    expect(new Set(ids.slice(0, 2))).toEqual(new Set(b.strongA));
-    expect(ids.slice(2, 8)).toEqual(b.remoteA.ranked);
-    expect(ids[8]).toBe(b.weakA);
+    expect(ids).toEqual(idsOf(expected.rows));
     expect(ids).toHaveLength(9);
     expect(out.total_matches).toBe(9);
     const scores = scoresOf(rows);
     expect([...scores].sort((x, y) => y - x)).toEqual(scores);
-    expect(scores[1]).toBeGreaterThan(scores[2]); // the weakest strong local row outranks the best remote row ...
-    expect(scores[7]).toBeGreaterThan(scores[8]); // ... and the worst remote row outranks the weak local row
-    for (let rank = 1; rank <= 6; rank += 1) expect(scores[1 + rank]).toBe(remoteScore(rank));
-    expect(rows.slice(0, 2).every(r => r.project_id === LOCAL_ID)).toBe(true);
-    expect(rows.slice(2, 8).every(r => r.project_id === REMOTE_UUID)).toBe(true);
-    expect(rows[8].project_id).toBe(LOCAL_ID);
+    expect(scores).toEqual(scoresOf(expected.rows));
 
     // credit lands in each returned row's own project database; the local rows carry the carrier, the remote rows are plain
     expect(ledger(b.w.localDb, 'ses_cb_room').sort(byEntry))
@@ -645,24 +645,26 @@ describe('C4 through the real native wrapper — the default delivers remote row
   test('strong remote, page of five: only the returned rows are credited; the weak local row and the remote rows cut from the page get no log row and no counter change', async () => {
     const beforeLocal = snapshot(b.w.localDb);
     const beforeRemote = snapshot(b.w.remoteDb);
+    const expected = await expectedBundlePage(b, SPLIT_TERM, 5);
     const out = await callTool(b, { query: SPLIT_TERM, cross_project: true, max_results: 5 }, 'ses_cb_cut', 'msg_cb_cut');
     const ids = idsOf(out.results);
-    expect(new Set(ids.slice(0, 2))).toEqual(new Set(b.strongA));
-    expect(ids.slice(2)).toEqual(b.remoteA.ranked.slice(0, 3));
+    expect(ids).toEqual(idsOf(expected.rows));
+    const deliveredLocal = out.results.filter(row => row.project_id === LOCAL_ID).map(row => row.entry_id as string);
+    const deliveredRemote = out.results.filter(row => row.project_id === REMOTE_UUID).map(row => row.entry_id as string);
     expect(out.results).toHaveLength(5);
-    expect(out.total_matches).toBe(8); // 3 local page rows (all 3 local candidates fit) + the 5 rows the remote keyword search returns for a page of 5
+    expect(out.total_matches).toBe(9); // Sum of bounded admitted candidates, not per-project page lengths.
     expect(ids).not.toContain(b.weakA);
-    for (const cut of b.remoteA.ranked.slice(3)) expect(ids).not.toContain(cut);
+    for (const cut of b.remoteA.ranked.filter(id => !deliveredRemote.includes(id))) expect(ids).not.toContain(cut);
 
     expect(ledger(b.w.localDb, 'ses_cb_cut').sort(byEntry))
-      .toEqual(b.strongA.map(id => carrierRow(b.w.localDb, id, 'msg_cb_cut')).sort(byEntry));
+      .toEqual(deliveredLocal.map(id => carrierRow(b.w.localDb, id, 'msg_cb_cut')).sort(byEntry));
     expect(ledger(b.w.remoteDb, 'ses_cb_cut').sort(byEntry))
-      .toEqual(b.remoteA.ranked.slice(0, 3).map(id => plainRow(b.w.remoteDb, id)).sort(byEntry));
-    expectCredit(b.w.localDb, beforeLocal, b.strongA);
-    expectCredit(b.w.remoteDb, beforeRemote, b.remoteA.ranked.slice(0, 3));
+      .toEqual(deliveredRemote.map(id => plainRow(b.w.remoteDb, id)).sort(byEntry));
+    expectCredit(b.w.localDb, beforeLocal, deliveredLocal);
+    expectCredit(b.w.remoteDb, beforeRemote, deliveredRemote);
   });
 
-  test('reverse — a full local page: no remote row is delivered, the remote database is untouched, and the local rows cut from the page are not credited', async () => {
+  test('a full home candidate set still competes by own scores; only final rows receive logs and credit', async () => {
     // non-vacuity: the remote project does hold six ACTIVE matches for this query (an independent FTS count), so the
     // absence below is the merge order, not the absence of matches
     const remoteMatches = b.w.remoteDb.query<{ n: number }, [string]>(`
@@ -672,23 +674,22 @@ describe('C4 through the real native wrapper — the default delivers remote row
 
     const beforeLocal = snapshot(b.w.localDb);
     const beforeRemote = snapshot(b.w.remoteDb);
+    const expected = await expectedBundlePage(b, FULL_TERM, 5);
     const out = await callTool(b, { query: FULL_TERM, cross_project: true, max_results: 5 }, 'ses_cb_full', 'msg_cb_full');
     const ids = idsOf(out.results);
     expect(out.results).toHaveLength(5);
-    expect(out.results.every(r => r.project_id === LOCAL_ID)).toBe(true);
-    expect(ids.every(id => b.strongB.includes(id))).toBe(true);
-    expect(ids.some(id => b.remoteB.ranked.includes(id))).toBe(false);
-    // The merge counts the local PAGE rows (5, not the 7 local candidates) plus the rows the remote keyword search
-    // returned for a page of 5; none of the remote rows fits the page.
-    expect(out.total_matches).toBe(10);
-    expect(Math.min(...scoresOf(out.results))).toBeGreaterThan(remoteScore(1)); // every returned local row outscores the best remote row
+    expect(ids).toEqual(idsOf(expected.rows));
+    const deliveredLocal = out.results.filter(row => row.project_id === LOCAL_ID).map(row => row.entry_id as string);
+    const deliveredRemote = out.results.filter(row => row.project_id === REMOTE_UUID).map(row => row.entry_id as string);
+    // CP-stm-083 counts admitted bounded candidates, not the two projects' page lengths.
+    expect(out.total_matches).toBe(13);
 
     const cutLocal = b.strongB.filter(id => !ids.includes(id));
-    expect(cutLocal).toHaveLength(2);
-    expect(ledger(b.w.remoteDb, 'ses_cb_full')).toEqual([]);
+    expect(cutLocal.length).toBeGreaterThanOrEqual(2);
+    expect(ledger(b.w.remoteDb, 'ses_cb_full').sort(byEntry)).toEqual(deliveredRemote.map(id => plainRow(b.w.remoteDb, id)).sort(byEntry));
     expect(ledger(b.w.localDb, 'ses_cb_full').sort(byEntry))
-      .toEqual(ids.map(id => carrierRow(b.w.localDb, id, 'msg_cb_full')).sort(byEntry));
-    expectCredit(b.w.remoteDb, beforeRemote, []);
-    expectCredit(b.w.localDb, beforeLocal, ids); // the two cut local rows: none
+      .toEqual(deliveredLocal.map(id => carrierRow(b.w.localDb, id, 'msg_cb_full')).sort(byEntry));
+    expectCredit(b.w.remoteDb, beforeRemote, deliveredRemote);
+    expectCredit(b.w.localDb, beforeLocal, deliveredLocal);
   });
 });
