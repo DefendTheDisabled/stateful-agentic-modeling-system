@@ -62,6 +62,21 @@ async function select(cap = 6000, max = 25000, start?: string): Promise<Injectio
 }
 
 describe('CP-stm-085 A1 / E1 — addressed raw bodies and frozen event age', () => {
+  test('full and listed titles collapse newline/hash/tab positions without changing stored values', async () => {
+    const title = 'Line one\n## Injected heading\t# trailing';
+    seed(1, { title, content: '## Raw body heading\nUnchanged\ttext' });
+    seed(2, { title, tokens: 10000 });
+    const state = await select(20);
+    const block = formatStateBlock(state);
+    expect(block).toContain('### test-project:1 · Line one ## Injected heading # trailing · observation · 13d ago');
+    expect(block).toContain('- test-project:2 · Line one ## Injected heading # trailing · observation · 13d ago');
+    expect(block).not.toContain('\n## Injected heading');
+    expect(block).toContain('<entry id="test-project:1">\n## Raw body heading\nUnchanged\ttext\n</entry>');
+    expect(state.tier_1_content[0]!.title).toBe(title);
+    expect(state.listed_pins![0]!.title).toBe(title);
+    expect(db.query('SELECT title FROM state_entries ORDER BY id').all()).toEqual([{ title }, { title }]);
+  });
+
   test('every active type keeps title, type, status, confidence, raw content/hash/revision', async () => {
     const types = ['project_state', 'constraint', 'working_model', 'decision', 'observation', 'agent_state', 'todo', 'guide'];
     types.forEach((type, i) => seed(i + 1, { type, title: i === 0 ? null : `Title ${i + 1}`,
@@ -239,6 +254,48 @@ describe('CP-stm-085 A3 / A4 / A5 — full status and no hidden eligible pins', 
 });
 
 describe('CP-stm-085 A6 / W1 — one frozen wrapper and independent whole-size oracle', () => {
+  test('footer own digit-width boundaries converge to independently measured size, not supplied metadata', async () => {
+    seed(1, { content: '' });
+    const selected = await select();
+    const fixture = (length: number): InjectionState => ({ ...selected,
+      tier_1_content: [{ ...selected.tier_1_content[0]!, content: 'x'.repeat(length) }],
+      metadata: { ...selected.metadata, tokens_used: 99999999 },
+    });
+    const emptyLength = formatStateBlock(fixture(0)).length;
+    for (const threshold of [1000, 10000]) {
+      const center = threshold * 4 - emptyLength;
+      const variants = Array.from({ length: 17 }, (_, i) => {
+        const state = fixture(center - 8 + i);
+        const block = formatStateBlock(state);
+        const printed = /complete\. ([\d.]+) rendered tokens/.exec(block)![1]!;
+        expect(Number(printed)).toBe(block.length / 4);
+        expect(formatStateBlock(state)).toBe(block);
+        return { printed, tokens: block.length / 4 };
+      });
+      const before = variants.filter(row => row.tokens < threshold).at(-1)!;
+      const after = variants.find(row => row.tokens >= threshold)!;
+      expect(before).toBeDefined();
+      expect(after).toBeDefined();
+      expect(after.printed.length).toBe(before.printed.length + 1);
+      expect(after.tokens - before.tokens).toBe(0.5); // One payload char plus one footer digit.
+    }
+  });
+
+  test('shared footer has no divider while a literal body divider remains contained', async () => {
+    seed(1, { content: 'Literal paragraph\n---\nStill inside the entry' });
+    const state = await select();
+    const block = formatStateBlock(state);
+    expect(block).toContain('<entry id="test-project:1">\nLiteral paragraph\n---\nStill inside the entry\n</entry>');
+    expect(block).toContain('</entry>\n\n*SAMS injection complete.');
+    expect(block.match(/^---$/gm)).toHaveLength(1);
+    const handler = new MessageHandler({ db, sessionManager: new SessionManager(), embeddingProvider: null,
+      projectPath: '/isolated/cp085', resolvedConfig: CONFIG_DEFAULTS });
+    const host = handler as unknown as { formatStartBlock(s: InjectionState): string; formatInjectionPayload(s: InjectionState): string | null };
+    expect(host.formatStartBlock(state)).toBe(block);
+    expect(host.formatInjectionPayload(state)).toBe(block);
+    expect(state.metadata.tokens_used).toBe(block.length / 4);
+  });
+
   test('escaped project/UTC selection/full count/contained bodies/notifications/footer measured exactly', async () => {
     db.prepare('UPDATE project_meta SET value = ? WHERE key = \'project_name\'').run('&<>"\'');
     seed(1, { content: '# Small\n###### Deep\nText' });

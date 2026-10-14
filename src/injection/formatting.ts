@@ -54,7 +54,7 @@ function containEntryBody(rawBody: string, displayId: string): string {
 
 function formatFullEntry(entry: InjectionEntry, projectName: string): string {
   const displayId = displayEntryId(entry.entry_id, projectName);
-  const heading = `### ${displayId} · ${entry.title ?? 'Untitled'} · ${entry.type} · ${ageLabel(entry.staleness_days)}${qualifiers(entry)}`;
+  const heading = `### ${displayId} · ${oneLine(entry.title ?? 'Untitled')} · ${entry.type} · ${ageLabel(entry.staleness_days)}${qualifiers(entry)}`;
   const summary = (entry.epistemic_status === 'disputed' || entry.epistemic_status === 'hypothesis') &&
     entry.compact_summary_source === 'agent_generated' && entry.compact_summary
     ? `\nSummary: ${oneLine(entry.compact_summary)}` : '';
@@ -139,7 +139,7 @@ function renderBody(state: InjectionState, wholeTokens: number): string {
   if (state.notifications.length) {
     sections.push('\n## Notifications', ...state.notifications.map(n => `- **[${n.from_project}]** (${n.type}): ${n.content}`));
   }
-  sections.push('\n---', `*SAMS injection complete. ${wholeTokens.toFixed(2)} rendered tokens (characters ÷ 4). ${state.metadata.entries_available} additional entries available via search.*`);
+  sections.push(`\n*SAMS injection complete. ${wholeTokens.toFixed(2)} rendered tokens (characters ÷ 4). ${state.metadata.entries_available} additional entries available via search.*`);
   if ((state.metadata.allocation_overage ?? 0) > 0) {
     sections.push(`Stage-1 pre-fill allocation overage: ${state.metadata.allocation_overage} tokens.`);
   }
