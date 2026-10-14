@@ -716,12 +716,6 @@ export const FILE_FTS5_WEIGHTS = {
   section_heading: 3.0,
 } as const;
 
-/** Cross-project file search score multiplier (§5.9, follows §5.4 pattern) */
-export const FILE_CROSS_PROJECT_MULTIPLIER = 0.75;
-
-/** Cross-project state entry search score multiplier (§5.4, CP-029.01) */
-export const STATE_CROSS_PROJECT_MULTIPLIER = 0.75;
-
 /** File include patterns — default files to index (§3.22, §2.4) */
 export const DEFAULT_FILE_INCLUDE_PATTERNS = ['**/*.md', '**/*.txt'];
 

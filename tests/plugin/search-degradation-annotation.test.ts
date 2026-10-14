@@ -558,9 +558,14 @@ describe('CP-stm-080 Phase 1: annotation on query-path empties and federated res
           expect({ label, empty: payload.results.length === 0 }).toEqual({ label, empty: call.empty });
           if (call.merged) expect({ label, homes: homesOf(payload) }).toEqual({ label, homes: [REMOTE_ID, 'test-project'] });
         }
-        expect({ label, keys: Object.keys(healthy[index]).sort() }).toEqual({ label, keys: ['results', 'total_matches'] });
+        const scopeKeys = call.args.cross_project ? ['sources'] : [];
+        expect({ label, keys: Object.keys(healthy[index]).sort() }).toEqual({ label, keys: ['results', ...scopeKeys, 'total_matches'] });
         expect({ label, keys: Object.keys(degraded[index]).sort() })
-          .toEqual({ label, keys: ['results', 'semantic_unavailable', 'total_matches'] });
+          .toEqual({ label, keys: ['results', 'semantic_unavailable', ...scopeKeys, 'total_matches'] });
+        if (call.args.cross_project) for (const payload of [healthy[index], degraded[index]]) {
+          expect(payload.sources.mode).toBe('all');
+          expect(payload.sources.searched.map((record: {project_id: string}) => record.project_id)).toEqual(['test-project', REMOTE_ID]);
+        }
         expect({ label, annotation: degraded[index].semantic_unavailable }).toEqual({ label, annotation: source.expected });
         expect({ label, ids: idsOf(degraded[index]) }).toEqual({ label, ids: idsOf(healthy[index]) });
       });

@@ -12,11 +12,19 @@ import { hybridSearch } from '../../src/read/search.js';
 import type { SearchTrace } from '../../src/read/search.js';
 import { supersedeEntry, mergeEntries } from '../../src/write/tools.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { CONFIG_DEFAULTS, writeEffectiveConfigSnapshot } from '../../src/plugin/config.js';
 const LOCAL = 'c0810000-0000-4000-8000-000000000101';
 const REMOTE = 'c0810000-0000-4000-8000-000000000102';
 const AS_OF = '2000-01-01';
 const context = { session_index: 25, current_phase: null, project_id: 'local', project_uuid: LOCAL };
 const vector = (cos: number) => { const v = new Float32Array(768); v[0] = cos; v[1] = Math.sqrt(1 - cos * cos); return v; };
+/** A target's OWN stored context, read the way the cross-project search reads it: its project_meta session_counter and current_phase. */
+function storedContext(db: Database, projectId: string) {
+  const meta = new Map(db.query<{ key: string; value: string }, []>(
+    "SELECT key, value FROM project_meta WHERE key IN ('session_counter', 'current_phase')",
+  ).all().map(row => [row.key, row.value] as const));
+  return { session_index: Number(meta.get('session_counter')), current_phase: meta.get('current_phase') ?? null, project_id: projectId, project_uuid: projectId };
+}
 let local: Database, remote: Database, fed: Database, root: string;
 let trace: SearchTrace;
 function seed(db: Database, uuid: string, seq: number, content: string, status = 'verified', cos?: number, created = '1999-01-01 00:00:00') {
@@ -48,10 +56,67 @@ afterEach(() => {
   try { rmSync(root, { recursive: true, force: true }); } catch { /* supervised bounded-root cleanup */ }
 });
 
-test('CP-stm-081 C1 remote rows use the resolved kFts, exactly 0.75/(kFts+r)', async () => {
-  const id = seed(remote, REMOTE, 1, 'nebula');
-  const out = await hybridSearch(local, { query: 'nebula', cross_project: true }, null, context, false, fed, undefined, undefined, { kFts: 10 });
-  expect(out.results.map(r => r.entry_id)).toEqual([id]); expect(out.results[0].score).toBe(0.75 / 11);
+test('CP-stm-083 remote rows use their own full pipeline, their own stored context and the resolved kFts', async () => {
+  // The remote's OWN stored context differs from the caller's: counter 40 against 25, phase 'stored-phase' against 'caller-phase'.
+  remote.query("UPDATE project_meta SET value = '40' WHERE key = 'session_counter'").run();
+  remote.query("INSERT INTO project_meta (key, value) VALUES ('current_phase', 'stored-phase')").run();
+  const callerContext = { ...context, current_phase: 'caller-phase' };
+  // Two keyword matches of equal length, each tagged for ONE phase (the first has the higher term frequency, so its keyword rank is
+  // fixed). Their importance order flips with the phase in force, so a search that borrowed the caller's context scores them differently.
+  const storedRow = seed(remote, REMOTE, 1, 'nebula nebula'), callerRow = seed(remote, REMOTE, 2, 'nebula filler');
+  remote.query('UPDATE state_entries SET tags = ? WHERE entry_id = ?').run('["stored-phase"]', storedRow);
+  remote.query('UPDATE state_entries SET tags = ? WHERE entry_id = ?').run('["caller-phase"]', callerRow);
+  const out = await hybridSearch(local, { query: 'nebula', cross_project: true }, null, callerContext, false, fed, undefined, undefined, { kFts: 10 });
+  // The oracle is the remote's own search under the context read from the remote itself, never the caller's.
+  const own = await hybridSearch(remote, { query: 'nebula' }, null, storedContext(remote, REMOTE), false, undefined, undefined, undefined, { kFts: 10 });
+  expect(out.results.map(r => r.entry_id).sort()).toEqual([storedRow, callerRow].sort()); expect(out.results).toEqual(own.results);
+  expect(out.total_matches).toBe(own.total_matches);
+  // The fixture discriminates. The caller's phase and counter give the same rows in the same order but other scores...
+  const borrowed = await hybridSearch(remote, { query: 'nebula' }, null, { ...callerContext, project_id: REMOTE, project_uuid: REMOTE }, false, undefined, undefined, undefined, { kFts: 10 });
+  expect(borrowed.results.map(r => r.entry_id)).toEqual(own.results.map(r => r.entry_id));
+  expect(borrowed.results.map(r => r.score)).not.toEqual(own.results.map(r => r.score));
+  // ...and so does the default K, so the resolved kFts is what reached the remote pipeline.
+  const defaultK = await hybridSearch(local, { query: 'nebula', cross_project: true }, null, callerContext, false, fed);
+  expect(defaultK.results.map(r => r.score)).not.toEqual(out.results.map(r => r.score));
+});
+
+test('CP-stm-083 a remote\'s stored phase, session counter and decay config each reach its own importance ranking', async () => {
+  // Six keyword matches in three pairs; each pair swaps its importance order when ONE part of the context is the caller's instead of
+  // the remote's own, so borrowing any single part (not only all three) changes the scores.
+  //   phase pair:   tagged for the remote's phase / for the caller's phase (a x1.3 boost for the row whose tag is the phase in force).
+  //   session pair: created at session 70 with low storage strength / at 10 with the maximum. At the caller's counter 25 the first has
+  //                 full retrieval strength (its creation lies ahead of the counter), at the remote's counter 100 both sit at the floor.
+  //   decay pair:   a row with utility evidence (8 of 8) / a row without, the latter with more storage strength. A high prior mean
+  //                 favours the row without evidence, a low one the row with it.
+  const callerConfig = { ...CONFIG_DEFAULTS, utility_prior_mean: 0.01, utility_prior_strength: 30 };
+  writeEffectiveConfigSnapshot(remote, { ...CONFIG_DEFAULTS, utility_prior_mean: 0.95, utility_prior_strength: 30 });
+  remote.query("UPDATE project_meta SET value = '100' WHERE key = 'session_counter'").run();
+  remote.query("INSERT INTO project_meta (key, value) VALUES ('current_phase', 'phase-stored')").run();
+  const row = (seq: number, patch: Record<string, string | number>) => {
+    const id = seed(remote, REMOTE, seq, 'nebula');
+    for (const [column, value] of Object.entries(patch)) remote.query(`UPDATE state_entries SET ${column} = ? WHERE entry_id = ?`).run(value, id);
+    return id;
+  };
+  const ids = [
+    row(1, { tags: '["phase-stored"]' }), row(2, { tags: '["phase-caller"]' }),
+    row(3, { created_session_index: 70 }), row(4, { created_session_index: 10, storage_strength: 5 }),
+    row(5, { twu: 8, twem: 8 }), row(6, { storage_strength: 1.5 }),
+  ];
+  const callerContext = { ...context, session_index: 25, current_phase: 'phase-caller' };
+  const input = { query: 'nebula', max_results: 10 };
+  const out = await hybridSearch(local, { ...input, cross_project: true }, null, callerContext, false, fed, callerConfig);
+  const stored = storedContext(remote, REMOTE);
+  const own = await hybridSearch(remote, input, null, stored, false); // no config: the remote's own snapshot, legacy keys, constants
+  expect(out.results.map(r => r.entry_id).sort()).toEqual([...ids].sort()); expect(out.results).toEqual(own.results);
+  const scores = (result: { results: Array<{ score?: number }> }) => result.results.map(r => r.score);
+  for (const [part, borrowedContext, borrowedConfig] of [
+    ['phase', { ...stored, current_phase: callerContext.current_phase }, undefined],
+    ['session counter', { ...stored, session_index: callerContext.session_index }, undefined],
+    ['decay config', stored, callerConfig],
+  ] as const) {
+    const borrowed = await hybridSearch(remote, input, null, borrowedContext, false, undefined, borrowedConfig);
+    expect([part, scores(borrowed)]).not.toEqual([part, scores(own)]);
+  }
 });
 
 test('CP-stm-081 C1 remote supersession projects filters before the cut, and hides future rows on query and metadata arms', async () => {

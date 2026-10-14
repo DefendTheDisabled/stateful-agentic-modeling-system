@@ -49,9 +49,9 @@ import { getSemanticUnavailableInfo } from '../core/embedding-health.js';
  * the field lands on all of them without any path needing to report an
  * execution-path indicator back. That is what keeps C-10 additive-only.
  *
- * `scope` is always `'local_project'`, which confines the claim to the local
- * portion of merged local+remote output; the field makes no claim about remote
- * FTS-only rows. Absent whenever the condition does not hold.
+ * `scope` is always `'local_project'`: this is the caller's provider health,
+ * not a per-project execution claim. `sources` reports those outcomes.
+ * Absent whenever the condition does not hold.
  */
 function withSemanticUnavailable<T extends object>(result: T, provider: EmbeddingProvider | null): T | { results: T; semantic_unavailable: SemanticUnavailableInfo } {
   const info = getSemanticUnavailableInfo() ?? (provider?.localUnavailable
@@ -971,7 +971,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.sams_search = {
-    description: 'Search and filter state entries. With query: hybrid FTS5+vector search with RRF fusion ranking. A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone, including an invalidated entry without include_archived, when the ID resolves unambiguously in this project or in a project the cross-project parameters select and the entry matches the metadata filters; otherwise it is an ordinary search, so confirm the result is the entry you named (its entry_id may use the project\'s UUID). A successful ID lookup returns no entries that cite the ID; to search for them, query the ID with subject or claim terms from the named entry, but those ranked results may be incomplete. Without query: structured metadata filter returning entries by modified_at DESC. Each result carries epistemic_status; an invalidated result also carries invalid_at and, when its current replacement can be determined, superseded_by: the ID of that replacement (absent means none was determined).',
+    description: 'Search and filter state entries. With query: hybrid FTS5+vector search with RRF fusion ranking. A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone, including an invalidated entry without include_archived, when the ID resolves unambiguously in this project or in a project the cross-project parameters select and the entry matches the metadata filters; otherwise it is an ordinary search, so confirm the result is the entry you named (its entry_id may use the project\'s UUID). A successful ID lookup returns no entries that cite the ID; to search for them, query the ID with subject or claim terms from the named entry, but those ranked results may be incomplete. project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Every project searched is searched the same way as this one and ranked as it ranks its own entries, and results are merged by score; an entry-ID query for this project still returns that entry. Searches that ask for other projects return sources: each project searched and how, and any that could not be searched or were searched only in part; a successful entry-ID lookup returns without sources. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant entries beyond the top results. Without query: structured metadata filter returning entries by modified_at DESC. Each result carries epistemic_status; an invalidated result also carries invalid_at and, when its current replacement can be determined, superseded_by: the ID of that replacement (absent means none was determined).',
     args: {
       query: z.string().optional().describe('Search query (natural language or keywords)'),
       type: z.string().optional().describe('Filter by entry type'),
@@ -982,9 +982,9 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       include_archived: z.boolean().optional().describe('Include archived entries'),
       since: z.string().optional().describe('ISO 8601 — entries modified at or after this time; no offset means UTC'),
       max_results: z.number().optional().describe('Maximum results (default from sams.json sams_search_max_results; 10 if unset)'),
-      cross_project: z.boolean().optional().describe('Search across federated projects'),
-      project_group: z.string().optional().describe('Search within project group'),
-      project_ids: z.array(z.string()).optional().describe('Limit remote search to these project names or UUIDs; local results remain included.'),
+      cross_project: z.boolean().optional().describe('Search every active federated project, this one included, unless project_ids or project_group selects projects.'),
+      project_group: z.string().optional().describe('Search this group\'s member projects; this project only if a member. Used only when project_ids is not given.'),
+      project_ids: z.array(z.string()).optional().describe('Search exactly these projects (names or UUIDs); this project only if named. An empty list searches this project only; ignored when cross_project is false.'),
       include_scoring: z.boolean().optional().describe('Include scoring breakdown'),
       actor_type: z.enum(['agent', 'user', 'icm', 'system']).optional().describe('Filter by author type'),
       actor_id: z.string().optional().describe('Filter by author identity'),
@@ -1076,29 +1076,29 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.file_search = {
-    description: 'Search project file contents (FTS5 keyword + optional vec0 semantic). Returns matching file chunks with file path, section heading, line range, and write authority.',
+    description: 'Search project file contents (FTS5 keyword + optional vec0 semantic). Returns matching file chunks with file path, section heading, line range, and write authority. project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Every project is searched the same way and results are merged by score. Searches that ask for other projects return sources: each project searched, how, and its root directory when known (file paths are relative to it), and any that could not be searched or were searched only in part. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant files beyond the top results.',
     args: {
       query: z.string().describe('Search query (natural language or keywords)'),
       file_category: z.string().optional().describe('Filter by file category'),
       file_path_pattern: z.string().optional().describe('Glob pattern for file path filter'),
       section_heading: z.string().optional().describe('Filter by section heading (substring match)'),
-      cross_project: z.boolean().optional().describe('Search across federated projects'),
-      project_ids: z.array(z.string()).optional().describe('Limit cross-project search to specific projects'),
-      project_group: z.string().optional().describe('Search within project group'),
+      cross_project: z.boolean().optional().describe('Search every active federated project, this one included, unless project_ids or project_group selects projects.'),
+      project_ids: z.array(z.string()).optional().describe('Search exactly these projects (names or UUIDs); this project only if named. An empty list searches this project only; ignored when cross_project is false.'),
+      project_group: z.string().optional().describe('Search this group\'s member projects; this project only if a member. Used only when project_ids is not given.'),
       max_results: z.number().optional().describe('Maximum results (default from sams.json file_search_max_results; 8 if unset)'),
     },
     execute: async (args) => {
       try {
-        const { projectId } = readProjectMeta(deps.db);
+        const { projectId, projectUuid } = readProjectMeta(deps.db);
         const result = await executeFileSearchAsync(
           deps.db,
           args as unknown as FileSearchParams,
           deps.embeddingProvider,
-          projectId,
+          { project_id: projectId, project_uuid: projectUuid, root: deps.projectPath },
           deps.federationDb,
           deps.resolvedConfig,  // CP-050 (1e): file_search_max_results authority
         );
-        return JSON.stringify(withSemanticUnavailable(result, deps.embeddingProvider));
+        return formatSearchOutputText(withSemanticUnavailable(result, deps.embeddingProvider));
       } catch (e: unknown) {
         samsDebug.warn('tools', 'file_search failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });

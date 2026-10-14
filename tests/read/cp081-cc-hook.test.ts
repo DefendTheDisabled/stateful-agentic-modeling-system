@@ -6,7 +6,8 @@
  *   S = clip((cos - 0.40) / (0.80 - 0.40), 0, 1) for a meaning-list member, else 0
  *   b = -raw_bm25 for a keyword-list member, else 0;  L = 1 - exp(-b / kappa)
  *   relevance = alpha x S + (1 - alpha) x L;  final = relevance x (type x dampening x confidence x status) ^ lambda
- * with no importance points and the trigger-phrase candidate source. Remote rows score 0.75 x (1 - alpha) x L from their own raw b.
+ * with no importance points and the trigger-phrase candidate source. CP-stm-083 runs this same score in every project,
+ * using each project's own meaning, keyword and preference inputs, without a cross-project multiplier.
  * Under CC no rank fusion is computed, so the rank-fusion diagnostics (the fts, vector and importance contributions and the phase
  * boost) are null, never 0 or 1; the components CC applied are reported in `cc`.
  *
@@ -188,7 +189,7 @@ describe('CC helpers', () => {
     expect(errorOf(() => ccScoreParts(CC, { keywordMember: false, rawBm25: null, vectorMember: true, cosine: null }, 1))).toContain('cosine');
   });
 
-  test('a remote row is exactly a local keyword-only candidate with neutral preferences, before the 0.75 multiplier', () => {
+  test('the legacy ccRemoteRelevance diagnostic equals a keyword-only neutral candidate (no production merge caller)', () => {
     for (const [alpha, lambda] of GRID) {
       const cc: CcProfile = { alpha, lambda, kappa: 12.5 };
       for (const raw of [-0.25, -3.5, -17.125]) {
@@ -664,12 +665,20 @@ describe('CC across projects', () => {
   });
   const fanOut = (tuning: Partial<SearchTuning>, input: Partial<SearchInput> = {}) => run(local, null, tuning, { cross_project: true, max_results: 40, ...input }, { vec: false, fed });
 
-  const rawOf = (db: Database): Map<string, { raw: number; title: string }> => new Map(db.query<{ entry_id: string; title: string; raw: number }, []>(
-    `SELECT se.entry_id AS entry_id, se.title AS title, bm25(state_entries_fts, 5.0, 1.0, 2.0, 3.0, 4.0) AS raw
+  type OwnRaw = { raw: number; title: string; type: string; confidence: number; epistemic_status: string; negative_feedback_count: number };
+  const rawOf = (db: Database): Map<string, OwnRaw> => new Map(db.query<OwnRaw & { entry_id: string }, []>(
+    `SELECT se.entry_id AS entry_id, se.title AS title, se.type, se.confidence, se.epistemic_status, se.negative_feedback_count,
+            bm25(state_entries_fts, 5.0, 1.0, 2.0, 3.0, 4.0) AS raw
        FROM state_entries_fts fts JOIN state_entries se ON se.id = fts.rowid
-      WHERE state_entries_fts MATCH 'quillon' AND se.invalid_at IS NULL`).all().map(x => [x.entry_id, { raw: x.raw, title: x.title }]));
+       WHERE state_entries_fts MATCH 'quillon' AND se.invalid_at IS NULL`).all().map(x => [x.entry_id, x]));
+  const ownPreference = (row: OwnRaw): number => {
+    // Independent stored-row oracle, not the production score or the returned breakdown.
+    expect(row.type).toBe('observation'); // type boost 1.0 in this fixture
+    expect(['asserted','hypothesis']).toContain(row.epistemic_status);
+    return oDamp(row.negative_feedback_count) * (0.95 * row.confidence + 0.025) * (row.epistemic_status === 'hypothesis' ? 0.75 : 1);
+  };
 
-  test('a remote row scores exactly 0.75 x (1 - alpha) x L from its OWN raw BM25 (re-queried in the remote project), not the local project\'s', async () => {
+  test('CP-stm-083: remote CC uses OWN raw BM25 and preferences, without a cross-project multiplier', async () => {
     const remoteRaw = rawOf(remote), localRaw = rawOf(local);
     expect(remoteRaw.size).toBe(20); expect(localRaw.size).toBe(8);
     const localByTitle = new Map([...localRaw.entries()].map(([id, v]) => [v.title, v.raw]));
@@ -679,17 +688,18 @@ describe('CC across projects', () => {
       expect(remoteRows.length).toBe(20);
       for (const row of remoteRows) {
         const own = must(remoteRaw.get(row.entry_id), `remote raw of ${row.entry_id}`);
-        const expected = 0.75 * ((1 - alpha) * (1 - Math.exp(own.raw / KAPPA)));
+        const preferencePower = Math.pow(ownPreference(own),lambda);
+        const expected = ((1 - alpha) * (1 - Math.exp(own.raw / KAPPA))) * preferencePower;
         expect(row.score).toBe(expected);
         expect(row.score!).toBeGreaterThan(0);
         // the confusable: the same title scored with the LOCAL project's raw BM25 is a different number (the statistics differ)
         const localOwn = localByTitle.get(own.title);
         if (localOwn !== undefined) {
           expect(localOwn).not.toBe(own.raw);
-          expect(row.score).not.toBe(0.75 * ((1 - alpha) * (1 - Math.exp(localOwn / KAPPA))));
+          expect(row.score).not.toBe(((1 - alpha) * (1 - Math.exp(localOwn / KAPPA))) * preferencePower);
         }
       }
-      // a local keyword-only candidate with neutral preferences scores the same formula, times 1 instead of 0.75
+      // Home uses the same definition with its own statistics and preferences.
       const localRows = r.rows.filter(x => x.project_id === LOCAL_ID);
       expect(localRows.length).toBe(8);
       for (const row of localRows) {
@@ -701,7 +711,7 @@ describe('CC across projects', () => {
     }
   });
 
-  test('remote scoring ignores the resolved kFts under CC (it uses it without CC) and ignores the remote row\'s own preferences', async () => {
+  test('remote CC ignores RRF kFts but keeps the remote row\'s OWN preferences', async () => {
     const scores = (x: Run) => x.rows.filter(r => r.project_id === REMOTE_UUID).map(r => [r.entry_id, r.score]);
     const cc10 = await fanOut({ cc: CC, kFts: 10 }), cc60 = await fanOut({ cc: CC, kFts: 60 });
     expect(scores(cc10)).toEqual(scores(cc60));
@@ -709,16 +719,17 @@ describe('CC across projects', () => {
     expect(scores(rrf10)).not.toEqual(scores(rrf60)); // the confusable: without CC the same fan-out does depend on kFts
     const twins = cc60.rows.filter(r => r.project_id === REMOTE_UUID && r.title!.startsWith('Twin'));
     expect(twins.length).toBe(2);
-    expect(twins[0]!.score).toBe(twins[1]!.score); // confidence 0.95 asserted vs 0.2 hypothesis: neutral preferences
+    expect(twins[0]!.score).not.toBe(twins[1]!.score); // confidence 0.95 asserted vs 0.2 hypothesis applies in both projects
     const localTwins = cc60.rows.filter(r => r.project_id === LOCAL_ID && r.title!.startsWith('Twin'));
     expect(localTwins[0]!.score).not.toBe(localTwins[1]!.score); // the local twins DO differ by their preferences
   });
 
-  test('the merged order is score then project id, and total_matches counts the local rows and the remote rows', async () => {
+  test('the merged order is own score then scope position, and total_matches sums own counts', async () => {
     const r = await fanOut({ cc: CC });
     for (let i = 1; i < r.rows.length; i += 1) {
       const a = r.rows[i - 1]!, b = r.rows[i]!;
-      expect(a.score! > b.score! || (a.score === b.score && a.project_id <= b.project_id)).toBe(true);
+      const position = (id: string): number => id === LOCAL_ID ? 0 : 1;
+      expect(a.score! > b.score! || (a.score === b.score && position(a.project_id) <= position(b.project_id))).toBe(true);
     }
     const nLocal = r.rows.filter(x => x.project_id === LOCAL_ID).length, nRemote = r.rows.filter(x => x.project_id === REMOTE_UUID).length;
     expect([nLocal, nRemote]).toEqual([8, 20]);

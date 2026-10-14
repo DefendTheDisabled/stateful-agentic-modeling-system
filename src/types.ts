@@ -721,7 +721,7 @@ export interface SearchInput {
   confidence_min?: number;
   /** Filter by tags. Returns entries where tags JSON array contains ALL specified tags (AND semantics) — CP-012.05 */
   tags?: string[];
-  /** Limit cross-project fan-out to specific project IDs (CP-029.02) */
+  /** Search exactly these names/UUIDs; home only if named. Empty means home only. */
   project_ids?: string[];
 }
 
@@ -956,17 +956,40 @@ export type EmbeddingAvailabilityCondition =
  * NOT assert that this particular invocation would otherwise have run a vector
  * query, and no consumer may read it that way.
  *
- * `scope` is a closed single value and is load-bearing: both tools merge local
- * results with remote FTS-only rows, so a bare key would read as applying to
- * the whole merged set. Carries no time value of any kind (§6.13).
+ * `scope` is a closed single value: this describes the caller's provider health,
+ * not each project's search outcome (reported separately in sources).
+ * Carries no time value of any kind (§6.13).
  */
 export interface SemanticUnavailableInfo {
   reason: EmbeddingUnavailableReason;
   scope: 'local_project';
 }
 
-/** sams_search output; scoring breakdowns occur only on local query-mode rows. */
+export interface SearchNotSearched {
+  given: string;
+  project_id?: string;
+  project?: string;
+  reason: 'unresolved' | 'unavailable' | 'error' | 'no_federation';
+}
+
+export interface SearchIgnored {
+  given: string;
+  reason: 'cross_project_false' | 'project_ids_given';
+}
+
+/** CP-stm-083: scope and list outcomes, not result completeness or an absence check. */
+export interface SearchSources<K extends string, L extends string> {
+  mode: 'named' | 'all' | 'local';
+  searched: Array<{ project: string; project_id: string; search: K; failed?: L[]; root?: string }>;
+  not_searched?: SearchNotSearched[];
+  ignored?: SearchIgnored[];
+}
+export type StateSearchSources = SearchSources<'hybrid' | 'keyword' | 'metadata', 'keyword' | 'meaning' | 'importance'>;
+export type FileSearchSources = SearchSources<'hybrid' | 'keyword', 'keyword' | 'meaning'>;
+
+/** sams_search output; every project's query-mode rows support scoring breakdowns. */
 export interface SearchOutput {
+  sources?: StateSearchSources;
   results: SearchResult[];
   total_matches: number;
   /**
@@ -1597,6 +1620,7 @@ export interface FileSearchResult {
 
 /** file_search output (§5.9) */
 export interface FileSearchOutput {
+  sources?: FileSearchSources;
   results: FileSearchResult[];
   total_matches: number;
   truncated: boolean;
@@ -1615,9 +1639,9 @@ export interface FileSearchParams {
   section_heading?: string;
   max_results?: number;
   cross_project?: boolean;
-  /** Limit cross-project fan-out to specific project IDs (CP-029.05) */
+  /** Search exactly these names/UUIDs; home only if named. Empty means home only. */
   project_ids?: string[];
-  /** Search within a specific project group (CP-029.05) */
+  /** Search the group's active members when project_ids is not given. */
   project_group?: string;
 }
 
