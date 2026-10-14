@@ -1582,7 +1582,7 @@ describe('CP-070 B-11 executable retirement census', () => {
     expect(feedback).toContain('resolveActiveStateEndpoint(db, input.entry_id, federationDb)');
     expect(readText(join(SAMS_ROOT, 'src/write/pipeline.ts'))).toContain('export async function processWritePipeline');
     const transitions = readText(join(SAMS_ROOT, 'src/tracking/transitions.ts'));
-    expect(transitions).toContain('looser `resolveEntryIds`');
+    expect(transitions).toContain('resolveEntryIds is strict but resolves only inside its supplied database');
     expect(transitions).not.toMatch(/\bresolveEntryIds\s*\(/u);
   });
 
