@@ -288,6 +288,14 @@ class SecondWriteFailsProvider extends GatedProvider {
   }
 }
 
+/** A malformed vector for the third item: vec0 rejects that write. */
+class ThirdWriteFailsProvider extends GatedProvider {
+  override async embedDocumentBatchAttributed(texts: string[]): Promise<ReportedEmbeddings> {
+    const vectors = texts.map((t, i) => (i === 2 ? new Float32Array(3) : vectorFor(t)));
+    return { vectors, bindings: vectors.map(() => 'cpu/q8') } as unknown as ReportedEmbeddings;
+  }
+}
+
 describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 GPT recheck A1 — progress is committed progress', () => {
   let sessionDb: Database;
   let samsDb: Database;
@@ -318,14 +326,14 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 GPT recheck A1 — progress is commi
 
     // The outer drain sees no committed progress and stops after one pass (no retry loop).
     const drained = await drainPendingSessionEmbeddings({ samsDb, embeddingProvider: new SecondWriteFailsProvider(), slicer: unsliced() });
-    expect(drained).toEqual({ passes: 1, embedded: 0, pendingRemaining: 2 });
+    expect(drained).toEqual({ passes: 1, embedded: 0, pendingRemaining: 2, writeFailed: true });
   });
 
   test('CONTROL — valid vectors through the same path complete', async () => {
     const drained = await drainPendingSessionEmbeddings({
       samsDb, embeddingProvider: new GatedProvider(), slicer: createSliceController({ budgetMs: 1e9 }),
     });
-    expect(drained).toEqual({ passes: 2, embedded: 2, pendingRemaining: 0 });
+    expect(drained).toEqual({ passes: 2, embedded: 2, pendingRemaining: 0, writeFailed: false });
     for (const id of indexedIds(samsDb)) expect(vecCount(samsDb, id)).toBe(1);
   });
 
@@ -384,6 +392,22 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 recheck N3 — the drain commits and
     expect(yields.length).toBe(ids.length - 1);
     expect(yields.every(open => open === false)).toBe(true);
     for (const id of ids) expect(status(samsDb, id)).toBe('complete');
+  });
+
+  test('a failure in a later sub-transaction keeps earlier commits, resets only unwritten rows and stops the drain', async () => {
+    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN });
+    samsDb.exec("UPDATE session_message_embeddings SET embedding_status = 'pending'");
+    const ids = indexedIds(samsDb);
+    expect(ids.length).toBeGreaterThan(3);
+    let clock = 0;
+    const slicer = createSliceController({ budgetMs: 1, now: () => (clock += 5), sleep: async () => {} });
+    const drained = await drainPendingSessionEmbeddings({ samsDb, embeddingProvider: new ThirdWriteFailsProvider(), slicer });
+    // One row per sub-transaction: the first two written commit, the third fails and the drain stops.
+    expect(drained).toEqual({ passes: 1, embedded: 2, pendingRemaining: ids.length - 2, writeFailed: true });
+    const rows = ids.map(id => ({ status: status(samsDb, id), vectors: vecCount(samsDb, id) }));
+    expect(rows.filter(r => r.status === 'complete' && r.vectors === 1)).toHaveLength(2);
+    expect(rows.filter(r => r.status === 'pending' && r.vectors === 0)).toHaveLength(ids.length - 2);
+    expect(samsDb.inTransaction).toBe(false);
   });
 
   test('an abort at a yield releases the unwritten claims and leaves nothing open', async () => {

@@ -54,7 +54,7 @@ export interface SessionIndexRunSummary {
   outcome: 'complete' | 'error';
   error?: string;
   batch: { slices: number; fetched: number; consumed: number; processed: number; fts_rows_written: number };
-  drain: { ran: boolean; passes: number; embedded: number; pending_remaining: number | null };
+  drain: { ran: boolean; passes: number; embedded: number; pending_remaining: number | null; write_failed: boolean };
   slices: { count: number; longest_ms: number; over_50ms: number; work_ms: number; rest_ms: number };
 }
 
@@ -177,8 +177,8 @@ async function runSessionIndex(
     ...(error ? { error } : {}),
     batch,
     drain: drain
-      ? { ran: true, passes: drain.passes, embedded: drain.embedded, pending_remaining: drain.pendingRemaining }
-      : { ran: false, passes: 0, embedded: 0, pending_remaining: null },
+      ? { ran: true, passes: drain.passes, embedded: drain.embedded, pending_remaining: drain.pendingRemaining, write_failed: drain.writeFailed }
+      : { ran: false, passes: 0, embedded: 0, pending_remaining: null, write_failed: false },
     slices: summarizeSlices(stats),
   };
   try {

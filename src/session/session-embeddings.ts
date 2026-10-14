@@ -1471,7 +1471,7 @@ export async function embedPendingChunks(
 
   embeddingInProgress = true;
   try {
-    return await _embedPendingChunksInner(samsDb, embeddingProvider, limit, slicer);
+    return (await _embedPendingChunksInner(samsDb, embeddingProvider, limit, slicer)).embedded;
   } finally {
     releaseEmbeddingMutex();
   }
@@ -1482,6 +1482,8 @@ export interface PendingDrainResult {
   embedded: number;
   /** Rows still `pending` when the drain stopped. */
   pendingRemaining: number;
+  /** A vector write transaction rolled back; the drain stopped there (GPT recheck A1). */
+  writeFailed: boolean;
 }
 
 /**
@@ -1489,7 +1491,8 @@ export interface PendingDrainResult {
  *
  * Unlike `embedPendingChunks`, it WAITS for the per-process drain mutex rather than skipping,
  * and loops pass after pass until nothing is pending or a pass embeds nothing (all-null
- * provider, per-item failures, or only stale claims), so the backlog D10 freed drains in one
+ * provider, per-item failures, or only stale claims) or a write transaction rolls back (that
+ * sub-transaction's rows are released; earlier commits stay), so the backlog D10 freed drains in one
  * run without needing new messages. Each pass's writes are sliced (`writeSessionVectorResults`);
  * the embedding call itself is async (the broker), and the drain checks abort between passes.
  */
@@ -1503,21 +1506,25 @@ export async function drainPendingSessionEmbeddings(options: {
   const { samsDb, embeddingProvider, slicer } = options;
   const passSize = options.passSize ?? EMBEDDING_MAX_BATCH_SIZE;
   const maxPasses = options.maxPasses ?? Number.POSITIVE_INFINITY;
-  const result: PendingDrainResult = { passes: 0, embedded: 0, pendingRemaining: 0 };
+  const result: PendingDrainResult = { passes: 0, embedded: 0, pendingRemaining: 0, writeFailed: false };
 
   while (result.passes < maxPasses) {
     slicer.throwIfAborted();
     await acquireEmbeddingMutexWaiting();
-    let embedded: number;
+    let pass: PendingPassResult;
     try {
       slicer.throwIfAborted();
-      embedded = await _embedPendingChunksInner(samsDb, embeddingProvider, passSize, slicer);
+      pass = await _embedPendingChunksInner(samsDb, embeddingProvider, passSize, slicer);
     } finally {
       releaseEmbeddingMutex();
     }
     result.passes++;
-    result.embedded += embedded;
-    if (embedded === 0) break;
+    result.embedded += pass.embedded;
+    if (pass.writeFailed) {
+      result.writeFailed = true;
+      break;
+    }
+    if (pass.embedded === 0) break;
     await slicer.maybeYield();
   }
 
@@ -1527,12 +1534,18 @@ export async function drainPendingSessionEmbeddings(options: {
   return result;
 }
 
+/** One drain pass: committed vectors, and whether a write transaction rolled back. */
+interface PendingPassResult {
+  embedded: number;
+  writeFailed: boolean;
+}
+
 async function _embedPendingChunksInner(
   samsDb: Database,
   embeddingProvider: EmbeddingProvider,
   limit: number,
   slicer?: SliceController,
-): Promise<number> {
+): Promise<PendingPassResult> {
   const batchSize = Math.min(limit, EMBEDDING_MAX_BATCH_SIZE);
 
   // Claim rows atomically
@@ -1547,7 +1560,7 @@ async function _embedPendingChunksInner(
     RETURNING id
   `).all(batchSize) as Array<{ id: number }>;
 
-  if (claimedRows.length === 0) return 0;
+  if (claimedRows.length === 0) return { embedded: 0, writeFailed: false };
 
   // Fetch content for claimed rows (content lives in FTS5 table)
   const rowsWithContent: Array<{ id: number; content: string }> = [];
@@ -1568,7 +1581,7 @@ async function _embedPendingChunksInner(
     }
   }
 
-  if (rowsWithContent.length === 0) return 0;
+  if (rowsWithContent.length === 0) return { embedded: 0, writeFailed: false };
 
   // Batch embed all texts
   const texts = rowsWithContent.map(r => r.content);
@@ -1585,14 +1598,14 @@ async function _embedPendingChunksInner(
     samsDebug.warn('session-embeddings', 'Batch embedding failed — rows reset to pending', {
       count: rowsWithContent.length,
     });
-    return 0;
+    return { embedded: 0, writeFailed: false };
   }
 
   // CP-stm-086 D10 + recheck N3: content-bound writes, committed and yielded in slices.
   const written = await writeSessionVectorResults(
     samsDb, rowsWithContent, embeddings, bindings, slicer ?? createSliceController(),
   );
-  return written.embedded;
+  return { embedded: written.embedded, writeFailed: !written.ok };
 }
 
 // ─── Vector writes bound to the text they embed (CP-stm-086 D10) ─

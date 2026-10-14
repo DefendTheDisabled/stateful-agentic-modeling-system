@@ -284,6 +284,31 @@ describe('CP-stm-086 GPT recheck A6 — no position map survives a yield', () =>
     expect(maxIndex).toBe(3);
   });
 
+  test('an older-timestamped message imported between slices: later rows take fresh positions', async () => {
+    runSlices(n => {
+      if (n === 0) {
+        // After msg_a6_0 (t=1000) is indexed at position 0, an import lands BEFORE it (t=995).
+        insertTextMessage(sessionDb, 'ses_a6', 'msg_a6_imp', 'user', 995, 'imported older text numberimp');
+      }
+    });
+    const { sessionSearch, sessionRead } = await import('../../src/session/session-access.js');
+    // Rows written after the import use the current order: imp=0, a6_0=1, a6_1=2, ...
+    for (const [id, expectedPosition] of [['msg_a6_1', 2], ['msg_a6_2', 3], ['msg_a6_3', 4], ['msg_a6_4', 5]] as const) {
+      const n = id.slice(-1);
+      const hits = await sessionSearch(sessionDb, samsDb, null, { query: `number${n}`, session_id: 'ses_a6', limit: 5 });
+      const hit = hits.find(h => h.content_excerpt?.includes(`number${n}`));
+      expect({ id, position: hit?.message_index }).toEqual({ id, position: expectedPosition });
+      const read = sessionRead(sessionDb, { session_id: 'ses_a6', offset: hit!.message_index, limit: 1 });
+      expect(read[0]?.message_id).toBe(id);
+    }
+    // Accepted stage-A residual (D16, GPT A4): the row written before the import keeps its old
+    // position, and the import itself lies behind the cursor - stage B's verifier repairs both.
+    const stale = samsDb.query<{ m: number }, []>(
+      "SELECT MIN(message_index) AS m FROM session_message_embeddings WHERE session_id = 'ses_a6'").get()!.m;
+    expect(stale).toBe(0);
+    expect(indexedMessageCount(samsDb, 'ses_a6')).toBe(5);
+  });
+
   test('a session moved out of the project between slices is not indexed further', () => {
     runSlices(n => {
       if (n === 1) sessionDb.exec(`UPDATE session SET project_id = '${PROJECT_IDS.OTHER}' WHERE id = 'ses_a6'`);
@@ -463,7 +488,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 D12 step 5 — the pending drain', (
     await runner.whenIdle();
     const summary = lastRun(samsDb)!;
     expect(summary.batch.fetched).toBe(0);
-    expect(summary.drain).toEqual({ ran: true, passes: 2, embedded: backlog, pending_remaining: 0 });
+    expect(summary.drain).toEqual({ ran: true, passes: 2, embedded: backlog, pending_remaining: 0, write_failed: false });
     expect(pending()).toBe(0);
   });
 
@@ -521,6 +546,23 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 D12 step 5 — the pending drain', (
     // The mutex is free afterwards: a real-time drain is not skipped.
     samsDb.exec("UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE id = (SELECT MAX(id) FROM session_message_embeddings)");
     expect(await embedPendingChunks(samsDb, new GatedProvider(), 5)).toBe(1);
+  });
+
+  test('disposal during an embedding await: no vector is written and every claim is released', async () => {
+    const backlog = pending();
+    const provider = new GatedProvider();
+    provider.hold();
+    const disposed = new AbortController();
+    const drain = drainPendingSessionEmbeddings({
+      samsDb, embeddingProvider: provider, slicer: createSliceController({ signal: disposed.signal }),
+    }).then(() => 'finished', (err: Error) => err.name);
+    await provider.entered;
+    disposed.abort();
+    provider.release();
+    expect(await drain).toBe('SliceAbortedError');
+    expect(samsDb.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM session_message_embeddings WHERE embedding_status IN ('complete', 'in_progress')").get()!.c).toBe(0);
+    expect(samsDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM vec_session_messages').get()!.c).toBe(0);
+    expect(pending()).toBe(backlog);
   });
 
   test('stops when a pass makes no progress', async () => {
