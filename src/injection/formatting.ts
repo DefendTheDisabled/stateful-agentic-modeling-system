@@ -17,12 +17,13 @@ function escapeAttribute(value: string): string {
 }
 
 function fullEntries(state: InjectionState): InjectionEntry[] {
-  return [...state.tier_1_content, ...state.tier_2_content].filter(e => isActiveEntryType(e.type));
+  return [...state.tier_1_content, ...state.tier_2_content].filter(e =>
+    isActiveEntryType(e.type) && e.injection_reason !== 'reintroduction_reference');
 }
 
 /** Actual section presence, not a count of full bodies or the diagnostic cold-start flag. */
 export function hasInjectionSections(state: InjectionState): boolean {
-  return fullEntries(state).length > 0 ||
+  return [...state.tier_1_content, ...state.tier_2_content].some(e => isActiveEntryType(e.type)) ||
     (state.listed_pins ?? []).some(e => isActiveEntryType(e.type)) ||
     (state.delta_summary?.details ?? []).some(e => isActiveEntryType(e.type)) ||
     state.available_state_index.length > 0 || state.notifications.length > 0;
@@ -46,12 +47,24 @@ function summaryView(entry: ListedInjectionEntry): string {
   return entry.compact_summary_source === 'extractive' ? `Extract: ${summary}` : summary;
 }
 
+/** DD18: framing only; the exact closing prefix is the sole body transformation. */
+function containEntryBody(rawBody: string, displayId: string): string {
+  return `<entry id="${escapeAttribute(displayId)}">\n${rawBody.replaceAll('</entry', '<\\/entry')}\n</entry>`;
+}
+
 function formatFullEntry(entry: InjectionEntry, projectName: string): string {
-  const heading = `### ${displayEntryId(entry.entry_id, projectName)} · ${entry.title ?? 'Untitled'} · ${entry.type} · ${ageLabel(entry.staleness_days)}${qualifiers(entry)}`;
+  const displayId = displayEntryId(entry.entry_id, projectName);
+  const heading = `### ${displayId} · ${entry.title ?? 'Untitled'} · ${entry.type} · ${ageLabel(entry.staleness_days)}${qualifiers(entry)}`;
   const summary = (entry.epistemic_status === 'disputed' || entry.epistemic_status === 'hypothesis') &&
     entry.compact_summary_source === 'agent_generated' && entry.compact_summary
     ? `\nSummary: ${oneLine(entry.compact_summary)}` : '';
-  return `${heading}${summary}\n${shiftEntryHeadings(entry.content)}`;
+  const update = entry.injection_reason === 'reintroduction_delta' ? '\n[Updated since last injection]' : '';
+  return `${heading}${summary}${update}\n${containEntryBody(entry.content, displayId)}`;
+}
+
+/** The older host's unchanged reference decision is navigation, not a full source body. */
+function formatReintroductionReference(entry: InjectionEntry, projectName: string): string {
+  return `- ${displayEntryId(entry.entry_id, projectName)} · ${oneLine(entry.title ?? 'Untitled')} · ${entry.type} · ${ageLabel(entry.staleness_days)}${qualifiers(entry)} — ${oneLine(entry.content)}`;
 }
 
 /** Includes its own leading/trailing separators: A3 charges these exact rendered bytes. */
@@ -77,7 +90,8 @@ function formatGroups(entries: InjectionEntry[], projectName: string, scored: bo
     if (scored) group.sort((a, b) => (b.relevance_score ?? 0) - (a.relevance_score ?? 0));
     if (group.length === 0) continue;
     result.push(`\n## ${heading}`);
-    for (const entry of group) result.push(formatFullEntry(entry, projectName));
+    for (const entry of group) result.push(entry.injection_reason === 'reintroduction_reference'
+      ? formatReintroductionReference(entry, projectName) : formatFullEntry(entry, projectName));
   }
   return result;
 }
@@ -160,119 +174,4 @@ export function formatStateBlock(state: InjectionState): string {
   if (!selected || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(selected) ||
       !Number.isFinite(Date.parse(selected))) throw new Error('Mode-1 selection instant is missing or invalid');
   return renderMeasured(state).block;
-}
-
-interface HeadingView { line: number; end: number; depth: number; prefix: string; text: string }
-
-/**
- * A presentation-only CommonMark block scan: ATX/Setext headings outside code/raw HTML,
- * retaining quote/list containers and every untouched line's original line ending.
- */
-export function shiftEntryHeadings(rawBody: string): string {
-  const lines = rawBody.match(/[^\r\n]*(?:\r\n|\n|\r|$)/g)?.filter((line, i, all) => line !== '' || i < all.length - 1) ?? [];
-  const text = lines.map(line => line.replace(/(?:\r\n|\n|\r)$/, ''));
-  const eol = lines.map((line, i) => line.slice(text[i]!.length));
-  const headings: HeadingView[] = [];
-  let fence: { char: string; count: number; key: string } | null = null;
-  let htmlEnd: RegExp | 'blank' | null = null;
-  let listIndent = 0;
-  let quoteDepth = 0;
-  let paragraph: Array<{ line: number; prefix: string; body: string; key: string }> = [];
-  for (let i = 0; i < text.length; i++) {
-    const original = text[i]!;
-    let offset = 0;
-    let depth = 0;
-    // Strip only actual container syntax; four-space indented code is not a heading.
-    while (true) {
-      const quote = /^( {0,3})>[ \t]?/.exec(original.slice(offset));
-      if (!quote) break;
-      offset += quote[0].length;
-      depth++;
-    }
-    if (depth !== quoteDepth) { listIndent = 0; quoteDepth = depth; paragraph = []; }
-    const rest = original.slice(offset);
-    const marker = /^( {0,3})(?:[-+*]|\d{1,9}[.)])([ \t]+)(?=\S)/.exec(rest);
-    if (marker) {
-      offset += marker[0].length;
-      listIndent = marker[0].length;
-      paragraph = [];
-    } else if (listIndent && /^\s*$/.test(rest)) {
-      paragraph = [];
-    } else if (listIndent && rest.startsWith(' '.repeat(listIndent))) {
-      offset += listIndent;
-    } else if (listIndent) {
-      listIndent = 0;
-    }
-    // Quotes can be nested inside a list item.
-    while (true) {
-      const quote = /^( {0,3})>[ \t]?/.exec(original.slice(offset));
-      if (!quote) break;
-      offset += quote[0].length;
-      depth++;
-    }
-    const body = original.slice(offset);
-    const prefix = original.slice(0, offset);
-    const key = `${depth}:${listIndent}`;
-    if (fence && fence.key !== key) fence = null;
-    if (fence) {
-      const close = new RegExp(`^ {0,3}${fence.char}{${fence.count},}[ \\t]*$`);
-      if (close.test(body)) fence = null;
-      paragraph = [];
-      continue;
-    }
-    if (htmlEnd) {
-      if (htmlEnd === 'blank' ? /^\s*$/.test(body) : htmlEnd.test(body)) htmlEnd = null;
-      paragraph = [];
-      continue;
-    }
-    const opening = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(body);
-    if (opening && !(opening[1]![0] === '`' && opening[2]!.includes('`'))) {
-      fence = { char: opening[1]![0]!, count: opening[1]!.length, key };
-      paragraph = [];
-      continue;
-    }
-    const rawHtml: Array<[RegExp, RegExp | 'blank']> = [
-      [/^ {0,3}<(script|pre|style|textarea)(?:[\s>]|$)/i, /<\/(?:script|pre|style|textarea)>/i],
-      [/^ {0,3}<!--/, /-->/], [/^ {0,3}<\?/, /\?>/], [/^ {0,3}<![A-Z]/, />/],
-      [/^ {0,3}<!\[CDATA\[/, /\]\]>/],
-      [/^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[\s/>]|$)/i, 'blank'],
-    ];
-    const html = rawHtml.find(([start]) => start.test(body));
-    if (html) {
-      if (html[1] === 'blank' || !html[1].test(body)) htmlEnd = html[1];
-      paragraph = [];
-      continue;
-    }
-    const atx = /^( {0,3})(#{1,6})(?:[ \t]+(.*)|$)/.exec(body);
-    if (atx) {
-      const headingText = (atx[3] ?? '').replace(/[ \t]+#+[ \t]*$/, '').trim();
-      headings.push({ line: i, end: i, depth: atx[2]!.length, prefix: prefix + atx[1], text: headingText });
-      paragraph = [];
-      continue;
-    }
-    const underline = /^ {0,3}(=+|-+)[ \t]*$/.exec(body);
-    if (underline && paragraph.length && paragraph.every(p => p.key === key)) {
-      headings.push({ line: paragraph[0]!.line, end: i, depth: underline[1]![0] === '=' ? 1 : 2,
-        prefix: paragraph[0]!.prefix, text: paragraph.map(p => p.body.trim()).join(' ') });
-      paragraph = [];
-      continue;
-    }
-    if (/^(?: {4}|\t)/.test(body) || /^\s*$/.test(body) ||
-        /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(body)) {
-      paragraph = [];
-    } else {
-      if (paragraph.length && paragraph[0]!.key !== key) paragraph = [];
-      paragraph.push({ line: i, prefix, body, key });
-    }
-  }
-  if (headings.length === 0) return rawBody;
-  const minimum = Math.min(...headings.map(h => h.depth));
-  const output = [...lines];
-  for (const heading of headings) {
-    const shifted = 4 + heading.depth - minimum;
-    const rendered = shifted <= 6 ? `${'#'.repeat(shifted)} ${heading.text}` : `**${heading.text}**`;
-    output[heading.line] = heading.prefix + rendered + eol[heading.end];
-    for (let i = heading.line + 1; i <= heading.end; i++) output[i] = '';
-  }
-  return output.join('');
 }

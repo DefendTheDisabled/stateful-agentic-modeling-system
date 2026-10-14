@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } f
 import type { Database } from 'bun:sqlite';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { getContext } from '../../src/injection/pipeline.js';
-import { formatInjection, formatListedPins, formatStateBlock, shiftEntryHeadings } from '../../src/injection/formatting.js';
+import { formatInjection, formatListedPins, formatStateBlock } from '../../src/injection/formatting.js';
 import { computeContentHash } from '../../src/injection/anti-feedback.js';
 import { computeObservedRevision } from '../../src/injection/revision.js';
 import { confirmNoticeRows } from '../../src/injection/held-state.js';
@@ -76,7 +76,9 @@ describe('CP-stm-085 A1 / E1 — addressed raw bodies and frozen event age', () 
       expect(entry.canonical_hash).toBe(computeContentHash(entry.content));
       expect(entry.observed_revision).toBe(computeObservedRevision(entry.content, 'hypothesis', null));
     }
-    expect(body).toContain('#### Body title\nUncut body');
+    expect(body).toContain('<entry id="test-project:1">\n# Body title\nUncut body\n</entry>');
+    for (let i = 1; i <= types.length; i++) expect(body).toContain(`<entry id="test-project:${i}">`);
+    expect(body.match(/^<\/entry>$/gm)).toHaveLength(types.length);
     expect(body).toContain('Summary: Summary');
     expect(db.query('SELECT content FROM state_entries').all()).toEqual(types.map(() => ({ content: '# Body title\nUncut body' })));
   });
@@ -237,7 +239,7 @@ describe('CP-stm-085 A3 / A4 / A5 — full status and no hidden eligible pins', 
 });
 
 describe('CP-stm-085 A6 / W1 — one frozen wrapper and independent whole-size oracle', () => {
-  test('escaped project/UTC selection/full count/shifted headings/notifications/footer measured exactly', async () => {
+  test('escaped project/UTC selection/full count/contained bodies/notifications/footer measured exactly', async () => {
     db.prepare('UPDATE project_meta SET value = ? WHERE key = \'project_name\'').run('&<>"\'');
     seed(1, { content: '# Small\n###### Deep\nText' });
     seed(2, { tokens: 10000 });
@@ -247,7 +249,7 @@ describe('CP-stm-085 A6 / W1 — one frozen wrapper and independent whole-size o
     const block = formatStateBlock(state);
     expect(block).toStartWith(`<sams:state project="&amp;&lt;&gt;&quot;&apos;" selected="${T}" entries="1">`);
     expect(block).not.toContain(' session=');
-    expect(block).toContain('#### Small\n**Deep**');
+    expect(block).toContain('<entry id="test-project:1">\n# Small\n###### Deep\nText\n</entry>');
     const printed = /complete\. ([\d.]+) rendered tokens/.exec(block)![1]!;
     expect(Number(printed)).toBe(block.length / 4);
     setSystemTime(new Date('2026-12-31T23:59:59Z'));
@@ -389,25 +391,121 @@ describe('CP-stm-085 A8 — unavailable chosen anchors use calendar, not zero ga
   });
 });
 
-describe('CP-stm-085 R1 — CommonMark body hierarchy, untouched code/literals', () => {
-  const cases: Array<[string, string]> = [
-    ['# H1\n## H2\n### H3\n###### H6', '#### H1\n##### H2\n###### H3\n**H6**'],
-    ['## Starts at two\n### Next', '#### Starts at two\n##### Next'],
-    ['Title\n=====\n\nOther\n-----', '#### Title\n\n##### Other'],
-    ['---\n\n# Real', '---\n\n#### Real'],
-    ['#1 priority\n#hashtag\n####### literal\n\\# escaped\n\n## Real', '#1 priority\n#hashtag\n####### literal\n\\# escaped\n\n#### Real'],
-    ['```md\n# Code\nTitle\n---\n```\n\n## Real', '```md\n# Code\nTitle\n---\n```\n\n#### Real'],
-    ['    # Code\n\t## Code\n\n## Real', '    # Code\n\t## Code\n\n#### Real'],
-    ['> # Quote\n> ## Child\n\n- ### Item\n  #### Item child', '> #### Quote\n> ##### Child\n\n- ###### Item\n  **Item child**'],
-    ['<pre>\n# Code\n</pre>\n\n## Real', '<pre>\n# Code\n</pre>\n\n#### Real'],
-    ['No headings\r\nunchanged.', 'No headings\r\nunchanged.'],
-    ['# Trailing ###\r\n## Child\r\n', '#### Trailing\r\n##### Child\r\n'],
-    // CommonMark regressions found by independent/native discrimination; Stage 1 is
-    // blocked while the parser implementation form is returned to the Principal.
-    ['- > ```\n  > # Code\n  > ```\n\n## Real', '- > ```\n  > # Code\n  > ```\n\n#### Real'],
-    ['-     # Code\n\n## Real', '-     # Code\n\n#### Real'],
-    ['<custom>\n# Literal HTML\n</custom>\n\n## Real', '<custom>\n# Literal HTML\n</custom>\n\n#### Real'],
-    ['[ref]: /url\n---\n\n## Real', '[ref]: /url\n---\n\n#### Real'],
+describe('CP-stm-085 R1 / DD18 — verbatim full-body containment, no Markdown parser', () => {
+  const bodies = [
+    '# H1\n## H2\n### H3\n###### H6', '## Starts at two\n### Next',
+    'Title\n=====\n\nOther\n-----', '---\n\n# Real',
+    '#1 priority\n#hashtag\n####### literal\n\\# escaped\n\n## Real',
+    '```md\n# Code\nTitle\n---\n```\n\n## Real', '    # Code\n\t## Code\n\n## Real',
+    '> # Quote\n> ## Child\n\n- ### Item\n  #### Item child', '<pre>\n# Code\n</pre>\n\n## Real',
+    'No headings\r\nunchanged.', '# Trailing ###\r\n## Child\r\n',
+    '- > ```\n  > # Code\n  > ```\n\n## Real', '-     # Code\n\n## Real',
+    '<custom>\n# Literal HTML\n</custom>\n\n## Real', '[ref]: /url\n---\n\n## Real',
+    '```yaml\n- a: 1\n# comment\n```\n\n## Real', '10. item\n    - ### Nested heading\n\n## Real',
+    '> foo\nbar\n===', '# Top\n#### Deep\n---', '# Top\n####\n',
+    'Issue #\n---', 'Title  \ncontinuation\n---', '  \tLeading\r\n\r\nTrailing  \r', '',
   ];
-  for (const [input, output] of cases) test(JSON.stringify(input), () => { expect(shiftEntryHeadings(input)).toBe(output); });
+  for (const raw of bodies) test(`body bytes ${JSON.stringify(raw)}`, async () => {
+    seed(1, { content: raw });
+    const state = await select();
+    const block = formatStateBlock(state);
+    expect(block).toContain(`<entry id="test-project:1">\n${raw}\n</entry>`);
+    expect(state.tier_1_content[0]!.content).toBe(raw);
+    expect(state.tier_1_content[0]!.canonical_hash).toBe(computeContentHash(raw));
+    expect(state.tier_1_content[0]!.observed_revision).toBe(computeObservedRevision(raw, 'asserted', null));
+    expect(db.query<{ content: string }, []>('SELECT content FROM state_entries').get()!.content).toBe(raw);
+    expect(state.metadata.tokens_used).toBe(block.length / 4);
+  });
+
+  test('only the exact literal closing prefix is escaped, at line start/mid-line/repeated and incomplete', async () => {
+    const raw = '</entry>\nmid </entry more>\n</entry</entry\n<\\/entry>\n</ENTRY>\n</entr';
+    const view = '<\\/entry>\nmid <\\/entry more>\n<\\/entry<\\/entry\n<\\/entry>\n</ENTRY>\n</entr';
+    seed(1, { content: raw });
+    const state = await select();
+    expect(formatStateBlock(state)).toContain(`<entry id="test-project:1">\n${view}\n</entry>`);
+    expect(state.tier_1_content[0]!.content).toBe(raw);
+    expect(state.tier_1_content[0]!.canonical_hash).toBe(computeContentHash(raw));
+    expect(state.tier_1_content[0]!.observed_revision).toBe(computeObservedRevision(raw, 'asserted', null));
+  });
+
+  test('entry display-ID attribute is escaped once; body-looking tags/headings never determine full counts', async () => {
+    db.prepare('UPDATE project_meta SET value = ? WHERE key = \'project_name\'').run('&<>"\'');
+    seed(1, { id: '12345678-1234-1234-1234-123456789abc:1', content: '<entry id="spoof">\n### Fake full\n## Fake section' });
+    const state = await select();
+    const block = formatStateBlock(state);
+    expect(block).toContain('<entry id="&amp;&lt;&gt;&quot;&apos;:1">\n<entry id="spoof">\n### Fake full\n## Fake section\n</entry>');
+    expect(block).toStartWith(`<sams:state project="&amp;&lt;&gt;&quot;&apos;" selected="${T}" entries="1">`);
+  });
+
+  test('forced status is contained; Summary precedes its body; overflow lines have no entry tags', async () => {
+    seed(1, { type: 'project_state', section: 'project-status', priority: 'SEARCH_AVAILABLE',
+      content: '## Status body', status: 'disputed', summary: 'Qualified summary' });
+    seed(2, { tokens: 10000, content: '## Listed only body' });
+    const state = await select(20, 1000);
+    const block = formatStateBlock(state);
+    expect(block).toContain('Summary: Qualified summary\n<entry id="test-project:1">\n## Status body\n</entry>');
+    expect(block.indexOf('<entry id="test-project:1">')).toBeLessThan(block.indexOf('## Listed pins'));
+    expect(block).not.toContain('<entry id="test-project:2">');
+    expect(block).not.toContain('## Listed only body');
+    expect(block.match(/^<\/entry>$/gm)).toHaveLength(1);
+  });
+});
+
+describe('CP-stm-085 A6 / A7 — older reintroduction representations versus full counts', () => {
+  test('older same-body reference remains navigation/logged reintroduction, with zero full count and live section presence', async () => {
+    seed(1, { priority: 'SEARCH_AVAILABLE', content: '## Stored source body' });
+    await select();
+    db.exec(`UPDATE injection_log SET still_in_context=0 WHERE session_id='current'`);
+    const state = await select();
+    expect(state.tier_2_content).toHaveLength(1);
+    expect(state.tier_2_content[0]!.injection_reason).toBe('reintroduction_reference');
+    const block = formatStateBlock(state);
+    expect(block).toStartWith(`<sams:state project="Test Project" selected="${T}" entries="0">`);
+    expect(block).toContain('- test-project:1 · Title 1 · observation · 13d ago — [Previously injected');
+    expect(block).not.toContain('<entry id=');
+    expect(block).not.toContain('## Stored source body');
+    const handler = new MessageHandler({ db, sessionManager: new SessionManager(), embeddingProvider: null,
+      projectPath: '/isolated/cp085', resolvedConfig: CONFIG_DEFAULTS });
+    const host = handler as unknown as { formatInjectionPayload(s: InjectionState): string | null };
+    expect(host.formatInjectionPayload(state)).toBe(block);
+    const rows = db.query<{ injection_type: string; still_in_context: number; content_hash: string; observed_revision: string }, []>(
+      'SELECT injection_type,still_in_context,content_hash,observed_revision FROM injection_log ORDER BY id').all();
+    expect(rows).toHaveLength(2);
+    expect(rows[1]!.injection_type).toBe('reintroduction');
+    expect(rows[1]!.still_in_context).toBe(1); // Legacy bookkeeping is deliberately retained.
+    expect(rows[1]!.content_hash).toBe(computeContentHash('## Stored source body'));
+    expect(rows[1]!.observed_revision).toBeNull(); // Unkeyed legacy rows never captured this field.
+    expect(state.tier_2_content[0]!.observed_revision).toBe(computeObservedRevision('## Stored source body', 'asserted', null));
+    expect(state.metadata.tokens_used).toBe(block.length / 4);
+  });
+
+  test('older changed-body delta is full raw source, with its update cue outside the container', async () => {
+    seed(1, { priority: 'SEARCH_AVAILABLE', content: 'Old body' });
+    await select();
+    db.exec(`UPDATE state_entries SET content='## Changed raw body' WHERE id=1`);
+    const state = await select();
+    const entry = state.tier_2_content[0]!;
+    expect(entry.injection_reason).toBe('reintroduction_delta');
+    expect(entry.content).toBe('## Changed raw body');
+    expect(formatStateBlock(state)).toContain('[Updated since last injection]\n<entry id="test-project:1">\n## Changed raw body\n</entry>');
+    expect(formatStateBlock(state)).toStartWith(`<sams:state project="Test Project" selected="${T}" entries="1">`);
+    expect(entry.canonical_hash).toBe(computeContentHash('## Changed raw body'));
+    expect(entry.observed_revision).toBe(computeObservedRevision('## Changed raw body', 'asserted', null));
+  });
+
+  test('keyed stored start keeps full rendering for unchanged and changed prior bodies, with reintroduction categories', async () => {
+    seed(1, { priority: 'SEARCH_AVAILABLE', content: '## Original raw body' });
+    await select(6000, 25000, 'first-start');
+    confirmNoticeRows(db, 'current', 'first-start');
+    const unchanged = await select(6000, 25000, 'second-start');
+    expect(unchanged.tier_2_content[0]!.injection_reason).toBe('start_full_render');
+    expect(formatStateBlock(unchanged)).toContain('<entry id="test-project:1">\n## Original raw body\n</entry>');
+    expect(formatStateBlock(unchanged)).toStartWith(`<sams:state project="Test Project" selected="${T}" entries="1">`);
+    db.exec(`UPDATE state_entries SET content='## Revised raw body' WHERE id=1`);
+    const changed = await select(6000, 25000, 'third-start');
+    expect(changed.tier_2_content[0]!.content).toBe('## Revised raw body');
+    expect(changed.tier_2_content[0]!.injection_type).toBe('reintroduction');
+    expect(formatStateBlock(changed)).toContain('<entry id="test-project:1">\n## Revised raw body\n</entry>');
+    expect(formatStateBlock(changed)).not.toContain('[Updated since last injection]');
+  });
 });

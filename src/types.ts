@@ -610,6 +610,7 @@ export interface InjectionEntry {
   type: EntryType;
   section: string | null;
   title: string | null;
+  /** Raw stored body when full; legacy reintroduction_reference supplies navigation text. */
   content: string;
   confidence: number;
   /** CP-stm-085: presentation qualifications, separate from the raw observed revision. */

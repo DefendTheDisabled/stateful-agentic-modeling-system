@@ -762,8 +762,8 @@ function applyReintroduction(
         injectionType = 'reintroduction';
         break;
       case 'INJECT_DELTA':
-        // Content has changed since last injection — flag as update, inject full content
-        injectedContent = `[Updated since last injection]\n${candidate.content}`;
+        // DD18 keeps the stored body raw; the formatter renders the update cue outside it.
+        injectedContent = candidate.content;
         injectionReason = 'reintroduction_delta';
         injectionType = 'reintroduction';
         break;
