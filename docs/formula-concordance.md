@@ -1,6 +1,6 @@
 # SAMS v0.21.1 — Formula Concordance & Parameter Registry
 Author: Principal-Partner 2026-03-13
-Edited by: Partner-Opus 2026-10-13T06:31-05:00 — CP-stm-081 documentation audit: final_score includes negative-feedback dampening (D8); normalizeBM25 has no caller and no breakdown field (D9); phase boost gives the search path's guarded form beside Mode 1's (D3)
+Edited by: Partner-Opus 2026-10-13T20:01-05:00 — CP-stm-081 final: rank-credit spread corrected (≈ 0.017 at N = 10, audit D6); search's retrieval strength is clamped at distance 0 while Mode 1's is not (C9)
 
 ## Purpose
 Single reference for every formula in SAMS, their canonical definitions, where they appear with different applications, and exact parameters. Resolves which definition is authoritative when the spec uses the same concept in multiple contexts.
@@ -47,7 +47,7 @@ Before implementing any formula, look it up here. The concordance shows the CANO
 - **Defined at**: §5.2 step 3a (L2254)
 - **Used in**: §5.2 (search pipeline only — NOT injection)
 - **Parameters**: K_FTS=60, K_VECTOR=40, K_IMPORTANCE=120 (retained after CP-stm-081 measured seven alternatives; SPEC Appendix B). All source_weights=1.0.
-- **Implementation note**: Search path ONLY. Injection uses `base_score × content_gate`. RRF compresses scores into ~0.002 range — post-fusion multipliers dominate.
+- **Implementation note**: Search path ONLY. Injection uses `base_score × content_gate`. High K flattens rank credit within each source (keyword ranks 1–10: 1/61 to 1/70, ≈ 0.002); the fused spread also depends on N (each list is 3N deep, `OVERFETCH_MULTIPLIER`) and on how many lists an entry is in: ≈ 0.017 at N = 10 for an entry in all three lists. Post-fusion multipliers reorder entries whose fused scores are close (SPEC Appendix B, *Score spread*).
 
 #### Cross-project row score (Search Path merge)
 - **Canonical definition**: a remote row at remote keyword rank r scores what a local candidate with the same keyword rank, no other list's points and neutral preferences (type boost, confidence and status multipliers 1.0) would score, × 0.75. Under the production ranker: `cross_project_score = 0.75 / (K_FTS + r)` = `0.75 / (60 + r)`; current-project rows: `cross_project_score = final_score × 1.0`.
@@ -73,11 +73,11 @@ Before implementing any formula, look it up here. The concordance shows the CANO
 - **Implementation note**: TANH in SQLite: `(EXP(2*x) - 1) / (EXP(2*x) + 1)`. Spacing clamp prevents EXP overflow. When `access_utility_sum ≤ 1` or `avg_session_gap` IS NULL, spacing bonus = 0.
 
 #### retrieval_strength (Dynamic)
-- **Canonical definition**: `retrieval_strength = MAX(0.05, EXP(-effective_distance / stability))`
+- **Canonical definition**: `retrieval_strength = MAX(0.05, EXP(-effective_distance / stability))` in Mode 1 (`buildScoringCTE`); in search's importance list (`buildSearchCTE`) `MAX(0.05, EXP(-MAX(0, effective_distance) / stability))`, at most 1 (CP-stm-081 C9)
 - **Defined at**: §7.4 (L3646), full SQL at §6.2 CTE `stability_calc` (L2662-2683)
 - **Used in**: §6.2 (as `current_retrieval_strength` in the CTE — NOT the stored column)
 - **Parameters**: RS_FLOOR=0.05
-- **Implementation note**: ALWAYS dynamically recomputed at scoring time. The stored `retrieval_strength` column is a diagnostic cache only.
+- **Implementation note**: ALWAYS dynamically recomputed at scoring time. The stored `retrieval_strength` column is a diagnostic cache only. The search clamp exists because cross-project writes stored the originating project's session index: where it exceeds the current index the distance is negative and the unclamped value grows without bound (about 1e115 measured), pinning an entry atop the importance list. Mode 1 is unclamped (CP-stm-085 bounds its own); SPEC §6.2, *Search-path retrieval-strength cap*.
 
 #### effective_distance (Hybrid Session+Calendar)
 - **Canonical definition**: Three-branch CASE expression:

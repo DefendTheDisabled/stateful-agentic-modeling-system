@@ -1,6 +1,6 @@
 # SAMS v0.21.1 — Implementation Hazard Map
 Author: Principal-Partner 2026-03-13
-Edited by: Partner-Opus 2026-10-13T06:31-05:00 — CP-stm-081 documentation audit: HM-03-011 adds the search path's guarded phase match (D3); HM-04-008 Why names the foreign-prefix wrong answer and the intended fallthrough (D1)
+Edited by: Partner-Opus 2026-10-13T20:01-05:00 — CP-stm-081 final: HM-03-006 search's clamped retrieval strength beside Mode 1's (C9); HM-04-002 native sams_search line layout (C8)
 
 ---
 
@@ -228,7 +228,7 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Discovered**: CP-001.03 / Assessment 1 (unanimous)
 - **Trap**: Using pure calendar-time Ebbinghaus decay
 - **Wrong**: `retrieval_strength = exp(-days_since / stability)` — calendar days only
-- **Right**: `effective_distance = W_SESSION × session_distance + W_CALENDAR × LN(1 + days)` then `retrieval_strength = MAX(0.05, EXP(-effective_distance / stability))` with W_SESSION=1.0, W_CALENDAR=0.3
+- **Right**: `effective_distance = W_SESSION × session_distance + W_CALENDAR × LN(1 + days)` then `retrieval_strength = MAX(0.05, EXP(-effective_distance / stability))` with W_SESSION=1.0, W_CALENDAR=0.3. In search's importance list (`buildSearchCTE`) clamp first: `EXP(-MAX(0, effective_distance) / stability)`, at most 1, because cross-project writes stored session indices above the target's counter and the unclamped value then grows without bound (CP-stm-081 C9). Mode 1 (`buildScoringCTE`) is unclamped; CP-stm-085 bounds its own.
 - **Why**: Agents don't forget continuously like humans — context loss is discrete at session boundaries. A weekend with no sessions doesn't degrade state. Calendar time matters secondarily (deadlines, project phases).
 
 ### HM-03-007: Stability uses avg_session_gap, not avg_useful_spacing_days
@@ -304,7 +304,7 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Discovered**: CP-005.17 / Assessment 4; corrected by CP-070
 - **Trap**: Inventing a `<sams:retrieved>` envelope at any layer
 - **Wrong**: A tool implementation, plugin layer, or harness applies `<sams:retrieved>` wrapping to search/get results
-- **Right**: `sams_search` and `sams_get_state` return clean JSON and remain ordinary tool outputs in conversation context. No layer emits `<sams:retrieved>`; SAMS neither applies nor requires an envelope for retrieval results.
+- **Right**: `sams_search` and `sams_get_state` return clean JSON and remain ordinary tool outputs in conversation context. No layer emits `<sams:retrieved>`; SAMS neither applies nor requires an envelope for retrieval results. The native `sams_search` text lays that JSON out with every member except `results` first and one result per line (`plugin/search-output.ts`, CP-stm-081 C8), so OpenCode's whole-line preview of a long output keeps the counts and leading results; the parsed value is unchanged, and the MCP bridge returns the object.
 - **Why**: The envelope never existed in production. Retrieval results are the agent's chosen working material, managed by their value to the work ahead rather than by their SAMS origin.
 
 ### HM-04-003: FTS5 query sanitization is MUST, not SHOULD
