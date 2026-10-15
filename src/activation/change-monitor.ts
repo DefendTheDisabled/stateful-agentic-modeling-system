@@ -25,6 +25,7 @@ import { computeContentHash } from '../injection/anti-feedback.js';
 import { computeObservedRevision } from '../injection/revision.js';
 import { displayEntryId } from '../injection/formatting.js';
 import { formatActivationNotification } from './engine.js';
+import { meaningfulCriticalChangeSql } from './critical-change.js';
 
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
@@ -174,25 +175,27 @@ export function computeChangeList(
   }
 
   // ── 2. New or changed critical entries ──
-  // One statement: each candidate carries the revision the session was last told — the latest
-  // row (by id) that is held, still saved, or a request-only change notice. No such row, or one
-  // without a revision (written before CP-stm-078), means "unknown": the entry is reported.
+  // Keep row presence separate from a legacy NULL revision, in the same snapshot statement.
+  // Only a never-told candidate needs a meaningful creation/history witness; maintenance
+  // edits already journal per field and qualify exactly like other writers.
   if (boundMs !== null) {
-    const criticalRows = db.query<EntryRow & { told_revision: string | null }, [string, string]>(`
-      SELECT ${ENTRY_COLUMNS},
-        (SELECT il.observed_revision FROM injection_log il
-          WHERE il.session_id = ? AND il.state_entry_id = se.id
+    const criticalRows = db.query<EntryRow & { told_revision: string | null; telling_row_id: number | null }, Record<string, string>>(`
+      SELECT ${ENTRY_COLUMNS}, told.observed_revision AS told_revision, told.id AS telling_row_id
+      FROM state_entries se
+      LEFT JOIN injection_log told ON told.id = (
+        SELECT il.id FROM injection_log il
+          WHERE il.session_id = $session_id AND il.state_entry_id = se.id
             AND (il.still_in_context = 1
                  OR il.carrier_saved = 1
                  OR (il.injection_type IN ('critical_monitor', 'refresh') AND il.notice_key IS NULL))
-          ORDER BY il.id DESC LIMIT 1) AS told_revision
-      FROM state_entries se
+          ORDER BY il.id DESC LIMIT 1)
       WHERE (se.foundational = 1 OR se.injection_priority = 'ALWAYS_LOADED')
-        AND se.modified_at >= ?
+        AND se.modified_at >= $bound
         AND se.invalid_at IS NULL
         AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
         AND se.epistemic_status NOT IN ('eliminated', 'superseded')
-    `).all(sessionId, toStoredUtcSecond(boundMs));
+        AND (told.id IS NOT NULL OR ${meaningfulCriticalChangeSql('se', '$bound')})
+    `).all({ $session_id: sessionId, $bound: toStoredUtcSecond(boundMs) });
     for (const row of criticalRows) {
       if (!isActiveEntryType(row.type) || lines.has(row.id)) continue;
       const entry = snapshot(row);

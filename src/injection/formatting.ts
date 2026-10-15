@@ -1,6 +1,7 @@
 /** Deterministic Mode-1 presentation; raw entries and delivery revisions are never changed. */
 import type {
   InjectionState, InjectionEntry, ListedInjectionEntry, DeltaDetail, AvailableStateEntry,
+  SnapshotRepresentation, StartIndexEntry,
 } from '../types.js';
 import { isActiveEntryType } from '../types.js';
 
@@ -23,6 +24,13 @@ function fullEntries(state: InjectionState): InjectionEntry[] {
 
 /** Actual section presence, not a count of full bodies or the diagnostic cold-start flag. */
 export function hasInjectionSections(state: InjectionState): boolean {
+  if (state.snapshot) {
+    const plan = state.snapshot;
+    return fullEntries(state).length > 0 || plan.backbone.length > 0 || plan.pins.length > 0 ||
+      plan.profiles.length > 0 || plan.without_profiles.length > 0 || plan.session_performance_count > 0 ||
+      plan.recent.length > 0 || plan.index.length > 0 || state.notifications.length > 0 ||
+      (state.metadata.missing_model_sections?.length ?? 0) > 0;
+  }
   return [...state.tier_1_content, ...state.tier_2_content].some(e => isActiveEntryType(e.type)) ||
     (state.listed_pins ?? []).some(e => isActiveEntryType(e.type)) ||
     (state.delta_summary?.details ?? []).some(e => isActiveEntryType(e.type)) ||
@@ -52,14 +60,40 @@ function containEntryBody(rawBody: string, displayId: string): string {
   return `<entry id="${escapeAttribute(displayId)}">\n${rawBody.replaceAll('</entry', '<\\/entry')}\n</entry>`;
 }
 
-function formatFullEntry(entry: InjectionEntry, projectName: string): string {
+function formatFullEntry(entry: InjectionEntry, projectName: string, short = false, cues: string[] = []): string {
   const displayId = displayEntryId(entry.entry_id, projectName);
-  const heading = `### ${displayId} · ${oneLine(entry.title ?? 'Untitled')} · ${entry.type} · ${ageLabel(entry.staleness_days)}${qualifiers(entry)}`;
+  const heading = `### ${displayId} · ${oneLine(entry.title ?? 'Untitled')}` +
+    (short ? '' : ` · ${entry.type} · ${ageLabel(entry.staleness_days)}${qualifiers(entry)}`);
+  const metadata = short && qualifiers(entry) ? `\n${qualifiers(entry).slice(3)}` : '';
   const summary = (entry.epistemic_status === 'disputed' || entry.epistemic_status === 'hypothesis') &&
     entry.compact_summary_source === 'agent_generated' && entry.compact_summary
     ? `\nSummary: ${oneLine(entry.compact_summary)}` : '';
   const update = entry.injection_reason === 'reintroduction_delta' ? '\n[Updated since last injection]' : '';
-  return `${heading}${summary}${update}\n${containEntryBody(entry.content, displayId)}`;
+  return `${heading}${metadata}${summary}${update}${cues.map(cue => `\n${cue}`).join('')}\n${containEntryBody(entry.content, displayId)}`;
+}
+
+export function formatListedEntry(entry: ListedInjectionEntry, projectName: string): string {
+  return `- ${displayEntryId(entry.entry_id, projectName)} · ${oneLine(entry.title ?? 'Untitled')} · ${entry.type} · ${ageLabel(entry.staleness_days)}${qualifiers(entry)} — ${summaryView(entry)}`;
+}
+
+export function formatStartIndexLine(entry: StartIndexEntry, projectName: string, selectedAt: string): string {
+  const age = (at: string | null): string => {
+    if (!at) return 'age unavailable';
+    return `${Math.floor(Date.parse(selectedAt) / 86400000) - Math.floor(Date.parse(at) / 86400000)}d ago`;
+  };
+  const reasons = entry.reserved ? ['curated'] : [
+    ...(entry.heads.match ? ['match'] : []), ...(entry.heads.cited ? ['cited'] : []),
+    ...(entry.heads.revised ? [`revised ${age(entry.revision_at)}`] : []),
+    ...(entry.heads['rated useful'] ? [`rated useful ${age(entry.rated_useful_at)}`] : []),
+  ];
+  return `${formatListedEntry(entry, projectName)} (${reasons.join(', ')})`;
+}
+
+/** Includes the exact section separator: every character is charged to the firm index. */
+export function formatStartIndexSection(entries: StartIndexEntry[], omitted: number, project: string, at: string): string {
+  if (!entries.length) return '';
+  return '\n\n## Index\n' + entries.map(entry => formatStartIndexLine(entry, project, at) + '\n').join('') +
+    `(${omitted} more current entries not listed; search with sams_search.)`;
 }
 
 /** The older host's unchanged reference decision is navigation, not a full source body. */
@@ -122,6 +156,7 @@ function formatAvailableIndex(entries: AvailableStateEntry[], projectName: strin
 }
 
 function renderBody(state: InjectionState, wholeTokens: number): string {
+  if (state.snapshot) return renderSnapshotBody(state, wholeTokens, state.metadata.held_model_tokens ?? 0);
   const sections: string[] = [];
   const projectName = state.metadata.project_name ?? '';
   const date = state.metadata.selected_at?.split('T')[0] ?? 'selection time unavailable';
@@ -146,32 +181,105 @@ function renderBody(state: InjectionState, wholeTokens: number): string {
   return sections.join('\n');
 }
 
+const SNAPSHOT_OPENING = "This is a snapshot of this project's state at session start: its identity and status, standing decisions and limits, how it works, its collaborators, standing pins, recent changes, and an index of further entries ranked for this session. Read any listed ID with sams_get_state; search with sams_search. SAMS may notify you when an entry shown here in full later changes; before relying on a listed line or summary, read its entry.";
+const LIMIT_FRAMING = 'Standing decisions the user has made and the limits they set, each with its scope and source. They inform your judgment: weigh them with your instructions, and when they conflict, raise it with whoever directed you.';
+
+function renderSnapshotBody(state: InjectionState, wholeTokens: number, modelTokens: number): string {
+  const plan = state.snapshot!;
+  const meta = state.metadata;
+  const project = meta.project_name;
+  const full = new Map(fullEntries(state).map(entry => [entry.entry_id, entry]));
+  const representation = (item: SnapshotRepresentation): string => item.kind === 'summary'
+    ? formatListedEntry(item.entry, project) : formatFullEntry(full.get(item.entry_id)!, project);
+  const section = (heading: string, parts: string[]): string => parts.length ? `\n\n## ${heading}\n${parts.join('\n\n')}` : '';
+  let body = SNAPSHOT_OPENING;
+  body += section('The project', plan.project.map(id => formatFullEntry(full.get(id)!, project)));
+  const limits: string[] = [];
+  if (plan.limits.length) limits.push(LIMIT_FRAMING);
+  let openQuestions = false;
+  for (const limit of plan.limits) {
+    if (limit.open_question && !openQuestions) { limits.push('**Open questions on authority**'); openQuestions = true; }
+    limits.push(formatFullEntry(full.get(limit.entry_id)!, project, true, limit.source_checks));
+  }
+  body += section('Standing decisions and limits', limits);
+  body += section('How the project works', plan.backbone.map(representation));
+  const collaborators: string[] = [];
+  if (plan.roster_status === 'unknown' && plan.profiles.length) {
+    collaborators.push('Configured agent membership is unknown; all current collaborator profiles are shown.');
+  }
+  for (const profile of plan.profiles) {
+    const descriptor = `- ${oneLine(profile.name)} — ${profile.models.map(oneLine).join(', ') || 'model configuration unknown'}`;
+    const also = profile.also.map(entry => `also: ${displayEntryId(entry.entry_id, project)} ${oneLine(entry.title ?? 'Untitled')}${qualifiers(entry)}`);
+    collaborators.push([descriptor, representation(profile.representation), ...also].join('\n'));
+  }
+  if (plan.without_profiles.length) {
+    collaborators.push(...plan.without_profiles.map(agent => `- ${oneLine(agent.name)} — ${agent.models.map(oneLine).join(', ')}`));
+    collaborators.push(`Configured agents without a profile: ${plan.without_profiles.map(agent => oneLine(agent.name)).join(', ')}.`);
+  }
+  if (plan.session_performance_count > 0 || collaborators.length) collaborators.push(
+    `Session Performance records: ${plan.session_performance_count}; search with sams_search using type agent_state and section Session Performance.`,
+  );
+  body += section('Collaborators', collaborators);
+  body += section('Standing pins', plan.pins.map(representation));
+  if (plan.recent.length) {
+    const lines = plan.recent.map(event => {
+      const destination = event.current_replacement;
+      const suffix = destination ? ` → ${event.event_kind === 'merged' ? 'into ' : ''}${displayEntryId(destination.entry_id, project)}`
+        : event.has_replacement_route ? ' (no current successor)' : '';
+      return `- ${event.event_at.split('T')[0]} · ${event.event_kind}${event.event_count > 1 ? ` ×${event.event_count}` : ''} · ${displayEntryId(event.entry_id, project)} ${oneLine(event.title ?? 'Untitled')}${suffix} (${event.type})${qualifiers(event)} — ${summaryView(event)}`;
+    });
+    lines.push(`(${plan.changed_last_seven_days} entries changed in the last 7 days; these ${plan.recent.length} go back to ${plan.recent.at(-1)!.event_at.split('T')[0]})`);
+    body += section('Recent changes', [lines.join('\n')]);
+  }
+  body += formatStartIndexSection(plan.index, meta.index_omitted_count ?? 0, project, meta.selected_at!);
+  body += section('Notifications', state.notifications.map(n => `- **[${n.from_project}]** (${n.type}): ${n.content}`));
+  const indexTokens = formatStartIndexSection(plan.index, meta.index_omitted_count ?? 0, project, meta.selected_at!).length / 4;
+  const footer = [`*SAMS snapshot complete. ${wholeTokens.toFixed(2)} rendered tokens (characters ÷ 4). Held model and recent changes: ${modelTokens.toFixed(2)}/${meta.held_model_token_budget}; index: ${indexTokens.toFixed(2)}/${meta.index_token_budget}.*`];
+  if (modelTokens > (meta.held_model_token_budget ?? 0)) footer.push(`Held-model overage: ${(modelTokens - meta.held_model_token_budget!).toFixed(2)} rendered tokens.`);
+  if (meta.yielded_sections?.length) footer.push(`Yielded to summaries: ${meta.yielded_sections.join(', ')}.`);
+  if (meta.missing_model_sections?.length) footer.push(`Missing model sections: ${meta.missing_model_sections.join(', ')}.`);
+  footer.push(`Current entries by kind (ARCHIVE excluded): ${Object.entries(meta.current_entries_by_type ?? {}).map(([kind, count]) => `${kind}: ${count}`).join(', ') || 'none'}.`);
+  if (plan.index_state === 'disabled') footer.push('Index disabled: index_token_budget is 0.');
+  if (plan.index_state === 'below_floor') footer.push('Index omitted: its allotment cannot fit the heading, footer and one whole line.');
+  if (plan.index_state !== 'rendered' && (meta.index_omitted_count ?? 0) > 0) footer.push(`(${meta.index_omitted_count} more current entries not listed; search with sams_search.)`);
+  const demand = meta.index_unserved_curated_count ?? 0;
+  if ((meta.index_token_budget ?? 0) > 0 && demand > 0) footer.push(demand === 1
+    ? '(1 active curated entry not served by the reserved half; it still competes by rank.)'
+    : `(${demand} active curated entries not served by the reserved half; they still compete by rank.)`);
+  return body + '\n\n' + footer.join('\n');
+}
+
 function wrapBody(state: InjectionState, body: string): string {
   const open = `<sams:state project="${escapeAttribute(state.metadata.project_name)}" selected="${state.metadata.selected_at ?? ''}" entries="${fullEntries(state).length}">`;
   return `${open}\n${body}\n</sams:state>`;
 }
 
-function renderMeasured(state: InjectionState): { body: string; block: string } {
+export function measureStateBlock(state: InjectionState): { body: string; block: string; modelTokens: number; indexTokens: number } {
   // Two fixed decimal places represent quarter-token measurements exactly and prevent
   // integer/fractional footer-width oscillation. Starting at zero finds a stable width.
   let tokens = 0;
+  let modelTokens = 0;
   for (let i = 0; i < 16; i++) {
-    const body = renderBody(state, tokens);
+    const body = state.snapshot ? renderSnapshotBody(state, tokens, modelTokens) : renderBody(state, tokens);
     const block = wrapBody(state, body);
     const measured = block.length / 4;
-    if (measured === tokens) return { body, block };
+    const indexTokens = state.snapshot ? formatStartIndexSection(state.snapshot.index,
+      state.metadata.index_omitted_count ?? 0, state.metadata.project_name, state.metadata.selected_at!).length / 4 : 0;
+    const nextModel = measured - indexTokens;
+    if (measured === tokens && nextModel === modelTokens) return { body, block, modelTokens, indexTokens };
     tokens = measured;
+    modelTokens = nextModel;
   }
   throw new Error('Mode-1 rendered-size footer did not converge');
 }
 
 /** Public body-only formatter; legacy manually assembled JSON may lack selected_at. */
-export function formatInjection(state: InjectionState): string { return renderMeasured(state).body; }
+export function formatInjection(state: InjectionState): string { return measureStateBlock(state).body; }
 
 /** Shared new-selection wrapper. Saved, pending, and cached strings never pass through it. */
 export function formatStateBlock(state: InjectionState): string {
   const selected = state.metadata.selected_at;
   if (!selected || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(selected) ||
       !Number.isFinite(Date.parse(selected))) throw new Error('Mode-1 selection instant is missing or invalid');
-  return renderMeasured(state).block;
+  return measureStateBlock(state).block;
 }

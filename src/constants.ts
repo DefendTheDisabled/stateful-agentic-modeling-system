@@ -337,7 +337,7 @@ export const VEC0_MAX_K = 4096;
 export const RELEVANCE_GATEKEEPER_THRESHOLD = 0.57;
 
 /** Token budget for available-state index (§5.5) */
-export const INDEX_TOKEN_BUDGET = 5000;
+export const INDEX_TOKEN_BUDGET = 8000;
 
 /** sams_sql query timeout in ms (§5.1 Layer 5) */
 export const SQL_QUERY_TIMEOUT_MS = 5000;
