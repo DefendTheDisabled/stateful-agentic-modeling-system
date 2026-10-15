@@ -339,15 +339,15 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     },
     {
       name: 'sams_get_context',
-      description: 'Get injection context (Tier 1 + Tier 2 state for session)',
+      description: 'Assemble the session-start snapshot JSON: held model, recent changes and a separate ranked index. Does not register a new agent tool.',
       inputSchema: {
         type: 'object',
         properties: {
           project_id: { type: 'string', description: 'Project identifier' },
-          max_tokens: { type: 'integer', description: 'Maximum injection tokens' },
-          user_prompt: { type: 'string', description: 'Current user prompt for content-gate scoring' },
-          session_id: { type: 'string', description: 'Session ID for boundary detection' },
-          include_archived: { type: 'boolean', description: 'Include archived entries' },
+          max_tokens: { type: 'integer', description: 'Per-call override of the advisory held-model/recent-changes allotment; the index keeps its separate configured allotment. Not a hard whole-block maximum.' },
+          user_prompt: { type: 'string', description: "Message used for the ranked index's opening-match signal" },
+          session_id: { type: 'string', description: 'Session ID for start delivery accounting and compatibility boundary metadata' },
+          include_archived: { type: 'boolean', description: 'Compatibility input; does not admit ARCHIVE entries to current-entry start selection' },
         },
         required: [],
       },

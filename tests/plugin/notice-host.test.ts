@@ -25,6 +25,7 @@ import { resolveSystemInstructions, type SAMSPluginState } from '../../src/plugi
 import { SystemInstructionHandler } from '../../src/plugin/system-instructions.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
+import type { ConfiguredRoster } from '../../src/types.js';
 import { computeContentHash } from '../../src/injection/anti-feedback.js';
 import { computeObservedRevision } from '../../src/injection/revision.js';
 import { logMode3Retrievals } from '../../src/plugin/tools.js';
@@ -332,10 +333,20 @@ function addEntry(seq: number, opts: {
   return entryId;
 }
 
-/** An agent edit: new text, new hash, version bumped (modified_at by trigger). */
+/** Ordinary edit fixture: real before/after content journal, hash and version (modified_at by trigger). */
 function editEntry(seq: number, content: string): void {
-  db.prepare('UPDATE state_entries SET content = ?, content_hash = ?, version = version + 1 WHERE entry_id = ?')
-    .run(content, computeContentHash(content), `test-project:${seq}`);
+  db.transaction(() => {
+    const before = db.query<{ id: number; content: string }, [string]>(
+      'SELECT id,content FROM state_entries WHERE entry_id=?',
+    ).get(`test-project:${seq}`)!;
+    const next = db.query<{ n: number }, [number]>(
+      'SELECT COALESCE(MAX(sequence_number),0)+1 AS n FROM state_history WHERE state_entry_id=?',
+    ).get(before.id)!.n;
+    db.prepare(`INSERT INTO state_history(state_entry_id,sequence_number,field_changed,old_value,new_value,actor_type,change_reason)
+      VALUES (?,?,'content',?,?,'agent','ordinary content-edit fixture')`).run(before.id, next, before.content, content);
+    db.prepare('UPDATE state_entries SET content = ?, content_hash = ?, version = version + 1 WHERE entry_id = ?')
+      .run(content, computeContentHash(content), `test-project:${seq}`);
+  })();
 }
 
 async function admit(
@@ -470,6 +481,12 @@ function gatedEmbedding(): {
   hold: () => () => void;
   waiting: () => number;
 } {
+  // B4 only embeds when a further entry exists. The25 recent lines represent25 of
+  // these old nonpinned rows; at least one remains in the real index pool to gate.
+  for (let n = 0; n < 26; n++) addEntry(10000 + n, {
+    title: `Further index candidate ${n}`, content: `Further candidate body ${n}`,
+    type: 'observation', priority: 'SEARCH_AVAILABLE',
+  });
   let gate: Promise<void> | null = null;
   let waiting = 0;
   const provider = {
@@ -520,6 +537,113 @@ beforeEach(() => {
 afterEach(() => {
   cleanupDb(db);
   cleanupDb(oc.db);
+});
+
+describe('CP085 B5 — actual handler due-selection/replay boundaries (fake host, not T-H1)', () => {
+  const knownRoster: ConfiguredRoster = { status: 'known', agents: [
+    { name: 'worker', models: ['fast: p/m1', 'deep: p/m2 (high)'] },
+  ] };
+  function profiles(): void {
+    for (const [seq, name] of [[3, 'worker'], [4, 'disabled-worker']] as const) {
+      addEntry(seq, { title: `${name} profile`, content: `${name} evidence body`, type: 'agent_state' });
+      db.prepare("UPDATE state_entries SET section='Performance Patterns',subject_id=? WHERE id=?").run(name, entryRowId(seq));
+    }
+  }
+
+  test('admission pending/saved/warm/cold/older replay reuses one roster acquisition and the captured block', async () => {
+    profiles(); let requests = 0;
+    const capability = async () => { requests++; return knownRoster; };
+    const handler = makeHandler(sessionManager, { acquireConfiguredRoster: capability });
+    oc.createSession('b5-admit');
+    const first = await admit(handler, 'b5-admit', 'Review the collaborators', { save: false });
+    const pending = await admit(handler, 'b5-admit', 'A different prompt must not refresh it', { save: false });
+    expect(requests).toBe(1); expect(pending.notices).toEqual(first.notices);
+    expect(first.notices[0].text).toContain('worker evidence body');
+    expect(first.notices[0].text).toContain('fast: p/m1, deep: p/m2 (high)');
+    expect(first.notices[0].text).not.toContain('disabled-worker');
+    oc.storeNotice('b5-admit', first.notices[0]); oc.user('b5-admit', 'Review the collaborators');
+    await prepare(handler, 'b5-admit'); await prepare(handler, 'b5-admit');
+    await prepare(makeHandler(new SessionManager(), { acquireConfiguredRoster: capability }), 'b5-admit');
+    await prepareOlderHost(makeHandler(new SessionManager(), { acquireConfiguredRoster: capability }), 'b5-admit');
+    expect(requests).toBe(1); expect(oc.notices('b5-admit', 'context')).toHaveLength(1);
+    expect(oc.notices('b5-admit', 'context')[0].text).toContain(first.notices[0].text);
+  });
+
+  test('two admissions while the roster is pending share the one selection and one roster request', async () => {
+    let requests = 0; let release!: (value: ConfiguredRoster) => void;
+    const roster = new Promise<ConfiguredRoster>(resolve => { release = resolve; });
+    const handler = makeHandler(sessionManager, { acquireConfiguredRoster: async () => { requests++; return roster; } });
+    oc.createSession('b5-shared');
+    const first = admit(handler, 'b5-shared', 'First authored prompt', { save: false });
+    try {
+      await until(() => requests === 1, 'roster acquisition');
+      const second = admit(handler, 'b5-shared', 'Second authored prompt', { save: false });
+      release(knownRoster);
+      const [a, b] = await Promise.all([first, second]);
+      expect(requests).toBe(1); expect(a.notices).toHaveLength(1); expect(b.notices).toEqual(a.notices);
+    } finally { release(knownRoster); }
+  });
+
+  test('writer fallback selects once; stopped/summarizing requests do not, completed native compaction selects once more', async () => {
+    let requests = 0;
+    const handler = makeHandler(sessionManager, { acquireConfiguredRoster: async () => { requests++; return knownRoster; } });
+    oc.createSession('b5-writer'); oc.user('b5-writer', 'Existing work without an admission hook');
+    await prepare(handler, 'b5-writer'); expect(requests).toBe(1);
+    await prepare(handler, 'b5-writer', { purpose: 'compaction' }); expect(requests).toBe(1);
+    oc.compact('b5-writer', { failed: true }); await prepare(handler, 'b5-writer'); expect(requests).toBe(1);
+    oc.user('b5-writer', 'Continue'); oc.assistant('b5-writer', 'Continuing');
+    oc.compact('b5-writer'); sessionManager.markCompactionCompleted('b5-writer');
+    await prepare(handler, 'b5-writer'); expect(requests).toBe(2);
+    await prepare(handler, 'b5-writer'); expect(requests).toBe(2);
+    expect(oc.notices('b5-writer', 'context')).toHaveLength(2);
+  });
+
+  test('older first/null-cache resume/completed compaction select; cached ordinary replay does not', async () => {
+    let requests = 0;
+    const capability = async () => { requests++; return knownRoster; };
+    const handler = makeHandler(sessionManager, { acquireConfiguredRoster: capability });
+    oc.createSession('b5-older'); oc.user('b5-older', 'Older-host authored prompt');
+    expect((await prepareOlderHost(handler, 'b5-older')).output.messages[0].info.agent).toBe('sams');
+    await prepareOlderHost(handler, 'b5-older'); expect(requests).toBe(1);
+    const manager = new SessionManager();
+    const resumed = makeHandler(manager, { acquireConfiguredRoster: capability });
+    await prepareOlderHost(resumed, 'b5-older'); expect(requests).toBe(2);
+    oc.compact('b5-older'); manager.markCompactionCompleted('b5-older');
+    await prepareOlderHost(resumed, 'b5-older'); expect(requests).toBe(3);
+    await prepareOlderHost(resumed, 'b5-older'); expect(requests).toBe(3);
+  });
+
+  test('absent or throwing capability produces the explicit unknown/all-profiles view, never an empty known roster', async () => {
+    profiles();
+    for (const [sid, capability] of [['b5-absent', undefined], ['b5-failed', async () => { throw new Error('adapter failed'); }]] as const) {
+      const handler = makeHandler(new SessionManager(), { acquireConfiguredRoster: capability });
+      oc.createSession(sid);
+      const start = await admit(handler, sid, 'Review the collaborators');
+      expect(start.notices).toHaveLength(1);
+      expect(start.notices[0].text).toContain('Configured agent membership is unknown');
+      expect(start.notices[0].text).toContain('worker evidence body');
+      expect(start.notices[0].text).toContain('disabled-worker evidence body');
+    }
+  });
+
+  test('hook/exclusion/adoption/unreadable-store/latch gates do not request a roster', async () => {
+    let requests = 0;
+    const capability = async () => { requests++; return knownRoster; };
+    for (const [sid, options, agent] of [
+      ['b5-hook-off', { hookEnabled: false }, 'build'],
+      ['b5-excluded', {}, 'associate-fresh'],
+      ['b5-no-store', { sessionDb: null }, 'build'],
+      ['b5-latch', { sessionPipeline: { status: 'v2-suspected' } as MessageHandlerDeps['sessionPipeline'] }, 'build'],
+    ] as const) {
+      oc.createSession(sid);
+      const handler = makeHandler(new SessionManager(), { ...options, acquireConfiguredRoster: capability });
+      expect((await admit(handler, sid, 'A sufficiently long authored prompt', { agent })).notices).toEqual([]);
+    }
+    db.exec("UPDATE project_meta SET value='not-adopted' WHERE key='migration_status'");
+    oc.createSession('b5-not-adopted');
+    expect((await admit(makeHandler(new SessionManager(), { acquireConfiguredRoster: capability }), 'b5-not-adopted', 'Authored task')).notices).toEqual([]);
+    expect(requests).toBe(0);
+  });
 });
 
 // ─── Host detection ─────────────────────────────────────────────

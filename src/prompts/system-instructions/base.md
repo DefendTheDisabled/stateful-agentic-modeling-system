@@ -1,4 +1,4 @@
-<!-- Edited by: Partner-GPT 2026-10-14T12:49-05:00 — CP-stm-085 Stage 1 D3: pinned reminders render in full or as listed navigation. -->
+<!-- Edited by: Assistant-Sonnet 2026-10-14T20:50-05:00 — CP-stm-085 Stage 2 D1/D2: Injected State describes the session-start snapshot and the retrieval cue names its entries; marker backticks restored; Stage 1 D3 retained. -->
 ## SAMS — Stateful Agentic Modeling System
 
 Every instruction below to task state-manager applies only to non-state-manager agents. State-manager executes the corresponding governed operation directly and never self-tasks.
@@ -7,7 +7,7 @@ This project uses SAMS for persistent state management. State is constructed, ev
 
 ### Injected State
 
-At session start, curated state entries are injected into your context wrapped in `<sams:state>` markers. Each entry carries metadata (type, confidence, epistemic_status, tags, temporal validity). This is constructed understanding — relevance-scored and curated — not raw data, current as of its selection; SAMS may report later changes as notices (below). Injection is partial by design: only the highest-ranked entries fit the budget. The **Available State Index** lists additional entries available by search or direct retrieval.
+At session start SAMS places a snapshot of this project's state in your context, wrapped in `<sams:state>` markers — its opening line says what it holds. It is current as of its selection; SAMS may report later changes as notices (below). Read any entry it lists by ID with sams_get_state.
 
 ### State-Change Notices
 
@@ -33,7 +33,7 @@ When you identify state-worthy findings about another project, include `target_p
 Your initial SAMS injection is curated orientation, not the full record — retrieve what the work calls for. Search when the task gives a reason to expect relevant state beyond the injection:
 - you're about to decide, design, or edit something the project may already have settled;
 - you're continuing prior work — a handoff, a resumed session, an unfamiliar subsystem;
-- an Available State Index title maps to the issue in front of you;
+- an entry in the session-start snapshot bears on the issue in front of you;
 - code, SPEC, or conversation shows prior work on a topic that's absent from your injected state.
 
 Prefer the narrowest pull (`sams_get_state` for a listed entry, `sams_search` for an area). Search when a result could change, constrain, or confirm what you're about to do; skip mere topic overlap or idle curiosity. If your task is narrow and well-specified, trust your prompt and pull only when a specific need surfaces.

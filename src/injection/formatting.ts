@@ -89,11 +89,22 @@ export function formatStartIndexLine(entry: StartIndexEntry, projectName: string
   return `${formatListedEntry(entry, projectName)} (${reasons.join(', ')})`;
 }
 
-/** Includes the exact section separator: every character is charged to the firm index. */
+const START_INDEX_HEADING = '\n\n## Index\n';
+
+export function formatStartIndexOmission(omitted: number): string {
+  return `(${omitted} more current entries not listed; search with sams_search.)`;
+}
+
+/** Reserve the greatest possible footer width once, independent of the resulting fill. */
+export function startIndexOverhead(poolCount: number): number {
+  return START_INDEX_HEADING.length + formatStartIndexOmission(poolCount).length;
+}
+
+/** Includes the exact section separator: every rendered character is charged to the firm index. */
 export function formatStartIndexSection(entries: StartIndexEntry[], omitted: number, project: string, at: string): string {
   if (!entries.length) return '';
-  return '\n\n## Index\n' + entries.map(entry => formatStartIndexLine(entry, project, at) + '\n').join('') +
-    `(${omitted} more current entries not listed; search with sams_search.)`;
+  return START_INDEX_HEADING + entries.map(entry => formatStartIndexLine(entry, project, at) + '\n').join('') +
+    formatStartIndexOmission(omitted);
 }
 
 /** The older host's unchanged reference decision is navigation, not a full source body. */
@@ -241,7 +252,7 @@ function renderSnapshotBody(state: InjectionState, wholeTokens: number, modelTok
   footer.push(`Current entries by kind (ARCHIVE excluded): ${Object.entries(meta.current_entries_by_type ?? {}).map(([kind, count]) => `${kind}: ${count}`).join(', ') || 'none'}.`);
   if (plan.index_state === 'disabled') footer.push('Index disabled: index_token_budget is 0.');
   if (plan.index_state === 'below_floor') footer.push('Index omitted: its allotment cannot fit the heading, footer and one whole line.');
-  if (plan.index_state !== 'rendered' && (meta.index_omitted_count ?? 0) > 0) footer.push(`(${meta.index_omitted_count} more current entries not listed; search with sams_search.)`);
+  if (plan.index_state !== 'rendered' && (meta.index_omitted_count ?? 0) > 0) footer.push(formatStartIndexOmission(meta.index_omitted_count ?? 0));
   const demand = meta.index_unserved_curated_count ?? 0;
   if ((meta.index_token_budget ?? 0) > 0 && demand > 0) footer.push(demand === 1
     ? '(1 active curated entry not served by the reserved half; it still competes by rank.)'

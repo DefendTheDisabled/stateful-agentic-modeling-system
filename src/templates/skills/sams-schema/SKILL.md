@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Associate-GPT 2026-10-13T06:52-05:00 — CP-stm-084 H1: target-project creation clock
+Edited by: Assistant-Sonnet 2026-10-14T20:50-05:00 — CP-stm-085 Stage 2: foundational flag, compact_summary and injection-constant descriptions (P10, P17; build labels replaced by mechanism names).
 
 ## Purpose
 
@@ -31,7 +31,7 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 | `epistemic_status` | TEXT | `asserted` (default), `hypothesis`, `verified`, `disputed`, `eliminated`, `superseded` |
 | `subject_type` | TEXT | What entry is ABOUT: `agent`, `tool`, `subsystem`, `concept`, `external_system` |
 | `subject_id` | TEXT | Subject identifier — the agent, tool, subsystem, concept, or external system the entry is about (e.g., `'Associate-Opus'`, `'sams_search'`) |
-| `foundational` | INTEGER | 0 or 1. Content gate floor 0.40 vs 0.10 |
+| `foundational` | INTEGER | 0 or 1. Structurally critical state; eligible new/changed entries can reach the independent critical monitor. Breaks session-start ranking ties, not a similarity boost or an exemption from ARCHIVE exclusion. |
 | `is_foundational` | — | Use `foundational` column name |
 | `version` | INTEGER | Optimistic locking counter |
 | `injection_priority` | TEXT | `ALWAYS_LOADED`, `SEARCH_AVAILABLE`, `ARCHIVE` |
@@ -50,7 +50,7 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 | `actor_id` | TEXT | Author identity |
 | `created_session_index` | INTEGER | This project's session index at creation; a write from another project records this project's current count |
 | `last_useful_accessed_session_index` | INTEGER | Session index of last useful access |
-| `compact_summary` | TEXT | Pre-computed short summary for Tier 1 fallback |
+| `compact_summary` | TEXT | Stored representation for ranked-index/recent-change lines and yielded model entries; write it as State-Manager's Summaries guidance describes |
 
 ### `state_history` — Write Audit Trail
 
@@ -527,6 +527,8 @@ UPDATE session_agents SET quality_rating = ?1, notes = ?2 WHERE id = ?3
 
 ### Scoring
 
+These content-gate and phase constants remain for public/legacy scoring helpers; session-start selection does not call them.
+
 | Constant | Value | Purpose |
 |----------|-------|---------|
 | `CONTENT_GATE_CENTER` | 0.35 | Sigmoid midpoint — cosine producing 0.50 gate |
@@ -552,11 +554,11 @@ sams_merge refuses sources with a future preserve_until or that are always-loade
 
 | Constant | Value | Purpose |
 |----------|-------|---------|
-| `DEFAULT_MAX_INJECTION_TOKENS` | 25000 | Default injection budget |
-| `INDEX_TOKEN_BUDGET` | 5000 | Available-state index cap |
-| `TIER_1_BUDGET_RATIO` | 0.25 | Fraction for Tier 1 |
-| `PHASE_RESERVED_RATIO` | 0.40 | Tier 2 phase-reserved fraction |
-| `SUBJECT_DAMPENING_FACTOR` | 0.7 | Per extra entry beyond 2nd per subject |
+| `DEFAULT_MAX_INJECTION_TOKENS` | 25000 | Advisory held-model/recent-changes default |
+| `INDEX_TOKEN_BUDGET` | 8000 | Separate firm whole-index-section default; resolved 0 turns the index off |
+| `TIER_1_BUDGET_RATIO` | 0.25 | Legacy public helper value; not used by session-start selection |
+| `PHASE_RESERVED_RATIO` | 0.40 | Legacy fill-helper value; not used by session-start selection |
+| `SUBJECT_DAMPENING_FACTOR` | 0.7 | Legacy fill-helper value; not used by session-start selection |
 
 ### Decay & Accessibility
 

@@ -4,7 +4,7 @@ import type { IndexLease, StartIndexEntry, StartIndexHead } from '../types.js';
 import { eventTimeMs } from '../core/entry-events.js';
 import { cosineSimilarity } from '../utils/math.js';
 import { resolveEntryIds } from '../read/tools.js';
-import { formatStartIndexLine, formatStartIndexSection } from './formatting.js';
+import { formatStartIndexLine, formatStartIndexSection, startIndexOverhead } from './formatting.js';
 import { navigation, newestCreated, isoInstant, subsequentActiveDays, type RatingEvidence,
   type SnapshotData, type SnapshotRow } from './snapshot-data.js';
 
@@ -169,37 +169,29 @@ export function fitStartIndex(ranked: StartIndexEntry[], poolCount: number, budg
   });
   if (budget === 0) return result([], 0, 'disabled');
   if (!ranked.length) return result([], 0, 'empty');
-  let omitted = poolCount;
-  // Starting with the greatest footer width is monotone: serving lines only shrinks it.
-  for (let pass = 0; pass < 16; pass++) {
-    const overhead = '\n\n## Index\n'.length + `(${omitted} more current entries not listed; search with sams_search.)`.length;
-    const capacity = Math.max(0, budget * 4 - overhead);
-    const entries: StartIndexEntry[] = [];
-    const served = new Set<string>();
-    let used = 0; let reserveUsed = 0;
-    for (const entry of curated) {
-      const item = { ...entry, reserved: true };
-      const cost = formatStartIndexLine(item, project, at).length + 1;
-      if (reserveUsed + cost > capacity / 2) break;
-      entries.push(item); served.add(item.entry_id); used += cost; reserveUsed += cost;
-    }
-    const reserved = entries.length;
-    for (const entry of ranked) {
-      if (served.has(entry.entry_id)) continue;
-      const item = { ...entry, reserved: false };
-      const cost = formatStartIndexLine(item, project, at).length + 1;
-      if (used + cost > capacity) break;
-      entries.push(item); used += cost;
-    }
-    const actualOmitted = poolCount - entries.length;
-    if (actualOmitted === omitted) {
-      if (!entries.length) return result([], 0, 'below_floor');
-      if (formatStartIndexSection(entries, actualOmitted, project, at).length > budget * 4) {
-        throw new Error('Start index exceeded its firm rendered allowance');
-      }
-      return result(entries, reserved, 'rendered');
-    }
-    omitted = actualOmitted;
+  // Principal's fixed pool-size reservation (CP6b84593): neither the capacity nor
+  // the curated half depends on the actual omission count. No width iteration/scan.
+  const capacity = Math.max(0, budget * 4 - startIndexOverhead(poolCount));
+  const entries: StartIndexEntry[] = [];
+  const served = new Set<string>();
+  let used = 0; let reserveUsed = 0;
+  for (const entry of curated) {
+    const item = { ...entry, reserved: true };
+    const cost = formatStartIndexLine(item, project, at).length + 1;
+    if (reserveUsed + cost > capacity / 2) break;
+    entries.push(item); served.add(item.entry_id); used += cost; reserveUsed += cost;
   }
-  throw new Error('Start index omission-footer accounting did not converge');
+  const reserved = entries.length;
+  for (const entry of ranked) {
+    if (served.has(entry.entry_id)) continue;
+    const item = { ...entry, reserved: false };
+    const cost = formatStartIndexLine(item, project, at).length + 1;
+    if (used + cost > capacity) break;
+    entries.push(item); used += cost;
+  }
+  if (!entries.length) return result([], 0, 'below_floor');
+  if (formatStartIndexSection(entries, poolCount - entries.length, project, at).length > budget * 4) {
+    throw new Error('Start index exceeded its firm rendered allowance');
+  }
+  return result(entries, reserved, 'rendered');
 }

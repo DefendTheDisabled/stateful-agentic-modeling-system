@@ -50,10 +50,11 @@ import {
 } from '../core/embedding-health.js';
 import { scanFilesystem, deleteFromManifest } from '../files/manifest.js';
 import { FileWatcher } from '../files/watcher.js';
-import type { EmbeddingProvider, SessionContext } from '../types.js';
+import type { ConfiguredRoster, EmbeddingProvider, SessionContext } from '../types.js';
 import { ENTRY_TYPES } from '../types.js';
 import { SessionManager } from './session.js';
 import { MessageHandler } from './message.js';
+import { acquireConfiguredRoster } from './configured-roster.js';
 import type { TransformOutput } from './message.js';
 import {
   SystemInstructionHandler,
@@ -229,6 +230,8 @@ export interface InitializePluginOptions {
   embeddingProvider?: EmbeddingProvider | null;
   /** Explicit environment snapshot for deterministic tests/diagnostics. */
   environment?: NodeJS.ProcessEnv;
+  /** Optional bounded host capability; core selection receives only its plain result. */
+  acquireConfiguredRoster?: () => Promise<ConfiguredRoster>;
 }
 
 export function initializePlugin(options?: InitializePluginOptions): SAMSPluginState {
@@ -758,6 +761,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     // (injection budgets, decay, search limits). The pre-extracted activationMode/hookEnabled
     // below remain the live read sites for their existing uses (Opus F10).
     resolvedConfig,
+    acquireConfiguredRoster: options?.acquireConfiguredRoster,
     activationMode: resolvedConfig.activation_mode,
     hookEnabled: resolvedConfig.hook_enabled,
     opencodeProjectId,  // CP-040: for session scoping in maintenance
@@ -1501,6 +1505,7 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
   try {
     state = initializePlugin({
       projectPath: input.directory ?? process.cwd(),
+      acquireConfiguredRoster: () => acquireConfiguredRoster(input.client),
     });
   } catch (err) {
     // AUDIT FINDING SF-03 — CP-062 added a throw path into this PRE-EXISTING

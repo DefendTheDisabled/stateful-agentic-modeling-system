@@ -734,6 +734,34 @@ describe('buildInstructions', () => {
     expect(base).not.toContain("You don't need exact terms");
   });
 
+  // ─── CP-stm-085 Stage 2 D1/D2: Base describes the session-start snapshot and its retrieval cue ───
+  const SNAPSHOT_PARAGRAPH =
+    "At session start SAMS places a snapshot of this project's state in your context, wrapped in `<sams:state>` markers — its opening line says what it holds. It is current as of its selection; SAMS may report later changes as notices (below). Read any entry it lists by ID with sams_get_state.";
+  const SNAPSHOT_RETRIEVAL_CUE = '- an entry in the session-start snapshot bears on the issue in front of you;';
+
+  test('CP-stm-085 D1/D2: Base describes the session-start snapshot and cues retrieval from its entries', () => {
+    for (const composed of [
+      buildInstructions('Associate-Gemini', { kind: 'primary' }, defaultExcluded),
+      buildInstructions('state-manager', { kind: 'all' }, defaultExcluded),
+    ]) {
+      expect(composed).not.toBeNull();
+      const base = composed!;
+      expect(occurrences(base, SNAPSHOT_PARAGRAPH)).toBe(1);
+      expect(occurrences(base, SNAPSHOT_RETRIEVAL_CUE)).toBe(1);
+      expect(headingBefore(base, base.indexOf(SNAPSHOT_PARAGRAPH))).toBe('### Injected State');
+      expect(headingBefore(base, base.indexOf(SNAPSHOT_RETRIEVAL_CUE))).toBe('### State Retrieval');
+      // The replaced claims described a scored fill and a named index that the block no longer carries.
+      for (const replaced of [
+        'Each entry carries metadata',
+        'Injection is partial by design',
+        'highest-ranked entries',
+        'Available State Index',
+      ]) {
+        expect(base).not.toContain(replaced);
+      }
+    }
+  });
+
   test('CP-stm-075 C02: composed caller and manager layers carry the role guard once, from Base, before State-update', () => {
     for (const agent of ['Principal-Opus', 'state-manager']) {
       const composed = buildInstructions(agent, { kind: 'all' }, defaultExcluded)!;

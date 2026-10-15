@@ -1,6 +1,9 @@
 # SAMS v0.21.1 — Cross-Reference Map
 Author: Principal-Partner 2026-03-13
 Edited by: Partner-Opus 2026-10-12T20:25-05:00 — CP-stm-081 C7: §5.1 and §5.2 gain the entry-ID address and superseded_by dependencies
+Edited by: Partner-GPT 2026-10-14T22:17-05:00 — distinguish retained legacy injection dependencies from the current CP-stm-085 start path
+
+**Session-start scope (CP-stm-085).** The older edges from automatic injection to composite scoring, content gates, phase/MMR fill, per-tier caps and reintroduction are no longer production start dependencies; those helpers remain public. For current Mode 1 follow SPEC §5.5 (ranked index), §6.4 (global representation yield), §6.5 (start pipeline) and §2.7 (host delivery). Historical line numbers and older pipeline edges below are not a current implementation index. This does not relabel the entire map as historical or alter the separately documented search and activation contracts.
 
 ## Purpose
 Directed dependency graph of spec section references. Shows which sections reference which, identifying keystones and dependency chains. Use before implementing a module to understand what influences it and what depends on its output.

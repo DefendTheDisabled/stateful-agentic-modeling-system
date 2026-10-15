@@ -34,7 +34,8 @@ Other settings (optional, have sensible defaults):
 | Key | Default | Purpose |
 |-----|---------|---------|
 | `sams_excluded_agents` | `["Associate-Fresh"]` | Agents excluded from SAMS injection and state tools (session tools still available) |
-| `injection_max_tokens` | `25000` | Total Mode 1 injection budget in tokens |
+| `injection_max_tokens` | `25000` | Advisory rendered-token allotment for the held model and recent changes |
+| `index_token_budget` | `8000` | Separate firm rendered-token allotment for the whole ranked-index section; 0 turns it off |
 | `activation_mode` | `"disabled"` | Semantic Mode 2 push-activation: `disabled` (default — hibernated, CP-047), `trigger`, `semantic`, or `hybrid` |
 | `critical_monitor_enabled` | `true` | State-change monitor (reports new or changed foundational/`ALWAYS_LOADED` entries and, where session-start state is stored in the conversation, changes to entries the session received). Orthogonal to `activation_mode`; set `false` to silence |
 

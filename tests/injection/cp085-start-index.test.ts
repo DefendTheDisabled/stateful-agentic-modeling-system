@@ -4,7 +4,7 @@ import type { StartIndexEntry } from '../../src/types.js';
 import { createTestDb, cleanupDb, seedProjectMeta } from '../fixtures/test-helpers.js';
 import { evaluateIndexLease, fitStartIndex, rankStartIndex, readStartIndexEvidence, validQueryVector } from '../../src/injection/start-index.js';
 import { readSnapshotData, readRatings, readActiveDays, subsequentActiveDays } from '../../src/injection/snapshot-data.js';
-import { formatStartIndexLine, formatStartIndexSection, formatStateBlock } from '../../src/injection/formatting.js';
+import { formatStartIndexLine, formatStartIndexSection, formatStateBlock, startIndexOverhead } from '../../src/injection/formatting.js';
 import { getContext } from '../../src/injection/pipeline.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
@@ -41,6 +41,10 @@ function item(n: number, curated = false, summary = 'A useful summary'): StartIn
     epistemic_status: 'asserted', compact_summary: summary, compact_summary_source: 'agent_generated', staleness_days: 1,
     heads: { revised: n }, fused_score: 1 / (60 + n), revision_at: '2026-10-13T00:00:00.000Z',
     rated_useful_at: null, lease: { state: curated ? 'active' : 'unendorsed', tag_at: null, renewed_at: null }, reserved: false };
+}
+
+function counterItem(n: number, size: number, curated = false): StartIndexEntry {
+  return { ...item(n, curated, 'x'.repeat(size)), type: 'decision', title: `T${n}` };
 }
 
 describe('CP085 B4/L1-L4 — explicit useful ratings and chronological lease clock', () => {
@@ -160,12 +164,94 @@ describe('CP085 B4/B8/L5 — ordinal head union and exact whole-section fitting'
     const budget = formatStartIndexSection([oneReserved, ...general], 0, 'p', T).length / 4;
     const fitted = fitStartIndex(entries, entries.length, budget, 'p', T);
     const section = formatStartIndexSection(fitted.entries, fitted.omitted, 'p', T);
-    const overhead = '\n\n## Index\n'.length + `(${fitted.omitted} more current entries not listed; search with sams_search.)`.length;
+    const overhead = startIndexOverhead(entries.length);
     const reserveCost = fitted.entries.filter(entry => entry.reserved).reduce((sum, entry) => sum + formatStartIndexLine(entry, 'p', T).length + 1, 0);
     expect(reserveCost).toBeLessThanOrEqual((budget * 4 - overhead) / 2);
     expect(section.length / 4).toBeLessThanOrEqual(budget);
     expect(new Set(fitted.entries.map(entry => entry.entry_id)).size).toBe(fitted.entries.length);
     expect(fitted.unserved).toBe(2 - fitted.reserved);
+  });
+
+  test('fixed pool-size footer reservation resolves the valid pool12/115 former 9↔10 cycle', () => {
+    const ranked = [counterItem(1, 47), counterItem(2, 47), counterItem(3, 47), counterItem(4, 150, true),
+      ...Array.from({ length: 8 }, (_, i) => counterItem(i + 5, 600))];
+    expect(formatStartIndexLine(ranked[0], 'p', T).length + 1).toBe(98);
+    expect(formatStartIndexLine({ ...ranked[3], reserved: true }, 'p', T).length + 1).toBe(194);
+    expect(startIndexOverhead(12)).toBe(73);
+    const fitted = fitStartIndex(ranked, 12, 115, 'p', T);
+    expect(fitted).toMatchObject({ state: 'rendered', reserved: 0, activeCurated: 1, unserved: 1, omitted: 9 });
+    expect(fitted.entries.map(entry => entry.entry_id)).toEqual(['p:1', 'p:2', 'p:3']);
+    expect(formatStartIndexSection(fitted.entries, fitted.omitted, 'p', T).length).toBe(366);
+    const control = fitStartIndex(ranked.map(entry => ({ ...entry, lease: { ...entry.lease, state: 'unendorsed' } })),
+      12, 115, 'p', T);
+    expect(control.entries.map(entry => entry.entry_id)).toEqual(['p:1', 'p:2', 'p:3']);
+  });
+
+  test('10/100/1000 floors use fixed pool-width charge, never shrink it to the actual omitted count', () => {
+    for (const [i, count] of [10, 100, 1000].entries()) {
+      const ranked = [counterItem(1, 13 - i), ...Array.from({ length: Math.min(count, 150) - 1 }, (_, n) => counterItem(n + 2, 600))];
+      const actual = formatStartIndexSection([ranked[0]], count - 1, 'p', T).length;
+      const fixedFloor = (startIndexOverhead(count) + formatStartIndexLine(ranked[0], 'p', T).length + 1) / 4;
+      expect(actual).toBe(136);
+      expect(fixedFloor).toBe(34.25);
+      expect(fitStartIndex(ranked, count, fixedFloor - 0.25, 'p', T))
+        .toMatchObject({ state: 'below_floor', entries: [], omitted: count });
+      const exact = fitStartIndex(ranked, count, fixedFloor, 'p', T);
+      expect(exact).toMatchObject({ state: 'rendered', omitted: count - 1 });
+      expect(exact.entries.map(entry => entry.entry_id)).toEqual(['p:1']);
+      // The shipping footer is one digit shorter, but that does not change the fixed floor.
+      expect(formatStartIndexSection(exact.entries, exact.omitted, 'p', T).length).toBe(fixedFloor * 4 - 1);
+      expect(fitStartIndex(ranked, count + 1, fixedFloor, 'p', T).state).toBe('rendered');
+      if (count === 10) expect(fitStartIndex(ranked.slice(0, 9), 9, 34, 'p', T).state).toBe('rendered');
+    }
+  });
+
+  test('a curated whole line equal to half the fixed remaining capacity is admitted', () => {
+    const ranked = [counterItem(1, 47), counterItem(2, 47), counterItem(3, 47), counterItem(4, 150, true),
+      ...Array.from({ length: 5 }, (_, i) => counterItem(i + 5, 600))];
+    const reserveCost = formatStartIndexLine({ ...ranked[3], reserved: true }, 'p', T).length + 1;
+    expect(startIndexOverhead(9)).toBe(72);
+    expect(reserveCost).toBe(194);
+    expect((115 * 4 - startIndexOverhead(9)) / 2).toBe(reserveCost);
+    const fitted = fitStartIndex(ranked, 9, 115, 'p', T);
+    expect(fitted).toMatchObject({ state: 'rendered', reserved: 1, activeCurated: 1, unserved: 0, omitted: 7 });
+    expect(fitted.entries.map(entry => [entry.entry_id, entry.reserved])).toEqual([['p:4', true], ['p:1', false]]);
+    expect(formatStartIndexSection(fitted.entries, fitted.omitted, 'p', T).length).toBeLessThanOrEqual(115 * 4);
+  });
+
+  test('fixed-charge fitting never overruns across a seeded width/line/curation/qualification sweep', () => {
+    let random = 0x6b84593;
+    const next = () => (random = (Math.imul(random, 1664525) + 1013904223) >>> 0);
+    const sizes = [1, 2, 9, 10, 11, 99, 100, 101, 999, 1000];
+    for (let sample = 0; sample < 800; sample++) {
+      const pool = sizes[sample % sizes.length];
+      const ranked = Array.from({ length: Math.min(pool, 150) }, (_, n) => {
+        const entry = counterItem(n + 1, next() % 601, next() % 3 === 0);
+        if (next() % 4 === 0) { entry.confidence = 0.6; entry.epistemic_status = 'hypothesis'; }
+        return entry;
+      });
+      const budget = sample % 13 === 0 ? 0 : (next() % 4801) / 4;
+      const fitted = fitStartIndex(ranked, pool, budget, 'p', T);
+      const rendered = formatStartIndexSection(fitted.entries, fitted.omitted, 'p', T);
+      const reservedCost = fitted.entries.filter(entry => entry.reserved)
+        .reduce((sum, entry) => sum + formatStartIndexLine(entry, 'p', T).length + 1, 0);
+      expect(rendered.length).toBeLessThanOrEqual(budget * 4);
+      expect(reservedCost).toBeLessThanOrEqual(Math.max(0, budget * 4 - startIndexOverhead(pool)) / 2);
+      expect(new Set(fitted.entries.map(entry => entry.entry_id)).size).toBe(fitted.entries.length);
+      expect(fitted.omitted).toBe(pool - fitted.entries.length);
+      expect(fitted.unserved).toBe(ranked.filter(entry => entry.lease.state === 'active').length - fitted.reserved);
+      expect(ranked.every(entry => !entry.reserved)).toBe(true);
+    }
+  });
+
+  test('a real active endorsement with no head vote is not promoted into the reserved half', () => {
+    for (let n = 1; n <= 151; n++) seed(n, { tags: n === 1 ? '["startindex-20261014T1100Z"]' : undefined });
+    const ranked = rank();
+    expect(ranked).toHaveLength(150);
+    expect(ranked.some(entry => entry.entry_id === 'p:1')).toBe(false);
+    const fitted = fitStartIndex(ranked, 151, 50000, 'p', T);
+    expect(fitted).toMatchObject({ state: 'rendered', omitted: 1, activeCurated: 0, reserved: 0 });
+    expect(fitted.entries.some(entry => entry.entry_id === 'p:1')).toBe(false);
   });
 
   test('zero-vote endorsements cannot be promoted; no best-fit reorder skips a first oversized line', () => {

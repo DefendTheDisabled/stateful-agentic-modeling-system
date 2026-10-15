@@ -8,6 +8,7 @@ import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { computeContentHash } from '../../src/injection/anti-feedback.js';
 import { computeObservedRevision } from '../../src/injection/revision.js';
 import { confirmNoticeRows } from '../../src/injection/held-state.js';
+import { updateEntry } from '../../src/write/tools.js';
 
 const T = '2026-10-14T12:00:00.000Z';
 const known: ConfiguredRoster = { status: 'known', agents: [] };
@@ -114,7 +115,7 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
     seed(1, { type: 'constraint', section: 'standing-decisions', content: body, status: 'disputed', confidence: 0.7 });
     const state = await select(); const block = formatStateBlock(state);
     expect(state.snapshot!.limits[0].source_checks).toEqual([
-      'Source check: p:40 — source changed since checked', 'Source check: p:42 — source invalidated',
+      'Source check: p:40 — changed since checked', 'Source check: p:42 — invalidated',
       'Source check: other:43 — other project, not checked at start',
     ]);
     const entry = state.tier_1_content.find(entry => entry.entry_id === 'p:1')!;
@@ -130,7 +131,68 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
     const source = seed(40); history(source, 'content', '2026-10-10 12:00:00.500Z', 1);
     seed(1, { type: 'constraint', section: 'standing-decisions', content:
       '[p:40 · checked 2026-10-10]\n[p:40 · checked 2026-10-10T12:00:00.499Z]' });
-    expect((await select()).snapshot!.limits[0].source_checks).toEqual(['Source check: p:40 — source changed since checked']);
+    expect((await select()).snapshot!.limits[0].source_checks).toEqual(['Source check: p:40 — changed since checked']);
+  });
+
+  test('all seven P21 attention states use their exact literals and the shared replacement witness', async () => {
+    const superseded = seed(40, { invalid: '2026-10-10 00:00:00' });
+    seed(140, { parent: superseded });
+    const merged = seed(41, { invalid: '2026-10-10 00:00:00' });
+    const destination = seed(141);
+    db.prepare('UPDATE state_entries SET metadata=? WHERE id=?').run(
+      JSON.stringify({ compact_summary_source: 'agent_generated', merge_sources: ['p:41'] }), destination);
+    db.prepare('INSERT INTO state_lineage(synthesized_state_entry_id,source_state_entry_id) VALUES (?,?)')
+      .run(destination, merged);
+    const invalidated = seed(42, { invalid: '2026-10-10 00:00:00' });
+    // A lineage edge without the system-owned merge_sources witness is not a merge.
+    db.prepare('INSERT INTO state_lineage(synthesized_state_entry_id,source_state_entry_id) VALUES (?,?)')
+      .run(destination, invalidated);
+    const dead = seed(43, { invalid: '2026-10-10 00:00:00' });
+    seed(143, { parent: dead, invalid: '2026-10-11 00:00:00' });
+    const changed = seed(44); history(changed, 'content', '2026-10-10 12:00:00', 1);
+    const clean = seed(45); history(clean, 'tags', '2026-10-13 00:00:00', 1);
+    seed(46, { stored: 'other:46', invalid: '2026-10-10 00:00:00' });
+    const body = ['p:40', 'p:41', 'p:42', 'p:43', 'p:44', 'p:404', 'other:46', 'p:45']
+      .map(id => `[${id} · checked 2026-10-09T00:00Z]`).join('\n');
+    seed(1, { type: 'constraint', section: 'standing-decisions', content: body });
+    const before = db.query('SELECT id,entry_id,content,content_hash,version,metadata,modified_at FROM state_entries ORDER BY id').all();
+    const state = await select();
+    const expected = [
+      'Source check: p:40 — superseded by p:140',
+      'Source check: p:41 — merged into p:141',
+      'Source check: p:42 — invalidated',
+      'Source check: p:43 — no current successor',
+      'Source check: p:44 — changed since checked',
+      'Source check: p:404 — unavailable at start',
+      'Source check: other:46 — other project, not checked at start',
+    ];
+    expect(state.snapshot!.limits[0].source_checks).toEqual(expected);
+    const block = formatStateBlock(state);
+    expect(block).toContain(`${expected.join('\n')}\n<entry id="p:1">\n${body}\n</entry>`);
+    expect(state.tier_1_content.map(entry => entry.entry_id)).toEqual(['p:1']);
+    expect(db.query('SELECT id,entry_id,content,content_hash,version,metadata,modified_at FROM state_entries ORDER BY id').all())
+      .toEqual(before);
+    expect(db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM injection_log').get()!.n).toBe(1);
+  });
+
+  test('each limit owns its checked instant; updating one source check cannot clear or rewrite its neighbour', async () => {
+    const source = seed(40); history(source, 'content', '2026-10-10 12:00:00', 1);
+    seed(1, { type: 'constraint', section: 'standing-decisions', content: '[p:40 · checked 2026-10-09T00:00Z]' });
+    seed(2, { type: 'constraint', section: 'standing-decisions', content: '[p:40 · checked 2026-10-11T00:00Z]' });
+    const before = await select();
+    expect(before.snapshot!.limits.map(limit => limit.source_checks)).toEqual([
+      ['Source check: p:40 — changed since checked'], [],
+    ]);
+    const neighbour = db.query('SELECT content,content_hash,version,modified_at FROM state_entries WHERE entry_id=?').get('p:2');
+    await updateEntry(db, { entry_id: 'p:1', version: 1, content: '[p:40 · checked 2026-10-11T00:00Z]' }, null);
+    expect((await select()).snapshot!.limits.map(limit => limit.source_checks)).toEqual([[], []]);
+    expect(db.query('SELECT content,content_hash,version,modified_at FROM state_entries WHERE entry_id=?').get('p:2'))
+      .toEqual(neighbour);
+    // A malformed checked time cannot be mistaken for a clean source check.
+    await updateEntry(db, { entry_id: 'p:1', version: 2, content: '[p:40 · checked not-a-date]' }, null);
+    expect((await select()).snapshot!.limits.map(limit => limit.source_checks)).toEqual([
+      ['Source check: p:40 — unavailable at start'], [],
+    ]);
   });
 
   test('legacy end-of-day includes its last fractional millisecond but not the next midnight', async () => {
@@ -138,7 +200,7 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
     seed(1, { type: 'constraint', section: 'standing-decisions', content: '[p:40 · checked 2026-10-10]' });
     expect((await select()).snapshot!.limits[0].source_checks).toEqual([]);
     history(source, 'content', '2026-10-11 00:00:00Z', 2);
-    expect((await select()).snapshot!.limits[0].source_checks).toEqual(['Source check: p:40 — source changed since checked']);
+    expect((await select()).snapshot!.limits[0].source_checks).toEqual(['Source check: p:40 — changed since checked']);
   });
 
   test('full body containment preserves CRLF, headings, HTML and empty bodies; counts come from the plan', async () => {

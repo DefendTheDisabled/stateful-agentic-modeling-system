@@ -213,20 +213,20 @@ export function checkedCitationCues(db: Database, data: SnapshotData, limits: Sn
       const resolved = resolutions.get(citation.address);
       let state: string | null = null;
       if (!resolved) state = 'other project, not checked at start';
-      else if ('error' in resolved) state = 'source unavailable';
+      else if ('error' in resolved) state = 'unavailable at start';
       else {
         const source = data.byId.get(resolved.stored_id);
-        if (!source) state = 'source unavailable';
+        if (!source) state = 'unavailable at start';
         else if (source.invalid_at !== null || source.epistemic_status === 'superseded' || source.epistemic_status === 'eliminated') {
           const route = replacement(db, source, data);
           state = route.immediate ? route.current
-            ? `source ${route.immediate.via === 'merge' ? 'merged into' : 'superseded by'} ${displayEntryId(route.current, projectName)}`
-            : `source ${route.immediate.via === 'merge' ? 'merged' : 'superseded'} (no current successor)`
-            : 'source invalidated';
-        } else if (citation.checkedMs === null) state = 'check time unavailable';
+            ? `${route.immediate.via === 'merge' ? 'merged into' : 'superseded by'} ${displayEntryId(route.current, projectName)}`
+            : 'no current successor'
+            : 'invalidated';
+        } else if (citation.checkedMs === null) state = 'unavailable at start';
         else if (data.evidence.get(source.id)!.semantic.some(event => event.kind !== 'created' &&
           (citation.endOfDay ? event.at >= citation.checkedMs! : event.at > citation.checkedMs!))) {
-          state = 'source changed since checked';
+          state = 'changed since checked';
         }
       }
       if (state) cues.push(`Source check: ${citation.address} — ${state}`);
