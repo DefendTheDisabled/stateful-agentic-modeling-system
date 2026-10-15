@@ -175,6 +175,44 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
     expect(db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM injection_log').get()!.n).toBe(1);
   });
 
+  test.each(['eliminated', 'superseded'] as const)('non-invalidated %s sources use history alone at the checked-time boundary', async status => {
+    const source = seed(40, { status });
+    history(source, 'epistemic_status', '2026-10-10 12:00:00', 1, 'asserted', status);
+    seed(41, { status }); // Status alone, with no recorded change, is not retirement evidence.
+    const body = '[p:40 · checked 2026-10-09T00:00Z]\n' +
+      '[p:40 · checked 2026-10-10T12:00Z]\n[p:40 · checked 2026-10-11T00:00Z]\n' +
+      '[p:41 · checked 2026-10-09T00:00Z]';
+    seed(1, { type: 'constraint', section: 'standing-decisions', content: body });
+    const before = db.query('SELECT id,content,content_hash,version,invalid_at,epistemic_status FROM state_entries ORDER BY id').all();
+    const state = await select();
+    expect(state.snapshot!.limits[0].source_checks).toEqual(['Source check: p:40 — changed since checked']);
+    expect(state.tier_1_content[0].content).toBe(body);
+    expect(formatStateBlock(state)).not.toContain('Source check: p:40 — invalidated');
+    expect(db.query('SELECT id,content,content_hash,version,invalid_at,epistemic_status FROM state_entries ORDER BY id').all()).toEqual(before);
+  });
+
+  test('UUID-stored IDs resolve local cues, cited heads and retirement destinations without losing creation suppression', async () => {
+    const uuid = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+    const changed = seed(40, { stored: `${uuid}:40` });
+    history(changed, 'content', '2026-10-10 12:00:00', 1);
+    const predecessor = seed(41, { stored: `${uuid}:41`, invalid: '2026-10-14 11:59:00' });
+    seed(141, { stored: `${uuid}:141`, parent: predecessor, created: '2026-10-14 11:59:00' });
+    seed(70, { stored: `${uuid}:70` });
+    const body = `[${uuid}:40 · checked 2026-10-09T00:00Z]\n[p:41 · checked 2026-10-09T00:00Z]\nRead p:70 for detail.`;
+    seed(1, { stored: `${uuid}:1`, type: 'constraint', section: 'standing-decisions', content: body });
+    for (let n = 200; n < 226; n++) seed(n, { stored: `${uuid}:${n}`, created: '2026-10-13 00:00:00' });
+    const state = await select();
+    expect(state.snapshot!.limits[0].source_checks).toEqual([
+      'Source check: p:40 — changed since checked', 'Source check: p:41 — superseded by p:141',
+    ]);
+    expect(state.snapshot!.recent.find(event => event.entry_id === `${uuid}:41`)?.current_replacement?.entry_id).toBe(`${uuid}:141`);
+    expect(state.snapshot!.recent.some(event => event.entry_id === `${uuid}:141`)).toBe(false);
+    expect(state.snapshot!.index.some(entry => entry.entry_id === `${uuid}:141`)).toBe(false);
+    expect(state.snapshot!.index.find(entry => entry.entry_id === `${uuid}:70`)?.heads.cited).toBe(1);
+    expect(state.tier_1_content[0].content).toBe(body);
+    expect(exterior(formatStateBlock(state))).not.toContain(uuid);
+  });
+
   test('each limit owns its checked instant; updating one source check cannot clear or rewrite its neighbour', async () => {
     const source = seed(40); history(source, 'content', '2026-10-10 12:00:00', 1);
     seed(1, { type: 'constraint', section: 'standing-decisions', content: '[p:40 · checked 2026-10-09T00:00Z]' });

@@ -4,7 +4,7 @@ description: "Recognize and synthesize state-worthy understanding for persistenc
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Assistant-Sonnet 2026-10-14T20:50-05:00 — CP-stm-085 Stage 2: caller contract for session-start model curation and ranked-index feedback (P7; recent-change wording cleaned); backbone and priority cues (P8, P9).
+Edited by: Partner-GPT 2026-10-14T22:48-05:00 — CP-stm-085 P7: invoke the single-homed Generic project-status convention; retain checked-limit, index-feedback and no-normalization safeguards.
 
 ## Purpose
 
@@ -121,7 +121,7 @@ The session-start snapshot activates purpose/fronts/limits/backbone/collaborator
 
 The status connects open fronts: why each matters, what controls its next step, dependencies, what is settled or open, consequential completions and decisions waiting on the user, with the verified baseline and governing IDs. Preserve whether a claim is verified, inferred or reported, as of when and with what material limits; executor chronology belongs in the supersession reason. The status is not an architecture deep-dive, but explaining a front's controlling dependency belongs in it.
 
-**Status metadata**: `type: 'project_state'`, `section: 'project-status'`, title `Project status: <project-name>`, normally `foundational: true` and `injection_priority: 'ALWAYS_LOADED'`. Preserve an existing valid subject pair unless correcting a diagnosed defect. Use `verified` only for claims checked against authoritative sources; otherwise retain the supported status and qualifications. A legacy `working_model` status is not selected by this convention; any correction is a separate governed evolution, not automatic migration or normalization.
+**Status metadata**: Use `/sams-schema`'s **Generic project-status convention** for exact defaults and subject handling. `type: 'project_state'`, `section: 'project-status'`, title `Project status: <project-name>`, normally `foundational: true` and `injection_priority: 'ALWAYS_LOADED'`. Preserve an existing valid subject pair unless correcting a diagnosed defect. Use `verified` only for claims checked against authoritative sources; otherwise retain the supported status and qualifications. A legacy `working_model` status is not selected by this convention; any correction is a separate governed evolution, not automatic migration or normalization.
 
 Supersede for material status-content change, not every metric change; use ordinary update for metadata-only correction. Include affected standing-decision citations when their sources evolve, with checked time advanced only after confirming each line. Unsettled scope goes to the director/user, not into a rule. Use display IDs `<project>:<n>` for the entries the status and backbone rest on; the index reads those citations from stored content even when a model yields to a summary.
 

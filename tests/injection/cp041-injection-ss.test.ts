@@ -35,26 +35,32 @@ describe('CP-stm-085: all Mode-1 categories have no access/time/SS credit', () =
         WHERE state_entry_id=(SELECT id FROM state_entries WHERE entry_id=?)`).get(id)!.n).toBe(1);
     });
   }
-  test('scored initial delivery leaves existing storage/count/time unchanged, with non-vacuous selected-row proof', async () => {
+  test('SEARCH_AVAILABLE navigation has no credit and no full-body delivery row', async () => {
     const before = credit('test-entry-001');
     const state = await getContext(db, { session_id: 'ses_test' });
-    expect(state.tier_2_content.map(e => e.entry_id)).toContain('test-entry-001');
+    expect(state.tier_2_content).toEqual([]);
+    expect(state.snapshot!.recent.map(e => e.entry_id)).toContain('test-entry-001');
+    expect(state.metadata.represented_entry_ids).toContain('test-entry-001');
     expect(credit('test-entry-001')).toEqual(before);
-    expect(db.query<{ injection_type: string }, []>(`SELECT injection_type FROM injection_log
-      WHERE state_entry_id=(SELECT id FROM state_entries WHERE entry_id='test-entry-001')`).get()!.injection_type).toBe('initial');
+    expect(db.query<{ n: number }, []>(`SELECT COUNT(*) n FROM injection_log
+      WHERE state_entry_id=(SELECT id FROM state_entries WHERE entry_id='test-entry-001')`).get()!.n).toBe(0);
   });
   test('an entry at the historical storage cap remains unchanged, not re-credited', async () => {
     const before = credit('test-entry-004');
     await getContext(db, { session_id: 'ses_test' });
     expect(credit('test-entry-004')).toEqual(before);
   });
-  test('actual scored reintroduction also leaves storage/count/time unchanged', async () => {
+  test('a second due selection re-delivers a full pin as initial, never reintroduction or use credit', async () => {
     await getContext(db, { session_id: 'ses_test' });
-    const before = credit('test-entry-001');
+    const before = credit('test-entry-002');
     db.exec(`UPDATE injection_log SET still_in_context=0 WHERE session_id='ses_test'`);
     const second = await getContext(db, { session_id: 'ses_test' });
-    expect(second.tier_2_content.find(e => e.entry_id === 'test-entry-001')!.injection_type).toBe('reintroduction');
-    expect(credit('test-entry-001')).toEqual(before);
+    expect(second.tier_2_content).toEqual([]);
+    expect(second.tier_1_content.find(e => e.entry_id === 'test-entry-002')!.injection_type).toBe('initial');
+    expect(credit('test-entry-002')).toEqual(before);
+    expect(db.query<{ injection_type: string; n: number }, []>(`SELECT injection_type,COUNT(*) n FROM injection_log
+      WHERE state_entry_id=(SELECT id FROM state_entries WHERE entry_id='test-entry-002') GROUP BY injection_type`).all())
+      .toEqual([{ injection_type: 'initial', n: 2 }]);
   });
   test('no selected entry receives a display-time last-access refresh', async () => {
     const before = db.query('SELECT entry_id,access_count,last_accessed_at,storage_strength FROM state_entries ORDER BY entry_id').all();

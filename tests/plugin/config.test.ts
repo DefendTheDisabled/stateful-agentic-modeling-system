@@ -24,6 +24,7 @@ import {
   DEFAULT_EMBEDDING_BROKER_IDLE_SHUTDOWN_MS,
   EMBEDDING_BROKER_IDLE_SHUTDOWN_MAX_MS,
   EMBEDDING_BROKER_IDLE_SHUTDOWN_MIN_MS,
+  INDEX_TOKEN_BUDGET,
 } from '../../src/constants.js';
 // CP-063: the broker-side values these host-safe literals are pinned against, plus the parser
 // the clamped result must satisfy. Importing them is what makes the drift guard real.
@@ -76,7 +77,12 @@ describe('resolveConfig', () => {
     expect(config.injection_max_tokens).toBe(25000);
     expect(config.tier1_budget_ratio).toBe(0.25);
     expect(config.tier1_budget_cap).toBe(6000);
-    expect(config.index_token_budget).toBe(5000);
+    // CP-stm-085 B14: the index allotment default rose from 5,000 to 8,000 in BOTH homes
+    // (constants.ts and this resolver); tier1_budget_ratio/cap above remain parsed only for
+    // compatibility — Stage 2 selection no longer reads them.
+    expect(config.index_token_budget).toBe(8000);
+    expect(CONFIG_DEFAULTS.index_token_budget).toBe(INDEX_TOKEN_BUDGET);
+    expect(INDEX_TOKEN_BUDGET).toBe(8000);
     expect(config.sams_excluded_agents).toEqual([]);
     expect(config.state_update_agents).toEqual(['state-manager']);
     expect(config.sams_search_max_results).toBe(10);
@@ -99,6 +105,7 @@ describe('resolveConfig', () => {
       hook_enabled: false,
       activation_mode: 'trigger',
       injection_max_tokens: 50000,
+      index_token_budget: 5000,
       sams_excluded_agents: ['associate-fresh', 'associate-kimi'],
     }));
 
@@ -107,6 +114,7 @@ describe('resolveConfig', () => {
     expect(config.hook_enabled).toBe(false);
     expect(config.activation_mode).toBe('trigger');
     expect(config.injection_max_tokens).toBe(50000);
+    expect(config.index_token_budget).toBe(5000); // CP-stm-085: an explicit 5,000 stays 5,000, not the new 8,000 default
     expect(config.sams_excluded_agents).toEqual(['associate-fresh', 'associate-kimi']);
     // Non-overridden keys should retain defaults
     expect(config.tier1_budget_ratio).toBe(0.25);
@@ -121,6 +129,7 @@ describe('resolveConfig', () => {
     writeFileSync(join(configDir, 'sams.json'), JSON.stringify({
       activation_mode: 'semantic',
       sams_search_max_results: 20,
+      index_token_budget: 50000,
     }));
 
     const projectDir = join(tempDir, 'project');
@@ -130,6 +139,7 @@ describe('resolveConfig', () => {
 
     expect(config.activation_mode).toBe('semantic');
     expect(config.sams_search_max_results).toBe(20);
+    expect(config.index_token_budget).toBe(50000); // explicit ceiling value from the global layer
     expect(config.hook_enabled).toBe(true); // default
   });
 
@@ -142,6 +152,7 @@ describe('resolveConfig', () => {
     writeFileSync(join(configDir, 'sams.json'), JSON.stringify({
       activation_mode: 'semantic',
       injection_max_tokens: 30000,
+      index_token_budget: 50000,
     }));
 
     // Project: override activation_mode to 'trigger' (overrides global)
@@ -149,12 +160,14 @@ describe('resolveConfig', () => {
     mkdirSync(projectDir, { recursive: true });
     writeFileSync(join(projectDir, 'sams.json'), JSON.stringify({
       activation_mode: 'trigger',
+      index_token_budget: 0, // explicit off: a falsy value is still an explicit value
     }));
 
     const config = resolveTestConfig(projectDir, join(tempDir, 'config'));
 
     expect(config.activation_mode).toBe('trigger');     // project wins
     expect(config.injection_max_tokens).toBe(30000);    // global applies
+    expect(config.index_token_budget).toBe(0);          // project's explicit 0 wins over global 50000 and the 8000 default
     expect(config.hook_enabled).toBe(true);             // default
   });
 
@@ -175,6 +188,7 @@ describe('resolveConfig', () => {
       hook_enabled: 'not-a-bool',          // invalid: not boolean or 'true'/'false'
       activation_mode: 'invalid_mode',     // invalid enum
       injection_max_tokens: 'not-a-number', // invalid type
+      index_token_budget: 'eight thousand', // invalid type
       sams_excluded_agents: 'not-an-array', // invalid type
     }));
 
@@ -184,6 +198,7 @@ describe('resolveConfig', () => {
     expect(config.hook_enabled).toBe(true);
     expect(config.activation_mode).toBe('disabled'); // CP-047
     expect(config.injection_max_tokens).toBe(25000);
+    expect(config.index_token_budget).toBe(8000); // the Stage 2 default, not the old 5000
     expect(config.sams_excluded_agents).toEqual([]);
   });
 
@@ -192,6 +207,7 @@ describe('resolveConfig', () => {
     writeFileSync(join(tempDir, 'sams.json'), JSON.stringify({
       injection_max_tokens: 999999,  // above max 200000
       tier1_budget_ratio: 5.0,       // above max 1.0
+      index_token_budget: 60000,     // above max 50000
       sams_search_max_results: 0,    // below min 1
     }));
 
@@ -199,6 +215,7 @@ describe('resolveConfig', () => {
 
     expect(config.injection_max_tokens).toBe(200000);
     expect(config.tier1_budget_ratio).toBe(1.0);
+    expect(config.index_token_budget).toBe(50000); // CP-stm-085 B14: parser range 0–50,000 unchanged
     expect(config.sams_search_max_results).toBe(1);
   });
 
@@ -695,15 +712,19 @@ describe('CP-050 threading static-check', () => {
   const srcDir = join(import.meta.dir, '..', '..', 'src');
   const read = (rel: string): string => readFileSync(join(srcDir, ...rel.split('/')), 'utf-8');
 
-  test('all 4 local getDecayConfig call sites pass a config arg', () => {
-    expect(read('injection/pipeline.ts')).toMatch(/getDecayConfig\(db,\s*config\)/);
+  test('the 3 remaining local getDecayConfig call sites pass a config arg; the start path no longer scores (B12)', () => {
+    // CP-stm-085 B12: getContext stops calling the injection scoring query, so pipeline.ts has
+    // no decay-config consumer at all — neither a threaded nor a bare one — and no phase or
+    // tag aggregation survives through a compatibility field.
+    expect(read('injection/pipeline.ts')).not.toMatch(/getDecayConfig/);
+    expect(read('injection/pipeline.ts')).not.toMatch(/scoring\/cte\.js|json_each|current_phase/);
     expect(read('read/search.ts')).toMatch(/getDecayConfig\(db,\s*config\)/);
     expect(read('read/feedback.ts')).toMatch(/getDecayConfig\(db,\s*config\)/);
     expect(read('lifecycle/maintenance.ts')).toMatch(/getDecayConfig\(db,\s*options\?\.config\)/);
   });
 
-  test('no bare single-arg getDecayConfig(db) remains in the 4 local consumers', () => {
-    for (const f of ['injection/pipeline.ts', 'read/search.ts', 'read/feedback.ts', 'lifecycle/maintenance.ts']) {
+  test('no bare single-arg getDecayConfig(db) remains in the 3 local consumers', () => {
+    for (const f of ['read/search.ts', 'read/feedback.ts', 'lifecycle/maintenance.ts']) {
       expect(read(f)).not.toMatch(/getDecayConfig\(db\)/);
     }
   });

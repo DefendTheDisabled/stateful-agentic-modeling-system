@@ -23,6 +23,7 @@ import {
 } from '../../src/activation/engine.js';
 import type { SessionContext, ActivationCandidate } from '../../src/types.js';
 import { ACTIVATION_NOTIFICATION_TOKEN_BUDGET } from '../../src/constants.js';
+import { updateEntry } from '../../src/write/tools.js';
 
 // ─── Test Helpers ───────────────────────────────────────────
 
@@ -132,6 +133,57 @@ function checkActivationEnabled(
   return checkActivation(args[0], args[1], args[2], args[3], args[4], args[5], args[6], mode, args[8], args[9], args[10]);
 }
 
+/**
+ * CP-stm-085 B16: edit an entry through the real governed writer, as an ordinary agent would. The writer
+ * journals every changed field in state_history and moves modified_at, so the critical monitor reads the
+ * footprint a genuine edit leaves, not a hand-bumped timestamp. A different session makes the edit (the
+ * monitored session is never the writer), and the helper checks that the writer really changed the field
+ * and moved modified_at. The writer stamps the wall clock, so the cursors used with it are fixed past dates.
+ */
+async function editEntry(
+  db: Database,
+  entryId: string,
+  fields: { content?: string; tags?: string[]; title?: string },
+): Promise<void> {
+  const before = db.query<{ version: number; modified_at: string }, [string]>(
+    'SELECT version, modified_at FROM state_entries WHERE entry_id = ?',
+  ).get(entryId)!;
+  const result = await updateEntry(
+    db,
+    { entry_id: entryId, version: before.version, ...fields },
+    null,
+    makeSessionContext({ session_id: 'writer-session' }),
+  );
+  expect(result.fields_changed).toEqual(Object.keys(fields));
+  // The edit moved modified_at: a tag or title edit is the confusable twin of a content edit only if it did.
+  const after = db.query<{ modified_at: string }, [string]>(
+    'SELECT modified_at FROM state_entries WHERE entry_id = ?',
+  ).get(entryId)!;
+  expect(after.modified_at > before.modified_at).toBe(true);
+}
+
+/**
+ * The journal row a content edit leaves, written at an exact clock reading, for the test that must pin the
+ * time (the cursor's own calendar day): the real writer stamps the wall clock. The entry row already holds
+ * the edited text and carries modified_at = `at`, as after a real edit; this adds the state_history row
+ * (next sequence number, field content, old text differs from new).
+ */
+function journalContentEdit(db: Database, entryId: string, previousContent: string, at: string): void {
+  const entry = db.query<{ id: number; content: string }, [string]>(
+    'SELECT id, content FROM state_entries WHERE entry_id = ?',
+  ).get(entryId)!;
+  expect(previousContent).not.toBe(entry.content);
+  const { n } = db.query<{ n: number }, [number]>(
+    'SELECT COALESCE(MAX(sequence_number), 0) + 1 AS n FROM state_history WHERE state_entry_id = ?',
+  ).get(entry.id)!;
+  db.prepare(`
+    INSERT INTO state_history (
+      state_entry_id, action, sequence_number, field_changed, old_value, new_value,
+      actor_type, actor_id, session_id, created_at
+    ) VALUES (?, 'WRITE', ?, 'content', ?, ?, 'agent', 'test', 'writer-session', ?)
+  `).run(entry.id, n, previousContent, entry.content, at);
+}
+
 // ─── Test Suite ─────────────────────────────────────────────
 
 let db: Database;
@@ -184,6 +236,7 @@ describe('CP-070 activation quarantine', () => {
       title: 'Active critical control',
       content: 'active critical control content',
       foundational: 1,
+      created_at: '2026-03-12 12:00:00', // B16: a creation after the cursor is a genuine witness
       modified_at: '2026-03-12 12:00:00',
     });
     insertActivationEntry(db, {
@@ -192,6 +245,7 @@ describe('CP-070 activation quarantine', () => {
       title: 'RETIRED ENGINE SECRET',
       content: 'retired engine secret content',
       foundational: 1,
+      created_at: '2026-03-12 12:01:00', // same witness as the active control: only its retired type excludes it
       modified_at: '2026-03-12 12:01:00',
     });
     const ctx = makeSessionContext({
@@ -222,13 +276,17 @@ describe('CP-070 activation quarantine', () => {
 
 describe('critical entry monitor', () => {
   test('fires on first message when foundational entry changed', async () => {
+    // B16: created before the cursor, then edited through the real writer - the journaled content edit is
+    // the only witness (creation cannot qualify the entry, and a bumped modified_at alone would not).
     insertActivationEntry(db, {
       entry_id: 'crit-eng-001',
       title: 'Filing deadline extended',
-      content: 'Discovery deadline extended to April 1, 2026.',
+      content: 'Discovery deadline set for March 15, 2026.',
       foundational: 1,
-      modified_at: '2026-03-12T11:00:00',
+      created_at: '2026-03-12 08:00:00',
+      modified_at: '2026-03-12 08:00:00',
     });
+    await editEntry(db, 'crit-eng-001', { content: 'Discovery deadline extended to April 1, 2026.' });
 
     const ctx = makeSessionContext({
       session_injected: false, // First message
@@ -706,13 +764,30 @@ describe('injection logging', () => {
   });
 
   test('critical entries are logged with injection_type=critical_monitor', async () => {
+    // B16: a real content edit is notified and held; a tag-only edit (journaled, but not a meaningful
+    // change) is neither. Both are created before the cursor and edited through the real writer after it.
     insertActivationEntry(db, {
       entry_id: 'log-002',
       title: 'Critical deadline change',
-      content: 'Filing deadline changed to April 1.',
+      content: 'Filing deadline set for March 20.',
       foundational: 1,
-      modified_at: '2026-03-12T11:00:00',
+      created_at: '2026-03-12 08:00:00',
+      modified_at: '2026-03-12 08:00:00',
     });
+    insertActivationEntry(db, {
+      entry_id: 'log-002-tags',
+      title: 'Critical custodian list',
+      content: 'Custodians for the filing are listed in the case file.',
+      foundational: 1,
+      created_at: '2026-03-12 08:00:00',
+      modified_at: '2026-03-12 08:00:00',
+    });
+    await editEntry(db, 'log-002', { content: 'Filing deadline changed to April 1.' });
+    await editEntry(db, 'log-002-tags', { tags: ['filing'] });
+    const strengths = () => db.query(
+      'SELECT entry_id, access_count, storage_strength, retrieval_strength, last_accessed_at FROM state_entries ORDER BY entry_id',
+    ).all();
+    const strengthsBefore = strengths();
 
     const ctx = makeSessionContext({
       session_injected: false,
@@ -726,17 +801,21 @@ describe('injection logging', () => {
       ctx,
     );
 
-    if (result && result.activated) {
-      const logEntry = db.prepare(`
-        SELECT injection_type, still_in_context 
-        FROM injection_log 
-        WHERE session_id = ? AND injection_type = 'critical_monitor'
-      `).get('test-session-001') as { injection_type: string; still_in_context: number } | null;
+    // Unconditional: the real change must reach the engine, not pass because nothing fired.
+    expect(result).not.toBeNull();
+    expect(result!.activated).toBe(true);
+    expect(result!.entries.map(e => e.entry_id)).toEqual(['log-002']);
 
-      expect(logEntry).not.toBeNull();
-      expect(logEntry!.injection_type).toBe('critical_monitor');
-      expect(logEntry!.still_in_context).toBe(1);
-    }
+    // Exactly the real change is logged, as held bookkeeping; the silent tag edit gets no row.
+    const logged = db.prepare(`
+      SELECT se.entry_id AS entry_id, il.injection_type AS injection_type, il.still_in_context AS still_in_context
+      FROM injection_log il JOIN state_entries se ON se.id = il.state_entry_id
+      WHERE il.session_id = ?
+    `).all('test-session-001') as { entry_id: string; injection_type: string; still_in_context: number }[];
+    expect(logged).toEqual([{ entry_id: 'log-002', injection_type: 'critical_monitor', still_in_context: 1 }]);
+
+    // The acknowledgement credits no retrieval or storage strength.
+    expect(strengths()).toEqual(strengthsBefore);
   });
 });
 
@@ -885,13 +964,16 @@ describe("CP-047 Rev 3: 'disabled' hibernates semantic Mode 2; critical monitor 
     // foundational entry. Passing the new 11th arg criticalMonitorEnabled=false reaches the
     // all-off quadrant — the top guard (mode==='disabled' && !monitorEnabled) returns BEFORE
     // Step 1, so the monitor never runs and last_critical_check_at is never written.
+    // B16: a journaled content edit after the cursor - the change the monitor WOULD report were it on.
     insertActivationEntry(db, {
       entry_id: 'disabled-crit-001',
       title: 'Filing deadline extended',
-      content: 'Discovery deadline extended to April 1, 2026.',
+      content: 'Discovery deadline set for March 15, 2026.',
       foundational: 1,
-      modified_at: '2026-03-12T11:00:00',
+      created_at: '2026-03-12 08:00:00',
+      modified_at: '2026-03-12 08:00:00',
     });
+    await editEntry(db, 'disabled-crit-001', { content: 'Discovery deadline extended to April 1, 2026.' });
 
     const ctx = makeSessionContext({
       session_id: 'ses-alloff-crit',
@@ -943,10 +1025,12 @@ describe('CP-047 Rev 3: critical monitor decoupled from semantic Mode 2', () => 
     insertActivationEntry(db, {
       entry_id: 'r3-crit-key',
       title: 'Filing deadline extended',
-      content: 'Discovery deadline extended to April 1, 2026.',
+      content: 'Discovery deadline set for March 15, 2026.',
       foundational: 1,
-      modified_at: '2026-03-12T11:00:00',
+      created_at: '2026-03-12 08:00:00', // B16: created before the cursor; the journaled edit below is the witness
+      modified_at: '2026-03-12 08:00:00',
     });
+    await editEntry(db, 'r3-crit-key', { content: 'Discovery deadline extended to April 1, 2026.' });
 
     // Default production posture: session already injected (mid-session), semantic 'disabled',
     // critical monitor default-ON (11th arg omitted → engine default true). This guards the
@@ -976,7 +1060,7 @@ describe('CP-047 Rev 3: critical monitor decoupled from semantic Mode 2', () => 
   // last_critical_check_at is null the fallback is last_activity_at (ISO 'T' format), but
   // state_entries.modified_at is SQLite space-format. Without the .replace('T',' ') normalize, a
   // same-day changed foundational entry sorts as "older" (space 0x20 < 'T' 0x54) and is silently
-  // missed on the first/fallback check. (Existing Spec-1 used a non-null ISO cursor + ISO
+  // missed on the first/fallback check. (The original Spec-1 used a non-null ISO cursor + ISO
   // modified_at, so it never exercised this fallback path.)
   test('null cursor falls back to last_activity_at; space-format modified_at still fires (FIX 1)', async () => {
     insertActivationEntry(db, {
@@ -984,8 +1068,11 @@ describe('CP-047 Rev 3: critical monitor decoupled from semantic Mode 2', () => 
       title: 'Foundational changed same-day',
       content: 'A foundational entry changed earlier today, space-format modified_at.',
       foundational: 1,
+      created_at: '2026-03-12 08:00:00', // B16: before the 09:00 cursor, so only the journaled edit can qualify it
       modified_at: '2026-03-12 11:00:00', // SQLite space-format (as datetime('now') writes)
     });
+    // The real writer stamps the wall clock; this test needs the edit on the cursor's own calendar day.
+    journalContentEdit(db, 'r3-tsfmt-key', 'A foundational entry was drafted earlier today.', '2026-03-12 11:00:00');
 
     // Cursor null → engine falls back to last_activity_at (stored ISO 'T' per session.ts).
     const ctx = makeSessionContext({
@@ -1012,10 +1099,12 @@ describe('CP-047 Rev 3: critical monitor decoupled from semantic Mode 2', () => 
     insertActivationEntry(db, {
       entry_id: 'r3-foundational',
       title: 'Case caption corrected',
-      content: 'The case caption was corrected in the master docket.',
+      content: 'The case caption was set in the initial filing.',
       foundational: 1,
-      modified_at: '2026-03-12T11:00:00',
+      created_at: '2026-03-12 08:00:00', // B16: created before the cursor; the journaled edit below is the witness
+      modified_at: '2026-03-12 08:00:00',
     });
+    await editEntry(db, 'r3-foundational', { content: 'The case caption was corrected in the master docket.' });
     insertActivationEntry(db, {
       entry_id: 'r3-trigger-std',
       title: 'Deposition preparation guide',
@@ -1056,10 +1145,12 @@ describe('CP-047 Rev 3: critical monitor decoupled from semantic Mode 2', () => 
     insertActivationEntry(db, {
       entry_id: 'r3-co-foundational',
       title: 'Protective order entered',
-      content: 'A protective order governing confidential exhibits was entered.',
+      content: 'A protective order governing confidential exhibits was requested.',
       foundational: 1,
-      modified_at: '2026-03-12T11:00:00',
+      created_at: '2026-03-12 08:00:00', // B16: created before the cursor; the journaled edit below is the witness
+      modified_at: '2026-03-12 08:00:00',
     });
+    await editEntry(db, 'r3-co-foundational', { content: 'A protective order governing confidential exhibits was entered.' });
     insertActivationEntry(db, {
       entry_id: 'r3-co-trigger',
       title: 'Deposition preparation guide',
@@ -1108,13 +1199,17 @@ describe('CP-047 Rev 3: critical monitor decoupled from semantic Mode 2', () => 
 
   // ── Test Spec 4b: cursor held while pending; >5 drains across turns with no loss ──
   test('cursor: >5 changed foundational entries drain across turns with no loss (LIMIT 5 held)', async () => {
+    // B16: seven creations after the cursor (the creation-burst case) - each is a genuine witness, so the
+    // monitor reports them over successive turns, five at a time.
     for (let i = 1; i <= 7; i++) {
+      const at = `2026-03-12 11:00:0${i}`; // 11:00:01 .. 11:00:07 (distinct, deterministic)
       insertActivationEntry(db, {
         entry_id: `r3-drain-${i}`,
         title: `Foundational change ${i}`,
         content: `Foundational entry ${i} changed mid-session.`,
         foundational: 1,
-        modified_at: `2026-03-12T11:00:0${i}`, // 11:00:01 .. 11:00:07 (distinct, deterministic)
+        created_at: at,
+        modified_at: at,
       });
     }
 
@@ -1144,12 +1239,14 @@ describe('CP-047 Rev 3: critical monitor decoupled from semantic Mode 2', () => 
   // ── Test Spec 4c: token-budget drain — un-included criticals re-surface next turn ──
   test('cursor: a tiny notification budget drains criticals across turns with no loss', async () => {
     for (let i = 1; i <= 3; i++) {
+      const at = `2026-03-12 11:00:0${i}`; // B16: creations after the cursor are genuine witnesses
       insertActivationEntry(db, {
         entry_id: `r3-tb-${i}`,
         title: `Foundational budget change ${i}`,
         content: `Foundational entry ${i} changed; needs surfacing now.`,
         foundational: 1,
-        modified_at: `2026-03-12T11:00:0${i}`,
+        created_at: at,
+        modified_at: at,
       });
     }
 
@@ -1180,7 +1277,8 @@ describe('CP-047 Rev 3: critical monitor decoupled from semantic Mode 2', () => 
       title: 'Foundational change pre-compaction',
       content: 'A foundational entry changed before compaction.',
       foundational: 1,
-      modified_at: '2026-03-12T11:00:00',
+      created_at: '2026-03-12 11:00:00', // B16: a creation after the cursor is the witness
+      modified_at: '2026-03-12 11:00:00',
     });
 
     const ctx = makeSessionContext({

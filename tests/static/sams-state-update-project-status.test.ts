@@ -11,6 +11,7 @@ describe('CP-061 canonical state-update guidance', () => {
     // CP-stm-085 P7: the exact status defaults and the no-normalization rule are single-homed in
     // /sams-schema; the caller skill keeps only the valid-pair and separate-evolution semantics.
     const content = readFileSync(SKILL, 'utf8');
+    expect(content).toContain("Use `/sams-schema`'s **Generic project-status convention** for exact defaults and subject handling.");
     expect(content).toContain('Preserve an existing valid subject pair unless correcting a diagnosed defect');
     expect(content).toContain('any correction is a separate governed evolution, not automatic migration or normalization');
     expect(content).not.toContain('`subject_type: "concept"`');

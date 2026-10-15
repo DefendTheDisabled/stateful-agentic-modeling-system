@@ -217,7 +217,7 @@ export function checkedCitationCues(db: Database, data: SnapshotData, limits: Sn
       else {
         const source = data.byId.get(resolved.stored_id);
         if (!source) state = 'unavailable at start';
-        else if (source.invalid_at !== null || source.epistemic_status === 'superseded' || source.epistemic_status === 'eliminated') {
+        else if (source.invalid_at !== null) {
           const route = replacement(db, source, data);
           state = route.immediate ? route.current
             ? `${route.immediate.via === 'merge' ? 'merged into' : 'superseded by'} ${displayEntryId(route.current, projectName)}`
@@ -229,7 +229,8 @@ export function checkedCitationCues(db: Database, data: SnapshotData, limits: Sn
           state = 'changed since checked';
         }
       }
-      if (state) cues.push(`Source check: ${citation.address} — ${state}`);
+      const citedDisplayId = resolutions.has(citation.address) ? displayEntryId(citation.address, projectName) : citation.address;
+      if (state) cues.push(`Source check: ${citedDisplayId} — ${state}`);
     }
     result.set(limit.entry_id, cues);
   }

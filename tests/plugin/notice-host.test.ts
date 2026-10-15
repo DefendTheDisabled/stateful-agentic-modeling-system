@@ -771,7 +771,7 @@ describe('CP-stm-078 §8.1 — new and pre-existing sessions', () => {
     expect(String((transformed.messages[0].parts[0] as { text: string }).text)).toContain('<sams:state');
   });
 
-  test('pre-existing session: block appended at the next admission, rendered in full, request-only rows cleared', async () => {
+  test('pre-existing session: curated bodies are full, searchable state is navigation, and request-only rows clear', async () => {
     oc.createSession('ses_pre');
     addEntry(7, { title: 'Search entry', content: 'Searchable guidance about tokens.', priority: 'SEARCH_AVAILABLE', type: 'guide' });
     oc.user('ses_pre', 'Earlier question about tokens');
@@ -790,15 +790,22 @@ describe('CP-stm-078 §8.1 — new and pre-existing sessions', () => {
     const text = admitted.notices[0].text;
     expect(text).not.toContain('Previously injected');
     expect(text).toContain('Tokens expire after 15 minutes.');
-    expect(text).toContain('Searchable guidance about tokens.');
+    expect(text).toContain('Review deadline 2026-10-01 for the auth design.');
+    expect(text).toContain('test-project:7 Search entry (guide)');
+    expect(text).not.toContain('Searchable guidance about tokens.');
+    expect(text).toContain('entries="2"');
 
     const rows = logRows('ses_pre');
     const unkeyed = rows.filter(r => r.notice_key === null);
     expect(unkeyed.find(r => r.injection_type === 'initial' && r.state_entry_id === entryRowId(1))!.still_in_context).toBe(0);
     expect(unkeyed.find(r => r.injection_type === 'mode3_retrieval')!.still_in_context).toBe(1);
-    // A tier-2 entry the session was given before keeps its category: reintroduction.
-    const keyed7 = rows.find(r => r.notice_key !== null && r.state_entry_id === entryRowId(7))!;
-    expect(keyed7.injection_type).toBe('reintroduction');
+    // Stage 2 has no private reintroduction lane. A formerly delivered searchable body is
+    // now navigation and gets no new delivery row; the two current full pins are initial.
+    expect(unkeyed.find(r => r.injection_type === 'initial' && r.state_entry_id === entryRowId(7))!.still_in_context).toBe(0);
+    expect(rows.some(r => r.notice_key !== null && r.state_entry_id === entryRowId(7))).toBe(false);
+    const keyed = rows.filter(r => r.notice_key !== null);
+    expect(keyed).toHaveLength(2);
+    expect(keyed.every(r => r.injection_type === 'initial')).toBe(true);
 
     // The block lies at the end of history, after everything the session already did.
     const view = oc.view('ses_pre');
