@@ -1225,8 +1225,11 @@ describe('CP-056: type/section re-derivation and reclassification guardrails', (
     expect(result.successor_metadata?.injection_priority.source).toBe('re-derived');
 
     const rendered = formatSingle(successor);
-    expect(rendered).toContain('### Working Model');
-    expect(rendered).not.toContain('### Recent Observations');
+    // CP-stm-085 A1: group headings are `##`, and each full entry has its own addressed `###` heading
+    // naming its type, so the successor renders inside the Working Model group as a working_model.
+    expect(rendered).toContain('\n## Working Model\n### ');
+    expect(rendered).toMatch(/^### \S+ · .* · working_model · /m);
+    expect(rendered).not.toContain('Recent Observations');
   });
 
   test('derived-default update reclassifications re-derive tier in both directions', async () => {

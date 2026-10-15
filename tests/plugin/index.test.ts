@@ -149,6 +149,23 @@ describe('initializePlugin', () => {
     if (tempDir) removeTempDir(tempDir);
   });
 
+  test('CP085: optional roster capability is passed to the handler, never called during initialization', async () => {
+    tempDir = createTempDir('cp085-roster-option'); let requests = 0;
+    state = initializeTestPlugin({ projectPath: tempDir, embeddingProvider: new MockEmbeddingProvider(),
+      acquireConfiguredRoster: async () => { requests++; return { status: 'known', agents: [
+        { name: 'option-agent', models: ['p/option-model'] },
+      ] }; },
+    });
+    expect(requests).toBe(0);
+    state.db!.prepare("UPDATE project_meta SET value='adopted' WHERE key='migration_status'").run();
+    const output: TransformOutput = { messages: [{ info: { id: 'u-option', sessionID: 's-option', role: 'user', agent: 'build' },
+      parts: [{ type: 'text', text: 'Review the configured collaborators' }] }] };
+    await state.messageHandler!.handleTransform({}, output);
+    expect(requests).toBe(1);
+    expect(output.messages[0].parts[0].text).toContain('option-agent');
+    expect(output.messages[0].parts[0].text).toContain('p/option-model');
+  });
+
   test('initializes with all required components', () => {
     tempDir = createTempDir('init');
     const samsDir = join(tempDir, '.sams');
@@ -870,10 +887,10 @@ describe('CP-stm-077 — registered hooks record host signals', () => {
     tempDir = '';
   });
 
-  async function pluginHooks() {
+  async function pluginHooks(client: unknown = null) {
     tempDir = createTempDir('cp077-hooks');
     const hooks = await invokeTestSamsPlugin({
-      client: null as unknown,
+      client,
       project: null as unknown,
       directory: tempDir,
       worktree: tempDir,
@@ -884,6 +901,26 @@ describe('CP-stm-077 — registered hooks record host signals', () => {
     expect(state).not.toBeNull();
     return { hooks: hooks as Record<string, (...args: any[]) => Promise<void>>, sessionManager: state!.sessionManager };
   }
+
+  test('CP085: registered message hook uses the real input client closure, not later state.client, and replays without rereading', async () => {
+    let requests = 0;
+    const client = { app: { agents: async () => { requests++; return { data: [
+      { name: 'actual-input-agent', native: false, model: 'p/input-model' },
+    ], response: new Response(null, { status: 200 }) }; } } };
+    const { hooks } = await pluginHooks(client);
+    expect(requests).toBe(0);
+    const state = getPluginState()!;
+    state.db!.prepare("UPDATE project_meta SET value='adopted' WHERE key='migration_status'").run();
+    state.client = { app: { agents: () => { throw new Error('decoy SAMS state client'); } } };
+    const output = (): TransformOutput => ({ messages: [{ info: { id: 'u-input', sessionID: 's-input', role: 'user', agent: 'build' },
+      parts: [{ type: 'text', text: 'Review the configured collaborators' }] }] });
+    const first = output(); await hooks['experimental.chat.messages.transform']({}, first);
+    expect(requests).toBe(1);
+    expect(first.messages[0].parts[0].text).toContain('actual-input-agent');
+    expect(first.messages[0].parts[0].text).toContain('p/input-model');
+    const second = output(); await hooks['experimental.chat.messages.transform']({}, second);
+    expect(requests).toBe(1); expect(second.messages[0].parts[0].text).toBe(first.messages[0].parts[0].text);
+  });
 
   test('event hook: session.compacted, message.removed and message.part.removed reach the pending-signal map', async () => {
     const { hooks, sessionManager } = await pluginHooks();

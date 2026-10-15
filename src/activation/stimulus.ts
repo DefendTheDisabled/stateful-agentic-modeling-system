@@ -33,6 +33,7 @@ import {
 } from '../constants.js';
 import { sanitizeFTS5Query, buildFTS5MatchExpr } from '../utils/fts5.js';
 import { samsDebug } from '../core/debug.js';
+import { meaningfulCriticalChangeSql } from './critical-change.js';
 
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
@@ -702,13 +703,22 @@ export function checkCriticalEntries(
            se.created_at, se.modified_at, se.confidence, se.epistemic_status
     FROM state_entries se
     WHERE (se.foundational = 1 OR se.injection_priority = 'ALWAYS_LOADED')
-      AND se.modified_at > ?
+      AND se.modified_at > $last_check
       AND se.invalid_at IS NULL
       AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
       AND se.epistemic_status NOT IN ('eliminated', 'superseded')
+      AND (
+        EXISTS (
+          SELECT 1 FROM injection_log told
+          WHERE told.session_id = $session_id AND told.state_entry_id = se.id
+            AND (told.still_in_context = 1 OR told.carrier_saved = 1
+              OR (told.notice_key IS NULL AND told.carrier_message_id IS NULL))
+        )
+        OR ${meaningfulCriticalChangeSql('se', 'datetime($last_check)')}
+      )
       AND NOT EXISTS (
         SELECT 1 FROM injection_log il
-        WHERE il.session_id = ?
+        WHERE il.session_id = $session_id
           AND il.state_entry_id = se.id
           AND il.still_in_context = 1
           AND (se.content_hash IS NULL OR il.content_hash = se.content_hash)
@@ -717,7 +727,7 @@ export function checkCriticalEntries(
     LIMIT 5
   `;
 
-  const rows = db.prepare(sql).all(lastCheck, sessionState.session_id) as CriticalRow[];
+  const rows = db.prepare(sql).all({ $last_check: lastCheck, $session_id: sessionState.session_id }) as CriticalRow[];
 
   return rows.filter(row => isActiveEntryType(row.type)).map(row => ({
     entry_id: row.entry_id,

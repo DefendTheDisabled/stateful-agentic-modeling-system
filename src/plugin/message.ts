@@ -31,6 +31,7 @@ import type {
   InjectionEntry,
   Turn,
   ActivationMode,
+  ConfiguredRoster,
 } from '../types.js';
 import {
   ACTIVATION_KEYWORD_WINDOW,
@@ -49,7 +50,7 @@ import {
 } from '../lifecycle/backup.js';
 import { stripSAMSMarkers } from '../activation/stimulus.js';
 import { getContext } from '../injection/pipeline.js';
-import { formatInjection } from '../injection/formatting.js';
+import { formatStateBlock, hasInjectionSections } from '../injection/formatting.js';
 import { checkActivation, collectSemanticCandidates, resetInjectionLogForCompaction } from '../activation/engine.js';
 import {
   acknowledgeChanges,
@@ -219,6 +220,8 @@ export interface MessageHandlerDeps {
   sessionPipeline?: SessionPipelineState;
   /** Publish process-local readiness only after a successful adopted hook. */
   onRuntimeReady?: () => void;
+  /** CP-stm-085: host adapter, invoked only inside an already-due eligible selection. */
+  acquireConfiguredRoster?: () => Promise<ConfiguredRoster>;
 }
 
 // ─── MessageHandler ─────────────────────────────────────────
@@ -820,6 +823,7 @@ export class MessageHandler {
     clearUnkeyedDeliveries(this.deps.db, context.session_id, afterCompaction);
     const selectionMs = Date.now();
     const key = `start:${selectionMs}:${crypto.randomUUID()}`;
+    const roster = await this.readConfiguredRoster();
     const result = await getContext(
       this.deps.db,
       {
@@ -832,6 +836,7 @@ export class MessageHandler {
       this.deps.federationDb,
       this.deps.resolvedConfig,
       { noticeKey: key },
+      { roster },
     );
     context.entries_loaded = result.metadata.tier_1_entries + result.metadata.tier_2_entries;
     // A selection overtaken by a removal or completed compaction is obsolete: it is neither
@@ -842,6 +847,11 @@ export class MessageHandler {
     // Pending until stored history shows its key; reused by every later supply or store.
     context.pendingStart = start;
     return start;
+  }
+
+  private async readConfiguredRoster(): Promise<ConfiguredRoster> {
+    try { return await this.deps.acquireConfiguredRoster?.() ?? { status: 'unknown' }; }
+    catch { return { status: 'unknown', reason: 'adapter_failed' }; }
   }
 
   /** CP-stm-078: the session's history generation (advanced when a removal or completion is recorded). */
@@ -1194,6 +1204,7 @@ export class MessageHandler {
 
       // 2. Run injection pipeline (Mode 1)
       const projectId = this.resolveProjectId();
+      const roster = await this.readConfiguredRoster();
       const injectionResult = await getContext(
         this.deps.db,
         {
@@ -1205,6 +1216,8 @@ export class MessageHandler {
         context,
         this.deps.federationDb,
         this.deps.resolvedConfig,  // CP-050: injection budgets + decay authority
+        undefined,
+        { roster },
       );
 
       const tier1Count = injectionResult.metadata.tier_1_entries;
@@ -1402,13 +1415,7 @@ export class MessageHandler {
    * cold-start text, and its key gives the monitor its bound.
    */
   private formatStartBlock(result: GetContextOutput): string {
-    const entries = [
-      ...(result.tier_1_content || []),
-      ...(result.tier_2_content || []),
-    ];
-    const markdownBody = formatInjection(result);
-    const openTag = `<sams:state project="${result.metadata.project_name}" session="${result.metadata.session_boundary ?? 'new'}" entries="${entries.length}">`;
-    return `${openTag}\n${markdownBody}\n</sams:state>`;
+    return formatStateBlock(result);
   }
 
   /**
@@ -1440,6 +1447,8 @@ export class MessageHandler {
         context,
         this.deps.federationDb,
         this.deps.resolvedConfig,  // CP-050: injection budgets + decay authority
+        undefined,
+        { roster: await this.readConfiguredRoster() },
       );
 
       // Step 3: Update cache and prepend via unshift (CP-022.02)
@@ -1784,26 +1793,14 @@ export class MessageHandler {
    * Format injection payload as markdown with <sams:state> wrapping (Contract C).
    * Per HM-04-001: Only Contract C does XML wrapping.
    *
-   * Uses the formal formatter (formatting.ts:formatInjection) for spec-compliant
-   * type grouping, confidence display, and entry truncation. Then wraps in
-   * <sams:state> markers with project/session metadata attributes.
+   * Uses the shared deterministic wrapper for addressed entries, navigation and whole size.
+   * Saved, pending and cached payloads keep their existing bytes instead of being rewrapped.
    */
   private formatInjectionPayload(result: GetContextOutput): string | null {
-    const entries = [
-      ...(result.tier_1_content || []),
-      ...(result.tier_2_content || []),
-    ];
-
-    if (entries.length === 0 && !result.metadata.cold_start) {
+    if (!hasInjectionSections(result) && !result.metadata.cold_start) {
       return null;
     }
-
-    // Use the formal formatter for spec-compliant markdown rendering
-    const markdownBody = formatInjection(result);
-
-    // Wrap in <sams:state> markers with metadata attributes
-    const openTag = `<sams:state project="${result.metadata.project_name}" session="${result.metadata.session_boundary ?? 'new'}" entries="${entries.length}">`;
-    return `${openTag}\n${markdownBody}\n</sams:state>`;
+    return formatStateBlock(result);
   }
 
   /**

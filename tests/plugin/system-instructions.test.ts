@@ -598,13 +598,11 @@ describe('buildInstructions', () => {
   //
   // The old passage promised that `todo` + ALWAYS_LOADED + foundational "ensures the entry
   // is injected at the start of every session until resolved". `injection/pipeline.ts`
-  // orders eligible Tier-1 entries and then gives each full content, a fitting summary, or
-  // nothing — `todo` has no first-place priority — so the guarantee was false however
-  // correctly every component behaved. C6a states budgeted priority instead, and routes the
+  // CP085 A3 now renders every eligible pin full or listed, while still routing the
   // resolution/retirement METHOD to state-manager rather than restating it for everyone.
   const REMINDER_REQUEST = 'discuss its content and scope, then task state-manager to record it';
-  const BUDGETED_NOT_GUARANTEED =
-    'These settings give eligible reminders budgeted priority, not guaranteed delivery.';
+  const PINNED_FULL_OR_LISTED =
+    'Session-start selection shows every pinned reminder — in full when it fits, otherwise as a listed line.';
   const HANDOFF = 'assess retirement under its Reminder resolution and retirement guidance';
   const RETIRED_GUARANTEE = 'This ensures the entry is injected at the start of every session until resolved.';
 
@@ -622,7 +620,8 @@ describe('buildInstructions', () => {
   const expectReminderPassage = (composed: string | null) => {
     expect(composed).not.toBeNull();
     expect(composed).toContain(REMINDER_REQUEST);
-    expect(composed).toContain(BUDGETED_NOT_GUARANTEED);
+    expect(composed).toContain(PINNED_FULL_OR_LISTED);
+    expect(composed).not.toContain('These settings give eligible reminders budgeted priority, not guaranteed delivery.');
     expect(composed).toContain(HANDOFF);
 
     // The retired unconditional guarantee must be gone, not merely reworded around.
@@ -688,7 +687,7 @@ describe('buildInstructions', () => {
     const config: StateUpdateAgentsConfig = { kind: 'all' };
     const composed = buildInstructionsRaw('Principal-Opus', config, defaultExcluded, undefined, 'in_progress');
     expect(composed).not.toContain(REMINDER_REQUEST);
-    expect(composed).not.toContain(BUDGETED_NOT_GUARANTEED);
+    expect(composed).not.toContain(PINNED_FULL_OR_LISTED);
     expect(composed).not.toContain(RETIRED_GUARANTEE);
   });
 
@@ -733,6 +732,34 @@ describe('buildInstructions', () => {
     expect(pull).toBeGreaterThan(triggers);
     expect(escalation).toBeGreaterThan(pull);
     expect(base).not.toContain("You don't need exact terms");
+  });
+
+  // ─── CP-stm-085 Stage 2 D1/D2: Base describes the session-start snapshot and its retrieval cue ───
+  const SNAPSHOT_PARAGRAPH =
+    "At session start SAMS places a snapshot of this project's state in your context, wrapped in `<sams:state>` markers — its opening line says what it holds. It is current as of its selection; SAMS may report later changes as notices (below). Read any entry it lists by ID with sams_get_state.";
+  const SNAPSHOT_RETRIEVAL_CUE = '- an entry in the session-start snapshot bears on the issue in front of you;';
+
+  test('CP-stm-085 D1/D2: Base describes the session-start snapshot and cues retrieval from its entries', () => {
+    for (const composed of [
+      buildInstructions('Associate-Gemini', { kind: 'primary' }, defaultExcluded),
+      buildInstructions('state-manager', { kind: 'all' }, defaultExcluded),
+    ]) {
+      expect(composed).not.toBeNull();
+      const base = composed!;
+      expect(occurrences(base, SNAPSHOT_PARAGRAPH)).toBe(1);
+      expect(occurrences(base, SNAPSHOT_RETRIEVAL_CUE)).toBe(1);
+      expect(headingBefore(base, base.indexOf(SNAPSHOT_PARAGRAPH))).toBe('### Injected State');
+      expect(headingBefore(base, base.indexOf(SNAPSHOT_RETRIEVAL_CUE))).toBe('### State Retrieval');
+      // The replaced claims described a scored fill and a named index that the block no longer carries.
+      for (const replaced of [
+        'Each entry carries metadata',
+        'Injection is partial by design',
+        'highest-ranked entries',
+        'Available State Index',
+      ]) {
+        expect(base).not.toContain(replaced);
+      }
+    }
   });
 
   test('CP-stm-075 C02: composed caller and manager layers carry the role guard once, from Base, before State-update', () => {

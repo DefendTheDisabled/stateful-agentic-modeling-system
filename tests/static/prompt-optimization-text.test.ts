@@ -118,7 +118,7 @@ describe('CP-stm-075 C03a shared-skill completions', () => {
     expect(lines[at - 2]).toMatch(/^\| `todo` \|/u);
     expect(lines[at - 1]).toBe('');
     expect(lines[at + 1]).toBe('');
-    expect(lines[at + 2]).toBe('### Continuity Layer — Project Status Entries');
+    expect(lines[at + 2]).toBe('### Session-start Model and Project Status');
 
     const [epistemicPart, subjectPart] = line.split('`subject_type`');
     expect(epistemicPart).toContain('`epistemic_status`');
@@ -226,6 +226,138 @@ describe('CP-stm-075 propagation parity (real bytes, frontmatter included)', () 
       const deployed = skillPath('deployed', skill);
       expect(existsSync(deployed), deployed).toBe(true);
       expect(readFileSync(deployed).equals(readFileSync(skillPath('source', skill))), deployed).toBe(true);
+    }
+  });
+});
+
+describe('CP-stm-085 Stage 2: one session-start model curation method, called by its handle', () => {
+  const HANDLE = 'Session-start model curation';
+  const METHOD_HEADING = '### Session-start model curation';
+  const RETIREMENT_SENTENCE =
+    "To retire a surviving entry from current automatic state-entry candidates, set both `injection_priority: 'ARCHIVE'` and `foundational: false`. Archiving alone can leave a foundational entry eligible for critical notices; retain a true pin when continued critical attention is intended. This selection fact applies beyond reminders.";
+  const sourceText = (...parts: string[]): string => text(join(SAMS_ROOT, 'src', ...parts));
+  const manager = sourceText('templates', 'agent', 'state-manager.md');
+  const skill = sourceText('templates', 'skills', 'sams-state-update', 'SKILL.md');
+  const curation = sourceText('templates', 'skills', 'sams-state-update', 'references', 'working-model-curation.md');
+  const schema = sourceText('templates', 'skills', 'sams-schema', 'SKILL.md');
+  const migration = sourceText('templates', 'skills', 'state-migration', 'SKILL.md');
+  const count = (haystack: string, needle: string): number => haystack.split(needle).length - 1;
+
+  test('the manager homes the method once, after the retirement section and before Entry Types', () => {
+    const retirement = manager.indexOf('### Reminder resolution and retirement');
+    const method = manager.indexOf(METHOD_HEADING);
+    const entryTypes = manager.indexOf('### Entry Types');
+    expect(retirement).toBeGreaterThan(-1);
+    expect(count(manager, METHOD_HEADING)).toBe(1);
+    expect(method).toBeGreaterThan(retirement);
+    expect(entryTypes).toBeGreaterThan(method);
+    // CP-stm-084's one-call retirement statement is retained, byte for byte, ahead of the method.
+    expect(count(manager, RETIREMENT_SENTENCE)).toBe(1);
+    expect(manager.indexOf(RETIREMENT_SENTENCE)).toBeLessThan(method);
+  });
+
+  test('callers and cues call the method by its handle instead of restating it', () => {
+    for (const [name, body] of [
+      ['sams-state-update skill', skill],
+      ['working-model-curation reference', curation],
+      ['state-migration skill', migration],
+    ] as const) {
+      expect(body, name).toContain(HANDLE);
+    }
+    expect(manager).toContain('**Session-start model upkeep**: Apply Session-start model curation');
+    expect(manager).toContain('- **Model compilation**: Fragment counts are review cues, not merge commands.');
+    expect(skill).toContain('### Session-start Model and Project Status');
+    expect(skill).not.toContain('### Continuity Layer — Project Status Entries');
+    expect(manager).not.toContain('Continuity layer refresh');
+    expect(manager).not.toContain('Tier promotion/demotion');
+  });
+
+  test('retired tier-budget and content-gate descriptions are gone from the changed surfaces', () => {
+    expect(skill).not.toContain('**Tier split**');
+    expect(skill).not.toContain('budgeted Tier-1 priority');
+    expect(manager).not.toContain('content_gate floor');
+    expect(schema).not.toContain('Content gate floor 0.40 vs 0.10');
+    expect(schema).not.toContain('Pre-computed short summary for Tier 1 fallback');
+    expect(schema).toContain(
+      'These content-gate and phase constants remain for public/legacy scoring helpers; session-start selection does not call them.',
+    );
+    expect(curation).not.toContain('Tier assignments reflect actual need');
+    // CP-stm-084's summary writing standard stays; only the index-line field it wrongly listed is dropped.
+    expect(manager).toContain('Leave out what the index line already shows (title, type, ID, age)');
+    expect(manager).not.toContain('(title, type, section, ID, age)');
+  });
+
+  test('shipping prose names mechanisms, not the labels of the change that introduced it', () => {
+    // Durable-text cleanup: the reading agent holds neither B7/B16, Stage 1/2 nor CP-084. Provenance lines keep their labels.
+    const prose = (body: string): string => body.split('\n').filter((line) => !line.includes('Edited by:')).join('\n');
+    expect(prose(manager)).not.toMatch(/\bB(?:7|16)\b|Stage[- ]?[12]\b|stage boundary|CP-084/u);
+    expect(prose(skill)).not.toMatch(/\bB(?:7|16)\b/u);
+    expect(prose(schema)).not.toMatch(/Stage[- ]?[12]\b|CP-084/u);
+    expect(prose(text(join(STAGING_ROOT, 'installation.md')))).not.toMatch(/Stage[- ]?[12]\b/u);
+    expect(manager).toContain(
+      'Leave existing profile pins until the session-start selection that finds profiles by convention is deployed; afterwards convention selection needs no pin.',
+    );
+    expect(manager).toContain('Once that selection is deployed, unpin obsolete profiles or apply warranted ordinary retirement;');
+    expect(manager).toContain(
+      'entry age, recent-change events and the meaningful-change test for critical notices on an entry a session was never told about do not treat it as change.',
+    );
+    expect(skill).toContain('do not infer a recent-change event from that.');
+    expect(schema).toContain("write it as State-Manager's Summaries guidance describes");
+    expect(sourceText('prompts', 'system-instructions', 'base.md')).toContain(
+      'wrapped in `<sams:state>` markers \u2014 its opening line says what it holds.',
+    );
+  });
+
+  test('migration check 7 is renamed and all ten checks keep their numbers', () => {
+    expect(migration).not.toContain('ALWAYS_LOADED audit');
+    for (const row of [
+      '| 1 | **Source manifest coverage**',
+      '| 2 | **Count sanity',
+      '| 3 | **Segment continuity**',
+      '| 4 | **Spot checks**',
+      '| 5 | **Temporal check**',
+      '| 6 | **Embedding status**',
+      '| 7 | **Model conventions and pin audit**',
+      '| 8 | **Section distribution**',
+      '| 9 | **Search check**',
+      '| 10 | **Migration report**',
+    ]) {
+      expect(migration, row).toContain(row);
+    }
+  });
+
+  test('staging operator documents and unmirrored-elsewhere assets carry the same changes', () => {
+    const installation = text(join(STAGING_ROOT, 'installation.md'));
+    expect(installation).toContain(
+      '| `injection_max_tokens` | number | `25000` | Advisory held-model/recent-changes allotment; overage disclosed |',
+    );
+    expect(installation).toContain(
+      '| `index_token_budget` | number | `8000` | Separate firm whole-index-section allotment; 0 turns it off; existing explicit values retained |',
+    );
+    expect(installation).not.toContain('Available-state index size limit');
+    expect(text(join(STAGING_ROOT, 'initial-migration.md'))).toContain(
+      'Embedding status, Model conventions and pin audit, Section distribution',
+    );
+    expect(sourceText('prompts', 'system-instructions', 'setup.md')).toContain(
+      '| `index_token_budget` | `8000` | Separate firm rendered-token allotment for the whole ranked-index section; 0 turns it off |',
+    );
+
+    const pairs = [
+      [
+        join(SAMS_ROOT, 'src', 'prompts', 'system-instructions', 'setup.md'),
+        join(STAGING_ROOT, 'system-instructions', 'setup.md'),
+      ],
+      [
+        join(SAMS_ROOT, 'src', 'templates', 'agent', 'state-manager.md'),
+        join(STAGING_ROOT, 'agents', 'state-manager.md'),
+      ],
+      [
+        join(SAMS_ROOT, 'src', 'templates', 'skills', 'sams-state-update', 'references', 'working-model-curation.md'),
+        join(STAGING_ROOT, 'skills', 'sams-state-update', 'references', 'working-model-curation.md'),
+      ],
+    ] as const;
+    for (const [source, staging] of pairs) {
+      expect(readFileSync(staging).equals(readFileSync(source)), staging).toBe(true);
     }
   });
 });

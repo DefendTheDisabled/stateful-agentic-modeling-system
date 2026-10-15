@@ -1,5 +1,5 @@
 # Working-Model Curation — State-Manager Extended Protocol
-Edited by: Partner-GPT 2026-10-13T14:39-05:00 — CP-stm-084 R-1: align designed-length sections with CP-085's standing-decisions model
+Edited by: Assistant-Sonnet 2026-10-14T18:57-05:00 — CP-stm-085 Stage 2: quality-gate pin check calls Session-start model curation (P18).
 
 ## Purpose
 
@@ -109,7 +109,7 @@ After decomposition, verify:
 - [ ] Each new entry captures one coherent concept
 - [ ] No current-and-unique content was dropped (stale, duplicated, and lineage-only content is accounted for by triage disposition, not preserved as new entries)
 - [ ] Subject assignments are truthful (aboutness, not strategy)
-- [ ] Tier assignments reflect actual need (core assertions ALWAYS_LOADED, detail SEARCH_AVAILABLE)
+- [ ] Pins reflect the explanatory backbone, individual standing limits and standing hazards/reminders; part-specific detail stays SEARCH_AVAILABLE. Apply State-Manager's Session-start model curation; preserve coherent understanding and qualifications, not a former per-model Tier-1 cap.
 - [ ] The superseded monolith entry has a clear reason linking to the new entries
 - [ ] Each atom created from an existing monolith includes `source_entry_id=<monolith entry_id>` and records lineage back to the monolith
 - [ ] Search queries that found the monolith also find relevant decomposed entries

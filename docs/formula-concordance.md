@@ -1,6 +1,11 @@
 # SAMS v0.21.1 — Formula Concordance & Parameter Registry
 Author: Principal-Partner 2026-03-13
+Edited by: Partner-Opus 2026-10-13T20:50-05:00 — CP-stm-081 final: rank-credit spread corrected (≈ 0.017 at N = 10, audit D6); search's retrieval strength is clamped at distance 0 while Mode 1's is not (C9), the clamp covering the complete session-plus-calendar distance (re-audit R2)
 Edited by: Partner-GPT 2026-10-13T22:35-05:00 — CP-stm-083 C3/C6: every project's own score and stored context, position-tied merge, file pipeline and source outcomes; CP-081 scoring and clamp retained
+Edited by: Partner-GPT 2026-10-14T22:17-05:00 — scope older injection formulas to retained helpers; point current starts to the CP-stm-085 SPEC without changing search formulas or historical values
+Edited by: Partner-GPT 2026-10-15T03:22-05:00 — integration-2 retains CP-stm-083's own-score search rules beside CP-stm-085's session-start scope; no numerical/body rewrite.
+
+**Session-start scope (CP-stm-085).** The scored Tier-1/Tier-2 fill, content gate, MMR, per-tier cap and reintroduction applications below describe retained public helpers or older injection behavior, not the current automatic Mode-1 selector. The legacy injection scorer also now bounds retrieval strength and uses calendar fallback for an unavailable future chosen anchor; the old “Mode 1 is not clamped” comparison is historical. Current starts use the ranked index (SPEC §5.5), global representation yield (§6.4) and host-qualified start pipeline (§6.5 and §2.7). Existing search/activation applications are separate from that selector; this scope note neither rewrites CP-stm-081 search nor recertifies old example values or line numbers as current defaults.
 
 ## Purpose
 Single reference for every formula in SAMS, their canonical definitions, where they appear with different applications, and exact parameters. Resolves which definition is authoritative when the spec uses the same concept in multiple contexts.

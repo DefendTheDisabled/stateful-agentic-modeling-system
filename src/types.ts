@@ -610,8 +610,14 @@ export interface InjectionEntry {
   type: EntryType;
   section: string | null;
   title: string | null;
+  /** Raw stored body when full; legacy reintroduction_reference supplies navigation text. */
   content: string;
   confidence: number;
+  /** CP-stm-085: presentation qualifications, separate from the raw observed revision. */
+  epistemic_status?: EpistemicStatus;
+  compact_summary?: string | null;
+  compact_summary_source?: string | null;
+  /** UTC creation/content/status event age; search staleness stays modification-based. */
   staleness_days?: number;
   relevance_score?: number;
   injection_reason?: string;
@@ -627,11 +633,80 @@ export interface InjectionEntry {
 export interface InjectionState {
   tier_1_content: InjectionEntry[];
   tier_2_content: InjectionEntry[];
+  /** CP-stm-085 A3: navigation only, never passed to delivery logging. */
+  listed_pins?: ListedInjectionEntry[];
   delta_summary: DeltaSummary | null;
   notifications: CrossProjectNotification[];
   available_state_index: AvailableStateEntry[];
   top_tags: string;
   metadata: InjectionMetadata;
+  /** CP-stm-085: the ordered model plan. Navigation carries no hidden full bodies. */
+  snapshot?: SessionStartSnapshot;
+}
+
+export type ListedInjectionEntry = Pick<InjectionEntry,
+  'entry_id' | 'type' | 'section' | 'title' | 'confidence' | 'epistemic_status' |
+  'compact_summary' | 'compact_summary_source' | 'staleness_days'>;
+
+/** Host acquisition is outside core selection; unknown is not an empty configured list. */
+export type ConfiguredRoster =
+  | { status: 'known'; agents: Array<{ name: string; models: string[] }> }
+  | { status: 'unknown'; reason?: string };
+
+export interface StartCompositionContext { roster: ConfiguredRoster }
+
+export type SnapshotRepresentation =
+  | { kind: 'full'; entry_id: string }
+  | { kind: 'summary'; entry: ListedInjectionEntry };
+
+export interface SnapshotProfile {
+  name: string;
+  models: string[];
+  representation: SnapshotRepresentation;
+  also: ListedInjectionEntry[];
+}
+
+export type RecordedEventKind = 'created' | 'revised' | 'status changed' | 'superseded' | 'merged' | 'invalidated';
+
+export interface SnapshotEvent extends ListedInjectionEntry {
+  event_at: string;
+  event_kind: RecordedEventKind;
+  event_count: number;
+  /** Current projection, not the destination's historical text at the event's time. */
+  current_replacement: ListedInjectionEntry | null;
+  has_replacement_route: boolean;
+}
+
+export type StartIndexHead = 'match' | 'cited' | 'revised' | 'rated useful';
+
+export interface IndexLease {
+  state: 'unendorsed' | 'active' | 'lapsed' | 'ended';
+  tag_at: string | null;
+  renewed_at: string | null;
+}
+
+export interface StartIndexEntry extends ListedInjectionEntry {
+  heads: Partial<Record<StartIndexHead, number>>;
+  fused_score: number;
+  revision_at: string | null;
+  rated_useful_at: string | null;
+  lease: IndexLease;
+  reserved: boolean;
+}
+
+export interface SessionStartSnapshot {
+  project: string[];
+  limits: Array<{ entry_id: string; open_question: boolean; source_checks: string[] }>;
+  backbone: SnapshotRepresentation[];
+  roster_status: ConfiguredRoster['status'];
+  profiles: SnapshotProfile[];
+  without_profiles: Array<{ name: string; models: string[] }>;
+  session_performance_count: number;
+  pins: SnapshotRepresentation[];
+  recent: SnapshotEvent[];
+  changed_last_seven_days: number;
+  index: StartIndexEntry[];
+  index_state: 'rendered' | 'disabled' | 'below_floor' | 'empty';
 }
 
 export interface DeltaSummary {
@@ -639,16 +714,23 @@ export interface DeltaSummary {
   new_entries: number;
   updated_entries: number;
   superseded_entries: number;
+  merged_entries?: number;
+  invalidated_entries?: number;
   details: DeltaDetail[];
 }
 
 export interface DeltaDetail {
   entry_id: string;
-  change_type: 'NEW' | 'UPDATED' | 'SUPERSEDED';
+  change_type: 'NEW' | 'UPDATED' | 'SUPERSEDED' | 'MERGED' | 'INVALIDATED';
   type: EntryType;
   title: string | null;
   fields_changed?: string[];
   superseded_by?: string;
+  /** Numeric predecessor identity is not the display-ID suffix. */
+  state_entry_id?: number;
+  event_at?: string;
+  immediate_replacement?: { id: number; entry_id: string; via: 'supersede' | 'merge' } | null;
+  current_replacement?: string | null;
 }
 
 export interface CrossProjectNotification {
@@ -664,7 +746,7 @@ export interface AvailableStateEntry {
   title: string | null;
   preview: string;
   estimated_tokens: number | null;
-  staleness_days: number;
+  staleness_days: number | null;
   relevance_score: number;
   compact_summary: string | null;
   compact_summary_source: string | null;
@@ -673,6 +755,15 @@ export interface AvailableStateEntry {
 export interface InjectionMetadata {
   project_id: string;
   project_name: string;
+  /** Frozen selection instant for rendering, ages, and new wrapper attributes. */
+  selected_at?: string;
+  status_entry_id?: string | null;
+  /** A6 tokens_used measures the paired block; these allocation estimates are separate. */
+  selection_max_tokens?: number;
+  full_pin_estimated_tokens?: number;
+  listed_pins_tokens?: number;
+  scored_allowance?: number;
+  allocation_overage?: number;
   tokens_used: number;
   tokens_remaining: number;
   tier_1_entries: number;
@@ -683,6 +774,24 @@ export interface InjectionMetadata {
   scoring_mode: 'query_aware' | 'base';
   /** CP-031.01: Set to 'C' when project resumes after >14 days inactivity (§6.6) */
   cold_start_scenario?: 'C' | null;
+  /** CP-stm-085: evaluation of a usable query vector is distinct from head admission. */
+  match_list_enabled?: boolean;
+  held_model_token_budget?: number;
+  held_model_tokens?: number;
+  held_model_overage?: number;
+  index_token_budget?: number;
+  index_tokens?: number;
+  yielded_sections?: string[];
+  missing_model_sections?: Array<'identity' | 'status' | 'standing decisions'>;
+  current_entries_by_type?: Partial<Record<EntryType, number>>;
+  represented_entry_ids?: string[];
+  held_entry_ids?: string[];
+  index_pool_count?: number;
+  index_candidate_count?: number;
+  index_omitted_count?: number;
+  index_active_curated_count?: number;
+  index_reserved_count?: number;
+  index_unserved_curated_count?: number;
 }
 
 // ─── Tool Input/Output Interfaces (§4.1, §5.1) ──────────────

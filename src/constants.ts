@@ -337,7 +337,7 @@ export const VEC0_MAX_K = 4096;
 export const RELEVANCE_GATEKEEPER_THRESHOLD = 0.57;
 
 /** Token budget for available-state index (§5.5) */
-export const INDEX_TOKEN_BUDGET = 5000;
+export const INDEX_TOKEN_BUDGET = 8000;
 
 /** sams_sql query timeout in ms (§5.1 Layer 5) */
 export const SQL_QUERY_TIMEOUT_MS = 5000;
@@ -651,7 +651,7 @@ export const UTILITY_BOOSTS = {
   marginal: { threshold: 0.1, increment: 0.0 },
 } as const;
 
-/** Mode 1 injection storage_strength increment for Tier 2 initial injections (CP-041, §7.4) */
+/** Historical CP-041 export only; CP-stm-085 removes all start-delivery reinforcement. */
 export const MODE1_INJECTION_SS_INCREMENT = 0.02;
 
 /** Marginal rating threshold — ratings below this do not refresh RS timing (CP-041, §7.4) */

@@ -8,16 +8,22 @@ const SCHEMA = resolve(ROOT, 'src/templates/skills/sams-schema/SKILL.md');
 
 describe('CP-061 canonical state-update guidance', () => {
   test('uses schema-valid project-specific status identity without normalization writes', () => {
+    // CP-stm-085 P7: the exact status defaults and the no-normalization rule are single-homed in
+    // /sams-schema; the caller skill keeps only the valid-pair and separate-evolution semantics.
     const content = readFileSync(SKILL, 'utf8');
-    expect(content).toContain('`subject_type: "concept"`');
-    expect(content).toContain('authoritative SAMS project ID/UUID or an established stable slug for that project');
-    expect(content).toContain('Preserve an existing schema-valid subject pair');
-    expect(content).toContain('Do not mutate existing rows merely to normalize this guidance');
+    expect(content).toContain("Use `/sams-schema`'s **Generic project-status convention** for exact defaults and subject handling.");
+    expect(content).toContain('Preserve an existing valid subject pair unless correcting a diagnosed defect');
+    expect(content).toContain('any correction is a separate governed evolution, not automatic migration or normalization');
+    expect(content).not.toContain('`subject_type: "concept"`');
     expect(content).not.toContain('`subject_type: "project"`');
+    expect(content).not.toContain('authoritative SAMS project ID/UUID');
 
     const schema = readFileSync(SCHEMA, 'utf8');
     expect(schema).toContain('Generic project-status convention');
     expect(schema).toContain("subject_type='concept'");
+    expect(schema).toContain('authoritative SAMS project ID/UUID or established stable slug');
+    expect(schema).toContain('Preserve an existing schema-valid subject pair');
+    expect(schema).toContain('Guidance changes do not authorize mutation of existing rows merely for normalization');
     expect(schema).not.toContain("subject_type='project'");
   });
 

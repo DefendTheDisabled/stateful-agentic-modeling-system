@@ -1,6 +1,11 @@
 # SAMS v0.21.1 — Implementation Hazard Map
 Author: Principal-Partner 2026-03-13
+Edited by: Partner-Opus 2026-10-13T20:50-05:00 — CP-stm-081 final: HM-03-006 search's clamped retrieval strength beside Mode 1's (C9; complete session-plus-calendar distance, re-audit R2); HM-04-002 native sams_search line layout (C8)
 Edited by: Partner-GPT 2026-10-13T22:35-05:00 — CP-stm-083 C3/C6: own-score scope/merge and distinct query/metadata tie rules; readonly target context and truthful source status; CP-081 clamp/layout preserved
+Edited by: Partner-GPT 2026-10-14T22:17-05:00 — scope old automatic-injection hazards to legacy helpers while preserving search-specific guidance
+Edited by: Partner-GPT 2026-10-15T03:22-05:00 — integration-2 preserves CP-stm-083's search hazards and CP-stm-085's limited legacy-injection qualification; no hazard-body rewrite.
+
+**Session-start scope (CP-stm-085).** Hazards below concerning scored full-body fill, content-gate/MMR selection, per-tier caps or private reintroduction concern retained legacy helpers/older starts, not the new automatic selector. The retained injection scorer now bounds retrieval strength and falls back to calendar distance when its chosen session anchor is unavailable; old unclamped-Mode-1 comparisons are historical. Current selector hazards instead follow SPEC §5.5 (head union, leases and firm Index fitting), §6.4 (global yield) and §6.5/§2.7 (selection and delivery). Preserve the separate CP-stm-081 search rules; this scoped note is not a blanket retirement or a new audit of every old hazard.
 
 ---
 

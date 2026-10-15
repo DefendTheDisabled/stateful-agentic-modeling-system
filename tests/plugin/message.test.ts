@@ -6,7 +6,7 @@
  * empty messages, missing sessionId, post-compaction re-injection.
  */
 
-import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
+import { describe, test, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { MessageHandler } from '../../src/plugin/message.js';
 import type { TransformOutput, OpenCodeMessage, MessageHandlerDeps } from '../../src/plugin/message.js';
@@ -15,6 +15,7 @@ import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { createTestDb, seedProjectMeta, seedEntries, cleanupDb } from '../fixtures/test-helpers.js';
 import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
+import type { InjectionState } from '../../src/types.js';
 
 describe('MessageHandler', () => {
   let db: Database;
@@ -1283,33 +1284,61 @@ describe('MessageHandler — CP-051 cold-start sentinel (Change 5 / C5.1)', () =
     expect(ctx.cachedInjectionMarkdown).toBe(''); // still the sentinel — not reset to null
   });
 
-  test("real empty-result first call caches the '' sentinel; turn 2 adds no 'initial' rows (else-branch :391, non-throwing)", async () => {
-    // Non-foundational entries → scored candidates exist (cold_start = false), but a 1-token
-    // budget selects NONE → formatInjectionPayload returns null → handleFirstCall's else-branch
-    // caches '' (the :391 sentinel the manual-state test above bypasses by seeding '' directly).
+  test('a real zero-full start still delivers recent navigation and absence diagnostics, then replays without new rows', async () => {
+    // Stage 2 keeps recent lines and missing-model diagnostics even with the index off and
+    // an exhausted advisory allowance. Zero full bodies is not an empty-section sentinel.
     seedEntries(db, GOLDEN_ENTRIES.filter(e => e.foundational === 0).slice(0, 3));
     const handler = new MessageHandler({
       db,
       embeddingProvider: new MockEmbeddingProvider(),
       sessionManager,
       projectPath: '/test/project',
-      resolvedConfig: { ...CONFIG_DEFAULTS, injection_max_tokens: 1 }, // too small for any entry to fit
+      resolvedConfig: { ...CONFIG_DEFAULTS, injection_max_tokens: 1, index_token_budget: 0 },
     });
 
-    // Turn 1 — a REAL pipeline run that produces an empty (non-cold-start) injection.
+    // Turn 1 — the real production composition, with no full-body delivery rows.
     const out1 = makeOutputMsgs([userMsg('turn 1', 'ses_empty_real')]);
     await handler.handleTransform({}, out1);
 
     const ctx = sessionManager.getSession('ses_empty_real')!;
     expect(ctx.session_injected).toBe(true);
-    expect(ctx.cachedInjectionMarkdown).toBe('');                              // else-branch sentinel set
-    expect(out1.messages.find(m => m.info.agent === 'sams')).toBeUndefined();  // nothing injected
+    const captured = ctx.cachedInjectionMarkdown!;
+    expect(captured).toContain('## Recent changes');
+    expect(captured).toContain('This project has no current entry yet for: project identity, project status, standing decisions.');
+    expect(out1.messages.find(m => m.info.agent === 'sams')).toBeDefined();
     const afterTurn1 = initialCount('ses_empty_real');
+    expect(afterTurn1).toBe(0);
 
     // Turn 2 — strict-null routing → handleNormalTurn → no second pipeline run, no new 'initial' rows.
     await handler.handleTransform({}, makeOutputMsgs([userMsg('turn 2', 'ses_empty_real')]));
     expect(initialCount('ses_empty_real')).toBe(afterTurn1);
-    expect(ctx.cachedInjectionMarkdown).toBe('');
+    expect(ctx.cachedInjectionMarkdown).toBe(captured);
+  });
+
+  test("a genuine no-section formatter result still caches the '' sentinel and bypasses a second selection", async () => {
+    seedEntries(db, GOLDEN_ENTRIES.filter(e => e.foundational === 0).slice(0, 3));
+    const handler = makeHandler();
+    // The current core always supplies at least an absence report. Exercise the retained
+    // empty-result branch at its formatter seam with a genuinely sectionless legacy DTO,
+    // using the actual formatter, not a cold_start flag or a discarded navigation block.
+    const seam = handler as unknown as { formatInjectionPayload(state: InjectionState): string };
+    const render = seam.formatInjectionPayload.bind(handler);
+    const format = spyOn(seam, 'formatInjectionPayload').mockImplementation(state => render({
+      ...state, snapshot: undefined, tier_1_content: [], tier_2_content: [], listed_pins: [],
+      available_state_index: [], delta_summary: null, notifications: [],
+    }));
+    try {
+      await handler.handleTransform({}, makeOutputMsgs([userMsg('turn 1', 'ses_empty_seam')]));
+      const ctx = sessionManager.getSession('ses_empty_seam')!;
+      expect(ctx.session_injected).toBe(true);
+      expect(ctx.cachedInjectionMarkdown).toBe('');
+      const afterFirst = initialCount('ses_empty_seam');
+      const second = await handler.handleTransform({}, makeOutputMsgs([userMsg('turn 2', 'ses_empty_seam')]));
+      expect(format).toHaveBeenCalledTimes(1);
+      expect(initialCount('ses_empty_seam')).toBe(afterFirst);
+      expect(ctx.cachedInjectionMarkdown).toBe('');
+      expect(second.messages.some(message => message.info.agent === 'sams')).toBe(false);
+    } finally { format.mockRestore(); }
   });
 });
 
@@ -1355,6 +1384,9 @@ describe('MessageHandler — CP-061 dynamic lifecycle authority', () => {
     db = createTestDb().db;
     seedProjectMeta(db, 'test-project');
     seedEntries(db, GOLDEN_ENTRIES.slice(0, 3));
+    // Two independently full entries make clearing/re-adoption/resume assertions discriminate
+    // a partial reset without relying on Stage 1's retired scored full-body fill.
+    db.exec("UPDATE state_entries SET injection_priority='ALWAYS_LOADED' WHERE entry_id='test-entry-001'");
     sessionManager = new SessionManager();
   });
   afterEach(() => cleanupDb(db));

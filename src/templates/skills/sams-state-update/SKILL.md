@@ -4,7 +4,7 @@ description: "Recognize and synthesize state-worthy understanding for persistenc
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Principal-Opus 2026-10-05T23:48-05:00 — CP-stm-078: notices named as state-change notices, matching Base.
+Edited by: Partner-GPT 2026-10-14T22:48-05:00 — CP-stm-085 P7: invoke the single-homed Generic project-status convention; retain checked-limit, index-feedback and no-normalization safeguards.
 
 ## Purpose
 
@@ -115,27 +115,17 @@ Across types, retain the grounds, conditions and scope needed to understand and 
 
 Metadata vocabulary: `epistemic_status` — `asserted` (default), `hypothesis`, `verified`, `disputed`, `eliminated`; `superseded` is applied by supersession. `subject_type` — `agent`, `tool`, `subsystem`, `concept`, `external_system`.
 
-### Continuity Layer — Project Status Entries
+### Session-start Model and Project Status
 
-Each migrated project should maintain one compact project status entry that provides session-start situational awareness. This replaces the markdown Active Context function for migrated projects — the substrate future agents reason upon.
+The session-start snapshot activates purpose/fronts/limits/backbone/collaborators and a ranked index. Include affected grounds/IDs in the ordinary request; State-Manager's **Session-start model curation** defines upkeep, included unless narrowed. Each limit is a separate pinned constraint with a subject naming what it limits, never one shared subject. For the one-time pass arrange another agent's source check of drafted unwritten entries, return corrections, then the checked set is written with **skip_audn:true**. Ordinary new-limit writes first use AUDN/read action; absorbed/suggested same limit is superseded, distinct limit is re-written with **skip_audn:true** under that method. Never reword to pass similarity, merge limits or unpin to merge. Supply actual write dispositions, not assumed creation. Run the pass when few sessions are active where practical; tell the director to expect bounded critical notices/recent changes from the pass, not fetch every limit. Ordinary upkeep is direct; whole-project passes remain separately scoped.
 
-**Content scope** (include):
-- Current phase/status in one sentence
-- Last verified baseline: SPEC version, codebase checkpoint, deployment state
-- Live capability surface and migration status
-- 1-3 active priorities or open fronts
+The status connects open fronts: why each matters, what controls its next step, dependencies, what is settled or open, consequential completions and decisions waiting on the user, with the verified baseline and governing IDs. Preserve whether a claim is verified, inferred or reported, as of when and with what material limits; executor chronology belongs in the supersession reason. The status is not an architecture deep-dive, but explaining a front's controlling dependency belongs in it.
 
-**Content scope** (exclude):
-- Volatile counters not part of the current verified baseline checkpoint
-- Historical assessment chronology
-- Decision catalogs or architecture deep-dives
-- Resolved "pending changes" or completed work items
+**Status metadata**: Use `/sams-schema`'s **Generic project-status convention** for exact defaults and subject handling. `type: 'project_state'`, `section: 'project-status'`, title `Project status: <project-name>`, normally `foundational: true` and `injection_priority: 'ALWAYS_LOADED'`. Preserve an existing valid subject pair unless correcting a diagnosed defect. Use `verified` only for claims checked against authoritative sources; otherwise retain the supported status and qualifications. A legacy `working_model` status is not selected by this convention; any correction is a separate governed evolution, not automatic migration or normalization.
 
-**Metadata**: `type: 'project_state'`, `foundational: true`, `injection_priority: 'ALWAYS_LOADED'`. Use `section: "project-status"`, `subject_type: "concept"`, and `subject_id` equal to the authoritative SAMS project ID/UUID or an established stable slug for that project. Preserve an existing schema-valid subject pair unless correcting a diagnosed defect. Do not mutate existing rows merely to normalize this guidance. Title format: `Project status: <project-name>`. Use `epistemic_status: 'verified'` when the baseline was checked against authoritative sources; otherwise use `asserted` and note what remains unverified. When preserving lineage from an existing `working_model` entry during decomposition, `working_model` type is acceptable.
+Supersede for material status-content change, not every metric change; use ordinary update for metadata-only correction. Include affected standing-decision citations when their sources evolve, with checked time advanced only after confirming each line. Unsettled scope goes to the director/user, not into a rule. Use display IDs `<project>:<n>` for the entries the status and backbone rest on; the index reads those citations from stored content even when a model yields to a summary.
 
-**Boundary with working_model**: The project status entry states the operational baseline — it does not explain architecture or rationale. If a sentence needs "because," "therefore," or alternatives considered, that content belongs in a `working_model`, `decision`, or `guide` entry linked by subject/tag.
-
-**Supersession rule**: Supersede when status content changes materially — new SPEC checkpoint, major CP suite landed, deployment mode changed, new primary risk emerged, migration state changed. Do not supersede for every metric change. Use `sams_update` for metadata-only corrections: tags, subject assignment, section, compact_summary, confidence calibration, title cleanup, or label-only type correction. Section/type changes may re-derive default tier/foundational values; pass explicit `injection_priority` if the status entry must remain pinned.
+Include index feedback in the ordinary request: lines that informed work, needed further entries warranting endorsement, and misleading/stale entries needing correction. **Index-line contribution uses `retrieval_mode: 'context'`**; later retrieval has its own mode. Ratings reflect contribution, not exposure/lease/rank retention; failed pulls stay unrated, <0.1 for wrong/misleading. Ask for a current UTC-minute `startindex-YYYYMMDDTHHMMZ` only for further entries, not those already in the held model in full or summary. State-manager applies Index curation, checks AUDN creation results and verifies the surviving entry/tag: REINFORCE may discard the submitted tag. Useful ratings renew active leases only; ending wins ties, late ratings cannot revive, same-day re-endorsement uses later tag time. Modified-time/`since` listings can surface a tag renewal without content change; do not infer a recent-change event from that. No map/sweep or keep-alive rating.
 
 ### High-Stakes Profiles
 
@@ -147,7 +137,7 @@ Each migrated project should maintain one compact project status entry that prov
 
 **Subject assignment**: `subject_id` is truthful aboutness — what the entry is actually about. Assign a specific topic (e.g., `"content-gate"`, `"injection-ranking"`). Related entries share `tags` and `section` for umbrella grouping. When multiple models compete on the same topic, they share the same `subject_id` because that's what they're about. Tag them additionally (e.g., `tags: ["competing-hypothesis", "case-theory"]`) for search discoverability. When observations accumulate on a subject without a working model, that signals a synthesis opportunity. `subject_id` has no scoring function — it serves search filtering, Mode 2 activation, cascade review, and future graph construction.
 
-**Tier split**: Core assertions that agents need every session → `ALWAYS_LOADED` (budget: ≤800 tokens per project for working_model entries). Supporting detail, historical context, elaborated rationale → `SEARCH_AVAILABLE`. This split prevents Tier 1 budget saturation — a 2,000-token working model entry would consume a large portion of a 6K Tier 1 cap but may contain only 200 tokens of core assertion.
+**Backbone and detail**: Pin the working models agents here reason from — how the system works and why, including controlling trade-offs and qualifications. Part-specific detail remains `SEARCH_AVAILABLE`, reached through citations, the ranked index and search. Apply State-Manager's Session-start model curation guidance; preserve a coherent explanation rather than cutting it to the former Tier-1 cap.
 
 **Content evolution**: Use `sams_supersede` for any content change to a working_model entry — not `sams_update`. The supersession chain IS the project's intellectual history; it shows how understanding evolved. Reserve `sams_update` for metadata-only changes (confidence, tags, epistemic_status, injection_priority, section, or label-only type correction). Section/type changes may re-derive default tier/foundational values; pass explicit `injection_priority` when preserving a deliberate tier split.
 
@@ -172,7 +162,7 @@ Don't passively accept the 0.80 default. Calibrate deliberately:
 
 `confidence` reflects evidence quality, not conviction. Set `foundational: true` for structurally critical entries — core models, project identity, architectural decisions.
 
-`injection_priority` controls selection: `ALWAYS_LOADED` receives budgeted Tier-1 priority; `SEARCH_AVAILABLE` can also auto-load. For retirement from automatic selection, State-Manager applies its Reminder resolution and retirement guidance; `ARCHIVE` alone can leave a foundational entry eligible for critical notices.
+Session-start selection represents eligible pins; identity/status/profiles and **all current standing-limit constraints** are also found by convention even if a pin is wrong. Curation nevertheless keeps each live limit ALWAYS_LOADED for actual merge protection/critical eligibility. ARCHIVE excludes current-start content, not historical reads or retired events. Other entries may enter the ranked index; an endorsement reserves only head-qualified navigation room, not pin/merge protection. Apply Session-start model curation and Reminder resolution and retirement; retiring a surviving entry needs ARCHIVE and foundational:false to remove foundational-only critical eligibility.
 
 ### Model Compilation
 

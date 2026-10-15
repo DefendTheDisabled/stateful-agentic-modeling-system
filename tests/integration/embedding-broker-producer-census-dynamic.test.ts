@@ -348,7 +348,9 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
       'activation/stimulus.ts': 1,
       'files/search.ts': 1,
       'files/indexer.ts': 1,
-      'injection/pipeline.ts': 1,
+      // CP-stm-085 moved Mode 1's one prompt embedQuery from getContext (pipeline.ts) into
+      // composeSessionStart (snapshot.ts), the index's match head; count and form are unchanged.
+      'injection/snapshot.ts': 1,
       'read/search.ts': 1,
       'session/session-access.ts': 1,
       'session/session-embeddings.ts': 2,

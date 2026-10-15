@@ -89,15 +89,18 @@ stability_base AS (
 stability_calc AS (
   -- Step 2: compute dynamic retrieval_strength using hybrid session+calendar distance
   SELECT sb.*,
-    MAX(0.05, EXP(
+    MIN(1.0, MAX(0.05, EXP(
       -(CASE
-          WHEN sb.last_useful_accessed_session_index IS NOT NULL THEN
+          WHEN sb.last_useful_accessed_session_index IS NOT NULL
+            AND sb.last_useful_accessed_session_index <= $current_session_index THEN
             1.0 * ($current_session_index - sb.last_useful_accessed_session_index)
             + 0.3 * LN(1.0 + COALESCE(
                 julianday('now') - julianday(sb.last_useful_accessed_at),
                 julianday('now') - julianday(COALESCE(sb.last_accessed_at, sb.created_at))
               ))
-          WHEN sb.created_session_index IS NOT NULL THEN
+          WHEN sb.last_useful_accessed_session_index IS NULL
+            AND sb.created_session_index IS NOT NULL
+            AND sb.created_session_index <= $current_session_index THEN
             1.0 * ($current_session_index - sb.created_session_index)
             + 0.3 * LN(1.0 + (julianday('now') - julianday(sb.created_at)))
           ELSE
@@ -107,7 +110,7 @@ stability_calc AS (
             + 0.3 * LN(1.0 + (julianday('now') - julianday(COALESCE(sb.last_accessed_at, sb.created_at))))
         END)
       / sb.stability
-    )) AS current_retrieval_strength
+    ))) AS current_retrieval_strength
   FROM stability_base sb
 )
 SELECT sc.entry_id, sc.type, sc.section, sc.title, sc.estimated_tokens,

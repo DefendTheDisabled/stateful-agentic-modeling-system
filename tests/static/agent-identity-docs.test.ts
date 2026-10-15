@@ -137,7 +137,7 @@ describe('CP-060 post-success documentary and SPEC acceptance', () => {
     }
     for (const check of [
       'Source manifest coverage', 'Count sanity', 'Segment continuity', 'Spot checks', 'Temporal check',
-      'Embedding status', 'ALWAYS_LOADED audit', 'Section distribution', 'Search check', 'Migration report',
+      'Embedding status', 'Model conventions and pin audit', 'Section distribution', 'Search check', 'Migration report',
     ]) expect(specGate).toContain(check);
     expect(spec).toContain('/sams-calibrated-sqlite-migration');
     expect(spec).toContain('unique or irreplaceable');

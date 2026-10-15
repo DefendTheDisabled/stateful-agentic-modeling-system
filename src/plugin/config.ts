@@ -161,7 +161,7 @@ const CONFIG_DEFAULTS: SamsConfig = {
   injection_max_tokens: DEFAULT_MAX_INJECTION_TOKENS,
   tier1_budget_ratio: 0.25,
   tier1_budget_cap: 6000,
-  index_token_budget: 5000,
+  index_token_budget: 8000,
   activation_notification_budget: ACTIVATION_NOTIFICATION_TOKEN_BUDGET,
   file_include_patterns: [...DEFAULT_FILE_INCLUDE_PATTERNS],
   file_exclude_patterns: [...DEFAULT_FILE_EXCLUDE_PATTERNS],

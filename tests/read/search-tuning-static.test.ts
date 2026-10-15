@@ -31,8 +31,12 @@ test('CP-stm-081 static: unset asOf search CTE retains the approved phase guard 
     .split('FROM (SELECT * FROM state_entries) se').length - 1).toBe(2);
 });
 
-test('CP-stm-081 static: injection CTE, scoring helpers and shared status multipliers are unchanged', () => {
-  expect(hash(buildInjectionCTE({} as CTEParams))).toBe('444bb0e86da67b553f130f459eead8662f111675bf76803652c187a6cee29847');
+test('CP-stm-081 static: injection CTE (CP-stm-085 A8 bound only), scoring helpers and shared status multipliers are pinned', () => {
+  // CP-081 left the injection copy untouched (B0/CP-084 pin 444bb0e8...). CP-stm-085 A8 then bounds Mode 1's copy:
+  // a stored session index above the current counter takes the calendar branch, and retrieval strength is capped at 1.0.
+  // That 13-line stability_calc hunk is the only change; the retained CP-084 control reproduces 444bb0e8..., the search
+  // CTE pin above is unchanged on both. Re-pinned by the CP-085 verifier (Partner-Opus); any further edit fails here.
+  expect(hash(buildInjectionCTE({} as CTEParams))).toBe('973ec4b01378827d1f3472816042cdd57ad274fcc49be68855709080548fe986');
   expect(hash(text('utils/scoring-helpers.ts'))).toBe('29c7187fbd5cbdf53b20abef25a85cee5c0b46854c0d2881bf59d84ce5c1bb94');
   expect(hash(block('constants.ts', /export const STATUS_MULTIPLIERS = \{[\s\S]*?\} as const;/)))
     .toBe('8ac35f701a71a563ea26fc8c2a8bea29ed426ab1b9b43f7d2da3dc3aed0036b7');
