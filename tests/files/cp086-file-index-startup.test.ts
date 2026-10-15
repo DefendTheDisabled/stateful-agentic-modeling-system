@@ -152,11 +152,18 @@ describe('CP-stm-086 recheck N5 - file-index startup work once per project per p
     a.abort.abort();
     (a.published[0] as FileWatcher).stop();
     releaseSingleFlightOwner(ownerA);
-    for (let i = 0; i < 200 && b.published.length === 0; i++) await Bun.sleep(10);
-    expect(b.published).toHaveLength(1);
-    expect(b.published[0]).not.toBeNull();
-    expect(manifestCount(dbB)).toBe(2);
-    expect(singleFlightHolder('file-index', project)).toBe(ownerB);
+    try {
+      // B publishes before its initial flush; after_flush is recorded only once the flush returned.
+      for (let i = 0; i < 200 && !b.yields.includes('after_flush'); i++) await Bun.sleep(10);
+      expect(b.yields).toEqual(['after_scan', 'after_watcher_start', 'after_flush']);
+      expect(b.published).toHaveLength(1);
+      expect(b.published[0]).not.toBeNull();
+      expect(manifestCount(dbB)).toBe(2);
+      expect(singleFlightHolder('file-index', project)).toBe(ownerB);
+    } finally {
+      // Pass or fail, dispose B before afterEach closes dbB: its takeover stops at its next check.
+      b.abort.abort();
+    }
   });
 
   test('a disposed waiting instance does not take over', async () => {
