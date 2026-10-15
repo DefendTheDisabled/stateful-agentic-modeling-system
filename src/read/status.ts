@@ -64,6 +64,7 @@ export async function getStatus(deps: StatusDeps, input: StatusInput): Promise<{
 }
 
 async function reportProject(db: Database, deps: StatusDeps, local: boolean, registry?: RegisteredReadProject, registryError?: string): Promise<ProjectStatusReport> {
+  // Bun 1.3.14 close() finalizes only 20 cached query texts (remote status uses 17); growth past 20 needs explicit finalization.
   const rows = db.query<{ key: string; value: string; modified_at: string }, []>('SELECT key, value, modified_at FROM project_meta').all();
   const meta = new Map(rows.map(row => [row.key, row]));
   const value = (key: string) => meta.get(key)?.value ?? null;
