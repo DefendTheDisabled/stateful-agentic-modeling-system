@@ -174,7 +174,9 @@ describe('CP-063 §9.1 item 19(a) — the §2.4 census anchors still resolve', (
     const anchors: Array<{ file: string; symbol: string }> = [
       { file: 'src/plugin/mcp-bridge.ts', symbol: 'sams_get_context' },
       { file: 'src/injection/pipeline.ts', symbol: 'getContext' },
-      { file: 'src/injection/pipeline.ts', symbol: 'embedQuery' },
+      // CP-stm-085: getContext still lives in pipeline.ts, but Mode 1's prompt embedding moved to
+      // composeSessionStart (the start index's match head), so the embedQuery anchor follows it.
+      { file: 'src/injection/snapshot.ts', symbol: 'embedQuery' },
       { file: 'src/files/indexer.ts', symbol: 'processFile' },
       { file: 'src/files/indexer.ts', symbol: 'backfillFileEmbeddings' },
       // CP-063 PHASE D SPLIT THIS ROW GROUP IN TWO, and the split is the point rather than

@@ -180,6 +180,7 @@ const TEST_FIXTURE_REFS = [
   'nested:tests/activation/stimulus-turns.test.ts',
   'nested:tests/injection/formatting.test.ts',
   'nested:tests/injection/pipeline.test.ts',
+  'nested:tests/injection/cp085-stage1.test.ts', // CP-stm-085: inactive-twin and mixed-inactive-batch negative controls
   'nested:tests/lifecycle/archival.test.ts',
   'nested:tests/lifecycle/coactivation.test.ts',
   'nested:tests/lifecycle/maintenance.test.ts',
@@ -533,9 +534,24 @@ const DIRECT_SOURCE_MAP: Readonly<Record<string, DirectClassification>> = {
     classification: 'guarded', purpose: 'active-type supersession and witnessed-merge replacement traversal',
     anchors: ['isActiveEntryType', 'merge_sources', 'source_state_entry_id'],
   },
+  'src/core/entry-events.ts': {
+    classification: 'upstream-guarded',
+    purpose: 'CP-stm-085 Stage-1 event-date projection for caller-supplied entry IDs (no production caller at Stage 2)',
+    anchors: ['export function projectEntryEventDates'],
+  },
   'src/injection/pipeline.ts': {
-    classification: 'guarded', purpose: 'active injection, reintroduction, delta, log, and reinforcement paths',
-    anchors: ['assertActiveEntryType', 'ACTIVE_ENTRY_TYPE_SQL_LIST'],
+    // CP-stm-085: start selection moved to snapshot-data/start-index; pipeline keeps the delivery log's preflight.
+    classification: 'guarded', purpose: 'whole-batch active preflight before start delivery logging',
+    anchors: ['assertActiveEntryType', 'Preflight the complete batch before any log or reinforcement side effect.'],
+  },
+  'src/injection/snapshot-data.ts': {
+    classification: 'guarded', purpose: 'CP-stm-085 session-start rows, history and ratings read for active types only',
+    anchors: ['ENTRY_TYPES', 'isActiveEntryType', 'const localAddresses = addresses.filter'],
+  },
+  'src/injection/start-index.ts': {
+    classification: 'upstream-guarded',
+    purpose: 'CP-stm-085 index evidence: vectors and cited IDs only for the caller\'s current active index universe',
+    anchors: ['const allowed = new Set(universe.map(row => row.entry_id))', "'SELECT content_embedding FROM vec_state_entries WHERE rowid = ?'"],
   },
   'src/lifecycle/archival.ts': {
     classification: 'guarded', purpose: 'direct false-coherence validation and active archival recommendations',
@@ -1383,7 +1399,7 @@ describe('CP-070 B-11 executable retirement census', () => {
       .sort();
     const expected = Object.keys(DIRECT_SOURCE_MAP).sort();
     expect(actual).toEqual(expected);
-    expect(actual).toHaveLength(28);
+    expect(actual).toHaveLength(31); // CP-stm-085 adds three members (entry-events, snapshot-data, start-index) to 28.
 
     for (const [path, disposition] of Object.entries(DIRECT_SOURCE_MAP)) {
       expect(disposition.purpose.trim().length, `${path} lacks a classified purpose`).toBeGreaterThan(0);
@@ -1418,7 +1434,7 @@ describe('CP-070 B-11 executable retirement census', () => {
       Object.entries(DIRECT_SOURCE_MAP)
         .filter(([, value]) => value.classification === 'upstream-guarded')
         .map(([path]) => path),
-    ).toEqual(['src/migration/bootstrap.ts']);
+    ).toEqual(['src/core/entry-events.ts', 'src/injection/start-index.ts', 'src/migration/bootstrap.ts']);
   });
 
   test('CP-stm-084 map members and the shared pending predicate keep their actual active/current predicates', () => {
@@ -1561,18 +1577,31 @@ describe('CP-070 B-11 executable retirement census', () => {
   });
 
   test('pins every resolveEntryIds consumer and semantic purpose', () => {
+    // CP-stm-085 adds two local-only consumers: limit-entry source checks resolve only addresses whose
+    // prefix is this project's (foreign citations are cued, never resolved), and the cited index list
+    // matches only `<this project>:<n>` and keeps a resolution only inside the current active universe.
     expect(productionFilesContaining(/\bresolveEntryIds\s*\(/u)).toEqual([
+      'src/injection/snapshot-data.ts',
+      'src/injection/start-index.ts',
       'src/read/tools.ts',
     ]);
     const counts = Object.fromEntries([
+      'src/injection/snapshot-data.ts',
+      'src/injection/start-index.ts',
       'src/read/tools.ts',
     ].map(path => [
       path,
       [...readText(join(SAMS_ROOT, path)).matchAll(/\bresolveEntryIds\s*\(/gu)].length,
     ]));
     expect(counts).toEqual({
+      'src/injection/snapshot-data.ts': 1,
+      'src/injection/start-index.ts': 1,
       'src/read/tools.ts': 4,
     });
+    expect(readText(join(SAMS_ROOT, 'src/injection/snapshot-data.ts')))
+      .toContain('const resolvedAddresses = resolveEntryIds(db, localAddresses);');
+    expect(readText(join(SAMS_ROOT, 'src/injection/start-index.ts')))
+      .toContain("const pattern = new RegExp(`(?<![A-Za-z0-9_.-])${escaped}:([1-9][0-9]*)(?![A-Za-z0-9_])`, 'g');");
     expect(productionFilesContaining(/\brequireEntryId\s*\(/u)).toEqual([
       'src/read/feedback.ts', 'src/read/tools.ts', 'src/write/pipeline.ts', 'src/write/tools.ts',
     ]);
