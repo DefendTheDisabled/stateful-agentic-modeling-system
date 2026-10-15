@@ -16,13 +16,14 @@ export interface Replacement {
 }
 
 export function findReplacement(db: Database, rowId: number): Replacement {
-  const lookup = db.prepare<ReplacementRow, [number]>(
+  // The supplied handle may be a temporary foreign read; close owns these cached statements.
+  const lookup = db.query<ReplacementRow, [number]>(
     'SELECT id, entry_id, type, invalid_at, metadata FROM state_entries WHERE id = ?',
   );
-  const children = db.prepare<ReplacementRow, [number]>(
+  const children = db.query<ReplacementRow, [number]>(
     'SELECT id, entry_id, type, invalid_at, metadata FROM state_entries WHERE supersedes_id = ? ORDER BY id DESC',
   );
-  const merges = db.prepare<ReplacementRow, [number]>(`
+  const merges = db.query<ReplacementRow, [number]>(`
     SELECT se.id, se.entry_id, se.type, se.invalid_at, se.metadata
     FROM state_lineage sl JOIN state_entries se ON se.id = sl.synthesized_state_entry_id
     WHERE sl.source_state_entry_id = ? ORDER BY se.id DESC

@@ -134,7 +134,8 @@ export function resolveEntryIds(db: Database, entryIds: string[]): EntryAddressR
   const prefixes = ['project_uuid', 'project_id', 'project_name']
     .map(key => meta.find(row => row.key === key)?.value).filter((value): value is string => !!value);
   const project = meta.find(row => row.key === 'project_name')?.value ?? prefixes[0] ?? 'local';
-  const lookup = db.prepare<{ entry_id: string; type: string }, [string]>(
+  // Also used on per-call foreign connections: query-owned statements finalize at close.
+  const lookup = db.query<{ entry_id: string; type: string }, [string]>(
     'SELECT entry_id, type FROM state_entries WHERE entry_id = ?',
   );
   return entryIds.map(eid => {

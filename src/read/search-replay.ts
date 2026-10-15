@@ -102,7 +102,8 @@ export function buildSearchReplay(db: Database, asOf: string, requestedAsOf = as
     keyword_index_changed_after_as_of_count: 0, keyword_index_changed_after_as_of_entry_ids: [],
     modified_at_source: 'stored', importance_history_source: 'snapshot',
   };
-  const successor = db.prepare<{ id: number }, [number]>(
+  // Evaluation replay may use the same short-lived remote leases as ordinary search.
+  const successor = db.query<{ id: number }, [number]>(
     'SELECT id FROM state_entries WHERE supersedes_id = ?',
   );
   for (const row of rows) {

@@ -201,6 +201,15 @@ describe('CP-stm-081 supported asOf projection and pre-filter uncertainty', () =
     expect(trace.reconstruction!.rule_counts.rule1).toBe(0);
   });
 
+  test('earlier supersession excludes the predecessor but finds the successor by its inherited title in asOf replay', async () => {
+    const id = seed('nebula', { vector: 0.9 });
+    const successor = await supersedeEntry(db, { entry_id: id, new_content: 'other', reason: 'fixture' }, null);
+    const result = await search('nebula', { asOf: '2040-01-01' });
+    expect(result.results.map(row => row.entry_id)).not.toContain(id);
+    expect(result.results.map(row => row.entry_id)).toContain(successor.new_entry_id);
+    expect(result.results.find(row => row.entry_id === successor.new_entry_id)!.title).toBe('nebula');
+  });
+
   test('rule 3 reverses every still-valid entry newest first, and counts latest-content residuals', async () => {
     const id = seed('nebula');
     await updateEntry(db, { entry_id: id, version: 1, confidence: 0.7, epistemic_status: 'hypothesis', content: 'nebula changed' }, null);

@@ -380,8 +380,8 @@ test('meaning healthy zero hits is hybrid; missing and wrong-sized vector tables
 test('file keyword prepare/execution faults preserve meaning, meaning faults preserve keyword, every arm failed means error', async () => {
   expect(vecAvailable).toBe(true); file(a,'meaning.md','aubergine specimen',0.9);
   for (const arm of ['keyword-prepare','keyword-execute','meaning','both'] as const) {
-    const original=Database.prototype.prepare;
-    const spy=spyOn(Database.prototype,'prepare').mockImplementation(function(this:Database,sql:string){
+    const original=Database.prototype.query;
+    const spy=spyOn(Database.prototype,'query').mockImplementation(function(this:Database,sql:string){
       const keyword=/FROM project_files_fts/.test(sql), meaning=/FROM vec_project_files/.test(sql);
       if ((arm==='keyword-prepare'||arm==='both')&&keyword || (arm==='meaning'||arm==='both')&&meaning) throw new Error(arm);
       const statement=original.call(this,sql);
@@ -475,15 +475,15 @@ test('file healthy zero vectors, missing/wrong dimensions, target physical KNN d
   const missing=await executeFileSearchAsync(home,{query:'quasar',project_ids:[A]},ep,homeContext(),fed);expect(missing.sources!.searched[0].search).toBe('keyword');
   a.exec('CREATE VIRTUAL TABLE vec_project_files USING vec0(chunk_embedding float[3])');
   const wrong=await executeFileSearchAsync(home,{query:'quasar',project_ids:[A]},ep,homeContext(),fed);expect(wrong.sources!.searched[0].search).toBe('keyword');expect(wrong.sources!.searched[0]).not.toHaveProperty('failed');
-  const calls:Array<{sql:string,k:number}>=[]; const original=Database.prototype.prepare;
-  const capture=spyOn(Database.prototype,'prepare').mockImplementation(function(this:Database,sql:string){const statement=original.call(this,sql);if(!/FROM vec_project_files/.test(sql))return statement;return {all:(...args:any[])=>{calls.push({sql,k:args.at(-1)});return statement.all(...args);}};} as never);
+  const calls:Array<{sql:string,k:number}>=[]; const original=Database.prototype.query;
+  const capture=spyOn(Database.prototype,'query').mockImplementation(function(this:Database,sql:string){const statement=original.call(this,sql);if(!/FROM vec_project_files/.test(sql))return statement;return {all:(...args:any[])=>{calls.push({sql,k:args.at(-1)});return statement.all(...args);}};} as never);
   try {
     await executeFileSearchAsync(home,{query:'quasar',project_ids:[B],max_results:2},ep,homeContext(),fed);
     await executeFileSearchAsync(home,{query:'quasar',project_ids:[B],max_results:2,file_path_pattern:'*.md'},ep,homeContext(),fed);
     expect(calls.map(call=>call.k)).toEqual([12,6]); expect(calls[1].sql).toContain('rowid IN (SELECT');
   }finally{capture.mockRestore();}
   file(home,'semantic-home.md','aubergine specimen',0.99);
-  const keywordFault=spyOn(home,'prepare').mockImplementation(((sql:string)=>{if(/FROM project_files_fts/.test(sql))throw new Error('plain-local-keyword-fault');return original.call(home,sql);}) as never);
+  const keywordFault=spyOn(home,'query').mockImplementation(((sql:string)=>{if(/FROM project_files_fts/.test(sql))throw new Error('plain-local-keyword-fault');return original.call(home,sql);}) as never);
   try {
     await expect(executeFileSearchAsync(home,{query:'quasar'},ep,homeContext(),fed)).rejects.toThrow('plain-local-keyword-fault');
     expect(()=>executeFileSearch(home,{query:'quasar'},ep,homeContext(),fed)).toThrow('plain-local-keyword-fault');

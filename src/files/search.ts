@@ -2,6 +2,7 @@
  * file_search (§5.9): each project's own keyword/meaning lists, then own-score merge.
  * Category and relative-path GLOB precede retrieval; heading substring follows fusion.
  * Physical KNN depths and stable insertion-order ties are unchanged (CP-stm-083 C6).
+ * Shared queries are connection-owned so closing a per-call remote lease finalizes them.
  */
 import { Database } from 'bun:sqlite';
 import type { FileSearchParams, FileSearchOutput, FileSearchResult, EmbeddingProvider, FileCategory, WriteAuthority } from '../types.js';
@@ -48,7 +49,7 @@ function manifestFilterSql(input: FileSearchParams): ManifestFilterSql | null {
 }
 function hasMatchingManifest(db: Database, filter: ManifestFilterSql | null): boolean {
   if (!filter) return true;
-  const row = db.prepare(`SELECT EXISTS(${filter.sql}) AS found`).get(...filter.params) as { found: number };
+  const row = db.query(`SELECT EXISTS(${filter.sql}) AS found`).get(...filter.params) as { found: number };
   return row.found === 1;
 }
 function homeContext(home: SearchHomeContext | string): SearchHomeContext {
@@ -95,7 +96,7 @@ export function searchFileProject(
         ${manifestFilter ? `AND pf.file_id IN (${manifestFilter.sql})` : ''}
       ORDER BY rank LIMIT ?
     `;
-    fts5Results = db.prepare(fts5SQL).all(sanitizedQuery, ...(manifestFilter?.params ?? []), overfetch) as FTS5Row[];
+    fts5Results = db.query(fts5SQL).all(sanitizedQuery, ...(manifestFilter?.params ?? []), overfetch) as FTS5Row[];
     options?.outcomes?.set('keyword', true);
   } catch (error) {
     if (!options?.outcomes) throw error; // Plain local failure behavior is unchanged.
@@ -109,7 +110,7 @@ export function searchFileProject(
       if (k < budget) samsDebug.warn('files', 'vec0 KNN budget clamped to sqlite-vec limit', { budget, k });
       if (manifestFilter) {
         // Filtered physical k = min(3N,4096), always a rowid subquery (CP-stm-080 C10/DD17).
-        vecResults = db.prepare(`
+        vecResults = db.query(`
           WITH nearest AS MATERIALIZED (
             SELECT rowid AS id, distance FROM vec_project_files
             WHERE chunk_embedding MATCH ?
@@ -121,7 +122,7 @@ export function searchFileProject(
         `).all(queryEmbedding, ...manifestFilter.params, k) as VecRow[];
       } else {
         // Unfiltered physical k = min(6N,4096), joined then sliced to 3N, exactly as before.
-        const rawVec = db.prepare(`
+        const rawVec = db.query(`
           SELECT vpf.rowid AS id, vpf.distance, pf.file_id, pf.chunk_content, pf.section_heading,
                  pf.line_start, pf.line_end
           FROM vec_project_files vpf JOIN project_files pf ON pf.id = vpf.rowid
@@ -148,7 +149,7 @@ export function searchFileProject(
   for (const [id, scoreData] of sorted.slice(0, maxResults)) {
     const chunk = chunks.get(id);
     if (!chunk) continue;
-    const manifest = db.prepare(`
+    const manifest = db.query(`
       SELECT pfm.file_path, pfm.file_category, pfm.write_authority
       FROM project_file_manifest pfm JOIN project_files pf ON pf.file_id = pfm.id WHERE pf.id = ?
     `).get(id) as ManifestJoinRow | null;

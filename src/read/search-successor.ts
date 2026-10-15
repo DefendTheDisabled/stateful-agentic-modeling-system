@@ -36,10 +36,11 @@ export function mergeReplacementIds(db: Database, sourceId: number): number[] {
  * lineage. No arbitrary walk cap, no guessed tip on ambiguity, a cycle, or a dead end.
  */
 export function findLatestSearchSuccessor(db: Database, sourceId: number): string | null {
-  const byId = db.prepare<ReplacementRow, [number]>(
+  // Search also lends per-call remote handles; their close finalizes query-owned statements.
+  const byId = db.query<ReplacementRow, [number]>(
     'SELECT id, entry_id, type, invalid_at FROM state_entries WHERE id = ?',
   );
-  const forward = db.prepare<{ id: number }, [number]>(
+  const forward = db.query<{ id: number }, [number]>(
     'SELECT DISTINCT id FROM state_entries WHERE supersedes_id = ?',
   );
   const seen = new Set<number>([sourceId]);

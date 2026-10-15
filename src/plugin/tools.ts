@@ -401,7 +401,8 @@ function preflightMode3Retrievals(
     const readOnlyDb = new Database(group.dbPath, { readonly: true });
     try {
       readOnlyDb.exec('PRAGMA busy_timeout = 2000');
-      const lookup = readOnlyDb.prepare<{ id: number; type: string }, [string]>(
+      // Cached statements belong to this transient handle and finalize even on preflight errors.
+      const lookup = readOnlyDb.query<{ id: number; type: string }, [string]>(
         'SELECT id, type FROM state_entries WHERE entry_id = ?',
       );
       for (const target of group.targets) {
@@ -437,23 +438,23 @@ function writeMode3Batch(
   carrierMessageId?: string,
 ): void {
   const carrier = typeof carrierMessageId === 'string' && carrierMessageId.length > 0 ? carrierMessageId : null;
-  const lookup = target.prepare<{ id: number; type: string }, [string]>(
+  const lookup = target.query<{ id: number; type: string }, [string]>(
     'SELECT id, type FROM state_entries WHERE entry_id = ?',
   );
-  const plainInsert = target.prepare(`
+  const plainInsert = target.query(`
     INSERT INTO injection_log
       (session_id, state_entry_id, injection_type, content_hash, still_in_context, injected_at)
     VALUES (?, ?, 'mode3_retrieval', ?, 1, datetime('now'))
   `);
   // CP-stm-078 §4.3: the carrying assistant message exists while its tool runs, so the row
   // starts held and saved; reconciliation corrects both after undo, fork or compaction.
-  const carrierInsert = carrier === null ? null : target.prepare(`
+  const carrierInsert = carrier === null ? null : target.query(`
     INSERT INTO injection_log
       (session_id, state_entry_id, injection_type, content_hash, still_in_context, injected_at,
        carrier_message_id, observed_revision, carrier_saved)
     VALUES (?, ?, 'mode3_retrieval', ?, 1, datetime('now'), ?, ?, 1)
   `);
-  const updateAccess = target.prepare(`
+  const updateAccess = target.query(`
     UPDATE state_entries
     SET
       access_count      = access_count + 1,
@@ -526,7 +527,7 @@ function applyRemoteMode3Batch(
     executionHooks?.afterRemoteWritableOpen?.(batch.projectId, remoteDb);
 
     // Revalidate after the writable open, before the transaction.
-    const lookup = remoteDb.prepare<{ id: number; type: string }, [string]>(
+    const lookup = remoteDb.query<{ id: number; type: string }, [string]>(
       'SELECT id, type FROM state_entries WHERE entry_id = ?',
     );
     for (const target of batch.targets) {
