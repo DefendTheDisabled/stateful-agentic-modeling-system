@@ -94,6 +94,9 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
     expect(state.snapshot!.project).toEqual([]); expect(state.snapshot!.limits).toEqual([]);
     expect(state.metadata.missing_model_sections).toEqual(['identity', 'status', 'standing decisions']);
     expect(state.metadata.current_entries_by_type).toEqual({ working_model: 1, decision: 1 });
+    const block = formatStateBlock(state);
+    expect(block).toContain('This project has no current entry yet for: project identity, project status, standing decisions.');
+    expect(block).not.toContain('Missing model sections');
   });
 
   test('a wholly hypothetical limit set is present, full and qualified, not a missing section', async () => {
@@ -358,7 +361,7 @@ describe('CP085 B5/B6/B7/B10/B14/B15 — proportions, events, charges and presen
     expect(state.metadata.scoring_mode).toBe('base'); expect(state.metadata.cold_start_scenario).toBeNull();
     expect(state.tier_2_content).toEqual([]); expect(state.available_state_index).toEqual([]); expect(state.top_tags).toBe('');
     const block = formatStateBlock(state); expect(block).toContain('entries="0"'); expect(block).not.toContain('<entry id=');
-    expect(block).toContain('Missing model sections: identity, status, standing decisions.');
+    expect(block).toContain('This project has no current entry yet for: project identity, project status, standing decisions.');
     formatStateBlock(state); expect(query.mock.calls).toHaveLength(count);
     const sql = query.mock.calls.map(call => String(call[0])).join('\n');
     expect(sql).not.toContain('utility_decay'); expect(sql).not.toContain('transition_counts');

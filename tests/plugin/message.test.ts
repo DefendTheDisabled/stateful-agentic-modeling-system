@@ -1304,7 +1304,7 @@ describe('MessageHandler — CP-051 cold-start sentinel (Change 5 / C5.1)', () =
     expect(ctx.session_injected).toBe(true);
     const captured = ctx.cachedInjectionMarkdown!;
     expect(captured).toContain('## Recent changes');
-    expect(captured).toContain('Missing model sections: identity, status, standing decisions.');
+    expect(captured).toContain('This project has no current entry yet for: project identity, project status, standing decisions.');
     expect(out1.messages.find(m => m.info.agent === 'sams')).toBeDefined();
     const afterTurn1 = initialCount('ses_empty_real');
     expect(afterTurn1).toBe(0);

@@ -248,7 +248,7 @@ function renderSnapshotBody(state: InjectionState, wholeTokens: number, modelTok
   const footer = [`*SAMS snapshot complete. ${wholeTokens.toFixed(2)} rendered tokens (characters ÷ 4). Held model and recent changes: ${modelTokens.toFixed(2)}/${meta.held_model_token_budget}; index: ${indexTokens.toFixed(2)}/${meta.index_token_budget}.*`];
   if (modelTokens > (meta.held_model_token_budget ?? 0)) footer.push(`Held-model overage: ${(modelTokens - meta.held_model_token_budget!).toFixed(2)} rendered tokens.`);
   if (meta.yielded_sections?.length) footer.push(`Yielded to summaries: ${meta.yielded_sections.join(', ')}.`);
-  if (meta.missing_model_sections?.length) footer.push(`Missing model sections: ${meta.missing_model_sections.join(', ')}.`);
+  if (meta.missing_model_sections?.length) footer.push(`This project has no current entry yet for: ${meta.missing_model_sections.map(s => s === 'standing decisions' ? s : `project ${s}`).join(', ')}.`);
   footer.push(`Current entries by kind (ARCHIVE excluded): ${Object.entries(meta.current_entries_by_type ?? {}).map(([kind, count]) => `${kind}: ${count}`).join(', ') || 'none'}.`);
   if (plan.index_state === 'disabled') footer.push('Index disabled: index_token_budget is 0.');
   if (plan.index_state === 'below_floor') footer.push('Index omitted: its allotment cannot fit the heading, footer and one whole line.');
