@@ -32,7 +32,6 @@ import {
 import { embedDocumentBatchAttributed } from '../write/embedding.js';
 import { recordVectorAttribution, deleteVectorAttribution } from '../core/schema.js';
 import { samsDebug } from '../core/debug.js';
-import { isStoredNotice } from './notice-marker.js';
 
 // ─── Row interfaces for OpenCode queries ───────────────────────
 
@@ -279,8 +278,22 @@ function isNonEmptyText(value: unknown): value is string {
  * covering `message(session_id, time_created, id)` index without reading message JSON.
  */
 export const SESSION_INDEX_SQL = Object.freeze({
-  /** One message's row: PK lookup. The JSON is read only for the role and notice marker. */
-  messageInfo: `SELECT session_id, time_created, data FROM message WHERE id = ?`,
+  /**
+   * One message's head: PK lookup. `octet_length(data)` is answered from the record header
+   * without loading the JSON (CP-stm-086 audit round: user rows carry `summary.diffs` and
+   * reach 146 MB).
+   */
+  messageHead: `SELECT session_id, time_created, octet_length(data) AS data_bytes FROM message WHERE id = ?`,
+  /**
+   * Role and stored-notice marker, extracted in SQL: the row's JSON never enters JS. The two
+   * extractions share one parse of the row (SQLite's JSON cache). The notice test is
+   * `notice-marker.ts`'s SQL form; `isStoredNotice` also requires role `user`.
+   */
+  messageRoleNotice: `
+    SELECT json_extract(data, '$.role') AS role,
+           json_extract(data, '$.notice') IS NOT NULL AS has_notice
+    FROM message
+    WHERE id = ?`,
   /**
    * Position of one message: how many messages of its session sort before it by
    * `time_created, id`. A range count on the covering index; grows with the session's length.
@@ -322,6 +335,8 @@ export const SESSION_INDEX_SQL = Object.freeze({
     FROM session_message_embeddings
     WHERE session_id = ? AND message_index = ?
     ORDER BY chunk_index ASC`,
+  /** Whether a position holds index rows (V1 skip before reading), by the same key index. */
+  embeddingsExistForMessage: `SELECT 1 AS ok FROM session_message_embeddings WHERE session_id = ? AND message_index = ? LIMIT 1`,
   embeddingsDeleteForMessage: `DELETE FROM session_message_embeddings WHERE session_id = ? AND message_index = ?`,
   embeddingInsertIgnore: `
     INSERT OR IGNORE INTO session_message_embeddings
@@ -334,9 +349,47 @@ export const SESSION_INDEX_SQL = Object.freeze({
   ftsInsert: `
     INSERT INTO session_content_fts (rowid, session_id, message_id, chunk_index, content)
     VALUES (?, ?, ?, ?, ?)`,
+  /**
+   * Vector presence by sqlite-vec 0.1.9's rowids shadow table (one row per stored vector,
+   * deleted with it): an integer-key point lookup, not a vec0 read of ~1.5 MB per id
+   * (CP-stm-086 audit round). Pinned against the installed sqlite-vec by a test.
+   */
+  vecPresentById: `SELECT rowid FROM vec_session_messages_rowids WHERE rowid = ?`,
+  /** Fallback presence check through the vec0 table itself, when the shadow table is absent. */
   vecRowById: `SELECT rowid FROM vec_session_messages WHERE rowid = ?`,
   vecDeleteById: `DELETE FROM vec_session_messages WHERE rowid = ?`,
 });
+
+/** A message row larger than this is "oversized": its JSON read is timed and reported. */
+export const OVERSIZED_MESSAGE_BYTES = 1_048_576;
+
+/** One read of an oversized message's role and marker (`oversized_reads` in the run summary). */
+export interface OversizedMessageRead {
+  message_id: string;
+  bytes: number;
+  ms: number;
+}
+
+export type OversizedReadObserver = (read: OversizedMessageRead) => void;
+
+const vecRowidsShadowPresent = new WeakMap<Database, true>();
+
+/**
+ * Whether `vec_session_messages` holds a vector at `id`. Reads the rowids shadow table when it
+ * exists (cached per connection once found), else falls back to the vec0 lookup. Throws as
+ * the underlying query does; callers treat an unreadable table as inconsistent, not empty.
+ */
+export function sessionVectorPresent(samsDb: Database, id: number): boolean {
+  let shadow = vecRowidsShadowPresent.has(samsDb);
+  if (!shadow) {
+    shadow = samsDb.query<{ ok: number }, []>(
+      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'vec_session_messages_rowids'`
+    ).get() !== null;
+    if (shadow) vecRowidsShadowPresent.set(samsDb, true);
+  }
+  const sql = shadow ? SESSION_INDEX_SQL.vecPresentById : SESSION_INDEX_SQL.vecRowById;
+  return samsDb.query<{ rowid: number }, [number]>(sql).get(id) !== null;
+}
 
 /**
  * CP-stm-086 D2: `message_index` is the message's 0-based position among ALL of its session's
@@ -395,7 +448,11 @@ interface IndexableMessageInfo {
  * messages are unchanged and stay aligned with `session_read`, which shows notices.
  */
 function getIndexableMessageInfo(sessionDb: Database, messageId: string): IndexableMessageInfo | null {
-  const message = classifyMessage(sessionDb, messageId);
+  const head = readMessageHead(sessionDb, messageId);
+  if (!head) return null;
+  const message = classifyMessageHead(head, readMessageRoleNotice(sessionDb, messageId, head, (read) => {
+    samsDebug.info('session-embeddings', 'Real-time read of an oversized message row', { ...read });
+  }));
   return message.kind === 'indexable' ? message.info : null;
 }
 
@@ -410,25 +467,73 @@ type BatchMessage =
   | { kind: 'other_role'; sessionId: string; role: string }
   | { kind: 'indexable'; sessionId: string; info: IndexableMessageInfo };
 
-function classifyMessage(sessionDb: Database, messageId: string): BatchMessage {
-  const msgRow = sessionDb.query<{ session_id: string; time_created: number; data: string }, [string]>(
-    SESSION_INDEX_SQL.messageInfo
-  ).get(messageId);
-  if (!msgRow) return { kind: 'missing' };
+/** A message's head: cheap, read fresh wherever a message is used (audit S1). */
+interface MessageHead {
+  session_id: string;
+  time_created: number;
+  data_bytes: number | null;
+}
 
+/**
+ * A message's role and stored-notice marker (CP-stm-086 audit round). Immutable for a message
+ * id, so a read made before a slice took the write lock can be used inside it. `malformed`:
+ * the JSON does not parse (consumed, never indexed, as before).
+ */
+type MessageRoleNotice =
+  | { kind: 'read'; role: unknown; hasNotice: boolean }
+  | { kind: 'malformed' }
+  | { kind: 'missing' };
+
+function readMessageHead(sessionDb: Database, messageId: string): MessageHead | null {
+  return sessionDb.query<MessageHead, [string]>(SESSION_INDEX_SQL.messageHead).get(messageId);
+}
+
+function isOversized(head: MessageHead): boolean {
+  return (head.data_bytes ?? 0) > OVERSIZED_MESSAGE_BYTES;
+}
+
+/**
+ * Role and marker by `json_extract` in SQL; the row's JSON never enters JS. Before this fix
+ * the whole row was read and parsed in JS: 1.1-1.7 s per oversized row and 3.8-4.2 s for a
+ * 146 MB one (CP v0.6 content pass). The SQL read still loads the row - about 2.6 s uncached
+ * for the largest - so its cost is bounded only by the row's size until stage B's reader
+ * Worker (D17); an oversized read is timed and reported to `onOversized`.
+ */
+function readMessageRoleNotice(
+  sessionDb: Database,
+  messageId: string,
+  head: MessageHead,
+  onOversized?: OversizedReadObserver,
+): MessageRoleNotice {
+  const oversized = isOversized(head);
+  const t0 = oversized ? performance.now() : 0;
+  let result: MessageRoleNotice;
   try {
-    const msgData = JSON.parse(msgRow.data);
-    if (isStoredNotice(msgData)) return { kind: 'skip', sessionId: msgRow.session_id };
-    const role = toIndexableRole(msgData.role);
-    if (!role) return { kind: 'other_role', sessionId: msgRow.session_id, role: String(msgData.role) };
-    return {
-      kind: 'indexable',
-      sessionId: msgRow.session_id,
-      info: { role, sessionId: msgRow.session_id, timeCreated: msgRow.time_created },
-    };
+    const row = sessionDb.query<{ role: unknown; has_notice: number }, [string]>(SESSION_INDEX_SQL.messageRoleNotice)
+      .get(messageId);
+    result = row ? { kind: 'read', role: row.role, hasNotice: row.has_notice === 1 } : { kind: 'missing' };
   } catch {
-    return { kind: 'skip', sessionId: msgRow.session_id };
+    // SQLite raises "malformed JSON" where JSON.parse threw before.
+    result = { kind: 'malformed' };
   }
+  if (oversized) {
+    onOversized?.({ message_id: messageId, bytes: head.data_bytes ?? 0, ms: Math.round((performance.now() - t0) * 10) / 10 });
+  }
+  return result;
+}
+
+function classifyMessageHead(head: MessageHead, roleNotice: MessageRoleNotice): BatchMessage {
+  if (roleNotice.kind === 'missing') return { kind: 'missing' };
+  if (roleNotice.kind === 'malformed') return { kind: 'skip', sessionId: head.session_id };
+  // CP-stm-078 §4.9 / `isStoredNotice`: a user-role record carrying a non-null `notice`.
+  if (roleNotice.role === 'user' && roleNotice.hasNotice) return { kind: 'skip', sessionId: head.session_id };
+  const role = toIndexableRole(typeof roleNotice.role === 'string' ? roleNotice.role : null);
+  if (!role) return { kind: 'other_role', sessionId: head.session_id, role: String(roleNotice.role) };
+  return {
+    kind: 'indexable',
+    sessionId: head.session_id,
+    info: { role, sessionId: head.session_id, timeCreated: head.time_created },
+  };
 }
 
 /** A session's project, by primary key (audit S1: membership re-checked after every yield). */
@@ -589,8 +694,8 @@ function analyzeIndexState(
     for (const row of existingRows) {
       if (row.embedding_status !== 'complete') continue;
       try {
-        const vecRow = samsDb.query<{ rowid: number }, [number]>(SESSION_INDEX_SQL.vecRowById).get(row.id);
-        if (!vecRow) {
+        // CP-stm-086 audit round: presence from the rowids shadow table, not a vec0 read.
+        if (!sessionVectorPresent(samsDb, row.id)) {
           vecConsistent = false;
           break;
         }
@@ -910,6 +1015,11 @@ export interface SessionBatchPage {
   readonly full: boolean;
   /** Time the candidate fetch took, ms. */
   readonly fetchMs: number;
+  /**
+   * An oversized candidate's role and marker, read before a slice took the write lock
+   * (audit round). Immutable for the id; kept across a busy retry so it is read once.
+   */
+  prepared?: { messageId: string; roleNotice: MessageRoleNotice };
 }
 
 export function fetchSessionBatchPage(options: {
@@ -941,8 +1051,19 @@ export interface SessionBatchSliceResult {
   otherRoles: number;
   /** Consumed candidates gone, or no longer in this project, when re-read (audit S1). */
   skipped: number;
+  /**
+   * Consumed candidates whose position already holds index rows: skipped without reading the
+   * message row or its parts (Fresh v0.6 review V1).
+   */
+  alreadyIndexed: number;
   /** The write lock stayed busy: nothing was done, the page is unchanged (audit S2). */
   busy: boolean;
+}
+
+/** Index rows exist at (session, position): one probe of the embeddings table's unique key. */
+function messageHasIndexRows(samsDb: Database, sessionId: string, messageIndex: number): boolean {
+  return samsDb.query<{ ok: number }, [string, number]>(SESSION_INDEX_SQL.embeddingsExistForMessage)
+    .get(sessionId, messageIndex) !== null;
 }
 
 /**
@@ -967,13 +1088,31 @@ export function indexSessionPageSync(options: {
   page: SessionBatchPage;
   slicer?: SliceController;
   shortBusyWait?: boolean;
+  /** Each oversized message read (audit round; the run's `oversized_reads`). */
+  onOversizedRead?: OversizedReadObserver;
 }): SessionBatchSliceResult {
-  const { sessionDb, samsDb, embeddingProvider, page, slicer, projectId } = options;
+  const { sessionDb, samsDb, embeddingProvider, page, slicer, projectId, onOversizedRead } = options;
   const vecAvailable = options.vecAvailable ?? false;
   const result: SessionBatchSliceResult = {
-    processed: 0, ftsIndexed: 0, fetched: 0, consumed: 0, otherRoles: 0, skipped: 0, busy: false,
+    processed: 0, ftsIndexed: 0, fetched: 0, consumed: 0, otherRoles: 0, skipped: 0, alreadyIndexed: 0, busy: false,
   };
   if (page.next >= page.candidates.length) return result;
+
+  // Audit round (CP v0.6 content pass): an oversized row's JSON read takes up to seconds. Make
+  // it before this slice takes the SAMS write lock, so no other window's write waits on it,
+  // and let it be the slice's first candidate (a later one ends the slice before it). Not for
+  // a message already indexed: the loop skips that one without reading it (V1).
+  const first = page.candidates[page.next];
+  if (page.prepared?.messageId !== first.message_id) {
+    const head = readMessageHead(sessionDb, first.message_id);
+    if (
+      head && isOversized(head)
+      && (!projectId || sessionInProject(sessionDb, head.session_id, projectId, new Map()))
+      && !messageHasIndexRows(samsDb, head.session_id, resolveMessagePosition(sessionDb, head.session_id, first.message_id, head.time_created))
+    ) {
+      page.prepared = { messageId: first.message_id, roleNotice: readMessageRoleNotice(sessionDb, first.message_id, head, onOversizedRead) };
+    }
+  }
 
   if (options.shortBusyWait) {
     if (!tryBeginImmediate(samsDb)) {
@@ -991,15 +1130,46 @@ export function indexSessionPageSync(options: {
   try {
     while (page.next < page.candidates.length) {
       const candidate = page.candidates[page.next];
+      // The head (existence, session, size) and the position are always read fresh, without the
+      // message JSON; only the role/marker read of an oversized row may come from before the lock.
+      const head = readMessageHead(sessionDb, candidate.message_id);
+      const ours = head !== null && (!projectId || sessionInProject(sessionDb, head.session_id, projectId, membership));
+      const messageIndex = ours
+        ? resolveSessionMessageIndex(sessionDb, head!.session_id, candidate.message_id, indexCache)
+        : -1;
+      // V1 (Fresh v0.6 review): a position that already holds index rows is skipped before the
+      // message row or its parts are read. Insert-ignore did nothing more for it than repair FTS
+      // parity when the content hashes match (rows with different content returned early), and
+      // real time writes FTS too; stage B's checks own that repair.
+      const indexed = ours && messageHasIndexRows(samsDb, head!.session_id, messageIndex);
+      let roleNotice: MessageRoleNotice | null = null;
+      if (ours && !indexed) {
+        if (page.prepared?.messageId === candidate.message_id) {
+          roleNotice = page.prepared.roleNotice;
+        } else if (isOversized(head!) && result.consumed > 0) {
+          break; // the next slice reads it before taking the lock
+        } else {
+          roleNotice = readMessageRoleNotice(sessionDb, candidate.message_id, head!, onOversizedRead);
+        }
+      }
       page.next++;
       // CP-040 audit fix: the cursor moves past every examined candidate, textless ones too.
       last = candidate;
       result.consumed++;
 
-      const message = classifyMessage(sessionDb, candidate.message_id);
-      if (message.kind === 'missing') {
+      if (!ours) {
+        // Gone, or its session is no longer in this project (audit S1).
         result.skipped++;
-      } else if (projectId && !sessionInProject(sessionDb, message.sessionId, projectId, membership)) {
+        if (slicer?.shouldYield()) break;
+        continue;
+      }
+      if (indexed) {
+        result.alreadyIndexed++;
+        if (slicer?.shouldYield()) break;
+        continue;
+      }
+      const message = classifyMessageHead(head!, roleNotice!);
+      if (message.kind === 'missing') {
         result.skipped++;
       } else if (message.kind === 'other_role') {
         result.otherRoles++;
@@ -1011,8 +1181,7 @@ export function indexSessionPageSync(options: {
         // CP-stm-086 D3: trimmed like real time and reconciliation.
         const fullText = textParts.join('\n').trim();
         if (fullText.length > 0) {
-          const messageIndex = resolveSessionMessageIndex(sessionDb, message.sessionId, candidate.message_id, indexCache);
-          const indexed = indexNormalizedSessionMessage({
+          const written = indexNormalizedSessionMessage({
             samsDb,
             sessionId: message.sessionId,
             messageIndex,
@@ -1023,7 +1192,7 @@ export function indexSessionPageSync(options: {
             mode: 'insert-ignore',
             manageTransaction: false,
           });
-          result.ftsIndexed += indexed.ftsIndexed;
+          result.ftsIndexed += written.ftsIndexed;
           result.processed++;
         }
       }
@@ -1064,7 +1233,7 @@ export function indexSessionBatchSync(options: {
   shortBusyWait?: boolean;
 }): SessionBatchSliceResult {
   const empty: SessionBatchSliceResult = {
-    processed: 0, ftsIndexed: 0, fetched: 0, consumed: 0, otherRoles: 0, skipped: 0, busy: false,
+    processed: 0, ftsIndexed: 0, fetched: 0, consumed: 0, otherRoles: 0, skipped: 0, alreadyIndexed: 0, busy: false,
   };
   if (options.projectId === null) {
     samsDebug.warn('session-embeddings', 'indexSessionBatchSync called with null projectId - refusing to index unscoped');
@@ -1680,6 +1849,12 @@ export interface PendingDrainResult {
   writeFailed: boolean;
   /** The write lock stayed busy past the back-off; the drain stopped (audit S2). */
   busyGaveUp: boolean;
+  /**
+   * Claims left `in_progress` because releasing them failed (lock still busy, or another
+   * owner's transaction open). No drain claims them again; a window's startup reset re-queues
+   * them. Reported so the field run can see the residual (GPT audit 3).
+   */
+  claimsStranded: number;
 }
 
 /**
@@ -1705,7 +1880,9 @@ export async function drainPendingSessionEmbeddings(options: {
   const passSize = options.passSize ?? EMBEDDING_MAX_BATCH_SIZE;
   const maxPasses = options.maxPasses ?? Number.POSITIVE_INFINITY;
   const backoff = options.backoff ?? createBusyBackoff(slicer);
-  const result: PendingDrainResult = { passes: 0, embedded: 0, pendingRemaining: 0, writeFailed: false, busyGaveUp: false };
+  const result: PendingDrainResult = {
+    passes: 0, embedded: 0, pendingRemaining: 0, writeFailed: false, busyGaveUp: false, claimsStranded: 0,
+  };
 
   while (result.passes < maxPasses) {
     slicer.throwIfAborted();
@@ -1718,6 +1895,9 @@ export async function drainPendingSessionEmbeddings(options: {
     } finally {
       releaseEmbeddingMutex();
     }
+    result.claimsStranded += pass.stranded ?? 0;
+    // GPT audit (2): every exit below is gated, not only the vector-writing one.
+    slicer.throwIfAborted();
     if (pass.busy) {
       // Audit S2: the claim, or a result write past its back-off, met a busy write lock.
       // Committed vectors count; then sleep and retry, unless the back-off is spent.
@@ -1739,6 +1919,7 @@ export async function drainPendingSessionEmbeddings(options: {
     await slicer.maybeYield();
   }
 
+  slicer.throwIfAborted(); // before the closing read of a possibly closed database
   result.pendingRemaining = samsDb.query<{ c: number }, []>(
     `SELECT COUNT(*) AS c FROM session_message_embeddings WHERE embedding_status = 'pending'`
   ).get()?.c ?? 0;
@@ -1751,6 +1932,8 @@ interface PendingPassResult {
   writeFailed: boolean;
   /** The claim or a result write found the write lock busy and gave up (audit S2). */
   busy?: boolean;
+  /** Claims left `in_progress` because they could not be released (GPT audit 3). */
+  stranded?: number;
 }
 
 async function _embedPendingChunksInner(
@@ -1761,6 +1944,9 @@ async function _embedPendingChunksInner(
   backoff?: BusyBackoff,
 ): Promise<PendingPassResult> {
   const batchSize = Math.min(limit, EMBEDDING_MAX_BATCH_SIZE);
+
+  // GPT audit 3: claims an earlier pass could not give back (the lock stayed busy) go first.
+  releaseStrandedClaims(samsDb);
 
   // Claim rows atomically. CP-stm-086 audit S2: a short wait for the write lock; when it is
   // busy nothing is claimed and the pass reports `busy` (the rows stay pending).
@@ -1816,7 +2002,7 @@ async function _embedPendingChunksInner(
     // GPT audit (2): disposed while the call was out. Nothing below runs - no result write, no
     // completed summary. The claims go back (best effort; a closed database throws inside
     // releaseSessionEmbeddingClaim, and the next start resets in_progress rows).
-    for (const row of claimedRows) releaseSessionEmbeddingClaim(samsDb, row.id);
+    releaseRemainingClaims(samsDb, claimedRows, 0);
     slicer.throwIfAborted();
   }
   slicer?.resume();
@@ -1825,18 +2011,23 @@ async function _embedPendingChunksInner(
 
   if (allFailed) {
     // Transient failure — release the claims for auto-retry
-    for (const row of rowsWithContent) releaseSessionEmbeddingClaim(samsDb, row.id);
+    const stranded = releaseRemainingClaims(samsDb, rowsWithContent, 0);
     samsDebug.warn('session-embeddings', 'Batch embedding failed — rows reset to pending', {
-      count: rowsWithContent.length,
+      count: rowsWithContent.length, stranded,
     });
-    return { embedded: 0, writeFailed: false };
+    return { embedded: 0, writeFailed: false, stranded };
   }
 
   // CP-stm-086 D10 + recheck N3: content-bound writes, committed and yielded in slices.
   const written = await writeSessionVectorResults(
     samsDb, rowsWithContent, embeddings, bindings, slicer ?? createSliceController(), backoff,
   );
-  return { embedded: written.embedded, writeFailed: !written.ok && !written.busy, busy: written.busy };
+  return {
+    embedded: written.embedded,
+    writeFailed: !written.ok && !written.busy,
+    busy: written.busy,
+    stranded: written.stranded,
+  };
 }
 
 // ─── Vector writes bound to the text they embed (CP-stm-086 D10) ─
@@ -1846,13 +2037,53 @@ async function _embedPendingChunksInner(
  * plain reset could undo another process's completed write: a starting window resets every
  * `in_progress` row (plugin/index.ts), so a second drain may have claimed and completed it.
  */
-function releaseSessionEmbeddingClaim(samsDb: Database, id: number): void {
+function releaseSessionEmbeddingClaim(samsDb: Database, id: number): boolean {
   try {
     // Audit S2: a short wait outside a transaction (inside one the lock is already held).
     withShortBusyWait(samsDb, () => samsDb.query<void, [number]>(
       `UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE id = ? AND embedding_status = 'in_progress'`
     ).run(id));
-  } catch { /* best effort — the startup reset re-queues a stuck claim */ }
+    return true;
+  } catch {
+    // Best effort: the claim stays `in_progress` until a window's startup reset re-queues it.
+    return false;
+  }
+}
+
+/**
+ * Claims this process could not release (GPT audit 3), by connection. Drains claim only
+ * `pending` rows, so a stranded `in_progress` claim would otherwise wait for a window's
+ * startup reset; the next drain pass on the connection releases it first.
+ */
+const strandedClaims = new WeakMap<Database, Set<number>>();
+
+/** Release the claims of rows[from..]; returns how many could not be released (GPT audit 3). */
+function releaseRemainingClaims(
+  samsDb: Database,
+  rows: ReadonlyArray<{ id: number }>,
+  from: number,
+): number {
+  // Inside another owner's transaction a release would become part of it: strand instead.
+  const attempt = !samsDb.inTransaction;
+  let stranded = 0;
+  for (let i = from; i < rows.length; i++) {
+    if (!attempt || !releaseSessionEmbeddingClaim(samsDb, rows[i].id)) {
+      stranded++;
+      let set = strandedClaims.get(samsDb);
+      if (!set) strandedClaims.set(samsDb, set = new Set());
+      set.add(rows[i].id);
+    }
+  }
+  return stranded;
+}
+
+/** Retry releasing this connection's stranded claims (conditional on still `in_progress`). */
+function releaseStrandedClaims(samsDb: Database): void {
+  const set = strandedClaims.get(samsDb);
+  if (!set || set.size === 0) return;
+  for (const id of [...set]) {
+    if (releaseSessionEmbeddingClaim(samsDb, id)) set.delete(id);
+  }
 }
 
 export interface SessionVectorWriteResult {
@@ -1865,6 +2096,11 @@ export interface SessionVectorWriteResult {
   ok: boolean;
   /** The write lock stayed busy past the back-off; the remaining claims were released (audit S2). */
   busy?: boolean;
+  /**
+   * Claims that could not be released (the lock stayed busy, or another owner's transaction
+   * was open): they stay `in_progress` until a window's startup reset (GPT audit 3).
+   */
+  stranded: number;
 }
 
 /** Back-off for result writes outside a background run (real-time drains): ~10 s in total. */
@@ -1892,10 +2128,10 @@ async function writeSessionVectorResults(
   slicer: SliceController,
   backoff?: BusyBackoff,
 ): Promise<SessionVectorWriteResult> {
-  const result: SessionVectorWriteResult = { embedded: 0, failed: 0, stale: 0, ok: true };
+  const result: SessionVectorWriteResult = { embedded: 0, failed: 0, stale: 0, ok: true, stranded: 0 };
   if (slicer.signal?.aborted) {
     // Disposed while the embedding call was out: write nothing to a closing database.
-    for (const row of rows) releaseSessionEmbeddingClaim(samsDb, row.id);
+    releaseRemainingClaims(samsDb, rows, 0);
     slicer.throwIfAborted();
   }
   const busyBackoff = backoff ?? createBusyBackoff(slicer, { maxTotalMs: DRAIN_WRITE_BUSY_MAX_TOTAL_MS });
@@ -1916,9 +2152,7 @@ async function writeSessionVectorResults(
       samsDebug.warn('session-embeddings', 'Vector write could not begin - claims released', {
         error: beginErr instanceof Error ? beginErr.message : String(beginErr),
       });
-      if (!samsDb.inTransaction) {
-        for (let i = next; i < rows.length; i++) releaseSessionEmbeddingClaim(samsDb, rows[i].id);
-      }
+      result.stranded += releaseRemainingClaims(samsDb, rows, next);
       result.ok = false;
       return result;
     }
@@ -1927,14 +2161,16 @@ async function writeSessionVectorResults(
       try {
         retry = await busyBackoff.wait();
       } catch (abortErr) {
-        for (let i = next; i < rows.length; i++) releaseSessionEmbeddingClaim(samsDb, rows[i].id);
+        releaseRemainingClaims(samsDb, rows, next);
         throw abortErr;
       }
       if (retry) continue;
+      // The lock is still held elsewhere, so a release can fail too: those claims are counted
+      // as stranded (summary `drain.claims_stranded`) and wait for a startup reset.
+      result.stranded += releaseRemainingClaims(samsDb, rows, next);
       samsDebug.warn('session-embeddings', 'Vector writes deferred: write lock busy — claims released', {
-        remaining: rows.length - next,
+        remaining: rows.length - next, stranded: result.stranded,
       });
-      for (let i = next; i < rows.length; i++) releaseSessionEmbeddingClaim(samsDb, rows[i].id);
       result.ok = false;
       result.busy = true;
       return result;
@@ -1974,10 +2210,12 @@ async function writeSessionVectorResults(
           // longer has; and only our own in_progress claim is touched.
           const fts = samsDb.query<{ content: string }, [number]>(`SELECT content FROM session_content_fts WHERE rowid = ?`).get(row.id);
           if (fts && fts.content === row.content) {
-            samsDb.query<void, [number]>(
+            const marked = samsDb.query<void, [number]>(
               `UPDATE session_message_embeddings SET embedding_status = 'failed' WHERE id = ? AND embedding_status = 'in_progress'`
-            ).run(row.id);
-            tx.failed++;
+            ).run(row.id).changes > 0;
+            // Not ours any more (another window completed or re-queued it): left as it is.
+            if (marked) tx.failed++;
+            else tx.stale++;
           } else {
             releaseSessionEmbeddingClaim(samsDb, row.id);
             tx.stale++;
@@ -1994,7 +2232,7 @@ async function writeSessionVectorResults(
       samsDebug.warn('session-embeddings', 'Batch vec0 write failed — claims released', {
         error: txErr instanceof Error ? txErr.message : String(txErr),
       });
-      for (let i = txStart; i < rows.length; i++) releaseSessionEmbeddingClaim(samsDb, rows[i].id);
+      result.stranded += releaseRemainingClaims(samsDb, rows, txStart);
       result.ok = false;
       return result;
     }
@@ -2003,7 +2241,7 @@ async function writeSessionVectorResults(
         await slicer.yield();
       } catch (abortErr) {
         // Disposal mid-drain: nothing is open; give the unwritten claims back.
-        for (let i = next; i < rows.length; i++) releaseSessionEmbeddingClaim(samsDb, rows[i].id);
+        releaseRemainingClaims(samsDb, rows, next);
         throw abortErr;
       }
     }

@@ -51,6 +51,8 @@ class GatedProvider implements EmbeddingProvider {
   readonly dimensions = EMBEDDING_DIMENSIONS;
   readonly modelId = 'cp086-gated';
   allNull = false;
+  /** Item 0 of each call is null (a mixed result). */
+  firstNull = false;
   calls = 0;
   private gate: Promise<void> | null = null;
   private releaseGate: (() => void) | null = null;
@@ -68,7 +70,7 @@ class GatedProvider implements EmbeddingProvider {
     this.calls++;
     this.enteredResolve?.();
     if (this.gate) await this.gate;
-    const vectors = texts.map(t => (this.allNull ? null : vectorFor(t)));
+    const vectors = texts.map((t, i) => (this.allNull || (this.firstNull && i === 0) ? null : vectorFor(t)));
     return { vectors, bindings: vectors.map(() => 'cpu/q8') } as unknown as ReportedEmbeddings;
   }
 }
@@ -569,7 +571,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 D12 step 5 — the pending drain', (
     await runner.whenIdle();
     const summary = lastRun(samsDb)!;
     expect(summary.batch.fetched).toBe(0);
-    expect(summary.drain).toEqual({ ran: true, passes: 2, embedded: backlog, pending_remaining: 0, write_failed: false });
+    expect(summary.drain).toEqual({ ran: true, passes: 2, embedded: backlog, pending_remaining: 0, write_failed: false, claims_stranded: 0 });
     expect(pending()).toBe(0);
   });
 
@@ -982,23 +984,51 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 GPT audit - the drain after disposal
 
   const count = (status: string) => samsDb.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM session_message_embeddings WHERE embedding_status = ?').get(status)!.c;
 
-  test('an all-null call that returns after disposal writes nothing and records no summary', async () => {
+  // GPT code audit F02: every result kind returning after disposal - not only vectors.
+  for (const result of ['all-null', 'mixed', 'all vectors'] as const) {
+    test(`an embedding call that returns ${result} after disposal writes nothing and records no summary`, async () => {
+      const provider = new GatedProvider();
+      provider.allNull = result === 'all-null';
+      provider.firstNull = result === 'mixed';
+      provider.hold();
+      const abort = new AbortController();
+      const runner = createSessionIndexRunner({
+        samsDb, sessionDb, dbPath: uniqueDbPath(), projectId: PROJECT_IDS.MAIN, vecAvailable: true,
+        embeddingProvider: provider, owner: createOwnerToken('null-dispose'), signal: abort.signal,
+      });
+      expect(runner.start('startup')).toBe('background_started');
+      await provider.entered;
+      abort.abort();
+      provider.release();
+      await runner.whenIdle();
+      expect(lastRun(samsDb)).toBeNull();
+      expect(count('complete')).toBe(0);
+      expect(count('failed')).toBe(0);
+      expect(count('in_progress')).toBe(0);
+    });
+  }
+
+  test('disposal while waiting for the drain mutex: the waiter never touches the database or records a summary', async () => {
+    // Another drain holds the mutex with its embedding call out.
+    const holderProvider = new GatedProvider();
+    holderProvider.hold();
+    const holding = embedPendingChunks(samsDb, holderProvider, 1);
+    await holderProvider.entered;
+
     const provider = new GatedProvider();
-    provider.allNull = true;
-    provider.hold();
     const abort = new AbortController();
     const runner = createSessionIndexRunner({
       samsDb, sessionDb, dbPath: uniqueDbPath(), projectId: PROJECT_IDS.MAIN, vecAvailable: true,
-      embeddingProvider: provider, owner: createOwnerToken('null-dispose'), signal: abort.signal,
+      embeddingProvider: provider, owner: createOwnerToken('mutex-dispose'), signal: abort.signal,
     });
     expect(runner.start('startup')).toBe('background_started');
-    await provider.entered;
+    await sleep(100); // the run reaches the drain and waits for the mutex
     abort.abort();
-    provider.release();
+    holderProvider.release();
+    await holding;
     await runner.whenIdle();
+    expect(provider.calls).toBe(0);
     expect(lastRun(samsDb)).toBeNull();
-    expect(count('complete')).toBe(0);
-    expect(count('failed')).toBe(0);
   });
 
   test('a BEGIN fault in the vector write: no foreign rollback, a typed write failure, no rejection', async () => {
@@ -1018,6 +1048,86 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 GPT audit - the drain after disposal
     expect(samsDb.query<{ value: string }, []>("SELECT value FROM project_meta WHERE key = 'cp086_foreign_tx'").get()?.value).toBe('1');
     samsDb.exec('COMMIT');
     expect(count('complete')).toBe(0);
+    // The claims could not be released inside the foreign transaction: stranded, counted, and
+    // released by the next drain pass on this connection, which then embeds them.
+    expect(result.claimsStranded).toBeGreaterThan(0);
+    expect(count('in_progress')).toBe(result.claimsStranded);
+    const next = await drainPendingSessionEmbeddings({ samsDb, embeddingProvider: new GatedProvider(), slicer: createSliceController() });
+    expect(next.embedded).toBe(result.claimsStranded);
+    expect(count('in_progress')).toBe(0);
+    expect(count('pending')).toBe(0);
+  });
+
+  /** Make the n-th `BEGIN IMMEDIATE` after `arm()` fail with a non-busy error. */
+  function failNthBegin(n: number): { arm(): void; restore(): void } {
+    const realExec = samsDb.exec.bind(samsDb);
+    let armed = false;
+    let seen = 0;
+    samsDb.exec = ((sql: string) => {
+      if (armed && sql === 'BEGIN IMMEDIATE' && ++seen === n) throw new Error('cp086 simulated BEGIN failure');
+      return realExec(sql);
+    }) as typeof samsDb.exec;
+    return { arm: () => { armed = true; }, restore: () => { samsDb.exec = realExec as typeof samsDb.exec; } };
+  }
+
+  test('GPT F03: the first BEGIN of the result write fails: zero progress, a typed write failure, claims back to pending', async () => {
+    const total = count('pending');
+    const provider = new GatedProvider();
+    provider.hold();
+    const fault = failNthBegin(1);
+    try {
+      const drained = drainPendingSessionEmbeddings({ samsDb, embeddingProvider: provider, slicer: createSliceController() });
+      await provider.entered;
+      fault.arm();
+      provider.release();
+      const result = await drained; // be9f737: rejected and left the claims in_progress
+      expect(result).toMatchObject({ embedded: 0, writeFailed: true, claimsStranded: 0 });
+    } finally {
+      fault.restore();
+    }
+    expect(count('in_progress')).toBe(0);
+    expect(count('pending')).toBe(total);
+    expect(samsDb.inTransaction).toBe(false);
+  });
+
+  test('GPT F03: a later sub-transaction\'s BEGIN fails: earlier commits are reported, the rest go back to pending', async () => {
+    const total = count('pending');
+    expect(total).toBeGreaterThan(2);
+    const provider = new GatedProvider();
+    provider.hold();
+    // One row per write transaction (a fake clock spends the budget on every row).
+    let clock = 0;
+    const slicer = createSliceController({ budgetMs: 1, now: () => (clock += 5), sleep: async () => {} });
+    const fault = failNthBegin(2);
+    try {
+      const drained = drainPendingSessionEmbeddings({ samsDb, embeddingProvider: provider, slicer, maxPasses: 1 });
+      await provider.entered;
+      fault.arm();
+      provider.release();
+      const result = await drained;
+      expect(result).toMatchObject({ embedded: 1, writeFailed: true, claimsStranded: 0 });
+    } finally {
+      fault.restore();
+    }
+    expect(count('complete')).toBe(1);
+    expect(count('in_progress')).toBe(0);
+    expect(count('pending')).toBe(total - 1);
+  });
+
+  test('GPT F04: time spent waiting for the drain mutex is neither slice work nor rested for', async () => {
+    const holderProvider = new GatedProvider();
+    holderProvider.hold();
+    const holding = embedPendingChunks(samsDb, holderProvider, 1);
+    await holderProvider.entered;
+    const slicer = createSliceController();
+    const drained = drainPendingSessionEmbeddings({ samsDb, embeddingProvider: new GatedProvider(), slicer, maxPasses: 1 });
+    await sleep(400);
+    holderProvider.release();
+    await holding;
+    await drained;
+    const stats = slicer.finish();
+    expect(stats.longestSliceMs).toBeLessThan(200);
+    expect(stats.restMs).toBeLessThan(200);
   });
 
   test('time spent awaiting the embedding call is neither slice work nor rested for', async () => {

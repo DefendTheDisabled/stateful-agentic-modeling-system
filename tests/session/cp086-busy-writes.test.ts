@@ -23,7 +23,7 @@ import {
   readSessionBatchCursor,
 } from '../../src/session/session-embeddings.js';
 import { createSessionIndexRunner, SESSION_INDEX_LAST_RUN_KEY, type SessionIndexRunSummary } from '../../src/session/session-index-run.js';
-import { createSliceController } from '../../src/session/background-slice.js';
+import { createBusyBackoff, createSliceController } from '../../src/session/background-slice.js';
 import { createOwnerToken } from '../../src/core/single-flight-registry.js';
 import { claimBackupMarker } from '../../src/lifecycle/backup.js';
 import { applySchema, applyVecSchema } from '../../src/core/schema.js';
@@ -249,5 +249,33 @@ describe('CP-stm-086 audit S2 - writes defer on a busy write lock instead of blo
     });
     expect(maxGap).toBeLessThan(GAP_BOUND_MS);
     expect(samsDb.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM session_message_embeddings WHERE embedding_status = 'complete'").get()!.c).toBe(rows);
+  }, 30_000);
+
+  test('GPT F03: a result write busy past its back-off reports no progress, counts the claims it could not release, and the next drain releases them', async () => {
+    if (!vecAvailable) return;
+    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN, batchSize: total });
+    samsDb.exec("UPDATE session_message_embeddings SET embedding_status = 'pending'");
+    const inProgress = () => samsDb.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM session_message_embeddings WHERE embedding_status = 'in_progress'").get()!.c;
+    const provider = new HoldableProvider();
+    provider.hold();
+    const slicer = createSliceController();
+    const drained = drainPendingSessionEmbeddings({
+      samsDb, embeddingProvider: provider, slicer, passSize: 16, maxPasses: 1,
+      backoff: createBusyBackoff(slicer, { initialMs: 50, maxMs: 100, maxTotalMs: 300 }),
+    });
+    await provider.entered;
+    holder.exec('BEGIN IMMEDIATE'); // held through the whole back-off, and the releases after it
+    provider.release();
+    const maxGap = await measureTickGaps(async () => {
+      const result = await drained;
+      expect(result).toMatchObject({ embedded: 0, busyGaveUp: true, writeFailed: false, claimsStranded: 16 });
+    });
+    expect(maxGap).toBeLessThan(GAP_BOUND_MS);
+    expect(inProgress()).toBe(16); // stranded: no release could take the lock
+
+    holder.exec('COMMIT');
+    const next = await drainPendingSessionEmbeddings({ samsDb, embeddingProvider: provider, slicer: createSliceController(), passSize: 16, maxPasses: 1 });
+    expect(inProgress()).toBe(0); // 97073fb left them in_progress until a window restarted
+    expect(next.embedded).toBe(16);
   }, 30_000);
 });

@@ -570,9 +570,14 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // CP-stm-082 audit C1/C2 restores the file's baseline CRLF bytes and skips repeated
     // authority reads after that promise exists. The message-part boundary is unchanged.
     // Previous pin 48557760…; the new raw-byte pin includes both authorized corrections.
+    // Re-pinned by CP-stm-086 stage A (SAMS 90b429d, a018678): maintenance receives a
+    // session-index run starter instead of a provider (D7), and `runStartupBackup` launches a
+    // backup Worker it does not await (D8). No hook, message part or payload is added; the
+    // first-reply tests in tests/lifecycle/cp086-backup-worker.test.ts exercise that path.
+    // Previous pin f4e52693….
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('f4e52693b7aea410a131004c9010514b56d835d670ae8dbc9120fc07cbcd1b84');
+      .toBe('d60ac760a9c3b10882dbf0552bfc7f3ab083ee536b23ec309a9d168009d6fa38');
   });
 
   test('the registered hook set is frozen - none added', () => {

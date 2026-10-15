@@ -29,6 +29,7 @@ import {
   launchBackupJob,
   type BackupWorkerLike,
   type BackupLaunchRequest,
+  type BackupJobOutcome,
 } from '../../src/lifecycle/backup-launcher.js';
 import type { BackupJobInput, BackupJobResult } from '../../src/lifecycle/backup-job.js';
 import {
@@ -166,6 +167,25 @@ function okResult(input: BackupJobInput): BackupJobResult {
   return { jobId: input.jobId, ok: true, project: { status: 'created' } };
 }
 
+/** Bound on a fake Worker's settlement; real Worker jobs get bounds under their test timeouts. */
+const FAKE_SETTLE_MS = 2_000;
+
+/**
+ * GPT code audit F06: await a job's settlement with a bound, so a regression in the terminal
+ * event (listening for `exit`, which Bun's Worker never emits) fails by name instead of hanging.
+ */
+async function settle<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const bound = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`the job did not settle within ${ms} ms (terminal event not handled?)`)), ms);
+  });
+  try {
+    return await Promise.race([promise, bound]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function settledWithin<T>(promise: Promise<T>, ms: number): Promise<'settled' | 'pending'> {
   return Promise.race([promise.then(() => 'settled' as const), Bun.sleep(ms).then(() => 'pending' as const)]);
 }
@@ -229,7 +249,7 @@ describe('CP-stm-086 D8 - the backup runs in a Worker, off the main thread', () 
     expect(launch.status).toBe('started');
     expect(launchMs).toBeLessThan(250);
 
-    const outcome = await launch.done;
+    const outcome = await settle(launch.done, 170_000);
     const duration = performance.now() - before;
     const { maxGap, ticks } = monitor.stop();
     clearInterval(writer);
@@ -272,7 +292,7 @@ describe('CP-stm-086 D8 - the backup runs in a Worker, off the main thread', () 
       ...request(p, createOwnerToken('t')),
       project: { dbPath: missing, sessionIndex: 25, force: true, projectRoot: p.root, vecAvailable: p.vec },
     });
-    const outcome = await launch.done;
+    const outcome = await settle(launch.done, 25_000);
     expect(outcome?.status).toBe('failed');
     expect(outcome?.result?.project?.status).toBe('failed');
     expect(existsSync(missing)).toBe(false);
@@ -294,7 +314,7 @@ describe('CP-stm-086 D8 / GPT A2 - the job settles exactly once', () => {
     expect(launch.status).toBe('started');
     expect(singleFlightHolder('backup', p.dbPath)).toBe(owner);
 
-    const outcome = await launch.done;
+    const outcome = await settle(launch.done, FAKE_SETTLE_MS);
     expect(outcome).toMatchObject({ status: 'failed', reason: 'closed_without_result' });
     expect(quiet.terminated).toBe(1);
     expect(quiet.unrefs).toBe(1);
@@ -308,7 +328,7 @@ describe('CP-stm-086 D8 / GPT A2 - the job settles exactly once', () => {
     const later = new FakeWorker((w, input) => setTimeout(() => w.emit('message', { data: okResult(input) }), 5));
     const third = launchBackupJob({ ...request(p, owner), workerFactory: () => later, now: () => t0 + 31 * MIN });
     expect(third.status).toBe('started');
-    expect((await third.done)?.status).toBe('succeeded');
+    expect((await settle(third.done, FAKE_SETTLE_MS))?.status).toBe('succeeded');
   });
 
   test('a Worker that throws settles once (error, then close)', async () => {
@@ -321,7 +341,7 @@ describe('CP-stm-086 D8 / GPT A2 - the job settles exactly once', () => {
     }, 5));
     const launch = launchBackupJob({ ...request(p, createOwnerToken('t')), workerFactory: () => w });
     launch.done.then(o => outcomes.push(o));
-    const outcome = await launch.done;
+    const outcome = await settle(launch.done, FAKE_SETTLE_MS);
     await Bun.sleep(20);
     expect(outcome).toMatchObject({ status: 'failed', reason: 'worker_error: boom' });
     expect(outcomes).toHaveLength(1);
@@ -335,7 +355,7 @@ describe('CP-stm-086 D8 / GPT A2 - the job settles exactly once', () => {
       worker.emit('close', { code: 0 });
     }, 5));
     const launch = launchBackupJob({ ...request(p, createOwnerToken('t')), workerFactory: () => w });
-    const outcome = await launch.done;
+    const outcome = await settle(launch.done, FAKE_SETTLE_MS);
     expect(outcome?.status).toBe('succeeded');
     expect(w.terminated).toBe(1);
   });
@@ -343,7 +363,7 @@ describe('CP-stm-086 D8 / GPT A2 - the job settles exactly once', () => {
   test('a real Worker that exits without a result (killed after VACUUM INTO) settles as closed_without_result', async () => {
     const p = makeProject(tempRoot('kill-real'));
     const launch = launchBackupJob({ ...request(p, createOwnerToken('t')), testExitAfterStep: 'after_vacuum_into' });
-    const outcome = await launch.done;
+    const outcome = await settle(launch.done, 25_000);
     expect(outcome).toMatchObject({ status: 'failed', reason: 'closed_without_result' });
     // Pre-publication state: a temp only; no metadata; the marker stays (it expires on its own).
     const files = backupFiles(p.root);
@@ -363,7 +383,7 @@ describe('CP-stm-086 D8 / GPT A2 - the job settles exactly once', () => {
     expect(launch.status).toBe('started');
     expect(await settledWithin(launch.done, 30)).toBe('pending');
     abort.abort();
-    expect(await launch.done).toMatchObject({ status: 'failed', reason: 'disposed' });
+    expect(await settle(launch.done, FAKE_SETTLE_MS)).toMatchObject({ status: 'failed', reason: 'disposed' });
     expect(held.terminated).toBe(1);
     expect(singleFlightHolder('backup', p.dbPath)).toBeNull();
     // A disposed instance launches nothing.
@@ -397,7 +417,7 @@ describe('CP-stm-086 D8 - a job killed at each step leaves a recoverable state',
     test(`killed ${c.step}: temps ${c.temps}, published ${c.published}, recorded ${c.recorded}`, async () => {
       const p = makeProject(tempRoot(`kill-${c.step}`));
       const launch = launchBackupJob({ ...request(p, createOwnerToken('t')), testExitAfterStep: c.step });
-      const outcome = await launch.done;
+      const outcome = await settle(launch.done, 25_000);
       expect(outcome).toMatchObject({ status: 'failed', reason: 'closed_without_result' });
       const files = backupFiles(p.root);
       expect(files.some(f => f.endsWith('.tmp'))).toBe(c.temps);
@@ -506,7 +526,7 @@ describe('CP-stm-086 D8 - federation work is independent and serialized by its p
     const b = launchBackupJob({ ...request(p2, createOwnerToken('b')), federation });
     expect(a.parts).toEqual({ project: 'launched', federation: 'launched' });
     expect(b.parts).toEqual({ project: 'launched', federation: 'in_flight' });
-    const [oa, ob] = await Promise.all([a.done, b.done]);
+    const [oa, ob] = await settle(Promise.all([a.done, b.done]), 55_000);
     expect(oa?.result?.federation?.status).toBe('created');
     expect(oa?.result?.project?.status).toBe('created');
     expect(ob?.result?.federation).toBeUndefined();
@@ -567,7 +587,7 @@ describe('CP-stm-086 D8 - runStartupBackup launches and awaits nothing', () => {
     expect(workers).toHaveLength(1);
 
     workers[0].emit('message', { data: okResult(workers[0].posted[0]) });
-    expect((await first.done)?.status).toBe('succeeded');
+    expect((await settle(first.done as Promise<BackupJobOutcome | null>, FAKE_SETTLE_MS))?.status).toBe('succeeded');
     expect(singleFlightHolder('backup', p.dbPath)).toBeNull();
   });
 

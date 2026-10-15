@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-10-14T17:16-05:00 — CP-stm-086 stage A: session-index rowid joins, the FTS full-scan hazard, and the batch-cursor and run-summary keys.
+Edited by: Partner-Opus 2026-10-14T19:01-05:00 — CP-stm-086 stage A: session-index rowid joins, the FTS full-scan hazard, the batch-cursor and run-summary keys, and vector presence by the rowids shadow table.
 
 ## Purpose
 
@@ -159,7 +159,7 @@ Key-value mirror of the complete resolved `SamsConfig`, regenerated (full-replac
 
 ### `session_message_embeddings` — Session Messages for Search
 
-Metadata for session message chunks. Joins to OpenCode session DB via `session_id` + `message_index`. Companion tables: `vec_session_messages` (vec0), `session_content_fts` (FTS5); both use this table's `id` as their rowid, so join them by `rowid = id`. `session_id` and `message_id` are UNINDEXED in `session_content_fts`: filtering it on them scans the whole FTS table on every query. Indexing progress is in `project_meta`: `session_embedding_cursor` (time) with `session_embedding_cursor_id` (`{"t","id"}`) is the batch cursor, and `session_index_last_run` is the last background run's JSON summary (CP-stm-086).
+Metadata for session message chunks. Joins to OpenCode session DB via `session_id` + `message_index`. Companion tables: `vec_session_messages` (vec0), `session_content_fts` (FTS5); both use this table's `id` as their rowid, so join them by `rowid = id`. `session_id` and `message_id` are UNINDEXED in `session_content_fts`: filtering it on them scans the whole FTS table on every query. Indexing progress is in `project_meta`: `session_embedding_cursor` (time) with `session_embedding_cursor_id` (`{"t","id"}`) is the batch cursor, and `session_index_last_run` is the last background run's JSON summary (CP-stm-086). To test whether a row has a vector, read `vec_session_messages_rowids` (sqlite-vec 0.1.9's shadow table, one row per stored vector) by `rowid`: a point lookup on `vec_session_messages` itself reads about 1.5 MB per id.
 
 ### `coactivation_pairs` — Co-Access Tracking
 

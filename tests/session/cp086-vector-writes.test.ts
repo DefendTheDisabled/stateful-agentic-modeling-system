@@ -258,6 +258,58 @@ for (const schema of SCHEMAS) {
       });
     }
 
+    // GPT code audit F05: these two cases kill mutants M8 (per-item `failed` without the
+    // `in_progress` predicate) and M15 (success without the metadata-existence check), which
+    // survived every earlier vector test.
+    test('a mixed result (one null, one vector) leaves the null item\'s row completed by another process as it is', async () => {
+      const provider = new GatedProvider();
+      provider.mode = 'per-item-null'; // item 0 null, item 1 a vector
+      // Two user messages (real time indexes assistant text only once it carries time.end).
+      await realTime(sessionDb, samsDb, null, 'part_005', SESSION_IDS.S2, 'msg_005');
+      await realTime(sessionDb, samsDb, null, 'part_007', SESSION_IDS.S2, 'msg_007');
+      samsDb.exec("UPDATE session_message_embeddings SET embedding_status = 'pending'");
+      expect(indexedIds(samsDb).length).toBe(2);
+
+      provider.hold();
+      const drain = embedPendingChunks(samsDb, provider, 50);
+      await provider.entered;
+      // The claim order is unspecified: find the null item's row by the text it was given.
+      const texts = provider.calls[0]!;
+      expect(texts.length).toBe(2);
+      const rowOf = (text: string) => samsDb.query<{ rowid: number }, [string]>('SELECT rowid FROM session_content_fts WHERE content = ?').get(text)!.rowid;
+      const nullId = rowOf(texts[0]!);
+      const vectorId = rowOf(texts[1]!);
+      // Another window completes the null item's row while the call is out.
+      plantVector(samsDb, nullId, 7);
+      samsDb.prepare("UPDATE session_message_embeddings SET embedding_status = 'complete' WHERE id = ?").run(nullId);
+
+      provider.release();
+      expect(await drain).toBe(1);
+      expect({ status: status(samsDb, nullId), vectors: vecCount(samsDb, nullId), attributions: attributions(samsDb, nullId) })
+        .toEqual({ status: 'complete', vectors: 1, attributions: [] });
+      expect({ status: status(samsDb, vectorId), vectors: vecCount(samsDb, vectorId), attributions: attributions(samsDb, vectorId) })
+        .toEqual({ status: 'complete', vectors: 1, attributions: ['cpu/q8'] });
+    });
+
+    test('a delayed vector never lands on an orphan FTS row whose metadata row was deleted', async () => {
+      const provider = new GatedProvider();
+      await realTime(sessionDb, samsDb, null, 'part_005', SESSION_IDS.S2, 'msg_005');
+      samsDb.exec("UPDATE session_message_embeddings SET embedding_status = 'pending'");
+      const [id] = indexedIds(samsDb);
+
+      provider.hold();
+      const drain = embedPendingChunks(samsDb, provider, 50);
+      await provider.entered;
+      // The metadata row goes; its FTS row stays behind with the very text that was embedded.
+      samsDb.prepare('DELETE FROM session_message_embeddings WHERE id = ?').run(id!);
+      expect(samsDb.query<{ c: number }, [number]>('SELECT COUNT(*) AS c FROM session_content_fts WHERE rowid = ?').get(id!)!.c).toBe(1);
+
+      provider.release();
+      expect(await drain).toBe(0);
+      expect(vecCount(samsDb, id!)).toBe(0);
+      expect(attributions(samsDb, id!)).toEqual([]);
+    });
+
     test('attribution is single and current after delete-then-insert', async () => {
       const provider = new GatedProvider();
       await realTime(sessionDb, samsDb, null, 'part_005', SESSION_IDS.S2, 'msg_005');
@@ -326,14 +378,14 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 GPT recheck A1 — progress is commi
 
     // The outer drain sees no committed progress and stops after one pass (no retry loop).
     const drained = await drainPendingSessionEmbeddings({ samsDb, embeddingProvider: new SecondWriteFailsProvider(), slicer: unsliced() });
-    expect(drained).toEqual({ passes: 1, embedded: 0, pendingRemaining: 2, writeFailed: true, busyGaveUp: false });
+    expect(drained).toEqual({ passes: 1, embedded: 0, pendingRemaining: 2, writeFailed: true, busyGaveUp: false, claimsStranded: 0 });
   });
 
   test('CONTROL — valid vectors through the same path complete', async () => {
     const drained = await drainPendingSessionEmbeddings({
       samsDb, embeddingProvider: new GatedProvider(), slicer: createSliceController({ budgetMs: 1e9 }),
     });
-    expect(drained).toEqual({ passes: 2, embedded: 2, pendingRemaining: 0, writeFailed: false, busyGaveUp: false });
+    expect(drained).toEqual({ passes: 2, embedded: 2, pendingRemaining: 0, writeFailed: false, busyGaveUp: false, claimsStranded: 0 });
     for (const id of indexedIds(samsDb)) expect(vecCount(samsDb, id)).toBe(1);
   });
 
@@ -403,7 +455,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 recheck N3 — the drain commits and
     const slicer = createSliceController({ budgetMs: 1, now: () => (clock += 5), sleep: async () => {} });
     const drained = await drainPendingSessionEmbeddings({ samsDb, embeddingProvider: new ThirdWriteFailsProvider(), slicer });
     // One row per sub-transaction: the first two written commit, the third fails and the drain stops.
-    expect(drained).toEqual({ passes: 1, embedded: 2, pendingRemaining: ids.length - 2, writeFailed: true, busyGaveUp: false });
+    expect(drained).toEqual({ passes: 1, embedded: 2, pendingRemaining: ids.length - 2, writeFailed: true, busyGaveUp: false, claimsStranded: 0 });
     const rows = ids.map(id => ({ status: status(samsDb, id), vectors: vecCount(samsDb, id) }));
     expect(rows.filter(r => r.status === 'complete' && r.vectors === 1)).toHaveLength(2);
     expect(rows.filter(r => r.status === 'pending' && r.vectors === 0)).toHaveLength(ids.length - 2);

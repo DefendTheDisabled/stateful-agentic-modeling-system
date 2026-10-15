@@ -47,11 +47,15 @@ import {
   fetchSessionBatchPage,
   indexSessionPageSync,
   type OrphanCleanupResult,
+  type OversizedMessageRead,
   type PendingDrainResult,
   type SessionBatchPage,
 } from './session-embeddings.js';
 
 export const SESSION_INDEX_LAST_RUN_KEY = 'session_index_last_run';
+
+/** Oversized reads listed individually in a run summary; all are counted (audit round). */
+export const SESSION_INDEX_OVERSIZED_READS_LISTED = 200;
 
 /**
  * Candidates fetched per page (audit S1). The fetch costs about the same at any LIMIT (one seek
@@ -103,8 +107,23 @@ export interface SessionIndexRunSummary {
     skipped: number;
     /** Consumed messages whose role is neither user nor assistant (audit C4; D2's premise). */
     other_roles: number;
+    /** Consumed candidates already indexed at their position, skipped unread (Fresh v0.6 V1). */
+    already_indexed: number;
+    /**
+     * Message rows over 1 MiB whose role and marker were read (audit round): each read's
+     * size and duration, up to SESSION_INDEX_OVERSIZED_READS_LISTED, then counted only.
+     * The remaining stage-A cost; bounded only by row size until stage B's reader Worker.
+     */
+    oversized_reads: OversizedMessageRead[];
+    oversized_count: number;
+    oversized_ms_max: number;
+    oversized_ms_total: number;
   };
-  drain: { ran: boolean; passes: number; embedded: number; pending_remaining: number | null; write_failed: boolean };
+  /** `claims_stranded`: claims left `in_progress` because releasing them failed (GPT audit 3). */
+  drain: {
+    ran: boolean; passes: number; embedded: number; pending_remaining: number | null; write_failed: boolean;
+    claims_stranded: number;
+  };
   /** Writes deferred on a busy write lock (audit S2). */
   busy: { deferrals: number; waited_ms: number };
   slices: { count: number; longest_ms: number; over_50ms: number; work_ms: number; rest_ms: number };
@@ -188,7 +207,14 @@ async function runSessionIndex(
   const backoff: BusyBackoff = createBusyBackoff(slicer, deps.busyBackoff);
   const batch: SessionIndexRunSummary['batch'] = {
     slices: 0, fetches: 0, fetch_ms_max: 0, fetch_ms_total: 0, fetched: 0, consumed: 0,
-    processed: 0, fts_rows_written: 0, skipped: 0, other_roles: 0,
+    processed: 0, fts_rows_written: 0, skipped: 0, other_roles: 0, already_indexed: 0,
+    oversized_reads: [], oversized_count: 0, oversized_ms_max: 0, oversized_ms_total: 0,
+  };
+  const onOversizedRead = (read: OversizedMessageRead): void => {
+    batch.oversized_count++;
+    batch.oversized_ms_max = Math.max(batch.oversized_ms_max, read.ms);
+    batch.oversized_ms_total = round(batch.oversized_ms_total + read.ms);
+    if (batch.oversized_reads.length < SESSION_INDEX_OVERSIZED_READS_LISTED) batch.oversized_reads.push(read);
   };
   let cleanup: OrphanCleanupResult | null = null;
   let drain: PendingDrainResult | null = null;
@@ -242,6 +268,7 @@ async function runSessionIndex(
           page,
           slicer,
           shortBusyWait: true,
+          onOversizedRead,
         });
         if (slice.busy) {
           if (!(await backoff.wait())) throw new BusyGaveUp();
@@ -254,6 +281,7 @@ async function runSessionIndex(
         batch.fts_rows_written += slice.ftsIndexed;
         batch.skipped += slice.skipped;
         batch.other_roles += slice.otherRoles;
+        batch.already_indexed += slice.alreadyIndexed;
         await slicer.yield();
       }
 
@@ -305,14 +333,19 @@ async function runSessionIndex(
       : { ran: false, orphan_sessions: 0, deleted_rows: 0, deleted_sessions: 0 },
     batch,
     drain: drain
-      ? { ran: true, passes: drain.passes, embedded: drain.embedded, pending_remaining: drain.pendingRemaining, write_failed: drain.writeFailed }
-      : { ran: false, passes: 0, embedded: 0, pending_remaining: null, write_failed: false },
+      ? {
+        ran: true, passes: drain.passes, embedded: drain.embedded, pending_remaining: drain.pendingRemaining,
+        write_failed: drain.writeFailed, claims_stranded: drain.claimsStranded,
+      }
+      : { ran: false, passes: 0, embedded: 0, pending_remaining: null, write_failed: false, claims_stranded: 0 },
     busy: { deferrals: backoff.deferrals, waited_ms: round(backoff.waitedMs) },
     slices: summarizeSlices(stats),
   };
   // The summary write defers on a busy lock too: a few short retries, then give up.
   const sleep = deps.sliceOptions?.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
   for (let attempt = 0; ; attempt++) {
+    // GPT audit (2): a gate after every await - here, the retry sleep.
+    if (deps.signal.aborted) return;
     try {
       writeSummary(deps.samsDb, summary);
       break;
