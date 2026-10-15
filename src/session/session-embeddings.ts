@@ -1360,12 +1360,9 @@ export async function processSessionBatch(options: {
         }
 
         // Reset any claimed rows without FTS content (CP-stm-086 D10: only our own claim).
+        // Opus recheck M1: one statement for the set, not one wait per row.
         const chunkContentIds = new Set(rowsWithContent.map(r => r.id));
-        for (const row of claimed) {
-          if (!chunkContentIds.has(row.id)) {
-            releaseSessionEmbeddingClaim(samsDb, row.id);
-          }
-        }
+        releaseRemainingClaims(samsDb, claimed.filter(row => !chunkContentIds.has(row.id)), 0);
 
         if (rowsWithContent.length === 0) break;
 
@@ -1381,7 +1378,7 @@ export async function processSessionBatch(options: {
 
         if (allFailed) {
           // Transient failure — release the claims, stop processing more chunks
-          for (const row of rowsWithContent) releaseSessionEmbeddingClaim(samsDb, row.id);
+          releaseRemainingClaims(samsDb, rowsWithContent, 0);
           break;
         }
 
@@ -1456,6 +1453,12 @@ export async function indexSessionPart(options: {
   vecAvailable: boolean;
   /** Internal: retries already made after a busy write lock (audit S2). */
   busyAttempt?: number;
+  /**
+   * GPT recheck F08: the owning hook's fail-closed gate (project ownership, pipeline,
+   * disposal), re-evaluated before a delayed busy retry touches either database. The hooks
+   * pass `createRealtimeIndexGate(...)`; without it (direct callers) retries are ungated.
+   */
+  eligible?: () => boolean;
 }): Promise<number> {
   const { samsDb, sessionDb, part, embeddingProvider, vecAvailable } = options;
 
@@ -1546,8 +1549,12 @@ export async function indexSessionPart(options: {
  * write would replace that text before stage B's verifier. A retry is idempotent: it re-reads
  * the message from OpenCode's database. After disposal the database is closed and the retry
  * fails quietly in the catch above.
+ *
+ * Opus recheck C12: the schedule reaches past two minutes (0.5 + 2 + 8 + 30 + 90 s), longer
+ * than an older build's startup VACUUM (~64 s on a 1 GB database), which the first 10.5 s did
+ * not cover. The timers are unref'd and the retry is idempotent.
  */
-const REALTIME_BUSY_RETRY_DELAYS_MS: readonly number[] = [500, 2_000, 8_000];
+const REALTIME_BUSY_RETRY_DELAYS_MS: readonly number[] = [500, 2_000, 8_000, 30_000, 90_000];
 
 function scheduleRealtimeBusyRetry(options: Parameters<typeof indexSessionPart>[0], attempt: number): void {
   const delay = REALTIME_BUSY_RETRY_DELAYS_MS[attempt];
@@ -1560,9 +1567,54 @@ function scheduleRealtimeBusyRetry(options: Parameters<typeof indexSessionPart>[
     return;
   }
   const timer = setTimeout(() => {
+    // GPT recheck F08: the hook's gate authorized the FIRST call only. By now the session may
+    // have been re-homed to another project, the pipeline may have flipped, or the instance
+    // may be disposed: re-check before any database access, and drop the retry if it fails.
+    let eligible = true;
+    try {
+      eligible = options.eligible ? options.eligible() : true;
+    } catch {
+      eligible = false; // fail closed
+    }
+    if (!eligible) {
+      samsDebug.debug('session-embeddings', 'Real-time busy retry dropped: no longer eligible', {
+        sessionId: options.part.sessionID,
+        messageId: options.part.messageID,
+        attempt: attempt + 1,
+      });
+      return;
+    }
     void indexSessionPart({ ...options, busyAttempt: attempt + 1 });
   }, delay);
   (timer as { unref?: () => void }).unref?.();
+}
+
+/**
+ * GPT recheck F08: the real-time indexing gate the plugin's event hooks apply before the first
+ * call (CP-040 fail-closed project ownership: no OpenCode project id, an unknown session or a
+ * session in another project means no indexing), as a function a delayed busy retry re-runs.
+ * `isActive` adds the hook's lifetime conditions (not disposed, pipeline not `v2-suspected`).
+ * The project id is OpenCode's, never SAMS's `project_meta.project_id`.
+ */
+export function createRealtimeIndexGate(options: {
+  sessionDb: Database;
+  opencodeProjectId: string | null | undefined;
+  sessionId: string;
+  isActive?: () => boolean;
+}): () => boolean {
+  const { sessionDb, opencodeProjectId, sessionId, isActive } = options;
+  return () => {
+    if (isActive && !isActive()) return false;
+    if (!opencodeProjectId) return false;
+    try {
+      const row = sessionDb.query<{ project_id: string | null }, [string]>(
+        'SELECT project_id FROM session WHERE id = ?'
+      ).get(sessionId);
+      return !!row && row.project_id === opencodeProjectId;
+    } catch {
+      return false;
+    }
+  };
 }
 
 // ─── Cursor-Independent Missing/Inconsistent Row Reconciliation ──
@@ -1850,9 +1902,10 @@ export interface PendingDrainResult {
   /** The write lock stayed busy past the back-off; the drain stopped (audit S2). */
   busyGaveUp: boolean;
   /**
-   * Claims left `in_progress` because releasing them failed (lock still busy, or another
-   * owner's transaction open). No drain claims them again; a window's startup reset re-queues
-   * them. Reported so the field run can see the residual (GPT audit 3).
+   * Stranding events, not the residual (Opus recheck C9): claims whose release failed (lock
+   * still busy, or another owner's transaction open), GPT audit 3. They stay `in_progress`
+   * until the next drain pass on this connection releases them as one statement, or a
+   * window's startup reset re-queues them; a claim stranded and released later still counts.
    */
   claimsStranded: number;
 }
@@ -1945,8 +1998,10 @@ async function _embedPendingChunksInner(
 ): Promise<PendingPassResult> {
   const batchSize = Math.min(limit, EMBEDDING_MAX_BATCH_SIZE);
 
-  // GPT audit 3: claims an earlier pass could not give back (the lock stayed busy) go first.
-  releaseStrandedClaims(samsDb);
+  // GPT audit 3: claims an earlier pass could not give back (the lock stayed busy) go first,
+  // in one statement (Opus recheck M1). If the lock is still busy, so is the claim below:
+  // report busy without a second wait.
+  if (releaseStrandedClaims(samsDb) === 'busy') return { embedded: 0, writeFailed: false, busy: true };
 
   // Claim rows atomically. CP-stm-086 audit S2: a short wait for the write lock; when it is
   // busy nothing is claimed and the pass reports `busy` (the rows stay pending).
@@ -1980,15 +2035,12 @@ async function _embedPendingChunksInner(
     }
   }
 
-  // Reset any claimed rows that had no FTS content (CP-stm-086 D10: only our own claim).
+  // Reset any claimed rows that had no FTS content (CP-stm-086 D10: only our own claim), in
+  // one statement (Opus recheck M1).
   const contentIds = new Set(rowsWithContent.map(r => r.id));
-  for (const row of claimedRows) {
-    if (!contentIds.has(row.id)) {
-      releaseSessionEmbeddingClaim(samsDb, row.id);
-    }
-  }
+  const noContentStranded = releaseRemainingClaims(samsDb, claimedRows.filter(row => !contentIds.has(row.id)), 0);
 
-  if (rowsWithContent.length === 0) return { embedded: 0, writeFailed: false };
+  if (rowsWithContent.length === 0) return { embedded: 0, writeFailed: false, stranded: noContentStranded };
 
   // Batch embed all texts
   const texts = rowsWithContent.map(r => r.content);
@@ -2001,8 +2053,8 @@ async function _embedPendingChunksInner(
   if (slicer?.signal?.aborted) {
     // GPT audit (2): disposed while the call was out. Nothing below runs - no result write, no
     // completed summary. The claims go back (best effort; a closed database throws inside
-    // releaseSessionEmbeddingClaim, and the next start resets in_progress rows).
-    releaseRemainingClaims(samsDb, claimedRows, 0);
+    // releaseClaimIds, and the next start resets in_progress rows).
+    releaseRemainingClaims(samsDb, rowsWithContent, 0);
     slicer.throwIfAborted();
   }
   slicer?.resume();
@@ -2015,7 +2067,7 @@ async function _embedPendingChunksInner(
     samsDebug.warn('session-embeddings', 'Batch embedding failed — rows reset to pending', {
       count: rowsWithContent.length, stranded,
     });
-    return { embedded: 0, writeFailed: false, stranded };
+    return { embedded: 0, writeFailed: false, stranded: stranded + noContentStranded };
   }
 
   // CP-stm-086 D10 + recheck N3: content-bound writes, committed and yielded in slices.
@@ -2026,7 +2078,7 @@ async function _embedPendingChunksInner(
     embedded: written.embedded,
     writeFailed: !written.ok && !written.busy,
     busy: written.busy,
-    stranded: written.stranded,
+    stranded: written.stranded + noContentStranded,
   };
 }
 
@@ -2036,10 +2088,12 @@ async function _embedPendingChunksInner(
  * Release one claim: back to `pending` only while it is still OUR `in_progress` claim. A
  * plain reset could undo another process's completed write: a starting window resets every
  * `in_progress` row (plugin/index.ts), so a second drain may have claimed and completed it.
+ *
+ * Only for one row inside the result-write transaction, where the lock is already held and
+ * nothing waits. Sets of claims outside a transaction go through `releaseClaimIds`.
  */
 function releaseSessionEmbeddingClaim(samsDb: Database, id: number): boolean {
   try {
-    // Audit S2: a short wait outside a transaction (inside one the lock is already held).
     withShortBusyWait(samsDb, () => samsDb.query<void, [number]>(
       `UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE id = ? AND embedding_status = 'in_progress'`
     ).run(id));
@@ -2051,39 +2105,71 @@ function releaseSessionEmbeddingClaim(samsDb: Database, id: number): boolean {
 }
 
 /**
+ * Release a set of claims in ONE statement under one short wait (Opus recheck M1): back to
+ * `pending` only while still `in_progress` (D10). Row-by-row releases gave every row its own
+ * 50 ms busy wait, so a held lock froze OpenCode's thread about 57 ms per claim - 7.3 s for a
+ * 128-claim pass, repeated by the next drain. The statement is atomic: it releases all or
+ * nothing, and throws on failure (busy included).
+ */
+function releaseClaimIds(samsDb: Database, ids: readonly number[]): void {
+  if (ids.length === 0) return;
+  withShortBusyWait(samsDb, () => samsDb.query<void, [string]>(
+    `UPDATE session_message_embeddings SET embedding_status = 'pending'
+     WHERE embedding_status = 'in_progress' AND id IN (SELECT value FROM json_each(?))`
+  ).run(JSON.stringify(ids)));
+}
+
+/**
  * Claims this process could not release (GPT audit 3), by connection. Drains claim only
  * `pending` rows, so a stranded `in_progress` claim would otherwise wait for a window's
- * startup reset; the next drain pass on the connection releases it first.
+ * startup reset; the next drain pass on the connection releases the whole set first.
  */
 const strandedClaims = new WeakMap<Database, Set<number>>();
 
-/** Release the claims of rows[from..]; returns how many could not be released (GPT audit 3). */
+/**
+ * Release the claims of rows[from..] as one set; returns how many could not be released (GPT
+ * audit 3). Inside another owner's transaction (a release would become part of it), or when
+ * the statement fails - the lock still busy after its short wait - the whole set is stranded
+ * without trying row by row (Opus recheck M1).
+ */
 function releaseRemainingClaims(
   samsDb: Database,
   rows: ReadonlyArray<{ id: number }>,
   from: number,
 ): number {
-  // Inside another owner's transaction a release would become part of it: strand instead.
-  const attempt = !samsDb.inTransaction;
-  let stranded = 0;
-  for (let i = from; i < rows.length; i++) {
-    if (!attempt || !releaseSessionEmbeddingClaim(samsDb, rows[i].id)) {
-      stranded++;
-      let set = strandedClaims.get(samsDb);
-      if (!set) strandedClaims.set(samsDb, set = new Set());
-      set.add(rows[i].id);
+  const ids: number[] = [];
+  for (let i = from; i < rows.length; i++) ids.push(rows[i].id);
+  if (ids.length === 0) return 0;
+  if (!samsDb.inTransaction) {
+    try {
+      releaseClaimIds(samsDb, ids);
+      return 0;
+    } catch {
+      // Stranded below; a closed database (disposal) lands here too.
     }
   }
-  return stranded;
+  let set = strandedClaims.get(samsDb);
+  if (!set) strandedClaims.set(samsDb, set = new Set());
+  for (const id of ids) set.add(id);
+  return ids.length;
 }
 
-/** Retry releasing this connection's stranded claims (conditional on still `in_progress`). */
-function releaseStrandedClaims(samsDb: Database): void {
+/**
+ * Retry this connection's stranded claims as one statement (Opus recheck M1). `'busy'`: the
+ * lock is still held - the set is kept, and the caller skips its own claim rather than wait a
+ * second time. `'kept'`: an open transaction (it would join it) or another failure.
+ */
+function releaseStrandedClaims(samsDb: Database): 'none' | 'released' | 'busy' | 'kept' {
   const set = strandedClaims.get(samsDb);
-  if (!set || set.size === 0) return;
-  for (const id of [...set]) {
-    if (releaseSessionEmbeddingClaim(samsDb, id)) set.delete(id);
+  if (!set || set.size === 0) return 'none';
+  if (samsDb.inTransaction) return 'kept';
+  try {
+    releaseClaimIds(samsDb, [...set]);
+  } catch (err) {
+    return isSqliteBusy(err) ? 'busy' : 'kept';
   }
+  set.clear();
+  return 'released';
 }
 
 export interface SessionVectorWriteResult {
@@ -2098,7 +2184,8 @@ export interface SessionVectorWriteResult {
   busy?: boolean;
   /**
    * Claims that could not be released (the lock stayed busy, or another owner's transaction
-   * was open): they stay `in_progress` until a window's startup reset (GPT audit 3).
+   * was open), GPT audit 3. They stay `in_progress` until the next drain pass on this
+   * connection releases them as one statement, or a window's startup reset re-queues them.
    */
   stranded: number;
 }
@@ -2165,8 +2252,17 @@ async function writeSessionVectorResults(
         throw abortErr;
       }
       if (retry) continue;
-      // The lock is still held elsewhere, so a release can fail too: those claims are counted
-      // as stranded (summary `drain.claims_stranded`) and wait for a startup reset.
+      // The failed BEGIN has just waited its 50 ms; yield before the release's own short wait,
+      // so the two do not form one ~100 ms stretch on the thread (R1 a).
+      try {
+        await slicer.yield();
+      } catch (abortErr) {
+        releaseRemainingClaims(samsDb, rows, next);
+        throw abortErr;
+      }
+      // The lock is still held elsewhere, so the release - one statement, one short wait (Opus
+      // recheck M1) - can fail too: the claims are counted as stranded (summary
+      // `drain.claims_stranded`) and the next drain pass on this connection releases them.
       result.stranded += releaseRemainingClaims(samsDb, rows, next);
       samsDebug.warn('session-embeddings', 'Vector writes deferred: write lock busy — claims released', {
         remaining: rows.length - next, stranded: result.stranded,
@@ -2402,12 +2498,25 @@ export interface OrphanCleanupResult {
   deletedRows: number;
   /** Orphan sessions whose rows are all gone. */
   deletedSessions: number;
+  /**
+   * Discovered orphans that belonged to the project again when a deletion transaction re-tested
+   * them (GPT recheck F09); their remaining rows are kept.
+   */
+  revivedSessions: number;
   /** The write lock stayed busy past the back-off; the rest waits for the next run. */
   busyGaveUp: boolean;
 }
 
-/** Rows read per chunk inside a deletion transaction; the slice budget ends the transaction. */
-const ORPHAN_CLEANUP_CHUNK_ROWS = 64;
+/** Rows read per chunk inside a deletion transaction. */
+const ORPHAN_CLEANUP_CHUNK_ROWS = 16;
+
+/**
+ * Opus recheck S5: one deletion transaction ends after this many rows or this much work,
+ * whichever comes first. A vec0 delete dirties pages that only COMMIT writes, after the budget
+ * check: with the 20 ms slice budget, slices measured 73-112 ms at 80-100k vectors.
+ */
+export const ORPHAN_CLEANUP_TX_MAX_ROWS = 16;
+export const ORPHAN_CLEANUP_TX_BUDGET_MS = 5;
 
 /** One index row, by id: its vector, attribution, FTS row, then the metadata row. */
 function deleteSessionIndexRow(samsDb: Database, id: number, vecAvailable: boolean): void {
@@ -2433,9 +2542,10 @@ function deleteSessionIndexRow(samsDb: Database, id: number, vecAvailable: boole
  * CP-stm-086 audit S4 - the deleted-session cleanup as a step of the background run, instead
  * of one unsliced transaction on maintenance's awaited path. Same selection and the same
  * deletions as `cleanupOrphanedEmbeddings` (sessions gone from OpenCode, and with a project id
- * sessions now in another project; vector, attribution, FTS and metadata rows), done in
- * transactions that end when the slice budget is spent, with a yield between. Locks are taken
- * with a short wait; a busy lock sleeps on the run's back-off.
+ * sessions now in another project; vector, attribution, FTS and metadata rows), done in small
+ * transactions (at most 16 rows or 5 ms of work, Opus recheck S5), one per slice, each of which
+ * first re-tests the session's orphanhood (GPT recheck F09). Locks are taken with a short wait;
+ * a busy lock sleeps on the run's back-off.
  */
 export async function cleanupOrphanedSessionIndexSliced(options: {
   sessionDb: Database;
@@ -2445,10 +2555,23 @@ export async function cleanupOrphanedSessionIndexSliced(options: {
   slicer: SliceController;
   backoff: BusyBackoff;
   chunkRows?: number;
+  /** Opus recheck S5: per-transaction caps (tests; defaults 16 rows, 5 ms). */
+  txMaxRows?: number;
+  txBudgetMs?: number;
+  now?: () => number;
 }): Promise<OrphanCleanupResult> {
   const { sessionDb, samsDb, vecAvailable, projectId, slicer, backoff } = options;
-  const chunkRows = options.chunkRows ?? ORPHAN_CLEANUP_CHUNK_ROWS;
-  const result: OrphanCleanupResult = { orphanSessions: 0, deletedRows: 0, deletedSessions: 0, busyGaveUp: false };
+  const txMaxRows = Math.max(1, options.txMaxRows ?? ORPHAN_CLEANUP_TX_MAX_ROWS);
+  const chunkRows = Math.min(Math.max(1, options.chunkRows ?? ORPHAN_CLEANUP_CHUNK_ROWS), txMaxRows);
+  const txBudgetMs = options.txBudgetMs ?? ORPHAN_CLEANUP_TX_BUDGET_MS;
+  const now = options.now ?? (() => performance.now());
+  const result: OrphanCleanupResult = {
+    orphanSessions: 0, deletedRows: 0, deletedSessions: 0, revivedSessions: 0, busyGaveUp: false,
+  };
+  // Gone from OpenCode, or (with a project id) in another project. As cleanupOrphanedEmbeddings:
+  // SQL `project_id != ?` never matches a NULL project_id.
+  const isOrphan = (row: { project_id: string | null } | undefined | null): boolean =>
+    !row || (!!projectId && row.project_id != null && row.project_id !== projectId);
 
   const samsSessionIds = samsDb.query<{ session_id: string }, []>(
     `SELECT DISTINCT session_id FROM session_message_embeddings`
@@ -2467,14 +2590,15 @@ export async function cleanupOrphanedSessionIndexSliced(options: {
       `SELECT id, project_id FROM session WHERE id IN (${placeholders})`
     ).all(...batch)) present.set(r.id, r.project_id);
     for (const id of batch) {
-      if (!present.has(id)) orphans.push(id);
-      // As cleanupOrphanedEmbeddings: SQL `project_id != ?` never matches a NULL project_id.
-      else if (projectId && present.get(id) != null && present.get(id) !== projectId) orphans.push(id);
+      if (isOrphan(present.has(id) ? { project_id: present.get(id) ?? null } : null)) orphans.push(id);
     }
     await slicer.maybeYield();
   }
   result.orphanSessions = orphans.length;
 
+  const sessionNow = sessionDb.query<{ project_id: string | null }, [string]>(
+    'SELECT project_id FROM session WHERE id = ?'
+  );
   for (const sessionId of orphans) {
     for (;;) {
       if (!tryBeginImmediate(samsDb)) {
@@ -2485,33 +2609,49 @@ export async function cleanupOrphanedSessionIndexSliced(options: {
         continue;
       }
       backoff.succeeded();
+      // GPT recheck F09: the orphan list was built before a yield. Re-test it under the lock, in
+      // every deletion transaction: a session imported back into the project (and indexed by
+      // real time meanwhile) keeps its rows. Synchronous from here to COMMIT: nothing interleaves.
+      let stillOrphan: boolean;
+      try {
+        stillOrphan = isOrphan(sessionNow.get(sessionId));
+      } catch (err) {
+        try { samsDb.exec('ROLLBACK'); } catch { /* already rolled back */ }
+        throw err;
+      }
+      if (!stillOrphan) {
+        samsDb.exec('ROLLBACK'); // our own, empty transaction
+        result.revivedSessions++;
+        break;
+      }
       let deleted = 0;
       let done = false;
+      const txStart = now();
       try {
+        // Opus recheck S5: a small transaction - at most txMaxRows rows or txBudgetMs of work -
+        // so the COMMIT that writes the vec0 deletes' dirty pages stays inside a short slice.
         do {
           const rows = samsDb.query<{ id: number }, [string, number]>(
             `SELECT id FROM session_message_embeddings WHERE session_id = ? LIMIT ?`
-          ).all(sessionId, chunkRows);
+          ).all(sessionId, Math.min(chunkRows, txMaxRows - deleted));
           if (rows.length === 0) {
             done = true;
             break;
           }
           for (const row of rows) deleteSessionIndexRow(samsDb, row.id, vecAvailable);
           deleted += rows.length;
-        } while (!slicer.shouldYield());
+        } while (deleted < txMaxRows && now() - txStart < txBudgetMs && !slicer.shouldYield());
         samsDb.exec('COMMIT');
       } catch (txErr) {
         try { samsDb.exec('ROLLBACK'); } catch { /* already rolled back */ }
         throw txErr;
       }
       result.deletedRows += deleted;
-      if (done) {
-        result.deletedSessions++;
-        break;
-      }
+      if (done) result.deletedSessions++;
+      // One transaction per slice: the commit's cost is part of the slice it ends.
       await slicer.yield();
+      if (done) break;
     }
-    await slicer.maybeYield();
   }
   return result;
 }

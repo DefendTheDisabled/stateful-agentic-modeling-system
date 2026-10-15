@@ -66,7 +66,7 @@ import type { SamsConfig } from './config.js';
 import { createOpenCodeTools } from './tools.js';
 import { createWriteToolConfigHook } from './config-hook.js';
 import { installTemplates, logInstallResults, resolveOpenCodeConfigDir } from './installer.js';
-import { indexSessionPart, createSessionIndexRunner, resolveOpenCodeProjectId, resolveOpenCodeDbPath, getLatestUserAgent, getSessionParentStatus } from '../session/index.js';
+import { indexSessionPart, createRealtimeIndexGate, createSessionIndexRunner, resolveOpenCodeProjectId, resolveOpenCodeDbPath, getLatestUserAgent, getSessionParentStatus } from '../session/index.js';
 import type { SessionIndexRunner } from '../session/index.js';
 import { createOwnerToken, releaseSingleFlightOwner } from '../core/single-flight-registry.js';
 import { backfillStateEntryEmbeddings, reconcileStateEntryEmbeddingStatus } from '../lifecycle/state-entry-backfill.js';
@@ -1017,6 +1017,24 @@ function computeSystemInstructions(
   return instructions;
 }
 
+/**
+ * CP-stm-086 GPT recheck F08: the real-time indexing gate the event hooks apply (CP-040
+ * project ownership; pipeline not `v2-suspected`; instance not disposed), as a function a
+ * delayed busy retry re-runs before it touches either database.
+ */
+function realtimeRetryGate(state: SAMSPluginState, sessionId: string): () => boolean {
+  const sessionDb = state.sessionDb;
+  if (!sessionDb) return () => false;
+  return createRealtimeIndexGate({
+    sessionDb,
+    opencodeProjectId: state.opencodeProjectId,
+    sessionId,
+    isActive: () => !state.backgroundAbort?.signal.aborted
+      && !!state.db
+      && state.sessionPipeline.status !== 'v2-suspected',
+  });
+}
+
 // ─── Hook Registration (shared between plugin formats) ──────
 
 /**
@@ -1121,6 +1139,7 @@ function registerHooks(
               },
               embeddingProvider: state.embeddingProvider,
               vecAvailable: state.vecAvailable,
+              eligible: realtimeRetryGate(state, part.sessionID ?? ''),
             }).catch((err: unknown) => {
               samsDebug.warn('plugin', 'Real-time session indexing error (non-fatal)', {
                 error: err instanceof Error ? err.message : String(err),
@@ -1469,6 +1488,7 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
             },
             embeddingProvider: state.embeddingProvider,
             vecAvailable: state.vecAvailable,
+            eligible: realtimeRetryGate(state, part.sessionID ?? ''),
           }).catch((err: unknown) => {
             samsDebug.warn('plugin', 'Real-time session indexing error (non-fatal)', {
               error: err instanceof Error ? err.message : String(err),

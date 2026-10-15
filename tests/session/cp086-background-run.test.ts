@@ -15,11 +15,13 @@ import {
   embedPendingChunks,
   drainPendingSessionEmbeddings,
   reconcileMissingSessionMessages,
+  cleanupOrphanedSessionIndexSliced,
+  indexSessionPart,
   SESSION_EMBEDDING_CURSOR_KEY,
   SESSION_EMBEDDING_CURSOR_ID_KEY,
 } from '../../src/session/session-embeddings.js';
 import { createSessionIndexRunner, SESSION_INDEX_LAST_RUN_KEY, type SessionIndexRunSummary } from '../../src/session/session-index-run.js';
-import { createSliceController } from '../../src/session/background-slice.js';
+import { createBusyBackoff, createSliceController } from '../../src/session/background-slice.js';
 import {
   createOwnerToken,
   tryAcquireSingleFlight,
@@ -929,6 +931,92 @@ describe('CP-stm-086 audit S4 - orphan cleanup is a sliced step of the run', () 
     await runner.whenIdle();
     expect(rowsOf('ses_gone')).toBe(0);
     expect(calls).toEqual([['maintenance', undefined]]);
+  });
+
+  test('Opus recheck S5: each cleanup transaction deletes at most 16 rows, so its COMMIT stays in a short slice', async () => {
+    // Count the rows each COMMIT covers: a TEMP trigger counts deletions, a wrapper on exec
+    // reads and resets the count at every COMMIT. 97073fb/d19d873 deleted a whole 30-row
+    // session per transaction under a generous slice budget.
+    samsDb.exec(`
+      CREATE TEMP TABLE cp086_deleted (n INTEGER NOT NULL);
+      INSERT INTO cp086_deleted (n) VALUES (0);
+      CREATE TEMP TRIGGER cp086_count_delete AFTER DELETE ON main.session_message_embeddings
+      BEGIN UPDATE cp086_deleted SET n = n + 1; END;`);
+    const perCommit: number[] = [];
+    const exec = samsDb.exec.bind(samsDb);
+    (samsDb as unknown as { exec: (sql: string) => unknown }).exec = (sql: string) => {
+      const r = exec(sql);
+      if (sql === 'COMMIT') {
+        perCommit.push(samsDb.query<{ n: number }, []>('SELECT n FROM cp086_deleted').get()!.n);
+        exec('UPDATE cp086_deleted SET n = 0');
+      }
+      return r;
+    };
+    try {
+      const slicer = createSliceController({ budgetMs: 10_000 }); // the slice budget never ends a transaction here
+      const result = await cleanupOrphanedSessionIndexSliced({
+        sessionDb, samsDb, vecAvailable: VEC_AVAILABLE, projectId: PROJECT_IDS.MAIN, slicer, backoff: createBusyBackoff(slicer),
+      });
+      expect(result).toMatchObject({ orphanSessions: 2, deletedRows: 60, deletedSessions: 2, busyGaveUp: false });
+      expect(perCommit.reduce((a, b) => a + b, 0)).toBe(60);
+      expect(Math.max(...perCommit)).toBeLessThanOrEqual(16);
+      expect(slicer.finish().slices).toBeGreaterThanOrEqual(4); // one transaction per slice
+    } finally {
+      (samsDb as unknown as { exec: (sql: string) => unknown }).exec = exec;
+    }
+    expect([rowsOf('ses_gone'), rowsOf('ses_moved'), rowsOf('ses_keep')]).toEqual([0, 0, 30]);
+  });
+
+  describe('GPT recheck F09 - orphanhood is re-tested in every deletion transaction', () => {
+    /**
+     * Cleanup with a slicer whose yields run `onYield` (at most once, when `when()` holds): the
+     * moved session is imported back into the project and real time indexes a fresh message.
+     */
+    const cleanupWithRehome = async (when: (yieldNo: number) => boolean) => {
+      let fired = false;
+      let yieldNo = 0;
+      const slicer = createSliceController({
+        budgetMs: 0.001, // every maybeYield yields
+        sleep: async () => {
+          yieldNo++;
+          if (fired || !when(yieldNo)) return;
+          fired = true;
+          sessionDb.prepare('UPDATE session SET project_id = ? WHERE id = ?').run(PROJECT_IDS.MAIN, 'ses_moved');
+          insertTextMessage(sessionDb, 'ses_moved', 'ses_moved_new', 'user', 9_000, 'written after the re-home');
+          await indexSessionPart({
+            samsDb, sessionDb, embeddingProvider: null, vecAvailable: false,
+            part: { id: 'part_ses_moved_new', sessionID: 'ses_moved', messageID: 'ses_moved_new', type: 'text', text: 'written after the re-home' },
+          } as Parameters<typeof indexSessionPart>[0]);
+        },
+      });
+      const result = await cleanupOrphanedSessionIndexSliced({
+        sessionDb, samsDb, vecAvailable: VEC_AVAILABLE, projectId: PROJECT_IDS.MAIN, slicer, backoff: createBusyBackoff(slicer),
+      });
+      return { fired, result };
+    };
+
+    test('re-homed after discovery, before its first deletion: every row stays, the fresh one too', async () => {
+      // Yield 1 follows the session list, yield 2 the orphan lookup; deletions start after it.
+      const { fired, result } = await cleanupWithRehome(n => n === 2);
+      expect(fired).toBe(true);
+      expect(rowsOf('ses_moved')).toBe(31);
+      expect(rowsOf('ses_gone')).toBe(0); // the still-gone session is cleaned as before
+      expect(result).toMatchObject({ orphanSessions: 2, deletedSessions: 1, revivedSessions: 1, deletedRows: 30 });
+    });
+
+    test('re-homed between two deletion transactions: the rest stays, the fresh row too', async () => {
+      const { fired, result } = await cleanupWithRehome(() => rowsOf('ses_moved') > 0 && rowsOf('ses_moved') < 30);
+      expect(fired).toBe(true);
+      expect(rowsOf('ses_moved')).toBe(30 - 16 + 1); // one 16-row transaction ran before the re-home
+      expect(result).toMatchObject({ deletedSessions: 1, revivedSessions: 1, deletedRows: 30 + 16 });
+    });
+
+    test('CONTROL: still in another project - the session is deleted as before', async () => {
+      const { fired, result } = await cleanupWithRehome(() => false);
+      expect(fired).toBe(false);
+      expect([rowsOf('ses_gone'), rowsOf('ses_moved'), rowsOf('ses_keep')]).toEqual([0, 0, 30]);
+      expect(result).toMatchObject({ deletedSessions: 2, revivedSessions: 0, deletedRows: 60 });
+    });
   });
 });
 

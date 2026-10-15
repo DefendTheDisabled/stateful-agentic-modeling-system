@@ -20,7 +20,9 @@ import {
   processSessionBatch,
   indexSessionPart,
   drainPendingSessionEmbeddings,
+  embedPendingChunks,
   readSessionBatchCursor,
+  createRealtimeIndexGate,
 } from '../../src/session/session-embeddings.js';
 import { createSessionIndexRunner, SESSION_INDEX_LAST_RUN_KEY, type SessionIndexRunSummary } from '../../src/session/session-index-run.js';
 import { createBusyBackoff, createSliceController } from '../../src/session/background-slice.js';
@@ -29,11 +31,30 @@ import { claimBackupMarker } from '../../src/lifecycle/backup.js';
 import { applySchema, applyVecSchema } from '../../src/core/schema.js';
 import { applyConnectionPragmas, loadExtensions } from '../../src/core/database.js';
 import { seedProjectMeta } from '../fixtures/test-helpers.js';
-import { EMBEDDING_DIMENSIONS } from '../../src/constants.js';
+import { EMBEDDING_DIMENSIONS, EMBEDDING_MAX_BATCH_SIZE } from '../../src/constants.js';
 import type { EmbeddingProvider, ReportedEmbeddings } from '../../src/types.js';
 import { createOpenCodeTestDb, ensureSessionFTS, PROJECT_IDS } from './session-test-helpers.js';
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+
+/** Opus recheck C14: drain tests skip visibly without sqlite-vec instead of passing empty. */
+const VEC_AVAILABLE = (() => {
+  const probe = new Database(':memory:');
+  try {
+    return loadExtensions(probe).vecLoaded;
+  } catch {
+    return false;
+  } finally {
+    probe.close();
+  }
+})();
+
+/**
+ * Opus recheck M1: bound on the thread gap when a drain gives its claims back with the lock
+ * held. Row-by-row releases measured 7.3 s at the default 128-claim pass; one statement under
+ * one short wait is ~50 ms.
+ */
+const M1_GAP_BOUND_MS = 300;
 
 /**
  * Bound on any thread gap while the lock is held elsewhere. The old code waited the 5 s busy
@@ -215,6 +236,46 @@ describe('CP-stm-086 audit S2 - writes defer on a busy write lock instead of blo
     expect(indexed()).toBe(1);
   }, 30_000);
 
+  describe('GPT recheck F08 - a busy retry re-runs the hook gate before touching either database', () => {
+    const retryWithGate = async (change: () => void, isActive?: () => boolean) => {
+      const decisions: boolean[] = [];
+      const gate = createRealtimeIndexGate({ sessionDb, opencodeProjectId: PROJECT_IDS.MAIN, sessionId: 'ses_busy_1', isActive });
+      holder.exec('BEGIN IMMEDIATE');
+      const n = await indexSessionPart({
+        samsDb, sessionDb, embeddingProvider: null, vecAvailable: false,
+        part: { id: 'part_msg_busy_1_0', sessionID: 'ses_busy_1', messageID: 'msg_busy_1_0', type: 'text', text: 'trigger' },
+        eligible: () => { const ok = gate(); decisions.push(ok); return ok; },
+      } as Parameters<typeof indexSessionPart>[0]);
+      expect(n).toBe(0);
+      change(); // while the write waits for its first retry (500 ms)
+      holder.exec('COMMIT');
+      for (let i = 0; i < 40 && decisions.length === 0; i++) await sleep(50);
+      await sleep(100); // let a retry that passed the gate finish its write
+      return decisions;
+    };
+
+    test('CONTROL: the session still in the project - the retry passes the gate and indexes', async () => {
+      expect(await retryWithGate(() => {})).toEqual([true]);
+      expect(indexed()).toBe(1);
+    }, 30_000);
+
+    test('re-homed to another project meanwhile: the retry is dropped and nothing is written', async () => {
+      sessionDb.prepare('INSERT INTO project (id, worktree) VALUES (?, ?)').run(PROJECT_IDS.OTHER, '/o');
+      const decisions = await retryWithGate(() => {
+        sessionDb.prepare('UPDATE session SET project_id = ? WHERE id = ?').run(PROJECT_IDS.OTHER, 'ses_busy_1');
+      });
+      expect(decisions).toEqual([false]);
+      expect(indexed()).toBe(0); // d19d873 wrote the other project's text into this sams.db
+    }, 30_000);
+
+    test('disposed or pipeline-ineligible meanwhile: the retry is dropped', async () => {
+      let active = true;
+      const decisions = await retryWithGate(() => { active = false; }, () => active);
+      expect(decisions).toEqual([false]);
+      expect(indexed()).toBe(0);
+    }, 30_000);
+  });
+
   test('the backup marker claim reports busy at once instead of waiting', () => {
     holder.exec('BEGIN IMMEDIATE');
     const t0 = performance.now();
@@ -225,8 +286,7 @@ describe('CP-stm-086 audit S2 - writes defer on a busy write lock instead of blo
     expect(claimBackupMarker(samsDb, 'job-free')).toBe('admitted');
   }, 30_000);
 
-  test('the pending drain: a busy claim and a busy result write both wait, then every vector lands', async () => {
-    if (!vecAvailable) return;
+  test.skipIf(!VEC_AVAILABLE)('the pending drain: a busy claim and a busy result write both wait, then every vector lands', async () => {
     await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN, batchSize: total });
     samsDb.exec("UPDATE session_message_embeddings SET embedding_status = 'pending'");
     const rows = indexed();
@@ -251,8 +311,7 @@ describe('CP-stm-086 audit S2 - writes defer on a busy write lock instead of blo
     expect(samsDb.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM session_message_embeddings WHERE embedding_status = 'complete'").get()!.c).toBe(rows);
   }, 30_000);
 
-  test('GPT F03: a result write busy past its back-off reports no progress, counts the claims it could not release, and the next drain releases them', async () => {
-    if (!vecAvailable) return;
+  test.skipIf(!VEC_AVAILABLE)('GPT F03: a result write busy past its back-off reports no progress, counts the claims it could not release, and the next drain releases them', async () => {
     await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN, batchSize: total });
     samsDb.exec("UPDATE session_message_embeddings SET embedding_status = 'pending'");
     const inProgress = () => samsDb.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM session_message_embeddings WHERE embedding_status = 'in_progress'").get()!.c;
@@ -278,4 +337,40 @@ describe('CP-stm-086 audit S2 - writes defer on a busy write lock instead of blo
     expect(inProgress()).toBe(0); // 97073fb left them in_progress until a window restarted
     expect(next.embedded).toBe(16);
   }, 30_000);
+
+  test.skipIf(!VEC_AVAILABLE)('Opus recheck M1: a give-up at the default pass size releases its claims in one statement - no thread freeze, and the next drain neither', async () => {
+    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN, batchSize: total });
+    samsDb.exec("UPDATE session_message_embeddings SET embedding_status = 'pending'");
+    expect(indexed()).toBeGreaterThan(EMBEDDING_MAX_BATCH_SIZE); // a full default pass is claimed
+    const inProgress = () => samsDb.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM session_message_embeddings WHERE embedding_status = 'in_progress'").get()!.c;
+    const provider = new HoldableProvider();
+    provider.hold();
+    const slicer = createSliceController();
+    const drained = drainPendingSessionEmbeddings({
+      samsDb, embeddingProvider: provider, slicer, maxPasses: 1, // default pass size
+      backoff: createBusyBackoff(slicer, { initialMs: 50, maxMs: 100, maxTotalMs: 300 }),
+    });
+    await provider.entered;
+    holder.exec('BEGIN IMMEDIATE'); // another window holds the lock past the back-off
+    provider.release();
+    const giveUpGap = await measureTickGaps(async () => {
+      const result = await drained;
+      expect(result).toMatchObject({ embedded: 0, busyGaveUp: true, writeFailed: false, claimsStranded: EMBEDDING_MAX_BATCH_SIZE });
+    });
+    expect(giveUpGap).toBeLessThan(M1_GAP_BOUND_MS); // d19d873: ~7,300 ms (128 releases x ~57 ms)
+    expect(inProgress()).toBe(EMBEDDING_MAX_BATCH_SIZE);
+
+    // A message completes while the lock is still held: the real-time drain retries the
+    // stranded set once, finds the lock busy, and claims nothing.
+    const realtimeGap = await measureTickGaps(async () => {
+      expect(await embedPendingChunks(samsDb, provider, 4)).toBe(0);
+    });
+    expect(realtimeGap).toBeLessThan(M1_GAP_BOUND_MS); // d19d873: ~7,300 ms again
+    expect(inProgress()).toBe(EMBEDDING_MAX_BATCH_SIZE);
+
+    holder.exec('COMMIT');
+    const next = await drainPendingSessionEmbeddings({ samsDb, embeddingProvider: provider, slicer: createSliceController(), maxPasses: 1 });
+    expect(inProgress()).toBe(0);
+    expect(next.embedded).toBe(EMBEDDING_MAX_BATCH_SIZE);
+  }, 60_000);
 });

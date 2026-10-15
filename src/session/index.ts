@@ -20,6 +20,7 @@ export {
 export {
   processSessionBatch,
   indexSessionPart,
+  createRealtimeIndexGate,
   reconcileMissingSessionMessages,
   chunkMessage,
   generateContentPreview,
