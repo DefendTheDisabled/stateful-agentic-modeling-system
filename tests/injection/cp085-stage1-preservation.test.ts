@@ -49,6 +49,9 @@ function seed(n: number, priority = 'ALWAYS_LOADED', tokens = 20): number {
       '2026-10-01 00:00:00','2026-10-01 00:00:00','["quasarcue"]')`)
     .run(`test-project:${n}`, `Guide ${n}`, `quasarcue state modelling guide ${n}`, priority, tokens, `Summary ${n}`).lastInsertRowid);
 }
+// Stage 2: `max` is the ADVISORY held-model allotment (B10) and alone decides whether a standing pin is a full
+// delivered body or a yielded navigation line. `cap` only feeds the retired tier1_budget_cap key, which cannot
+// change a selection (pipeline.test.ts); retargeted calls pass 0 for it.
 function select(cap: number, max = 25000, key?: string): Promise<InjectionState> {
   return getContext(db, { session_id: 'current', max_tokens: max }, undefined, undefined, undefined,
     { ...CONFIG_DEFAULTS, tier1_budget_ratio: 1, tier1_budget_cap: cap }, key ? { noticeKey: key } : undefined);
@@ -114,18 +117,22 @@ describe('CP-stm-085 P15–P22 — genuine use versus exposure consumers', () =>
     expect((await identifyArchivalCandidates(db)).map(row => row.entry_id)).not.toContain('test-project:1');
   });
 
-  test('Scenario C keeps the 1.5 eligibility cutoff: display stays at 1.49, real GET crosses it', async () => {
+  test('Scenario C inactivity no longer routes the start: display stays at 1.49, a real GET reaches 1.59, and neither promotes a scored fill', async () => {
     seed(1); seed(2, 'SEARCH_AVAILABLE');
     db.exec(`INSERT INTO project_meta(key,value) VALUES ('last_session_start','2026-09-20 00:00:00')`);
     const before = await select(20, 25000, 'before-use');
-    expect(before.metadata.cold_start_scenario).toBe('C');
+    // B12 retired the scored fill together with Scenario C's inactivity weights and its storage-strength >= 1.5 gate.
+    expect(before.metadata.cold_start_scenario).toBeNull();
     expect(before.tier_1_content.map(row => row.entry_id)).toEqual(['test-project:1']);
     expect(before.tier_2_content).toEqual([]);
     expect(db.query<{ storage_strength: number }, []>('SELECT storage_strength FROM state_entries WHERE id=1').get()!.storage_strength).toBe(1.49);
     const { tools, context } = actualTools();
     await tools.sams_get_state.execute({ entry_ids: ['test-project:2'] }, context);
     const after = await select(20, 25000, 'after-use');
-    expect(after.tier_2_content.map(row => row.entry_id)).toEqual(['test-project:2']);
+    // Crossing the retired 1.5 cutoff promotes nothing: the entry stays navigation (a recent-change line), never a full body.
+    expect(after.tier_2_content).toEqual([]);
+    expect(after.tier_1_content.map(row => row.entry_id)).toEqual(['test-project:1']);
+    expect(after.metadata.represented_entry_ids).toContain('test-project:2');
     expect(db.query<{ storage_strength: number }, []>('SELECT storage_strength FROM state_entries WHERE id=2').get()!.storage_strength).toBeCloseTo(1.59, 8);
   });
 
@@ -159,6 +166,7 @@ describe('CP-stm-085 P31/P32/P35 — held awareness, novelty and marker boundari
     const manager = new SessionManager();
     const context = manager.getOrCreateSession(db, 'current', '/isolated/cp085').context;
     const provider = new MockEmbeddingProvider();
+    // A tiny held-model allotment (max 20) yields the only pin to a navigation line, so nothing is delivered or held.
     const listed = await select(0, 20);
     expect(listed.tier_1_content).toEqual([]);
     expect(db.query<{ n: number }, []>('SELECT COUNT(*) n FROM injection_log').get()!.n).toBe(0);
@@ -166,7 +174,8 @@ describe('CP-stm-085 P31/P32/P35 — held awareness, novelty and marker boundari
     expect(detected.map(row => row.entry_id)).toContain('test-project:1');
     const scored = detected.filter(row => row.id !== first).map(row => ({ ...scoreActivation(row, context), effective_activation: 1 }));
     expect(applyGates(db, scored, context, provider, true).map(row => row.entry_id).sort()).toEqual(['test-project:2', 'test-project:3']);
-    const full = await select(20, 20);
+    // A roomy allotment makes the pin finally full (the retired cap 20 no longer decides): delivered, and held for this session.
+    const full = await select(20, 25000);
     expect(full.tier_1_content.map(row => row.entry_id)).toEqual(['test-project:1']);
     expect(full.tier_2_content).toEqual([]);
     expect(detectStimulus(db, ['quasarcue state modelling'], context).map(row => row.entry_id)).not.toContain('test-project:1');
@@ -176,7 +185,7 @@ describe('CP-stm-085 P31/P32/P35 — held awareness, novelty and marker boundari
 
   test('default-off/all-off remains silent; opt-in trigger/keyword activation logs its own category without start credit', async () => {
     seed(1);
-    await select(0);
+    await select(0, 20); // tiny allotment: the pin is navigation only, so nothing is delivered or held and activation may still surface it
     const context = new SessionManager().getOrCreateSession(db, 'current', '/isolated/cp085').context;
     context.session_injected = true;
     const disabled = await checkActivation(db, 'quasarcue state modelling', 'user', context, undefined, undefined,
@@ -234,12 +243,12 @@ describe('CP-stm-085 P33/P36/P37 — notification and historical delivery channe
     } finally { fed.close(); }
   });
 
-  for (const full of [true, false]) test(`orphan boundary keeps ${full ? 'MAX full-row time' : 'start+1h without rows'} and its strict delta residual`, async () => {
+  for (const full of [true, false]) test(`orphan boundary keeps ${full ? 'MAX full-row time' : 'start+1h without rows'}, and Stage 2 recent changes list the later creation under either boundary`, async () => {
     seed(1);
     db.exec(`UPDATE sessions SET started_at='2026-10-14 08:00:00',last_activity_at='2026-10-14 08:10:00' WHERE id='current'`);
-    await select(full ? 20 : 0, 20);
+    await select(0, full ? 25000 : 20); // B10: the allotment, not the retired cap, decides whether pin 1 is a finally-full delivered body
     db.exec(`UPDATE injection_log SET injected_at='2026-10-14 08:10:00' WHERE session_id='current'`);
-    seed(2, 'ARCHIVE');
+    seed(2, 'SEARCH_AVAILABLE'); // not ARCHIVE: B7 excludes current ARCHIVE entries from recent changes
     db.exec(`UPDATE state_entries SET created_at='2026-10-14 08:30:00',modified_at='2026-10-14 08:30:00' WHERE id=2`);
     expect(new SessionManager().closeOrphanSessions(db)).toBe(1);
     const ended = db.query<{ ended_at: string }, []>(`SELECT ended_at FROM sessions WHERE id='current'`).get()!.ended_at;
@@ -247,7 +256,9 @@ describe('CP-stm-085 P33/P36/P37 — notification and historical delivery channe
     db.exec(`INSERT INTO sessions(id,started_at,last_activity_at,session_index) VALUES ('next','2026-10-14 10:00:00','2026-10-14 12:00:00',26)`);
     const next = await getContext(db, { session_id: 'next' });
     expect(next.metadata.session_boundary).toBe(ended);
-    expect(next.delta_summary!.details.some(row => row.entry_id === 'test-project:2')).toBe(full);
+    // B7 recent changes ignore the previous-session boundary (Stage 1 listed :2 only when the boundary was 08:10).
+    expect(next.delta_summary).toBeNull();
+    expect(next.snapshot!.recent.some(row => row.entry_id === 'test-project:2')).toBe(true);
   });
 
   test('actual backup/readback retains old plain and new confirmed carrier rows plus unique history, without purge', async () => {
