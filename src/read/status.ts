@@ -48,14 +48,19 @@ function sessionIndexLastRun(raw: string | null): ProjectStatusReport['session_i
     if (!['complete', 'error', 'deferred_busy'].includes(run.outcome as string)
       || drain === null || typeof drain !== 'object' || Array.isArray(drain)) return 'unknown';
     const health = drain as Record<string, unknown>;
-    if (typeof health.write_failed !== 'boolean' || !Number.isSafeInteger(health.claims_stranded)
+    if (typeof health.ran !== 'boolean' || typeof health.write_failed !== 'boolean' || !Number.isSafeInteger(health.claims_stranded)
       || (health.claims_stranded as number) < 0) return 'unknown';
+    const steps = run.steps === 'full' || run.steps === 'cleanup_only' ? run.steps : 'unknown';
+    const observation = steps === 'cleanup_only' ? 'Cleanup-only run; indexing health not established.'
+      : !health.ran ? 'Embedding drain not run; indexing health not established.' : null;
     return {
       trigger: run.trigger === 'startup' || run.trigger === 'maintenance' || run.trigger === 'on_demand' ? run.trigger : 'unknown',
-      steps: run.steps === 'full' || run.steps === 'cleanup_only' ? run.steps : 'unknown',
+      steps,
       finished_at: typeof run.finished_at === 'string' ? iso(run.finished_at) ?? 'unknown' : 'unknown',
       outcome: run.outcome as 'complete' | 'error' | 'deferred_busy',
-      drain: { write_failed: health.write_failed, claims_stranded: health.claims_stranded as number },
+      drain: health.ran ? { ran: true, write_failed: health.write_failed, claims_stranded: health.claims_stranded as number }
+        : { ran: false, write_failed: 'not run', claims_stranded: 'not run' },
+      ...(observation ? { observation } : {}),
     };
   } catch { return 'unknown'; }
 }
@@ -157,8 +162,10 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
   if (lastRun === 'unknown') anomalies.push(`Session-index last run unknown: ${lastRunRaw === null ? 'no record' : 'unreadable record'}`);
   else {
     if (lastRun.outcome !== 'complete') anomalies.push(`Last session-index run outcome: ${lastRun.outcome}`);
-    if (lastRun.drain.write_failed) anomalies.push('Last session-index run failed to write embeddings');
-    if (lastRun.drain.claims_stranded > 0) anomalies.push(`Last session-index run left ${lastRun.drain.claims_stranded} stranded claims`);
+    if (lastRun.drain.ran) {
+      if (lastRun.drain.write_failed) anomalies.push('Last session-index run failed to write embeddings');
+      if (lastRun.drain.claims_stranded > 0) anomalies.push(`Last session-index run left ${lastRun.drain.claims_stranded} stranded claims`);
+    }
   }
   let notifications: Record<string, unknown>;
   if (!deps.federationReadDb) notifications = { error: 'Read-only federation connection unavailable' };

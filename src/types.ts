@@ -1454,7 +1454,10 @@ export interface ProjectStatusReport {
       trigger: 'startup' | 'maintenance' | 'on_demand' | 'unknown'; steps: 'full' | 'cleanup_only' | 'unknown';
       /** Normalized UTC timestamp, or the literal 'unknown'. */
       finished_at: string; outcome: 'complete' | 'error' | 'deferred_busy';
-      drain: { write_failed: boolean; claims_stranded: number };
+      drain: { ran: true; write_failed: boolean; claims_stranded: number }
+        | { ran: false; write_failed: 'not run'; claims_stranded: 'not run' };
+      /** Normal partial-run scope, not an anomaly or a reconstruction of an earlier full run. */
+      observation?: string;
     };
   };
   notifications: Record<string, unknown>;
