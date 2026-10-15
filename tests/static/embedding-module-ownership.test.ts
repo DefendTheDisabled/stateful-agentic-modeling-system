@@ -578,9 +578,18 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // getContext; formatStartBlock/formatInjectionPayload call the shared formatStateBlock. No hook,
     // message part or push is added (the diff adds no parts/unshift/push). The file stays uniformly
     // CRLF like its baseline. Previous pin f4e52693…
+    // Re-pinned by CP-stm-086 stage A (SAMS 90b429d, a018678): maintenance receives a
+    // session-index run starter instead of a provider (D7), and `runStartupBackup` launches a
+    // backup Worker it does not await (D8). No hook, message part or payload is added; the
+    // first-reply tests in tests/lifecycle/cp086-backup-worker.test.ts exercise that path.
+    // Integration-3 composes these two parallel re-pins of f4e52693… (CP-stm-085 13afa3aa…,
+    // CP-stm-086 stage A d60ac760…): message.ts is CP-085's file plus exactly CP-086's hunks and
+    // CP-086's file plus exactly CP-085's hunks (zero-context hunk bodies compared both ways),
+    // so no hook, message part, push or payload is added beyond the two reviewed changes. The
+    // file stays uniformly CRLF.
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('13afa3aad78462ace0e0b37a986bfc6391c05a1d3015599a626f9d325bb52b44');
+      .toBe('8ab7d301eef659b554d027188af1aa8ae0967212b47b386d4f7519724bc7ad05');
   });
 
   test('the registered hook set is frozen - none added', () => {

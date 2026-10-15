@@ -791,8 +791,21 @@ export const BACKUP_MAX_AGE_DAYS = 7;
 /** Maximum retained backup files — rotation limit (§9.9) */
 export const BACKUP_MAX_COUNT = 10;
 
-/** Maximum time for backup operation before abort — pre-check guard (§9.9) */
+/**
+ * Carried in BackupConfig.timeoutMs; NOT enforced - no code reads it as a deadline (§9.9).
+ * CP-stm-086 D8 keeps it so: a backup Worker has no whole-job timeout.
+ */
 export const BACKUP_TIMEOUT_MS = 5000;
+
+/**
+ * CP-stm-086 D8 (GPT A3): a `backup_started_at` marker younger than this counts as a job in
+ * flight in some process, and an attempt younger than this with no success recorded since
+ * blocks a new attempt (failure back-off).
+ */
+export const BACKUP_MARKER_MAX_AGE_MS = 30 * 60 * 1000;
+
+/** CP-stm-086 D8: backup temp files older than this are removed, unless their job is known active. */
+export const BACKUP_TEMP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 /** Brotli compression quality for backup files (§9.9, CP-027 Rev 5) */
 export const BACKUP_BROTLI_QUALITY = 6;

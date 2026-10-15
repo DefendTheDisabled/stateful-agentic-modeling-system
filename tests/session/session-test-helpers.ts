@@ -129,7 +129,19 @@ export function createOpenCodeTestDb(): Database {
  *   - msg_012: assistant (build) — 2 text parts (tests concatenation)
  *   Agents: build, oracle | 2 todos
  */
-export function seedOpenCodeData(db: Database): void {
+export function seedOpenCodeData(
+  db: Database,
+  options?: {
+    /**
+     * Seed `msg_s01`, a `system`-role message. Default true: the session_read/session_list
+     * tests use it to prove role filtering. OpenCode's message union has only `user` and
+     * `assistant` (CP-stm-086 E14), and SAMS session-index positions count every message row
+     * (CP-stm-086 D2), so index-position tests seed without it.
+     */
+    includeSystemMessage?: boolean;
+  },
+): void {
+  const includeSystemMessage = options?.includeSystemMessage ?? true;
   // ─── Projects ─────────────────────────────────────────────
   const insertProject = db.prepare(
     'INSERT INTO project (id, worktree) VALUES (?, ?)'
@@ -153,8 +165,10 @@ export function seedOpenCodeData(db: Database): void {
   );
 
   // Session 1: 5 messages (1 system + 4 user/assistant)
-  insertMsg.run('msg_s01', SESSION_IDS.S1, JAN_15_10AM - MIN, JAN_15_10AM - MIN,
-    JSON.stringify({ role: 'system' }));
+  if (includeSystemMessage) {
+    insertMsg.run('msg_s01', SESSION_IDS.S1, JAN_15_10AM - MIN, JAN_15_10AM - MIN,
+      JSON.stringify({ role: 'system' }));
+  }
   insertMsg.run('msg_001', SESSION_IDS.S1, JAN_15_10AM, JAN_15_10AM,
     JSON.stringify({ role: 'user' }));
   insertMsg.run('msg_002', SESSION_IDS.S1, JAN_15_10AM + 5 * MIN, JAN_15_10AM + 5 * MIN,
@@ -196,8 +210,10 @@ export function seedOpenCodeData(db: Database): void {
   );
 
   // System message part (should never appear in sessionRead results)
-  insertPart.run('part_s01', 'msg_s01', SESSION_IDS.S1, JAN_15_10AM - MIN, JAN_15_10AM - MIN,
-    JSON.stringify({ type: 'text', text: 'You are a helpful assistant.' }));
+  if (includeSystemMessage) {
+    insertPart.run('part_s01', 'msg_s01', SESSION_IDS.S1, JAN_15_10AM - MIN, JAN_15_10AM - MIN,
+      JSON.stringify({ type: 'text', text: 'You are a helpful assistant.' }));
+  }
 
   // Session 1 parts
   insertPart.run('part_001', 'msg_001', SESSION_IDS.S1, JAN_15_10AM, JAN_15_10AM,

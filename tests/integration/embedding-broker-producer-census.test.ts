@@ -157,11 +157,15 @@ describe('CP-063 §9.1 item 19(a) — the §2.4 census anchors still resolve', (
     //
     // A FOURTH caller appearing is precisely the staleness this check exists to catch before
     // Phase D depends on the census.
+    //
+    // CP-stm-086 D15 moved the STARTUP caller, unchanged in role, from the timer body in
+    // `plugin/index.ts` into `files/startup.ts` (`runStartupFileBackfill`, started by that
+    // timer through `runFileIndexStartup`). Still three callers: startup, maintenance, watcher.
     const files = callSitesOf('backfillFileEmbeddings').map((s) => s.split(':')[0]!).sort();
     expect(files).toEqual([
+      'src/files/startup.ts',
       'src/files/watcher.ts',
       'src/lifecycle/maintenance.ts',
-      'src/plugin/index.ts',
     ]);
   });
 

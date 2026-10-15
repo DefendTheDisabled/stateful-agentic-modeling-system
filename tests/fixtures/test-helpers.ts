@@ -39,6 +39,38 @@ export function createTestDb(): { db: Database; vecAvailable: boolean } {
 }
 
 /**
+ * CP-stm-086: the same in-memory database with `session_message_embeddings` in the form
+ * every live `sams.db` has — `id INTEGER PRIMARY KEY AUTOINCREMENT`, as migration 2's rebuild
+ * (`core/migrations.ts`) leaves it. `applySchema`'s `CORE_DDL` omits AUTOINCREMENT, so the
+ * plain fixture reuses deleted row ids and the migrated form never does. Session-index
+ * tests that depend on row-id behavior run on both.
+ */
+export function createMigratedSchemaTestDb(): { db: Database; vecAvailable: boolean } {
+  const created = createTestDb();
+  created.db.exec(`
+    CREATE TABLE session_message_embeddings_new (
+      id              INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id      TEXT    NOT NULL,
+      message_index   INTEGER NOT NULL,
+      chunk_index     INTEGER NOT NULL DEFAULT 0,
+      role            TEXT    NOT NULL CHECK (role IN ('user', 'assistant')),
+      content_hash    TEXT    NOT NULL,
+      content_preview TEXT,
+      embedding_status TEXT   NOT NULL DEFAULT 'pending'
+                             CHECK (embedding_status IN ('pending', 'in_progress', 'complete', 'failed', 'skipped')),
+      created_at      TEXT    NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(session_id, message_index, chunk_index)
+    ) STRICT;
+    INSERT INTO session_message_embeddings_new SELECT * FROM session_message_embeddings;
+    DROP TABLE session_message_embeddings;
+    ALTER TABLE session_message_embeddings_new RENAME TO session_message_embeddings;
+    CREATE INDEX IF NOT EXISTS idx_session_msg_embed_status ON session_message_embeddings(embedding_status);
+    CREATE INDEX IF NOT EXISTS idx_session_msg_embed_session ON session_message_embeddings(session_id);
+  `);
+  return created;
+}
+
+/**
  * Insert test entries into the database.
  * Maps TestEntry fields to the state_entries table columns.
  */

@@ -42,12 +42,11 @@ import {
 import type { BackupConfig } from '../lifecycle/backup.js';
 import {
   incrementPrimarySessionCounter,
-  checkAndRunBackup,
-  checkCalendarCeiling,
-  shouldBootstrapBackup,
-  performBackup,
-  checkFederationBackup,
+  evaluateProjectBackupTriggers,
+  evaluateFederationBackupDue,
 } from '../lifecycle/backup.js';
+import { launchBackupJob, type BackupLaunch, type BackupWorkerFactory } from '../lifecycle/backup-launcher.js';
+import { createOwnerToken } from '../core/single-flight-registry.js';
 import { stripSAMSMarkers } from '../activation/stimulus.js';
 import { getContext } from '../injection/pipeline.js';
 import { formatStateBlock, hasInjectionSections } from '../injection/formatting.js';
@@ -77,6 +76,7 @@ import {
   readMigrationStatus,
 } from './lifecycle-authority.js';
 import { isAuthoredUserMessage, isStoredNotice, isUserWrittenTextPart } from '../session/notice-marker.js';
+import type { SessionIndexRunStarter } from '../session/session-index-run.js';
 
 /** CP-stm-076: per-process sequence that makes injection message IDs unique. */
 let injectionMessageSequence = 0;
@@ -222,6 +222,20 @@ export interface MessageHandlerDeps {
   onRuntimeReady?: () => void;
   /** CP-stm-085: host adapter, invoked only inside an already-due eligible selection. */
   acquireConfiguredRoster?: () => Promise<ConfiguredRoster>;
+  /**
+   * CP-stm-086 D7: starts the session-index background run. `plugin/index.ts` binds it to the
+   * BACKGROUND embedding provider; maintenance receives the starter, never a provider.
+   */
+  startSessionIndexRun?: SessionIndexRunStarter | null;
+  /**
+   * CP-stm-086 D8/D14: the plugin instance's owner token and disposal signal. Backup jobs
+   * this handler launches are registered under the owner; aborting the signal terminates
+   * their Workers. Absent (direct construction in tests): a handler-local owner, no signal.
+   */
+  backupOwner?: string;
+  backgroundSignal?: AbortSignal | null;
+  /** CP-stm-086 D8 test seam: replaces the backup Worker factory. */
+  backupWorkerFactory?: BackupWorkerFactory | null;
 }
 
 // ─── MessageHandler ─────────────────────────────────────────
@@ -258,8 +272,14 @@ export class MessageHandler {
    */
   private readonly excludedAgents: Set<string>;
 
+  /** CP-stm-086 D8: owner of the backup jobs this handler launches. */
+  private readonly backupOwner: string;
+  /** CP-stm-086 D8: the most recent backup launch (observability and tests; never awaited). */
+  private lastBackupLaunch: BackupLaunch | null = null;
+
   constructor(deps: MessageHandlerDeps) {
     this.deps = deps;
+    this.backupOwner = deps.backupOwner ?? createOwnerToken('sams-message-handler');
     this.readToolWhitelist = deps.readToolWhitelist ?? new Set(DEFAULT_ACTIVATION_READ_TOOLS);
     this.hookEnabled = deps.hookEnabled ?? true;
     this.excludedAgents = parseExcludedAgents(JSON.stringify(this.deps.resolvedConfig.sams_excluded_agents));
@@ -1056,7 +1076,8 @@ export class MessageHandler {
     }
     if (context.samsSessionStartupCompleted) return;
     context.samsSessionStartupCompleted = true;
-    await this.runStartupBackup(context);
+    // CP-stm-086 D8: launches a backup Worker when one is due; never awaited.
+    this.runStartupBackup(context);
   }
 
   /**
@@ -1293,6 +1314,7 @@ export class MessageHandler {
           sessionOrphanCloser: this.deps.sessionManager,  // CP-044
           config: this.deps.resolvedConfig,  // CP-050: passive decay authority
           sessionPipelineStatus: this.deps.sessionPipeline?.status,  // S3: skip session indexing if v2-suspected
+          startSessionIndexRun: this.deps.startSessionIndexRun,  // CP-stm-086 D7
         },
       );
     } catch (err) {
@@ -1302,113 +1324,84 @@ export class MessageHandler {
 
   /**
    * Session-once backup checks after the first selection. Callers own the once-per-session gate.
+   *
+   * CP-stm-086 D8: nothing here waits for a backup. The primary-session counter is still
+   * incremented synchronously; the project triggers (bootstrap, modulo, calendar ceiling,
+   * duplicate guard, change detection) and, independently, the federation triggers (its own
+   * change counter and ceiling) are evaluated from cheap metadata reads; if any part is due,
+   * a non-awaited launcher starts one backup Worker for the due parts (a federation-only job
+   * is possible). CP-027 Rev 5.3: a resumed primary skips the counter increment and the
+   * modulo trigger but keeps bootstrap, the calendar ceiling and federation.
    */
-  private async runStartupBackup(context: SessionContext): Promise<void> {
-    // ─── CP-027: Primary session detection + backup check (fire-and-forget) ─
-    // Runs AFTER injection so it doesn't delay session start.
-    // Non-blocking — errors caught and logged.
-    // CP-027 Rev 5.3: Resumed sessions skip counter increment and modulo trigger,
-    // but still run calendar ceiling and bootstrap (time-based, not count-based).
+  private runStartupBackup(context: SessionContext): void {
     const backupConfig = this.deps.backupConfig;
-    if (backupConfig) {
-      try {
-        const sessionTree = this.deps.sessionManager.getSessionTree();
-        const treeNode = sessionTree.get(context.session_id);
-        const isPrimary = !treeNode?.parentSessionId;
+    if (!backupConfig) return;
+    try {
+      const sessionTree = this.deps.sessionManager.getSessionTree();
+      const treeNode = sessionTree.get(context.session_id);
+      const isPrimary = !treeNode?.parentSessionId;
+      if (!isPrimary) return;
 
-        if (isPrimary) {
-          if (!context.isResumed) {
-            // Genuinely new primary session — full backup logic
-            const primaryCount = incrementPrimarySessionCounter(this.deps.db);
-            samsDebug.debug('backup', 'Primary session detected', {
-              sessionId: context.session_id,
-              primaryCount,
-              backupEnabled: backupConfig.enabled,
-            });
-
-            if (backupConfig.enabled) {
-              const projectRoot = this.deps.projectRoot ?? this.deps.projectPath;
-              const vecAvailable = this.deps.vecAvailable ?? false;
-
-              // Bootstrap check (first backup ever for a DB with entries)
-              if (shouldBootstrapBackup(this.deps.db)) {
-                samsDebug.info('backup', 'Bootstrap backup triggered — first backup for existing DB');
-                await performBackup(
-                  this.deps.db, context.session_index, backupConfig,
-                  projectRoot, vecAvailable, true,
-                );
-              }
-
-              // Modulo trigger
-              if (primaryCount % backupConfig.sessionInterval === 0) {
-                await checkAndRunBackup(
-                  this.deps.db, context.session_index, primaryCount,
-                  backupConfig, projectRoot, vecAvailable,
-                );
-              }
-
-              // Calendar ceiling trigger (independent of modulo)
-              await checkCalendarCeiling(
-                this.deps.db, context.session_index, backupConfig,
-                projectRoot, vecAvailable,
-              );
-
-              // Federation piggyback
-              if (this.deps.federationDb && this.deps.projectRoot) {
-                const fedRoot = this.resolveFederationRoot();
-                if (fedRoot) {
-                  await checkFederationBackup(
-                    this.deps.federationDb, backupConfig, fedRoot,
-                  );
-                }
-              }
-            }
-          } else {
-            // CP-027 Rev 5.3: Resumed session — skip counter increment and modulo trigger
-            // BUT still run calendar ceiling and bootstrap (time-based, not count-based)
-            samsDebug.debug('backup', 'Resumed primary session — skipping counter increment', {
-              sessionId: context.session_id,
-            });
-
-            if (backupConfig.enabled) {
-              const projectRoot = this.deps.projectRoot ?? this.deps.projectPath;
-              const vecAvailable = this.deps.vecAvailable ?? false;
-
-              // Bootstrap check still runs on resumes
-              if (shouldBootstrapBackup(this.deps.db)) {
-                samsDebug.info('backup', 'Bootstrap backup triggered on resumed session');
-                await performBackup(
-                  this.deps.db, context.session_index, backupConfig,
-                  projectRoot, vecAvailable, true,
-                );
-              }
-
-              // Calendar ceiling trigger still runs (time-based)
-              await checkCalendarCeiling(
-                this.deps.db, context.session_index, backupConfig,
-                projectRoot, vecAvailable,
-              );
-
-              // Federation piggyback still runs
-              if (this.deps.federationDb && this.deps.projectRoot) {
-                const fedRoot = this.resolveFederationRoot();
-                if (fedRoot) {
-                  await checkFederationBackup(
-                    this.deps.federationDb, backupConfig, fedRoot,
-                  );
-                }
-              }
-            }
-          }
-        }
-      } catch (err) {
-        samsDebug.warn('message', 'Backup check failed (non-fatal)', {
-          error: err instanceof Error ? err.message : String(err),
+      let primaryCount: number | null = null;
+      if (!context.isResumed) {
+        // Genuinely new primary session — count it
+        primaryCount = incrementPrimarySessionCounter(this.deps.db);
+        samsDebug.debug('backup', 'Primary session detected', {
+          sessionId: context.session_id,
+          primaryCount,
+          backupEnabled: backupConfig.enabled,
+        });
+      } else {
+        samsDebug.debug('backup', 'Resumed primary session — skipping counter increment', {
+          sessionId: context.session_id,
         });
       }
+      if (!backupConfig.enabled) return;
+
+      const projectRoot = this.deps.projectRoot ?? this.deps.projectPath;
+      const vecAvailable = this.deps.vecAvailable ?? false;
+      const project = evaluateProjectBackupTriggers(this.deps.db, context.session_index, primaryCount, backupConfig);
+
+      // Federation piggyback, evaluated independently of the project triggers
+      let federation: { dbPath: string; root: string } | null = null;
+      if (this.deps.federationDb && this.deps.projectRoot) {
+        const fedRoot = this.resolveFederationRoot();
+        if (fedRoot && evaluateFederationBackupDue(this.deps.federationDb, backupConfig).due) {
+          federation = { dbPath: this.deps.federationDb.filename, root: fedRoot };
+        }
+      }
+      if (!project.due && !federation) return;
+
+      const launch = launchBackupJob({
+        db: this.deps.db,
+        owner: this.backupOwner,
+        signal: this.deps.backgroundSignal ?? null,
+        config: backupConfig,
+        project: project.due ? {
+          dbPath: this.deps.db.filename,
+          sessionIndex: context.session_index,
+          force: project.force,
+          projectRoot,
+          vecAvailable,
+          triggers: project.triggers,
+        } : null,
+        federation,
+        workerFactory: this.deps.backupWorkerFactory ?? null,
+      });
+      this.lastBackupLaunch = launch;
+      samsDebug.info('backup', 'Backup launch', {
+        sessionId: context.session_id,
+        status: launch.status,
+        jobId: launch.jobId,
+        parts: launch.parts,
+        triggers: project.triggers,
+      });
+    } catch (err) {
+      samsDebug.warn('message', 'Backup check failed (non-fatal)', {
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
-
   /**
    * CP-stm-078 §4.2: format a stored start block. Unlike the request-only payload, a block is
    * produced even when no entry was selected (P5): it then carries the Available State Index or

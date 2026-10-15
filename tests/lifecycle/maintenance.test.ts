@@ -24,6 +24,23 @@ import {
   DEMOTION_TIMEOUT_DAYS,
 } from '../../src/constants.js';
 import { createOpenCodeTestDb, PROJECT_IDS, seedOpenCodeData } from '../session/session-test-helpers.js';
+import { createSessionIndexRunner } from '../../src/session/session-index-run.js';
+import { createOwnerToken } from '../../src/core/single-flight-registry.js';
+
+/** CP-stm-086 D7: a session-index run bound to this test's databases (no provider, no vec0). */
+function makeSessionIndexRun(db: Database, sessionDb: Database) {
+  const runner = createSessionIndexRunner({
+    samsDb: db,
+    sessionDb,
+    dbPath: `memory-maintenance-${crypto.randomUUID()}`,
+    projectId: PROJECT_IDS.MAIN,
+    vecAvailable: false,
+    embeddingProvider: null,
+    owner: createOwnerToken('maintenance-test'),
+    signal: new AbortController().signal,
+  });
+  return { start: runner.start, whenIdle: runner.whenIdle };
+}
 
 let db: Database;
 
@@ -372,7 +389,10 @@ describe('runProgrammaticMaintenance', () => {
       seedOpenCodeData(sessionDb);
       try {
         expect(db.prepare('SELECT COUNT(*) AS n FROM session_message_embeddings').get()).toEqual({ n: 0 });
-        const result = await runProgrammaticMaintenance(db, 20, { sessionDb, opencodeProjectId: PROJECT_IDS.MAIN, vecAvailable: false, budgetMs: 10_000 });
+        const run = makeSessionIndexRun(db, sessionDb);
+        const result = await runProgrammaticMaintenance(db, 20, { sessionDb, opencodeProjectId: PROJECT_IDS.MAIN, vecAvailable: false, budgetMs: 10_000, startSessionIndexRun: run.start });
+        // CP-stm-086 D7: Task 5 starts the background run and returns; observe its work.
+        await run.whenIdle();
         expect(result.tasks_run.includes('session_indexing_backfill:deferred_state_queue')).toBe(fixture.deferred);
         const indexed = db.prepare('SELECT COUNT(*) AS n FROM session_message_embeddings').get() as { n: number };
         if (fixture.deferred) expect(indexed.n).toBe(0);
@@ -395,7 +415,10 @@ describe('runProgrammaticMaintenance', () => {
     db.prepare('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(id, vector);
     const sessionDb = createOpenCodeTestDb(); seedOpenCodeData(sessionDb);
     try {
-      const result = await runProgrammaticMaintenance(db, 20, { sessionDb, opencodeProjectId: PROJECT_IDS.MAIN, vecAvailable: false, budgetMs: 10_000 });
+      const run = makeSessionIndexRun(db, sessionDb);
+        const result = await runProgrammaticMaintenance(db, 20, { sessionDb, opencodeProjectId: PROJECT_IDS.MAIN, vecAvailable: false, budgetMs: 10_000, startSessionIndexRun: run.start });
+        // CP-stm-086 D7: Task 5 starts the background run and returns; observe its work.
+        await run.whenIdle();
       expect(result.tasks_run).not.toContain('session_indexing_backfill:deferred_state_queue');
       expect((db.prepare('SELECT COUNT(*) AS n FROM session_message_embeddings').get() as { n: number }).n).toBeGreaterThan(0);
     } finally { sessionDb.close(); }
@@ -406,7 +429,10 @@ describe('runProgrammaticMaintenance', () => {
     db.exec('DROP TABLE vec_state_entries');
     const sessionDb = createOpenCodeTestDb(); seedOpenCodeData(sessionDb);
     try {
-      const result = await runProgrammaticMaintenance(db, 20, { sessionDb, opencodeProjectId: PROJECT_IDS.MAIN, vecAvailable: false, budgetMs: 10_000 });
+      const run = makeSessionIndexRun(db, sessionDb);
+        const result = await runProgrammaticMaintenance(db, 20, { sessionDb, opencodeProjectId: PROJECT_IDS.MAIN, vecAvailable: false, budgetMs: 10_000, startSessionIndexRun: run.start });
+        // CP-stm-086 D7: Task 5 starts the background run and returns; observe its work.
+        await run.whenIdle();
       expect(result.tasks_run).not.toContain('session_indexing_backfill:deferred_state_queue');
       expect((db.prepare('SELECT COUNT(*) AS n FROM session_message_embeddings').get() as { n: number }).n).toBeGreaterThan(0);
     } finally { sessionDb.close(); }
