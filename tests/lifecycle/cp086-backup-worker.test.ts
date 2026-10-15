@@ -527,10 +527,13 @@ describe('CP-stm-086 D8 - federation work is independent and serialized by its p
     expect(a.parts).toEqual({ project: 'launched', federation: 'launched' });
     expect(b.parts).toEqual({ project: 'launched', federation: 'in_flight' });
     const [oa, ob] = await settle(Promise.all([a.done, b.done]), 55_000);
+    // Keep the Worker's captured cause on a project-status mismatch; no wait/matcher change.
+    const why = (o: BackupJobOutcome | null): string =>
+      `project error: ${o?.result?.project?.error ?? '(none)'}; job: ${o?.status} ${o?.reason ?? ''}`;
     expect(oa?.result?.federation?.status).toBe('created');
-    expect(oa?.result?.project?.status).toBe('created');
+    expect(oa?.result?.project?.status, why(oa)).toBe('created');
     expect(ob?.result?.federation).toBeUndefined();
-    expect(ob?.result?.project?.status).toBe('created');
+    expect(ob?.result?.project?.status, why(ob)).toBe('created');
     const fedFiles = readdirSync(join(workspace, '.sams', 'backups'));
     expect(fedFiles.filter(f => f.startsWith('federation-backup-') && f.endsWith('.db.br'))).toHaveLength(1);
     expect(fedFiles.some(f => f.endsWith('.tmp'))).toBe(false);

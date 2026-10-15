@@ -27,6 +27,8 @@ const sessionBackfillSkipMarkers = new Set([
   'session_indexing_backfill:skipped_no_project_id',
   'session_indexing_backfill:deferred_state_queue',
   'session_indexing_backfill:skipped_no_session_db',
+  'session_indexing_backfill:skipped_disposed',
+  'session_indexing_backfill:skipped_no_run_starter',
 ]);
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const iso = (time: string | null | undefined): string | null => {
@@ -35,6 +37,28 @@ const iso = (time: string | null | undefined): string | null => {
   const date = new Date(normalized);
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
 };
+
+/** The health projection stays small even when the durable summary lists oversized reads. */
+function sessionIndexLastRun(raw: string | null): ProjectStatusReport['session_index']['last_run'] {
+  if (raw === null) return 'unknown';
+  try {
+    const result: unknown = JSON.parse(raw);
+    if (result === null || typeof result !== 'object' || Array.isArray(result)) return 'unknown';
+    const run = result as Record<string, unknown>, drain = run.drain;
+    if (!['complete', 'error', 'deferred_busy'].includes(run.outcome as string)
+      || drain === null || typeof drain !== 'object' || Array.isArray(drain)) return 'unknown';
+    const health = drain as Record<string, unknown>;
+    if (typeof health.write_failed !== 'boolean' || !Number.isSafeInteger(health.claims_stranded)
+      || (health.claims_stranded as number) < 0) return 'unknown';
+    return {
+      trigger: run.trigger === 'startup' || run.trigger === 'maintenance' || run.trigger === 'on_demand' ? run.trigger : 'unknown',
+      steps: run.steps === 'full' || run.steps === 'cleanup_only' ? run.steps : 'unknown',
+      finished_at: typeof run.finished_at === 'string' ? iso(run.finished_at) ?? 'unknown' : 'unknown',
+      outcome: run.outcome as 'complete' | 'error' | 'deferred_busy',
+      drain: { write_failed: health.write_failed, claims_stranded: health.claims_stranded as number },
+    };
+  } catch { return 'unknown'; }
+}
 
 export async function getStatus(deps: StatusDeps, input: StatusInput): Promise<{ projects: Array<ProjectStatusReport | { project: string; error: string }> }> {
   const localMeta = deps.readDb.query<{ key: string; value: string }, []>(
@@ -128,6 +152,14 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
       if (result.budget_exceeded) anomalies.push('Last maintenance run exceeded its budget');
     } catch (error) { maintenance = { error: message(error) }; }
   }
+  // Reuse the metadata snapshot already loaded above: no extra statement or query-cache slot.
+  const lastRunRaw = value('session_index_last_run'), lastRun = sessionIndexLastRun(lastRunRaw);
+  if (lastRun === 'unknown') anomalies.push(`Session-index last run unknown: ${lastRunRaw === null ? 'no record' : 'unreadable record'}`);
+  else {
+    if (lastRun.outcome !== 'complete') anomalies.push(`Last session-index run outcome: ${lastRun.outcome}`);
+    if (lastRun.drain.write_failed) anomalies.push('Last session-index run failed to write embeddings');
+    if (lastRun.drain.claims_stranded > 0) anomalies.push(`Last session-index run left ${lastRun.drain.claims_stranded} stranded claims`);
+  }
   let notifications: Record<string, unknown>;
   if (!deps.federationReadDb) notifications = { error: 'Read-only federation connection unavailable' };
   else {
@@ -148,7 +180,7 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
     state_entries: { by_embedding_status: stateCounts, complete_without_vector: missing, ...(vectorError ? { vector_error: vectorError } : {}),
       session_numbers_ahead: sessionNumbersAhead, ...(sessionNumbersError ? { session_numbers_error: sessionNumbersError } : {}) },
     maintenance, session_index: { session_embedding_cursor: value('session_embedding_cursor'),
-      session_reconciliation_cursor: value('session_reconciliation_cursor'), by_embedding_status: sessionCounts },
+      session_reconciliation_cursor: value('session_reconciliation_cursor'), by_embedding_status: sessionCounts, last_run: lastRun },
     notifications, curation: await getMaintenanceCandidates(db), anomalies,
   };
   if (local) {

@@ -311,8 +311,10 @@ export async function runProgrammaticMaintenance(
     if (sessionDb && db) {
       try {
         // CP-stm-086 audit S4: the cleanup is a sliced step of the session-index background
-        // run, not an awaited transaction here. A run Task 5 started (or found running)
-        // already includes it; otherwise (Task 5 deferred) start a cleanup-only run.
+        // run, not an awaited transaction here. A run Task 5 started (maintenance trigger)
+        // includes it. A run Task 5 only found running may be the startup run, which does no
+        // cleanup, and a deferred Task 5 started none: either way ask for a cleanup-only run
+        // and record the starter's answer (`background_running` while a run is in flight).
         if (sessionRunStarted) {
           tasksRun.push('session_orphan_cleanup:in_session_index_run');
         } else if (!options?.opencodeProjectId) {

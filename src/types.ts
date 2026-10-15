@@ -1447,7 +1447,16 @@ export interface ProjectStatusReport {
   state_entries: { by_embedding_status: Record<string, number>; complete_without_vector: number | 'unknown'; vector_error?: string;
     session_numbers_ahead: number | 'unknown'; session_numbers_error?: string };
   maintenance: Record<string, unknown> | 'no record';
-  session_index: { session_embedding_cursor: string | null; session_reconciliation_cursor: string | null; by_embedding_status: Record<string, number> };
+  session_index: {
+    session_embedding_cursor: string | null; session_reconciliation_cursor: string | null; by_embedding_status: Record<string, number>;
+    /** Recorded last-run health, not a claim about a run currently in progress. */
+    last_run: 'unknown' | {
+      trigger: 'startup' | 'maintenance' | 'on_demand' | 'unknown'; steps: 'full' | 'cleanup_only' | 'unknown';
+      /** Normalized UTC timestamp, or the literal 'unknown'. */
+      finished_at: string; outcome: 'complete' | 'error' | 'deferred_busy';
+      drain: { write_failed: boolean; claims_stranded: number };
+    };
+  };
   notifications: Record<string, unknown>;
   curation: CurationReport;
   embedding_service?: 'unknown' | { available: boolean; reason?: string; since?: string };
