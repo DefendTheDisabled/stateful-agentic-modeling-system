@@ -793,7 +793,8 @@ describe('CP-stm-078 §8.1 — new and pre-existing sessions', () => {
     expect(text).toContain('Review deadline 2026-10-01 for the auth design.');
     expect(text).toContain('test-project:7 Search entry (guide)');
     expect(text).not.toContain('Searchable guidance about tokens.');
-    expect(text).toContain('entries="2"');
+    expect(text.match(/^<entry id="/gm)).toHaveLength(2); // CP-stm-088 C7: two full bodies, no count attribute
+    expect(text.split('\n')[0]).not.toContain('entries=');
 
     const rows = logRows('ses_pre');
     const unkeyed = rows.filter(r => r.notice_key === null);
@@ -1545,7 +1546,8 @@ describe('CP-stm-078 §8.12 — empty selection and a new project', () => {
     const handler = makeHandler();
     const admitted = await admit(handler, 'ses_empty', 'Start a new project');
     expect(admitted.notices).toHaveLength(1);
-    expect(admitted.notices[0].text).toMatch(/^<sams:state project="Test Project" selected="\d{4}-\d{2}-\d{2}T[^\"]*Z" entries="0">/);
+    expect(admitted.notices[0].text).toMatch(/^<sams:state project="Test Project" selected="\d{4}-\d{2}-\d{2}T[^\"]*Z">\n/);
+    expect(admitted.notices[0].text).not.toContain('<entry id=');
     await prepare(handler, 'ses_empty');
     expect(eventNotices('ses_empty')).toHaveLength(0);
 
@@ -2272,7 +2274,8 @@ describe('CP-stm-078 — contrasts named necessary by the closure check', () => 
     oc.createSession('ses_nofit');
     const admitted = await admit(handler, 'ses_nofit', 'Review the large note');
     expect(admitted.notices).toHaveLength(1);
-    expect(admitted.notices[0].text).toMatch(/^<sams:state project="Test Project" selected="\d{4}-\d{2}-\d{2}T[^\"]*Z" entries="0">/);
+    expect(admitted.notices[0].text).toMatch(/^<sams:state project="Test Project" selected="\d{4}-\d{2}-\d{2}T[^\"]*Z">\n/);
+    expect(admitted.notices[0].text).not.toContain('<entry id=');
     expect(admitted.notices[0].text).toContain('</sams:state>');
     await prepare(handler, 'ses_nofit');
     expect((await admit(handler, 'ses_nofit', 'Another message')).notices).toHaveLength(0);

@@ -1003,11 +1003,14 @@ describe('MessageHandler — CP-050 injection budget threading', () => {
     const bigText = await injectionTextFor(makeBudgetHandler(25000), 'ses-budget-big');
     const tinyText = await injectionTextFor(makeBudgetHandler(400), 'ses-budget-tiny');
 
-    // A tiny token budget injects strictly less content than a large one — proving
-    // config.injection_max_tokens reached getContext via the handler (not the 25000
-    // constant for both, which is what an unthreaded handler would produce).
+    // The footer states each block's held-model allowance and its measured held model: the configured
+    // budgets reached getContext through the handler (an unthreaded handler would print 25000 for both),
+    // and the tiny allowance yields a strictly smaller held model. (CP-stm-088: whole-block length is not the
+    // oracle; entries cut from recent changes return to the separately budgeted index.)
+    const held = (text: string) => /Held model and recent changes: ([\d.]+) of (\d+) \(advisory/.exec(text);
     expect(bigText.length).toBeGreaterThan(0);
-    expect(tinyText.length).toBeLessThan(bigText.length);
+    expect(held(bigText)?.[2]).toBe('25000'); expect(held(tinyText)?.[2]).toBe('400');
+    expect(Number(held(tinyText)![1])).toBeLessThan(Number(held(bigText)![1]));
   });
 });
 

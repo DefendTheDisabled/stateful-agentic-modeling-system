@@ -4,7 +4,7 @@ description: "Recognize and synthesize state-worthy understanding for persistenc
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Partner-GPT 2026-10-14T22:48-05:00 — CP-stm-085 P7: invoke the single-homed Generic project-status convention; retain checked-limit, index-feedback and no-normalization safeguards.
+Edited by: Partner-Opus 2026-10-15T23:26-05:00 — CP-stm-088 B4: bring agent-derived standing limits with their grounds and origin.
 
 ## Purpose
 
@@ -117,7 +117,7 @@ Metadata vocabulary: `epistemic_status` — `asserted` (default), `hypothesis`, 
 
 ### Session-start Model and Project Status
 
-The session-start snapshot activates purpose/fronts/limits/backbone/collaborators and a ranked index. Include affected grounds/IDs in the ordinary request; State-Manager's **Session-start model curation** defines upkeep, included unless narrowed. Each limit is a separate pinned constraint with a subject naming what it limits, never one shared subject. For the one-time pass arrange another agent's source check of drafted unwritten entries, return corrections, then the checked set is written with **skip_audn:true**. Ordinary new-limit writes first use AUDN/read action; absorbed/suggested same limit is superseded, distinct limit is re-written with **skip_audn:true** under that method. Never reword to pass similarity, merge limits or unpin to merge. Supply actual write dispositions, not assumed creation. Run the pass when few sessions are active where practical; tell the director to expect bounded critical notices/recent changes from the pass, not fetch every limit. Ordinary upkeep is direct; whole-project passes remain separately scoped.
+The session-start snapshot activates purpose/fronts/limits/backbone/collaborators and a ranked index. Include affected grounds/IDs in the ordinary request; State-Manager's **Session-start model curation** defines upkeep, included unless narrowed. Each limit is a separate pinned constraint with a subject naming what it limits, never one shared subject. A limit can come from the user's own decision, the user's approval of an agent's proposal, or agents' derivation from work the user directed where the user's intent is clear: bring an agent-derived limit with its grounds and origin rather than leaving it out for want of a direct statement from the user. For the one-time pass arrange another agent's source check of drafted unwritten entries, return corrections, then the checked set is written with **skip_audn:true**. Ordinary new-limit writes first use AUDN/read action; absorbed/suggested same limit is superseded, distinct limit is re-written with **skip_audn:true** under that method. Never reword to pass similarity, merge limits or unpin to merge. Supply actual write dispositions, not assumed creation. Run the pass when few sessions are active where practical; tell the director to expect bounded critical notices/recent changes from the pass, not fetch every limit. Ordinary upkeep is direct; whole-project passes remain separately scoped.
 
 The status connects open fronts: why each matters, what controls its next step, dependencies, what is settled or open, consequential completions and decisions waiting on the user, with the verified baseline and governing IDs. Preserve whether a claim is verified, inferred or reported, as of when and with what material limits; executor chronology belongs in the supersession reason. The status is not an architecture deep-dive, but explaining a front's controlling dependency belongs in it.
 

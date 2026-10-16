@@ -1,6 +1,6 @@
 /** CP-stm-085: one selection-local read of state and semantic event evidence. No writes. */
 import type { Database } from 'bun:sqlite';
-import type { EntryType, EpistemicStatus, InjectionEntry, ListedInjectionEntry, SnapshotEvent } from '../types.js';
+import type { EntryType, EpistemicStatus, InjectionEntry, LimitOrigin, ListedInjectionEntry, SnapshotEvent } from '../types.js';
 import { ENTRY_TYPES, isActiveEntryType } from '../types.js';
 import { eventAgeDays, eventTimeMs } from '../core/entry-events.js';
 import { findReplacement, type Replacement } from '../core/replacement.js';
@@ -43,6 +43,19 @@ export function isSessionPerformance(row: Pick<SnapshotRow, 'type' | 'section'>)
 
 export function isProfile(row: Pick<SnapshotRow, 'type' | 'section'>): boolean {
   return row.type === 'agent_state' && row.section === 'Performance Patterns';
+}
+
+const ORIGIN_TAGS: ReadonlyMap<string, LimitOrigin> = new Map([
+  ['origin-user', 'user'], ['origin-user-approved', 'user-approved'], ['origin-agent-derived', 'agent-derived'],
+]);
+
+/** CP-stm-088 B2: exactly one distinct exact `origin-*` tag names the origin; none or several name nothing. */
+export function limitOrigin(tags: string | null): LimitOrigin | null {
+  let parsed: unknown;
+  try { parsed = JSON.parse(tags ?? '[]'); } catch { return null; }
+  if (!Array.isArray(parsed)) return null;
+  const found = new Set(parsed.flatMap(tag => typeof tag === 'string' && ORIGIN_TAGS.has(tag) ? [ORIGIN_TAGS.get(tag)!] : []));
+  return found.size === 1 ? [...found][0] : null;
 }
 
 export function isCurrentStartRow(row: SnapshotRow): boolean {

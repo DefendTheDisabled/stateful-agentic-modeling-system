@@ -3,7 +3,7 @@ import type { Database } from 'bun:sqlite';
 import type { ConfiguredRoster, InjectionState } from '../../src/types.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { getContext } from '../../src/injection/pipeline.js';
-import { formatStateBlock, hasInjectionSections, measureStateBlock } from '../../src/injection/formatting.js';
+import { formatStateBlock, hasInjectionSections, measureStateBlock, LIMIT_FRAMING } from '../../src/injection/formatting.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { computeContentHash } from '../../src/injection/anti-feedback.js';
 import { computeObservedRevision } from '../../src/injection/revision.js';
@@ -73,8 +73,9 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
     expect(headings).toEqual(['The project', 'Standing decisions and limits', 'How the project works', 'Standing pins', 'Recent changes']);
     expect(block).not.toContain('Available State Index'); expect(block).not.toContain('## Project Identity');
     expect(block).toContain('**Open questions on authority**');
-    expect(block.match(/Standing decisions the user has made/g)).toHaveLength(1);
-    expect(block).toContain('### p:5 · Same title\nhypothesis\nSummary: Summary 5\n<entry id="p:5">');
+    // CP-stm-088 B1/C5: the framing names the three origins once; qualifiers sit in the limit heading.
+    expect(block.split(LIMIT_FRAMING)).toHaveLength(2);
+    expect(block).toContain('### p:5 · Same title · hypothesis\nSummary: Summary 5\n<entry id="p:5">');
     expect(block).not.toContain('### p:5 · Same title · constraint');
     const logged = db.query<{ state_entry_id: number; still_in_context: number }, []>('SELECT state_entry_id,still_in_context FROM injection_log').all();
     expect(logged).toHaveLength(7); expect(logged.every(row => row.still_in_context === 0)).toBe(true);
@@ -124,7 +125,7 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
     const entry = state.tier_1_content.find(entry => entry.entry_id === 'p:1')!;
     expect(entry.content).toBe(body); expect(entry.canonical_hash).toBe(computeContentHash(body));
     expect(entry.observed_revision).toBe(computeObservedRevision(body, 'disputed', null));
-    expect(block).toContain('### p:1 · Title 1\ndisputed · confidence 0.7\nSummary: Summary 1\nSource check:');
+    expect(block).toContain('### p:1 · Title 1 · disputed · confidence 0.7\nSummary: Summary 1\nSource check:');
     expect(block.indexOf('Source check: other:43')).toBeLessThan(block.indexOf('<entry id="p:1">'));
     expect(block).toContain(body.replaceAll('</entry', '<\\/entry'));
     expect(db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM injection_log').get()!.n).toBe(1);
@@ -249,7 +250,10 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
     seed(1, { type: 'project_state', section: 'project-status', content: body });
     seed(2, { priority: 'ALWAYS_LOADED', content: '' });
     const state = await select(); const block = formatStateBlock(state);
-    expect(block).toContain('entries="2"'); expect(block).toContain(body.replaceAll('</entry', '<\\/entry'));
+    // CP-stm-088 C7: the wrapper carries no count; the plan's two full bodies are the two containers.
+    expect(block).toStartWith(`<sams:state project="p" selected="${T}">\n`);
+    expect(state.tier_1_content).toHaveLength(2); expect(block.match(/^<entry id="p:\d+">$/gm)).toHaveLength(2);
+    expect(block).toContain(body.replaceAll('</entry', '<\\/entry'));
     expect(block).toContain('<entry id="p:2">\n\n</entry>');
     expect(block).not.toContain('\n---\n*SAMS snapshot complete');
     expect(state.metadata.tokens_used).toBe(block.length / 4);
@@ -360,7 +364,8 @@ describe('CP085 B5/B6/B7/B10/B14/B15 — proportions, events, charges and presen
     expect(state.metadata.cold_start).toBe(true); expect(hasInjectionSections(state)).toBe(true);
     expect(state.metadata.scoring_mode).toBe('base'); expect(state.metadata.cold_start_scenario).toBeNull();
     expect(state.tier_2_content).toEqual([]); expect(state.available_state_index).toEqual([]); expect(state.top_tags).toBe('');
-    const block = formatStateBlock(state); expect(block).toContain('entries="0"'); expect(block).not.toContain('<entry id=');
+    const block = formatStateBlock(state); expect(block).toStartWith(`<sams:state project="p" selected="${T}">\n`);
+    expect(block).not.toContain('entries='); expect(block).not.toContain('<entry id=');
     expect(block).toContain('This project has no current entry yet for: project identity, project status, standing decisions.');
     formatStateBlock(state); expect(query.mock.calls).toHaveLength(count);
     const sql = query.mock.calls.map(call => String(call[0])).join('\n');

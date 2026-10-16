@@ -74,9 +74,14 @@ export interface StartIndexEvidence {
   days: ActiveDays;
 }
 
+/**
+ * `restated` (CP-stm-088 A1): per owner, the display addresses whose binding content that owner restates
+ * (a standing decision's checked source citations); those addresses add no cited vote from that owner.
+ */
 export function readStartIndexEvidence(
   db: Database, data: SnapshotData, universe: SnapshotRow[], owners: SnapshotRow[], project: string,
   query: Float32Array | null, ratings: Map<number, RatingEvidence[]>, days: ActiveDays,
+  restated: ReadonlyMap<string, ReadonlySet<string>> = new Map(),
 ): StartIndexEvidence {
   const cosines = new Map<number, number>();
   if (query) {
@@ -95,7 +100,8 @@ export function readStartIndexEvidence(
   }
   const escaped = project.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const pattern = new RegExp(`(?<![A-Za-z0-9_.-])${escaped}:([1-9][0-9]*)(?![A-Za-z0-9_])`, 'g');
-  const byOwner = owners.map(owner => new Set([...owner.content.matchAll(pattern)].map(match => `${project}:${match[1]}`)));
+  const byOwner = owners.map(owner => new Set([...owner.content.matchAll(pattern)].map(match => `${project}:${match[1]}`)
+    .filter(address => !restated.get(owner.entry_id)?.has(address))));
   const addresses = [...new Set(byOwner.flatMap(ids => [...ids]))];
   const resolved = resolveEntryIds(db, addresses);
   const aliases = new Map(addresses.map((address, i) => [address, resolved[i]]));

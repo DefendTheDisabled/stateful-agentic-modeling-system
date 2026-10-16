@@ -694,9 +694,12 @@ export interface StartIndexEntry extends ListedInjectionEntry {
   reserved: boolean;
 }
 
+/** CP-stm-088 B2: a limit's recorded origin, read from exactly one `origin-*` tag. */
+export type LimitOrigin = 'user' | 'user-approved' | 'agent-derived';
+
 export interface SessionStartSnapshot {
   project: string[];
-  limits: Array<{ entry_id: string; open_question: boolean; source_checks: string[] }>;
+  limits: Array<{ entry_id: string; open_question: boolean; source_checks: string[]; origin: LimitOrigin | null }>;
   backbone: SnapshotRepresentation[];
   roster_status: ConfiguredRoster['status'];
   profiles: SnapshotProfile[];

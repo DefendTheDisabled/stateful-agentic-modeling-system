@@ -1,7 +1,7 @@
 /** Deterministic Mode-1 presentation; raw entries and delivery revisions are never changed. */
 import type {
   InjectionState, InjectionEntry, ListedInjectionEntry, DeltaDetail, AvailableStateEntry,
-  SnapshotRepresentation, StartIndexEntry,
+  SnapshotRepresentation, StartIndexEntry, LimitOrigin, SnapshotEvent,
 } from '../types.js';
 import { isActiveEntryType } from '../types.js';
 
@@ -60,16 +60,30 @@ function containEntryBody(rawBody: string, displayId: string): string {
   return `<entry id="${escapeAttribute(displayId)}">\n${rawBody.replaceAll('</entry', '<\\/entry')}\n</entry>`;
 }
 
-function formatFullEntry(entry: InjectionEntry, projectName: string, short = false, cues: string[] = []): string {
+/** CP-stm-088 B2: the words a limit heading shows for its recorded origin. */
+const ORIGIN_LABELS: Record<LimitOrigin, string> = {
+  'user': 'user decision', 'user-approved': 'user-approved', 'agent-derived': 'agent-derived',
+};
+
+interface FullEntryOptions {
+  /** Limit form (CP-stm-088 C5): ID and title, then origin and qualifiers; no type or age. */
+  limit?: { origin: LimitOrigin | null };
+  /** SAMS-rendered lines between the heading and the entry tag (agent line, source cues). */
+  before?: string[];
+  after?: string[];
+}
+
+function formatFullEntry(entry: InjectionEntry, projectName: string, options: FullEntryOptions = {}): string {
   const displayId = displayEntryId(entry.entry_id, projectName);
-  const heading = `### ${displayId} · ${oneLine(entry.title ?? 'Untitled')}` +
-    (short ? '' : ` · ${entry.type} · ${ageLabel(entry.staleness_days)}${qualifiers(entry)}`);
-  const metadata = short && qualifiers(entry) ? `\n${qualifiers(entry).slice(3)}` : '';
+  const heading = `### ${displayId} · ${oneLine(entry.title ?? 'Untitled')}` + (options.limit
+    ? `${options.limit.origin ? ` · ${ORIGIN_LABELS[options.limit.origin]}` : ''}${qualifiers(entry)}`
+    : ` · ${entry.type} · ${ageLabel(entry.staleness_days)}${qualifiers(entry)}`);
   const summary = (entry.epistemic_status === 'disputed' || entry.epistemic_status === 'hypothesis') &&
     entry.compact_summary_source === 'agent_generated' && entry.compact_summary
     ? `\nSummary: ${oneLine(entry.compact_summary)}` : '';
   const update = entry.injection_reason === 'reintroduction_delta' ? '\n[Updated since last injection]' : '';
-  return `${heading}${metadata}${summary}${update}${cues.map(cue => `\n${cue}`).join('')}\n${containEntryBody(entry.content, displayId)}`;
+  const lines = (values: string[] | undefined) => (values ?? []).map(line => `\n${line}`).join('');
+  return `${heading}${lines(options.before)}${summary}${update}${lines(options.after)}\n${containEntryBody(entry.content, displayId)}`;
 }
 
 export function formatListedEntry(entry: ListedInjectionEntry, projectName: string): string {
@@ -89,7 +103,12 @@ export function formatStartIndexLine(entry: StartIndexEntry, projectName: string
   return `${formatListedEntry(entry, projectName)} (${reasons.join(', ')})`;
 }
 
-const START_INDEX_HEADING = '\n\n## Index\n';
+/** CP-stm-088 C2: fixed legend inside the heading, so the fixed overhead charges it to the firm index. */
+export const START_INDEX_LEGEND = 'Each line ends with why it is listed: match (similar to this session\'s opening message), ' +
+  'cited (named by the identity, status, backbone or a standing pin above), revised Nd ago (its content or status last ' +
+  'changed N days ago), rated useful Nd ago (an agent last rated it useful N days ago), curated (reserved by a curator ' +
+  'for a limited time).';
+const START_INDEX_HEADING = `\n\n## Index\n${START_INDEX_LEGEND}\n`;
 
 export function formatStartIndexOmission(omitted: number): string {
   return `(${omitted} more current entries not listed; search with sams_search.)`;
@@ -192,63 +211,109 @@ function renderBody(state: InjectionState, wholeTokens: number): string {
   return sections.join('\n');
 }
 
-const SNAPSHOT_OPENING = "This is a snapshot of this project's state at session start: its identity and status, standing decisions and limits, how it works, its collaborators, standing pins, recent changes, and an index of further entries ranked for this session. Read any listed ID with sams_get_state; search with sams_search. SAMS may notify you when an entry shown here in full later changes; before relying on a listed line or summary, read its entry.";
-const LIMIT_FRAMING = 'Standing decisions the user has made and the limits they set, each with its scope and source. They inform your judgment: weigh them with your instructions, and when they conflict, raise it with whoever directed you.';
+/** CP-stm-088 C3: the opening names exactly the sections this block contains, in their order. */
+function snapshotOpening(present: string[]): string {
+  const list = present.length <= 2 ? present.join(' and ')
+    : `${present.slice(0, -1).join(', ')}, and ${present.at(-1)}`;
+  const holds = list
+    ? `This is a snapshot of this project's state at session start: ${list}.`
+    : "This is a snapshot of this project's state at session start; it has no current entries to show.";
+  return `${holds} Read any listed ID with sams_get_state; search with sams_search. SAMS may notify you when an entry shown here in full later changes; before relying on a listed line or summary, read its entry.`;
+}
+
+/** CP-stm-088 B1: names the three origins and the labels B2 prints for them. */
+export const LIMIT_FRAMING = 'Standing decisions and the limits they set, each with its scope and source. Each comes from a decision the user made (user decision), an agent\'s proposal the user approved (user-approved), or agents\' derivation from work the user directed, where the user\'s intent is clear (agent-derived); the heading names the origin where one is recorded. They inform your judgment: weigh them with your instructions, and when they conflict, raise it with whoever directed you.';
+
+/** CP-stm-088 C2: defines the change count, shown only when some line carries one. */
+export const RECENT_COUNT_LEGEND = '×N: the entry has N recorded changes, its creation included; the line names the latest.';
+
+/**
+ * CP-stm-088 C1: a replacement row describes the current entry; the retired ID is only the arrow's origin.
+ * A row whose described entry is already shown above, in full or with its summary, says so instead of
+ * repeating the summary; `shown` is updated as rows render, so a repeated destination prints it once.
+ */
+function formatRecentEvent(event: SnapshotEvent, project: string, shown: Set<string>): string {
+  const head = `- ${event.event_at.split('T')[0]} · ${event.event_kind}${event.event_count > 1 ? ` ×${event.event_count}` : ''} · `;
+  const current = event.current_replacement;
+  const described = current ?? event;
+  const summary = shown.has(described.entry_id) ? '(shown above)' : summaryView(described);
+  shown.add(described.entry_id);
+  if (current) {
+    return `${head}${displayEntryId(event.entry_id, project)} → ${displayEntryId(current.entry_id, project)} ` +
+      `${oneLine(current.title ?? 'Untitled')} (${current.type})${qualifiers(current)} — ${summary}`;
+  }
+  const suffix = event.has_replacement_route ? ' (no current successor)' : '';
+  return `${head}${displayEntryId(event.entry_id, project)} ${oneLine(event.title ?? 'Untitled')}${suffix} (${event.type})${qualifiers(event)} — ${summary}`;
+}
+
+/** CP-stm-088 C4: the configured name and models, once per agent. */
+function agentDescriptor(name: string, models: string[]): string {
+  return `${oneLine(name)} — ${models.map(oneLine).join(', ') || 'model configuration unknown'}`;
+}
 
 function renderSnapshotBody(state: InjectionState, wholeTokens: number, modelTokens: number): string {
   const plan = state.snapshot!;
   const meta = state.metadata;
   const project = meta.project_name;
   const full = new Map(fullEntries(state).map(entry => [entry.entry_id, entry]));
-  const representation = (item: SnapshotRepresentation): string => item.kind === 'summary'
-    ? formatListedEntry(item.entry, project) : formatFullEntry(full.get(item.entry_id)!, project);
+  const representation = (item: SnapshotRepresentation, before: string[] = []): string => item.kind === 'summary'
+    ? [formatListedEntry(item.entry, project), ...before].join('\n')
+    : formatFullEntry(full.get(item.entry_id)!, project, { before });
   const section = (heading: string, parts: string[]): string => parts.length ? `\n\n## ${heading}\n${parts.join('\n\n')}` : '';
-  let body = SNAPSHOT_OPENING;
-  body += section('The project', plan.project.map(id => formatFullEntry(full.get(id)!, project)));
+  const present: string[] = [];
+  const add = (phrase: string, text: string): string => { if (text) present.push(phrase); return text; };
+  const missing = meta.missing_model_sections ?? [];
+  const projectPhrase = !missing.includes('identity') && !missing.includes('status') ? 'its identity and status'
+    : !missing.includes('identity') ? 'its identity' : 'its status';
+  let body = add(projectPhrase, section('The project', plan.project.map(id => formatFullEntry(full.get(id)!, project))));
   const limits: string[] = [];
   if (plan.limits.length) limits.push(LIMIT_FRAMING);
   let openQuestions = false;
   for (const limit of plan.limits) {
     if (limit.open_question && !openQuestions) { limits.push('**Open questions on authority**'); openQuestions = true; }
-    limits.push(formatFullEntry(full.get(limit.entry_id)!, project, true, limit.source_checks));
+    limits.push(formatFullEntry(full.get(limit.entry_id)!, project, { limit: { origin: limit.origin }, after: limit.source_checks }));
   }
-  body += section('Standing decisions and limits', limits);
-  body += section('How the project works', plan.backbone.map(representation));
+  body += add('standing decisions and limits', section('Standing decisions and limits', limits));
+  body += add('how it works', section('How the project works', plan.backbone.map(item => representation(item))));
   const collaborators: string[] = [];
   if (plan.roster_status === 'unknown' && plan.profiles.length) {
     collaborators.push('Configured agent membership is unknown; all current collaborator profiles are shown.');
   }
   for (const profile of plan.profiles) {
-    const descriptor = `- ${oneLine(profile.name)} — ${profile.models.map(oneLine).join(', ') || 'model configuration unknown'}`;
     const also = profile.also.map(entry => `also: ${displayEntryId(entry.entry_id, project)} ${oneLine(entry.title ?? 'Untitled')}${qualifiers(entry)}`);
-    collaborators.push([descriptor, representation(profile.representation), ...also].join('\n'));
+    collaborators.push([representation(profile.representation, [`Agent: ${agentDescriptor(profile.name, profile.models)}`]), ...also].join('\n'));
   }
   if (plan.without_profiles.length) {
-    collaborators.push(...plan.without_profiles.map(agent => `- ${oneLine(agent.name)} — ${agent.models.map(oneLine).join(', ')}`));
-    collaborators.push(`Configured agents without a profile: ${plan.without_profiles.map(agent => oneLine(agent.name)).join(', ')}.`);
+    collaborators.push(['Configured agents without a profile:',
+      ...plan.without_profiles.map(agent => `- ${agentDescriptor(agent.name, agent.models)}`)].join('\n'));
   }
   if (plan.session_performance_count > 0 || collaborators.length) collaborators.push(
     `Session Performance records: ${plan.session_performance_count}; search with sams_search using type agent_state and section Session Performance.`,
   );
-  body += section('Collaborators', collaborators);
-  body += section('Standing pins', plan.pins.map(representation));
+  body += add('its collaborators', section('Collaborators', collaborators));
+  body += add('standing pins', section('Standing pins', plan.pins.map(item => representation(item))));
   if (plan.recent.length) {
-    const lines = plan.recent.map(event => {
-      const destination = event.current_replacement;
-      const suffix = destination ? ` → ${event.event_kind === 'merged' ? 'into ' : ''}${displayEntryId(destination.entry_id, project)}`
-        : event.has_replacement_route ? ' (no current successor)' : '';
-      return `- ${event.event_at.split('T')[0]} · ${event.event_kind}${event.event_count > 1 ? ` ×${event.event_count}` : ''} · ${displayEntryId(event.entry_id, project)} ${oneLine(event.title ?? 'Untitled')}${suffix} (${event.type})${qualifiers(event)} — ${summaryView(event)}`;
-    });
-    lines.push(`(${plan.changed_last_seven_days} entries changed in the last 7 days; these ${plan.recent.length} go back to ${plan.recent.at(-1)!.event_at.split('T')[0]})`);
-    body += section('Recent changes', [lines.join('\n')]);
+    // Entries the held model shows above in full or with their summary (also lines show titles only).
+    const shown = new Set<string>([...plan.project, ...plan.limits.map(limit => limit.entry_id),
+      ...[...plan.backbone, ...plan.pins, ...plan.profiles.map(profile => profile.representation)]
+        .map(item => item.kind === 'full' ? item.entry_id : item.entry.entry_id)]);
+    const lines = [
+      ...(plan.recent.some(event => event.event_count > 1) ? [RECENT_COUNT_LEGEND] : []),
+      ...plan.recent.map(event => formatRecentEvent(event, project, shown)),
+      `(${plan.changed_last_seven_days} entries changed in the last 7 days; these ${plan.recent.length} go back to ${plan.recent.at(-1)!.event_at.split('T')[0]})`,
+    ];
+    body += add('recent changes', section('Recent changes', [lines.join('\n')]));
   }
-  body += formatStartIndexSection(plan.index, meta.index_omitted_count ?? 0, project, meta.selected_at!);
-  body += section('Notifications', state.notifications.map(n => `- **[${n.from_project}]** (${n.type}): ${n.content}`));
-  const indexTokens = formatStartIndexSection(plan.index, meta.index_omitted_count ?? 0, project, meta.selected_at!).length / 4;
-  const footer = [`*SAMS snapshot complete. ${wholeTokens.toFixed(2)} rendered tokens (characters ÷ 4). Held model and recent changes: ${modelTokens.toFixed(2)}/${meta.held_model_token_budget}; index: ${indexTokens.toFixed(2)}/${meta.index_token_budget}.*`];
+  const indexSection = formatStartIndexSection(plan.index, meta.index_omitted_count ?? 0, project, meta.selected_at!);
+  body += add('an index of further entries ranked for this session', indexSection);
+  body += add('notifications from other projects',
+    section('Notifications', state.notifications.map(n => `- **[${n.from_project}]** (${n.type}): ${n.content}`)));
+  body = snapshotOpening(present) + body;
+  const indexTokens = indexSection.length / 4;
+  const footer = [`*SAMS snapshot complete. ${wholeTokens.toFixed(2)} rendered tokens (characters ÷ 4). Held model and recent changes: ${modelTokens.toFixed(2)} of ${meta.held_model_token_budget} (advisory: any overage is stated below); index: ${indexTokens.toFixed(2)} of ${meta.index_token_budget} (firm).*`];
   if (modelTokens > (meta.held_model_token_budget ?? 0)) footer.push(`Held-model overage: ${(modelTokens - meta.held_model_token_budget!).toFixed(2)} rendered tokens.`);
   if (meta.yielded_sections?.length) footer.push(`Yielded to summaries: ${meta.yielded_sections.join(', ')}.`);
-  if (meta.missing_model_sections?.length) footer.push(`This project has no current entry yet for: ${meta.missing_model_sections.map(s => s === 'standing decisions' ? s : `project ${s}`).join(', ')}.`);
+  if (missing.length) footer.push(`This project has no current entry yet for: ${missing.map(s => s === 'standing decisions' ? s : `project ${s}`).join(', ')}.`);
   footer.push(`Current entries by kind (ARCHIVE excluded): ${Object.entries(meta.current_entries_by_type ?? {}).map(([kind, count]) => `${kind}: ${count}`).join(', ') || 'none'}.`);
   if (plan.index_state === 'disabled') footer.push('Index disabled: index_token_budget is 0.');
   if (plan.index_state === 'below_floor') footer.push('Index omitted: its allotment cannot fit the heading, footer and one whole line.');
@@ -261,7 +326,8 @@ function renderSnapshotBody(state: InjectionState, wholeTokens: number, modelTok
 }
 
 function wrapBody(state: InjectionState, body: string): string {
-  const open = `<sams:state project="${escapeAttribute(state.metadata.project_name)}" selected="${state.metadata.selected_at ?? ''}" entries="${fullEntries(state).length}">`;
+  // CP-stm-088 C7: no `entries` attribute; a count of full bodies read as the project's entry count.
+  const open = `<sams:state project="${escapeAttribute(state.metadata.project_name)}" selected="${state.metadata.selected_at ?? ''}">`;
   return `${open}\n${body}\n</sams:state>`;
 }
 
