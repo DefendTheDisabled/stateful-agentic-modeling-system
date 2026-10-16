@@ -36,6 +36,15 @@ describe('CP-087 family seam stays private', () => {
     expect(sources.find(s => s.path === 'plugin/config.ts')!.text).not.toMatch(/ranking_family|SEARCH_RANKING_FAMILY/);
   });
 
+  test('Appendix A model-visible text: the B2 opening only for b2c, the A1 tail always, verbatim', async () => {
+    const { SEARCH_RANKING_DESCRIPTION, SEARCH_LABEL_DESCRIPTION } = await import('../../src/plugin/tools.js');
+    const { SEARCH_RANKING_FAMILY } = await import('../../src/constants.js');
+    expect(SEARCH_RANKING_DESCRIPTION).toBe(SEARCH_RANKING_FAMILY === 'b2c'
+      ? 'word, meaning and declared-trigger matches, ranked by meaning similarity, weighted query-term coverage and entry type, confidence and status.'
+      : 'hybrid FTS5+vector search with RRF fusion ranking.');
+    expect(SEARCH_LABEL_DESCRIPTION).toBe(' class is current, record (ARCHIVE priority), ruled_out or retired; overlays lists disputed and/or status_inconsistent when superseded status and invalid_at disagree. Labels describe the entry, not its relevance or rank.');
+  });
+
   test('the frozen coverage kernel is byte-identical to e1060cb (sha256 pinned in the tokenizer identity)', () => {
     const bytes = readFileSync(join(SRC, 'read/search-coverage.ts'));
     const sha = createHash('sha256').update(bytes).digest('hex');

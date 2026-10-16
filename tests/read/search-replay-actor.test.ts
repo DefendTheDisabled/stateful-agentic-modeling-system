@@ -7,6 +7,9 @@ import { buildSearchReplay } from '../../src/read/search-replay.js';
 import { hybridSearch } from '../../src/read/search.js';
 import type { SearchTrace } from '../../src/read/search.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { pinR0FamilyForThisFile } from '../fixtures/cp087-family.js';
+// CP-stm-087: R0-pipeline contract suite; B2c is covered by the cp087-* suites and gate (a).
+pinR0FamilyForThisFile();
 
 const AS_OF = '2000-01-01T00:00:00Z';
 const bound = '2000-01-01 00:00:00';

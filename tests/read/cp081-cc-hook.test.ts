@@ -31,6 +31,9 @@ import { supersedeEntry, writeEntry } from '../../src/write/tools.js';
 import type { SearchInput, SearchOutput, SearchResult, SessionContext, SupersedeInput, WriteInput } from '../../src/types.js';
 import { createTestDb } from '../fixtures/test-helpers.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
+import { pinR0FamilyForThisFile } from '../fixtures/cp087-family.js';
+// CP-stm-087: R0-pipeline contract suite; B2c is covered by the cp087-* suites and gate (a).
+pinR0FamilyForThisFile();
 
 // ─── The oracle: the CP's definitions, written out independently of the production helpers ───────────────────────────────────
 const oS = (cos: number | null): number => (cos === null ? 0 : Math.min(1, Math.max(0, (cos - 0.4) / (0.8 - 0.4))));

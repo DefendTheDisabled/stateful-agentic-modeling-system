@@ -484,8 +484,10 @@ describe('CP081 K3 — the metadata-only search reads each row\'s id with the pa
 
   test('the metadata result rows have exactly their wire fields: epistemic_status for every row, invalid_at and superseded_by only where they apply, and no id', async () => {
     const page = await search(w, METADATA);
-    const base = ['confidence', 'content', 'entry_id', 'epistemic_status', 'project_id', 'section', 'staleness_days', 'title', 'type'];
+    // CP-stm-087 A1 adds class/overlays (always the last two keys) to every result row.
+    const base = ['class', 'confidence', 'content', 'entry_id', 'epistemic_status', 'overlays', 'project_id', 'section', 'staleness_days', 'title', 'type'];
     for (const [id, row] of page.byId) {
+      expect(Object.keys(row).slice(-2)).toEqual(['class', 'overlays']);
       const expected = id === w.x.old || id === w.y.old ? [...base, 'invalid_at', 'superseded_by'] : base;
       expect({ id, keys: Object.keys(row).sort() }).toEqual({ id, keys: expected.sort() });
     }

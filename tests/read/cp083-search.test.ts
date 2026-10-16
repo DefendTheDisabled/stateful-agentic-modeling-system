@@ -16,6 +16,9 @@ import { SessionManager } from '../../src/plugin/session.js';
 import { CONFIG_DEFAULTS, writeEffectiveConfigSnapshot } from '../../src/plugin/config.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import type { SearchInput, SearchResult, FileSearchParams, EmbeddingProvider } from '../../src/types.js';
+import { pinR0FamilyForThisFile } from '../fixtures/cp087-family.js';
+// CP-stm-087: R0-pipeline contract suite; B2c is covered by the cp087-* suites and gate (a).
+pinR0FamilyForThisFile();
 
 const H = 'c0830000-0000-4000-8000-000000000001';
 const A = 'c0830000-0000-4000-8000-000000000002';

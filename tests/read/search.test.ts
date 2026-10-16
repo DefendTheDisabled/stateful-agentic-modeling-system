@@ -20,6 +20,9 @@ import {
   TYPE_BOOSTS,
   RELEVANCE_GATEKEEPER_THRESHOLD, VEC0_MAX_K,
 } from '../../src/constants.js';
+import { pinR0FamilyForThisFile } from '../fixtures/cp087-family.js';
+// CP-stm-087: R0-pipeline contract suite; B2c is covered by the cp087-* suites and gate (a).
+pinR0FamilyForThisFile();
 
 // A reported skip, never a return from an already-running vector test. Each running
 // vector test also asserts its own extension/table/rows, so this probe cannot mask

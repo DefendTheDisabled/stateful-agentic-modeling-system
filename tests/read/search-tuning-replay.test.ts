@@ -9,6 +9,9 @@ import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { TYPE_BOOSTS } from '../../src/constants.js';
 import { effectiveConfidence } from '../../src/utils/scoring-helpers.js';
 import type { SearchInput } from '../../src/types.js';
+import { pinR0FamilyForThisFile } from '../fixtures/cp087-family.js';
+// CP-stm-087: R0-pipeline contract suite; B2c is covered by the cp087-* suites and gate (a).
+pinR0FamilyForThisFile();
 
 const AS_OF = '2000-01-01T00:00:00Z';
 const ctx = { session_index: 25, current_phase: null, project_id: 'cp081' };

@@ -7,6 +7,9 @@ import { hybridSearch } from '../../src/read/search.js';
 import type { SearchTrace } from '../../src/read/search.js';
 import type { SearchInput } from '../../src/types.js';
 import { samsDebug } from '../../src/core/debug.js';
+import { pinR0FamilyForThisFile } from '../fixtures/cp087-family.js';
+// CP-stm-087: R0-pipeline contract suite; B2c is covered by the cp087-* suites and gate (a).
+pinR0FamilyForThisFile();
 
 const QUERY = 'unshared vocabulary';
 const context = { session_index: 25, current_phase: null, project_id: 'cp082-vector' };

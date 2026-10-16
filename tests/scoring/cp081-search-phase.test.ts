@@ -9,6 +9,9 @@ import { buildSearchCTE } from '../../src/scoring/cte.js';
 import { hybridSearch } from '../../src/read/search.js';
 import { createTestDb, cleanupDb, seedProjectMeta } from '../fixtures/test-helpers.js';
 import type { CTEParams } from '../../src/types.js';
+import { pinR0FamilyForThisFile } from '../fixtures/cp087-family.js';
+// CP-stm-087: R0-pipeline contract suite; B2c is covered by the cp087-* suites and gate (a).
+pinR0FamilyForThisFile();
 
 type Fixture = { id: string; section: string | null; tags: string | null; boost: number };
 type Score = { entry_id: string; importance_score: number; current_retrieval_strength: number };

@@ -96,7 +96,9 @@ const C5_TIP = ['superseded_by'];
 function expectKeys(row: Row, ...groups: string[][]): void {
   // A REMOTE metadata-only row has carried `score: undefined` since CP-029 (the merge writes `remoteScore || r.score`
   // over a row that has no score): a pre-existing key with no value, invisible once serialized, not a C5 matter.
-  const keys = Object.keys(row).filter(key => !(key === 'score' && row[key] === undefined));
+  // CP-stm-087 A1: every result now ends with exactly `class`, `overlays`; the C2/C5 groups below cover the rest.
+  expect(Object.keys(row).slice(-2)).toEqual(['class', 'overlays']);
+  const keys = Object.keys(row).filter(key => !(key === 'score' && row[key] === undefined) && key !== 'class' && key !== 'overlays');
   expect(keys.sort()).toEqual([...new Set(groups.flat())].sort());
 }
 

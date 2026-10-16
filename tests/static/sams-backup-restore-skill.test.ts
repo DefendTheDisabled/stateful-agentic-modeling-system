@@ -29,7 +29,9 @@ describe('CP-061 canonical backup and restore guidance', () => {
   test('CP-stm-082 T5: restore guidance states the active-current backfill scope without promising archived vectors or minutes', () => {
     const content = readFileSync(SKILL, 'utf8');
     expect(content).toContain('| In Backup (irreplaceable) | Excluded (generated data) |');
-    expect(content).toContain('**After restore**: State entry keyword search (FTS5) works immediately. Session and file search recover as re-indexing progresses; state semantic recovery follows the backfill scope below. Completion time depends on corpus size and provider availability.');
+    // CP-stm-087 inserts the word-coverage recovery text between the FTS5 sentence and the session/file sentence.
+    expect(content).toContain('**After restore**: State entry keyword search (FTS5) works immediately. Word coverage stays exact but slower (uncached) until rebuilt.');
+    expect(content).toContain('Preserve unique observations; startup and tools never full-build or reinstall. Session and file search recover as re-indexing progresses; state semantic recovery follows the backfill scope below. Completion time depends on corpus size and provider availability.');
     expect(content).toContain('- Embedding backfill regenerates vec0 vectors for current entries of active types. After normal vector-table cleanup, invalidated entries retain state/keyword data but do not regain vectors automatically.');
     expect(content).not.toContain('auto-regenerated on startup');
     expect(content).not.toContain('(typically minutes)');
@@ -43,5 +45,14 @@ describe('CP-061 canonical backup and restore guidance', () => {
     expect(parser.transformSync(script).length).toBeGreaterThan(0);
     // Confusable negative for the same parse path; no restore or CLI imports are executed.
     expect(() => parser.transformSync("console.log('unterminated);")).toThrow();
+  });
+  test('CP-stm-087: observations count toward backup, word coverage is regenerable and rebuilt only by the authorized external procedure', () => {
+    const content = readFileSync(SKILL, 'utf8');
+    expect(content).toContain('backup-relevant changes, including search/fetch observations without a state edit, have not reached a recorded backup. Normal due/rotation rules still apply, not one backup per search.');
+    expect(content).toContain('| `search_observations` + `search_observation_meta`; `search_cov_state` disable intent and the word-match hooks |');
+    expect(content).toContain('`--build-search-coverage`, then `--verify-search-coverage` (READY)');
+    expect(content).toContain('data-only permission does not cover reinstall');
+    expect(content).toContain('- Word coverage follows the authorized external maintenance procedure above, not automatic startup repair.');
+    expect(content).not.toContain("state changes exist that haven't been backed up yet");
   });
 });
