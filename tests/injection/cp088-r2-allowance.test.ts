@@ -259,7 +259,7 @@ describe('CP-stm-088 r2 graded shortening - least important entries first, one a
     expect(state.metadata.standing_decisions_over_share).toBeCloseTo(accounts.limits.used - accounts.limits.minimum, 9);
     const block = formatStateBlock(state);
     expect(block).toContain(`\nStanding decisions take ${accounts.limits.used.toFixed(2)} rendered tokens, more than their minimum share of ` +
-      `${accounts.limits.minimum.toFixed(2)} (30% of the allowance left after this block's opening, footer and notifications); ` +
+      `${accounts.limits.minimum.toFixed(2)} (30% of the room planned for sections after the block's opening, footer and notifications); ` +
       'they are never shortened, so other sections give way when the allowance is full.\n');
     expect(block).toMatch(/\nOver the advisory allowance by [\d.]+ rendered tokens\.\n/);
     // Within its share: no line, zero recorded.
@@ -318,7 +318,8 @@ describe('CP-stm-088 r2 graded shortening - least important entries first, one a
     const state = await select(1200);
     expect(summarized(state.snapshot!.pins)).toEqual(['p:71']);
     const pins = state.metadata.held_sections!.find(a => a.section === 'pins')!;
-    expect(pins.floor).toBeLessThanOrEqual(pins.need);
+    // The floor is the cheapest whole-entry form: p:70 full and p:71 as its summary line, which is what is shown here.
+    expect(pins.floor).toBe(pins.used); expect(pins.floor).toBeLessThan(pins.need);
     expectFinalInvariant(state);
   });
 
@@ -367,9 +368,11 @@ function expectFinalInvariant(state: InjectionState): void {
   const unused = Math.max(0, space - of('project').used - of('limits').used - shortenable.reduce((t, a) => t + a.used, 0));
   for (const a of shortenable) {
     expect(a.used).toBeLessThanOrEqual(a.need + 1e-9);
+    // The restore cost is the section's own measurement: it must be positive and no more than the rest of its full form.
+    if (a.shortened) { expect(a.next_restore).toBeGreaterThan(0); expect(a.used + a.next_restore).toBeLessThanOrEqual(a.need + 1e-9); }
     if (!a.shortened || a.used + a.next_restore > shareMinimum(a) + 1e-9) continue;
     const overShare = shortenable.filter(b => b !== a).reduce((t, b) => t + Math.max(0, b.used - shareMinimum(b)), 0);
-    expect({ section: a.section, restore: a.next_restore, available: unused + overShare, holds: a.next_restore > unused + overShare - 1e-9 })
+    expect({ section: a.section, restore: a.next_restore, available: unused + overShare, holds: a.next_restore > unused + overShare + 1e-9 })
       .toMatchObject({ holds: true });
   }
 }

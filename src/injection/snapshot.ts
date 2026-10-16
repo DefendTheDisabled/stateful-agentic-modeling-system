@@ -254,8 +254,14 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
   const lengths = (choice: Choice) =>
     Object.fromEntries(HELD_SECTIONS.map(key => [key, length(choice, key)])) as Record<HeldSection, number>;
   const fullChoice: Choice = { backbone: new Set(), profiles: new Set(), pins: new Set(), recent: recentFull };
-  const floorChoice: Choice = { backbone: new Set(backboneOrder), profiles: new Set(profileOrder), pins: new Set(pinOrder),
-    recent: recentFloor };
+  // A section's floor is its cheapest whole-entry form: each entry as its summary line where that is shorter than its
+  // full form (entries render independently, so one pass decides each); recent changes at their 10-line floor.
+  const floorChoice: Choice = { backbone: new Set(), profiles: new Set(), pins: new Set(), recent: recentFloor };
+  for (const [key, set, order] of [['backbone', floorChoice.backbone, backboneOrder], ['collaborators', floorChoice.profiles, profileOrder],
+    ['pins', floorChoice.pins, pinOrder]] as const) {
+    let size = length(floorChoice, key);
+    for (const id of order) { set.add(id); const next = length(floorChoice, key); if (next < size) size = next; else set.delete(id); }
+  }
   const need = lengths(fullChoice);
   const floor = lengths(floorChoice);
   const sum = (values: Record<HeldSection, number>) => HELD_SECTIONS.reduce((total, key) => total + values[key], 0);
