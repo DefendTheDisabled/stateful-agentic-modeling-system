@@ -83,7 +83,7 @@ describe('CP-stm-088 B1/B2/C5 - limit framing, origin and qualifiers in the head
     expect(block).toContain('### p:2 · Title 2 · user-approved\n<entry id="p:2">');
     expect(block).toContain('### p:4 · Title 4\n<entry id="p:4">');
     expect(block).toContain('### p:5 · Title 5\n<entry id="p:5">');
-    expect(block).toContain('**Open questions on authority**\n\n### p:3 · Title 3 · agent-derived · hypothesis · confidence 0.5\nSummary: Summary 3\n<entry id="p:3">');
+    expect(block).toContain('**Open questions on authority**\n\n### p:3 · Title 3 · agent-derived · open question · confidence 0.5\nSummary: Summary 3\n<entry id="p:3">');
     // No separate qualifier line remains anywhere in the limits section.
     expect(block).not.toMatch(/\n(hypothesis|confidence 0\.95)( · [^\n]*)?\n/);
   });
@@ -102,7 +102,7 @@ describe('CP-stm-088 C1 - replacement rows describe the current entry once', () 
     expect(block).toContain('· superseded ×2 · p:10 → p:11 New title (decision) · confidence 0.95 — New summary');
     expect(block).toContain('· superseded ×2 · p:12 → p:11 New title (decision) · confidence 0.95 — (shown above)');
     expect(block).toContain('· created · p:13 Title 13 (observation) — (shown above)');
-    expect(block).toContain('· invalidated ×2 · p:14 Gone (observation) — Gone summary');
+    expect(block).toContain('· invalidated ×2 · p:14 Gone (observation) — was: Gone summary');
     for (const absent of ['Old title', 'Old summary', 'Older title', 'confidence 0.4', ' · superseded · ']) expect(block).not.toContain(absent);
     expect(block).toContain(`## Recent changes\n${RECENT_COUNT_LEGEND}\n`);
   });
@@ -123,10 +123,10 @@ describe('CP-stm-088 C2/C3/C6/C7 - legend, opening, footer and wrapper', () => {
     const state = await select(); const block = formatStateBlock(state);
     expect(block).toContain(`\n\n## Index\n${START_INDEX_LEGEND}\n- `);
     expect(block.split(START_INDEX_LEGEND)).toHaveLength(2);
-    const index = block.slice(block.indexOf('\n\n## Index\n'), block.indexOf('\n\n*SAMS snapshot complete.'));
+    const index = block.slice(block.indexOf('\n\n## Index\n'), block.indexOf('\n\n*End of SAMS snapshot:'));
     expect(state.metadata.index_tokens).toBe(index.length / 4);
     expect(block).toStartWith(`<sams:state project="p" selected="${T}">\nThis is a snapshot of this project's state at session start: its status, recent changes, and an index of further entries ranked for this session. Read any listed ID`);
-    expect(block).toMatch(/\*SAMS snapshot complete\. [\d.]+ rendered tokens \(characters ÷ 4\)\. Held model and recent changes: [\d.]+ of 100000 \(advisory: any overage is stated below\); index: [\d.]+ of 8000 \(firm\)\.\*/);
+    expect(block).toMatch(/\*End of SAMS snapshot: [\d.]+ rendered tokens \(characters ÷ 4\)\. Everything except the index: [\d.]+ of 100000 \(advisory; any overage is stated below\)\. Index: [\d.]+ of 8000 \(firm\)\.\*/);
     const off = formatStateBlock(await select({ index: 0 }));
     expect(off).not.toContain(START_INDEX_LEGEND);
     expect(off).toContain('at session start: its status and recent changes. Read any listed ID');
@@ -145,7 +145,7 @@ describe('CP-stm-088 C2/C3/C6/C7 - legend, opening, footer and wrapper', () => {
     fillRecent();
     const state = await select({ roster: { status: 'known', agents: [{ name: 'a', models: ['x/y'] }] } });
     state.notifications.push({ from_project: 'other', type: 'info', content: 'Hello', created_at: T });
-    expect(formatStateBlock(state)).toContain("at session start: its identity and status, standing decisions and limits, how it works, its collaborators, standing pins, recent changes, an index of further entries ranked for this session, and notifications from other projects. Read any listed ID");
+    expect(formatStateBlock(state)).toContain("at session start: its identity and status, standing decisions and limits, how it works, its collaborators, entries kept in view, recent changes, an index of further entries ranked for this session, and notifications from other projects. Read any listed ID");
   });
 });
 
@@ -159,7 +159,7 @@ describe('CP-stm-088 C4 - each collaborator once, with its configured name and m
     expect(full).toContain('### p:1 · Associate-X · agent_state · 13d ago\nAgent: associate-x — a: p/m (max), b: p/n\n<entry id="p:1">');
     expect(full).toContain('</entry>\nalso: p:2 Older X');
     expect(full).not.toContain('- associate-x —');
-    expect(full).toContain("Configured agents without a profile:\n- no-profile — inherits the session's model\n- also-none — p/q\n\nSession Performance records: 0;");
+    expect(full).toContain("Configured agents without a profile:\n- no-profile — inherits the session's model\n- also-none — p/q\n\nSession Performance records (assessments of single sessions): 0;");
     const summary = formatStateBlock(await select({ roster, budget: 1 }));
     expect(summary).toContain('- p:1 · Associate-X · agent_state · 13d ago — Summary 1\nAgent: associate-x — a: p/m (max), b: p/n\nalso: p:2 Older X');
     const unknown = formatStateBlock(await select({ roster: { status: 'unknown' } }));

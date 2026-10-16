@@ -1007,7 +1007,7 @@ describe('MessageHandler — CP-050 injection budget threading', () => {
     // budgets reached getContext through the handler (an unthreaded handler would print 25000 for both),
     // and the tiny allowance yields a strictly smaller held model. (CP-stm-088: whole-block length is not the
     // oracle; entries cut from recent changes return to the separately budgeted index.)
-    const held = (text: string) => /Held model and recent changes: ([\d.]+) of (\d+) \(advisory/.exec(text);
+    const held = (text: string) => /Everything except the index: ([\d.]+) of (\d+) \(advisory/.exec(text);
     expect(bigText.length).toBeGreaterThan(0);
     expect(held(bigText)?.[2]).toBe('25000'); expect(held(tinyText)?.[2]).toBe('400');
     expect(Number(held(tinyText)![1])).toBeLessThan(Number(held(bigText)![1]));

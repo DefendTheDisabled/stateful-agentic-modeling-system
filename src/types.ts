@@ -697,6 +697,26 @@ export interface StartIndexEntry extends ListedInjectionEntry {
 /** CP-stm-088 B2: a limit's recorded origin, read from exactly one `origin-*` tag. */
 export type LimitOrigin = 'user' | 'user-approved' | 'agent-derived';
 
+/** CP-stm-088 r2: the sections that share the held allowance, in priority order. */
+export type HeldSection = 'project' | 'limits' | 'backbone' | 'collaborators' | 'pins' | 'recent';
+
+/** CP-stm-088 r2: how one held section fared in the allowance plan; sizes in rendered tokens. */
+export interface HeldSectionAccount {
+  section: HeldSection;
+  share: number;
+  /** Its guaranteed amount: its share of the room, or its floor when larger; when the never-shortened sections leave too little, lowered (recent changes first, then the others in proportion to their shares) but never below the floor. For never-shortened sections, their share. */
+  minimum: number;
+  allotted: number;
+  need: number;
+  floor: number;
+  used: number;
+  /** Entries (recent changes: lines) the section has, and how many were shortened (lines: cut). */
+  entries: number;
+  shortened: number;
+  /** What the section would need to show its last-shortened entry in full again (or one more line); 0 if none. */
+  next_restore: number;
+}
+
 export interface SessionStartSnapshot {
   project: string[];
   limits: Array<{ entry_id: string; open_question: boolean; source_checks: string[]; origin: LimitOrigin | null }>;
@@ -784,7 +804,12 @@ export interface InjectionMetadata {
   held_model_overage?: number;
   index_token_budget?: number;
   index_tokens?: number;
+  /** Sections with at least one entry shortened to its summary line (legacy names kept for diagnostics). */
   yielded_sections?: string[];
+  /** CP-stm-088 r2: each held section's share-based minimum, allotment, need, floor and use (rendered tokens). */
+  held_sections?: HeldSectionAccount[];
+  /** CP-stm-088 r2: rendered tokens by which standing decisions exceed their share; 0 when within it. */
+  standing_decisions_over_share?: number;
   missing_model_sections?: Array<'identity' | 'status' | 'standing decisions'>;
   current_entries_by_type?: Partial<Record<EntryType, number>>;
   represented_entry_ids?: string[];

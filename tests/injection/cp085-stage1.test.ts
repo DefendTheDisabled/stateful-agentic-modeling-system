@@ -344,8 +344,8 @@ describe('CP-stm-085 A3 / A4 / A5 — full status and no hidden eligible pins', 
     expect(exhausted.metadata.held_model_overage).toBeGreaterThan(0);
     const block = formatStateBlock(exhausted);
     expect(block).toContain('- test-project:2 · Title 2 · observation · 13d ago — Summary 2');
-    expect(block).toContain('Yielded to summaries: standing pins.');
-    expect(block).toContain('Held-model overage:');
+    expect(block).toContain('Shortened to fit the allowance — kept in view: 1 of 1 as summary lines, least recently changed or rated useful first.');
+    expect(block).toContain('Over the advisory allowance by ');
     expect(exhausted.metadata.tokens_used).toBe(block.length / 4);
     expect(exhausted.metadata.held_model_tokens! + exhausted.metadata.index_tokens!).toBe(exhausted.metadata.tokens_used);
   });
@@ -398,7 +398,7 @@ describe('CP-stm-085 A6 / W1 — one frozen wrapper and independent whole-size o
       const variants = Array.from({ length: 17 }, (_, i) => {
         const state = fixture(center - 8 + i);
         const block = formatStateBlock(state);
-        const printed = /complete\. ([\d.]+) rendered tokens/.exec(block)![1]!;
+        const printed = /End of SAMS snapshot: ([\d.]+) rendered tokens/.exec(block)![1]!;
         expect(Number(printed)).toBe(block.length / 4);
         expect(formatStateBlock(state)).toBe(block);
         return { printed, tokens: block.length / 4 };
@@ -417,7 +417,7 @@ describe('CP-stm-085 A6 / W1 — one frozen wrapper and independent whole-size o
     const state = await select();
     const block = formatStateBlock(state);
     expect(block).toContain('<entry id="test-project:1">\nLiteral paragraph\n---\nStill inside the entry\n</entry>');
-    const footerAt = block.indexOf('\n\n*SAMS snapshot complete. ');
+    const footerAt = block.indexOf('\n\n*End of SAMS snapshot: ');
     expect(footerAt).toBeGreaterThan(block.indexOf('</entry>'));
     expect(block.slice(0, footerAt).split('\n').at(-1)).not.toBe('---');
     expect(block.match(/^---$/gm)).toHaveLength(1);
@@ -441,7 +441,7 @@ describe('CP-stm-085 A6 / W1 — one frozen wrapper and independent whole-size o
     expect(block).not.toContain(' session='); expect(block.split('\n')[0]).not.toContain('entries=');
     expect(state.tier_1_content).toHaveLength(1);
     expect(block).toContain('<entry id="test-project:1">\n# Small\n###### Deep\nText\n</entry>');
-    const printed = /complete\. ([\d.]+) rendered tokens/.exec(block)![1]!;
+    const printed = /End of SAMS snapshot: ([\d.]+) rendered tokens/.exec(block)![1]!;
     expect(Number(printed)).toBe(block.length / 4);
     setSystemTime(new Date('2026-12-31T23:59:59Z'));
     expect(formatStateBlock(state)).toBe(block);
@@ -655,7 +655,7 @@ describe('CP-stm-085 R1 / DD18 — verbatim full-body containment, no Markdown p
     const state = await select(undefined, 20);
     const block = formatStateBlock(state);
     expect(block).toContain('Summary: Qualified summary\n<entry id="test-project:1">\n## Status body\n</entry>');
-    expect(block.indexOf('<entry id="test-project:1">')).toBeLessThan(block.indexOf('## Standing pins'));
+    expect(block.indexOf('<entry id="test-project:1">')).toBeLessThan(block.indexOf('## Kept in view'));
     expect(block).toContain('- test-project:2 · Title 2 · observation · 13d ago — Summary 2');
     expect(block).not.toContain('<entry id="test-project:2">');
     expect(block).not.toContain('## Listed only body');

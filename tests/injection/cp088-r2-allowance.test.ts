@@ -1,0 +1,280 @@
+/** CP-stm-088 round 2: minimum shares of the held allowance, graded shortening, and the r2 display fixes. */
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from 'bun:test';
+import type { Database } from 'bun:sqlite';
+import type { ConfiguredRoster, HeldSection, InjectionState, SnapshotRepresentation } from '../../src/types.js';
+import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
+import { getContext } from '../../src/injection/pipeline.js';
+import { formatStateBlock, heldSectionLength } from '../../src/injection/formatting.js';
+import { allotHeldSections, HELD_SHARES, RECENT_FLOOR } from '../../src/injection/snapshot.js';
+import { readAgentActivity } from '../../src/injection/snapshot-data.js';
+import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
+
+const T = '2026-10-14T12:00:00.000Z';
+let db: Database;
+beforeEach(() => {
+  setSystemTime(new Date(T)); db = createTestDb().db; seedProjectMeta(db, 'p');
+  db.exec("UPDATE project_meta SET value = 'p' WHERE key = 'project_name'");
+  db.exec("INSERT INTO sessions(id,started_at,last_activity_at) VALUES ('s','2026-10-14 11:59:00','2026-10-14 11:59:00')");
+});
+afterEach(() => { cleanupDb(db); setSystemTime(); });
+
+function seed(n: number, options: Partial<{
+  type: string; section: string; title: string; content: string; summary: string; status: string;
+  priority: string; subject: string; created: string; invalid: string; parent: number; confidence: number; tags: string[];
+}> = {}): number {
+  return Number(db.prepare(`INSERT INTO state_entries(entry_id,type,section,title,content,compact_summary,metadata,
+    epistemic_status,injection_priority,subject_id,created_at,modified_at,invalid_at,supersedes_id,confidence,tags,actor_type)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'agent')`).run(
+    `p:${n}`, options.type ?? 'observation', options.section ?? null, options.title ?? `Title ${n}`,
+    options.content ?? `Body ${n}`, options.summary ?? `Summary ${n}`, JSON.stringify({ compact_summary_source: 'agent_generated' }),
+    options.status ?? 'asserted', options.priority ?? 'SEARCH_AVAILABLE', options.subject ?? null,
+    options.created ?? '2026-10-01 00:00:00', '2026-10-13 00:00:00', options.invalid ?? null, options.parent ?? null,
+    options.confidence ?? 0.8, options.tags ? JSON.stringify(options.tags) : null,
+  ).lastInsertRowid);
+}
+function session(id: string, agent: string, started: string): void {
+  db.prepare('INSERT INTO sessions(id,started_at,last_activity_at,primary_agent) VALUES (?,?,?,?)').run(id, started, started, agent);
+}
+async function select(budget: number, roster: ConfiguredRoster = { status: 'known', agents: [] }): Promise<InjectionState> {
+  return getContext(db, { session_id: 's', max_tokens: budget }, undefined, undefined, undefined,
+    { ...CONFIG_DEFAULTS, index_token_budget: 0 }, undefined, { roster });
+}
+const id = (item: SnapshotRepresentation) => item.kind === 'full' ? item.entry_id : item.entry.entry_id;
+const summarized = (items: SnapshotRepresentation[]) => items.filter(item => item.kind === 'summary').map(id);
+const sections = (values: Partial<Record<HeldSection, number>>): Record<HeldSection, number> =>
+  ({ project: 0, limits: 0, backbone: 0, collaborators: 0, pins: 0, recent: 0, ...values });
+/** Each budget's shortened set is the first k of `order` (in any display order), growing as the budget falls; some budget is partial. */
+function expectPrefixes(sets: string[][], order: string[]): void {
+  let previous = 0; let partial = false;
+  for (const set of sets) {
+    expect([...set].sort((a, b) => order.indexOf(a) - order.indexOf(b))).toEqual(order.slice(0, set.length));
+    expect(set.length).toBeGreaterThanOrEqual(previous);
+    previous = set.length; partial ||= set.length > 0 && set.length < order.length;
+  }
+  expect(partial).toBe(true);
+}
+const budgets = Array.from({ length: 60 }, (_, i) => 4000 - i * 65);
+
+describe('CP-stm-088 r2 allotHeldSections - minimum shares, spare by priority, never-shortened excess', () => {
+  test('shares are fixed fractions of the room, summing to 1, in priority order', () => {
+    expect(Object.keys(HELD_SHARES)).toEqual(['project', 'limits', 'backbone', 'collaborators', 'pins', 'recent']);
+    expect(Object.values(HELD_SHARES).reduce((a, b) => a + b, 0)).toBeCloseTo(1, 12);
+  });
+
+  test('everything fits: each section is allotted exactly what it needs', () => {
+    const need = sections({ project: 100, limits: 200, backbone: 100, collaborators: 150, pins: 50, recent: 80 });
+    const allot = allotHeldSections(1000, need, sections({}));
+    for (const key of Object.keys(need) as HeldSection[]) expect(allot[key].allotted).toBe(need[key]);
+  });
+
+  test('spare room from a section needing less than its share goes to the next sections still short, in priority order', () => {
+    const need = sections({ project: 100, limits: 200, backbone: 400, collaborators: 400, pins: 0, recent: 50 });
+    const allot = allotHeldSections(1000, need, sections({}));
+    expect(allot.backbone.allotted).toBe(400); expect(allot.collaborators.allotted).toBe(250);
+    expect(allot.pins.allotted).toBe(0); expect(allot.recent.allotted).toBe(50);
+    expect(allot.backbone.minimum).toBeCloseTo(150, 9); expect(allot.collaborators.minimum).toBeCloseTo(200, 9);
+  });
+
+  test('never-shortened excess comes first out of recent changes down to their floor, then the model sections in proportion', () => {
+    const big = { backbone: 1000, collaborators: 1000, pins: 1000, recent: 1000 };
+    const allot = allotHeldSections(1000, sections({ project: 200, limits: 400, ...big }), sections({ recent: 40 }));
+    expect(allot.project.allotted).toBe(200); expect(allot.limits.allotted).toBe(400);
+    expect(allot.limits.minimum).toBe(300);
+    expect(allot.recent.allotted).toBe(40);
+    expect(allot.backbone.allotted).toBeCloseTo(120, 9); expect(allot.collaborators.allotted).toBeCloseTo(160, 9);
+    expect(allot.pins.allotted).toBeCloseTo(80, 9);
+  });
+
+  test('an excess recent changes can absorb alone leaves the model sections their full shares', () => {
+    const allot = allotHeldSections(1000, sections({ project: 150, limits: 320, backbone: 1000, collaborators: 1000, pins: 1000, recent: 1000 }),
+      sections({ recent: 40 }));
+    expect(allot.recent.allotted).toBeCloseTo(80, 9);
+    expect([allot.backbone.allotted, allot.collaborators.allotted, allot.pins.allotted].map(v => Math.round(v * 1e9) / 1e9)).toEqual([150, 200, 100]);
+  });
+
+  test('a section that cannot shrink to its share is raised to its floor from spare room; what is left goes by priority', () => {
+    const allot = allotHeldSections(1000, sections({ project: 100, limits: 200, backbone: 1000, collaborators: 1000, pins: 1000, recent: 1000 }),
+      sections({ collaborators: 300 }));
+    // project and limits use 300 of their 450: collaborators' floor takes 100 of the 150 released, backbone the other 50.
+    expect(allot.collaborators.allotted).toBe(300);
+    expect(allot.pins.allotted).toBeCloseTo(100, 9); expect(allot.recent.allotted).toBeCloseTo(100, 9);
+    expect(allot.backbone.allotted).toBeCloseTo(200, 9);
+  });
+
+  test('floors that do not fit are paid for by recent changes first, then the model sections in proportion', () => {
+    const allot = allotHeldSections(1000, sections({ project: 150, limits: 300, backbone: 1000, collaborators: 1000, pins: 1000, recent: 1000 }),
+      sections({ collaborators: 300, recent: 40 }));
+    // left 550; minimums 150 + 300 (floor) + 100 + 100 = 650: recent gives 60, then backbone and pins 40 in proportion 15:10.
+    expect(allot.collaborators.allotted).toBe(300); expect(allot.recent.allotted).toBeCloseTo(40, 9);
+    expect(allot.backbone.allotted).toBeCloseTo(126, 9); expect(allot.pins.allotted).toBeCloseTo(84, 9);
+  });
+
+  test('no room: never-shortened sections keep their need and the rest sit at their floors', () => {
+    const floor = sections({ backbone: 10, collaborators: 20, pins: 5, recent: 30 });
+    const allot = allotHeldSections(-50, sections({ project: 100, limits: 200, backbone: 90, collaborators: 90, pins: 90, recent: 90 }), floor);
+    expect(allot.project.allotted).toBe(100); expect(allot.limits.allotted).toBe(200); expect(allot.limits.minimum).toBe(0);
+    for (const key of ['backbone', 'collaborators', 'pins', 'recent'] as const) expect(allot[key].allotted).toBe(floor[key]);
+  });
+
+  test('invariants over many inputs: bounds, minimums, spare only after every earlier section is satisfied', () => {
+    let seedValue = 7;
+    const random = () => { seedValue = (seedValue * 1103515245 + 12345) % 2147483648; return seedValue / 2147483648; };
+    const short = ['backbone', 'collaborators', 'pins', 'recent'] as const;
+    for (let i = 0; i < 2000; i++) {
+      const room = Math.round(random() * 30000) - 1000;
+      const need = sections(Object.fromEntries(Object.keys(HELD_SHARES).map(key => [key, Math.round(random() * 12000)])));
+      const floor = sections(Object.fromEntries(short.map(key => [key, Math.round(need[key] * random() * 0.6)])));
+      const allot = allotHeldSections(room, need, floor);
+      const left = Math.max(0, Math.max(0, room) - need.project - need.limits);
+      expect(allot.project.allotted).toBe(need.project); expect(allot.limits.allotted).toBe(need.limits);
+      let earlierSatisfied = true;
+      for (const key of short) {
+        const a = allot[key];
+        expect(a.allotted).toBeLessThanOrEqual(need[key] + 1e-6);
+        expect(a.allotted).toBeGreaterThanOrEqual(Math.min(need[key], a.minimum) - 1e-6);
+        expect(a.minimum).toBeGreaterThanOrEqual(floor[key] - 1e-6);
+        if (a.allotted > Math.min(need[key], a.minimum) + 1e-6) expect(earlierSatisfied).toBe(true);
+        earlierSatisfied &&= a.allotted >= need[key] - 1e-6;
+      }
+      const total = short.reduce((sum, key) => sum + allot[key].allotted, 0);
+      expect(total).toBeLessThanOrEqual(Math.max(left, short.reduce((sum, key) => sum + floor[key], 0)) + 1e-6);
+    }
+  });
+});
+
+describe('CP-stm-088 r2 graded shortening - least important entries first, one at a time, never dropped', () => {
+  test('collaborator profiles shorten least recently active in this project first; never active first of all', async () => {
+    const agents = ['a', 'b', 'c'];
+    for (const [i, name] of agents.entries()) {
+      seed(10 + i, { type: 'agent_state', section: 'Performance Patterns', subject: name, content: 'x'.repeat(3000) });
+    }
+    session('sa', 'a', '2026-10-02 00:00:00'); session('sc1', 'c', '2026-10-03 00:00:00'); session('sc2', 'c', '2026-10-12 00:00:00');
+    session('future', 'b', '2026-10-15 00:00:00'); // after selection: does not count
+    expect(Object.fromEntries(readAgentActivity(db, Date.parse(T)))).toEqual({ a: Date.parse('2026-10-02T00:00:00Z'), c: Date.parse('2026-10-12T00:00:00Z') });
+    const roster: ConfiguredRoster = { status: 'known', agents: agents.map(name => ({ name, models: ['m'] })) };
+    const sets: string[][] = [];
+    for (const budget of budgets) {
+      const state = await select(budget, roster);
+      const short = state.snapshot!.profiles.filter(p => p.representation.kind === 'summary').map(p => p.name);
+      sets.push(short);
+      expect(state.snapshot!.profiles.map(p => p.name)).toEqual(agents); // shortened profiles stay in place
+      const block = formatStateBlock(state);
+      for (const name of agents) expect(block).toContain(`Agent: ${name} — m`);
+      if (short.length) expect(block).toContain(`collaborator profiles: ${short.length} of 3 as summary lines, least recently active in this project first`);
+    }
+    expectPrefixes(sets, ['b', 'a', 'c']);
+  });
+
+  test('standing pins shorten least recently changed or rated useful first', async () => {
+    const big = 'y'.repeat(3000);
+    const old = seed(20, { type: 'guide', priority: 'ALWAYS_LOADED', content: big, created: '2026-09-01 00:00:00' });
+    seed(21, { type: 'guide', priority: 'ALWAYS_LOADED', content: big, created: '2026-09-02 00:00:00' });
+    seed(22, { type: 'constraint', priority: 'ALWAYS_LOADED', content: big, created: '2026-10-10 00:00:00' });
+    db.prepare("INSERT INTO retrieval_feedback(state_entry_id,session_id,useful_score,retrieval_mode,feedback_actor_type,created_at) VALUES (?,?,?,?,'agent',?)")
+      .run(old, 's', 0.9, 'search', '2026-10-13 00:00:00'); // recent use outranks an older change
+    const sets: string[][] = [];
+    for (const budget of budgets) sets.push(summarized((await select(budget)).snapshot!.pins));
+    expectPrefixes(sets, ['p:21', 'p:22', 'p:20']);
+  });
+
+  test('backbone models shorten least cited by the held model first, then oldest', async () => {
+    const big = 'z'.repeat(3000);
+    seed(1, { type: 'project_state', section: 'project-status', content: 'Rests on p:30.' });
+    seed(30, { type: 'working_model', priority: 'ALWAYS_LOADED', content: big, created: '2026-09-01 00:00:00' });
+    seed(31, { type: 'working_model', priority: 'ALWAYS_LOADED', content: big, created: '2026-10-05 00:00:00' });
+    seed(32, { type: 'working_model', priority: 'ALWAYS_LOADED', content: big, created: '2026-09-10 00:00:00' });
+    const sets: string[][] = [];
+    for (const budget of budgets) {
+      const state = await select(budget);
+      sets.push(summarized(state.snapshot!.backbone));
+      expect(state.snapshot!.backbone.map(id)).toEqual(['p:31', 'p:32', 'p:30']); // display order unchanged
+    }
+    expectPrefixes(sets, ['p:32', 'p:31', 'p:30']);
+  });
+
+  test('recent changes keep between 10 and 25 lines and lose their oldest lines first', async () => {
+    for (let n = 100; n < 140; n++) seed(n, { created: `2026-10-13 00:${String(n - 100).padStart(2, '0')}:00`, summary: 'w'.repeat(400) });
+    const counts = new Set<number>();
+    for (const budget of budgets) {
+      const state = await select(budget);
+      const lines = state.snapshot!.recent;
+      expect(lines.length).toBeGreaterThanOrEqual(RECENT_FLOOR); expect(lines.length).toBeLessThanOrEqual(25);
+      expect(lines.map(event => event.entry_id)).toEqual(Array.from({ length: lines.length }, (_, i) => `p:${139 - i}`));
+      counts.add(lines.length);
+    }
+    expect([...counts].some(count => count > RECENT_FLOOR && count < 25)).toBe(true);
+  });
+
+  test('identity, status and standing decisions never shorten; over their share the footer says so and the metadata records it', async () => {
+    seed(1, { type: 'project_state', section: 'project-identity', content: 'i'.repeat(4000) });
+    seed(2, { type: 'project_state', section: 'project-status', content: 's'.repeat(4000) });
+    for (let n = 3; n < 8; n++) seed(n, { type: 'constraint', section: 'standing-decisions', content: 'l'.repeat(3000), tags: ['origin-user'] });
+    seed(40, { type: 'working_model', priority: 'ALWAYS_LOADED', content: 'b'.repeat(3000) });
+    const state = await select(3000);
+    expect(state.tier_1_content.map(entry => entry.entry_id)).toEqual(['p:1', 'p:2', 'p:3', 'p:4', 'p:5', 'p:6', 'p:7']);
+    expect(summarized(state.snapshot!.backbone)).toEqual(['p:40']);
+    const accounts = Object.fromEntries(state.metadata.held_sections!.map(a => [a.section, a]));
+    expect(accounts.limits.used).toBe(heldSectionLength(state, 'limits') / 4);
+    expect(accounts.limits.used).toBeGreaterThan(accounts.limits.minimum);
+    expect(state.metadata.standing_decisions_over_share).toBeCloseTo(accounts.limits.used - accounts.limits.minimum, 9);
+    const block = formatStateBlock(state);
+    expect(block).toContain(`\nStanding decisions take ${accounts.limits.used.toFixed(2)} rendered tokens, more than their 30% share ` +
+      `(${accounts.limits.minimum.toFixed(2)}); they are never shortened, so other sections give way when the allowance is full.\n`);
+    expect(block).toMatch(/\nOver the advisory allowance by [\d.]+ rendered tokens\.\n/);
+    // Within its share: no line, zero recorded.
+    const roomy = await select(100000);
+    expect(roomy.metadata.standing_decisions_over_share).toBe(0);
+    expect(formatStateBlock(roomy)).not.toContain('Standing decisions take');
+  });
+
+  test('each section stays within its allotment plus slack passed down; the planner measures what is rendered', async () => {
+    for (let n = 50; n < 56; n++) seed(n, { type: 'working_model', priority: 'ALWAYS_LOADED', content: 'q'.repeat(2500) });
+    for (let n = 60; n < 66; n++) seed(n, { type: 'guide', priority: 'ALWAYS_LOADED', content: 'r'.repeat(2500) });
+    for (const budget of [6000, 4000, 2500]) {
+      const state = await select(budget);
+      let carry = 0;
+      for (const account of state.metadata.held_sections!) {
+        expect(account.used).toBe(heldSectionLength(state, account.section) / 4);
+        if (account.section === 'project' || account.section === 'limits') continue;
+        const available = account.allotted + carry;
+        if (account.used > available + 1e-9) expect(account.shortened).toBe(account.entries - (account.section === 'recent' ? RECENT_FLOOR : 0));
+        else if (account.shortened) expect(account.used + account.next_restore).toBeGreaterThan(available);
+        carry = Math.max(0, available - account.used);
+      }
+      expect(state.metadata.held_model_tokens).toBeLessThanOrEqual(budget);
+    }
+  });
+});
+
+describe('CP-stm-088 r2 display fixes', () => {
+  test('section names, order statements, cue wording, retired rows, footer lines and counts', async () => {
+    seed(1, { type: 'project_state', section: 'project-status', content: 'Status' });
+    const replaced = seed(40, { invalid: '2026-10-12 00:00:00' });
+    seed(2, { type: 'constraint', section: 'standing-decisions', parent: replaced, created: '2026-10-12 00:00:00',
+      content: 'Limit. [p:40 · checked 2026-10-11T00:00Z] [other:9 · checked 2026-10-11T00:00Z]' });
+    seed(3, { type: 'working_model', priority: 'ALWAYS_LOADED' });
+    seed(4, { type: 'guide', priority: 'ALWAYS_LOADED' });
+    seed(5, { invalid: '2026-10-13 00:00:00', summary: 'Old claim' });
+    seed(6, { type: 'agent_state', section: 'Session Performance', priority: 'ARCHIVE' });
+    seed(7, { type: 'agent_state', section: 'Session Performance' });
+    const state = await select(100000, { status: 'known', agents: [{ name: 'x', models: ['a: p/m (variant max)'] }] });
+    const block = formatStateBlock(state);
+    expect(state.snapshot!.limits[0].source_checks).toEqual([
+      'Source check: p:40 — source superseded by this entry',
+      "Source check: other:9 — another project's entry, not rechecked at session start",
+    ]);
+    expect(block).toContain("at session start: its status, standing decisions and limits, how it works, its collaborators, entries kept in view, and recent changes. Read any listed ID with sams_get_state, another project's included; search with sams_search.");
+    expect(block).toContain('each with its scope and source, listed oldest first. Each comes from');
+    expect(block).toContain('\n\n## How the project works\nMost recently changed first.\n\n### p:3 · ');
+    expect(block).toContain('\n\n## Kept in view\n### p:4 · ');
+    expect(block).not.toContain('Standing pins');
+    expect(block).toMatch(/· invalidated ×2 · p:5 Title 5 \(observation\) — was: Old claim\n/);
+    expect(block).toContain('- x — a: p/m (variant max)');
+    expect(block).toContain('Session Performance records (assessments of single sessions): 2;');
+    expect(block).toMatch(/\(These are the \d+ most recently changed entries, back to \d{4}-\d{2}-\d{2}; \d+ entries changed in the last 7 days\.\)/);
+    expect(block).toContain('\nStatus and confidence are shown only where the status is not asserted or verified and the confidence is not 0.8.\n');
+    const kinds = /Current entries by kind, not counting archived entries or Session Performance records: (.+)\.\n/.exec(block)![1];
+    expect(kinds).not.toContain('agent_state'); // the only agent_state rows are Session Performance records
+    expect(block).toMatch(/^\*End of SAMS snapshot: [\d.]+ rendered tokens \(characters ÷ 4\)\. Everything except the index: [\d.]+ of 100000 \(advisory; any overage is stated below\)\. Index: 0\.00 of 0 \(firm\)\.\*$/m);
+  });
+});

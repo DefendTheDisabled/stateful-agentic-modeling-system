@@ -11,7 +11,7 @@ import { Database } from 'bun:sqlite';
 import { createTestDb, seedEntries, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
 import { getContext, resolveSessionBoundary } from '../../src/injection/pipeline.js';
-import { formatInjection, formatStateBlock, measureStateBlock, START_INDEX_LEGEND } from '../../src/injection/formatting.js';
+import { formatInjection, formatStateBlock, measureStateBlock, START_INDEX_LEGEND, formatStartIndexOmission } from '../../src/injection/formatting.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import type { GetContextInput, SnapshotRepresentation } from '../../src/types.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
@@ -97,8 +97,8 @@ describe('CP-050: injection budgets from config (1e)', () => {
     expect(tiny.metadata.yielded_sections).toEqual(['standing pins']);
     expect(tiny.metadata.held_model_tokens).toBeGreaterThan(400);
     expect(tiny.metadata.held_model_overage).toBe(tiny.metadata.held_model_tokens! - 400);
-    expect(formatStateBlock(tiny)).toContain('Yielded to summaries: standing pins.');
-    expect(formatStateBlock(tiny)).toContain('Held-model overage:');
+    expect(formatStateBlock(tiny)).toContain('Shortened to fit the allowance — kept in view: 2 of 2 as summary lines, least recently changed or rated useful first; recent changes: 10 of 13 lines kept, oldest cut first.');
+    expect(formatStateBlock(tiny)).toContain('Over the advisory allowance by ');
     // No scored Tier 2 fill exists at either allotment (the old "tiny ≤ big" is vacuous now).
     for (const state of [big, tiny]) {
       expect(state.tier_2_content).toEqual([]);
@@ -169,7 +169,9 @@ describe('CP-050: injection budgets from config (1e)', () => {
     const big = await getContext(db, params, undefined, undefined, undefined,
       { ...CONFIG_DEFAULTS, injection_max_tokens: 25000, index_token_budget: 5000 });
     // CP-stm-088 C2: the tiny allotment keeps its former line capacity plus the fixed legend line's charge.
-    const tinyBudget = 90 + (START_INDEX_LEGEND.length + 1) / 4;
+    // CP-stm-088 r2 (F6): and the longer omission footer, so the line capacity is unchanged.
+    const tinyBudget = 90 + (START_INDEX_LEGEND.length + 1 + formatStartIndexOmission(0).length -
+      '(0 more current entries not listed; search with sams_search.)'.length) / 4;
     const tiny = await getContext(db, params, undefined, undefined, undefined,
       { ...CONFIG_DEFAULTS, injection_max_tokens: 25000, index_token_budget: tinyBudget });
 
@@ -189,7 +191,7 @@ describe('CP-050: injection budgets from config (1e)', () => {
     expect(tiny.snapshot!.index.length).toBeGreaterThan(0);
     expect(tiny.snapshot!.index.length).toBeLessThan(15);
     expect(formatStateBlock(tiny)).toContain(
-      `(${15 - tiny.snapshot!.index.length} more current entries not listed; search with sams_search.)`,
+      `(${15 - tiny.snapshot!.index.length} more current entries were eligible for this index but not listed; search with sams_search.)`,
     );
     // The index neither takes space from the held model nor changes it: same recent-change lane.
     expect(tiny.snapshot!.recent.map(e => e.entry_id)).toEqual(big.snapshot!.recent.map(e => e.entry_id));
@@ -491,7 +493,7 @@ describe('getContext — recent changes (B7 replaces the boundary delta)', () =>
     expect(events[0].entry_id).toBe('test-entry-008');   // created 2026-03-06T11:42
     expect(events.at(-1)!.entry_id).toBe('test-entry-004'); // created 2026-02-13T10:00
     expect(result.snapshot!.changed_last_seven_days).toBe(0);
-    expect(formatStateBlock(result)).toContain('(0 entries changed in the last 7 days; these 13 go back to 2026-02-13)');
+    expect(formatStateBlock(result)).toContain('(These are the 13 most recently changed entries, back to 2026-02-13; 0 entries changed in the last 7 days.)');
   });
 
   test('no session_id: no boundary, no delivery rows, snapshot still composed', async () => {

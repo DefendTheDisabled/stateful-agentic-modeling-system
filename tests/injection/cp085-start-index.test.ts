@@ -4,7 +4,7 @@ import type { StartIndexEntry } from '../../src/types.js';
 import { createTestDb, cleanupDb, seedProjectMeta } from '../fixtures/test-helpers.js';
 import { evaluateIndexLease, fitStartIndex, rankStartIndex, readStartIndexEvidence, validQueryVector } from '../../src/injection/start-index.js';
 import { readSnapshotData, readRatings, readActiveDays, subsequentActiveDays } from '../../src/injection/snapshot-data.js';
-import { formatStartIndexLine, formatStartIndexSection, formatStateBlock, startIndexOverhead, START_INDEX_LEGEND } from '../../src/injection/formatting.js';
+import { formatStartIndexLine, formatStartIndexSection, formatStateBlock, startIndexOverhead, START_INDEX_LEGEND, formatStartIndexOmission } from '../../src/injection/formatting.js';
 import { getContext } from '../../src/injection/pipeline.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
@@ -12,7 +12,10 @@ import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 const T = '2026-10-14T12:00:00.000Z';
 // CP-stm-088 C2: the legend line (and its newline) is part of the fixed heading overhead. The calibrated arithmetic
 // cases below keep their original line capacities by adding exactly this many characters to each budget.
-const LEGEND = START_INDEX_LEGEND.length + 1;
+// CP-stm-088 r2 (F6): the omission footer, reserved at pool width in the same overhead, grew by this many characters;
+// counting it here keeps every calibrated capacity unchanged.
+const OMISSION_GROWTH = formatStartIndexOmission(0).length - '(0 more current entries not listed; search with sams_search.)'.length;
+const LEGEND = START_INDEX_LEGEND.length + 1 + OMISSION_GROWTH;
 const ms = (date: string) => Date.parse(date);
 let db: Database;
 beforeEach(() => {
