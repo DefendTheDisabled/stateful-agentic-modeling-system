@@ -105,7 +105,7 @@ export function formatStartIndexLine(entry: StartIndexEntry, projectName: string
 
 /** CP-stm-088 C2: fixed legend inside the heading, so the fixed overhead charges it to the firm index. */
 export const START_INDEX_LEGEND = 'Each line ends with why it is listed: match (similar to this session\'s opening message), ' +
-  'cited (named by the identity, status, backbone or a standing pin above), revised Nd ago (its content or status last ' +
+  'cited (named by an entry above: the identity, the status, a standing decision other than as its checked source, the backbone or a standing pin), revised Nd ago (its content or status last ' +
   'changed N days ago), rated useful Nd ago (an agent last rated it useful N days ago), curated (reserved by a curator ' +
   'for a limited time).';
 const START_INDEX_HEADING = `\n\n## Index\n${START_INDEX_LEGEND}\n`;
