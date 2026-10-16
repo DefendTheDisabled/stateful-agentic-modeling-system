@@ -42,6 +42,7 @@ import { processWritePipeline, computeSHA256, deriveInjectionPriority, validateC
 import { parseMigrationSource } from './migration-source.js';
 import { resolveTargetProject, openTargetDb, createCrossProjectNotification } from '../core/federation.js';
 import { samsDebug } from '../core/debug.js';
+import { maintainWrittenCoverage, lexicalTextChanged } from './search-coverage-maintenance.js';
 import { requireEntryId } from '../read/tools.js';
 import { findReplacement } from '../core/replacement.js';
 import { readSessionCounter } from '../core/session-clock.js';
@@ -574,6 +575,10 @@ export async function updateEntry(
       }
     }
 
+    // CP-stm-087 S04: only when THIS update's persisted five-field text actually changed (never because the row
+    // was already pending — that backlog belongs to the external drain).
+    if (lexicalTextChanged(ftsOld, ftsNew)) maintainWrittenCoverage(db, [entry.id]);
+
     // CP-027: Increment backup_change_counter for change detection
     db.exec("UPDATE project_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), modified_at = datetime('now') WHERE key = 'backup_change_counter'");
 
@@ -891,6 +896,9 @@ export async function supersedeEntry(
         markVectorWriteFailedPending(db, newId, newEntryId, err);
       }
     }
+
+    // CP-stm-087 S08: the successor row joins the word-coverage store (the predecessor's validity change needs no posting work).
+    maintainWrittenCoverage(db, [newId]);
 
     // CP-027: Increment backup_change_counter for change detection
     db.exec("UPDATE project_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), modified_at = datetime('now') WHERE key = 'backup_change_counter'");
@@ -1292,6 +1300,9 @@ export async function mergeEntries(
         markVectorWriteFailedPending(db, newId, newEntryId, err);
       }
     }
+
+    // CP-stm-087 S09: the merged result row joins the word-coverage store (sources' validity changes need no posting work).
+    maintainWrittenCoverage(db, [newId]);
 
     // CP-027: Increment backup_change_counter for change detection
     db.exec("UPDATE project_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), modified_at = datetime('now') WHERE key = 'backup_change_counter'");

@@ -185,6 +185,8 @@ Metadata for session message chunks. Joins to OpenCode session DB via `session_i
 - `validation_findings` — Structured incident tracking
 - `schema_migrations` — Migration tracking
 
+Search observations: search_observations/search_observation_meta are unique historical search/fetch facts, retained indefinitely with review at 1 GB. search_fetch_routes joins possible recorded main listings in a known root; it proves neither use nor cause. search_cov_state includes retained disable intent; other search_cov_* tables are regenerable word coverage. Search/status never repair them. At project onboarding the owning Principal checks sams_status; needs-build follows /sams-backup-restore's authorized maintenance procedure. This reference grants no write/purge/repair authority; DDL/lifecycle is SPEC §§3.11/3.15 and Appendix A.
+
 ### FTS5 Virtual Tables
 
 - `state_entries_fts` — Porter stemming over title, content, section, tags, triggers

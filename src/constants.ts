@@ -336,6 +336,31 @@ export const VEC0_MAX_K = 4096;
  */
 export const RELEVANCE_GATEKEEPER_THRESHOLD = 0.57;
 
+/**
+ * CP-stm-087: the ONE compiled main-search ranking family. Internal constant, never a tool,
+ * config or sams.json setting; set from the final-test/integration record (production design §5):
+ *   'b2c' — exhaustive gathering, score = (0.5·S + 0.5·coverage) × preferences^0.5 (B2c-0.5);
+ *   'l1'  — R0's bounded lists without the importance list or its credit, raw-trigger admission;
+ *   'r0f' — the unchanged CP-081 R0+F ranking and its +0.1 storage_strength retrieval increment.
+ * L2 (no +0.1 increment) ships with 'b2c' and 'l1'. The word-coverage store and its migration
+ * are installed only with 'b2c'.
+ */
+export type SearchRankingFamily = 'b2c' | 'l1' | 'r0f';
+export const SEARCH_RANKING_FAMILY: SearchRankingFamily = 'b2c';
+
+/** CP-stm-087 B2c weights (frozen; not tuning). */
+export const B2C_ALPHA = 0.5;
+
+/** CP-stm-087: pending (dirty) coverage rows above which sams_status raises a backlog warning. A labelled heuristic, not a latency budget. */
+export const SEARCH_COVERAGE_BACKLOG_WARNING_ROWS = 64;
+
+/** CP-stm-087: external drain defaults (rows per short transaction; rows per CLI invocation). */
+export const SEARCH_COVERAGE_BATCH_ROWS = 200;
+export const SEARCH_COVERAGE_DEFAULT_MAX_ROWS = 5000;
+
+/** CP-stm-087 A2: retained search/fetch observation payload review point (logical UTF-8 bytes). */
+export const SEARCH_OBSERVATION_REVIEW_BYTES = 1024 * 1024 * 1024;
+
 /** Token budget for available-state index (§5.5) */
 export const INDEX_TOKEN_BUDGET = 8000;
 

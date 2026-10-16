@@ -52,6 +52,20 @@ import {
   searchProjectFailure, searchVectorTableUsable,
 } from '../core/search-scope.js';
 import type { SearchListOutcomes } from '../core/search-scope.js';
+// CP-stm-087: compiled ranking family, B2c kernels, word-coverage store and A1 labels.
+import { SEARCH_RANKING_FAMILY } from '../constants.js';
+import type { SearchRankingFamily } from '../constants.js';
+import {
+  B2C_PROFILE, gatherCompleteEvidence, evidenceRanks, evidenceTie, scoreExperiment, withSearchReadSnapshot, documentTokens,
+} from './search-experiment.js';
+import type { SearchGatheringTrace } from './search-experiment.js';
+import { coverage as coverageOf, queryTerms } from './search-coverage.js';
+import type { Idf } from './search-coverage.js';
+import { indexedCoverage, uncachedCoverage } from './search-coverage-postings.js';
+import type { CoverageResult } from './search-coverage-postings.js';
+import { coverageStoreCondition } from '../core/search-coverage-schema.js';
+import { withResultLabels } from './search-labels.js';
+
 
 /** Row shape from FTS5 BM25 query */
 interface FTSRow {
@@ -115,6 +129,8 @@ interface FusionCandidate {
   current_retrieval_strength: number;
   estimated_tokens: number | null;
   invalid_at: string | null;
+  /** CP-stm-087 A1: stored injection priority. */
+  injection_priority: string | null;
   keyword_match: boolean;
   trigger_match: boolean;
   admitted: boolean;
@@ -161,6 +177,56 @@ export interface SearchTuning {
    */
   cc?: CcProfile;
   trace?: (trace: SearchTrace) => void;
+  /**
+   * CP-stm-087 private gate/test seam (never a tool, bridge, config or index export): run this family instead of the
+   * compiled SEARCH_RANKING_FAMILY. Absent: the compiled family, except that any CP-080/081 R0 hook above (cc, k-values,
+   * importance/candidate source, list depth, gate, type boost) keeps the call on the R0 pipeline it was written for.
+   */
+  family?: SearchRankingFamily;
+  /** CP-stm-087 private gate seam: B2c computes coverage by exact tokenization even when the store is usable. */
+  forceCoverageUncached?: boolean;
+}
+/**
+ * CP-stm-087 test-only seam: the pre-existing R0-pipeline contract suites (CP-080/081/082/083) pin 'r0f' as the default
+ * so they keep verifying the R0 pipeline the release still compiles (the r0f option and B2c's L1 fallback base).
+ * Never called from src (pinned by tests/static/cp087-family-seam.test.ts); null restores the compiled constant.
+ */
+let testOnlyDefaultFamily: SearchRankingFamily | null = null;
+export function __testOnlySetDefaultSearchFamily(family: SearchRankingFamily | null): void { testOnlyDefaultFamily = family; }
+
+/** CP-stm-087: the family a call runs (see SearchTuning.family). */
+export function resolveSearchFamily(tuning: Partial<SearchTuning> | undefined): SearchRankingFamily {
+  if (tuning?.family !== undefined) {
+    if (tuning.family !== 'b2c' && tuning.family !== 'l1' && tuning.family !== 'r0f') throw new Error(`CP087: unknown family ${String(tuning.family)}`);
+    if (tuning.family !== 'r0f' && (tuning.cc !== undefined || tuning.importanceCredit === true || tuning.candidateSource === 'importance')) {
+      throw new Error('CP087: an R0-only hook contradicts the requested family');
+    }
+    return tuning.family;
+  }
+  if (tuning && (tuning.cc !== undefined || tuning.importanceCredit !== undefined || tuning.candidateSource !== undefined
+    || tuning.kFts !== undefined || tuning.kVector !== undefined || tuning.kImportance !== undefined || tuning.minListDepth !== undefined
+    || tuning.gateThreshold !== undefined || tuning.typeBoost !== undefined)) return 'r0f';
+  return testOnlyDefaultFamily ?? SEARCH_RANKING_FAMILY;
+}
+
+/**
+ * CP-stm-087 A2: what one project's ranking actually did, captured privately for the search observation even
+ * without include_scoring. Observed values only; nothing is inferred for rows outside the final page.
+ */
+export interface SearchTargetObservation {
+  family: SearchRankingFamily;
+  /** 'indexed' | 'uncached' (B2c current coverage), 'replay' (B2c asOf), 'lists' (L1/R0 bounded lists). */
+  path: 'indexed' | 'uncached' | 'replay' | 'lists';
+  fallback: string | null;
+  coverage_store: string | null;
+  tokenized_rows: number | null;
+  pending_rows: number | null;
+  tokenize_ms: number | null;
+  total_matches: number;
+  page: Array<{
+    entry_id: string; rank: number; final_score: number; cosine: number | null; coverage: number | null;
+    word_rank: number | null; meaning_rank: number | null; physical_word: boolean | null; physical_vector: boolean | null; trigger: boolean;
+  }>;
 }
 export interface SearchTraceCandidate {
   entry_id: string;
@@ -199,6 +265,19 @@ export interface SearchTraceCandidate {
   final_rank: number | null;
   /** CC profile only: the components behind final_score (null when CC did not score the candidate). Absent without the CC profile. */
   cc?: CcScoringBreakdown | null;
+  /** CP087 B2c only. Physical absence is distinct from list truncation or an unavailable arm. */
+  evidence?: {
+    physical_word_match: boolean | null;
+    physical_vector: boolean | null;
+    word_signal: 'bm25' | 'coverage';
+    word_rank: number | null;
+    coverage: number | null;
+    coverage_rank: number | null;
+    word_credit: number;
+    meaning_credit: number;
+    match_score: number;
+    preference_product: number;
+  };
 }
 
 export interface SearchTrace {
@@ -214,6 +293,8 @@ export interface SearchTrace {
   /** Active-type invalidated-vector eligibility population excluded by C1b; not nearest-prefix losses. */
   excluded_invalid_vector_count: number | null;
   candidates: SearchTraceCandidate[];
+  /** CP087 B2c / its L1 fallback only; absent from R0. */
+  gathering?: SearchGatheringTrace;
 }
 
 /** Row shape for entry lookup */
@@ -239,6 +320,8 @@ interface EntryRow {
   actor_type: string;
   /** CP-012: Added for actor_id filter in passesFilters */
   actor_id: string | null;
+  /** CP-stm-087 A1: stored priority, read with the row (ARCHIVE → class record). */
+  injection_priority?: string | null;
 }
 
 /**
@@ -256,7 +339,7 @@ interface EntryRow {
  * 8. final_score = boosted_score × effective_confidence × status_multiplier
  * 9. Return top N with scoring breakdown
  */
-type StateList = 'keyword' | 'meaning' | 'importance';
+type StateList = 'keyword' | 'meaning' | 'importance' | 'trigger';
 type StateContext = { session_index: number; current_phase: string | null; project_id: string; project_uuid?: string };
 
 /** Both scope paths share one query producer; only their existing readiness/order gates differ. */
@@ -264,13 +347,26 @@ function embedStateQuery(embeddingProvider: EmbeddingProvider, query: string): P
   return embeddingProvider.embedQuery(query);
 }
 
+/**
+ * CP-stm-087 A2: the call-level facts a tool wrapper records. Filled by hybridSearch when supplied; never read by
+ * ranking. `route` is the branch actually taken; `targets` lists each executed project's own observation.
+ */
+export interface SearchCallObservation {
+  family: SearchRankingFamily;
+  route: 'inactive_type' | 'exact_id' | 'metadata' | 'no_word_query' | 'ranked' | null;
+  targets: Array<{ project_id: string; observation: SearchTargetObservation | null }>;
+}
+
 /** CP-stm-083 dispatcher: one address lookup, then each requested project's own pipeline. */
 export async function hybridSearch(
   db: Database, input: SearchInput, embeddingProvider?: EmbeddingProvider | null,
   sessionContext?: StateContext, vecAvailable?: boolean, federationDb?: Database | null,
   config?: SamsConfig, delivery?: Map<string, DeliveredEntryState>, tuning?: Partial<SearchTuning>,
+  observation?: SearchCallObservation,
 ): Promise<SearchOutput> {
   const cc = resolveCcProfile(tuning); // The existing hook rejects invalid profiles before I/O.
+  const family = resolveSearchFamily(tuning);
+  if (observation) { observation.family = family; observation.route = null; observation.targets = []; }
   if (input.cross_project !== false && (input.project_ids?.length || input.project_group)) input = { ...input, cross_project: true };
   if (input.tags?.length) input = { ...input, tags: [...new Set(input.tags)] };
   if (input.since) input = { ...input, since: toSqliteUtcBound(input.since, 'lower', 'since') };
@@ -282,7 +378,10 @@ export async function hybridSearch(
     if (!decision.report) return { results: [], total_matches: 0 };
     return { sources: searchSources<'hybrid' | 'keyword' | 'metadata', StateList>(resolveSearchScope(db, input, home, federationDb)), results: [], total_matches: 0 };
   };
-  if (input.type !== undefined && input.type !== null && !isActiveEntryType(input.type)) return empty();
+  if (input.type !== undefined && input.type !== null && !isActiveEntryType(input.type)) {
+    if (observation) observation.route = 'inactive_type';
+    return empty();
+  }
   const queryMode = !!input.query?.trim();
   if (queryMode && (tuning?.idLookup ?? true)) {
     const idMatch = /^\s*(["']?)([^\s:"']+):(\d+)\1\s*$/.exec(input.query!);
@@ -290,16 +389,31 @@ export async function hybridSearch(
       const addressed = exactIdSearch(db, `${idMatch[2]}:${idMatch[3]}`, input, projectId,
         sessionContext?.project_uuid ?? projectId, federationDb, delivery,
         createSearchReplay(db, tuning, federationDb), tuning);
-      if (addressed) return addressed;
+      if (addressed) {
+        if (observation) observation.route = 'exact_id';
+        return addressed;
+      }
     }
   }
+  const observe = observation
+    ? (project: string) => (o: SearchTargetObservation | null) => { observation.targets.push({ project_id: project, observation: o }); }
+    : undefined;
+  if (observation) observation.route = queryMode ? 'ranked' : 'metadata';
   // The plain local request preserves the home pipeline's embedding order and failure behavior.
-  if (!decision.report) return searchStateProject(db, input, embeddingProvider, sessionContext,
-    vecAvailable, federationDb, config, delivery, tuning);
+  if (!decision.report) {
+    const out = await searchStateProject(db, input, embeddingProvider, sessionContext,
+      vecAvailable, federationDb, config, delivery, tuning, observe ? { observe: observe(projectId) } : undefined);
+    if (observation && queryMode && observation.targets.length === 0) observation.route = 'no_word_query';
+    return out;
+  }
   const scope = resolveSearchScope(db, input, home, federationDb);
   const sources = searchSources<'hybrid' | 'keyword' | 'metadata', StateList>(scope);
-  const candidateSource = cc ? 'trigger' : (tuning?.candidateSource ?? 'importance');
-  if (queryMode && !sanitizeFTS5Query(input.query!) && candidateSource !== 'trigger') return empty();
+  // R0's bounded importance list has no clean-empty-query route; L1 and B2c keep raw-trigger and meaning admission.
+  const candidateSource = family !== 'r0f' || cc ? 'trigger' : (tuning?.candidateSource ?? 'importance');
+  if (queryMode && !sanitizeFTS5Query(input.query!) && candidateSource !== 'trigger') {
+    if (observation) observation.route = 'no_word_query';
+    return empty();
+  }
   let maxResults = input.max_results ?? config?.sams_search_max_results ?? 10;
   if (isNaN(maxResults) || maxResults < 1) maxResults = 10;
   // Query inference is call-level, outside every project's failure catch. Home readiness never disables a target.
@@ -337,7 +451,8 @@ export async function hybridSearch(
       const output = await searchStateProject(target, { ...input, max_results: maxResults }, null, context,
         usable, federationDb, project.home ? config : undefined, project.home ? homeDelivery : undefined,
         tuning ? { ...tuning, trace: tuning.trace ? trace => { projectTraces[project.result_id] = trace; } : undefined } : undefined,
-        { queryEmbedding: usable ? queryEmbedding : null, outcomes, metadataSortKeys: sortKeys });
+        { queryEmbedding: usable ? queryEmbedding : null, outcomes, metadataSortKeys: sortKeys,
+          ...(observe ? { observe: observe(project.result_id) } : {}) });
       if (queryMode && ![...outcomes.values()].some(success => success)) {
         (sources.not_searched ??= []).push(searchProjectFailure(project, 'error'));
         continue;
@@ -382,6 +497,8 @@ export interface StateProjectSearchOptions {
   queryEmbedding?: Float32Array | null;
   outcomes?: SearchListOutcomes<StateList>;
   metadataSortKeys?: Map<string, string>;
+  /** CP-stm-087 A2: receives this project's ranking observation (query routes only). */
+  observe?: (observation: SearchTargetObservation | null) => void;
 }
 
 /** One supplied database/context, no address lookup and no federation dispatch. Acceptance seam. */
@@ -399,6 +516,9 @@ export async function searchStateProject(
 ): Promise<SearchOutput> {
   // CP-stm-081 Stage 2: a CC profile is validated before any I/O, embedding, trace or delivery; a malformed or contradictory one throws here.
   const cc = resolveCcProfile(tuning);
+  // CP-stm-087: the family runs per target. L1 is R0's pipeline without the importance list or its credit.
+  const family = resolveSearchFamily(tuning);
+  if (family === 'l1') tuning = { ...tuning, importanceCredit: false, candidateSource: 'trigger' };
 
   // CP-029.02: Auto-infer cross_project from project_ids or project_group
   if (input.cross_project !== false && (input.project_ids?.length || input.project_group)) {
@@ -432,6 +552,10 @@ export async function searchStateProject(
   const projectId = sessionContext?.project_id ?? 'local';
   const projectUuid = sessionContext?.project_uuid ?? projectId;
   const searchStartMs = Date.now();
+  if (family === 'b2c' && input.query?.trim()) {
+    return b2Search(db, input, maxResults, projectId, embeddingProvider, sessionContext, vecAvailable, federationDb,
+      config, delivery, tuning, options);
+  }
   const replay = createSearchReplay(db, tuning, federationDb);
   const kFts = tuning?.kFts ?? K_FTS;
   const kVector = tuning?.kVector ?? K_VECTOR;
@@ -520,10 +644,11 @@ export async function searchStateProject(
   if (candidateSource === 'trigger') {
     try {
       triggerRows = triggerSourceSearch(db, entryFilter, query, replay);
-      options?.outcomes?.set('importance', true);
+      // CP-stm-087: L1 reports its own trigger list; legacy CC hooks keep the CP-081 'importance' slot.
+      options?.outcomes?.set(family === 'l1' ? 'trigger' : 'importance', true);
     } catch (error) {
       if (!options?.outcomes) throw error;
-      options.outcomes.set('importance', false);
+      options.outcomes.set(family === 'l1' ? 'trigger' : 'importance', false);
     }
   }
 
@@ -546,7 +671,7 @@ export async function searchStateProject(
     const rows = db.query<EntryRow, number[]>(
       `SELECT id, entry_id, type, section, title, content, confidence, epistemic_status,
               foundational, tags, triggers, modified_at, subject_type, subject_id,
-              negative_feedback_count, estimated_tokens, invalid_at,
+              negative_feedback_count, estimated_tokens, invalid_at, injection_priority,
               actor_type, actor_id
        FROM state_entries WHERE id IN (${placeholders})`
     ).all(...Array.from(candidateRowids));
@@ -566,7 +691,7 @@ export async function searchStateProject(
       const row = db.query<EntryRow, [string]>(
         `SELECT id, entry_id, type, section, title, content, confidence, epistemic_status,
                 foundational, tags, triggers, modified_at, subject_type, subject_id,
-                negative_feedback_count, estimated_tokens, invalid_at,
+                negative_feedback_count, estimated_tokens, invalid_at, injection_priority,
                 actor_type, actor_id
          FROM state_entries WHERE entry_id = ?`
       ).get(entryId);
@@ -648,6 +773,7 @@ export async function searchStateProject(
       current_retrieval_strength: impData?.score ?? 0,
       estimated_tokens: entry.estimated_tokens,
       invalid_at: entry.invalid_at,
+      injection_priority: entry.injection_priority ?? null,
       keyword_match: false,
       trigger_match: false,
       admitted: false,
@@ -813,7 +939,17 @@ export async function searchStateProject(
       };
     }
 
-    return result;
+    // CP-stm-087 A1: the stored row's labels, appended after every other key.
+    return withResultLabels(result, c.stored_epistemic_status, c.invalid_at, c.injection_priority);
+  });
+  options?.observe?.({
+    family: family === 'l1' ? 'l1' : 'r0f', path: 'lists', fallback: null, coverage_store: null,
+    tokenized_rows: null, pending_rows: null, tokenize_ms: null, total_matches: totalMatches,
+    page: topN.map((c, index) => ({
+      entry_id: c.entry_id, rank: index + 1, final_score: c.finalScore, cosine: c.cosine_sim, coverage: null,
+      word_rank: c.fts_rank, meaning_rank: c.vec_rank, physical_word: c.fts_rank !== null ? true : null,
+      physical_vector: c.vec_rank !== null ? true : null, trigger: c.trigger_match,
+    })),
   });
 
   samsDebug.info('search', 'Hybrid search executed', { hasQuery: !!input.query, ftsHits: ftsResults.length, vecHits: vecResults.size, importanceHits: importanceResults.length, afterRRF: scored.length, returned: results.length, durationMs: Date.now() - searchStartMs });
@@ -830,6 +966,228 @@ export async function searchStateProject(
     for (const c of topN) delivery.set(c.entry_id, { epistemic_status: c.stored_epistemic_status, invalid_at: c.invalid_at });
   }
   return localOutput;
+}
+
+/**
+ * CP-stm-087 B2c narrow projection: every column eligibility, scoring, ties, labels and the trace read. Bodies
+ * (title/content) are hydrated for the final page only, inside the same snapshot.
+ */
+const B2_NARROW_COLUMNS = `se.id, se.entry_id, se.type, se.section, se.tags, se.triggers, se.confidence, se.epistemic_status,
+  se.foundational, se.modified_at, se.subject_type, se.subject_id, se.actor_type, se.actor_id, se.invalid_at,
+  se.negative_feedback_count, se.estimated_tokens, se.injection_priority`;
+
+/** asOf replay only: the frozen exact tokenization over projected full rows (no store, no cache). */
+function projectedRowsCoverage(query: string, population: readonly EntryRow[], rows: readonly EntryRow[]): CoverageResult {
+  const terms = queryTerms(query), idf: Idf = { n: population.length, df: new Map() };
+  const t0 = performance.now();
+  for (const row of population) {
+    const document = documentTokens(row);
+    for (const term of terms) if (document.has(term)) idf.df.set(term, (idf.df.get(term) ?? 0) + 1);
+  }
+  const covered = new Map<number, number>();
+  for (const row of rows) covered.set(row.id, coverageOf(terms, documentTokens(row), idf));
+  return { coverage: covered, idfPopulation: idf.n, path: 'uncached', tokenizedRows: population.length + rows.length, pendingRows: null, tokenizeMs: performance.now() - t0 };
+}
+
+/**
+ * CP-stm-087 B2c-0.5 for one project: the frozen e1060cb experimentalSearch (exhaustive gathering, CC ordering,
+ * word coverage, alpha 0.5) with production adapters — supplied/once-settled query vector, per-target outcomes,
+ * private observation, A1 labels — and word coverage from the same-database store when usable (search-coverage-postings.ts).
+ * A coverage-store read failure falls back to exact uncached coverage; only a genuine source/FTS/vector acquisition
+ * failure takes the frozen L1 fallback, with the SAME vector and no partial outcome.
+ */
+async function b2Search(
+  db: Database, input: SearchInput, maxResults: number, projectId: string,
+  embeddingProvider: EmbeddingProvider | null | undefined, sessionContext: StateContext | undefined,
+  vecAvailable: boolean | undefined, federationDb: Database | null | undefined, config: SamsConfig | undefined,
+  delivery: Map<string, DeliveredEntryState> | undefined, tuning: Partial<SearchTuning> | undefined,
+  options: StateProjectSearchOptions | undefined,
+): Promise<SearchOutput> {
+  const profile = B2C_PROFILE;
+  const progress: SearchGatheringTrace = { requested: 'exhaustive', applied: 'exhaustive', complete: false,
+    block_size: profile.vectorBlockSize, blocks_attempted: 0, blocks_completed: 0, eligible_entries: null,
+    eligible_vectors: null, idf_population: null, word: 'not_run', meaning: 'not_run', degraded_reason: null };
+  const supplied = !!options && 'queryEmbedding' in options;
+  let queryEmbedding: Float32Array | null = null;
+  let attempted = false;
+  const query = input.query!, sanitized = sanitizeFTS5Query(query);
+
+  async function l1(reason: string): Promise<SearchOutput> {
+    // Frozen fallback: CP-081 L1 (no importance list or credit), never CC or R0's importance source. No partial
+    // exhaustive evidence or outcome survives. Once embedding was attempted, its settled value (null after a throw)
+    // is passed on and the original provider is not called again.
+    options?.outcomes?.clear();
+    const legacy: Partial<SearchTuning> = { asOf: tuning?.asOf, expectedEntryIds: tuning?.expectedEntryIds, family: 'l1',
+      ...(tuning?.trace ? { trace: (value: SearchTrace) => tuning.trace!({ ...value, gathering: { ...progress,
+        applied: 'l1_fallback', complete: false, word: 'bounded', meaning: 'bounded', degraded_reason: reason } }) } : {}) };
+    const observe = options?.observe;
+    return searchStateProject(db, input, embeddingProvider, sessionContext, vecAvailable, federationDb, config, delivery, legacy, {
+      ...options, ...(supplied || attempted ? { queryEmbedding } : {}),
+      ...(observe ? { observe: (o: SearchTargetObservation | null) => observe(o ? { ...o, fallback: reason } : o) } : {}),
+    });
+  }
+
+  if (vecAvailable === false) progress.meaning = 'disabled';
+  else if (!embeddingProvider && !supplied) progress.meaning = 'no_provider';
+  else {
+    attempted = true;
+    try {
+      queryEmbedding = supplied ? (options!.queryEmbedding ?? null) : await embedStateQuery(embeddingProvider!, query); // before the read snapshot
+      progress.meaning = queryEmbedding === null ? 'embedding_unavailable' : 'not_run';
+    } catch (error) {
+      const reason = `embedding: ${error instanceof Error ? error.message : String(error)}`;
+      samsDebug.warn('search', 'CP087 exhaustive gather failed; using L1', { reason });
+      return l1(reason);
+    }
+  }
+
+  type Evaluated = { output: SearchOutput; trace?: SearchTrace; delivery: Map<string, DeliveredEntryState>; observation: SearchTargetObservation };
+  let evaluated: Evaluated;
+  try {
+    evaluated = withSearchReadSnapshot(db, (): Evaluated => {
+      // Replay construction, both populations, FTS, every native block, coverage and page hydration share THIS snapshot.
+      const replay = createSearchReplay(db, tuning, federationDb);
+      if (replay) detectReplayUncertainty(db, replay, sanitized, query, queryEmbedding);
+      const filter = entryFilterSql(input, replay);
+      let stored: EntryRow[], applied: EntryRow[];
+      let coverageFor: () => { result: CoverageResult; store: string | null };
+      if (replay) {
+        stored = db.query<EntryRow, (string | number)[]>(`SELECT se.* FROM state_entries se WHERE ${filter.predicates}`)
+          .all(...filter.params).filter(row => passesFilters(row, input, replay));
+        applied = stored.map(row => projectedEntry(row, replay));
+        // IDF never sees the request's filters or include_archived. It is active/valid at call time.
+        const projectFilter = entryFilterSql({}, replay);
+        const population = db.query<EntryRow, (string | number)[]>(`SELECT se.* FROM state_entries se WHERE ${projectFilter.predicates}`)
+          .all(...projectFilter.params).filter(row => passesFilters(row, {}, replay)).map(row => projectedEntry(row, replay));
+        coverageFor = () => ({ result: projectedRowsCoverage(query, population, applied), store: null });
+      } else {
+        stored = db.query<EntryRow, (string | number)[]>(`SELECT ${B2_NARROW_COLUMNS} FROM state_entries se WHERE ${filter.predicates}`)
+          .all(...filter.params).filter(row => passesFilters(row, input));
+        applied = stored;
+        const projectFilter = entryFilterSql({});
+        const population = db.query<EntryRow, (string | number)[]>(`SELECT ${B2_NARROW_COLUMNS} FROM state_entries se WHERE ${projectFilter.predicates}`)
+          .all(...projectFilter.params).filter(row => passesFilters(row, {})).map(row => row.id);
+        const rowIds = applied.map(row => row.id);
+        coverageFor = () => {
+          if (tuning?.forceCoverageUncached) return { result: uncachedCoverage(db, query, population, rowIds), store: 'forced_uncached' };
+          const condition = coverageStoreCondition(db);
+          if (condition.state !== 'usable') {
+            return { result: uncachedCoverage(db, query, population, rowIds), store: condition.state === 'needs_build' || condition.state === 'unknown' ? `${condition.state}: ${condition.reason}` : condition.state };
+          }
+          try { return { result: indexedCoverage(db, query, population, rowIds), store: 'usable' }; }
+          catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            samsDebug.warn('search', 'CP087 coverage store read failed; exact uncached coverage', { reason });
+            return { result: uncachedCoverage(db, query, population, rowIds), store: `unknown: ${reason}` };
+          }
+        };
+      }
+      const evidence = gatherCompleteEvidence(db, applied, filter, sanitized, queryEmbedding, profile, progress);
+      const { result: covered, store } = coverageFor();
+      progress.idf_population = covered.idfPopulation;
+      // Principal's v0.5.2 ruling: coverage is its OWN signal, including non-FTS rows and rows
+      // subsequently rejected by admission. Coverage NEVER supplies an admission leg.
+      const coverageRanks = evidenceRanks(applied, new Map([...covered.coverage].filter(([, value]) => value > 0)), true, profile.ordering === 'rrf');
+      const all = stored.map((row, index) => {
+        const entry = applied[index], cosine = evidence.cosines.get(row.id) ?? null;
+        const keyword = evidence.physicalWord.has(row.id), trigger = hasTriggerMatch(entry.triggers, query);
+        const ftsRank = evidence.ftsRanks.get(row.id) ?? null, vecRank = evidence.vecRanks.get(row.id) ?? null;
+        const coveredValue = covered.coverage.get(row.id) ?? null;
+        const wordRank = profile.wordSignal === 'coverage' ? coverageRanks.get(row.id) ?? null : ftsRank;
+        const effConf = effectiveConfidence(entry.confidence), statusMult = statusMultiplier(entry.epistemic_status as EpistemicStatus);
+        const typeBoost = TYPE_BOOSTS[entry.type as keyof typeof TYPE_BOOSTS] ?? 1;
+        const score = scoreExperiment(profile, { wordRank, vecRank, rawBm25: evidence.bm25.get(row.id) ?? null, cosine, coverage: coveredValue },
+          { typeBoost, negativeFeedbackCount: row.negative_feedback_count, effectiveConfidence: effConf, statusMultiplier: statusMult });
+        return { row, entry, cosine, keyword, trigger, ftsRank, vecRank, wordRank, covered: coveredValue, score, effConf, statusMult, typeBoost,
+          admitted: (cosine !== null && cosine >= RELEVANCE_GATEKEEPER_THRESHOLD) || keyword || trigger };
+      });
+      const scored = all.filter(value => value.admitted).sort((a, b) => b.score.final - a.score.final || evidenceTie(a.row, b.row));
+      const order = new Map(scored.map((value, index) => [value.row.id, index + 1]));
+      const top = scored.slice(0, maxResults);
+      // Page hydration by physical id, emitted in ranked order (narrow rows carry no body).
+      const bodies = new Map<number, { title: string | null; content: string }>();
+      if (replay) for (const { row } of top) bodies.set(row.id, { title: row.title, content: row.content });
+      else if (top.length) {
+        for (const body of db.query<{ id: number; title: string | null; content: string }, [string]>(
+          'SELECT id, title, content FROM state_entries WHERE id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))',
+        ).all(JSON.stringify(top.map(({ row }) => row.id)))) {
+          if (bodies.has(body.id)) throw new Error(`CP087 page hydration: duplicate row ${body.id}`);
+          bodies.set(body.id, { title: body.title, content: body.content });
+        }
+      }
+      const resultDelivery = new Map<string, DeliveredEntryState>();
+      const results: SearchResult[] = top.map(({ row, cosine, keyword, trigger, score, effConf, statusMult, typeBoost }) => {
+        const body = bodies.get(row.id);
+        if (!body) throw new Error(`CP087 page hydration: row ${row.id} missing`);
+        resultDelivery.set(row.entry_id, { epistemic_status: row.epistemic_status, invalid_at: row.invalid_at });
+        const result: SearchResult = { entry_id: row.entry_id, type: row.type as EntryType, section: row.section, title: body.title,
+          content: body.content, score: score.final, highlight: generateHighlight(body.content, query), project_id: projectId,
+          confidence: row.confidence, ...resultLifecycle(db, row.entry_id, row.epistemic_status, row.invalid_at, row.id),
+          staleness_days: computeStaleness(row.modified_at) };
+        if (input.include_scoring) result.scoring_breakdown = {
+          semantic_similarity: cosine, keyword_match: keyword, trigger_match: trigger,
+          // Do not relabel coverage credit as an FTS contribution. Its applied credit is in the internal trace.
+          fts_contribution: profile.ordering === 'cc' || profile.wordSignal === 'coverage' ? null : score.word_credit,
+          vector_contribution: profile.ordering === 'cc' ? null : score.meaning_credit,
+          importance_score_contribution: profile.ordering === 'cc' ? null : 0,
+          confidence_multiplier: effConf, status_multiplier: statusMult, type_boost: typeBoost,
+          phase_boost: profile.ordering === 'cc' ? null : 1, negative_feedback_count: row.negative_feedback_count,
+          content_gate: null, project_multiplier: 1, final_score: score.final, ...(score.cc ? { cc: score.cc } : {}),
+        };
+        // A1: the stored row's labels, appended after every other key.
+        return withResultLabels(result, row.epistemic_status, row.invalid_at, row.injection_priority);
+      });
+      progress.complete = progress.meaning === 'complete' || progress.meaning === 'empty_population' || progress.meaning === 'no_vectors';
+      if (!progress.complete) progress.degraded_reason = `meaning: ${progress.meaning}`;
+      const output: SearchOutput = { results, total_matches: scored.length };
+      const observation: SearchTargetObservation = {
+        family: 'b2c', path: replay ? 'replay' : covered.path, fallback: null, coverage_store: store,
+        tokenized_rows: covered.tokenizedRows, pending_rows: covered.pendingRows, tokenize_ms: covered.tokenizeMs,
+        total_matches: scored.length,
+        page: top.map((value, index) => ({ entry_id: value.row.entry_id, rank: index + 1, final_score: value.score.final,
+          cosine: value.cosine, coverage: value.covered, word_rank: value.ftsRank, meaning_rank: value.vecRank,
+          physical_word: value.keyword, physical_vector: evidence.physicalVectors ? evidence.physicalVectors.has(value.row.id) : null,
+          trigger: value.trigger })),
+      };
+      if (!tuning?.trace) return { output, delivery: resultDelivery, observation };
+      countReplayContentChanges(replay, stored.map(row => row.entry_id));
+      const trace: SearchTrace = { max_results: maxResults, list_depth: 0, as_of: replay?.requestedAsOf ?? null,
+        reconstruction: replay?.trace ?? null, semantic_arm_operational: queryEmbedding !== null && evidence.cosines.size > 0,
+        excluded_invalid_vector_count: input.include_archived ? 0 : null, gathering: { ...progress }, candidates: all.map(value => {
+          const { row, entry, cosine, keyword, trigger, ftsRank, vecRank, wordRank, covered: coveredValue, score, effConf, statusMult, typeBoost, admitted } = value;
+          return { entry_id: row.entry_id, raw_bm25: evidence.bm25.get(row.id) ?? null, negative_feedback_count: row.negative_feedback_count,
+            importance_score: null, estimated_tokens: row.estimated_tokens, type: entry.type as EntryType,
+            epistemic_status: entry.epistemic_status as EpistemicStatus, confidence: entry.confidence,
+            section: entry.section, tags: entry.tags, triggers: entry.triggers, subject_type: entry.subject_type,
+            subject_id: entry.subject_id, actor_id: entry.actor_id, modified_at: row.modified_at,
+            source: [...(keyword ? ['keyword' as const] : []), ...(evidence.physicalVectors?.has(row.id) ? ['vector' as const] : []),
+              ...(trigger ? ['trigger' as const] : [])], has_vector: evidence.physicalVectors?.has(row.id) ?? null,
+            fts_rank: ftsRank, vec_rank: vecRank, importance_rank: null, semantic_similarity: cosine,
+            in_keyword_list: keyword, keyword_match: keyword, trigger_match: trigger, admitted,
+            confidence_multiplier: effConf, status_multiplier: statusMult, type_boost: typeBoost,
+            phase_boost: profile.ordering === 'cc' ? null : 1, project_multiplier: 1,
+            final_score: admitted ? score.final : null, final_rank: order.get(row.id) ?? null,
+            evidence: { physical_word_match: keyword, physical_vector: evidence.physicalVectors?.has(row.id) ?? null,
+              word_signal: profile.wordSignal, word_rank: wordRank, coverage: coveredValue, coverage_rank: coverageRanks.get(row.id) ?? null,
+              word_credit: score.word_credit, meaning_credit: score.meaning_credit, match_score: score.match_score, preference_product: score.preference_product },
+            ...(score.cc ? { cc: admitted ? score.cc : null } : {}),
+          };
+        }) };
+      return { output, trace, delivery: resultDelivery, observation };
+    });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    samsDebug.warn('search', 'CP087 exhaustive gather failed; using L1', { reason });
+    return l1(reason);
+  }
+  if (evaluated.trace) tuning?.trace?.(evaluated.trace);
+  if (delivery) for (const [id, state] of evaluated.delivery) delivery.set(id, state);
+  // CP-083 reported mode: what this project's B2c actually executed (healthy-empty is success, not failure).
+  if (sanitized) options?.outcomes?.set('keyword', true);
+  if (queryEmbedding !== null) options?.outcomes?.set('meaning', true);
+  options?.outcomes?.set('trigger', true);
+  options?.observe?.(evaluated.observation);
+  return evaluated.output;
 }
 
 /** C5's fields describe the stored row, not the hook's call-time scoring projection. */
@@ -891,7 +1249,7 @@ function exactIdSearch(
         excluded_invalid_vector_count: null, candidates: [] });
     }
     if (endpoint.project_id === null) delivery?.set(row.entry_id, { epistemic_status: row.epistemic_status, invalid_at: row.invalid_at });
-    return { results: [result], total_matches: 1 };
+    return { results: [withResultLabels(result, row.epistemic_status, row.invalid_at, row.injection_priority)], total_matches: 1 };
   } catch (err) {
     // The constructor can fail before remoteDb is assigned. Endpoint identity, not
     // successful handle creation, distinguishes a remote fallthrough from a local error.
@@ -1009,6 +1367,7 @@ interface MetadataRow {
   subject_id: string | null;
   estimated_tokens: number | null;
   invalid_at: string | null;
+  injection_priority: string | null;
 }
 
 /**
@@ -1043,7 +1402,7 @@ function metadataOnlySearch(
     `SELECT se.id, se.entry_id, se.type, se.section, se.title, se.content,
             se.confidence, se.epistemic_status, se.foundational,
             se.tags, se.modified_at, se.subject_type, se.subject_id,
-            se.estimated_tokens, se.invalid_at
+            se.estimated_tokens, se.invalid_at, se.injection_priority
      FROM state_entries se ${whereClause}
      ORDER BY se.modified_at DESC, se.entry_id ASC
      LIMIT ?`
@@ -1056,7 +1415,7 @@ function metadataOnlySearch(
   if (delivery) {
     for (const entry of active) delivery.set(entry.entry_id, { epistemic_status: entry.epistemic_status, invalid_at: entry.invalid_at });
   }
-  const results: SearchResult[] = active.map(entry => ({
+  const results: SearchResult[] = active.map(entry => withResultLabels({
     entry_id: entry.entry_id,
     type: entry.type as EntryType,
     section: entry.section,
@@ -1067,7 +1426,7 @@ function metadataOnlySearch(
     ...resultLifecycle(db, entry.entry_id, entry.epistemic_status, entry.invalid_at, entry.id),
     staleness_days: computeStaleness(entry.modified_at),
     // score, highlight, scoring_breakdown intentionally absent per CP-012
-  }));
+  } as SearchResult, entry.epistemic_status, entry.invalid_at, entry.injection_priority));
 
   return {
     results,

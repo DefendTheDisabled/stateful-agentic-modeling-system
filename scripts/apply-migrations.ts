@@ -29,7 +29,16 @@
  *     --expected-before-version <n> \
  *     ( --expected-project-uuid <uuid> | --expect-project-uuid-absent )
  *
- * Exit codes: 0 = applied or clean noop; 1 = refused or failed.
+ * CP-stm-087 BD5 word-match-index actions (exactly one; never combined with migration; the database must have NO
+ * pending migration relative to this source, and this source must compile the B2c family):
+ *     --build-search-coverage [--max-rows N]   bounded drain, short batches, one short lock attempt each
+ *     --verify-search-coverage                 read-only full oracle; READY only when nothing is pending
+ *     --reinstall-search-coverage              explicit reinstall: hooks, stores, every row pending
+ *     --disable-search-coverage | --reactivate-search-coverage   administrative intent only
+ *     --uninstall-search-coverage              rollback cleanup: hooks before stores; intent kept
+ * These actions apply no connection pragma, load no extension and run no migration.
+ *
+ * Exit codes: 0 = applied, clean noop, COMPLETE or READY; 1 = refused, failed, PARTIAL, DEFERRED, NOT_READY or MISMATCH.
  */
 
 import { Database } from 'bun:sqlite';
@@ -41,6 +50,8 @@ import {
   loadExtensions,
 } from '../src/core/database.js';
 import { runMigrations, getMigrationManifest } from '../src/core/migrations.js';
+import { runCoverageAction, type CoverageAction } from '../src/lifecycle/coverage-maintenance-job.js';
+import { SEARCH_RANKING_FAMILY, SEARCH_COVERAGE_DEFAULT_MAX_ROWS } from '../src/constants.js';
 
 // ─── Argument Parsing ───────────────────────────────────────
 
@@ -50,6 +61,8 @@ interface Args {
   expectedBeforeVersion: number;
   expectedProjectUuid: string | null;
   expectUuidAbsent: boolean;
+  coverageAction: CoverageAction | null;
+  maxRows: number;
 }
 
 const USAGE =
@@ -110,6 +123,16 @@ function parseArgs(argv: string[]): Args {
     fail(`exactly one of --expected-project-uuid / --expect-project-uuid-absent is required. ${USAGE}`);
   }
 
+  const actionFlags: Array<[string, CoverageAction]> = [['--build-search-coverage', 'build'], ['--verify-search-coverage', 'verify'],
+    ['--reinstall-search-coverage', 'reinstall'], ['--disable-search-coverage', 'disable'], ['--reactivate-search-coverage', 'reactivate'],
+    ['--uninstall-search-coverage', 'uninstall']];
+  const chosen = actionFlags.filter(([flag]) => argv.includes(flag));
+  if (chosen.length > 1) fail(`at most one word-match-index action may be given, got: ${chosen.map(([f]) => f).join(', ')}`);
+  const rawMax = get('--max-rows');
+  if (rawMax !== null && chosen[0]?.[1] !== 'build') fail('--max-rows applies only to --build-search-coverage.');
+  const maxRows = rawMax === null ? SEARCH_COVERAGE_DEFAULT_MAX_ROWS : Number(rawMax);
+  if (!/^\d+$/.test(rawMax ?? '1') || !Number.isSafeInteger(maxRows) || maxRows < 1) fail(`--max-rows must be a positive integer, got: ${rawMax}`);
+
   if (!/^\d+$/.test(rawBefore)) {
     fail(`--expected-before-version must be a non-negative integer, got: ${rawBefore}`);
   }
@@ -120,6 +143,8 @@ function parseArgs(argv: string[]): Args {
     expectedBeforeVersion: Number(rawBefore),
     expectedProjectUuid,
     expectUuidAbsent,
+    coverageAction: chosen[0]?.[1] ?? null,
+    maxRows,
   };
 }
 
@@ -248,6 +273,22 @@ try {
   // Step 3 — any mismatch exits before extensions, before any write-affecting pragma,
   // and before migration. Nothing has been mutated at this point.
   preflight(db, args);
+
+  // CP-stm-087 BD5: a word-match-index action runs on THIS preflighted connection, before any extension load,
+  // pragma or migration, and only on a database with no pending migration relative to this source.
+  if (args.coverageAction !== null) {
+    const manifest = getMigrationManifest();
+    const terminal = manifest[manifest.length - 1]!.version;
+    if (SEARCH_RANKING_FAMILY !== 'b2c') fail(`this source compiles the ${SEARCH_RANKING_FAMILY} ranking, which has no word-match index.`);
+    if (args.expectedBeforeVersion !== terminal) {
+      fail(`word-match-index actions require no pending migration: database is at ${args.expectedBeforeVersion}, this source ends at ${terminal}. Run the migration first.`);
+    }
+    const result = runCoverageAction(db, args.coverageAction, { maxRows: args.maxRows });
+    (result.exitCode === 0 ? console.log : console.error)(`result: ${result.outcome}`);
+    (result.exitCode === 0 ? console.log : console.error)(`  ${JSON.stringify(result.report)}`);
+    closeDb();
+    process.exit(result.exitCode);
+  }
 
   // Step 4 — extension load, still before pragmas. An FTS-only schema with no
   // vec0-dependent objects proceeds without the extension.

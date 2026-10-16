@@ -53,7 +53,7 @@ WHERE key IN (
 | `backup_started_at` | `{"job_id","started_at"}` of the last launched job; removed when that job succeeds or finds nothing to copy, kept if it failed or was interrupted, ignored once 30 minutes old |
 | `backup_attempt_at` | Time of the last launch; a new job waits until it is 30 minutes old unless a backup has succeeded since |
 
-**Changes pending backup**: If `backup_change_counter > last_backup_change_counter`, state changes exist that haven't been backed up yet.
+**Changes pending backup**: If `backup_change_counter > last_backup_change_counter`, backup-relevant changes, including search/fetch observations without a state edit, have not reached a recorded backup. Normal due/rotation rules still apply, not one backup per search.
 
 **Last launch without a new backup**: `backup_attempt_at` later than `last_backup_at` means the last job is still running, failed, was interrupted, or found nothing to copy. A job that found nothing to copy removes its `backup_started_at`; one still present long after launch points to a failure or interruption — check the SAMS debug log.
 
@@ -105,8 +105,9 @@ Pattern: `sams-backup-{SESSION_INDEX}-{YYYYMMDD}.db.br`
 | `delegation_events` | `vec_project_files` |
 | `state_edges` | `vec_session_messages` |
 | `state_history` | |
+| `search_observations` + `search_observation_meta`; `search_cov_state` disable intent and the word-match hooks | `search_cov_term`/`search_cov_posting` contents (generated word coverage; the copy marks every entry pending in `search_cov_dirty`) |
 
-**After restore**: State entry keyword search (FTS5) works immediately. Session and file search recover as re-indexing progresses; state semantic recovery follows the backfill scope below. Completion time depends on corpus size and provider availability.
+**After restore**: State entry keyword search (FTS5) works immediately. Word coverage stays exact but slower (uncached) until rebuilt. The owning Principal uses the approved release's external `bun --no-env-file run scripts/apply-migrations.ts` with the required database/project/version/UUID guards: `--build-search-coverage`, then `--verify-search-coverage` (READY), confirming with sams_status. A backup older than the word-match index gains it only through a writable migration (run the guarded migration first); a stamped partial or incompatible index needs separately approved `--reinstall-search-coverage`. These steps grant no authority: data-only permission does not cover reinstall, and retained disabled intent needs separately authorized `--reactivate-search-coverage`. Preserve unique observations; startup and tools never full-build or reinstall. Session and file search recover as re-indexing progresses; state semantic recovery follows the backfill scope below. Completion time depends on corpus size and provider availability.
 
 ---
 
@@ -162,6 +163,7 @@ Install compatible or fixed code before opening the restored older database. On 
 - File indexing pipeline re-scans project files
 - Embedding backfill regenerates vec0 vectors for current entries of active types. After normal vector-table cleanup, invalidated entries retain state/keyword data but do not regain vectors automatically.
 - SAMS's graceful degradation (§3.9) ensures all tools work during re-indexing
+- Word coverage follows the authorized external maintenance procedure above, not automatic startup repair. Until ready, sams_status reports pending work and search stays exact uncached. Disabled intent is preserved.
 
 A physical restore proves restored prestate and integrity only. It never proves a failed custom/manual/calibrated migration passed and never grants automatic retry authority. Any new forward attempt requires fresh objective-specific preflight and authority under `/sams-calibrated-sqlite-migration`.
 

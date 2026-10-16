@@ -1,0 +1,236 @@
+/**
+ * CP-stm-087 A2: private capture and best-effort append of search/fetch observations (production design §3; BD7).
+ * Author: Partner-Opus (ses_eb96d0365ffeB1Df8I8sDZ3aQx) 2026-10-16T18:05-05:00
+ *
+ * Called by the native tool and MCP-bridge wrappers AFTER the original output (or error) is produced, after
+ * ordinary Mode-3 logging and formatting. One caller-home event per accepted logical call, appended on an
+ * EPHEMERAL existing-only read-write connection with busy_timeout = 0 (no wait, no retry, no queue, no worker).
+ * Any failure is nonfatal: the original output is returned unchanged and a content-free process-local loss is
+ * counted. Observations record what was produced or requested — never use, cause or a semantic role.
+ */
+import { Database } from 'bun:sqlite';
+import { randomUUID } from 'node:crypto';
+import { samsDebug } from '../core/debug.js';
+import { SEARCH_OBSERVATION_PAYLOAD_VERSION } from '../core/search-observation-schema.js';
+
+/** Process-local, content-free counters known to THIS process only (sams_status reports them as such). */
+export const searchObservationProcessCounters = { appended: 0, lost: 0, last_loss_code: null as string | null, degraded_reads: 0 };
+
+export interface RootEvidence {
+  method: 'host_parent_walk';
+  status: 'root' | 'no_session' | 'session_missing' | 'missing_parent' | 'cycle' | 'depth_exhausted' | 'host_unavailable' | 'error';
+  hops: number;
+  chain: string[];
+  error?: string;
+}
+const MAX_HOPS = 64;
+
+/**
+ * Root of the executor session from complete readonly host-parent evidence, in ONE statement (one snapshot).
+ * Only a proven parent_id IS NULL is a root; missing, cyclic, failed or 64-hop-exhausted ancestry is unknown (null).
+ */
+export function resolveRootSession(sessionDb: Database | null, sessionId: string | null | undefined): { root: string | null; evidence: RootEvidence } {
+  if (!sessionId) return { root: null, evidence: { method: 'host_parent_walk', status: 'no_session', hops: 0, chain: [] } };
+  if (!sessionDb) return { root: null, evidence: { method: 'host_parent_walk', status: 'host_unavailable', hops: 0, chain: [] } };
+  try {
+    const rows = sessionDb.query<{ id: string; parent_id: string | null; depth: number }, [string, number]>(`
+      WITH RECURSIVE chain(id, parent_id, depth) AS (
+        SELECT id, parent_id, 0 FROM session WHERE id = ?1
+        UNION ALL
+        SELECT s.id, s.parent_id, chain.depth + 1 FROM session s JOIN chain ON s.id = chain.parent_id WHERE chain.depth < ?2
+      ) SELECT id, parent_id, depth FROM chain ORDER BY depth`).all(sessionId, MAX_HOPS);
+    const chain = rows.map(row => row.id);
+    if (rows.length === 0) return { root: null, evidence: { method: 'host_parent_walk', status: 'session_missing', hops: 0, chain } };
+    if (new Set(chain).size !== chain.length) return { root: null, evidence: { method: 'host_parent_walk', status: 'cycle', hops: rows.length - 1, chain } };
+    const last = rows[rows.length - 1]!;
+    if (last.parent_id === null) return { root: last.id, evidence: { method: 'host_parent_walk', status: 'root', hops: last.depth, chain } };
+    const status = last.depth >= MAX_HOPS ? 'depth_exhausted' : 'missing_parent';
+    return { root: null, evidence: { method: 'host_parent_walk', status, hops: last.depth, chain } };
+  } catch (error) {
+    return { root: null, evidence: { method: 'host_parent_walk', status: 'error', hops: 0, chain: [], error: error instanceof Error ? error.name : 'unknown' } };
+  }
+}
+
+export interface ObservationRecord {
+  kind: 'search' | 'fetch';
+  ownerProjectUuid: string;
+  executorSessionId: string | null;
+  executorMessageId: string | null;
+  observedAgentId: string | null;
+  startedAtMs: number;
+  producedAtMs: number | null;
+  payload: Record<string, unknown>;
+}
+
+/** Produced-output facts measured on the actual text returned to the host (after annotation and formatting). */
+export function producedTextFacts(text: string, surface: 'native' | 'mcp_bridge' = 'native'): { utf8_bytes: number; lines: number; native_truncation: { lines: number; bytes: number } | null; serialization: string } {
+  let lines = 1;
+  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) lines++;
+  // Known native threshold (OpenCode tool output: 2,000 lines or 50 KiB, head kept); provenance in search-output.ts.
+  // The MCP bridge's transport serialization and any truncation threshold are unknown here: recorded as such.
+  return surface === 'native'
+    ? { utf8_bytes: Buffer.byteLength(text, 'utf8'), lines, native_truncation: { lines: 2000, bytes: 50 * 1024 }, serialization: 'returned_text' }
+    : { utf8_bytes: Buffer.byteLength(text, 'utf8'), lines, native_truncation: null, serialization: 'json_stringify_of_handler_result' };
+}
+
+/** Best-effort read of the latest committed local event sequence (fetch watermark). Null when unavailable — never 0. */
+export function readObservationWatermark(readDb: Database): number | null {
+  try {
+    const row = readDb.query<{ seq: number | null }, []>('SELECT MAX(event_seq) AS seq FROM search_observations').get();
+    return row?.seq ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Append one observation on an ephemeral existing-only RW handle: busy_timeout 0, synchronous NORMAL,
+ * trusted_schema OFF, recursive_triggers OFF, foreign_keys ON; no journal_mode/optimize/migration/extension.
+ * Event + counters + backup_change_counter commit atomically. Returns true when committed.
+ */
+export function appendSearchObservation(dbPath: string, sessionDb: Database | null, record: ObservationRecord): boolean {
+  let db: Database | null = null;
+  let inTransaction = false;
+  try {
+    const { root, evidence } = resolveRootSession(sessionDb, record.executorSessionId);
+    const payloadJson = JSON.stringify(record.payload);
+    const bytes = Buffer.byteLength(payloadJson, 'utf8');
+    db = new Database(dbPath, { readwrite: true, create: false });
+    db.exec('PRAGMA busy_timeout = 0');
+    db.exec('PRAGMA synchronous = NORMAL');
+    db.exec('PRAGMA trusted_schema = OFF');
+    db.exec('PRAGMA recursive_triggers = OFF');
+    db.exec('PRAGMA foreign_keys = ON');
+    db.exec('BEGIN IMMEDIATE');
+    inTransaction = true;
+    db.query(`INSERT INTO search_observations (observation_id, kind, owner_project_uuid, executor_session_id, executor_message_id,
+        observed_agent_id, observed_agent_role, host_call_id, root_session_id, root_evidence_json, started_at_ms, produced_at_ms,
+        payload_version, payload_json, stored_payload_bytes)
+      VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?)`).run(
+      randomUUID(), record.kind, record.ownerProjectUuid, record.executorSessionId, record.executorMessageId, record.observedAgentId,
+      root, JSON.stringify(evidence), record.startedAtMs, record.producedAtMs, SEARCH_OBSERVATION_PAYLOAD_VERSION, payloadJson, bytes);
+    const counted = db.query(`UPDATE search_observation_meta SET events = events + 1,
+        searches = searches + (? = 'search'), fetches = fetches + (? = 'fetch'), payload_bytes = payload_bytes + ? WHERE id = 1`)
+      .run(record.kind, record.kind, bytes).changes;
+    if (counted !== 1) throw Object.assign(new Error('observation meta row missing'), { code: 'meta_missing' });
+    db.exec("UPDATE project_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), modified_at = datetime('now') WHERE key = 'backup_change_counter'");
+    db.exec('COMMIT');
+    inTransaction = false;
+    searchObservationProcessCounters.appended++;
+    return true;
+  } catch (error) {
+    if (inTransaction && db) { try { db.exec('ROLLBACK'); } catch { /* the loss below is the reported outcome */ } }
+    searchObservationProcessCounters.lost++;
+    const code = (error as { code?: unknown })?.code;
+    searchObservationProcessCounters.last_loss_code = typeof code === 'string' ? code : error instanceof Error ? error.name : 'unknown';
+    samsDebug.warn('tools', 'CP087 search observation not recorded', { code: searchObservationProcessCounters.last_loss_code });
+    return false;
+  } finally {
+    try { db?.close(); } catch { /* nothing further to report */ }
+  }
+}
+
+/** Original request facts BEFORE normalization: which keys the caller supplied, and their values. */
+export function originalRequest(args: unknown): { supplied_keys: string[]; values: Record<string, unknown> } {
+  const values = args && typeof args === 'object' && !Array.isArray(args) ? { ...(args as Record<string, unknown>) } : {};
+  return { supplied_keys: Object.keys(values), values };
+}
+
+/** Where and on whose behalf an observation is recorded. */
+export interface ObservationSite {
+  /** File path of the caller-home database (bun:sqlite Database.filename). Null ⇒ not recordable (loss). */
+  dbPath: string | null;
+  sessionDb: Database | null;
+  ownerProjectUuid: string;
+  executorSessionId: string | null;
+  executorMessageId: string | null;
+  observedAgentId: string | null;
+  /** 'native' | 'mcp_bridge': which wrapper produced the output (its truncation threshold differs). */
+  surface: 'native' | 'mcp_bridge';
+}
+
+interface ObservedResultRow { entry_id: string; project_id: string; class?: string; overlays?: string[] }
+interface TargetObservationLike {
+  project_id: string;
+  observation: null | {
+    family: string; path: string; fallback: string | null; coverage_store: string | null; tokenized_rows: number | null;
+    pending_rows: number | null; tokenize_ms: number | null; total_matches: number;
+    page: Array<{ entry_id: string; rank: number; final_score: number; cosine: number | null; coverage: number | null; word_rank: number | null;
+      meaning_rank: number | null; physical_word: boolean | null; physical_vector: boolean | null; trigger: boolean }>;
+  };
+}
+
+/** Record one accepted logical sams_search (any route, including zero, exact, metadata, fallback and error). */
+export function recordSearchObservation(site: ObservationSite, input: {
+  args: unknown; effectiveMaxResults: number | null; family: string; route: string | null;
+  targets: readonly TargetObservationLike[]; results: readonly ObservedResultRow[] | null; totalMatches: number | null;
+  text: string; errorCode: string | null; startedAtMs: number;
+}): boolean {
+  const page = (input.results ?? []).map((row, index) => {
+    const target = input.targets.find(t => t.project_id === row.project_id)?.observation ?? null;
+    const own = target?.page.find(p => p.entry_id === row.entry_id) ?? null;
+    return { canonical_id: row.entry_id, target: row.project_id, rank: index + 1,
+      target_rank: own?.rank ?? null, final_score: own?.final_score ?? null, cosine: own?.cosine ?? null, coverage: own?.coverage ?? null,
+      word_rank: own?.word_rank ?? null, meaning_rank: own?.meaning_rank ?? null, physical_word: own?.physical_word ?? null,
+      physical_vector: own?.physical_vector ?? null, trigger: own?.trigger ?? null, class: row.class ?? null, overlays: row.overlays ?? null };
+  });
+  // Degraded read: a B2c target that could not use the word-match index (or fell back to L1).
+  for (const t of input.targets) {
+    const o = t.observation;
+    if (o && ((o.family === 'b2c' && o.path === 'uncached' && o.coverage_store !== 'forced_uncached') || o.fallback !== null)) {
+      searchObservationProcessCounters.degraded_reads++;
+    }
+  }
+  const payload = {
+    surface: site.surface,
+    request: originalRequest(input.args),
+    effective: { max_results: input.effectiveMaxResults },
+    family: input.family, route: input.route,
+    targets: input.targets.map(t => ({ project_id: t.project_id, ...(t.observation ? { ...t.observation, page: undefined } : { observation: null }) })),
+    page, total_matches: input.totalMatches,
+    produced: producedTextFacts(input.text, site.surface),
+    error_code: input.errorCode,
+  };
+  if (!site.dbPath) { searchObservationProcessCounters.lost++; searchObservationProcessCounters.last_loss_code = 'no_db_path'; return false; }
+  return appendSearchObservation(site.dbPath, site.sessionDb, { kind: 'search', ownerProjectUuid: site.ownerProjectUuid,
+    executorSessionId: site.executorSessionId, executorMessageId: site.executorMessageId, observedAgentId: site.observedAgentId,
+    startedAtMs: input.startedAtMs, producedAtMs: Date.now(), payload });
+}
+
+const CANONICAL_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[1-9][0-9]*$/;
+
+/** Record one accepted logical sams_get_state: requested order and duplicates, identities, per-ID outcome, visibility. */
+export function recordFetchObservation(site: ObservationSite, input: {
+  args: unknown; requested: readonly string[]; entries: readonly Record<string, unknown>[] | null; watermark: number | null;
+  text: string; errorCode: string | null; startedAtMs: number;
+}): boolean {
+  const produced = producedTextFacts(input.text, site.surface);
+  // A single-line JSON output past the host's limit is cut: which entries survived is not known.
+  const visible: boolean | 'unknown' = produced.native_truncation !== null && produced.utf8_bytes <= produced.native_truncation.bytes && produced.lines <= produced.native_truncation.lines
+    ? true : 'unknown';
+  const requested = input.requested.map((id, index) => {
+    const entry = input.entries?.[index] ?? null;
+    const failed = !entry || Object.prototype.hasOwnProperty.call(entry, 'error');
+    const returnedId = !failed && typeof entry!.entry_id === 'string' ? entry!.entry_id as string : null;
+    return {
+      requested: id,
+      canonical_id: returnedId ?? (CANONICAL_ID.test(id) ? id : null),
+      project: !failed && typeof entry!.project_id === 'string' ? entry!.project_id : null,
+      outcome: entry === null ? 'unknown' : failed ? 'error' : 'returned',
+      returned_visible: entry === null ? 'unknown' : visible,
+    };
+  });
+  const payload = { surface: site.surface, request: originalRequest(input.args), watermark_event_seq: input.watermark,
+    requested, produced, error_code: input.errorCode };
+  if (!site.dbPath) { searchObservationProcessCounters.lost++; searchObservationProcessCounters.last_loss_code = 'no_db_path'; return false; }
+  return appendSearchObservation(site.dbPath, site.sessionDb, { kind: 'fetch', ownerProjectUuid: site.ownerProjectUuid,
+    executorSessionId: site.executorSessionId, executorMessageId: site.executorMessageId, observedAgentId: site.observedAgentId,
+    startedAtMs: input.startedAtMs, producedAtMs: Date.now(), payload });
+}
+
+/** A stable, content-free error code for an observation (never a message or stack). */
+export function observationErrorCode(error: unknown): string {
+  const code = (error as { code?: unknown })?.code;
+  if (typeof code === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(code)) return code;
+  return error instanceof Error ? error.name : 'unknown';
+}

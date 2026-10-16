@@ -1,0 +1,175 @@
+/**
+ * CP-stm-087 A2 (BD7) through the REAL native wrappers: one caller-home observation per accepted sams_search /
+ * sams_get_state call, host-parent root evidence, fetch watermark and the derived route view, nonfatal loss,
+ * backup counter, and sams_status's word-match-index and observation report. Also L2 (no +0.1 under b2c).
+ * Author: Partner-Opus (ses_eb96d0365ffeB1Df8I8sDZ3aQx) 2026-10-16T18:40-05:00
+ */
+import { afterEach, describe, expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { mkdirSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { initializeProjectDatabase } from '../../src/core/migrations.js';
+import { createOpenCodeTools } from '../../src/plugin/tools.js';
+import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
+import { SessionManager } from '../../src/plugin/session.js';
+import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
+import { resolveRootSession, searchObservationProcessCounters } from '../../src/plugin/search-observations.js';
+import { writeEntry } from '../../src/write/tools.js';
+import type { SessionContext, WriteInput } from '../../src/types.js';
+import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
+
+const UUID = 'c0870000-0000-4000-8000-0000000000a2';
+const WRITER: SessionContext = {
+  session_id: 'ses_cp087_obs', project_path: 'cp087-obs', session_index: 7, session_injected: true,
+  agent_name: 'cp087-obs', entries_created: 0, entries_modified: 0, entries_accessed: 0, queries_executed: 0,
+  entries_loaded: 0, context_peak_pct: null, last_activity_at: '2026-10-16T18:00:00-05:00',
+  recent_term_windows: new Map(), recentTurns: [], last_critical_check_at: null, message_count: 1,
+};
+const dirs: string[] = [];
+const open: Database[] = [];
+afterEach(() => {
+  for (const db of open.splice(0)) { try { db.close(); } catch { /* closed */ } }
+  for (const dir of dirs.splice(0)) { try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch { /* supervisor cleanup */ } }
+});
+
+async function world() {
+  const dir = createIsolatedTestDir('cp087-obs');
+  dirs.push(dir);
+  mkdirSync(join(dir, '.state'), { recursive: true });
+  const db = new Database(join(dir, '.state', 'sams.db'), { create: true });
+  open.push(db);
+  db.exec('PRAGMA journal_mode = WAL');
+  db.exec('PRAGMA foreign_keys = ON');
+  const { migrationResult } = initializeProjectDatabase(db);
+  if (!migrationResult.success) throw new Error(migrationResult.error);
+  const stmt = db.prepare('INSERT OR REPLACE INTO project_meta (key, value) VALUES (?, ?)');
+  for (const [k, v] of [['project_id', 'cp087-obs'], ['project_uuid', UUID], ['project_name', 'cp087-obs'], ['entry_sequence', '0'],
+    ['session_counter', '25'], ['backup_change_counter', '0']]) stmt.run(k, v);
+  const ids: string[] = [];
+  for (const content of ['alpha ledger settlement', 'beta ledger closing', 'gamma unrelated note']) {
+    ids.push((await writeEntry(db, { type: 'observation', skip_audn: true, injection_priority: 'SEARCH_AVAILABLE', content } as WriteInput, null, WRITER)).entry_id);
+  }
+  // A host session database: root <- parent <- child (the executor).
+  const host = new Database(':memory:');
+  open.push(host);
+  host.exec('CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT)');
+  host.exec("INSERT INTO session VALUES ('ses_root', NULL), ('ses_parent', 'ses_root'), ('ses_child', 'ses_parent'), ('ses_loop_a', 'ses_loop_b'), ('ses_loop_b', 'ses_loop_a')");
+  const tools = createOpenCodeTools({ db, readDb: db, embeddingProvider: null, sessionManager: new SessionManager(), federationDb: null,
+    projectPath: dir, sessionDb: host, resolvedConfig: CONFIG_DEFAULTS });
+  const ctx = (sessionID: string, messageID: string) => ({ sessionID, messageID, agent: 'partner-opus', directory: dir, worktree: dir,
+    abort: new AbortController().signal, metadata: () => {}, ask: async () => {} });
+  return { db, host, tools, ctx, ids };
+}
+type Obs = { event_seq: number; kind: string; observed_agent_id: string | null; observed_agent_role: string | null; root_session_id: string | null;
+  root_evidence_json: string; executor_message_id: string | null; payload_json: string; stored_payload_bytes: number };
+const events = (db: Database) => db.query<Obs, []>('SELECT * FROM search_observations ORDER BY event_seq').all();
+
+describe('CP-087 A2 search/fetch observations', () => {
+  test('one caller-home event per call, after the output; root from complete host ancestry; counters and backup counter move together', async () => {
+    const { db, tools, ctx } = await world();
+    const before = db.query<{ value: string }, []>("SELECT value FROM project_meta WHERE key = 'backup_change_counter'").get()!.value;
+    const text = await tools.sams_search.execute({ query: 'ledger' } as never, ctx('ses_child', 'msg_1') as never);
+    const out = JSON.parse(text);
+    expect(out.results.length).toBe(2);
+    const [e] = events(db);
+    expect(e).toMatchObject({ kind: 'search', observed_agent_id: 'partner-opus', observed_agent_role: null, root_session_id: 'ses_root', executor_message_id: 'msg_1' });
+    expect(JSON.parse(e!.root_evidence_json)).toMatchObject({ status: 'root', hops: 2, chain: ['ses_child', 'ses_parent', 'ses_root'] });
+    const payload = JSON.parse(e!.payload_json);
+    expect(payload).toMatchObject({ family: 'b2c', route: 'ranked', surface: 'native', total_matches: out.total_matches,
+      produced: { utf8_bytes: Buffer.byteLength(text, 'utf8') } });
+    expect(payload.page.map((p: { canonical_id: string; rank: number }) => [p.canonical_id, p.rank])).toEqual(out.results.map((r: { entry_id: string }, i: number) => [r.entry_id, i + 1]));
+    expect(payload.request).toEqual({ supplied_keys: ['query'], values: { query: 'ledger' } });
+    expect(e!.stored_payload_bytes).toBe(Buffer.byteLength(e!.payload_json, 'utf8'));
+    expect(db.query<{ events: number; searches: number; fetches: number; payload_bytes: number }, []>('SELECT events, searches, fetches, payload_bytes FROM search_observation_meta').get())
+      .toEqual({ events: 1, searches: 1, fetches: 0, payload_bytes: e!.stored_payload_bytes });
+    expect(Number(db.query<{ value: string }, []>("SELECT value FROM project_meta WHERE key = 'backup_change_counter'").get()!.value)).toBeGreaterThan(Number(before));
+  });
+
+  test('exact-ID, metadata and error routes are each one event; an error keeps its output and records only a code', async () => {
+    const { db, tools, ctx, ids } = await world();
+    await tools.sams_search.execute({ query: ids[0] } as never, ctx('ses_root', 'm1') as never);
+    await tools.sams_search.execute({ type: 'observation' } as never, ctx('ses_root', 'm2') as never);
+    const bad = await tools.sams_search.execute({ query: 'ledger', since: 'not a date' } as never, ctx('ses_root', 'm3') as never);
+    expect(JSON.parse(bad).error).toBeDefined();
+    const rows = events(db).map(e => JSON.parse(e.payload_json));
+    expect(rows.map(r => r.route)).toEqual(['exact_id', 'metadata', null]);
+    expect(rows[2].error_code).toBe('Error');
+    expect(JSON.stringify(rows[2])).not.toContain(JSON.parse(bad).error); // the message stays out; the request it came from is recorded
+  });
+
+  test('fetch: requested order/duplicates/outcomes, watermark at fetch start, and the route view joins earlier listings in the same root', async () => {
+    const { db, tools, ctx, ids } = await world();
+    await tools.sams_search.execute({ query: 'ledger' } as never, ctx('ses_child', 'm1') as never);
+    await tools.sams_get_state.execute({ entry_ids: [ids[1], ids[1], 'cp087-obs:999'] } as never, ctx('ses_parent', 'm2') as never);
+    const [, fetch] = events(db);
+    const payload = JSON.parse(fetch!.payload_json);
+    expect(fetch!.root_session_id).toBe('ses_root');
+    expect(payload.watermark_event_seq).toBe(events(db)[0]!.event_seq);
+    expect(payload.requested.map((r: { outcome: string }) => r.outcome)).toEqual(['returned', 'returned', 'error']);
+    const routes = db.query<{ entry_id: string; search_rank: number }, []>('SELECT entry_id, search_rank FROM search_fetch_routes ORDER BY request_position').all();
+    expect(routes.map(r => r.entry_id)).toEqual([ids[1], ids[1]]);
+  });
+
+  test('loss is nonfatal: the original output is returned unchanged and the process-local loss counter moves', async () => {
+    const { db, tools, ctx } = await world();
+    const reference = await tools.sams_search.execute({ query: 'ledger' } as never, ctx('ses_root', 'm1') as never);
+    db.exec('DROP VIEW search_fetch_routes');
+    db.exec('DROP TABLE search_observations');
+    const lost = searchObservationProcessCounters.lost;
+    const again = await tools.sams_search.execute({ query: 'ledger' } as never, ctx('ses_root', 'm2') as never);
+    expect(searchObservationProcessCounters.lost).toBe(lost + 1);
+    const strip = (s: string) => { const o = JSON.parse(s); for (const r of o.results) delete r.staleness_days; return o; };
+    expect(strip(again)).toEqual(strip(reference));
+  });
+
+  test('root evidence: cycle, missing parent and unavailable host are unknown (null), never the last ancestor', () => {
+    const host = new Database(':memory:');
+    host.exec('CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT)');
+    host.exec("INSERT INTO session VALUES ('a', 'b'), ('b', 'a'), ('orphan', 'gone')");
+    expect(resolveRootSession(host, 'a')).toMatchObject({ root: null, evidence: { status: 'cycle' } });
+    expect(resolveRootSession(host, 'orphan')).toMatchObject({ root: null, evidence: { status: 'missing_parent' } });
+    expect(resolveRootSession(null, 'a')).toMatchObject({ root: null, evidence: { status: 'host_unavailable' } });
+    const deep = new Database(':memory:');
+    deep.exec('CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT)');
+    const ins = deep.prepare('INSERT INTO session VALUES (?, ?)');
+    for (let i = 0; i < 80; i++) ins.run(`s${i}`, i === 79 ? null : `s${i + 1}`);
+    expect(resolveRootSession(deep, 's0')).toMatchObject({ root: null, evidence: { status: 'depth_exhausted', hops: 64 } });
+    host.close(); deep.close();
+  });
+
+  test('the MCP bridge records the same facts with its own surface and NULL message/agent', async () => {
+    const { db, host } = await world();
+    const bridge = createMCPTools({ db, readDb: db, embeddingProvider: null, sessionContext: { ...WRITER, session_id: 'ses_child' }, sessionDb: host, resolvedConfig: CONFIG_DEFAULTS });
+    await bridge.find(t => t.name === 'sams_search')!.handler({ query: 'ledger' });
+    const [e] = events(db);
+    expect(e).toMatchObject({ kind: 'search', root_session_id: 'ses_root', executor_message_id: null, observed_agent_id: null });
+    expect(JSON.parse(e!.payload_json).produced).toMatchObject({ native_truncation: null, serialization: 'json_stringify_of_handler_result' });
+  });
+});
+
+describe('CP-087 L2 and status', () => {
+  test('a b2c release keeps access count/time but no longer adds +0.1 storage_strength per retrieval', async () => {
+    const { db, tools, ctx, ids } = await world();
+    const before = db.query<{ s: number; c: number }, [string]>('SELECT storage_strength AS s, access_count AS c FROM state_entries WHERE entry_id = ?').get(ids[0]!)!;
+    await tools.sams_get_state.execute({ entry_ids: [ids[0]] } as never, ctx('ses_root', 'm1') as never);
+    const after = db.query<{ s: number; c: number }, [string]>('SELECT storage_strength AS s, access_count AS c FROM state_entries WHERE entry_id = ?').get(ids[0]!)!;
+    expect(after).toEqual({ s: before.s, c: before.c + 1 });
+  });
+
+  test('sams_status reports ready, then degraded with pending rows, and the observation counts against the 1 GB review point', async () => {
+    const { db, tools, ctx } = await world();
+    await tools.sams_search.execute({ query: 'ledger' } as never, ctx('ses_root', 'm1') as never);
+    const ready = JSON.parse(await tools.sams_status.execute({} as never, ctx('ses_root', 'm2') as never)).projects[0].search;
+    expect(ready).toMatchObject({ ranking_family: 'b2c', word_match_index: { mode: 'ready', pending_rows: 0 },
+      observations: { events: 1, searches: 1, fetches: 0, review_bytes: 1024 ** 3, review_reached: false } });
+    expect(ready.this_process).toMatchObject({ appended: expect.any(Number) });
+    db.exec("UPDATE state_entries SET content = content || ' edited'");
+    const degraded = JSON.parse(await tools.sams_status.execute({} as never, ctx('ses_root', 'm3') as never)).projects[0].search;
+    expect(degraded.word_match_index).toMatchObject({ mode: 'degraded', pending_rows: 3 });
+    expect(degraded.word_match_index.backlog_warning).toBeUndefined();
+    db.exec('DROP TRIGGER search_cov_mark_insert');
+    const broken = JSON.parse(await tools.sams_status.execute({} as never, ctx('ses_root', 'm4') as never)).projects[0];
+    expect(broken.search.word_match_index).toEqual({ mode: 'needs-build', reason: 'hook search_cov_mark_insert missing' });
+    expect(broken.anomalies.some((a: string) => a.includes('needs reinstall'))).toBe(true);
+  });
+});
