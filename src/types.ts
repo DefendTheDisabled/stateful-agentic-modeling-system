@@ -704,7 +704,7 @@ export type HeldSection = 'project' | 'limits' | 'backbone' | 'collaborators' | 
 export interface HeldSectionAccount {
   section: HeldSection;
   share: number;
-  /** Its guaranteed amount: its share of the room, or its floor when larger; when the never-shortened sections leave too little, lowered (recent changes first, then the others in proportion to their shares) but never below the floor. For never-shortened sections, their share. */
+  /** Its guaranteed amount: its share of the room, or its floor when larger, and no more than it needs; when the never-shortened sections leave too little, lowered (recent changes first, then the others in proportion to their shares) but never below the floor. For never-shortened sections, their share. */
   minimum: number;
   allotted: number;
   need: number;

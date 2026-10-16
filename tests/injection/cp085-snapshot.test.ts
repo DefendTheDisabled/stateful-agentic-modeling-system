@@ -278,7 +278,7 @@ describe('CP085 B5/B6/B7/B10/B14/B15 — proportions, events, charges and presen
       .toEqual({ foundational: 1, injection_priority: 'ALWAYS_LOADED' });
   });
 
-  test('unknown membership keeps all profiles; global yield reduces every representative proportionately', async () => {
+  test('unknown membership keeps all profiles; with no room every representative is a summary line', async () => {
     seed(1, { type: 'agent_state', section: 'Performance Patterns', subject: 'a', content: 'a'.repeat(1000) });
     seed(2, { type: 'agent_state', section: 'Performance Patterns', subject: 'b', content: 'b'.repeat(1000) });
     const state = await select({ roster: { status: 'unknown' }, budget: 1 });

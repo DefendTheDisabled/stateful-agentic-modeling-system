@@ -140,6 +140,35 @@ describe('CP-stm-088 r2 allotHeldSections - minimum shares, spare by priority, n
       expect(total).toBeLessThanOrEqual(Math.max(left, short.reduce((sum, key) => sum + floor[key], 0)) + 1e-6);
     }
   });
+
+  test('a cut never leaves a section below its share while another sits above its own (a section needing less releases its share first)', () => {
+    // The shortfall from over-share standing decisions is 50. Pins need nothing and the backbone less than its share:
+    // counting their unused shares as demand would cut recent changes to 50 and then hand the spare to collaborators.
+    const allot = allotHeldSections(1000, sections({ project: 150, limits: 350, backbone: 100, collaborators: 1000, pins: 0, recent: 200 }),
+      sections({ recent: 40 }));
+    expect(allot.recent.allotted).toBeCloseTo(100, 9); expect(allot.collaborators.allotted).toBeCloseTo(300, 9);
+    expect(allot.backbone.allotted).toBe(100); expect(allot.pins.allotted).toBe(0);
+  });
+
+  test('over many inputs, no section is held below its share-based minimum while another sits above its own', () => {
+    let seedValue = 11;
+    const random = () => { seedValue = (seedValue * 1103515245 + 12345) % 2147483648; return seedValue / 2147483648; };
+    const short = ['backbone', 'collaborators', 'pins', 'recent'] as const;
+    let cuts = 0;
+    for (let i = 0; i < 4000; i++) {
+      const room = Math.round(random() * 30000);
+      // Some sections need little or nothing, as real projects do (no pins; a short backbone).
+      const need = sections(Object.fromEntries(Object.keys(HELD_SHARES).map(key => [key, random() < 0.25 ? 0 : Math.round(random() * 12000)])));
+      const floor = sections(Object.fromEntries(short.map(key => [key, Math.round(need[key] * random() * 0.6)])));
+      const allot = allotHeldSections(room, need, floor);
+      const base = (key: typeof short[number]) => Math.max(HELD_SHARES[key] * room, floor[key]);
+      const below = short.filter(key => allot[key].allotted < Math.min(need[key], base(key)) - 1e-6);
+      const above = short.filter(key => allot[key].allotted > base(key) + 1e-6);
+      if (below.length) cuts++;
+      expect(below.length && above.length ? { i, below, above } : null).toBeNull();
+    }
+    expect(cuts).toBeGreaterThan(100);
+  });
 });
 
 describe('CP-stm-088 r2 graded shortening - least important entries first, one at a time, never dropped', () => {

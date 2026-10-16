@@ -37,11 +37,12 @@ export interface HeldAllotment { minimum: number; allotted: number }
 /**
  * CP-stm-088 r2, in rendered characters. The project's identity and status and the standing decisions are
  * never shortened: they take what they need. Each other section's minimum starts at its share, or at its
- * floor (every entry a summary line; recent changes at 10 lines) when that is larger. When these minimums do
- * not fit in what the never-shortened sections leave, the shortfall comes first out of recent changes (down
- * to their floor), then out of the backbone, collaborators and pins in proportion to their shares, none below
- * its floor. Room a section does not need goes to sections still short, in priority order. `minimum` is the
- * guaranteed amount after these reductions (for never-shortened sections, their share of the room).
+ * floor (every entry a summary line; recent changes at 10 lines) when that is larger, and no more than the
+ * section needs (never below its floor). When these minimums do not fit in what the never-shortened sections
+ * leave, the shortfall comes first out of recent changes (down to their floor), then out of the backbone,
+ * collaborators and pins in proportion to their shares, none below its floor. Room left over goes to sections
+ * still short, in priority order. `minimum` is the guaranteed amount after these steps (for never-shortened
+ * sections, their share of the room).
  */
 export function allotHeldSections(
   room: number, need: Record<HeldSection, number>, floor: Record<HeldSection, number>,
@@ -56,10 +57,13 @@ export function allotHeldSections(
   const left = Math.max(0, space - fixedNeed);
   // Start from each share; a section that cannot shrink that far is raised to its floor.
   const minimum = Object.fromEntries(SHORTENABLE.map(key => [key, Math.max(share[key] * space, floor[key])])) as Record<Shortenable, number>;
+  // A section needing less than its minimum releases the rest before any section is cut, so a cut never
+  // leaves room that spare would then hand to another section above its own share.
+  for (const key of SHORTENABLE) minimum[key] = Math.max(Math.min(need[key], minimum[key]), floor[key]);
   let deficit = SHORTENABLE.reduce((sum, key) => sum + minimum[key], 0) - left;
   if (deficit > 0) {
     // Recent changes give way first, down to their floor (a view of the change log, CP-085 B7/B10) ...
-    const give = Math.min(deficit, minimum.recent - floor.recent);
+    const give = Math.max(0, Math.min(deficit, minimum.recent - floor.recent));
     minimum.recent -= give; deficit -= give;
     // ... then the three model sections in proportion to their shares, none below its floor.
     let active = (['backbone', 'collaborators', 'pins'] as const).filter(key => minimum[key] > floor[key]);
