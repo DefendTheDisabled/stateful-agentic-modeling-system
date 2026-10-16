@@ -41,8 +41,8 @@ async function select(options: { budget?: number; roster?: ConfiguredRoster; ind
 }
 const indexLine = (block: string, id: string) => block.split('\n').find(line => line.startsWith(`- ${id} · `));
 
-describe('CP-stm-088 A1 - a standing decision\'s checked sources are not cited evidence', () => {
-  test('checked sources lose only the limit\'s vote; plain mentions and every other owner still count', async () => {
+describe('CP-stm-088 A1 withdrawn - a standing decision\'s citations stay cited evidence', () => {
+  test('checked sources and plain mentions in a limit count with every other owner\'s citations', async () => {
     seed(1, { type: 'project_state', section: 'project-status', content: 'Fronts rest on p:20 and p:21.' });
     seed(2, { type: 'constraint', section: 'standing-decisions',
       content: 'Limit.\nSources: [p:20 · checked 2026-10-12T00:00Z], [p:22 · checked 2026-10-12T00:00Z]. Not to be confused with p:23.' });
@@ -51,28 +51,11 @@ describe('CP-stm-088 A1 - a standing decision\'s checked sources are not cited e
     const data = readSnapshotData(db, T);
     const universe = data.rows.filter(row => [20, 21, 22, 23, 24].includes(Number(row.entry_id.split(':')[1])));
     const owners = data.rows.filter(row => row.entry_id === 'p:1' || row.entry_id === 'p:2');
-    // Control: without the restatement map both owners count, so the shared source has two votes.
-    const control = readStartIndexEvidence(db, data, universe, owners, 'p', null, new Map(), []);
-    expect(Object.fromEntries(control.cited)).toEqual({ 'p:20': 2, 'p:21': 1, 'p:22': 1, 'p:23': 1 });
-    const restated = new Map([['p:2', new Set(['p:20', 'p:22'])]]);
-    const evidence = readStartIndexEvidence(db, data, universe, owners, 'p', null, new Map(), [], restated);
-    expect(Object.fromEntries(evidence.cited)).toEqual({ 'p:20': 1, 'p:21': 1, 'p:23': 1 });
-    // The composed start applies the same rule: p:22 is listed only on other evidence, never as cited.
+    const evidence = readStartIndexEvidence(db, data, universe, owners, 'p', null, new Map(), []);
+    expect(Object.fromEntries(evidence.cited)).toEqual({ 'p:20': 2, 'p:21': 1, 'p:22': 1, 'p:23': 1 });
     const block = formatStateBlock(await select());
-    expect(indexLine(block, 'p:20')).toContain('(cited, revised');
-    expect(indexLine(block, 'p:23')).toContain('(cited, revised');
-    expect(indexLine(block, 'p:22')).toBeDefined();
-    expect(indexLine(block, 'p:22')).not.toContain('cited');
+    for (const id of ['p:20', 'p:22', 'p:23']) expect(indexLine(block, id)).toContain('(cited, revised');
     expect(indexLine(block, 'p:24')).not.toContain('cited');
-  });
-
-  test('a UUID-form checked citation is the same restated source as its display form', async () => {
-    db.exec("INSERT INTO project_meta(key,value) VALUES ('project_uuid','aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa')");
-    seed(2, { type: 'constraint', section: 'standing-decisions',
-      content: 'p:20 restated. Source: [aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:20 · checked 2026-10-12T00:00Z].' });
-    seed(20); fillRecent();
-    const block = formatStateBlock(await select());
-    expect(indexLine(block, 'p:20')).not.toContain('cited');
   });
 });
 

@@ -105,8 +105,8 @@ export function formatStartIndexLine(entry: StartIndexEntry, projectName: string
 
 /** CP-stm-088 C2: fixed legend inside the heading, so the fixed overhead charges it to the firm index. */
 export const START_INDEX_LEGEND = 'Each line ends with why it is listed: match (similar to this session\'s opening message), ' +
-  'cited (named by an entry above: the identity, the status, a standing decision other than as its checked source, the backbone or a standing pin), revised Nd ago (its content or status last ' +
-  'changed N days ago), rated useful Nd ago (an agent last rated it useful N days ago), curated (reserved by a curator ' +
+  'cited (named by the identity, the status, a standing decision, the backbone or a standing pin above), revised Nd ago ' +
+  '(created, or changed in content or status, N days ago), rated useful Nd ago (an agent last rated it useful N days ago), curated (reserved by a curator ' +
   'for a limited time).';
 const START_INDEX_HEADING = `\n\n## Index\n${START_INDEX_LEGEND}\n`;
 
@@ -225,7 +225,7 @@ function snapshotOpening(present: string[]): string {
 export const LIMIT_FRAMING = 'Standing decisions and the limits they set, each with its scope and source. Each comes from a decision the user made (user decision), an agent\'s proposal the user approved (user-approved), or agents\' derivation from work the user directed, where the user\'s intent is clear (agent-derived); the heading names the origin where one is recorded. They inform your judgment: weigh them with your instructions, and when they conflict, raise it with whoever directed you.';
 
 /** CP-stm-088 C2: defines the change count, shown only when some line carries one. */
-export const RECENT_COUNT_LEGEND = '×N: the entry has N recorded changes, its creation included; the line names the latest.';
+export const RECENT_COUNT_LEGEND = '×N: N recorded changes to the line\'s first entry (creation, content or status revisions, retirement); a retired entry\'s line names its retirement, otherwise its latest change.';
 
 /**
  * CP-stm-088 C1: a replacement row describes the current entry; the retired ID is only the arrow's origin.

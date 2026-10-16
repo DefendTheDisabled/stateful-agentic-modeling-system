@@ -4,9 +4,9 @@ import type { ConfiguredRoster, CrossProjectNotification, EmbeddingProvider, Inj
   SessionStartSnapshot, SnapshotRepresentation, SnapshotProfile, InjectionMetadata } from '../types.js';
 import { readSnapshotData, isCurrentStartRow, isSessionPerformance, isProfile, newestCreated,
   latestEventOrder, navigation, fullEntry, recentEvents, checkedCitationCues, readRatings,
-  readActiveDays, limitOrigin, parseCheckedCitations, type SnapshotRow } from './snapshot-data.js';
+  readActiveDays, limitOrigin, type SnapshotRow } from './snapshot-data.js';
 import { validQueryVector, readStartIndexEvidence, rankStartIndex, fitStartIndex } from './start-index.js';
-import { displayEntryId, measureStateBlock } from './formatting.js';
+import { measureStateBlock } from './formatting.js';
 
 export interface SnapshotSelectionInput {
   projectId: string; projectName: string; selectedAt: string; sessionBoundary: string | null;
@@ -63,13 +63,8 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
   }
   const ratings = input.indexBudget > 0 ? readRatings(db, data.selectedMs) : new Map();
   const days = input.indexBudget > 0 ? readActiveDays(db, data.selectedMs) : [];
-  // CP-stm-088 A1: a standing decision restates the binding content of the sources it cites with a checked time,
-  // so those source citations are not index evidence. Its other ID mentions, and every citation by identity,
-  // status, backbone or pins, are references whose index line adds the cited entry's content.
-  const restated = new Map(limits.map(row => [row.entry_id, new Set(parseCheckedCitations(row.content)
-    .map(citation => displayEntryId(citation.address, input.projectName)))]));
   const indexEvidence = readStartIndexEvidence(db, data, universe, [...project, ...limits, ...backbone, ...pins],
-    input.projectName, query, ratings, days, restated);
+    input.projectName, query, ratings, days);
   const typeCounts: InjectionMetadata['current_entries_by_type'] = {};
   for (const row of current) typeCounts[row.type] = (typeCounts[row.type] ?? 0) + 1;
   const missing: NonNullable<InjectionMetadata['missing_model_sections']> = [
