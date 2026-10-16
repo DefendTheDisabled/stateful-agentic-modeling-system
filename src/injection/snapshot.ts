@@ -55,24 +55,26 @@ export function allotHeldSections(
   } as Record<HeldSection, HeldAllotment>;
   const fixedNeed = need.project + need.limits;
   const left = Math.max(0, space - fixedNeed);
-  // Start from each share; a section that cannot shrink that far is raised to its floor.
-  const minimum = Object.fromEntries(SHORTENABLE.map(key => [key, Math.max(share[key] * space, floor[key])])) as Record<Shortenable, number>;
-  // A section needing less than its minimum releases the rest before any section is cut, so a cut never
-  // leaves room that spare would then hand to another section above its own share.
-  for (const key of SHORTENABLE) minimum[key] = Math.max(Math.min(need[key], minimum[key]), floor[key]);
+  // A section's cheapest whole form: all summary lines, unless its full form is shorter (short bodies, long summaries).
+  const lower = Object.fromEntries(SHORTENABLE.map(key => [key, Math.min(floor[key], need[key])])) as Record<Shortenable, number>;
+  // Start from each share, no more than the section needs and no less than its cheapest form. A section needing
+  // less than its share releases the rest before any section is cut, so a cut never leaves room that spare would
+  // then hand to another section above its own share.
+  const minimum = Object.fromEntries(SHORTENABLE.map(key =>
+    [key, Math.max(Math.min(need[key], share[key] * space), lower[key])])) as Record<Shortenable, number>;
   let deficit = SHORTENABLE.reduce((sum, key) => sum + minimum[key], 0) - left;
   if (deficit > 0) {
     // Recent changes give way first, down to their floor (a view of the change log, CP-085 B7/B10) ...
-    const give = Math.max(0, Math.min(deficit, minimum.recent - floor.recent));
+    const give = Math.max(0, Math.min(deficit, minimum.recent - lower.recent));
     minimum.recent -= give; deficit -= give;
     // ... then the three model sections in proportion to their shares, none below its floor.
-    let active = (['backbone', 'collaborators', 'pins'] as const).filter(key => minimum[key] > floor[key]);
+    let active = (['backbone', 'collaborators', 'pins'] as const).filter(key => minimum[key] > lower[key]);
     while (deficit > 1e-9 && active.length) {
       const weight = active.reduce((sum, key) => sum + share[key], 0);
       const cut = (key: Shortenable) => deficit * share[key] / weight;
-      const atFloor = active.filter(key => minimum[key] - cut(key) <= floor[key]);
+      const atFloor = active.filter(key => minimum[key] - cut(key) <= lower[key]);
       if (!atFloor.length) { for (const key of active) minimum[key] -= cut(key); deficit = 0; break; }
-      for (const key of atFloor) { deficit -= minimum[key] - floor[key]; minimum[key] = floor[key]; }
+      for (const key of atFloor) { deficit -= minimum[key] - lower[key]; minimum[key] = lower[key]; }
       active = active.filter(key => !atFloor.includes(key));
     }
   }
@@ -260,35 +262,71 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
   // Characters outside the six sections (opening, wrapper, footer, notifications); refined after each render.
   let fixed = measureStateBlock(assemble(fullChoice, false)).modelTokens * 4 - sum(need);
 
-  /** Shorten each section's least important entries, one at a time, until it fits; slack passes down the priority order. */
+  /**
+   * Two passes over whole entries. First, each section shortens its least important entries until it fits its own
+   * allotment (an entry whose summary line is not shorter than its full form stays full). Then the room left over,
+   * from rounding to whole entries and from the allotment, restores shortened entries, most important first: to
+   * sections still below their share-based minimum, in priority order, then to any section, in priority order.
+   * A section is left below its minimum only when its next entry would not fit in that minimum or in the room left.
+   */
   const restore = { backbone: 0, collaborators: 0, pins: 0, recent: 0 } as Record<Shortenable, number>;
-  const shorten = (allot: Record<HeldSection, HeldAllotment>): Choice => {
+  const shorten = (allot: Record<HeldSection, HeldAllotment>, space: number): Choice => {
     const choice: Choice = { backbone: new Set(), profiles: new Set(), pins: new Set(), recent: recentFull };
-    const steps: Record<Shortenable, () => boolean> = {
-      backbone: () => { const next = backboneOrder.find(id => !choice.backbone.has(id)); if (!next) return false; choice.backbone.add(next); return true; },
-      collaborators: () => { const next = profileOrder.find(name => !choice.profiles.has(name)); if (!next) return false; choice.profiles.add(next); return true; },
-      pins: () => { const next = pinOrder.find(id => !choice.pins.has(id)); if (!next) return false; choice.pins.add(next); return true; },
-      recent: () => { if (choice.recent <= recentFloor) return false; choice.recent--; return true; },
+    type Step = { undo: () => void; redo: () => void };
+    const taken: Record<Shortenable, Step[]> = { backbone: [], collaborators: [], pins: [], recent: [] };
+    const size = {} as Record<Shortenable, number>;
+    const ordered: Record<'backbone' | 'collaborators' | 'pins', [Set<string>, string[]]> = {
+      backbone: [choice.backbone, backboneOrder], collaborators: [choice.profiles, profileOrder], pins: [choice.pins, pinOrder],
     };
-    let carry = 0;
     for (const key of SHORTENABLE) {
-      const available = allot[key].allotted + carry;
-      let size = length(choice, key);
-      restore[key] = 0;
-      while (size > available && steps[key]()) { const before = size; size = length(choice, key); restore[key] = before - size; }
-      carry = Math.max(0, available - size);
+      size[key] = length(choice, key);
+      if (key === 'recent') {
+        while (size.recent > allot.recent.allotted && choice.recent > recentFloor) {
+          choice.recent--; size.recent = length(choice, 'recent');
+          taken.recent.push({ undo: () => { choice.recent++; }, redo: () => { choice.recent--; } });
+        }
+        continue;
+      }
+      const [set, order] = ordered[key];
+      for (const id of order) {
+        if (size[key] <= allot[key].allotted) break;
+        set.add(id);
+        const next = length(choice, key);
+        if (next < size[key]) { size[key] = next; taken[key].push({ undo: () => { set.delete(id); }, redo: () => { set.add(id); } }); }
+        else set.delete(id);
+      }
+    }
+    let room = space - need.project - need.limits - SHORTENABLE.reduce((total, key) => total + size[key], 0);
+    const shareMinimum = (key: Shortenable) =>
+      Math.min(need[key], Math.max(HELD_SHARES[key] * space, Math.min(floor[key], need[key])));
+    const give = (key: Shortenable, cap: number) => {
+      while (taken[key].length) {
+        const step = taken[key].at(-1)!;
+        step.undo();
+        const next = length(choice, key);
+        if (next - size[key] <= room && next <= cap) { room -= next - size[key]; size[key] = next; taken[key].pop(); }
+        else { step.redo(); return; }
+      }
+    };
+    for (const key of SHORTENABLE) give(key, shareMinimum(key));
+    for (const key of SHORTENABLE) give(key, Infinity);
+    for (const key of SHORTENABLE) {
+      const step = taken[key].at(-1);
+      if (!step) { restore[key] = 0; continue; }
+      step.undo(); restore[key] = length(choice, key) - size[key]; step.redo();
     }
     return choice;
   };
 
   let chosen: InjectionState | null = null;
   for (let attempt = 0; attempt < 4; attempt++) {
-    const allot = allotHeldSections(input.modelBudget * 4 - fixed, need, floor);
-    const choice = shorten(allot);
+    const space = Math.max(0, input.modelBudget * 4 - fixed);
+    const allot = allotHeldSections(space, need, floor);
+    const choice = shorten(allot, space);
     const used = lengths(choice);
     const accounts = HELD_SECTIONS.map(key => ({
       section: key, share: HELD_SHARES[key], minimum: allot[key].minimum / 4, allotted: allot[key].allotted / 4,
-      need: need[key] / 4, floor: floor[key] / 4, used: used[key] / 4,
+      need: need[key] / 4, floor: Math.min(floor[key], need[key]) / 4, used: used[key] / 4,
       entries: { project: project.length, limits: limits.length, backbone: backbone.length, collaborators: profileNames.length,
         pins: pins.length, recent: recentFull }[key],
       shortened: { project: 0, limits: 0, backbone: choice.backbone.size, collaborators: choice.profiles.size,

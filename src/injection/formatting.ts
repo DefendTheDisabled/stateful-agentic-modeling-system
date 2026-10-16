@@ -248,7 +248,7 @@ function formatRecentEvent(event: SnapshotEvent, project: string, shown: Set<str
   }
   const suffix = event.has_replacement_route ? ' (no current successor)' : '';
   // r2 (F11): a retired entry's own summary describes what it was, not what is current.
-  const was = (event.event_kind === 'invalidated' || event.has_replacement_route) && summary !== '(shown above)' ? 'was: ' : '';
+  const was = (event.event_kind === 'invalidated' || event.has_replacement_route) && summary !== '(shown above)' ? 'summary when retired: ' : '';
   return `${head}${displayEntryId(event.entry_id, project)} ${oneLine(event.title ?? 'Untitled')}${suffix} (${event.type})${qualifiers(event)} — ${was}${summary}`;
 }
 
@@ -361,7 +361,7 @@ function renderSnapshotBody(state: InjectionState, wholeTokens: number, modelTok
   // r2: the curation signal for state-manager; standing decisions never shorten, so their growth crowds the rest.
   const limits = accounts.find(account => account.section === 'limits');
   if ((meta.standing_decisions_over_share ?? 0) > 0 && limits) {
-    footer.push(`Standing decisions take ${limits.used.toFixed(2)} rendered tokens, more than their ${Math.round(limits.share * 100)}% share (${limits.minimum.toFixed(2)}); they are never shortened, so other sections give way when the allowance is full.`);
+    footer.push(`Standing decisions take ${limits.used.toFixed(2)} rendered tokens, more than their minimum share of ${limits.minimum.toFixed(2)} (${Math.round(limits.share * 100)}% of the allowance left after this block's opening, footer and notifications); they are never shortened, so other sections give way when the allowance is full.`);
   }
   const shortened = accounts.filter(account => account.shortened > 0 && account.section in SHORTENED_LABELS).map(account => {
     const [label, order] = SHORTENED_LABELS[account.section as keyof typeof SHORTENED_LABELS];
@@ -371,7 +371,7 @@ function renderSnapshotBody(state: InjectionState, wholeTokens: number, modelTok
   if (recentCut) shortened.push(`recent changes: ${recentCut.entries - recentCut.shortened} of ${recentCut.entries} lines kept, oldest cut first`);
   if (shortened.length) footer.push(`Shortened to fit the allowance — ${shortened.join('; ')}.`);
   if (missing.length) footer.push(`This project has no current entry yet for: ${missing.map(s => s === 'standing decisions' ? s : `project ${s}`).join(', ')}.`);
-  footer.push('Status and confidence are shown only where the status is not asserted or verified and the confidence is not 0.8.');
+  footer.push('Status is shown unless it is asserted or verified; confidence is shown unless it is 0.8.');
   footer.push(`Current entries by kind, not counting archived entries or Session Performance records: ${Object.entries(meta.current_entries_by_type ?? {}).map(([kind, count]) => `${kind}: ${count}`).join(', ') || 'none'}.`);
   if (plan.index_state === 'disabled') footer.push('Index disabled: index_token_budget is 0.');
   if (plan.index_state === 'below_floor') footer.push('Index omitted: its allotment cannot fit the heading, footer and one whole line.');

@@ -102,7 +102,7 @@ describe('CP-stm-088 C1 - replacement rows describe the current entry once', () 
     expect(block).toContain('· superseded ×2 · p:10 → p:11 New title (decision) · confidence 0.95 — New summary');
     expect(block).toContain('· superseded ×2 · p:12 → p:11 New title (decision) · confidence 0.95 — (shown above)');
     expect(block).toContain('· created · p:13 Title 13 (observation) — (shown above)');
-    expect(block).toContain('· invalidated ×2 · p:14 Gone (observation) — was: Gone summary');
+    expect(block).toContain('· invalidated ×2 · p:14 Gone (observation) — summary when retired: Gone summary');
     for (const absent of ['Old title', 'Old summary', 'Older title', 'confidence 0.4', ' · superseded · ']) expect(block).not.toContain(absent);
     expect(block).toContain(`## Recent changes\n${RECENT_COUNT_LEGEND}\n`);
   });
