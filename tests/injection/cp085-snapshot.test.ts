@@ -108,7 +108,8 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
   });
 
   test('per-occurrence source cues precede containment and never alter body/hash/revision', async () => {
-    const source = seed(40); history(source, 'content', '2026-10-10 12:00:00.500Z', 1);
+    // CP-stm-089 C4: the marking event is a status change to disputed/eliminated/superseded, not a content revision.
+    const source = seed(40, { status: 'disputed' }); history(source, 'epistemic_status', '2026-10-10 12:00:00.500Z', 1, 'asserted', 'disputed');
     history(source, 'tags', '2026-10-14 11:00:00', 2);
     const clean = seed(41); history(clean, 'compact_summary', '2026-10-14 11:00:00', 1);
     seed(42, { invalid: '2026-10-12 00:00:00' });
@@ -119,7 +120,7 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
     seed(1, { type: 'constraint', section: 'standing-decisions', content: body, status: 'disputed', confidence: 0.7 });
     const state = await select(); const block = formatStateBlock(state);
     expect(state.snapshot!.limits[0].source_checks).toEqual([
-      'Source check: p:40 — source changed after its check time', 'Source check: p:42 — source invalidated',
+      'Source check: p:40 — source became disputed after its check time', 'Source check: p:42 — source invalidated',
       "Source check: other:43 — another project's entry, not rechecked at session start",
     ]);
     const entry = state.tier_1_content.find(entry => entry.entry_id === 'p:1')!;
@@ -132,10 +133,28 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
   });
 
   test('legacy date-only checks mean end-of-day, while complete UTC checks retain fractional precision', async () => {
-    const source = seed(40); history(source, 'content', '2026-10-10 12:00:00.500Z', 1);
+    const source = seed(40, { status: 'disputed' }); history(source, 'epistemic_status', '2026-10-10 12:00:00.500Z', 1, 'asserted', 'disputed');
     seed(1, { type: 'constraint', section: 'standing-decisions', content:
       '[p:40 · checked 2026-10-10]\n[p:40 · checked 2026-10-10T12:00:00.499Z]' });
-    expect((await select()).snapshot!.limits[0].source_checks).toEqual(['Source check: p:40 — source changed after its check time']);
+    expect((await select()).snapshot!.limits[0].source_checks).toEqual(['Source check: p:40 — source became disputed after its check time']);
+  });
+
+  test('CP-stm-089 C4: content revisions do not mark; only a current flagged status set after the check does', async () => {
+    const revised = seed(40); history(revised, 'content', '2026-10-10 12:00:00', 1);          // asserted, revised after the check
+    const disputed = seed(41, { status: 'disputed' }); history(disputed, 'epistemic_status', '2026-10-10 12:00:00', 1, 'asserted', 'disputed');
+    const early = seed(42, { status: 'eliminated' }); history(early, 'epistemic_status', '2026-10-08 12:00:00', 1, 'asserted', 'eliminated');
+    const recovered = seed(43); history(recovered, 'epistemic_status', '2026-10-10 12:00:00', 1, 'disputed', 'asserted');
+    const superseded = seed(44, { status: 'superseded' }); history(superseded, 'epistemic_status', '2026-10-10 12:00:00', 1, 'asserted', 'superseded');
+    const both = seed(45, { status: 'disputed' }); history(both, 'epistemic_status', '2026-10-08 12:00:00', 1, 'asserted', 'disputed');
+    history(both, 'content', '2026-10-10 12:00:00', 2);                                         // disputed before the check, revised after
+    const sameDay = seed(46, { status: 'disputed' }); history(sameDay, 'epistemic_status', '2026-10-09 18:00:00', 1, 'asserted', 'disputed');
+    const body = ['p:40', 'p:41', 'p:42', 'p:43', 'p:44', 'p:45'].map(id => `[${id} · checked 2026-10-09T00:00Z]`).join('\n') +
+      '\n[p:46 · checked 2026-10-09]';
+    seed(1, { type: 'constraint', section: 'standing-decisions', content: body });
+    expect((await select()).snapshot!.limits[0].source_checks).toEqual([
+      'Source check: p:41 — source became disputed after its check time',
+      'Source check: p:44 — source became superseded after its check time',
+    ]);
   });
 
   test('all seven P21 attention states use their exact literals and the shared replacement witness', async () => {
@@ -153,7 +172,7 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
       .run(destination, invalidated);
     const dead = seed(43, { invalid: '2026-10-10 00:00:00' });
     seed(143, { parent: dead, invalid: '2026-10-11 00:00:00' });
-    const changed = seed(44); history(changed, 'content', '2026-10-10 12:00:00', 1);
+    const changed = seed(44, { status: 'disputed' }); history(changed, 'epistemic_status', '2026-10-10 12:00:00', 1, 'asserted', 'disputed');
     const clean = seed(45); history(clean, 'tags', '2026-10-13 00:00:00', 1);
     seed(46, { stored: 'other:46', invalid: '2026-10-10 00:00:00' });
     const body = ['p:40', 'p:41', 'p:42', 'p:43', 'p:44', 'p:404', 'other:46', 'p:45']
@@ -166,7 +185,7 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
       'Source check: p:41 — source merged into p:141',
       'Source check: p:42 — source invalidated',
       'Source check: p:43 — source retired with no current successor',
-      'Source check: p:44 — source changed after its check time',
+      'Source check: p:44 — source became disputed after its check time',
       'Source check: p:404 — source unavailable at start',
       "Source check: other:46 — another project's entry, not rechecked at session start",
     ];
@@ -189,7 +208,7 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
     seed(1, { type: 'constraint', section: 'standing-decisions', content: body });
     const before = db.query('SELECT id,content,content_hash,version,invalid_at,epistemic_status FROM state_entries ORDER BY id').all();
     const state = await select();
-    expect(state.snapshot!.limits[0].source_checks).toEqual(['Source check: p:40 — source changed after its check time']);
+    expect(state.snapshot!.limits[0].source_checks).toEqual([`Source check: p:40 — source became ${status} after its check time`]);
     expect(state.tier_1_content[0].content).toBe(body);
     expect(formatStateBlock(state)).not.toContain('Source check: p:40 — source invalidated');
     expect(db.query('SELECT id,content,content_hash,version,invalid_at,epistemic_status FROM state_entries ORDER BY id').all()).toEqual(before);
@@ -197,8 +216,8 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
 
   test('UUID-stored IDs resolve local cues, cited heads and retirement destinations without losing creation suppression', async () => {
     const uuid = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
-    const changed = seed(40, { stored: `${uuid}:40` });
-    history(changed, 'content', '2026-10-10 12:00:00', 1);
+    const changed = seed(40, { stored: `${uuid}:40`, status: 'disputed' });
+    history(changed, 'epistemic_status', '2026-10-10 12:00:00', 1, 'asserted', 'disputed');
     const predecessor = seed(41, { stored: `${uuid}:41`, invalid: '2026-10-14 11:59:00' });
     seed(141, { stored: `${uuid}:141`, parent: predecessor, created: '2026-10-14 11:59:00' });
     seed(70, { stored: `${uuid}:70` });
@@ -207,7 +226,7 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
     for (let n = 200; n < 226; n++) seed(n, { stored: `${uuid}:${n}`, created: '2026-10-13 00:00:00' });
     const state = await select();
     expect(state.snapshot!.limits[0].source_checks).toEqual([
-      'Source check: p:40 — source changed after its check time', 'Source check: p:41 — source superseded by p:141',
+      'Source check: p:40 — source became disputed after its check time', 'Source check: p:41 — source superseded by p:141',
     ]);
     expect(state.snapshot!.recent.find(event => event.entry_id === `${uuid}:41`)?.current_replacement?.entry_id).toBe(`${uuid}:141`);
     expect(state.snapshot!.recent.some(event => event.entry_id === `${uuid}:141`)).toBe(false);
@@ -218,12 +237,12 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
   });
 
   test('each limit owns its checked instant; updating one source check cannot clear or rewrite its neighbour', async () => {
-    const source = seed(40); history(source, 'content', '2026-10-10 12:00:00', 1);
+    const source = seed(40, { status: 'disputed' }); history(source, 'epistemic_status', '2026-10-10 12:00:00', 1, 'asserted', 'disputed');
     seed(1, { type: 'constraint', section: 'standing-decisions', content: '[p:40 · checked 2026-10-09T00:00Z]' });
     seed(2, { type: 'constraint', section: 'standing-decisions', content: '[p:40 · checked 2026-10-11T00:00Z]' });
     const before = await select();
     expect(before.snapshot!.limits.map(limit => limit.source_checks)).toEqual([
-      ['Source check: p:40 — source changed after its check time'], [],
+      ['Source check: p:40 — source became disputed after its check time'], [],
     ]);
     const neighbour = db.query('SELECT content,content_hash,version,modified_at FROM state_entries WHERE entry_id=?').get('p:2');
     await updateEntry(db, { entry_id: 'p:1', version: 1, content: '[p:40 · checked 2026-10-11T00:00Z]' }, null);
@@ -238,11 +257,11 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
   });
 
   test('legacy end-of-day includes its last fractional millisecond but not the next midnight', async () => {
-    const source = seed(40); history(source, 'content', '2026-10-10 23:59:59.9995Z', 1);
+    const source = seed(40, { status: 'disputed' }); history(source, 'epistemic_status', '2026-10-10 23:59:59.9995Z', 1, 'asserted', 'disputed');
     seed(1, { type: 'constraint', section: 'standing-decisions', content: '[p:40 · checked 2026-10-10]' });
     expect((await select()).snapshot!.limits[0].source_checks).toEqual([]);
-    history(source, 'content', '2026-10-11 00:00:00Z', 2);
-    expect((await select()).snapshot!.limits[0].source_checks).toEqual(['Source check: p:40 — source changed after its check time']);
+    history(source, 'epistemic_status', '2026-10-11 00:00:00Z', 2, 'verified', 'disputed');
+    expect((await select()).snapshot!.limits[0].source_checks).toEqual(['Source check: p:40 — source became disputed after its check time']);
   });
 
   test('full body containment preserves CRLF, headings, HTML and empty bodies; counts come from the plan', async () => {

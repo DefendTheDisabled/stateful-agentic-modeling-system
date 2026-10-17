@@ -195,6 +195,12 @@ export function recentEvents(
 
 export interface CheckedCitation { address: string; checkedMs: number | null; endOfDay: boolean }
 
+/**
+ * CP-stm-089 C4: a current source marks its citing limit only when it is now disputed, eliminated or superseded and
+ * its status changed after the check. Content revisions are assimilations, reviewed through the write's citing list.
+ */
+const FLAGGED_SOURCE_STATUSES = new Set<string>(['disputed', 'eliminated', 'superseded']);
+
 export function parseCheckedCitations(content: string): CheckedCitation[] {
   const result: CheckedCitation[] = [];
   const pattern = /\[([A-Za-z0-9][A-Za-z0-9_.-]*:[1-9][0-9]*)\s*·\s*checked\s+([^\]\r\n]+)\]/g;
@@ -239,9 +245,10 @@ export function checkedCitationCues(db: Database, data: SnapshotData, limits: Sn
             : 'source retired with no current successor'
             : 'source invalidated';
         } else if (citation.checkedMs === null) state = 'source unavailable at start';
-        else if (data.evidence.get(source.id)!.semantic.some(event => event.kind !== 'created' &&
-          (citation.endOfDay ? event.at >= citation.checkedMs! : event.at > citation.checkedMs!))) {
-          state = 'source changed after its check time';
+        else if (FLAGGED_SOURCE_STATUSES.has(source.epistemic_status) &&
+          data.evidence.get(source.id)!.semantic.some(event => event.kind === 'status changed' &&
+            (citation.endOfDay ? event.at >= citation.checkedMs! : event.at > citation.checkedMs!))) {
+          state = `source became ${source.epistemic_status} after its check time`;
         }
       }
       const citedDisplayId = resolutions.has(citation.address) ? displayEntryId(citation.address, projectName) : citation.address;
