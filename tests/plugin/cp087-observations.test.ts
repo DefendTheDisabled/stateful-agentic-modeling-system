@@ -122,6 +122,29 @@ describe('CP-087 A2 search/fetch observations', () => {
     expect(strip(again)).toEqual(strip(reference));
   });
 
+  test('BD10: another writer holding the lock costs one zero-wait attempt: output unchanged, counted loss, caller timeout restored', async () => {
+    const { db, tools, ctx } = await world();
+    const reference = await tools.sams_search.execute({ query: 'ledger' } as never, ctx('ses_root', 'm1') as never);
+    const timeout = () => Number(Object.values(db.query('PRAGMA busy_timeout').get() as Record<string, unknown>)[0]);
+    db.exec('PRAGMA busy_timeout = 5000');
+    const holder = new Database(db.filename);
+    holder.exec('BEGIN IMMEDIATE');
+    const lost = searchObservationProcessCounters.lost;
+    const t0 = performance.now();
+    let again: string;
+    // A zero-result search: ordinary Mode-3 logging has nothing to credit, so only the observation append needs the lock.
+    try { again = await tools.sams_search.execute({ query: 'zzzqqq unmatched' } as never, ctx('ses_root', 'm2') as never); }
+    finally { holder.exec('ROLLBACK'); holder.close(); }
+    expect(performance.now() - t0).toBeLessThan(2000);
+    expect(JSON.parse(again).results.length).toBe(0);
+    expect(searchObservationProcessCounters.lost).toBe(lost + 1);
+    expect(searchObservationProcessCounters.last_loss_code).toBe('SQLITE_BUSY');
+    expect(timeout()).toBe(5000);
+    expect(db.inTransaction).toBe(false);
+    expect(events(db).length).toBe(1);
+    expect(JSON.parse(reference).results.length).toBe(2);
+  });
+
   test('root evidence: cycle, missing parent and unavailable host are unknown (null), never the last ancestor', () => {
     const host = new Database(':memory:');
     host.exec('CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT)');

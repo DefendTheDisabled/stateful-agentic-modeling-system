@@ -207,9 +207,8 @@ export const SEARCH_LABEL_DESCRIPTION = ' class is current, record (ARCHIVE prio
 function observationSite(deps: ToolRegistrationDeps, ctx: { sessionID?: string; messageID?: string; agent?: string }, surface: ObservationSite['surface']): ObservationSite {
   let ownerProjectUuid = 'local';
   try { ownerProjectUuid = readProjectMeta(deps.db).projectUuid; } catch { /* recorded as 'local' */ }
-  const file = (deps.db as unknown as { filename?: string }).filename;
   return {
-    dbPath: typeof file === 'string' && file !== '' && file !== ':memory:' ? file : null,
+    db: deps.db,
     sessionDb: deps.sessionDb, ownerProjectUuid,
     executorSessionId: ctx.sessionID ?? null, executorMessageId: ctx.messageID ?? null, observedAgentId: ctx.agent ?? null, surface,
   };

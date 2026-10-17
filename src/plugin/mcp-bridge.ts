@@ -115,9 +115,8 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         "SELECT value FROM project_meta WHERE key IN ('project_uuid', 'project_id') ORDER BY key = 'project_uuid' DESC LIMIT 1",
       ).get()?.value ?? 'local';
     } catch { /* recorded as 'local' */ }
-    const file = (db as unknown as { filename?: string }).filename;
     return {
-      dbPath: typeof file === 'string' && file !== '' && file !== ':memory:' ? file : null,
+      db,
       sessionDb: deps.sessionDb ?? null, ownerProjectUuid,
       executorSessionId: sessionContext?.session_id ?? null, executorMessageId: null, observedAgentId: null, surface: 'mcp_bridge',
     };

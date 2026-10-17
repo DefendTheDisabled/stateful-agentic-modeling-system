@@ -3,14 +3,15 @@
  * Author: Partner-Opus (ses_eb96d0365ffeB1Df8I8sDZ3aQx) 2026-10-16T18:05-05:00
  *
  * Called by the native tool and MCP-bridge wrappers AFTER the original output (or error) is produced, after
- * ordinary Mode-3 logging and formatting. One caller-home event per accepted logical call, appended on an
- * EPHEMERAL existing-only read-write connection with busy_timeout = 0 (no wait, no retry, no queue, no worker).
+ * ordinary Mode-3 logging and formatting. One caller-home event per accepted logical call, appended on the caller's
+ * own write connection with one zero-wait lock attempt (BD10; no wait, no retry, no queue, no worker).
  * Any failure is nonfatal: the original output is returned unchanged and a content-free process-local loss is
  * counted. Observations record what was produced or requested — never use, cause or a semantic role.
  */
-import { Database } from 'bun:sqlite';
+import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { samsDebug } from '../core/debug.js';
+import { tryBeginImmediate } from '../core/short-busy.js';
 import { SEARCH_OBSERVATION_PAYLOAD_VERSION } from '../core/search-observation-schema.js';
 
 /** Process-local, content-free counters known to THIS process only (sams_status reports them as such). */
@@ -84,24 +85,24 @@ export function readObservationWatermark(readDb: Database): number | null {
 }
 
 /**
- * Append one observation on an ephemeral existing-only RW handle: busy_timeout 0, synchronous NORMAL,
- * trusted_schema OFF, recursive_triggers OFF, foreign_keys ON; no journal_mode/optimize/migration/extension.
+ * Append one observation on the caller-home WRITE connection (Build decision BD10): the write lock is taken with ONE
+ * zero-wait attempt (short-busy.ts restores the connection's own timeout immediately after BEGIN, as CP-086's
+ * background writers do), so the call never waits on another writer; busy is a counted loss, never a retry or queue.
  * Event + counters + backup_change_counter commit atomically. Returns true when committed.
+ *
+ * Why not a separate connection (the design's ephemeral handle): measured on context-management, opening it costs
+ * ~6 ms per call, and ANY other connection's commit makes SQLite discard this process's main-connection page cache
+ * at its next read (WAL change detected), adding ~7 ms to the next search; a dedicated persistent handle keeps that
+ * second cost. Appending on the same connection costs ~0.1 ms and leaves the cache intact.
  */
-export function appendSearchObservation(dbPath: string, sessionDb: Database | null, record: ObservationRecord): boolean {
-  let db: Database | null = null;
+export function appendSearchObservation(db: Database, sessionDb: Database | null, record: ObservationRecord): boolean {
   let inTransaction = false;
   try {
     const { root, evidence } = resolveRootSession(sessionDb, record.executorSessionId);
     const payloadJson = JSON.stringify(record.payload);
     const bytes = Buffer.byteLength(payloadJson, 'utf8');
-    db = new Database(dbPath, { readwrite: true, create: false });
-    db.exec('PRAGMA busy_timeout = 0');
-    db.exec('PRAGMA synchronous = NORMAL');
-    db.exec('PRAGMA trusted_schema = OFF');
-    db.exec('PRAGMA recursive_triggers = OFF');
-    db.exec('PRAGMA foreign_keys = ON');
-    db.exec('BEGIN IMMEDIATE');
+    if (db.inTransaction) throw Object.assign(new Error('caller connection already in a transaction'), { code: 'in_transaction' });
+    if (!tryBeginImmediate(db, 0)) throw Object.assign(new Error('write lock busy'), { code: 'SQLITE_BUSY' });
     inTransaction = true;
     db.query(`INSERT INTO search_observations (observation_id, kind, owner_project_uuid, executor_session_id, executor_message_id,
         observed_agent_id, observed_agent_role, host_call_id, root_session_id, root_evidence_json, started_at_ms, produced_at_ms,
@@ -119,14 +120,12 @@ export function appendSearchObservation(dbPath: string, sessionDb: Database | nu
     searchObservationProcessCounters.appended++;
     return true;
   } catch (error) {
-    if (inTransaction && db) { try { db.exec('ROLLBACK'); } catch { /* the loss below is the reported outcome */ } }
+    if (inTransaction) { try { db.exec('ROLLBACK'); } catch { /* the loss below is the reported outcome */ } }
     searchObservationProcessCounters.lost++;
     const code = (error as { code?: unknown })?.code;
     searchObservationProcessCounters.last_loss_code = typeof code === 'string' ? code : error instanceof Error ? error.name : 'unknown';
     samsDebug.warn('tools', 'CP087 search observation not recorded', { code: searchObservationProcessCounters.last_loss_code });
     return false;
-  } finally {
-    try { db?.close(); } catch { /* nothing further to report */ }
   }
 }
 
@@ -138,8 +137,8 @@ export function originalRequest(args: unknown): { supplied_keys: string[]; value
 
 /** Where and on whose behalf an observation is recorded. */
 export interface ObservationSite {
-  /** File path of the caller-home database (bun:sqlite Database.filename). Null ⇒ not recordable (loss). */
-  dbPath: string | null;
+  /** The caller-home WRITE connection. Null ⇒ not recordable (loss). */
+  db: Database | null;
   sessionDb: Database | null;
   ownerProjectUuid: string;
   executorSessionId: string | null;
@@ -191,8 +190,8 @@ export function recordSearchObservation(site: ObservationSite, input: {
     produced: producedTextFacts(input.text, site.surface),
     error_code: input.errorCode,
   };
-  if (!site.dbPath) { searchObservationProcessCounters.lost++; searchObservationProcessCounters.last_loss_code = 'no_db_path'; return false; }
-  return appendSearchObservation(site.dbPath, site.sessionDb, { kind: 'search', ownerProjectUuid: site.ownerProjectUuid,
+  if (!site.db) { searchObservationProcessCounters.lost++; searchObservationProcessCounters.last_loss_code = 'no_connection'; return false; }
+  return appendSearchObservation(site.db, site.sessionDb, { kind: 'search', ownerProjectUuid: site.ownerProjectUuid,
     executorSessionId: site.executorSessionId, executorMessageId: site.executorMessageId, observedAgentId: site.observedAgentId,
     startedAtMs: input.startedAtMs, producedAtMs: Date.now(), payload });
 }
@@ -222,8 +221,8 @@ export function recordFetchObservation(site: ObservationSite, input: {
   });
   const payload = { surface: site.surface, request: originalRequest(input.args), watermark_event_seq: input.watermark,
     requested, produced, error_code: input.errorCode };
-  if (!site.dbPath) { searchObservationProcessCounters.lost++; searchObservationProcessCounters.last_loss_code = 'no_db_path'; return false; }
-  return appendSearchObservation(site.dbPath, site.sessionDb, { kind: 'fetch', ownerProjectUuid: site.ownerProjectUuid,
+  if (!site.db) { searchObservationProcessCounters.lost++; searchObservationProcessCounters.last_loss_code = 'no_connection'; return false; }
+  return appendSearchObservation(site.db, site.sessionDb, { kind: 'fetch', ownerProjectUuid: site.ownerProjectUuid,
     executorSessionId: site.executorSessionId, executorMessageId: site.executorMessageId, observedAgentId: site.observedAgentId,
     startedAtMs: input.startedAtMs, producedAtMs: Date.now(), payload });
 }
