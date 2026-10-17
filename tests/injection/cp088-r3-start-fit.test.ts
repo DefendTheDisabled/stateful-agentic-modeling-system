@@ -319,7 +319,7 @@ describe("CP-stm-088 r3 B1 - the Start fit notice in state-manager's instruction
   const NOTICE = '## Start fit\n\nSession starts sampled in this project showed model entries as summary lines for lack of room on 2 of the last 2 observed start days, '
     + 'at an advisory held allowance of 25,000 rendered tokens. Latest sample (2026-10-14T09:00Z): collaborator profiles 11 of 13, kept in view 12 of 12 '
     + 'shown as summaries; standing decisions 5,292 rendered tokens over their share; everything except the index took 24,849 rendered tokens and would take '
-    + 'about 41,211 with nothing shortened. This condition is `startfit-a25000-b0-c11-p12`. Assess it as Session-start model curation, item 11, Start fit, describes.';
+    + 'about 41,211 with nothing shortened. This condition is `startfit-a25000-b0-c11-p12`. Assess it within this request as Session-start model curation, item 11, Start fit, describes.';
 
   test('shown to state-manager while the pattern holds and nothing covers it; never to other agents or outside adoption', () => {
     pattern();

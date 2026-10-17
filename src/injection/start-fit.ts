@@ -248,7 +248,7 @@ export function formatStartFitNotice(pattern: StartFitPattern): string | null {
     + `at an advisory held allowance of ${tokens(latest.allowance)} rendered tokens. `
     + `Latest sample (${latest.at.slice(0, 16)}Z): ${shortened} shown as summaries${over}; `
     + `everything except the index took ${tokens(latest.held_tokens)} rendered tokens and would take about ${tokens(latest.full_fit_tokens)} with nothing shortened. `
-    + `This condition is \`${conditionTag(latest)}\`. Assess it as Session-start model curation, item 11, Start fit, describes.`;
+    + `This condition is \`${conditionTag(latest)}\`. Assess it within this request as Session-start model curation, item 11, Start fit, describes.`;
 }
 
 /** B1's predicate, shared with D1: the pattern holds and no current assessment covers the latest sample. */
