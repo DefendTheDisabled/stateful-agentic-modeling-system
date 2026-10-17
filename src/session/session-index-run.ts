@@ -1,0 +1,405 @@
+/**
+ * CP-stm-086 D12 (stage A: steps 2, 5 and 6) — the session-index background run.
+ *
+ * One run per `sams.db` per process, guarded by the realm registry (D14). In order:
+ *
+ *   1b. Maintenance-triggered runs (and cleanup-only runs) first delete the index rows of
+ *      sessions gone from OpenCode or now in another project, in sliced transactions
+ *      (audit S4; formerly maintenance Task 6, awaited and unsliced).
+ *   2. Batch catch-up: fetch one page of candidates (audit S1: the fetch costs one index seek
+ *      per project session, so it is not repeated per slice) and work through it in
+ *      time-bounded transactions (~20 ms) with a yield between (D6), re-reading each candidate
+ *      and its session's project by primary key inside the transaction that indexes it (A6).
+ *      The tie-safe cursor (recheck N4, audit C1) never skips a same-millisecond message.
+ *   5. Pending drain on the BACKGROUND embedding provider: waits for the drain mutex, loops
+ *      until nothing is pending or a pass makes no progress; writes are sliced (N3).
+ *   6. Run summary to `project_meta.session_index_last_run` — with debug logging off, the
+ *      run's only durable record.
+ *
+ * Stage B adds table re-creation, the sweep and the verifier (steps 1, 3, 4). Stage A does
+ * not call reconciliation at all (D16).
+ *
+ * Every write takes the lock with a short busy wait (audit S2, `core/short-busy.ts`); a busy
+ * lock sleeps on a growing back-off - the thread stays free - and after ~2 minutes of waiting
+ * the run ends `deferred_busy`, to be resumed by the next start or maintenance.
+ *
+ * Nothing awaits a run: the startup timer and maintenance Task 5 call the starter, which
+ * returns at once (D7). The starter is bound to the background provider in `plugin/index.ts`
+ * so `lifecycle/maintenance.ts` stays class-agnostic (CP-063 §7.2c census).
+ */
+
+import type { Database } from 'bun:sqlite';
+import type { EmbeddingProvider } from '../types.js';
+import { samsDebug } from '../core/debug.js';
+import { tryAcquireSingleFlight, type SingleFlightLease } from '../core/single-flight-registry.js';
+import { isSqliteBusy, withShortBusyWait } from '../core/short-busy.js';
+import {
+  createBusyBackoff,
+  createSliceController,
+  SliceAbortedError,
+  type BusyBackoff,
+  type SliceController,
+  type SliceStats,
+} from './background-slice.js';
+import {
+  cleanupOrphanedSessionIndexSliced,
+  drainPendingSessionEmbeddings,
+  fetchSessionBatchPage,
+  indexSessionPageSync,
+  type OrphanCleanupResult,
+  type OversizedMessageRead,
+  type PendingDrainResult,
+  type SessionBatchPage,
+} from './session-embeddings.js';
+
+export const SESSION_INDEX_LAST_RUN_KEY = 'session_index_last_run';
+
+/** Oversized reads listed individually in a run summary; all are counted (audit round). */
+export const SESSION_INDEX_OVERSIZED_READS_LISTED = 200;
+
+/**
+ * Candidates fetched per page (audit S1). The fetch costs about the same at any LIMIT (one seek
+ * per project session plus a sort), so a page is large and worked through across slices.
+ */
+export const SESSION_INDEX_RUN_PAGE_SIZE = 512;
+
+export type SessionIndexRunTrigger = 'startup' | 'maintenance' | 'on_demand';
+
+export type SessionIndexRunStart =
+  | 'background_started'
+  | 'background_running'
+  | 'skipped_no_project_id'
+  | 'skipped_no_session_db'
+  | 'skipped_v2_suspected'
+  | 'skipped_disposed';
+
+export type SessionIndexRunSteps = 'full' | 'cleanup_only';
+
+export interface SessionIndexRunStartOptions {
+  /** Maintenance Task 6 when Task 5 deferred session work: only the orphan cleanup (audit S4). */
+  cleanupOnly?: boolean;
+}
+
+export interface SessionIndexRunSummary {
+  stage: 'A';
+  trigger: SessionIndexRunTrigger;
+  steps: SessionIndexRunSteps;
+  started_at: string;
+  finished_at: string;
+  duration_ms: number;
+  /** `deferred_busy`: the write lock stayed busy past the back-off (audit S2). */
+  outcome: 'complete' | 'error' | 'deferred_busy';
+  error?: string;
+  /** Orphan cleanup (audit S4); runs on maintenance-triggered and cleanup-only runs. */
+  cleanup: { ran: boolean; orphan_sessions: number; deleted_rows: number; deleted_sessions: number };
+  batch: {
+    /** Write transactions (slices) of the catch-up. */
+    slices: number;
+    /** Candidate fetches (pages), and their cost (audit S1). */
+    fetches: number;
+    fetch_ms_max: number;
+    fetch_ms_total: number;
+    fetched: number;
+    consumed: number;
+    processed: number;
+    fts_rows_written: number;
+    /** Candidates gone, or no longer in this project, when re-read. */
+    skipped: number;
+    /** Consumed messages whose role is neither user nor assistant (audit C4; D2's premise). */
+    other_roles: number;
+    /** Consumed candidates already indexed at their position, skipped unread (Fresh v0.6 V1). */
+    already_indexed: number;
+    /**
+     * Message rows over 1 MiB whose role and marker were read (audit round): each read's
+     * size and duration, up to SESSION_INDEX_OVERSIZED_READS_LISTED, then counted only.
+     * The remaining stage-A cost; bounded only by row size until stage B's reader Worker.
+     */
+    oversized_reads: OversizedMessageRead[];
+    oversized_count: number;
+    oversized_ms_max: number;
+    oversized_ms_total: number;
+  };
+  /** `claims_stranded`: claims left `in_progress` because releasing them failed (GPT audit 3). */
+  drain: {
+    ran: boolean; passes: number; embedded: number; pending_remaining: number | null; write_failed: boolean;
+    claims_stranded: number;
+  };
+  /** Writes deferred on a busy write lock (audit S2). */
+  busy: { deferrals: number; waited_ms: number };
+  slices: { count: number; longest_ms: number; over_50ms: number; work_ms: number; rest_ms: number };
+}
+
+export interface SessionIndexRunDeps {
+  samsDb: Database;
+  sessionDb: Database | null;
+  /** The project's `sams.db` path — the registry key. */
+  dbPath: string;
+  /** OpenCode project id (CP-040 fail-closed when absent). */
+  projectId: string | null;
+  vecAvailable: boolean;
+  /** The BACKGROUND service class (CP-063 §7.2c). */
+  embeddingProvider: EmbeddingProvider | null;
+  /** By reference: the S3 liveness status is read at each start. */
+  sessionPipeline?: { status: string } | null;
+  /** The plugin instance's owner token (D14). */
+  owner: string;
+  /** The plugin instance's disposal signal. */
+  signal: AbortSignal;
+  /** Test seams. */
+  sliceOptions?: { budgetMs?: number; now?: () => number; sleep?: (ms: number) => Promise<void> };
+  /** Candidates per page (default SESSION_INDEX_RUN_PAGE_SIZE). */
+  batchSize?: number;
+  busyBackoff?: { initialMs?: number; maxMs?: number; maxTotalMs?: number };
+}
+
+export interface SessionIndexRunner {
+  /** Start a run unless one is running for this database. Never awaits the run. */
+  start(trigger: SessionIndexRunTrigger, options?: SessionIndexRunStartOptions): SessionIndexRunStart;
+  /** Resolves when this instance's current run (if any) has finished. For tests and shutdown diagnostics. */
+  whenIdle(): Promise<void>;
+}
+
+export type SessionIndexRunStarter = (
+  trigger: SessionIndexRunTrigger,
+  options?: SessionIndexRunStartOptions,
+) => SessionIndexRunStart;
+
+function round(ms: number): number {
+  return Math.round(ms * 10) / 10;
+}
+
+function summarizeSlices(stats: SliceStats): SessionIndexRunSummary['slices'] {
+  return {
+    count: stats.slices,
+    longest_ms: round(stats.longestSliceMs),
+    over_50ms: stats.slicesOver50Ms,
+    work_ms: round(stats.workMs),
+    rest_ms: round(stats.restMs),
+  };
+}
+
+function writeSummary(samsDb: Database, summary: SessionIndexRunSummary): void {
+  // Audit S2: a short wait for the lock; the caller retries on busy.
+  withShortBusyWait(samsDb, () => samsDb.query<void, [string, string]>(`
+    INSERT INTO project_meta (key, value, modified_at) VALUES (?, ?, datetime('now'))
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, modified_at = excluded.modified_at
+  `).run(SESSION_INDEX_LAST_RUN_KEY, JSON.stringify(summary)));
+}
+
+/** The run's back-off is spent: stop and leave the rest to the next trigger. */
+class BusyGaveUp extends Error {
+  constructor() {
+    super('write lock busy: deferred to the next run');
+    this.name = 'BusyGaveUp';
+  }
+}
+
+async function runSessionIndex(
+  deps: SessionIndexRunDeps,
+  sessionDb: Database,
+  projectId: string,
+  trigger: SessionIndexRunTrigger,
+  steps: SessionIndexRunSteps,
+): Promise<void> {
+  const startedAt = new Date();
+  const t0 = performance.now();
+  const slicer: SliceController = createSliceController({ signal: deps.signal, ...deps.sliceOptions });
+  const backoff: BusyBackoff = createBusyBackoff(slicer, deps.busyBackoff);
+  const batch: SessionIndexRunSummary['batch'] = {
+    slices: 0, fetches: 0, fetch_ms_max: 0, fetch_ms_total: 0, fetched: 0, consumed: 0,
+    processed: 0, fts_rows_written: 0, skipped: 0, other_roles: 0, already_indexed: 0,
+    oversized_reads: [], oversized_count: 0, oversized_ms_max: 0, oversized_ms_total: 0,
+  };
+  const onOversizedRead = (read: OversizedMessageRead): void => {
+    batch.oversized_count++;
+    batch.oversized_ms_max = Math.max(batch.oversized_ms_max, read.ms);
+    batch.oversized_ms_total = round(batch.oversized_ms_total + read.ms);
+    if (batch.oversized_reads.length < SESSION_INDEX_OVERSIZED_READS_LISTED) batch.oversized_reads.push(read);
+  };
+  let cleanup: OrphanCleanupResult | null = null;
+  let drain: PendingDrainResult | null = null;
+  let error: string | undefined;
+  let deferredBusy = false;
+
+  try {
+    // Start on a fresh slice: the caller's own synchronous work does not count against it.
+    await slicer.yield();
+
+    // ── Step 1b (audit S4): orphan cleanup, on maintenance and cleanup-only runs ──
+    if (steps === 'cleanup_only' || trigger === 'maintenance') {
+      cleanup = await cleanupOrphanedSessionIndexSliced({
+        sessionDb,
+        samsDb: deps.samsDb,
+        vecAvailable: deps.vecAvailable,
+        projectId,
+        slicer,
+        backoff,
+      });
+      if (cleanup.busyGaveUp) throw new BusyGaveUp();
+      await slicer.maybeYield();
+    }
+
+    if (steps === 'full') {
+      // ── Step 2: batch catch-up, one page fetched and worked through across slices ──
+      let page: SessionBatchPage | null = null;
+      for (;;) {
+        if (!page || page.next >= page.candidates.length) {
+          page = fetchSessionBatchPage({
+            sessionDb,
+            samsDb: deps.samsDb,
+            projectId,
+            limit: deps.batchSize ?? SESSION_INDEX_RUN_PAGE_SIZE,
+          });
+          batch.fetches++;
+          batch.fetched += page.candidates.length;
+          batch.fetch_ms_total = round(batch.fetch_ms_total + page.fetchMs);
+          batch.fetch_ms_max = Math.max(batch.fetch_ms_max, round(page.fetchMs));
+          if (page.candidates.length === 0) break;
+          // The fetch is its own slice when it spent the budget.
+          await slicer.maybeYield();
+        }
+        const slice = indexSessionPageSync({
+          sessionDb,
+          samsDb: deps.samsDb,
+          // Rows are queued 'pending' only when a provider and vec0 are present.
+          embeddingProvider: deps.embeddingProvider,
+          vecAvailable: deps.vecAvailable,
+          projectId,
+          page,
+          slicer,
+          shortBusyWait: true,
+          onOversizedRead,
+        });
+        if (slice.busy) {
+          if (!(await backoff.wait())) throw new BusyGaveUp();
+          continue;
+        }
+        backoff.succeeded();
+        batch.slices++;
+        batch.consumed += slice.consumed;
+        batch.processed += slice.processed;
+        batch.fts_rows_written += slice.ftsIndexed;
+        batch.skipped += slice.skipped;
+        batch.other_roles += slice.otherRoles;
+        batch.already_indexed += slice.alreadyIndexed;
+        await slicer.yield();
+      }
+
+      // ── Step 5: pending drain on the background provider ──
+      if (deps.embeddingProvider && deps.vecAvailable) {
+        drain = await drainPendingSessionEmbeddings({
+          samsDb: deps.samsDb,
+          embeddingProvider: deps.embeddingProvider,
+          slicer,
+          backoff,
+        });
+        if (drain.busyGaveUp) deferredBusy = true;
+      }
+    }
+  } catch (err) {
+    if (err instanceof SliceAbortedError || deps.signal.aborted) {
+      // Disposal: stop quietly. The database may already be closed; record nothing.
+      samsDebug.debug('session-index-run', 'Background run aborted by disposal', { trigger });
+      return;
+    }
+    if (err instanceof BusyGaveUp) {
+      deferredBusy = true;
+    } else {
+      error = err instanceof Error ? err.message : String(err);
+      samsDebug.warn('session-index-run', 'Background run failed (non-fatal)', { trigger, error });
+    }
+  }
+
+  // GPT audit (2): a run disposed on a path that did not throw (e.g. an embedding call that
+  // came back after disposal) still records nothing: the database may be closing.
+  if (deps.signal.aborted) {
+    samsDebug.debug('session-index-run', 'Background run ended after disposal; no summary', { trigger });
+    return;
+  }
+
+  // ── Step 6: run summary ──
+  const stats = slicer.finish();
+  const summary: SessionIndexRunSummary = {
+    stage: 'A',
+    trigger,
+    steps,
+    started_at: startedAt.toISOString(),
+    finished_at: new Date().toISOString(),
+    duration_ms: round(performance.now() - t0),
+    outcome: error ? 'error' : deferredBusy ? 'deferred_busy' : 'complete',
+    ...(error ? { error } : {}),
+    cleanup: cleanup
+      ? { ran: true, orphan_sessions: cleanup.orphanSessions, deleted_rows: cleanup.deletedRows, deleted_sessions: cleanup.deletedSessions }
+      : { ran: false, orphan_sessions: 0, deleted_rows: 0, deleted_sessions: 0 },
+    batch,
+    drain: drain
+      ? {
+        ran: true, passes: drain.passes, embedded: drain.embedded, pending_remaining: drain.pendingRemaining,
+        write_failed: drain.writeFailed, claims_stranded: drain.claimsStranded,
+      }
+      : { ran: false, passes: 0, embedded: 0, pending_remaining: null, write_failed: false, claims_stranded: 0 },
+    busy: { deferrals: backoff.deferrals, waited_ms: round(backoff.waitedMs) },
+    slices: summarizeSlices(stats),
+  };
+  // The summary write defers on a busy lock too: a few short retries, then give up.
+  const sleep = deps.sliceOptions?.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
+  for (let attempt = 0; ; attempt++) {
+    // GPT audit (2): a gate after every await - here, the retry sleep.
+    if (deps.signal.aborted) return;
+    try {
+      writeSummary(deps.samsDb, summary);
+      break;
+    } catch (err) {
+      if (isSqliteBusy(err) && attempt < 4 && !deps.signal.aborted) {
+        await sleep(250 * 2 ** attempt);
+        continue;
+      }
+      samsDebug.warn('session-index-run', 'Run summary write failed (non-fatal)', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      break;
+    }
+  }
+  samsDebug.info('session-index-run', 'Background run finished', summary as unknown as Record<string, unknown>);
+}
+
+/**
+ * Bind a run starter to one plugin instance. `plugin/index.ts` passes the BACKGROUND
+ * provider; maintenance receives only the starter (D7).
+ */
+export function createSessionIndexRunner(deps: SessionIndexRunDeps): SessionIndexRunner {
+  let current: Promise<void> | null = null;
+
+  return {
+    start(trigger, options) {
+      if (deps.signal.aborted) return 'skipped_disposed';
+      if (!deps.sessionDb) return 'skipped_no_session_db';
+      // CP-040: fail closed — no project ID, no session indexing.
+      if (!deps.projectId) return 'skipped_no_project_id';
+      // S3: the V1/V2 pipeline has diverged; V1 reads are stale.
+      if (deps.sessionPipeline?.status === 'v2-suspected') return 'skipped_v2_suspected';
+
+      const lease: SingleFlightLease | null = tryAcquireSingleFlight('session-index-run', deps.dbPath, deps.owner);
+      if (!lease) return 'background_running';
+
+      const sessionDb = deps.sessionDb;
+      const projectId = deps.projectId;
+      const steps: SessionIndexRunSteps = options?.cleanupOnly ? 'cleanup_only' : 'full';
+      const run = runSessionIndex(deps, sessionDb, projectId, trigger, steps)
+        .catch(err => {
+          samsDebug.warn('session-index-run', 'Background run escaped its handler (non-fatal)', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        })
+        .finally(() => {
+          lease.release();
+          if (current === run) current = null;
+        });
+      current = run;
+      return 'background_started';
+    },
+    async whenIdle() {
+      while (current) await current;
+    },
+  };
+}

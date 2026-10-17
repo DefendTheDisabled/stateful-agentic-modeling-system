@@ -9,14 +9,22 @@
  *
  * ⚠ VACUUM INTO for atomic backup creation (WAL-safe, concurrent-read-safe)
  * ⚠ Backup DB cleanup: drop generated tables, reset embedding_status
- * ⚠ PID in temp filename prevents concurrent-backup races
+ * ⚠ Job id in temp filenames prevents concurrent-backup races (CP-stm-086 D8; the process id
+ *   remains the default job id for direct callers)
  * ⚠ Change-gated: no backup created when nothing changed (D7)
  * ⚠ Duplicate guard: at most one backup per global session_index
  * ⚠ Primary session counting: only user-initiated sessions, not subagent sessions
+ *
+ * CP-stm-086 D8: the plugin no longer runs a backup on the main thread. `runStartupBackup`
+ * evaluates the triggers below from cheap metadata reads (`evaluateProjectBackupTriggers`,
+ * `evaluateFederationBackupDue`) and `backup-launcher.ts` starts a Worker (`backup-worker.ts`)
+ * that runs `performBackup` / `runFederationBackup` on its own connections. The
+ * completed-result APIs here (`performBackup`, `checkAndRunBackup`, `checkCalendarCeiling`,
+ * `checkFederationBackup`) keep their contracts for direct callers and tests.
  */
 
 import { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync, readdirSync, unlinkSync, statSync, renameSync, copyFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, unlinkSync, statSync, renameSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as zlib from 'node:zlib';
 import { samsDebug } from '../core/debug.js';
@@ -27,7 +35,10 @@ import {
   BACKUP_TIMEOUT_MS,
   BACKUP_BROTLI_QUALITY,
   BACKUP_BROTLI_MAX_SIZE,
+  BACKUP_MARKER_MAX_AGE_MS,
+  BACKUP_TEMP_MAX_AGE_MS,
 } from '../constants.js';
+import { tryBeginImmediate } from '../core/short-busy.js';
 
 // ─── Types ──────────────────────────────────────────────────
 
@@ -45,6 +56,21 @@ export interface BackupResult {
   path: string;
   sessionIndex: number;
   sizeBytes: number;
+}
+
+/** CP-stm-086 D8: named steps of a backup job, for interruption tests. */
+export type BackupStep = 'after_vacuum_into' | 'after_clean' | 'after_compress' | 'after_publish' | 'after_metadata';
+
+/** CP-stm-086 D8: per-job options. All optional; direct callers pass none. */
+export interface BackupJobOptions {
+  /** Job id used in temp names and the `backup_started_at` marker (default: the process id). */
+  jobId?: string;
+  /** Job ids known to be active elsewhere in this process; their temps are never swept. */
+  protectedJobIds?: readonly string[];
+  /** Test seam: called after each named step. A Worker test exits there to model a kill. */
+  onStep?: (step: BackupStep) => void;
+  /** Clock for the aged-temp sweep and marker reads (tests). */
+  now?: () => number;
 }
 
 // ─── Configuration ──────────────────────────────────────────
@@ -88,6 +114,193 @@ function formatDateCompact(): string {
 /** Resolve backup directory from config and project root */
 function resolveBackupDir(config: BackupConfig, projectRoot: string): string {
   return config.backupPath ?? join(projectRoot, '.state', 'backups');
+}
+
+/** Federation backups live under `<federationRoot>/.sams/backups`. */
+export function resolveFederationBackupDir(federationRoot: string): string {
+  return join(federationRoot, '.sams', 'backups');
+}
+
+/** A fresh backup job id: process id, time and a random suffix; no dots (temp-name parsing). */
+export function newBackupJobId(): string {
+  return `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function errorCode(err: unknown): string | undefined {
+  return typeof err === 'object' && err !== null && 'code' in err ? String((err as { code: unknown }).code) : undefined;
+}
+
+/**
+ * CP-stm-086 D8 step 5: Windows reports a file another process (an indexer, an antivirus
+ * scanner) has open as EBUSY/EPERM; retry a few times before giving up.
+ */
+function withFsRetry(action: () => void): void {
+  const delays = [25, 50, 100, 200, 400];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      action();
+      return;
+    } catch (err) {
+      const code = errorCode(err);
+      if ((code !== 'EBUSY' && code !== 'EPERM') || attempt >= delays.length) throw err;
+      Bun.sleepSync(delays[attempt]);
+    }
+  }
+}
+
+function renameWithRetry(from: string, to: string): void {
+  withFsRetry(() => renameSync(from, to));
+}
+
+function unlinkWithRetry(path: string): void {
+  withFsRetry(() => unlinkSync(path));
+}
+
+function unlinkQuiet(path: string): void {
+  try { unlinkSync(path); } catch { /* ignore */ }
+}
+
+// ─── Temp files (CP-stm-086 D8 step 1, GPT A3) ──────────────
+
+/** The job id in a backup temp name `<backup>.db[.br].<job>.tmp`, or null. */
+export function backupTempJobId(fileName: string): string | null {
+  const match = /\.db(?:\.br)?\.([^.]+)\.tmp$/.exec(fileName);
+  return match ? match[1] : null;
+}
+
+/**
+ * Remove backup temps under `dir` whose name starts with `prefix` and that are older than
+ * `maxAgeMs`, except temps of a job in `protectedJobIds`. Age is an eligibility heuristic,
+ * not proof that a job is dead: a job still alive after 24 h whose job id is no longer known
+ * (its marker expired, for example a suspended process) can lose its temp - a named residual.
+ * Returns the removed file names.
+ */
+export function removeAgedBackupTemps(
+  dir: string,
+  prefix: string,
+  protectedJobIds: ReadonlySet<string>,
+  now: number = Date.now(),
+  maxAgeMs: number = BACKUP_TEMP_MAX_AGE_MS,
+): string[] {
+  if (!existsSync(dir)) return [];
+  const removed: string[] = [];
+  let names: string[];
+  try { names = readdirSync(dir); } catch { return []; }
+  for (const name of names) {
+    if (!name.startsWith(prefix) || !name.endsWith('.tmp')) continue;
+    const jobId = backupTempJobId(name);
+    if (jobId !== null && protectedJobIds.has(jobId)) continue;
+    const path = join(dir, name);
+    try {
+      if (now - statSync(path).mtimeMs <= maxAgeMs) continue;
+      unlinkWithRetry(path);
+      removed.push(name);
+    } catch (err) {
+      samsDebug.warn('backup', 'Aged backup temp could not be removed', {
+        file: name, error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+  if (removed.length > 0) samsDebug.info('backup', 'Aged backup temps removed', { files: removed });
+  return removed;
+}
+
+// ─── Admission markers (CP-stm-086 D8 marker lifecycle, GPT A3) ─────
+//
+// Set:    the launcher writes `backup_started_at` = {"job_id","started_at"} and
+//         `backup_attempt_at` = the same time, in one short write transaction, immediately
+//         before it starts the Worker (`claimBackupMarker`).
+// Clear:  the Worker's success-metadata transaction deletes `backup_started_at` while it
+//         still names this job. A job whose re-checked guards find nothing to do clears it
+//         the same owner-conditional way. Nothing clears it on failure.
+// Crash:  a killed process or Worker leaves `backup_started_at`; it stops counting as in
+//         flight once it is BACKUP_MARKER_MAX_AGE_MS old. `backup_attempt_at` is never cleared.
+// Honored: no new job while `backup_started_at` names a job and is younger than the marker
+//         age, or while `backup_attempt_at` is younger than the marker age and no success
+//         (`last_backup_at`) has been recorded since.
+
+export interface BackupMarker {
+  jobId: string;
+  startedAt: number;
+}
+
+/** The current `backup_started_at` marker, or null when absent or malformed. */
+export function readBackupMarker(db: Database): BackupMarker | null {
+  const raw = getMetaValue(db, 'backup_started_at');
+  if (!raw) return null;
+  try {
+    const value = JSON.parse(raw) as { job_id?: unknown; started_at?: unknown };
+    const startedAt = typeof value.started_at === 'string' ? Date.parse(value.started_at) : NaN;
+    if (typeof value.job_id === 'string' && Number.isFinite(startedAt)) {
+      return { jobId: value.job_id, startedAt };
+    }
+  } catch { /* malformed: treated as absent */ }
+  return null;
+}
+
+function isFresh(at: number, now: number): boolean {
+  return Number.isFinite(at) && Math.abs(now - at) < BACKUP_MARKER_MAX_AGE_MS;
+}
+
+export type BackupAdmission = 'admitted' | 'in_flight' | 'backoff';
+
+/** Whether a new project backup job may start now (read-only). */
+export function evaluateBackupAdmission(db: Database, now: number = Date.now()): BackupAdmission {
+  const marker = readBackupMarker(db);
+  if (marker && isFresh(marker.startedAt, now)) return 'in_flight';
+  const attemptRaw = getMetaValue(db, 'backup_attempt_at');
+  const attemptAt = attemptRaw ? Date.parse(attemptRaw) : NaN;
+  if (isFresh(attemptAt, now)) {
+    const lastRaw = getMetaValue(db, 'last_backup_at');
+    const lastAt = lastRaw ? Date.parse(lastRaw) : NaN;
+    if (!Number.isFinite(lastAt) || lastAt < attemptAt) return 'backoff';
+  }
+  return 'admitted';
+}
+
+/**
+ * Re-check admission and, when admitted, write both markers - all in one short
+ * `BEGIN IMMEDIATE` transaction, so two processes cannot both claim.
+ */
+export function claimBackupMarker(db: Database, jobId: string, now: number = Date.now()): BackupAdmission | 'busy' {
+  // CP-stm-086 audit S2: the claim runs on OpenCode's thread at the first reply, so it takes
+  // the lock with a short wait. When another connection holds it, nothing is claimed and the
+  // project part waits for the next trigger.
+  if (!tryBeginImmediate(db)) return 'busy';
+  try {
+    const admission = evaluateBackupAdmission(db, now);
+    if (admission === 'admitted') {
+      const at = new Date(now).toISOString();
+      setMetaValue(db, 'backup_started_at', JSON.stringify({ job_id: jobId, started_at: at }));
+      setMetaValue(db, 'backup_attempt_at', at);
+    }
+    db.exec('COMMIT');
+    return admission;
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+    throw err;
+  }
+}
+
+/** Delete `backup_started_at` only while it names `jobId` (one statement; owner-conditional). */
+export function clearOwnBackupMarker(db: Database, jobId: string): boolean {
+  const result = db.query(
+    `DELETE FROM project_meta WHERE key = 'backup_started_at'
+       AND CASE WHEN json_valid(value) THEN json_extract(value, '$.job_id') END = ?`
+  ).run(jobId);
+  return result.changes > 0;
+}
+
+/** Job ids whose temps a sweep keeps: this job, the caller's known-active ids, a fresh marker's job. */
+function protectedJobIdsFor(db: Database | null, jobId: string, options: BackupJobOptions, now: number): Set<string> {
+  const ids = new Set<string>([jobId, ...(options.protectedJobIds ?? [])]);
+  if (db) {
+    try {
+      const marker = readBackupMarker(db);
+      if (marker && isFresh(marker.startedAt, now)) ids.add(marker.jobId);
+    } catch { /* no marker information: keep only the known ids */ }
+  }
+  return ids;
 }
 
 // ─── Primary Session Counter ────────────────────────────────
@@ -154,16 +367,68 @@ function alreadyBackedUpThisSession(db: Database, sessionIndex: number): boolean
   return lastBackupSession === String(sessionIndex);
 }
 
+/** Whether the calendar ceiling has passed: a valid last backup older than maxAgeDays. */
+function calendarCeilingPassed(db: Database, config: BackupConfig, now: number): boolean {
+  const lastBackupAt = getMetaValue(db, 'last_backup_at');
+  if (!lastBackupAt) return false; // bootstrap handles the first backup
+  const lastBackupDate = new Date(lastBackupAt);
+  // CP-027 audit F8: Guard against NaN from malformed date strings
+  if (isNaN(lastBackupDate.getTime())) {
+    samsDebug.warn('backup', 'Invalid last_backup_at date — skipping ceiling check', { lastBackupAt });
+    return false;
+  }
+  const daysSinceBackup = (now - lastBackupDate.getTime()) / (1000 * 60 * 60 * 24);
+  return daysSinceBackup > config.maxAgeDays;
+}
+
+// ─── Trigger evaluation (CP-stm-086 D8: main thread, cheap reads) ─────
+
+export interface ProjectBackupDecision {
+  due: boolean;
+  /** Bootstrap backups skip change detection, as `performBackup(..., force=true)` always did. */
+  force: boolean;
+  triggers: Array<'bootstrap' | 'modulo' | 'ceiling'>;
+  /** Why nothing is due, when nothing is. */
+  reason?: 'disabled' | 'duplicate' | 'not_triggered' | 'no_changes';
+}
+
+/**
+ * The project backup triggers `runStartupBackup` evaluated sequentially before CP-stm-086,
+ * as one decision: bootstrap (forced), the modulo trigger (new primaries only: pass
+ * `primaryCount` null for a resumed primary) and the calendar ceiling, behind the duplicate
+ * guard and - except for bootstrap - change detection. Reads only `project_meta` and one
+ * COUNT for bootstrap.
+ */
+export function evaluateProjectBackupTriggers(
+  db: Database,
+  sessionIndex: number,
+  primaryCount: number | null,
+  config: BackupConfig,
+  now: number = Date.now(),
+): ProjectBackupDecision {
+  if (!config.enabled) return { due: false, force: false, triggers: [], reason: 'disabled' };
+  if (alreadyBackedUpThisSession(db, sessionIndex)) {
+    return { due: false, force: false, triggers: [], reason: 'duplicate' };
+  }
+  if (shouldBootstrapBackup(db)) return { due: true, force: true, triggers: ['bootstrap'] };
+  const triggers: ProjectBackupDecision['triggers'] = [];
+  if (primaryCount !== null && primaryCount % config.sessionInterval === 0) triggers.push('modulo');
+  if (calendarCeilingPassed(db, config, now)) triggers.push('ceiling');
+  if (triggers.length === 0) return { due: false, force: false, triggers, reason: 'not_triggered' };
+  if (!hasChangesSinceLastBackup(db)) return { due: false, force: false, triggers, reason: 'no_changes' };
+  return { due: true, force: false, triggers };
+}
+
 // ─── Core Backup ────────────────────────────────────────────
 
 /**
  * Perform a database backup (§9.9).
- * 1. VACUUM INTO temp file
- * 2. Clean backup: drop generated tables, reset embedding_status
- * 3. VACUUM backup (non-fatal if fails)
- * 4. PRAGMA quick_check
- * 5. Rename temp → final
- * 6. Update metadata in source DB
+ * 1. Remove aged temps of jobs not known to be active (CP-stm-086 D8)
+ * 2. Capture the change counter
+ * 3. VACUUM INTO a job-id temp file
+ * 4. Clean backup: drop generated tables, reset embedding_status
+ * 5. VACUUM backup (non-fatal if fails), PRAGMA quick_check, compress, rename
+ * 6. Update metadata in source DB (and clear this job's in-flight marker)
  * 7. Enforce rotation
  *
  * Returns BackupResult on success, null if skipped (no changes / duplicate guard).
@@ -175,6 +440,7 @@ export async function performBackup(
   projectRoot: string,
   vecAvailable: boolean,
   force: boolean = false,
+  options: BackupJobOptions = {},
 ): Promise<BackupResult | null> {
   // CP-027 audit F9: Defensive config.enabled check
   if (!config.enabled) return null;
@@ -182,12 +448,14 @@ export async function performBackup(
   // Duplicate guard: skip if already backed up this session (uses global session_index)
   if (alreadyBackedUpThisSession(db, sessionIndex)) {
     samsDebug.debug('backup', 'Skipping backup — already backed up this session', { sessionIndex });
+    releaseMarkerOnSkip(db, options);
     return null;
   }
 
   // Change detection: skip if no state changes since last backup (unless force for bootstrap)
   if (!force && !hasChangesSinceLastBackup(db)) {
     samsDebug.debug('backup', 'Skipping backup — no changes since last backup', { sessionIndex });
+    releaseMarkerOnSkip(db, options);
     return null;
   }
 
@@ -198,18 +466,25 @@ export async function performBackup(
     mkdirSync(backupDir, { recursive: true });
   }
 
+  const jobId = options.jobId ?? String(process.pid);
+  const now = options.now?.() ?? Date.now();
+  const step = (name: BackupStep): void => { options.onStep?.(name); };
+
+  // CP-stm-086 D8 step 1: temps older than 24 h, except those of a known-active job.
+  removeAgedBackupTemps(backupDir, 'sams-backup-', protectedJobIdsFor(db, jobId, options, now), now);
+
   const paddedIndex = String(sessionIndex).padStart(6, '0');
   const dateStr = formatDateCompact();
   const filename = `sams-backup-${paddedIndex}-${dateStr}.db`;
   const backupPath = join(backupDir, filename);
 
-  // Use PID in temp name to prevent concurrent-backup races
-  const tmpPath = `${backupPath}.${process.pid}.tmp`;
-  const brTmpPath = `${backupPath}.br.${process.pid}.tmp`;
+  // Job id in the temp name prevents concurrent-backup races
+  const tmpPath = `${backupPath}.${jobId}.tmp`;
+  const brTmpPath = `${backupPath}.br.${jobId}.tmp`;
 
   // Pre-flight cleanup: clean up BOTH potential temp files from prior failed attempts (CP-027 Rev 5)
-  try { unlinkSync(tmpPath); } catch { /* ignore */ }
-  try { unlinkSync(brTmpPath); } catch { /* ignore */ }
+  unlinkQuiet(tmpPath);
+  unlinkQuiet(brTmpPath);
 
   try {
     // CP-027 audit F4: Capture change counter BEFORE snapshot to prevent drift
@@ -218,6 +493,7 @@ export async function performBackup(
     // 1. VACUUM INTO to temp file
     const escapedPath = tmpPath.replace(/'/g, "''");
     db.exec(`VACUUM INTO '${escapedPath}'`);
+    step('after_vacuum_into');
 
     // 2. Clean backup copy: drop generated tables, reset embedding_status
     const backupDb = new Database(tmpPath);
@@ -291,6 +567,7 @@ export async function performBackup(
     } finally {
       backupDb.close();
     }
+    step('after_clean');
 
     // 3. CP-027 Rev 5: Brotli compression
     const rawStats = statSync(tmpPath);
@@ -301,22 +578,26 @@ export async function performBackup(
         params: { [zlib.constants.BROTLI_PARAM_QUALITY]: BACKUP_BROTLI_QUALITY },
       });
       writeFileSync(brTmpPath, compressed);
-      unlinkSync(tmpPath); // Delete raw only after compressed is fully written
-      renameSync(brTmpPath, backupPath + '.br');
+      unlinkWithRetry(tmpPath); // Delete raw only after compressed is fully written
+      step('after_compress');
+      renameWithRetry(brTmpPath, backupPath + '.br');
       finalPath = backupPath + '.br';
     } else {
       samsDebug.warn('backup', 'Backup exceeds brotliMaxSize — storing uncompressed', {
         size: rawStats.size, threshold: config.brotliMaxSize,
       });
-      renameSync(tmpPath, backupPath);
+      step('after_compress');
+      renameWithRetry(tmpPath, backupPath);
       finalPath = backupPath;
     }
+    step('after_publish');
 
     // 4. Get backup file size
     const stat = statSync(finalPath);
     const sizeBytes = stat.size;
 
-    // 5. Update metadata in source DB (transactional — CP-027 audit F4)
+    // 5. Update metadata in source DB (transactional — CP-027 audit F4). CP-stm-086 D8: the
+    // same transaction releases this job's in-flight marker (success releases it at once).
     const backupCount = parseInt(getMetaValue(db, 'backup_count') ?? '0', 10) + 1;
     db.exec('BEGIN');
     try {
@@ -324,11 +605,13 @@ export async function performBackup(
       setMetaValue(db, 'last_backup_session_index', String(sessionIndex));
       setMetaValue(db, 'last_backup_change_counter', snapshotChangeCounter);
       setMetaValue(db, 'backup_count', String(backupCount));
+      clearOwnBackupMarker(db, jobId);
       db.exec('COMMIT');
     } catch (metaErr) {
       db.exec('ROLLBACK');
       throw metaErr;
     }
+    step('after_metadata');
 
     // 6. Enforce rotation
     const deleted = await enforceRotation(backupDir, config.maxCount);
@@ -346,9 +629,21 @@ export async function performBackup(
     return { path: finalPath, sessionIndex, sizeBytes };
   } catch (err) {
     // Clean up both temp files on failure (CP-027 Rev 5)
-    try { unlinkSync(tmpPath); } catch { /* ignore */ }
-    try { unlinkSync(brTmpPath); } catch { /* ignore */ }
+    unlinkQuiet(tmpPath);
+    unlinkQuiet(brTmpPath);
     throw err;
+  }
+}
+
+/** A job whose re-checked guards find nothing to do releases its own marker (not a failure). */
+function releaseMarkerOnSkip(db: Database, options: BackupJobOptions): void {
+  if (!options.jobId) return;
+  try {
+    clearOwnBackupMarker(db, options.jobId);
+  } catch (err) {
+    samsDebug.warn('backup', 'Backup marker release failed (it expires on its own)', {
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
 }
 
@@ -356,7 +651,8 @@ export async function performBackup(
 
 /**
  * Check if a modulo-triggered backup should run, and execute if so (§9.9).
- * Called from handleFirstCall for primary sessions.
+ * Completed-result API for direct callers; the plugin evaluates this trigger in
+ * `evaluateProjectBackupTriggers` and runs the backup in a Worker (CP-stm-086 D8).
  */
 export async function checkAndRunBackup(
   db: Database,
@@ -378,6 +674,7 @@ export async function checkAndRunBackup(
 /**
  * Check if a calendar-ceiling backup should run (§9.9, §2.7).
  * Triggers when the last backup is older than maxAgeDays AND changes exist.
+ * Completed-result API for direct callers (CP-stm-086 D8).
  */
 export async function checkCalendarCeiling(
   db: Database,
@@ -386,25 +683,8 @@ export async function checkCalendarCeiling(
   projectRoot: string,
   vecAvailable: boolean,
 ): Promise<BackupResult | null> {
-  const lastBackupAt = getMetaValue(db, 'last_backup_at');
-
-  // If no backup ever taken, the ceiling fires (handled by bootstrap check elsewhere)
-  // But also handle the case where bootstrap already ran this session
-  if (!lastBackupAt) {
-    return null; // Let bootstrap handle the first backup
-  }
-
-  // Check age
-  const lastBackupDate = new Date(lastBackupAt);
-  // CP-027 audit F8: Guard against NaN from malformed date strings
-  if (isNaN(lastBackupDate.getTime())) {
-    samsDebug.warn('backup', 'Invalid last_backup_at date — skipping ceiling check', { lastBackupAt });
-    return null;
-  }
-  const now = new Date();
-  const daysSinceBackup = (now.getTime() - lastBackupDate.getTime()) / (1000 * 60 * 60 * 24);
-
-  if (daysSinceBackup <= config.maxAgeDays) {
+  // No backup ever taken: bootstrap handles the first backup. A malformed date skips.
+  if (!calendarCeilingPassed(db, config, Date.now())) {
     return null; // Not old enough
   }
 
@@ -451,50 +731,42 @@ export async function enforceRotation(backupDir: string, maxCount: number): Prom
 // ─── Federation Backup ──────────────────────────────────────
 
 /**
- * Check and run federation.db backup (§9.9).
- * Federation.db has no vec0 tables — straight VACUUM INTO, no cleanup needed.
- * Metadata tracked via user_preferences table.
- * Piggybacks on project backup checks.
+ * Whether federation.db is due for a backup (§9.9): changes since its last backup, and no
+ * backup yet, an unreadable date, or a last backup older than maxAgeDays. Metadata lives in
+ * federation `user_preferences`. Evaluated independently of the project triggers
+ * (CP-stm-086 D8). A read failure reports not due.
  */
-export async function checkFederationBackup(
+export function evaluateFederationBackupDue(
   federationDb: Database,
   config: BackupConfig,
-  federationRoot: string,
-): Promise<BackupResult | null> {
-  const backupDir = join(federationRoot, '.sams', 'backups');
+  now: number = Date.now(),
+): { due: boolean; changeCounter: number } {
+  const readPref = (key: string): string | null => federationDb.query<{ value: string }, [string]>(
+    "SELECT value FROM user_preferences WHERE key = ?"
+  ).get(key)?.value ?? null;
 
   // Check calendar ceiling for federation
   let lastBackupAt: string | null = null;
   try {
-    const row = federationDb.query<{ value: string }, [string]>(
-      "SELECT value FROM user_preferences WHERE key = ?"
-    ).get('federation_last_backup_at');
-    lastBackupAt = row?.value ?? null;
+    lastBackupAt = readPref('federation_last_backup_at');
   } catch (err) {
     samsDebug.warn('backup', 'Federation backup metadata read failed', { error: err instanceof Error ? err.message : String(err) });
-    return null;
+    return { due: false, changeCounter: 0 };
   }
 
   // Check change detection for federation
   let changeCounter = 0;
   let lastCounter = 0;
   try {
-    const ccRow = federationDb.query<{ value: string }, [string]>(
-      "SELECT value FROM user_preferences WHERE key = ?"
-    ).get('federation_backup_change_counter');
-    changeCounter = parseInt(ccRow?.value ?? '0', 10);
-
-    const lcRow = federationDb.query<{ value: string }, [string]>(
-      "SELECT value FROM user_preferences WHERE key = ?"
-    ).get('federation_last_backup_change_counter');
-    lastCounter = parseInt(lcRow?.value ?? '0', 10);
+    changeCounter = parseInt(readPref('federation_backup_change_counter') ?? '0', 10);
+    lastCounter = parseInt(readPref('federation_last_backup_change_counter') ?? '0', 10);
   } catch (err) {
     samsDebug.warn('backup', 'Federation backup counter read failed', { error: err instanceof Error ? err.message : String(err) });
-    return null;
+    return { due: false, changeCounter: 0 };
   }
 
   if (changeCounter <= lastCounter) {
-    return null; // No changes
+    return { due: false, changeCounter }; // No changes
   }
 
   // Check age — only back up if no backup exists or age exceeds ceiling
@@ -504,28 +776,72 @@ export async function checkFederationBackup(
       samsDebug.warn('backup', 'Invalid federation last_backup_at — treating as no backup', { lastBackupAt });
       // Fall through to create backup
     } else {
-      const daysSince = (Date.now() - lastDate.getTime()) / (1000 * 60 * 60 * 24);
+      const daysSince = (now - lastDate.getTime()) / (1000 * 60 * 60 * 24);
       if (daysSince <= config.maxAgeDays) {
-        return null;
+        return { due: false, changeCounter };
       }
     }
   }
+
+  return { due: true, changeCounter };
+}
+
+/**
+ * Check and run federation.db backup (§9.9). Completed-result API: returns null when not due
+ * or on failure (logged, non-fatal), as always.
+ * Federation.db has no vec0 tables — straight VACUUM INTO, no cleanup needed.
+ * Metadata tracked via user_preferences table.
+ */
+export async function checkFederationBackup(
+  federationDb: Database,
+  config: BackupConfig,
+  federationRoot: string,
+  options: BackupJobOptions = {},
+): Promise<BackupResult | null> {
+  try {
+    return await runFederationBackup(federationDb, config, federationRoot, options);
+  } catch (err) {
+    samsDebug.warn('backup', 'Federation backup failed (non-fatal)', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
+}
+
+/**
+ * Federation backup body: null when not due; throws on failure (the backup Worker reports
+ * it). Temps carry the job id; aged temps of unknown jobs are swept first (CP-stm-086 D8).
+ */
+export async function runFederationBackup(
+  federationDb: Database,
+  config: BackupConfig,
+  federationRoot: string,
+  options: BackupJobOptions = {},
+): Promise<BackupResult | null> {
+  const now = options.now?.() ?? Date.now();
+  const { due, changeCounter } = evaluateFederationBackupDue(federationDb, config, now);
+  if (!due) return null;
+
+  const backupDir = resolveFederationBackupDir(federationRoot);
 
   // Perform federation backup
   if (!existsSync(backupDir)) {
     mkdirSync(backupDir, { recursive: true });
   }
 
+  const jobId = options.jobId ?? String(process.pid);
+  removeAgedBackupTemps(backupDir, 'federation-backup-', protectedJobIdsFor(null, jobId, options, now), now);
+
   const timestamp = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
   const filename = `federation-backup-${timestamp}.db`;
   const backupPath = join(backupDir, filename);
-  const tmpPath = `${backupPath}.${process.pid}.tmp`;
-  const brTmpPath = `${backupPath}.br.${process.pid}.tmp`;
+  const tmpPath = `${backupPath}.${jobId}.tmp`;
+  const brTmpPath = `${backupPath}.br.${jobId}.tmp`;
 
   try {
     // Pre-flight cleanup: clean up BOTH potential temp files (CP-027 Rev 5)
-    try { unlinkSync(tmpPath); } catch { /* ignore */ }
-    try { unlinkSync(brTmpPath); } catch { /* ignore */ }
+    unlinkQuiet(tmpPath);
+    unlinkQuiet(brTmpPath);
 
     const escapedPath = tmpPath.replace(/'/g, "''");
     federationDb.exec(`VACUUM INTO '${escapedPath}'`);
@@ -550,14 +866,14 @@ export async function checkFederationBackup(
         params: { [zlib.constants.BROTLI_PARAM_QUALITY]: BACKUP_BROTLI_QUALITY },
       });
       writeFileSync(brTmpPath, compressed);
-      unlinkSync(tmpPath);
-      renameSync(brTmpPath, backupPath + '.br');
+      unlinkWithRetry(tmpPath);
+      renameWithRetry(brTmpPath, backupPath + '.br');
       finalPath = backupPath + '.br';
     } else {
       samsDebug.warn('backup', 'Federation backup exceeds brotliMaxSize — storing uncompressed', {
         size: rawStats.size, threshold: config.brotliMaxSize,
       });
-      renameSync(tmpPath, backupPath);
+      renameWithRetry(tmpPath, backupPath);
       finalPath = backupPath;
     }
 
@@ -602,18 +918,15 @@ export async function checkFederationBackup(
     if (files.length > config.maxCount) {
       const toDelete = files.slice(0, files.length - config.maxCount);
       for (const f of toDelete) {
-        try { unlinkSync(join(backupDir, f)); } catch { /* ignore */ }
+        unlinkQuiet(join(backupDir, f));
       }
     }
 
     samsDebug.info('backup', 'Federation backup created', { path: finalPath, sizeBytes: stat.size });
     return { path: finalPath, sessionIndex: 0, sizeBytes: stat.size };
   } catch (err) {
-    try { unlinkSync(tmpPath); } catch { /* ignore */ }
-    try { unlinkSync(brTmpPath); } catch { /* ignore */ }
-    samsDebug.warn('backup', 'Federation backup failed (non-fatal)', {
-      error: err instanceof Error ? err.message : String(err),
-    });
-    return null;
+    unlinkQuiet(tmpPath);
+    unlinkQuiet(brTmpPath);
+    throw err;
   }
 }

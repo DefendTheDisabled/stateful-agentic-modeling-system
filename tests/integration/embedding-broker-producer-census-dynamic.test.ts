@@ -255,13 +255,16 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
     }
 
     // §7.2c: "startup and watcher use background". Each of these is one caller→drain edge, and
-    // three of the four reach it through a differently-named local alias.
+    // each reaches it through a differently-named local alias. CP-stm-086 D12/D7: the startup
+    // batch loop and reconciliation edges became ONE edge — the session-index background run,
+    // which the startup timer and maintenance Task 5 both start through its starter.
+    // CP-stm-086 D15: the file watcher and the startup file backfill moved into
+    // files/startup.ts; plugin/index.ts hands that module ONE provider (the edge below), and
+    // files/startup.ts forwards it class-agnostically (asserted in its own test).
     for (const callee of [
-      'processSessionBatch',
-      'reconcileMissingSessionMessages',
+      'createSessionIndexRunner',
       'backfillStateEntryEmbeddings',
-      'backfillFileEmbeddings',
-      'FileWatcher',
+      'runFileIndexStartup',
     ]) {
       const found = byCallee.get(callee) ?? [];
       expect({ callee, count: found.length }).toEqual({ callee, count: 1 });
@@ -273,8 +276,27 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
     expect(handler).toHaveLength(1);
     expect(handler[0]!.resolved).toBe(FOREGROUND_ROOT);
 
+    // CP-stm-086 D16: no direct batch or reconciliation drain remains at startup.
+    expect(byCallee.get('processSessionBatch') ?? []).toHaveLength(0);
+    expect(byCallee.get('reconcileMissingSessionMessages') ?? []).toHaveLength(0);
+
     // Anti-vacuity: the edge set is not empty and not silently narrowed.
-    expect(edges.length).toBeGreaterThanOrEqual(6);
+    expect(edges.length).toBeGreaterThanOrEqual(5);
+  });
+
+  test('files/startup.ts - the watcher and startup file backfill forward the provider they are handed', () => {
+    // CP-stm-086 D15: like maintenance.ts, this module names no class; plugin/index.ts decides
+    // (BACKGROUND, asserted above through the runFileIndexStartup edge).
+    const file = join(SRC_ROOT, 'files', 'startup.ts');
+    const edges = providerEdges(file);
+    const byCallee = new Map(edges.map(edge => [edge.callee, edge.resolved]));
+    expect(edges.map(edge => edge.callee).sort()).toEqual(['FileWatcher', 'backfillFileEmbeddings', 'runStartupFileBackfill']);
+    expect(byCallee.get('FileWatcher')).toBe('deps.embeddingProvider');
+    expect(byCallee.get('runStartupFileBackfill')).toBe('deps.embeddingProvider');
+    // `embed` is runStartupFileBackfill's parameter; its one caller passes deps.embeddingProvider.
+    expect(byCallee.get('backfillFileEmbeddings')).toBe('embed');
+    const text = readFileSync(file, 'utf8');
+    expect(/backgroundEmbeddingProvider|embeddingProviders\.|foreground/i.test(text.replace(/\/\/.*$|\/\*[\s\S]*?\*\//gm, ''))).toBe(false);
   });
 
   test('message.ts - the every-20th-session maintenance turn is driven by the FOREGROUND handle', () => {
@@ -292,13 +314,18 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
     // `backgroundEmbeddingProvider` appearing here would be the mis-wiring this catches.
     const file = join(SRC_ROOT, 'lifecycle', 'maintenance.ts');
     const edges = providerEdges(file);
-    expect(edges.length).toBeGreaterThanOrEqual(4);
+    // CP-stm-086 D7: the two foreground drains that remain are Tasks 4 and 6b. Task 5 no
+    // longer drains: it starts the session-index run through a STARTER, which carries no
+    // provider and so is not an edge here.
+    expect(edges.map(edge => edge.callee).sort()).toEqual(['backfillFileEmbeddings', 'backfillStateEntryEmbeddings']);
     for (const edge of edges) {
       expect({ line: edge.line, resolved: edge.resolved })
         .toEqual({ line: edge.line, resolved: 'options?.embeddingProvider ?? null' });
     }
     const text = readFileSync(file, 'utf8');
     expect(text.includes('backgroundEmbeddingProvider')).toBe(false);
+    expect(text.includes('options.startSessionIndexRun(')).toBe(true);
+    expect(/\bprocessSessionBatch\(|\breconcileMissingSessionMessages\(/.test(text)).toBe(false);
   });
 
   test('all THIRTEEN direct provider calls are present, in BOTH of their call forms', () => {
