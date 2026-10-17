@@ -4,8 +4,11 @@ Edited by: Partner-Opus 2026-10-13T20:50-05:00 — CP-stm-081 final: rank-credit
 Edited by: Partner-GPT 2026-10-13T22:35-05:00 — CP-stm-083 C3/C6: every project's own score and stored context, position-tied merge, file pipeline and source outcomes; CP-081 scoring and clamp retained
 Edited by: Partner-GPT 2026-10-14T22:17-05:00 — scope older injection formulas to retained helpers; point current starts to the CP-stm-085 SPEC without changing search formulas or historical values
 Edited by: Partner-GPT 2026-10-15T03:22-05:00 — integration-2 retains CP-stm-083's own-score search rules beside CP-stm-085's session-start scope; no numerical/body rewrite.
+Edited by: Partner-Opus 2026-10-16T20:33-05:00 — CP-stm-087: B2c is the default search formula (coverage, IDF population, admission, L1 fallback); R0+F search entries scoped as the retained r0f/L1 pipeline
 
 **Session-start scope (CP-stm-085).** The scored Tier-1/Tier-2 fill, content gate, MMR, per-tier cap and reintroduction applications below describe retained public helpers or older injection behavior, not the current automatic Mode-1 selector. The legacy injection scorer also now bounds retrieval strength and uses calendar fallback for an unavailable future chosen anchor; the old “Mode 1 is not clamped” comparison is historical. Current starts use the ranked index (SPEC §5.5), global representation yield (§6.4) and host-qualified start pipeline (§6.5 and §2.7). Existing search/activation applications are separate from that selector; this scope note neither rewrites CP-stm-081 search nor recertifies old example values or line numbers as current defaults.
+
+**Search default (CP-stm-087).** `sams_search` runs the ranking family compiled as `SEARCH_RANKING_FAMILY` in `src/constants.ts`: `'b2c'` (B2c-0.5), selected by the CP-087 final test. The R0+F entries below (the search variant of `importance_score`, *final_score (R0+F search path)*, *RRF Score*, the cross-project merge's per-project R0 lists and confusable pairs 1 and 12) describe the retained R0 pipeline. It is still compiled: as the `'r0f'` option, and, without its importance list and credit, as L1, B2c's fallback when exhaustive gathering itself fails. It is not the default search formula. B2c's own formulas are under *final_score (B2c search)*, *Word coverage* and *IDF population* below. Mode 1, activation and file search are unchanged.
 
 ## Purpose
 Single reference for every formula in SAMS, their canonical definitions, where they appear with different applications, and exact parameters. Resolves which definition is authoritative when the spec uses the same concept in multiple contexts.
@@ -33,21 +36,21 @@ Before implementing any formula, look it up here. The concordance shows the CANO
 - **Parameters**: All multipliers defined separately. When `current_phase` is NULL, `phase_boost = 1.0`. When no `user_prompt`, `content_gate = 1.0`.
 - **Implementation note**: The full CTE pattern (`stability_base → stability_calc → subject_halo`) at L2636-2729 computes `base_score` in SQL — but `content_gate` is applied in application code as a pre-pass multiplier.
 
-#### importance_score (Search Path Variant)
+#### importance_score (R0+F search variant; not used by B2c or L1)
 - **Canonical definition**: `importance_score = raw_base_score × phase_boost`
 - **Defined at**: §6.2 (L2478)
 - **Used in**: §5.2 step 3a as one of 3 RRF input sources
 - **Parameters**: Excludes confidence, status_multiplier, and content_gate — these are applied once post-RRF (§5.2 step 6) to prevent double-counting.
 - **Implementation note**: This is the search-path formula. Injection uses `base_score` (above). **Critical distinction** — see Confusable Pairs.
 
-#### final_score (Search Path)
+#### final_score (R0+F search path; the compiled r0f option)
 - **Canonical definition**: `final_score = boosted_score × effective_confidence × status_multiplier` where `boosted_score = rrf_score × type_boost × negative_dampening × project_multiplier`
 - **Defined at**: §5.2 step 6 (L2292)
 - **Used in**: §5.2 step 8 (result ordering)
 - **Parameters**: `type_boost` values per entry type (§5.2 step 3b). `project_multiplier` = 1.0 in every project's own pipeline; the cross-project merge adds no multiplier. `negative_dampening` = 1.0 when `negative_feedback_count` is 0, else 0.80 (count < 3), 0.70 (3-6) or 0.60 (≥ 7) (`applyNegativeDampening`, §7.4; the factors of *Storage Strength Dampening* below).
 - **Implementation note**: Confidence × status applied exactly ONCE, post-RRF. Never inside `importance_score`.
 
-#### RRF Score
+#### RRF Score (R0+F; L1 without the importance list)
 - **Canonical definition**: `rrf_score = Σ_sources (source_weight / (K_s + rank_in_source))`
 - **Defined at**: §5.2 step 3a (L2254)
 - **Used in**: §5.2 (search pipeline only — NOT injection)
@@ -60,6 +63,24 @@ Before implementing any formula, look it up here. The concordance shows the CANO
 - **Used in**: `hybridSearch`, `executeFileSearch`, `executeFileSearchAsync`. Named scope searches exactly the selected projects; all scope puts home first, then active registry UUIDs. Position breaks exact ties only.
 - **Parameters**: each state's keyword/vector/importance lists use their existing K values and preferences. Remote importance uses the target's stored session counter, phase and `getDecayConfig(targetDb)` snapshot/legacy/constants, never the caller's context. Files use their own two-list RRF, `1/(60+r_keyword) + 1/(40+r_meaning)`, without state importance or a relevance threshold.
 - **Implementation note**: every project's query-mode state rows support breakdowns (`project_multiplier: 1.0`) and the same admission gate. Metadata pages instead sort by `modified_at DESC`, then project ID, then entry ID; the internal timestamp key is not returned. A successful whole-query entry-ID lookup still returns before dispatch, without `sources`. Ordinary reported requests disclose per-project list outcomes in `sources`, not recall completeness. Both former remote keyword-only paths and public multiplier exports are retired.
+
+#### final_score (B2c search, CP-stm-087 default)
+- **Canonical definition**: `final = (0.5 x s + 0.5 x l) x P^0.5`, where `s = clip((cosine - 0.4) / 0.4, 0, 1)` (0 with no usable vector), `l` = the row's word coverage (0 when none), and `P = negative_dampened(type_boost) x effective_confidence x status_multiplier`.
+- **Defined at**: CP-stm-087 Part B and the production design; `scoreExperiment` in `src/read/search-experiment.ts` (frozen from `e1060cb`); alpha is `B2C_ALPHA = 0.5` in `src/constants.ts`.
+- **Used in**: `b2Search` in `src/read/search.ts`, every project's own pipeline in a cross-project search (merged by own final score, as CP-stm-083).
+- **Admission**: `(cosine >= 0.57) OR physical keyword (FTS) match OR trigger match`. Coverage is its own signal and never admits a row.
+- **Gathering**: exhaustive over every eligible row: an unbounded FTS match and vec0 KNN in blocks of at most 4,096 rows, not bounded lists; no importance list. Ties: final score descending, then the frozen evidence tie order. `total_matches` counts admitted rows.
+- **Breakdown**: `fts_contribution`, `vector_contribution` and `importance_score_contribution` are null; the `cc` block carries s, b, l, alpha and the preference power.
+- **Fallback**: a coverage-store problem keeps B2c on exact uncached coverage; only a failure of exhaustive acquisition itself (embedding, FTS or vector read) takes the frozen L1 fallback, with the same query vector.
+
+#### Word coverage (B2c)
+- **Canonical definition**: `coverage(row) = sum of idf(t) over query terms t in the row's tokens / sum of idf(t) over all query terms` (0 when the denominator is 0), `idf(t) = ln(1 + (N - df(t) + 0.5) / (df(t) + 0.5))`.
+- **Defined at**: `src/read/search-coverage.ts` (byte-identical to `e1060cb`, sha256 `d0e18114...a37`): `queryTerms` (stop words, FTS control characters and operators removed, light stemming), `textTokens` over title, content, section, tags and triggers.
+- **Computation**: from the word-match index (`search_cov_*`, `src/read/search-coverage-postings.ts`) for clean rows, with pending (dirty-marked) rows tokenized per query; or exact uncached tokenization of every relevant row. Both give identical values by construction.
+
+#### IDF population (B2c)
+- **Canonical definition**: N and df(t) are taken over P = the project's current rows (active type, `invalid_at IS NULL`), at call time, independent of the request's filters and of `include_archived`.
+- **Implementation note**: retired rows returned under `include_archived` get coverage but never count in P. With no request filter P is the request's own row set; otherwise it is read as ids.
 
 #### BM25 Normalization
 - **Canonical definition**: `normalized_bm25 = tanh(-raw_bm25)`
@@ -246,9 +267,10 @@ Before implementing any formula, look it up here. The concordance shows the CANO
 | 9 | effective_confidence vs stored confidence | `0.95 × confidence + 0.025` (scoring time) | Raw `confidence` column (0.0-1.0) | Laplace smoothing applied at scoring time only, never stored. Bounds: [0.025, 0.975]. |
 | 10 | avg_session_gap vs avg_access_spacing_days | Session-based spacing (primary) — inter-useful-access in session units | Calendar-based spacing (retained for backward compat) | `avg_session_gap` is used in stability formula. `avg_access_spacing_days` is diagnostic/fallback. |
 | 11 | Mode 1 vs Mode 2 vs Mode 3 | Base injection at session start (system-selected, full content) | Activation notification mid-session (system-initiated, compact preview) | Agent-directed retrieval (agent-selected, full content) — three complementary injection modes. |
-| 12 | RRF (search) vs base_score × content_gate (injection) | Fusion of FTS5 rank + vec0 rank + importance rank | Statistical + content-gate weighting | Search uses multi-source rank fusion. Injection uses direct scoring. Never mix these paths. |
+| 12 | RRF (R0+F search; B2c uses CC, see *final_score (B2c search)*) vs base_score × content_gate (injection) | Fusion of FTS5 rank + vec0 rank + importance rank | Statistical + content-gate weighting | Search uses multi-source rank fusion. Injection uses direct scoring. Never mix these paths. |
 | 13 | trigger mode vs semantic/hybrid mode | FTS5 keyword match only (`activation_mode='trigger'`) | Embedding similarity included (`activation_mode='semantic'|'hybrid'`) | Subject-match alone CANNOT trigger in trigger mode (by design — Decision 46). Can trigger in semantic/hybrid. |
 | 14 | Subject Halo vs Subject Dampening | Scoring boost: lifts all entries about active subjects into contention | Budget fill penalty: progressive dampening for 3rd+ entry per subject | Complementary: Halo expands candidate pool, Dampening diversifies selection. Different pipeline stages. |
+| 16 | B2c coverage vs FTS keyword match | Word coverage: IDF-weighted share of query terms in the row's five fields; a score signal only | Physical FTS match: an admission leg (with cosine >= 0.57 and trigger match) | Coverage never admits; FTS match never scores in B2c (keyword_b/BM25 is reported in the `cc` block but l = coverage). |
 | 15 | content_hash (AUDN) vs content_hash (injection_log) | SHA-256 of normalized content for write dedup | SHA-256 of normalized content for anti-feedback loop | Same normalization procedure (§4.3/§6.8): collapse whitespace, strip leading/trailing, remove timestamps. Different tables, different purposes. |
 | 16 | superseded_by (search result) vs supersedes_id (stored column) | Result field on an invalidated `sams_search` result: the **current** replacement, found by walking replacements forward to a valid active-type tip; absent when not determined | Column on the **successor** naming the one entry it directly replaced | Opposite directions and different reach: `supersedes_id` is one backward link; `superseded_by` follows every link forward (and merge replacements) to the current entry. |
 
