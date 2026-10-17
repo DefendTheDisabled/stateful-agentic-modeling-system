@@ -258,9 +258,15 @@ describe('CP-stm-088 r2 graded shortening - least important entries first, one a
     expect(accounts.limits.used).toBeGreaterThan(accounts.limits.minimum);
     expect(state.metadata.standing_decisions_over_share).toBeCloseTo(accounts.limits.used - accounts.limits.minimum, 9);
     const block = formatStateBlock(state);
-    expect(block).toContain(`\nStanding decisions take ${accounts.limits.used.toFixed(2)} rendered tokens, more than their minimum share of ` +
-      `${accounts.limits.minimum.toFixed(2)} (30% of the room planned for sections after the block's opening, footer and notifications); ` +
+    // Whole rendered tokens with thousands separators, as the Start fit notice prints them (CP §11.10 follow-up).
+    const whole = (value: number) => Math.round(value).toLocaleString('en-US');
+    expect(block).toContain(`\nStanding decisions take ${whole(accounts.limits.used)} rendered tokens, more than their minimum share of ` +
+      `${whole(accounts.limits.minimum)} (30% of the room planned for sections after the block's opening, footer and notifications); ` +
       'they are never shortened, so other sections give way when the allowance is full.\n');
+    const overShareLine = block.split('\n').find(line => line.startsWith('Standing decisions take '))!;
+    expect(overShareLine).not.toMatch(/\d\.\d/);
+    expect(Math.round(accounts.limits.used)).toBeGreaterThanOrEqual(1000);
+    expect(overShareLine).toContain(`take ${Math.floor(Math.round(accounts.limits.used) / 1000)},`);
     expect(block).toMatch(/\nOver the advisory allowance by [\d.]+ rendered tokens\.\n/);
     // Within its share: no line, zero recorded.
     const roomy = await select(100000);

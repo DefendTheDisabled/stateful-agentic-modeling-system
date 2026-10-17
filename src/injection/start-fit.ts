@@ -4,8 +4,10 @@
  *
  * The record is runtime state in `project_meta` under START_FIT_KEY: no schema change. Only plugin session-start
  * selections with a known roster write it, after their delivery rows and under the same write lock. A failure to read
- * or write it in the ordinary way (a failed statement or a busy lock) leaves the start unaffected. It samples compositions: a selection later discarded (an obsolete notice-host
- * selection, a refused admission) may still be the day's sample, so it is not proof the start was shown.
+ * or write it in the ordinary way (a failed statement or a busy lock) leaves the start unaffected. It samples
+ * compositions: a selection later discarded (an obsolete notice-host selection, a refused admission) may still be the
+ * day's sample, so it is not proof the start was shown. The record keeps stored entry IDs (`<uuid>:<n>`), which other
+ * records join on; the sams_status view shows them in display form (`<project>:<n>`).
  *
  * A start misfits when any backbone model, collaborator profile (its primary representation; `also` lines are always
  * listed) or standing pin was shown as its summary line. Recent-change lines cut toward their floor, and standing
@@ -13,6 +15,7 @@
  */
 import type { Database } from 'bun:sqlite';
 import { ENTRY_TYPES, type InjectionState, type SnapshotRepresentation, type StartFitStatusReport } from '../types.js';
+import { displayEntryId, roundedTokens } from './formatting.js';
 
 export const START_FIT_KEY = 'start_fit';
 export const START_FIT_VERSION = 1;
@@ -228,7 +231,7 @@ export const coveringAssessment = (latest: StartFitCondition, assessments: Start
 const SECTION_NAMES: Record<StartFitSection, string> = {
   backbone: 'how the project works', collaborators: 'collaborator profiles', pins: 'kept in view',
 };
-const tokens = (value: number) => Math.round(value).toLocaleString('en-US');
+const tokens = roundedTokens;
 
 /**
  * B1: the Start fit notice for state-manager's instructions: sampled facts and the condition's tag. The method lives
@@ -256,8 +259,12 @@ export function startFitNoticeDue(record: StartFitRecord | null, read: () => Sta
   return { pattern, due: !covering, covering };
 }
 
-/** D1: the sams_status view of a project's start fit, from the project_meta value already read there. */
-export function startFitStatus(db: Database, raw: string | null | undefined): StartFitStatusReport {
+/**
+ * D1: the sams_status view of a project's start fit, from the project_meta value already read there. Entry IDs are
+ * shown in display form for `projectName`; without a name they stay as stored.
+ */
+export function startFitStatus(db: Database, raw: string | null | undefined, projectName = ''): StartFitStatusReport {
+  const display = (entryId: string) => displayEntryId(entryId, projectName);
   try {
     const parsed = parseStartFit(raw);
     if (parsed.state === 'none') return 'no record';
@@ -272,11 +279,11 @@ export function startFitStatus(db: Database, raw: string | null | undefined): St
       pattern_holds: pattern.holds, notice_due: pattern.holds && !covering,
       misfit_days: pattern.misfit_days, observed_days: pattern.observed_days,
       condition: latest ? conditionTag(latest) : null,
-      latest: latest ? { ...latest } : null,
+      latest: latest ? { ...latest, ids: latest.ids.map(display) } : null,
       days: parsed.record.days.map(day => ({ day: day.day, allowance: day.allowance, shortened: day.shortened })),
-      assessments: assessments.slice(0, ASSESSMENTS_READ).map(entry => ({ entry_id: entry.entry_id, created_at: entry.created_at, conditions: entry.conditions.map(conditionTag) })),
+      assessments: assessments.slice(0, ASSESSMENTS_READ).map(entry => ({ entry_id: display(entry.entry_id), created_at: entry.created_at, conditions: entry.conditions.map(conditionTag) })),
       assessments_clipped: assessments.length > ASSESSMENTS_READ,
-      covered_by: covering?.entry_id ?? null,
+      covered_by: covering ? display(covering.entry_id) : null,
     };
   } catch (error) { return { error: error instanceof Error ? error.message : String(error) }; }
 }

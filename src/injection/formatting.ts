@@ -11,6 +11,9 @@ export function displayEntryId(entryId: string, projectName: string): string {
   return uuidPrefix ? `${projectName}:${entryId.substring(uuidPrefix[0].length)}` : entryId;
 }
 
+/** Whole rendered tokens with thousands separators, as the over-share line and the Start fit notice print them. */
+export const roundedTokens = (value: number) => Math.round(value).toLocaleString('en-US');
+
 function escapeAttribute(value: string): string {
   return value.replace(/[&<>"']/g, char => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;',
@@ -361,7 +364,7 @@ function renderSnapshotBody(state: InjectionState, wholeTokens: number, modelTok
   // r2: the curation signal for state-manager; standing decisions never shorten, so their growth crowds the rest.
   const limits = accounts.find(account => account.section === 'limits');
   if ((meta.standing_decisions_over_share ?? 0) > 0 && limits) {
-    footer.push(`Standing decisions take ${limits.used.toFixed(2)} rendered tokens, more than their minimum share of ${limits.minimum.toFixed(2)} (${Math.round(limits.share * 100)}% of the room planned for sections after the block's opening, footer and notifications); they are never shortened, so other sections give way when the allowance is full.`);
+    footer.push(`Standing decisions take ${roundedTokens(limits.used)} rendered tokens, more than their minimum share of ${roundedTokens(limits.minimum)} (${Math.round(limits.share * 100)}% of the room planned for sections after the block's opening, footer and notifications); they are never shortened, so other sections give way when the allowance is full.`);
   }
   const shortened = accounts.filter(account => account.shortened > 0 && account.section in SHORTENED_LABELS).map(account => {
     const [label, order] = SHORTENED_LABELS[account.section as keyof typeof SHORTENED_LABELS];

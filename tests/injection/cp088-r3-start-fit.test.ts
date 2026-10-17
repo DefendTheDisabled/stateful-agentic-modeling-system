@@ -378,6 +378,15 @@ describe('CP-stm-088 r3 D1 - sams_status start_fit', () => {
     expect(status.assessments_clipped).toBe(true);
   });
 
+  test('shortened IDs are shown in display form for the named project; without a name they stay as stored', () => {
+    const uuid = '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
+    const record = chain(sample('2026-10-13', { pins: 2 }), sample('2026-10-14', { pins: 2 }, { ids: [`${uuid}:7`, `${uuid}:12`], ids_total: 2 }))!;
+    expect(startFitStatus(db, JSON.stringify(record), 'opencode-pr')).toMatchObject({ latest: { ids: ['opencode-pr:7', 'opencode-pr:12'] } });
+    expect(startFitStatus(db, JSON.stringify(record))).toMatchObject({ latest: { ids: [`${uuid}:7`, `${uuid}:12`] } });
+    // The stored record keeps the stored form, which other records join on.
+    expect(JSON.parse(JSON.stringify(record)).days[0].ids).toEqual([`${uuid}:7`, `${uuid}:12`]);
+  });
+
   test('a failed assessment read is an error, not "no record" or a fit', () => {
     db.exec('ALTER TABLE state_entries RENAME TO state_entries_moved');
     const record = chain(sample('2026-10-13', { backbone: 4 }), sample('2026-10-14', { backbone: 4 }));
@@ -397,7 +406,9 @@ describe('CP-stm-088 r3 D1 - sams_status start_fit', () => {
       expect(() => { renameSync(remote.dbPath, `${remote.dbPath}.moved`); renameSync(`${remote.dbPath}.moved`, remote.dbPath); }).not.toThrow();
       const result = await getStatus({ readDb: local, federationDb: fed.fed, projectPath: 'C:/lifecycle-fixture', embeddingProvider: null }, { projects: ['other'] });
       expect(() => { renameSync(remote.dbPath, `${remote.dbPath}.moved`); renameSync(`${remote.dbPath}.moved`, remote.dbPath); }).not.toThrow();
-      expect(result.projects[0]).toHaveProperty('curation.start_fit.covered_by', `${OTHER}:1`);
+      // Display form through the real status path: the remote project's name, not its stored UUID prefix.
+      expect(result.projects[0]).toHaveProperty('curation.start_fit.covered_by', 'other:1');
+      expect(result.projects[0]).toHaveProperty('curation.start_fit.assessments.0.entry_id', 'other:1');
     } finally { Bun.gc(true); try { remote.db.close(); } catch { /* closed above */ } local.close(); fed.close(); }
   });
 });
