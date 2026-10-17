@@ -1064,10 +1064,18 @@ async function b2Search(
         stored = db.query<EntryRow, (string | number)[]>(`SELECT ${B2_NARROW_COLUMNS} FROM state_entries se WHERE ${filter.predicates}`)
           .all(...filter.params).filter(row => passesFilters(row, input));
         applied = stored;
-        const projectFilter = entryFilterSql({});
-        const population = db.query<EntryRow, (string | number)[]>(`SELECT ${B2_NARROW_COLUMNS} FROM state_entries se WHERE ${projectFilter.predicates}`)
-          .all(...projectFilter.params).filter(row => passesFilters(row, {})).map(row => row.id);
         const rowIds = applied.map(row => row.id);
+        // IDF population P: current active rows, independent of the request. With no request filter and no archive
+        // inclusion the request's rows ARE P (same SQL predicate and the same JS checks), so there is no second scan.
+        // Otherwise P is read as ids (plus type for the authoritative JS type check): the (type, section) WHERE
+        // invalid_at IS NULL partial index answers it without reading table rows. Order is irrelevant to coverage.
+        let population: number[];
+        if (!filter.hasRequestFilter && !input.include_archived) population = rowIds;
+        else {
+          const projectFilter = entryFilterSql({});
+          population = db.query<{ id: number; type: string }, (string | number)[]>(`SELECT se.id, se.type FROM state_entries se WHERE ${projectFilter.predicates}`)
+            .all(...projectFilter.params).filter(row => isActiveEntryType(row.type)).map(row => row.id);
+        }
         coverageFor = () => {
           if (tuning?.forceCoverageUncached) return { result: uncachedCoverage(db, query, population, rowIds), store: 'forced_uncached' };
           const condition = coverageStoreCondition(db);
@@ -1087,22 +1095,31 @@ async function b2Search(
       progress.idf_population = covered.idfPopulation;
       // Principal's v0.5.2 ruling: coverage is its OWN signal, including non-FTS rows and rows
       // subsequently rejected by admission. Coverage NEVER supplies an admission leg.
-      const coverageRanks = evidenceRanks(applied, new Map([...covered.coverage].filter(([, value]) => value > 0)), true, profile.ordering === 'rrf');
-      const all = stored.map((row, index) => {
-        const entry = applied[index], cosine = evidence.cosines.get(row.id) ?? null;
+      // Coverage ranks feed only RRF ordering and the trace: CC scores the coverage VALUE. An ordinary (non-trace) CC
+      // search therefore skips them, and builds per-row score objects only for admitted rows (output-identical).
+      const traced = !!tuning?.trace;
+      const coverageRanks = traced || profile.ordering === 'rrf'
+        ? evidenceRanks(applied, new Map([...covered.coverage].filter(([, value]) => value > 0)), true, profile.ordering === 'rrf')
+        : null;
+      type Candidate = ReturnType<typeof candidate>;
+      const all: Candidate[] = [];
+      for (let index = 0; index < stored.length; index++) {
+        const row = stored[index]!, entry = applied[index]!, cosine = evidence.cosines.get(row.id) ?? null;
         const keyword = evidence.physicalWord.has(row.id), trigger = hasTriggerMatch(entry.triggers, query);
+        const admitted = (cosine !== null && cosine >= RELEVANCE_GATEKEEPER_THRESHOLD) || keyword || trigger;
+        if (admitted || traced) all.push(candidate(row, entry, cosine, keyword, trigger, admitted));
+      }
+      function candidate(row: EntryRow, entry: EntryRow, cosine: number | null, keyword: boolean, trigger: boolean, admitted: boolean) {
         const ftsRank = evidence.ftsRanks.get(row.id) ?? null, vecRank = evidence.vecRanks.get(row.id) ?? null;
         const coveredValue = covered.coverage.get(row.id) ?? null;
-        const wordRank = profile.wordSignal === 'coverage' ? coverageRanks.get(row.id) ?? null : ftsRank;
+        const wordRank = profile.wordSignal === 'coverage' ? coverageRanks?.get(row.id) ?? null : ftsRank;
         const effConf = effectiveConfidence(entry.confidence), statusMult = statusMultiplier(entry.epistemic_status as EpistemicStatus);
         const typeBoost = TYPE_BOOSTS[entry.type as keyof typeof TYPE_BOOSTS] ?? 1;
         const score = scoreExperiment(profile, { wordRank, vecRank, rawBm25: evidence.bm25.get(row.id) ?? null, cosine, coverage: coveredValue },
           { typeBoost, negativeFeedbackCount: row.negative_feedback_count, effectiveConfidence: effConf, statusMultiplier: statusMult });
-        return { row, entry, cosine, keyword, trigger, ftsRank, vecRank, wordRank, covered: coveredValue, score, effConf, statusMult, typeBoost,
-          admitted: (cosine !== null && cosine >= RELEVANCE_GATEKEEPER_THRESHOLD) || keyword || trigger };
-      });
+        return { row, entry, cosine, keyword, trigger, ftsRank, vecRank, wordRank, covered: coveredValue, score, effConf, statusMult, typeBoost, admitted };
+      }
       const scored = all.filter(value => value.admitted).sort((a, b) => b.score.final - a.score.final || evidenceTie(a.row, b.row));
-      const order = new Map(scored.map((value, index) => [value.row.id, index + 1]));
       const top = scored.slice(0, maxResults);
       // Page hydration by physical id, emitted in ranked order (narrow rows carry no body).
       const bodies = new Map<number, { title: string | null; content: string }>();
@@ -1150,6 +1167,7 @@ async function b2Search(
           trigger: value.trigger })),
       };
       if (!tuning?.trace) return { output, delivery: resultDelivery, observation };
+      const order = new Map(scored.map((value, index) => [value.row.id, index + 1]));
       countReplayContentChanges(replay, stored.map(row => row.entry_id));
       const trace: SearchTrace = { max_results: maxResults, list_depth: 0, as_of: replay?.requestedAsOf ?? null,
         reconstruction: replay?.trace ?? null, semantic_arm_operational: queryEmbedding !== null && evidence.cosines.size > 0,
@@ -1168,7 +1186,7 @@ async function b2Search(
             phase_boost: profile.ordering === 'cc' ? null : 1, project_multiplier: 1,
             final_score: admitted ? score.final : null, final_rank: order.get(row.id) ?? null,
             evidence: { physical_word_match: keyword, physical_vector: evidence.physicalVectors?.has(row.id) ?? null,
-              word_signal: profile.wordSignal, word_rank: wordRank, coverage: coveredValue, coverage_rank: coverageRanks.get(row.id) ?? null,
+              word_signal: profile.wordSignal, word_rank: wordRank, coverage: coveredValue, coverage_rank: coverageRanks?.get(row.id) ?? null,
               word_credit: score.word_credit, meaning_credit: score.meaning_credit, match_score: score.match_score, preference_product: score.preference_product },
             ...(score.cc ? { cc: admitted ? score.cc : null } : {}),
           };

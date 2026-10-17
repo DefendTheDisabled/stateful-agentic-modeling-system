@@ -95,6 +95,32 @@ describe('CP-087 independent oracles', () => {
     } finally { db.close(); }
   });
 
+  test('IDF population without request filters, with and without archive inclusion: the current rows only (2, never the retired 3rd)', async () => {
+    const db = world();
+    try {
+      for (const input of [{ query: 'alpha beta' }, { query: 'alpha beta', include_archived: true }]) {
+        let population = null as number | null;
+        await hybridSearch(db, input, null, { session_index: 1, current_phase: null, project_id: 'oracle' }, false, null, undefined, undefined,
+          { trace: (t: SearchTrace) => { population = t.gathering?.idf_population ?? null; } }, {} as SearchCallObservation);
+        expect({ input, population }).toEqual({ input, population: 2 });
+      }
+    } finally { db.close(); }
+  });
+
+  test('an ordinary search (no trace) returns exactly what the traced search returns (trace-only work is skipped, not changed)', async () => {
+    const db = world();
+    try {
+      db.exec("UPDATE state_entries SET content = 'alpha beta gamma' WHERE id = 2; UPDATE state_entries SET type = 'decision' WHERE id = 1");
+      const ctx = { session_index: 1, current_phase: null, project_id: 'oracle' };
+      for (const input of [{ query: 'alpha beta' }, { query: 'beta', type: 'decision' as const }, { query: 'alpha zeta', include_archived: true },
+        { query: 'gamma epsilon', max_results: 1 }, { query: 'nothing matches here' }]) {
+        const plain = await hybridSearch(db, structuredClone(input), null, ctx, false, null);
+        const traced = await hybridSearch(db, structuredClone(input), null, ctx, false, null, undefined, undefined, { trace: () => {} });
+        expect(JSON.stringify(plain)).toBe(JSON.stringify(traced));
+      }
+    } finally { db.close(); }
+  });
+
   test('migration 15 is in the manifest exactly when the compiled family is b2c', () => {
     expect(getMigrationManifest().some(m => m.version === 15)).toBe(SEARCH_RANKING_FAMILY === 'b2c');
   });
