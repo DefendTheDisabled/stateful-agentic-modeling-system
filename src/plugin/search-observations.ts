@@ -204,23 +204,35 @@ export function recordFetchObservation(site: ObservationSite, input: {
   text: string; errorCode: string | null; startedAtMs: number;
 }): boolean {
   const produced = producedTextFacts(input.text, site.surface);
-  // A single-line JSON output past the host's limit is cut: which entries survived is not known.
-  const visible: boolean | 'unknown' = produced.native_truncation !== null && produced.utf8_bytes <= produced.native_truncation.bytes && produced.lines <= produced.native_truncation.lines
-    ? true : 'unknown';
+  // A single-line JSON output past the host's limit is cut: which entries survived is not known. The bridge has no
+  // host truncation fact, so its output visibility is unknown.
+  const outputVisible = produced.native_truncation !== null && produced.utf8_bytes <= produced.native_truncation.bytes
+    && produced.lines <= produced.native_truncation.lines;
+  const entries = input.entries;
+  const failedEntry = (entry: Record<string, unknown> | null | undefined) => !entry || Object.prototype.hasOwnProperty.call(entry, 'error');
+  // Positional outcomes need exactly one entry per requested ID (duplicates included); otherwise nothing is attributable.
+  const positional = entries !== null && entries.length === input.requested.length;
+  const failures = positional ? entries.filter(failedEntry).length : null;
+  const fetchStatus: 'all_returned' | 'partial' | 'failed' | 'incomplete' = !positional ? (entries === null ? 'failed' : 'incomplete')
+    : failures === 0 ? 'all_returned' : failures === entries.length ? 'failed' : 'partial';
+  // CP-stm-087 §2 Part A2: "records, per ID, whether it was requested and whether it was returned; a truncated or partly
+  // failed fetch counts as \"unknown\"". Production design §3: "Truncated/partial/serialization failure is unknown, not
+  // non-use." So visibility is true only for a whole, untruncated fetch in which every requested ID was returned.
+  const visible: true | 'unknown' = fetchStatus === 'all_returned' && outputVisible ? true : 'unknown';
   const requested = input.requested.map((id, index) => {
-    const entry = input.entries?.[index] ?? null;
-    const failed = !entry || Object.prototype.hasOwnProperty.call(entry, 'error');
+    const entry = positional ? entries[index] : null;
+    const failed = failedEntry(entry);
     const returnedId = !failed && typeof entry!.entry_id === 'string' ? entry!.entry_id as string : null;
     return {
       requested: id,
       canonical_id: returnedId ?? (CANONICAL_ID.test(id) ? id : null),
       project: !failed && typeof entry!.project_id === 'string' ? entry!.project_id : null,
-      outcome: entry === null ? 'unknown' : failed ? 'error' : 'returned',
-      returned_visible: entry === null ? 'unknown' : visible,
+      outcome: !positional ? 'unknown' : failed ? 'error' : 'returned',
+      returned_visible: visible,
     };
   });
   const payload = { surface: site.surface, request: originalRequest(input.args), watermark_event_seq: input.watermark,
-    requested, produced, error_code: input.errorCode };
+    fetch_status: fetchStatus, requested, produced, error_code: input.errorCode };
   if (!site.db) { searchObservationProcessCounters.lost++; searchObservationProcessCounters.last_loss_code = 'no_connection'; return false; }
   return appendSearchObservation(site.db, site.sessionDb, { kind: 'fetch', ownerProjectUuid: site.ownerProjectUuid,
     executorSessionId: site.executorSessionId, executorMessageId: site.executorMessageId, observedAgentId: site.observedAgentId,

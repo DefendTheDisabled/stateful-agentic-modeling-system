@@ -13,7 +13,7 @@ import { createOpenCodeTools } from '../../src/plugin/tools.js';
 import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
-import { appendSearchObservation, resolveRootSession, searchObservationProcessCounters } from '../../src/plugin/search-observations.js';
+import { appendSearchObservation, recordFetchObservation, resolveRootSession, searchObservationProcessCounters } from '../../src/plugin/search-observations.js';
 import { writeEntry } from '../../src/write/tools.js';
 import type { SessionContext, WriteInput } from '../../src/types.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
@@ -167,6 +167,73 @@ describe('CP-087 A2 search/fetch observations', () => {
     const [e] = events(db);
     expect(e).toMatchObject({ kind: 'search', root_session_id: 'ses_root', executor_message_id: null, observed_agent_id: null });
     expect(JSON.parse(e!.payload_json).produced).toMatchObject({ native_truncation: null, serialization: 'json_stringify_of_handler_result' });
+  });
+});
+
+// Gate (g) M1. CP-stm-087 §2 Part A2: "records, per ID, whether it was requested and whether it was returned; a
+// truncated or partly failed fetch counts as \"unknown\"". Production design §3: "Truncated/partial/serialization
+// failure is unknown, not non-use." Visibility is true only for a whole, untruncated fetch that returned every ID.
+describe('CP-087 A2 fetch visibility follows the approved unknown rule (gate g M1)', () => {
+  type Requested = { requested: string; canonical_id: string | null; outcome: string; returned_visible: unknown };
+  const lastFetch = (db: Database) => JSON.parse(events(db).filter(e => e.kind === 'fetch').at(-1)!.payload_json) as
+    { fetch_status: string; requested: Requested[]; error_code: string | null };
+  const shape = (p: ReturnType<typeof lastFetch>) => ({ status: p.fetch_status, outcomes: p.requested.map(r => r.outcome),
+    visible: p.requested.map(r => r.returned_visible) });
+
+  test('every requested ID returned, output untruncated: each is visibly returned (true), duplicates kept in order', async () => {
+    const { db, tools, ctx, ids } = await world();
+    const text = await tools.sams_get_state.execute({ entry_ids: [ids[0], ids[1], ids[0]] } as never, ctx('ses_root', 'f1') as never);
+    expect(JSON.parse(text).entries.every((e: Record<string, unknown>) => !('error' in e))).toBe(true);
+    const p = lastFetch(db);
+    expect(shape(p)).toEqual({ status: 'all_returned', outcomes: ['returned', 'returned', 'returned'], visible: [true, true, true] });
+    expect(p.requested.map(r => r.canonical_id)).toEqual([ids[0], ids[1], ids[0]]);
+  });
+
+  test('partly failed fetch: outcomes stay per ID, and visibility is unknown for EVERY ID, including the returned one', async () => {
+    const { db, tools, ctx, ids } = await world();
+    const text = await tools.sams_get_state.execute({ entry_ids: [ids[0], 'cp087-obs:999'] } as never, ctx('ses_root', 'f2') as never);
+    expect(JSON.parse(text).entries[1].error).toBeDefined();
+    expect(shape(lastFetch(db))).toEqual({ status: 'partial', outcomes: ['returned', 'error'], visible: ['unknown', 'unknown'] });
+  });
+
+  test('total failure: every ID failed, or the call threw before any entry: unknown, never a return', async () => {
+    const { db, tools, ctx } = await world();
+    await tools.sams_get_state.execute({ entry_ids: ['cp087-obs:998', 'cp087-obs:999'] } as never, ctx('ses_root', 'f3') as never);
+    expect(shape(lastFetch(db))).toEqual({ status: 'failed', outcomes: ['error', 'error'], visible: ['unknown', 'unknown'] });
+    db.exec('ALTER TABLE state_entries RENAME TO cp087_hidden_entries');
+    let text: string;
+    try { text = await tools.sams_get_state.execute({ entry_ids: ['cp087-obs:1'] } as never, ctx('ses_root', 'f4') as never); }
+    finally { db.exec('ALTER TABLE cp087_hidden_entries RENAME TO state_entries'); }
+    expect(JSON.parse(text).error).toBeDefined();
+    const thrown = lastFetch(db);
+    expect(shape(thrown)).toEqual({ status: 'failed', outcomes: ['unknown'], visible: ['unknown'] });
+    expect(thrown.error_code).not.toBeNull();
+  });
+
+  test('a truncated output (over the host limit) is unknown even when every ID was returned', async () => {
+    const { db, tools, ctx, ids } = await world();
+    db.query('UPDATE state_entries SET content = ? WHERE entry_id = ?').run('x'.repeat(60 * 1024), ids[0]);
+    const text = await tools.sams_get_state.execute({ entry_ids: [ids[0]] } as never, ctx('ses_root', 'f5') as never);
+    expect(Buffer.byteLength(text, 'utf8')).toBeGreaterThan(50 * 1024);
+    expect(shape(lastFetch(db))).toEqual({ status: 'all_returned', outcomes: ['returned'], visible: ['unknown'] });
+  });
+
+  test('an entry list that does not align with the request is not attributed positionally (incomplete: unknown)', async () => {
+    const { db, ids } = await world();
+    const site = { db, sessionDb: null, ownerProjectUuid: UUID, executorSessionId: 'ses_root', executorMessageId: 'f6', observedAgentId: 'a', surface: 'native' as const };
+    recordFetchObservation(site, { args: { entry_ids: [ids[0], ids[1]] }, requested: [ids[0], ids[1]], entries: [{ entry_id: ids[0] }], watermark: null,
+      text: '{}', errorCode: null, startedAtMs: Date.now() });
+    expect(shape(lastFetch(db))).toEqual({ status: 'incomplete', outcomes: ['unknown', 'unknown'], visible: ['unknown', 'unknown'] });
+  });
+
+  test('the MCP bridge has no host truncation fact: outcomes recorded, visibility unknown for a whole, partial or failed fetch', async () => {
+    const { db, host, ids } = await world();
+    const bridge = createMCPTools({ db, readDb: db, embeddingProvider: null, sessionContext: { ...WRITER, session_id: 'ses_child' }, sessionDb: host, resolvedConfig: CONFIG_DEFAULTS });
+    const getState = bridge.find(t => t.name === 'sams_get_state')!;
+    await getState.handler({ entry_ids: [ids[0], ids[1]] });
+    expect(shape(lastFetch(db))).toEqual({ status: 'all_returned', outcomes: ['returned', 'returned'], visible: ['unknown', 'unknown'] });
+    await getState.handler({ entry_ids: [ids[0], 'cp087-obs:999'] });
+    expect(shape(lastFetch(db))).toEqual({ status: 'partial', outcomes: ['returned', 'error'], visible: ['unknown', 'unknown'] });
   });
 });
 
