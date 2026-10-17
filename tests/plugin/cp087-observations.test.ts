@@ -4,7 +4,7 @@
  * backup counter, and sams_status's word-match-index and observation report. Also L2 (no +0.1 under b2c).
  * Author: Partner-Opus (ses_eb96d0365ffeB1Df8I8sDZ3aQx) 2026-10-16T18:40-05:00
  */
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -221,7 +221,7 @@ describe('CP-087 A2 fetch visibility follows the approved unknown rule (gate g M
   test('an entry list that does not align with the request is not attributed positionally (incomplete: unknown)', async () => {
     const { db, ids } = await world();
     const site = { db, sessionDb: null, ownerProjectUuid: UUID, executorSessionId: 'ses_root', executorMessageId: 'f6', observedAgentId: 'a', surface: 'native' as const };
-    recordFetchObservation(site, { args: { entry_ids: [ids[0], ids[1]] }, requested: [ids[0], ids[1]], entries: [{ entry_id: ids[0] }], watermark: null,
+    recordFetchObservation(site, { args: { entry_ids: [ids[0], ids[1]] }, entries: [{ entry_id: ids[0] }], watermark: null,
       text: '{}', errorCode: null, startedAtMs: Date.now() });
     expect(shape(lastFetch(db))).toEqual({ status: 'incomplete', outcomes: ['unknown', 'unknown'], visible: ['unknown', 'unknown'] });
   });
@@ -234,6 +234,117 @@ describe('CP-087 A2 fetch visibility follows the approved unknown rule (gate g M
     expect(shape(lastFetch(db))).toEqual({ status: 'all_returned', outcomes: ['returned', 'returned'], visible: ['unknown', 'unknown'] });
     await getState.handler({ entry_ids: [ids[0], 'cp087-obs:999'] });
     expect(shape(lastFetch(db))).toEqual({ status: 'partial', outcomes: ['returned', 'error'], visible: ['unknown', 'unknown'] });
+  });
+});
+
+// Gate (g) delta M1-a / M1-b (fault injection, modelled on the auditor's reproductions). One JSON.stringify call that
+// matches the target value throws once; JSON.stringify is restored in `finally`. Each test first runs the successful
+// serializer as its control. Principle: A2 never changes a tool's outcome, and an error response establishes no return.
+describe('CP-087 A2 under serialization faults (gate g delta M1-a, M1-b)', () => {
+  type Requested = { outcome: string; returned_visible: unknown; canonical_id: string | null };
+  const lastPayload = (db: Database, kind: string) => JSON.parse(events(db).filter(e => e.kind === kind).at(-1)!.payload_json);
+  function faultOnce(match: (value: any) => boolean, message: string) {
+    const original = JSON.stringify;
+    const state = { injected: 0 };
+    const spy = spyOn(JSON, 'stringify').mockImplementation(((value: any, replacer: any, space: any) => {
+      if (state.injected === 0 && value && typeof value === 'object' && match(value)) { state.injected++; throw new TypeError(message); }
+      return original(value, replacer, space);
+    }) as typeof JSON.stringify);
+    return { state, restore: () => spy.mockRestore() };
+  }
+
+  test('M1-a native fetch: serialization fails after getState succeeds -> error response; A2 records failed/unknown, never returned', async () => {
+    const { db, tools, ctx, ids } = await world();
+    const good = await tools.sams_get_state.execute({ entry_ids: [ids[0]] } as never, ctx('ses_root', 'serial-good') as never);
+    expect(JSON.parse(good).entries[0].entry_id).toBe(ids[0]);
+    expect(lastPayload(db, 'fetch')).toMatchObject({ fetch_status: 'all_returned', requested: [{ outcome: 'returned', returned_visible: true }] });
+    const fault = faultOnce(v => Array.isArray(v.entries), 'gate-g serializer fault');
+    let text: string;
+    try { text = await tools.sams_get_state.execute({ entry_ids: [ids[0]] } as never, ctx('ses_root', 'serial-bad') as never); }
+    finally { fault.restore(); }
+    expect(fault.state.injected).toBe(1);
+    expect(JSON.parse(text!).error).toBe('gate-g serializer fault'); // the tool's own outcome is unchanged
+    const p = lastPayload(db, 'fetch');
+    expect(p.error_code).toBe('TypeError');
+    expect(p.fetch_status).toBe('failed');
+    expect(p.requested.map((r: Requested) => [r.outcome, r.returned_visible])).toEqual([['unknown', 'unknown']]);
+    expect(p.requested[0].canonical_id).toBe(ids[0]); // the attempted identity stays evidenced
+  });
+
+  test('M1-a native search: formatting fails after ranking -> error response; the computed page is undelivered, never a listing', async () => {
+    const { db, tools, ctx, ids } = await world();
+    await tools.sams_search.execute({ query: 'ledger' } as never, ctx('ses_root', 's-good') as never);
+    expect(lastPayload(db, 'search').page.length).toBe(2);
+    const fault = faultOnce(v => typeof v.entry_id === 'string' && 'class' in v, 'gate-g format fault');
+    let text: string;
+    try { text = await tools.sams_search.execute({ query: 'ledger' } as never, ctx('ses_root', 's-bad') as never); }
+    finally { fault.restore(); }
+    expect(fault.state.injected).toBe(1);
+    expect(JSON.parse(text!).error).toBe('gate-g format fault');
+    const p = lastPayload(db, 'search');
+    expect(p.error_code).toBe('TypeError');
+    expect(p.page).toEqual([]);
+    expect(p.undelivered_page.length).toBe(2);
+    await tools.sams_get_state.execute({ entry_ids: [ids[0]] } as never, ctx('ses_root', 'f-after') as never);
+    const joined = db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM search_fetch_routes WHERE search_seq = (SELECT MAX(event_seq) FROM search_observations WHERE kind = 'search')").get()!.n;
+    expect(joined).toBe(0);
+  });
+
+  test('M1-b bridge fetch: the observation-size serialization fails -> same handler result, no event, one counted loss with a code', async () => {
+    const { db, host, ids } = await world();
+    const bridge = createMCPTools({ db, readDb: db, embeddingProvider: null, sessionContext: { ...WRITER, session_id: 'ses_child' }, sessionDb: host, resolvedConfig: CONFIG_DEFAULTS });
+    const get = bridge.find(t => t.name === 'sams_get_state')!;
+    const control = await get.handler({ entry_ids: [ids[0]] }) as { entries: any[] };
+    expect(control.entries[0].entry_id).toBe(ids[0]);
+    const count = events(db).length, lost = searchObservationProcessCounters.lost;
+    const fault = faultOnce(v => Array.isArray(v.entries), 'gate-g bridge serializer fault');
+    let result: unknown = null, error: unknown = null;
+    try { result = await get.handler({ entry_ids: [ids[0]] }); } catch (e) { error = e; } finally { fault.restore(); }
+    expect(fault.state.injected).toBe(1);
+    expect(error).toBeNull();
+    expect((result as { entries: any[] }).entries.map(e => e.entry_id)).toEqual(control.entries.map(e => e.entry_id));
+    expect(events(db).length).toBe(count);
+    expect(searchObservationProcessCounters.lost).toBe(lost + 1);
+    expect(searchObservationProcessCounters.last_loss_code).toBe('prepare:TypeError');
+  });
+
+  test('M1-b bridge search: the observation-size serialization fails -> same handler result, no event, one counted loss with a code', async () => {
+    const { db, host } = await world();
+    const bridge = createMCPTools({ db, readDb: db, embeddingProvider: null, sessionContext: { ...WRITER, session_id: 'ses_child' }, sessionDb: host, resolvedConfig: CONFIG_DEFAULTS });
+    const search = bridge.find(t => t.name === 'sams_search')!;
+    const control = await search.handler({ query: 'ledger' }) as { results: any[] };
+    expect(control.results.length).toBe(2);
+    const count = events(db).length, lost = searchObservationProcessCounters.lost;
+    const fault = faultOnce(v => Array.isArray(v.results) && 'total_matches' in v, 'gate-g bridge search fault');
+    let result: unknown = null, error: unknown = null;
+    try { result = await search.handler({ query: 'ledger' }); } catch (e) { error = e; } finally { fault.restore(); }
+    expect(fault.state.injected).toBe(1);
+    expect(error).toBeNull();
+    expect((result as { results: any[] }).results.map(r => r.entry_id)).toEqual(control.results.map(r => r.entry_id));
+    expect(events(db).length).toBe(count);
+    expect(searchObservationProcessCounters.lost).toBe(lost + 1);
+    expect(searchObservationProcessCounters.last_loss_code).toBe('prepare:TypeError');
+  });
+
+  test('native boundary: a fault while preparing the observation leaves the tool output unchanged and is a counted loss', async () => {
+    const { db, tools, ctx } = await world();
+    const control = await tools.sams_search.execute({ query: 'ledger' } as never, ctx('ses_root', 'b-good') as never);
+    const count = events(db).length, lost = searchObservationProcessCounters.lost;
+    const original = Buffer.byteLength;
+    let injected = 0;
+    const spy = spyOn(Buffer, 'byteLength').mockImplementation(((...a: Parameters<typeof Buffer.byteLength>) => {
+      if (injected++ === 0) throw new RangeError('gate-g prepare fault');
+      return original(...a);
+    }) as typeof Buffer.byteLength);
+    let text: string;
+    try { text = await tools.sams_search.execute({ query: 'ledger' } as never, ctx('ses_root', 'b-bad') as never); }
+    finally { spy.mockRestore(); }
+    expect(injected).toBeGreaterThan(0);
+    const strip = (s: string) => { const o = JSON.parse(s); for (const r of o.results) delete r.staleness_days; return o; };
+    expect(strip(text!)).toEqual(strip(control));
+    expect(events(db).length).toBe(count);
+    expect(searchObservationProcessCounters.lost).toBe(lost + 1);
+    expect(searchObservationProcessCounters.last_loss_code).toBe('prepare:RangeError');
   });
 });
 

@@ -163,8 +163,10 @@ interface TargetObservationLike {
 export function recordSearchObservation(site: ObservationSite, input: {
   args: unknown; effectiveMaxResults: number | null; family: string; route: string | null;
   targets: readonly TargetObservationLike[]; results: readonly ObservedResultRow[] | null; totalMatches: number | null;
-  text: string; errorCode: string | null; startedAtMs: number;
+  text: string | (() => string); errorCode: string | null; startedAtMs: number;
 }): boolean {
+  return observeNonfatally(() => {
+  const text = typeof input.text === 'function' ? input.text() : input.text;
   const page = (input.results ?? []).map((row, index) => {
     const target = input.targets.find(t => t.project_id === row.project_id)?.observation ?? null;
     const own = target?.page.find(p => p.entry_id === row.entry_id) ?? null;
@@ -186,24 +188,31 @@ export function recordSearchObservation(site: ObservationSite, input: {
     effective: { max_results: input.effectiveMaxResults },
     family: input.family, route: input.route,
     targets: input.targets.map(t => ({ project_id: t.project_id, ...(t.observation ? { ...t.observation, page: undefined } : { observation: null }) })),
-    page, total_matches: input.totalMatches,
-    produced: producedTextFacts(input.text, site.surface),
+    // An error response listed nothing to the caller: its computed page is kept as undelivered evidence, outside `page`,
+    // so search_fetch_routes never joins a fetch to a listing the caller did not receive (gate (g) M1-a, same rule).
+    page: input.errorCode === null ? page : [], ...(input.errorCode === null ? {} : { undelivered_page: page }),
+    total_matches: input.totalMatches,
+    produced: producedTextFacts(text, site.surface),
     error_code: input.errorCode,
   };
   if (!site.db) { searchObservationProcessCounters.lost++; searchObservationProcessCounters.last_loss_code = 'no_connection'; return false; }
   return appendSearchObservation(site.db, site.sessionDb, { kind: 'search', ownerProjectUuid: site.ownerProjectUuid,
     executorSessionId: site.executorSessionId, executorMessageId: site.executorMessageId, observedAgentId: site.observedAgentId,
     startedAtMs: input.startedAtMs, producedAtMs: Date.now(), payload });
+  });
 }
 
 const CANONICAL_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[1-9][0-9]*$/;
 
 /** Record one accepted logical sams_get_state: requested order and duplicates, identities, per-ID outcome, visibility. */
 export function recordFetchObservation(site: ObservationSite, input: {
-  args: unknown; requested: readonly string[]; entries: readonly Record<string, unknown>[] | null; watermark: number | null;
-  text: string; errorCode: string | null; startedAtMs: number;
+  args: unknown; entries: readonly Record<string, unknown>[] | null; watermark: number | null;
+  text: string | (() => string); errorCode: string | null; startedAtMs: number;
 }): boolean {
-  const produced = producedTextFacts(input.text, site.surface);
+  return observeNonfatally(() => {
+  const ids = (input.args as { entry_ids?: unknown } | null)?.entry_ids;
+  const requestedIds: string[] = Array.isArray(ids) ? ids.map(id => String(id)) : [];
+  const produced = producedTextFacts(typeof input.text === 'function' ? input.text() : input.text, site.surface);
   // A single-line JSON output past the host's limit is cut: which entries survived is not known. The bridge has no
   // host truncation fact, so its output visibility is unknown.
   const outputVisible = produced.native_truncation !== null && produced.utf8_bytes <= produced.native_truncation.bytes
@@ -211,16 +220,21 @@ export function recordFetchObservation(site: ObservationSite, input: {
   const entries = input.entries;
   const failedEntry = (entry: Record<string, unknown> | null | undefined) => !entry || Object.prototype.hasOwnProperty.call(entry, 'error');
   // Positional outcomes need exactly one entry per requested ID (duplicates included); otherwise nothing is attributable.
-  const positional = entries !== null && entries.length === input.requested.length;
+  // A recorded error code means the tool's response was an error (gate (g) M1-a): entries an earlier internal read
+  // obtained were not returned, so they cannot establish a return. The response decides the return facts.
+  const responseFailed = input.errorCode !== null;
+  const positional = !responseFailed && entries !== null && entries.length === requestedIds.length;
   const failures = positional ? entries.filter(failedEntry).length : null;
-  const fetchStatus: 'all_returned' | 'partial' | 'failed' | 'incomplete' = !positional ? (entries === null ? 'failed' : 'incomplete')
-    : failures === 0 ? 'all_returned' : failures === entries.length ? 'failed' : 'partial';
+  const fetchStatus: 'all_returned' | 'partial' | 'failed' | 'incomplete' = responseFailed || entries === null ? 'failed'
+    : !positional ? 'incomplete' : failures === 0 ? 'all_returned' : failures === entries.length ? 'failed' : 'partial';
   // CP-stm-087 §2 Part A2: "records, per ID, whether it was requested and whether it was returned; a truncated or partly
   // failed fetch counts as \"unknown\"". Production design §3: "Truncated/partial/serialization failure is unknown, not
   // non-use." So visibility is true only for a whole, untruncated fetch in which every requested ID was returned.
   const visible: true | 'unknown' = fetchStatus === 'all_returned' && outputVisible ? true : 'unknown';
-  const requested = input.requested.map((id, index) => {
-    const entry = positional ? entries[index] : null;
+  // Attempted identities stay evidenced even when nothing was returned: an aligned internal read still resolves them.
+  const aligned = entries !== null && entries.length === requestedIds.length;
+  const requested = requestedIds.map((id, index) => {
+    const entry = aligned ? entries[index] : null;
     const failed = failedEntry(entry);
     const returnedId = !failed && typeof entry!.entry_id === 'string' ? entry!.entry_id as string : null;
     return {
@@ -237,6 +251,23 @@ export function recordFetchObservation(site: ObservationSite, input: {
   return appendSearchObservation(site.db, site.sessionDb, { kind: 'fetch', ownerProjectUuid: site.ownerProjectUuid,
     executorSessionId: site.executorSessionId, executorMessageId: site.executorMessageId, observedAgentId: site.observedAgentId,
     startedAtMs: input.startedAtMs, producedAtMs: Date.now(), payload });
+  });
+}
+
+/**
+ * Gate (g) M1-b. A2 must never change a tool's outcome: every observation computation (site, request, output-size
+ * serialization, payload, append) runs inside this boundary. A failure anywhere is a counted, content-free loss
+ * (`prepare:<code>`); nothing is thrown back to the tool and no partial or fabricated event is written.
+ */
+export function observeNonfatally(record: () => boolean): boolean {
+  try { return record(); }
+  catch (error) {
+    searchObservationProcessCounters.lost++;
+    let code = 'unknown';
+    try { code = observationErrorCode(error); } catch { /* code stays unknown */ }
+    searchObservationProcessCounters.last_loss_code = `prepare:${code}`;
+    return false;
+  }
 }
 
 /** A stable, content-free error code for an observation (never a message or stack). */

@@ -83,7 +83,7 @@ import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/
 import { parseMigrationSource } from '../write/migration-source.js';
 import { hybridSearch, type DeliveredEntryState, type SearchCallObservation } from '../read/search.js';
 import {
-  recordSearchObservation, recordFetchObservation, readObservationWatermark, observationErrorCode, type ObservationSite,
+  recordSearchObservation, recordFetchObservation, readObservationWatermark, observationErrorCode, observeNonfatally, type ObservationSite,
 } from './search-observations.js';
 import { getState, executeSamsSQL, executeMaintenanceSQL, resolveActiveStateEndpoint, serializeSqlParamsForAudit } from '../read/tools.js';
 import { computeContentHash } from '../injection/anti-feedback.js';
@@ -1084,11 +1084,12 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         errorCode = observationErrorCode(e);
         text = JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
       }
-      recordSearchObservation(observationSite(deps, ctx, 'native'), {
+      // A2 never changes the outcome: site, request and payload are computed inside the nonfatal boundary.
+      observeNonfatally(() => recordSearchObservation(observationSite(deps, ctx, 'native'), {
         args, effectiveMaxResults: effectiveSearchMaxResults(args, deps.resolvedConfig), family: observation.family, route: observation.route,
         targets: observation.targets, results: observed?.results ?? null, totalMatches: observed?.total_matches ?? null,
         text, errorCode, startedAtMs,
-      });
+      }));
       return text;
     },
   };
@@ -1116,9 +1117,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         errorCode = observationErrorCode(e);
         text = JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
       }
-      const requested = Array.isArray((args as { entry_ids?: unknown }).entry_ids)
-        ? ((args as { entry_ids: unknown[] }).entry_ids).map(id => String(id)) : [];
-      recordFetchObservation(observationSite(deps, ctx, 'native'), { args, requested, entries: fetched, watermark, text, errorCode, startedAtMs });
+      observeNonfatally(() => recordFetchObservation(observationSite(deps, ctx, 'native'), { args, entries: fetched, watermark, text, errorCode, startedAtMs }));
       return text;
 
       async function executeGetState(): Promise<string> {

@@ -80,7 +80,7 @@ Before implementing any formula, look it up here. The concordance shows the CANO
 
 #### IDF population (B2c)
 - **Canonical definition**: N and df(t) are taken over P = the project's current rows (active type, `invalid_at IS NULL`), at call time, independent of the request's filters and of `include_archived`.
-- **Implementation note**: retired rows returned under `include_archived` get coverage but never count in P. With no request filter P is the request's own row set; otherwise it is read as ids.
+- **Implementation note**: retired rows returned under `include_archived` get coverage but never count in P. With no request filter and no archive inclusion P is the request's own row set; otherwise (any filter, or `include_archived`, whose rows may include retired ones) it is read as ids.
 
 #### BM25 Normalization
 - **Canonical definition**: `normalized_bm25 = tanh(-raw_bm25)`
@@ -270,9 +270,9 @@ Before implementing any formula, look it up here. The concordance shows the CANO
 | 12 | RRF (R0+F search; B2c uses CC, see *final_score (B2c search)*) vs base_score × content_gate (injection) | Fusion of FTS5 rank + vec0 rank + importance rank | Statistical + content-gate weighting | Search uses multi-source rank fusion. Injection uses direct scoring. Never mix these paths. |
 | 13 | trigger mode vs semantic/hybrid mode | FTS5 keyword match only (`activation_mode='trigger'`) | Embedding similarity included (`activation_mode='semantic'|'hybrid'`) | Subject-match alone CANNOT trigger in trigger mode (by design — Decision 46). Can trigger in semantic/hybrid. |
 | 14 | Subject Halo vs Subject Dampening | Scoring boost: lifts all entries about active subjects into contention | Budget fill penalty: progressive dampening for 3rd+ entry per subject | Complementary: Halo expands candidate pool, Dampening diversifies selection. Different pipeline stages. |
-| 16 | B2c coverage vs FTS keyword match | Word coverage: IDF-weighted share of query terms in the row's five fields; a score signal only | Physical FTS match: an admission leg (with cosine >= 0.57 and trigger match) | Coverage never admits; FTS match never scores in B2c (keyword_b/BM25 is reported in the `cc` block but l = coverage). |
 | 15 | content_hash (AUDN) vs content_hash (injection_log) | SHA-256 of normalized content for write dedup | SHA-256 of normalized content for anti-feedback loop | Same normalization procedure (§4.3/§6.8): collapse whitespace, strip leading/trailing, remove timestamps. Different tables, different purposes. |
 | 16 | superseded_by (search result) vs supersedes_id (stored column) | Result field on an invalidated `sams_search` result: the **current** replacement, found by walking replacements forward to a valid active-type tip; absent when not determined | Column on the **successor** naming the one entry it directly replaced | Opposite directions and different reach: `supersedes_id` is one backward link; `superseded_by` follows every link forward (and merge replacements) to the current entry. |
+| 17 | B2c coverage vs FTS keyword match | Word coverage: IDF-weighted share of query terms in the row's five fields; a score signal only | Physical FTS match: an admission leg (with cosine >= 0.57 and trigger match) | Coverage never admits; FTS match never scores in B2c (keyword_b/BM25 is reported in the `cc` block but l = coverage). |
 
 ---
 

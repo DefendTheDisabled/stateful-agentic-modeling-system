@@ -27,7 +27,7 @@ import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/
 import { hybridSearch, type SearchCallObservation } from '../read/search.js';
 import { SEARCH_RANKING_FAMILY } from '../constants.js';
 import {
-  recordSearchObservation, recordFetchObservation, readObservationWatermark, observationErrorCode, type ObservationSite,
+  recordSearchObservation, recordFetchObservation, readObservationWatermark, observationErrorCode, observeNonfatally, type ObservationSite,
 } from './search-observations.js';
 import { getState, executeSamsSQL } from '../read/tools.js';
 import { rateRetrieval } from '../read/feedback.js';
@@ -334,11 +334,13 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         recordBridgeSearch(null);
         return result;
         function recordBridgeSearch(error: unknown): void {
-          recordSearchObservation(bridgeObservationSite(), {
+          // A2 never changes the handler's outcome: the site, the output-size serialization and the payload are all
+          // computed inside the nonfatal boundary (gate (g) M1-b); a failure is a counted loss, never a throw.
+          observeNonfatally(() => recordSearchObservation(bridgeObservationSite(), {
             args: params, effectiveMaxResults: null, family: observation.family, route: observation.route, targets: observation.targets,
             results: result?.results ?? null, totalMatches: result?.total_matches ?? null,
-            text: result ? JSON.stringify(result) : '', errorCode: error === null ? null : observationErrorCode(error), startedAtMs,
-          });
+            text: () => (result ? JSON.stringify(result) : ''), errorCode: error === null ? null : observationErrorCode(error), startedAtMs,
+          }));
         }
       },
     },
@@ -359,14 +361,12 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         // CP-stm-087 A2 fetch observation (bridge surface).
         const startedAtMs = Date.now();
         const watermark = readObservationWatermark(db);
-        const requested = Array.isArray((params as { entry_ids?: unknown }).entry_ids)
-          ? ((params as { entry_ids: unknown[] }).entry_ids).map(id => String(id)) : [];
         let result: { entries: any[] };
         try {
           result = getState(db, params as unknown as GetStateInput, federationDb);  // CP-029.04
         } catch (error) {
-          recordFetchObservation(bridgeObservationSite(), { args: params, requested, entries: null, watermark, text: '',
-            errorCode: observationErrorCode(error), startedAtMs });
+          observeNonfatally(() => recordFetchObservation(bridgeObservationSite(), { args: params, entries: null, watermark, text: '',
+            errorCode: observationErrorCode(error), startedAtMs }));
           throw error;
         }
         // CP-030.03: Testing Effect for MCP bridge — log Mode 3 retrievals
@@ -384,8 +384,9 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
             federationDb,
           );
         }
-        recordFetchObservation(bridgeObservationSite(), { args: params, requested, entries: result.entries, watermark,
-          text: JSON.stringify(result), errorCode: null, startedAtMs });
+        // Gate (g) M1-b: the output-size serialization runs inside the nonfatal boundary, as a thunk.
+        observeNonfatally(() => recordFetchObservation(bridgeObservationSite(), { args: params, entries: result.entries, watermark,
+          text: () => JSON.stringify(result), errorCode: null, startedAtMs }));
         return result;
       },
     },
