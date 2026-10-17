@@ -13,7 +13,7 @@ import { createOpenCodeTools } from '../../src/plugin/tools.js';
 import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
-import { resolveRootSession, searchObservationProcessCounters } from '../../src/plugin/search-observations.js';
+import { appendSearchObservation, resolveRootSession, searchObservationProcessCounters } from '../../src/plugin/search-observations.js';
 import { writeEntry } from '../../src/write/tools.js';
 import type { SessionContext, WriteInput } from '../../src/types.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
@@ -167,6 +167,73 @@ describe('CP-087 A2 search/fetch observations', () => {
     const [e] = events(db);
     expect(e).toMatchObject({ kind: 'search', root_session_id: 'ses_root', executor_message_id: null, observed_agent_id: null });
     expect(JSON.parse(e!.payload_json).produced).toMatchObject({ native_truncation: null, serialization: 'json_stringify_of_handler_result' });
+  });
+});
+
+describe('CP-087 BD10 conditions (Principal-Opus approval): timeout, caller transaction, visible loss', () => {
+  const record = (db: Database | null) => appendSearchObservation(db as Database, null, { kind: 'search', ownerProjectUuid: UUID, executorSessionId: 'ses_root',
+    executorMessageId: 'm', observedAgentId: 'a', startedAtMs: 1, producedAtMs: 2, payload: { probe: true } });
+  const timeoutOf = (db: Database) => Number(Object.values(db.query('PRAGMA busy_timeout').get() as Record<string, unknown>)[0]);
+
+  test("the caller connection's busy_timeout is unchanged after every outcome: success, busy, open transaction, thrown error", async () => {
+    const { db } = await world();
+    db.exec('PRAGMA busy_timeout = 4321');
+    const outcomes: Record<string, [boolean, number, string | null]> = {};
+    const lost0 = searchObservationProcessCounters.lost;
+    outcomes.success = [record(db), timeoutOf(db), null];
+    const holder = new Database(db.filename);
+    holder.exec('BEGIN IMMEDIATE');
+    try { outcomes.busy = [record(db), timeoutOf(db), searchObservationProcessCounters.last_loss_code]; }
+    finally { holder.exec('ROLLBACK'); holder.close(); }
+    db.exec('BEGIN');
+    try { outcomes.open_transaction = [record(db), timeoutOf(db), searchObservationProcessCounters.last_loss_code]; }
+    finally { db.exec('ROLLBACK'); }
+    // A failure AFTER the lock was taken (the event table is gone): rolled back, timeout restored.
+    db.exec('ALTER TABLE search_observations RENAME TO search_observations_away');
+    outcomes.thrown_after_begin = [record(db), timeoutOf(db), searchObservationProcessCounters.last_loss_code];
+    expect(db.inTransaction).toBe(false);
+    db.exec('ALTER TABLE search_observations_away RENAME TO search_observations');
+    // BEGIN itself throws a non-busy error: a read-only connection.
+    const readonly = new Database(db.filename, { readonly: true });
+    readonly.exec('PRAGMA busy_timeout = 777');
+    outcomes.begin_throws = [record(readonly), timeoutOf(readonly), searchObservationProcessCounters.last_loss_code];
+    readonly.close();
+    expect(outcomes.success).toEqual([true, 4321, null]);
+    expect(outcomes.busy).toEqual([false, 4321, 'SQLITE_BUSY']);
+    expect(outcomes.open_transaction).toEqual([false, 4321, 'in_transaction']);
+    expect(outcomes.thrown_after_begin[0]).toBe(false);
+    expect(outcomes.thrown_after_begin[1]).toBe(4321);
+    expect(outcomes.begin_throws[0]).toBe(false);
+    expect(outcomes.begin_throws[1]).toBe(777);
+    expect(searchObservationProcessCounters.lost).toBe(lost0 + 4);
+    expect(events(db).length).toBe(1);
+  });
+
+  test("never inside a caller's open transaction: skipped as a counted loss; the caller's own uncommitted writes are untouched", async () => {
+    const { db } = await world();
+    db.exec('BEGIN');
+    db.exec("UPDATE state_entries SET confidence = 0.11");
+    const lost = searchObservationProcessCounters.lost;
+    expect(record(db)).toBe(false);
+    expect(searchObservationProcessCounters.lost).toBe(lost + 1);
+    expect(searchObservationProcessCounters.last_loss_code).toBe('in_transaction');
+    expect(db.inTransaction).toBe(true); // still the caller's transaction: not committed, not rolled back
+    expect(db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM state_entries WHERE confidence = 0.11').get()!.n).toBe(3);
+    expect(db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM search_observations').get()!.n).toBe(0);
+    db.exec('ROLLBACK');
+    expect(db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM state_entries WHERE confidence = 0.11').get()!.n).toBe(0);
+  });
+
+  test('sams_status shows the process-local loss counter and its last code, so contention losses are visible in the field', async () => {
+    const { db, tools, ctx } = await world();
+    const holder = new Database(db.filename);
+    holder.exec('BEGIN IMMEDIATE');
+    try { await tools.sams_search.execute({ query: 'zzzqqq unmatched' } as never, ctx('ses_root', 'm1') as never); }
+    finally { holder.exec('ROLLBACK'); holder.close(); }
+    const status = JSON.parse(await tools.sams_status.execute({} as never, ctx('ses_root', 'm2') as never)).projects[0].search;
+    expect(status.this_process).toMatchObject({ lost: searchObservationProcessCounters.lost, last_loss_code: 'SQLITE_BUSY',
+      appended: searchObservationProcessCounters.appended });
+    expect(status.this_process.lost).toBeGreaterThan(0);
   });
 });
 

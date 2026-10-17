@@ -495,8 +495,12 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // Re-pinned by CP-stm-078 (§4.3), which added migration 13 `cp078_injection_log_carriers` —
     // four nullable injection_log columns and two partial indexes, additive only, declared by
     // named constant like 11 and 12. Previous pin e4fe0f6c….
+    //
+    // Re-pinned by CP-stm-087 (production build), which added migration 14 `cp087_search_observations`
+    // (always) and 15 `cp087_search_coverage` (only when the compiled ranking family is b2c): CREATE-only,
+    // declared by named constants like 11-13. Previous pin 4b144d3d.
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('4b144d3d341ffe1425622c2f09c856697f23c7ac73cbbdca74ca9e534394cc61');
+      .toBe('0bd05536aed1435a5119baedddcfc734eb15b618c2b974c3837284fcf339f436');
     // NOTE ON WHAT THIS REGEX CAN AND CANNOT SEE — recorded because the arm's title is now
     // narrower than it sounds. `/version:\s*(\d+)/` matches NUMERIC LITERALS only. Both
     // CP-068 and CP-063 declare their slots as named constants (`version:

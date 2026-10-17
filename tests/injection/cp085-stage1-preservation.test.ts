@@ -21,6 +21,7 @@ import { checkActivation } from '../../src/activation/engine.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { openFederation, registerProject } from '../../src/core/federation.js';
 import type { InjectionState } from '../../src/types.js';
+import { SEARCH_RANKING_FAMILY } from '../../src/constants.js';
 
 const T = '2026-10-14T12:00:00.000Z';
 let db: Database;
@@ -133,7 +134,8 @@ describe('CP-stm-085 P15–P22 — genuine use versus exposure consumers', () =>
     expect(after.tier_2_content).toEqual([]);
     expect(after.tier_1_content.map(row => row.entry_id)).toEqual(['test-project:1']);
     expect(after.metadata.represented_entry_ids).toContain('test-project:2');
-    expect(db.query<{ storage_strength: number }, []>('SELECT storage_strength FROM state_entries WHERE id=2').get()!.storage_strength).toBeCloseTo(1.59, 8);
+    // CP-stm-087 L2: only an R0+F release still adds +0.1 storage_strength per real retrieval (1.49 -> 1.59).
+    expect(db.query<{ storage_strength: number }, []>('SELECT storage_strength FROM state_entries WHERE id=2').get()!.storage_strength).toBeCloseTo(SEARCH_RANKING_FAMILY === 'r0f' ? 1.59 : 1.49, 8);
   });
 
   test('real search returns still increment access/time/storage; display makes no transition and CP084 structural classes stay', async () => {
@@ -146,7 +148,7 @@ describe('CP-stm-085 P15–P22 — genuine use versus exposure consumers', () =>
       'SELECT access_count,last_accessed_at,storage_strength FROM state_entries').get()!;
     expect(entry.access_count).toBe(1);
     expect(entry.last_accessed_at).not.toBeNull();
-    expect(entry.storage_strength).toBeCloseTo(1.59, 8);
+    expect(entry.storage_strength).toBeCloseTo(SEARCH_RANKING_FAMILY === 'r0f' ? 1.59 : 1.49, 8); // CP-stm-087 L2
     expect(db.query<{ n: number }, []>('SELECT COUNT(*) n FROM transition_counts').get()!.n).toBe(0);
     const candidates = await getMaintenanceCandidates(db);
     expect(Object.keys(candidates).sort()).toEqual([
