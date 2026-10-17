@@ -802,6 +802,8 @@ export interface InjectionMetadata {
   held_model_token_budget?: number;
   held_model_tokens?: number;
   held_model_overage?: number;
+  /** CP-stm-088 r3: about what everything except the index would take with nothing shortened (rendered tokens). */
+  held_model_full_tokens?: number;
   index_token_budget?: number;
   index_tokens?: number;
   /** Sections with at least one entry shortened to its summary line (legacy names kept for diagnostics). */
@@ -1504,7 +1506,38 @@ export interface CurationReport {
   identical_content: CandidateClassReport<{ content_hash: string; member_count: number; entry_ids: string[] }>;
   fragment_cluster: CandidateClassReport<{ subject_type: string; subject_id: string | null; member_count: number; avg_tokens: number; entry_ids: string[] }>;
   high_merge_generation: CandidateClassReport<{ entry_id: string; title: string | null; merge_generation: number }>;
+  /** CP-stm-088 r3 D1: session-start fit, from the project's start_fit record and its latest assessment entry. */
+  start_fit?: StartFitStatusReport;
 }
+
+/**
+ * CP-stm-088 r3 D1: a project's sampled session-start fit and the assessments of it. Sizes are rendered tokens.
+ * 'no record': no recording start yet (an older build, or no plugin start with a known roster); unreadable and error
+ * are unknown, not a fit.
+ */
+export type StartFitStatusReport = 'no record' | { unreadable: string } | { error: string } | {
+  pattern_holds: boolean;
+  /** The pattern holds and no current assessment covers the latest sample's condition: the notice is due. */
+  notice_due: boolean;
+  /** Misfit days among the kept days at the latest day's allowance. */
+  misfit_days: number;
+  observed_days: number;
+  /** The latest sample's condition tag, e.g. `startfit-a25000-b4-c11-p12`. */
+  condition: string | null;
+  latest: {
+    day: string; at: string; session: string; notice_key: string | null;
+    allowance: number; held_tokens: number; full_fit_tokens: number; over_share: number;
+    shortened: Record<'backbone' | 'collaborators' | 'pins', number>;
+    entries: Record<'backbone' | 'collaborators' | 'pins', number>;
+    ids: string[]; ids_total: number;
+  } | null;
+  /** Kept observed days, newest first. */
+  days: Array<{ day: string; allowance: number; shortened: Record<'backbone' | 'collaborators' | 'pins', number> }>;
+  /** Current assessment entries, newest first, with the condition tags they carry. */
+  assessments: Array<{ entry_id: string; created_at: string; conditions: string[] }>;
+  /** The current assessment covering the latest condition, or null. */
+  covered_by: string | null;
+};
 
 // ─── Federation Interfaces (§3.10, §8) ──────────────────────
 

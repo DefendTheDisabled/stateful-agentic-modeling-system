@@ -346,6 +346,8 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
     state.metadata.tokens_remaining = input.modelBudget - state.metadata.tokens_used;
     state.metadata.held_model_tokens = measured.modelTokens;
     state.metadata.held_model_overage = Math.max(0, measured.modelTokens - input.modelBudget);
+    // CP-stm-088 r3: about what everything except the index would take with nothing shortened (start-fit record).
+    state.metadata.held_model_full_tokens = (measured.modelTokens * 4 - sum(used) + sum(need)) / 4;
     state.metadata.index_tokens = measured.indexTokens;
     chosen = state;
     const fixedNow = measured.modelTokens * 4 - sum(used);

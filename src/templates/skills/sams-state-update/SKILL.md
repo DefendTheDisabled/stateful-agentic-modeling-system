@@ -4,7 +4,7 @@ description: "Recognize and synthesize state-worthy understanding for persistenc
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Partner-Opus 2026-10-15T23:26-05:00 — CP-stm-088 B4: bring agent-derived standing limits with their grounds and origin.
+Edited by: Partner-Opus 2026-10-16T20:10-05:00 — CP-stm-088 r3: a Start fit allowance proposal goes to the user; an unassessed notice is the director's call.
 
 ## Purpose
 
@@ -126,6 +126,8 @@ The status connects open fronts: why each matters, what controls its next step, 
 Supersede for material status-content change, not every metric change; use ordinary update for metadata-only correction. Include affected standing-decision citations when their sources evolve, with checked time advanced only after confirming each line. Unsettled scope goes to the director/user, not into a rule. Use display IDs `<project>:<n>` for the entries the status and backbone rest on; the index reads those citations from stored content even when a model yields to a summary.
 
 Include index feedback in the ordinary request: lines that informed work, needed further entries warranting endorsement, and misleading/stale entries needing correction. **Index-line contribution uses `retrieval_mode: 'context'`**; later retrieval has its own mode. Ratings reflect contribution, not exposure/lease/rank retention; failed pulls stay unrated, <0.1 for wrong/misleading. Ask for a current UTC-minute `startindex-YYYYMMDDTHHMMZ` only for further entries, not those already in the held model in full or summary. State-manager applies Index curation, checks AUDN creation results and verifies the surviving entry/tag: REINFORCE may discard the submitted tag. Useful ratings renew active leases only; ending wins ties, late ratings cannot revive, same-day re-endorsement uses later tag time. Modified-time/`since` listings can surface a tag renewal without content change; do not infer a recent-change event from that. No map/sweep or keep-alive rating.
+
+**Start fit.** When state-manager's report proposes a different session-start allowance for a project, bring the proposal and its evidence to the user: the allowance is the user's decision. When the report says a Start fit notice went unassessed because the request was narrowed, read-only or urgent, deciding whether to ask for the assessment is yours.
 
 ### High-Stakes Profiles
 
