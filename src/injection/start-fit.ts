@@ -4,7 +4,7 @@
  *
  * The record is runtime state in `project_meta` under START_FIT_KEY: no schema change. Only plugin session-start
  * selections with a known roster write it, after their delivery rows and under the same write lock. A failure to read
- * or write it never affects the start. It samples compositions: a selection later discarded (an obsolete notice-host
+ * or write it in the ordinary way (a failed statement or a busy lock) leaves the start unaffected. It samples compositions: a selection later discarded (an obsolete notice-host
  * selection, a refused admission) may still be the day's sample, so it is not proof the start was shown.
  *
  * A start misfits when any backbone model, collaborator profile (its primary representation; `also` lines are always

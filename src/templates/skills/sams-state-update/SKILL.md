@@ -4,7 +4,7 @@ description: "Recognize and synthesize state-worthy understanding for persistenc
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Partner-Opus 2026-10-16T20:10-05:00 — CP-stm-088 r3: a Start fit allowance proposal goes to the user; an unassessed notice is the director's call.
+Edited by: Partner-Opus 2026-10-16T20:21-05:00 — CP-stm-088 r3: a Start fit allowance proposal goes to the user; an unassessed notice is the director's call.
 
 ## Purpose
 

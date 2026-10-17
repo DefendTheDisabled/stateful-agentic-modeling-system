@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-10-16T21:05-05:00 — CP-stm-088 r3: `project_meta` optional key `start_fit` (the session-start fit record).
+Edited by: Partner-Opus 2026-10-16T20:44-05:00 — CP-stm-088 r3: `project_meta` optional key `start_fit` (the session-start fit record).
 
 ## Purpose
 
