@@ -1,6 +1,11 @@
 # SAMS v0.21.1 — Formula Concordance & Parameter Registry
 Author: Principal-Partner 2026-03-13
-Edited by: Associate-Opus 2026-10-10T02:07-05:00 — CP-stm-080 v0.3 C8: relevance gatekeeper is search-only, T = 0.57 on the true-cosine scale, no foundational bypass
+Edited by: Partner-Opus 2026-10-13T20:50-05:00 — CP-stm-081 final: rank-credit spread corrected (≈ 0.017 at N = 10, audit D6); search's retrieval strength is clamped at distance 0 while Mode 1's is not (C9), the clamp covering the complete session-plus-calendar distance (re-audit R2)
+Edited by: Partner-GPT 2026-10-13T22:35-05:00 — CP-stm-083 C3/C6: every project's own score and stored context, position-tied merge, file pipeline and source outcomes; CP-081 scoring and clamp retained
+Edited by: Partner-GPT 2026-10-14T22:17-05:00 — scope older injection formulas to retained helpers; point current starts to the CP-stm-085 SPEC without changing search formulas or historical values
+Edited by: Partner-GPT 2026-10-15T03:22-05:00 — integration-2 retains CP-stm-083's own-score search rules beside CP-stm-085's session-start scope; no numerical/body rewrite.
+
+**Session-start scope (CP-stm-085).** The scored Tier-1/Tier-2 fill, content gate, MMR, per-tier cap and reintroduction applications below describe retained public helpers or older injection behavior, not the current automatic Mode-1 selector. The legacy injection scorer also now bounds retrieval strength and uses calendar fallback for an unavailable future chosen anchor; the old “Mode 1 is not clamped” comparison is historical. Current starts use the ranked index (SPEC §5.5), global representation yield (§6.4) and host-qualified start pipeline (§6.5 and §2.7). Existing search/activation applications are separate from that selector; this scope note neither rewrites CP-stm-081 search nor recertifies old example values or line numbers as current defaults.
 
 ## Purpose
 Single reference for every formula in SAMS, their canonical definitions, where they appear with different applications, and exact parameters. Resolves which definition is authoritative when the spec uses the same concept in multiple contexts.
@@ -36,25 +41,32 @@ Before implementing any formula, look it up here. The concordance shows the CANO
 - **Implementation note**: This is the search-path formula. Injection uses `base_score` (above). **Critical distinction** — see Confusable Pairs.
 
 #### final_score (Search Path)
-- **Canonical definition**: `final_score = boosted_score × effective_confidence × status_multiplier` where `boosted_score = rrf_score × type_boost × project_multiplier`
+- **Canonical definition**: `final_score = boosted_score × effective_confidence × status_multiplier` where `boosted_score = rrf_score × type_boost × negative_dampening × project_multiplier`
 - **Defined at**: §5.2 step 6 (L2292)
 - **Used in**: §5.2 step 8 (result ordering)
-- **Parameters**: `type_boost` values per entry type (L2262-2272). `project_multiplier` = 1.0 in-project, 0.75 cross-project.
+- **Parameters**: `type_boost` values per entry type (§5.2 step 3b). `project_multiplier` = 1.0 in every project's own pipeline; the cross-project merge adds no multiplier. `negative_dampening` = 1.0 when `negative_feedback_count` is 0, else 0.80 (count < 3), 0.70 (3-6) or 0.60 (≥ 7) (`applyNegativeDampening`, §7.4; the factors of *Storage Strength Dampening* below).
 - **Implementation note**: Confidence × status applied exactly ONCE, post-RRF. Never inside `importance_score`.
 
 #### RRF Score
 - **Canonical definition**: `rrf_score = Σ_sources (source_weight / (K_s + rank_in_source))`
 - **Defined at**: §5.2 step 3a (L2254)
 - **Used in**: §5.2 (search pipeline only — NOT injection)
-- **Parameters**: K_FTS=60, K_VECTOR=40, K_IMPORTANCE=120. All source_weights=1.0.
-- **Implementation note**: Search path ONLY. Injection uses `base_score × content_gate`. RRF compresses scores into ~0.002 range — post-fusion multipliers dominate.
+- **Parameters**: K_FTS=60, K_VECTOR=40, K_IMPORTANCE=120 (retained after CP-stm-081 measured seven alternatives; SPEC Appendix B). All source_weights=1.0.
+- **Implementation note**: Search path ONLY. Injection uses `base_score × content_gate`. High K flattens rank credit within each source (keyword ranks 1–10: 1/61 to 1/70, ≈ 0.002); the fused spread also depends on N (each list is 3N deep, `OVERFETCH_MULTIPLIER`) and on how many lists an entry is in: ≈ 0.017 at N = 10 for an entry in all three lists. Post-fusion multipliers reorder entries whose fused scores are close (SPEC Appendix B, *Score spread*).
+
+#### Cross-project row score (Search Path merge)
+- **Canonical definition**: merge each project's top N by its own final score descending, then scope position, then its own row order; return top N. No second RRF, discount, normalization or score-range assumption (CP-stm-083 DD3).
+- **Defined at**: §5.4 (state), §5.9 (files), CP-stm-083 C1/C6.
+- **Used in**: `hybridSearch`, `executeFileSearch`, `executeFileSearchAsync`. Named scope searches exactly the selected projects; all scope puts home first, then active registry UUIDs. Position breaks exact ties only.
+- **Parameters**: each state's keyword/vector/importance lists use their existing K values and preferences. Remote importance uses the target's stored session counter, phase and `getDecayConfig(targetDb)` snapshot/legacy/constants, never the caller's context. Files use their own two-list RRF, `1/(60+r_keyword) + 1/(40+r_meaning)`, without state importance or a relevance threshold.
+- **Implementation note**: every project's query-mode state rows support breakdowns (`project_multiplier: 1.0`) and the same admission gate. Metadata pages instead sort by `modified_at DESC`, then project ID, then entry ID; the internal timestamp key is not returned. A successful whole-query entry-ID lookup still returns before dispatch, without `sources`. Ordinary reported requests disclose per-project list outcomes in `sources`, not recall completeness. Both former remote keyword-only paths and public multiplier exports are retired.
 
 #### BM25 Normalization
 - **Canonical definition**: `normalized_bm25 = tanh(-raw_bm25)`
 - **Defined at**: §5.2 step 1b (L2221-2233)
-- **Used in**: §5.2 (scoring breakdown display)
+- **Used in**: nothing: `normalizeBM25` (`read/search.ts`) has no production caller and supplies no `scoring_breakdown` field
 - **Parameters**: SQLite lacks TANH: `(EXP(-2.0 * raw_bm25) - 1.0) / (EXP(-2.0 * raw_bm25) + 1.0)`. Raw BM25 is negative; negation produces [0, 1).
-- **Implementation note**: For display/breakdown only. RRF uses rank positions, not scores, so normalization doesn't affect core search ranking.
+- **Implementation note**: Not used in ranking or in the breakdown: RRF uses keyword rank positions, and the breakdown's `fts_contribution` is `1 / (K_FTS + rank)`.
 
 ### Accessibility Formulas
 
@@ -66,11 +78,11 @@ Before implementing any formula, look it up here. The concordance shows the CANO
 - **Implementation note**: TANH in SQLite: `(EXP(2*x) - 1) / (EXP(2*x) + 1)`. Spacing clamp prevents EXP overflow. When `access_utility_sum ≤ 1` or `avg_session_gap` IS NULL, spacing bonus = 0.
 
 #### retrieval_strength (Dynamic)
-- **Canonical definition**: `retrieval_strength = MAX(0.05, EXP(-effective_distance / stability))`
+- **Canonical definition**: `retrieval_strength = MAX(0.05, EXP(-effective_distance / stability))` in Mode 1 (`buildScoringCTE`); in search's importance list (`buildSearchCTE`) `MAX(0.05, EXP(-MAX(0, effective_distance) / stability))`, at most 1 (CP-stm-081 C9)
 - **Defined at**: §7.4 (L3646), full SQL at §6.2 CTE `stability_calc` (L2662-2683)
 - **Used in**: §6.2 (as `current_retrieval_strength` in the CTE — NOT the stored column)
 - **Parameters**: RS_FLOOR=0.05
-- **Implementation note**: ALWAYS dynamically recomputed at scoring time. The stored `retrieval_strength` column is a diagnostic cache only.
+- **Implementation note**: ALWAYS dynamically recomputed at scoring time. The stored `retrieval_strength` column is a diagnostic cache only. The search clamp exists because cross-project writes stored the originating project's session index: an index ahead of the counter can make the combined session-plus-calendar distance negative, and the unclamped value then grows without bound (about 1e115 measured), pinning an entry atop the importance list. The clamp covers the complete distance `CASE` (all three branches, `stability_calc` in `scoring/cte.ts`): such an entry has strength 1 while that distance is nonpositive, and calendar aging can restore decay before the counter passes the stored index (one session ahead with 31 days of calendar distance gives −1 + 0.3 · ln 32 ≈ +0.040, which decays). Mode 1 is unclamped (CP-stm-085 bounds its own); SPEC §6.2, *Search-path retrieval-strength cap*.
 
 #### effective_distance (Hybrid Session+Calendar)
 - **Canonical definition**: Three-branch CASE expression:
@@ -160,10 +172,10 @@ Before implementing any formula, look it up here. The concordance shows the CANO
 - **Implementation note**: Per-PARTITION, not global. General partition seeded with phase selections. Eligibility: all candidates+seeds must have embeddings.
 
 #### Phase Boost
-- **Canonical definition**: `phase_boost = 1.3 IF (current_phase ∈ entry.tags via json_each() OR section = current_phase OR section LIKE current_phase || '/%') ELSE 1.0`
-- **Defined at**: §6.2 (L2612-2616)
+- **Canonical definition**: Mode 1 (`buildScoringCTE`): `phase_boost = 1.3 IF (current_phase ∈ entry.tags via json_each() OR section = current_phase OR section LIKE current_phase || '/%') ELSE 1.0`. Search path (`buildSearchCTE`, `searchPhaseBoost`; CP-stm-081): a NULL, empty or whitespace-only phase gives 1.0; otherwise 1.3 when `tags` is a valid JSON array holding the phase as a text element, or `section` equals the phase, or `section` begins with the phase followed by `/` — compared as written and case-sensitively, with no wildcards; malformed tags give no tag match and do not prevent a section match.
+- **Defined at**: §6.2 *Phase-Aware Scoring Boost* (Mode 1) and *Search-path phase match* (search path)
 - **Used in**: §6.2 (base_score), §6.2 (importance_score), §6.4 (partition matching)
-- **Parameters**: Phase boost multiplier = 1.3. Phase matching via `json_each()` (exact element match), NOT substring LIKE.
+- **Parameters**: Phase boost multiplier = 1.3. Phase matching via `json_each()` (exact element match), NOT substring LIKE. The search path guards `json_each()` with `json_valid`/`json_type` and tests the section prefix with `instr`, not `LIKE`.
 
 #### Epistemic Status Multiplier
 - **Canonical definition**: verified=1.00, asserted=1.00, hypothesis=0.75, disputed=0.60, eliminated=0.25, superseded=0.10
@@ -238,6 +250,7 @@ Before implementing any formula, look it up here. The concordance shows the CANO
 | 13 | trigger mode vs semantic/hybrid mode | FTS5 keyword match only (`activation_mode='trigger'`) | Embedding similarity included (`activation_mode='semantic'|'hybrid'`) | Subject-match alone CANNOT trigger in trigger mode (by design — Decision 46). Can trigger in semantic/hybrid. |
 | 14 | Subject Halo vs Subject Dampening | Scoring boost: lifts all entries about active subjects into contention | Budget fill penalty: progressive dampening for 3rd+ entry per subject | Complementary: Halo expands candidate pool, Dampening diversifies selection. Different pipeline stages. |
 | 15 | content_hash (AUDN) vs content_hash (injection_log) | SHA-256 of normalized content for write dedup | SHA-256 of normalized content for anti-feedback loop | Same normalization procedure (§4.3/§6.8): collapse whitespace, strip leading/trailing, remove timestamps. Different tables, different purposes. |
+| 16 | superseded_by (search result) vs supersedes_id (stored column) | Result field on an invalidated `sams_search` result: the **current** replacement, found by walking replacements forward to a valid active-type tip; absent when not determined | Column on the **successor** naming the one entry it directly replaced | Opposite directions and different reach: `supersedes_id` is one backward link; `superseded_by` follows every link forward (and merge replacements) to the current entry. |
 
 ---
 
@@ -277,7 +290,7 @@ All parameters from Appendix B, grouped by the module that primarily uses them.
 
 | Parameter | Default | Spec Ref | Sensitivity | Notes |
 |-----------|---------|----------|-------------|-------|
-| K_FTS (RRF K: FTS5) | 60 | §5.2 | MEDIUM | Standard discrimination |
+| K_FTS (RRF K: FTS5) | 60 | §5.2, §5.4 | MEDIUM | Standard discrimination. Every project's own keyword list uses it; no cross-project discount (§5.4) |
 | K_VECTOR (RRF K: vec0) | 40 | §5.2 | MEDIUM | Tighter — high cosine is strong signal |
 | K_IMPORTANCE (RRF K: importance) | 120 | §5.2 | MEDIUM | Loosest — weak query-relevance predictor |
 | FTS5 weight: title | 5.0 | §5.2 | MEDIUM | Strongest relevance signal |

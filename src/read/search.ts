@@ -10,16 +10,15 @@
  * ⚠ keyword_match is keyword-list presence, NOT a BM25 threshold
  * ⚠ Embed the raw query; the provider owns its search_query: prefix
  * ⚠ FTS5 query sanitization is MUST (HM-04-003)
- * ⚠ Cross-project merge: score × project_multiplier, NOT second RRF (HM-03-013)
+ * ⚠ Cross-project merge: each project's final score, then scope position; NOT second RRF
  * ⚠ Deterministic tie-breaking: modified_at DESC, entry_id ASC (HM-03-012)
  */
 
 import { Database } from 'bun:sqlite';
-import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
   SearchInput, SearchOutput, SearchResult,
-  EmbeddingProvider, EntryType, EpistemicStatus, CTEParams, ActorType,
+  EmbeddingProvider, EntryType, EpistemicStatus, CTEParams, ActorType, CcScoringBreakdown,
 } from '../types.js';
 import {
   K_FTS, K_VECTOR, K_IMPORTANCE,
@@ -32,7 +31,6 @@ import {
   RS_FLOOR,
   NEGATIVE_DAMPENING_THRESHOLDS, NEGATIVE_DAMPENING_FACTORS,
   STORAGE_STRENGTH_CAP,
-  STATE_CROSS_PROJECT_MULTIPLIER,
 } from '../constants.js';
 import { getDecayConfig } from '../plugin/config.js';
 import type { SamsConfig } from '../plugin/config.js';
@@ -45,6 +43,15 @@ import { buildSearchCTE, ACTIVE_ENTRY_TYPE_SQL_LIST } from '../scoring/cte.js';
 import { isActiveEntryType } from '../types.js';
 import { applyNegativeDampening } from '../scoring/accessibility.js';
 import { samsDebug } from '../core/debug.js';
+import { resolveActiveStateEndpoint } from './tools.js';
+import { findLatestSearchSuccessor } from './search-successor.js';
+import { buildSearchReplay, SEARCH_PROJECTED_FIELDS } from './search-replay.js';
+import type { SearchReplay, SearchReconstructionTrace } from './search-replay.js';
+import {
+  resolveSearchScope, searchScopeMode, searchSources, openSearchProject,
+  searchProjectFailure, searchVectorTableUsable,
+} from '../core/search-scope.js';
+import type { SearchListOutcomes } from '../core/search-scope.js';
 
 /** Row shape from FTS5 BM25 query */
 interface FTSRow {
@@ -85,7 +92,7 @@ interface FusionCandidate {
   importance_rank: number | null;
   raw_bm25: number | null;
   cosine_sim: number | null;
-  importance_score: number;
+  importance_score: number | null;
   rrf_score: number;
   type: EntryType;
   section: string | null;
@@ -93,12 +100,17 @@ interface FusionCandidate {
   content: string;
   confidence: number;
   epistemic_status: EpistemicStatus;
+  stored_confidence: number;
+  stored_epistemic_status: EpistemicStatus;
+  stored_type: EntryType;
+  stored_section: string | null;
   foundational: number;
   tags: string | null;
   triggers: string | null;
   modified_at: string;
   subject_type: string | null;
   subject_id: string | null;
+  actor_id: string | null;
   negative_feedback_count: number;
   current_retrieval_strength: number;
   estimated_tokens: number | null;
@@ -118,14 +130,55 @@ export interface DeliveredEntryState {
   invalid_at: string | null;
 }
 
+/**
+ * CP-stm-081 Stage 2: the CC score combination (§4.3). Internal hook only, never a tool, bridge or config parameter.
+ * alpha and lambda come from the pre-registered grid; kappa is the label-free calibration (a positive finite number).
+ */
+export interface CcProfile {
+  alpha: number;
+  lambda: number;
+  kappa: number;
+}
+
 /** CP-stm-080: internal measurement/test seam, never a tool or config parameter. */
 export interface SearchTuning {
   gateThreshold: number;
+  idLookup?: boolean;
+  kFts?: number;
+  kVector?: number;
+  kImportance?: number;
+  importanceCredit?: boolean;
+  candidateSource?: 'importance' | 'trigger';
+  typeBoost?: boolean;
+  minListDepth?: number;
+  asOf?: string;
+  /** Hook-only expected addresses, used solely to detect reconstruction-limited calls. */
+  expectedEntryIds?: readonly string[];
+  /**
+   * CP-stm-081 Stage 2: score the call by CC instead of rank fusion (validated first by resolveCcProfile). CC takes no importance
+   * points and the trigger-phrase candidate source, so `importanceCredit` and `candidateSource` need not be set; an explicit
+   * `importanceCredit: true` or `candidateSource: 'importance'` beside `cc` contradicts it and is rejected.
+   */
+  cc?: CcProfile;
   trace?: (trace: SearchTrace) => void;
 }
-
 export interface SearchTraceCandidate {
   entry_id: string;
+  raw_bm25: number | null;
+  negative_feedback_count: number | null;
+  importance_score: number | null;
+  estimated_tokens: number | null;
+  type: EntryType;
+  epistemic_status: EpistemicStatus | null;
+  confidence: number | null;
+  section: string | null;
+  tags: string | null;
+  triggers: string | null;
+  subject_type: string | null;
+  subject_id: string | null;
+  actor_id: string | null;
+  modified_at: string;
+  source: Array<'keyword' | 'vector' | 'importance' | 'trigger'>;
   has_vector: boolean | null;
   fts_rank: number | null;
   vec_rank: number | null;
@@ -138,14 +191,25 @@ export interface SearchTraceCandidate {
   confidence_multiplier: number;
   status_multiplier: number;
   type_boost: number;
-  phase_boost: number;
+  /** Null under the CC profile: no importance computation, so no phase boost, is applied. */
+  phase_boost: number | null;
   project_multiplier: number;
   /** Actual admitted score/order, never a hypothetical score for a rejected row. */
   final_score: number | null;
   final_rank: number | null;
+  /** CC profile only: the components behind final_score (null when CC did not score the candidate). Absent without the CC profile. */
+  cc?: CcScoringBreakdown | null;
 }
 
 export interface SearchTrace {
+  max_results: number;
+  list_depth: number;
+  as_of: string | null;
+  reconstruction: SearchReconstructionTrace | null;
+  /** Hook-only per-home diagnostics; reconstruction above is the whole-call aggregate. */
+  remote_reconstruction?: Record<string, SearchReconstructionTrace>;
+  /** CP-stm-083: complete per-database traces, before the aggregate or cross-project cut. */
+  project_traces?: Record<string, SearchTrace>;
   semantic_arm_operational: boolean;
   /** Active-type invalidated-vector eligibility population excluded by C1b; not nearest-prefix losses. */
   excluded_invalid_vector_count: number | null;
@@ -192,17 +256,150 @@ interface EntryRow {
  * 8. final_score = boosted_score × effective_confidence × status_multiplier
  * 9. Return top N with scoring breakdown
  */
+type StateList = 'keyword' | 'meaning' | 'importance';
+type StateContext = { session_index: number; current_phase: string | null; project_id: string; project_uuid?: string };
+
+/** Both scope paths share one query producer; only their existing readiness/order gates differ. */
+function embedStateQuery(embeddingProvider: EmbeddingProvider, query: string): Promise<Float32Array | null> {
+  return embeddingProvider.embedQuery(query);
+}
+
+/** CP-stm-083 dispatcher: one address lookup, then each requested project's own pipeline. */
 export async function hybridSearch(
+  db: Database, input: SearchInput, embeddingProvider?: EmbeddingProvider | null,
+  sessionContext?: StateContext, vecAvailable?: boolean, federationDb?: Database | null,
+  config?: SamsConfig, delivery?: Map<string, DeliveredEntryState>, tuning?: Partial<SearchTuning>,
+): Promise<SearchOutput> {
+  const cc = resolveCcProfile(tuning); // The existing hook rejects invalid profiles before I/O.
+  if (input.cross_project !== false && (input.project_ids?.length || input.project_group)) input = { ...input, cross_project: true };
+  if (input.tags?.length) input = { ...input, tags: [...new Set(input.tags)] };
+  if (input.since) input = { ...input, since: toSqliteUtcBound(input.since, 'lower', 'since') };
+  const projectId = sessionContext?.project_id ?? 'local';
+  const home = { project_id: projectId, project_uuid: sessionContext?.project_uuid };
+  const decision = searchScopeMode(input);
+  // Retired-type and sanitization returns never execute a project. Reported requests still finalize sources.
+  const empty = (): SearchOutput => {
+    if (!decision.report) return { results: [], total_matches: 0 };
+    return { sources: searchSources<'hybrid' | 'keyword' | 'metadata', StateList>(resolveSearchScope(db, input, home, federationDb)), results: [], total_matches: 0 };
+  };
+  if (input.type !== undefined && input.type !== null && !isActiveEntryType(input.type)) return empty();
+  const queryMode = !!input.query?.trim();
+  if (queryMode && (tuning?.idLookup ?? true)) {
+    const idMatch = /^\s*(["']?)([^\s:"']+):(\d+)\1\s*$/.exec(input.query!);
+    if (idMatch) {
+      const addressed = exactIdSearch(db, `${idMatch[2]}:${idMatch[3]}`, input, projectId,
+        sessionContext?.project_uuid ?? projectId, federationDb, delivery,
+        createSearchReplay(db, tuning, federationDb), tuning);
+      if (addressed) return addressed;
+    }
+  }
+  // The plain local request preserves the home pipeline's embedding order and failure behavior.
+  if (!decision.report) return searchStateProject(db, input, embeddingProvider, sessionContext,
+    vecAvailable, federationDb, config, delivery, tuning);
+  const scope = resolveSearchScope(db, input, home, federationDb);
+  const sources = searchSources<'hybrid' | 'keyword' | 'metadata', StateList>(scope);
+  const candidateSource = cc ? 'trigger' : (tuning?.candidateSource ?? 'importance');
+  if (queryMode && !sanitizeFTS5Query(input.query!) && candidateSource !== 'trigger') return empty();
+  let maxResults = input.max_results ?? config?.sams_search_max_results ?? 10;
+  if (isNaN(maxResults) || maxResults < 1) maxResults = 10;
+  // Query inference is call-level, outside every project's failure catch. Home readiness never disables a target.
+  const queryEmbedding = queryMode && embeddingProvider
+    && scope.projects.some(project => !project.home || vecAvailable !== false)
+    ? await embedStateQuery(embeddingProvider, input.query!) : null;
+  const candidates: Array<{ row: SearchResult; position: number; order: number; modified: string }> = [];
+  const projectTraces: Record<string, SearchTrace> = {};
+  const homeDelivery = delivery ? new Map<string, DeliveredEntryState>() : undefined;
+  let totalMatches = 0;
+  for (const [position, project] of scope.projects.entries()) {
+    let remote: Database | undefined;
+    try {
+      let target = db;
+      let usable = vecAvailable !== false;
+      let context = sessionContext;
+      if (!project.home) {
+        const lease = openSearchProject(project);
+        if (!lease) {
+          (sources.not_searched ??= []).push(searchProjectFailure(project, 'unavailable'));
+          continue;
+        }
+        remote = target = lease.db;
+        usable = lease.vecLoaded;
+        const meta = target.query<{ key: string; value: string }, []>(
+          "SELECT key, value FROM project_meta WHERE key IN ('session_counter', 'current_phase')",
+        ).all();
+        const counter = Number(meta.find(row => row.key === 'session_counter')?.value ?? 25);
+        context = { session_index: counter, current_phase: meta.find(row => row.key === 'current_phase')?.value ?? null,
+          project_id: project.id, project_uuid: project.id };
+      }
+      usable = !!queryEmbedding && searchVectorTableUsable(target, 'vec_state_entries', queryEmbedding.length, usable);
+      const outcomes: SearchListOutcomes<StateList> = new Map();
+      const sortKeys = new Map<string, string>();
+      const output = await searchStateProject(target, { ...input, max_results: maxResults }, null, context,
+        usable, federationDb, project.home ? config : undefined, project.home ? homeDelivery : undefined,
+        tuning ? { ...tuning, trace: tuning.trace ? trace => { projectTraces[project.result_id] = trace; } : undefined } : undefined,
+        { queryEmbedding: usable ? queryEmbedding : null, outcomes, metadataSortKeys: sortKeys });
+      if (queryMode && ![...outcomes.values()].some(success => success)) {
+        (sources.not_searched ??= []).push(searchProjectFailure(project, 'error'));
+        continue;
+      }
+      const failed = [...outcomes].filter(([, success]) => !success).map(([list]) => list);
+      sources.searched.push({ project: project.name, project_id: project.result_id,
+        search: !queryMode ? 'metadata' : outcomes.has('meaning') ? 'hybrid' : 'keyword',
+        ...(failed.length ? { failed } : {}) });
+      totalMatches += output.total_matches;
+      output.results.forEach((row, order) => candidates.push({ row, position, order, modified: sortKeys.get(row.entry_id) ?? '' }));
+    } catch (error) {
+      (sources.not_searched ??= []).push(searchProjectFailure(project, 'error'));
+      samsDebug.warn('search', 'Project search failed', { projectId: project.id, error: error instanceof Error ? error.message : String(error) });
+    } finally { remote?.close(); }
+  }
+  if (scope.mode !== 'local') candidates.sort((a, b) => queryMode
+    ? (b.row.score! - a.row.score!) || (a.position - b.position) || (a.order - b.order)
+    : (b.modified > a.modified ? 1 : b.modified < a.modified ? -1 : 0)
+      || (a.row.project_id < b.row.project_id ? -1 : a.row.project_id > b.row.project_id ? 1 : 0)
+      || (a.row.entry_id < b.row.entry_id ? -1 : a.row.entry_id > b.row.entry_id ? 1 : 0));
+  const results = candidates.slice(0, maxResults).map(candidate => candidate.row);
+  if (delivery && homeDelivery) for (const row of results) {
+    const state = homeDelivery.get(row.entry_id);
+    if (state) delivery.set(row.entry_id, state);
+  }
+  if (tuning?.trace && Object.keys(projectTraces).length) {
+    const base = projectTraces[projectId] ?? Object.values(projectTraces)[0];
+    const aggregate = { ...base, reconstruction: base.reconstruction ? structuredClone(base.reconstruction) : null };
+    const remoteDiagnostics: Record<string, SearchReconstructionTrace> = {};
+    for (const [id, trace] of Object.entries(projectTraces)) {
+      if (id !== projectId && trace.reconstruction) remoteDiagnostics[id] = trace.reconstruction;
+      if (trace !== base && aggregate.reconstruction && trace.reconstruction) mergeReplayDiagnostics(aggregate.reconstruction, trace.reconstruction);
+    }
+    tuning.trace({ ...aggregate, project_traces: projectTraces,
+      ...(Object.keys(remoteDiagnostics).length ? { remote_reconstruction: remoteDiagnostics } : {}) });
+  }
+  return { sources, results, total_matches: totalMatches };
+}
+
+export interface StateProjectSearchOptions {
+  /** Present (including null) means inference already ran once at the dispatcher. */
+  queryEmbedding?: Float32Array | null;
+  outcomes?: SearchListOutcomes<StateList>;
+  metadataSortKeys?: Map<string, string>;
+}
+
+/** One supplied database/context, no address lookup and no federation dispatch. Acceptance seam. */
+export async function searchStateProject(
   db: Database,
   input: SearchInput,
   embeddingProvider?: EmbeddingProvider | null,
-  sessionContext?: { session_index: number; current_phase: string | null; project_id: string; project_uuid?: string },
+  sessionContext?: StateContext,
   vecAvailable?: boolean,
   federationDb?: Database | null,
   config?: SamsConfig, // CP-050: trailing optional config authority (sams_search_max_results + decay)
   delivery?: Map<string, DeliveredEntryState>, // CP-stm-078: filled for local results only
   tuning?: Partial<SearchTuning>, // CP-stm-080: call-local, internal only
+  options?: StateProjectSearchOptions,
 ): Promise<SearchOutput> {
+  // CP-stm-081 Stage 2: a CC profile is validated before any I/O, embedding, trace or delivery; a malformed or contradictory one throws here.
+  const cc = resolveCcProfile(tuning);
+
   // CP-029.02: Auto-infer cross_project from project_ids or project_group
   if (input.cross_project !== false && (input.project_ids?.length || input.project_group)) {
     input = { ...input, cross_project: true };
@@ -235,50 +432,80 @@ export async function hybridSearch(
   const projectId = sessionContext?.project_id ?? 'local';
   const projectUuid = sessionContext?.project_uuid ?? projectId;
   const searchStartMs = Date.now();
+  const replay = createSearchReplay(db, tuning, federationDb);
+  const kFts = tuning?.kFts ?? K_FTS;
+  const kVector = tuning?.kVector ?? K_VECTOR;
+  const kImportance = tuning?.kImportance ?? K_IMPORTANCE;
+  const importanceCredit = tuning?.importanceCredit ?? true;
+  // CC takes no importance points: it uses the trigger-phrase candidate source (§4.3), which builds no importance list, so no
+  // importance rank or score exists for it and `importanceCredit` has nothing to credit.
+  const candidateSource = cc ? 'trigger' : (tuning?.candidateSource ?? 'importance');
+  const typeBoostEnabled = tuning?.typeBoost ?? true;
 
   // ─── CP-012: Query-optional mode ─────────────────────────────
   // When query is omitted, skip the FTS5+vector+RRF pipeline.
   // Apply metadata filters only, order by modified_at DESC.
   if (!input.query || input.query.trim() === '') {
-    const localMeta = metadataOnlySearch(db, input, maxResults, projectId, delivery);
-    // CP-029.01: Cross-project fan-out for metadata-only mode
-    if (input.cross_project && federationDb) {
-      return mergeWithRemoteStateResults(localMeta, db, input, maxResults, projectUuid, federationDb);
-    }
+    if (replay) detectReplayUncertainty(db, replay, '', '', null);
+    const bufferedDelivery = tuning?.trace ? new Map<string, DeliveredEntryState>() : delivery;
+    const localMeta = metadataOnlySearch(db, input, maxResults, projectId, bufferedDelivery, replay, options?.metadataSortKeys);
+    countReplayContentChanges(replay, localMeta.results.map(row => row.entry_id));
+    tuning?.trace?.({ max_results: maxResults, list_depth: maxResults, as_of: replay?.requestedAsOf ?? null,
+      reconstruction: replay?.trace ?? null, semantic_arm_operational: false,
+      excluded_invalid_vector_count: null, candidates: [] });
+    if (delivery && bufferedDelivery !== delivery) for (const [id, state] of bufferedDelivery!) delivery.set(id, state);
     return localMeta;
   }
 
   // ─── Standard hybrid search pipeline ─────────────────────────
-  const overfetch = maxResults * OVERFETCH_MULTIPLIER;
+  const overfetch = Math.max(maxResults * OVERFETCH_MULTIPLIER, tuning?.minListDepth ?? 0);
   const currentSessionIndex = sessionContext?.session_index ?? 25;
   const currentPhase = sessionContext?.current_phase ?? null;
 
   // At this point, input.query is guaranteed non-empty (query-omitted path returned above)
   const query = input.query!;
+  // One producer coordinate and one invocation per request. The hook prepares this before
+  // metadata filtering for diagnostics; production still embeds after its keyword arm.
+  async function embedCurrentQuery(): Promise<Float32Array | null> {
+    if (options && 'queryEmbedding' in options) return options.queryEmbedding ?? null;
+    if (!embeddingProvider || vecAvailable === false) return null;
+    return await embedStateQuery(embeddingProvider, query);
+  }
 
   // Step 1: Sanitize query for FTS5 (HM-04-003 — MUST)
   const sanitizedQuery = sanitizeFTS5Query(query);
-  if (!sanitizedQuery) {
+  if (!sanitizedQuery && candidateSource !== 'trigger') {
+    if (replay) {
+      const diagnosticVector = await embedCurrentQuery();
+      detectReplayUncertainty(db, replay, '', query, diagnosticVector);
+      tuning?.trace?.({ max_results: maxResults, list_depth: overfetch, as_of: replay.requestedAsOf,
+        reconstruction: replay.trace, semantic_arm_operational: false, excluded_invalid_vector_count: null, candidates: [] });
+    }
     return { results: [], total_matches: 0 };
   }
 
   const gateThreshold = tuning?.gateThreshold ?? RELEVANCE_GATEKEEPER_THRESHOLD;
 
+  let queryEmbedding: Float32Array | null = null;
+  if (replay) {
+    queryEmbedding = await embedCurrentQuery();
+    detectReplayUncertainty(db, replay, sanitizedQuery, query, queryEmbedding);
+  }
+
   // Shared metadata eligibility for the bounded search arms (CP-stm-080 C13; CP-stm-082 B2).
-  const entryFilter = entryFilterSql(input);
+  const entryFilter = entryFilterSql(input, replay);
 
   // Step 2: keyword-list membership supplies admission and rank credit (K0).
-  const ftsResults = fts5Search(db, sanitizedQuery, overfetch, entryFilter);
+  const ftsResults = fts5Search(db, sanitizedQuery, overfetch, entryFilter, options?.outcomes);
 
   // Step 3: embed the query as written, then search eligible vectors.
   // The provider, not search, supplies the model's search_query: prefix.
   let vecResults: Map<number, { rank: number; distance: number }> = new Map();
-  let queryEmbedding: Float32Array | null = null;
   let excludedInvalidVectorCount: number | null = input.include_archived ? 0 : null;
-  if (embeddingProvider && vecAvailable !== false) {
-    queryEmbedding = await embeddingProvider.embedQuery(query);
+  if ((embeddingProvider || options && 'queryEmbedding' in options) && vecAvailable !== false) {
+    if (!replay) queryEmbedding = await embedCurrentQuery();
     if (queryEmbedding) {
-      const vectorSearch = vec0Search(db, queryEmbedding, overfetch, input.include_archived ?? false, entryFilter);
+      const vectorSearch = vec0Search(db, queryEmbedding, overfetch, input.include_archived ?? false, entryFilter, options?.outcomes);
       vecResults = vectorSearch.results;
       excludedInvalidVectorCount = vectorSearch.excludedInvalidVectorCount;
     }
@@ -287,7 +514,18 @@ export async function hybridSearch(
   const semanticArmOperational = queryEmbedding !== null && vecResults.size > 0;
 
   // Step 4: importance_score ranking via scoring CTE
-  const importanceResults = importanceScoreSearch(db, overfetch, currentSessionIndex, currentPhase, input, config);
+  const importanceResults = candidateSource === 'importance'
+    ? importanceScoreSearch(db, overfetch, currentSessionIndex, currentPhase, input, config, replay, options?.outcomes) : [];
+  let triggerRows: EntryRow[] = [];
+  if (candidateSource === 'trigger') {
+    try {
+      triggerRows = triggerSourceSearch(db, entryFilter, query, replay);
+      options?.outcomes?.set('importance', true);
+    } catch (error) {
+      if (!options?.outcomes) throw error;
+      options.outcomes.set('importance', false);
+    }
+  }
 
   // Collect all candidate rowids
   const candidateRowids = new Set<number>();
@@ -302,6 +540,7 @@ export async function hybridSearch(
 
   // Look up all entries for rowid-based sources (FTS5, vec0)
   const rowidToEntry = new Map<number, EntryRow>();
+  for (const row of triggerRows) rowidToEntry.set(row.id, row);
   if (candidateRowids.size > 0) {
     const placeholders = Array.from(candidateRowids).map(() => '?').join(',');
     const rows = db.query<EntryRow, number[]>(
@@ -357,7 +596,8 @@ export async function hybridSearch(
   const candidates: FusionCandidate[] = [];
   for (const [rowid, entry] of rowidToEntry) {
     // Apply filters
-    if (!passesFilters(entry, input)) continue;
+    if (!passesFilters(entry, input, replay)) continue;
+    const applied = projectedEntry(entry, replay);
 
     const ftsData = ftsRankMap.get(rowid);
     const vecData = vecResults.get(rowid);
@@ -365,9 +605,9 @@ export async function hybridSearch(
 
     // Compute RRF score: sum of 1/(K + rank) for each source where entry appears
     let rrfScore = 0;
-    if (ftsData) rrfScore += 1.0 / (K_FTS + ftsData.rank);
-    if (vecData) rrfScore += 1.0 / (K_VECTOR + vecData.rank);
-    if (impData) rrfScore += 1.0 / (K_IMPORTANCE + impData.rank);
+    if (!cc && ftsData) rrfScore += 1.0 / (kFts + ftsData.rank);
+    if (!cc && vecData) rrfScore += 1.0 / (kVector + vecData.rank);
+    if (!cc && impData && importanceCredit) rrfScore += 1.0 / (kImportance + impData.rank);
 
     // Cosine similarity for gatekeeper and scoring breakdown
     let cosineSim: number | null = null;
@@ -385,20 +625,25 @@ export async function hybridSearch(
       importance_rank: impData?.rank ?? null,
       raw_bm25: ftsData?.bm25 ?? null,
       cosine_sim: cosineSim,
-      importance_score: impData?.score ?? 0,
+      importance_score: impData?.score ?? null,
       rrf_score: rrfScore,
-      type: entry.type as EntryType,
-      section: entry.section,
+      type: applied.type as EntryType,
+      section: applied.section,
       title: entry.title,
       content: entry.content,
-      confidence: entry.confidence,
-      epistemic_status: entry.epistemic_status as EpistemicStatus,
+      confidence: applied.confidence,
+      epistemic_status: applied.epistemic_status as EpistemicStatus,
+      stored_confidence: entry.confidence,
+      stored_epistemic_status: entry.epistemic_status as EpistemicStatus,
+      stored_type: entry.type as EntryType,
+      stored_section: entry.section,
       foundational: entry.foundational,
-      tags: entry.tags,
-      triggers: entry.triggers,
+      tags: applied.tags,
+      triggers: applied.triggers,
       modified_at: entry.modified_at,
-      subject_type: entry.subject_type,
-      subject_id: entry.subject_id,
+      subject_type: applied.subject_type,
+      subject_id: applied.subject_id,
+      actor_id: applied.actor_id,
       negative_feedback_count: entry.negative_feedback_count,
       current_retrieval_strength: impData?.score ?? 0,
       estimated_tokens: entry.estimated_tokens,
@@ -410,9 +655,10 @@ export async function hybridSearch(
   }
 
   // Step 6: Post-RRF modifiers
-  for (const c of candidates) {
+  // CC has no fused score to modify: its preferences enter in Step 8.
+  for (const c of cc ? [] : candidates) {
     // Type boost (§5.2 step 3b)
-    const typeBoost = TYPE_BOOSTS[c.type as keyof typeof TYPE_BOOSTS] ?? 1.0;
+    const typeBoost = typeBoostEnabled ? (TYPE_BOOSTS[c.type as keyof typeof TYPE_BOOSTS] ?? 1.0) : 1.0;
     let boostedScore = c.rrf_score * typeBoost;
 
     // Negative feedback dampening (§7.4)
@@ -420,7 +666,7 @@ export async function hybridSearch(
       boostedScore = applyNegativeDampening(boostedScore, c.negative_feedback_count);
     }
 
-    // Project multiplier — local = 1.0 (cross-project handled separately)
+    // Every project's own pipeline uses multiplier 1.0; the merge adds no discount.
     const projectMultiplier = 1.0;
     boostedScore *= projectMultiplier;
 
@@ -440,9 +686,22 @@ export async function hybridSearch(
   });
 
   // Step 8: Apply post-RRF confidence and status multipliers (§5.2 step 6)
+  // CC (§4.3) replaces the fused score by its own components; ccParts keeps what each scored candidate used.
+  const ccParts = new Map<number, CcScoringBreakdown>();
   const scored = gated.map(c => {
     const effConf = effectiveConfidence(c.confidence);
     const statusMult = statusMultiplier(c.epistemic_status);
+    if (cc) {
+      const typeBoost = typeBoostEnabled ? (TYPE_BOOSTS[c.type as keyof typeof TYPE_BOOSTS] ?? 1.0) : 1.0;
+      // List membership is the candidate's own list rank (never a stored vector or a missing value): a member without a usable value stops the call.
+      const parts = ccScoreParts(
+        cc,
+        { keywordMember: c.fts_rank !== null, rawBm25: c.raw_bm25, vectorMember: c.vec_rank !== null, cosine: c.cosine_sim },
+        ccPreferenceProduct(typeBoost, c.negative_feedback_count, effConf, statusMult),
+      );
+      ccParts.set(c.rowid, parts);
+      return { ...c, finalScore: parts.final, effConf, statusMult };
+    }
     const finalScore = c.rrf_score * effConf * statusMult;
     return { ...c, finalScore, effConf, statusMult };
   });
@@ -456,13 +715,35 @@ export async function hybridSearch(
 
   const totalMatches = scored.length;
 
+  let pendingTrace: SearchTrace | undefined;
   if (tuning?.trace) {
+    countReplayContentChanges(replay, candidates.map(c => c.entry_id));
     const admittedOrder = new Map(scored.map((c, idx) => [c.rowid, { score: c.finalScore, rank: idx + 1 }]));
-    tuning.trace({
+    pendingTrace = {
+      max_results: maxResults,
+      list_depth: overfetch,
+      as_of: replay?.requestedAsOf ?? null,
+      reconstruction: replay?.trace ?? null,
       semantic_arm_operational: semanticArmOperational,
       excluded_invalid_vector_count: excludedInvalidVectorCount,
       candidates: candidates.map(c => ({
         entry_id: c.entry_id,
+        raw_bm25: c.raw_bm25,
+        negative_feedback_count: c.negative_feedback_count,
+        importance_score: c.importance_score,
+        estimated_tokens: c.estimated_tokens,
+        type: c.type,
+        epistemic_status: c.epistemic_status,
+        confidence: c.confidence,
+        section: c.section, tags: c.tags, triggers: c.triggers,
+        subject_type: c.subject_type, subject_id: c.subject_id, actor_id: c.actor_id,
+        modified_at: c.modified_at,
+        source: [
+          ...(c.fts_rank !== null ? ['keyword' as const] : []),
+          ...(c.vec_rank !== null ? ['vector' as const] : []),
+          ...(c.importance_rank !== null ? ['importance' as const] : []),
+          ...(candidateSource === 'trigger' && hasTriggerMatch(c.triggers, query) ? ['trigger' as const] : []),
+        ],
         has_vector: c.vec_rank !== null ? true : null,
         fts_rank: c.fts_rank,
         vec_rank: c.vec_rank,
@@ -474,45 +755,44 @@ export async function hybridSearch(
         admitted: c.admitted,
         confidence_multiplier: effectiveConfidence(c.confidence),
         status_multiplier: statusMultiplier(c.epistemic_status),
-        type_boost: TYPE_BOOSTS[c.type as keyof typeof TYPE_BOOSTS] ?? 1.0,
-        phase_boost: searchPhaseBoost(c.tags, c.section, currentPhase),
+        type_boost: typeBoostEnabled ? (TYPE_BOOSTS[c.type as keyof typeof TYPE_BOOSTS] ?? 1.0) : 1.0,
+        phase_boost: cc ? null : (candidateSource === 'importance' ? searchPhaseBoost(c.tags, c.section, currentPhase) : 1.0),
         project_multiplier: 1.0,
         final_score: admittedOrder.get(c.rowid)?.score ?? null,
         final_rank: admittedOrder.get(c.rowid)?.rank ?? null,
+        ...(cc ? { cc: ccParts.get(c.rowid) ?? null } : {}), // the key exists only under the CC profile
       })),
-    });
+    };
   }
 
   // Return top N
   const topN = scored.slice(0, maxResults);
-  if (delivery) {
-    for (const c of topN) delivery.set(c.entry_id, { epistemic_status: c.epistemic_status, invalid_at: c.invalid_at });
-  }
 
   // Build results
   const results: SearchResult[] = topN.map(c => {
     const result: SearchResult = {
       entry_id: c.entry_id,
-      type: c.type,
-      section: c.section,
+      type: c.stored_type,
+      section: c.stored_section,
       title: c.title,
       content: c.content,
       score: c.finalScore,
       highlight: generateHighlight(c.content, query),
       project_id: projectId,
-      confidence: c.confidence,
+      confidence: c.stored_confidence,
+      ...resultLifecycle(db, c.entry_id, c.stored_epistemic_status, c.invalid_at, c.rowid),
       staleness_days: computeStaleness(c.modified_at),
     };
 
     if (input.include_scoring) {
-      const typeBoost = TYPE_BOOSTS[c.type as keyof typeof TYPE_BOOSTS] ?? 1.0;
-      // Compute individual RRF contributions for the breakdown
-      const ftsContribution = c.fts_rank !== null ? 1.0 / (K_FTS + c.fts_rank) : 0;
-      const vecContribution = c.vec_rank !== null ? 1.0 / (K_VECTOR + c.vec_rank) : 0;
-      const impContribution = c.importance_rank !== null ? 1.0 / (K_IMPORTANCE + c.importance_rank) : 0;
+      const typeBoost = typeBoostEnabled ? (TYPE_BOOSTS[c.type as keyof typeof TYPE_BOOSTS] ?? 1.0) : 1.0;
+      // Compute individual RRF contributions for the breakdown. Under CC none is computed: they are null and the applied components are in `cc`.
+      const ftsContribution = cc ? null : (c.fts_rank !== null ? 1.0 / (kFts + c.fts_rank) : 0);
+      const vecContribution = cc ? null : (c.vec_rank !== null ? 1.0 / (kVector + c.vec_rank) : 0);
+      const impContribution = cc ? null : (c.importance_rank !== null && importanceCredit ? 1.0 / (kImportance + c.importance_rank) : 0);
 
       // Compute phase boost for breakdown
-      const phaseBoost = searchPhaseBoost(c.tags, c.section, currentPhase);
+      const phaseBoost = cc ? null : (candidateSource === 'importance' ? searchPhaseBoost(c.tags, c.section, currentPhase) : 1.0);
 
       result.scoring_breakdown = {
         semantic_similarity: c.cosine_sim,
@@ -529,6 +809,7 @@ export async function hybridSearch(
         content_gate: null, // Search path has NO content gate (§6.2)
         project_multiplier: 1.0,
         final_score: c.finalScore,
+        ...(cc ? { cc: ccParts.get(c.rowid) } : {}),
       };
     }
 
@@ -542,18 +823,178 @@ export async function hybridSearch(
     total_matches: totalMatches,
   };
 
-  // CP-029.01: Cross-project fan-out
-  if (input.cross_project && federationDb) {
-    return mergeWithRemoteStateResults(localOutput, db, input, maxResults, projectUuid, federationDb);
+  if (pendingTrace) {
+    tuning!.trace!(pendingTrace);
   }
-
+  if (delivery) {
+    for (const c of topN) delivery.set(c.entry_id, { epistemic_status: c.stored_epistemic_status, invalid_at: c.invalid_at });
+  }
   return localOutput;
+}
+
+/** C5's fields describe the stored row, not the hook's call-time scoring projection. */
+function resultLifecycle(
+  db: Database, entryId: string, status: string, invalidAt: string | null, rowid?: number,
+): Pick<SearchResult, 'epistemic_status' | 'invalid_at' | 'superseded_by'> {
+  const fields: Pick<SearchResult, 'epistemic_status' | 'invalid_at' | 'superseded_by'> = {
+    epistemic_status: status as EpistemicStatus,
+  };
+  if (invalidAt === null) return fields;
+  fields.invalid_at = invalidAt;
+  // The replacement pointer is best-effort: a failure resolving it (a federated database of an older schema, a
+  // locked database) costs this one field, never the row, its status or its invalid_at.
+  try {
+    const id = rowid ?? db.query<{ id: number }, [string]>('SELECT id FROM state_entries WHERE entry_id = ?').get(entryId)?.id;
+    const successor = id === undefined ? null : findLatestSearchSuccessor(db, id);
+    if (successor !== null) fields.superseded_by = successor;
+  } catch {
+    // superseded_by stays absent for this row.
+  }
+  return fields;
+}
+
+/** One whole-query physical endpoint, eligible as an archived address, with no fan-out. */
+function exactIdSearch(
+  db: Database, endpointId: string, input: SearchInput, projectId: string, projectUuid: string,
+  federationDb: Database | null | undefined, delivery: Map<string, DeliveredEntryState> | undefined,
+  replay: SearchReplay | undefined, tuning: Partial<SearchTuning> | undefined,
+): SearchOutput | null {
+  const endpoint = resolveActiveStateEndpoint(db, endpointId, federationDb);
+  if (!endpoint) return null;
+  let remoteDb: Database | undefined;
+  let home = db;
+  let homeId = projectId;
+  try {
+    if (endpoint.project_id !== null) {
+      if (!input.cross_project || !federationDb) return null;
+      const project = resolveRemoteProjects(federationDb, projectUuid, input, db, projectId)
+        .find(row => row.id === endpoint.project_id);
+      if (!project) return null;
+      remoteDb = new Database(join(project.path, project.db_relative), { readonly: true });
+      remoteDb.exec('PRAGMA busy_timeout = 2000');
+      home = remoteDb;
+      homeId = project.id;
+      replay = createSearchReplay(home, tuning, federationDb);
+    }
+    const row = home.query<EntryRow, [string]>('SELECT * FROM state_entries WHERE entry_id = ?').get(endpoint.entry_id);
+    if (!row || !passesFilters(row, { ...input, include_archived: true }, replay)) return null;
+    const result: SearchResult = {
+      entry_id: row.entry_id, type: row.type as EntryType, section: row.section, title: row.title,
+      content: row.content, highlight: generateHighlight(row.content, input.query!), score: 1,
+      project_id: homeId, confidence: row.confidence, staleness_days: computeStaleness(row.modified_at),
+      ...resultLifecycle(home, row.entry_id, row.epistemic_status, row.invalid_at, row.id),
+    };
+    if (tuning?.trace) {
+      countReplayContentChanges(replay, [row.entry_id]);
+      tuning.trace({ max_results: input.max_results ?? 10, list_depth: 0, as_of: replay?.requestedAsOf ?? null,
+        reconstruction: replay?.trace ?? null, semantic_arm_operational: false,
+        excluded_invalid_vector_count: null, candidates: [] });
+    }
+    if (endpoint.project_id === null) delivery?.set(row.entry_id, { epistemic_status: row.epistemic_status, invalid_at: row.invalid_at });
+    return { results: [result], total_matches: 1 };
+  } catch (err) {
+    // The constructor can fail before remoteDb is assigned. Endpoint identity, not
+    // successful handle creation, distinguishes a remote fallthrough from a local error.
+    if (endpoint.project_id === null) throw err;
+    samsDebug.warn('search', 'ID endpoint unavailable', { error: err instanceof Error ? err.message : String(err) });
+    return null;
+  } finally {
+    remoteDb?.close();
+  }
+}
+
+/** C3b: exhaustive eligible phrase matching, independent of the importance top-D budget. */
+function triggerSourceSearch(db: Database, filter: EntryFilterSql, query: string, replay?: SearchReplay): EntryRow[] {
+  const rows = db.query<EntryRow, (string | number)[]>(`
+    SELECT se.* FROM state_entries se WHERE ${filter.predicates}
+      ${replay ? '' : "AND se.triggers IS NOT NULL AND se.triggers != ''"}
+  `).all(...filter.params);
+  return rows.filter(row => activeReplayType(row, replay) && hasTriggerMatch(projectedEntry(row, replay).triggers, query));
+}
+
+function createSearchReplay(db: Database, tuning: Partial<SearchTuning> | undefined, federationDb?: Database | null): SearchReplay | undefined {
+  if (tuning?.asOf === undefined) return undefined;
+  const unresolved: string[] = [];
+  const expected = (tuning.expectedEntryIds ?? []).flatMap(id => {
+    const endpoint = resolveActiveStateEndpoint(db, id, federationDb);
+    if (!endpoint) unresolved.push(id);
+    return endpoint?.project_id === null ? [endpoint.entry_id] : [];
+  });
+  const replay = buildSearchReplay(db, toSqliteUtcBound(tuning.asOf, 'lower', 'asOf'), tuning.asOf, expected);
+  replay.trace.expected_entry_ids_unresolved = [...new Set(unresolved)].sort();
+  return replay;
+}
+
+/** Never use ?? here: existence of the projection, including a NULL value, governs. */
+function projectedEntry<T extends { entry_id: string }>(entry: T, replay?: SearchReplay): T {
+  const p = replay?.byEntryId.get(entry.entry_id);
+  return p ? { ...entry, ...Object.fromEntries(SEARCH_PROJECTED_FIELDS.map(field => [field, p[field]])) } as T : entry;
+}
+
+function activeReplayType(row: { entry_id: string; type: string }, replay?: SearchReplay): boolean {
+  const type = replay ? replay.byEntryId.get(row.entry_id)?.type : row.type;
+  return typeof type === 'string' && isActiveEntryType(type);
+}
+
+/** The diagnostic has no request metadata predicates, list budget, or final-order dependence. */
+function detectReplayUncertainty(
+  db: Database, replay: SearchReplay, sanitizedQuery: string, query: string, queryEmbedding: Float32Array | null,
+): void {
+  const uncertain = [...replay.projections].filter(([, p]) => p.uncertain_status || p.uncertain_confidence || p.uncertain_existence || p.uncertain_validity);
+  if (!uncertain.length) return;
+  const ids = JSON.stringify(uncertain.map(([id]) => id));
+  const matched = new Set<string>(uncertain.filter(([, p]) => replay.expectedEntryIds.has(p.entry_id)).map(([, p]) => p.entry_id));
+  if (sanitizedQuery) {
+    const rows = db.query<{ entry_id: string }, [string, string]>(`
+      SELECT se.entry_id FROM state_entries_fts fts JOIN state_entries se ON se.id = fts.rowid
+      WHERE state_entries_fts MATCH ? AND se.id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
+    `).all(sanitizedQuery, ids);
+    for (const row of rows) matched.add(row.entry_id);
+  }
+  for (const [, p] of uncertain) if (hasTriggerMatch(p.triggers, query)) matched.add(p.entry_id);
+  if (queryEmbedding) {
+    const vectorRows = vec0Search(db, queryEmbedding, Math.min(uncertain.length, VEC0_MAX_K), true,
+      { predicates: 'se.id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))', params: [ids], hasRequestFilter: true, diagnosticOnly: true }).results;
+    for (const [id, data] of vectorRows) {
+      if (1 - data.distance * data.distance / 2 >= RELEVANCE_GATEKEEPER_THRESHOLD) {
+        matched.add(replay.projections.get(id)!.entry_id);
+      }
+    }
+  }
+  replay.trace.reconstruction_limited_entry_ids = [...matched].sort();
+  replay.trace.reconstruction_limited = matched.size > 0;
+}
+
+function countReplayContentChanges(replay: SearchReplay | undefined, pool: string[]): void {
+  if (!replay) return;
+  const changed = [...new Set(pool)].filter(id => replay.contentChanged.has(id)).sort();
+  replay.trace.content_changed_after_as_of_entry_ids = changed;
+  replay.trace.content_changed_after_as_of_count = changed.length;
+  const indexChanged = [...new Set(pool)].filter(id => replay.keywordIndexChanged.has(id)).sort();
+  replay.trace.keyword_index_changed_after_as_of_entry_ids = indexChanged;
+  replay.trace.keyword_index_changed_after_as_of_count = indexChanged.length;
+}
+
+/** Whole-call rule/residual accounting includes the remote homes actually searched. */
+function mergeReplayDiagnostics(aggregate: SearchReconstructionTrace, remote: SearchReconstructionTrace): void {
+  aggregate.entries_created_by_as_of += remote.entries_created_by_as_of;
+  for (const key of Object.keys(aggregate.rule_counts) as Array<keyof typeof aggregate.rule_counts>) aggregate.rule_counts[key] += remote.rule_counts[key];
+  aggregate.rule3_history_changes += remote.rule3_history_changes;
+  aggregate.uncertain_entries.push(...remote.uncertain_entries);
+  aggregate.reconstruction_limited_entry_ids = [...new Set([...aggregate.reconstruction_limited_entry_ids, ...remote.reconstruction_limited_entry_ids])].sort();
+  aggregate.reconstruction_limited ||= remote.reconstruction_limited;
+  aggregate.content_changed_after_as_of_entry_ids = [...new Set([...aggregate.content_changed_after_as_of_entry_ids, ...remote.content_changed_after_as_of_entry_ids])].sort();
+  aggregate.content_changed_after_as_of_count = aggregate.content_changed_after_as_of_entry_ids.length;
+  aggregate.keyword_index_changed_after_as_of_entry_ids = [...new Set([...aggregate.keyword_index_changed_after_as_of_entry_ids, ...remote.keyword_index_changed_after_as_of_entry_ids])].sort();
+  aggregate.keyword_index_changed_after_as_of_count = aggregate.keyword_index_changed_after_as_of_entry_ids.length;
+  aggregate.expected_entry_ids_unresolved = [...new Set([...aggregate.expected_entry_ids_unresolved, ...remote.expected_entry_ids_unresolved])].sort();
 }
 
 // ─── CP-012: Metadata-Only Search (query-omitted mode) ──────────
 
 /** Row shape for metadata-only search */
 interface MetadataRow {
+  id: number;
   entry_id: string;
   type: string;
   section: string | null;
@@ -583,9 +1024,11 @@ function metadataOnlySearch(
   maxResults: number,
   projectId: string,
   delivery?: Map<string, DeliveredEntryState>, // CP-stm-078: passed by the local call only
+  replay?: SearchReplay,
+  sortKeys?: Map<string, string>,
 ): SearchOutput {
   // The same active/validity/request predicates govern the count and returned rows.
-  const filter = entryFilterSql(input);
+  const filter = entryFilterSql(input, replay);
   const whereClause = `WHERE ${filter.predicates}`;
   const params = filter.params;
 
@@ -597,7 +1040,7 @@ function metadataOnlySearch(
 
   // Get entries with deterministic tie-breaking (HM-03-012)
   const entries = db.query<MetadataRow, (string | number)[]>(
-    `SELECT se.entry_id, se.type, se.section, se.title, se.content,
+    `SELECT se.id, se.entry_id, se.type, se.section, se.title, se.content,
             se.confidence, se.epistemic_status, se.foundational,
             se.tags, se.modified_at, se.subject_type, se.subject_id,
             se.estimated_tokens, se.invalid_at
@@ -608,7 +1051,8 @@ function metadataOnlySearch(
 
   // Build results — score, highlight, scoring_breakdown ABSENT (not null)
   // CP-070 B-04: runtime narrowing of the DB-derived type, in addition to the SQL predicate.
-  const active = entries.filter(entry => isActiveEntryType(entry.type));
+  const active = entries.filter(entry => activeReplayType(entry, replay));
+  for (const entry of active) sortKeys?.set(entry.entry_id, entry.modified_at);
   if (delivery) {
     for (const entry of active) delivery.set(entry.entry_id, { epistemic_status: entry.epistemic_status, invalid_at: entry.invalid_at });
   }
@@ -620,6 +1064,7 @@ function metadataOnlySearch(
     content: entry.content,
     project_id: projectId,
     confidence: entry.confidence,
+    ...resultLifecycle(db, entry.entry_id, entry.epistemic_status, entry.invalid_at, entry.id),
     staleness_days: computeStaleness(entry.modified_at),
     // score, highlight, scoring_breakdown intentionally absent per CP-012
   }));
@@ -642,15 +1087,24 @@ interface EntryFilterSql {
   predicates: string;
   params: (string | number)[];
   hasRequestFilter: boolean;
+  replay?: SearchReplay;
+  diagnosticOnly?: boolean;
 }
 
-function entryFilterSql(input: SearchInput): EntryFilterSql {
+function entryFilterSql(input: SearchInput, replay?: SearchReplay): EntryFilterSql {
+  if (replay) {
+    // Every supported field is projected BEFORE every bounded arm. One JSON ID-set binding
+    // shares the runtime predicate exactly, including nullable values and historical type.
+    const allowed = [...replay.projections].filter(([, p]) => passesFilters(p as unknown as EntryRow, input, replay)).map(([id]) => id);
+    return { predicates: 'se.id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))',
+      params: [JSON.stringify(allowed)], hasRequestFilter: true, replay };
+  }
   const conditions: string[] = [`se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`];
+  const params: (string | number)[] = [];
   if (!input.include_archived) {
     conditions.push('se.invalid_at IS NULL');
   }
   const baselineCount = conditions.length;
-  const params: (string | number)[] = [];
 
   if (input.type) {
     conditions.push('se.type = ?');
@@ -731,6 +1185,7 @@ function fts5Search(
   sanitizedQuery: string,
   limit: number,
   filter: EntryFilterSql,
+  outcomes?: SearchListOutcomes<StateList>,
 ): FTSRow[] {
   if (!sanitizedQuery) return [];
 
@@ -750,8 +1205,11 @@ function fts5Search(
     `;
 
     const params: (string | number)[] = [sanitizedQuery, ...filter.params, limit];
-    return db.query<FTSRow, (string | number)[]>(sql).all(...params);
+    const rows = db.query<FTSRow, (string | number)[]>(sql).all(...params);
+    outcomes?.set('keyword', true);
+    return rows;
   } catch (err) {
+    outcomes?.set('keyword', false);
     // FTS5 can throw on malformed queries despite sanitization — graceful degradation
     samsDebug.warn('search', 'FTS5 search error', { error: err instanceof Error ? err.message : String(err) });
     return [];
@@ -771,6 +1229,7 @@ function vec0Search(
   limit: number,
   includeArchived: boolean,
   filter: EntryFilterSql,
+  outcomes?: SearchListOutcomes<StateList>,
 ): { results: Map<number, { rank: number; distance: number }>; excludedInvalidVectorCount: number | null } {
   const results = new Map<number, { rank: number; distance: number }>();
   let excludedInvalidVectorCount: number | null = includeArchived ? 0 : null;
@@ -815,12 +1274,15 @@ function vec0Search(
        ORDER BY nearest.distance
        LIMIT ?`
     ).all(queryEmbedding, ...filter.params, knnK, limit)
-      .filter(row => isActiveEntryType(row.type));
+      .filter(row => filter.diagnosticOnly || (filter.replay ? typeof filter.replay.projections.get(row.rowid)?.type === 'string'
+        && isActiveEntryType(filter.replay.projections.get(row.rowid)!.type as string) : isActiveEntryType(row.type)));
 
     rows.forEach((r, idx) => {
       results.set(r.rowid, { rank: idx + 1, distance: r.distance });
     });
+    outcomes?.set('meaning', true);
   } catch (err) {
+    outcomes?.set('meaning', false);
     // vec0 not available — proceed without semantic search
     samsDebug.warn('search', 'vec0 search error', { error: err instanceof Error ? err.message : String(err) });
   }
@@ -828,13 +1290,14 @@ function vec0Search(
 }
 
 function searchPhaseBoost(tagsJson: string | null, section: string | null, phase: string | null): number {
-  if (phase) {
-    try {
-      const tags = tagsJson ? JSON.parse(tagsJson) : [];
-      if ((Array.isArray(tags) && tags.includes(phase))
-        || section === phase || (section && section.startsWith(phase + '/'))) return 1.3;
-    } catch { /* preserve the existing invalid-tags behavior */ }
-  }
+  // Blank phases are absent; a nonblank phase is compared literally, never trimmed.
+  if (phase === null || phase.trim() === '') return 1.0;
+  // A corrupt tag value cannot hide an independently matching section.
+  if (section === phase || section?.startsWith(phase + '/')) return 1.3;
+  try {
+    const tags = tagsJson ? JSON.parse(tagsJson) : [];
+    if (Array.isArray(tags) && tags.includes(phase)) return 1.3;
+  } catch { /* Invalid JSON has no tag match, just like buildSearchCTE's guarded branch. */ }
   return 1.0;
 }
 
@@ -856,6 +1319,8 @@ function importanceScoreSearch(
   currentPhase: string | null,
   input: SearchInput,
   config?: SamsConfig, // CP-050: in-memory decay authority (local path)
+  replay?: SearchReplay,
+  outcomes?: SearchListOutcomes<StateList>,
 ): ImportanceRow[] {
   try {
     // CP-050: local decay authority is the threaded in-memory config (DD-L3). Absent config
@@ -880,10 +1345,13 @@ function importanceScoreSearch(
       utility_prior_mean: decayConfig.utility_prior_mean,
     };
 
-    const cteSql = buildSearchCTE(cteParams);
+    // B0's importance source is inherently valid-only, even for include_archived requests.
+    // Its replay analogue is valid at call time; the other arms remain archive-aware.
+    const replayValidity = replay ? 'se.created_at <= $search_as_of AND (se.invalid_at IS NULL OR se.invalid_at > $search_as_of)' : undefined;
+    const cteSql = buildSearchCTE(cteParams, replayValidity, replay?.stateSource);
 
     // Keep every scoring parameter and the CTE intact; adapt only helper-owned eligibility.
-    const filter = namedEntryFilterSql(entryFilterSql(input));
+    const filter = namedEntryFilterSql(entryFilterSql(input, replay));
     const allParams: Record<string, any> = {
       $current_session_index: currentSessionIndex,
       $current_phase: currentPhase,
@@ -895,6 +1363,8 @@ function importanceScoreSearch(
       $utility_prior_strength: decayConfig.utility_prior_strength,
       $utility_prior_mean: decayConfig.utility_prior_mean,
       ...filter.params,
+      ...(replay ? { $search_as_of: replay.asOf } : {}),
+      ...(replay?.stateSourceParams ?? {}),
     };
 
     // Wrap the CTE in a subquery and apply filters.
@@ -909,8 +1379,10 @@ function importanceScoreSearch(
     `;
 
     const rows = db.query<ImportanceRow, Record<string, any>>(sql).all(allParams);
+    outcomes?.set('importance', true);
     return rows;
   } catch (err) {
+    outcomes?.set('importance', false);
     samsDebug.warn('search', 'Importance score search error', { error: err instanceof Error ? err.message : String(err) });
     return [];
   }
@@ -920,7 +1392,11 @@ function importanceScoreSearch(
  * Check if entry passes the filter criteria from SearchInput.
  * Updated CP-012: includes actor_type, actor_id, confidence_min, tags filters.
  */
-function passesFilters(entry: EntryRow, input: SearchInput): boolean {
+function passesFilters(entry: EntryRow, input: SearchInput, replay?: SearchReplay): boolean {
+  if (replay) {
+    if (!replay.byEntryId.has(entry.entry_id)) return false; // created after asOf
+    entry = projectedEntry(entry, replay);
+  }
   // CP-070 B-04: authoritative runtime narrowing of the DB-derived type, applied before any
   // FusionCandidate is constructed. The keyword and vector arms both join state_entries and
   // narrow eligibility in SQL (CP-070; CP-stm-080 C1b/C13), but every candidate, whichever arm
@@ -928,7 +1404,7 @@ function passesFilters(entry: EntryRow, input: SearchInput): boolean {
   if (!isActiveEntryType(entry.type)) return false;
 
   // Temporal filter (§5.2 step 4)
-  if (!input.include_archived && entry.invalid_at !== null) {
+  if (!input.include_archived && entry.invalid_at !== null && (!replay || entry.invalid_at <= replay.asOf)) {
     return false;
   }
 
@@ -956,7 +1432,7 @@ function passesFilters(entry: EntryRow, input: SearchInput): boolean {
   if (input.actor_id && entry.actor_id !== input.actor_id) return false;
 
   if (input.confidence_min !== undefined && input.confidence_min !== null) {
-    if (entry.confidence < input.confidence_min) return false;
+    if (entry.confidence === null || entry.confidence < input.confidence_min) return false;
   }
 
   // CP-012.05: Tags filter — AND semantics
@@ -1022,7 +1498,7 @@ function computeStaleness(modifiedAt: string): number {
   return Math.max(0, Math.floor((now - modified) / (1000 * 60 * 60 * 24)));
 }
 
-// ─── CP-029.01: Cross-Project State Entry Search Fan-Out ─────
+// ─── Address scope (C2 is called once, before ordinary search dispatch) ─────
 
 /**
  * Resolve which project IDs to fan-out to based on search input and federation DB.
@@ -1036,192 +1512,12 @@ function resolveRemoteProjects(
   federationDb: Database,
   localProjectId: string,
   input: SearchInput,
-): Array<{ id: string; path: string; db_relative: string }> {
-  // Fix 6: Empty array means explicitly no remote projects
-  if (input.project_ids && input.project_ids.length === 0) {
-    return [];
-  }
-
-  let projects: Array<{ id: string; path: string; db_relative: string }>;
-
-  if (input.project_ids && input.project_ids.length > 0) {
-    // CP-029.02: Targeted search — only named projects
-    const placeholders = input.project_ids.map(() => '?').join(',');
-    projects = federationDb.prepare(
-      `SELECT id, path, db_relative FROM projects WHERE active = 1 AND (id IN (${placeholders}) OR name IN (${placeholders}))`
-    ).all(...input.project_ids, ...input.project_ids) as typeof projects;
-  } else if (input.project_group) {
-    // CP-029.03: Group-based search — resolve group members
-    projects = federationDb.prepare(
-      `SELECT p.id, p.path, p.db_relative FROM projects p
-       JOIN project_group_members pgm ON p.id = pgm.project_id
-       JOIN project_groups pg ON pgm.group_id = pg.id
-       WHERE p.active = 1 AND pg.name = ?`
-    ).all(input.project_group) as typeof projects;
-  } else {
-    // All active federated projects
-    projects = federationDb.prepare(
-      'SELECT id, path, db_relative FROM projects WHERE active = 1'
-    ).all() as typeof projects;
-  }
-
-  // Exclude local project
-  return projects.filter(p => p.id !== localProjectId);
-}
-
-/**
- * Merge local search results with remote federated project results (CP-029.01).
- * For remote projects: opens sams.db readonly, runs FTS5-only or metadata-only search,
- * applies STATE_CROSS_PROJECT_MULTIPLIER (0.75), merges and re-sorts.
- *
- * Follows the established file_search fan-out pattern (files/search.ts).
- */
-function mergeWithRemoteStateResults(
-  localResults: SearchOutput,
-  _localDb: Database, // CP-050 (DD-L8): no longer reads a project_meta override — kept for call-site stability
-  input: SearchInput,
-  maxResults: number,
-  localProjectId: string,
-  federationDb: Database,
-): SearchOutput {
-  const remoteProjects = resolveRemoteProjects(federationDb, localProjectId, input);
-
-  // Accumulate all results with a sortScore for merged ranking
-  const allResults: Array<SearchResult & { sortScore: number }> = [];
-
-  // Add local results (multiplier 1.0)
-  for (const r of localResults.results) {
-    allResults.push({ ...r, sortScore: r.score ?? 0 });
-  }
-
-  // CP-050 (DD-L8): use the STATE_CROSS_PROJECT_MULTIPLIER constant directly. The former
-  // project_meta `cross_project_score_multiplier` override was an unused, untested seam
-  // (never set → always 0.75), absent from SamsConfig and the SPEC. Removing it restores
-  // symmetry with the file sibling (FILE_CROSS_PROJECT_MULTIPLIER, constant-only). Any
-  // orphan row is swept by the Change-3 cleanup DELETE.
-  const multiplier = STATE_CROSS_PROJECT_MULTIPLIER;
-
-  const localSearchInput: SearchInput = { ...input, cross_project: false, project_ids: undefined, project_group: undefined };
-
-  for (const project of remoteProjects) {
-    try {
-      const dbPath = join(project.path, project.db_relative);
-      if (!existsSync(dbPath)) continue;
-
-      const remoteDb = new Database(dbPath, { readonly: true });
-      try {
-        remoteDb.exec('PRAGMA busy_timeout = 2000');
-
-        // FTS5-only for remote projects (no vec0 semantic) or metadata-only
-        const remoteResults = (!input.query || input.query.trim() === '')
-          ? metadataOnlySearch(remoteDb, localSearchInput, maxResults, project.id)
-          : remoteKeywordSearch(remoteDb, localSearchInput, maxResults, project.id);
-
-        for (const r of remoteResults.results) {
-          const remoteScore = (r.score ?? 0) * multiplier;
-          allResults.push({
-            ...r,
-            project_id: project.id,
-            score: remoteScore || r.score,
-            sortScore: remoteScore,
-          });
-        }
-      } finally {
-        remoteDb.close();
-      }
-    } catch (err) {
-      samsDebug.warn('search', 'Cross-project search failed for remote project', {
-        projectId: project.id,
-        error: err instanceof Error ? err.message : String(err),
-      });
-      continue;
-    }
-  }
-
-  // Sort by sortScore DESC, project_id ASC (§5.4 — deterministic tie-breaking)
-  allResults.sort((a, b) => {
-    if (b.sortScore !== a.sortScore) return b.sortScore - a.sortScore;
-    return a.project_id < b.project_id ? -1 : a.project_id > b.project_id ? 1 : 0;
-  });
-
-  const totalMatches = allResults.length;
-  const limited = allResults.slice(0, maxResults);
-  const results: SearchResult[] = limited.map(({ sortScore, ...rest }) => rest);
-
-  return {
-    results,
-    total_matches: totalMatches,
-  };
-}
-
-/**
- * FTS5-only keyword search for remote projects (CP-029.01).
- * Simplified version that runs against a remote sams.db opened readonly.
- * No vec0, no importance_score CTE — just FTS5 + metadata filters + scoring.
- */
-function remoteKeywordSearch(
   db: Database,
-  input: SearchInput,
-  maxResults: number,
   projectId: string,
-): SearchOutput {
-  const query = input.query!;
-  const sanitizedQuery = sanitizeFTS5Query(query);
-  if (!sanitizedQuery) {
-    return { results: [], total_matches: 0 };
-  }
-
-  try {
-    const filter = entryFilterSql(input);
-
-    const sql = `
-      SELECT se.entry_id, se.type, se.section, se.title, se.content,
-             se.confidence, se.epistemic_status, se.modified_at,
-             bm25(state_entries_fts, ${FTS5_WEIGHTS.title}, ${FTS5_WEIGHTS.content}, ${FTS5_WEIGHTS.section}, ${FTS5_WEIGHTS.tags}, ${FTS5_WEIGHTS.triggers}) AS raw_bm25
-      FROM state_entries_fts fts
-      JOIN state_entries se ON se.id = fts.rowid
-      WHERE state_entries_fts MATCH ?
-        AND ${filter.predicates}
-      ORDER BY raw_bm25
-      LIMIT ?
-    `;
-
-    const params: (string | number)[] = [sanitizedQuery, ...filter.params, maxResults];
-    const rows = db.prepare(sql).all(...params) as Array<{
-      entry_id: string; type: string; section: string | null; title: string | null;
-      content: string; confidence: number; epistemic_status: string; modified_at: string;
-      raw_bm25: number;
-    }>;
-
-    // CP-070 B-04: narrow before ranking so a retired row cannot occupy a rank slot.
-    const results: SearchResult[] = rows.filter(row => isActiveEntryType(row.type)).map((row, idx) => {
-      // Simple score: 1/(K_FTS + rank) for a single-source RRF-like score
-      const score = 1.0 / (K_FTS + idx + 1);
-      return {
-        entry_id: row.entry_id,
-        type: row.type as EntryType,
-        section: row.section,
-        title: row.title,
-        content: row.content,
-        score,
-        highlight: generateHighlight(row.content, query),
-        project_id: projectId,
-        confidence: row.confidence,
-        staleness_days: computeStaleness(row.modified_at),
-      };
-    });
-
-    return {
-      results,
-      total_matches: results.length,
-    };
-  } catch (err) {
-    samsDebug.warn('search', 'Remote keyword search error', {
-      projectId,
-      error: err instanceof Error ? err.message : String(err),
-    });
-    return { results: [], total_matches: 0 };
-  }
+): Array<{ id: string; path: string; db_relative: string }> {
+  return resolveSearchScope(db, input, { project_id: projectId, project_uuid: localProjectId === projectId ? undefined : localProjectId }, federationDb)
+    .projects.filter(project => !project.home)
+    .map(project => ({ id: project.id, path: project.path!, db_relative: project.db_relative! }));
 }
 
 /**
@@ -1231,4 +1527,95 @@ function remoteKeywordSearch(
  */
 export function normalizeBM25(rawBm25: number): number {
   return Math.tanh(-rawBm25);
+}
+
+// ─── CP-stm-081 Stage 2: CC score combination (internal hook) ───
+
+/** The pre-registered grid (§4.3): a CC call outside it is a configuration error, not a tuning choice. */
+const CC_ALPHA_GRID: readonly number[] = [0.3, 0.5, 0.7];
+const CC_LAMBDA_GRID: readonly number[] = [0.5, 1];
+/** Meaning points rise linearly from 0 at the low cosine to 1 at the high one: fixed constants of the CC definition. */
+const CC_COSINE_LOW = 0.40;
+const CC_COSINE_HIGH = 0.80;
+
+/**
+ * Validate the CC profile before any I/O or embedding; undefined when the call is not CC.
+ * kappa must be a positive finite number (a calibration result, never a default); alpha and lambda members of the grid.
+ * CC takes no importance points and the trigger-phrase candidate source, so a tuning object that also asks for importance
+ * points or the importance candidate source contradicts it and is rejected rather than resolved either way.
+ */
+export function resolveCcProfile(tuning: Partial<SearchTuning> | undefined): CcProfile | undefined {
+  const raw: unknown = tuning?.cc;
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new Error('CC profile must be an object {alpha, lambda, kappa}');
+  const keys = Object.keys(raw).sort().join(',');
+  if (keys !== 'alpha,kappa,lambda') throw new Error(`CC profile must have exactly alpha, lambda and kappa (got ${keys})`);
+  const { alpha, lambda, kappa } = raw as Record<'alpha' | 'lambda' | 'kappa', unknown>;
+  if (typeof kappa !== 'number' || !Number.isFinite(kappa) || !(kappa > 0)) throw new Error(`CC kappa must be a positive finite number (got ${String(kappa)})`);
+  if (typeof alpha !== 'number' || !CC_ALPHA_GRID.includes(alpha)) throw new Error(`CC alpha must be one of ${CC_ALPHA_GRID.join(', ')} (got ${String(alpha)})`);
+  if (typeof lambda !== 'number' || !CC_LAMBDA_GRID.includes(lambda)) throw new Error(`CC lambda must be one of ${CC_LAMBDA_GRID.join(', ')} (got ${String(lambda)})`);
+  if (tuning?.importanceCredit === true || tuning?.candidateSource === 'importance') {
+    throw new Error("CC contradicts importanceCredit true / candidateSource 'importance': CC has no importance points and uses the trigger-phrase source");
+  }
+  return { alpha, lambda, kappa };
+}
+
+/**
+ * What CC reads from one candidate: its list memberships (decided by the candidate's own list rank, never by whether a vector is
+ * stored or a value is missing) and the values those lists supply.
+ */
+export interface CcInput {
+  keywordMember: boolean;
+  rawBm25: number | null;
+  vectorMember: boolean;
+  cosine: number | null;
+}
+
+/** S: the true cosine of a meaning-list member mapped from [0.40, 0.80] onto [0, 1]; every other candidate earns 0. A member without a usable cosine stops the call. */
+export function ccSimilarity(vectorMember: boolean, cosine: number | null): number {
+  if (!vectorMember) return 0;
+  if (cosine === null || !Number.isFinite(cosine)) throw new Error(`CC: meaning-list member with unusable cosine ${String(cosine)}`);
+  return Math.min(1, Math.max(0, (cosine - CC_COSINE_LOW) / (CC_COSINE_HIGH - CC_COSINE_LOW)));
+}
+
+/** b = -raw_bm25 for a keyword-list member and 0 for any other candidate. A member without a usable BM25 value stops the call. */
+export function ccKeywordB(keywordMember: boolean, rawBm25: number | null): number {
+  if (!keywordMember) return 0;
+  if (rawBm25 === null || !Number.isFinite(rawBm25) || rawBm25 > 0) throw new Error(`CC: keyword-list member with unusable raw_bm25 ${String(rawBm25)}`);
+  return rawBm25 === 0 ? 0 : -rawBm25;
+}
+
+/** L = 1 - exp(-b / kappa). */
+export function ccKeywordL(b: number, kappa: number): number {
+  return 1 - Math.exp(-b / kappa);
+}
+
+/** relevance = alpha x S + (1 - alpha) x L. */
+export function ccRelevance(alpha: number, s: number, l: number): number {
+  return alpha * s + (1 - alpha) * l;
+}
+
+/** The CC components of one candidate; final = relevance x preferenceProduct ^ lambda. */
+export function ccScoreParts(cc: CcProfile, input: CcInput, preferenceProduct: number): CcScoringBreakdown {
+  const s = ccSimilarity(input.vectorMember, input.cosine);
+  const b = ccKeywordB(input.keywordMember, input.rawBm25);
+  const l = ccKeywordL(b, cc.kappa);
+  const relevance = ccRelevance(cc.alpha, s, l);
+  const power = Math.pow(preferenceProduct, cc.lambda);
+  return {
+    similarity_s: s, keyword_b: b, keyword_l: l, kappa: cc.kappa, alpha: cc.alpha, lambda: cc.lambda,
+    relevance, preference_product: preferenceProduct, preference_power: power, final: relevance * power,
+  };
+}
+
+/** The base of the lambda power: type setting, negative-feedback dampening, effective confidence, status; the order rank fusion applies them. */
+function ccPreferenceProduct(typeBoost: number, negativeFeedbackCount: number, effConf: number, statusMult: number): number {
+  let product = typeBoost;
+  if (negativeFeedbackCount > 0) product = applyNegativeDampening(product, negativeFeedbackCount);
+  return product * effConf * statusMult;
+}
+
+/** Legacy CP-stm-081 diagnostic: a keyword-only neutral candidate's CC relevance. No production caller after CP-stm-083. */
+export function ccRemoteRelevance(cc: CcProfile, rawBm25: number): number {
+  return ccScoreParts(cc, { keywordMember: true, rawBm25, vectorMember: false, cosine: null }, 1).final;
 }

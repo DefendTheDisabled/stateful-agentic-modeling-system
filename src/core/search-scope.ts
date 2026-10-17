@@ -1,0 +1,173 @@
+/** CP-stm-083: one scope contract for state and file search; no writable target opener. */
+import { Database } from 'bun:sqlite';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { loadExtensions } from './database.js';
+import type { SearchSources, SearchNotSearched, SearchIgnored } from '../types.js';
+
+export interface SearchScopeInput {
+  cross_project?: boolean;
+  project_ids?: string[];
+  project_group?: string;
+}
+
+/** Root is caller-supplied only. A legacy display ID never supplies a root. */
+export interface SearchHomeContext {
+  project_id: string;
+  project_uuid?: string;
+  root?: string;
+}
+
+export interface SearchProject {
+  id: string;
+  name: string;
+  home: boolean;
+  given: string;
+  path?: string;
+  db_relative?: string;
+  /** Home rows retain their display ID; remote rows carry the registry UUID. */
+  result_id: string;
+  root?: string;
+}
+
+export interface SearchScope {
+  mode: 'local' | 'named' | 'all';
+  report: boolean;
+  projects: SearchProject[];
+  not_searched: SearchNotSearched[];
+  ignored: SearchIgnored[];
+}
+
+interface Registration { id: string; name: string; path: string; db_relative: string }
+
+/** Cheap precedence decision, including the cases that preserve the old local output shape. */
+export function searchScopeMode(input: SearchScopeInput): Pick<SearchScope, 'mode' | 'report'> {
+  if (input.cross_project === false) return { mode: 'local', report: !!(input.project_ids?.length || input.project_group) };
+  if (input.project_ids?.length === 0) return { mode: 'local', report: !!(input.cross_project || input.project_group) };
+  if (input.project_ids?.length || input.project_group) return { mode: 'named', report: true };
+  if (input.cross_project) return { mode: 'all', report: true };
+  return { mode: 'local', report: false };
+}
+
+export function resolveSearchScope(
+  db: Database, input: SearchScopeInput, home: SearchHomeContext, federationDb?: Database | null,
+): SearchScope {
+  const decision = searchScopeMode(input);
+  const scope: SearchScope = { ...decision, projects: [], not_searched: [], ignored: [] };
+  let uuid = home.project_uuid ?? home.project_id;
+  let localName = home.project_id;
+  // Missing metadata on a damaged/old database must not prevent list-level error disclosure.
+  try {
+    const rows = db.query<{ key: string; value: string }, []>(
+      "SELECT key, value FROM project_meta WHERE key IN ('project_uuid', 'project_name', 'project_id')",
+    ).all();
+    uuid = home.project_uuid ?? rows.find(row => row.key === 'project_uuid')?.value ?? uuid;
+    localName = rows.find(row => row.key === 'project_name')?.value
+      ?? rows.find(row => row.key === 'project_id')?.value ?? localName;
+  } catch { /* The search arms classify an unreadable home database. */ }
+  const own: SearchProject = {
+    id: uuid, name: home.project_id, home: true, given: home.project_id, result_id: home.project_id,
+    ...(home.root === undefined ? {} : { root: home.root }),
+  };
+  if (input.cross_project === false) {
+    for (const given of input.project_ids ?? []) scope.ignored.push({ given, reason: 'cross_project_false' });
+    if (input.project_group) scope.ignored.push({ given: input.project_group, reason: 'cross_project_false' });
+  } else if (input.project_ids !== undefined && input.project_group) {
+    scope.ignored.push({ given: input.project_group, reason: 'project_ids_given' });
+  }
+  if (scope.mode === 'local') {
+    scope.projects.push(own);
+    return scope;
+  }
+
+  const registrations = federationDb
+    ? federationDb.query<Registration, []>('SELECT id, name, path, db_relative FROM projects WHERE active = 1 ORDER BY id').all()
+    : [];
+  const homeRegistration = registrations.find(project => project.id === uuid);
+  if (homeRegistration) own.name = homeRegistration.name;
+  const aliases = new Set([uuid, home.project_id, localName, ...(homeRegistration ? [homeRegistration.name] : [])]);
+  const selected = new Set<string>();
+  function add(project: SearchProject): void {
+    if (selected.has(project.id)) return;
+    selected.add(project.id);
+    scope.projects.push(project);
+  }
+  function projectOf(registration: Registration, given: string): SearchProject {
+    return registration.id === uuid ? { ...own, given } : {
+      ...registration, home: false, given, result_id: registration.id, root: registration.path,
+    };
+  }
+  if (scope.mode === 'all') {
+    add(own);
+    if (!federationDb) scope.not_searched.push({ given: '*', reason: 'no_federation' });
+    for (const registration of registrations) add(projectOf(registration, registration.name));
+    return scope;
+  }
+  if (input.project_ids?.length) {
+    for (const given of input.project_ids) {
+      const matches = registrations.filter(project => project.id === given || project.name === given)
+        .map(project => projectOf(project, given));
+      if (aliases.has(given) && !matches.some(project => project.home)) matches.push({ ...own, given });
+      matches.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+      if (!matches.length) scope.not_searched.push({ given, reason: federationDb ? 'unresolved' : 'no_federation' });
+      for (const project of matches) add(project);
+    }
+  } else if (!federationDb) {
+    scope.not_searched.push({ given: input.project_group!, reason: 'no_federation' });
+  } else {
+    const members = federationDb.query<{ project_id: string }, [string]>(`
+      SELECT pgm.project_id FROM project_group_members pgm
+      JOIN project_groups pg ON pg.id = pgm.group_id WHERE pg.name = ?
+    `).all(input.project_group!);
+    const ids = new Set(members.map(row => row.project_id));
+    const matches = registrations.filter(project => ids.has(project.id));
+    if (!matches.length) scope.not_searched.push({ given: input.project_group!, reason: 'unresolved' });
+    for (const registration of matches) add(projectOf(registration, input.project_group!));
+  }
+  return scope;
+}
+
+/** Identity for a project that could not be searched; never an absence claim. */
+export function searchProjectFailure(project: SearchProject, reason: 'unavailable' | 'error'): SearchNotSearched {
+  return { given: project.given, project_id: project.id, project: project.name, reason };
+}
+
+export function searchSources<K extends string, L extends string>(scope: SearchScope): SearchSources<K, L> {
+  return {
+    mode: scope.mode, searched: [],
+    ...(scope.not_searched.length ? { not_searched: [...scope.not_searched] } : {}),
+    ...(scope.ignored.length ? { ignored: scope.ignored } : {}),
+  };
+}
+
+/** Per-call read-only lease. Does not create, migrate, cache, or use openTargetDb. */
+export function openSearchProject(project: SearchProject): { db: Database; vecLoaded: boolean } | null {
+  const path = join(project.path!, project.db_relative!);
+  if (!existsSync(path)) return null;
+  const db = new Database(path, { readonly: true });
+  try {
+    db.exec('PRAGMA busy_timeout = 2000');
+    return { db, vecLoaded: loadExtensions(db).vecLoaded };
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+/** A missing or differently sized table means the arm did not run, not an arm failure. */
+export function searchVectorTableUsable(
+  db: Database, table: 'vec_state_entries' | 'vec_project_files', dimensions: number, vecLoaded = true,
+): boolean {
+  if (!vecLoaded) return false;
+  try {
+    db.query('SELECT vec_version()').get();
+    const row = db.query<{ sql: string }, [string, string]>('SELECT sql FROM sqlite_master WHERE type = ? AND name = ?')
+      .get('table', table);
+    const column = table === 'vec_state_entries' ? 'content_embedding' : 'chunk_embedding';
+    const size = row?.sql.match(new RegExp(`${column}\\s+float\\s*\\[\\s*(\\d+)\\s*\\]`, 'i'))?.[1];
+    return Number(size) === dimensions;
+  } catch { return false; }
+}
+
+/** Ran lists only: a healthy zero-hit arm is true, a skipped arm has no entry. */
+export type SearchListOutcomes<L extends string> = Map<L, boolean>;

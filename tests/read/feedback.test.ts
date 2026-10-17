@@ -796,7 +796,9 @@ describe('CP-070: rating quarantine and coactivation filtering', () => {
       entry_id: 'retired-fb-1',
       useful_score: 0.8,
       retrieval_mode: 'search',
-    }, mockSession)).toThrow(/retired \(inactive\) state entry/);
+    // CP-stm-084 A1 makes a quarantined physical row semantically not-found.
+    // The unchanged counter/entry assertions below still establish the no-side-effect floor.
+    }, mockSession)).toThrow(/Entry not found/);
 
     // Target utility/access fields, retrieval_feedback, coactivation_pairs, and the backup
     // change counter all remain untouched — the rejection precedes the transaction.

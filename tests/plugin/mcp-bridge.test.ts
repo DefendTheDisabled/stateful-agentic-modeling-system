@@ -215,6 +215,22 @@ describe('CP-070: definition-handler type validation and scaffold preservation',
     expect(names).toContain('sams_get_context');
   });
 
+  test('CP-stm-085 P20: sams_get_context descriptions state the snapshot assembly and its separate allotments', () => {
+    const definition = tool('sams_get_context');
+    const properties = (definition.inputSchema as any).properties;
+    expect(definition.description).toBe(
+      'Assemble the session-start snapshot JSON: held model, recent changes and a separate ranked index. Does not register a new agent tool.',
+    );
+    expect(properties.max_tokens.description).toBe(
+      'Per-call override of the advisory held-model/recent-changes allotment; the index keeps its separate configured allotment. Not a hard whole-block maximum.',
+    );
+    expect(properties.user_prompt.description).toBe("Message used for the ranked index's opening-match signal");
+    expect(properties.session_id.description).toBe('Session ID for start delivery accounting and compatibility boundary metadata');
+    expect(properties.include_archived.description).toBe(
+      'Compatibility input; does not admit ARCHIVE entries to current-entry start selection',
+    );
+  });
+
   test('C-01: startMCPBridge is a definitions-only compatibility alias', () => {
     const viaAlias = startMCPBridge(wDeps);
     const direct = createMCPTools(wDeps);

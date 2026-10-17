@@ -4,7 +4,7 @@
  *   validate → defaults → hash → embed → AUDN → create/reinforce/suggest
  *
  * ⚠ embedDocument() MUST complete BEFORE BEGIN IMMEDIATE transaction (HM-02-001)
- * ⚠ compact_summary is ALWAYS system-generated (HM-02-008)
+ * ⚠ Short-entry passthrough precedes optional agent summaries (CP-stm-084)
  * ⚠ Hash-first AUDN — skip embedding on exact hash match (HM-02-002)
  * ⚠ foundational auto-default is app logic (constraint, project_state → 1) (HM-02-005)
  */
@@ -24,16 +24,19 @@ import {
 } from '../constants.js';
 import { ValidationError } from '../errors.js';
 import { normalizeForHashing } from '../injection/anti-feedback.js';
-import { resolveEntryIds } from '../read/tools.js';
+import { requireEntryId } from '../read/tools.js';
 import { checkAUDN, type AUDNDecision } from './audn.js';
 import { porterStem } from '../utils/porter.js';
 import { samsDebug } from '../core/debug.js';
+import { readSessionCounter } from '../core/session-clock.js';
 
 interface WritePipelineOptions {
   /** System-generated only after writeEntry has resolved a genuine target route. */
   crossProjectRouting?: {
     sourceProjectId?: string;
     sourceExecutorSessionId?: string;
+    sourceSessionIndex: number | null;
+    isForeignProject: boolean;
   };
 }
 
@@ -90,7 +93,7 @@ export async function processWritePipeline(
 
   let sourceId: number | null = null;
   if (input.source_entry_id) {
-    const [resolved] = resolveEntryIds(db, [input.source_entry_id]);
+    const resolved = requireEntryId(db, input.source_entry_id, 'source_entry_id', input.target_project);
     const sourceRow = db.query<{ id: number; type: string }, [string]>(
       `SELECT id, type FROM state_entries WHERE entry_id = ?`
     ).get(resolved);
@@ -141,9 +144,9 @@ export async function processWritePipeline(
   }
 
   // ─── Step 6: Compact summary generation (§4.2 Step 6, CP-026) ─
-  const isPassthrough = estimatedTokens <= COMPACT_SUMMARY_PASSTHROUGH_TOKENS;
-  const compactSummary = isPassthrough ? input.content : generateCompactSummary(input.content);
-  const summarySource = isPassthrough ? 'content_passthrough' : 'extractive';
+  const summary = chooseCompactSummary(input.content, input.compact_summary);
+  const compactSummary = summary.summary;
+  const summarySource = summary.source;
 
   // ─── Step 7: Compute content_hash (§4.2 Step 7) ──────────────
   const normalized = normalizeForHashing(input.content);
@@ -203,6 +206,7 @@ export async function processWritePipeline(
     return {
       entry_id: '', // No entry created
       action: 'MERGE_SUGGESTED',
+      similar_entries: audnDecision.similar_entries,
       similar_entry: {
         entry_id: audnDecision.matchedEntryEntryId!,
         title: audnDecision.matchedEntryTitle,
@@ -235,6 +239,9 @@ export async function processWritePipeline(
     if (crossProjectRouting.sourceExecutorSessionId) {
       metadata.source_executor_session_id = crossProjectRouting.sourceExecutorSessionId;
     }
+    if (crossProjectRouting.sourceSessionIndex !== null) {
+      metadata.source_session_index = crossProjectRouting.sourceSessionIndex;
+    }
     metadata.cross_project = true;
   }
 
@@ -262,8 +269,11 @@ export async function processWritePipeline(
       ?? 'unknown';
     const entryId = `${projectIdentity}:${newSeq}`;
 
-    // Get session_index from session context or project_meta
-    const sessionIndex = sessionContext?.session_index ?? null;
+    // Foreign writes observe the target clock inside this transaction. Local and
+    // self-targeted writes retain the caller's number, including resumed sessions.
+    const sessionIndex = crossProjectRouting?.isForeignProject
+      ? readSessionCounter(db)
+      : crossProjectRouting ? crossProjectRouting.sourceSessionIndex : sessionContext?.session_index ?? null;
 
     // INSERT into state_entries
     const insertStmt = db.prepare(
@@ -379,7 +389,8 @@ export async function processWritePipeline(
       entry_id: entryId,
       action: 'CREATE',
       similar_entry: null,
-      compact_summary_status: isPassthrough ? 'content_passthrough' as const : 'pending' as const,
+      compact_summary_status: summary.status,
+      warnings: summary.warnings,
     };
   } catch (err) {
     db.exec('ROLLBACK');
@@ -667,6 +678,9 @@ export function compactSummaryRejectionReason(summary: string | undefined, conte
     return `compact_summary too short (min ${COMPACT_SUMMARY_MIN_CHARS} chars)`;
   }
   const trimmed = summary.trim();
+  if (trimmed.length > COMPACT_SUMMARY_MAX_CHARS) {
+    return `compact_summary is ${trimmed.length} characters; the limit is 600. It was not stored or shortened.`;
+  }
   if (trimmed.length >= contentLength) {
     return `compact_summary must be shorter than the entry content (${contentLength} chars)`;
   }
@@ -680,12 +694,23 @@ export function compactSummaryRejectionReason(summary: string | undefined, conte
  */
 export function validateCompactSummary(summary: string | undefined, contentLength: number): string | null {
   if (compactSummaryRejectionReason(summary, contentLength)) return null;
-  const trimmed = summary!.trim();
-  if (trimmed.length <= COMPACT_SUMMARY_MAX_CHARS) return trimmed;
-  // Truncate at last word boundary before max chars
-  const truncated = trimmed.slice(0, COMPACT_SUMMARY_MAX_CHARS);
-  const lastSpace = truncated.lastIndexOf(' ');
-  return (lastSpace > 400 ? truncated.slice(0, lastSpace) : truncated) + '...';
+  return summary!.trim();
+}
+
+/** Shared creation-time summary disposition; never alter rejected authored text. */
+export function chooseCompactSummary(content: string, supplied?: string): {
+  summary: string; source: 'content_passthrough' | 'agent_generated' | 'extractive';
+  status: 'content_passthrough' | 'agent_generated' | 'pending'; warnings?: string[];
+} {
+  if (Math.ceil(content.length / 4) <= COMPACT_SUMMARY_PASSTHROUGH_TOKENS) {
+    return { summary: content, source: 'content_passthrough', status: 'content_passthrough',
+      warnings: supplied === undefined ? undefined : ['compact_summary not stored: the entry is short enough to be its own summary.'] };
+  }
+  const valid = validateCompactSummary(supplied, content.length);
+  if (valid !== null) return { summary: valid, source: 'agent_generated', status: 'agent_generated' };
+  return { summary: generateCompactSummary(content), source: 'extractive', status: 'pending',
+    warnings: supplied === undefined ? undefined
+      : [`compact_summary not stored: ${compactSummaryRejectionReason(supplied, content.length)} SAMS stored an extract awaiting an agent summary.`] };
 }
 
 /**
@@ -697,24 +722,21 @@ function generateCompactSummary(content: string): string {
   const words = content.split(/\s+/);
   if (words.length <= 100) return content;
 
-  // Extract complete sentences up to ~100 words
-  const sentences = content.match(/[^.!?]+[.!?]+/g) || [content];
-  let summary = '';
+  // Offsets preserve punctuation inside tokens and meaningful whitespace. A boundary is
+  // sentence punctuation followed by whitespace/end, not a dot inside a version or filename.
+  const boundaries = [...content.matchAll(/[.!?]+(?=\s|$)/g)];
+  if (!boundaries.length) return content;
+  let end = 0;
   let wordCount = 0;
-
-  for (const sentence of sentences) {
+  for (const boundary of boundaries) {
+    const nextEnd = boundary.index! + boundary[0].length;
+    const sentence = content.slice(end, nextEnd);
     const sentenceWords = sentence.trim().split(/\s+/).length;
-    if (wordCount + sentenceWords > 100 && summary.length > 0) break;
-    summary += (summary.length > 0 ? ' ' : '') + sentence.trim();
+    if (wordCount + sentenceWords > 100 && end > 0) break;
+    end = nextEnd;
     wordCount += sentenceWords;
   }
-
-  // If no complete sentence found, truncate to ~200 chars
-  if (summary.length === 0) {
-    return content.substring(0, 200).trim();
-  }
-
-  return summary;
+  return content.slice(0, end);
 }
 
 /**

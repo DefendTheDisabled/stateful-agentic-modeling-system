@@ -88,13 +88,17 @@ describe('CP-066 OpenCode/scaffold-definition sams_sql parity', () => {
     return { open, mcp, ctx };
   }
 
-  test('public property sets stay unchanged while descriptions name the narrow exception', () => {
+  test('public property sets retain manifest keys plus CP084 selectors/attribution while descriptions name the narrow exception', () => {
     const { open, mcp } = surfaces();
     expect(Object.keys(open.args).sort()).toEqual([
       'affected_entry_ids',
       'max_rows',
       'mode',
+      'on_behalf_of_actor_id',
+      'on_behalf_of_actor_type',
+      'on_behalf_of_session_id',
       'params',
+      'project',
       'query',
       'reason',
       'target',
@@ -103,7 +107,11 @@ describe('CP-066 OpenCode/scaffold-definition sams_sql parity', () => {
     const schema = mcp.inputSchema as any;
     expect(Object.keys(schema.properties).sort()).toEqual([
       'mode',
+      'on_behalf_of_actor_id',
+      'on_behalf_of_actor_type',
+      'on_behalf_of_session_id',
       'params',
+      'project',
       'query',
       'reason',
       'target',

@@ -1,6 +1,11 @@
 # SAMS v0.21.1 — Implementation Hazard Map
 Author: Principal-Partner 2026-03-13
-Edited by: Partner-GPT 2026-10-11T18:49-05:00 — CP-stm-082 audit C3/revised D4: all backup-copy statuses become pending after wholesale vector cleanup; current active-type regeneration stays bounded and source/unique data stay preserved. Remove the false-complete archived-copy exception.
+Edited by: Partner-Opus 2026-10-13T20:50-05:00 — CP-stm-081 final: HM-03-006 search's clamped retrieval strength beside Mode 1's (C9; complete session-plus-calendar distance, re-audit R2); HM-04-002 native sams_search line layout (C8)
+Edited by: Partner-GPT 2026-10-13T22:35-05:00 — CP-stm-083 C3/C6: own-score scope/merge and distinct query/metadata tie rules; readonly target context and truthful source status; CP-081 clamp/layout preserved
+Edited by: Partner-GPT 2026-10-14T22:17-05:00 — scope old automatic-injection hazards to legacy helpers while preserving search-specific guidance
+Edited by: Partner-GPT 2026-10-15T03:22-05:00 — integration-2 preserves CP-stm-083's search hazards and CP-stm-085's limited legacy-injection qualification; no hazard-body rewrite.
+
+**Session-start scope (CP-stm-085).** Hazards below concerning scored full-body fill, content-gate/MMR selection, per-tier caps or private reintroduction concern retained legacy helpers/older starts, not the new automatic selector. The retained injection scorer now bounds retrieval strength and falls back to calendar distance when its chosen session anchor is unavailable; old unclamped-Mode-1 comparisons are historical. Current selector hazards instead follow SPEC §5.5 (head union, leases and firm Index fitting), §6.4 (global yield) and §6.5/§2.7 (selection and delivery). Preserve the separate CP-stm-081 search rules; this scoped note is not a blanket retirement or a new audit of every old hazard.
 
 ---
 
@@ -228,7 +233,7 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Discovered**: CP-001.03 / Assessment 1 (unanimous)
 - **Trap**: Using pure calendar-time Ebbinghaus decay
 - **Wrong**: `retrieval_strength = exp(-days_since / stability)` — calendar days only
-- **Right**: `effective_distance = W_SESSION × session_distance + W_CALENDAR × LN(1 + days)` then `retrieval_strength = MAX(0.05, EXP(-effective_distance / stability))` with W_SESSION=1.0, W_CALENDAR=0.3
+- **Right**: `effective_distance = W_SESSION × session_distance + W_CALENDAR × LN(1 + days)` then `retrieval_strength = MAX(0.05, EXP(-effective_distance / stability))` with W_SESSION=1.0, W_CALENDAR=0.3. In search's importance list (`buildSearchCTE`) clamp the complete effective distance - the whole session-plus-calendar `CASE`, every branch - first: `EXP(-MAX(0, effective_distance) / stability)`, at most 1, because cross-project writes stored session indices above the target's counter, which can make the combined distance negative so that the unclamped value grows without bound (CP-stm-081 C9). Calendar aging can turn such an entry's distance positive, and its strength below 1, before the counter passes the stored index. Mode 1 (`buildScoringCTE`) is unclamped; CP-stm-085 bounds its own.
 - **Why**: Agents don't forget continuously like humans — context loss is discrete at session boundaries. A weekend with no sessions doesn't degrade state. Calendar time matters secondarily (deadlines, project phases).
 
 ### HM-03-007: Stability uses avg_session_gap, not avg_useful_spacing_days
@@ -264,28 +269,28 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Why**: Laplace smoothing prevents zero-confidence entries from having zero activation (floor 0.025) and prevents certainty (cap 0.975). No exemptions anywhere — including activation scoring.
 
 ### HM-03-011: Phase matching uses json_each, not LIKE substring
-- **Spec**: §6.2 (phase_boost CTE)
+- **Spec**: §6.2 (phase_boost CTE; *Search-path phase match*)
 - **Discovered**: CP-005.12 / Assessment 4
 - **Trap**: Using SQL LIKE for phase matching against tags JSON array
 - **Wrong**: `sc.tags LIKE '%' || :current_phase || '%'` — 'act' matches 'active_context', 'contract', etc.
-- **Right**: `EXISTS (SELECT 1 FROM json_each(sc.tags) jt WHERE jt.value = :current_phase) OR sc.section = :current_phase OR sc.section LIKE :current_phase || '/%'`
-- **Why**: Tags is a JSON array column. Substring matching produces false positives. Must use exact JSON element match via `json_each()`.
+- **Right**: `EXISTS (SELECT 1 FROM json_each(sc.tags) jt WHERE jt.value = :current_phase) OR sc.section = :current_phase OR sc.section LIKE :current_phase || '/%'` (Mode 1, unchanged). The search path (CP-stm-081) first requires a phase that is not blank after trimming, then: `CASE WHEN json_valid(sc.tags) THEN CASE WHEN json_type(sc.tags) = 'array' THEN EXISTS (SELECT 1 FROM json_each(sc.tags) jt WHERE jt.type = 'text' AND jt.value = $current_phase COLLATE BINARY) ELSE 0 END ELSE 0 END OR sc.section = $current_phase COLLATE BINARY OR instr(sc.section, $current_phase || '/') = 1`; `searchPhaseBoost` mirrors it for the breakdown.
+- **Why**: Tags is a JSON array column. Substring matching produces false positives. Must use exact JSON element match via `json_each()`. In the search path, `json_each()` over malformed tags would raise an error rather than miss, and `LIKE` treats `%` and `_` in a phase as wildcards and ignores ASCII case; the guard lets a corrupt tag value give no tag match without hiding a matching section, and compares the phase literally.
 
 ### HM-03-012: Deterministic tie-breaking in ALL sort surfaces
 - **Spec**: §6.2
 - **Discovered**: CP-006.06, CP-007.06 / Assessments 5-6
 - **Trap**: Omitting tie-breaking from SQL ORDER BY clauses
 - **Wrong**: `ORDER BY base_score DESC` — non-deterministic when scores are equal
-- **Right**: `ORDER BY base_score DESC, modified_at DESC, entry_id ASC` (add `project_id ASC` between modified_at and entry_id for cross-project)
-- **Why**: CP-006.06 added the rule as prose but CP-007.06 had to propagate it to all SQL and pseudocode surfaces. Must appear in: injection ranking, search ranking, available-state index, activation top-N, cross-project merge.
+- **Right**: Own state ranking uses `ORDER BY base_score DESC, modified_at DESC, entry_id ASC` (search uses final score); own file ties keep insertion order. Cross-project query pages merge by each project's final score DESC, then scope position, then its own row order. Cross-project metadata pages use `modified_at DESC`, project ID, entry ID (CP-stm-083 C4), stripping the timestamp sort key before return.
+- **Why**: Different sorts preserve different contracts. Replacing scope-position ties with project-ID ties changes the caller's named-query order; project-first blank-query sorting hides newer remote state. CP-006/007 established deterministic ties; CP-stm-083 defines their cross-project forms.
 
 ### HM-03-013: Cross-project merge — score-based, NOT second RRF
-- **Spec**: §5.4 (L2369–2374)
-- **Discovered**: CP-006.07 / Assessment 5
-- **Trap**: Applying a second RRF fusion pass across project result lists
-- **Wrong**: RRF-merging per-project results (re-ranking by position)
-- **Right**: `cross_project_score = local_final_score × project_multiplier` (1.0 for current, 0.75 for others). Order by cross_project_score DESC.
-- **Why**: Second RRF destroys each project's internal ranking fidelity. Score-based merge preserves local ranking quality.
+- **Spec**: §5.4 step 3 (merge contract)
+- **Discovered**: CP-006.07 / Assessment 5; CP-stm-083 supersedes CP-stm-081 C4's transitional remote keyword contract
+- **Trap**: Re-fusing project lists, retaining a remote discount, or borrowing the caller's state-scoring clock/configuration.
+- **Wrong**: A second RRF; a home-score boost or remote × 0.75; target importance calculated at the caller's session counter; a cached writable/migrating target opener on the search path.
+- **Right**: Shared scope precedence for state/files; every scoped project runs its own applicable pipeline. Other projects use a per-call read-only connection (not `openTargetDb`); home uses its ordinary supplied connection and caller's context. State targets use their stored session counter, phase and decay settings. Merge top N by own final score, position, native order, without rescaling. File sync stays keyword-only; async embeds once for every selected project. `sources` distinguishes absent/mismatched vectors, failed lists and unread projects; roots are supplied, not guessed.
+- **Why**: Own-pipeline equality is checkable, while corpus-relative scores are not proven comparable relevance measures. The provisional merge may exclude a scoped project's rows; `sources` records the search, never an absence proof. The caller's session clock is not a target-project clock.
 
 ---
 
@@ -304,7 +309,7 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Discovered**: CP-005.17 / Assessment 4; corrected by CP-070
 - **Trap**: Inventing a `<sams:retrieved>` envelope at any layer
 - **Wrong**: A tool implementation, plugin layer, or harness applies `<sams:retrieved>` wrapping to search/get results
-- **Right**: `sams_search` and `sams_get_state` return clean JSON and remain ordinary tool outputs in conversation context. No layer emits `<sams:retrieved>`; SAMS neither applies nor requires an envelope for retrieval results.
+- **Right**: `sams_search` and `sams_get_state` return clean JSON and remain ordinary tool outputs in conversation context. No layer emits `<sams:retrieved>`; SAMS neither applies nor requires an envelope for retrieval results. The native `sams_search` text lays that JSON out with every member except `results` first and one result per line (`plugin/search-output.ts`, CP-stm-081 C8), so OpenCode's whole-line preview of a long output keeps the counts and leading results; the parsed value is unchanged, and the MCP bridge returns the object.
 - **Why**: The envelope never existed in production. Retrieval results are the agent's chosen working material, managed by their value to the work ahead rather than by their SAMS origin.
 
 ### HM-04-003: FTS5 query sanitization is MUST, not SHOULD
@@ -346,6 +351,22 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Wrong**: `retrieval_mode: "injection"` or `"explicit"` — CHECK constraint violation
 - **Right**: `retrieval_mode: "context" | "search" | "activation" | "direct_get"` — matches the retrieval_feedback table CHECK
 - **Why**: The original tool enum had `injection`/`explicit`, but the table CHECK had `context`/`direct_get`. Any rating with the old values would fail.
+
+### HM-04-008: A whole-query entry ID routes through resolveActiveStateEndpoint, never resolveEntryIds
+- **Spec**: §5.2 (whole-query entry-ID address), §5.1 (result shape)
+- **Discovered**: CP-stm-081 C2 (measured: `resolveEntryIds` rewrote foreign prefixes to the local project)
+- **Trap**: Resolving a whole-query ID with `resolveEntryIds`, or treating any ID-looking text as an address
+- **Wrong**: `resolveEntryIds(db, [query])` — it rewrites any non-UUID prefix to the local project's UUID, so `other-project:12` silently becomes local entry 12; matching IDs inside mixed text
+- **Right**: Only a query matching `^\s*(["']?)([^\s:"']+):(\d+)\1\s*$` is an address. Route it through `resolveActiveStateEndpoint` (fails closed on missing, ambiguous, inactive-type or unavailable endpoints). Accept a remote endpoint only for a cross-project request whose remote scope includes that project. Check the request's filters with invalidated rows permitted. Return the one entry (`score: 1`, `total_matches: 1`, no breakdown, no fan-out); in every other case continue with the ordinary search, unchanged.
+- **Why**: Resolving a foreign prefix to a different project's entry (what `resolveEntryIds` does) returns the wrong entry under the ID asked for: a silent wrong answer. Falling through to the ordinary search when the ID does not resolve, is out of scope or fails the filters is intended; a caller tells the two apart by the returned `entry_id`.
+
+### HM-04-009: superseded_by is the current replacement, determined or omitted
+- **Spec**: §5.1 (status fields)
+- **Discovered**: CP-stm-081 C5
+- **Trap**: Reporting the immediate successor, counting a supersede's two links as two successors, following derivation lineage, or guessing a tip
+- **Wrong**: `superseded_by = (SELECT entry_id FROM state_entries WHERE supersedes_id = :id)`; using every `state_lineage` row as a replacement; returning a tip that is invalidated or of an inactive type
+- **Right**: Walk forward: the replacement is the entry whose `supersedes_id` names the current one; only when there is none, the synthesized entry of the merge that invalidated it (lineage source row plus the merge's audit record). Stop at an entry with no replacement and report it only if it is valid, of an active type and not the start. Omit the field on more than one distinct replacement, a revisit, or a dead end. Walk in the result's home database. The fields describe the stored row, also under the replay hook's `asOf`.
+- **Why**: Agents use `superseded_by` to decide which entry to read next; a wrong or stale tip sends them to superseded understanding, and absence must keep meaning "not determined".
 
 ---
 

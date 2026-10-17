@@ -1,6 +1,11 @@
 # SAMS v0.21.1 — Cross-Reference Map
 Author: Principal-Partner 2026-03-13
-Edited by: Associate-Opus 2026-10-10T00:48-05:00 — CP-stm-080 C8: §5.7 no longer describes a HyDE template
+Edited by: Partner-Opus 2026-10-12T20:25-05:00 — CP-stm-081 C7: §5.1 and §5.2 gain the entry-ID address and superseded_by dependencies
+Edited by: Partner-GPT 2026-10-13T22:35-05:00 — CP-stm-083 C3/C6: shared state/file scope, source outcomes, readonly target context and supplied roots
+Edited by: Partner-GPT 2026-10-14T22:17-05:00 — distinguish retained legacy injection dependencies from the current CP-stm-085 start path
+Edited by: Partner-GPT 2026-10-15T03:22-05:00 — integration-2 keeps CP-stm-083's search edges and CP-stm-085's scoped session-start note; no map-body change.
+
+**Session-start scope (CP-stm-085).** The older edges from automatic injection to composite scoring, content gates, phase/MMR fill, per-tier caps and reintroduction are no longer production start dependencies; those helpers remain public. For current Mode 1 follow SPEC §5.5 (ranked index), §6.4 (global representation yield), §6.5 (start pipeline) and §2.7 (host delivery). Historical line numbers and older pipeline edges below are not a current implementation index. This does not relabel the entire map as historical or alter the separately documented search and activation contracts.
 
 ## Purpose
 Directed dependency graph of spec section references. Shows which sections reference which, identifying keystones and dependency chains. Use before implementing a module to understand what influences it and what depends on its output.
@@ -126,15 +131,15 @@ The 5 most-referenced sections, ranked by how many other sections depend on them
 - **Also relevant to**: Module 5 (search), Module 6 (injection), Module 7 (activation)
 
 ### §5.1 Read and Injection Tools (L1725-2028)
-- **References**: §5.2 (search pipeline), §6.5 (injection pipeline), §3.19 (retrieval_feedback), §7.4 (utility feedback effects)
+- **References**: §5.2 (search pipeline; entry-ID address), §6.5 (injection pipeline), §3.19 (retrieval_feedback), §7.4 (utility feedback effects), §3.3-3.6 (`supersedes_id` and lineage for `superseded_by`)
 - **Referenced by**: §2.5 (tool inventory), §6.1 (Mode 3 tools), §7.4 (Testing Effect on access)
 - **Primary module**: Module 5 (search/retrieval)
 
 ### §5.2 Hybrid Search Pipeline (L2196-2316) 
-- **References**: §3.8 (FTS5), §3.9 (vec0), §6.2 (importance_score as RRF input, confidence/status post-multipliers)
+- **References**: §3.8 (FTS5), §3.9 (vec0), §6.2 (importance_score as RRF input, confidence/status post-multipliers), §5.1 (filters; entry-ID result shape), §5.4 (remote scope of an entry-ID address), §3.10 (federation registry for entry-ID routing)
 - **Referenced by**: §5.1 sams_search (implementation), §5.4 (cross-project merge), §6.2 design note (clarifying search vs injection path)
 - **Primary module**: Module 5 (search/retrieval)
-- **Also relevant to**: Module 3 (scoring)
+- **Also relevant to**: Module 3 (scoring), Module 9 (federation: entry-ID routing)
 
 ### §6.1 Three-Mode Injection Architecture (L2442-2457)
 - **References**: §6.5 (Mode 1 pipeline), §6.11 (Mode 2 activation), §5.1 (Mode 3 tools), §2.7 (messages.transform hook)
@@ -233,6 +238,7 @@ For each implementation module: which spec sections are primary, which are secon
 ### Module 5: Search/Retrieval
 - **Primary**: §5.1 (tool definitions), §5.2 (hybrid search pipeline), §5.3-5.6 (temporal, cross-project, progressive disclosure)
 - **Secondary**: §6.2 (importance_score formula), §3.8-3.9 (FTS5/vec0), §5.7 (read-path degradation; query embedded as written, no template)
+- **CP-stm-083 source boundary**: `core/search-scope.ts` owns state/file scope precedence and read-only target leases. `read/search.ts` owns one address lookup, per-project state scoring and metadata ordering; `files/search.ts` owns sync keyword-only versus async shared-vector search, per-project file RRF and known roots. §5.4 supplies `sources`/merge rules to both; §5.9 preserves file-specific physical KNN depths, filters, counts and no retrieval credit. Another project's state context comes from its §2.4 stored snapshot and project counter/phase (§6.2/§7.4), not the caller. Tool roots are passed by §2.7 integration; remote roots are registry paths (§3.10).
 
 ### Module 6: Injection Engine
 - **Primary**: §6.1 (architecture), §6.2 (scoring — content gate), §6.3 (tiers), §6.4 (budget/MMR/dampening), §6.5 (14-step pipeline), §6.5.1 (formatting)

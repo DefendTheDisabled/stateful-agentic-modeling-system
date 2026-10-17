@@ -522,7 +522,7 @@ export function sessionList(
     samsDebug.warn('session-access', 'session_list failed', {
       error: err instanceof Error ? err.message : String(err),
     });
-    return [];
+    throw err;
   }
 }
 
@@ -653,7 +653,7 @@ export function sessionRead(
     samsDebug.warn('session-access', 'session_read failed', {
       error: err instanceof Error ? err.message : String(err),
     });
-    return [];
+    throw err;
   }
 }
 
@@ -934,7 +934,7 @@ export async function sessionSearch(
     samsDebug.warn('session-access', 'session_search failed', {
       error: err instanceof Error ? err.message : String(err),
     });
-    return [];
+    throw err;
   }
 }
 
@@ -963,9 +963,9 @@ export async function sessionSearchWithProject(
   resolved: ResolvedProject,
   federationDb: Database | null,
   config?: SamsConfig, // CP-050 (1e): session_search_max_results authority
-): Promise<SessionSearchResult[]> {
+): Promise<SessionSearchResult[] | SessionSearchFanOutResult> {
   if ('error' in resolved) {
-    return []; // Error should be handled by caller before reaching here
+    throw new Error(resolved.error);
   }
 
   if (resolved.scope === 'all') {
@@ -979,13 +979,16 @@ export async function sessionSearchWithProject(
   // single scope — open target project's sams.db (read-only, FTS5-only)
   if (!existsSync(resolved.samsDbPath)) {
     samsDebug.warn('session-access', `Target sams.db not found at ${resolved.samsDbPath}`);
-    return [];
+    throw new Error(`Target sams.db not found: ${resolved.projectName}`);
   }
 
   try {
     const targetSamsDb = new Database(resolved.samsDbPath, { readonly: true });
     try {
       targetSamsDb.exec('PRAGMA busy_timeout = 2000');
+      // Bun's native open is lazy: a corrupt SQLite header may otherwise fail only inside
+      // a deliberately nonfatal search-arm catch and masquerade as a successful empty scope.
+      targetSamsDb.query('PRAGMA schema_version').get();
       // No embedding provider for remote projects (FTS5-only, like cross-project state search).
       // CP-050: pass config so the result limit honors the local sams.json (local-UX concern).
       const results = await sessionSearch(sessionDb, targetSamsDb, null, params, config);
@@ -998,7 +1001,7 @@ export async function sessionSearchWithProject(
     samsDebug.warn('session-access', `Failed to search target sams.db at ${resolved.samsDbPath}`, {
       error: err instanceof Error ? err.message : String(err),
     });
-    return [];
+    throw err;
   }
 }
 
@@ -1007,6 +1010,11 @@ export async function sessionSearchWithProject(
  * Local results use full hybrid search; remote results are FTS5-only
  * with a 0.75 score multiplier (matching cross-project state search pattern).
  */
+export interface SessionSearchFanOutResult {
+  results: SessionSearchResult[];
+  partial_failures: Array<{ project: string; error: string }>;
+}
+
 async function sessionSearchFanOut(
   sessionDb: Database,
   localSamsDb: Database,
@@ -1014,11 +1022,13 @@ async function sessionSearchFanOut(
   params: SessionSearchParams,
   federationDb: Database | null,
   config?: SamsConfig, // CP-050 (1e): session_search_max_results authority
-): Promise<SessionSearchResult[]> {
+): Promise<SessionSearchFanOutResult> {
   // Search local project with full hybrid
   const localResults = await sessionSearch(sessionDb, localSamsDb, embeddingProvider, params, config);
 
-  if (!federationDb) return localResults;
+  const partial_failures: SessionSearchFanOutResult['partial_failures'] = [];
+  if (!federationDb) return { results: localResults,
+    partial_failures: [{ project: '*', error: 'Federation unavailable; only this project was searched' }] };
 
   // Get current project UUID to exclude from fan-out
   let currentUuid: string | undefined;
@@ -1047,12 +1057,16 @@ async function sessionSearchFanOut(
     if (project.id === currentUuid) continue;
 
     const dbPath = join(project.path, project.db_relative);
-    if (!existsSync(dbPath)) continue;
+    if (!existsSync(dbPath)) {
+      partial_failures.push({ project: project.name, error: `Project database not found: ${dbPath}` });
+      continue;
+    }
 
     try {
       const remoteDb = new Database(dbPath, { readonly: true });
       try {
         remoteDb.exec('PRAGMA busy_timeout = 2000');
+        remoteDb.query('PRAGMA schema_version').get();
         // FTS5-only for remote projects (no semantic). H-02 fix (CP-050 audit): pass config
         // so each remote honors session_search_max_results > 20 — otherwise the per-remote
         // search truncated at the constant (20) before the final merge could recover them.
@@ -1063,6 +1077,7 @@ async function sessionSearchFanOut(
         remoteDb.close();
       }
     } catch (err) {
+      partial_failures.push({ project: project.name, error: err instanceof Error ? err.message : String(err) });
       // Skip projects with DB errors — graceful degradation with logging
       samsDebug.warn('session-access', `sessionSearchFanOut skipped project ${project.name}`, {
         dbPath,
@@ -1076,7 +1091,7 @@ async function sessionSearchFanOut(
 
   // Trim to the config-resolved limit. Per-project remote searches above now also receive
   // `config` (H-02 fix), so each remote honors the configured cap before this final merge.
-  return allResults.slice(0, params.limit ?? config?.session_search_max_results ?? SESSION_SEARCH_MAX_RESULTS);
+  return { results: allResults.slice(0, params.limit ?? config?.session_search_max_results ?? SESSION_SEARCH_MAX_RESULTS), partial_failures };
 }
 
 // ─── session_info ──────────────────────────────────────────────
@@ -1191,6 +1206,6 @@ export function sessionInfo(
     samsDebug.warn('session-access', 'session_info failed', {
       error: err instanceof Error ? err.message : String(err),
     });
-    return null;
+    throw err;
   }
 }

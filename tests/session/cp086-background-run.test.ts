@@ -370,6 +370,9 @@ describe('CP-stm-086 GPT recheck A6 — no position map survives a yield', () =>
       for (const [id, expectedPosition] of [['msg_a6_2', 1], ['msg_a6_3', 2], ['msg_a6_4', 3]] as const) {
         const n = id.slice(-1);
         const scoped = await sessionSearchWithProject(sessionDb, samsDb, null, { query: `number${n}`, session_id: 'ses_a6', limit: 5 }, resolved, null);
+        // Integration-3: under CP-stm-084 the 'all' scope returns { results, partial_failures };
+        // this single-project route returns rows. Narrow explicitly (CP-084's own tests do too).
+        if (!Array.isArray(scoped)) throw new Error('Expected single-project rows');
         const hit = scoped.find(h => h.content_excerpt?.includes(`number${n}`));
         expect({ id, route: 'project', position: hit?.message_index }).toEqual({ id, route: 'project', position: expectedPosition });
         expect(sessionRead(sessionDb, { session_id: 'ses_a6', offset: hit!.message_index, limit: 1 })[0]?.message_id).toBe(id);

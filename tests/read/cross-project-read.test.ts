@@ -26,7 +26,7 @@ import type { SessionContext, SearchInput } from '../../src/types.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { createTestDb } from '../fixtures/test-helpers.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
-import { K_FTS, RELEVANCE_GATEKEEPER_THRESHOLD, STATE_CROSS_PROJECT_MULTIPLIER } from '../../src/constants.js';
+import { RELEVANCE_GATEKEEPER_THRESHOLD } from '../../src/constants.js';
 
 // ─── Test infrastructure ─────────────────────────────────────
 
@@ -156,7 +156,7 @@ describe('CP-029.01: sams_search cross-project fan-out', () => {
     }
   });
 
-  test('remote results have 0.75 score multiplier', async () => {
+  test('CP-stm-083: remote results use their own full score without a multiplier', async () => {
     seedEntry(localDb, `${LOCAL_PROJECT_ID}:1`, { content: 'Identical content about algorithms' });
     seedEntry(remoteDb, `${REMOTE_PROJECT_ID}:1`, { content: 'Identical content about algorithms' });
 
@@ -172,7 +172,9 @@ describe('CP-029.01: sams_search cross-project fan-out', () => {
     expect(localResult).toBeDefined();
     expect(remoteResult).toBeDefined();
     if (localResult && remoteResult) {
-      expect(remoteResult.score!).toBeLessThan(localResult.score!);
+      const own = await hybridSearch(remoteDb, { query: 'algorithms' }, null,
+        { session_index: 25, current_phase: null, project_id: REMOTE_PROJECT_ID }, false);
+      expect(remoteResult.score).toBe(own.results[0].score);
     }
   });
 
@@ -237,9 +239,9 @@ describe('CP-029.02: project_ids targeted search', () => {
       false, fedDb,
     );
 
-    // Should include local + the named remote project
+    // CP-stm-083 U1: exactly the named project, not an implicit local supplement.
     const projectIds = new Set(result.results.map(r => r.project_id));
-    expect(projectIds.has('local-project')).toBe(true);
+    expect(projectIds.has('local-project')).toBe(false);
     expect(projectIds.has(REMOTE_PROJECT_ID)).toBe(true);
   });
 
@@ -307,11 +309,11 @@ describe('CP-029.03: project_group implementation', () => {
     );
 
     const projectIds = new Set(result.results.map(r => r.project_id));
-    expect(projectIds.has('local-project')).toBe(true);
+    expect(projectIds.has('local-project')).toBe(false);
     expect(projectIds.has(REMOTE_PROJECT_ID)).toBe(true);
   });
 
-  test('nonexistent project_group returns local-only', async () => {
+  test('CP-stm-083: nonexistent project_group returns empty with unresolved source', async () => {
     seedEntry(localDb, `${LOCAL_PROJECT_ID}:1`, { content: 'Some content' });
 
     const result = await hybridSearch(
@@ -320,10 +322,8 @@ describe('CP-029.03: project_group implementation', () => {
       false, fedDb,
     );
 
-    // No group members found, so only local results
-    for (const r of result.results) {
-      expect(r.project_id).toBe('local-project');
-    }
+    expect(result.results).toEqual([]);
+    expect(result.sources!.not_searched).toEqual([{ given: 'nonexistent-group', reason: 'unresolved' }]);
   });
 });
 
@@ -894,9 +894,9 @@ describe('CP-stm-078: retrieval carriers are local; remote homes keep their colu
     expect([...hybrid.entries()]).toEqual([
       [`${LOCAL_PROJECT_ID}:54`, { epistemic_status: 'verified', invalid_at: null }],
     ]);
-    // The tool output is unchanged: no delivery fields on the results.
+    // C5 adds the row's status; CP-078's separate delivery map and carrier mechanism are unchanged.
     for (const r of found.results) {
-      expect(Object.keys(r)).not.toContain('epistemic_status');
+      expect(r.epistemic_status).toBe(r.project_id === 'local-project' ? 'verified' : 'asserted');
       expect(Object.keys(r)).not.toContain('invalid_at');
     }
 
@@ -1434,13 +1434,13 @@ describe('CP-stm-080 Phase 1: local meaning results beside remote keyword result
     }
     return { db, provider, queryVector };
   }
-  cp080VectorTest('restrictive limit: the local meaning row leads, a remote keyword row follows, and only the local row carries a breakdown [requires sqlite-vec]', async () => {
+  cp080VectorTest('CP-stm-083: restrictive limit keeps full scores and breakdowns on both projects [requires sqlite-vec]', async () => {
     const fx = fixture();
     try {
       const search = (input: SearchInput) => hybridSearch(fx.db, input, fx.provider, CONTEXT, true, fedDb);
       const dot = (vector: Float32Array) => Array.from(vector).reduce((sum, x, i) => sum + x * fx.queryVector[i], 0);
       const wide = await search({ query: QUERY, cross_project: true, max_results: 10, include_scoring: true });
-      expect(Object.keys(wide).sort()).toEqual(['results', 'total_matches']);
+      expect(Object.keys(wide).sort()).toEqual(['results', 'sources', 'total_matches']);
       const wideIds = wide.results.map(row => row.entry_id);
       expect(wideIds).toHaveLength(4);
       expect(wideIds[0]).toBe(LOCAL.high);
@@ -1456,21 +1456,22 @@ describe('CP-stm-080 Phase 1: local meaning results beside remote keyword result
       const remoteRows = wide.results.filter(row => row.project_id === REMOTE_PROJECT_ID);
       expect(remoteRows).toHaveLength(2);
       for (const row of remoteRows) {
-        for (const key of ['scoring_breakdown', 'semantic_similarity', 'keyword_match', 'trigger_match']) expect(Object.keys(row)).not.toContain(key);
+        expect(row.scoring_breakdown).toMatchObject({ project_multiplier: 1, keyword_match: true, semantic_similarity: null });
+        for (const key of ['semantic_similarity', 'keyword_match', 'trigger_match']) expect(Object.keys(row)).not.toContain(key);
       }
-      const remoteScores = remoteRows.map(row => row.score!).sort((a, b) => b - a);
-      expect(remoteScores[0]).toBeCloseTo(STATE_CROSS_PROJECT_MULTIPLIER / (K_FTS + 1), 12);
-      expect(remoteScores[1]).toBeCloseTo(STATE_CROSS_PROJECT_MULTIPLIER / (K_FTS + 2), 12);
+      const ownRemote = await hybridSearch(remoteDb, { query: QUERY, include_scoring: true, max_results: 10 }, null,
+        { session_index: 25, current_phase: null, project_id: REMOTE_PROJECT_ID }, false);
+      expect(remoteRows).toEqual(ownRemote.results);
       const narrow = await search({ query: QUERY, cross_project: true, max_results: 2, include_scoring: true });
-      expect(Object.keys(narrow).sort()).toEqual(['results', 'total_matches']);
+      expect(Object.keys(narrow).sort()).toEqual(['results', 'sources', 'total_matches']);
       expect(narrow.results.map(row => row.project_id)).toEqual(['local-project', REMOTE_PROJECT_ID]);
       expect(narrow.results[0].entry_id).toBe(LOCAL.high);
       expect(narrow.total_matches).toBeGreaterThan(narrow.results.length);
       expect(narrow.results[0].scoring_breakdown!.semantic_similarity).not.toBeNull();
-      expect(Object.keys(narrow.results[1])).not.toContain('scoring_breakdown');
+      expect(narrow.results[1].scoring_breakdown).toMatchObject({ project_multiplier: 1 });
       const embedded = fx.provider.embedQueryCalls.length;
       const metadata = await search({ cross_project: true, type: 'observation', max_results: 20, include_scoring: true });
-      expect(Object.keys(metadata).sort()).toEqual(['results', 'total_matches']);
+      expect(Object.keys(metadata).sort()).toEqual(['results', 'sources', 'total_matches']);
       expect(new Set(metadata.results.map(row => row.project_id))).toEqual(new Set(['local-project', REMOTE_PROJECT_ID]));
       for (const row of metadata.results) expect(Object.keys(row)).not.toContain('scoring_breakdown');
       expect(fx.provider.embedQueryCalls.length).toBe(embedded);
@@ -1492,7 +1493,7 @@ describe('CP-stm-080 Phase 1: local meaning results beside remote keyword result
         { query: QUERY, cross_project: true, max_results: 2 },
         { ...TOOL_CONTEXT, directory: localDir, worktree: localDir } as any,
       ));
-      expect(Object.keys(out).filter(key => key !== 'semantic_unavailable').sort()).toEqual(['results', 'total_matches']);
+      expect(Object.keys(out).filter(key => key !== 'semantic_unavailable').sort()).toEqual(['results', 'sources', 'total_matches']);
       for (const row of out.results) expect(Object.keys(row)).not.toContain('scoring_breakdown');
       const returnedRemote = out.results.find((row: { project_id: string }) => row.project_id === REMOTE_PROJECT_ID).entry_id as string;
       expect(out.results.map((row: { entry_id: string }) => row.entry_id)).toEqual([LOCAL.high, returnedRemote]);

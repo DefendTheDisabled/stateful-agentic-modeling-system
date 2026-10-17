@@ -5,7 +5,7 @@
  * ⚠ embedDocument() MUST complete BEFORE BEGIN IMMEDIATE transaction (HM-02-001)
  * ⚠ Supersession halves confidence (§7.2, §7.4.1)
  * ⚠ sams_merge coherence check — cosine ≥ 0.70 among ALL source pairs (§4.1)
- * ⚠ 48-hour merge protection window (Decision 42)
+ * ⚠ preserve_until and always-loaded sources remain protected from merging
  */
 
 import { Database } from 'bun:sqlite';
@@ -24,7 +24,6 @@ import { recordVectorAttribution, deleteVectorAttribution } from '../core/schema
 import { embedDocumentAttributed } from './embedding.js';
 import {
   MERGE_COHERENCE_THRESHOLD,
-  MERGE_PROTECTION_WINDOW_HOURS,
   CONFIDENCE_CONTRADICTION_FACTOR,
   CONFIDENCE_MERGE_PENALTY,
   STORAGE_STRENGTH_CAP,
@@ -39,10 +38,13 @@ import {
 } from '../errors.js';
 import { cosineSimilarity } from '../utils/math.js';
 import { normalizeForHashing } from '../injection/anti-feedback.js';
-import { processWritePipeline, computeSHA256, deriveInjectionPriority, validateCompactSummary, compactSummaryRejectionReason, rederiveTier, markVectorWriteFailedPending } from './pipeline.js';
+import { processWritePipeline, computeSHA256, deriveInjectionPriority, validateCompactSummary, compactSummaryRejectionReason, rederiveTier, markVectorWriteFailedPending, chooseCompactSummary, generateCompactSummary } from './pipeline.js';
 import { parseMigrationSource } from './migration-source.js';
 import { resolveTargetProject, openTargetDb, createCrossProjectNotification } from '../core/federation.js';
 import { samsDebug } from '../core/debug.js';
+import { requireEntryId } from '../read/tools.js';
+import { findReplacement } from '../core/replacement.js';
+import { readSessionCounter } from '../core/session-clock.js';
 
 // ─── Row types ────────────────────────────────────────────────
 
@@ -55,6 +57,7 @@ interface EntryRow {
   content: string;
   version: number;
   invalid_at: string | null;
+  valid_at: string | null;
   supersedes_id: number | null;
   confidence: number;
   confidence_source: string;
@@ -114,6 +117,8 @@ export async function writeEntry(
   let crossProjectRouting: {
     sourceProjectId?: string;
     sourceExecutorSessionId?: string;
+    sourceSessionIndex: number | null;
+    isForeignProject: boolean;
   } | undefined;
 
   // Cross-project write (§8.5, CP-017)
@@ -133,6 +138,8 @@ export async function writeEntry(
     crossProjectRouting = {
       sourceProjectId: currentProjectId,
       sourceExecutorSessionId: sessionContext?.session_id,
+      sourceSessionIndex: sessionContext?.session_index ?? null,
+      isForeignProject: targetProjectId !== currentProjectId,
     };
   }
 
@@ -148,7 +155,7 @@ export async function writeEntry(
   // Auto-notification for cross-project writes
   if (targetProjectId && federationDb && currentProjectId && result.action === 'CREATE') {
     try {
-      if (targetProjectId !== currentProjectId) createCrossProjectNotification(
+      if (crossProjectRouting!.isForeignProject) createCrossProjectNotification(
         federationDb,
         currentProjectId,
         targetProjectId,
@@ -210,13 +217,14 @@ export async function updateEntry(
     throw new ValidationError('version is required for optimistic locking', 'version');
   }
 
+  input = { ...input, entry_id: requireEntryId(db, input.entry_id, 'entry_id', input.target_project) };
   // Look up entry
   const entry = db.query<EntryRow, [string]>(
     `SELECT id, entry_id, type, section, title, content, version, invalid_at,
             supersedes_id, confidence, confidence_source, epistemic_status,
             subject_type, subject_id, tags, triggers, injection_priority,
             foundational, merge_generation, created_at, preserve_until,
-            storage_strength, access_count, compact_summary, metadata
+            storage_strength, access_count, compact_summary, metadata, valid_at
      FROM state_entries WHERE entry_id = ?`
   ).get(input.entry_id);
 
@@ -228,11 +236,8 @@ export async function updateEntry(
 
   // Check for superseded entry
   if (entry.invalid_at !== null) {
-    // Find what superseded it
-    const supersededBy = db.query<{ entry_id: string }, [number]>(
-      `SELECT entry_id FROM state_entries WHERE supersedes_id = ?`
-    ).get(entry.id);
-    throw new EntrySupersededError(input.entry_id, supersededBy?.entry_id ?? null);
+    const replacement = findReplacement(db, entry.id).immediate;
+    throw new EntrySupersededError(entry.entry_id, replacement?.entry_id ?? null, replacement?.via ?? null);
   }
 
   // Optimistic locking: version must match
@@ -309,6 +314,7 @@ export async function updateEntry(
     trackChange('injection_priority', tier.injection_priority, entry.injection_priority);
   }
   trackChange('preserve_until', input.preserve_until, entry.preserve_until);
+  trackChange('valid_at', input.valid_at, entry.valid_at);
   if (input.foundational !== undefined || typeChanged) {
     trackChange('foundational', tier.foundational, entry.foundational);
   }
@@ -361,6 +367,11 @@ export async function updateEntry(
     existingMeta.compact_summary_source = 'content_passthrough';
     setClauses.push('metadata = ?');
     params.push(JSON.stringify(existingMeta));
+    if (input.compact_summary !== undefined) {
+      const reason = compactSummaryRejectionReason(input.compact_summary, newContentLength);
+      if (reason) warnings.push(`compact_summary not stored: ${reason} Content was updated; the short content is its own summary.`);
+      else warnings.push('compact_summary not stored: the entry is short enough to be its own summary.');
+    }
   } else if (contentChanged && newEstTokens > COMPACT_SUMMARY_PASSTHROUGH_TOKENS) {
     const validSummary = validateCompactSummary(input.compact_summary, newContentLength);
     if (validSummary) {
@@ -372,12 +383,15 @@ export async function updateEntry(
       params.push(JSON.stringify(existingMeta));
     } else {
       // Case 3: Content changed + >50 tokens + no valid agent compact_summary → extractive regen
-      const compactSummary = generateCompactSummaryForUpdate(input.content!);
+      const compactSummary = generateCompactSummary(input.content!);
       setClauses.push('compact_summary = ?');
       params.push(compactSummary);
       existingMeta.compact_summary_source = 'extractive';
       setClauses.push('metadata = ?');
       params.push(JSON.stringify(existingMeta));
+      if (input.compact_summary !== undefined) {
+        warnings.push(`compact_summary not stored: ${compactSummaryRejectionReason(input.compact_summary, newContentLength)} Content was updated; SAMS generated an extractive summary pending an agent summary.`);
+      }
     }
   } else if (!contentChanged && input.compact_summary !== undefined) {
     // Case 4: No content change, agent provides compact_summary
@@ -391,7 +405,7 @@ export async function updateEntry(
       params.push(JSON.stringify(existingMeta));
     } else {
       const reason = compactSummaryRejectionReason(input.compact_summary, entry.content.length);
-      warnings.push(`compact_summary rejected: ${reason} — entry's compact_summary unchanged.`);
+      warnings.push(`compact_summary not stored: ${reason} The previous summary is unchanged.`);
     }
   }
   // Case 5: Neither content nor compact_summary changes → no summary action
@@ -508,7 +522,7 @@ export async function updateEntry(
     );
 
     // Update vec_state_entries and embedding_status if content changed
-    if (input.content !== undefined) {
+    if (contentChanged) {
       // CP-stm-080 Part C: 'complete' is recorded only once the vector INSERT has actually
       // succeeded. A caught vector-write failure (vec0 unavailable, or the INSERT rejected
       // after the DELETE already removed the old vector) takes the same retry path as a failed
@@ -613,6 +627,18 @@ export async function updateEntry(
 
 // ─── sams_supersede ─────────────────────────────────────────
 
+/** Refuse unusable inherited metadata before a supersede can commit; never silently discard it. */
+function decodeSupersedeArray(value: string | null, field: 'tags' | 'triggers'): string[] | null {
+  if (value === null) return null;
+  let parsed: unknown;
+  try { parsed = JSON.parse(value); }
+  catch { throw new ValidationError(`Stored ${field} is not valid JSON; supply ${field} explicitly to supersede this entry`, field); }
+  if (!Array.isArray(parsed) || parsed.some(item => typeof item !== 'string')) {
+    throw new ValidationError(`Stored ${field} is not an array of strings; supply ${field} explicitly to supersede this entry`, field);
+  }
+  return parsed;
+}
+
 /**
  * Create a new entry that explicitly supersedes an existing one (§4.1).
  * CP-017: Supports cross-project writes via target_project parameter.
@@ -641,6 +667,7 @@ export async function supersedeEntry(
     targetProjectId = target.projectId;
     db = openTargetDb(target.dbPath);
   }
+  const isForeignProject = targetProjectId !== undefined && targetProjectId !== currentProjectId;
   // Validate required fields
   if (!input.entry_id) throw new ValidationError('entry_id is required', 'entry_id');
   if (!input.new_content || input.new_content.trim().length === 0) {
@@ -648,6 +675,7 @@ export async function supersedeEntry(
   }
   if (!input.reason) throw new ValidationError('reason is required', 'reason');
 
+  input = { ...input, entry_id: requireEntryId(db, input.entry_id, 'entry_id', input.target_project) };
   // Look up old entry
   const oldEntry = db.query<EntryRow, [string]>(
     `SELECT id, entry_id, type, section, title, content, version, invalid_at,
@@ -665,17 +693,21 @@ export async function supersedeEntry(
   assertActiveEntryType(oldEntry.type, 'entry_id');
 
   if (oldEntry.invalid_at !== null) {
-    const supersededBy = db.query<{ entry_id: string }, [number]>(
-      `SELECT entry_id FROM state_entries WHERE supersedes_id = ?`
-    ).get(oldEntry.id);
-    throw new EntrySupersededError(input.entry_id, supersededBy?.entry_id ?? null);
+    const replacement = findReplacement(db, oldEntry.id).immediate;
+    throw new EntrySupersededError(oldEntry.entry_id, replacement?.entry_id ?? null, replacement?.via ?? null);
   }
 
   // Inherit fields from old entry
   const newType = input.type ?? oldEntry.type;
   assertActiveEntryType(newType);
   const section = input.section ?? oldEntry.section;
-  const title = input.title ?? deriveTitle(input.new_content);
+  const title = input.title ?? oldEntry.title ?? deriveTitle(input.new_content);
+  const tags = input.tags !== undefined ? JSON.stringify(input.tags) : oldEntry.tags;
+  const triggers = input.triggers !== undefined ? JSON.stringify(input.triggers) : oldEntry.triggers;
+  // These selected values also feed the result. Validate now, not after COMMIT/notification.
+  const reportedTags = decodeSupersedeArray(tags, 'tags');
+  const reportedTriggers = decodeSupersedeArray(triggers, 'triggers');
+  const validAt = input.valid_at ?? null;
   const confidence = input.confidence ?? oldEntry.confidence;
   const confidenceSource = input.confidence_source ?? oldEntry.confidence_source;
   const epistemicStatus = input.epistemic_status ?? 'asserted';
@@ -689,6 +721,7 @@ export async function supersedeEntry(
     storedInjectionPriority: oldEntry.injection_priority,
     storedFoundational: oldEntry.foundational,
     explicitInjectionPriority: input.injection_priority,
+    explicitFoundational: input.foundational,
   });
   const preserveUntil = input.preserve_until ?? oldEntry.preserve_until;
 
@@ -698,7 +731,7 @@ export async function supersedeEntry(
   const actorId = input.on_behalf_of_actor_id ?? sessionContext?.agent_name ?? 'unknown';
   const sessionId = input.on_behalf_of_session_id ?? sessionContext?.session_id ?? null;
   const executorSessionId = sessionContext?.session_id ?? null;
-  const sessionIndex = sessionContext?.session_index ?? null;
+  const sourceSessionIndex = sessionContext?.session_index ?? null;
 
   // Compute new content hash and embedding BEFORE transaction (HM-02-001)
   const normalized = normalizeForHashing(input.new_content);
@@ -706,9 +739,9 @@ export async function supersedeEntry(
   const estimatedTokens = Math.ceil(input.new_content.length / 4);
 
   // CP-026: Re-evaluate passthrough threshold for new content
-  const isPassthrough = estimatedTokens <= COMPACT_SUMMARY_PASSTHROUGH_TOKENS;
-  const compactSummary = isPassthrough ? input.new_content : generateCompactSummaryForUpdate(input.new_content);
-  const summarySource = isPassthrough ? 'content_passthrough' : 'extractive';
+  const summary = chooseCompactSummary(input.new_content, input.compact_summary);
+  const compactSummary = summary.summary;
+  const summarySource = summary.source;
 
   let newEmbedding: Float32Array | null = null;
   // CP-063 §13.1a (I): carried beside the vector from the one call that produced it.
@@ -721,8 +754,10 @@ export async function supersedeEntry(
 
   const now = new Date().toISOString().replace(/\.\d{3}Z$/, '');
 
+  let newEntryId: string;
   db.exec('BEGIN IMMEDIATE');
   try {
+    const sessionIndex = isForeignProject ? readSessionCounter(db) : sourceSessionIndex;
     // (1) Update old entry: invalidate, archive, supersede, halve confidence
     db.run(
       `UPDATE state_entries
@@ -751,13 +786,20 @@ export async function supersedeEntry(
     const projectIdentity = uuidRow?.value
       ?? db.query<{ value: string }, []>(`SELECT value FROM project_meta WHERE key = 'project_id'`).get()?.value
       ?? 'unknown';
-    const newEntryId = `${projectIdentity}:${newSeq}`;
+    newEntryId = `${projectIdentity}:${newSeq}`;
 
     // Build metadata
     const metadata: Record<string, any> = {
       compact_summary_source: summarySource,
       supersession_source: input.entry_id,
     };
+    // Resolved routing alone supplies provenance, including an explicit self-target.
+    if (targetProjectId !== undefined) {
+      if (currentProjectId) metadata.source_project_id = currentProjectId;
+      if (executorSessionId) metadata.source_executor_session_id = executorSessionId;
+      if (sourceSessionIndex !== null) metadata.source_session_index = sourceSessionIndex;
+      metadata.cross_project = true;
+    }
 
     // Determine embedding_status for the new entry
     const newEmbeddingStatus = newEmbedding ? 'complete' : 'pending';
@@ -777,7 +819,7 @@ export async function supersedeEntry(
         content_hash, embedding_status, metadata
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?,
-        NULL, ?, ?,
+        ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?,
         0, ?, 1,
@@ -789,12 +831,12 @@ export async function supersedeEntry(
       ) RETURNING id`
     ).get(
       newEntryId, newType, section, title, input.new_content, compactSummary, estimatedTokens,
-      executorSessionId, sessionId,
+      validAt, executorSessionId, sessionId,
       actorType, actorId, subjectType, subjectId,
       epistemicStatus, tier.foundational, confidence, confidenceSource,
       tier.injection_priority,
       oldEntry.id, input.reason,
-      sessionIndex, preserveUntil, oldEntry.tags, oldEntry.triggers,
+      sessionIndex, preserveUntil, tags, triggers,
       contentHash, newEmbeddingStatus, JSON.stringify(metadata),
     );
     if (!insertResult) throw new Error('INSERT new entry failed');
@@ -854,52 +896,64 @@ export async function supersedeEntry(
     db.exec("UPDATE project_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), modified_at = datetime('now') WHERE key = 'backup_change_counter'");
 
     db.exec('COMMIT');
-
-    samsDebug.info('write', 'sams_supersede executed', { oldEntryId: input.entry_id, newEntryId, reason: input.reason?.substring(0, 80) });
-
-    // Cross-project notification parity (CP-028.11)
-    if (targetProjectId && federationDb && currentProjectId) {
-      try {
-        if (targetProjectId !== currentProjectId) createCrossProjectNotification(
-          federationDb,
-          currentProjectId,
-          targetProjectId,
-          title ?? newEntryId,
-          newEntryId,
-          sessionContext?.agent_name ?? 'unknown',
-          newEntryId,
-        );
-      } catch (err) {
-        try {
-          samsDebug.warn('write', 'Cross-project notification failed (non-fatal)', {
-            operation: 'sams_supersede', sourceProjectId: currentProjectId, targetProjectId,
-            entryId: newEntryId, error: err instanceof Error ? err.message : String(err),
-          });
-        } catch { /* notification diagnostics are nonfatal too */ }
-      }
-    }
-
-    // Get invalidated_at timestamp
-    const invalidatedRow = db.query<{ invalid_at: string }, [number]>(
-      `SELECT invalid_at FROM state_entries WHERE id = ?`
-    ).get(oldEntry.id);
-
-    return {
-      new_entry_id: newEntryId,
-      old_entry_id: input.entry_id,
-      old_entry_invalidated_at: invalidatedRow?.invalid_at ?? now,
-      successor_metadata: {
-        type: { value: newType, source: input.type !== undefined ? 'explicit' : 'inherited' },
-        injection_priority: { value: tier.injection_priority, source: tier.injection_priority_source },
-        foundational: { value: tier.foundational === 1, source: tier.foundational_source },
-        preserve_until: { value: preserveUntil, source: input.preserve_until !== undefined ? 'explicit' : 'inherited' },
-      },
-      compact_summary_status: isPassthrough ? 'content_passthrough' as const : 'pending' as const,
-    };
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;
   }
+
+  // A post-commit fault must not attempt to roll back a durable replacement or mask its own error.
+  samsDebug.info('write', 'sams_supersede executed', { oldEntryId: input.entry_id, newEntryId, reason: input.reason?.substring(0, 80) });
+
+  // Cross-project notification parity (CP-028.11)
+  if (targetProjectId && federationDb && currentProjectId) {
+    try {
+      if (isForeignProject) createCrossProjectNotification(
+        federationDb,
+        currentProjectId,
+        targetProjectId,
+        title ?? newEntryId,
+        newEntryId,
+        sessionContext?.agent_name ?? 'unknown',
+        newEntryId,
+      );
+    } catch (err) {
+      try {
+        samsDebug.warn('write', 'Cross-project notification failed (non-fatal)', {
+          operation: 'sams_supersede', sourceProjectId: currentProjectId, targetProjectId,
+          entryId: newEntryId, error: err instanceof Error ? err.message : String(err),
+        });
+      } catch { /* notification diagnostics are nonfatal too */ }
+    }
+  }
+
+  // Get invalidated_at timestamp
+  const invalidatedRow = db.query<{ invalid_at: string }, [number]>(
+    `SELECT invalid_at FROM state_entries WHERE id = ?`
+  ).get(oldEntry.id);
+
+  return {
+    new_entry_id: newEntryId,
+    old_entry_id: input.entry_id,
+    old_entry_invalidated_at: invalidatedRow?.invalid_at ?? now,
+    successor_metadata: {
+      title: { value: title, source: input.title !== undefined ? 'explicit' : oldEntry.title !== null ? 'inherited' : 'default' },
+      section: { value: section, source: input.section !== undefined ? 'explicit' : 'inherited' },
+      tags: { value: reportedTags, source: input.tags !== undefined ? 'explicit' : 'inherited' },
+      triggers: { value: reportedTriggers, source: input.triggers !== undefined ? 'explicit' : 'inherited' },
+      subject_type: { value: subjectType, source: input.subject_type !== undefined ? 'explicit' : 'inherited' },
+      subject_id: { value: subjectId, source: input.subject_id !== undefined ? 'explicit' : 'inherited' },
+      confidence: { value: confidence, source: input.confidence !== undefined ? 'explicit' : 'inherited' },
+      confidence_source: { value: confidenceSource, source: input.confidence_source !== undefined ? 'explicit' : 'inherited' },
+      epistemic_status: { value: epistemicStatus, source: input.epistemic_status !== undefined ? 'explicit' : 'default' },
+      valid_at: { value: validAt, source: input.valid_at !== undefined ? 'explicit' : 'default' },
+      type: { value: newType, source: input.type !== undefined ? 'explicit' : 'inherited' },
+      injection_priority: { value: tier.injection_priority, source: tier.injection_priority_source },
+      foundational: { value: tier.foundational === 1, source: tier.foundational_source },
+      preserve_until: { value: preserveUntil, source: input.preserve_until !== undefined ? 'explicit' : 'inherited' },
+    },
+    compact_summary_status: summary.status,
+    warnings: summary.warnings,
+  };
 }
 
 // ─── sams_merge ─────────────────────────────────────────────
@@ -908,7 +962,7 @@ export async function supersedeEntry(
  * Synthesize multiple existing SAMS entries into one (§4.1).
  *
  * - Pre-merge semantic coherence check (cosine ≥ 0.70 among ALL source pairs)
- * - 48h protection window check
+ * - always-loaded protection check
  * - preserve_until check
  * - Create merged entry with merge_generation = max(sources) + 1
  * - Invalidate source entries
@@ -932,6 +986,10 @@ export async function mergeEntries(
   // Look up all source entries
   const sourceEntries: EntryRow[] = [];
   for (const eid of input.source_entry_ids) {
+    const storedId = requireEntryId(db, eid, 'source_entry_ids');
+    if (sourceEntries.some(entry => entry.entry_id === storedId)) {
+      throw new ValidationError(`Two source IDs resolve to the same entry: ${storedId}`, 'source_entry_ids');
+    }
     const entry = db.query<EntryRow, [string]>(
       `SELECT id, entry_id, type, section, title, content, version, invalid_at,
               supersedes_id, confidence, confidence_source, epistemic_status,
@@ -939,7 +997,7 @@ export async function mergeEntries(
               foundational, merge_generation, created_at, preserve_until,
               storage_strength, access_count
        FROM state_entries WHERE entry_id = ?`
-    ).get(eid);
+    ).get(storedId);
     if (!entry) throw new ValidationError(`Entry not found: ${eid}`, 'source_entry_ids');
     assertActiveEntryType(entry.type, 'source_entry_ids');
     if (entry.invalid_at !== null) {
@@ -950,30 +1008,24 @@ export async function mergeEntries(
 
   // ─── Protection checks ────────────────────────────────────────
   const now = new Date();
-  const protectedEntries: { entry_id: string; preserve_until: string | null }[] = [];
+  const protectedEntries: { entry_id: string; preserve_until: string | null; reason: 'preserve_until' | 'always_loaded' }[] = [];
 
   for (const entry of sourceEntries) {
     // Check preserve_until
     if (entry.preserve_until) {
       const preserveDate = new Date(entry.preserve_until);
       if (preserveDate > now) {
-        protectedEntries.push({ entry_id: entry.entry_id, preserve_until: entry.preserve_until });
+        protectedEntries.push({ entry_id: entry.entry_id, preserve_until: entry.preserve_until, reason: 'preserve_until' });
         continue;
       }
     }
 
     // ALWAYS_LOADED entries are always protected from merging (§4.7)
     if (entry.injection_priority === 'ALWAYS_LOADED') {
-      protectedEntries.push({ entry_id: entry.entry_id, preserve_until: null });
+      protectedEntries.push({ entry_id: entry.entry_id, preserve_until: null, reason: 'always_loaded' });
       continue;
     }
 
-    // 48-hour merge protection window (Decision 42, §4.7)
-    const createdAt = new Date(entry.created_at);
-    const hoursAge = (now.getTime() - createdAt.getTime()) / (1000 * 60 * 60);
-    if (hoursAge < MERGE_PROTECTION_WINDOW_HOURS) {
-      protectedEntries.push({ entry_id: entry.entry_id, preserve_until: null });
-    }
   }
 
   if (protectedEntries.length > 0) {
@@ -1093,9 +1145,9 @@ export async function mergeEntries(
   const estimatedTokens = Math.ceil(input.content.length / 4);
 
   // CP-026: Re-evaluate passthrough threshold for merged content
-  const isPassthrough = estimatedTokens <= COMPACT_SUMMARY_PASSTHROUGH_TOKENS;
-  const compactSummary = isPassthrough ? input.content : generateCompactSummaryForUpdate(input.content);
-  const summarySource = isPassthrough ? 'content_passthrough' : 'extractive';
+  const summary = chooseCompactSummary(input.content, input.compact_summary);
+  const compactSummary = summary.summary;
+  const summarySource = summary.source;
 
   let newEmbedding: Float32Array | null = null;
   // CP-063 §13.1a (I): carried beside the vector from the one call that produced it.
@@ -1109,7 +1161,7 @@ export async function mergeEntries(
   // Build metadata
   const metadata: Record<string, any> = {
     compact_summary_source: summarySource,
-    merge_sources: input.source_entry_ids,
+    merge_sources: sourceEntries.map(entry => entry.entry_id),
     merge_generation: mergeGeneration,
   };
   if (!hasAllEmbeddings) metadata.coherence_check = 'skipped_no_embeddings';
@@ -1174,8 +1226,8 @@ export async function mergeEntries(
       epistemicStatus, foundational, newConfidence, confidenceSource,
       mergeGeneration, mergedInjectionPriority,
       sessionIndex,
-      sourceEntries[0].tags, // Use first source's tags as starting point
-      sourceEntries[0].triggers,
+      JSON.stringify(input.tags ?? unionSourceArrays(sourceEntries.map(entry => entry.tags))),
+      JSON.stringify(input.triggers ?? unionSourceArrays(sourceEntries.map(entry => entry.triggers))),
       contentHash, mergedEmbeddingStatus, JSON.stringify(metadata),
     );
     if (!insertResult) throw new Error('INSERT merged entry failed');
@@ -1217,7 +1269,7 @@ export async function mergeEntries(
     db.run(
       `INSERT INTO write_audit_log (action, target_state_entry_id, decision_reason, actor_type, actor_id, session_id, processing_tier)
        VALUES ('CREATE', ?, ?, ?, ?, ?, 'rule_based')`,
-      [newId, `Merged from ${input.source_entry_ids.join(', ')}`, actorType, actorId, sessionId]
+      [newId, `Merged from ${sourceEntries.map(entry => entry.entry_id).join(', ')}`, actorType, actorId, sessionId]
     );
 
     // State history for new entry
@@ -1253,7 +1305,8 @@ export async function mergeEntries(
       source_entries_invalidated: invalidatedEntries,
       merge_generation: mergeGeneration,
       lineage_ids: lineageIds,
-      compact_summary_status: isPassthrough ? 'content_passthrough' as const : 'pending' as const,
+      compact_summary_status: summary.status,
+      warnings: summary.warnings,
     };
 
     // Attach warning if applicable
@@ -1283,20 +1336,15 @@ function deriveTitle(content: string): string {
   return firstLine.length > 120 ? firstLine.substring(0, 120) : firstLine;
 }
 
-function generateCompactSummaryForUpdate(content: string): string {
-  const words = content.split(/\s+/);
-  if (words.length <= 100) return content;
-
-  const sentences = content.match(/[^.!?]+[.!?]+/g) || [content];
-  let summary = '';
-  let wordCount = 0;
-
-  for (const sentence of sentences) {
-    const sentenceWords = sentence.trim().split(/\s+/).length;
-    if (wordCount + sentenceWords > 100 && summary.length > 0) break;
-    summary += (summary.length > 0 ? ' ' : '') + sentence.trim();
-    wordCount += sentenceWords;
+function unionSourceArrays(sources: (string | null)[]): string[] {
+  const values = new Set<string>();
+  for (const source of sources) {
+    if (source === null) continue;
+    const decoded: unknown = JSON.parse(source);
+    if (!Array.isArray(decoded) || decoded.some(value => typeof value !== 'string')) {
+      throw new ValidationError('Stored tags/triggers must be JSON string arrays', 'source_entry_ids');
+    }
+    for (const value of decoded) values.add(value);
   }
-
-  return summary.length > 0 ? summary : content.substring(0, 200).trim();
+  return [...values];
 }

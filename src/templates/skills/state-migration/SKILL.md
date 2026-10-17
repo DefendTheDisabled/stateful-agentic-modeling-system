@@ -4,7 +4,7 @@ description: "Ingest existing state files, bootstrap from session history, or re
 ---
 
 # SAMS State Migration — Operational Protocol
-Edited by: Partner-Opus 2026-09-23T09:39-05:00 — CP-stm-075: prompt optimization and correctness repairs.
+Edited by: Assistant-Sonnet 2026-10-14T18:57-05:00 — CP-stm-085 Stage 2: post-migration model selection (P19); check 7 renamed Model conventions and pin audit.
 
 ## Purpose
 
@@ -308,7 +308,7 @@ Migration creates verbatim entries — faithful transfer, not structural optimiz
 
 - **Monolith working-model sections** from markdown files often cover multiple topics in one heading section. Migration correctly transfers them as single entries. Post-migration, apply the Working-Model Curation workflow from `/sams-state-update` to decompose oversized entries at logical boundaries.
 - **Subject_id assignment** during migration uses the heading text or source section name. Post-migration curation may refine subject_ids to follow the subject-per-topic protocol (one subject per concept, tags for grouping).
-- **Tier assignment** during migration follows the injection priority table above. Post-migration review may adjust specific entries — e.g., splitting a 2,000-token ALWAYS_LOADED working_model entry into a 400-token core assertion (ALWAYS_LOADED) and a 1,600-token detail entry (SEARCH_AVAILABLE).
+- **Post-migration model selection** is separate from faithful transfer. Apply State-Manager's Session-start model curation to convention coverage, backbone and standing pins; decompose only at warranted conceptual boundaries, not to satisfy the former Tier-1 cap.
 - **Type assignment mistakes** found after migration should be corrected through governed reclassification (`sams_update(type: ..., reason: ...)` for label-only correction, `sams_supersede(type: ...)` for reconceptualized content), not maintenance SQL.
 
 This is NOT part of the migration itself. Migration is complete when the verification gate passes. Curation is a separate, subsequent step — and is ideal, but optional. SAMS's scoring and injection system handles imperfect structure gracefully.
@@ -357,7 +357,7 @@ Editing config is never immediate disablement or re-enablement.
 
 | # | Check | Requirement |
 |---|---|---|
-| 7 | **ALWAYS_LOADED audit** | Query all entries with `injection_priority = 'ALWAYS_LOADED'`. Verify these are the structurally correct entries — project identity, core constraints, current working model, active context. Misclassification here is high-impact: a working model entry marked SEARCH_AVAILABLE won't be injected on session start; a routine history entry marked ALWAYS_LOADED wastes injection budget every session. Random spot-checks have < 3% chance of catching a single misclassification among 100+ entries — this deterministic check is necessary. |
+| 7 | **Model conventions and pin audit** | Verify each pin's backbone/hazard/reminder/individual-limit role and complete convention coverage. All current standing-decisions constraints gather without a pin gate, but each live limit must be pinned for protection. No aggregate-list reconstruction or arbitrary fragment merging. ARCHIVE excludes current-start selection, not history retrieval; report gaps without altering verbatim transfer or waiving reconciliation. |
 | 8 | **Section distribution** | Query entry counts grouped by `section` and compare them with the exact classified dispositions. Investigate unexpected type/section allocation, but never use distribution as permission to split, merge, or waive exact segment reconciliation. |
 | 9 | **Search check** | `sams_search` returns results for 3-5 known terms, decisions, or concepts from the source files. Include at least one semantic query (natural language description with zero keyword overlap to test vec0) and one keyword query (exact term from a heading). Confirms entries are indexed and searchable across both modalities. |
 

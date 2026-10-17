@@ -1,5 +1,8 @@
 # SAMS v0.21.1 — Numerical Walkthrough Fixtures
 Author: Principal-Partner 2026-03-13T16:02
+Edited by: Partner-GPT 2026-10-14T22:17-05:00 — label historical injection fixtures and locate current start contracts; preserve all precomputed inputs and outputs
+
+**Session-start scope (CP-stm-085).** These precomputed v0.21.1 walkthroughs retain their original parameter values and outputs. They are historical fixture/reference material, not expected values for today's automatic Mode-1 composition or current configuration defaults. In particular, old scored fill, content-gate/MMR, cap and reintroduction examples do not specify the new start selector. Use SPEC §5.5 (ranked index), §6.4 (global representation yield) and §6.5/§2.7 (start pipeline/host delivery) for that contract. No frozen numerical vector is recomputed by this scope correction; unrelated formula/helper verification remains separate.
 
 ---
 

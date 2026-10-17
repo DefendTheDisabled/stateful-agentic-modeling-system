@@ -610,8 +610,14 @@ export interface InjectionEntry {
   type: EntryType;
   section: string | null;
   title: string | null;
+  /** Raw stored body when full; legacy reintroduction_reference supplies navigation text. */
   content: string;
   confidence: number;
+  /** CP-stm-085: presentation qualifications, separate from the raw observed revision. */
+  epistemic_status?: EpistemicStatus;
+  compact_summary?: string | null;
+  compact_summary_source?: string | null;
+  /** UTC creation/content/status event age; search staleness stays modification-based. */
   staleness_days?: number;
   relevance_score?: number;
   injection_reason?: string;
@@ -627,11 +633,80 @@ export interface InjectionEntry {
 export interface InjectionState {
   tier_1_content: InjectionEntry[];
   tier_2_content: InjectionEntry[];
+  /** CP-stm-085 A3: navigation only, never passed to delivery logging. */
+  listed_pins?: ListedInjectionEntry[];
   delta_summary: DeltaSummary | null;
   notifications: CrossProjectNotification[];
   available_state_index: AvailableStateEntry[];
   top_tags: string;
   metadata: InjectionMetadata;
+  /** CP-stm-085: the ordered model plan. Navigation carries no hidden full bodies. */
+  snapshot?: SessionStartSnapshot;
+}
+
+export type ListedInjectionEntry = Pick<InjectionEntry,
+  'entry_id' | 'type' | 'section' | 'title' | 'confidence' | 'epistemic_status' |
+  'compact_summary' | 'compact_summary_source' | 'staleness_days'>;
+
+/** Host acquisition is outside core selection; unknown is not an empty configured list. */
+export type ConfiguredRoster =
+  | { status: 'known'; agents: Array<{ name: string; models: string[] }> }
+  | { status: 'unknown'; reason?: string };
+
+export interface StartCompositionContext { roster: ConfiguredRoster }
+
+export type SnapshotRepresentation =
+  | { kind: 'full'; entry_id: string }
+  | { kind: 'summary'; entry: ListedInjectionEntry };
+
+export interface SnapshotProfile {
+  name: string;
+  models: string[];
+  representation: SnapshotRepresentation;
+  also: ListedInjectionEntry[];
+}
+
+export type RecordedEventKind = 'created' | 'revised' | 'status changed' | 'superseded' | 'merged' | 'invalidated';
+
+export interface SnapshotEvent extends ListedInjectionEntry {
+  event_at: string;
+  event_kind: RecordedEventKind;
+  event_count: number;
+  /** Current projection, not the destination's historical text at the event's time. */
+  current_replacement: ListedInjectionEntry | null;
+  has_replacement_route: boolean;
+}
+
+export type StartIndexHead = 'match' | 'cited' | 'revised' | 'rated useful';
+
+export interface IndexLease {
+  state: 'unendorsed' | 'active' | 'lapsed' | 'ended';
+  tag_at: string | null;
+  renewed_at: string | null;
+}
+
+export interface StartIndexEntry extends ListedInjectionEntry {
+  heads: Partial<Record<StartIndexHead, number>>;
+  fused_score: number;
+  revision_at: string | null;
+  rated_useful_at: string | null;
+  lease: IndexLease;
+  reserved: boolean;
+}
+
+export interface SessionStartSnapshot {
+  project: string[];
+  limits: Array<{ entry_id: string; open_question: boolean; source_checks: string[] }>;
+  backbone: SnapshotRepresentation[];
+  roster_status: ConfiguredRoster['status'];
+  profiles: SnapshotProfile[];
+  without_profiles: Array<{ name: string; models: string[] }>;
+  session_performance_count: number;
+  pins: SnapshotRepresentation[];
+  recent: SnapshotEvent[];
+  changed_last_seven_days: number;
+  index: StartIndexEntry[];
+  index_state: 'rendered' | 'disabled' | 'below_floor' | 'empty';
 }
 
 export interface DeltaSummary {
@@ -639,16 +714,23 @@ export interface DeltaSummary {
   new_entries: number;
   updated_entries: number;
   superseded_entries: number;
+  merged_entries?: number;
+  invalidated_entries?: number;
   details: DeltaDetail[];
 }
 
 export interface DeltaDetail {
   entry_id: string;
-  change_type: 'NEW' | 'UPDATED' | 'SUPERSEDED';
+  change_type: 'NEW' | 'UPDATED' | 'SUPERSEDED' | 'MERGED' | 'INVALIDATED';
   type: EntryType;
   title: string | null;
   fields_changed?: string[];
   superseded_by?: string;
+  /** Numeric predecessor identity is not the display-ID suffix. */
+  state_entry_id?: number;
+  event_at?: string;
+  immediate_replacement?: { id: number; entry_id: string; via: 'supersede' | 'merge' } | null;
+  current_replacement?: string | null;
 }
 
 export interface CrossProjectNotification {
@@ -664,7 +746,7 @@ export interface AvailableStateEntry {
   title: string | null;
   preview: string;
   estimated_tokens: number | null;
-  staleness_days: number;
+  staleness_days: number | null;
   relevance_score: number;
   compact_summary: string | null;
   compact_summary_source: string | null;
@@ -673,6 +755,15 @@ export interface AvailableStateEntry {
 export interface InjectionMetadata {
   project_id: string;
   project_name: string;
+  /** Frozen selection instant for rendering, ages, and new wrapper attributes. */
+  selected_at?: string;
+  status_entry_id?: string | null;
+  /** A6 tokens_used measures the paired block; these allocation estimates are separate. */
+  selection_max_tokens?: number;
+  full_pin_estimated_tokens?: number;
+  listed_pins_tokens?: number;
+  scored_allowance?: number;
+  allocation_overage?: number;
   tokens_used: number;
   tokens_remaining: number;
   tier_1_entries: number;
@@ -683,6 +774,24 @@ export interface InjectionMetadata {
   scoring_mode: 'query_aware' | 'base';
   /** CP-031.01: Set to 'C' when project resumes after >14 days inactivity (§6.6) */
   cold_start_scenario?: 'C' | null;
+  /** CP-stm-085: evaluation of a usable query vector is distinct from head admission. */
+  match_list_enabled?: boolean;
+  held_model_token_budget?: number;
+  held_model_tokens?: number;
+  held_model_overage?: number;
+  index_token_budget?: number;
+  index_tokens?: number;
+  yielded_sections?: string[];
+  missing_model_sections?: Array<'identity' | 'status' | 'standing decisions'>;
+  current_entries_by_type?: Partial<Record<EntryType, number>>;
+  represented_entry_ids?: string[];
+  held_entry_ids?: string[];
+  index_pool_count?: number;
+  index_candidate_count?: number;
+  index_omitted_count?: number;
+  index_active_curated_count?: number;
+  index_reserved_count?: number;
+  index_unserved_curated_count?: number;
 }
 
 // ─── Tool Input/Output Interfaces (§4.1, §5.1) ──────────────
@@ -721,7 +830,7 @@ export interface SearchInput {
   confidence_min?: number;
   /** Filter by tags. Returns entries where tags JSON array contains ALL specified tags (AND semantics) — CP-012.05 */
   tags?: string[];
-  /** Limit cross-project fan-out to specific project IDs (CP-029.02) */
+  /** Search exactly these names/UUIDs; home only if named. Empty means home only. */
   project_ids?: string[];
 }
 
@@ -738,9 +847,39 @@ export interface SearchResult {
   highlight?: string;
   project_id: string;
   confidence: number;
+  /** Stored status of the delivered entry (including an archived entry addressed by ID). */
+  epistemic_status: EpistemicStatus;
+  /** Present only on an invalidated result. */
+  invalid_at?: string;
+  /** Current replacement in stored ID form; absent when no unique valid tip is known. */
+  superseded_by?: string;
   staleness_days: number;
   /** Present only when query is provided AND include_scoring=true */
   scoring_breakdown?: ScoringBreakdown;
+}
+
+/**
+ * CP-stm-081 Stage 2 hook only: the components a CC-scored result actually used (§4.3). Absent on every production call and on every
+ * call without the internal `cc` tuning profile. `final` equals the result's final_score.
+ */
+export interface CcScoringBreakdown {
+  /** S = clip((cos - 0.40) / (0.80 - 0.40), 0, 1) for a meaning-list member; 0 for every other candidate. */
+  similarity_s: number;
+  /** b = -raw_bm25 for a keyword-list member; 0 for every other candidate. */
+  keyword_b: number;
+  /** L = 1 - exp(-b / kappa). */
+  keyword_l: number;
+  kappa: number;
+  alpha: number;
+  lambda: number;
+  /** alpha x S + (1 - alpha) x L */
+  relevance: number;
+  /** Type setting x negative-feedback dampening x effective confidence x status: the base that lambda raises. */
+  preference_product: number;
+  /** preference_product ^ lambda */
+  preference_power: number;
+  /** relevance x preference_power */
+  final: number;
 }
 
 export interface ScoringBreakdown {
@@ -750,17 +889,20 @@ export interface ScoringBreakdown {
   keyword_match: boolean;
   /** A non-empty declared trigger phrase occurred in the raw query. */
   trigger_match: boolean;
-  fts_contribution: number;
-  vector_contribution: number;
-  importance_score_contribution: number;
+  /** The three rank-fusion contributions and phase_boost below are null under the internal CC profile (CP-stm-081 Stage 2): none is computed. */
+  fts_contribution: number | null;
+  vector_contribution: number | null;
+  importance_score_contribution: number | null;
   confidence_multiplier: number;
   status_multiplier: number;
   type_boost: number;
-  phase_boost: number;
+  phase_boost: number | null;
   negative_feedback_count: number;
   content_gate: number | null;
   project_multiplier: number;
   final_score: number;
+  /** Present only under the internal CC profile (CP-stm-081 Stage 2): the components behind final_score. */
+  cc?: CcScoringBreakdown;
 }
 
 // ─── CP-062 embedding availability and degradation (§6.12, §6.13, §7.4) ─────
@@ -923,17 +1065,40 @@ export type EmbeddingAvailabilityCondition =
  * NOT assert that this particular invocation would otherwise have run a vector
  * query, and no consumer may read it that way.
  *
- * `scope` is a closed single value and is load-bearing: both tools merge local
- * results with remote FTS-only rows, so a bare key would read as applying to
- * the whole merged set. Carries no time value of any kind (§6.13).
+ * `scope` is a closed single value: this describes the caller's provider health,
+ * not each project's search outcome (reported separately in sources).
+ * Carries no time value of any kind (§6.13).
  */
 export interface SemanticUnavailableInfo {
   reason: EmbeddingUnavailableReason;
   scope: 'local_project';
 }
 
-/** sams_search output; scoring breakdowns occur only on local query-mode rows. */
+export interface SearchNotSearched {
+  given: string;
+  project_id?: string;
+  project?: string;
+  reason: 'unresolved' | 'unavailable' | 'error' | 'no_federation';
+}
+
+export interface SearchIgnored {
+  given: string;
+  reason: 'cross_project_false' | 'project_ids_given';
+}
+
+/** CP-stm-083: scope and list outcomes, not result completeness or an absence check. */
+export interface SearchSources<K extends string, L extends string> {
+  mode: 'named' | 'all' | 'local';
+  searched: Array<{ project: string; project_id: string; search: K; failed?: L[]; root?: string }>;
+  not_searched?: SearchNotSearched[];
+  ignored?: SearchIgnored[];
+}
+export type StateSearchSources = SearchSources<'hybrid' | 'keyword' | 'metadata', 'keyword' | 'meaning' | 'importance'>;
+export type FileSearchSources = SearchSources<'hybrid' | 'keyword', 'keyword' | 'meaning'>;
+
+/** sams_search output; every project's query-mode rows support scoring breakdowns. */
 export interface SearchOutput {
+  sources?: StateSearchSources;
   results: SearchResult[];
   total_matches: number;
   /**
@@ -977,6 +1142,7 @@ export interface MigrationManifestV1 {
 export interface WriteInput {
   type: EntryType;
   content: string;
+  compact_summary?: string;
   title?: string;
   section?: string;
   tags?: string[];
@@ -1013,7 +1179,19 @@ export interface WriteOutput {
   action: 'CREATE' | 'REINFORCE' | 'MERGE_SUGGESTED';
   similar_entry: SimilarEntry | null;
   /** Present only when action='CREATE'. Indicates whether agent summary is needed (CP-026). */
-  compact_summary_status?: 'content_passthrough' | 'pending';
+  compact_summary_status?: CompactSummaryStatus;
+  warnings?: string[];
+  similar_entries?: SimilarEntrySuggestion[];
+}
+
+export type CompactSummaryStatus = 'content_passthrough' | 'agent_generated' | 'pending';
+export interface SimilarEntrySuggestion extends SimilarEntry {
+  type: EntryType;
+  section: string | null;
+  epistemic_status: string;
+  modified_at: string;
+  arm: 'cosine' | 'jaccard';
+  compact_summary: string | null;
 }
 
 export interface SimilarEntry {
@@ -1027,6 +1205,7 @@ export interface SimilarEntry {
 export interface UpdateInput {
   entry_id: string;
   version: number;
+  valid_at?: string;
   type?: EntryType;
   content?: string;
   title?: string;
@@ -1065,6 +1244,11 @@ export interface SupersedeInput {
   entry_id: string;
   new_content: string;
   reason: string;
+  tags?: string[];
+  triggers?: string[];
+  valid_at?: string;
+  foundational?: boolean;
+  compact_summary?: string;
   type?: EntryType;
   title?: string;
   section?: string;
@@ -1088,19 +1272,38 @@ export interface SupersedeOutput {
   old_entry_id: string;
   old_entry_invalidated_at: string;
   successor_metadata?: {
+    title: SuccessorField<string | null>;
+    section: SuccessorField<string | null>;
+    tags: SuccessorField<string[] | null>;
+    triggers: SuccessorField<string[] | null>;
+    subject_type: SuccessorField<string | null>;
+    subject_id: SuccessorField<string | null>;
+    confidence: SuccessorField<number>;
+    confidence_source: SuccessorField<string>;
+    epistemic_status: SuccessorField<string>;
+    valid_at: SuccessorField<string | null>;
     type: { value: EntryType; source: 'explicit' | 'inherited' | 'preserved' | 're-derived' };
     injection_priority: { value: InjectionPriority; source: 'explicit' | 'inherited' | 'preserved' | 're-derived' };
     foundational: { value: boolean; source: 'explicit' | 'inherited' | 'preserved' | 're-derived' };
     preserve_until: { value: string | null; source: 'explicit' | 'inherited' | 'preserved' | 're-derived' };
   };
   /** Whether the new entry needs an agent-generated summary (CP-026). */
-  compact_summary_status: 'content_passthrough' | 'pending';
+  compact_summary_status: CompactSummaryStatus;
+  warnings?: string[];
+}
+
+export interface SuccessorField<T> {
+  value: T;
+  source: 'explicit' | 'inherited' | 'default' | 'preserved' | 're-derived';
 }
 
 /** sams_merge input (§4.1) */
 export interface MergeInput {
   content: string;
   source_entry_ids: string[];
+  compact_summary?: string;
+  tags?: string[];
+  triggers?: string[];
   session_id?: string;
   title?: string;
   type?: EntryType;
@@ -1121,7 +1324,8 @@ export interface MergeOutput {
   lineage_ids: number[];
   warning?: { type: string; details: string; low_pairs?: { entry_a: string; entry_b: string; similarity: number }[] };
   /** Whether the merged entry needs an agent-generated summary (CP-026). */
-  compact_summary_status: 'content_passthrough' | 'pending';
+  compact_summary_status: CompactSummaryStatus;
+  warnings?: string[];
 }
 
 /** sams_get_state input (§5.1) */
@@ -1130,6 +1334,7 @@ export interface GetStateInput {
   include_history?: boolean;
   include_lineage?: boolean;
   include_related?: boolean;
+  include_scoring?: boolean;
 }
 
 /** sams_sql input (§5.1, CP-019: federation target; CP-052: maintenance mode).
@@ -1139,6 +1344,10 @@ export interface GetStateInput {
  *  max_rows/affected_entry_ids apply only to maintenance mode. */
 export interface SqlInput {
   query: string;
+  project?: string;
+  on_behalf_of_session_id?: string;
+  on_behalf_of_actor_type?: FrameworkRole;
+  on_behalf_of_actor_id?: string;
   params?: (string | number | boolean | null | bigint)[];
   target?: 'project' | 'federation';
   mode?: 'read' | 'write' | 'maintenance';
@@ -1153,6 +1362,9 @@ export interface SqlInput {
  *  (CP-052 redesign folds the capability into sams_sql). */
 export interface MaintenanceSqlInput {
   query: string;
+  on_behalf_of_session_id?: string;
+  on_behalf_of_actor_type?: FrameworkRole;
+  on_behalf_of_actor_id?: string;
   params?: (string | number | boolean | null | bigint)[];
   write_tables: string[];
   reason: string;
@@ -1219,6 +1431,51 @@ export interface MaintenanceResult {
   tasks_skipped: string[];
   duration_ms: number;
   budget_exceeded: boolean;
+}
+
+export type EntryAddressResult = { stored_id: string } | {
+  error: 'not_found' | 'foreign_project' | 'malformed'; project?: string;
+};
+export interface StateReplacementInfo {
+  superseded_by: string | null;
+  superseded_via: 'supersede' | 'merge' | null;
+  current_successor: string | null;
+}
+export interface StatusInput { projects?: string[] }
+export interface ProjectStatusReport {
+  identity: { name: string; uuid: string | null; path: string; registry_match: unknown };
+  state_entries: { by_embedding_status: Record<string, number>; complete_without_vector: number | 'unknown'; vector_error?: string;
+    session_numbers_ahead: number | 'unknown'; session_numbers_error?: string };
+  maintenance: Record<string, unknown> | 'no record';
+  session_index: {
+    session_embedding_cursor: string | null; session_reconciliation_cursor: string | null; by_embedding_status: Record<string, number>;
+    /** Recorded last-run health, not a claim about a run currently in progress. */
+    last_run: 'unknown' | {
+      trigger: 'startup' | 'maintenance' | 'on_demand' | 'unknown'; steps: 'full' | 'cleanup_only' | 'unknown';
+      /** Normalized UTC timestamp, or the literal 'unknown'. */
+      finished_at: string; outcome: 'complete' | 'error' | 'deferred_busy';
+      drain: { ran: true; write_failed: boolean; claims_stranded: number }
+        | { ran: false; write_failed: 'not run'; claims_stranded: 'not run' };
+      /** Normal partial-run scope, not an anomaly or a reconstruction of an earlier full run. */
+      observation?: string;
+    };
+  };
+  notifications: Record<string, unknown>;
+  curation: CurationReport;
+  embedding_service?: 'unknown' | { available: boolean; reason?: string; since?: string };
+  session_pipeline?: unknown;
+  anomalies: string[];
+}
+
+export type CandidateClassReport<T> = { count: number; items: T[] } | { error: string };
+export interface CurationEntry { entry_id: string; title: string | null; estimated_tokens: number | null }
+export interface CurationReport {
+  awaiting_summary: CandidateClassReport<CurationEntry>;
+  oversized: CandidateClassReport<CurationEntry>;
+  long_by_design: number | { error: string };
+  identical_content: CandidateClassReport<{ content_hash: string; member_count: number; entry_ids: string[] }>;
+  fragment_cluster: CandidateClassReport<{ subject_type: string; subject_id: string | null; member_count: number; avg_tokens: number; entry_ids: string[] }>;
+  high_merge_generation: CandidateClassReport<{ entry_id: string; title: string | null; merge_generation: number }>;
 }
 
 // ─── Federation Interfaces (§3.10, §8) ──────────────────────
@@ -1484,6 +1741,7 @@ export interface FileSearchResult {
 
 /** file_search output (§5.9) */
 export interface FileSearchOutput {
+  sources?: FileSearchSources;
   results: FileSearchResult[];
   total_matches: number;
   truncated: boolean;
@@ -1502,9 +1760,9 @@ export interface FileSearchParams {
   section_heading?: string;
   max_results?: number;
   cross_project?: boolean;
-  /** Limit cross-project fan-out to specific project IDs (CP-029.05) */
+  /** Search exactly these names/UUIDs; home only if named. Empty means home only. */
   project_ids?: string[];
-  /** Search within a specific project group (CP-029.05) */
+  /** Search the group's active members when project_ids is not given. */
   project_group?: string;
 }
 

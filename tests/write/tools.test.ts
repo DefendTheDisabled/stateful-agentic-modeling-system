@@ -264,6 +264,8 @@ describe('writeEntry', () => {
       skip_audn: true,
       _crossProjectMetadata: {
         source_project_id: 'spoofed-project',
+        source_executor_session_id: 'spoofed-session',
+        source_session_index: 999,
         cross_project: true,
         injected: 'spoofed',
         migration_source: { file_path: 'malformed-hidden-provenance.md' },
@@ -329,6 +331,7 @@ describe('writeEntry', () => {
         _crossProjectMetadata: {
           source_project_id: 'spoofed-project',
           source_executor_session_id: 'spoofed-session',
+          source_session_index: 999,
           cross_project: false,
           injected: 'spoofed',
         },
@@ -352,6 +355,7 @@ describe('writeEntry', () => {
         expect(metadata.migration_source).toEqual(VALID_MIGRATION_SOURCE);
         expect(metadata.source_project_id).toBe('source-project');
         expect(metadata.source_executor_session_id).toBe('ses_cp065_executor');
+        expect(metadata.source_session_index).toBe(testSessionContext().session_index);
         expect(metadata.cross_project).toBe(true);
         expect(metadata.injected).toBeUndefined();
       } finally {
@@ -898,7 +902,7 @@ describe('mergeEntries', () => {
     expect(newEntry!.confidence_source).toBe('derived');
   });
 
-  test('48h protection window blocks recent entries', async () => {
+  test('deliberate merge accepts recent entries without an age lock', async () => {
     // Create a very recent entry
     const recent = await writeEntry(db, {
       type: 'observation',
@@ -907,16 +911,8 @@ describe('mergeEntries', () => {
     }, provider);
     // Don't age it — it's within 48h window
 
-    try {
-      await mergeEntries(db, {
-        content: 'Should fail — recent entry.',
-        source_entry_ids: [sourceIds[0], recent.entry_id],
-      }, provider);
-      expect(true).toBe(false);
-    } catch (err: any) {
-      expect(err.name).toBe('ProtectedEntryError');
-      expect(err.protected_entries.some((e: any) => e.entry_id === recent.entry_id)).toBe(true);
-    }
+    const merged = await mergeEntries(db, { content: 'Merged recent entry.', source_entry_ids: [sourceIds[0], recent.entry_id] }, provider);
+    expect(merged.source_entries_invalidated).toEqual([sourceIds[0], recent.entry_id]);
   });
 
   test('ALWAYS_LOADED entries cannot be merged', async () => {
@@ -931,6 +927,7 @@ describe('mergeEntries', () => {
       expect(true).toBe(false);
     } catch (err: any) {
       expect(err.name).toBe('ProtectedEntryError');
+      expect(err.protected_entries[0].reason).toBe('always_loaded');
     }
   });
 
@@ -1228,8 +1225,11 @@ describe('CP-056: type/section re-derivation and reclassification guardrails', (
     expect(result.successor_metadata?.injection_priority.source).toBe('re-derived');
 
     const rendered = formatSingle(successor);
-    expect(rendered).toContain('### Working Model');
-    expect(rendered).not.toContain('### Recent Observations');
+    // CP-stm-085 A1: group headings are `##`, and each full entry has its own addressed `###` heading
+    // naming its type, so the successor renders inside the Working Model group as a working_model.
+    expect(rendered).toContain('\n## Working Model\n### ');
+    expect(rendered).toMatch(/^### \S+ · .* · working_model · /m);
+    expect(rendered).not.toContain('Recent Observations');
   });
 
   test('derived-default update reclassifications re-derive tier in both directions', async () => {

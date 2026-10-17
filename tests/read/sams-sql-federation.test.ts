@@ -11,7 +11,7 @@ import { mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
-import { openFederation } from '../../src/core/federation.js';
+import { openFederation, openFederationReadonly } from '../../src/core/federation.js';
 import { executeSamsSQL } from '../../src/read/tools.js';
 import { SqlSecurityError } from '../../src/errors.js';
 import type { SessionContext } from '../../src/types.js';
@@ -19,6 +19,7 @@ import type { SessionContext } from '../../src/types.js';
 let db: Database;
 let readonlyDb: Database;
 let federationDb: Database;
+let federationReadDb: Database;
 let testDtdRoot: string;
 
 const mockSessionContext: SessionContext = {
@@ -52,11 +53,13 @@ beforeAll(() => {
   mkdirSync(testDtdRoot, { recursive: true });
   federationDb = openFederation(testDtdRoot);
   federationDb.exec('PRAGMA foreign_keys = ON');
+  federationReadDb = openFederationReadonly(testDtdRoot);
 });
 
 afterAll(() => {
   cleanupDb(db);
   try { federationDb.close(); } catch { /* ignore */ }
+  try { federationReadDb.close(); } catch { /* ignore */ }
   try { rmSync(testDtdRoot, { recursive: true, force: true }); } catch { /* ignore */ }
 });
 
@@ -68,7 +71,7 @@ describe('sams_sql federation read', () => {
       query: "SELECT COUNT(*) as c FROM registry_entries",
       target: 'federation',
       mode: 'read',
-    }, null, federationDb);
+    }, null, federationDb, federationReadDb);
     expect(result.rows).toBeDefined();
     expect(result.row_count).toBeGreaterThanOrEqual(0);
     expect(result.columns).toContain('c');
@@ -79,7 +82,7 @@ describe('sams_sql federation read', () => {
       query: "SELECT COUNT(*) as c FROM projects",
       target: 'federation',
       mode: 'read',
-    }, null, federationDb);
+    }, null, federationDb, federationReadDb);
     expect(result.rows).toBeDefined();
   });
 

@@ -15,7 +15,7 @@ import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { samsDebug } from '../../src/core/debug.js';
 import { createTestDb, cleanupDb } from '../fixtures/test-helpers.js';
 import { openFederation, registerProject } from '../../src/core/federation.js';
-import { DEFAULT_FILE_CATEGORY_SUFFIXES, DEFAULT_FILE_AUTHORITY_PATTERNS, FILE_CROSS_PROJECT_MULTIPLIER, VEC0_MAX_K } from '../../src/constants.js';
+import { DEFAULT_FILE_CATEGORY_SUFFIXES, DEFAULT_FILE_AUTHORITY_PATTERNS, VEC0_MAX_K } from '../../src/constants.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
@@ -594,7 +594,7 @@ describe('cross-project federation fan-out', () => {
     expect(projectIds.has('remote-project')).toBe(true);
   });
 
-  test('cross-project results have 0.75 score multiplier', () => {
+  test('CP-stm-083: cross-project keyword scores have no multiplier', () => {
     indexFile('docs/local.md', '# Activation Engine\nActivation engine computes relevance.');
     indexFileInDb(remoteDb, remoteDir, 'remote.md', '# Activation Engine\nActivation engine computes relevance.');
 
@@ -618,13 +618,10 @@ describe('cross-project federation fan-out', () => {
       expect(localResult.score).toBeCloseTo(localOnly.results[0].score, 4);
     }
 
-    // Remote score = local_score × 0.75
-    // Both files have identical content so they should have similar base scores
+    // Both projects run the same single keyword list on identical fixture files.
     if (localResult && remoteResult) {
-      // Remote should have lower score due to multiplier
-      expect(remoteResult.score).toBeLessThan(localResult.score);
       // Remote score should be approximately 0.75 × local score
-      expect(remoteResult.score).toBeCloseTo(localResult.score * FILE_CROSS_PROJECT_MULTIPLIER, 2);
+      expect(remoteResult.score).toBe(localResult.score);
     }
   });
 

@@ -89,15 +89,18 @@ stability_base AS (
 stability_calc AS (
   -- Step 2: compute dynamic retrieval_strength using hybrid session+calendar distance
   SELECT sb.*,
-    MAX(0.05, EXP(
+    MIN(1.0, MAX(0.05, EXP(
       -(CASE
-          WHEN sb.last_useful_accessed_session_index IS NOT NULL THEN
+          WHEN sb.last_useful_accessed_session_index IS NOT NULL
+            AND sb.last_useful_accessed_session_index <= $current_session_index THEN
             1.0 * ($current_session_index - sb.last_useful_accessed_session_index)
             + 0.3 * LN(1.0 + COALESCE(
                 julianday('now') - julianday(sb.last_useful_accessed_at),
                 julianday('now') - julianday(COALESCE(sb.last_accessed_at, sb.created_at))
               ))
-          WHEN sb.created_session_index IS NOT NULL THEN
+          WHEN sb.last_useful_accessed_session_index IS NULL
+            AND sb.created_session_index IS NOT NULL
+            AND sb.created_session_index <= $current_session_index THEN
             1.0 * ($current_session_index - sb.created_session_index)
             + 0.3 * LN(1.0 + (julianday('now') - julianday(sb.created_at)))
           ELSE
@@ -107,7 +110,7 @@ stability_calc AS (
             + 0.3 * LN(1.0 + (julianday('now') - julianday(COALESCE(sb.last_accessed_at, sb.created_at))))
         END)
       / sb.stability
-    )) AS current_retrieval_strength
+    ))) AS current_retrieval_strength
   FROM stability_base sb
 )
 SELECT sc.entry_id, sc.type, sc.section, sc.title, sc.estimated_tokens,
@@ -157,7 +160,11 @@ ORDER BY base_score DESC, sc.modified_at DESC, sc.entry_id ASC`;
  * Computes importance_score = raw_base_score × phase_boost.
  * NO confidence, status, or content_gate — those are applied post-RRF (§5.2 step 6).
  */
-export function buildSearchCTE(params: CTEParams): string {
+export function buildSearchCTE(params: CTEParams, validityPredicate?: string, stateSource?: string): string {
+  // CP-stm-081: internal replay only; callers supply a fixed fragment with named bindings.
+  // Unset hook arguments preserve the production SQL, including the Phase 4 phase guard.
+  const validity = validityPredicate ?? 'se.invalid_at IS NULL';
+  const source = stateSource ?? 'state_entries';
   return `\
 WITH utility_decay AS (
   -- CP-042: Compute decayed TWU/TWEM at query time (search path)
@@ -165,8 +172,8 @@ WITH utility_decay AS (
     se.id,
     se.twu * EXP(-$utility_decay_rate * MAX(0, $current_session_index - COALESCE(se.last_twu_session_index, $current_session_index))) AS decayed_twu,
     se.twem * EXP(-$stability_decay_rate * MAX(0, $current_session_index - COALESCE(se.last_twu_session_index, $current_session_index))) AS decayed_twem
-  FROM state_entries se
-  WHERE se.invalid_at IS NULL
+  FROM ${source} se
+  WHERE ${validity}
     AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
 ),
 stability_base AS (
@@ -187,15 +194,15 @@ stability_base AS (
         END
       )
     )) AS stability
-  FROM state_entries se
+  FROM ${source} se
   JOIN utility_decay ud ON ud.id = se.id
-  WHERE se.invalid_at IS NULL
+  WHERE ${validity}
     AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
 ),
 stability_calc AS (
   SELECT sb.*,
     MAX(0.05, EXP(
-      -(CASE
+      -(MAX(0.0, CASE
           WHEN sb.last_useful_accessed_session_index IS NOT NULL THEN
             1.0 * ($current_session_index - sb.last_useful_accessed_session_index)
             + 0.3 * LN(1.0 + COALESCE(
@@ -210,7 +217,7 @@ stability_calc AS (
               (julianday('now') - julianday(COALESCE(sb.last_accessed_at, sb.created_at))) / 1.0
             )
             + 0.3 * LN(1.0 + (julianday('now') - julianday(COALESCE(sb.last_accessed_at, sb.created_at))))
-        END)
+        END))
       / sb.stability
     )) AS current_retrieval_strength
   FROM stability_base sb
@@ -228,10 +235,16 @@ SELECT sc.entry_id, sc.type, sc.section, sc.title, sc.estimated_tokens,
                 / ($utility_prior_strength + sc.decayed_twem))
    + 0.15 * MIN(sc.times_derived / 5.0, 1.0)
     ) * CASE
-          WHEN $current_phase IS NOT NULL AND (
-              EXISTS (SELECT 1 FROM json_each(sc.tags) jt WHERE jt.value = $current_phase)
-              OR sc.section = $current_phase
-              OR sc.section LIKE $current_phase || '/%'
+          -- Match String.trim's whitespace set; nonblank phase values remain literal.
+          WHEN $current_phase IS NOT NULL
+            AND trim($current_phase, char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279)) <> '' AND (
+              CASE WHEN json_valid(sc.tags) THEN
+                CASE WHEN json_type(sc.tags) = 'array' THEN
+                  EXISTS (SELECT 1 FROM json_each(sc.tags) jt
+                          WHERE jt.type = 'text' AND jt.value = $current_phase COLLATE BINARY)
+                ELSE 0 END ELSE 0 END
+              OR sc.section = $current_phase COLLATE BINARY
+              OR instr(sc.section, $current_phase || '/') = 1
           ) THEN 1.3
           ELSE 1.0
         END AS importance_score

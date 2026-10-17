@@ -20,6 +20,7 @@ CREATE TABLE project (
 
 CREATE TABLE session (
   id TEXT PRIMARY KEY,
+  directory TEXT NOT NULL DEFAULT '',
   project_id TEXT NOT NULL REFERENCES project(id),
   parent_id TEXT,
   title TEXT NOT NULL,

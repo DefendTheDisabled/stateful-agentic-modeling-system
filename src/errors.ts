@@ -68,21 +68,29 @@ export class EmbeddingError extends Error {
 export class EntrySupersededError extends Error {
   readonly entry_id: string;
   readonly superseded_by: string | null;
+  readonly superseded_via: 'supersede' | 'merge' | null;
 
-  constructor(entry_id: string, superseded_by: string | null) {
-    super(`Entry ${entry_id} has been superseded. Use sams_get_state to find current version.`);
+  constructor(entry_id: string, superseded_by: string | null, via: 'supersede' | 'merge' | null = superseded_by ? 'supersede' : null) {
+    super(superseded_by
+      ? via === 'merge'
+        ? `Entry ${entry_id} was merged into ${superseded_by}. Retrieve it before deciding whether your change still applies.`
+        : `Entry ${entry_id} has been superseded by ${superseded_by}. Retrieve it before deciding whether your change still applies.`
+      : `Entry ${entry_id} is no longer current. No usable replacement pointer is available; retrieve the entry to inspect its recorded state and lineage before deciding whether your change still applies.`);
     this.name = 'EntrySupersededError';
     this.entry_id = entry_id;
     this.superseded_by = superseded_by;
+    this.superseded_via = via;
   }
 }
 
 /** Protected entries cannot be merged (§4.7) */
 export class ProtectedEntryError extends Error {
-  readonly protected_entries: { entry_id: string; preserve_until: string | null }[];
+  readonly protected_entries: { entry_id: string; preserve_until: string | null; reason: 'preserve_until' | 'always_loaded' }[];
 
-  constructor(entries: { entry_id: string; preserve_until: string | null }[]) {
-    super(`Cannot merge protected entries: ${entries.map(e => e.entry_id).join(', ')}`);
+  constructor(entries: { entry_id: string; preserve_until: string | null; reason: 'preserve_until' | 'always_loaded' }[]) {
+    super(`Cannot merge protected entries: ${entries.map(e => e.reason === 'preserve_until'
+      ? `${e.entry_id} (preserve_until ${e.preserve_until}; merge after that date, or move it into the past with sams_update)`
+      : `${e.entry_id} (always-loaded; change its injection_priority with sams_update first if merging is intended)`).join(', ')}`);
     this.name = 'ProtectedEntryError';
     this.protected_entries = entries;
   }
@@ -107,6 +115,14 @@ export class SAMSError extends Error {
     super(`${code}: ${message}`);
     this.name = 'SAMSError';
     this.code = code;
+  }
+}
+
+/** A validated statement failed at SQLite execution, not at a policy boundary. */
+export class SqlExecutionError extends Error {
+  constructor(message: string) {
+    super(`SQL error: ${message}`);
+    this.name = 'SqlExecutionError';
   }
 }
 

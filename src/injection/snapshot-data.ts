@@ -1,0 +1,274 @@
+/** CP-stm-085: one selection-local read of state and semantic event evidence. No writes. */
+import type { Database } from 'bun:sqlite';
+import type { EntryType, EpistemicStatus, InjectionEntry, ListedInjectionEntry, SnapshotEvent } from '../types.js';
+import { ENTRY_TYPES, isActiveEntryType } from '../types.js';
+import { eventAgeDays, eventTimeMs } from '../core/entry-events.js';
+import { findReplacement, type Replacement } from '../core/replacement.js';
+import { resolveEntryIds } from '../read/tools.js';
+import { computeContentHash } from './anti-feedback.js';
+import { computeObservedRevision } from './revision.js';
+import { displayEntryId } from './formatting.js';
+
+export const DAY_MS = 86_400_000;
+
+export interface SnapshotRow {
+  id: number; entry_id: string; type: EntryType; section: string | null;
+  title: string | null; content: string; compact_summary: string | null;
+  metadata: string | null; confidence: number; epistemic_status: EpistemicStatus;
+  foundational: number; injection_priority: string; subject_id: string | null;
+  created_at: string; invalid_at: string | null; tags: string | null;
+}
+
+export interface SemanticEvent {
+  at: number; kind: 'created' | 'revised' | 'status changed'; sequence: number;
+}
+
+export interface EntryEvidence {
+  semantic: SemanticEvent[];
+  latest: number | null;
+  replacement: Replacement | null;
+}
+
+export interface SnapshotData {
+  rows: SnapshotRow[];
+  byId: Map<string, SnapshotRow>;
+  evidence: Map<number, EntryEvidence>;
+  selectedAt: string;
+  selectedMs: number;
+}
+
+export function isSessionPerformance(row: Pick<SnapshotRow, 'type' | 'section'>): boolean {
+  return row.type === 'agent_state' && row.section?.split('/')[0]?.trim() === 'Session Performance';
+}
+
+export function isProfile(row: Pick<SnapshotRow, 'type' | 'section'>): boolean {
+  return row.type === 'agent_state' && row.section === 'Performance Patterns';
+}
+
+export function isCurrentStartRow(row: SnapshotRow): boolean {
+  return row.invalid_at === null && row.injection_priority !== 'ARCHIVE' &&
+    row.epistemic_status !== 'eliminated' && row.epistemic_status !== 'superseded';
+}
+
+export function readSnapshotData(db: Database, selectedAt: string): SnapshotData {
+  const selectedMs = eventTimeMs(selectedAt);
+  if (selectedMs === null) throw new Error('Invalid snapshot selection instant');
+  const rows = db.query<SnapshotRow, []>(`
+    SELECT id, entry_id, type, section, title, content, compact_summary, metadata,
+           confidence, epistemic_status, foundational, injection_priority, subject_id,
+           created_at, invalid_at, tags
+    FROM state_entries WHERE type IN (${ENTRY_TYPES.map(t => `'${t}'`).join(',')})
+  `).all().filter(row => isActiveEntryType(row.type));
+  const byId = new Map(rows.map(row => [row.entry_id, row]));
+  const evidence = new Map<number, EntryEvidence>();
+  for (const row of rows) {
+    const created = eventTimeMs(row.created_at);
+    const semantic: SemanticEvent[] = created !== null && created <= selectedMs
+      ? [{ at: created, kind: 'created', sequence: 0 }] : [];
+    evidence.set(row.id, { semantic, latest: semantic[0]?.at ?? null, replacement: null });
+  }
+  // Only field/time/identity/initial-retirement flags cross the boundary: no old/new bodies.
+  const history = db.query<{
+    state_entry_id: number; sequence_number: number; field_changed: string; created_at: string;
+    initial_content: number; retirement_status: number;
+  }, []>(`
+    SELECT sh.state_entry_id, sh.sequence_number, sh.field_changed, sh.created_at,
+           (sh.field_changed = 'content' AND sh.old_value IS NULL) AS initial_content,
+           (sh.field_changed = 'epistemic_status' AND sh.new_value = 'superseded'
+             AND se.invalid_at IS NOT NULL) AS retirement_status
+    FROM state_history sh JOIN state_entries se ON se.id = sh.state_entry_id
+    WHERE se.type IN (${ENTRY_TYPES.map(t => `'${t}'`).join(',')})
+      AND sh.field_changed IN ('content', 'epistemic_status')
+      AND sh.old_value IS NOT sh.new_value
+    ORDER BY sh.state_entry_id, sh.sequence_number
+  `).all();
+  for (const record of history) {
+    const entry = evidence.get(record.state_entry_id);
+    const at = eventTimeMs(record.created_at);
+    if (!entry || at === null || at > selectedMs) continue;
+    if (record.initial_content) {
+      // Initial history witnesses creation, never a second revision.
+      if (!entry.semantic.some(event => event.kind === 'created')) {
+        entry.semantic.push({ at, kind: 'created', sequence: record.sequence_number });
+      }
+    } else if (!record.retirement_status) {
+      entry.semantic.push({ at, kind: record.field_changed === 'content' ? 'revised' : 'status changed',
+        sequence: record.sequence_number });
+    }
+  }
+  for (const entry of evidence.values()) {
+    entry.semantic.sort((a, b) => b.at - a.at || b.sequence - a.sequence);
+    entry.latest = entry.semantic[0]?.at ?? null;
+  }
+  return { rows, byId, evidence, selectedAt, selectedMs };
+}
+
+export function isoInstant(at: number): string { return new Date(Math.floor(at)).toISOString(); }
+
+function summarySource(metadata: string | null): string | null {
+  try {
+    const source: unknown = JSON.parse(metadata ?? '{}')?.compact_summary_source;
+    return typeof source === 'string' ? source : null;
+  } catch { return null; }
+}
+
+export function navigation(row: SnapshotRow, data: SnapshotData): ListedInjectionEntry {
+  const latest = data.evidence.get(row.id)?.latest ?? null;
+  return {
+    entry_id: row.entry_id, type: row.type, section: row.section, title: row.title,
+    confidence: row.confidence, epistemic_status: row.epistemic_status,
+    compact_summary: row.compact_summary, compact_summary_source: summarySource(row.metadata),
+    staleness_days: eventAgeDays(latest === null ? null : isoInstant(latest), data.selectedAt),
+  };
+}
+
+export function fullEntry(row: SnapshotRow, data: SnapshotData): InjectionEntry {
+  return { ...navigation(row, data), content: row.content, injection_type: 'initial',
+    canonical_hash: computeContentHash(row.content),
+    observed_revision: computeObservedRevision(row.content, row.epistemic_status, row.invalid_at) };
+}
+
+/** Frozen event keys, not modified_at or lexical display-ID order. */
+export function newestCreated(a: SnapshotRow, b: SnapshotRow): number {
+  return (eventTimeMs(b.created_at) ?? -Infinity) - (eventTimeMs(a.created_at) ?? -Infinity) || b.id - a.id;
+}
+
+export function latestEventOrder(data: SnapshotData, a: SnapshotRow, b: SnapshotRow): number {
+  return (data.evidence.get(b.id)?.latest ?? -Infinity) - (data.evidence.get(a.id)?.latest ?? -Infinity) ||
+    a.entry_id.localeCompare(b.entry_id);
+}
+
+function replacement(db: Database, row: SnapshotRow, data: SnapshotData): Replacement {
+  const evidence = data.evidence.get(row.id)!;
+  return evidence.replacement ??= findReplacement(db, row.id);
+}
+
+export function recentEvents(
+  db: Database, data: SnapshotData, visibleProfile: (row: SnapshotRow) => boolean,
+): { events: SnapshotEvent[]; sevenDayCount: number } {
+  const projected: Array<SnapshotEvent & { at: number }> = [];
+  const namedCreations = new Set<string>();
+  const changed = new Set<string>();
+  for (const row of data.rows) {
+    if (isSessionPerformance(row) || !visibleProfile(row) ||
+        (row.invalid_at === null && row.injection_priority === 'ARCHIVE')) continue;
+    const evidence = data.evidence.get(row.id)!;
+    const retiredAt = eventTimeMs(row.invalid_at);
+    const isRetired = row.invalid_at !== null;
+    if (isRetired && (retiredAt === null || retiredAt > data.selectedMs)) continue;
+    const allTimes = [...evidence.semantic.map(e => e.at), ...(isRetired ? [retiredAt!] : [])];
+    if (allTimes.some(at => at >= data.selectedMs - 7 * DAY_MS)) changed.add(row.entry_id);
+    const latest = evidence.semantic[0];
+    if (!isRetired && !latest) continue;
+    const route = isRetired ? replacement(db, row, data) : null;
+    if (route?.immediate) namedCreations.add(route.immediate.entry_id);
+    const destination = route?.current ? data.byId.get(route.current) : undefined;
+    projected.push({
+      ...navigation(row, data), at: isRetired ? retiredAt! : latest!.at,
+      event_at: isoInstant(isRetired ? retiredAt! : latest!.at),
+      event_kind: isRetired ? route?.immediate?.via === 'supersede' ? 'superseded'
+        : route?.immediate?.via === 'merge' ? 'merged' : 'invalidated' : latest!.kind,
+      event_count: evidence.semantic.length + (isRetired ? 1 : 0),
+      current_replacement: destination ? navigation(destination, data) : null,
+      has_replacement_route: route?.immediate !== null && route?.immediate !== undefined,
+    });
+  }
+  // Suppress a creation already explained by retirement, never a later revision/status event.
+  const events = projected.filter(event => event.event_kind !== 'created' || !namedCreations.has(event.entry_id))
+    .sort((a, b) => b.at - a.at || a.entry_id.localeCompare(b.entry_id))
+    .slice(0, 25).map(({ at: _at, ...event }) => event);
+  return { events, sevenDayCount: changed.size };
+}
+
+export interface CheckedCitation { address: string; checkedMs: number | null; endOfDay: boolean }
+
+export function parseCheckedCitations(content: string): CheckedCitation[] {
+  const result: CheckedCitation[] = [];
+  const pattern = /\[([A-Za-z0-9][A-Za-z0-9_.-]*:[1-9][0-9]*)\s*·\s*checked\s+([^\]\r\n]+)\]/g;
+  for (const match of content.matchAll(pattern)) {
+    const time = match[2].trim();
+    const endOfDay = /^\d{4}-\d{2}-\d{2}$/.test(time);
+    const checkedMs = endOfDay
+      ? (() => { const day = eventTimeMs(time); return day === null ? null : day + DAY_MS; })()
+      : eventTimeMs(time);
+    result.push({ address: match[1], checkedMs, endOfDay });
+  }
+  return result;
+}
+
+export function checkedCitationCues(db: Database, data: SnapshotData, limits: SnapshotRow[], projectName: string): Map<string, string[]> {
+  const occurrences = new Map(limits.map(row => [row.entry_id, parseCheckedCitations(row.content)]));
+  const addresses = [...new Set([...occurrences.values()].flat().map(c => c.address))];
+  const localPrefixes = new Set(db.query<{ value: string }, []>(
+    "SELECT value FROM project_meta WHERE key IN ('project_uuid','project_id','project_name')",
+  ).all().map(row => row.value));
+  localPrefixes.add(projectName);
+  const localAddresses = addresses.filter(address => localPrefixes.has(address.split(':')[0]));
+  const resolvedAddresses = resolveEntryIds(db, localAddresses);
+  const resolutions = new Map(localAddresses.map((address, i) => [address, resolvedAddresses[i]]));
+  const result = new Map<string, string[]>();
+  for (const limit of limits) {
+    const cues: string[] = [];
+    for (const citation of occurrences.get(limit.entry_id)!) {
+      const resolved = resolutions.get(citation.address);
+      let state: string | null = null;
+      if (!resolved) state = 'other project, not checked at start';
+      else if ('error' in resolved) state = 'unavailable at start';
+      else {
+        const source = data.byId.get(resolved.stored_id);
+        if (!source) state = 'unavailable at start';
+        else if (source.invalid_at !== null) {
+          const route = replacement(db, source, data);
+          state = route.immediate ? route.current
+            ? `${route.immediate.via === 'merge' ? 'merged into' : 'superseded by'} ${displayEntryId(route.current, projectName)}`
+            : 'no current successor'
+            : 'invalidated';
+        } else if (citation.checkedMs === null) state = 'unavailable at start';
+        else if (data.evidence.get(source.id)!.semantic.some(event => event.kind !== 'created' &&
+          (citation.endOfDay ? event.at >= citation.checkedMs! : event.at > citation.checkedMs!))) {
+          state = 'changed since checked';
+        }
+      }
+      const citedDisplayId = resolutions.has(citation.address) ? displayEntryId(citation.address, projectName) : citation.address;
+      if (state) cues.push(`Source check: ${citedDisplayId} — ${state}`);
+    }
+    result.set(limit.entry_id, cues);
+  }
+  return result;
+}
+
+export interface RatingEvidence { at: number; score: number }
+
+export function readRatings(db: Database, selectedMs: number): Map<number, RatingEvidence[]> {
+  const result = new Map<number, RatingEvidence[]>();
+  const rows = db.query<{ state_entry_id: number; created_at: string; useful_score: number }, []>(`
+    SELECT state_entry_id, created_at, useful_score FROM retrieval_feedback
+    WHERE retrieval_mode IN ('search','context','activation','direct_get')
+  `).all();
+  for (const row of rows) {
+    const at = eventTimeMs(row.created_at);
+    if (at === null || at > selectedMs || !Number.isFinite(row.useful_score)) continue;
+    const values = result.get(row.state_entry_id) ?? [];
+    values.push({ at, score: row.useful_score });
+    result.set(row.state_entry_id, values);
+  }
+  for (const values of result.values()) values.sort((a, b) => a.at - b.at || a.score - b.score);
+  return result;
+}
+
+/** Earliest start on each UTC date, preserving the instant when that date begins to count. */
+export function readActiveDays(db: Database, selectedMs: number): Array<{ day: number; firstStart: number }> {
+  const earliest = new Map<number, number>();
+  for (const row of db.query<{ started_at: string }, []>('SELECT started_at FROM sessions').all()) {
+    const at = eventTimeMs(row.started_at);
+    if (at === null || at > selectedMs) continue;
+    const day = Math.floor(at / DAY_MS);
+    earliest.set(day, Math.min(earliest.get(day) ?? at, at));
+  }
+  return [...earliest].map(([day, firstStart]) => ({ day, firstStart })).sort((a, b) => a.day - b.day);
+}
+
+export function subsequentActiveDays(days: Array<{ day: number; firstStart: number }>, renewed: number, at: number): number {
+  const after = Math.floor(renewed / DAY_MS);
+  return days.reduce((count, date) => count + Number(date.day > after && date.firstStart <= at), 0);
+}

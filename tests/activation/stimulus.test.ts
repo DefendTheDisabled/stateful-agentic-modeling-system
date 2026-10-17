@@ -19,6 +19,7 @@ import {
   checkCriticalEntries,
   checkTriggerMatch,
 } from '../../src/activation/stimulus.js';
+import { updateEntry } from '../../src/write/tools.js';
 import type { SessionContext } from '../../src/types.js';
 
 // ─── Test Helpers ───────────────────────────────────────────
@@ -90,6 +91,57 @@ function makeSessionContext(overrides?: Partial<SessionContext>): SessionContext
     message_count: 5,
     ...overrides,
   };
+}
+
+/**
+ * CP-stm-085 B16: edit an entry through the real governed writer, as an ordinary agent would. The writer
+ * journals every changed field in state_history and moves modified_at, so the critical monitor reads the
+ * footprint a genuine edit leaves, not a hand-bumped timestamp. A different session makes the edit (the
+ * monitored session is never the writer), and the helper checks that the writer really changed the field
+ * and moved modified_at. The writer stamps the wall clock, so the cursors used with it are fixed past dates.
+ */
+async function editEntry(
+  db: Database,
+  entryId: string,
+  fields: { content?: string; tags?: string[]; title?: string },
+): Promise<void> {
+  const before = db.query<{ version: number; modified_at: string }, [string]>(
+    'SELECT version, modified_at FROM state_entries WHERE entry_id = ?',
+  ).get(entryId)!;
+  const result = await updateEntry(
+    db,
+    { entry_id: entryId, version: before.version, ...fields },
+    null,
+    makeSessionContext({ session_id: 'writer-session' }),
+  );
+  expect(result.fields_changed).toEqual(Object.keys(fields));
+  // The edit moved modified_at: a tag or title edit is the confusable twin of a content edit only if it did.
+  const after = db.query<{ modified_at: string }, [string]>(
+    'SELECT modified_at FROM state_entries WHERE entry_id = ?',
+  ).get(entryId)!;
+  expect(after.modified_at > before.modified_at).toBe(true);
+}
+
+/**
+ * The journal row a content edit leaves, written at an exact clock reading, for the tests that must pin the
+ * time (a change that pre-dates the cursor): the real writer stamps the wall clock. The entry row already
+ * holds the edited text and carries modified_at = `at`, as after a real edit; this adds the state_history
+ * row (next sequence number, field content, old text differs from new).
+ */
+function journalContentEdit(db: Database, entryId: string, previousContent: string, at: string): void {
+  const entry = db.query<{ id: number; content: string }, [string]>(
+    'SELECT id, content FROM state_entries WHERE entry_id = ?',
+  ).get(entryId)!;
+  expect(previousContent).not.toBe(entry.content);
+  const { n } = db.query<{ n: number }, [number]>(
+    'SELECT COALESCE(MAX(sequence_number), 0) + 1 AS n FROM state_history WHERE state_entry_id = ?',
+  ).get(entry.id)!;
+  db.prepare(`
+    INSERT INTO state_history (
+      state_entry_id, action, sequence_number, field_changed, old_value, new_value,
+      actor_type, actor_id, session_id, created_at
+    ) VALUES (?, 'WRITE', ?, 'content', ?, ?, 'agent', 'test', 'writer-session', ?)
+  `).run(entry.id, n, previousContent, entry.content, at);
 }
 
 // ─── Test Suite ─────────────────────────────────────────────
@@ -453,51 +505,81 @@ describe('checkCriticalEntries', () => {
   // null→last_activity_at fallback is ISO-'T' (session.ts toISOString), so checkCriticalEntries
   // must normalize the cursor to space-format before the lexical `modified_at > :cursor` compare.
   // (Pre-fix, these fixtures used ISO-'T' modified_at too, which masked the cross-format defect.)
-  test('detects foundational entries modified since last check', () => {
+  //
+  // CP-stm-085 B16: an entry this session was never told about is reported only for a MEANINGFUL change
+  // after the cursor - creation (created_at), or a journaled content / status / promotion edit - never for
+  // a moved modified_at alone. So each positive below carries exactly one genuine witness and lacks the
+  // other: an edited entry is created BEFORE the cursor (creation cannot qualify it) and changed through
+  // the real writer; a created entry has no history. The paired negative is a tag or title edit, which
+  // moves modified_at exactly as a content edit does but is not a meaningful change.
+  test('detects foundational entries whose content was edited since last check; a tag-only edit is silent', async () => {
     insertActivationEntry(db, {
       entry_id: 'crit-001',
       title: 'Discovery deadline: March 15, 2026',
       content: 'All discovery must be completed by March 15, 2026.',
       foundational: 1,
-      modified_at: '2026-03-12 12:00:00',
+      created_at: '2026-03-12 08:00:00',
+      modified_at: '2026-03-12 08:00:00',
     });
+    insertActivationEntry(db, {
+      entry_id: 'crit-001-tags',
+      title: 'Discovery custodians',
+      content: 'Custodians for discovery are listed in the case file.',
+      foundational: 1,
+      created_at: '2026-03-12 08:00:00',
+      modified_at: '2026-03-12 08:00:00',
+    });
+    await editEntry(db, 'crit-001', { content: 'All discovery must be completed by April 1, 2026.' });
+    await editEntry(db, 'crit-001-tags', { tags: ['discovery'] });
 
     const ctx = makeSessionContext({
       last_critical_check_at: '2026-03-12T10:00:00',
     });
 
     const results = checkCriticalEntries(db, ctx);
-    expect(results.length).toBe(1);
-    expect(results[0].entry_id).toBe('crit-001');
+    expect(results.map(r => r.entry_id)).toEqual(['crit-001']);
     expect(results[0].effective_activation).toBe(1.0); // Bypasses scoring
   });
 
-  test('detects ALWAYS_LOADED entries modified since last check', () => {
+  test('detects ALWAYS_LOADED entries whose content was edited since last check; a title-only edit is silent', async () => {
     insertActivationEntry(db, {
       entry_id: 'crit-002',
       title: 'Core constraint',
       content: 'Budget cap for expert witnesses.',
       injection_priority: 'ALWAYS_LOADED',
-      modified_at: '2026-03-12 12:00:00',
+      created_at: '2026-03-12 08:00:00',
+      modified_at: '2026-03-12 08:00:00',
     });
+    insertActivationEntry(db, {
+      entry_id: 'crit-002-title',
+      title: 'Filing limits',
+      content: 'Page limits for filings.',
+      injection_priority: 'ALWAYS_LOADED',
+      created_at: '2026-03-12 08:00:00',
+      modified_at: '2026-03-12 08:00:00',
+    });
+    await editEntry(db, 'crit-002', { content: 'Budget cap for expert witnesses is $50,000.' });
+    await editEntry(db, 'crit-002-title', { title: 'Filing page limits' });
 
     const ctx = makeSessionContext({
       last_critical_check_at: '2026-03-12T10:00:00',
     });
 
     const results = checkCriticalEntries(db, ctx);
-    expect(results.length).toBeGreaterThan(0);
-    expect(results.some(r => r.entry_id === 'crit-002')).toBe(true);
+    expect(results.map(r => r.entry_id)).toEqual(['crit-002']);
   });
 
   test('ignores entries modified before last check', () => {
+    // A genuine journaled content edit (it would qualify if it fell after the cursor) made BEFORE the cursor.
     insertActivationEntry(db, {
       entry_id: 'crit-003',
       title: 'Old constraint',
       content: 'This was modified before the check.',
       foundational: 1,
+      created_at: '2026-03-12 07:00:00',
       modified_at: '2026-03-12 08:00:00',
     });
+    journalContentEdit(db, 'crit-003', 'This constraint was drafted.', '2026-03-12 08:00:00');
 
     const ctx = makeSessionContext({
       last_critical_check_at: '2026-03-12T10:00:00',
@@ -513,6 +595,7 @@ describe('checkCriticalEntries', () => {
       title: 'New foundational entry',
       content: 'Just created in another session.',
       foundational: 1,
+      created_at: '2026-03-12 10:30:00', // a creation after the cursor: created_at alone is the witness (no history row)
       modified_at: '2026-03-12 10:30:00',
     });
 
@@ -533,6 +616,7 @@ describe('checkCriticalEntries', () => {
       content: 'No longer valid.',
       foundational: 1,
       epistemic_status: 'eliminated',
+      created_at: '2026-03-12 12:00:00', // created after the cursor, so only its status keeps it out
       modified_at: '2026-03-12 12:00:00',
     });
 
@@ -545,14 +629,16 @@ describe('checkCriticalEntries', () => {
   });
 
   test('limited to 5 results', () => {
-    // Insert 7 foundational entries
+    // Insert 7 foundational entries, each created after the cursor (a creation burst)
     for (let i = 1; i <= 7; i++) {
+      const at = `2026-03-12 12:0${i}:00`;
       insertActivationEntry(db, {
         entry_id: `crit-batch-${i}`,
         title: `Foundational entry ${i}`,
         content: `Content for foundational entry ${i}.`,
         foundational: 1,
-        modified_at: `2026-03-12 12:0${i}:00`,
+        created_at: at,
+        modified_at: at,
       });
     }
 
@@ -560,8 +646,11 @@ describe('checkCriticalEntries', () => {
       last_critical_check_at: '2026-03-12T10:00:00',
     });
 
+    // The cap is exact and keeps the newest five; an empty result would not satisfy it.
     const results = checkCriticalEntries(db, ctx);
-    expect(results.length).toBeLessThanOrEqual(5);
+    expect(results.map(r => r.entry_id)).toEqual([
+      'crit-batch-7', 'crit-batch-6', 'crit-batch-5', 'crit-batch-4', 'crit-batch-3',
+    ]);
   });
 
   test('critical monitor quarantines retired rows and preserves active controls', () => {
@@ -571,6 +660,7 @@ describe('checkCriticalEntries', () => {
       content: 'active critical content',
       type: 'constraint',
       foundational: 1,
+      created_at: '2026-03-12 12:00:00',
       modified_at: '2026-03-12 12:00:00',
     });
     insertActivationEntry(db, {
@@ -579,6 +669,7 @@ describe('checkCriticalEntries', () => {
       content: 'retired critical content',
       type: 'context_consolidated',
       foundational: 1,
+      created_at: '2026-03-12 12:01:00', // same witness as the active control: only its retired type excludes it
       modified_at: '2026-03-12 12:01:00',
     });
 

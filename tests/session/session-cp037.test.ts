@@ -322,7 +322,9 @@ describe('session_search with project scoping', () => {
     const results = await sessionSearchWithProject(
       sessionDb, samsDb, null, { query: 'test' }, { scope: 'all' }, federationDb,
     );
-    expect(Array.isArray(results)).toBe(true);
+    expect(Array.isArray(results)).toBe(false);
+    expect(results).toHaveProperty('results');
+    expect(results).toHaveProperty('partial_failures');
   });
 });
 

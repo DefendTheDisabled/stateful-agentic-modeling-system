@@ -109,9 +109,9 @@ function canonicalCandidatesForRequest(
 ): string[] {
   const candidates = [requestedId];
 
-  // Delegate to the single-homed exact resolver rather than re-deriving resolution here. This
-  // keeps one definition of "canonical and active" and avoids the looser `resolveEntryIds`
-  // rewrite, which would map a remote request onto a same-sequence local row.
+  // Delegate to the single-homed active-endpoint resolver rather than re-deriving resolution.
+  // resolveEntryIds is strict but resolves only inside its supplied database; transitions also
+  // need the unique active federation endpoint for a remote request.
   const endpoint = resolveActiveStateEndpoint(db, requestedId, federationDb);
   if (endpoint && !candidates.includes(endpoint.entry_id)) candidates.push(endpoint.entry_id);
 

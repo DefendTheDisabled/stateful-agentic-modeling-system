@@ -536,7 +536,15 @@ async function invokeCore(
       title: call.input.title ?? undefined,
     };
     const output = await core.supersedeEntry(db, input, null, undefined, undefined, undefined);
-    return jsonSafeRecord(output);
+    // CP-stm-084 B3 expands the public core report, not CP-060's frozen receipt format.
+    // Preserve the historical verifier and the four original values at this serializer.
+    const metadata = output.successor_metadata;
+    return jsonSafeRecord({ ...output, successor_metadata: metadata ? {
+      type: metadata.type,
+      injection_priority: metadata.injection_priority,
+      foundational: metadata.foundational,
+      preserve_until: metadata.preserve_until,
+    } : undefined });
   }
   const input = {
     ...call.input,

@@ -180,6 +180,7 @@ const TEST_FIXTURE_REFS = [
   'nested:tests/activation/stimulus-turns.test.ts',
   'nested:tests/injection/formatting.test.ts',
   'nested:tests/injection/pipeline.test.ts',
+  'nested:tests/injection/cp085-stage1.test.ts', // CP-stm-085: inactive-twin and mixed-inactive-batch negative controls
   'nested:tests/lifecycle/archival.test.ts',
   'nested:tests/lifecycle/coactivation.test.ts',
   'nested:tests/lifecycle/maintenance.test.ts',
@@ -240,6 +241,48 @@ const RETIRED_MODEL_ALLOWANCES = [
     'CP-stm-082 vector-eligibility negative fixture excludes the retired physical type',
     /seed\(db, 'retired-nearer',/u,
     'nested:tests/read/search-vector-eligibility.test.ts',
+  ),
+  // CP-stm-084 retired-type negative fixtures, one allowance per purpose: neighbouring test titles share the
+  // sixteen-line window, so a per-test split would mislabel purposes. The CP-stm-084 guard pins exact counts.
+  ...allowance(
+    'CP-stm-084 T-A1 retired-row negative controls: a retired physical row answers not-found without its body and stays inspectable only through governed SQL',
+    /retired retrieval returns not-found without exposing the quarantined body|retired rows remain inspectable only through governed SQL diagnostics/u,
+    'nested:tests/read/entry-address.test.ts',
+  ),
+  ...allowance(
+    'CP-stm-084 T-A2 replacement-traversal negative controls: a retired physical row is never the replacement or the end of a replacement chain',
+    /newest active child is shared by retrieval and both structured refusals|three-step chain, retired end, cycle and absent replacement retain truthful nulls/u,
+    'nested:tests/read/entry-address.test.ts',
+  ),
+  ...allowance(
+    'CP-stm-084 T-F4 curation negative controls: retired physical rows are neither counted as awaiting a summary nor grouped into any structural candidate class',
+    /full pending counts exceed 50 while status lists ten and the held block lists fifty from one eligibility|structural classes have uncapped counts, five-member previews and current active member quarantine at any age/u,
+    'nested:tests/read/cp084-status-sql.test.ts',
+  ),
+  ...allowance(
+    'CP-stm-084 T-B6 duplicate-suggestion negative control: a retired physical candidate, even a near-identical one, is never suggested',
+    /below-threshold, wrong type\/section, invalidated and retired candidates cannot suggest/u,
+    'nested:tests/write/cp084-contracts.test.ts',
+  ),
+  ...allowance(
+    'CP-stm-084 G5-C7 replacement negative control: a newer retired merge product never masks an active witness or becomes a replacement',
+    /a newer retired merge target/u,
+    'nested:tests/read/entry-address.test.ts',
+  ),
+  ...allowance(
+    'CP-stm-084 G5-S5 status negative control: a failed retired physical row does not become a current embedding-failure anomaly',
+    /invalidated or retired failed states and nonfailed session rows do not invent failure anomalies/u,
+    'nested:tests/read/cp084-status-sql.test.ts',
+  ),
+  ...allowance(
+    'CP-stm-084 T-H3 session-clock negative controls: retired physical rows are excluded from the distinct current-entry ahead count',
+    /ahead counts each current active entry once across three coordinates and reports future maintenance|zero counter counts one but excludes equal zero and quarantined entries|equal below unknown row coordinates and quarantined residue raise no ahead anomaly/u,
+    'nested:tests/read/cp084-status-sql.test.ts',
+  ),
+  ...allowance(
+    'CP-stm-084 T-F4-long length negative control: retired physical rows in designed sections inflate neither ordinary candidates nor the count-only line',
+    /exact three long-by-design sections are count-only while ordinary NULL and near names stay oversized/u,
+    'nested:tests/read/cp084-status-sql.test.ts',
   ),
   ...allowance(
     'current retirement source probe and synthetic detector control',
@@ -487,9 +530,28 @@ const DIRECT_SOURCE_MAP: Readonly<Record<string, DirectClassification>> = {
     classification: 'exact-physical-exclusion', purpose: 'exact migration history and v11 physical compatibility body',
     anchors: ['const MIGRATIONS: Migration[]', 'context_consolidated'],
   },
+  'src/core/replacement.ts': {
+    classification: 'guarded', purpose: 'active-type supersession and witnessed-merge replacement traversal',
+    anchors: ['isActiveEntryType', 'merge_sources', 'source_state_entry_id'],
+  },
+  'src/core/entry-events.ts': {
+    classification: 'upstream-guarded',
+    purpose: 'CP-stm-085 Stage-1 event-date projection for caller-supplied entry IDs (no production caller at Stage 2)',
+    anchors: ['export function projectEntryEventDates'],
+  },
   'src/injection/pipeline.ts': {
-    classification: 'guarded', purpose: 'active injection, reintroduction, delta, log, and reinforcement paths',
-    anchors: ['assertActiveEntryType', 'ACTIVE_ENTRY_TYPE_SQL_LIST'],
+    // CP-stm-085: start selection moved to snapshot-data/start-index; pipeline keeps the delivery log's preflight.
+    classification: 'guarded', purpose: 'whole-batch active preflight before start delivery logging',
+    anchors: ['assertActiveEntryType', 'Preflight the complete batch before any log or reinforcement side effect.'],
+  },
+  'src/injection/snapshot-data.ts': {
+    classification: 'guarded', purpose: 'CP-stm-085 session-start rows, history and ratings read for active types only',
+    anchors: ['ENTRY_TYPES', 'isActiveEntryType', 'const localAddresses = addresses.filter'],
+  },
+  'src/injection/start-index.ts': {
+    classification: 'upstream-guarded',
+    purpose: 'CP-stm-085 index evidence: vectors and cited IDs only for the caller\'s current active index universe',
+    anchors: ['const allowed = new Set(universe.map(row => row.entry_id))', "'SELECT content_embedding FROM vec_state_entries WHERE rowid = ?'"],
   },
   'src/lifecycle/archival.ts': {
     classification: 'guarded', purpose: 'direct false-coherence validation and active archival recommendations',
@@ -505,7 +567,7 @@ const DIRECT_SOURCE_MAP: Readonly<Record<string, DirectClassification>> = {
   },
   'src/lifecycle/maintenance.ts': {
     classification: 'guarded', purpose: 'active backlog, spacing, decay, and maintenance recommendations',
-    anchors: ['isActiveEntryType', 'ACTIVE_ENTRY_TYPE_SQL_LIST'],
+    anchors: ['ENTRY_TYPES', 'ACTIVE_ENTRY_TYPE_SQL_LIST', 'PENDING_SUMMARY_WHERE'],
   },
   'src/lifecycle/state-entry-backfill.ts': {
     classification: 'guarded', purpose: 'active-only embedding claim, reset, status, and vector writes',
@@ -537,7 +599,7 @@ const DIRECT_SOURCE_MAP: Readonly<Record<string, DirectClassification>> = {
   },
   'src/plugin/system-instructions.ts': {
     classification: 'guarded', purpose: 'active-only State-Manager pending-summary projection',
-    anchors: ['ENTRY_TYPES', 'activeTypePlaceholders'],
+    anchors: ['ENTRY_TYPES', 'PENDING_SUMMARY_WHERE'],
   },
   'src/plugin/tools.ts': {
     classification: 'guarded', purpose: 'whole-call Mode-3 preflight and active target revalidation',
@@ -545,7 +607,7 @@ const DIRECT_SOURCE_MAP: Readonly<Record<string, DirectClassification>> = {
   },
   'src/read/feedback.ts': {
     classification: 'guarded', purpose: 'local/federated retrieval rating validation before side effects',
-    anchors: ['isActiveEntryType', 'resolveEntryIds'],
+    anchors: ['isActiveEntryType', 'requireEntryId'],
   },
   'src/read/search.ts': {
     classification: 'guarded', purpose: 'active local/federated semantic, keyword, metadata, count, and reinforcement paths',
@@ -554,6 +616,10 @@ const DIRECT_SOURCE_MAP: Readonly<Record<string, DirectClassification>> = {
   'src/read/tools.ts': {
     classification: 'guarded', purpose: 'active get-state resolution plus typed ordinary/maintenance write planning',
     anchors: ['isActiveEntryType', 'MAINTENANCE_STATE_REFERENCES', 'resolveActiveStateEndpoint'],
+  },
+  'src/read/status.ts': {
+    classification: 'guarded', purpose: 'read-only current active-type integrity counts and shared structural curation',
+    anchors: ['ENTRY_TYPES', 'STATE_ENTRY_MISSING_VECTOR_SQL', 'getMaintenanceCandidates', 'readSessionCounter'],
   },
   'src/scoring/cte.ts': {
     classification: 'guarded', purpose: 'active-set predicates in injection and search candidate CTEs',
@@ -565,7 +631,7 @@ const DIRECT_SOURCE_MAP: Readonly<Record<string, DirectClassification>> = {
   },
   'src/write/pipeline.ts': {
     classification: 'guarded', purpose: 'create, lineage, exact-hash, and auto-tag active boundaries',
-    anchors: ['assertActiveEntryType', 'resolveEntryIds'],
+    anchors: ['assertActiveEntryType', 'requireEntryId'],
   },
   'src/write/tools.ts': {
     classification: 'guarded', purpose: 'update, supersede, merge, and output fail-closed boundaries',
@@ -586,6 +652,234 @@ const CORE_SCHEMA_SPLIT_MAP = {
     anchors: ['export function resetVec0Tables', 'AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})'],
   },
 } as const;
+
+/**
+ * CP-stm-084 map members, re-evaluated apart from the whole-map equality so their contract does
+ * not depend on an unrelated consumer's classification: replacement.ts and status.ts are new
+ * members; maintenance.ts and system-instructions.ts consume the shared pending predicate.
+ */
+const CP084_MAP_MEMBERS = [
+  'src/core/replacement.ts',
+  'src/read/status.ts',
+  'src/lifecycle/maintenance.ts',
+  'src/plugin/system-instructions.ts',
+] as const;
+
+interface SourcePredicate {
+  name: string;
+  /** Names one complete statement, so an identifier that survives elsewhere in the file cannot satisfy it. */
+  pattern: RegExp;
+}
+
+/** The active-type and current-row predicates CP-stm-084 relies on, pinned where they are applied. */
+const CP084_ACTIVE_CURRENT_PREDICATES: Readonly<Record<string, readonly SourcePredicate[]>> = {
+  'src/core/replacement.ts': [
+    {
+      name: 'absent or retired starting row has no replacement',
+      pattern: /if \(!original \|\| !isActiveEntryType\(original\.type\)\) return \{ immediate: null, current: null \};/u,
+    },
+    {
+      name: 'supersede child must be an active type',
+      pattern: /children\.all\(row\.id\)\.find\(candidate => isActiveEntryType\(candidate\.type\)\)/u,
+    },
+    {
+      name: 'merge edge needs an active-type product that witnesses this row',
+      pattern: /for \(const candidate of merges\.all\(row\.id\)\) \{\s*if \(!isActiveEntryType\(candidate\.type\)\) continue;[\s\S]*?\.merge_sources;[\s\S]*?sources\.includes\(row\.entry_id\)/u,
+    },
+    {
+      name: 'chain ends only at a non-invalidated row',
+      pattern: /if \(row\.invalid_at === null\) return \{ immediate, current: row\.entry_id \};/u,
+    },
+  ],
+  'src/read/status.ts': [
+    {
+      name: 'active set derives from ENTRY_TYPES',
+      pattern: /const active = ENTRY_TYPES\.map\(type => `'\$\{type\}'`\)\.join\(', '\);/u,
+    },
+    {
+      name: 'entry counts cover current active-type rows only',
+      pattern: /counts\('state_entries', `WHERE invalid_at IS NULL AND type IN \(\$\{active\}\)`\)/u,
+    },
+    {
+      name: 'complete-without-vector uses the shared current/active predicate',
+      pattern: /WHERE embedding_status = 'complete' AND \$\{STATE_ENTRY_MISSING_VECTOR_SQL\}/u,
+    },
+    {
+      name: 'curation is the shared helper report',
+      pattern: /curation: await getMaintenanceCandidates\(db\)/u,
+    },
+    {
+      name: 'session-number count is current active-type and counts rows across all three coordinates',
+      pattern: /SELECT COUNT\(\*\) AS count FROM state_entries\s+WHERE invalid_at IS NULL AND type IN \(\$\{active\}\)\s+AND \(created_session_index > \? OR last_useful_accessed_session_index > \? OR last_twu_session_index > \?\)/u,
+    },
+  ],
+  'src/lifecycle/state-entry-backfill.ts': [
+    {
+      name: 'vector-hole predicate is current, active-type and physical',
+      pattern: /export const STATE_ENTRY_MISSING_VECTOR_SQL =\s*`invalid_at IS NULL\s+AND type IN \(\$\{ACTIVE_ENTRY_TYPE_SQL_LIST\}\)\s+AND id NOT IN \(SELECT rowid FROM vec_state_entries\)`;/u,
+    },
+  ],
+  'src/core/summary.ts': [
+    {
+      name: 'pending predicate is extractive, above passthrough, current and active-type',
+      pattern: /export const PENDING_SUMMARY_WHERE = `json_extract\(metadata, '\$\.compact_summary_source'\) = 'extractive'\s+AND estimated_tokens > \$\{COMPACT_SUMMARY_PASSTHROUGH_TOKENS\}\s+AND invalid_at IS NULL\s+AND type IN \(\$\{ENTRY_TYPES\.map\(\(\) => '\?'\)\.join\(', '\)\}\)`;/u,
+    },
+  ],
+  'src/lifecycle/maintenance.ts': [
+    {
+      name: 'structural-curation base predicate is current and active-type',
+      pattern: /const current = `invalid_at IS NULL AND type IN \(\$\{ACTIVE_ENTRY_TYPE_SQL_LIST\}\)`;/u,
+    },
+    {
+      name: 'awaiting_summary uses the shared pending predicate with active-type binds',
+      pattern: /awaiting_summary: report\(`SELECT entry_id, title, estimated_tokens FROM state_entries WHERE \$\{PENDING_SUMMARY_WHERE\}`,\s*'estimated_tokens DESC, entry_id ASC', \[\.\.\.ENTRY_TYPES\]\)/u,
+    },
+    {
+      name: 'long-by-design count uses the current active-type structural predicate',
+      pattern: /longByDesign = db\.query<\{ count: number \}, \[\]>\(`SELECT COUNT\(\*\) AS count FROM state_entries\s+WHERE \$\{current\} AND estimated_tokens > \$\{OVERSIZED_ENTRY_TOKENS\} AND section IN \(\$\{longByDesignSections\}\)/u,
+    },
+    {
+      name: 'ordinary oversized rows use the current active-type structural predicate including NULL sections',
+      pattern: /oversized: report\(`SELECT entry_id, title, estimated_tokens FROM state_entries WHERE \$\{current\} AND estimated_tokens > \$\{OVERSIZED_ENTRY_TOKENS\} AND \(section IS NULL OR section NOT IN \(\$\{longByDesignSections\}\)\)/u,
+    },
+  ],
+  'src/plugin/system-instructions.ts': [
+    {
+      name: 'pending block uses the shared pending predicate with active-type binds',
+      pattern: /WHERE \$\{PENDING_SUMMARY_WHERE\}\s+ORDER BY estimated_tokens DESC\s+LIMIT 50\s+`\)\.all\(\.\.\.ENTRY_TYPES\)/u,
+    },
+  ],
+};
+
+function failedPredicates(path: string, source: string): string[] {
+  return CP084_ACTIVE_CURRENT_PREDICATES[path]!
+    .filter(item => !item.pattern.test(source))
+    .map(item => item.name);
+}
+
+interface PredicateMutant {
+  path: string;
+  /** The one predicate this mutation must fail, and no other. */
+  target: string;
+  from: string | RegExp;
+  to: string;
+  /** Appended text that resembles the removed predicate without being it. */
+  decoy?: string;
+}
+
+/** Each mutation removes one predicate while the identifier it uses survives elsewhere in the file. */
+const CP084_PREDICATE_MUTANTS: readonly PredicateMutant[] = [
+  {
+    path: 'src/core/replacement.ts',
+    target: 'absent or retired starting row has no replacement',
+    from: ' || !isActiveEntryType(original.type)',
+    to: '',
+  },
+  {
+    path: 'src/core/replacement.ts',
+    target: 'supersede child must be an active type',
+    from: '.find(candidate => isActiveEntryType(candidate.type))',
+    to: '.find(candidate => candidate)',
+  },
+  {
+    path: 'src/core/replacement.ts',
+    target: 'merge edge needs an active-type product that witnesses this row',
+    from: '      if (!isActiveEntryType(candidate.type)) continue;\n',
+    to: '',
+  },
+  {
+    path: 'src/core/replacement.ts',
+    target: 'merge edge needs an active-type product that witnesses this row',
+    from: 'sources.includes(row.entry_id)',
+    to: 'sources.length > 0',
+  },
+  {
+    path: 'src/core/replacement.ts',
+    target: 'chain ends only at a non-invalidated row',
+    from: 'if (row.invalid_at === null) return',
+    to: 'if (true) return',
+  },
+  {
+    path: 'src/read/status.ts',
+    target: 'active set derives from ENTRY_TYPES',
+    from: 'ENTRY_TYPES.map(type => `\'${type}\'`)',
+    to: '[\'x\'].map(type => `\'${type}\'`)',
+  },
+  {
+    path: 'src/read/status.ts',
+    target: 'entry counts cover current active-type rows only',
+    from: '`WHERE invalid_at IS NULL AND type IN (${active})`',
+    to: '`WHERE type IN (${active})`',
+    decoy: '\n// WHERE invalid_at IS NULL AND type IN (${active})\n',
+  },
+  {
+    path: 'src/read/status.ts',
+    target: 'complete-without-vector uses the shared current/active predicate',
+    from: 'AND ${STATE_ENTRY_MISSING_VECTOR_SQL}',
+    to: 'AND id NOT IN (SELECT rowid FROM vec_state_entries)',
+  },
+  {
+    path: 'src/read/status.ts',
+    target: 'curation is the shared helper report',
+    from: 'curation: await getMaintenanceCandidates(db)',
+    to: 'curation: {}',
+  },
+  {
+    path: 'src/read/status.ts',
+    target: 'session-number count is current active-type and counts rows across all three coordinates',
+    from: 'AND (created_session_index > ? OR last_useful_accessed_session_index > ? OR last_twu_session_index > ?)',
+    to: 'AND (created_session_index > ? OR last_useful_accessed_session_index > ?)',
+    decoy: '\n// OR last_twu_session_index > ?\n',
+  },
+  {
+    path: 'src/lifecycle/state-entry-backfill.ts',
+    target: 'vector-hole predicate is current, active-type and physical',
+    from: /`invalid_at IS NULL\s+AND type IN/u,
+    to: '`type IN',
+  },
+  {
+    path: 'src/core/summary.ts',
+    target: 'pending predicate is extractive, above passthrough, current and active-type',
+    from: /\n\s+AND invalid_at IS NULL/u,
+    to: '',
+  },
+  {
+    path: 'src/core/summary.ts',
+    target: 'pending predicate is extractive, above passthrough, current and active-type',
+    from: /\n\s+AND type IN \(\$\{ENTRY_TYPES[^\n]*\)\}\)/u,
+    to: '',
+  },
+  {
+    path: 'src/lifecycle/maintenance.ts',
+    target: 'structural-curation base predicate is current and active-type',
+    from: 'const current = `invalid_at IS NULL AND ',
+    to: 'const current = `',
+  },
+  {
+    path: 'src/lifecycle/maintenance.ts',
+    target: 'awaiting_summary uses the shared pending predicate with active-type binds',
+    from: '\'estimated_tokens DESC, entry_id ASC\', [...ENTRY_TYPES])',
+    to: '\'estimated_tokens DESC, entry_id ASC\', [])',
+  },
+  {
+    path: 'src/lifecycle/maintenance.ts',
+    target: 'long-by-design count uses the current active-type structural predicate',
+    from: 'WHERE ${current} AND estimated_tokens > ${OVERSIZED_ENTRY_TOKENS} AND section IN',
+    to: 'WHERE estimated_tokens > ${OVERSIZED_ENTRY_TOKENS} AND section IN',
+  },
+  {
+    path: 'src/lifecycle/maintenance.ts',
+    target: 'ordinary oversized rows use the current active-type structural predicate including NULL sections',
+    from: 'AND (section IS NULL OR section NOT IN (${longByDesignSections}))',
+    to: 'AND section NOT IN (${longByDesignSections})',
+  },
+  {
+    path: 'src/plugin/system-instructions.ts',
+    target: 'pending block uses the shared pending predicate with active-type binds',
+    from: '`).all(...ENTRY_TYPES)',
+    to: '`).all()',
+  },
+];
 
 function productionTsFiles(): ScannedFile[] {
   return scanTree('nested', SAMS_ROOT, 'src').filter(file => file.path.endsWith('.ts'));
@@ -974,6 +1268,62 @@ describe('CP-070 B-11 executable retirement census', () => {
     }
   });
 
+  test('CP-stm-084 fixture allowances classify only its original and increment occurrence-local negative controls', () => {
+    const rule = CENSUS_RULES.find(item => item.id === 'context_consolidated')!;
+    const own = RETIRED_MODEL_ALLOWANCES.filter(item => item.purpose.startsWith('CP-stm-084 '));
+    expect(own).toHaveLength(8);
+    // An anchor is evidence of purpose, never the token itself: neither the bare token nor an active
+    // producer use may satisfy it.
+    for (const item of own) {
+      expect(item.anchor.test('context_consolidated'), `${item.ref} anchor matches the bare token`).toBe(false);
+      expect(
+        item.anchor.test("const activeProducerType = 'context_consolidated';"),
+        `${item.ref} anchor matches an active use`,
+      ).toBe(false);
+    }
+
+    const fixtures = [
+      { ref: 'nested:tests/read/entry-address.test.ts', purposes: { 'CP-stm-084 T-A1 ': 3, 'CP-stm-084 T-A2 ': 2, 'CP-stm-084 G5-C7 ': 1 } },
+      { ref: 'nested:tests/read/cp084-status-sql.test.ts', purposes: { 'CP-stm-084 T-F4 ': 2, 'CP-stm-084 G5-S5 ': 1, 'CP-stm-084 T-H3 ': 3, 'CP-stm-084 T-F4-long ': 1 } },
+      { ref: 'nested:tests/write/cp084-contracts.test.ts', purposes: { 'CP-stm-084 T-B6 ': 1 } },
+    ] as const;
+    let classified = 0;
+    for (const { ref, purposes } of fixtures) {
+      const file = CURRENT_SHIPPING_FILES.find(item => item.ref === ref)!;
+      expect(file, `${ref} is missing from the declared census`).toBeDefined();
+      const hits = findOccurrences(file, rule);
+      const tally = Object.fromEntries(Object.keys(purposes).map(prefix => [
+        prefix,
+        hits.filter(hit => hit.purpose?.startsWith(prefix)).length,
+      ]));
+      expect(tally, `${ref} occurrences are not classified by their own CP-stm-084 purpose`).toEqual(purposes);
+      expect(hits).toHaveLength(Object.values(purposes).reduce((sum, count) => sum + count, 0));
+      classified += hits.length;
+      // No retired-token rule leaves an occurrence in this file unclassified.
+      expect(
+        CENSUS_RULES.flatMap(candidate => findOccurrences(file, candidate)).filter(item => item.purpose === undefined),
+      ).toEqual([]);
+
+      // Confusable claim: this file's own first fixture statement, byte for byte, placed far outside
+      // every anchor window. Locality, not statement shape, must be what separates it.
+      const statement = file.text.split('\n')[hits[0]!.line - 1]!;
+      const relocated = findOccurrences({ ref, text: `${file.text}${'\n'.repeat(40)}${statement}\n` }, rule);
+      expect(relocated).toHaveLength(hits.length + 1);
+      expect(relocated.slice(0, -1).map(item => item.purpose)).toEqual(hits.map(item => item.purpose));
+      expect(relocated.at(-1)!.purpose).toBeUndefined();
+
+      // Without its anchors the identical file text classifies nothing: file membership never does.
+      let unanchored = file.text;
+      for (const item of own.filter(candidate => candidate.ref === ref)) {
+        unanchored = unanchored.replace(new RegExp(item.anchor.source, `${item.anchor.flags}g`), 'anchor removed');
+      }
+      const stripped = findOccurrences({ ref, text: unanchored }, rule);
+      expect(stripped).toHaveLength(hits.length);
+      expect(stripped.every(item => item.purpose === undefined)).toBe(true);
+    }
+    expect(classified).toBe(14);
+  });
+
   test('synthetic positive and negative controls prove detector and allowlist discrimination', () => {
     const positiveByRule: Record<string, string> = {
       context_consolidated: 'context_consolidated',
@@ -1049,7 +1399,7 @@ describe('CP-070 B-11 executable retirement census', () => {
       .sort();
     const expected = Object.keys(DIRECT_SOURCE_MAP).sort();
     expect(actual).toEqual(expected);
-    expect(actual).toHaveLength(28);
+    expect(actual).toHaveLength(31); // CP-stm-085 adds three members (entry-events, snapshot-data, start-index) to 28.
 
     for (const [path, disposition] of Object.entries(DIRECT_SOURCE_MAP)) {
       expect(disposition.purpose.trim().length, `${path} lacks a classified purpose`).toBeGreaterThan(0);
@@ -1084,7 +1434,56 @@ describe('CP-070 B-11 executable retirement census', () => {
       Object.entries(DIRECT_SOURCE_MAP)
         .filter(([, value]) => value.classification === 'upstream-guarded')
         .map(([path]) => path),
-    ).toEqual(['src/migration/bootstrap.ts']);
+    ).toEqual(['src/core/entry-events.ts', 'src/injection/start-index.ts', 'src/migration/bootstrap.ts']);
+  });
+
+  test('CP-stm-084 map members and the shared pending predicate keep their actual active/current predicates', () => {
+    // Evaluated apart from the whole-map equality above, which stops at its first mismatch, so these
+    // CP-stm-084 map edits are checked against real source even while that equality is red.
+    for (const path of CP084_MAP_MEMBERS) {
+      const disposition = DIRECT_SOURCE_MAP[path];
+      expect(disposition, `${path} is not in the direct source map`).toBeDefined();
+      const source = readText(join(SAMS_ROOT, path));
+      expect(source, `${path} no longer reads state_entries`).toContain('state_entries');
+      for (const anchor of disposition!.anchors) {
+        expect(source, `${path} lost ${disposition!.classification} anchor ${JSON.stringify(anchor)}`).toContain(anchor);
+      }
+    }
+
+    // An anchor proves an identifier is present; these prove the predicate it names is still applied.
+    for (const path of Object.keys(CP084_ACTIVE_CURRENT_PREDICATES)) {
+      expect(
+        failedPredicates(path, readText(join(SAMS_ROOT, path))),
+        `${path} lost an active/current predicate`,
+      ).toEqual([]);
+    }
+
+    // Calibration: every mutation must fail its own predicate and nothing else, so a predicate that
+    // an unrelated surviving identifier could satisfy would be caught here.
+    for (const mutant of CP084_PREDICATE_MUTANTS) {
+      const source = readText(join(SAMS_ROOT, mutant.path));
+      const sites = typeof mutant.from === 'string' ? source.split(mutant.from).length - 1 : Number(mutant.from.test(source));
+      expect(sites, `${mutant.path}: the mutation site for "${mutant.target}" must occur exactly once`).toBe(1);
+      const mutated = source.replace(mutant.from, () => mutant.to) + (mutant.decoy ?? '');
+      expect(
+        failedPredicates(mutant.path, mutated),
+        `${mutant.path}: removing the predicate must fail "${mutant.target}" alone`,
+      ).toEqual([mutant.target]);
+    }
+
+    // No predicate goes uncalibrated: each one is the named target of at least one mutation above.
+    const calibrated = new Set(CP084_PREDICATE_MUTANTS.map(mutant => `${mutant.path}\n${mutant.target}`));
+    for (const [path, predicates] of Object.entries(CP084_ACTIVE_CURRENT_PREDICATES)) {
+      for (const predicate of predicates) {
+        expect(calibrated.has(`${path}\n${predicate.name}`), `${path}: "${predicate.name}" has no calibrating mutation`).toBe(true);
+      }
+    }
+
+    // One home: the pending predicate is shared, so a consumer that re-inlines its own copy fails here.
+    const pendingSql = /json_extract\(\s*metadata\s*,\s*'\$\.compact_summary_source'\s*\)/u;
+    expect(pendingSql.test("json_extract(metadata, '$.compact_summary_source') = 'extractive'")).toBe(true);
+    expect(pendingSql.test("existingMeta.compact_summary_source = 'extractive';")).toBe(false);
+    expect(productionFilesContaining(pendingSql)).toEqual(['src/core/summary.ts']);
   });
 
   test('pins public write views, trigger edges, ordinary allowlist, and unreachable feedback view', () => {
@@ -1178,31 +1577,41 @@ describe('CP-070 B-11 executable retirement census', () => {
   });
 
   test('pins every resolveEntryIds consumer and semantic purpose', () => {
+    // CP-stm-085 adds two local-only consumers: limit-entry source checks resolve only addresses whose
+    // prefix is this project's (foreign citations are cued, never resolved), and the cited index list
+    // matches only `<this project>:<n>` and keeps a resolution only inside the current active universe.
     expect(productionFilesContaining(/\bresolveEntryIds\s*\(/u)).toEqual([
-      'src/read/feedback.ts',
+      'src/injection/snapshot-data.ts',
+      'src/injection/start-index.ts',
       'src/read/tools.ts',
-      'src/write/pipeline.ts',
     ]);
     const counts = Object.fromEntries([
+      'src/injection/snapshot-data.ts',
+      'src/injection/start-index.ts',
       'src/read/tools.ts',
-      'src/read/feedback.ts',
-      'src/write/pipeline.ts',
     ].map(path => [
       path,
       [...readText(join(SAMS_ROOT, path)).matchAll(/\bresolveEntryIds\s*\(/gu)].length,
     ]));
     expect(counts).toEqual({
-      'src/read/tools.ts': 3,
-      'src/read/feedback.ts': 1,
-      'src/write/pipeline.ts': 1,
+      'src/injection/snapshot-data.ts': 1,
+      'src/injection/start-index.ts': 1,
+      'src/read/tools.ts': 4,
     });
+    expect(readText(join(SAMS_ROOT, 'src/injection/snapshot-data.ts')))
+      .toContain('const resolvedAddresses = resolveEntryIds(db, localAddresses);');
+    expect(readText(join(SAMS_ROOT, 'src/injection/start-index.ts')))
+      .toContain("const pattern = new RegExp(`(?<![A-Za-z0-9_.-])${escaped}:([1-9][0-9]*)(?![A-Za-z0-9_])`, 'g');");
+    expect(productionFilesContaining(/\brequireEntryId\s*\(/u)).toEqual([
+      'src/read/feedback.ts', 'src/read/tools.ts', 'src/write/pipeline.ts', 'src/write/tools.ts',
+    ]);
     expect(readText(join(SAMS_ROOT, 'src/read/tools.ts'))).toContain('export function getState');
     const feedback = readText(join(SAMS_ROOT, 'src/read/feedback.ts'));
     expect(feedback).toContain('export function rateRetrieval');
     expect(feedback).toContain('resolveActiveStateEndpoint(db, input.entry_id, federationDb)');
     expect(readText(join(SAMS_ROOT, 'src/write/pipeline.ts'))).toContain('export async function processWritePipeline');
     const transitions = readText(join(SAMS_ROOT, 'src/tracking/transitions.ts'));
-    expect(transitions).toContain('looser `resolveEntryIds`');
+    expect(transitions).toContain('resolveEntryIds is strict but resolves only inside its supplied database');
     expect(transitions).not.toMatch(/\bresolveEntryIds\s*\(/u);
   });
 
@@ -1262,7 +1671,7 @@ describe('CP-070 B-11 executable retirement census', () => {
     const boostsBlock = extractAssignmentBlock(
       constants,
       'export const TYPE_BOOSTS',
-      'export const PROMOTION_FREQUENCY_THRESHOLD',
+      'export const DEMOTION_TIMEOUT_DAYS',
     );
     const boostKeys = [...boostsBlock.matchAll(/^\s{2}([a-z_]+):\s*[0-9.]+,?\s*$/gmu)]
       .map(match => match[1]!);

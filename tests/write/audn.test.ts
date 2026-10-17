@@ -154,7 +154,7 @@ describe('AUDN — skip_audn', () => {
 
 describe('AUDN — Embedding similarity path', () => {
   // These tests only run if vec0 is available
-  test('cosine ≥ 0.92 returns REINFORCE via embedding', () => {
+  test('cosine ≥ 0.92 returns MERGE_SUGGESTED via embedding', () => {
     if (!vecAvailable) return; // Skip without vec0
 
     const baseVec = generateDeterministicVector('audn-reinforce-test');
@@ -169,7 +169,7 @@ describe('AUDN — Embedding similarity path', () => {
       type: 'observation',
       section: 'observations',
     });
-    expect(decision.action).toBe('REINFORCE');
+    expect(decision.action).toBe('MERGE_SUGGESTED');
     expect(decision.similarity).toBeGreaterThanOrEqual(0.92);
   });
 
@@ -250,11 +250,11 @@ describe('AUDN — FTS5 Jaccard fallback', () => {
       section: 'observations',
     });
     const withActive = checkAUDN(db, content, 'different-hash', null);
-    expect(withActive.action).toBe('REINFORCE');
+    expect(withActive.action).toBe('MERGE_SUGGESTED');
     expect(withActive.matchedEntryEntryId).toBe('active-candidate');
   });
 
-  test('high Jaccard (≥ 0.95) returns REINFORCE', () => {
+  test('high Jaccard (≥ 0.95) returns MERGE_SUGGESTED', () => {
     // Insert entry with very similar content
     const content = 'the quick brown fox jumps over the lazy dog every single day';
     insertTestEntry('entry-1', content, null, { type: 'observation', section: 'observations' });
@@ -264,7 +264,7 @@ describe('AUDN — FTS5 Jaccard fallback', () => {
       type: 'observation',
       section: 'observations',
     });
-    expect(decision.action).toBe('REINFORCE');
+    expect(decision.action).toBe('MERGE_SUGGESTED');
     expect(decision.similarity).toBeGreaterThanOrEqual(0.95);
   });
 

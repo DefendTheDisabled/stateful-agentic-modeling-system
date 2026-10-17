@@ -1,5 +1,5 @@
 # Working-Model Curation — State-Manager Extended Protocol
-Edited by: Principal-Opus 2026-09-11T21:31-05:00 — CP-stm-074: methodology lessons may be `guide` or `working_model`, and both can evolve as their grounds change
+Edited by: Assistant-Sonnet 2026-10-14T18:57-05:00 — CP-stm-085 Stage 2: quality-gate pin check calls Session-start model curation (P18).
 
 ## Purpose
 
@@ -10,6 +10,8 @@ This reference is loaded by state-manager for all working_model operations. It p
 ## Pre-Decomposition Triage
 
 Before applying the 6-Step Decomposition Protocol to an existing entry, triage its content against the current state ecosystem. This prevents creating entries that duplicate existing focused coverage.
+
+Exact sections `project-identity`, `project-status` and `standing-decisions` are long by design: `sams_status` counts their entries above 2000 tokens separately, without listing them as oversized. Length alone is not a decomposition cue for those sections; other curation classes still apply. Backbone working models have no section-based exemption.
 
 ### Step A: Coverage Inventory
 
@@ -54,7 +56,7 @@ Apply the 6-Step Decomposition Protocol (below) only to content classified as "c
 
 ## 6-Step Decomposition Protocol
 
-When encountering oversized working_model entries (>2000 tokens) or accumulator anti-patterns, apply this workflow:
+When encountering ordinary oversized working_model entries (>2000 tokens) or accumulator anti-patterns, apply this workflow:
 
 ### Step 1: Topic Identification
 
@@ -107,11 +109,11 @@ After decomposition, verify:
 - [ ] Each new entry captures one coherent concept
 - [ ] No current-and-unique content was dropped (stale, duplicated, and lineage-only content is accounted for by triage disposition, not preserved as new entries)
 - [ ] Subject assignments are truthful (aboutness, not strategy)
-- [ ] Tier assignments reflect actual need (core assertions ALWAYS_LOADED, detail SEARCH_AVAILABLE)
+- [ ] Pins reflect the explanatory backbone, individual standing limits and standing hazards/reminders; part-specific detail stays SEARCH_AVAILABLE. Apply State-Manager's Session-start model curation; preserve coherent understanding and qualifications, not a former per-model Tier-1 cap.
 - [ ] The superseded monolith entry has a clear reason linking to the new entries
 - [ ] Each atom created from an existing monolith includes `source_entry_id=<monolith entry_id>` and records lineage back to the monolith
 - [ ] Search queries that found the monolith also find relevant decomposed entries
-- [ ] Post-supersede metadata audit: inherited tags, subject_type/subject_id, injection_priority, and compact_summary are appropriate for the successor (not carried over blindly from the monolith)
+- [ ] Successor metadata: set tags, triggers and title in sams_supersede when the monolith's no longer fit (retitle if the old title states a status), and pass the successor's compact_summary in the same call; check successor_metadata and compact_summary_status ('pending' calls for a summary via sams_update).
 - [ ] Supersession reason includes a triage summary: which conceptual units became new entries, which were duplicated, which were stale, and which remain only in lineage
 
 ---
@@ -131,7 +133,7 @@ During routine maintenance or when processing state-update requests, watch for t
 **Action**: Review subject assignments. Sub-topics should have their own `subject_id` with the parent topic as a shared tag. Example: instead of 10 entries with `subject_id: "scoring"`, use `subject_id: "content-gate"`, `subject_id: "retrieval-strength"`, etc., all tagged `["scoring-pipeline"]`.
 
 ### Monolith Entries
-**Signal**: Entries exceeding 2000 tokens, especially `working_model` type.
+**Signal**: Ordinary entries exceeding 2000 tokens, especially `working_model` type; the exact long-by-design sections above are not flagged for length alone.
 
 **Action**: Apply the 6-step decomposition. If the entry truly captures one coherent concept at 2000+ tokens, it may be acceptable — but verify by checking whether the concept has internal boundaries.
 

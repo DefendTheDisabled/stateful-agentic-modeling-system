@@ -6,12 +6,13 @@
  * ⚠ 200ms total budget — skip remaining tasks if exceeded (§7.6.1)
  * ⚠ Tier 2 identifies candidates and flags them — does NOT automate decisions (§7.6.2)
  * ⚠ Co-activation TTL: 180 days (COACTIVATION_TTL_DAYS) — pruned during Tier 1
- * ⚠ 48-hour merge protection window (Decision 42, HM-07-008)
+ * ⚠ Structural candidates are for deliberate review, not automated dispositions
  */
 
 import { Database } from 'bun:sqlite';
-import type { MaintenanceResult, EmbeddingProvider } from '../types.js';
-import { ENTRY_TYPES, isActiveEntryType } from '../types.js';
+import type { MaintenanceResult, EmbeddingProvider, CurationReport, CandidateClassReport } from '../types.js';
+import { PENDING_SUMMARY_WHERE } from '../core/summary.js';
+import { ENTRY_TYPES } from '../types.js';
 import type { SessionIndexRunStarter } from '../session/index.js';
 import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../files/indexer.js';
 import {
@@ -24,13 +25,10 @@ import {
   MAINTENANCE_INTERVAL,
   MAINTENANCE_BUDGET_MS,
   COACTIVATION_TTL_DAYS,
-  STALE_ENTRY_SESSION_THRESHOLD,
   FRAGMENT_ENTRY_COUNT_THRESHOLD,
   FRAGMENT_AVG_TOKEN_THRESHOLD,
-  AUDN_MERGE_THRESHOLD,
-  MERGE_PROTECTION_WINDOW_HOURS,
-  PROMOTION_FREQUENCY_THRESHOLD,
-  DEMOTION_TIMEOUT_DAYS,
+  OVERSIZED_ENTRY_TOKENS,
+  LONG_BY_DESIGN_SECTIONS,
   MARGINAL_THRESHOLD,
 } from '../constants.js';
 import { getDecayConfig } from '../plugin/config.js';
@@ -40,17 +38,6 @@ import type { SessionPipelineStatus } from '../plugin/liveness.js';
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
 // ─── Types ──────────────────────────────────────────────────
-
-/**
- * Maintenance candidate for Tier 2 cognitive review (§7.6.2).
- */
-export interface MaintenanceCandidate {
-  type: 'stale_entry' | 'fragment_cluster' | 'merge_eligible' | 'promotion' | 'demotion';
-  reason: string;
-  entry_ids: string[];
-  recommended_action: string;
-  details?: Record<string, any>;
-}
 
 /**
  * Minimal interface for SAMS session lifecycle operations needed by maintenance (CP-044).
@@ -112,55 +99,6 @@ interface EntryMetaRow {
   type: string;
   title: string | null;
   content: string;
-}
-
-interface StaleEntryRow {
-  entry_id: string;
-  title: string | null;
-  type: string;
-  access_utility_sum: number;
-  sessions_since_useful: number;
-}
-
-interface FragmentRow {
-  subject_type: string;
-  subject_id: string;
-  entry_count: number;
-  avg_tokens: number;
-}
-
-interface FragmentEntryRow {
-  entry_id: string;
-  type: string;
-}
-
-interface MergeEligibleRow {
-  id: number;
-  entry_id: string;
-  type: string;
-  title: string | null;
-  section: string | null;
-  content_hash: string | null;
-}
-
-interface PromotionRow {
-  entry_id: string;
-  type: string;
-  title: string | null;
-  access_count_recent: number;
-}
-
-interface DemotionRow {
-  entry_id: string;
-  type: string;
-  title: string | null;
-  injection_priority: string;
-  last_accessed_at: string | null;
-  days_since_access: number;
-}
-
-interface SessionRow {
-  session_index: number;
 }
 
 // ─── shouldRunMaintenance ───────────────────────────────────
@@ -373,8 +311,10 @@ export async function runProgrammaticMaintenance(
     if (sessionDb && db) {
       try {
         // CP-stm-086 audit S4: the cleanup is a sliced step of the session-index background
-        // run, not an awaited transaction here. A run Task 5 started (or found running)
-        // already includes it; otherwise (Task 5 deferred) start a cleanup-only run.
+        // run, not an awaited transaction here. A run Task 5 started (maintenance trigger)
+        // includes it. A run Task 5 only found running may be the startup run, which does no
+        // cleanup, and a deferred Task 5 started none: either way ask for a cleanup-only run
+        // and record the starter's answer (`background_running` while a run is in flight).
         if (sessionRunStarted) {
           tasksRun.push('session_orphan_cleanup:in_session_index_run');
         } else if (!options?.opencodeProjectId) {
@@ -630,240 +570,45 @@ export async function runProgrammaticMaintenance(
 
 // ─── getMaintenanceCandidates ───────────────────────────────
 
-/**
- * Get candidates for Tier 2 cognitive maintenance review (§7.6.2).
- *
- * Identifies 5 types of candidates:
- * 1. Stale entries — not accessed in STALE_ENTRY_SESSION_THRESHOLD (20) sessions
- * 2. Fragment clusters — groups of small entries (avg < 150 tokens, count >= 5 per subject)
- * 3. Merge-eligible pairs — entries with cosine similarity >= 0.75 past 48h protection window
- * 4. Promotion candidates — accessed in >= 75% of last 20 sessions, currently SEARCH_AVAILABLE
- * 5. Demotion candidates — not accessed in DEMOTION_TIMEOUT_DAYS, currently ALWAYS_LOADED or SEARCH_AVAILABLE
- *
- * Returns candidates with type, reason, entry_ids, recommended_action.
- * These are candidates only — state-manager decides what to do.
- */
-export async function getMaintenanceCandidates(
-  db: Database,
-  sessionIndex: number,
-): Promise<MaintenanceCandidate[]> {
-  const candidates: MaintenanceCandidate[] = [];
-
-  // ─── 1. Stale entries ─────────────────────────────────────
-  try {
-    const staleRows = db.query<StaleEntryRow, [number, number, number]>(`
-      SELECT entry_id, title, type, access_utility_sum,
-             (? - COALESCE(last_useful_accessed_session_index, created_session_index, 0)) AS sessions_since_useful
-      FROM state_entries
-      WHERE invalid_at IS NULL
-        AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
-        AND injection_priority = 'SEARCH_AVAILABLE'
-        AND access_utility_sum < 0.5
-        AND (? - COALESCE(last_useful_accessed_session_index, created_session_index, 0)) > ?
-    `).all(sessionIndex, sessionIndex, STALE_ENTRY_SESSION_THRESHOLD);
-
-    for (const row of staleRows.filter(row => isActiveEntryType(row.type))) {
-      candidates.push({
-        type: 'stale_entry',
-        reason: `Not usefully accessed in ${row.sessions_since_useful} sessions (threshold: ${STALE_ENTRY_SESSION_THRESHOLD}), low utility sum (${row.access_utility_sum})`,
-        entry_ids: [row.entry_id],
-        recommended_action: 'ARCHIVE or REVIEW for relevance',
-        details: {
-          sessions_since_useful: row.sessions_since_useful,
-          access_utility_sum: row.access_utility_sum,
-          entry_type: row.type,
-          title: row.title,
-        },
-      });
-    }
-  } catch {
-    // Query failed — skip stale detection
+/** Read-only structural candidates; counts are uncapped, items/member previews are bounded. */
+export async function getMaintenanceCandidates(db: Database): Promise<CurationReport> {
+  const current = `invalid_at IS NULL AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`;
+  function report<T>(query: string, order: string, params: any[] = [], shape?: (row: any) => T): CandidateClassReport<T> {
+    try {
+      const count = db.query<{ count: number }, any[]>(`SELECT COUNT(*) AS count FROM (${query})`).get(...params)!.count;
+      const rows = db.query<any, any[]>(`${query} ORDER BY ${order} LIMIT 10`).all(...params);
+      return { count, items: shape ? rows.map(shape) : rows };
+    } catch (error) { return { error: error instanceof Error ? error.message : String(error) }; }
   }
-
-  // ─── 2. Fragment clusters ─────────────────────────────────
+  const identicalWhere = `${current} AND injection_priority != 'ARCHIVE' AND content_hash IS NOT NULL`;
+  const longByDesignSections = LONG_BY_DESIGN_SECTIONS.map(section => `'${section}'`).join(', ');
+  let longByDesign: CurationReport['long_by_design'];
   try {
-    const fragmentRows = db.query<FragmentRow, [number, number]>(`
-      SELECT subject_type, subject_id, COUNT(*) AS entry_count,
-             AVG(estimated_tokens) AS avg_tokens
-      FROM state_entries
-      WHERE invalid_at IS NULL
-        AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
-        AND subject_type IS NOT NULL
-      GROUP BY subject_type, subject_id
-      HAVING COUNT(*) >= ? AND AVG(estimated_tokens) < ?
-    `).all(FRAGMENT_ENTRY_COUNT_THRESHOLD, FRAGMENT_AVG_TOKEN_THRESHOLD);
-
-    for (const row of fragmentRows) {
-      // Get the entry IDs in this cluster
-      const clusterEntries = db.query<FragmentEntryRow, [string, string]>(`
-        SELECT entry_id, type FROM state_entries
-        WHERE subject_type = ? AND subject_id = ?
-          AND invalid_at IS NULL
-          AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
-        ORDER BY created_at ASC
-      `).all(row.subject_type, row.subject_id)
-        .filter(entry => isActiveEntryType(entry.type));
-
-      if (clusterEntries.length < FRAGMENT_ENTRY_COUNT_THRESHOLD) continue;
-
-      candidates.push({
-        type: 'fragment_cluster',
-        reason: `${row.entry_count} small entries (avg ${Math.round(row.avg_tokens)} tokens) for subject ${row.subject_type}/${row.subject_id}`,
-        entry_ids: clusterEntries.map(e => e.entry_id),
-        recommended_action: 'MERGE via sams_merge to reduce fragmentation',
-        details: {
-          subject_type: row.subject_type,
-          subject_id: row.subject_id,
-          entry_count: row.entry_count,
-          avg_tokens: Math.round(row.avg_tokens),
-        },
-      });
-    }
-  } catch {
-    // Query failed — skip fragment detection
-  }
-
-  // ─── 3. Merge-eligible pairs ──────────────────────────────
-  // Entries with same type/section, past 48h protection window, potentially similar content
-  // Note: Full cosine similarity check requires embeddings and is expensive.
-  // We identify candidates by content_hash overlap and same-type clustering.
-  try {
-    const protectionCutoff = new Date();
-    protectionCutoff.setHours(protectionCutoff.getHours() - MERGE_PROTECTION_WINDOW_HOURS);
-    const cutoffStr = protectionCutoff.toISOString().replace(/\.\d{3}Z$/, '').replace('T', ' ');
-
-    // Find entries with matching content hashes (exact duplicates) past protection window
-    const hashDupes = db.query<{ entry_id: string; content_hash: string; type: string }, [string, string]>(`
-      SELECT se.entry_id, se.content_hash, se.type
-      FROM state_entries se
-      WHERE se.invalid_at IS NULL
-        AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
-        AND se.content_hash IS NOT NULL
-        AND se.created_at < ?
-        AND se.injection_priority != 'ARCHIVE'
-        AND se.content_hash IN (
-          SELECT content_hash FROM state_entries
-          WHERE invalid_at IS NULL
-            AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
-            AND content_hash IS NOT NULL
-            AND created_at < ?
-          GROUP BY content_hash
-          HAVING COUNT(*) > 1
-        )
-      ORDER BY se.content_hash, se.created_at
-    `).all(cutoffStr, cutoffStr);
-
-    // Group by content_hash
-    const hashGroups = new Map<string, string[]>();
-    for (const row of hashDupes.filter(row => isActiveEntryType(row.type))) {
-      if (!hashGroups.has(row.content_hash)) {
-        hashGroups.set(row.content_hash, []);
-      }
-      hashGroups.get(row.content_hash)!.push(row.entry_id);
-    }
-
-    for (const [hash, entryIds] of hashGroups) {
-      if (entryIds.length >= 2) {
-        candidates.push({
-          type: 'merge_eligible',
-          reason: `${entryIds.length} entries with identical content hash, past ${MERGE_PROTECTION_WINDOW_HOURS}h protection window`,
-          entry_ids: entryIds,
-          recommended_action: 'MERGE — identical content detected',
-          details: { content_hash: hash },
-        });
-      }
-    }
-  } catch {
-    // Query failed — skip merge detection
-  }
-
-  // ─── 4. Promotion candidates ──────────────────────────────
-  try {
-    // Entries accessed in >= 75% of last 20 sessions, currently SEARCH_AVAILABLE
-    // We check injection_log for how many of the last 20 sessions each entry appeared in
-    const recentSessions = db.query<SessionRow, [number]>(`
-      SELECT DISTINCT session_index FROM sessions
-      WHERE session_index IS NOT NULL
-      ORDER BY session_index DESC
-      LIMIT ?
-    `).all(20);
-
-    if (recentSessions.length >= 10) {
-      // Only check promotion if we have enough session history
-      const sessionCount = recentSessions.length;
-      const threshold = Math.ceil(sessionCount * PROMOTION_FREQUENCY_THRESHOLD);
-
-      const promotionRows = db.query<PromotionRow, [number]>(`
-        SELECT se.entry_id, se.type, se.title,
-               COUNT(DISTINCT il.session_id) AS access_count_recent
-        FROM state_entries se
-        JOIN injection_log il ON il.state_entry_id = se.id
-        WHERE se.invalid_at IS NULL
-          AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
-          AND se.injection_priority = 'SEARCH_AVAILABLE'
-          AND il.injected_at >= datetime('now', '-30 days')
-        GROUP BY se.id
-        HAVING COUNT(DISTINCT il.session_id) >= ?
-      `).all(threshold);
-
-      for (const row of promotionRows.filter(row => isActiveEntryType(row.type))) {
-        candidates.push({
-          type: 'promotion',
-          reason: `Accessed in ${row.access_count_recent} of last ${sessionCount} sessions (threshold: ${threshold}/${sessionCount} = ${(PROMOTION_FREQUENCY_THRESHOLD * 100).toFixed(0)}%)`,
-          entry_ids: [row.entry_id],
-          recommended_action: 'Promote to ALWAYS_LOADED',
-          details: {
-            access_count_recent: row.access_count_recent,
-            session_count: sessionCount,
-            current_priority: 'SEARCH_AVAILABLE',
-            type: row.type,
-            title: row.title,
-          },
-        });
-      }
-    }
-  } catch {
-    // Query failed — skip promotion detection
-  }
-
-  // ─── 5. Demotion candidates ───────────────────────────────
-  try {
-    const demotionRows = db.query<DemotionRow, [number]>(`
-      SELECT entry_id, type, title, injection_priority,
-             last_accessed_at,
-             CAST(julianday('now') - julianday(COALESCE(last_accessed_at, created_at)) AS INTEGER) AS days_since_access
-      FROM state_entries
-      WHERE invalid_at IS NULL
-        AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
-        AND injection_priority IN ('ALWAYS_LOADED', 'SEARCH_AVAILABLE')
-        AND (
-          last_accessed_at IS NULL
-          OR julianday('now') - julianday(last_accessed_at) > ?
-        )
-    `).all(DEMOTION_TIMEOUT_DAYS);
-
-    for (const row of demotionRows.filter(row => isActiveEntryType(row.type))) {
-      const newPriority = row.injection_priority === 'ALWAYS_LOADED'
-        ? 'Demote to SEARCH_AVAILABLE'
-        : 'Demote to ARCHIVE';
-
-      candidates.push({
-        type: 'demotion',
-        reason: `Not accessed in ${row.days_since_access} days (threshold: ${DEMOTION_TIMEOUT_DAYS}), currently ${row.injection_priority}`,
-        entry_ids: [row.entry_id],
-        recommended_action: newPriority,
-        details: {
-          current_priority: row.injection_priority,
-          last_accessed_at: row.last_accessed_at,
-          days_since_access: row.days_since_access,
-          type: row.type,
-          title: row.title,
-        },
-      });
-    }
-  } catch {
-    // Query failed — skip demotion detection
-  }
-
-  return candidates;
+    longByDesign = db.query<{ count: number }, []>(`SELECT COUNT(*) AS count FROM state_entries
+      WHERE ${current} AND estimated_tokens > ${OVERSIZED_ENTRY_TOKENS} AND section IN (${longByDesignSections})`).get()!.count;
+  } catch (error) { longByDesign = { error: error instanceof Error ? error.message : String(error) }; }
+  return {
+    awaiting_summary: report(`SELECT entry_id, title, estimated_tokens FROM state_entries WHERE ${PENDING_SUMMARY_WHERE}`,
+      'estimated_tokens DESC, entry_id ASC', [...ENTRY_TYPES]),
+    oversized: report(`SELECT entry_id, title, estimated_tokens FROM state_entries WHERE ${current} AND estimated_tokens > ${OVERSIZED_ENTRY_TOKENS} AND (section IS NULL OR section NOT IN (${longByDesignSections}))`,
+      'estimated_tokens DESC, entry_id ASC'),
+    long_by_design: longByDesign,
+    high_merge_generation: report(`SELECT entry_id, title, merge_generation FROM state_entries WHERE ${current} AND merge_generation >= 3`,
+      'merge_generation DESC, entry_id ASC'),
+    identical_content: report(`SELECT content_hash, COUNT(*) AS member_count, MAX(created_at) AS newest FROM state_entries
+      WHERE ${identicalWhere} GROUP BY content_hash HAVING COUNT(*) > 1`, 'newest DESC, content_hash ASC', [], row => ({
+      content_hash: row.content_hash, member_count: row.member_count,
+      entry_ids: db.query<{ entry_id: string }, [string]>(`SELECT entry_id FROM state_entries
+        WHERE ${identicalWhere} AND content_hash = ? ORDER BY created_at DESC, entry_id ASC LIMIT 5`).all(row.content_hash).map(member => member.entry_id),
+    })),
+    fragment_cluster: report(`SELECT subject_type, subject_id, COUNT(*) AS member_count, AVG(estimated_tokens) AS avg_tokens
+      FROM state_entries WHERE ${current} AND subject_type IS NOT NULL
+      GROUP BY subject_type, subject_id HAVING COUNT(*) >= ${FRAGMENT_ENTRY_COUNT_THRESHOLD} AND AVG(estimated_tokens) < ${FRAGMENT_AVG_TOKEN_THRESHOLD}`,
+      'member_count DESC, subject_type ASC, subject_id ASC', [], row => ({
+        subject_type: row.subject_type, subject_id: row.subject_id, member_count: row.member_count, avg_tokens: row.avg_tokens,
+        entry_ids: db.query<{ entry_id: string }, [string, string | null]>(`SELECT entry_id FROM state_entries
+          WHERE ${current} AND subject_type = ? AND subject_id IS ? ORDER BY created_at ASC, entry_id ASC LIMIT 5`)
+          .all(row.subject_type, row.subject_id).map(member => member.entry_id),
+      })),
+  };
 }

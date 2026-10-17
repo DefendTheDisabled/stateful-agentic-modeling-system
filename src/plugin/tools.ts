@@ -49,9 +49,9 @@ import { getSemanticUnavailableInfo } from '../core/embedding-health.js';
  * the field lands on all of them without any path needing to report an
  * execution-path indicator back. That is what keeps C-10 additive-only.
  *
- * `scope` is always `'local_project'`, which confines the claim to the local
- * portion of merged local+remote output; the field makes no claim about remote
- * FTS-only rows. Absent whenever the condition does not hold.
+ * `scope` is always `'local_project'`: this is the caller's provider health,
+ * not a per-project execution claim. `sources` reports those outcomes.
+ * Absent whenever the condition does not hold.
  */
 function withSemanticUnavailable<T extends object>(result: T, provider: EmbeddingProvider | null): T | { results: T; semantic_unavailable: SemanticUnavailableInfo } {
   const info = getSemanticUnavailableInfo() ?? (provider?.localUnavailable
@@ -87,12 +87,14 @@ import { computeContentHash } from '../injection/anti-feedback.js';
 import { computeObservedRevision } from '../injection/revision.js';
 import { STORAGE_STRENGTH_CAP, SAMS_SQL_MAINTENANCE_PERMISSION } from '../constants.js';
 import { rateRetrieval } from '../read/feedback.js';
+import { getStatus } from '../read/status.js';
 import {
   VersionConflictError,
   EntrySupersededError,
   ProtectedEntryError,
   ValidationError,
   SqlSecurityError,
+  SqlExecutionError,
 } from '../errors.js';
 import { executeFileSearchAsync } from '../files/search.js';
 import {
@@ -109,6 +111,7 @@ import type { SessionManager } from './session.js';
 import type { SamsConfig } from './config.js';
 import { annotateStale } from './liveness.js';
 import type { SessionPipelineState } from './liveness.js';
+import { formatSearchOutputText } from './search-output.js';
 import { samsDebug } from '../core/debug.js';
 import { recordTransitionsForGetState } from '../tracking/transitions.js';
 
@@ -121,6 +124,7 @@ export interface ToolRegistrationDeps {
   embeddingProvider: EmbeddingProvider | null;
   sessionManager: SessionManager;
   federationDb: Database | null;
+  federationReadDb?: Database | null;
   projectPath: string;
   sessionDb: Database | null;
   /** Whether sqlite-vec extension is available (gates vec0 search) */
@@ -397,7 +401,8 @@ function preflightMode3Retrievals(
     const readOnlyDb = new Database(group.dbPath, { readonly: true });
     try {
       readOnlyDb.exec('PRAGMA busy_timeout = 2000');
-      const lookup = readOnlyDb.prepare<{ id: number; type: string }, [string]>(
+      // Cached statements belong to this transient handle and finalize even on preflight errors.
+      const lookup = readOnlyDb.query<{ id: number; type: string }, [string]>(
         'SELECT id, type FROM state_entries WHERE entry_id = ?',
       );
       for (const target of group.targets) {
@@ -433,23 +438,23 @@ function writeMode3Batch(
   carrierMessageId?: string,
 ): void {
   const carrier = typeof carrierMessageId === 'string' && carrierMessageId.length > 0 ? carrierMessageId : null;
-  const lookup = target.prepare<{ id: number; type: string }, [string]>(
+  const lookup = target.query<{ id: number; type: string }, [string]>(
     'SELECT id, type FROM state_entries WHERE entry_id = ?',
   );
-  const plainInsert = target.prepare(`
+  const plainInsert = target.query(`
     INSERT INTO injection_log
       (session_id, state_entry_id, injection_type, content_hash, still_in_context, injected_at)
     VALUES (?, ?, 'mode3_retrieval', ?, 1, datetime('now'))
   `);
   // CP-stm-078 §4.3: the carrying assistant message exists while its tool runs, so the row
   // starts held and saved; reconciliation corrects both after undo, fork or compaction.
-  const carrierInsert = carrier === null ? null : target.prepare(`
+  const carrierInsert = carrier === null ? null : target.query(`
     INSERT INTO injection_log
       (session_id, state_entry_id, injection_type, content_hash, still_in_context, injected_at,
        carrier_message_id, observed_revision, carrier_saved)
     VALUES (?, ?, 'mode3_retrieval', ?, 1, datetime('now'), ?, ?, 1)
   `);
-  const updateAccess = target.prepare(`
+  const updateAccess = target.query(`
     UPDATE state_entries
     SET
       access_count      = access_count + 1,
@@ -522,7 +527,7 @@ function applyRemoteMode3Batch(
     executionHooks?.afterRemoteWritableOpen?.(batch.projectId, remoteDb);
 
     // Revalidate after the writable open, before the transaction.
-    const lookup = remoteDb.prepare<{ id: number; type: string }, [string]>(
+    const lookup = remoteDb.query<{ id: number; type: string }, [string]>(
       'SELECT id, type FROM state_entries WHERE entry_id = ?',
     );
     for (const target of batch.targets) {
@@ -558,8 +563,20 @@ function isBusinessError(e: unknown): boolean {
     e instanceof EntrySupersededError ||
     e instanceof ProtectedEntryError ||
     e instanceof ValidationError ||
-    e instanceof SqlSecurityError
+    e instanceof SqlSecurityError ||
+    e instanceof SqlExecutionError
   );
+}
+
+export function serializeBusinessError(e: unknown): Record<string, unknown> {
+  const error = e instanceof Error ? e.message : String(e);
+  if (e instanceof VersionConflictError) return { error, code: 'VERSION_CONFLICT', current_version: e.actual_version };
+  if (e instanceof EntrySupersededError) return { error, code: 'ENTRY_SUPERSEDED', superseded_by: e.superseded_by, superseded_via: e.superseded_via };
+  if (e instanceof ProtectedEntryError) return { error, code: 'ENTRY_PROTECTED', protected_entries: e.protected_entries };
+  if (e instanceof ValidationError) return { error, code: 'VALIDATION', field: e.field };
+  if (e instanceof SqlSecurityError) return { error, code: 'SQL_REFUSED', violation: e.violation };
+  if (e instanceof SqlExecutionError) return { error, code: 'SQL_ERROR' };
+  throw e;
 }
 
 function maintenanceStatementType(sql: string): string {
@@ -583,11 +600,22 @@ function maintenanceTargetTable(sql: string): string {
 
 // ─── Tool Definitions ───────────────────────────────────────
 
+export const CREATION_SUMMARY_DESCRIPTION = 'Your summary of the entry, used where the entry itself is not shown (session-start index; always-loaded fallback). After trimming, 10–600 characters and shorter than the content. When the entry is created: a short entry is its own summary and yours is not stored; otherwise valid text is stored, and invalid text is neither stored nor shortened - SAMS stores an extract awaiting your summary, with a warning saying why. A declined write (REINFORCE, MERGE_SUGGESTED) stores no summary.';
+export const UPDATE_SUMMARY_DESCRIPTION = 'Your summary of the entry, used where the entry itself is not shown (session-start index; always-loaded fallback). After trimming, 10–600 characters and shorter than the content. Rejected text is not stored or shortened. On rejection, unchanged content keeps its previous summary; changed long content gets an extract awaiting an agent summary; changed short content is its own summary and needs no agent summary. The warning reports which result was kept.';
+export const ENTRY_ID_DESCRIPTION = 'Entry ID as SAMS shows it (project-name:number) or as stored (project-uuid:number). An entry of another project also needs target_project naming that project.';
+export const SUPERSEDE_DESCRIPTION = "Replace an entry with a successor when the understanding itself has changed. The old entry is marked superseded and linked to its successor; nothing is deleted. Fields you omit carry over from the old entry: title, type, section, tags, triggers, subject, confidence, confidence_source and preserve_until. epistemic_status starts as 'asserted' and valid_at is unset unless you supply them; injection_priority and foundational are re-derived unless supplied or deliberately pinned. successor_metadata reports each of these fields' value and source; compact_summary_status says whether an agent summary is pending.";
+export const WRITE_DESCRIPTION = "Create a new state entry, unless SAMS's duplicate check returns another action. If your content matches an existing entry's after ignoring dates (YYYY-MM-DD, with optional THH:MM) and whitespace, SAMS returns REINFORCE: the existing entry is strengthened, and your content and metadata are not stored. Otherwise, a closely similar entry of the same type (and section) returns MERGE_SUGGESTED with up to three similar entries and their summaries, and nothing is created; agent_state entries in section 'Session Performance' skip this similarity check. Check action before reporting what was stored.";
+export const SKIP_AUDN_DESCRIPTION = 'Create the entry without any duplicate check, including the date- and whitespace-insensitive match. Use when you have established that a separate entry is warranted, for example an intentional provenance-preserving split; similar wording alone does not mean the state is the same.';
+export const SQL_PROJECT_DESCRIPTION = "Read mode only, with target:'project': a registered project's name or UUID; omit for this project. SAMS opens that database read-only with the vector extension loaded. Writes and maintenance cannot use project.";
+export const UPDATE_VALID_AT_DESCRIPTION = 'When this entry\'s state became true (ISO 8601; no offset means UTC); replaces the stored value. Omit to leave it unchanged.';
+export const SUCCESSOR_VALID_AT_DESCRIPTION = 'When the successor\'s state became true (ISO 8601; no offset means UTC). Omit to record no start time: an unset valid_at has no lower bound in point-in-time queries; it does not mean "now". The old entry\'s valid_at is not copied.';
+export const GET_STATE_CORE_DESCRIPTION = "Get full entries by ID (project-name:number or project-uuid:number; other projects' entries are read through federation). Each requested ID returns the entry or an error saying why not. For an entry that is no longer current, superseded_by names its immediate replacement when available, and superseded_via says whether by supersession or merge. current_successor names a current entry only if following replacements reaches one. A null pointer means that lookup did not establish its target; it does not prove that no replacement was recorded or that the original entry still holds. Retrieve a named entry and inspect its validity before treating it as current. SAMS-generated times are UTC; times you supplied are returned as supplied.";
+
 /**
  * Create all SAMS OpenCode tool definitions.
  * Returns a record keyed by tool name — ready for Hooks.tool.
  *
- * All 13 tools registered. sams_get_context is not among them: it exists only in the retained
+ * All 14 tools registered. sams_get_context is not among them: it exists only in the retained
  * MCP definition scaffold, which has no transport and is not exposed by the deployed plugin.
  */
 export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, ToolDefinition> {
@@ -596,10 +624,11 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   // ─── Write Tools (state-manager only via system instructions) ─
 
   tools.sams_write = {
-    description: 'Write a new state entry to SAMS storage',
+    description: WRITE_DESCRIPTION,
     args: {
       type: z.enum(['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'todo', 'observation', 'guide']).describe('Entry type'),
       content: z.string().describe('Entry content'),
+      compact_summary: z.string().optional().describe(CREATION_SUMMARY_DESCRIPTION),
       title: z.string().optional().describe('Entry title'),
       section: z.string().optional().describe('Section path'),
       tags: z.array(z.string()).optional().describe('Tags array'),
@@ -613,7 +642,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       valid_at: z.string().optional().describe('Valid-at timestamp'),
       preserve_until: z.string().optional().describe('Preserve-until timestamp'),
       foundational: z.boolean().optional().describe('Foundational flag'),
-      skip_audn: z.boolean().optional().describe('Skip AUDN dedup check'),
+      skip_audn: z.boolean().optional().describe(SKIP_AUDN_DESCRIPTION),
       on_behalf_of_session_id: z.string().optional().describe('Delegation: original session ID'),
       on_behalf_of_actor_type: z.string().optional().describe('Optional. Framework role of the directing actor, e.g. principal, partner, associate, assistant, build, plan.'),
       on_behalf_of_actor_id: z.string().optional().describe('Delegation: original actor ID'),
@@ -643,7 +672,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       } catch (e: unknown) {
         // CP-022.11: Only catch business errors; let unexpected errors propagate
         if (isBusinessError(e)) {
-          return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+          return JSON.stringify(serializeBusinessError(e));
         }
         throw e;
       }
@@ -653,8 +682,9 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   tools.sams_update = {
     description: 'Update an existing state entry (optimistic locking via version)',
     args: {
-      entry_id: z.string().describe('Entry ID to update'),
+      entry_id: z.string().describe(ENTRY_ID_DESCRIPTION),
       version: z.number().describe('Current version for optimistic lock'),
+      valid_at: z.string().optional().describe(UPDATE_VALID_AT_DESCRIPTION),
       type: z.enum(['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'todo', 'observation', 'guide']).optional().describe('New entry type; re-derives injection priority/foundational unless deliberately pinned'),
       content: z.string().optional().describe('New content'),
       title: z.string().optional().describe('New title'),
@@ -674,7 +704,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       on_behalf_of_actor_type: z.string().optional().describe('Optional. Framework role of the directing actor, e.g. principal, partner, associate, assistant, build, plan.'),
       on_behalf_of_actor_id: z.string().optional().describe('Delegation: original actor ID'),
       target_project: z.string().optional().describe('Cross-project target'),
-      compact_summary: z.string().optional().describe('Agent-generated concise summary (max 600 chars)'),
+      compact_summary: z.string().optional().describe(UPDATE_SUMMARY_DESCRIPTION),
     },
     execute: async (args, ctx) => {
       try {
@@ -690,7 +720,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       } catch (e: unknown) {
         // CP-022.11: Only catch business errors; let unexpected errors propagate
         if (isBusinessError(e)) {
-          return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+          return JSON.stringify(serializeBusinessError(e));
         }
         throw e;
       }
@@ -698,13 +728,18 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.sams_supersede = {
-    description: 'Supersede an existing entry with new content',
+    description: SUPERSEDE_DESCRIPTION,
     args: {
-      entry_id: z.string().describe('Entry ID to supersede'),
+      entry_id: z.string().describe(ENTRY_ID_DESCRIPTION),
       new_content: z.string().describe('Replacement content'),
+      compact_summary: z.string().optional().describe(CREATION_SUMMARY_DESCRIPTION),
+      tags: z.array(z.string()).optional().describe("Successor tags; replaces the inherited set. Omit to keep the old entry's tags."),
+      triggers: z.array(z.string()).optional().describe("Successor trigger phrases (words that bring the entry up in activation); replaces the inherited set. Omit to keep the old entry's."),
+      valid_at: z.string().optional().describe(SUCCESSOR_VALID_AT_DESCRIPTION),
+      foundational: z.boolean().optional().describe('Successor foundational flag; overrides re-derivation.'),
       reason: z.string().describe('Supersession reason'),
       type: z.enum(['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'todo', 'observation', 'guide']).optional().describe('Successor entry type; re-derives injection priority/foundational unless deliberately pinned'),
-      title: z.string().optional().describe('New title'),
+      title: z.string().optional().describe("Successor title. Omit to keep the old entry's title; give a new one if the old title states a status that no longer holds."),
       section: z.string().optional().describe('New section'),
       injection_priority: z.enum(['ALWAYS_LOADED', 'SEARCH_AVAILABLE', 'ARCHIVE']).optional().describe('Explicit successor injection priority; overrides re-derivation'),
       preserve_until: z.string().optional().describe('Successor preserve-until timestamp; defaults to inheriting old entry value'),
@@ -734,7 +769,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       } catch (e: unknown) {
         // CP-022.11: Only catch business errors; let unexpected errors propagate
         if (isBusinessError(e)) {
-          return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+          return JSON.stringify(serializeBusinessError(e));
         }
         throw e;
       }
@@ -745,7 +780,10 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     description: 'Merge multiple entries into a single synthesized entry',
     args: {
       content: z.string().describe('Merged content'),
-      source_entry_ids: z.array(z.string()).min(2).describe('Entry IDs to merge'),
+      compact_summary: z.string().optional().describe(CREATION_SUMMARY_DESCRIPTION),
+      tags: z.array(z.string()).optional().describe("Merged entry tags; replaces the default union of the sources' tags."),
+      triggers: z.array(z.string()).optional().describe("Merged entry trigger phrases; replaces the default union of the sources' triggers."),
+      source_entry_ids: z.array(z.string()).min(2).describe("IDs of this project's entries to merge (project-name:number or project-uuid:number)."),
       title: z.string().optional().describe('Merged entry title'),
       type: z.enum(['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'todo', 'observation', 'guide']).optional().describe('Entry type for merged entry'),
       section: z.string().optional().describe('Section path'),
@@ -769,7 +807,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       } catch (e: unknown) {
         // CP-022.11: Only catch business errors; let unexpected errors propagate
         if (isBusinessError(e)) {
-          return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+          return JSON.stringify(serializeBusinessError(e));
         }
         throw e;
       }
@@ -777,9 +815,13 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.sams_sql = {
-    description: "Execute governed SQL against the SAMS database. mode:'read' (default) uses a read-only connection; mode:'write' uses the primary connection with a table allowlist and rejects malformed non-scalar bind values before SQL. Ordinary project_meta writes use a closed single-key value UPDATE grammar, plus one exact insert-once migration_manifest exception; generic project_meta INSERT remains forbidden. mode:'maintenance' is the state-manager-only privileged recovery/correction path: Class A content/derived/metadata edits are refused and redirected to sams_update/sams_supersede; Class B safe columns + recoverable tables are permitted (audited, before-images captured); Class C audit/identity/schema/FTS floors are refused.",
+    description: "Execute governed SQL against SAMS databases. mode:'read' (default) runs one statement on a read-only connection to this project's database, another registered project's (project), or the federation database (target:'federation'); at most 1,000 rows are returned. There is no enforced time limit: a query over five seconds is noted afterwards only when debug logging is enabled. mode:'write' uses the primary connection with a table allowlist and rejects malformed non-scalar bind values before SQL. Ordinary project_meta writes use a closed single-key value UPDATE grammar, plus one exact insert-once migration_manifest exception; generic project_meta INSERT remains forbidden. mode:'maintenance' is the state-manager-only privileged recovery/correction path for this project: Class A content/derived/metadata edits are refused and redirected to sams_update/sams_supersede; Class B safe columns + recoverable tables are permitted (audited, before-images captured); Class C audit/identity/schema/FTS floors are refused.",
     args: {
       query: z.string().describe('SQL query to execute'),
+      project: z.string().optional().describe(SQL_PROJECT_DESCRIPTION),
+      on_behalf_of_session_id: z.string().optional().describe("Maintenance mode: the directing agent's session ID, recorded in the audit row; ignored in read and write modes."),
+      on_behalf_of_actor_type: z.string().optional().describe("Maintenance mode: the directing agent's framework role, recorded in the audit row; ignored in read and write modes."),
+      on_behalf_of_actor_id: z.string().optional().describe("Maintenance mode: the directing agent's identity, recorded in the audit row; ignored in read and write modes."),
       mode: z.enum(['read', 'write', 'maintenance']).optional().describe("Query mode: 'read' (default), 'write', or 'maintenance' (privileged recovery/correction — requires reason + write_tables; human-approved per session)"),
       target: z.enum(['project', 'federation']).optional().describe("Query target: 'project' (default) or 'federation' (maintenance mode is project-only)"),
       write_tables: z.array(z.string()).optional().describe('Tables to allow writes (required for write AND maintenance modes)'),
@@ -790,8 +832,14 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     },
     execute: async (args, ctx) => {
       try {
-        const sessionContext = resolveSessionContext(deps, ctx);
         const input = args as unknown as SqlInput;
+        if (input.mode === 'maintenance' && input.project !== undefined) {
+          throw new ValidationError("project cannot be used with sams_sql mode:'maintenance'; corrections stay local", 'project');
+        }
+        if (input.project !== undefined && ((input.mode ?? 'read') !== 'read' || (input.target ?? 'project') !== 'project')) {
+          throw new ValidationError("project is valid only with mode:'read' and target:'project'", 'project');
+        }
+        const sessionContext = resolveSessionContext(deps, ctx);
 
         // CP-052: maintenance-mode dispatch folded into sams_sql. The flat Zod schema keeps reason /
         // write_tables optional at the schema level (MCP-bridge parity + better LLM rendering), so the
@@ -818,6 +866,9 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
             reason: input.reason,
             max_rows: input.max_rows,
             affected_entry_ids: input.affected_entry_ids,
+            on_behalf_of_session_id: input.on_behalf_of_session_id,
+            on_behalf_of_actor_type: input.on_behalf_of_actor_type,
+            on_behalf_of_actor_id: input.on_behalf_of_actor_id,
           };
           const targetTable = maintenanceTargetTable(maintenanceInput.query);
           const operation = maintenanceStatementType(maintenanceInput.query);
@@ -865,12 +916,13 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           input,
           sessionContext,
           deps.federationDb,
+          deps.federationReadDb,
         );
         return JSON.stringify(result);
       } catch (e: unknown) {
         // CP-022.11: Only catch business errors (SQL security violations); let unexpected errors propagate
         if (isBusinessError(e)) {
-          return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+          return JSON.stringify(serializeBusinessError(e));
         }
         throw e;
       }
@@ -902,7 +954,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       } catch (e: unknown) {
         // CP-022.11: Only catch business errors; let unexpected errors propagate
         if (isBusinessError(e)) {
-          return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+          return JSON.stringify(serializeBusinessError(e));
         }
         throw e;
       }
@@ -910,9 +962,17 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   // ─── Read Tools (all non-excluded agents) ──────────────────
+  tools.sams_status = {
+    description: "Inspect SAMS's recorded integrity and progress for this project or named registered projects: entries by embedding status and how many marked complete lack a stored vector, how many carry a session number ahead of the project's session count, the last recorded maintenance run and what it skipped, session-index cursors, status counts and the last run's outcome and write/claim failures, and cross-project notification counts. For this project only, it also reports this process's recorded embedding-service condition and session-pipeline status, not other running instances'. Read-only; lists anomalies found. An unreadable vector table gives an unknown count, not zero. A missing or unreadable session-index run record is unknown, not evidence of health. For cleanup-only runs or an embedding drain that did not run, indexing health is not established and undrained fields say 'not run'. These checks do not certify search completeness, index freshness or notification delivery. It also lists curation candidates per project (entries awaiting a summary, oversized entries, groups identical after ignoring dates and whitespace, fragment clusters, entries merged three or more times), up to ten each with counts; candidates are for review, not defects. Long entries in exact sections project-identity, project-status and standing-decisions are counted separately as long_by_design, not listed as oversized candidates.",
+    args: { projects: z.array(z.string()).optional().describe('Registered project names or UUIDs to report on; omit for this project only.') },
+    execute: async args => {
+      try { return JSON.stringify(await getStatus(deps, args)); }
+      catch (error) { return JSON.stringify({ error: error instanceof Error ? error.message : String(error) }); }
+    },
+  };
 
   tools.sams_search = {
-    description: 'Search and filter state entries. With query: hybrid FTS5+vector search with RRF fusion ranking. Without query: structured metadata filter returning entries by modified_at DESC.',
+    description: 'Search and filter state entries. With query: hybrid FTS5+vector search with RRF fusion ranking. A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone, including an invalidated entry without include_archived, when the ID resolves unambiguously in this project or in a project the cross-project parameters select and the entry matches the metadata filters; otherwise it is an ordinary search, so confirm the result is the entry you named (its entry_id may use the project\'s UUID). A successful ID lookup returns no entries that cite the ID; to search for them, query the ID with subject or claim terms from the named entry, but those ranked results may be incomplete. project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Every project searched is searched the same way as this one and ranked as it ranks its own entries, and results are merged by score; an entry-ID query for this project still returns that entry. Searches that ask for other projects return sources: each project searched and how, and any that could not be searched or were searched only in part; a successful entry-ID lookup returns without sources. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant entries beyond the top results. Without query: structured metadata filter returning entries by modified_at DESC. Each result carries epistemic_status; an invalidated result also carries invalid_at and, when its current replacement can be determined, superseded_by: the ID of that replacement (absent means none was determined).',
     args: {
       query: z.string().optional().describe('Search query (natural language or keywords)'),
       type: z.string().optional().describe('Filter by entry type'),
@@ -923,9 +983,9 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       include_archived: z.boolean().optional().describe('Include archived entries'),
       since: z.string().optional().describe('ISO 8601 — entries modified at or after this time; no offset means UTC'),
       max_results: z.number().optional().describe('Maximum results (default from sams.json sams_search_max_results; 10 if unset)'),
-      cross_project: z.boolean().optional().describe('Search across federated projects'),
-      project_group: z.string().optional().describe('Search within project group'),
-      project_ids: z.array(z.string()).optional().describe('Limit remote search to these project names or UUIDs; local results remain included.'),
+      cross_project: z.boolean().optional().describe('Search every active federated project, this one included, unless project_ids or project_group selects projects.'),
+      project_group: z.string().optional().describe('Search this group\'s member projects; this project only if a member. Used only when project_ids is not given.'),
+      project_ids: z.array(z.string()).optional().describe('Search exactly these projects (names or UUIDs); this project only if named. An empty list searches this project only; ignored when cross_project is false.'),
       include_scoring: z.boolean().optional().describe('Include scoring breakdown'),
       actor_type: z.enum(['agent', 'user', 'icm', 'system']).optional().describe('Filter by author type'),
       actor_id: z.string().optional().describe('Filter by author identity'),
@@ -968,7 +1028,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           };
         });
         logMode3Retrievals(deps.db, returned, ctx.sessionID, deps.federationDb, undefined, ctx.messageID);  // CP-029.07; CP-stm-078 carrier
-        return JSON.stringify(withSemanticUnavailable(result, deps.embeddingProvider));
+        return formatSearchOutputText(withSemanticUnavailable(result, deps.embeddingProvider));
       } catch (e: unknown) {
         samsDebug.warn('tools', 'sams_search failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
@@ -977,17 +1037,19 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.sams_get_state = {
-    description: 'Get full details for specific state entries by ID',
+    description: GET_STATE_CORE_DESCRIPTION + ' Scoring counters are omitted unless include_scoring is true.',
     args: {
       entry_ids: z.array(z.string()).describe('Entry IDs to retrieve'),
       include_history: z.boolean().optional().describe('Include version history'),
       include_lineage: z.boolean().optional().describe('Include merge lineage'),
       include_related: z.boolean().optional().describe('Include related entries'),
+      include_scoring: z.boolean().optional().describe('Include accessibility and scoring counters otherwise omitted: storage and retrieval strength, access and utility statistics and the content hash. merge_generation and times_derived are always returned.'),
     },
     execute: async (args, ctx) => {
       try {
         const result = getState(deps.db, args as unknown as GetStateInput, deps.federationDb);  // CP-029.04
-        logMode3Retrievals(deps.db, result.entries, ctx.sessionID, deps.federationDb, undefined, ctx.messageID);  // CP-029.07; CP-stm-078 carrier
+        const successful = result.entries.filter(entry => !Object.prototype.hasOwnProperty.call(entry, 'error'));
+        logMode3Retrievals(deps.db, successful, ctx.sessionID, deps.federationDb, undefined, ctx.messageID);  // CP-029.07; CP-stm-078 carrier
         // CP-044: Record transitions in request order (agent-directed access only)
         // CP-070 B-04f: federationDb is threaded so both the cached predecessor and the current
         // endpoint can be resolved exactly across local and active federation projects.
@@ -995,9 +1057,17 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           deps.db,
           ctx.sessionID,
           (args as any).entry_ids ?? [],
-          result.entries,
+          successful,
           deps.federationDb,
         );
+        if (!(args as unknown as GetStateInput).include_scoring) {
+          for (const entry of result.entries) {
+            for (const field of ['storage_strength', 'retrieval_strength', 'last_accessed_at', 'access_count',
+              'avg_access_spacing_days', 'access_utility_sum', 'last_useful_accessed_at', 'avg_useful_spacing_days',
+              'negative_feedback_count', 'created_session_index', 'last_useful_accessed_session_index', 'avg_session_gap',
+              'content_hash', 'twu', 'twem', 'last_twu_session_index']) delete entry[field];
+          }
+        }
         return JSON.stringify(result);
       } catch (e: unknown) {
         samsDebug.warn('tools', 'sams_get_state failed', { error: e instanceof Error ? e.message : String(e) });
@@ -1007,29 +1077,29 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.file_search = {
-    description: 'Search project file contents (FTS5 keyword + optional vec0 semantic). Returns matching file chunks with file path, section heading, line range, and write authority.',
+    description: 'Search project file contents (FTS5 keyword + optional vec0 semantic). Returns matching file chunks with file path, section heading, line range, and write authority. project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Every project is searched the same way and results are merged by score. Searches that ask for other projects return sources: each project searched, how, and its root directory when known (file paths are relative to it), and any that could not be searched or were searched only in part. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant files beyond the top results.',
     args: {
       query: z.string().describe('Search query (natural language or keywords)'),
       file_category: z.string().optional().describe('Filter by file category'),
       file_path_pattern: z.string().optional().describe('Glob pattern for file path filter'),
       section_heading: z.string().optional().describe('Filter by section heading (substring match)'),
-      cross_project: z.boolean().optional().describe('Search across federated projects'),
-      project_ids: z.array(z.string()).optional().describe('Limit cross-project search to specific projects'),
-      project_group: z.string().optional().describe('Search within project group'),
+      cross_project: z.boolean().optional().describe('Search every active federated project, this one included, unless project_ids or project_group selects projects.'),
+      project_ids: z.array(z.string()).optional().describe('Search exactly these projects (names or UUIDs); this project only if named. An empty list searches this project only; ignored when cross_project is false.'),
+      project_group: z.string().optional().describe('Search this group\'s member projects; this project only if a member. Used only when project_ids is not given.'),
       max_results: z.number().optional().describe('Maximum results (default from sams.json file_search_max_results; 8 if unset)'),
     },
     execute: async (args) => {
       try {
-        const { projectId } = readProjectMeta(deps.db);
+        const { projectId, projectUuid } = readProjectMeta(deps.db);
         const result = await executeFileSearchAsync(
           deps.db,
           args as unknown as FileSearchParams,
           deps.embeddingProvider,
-          projectId,
+          { project_id: projectId, project_uuid: projectUuid, root: deps.projectPath },
           deps.federationDb,
           deps.resolvedConfig,  // CP-050 (1e): file_search_max_results authority
         );
-        return JSON.stringify(withSemanticUnavailable(result, deps.embeddingProvider));
+        return formatSearchOutputText(withSemanticUnavailable(result, deps.embeddingProvider));
       } catch (e: unknown) {
         samsDebug.warn('tools', 'file_search failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
@@ -1040,7 +1110,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   // ─── Session Tools (all non-excluded agents) ──────────────
 
   tools.session_list = {
-    description: 'List OpenCode sessions with metadata (message count, date range, agents used)',
+    description: 'List OpenCode sessions with metadata (message count, date range, agents used). Times are UTC.',
     args: {
       limit: z.number().optional().describe('Maximum sessions to return'),
       from_date: z.string().optional().describe('Filter sessions from this date (ISO 8601; no offset means UTC)'),
@@ -1097,7 +1167,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.session_read = {
-    description: 'Read messages and history from an OpenCode session',
+    description: 'Read messages and history from an OpenCode session. Times are UTC.',
     args: {
       session_id: z.string().describe('Session ID to read'),
       limit: z.number().optional().describe('Maximum messages to return'),
@@ -1124,7 +1194,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.session_search = {
-    description: 'Search for content within OpenCode session messages (hybrid FTS5 + semantic)',
+    description: 'Search for content within OpenCode session messages (hybrid FTS5 + semantic). Times are UTC.',
     args: {
       query: z.string().describe('Search query string'),
       session_id: z.string().optional().describe('Search within specific session only'),
@@ -1162,10 +1232,24 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         );
 
         // CP-037: Notice when session_id given but no indexed content found
-        if (params.session_id && results.length === 0) {
+        const hits = Array.isArray(results) ? results : results.results;
+        if (params.session_id && hits.length === 0) {
+          let notice = `No indexed content found for session ${params.session_id}. The session may exist but its content has not been indexed yet.`;
+          if (resolved.scope === 'current' && deps.federationDb) {
+            const session = deps.sessionDb.query<{ directory: string }, [string]>(
+              'SELECT directory FROM session WHERE id = ?',
+            ).get(params.session_id);
+            if (session && deps.federationDb) {
+              const normalized = session.directory.replace(/\\/g, '/');
+              const project = deps.federationDb.query<{ id: string; name: string }, [string, string]>(
+                "SELECT id, name FROM projects WHERE active = 1 AND (path = ? OR REPLACE(path, '\\', '/') = ?)",
+              ).get(session.directory, normalized);
+              if (project && project.id !== projectUuid) notice = `No indexed content for session ${params.session_id} in this project's index. The session belongs to project ${project.name}; search with project:'${project.name}'.`;
+            }
+          }
           return JSON.stringify(annotateStale(deps.sessionPipeline, withSemanticUnavailable({
-            results: [],
-            notice: `No indexed content found for session ${params.session_id}. The session may exist but its content has not been indexed yet.`,
+            ...(Array.isArray(results) ? { results: [] } : results),
+            notice,
           }, deps.embeddingProvider)));
         }
 
@@ -1178,7 +1262,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.session_info = {
-    description: 'Get metadata and statistics about an OpenCode session',
+    description: 'Get metadata and statistics about an OpenCode session. Times are UTC.',
     args: {
       session_id: z.string().describe('Session ID to inspect'),
     },
@@ -1193,6 +1277,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           args as unknown as SessionInfoParams,
           deps.federationDb,
         );
+        if (result === null) return JSON.stringify({ error: `Session not found: ${(args as unknown as SessionInfoParams).session_id}` });
         return JSON.stringify(annotateStale(deps.sessionPipeline, result));
       } catch (e: unknown) {
         samsDebug.warn('tools', 'session_info failed', { error: e instanceof Error ? e.message : String(e) });
@@ -1201,5 +1286,22 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     },
   };
 
+  // Use the final registered schema, including additions composed by other CPs. Refuse
+  // before dispatch: not even session-context creation or read bookkeeping may run.
+  for (const [name, definition] of Object.entries(tools)) {
+    const execute = definition.execute;
+    definition.execute = async (args, ctx) => {
+      const accepted = Object.keys(definition.args);
+      const unknown = Object.keys(args).filter(key => !accepted.includes(key));
+      if (unknown.length) {
+        const hints: Record<string, string> = {};
+        if (name === 'sams_supersede') {
+          for (const key of ['content', 'replacement_content']) if (unknown.includes(key)) hints[key] = 'new_content';
+        }
+        return JSON.stringify({ error: `Unknown parameter(s) for ${name}: ${unknown.join(', ')}. Accepted: ${accepted.join(', ')}.`, code: 'UNKNOWN_PARAMETER', hints });
+      }
+      return execute(args, ctx);
+    };
+  }
   return tools;
 }

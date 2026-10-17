@@ -200,9 +200,6 @@ export const EMBEDDING_BROKER_IDLE_SHUTDOWN_MAX_MS = 2_147_483_647;
 /** Session considered inactive after this duration (§3.16, Appendix B) */
 export const SESSION_INACTIVITY_THRESHOLD_HOURS = 4;
 
-/** Entries protected from merge after creation — hours (§4.7, Decision 42) */
-export const MERGE_PROTECTION_WINDOW_HOURS = 48;
-
 /** Retrieval event logging sampling rate — 1.0 = log all (§3.4) */
 export const RETRIEVAL_LOG_SAMPLE_RATE = 1.0;
 
@@ -211,20 +208,14 @@ export const RETRIEVAL_LOG_SAMPLE_RATE = 1.0;
 /** Entries ≤ this token threshold use content as compact_summary (passthrough) (§4.2 Step 6, CP-026) */
 export const COMPACT_SUMMARY_PASSTHROUGH_TOKENS = 50;
 
-/** Maximum characters for agent-provided compact_summary. Truncated at word boundary (§4.1, CP-026) */
+/** Maximum characters for agent-provided compact_summary; over-length text is refused. */
 export const COMPACT_SUMMARY_MAX_CHARS = 600;
 
 /** Minimum characters for agent-provided compact_summary. Shorter summaries rejected (§4.1, CP-026) */
 export const COMPACT_SUMMARY_MIN_CHARS = 10;
 
-/** AUDN REINFORCE threshold — cosine similarity (§4.3, Appendix B) */
-export const AUDN_REINFORCE_THRESHOLD = 0.92;
-
 /** AUDN MERGE_SUGGESTED threshold — cosine similarity (§4.3) */
 export const AUDN_MERGE_THRESHOLD = 0.75;
-
-/** FTS5 fallback REINFORCE threshold — Jaccard similarity (§4.3) */
-export const AUDN_FTS5_REINFORCE_THRESHOLD = 0.95;
 
 /** FTS5 fallback MERGE threshold — Jaccard similarity (§4.3) */
 export const AUDN_FTS5_MERGE_THRESHOLD = 0.60;
@@ -346,7 +337,7 @@ export const VEC0_MAX_K = 4096;
 export const RELEVANCE_GATEKEEPER_THRESHOLD = 0.57;
 
 /** Token budget for available-state index (§5.5) */
-export const INDEX_TOKEN_BUDGET = 5000;
+export const INDEX_TOKEN_BUDGET = 8000;
 
 /** sams_sql query timeout in ms (§5.1 Layer 5) */
 export const SQL_QUERY_TIMEOUT_MS = 5000;
@@ -581,9 +572,6 @@ export const TYPE_BOOSTS = {
 
 // ─── Tier Management Parameters (§6.3, §6.6) ────────────────
 
-/** Promotion frequency threshold — fraction of last 20 sessions (§6.3) */
-export const PROMOTION_FREQUENCY_THRESHOLD = 0.75;
-
 /** Demotion timeout in days (§6.3) */
 export const DEMOTION_TIMEOUT_DAYS = 30;
 
@@ -609,8 +597,13 @@ export const MAINTENANCE_BUDGET_MS = 200;
 /** Co-activation pair TTL in days (§3.12, §7.6.1) */
 export const COACTIVATION_TTL_DAYS = 180;
 
-/** Stale entry threshold in sessions (§7.6.2) */
-export const STALE_ENTRY_SESSION_THRESHOLD = 20;
+/** Oversized-entry review threshold in tokens (§7.6.2). */
+export const OVERSIZED_ENTRY_TOKENS = 2000;
+
+/** Exact curated sections whose designed length is counted, not oversized debt. */
+export const LONG_BY_DESIGN_SECTIONS = [
+  'project-identity', 'project-status', 'standing-decisions',
+] as const;
 
 /** Fragment entry count threshold (§7.6.2) */
 export const FRAGMENT_ENTRY_COUNT_THRESHOLD = 5;
@@ -658,7 +651,7 @@ export const UTILITY_BOOSTS = {
   marginal: { threshold: 0.1, increment: 0.0 },
 } as const;
 
-/** Mode 1 injection storage_strength increment for Tier 2 initial injections (CP-041, §7.4) */
+/** Historical CP-041 export only; CP-stm-085 removes all start-delivery reinforcement. */
 export const MODE1_INJECTION_SS_INCREMENT = 0.02;
 
 /** Marginal rating threshold — ratings below this do not refresh RS timing (CP-041, §7.4) */
@@ -722,12 +715,6 @@ export const FILE_FTS5_WEIGHTS = {
   chunk_content: 1.0,
   section_heading: 3.0,
 } as const;
-
-/** Cross-project file search score multiplier (§5.9, follows §5.4 pattern) */
-export const FILE_CROSS_PROJECT_MULTIPLIER = 0.75;
-
-/** Cross-project state entry search score multiplier (§5.4, CP-029.01) */
-export const STATE_CROSS_PROJECT_MULTIPLIER = 0.75;
 
 /** File include patterns — default files to index (§3.22, §2.4) */
 export const DEFAULT_FILE_INCLUDE_PATTERNS = ['**/*.md', '**/*.txt'];
