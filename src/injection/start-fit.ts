@@ -82,7 +82,9 @@ export const conditionTag = (condition: StartFitCondition) =>
 export function parseConditionTag(tag: unknown): StartFitCondition | null {
   const match = typeof tag === 'string' ? TAG.exec(tag) : null;
   if (!match) return null;
-  return { allowance: Number(match[1]), shortened: { backbone: Number(match[2]), collaborators: Number(match[3]), pins: Number(match[4]) } };
+  const [allowance, backbone, collaborators, pins] = match.slice(1, 5).map(Number);
+  if (![allowance, backbone, collaborators, pins].every(Number.isSafeInteger)) return null;
+  return { allowance, shortened: { backbone, collaborators, pins } };
 }
 
 /** An assessment of `assessed` covers `current`: same allowance, and no section has more entries shortened now. */
@@ -117,21 +119,34 @@ export function observeStartFit(state: InjectionState, at: string, session: stri
   };
 }
 
+const count = (value: unknown) => Number.isSafeInteger(value) && (value as number) >= 0;
 const isCounts = (value: unknown): value is StartFitCounts =>
-  !!value && START_FIT_SECTIONS.every(key => Number.isInteger((value as StartFitCounts)[key]) && (value as StartFitCounts)[key] >= 0);
-const isSample = (day: StartFitSample) => !!day && /^\d{4}-\d{2}-\d{2}$/.test(day.day) && typeof day.at === 'string'
-  && typeof day.session === 'string' && (day.notice_key === null || typeof day.notice_key === 'string')
-  && Number.isInteger(day.allowance) && isCounts(day.shortened) && isCounts(day.entries)
-  && [day.held_tokens, day.full_fit_tokens, day.over_share, day.ids_total].every(Number.isFinite)
-  && Array.isArray(day.ids) && day.ids.every(id => typeof id === 'string');
+  !!value && START_FIT_SECTIONS.every(key => count((value as StartFitCounts)[key]));
+const size = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+/** A selection instant as `toISOString()` writes it, on the sample's own date. */
+const isInstant = (at: unknown, day: string) => typeof at === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(at)
+  && !Number.isNaN(Date.parse(at)) && new Date(at).toISOString() === at && at.slice(0, 10) === day;
+const isSample = (day: StartFitSample) => !!day && typeof day.day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(day.day)
+  && isInstant(day.at, day.day) && typeof day.session === 'string' && (day.notice_key === null || typeof day.notice_key === 'string')
+  && count(day.allowance) && isCounts(day.shortened) && isCounts(day.entries)
+  && START_FIT_SECTIONS.every(key => day.shortened[key] <= day.entries[key])
+  && [day.held_tokens, day.full_fit_tokens, day.over_share].every(size) && count(day.ids_total)
+  && Array.isArray(day.ids) && day.ids.every(id => typeof id === 'string')
+  && day.ids.length === Math.min(day.ids_total, START_FIT_MAX_IDS);
 
-/** A stored record. A newer format is left alone and read as unknown; anything else invalid reads as malformed. */
+/**
+ * A stored record. A newer format is left alone and read as unknown. Anything else that breaks what the pattern relies
+ * on — a malformed sample, more than START_FIT_DAYS samples, or dates not unique and newest first — reads as malformed.
+ */
 export function parseStartFit(raw: string | null | undefined): ParsedStartFit {
   if (raw === null || raw === undefined) return { state: 'none' };
   try {
     const value = JSON.parse(raw) as { version?: unknown; days?: unknown };
     if (typeof value?.version === 'number' && value.version > START_FIT_VERSION) return { state: 'newer', version: value.version };
-    if (value?.version !== START_FIT_VERSION || !Array.isArray(value.days) || !value.days.every(isSample)) return { state: 'malformed' };
+    if (value?.version !== START_FIT_VERSION || !Array.isArray(value.days) || value.days.length > START_FIT_DAYS
+      || !value.days.every(isSample)) return { state: 'malformed' };
+    const days = value.days as StartFitSample[];
+    if (!days.every((day, i) => i === 0 || days[i - 1].day > day.day)) return { state: 'malformed' };
     return { state: 'ok', record: value as StartFitRecord };
   } catch { return { state: 'malformed' }; }
 }
@@ -142,9 +157,11 @@ const equivalent = (a: StartFitSample, b: StartFitSample) => a.day === b.day && 
   && a.ids_total === b.ids_total && a.ids.length === b.ids.length && a.ids.every((id, i) => id === b.ids[i]);
 
 /**
- * The record after one sampled start, or null when nothing should be written: a newer-format record (left alone);
- * an older selection than the day's sample (a slow selection never replaces a newer one); an equivalent start; or a
- * day older than every kept day. A malformed record is replaced by a fresh one.
+ * The record after one sampled start, or null when nothing should be written: a newer-format record (left alone); a
+ * selection not newer than the day's stored sample; a start equivalent to it; or a date outside the latest
+ * START_FIT_DAYS dates. A malformed record is replaced by a fresh one. Because an equivalent start writes nothing, the
+ * stored instant is the day's last *change*, not its last start: a slower, different selection that finishes after a
+ * newer equivalent one can still become the day's sample until the next differing start (accepted, CP §11.3 DD35).
  */
 export function nextStartFit(previous: ParsedStartFit, sample: StartFitSample): StartFitRecord | null {
   if (previous.state === 'newer') return null;
@@ -183,14 +200,17 @@ export function recordStartFit(db: Database, sample: StartFitSample): boolean {
   return true;
 }
 
-/** Current start-fit assessment entries, newest first, with the conditions their tags name. One finalized statement. */
+/**
+ * Current start-fit assessment entries, newest first, with the conditions their tags name: at most ASSESSMENTS_READ + 1,
+ * so a caller can tell when more exist than it shows. One finalized statement.
+ */
 export function readStartFitAssessments(db: Database): StartFitAssessment[] {
   const statement = db.prepare<{ entry_id: string; created_at: string; tags: string | null }, string[]>(
     `SELECT entry_id, created_at, tags FROM state_entries
       WHERE subject_type = ? AND subject_id = ? AND invalid_at IS NULL
         AND type IN (${ENTRY_TYPES.map(() => '?').join(', ')})
         AND epistemic_status NOT IN ('eliminated', 'superseded')
-      ORDER BY created_at DESC, id DESC LIMIT ${ASSESSMENTS_READ}`);
+      ORDER BY created_at DESC, id DESC LIMIT ${ASSESSMENTS_READ + 1}`);
   try {
     return statement.all(START_FIT_ASSESSMENT.subject_type, START_FIT_ASSESSMENT.subject_id, ...ENTRY_TYPES).map(row => {
       let tags: unknown = [];
@@ -221,7 +241,7 @@ export function formatStartFitNotice(pattern: StartFitPattern): string | null {
     .map(key => `${SECTION_NAMES[key]} ${latest.shortened[key]} of ${latest.entries[key]}`).join(', ');
   const over = latest.over_share > 0 ? `; standing decisions ${tokens(latest.over_share)} rendered tokens over their share` : '';
   return `## Start fit\n\n`
-    + `Session starts in this project showed model entries as summary lines for lack of room on ${pattern.misfit_days} of the last ${pattern.observed_days} observed start days, `
+    + `Session starts sampled in this project showed model entries as summary lines for lack of room on ${pattern.misfit_days} of the last ${pattern.observed_days} observed start days, `
     + `at an advisory held allowance of ${tokens(latest.allowance)} rendered tokens. `
     + `Latest sample (${latest.at.slice(0, 16)}Z): ${shortened} shown as summaries${over}; `
     + `everything except the index took ${tokens(latest.held_tokens)} rendered tokens and would take about ${tokens(latest.full_fit_tokens)} with nothing shortened. `
@@ -244,15 +264,18 @@ export function startFitStatus(db: Database, raw: string | null | undefined): St
     if (parsed.state === 'malformed') return { unreadable: 'malformed record' };
     if (parsed.state === 'newer') return { unreadable: `record format ${parsed.version} is newer than this build reads` };
     const assessments = readStartFitAssessments(db);
-    const { pattern, due, covering } = startFitNoticeDue(parsed.record, () => assessments);
+    const pattern = startFitPattern(parsed.record);
     const latest = pattern.latest;
+    // Coverage of the latest condition is reported whether or not the pattern holds; the notice needs both.
+    const covering = latest ? coveringAssessment(latest, assessments) : null;
     return {
-      pattern_holds: pattern.holds, notice_due: due,
+      pattern_holds: pattern.holds, notice_due: pattern.holds && !covering,
       misfit_days: pattern.misfit_days, observed_days: pattern.observed_days,
       condition: latest ? conditionTag(latest) : null,
       latest: latest ? { ...latest } : null,
       days: parsed.record.days.map(day => ({ day: day.day, allowance: day.allowance, shortened: day.shortened })),
-      assessments: assessments.map(entry => ({ entry_id: entry.entry_id, created_at: entry.created_at, conditions: entry.conditions.map(conditionTag) })),
+      assessments: assessments.slice(0, ASSESSMENTS_READ).map(entry => ({ entry_id: entry.entry_id, created_at: entry.created_at, conditions: entry.conditions.map(conditionTag) })),
+      assessments_clipped: assessments.length > ASSESSMENTS_READ,
       covered_by: covering?.entry_id ?? null,
     };
   } catch (error) { return { error: error instanceof Error ? error.message : String(error) }; }

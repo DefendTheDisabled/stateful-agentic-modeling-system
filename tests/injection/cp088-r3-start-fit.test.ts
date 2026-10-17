@@ -1,7 +1,10 @@
 /** CP-stm-088 round 3: the start-fit record (A1), its pattern (A2), the Start fit notice (B1) and sams_status (D1). */
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from 'bun:test';
-import type { Database } from 'bun:sqlite';
-import { renameSync } from 'node:fs';
+import { Database } from 'bun:sqlite';
+import { renameSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { applySchema } from '../../src/core/schema.js';
 import type { ConfiguredRoster, InjectionState } from '../../src/types.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { fixture, federationFixture, seed as seedRemote, meta, OTHER } from '../fixtures/cp084.js';
@@ -114,6 +117,53 @@ describe('CP-stm-088 r3 A1 - the fit record and when a start writes it', () => {
     expect(stored()!.days[0].shortened.backbone).toBe(3);
   });
 
+  test('the delivery transaction begins IMMEDIATE when it samples, and not otherwise', async () => {
+    backbone();
+    const ran: string[] = [];
+    const prepare = db.prepare.bind(db);
+    (db as unknown as { prepare: unknown }).prepare = (sql: string, ...rest: unknown[]) => {
+      const statement = (prepare as (...a: unknown[]) => { run: (...a: unknown[]) => unknown })(sql, ...rest);
+      const run = statement.run.bind(statement);
+      statement.run = (...a: unknown[]) => { ran.push(sql); return run(...a); };
+      return statement;
+    };
+    await start(1500);
+    expect(ran).toContain('BEGIN IMMEDIATE');
+    ran.length = 0;
+    await start(1500, { roster: null, session: 's' });
+    expect(ran).toContain('BEGIN');
+    expect(ran).not.toContain('BEGIN IMMEDIATE');
+  });
+
+  test('a start with no full entry returns promptly and unsampled while another connection holds the write lock', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cp088-r3-lock-'));
+    const path = join(dir, 'sams.db');
+    const file = new Database(path);
+    const holder = new Database(path);
+    try {
+      file.exec('PRAGMA journal_mode = WAL'); file.exec('PRAGMA busy_timeout = 5000'); applySchema(file); seedProjectMeta(file, 'p');
+      file.exec("UPDATE project_meta SET value = 'p' WHERE key = 'project_name'");
+      file.exec("INSERT INTO sessions(id,started_at,last_activity_at) VALUES ('s','2026-10-14 11:59:00','2026-10-14 11:59:00')");
+      for (const n of [2, 3, 4]) file.prepare(`INSERT INTO state_entries(entry_id,type,title,content,compact_summary,metadata,injection_priority,created_at,modified_at,actor_type)
+        VALUES (?,'working_model',?,?,?,?,'ALWAYS_LOADED','2026-10-01 00:00:00','2026-10-13 00:00:00','agent')`).run(
+        `p:${n}`, `Title ${n}`, `Model ${n}. ${'x'.repeat(2400)}`, `Summary ${n}`, JSON.stringify({ compact_summary_source: 'agent_generated' }));
+      const run = (budget: number) => getContext(file, { session_id: 's', max_tokens: budget }, undefined, undefined, undefined,
+        { ...CONFIG_DEFAULTS, index_token_budget: 0 }, undefined, { roster: known });
+      holder.exec('BEGIN IMMEDIATE');
+      const t0 = performance.now();
+      const state = await run(400);
+      const elapsed = performance.now() - t0;
+      expect(state.tier_1_content).toHaveLength(0);
+      expect(state.metadata.tokens_used).toBeGreaterThan(0);
+      expect(elapsed).toBeLessThan(2000);
+      expect(file.query('SELECT value FROM project_meta WHERE key = ?').get(START_FIT_KEY)).toBeNull();
+      expect(file.query('PRAGMA busy_timeout').get()).toEqual({ timeout: 5000 });
+      holder.exec('COMMIT');
+      await run(400);
+      expect(file.query('SELECT value FROM project_meta WHERE key = ?').get(START_FIT_KEY)).not.toBeNull();
+    } finally { try { holder.exec('ROLLBACK'); } catch { /* none open */ } holder.close(); file.close(); Bun.gc(true); try { rmSync(dir, { recursive: true, force: true }); } catch { /* the run's tmp is removed by the supervisor */ } }
+  });
+
   test('the write merges with what another writer stored since the selection, and leaves a newer format alone', () => {
     db.prepare('INSERT INTO project_meta (key, value) VALUES (?, ?)').run(START_FIT_KEY, JSON.stringify(chain(sample('2026-10-12', { pins: 2 }))));
     expect(recordStartFit(db, sample('2026-10-13', { pins: 3 }))).toBe(true);
@@ -144,6 +194,14 @@ describe('CP-stm-088 r3 A1/A2 - samples and the pattern', () => {
     expect(gap.days.map(day => day.day)).toEqual(['2026-10-05', '2026-10-03', '2026-10-01']);
   });
 
+  test('accepted residual: a skipped equivalent start leaves no watermark, so a slower different selection can follow it', () => {
+    const a = chain(sample('2026-10-09', { pins: 2 }))!;                                             // stored at 09:00
+    const equivalentLater = { ...sample('2026-10-09', { pins: 2 }), at: '2026-10-09T12:00:00.000Z' };
+    expect(nextStartFit(ok(a), equivalentLater)).toBeNull();                                        // nothing written
+    const slowerDifferent = { ...sample('2026-10-09'), at: '2026-10-09T11:00:00.000Z' };
+    expect(nextStartFit(ok(a), slowerDifferent)!.days[0]).toMatchObject({ at: '2026-10-09T11:00:00.000Z', shortened: { pins: 0 } });
+  });
+
   test('a same-day start with the same counts but different shortened IDs is a new sample (evidence), not a no-op', () => {
     const first = chain(sample('2026-10-09', { collaborators: 2 }, { ids: ['p:1', 'p:2'], ids_total: 2 }))!;
     const rotated = { ...sample('2026-10-09', { collaborators: 2 }, { ids: ['p:1', 'p:3'], ids_total: 2 }), at: '2026-10-09T10:00:00.000Z' };
@@ -166,6 +224,40 @@ describe('CP-stm-088 r3 A1/A2 - samples and the pattern', () => {
     expect(startFitPattern(fits).holds).toBe(false);
   });
 
+  test('stored records that break the pattern\'s invariants read as malformed', () => {
+    const good = chain(sample('2026-10-02', { pins: 2 }), sample('2026-10-01', { pins: 2 }))!;
+    const mutate = (fn: (days: StartFitSample[]) => unknown) => { const copy = structuredClone(good); fn(copy.days); return JSON.stringify(copy); };
+    expect(parseStartFit(JSON.stringify(good)).state).toBe('ok');
+    const bad = [
+      mutate(days => { days[1] = { ...days[0] }; }),                                                 // duplicate date
+      mutate(days => days.reverse()),                                                                // oldest first
+      JSON.stringify({ version: 1, days: Array.from({ length: 8 }, (_, i) => sample(`2026-10-${String(20 - i).padStart(2, '0')}`)) }),
+      mutate(days => { days[0].at = 'not-an-instant'; }),
+      mutate(days => { days[0].at = '2026-10-01T09:00:00.000Z'; }),                                  // instant on another date
+      mutate(days => { days[0].shortened.pins = 13; }),                                              // more shortened than entries
+      mutate(days => { days[0].held_tokens = -1; }),
+      mutate(days => { days[0].ids = ['p:1']; }),                                                    // ids disagree with ids_total
+    ];
+    for (const raw of bad) expect(parseStartFit(raw).state).toBe('malformed');
+  });
+
+  test('observation keeps at most 64 shortened IDs with the full total, and counts primary profiles, not also lines', () => {
+    const summary = (id: string) => ({ kind: 'summary', entry: { entry_id: id } });
+    const state = {
+      snapshot: { roster_status: 'known', backbone: [summary('p:1')], pins: Array.from({ length: 70 }, (_, i) => summary(`p:${100 + i}`)),
+        profiles: [{ name: 'a', models: [], representation: summary('p:9'), also: [{ entry_id: 'p:10' }] }] },
+      metadata: { held_model_token_budget: 25000, held_model_tokens: 24000, held_model_full_tokens: 40000, standing_decisions_over_share: 0,
+        held_sections: [{ section: 'backbone', entries: 1, shortened: 1 }, { section: 'collaborators', entries: 1, shortened: 1 },
+          { section: 'pins', entries: 70, shortened: 70 }] },
+    } as unknown as InjectionState;
+    const observed = observeStartFit(state, T, 's', null)!;
+    expect(observed.ids).toHaveLength(START_FIT_MAX_IDS);
+    expect(observed.ids_total).toBe(72);
+    expect(observed.ids.slice(0, 2)).toEqual(['p:1', 'p:9']);
+    expect(observed.ids).not.toContain('p:10');
+    expect(parseStartFit(JSON.stringify({ version: 1, days: [observed] })).state).toBe('ok');
+  });
+
   test('IDs keep a capped list and the full count; stored records parse strictly', () => {
     expect(START_FIT_MAX_IDS).toBe(64);
     expect(parseStartFit(null)).toEqual({ state: 'none' });
@@ -181,7 +273,8 @@ describe('CP-stm-088 r3 B1/D1 - the condition and what quiets it', () => {
     const condition = { allowance: 25000, shortened: { backbone: 4, collaborators: 11, pins: 12 } };
     expect(conditionTag(condition)).toBe('startfit-a25000-b4-c11-p12');
     expect(parseConditionTag('startfit-a25000-b4-c11-p12')).toEqual(condition);
-    for (const bad of ['startfit-25000-4-11-12', 'startfit-a25000-b4-c11', 'origin-user', 7]) expect(parseConditionTag(bad)).toBeNull();
+    for (const bad of ['startfit-25000-4-11-12', 'startfit-a25000-b4-c11', 'origin-user', 7, `startfit-a25000-b${'9'.repeat(310)}-c0-p0`])
+      expect(parseConditionTag(bad)).toBeNull();
   });
 
   test('covers: same allowance and no section shortened more; more in any section or another allowance re-arms', () => {
@@ -190,6 +283,13 @@ describe('CP-stm-088 r3 B1/D1 - the condition and what quiets it', () => {
     expect(covers(assessed, { allowance: 25000, shortened: { backbone: 2, collaborators: 11, pins: 0 } })).toBe(true);
     expect(covers(assessed, { allowance: 25000, shortened: { backbone: 5, collaborators: 11, pins: 12 } })).toBe(false);
     expect(covers(assessed, { allowance: 30000, shortened: { backbone: 0, collaborators: 0, pins: 0 } })).toBe(false);
+  });
+
+  test('accepted residual: a different set of shortened entries at the same counts stays covered', () => {
+    seed(55, { subject: START_FIT_ASSESSMENT.subject_id, tags: ['startfit-a25000-b0-c11-p0'] });
+    const rotated = chain(sample('2026-10-13', { collaborators: 11 }, { ids: ['p:a'], ids_total: 1 }),
+      sample('2026-10-14', { collaborators: 11 }, { ids: ['p:b'], ids_total: 1 }));
+    expect(startFitNoticeDue(rotated, () => readStartFitAssessments(db)).due).toBe(false);
   });
 
   test('only a current, tagged concept entry with the assessment subject counts', () => {
@@ -216,7 +316,7 @@ describe("CP-stm-088 r3 B1 - the Start fit notice in state-manager's instruction
       sample('2026-10-14', { collaborators: 11, pins: 12 }, { over_share: 5292.4, held_tokens: 24849.25, full_fit_tokens: 41210.5 }));
     db.prepare('INSERT INTO project_meta (key, value) VALUES (?, ?)').run(START_FIT_KEY, JSON.stringify(record));
   }
-  const NOTICE = '## Start fit\n\nSession starts in this project showed model entries as summary lines for lack of room on 2 of the last 2 observed start days, '
+  const NOTICE = '## Start fit\n\nSession starts sampled in this project showed model entries as summary lines for lack of room on 2 of the last 2 observed start days, '
     + 'at an advisory held allowance of 25,000 rendered tokens. Latest sample (2026-10-14T09:00Z): collaborator profiles 11 of 13, kept in view 12 of 12 '
     + 'shown as summaries; standing decisions 5,292 rendered tokens over their share; everything except the index took 24,849 rendered tokens and would take '
     + 'about 41,211 with nothing shortened. This condition is `startfit-a25000-b0-c11-p12`. Assess it as Session-start model curation, item 11, Start fit, describes.';
@@ -259,13 +359,23 @@ describe('CP-stm-088 r3 D1 - sams_status start_fit', () => {
     expect(startFitStatus(db, null)).toBe('no record');
     expect(startFitStatus(db, 'garbage')).toEqual({ unreadable: 'malformed record' });
     expect(startFitStatus(db, '{"version":2,"days":[]}')).toEqual({ unreadable: 'record format 2 is newer than this build reads' });
-    const record = chain(sample('2026-10-13', { backbone: 4 }), sample('2026-10-14', { backbone: 4 }, { ids: ['p:2'], ids_total: 4 }))!;
+    const record = chain(sample('2026-10-13', { backbone: 4 }), sample('2026-10-14', { backbone: 4 }, { ids: ['p:2', 'p:3', 'p:4', 'p:5'], ids_total: 4 }))!;
     expect(startFitStatus(db, JSON.stringify(record))).toMatchObject({ pattern_holds: true, notice_due: true, misfit_days: 2,
-      observed_days: 2, condition: 'startfit-a25000-b4-c0-p0', latest: { day: '2026-10-14', ids: ['p:2'], ids_total: 4 },
-      days: [{ day: '2026-10-14' }, { day: '2026-10-13' }], assessments: [], covered_by: null });
+      observed_days: 2, condition: 'startfit-a25000-b4-c0-p0', latest: { day: '2026-10-14', ids: ['p:2', 'p:3', 'p:4', 'p:5'], ids_total: 4 },
+      days: [{ day: '2026-10-14' }, { day: '2026-10-13' }], assessments: [], assessments_clipped: false, covered_by: null });
     seed(61, { subject: START_FIT_ASSESSMENT.subject_id, tags: ['startfit-a25000-b4-c0-p0'] });
     expect(startFitStatus(db, JSON.stringify(record))).toMatchObject({ notice_due: false, covered_by: 'p:61',
       assessments: [{ entry_id: 'p:61', conditions: ['startfit-a25000-b4-c0-p0'] }] });
+  });
+
+  test('coverage is reported without the pattern, and more than twenty current assessments are flagged', () => {
+    const fits = chain(sample('2026-10-14', { pins: 1 }))!;
+    seed(70, { subject: START_FIT_ASSESSMENT.subject_id, tags: ['startfit-a25000-b0-c0-p3'], created: '2026-10-01 00:00:00' });
+    expect(startFitStatus(db, JSON.stringify(fits))).toMatchObject({ pattern_holds: false, notice_due: false, covered_by: 'p:70', assessments_clipped: false });
+    for (let n = 71; n <= 91; n++) seed(n, { subject: START_FIT_ASSESSMENT.subject_id, tags: [], created: '2026-10-02 00:00:00' });
+    const status = startFitStatus(db, JSON.stringify(fits)) as { assessments: unknown[]; assessments_clipped: boolean };
+    expect(status.assessments).toHaveLength(20);
+    expect(status.assessments_clipped).toBe(true);
   });
 
   test('a failed assessment read is an error, not "no record" or a fit', () => {

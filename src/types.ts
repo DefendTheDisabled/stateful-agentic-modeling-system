@@ -1535,7 +1535,9 @@ export type StartFitStatusReport = 'no record' | { unreadable: string } | { erro
   days: Array<{ day: string; allowance: number; shortened: Record<'backbone' | 'collaborators' | 'pins', number> }>;
   /** Current assessment entries, newest first, with the condition tags they carry. */
   assessments: Array<{ entry_id: string; created_at: string; conditions: string[] }>;
-  /** The current assessment covering the latest condition, or null. */
+  /** More current assessment entries exist than the twenty shown (coverage still reads one more). */
+  assessments_clipped: boolean;
+  /** The current assessment covering the latest condition (whether or not the pattern holds), or null. */
   covered_by: string | null;
 };
 

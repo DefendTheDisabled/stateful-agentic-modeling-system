@@ -24,6 +24,7 @@ import { computeContentHash } from './anti-feedback.js';
 import { samsDebug } from '../core/debug.js';
 import { composeSessionStart } from './snapshot.js';
 import { observeStartFit, recordStartFit } from './start-fit.js';
+import { withShortBusyWait } from '../core/short-busy.js';
 
 // ─── Row Types from SQL Queries ────────────────────────────────
 
@@ -280,8 +281,9 @@ function logInjections(
       const injectionType = entry.injection_type ?? 'initial';
       stmt.run(sessionId, rowIdResult.id, injectionType, contentHash, entry.observed_revision);
     }
-    // CP-stm-088 r3 A1: after the delivery rows, under the same write lock, in its own savepoint: its failure rolls
-    // back only its own work and never undoes the delivery rows or the start.
+    // CP-stm-088 r3 A1: after the delivery rows, under the same write lock, in its own savepoint: an ordinary statement
+    // or JavaScript failure rolls back only the sample. (A failure that ends the whole transaction would lose the rows,
+    // as any failure in this transaction already could.)
     if (afterRows) {
       try { db.transaction(afterRows)(); } catch (err) {
         samsDebug.warn('injection', 'Start-fit record not updated (non-fatal)', { error: err instanceof Error ? err.message : String(err) });
@@ -289,7 +291,13 @@ function logInjections(
     }
   });
 
+  if (!afterRows) { writeBatch(); return; }
   // With the fit record's read-then-write, take the write lock at BEGIN: a deferred transaction can fail to upgrade
-  // under WAL when another connection commits first, and a start may deliver no full entry to take the lock earlier.
-  if (afterRows) writeBatch.immediate(); else writeBatch();
+  // under WAL when another connection commits first.
+  if (allEntries.length > 0) { writeBatch.immediate(); return; }
+  // No delivery row needs the lock, only the optional sample: wait briefly for it, and if it is busy (or anything else
+  // fails) return the start unsampled. In WAL only BEGIN IMMEDIATE waits, so the short wait covers the whole call.
+  try { withShortBusyWait(db, () => writeBatch.immediate()); } catch (err) {
+    samsDebug.warn('injection', 'Start-fit sample skipped for a start with no full entry (non-fatal)', { error: err instanceof Error ? err.message : String(err) });
+  }
 }

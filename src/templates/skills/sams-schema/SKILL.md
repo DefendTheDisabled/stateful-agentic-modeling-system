@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Assistant-Sonnet 2026-10-14T20:50-05:00 — CP-stm-085 Stage 2: foundational flag, compact_summary and injection-constant descriptions (P10, P17; build labels replaced by mechanism names).
+Edited by: Partner-Opus 2026-10-16T21:05-05:00 — CP-stm-088 r3: `project_meta` optional key `start_fit` (the session-start fit record).
 
 ## Purpose
 
@@ -127,7 +127,7 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 
 ### `project_meta` — Project Identity and Runtime State
 
-Key-value store for runtime **STATE only** — identity, counters, cursors, lifecycle, backup trackers. Required keys: `project_id`, `project_name`, `session_counter`, `entry_sequence`, `migration_status`, `embedding_model`, `embedding_dimensions`. Optional keys: `current_phase`, `wm_compact_summary_stale`, session/embedding cursors, backup trackers, and the insert-once `migration_manifest` row used by a manifest-backed initial Markdown migration. **Config is NOT stored here (CP-050).** User-authored sams.json config (`hook_enabled`, `activation_mode`, `state_update_agents`, `sams_excluded_agents`, file patterns, search limits, decay params, …) is the in-memory `resolvedConfig`, mirrored to `effective_config_snapshot` for portability. `schema_version` is vestigial (real authority: the `schema_migrations` table). State-manager may use the closed ordinary single-key grammar to UPDATE `value` on non-manifest STATE keys (e.g., `current_phase`); it does **not** edit config via `project_meta`. The sole ordinary INSERT exception and immutable-row rules are below.
+Key-value store for runtime **STATE only** — identity, counters, cursors, lifecycle, backup trackers. Required keys: `project_id`, `project_name`, `session_counter`, `entry_sequence`, `migration_status`, `embedding_model`, `embedding_dimensions`. Optional keys: `current_phase`, `wm_compact_summary_stale`, session/embedding cursors, backup trackers, the session-start fit record `start_fit` (JSON, one sample per observed start day; read it through `sams_status` `curation.start_fit`; state-manager item 11), and the insert-once `migration_manifest` row used by a manifest-backed initial Markdown migration. **Config is NOT stored here (CP-050).** User-authored sams.json config (`hook_enabled`, `activation_mode`, `state_update_agents`, `sams_excluded_agents`, file patterns, search limits, decay params, …) is the in-memory `resolvedConfig`, mirrored to `effective_config_snapshot` for portability. `schema_version` is vestigial (real authority: the `schema_migrations` table). State-manager may use the closed ordinary single-key grammar to UPDATE `value` on non-manifest STATE keys (e.g., `current_phase`); it does **not** edit config via `project_meta`. The sole ordinary INSERT exception and immutable-row rules are below.
 
 **Generic project-status convention**: use `type='project_state'`, `section='project-status'`, `subject_type='concept'`, and a project-specific authoritative SAMS project ID/UUID or established stable slug as `subject_id`. Preserve an existing schema-valid subject pair unless correcting a diagnosed defect. Guidance changes do not authorize mutation of existing rows merely for normalization.
 
