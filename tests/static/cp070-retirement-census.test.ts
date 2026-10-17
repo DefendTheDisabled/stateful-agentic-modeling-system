@@ -548,6 +548,10 @@ const DIRECT_SOURCE_MAP: Readonly<Record<string, DirectClassification>> = {
     classification: 'guarded', purpose: 'CP-stm-085 session-start rows, history and ratings read for active types only',
     anchors: ['ENTRY_TYPES', 'isActiveEntryType', 'const localAddresses = addresses.filter'],
   },
+  'src/injection/start-fit.ts': {
+    classification: 'guarded', purpose: 'CP-stm-088 r3 start-fit assessment entries read for current active types only',
+    anchors: ['ENTRY_TYPES', 'invalid_at IS NULL', "epistemic_status NOT IN ('eliminated', 'superseded')"],
+  },
   'src/injection/start-index.ts': {
     classification: 'upstream-guarded',
     purpose: 'CP-stm-085 index evidence: vectors and cited IDs only for the caller\'s current active index universe',
@@ -1399,7 +1403,7 @@ describe('CP-070 B-11 executable retirement census', () => {
       .sort();
     const expected = Object.keys(DIRECT_SOURCE_MAP).sort();
     expect(actual).toEqual(expected);
-    expect(actual).toHaveLength(31); // CP-stm-085 adds three members (entry-events, snapshot-data, start-index) to 28.
+    expect(actual).toHaveLength(32); // CP-stm-085 adds three members (entry-events, snapshot-data, start-index) to 28; CP-stm-088 r3 adds start-fit.
 
     for (const [path, disposition] of Object.entries(DIRECT_SOURCE_MAP)) {
       expect(disposition.purpose.trim().length, `${path} lacks a classified purpose`).toBeGreaterThan(0);

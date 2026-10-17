@@ -694,9 +694,32 @@ export interface StartIndexEntry extends ListedInjectionEntry {
   reserved: boolean;
 }
 
+/** CP-stm-088 B2: a limit's recorded origin, read from exactly one `origin-*` tag. */
+export type LimitOrigin = 'user' | 'user-approved' | 'agent-derived';
+
+/** CP-stm-088 r2: the sections that share the held allowance, in priority order. */
+export type HeldSection = 'project' | 'limits' | 'backbone' | 'collaborators' | 'pins' | 'recent';
+
+/** CP-stm-088 r2: how one held section fared in the allowance plan; sizes in rendered tokens. */
+export interface HeldSectionAccount {
+  section: HeldSection;
+  share: number;
+  /** Its guaranteed amount: its share of the room, or its floor when larger, and no more than it needs; when the never-shortened sections leave too little, lowered (recent changes first, then the others in proportion to their shares) but never below the floor. For never-shortened sections, their share. */
+  minimum: number;
+  allotted: number;
+  need: number;
+  floor: number;
+  used: number;
+  /** Entries (recent changes: lines) the section has, and how many were shortened (lines: cut). */
+  entries: number;
+  shortened: number;
+  /** What the section would need to show its last-shortened entry in full again (or one more line); 0 if none. */
+  next_restore: number;
+}
+
 export interface SessionStartSnapshot {
   project: string[];
-  limits: Array<{ entry_id: string; open_question: boolean; source_checks: string[] }>;
+  limits: Array<{ entry_id: string; open_question: boolean; source_checks: string[]; origin: LimitOrigin | null }>;
   backbone: SnapshotRepresentation[];
   roster_status: ConfiguredRoster['status'];
   profiles: SnapshotProfile[];
@@ -779,9 +802,16 @@ export interface InjectionMetadata {
   held_model_token_budget?: number;
   held_model_tokens?: number;
   held_model_overage?: number;
+  /** CP-stm-088 r3: about what everything except the index would take with nothing shortened (rendered tokens). */
+  held_model_full_tokens?: number;
   index_token_budget?: number;
   index_tokens?: number;
+  /** Sections with at least one entry shortened to its summary line (legacy names kept for diagnostics). */
   yielded_sections?: string[];
+  /** CP-stm-088 r2: each held section's share-based minimum, allotment, need, floor and use (rendered tokens). */
+  held_sections?: HeldSectionAccount[];
+  /** CP-stm-088 r2: rendered tokens by which standing decisions exceed their share; 0 when within it. */
+  standing_decisions_over_share?: number;
   missing_model_sections?: Array<'identity' | 'status' | 'standing decisions'>;
   current_entries_by_type?: Partial<Record<EntryType, number>>;
   represented_entry_ids?: string[];
@@ -1476,7 +1506,40 @@ export interface CurationReport {
   identical_content: CandidateClassReport<{ content_hash: string; member_count: number; entry_ids: string[] }>;
   fragment_cluster: CandidateClassReport<{ subject_type: string; subject_id: string | null; member_count: number; avg_tokens: number; entry_ids: string[] }>;
   high_merge_generation: CandidateClassReport<{ entry_id: string; title: string | null; merge_generation: number }>;
+  /** CP-stm-088 r3 D1: session-start fit, from the project's start_fit record and its latest assessment entry. */
+  start_fit?: StartFitStatusReport;
 }
+
+/**
+ * CP-stm-088 r3 D1: a project's sampled session-start fit and the assessments of it. Sizes are rendered tokens.
+ * 'no record': no recording start yet (an older build, or no plugin start with a known roster); unreadable and error
+ * are unknown, not a fit.
+ */
+export type StartFitStatusReport = 'no record' | { unreadable: string } | { error: string } | {
+  pattern_holds: boolean;
+  /** The pattern holds and no current assessment covers the latest sample's condition: the notice is due. */
+  notice_due: boolean;
+  /** Misfit days among the kept days at the latest day's allowance. */
+  misfit_days: number;
+  observed_days: number;
+  /** The latest sample's condition tag, e.g. `startfit-a25000-b4-c11-p12`. */
+  condition: string | null;
+  latest: {
+    day: string; at: string; session: string; notice_key: string | null;
+    allowance: number; held_tokens: number; full_fit_tokens: number; over_share: number;
+    shortened: Record<'backbone' | 'collaborators' | 'pins', number>;
+    entries: Record<'backbone' | 'collaborators' | 'pins', number>;
+    ids: string[]; ids_total: number;
+  } | null;
+  /** Kept observed days, newest first. */
+  days: Array<{ day: string; allowance: number; shortened: Record<'backbone' | 'collaborators' | 'pins', number> }>;
+  /** Current assessment entries, newest first, with the condition tags they carry. */
+  assessments: Array<{ entry_id: string; created_at: string; conditions: string[] }>;
+  /** More current assessment entries exist than the twenty shown (coverage still reads one more). */
+  assessments_clipped: boolean;
+  /** The current assessment covering the latest condition (whether or not the pattern holds), or null. */
+  covered_by: string | null;
+};
 
 // ─── Federation Interfaces (§3.10, §8) ──────────────────────
 

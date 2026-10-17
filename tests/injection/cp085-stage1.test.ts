@@ -260,8 +260,12 @@ describe('CP-stm-085 A2 / B7 — actual replacement routes in recorded recent ch
     const state = await select();
     const body = formatInjection(state);
     // B7 renders every retirement from the shared replacement helper: kind, event count (creation + retirement), destination.
-    expect(body).toContain('superseded ×2 · test-project:1 Title 1 → test-project:3 (observation)');
-    expect(body).toContain('merged ×2 · test-project:4 Title 4 → into test-project:5 (observation)');
+    // CP-stm-088 C1: a replacement row describes the current entry; the retired ID is only the arrow's origin, and a
+    // current entry already shown above (here the pinned destinations) is not summarized again.
+    expect(body).toContain('superseded ×2 · test-project:2 → test-project:3 Title 3 (observation) — (shown above)');
+    expect(body).toContain('superseded ×2 · test-project:1 → test-project:3 Title 3 (observation) — (shown above)');
+    expect(body).toContain('merged ×2 · test-project:4 → test-project:5 Title 5 (observation) — (shown above)');
+    expect(body).not.toContain('test-project:1 Title 1'); expect(body).not.toContain('test-project:4 Title 4');
     expect(body).toContain('invalidated ×2 · test-project:6 Title 6 (observation)');
     expect(body).toContain('superseded ×2 · test-project:7 Title 7 (no current successor) (observation)');
     expect(body).toContain('superseded ×2 · test-project:9 Title 9 (no current successor) (observation)');
@@ -340,8 +344,8 @@ describe('CP-stm-085 A3 / A4 / A5 — full status and no hidden eligible pins', 
     expect(exhausted.metadata.held_model_overage).toBeGreaterThan(0);
     const block = formatStateBlock(exhausted);
     expect(block).toContain('- test-project:2 · Title 2 · observation · 13d ago — Summary 2');
-    expect(block).toContain('Yielded to summaries: standing pins.');
-    expect(block).toContain('Held-model overage:');
+    expect(block).toContain('Shortened to fit the allowance — kept in view: 1 of 1 as summary lines, least recently changed or rated useful first.');
+    expect(block).toContain('Over the advisory allowance by ');
     expect(exhausted.metadata.tokens_used).toBe(block.length / 4);
     expect(exhausted.metadata.held_model_tokens! + exhausted.metadata.index_tokens!).toBe(exhausted.metadata.tokens_used);
   });
@@ -394,7 +398,7 @@ describe('CP-stm-085 A6 / W1 — one frozen wrapper and independent whole-size o
       const variants = Array.from({ length: 17 }, (_, i) => {
         const state = fixture(center - 8 + i);
         const block = formatStateBlock(state);
-        const printed = /complete\. ([\d.]+) rendered tokens/.exec(block)![1]!;
+        const printed = /End of SAMS snapshot: ([\d.]+) rendered tokens/.exec(block)![1]!;
         expect(Number(printed)).toBe(block.length / 4);
         expect(formatStateBlock(state)).toBe(block);
         return { printed, tokens: block.length / 4 };
@@ -413,7 +417,7 @@ describe('CP-stm-085 A6 / W1 — one frozen wrapper and independent whole-size o
     const state = await select();
     const block = formatStateBlock(state);
     expect(block).toContain('<entry id="test-project:1">\nLiteral paragraph\n---\nStill inside the entry\n</entry>');
-    const footerAt = block.indexOf('\n\n*SAMS snapshot complete. ');
+    const footerAt = block.indexOf('\n\n*End of SAMS snapshot: ');
     expect(footerAt).toBeGreaterThan(block.indexOf('</entry>'));
     expect(block.slice(0, footerAt).split('\n').at(-1)).not.toBe('---');
     expect(block.match(/^---$/gm)).toHaveLength(1);
@@ -433,10 +437,11 @@ describe('CP-stm-085 A6 / W1 — one frozen wrapper and independent whole-size o
     state.notifications.push({ from_project: 'other', type: 'info', content: 'Long notification'.repeat(30), created_at: T });
     // The real selection measures at return; independent rendering also measures any supplied fixture.
     const block = formatStateBlock(state);
-    expect(block).toStartWith(`<sams:state project="&amp;&lt;&gt;&quot;&apos;" selected="${T}" entries="1">`);
-    expect(block).not.toContain(' session=');
+    expect(block).toStartWith(`<sams:state project="&amp;&lt;&gt;&quot;&apos;" selected="${T}">\n`); // CP-stm-088 C7: no count attribute
+    expect(block).not.toContain(' session='); expect(block.split('\n')[0]).not.toContain('entries=');
+    expect(state.tier_1_content).toHaveLength(1);
     expect(block).toContain('<entry id="test-project:1">\n# Small\n###### Deep\nText\n</entry>');
-    const printed = /complete\. ([\d.]+) rendered tokens/.exec(block)![1]!;
+    const printed = /End of SAMS snapshot: ([\d.]+) rendered tokens/.exec(block)![1]!;
     expect(Number(printed)).toBe(block.length / 4);
     setSystemTime(new Date('2026-12-31T23:59:59Z'));
     expect(formatStateBlock(state)).toBe(block);
@@ -449,7 +454,7 @@ describe('CP-stm-085 A6 / W1 — one frozen wrapper and independent whole-size o
     seed(1, { tokens: 10000 });
     const state = await select(undefined, 20); // tiny allotment: the only pin yields to a navigation line, so nothing is finally full
     expect(state.tier_1_content).toEqual([]);
-    expect(formatStateBlock(state)).toContain('entries="0"');
+    expect(formatStateBlock(state)).toStartWith(`<sams:state project="Test Project" selected="${T}">\n`);
     const handler = new MessageHandler({ db, sessionManager: new SessionManager(), embeddingProvider: null,
       projectPath: '/isolated/cp085', resolvedConfig: CONFIG_DEFAULTS });
     const host = handler as unknown as { formatStartBlock(s: InjectionState): string; formatInjectionPayload(s: InjectionState): string | null };
@@ -639,7 +644,8 @@ describe('CP-stm-085 R1 / DD18 — verbatim full-body containment, no Markdown p
     const state = await select();
     const block = formatStateBlock(state);
     expect(block).toContain('<entry id="&amp;&lt;&gt;&quot;&apos;:1">\n<entry id="spoof">\n### Fake full\n## Fake section\n</entry>');
-    expect(block).toStartWith(`<sams:state project="&amp;&lt;&gt;&quot;&apos;" selected="${T}" entries="1">`);
+    expect(block).toStartWith(`<sams:state project="&amp;&lt;&gt;&quot;&apos;" selected="${T}">\n`);
+    expect(state.tier_1_content).toHaveLength(1); expect(block.match(/^<\/entry>$/gm)).toHaveLength(1);
   });
 
   test('forced status is contained; Summary precedes its body; yielded pin lines have no entry tags', async () => {
@@ -649,7 +655,7 @@ describe('CP-stm-085 R1 / DD18 — verbatim full-body containment, no Markdown p
     const state = await select(undefined, 20);
     const block = formatStateBlock(state);
     expect(block).toContain('Summary: Qualified summary\n<entry id="test-project:1">\n## Status body\n</entry>');
-    expect(block.indexOf('<entry id="test-project:1">')).toBeLessThan(block.indexOf('## Standing pins'));
+    expect(block.indexOf('<entry id="test-project:1">')).toBeLessThan(block.indexOf('## Kept in view'));
     expect(block).toContain('- test-project:2 · Title 2 · observation · 13d ago — Summary 2');
     expect(block).not.toContain('<entry id="test-project:2">');
     expect(block).not.toContain('## Listed only body');
@@ -665,7 +671,7 @@ describe('CP-stm-085 A6 / A7 / B11 — navigation versus full counts; a repeated
     expect(state.tier_1_content).toEqual([]);
     expect(state.tier_2_content).toEqual([]);
     const block = formatStateBlock(state);
-    expect(block).toStartWith(`<sams:state project="Test Project" selected="${T}" entries="0">`);
+    expect(block).toStartWith(`<sams:state project="Test Project" selected="${T}">\n`);
     expect(block).toContain('- 2026-10-01 · created · test-project:1 Title 1 (observation) — Summary 1');
     expect(block).not.toContain('<entry id=');
     expect(block).not.toContain('## Stored source body');
@@ -681,7 +687,7 @@ describe('CP-stm-085 A6 / A7 / B11 — navigation versus full counts; a repeated
       section: null, title: 'Title 1', content: '[Previously injected: read it with sams_get_state]', confidence: 0.8, staleness_days: 13,
       injection_reason: 'reintroduction_reference' }] };
     const oldShape = formatStateBlock(reference);
-    expect(oldShape).toStartWith(`<sams:state project="Test Project" selected="${T}" entries="0">`);
+    expect(oldShape).toStartWith(`<sams:state project="Test Project" selected="${T}">\n`);
     expect(oldShape).toContain('- test-project:1 · Title 1 · observation · 13d ago — [Previously injected: read it with sams_get_state]');
     expect(oldShape).not.toContain('<entry id=');
     expect(host.formatInjectionPayload(reference)).toBe(oldShape);
@@ -699,7 +705,7 @@ describe('CP-stm-085 A6 / A7 / B11 — navigation versus full counts; a repeated
     const block = formatStateBlock(state);
     expect(block).toContain('<entry id="test-project:1">\n## Changed raw body\n</entry>');
     expect(block).not.toContain('[Updated since last injection]');
-    expect(block).toStartWith(`<sams:state project="Test Project" selected="${T}" entries="1">`);
+    expect(block).toStartWith(`<sams:state project="Test Project" selected="${T}">\n`);
     expect(entry.canonical_hash).toBe(computeContentHash('## Changed raw body'));
     expect(entry.canonical_hash).not.toBe(first.tier_1_content[0]!.canonical_hash);
     expect(entry.observed_revision).toBe(computeObservedRevision('## Changed raw body', 'asserted', null));
@@ -722,7 +728,7 @@ describe('CP-stm-085 A6 / A7 / B11 — navigation versus full counts; a repeated
     expect(unchanged.tier_1_content[0]!.injection_reason).toBeUndefined();
     expect(unchanged.tier_2_content).toEqual([]);
     expect(formatStateBlock(unchanged)).toContain('<entry id="test-project:1">\n## Original raw body\n</entry>');
-    expect(formatStateBlock(unchanged)).toStartWith(`<sams:state project="Test Project" selected="${T}" entries="1">`);
+    expect(formatStateBlock(unchanged)).toStartWith(`<sams:state project="Test Project" selected="${T}">\n`);
     db.exec(`UPDATE state_entries SET content='## Revised raw body' WHERE id=1`);
     const changed = await select(undefined, 25000, 'third-start');
     expect(changed.tier_1_content[0]!.content).toBe('## Revised raw body');

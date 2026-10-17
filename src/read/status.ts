@@ -3,6 +3,7 @@ import type { Database } from 'bun:sqlite';
 import type { EmbeddingProvider, StatusInput, ProjectStatusReport } from '../types.js';
 import { ENTRY_TYPES } from '../types.js';
 import { MAINTENANCE_INTERVAL } from '../constants.js';
+import { startFitStatus } from '../injection/start-fit.js';
 import { getEmbeddingAvailability } from '../core/embedding-health.js';
 import { resolveRegisteredReadProject, openRegisteredReadDb, type RegisteredReadProject } from '../core/federation.js';
 import { getMaintenanceCandidates } from '../lifecycle/maintenance.js';
@@ -203,5 +204,8 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
       ...deps.sessionPipeline, observation: 'Recorded process-local liveness latch, not current indexing health',
     } : 'unknown';
   }
+  // CP-stm-088 r3 D1: the start-fit record from the project_meta rows read above, and the current assessment entries;
+  // entry IDs in display form when the project has a name.
+  report.curation.start_fit = startFitStatus(db, value('start_fit'), value('project_name') ?? registry?.name ?? '');
   return report;
 }

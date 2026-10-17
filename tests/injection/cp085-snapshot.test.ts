@@ -3,7 +3,7 @@ import type { Database } from 'bun:sqlite';
 import type { ConfiguredRoster, InjectionState } from '../../src/types.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { getContext } from '../../src/injection/pipeline.js';
-import { formatStateBlock, hasInjectionSections, measureStateBlock } from '../../src/injection/formatting.js';
+import { formatStateBlock, hasInjectionSections, measureStateBlock, LIMIT_FRAMING } from '../../src/injection/formatting.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { computeContentHash } from '../../src/injection/anti-feedback.js';
 import { computeObservedRevision } from '../../src/injection/revision.js';
@@ -70,11 +70,12 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
     const block = formatStateBlock(state);
     const headings = [...exterior(block).matchAll(/^## (.+)$/gm)].map(match => match[1]);
     expect(new Set(headings).size).toBe(headings.length);
-    expect(headings).toEqual(['The project', 'Standing decisions and limits', 'How the project works', 'Standing pins', 'Recent changes']);
+    expect(headings).toEqual(['The project', 'Standing decisions and limits', 'How the project works', 'Kept in view', 'Recent changes']);
     expect(block).not.toContain('Available State Index'); expect(block).not.toContain('## Project Identity');
     expect(block).toContain('**Open questions on authority**');
-    expect(block.match(/Standing decisions the user has made/g)).toHaveLength(1);
-    expect(block).toContain('### p:5 · Same title\nhypothesis\nSummary: Summary 5\n<entry id="p:5">');
+    // CP-stm-088 B1/C5: the framing names the three origins once; qualifiers sit in the limit heading.
+    expect(block.split(LIMIT_FRAMING)).toHaveLength(2);
+    expect(block).toContain('### p:5 · Same title · open question\nSummary: Summary 5\n<entry id="p:5">');
     expect(block).not.toContain('### p:5 · Same title · constraint');
     const logged = db.query<{ state_entry_id: number; still_in_context: number }, []>('SELECT state_entry_id,still_in_context FROM injection_log').all();
     expect(logged).toHaveLength(7); expect(logged.every(row => row.still_in_context === 0)).toBe(true);
@@ -118,13 +119,13 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
     seed(1, { type: 'constraint', section: 'standing-decisions', content: body, status: 'disputed', confidence: 0.7 });
     const state = await select(); const block = formatStateBlock(state);
     expect(state.snapshot!.limits[0].source_checks).toEqual([
-      'Source check: p:40 — changed since checked', 'Source check: p:42 — invalidated',
-      'Source check: other:43 — other project, not checked at start',
+      'Source check: p:40 — source changed after its check time', 'Source check: p:42 — source invalidated',
+      "Source check: other:43 — another project's entry, not rechecked at session start",
     ]);
     const entry = state.tier_1_content.find(entry => entry.entry_id === 'p:1')!;
     expect(entry.content).toBe(body); expect(entry.canonical_hash).toBe(computeContentHash(body));
     expect(entry.observed_revision).toBe(computeObservedRevision(body, 'disputed', null));
-    expect(block).toContain('### p:1 · Title 1\ndisputed · confidence 0.7\nSummary: Summary 1\nSource check:');
+    expect(block).toContain('### p:1 · Title 1 · disputed · confidence 0.7\nSummary: Summary 1\nSource check:');
     expect(block.indexOf('Source check: other:43')).toBeLessThan(block.indexOf('<entry id="p:1">'));
     expect(block).toContain(body.replaceAll('</entry', '<\\/entry'));
     expect(db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM injection_log').get()!.n).toBe(1);
@@ -134,7 +135,7 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
     const source = seed(40); history(source, 'content', '2026-10-10 12:00:00.500Z', 1);
     seed(1, { type: 'constraint', section: 'standing-decisions', content:
       '[p:40 · checked 2026-10-10]\n[p:40 · checked 2026-10-10T12:00:00.499Z]' });
-    expect((await select()).snapshot!.limits[0].source_checks).toEqual(['Source check: p:40 — changed since checked']);
+    expect((await select()).snapshot!.limits[0].source_checks).toEqual(['Source check: p:40 — source changed after its check time']);
   });
 
   test('all seven P21 attention states use their exact literals and the shared replacement witness', async () => {
@@ -161,13 +162,13 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
     const before = db.query('SELECT id,entry_id,content,content_hash,version,metadata,modified_at FROM state_entries ORDER BY id').all();
     const state = await select();
     const expected = [
-      'Source check: p:40 — superseded by p:140',
-      'Source check: p:41 — merged into p:141',
-      'Source check: p:42 — invalidated',
-      'Source check: p:43 — no current successor',
-      'Source check: p:44 — changed since checked',
-      'Source check: p:404 — unavailable at start',
-      'Source check: other:46 — other project, not checked at start',
+      'Source check: p:40 — source superseded by p:140',
+      'Source check: p:41 — source merged into p:141',
+      'Source check: p:42 — source invalidated',
+      'Source check: p:43 — source retired with no current successor',
+      'Source check: p:44 — source changed after its check time',
+      'Source check: p:404 — source unavailable at start',
+      "Source check: other:46 — another project's entry, not rechecked at session start",
     ];
     expect(state.snapshot!.limits[0].source_checks).toEqual(expected);
     const block = formatStateBlock(state);
@@ -188,9 +189,9 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
     seed(1, { type: 'constraint', section: 'standing-decisions', content: body });
     const before = db.query('SELECT id,content,content_hash,version,invalid_at,epistemic_status FROM state_entries ORDER BY id').all();
     const state = await select();
-    expect(state.snapshot!.limits[0].source_checks).toEqual(['Source check: p:40 — changed since checked']);
+    expect(state.snapshot!.limits[0].source_checks).toEqual(['Source check: p:40 — source changed after its check time']);
     expect(state.tier_1_content[0].content).toBe(body);
-    expect(formatStateBlock(state)).not.toContain('Source check: p:40 — invalidated');
+    expect(formatStateBlock(state)).not.toContain('Source check: p:40 — source invalidated');
     expect(db.query('SELECT id,content,content_hash,version,invalid_at,epistemic_status FROM state_entries ORDER BY id').all()).toEqual(before);
   });
 
@@ -206,7 +207,7 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
     for (let n = 200; n < 226; n++) seed(n, { stored: `${uuid}:${n}`, created: '2026-10-13 00:00:00' });
     const state = await select();
     expect(state.snapshot!.limits[0].source_checks).toEqual([
-      'Source check: p:40 — changed since checked', 'Source check: p:41 — superseded by p:141',
+      'Source check: p:40 — source changed after its check time', 'Source check: p:41 — source superseded by p:141',
     ]);
     expect(state.snapshot!.recent.find(event => event.entry_id === `${uuid}:41`)?.current_replacement?.entry_id).toBe(`${uuid}:141`);
     expect(state.snapshot!.recent.some(event => event.entry_id === `${uuid}:141`)).toBe(false);
@@ -222,7 +223,7 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
     seed(2, { type: 'constraint', section: 'standing-decisions', content: '[p:40 · checked 2026-10-11T00:00Z]' });
     const before = await select();
     expect(before.snapshot!.limits.map(limit => limit.source_checks)).toEqual([
-      ['Source check: p:40 — changed since checked'], [],
+      ['Source check: p:40 — source changed after its check time'], [],
     ]);
     const neighbour = db.query('SELECT content,content_hash,version,modified_at FROM state_entries WHERE entry_id=?').get('p:2');
     await updateEntry(db, { entry_id: 'p:1', version: 1, content: '[p:40 · checked 2026-10-11T00:00Z]' }, null);
@@ -232,7 +233,7 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
     // A malformed checked time cannot be mistaken for a clean source check.
     await updateEntry(db, { entry_id: 'p:1', version: 2, content: '[p:40 · checked not-a-date]' }, null);
     expect((await select()).snapshot!.limits.map(limit => limit.source_checks)).toEqual([
-      ['Source check: p:40 — unavailable at start'], [],
+      ['Source check: p:40 — source unavailable at start'], [],
     ]);
   });
 
@@ -241,7 +242,7 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
     seed(1, { type: 'constraint', section: 'standing-decisions', content: '[p:40 · checked 2026-10-10]' });
     expect((await select()).snapshot!.limits[0].source_checks).toEqual([]);
     history(source, 'content', '2026-10-11 00:00:00Z', 2);
-    expect((await select()).snapshot!.limits[0].source_checks).toEqual(['Source check: p:40 — changed since checked']);
+    expect((await select()).snapshot!.limits[0].source_checks).toEqual(['Source check: p:40 — source changed after its check time']);
   });
 
   test('full body containment preserves CRLF, headings, HTML and empty bodies; counts come from the plan', async () => {
@@ -249,9 +250,12 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
     seed(1, { type: 'project_state', section: 'project-status', content: body });
     seed(2, { priority: 'ALWAYS_LOADED', content: '' });
     const state = await select(); const block = formatStateBlock(state);
-    expect(block).toContain('entries="2"'); expect(block).toContain(body.replaceAll('</entry', '<\\/entry'));
+    // CP-stm-088 C7: the wrapper carries no count; the plan's two full bodies are the two containers.
+    expect(block).toStartWith(`<sams:state project="p" selected="${T}">\n`);
+    expect(state.tier_1_content).toHaveLength(2); expect(block.match(/^<entry id="p:\d+">$/gm)).toHaveLength(2);
+    expect(block).toContain(body.replaceAll('</entry', '<\\/entry'));
     expect(block).toContain('<entry id="p:2">\n\n</entry>');
-    expect(block).not.toContain('\n---\n*SAMS snapshot complete');
+    expect(block).not.toContain('\n---\n*End of SAMS snapshot');
     expect(state.metadata.tokens_used).toBe(block.length / 4);
   });
 });
@@ -274,7 +278,7 @@ describe('CP085 B5/B6/B7/B10/B14/B15 — proportions, events, charges and presen
       .toEqual({ foundational: 1, injection_priority: 'ALWAYS_LOADED' });
   });
 
-  test('unknown membership keeps all profiles; global yield reduces every representative proportionately', async () => {
+  test('unknown membership keeps all profiles; with no room every representative is a summary line', async () => {
     seed(1, { type: 'agent_state', section: 'Performance Patterns', subject: 'a', content: 'a'.repeat(1000) });
     seed(2, { type: 'agent_state', section: 'Performance Patterns', subject: 'b', content: 'b'.repeat(1000) });
     const state = await select({ roster: { status: 'unknown' }, budget: 1 });
@@ -332,7 +336,7 @@ describe('CP085 B5/B6/B7/B10/B14/B15 — proportions, events, charges and presen
     expect(full.snapshot!.changed_last_seven_days).toBe(40); expect(reduced.snapshot!.changed_last_seven_days).toBe(40);
     expect(full.metadata.index_pool_count).toBe(15); expect(reduced.metadata.index_pool_count).toBe(30);
     expect(reduced.snapshot!.index.some(entry => full.snapshot!.recent.slice(10).some(event => event.entry_id === entry.entry_id))).toBe(true);
-    expect(formatStateBlock(reduced)).toContain('(40 entries changed in the last 7 days; these 10 go back to 2026-10-13)');
+    expect(formatStateBlock(reduced)).toContain('(These are the 10 most recently changed entries, back to 2026-10-13; 40 entries changed in the last 7 days.)');
   });
 
   test('firm index does not borrow core allowance; explicit0/5000/50000 and compatibility ratio/cap remain distinct', async () => {
@@ -360,7 +364,8 @@ describe('CP085 B5/B6/B7/B10/B14/B15 — proportions, events, charges and presen
     expect(state.metadata.cold_start).toBe(true); expect(hasInjectionSections(state)).toBe(true);
     expect(state.metadata.scoring_mode).toBe('base'); expect(state.metadata.cold_start_scenario).toBeNull();
     expect(state.tier_2_content).toEqual([]); expect(state.available_state_index).toEqual([]); expect(state.top_tags).toBe('');
-    const block = formatStateBlock(state); expect(block).toContain('entries="0"'); expect(block).not.toContain('<entry id=');
+    const block = formatStateBlock(state); expect(block).toStartWith(`<sams:state project="p" selected="${T}">\n`);
+    expect(block).not.toContain('entries='); expect(block).not.toContain('<entry id=');
     expect(block).toContain('This project has no current entry yet for: project identity, project status, standing decisions.');
     formatStateBlock(state); expect(query.mock.calls).toHaveLength(count);
     const sql = query.mock.calls.map(call => String(call[0])).join('\n');

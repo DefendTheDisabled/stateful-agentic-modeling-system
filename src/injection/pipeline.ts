@@ -23,6 +23,8 @@ import type { SamsConfig } from '../plugin/config.js';
 import { computeContentHash } from './anti-feedback.js';
 import { samsDebug } from '../core/debug.js';
 import { composeSessionStart } from './snapshot.js';
+import { observeStartFit, recordStartFit } from './start-fit.js';
+import { withShortBusyWait } from '../core/short-busy.js';
 
 // ─── Row Types from SQL Queries ────────────────────────────────
 
@@ -144,8 +146,13 @@ export async function getContext(
     prompt: params.user_prompt, provider: embeddingProvider,
   });
   // B11: only finally-full raw bodies, once each. Navigation creates no delivery row.
+  // CP-stm-088 r3 A1: a plugin session start (it passes a roster) also samples the project's start fit, after the
+  // delivery rows and under their write lock; the MCP context tool passes none, and with an unknown roster every
+  // profile renders, so collaborators' fit is unobserved.
   if (params.session_id) {
-    logInjections(db, result.tier_1_content, [], params.session_id, start);
+    const fit = composition ? observeStartFit(result, selectedAt, params.session_id, start?.noticeKey ?? null) : null;
+    logInjections(db, result.tier_1_content, [], params.session_id, start,
+      fit ? () => { recordStartFit(db, fit); } : undefined);
   }
   samsDebug.info('injection', 'Snapshot selection complete', { full: result.tier_1_content.length,
     tokensUsed: result.metadata.tokens_used, durationMs: Date.now() - injectionStartMs });
@@ -213,6 +220,7 @@ function logInjections(
   tier2: InjectionEntry[],
   sessionId: string,
   start?: StartSelection,
+  afterRows?: () => void,
 ): void {
   const allEntries = [...tier1, ...tier2];
   const getRow = db.prepare<{ id: number; type: string }, [string]>(
@@ -273,7 +281,23 @@ function logInjections(
       const injectionType = entry.injection_type ?? 'initial';
       stmt.run(sessionId, rowIdResult.id, injectionType, contentHash, entry.observed_revision);
     }
+    // CP-stm-088 r3 A1: after the delivery rows, under the same write lock, in its own savepoint: an ordinary statement
+    // or JavaScript failure rolls back only the sample. (A failure that ends the whole transaction would lose the rows,
+    // as any failure in this transaction already could.)
+    if (afterRows) {
+      try { db.transaction(afterRows)(); } catch (err) {
+        samsDebug.warn('injection', 'Start-fit record not updated (non-fatal)', { error: err instanceof Error ? err.message : String(err) });
+      }
+    }
   });
 
-  writeBatch();
+  if (!afterRows) { writeBatch(); return; }
+  // With the fit record's read-then-write, take the write lock at BEGIN: a deferred transaction can fail to upgrade
+  // under WAL when another connection commits first.
+  if (allEntries.length > 0) { writeBatch.immediate(); return; }
+  // No delivery row needs the lock, only the optional sample: wait briefly for it, and if it is busy (or anything else
+  // fails) return the start unsampled. In WAL only BEGIN IMMEDIATE waits, so the short wait covers the whole call.
+  try { withShortBusyWait(db, () => writeBatch.immediate()); } catch (err) {
+    samsDebug.warn('injection', 'Start-fit sample skipped for a start with no full entry (non-fatal)', { error: err instanceof Error ? err.message : String(err) });
+  }
 }

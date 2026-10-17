@@ -4,12 +4,18 @@ import type { StartIndexEntry } from '../../src/types.js';
 import { createTestDb, cleanupDb, seedProjectMeta } from '../fixtures/test-helpers.js';
 import { evaluateIndexLease, fitStartIndex, rankStartIndex, readStartIndexEvidence, validQueryVector } from '../../src/injection/start-index.js';
 import { readSnapshotData, readRatings, readActiveDays, subsequentActiveDays } from '../../src/injection/snapshot-data.js';
-import { formatStartIndexLine, formatStartIndexSection, formatStateBlock, startIndexOverhead } from '../../src/injection/formatting.js';
+import { formatStartIndexLine, formatStartIndexSection, formatStateBlock, startIndexOverhead, START_INDEX_LEGEND, formatStartIndexOmission } from '../../src/injection/formatting.js';
 import { getContext } from '../../src/injection/pipeline.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 
 const T = '2026-10-14T12:00:00.000Z';
+// CP-stm-088 C2: the legend line (and its newline) is part of the fixed heading overhead. The calibrated arithmetic
+// cases below keep their original line capacities by adding exactly this many characters to each budget.
+// CP-stm-088 r2 (F6): the omission footer, reserved at pool width in the same overhead, grew by this many characters;
+// counting it here keeps every calibrated capacity unchanged.
+const OMISSION_GROWTH = formatStartIndexOmission(0).length - '(0 more current entries not listed; search with sams_search.)'.length;
+const LEGEND = START_INDEX_LEGEND.length + 1 + OMISSION_GROWTH;
 const ms = (date: string) => Date.parse(date);
 let db: Database;
 beforeEach(() => {
@@ -177,13 +183,13 @@ describe('CP085 B4/B8/L5 — ordinal head union and exact whole-section fitting'
       ...Array.from({ length: 8 }, (_, i) => counterItem(i + 5, 600))];
     expect(formatStartIndexLine(ranked[0], 'p', T).length + 1).toBe(98);
     expect(formatStartIndexLine({ ...ranked[3], reserved: true }, 'p', T).length + 1).toBe(194);
-    expect(startIndexOverhead(12)).toBe(73);
-    const fitted = fitStartIndex(ranked, 12, 115, 'p', T);
+    expect(startIndexOverhead(12)).toBe(73 + LEGEND);
+    const fitted = fitStartIndex(ranked, 12, 115 + LEGEND / 4, 'p', T);
     expect(fitted).toMatchObject({ state: 'rendered', reserved: 0, activeCurated: 1, unserved: 1, omitted: 9 });
     expect(fitted.entries.map(entry => entry.entry_id)).toEqual(['p:1', 'p:2', 'p:3']);
-    expect(formatStartIndexSection(fitted.entries, fitted.omitted, 'p', T).length).toBe(366);
+    expect(formatStartIndexSection(fitted.entries, fitted.omitted, 'p', T).length).toBe(366 + LEGEND);
     const control = fitStartIndex(ranked.map(entry => ({ ...entry, lease: { ...entry.lease, state: 'unendorsed' } })),
-      12, 115, 'p', T);
+      12, 115 + LEGEND / 4, 'p', T);
     expect(control.entries.map(entry => entry.entry_id)).toEqual(['p:1', 'p:2', 'p:3']);
   });
 
@@ -192,8 +198,8 @@ describe('CP085 B4/B8/L5 — ordinal head union and exact whole-section fitting'
       const ranked = [counterItem(1, 13 - i), ...Array.from({ length: Math.min(count, 150) - 1 }, (_, n) => counterItem(n + 2, 600))];
       const actual = formatStartIndexSection([ranked[0]], count - 1, 'p', T).length;
       const fixedFloor = (startIndexOverhead(count) + formatStartIndexLine(ranked[0], 'p', T).length + 1) / 4;
-      expect(actual).toBe(136);
-      expect(fixedFloor).toBe(34.25);
+      expect(actual).toBe(136 + LEGEND);
+      expect(fixedFloor).toBe(34.25 + LEGEND / 4);
       expect(fitStartIndex(ranked, count, fixedFloor - 0.25, 'p', T))
         .toMatchObject({ state: 'below_floor', entries: [], omitted: count });
       const exact = fitStartIndex(ranked, count, fixedFloor, 'p', T);
@@ -202,7 +208,7 @@ describe('CP085 B4/B8/L5 — ordinal head union and exact whole-section fitting'
       // The shipping footer is one digit shorter, but that does not change the fixed floor.
       expect(formatStartIndexSection(exact.entries, exact.omitted, 'p', T).length).toBe(fixedFloor * 4 - 1);
       expect(fitStartIndex(ranked, count + 1, fixedFloor, 'p', T).state).toBe('rendered');
-      if (count === 10) expect(fitStartIndex(ranked.slice(0, 9), 9, 34, 'p', T).state).toBe('rendered');
+      if (count === 10) expect(fitStartIndex(ranked.slice(0, 9), 9, 34 + LEGEND / 4, 'p', T).state).toBe('rendered');
     }
   });
 
@@ -210,13 +216,13 @@ describe('CP085 B4/B8/L5 — ordinal head union and exact whole-section fitting'
     const ranked = [counterItem(1, 47), counterItem(2, 47), counterItem(3, 47), counterItem(4, 150, true),
       ...Array.from({ length: 5 }, (_, i) => counterItem(i + 5, 600))];
     const reserveCost = formatStartIndexLine({ ...ranked[3], reserved: true }, 'p', T).length + 1;
-    expect(startIndexOverhead(9)).toBe(72);
+    expect(startIndexOverhead(9)).toBe(72 + LEGEND);
     expect(reserveCost).toBe(194);
-    expect((115 * 4 - startIndexOverhead(9)) / 2).toBe(reserveCost);
-    const fitted = fitStartIndex(ranked, 9, 115, 'p', T);
+    expect(((115 + LEGEND / 4) * 4 - startIndexOverhead(9)) / 2).toBe(reserveCost);
+    const fitted = fitStartIndex(ranked, 9, 115 + LEGEND / 4, 'p', T);
     expect(fitted).toMatchObject({ state: 'rendered', reserved: 1, activeCurated: 1, unserved: 0, omitted: 7 });
     expect(fitted.entries.map(entry => [entry.entry_id, entry.reserved])).toEqual([['p:4', true], ['p:1', false]]);
-    expect(formatStartIndexSection(fitted.entries, fitted.omitted, 'p', T).length).toBeLessThanOrEqual(115 * 4);
+    expect(formatStartIndexSection(fitted.entries, fitted.omitted, 'p', T).length).toBeLessThanOrEqual((115 + LEGEND / 4) * 4);
   });
 
   test('fixed-charge fitting never overruns across a seeded width/line/curation/qualification sweep', () => {

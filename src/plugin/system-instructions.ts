@@ -25,6 +25,7 @@ import type { SessionManager } from './session.js';
 import type { SamsConfig } from './config.js';
 import { samsDebug } from '../core/debug.js';
 import { PENDING_SUMMARY_WHERE } from '../core/summary.js';
+import { START_FIT_KEY, parseStartFit, startFitNoticeDue, readStartFitAssessments, formatStartFitNotice } from '../injection/start-fit.js';
 import { ENTRY_TYPES } from '../types.js';
 import {
   hasAdoptedLifecycleAuthority,
@@ -491,6 +492,19 @@ export class SystemInstructionHandler {
         }
       } catch (err) {
         samsDebug.warn('system-instructions', 'Pending summary query failed (non-fatal)', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      // CP-stm-088 r3 B1: the Start fit notice, frozen with the same snapshot and read independently of the summary
+      // backlog. Shown while the project's start-fit pattern holds and no current assessment covers its condition;
+      // the assessment entries are read only when the pattern holds.
+      try {
+        const parsed = parseStartFit(readProjectMetaConfig(this.db, START_FIT_KEY));
+        const { pattern, due } = startFitNoticeDue(parsed.state === 'ok' ? parsed.record : null, () => readStartFitAssessments(this.db));
+        const notice = due ? formatStartFitNotice(pattern) : null;
+        if (notice) instructions += '\n\n' + notice;
+      } catch (err) {
+        samsDebug.warn('system-instructions', 'Start fit notice skipped (non-fatal)', {
           error: err instanceof Error ? err.message : String(err),
         });
       }

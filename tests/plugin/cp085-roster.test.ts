@@ -16,7 +16,7 @@ describe('CP085 B5 — bounded configured roster, not callability evidence', () 
       ]));
     } };
     expect(await acquireConfiguredRoster({ app })).toEqual({ status: 'known', agents: [
-      { name: 'custom-hidden', models: ['fast: p/m1', 'deep: p/m2 (high)'] },
+      { name: 'custom-hidden', models: ['fast: p/m1', 'deep: p/m2 (variant high)'] },
       { name: 'scalar', models: ['p/only'] }, { name: 'object', models: ['p/one'] },
       { name: 'inherited', models: ["inherits the session's model"] },
     ] });

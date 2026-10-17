@@ -1,6 +1,6 @@
 /** CP-stm-085: one selection-local read of state and semantic event evidence. No writes. */
 import type { Database } from 'bun:sqlite';
-import type { EntryType, EpistemicStatus, InjectionEntry, ListedInjectionEntry, SnapshotEvent } from '../types.js';
+import type { EntryType, EpistemicStatus, InjectionEntry, LimitOrigin, ListedInjectionEntry, SnapshotEvent } from '../types.js';
 import { ENTRY_TYPES, isActiveEntryType } from '../types.js';
 import { eventAgeDays, eventTimeMs } from '../core/entry-events.js';
 import { findReplacement, type Replacement } from '../core/replacement.js';
@@ -43,6 +43,19 @@ export function isSessionPerformance(row: Pick<SnapshotRow, 'type' | 'section'>)
 
 export function isProfile(row: Pick<SnapshotRow, 'type' | 'section'>): boolean {
   return row.type === 'agent_state' && row.section === 'Performance Patterns';
+}
+
+const ORIGIN_TAGS: ReadonlyMap<string, LimitOrigin> = new Map([
+  ['origin-user', 'user'], ['origin-user-approved', 'user-approved'], ['origin-agent-derived', 'agent-derived'],
+]);
+
+/** CP-stm-088 B2: exactly one distinct exact `origin-*` tag names the origin; none or several name nothing. */
+export function limitOrigin(tags: string | null): LimitOrigin | null {
+  let parsed: unknown;
+  try { parsed = JSON.parse(tags ?? '[]'); } catch { return null; }
+  if (!Array.isArray(parsed)) return null;
+  const found = new Set(parsed.flatMap(tag => typeof tag === 'string' && ORIGIN_TAGS.has(tag) ? [ORIGIN_TAGS.get(tag)!] : []));
+  return found.size === 1 ? [...found][0] : null;
 }
 
 export function isCurrentStartRow(row: SnapshotRow): boolean {
@@ -211,22 +224,24 @@ export function checkedCitationCues(db: Database, data: SnapshotData, limits: Sn
     const cues: string[] = [];
     for (const citation of occurrences.get(limit.entry_id)!) {
       const resolved = resolutions.get(citation.address);
+      // CP-stm-088 r2 (F7, F16): each state names the cited source, not the limit that cites it.
       let state: string | null = null;
-      if (!resolved) state = 'other project, not checked at start';
-      else if ('error' in resolved) state = 'unavailable at start';
+      if (!resolved) state = "another project's entry, not rechecked at session start";
+      else if ('error' in resolved) state = 'source unavailable at start';
       else {
         const source = data.byId.get(resolved.stored_id);
-        if (!source) state = 'unavailable at start';
+        if (!source) state = 'source unavailable at start';
         else if (source.invalid_at !== null) {
           const route = replacement(db, source, data);
           state = route.immediate ? route.current
-            ? `${route.immediate.via === 'merge' ? 'merged into' : 'superseded by'} ${displayEntryId(route.current, projectName)}`
-            : 'no current successor'
-            : 'invalidated';
-        } else if (citation.checkedMs === null) state = 'unavailable at start';
+            ? `source ${route.immediate.via === 'merge' ? 'merged into' : 'superseded by'} ${route.current === limit.entry_id
+              ? 'this entry' : displayEntryId(route.current, projectName)}`
+            : 'source retired with no current successor'
+            : 'source invalidated';
+        } else if (citation.checkedMs === null) state = 'source unavailable at start';
         else if (data.evidence.get(source.id)!.semantic.some(event => event.kind !== 'created' &&
           (citation.endOfDay ? event.at >= citation.checkedMs! : event.at > citation.checkedMs!))) {
-          state = 'changed since checked';
+          state = 'source changed after its check time';
         }
       }
       const citedDisplayId = resolutions.has(citation.address) ? displayEntryId(citation.address, projectName) : citation.address;
@@ -254,6 +269,21 @@ export function readRatings(db: Database, selectedMs: number): Map<number, Ratin
   }
   for (const values of result.values()) values.sort((a, b) => a.at - b.at || a.score - b.score);
   return result;
+}
+
+/**
+ * CP-stm-088 r2: the latest session start in this project by each agent, at or before selection
+ * (`sessions.primary_agent`, which SAMS records for every session, direct or delegated).
+ */
+export function readAgentActivity(db: Database, selectedMs: number): Map<string, number> {
+  const latest = new Map<string, number>();
+  for (const row of db.query<{ primary_agent: string | null; started_at: string }, []>(
+    'SELECT primary_agent, started_at FROM sessions WHERE primary_agent IS NOT NULL').all()) {
+    const at = eventTimeMs(row.started_at);
+    if (at === null || at > selectedMs) continue;
+    latest.set(row.primary_agent!, Math.max(latest.get(row.primary_agent!) ?? at, at));
+  }
+  return latest;
 }
 
 /** Earliest start on each UTC date, preserving the instant when that date begins to count. */

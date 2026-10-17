@@ -1,18 +1,95 @@
-/** CP-stm-085: assemble one connected model, choose its representation, then its index. */
+/**
+ * CP-stm-085: assemble one connected model, choose its representation, then its index.
+ * CP-stm-088 r2: the representation follows minimum shares of the held allowance, and sections that must
+ * give way shorten their least important entries one at a time (each to its summary line, never dropped).
+ */
 import type { Database } from 'bun:sqlite';
-import type { ConfiguredRoster, CrossProjectNotification, EmbeddingProvider, InjectionState,
+import type { ConfiguredRoster, CrossProjectNotification, EmbeddingProvider, InjectionState, HeldSection,
   SessionStartSnapshot, SnapshotRepresentation, SnapshotProfile, InjectionMetadata } from '../types.js';
 import { readSnapshotData, isCurrentStartRow, isSessionPerformance, isProfile, newestCreated,
   latestEventOrder, navigation, fullEntry, recentEvents, checkedCitationCues, readRatings,
-  readActiveDays, type SnapshotRow } from './snapshot-data.js';
+  readActiveDays, readAgentActivity, limitOrigin, type SnapshotRow } from './snapshot-data.js';
 import { validQueryVector, readStartIndexEvidence, rankStartIndex, fitStartIndex } from './start-index.js';
-import { measureStateBlock } from './formatting.js';
+import { measureStateBlock, heldSectionLength, HELD_SECTIONS } from './formatting.js';
 
 export interface SnapshotSelectionInput {
   projectId: string; projectName: string; selectedAt: string; sessionBoundary: string | null;
   modelBudget: number; indexBudget: number; notifications: CrossProjectNotification[];
   roster: ConfiguredRoster; prompt?: string; provider?: EmbeddingProvider;
 }
+
+/**
+ * CP-stm-088 r2: each section's minimum share of the room the held allowance leaves for sections (the
+ * allowance less the opening sentence, wrapper, footer and notifications). Engineering starting points,
+ * adjustable in the field review; their order is the priority order for spare room.
+ */
+export const HELD_SHARES: Readonly<Record<HeldSection, number>> = {
+  project: 0.15, limits: 0.30, backbone: 0.15, collaborators: 0.20, pins: 0.10, recent: 0.10,
+};
+const SHORTENABLE = ['backbone', 'collaborators', 'pins', 'recent'] as const;
+type Shortenable = typeof SHORTENABLE[number];
+/** Recent changes show up to 25 lines and, when they must give way, keep at least 10 (CP-085's short form). */
+export const RECENT_LINES = 25;
+export const RECENT_FLOOR = 10;
+
+export interface HeldAllotment { minimum: number; allotted: number }
+
+/**
+ * CP-stm-088 r2, in rendered characters. The project's identity and status and the standing decisions are
+ * never shortened: they take what they need. Each other section's minimum starts at its share, or at its
+ * floor (every entry a summary line; recent changes at 10 lines) when that is larger, and no more than the
+ * section needs (never below its floor). When these minimums do not fit in what the never-shortened sections
+ * leave, the shortfall comes first out of recent changes (down to their floor), then out of the backbone,
+ * collaborators and pins in proportion to their shares, none below its floor. Room left over goes to sections
+ * still short, in priority order. `minimum` is the guaranteed amount after these steps (for never-shortened
+ * sections, their share of the room).
+ */
+export function allotHeldSections(
+  room: number, need: Record<HeldSection, number>, floor: Record<HeldSection, number>,
+): Record<HeldSection, HeldAllotment> {
+  const share = HELD_SHARES;
+  const space = Math.max(0, room);
+  const result = {
+    project: { minimum: share.project * space, allotted: need.project },
+    limits: { minimum: share.limits * space, allotted: need.limits },
+  } as Record<HeldSection, HeldAllotment>;
+  const fixedNeed = need.project + need.limits;
+  const left = Math.max(0, space - fixedNeed);
+  // A section's cheapest whole form: all summary lines, unless its full form is shorter (short bodies, long summaries).
+  const lower = Object.fromEntries(SHORTENABLE.map(key => [key, Math.min(floor[key], need[key])])) as Record<Shortenable, number>;
+  // Start from each share, no more than the section needs and no less than its cheapest form. A section needing
+  // less than its share releases the rest before any section is cut, so a cut never leaves room that spare would
+  // then hand to another section above its own share.
+  const minimum = Object.fromEntries(SHORTENABLE.map(key =>
+    [key, Math.max(Math.min(need[key], share[key] * space), lower[key])])) as Record<Shortenable, number>;
+  let deficit = SHORTENABLE.reduce((sum, key) => sum + minimum[key], 0) - left;
+  if (deficit > 0) {
+    // Recent changes give way first, down to their floor (a view of the change log, CP-085 B7/B10) ...
+    const give = Math.max(0, Math.min(deficit, minimum.recent - lower.recent));
+    minimum.recent -= give; deficit -= give;
+    // ... then the three model sections in proportion to their shares, none below its floor.
+    let active = (['backbone', 'collaborators', 'pins'] as const).filter(key => minimum[key] > lower[key]);
+    while (deficit > 1e-9 && active.length) {
+      const weight = active.reduce((sum, key) => sum + share[key], 0);
+      const cut = (key: Shortenable) => deficit * share[key] / weight;
+      const atFloor = active.filter(key => minimum[key] - cut(key) <= lower[key]);
+      if (!atFloor.length) { for (const key of active) minimum[key] -= cut(key); deficit = 0; break; }
+      for (const key of atFloor) { deficit -= minimum[key] - lower[key]; minimum[key] = lower[key]; }
+      active = active.filter(key => !atFloor.includes(key));
+    }
+  }
+  let spare = left - SHORTENABLE.reduce((sum, key) => sum + Math.min(need[key], minimum[key]), 0);
+  for (const key of SHORTENABLE) {
+    const base = Math.min(need[key], minimum[key]);
+    const extra = Math.max(0, Math.min(spare, need[key] - base));
+    spare -= extra;
+    result[key] = { minimum: minimum[key], allotted: base + extra };
+  }
+  return result;
+}
+
+/** Which entries are shortened to summary lines, and how many recent-change lines are kept. */
+interface Choice { backbone: Set<string>; profiles: Set<string>; pins: Set<string>; recent: number }
 
 export async function composeSessionStart(db: Database, input: SnapshotSelectionInput): Promise<InjectionState> {
   const data = readSnapshotData(db, input.selectedAt);
@@ -61,12 +138,29 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
     try { query = validQueryVector(await input.provider.embedQuery(input.prompt)); }
     catch { /* Embedding failure disables only the match head. */ }
   }
-  const ratings = input.indexBudget > 0 ? readRatings(db, data.selectedMs) : new Map();
+  const ratings = input.indexBudget > 0 || pins.length ? readRatings(db, data.selectedMs) : new Map();
   const days = input.indexBudget > 0 ? readActiveDays(db, data.selectedMs) : [];
-  const indexEvidence = readStartIndexEvidence(db, data, universe, [...project, ...limits, ...backbone, ...pins],
-    input.projectName, query, ratings, days);
+  const owners = [...project, ...limits, ...backbone, ...pins];
+  const indexEvidence = readStartIndexEvidence(db, data, universe, owners, input.projectName, query, ratings, days);
+
+  // r2: shortening orders, least important first.
+  const latest = (row: SnapshotRow) => data.evidence.get(row.id)?.latest ?? -Infinity;
+  const backboneCited = backbone.length
+    ? readStartIndexEvidence(db, data, backbone, owners, input.projectName, null, new Map(), []).cited : new Map<string, number>();
+  const backboneOrder = [...backbone].sort((a, b) => (backboneCited.get(a.entry_id) ?? 0) - (backboneCited.get(b.entry_id) ?? 0) ||
+    latest(a) - latest(b) || a.entry_id.localeCompare(b.entry_id)).map(row => row.entry_id);
+  const usefulAt = (row: SnapshotRow) => Math.max(-Infinity,
+    ...(ratings.get(row.id) ?? []).filter((rating: { score: number }) => rating.score >= 0.4).map((rating: { at: number }) => rating.at));
+  const pinKey = (row: SnapshotRow) => Math.max(latest(row), usefulAt(row));
+  const pinOrder = [...pins].sort((a, b) => pinKey(a) - pinKey(b) || typePosition(b) - typePosition(a) ||
+    a.entry_id.localeCompare(b.entry_id)).map(row => row.entry_id);
+  const activity = profileNames.length ? readAgentActivity(db, data.selectedMs) : new Map<string, number>();
+  const profileOrder = [...profileNames].sort((a, b) => (activity.get(a) ?? -Infinity) - (activity.get(b) ?? -Infinity) ||
+    a.localeCompare(b));
+
   const typeCounts: InjectionMetadata['current_entries_by_type'] = {};
-  for (const row of current) typeCounts[row.type] = (typeCounts[row.type] ?? 0) + 1;
+  // r2 (F20): Session Performance records are counted on their own line, not by kind.
+  for (const row of current) if (!isSessionPerformance(row)) typeCounts[row.type] = (typeCounts[row.type] ?? 0) + 1;
   const missing: NonNullable<InjectionMetadata['missing_model_sections']> = [
     ...(!identity ? ['identity' as const] : []), ...(!status ? ['status' as const] : []),
     ...(!limits.length ? ['standing decisions' as const] : []),
@@ -74,44 +168,59 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
   const evidenceCount = data.rows.filter(row => isSessionPerformance(row) && row.invalid_at === null).length;
   const full = (row: SnapshotRow): SnapshotRepresentation => ({ kind: 'full', entry_id: row.entry_id });
   const summary = (row: SnapshotRow): SnapshotRepresentation => ({ kind: 'summary', entry: navigation(row, data) });
-  // Only the 25→10 event reduction changes the index pool; subsequent yields change view,
-  // not representation membership/citation owners. All evidence is read once above.
-  const rankedByRecentLimit = new Map<number, ReturnType<typeof rankStartIndex>>();
-  let chosen: InjectionState | null = null;
-  for (let step = 0; step <= 4; step++) {
-    const shownRecent = recent.events.slice(0, step >= 1 ? 10 : 25);
-    const represented = new Set(reserved);
-    for (const event of shownRecent) {
-      represented.add(event.entry_id);
-      if (event.current_replacement) represented.add(event.current_replacement.entry_id);
+  const lines = recent.events.length;
+  const recentFull = Math.min(RECENT_LINES, lines);
+  const recentFloor = Math.min(RECENT_FLOOR, lines);
+
+  // Lines cut from recent changes return to the index pool, so the pool and its ranking follow the line count.
+  const rankedByLines = new Map<number, { pool: SnapshotRow[]; represented: Set<string>; ranked: ReturnType<typeof rankStartIndex> }>();
+  const indexFor = (count: number) => {
+    let cached = rankedByLines.get(count);
+    if (!cached) {
+      const represented = new Set(reserved);
+      for (const event of recent.events.slice(0, count)) {
+        represented.add(event.entry_id);
+        if (event.current_replacement) represented.add(event.current_replacement.entry_id);
+      }
+      const pool = universe.filter(row => !represented.has(row.entry_id));
+      cached = { pool, represented,
+        ranked: input.indexBudget === 0 ? { entries: [], matchEnabled: false } : rankStartIndex(pool, data, indexEvidence) };
+      rankedByLines.set(count, cached);
     }
-    const pool = universe.filter(row => !represented.has(row.entry_id));
-    const recentLimit = step >= 1 ? 10 : 25;
-    let ranked = rankedByRecentLimit.get(recentLimit);
-    if (!ranked) {
-      ranked = input.indexBudget === 0 ? { entries: [], matchEnabled: false } : rankStartIndex(pool, data, indexEvidence);
-      rankedByRecentLimit.set(recentLimit, ranked);
-    }
-    const fitted = fitStartIndex(ranked.entries, pool.length, input.indexBudget, input.projectName, input.selectedAt);
+    return cached;
+  };
+  const noIndex = { entries: [], state: 'rendered' as const, omitted: 0, activeCurated: 0, reserved: 0, unserved: 0 };
+  // The planner assembles many candidates; a full entry's hashes are computed once per selection.
+  const fullEntries = new Map<number, ReturnType<typeof fullEntry>>();
+  const cachedFull = (row: SnapshotRow) => { let entry = fullEntries.get(row.id); if (!entry) { entry = fullEntry(row, data); fullEntries.set(row.id, entry); } return entry; };
+
+  /** One candidate representation; with `withIndex` false the index is left empty (the planner measures sections only). */
+  const assemble = (choice: Choice, withIndex: boolean, accounts?: InjectionMetadata['held_sections'], overShare = 0): InjectionState => {
+    const shownRecent = recent.events.slice(0, choice.recent);
+    const { pool, represented: base, ranked } = withIndex ? indexFor(choice.recent)
+      : { pool: [] as SnapshotRow[], represented: new Set<string>(), ranked: { entries: [], matchEnabled: false } };
+    const represented = new Set(base);
+    const fitted = withIndex ? fitStartIndex(ranked.entries, pool.length, input.indexBudget, input.projectName, input.selectedAt) : noIndex;
     const profiles: SnapshotProfile[] = profileNames.map(name => {
       const group = profileGroups.get(name)!;
-      return { name, models: rosterModels.get(name) ?? [], representation: step >= 3 ? summary(group[0]) : full(group[0]),
+      return { name, models: rosterModels.get(name) ?? [], representation: choice.profiles.has(name) ? summary(group[0]) : full(group[0]),
         also: group.slice(1).map(row => navigation(row, data)) };
     });
     const plan: SessionStartSnapshot = {
       project: project.map(row => row.entry_id),
       limits: limits.map(row => ({ entry_id: row.entry_id, open_question: row.epistemic_status === 'hypothesis',
-        source_checks: cues.get(row.entry_id) ?? [] })),
-      backbone: backbone.map(row => step >= 4 ? summary(row) : full(row)),
+        source_checks: cues.get(row.entry_id) ?? [], origin: limitOrigin(row.tags) })),
+      backbone: backbone.map(row => choice.backbone.has(row.entry_id) ? summary(row) : full(row)),
       roster_status: input.roster.status, profiles, without_profiles: withoutProfiles,
       session_performance_count: evidenceCount,
-      pins: pins.map(row => step >= 2 ? summary(row) : full(row)),
+      pins: pins.map(row => choice.pins.has(row.entry_id) ? summary(row) : full(row)),
       recent: shownRecent, changed_last_seven_days: recent.sevenDayCount,
       index: fitted.entries, index_state: fitted.state,
     };
-    const fullRows = [...project, ...limits, ...(step < 4 ? backbone : []),
-      ...(step < 3 ? profileNames.map(name => profileGroups.get(name)![0]) : []), ...(step < 2 ? pins : [])];
-    const held = [...new Map(fullRows.map(row => [row.entry_id, row])).values()].map(row => fullEntry(row, data));
+    const fullRows = [...project, ...limits, ...backbone.filter(row => !choice.backbone.has(row.entry_id)),
+      ...profileNames.filter(name => !choice.profiles.has(name)).map(name => profileGroups.get(name)![0]),
+      ...pins.filter(row => !choice.pins.has(row.entry_id))];
+    const held = [...new Map(fullRows.map(row => [row.entry_id, row])).values()].map(row => cachedFull(row));
     for (const entry of fitted.entries) represented.add(entry.entry_id);
     const metadata: InjectionMetadata = {
       project_id: input.projectId, project_name: input.projectName, selected_at: input.selectedAt,
@@ -126,27 +235,125 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
       match_list_enabled: ranked.matchEnabled,
       held_model_token_budget: input.modelBudget, index_token_budget: input.indexBudget,
       yielded_sections: [
-        ...(step >= 2 && pins.length ? ['standing pins'] : []),
-        ...(step >= 3 && profiles.length ? ['collaborator profiles'] : []),
-        ...(step >= 4 && backbone.length ? ['backbone working models'] : []),
+        ...(choice.pins.size ? ['standing pins'] : []),
+        ...(choice.profiles.size ? ['collaborator profiles'] : []),
+        ...(choice.backbone.size ? ['backbone working models'] : []),
       ],
+      held_sections: accounts, standing_decisions_over_share: overShare,
       missing_model_sections: missing, current_entries_by_type: typeCounts,
       represented_entry_ids: [...represented], held_entry_ids: held.map(entry => entry.entry_id),
       index_pool_count: pool.length, index_candidate_count: ranked.entries.length,
       index_omitted_count: fitted.omitted, index_active_curated_count: fitted.activeCurated,
       index_reserved_count: fitted.reserved, index_unserved_curated_count: fitted.unserved,
     };
-    const state: InjectionState = { tier_1_content: held, tier_2_content: [], listed_pins: [],
+    return { tier_1_content: held, tier_2_content: [], listed_pins: [],
       delta_summary: null, available_state_index: [], top_tags: '', notifications: input.notifications, metadata,
       snapshot: plan };
+  };
+  const length = (choice: Choice, key: HeldSection) => heldSectionLength(assemble(choice, false), key);
+  const lengths = (choice: Choice) =>
+    Object.fromEntries(HELD_SECTIONS.map(key => [key, length(choice, key)])) as Record<HeldSection, number>;
+  const fullChoice: Choice = { backbone: new Set(), profiles: new Set(), pins: new Set(), recent: recentFull };
+  // A section's floor is its cheapest whole-entry form: each entry as its summary line where that is shorter than its
+  // full form (entries render independently, so one pass decides each); recent changes at their 10-line floor.
+  const floorChoice: Choice = { backbone: new Set(), profiles: new Set(), pins: new Set(), recent: recentFloor };
+  for (const [key, set, order] of [['backbone', floorChoice.backbone, backboneOrder], ['collaborators', floorChoice.profiles, profileOrder],
+    ['pins', floorChoice.pins, pinOrder]] as const) {
+    let size = length(floorChoice, key);
+    for (const id of order) { set.add(id); const next = length(floorChoice, key); if (next < size) size = next; else set.delete(id); }
+  }
+  const need = lengths(fullChoice);
+  const floor = lengths(floorChoice);
+  const sum = (values: Record<HeldSection, number>) => HELD_SECTIONS.reduce((total, key) => total + values[key], 0);
+  // Characters outside the six sections (opening, wrapper, footer, notifications); refined after each render.
+  let fixed = measureStateBlock(assemble(fullChoice, false)).modelTokens * 4 - sum(need);
+
+  /**
+   * Two passes over whole entries. First, each section shortens its least important entries until it fits its own
+   * allotment (an entry whose summary line is not shorter than its full form stays full). Then the room left over,
+   * from rounding to whole entries and from the allotment, restores shortened entries, most important first: to
+   * sections still below their share-based minimum, in priority order, then to any section, in priority order.
+   * A section is left below its minimum only when its next entry would not fit in that minimum or in the room left.
+   */
+  const restore = { backbone: 0, collaborators: 0, pins: 0, recent: 0 } as Record<Shortenable, number>;
+  const shorten = (allot: Record<HeldSection, HeldAllotment>, space: number): Choice => {
+    const choice: Choice = { backbone: new Set(), profiles: new Set(), pins: new Set(), recent: recentFull };
+    type Step = { undo: () => void; redo: () => void };
+    const taken: Record<Shortenable, Step[]> = { backbone: [], collaborators: [], pins: [], recent: [] };
+    const size = {} as Record<Shortenable, number>;
+    const ordered: Record<'backbone' | 'collaborators' | 'pins', [Set<string>, string[]]> = {
+      backbone: [choice.backbone, backboneOrder], collaborators: [choice.profiles, profileOrder], pins: [choice.pins, pinOrder],
+    };
+    for (const key of SHORTENABLE) {
+      size[key] = length(choice, key);
+      if (key === 'recent') {
+        while (size.recent > allot.recent.allotted && choice.recent > recentFloor) {
+          choice.recent--; size.recent = length(choice, 'recent');
+          taken.recent.push({ undo: () => { choice.recent++; }, redo: () => { choice.recent--; } });
+        }
+        continue;
+      }
+      const [set, order] = ordered[key];
+      for (const id of order) {
+        if (size[key] <= allot[key].allotted) break;
+        set.add(id);
+        const next = length(choice, key);
+        if (next < size[key]) { size[key] = next; taken[key].push({ undo: () => { set.delete(id); }, redo: () => { set.add(id); } }); }
+        else set.delete(id);
+      }
+    }
+    let room = space - need.project - need.limits - SHORTENABLE.reduce((total, key) => total + size[key], 0);
+    const shareMinimum = (key: Shortenable) =>
+      Math.min(need[key], Math.max(HELD_SHARES[key] * space, Math.min(floor[key], need[key])));
+    const give = (key: Shortenable, cap: number) => {
+      while (taken[key].length) {
+        const step = taken[key].at(-1)!;
+        step.undo();
+        const next = length(choice, key);
+        if (next - size[key] <= room && next <= cap) { room -= next - size[key]; size[key] = next; taken[key].pop(); }
+        else { step.redo(); return; }
+      }
+    };
+    for (const key of SHORTENABLE) give(key, shareMinimum(key));
+    for (const key of SHORTENABLE) give(key, Infinity);
+    for (const key of SHORTENABLE) {
+      const step = taken[key].at(-1);
+      if (!step) { restore[key] = 0; continue; }
+      step.undo(); restore[key] = length(choice, key) - size[key]; step.redo();
+    }
+    return choice;
+  };
+
+  let chosen: InjectionState | null = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const space = Math.max(0, input.modelBudget * 4 - fixed);
+    const allot = allotHeldSections(space, need, floor);
+    const choice = shorten(allot, space);
+    const used = lengths(choice);
+    const accounts = HELD_SECTIONS.map(key => ({
+      section: key, share: HELD_SHARES[key], minimum: allot[key].minimum / 4, allotted: allot[key].allotted / 4,
+      need: need[key] / 4, floor: Math.min(floor[key], need[key]) / 4, used: used[key] / 4,
+      entries: { project: project.length, limits: limits.length, backbone: backbone.length, collaborators: profileNames.length,
+        pins: pins.length, recent: recentFull }[key],
+      shortened: { project: 0, limits: 0, backbone: choice.backbone.size, collaborators: choice.profiles.size,
+        pins: choice.pins.size, recent: recentFull - choice.recent }[key],
+      next_restore: key === 'project' || key === 'limits' ? 0 : restore[key] / 4,
+    }));
+    const overShare = limits.length ? Math.max(0, (used.limits - allot.limits.minimum) / 4) : 0;
+    const state = assemble(choice, true, accounts, overShare);
     const measured = measureStateBlock(state);
-    metadata.tokens_used = measured.block.length / 4;
-    metadata.tokens_remaining = input.modelBudget - metadata.tokens_used;
-    metadata.held_model_tokens = measured.modelTokens;
-    metadata.held_model_overage = Math.max(0, measured.modelTokens - input.modelBudget);
-    metadata.index_tokens = measured.indexTokens;
+    state.metadata.tokens_used = measured.block.length / 4;
+    state.metadata.tokens_remaining = input.modelBudget - state.metadata.tokens_used;
+    state.metadata.held_model_tokens = measured.modelTokens;
+    state.metadata.held_model_overage = Math.max(0, measured.modelTokens - input.modelBudget);
+    // CP-stm-088 r3: about what everything except the index would take with nothing shortened (start-fit record).
+    state.metadata.held_model_full_tokens = (measured.modelTokens * 4 - sum(used) + sum(need)) / 4;
+    state.metadata.index_tokens = measured.indexTokens;
     chosen = state;
-    if (measured.modelTokens <= input.modelBudget) break;
+    const fixedNow = measured.modelTokens * 4 - sum(used);
+    // The footer grows with what it reports; plan again with the larger fixed text if that pushed the block over.
+    if (measured.modelTokens <= input.modelBudget || fixedNow <= fixed) break;
+    fixed = fixedNow;
   }
   return chosen!;
 }

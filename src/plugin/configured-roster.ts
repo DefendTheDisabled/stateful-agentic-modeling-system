@@ -34,7 +34,8 @@ function normalize(envelope: unknown): ConfiguredRoster {
             (profile.variant !== undefined && typeof profile.variant !== 'string')) {
           return { status: 'unknown', reason: 'invalid_profile' };
         }
-        models.push(`${profile.alias}: ${model}${profile.variant ? ` (${profile.variant})` : ''}`);
+        // CP-stm-088 r2 (F23): name the variant as one, so "(xhigh)" is not an unexplained suffix.
+        models.push(`${profile.alias}: ${model}${profile.variant ? ` (variant ${profile.variant})` : ''}`);
       }
     }
     if (!models.length && value.model !== undefined) {
