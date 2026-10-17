@@ -26,6 +26,7 @@ import { SessionManager } from '../../src/plugin/session.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { rateRetrieval } from '../../src/read/feedback.js';
 import type { CTEParams, InjectionState, SnapshotRepresentation } from '../../src/types.js';
+import { SEARCH_RANKING_FAMILY } from '../../src/constants.js';
 
 const T = '2026-10-14T12:00:00.000Z';
 let db: Database;
@@ -538,7 +539,7 @@ describe('CP-stm-085 A7 — delivery rows without reinforcement, real use unchan
     const used = db.query<{ access_count: number; storage_strength: number; last_accessed_at: string }, []>(
       'SELECT access_count, storage_strength, last_accessed_at FROM state_entries WHERE id=1').get()!;
     expect(used.access_count).toBe(8);
-    expect(used.storage_strength).toBeCloseTo(1.59, 8);
+    expect(used.storage_strength).toBeCloseTo(SEARCH_RANKING_FAMILY === 'r0f' ? 1.59 : 1.49, 8); // CP-stm-087 L2: +0.1 only under R0+F
     expect(used.last_accessed_at).not.toBe('2026-09-01 00:00:00');
     const context = manager.getOrCreateSession(db, 'current', '/isolated/cp085').context;
     rateRetrieval(db, { entry_id: 'test-project:1', useful_score: 0.8, retrieval_mode: 'context' }, context);

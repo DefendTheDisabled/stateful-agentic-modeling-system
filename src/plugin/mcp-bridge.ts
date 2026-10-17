@@ -24,12 +24,17 @@ import type {
 // state-write handlers validate explicit `type` values at runtime before casting into core.
 import { assertActiveEntryType } from '../types.js';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
-import { hybridSearch } from '../read/search.js';
+import { hybridSearch, type SearchCallObservation } from '../read/search.js';
+import { SEARCH_RANKING_FAMILY } from '../constants.js';
+import {
+  recordSearchObservation, recordFetchObservation, readObservationWatermark, observationErrorCode, observeNonfatally, type ObservationSite,
+} from './search-observations.js';
 import { getState, executeSamsSQL } from '../read/tools.js';
 import { rateRetrieval } from '../read/feedback.js';
 import { logMode3Retrievals, CREATION_SUMMARY_DESCRIPTION, UPDATE_SUMMARY_DESCRIPTION, ENTRY_ID_DESCRIPTION,
   SUPERSEDE_DESCRIPTION, WRITE_DESCRIPTION, SKIP_AUDN_DESCRIPTION, SQL_PROJECT_DESCRIPTION,
-  UPDATE_VALID_AT_DESCRIPTION, SUCCESSOR_VALID_AT_DESCRIPTION, GET_STATE_CORE_DESCRIPTION } from './tools.js';
+  UPDATE_VALID_AT_DESCRIPTION, SUCCESSOR_VALID_AT_DESCRIPTION, GET_STATE_CORE_DESCRIPTION,
+  SEARCH_RANKING_DESCRIPTION, SEARCH_LABEL_DESCRIPTION } from './tools.js';
 import { recordTransitionsForGetState } from '../tracking/transitions.js';
 import { getContext } from '../injection/pipeline.js';
 import { executeFileSearchAsync } from '../files/search.js';
@@ -101,6 +106,21 @@ export interface MCPBridgeDeps {
  */
 export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
   const { db, readDb, embeddingProvider, sessionContext, federationDb, projectId, projectPath, vecAvailable, resolvedConfig } = deps;
+
+  /** CP-stm-087 A2: the bridge has session context but no host message ID or agent name (recorded NULL). */
+  function bridgeObservationSite(): ObservationSite {
+    let ownerProjectUuid = 'local';
+    try {
+      ownerProjectUuid = db.query<{ value: string }, []>(
+        "SELECT value FROM project_meta WHERE key IN ('project_uuid', 'project_id') ORDER BY key = 'project_uuid' DESC LIMIT 1",
+      ).get()?.value ?? 'local';
+    } catch { /* recorded as 'local' */ }
+    return {
+      db,
+      sessionDb: deps.sessionDb ?? null, ownerProjectUuid,
+      executorSessionId: sessionContext?.session_id ?? null, executorMessageId: null, observedAgentId: null, surface: 'mcp_bridge',
+    };
+  }
 
   return [
     {
@@ -254,7 +274,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     },
     {
       name: 'sams_search',
-      description: 'Search and filter state entries. When query is provided: hybrid FTS5+vector search with RRF fusion ranking. A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone, including an invalidated entry without include_archived, when the ID resolves unambiguously in this project or in a project the cross-project parameters select and the entry matches the metadata filters; otherwise it is an ordinary search, so confirm the result is the entry you named (its entry_id may use the project\'s UUID). A successful ID lookup returns no entries that cite the ID; to search for them, query the ID with subject or claim terms from the named entry, but those ranked results may be incomplete. project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Every project searched is searched the same way as this one and ranked as it ranks its own entries, and results are merged by score; an entry-ID query for this project still returns that entry. Searches that ask for other projects return sources: each project searched and how, and any that could not be searched or were searched only in part; a successful entry-ID lookup returns without sources. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant entries beyond the top results. When query is omitted: structured metadata filter returning entries by modified_at DESC. Supports all metadata filters in both modes. Each result carries epistemic_status; an invalidated result also carries invalid_at and, when its current replacement can be determined, superseded_by: the ID of that replacement (absent means none was determined).',
+      description: 'Search and filter state entries. When query is provided: ' + SEARCH_RANKING_DESCRIPTION + ' A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone, including an invalidated entry without include_archived, when the ID resolves unambiguously in this project or in a project the cross-project parameters select and the entry matches the metadata filters; otherwise it is an ordinary search, so confirm the result is the entry you named (its entry_id may use the project\'s UUID). A successful ID lookup returns no entries that cite the ID; to search for them, query the ID with subject or claim terms from the named entry, but those ranked results may be incomplete. project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Every project searched is searched the same way as this one and ranked as it ranks its own entries, and results are merged by score; an entry-ID query for this project still returns that entry. Searches that ask for other projects return sources: each project searched and how, and any that could not be searched or were searched only in part; a successful entry-ID lookup returns without sources. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant entries beyond the top results. When query is omitted: structured metadata filter returning entries by modified_at DESC. Supports all metadata filters in both modes. Each result carries epistemic_status; an invalidated result also carries invalid_at and, when its current replacement can be determined, superseded_by: the ID of that replacement (absent means none was determined).' + SEARCH_LABEL_DESCRIPTION,
       inputSchema: {
         type: 'object',
         properties: {
@@ -296,12 +316,32 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           project_id: projectRow?.value ?? sessionContext?.project_path ?? 'local',
           project_uuid: uuidRow?.value ?? undefined,
         };
-        const result = await hybridSearch(db, params as unknown as SearchInput, embeddingProvider, searchContext, vecAvailable, federationDb, resolvedConfig);
+        // CP-stm-087 A2: the bridge records the same observation as the native tool, with its own surface.
+        const startedAtMs = Date.now();
+        const observation: SearchCallObservation = { family: SEARCH_RANKING_FAMILY, route: null, targets: [] };
+        let result: Awaited<ReturnType<typeof hybridSearch>> | null = null;
+        try {
+          result = await hybridSearch(db, params as unknown as SearchInput, embeddingProvider, searchContext, vecAvailable, federationDb,
+            resolvedConfig, undefined, undefined, observation);
+        } catch (error) {
+          recordBridgeSearch(error);
+          throw error;
+        }
         // CP-030.03: Testing Effect for MCP bridge — log Mode 3 retrievals
         if (result.results && sessionContext?.session_id) {
           logMode3Retrievals(db, result.results, sessionContext.session_id, federationDb);
         }
+        recordBridgeSearch(null);
         return result;
+        function recordBridgeSearch(error: unknown): void {
+          // A2 never changes the handler's outcome: the site, the output-size serialization and the payload are all
+          // computed inside the nonfatal boundary (gate (g) M1-b); a failure is a counted loss, never a throw.
+          observeNonfatally(() => recordSearchObservation(bridgeObservationSite(), {
+            args: params, effectiveMaxResults: null, family: observation.family, route: observation.route, targets: observation.targets,
+            results: result?.results ?? null, totalMatches: result?.total_matches ?? null,
+            text: () => (result ? JSON.stringify(result) : ''), errorCode: error === null ? null : observationErrorCode(error), startedAtMs,
+          }));
+        }
       },
     },
     {
@@ -318,7 +358,17 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         required: ['entry_ids'],
       },
       handler: async (params) => {
-        const result = getState(db, params as unknown as GetStateInput, federationDb);  // CP-029.04
+        // CP-stm-087 A2 fetch observation (bridge surface).
+        const startedAtMs = Date.now();
+        const watermark = readObservationWatermark(db);
+        let result: { entries: any[] };
+        try {
+          result = getState(db, params as unknown as GetStateInput, federationDb);  // CP-029.04
+        } catch (error) {
+          observeNonfatally(() => recordFetchObservation(bridgeObservationSite(), { args: params, entries: null, watermark, text: '',
+            errorCode: observationErrorCode(error), startedAtMs }));
+          throw error;
+        }
         // CP-030.03: Testing Effect for MCP bridge — log Mode 3 retrievals
         if (result.entries && sessionContext?.session_id) {
           const successful = result.entries.filter(entry => !Object.prototype.hasOwnProperty.call(entry, 'error'));
@@ -334,6 +384,9 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
             federationDb,
           );
         }
+        // Gate (g) M1-b: the output-size serialization runs inside the nonfatal boundary, as a thunk.
+        observeNonfatally(() => recordFetchObservation(bridgeObservationSite(), { args: params, entries: result.entries, watermark,
+          text: () => JSON.stringify(result), errorCode: null, startedAtMs }));
         return result;
       },
     },

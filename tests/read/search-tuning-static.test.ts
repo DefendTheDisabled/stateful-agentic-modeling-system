@@ -52,11 +52,13 @@ test('CP-stm-083 static: full native/bridge state/file descriptions and input su
   // Generated after exact SPEC/source warning parity passed; names/types and CTE/helper pins stay fixed.
   expect([hash(input), hash(native), hash(bridge), hash(nativeFile), hash(bridgeFile)])
     .toEqual(['06300220a857aa3172cfc1bff7ff042fa9630555d4990f933d5b1b3d4a259549',
-      '071c77232d2732406a778315a4d4a04e90efbcaafcce6898b9850e57993da46d',
-      '205962988be4e5293e54d1a005f246f2d7746cd222932cd8dea0e56972e1f1b9',
+      // CP-stm-087 re-pin: the two sams_search descriptions now compose SEARCH_RANKING_DESCRIPTION/SEARCH_LABEL_DESCRIPTION
+      // (Appendix A text, pinned verbatim in tests/static/cp087-family-seam.test.ts); file_search and SearchInput unchanged.
+      '02d5449510cd9a377909f263f9d274e877bcf374d09c1b772fd1042270ae8cbc',
+      'b8b283adae3965bbfadec1106cb3c6dd13b6cd075180aec5e2dddb352025dfc5',
       '096052cfc70a6ad44622fb98b5390175f6ecd0fe67a43de48650d88e36445f5b',
       '5377f42aee4c36cdce0a0d1237abd57fbfe1a7c67938a6c304b0d255bb9ada3c']);
-  for (const setting of ['idLookup', 'kFts', 'kVector', 'kImportance', 'importanceCredit', 'candidateSource', 'typeBoost', 'minListDepth', 'asOf', 'expectedEntryIds', 'SearchTuning']) {
+  for (const setting of ['idLookup', 'kFts', 'kVector', 'kImportance', 'importanceCredit', 'candidateSource', 'typeBoost', 'minListDepth', 'asOf', 'expectedEntryIds', 'SearchTuning', 'forceCoverageUncached', 'family:']) {
     for (const surface of [input, native, bridge, nativeFile, bridgeFile, text('plugin/config.ts')]) expect(surface.includes(setting)).toBe(false);
   }
 });

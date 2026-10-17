@@ -33,6 +33,7 @@ import { z } from 'zod';
 import { initializeTestPlugin, invokeTestSamsPlugin } from '../fixtures/plugin-test-helpers.js';
 import type { SessionSearchParams } from '../../src/index.js';
 import { hybridSearch } from '../../src/read/search.js';
+import { SEARCH_RANKING_FAMILY } from '../../src/constants.js';
 
 // ─── Helpers ────────────────────────────────────────────────
 
@@ -1621,7 +1622,7 @@ describe('CP-070: logMode3Retrievals whole-call preflight', () => {
     ], 'mode3-session');
     expect(mDb.query<{ s: number }, [string]>(
       'SELECT storage_strength AS s FROM state_entries WHERE entry_id = ?',
-    ).get('m3:active-1')!.s).toBeGreaterThan(before);
+    ).get('m3:active-1')!.s).toBe(SEARCH_RANKING_FAMILY === 'r0f' ? Math.min(before + 0.1, 5) : before); // CP-stm-087 L2
   });
 
   test('a malformed but physically present local ID is rejected before Mode-3 effects', () => {

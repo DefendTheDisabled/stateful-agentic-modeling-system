@@ -10,6 +10,11 @@ import { getMaintenanceCandidates } from '../lifecycle/maintenance.js';
 import { STATE_ENTRY_MISSING_VECTOR_SQL } from '../lifecycle/state-entry-backfill.js';
 import type { SessionPipelineState } from '../plugin/liveness.js';
 import { readSessionCounter } from '../core/session-clock.js';
+import { SEARCH_RANKING_FAMILY, SEARCH_COVERAGE_BACKLOG_WARNING_ROWS, SEARCH_OBSERVATION_REVIEW_BYTES } from '../constants.js';
+import {
+  SEARCH_COVERAGE_FORMAT, SEARCH_COVERAGE_TOKENIZER, SEARCH_COVERAGE_TABLES, SEARCH_COVERAGE_TRIGGERS,
+} from '../core/search-coverage-schema.js';
+import { searchObservationProcessCounters } from '../plugin/search-observations.js';
 
 export interface StatusDeps {
   readDb: Database;
@@ -64,6 +69,78 @@ function sessionIndexLastRun(raw: string | null): ProjectStatusReport['session_i
       ...(observation ? { observation } : {}),
     };
   } catch { return 'unknown'; }
+}
+
+/**
+ * CP-stm-087: observed word-match-index mode and search/fetch observation size. Statements are prepared and finalized
+ * here (not query-cached) so remote status stays within Bun's close-time finalization of cached statements.
+ * Never builds, repairs or migrates anything; unavailable figures are 'unknown', not zero.
+ */
+function searchStatus(db: Database, local: boolean, anomalies: string[]): Record<string, unknown> {
+  const once = <T>(sql: string): T | null => {
+    const statement = db.prepare(sql);
+    try { return (statement.get() as T | null) ?? null; } finally { statement.finalize(); }
+  };
+  let index: Record<string, unknown>;
+  if (SEARCH_RANKING_FAMILY !== 'b2c') index = { mode: 'not-used-by-this-release' };
+  else {
+    const condition = inspectCoverageStore(once);
+    if (condition.state === 'usable') {
+      const pending = condition.pending;
+      index = pending === 0 ? { mode: 'ready', pending_rows: 0 }
+        : { mode: 'degraded', pending_rows: pending, observation: 'Searches stay exact; pending rows are tokenized per query until the external build drains them.',
+          ...(pending > SEARCH_COVERAGE_BACKLOG_WARNING_ROWS ? { backlog_warning: `More than ${SEARCH_COVERAGE_BACKLOG_WARNING_ROWS} pending rows (a labelled heuristic, not a latency budget)` } : {}) };
+      if (pending > SEARCH_COVERAGE_BACKLOG_WARNING_ROWS) anomalies.push(`Word-match index has ${pending} pending rows; run the external build`);
+    } else if (condition.state === 'disabled') index = { mode: 'disabled' };
+    else if (condition.state === 'absent') {
+      index = { mode: 'needs-build', reason: 'not installed in this database' };
+      anomalies.push('Word-match index not installed; searches use exact uncached coverage');
+    } else if (condition.state === 'needs_build' || condition.state === 'unknown') {
+      index = { mode: condition.state === 'needs_build' ? 'needs-build' : 'unknown', reason: condition.reason };
+      anomalies.push(`Word-match index ${condition.state === 'needs_build' ? 'needs reinstall' : 'unreadable'}: ${condition.reason}`);
+    } else index = { mode: 'unknown' };
+  }
+  let observations: Record<string, unknown> | 'unknown';
+  try {
+    const row = once<{ events: number; searches: number; fetches: number; payload_bytes: number }>(
+      'SELECT events, searches, fetches, payload_bytes FROM search_observation_meta WHERE id = 1');
+    observations = row ? { ...row, review_bytes: SEARCH_OBSERVATION_REVIEW_BYTES, review_reached: row.payload_bytes >= SEARCH_OBSERVATION_REVIEW_BYTES,
+      observation: 'Logical payload bytes only; SQLite page/index overhead and backup copies are not counted.' } : 'unknown';
+    if (row && row.payload_bytes >= SEARCH_OBSERVATION_REVIEW_BYTES) anomalies.push('Search/fetch observations reached their 1 GB review point');
+  } catch { observations = 'unknown'; }
+  return {
+    ranking_family: SEARCH_RANKING_FAMILY,
+    word_match_index: index,
+    observations,
+    ...(local ? { this_process: { ...searchObservationProcessCounters,
+      observation: 'Known to this process since it started; other windows are not counted.' } } : {}),
+  };
+}
+
+/** coverageStoreCondition's checks through prepared/finalized statements (see searchStatus). */
+function inspectCoverageStore(once: <T>(sql: string) => T | null):
+  { state: 'usable'; pending: number } | { state: 'disabled' | 'absent' } | { state: 'needs_build' | 'unknown'; reason: string } {
+  try {
+    const objects = once<{ objects: string | null }>(`SELECT json_group_array(json_object('type', type, 'name', name, 'sql', sql)) AS objects
+      FROM sqlite_master WHERE name IN ('search_cov_state', 'search_cov_dirty', 'search_cov_term', 'search_cov_posting',
+        'search_cov_mark_insert', 'search_cov_mark_delete', 'search_cov_mark_update')`);
+    const list = JSON.parse(objects?.objects ?? '[]') as Array<{ type: string; name: string; sql: string | null }>;
+    if (list.length === 0) return { state: 'absent' };
+    const byName = new Map(list.map(o => [o.name, o]));
+    for (const table of SEARCH_COVERAGE_TABLES) if (byName.get(table)?.type !== 'table') return { state: 'needs_build', reason: `table ${table} missing` };
+    for (const [name, sql] of Object.entries(SEARCH_COVERAGE_TRIGGERS)) {
+      const hook = byName.get(name);
+      if (hook?.type !== 'trigger') return { state: 'needs_build', reason: `hook ${name} missing` };
+      if (hook.sql !== sql) return { state: 'needs_build', reason: `hook ${name} differs` };
+    }
+    const row = once<{ format: string; tokenizer: string; intent: string; pending: number }>(
+      'SELECT format, tokenizer, intent, (SELECT COUNT(*) FROM search_cov_dirty) AS pending FROM search_cov_state WHERE id = 1');
+    if (!row) return { state: 'needs_build', reason: 'state row missing' };
+    if (row.format !== SEARCH_COVERAGE_FORMAT || row.tokenizer !== SEARCH_COVERAGE_TOKENIZER) return { state: 'needs_build', reason: 'incompatible format or tokenizer' };
+    if (row.intent === 'disabled') return { state: 'disabled' };
+    if (row.intent !== 'enabled') return { state: 'needs_build', reason: `unknown intent ${String(row.intent)}` };
+    return { state: 'usable', pending: row.pending };
+  } catch (error) { return { state: 'unknown', reason: message(error) }; }
 }
 
 export async function getStatus(deps: StatusDeps, input: StatusInput): Promise<{ projects: Array<ProjectStatusReport | { project: string; error: string }> }> {
@@ -190,6 +267,7 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
     maintenance, session_index: { session_embedding_cursor: value('session_embedding_cursor'),
       session_reconciliation_cursor: value('session_reconciliation_cursor'), by_embedding_status: sessionCounts, last_run: lastRun },
     notifications, curation: await getMaintenanceCandidates(db), anomalies,
+    search: searchStatus(db, local, anomalies),
   };
   if (local) {
     if (!deps.embeddingProvider) report.embedding_service = 'unknown';

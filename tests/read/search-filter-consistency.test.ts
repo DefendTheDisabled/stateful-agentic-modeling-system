@@ -12,6 +12,9 @@ import type { SearchInput, SearchOutput } from '../../src/types.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
+import { pinR0FamilyForThisFile } from '../fixtures/cp087-family.js';
+// CP-stm-087: R0-pipeline contract suite; B2c is covered by the cp087-* suites and gate (a).
+pinR0FamilyForThisFile();
 
 const context = { session_index: 25, current_phase: null, project_id: 'cp082-filters' };
 const ids = (out: SearchOutput) => out.results.map(row => row.entry_id).sort();

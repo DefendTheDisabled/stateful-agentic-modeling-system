@@ -27,6 +27,10 @@ import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { createTestDb } from '../fixtures/test-helpers.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { RELEVANCE_GATEKEEPER_THRESHOLD } from '../../src/constants.js';
+import { SEARCH_RANKING_FAMILY } from '../../src/constants.js';
+import { pinR0FamilyForThisFile } from '../fixtures/cp087-family.js';
+// CP-stm-087: R0-pipeline contract suite; B2c is covered by the cp087-* suites and gate (a).
+pinR0FamilyForThisFile();
 
 // ─── Test infrastructure ─────────────────────────────────────
 
@@ -1511,14 +1515,14 @@ describe('CP-stm-080 Phase 1: local meaning results beside remote keyword result
         observed_revision: computeObservedRevision(HIGH_CONTENT, 'verified', null), carrier_saved: 1,
       }]);
       expect(effect(fx.db, LOCAL.high).access_count).toBe(1);
-      expect(effect(fx.db, LOCAL.high).storage_strength).toBeCloseTo(1.1, 10);
+      expect(effect(fx.db, LOCAL.high).storage_strength).toBeCloseTo(SEARCH_RANKING_FAMILY === 'r0f' ? 1.1 : 1, 10); // CP-stm-087 L2
       for (const id of [LOCAL.mid, LOCAL.low]) expect(effect(fx.db, id)).toEqual({ access_count: 0, storage_strength: 1 });
       expect(ledger(remoteDb)).toEqual([{
         entry_id: returnedRemote, injection_type: 'mode3_retrieval', carrier_message_id: null,
         observed_revision: null, carrier_saved: null,
       }]);
       expect(effect(remoteDb, returnedRemote).access_count).toBe(1);
-      expect(effect(remoteDb, returnedRemote).storage_strength).toBeCloseTo(1.1, 10);
+      expect(effect(remoteDb, returnedRemote).storage_strength).toBeCloseTo(SEARCH_RANKING_FAMILY === 'r0f' ? 1.1 : 1, 10); // CP-stm-087 L2
       for (const id of [cutRemote, ...REMOTE.fillers]) expect(effect(remoteDb, id)).toEqual({ access_count: 0, storage_strength: 1 });
     } finally { fx.db.close(); }
   });

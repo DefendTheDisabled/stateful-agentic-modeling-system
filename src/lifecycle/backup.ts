@@ -39,6 +39,7 @@ import {
   BACKUP_TEMP_MAX_AGE_MS,
 } from '../constants.js';
 import { tryBeginImmediate } from '../core/short-busy.js';
+import { resetSearchCoverageForCopy } from '../core/search-coverage-schema.js';
 
 // ─── Types ──────────────────────────────────────────────────
 
@@ -549,6 +550,22 @@ export async function performBackup(
       // If vec0 cleanup failed, pending rows with surviving vectors err in the benign direction.
       backupDb.exec(`UPDATE state_entries SET embedding_status = 'pending'
         WHERE embedding_status != 'pending'`);
+
+      // CP-stm-087 BD6: the word-match index is regenerable. A complete compatible store keeps its tables, hooks and
+      // intent, loses its postings and marks every row pending, atomically; a partial/incompatible store is left as it
+      // is (the read guard keeps it unused) and reported. A failure here throws and the copy is never published.
+      backupDb.exec('BEGIN IMMEDIATE');
+      let coverage: ReturnType<typeof resetSearchCoverageForCopy>;
+      try {
+        coverage = resetSearchCoverageForCopy(backupDb);
+        backupDb.exec('COMMIT');
+      } catch (err) {
+        try { backupDb.exec('ROLLBACK'); } catch { /* the thrown error below is the outcome */ }
+        throw err;
+      }
+      if (typeof coverage === 'object') {
+        samsDebug.warn('backup', 'Backup copy kept an unusable word-match index unchanged', { reason: coverage.unchanged });
+      }
 
       // VACUUM the backup to reclaim space from dropped tables (non-fatal if fails)
       try {

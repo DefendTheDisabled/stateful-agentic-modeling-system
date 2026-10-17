@@ -886,6 +886,10 @@ export interface SearchResult {
   staleness_days: number;
   /** Present only when query is provided AND include_scoring=true */
   scoring_breakdown?: ScoringBreakdown;
+  /** CP-stm-087 A1, always the last two keys: current | record (ARCHIVE priority) | ruled_out | retired. Advisory; not relevance or rank. */
+  class?: 'current' | 'record' | 'ruled_out' | 'retired';
+  /** CP-stm-087 A1: ordered disputed, status_inconsistent ((status = superseded) XOR invalid_at set); [] when neither. */
+  overlays?: Array<'disputed' | 'status_inconsistent'>;
 }
 
 /**
@@ -1123,7 +1127,7 @@ export interface SearchSources<K extends string, L extends string> {
   not_searched?: SearchNotSearched[];
   ignored?: SearchIgnored[];
 }
-export type StateSearchSources = SearchSources<'hybrid' | 'keyword' | 'metadata', 'keyword' | 'meaning' | 'importance'>;
+export type StateSearchSources = SearchSources<'hybrid' | 'keyword' | 'metadata', 'keyword' | 'meaning' | 'importance' | 'trigger'>;
 export type FileSearchSources = SearchSources<'hybrid' | 'keyword', 'keyword' | 'meaning'>;
 
 /** sams_search output; every project's query-mode rows support scoring breakdowns. */
@@ -1494,6 +1498,8 @@ export interface ProjectStatusReport {
   curation: CurationReport;
   embedding_service?: 'unknown' | { available: boolean; reason?: string; since?: string };
   session_pipeline?: unknown;
+  /** CP-stm-087: observed search ranking, word-match index and search/fetch observation state (unknown is not zero). */
+  search?: Record<string, unknown>;
   anomalies: string[];
 }
 

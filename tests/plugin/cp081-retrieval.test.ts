@@ -45,6 +45,7 @@ import { computeContentHash } from '../../src/injection/anti-feedback.js';
 import { computeObservedRevision } from '../../src/injection/revision.js';
 import { supersedeEntry, writeEntry } from '../../src/write/tools.js';
 import type { SearchInput, SearchOutput, SessionContext, SupersedeInput, WriteInput } from '../../src/types.js';
+import { SEARCH_RANKING_FAMILY } from '../../src/constants.js';
 import { createTestDb } from '../fixtures/test-helpers.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
@@ -266,7 +267,8 @@ function expectCredit(db: Database, before: Counters, credited: string[]): void 
     const now = stored(db, id);
     if (credited.includes(id)) {
       expect({ id, access_count: now.access_count }).toEqual({ id, access_count: was.access_count + 1 });
-      expect(now.storage_strength).toBeCloseTo(was.storage_strength + 0.1, 10);
+      // CP-stm-087 L2: only an R0+F release keeps the +0.1 retrieval increment; access count/time stay for every family.
+      expect(now.storage_strength).toBeCloseTo(was.storage_strength + (SEARCH_RANKING_FAMILY === 'r0f' ? 0.1 : 0), 10);
     } else {
       expect({ id, access_count: now.access_count }).toEqual({ id, access_count: was.access_count });
       expect(now.storage_strength).toBeCloseTo(was.storage_strength, 10);

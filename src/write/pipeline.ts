@@ -29,6 +29,7 @@ import { checkAUDN, type AUDNDecision } from './audn.js';
 import { porterStem } from '../utils/porter.js';
 import { samsDebug } from '../core/debug.js';
 import { readSessionCounter } from '../core/session-clock.js';
+import { maintainWrittenCoverage } from './search-coverage-maintenance.js';
 
 interface WritePipelineOptions {
   /** System-generated only after writeEntry has resolved a genuine target route. */
@@ -377,6 +378,10 @@ export async function processWritePipeline(
         markVectorWriteFailedPending(db, newId, entryId, err);
       }
     }
+
+    // CP-stm-087 S02: this statement's own new row joins the word-coverage store (savepoint-isolated;
+    // the source row and its pending marker commit even if this derived step fails).
+    maintainWrittenCoverage(db, [newId]);
 
     // CP-027: Increment backup_change_counter for change detection
     db.exec("UPDATE project_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), modified_at = datetime('now') WHERE key = 'backup_change_counter'");

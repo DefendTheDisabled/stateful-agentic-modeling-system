@@ -4,6 +4,7 @@ Edited by: Partner-Opus 2026-10-12T20:25-05:00 — CP-stm-081 C7: §5.1 and §5.
 Edited by: Partner-GPT 2026-10-13T22:35-05:00 — CP-stm-083 C3/C6: shared state/file scope, source outcomes, readonly target context and supplied roots
 Edited by: Partner-GPT 2026-10-14T22:17-05:00 — distinguish retained legacy injection dependencies from the current CP-stm-085 start path
 Edited by: Partner-GPT 2026-10-15T03:22-05:00 — integration-2 keeps CP-stm-083's search edges and CP-stm-085's scoped session-start note; no map-body change.
+Edited by: Partner-Opus 2026-10-16T20:33-05:00 — CP-stm-087: B2c default-search edges, word-match index, external CLI, A2 observations; 6.2's importance edge scoped to R0+F
 
 **Session-start scope (CP-stm-085).** The older edges from automatic injection to composite scoring, content gates, phase/MMR fill, per-tier caps and reintroduction are no longer production start dependencies; those helpers remain public. For current Mode 1 follow SPEC §5.5 (ranked index), §6.4 (global representation yield), §6.5 (start pipeline) and §2.7 (host delivery). Historical line numbers and older pipeline edges below are not a current implementation index. This does not relabel the entire map as historical or alter the separately documented search and activation contracts.
 
@@ -136,7 +137,7 @@ The 5 most-referenced sections, ranked by how many other sections depend on them
 - **Primary module**: Module 5 (search/retrieval)
 
 ### §5.2 Hybrid Search Pipeline (L2196-2316) 
-- **References**: §3.8 (FTS5), §3.9 (vec0), §6.2 (importance_score as RRF input, confidence/status post-multipliers), §5.1 (filters; entry-ID result shape), §5.4 (remote scope of an entry-ID address), §3.10 (federation registry for entry-ID routing)
+- **References**: §3.8 (FTS5), §3.9 (vec0), §6.2 (importance_score as RRF input in R0+F only; confidence/status post-multipliers, also B2c preferences), §5.1 (filters; entry-ID result shape), §5.4 (remote scope of an entry-ID address), §3.10 (federation registry for entry-ID routing); CP-stm-087: B2c scoring and coverage (`read/search-experiment.ts`, `read/search-coverage.ts`, `read/search-coverage-postings.ts`), word-match index schema (3.11/3.15 at integration; `core/search-coverage-schema.ts`, migration 15), A1 labels (`read/search-labels.ts`), A2 observations (`core/search-observation-schema.ts`, migration 14; `plugin/search-observations.ts`)
 - **Referenced by**: §5.1 sams_search (implementation), §5.4 (cross-project merge), §6.2 design note (clarifying search vs injection path)
 - **Primary module**: Module 5 (search/retrieval)
 - **Also relevant to**: Module 3 (scoring), Module 9 (federation: entry-ID routing)
@@ -148,7 +149,7 @@ The 5 most-referenced sections, ranked by how many other sections depend on them
 
 ### §6.2 Relevance Scoring (L2459-2753) — KEYSTONE
 - **References**: §7.4 (retrieval_strength, stability), §3.2 (foundational, subject columns), §7.4.1 (effective_confidence)
-- **Referenced by**: §5.2 step 3a (importance_score), §5.2 step 6 (confidence/status multipliers), §6.4 (budget fill scoring), §6.5 step 7 (content gate), §6.11.2 (activation post-multipliers), §5.5 (available-state index ordering), §6.6 (cold start weight adjustment)
+- **Referenced by**: §5.2 step 3a (importance_score, R0+F search only; B2c and L1 build no importance list), §5.2 step 6 (confidence/status multipliers), §6.4 (budget fill scoring), §6.5 step 7 (content gate), §6.11.2 (activation post-multipliers), §5.5 (available-state index ordering), §6.6 (cold start weight adjustment)
 - **Primary module**: Module 3 (scoring)
 
 ### §6.4 Token Budget Management (L2755-3043)
@@ -239,6 +240,8 @@ For each implementation module: which spec sections are primary, which are secon
 - **Primary**: §5.1 (tool definitions), §5.2 (hybrid search pipeline), §5.3-5.6 (temporal, cross-project, progressive disclosure)
 - **Secondary**: §6.2 (importance_score formula), §3.8-3.9 (FTS5/vec0), §5.7 (read-path degradation; query embedded as written, no template)
 - **CP-stm-083 source boundary**: `core/search-scope.ts` owns state/file scope precedence and read-only target leases. `read/search.ts` owns one address lookup, per-project state scoring and metadata ordering; `files/search.ts` owns sync keyword-only versus async shared-vector search, per-project file RRF and known roots. §5.4 supplies `sources`/merge rules to both; §5.9 preserves file-specific physical KNN depths, filters, counts and no retrieval credit. Another project's state context comes from its §2.4 stored snapshot and project counter/phase (§6.2/§7.4), not the caller. Tool roots are passed by §2.7 integration; remote roots are registry paths (§3.10).
+
+- **CP-stm-087 source boundary**: `constants.ts` `SEARCH_RANKING_FAMILY` selects the release family; `read/search.ts` `resolveSearchFamily` and `b2Search` (exhaustive gathering, one read snapshot through page hydration, L1 fallback); `write/pipeline.ts` and `write/tools.ts` call `write/search-coverage-maintenance.ts` for their own written row; `lifecycle/coverage-maintenance-job.ts` is reachable only from `scripts/apply-migrations.ts`; `lifecycle/backup.ts` resets the copy's index; `read/status.ts` reports index mode, pending rows and observation size; `plugin/tools.ts`/`plugin/mcp-bridge.ts` record A2 events and carry L2 (no +0.1 storage strength outside r0f).
 
 ### Module 6: Injection Engine
 - **Primary**: §6.1 (architecture), §6.2 (scoring — content gate), §6.3 (tiers), §6.4 (budget/MMR/dampening), §6.5 (14-step pipeline), §6.5.1 (formatting)

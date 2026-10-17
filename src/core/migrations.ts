@@ -20,6 +20,9 @@ import {
 } from './schema.js';
 import { setPageSize, loadExtensions } from './database.js';
 import { samsDebug } from './debug.js';
+import { SEARCH_RANKING_FAMILY } from '../constants.js';
+import { applySearchObservationSchema } from './search-observation-schema.js';
+import { installSearchCoverage } from './search-coverage-schema.js';
 
 interface Migration {
   version: number;
@@ -84,6 +87,11 @@ export const CP063_MIGRATION_NAME = 'cp063_vector_attribution';
  * once stamped the version is immutable. The manifest test asserts it is exactly one past the
  * previous migration and claimed once.
  */
+export const CP087_OBSERVATION_MIGRATION_VERSION = 14;
+export const CP087_OBSERVATION_MIGRATION_NAME = 'cp087_search_observations';
+export const CP087_COVERAGE_MIGRATION_VERSION = 15;
+export const CP087_COVERAGE_MIGRATION_NAME = 'cp087_search_coverage';
+
 export const CP078_MIGRATION_VERSION = 13;
 
 /** Name stamped in `schema_migrations` for the CP-stm-078 migration. */
@@ -761,6 +769,23 @@ const MIGRATIONS: Migration[] = [
       applyInjectionLogCarrierSchema(db);
     },
   },
+  {
+    version: CP087_OBSERVATION_MIGRATION_VERSION,
+    name: CP087_OBSERVATION_MIGRATION_NAME,
+    apply: (db: Database) => {
+      // CP-stm-087 A2: search/fetch observation table, its O(1) counters and the derived route view.
+      // CREATE-ONLY: names no existing table, writes no source row. Ships with every ranking family.
+      applySearchObservationSchema(db);
+    },
+  },
+  // CP-stm-087 BD2: the word-coverage store exists only in a release whose compiled family is B2c. Installation
+  // is schema + marker hooks + integer seeding (every row pending); token postings are built by the explicit
+  // external CLI, never here. A database stamped 15 is newer than an L1/R0 variant's manifest (BD8).
+  ...(SEARCH_RANKING_FAMILY === 'b2c' ? [{
+    version: CP087_COVERAGE_MIGRATION_VERSION,
+    name: CP087_COVERAGE_MIGRATION_NAME,
+    apply: (db: Database) => { installSearchCoverage(db); },
+  }] : []),
 ];
 
 /**

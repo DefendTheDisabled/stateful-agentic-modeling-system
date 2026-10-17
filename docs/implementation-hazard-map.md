@@ -4,6 +4,7 @@ Edited by: Partner-Opus 2026-10-13T20:50-05:00 — CP-stm-081 final: HM-03-006 s
 Edited by: Partner-GPT 2026-10-13T22:35-05:00 — CP-stm-083 C3/C6: own-score scope/merge and distinct query/metadata tie rules; readonly target context and truthful source status; CP-081 clamp/layout preserved
 Edited by: Partner-GPT 2026-10-14T22:17-05:00 — scope old automatic-injection hazards to legacy helpers while preserving search-specific guidance
 Edited by: Partner-GPT 2026-10-15T03:22-05:00 — integration-2 preserves CP-stm-083's search hazards and CP-stm-085's limited legacy-injection qualification; no hazard-body rewrite.
+Edited by: Partner-Opus 2026-10-16T20:33-05:00 — CP-stm-087: HM-03-014..019 (B2c default, coverage freshness, IDF population, external index work, L1 fallback, A2 truthfulness); R0 search hazards scoped
 
 **Session-start scope (CP-stm-085).** Hazards below concerning scored full-body fill, content-gate/MMR selection, per-tier caps or private reintroduction concern retained legacy helpers/older starts, not the new automatic selector. The retained injection scorer now bounds retrieval strength and falls back to calendar distance when its chosen session anchor is unavailable; old unclamped-Mode-1 comparisons are historical. Current selector hazards instead follow SPEC §5.5 (head union, leases and firm Index fitting), §6.4 (global yield) and §6.5/§2.7 (selection and delivery). Preserve the separate CP-stm-081 search rules; this scoped note is not a blanket retirement or a new audit of every old hazard.
 
@@ -193,7 +194,7 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Discovered**: CP-005.11, CP-006.04 / Assessments 4-5
 - **Trap**: Applying RRF fusion to the injection path
 - **Wrong**: Computing RRF scores with K-constants for injection candidates
-- **Right**: Injection (Mode 1) uses: `base_score = raw_base_score × content_gate × effective_confidence × status_multiplier × phase_boost`. RRF is for `sams_search` (Mode 3) ONLY.
+- **Right**: Injection (Mode 1) uses: `base_score = raw_base_score × content_gate × effective_confidence × status_multiplier × phase_boost`. RRF is for `sams_search` (Mode 3) ONLY, and there only in the retained R0+F pipeline and its L1 form; the default B2c search uses CC scoring (HM-03-014).
 - **Why**: GPT 5.4 in Assessment 3 mistakenly applied search-path RRF to injection — this was a confusable concept that even skilled agents got wrong. Two Appendix B references still said "RRF calibration applies to injection" after CP-005.11 and had to be fixed again in CP-006.04.
 
 ### HM-03-002: base_score has ONE canonical definition — includes phase_boost
@@ -283,6 +284,48 @@ These are not hypothetical warnings — every hazard was either (a) a bug found 
 - **Wrong**: `ORDER BY base_score DESC` — non-deterministic when scores are equal
 - **Right**: Own state ranking uses `ORDER BY base_score DESC, modified_at DESC, entry_id ASC` (search uses final score); own file ties keep insertion order. Cross-project query pages merge by each project's final score DESC, then scope position, then its own row order. Cross-project metadata pages use `modified_at DESC`, project ID, entry ID (CP-stm-083 C4), stripping the timestamp sort key before return.
 - **Why**: Different sorts preserve different contracts. Replacing scope-position ties with project-ID ties changes the caller's named-query order; project-first blank-query sorting hides newer remote state. CP-006/007 established deterministic ties; CP-stm-083 defines their cross-project forms.
+
+### HM-03-014: The default search is B2c, not R0+F RRF (CP-stm-087)
+- **Spec**: CP-stm-087 Part B; production design BD1-BD10; formula concordance *final_score (B2c search)*
+- **Trap**: Reading the R0+F search formulas (importance list, K constants, RRF, +0.1 storage strength on retrieval) as the shipped default.
+- **Wrong**: Adding an importance list or RRF credit to B2c; treating coverage as an admission leg; expecting `fts_contribution`/`vector_contribution` in B2c breakdowns; expecting `storage_strength` to rise on retrieval (L2 removed that write for b2c/l1 releases).
+- **Right**: `SEARCH_RANKING_FAMILY` (`src/constants.ts`) selects b2c, l1 or r0f at build time; only the private test seam `tuning.family` overrides it per call, and any legacy R0 tuning hook keeps R0. B2c: exhaustive gathering, `(0.5 s + 0.5 coverage) x preferences^0.5`, admission by cosine >= 0.57, FTS match or trigger.
+- **Why**: The family is a release property chosen by the final test; R0 stays compiled for rollback, the r0f option and the L1 fallback.
+
+### HM-03-015: Word-match index freshness comes from SQL markers only
+- **Spec**: production design BD1/BD2/BD4
+- **Trap**: Trusting postings for a row whose text changed, or adding search-path writes to repair them.
+- **Wrong**: Reading postings of a dirty row; draining backlog inside a search or a writer; caching tokens across requests; assuming "ready" proves freedom from a dropped-and-identically-recreated hook.
+- **Right**: Three NOT EXISTS marker hooks (INSERT, DELETE, UPDATE OF id/title/content/section/tags/triggers with NULL-safe comparison) mark rows in `search_cov_dirty`. Search excludes dirty rows' postings and tokenizes them per query (hybrid), so output equals exact uncached coverage. Writers S02/S04 (text actually changed)/S08/S09 maintain only their own row, in a savepoint. The guard checks four stores, format/tokenizer and the three hooks' exact SQL; anything else is exact uncached B2c. `--verify-search-coverage` is the oracle for the accepted drop/edit/recreate residual.
+- **Why**: Old-build windows keep writing; markers make their writes cost latency, not exactness.
+
+### HM-03-016: B2c's IDF population ignores request filters
+- **Spec**: formula concordance *IDF population (B2c)*
+- **Trap**: Computing N and df over the filtered or archive-including request rows.
+- **Wrong**: `entryFilterSql(input)` for P; counting retired rows returned by `include_archived`.
+- **Right**: P = current active rows at call time (`entryFilterSql({})`), the request's rows only when it has no filter and no archive inclusion. Dirty P-only rows add df; retired R-only rows get coverage without entering P.
+- **Why**: Coverage weights must not change with a caller's filter choice; the frozen kernel defines them over the project.
+
+### HM-03-017: No full index work on an OpenCode server thread
+- **Spec**: director ruling 3; production design BD5/BD6
+- **Trap**: Building, reinstalling or draining the word-match index from startup, a tool, maintenance or a timer.
+- **Wrong**: Calling `drainCoverageBatch` or `installSearchCoverage` from plugin code; reinstalling a partial stamped store at startup.
+- **Right**: Only the external CLI (`scripts/apply-migrations.ts --build/--verify/--reinstall/--disable/--reactivate/--uninstall-search-coverage`, via `lifecycle/coverage-maintenance-job.ts`) does full work, with a terminal stamp, bounded batches and one 50 ms lock attempt each. Migration 15 (b2c only) installs hooks and marks every row pending without tokenizing. Backup copies keep hooks and intent and mark every row pending. `tests/static/cp087-full-work-reachability.test.ts` pins the import closure.
+- **Why**: Bulk tokenization on the server thread blocks every window's foreground; until built, search is exact and slower, and `sams_status` reports it.
+
+### HM-03-018: L1 fallback only for genuine acquisition failure
+- **Spec**: production design §2, §4.1
+- **Trap**: Switching families when the coverage store is missing, or embedding twice on fallback.
+- **Wrong**: L1 for a needs-build index; a second provider call; keeping partial exhaustive outcomes.
+- **Right**: Store problems keep B2c on exact uncached coverage. Embedding, FTS or vector acquisition failure clears partial outcomes and runs frozen L1 with the settled vector; the observation records `fallback`.
+- **Why**: Ranking exactness is a property of the family; the fallback is for when the family cannot run at all.
+
+### HM-03-019: A2 observations record facts, never inferred returns or use
+- **Spec**: CP-stm-087 §2 Part A2; production design §3, BD7, BD10
+- **Trap**: Recording a fetch as visibly returned when it partly failed, or writing observations in a way that delays or changes the tool's output.
+- **Wrong**: `returned_visible: true` for an errored or truncated fetch (gate (g) M1); appending inside a caller's transaction; waiting on the write lock; changing the caller's busy timeout.
+- **Right**: One caller-home event per accepted `sams_search`/`sams_get_state`, after the output. `returned_visible` is true only when every requested ID was returned in an untruncated native output; partial, failed, misaligned or bridge fetches are `unknown`, and an error response (including a serialization failure after a successful read) is `failed`, never a return; a search whose response errored keeps its page only as `undelivered_page`. Every observation computation (site, request, output-size serialization, payload, append) runs inside `observeNonfatally`; a failure there is a counted `prepare:<code>` loss and never changes the tool result. Appends use the caller's write connection with one zero-wait `BEGIN IMMEDIATE`; busy, open-transaction or failure is a counted, content-free loss shown in `sams_status`. Roots come only from complete host-parent evidence (64 hops). `search_fetch_routes` joins possible listings; it proves neither use nor cause.
+- **Why**: These are unique historical facts; a fictitious return or a slowed search would corrupt both the record and the work it records.
 
 ### HM-03-013: Cross-project merge — score-based, NOT second RRF
 - **Spec**: §5.4 step 3 (merge contract)

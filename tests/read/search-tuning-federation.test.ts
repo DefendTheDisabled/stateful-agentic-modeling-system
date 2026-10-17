@@ -13,6 +13,9 @@ import type { SearchTrace } from '../../src/read/search.js';
 import { supersedeEntry, mergeEntries } from '../../src/write/tools.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { CONFIG_DEFAULTS, writeEffectiveConfigSnapshot } from '../../src/plugin/config.js';
+import { pinR0FamilyForThisFile } from '../fixtures/cp087-family.js';
+// CP-stm-087: R0-pipeline contract suite; B2c is covered by the cp087-* suites and gate (a).
+pinR0FamilyForThisFile();
 const LOCAL = 'c0810000-0000-4000-8000-000000000101';
 const REMOTE = 'c0810000-0000-4000-8000-000000000102';
 const AS_OF = '2000-01-01';
