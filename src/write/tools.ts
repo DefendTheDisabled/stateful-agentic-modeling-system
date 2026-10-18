@@ -449,9 +449,22 @@ export async function updateEntry(
     db.exec('DROP TRIGGER IF EXISTS state_entries_fts_update');
 
     // UPDATE state_entries
-    const sql = `UPDATE state_entries SET ${setClauses.join(', ')} WHERE id = ?`;
-    params.push(entry.id);
-    db.run(sql, params);
+    // CP-stm-089 G3: the version and currency are checked again inside the transaction. A row changed or retired
+    // since the pre-check is refused with the pre-check's own error; the rollback restores the FTS trigger dropped above.
+    // RETURNING counts only this statement's rows; bun:sqlite's `changes` also counts trigger and FTS shadow writes.
+    const sql = `UPDATE state_entries SET ${setClauses.join(', ')} WHERE id = ? AND version = ? AND invalid_at IS NULL RETURNING id`;
+    params.push(entry.id, input.version);
+    const updated = db.query<{ id: number }, any[]>(sql).all(...params);
+    if (updated.length !== 1) {
+      const current = db.query<{ version: number; invalid_at: string | null }, [number]>(
+        `SELECT version, invalid_at FROM state_entries WHERE id = ?`
+      ).get(entry.id);
+      if (!current || current.invalid_at !== null) {
+        const replacement = findReplacement(db, entry.id).immediate;
+        throw new EntrySupersededError(entry.entry_id, replacement?.entry_id ?? null, replacement?.via ?? null);
+      }
+      throw new VersionConflictError(input.entry_id, input.version, current.version);
+    }
 
     // Manually sync FTS5: delete old, insert new
     db.run(
@@ -764,7 +777,10 @@ export async function supersedeEntry(
   try {
     const sessionIndex = isForeignProject ? readSessionCounter(db) : sourceSessionIndex;
     // (1) Update old entry: invalidate, archive, supersede, halve confidence
-    db.run(
+    // CP-stm-089 G1: only while it is still current. A concurrent call that retired it first is refused here, before
+    // the successor insert, so the rollback leaves no successor, counter, history, audit, lineage or coverage change.
+    // RETURNING counts only this statement's rows; bun:sqlite's `changes` also counts trigger-made writes.
+    const invalidated = db.query<{ id: number }, [number, number]>(
       `UPDATE state_entries
        SET invalid_at = datetime('now'),
            expired_at = datetime('now'),
@@ -772,9 +788,13 @@ export async function supersedeEntry(
            epistemic_status = 'superseded',
            confidence = confidence * ?,
            confidence_source = 'bayesian'
-       WHERE id = ?`,
-      [CONFIDENCE_CONTRADICTION_FACTOR, oldEntry.id]
-    );
+       WHERE id = ? AND invalid_at IS NULL
+       RETURNING id`
+    ).all(CONFIDENCE_CONTRADICTION_FACTOR, oldEntry.id);
+    if (invalidated.length !== 1) {
+      const replacement = findReplacement(db, oldEntry.id).immediate;
+      throw new EntrySupersededError(oldEntry.entry_id, replacement?.entry_id ?? null, replacement?.via ?? null);
+    }
 
     // (2) Generate new entry_id
     const seqRow = db.query<{ value: string }, []>(
@@ -1247,15 +1267,19 @@ export async function mergeEntries(
 
     for (const source of sourceEntries) {
       // Invalidate source
-      db.run(
+      // CP-stm-089 G2: only while the source is still current; a source retired by a concurrent call refuses the merge.
+      const invalidated = db.query<{ id: number }, [number]>(
         `UPDATE state_entries
          SET invalid_at = datetime('now'),
              expired_at = datetime('now'),
              injection_priority = 'ARCHIVE',
              epistemic_status = 'superseded'
-         WHERE id = ?`,
-        [source.id]
-      );
+         WHERE id = ? AND invalid_at IS NULL
+         RETURNING id`
+      ).all(source.id);
+      if (invalidated.length !== 1) {
+        throw new ValidationError(`Entry already invalidated: ${source.entry_id}`, 'source_entry_ids');
+      }
       invalidatedEntries.push(source.entry_id);
 
       // Create lineage record

@@ -4,7 +4,7 @@ description: "Recognize and synthesize state-worthy understanding for persistenc
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Partner-Opus 2026-10-16T20:21-05:00 — CP-stm-088 r3: a Start fit allowance proposal goes to the user; an unassessed notice is the director's call.
+Edited by: Partner-Opus 2026-10-17T20:03-05:00 — CP-stm-089: state-manager reviews the citers of an entry it changes; director-side scope, acting on reported stale citers, the pinned-state audit request, canonical citations and the lifecycle-state rule.
 
 ## Purpose
 
@@ -85,7 +85,7 @@ Maintenance mode is always available to state-manager (no config flag), state-ma
 
 **Type/section re-derivation**: Type changes always require a reason. Section changes and type changes may change default `injection_priority` and `foundational`; SAMS preserves deliberate pins but re-derives values that were merely inherited defaults. If you want a non-default tier, pass it explicitly.
 
-**Cascade review**: Include known affected entries, relevant evidence and any limits on the work when requesting foundational supersession (`foundational: true` or `constraint` type) or correction of a claim known to guide other entries. State-Manager reviews the effects and completes supported corrections within the state-management mandate, reporting what changed and what needs the director's judgment.
+**Cascade review**: State-Manager reviews the entries that cite an entry it changes, completes supported corrections within the state-management mandate and reports what changed and what needs the director's judgment. Include known affected entries, especially ones that may not cite it, relevant evidence and any limits on the work when requesting foundational supersession (`foundational: true` or `constraint` type) or correction of a claim known to guide other entries. A change to a much-cited entry brings a longer review; to keep a request short, say so, and State-Manager reports the revisions it did not make. When State-Manager reports stale citers it left open, either direct those revisions in a follow-up request or accept the report. To have pinned entries checked against current state, with corrections not yet carried into the entries they correct, ask for a pinned-state audit — after a front closes, or when a pinned entry proves stale — and bound it (for example "the backbone only" or "report without edits").
 
 ### Integration Check
 
@@ -100,7 +100,7 @@ Before writing, check existing state on the same subject — proportional to sta
 
 Each entry type demands a specific reasoning discipline. For high-stakes types (`working_model`, `decision`, `constraint`), apply the full profile. For routine types, the table row suffices.
 
-Across types, retain the grounds, conditions and scope needed to understand and revise the claim. Make clear whether it records an obligation, a recommendation or a finding, and whose authority or evidence supports it. Where a material condition is uncertain, preserve that uncertainty and how it could be resolved.
+Across types, retain the grounds, conditions and scope needed to understand and revise the claim. Make clear whether it records an obligation, a recommendation or a finding, and whose authority or evidence supports it. Where a material condition is uncertain, preserve that uncertainty and how it could be resolved. Cite entries as `<project>:<n>` and code as repository path and line, so the citation is found when the cited entry changes. State an item's current lifecycle state — designed, approved, in field, merged — only in the entry that records it and cite that entry elsewhere, or date the statement.
 
 | Type | Reasoning Focus | Content Must Include |
 |------|----------------|---------------------|
@@ -123,7 +123,7 @@ The status connects open fronts: why each matters, what controls its next step, 
 
 **Status metadata**: Use `/sams-schema`'s **Generic project-status convention** for exact defaults and subject handling. `type: 'project_state'`, `section: 'project-status'`, title `Project status: <project-name>`, normally `foundational: true` and `injection_priority: 'ALWAYS_LOADED'`. Preserve an existing valid subject pair unless correcting a diagnosed defect. Use `verified` only for claims checked against authoritative sources; otherwise retain the supported status and qualifications. A legacy `working_model` status is not selected by this convention; any correction is a separate governed evolution, not automatic migration or normalization.
 
-Supersede for material status-content change, not every metric change; use ordinary update for metadata-only correction. Include affected standing-decision citations when their sources evolve, with checked time advanced only after confirming each line. Unsettled scope goes to the director/user, not into a rule. Use display IDs `<project>:<n>` for the entries the status and backbone rest on; the index reads those citations from stored content even when a model yields to a summary.
+Supersede for material status-content change, not every metric change; use ordinary update for metadata-only correction. Include affected standing-decision citations when their sources are superseded, merged or change status, with checked time advanced only after confirming each line. Unsettled scope goes to the director/user, not into a rule. Use display IDs `<project>:<n>` for the entries the status and backbone rest on; the index reads those citations from stored content even when a model yields to a summary.
 
 Include index feedback in the ordinary request: lines that informed work, needed further entries warranting endorsement, and misleading/stale entries needing correction. **Index-line contribution uses `retrieval_mode: 'context'`**; later retrieval has its own mode. Ratings reflect contribution, not exposure/lease/rank retention; failed pulls stay unrated, <0.1 for wrong/misleading. Ask for a current UTC-minute `startindex-YYYYMMDDTHHMMZ` only for further entries, not those already in the held model in full or summary. State-manager applies Index curation, checks AUDN creation results and verifies the surviving entry/tag: REINFORCE may discard the submitted tag. Useful ratings renew active leases only; ending wins ties, late ratings cannot revive, same-day re-endorsement uses later tag time. Modified-time/`since` listings can surface a tag renewal without content change; do not infer a recent-change event from that. No map/sweep or keep-alive rating.
 
@@ -360,7 +360,7 @@ Task state-manager with:
     on_behalf_of_actor_type: "principal"
     on_behalf_of_actor_id: "Principal-Opus"
   ratings:
-    - entry_id: "statemodel:7"
+    - entry_id: "state-model:7"
       useful_score: 0.9
       retrieval_mode: "context"
       reason: "Core constraint guided entire analysis"

@@ -2322,3 +2322,47 @@ describe('CP-ocp-048 F1 — a native compaction whose kept tail starts at a stor
     });
   }
 });
+
+describe("CP-stm-089 §8 test 12 - an old build's saved cue line survives replay; a new selection renders C4", () => {
+  test('a start saved with an old "source changed" line keeps it on replay and resume; a new selection does not', async () => {
+    // A standing limit whose source was revised in place after the check (the old content cue) and, in the second
+    // round, disputed after it (the C4 status cue).
+    addEntry(40, { title: 'Cited source', content: 'The source claim.', type: 'decision', priority: 'SEARCH_AVAILABLE' });
+    addEntry(3, { title: 'A standing limit', content: '[test-project:40 · checked 2026-01-02T00:00Z]\nThe limit rule.' });
+    db.prepare(`UPDATE state_entries SET section = 'standing-decisions' WHERE entry_id = 'test-project:3'`).run();
+    editEntry(40, 'The source claim, reworded in place.');
+
+    const { handler } = await startedSession('ses_old');
+    const [start] = oc.notices('ses_old', 'context');
+    expect(start.text).toContain('The limit rule.');
+    expect(start.text).not.toContain('source changed after its check time');
+    expect(start.text).not.toMatch(/Source check: [^\n]*40 /);
+    // Stand in for a start an old build saved: the same record carrying the old cue line.
+    const oldLine = 'Source check: test-project:40 — source changed after its check time';
+    const oldText = start.text.replace('<entry id="test-project:3">', `${oldLine}\n<entry id="test-project:3">`);
+    expect(oldText).not.toBe(start.text);
+    oc.db.prepare(`UPDATE part SET data = json_set(data, '$.text', ?) WHERE message_id = ?`).run(oldText, start.id);
+
+    // Ordinary replay in the same process, then resume in a new one: the saved text is reused, never reselected.
+    for (const replayer of [handler, makeHandler(new SessionManager())]) {
+      const callsBefore = oc.storeCalls.length;
+      const { before, output } = await prepare(replayer, 'ses_old');
+      expect(unchanged(before, output)).toBe(true);
+      expect(oc.storeCalls).toHaveLength(callsBefore);
+      expect(JSON.stringify(output.messages)).toContain(oldLine);
+    }
+    expect(oc.notices('ses_old', 'context')).toHaveLength(1);
+
+    // A new selection on this build: no content cue; a later status change renders the C4 form.
+    await startedSession('ses_new_a');
+    expect(oc.notices('ses_new_a', 'context')[0].text).not.toContain('source changed after its check time');
+    const source = entryRowId(40);
+    db.prepare(`UPDATE state_entries SET epistemic_status = 'disputed' WHERE id = ?`).run(source);
+    db.prepare(`INSERT INTO state_history(state_entry_id,sequence_number,field_changed,old_value,new_value,actor_type,change_reason)
+      VALUES (?,99,'epistemic_status','asserted','disputed','agent','status fixture')`).run(source);
+    await startedSession('ses_new_b');
+    const fresh = oc.notices('ses_new_b', 'context')[0].text;
+    expect(fresh).toMatch(/Source check: [^\n]*40 — source became disputed after its check time/);
+    expect(fresh).not.toContain('source changed after its check time');
+  });
+});
