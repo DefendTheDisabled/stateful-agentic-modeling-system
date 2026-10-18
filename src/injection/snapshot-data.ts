@@ -197,7 +197,8 @@ export interface CheckedCitation { address: string; checkedMs: number | null; en
 
 /**
  * CP-stm-089 C4: a current source marks its citing limit only when it is now disputed, eliminated or superseded and
- * its status changed after the check. Content revisions are assimilations, reviewed through the write's citing list.
+ * its status changed after the check. Content revisions are assimilations, reviewed by state-manager's cascade review
+ * (its citation-shaped citer search), not by this cue.
  */
 const FLAGGED_SOURCE_STATUSES = new Set<string>(['disputed', 'eliminated', 'superseded']);
 
