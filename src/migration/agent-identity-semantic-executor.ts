@@ -169,8 +169,13 @@ function loadAuthority(options: ExecuteCp060SemanticOptions): LoadedAuthority {
   const plan = parseStructuredPlan(readRequiredBytes(join(runDir, 'plan.json'), 'plan.json'));
   assertDigest(plan.sha256, options.approvedStructuredPlanSha256, 'approved structured plan');
   const semanticPlanBytes = readRequiredBytes(join(runDir, 'semantic-plan.json'), 'semantic-plan.json');
-  // CP-stm-091 C7.6: a run prepared under an older contract stops here, before strict parsing, with its recorded revision.
-  const historical = historicalCp060Contract(semanticPlanBytes, readRequiredBytes(join(runDir, 'runner-source.json'), 'runner-source.json'));
+  const runnerSourceBytes = readRequiredBytes(join(runDir, 'runner-source.json'), 'runner-source.json');
+  // CP-stm-091 C7.6: a run prepared under an older contract stops here, before strict parsing, with its recorded
+  // revision; the two bytes it reads are first bound to the approved structured plan and semantic-plan digests.
+  assertDigest(sha256ExactBytes(semanticPlanBytes), plan.value.semantic_plan_sha256, 'plan/semantic plan bytes');
+  assertDigest(sha256ExactBytes(semanticPlanBytes), options.approvedSemanticPlanSha256, 'approved semantic plan bytes');
+  assertDigest(sha256ExactBytes(runnerSourceBytes), plan.value.runner_source_sha256, 'plan/runner source bytes');
+  const historical = historicalCp060Contract(semanticPlanBytes, runnerSourceBytes);
   if (historical) throw new Cp060HistoricalContractError(historical);
   const semanticPlan = parseSemanticPlan(semanticPlanBytes);
   assertDigest(semanticPlan.sha256, options.approvedSemanticPlanSha256, 'approved semantic plan');

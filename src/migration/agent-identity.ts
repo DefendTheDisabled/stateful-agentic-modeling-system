@@ -2541,6 +2541,7 @@ const supersedeCoreInputSchema = z.object({
   epistemic_status: z.literal('verified'),
   subject_type: z.literal('agent'),
   subject_id: z.literal(AGENT_IDENTITY_TARGET),
+  foundational: z.literal(true),
   on_behalf_of_session_id: z.string().min(1),
   on_behalf_of_actor_type: z.literal(CP060_DIRECTOR_ACTOR_TYPE),
   on_behalf_of_actor_id: z.literal(CP060_DIRECTOR_ACTOR_ID),
@@ -3805,7 +3806,8 @@ function coreAttribution(plan: SemanticPlan): Omit<SemanticPlan['director_attrib
   };
 }
 
-function compileCoreCalls(plan: SemanticPlan, action: SemanticAction): CompiledCoreCall[] {
+/** Exported for the CP-stm-091 contract tests, which run its real SUPERSEDE field sets (cp091-cp060-contract.test.ts). */
+export function compileCoreCalls(plan: SemanticPlan, action: SemanticAction): CompiledCoreCall[] {
   const attribution = coreAttribution(plan);
   if (action.disposition === 'UPDATE') {
     return [{
@@ -3841,6 +3843,9 @@ function compileCoreCalls(plan: SemanticPlan, action: SemanticAction): CompiledC
         epistemic_status: 'verified',
         subject_type: 'agent',
         subject_id: AGENT_IDENTITY_TARGET,
+        // CP-stm-091 (audit I3): the successor is created foundational, as approved, whatever the predecessor's flag;
+        // the follow-up then changes only its tags, so the history footprint is n + 2 for every admitted predecessor.
+        foundational: true,
         ...attribution,
       },
     }, {
@@ -5182,7 +5187,8 @@ function successorCoreMatchesApproved(
     live.director_session_id === approved.director_session_id;
 }
 
-function successorMatchesRecoverableBase(
+/** Exported for the CP-stm-091 contract tests (cp091-cp060-contract.test.ts). */
+export function successorMatchesRecoverableBase(
   live: SemanticEntryExpectation,
   action: Extract<SemanticAction, { disposition: 'SUPERSEDE' }>,
 ): boolean {
@@ -5657,10 +5663,9 @@ export function verifySemanticDatabase(input: {
           const expectedMetadata = {
             type: { value: 'agent_state', source: 'explicit' },
             injection_priority: { value: 'ALWAYS_LOADED', source: 'explicit' },
-            foundational: {
-              value: action.expected_before.foundational,
-              source: action.expected_before.foundational ? 'preserved' : 're-derived',
-            },
+            // CP-stm-091 (audit I3): the compiled SUPERSEDE call supplies foundational: true, so the successor's
+            // flag is explicit whatever the predecessor's was.
+            foundational: { value: true, source: 'explicit' },
             preserve_until: { value: predecessor?.preserve_until ?? null, source: 'inherited' },
           };
           if (!sameCanonicalJson(call.output.successor_metadata, expectedMetadata)) {

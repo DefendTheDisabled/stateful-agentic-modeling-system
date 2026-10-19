@@ -2617,23 +2617,26 @@ function executeValidationFindingInsert(
     assertValidationFindingTargetActive(db, plan.entryId);
     // CP-stm-091 C5: the target's journaled fields before and after the view INSERT, whose trigger chain
     // (trg_validation_confidence_reduce) halves confidence for a critical/high finding.
-    const target = db.query<{ id: number }, [string]>('SELECT id FROM state_entries WHERE entry_id = ? LIMIT 1').get(plan.entryId)!;
-    const before = readJournalImage(db, target.id);
+    // The internal ID is read as exact decimal text and kept as a bigint: an accepted signed-int64 ID above
+    // Number.MAX_SAFE_INTEGER would otherwise round to a neighbour and journal (or skip) the wrong row.
+    const target = db.query<{ id: string }, [string]>('SELECT CAST(id AS TEXT) AS id FROM state_entries WHERE entry_id = ? LIMIT 1').get(plan.entryId)!;
+    const targetId = BigInt(target.id);
+    const before = readJournalImage(db, targetId);
+    if (!before) throw new Error(`validation finding target ${plan.entryId} has no journal image`);
 
     const result = db.prepare(request.query).run(...(request.params ?? []));
-    const after = readJournalImage(db, target.id);
-    if (before && after) {
-      const finding = db.query<{ severity: string }, [number]>(
-        'SELECT severity FROM validation_findings WHERE state_entry_id = ? ORDER BY id DESC LIMIT 1',
-      ).get(target.id);
-      journalImageChanges(db, {
-        stateEntryId: target.id, before, after, at: journalTimestamp(db),
-        reason: `[VALIDATION_FINDING] severity ${finding?.severity ?? 'unknown'}`,
-        actorType: sessionContext ? 'agent' : 'system',
-        actorId: sessionContext?.agent_name ?? 'unknown',
-        sessionId: sessionContext?.session_id ?? null,
-      });
-    }
+    const after = readJournalImage(db, targetId);
+    if (!after) throw new Error(`validation finding target ${plan.entryId} has no journal image after the INSERT`);
+    const finding = db.query<{ severity: string }, [bigint]>(
+      'SELECT severity FROM validation_findings WHERE state_entry_id = ? ORDER BY id DESC LIMIT 1',
+    ).get(targetId);
+    journalImageChanges(db, {
+      stateEntryId: targetId, before, after, at: journalTimestamp(db),
+      reason: `[VALIDATION_FINDING] severity ${finding?.severity ?? 'unknown'}`,
+      actorType: sessionContext ? 'agent' : 'system',
+      actorId: sessionContext?.agent_name ?? 'unknown',
+      sessionId: sessionContext?.session_id ?? null,
+    });
     const auditId = insertOrdinaryToolWriteLog(
       db,
       plan.audit,

@@ -1054,16 +1054,10 @@ function loadRunAuthority(
     join(runDir, 'rehearsal', 'rehearsal-report.json'),
     'rehearsal PASS report',
   );
-  const reportArtifact = parseRehearsalReport(reportBytes);
-  const canonicalReport = serializeDeterministicJson(reportArtifact.value);
-  if (!Buffer.from(canonicalReport).equals(Buffer.from(reportBytes))) {
-    throw new AgentIdentityValidationError('rehearsal report is not canonical');
-  }
-  if (
-    reportArtifact.value.plan_sha256 !== plan.value.rehearsal_authority_sha256 ||
-    sha256ExactBytes(reportBytes) !== plan.value.rehearsal_report_sha256 ||
-    reportArtifact.value.status !== 'PASS'
-  ) {
+  // CP-stm-091 C7.6: the report is bound by digest before it is parsed. Its nested semantic snapshots follow the
+  // semantic contract version, so a run prepared under an older contract must reach the historical stop below before
+  // the current strict report schema sees it.
+  if (sha256ExactBytes(reportBytes) !== plan.value.rehearsal_report_sha256) {
     throw new AgentIdentityValidationError('rehearsal PASS report does not bind the approved rehearsal authority projection');
   }
   const boundArtifacts: Array<[string, string, string]> = [
@@ -1085,6 +1079,19 @@ function loadRunAuthority(
     readBytes(join(runDir, 'runner-source.json'), 'runner-source.json'),
   );
   if (historical) throw new Cp060HistoricalContractError(historical);
+  // Current contract: the unchanged strict report checks.
+  const reportArtifact = parseRehearsalReport(reportBytes);
+  const canonicalReport = serializeDeterministicJson(reportArtifact.value);
+  if (!Buffer.from(canonicalReport).equals(Buffer.from(reportBytes))) {
+    throw new AgentIdentityValidationError('rehearsal report is not canonical');
+  }
+  if (
+    reportArtifact.value.plan_sha256 !== plan.value.rehearsal_authority_sha256 ||
+    sha256ExactBytes(reportBytes) !== plan.value.rehearsal_report_sha256 ||
+    reportArtifact.value.status !== 'PASS'
+  ) {
+    throw new AgentIdentityValidationError('rehearsal PASS report does not bind the approved rehearsal authority projection');
+  }
   const semanticExecutionInput = parseSemanticExecutionInput(
     readBytes(join(runDir, 'semantic-execution-input.json'), 'semantic-execution-input.json'),
   );
