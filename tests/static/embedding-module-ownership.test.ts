@@ -532,9 +532,10 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // constants interpolated back at the same places, and applyVecSchema's two index vector tables
     // likewise (fresh sqlite_master verified identical, implementation log), plus
     // `ensureIndexTables`, which re-creates those EXISTING tables on a restored database. No new
-    // table, index or trigger. Previous pin e00cbebe….
+    // table, index or trigger. Previous pin e00cbebe…. B3 adds the full-run summary key
+    // (`session_index_last_full_run`) to SESSION_INDEX_PROGRESS_KEYS; B1 pin 7ca5315f….
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('7ca5315f2dd66095512b025d2b4286463630e97b9578496d6fe144e03f17579d');
+      .toBe('cad8a465ec98fb8ef24e8d6a2472e5eb00382360860bd3e868443518f85cc498');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {

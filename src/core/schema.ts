@@ -898,6 +898,7 @@ export const SESSION_INDEX_PROGRESS_KEYS = Object.freeze([
   'session_embedding_cursor_id',
   'session_reconciliation_cursor',
   'session_index_last_run',
+  'session_index_last_full_run',
 ] as const);
 
 /**

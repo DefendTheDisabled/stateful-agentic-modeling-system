@@ -27,7 +27,7 @@ import {
   SESSION_INDEX_PROGRESS_KEYS,
 } from '../../src/core/schema.js';
 import { SESSION_EMBEDDING_CURSOR_KEY, SESSION_EMBEDDING_CURSOR_ID_KEY } from '../../src/session/session-embeddings.js';
-import { SESSION_INDEX_LAST_RUN_KEY } from '../../src/session/session-index-run.js';
+import { SESSION_INDEX_LAST_RUN_KEY, SESSION_INDEX_LAST_FULL_RUN_KEY } from '../../src/session/session-index-run.js';
 import { getStatus } from '../../src/read/status.js';
 
 const VEC_AVAILABLE = (() => {
@@ -90,6 +90,7 @@ function seedProgress(conn: Database): void {
   setMeta(conn, SESSION_EMBEDDING_CURSOR_ID_KEY, JSON.stringify({ t: 1760000000000, id: 'msg_x' }));
   setMeta(conn, 'session_reconciliation_cursor', JSON.stringify({ time_created: 1, message_id: 'msg_a' }));
   setMeta(conn, SESSION_INDEX_LAST_RUN_KEY, JSON.stringify({ outcome: 'complete' }));
+  setMeta(conn, SESSION_INDEX_LAST_FULL_RUN_KEY, JSON.stringify({ outcome: 'error' })); // B3
   setMeta(conn, 'project_name', 'cp086-b1');
 }
 
@@ -128,7 +129,7 @@ afterEach(() => {
 
 describe('CP-stm-086 B1 — ensureIndexTables', () => {
   test('progress keys are the session modules\' own keys', () => {
-    for (const key of [SESSION_EMBEDDING_CURSOR_KEY, SESSION_EMBEDDING_CURSOR_ID_KEY, SESSION_INDEX_LAST_RUN_KEY, 'session_reconciliation_cursor']) {
+    for (const key of [SESSION_EMBEDDING_CURSOR_KEY, SESSION_EMBEDDING_CURSOR_ID_KEY, SESSION_INDEX_LAST_RUN_KEY, SESSION_INDEX_LAST_FULL_RUN_KEY, 'session_reconciliation_cursor']) {
       expect([...SESSION_INDEX_PROGRESS_KEYS] as string[]).toContain(key);
     }
   });
@@ -261,9 +262,14 @@ describe('CP-stm-086 B1 — ensureIndexTables', () => {
     const rebuilding = await report();
     expect(rebuilding.index_tables_recreated).toMatchObject({ at: '2026-10-19T20:00:00.000Z', deferred: [], session_index_reset: true, session_rebuild: 'in_progress' });
     expect(rebuilding.anomalies.some(line => line.startsWith('Index tables re-created at 2026-10-19T20:00:00.000Z'))).toBe(true);
-    const run = (finishedAt: string, outcome: string) => setMeta(db, SESSION_INDEX_LAST_RUN_KEY, JSON.stringify({
-      trigger: 'startup', steps: 'full', finished_at: finishedAt, outcome, drain: { ran: false, write_failed: false, claims_stranded: 0 },
-    }));
+    // A full run writes its summary to both keys (B3); the rebuild completes on the full-run record.
+    const run = (finishedAt: string, outcome: string) => {
+      const summary = JSON.stringify({
+        trigger: 'startup', steps: 'full', finished_at: finishedAt, outcome, drain: { ran: false, write_failed: false, claims_stranded: 0 },
+      });
+      setMeta(db, SESSION_INDEX_LAST_RUN_KEY, summary);
+      setMeta(db, SESSION_INDEX_LAST_FULL_RUN_KEY, summary);
+    };
     run('2026-10-19T20:05:00.000Z', 'deferred_busy');
     expect((await report()).index_tables_recreated).toMatchObject({ session_rebuild: 'in_progress' });
     run('2026-10-19T20:09:00.000Z', 'complete');
@@ -281,6 +287,7 @@ describe('CP-stm-086 B1 — ensureIndexTables', () => {
     expect(result.sessionIndexReset).toBe(false);
     expect(meta(db, SESSION_EMBEDDING_CURSOR_KEY)).toBe('1760000000000');
     expect(meta(db, SESSION_INDEX_LAST_RUN_KEY)).not.toBeNull();
+    expect(meta(db, SESSION_INDEX_LAST_FULL_RUN_KEY)).not.toBeNull(); // B3: reset only with the session table
   });
 
   test('an incomplete session pair is rebuilt whole: rows keyed to a missing partner are dropped', () => {

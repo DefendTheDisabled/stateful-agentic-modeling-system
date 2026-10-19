@@ -1,6 +1,6 @@
 /** CP-stm-084: on-demand integrity/curation observations, with no repair or consumption. */
 import type { Database } from 'bun:sqlite';
-import type { EmbeddingProvider, StatusInput, ProjectStatusReport } from '../types.js';
+import type { EmbeddingProvider, StatusInput, ProjectStatusReport, SessionIndexRunHealth } from '../types.js';
 import { ENTRY_TYPES } from '../types.js';
 import { MAINTENANCE_INTERVAL } from '../constants.js';
 import { startFitStatus } from '../injection/start-fit.js';
@@ -45,7 +45,7 @@ const iso = (time: string | null | undefined): string | null => {
 };
 
 /** The health projection stays small even when the durable summary lists oversized reads. */
-function sessionIndexLastRun(raw: string | null): ProjectStatusReport['session_index']['last_run'] {
+function sessionIndexLastRun(raw: string | null): SessionIndexRunHealth {
   if (raw === null) return 'unknown';
   try {
     const result: unknown = JSON.parse(raw);
@@ -71,13 +71,23 @@ function sessionIndexLastRun(raw: string | null): ProjectStatusReport['session_i
   } catch { return 'unknown'; }
 }
 
+/** A recorded run's failures as anomalies; a drain that did not run establishes nothing either way. */
+function runHealthAnomalies(run: Exclude<SessionIndexRunHealth, 'unknown'>, label: string, anomalies: string[]): void {
+  if (run.outcome !== 'complete') anomalies.push(`${label} outcome: ${run.outcome}`);
+  if (run.drain.ran) {
+    if (run.drain.write_failed) anomalies.push(`${label} failed to write embeddings`);
+    if (run.drain.claims_stranded > 0) anomalies.push(`${label} left ${run.drain.claims_stranded} stranded claims`);
+  }
+}
+
 /**
  * CP-stm-086 B1: the last index-table re-creation (or deferral). An event record: the session
  * rebuild counts as completed only once a full run has completed after it (the batch catch-up
- * runs until no message is left after the cursor).
+ * runs until no message is left after the cursor) - read from the last FULL run (B3), which a
+ * later cleanup-only run cannot replace.
  */
 function indexTablesRecreated(
-  raw: string | null, lastRun: ProjectStatusReport['session_index']['last_run'],
+  raw: string | null, lastFullRun: SessionIndexRunHealth,
 ): ProjectStatusReport['index_tables_recreated'] {
   if (raw === null) return 'none';
   try {
@@ -87,8 +97,8 @@ function indexTablesRecreated(
     const when = typeof at === 'string' ? iso(at) : null;
     if (!when || !Array.isArray(created) || !Array.isArray(deferred) || typeof reset !== 'boolean') return 'unknown';
     const names = (list: unknown[]) => list.filter((table): table is string => typeof table === 'string');
-    const completed = lastRun !== 'unknown' && lastRun.steps === 'full' && lastRun.outcome === 'complete'
-      && lastRun.finished_at !== 'unknown' && lastRun.finished_at >= when;
+    const completed = lastFullRun !== 'unknown' && lastFullRun.steps === 'full' && lastFullRun.outcome === 'complete'
+      && lastFullRun.finished_at !== 'unknown' && lastFullRun.finished_at >= when;
     return {
       at: when,
       created: names(created),
@@ -270,14 +280,15 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
   // Reuse the metadata snapshot already loaded above: no extra statement or query-cache slot.
   const lastRunRaw = value('session_index_last_run'), lastRun = sessionIndexLastRun(lastRunRaw);
   if (lastRun === 'unknown') anomalies.push(`Session-index last run unknown: ${lastRunRaw === null ? 'no record' : 'unreadable record'}`);
-  else {
-    if (lastRun.outcome !== 'complete') anomalies.push(`Last session-index run outcome: ${lastRun.outcome}`);
-    if (lastRun.drain.ran) {
-      if (lastRun.drain.write_failed) anomalies.push('Last session-index run failed to write embeddings');
-      if (lastRun.drain.claims_stranded > 0) anomalies.push(`Last session-index run left ${lastRun.drain.claims_stranded} stranded claims`);
-    }
-  }
-  const recreated = indexTablesRecreated(value('index_tables_recreated'), lastRun);
+  else runHealthAnomalies(lastRun, 'Last session-index run', anomalies);
+  // CP-stm-086 B3: the last FULL run, which only full runs write. A full run writes both keys in one
+  // statement, so equal records are the same run (reported once, above). A different record is
+  // a full run a cleanup-only run has since followed: its failure stays visible. An absent record
+  // (no full run since B3 was deployed, or since a restore) is reported as unknown without an anomaly.
+  const lastFullRunRaw = value('session_index_last_full_run'), lastFullRun = sessionIndexLastRun(lastFullRunRaw);
+  if (lastFullRunRaw !== null && lastFullRun === 'unknown') anomalies.push('Session-index last full run unknown: unreadable record');
+  else if (lastFullRun !== 'unknown' && lastFullRunRaw !== lastRunRaw) runHealthAnomalies(lastFullRun, 'Last full session-index run', anomalies);
+  const recreated = indexTablesRecreated(value('index_tables_recreated'), lastFullRun);
   if (recreated === 'unknown') anomalies.push('Index-table re-creation record unreadable');
   else if (recreated !== 'none') {
     if (recreated.deferred.length > 0) {
@@ -307,7 +318,8 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
     state_entries: { by_embedding_status: stateCounts, complete_without_vector: missing, ...(vectorError ? { vector_error: vectorError } : {}),
       session_numbers_ahead: sessionNumbersAhead, ...(sessionNumbersError ? { session_numbers_error: sessionNumbersError } : {}) },
     maintenance, session_index: { session_embedding_cursor: value('session_embedding_cursor'),
-      session_reconciliation_cursor: value('session_reconciliation_cursor'), by_embedding_status: sessionCounts, last_run: lastRun },
+      session_reconciliation_cursor: value('session_reconciliation_cursor'), by_embedding_status: sessionCounts, last_run: lastRun,
+      last_full_run: lastFullRun },
     index_tables_recreated: recreated,
     notifications, curation: await getMaintenanceCandidates(db), anomalies,
     search: searchStatus(db, local, anomalies),

@@ -13,8 +13,8 @@
  *      The tie-safe cursor (recheck N4, audit C1) never skips a same-millisecond message.
  *   5. Pending drain on the BACKGROUND embedding provider: waits for the drain mutex, loops
  *      until nothing is pending or a pass makes no progress; writes are sliced (N3).
- *   6. Run summary to `project_meta.session_index_last_run` — with debug logging off, the
- *      run's only durable record.
+ *   6. Run summary to `project_meta.session_index_last_run` and, for a full run, also to
+ *      `session_index_last_full_run` (B3) — with debug logging off, the run's only durable record.
  *
  * Stage B adds table re-creation, the sweep and the verifier (steps 1, 3, 4). Stage A does
  * not call reconciliation at all (D16).
@@ -53,6 +53,13 @@ import {
 } from './session-embeddings.js';
 
 export const SESSION_INDEX_LAST_RUN_KEY = 'session_index_last_run';
+
+/**
+ * CP-stm-086 B3: the last FULL run's summary. Written only by full runs, in the same statement as
+ * `session_index_last_run`, so a cleanup-only run - in this window or another - never replaces
+ * it, and a full run's failure stays visible until a later full run records its own outcome.
+ */
+export const SESSION_INDEX_LAST_FULL_RUN_KEY = 'session_index_last_full_run';
 
 /** Oversized reads listed individually in a run summary; all are counted (audit round). */
 export const SESSION_INDEX_OVERSIZED_READS_LISTED = 200;
@@ -179,11 +186,18 @@ function summarizeSlices(stats: SliceStats): SessionIndexRunSummary['slices'] {
 }
 
 function writeSummary(samsDb: Database, summary: SessionIndexRunSummary): void {
-  // Audit S2: a short wait for the lock; the caller retries on busy.
-  withShortBusyWait(samsDb, () => samsDb.query<void, [string, string]>(`
-    INSERT INTO project_meta (key, value, modified_at) VALUES (?, ?, datetime('now'))
-    ON CONFLICT(key) DO UPDATE SET value = excluded.value, modified_at = excluded.modified_at
-  `).run(SESSION_INDEX_LAST_RUN_KEY, JSON.stringify(summary)));
+  const json = JSON.stringify(summary);
+  // Audit S2: a short wait for the lock; the caller retries on busy. B3: a full run writes both
+  // keys in ONE statement, so they never disagree about it; a cleanup-only run writes only the first.
+  withShortBusyWait(samsDb, () => (summary.steps === 'full'
+    ? samsDb.query<void, [string, string, string, string]>(`
+      INSERT INTO project_meta (key, value, modified_at) VALUES (?, ?, datetime('now')), (?, ?, datetime('now'))
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, modified_at = excluded.modified_at
+    `).run(SESSION_INDEX_LAST_RUN_KEY, json, SESSION_INDEX_LAST_FULL_RUN_KEY, json)
+    : samsDb.query<void, [string, string]>(`
+      INSERT INTO project_meta (key, value, modified_at) VALUES (?, ?, datetime('now'))
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, modified_at = excluded.modified_at
+    `).run(SESSION_INDEX_LAST_RUN_KEY, json)));
 }
 
 /** The run's back-off is spent: stop and leave the rest to the next trigger. */
