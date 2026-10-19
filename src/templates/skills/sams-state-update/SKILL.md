@@ -4,7 +4,7 @@ description: "Recognize and synthesize state-worthy understanding for persistenc
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Partner-Opus 2026-10-24T19:28-05:00 — Build N composition: CP-stm-098 (maintenance by default runs without a per-operation approval prompt; directors task state-manager with evidence; corrections it cannot justify or that would cross a user decision go to the user); CP-stm-099 (a rating of an entry found by search gives that page's search_ref and who used the entry, in the reason).
+Edited by: Partner-Opus 2026-10-24T19:28-05:00 — Build N composition: CP-stm-098 (maintenance by default runs without a per-operation approval prompt; directors task state-manager with evidence; corrections it cannot justify or that would cross a user decision go to the user); CP-stm-099 (a rating of an entry found by search gives that page's search_ref and who used the entry, in the reason); CP-stm-090 U2-C (ratings follow the subject across supersede and merge; when to ask for different_subject; a rating counts for the successors that continue its subject).
 
 ## Purpose
 

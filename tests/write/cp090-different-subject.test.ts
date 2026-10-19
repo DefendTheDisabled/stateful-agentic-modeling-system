@@ -1,14 +1,16 @@
 /**
  * CP-stm-090 B-D (8 T-B13, with T-B5's write-path half): the different-subject declaration at sams_supersede and
- * sams_merge. true writes `subject_continuity: 'different'` and reports subject_continues false; false or omitted
- * writes nothing and reports true; a non-boolean is refused before any write by the native tool and the scaffold; a
- * misspelled key is refused by the native wrapper. A later sams_update keeps the flag; a later successor does not
- * inherit it.
+ * sams_merge. true writes `subject_continuity: 'different'` and reports subject_continues false; explicit false reports
+ * true; omission preserves the default output shape and has no `subject_continues` field. Neither false nor omission
+ * writes anything. A non-boolean is refused before any write by the native tool and the scaffold; a misspelled key is
+ * refused by the native wrapper. A later sams_update keeps the flag; a later successor does not inherit it, so the cut
+ * stays on the edge where it was declared, also when older builds update, supersede or merge (audit S4).
  * Author: Partner-Opus 2026-10-19 (ses_eae5758c2ffe5Tn7J1JtWB2Wh9)
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import { fixture, seed, body, snapshot, tools, ctx, UUID } from '../fixtures/cp084.js';
+import { readCarriedRatings, readSnapshotData } from '../../src/injection/snapshot-data.js';
 import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { SUPERSEDE_DESCRIPTION, SUPERSEDE_DIFFERENT_SUBJECT_DESCRIPTION, MERGE_DIFFERENT_SUBJECT_DESCRIPTION } from '../../src/plugin/tools.js';
 import type { SessionContext } from '../../src/types.js';
@@ -101,6 +103,55 @@ describe('T-B13 sams_merge', () => {
     await expect(scaffold('sams_merge').handler({ content: 'x'.repeat(40), source_entry_ids: [a, b], different_subject: 'yes' }))
       .rejects.toThrow('different_subject');
     expect(snapshot(db)).toBe(before);
+  });
+});
+
+describe('older writers keep a declared cut on its original edge (audit S4; T-W11 declaration half)', () => {
+  // A build before U2-C has no different_subject field. Its sams_update, sams_supersede and sams_merge execute the same
+  // statements as this build's with the field omitted: 06dbba6 -> U2-C adds to src/write/tools.ts only the boolean
+  // check, the metadata key written when the field is true and the optional output field. The implementation audit ran
+  // the real 06dbba6 functions on shared copies (flag-compat); this sequence keeps that evidence in the suite.
+  const id = (entry: string) => (db.query('SELECT id FROM state_entries WHERE entry_id = ?').get(entry) as { id: number }).id;
+  const rate = (entry: string, at: string, score: number) => db.prepare(`INSERT INTO retrieval_feedback(state_entry_id,
+    session_id, retrieval_mode, useful_score, created_at, feedback_actor_type) VALUES (?, 's', 'context', ?, ?, 'agent')`)
+    .run(id(entry), score, at);
+  const update = async (entry: string, title: string) => {
+    const result = JSON.parse(await tools(db).sams_update.execute({ entry_id: entry, version: body(db, entry).version,
+      title, reason: 'cp090 test' } as never, ctx));
+    expect(result.error).toBeUndefined();
+  };
+  /** A -> B (declared different when `declare`), two updates of B, then an undeclared B -> C and an undeclared merge of C and D. */
+  async function chain(declare: boolean) {
+    const a = seed(db, 1); const d = seed(db, 2); // both seeded before any tool allocates an ID
+    rate(a, '2026-10-01 10:00:00', 0.9);
+    const b = (await supersede({ entry_id: a, ...(declare ? { different_subject: true } : {}) })).new_entry_id;
+    rate(b, '2026-10-02 10:00:00', 0.8);
+    await update(b, 'A refined title'); // this build's update
+    await update(b, 'An older build refines it again'); // an older build's update runs the same statement
+    const c = (await supersede({ entry_id: b })).new_entry_id; // an older build's supersede: no declaration field
+    rate(c, '2026-10-03 10:00:00', 0.7);
+    rate(d, '2026-10-04 10:00:00', 0.6);
+    const m = (await merge({ source_entry_ids: [c, d] })).new_entry_id; // an older build's merge
+    const view = readCarriedRatings(db, readSnapshotData(db, new Date(Date.now() + 86_400_000).toISOString()));
+    return { b, c, d, m, scores: (entry: string) => (view.get(id(entry)) ?? []).map(event => event.score) };
+  }
+
+  test('a cut declared at B survives two updates; the later supersede and merge do not copy it; carry stops at B', async () => {
+    const { b, c, d, m, scores } = await chain(true);
+    expect(metadata(b).subject_continuity).toBe('different');
+    expect(metadata(c)).not.toHaveProperty('subject_continuity');
+    expect(metadata(m)).not.toHaveProperty('subject_continuity');
+    expect(metadata(m).merge_sources).toEqual([c, d]);
+    // Retired versions keep the ratings they received; the current merged entry holds the subject's carried list.
+    expect(scores(b)).toEqual([0.8]);
+    expect(scores(c)).toEqual([0.7]);
+    expect(scores(m)).toEqual([0.8, 0.7, 0.6]);
+  });
+
+  test('confusable: the same sequence without the declaration carries A\'s rating to the merged entry', async () => {
+    const { b, m, scores } = await chain(false);
+    expect(metadata(b)).not.toHaveProperty('subject_continuity');
+    expect(scores(m)).toEqual([0.9, 0.8, 0.7, 0.6]);
   });
 });
 

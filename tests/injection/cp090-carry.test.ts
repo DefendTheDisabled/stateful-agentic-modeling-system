@@ -201,6 +201,31 @@ describe('T-B14 temporal bounds: events at or before selection; edges follow the
   });
 });
 
+describe('D14 event times: production reads stored times as UTC, with their full precision (audit S4)', () => {
+  // Report 70's hook parses an offset-less ISO time as machine-local and truncates digits below the millisecond;
+  // production keeps eventTimeMs. Every stored feedback time today is SQLite's second-resolution UTC text, on which
+  // the two agree; G-CARRY fails on any actual divergence. These controls pin the production side.
+  const utc = Date.UTC(2026, 9, 1, 12, 0, 0);
+  test('SQLite UTC text, a Z time and an explicit-offset time give one instant, in the carried and the own view', () => {
+    const a = row({ retired: true });
+    rate(a, '2026-10-01 12:00:00', 0.8); rate(a, '2026-10-01T12:00:00Z', 0.7); rate(a, '2026-10-01T17:00:00+05:00', 0.6);
+    const b = row({ supersedes: a });
+    expect(carried().get(b)!.map(event => event.at)).toEqual([utc, utc, utc]);
+    expect(own().get(a)!.map(event => event.at)).toEqual([utc, utc, utc]);
+  });
+
+  test('confusable: an offset-less ISO time is read as UTC, not local; a sub-millisecond fraction is kept, not truncated', () => {
+    const a = row({ retired: true });
+    rate(a, '2026-10-01T12:00:00', 0.8); rate(a, '2026-10-01T12:00:00.123456Z', 0.7);
+    const b = row({ supersedes: a });
+    const [offsetless, fraction] = carried().get(b)!.map(event => event.at);
+    expect(offsetless).toBe(utc);
+    if (new Date(utc).getTimezoneOffset() !== 0) expect(offsetless).not.toBe(new Date('2026-10-01T12:00:00').getTime());
+    expect(Math.abs(fraction - (utc + 123.456))).toBeLessThan(0.01);
+    expect(fraction).not.toBe(utc + 123);
+  });
+});
+
 describe('T-B10 with no edge the carried view is the own view; the composer switch selects it', () => {
   test('no edges: deep-equal to readRatings, inactive-type keys included; carry on and off render identically', async () => {
     const plain = row(); rate(plain, '2026-10-03 10:00:00', 0.8); rate(plain, '2026-10-03 10:00:00', 0.5);
