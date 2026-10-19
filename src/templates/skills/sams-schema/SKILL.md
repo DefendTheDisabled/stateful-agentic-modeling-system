@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-10-19T03:13-05:00 — CP-stm-090 U1: legacy scoring columns are no longer written automatically; transition recording retired (table kept); Rating Effects table rewritten.
+Edited by: Partner-Opus 2026-10-19T14:38-05:00 — CP-stm-091: state_history records every state field each write changes (summary, metadata and retirement fields included); bookkeeping columns excluded; codec and per-build completeness stated.
 
 ## Purpose
 
@@ -57,8 +57,8 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 | Column | Notes |
 |--------|-------|
 | `state_entry_id` | FK → state_entries(id) |
-| `field_changed` | Which field was modified |
-| `old_value` / `new_value` | Before/after values |
+| `field_changed` | Which field was modified. From CP-stm-091 every write records every state field it changes, including the summary and metadata a content edit rewrites and the priority, confidence, status and validity fields set when an entry is superseded or merged. Bookkeeping columns (vectors, embedding status, hashes, token estimates, version, modified_at, counters) are not recorded except by `sams_sql` maintenance edits. Older builds, including windows still running them, can write incomplete history; completeness is per writing build, not the time a config is repointed. |
+| `old_value` / `new_value` | Before/after values as text; NULL is the text `null`, except that maintenance edits record an old NULL as SQL NULL, and a literal `null` in a nullable text field cannot be told from NULL. An entry's first `content` row, with old value NULL, records its creation. All rows of one write share one `created_at`. |
 | `change_reason` | Why the change was made |
 | `actor_type` / `actor_id` / `session_id` | Attribution |
 | `sequence_number` | Per-entry ordering. UNIQUE(state_entry_id, sequence_number) |

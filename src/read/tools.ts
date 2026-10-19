@@ -42,6 +42,7 @@ import { SqlSecurityError, SqlExecutionError, ValidationError } from '../errors.
 import { resolveRegisteredReadProject, openRegisteredReadDb } from '../core/federation.js';
 import { findReplacement } from '../core/replacement.js';
 import { samsDebug } from '../core/debug.js';
+import { readJournalImage, journalTimestamp, journalImageChanges, type JournalImage } from '../write/history.js';
 import {
   MIGRATION_MANIFEST_MAX_UTF8_BYTES,
   parseCanonicalMigrationManifestV1Json,
@@ -2139,6 +2140,13 @@ function appendStateEntryMaintenanceAudit(
   const placeholders = ids.map(() => '?').join(',');
   db.prepare(`UPDATE state_entries SET version = version + 1, modified_at = datetime('now') WHERE id IN (${placeholders})`).run(...ids);
   const afterImage = captureStateEntryAfterImage(db, policy, ids);
+  // CP-stm-091 C6: one timestamp for the write's rows, read after its last state statement.
+  const at = journalTimestamp(db);
+  // CP-stm-091 C6: setting invalid_at fires state_entries_archive_on_supersede, which demotes priority to ARCHIVE.
+  // Compare the union of written and trigger columns, so a statement writing both journals priority once.
+  const compareColumns = policy.writtenColumns.includes('invalid_at') && !policy.writtenColumns.includes('injection_priority')
+    ? [...policy.writtenColumns, 'injection_priority']
+    : policy.writtenColumns;
   const afterById = new Map(afterImage.exactTargetIds.map((id, index) => [
     id,
     {
@@ -2152,8 +2160,8 @@ function appendStateEntryMaintenanceAudit(
   const historyInsert = db.prepare(`
     INSERT INTO state_history (
       state_entry_id, sequence_number, field_changed, old_value, new_value,
-      change_reason, actor_type, actor_id, session_id
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      change_reason, actor_type, actor_id, session_id, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const auditInsert = db.prepare(`
     INSERT INTO write_audit_log (
@@ -2180,15 +2188,14 @@ function appendStateEntryMaintenanceAudit(
       );
     }
     const beforeStorageClasses = beforeImage.writtenStorageClasses[index];
-    const changes = policy.writtenColumns.flatMap(col => {
+    const changes = compareColumns.flatMap(col => {
       const oldValue = before[col] ?? null;
       const newValue = afterRecord.row[col] ?? null;
-      if (exactAuditValuesEqual(
-        oldValue,
-        newValue,
-        beforeStorageClasses[col],
-        afterRecord.storageClasses[col],
-      )) return [];
+      const unchanged = policy.writtenColumns.includes(col)
+        ? exactAuditValuesEqual(oldValue, newValue, beforeStorageClasses[col], afterRecord.storageClasses[col])
+        // A trigger-made column is compared as text; both images are full SELECT * rows.
+        : (oldValue === null ? null : String(oldValue)) === (newValue === null ? null : String(newValue));
+      if (unchanged) return [];
       return [{ col, oldValue, newValue }];
     });
     let seq = changes.length > 0 ? nextStateHistorySequence(db, id) : 1n;
@@ -2214,12 +2221,53 @@ function appendStateEntryMaintenanceAudit(
         actorType,
         actorId,
         sessionId,
+        at,
       );
       historyRows += 1;
     }
     auditInsert.run(id, `[MAINTENANCE_EDIT] ${input.reason}`, actorType, actorId, sessionId);
   }
   return historyRows;
+}
+
+/**
+ * CP-stm-091 C6b: a maintenance INSERT into base validation_findings fires trg_validation_confidence_reduce on its
+ * referenced current entry. Maintenance admits one explicit VALUES tuple, so there is zero or one target, taken
+ * with exact int64 identity from the validated state-reference plan.
+ */
+function maintenanceValidationTargets(policy: MaintenancePolicy): bigint[] {
+  if (policy.targetTable !== 'validation_findings' || policy.stmtType !== 'INSERT') return [];
+  const targets = new Map<string, bigint>();
+  for (const ref of policy.stateRefPlan.statementRefs) {
+    if (ref.column !== 'state_entry_id' || ref.value === null) continue;
+    const id = typeof ref.value === 'bigint' ? ref.value : exactSignedInt64Reference(ref.value, 'validation_findings.state_entry_id');
+    targets.set(id.toString(10), id);
+  }
+  return [...targets.values()];
+}
+
+/** Journal what the validation trigger changed on each captured target; returns the history rows written. */
+function journalMaintenanceValidationTargets(
+  db: Database,
+  input: MaintenanceSqlInput,
+  sessionContext: SessionContext | null | undefined,
+  captured: Array<{ id: bigint; before: JournalImage | null }>,
+): number {
+  if (captured.length === 0) return 0;
+  const at = journalTimestamp(db);
+  let rows = 0;
+  for (const { id, before } of captured) {
+    const after = readJournalImage(db, id);
+    if (!before || !after) continue;
+    rows += journalImageChanges(db, {
+      stateEntryId: id, before, after, at,
+      reason: `[MAINTENANCE_EDIT] ${input.reason}`,
+      actorType: sessionContext ? 'agent' : 'system',
+      actorId: sessionContext?.agent_name ?? 'unknown',
+      sessionId: sessionContext?.session_id ?? null,
+    }).length;
+  }
+  return rows;
 }
 
 function buildMaintenanceSideEffects(
@@ -2302,6 +2350,9 @@ export function executeMaintenanceSQL(
     // pre-transaction check and the write. Any failure throws and rolls back with zero effect.
     assertStateEntryTargetsActive(policy, beforeRows);
     assertStateReferencesActive(db, policy, beforeImage.exactReferenceRows, federationDb);
+    // CP-stm-091 C6b: images of a validation INSERT's target, after revalidation and before the trigger-bearing DML.
+    const validationTargets = maintenanceValidationTargets(policy)
+      .map(id => ({ id, before: readJournalImage(db, id) }));
     // DD-13 (Finding E): for INSERT the logical-row count is the target-table COUNT delta, captured
     // inside BEGIN IMMEDIATE immediately before the INSERT. policy.targetTable is already validated
     // against MAINTENANCE_ALLOWED_TABLES (safe to interpolate). Trigger-immune: the only AFTER-INSERT
@@ -2347,7 +2398,8 @@ export function executeMaintenanceSQL(
       );
     }
 
-    const historyRows = appendStateEntryMaintenanceAudit(db, input, policy, sessionContext, beforeImage);
+    const historyRows = appendStateEntryMaintenanceAudit(db, input, policy, sessionContext, beforeImage)
+      + journalMaintenanceValidationTargets(db, input, sessionContext, validationTargets);
     if (result.changes > 0) incrementBackupChangeCounter(db);
     const sideEffects = buildMaintenanceSideEffects(input, policy, beforeRows, 'committed', {
       state_history_rows: historyRows,
@@ -2563,8 +2615,25 @@ function executeValidationFindingInsert(
     inTransaction = true;
     // Re-select the SAME id inside the transaction before the trigger chain can run.
     assertValidationFindingTargetActive(db, plan.entryId);
+    // CP-stm-091 C5: the target's journaled fields before and after the view INSERT, whose trigger chain
+    // (trg_validation_confidence_reduce) halves confidence for a critical/high finding.
+    const target = db.query<{ id: number }, [string]>('SELECT id FROM state_entries WHERE entry_id = ? LIMIT 1').get(plan.entryId)!;
+    const before = readJournalImage(db, target.id);
 
     const result = db.prepare(request.query).run(...(request.params ?? []));
+    const after = readJournalImage(db, target.id);
+    if (before && after) {
+      const finding = db.query<{ severity: string }, [number]>(
+        'SELECT severity FROM validation_findings WHERE state_entry_id = ? ORDER BY id DESC LIMIT 1',
+      ).get(target.id);
+      journalImageChanges(db, {
+        stateEntryId: target.id, before, after, at: journalTimestamp(db),
+        reason: `[VALIDATION_FINDING] severity ${finding?.severity ?? 'unknown'}`,
+        actorType: sessionContext ? 'agent' : 'system',
+        actorId: sessionContext?.agent_name ?? 'unknown',
+        sessionId: sessionContext?.session_id ?? null,
+      });
+    }
     const auditId = insertOrdinaryToolWriteLog(
       db,
       plan.audit,

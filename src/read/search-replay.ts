@@ -121,6 +121,11 @@ export function buildSearchReplay(db: Database, asOf: string, requestedAsOf = as
         projection.epistemic_status = supersession.old_value;
         projection.confidence = Math.min(1, row.confidence / CONFIDENCE_CONTRADICTION_FACTOR);
         projection.rules.push(1); trace.rule_counts.rule1++;
+      } else if (supersession && mergeReplacementIds(db, row.id).length > 0) {
+        // CP-stm-091 C8: journaled retirement. A merge by a CP-stm-091 build journals the source's status
+        // row; restore status from it exactly. Merge never changes a source's confidence, so the stored value stands.
+        projection.epistemic_status = supersession.old_value;
+        projection.rules.push(1); trace.rule_counts.rule1++;
       } else if (!supersession && mergeReplacementIds(db, row.id).length > 0) {
         projection.epistemic_status = 'asserted';
         projection.uncertain_status = true;

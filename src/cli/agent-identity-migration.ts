@@ -27,6 +27,8 @@ import {
   SnapshotsManifestSchema,
   AgentIdentityConflictError,
   AgentIdentityValidationError,
+  historicalCp060Contract,
+  Cp060HistoricalContractError,
   applyProjectIdentity,
   buildStructuredPlan,
   captureCp060LogicalInventory,
@@ -181,7 +183,8 @@ export type AgentIdentityCliCommand = PrepareCommand | ApplyCommand | VerifyComm
 
 export interface AgentIdentityCliResult {
   command: AgentIdentityCliCommand['command'];
-  status: 'PASS';
+  /** HISTORICAL_CONTRACT (CP-stm-091 C7.6): a pre-v3 run, verifiable only at its recorded revision; neither PASS nor FAIL. */
+  status: 'PASS' | 'HISTORICAL_CONTRACT';
   details: unknown;
 }
 
@@ -1074,6 +1077,14 @@ function loadRunAuthority(
   for (const [expected, actual, label] of boundArtifacts) {
     if (expected !== actual) throw new AgentIdentityValidationError(`run ${label} differs from final plan binding`);
   }
+  // CP-stm-091 C7.6: once the run's bytes are bound, and before any versioned artifact is strictly parsed, a run
+  // prepared under an older semantic contract stops with its recorded runner revision. verify() reports it as
+  // HISTORICAL_CONTRACT; apply and rollback refuse with the same typed error.
+  const historical = historicalCp060Contract(
+    readBytes(join(runDir, 'semantic-plan.json'), 'semantic-plan.json'),
+    readBytes(join(runDir, 'runner-source.json'), 'runner-source.json'),
+  );
+  if (historical) throw new Cp060HistoricalContractError(historical);
   const semanticExecutionInput = parseSemanticExecutionInput(
     readBytes(join(runDir, 'semantic-execution-input.json'), 'semantic-execution-input.json'),
   );
@@ -2170,7 +2181,14 @@ async function rollback(command: RollbackCommand): Promise<AgentIdentityCliResul
 }
 
 async function verify(command: VerifyCommand): Promise<AgentIdentityCliResult> {
-  const authority = loadRunAuthority(command.plan, command.approvedPlanSha256);
+  let authority: RunAuthority;
+  try {
+    authority = loadRunAuthority(command.plan, command.approvedPlanSha256);
+  } catch (error) {
+    // CP-stm-091 C7.6: neither PASS nor FAIL, and no verify artifact is written.
+    if (error instanceof Cp060HistoricalContractError) return { command: 'verify', status: 'HISTORICAL_CONTRACT', details: error.contract };
+    throw error;
+  }
   const plan = authority.plan.value;
   if (command.stage === 'full') {
     const semanticPlanBytes = readBytes(command.semanticPlan!, 'semantic-plan.json');
@@ -2351,9 +2369,22 @@ function assertAgentIdentityInternalTestCommand(
   }
   if (!existsSync(command.plan)) return;
 
-  const authority = loadRunAuthority(command.plan, command.approvedPlanSha256, {
-    validateLiveFileIdentities: false,
-  });
+  let authority: Pick<RunAuthority, 'runDir' | 'plan' | 'targets'>;
+  try {
+    authority = loadRunAuthority(command.plan, command.approvedPlanSha256, {
+      validateLiveFileIdentities: false,
+    });
+  } catch (error) {
+    if (!(error instanceof Cp060HistoricalContractError)) throw error;
+    // CP-stm-091 C7.6: loadRunAuthority stops a historical run after its plan digest and run bindings are checked.
+    // It must still be a fixture run before this authority dispatches the command that reports the refusal.
+    const runDir = realpathSync.native(dirname(command.plan));
+    authority = {
+      runDir,
+      plan: parseStructuredPlan(readBytes(command.plan, 'plan.json')),
+      targets: parseTargetsManifest(readBytes(join(runDir, 'targets.json'), 'run targets.json')),
+    };
+  }
   assertInternalFixturePath(fixtureRoot, authority.runDir, 'internal test run directory');
   assertCp060FixtureOnlyAuthority({
     plan: authority.plan.value,
