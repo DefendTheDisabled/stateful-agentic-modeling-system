@@ -1503,10 +1503,16 @@ export async function indexSessionPart(options: {
     });
     ftsIndexed = indexed.ftsIndexed;
 
-    // Async vec0 embedding (fire-and-forget, outside transaction per HM-02-001)
-    if (embeddingProvider && vecAvailable && ftsIndexed > 0) {
+    // Async vec0 embedding (fire-and-forget, outside transaction per HM-02-001). CP-stm-086 B2:
+    // the drain waits for the mutex if another drain holds it, then claims this message's own
+    // rows while they are pending (including rows an earlier, failed drain of this message
+    // left pending), re-checking the hook's gate after the wait.
+    if (embeddingProvider && vecAvailable && indexed.embeddedQueued) {
       // Don't await — fire and forget
-      embedPendingChunks(samsDb, embeddingProvider, ftsIndexed).catch((err) => {
+      embedPendingChunks(samsDb, embeddingProvider, indexed.rowIds.length, undefined, {
+        rowIds: indexed.rowIds,
+        eligible: options.eligible,
+      }).catch((err) => {
         samsDebug.warn('session-embeddings', 'Async embedding failed (non-fatal)', {
           error: err instanceof Error ? err.message : String(err),
         });
@@ -1869,26 +1875,70 @@ async function acquireEmbeddingMutexWaiting(): Promise<void> {
 }
 
 /**
- * Embed pending session message chunks into vec0 (async helper, batched — CP-025).
- * Processes recently-added rows with embedding_status='pending'.
- * Uses mutex to prevent concurrent invocations and batch embedding for throughput.
+ * Embed pending session message chunks into vec0 (async helper, batched — CP-025): one pass
+ * under the per-process drain mutex. Returns the vectors committed.
+ *
+ * CP-stm-086 B2: a call that finds the mutex held WAITS for it (FIFO, the same queue the
+ * background drain uses) instead of returning 0. Real time used to skip there, and the later
+ * drains claim the newest pending rows first, so a skipped message's rows could stay `pending`
+ * for hours (6 such messages in the 2026-10-19 post-merge watch). The wait is an await — no lock
+ * or transaction is held across it. After it, a disposed caller stops before any database access:
+ * `slicer` aborts (SliceAbortedError), and `options.eligible` (the real-time hook's gate) returning
+ * false ends the call quietly, leaving the rows `pending` for a later drain.
+ *
+ * `options.rowIds`: claim exactly these rows (the ones the caller's write produced, while still
+ * `pending`), in passes of at most EMBEDDING_MAX_BATCH_SIZE, instead of the newest `limit` pending
+ * rows. A waiter that claimed the newest rows could take another writer's rows and leave its own,
+ * so every written row is claimed by the drain of the write that produced it. A failed or busy
+ * pass leaves its rows `pending` for the next drain, as before.
  */
 export async function embedPendingChunks(
   samsDb: Database,
   embeddingProvider: EmbeddingProvider,
   limit: number,
   slicer?: SliceController,
+  options?: { rowIds?: readonly number[]; eligible?: () => boolean },
 ): Promise<number> {
-  if (embeddingInProgress) {
-    samsDebug.debug('session-embeddings', 'embedPendingChunks already in progress — skipping');
-    return 0;
+  const waits = embeddingInProgress;
+  if (waits) {
+    slicer?.pause(); // the mutex wait frees the thread
+    await acquireEmbeddingMutexWaiting();
+  } else {
+    embeddingInProgress = true;
   }
-
-  embeddingInProgress = true;
   try {
-    return (await _embedPendingChunksInner(samsDb, embeddingProvider, limit, slicer)).embedded;
+    if (waits) slicer?.resume(); // throws if aborted while waiting, before any database access
+    const rowIds = options?.rowIds;
+    if (!rowIds) {
+      if (!stillEligible(options?.eligible)) return 0;
+      return (await _embedPendingChunksInner(samsDb, embeddingProvider, limit, slicer)).embedded;
+    }
+    let embedded = 0;
+    for (let start = 0; start < rowIds.length; start += EMBEDDING_MAX_BATCH_SIZE) {
+      if (!stillEligible(options?.eligible)) {
+        samsDebug.debug('session-embeddings', 'Real-time drain stopped: no longer eligible', { rows: rowIds.length - start });
+        break;
+      }
+      const ids = rowIds.slice(start, start + EMBEDDING_MAX_BATCH_SIZE);
+      const pass = await _embedPendingChunksInner(samsDb, embeddingProvider, ids.length, slicer, undefined, ids);
+      embedded += pass.embedded;
+      // A chunk that claimed nothing (its rows were already claimed or written) does not stop the
+      // rest; a busy, rolled-back or all-null pass does, leaving the later chunks `pending`.
+      if (pass.busy || pass.writeFailed || pass.allNull) break;
+    }
+    return embedded;
   } finally {
     releaseEmbeddingMutex();
+  }
+}
+
+/** A caller's eligibility gate (the real-time hook's), failing closed when it throws. */
+function stillEligible(eligible: (() => boolean) | undefined): boolean {
+  if (!eligible) return true;
+  try {
+    return eligible();
+  } catch {
+    return false;
   }
 }
 
@@ -1987,6 +2037,8 @@ interface PendingPassResult {
   busy?: boolean;
   /** Claims left `in_progress` because they could not be released (GPT audit 3). */
   stranded?: number;
+  /** CP-stm-086 B2: the provider returned no vector for any claimed row (claims released). */
+  allNull?: boolean;
 }
 
 async function _embedPendingChunksInner(
@@ -1995,6 +2047,8 @@ async function _embedPendingChunksInner(
   limit: number,
   slicer?: SliceController,
   backoff?: BusyBackoff,
+  /** CP-stm-086 B2: claim exactly these rows (still `pending`), not the newest `limit`. */
+  claimIds?: readonly number[],
 ): Promise<PendingPassResult> {
   const batchSize = Math.min(limit, EMBEDDING_MAX_BATCH_SIZE);
 
@@ -2007,16 +2061,23 @@ async function _embedPendingChunksInner(
   // busy nothing is claimed and the pass reports `busy` (the rows stay pending).
   let claimedRows: Array<{ id: number }>;
   try {
-    claimedRows = withShortBusyWait(samsDb, () => samsDb.prepare(`
-      UPDATE session_message_embeddings SET embedding_status = 'in_progress'
-      WHERE id IN (
-        SELECT id FROM session_message_embeddings
+    claimedRows = withShortBusyWait(samsDb, () => (claimIds
+      ? samsDb.prepare(`
+        UPDATE session_message_embeddings SET embedding_status = 'in_progress'
         WHERE embedding_status = 'pending'
-        ORDER BY id DESC
-        LIMIT ?
-      )
-      RETURNING id
-    `).all(batchSize) as Array<{ id: number }>);
+          AND id IN (SELECT value FROM json_each(?))
+        RETURNING id
+      `).all(JSON.stringify(claimIds.slice(0, batchSize)))
+      : samsDb.prepare(`
+        UPDATE session_message_embeddings SET embedding_status = 'in_progress'
+        WHERE id IN (
+          SELECT id FROM session_message_embeddings
+          WHERE embedding_status = 'pending'
+          ORDER BY id DESC
+          LIMIT ?
+        )
+        RETURNING id
+      `).all(batchSize)) as Array<{ id: number }>);
   } catch (err) {
     if (isSqliteBusy(err)) return { embedded: 0, writeFailed: false, busy: true };
     throw err;
@@ -2067,7 +2128,7 @@ async function _embedPendingChunksInner(
     samsDebug.warn('session-embeddings', 'Batch embedding failed — rows reset to pending', {
       count: rowsWithContent.length, stranded,
     });
-    return { embedded: 0, writeFailed: false, stranded: stranded + noContentStranded };
+    return { embedded: 0, writeFailed: false, stranded: stranded + noContentStranded, allNull: true };
   }
 
   // CP-stm-086 D10 + recheck N3: content-bound writes, committed and yielded in slices.
