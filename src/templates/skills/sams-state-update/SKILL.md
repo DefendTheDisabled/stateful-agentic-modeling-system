@@ -4,7 +4,7 @@ description: "Recognize and synthesize state-worthy understanding for persistenc
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Partner-Opus 2026-10-19T03:13-05:00 — CP-stm-090 U1: the ratings table states what a rating records now (a feedback row and, at 0.4 or above, co-activation); retired strength, utility and decay effects removed.
+Edited by: Partner-Opus 2026-10-19T03:14-05:00 — CP-stm-090 U2-N: below 0.1 means used and misled or wrong in this use; unhelpful pulls stay unrated; such a rating no longer ends an endorsement; give the reason.
 
 ## Purpose
 

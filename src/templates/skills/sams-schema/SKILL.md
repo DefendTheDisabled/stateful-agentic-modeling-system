@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-10-19T03:13-05:00 — CP-stm-090 U1: legacy scoring columns are no longer written automatically; transition recording retired (table kept); Rating Effects table rewritten.
+Edited by: Partner-Opus 2026-10-19T03:14-05:00 — CP-stm-090 U2-N: Rating Effects - a rating below 0.4 renews nothing and no longer ends an index endorsement.
 
 ## Purpose
 
