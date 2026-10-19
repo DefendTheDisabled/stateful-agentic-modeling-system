@@ -108,29 +108,14 @@ for (const index of [150, 50, 100]) {
       compact_summary_source: 'content_passthrough', supersession_source: result.old_entry_id, ...provenance(index),
     });
   });
-  for (const score of [0.8, 0.2]) test(`[${label} T-H1] remote rating ${score} caller ${index} uses target default decay and clock`, () => {
+  for (const score of [0.8, 0.2, 0]) test(`[CHANGE CP-stm-090] remote rating ${score} caller ${index} writes its feedback row in the target and no coordinate or counter`, () => {
     const id = ratedSeed(), before = body(target.db, id), result = rate(id, score, context(index)), row = body(target.db, id);
-    expect(row.last_twu_session_index).toBe(100);
-    expect(row.twu).toBeCloseTo(10 * Math.exp(-CONFIG_DEFAULTS.utility_decay_rate * 10) + score, 10);
-    expect(row.twem).toBeCloseTo(8 * Math.exp(-CONFIG_DEFAULTS.stability_decay_rate * 10) + 1, 10);
-    expect(result.twu_after).toBe(row.twu); expect(result.twem_after).toBe(row.twem);
-    expect(row.created_session_index).toBe(50);
-    if (score === 0.8) {
-      expect(row.last_useful_accessed_session_index).toBe(100);
-      expect(row.avg_session_gap).toBe(4); // ((4-1)*2 + (100-90))/4
-      expect(row.last_useful_accessed_at).not.toBe(before.last_useful_accessed_at);
-    } else {
-      expect(row.last_useful_accessed_session_index).toBe(90); expect(row.avg_session_gap).toBe(2);
-      expect(row.last_useful_accessed_at).toBe(before.last_useful_accessed_at);
-      expect(target.db.query('SELECT * FROM coactivation_pairs').all()).toEqual([]);
-    }
-  });
-  test(`[PRESERVE T-H1] negative remote rating caller ${index} changes no session coordinate`, () => {
-    const id = ratedSeed(), before = body(target.db, id);
-    rate(id, 0, context(index)); const row = body(target.db, id);
-    for (const key of ['created_session_index', 'last_twu_session_index', 'last_useful_accessed_session_index',
-      'avg_session_gap', 'last_useful_accessed_at', 'avg_useful_spacing_days', 'twu', 'twem']) expect(row[key]).toBe(before[key]);
-    expect(row.negative_feedback_count).toBe(before.negative_feedback_count + 1);
+    for (const key of ['created_session_index', 'last_twu_session_index', 'last_useful_accessed_session_index', 'avg_session_gap',
+      'last_useful_accessed_at', 'avg_useful_spacing_days', 'twu', 'twem', 'negative_feedback_count', 'storage_strength',
+      'access_count', 'access_utility_sum']) expect(row[key]).toBe(before[key]);
+    expect(result).not.toHaveProperty('twu_after');
+    expect(result.rating_zone).toBe(score >= 0.7 ? 'high_utility' : score >= 0.1 ? 'marginal_utility' : 'low_utility');
+    expect(target.db.query<{ n: number }, [number]>('SELECT COUNT(*) AS n FROM retrieval_feedback WHERE id = ?').get(result.feedback_id)!.n).toBe(1);
   });
 }
 
@@ -146,12 +131,10 @@ for (const counter of [undefined, '100.5', 'not-a-number', '-1', '']) {
     expect(JSON.parse(body(target.db, id).metadata).source_session_index).toBe(150);
     expect(target.db.query("SELECT value FROM project_meta WHERE key='session_counter'").get()).toEqual(counter === undefined ? null : { value: counter });
   });
-  for (const previous of [90, null]) test(`[CHANGE T-H1] rating unknown target counter ${name} retains TWU ${previous ?? 'fallback 1'} and calendar path`, () => {
-    setCounter(); const id = ratedSeed(1, { last_twu_session_index: previous });
+  for (const previous of [90, null]) test(`[CHANGE CP-stm-090] rating unknown target counter ${name} with TWU anchor ${previous ?? 'unset'} writes no coordinate`, () => {
+    setCounter(); const id = ratedSeed(1, { last_twu_session_index: previous }), before = body(target.db, id);
     rate(id, 0.8, context(150)); const row = body(target.db, id);
-    expect(row.last_twu_session_index).toBe(previous ?? 1); expect(row.twu).toBeCloseTo(10.8, 10); expect(row.twem).toBe(9);
-    expect(row.last_useful_accessed_session_index).toBe(90); expect(row.avg_session_gap).toBe(2);
-    expect(row.last_useful_accessed_at).not.toBe('2026-01-01 00:00:00'); expect(row.avg_useful_spacing_days).toBeGreaterThan(2);
+    for (const key of ['created_session_index', 'last_twu_session_index', 'last_useful_accessed_session_index', 'avg_session_gap', 'last_useful_accessed_at', 'avg_useful_spacing_days', 'twu', 'twem']) expect(row[key]).toBe(before[key]);
   });
 }
 
@@ -160,14 +143,14 @@ for (const operation of ['CREATE', 'supersede'] as const) test(`[CHANGE T-H1] ${
   expect(body(target.db, 'entry_id' in result ? result.entry_id : result.new_entry_id).created_session_index).toBe(0);
   expect(target.db.query("SELECT value FROM project_meta WHERE key='session_counter'").get()).toEqual({ value: '0' });
 });
-test('[CHANGE T-H1] rating target zero records zero for first useful access and TWU', () => {
+test('[CHANGE CP-stm-090] rating at target zero leaves unset anchors unset', () => {
   meta(target.db, 'session_counter', '0'); const id = ratedSeed(1, { last_useful_accessed_session_index: null, last_twu_session_index: null });
   rate(id, 0.8, context(150)); const row = body(target.db, id);
-  expect(row.last_useful_accessed_session_index).toBe(0); expect(row.last_twu_session_index).toBe(0); expect(row.avg_session_gap).toBe(2);
+  expect(row.last_useful_accessed_session_index).toBeNull(); expect(row.last_twu_session_index).toBeNull(); expect(row.avg_session_gap).toBe(2);
 });
-test('[CHANGE T-H1] target zero does not lower an old useful anchor while TWU uses zero', () => {
-  meta(target.db, 'session_counter', '0'); const id = ratedSeed(); rate(id, 0.8, context(150)); const row = body(target.db, id);
-  expect(row.last_twu_session_index).toBe(0); expect(row.last_useful_accessed_session_index).toBe(90); expect(row.avg_session_gap).toBe(2);
+test('[CHANGE CP-stm-090] rating at target zero leaves old anchors as they were', () => {
+  meta(target.db, 'session_counter', '0'); const id = ratedSeed(), before = body(target.db, id); rate(id, 0.8, context(150)); const row = body(target.db, id);
+  for (const key of ['created_session_index', 'last_twu_session_index', 'last_useful_accessed_session_index', 'avg_session_gap', 'last_useful_accessed_at', 'avg_useful_spacing_days', 'twu', 'twem']) expect(row[key]).toBe(before[key]);
 });
 
 for (const operation of ['CREATE', 'supersede'] as const) test(`[PRESERVE T-H1] local ${operation} resumed caller 40 keeps clock and exact non-routed metadata`, async () => {
@@ -181,10 +164,10 @@ for (const operation of ['CREATE', 'supersede'] as const) test(`[PRESERVE T-H1] 
     ? { tags_source: 'agent', compact_summary_source: 'content_passthrough' }
     : { compact_summary_source: 'content_passthrough', supersession_source: old });
 });
-for (const previous of [null, 90]) test(`[PRESERVE T-H1] own-ID local rating resumed 40 retains useful-anchor guard ${previous}`, () => {
+for (const previous of [null, 90]) test(`[CHANGE CP-stm-090] own-ID local rating resumed 40 writes no anchor (useful anchor ${previous})`, () => {
   const id = seed(local.db, 1, { last_useful_accessed_session_index: previous, last_twu_session_index: 90, avg_session_gap: 2 });
   rate(id, 0.8, context(40)); const row = body(local.db, id);
-  expect(row.last_twu_session_index).toBe(40); expect(row.last_useful_accessed_session_index).toBe(previous ?? 40); expect(row.avg_session_gap).toBe(2);
+  expect(row.last_twu_session_index).toBe(90); expect(row.last_useful_accessed_session_index).toBe(previous); expect(row.avg_session_gap).toBe(2);
 });
 
 for (const selector of ['own-name', UUID]) {
@@ -241,9 +224,9 @@ for (const withContext of [true, false]) for (const director of [true, false]) {
     expect(caller).toEqual(before); expect(local.db.query('SELECT * FROM retrieval_feedback').all()).toEqual([]);
   });
 }
-test('[CHANGE T-H1] rating without caller context still uses known target clock without inventing actor context', () => {
-  const id = ratedSeed(); rate(id, 0.8); const row = body(target.db, id);
-  expect(row.last_twu_session_index).toBe(100); expect(row.last_useful_accessed_session_index).toBe(100);
+test('[CHANGE CP-stm-090] rating without caller context writes no coordinate and invents no actor context', () => {
+  const id = ratedSeed(), before = body(target.db, id); rate(id, 0.8); const row = body(target.db, id);
+  expect(row.last_twu_session_index).toBe(before.last_twu_session_index); expect(row.last_useful_accessed_session_index).toBe(before.last_useful_accessed_session_index);
   expect(target.db.query('SELECT session_id,feedback_actor_type,feedback_actor_id FROM retrieval_feedback').get())
     .toEqual({ session_id: 'unknown', feedback_actor_type: 'system', feedback_actor_id: 'unknown' });
 });

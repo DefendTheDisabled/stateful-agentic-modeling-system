@@ -272,21 +272,34 @@ approach. Entries not rated naturally deprioritize through decay.
    retrieve or materially use, by its actual contribution; a notice you only
    observed, or a retrieval that did not help, receives no rating.
 
-| Score | When to use | Ranking Effect |
-|-------|-------------|----------------|
-| 0.7–1.0 | Directly informed decisions or analysis | Strongly boosts entry ranking |
-| 0.4–0.69 | Provided useful background context | Moderately boosts ranking |
-| 0.1–0.39 | Marginally useful in a concrete way — not mere recognition | Updates TWU/TWEM only; no RS refresh, storage-strength boost, or co-activation |
+| Score | When to use | Effect |
+|-------|-------------|--------|
+| 0.7–1.0 | Directly informed decisions or analysis | Counts as rated useful (below) |
+| 0.4–0.69 | Provided useful background context | Counts as rated useful, the same as 0.7–1.0 |
+| 0.1–0.39 | Marginally useful in a concrete way — not mere recognition | Recorded only |
+| below 0.1 | You used it and it misled, or was wrong, in this use — not merely unhelpful | Recorded; it also ends the entry's active index endorsement, if it has one. Give a `reason`, and ask for the entry's correction |
+
+A rating of 0.4 or more counts as rated useful. It lists the entry as rated useful at
+session start for fewer than 30 subsequent active project days, though eligibility, the
+list's 150-entry head and the index's room still decide what is shown; it renews an
+active index endorsement made before it; it gives the latest useful time that orders
+which pinned entries are shortened first, with no 30-day limit; and it pairs the entry
+with other entries rated useful in the same session, for related-entry discovery.
+Higher scores within that band have no further ranking effect; the score is stored and
+the response reports its rating zone.
 
 For **deliberate pulls** (Mode 3), reserve ratings for entries that changed the work
 (≥0.7 typical); don't apply the 0.4–0.69 "background" band to a pull that only gave
-background — that weak signal pollutes the TWU/RS/co-activation evidence.
+background — that would count the entry as rated useful, and pair it in related-entry
+discovery, on weak evidence.
 
 Skip entries you merely recognize but cannot connect to a concrete contribution.
-Entries left unrated receive no new utility credit; existing utility evidence decays
-over time — use ratings for genuine contribution, not mere visibility. Reserve
-`useful_score < 0.1` (dampening) for entries that were actively wrong or misleading;
-ordinary failed pulls simply stay unrated.
+Entries left unrated receive no new evidence, and a rating counts in the rated-useful
+list only for a limited time — use ratings for genuine contribution, not mere
+visibility. A rating measures usefulness; it is not how SAMS corrects state. Reserve
+`useful_score < 0.1` for entries you used that were wrong or misleading, and ask for
+them to be corrected (updated, superseded or marked disputed); a low score alone does
+not correct the entry. Failed pulls, and entries that simply did not help, stay unrated.
 
 Per rating: `entry_id`, `useful_score` (0.0–1.0), `retrieval_mode` (one of: `context`, `activation`, `search`, `direct_get`). Optional: `reason` (recommended for scores below 0.3).
 

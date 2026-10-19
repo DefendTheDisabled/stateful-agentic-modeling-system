@@ -68,7 +68,8 @@ describe('CP-stm-081 settings and copied-data trace', () => {
     expect(trace.candidates[0].importance_score!).toBeCloseTo(first.candidates[0].importance_score!, 10);
     expect(first).toMatchObject({ max_results: 10, list_depth: 30, as_of: null, reconstruction: null });
     expect(candidate(id)).toMatchObject({ type: 'decision', epistemic_status: 'verified', modified_at: '1999-01-01 00:00:00',
-      source: ['keyword', 'vector', 'importance'], negative_feedback_count: 0 });
+      source: ['keyword', 'vector', 'importance'] });
+    expect(candidate(id)).not.toHaveProperty('negative_feedback_count'); // CP-stm-090 B-N2
     expect(candidate(id).raw_bm25).not.toBeNull(); expect(candidate(id).importance_score).not.toBeNull();
     await search('nebula', { kFts: 1 });
     expect(await search('nebula')).toEqual(defaults);

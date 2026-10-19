@@ -35,7 +35,6 @@ import { logMode3Retrievals, CREATION_SUMMARY_DESCRIPTION, UPDATE_SUMMARY_DESCRI
   SUPERSEDE_DESCRIPTION, WRITE_DESCRIPTION, SKIP_AUDN_DESCRIPTION, SQL_PROJECT_DESCRIPTION,
   UPDATE_VALID_AT_DESCRIPTION, SUCCESSOR_VALID_AT_DESCRIPTION, GET_STATE_CORE_DESCRIPTION,
   SEARCH_RANKING_DESCRIPTION, SEARCH_LABEL_DESCRIPTION } from './tools.js';
-import { recordTransitionsForGetState } from '../tracking/transitions.js';
 import { getContext } from '../injection/pipeline.js';
 import { executeFileSearchAsync } from '../files/search.js';
 import {
@@ -373,16 +372,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         if (result.entries && sessionContext?.session_id) {
           const successful = result.entries.filter(entry => !Object.prototype.hasOwnProperty.call(entry, 'error'));
           logMode3Retrievals(db, successful, sessionContext.session_id, federationDb);
-          // CP-044: Record transitions in request order (agent-directed access only)
-          // CP-070 B-04f: federationDb is threaded so the scaffold route validates cached
-          // predecessor and current endpoints exactly, same as the deployed route.
-          recordTransitionsForGetState(
-            db,
-            sessionContext.session_id,
-            (params as any).entry_ids ?? [],
-            successful,
-            federationDb,
-          );
+          // CP-stm-090 A-W2: transitions between fetched entries are no longer recorded.
         }
         // Gate (g) M1-b: the output-size serialization runs inside the nonfatal boundary, as a thunk.
         observeNonfatally(() => recordFetchObservation(bridgeObservationSite(), { args: params, entries: result.entries, watermark,

@@ -54,7 +54,6 @@ import { supersedeEntry, writeEntry } from '../../src/write/tools.js';
 import type { SearchInput, SearchOutput, SessionContext, SupersedeInput, WriteInput } from '../../src/types.js';
 import { createTestDb } from '../fixtures/test-helpers.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
-import { SEARCH_RANKING_FAMILY } from '../../src/constants.js';
 import { pinR0FamilyForThisFile } from '../fixtures/cp087-family.js';
 // CP-stm-087: R0-pipeline contract suite; B2c is covered by the cp087-* suites and gate (a).
 pinR0FamilyForThisFile();
@@ -607,19 +606,16 @@ function snapshot(db: Database): Counters {
     return [id, { access_count: s.access_count, storage_strength: s.storage_strength }];
   }));
 }
-/** Credit follows the RETURNED set: exactly these entries gained one access and 0.1 storage strength, every other entry in the database none. */
+/**
+ * Credit follows the RETURNED set. CP-stm-090 A-W1: that credit is the ledger row each test checks (exactly the returned
+ * rows get one); no entry in the database changes access_count or storage_strength, returned or not.
+ */
 function expectCredit(db: Database, before: Counters, credited: string[]): void {
   expect(Object.keys(before).length).toBeGreaterThan(credited.length);
   for (const [id, was] of Object.entries(before)) {
     const now = stored(db, id);
-    if (credited.includes(id)) {
-      expect({ id, access_count: now.access_count }).toEqual({ id, access_count: was.access_count + 1 });
-      // CP-stm-087 L2: only an R0+F release keeps the +0.1 retrieval increment; access count/time stay for every family.
-      expect(now.storage_strength).toBeCloseTo(was.storage_strength + (SEARCH_RANKING_FAMILY === 'r0f' ? 0.1 : 0), 10);
-    } else {
-      expect({ id, access_count: now.access_count }).toEqual({ id, access_count: was.access_count });
-      expect(now.storage_strength).toBeCloseTo(was.storage_strength, 10);
-    }
+    expect({ id, access_count: now.access_count }).toEqual({ id, access_count: was.access_count });
+    expect(now.storage_strength).toBeCloseTo(was.storage_strength, 10);
   }
 }
 

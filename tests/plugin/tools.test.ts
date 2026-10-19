@@ -1560,15 +1560,15 @@ describe('CP-070: logMode3Retrievals whole-call preflight', () => {
     cleanupDb(mDb);
   });
 
-  test('an all-active call applies log and accessibility effects (positive control)', () => {
+  test('an all-active call applies its log effects and no accessibility effect (positive control; CP-stm-090 A-W1)', () => {
     logMode3Retrievals(mDb, [
       { entry_id: 'm3:active-1', content: 'Content m3:active-1' },
       { entry_id: 'm3:active-2', content: 'Content m3:active-2' },
     ], 'mode3-session');
 
     expect(logCount()).toBe(2);
-    expect(accessCount('m3:active-1')).toBe(1);
-    expect(accessCount('m3:active-2')).toBe(1);
+    expect(accessCount('m3:active-1')).toBe(0);
+    expect(accessCount('m3:active-2')).toBe(0);
   });
 
   test('a single inactive target produces zero effect and does not throw', () => {

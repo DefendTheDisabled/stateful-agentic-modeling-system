@@ -11,7 +11,6 @@ import { randomUUID } from 'node:crypto';
 import { FTS5_WEIGHTS, K_FTS, K_VECTOR, VEC0_MAX_K, B2C_ALPHA } from '../constants.js';
 import type { CcScoringBreakdown } from '../types.js';
 import { samsDebug } from '../core/debug.js';
-import { applyNegativeDampening } from '../scoring/accessibility.js';
 import { textTokens } from './search-coverage.js';
 
 /** The frozen profile of the selected B2c-0.5 ranking (e1060cb resolveSearchExperiment output for B2ca50). */
@@ -158,16 +157,17 @@ export interface ExperimentScore {
 export const CP087_KAPPA = 15.205157489798296;
 export function scoreExperiment(profile: SearchExperimentProfile,
   signal: { wordRank: number | null; vecRank: number | null; rawBm25: number | null; cosine: number | null; coverage: number | null },
-  preference: { typeBoost: number; negativeFeedbackCount: number; effectiveConfidence: number; statusMultiplier: number },
+  preference: { typeBoost: number; effectiveConfidence: number; statusMultiplier: number },
 ): ExperimentScore {
-  const { typeBoost, negativeFeedbackCount, effectiveConfidence, statusMultiplier } = preference;
-  const damped = (value: number) => negativeFeedbackCount > 0 ? applyNegativeDampening(value, negativeFeedbackCount) : value;
-  const product = damped(typeBoost) * effectiveConfidence * statusMultiplier;
+  // CP-stm-090 B-N2: no negative-feedback damping. Multiplication order is unchanged, so an
+  // entry that was never damped scores bit-identically.
+  const { typeBoost, effectiveConfidence, statusMultiplier } = preference;
+  const product = typeBoost * effectiveConfidence * statusMultiplier;
   if (profile.ordering === 'rrf') {
     const word = signal.wordRank === null ? 0 : 1 / (K_FTS + signal.wordRank), meaning = signal.vecRank === null ? 0 : 1 / (K_VECTOR + signal.vecRank);
     const match = word + meaning;
     return { word_credit: word, meaning_credit: meaning, match_score: match, preference_product: product,
-      final: damped(match * typeBoost) * effectiveConfidence * statusMultiplier };
+      final: match * typeBoost * effectiveConfidence * statusMultiplier };
   }
   const s = signal.cosine === null || !Number.isFinite(signal.cosine) ? 0 : Math.min(1, Math.max(0, (signal.cosine - 0.4) / 0.4));
   const b = signal.rawBm25 === null || !Number.isFinite(signal.rawBm25) || signal.rawBm25 >= 0 ? 0 : -signal.rawBm25;

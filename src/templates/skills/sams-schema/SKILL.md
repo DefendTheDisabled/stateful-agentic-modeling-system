@@ -38,10 +38,10 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 | `tags` | TEXT | JSON array (participates in FTS5 search, 3.0× weight) |
 | `triggers` | TEXT | JSON array (activation phrases, 4.0× weight) |
 | `phase_context` | — | Phase matching uses `tags` and `section` against `project_meta.current_phase` |
-| `storage_strength` | REAL | How well-established (cap 5.0) |
-| `retrieval_strength` | REAL | Current accessibility (floor 0.05) |
-| `access_utility_sum` | REAL | Cumulative utility-weighted access score |
-| `negative_feedback_count` | INTEGER | Explicit low-score ratings |
+| `storage_strength` | REAL | Legacy (cap 5.0): this build stops updating it automatically; older builds and approved maintenance may still change it. Read by the internal `r0f` comparator and diagnostics |
+| `retrieval_strength` | REAL | Legacy constant (inserted 1.0, not updated); a computed retrieval strength exists only in the `r0f` comparator |
+| `access_utility_sum` | REAL | Legacy: this build stops updating it automatically; older builds may still change it |
+| `negative_feedback_count` | INTEGER | Legacy count of ratings below 0.1: this build neither updates it nor uses it in scoring; older builds may still increment it. Ratings have no negative category |
 | `content_hash` | TEXT | SHA-256 for AUDN fast-path dedup |
 | `merge_generation` | INTEGER | Incremented each merge pass (warning at ≥3) |
 | `preserve_until` | TEXT | ISO 8601 — excluded from merge until then |
@@ -175,6 +175,8 @@ Metadata for session message chunks. Joins to OpenCode session DB via `session_i
 |--------|-------|
 | `from_entry_id` / `to_entry_id` | Sequential access pair. Composite PK |
 | `count` | Times this transition occurred |
+
+This build does not record transitions automatically; older builds may still add rows. Existing rows are kept for governed diagnostics and research.
 
 ### Other Tables
 
@@ -590,11 +592,12 @@ sams_merge refuses sources with a future preserve_until or that are always-loade
 | `ACTIVATION_KEYWORD_WINDOW` | 5 | Recent user messages for stimulus |
 | `NOVELTY_GATE_THRESHOLD` | 0.85 | Cosine threshold for redundancy suppression |
 
-### Utility Feedback Effects
+### Rating Effects
 
-| useful_score | storage_strength change |
-|-------------|------------------------|
-| ≥ 0.7 | +0.1 |
-| ≥ 0.4 | +0.05 |
-| ≥ 0.1 | utility credit only |
-| < 0.1 | dampening path, negative_feedback_count++ |
+| useful_score | Effect |
+|-------------|--------|
+| ≥ 0.4 | `retrieval_feedback` row; counts for the session-start rated-useful list (fewer than 30 active days), endorsement renewal and pin order; co-activation pairing |
+| 0.1–0.39 | `retrieval_feedback` row only |
+| < 0.1 | `retrieval_feedback` row; ends an active index endorsement |
+
+This build updates no `state_entries` column when a rating is recorded; older builds still do.

@@ -29,7 +29,6 @@ import {
   STABILITY_BASE, STABILITY_MIN, STABILITY_MAX,
   SPACING_BONUS_FACTOR, SPACING_NORMALIZATION, SPACING_CLAMP,
   RS_FLOOR,
-  NEGATIVE_DAMPENING_THRESHOLDS, NEGATIVE_DAMPENING_FACTORS,
   STORAGE_STRENGTH_CAP,
 } from '../constants.js';
 import { getDecayConfig } from '../plugin/config.js';
@@ -41,7 +40,6 @@ import { buildSearchCTE, ACTIVE_ENTRY_TYPE_SQL_LIST } from '../scoring/cte.js';
 // CP-070 B-04: DB-derived `type` stays a raw string until this helper narrows it. The SQL
 // predicates below reduce candidate volume; they never replace runtime narrowing.
 import { isActiveEntryType } from '../types.js';
-import { applyNegativeDampening } from '../scoring/accessibility.js';
 import { samsDebug } from '../core/debug.js';
 import { resolveActiveStateEndpoint } from './tools.js';
 import { findLatestSearchSuccessor } from './search-successor.js';
@@ -125,7 +123,6 @@ interface FusionCandidate {
   subject_type: string | null;
   subject_id: string | null;
   actor_id: string | null;
-  negative_feedback_count: number;
   current_retrieval_strength: number;
   estimated_tokens: number | null;
   invalid_at: string | null;
@@ -231,7 +228,6 @@ export interface SearchTargetObservation {
 export interface SearchTraceCandidate {
   entry_id: string;
   raw_bm25: number | null;
-  negative_feedback_count: number | null;
   importance_score: number | null;
   estimated_tokens: number | null;
   type: EntryType;
@@ -313,7 +309,6 @@ interface EntryRow {
   modified_at: string;
   subject_type: string | null;
   subject_id: string | null;
-  negative_feedback_count: number;
   estimated_tokens: number | null;
   invalid_at: string | null;
   /** CP-012: Added for actor_type filter in passesFilters */
@@ -671,7 +666,7 @@ export async function searchStateProject(
     const rows = db.query<EntryRow, number[]>(
       `SELECT id, entry_id, type, section, title, content, confidence, epistemic_status,
               foundational, tags, triggers, modified_at, subject_type, subject_id,
-              negative_feedback_count, estimated_tokens, invalid_at, injection_priority,
+              estimated_tokens, invalid_at, injection_priority,
               actor_type, actor_id
        FROM state_entries WHERE id IN (${placeholders})`
     ).all(...Array.from(candidateRowids));
@@ -691,7 +686,7 @@ export async function searchStateProject(
       const row = db.query<EntryRow, [string]>(
         `SELECT id, entry_id, type, section, title, content, confidence, epistemic_status,
                 foundational, tags, triggers, modified_at, subject_type, subject_id,
-                negative_feedback_count, estimated_tokens, invalid_at, injection_priority,
+                estimated_tokens, invalid_at, injection_priority,
                 actor_type, actor_id
          FROM state_entries WHERE entry_id = ?`
       ).get(entryId);
@@ -769,7 +764,6 @@ export async function searchStateProject(
       subject_type: applied.subject_type,
       subject_id: applied.subject_id,
       actor_id: applied.actor_id,
-      negative_feedback_count: entry.negative_feedback_count,
       current_retrieval_strength: impData?.score ?? 0,
       estimated_tokens: entry.estimated_tokens,
       invalid_at: entry.invalid_at,
@@ -787,10 +781,7 @@ export async function searchStateProject(
     const typeBoost = typeBoostEnabled ? (TYPE_BOOSTS[c.type as keyof typeof TYPE_BOOSTS] ?? 1.0) : 1.0;
     let boostedScore = c.rrf_score * typeBoost;
 
-    // Negative feedback dampening (§7.4)
-    if (c.negative_feedback_count > 0) {
-      boostedScore = applyNegativeDampening(boostedScore, c.negative_feedback_count);
-    }
+    // CP-stm-090 B-N2: no negative-feedback damping; ratings have no negative category (state-model:1337).
 
     // Every project's own pipeline uses multiplier 1.0; the merge adds no discount.
     const projectMultiplier = 1.0;
@@ -823,7 +814,7 @@ export async function searchStateProject(
       const parts = ccScoreParts(
         cc,
         { keywordMember: c.fts_rank !== null, rawBm25: c.raw_bm25, vectorMember: c.vec_rank !== null, cosine: c.cosine_sim },
-        ccPreferenceProduct(typeBoost, c.negative_feedback_count, effConf, statusMult),
+        ccPreferenceProduct(typeBoost, effConf, statusMult),
       );
       ccParts.set(c.rowid, parts);
       return { ...c, finalScore: parts.final, effConf, statusMult };
@@ -855,7 +846,6 @@ export async function searchStateProject(
       candidates: candidates.map(c => ({
         entry_id: c.entry_id,
         raw_bm25: c.raw_bm25,
-        negative_feedback_count: c.negative_feedback_count,
         importance_score: c.importance_score,
         estimated_tokens: c.estimated_tokens,
         type: c.type,
@@ -931,7 +921,6 @@ export async function searchStateProject(
         status_multiplier: c.statusMult,
         type_boost: typeBoost,
         phase_boost: phaseBoost,
-        negative_feedback_count: c.negative_feedback_count,
         content_gate: null, // Search path has NO content gate (§6.2)
         project_multiplier: 1.0,
         final_score: c.finalScore,
@@ -974,7 +963,7 @@ export async function searchStateProject(
  */
 const B2_NARROW_COLUMNS = `se.id, se.entry_id, se.type, se.section, se.tags, se.triggers, se.confidence, se.epistemic_status,
   se.foundational, se.modified_at, se.subject_type, se.subject_id, se.actor_type, se.actor_id, se.invalid_at,
-  se.negative_feedback_count, se.estimated_tokens, se.injection_priority`;
+  se.estimated_tokens, se.injection_priority`;
 
 /** asOf replay only: the frozen exact tokenization over projected full rows (no store, no cache). */
 function projectedRowsCoverage(query: string, population: readonly EntryRow[], rows: readonly EntryRow[]): CoverageResult {
@@ -1116,7 +1105,7 @@ async function b2Search(
         const effConf = effectiveConfidence(entry.confidence), statusMult = statusMultiplier(entry.epistemic_status as EpistemicStatus);
         const typeBoost = TYPE_BOOSTS[entry.type as keyof typeof TYPE_BOOSTS] ?? 1;
         const score = scoreExperiment(profile, { wordRank, vecRank, rawBm25: evidence.bm25.get(row.id) ?? null, cosine, coverage: coveredValue },
-          { typeBoost, negativeFeedbackCount: row.negative_feedback_count, effectiveConfidence: effConf, statusMultiplier: statusMult });
+          { typeBoost, effectiveConfidence: effConf, statusMultiplier: statusMult });
         return { row, entry, cosine, keyword, trigger, ftsRank, vecRank, wordRank, covered: coveredValue, score, effConf, statusMult, typeBoost, admitted };
       }
       const scored = all.filter(value => value.admitted).sort((a, b) => b.score.final - a.score.final || evidenceTie(a.row, b.row));
@@ -1148,7 +1137,7 @@ async function b2Search(
           vector_contribution: profile.ordering === 'cc' ? null : score.meaning_credit,
           importance_score_contribution: profile.ordering === 'cc' ? null : 0,
           confidence_multiplier: effConf, status_multiplier: statusMult, type_boost: typeBoost,
-          phase_boost: profile.ordering === 'cc' ? null : 1, negative_feedback_count: row.negative_feedback_count,
+          phase_boost: profile.ordering === 'cc' ? null : 1,
           content_gate: null, project_multiplier: 1, final_score: score.final, ...(score.cc ? { cc: score.cc } : {}),
         };
         // A1: the stored row's labels, appended after every other key.
@@ -1173,7 +1162,7 @@ async function b2Search(
         reconstruction: replay?.trace ?? null, semantic_arm_operational: queryEmbedding !== null && evidence.cosines.size > 0,
         excluded_invalid_vector_count: input.include_archived ? 0 : null, gathering: { ...progress }, candidates: all.map(value => {
           const { row, entry, cosine, keyword, trigger, ftsRank, vecRank, wordRank, covered: coveredValue, score, effConf, statusMult, typeBoost, admitted } = value;
-          return { entry_id: row.entry_id, raw_bm25: evidence.bm25.get(row.id) ?? null, negative_feedback_count: row.negative_feedback_count,
+          return { entry_id: row.entry_id, raw_bm25: evidence.bm25.get(row.id) ?? null,
             importance_score: null, estimated_tokens: row.estimated_tokens, type: entry.type as EntryType,
             epistemic_status: entry.epistemic_status as EpistemicStatus, confidence: entry.confidence,
             section: entry.section, tags: entry.tags, triggers: entry.triggers, subject_type: entry.subject_type,
@@ -1985,11 +1974,9 @@ export function ccScoreParts(cc: CcProfile, input: CcInput, preferenceProduct: n
   };
 }
 
-/** The base of the lambda power: type setting, negative-feedback dampening, effective confidence, status; the order rank fusion applies them. */
-function ccPreferenceProduct(typeBoost: number, negativeFeedbackCount: number, effConf: number, statusMult: number): number {
-  let product = typeBoost;
-  if (negativeFeedbackCount > 0) product = applyNegativeDampening(product, negativeFeedbackCount);
-  return product * effConf * statusMult;
+/** The base of the lambda power: type setting, effective confidence, status; the order rank fusion applies them. CP-stm-090 B-N2: no negative-feedback damping. */
+function ccPreferenceProduct(typeBoost: number, effConf: number, statusMult: number): number {
+  return typeBoost * effConf * statusMult;
 }
 
 /** Legacy CP-stm-081 diagnostic: a keyword-only neutral candidate's CC relevance. No production caller after CP-stm-083. */

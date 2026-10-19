@@ -712,15 +712,16 @@ describe('CP-050 threading static-check', () => {
   const srcDir = join(import.meta.dir, '..', '..', 'src');
   const read = (rel: string): string => readFileSync(join(srcDir, ...rel.split('/')), 'utf-8');
 
-  test('the 3 remaining local getDecayConfig call sites pass a config arg; the start path no longer scores (B12)', () => {
+  test('the one remaining local getDecayConfig call site (r0f search) passes a config arg; ratings and maintenance read none (CP-stm-090); the start path no longer scores (B12)', () => {
     // CP-stm-085 B12: getContext stops calling the injection scoring query, so pipeline.ts has
-    // no decay-config consumer at all — neither a threaded nor a bare one — and no phase or
+    // no decay-config consumer at all - neither a threaded nor a bare one - and no phase or
     // tag aggregation survives through a compatibility field.
     expect(read('injection/pipeline.ts')).not.toMatch(/getDecayConfig/);
     expect(read('injection/pipeline.ts')).not.toMatch(/scoring\/cte\.js|json_each|current_phase/);
     expect(read('read/search.ts')).toMatch(/getDecayConfig\(db,\s*config\)/);
-    expect(read('read/feedback.ts')).toMatch(/getDecayConfig\(db,\s*config\)/);
-    expect(read('lifecycle/maintenance.ts')).toMatch(/getDecayConfig\(db,\s*options\?\.config\)/);
+    // CP-stm-090 B-L1: TWU/TWEM rating writes and passive decay were retired with their decay reads.
+    expect(read('read/feedback.ts')).not.toMatch(/getDecayConfig/);
+    expect(read('lifecycle/maintenance.ts')).not.toMatch(/getDecayConfig/);
   });
 
   test('no bare single-arg getDecayConfig(db) remains in the 3 local consumers', () => {
@@ -759,18 +760,16 @@ describe('CP-050 threading static-check', () => {
     expect((b.match(/resolvedConfig/g) ?? []).length).toBeGreaterThanOrEqual(6);
   });
 
-  test('feedback.ts remote recursion stays config-free (FROZEN federation boundary)', () => {
-    // CP-stm-084 H1 keeps the public five-argument API, but the remote call uses
-    // a private explicit clock. Its fifth argument must still omit local config.
-    const remoteCall = /rateRetrievalCore\(remoteDb,\s*\{\s*\.\.\.input,\s*entry_id:\s*canonicalEntryId\s*\},\s*sessionContext,\s*null,\s*undefined,\s*readSessionCounter\(remoteDb\)\)/;
+  test('feedback.ts remote recursion stays config-free and clock-free (FROZEN federation boundary; CP-stm-090)', () => {
+    // CP-stm-084 H1 kept the public five-argument API. CP-stm-090 B-N1 removed the private target clock
+    // with the coordinates it fed, and the core takes no config: a remote rating cannot read local config.
+    const remoteCall = /rateRetrievalCore\(remoteDb,\s*\{\s*\.\.\.input,\s*entry_id:\s*canonicalEntryId\s*\},\s*sessionContext,\s*null\)/;
     const source = read('read/feedback.ts');
-    const call = source.match(remoteCall)?.[0];
-    expect(call).toBeTruthy();
     expect(source).toMatch(remoteCall);
-    // Same-path confusables: origin config or a caller clock must not satisfy
-    // the target-default/target-clock boundary merely by calling the core.
-    expect(call!.replace(/\bundefined\b/, 'config')).not.toMatch(remoteCall);
-    expect(call!.replace('readSessionCounter(remoteDb)', 'sessionContext?.session_index')).not.toMatch(remoteCall);
+    expect(source).not.toMatch(/readSessionCounter/);
+    const core = source.match(/function rateRetrievalCore\(([\s\S]*?)\):/)?.[1] ?? '';
+    expect(core).toContain('federationDb');
+    expect(core).not.toMatch(/config|ratingClock/);
   });
 
   test('CP-056: update/supersede Zod and MCP schemas expose the same reclassification params', () => {

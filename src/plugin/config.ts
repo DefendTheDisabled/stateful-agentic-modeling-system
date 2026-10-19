@@ -138,6 +138,7 @@ export interface SamsConfig {
   backup_max_count: number;
   /** CP-027: Custom backup directory path (null = default .state/backups/) */
   backup_path: string | null;
+  /** CP-stm-090 Q11: the five decay keys below stay accepted so existing sams.json files still load. They affect only the unreachable r0f comparator's query-time decay; no rating or maintenance path reads them (passive_decay_interval is inert). */
   /** CP-042: Utility decay rate λ_u — half-life ≈ 17 sessions (§7.4) */
   utility_decay_rate: number;
   /** CP-042: Stability decay rate λ_s — half-life ≈ 35 sessions (§7.4) */

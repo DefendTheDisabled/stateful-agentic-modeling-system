@@ -38,10 +38,12 @@ test('[CHANGE T-E2] default omits all sixteen scoring counters after bookkeeping
   const fields=['storage_strength','retrieval_strength','last_accessed_at','access_count','avg_access_spacing_days','access_utility_sum','last_useful_accessed_at','avg_useful_spacing_days','negative_feedback_count','created_session_index','last_useful_accessed_session_index','avg_session_gap','content_hash','twu','twem','last_twu_session_index'];
   const normal=JSON.parse(await registered.sams_get_state.execute({entry_ids:[id]},ctx)).entries[0];
   for (const field of fields) expect(normal).not.toHaveProperty(field);
-  expect(normal.merge_generation).toBe(0); expect(normal.times_derived).toBe(1); expect(body(db,id).access_count).toBe(1);
+  expect(normal.merge_generation).toBe(0); expect(normal.times_derived).toBe(1); expect(body(db,id).access_count).toBe(0); // CP-stm-090 A-W1
+  expect(JSON.parse(await registered.sams_get_state.execute({entry_ids:[id]},ctx))).not.toHaveProperty('legacy_counters');
   const complete=JSON.parse(await registered.sams_get_state.execute({entry_ids:[id],include_scoring:true},ctx)).entries[0];
   for (const field of fields) expect(complete).toHaveProperty(field);
-  expect(body(db,id).access_count).toBe(2);
+  expect(body(db,id).access_count).toBe(0);
+  expect(JSON.parse(await registered.sams_get_state.execute({entry_ids:[id],include_scoring:true},ctx)).legacy_counters).toContain('no longer updates them automatically');
 });
 async function status(extras: Record<string,any>={},projects?:string[]) {
   const tool=tools(db,extras).sams_status; expect(tool).toBeDefined();

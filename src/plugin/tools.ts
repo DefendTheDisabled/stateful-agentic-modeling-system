@@ -88,7 +88,7 @@ import {
 import { getState, executeSamsSQL, executeMaintenanceSQL, resolveActiveStateEndpoint, serializeSqlParamsForAudit } from '../read/tools.js';
 import { computeContentHash } from '../injection/anti-feedback.js';
 import { computeObservedRevision } from '../injection/revision.js';
-import { STORAGE_STRENGTH_CAP, SAMS_SQL_MAINTENANCE_PERMISSION, SEARCH_RANKING_FAMILY } from '../constants.js';
+import { SAMS_SQL_MAINTENANCE_PERMISSION, SEARCH_RANKING_FAMILY } from '../constants.js';
 import { rateRetrieval } from '../read/feedback.js';
 import { getStatus } from '../read/status.js';
 import {
@@ -116,7 +116,6 @@ import { annotateStale } from './liveness.js';
 import type { SessionPipelineState } from './liveness.js';
 import { formatSearchOutputText } from './search-output.js';
 import { samsDebug } from '../core/debug.js';
-import { recordTransitionsForGetState } from '../tracking/transitions.js';
 
 // ─── Types ───────────────────────────────────────────────────
 
@@ -225,15 +224,15 @@ function effectiveSearchMaxResults(args: unknown, config: { sams_search_max_resu
 // ─── Mode 3 Injection Logging ────────────────────────────────
 
 /**
- * Log Mode 3 (direct retrieval) entries to injection_log and update accessibility.
+ * Log Mode 3 (direct retrieval) entries to injection_log.
  *
- * SPEC §5.1 MUST: when sams_search or sams_get_state return entries, SAMS MUST:
- *   1. Insert injection_log rows with injection_type='mode3_retrieval', still_in_context=1
- *   2. Update state_entries: access_count+1, last_accessed_at=now; storage_strength+0.1 (cap) only in an
- *      R0+F release (CP-stm-087 L2 removes the increment with B2c/L1)
+ * SPEC §5.1 MUST: when sams_search or sams_get_state return entries, SAMS MUST insert
+ * injection_log rows with injection_type='mode3_retrieval', still_in_context=1 (the change
+ * monitor reads them). CP-stm-090 A-W1: state_entries is not updated; the access_count,
+ * last_accessed_at and r0f-only storage_strength bumps were retired.
  *
- * CP-029.07: When federationDb is provided, routes accessibility updates to each
- * entry's home project DB for cross-project entries (not in local DB).
+ * CP-029.07: When federationDb is provided, routes each cross-project entry's injection_log
+ * row to its home project DB.
  *
  * Non-fatal: wrapped in try/catch — logging failure MUST NOT break search/retrieval.
  *
@@ -486,22 +485,9 @@ function writeMode3Batch(
        carrier_message_id, observed_revision, carrier_saved)
     VALUES (?, ?, 'mode3_retrieval', ?, 1, datetime('now'), ?, ?, 1)
   `);
-  // CP-stm-087 L2: a B2c or L1 release no longer adds +0.1 storage_strength per retrieval (access count/time stay).
-  // The unchanged R0+F release keeps the increment. Follows the compiled release, not a per-call fallback.
-  const updateAccess = SEARCH_RANKING_FAMILY === 'r0f' ? target.query(`
-    UPDATE state_entries
-    SET
-      access_count      = access_count + 1,
-      last_accessed_at  = datetime('now'),
-      storage_strength  = MIN(storage_strength + 0.1, ?)
-    WHERE id = ?
-  `) : target.query(`
-    UPDATE state_entries
-    SET
-      access_count      = access_count + 1,
-      last_accessed_at  = datetime('now')
-    WHERE id = ?
-  `);
+  // CP-stm-090 A-W1: no state_entries counter is updated by a retrieval (access_count, last_accessed_at
+  // and, under r0f, storage_strength were exposure, not use; nothing that selects or orders reads them).
+
 
   let inTransaction = false;
   try {
@@ -536,8 +522,6 @@ function writeMode3Batch(
       } else {
         plainInsert.run(sessionId, r.id, computeContentHash(r.content));
       }
-      if (SEARCH_RANKING_FAMILY === 'r0f') updateAccess.run(STORAGE_STRENGTH_CAP, r.id);
-      else updateAccess.run(r.id);
     }
 
     target.exec('COMMIT');
@@ -1101,7 +1085,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       include_history: z.boolean().optional().describe('Include version history'),
       include_lineage: z.boolean().optional().describe('Include merge lineage'),
       include_related: z.boolean().optional().describe('Include related entries'),
-      include_scoring: z.boolean().optional().describe('Include accessibility and scoring counters otherwise omitted: storage and retrieval strength, access and utility statistics and the content hash. merge_generation and times_derived are always returned.'),
+      include_scoring: z.boolean().optional().describe('Include the legacy scoring counters otherwise omitted (storage and retrieval strength, access and utility statistics, negative feedback count, TWU/TWEM and their session anchors), which this build no longer updates, and the content hash. merge_generation and times_derived are always returned.'),
     },
     execute: async (args, ctx) => {
       // CP-stm-087 A2: fetch observation; the watermark is read at fetch start, best effort.
@@ -1125,17 +1109,9 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         fetched = result.entries;
         const successful = result.entries.filter(entry => !Object.prototype.hasOwnProperty.call(entry, 'error'));
         logMode3Retrievals(deps.db, successful, ctx.sessionID, deps.federationDb, undefined, ctx.messageID);  // CP-029.07; CP-stm-078 carrier
-        // CP-044: Record transitions in request order (agent-directed access only)
-        // CP-070 B-04f: federationDb is threaded so both the cached predecessor and the current
-        // endpoint can be resolved exactly across local and active federation projects.
-        recordTransitionsForGetState(
-          deps.db,
-          ctx.sessionID,
-          (args as any).entry_ids ?? [],
-          successful,
-          deps.federationDb,
-        );
+        // CP-stm-090 A-W2: transitions between fetched entries are no longer recorded.
         if (!(args as unknown as GetStateInput).include_scoring) {
+          delete result.legacy_counters;  // CP-stm-090 Q16: the note travels with the counters
           for (const entry of result.entries) {
             for (const field of ['storage_strength', 'retrieval_strength', 'last_accessed_at', 'access_count',
               'avg_access_spacing_days', 'access_utility_sum', 'last_useful_accessed_at', 'avg_useful_spacing_days',

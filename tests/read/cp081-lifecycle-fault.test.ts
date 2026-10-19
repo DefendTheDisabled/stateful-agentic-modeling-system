@@ -361,11 +361,11 @@ describe('CP081 K1 — a failing replacement-pointer lookup costs that row\'s su
     });
     expect(new Set(faulted.rows.map(r => r.entry_id))).toEqual(new Set(ids(w)));
     expectPointers(faulted.byId, w, { x: false, y: true });
-    // each returned row has exactly one new carrier record for the faulted call, and one more access
+    // each returned row has exactly one new carrier record for the faulted call; no access is counted (CP-stm-090 A-W1)
     expect(carrierRows('msg_lf_faulted')).toEqual([...ids(w)].sort());
     for (const id of ids(w)) {
       const now = w.localDb.query<{ access_count: number }, [string]>('SELECT access_count FROM state_entries WHERE entry_id = ?').get(id)!.access_count;
-      expect({ id, access_count: now }).toEqual({ id, access_count: before.get(id)! + 1 });
+      expect({ id, access_count: now }).toEqual({ id, access_count: before.get(id)! });
     }
   });
 

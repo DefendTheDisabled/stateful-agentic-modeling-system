@@ -387,32 +387,21 @@ describe('BM25 normalization', () => {
 });
 
 describe('Post-RRF modifiers', () => {
-  test('negative feedback dampens score', async () => {
-    // Set high negative feedback on test-entry-013
+  test('a stored negative_feedback_count no longer changes the score or appears in the breakdown (CP-stm-090 B-N2)', async () => {
     const originalCount = db.query<{ negative_feedback_count: number }, [string]>(
       'SELECT negative_feedback_count FROM state_entries WHERE entry_id = ?'
     ).get('test-entry-013')!.negative_feedback_count;
+    const search = () => hybridSearch(db, { query: 'privilege log production', max_results: 13, include_scoring: true });
 
-    db.query<null, [string]>(
-      'UPDATE state_entries SET negative_feedback_count = 5 WHERE entry_id = ?'
-    ).run('test-entry-013');
+    const baseline = await search();
+    db.query<null, [string]>('UPDATE state_entries SET negative_feedback_count = 5 WHERE entry_id = ?').run('test-entry-013');
+    const counted = await search();
+    db.query<null, [number, string]>('UPDATE state_entries SET negative_feedback_count = ? WHERE entry_id = ?').run(originalCount, 'test-entry-013');
 
-    const result = await hybridSearch(db, {
-      query: 'privilege log production',
-      max_results: 13,
-      include_scoring: true,
-    });
-
-    // Restore
-    db.query<null, [number, string]>(
-      'UPDATE state_entries SET negative_feedback_count = ? WHERE entry_id = ?'
-    ).run(originalCount, 'test-entry-013');
-
-    // Entry should have negative_feedback_count reflected in breakdown
-    const entry013 = result.results.find(r => r.entry_id === 'test-entry-013');
-    if (entry013?.scoring_breakdown) {
-      expect(entry013.scoring_breakdown.negative_feedback_count).toBe(5);
-    }
+    const pick = (r: typeof baseline) => r.results.map(x => [x.entry_id, x.scoring_breakdown?.final_score]);
+    expect(baseline.results.some(r => r.entry_id === 'test-entry-013')).toBe(true);
+    expect(pick(counted)).toEqual(pick(baseline));
+    for (const r of counted.results) expect(r.scoring_breakdown).not.toHaveProperty('negative_feedback_count');
   });
 });
 

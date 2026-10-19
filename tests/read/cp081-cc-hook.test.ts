@@ -5,7 +5,7 @@
  * CC replaces rank fusion by S (meaning points), L (keyword points) and a preference product raised to lambda:
  *   S = clip((cos - 0.40) / (0.80 - 0.40), 0, 1) for a meaning-list member, else 0
  *   b = -raw_bm25 for a keyword-list member, else 0;  L = 1 - exp(-b / kappa)
- *   relevance = alpha x S + (1 - alpha) x L;  final = relevance x (type x dampening x confidence x status) ^ lambda
+ *   relevance = alpha x S + (1 - alpha) x L;  final = relevance x (type x confidence x status) ^ lambda (CP-stm-090: no damping)
  * with no importance points and the trigger-phrase candidate source. CP-stm-083 runs this same score in every project,
  * using each project's own meaning, keyword and preference inputs, without a cross-project multiplier.
  * Under CC no rank fusion is computed, so the rank-fusion diagnostics (the fts, vector and importance contributions and the phase
@@ -38,9 +38,9 @@ pinR0FamilyForThisFile();
 // ─── The oracle: the CP's definitions, written out independently of the production helpers ───────────────────────────────────
 const oS = (cos: number | null): number => (cos === null ? 0 : Math.min(1, Math.max(0, (cos - 0.4) / (0.8 - 0.4))));
 const oL = (b: number, kappa: number): number => 1 - Math.exp(-b / kappa);
-const oDamp = (count: number): number => (count <= 0 ? 1 : count < 3 ? 0.8 : count < 7 ? 0.7 : 0.6);
+// CP-stm-090 B-N2: no negative-feedback damping factor; the preference is type x confidence x status.
 /** The base of the lambda power, from the factors the trace reports for the candidate (projected under asOf). */
-const oPref = (c: SearchTraceCandidate): number => c.type_boost * oDamp(c.negative_feedback_count ?? 0) * c.confidence_multiplier * c.status_multiplier;
+const oPref = (c: SearchTraceCandidate): number => c.type_boost * c.confidence_multiplier * c.status_multiplier;
 /** The expected CC final score of a candidate, from the trace's own inputs. */
 const oFinal = (cc: CcProfile, c: SearchTraceCandidate): number => {
   const s = oS(c.semantic_similarity);
@@ -345,14 +345,14 @@ describe('CC scoring of local candidates', () => {
     const r = await run(main.db, provider(), { cc: CC });
     expect(r.rows.length).toBeGreaterThan(3);
     const BREAKDOWN_KEYS = ['cc', 'confidence_multiplier', 'content_gate', 'final_score', 'fts_contribution', 'importance_score_contribution', 'keyword_match',
-      'negative_feedback_count', 'phase_boost', 'project_multiplier', 'semantic_similarity', 'status_multiplier', 'trigger_match', 'type_boost', 'vector_contribution'];
+      'phase_boost', 'project_multiplier', 'semantic_similarity', 'status_multiplier', 'trigger_match', 'type_boost', 'vector_contribution'];
     for (const row of r.rows) {
       const sb = must(row.scoring_breakdown, 'scoring_breakdown');
       expect(Object.keys(sb).sort()).toEqual([...BREAKDOWN_KEYS].sort());
       // NOT computed under CC
       expect([sb.fts_contribution, sb.vector_contribution, sb.importance_score_contribution, sb.phase_boost]).toEqual([null, null, null, null]);
       // computed and applied: real numbers
-      for (const key of ['confidence_multiplier', 'status_multiplier', 'type_boost', 'final_score', 'negative_feedback_count', 'project_multiplier'] as const) expect(typeof sb[key]).toBe('number');
+      for (const key of ['confidence_multiplier', 'status_multiplier', 'type_boost', 'final_score', 'project_multiplier'] as const) expect(typeof sb[key]).toBe('number');
       expect(sb.project_multiplier).toBe(1);
       expect(sb.content_gate).toBeNull(); // the search path has no content gate in either ranker
       expect(sb.cc!.final).toBe(sb.final_score);
@@ -560,7 +560,7 @@ describe('CC scoring of local candidates', () => {
 });
 
 // ═════════════════════════════════════════════════════════════
-// 4. Preferences: type setting, dampening, confidence, status, raised to lambda; projection under asOf
+// 4. Preferences: type setting, confidence, status, raised to lambda (no damping, CP-stm-090); projection under asOf
 // ═════════════════════════════════════════════════════════════
 describe('CC preferences', () => {
   let db: Database; let ids: Record<'P0' | 'PT' | 'PC' | 'PS' | 'PN', string>;
@@ -580,7 +580,7 @@ describe('CC preferences', () => {
   afterAll(() => { db.close(); });
 
   for (const lambda of [0.5, 1]) {
-    test(`final = relevance x (type x dampening x confidence x status) ^ ${lambda}; the entries differ only in their preferences`, async () => {
+    test(`final = relevance x (type x confidence x status) ^ ${lambda}; a stored negative count changes nothing (CP-stm-090)`, async () => {
       const cc: CcProfile = { alpha: 0.5, lambda, kappa: KAPPA };
       const r = await run(db, null, { cc }, {}, { vec: false });
       const keys = Object.keys(ids) as Array<keyof typeof ids>;
@@ -593,7 +593,7 @@ describe('CC preferences', () => {
         PT: 1.15 * confidence(0.9) * 1.0, // decision type boost
         PC: 1.0 * confidence(0.5) * 1.0,
         PS: 1.0 * confidence(0.9) * 0.75, // hypothesis
-        PN: 1.0 * 0.7 * confidence(0.9) * 1.0, // four negative ratings: factor 0.70
+        PN: 1.0 * confidence(0.9) * 1.0, // a stored count of 4 no longer damps (CP-stm-090 B-N2): equals P0
       };
       for (const k of keys) {
         expect(cand(k).cc!.preference_product).toBeCloseTo(product[k], 12);
@@ -678,7 +678,7 @@ describe('CC across projects', () => {
     // Independent stored-row oracle, not the production score or the returned breakdown.
     expect(row.type).toBe('observation'); // type boost 1.0 in this fixture
     expect(['asserted','hypothesis']).toContain(row.epistemic_status);
-    return oDamp(row.negative_feedback_count) * (0.95 * row.confidence + 0.025) * (row.epistemic_status === 'hypothesis' ? 0.75 : 1);
+    return (0.95 * row.confidence + 0.025) * (row.epistemic_status === 'hypothesis' ? 0.75 : 1);
   };
 
   test('CP-stm-083: remote CC uses OWN raw BM25 and preferences, without a cross-project multiplier', async () => {

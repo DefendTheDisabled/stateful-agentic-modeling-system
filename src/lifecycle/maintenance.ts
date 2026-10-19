@@ -29,9 +29,7 @@ import {
   FRAGMENT_AVG_TOKEN_THRESHOLD,
   OVERSIZED_ENTRY_TOKENS,
   LONG_BY_DESIGN_SECTIONS,
-  MARGINAL_THRESHOLD,
 } from '../constants.js';
-import { getDecayConfig } from '../plugin/config.js';
 import type { SamsConfig } from '../plugin/config.js';
 import type { SessionPipelineStatus } from '../plugin/liveness.js';
 
@@ -68,7 +66,7 @@ export interface MaintenanceOptions {
   opencodeProjectId?: string | null;
   /** Session manager for stale session closure (CP-044) */
   sessionOrphanCloser?: SessionOrphanCloser | null;
-  /** CP-050: in-memory resolved config — decay authority for passive decay (local path) */
+  /** CP-050: in-memory resolved config. Accepted for compatibility; since CP-stm-090 removed passive decay, no task reads it. */
   config?: SamsConfig;
   /**
    * S3: V1/V2 session-pipeline status snapshot. When 'v2-suspected', the session-indexing
@@ -129,8 +127,12 @@ export function shouldRunMaintenance(sessionIndex: number): boolean {
  * 4. Embedding backfill — queue entries missing embeddings
  * 5. Session indexing backfill — queue pending session messages for FTS5 + vec0 indexing (§5.8)
  * 6. Session orphan cleanup — delete embeddings for sessions no longer in OpenCode DB (§5.8)
- * 7. Spacing average recalculation — update avg_session_gap for recently accessed entries
- * 8. Federation project pruning — deactivate projects inactive >30 days (CP-028.06)
+ * 6a. Stale session closure (CP-044)
+ * 6b. File embedding backfill
+ * 6c. File embedding orphan cleanup
+ * 9. Federation project pruning — deactivate projects inactive >30 days (CP-028.06)
+ * Tasks 7 (spacing recalculation) and 8 (passive TWU/TWEM decay) were removed by CP-stm-090 B-L1;
+ * task 9 keeps its number so run records stay comparable.
  *
  * Performance: Budget is MAINTENANCE_BUDGET_MS (200ms). If exceeded, skip remaining
  * tasks and log. Budget tracking uses performance.now() for precision.
@@ -391,125 +393,8 @@ export async function runProgrammaticMaintenance(
     tasksSkipped.push('file_embedding_orphan_cleanup');
   }
 
-  // ─── Task 7: Spacing recalculation ────────────────────────
-  if (!checkBudget()) {
-    try {
-      // Check if spacing recalculation is needed via project_meta flag
-      const flagRow = db.query<{ value: string }, [string]>(
-        `SELECT value FROM project_meta WHERE key = ?`
-      ).get('spacing_recalc_needed');
-
-      if (flagRow?.value === 'true') {
-        // CP-031.02: Recalculate avg_session_gap (session-index spacing) for entries
-        // with recent access. This is what the scoring CTE actually reads.
-        // Uses exponential moving average pattern matching feedback.ts.
-        db.run(`
-          UPDATE state_entries
-          SET avg_session_gap = (
-            SELECT AVG(session_gap)
-            FROM (
-              SELECT
-                ABS(s2.session_index - s1.session_index) AS session_gap
-              FROM retrieval_feedback rf1
-              JOIN sessions s1 ON rf1.session_id = s1.id
-              JOIN retrieval_feedback rf2
-                ON rf2.state_entry_id = rf1.state_entry_id
-                AND rf2.id = (
-                  SELECT MIN(rf3.id)
-                  FROM retrieval_feedback rf3
-                  WHERE rf3.state_entry_id = rf1.state_entry_id
-                    AND rf3.id > rf1.id
-                    AND rf3.useful_score >= ${MARGINAL_THRESHOLD}
-                )
-              JOIN sessions s2 ON rf2.session_id = s2.id
-              WHERE rf1.state_entry_id = state_entries.id
-                AND rf1.useful_score >= ${MARGINAL_THRESHOLD}
-                AND s1.session_index IS NOT NULL
-                AND s2.session_index IS NOT NULL
-            )
-          )
-          WHERE invalid_at IS NULL
-            AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
-            AND access_count > 1
-            AND last_accessed_at IS NOT NULL
-            AND julianday('now') - julianday(last_accessed_at) < 30
-        `);
-
-        // CP-031.02: Also recalculate avg_useful_spacing_days (calendar-day spacing)
-        // using the original calendar-day computation.
-        db.run(`
-          UPDATE state_entries
-          SET avg_useful_spacing_days = (
-            SELECT AVG(gap_days)
-            FROM (
-              SELECT
-                julianday(rf2.created_at) - julianday(rf1.created_at) AS gap_days
-              FROM retrieval_feedback rf1
-              JOIN retrieval_feedback rf2
-                ON rf2.state_entry_id = rf1.state_entry_id
-                AND rf2.id = (
-                  SELECT MIN(rf3.id)
-                  FROM retrieval_feedback rf3
-                  WHERE rf3.state_entry_id = rf1.state_entry_id
-                    AND rf3.id > rf1.id
-                )
-              WHERE rf1.state_entry_id = state_entries.id
-                AND rf1.useful_score >= ${MARGINAL_THRESHOLD}
-                AND rf2.useful_score >= ${MARGINAL_THRESHOLD}
-            )
-          )
-          WHERE invalid_at IS NULL
-            AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
-            AND access_count > 1
-            AND last_accessed_at IS NOT NULL
-            AND julianday('now') - julianday(last_accessed_at) < 30
-        `);
-
-        // Clear the flag
-        db.run(
-          `UPDATE project_meta SET value = 'false', modified_at = datetime('now') WHERE key = 'spacing_recalc_needed'`
-        );
-        tasksRun.push('spacing_recalculation');
-      } else {
-        tasksRun.push('spacing_recalculation:skipped_not_needed');
-      }
-    } catch {
-      tasksRun.push('spacing_recalculation:error');
-    }
-  } else {
-    budgetExceeded = true;
-    tasksSkipped.push('spacing_recalculation');
-  }
-
-  // ─── Task 8: Passive TWU/TWEM decay (CP-042, §7.6) ────────
-  // Decay TWU/TWEM for entries not rated in PASSIVE_DECAY_INTERVAL sessions.
-  // Keeps stored values approximately current for cheap query-time computation.
-  if (!checkBudget()) {
-    try {
-      // CP-050: passive decay uses the threaded in-memory config (DD-L3); absent config
-      // (legacy/test) falls back to snapshot → legacy project_meta → constants.
-      const decayConfig = getDecayConfig(db, options?.config);
-      const result = db.run(`
-        UPDATE state_entries
-        SET twu  = CASE WHEN twu  * EXP(-?1 * (?4 - last_twu_session_index)) < 0.001 THEN 0.0
-                        ELSE twu  * EXP(-?1 * (?4 - last_twu_session_index)) END,
-            twem = CASE WHEN twem * EXP(-?2 * (?4 - last_twu_session_index)) < 0.001 THEN 0.0
-                        ELSE twem * EXP(-?2 * (?4 - last_twu_session_index)) END,
-            last_twu_session_index = ?4
-        WHERE invalid_at IS NULL
-          AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
-          AND last_twu_session_index IS NOT NULL
-          AND last_twu_session_index < ?4 - ?3
-          AND (twu > 0.001 OR twem > 0.001)
-      `, [decayConfig.utility_decay_rate, decayConfig.stability_decay_rate, decayConfig.passive_decay_interval, sessionIndex]);
-      tasksRun.push(`passive_decay:${result.changes}`);
-    } catch {
-      tasksRun.push('passive_decay:error');
-    }
-  } else {
-    budgetExceeded = true;
-    tasksSkipped.push('passive_decay');
-  }
+  // CP-stm-090 B-L1: former Task 7 (spacing recalculation, gated on a flag no code sets) and Task 8 (passive
+  // TWU/TWEM decay) were removed; nothing that selects or orders what agents see reads those columns.
 
   // ─── Task 9: Federation project pruning (CP-028.06) ────────
   // Delete projects inactive >30 days and their associated data.

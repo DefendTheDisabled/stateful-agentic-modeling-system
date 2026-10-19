@@ -431,7 +431,7 @@ describe('processWritePipeline', () => {
     ).get()!.cnt).toBe(injectionBefore);
   });
 
-  test('REINFORCE updates times_derived and storage_strength', async () => {
+  test('REINFORCE updates times_derived and no legacy counter (CP-stm-090 A-W1/B-L1)', async () => {
     // Write first entry
     await processWritePipeline(db, {
       type: 'observation',
@@ -453,8 +453,8 @@ describe('processWritePipeline', () => {
     ).get();
 
     expect(after!.times_derived).toBe(before!.times_derived + 1);
-    expect(after!.storage_strength).toBeGreaterThan(before!.storage_strength);
-    expect(after!.access_count).toBe(before!.access_count + 1);
+    expect(after!.storage_strength).toBe(before!.storage_strength);
+    expect(after!.access_count).toBe(before!.access_count);
   });
 
   test('skip_audn creates entry even with duplicate content', async () => {
@@ -965,11 +965,12 @@ describe('CP-065 migration provenance preservation', () => {
     expect(after.metadata).toBe(before.metadata);
     expect(JSON.parse(after.metadata).migration_source).toEqual(MIGRATION_SOURCE);
     expect(after.times_derived).toBe(before.times_derived + 1);
-    expect(after.storage_strength).toBe(5.0);
-    expect(after.access_count).toBe(before.access_count + 1);
+    // CP-stm-090 A-W1/B-L1: REINFORCE keeps times_derived and confidence; the legacy counters stay put.
+    expect(after.storage_strength).toBe(before.storage_strength);
+    expect(after.access_count).toBe(before.access_count);
     expect(after.confidence).toBeGreaterThan(before.confidence);
     expect(after.confidence_source).toBe('bayesian');
-    expect(after.last_accessed_at).not.toBeNull();
+    expect(after.last_accessed_at).toBe(before.last_accessed_at);
     expect(db.query<{ count: number }, []>(`SELECT COUNT(*) AS count FROM write_audit_log`).get()!.count).toBe(auditBefore + 1);
     expect(db.query<{ action: string; similarity_score: number; decision_reason: string }, []>(
       `SELECT action, similarity_score, decision_reason FROM write_audit_log ORDER BY id DESC LIMIT 1`,

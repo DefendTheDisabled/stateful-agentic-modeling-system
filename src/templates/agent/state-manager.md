@@ -68,7 +68,7 @@ You have 14 standard tools across four categories. `sams_sql` carries three mode
 | Tool | Purpose |
 |------|---------|
 | `sams_sql` | Direct SQL access with three modes. `mode:'read'` (default): one SELECT/WITH/PRAGMA statement on a read-only connection — this project, another registered project (project), or federation. `mode:'write'`: `target:'project'` (INSERT/UPDATE/DELETE on `session_agents`; INSERT on other telemetry; closed single-key UPDATE on non-manifest `project_meta`; one exact insert-once `migration_manifest` statement; UPDATE on `delegation_events`) or `target:'federation'` (INSERT/UPDATE/DELETE on `registry_entries` and `project_groups`; INSERT/DELETE on `registry_project_associations`, `registry_cross_refs` and `project_group_members`). `mode:'maintenance'`: privileged recovery/correction of safe `state_entries` columns + recoverable app tables — requires `reason` + `write_tables`, human-approved per session via `ctx.ask` (see Tool Selection below). Load `/sams-schema` before complex queries and `/state-migration` before using the manifest exception. |
-| `sams_rate_retrieval` | Rate retrieval utility. Holistic 0.0–1.0 `useful_score` per entry. Process ratings from callers' `/sams-state-update` payloads (retrieval ratings section). Updates accessibility dynamics (storage_strength, access_utility_sum, session spacing). |
+| `sams_rate_retrieval` | Record how useful an entry was in one use. Holistic 0.0–1.0 `useful_score` per entry. Process ratings from callers' `/sams-state-update` payloads (retrieval ratings section). The rating is stored as a feedback row; item 10 under Session-start model curation says what reads it. |
 
 ### Tool Selection: State Edits vs Maintenance
 

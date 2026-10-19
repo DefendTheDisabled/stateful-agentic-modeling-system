@@ -16,7 +16,6 @@ import { recordVectorAttribution } from '../core/schema.js';
 import { embedDocumentAttributed } from './embedding.js';
 import {
   DEFAULT_CONFIDENCE,
-  STORAGE_STRENGTH_CAP,
   CONFIDENCE_REINFORCE_RATE,
   COMPACT_SUMMARY_PASSTHROUGH_TOKENS,
   COMPACT_SUMMARY_MAX_CHARS,
@@ -404,7 +403,7 @@ export async function processWritePipeline(
 }
 
 /**
- * Handle REINFORCE: update existing entry's counters (§4.2 Step 11).
+ * Handle REINFORCE: update existing entry's times_derived and confidence (§4.2 Step 11).
  */
 function reinforceEntry(
   db: Database,
@@ -421,19 +420,16 @@ function reinforceEntry(
 ): WriteOutput {
   db.exec('BEGIN IMMEDIATE');
   try {
-    // Update existing entry: times_derived +1, storage_strength +0.1 (cap 5.0),
-    // access_count +1, last_accessed_at = now
-    // Also apply confidence REINFORCE: new = old + (1-old) × 0.15
+    // Update existing entry: times_derived +1 and confidence REINFORCE: new = old + (1-old) × 0.15
+    // (confidence is a live search input). CP-stm-090 A-W1/B-L1: storage_strength, access_count and
+    // last_accessed_at are no longer changed.
     db.run(
       `UPDATE state_entries
        SET times_derived = times_derived + 1,
-           storage_strength = MIN(storage_strength + 0.1, ?),
-           access_count = access_count + 1,
-           last_accessed_at = datetime('now'),
            confidence = confidence + (1.0 - confidence) * ?,
            confidence_source = 'bayesian'
        WHERE id = ?`,
-      [STORAGE_STRENGTH_CAP, CONFIDENCE_REINFORCE_RATE, matchedId]
+      [CONFIDENCE_REINFORCE_RATE, matchedId]
     );
 
     // Log REINFORCE in write_audit_log

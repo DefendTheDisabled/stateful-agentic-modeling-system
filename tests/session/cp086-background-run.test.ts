@@ -702,9 +702,10 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 D7 — maintenance returns while the
     const maintenanceMs = performance.now() - t0;
     expect(maintenanceMs).toBeLessThan(1_000);
     expect(result.tasks_run).toContain('session_indexing_backfill:background_started');
-    // Tasks 6-9 are reached (the 22-128 s Task 5 starved them every time, CP E8).
+    // Tasks 6-9 are reached (the 22-128 s Task 5 starved them every time, CP E8). CP-stm-090 B-L1 removed
+    // tasks 7 (spacing_recalculation) and 8 (passive_decay).
     for (const task of ['session_orphan_cleanup', 'stale_session_closure', 'file_embedding_backfill',
-      'file_embedding_orphan_cleanup', 'spacing_recalculation', 'passive_decay', 'federation_project_pruning']) {
+      'file_embedding_orphan_cleanup', 'federation_project_pruning']) {
       expect({ task, ran: result.tasks_run.some(t => t.startsWith(task)) }).toEqual({ task, ran: true });
     }
     expect(result.tasks_skipped).toEqual([]);

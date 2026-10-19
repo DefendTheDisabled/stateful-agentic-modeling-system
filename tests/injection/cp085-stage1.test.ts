@@ -26,7 +26,6 @@ import { SessionManager } from '../../src/plugin/session.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { rateRetrieval } from '../../src/read/feedback.js';
 import type { CTEParams, InjectionState, SnapshotRepresentation } from '../../src/types.js';
-import { SEARCH_RANKING_FAMILY } from '../../src/constants.js';
 
 const T = '2026-10-14T12:00:00.000Z';
 let db: Database;
@@ -523,35 +522,33 @@ describe('CP-stm-085 A7 — delivery rows without reinforcement, real use unchan
     expect(db.query<{ n: number }, []>('SELECT COUNT(*) n FROM state_entries WHERE access_count = 7').get()!.n).toBe(3);
   });
 
-  test('actual successful GET and positive/context/marginal/negative ratings preserve their distinct effects', async () => {
+  test('actual successful GET and positive/context/marginal/low ratings record use without changing legacy counters (CP-stm-090)', async () => {
     seed(1, { type: 'guide', content: 'A real guide for the work.' });
     const manager = new SessionManager();
     const tools = createOpenCodeTools({ db, readDb: db, federationDb: null, embeddingProvider: null,
       sessionManager: manager, projectPath: '/isolated/cp085', sessionDb: null, resolvedConfig: CONFIG_DEFAULTS });
     const ctx: any = { sessionID: 'current', messageID: 'carrier', agent: 'associate-gpt', abort: new AbortController().signal,
       metadata() {}, ask: async () => {} };
+    const counters = () => db.query<{ access_count: number; storage_strength: number; last_accessed_at: string; twu: number; twem: number;
+      negative_feedback_count: number }, []>(
+      'SELECT access_count, storage_strength, last_accessed_at, twu, twem, negative_feedback_count FROM state_entries WHERE id=1').get()!;
+    const seeded = { access_count: 7, storage_strength: 1.49, last_accessed_at: '2026-09-01 00:00:00', twu: 0, twem: 0, negative_feedback_count: 0 };
     await select();
-    expect(db.query<{ storage_strength: number }, []>('SELECT storage_strength FROM state_entries WHERE id=1').get()!.storage_strength).toBe(1.49);
+    expect(counters()).toEqual(seeded);
     const got = JSON.parse(await tools.sams_get_state.execute({ entry_ids: ['test-project:1', 'test-project:999'] }, ctx));
     expect(got.entries).toHaveLength(2);
     expect(got.entries.filter((entry: { error?: unknown }) => !entry.error)).toHaveLength(1);
     expect(got.entries[1].error).toBeDefined();
-    const used = db.query<{ access_count: number; storage_strength: number; last_accessed_at: string }, []>(
-      'SELECT access_count, storage_strength, last_accessed_at FROM state_entries WHERE id=1').get()!;
-    expect(used.access_count).toBe(8);
-    expect(used.storage_strength).toBeCloseTo(SEARCH_RANKING_FAMILY === 'r0f' ? 1.59 : 1.49, 8); // CP-stm-087 L2: +0.1 only under R0+F
-    expect(used.last_accessed_at).not.toBe('2026-09-01 00:00:00');
+    // The successful GET is still recorded as a Mode-3 delivery; the entry's counters are not bumped (A-W1).
+    expect(db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM injection_log WHERE state_entry_id = 1 AND injection_type = 'mode3_retrieval'").get()!.n).toBe(1);
+    expect(counters()).toEqual(seeded);
     const context = manager.getOrCreateSession(db, 'current', '/isolated/cp085').context;
-    rateRetrieval(db, { entry_id: 'test-project:1', useful_score: 0.8, retrieval_mode: 'context' }, context);
-    const high = db.query<{ storage_strength: number; twu: number; twem: number }, []>('SELECT storage_strength,twu,twem FROM state_entries WHERE id=1').get()!;
-    expect(high.storage_strength).toBeGreaterThan(used.storage_strength);
-    expect(high.twu).toBeGreaterThan(0); expect(high.twem).toBeGreaterThan(0);
-    rateRetrieval(db, { entry_id: 'test-project:1', useful_score: 0.2, retrieval_mode: 'context' }, context);
-    expect(db.query<{ storage_strength: number }, []>('SELECT storage_strength FROM state_entries WHERE id=1').get()!.storage_strength).toBe(high.storage_strength);
-    rateRetrieval(db, { entry_id: 'test-project:1', useful_score: 0.05, retrieval_mode: 'context' }, context);
-    const negative = db.query<{ storage_strength: number; negative_feedback_count: number }, []>('SELECT storage_strength,negative_feedback_count FROM state_entries WHERE id=1').get()!;
-    expect(negative.storage_strength).toBeLessThan(high.storage_strength);
-    expect(negative.negative_feedback_count).toBe(1);
+    for (const score of [0.8, 0.2, 0.05]) {
+      rateRetrieval(db, { entry_id: 'test-project:1', useful_score: score, retrieval_mode: 'context' }, context);
+      expect(counters()).toEqual(seeded);
+    }
+    expect(db.query<{ scores: string }, []>('SELECT group_concat(useful_score) AS scores FROM retrieval_feedback WHERE state_entry_id = 1 ORDER BY id').get()!.scores)
+      .toBe('0.8,0.2,0.05');
   });
 });
 

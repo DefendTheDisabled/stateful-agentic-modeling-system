@@ -416,12 +416,12 @@ describe('CP-087 BD10 conditions (Principal-Opus approval): timeout, caller tran
 });
 
 describe('CP-087 L2 and status', () => {
-  test('a b2c release keeps access count/time but no longer adds +0.1 storage_strength per retrieval', async () => {
+  test('a retrieval changes neither access count/time nor storage_strength (CP-087 L2, then CP-stm-090 A-W1)', async () => {
     const { db, tools, ctx, ids } = await world();
     const before = db.query<{ s: number; c: number }, [string]>('SELECT storage_strength AS s, access_count AS c FROM state_entries WHERE entry_id = ?').get(ids[0]!)!;
     await tools.sams_get_state.execute({ entry_ids: [ids[0]] } as never, ctx('ses_root', 'm1') as never);
     const after = db.query<{ s: number; c: number }, [string]>('SELECT storage_strength AS s, access_count AS c FROM state_entries WHERE entry_id = ?').get(ids[0]!)!;
-    expect(after).toEqual({ s: before.s, c: before.c + 1 });
+    expect(after).toEqual({ s: before.s, c: before.c });
   });
 
   test('sams_status reports ready, then degraded with pending rows, and the observation counts against the 1 GB review point', async () => {

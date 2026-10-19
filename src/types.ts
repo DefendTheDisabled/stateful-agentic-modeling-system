@@ -931,7 +931,6 @@ export interface ScoringBreakdown {
   status_multiplier: number;
   type_boost: number;
   phase_boost: number | null;
-  negative_feedback_count: number;
   content_gate: number | null;
   project_multiplier: number;
   final_score: number;
@@ -1417,19 +1416,12 @@ export interface RateRetrievalInput {
   on_behalf_of_actor_id?: string;
 }
 
-/** sams_rate_retrieval output (§5.1) */
+/** sams_rate_retrieval output (§5.1). CP-stm-090 P4: no legacy counter before/after fields; nothing computes them. */
 export interface RateRetrievalOutput {
   entry_id: string;
   useful_score: number;
+  /** 'high_utility' ≥ 0.7, 'moderate_utility' ≥ 0.4, 'marginal_utility' ≥ 0.1, 'low_utility' below. */
   rating_zone: string;
-  storage_strength_before: number;
-  storage_strength_after: number;
-  access_utility_sum_before: number;
-  access_utility_sum_after: number;
-  twu_before: number;
-  twu_after: number;
-  twem_before: number;
-  twem_after: number;
   reason_logged: boolean;
   feedback_id: number;
 }

@@ -235,14 +235,13 @@ describe('runProgrammaticMaintenance', () => {
     expect(result.tasks_run).toContain('wal_checkpoint');
   });
 
-  test('skips spacing recalculation when flag is not set', async () => {
+  test('runs no spacing recalculation task, flag or not (CP-stm-090 B-L1)', async () => {
     const result = await runProgrammaticMaintenance(db, 20);
 
-    const spacingTask = result.tasks_run.find(t => t.startsWith('spacing_recalculation'));
-    expect(spacingTask).toBe('spacing_recalculation:skipped_not_needed');
+    expect(result.tasks_run.some(t => t.startsWith('spacing_recalculation'))).toBe(false);
   });
 
-  test('runs spacing recalculation when flag is set', async () => {
+  test('a set spacing flag is neither acted on nor cleared (CP-stm-090 B-L1)', async () => {
     db.run(
       `INSERT INTO project_meta (key, value, modified_at)
        VALUES ('spacing_recalc_needed', 'true', datetime('now'))
@@ -251,14 +250,11 @@ describe('runProgrammaticMaintenance', () => {
 
     const result = await runProgrammaticMaintenance(db, 20);
 
-    const spacingTask = result.tasks_run.find(t => t === 'spacing_recalculation');
-    expect(spacingTask).toBe('spacing_recalculation');
-
-    // Flag should be cleared after recalculation
+    expect(result.tasks_run.some(t => t.startsWith('spacing_recalculation'))).toBe(false);
     const flag = db.query<{ value: string }, [string]>(
       `SELECT value FROM project_meta WHERE key = ?`
     ).get('spacing_recalc_needed');
-    expect(flag!.value).toBe('false');
+    expect(flag!.value).toBe('true');
   });
 
   test('logs maintenance result to project_meta', async () => {
@@ -438,7 +434,7 @@ describe('runProgrammaticMaintenance', () => {
     } finally { sessionDb.close(); }
   });
 
-  test('spacing and passive decay mutate active controls only', async () => {
+  test('spacing and passive decay no longer mutate any row, active or retired (CP-stm-090 B-L1)', async () => {
     db.exec(`
       INSERT INTO state_entries (
         entry_id, type, title, content, actor_type, access_count, last_accessed_at,
@@ -455,29 +451,13 @@ describe('runProgrammaticMaintenance', () => {
     `);
 
     await runProgrammaticMaintenance(db, 20, { budgetMs: 10_000 });
-    const active = db.query<{
-      avg_session_gap: number | null;
-      avg_useful_spacing_days: number | null;
-      twu: number;
-      twem: number;
-    }, []>(`
-      SELECT avg_session_gap, avg_useful_spacing_days, twu, twem
-      FROM state_entries WHERE entry_id = 'maintenance-active-decay'
-    `).get()!;
-    const retired = db.query<typeof active, []>(`
-      SELECT avg_session_gap, avg_useful_spacing_days, twu, twem
-      FROM state_entries WHERE entry_id = 'maintenance-retired-decay'
-    `).get()!;
-    expect(active.avg_session_gap).toBeNull();
-    expect(active.avg_useful_spacing_days).toBeNull();
-    expect(active.twu).toBeLessThan(1);
-    expect(active.twem).toBeLessThan(1);
-    expect(retired).toEqual({
-      avg_session_gap: 123,
-      avg_useful_spacing_days: 123,
-      twu: 1,
-      twem: 1,
-    });
+    const pick = (entryId: string) => db.query(`
+      SELECT avg_session_gap, avg_useful_spacing_days, twu, twem, last_twu_session_index
+      FROM state_entries WHERE entry_id = ?
+    `).get(entryId);
+    const planted = { avg_session_gap: 123, avg_useful_spacing_days: 123, twu: 1, twem: 1, last_twu_session_index: 1 };
+    expect(pick('maintenance-active-decay')).toEqual(planted);
+    expect(pick('maintenance-retired-decay')).toEqual(planted);
   });
 });
 

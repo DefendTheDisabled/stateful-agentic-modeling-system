@@ -2,7 +2,7 @@
  * Tests for Module 3 — Accessibility Dynamics (§7.4)
  *
  * Tests stability computation, RS decay, hybrid effective distance,
- * and negative dampening against known values.
+ * against known values (negative dampening was removed by CP-stm-090).
  */
 import { describe, test, expect } from 'bun:test';
 
@@ -10,7 +10,6 @@ import {
   computeStability,
   computeRetrievalStrength,
   computeHybridDecay,
-  applyNegativeDampening,
 } from '../../src/scoring/accessibility.js';
 
 import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
@@ -205,42 +204,7 @@ describe('golden dataset: RS values', () => {
   }
 });
 
-// ────────────────────────────────────────────────────────────────
-// applyNegativeDampening
-// ────────────────────────────────────────────────────────────────
-describe('applyNegativeDampening', () => {
-  test('count=0 → no dampening', () => {
-    expect(applyNegativeDampening(1.0, 0)).toBe(1.0);
-  });
-
-  test('count=1 → factor 0.80', () => {
-    expect(applyNegativeDampening(1.0, 1)).toBeCloseTo(0.80, 4);
-  });
-
-  test('count=2 → factor 0.80', () => {
-    expect(applyNegativeDampening(1.0, 2)).toBeCloseTo(0.80, 4);
-  });
-
-  test('count=3 → factor 0.70', () => {
-    expect(applyNegativeDampening(1.0, 3)).toBeCloseTo(0.70, 4);
-  });
-
-  test('count=6 → factor 0.70', () => {
-    expect(applyNegativeDampening(1.0, 6)).toBeCloseTo(0.70, 4);
-  });
-
-  test('count=7 → factor 0.60', () => {
-    expect(applyNegativeDampening(1.0, 7)).toBeCloseTo(0.60, 4);
-  });
-
-  test('count=100 → factor 0.60', () => {
-    expect(applyNegativeDampening(1.0, 100)).toBeCloseTo(0.60, 4);
-  });
-
-  test('dampening on a real score', () => {
-    expect(applyNegativeDampening(0.85, 5)).toBeCloseTo(0.85 * 0.70, 4);
-  });
-});
+// CP-stm-090 B-N2: applyNegativeDampening was removed with the negative category (state-model:1337).
 
 // ────────────────────────────────────────────────────────────────
 // Walkthrough 5: Accessibility Dynamics lifecycle

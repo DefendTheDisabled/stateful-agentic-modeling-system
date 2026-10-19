@@ -197,7 +197,6 @@ const TEST_FIXTURE_REFS = [
   'nested:tests/read/search.test.ts',
   'nested:tests/read/tools.test.ts',
   'nested:tests/scoring/cte.test.ts',
-  'nested:tests/tracking/transitions.test.ts',
   'nested:tests/write/audn.test.ts',
   'nested:tests/write/pipeline.test.ts',
   'nested:tests/write/tools.test.ts',
@@ -607,7 +606,7 @@ const DIRECT_SOURCE_MAP: Readonly<Record<string, DirectClassification>> = {
   },
   'src/plugin/tools.ts': {
     classification: 'guarded', purpose: 'whole-call Mode-3 preflight and active target revalidation',
-    anchors: ['isActiveEntryType', 'recordTransitionsForGetState'],
+    anchors: ['isActiveEntryType'], // CP-stm-090 A-W2: recordTransitionsForGetState retired
   },
   'src/read/feedback.ts': {
     classification: 'guarded', purpose: 'local/federated retrieval rating validation before side effects',
@@ -1614,37 +1613,18 @@ describe('CP-070 B-11 executable retirement census', () => {
     expect(feedback).toContain('export function rateRetrieval');
     expect(feedback).toContain('resolveActiveStateEndpoint(db, input.entry_id, federationDb)');
     expect(readText(join(SAMS_ROOT, 'src/write/pipeline.ts'))).toContain('export async function processWritePipeline');
-    const transitions = readText(join(SAMS_ROOT, 'src/tracking/transitions.ts'));
-    expect(transitions).toContain('resolveEntryIds is strict but resolves only inside its supplied database');
-    expect(transitions).not.toMatch(/\bresolveEntryIds\s*\(/u);
+    // CP-stm-090 A-W2: the automatic transition writer (src/tracking/transitions.ts) was retired.
+    expect(existsSync(join(SAMS_ROOT, 'src/tracking/transitions.ts'))).toBe(false);
   });
 
-  test('pins deployed and scaffold getState transition callers and implemented endpoint validation', () => {
-    expect(productionFilesContaining(/\brecordTransitionsForGetState\s*\(/u)).toEqual([
-      'src/plugin/mcp-bridge.ts',
-      'src/plugin/tools.ts',
-      'src/tracking/transitions.ts',
-    ]);
-    const transitions = readText(join(SAMS_ROOT, 'src/tracking/transitions.ts'));
-    for (const anchor of [
-      'const sessionAccessMap = new Map<string, string>()',
-      'const current = resolveActiveStateEndpoint(db, entryId, federationDb)',
-      'const previous = resolveActiveStateEndpoint(db, previousEntryId, federationDb)',
-      'INSERT INTO transition_counts',
-      'sessionAccessMap.set(sessionId, current.entry_id)',
-      'canonicalCandidatesForRequest(db, requestedId, federationDb)',
-      'for (const requestedId of requestedIds)',
-      'recordTransition(db, sessionId, match, federationDb)',
-      'recordTransition(db, sessionId, entry.entry_id, federationDb)',
-    ]) expect(transitions).toContain(anchor);
-    expect(transitions.indexOf('if (!current) return')).toBeLessThan(transitions.indexOf('sessionAccessMap.set(sessionId, current.entry_id)'));
-    expect(transitions.indexOf('const previous = resolveActiveStateEndpoint')).toBeLessThan(transitions.indexOf('INSERT INTO transition_counts'));
+  test('pins deployed and scaffold getState callers (no transition writer, CP-stm-090 A-W2) and implemented endpoint validation', () => {
+    expect(productionFilesContaining(/\brecordTransitions?(?:ForGetState)?\s*\(/u)).toEqual([]);
+    expect(productionFilesContaining(/tracking\/transitions/u)).toEqual([]);
 
     const deployedCaller = readText(join(SAMS_ROOT, 'src/plugin/tools.ts'));
     const scaffoldCaller = readText(join(SAMS_ROOT, 'src/plugin/mcp-bridge.ts'));
     for (const [label, caller] of [['deployed', deployedCaller], ['scaffold', scaffoldCaller]] as const) {
       expect(caller, `${label} caller lost getState`).toContain('getState(');
-      expect(caller, `${label} caller lost transition tracking`).toContain('recordTransitionsForGetState(');
       expect(caller, `${label} caller no longer threads federation context`).toContain('federationDb');
     }
 

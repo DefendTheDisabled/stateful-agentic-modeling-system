@@ -3,7 +3,7 @@
  *
  * Validates:
  * - Scoring CTE: decayed TWU/TWEM values, Bayesian prior for zero-rated entries
- * - Feedback: TWU/TWEM decay-then-add, correct values after rating
+ * - Feedback and passive decay: retired by CP-stm-090 B-L1 (no rating or maintenance writes TWU/TWEM)
  * - Maintenance: passive decay updates, noise-floor skip
  * - Migration: backfill correctness from retrieval_feedback
  */
@@ -179,136 +179,36 @@ describe('CP-042 Scoring CTE — Bayesian prior', () => {
 // ────────────────────────────────────────────────────────────────
 // Feedback Tests — TWU/TWEM update
 // ────────────────────────────────────────────────────────────────
-describe('CP-042 Feedback — TWU/TWEM decay-then-add', () => {
+describe('CP-042 Feedback TWU/TWEM writes retired (CP-stm-090 B-L1)', () => {
   let db: Database;
 
   beforeAll(() => {
     const result = createTestDb();
     db = result.db;
     seedProjectMeta(db);
-    // Need a session for rating
     db.run(`INSERT INTO sessions (id, started_at, session_index) VALUES ('s1', datetime('now'), 10)`);
   });
 
   afterAll(() => cleanupDb(db));
 
-  test('first rating on fresh entry initializes TWU/TWEM', () => {
-    seedEntry(db, { entry_id: 'fresh-entry', twu: 0, twem: 0, last_twu_session_index: null });
+  const utility = (entryId: string) => db.query<Record<string, unknown>, [string]>(
+    'SELECT twu, twem, last_twu_session_index, access_utility_sum FROM state_entries WHERE entry_id = ?',
+  ).get(entryId)!;
 
-    const result = rateRetrieval(db, {
-      entry_id: 'fresh-entry',
-      useful_score: 0.8,
-      retrieval_mode: 'context',
-    }, makeSession(10));
-
-    expect(result.twu_before).toBe(0.0);
-    expect(result.twem_before).toBe(0.0);
-    expect(result.twu_after).toBe(0.8); // 0.0 + 0.8
-    expect(result.twem_after).toBe(1.0); // 0.0 + 1.0
-  });
-
-  test('second rating in same session: no decay, just add', () => {
-    seedEntry(db, { entry_id: 'same-session', twu: 2.0, twem: 3.0, last_twu_session_index: 15 });
-
-    const result = rateRetrieval(db, {
-      entry_id: 'same-session',
-      useful_score: 0.5,
-      retrieval_mode: 'search',
-    }, makeSession(15)); // Same session index
-
-    // deltaS = 0 → no decay
-    expect(result.twu_after).toBeCloseTo(2.5, 4); // 2.0 + 0.5
-    expect(result.twem_after).toBeCloseTo(4.0, 4); // 3.0 + 1.0
-  });
-
-  test('rating after gap: decay then add', () => {
-    seedEntry(db, { entry_id: 'gap-entry', twu: 4.0, twem: 5.0, last_twu_session_index: 5 });
-
-    const result = rateRetrieval(db, {
-      entry_id: 'gap-entry',
-      useful_score: 0.9,
-      retrieval_mode: 'context',
-    }, makeSession(25)); // 20 session gap
-
-    // Decay: twu_decayed = 4.0 * exp(-0.04*20) ≈ 1.797
-    // twem_decayed = 5.0 * exp(-0.02*20) ≈ 3.352
-    const expectedTwu = 4.0 * Math.exp(-0.04 * 20) + 0.9;
-    const expectedTwem = 5.0 * Math.exp(-0.02 * 20) + 1.0;
-    expect(result.twu_after).toBeCloseTo(expectedTwu, 2);
-    expect(result.twem_after).toBeCloseTo(expectedTwem, 2);
-  });
-
-  test('marginal rating (0.1-0.4) updates TWU/TWEM', () => {
-    seedEntry(db, { entry_id: 'marginal-twu', twu: 1.0, twem: 2.0, last_twu_session_index: 10 });
-
-    const result = rateRetrieval(db, {
-      entry_id: 'marginal-twu',
-      useful_score: 0.2,
-      retrieval_mode: 'search',
-    }, makeSession(10));
-
-    expect(result.twu_after).toBeCloseTo(1.2, 4); // 1.0 + 0.2
-    expect(result.twem_after).toBeCloseTo(3.0, 4); // 2.0 + 1.0
-    expect(result.rating_zone).toBe('marginal_utility');
-  });
-
-  test('negative rating does NOT update TWU/TWEM', () => {
-    seedEntry(db, { entry_id: 'negative-twu', twu: 1.0, twem: 2.0, last_twu_session_index: 10 });
-
-    const result = rateRetrieval(db, {
-      entry_id: 'negative-twu',
-      useful_score: 0.05,
-      retrieval_mode: 'context',
-    }, makeSession(10));
-
-    expect(result.twu_before).toBe(1.0);
-    expect(result.twu_after).toBe(1.0); // unchanged
-    expect(result.twem_before).toBe(2.0);
-    expect(result.twem_after).toBe(2.0); // unchanged
-    expect(result.rating_zone).toBe('negative');
-  });
-
-  test('session index fallback: null session index uses entry last_twu_session_index', () => {
-    seedEntry(db, { entry_id: 'no-session-idx', twu: 3.0, twem: 4.0, last_twu_session_index: 20 });
-
-    // Pass session with null index — should use entry's last_twu_session_index (deltaS=0)
-    const session = makeSession(0);
-    (session as any).session_index = null;
-
-    const result = rateRetrieval(db, {
-      entry_id: 'no-session-idx',
-      useful_score: 0.6,
-      retrieval_mode: 'context',
-    }, session);
-
-    // No decay (deltaS=0), just add
-    expect(result.twu_after).toBeCloseTo(3.6, 4);
-    expect(result.twem_after).toBeCloseTo(5.0, 4);
-  });
-
-  test('access_utility_sum still incremented alongside TWU/TWEM', () => {
-    seedEntry(db, {
-      entry_id: 'aus-compat',
-      twu: 0, twem: 0,
-      access_utility_sum: 5.0,
-      last_twu_session_index: 10,
+  for (const [label, score, index] of [['high', 0.8, 30], ['marginal', 0.2, 30], ['low', 0.05, 30], ['high, no session index', 0.9, null]] as const) {
+    test(`a ${label} rating leaves TWU, TWEM, their session anchor and access_utility_sum unchanged`, () => {
+      const entryId = `retired-${label.replace(/\W+/g, '-')}`;
+      seedEntry(db, { entry_id: entryId, twu: 2.0, twem: 3.0, last_twu_session_index: 10 });
+      const before = utility(entryId);
+      const session = { ...makeSession(30), session_index: index } as SessionContext;
+      const result = rateRetrieval(db, { entry_id: entryId, useful_score: score, retrieval_mode: 'search' }, session) as RateRetrievalOutput;
+      expect(result).not.toHaveProperty('twu_after');
+      expect(utility(entryId)).toEqual(before);
     });
-
-    const result = rateRetrieval(db, {
-      entry_id: 'aus-compat',
-      useful_score: 0.7,
-      retrieval_mode: 'context',
-    }, makeSession(10));
-
-    expect(result.access_utility_sum_after).toBe(5.7); // 5.0 + 0.7
-    expect(result.twu_after).toBeCloseTo(0.7, 4); // 0.0 + 0.7
-  });
+  }
 });
 
-// ────────────────────────────────────────────────────────────────
-// Maintenance Tests — Passive Decay
-// ────────────────────────────────────────────────────────────────
-describe('CP-042 Maintenance — Passive Decay', () => {
+describe('CP-042 Maintenance Passive Decay retired (CP-stm-090 B-L1)', () => {
   let db: Database;
 
   beforeAll(() => {
@@ -319,88 +219,12 @@ describe('CP-042 Maintenance — Passive Decay', () => {
 
   afterAll(() => cleanupDb(db));
 
-  test('passive decay updates stale entries', async () => {
-    // Entry last updated at session 10, current session 20 (gap > PASSIVE_DECAY_INTERVAL)
+  test('a due maintenance run leaves stale TWU/TWEM and their anchor unchanged and names no passive_decay task', async () => {
     seedEntry(db, { entry_id: 'decay-target', twu: 2.0, twem: 3.0, last_twu_session_index: 10 });
-
-    await runProgrammaticMaintenance(db, 20, { budgetMs: 5000 });
-
-    const row = db.query<{ twu: number; twem: number; last_twu_session_index: number }, [string]>(
-      'SELECT twu, twem, last_twu_session_index FROM state_entries WHERE entry_id = ?'
-    ).get('decay-target');
-
-    expect(row).toBeDefined();
-    const expectedTwu = 2.0 * Math.exp(-UTILITY_DECAY_RATE * 10);
-    const expectedTwem = 3.0 * Math.exp(-STABILITY_DECAY_RATE * 10);
-    expect(row!.twu).toBeCloseTo(expectedTwu, 3);
-    expect(row!.twem).toBeCloseTo(expectedTwem, 3);
-    expect(row!.last_twu_session_index).toBe(20);
-  });
-
-  test('passive decay skips recent entries', async () => {
-    // Entry last updated at session 18, current session 20 (gap < PASSIVE_DECAY_INTERVAL)
-    seedEntry(db, { entry_id: 'recent-entry', twu: 1.0, twem: 2.0, last_twu_session_index: 18 });
-
-    await runProgrammaticMaintenance(db, 20, { budgetMs: 5000 });
-
-    const row = db.query<{ twu: number; twem: number }, [string]>(
-      'SELECT twu, twem FROM state_entries WHERE entry_id = ?'
-    ).get('recent-entry');
-
-    expect(row!.twu).toBe(1.0); // unchanged
-    expect(row!.twem).toBe(2.0); // unchanged
-  });
-
-  test('passive decay skips noise-floor entries', async () => {
-    // Entry at noise floor (twu < 0.001 AND twem < 0.001)
-    seedEntry(db, { entry_id: 'noise-floor', twu: 0.0005, twem: 0.0003, last_twu_session_index: 5 });
-
-    await runProgrammaticMaintenance(db, 20, { budgetMs: 5000 });
-
-    const row = db.query<{ twu: number; twem: number }, [string]>(
-      'SELECT twu, twem FROM state_entries WHERE entry_id = ?'
-    ).get('noise-floor');
-
-    // Should be unchanged (both below 0.001 threshold)
-    expect(row!.twu).toBe(0.0005);
-    expect(row!.twem).toBe(0.0003);
-  });
-
-  test('passive decay truncates below-threshold values to 0.0', async () => {
-    // Entry with very small TWU that will decay below 0.001
-    const tinyTwu = 0.002; // Will decay well below 0.001 over 50 sessions
-    seedEntry(db, { entry_id: 'truncate-target', twu: tinyTwu, twem: 5.0, last_twu_session_index: 10 });
-
-    await runProgrammaticMaintenance(db, 70, { budgetMs: 5000 });
-
-    const row = db.query<{ twu: number; twem: number }, [string]>(
-      'SELECT twu, twem FROM state_entries WHERE entry_id = ?'
-    ).get('truncate-target');
-
-    // TWU should be truncated to 0.0 (0.002 * exp(-0.04 * 60) ≈ 0.00018 < 0.001)
-    expect(row!.twu).toBe(0.0);
-    // TWEM should still be positive (5.0 * exp(-0.02 * 60) ≈ 1.51)
-    expect(row!.twem).toBeGreaterThan(0.001);
-  });
-
-  test('passive decay does not corrupt modified_at (column-scoped trigger)', async () => {
-    seedEntry(db, { entry_id: 'modified-at-check', twu: 1.0, twem: 2.0, last_twu_session_index: 5 });
-
-    // Record modified_at before decay
-    const before = db.query<{ modified_at: string }, [string]>(
-      'SELECT modified_at FROM state_entries WHERE entry_id = ?'
-    ).get('modified-at-check');
-
-    // Wait a tiny bit so datetime('now') would differ
-    await new Promise(r => setTimeout(r, 50));
-    await runProgrammaticMaintenance(db, 20, { budgetMs: 5000 });
-
-    const after = db.query<{ modified_at: string }, [string]>(
-      'SELECT modified_at FROM state_entries WHERE entry_id = ?'
-    ).get('modified-at-check');
-
-    // modified_at should NOT change (trigger is scoped to substantive columns)
-    expect(after!.modified_at).toBe(before!.modified_at);
+    const result = await runProgrammaticMaintenance(db, 20 + PASSIVE_DECAY_INTERVAL, { budgetMs: 5000 });
+    expect(db.query('SELECT twu, twem, last_twu_session_index FROM state_entries WHERE entry_id = ?').get('decay-target'))
+      .toEqual({ twu: 2.0, twem: 3.0, last_twu_session_index: 10 });
+    expect(result.tasks_run.some(task => task.startsWith('passive_decay'))).toBe(false);
   });
 });
 

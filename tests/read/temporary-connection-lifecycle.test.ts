@@ -109,8 +109,9 @@ describe('Windows transient get_state and rating connections', () => {
       if (fail) expect((failure as Error)?.message).toContain('fixture rating failure');
       else { expect(failure).toBeUndefined(); expect(result?.rating_zone).toBe('high_utility'); }
       inspect(w, db => {
+        // CP-stm-090 B-N1: success writes the feedback row only; no counter or coordinate either way.
         expect(db.query('SELECT access_count, last_useful_accessed_session_index FROM state_entries').get())
-          .toEqual({ access_count: fail ? 0 : 1, last_useful_accessed_session_index: fail ? null : 100 });
+          .toEqual({ access_count: 0, last_useful_accessed_session_index: null });
         expect(db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM retrieval_feedback').get()!.n).toBe(fail ? 0 : 1);
       });
     }));
@@ -170,7 +171,8 @@ describe('Windows transient Mode-3 batches', () => {
       expect(failure).toBe(boundary === 'preflight-only' ? fault : undefined);
       inspect(w, db => {
         expect(db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM injection_log').get()!.n).toBe(boundary === 'success' ? 2 : 0);
-        expect(db.query<{ n: number }, []>('SELECT COALESCE(SUM(access_count),0) AS n FROM state_entries').get()!.n).toBe(boundary === 'success' ? 2 : 0);
+        // CP-stm-090 A-W1: a committed batch logs its rows and bumps no access_count.
+        expect(db.query<{ n: number }, []>('SELECT COALESCE(SUM(access_count),0) AS n FROM state_entries').get()!.n).toBe(0);
       });
     }));
   }

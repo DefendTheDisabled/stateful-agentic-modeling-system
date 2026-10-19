@@ -341,8 +341,10 @@ export const RELEVANCE_GATEKEEPER_THRESHOLD = 0.57;
  * config or sams.json setting; set from the final-test/integration record (production design §5):
  *   'b2c' — exhaustive gathering, score = (0.5·S + 0.5·coverage) × preferences^0.5 (B2c-0.5);
  *   'l1'  — R0's bounded lists without the importance list or its credit, raw-trigger admission;
- *   'r0f' — the unchanged CP-081 R0+F ranking and its +0.1 storage_strength retrieval increment.
- * L2 (no +0.1 increment) ships with 'b2c' and 'l1'. The word-coverage store and its migration
+ *   'r0f' — the CP-081 R0+F ranking, kept unreachable as CP-087's comparator. CP-stm-090 retired its
+ *           +0.1 storage_strength retrieval increment and freezes the legacy inputs its importance list
+ *           reads, so on live data it no longer reproduces historical R0+F (CP-stm-090 P5).
+ * L2 (no +0.1 increment) ships with every family. The word-coverage store and its migration
  * are installed only with 'b2c'.
  */
 export type SearchRankingFamily = 'b2c' | 'l1' | 'r0f';
@@ -557,17 +559,10 @@ export const LAPLACE_SMOOTHING_ALPHA = 0.025;
 /** Laplace smoothing scale (§7.4.1, §6.2) */
 export const LAPLACE_SMOOTHING_SCALE = 0.95;
 
-/** Negative feedback dampening thresholds (§7.4) */
-export const NEGATIVE_DAMPENING_THRESHOLDS = [3, 7] as const;
-
-/** Negative feedback dampening factors (§7.4) */
-export const NEGATIVE_DAMPENING_FACTORS = [0.80, 0.70, 0.60] as const;
-
-/** Minimum useful_score for utility metric updates (§7.4) */
+/** The marginal_utility rating zone's lower bound (§5.1); below it a rating reports 'low_utility'.
+ * CP-stm-090: no state_entries metric reads or writes it; the negative-feedback threshold and
+ * dampening constants were removed with the negative category (state-model:1337). */
 export const UTILITY_THRESHOLD = 0.1;
-
-/** Negative feedback count threshold (§3.19) */
-export const NEGATIVE_FEEDBACK_THRESHOLD = 0.1;
 
 // ─── Epistemic Status Multipliers (§6.2) ─────────────────────
 

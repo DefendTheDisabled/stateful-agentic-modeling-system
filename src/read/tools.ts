@@ -181,8 +181,8 @@ export interface ActiveStateEndpoint {
 /**
  * Resolve one state-entry endpoint to a single canonical ACTIVE row across the local database
  * and the active federation registry (CP-070 B-04f). This is the module-visible single home for
- * endpoint validation used by transition recording and `transition_counts` maintenance planning;
- * do not reimplement it elsewhere.
+ * endpoint validation used by rating routing and `transition_counts` maintenance planning (automatic
+ * transition recording was retired by CP-stm-090 A-W2); do not reimplement it elsewhere.
  *
  * Contract:
  *  1. resolves the exact canonical local or active-registry project without broad semantic search;
@@ -290,7 +290,7 @@ export function getState(
   db: Database,
   input: GetStateInput,
   federationDb?: Database | null,
-): { entries: any[] } {
+): { entries: any[]; legacy_counters?: string } {
   if (!input.entry_ids || input.entry_ids.length === 0) {
     return { entries: [] };
   }
@@ -364,8 +364,16 @@ export function getState(
     }
   }
 
-  return { entries: allEntries };
+  // CP-stm-090 Q16: state_entries rows carry the legacy scoring counters (SELECT *), so a result
+  // holding any entry says once what they are. The native tool removes it with the counter fields
+  // unless include_scoring is true.
+  return allEntries.some(entry => !Object.prototype.hasOwnProperty.call(entry, 'error'))
+    ? { entries: allEntries, legacy_counters: LEGACY_COUNTERS_NOTE }
+    : { entries: allEntries };
 }
+
+/** CP-stm-090 A-W1/Q16: what the legacy scoring counters on a state_entries row are now. */
+export const LEGACY_COUNTERS_NOTE = 'Legacy scoring counters (storage and retrieval strength, access and utility statistics, negative feedback count, TWU/TWEM and their session anchors): this build no longer updates them automatically; older running builds or approved maintenance may still change them. They do not establish current use, usefulness or freshness.';
 
 /**
  * Process a single EntryDBRow into the output format with optional history/lineage/related.

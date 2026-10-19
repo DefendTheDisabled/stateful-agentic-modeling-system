@@ -21,7 +21,6 @@ import { checkActivation } from '../../src/activation/engine.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { openFederation, registerProject } from '../../src/core/federation.js';
 import type { InjectionState } from '../../src/types.js';
-import { SEARCH_RANKING_FAMILY } from '../../src/constants.js';
 
 const T = '2026-10-14T12:00:00.000Z';
 let db: Database;
@@ -72,7 +71,7 @@ function ownedRoot(): string {
 }
 
 describe('CP-stm-085 P15–P22 — genuine use versus exposure consumers', () => {
-  test('two actual rated sessions still drive spacing; full/listed display alone never passes its access gate', async () => {
+  test('two actual rated sessions record two feedback rows; no rating, display or maintenance run writes access or spacing columns (CP-stm-090)', async () => {
     seed(1); seed(2, 'SEARCH_AVAILABLE'); seed(3, 'ALWAYS_LOADED', 10000);
     db.exec('UPDATE state_entries SET avg_session_gap=123,avg_useful_spacing_days=123');
     await select(20);
@@ -85,26 +84,19 @@ describe('CP-stm-085 P15–P22 — genuine use versus exposure consumers', () =>
       const context = manager.getOrCreateSession(db, sid, '/isolated/cp085').context;
       rateRetrieval(db, { entry_id: 'test-project:2', useful_score: 0.8, retrieval_mode: 'context' }, context);
     }
-    const feedback = db.query<{ created_at: string }, []>(
-      'SELECT created_at FROM retrieval_feedback WHERE state_entry_id=2 ORDER BY id').all();
-    expect(feedback).toHaveLength(2);
-    const calendarGap = db.query<{ gap: number }, []>(`SELECT julianday(MAX(created_at))-julianday(MIN(created_at)) gap
-      FROM retrieval_feedback WHERE state_entry_id=2`).get()!.gap;
-    // Force a wrong cached value so passing proves history recomputation, not merely execution.
+    expect(db.query('SELECT session_id FROM retrieval_feedback WHERE state_entry_id=2 ORDER BY id').all()).toHaveLength(2);
+    // The retired spacing task does not run even with its old trigger set, so a planted cached value survives.
     db.exec(`UPDATE state_entries SET avg_session_gap=321,avg_useful_spacing_days=321 WHERE id=2;
       INSERT INTO project_meta(key,value) VALUES ('spacing_recalc_needed','true')`);
     const maintenance = await runProgrammaticMaintenance(db, 28, { budgetMs: 5000 });
-    expect(maintenance.tasks_run).toContain('spacing_recalculation');
+    expect(maintenance.tasks_run.some(task => task.startsWith('spacing_recalculation'))).toBe(false);
     const rows = db.query<{ id: number; access_count: number; avg_session_gap: number; avg_useful_spacing_days: number }, []>(
       'SELECT id,access_count,avg_session_gap,avg_useful_spacing_days FROM state_entries ORDER BY id').all();
-    expect(rows[1]!.access_count).toBe(2);
-    expect(rows[1]!.avg_session_gap).toBe(3);
-    expect(rows[1]!.avg_useful_spacing_days).toBeCloseTo(calendarGap, 8);
+    expect(rows[1]).toEqual({ id: 2, access_count: 0, avg_session_gap: 321, avg_useful_spacing_days: 321 });
     for (const i of [0, 2]) expect(rows[i]).toEqual({ id: i + 1, access_count: 0, avg_session_gap: 123, avg_useful_spacing_days: 123 });
-    expect(db.query<{ value: string }, []>(`SELECT value FROM project_meta WHERE key='spacing_recalc_needed'`).get()!.value).toBe('false');
   });
 
-  test('latent archival helper still sees a stale displayed pin; real GET refresh removes that recommendation', async () => {
+  test('the deprecated archival helper reads frozen exposure counters: neither display nor a real GET changes its recommendation (CP-stm-090 Q10)', async () => {
     seed(1);
     db.exec(`UPDATE state_entries SET retrieval_strength=0.05,last_accessed_at=datetime('now','-60 days')`);
     const before = db.query('SELECT access_count,last_accessed_at,storage_strength FROM state_entries').get();
@@ -115,10 +107,12 @@ describe('CP-stm-085 P15–P22 — genuine use versus exposure consumers', () =>
     const { tools, context } = actualTools();
     const got = JSON.parse(await tools.sams_get_state.execute({ entry_ids: ['test-project:1'] }, context));
     expect(got.entries[0].error).toBeUndefined();
-    expect((await identifyArchivalCandidates(db)).map(row => row.entry_id)).not.toContain('test-project:1');
+    expect(db.query('SELECT access_count,last_accessed_at,storage_strength FROM state_entries').get()).toEqual(before);
+    expect((await identifyArchivalCandidates(db)).map(row => [row.entry_id, row.recommendation]))
+      .toEqual([['test-project:1', 'DEMOTE']]);
   });
 
-  test('Scenario C inactivity no longer routes the start: display stays at 1.49, a real GET reaches 1.59, and neither promotes a scored fill', async () => {
+  test('Scenario C inactivity no longer routes the start: display and a real GET both leave 1.49 (CP-stm-090), and neither promotes a scored fill', async () => {
     seed(1); seed(2, 'SEARCH_AVAILABLE');
     db.exec(`INSERT INTO project_meta(key,value) VALUES ('last_session_start','2026-09-20 00:00:00')`);
     const before = await select(20, 25000, 'before-use');
@@ -134,11 +128,11 @@ describe('CP-stm-085 P15–P22 — genuine use versus exposure consumers', () =>
     expect(after.tier_2_content).toEqual([]);
     expect(after.tier_1_content.map(row => row.entry_id)).toEqual(['test-project:1']);
     expect(after.metadata.represented_entry_ids).toContain('test-project:2');
-    // CP-stm-087 L2: only an R0+F release still adds +0.1 storage_strength per real retrieval (1.49 -> 1.59).
-    expect(db.query<{ storage_strength: number }, []>('SELECT storage_strength FROM state_entries WHERE id=2').get()!.storage_strength).toBeCloseTo(SEARCH_RANKING_FAMILY === 'r0f' ? 1.59 : 1.49, 8);
+    // CP-stm-087 L2 then CP-stm-090 A-W1: no release adds storage_strength per real retrieval.
+    expect(db.query<{ storage_strength: number }, []>('SELECT storage_strength FROM state_entries WHERE id=2').get()!.storage_strength).toBe(1.49); // CP-stm-090 A-W1: no family increments storage_strength
   });
 
-  test('real search returns still increment access/time/storage; display makes no transition and CP084 structural classes stay', async () => {
+  test('real search returns increment nothing (CP-stm-090 A-W1); display makes no transition and CP084 structural classes stay', async () => {
     seed(1, 'SEARCH_AVAILABLE');
     await select(20);
     const { tools, context } = actualTools();
@@ -146,9 +140,8 @@ describe('CP-stm-085 P15–P22 — genuine use versus exposure consumers', () =>
     expect(result.results.map((row: { entry_id: string }) => row.entry_id)).toEqual(['test-project:1']);
     const entry = db.query<{ access_count: number; last_accessed_at: string | null; storage_strength: number }, []>(
       'SELECT access_count,last_accessed_at,storage_strength FROM state_entries').get()!;
-    expect(entry.access_count).toBe(1);
-    expect(entry.last_accessed_at).not.toBeNull();
-    expect(entry.storage_strength).toBeCloseTo(SEARCH_RANKING_FAMILY === 'r0f' ? 1.59 : 1.49, 8); // CP-stm-087 L2
+    expect(entry).toEqual({ access_count: 0, last_accessed_at: null, storage_strength: 1.49 });
+    expect(db.query<{ n: number }, []>("SELECT COUNT(*) n FROM injection_log WHERE injection_type = 'mode3_retrieval'").get()!.n).toBe(1);
     expect(db.query<{ n: number }, []>('SELECT COUNT(*) n FROM transition_counts').get()!.n).toBe(0);
     const candidates = await getMaintenanceCandidates(db);
     expect(Object.keys(candidates).sort()).toEqual([

@@ -207,6 +207,10 @@ export async function checkFalseCoherence(
  * 3. Entries not accessed in DEMOTION_TIMEOUT_DAYS (30 days) in higher tiers
  *
  * Returns candidates with reason and recommendation.
+ *
+ * @deprecated CP-stm-090 Q10: item 3 and its recommendation read access_count, last_accessed_at and
+ * the other legacy counters, which this build no longer updates (exposure, not use). Barrel-only
+ * helper; kept for compatibility, not for curation decisions.
  */
 export async function identifyArchivalCandidates(
   db: Database,

@@ -88,7 +88,7 @@ test('[CHANGE T-A1] routed target accepts its name, refuses third-project prefix
     expect(body(remote.db, id).title).toBe('Remote updated');
   } finally { remote.db.close(); fed.close(); }
 });
-for (const reverse of [false, true]) test(`[CHANGE T-A1a] ${reverse ? 'reversed' : 'forward'} mixed request logs successful rows with carrier/revision and request-order transitions`, async () => {
+for (const reverse of [false, true]) test(`[CHANGE T-A1a] ${reverse ? 'reversed' : 'forward'} mixed request logs successful rows with carrier/revision in request order and records no transition (CP-stm-090 A-W2)`, async () => {
   const a = seed(db, 1), b = seed(db, 2, { invalid_at: '2026-01-01', epistemic_status: 'eliminated' });
   const order = reverse ? ['own-name:2', 'own-name:999', 'own-name:1'] : ['own-name:1', 'own-name:999', 'own-name:2'];
   const result = JSON.parse(await tools(db).sams_get_state.execute({ entry_ids: order }, ctx));
@@ -96,8 +96,7 @@ for (const reverse of [false, true]) test(`[CHANGE T-A1a] ${reverse ? 'reversed'
   const logs = db.query<any, []>("SELECT state_entry_id, carrier_message_id, observed_revision FROM injection_log WHERE injection_type='mode3_retrieval' ORDER BY id").all();
   expect(logs.map(row => row.state_entry_id)).toEqual(reverse ? [body(db, b).id, body(db, a).id] : [body(db, a).id, body(db, b).id]);
   expect(logs.every(row => row.carrier_message_id === ctx.messageID && row.observed_revision !== null)).toBe(true);
-  const transition = db.query<any, []>('SELECT * FROM transition_counts').get();
-  expect(transition.from_entry_id).toBe(reverse ? b : a); expect(transition.to_entry_id).toBe(reverse ? a : b);
+  expect(db.query<any, []>('SELECT COUNT(*) AS n FROM transition_counts').get().n).toBe(0);
 });
 test('[CHANGE T-A1a] remote error does not suppress local bookkeeping in OpenCode and MCP', async () => {
   const id = seed(db, 1);const fed=federationFixture();const remote=fed.project('other',OTHER);
@@ -105,12 +104,14 @@ test('[CHANGE T-A1a] remote error does not suppress local bookkeeping in OpenCod
     const openCode=JSON.parse(await tools(db,{federationDb:fed.fed}).sams_get_state.execute({ entry_ids: ['other:999', id] }, ctx));
     expect(openCode.entries.filter((row:any)=>row.error)).toHaveLength(1);
     expect(openCode.entries.find((row:any)=>row.error)).toMatchObject({entry_id:'other:999',error:expect.stringContaining('Entry not found')});
-    expect(body(db,id).access_count).toBe(1);
+    expect(body(db,id).access_count).toBe(0); // CP-stm-090 A-W1: the local row is logged, not counted
+    expect(db.query<any, []>("SELECT COUNT(*) AS n FROM injection_log WHERE injection_type='mode3_retrieval'").get().n).toBe(1);
     const mcp = createMCPTools({ db, readDb: db, federationDb:fed.fed, embeddingProvider: null, sessionContext: { session_id: ctx.sessionID } as any });
     const scaffold:any=await mcp.find(tool => tool.name === 'sams_get_state')!.handler({ entry_ids: [id, 'other:999'] });
     expect(scaffold.entries.filter((row:any)=>row.error)).toHaveLength(1);
     expect(scaffold.entries.find((row:any)=>row.error)).toMatchObject({entry_id:'other:999',error:expect.stringContaining('Entry not found')});
-    expect(body(db, id).access_count).toBe(2);
+    expect(body(db, id).access_count).toBe(0);
+    expect(db.query<any, []>("SELECT COUNT(*) AS n FROM injection_log WHERE injection_type='mode3_retrieval'").get().n).toBe(2);
   } finally {remote.db.close();fed.close();}
 });
 test('[PRESERVE T-A1a] malformed successful-looking row still aborts the full Mode3 preflight', () => {
