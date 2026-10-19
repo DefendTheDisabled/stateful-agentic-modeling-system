@@ -152,6 +152,8 @@ for (const [cos, limited] of [[0.8, true], [0.4, false]] as const) {
     const old = seed(remote, REMOTE, 1, 'aubergine', 'hypothesis', cos);
     const peer = seed(remote, REMOTE, 2, 'botanical');
     await mergeEntries(remote, { source_entry_ids: [old, peer], content: 'merged result' }, null);
+    // A legacy-shaped (pre-CP-stm-091) merge: without its journaled retirement rows, rules 2/4 and their uncertainty apply.
+    remote.query("DELETE FROM state_history WHERE change_reason LIKE 'merged into %'").run();
     const survivor = seed(local, LOCAL, 1, 'nebula survivor', 'hypothesis', 0.2);
     const provider = new MockEmbeddingProvider(); provider.registerQueryEmbedding('nebula', vector(1));
     const out = await hybridSearch(local, { query: 'nebula', cross_project: true, epistemic_status: ['hypothesis'] }, provider,
@@ -162,3 +164,15 @@ for (const [cos, limited] of [[0.8, true], [0.4, false]] as const) {
     expect(trace.reconstruction!.rule_counts.rule2).toBe(2);
   });
 }
+
+test('CP-stm-091 C8 remote journaled merge restores both sources exactly under rule 1, without uncertainty', async () => {
+  const old = seed(remote, REMOTE, 1, 'aubergine', 'hypothesis', 0.8);
+  const peer = seed(remote, REMOTE, 2, 'botanical');
+  await mergeEntries(remote, { source_entry_ids: [old, peer], content: 'merged result' }, null);
+  const provider = new MockEmbeddingProvider(); provider.registerQueryEmbedding('nebula', vector(1));
+  await hybridSearch(local, { query: 'nebula', cross_project: true, epistemic_status: ['hypothesis'] }, provider,
+    context, true, fed, undefined, undefined, { asOf: AS_OF, trace: t => { trace = t; } });
+  expect(trace.remote_reconstruction![REMOTE].reconstruction_limited).toBe(false);
+  expect(trace.reconstruction!.rule_counts.rule1).toBe(2);
+  expect(trace.reconstruction!.rule_counts.rule2).toBe(0);
+});
