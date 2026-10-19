@@ -7,9 +7,13 @@
  * `vec_session_messages`. Older code left them behind (1,018 keyword rows and 1,211 vectors at
  * the 2026-10-19 census). Search drops them at fusion, but they still take places in
  * `session_search`'s over-fetch, and when they are the nearest neighbours an unscoped search can
- * return nothing. No current code creates new ones (CP-stm-086 D1, D10 and the cleanup
- * transactions keep metadata, keyword row and vector together), so one cleanup per project
- * retires the class.
+ * return nothing. With sqlite-vec loaded, current code keeps metadata, keyword row and vector
+ * together (CP-stm-086 D1, D10 and the cleanup transactions). One path still creates orphans:
+ * when sqlite-vec is unavailable, replacing changed text leaves the old vector without metadata,
+ * because `deleteVecRow` cannot delete it. On AUTOINCREMENT databases that vector does not
+ * attach to the new row, so it is a stray row, not a wrong binding (GPT stage-B code audit
+ * B-F02). So this script removes the measured historical stock, with no recurring cost; it does
+ * not make future orphans impossible. If a later census shows orphans again, run it again.
  *
  * Usage (out of process, once per project at deploy, after the Kopia backup):
  *   bun run scripts/cleanup-session-index-orphans.ts --database <absolute path to sams.db>          report only
