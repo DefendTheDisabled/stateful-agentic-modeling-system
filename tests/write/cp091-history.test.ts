@@ -263,6 +263,25 @@ describe('T8 validation finding through validation_findings_api', () => {
     expect(rowsAfter(row, b)).toEqual([]);
     expect(snapshot(row)).toEqual(before);
   });
+  test('exact int64 target (audit I2): journaled on the exact row above MAX_SAFE_INTEGER, never on its rounded sibling', () => {
+    const exact = 9007199254740993n; const sibling = 9007199254740992n; // Number(exact) === Number(sibling)
+    const row = db.prepare(`INSERT INTO state_entries (id, entry_id, type, title, content, section, actor_type, confidence)
+      VALUES (?, ?, 'observation', ?, ?, 'misc', 'agent', 0.8)`);
+    row.run(sibling, 'int64-sibling', 'Sibling', 'sibling content');
+    row.run(exact, 'int64-exact', 'Exact', 'exact content');
+    const historyOf = (id: string) => db.query<{ field_changed: string; old_value: string; new_value: string; change_reason: string }, [string]>(
+      `SELECT field_changed, old_value, new_value, change_reason FROM state_history
+       WHERE CAST(state_entry_id AS TEXT) = ? ORDER BY sequence_number`).all(id);
+    insert('int64-exact', 'high', 'f-int64');
+    expect(historyOf('9007199254740993')).toEqual([
+      { field_changed: 'confidence', old_value: '0.8', new_value: '0.4', change_reason: '[VALIDATION_FINDING] severity high' },
+      { field_changed: 'confidence_source', old_value: 'inferred', new_value: 'bayesian', change_reason: '[VALIDATION_FINDING] severity high' },
+    ]);
+    expect(historyOf('9007199254740992')).toEqual([]);
+    const confidence = (entryId: string) => db.query<{ c: number }, [string]>('SELECT confidence AS c FROM state_entries WHERE entry_id = ?').get(entryId)!.c;
+    expect(confidence('int64-exact')).toBe(0.4);
+    expect(confidence('int64-sibling')).toBe(0.8);
+  });
 });
 
 describe('T10 automatic writers never journal bookkeeping', () => {

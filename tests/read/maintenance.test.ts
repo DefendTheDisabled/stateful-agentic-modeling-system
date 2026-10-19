@@ -1603,12 +1603,12 @@ describe('CP-stm-091 maintenance journaling of trigger-made state changes (T8b, 
     expect(counts()).toBe(before);
   });
 
-  test('T8b negative: low severity and a NULL reference write no history row', () => {
-    const id = target().id; const b = maxHistory();
-    finding('f-low', id, 'low');
+  test('T8b negative: low severity and a NULL reference write no history row and leave the target unchanged', () => {
+    const before = target(); const preimage = db.query('SELECT * FROM state_entries WHERE id = ?').get(before.id); const b = maxHistory();
+    finding('f-low', before.id, 'low');
     finding('f-null', null, 'critical');
     expect(maxHistory()).toBe(b);
-    expect(target().confidence).toBe(db.query<{ c: number }, []>("SELECT confidence AS c FROM state_entries WHERE entry_id = 'test-entry-001'").get()!.c);
+    expect(db.query('SELECT * FROM state_entries WHERE id = ?').get(before.id)).toEqual(preimage);
   });
 
   test('T8b negative: a forced history-insert failure rolls back the finding, the state change and tool_write_log', () => {
