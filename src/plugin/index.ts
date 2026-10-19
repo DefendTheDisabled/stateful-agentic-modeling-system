@@ -22,7 +22,7 @@ import {
   loadExtensions,
 } from '../core/database.js';
 import { isSqliteBusy, withShortBusyWait } from '../core/short-busy.js';
-import { applySchema, applyVecSchema } from '../core/schema.js';
+import { applySchema, applyVecSchema, ensureIndexTables } from '../core/schema.js';
 import { initializeProjectDatabase } from '../core/migrations.js';
 import { openFederation, openFederationReadonly, registerProject, deactivateStaleProjects, closeCachedTargetDbs } from '../core/federation.js';
 import { SAMSError } from '../errors.js';
@@ -327,8 +327,10 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // db: writes embeddings to vec0 (backfill, write pipeline)
   // readDb: reads vec0 for search queries (hybrid search, file_search)
   const { vecLoaded } = loadExtensions(internalDb);
+  let dbVecLoaded = false;
   if (vecLoaded) {
     const { vecLoaded: dbLoaded } = loadExtensions(db);
+    dbVecLoaded = dbLoaded;
     const { vecLoaded: readLoaded } = loadExtensions(readDb);
     if (!dbLoaded || !readLoaded) {
       samsDebug.error('plugin', 'sqlite-vec failed on write/read connections', { dbLoaded, readLoaded });
@@ -336,6 +338,28 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   }
   samsDebug.info('plugin', 'Extensions loaded', { vecAvailable: vecLoaded });
 
+  // ─── CP-stm-086 B1: re-create index tables a restored database lacks ───
+  // A backup copy drops the session- and file-index tables, and only migration 1 creates them; an
+  // older backup (stamps 1-2) even fails migration 3, which names project_files. So this runs
+  // BEFORE the migrations, on an existing database only. An ordinary start reads sqlite_master
+  // once and writes nothing. After a restore, one write transaction re-creates the missing
+  // indexes (and a retained vector table of theirs, empty) and resets the session cursor, so the
+  // background run re-indexes all history and the file index rescans. Without sqlite-vec on this
+  // connection an index whose vector table survived is deferred to a window that has it.
+  const ensuredIndexes = ensureIndexTables(db, { vecLoaded: dbVecLoaded });
+  if (ensuredIndexes.outcome === 'recreated' || ensuredIndexes.outcome === 'deferred') {
+    samsDebug.warn('plugin', 'Index tables re-created or deferred (restored database?); session and file indexes rebuild in the background', {
+      created: ensuredIndexes.created,
+      deferred: ensuredIndexes.deferred,
+      dropped: ensuredIndexes.dropped,
+      vectorTablesRecreated: ensuredIndexes.vectorTablesRecreated,
+      sessionIndexReset: ensuredIndexes.sessionIndexReset,
+    });
+  } else if (ensuredIndexes.outcome === 'failed') {
+    samsDebug.warn('plugin', 'Index table check failed; session and file indexing stay unavailable until a later start', {
+      error: ensuredIndexes.error,
+    });
+  }
   // ─── Run migrations (sets page_size if fresh) ──
   const { migrationResult } = initializeProjectDatabase(db);
   if (!migrationResult.success) {

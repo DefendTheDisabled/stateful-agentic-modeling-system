@@ -1,0 +1,229 @@
+/**
+ * CP-stm-086 B1 (CP v0.8 section 8.1) — a restored database regains its index tables at startup
+ * and the session index is rebuilt from all history. End to end: a real backup copy from the
+ * backup code, a real restore of its bytes, then the real plugin startup.
+ *
+ * Positive control (implementation log): run against canonical 06dbba6 source, this file fails at
+ * the first table assertion — a restored database starts without the five tables.
+ *
+ * Author: Partner-Opus 2026-10-19 (CP-stm-086 stage B, B1).
+ */
+
+import { describe, test, expect } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import * as zlib from 'node:zlib';
+import { shutdownPlugin, type SAMSPluginState } from '../../src/plugin/index.js';
+import { initializeTestPlugin } from '../fixtures/plugin-test-helpers.js';
+import { getCurrentIsolationLayout } from '../isolation/harness.js';
+import { performBackup, getDefaultBackupConfig } from '../../src/lifecycle/backup.js';
+import { applySchema, applyVecSchema, verifySchema } from '../../src/core/schema.js';
+import { openDatabase, loadExtensions } from '../../src/core/database.js';
+import { getMigrationManifest, initializeProjectDatabase } from '../../src/core/migrations.js';
+import { createSessionIndexRunner } from '../../src/session/session-index-run.js';
+import { createOwnerToken } from '../../src/core/single-flight-registry.js';
+import { sessionSearch } from '../../src/session/session-access.js';
+import { searchFileProject } from '../../src/files/search.js';
+import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import type { EmbeddingProvider } from '../../src/types.js';
+import { createTestDb, cleanupDb } from '../fixtures/test-helpers.js';
+import { createOpenCodeTestDb, seedOpenCodeData, PROJECT_IDS, SESSION_IDS } from '../session/session-test-helpers.js';
+
+const VEC_AVAILABLE = (() => {
+  const probe = createTestDb();
+  const v = probe.vecAvailable;
+  cleanupDb(probe.db);
+  return v;
+})();
+
+const INDEX_TABLES = ['session_message_embeddings', 'session_content_fts', 'project_file_manifest', 'project_files', 'project_files_fts'];
+const FILE_MARKER = 'quokkaledger';
+
+function tableNames(db: Database): Set<string> {
+  return new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(r => r.name));
+}
+
+function objectNames(db: Database, type: 'index' | 'trigger'): Set<string> {
+  return new Set(db.query<{ name: string }, [string]>('SELECT name FROM sqlite_master WHERE type = ?').all(type).map(r => r.name));
+}
+
+function count(db: Database, sql: string): number {
+  return db.query<{ c: number }, []>(sql).get()!.c;
+}
+
+function metaValue(db: Database, key: string): string | null {
+  return db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get(key)?.value ?? null;
+}
+
+async function waitFor(check: () => boolean, label: string, timeoutMs = 30_000): Promise<void> {
+  const started = Date.now();
+  while (!check()) {
+    if (Date.now() - started > timeoutMs) throw new Error(`timed out waiting for ${label}`);
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+}
+
+/** OpenCode's database (the isolation layout's OPENCODE_DB), written once, its project re-pointed per case. */
+function pointOpenCodeProjectAt(sessionDbPath: string, projectPath: string): void {
+  if (!existsSync(sessionDbPath)) {
+    const oc = createOpenCodeTestDb();
+    seedOpenCodeData(oc, { includeSystemMessage: false });
+    oc.exec(`VACUUM INTO '${sessionDbPath.replace(/'/g, "''")}'`);
+    oc.close();
+  }
+  const oc = new Database(sessionDbPath);
+  oc.prepare('UPDATE project SET worktree = ? WHERE id = ?').run(projectPath.replace(/\\/g, '/'), PROJECT_IDS.MAIN);
+  oc.close();
+}
+
+/**
+ * A working project's database — migrated schema, its session index built by the real background
+ * run (the batch cursor ends at the newest message), a file-index row — and a real backup of it.
+ * Built at its own path: the plugin under test then opens a restored file nothing else has open.
+ */
+async function backupOfWorkingProject(sourceRoot: string, sessionDbPath: string): Promise<string> {
+  mkdirSync(join(sourceRoot, '.state'), { recursive: true });
+  const sourcePath = join(sourceRoot, '.state', 'sams.db');
+  const source = openDatabase(sourcePath);
+  const oc = new Database(sessionDbPath, { readonly: true });
+  try {
+    const vec = loadExtensions(source).vecLoaded;
+    expect(initializeProjectDatabase(source).migrationResult.success).toBe(true);
+    if (vec) applyVecSchema(source);
+    const runner = createSessionIndexRunner({
+      samsDb: source, sessionDb: oc, dbPath: sourcePath, projectId: PROJECT_IDS.MAIN, vecAvailable: vec,
+      embeddingProvider: null, owner: createOwnerToken('cp086-b1-source'), signal: new AbortController().signal,
+    });
+    expect(runner.start('startup')).toBe('background_started');
+    await runner.whenIdle();
+    expect(count(source, 'SELECT COUNT(*) AS c FROM session_message_embeddings')).toBeGreaterThan(0);
+    // Every fixture message predates the cursor the backup carries.
+    expect(Number(metaValue(source, 'session_embedding_cursor'))).toBeGreaterThan(0);
+    source.exec("INSERT INTO project_file_manifest (file_path, file_hash, file_mtime, file_size, index_status) VALUES ('old.md', 'h', 0, 1, 'indexed')");
+    source.exec("INSERT INTO project_files (file_id, section_key, section_hash, chunk_index, chunk_content) VALUES (1, 's', 'h', 0, 'an old chunk')");
+    const backup = await performBackup(source, 99, getDefaultBackupConfig(), sourceRoot, vec, true);
+    expect(backup).not.toBeNull();
+    return backup!.path;
+  } finally {
+    oc.close();
+    source.close();
+  }
+}
+
+function restoreBackupBytes(backupPath: string, dbPath: string): void {
+  const bytes = readFileSync(backupPath);
+  writeFileSync(dbPath, backupPath.endsWith('.br') ? zlib.brotliDecompressSync(bytes) : bytes);
+}
+
+function start(projectPath: string, provider: EmbeddingProvider | null): SAMSPluginState {
+  return initializeTestPlugin({ projectPath, embeddingProvider: provider });
+}
+
+async function restoreCase(label: string, provider: EmbeddingProvider | null): Promise<void> {
+  const layout = getCurrentIsolationLayout();
+  const name = `cp086-b1-${label}-${crypto.randomUUID().slice(0, 8)}`;
+  const projectPath = join(layout.workspace, name);
+  mkdirSync(join(projectPath, '.state'), { recursive: true });
+  writeFileSync(join(projectPath, 'notes.md'), `# Restore notes\n\nThe ${FILE_MARKER} appears only in this file.\n`);
+  pointOpenCodeProjectAt(layout.sessionDb, projectPath);
+  const dbPath = join(projectPath, '.state', 'sams.db');
+
+  // ── 1-2. A backup of a working project, restored as this project's database ──
+  restoreBackupBytes(await backupOfWorkingProject(join(layout.workspace, `${name}-source`), layout.sessionDb), dbPath);
+  const restored = new Database(dbPath, { readonly: true });
+  try {
+    // Precondition: the backup copy dropped the regenerable index tables and kept the cursor.
+    const names = tableNames(restored);
+    for (const table of INDEX_TABLES) expect(names.has(table)).toBe(false);
+    expect(Number(metaValue(restored, 'session_embedding_cursor'))).toBeGreaterThan(0);
+  } finally {
+    restored.close();
+  }
+
+  // ── 3. Start the plugin on the restored database ──
+  const second = start(projectPath, provider);
+  try {
+    const db = second.db!;
+    // The tables are back as soon as initialization returns (B1 runs before any timer).
+    const names = tableNames(db);
+    for (const table of INDEX_TABLES) expect(names.has(table)).toBe(true);
+    const schema = verifySchema(db);
+    expect(schema.tables_missing).toEqual([]);
+    expect(schema.fts_tables_present).toEqual(expect.arrayContaining(['session_content_fts', 'project_files_fts']));
+    const triggers = objectNames(db, 'trigger');
+    for (const trigger of ['project_files_fts_insert', 'project_files_fts_delete', 'project_files_fts_update']) {
+      expect(triggers.has(trigger)).toBe(true);
+    }
+    const indexes = objectNames(db, 'index');
+    for (const index of ['idx_session_msg_embed_status', 'idx_session_msg_session', 'idx_files_file_id', 'idx_files_section',
+      'idx_manifest_status', 'idx_manifest_category', 'idx_files_embedding_status']) {
+      expect(indexes.has(index)).toBe(true);
+    }
+    const marker = JSON.parse(metaValue(db, 'index_tables_recreated') ?? 'null');
+    expect(marker?.created).toEqual(expect.arrayContaining(INDEX_TABLES));
+    expect(marker?.deferred).toEqual([]);
+    // Migration 2's key form on the two metadata tables (CP v0.8.1 B1).
+    for (const table of ['session_message_embeddings', 'project_files']) {
+      expect(db.query<{ sql: string }, [string]>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)!.sql)
+        .toContain('AUTOINCREMENT');
+    }
+    expect(marker?.session_index_reset).toBe(true);
+
+    // The session index is rebuilt from all history: messages older than the old cursor.
+    await waitFor(() => metaValue(db, 'session_index_last_run') !== null, 'the rebuild run');
+    await waitFor(() => count(db, `SELECT COUNT(*) AS c FROM project_files WHERE chunk_content LIKE '%${FILE_MARKER}%'`) > 0, 'the file rescan');
+    const indexedSessions = db.query<{ session_id: string }, []>('SELECT DISTINCT session_id FROM session_message_embeddings').all()
+      .map(r => r.session_id).sort();
+    expect(indexedSessions).toEqual([SESSION_IDS.S1, SESSION_IDS.S2, SESSION_IDS.S3, SESSION_IDS.S4].sort());
+    const hits = await sessionSearch(second.sessionDb!, db, provider, { query: 'refresh token support' });
+    expect(hits.some(hit => hit.session_id === SESSION_IDS.S1)).toBe(true);
+
+    if (provider && second.vecAvailable) {
+      // Vectors on: the background drain embedded every rebuilt row.
+      expect(count(db, "SELECT COUNT(*) AS c FROM session_message_embeddings WHERE embedding_status <> 'complete'")).toBe(0);
+      expect(count(db, 'SELECT COUNT(*) AS c FROM vec_session_messages_rowids'))
+        .toBe(count(db, 'SELECT COUNT(*) AS c FROM session_message_embeddings'));
+    }
+
+    const files = searchFileProject(db, { query: FILE_MARKER } as Parameters<typeof searchFileProject>[1], 'cp086-b1');
+    expect(files.results.length).toBeGreaterThan(0);
+  } finally {
+    // The isolation root (and these projects in it) is removed by the test supervisor.
+    shutdownPlugin(second);
+  }
+}
+
+describe('CP-stm-086 B1 — restore, then startup', () => {
+  test('an older cleaned backup (stamp 2) starts: the check runs before migration 3, which names project_files', () => {
+    const layout = getCurrentIsolationLayout();
+    const projectPath = join(layout.workspace, `cp086-b1-stamp2-${crypto.randomUUID().slice(0, 8)}`);
+    mkdirSync(join(projectPath, '.state'), { recursive: true });
+    pointOpenCodeProjectAt(layout.sessionDb, projectPath);
+    // GPT R2's backup shape: current empty core DDL, stamps 1-2, the five tables dropped.
+    const shape = new Database(join(projectPath, '.state', 'sams.db'));
+    applySchema(shape);
+    for (const row of getMigrationManifest().filter(m => m.version <= 2)) {
+      shape.prepare('INSERT INTO schema_migrations (version, name) VALUES (?, ?)').run(row.version, row.name);
+    }
+    for (const table of INDEX_TABLES) shape.exec(`DROP TABLE ${table}`);
+    shape.close();
+    const state = start(projectPath, null); // throws MIGRATION_FAILED if the check ran after migrations
+    try {
+      const names = tableNames(state.db!);
+      for (const table of INDEX_TABLES) expect(names.has(table)).toBe(true);
+      const latest = Math.max(...getMigrationManifest().map(m => m.version));
+      expect(count(state.db!, 'SELECT MAX(version) AS c FROM schema_migrations')).toBe(latest);
+    } finally {
+      shutdownPlugin(state);
+    }
+  });
+
+  test('vectors off: tables re-created, session history re-indexed, file_search works', async () => {
+    await restoreCase('fts', null);
+  }, 60_000);
+
+  test.skipIf(!VEC_AVAILABLE)('vectors on: the same, and every rebuilt row is embedded', async () => {
+    await restoreCase('vec', new MockEmbeddingProvider());
+  }, 60_000);
+});

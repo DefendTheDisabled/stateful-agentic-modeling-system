@@ -527,8 +527,14 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // Re-pinned by CP-stm-078 (§4.3): `applyInjectionLogCarrierSchema` and its two constants add
     // four injection_log columns and two indexes, called by applySchema and by migration 13 so
     // fresh and migrated DDL match. No table or trigger. Previous pin 862b49a4….
+    //
+    // Re-pinned by CP-stm-086 B1: the session- and file-index DDL moved out of CORE_DDL into named
+    // constants interpolated back at the same places, and applyVecSchema's two index vector tables
+    // likewise (fresh sqlite_master verified identical, implementation log), plus
+    // `ensureIndexTables`, which re-creates those EXISTING tables on a restored database. No new
+    // table, index or trigger. Previous pin e00cbebe….
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('e00cbebe06afdd02638e4e4a8ac50ac942872c39708c8f7d9a31e699db725674');
+      .toBe('7ca5315f2dd66095512b025d2b4286463630e97b9578496d6fe144e03f17579d');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {

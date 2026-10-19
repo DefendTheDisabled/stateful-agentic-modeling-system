@@ -72,6 +72,34 @@ function sessionIndexLastRun(raw: string | null): ProjectStatusReport['session_i
 }
 
 /**
+ * CP-stm-086 B1: the last index-table re-creation (or deferral). An event record: the session
+ * rebuild counts as completed only once a full run has completed after it (the batch catch-up
+ * runs until no message is left after the cursor).
+ */
+function indexTablesRecreated(
+  raw: string | null, lastRun: ProjectStatusReport['session_index']['last_run'],
+): ProjectStatusReport['index_tables_recreated'] {
+  if (raw === null) return 'none';
+  try {
+    const record: unknown = JSON.parse(raw);
+    if (record === null || typeof record !== 'object' || Array.isArray(record)) return 'unknown';
+    const { at, created, deferred, session_index_reset: reset } = record as Record<string, unknown>;
+    const when = typeof at === 'string' ? iso(at) : null;
+    if (!when || !Array.isArray(created) || !Array.isArray(deferred) || typeof reset !== 'boolean') return 'unknown';
+    const names = (list: unknown[]) => list.filter((table): table is string => typeof table === 'string');
+    const completed = lastRun !== 'unknown' && lastRun.steps === 'full' && lastRun.outcome === 'complete'
+      && lastRun.finished_at !== 'unknown' && lastRun.finished_at >= when;
+    return {
+      at: when,
+      created: names(created),
+      deferred: names(deferred),
+      session_index_reset: reset,
+      session_rebuild: !reset ? 'not_reset' : completed ? 'completed' : 'in_progress',
+    };
+  } catch { return 'unknown'; }
+}
+
+/**
  * CP-stm-087: observed word-match-index mode and search/fetch observation size. Statements are prepared and finalized
  * here (not query-cached) so remote status stays within Bun's close-time finalization of cached statements.
  * Never builds, repairs or migrates anything; unavailable figures are 'unknown', not zero.
@@ -187,7 +215,11 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
     ).all().map(row => [row.embedding_status, row.count]));
   }
   const stateCounts = counts('state_entries', `WHERE invalid_at IS NULL AND type IN (${active})`);
-  const sessionCounts = counts('session_message_embeddings');
+  // CP-stm-086 B1: a restored database whose index re-creation is deferred has no session table;
+  // report that instead of failing the whole status.
+  let sessionCounts: Record<string, number> = {};
+  try { sessionCounts = counts('session_message_embeddings'); }
+  catch (error) { anomalies.push(`Session index unreadable: ${message(error)}`); }
   let missing: number | 'unknown';
   let vectorError: string | undefined;
   try {
@@ -245,6 +277,16 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
       if (lastRun.drain.claims_stranded > 0) anomalies.push(`Last session-index run left ${lastRun.drain.claims_stranded} stranded claims`);
     }
   }
+  const recreated = indexTablesRecreated(value('index_tables_recreated'), lastRun);
+  if (recreated === 'unknown') anomalies.push('Index-table re-creation record unreadable');
+  else if (recreated !== 'none') {
+    if (recreated.deferred.length > 0) {
+      anomalies.push(`Index tables not re-created at ${recreated.at}: ${recreated.deferred.join(', ')} wait for a window with sqlite-vec (their retained vector table must be replaced first)`);
+    }
+    if (recreated.session_rebuild === 'in_progress') {
+      anomalies.push(`Index tables re-created at ${recreated.at} (a restored database?): the session index is rebuilding from all history and no full run has completed since`);
+    }
+  }
   let notifications: Record<string, unknown>;
   if (!deps.federationReadDb) notifications = { error: 'Read-only federation connection unavailable' };
   else {
@@ -266,6 +308,7 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
       session_numbers_ahead: sessionNumbersAhead, ...(sessionNumbersError ? { session_numbers_error: sessionNumbersError } : {}) },
     maintenance, session_index: { session_embedding_cursor: value('session_embedding_cursor'),
       session_reconciliation_cursor: value('session_reconciliation_cursor'), by_embedding_status: sessionCounts, last_run: lastRun },
+    index_tables_recreated: recreated,
     notifications, curation: await getMaintenanceCandidates(db), anomalies,
     search: searchStatus(db, local, anomalies),
   };

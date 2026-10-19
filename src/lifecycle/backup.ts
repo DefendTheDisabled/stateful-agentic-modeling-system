@@ -537,7 +537,10 @@ export async function performBackup(
       // true fact rather than preserving a false one, which is the right direction to err.
       backupDb.exec('DELETE FROM vector_attribution');
 
-      // Drop session and file index tables (regenerated from external sources on startup)
+      // Drop the session- and file-index tables: regenerable from OpenCode's database and the
+      // project files. A restored copy lacks them until startup's ensureIndexTables (schema.ts,
+      // CP-stm-086 B1) re-creates them and resets the session cursor; the background session run
+      // then re-indexes all history and the file index rescans.
       backupDb.exec('DROP TABLE IF EXISTS session_message_embeddings');
       backupDb.exec('DROP TABLE IF EXISTS session_content_fts');
       backupDb.exec('DROP TABLE IF EXISTS project_file_manifest');

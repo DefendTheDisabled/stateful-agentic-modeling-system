@@ -4,7 +4,7 @@ description: "SAMS backup status, recovery procedures, and restores. Load when a
 ---
 
 # SAMS Backup & Recovery
-Edited by: Partner-Opus 2026-10-14T17:16-05:00 — CP-stm-086 stage A: the backup runs in a background Worker; launch-marker keys, failed-attempt check and job temp files.
+Edited by: Partner-Opus 2026-10-19T15:19-05:00 — CP-stm-086 B1: after a restore, startup re-creates the session- and file-index tables before the migrations (replacing or deferring a retained vector table) and rebuilds both indexes; what sams_status shows; close every window first.
 
 ## Purpose
 
@@ -16,7 +16,7 @@ On-demand reference for inspecting SAMS backup state and guiding users through d
 
 SAMS creates automated rotating full-snapshot backups of **irreplaceable SAMS-unique data** only:
 - State entries, metadata, scores, lineage, retrieval feedback, co-activation pairs
-- Session and file indexes are **excluded** — SAMS re-indexes these automatically from external sources on startup
+- Session and file indexes are **excluded** — they are rebuilt from OpenCode's database and the project files. On the first start after a restore, SAMS re-creates their tables and rebuilds both in the background (CP-stm-086 B1)
 
 Backup files are **Brotli compressed** (`.db.br` extension) for efficient storage. A typical 24MB uncompressed backup compresses to ~1.3MB (95% reduction). Stored at `{project_root}/.state/backups/`.
 
@@ -159,8 +159,9 @@ bun run sams/scripts/restore-backup.ts --backup sams-backup-000142-20260418.db.b
 
 Install compatible or fixed code before opening the restored older database. On next SAMS startup:
 - Built-in versioned schema migrations may then run normally at startup if the backup is from an older version
-- Session indexing pipeline re-indexes all session messages
-- File indexing pipeline re-scans project files
+- Before the migrations, startup finds the session- and file-index tables missing (the backup drops them), re-creates them in one transaction and resets the session cursor (CP-stm-086 B1); this also lets an older backup migrate. If the backup kept a vector table (sqlite-vec failed while it was made), that table is replaced empty in the same transaction. A window without sqlite-vec leaves such an index alone; the first window with it does the work. The background session run then re-indexes all session history, off the reply path, and the file scan re-indexes every project file. Session and file search return more as the rebuild proceeds; nothing waits for it, and a large history takes a while.
+- `sams_status` shows `index_tables_recreated` (when, which tables were created or deferred) and anomalies while an index waits for sqlite-vec or the session index is still rebuilding from all history.
+- The exclusive-lock check above does not detect a window that is open but idle: close every window of the project before restoring, or that window keeps working on the replaced file.
 - Embedding backfill regenerates vec0 vectors for current entries of active types. After normal vector-table cleanup, invalidated entries retain state/keyword data but do not regain vectors automatically.
 - SAMS's graceful degradation (§3.9) ensures all tools work during re-indexing
 - Word coverage follows the authorized external maintenance procedure above, not automatic startup repair. Until ready, sams_status reports pending work and search stays exact uncached. Disabled intent is preserved.

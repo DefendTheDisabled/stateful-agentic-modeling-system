@@ -1494,6 +1494,15 @@ export interface ProjectStatusReport {
       observation?: string;
     };
   };
+  /**
+   * CP-stm-086 B1: the last time startup re-created (or deferred) the regenerable index tables
+   * after a restore, from `project_meta.index_tables_recreated`: an event record, not proof the
+   * rebuild finished. `session_rebuild` is `in_progress` until a full run completes after it.
+   */
+  index_tables_recreated: 'none' | 'unknown' | {
+    at: string; created: string[]; deferred: string[]; session_index_reset: boolean;
+    session_rebuild: 'in_progress' | 'completed' | 'not_reset';
+  };
   notifications: Record<string, unknown>;
   curation: CurationReport;
   embedding_service?: 'unknown' | { available: boolean; reason?: string; since?: string };
