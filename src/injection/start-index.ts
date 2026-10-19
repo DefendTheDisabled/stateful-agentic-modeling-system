@@ -59,7 +59,6 @@ export function evaluateIndexLease(tags: string | null, ratings: RatingEvidence[
     const group: RatingEvidence[] = [];
     while (i < own.length && own[i].at === instant) group.push(own[i++]);
     if (subsequentActiveDays(days, renewed, instant) >= 7) { state = 'lapsed'; break; }
-    if (group.some(rating => rating.score < 0.1)) { state = 'ended'; break; }
     if (group.some(rating => rating.score >= 0.4)) renewed = instant;
   }
   if (state === 'active' && subsequentActiveDays(days, renewed, at) >= 7) state = 'lapsed';

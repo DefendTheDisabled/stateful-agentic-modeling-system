@@ -125,7 +125,7 @@ The status connects open fronts: why each matters, what controls its next step, 
 
 Supersede for material status-content change, not every metric change; use ordinary update for metadata-only correction. Include affected standing-decision citations when their sources are superseded, merged or change status, with checked time advanced only after confirming each line. Unsettled scope goes to the director/user, not into a rule. Use display IDs `<project>:<n>` for the entries the status and backbone rest on; the index reads those citations from stored content even when a model yields to a summary.
 
-Include index feedback in the ordinary request: lines that informed work, needed further entries warranting endorsement, and misleading/stale entries needing correction. **Index-line contribution uses `retrieval_mode: 'context'`**; later retrieval has its own mode. Ratings reflect contribution, not exposure/lease/rank retention; failed pulls stay unrated, <0.1 for wrong/misleading. Ask for a current UTC-minute `startindex-YYYYMMDDTHHMMZ` only for further entries, not those already in the held model in full or summary. State-manager applies Index curation, checks AUDN creation results and verifies the surviving entry/tag: REINFORCE may discard the submitted tag. Useful ratings renew active leases only; ending wins ties, late ratings cannot revive, same-day re-endorsement uses later tag time. Modified-time/`since` listings can surface a tag renewal without content change; do not infer a recent-change event from that. No map/sweep or keep-alive rating.
+Include index feedback in the ordinary request: lines that informed work, needed further entries warranting endorsement, and misleading/stale entries needing correction. **Index-line contribution uses `retrieval_mode: 'context'`**; later retrieval has its own mode. Ratings reflect contribution, not exposure/lease/rank retention; failed pulls and lines that simply did not help stay unrated. A score below 0.1 is for an entry you used that misled or was wrong; it carries no penalty, so give its `reason` and name the entry for correction as well. Ask for a current UTC-minute `startindex-YYYYMMDDTHHMMZ` only for further entries, not those already in the held model in full or summary. State-manager applies Index curation, checks AUDN creation results and verifies the surviving entry/tag: REINFORCE may discard the submitted tag. Useful ratings renew active leases; lower scores do nothing, late ratings cannot revive a lapse, removing the tag withdraws an endorsement, and same-day re-endorsement uses later tag time. Modified-time/`since` listings can surface a tag renewal without content change; do not infer a recent-change event from that. No map/sweep or keep-alive rating.
 
 **Start fit.** When state-manager's report proposes a different session-start allowance for a project, bring the proposal and its evidence to the user: the allowance is the user's decision. When the report says a Start fit notice went unassessed because the request was narrowed, read-only or urgent, deciding whether to ask for the assessment is yours.
 
@@ -277,7 +277,7 @@ approach. Entries not rated naturally deprioritize through decay.
 | 0.7–1.0 | Directly informed decisions or analysis | Counts as rated useful (below) |
 | 0.4–0.69 | Provided useful background context | Counts as rated useful, the same as 0.7–1.0 |
 | 0.1–0.39 | Marginally useful in a concrete way — not mere recognition | Recorded only |
-| below 0.1 | You used it and it misled, or was wrong, in this use — not merely unhelpful | Recorded; it also ends the entry's active index endorsement, if it has one. Give a `reason`, and ask for the entry's correction |
+| below 0.1 | You used it and it misled, or was wrong, in this use — not merely unhelpful | Recorded only; no penalty, and it does not correct the entry. Give a `reason`, and ask for the entry's correction |
 
 A rating of 0.4 or more counts as rated useful. It lists the entry as rated useful at
 session start for fewer than 30 subsequent active project days, though eligibility, the
@@ -301,7 +301,7 @@ visibility. A rating measures usefulness; it is not how SAMS corrects state. Res
 them to be corrected (updated, superseded or marked disputed); a low score alone does
 not correct the entry. Failed pulls, and entries that simply did not help, stay unrated.
 
-Per rating: `entry_id`, `useful_score` (0.0–1.0), `retrieval_mode` (one of: `context`, `activation`, `search`, `direct_get`). Optional: `reason` (recommended for scores below 0.3).
+Per rating: `entry_id`, `useful_score` (0.0–1.0), `retrieval_mode` (one of: `context`, `activation`, `search`, `direct_get`). Optional: `reason` (recommended for scores below 0.3; give it whenever the score is below 0.1, since state-manager's check of the entry starts from it).
 
 ---
 
