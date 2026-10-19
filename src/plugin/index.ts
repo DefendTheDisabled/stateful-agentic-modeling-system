@@ -567,7 +567,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
 
       // CP-stm-086 D12/D7: start the background run (sliced batch catch-up, then the pending
       // drain) and await nothing. It replaces the former synchronous batch loop and the
-      // CP-059 reconciliation call here (D16: reconciliation is off until stage B).
+      // CP-059 reconciliation is retired (CP-stm-086 B4); nothing replaces it in a window.
       setTimeout(() => {
         const started = sessionIndexRunner.start('startup');
         if (started === 'skipped_no_project_id') {

@@ -16,8 +16,9 @@
  *   6. Run summary to `project_meta.session_index_last_run` and, for a full run, also to
  *      `session_index_last_full_run` (B3) — with debug logging off, the run's only durable record.
  *
- * Stage B adds table re-creation, the sweep and the verifier (steps 1, 3, 4). Stage A does
- * not call reconciliation at all (D16).
+ * Steps 1, 3 and 4 of the v0.7.5 design (sweep, verifier) are not built on v1 (CP-stm-086 v0.8.1
+ * section 8.1); a restore's table re-creation runs at plugin startup (B1, `ensureIndexTables`), and
+ * CP-059 reconciliation is retired (B4).
  *
  * Every write takes the lock with a short busy wait (audit S2, `core/short-busy.ts`); a busy
  * lock sleeps on a growing back-off - the thread stays free - and after ~2 minutes of waiting

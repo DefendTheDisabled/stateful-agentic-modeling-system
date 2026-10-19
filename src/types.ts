@@ -1492,7 +1492,7 @@ export interface ProjectStatusReport {
     session_numbers_ahead: number | 'unknown'; session_numbers_error?: string };
   maintenance: Record<string, unknown> | 'no record';
   session_index: {
-    session_embedding_cursor: string | null; session_reconciliation_cursor: string | null; by_embedding_status: Record<string, number>;
+    session_embedding_cursor: string | null; by_embedding_status: Record<string, number>;
     /** Recorded health of the last run of any kind, not a claim about a run currently in progress. */
     last_run: SessionIndexRunHealth;
     /**

@@ -318,7 +318,7 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
     state_entries: { by_embedding_status: stateCounts, complete_without_vector: missing, ...(vectorError ? { vector_error: vectorError } : {}),
       session_numbers_ahead: sessionNumbersAhead, ...(sessionNumbersError ? { session_numbers_error: sessionNumbersError } : {}) },
     maintenance, session_index: { session_embedding_cursor: value('session_embedding_cursor'),
-      session_reconciliation_cursor: value('session_reconciliation_cursor'), by_embedding_status: sessionCounts, last_run: lastRun,
+      by_embedding_status: sessionCounts, last_run: lastRun,
       last_full_run: lastFullRun },
     index_tables_recreated: recreated,
     notifications, curation: await getMaintenanceCandidates(db), anomalies,
