@@ -219,6 +219,77 @@ describe('CP-stm-086 B1 — restore, then startup', () => {
     }
   });
 
+  // GPT stage-B code audit B-F03: the same stamp-2 shape, but the backup KEPT its vector tables
+  // and this window cannot load sqlite-vec. B1 defers (it must not allocate metadata over retained
+  // vectors), so migration 3 fails and startup stops - with a message saying to use a window with
+  // sqlite-vec, not a bare "no such table". The database is left as it was; a window with
+  // sqlite-vec then starts and completes the recovery.
+  test.skipIf(!VEC_AVAILABLE)('an older backup that kept its vector tables, in a window without sqlite-vec: startup stops with an actionable message; a window with sqlite-vec completes', () => {
+    const layout = getCurrentIsolationLayout();
+    const projectPath = join(layout.workspace, `cp086-b1-novec-${crypto.randomUUID().slice(0, 8)}`);
+    mkdirSync(join(projectPath, '.state'), { recursive: true });
+    pointOpenCodeProjectAt(layout.sessionDb, projectPath);
+    const dbPath = join(projectPath, '.state', 'sams.db');
+    const shape = new Database(dbPath);
+    applySchema(shape);
+    expect(loadExtensions(shape).vecLoaded).toBe(true);
+    applyVecSchema(shape);
+    for (const row of getMigrationManifest().filter(m => m.version <= 2)) {
+      shape.prepare('INSERT INTO schema_migrations (version, name) VALUES (?, ?)').run(row.version, row.name);
+    }
+    const stale = new Float32Array(768);
+    stale[0] = 1;
+    shape.prepare('INSERT INTO vec_session_messages (rowid, content_embedding) VALUES (1, ?)').run(stale);
+    for (const table of INDEX_TABLES) shape.exec(`DROP TABLE ${table}`);
+    shape.close();
+
+    // A window where sqlite-vec does not load (every loadExtension call fails).
+    const proto = Database.prototype as unknown as { loadExtension: (...args: unknown[]) => unknown };
+    const original = proto.loadExtension;
+    proto.loadExtension = function () { throw new Error('cp086 B-F03 fixture: sqlite-vec unavailable'); };
+    let message = '';
+    try {
+      const state = start(projectPath, null);
+      shutdownPlugin(state);
+    } catch (err) {
+      message = err instanceof Error ? err.message : String(err);
+    } finally {
+      proto.loadExtension = original;
+    }
+    expect(message).toContain('needs a window with sqlite-vec to rebuild its index tables');
+    expect(message).toContain('before its migrations can finish');
+    expect(message).toMatch(/Migration 3.*no such table.*project_files/); // kept as the detail
+
+    // Failed closed: stamps still at 2, no metadata table, the retained vector tables untouched.
+    const check = new Database(dbPath, { readonly: true });
+    try {
+      expect(count(check, 'SELECT MAX(version) AS c FROM schema_migrations')).toBe(2);
+      const names = tableNames(check);
+      for (const table of INDEX_TABLES) expect(names.has(table)).toBe(false);
+      expect(names.has('vec_session_messages')).toBe(true);
+      expect(names.has('vec_project_files')).toBe(true);
+    } finally {
+      check.close();
+    }
+
+    // A window with sqlite-vec: the tables are rebuilt (retained vectors replaced) and every
+    // migration finishes.
+    const state = start(projectPath, null);
+    try {
+      const db = state.db!;
+      const names = tableNames(db);
+      for (const table of INDEX_TABLES) expect(names.has(table)).toBe(true);
+      const latest = Math.max(...getMigrationManifest().map(m => m.version));
+      expect(count(db, 'SELECT MAX(version) AS c FROM schema_migrations')).toBe(latest);
+      const marker = JSON.parse(metaValue(db, 'index_tables_recreated') ?? 'null');
+      expect(marker?.deferred).toEqual([]);
+      expect([...(marker?.vector_tables_recreated ?? [])].sort()).toEqual(['vec_project_files', 'vec_session_messages']);
+      expect(count(db, 'SELECT COUNT(*) AS c FROM vec_session_messages_rowids')).toBe(0);
+    } finally {
+      shutdownPlugin(state);
+    }
+  });
+
   test('vectors off: tables re-created, session history re-indexed, file_search works', async () => {
     await restoreCase('fts', null);
   }, 60_000);

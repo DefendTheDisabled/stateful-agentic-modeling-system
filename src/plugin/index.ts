@@ -363,13 +363,24 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // ─── Run migrations (sets page_size if fresh) ──
   const { migrationResult } = initializeProjectDatabase(db);
   if (!migrationResult.success) {
-    samsDebug.error('plugin', 'Migration failed', { error: migrationResult.error });
+    samsDebug.error('plugin', 'Migration failed', { error: migrationResult.error, deferredIndexTables: ensuredIndexes.deferred });
     try { db.close(); } catch { /* ignore close failure during abort */ }
     try { readDb.close(); } catch { /* ignore close failure during abort */ }
     try { internalDb.close(); } catch { /* ignore close failure during abort */ }
+    // GPT stage-B code audit B-F03: an older restored backup (stamps 1-2) that kept its vector
+    // tables, opened without sqlite-vec, defers its index tables above, and a later migration that
+    // names one of them (migration 3: project_files) then fails. Say what to do instead of a bare
+    // "no such table". Startup still fails closed: no stamp is bypassed, and no metadata table is
+    // created over a retained vector table.
+    const detail = ensuredIndexes.deferred.length > 0
+      ? `this restored database needs a window with sqlite-vec to rebuild its index tables `
+        + `(${ensuredIndexes.deferred.join(', ')}) before its migrations can finish: they kept vector tables, `
+        + `and sqlite-vec did not load in this window. Start SAMS where sqlite-vec loads; that window `
+        + `rebuilds the tables and completes the migrations. (Migration error: ${migrationResult.error})`
+      : migrationResult.error;
     throw new SAMSError(
       'MIGRATION_FAILED',
-      `SAMS database migration failed for ${dbPath}: ${migrationResult.error}`,
+      `SAMS database migration failed for ${dbPath}: ${detail}`,
     );
   } else {
     samsDebug.debug('plugin', 'Migrations applied', { version: migrationResult.current_version, applied: migrationResult.applied });

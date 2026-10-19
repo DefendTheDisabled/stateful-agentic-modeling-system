@@ -29,6 +29,7 @@ import {
 import { SESSION_EMBEDDING_CURSOR_KEY, SESSION_EMBEDDING_CURSOR_ID_KEY } from '../../src/session/session-embeddings.js';
 import { SESSION_INDEX_LAST_RUN_KEY, SESSION_INDEX_LAST_FULL_RUN_KEY } from '../../src/session/session-index-run.js';
 import { getStatus } from '../../src/read/status.js';
+import { EMBEDDING_DIMENSIONS } from '../../src/constants.js';
 
 const VEC_AVAILABLE = (() => {
   const probe = new Database(':memory:');
@@ -249,6 +250,61 @@ describe('CP-stm-086 B1 — ensureIndexTables', () => {
       shape.close();
     });
   }
+
+  // GPT stage-B code audit B-F03: the cross-product the stamp and deferral cases above cover only
+  // separately. A stamp-2 backup that KEPT its vector tables, opened by a connection without
+  // sqlite-vec: B1 must defer (no metadata over retained vectors), so migration 3 - which names
+  // project_files - fails, and startup stops (the plugin then says to use a window with
+  // sqlite-vec; tests/plugin/cp086-b1-restore-startup.test.ts). Nothing is bypassed or half-made:
+  // the stamps stay at 2 and the retained vectors stay. A capable connection then completes.
+  test.skipIf(!VEC_AVAILABLE)('a stamp-2 backup that kept its vector tables, without sqlite-vec: ensure defers, migration 3 fails, nothing changes; a capable connection completes', () => {
+    const shape = new Database(':memory:');
+    applySchema(shape);
+    expect(loadExtensions(shape).vecLoaded).toBe(true);
+    applyVecSchema(shape);
+    for (const row of getMigrationManifest().filter(m => m.version <= 2)) {
+      shape.prepare('INSERT INTO schema_migrations (version, name) VALUES (?, ?)').run(row.version, row.name);
+    }
+    const stale = new Float32Array(EMBEDDING_DIMENSIONS);
+    stale[0] = 1;
+    shape.prepare('INSERT INTO vec_session_messages (rowid, content_embedding) VALUES (1, ?)').run(stale);
+    shape.prepare('INSERT INTO vec_project_files (rowid, chunk_embedding) VALUES (1, ?)').run(stale);
+    dropAll(shape, ALL_TABLES); // what the backup copy drops; the vector tables stay
+    const bytes = shape.serialize();
+    shape.close();
+
+    // A genuinely extension-free connection over the restored bytes.
+    const restored = Database.deserialize(bytes);
+    extra.push(restored);
+    expect(() => restored.query('SELECT vec_version()').get()).toThrow();
+
+    const ensured = ensureIndexTables(restored, { vecLoaded: false });
+    expect(ensured.outcome).toBe('deferred');
+    expect([...ensured.deferred].sort()).toEqual([...ALL_TABLES].sort());
+    expect(ensured.created).toEqual([]);
+    const blocked = initializeProjectDatabase(restored).migrationResult;
+    expect(blocked.success).toBe(false);
+    expect(blocked.error ?? '').toMatch(/Migration 3.*no such table.*project_files/);
+    // Fail closed: no stamp past 2, no metadata table created, both retained vector tables kept.
+    expect(count(restored, 'SELECT MAX(version) AS c FROM schema_migrations')).toBe(2);
+    for (const table of ALL_TABLES) expect(tables(restored).has(table)).toBe(false);
+    expect(tables(restored).has('vec_session_messages')).toBe(true);
+    expect(tables(restored).has('vec_project_files')).toBe(true);
+    expect(count(restored, 'SELECT COUNT(*) AS c FROM vec_session_messages_rowids')).toBe(1);
+    expect(JSON.parse(meta(restored, INDEX_TABLES_RECREATED_KEY) ?? 'null')?.deferred).toEqual(expect.arrayContaining(ALL_TABLES));
+
+    // A later window with sqlite-vec: the retained vectors are replaced, and the migrations finish.
+    expect(loadExtensions(restored).vecLoaded).toBe(true);
+    const recovered = ensureIndexTables(restored, { vecLoaded: true });
+    expect(recovered.outcome).toBe('recreated');
+    expect([...recovered.vectorTablesRecreated].sort()).toEqual(['vec_project_files', 'vec_session_messages']);
+    const migrated = initializeProjectDatabase(restored).migrationResult;
+    expect(migrated.success).toBe(true);
+    expect(migrated.current_version).toBe(LATEST_VERSION);
+    for (const table of ALL_TABLES) expect(tables(restored).has(table)).toBe(true);
+    expect(count(restored, 'SELECT COUNT(*) AS c FROM vec_session_messages_rowids')).toBe(0);
+    expect(count(restored, 'SELECT COUNT(*) AS c FROM vec_project_files_rowids')).toBe(0);
+  });
 
   test('sams_status shows the re-creation, and the session rebuild until a full run completes after it', async () => {
     const report = async () => {
