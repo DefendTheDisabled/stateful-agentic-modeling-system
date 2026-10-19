@@ -154,8 +154,9 @@ function resolveDbPath(projectPath: string, federation: boolean): string {
 function decompressIfNeeded(filePath: string): { dbPath: string; tempFile: string | null } {
   if (filePath.endsWith('.db.br')) {
     const compressed = readFileSync(filePath);
+    // Decoder options only. BROTLI_PARAM_* (e.g. SIZE_HINT) are encoder parameters; passed to
+    // the decoder they make Bun fail initialization, which rejected every .db.br backup.
     const decompressed = zlib.brotliDecompressSync(compressed, {
-      params: { [zlib.constants.BROTLI_PARAM_SIZE_HINT]: compressed.length * 20 },
       maxOutputLength: 500 * 1024 * 1024, // 500MB decompression bomb guard
     });
     const tempPath = join(tmpdir(), `sams-restore-${process.pid}-${Date.now()}.db`);
