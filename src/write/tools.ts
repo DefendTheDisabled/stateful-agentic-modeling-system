@@ -1069,7 +1069,8 @@ export async function supersedeEntry(
       preserve_until: { value: preserveUntil, source: input.preserve_until !== undefined ? 'explicit' : 'inherited' },
     },
     compact_summary_status: summary.status,
-    subject_continues: input.different_subject !== true,
+    // CP-stm-090 B-D: reported only when the caller supplied the declaration, so the default output keeps its shape.
+    ...(input.different_subject === undefined ? {} : { subject_continues: input.different_subject !== true }),
     // CP-stm-096: the unchanged-text warning joins the summary warnings; CP-stm-094 A: so does a refused
     // optional notification. Undefined when all are empty.
     warnings: contentWarnings.length + (summary.warnings?.length ?? 0) + (notificationWarning ? 1 : 0) > 0
@@ -1453,7 +1454,7 @@ export async function mergeEntries(
       merge_generation: mergeGeneration,
       lineage_ids: lineageIds,
       compact_summary_status: summary.status,
-      subject_continues: input.different_subject !== true,
+      ...(input.different_subject === undefined ? {} : { subject_continues: input.different_subject !== true }),
       warnings: summary.warnings,
     };
 

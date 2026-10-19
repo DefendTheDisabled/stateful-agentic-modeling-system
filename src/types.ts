@@ -1437,8 +1437,8 @@ export interface SupersedeOutput {
   };
   /** Whether the new entry needs an agent-generated summary (CP-026). */
   compact_summary_status: CompactSummaryStatus;
-  /** CP-stm-090 B-D: false when different_subject was declared, so the old entry's ratings do not count for the successor. */
-  subject_continues: boolean;
+  /** CP-stm-090 B-D: present only when different_subject was supplied; false when it was true, so the old entry's ratings do not count for the successor. */
+  subject_continues?: boolean;
   warnings?: string[];
   /** CP-stm-096 P9: present whenever content_edits built the successor. */
   content_edits?: ContentEditReceipt;
@@ -1479,8 +1479,8 @@ export interface MergeOutput {
   warning?: { type: string; details: string; low_pairs?: { entry_a: string; entry_b: string; similarity: number }[] };
   /** Whether the merged entry needs an agent-generated summary (CP-026). */
   compact_summary_status: CompactSummaryStatus;
-  /** CP-stm-090 B-D: false when different_subject was declared, so the sources' ratings do not count for the merged entry. */
-  subject_continues: boolean;
+  /** CP-stm-090 B-D: present only when different_subject was supplied; false when it was true, so the sources' ratings do not count for the merged entry. */
+  subject_continues?: boolean;
   warnings?: string[];
 }
 

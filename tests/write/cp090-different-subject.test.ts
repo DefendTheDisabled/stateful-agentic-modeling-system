@@ -38,13 +38,14 @@ describe('T-B13 sams_supersede', () => {
     expect(metadata(result.new_entry_id).subject_continuity).toBe('different');
   });
 
-  test('confusable: false and omitted record nothing and report subject_continues true', async () => {
-    for (const [n, flag] of [[1, false], [2, undefined]] as const) {
-      const old = seed(db, n);
-      const result = await supersede({ entry_id: old, ...(flag === undefined ? {} : { different_subject: flag }) });
-      expect(result.subject_continues).toBe(true);
-      expect(metadata(result.new_entry_id)).not.toHaveProperty('subject_continuity');
-    }
+  test('confusable: false records nothing and reports subject_continues true; omitted records nothing and keeps the output shape', async () => {
+    const declaredFalse = await supersede({ entry_id: seed(db, 1), different_subject: false });
+    expect(declaredFalse.subject_continues).toBe(true);
+    expect(metadata(declaredFalse.new_entry_id)).not.toHaveProperty('subject_continuity');
+    const omitted = await supersede({ entry_id: seed(db, 2) });
+    // The default output is unchanged from 06dbba6 (exact-key consumers such as the CP-060 verifier pin it).
+    expect(Object.keys(omitted).sort()).toEqual(['compact_summary_status', 'new_entry_id', 'old_entry_id', 'old_entry_invalidated_at', 'successor_metadata', ...('warnings' in omitted ? ['warnings'] : [])].sort());
+    expect(metadata(omitted.new_entry_id)).not.toHaveProperty('subject_continuity');
   });
 
   test('a non-boolean is refused before any write, natively and through the scaffold; a misspelling is an unknown parameter', async () => {
@@ -73,7 +74,7 @@ describe('T-B13 sams_supersede', () => {
     expect(updated.error).toBeUndefined();
     expect(metadata(declared.new_entry_id).subject_continuity).toBe('different');
     const next = await supersede({ entry_id: declared.new_entry_id });
-    expect(next.subject_continues).toBe(true);
+    expect(next).not.toHaveProperty('subject_continues');
     expect(metadata(next.new_entry_id)).not.toHaveProperty('subject_continuity');
   });
 });
@@ -86,7 +87,7 @@ describe('T-B13 sams_merge', () => {
     expect(metadata(declared.new_entry_id).subject_continuity).toBe('different');
     const c = seed(db, 3); const d = seed(db, 4);
     const plain = await merge({ source_entry_ids: [c, d] });
-    expect(plain.subject_continues).toBe(true);
+    expect(plain).not.toHaveProperty('subject_continues');
     expect(metadata(plain.new_entry_id)).not.toHaveProperty('subject_continuity');
     expect(metadata(plain.new_entry_id).merge_sources).toEqual([c, d]);
   });
