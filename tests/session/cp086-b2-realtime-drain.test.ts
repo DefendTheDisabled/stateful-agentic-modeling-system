@@ -6,6 +6,8 @@
  * Positive controls (implementation log): against canonical 06dbba6 source the first test fails —
  * both messages' rows stay `pending` after the holder finishes — and so does the 129-chunk case,
  * which leaves one row `pending` with no contention at all (a pass claims at most 128 rows).
+ * The paired 129-row claim-count cases (GPT stage-B code audit B-F01) kill the mutant that drops
+ * the busy stop: with the lock held it makes a second claim attempt.
  *
  * Author: Partner-Opus 2026-10-19 (CP-stm-086 stage B, B2).
  */
@@ -322,4 +324,40 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 B2 — a busy write lock leaves the 
     other.exec('ROLLBACK');
     expect(await embedPendingChunks(fileDb, provider, ids.length, undefined, { rowIds: ids })).toBe(3);
   }, 20_000);
+
+  // GPT stage-B code audit B-F01 (its Appendix B): the busy case above has a single claim group,
+  // so removing the busy stop survived it. 129 written rows make two claim groups: with the lock
+  // held the drain must make ONE claim attempt and stop, not pay another short busy wait per
+  // group. Counting the claim statements discriminates without a timing threshold; the free-lock
+  // case is the confusable control (two claims, everything embedded).
+  for (const held of [false, true]) {
+    test(`129 written rows, write lock ${held ? 'held: one claim attempt, then stop' : 'free: two claims, all embedded'} (B-F01)`, async () => {
+      const ids: number[] = [];
+      for (let i = 0; i < 129; i++) {
+        const row = fileDb.prepare(`INSERT INTO session_message_embeddings (session_id, message_index, chunk_index, role, content_hash)
+          VALUES ('ses_busy', 0, ?, 'user', 'h') RETURNING id`).get(i) as { id: number };
+        ids.push(row.id);
+        fileDb.prepare("INSERT INTO session_content_fts (rowid, session_id, message_id, chunk_index, content) VALUES (?, 'ses_busy', 0, ?, 'synthetic busy chunk')").run(row.id, i);
+      }
+      let claims = 0;
+      const prepare = fileDb.prepare.bind(fileDb);
+      const spy = spyOn(fileDb, 'prepare').mockImplementation(((sql: string, ...args: unknown[]) => {
+        if (sql.includes("UPDATE session_message_embeddings SET embedding_status = 'in_progress'")) claims++;
+        return (prepare as (...a: unknown[]) => ReturnType<Database['prepare']>)(sql, ...args);
+      }) as typeof fileDb.prepare);
+      const provider = new GatedProvider();
+      try {
+        if (held) other.exec('BEGIN IMMEDIATE');
+        const written = await embedPendingChunks(fileDb, provider, ids.length, undefined, { rowIds: ids });
+        expect(claims).toBe(held ? 1 : 2);
+        expect(provider.calls).toBe(held ? 0 : 2);
+        expect(written).toBe(held ? 0 : 129);
+        const pending = fileDb.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM session_message_embeddings WHERE embedding_status = 'pending'").get()!.c;
+        expect(pending).toBe(held ? 129 : 0);
+      } finally {
+        spy.mockRestore();
+        if (held) other.exec('ROLLBACK');
+      }
+    }, 20_000);
+  }
 });
