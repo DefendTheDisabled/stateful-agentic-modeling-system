@@ -4,7 +4,7 @@ description: "Recognize and synthesize state-worthy understanding for persistenc
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Partner-Opus 2026-10-17T20:03-05:00 — CP-stm-089: state-manager reviews the citers of an entry it changes; director-side scope, acting on reported stale citers, the pinned-state audit request, canonical citations and the lifecycle-state rule.
+Edited by: Partner-Opus 2026-10-19T03:13-05:00 — CP-stm-090 U1: the ratings table states what a rating records now (a feedback row and, at 0.4 or above, co-activation); retired strength, utility and decay effects removed.
 
 ## Purpose
 
