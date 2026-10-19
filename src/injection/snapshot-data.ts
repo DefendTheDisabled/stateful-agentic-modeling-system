@@ -280,6 +280,86 @@ export function readRatings(db: Database, selectedMs: number): Map<number, Ratin
 }
 
 /**
+ * CP-stm-090 B-C1: every rating of a current entry and of the versions it superseded or merged, at their original
+ * times (state-model:1337: ratings follow the subject; decay, not editing, wears them down). The production form of
+ * report 70's carried view (frozen hook `scripts/partb-m1/r70-hooks.ts`, sha256 f49e8321…, `readEdges`/`carried`):
+ * - events exactly as `readRatings` reads them (modes, finite score, time at or before selection), with feedback IDs;
+ * - edges over every `state_entries` row, not only the active types: supersede A -> B when B.supersedes_id = A.id; merge
+ *   A -> H for a `state_lineage` row whose source A is listed in H's `metadata.merge_sources` by stored entry ID or by
+ *   display form `<project>:<n>`. A lineage row without that witness is a derivation (`source_entry_id`) and never
+ *   carries. Edges are not time-filtered: like the rest of the composer, carry follows the rows present (CP D12);
+ * - the cut: an edge into a row whose metadata declares `subject_continuity: 'different'` is dropped (production only;
+ *   report 70's databases hold no declaration, CP D8);
+ * - each current start row walks its own predecessors with its own visited set (cycles end; diamonds and shared
+ *   ancestors deliver each event once per head, by feedback ID).
+ * An entry without carried events keeps `readRatings`' (time, score) order; a head with carried events is ordered
+ * (time, feedback ID). With no edge the result deep-equals `readRatings(db, data.selectedMs)`.
+ */
+export function readCarriedRatings(db: Database, data: SnapshotData): Map<number, RatingEvidence[]> {
+  const events = new Map<number, Array<{ id: number; at: number; score: number }>>();
+  for (const row of db.query<{ id: number; state_entry_id: number; created_at: string; useful_score: number }, []>(`
+    SELECT id, state_entry_id, created_at, useful_score FROM retrieval_feedback
+    WHERE retrieval_mode IN ('search','context','activation','direct_get')
+  `).all()) {
+    const at = eventTimeMs(row.created_at);
+    if (at === null || at > data.selectedMs || !Number.isFinite(row.useful_score)) continue;
+    const list = events.get(row.state_entry_id) ?? [];
+    list.push({ id: row.id, at, score: row.useful_score });
+    events.set(row.state_entry_id, list);
+  }
+  const result = new Map<number, RatingEvidence[]>();
+  for (const [rowId, list] of events) {
+    result.set(rowId, [...list].sort((a, b) => a.at - b.at || a.score - b.score).map(({ at, score }) => ({ at, score })));
+  }
+  const rows = db.query<{ id: number; entry_id: string; supersedes_id: number | null; metadata: string | null }, []>(
+    'SELECT id, entry_id, supersedes_id, metadata FROM state_entries').all();
+  const byId = new Map(rows.map(row => [row.id, row]));
+  const parsed = (metadata: string | null): Record<string, unknown> | null => {
+    try { const value = JSON.parse(metadata ?? '{}'); return value !== null && typeof value === 'object' ? value : null; }
+    catch { return null; }
+  };
+  const cut = (rowId: number) => parsed(byId.get(rowId)!.metadata)?.subject_continuity === 'different';
+  const name = db.query<{ value: string }, []>("SELECT value FROM project_meta WHERE key = 'project_name'").get()?.value ?? null;
+  const edges = new Map<string, { from: number; to: number }>();
+  for (const row of rows) {
+    if (row.supersedes_id !== null && byId.has(row.supersedes_id)) edges.set(`${row.supersedes_id}->${row.id}`, { from: row.supersedes_id, to: row.id });
+  }
+  for (const link of db.query<{ s: number; h: number }, []>(
+    'SELECT source_state_entry_id AS s, synthesized_state_entry_id AS h FROM state_lineage').all()) {
+    const head = byId.get(link.h); const source = byId.get(link.s);
+    if (!head || !source) continue;
+    const sources = parsed(head.metadata)?.merge_sources;
+    const number = source.entry_id.split(':').at(-1);
+    if (Array.isArray(sources) && (sources.includes(source.entry_id) || (name !== null && sources.includes(`${name}:${number}`)))) {
+      edges.set(`${link.s}->${link.h}`, { from: link.s, to: link.h });
+    }
+  }
+  const predecessors = new Map<number, number[]>();
+  for (const edge of edges.values()) {
+    if (cut(edge.to)) continue;
+    const list = predecessors.get(edge.to) ?? [];
+    list.push(edge.from);
+    predecessors.set(edge.to, list);
+  }
+  for (const row of data.rows) {
+    if (!isCurrentStartRow(row) || !predecessors.has(row.id)) continue;
+    const seen = new Set<number>([row.id]);
+    const stack = [...predecessors.get(row.id)!];
+    while (stack.length) {
+      const next = stack.pop()!;
+      if (seen.has(next)) continue;
+      seen.add(next);
+      stack.push(...(predecessors.get(next) ?? []));
+    }
+    const union = new Map<number, { id: number; at: number; score: number }>();
+    for (const id of seen) for (const event of events.get(id) ?? []) union.set(event.id, event);
+    if (union.size === (events.get(row.id)?.length ?? 0)) continue;
+    result.set(row.id, [...union.values()].sort((a, b) => a.at - b.at || a.id - b.id).map(({ at, score }) => ({ at, score })));
+  }
+  return result;
+}
+
+/**
  * CP-stm-088 r2: the latest session start in this project by each agent, at or before selection
  * (`sessions.primary_agent`, which SAMS records for every session, direct or delegated).
  */

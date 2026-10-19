@@ -398,6 +398,17 @@ export const SESSION_EXCERPT_LABEL_BYTES = 60;
 /** Token budget for available-state index (§5.5) */
 export const INDEX_TOKEN_BUDGET = 8000;
 
+/**
+ * CP-stm-090 B-S (U2-C): compiled rating-carry switch; rollback without checkout. When true, session start reads each
+ * current entry's ratings together with those of the versions it superseded or merged (readCarriedRatings), unless a
+ * different subject was declared. Read only through ratingCarryEnabled(); no module-level value is computed from it.
+ */
+export const RATING_CARRY: boolean = true;
+let testOnlyRatingCarry: boolean | null = null;
+/** Test-only; never called from src (pinned by tests/static/cp090-switch-seam.test.ts). null restores the compiled constant. */
+export function __testOnlySetRatingCarry(value: boolean | null): void { testOnlyRatingCarry = value; }
+export function ratingCarryEnabled(): boolean { return testOnlyRatingCarry ?? RATING_CARRY; }
+
 /** sams_sql query timeout in ms (§5.1 Layer 5) */
 export const SQL_QUERY_TIMEOUT_MS = 5000;
 

@@ -1410,6 +1410,8 @@ export interface SupersedeInput {
   on_behalf_of_actor_id?: string;
   /** Target project ID for cross-project writes (§8.5, CP-017) */
   target_project?: string;
+  /** CP-stm-090 B-D: true only when the successor answers a different topic or question; its predecessors' ratings then stop counting for it. */
+  different_subject?: boolean;
 }
 
 /** sams_supersede output (§4.1) */
@@ -1435,6 +1437,8 @@ export interface SupersedeOutput {
   };
   /** Whether the new entry needs an agent-generated summary (CP-026). */
   compact_summary_status: CompactSummaryStatus;
+  /** CP-stm-090 B-D: false when different_subject was declared, so the old entry's ratings do not count for the successor. */
+  subject_continues: boolean;
   warnings?: string[];
   /** CP-stm-096 P9: present whenever content_edits built the successor. */
   content_edits?: ContentEditReceipt;
@@ -1462,6 +1466,8 @@ export interface MergeInput {
   on_behalf_of_session_id?: string;
   on_behalf_of_actor_type?: FrameworkRole;
   on_behalf_of_actor_id?: string;
+  /** CP-stm-090 B-D: true only when the merged entry answers a different topic or question than its sources. */
+  different_subject?: boolean;
 }
 
 /** sams_merge output (§4.1) */
@@ -1473,6 +1479,8 @@ export interface MergeOutput {
   warning?: { type: string; details: string; low_pairs?: { entry_a: string; entry_b: string; similarity: number }[] };
   /** Whether the merged entry needs an agent-generated summary (CP-026). */
   compact_summary_status: CompactSummaryStatus;
+  /** CP-stm-090 B-D: false when different_subject was declared, so the sources' ratings do not count for the merged entry. */
+  subject_continues: boolean;
   warnings?: string[];
 }
 

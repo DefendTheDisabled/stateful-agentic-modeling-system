@@ -615,7 +615,7 @@ sams_merge refuses sources with a future preserve_until or that are always-loade
 
 | useful_score | Effect |
 |-------------|--------|
-| ≥ 0.4 | `retrieval_feedback` row; counts for the session-start rated-useful list (fewer than 30 active days), endorsement renewal and pin order; co-activation pairing |
+| ≥ 0.4 | `retrieval_feedback` row; counts for the session-start rated-useful list (fewer than 30 active days), endorsement renewal and pin order, for the entry and the versions that replace it unless a different subject is declared; co-activation pairing (version-keyed) |
 | < 0.4 | `retrieval_feedback` row only |
 
 This build updates no `state_entries` column when a rating is recorded; older builds still do.

@@ -7,8 +7,9 @@ import type { Database } from 'bun:sqlite';
 import type { ConfiguredRoster, CrossProjectNotification, EmbeddingProvider, InjectionState, HeldSection,
   SessionStartSnapshot, SnapshotRepresentation, SnapshotProfile, InjectionMetadata } from '../types.js';
 import { readSnapshotData, isCurrentStartRow, isSessionPerformance, isProfile, newestCreated,
-  latestEventOrder, navigation, fullEntry, recentEvents, checkedCitationCues, readRatings,
+  latestEventOrder, navigation, fullEntry, recentEvents, checkedCitationCues, readRatings, readCarriedRatings,
   readActiveDays, readAgentActivity, limitOrigin, type SnapshotRow } from './snapshot-data.js';
+import { ratingCarryEnabled } from '../constants.js';
 import { validQueryVector, readStartIndexEvidence, rankStartIndex, fitStartIndex, startIndexCapacity, curatedPrefix,
   selectTaskBlock, type TaskBlock } from './start-index.js';
 import { measureStateBlock, heldSectionLength, heldCitationStats, citedNumbers, HELD_SECTIONS } from './formatting.js';
@@ -194,7 +195,9 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
     try { query = validQueryVector(await input.provider.embedQuery(input.prompt)); }
     catch { /* Embedding failure disables only the match head. */ }
   }
-  const ratings = input.indexBudget > 0 || pins.length ? readRatings(db, data.selectedMs) : new Map();
+  // CP-stm-090 B-C2: ratings follow the subject across supersede and merge (rated-useful list, leases, pin order).
+  const ratings = input.indexBudget > 0 || pins.length
+    ? (ratingCarryEnabled() ? readCarriedRatings(db, data) : readRatings(db, data.selectedMs)) : new Map();
   const days = input.indexBudget > 0 ? readActiveDays(db, data.selectedMs) : [];
   const owners = [...project, ...limits, ...backbone, ...pins];
   const indexEvidence = readStartIndexEvidence(db, data, universe, owners, input.projectName, query, ratings, days);
