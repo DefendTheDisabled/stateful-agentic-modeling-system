@@ -286,6 +286,35 @@ Run tests with \`bun test\`. Build with \`bun run build\`.
     expect(entry).toBeTruthy();
   });
 
+  test('T19 (CP-stm-091 C11): each scanned entry and its creation history row carry system attribution; nothing else is journaled', async () => {
+    const projDir = setupTestDir();
+    writeFileSync(join(projDir, 'AGENTS.md'), `# AGENTS.md - T19\n\n## Repository Overview\n\nT19 overview body.\n\n## Build/Test Commands\n\nRun \`bun test\`.\n`, 'utf-8');
+    const result = await bootstrapProject(projDir, { projectId: 't19' });
+    expect(result.scannedEntryIds).toHaveLength(2);
+    const db = new Database(result.dbPath, { readonly: true });
+    try {
+      for (const entryId of result.scannedEntryIds) {
+        const row = db.query<{ id: number; actor_type: string }, [string]>('SELECT id, actor_type FROM state_entries WHERE entry_id = ?').get(entryId)!;
+        expect(row.actor_type).toBe('system');
+        const history = db.query<{ field_changed: string; old_value: string | null; actor_type: string }, [number]>(
+          'SELECT field_changed, old_value, actor_type FROM state_history WHERE state_entry_id = ? ORDER BY id').all(row.id);
+        // One creation row, written as system in the creating transaction: no later correction to journal.
+        expect(history).toEqual([{ field_changed: 'content', old_value: null, actor_type: 'system' }]);
+      }
+    } finally { db.close(); }
+  });
+
+  test('T19 negative: a section absent from the scanned file writes no entry and no history', async () => {
+    const projDir = setupTestDir();
+    writeFileSync(join(projDir, 'AGENTS.md'), `# AGENTS.md - T19\n\n## Repository Overview\n\nOnly an overview.\n`, 'utf-8');
+    const result = await bootstrapProject(projDir, { projectId: 't19-neg' });
+    const db = new Database(result.dbPath, { readonly: true });
+    try {
+      expect(db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM state_entries WHERE title = 'Build & Test Commands'").get()!.n).toBe(0);
+      expect(db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM state_history').get()!.n).toBe(result.scannedEntryIds.length);
+    } finally { db.close(); }
+  });
+
   test('skips AGENTS.md scan when option set', async () => {
     const projDir = setupTestDir();
 

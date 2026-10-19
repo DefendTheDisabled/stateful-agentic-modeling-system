@@ -1530,3 +1530,139 @@ describe('CP-070: maintenance state references and the retired physical column',
     )).toThrow(/state-entry reference/);
   });
 });
+// CP-stm-091 C6/C6b: maintenance edits journal what their triggers change (T8b extends T-08b; T9).
+describe('CP-stm-091 maintenance journaling of trigger-made state changes (T8b, T9)', () => {
+  let db: Database;
+  let ctx: SessionContext;
+  beforeEach(() => {
+    db = createTestDb().db;
+    seedProjectMeta(db);
+    seedEntries(db, GOLDEN_ENTRIES);
+    db.prepare('INSERT INTO sessions (id, started_at, last_activity_at) VALUES (?, ?, ?)')
+      .run('ses-maintenance-test', '2026-06-18T12:00:00', '2026-06-18T12:00:00');
+    ctx = makeSessionContext();
+  });
+  afterEach(() => { cleanupDb(db); });
+
+  const target = () => db.query<{ id: number; confidence: number; confidence_source: string }, []>(
+    "SELECT id, confidence, confidence_source FROM state_entries WHERE entry_id = 'test-entry-001'").get()!;
+  type H = { field_changed: string; old_value: string | null; new_value: string; change_reason: string; actor_type: string; actor_id: string; created_at: string };
+  const history = (id: number | bigint, after = 0) => db.query<H, [number | bigint, number]>(
+    `SELECT field_changed, old_value, new_value, change_reason, actor_type, actor_id, created_at FROM state_history
+     WHERE state_entry_id = ? AND id > ? ORDER BY id`).all(id, after);
+  const maxHistory = () => db.query<{ id: number }, []>('SELECT COALESCE(MAX(id), 0) AS id FROM state_history').get()!.id;
+  const finding = (findingId: string, entry: unknown, severity: string, reason = 'T8b finding') => executeMaintenanceSQL(db, {
+    query: 'INSERT INTO validation_findings (finding_id, state_entry_id, finding_type, severity, disposition) VALUES (?, ?, ?, ?, ?)',
+    params: [findingId, entry as number, 'factual_error', severity, 'open'], write_tables: ['validation_findings'], reason, max_rows: 1,
+  }, ctx);
+  const counts = () => JSON.stringify({
+    findings: db.query('SELECT COUNT(*) AS n FROM validation_findings').get(),
+    entries: db.query('SELECT * FROM state_entries ORDER BY id').all(),
+    history: db.query('SELECT COUNT(*) AS n FROM state_history').get(),
+    audit: db.query('SELECT COUNT(*) AS n FROM write_audit_log').get(),
+    toolLog: db.query('SELECT COUNT(*) AS n FROM tool_write_log').get(),
+    counter: db.query("SELECT value FROM project_meta WHERE key = 'backup_change_counter'").get(),
+  });
+
+  test('T8b high severity: exact confidence and source rows with the maintenance reason and attribution', () => {
+    db.query("UPDATE state_entries SET confidence_source = 'explicit' WHERE entry_id = 'test-entry-001'").run();
+    const before = target(); const b = maxHistory();
+    finding('f-high', before.id, 'high');
+    const rows = history(before.id, b);
+    expect(rows.map(r => [r.field_changed, r.old_value, r.new_value])).toEqual([
+      ['confidence', String(before.confidence), String(before.confidence * 0.5)],
+      ['confidence_source', 'explicit', 'bayesian'],
+    ]);
+    expect(new Set(rows.map(r => `${r.change_reason}|${r.actor_type}|${r.actor_id}`))).toEqual(new Set(['[MAINTENANCE_EDIT] T8b finding|agent|state-manager']));
+    expect(new Set(rows.map(r => r.created_at)).size).toBe(1);
+    const sideEffects = JSON.parse(db.query<{ side_effects: string }, []>('SELECT side_effects FROM tool_write_log ORDER BY id DESC LIMIT 1').get()!.side_effects);
+    expect(sideEffects.state_history_rows).toBe(2);
+  });
+
+  test('T8b two successive supported INSERTs each record their own change, with a continuous chain', () => {
+    db.query("UPDATE state_entries SET confidence_source = 'explicit' WHERE entry_id = 'test-entry-001'").run();
+    const before = target(); const b = maxHistory();
+    finding('f-one', before.id, 'high');
+    const middle = maxHistory();
+    finding('f-two', before.id, 'critical');
+    const first = history(before.id, b).filter((_, i, all) => i < all.length - 1);
+    const second = history(before.id, middle);
+    expect(first.map(r => r.field_changed)).toEqual(['confidence', 'confidence_source']);
+    expect(second.map(r => r.field_changed)).toEqual(['confidence']);
+    expect(second[0].old_value).toBe(first[0].new_value);
+    expect(second[0].new_value).toBe(String(before.confidence * 0.5 * 0.5));
+  });
+
+  test('T8b negative: a multi-tuple INSERT naming the target twice is refused before DML and changes nothing', () => {
+    const id = target().id; const before = counts();
+    expect(() => executeMaintenanceSQL(db, {
+      query: 'INSERT INTO validation_findings (finding_id, state_entry_id, finding_type, severity, disposition) VALUES (?, ?, ?, ?, ?), (?, ?, ?, ?, ?)',
+      params: ['f-a', id, 'factual_error', 'high', 'open', 'f-b', id, 'factual_error', 'high', 'open'],
+      write_tables: ['validation_findings'], reason: 'batch', max_rows: 2,
+    }, ctx)).toThrow();
+    expect(counts()).toBe(before);
+  });
+
+  test('T8b negative: low severity and a NULL reference write no history row', () => {
+    const id = target().id; const b = maxHistory();
+    finding('f-low', id, 'low');
+    finding('f-null', null, 'critical');
+    expect(maxHistory()).toBe(b);
+    expect(target().confidence).toBe(db.query<{ c: number }, []>("SELECT confidence AS c FROM state_entries WHERE entry_id = 'test-entry-001'").get()!.c);
+  });
+
+  test('T8b negative: a forced history-insert failure rolls back the finding, the state change and tool_write_log', () => {
+    const id = target().id; const before = counts();
+    db.exec(`CREATE TEMP TRIGGER cp091_abort_history BEFORE INSERT ON main.state_history WHEN NEW.state_entry_id = ${id}
+      BEGIN SELECT RAISE(ABORT, 'forced history failure'); END`);
+    expect(() => finding('f-fail', id, 'high')).toThrow(/forced history failure/);
+    expect(counts()).toBe(before);
+  });
+
+  test('T8b exact int64 target: journaled on the exact row above MAX_SAFE_INTEGER, never on its rounded neighbour', () => {
+    const exact = 9007199254740993n; const neighbour = 9007199254740992n; // Number(exact) === Number(neighbour)
+    const insert = db.prepare(`INSERT INTO state_entries (id, entry_id, type, title, content, section, actor_type, confidence)
+      VALUES (?, ?, 'observation', ?, ?, 'misc', 'agent', 0.8)`);
+    insert.run(neighbour, 'int64-neighbour', 'Neighbour', 'neighbour content');
+    insert.run(exact, 'int64-exact', 'Exact', 'exact content');
+    db.prepare("INSERT INTO state_history (state_entry_id, sequence_number, field_changed, new_value, actor_type) VALUES (?, ?, 'content', 'exact content', 'agent')")
+      .run(exact, 9007199254740995n);
+    finding('f-int64', exact, 'high');
+    const rows = db.query<{ entry: string; seq: string; field_changed: string }, [string]>(
+      `SELECT CAST(state_entry_id AS TEXT) AS entry, CAST(sequence_number AS TEXT) AS seq, field_changed FROM state_history
+       WHERE CAST(state_entry_id AS TEXT) = ? AND field_changed != 'content' ORDER BY sequence_number`).all('9007199254740993');
+    expect(rows).toEqual([
+      { entry: '9007199254740993', seq: '9007199254740996', field_changed: 'confidence' },
+      { entry: '9007199254740993', seq: '9007199254740997', field_changed: 'confidence_source' },
+    ]);
+    expect(db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM state_history WHERE CAST(state_entry_id AS TEXT) = '9007199254740992'").get()!.n).toBe(0);
+    expect(db.query<{ c: number }, []>("SELECT confidence AS c FROM state_entries WHERE entry_id = 'int64-neighbour'").get()!.c).toBe(0.8);
+  });
+
+  test('T9 setting invalid_at on a SEARCH_AVAILABLE row journals the trigger-made priority change', () => {
+    const id = target().id;
+    db.query("UPDATE state_entries SET injection_priority = 'SEARCH_AVAILABLE' WHERE id = ?").run(id);
+    const b = maxHistory();
+    executeMaintenanceSQL(db, { query: 'UPDATE state_entries SET invalid_at = ? WHERE entry_id = ?', params: ['2026-10-19 12:00:00', 'test-entry-001'],
+      write_tables: ['state_entries'], reason: 'T9 retire', max_rows: 1 }, ctx);
+    const rows = history(id, b);
+    expect(rows.map(r => [r.field_changed, r.new_value === 'ARCHIVE' ? 'ARCHIVE' : 'time'])).toEqual([['invalid_at', 'time'], ['injection_priority', 'ARCHIVE']]);
+    expect(rows[1].old_value).toBe('SEARCH_AVAILABLE');
+    expect(new Set(rows.map(r => r.created_at)).size).toBe(1);
+  });
+
+  test('T9 negative: on an ARCHIVE row no priority row; writing invalid_at and injection_priority journals priority once', () => {
+    const id = target().id;
+    db.query("UPDATE state_entries SET injection_priority = 'ARCHIVE' WHERE id = ?").run(id);
+    let b = maxHistory();
+    executeMaintenanceSQL(db, { query: 'UPDATE state_entries SET invalid_at = ? WHERE entry_id = ?', params: ['2026-10-19 12:00:00', 'test-entry-001'],
+      write_tables: ['state_entries'], reason: 'T9 archive', max_rows: 1 }, ctx);
+    expect(history(id, b).map(r => r.field_changed)).toEqual(['invalid_at']);
+    const other = db.query<{ id: number }, []>("SELECT id FROM state_entries WHERE entry_id = 'test-entry-002'").get()!.id;
+    db.query("UPDATE state_entries SET injection_priority = 'ALWAYS_LOADED' WHERE id = ?").run(other);
+    b = maxHistory();
+    executeMaintenanceSQL(db, { query: 'UPDATE state_entries SET invalid_at = ?, injection_priority = ? WHERE entry_id = ?',
+      params: ['2026-10-19 12:00:00', 'SEARCH_AVAILABLE', 'test-entry-002'], write_tables: ['state_entries'], reason: 'T9 both', max_rows: 1 }, ctx);
+    expect(history(other, b).map(r => r.field_changed).filter(f => f === 'injection_priority')).toHaveLength(1);
+  });
+});
