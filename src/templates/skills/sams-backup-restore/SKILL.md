@@ -4,7 +4,7 @@ description: "SAMS backup status, recovery procedures, and restores. Load when a
 ---
 
 # SAMS Backup & Recovery
-Edited by: Partner-Opus 2026-10-19T18:08-05:00 - CP-stm-086 B1: after a restore, startup re-creates the session- and file-index tables before the migrations (replacing or deferring a retained vector table) and rebuilds both indexes; an older backup with retained vector tables needs a window with sqlite-vec to start (B-F03); what sams_status shows; close every window first.
+Edited by: Partner-Opus 2026-10-19T18:08-05:00 — CP-stm-086 B1: after a restore, startup re-creates the session- and file-index tables before the migrations (replacing or deferring a retained vector table) and rebuilds both indexes; an older backup with retained vector tables needs a window with sqlite-vec to start (B-F03); what sams_status shows; close every window first.
 
 ## Purpose
 
