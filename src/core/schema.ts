@@ -235,6 +235,107 @@ export function applyInjectionLogCarrierSchema(db: Database): void {
   for (const ddl of INJECTION_LOG_CARRIER_INDEX_DDL) db.exec(ddl);
 }
 
+// ─── Regenerable index DDL (CP-stm-086 B1) ────────────────────────────────────
+//
+// The session-index and file-index tables are regenerable: a backup copy drops them, and
+// `ensureIndexTables` re-creates them on a restored database from THESE constants. Each is
+// interpolated into CORE_DDL at its original place, so a fresh database is unchanged and the
+// two paths cannot diverge (the reason VECTOR_ATTRIBUTION_DDL is interpolated too).
+
+const PROJECT_FILE_MANIFEST_DDL = `CREATE TABLE IF NOT EXISTS project_file_manifest (
+    id              INTEGER PRIMARY KEY,
+    file_path       TEXT    NOT NULL UNIQUE,
+    file_hash       TEXT    NOT NULL,
+    file_mtime      REAL    NOT NULL,
+    file_size       INTEGER NOT NULL,
+    parser_type     TEXT    NOT NULL DEFAULT 'plaintext'
+                    CHECK(parser_type IN ('markdown', 'typescript', 'python', 'plaintext')),
+    file_category   TEXT    NOT NULL DEFAULT 'project_file'
+                    CHECK(file_category IN ('project_file', 'todo_registry', 'roadmap', 'spec', 'config')),
+    write_authority TEXT    NOT NULL DEFAULT 'project'
+                    CHECK(write_authority IN ('user_authored', 'project', 'sams_export')),
+    index_status    TEXT    NOT NULL DEFAULT 'pending'
+                    CHECK(index_status IN ('pending', 'indexed', 'dirty', 'error')),
+    chunk_count     INTEGER NOT NULL DEFAULT 0,
+    last_indexed_at TEXT,
+    error_message   TEXT
+) STRICT;`;
+
+const PROJECT_FILES_DDL = `CREATE TABLE IF NOT EXISTS project_files (
+    id              INTEGER PRIMARY KEY,
+    file_id         INTEGER NOT NULL REFERENCES project_file_manifest(id) ON DELETE CASCADE,
+    section_key     TEXT    NOT NULL,
+    section_hash    TEXT    NOT NULL,
+    chunk_index     INTEGER NOT NULL,
+    chunk_content   TEXT    NOT NULL,
+    line_start      INTEGER,
+    line_end        INTEGER,
+    section_heading TEXT,
+    embedding_status TEXT   NOT NULL DEFAULT 'pending'
+                    CHECK(embedding_status IN ('pending', 'in_progress', 'complete', 'failed')),
+    last_indexed_at TEXT    NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(file_id, section_key, chunk_index)
+) STRICT;`;
+
+const PROJECT_FILES_FTS_DDL = `CREATE VIRTUAL TABLE IF NOT EXISTS project_files_fts USING fts5(
+    chunk_content, section_heading,
+    content='project_files', content_rowid='id',
+    tokenize='porter ascii'
+);`;
+
+const PROJECT_FILES_FTS_TRIGGERS_DDL = `CREATE TRIGGER IF NOT EXISTS project_files_fts_insert AFTER INSERT ON project_files BEGIN
+    INSERT INTO project_files_fts(rowid, chunk_content, section_heading)
+    VALUES (new.id, new.chunk_content, new.section_heading);
+END;
+
+CREATE TRIGGER IF NOT EXISTS project_files_fts_delete AFTER DELETE ON project_files BEGIN
+    INSERT INTO project_files_fts(project_files_fts, rowid, chunk_content, section_heading)
+    VALUES ('delete', old.id, old.chunk_content, old.section_heading);
+END;
+
+DROP TRIGGER IF EXISTS project_files_fts_update;
+
+CREATE TRIGGER project_files_fts_update AFTER UPDATE OF chunk_content, section_heading ON project_files BEGIN
+    INSERT INTO project_files_fts(project_files_fts, rowid, chunk_content, section_heading)
+    VALUES ('delete', old.id, old.chunk_content, old.section_heading);
+    INSERT INTO project_files_fts(rowid, chunk_content, section_heading)
+    VALUES (new.id, new.chunk_content, new.section_heading);
+END;`;
+
+const PROJECT_FILES_INDEX_DDL = `CREATE INDEX IF NOT EXISTS idx_files_file_id ON project_files(file_id);
+CREATE INDEX IF NOT EXISTS idx_files_section ON project_files(file_id, section_key);
+CREATE INDEX IF NOT EXISTS idx_manifest_status ON project_file_manifest(index_status)
+    WHERE index_status IN ('pending', 'error');
+CREATE INDEX IF NOT EXISTS idx_manifest_category ON project_file_manifest(file_category);
+CREATE INDEX IF NOT EXISTS idx_files_embedding_status ON project_files(embedding_status)
+    WHERE embedding_status = 'pending';`;
+
+const SESSION_MESSAGE_EMBEDDINGS_DDL = `CREATE TABLE IF NOT EXISTS session_message_embeddings (
+    id              INTEGER PRIMARY KEY,
+    session_id      TEXT    NOT NULL,
+    message_index   INTEGER NOT NULL,
+    chunk_index     INTEGER NOT NULL DEFAULT 0,
+    role            TEXT    NOT NULL CHECK (role IN ('user', 'assistant')),
+    content_hash    TEXT    NOT NULL,
+    content_preview TEXT,
+    embedding_status TEXT   NOT NULL DEFAULT 'pending'
+                           CHECK (embedding_status IN ('pending', 'in_progress', 'complete', 'failed', 'skipped')),
+    created_at      TEXT    NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(session_id, message_index, chunk_index)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_session_msg_embed_status ON session_message_embeddings(embedding_status)
+    WHERE embedding_status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_session_msg_session ON session_message_embeddings(session_id);`;
+
+const SESSION_CONTENT_FTS_DDL = `CREATE VIRTUAL TABLE IF NOT EXISTS session_content_fts USING fts5(
+    session_id UNINDEXED,
+    message_id UNINDEXED,
+    chunk_index UNINDEXED,
+    content,
+    tokenize='porter unicode61'
+);`;
+
 const CORE_DDL = `
 -- Project metadata (runtime STATE only — CP-050: holds NO authoritative config)
 CREATE TABLE IF NOT EXISTS project_meta (
@@ -523,41 +624,10 @@ CREATE TABLE IF NOT EXISTS validation_findings (
 ) STRICT;
 
 -- Project file manifest (§3.22) — one row per tracked file
-CREATE TABLE IF NOT EXISTS project_file_manifest (
-    id              INTEGER PRIMARY KEY,
-    file_path       TEXT    NOT NULL UNIQUE,
-    file_hash       TEXT    NOT NULL,
-    file_mtime      REAL    NOT NULL,
-    file_size       INTEGER NOT NULL,
-    parser_type     TEXT    NOT NULL DEFAULT 'plaintext'
-                    CHECK(parser_type IN ('markdown', 'typescript', 'python', 'plaintext')),
-    file_category   TEXT    NOT NULL DEFAULT 'project_file'
-                    CHECK(file_category IN ('project_file', 'todo_registry', 'roadmap', 'spec', 'config')),
-    write_authority TEXT    NOT NULL DEFAULT 'project'
-                    CHECK(write_authority IN ('user_authored', 'project', 'sams_export')),
-    index_status    TEXT    NOT NULL DEFAULT 'pending'
-                    CHECK(index_status IN ('pending', 'indexed', 'dirty', 'error')),
-    chunk_count     INTEGER NOT NULL DEFAULT 0,
-    last_indexed_at TEXT,
-    error_message   TEXT
-) STRICT;
+${PROJECT_FILE_MANIFEST_DDL}
 
 -- Project file chunks (§3.22) — section-aware chunks with manifest FK
-CREATE TABLE IF NOT EXISTS project_files (
-    id              INTEGER PRIMARY KEY,
-    file_id         INTEGER NOT NULL REFERENCES project_file_manifest(id) ON DELETE CASCADE,
-    section_key     TEXT    NOT NULL,
-    section_hash    TEXT    NOT NULL,
-    chunk_index     INTEGER NOT NULL,
-    chunk_content   TEXT    NOT NULL,
-    line_start      INTEGER,
-    line_end        INTEGER,
-    section_heading TEXT,
-    embedding_status TEXT   NOT NULL DEFAULT 'pending'
-                    CHECK(embedding_status IN ('pending', 'in_progress', 'complete', 'failed')),
-    last_indexed_at TEXT    NOT NULL DEFAULT (datetime('now')),
-    UNIQUE(file_id, section_key, chunk_index)
-) STRICT;
+${PROJECT_FILES_DDL}
 
 -- Schema migrations
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -579,11 +649,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS state_entries_fts USING fts5(
     tokenize='porter ascii'
 );
 
-CREATE VIRTUAL TABLE IF NOT EXISTS project_files_fts USING fts5(
-    chunk_content, section_heading,
-    content='project_files', content_rowid='id',
-    tokenize='porter ascii'
-);
+${PROJECT_FILES_FTS_DDL}
 
 -- FTS5 vocabulary table for TF-IDF tag auto-generation (§4.1 step 5)
 CREATE VIRTUAL TABLE IF NOT EXISTS state_entries_fts_vocab USING fts5vocab(state_entries_fts, col);
@@ -608,24 +674,7 @@ AFTER UPDATE OF title, content, section, tags, triggers ON state_entries BEGIN
 END;
 
 -- FTS5 sync triggers (project_files — §3.22)
-CREATE TRIGGER IF NOT EXISTS project_files_fts_insert AFTER INSERT ON project_files BEGIN
-    INSERT INTO project_files_fts(rowid, chunk_content, section_heading)
-    VALUES (new.id, new.chunk_content, new.section_heading);
-END;
-
-CREATE TRIGGER IF NOT EXISTS project_files_fts_delete AFTER DELETE ON project_files BEGIN
-    INSERT INTO project_files_fts(project_files_fts, rowid, chunk_content, section_heading)
-    VALUES ('delete', old.id, old.chunk_content, old.section_heading);
-END;
-
-DROP TRIGGER IF EXISTS project_files_fts_update;
-
-CREATE TRIGGER project_files_fts_update AFTER UPDATE OF chunk_content, section_heading ON project_files BEGIN
-    INSERT INTO project_files_fts(project_files_fts, rowid, chunk_content, section_heading)
-    VALUES ('delete', old.id, old.chunk_content, old.section_heading);
-    INSERT INTO project_files_fts(rowid, chunk_content, section_heading)
-    VALUES (new.id, new.chunk_content, new.section_heading);
-END;
+${PROJECT_FILES_FTS_TRIGGERS_DDL}
 
 -- Auto-update modified_at (column-specific — CP-042 Change 5, audit fix)
 -- Substantive columns (bump modified_at): content, metadata, lifecycle, classification
@@ -677,13 +726,7 @@ CREATE INDEX IF NOT EXISTS idx_entries_content_hash ON state_entries(content_has
 CREATE INDEX IF NOT EXISTS idx_coactivation_a ON coactivation_pairs(a_entry_id);
 CREATE INDEX IF NOT EXISTS idx_coactivation_b ON coactivation_pairs(b_entry_id);
 CREATE INDEX IF NOT EXISTS idx_transitions_from ON transition_counts(from_entry_id);
-CREATE INDEX IF NOT EXISTS idx_files_file_id ON project_files(file_id);
-CREATE INDEX IF NOT EXISTS idx_files_section ON project_files(file_id, section_key);
-CREATE INDEX IF NOT EXISTS idx_manifest_status ON project_file_manifest(index_status)
-    WHERE index_status IN ('pending', 'error');
-CREATE INDEX IF NOT EXISTS idx_manifest_category ON project_file_manifest(file_category);
-CREATE INDEX IF NOT EXISTS idx_files_embedding_status ON project_files(embedding_status)
-    WHERE embedding_status = 'pending';
+${PROJECT_FILES_INDEX_DDL}
 CREATE INDEX IF NOT EXISTS idx_entries_subject ON state_entries(subject_type, subject_id) WHERE subject_type IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_entries_subject_current ON state_entries(subject_type, subject_id, type) WHERE subject_type IS NOT NULL AND invalid_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_entries_embedding_status ON state_entries(embedding_status)
@@ -780,23 +823,7 @@ CREATE INDEX IF NOT EXISTS idx_tool_write_log_table ON tool_write_log(target_tab
 -- Session message data (for session hybrid search, §3.21)
 -- All messages chunked at SESSION_EMBED_CHUNK_SIZE for retrieval optimization; each chunk is a separate row.
 -- Serves as the metadata/join table for both vec_session_messages (vec0) and session_content_fts (FTS5).
-CREATE TABLE IF NOT EXISTS session_message_embeddings (
-    id              INTEGER PRIMARY KEY,
-    session_id      TEXT    NOT NULL,
-    message_index   INTEGER NOT NULL,
-    chunk_index     INTEGER NOT NULL DEFAULT 0,
-    role            TEXT    NOT NULL CHECK (role IN ('user', 'assistant')),
-    content_hash    TEXT    NOT NULL,
-    content_preview TEXT,
-    embedding_status TEXT   NOT NULL DEFAULT 'pending'
-                           CHECK (embedding_status IN ('pending', 'in_progress', 'complete', 'failed', 'skipped')),
-    created_at      TEXT    NOT NULL DEFAULT (datetime('now')),
-    UNIQUE(session_id, message_index, chunk_index)
-) STRICT;
-
-CREATE INDEX IF NOT EXISTS idx_session_msg_embed_status ON session_message_embeddings(embedding_status)
-    WHERE embedding_status = 'pending';
-CREATE INDEX IF NOT EXISTS idx_session_msg_session ON session_message_embeddings(session_id);
+${SESSION_MESSAGE_EMBEDDINGS_DDL}
 
 -- Session content FTS5 for keyword search (§5.8)
 -- ⚠ FTS5 is built into SQLite — does NOT require sqlite-vec extension.
@@ -804,13 +831,7 @@ CREATE INDEX IF NOT EXISTS idx_session_msg_session ON session_message_embeddings
 -- Populated by session indexing pipeline alongside vec_session_messages.
 -- session_id, message_id, chunk_index are UNINDEXED (stored for joining, not searchable).
 -- Only content is FTS-indexed. Rowids correspond to session_message_embeddings.id.
-CREATE VIRTUAL TABLE IF NOT EXISTS session_content_fts USING fts5(
-    session_id UNINDEXED,
-    message_id UNINDEXED,
-    chunk_index UNINDEXED,
-    content,
-    tokenize='porter unicode61'
-);
+${SESSION_CONTENT_FTS_DDL}
 `;
 
 /**
@@ -822,6 +843,15 @@ export function applySchema(db: Database): void {
   // CP-stm-078: the same function migration 13 calls, so fresh and migrated DDL are identical.
   applyInjectionLogCarrierSchema(db);
 }
+
+/** The session index's vector table (vec0; rowids match `session_message_embeddings.id`). */
+const VEC_SESSION_MESSAGES_DDL = `CREATE VIRTUAL TABLE IF NOT EXISTS vec_session_messages USING vec0(
+          content_embedding float[768]
+      );`;
+/** The file index's vector table (vec0; rowids match `project_files.id`). */
+const VEC_PROJECT_FILES_DDL = `CREATE VIRTUAL TABLE IF NOT EXISTS vec_project_files USING vec0(
+          chunk_embedding float[768]
+      );`;
 
 /**
  * Apply vec0 virtual table DDL — MUST be called only after loadExtensions() succeeds.
@@ -838,19 +868,223 @@ export function applyVecSchema(db: Database): void {
           content_embedding float[768]
       );
 
-      CREATE VIRTUAL TABLE IF NOT EXISTS vec_project_files USING vec0(
-          chunk_embedding float[768]
-      );
+      ${VEC_PROJECT_FILES_DDL}
 
-      CREATE VIRTUAL TABLE IF NOT EXISTS vec_session_messages USING vec0(
-          content_embedding float[768]
-      );
+      ${VEC_SESSION_MESSAGES_DDL}
     `);
   } catch (err) {
     samsDebug.warn('schema', 'vec0 DDL failed — vector search unavailable', {
       error: err instanceof Error ? err.message : String(err),
     });
     throw err;
+  }
+}
+
+// ─── Regenerable index tables after a restore (CP-stm-086 B1) ─────────────
+
+/** The session index: metadata rows and their keyword rows, joined by rowid. */
+export const SESSION_INDEX_TABLES = Object.freeze(['session_message_embeddings', 'session_content_fts'] as const);
+/** The file index: manifest, chunks and the chunks' external-content keyword table. */
+export const FILE_INDEX_TABLES = Object.freeze(['project_file_manifest', 'project_files', 'project_files_fts'] as const);
+
+/**
+ * `project_meta` keys that describe the session index's rows: the batch cursor and its tie-break
+ * companion, the retired reconciliation cursor, and the background runs' summaries. They are
+ * deleted when the session index is re-created, so the batch catch-up starts again from 0.
+ * Literal here (core does not import session/); a test pins them to the session modules' keys.
+ */
+export const SESSION_INDEX_PROGRESS_KEYS = Object.freeze([
+  'session_embedding_cursor',
+  'session_embedding_cursor_id',
+  'session_reconciliation_cursor',
+  'session_index_last_run',
+  'session_index_last_full_run',
+] as const);
+
+/**
+ * JSON `{at, created, deferred, dropped, vector_tables_recreated, session_index_reset}` of the last
+ * re-creation (or deferral); read by sams_status. An event record, not proof the rebuild finished.
+ */
+export const INDEX_TABLES_RECREATED_KEY = 'index_tables_recreated';
+
+/**
+ * Migration 2's key form, which every live database has (`migrations.ts`): a deleted row's id is
+ * never reused. The re-created metadata tables take it rather than CORE_DDL's plain key.
+ */
+function withAutoincrementKey(ddl: string, table: string): string {
+  const plain = 'id              INTEGER PRIMARY KEY,';
+  if (!ddl.includes(plain)) throw new Error(`CP-stm-086 B1: the ${table} DDL lost its plain key line`);
+  return ddl.replace(plain, 'id              INTEGER PRIMARY KEY AUTOINCREMENT,');
+}
+
+interface IndexUnit {
+  name: 'session' | 'file';
+  tables: readonly string[];
+  /** Present members are dropped in this order before the unit is re-created. */
+  dropOrder: readonly string[];
+  vecTable: string;
+  vecDdl: string;
+  /** Tables, FTS triggers and indexes, from the same constants CORE_DDL interpolates. */
+  ddl: string;
+}
+
+const INDEX_UNITS: readonly IndexUnit[] = [
+  {
+    name: 'session',
+    tables: SESSION_INDEX_TABLES,
+    dropOrder: ['session_content_fts', 'session_message_embeddings'],
+    vecTable: 'vec_session_messages',
+    vecDdl: VEC_SESSION_MESSAGES_DDL,
+    ddl: [withAutoincrementKey(SESSION_MESSAGE_EMBEDDINGS_DDL, 'session_message_embeddings'), SESSION_CONTENT_FTS_DDL].join('\n'),
+  },
+  {
+    name: 'file',
+    tables: FILE_INDEX_TABLES,
+    dropOrder: ['project_files_fts', 'project_files', 'project_file_manifest'],
+    vecTable: 'vec_project_files',
+    vecDdl: VEC_PROJECT_FILES_DDL,
+    ddl: [
+      PROJECT_FILE_MANIFEST_DDL, withAutoincrementKey(PROJECT_FILES_DDL, 'project_files'), PROJECT_FILES_FTS_DDL,
+      PROJECT_FILES_FTS_TRIGGERS_DDL, PROJECT_FILES_INDEX_DDL,
+    ].join('\n'),
+  },
+];
+
+export interface EnsureIndexTablesOptions {
+  /** sqlite-vec is loaded on this connection: a retained vector table can be dropped and re-created. */
+  vecLoaded?: boolean;
+  now?: () => Date;
+  /** Test seam: runs after the read-only check found a gap and before the write lock is taken. */
+  beforeLock?: () => void;
+}
+
+export interface EnsureIndexTablesResult {
+  /**
+   * `present`: nothing missing, no write taken. `fresh`: no `schema_migrations` yet; migration 1
+   * creates everything. `recreated`: at least one index was rebuilt. `deferred`: an index is
+   * missing but its retained vector table needs sqlite-vec, absent here; nothing was created.
+   * `raced`: missing at the check, present under the lock (another window rebuilt it).
+   * `failed`: the transaction failed (e.g. the write lock stayed busy); nothing changed.
+   */
+  outcome: 'present' | 'fresh' | 'recreated' | 'deferred' | 'raced' | 'failed';
+  created: string[];
+  /** Tables of an index left uncreated: its vector table exists and sqlite-vec is not loaded. */
+  deferred: string[];
+  /** Present members of an incomplete index, dropped before it was re-created. */
+  dropped: string[];
+  /** Retained vector tables dropped and re-created empty with their index. */
+  vectorTablesRecreated: string[];
+  sessionIndexReset: boolean;
+  error?: string;
+}
+
+/**
+ * Re-create the regenerable index tables a restored database lacks (CP-stm-086 B1).
+ *
+ * A backup copy drops the session-index and file-index tables (backup.ts), and only migration 1
+ * creates them, so a restored database never got them back; an older backup (stamps 1-2) even
+ * fails migration 3, which names `project_files`. Startup therefore calls this BEFORE the
+ * migrations, on an existing database only (one with `schema_migrations`); every migration
+ * tolerates current-shape tables. The common case is one read of `sqlite_master` and no write.
+ *
+ * Each index is a unit, rebuilt whole: when any of its tables is missing, the ones still present
+ * are dropped (their rows are keyed to the missing partner: keyword rows by rowid, chunks by
+ * manifest id) and all are created from the constants CORE_DDL interpolates, with migration 2's
+ * AUTOINCREMENT key on the two metadata tables. Only these five tables; no other DDL is replayed.
+ *
+ * Vector ownership: a backup made while sqlite-vec was unavailable keeps the vector tables, and
+ * re-created metadata ids would point at the old vectors (the file indexer never clears a vector at
+ * a fresh id, and its INSERT OR REPLACE then fails on the collision). Every such vector is an
+ * orphan by construction, so when an index is rebuilt and its vector table exists, that table is
+ * dropped and re-created empty in the same transaction. Without sqlite-vec on this connection the
+ * index is DEFERRED: none of its tables is created, the record says so, and a later window with
+ * the extension does the work.
+ *
+ * When the session index is rebuilt its progress keys go too: the batch cursor is then seeded at 0
+ * and the background run re-indexes all history. The file index rescans: its manifest is empty.
+ *
+ * Concurrency: the check is repeated inside `BEGIN IMMEDIATE`, so of two windows starting together
+ * on a restored file one rebuilds and the other changes nothing. A window open before the file was
+ * replaced is outside this contract (close every window before a restore). The lock waits up to the
+ * connection's busy timeout; this write happens only when tables are missing, never on an ordinary
+ * start. Never throws: a failure is reported, nothing changes, and the next start tries again.
+ */
+export function ensureIndexTables(db: Database, options: EnsureIndexTablesOptions = {}): EnsureIndexTablesResult {
+  const empty = (): EnsureIndexTablesResult => ({
+    outcome: 'present', created: [], deferred: [], dropped: [], vectorTablesRecreated: [], sessionIndexReset: false,
+  });
+  const result = empty();
+  const present = (): Set<string> => new Set(db.query<{ name: string }, []>(
+    `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (
+       'schema_migrations', 'vector_attribution',
+       'session_message_embeddings', 'session_content_fts', 'project_file_manifest', 'project_files',
+       'project_files_fts', 'vec_session_messages', 'vec_project_files')`,
+  ).all().map(row => row.name));
+  const incomplete = (names: Set<string>, unit: IndexUnit): boolean => unit.tables.some(table => !names.has(table));
+  const failed = (err: unknown): EnsureIndexTablesResult =>
+    ({ ...empty(), outcome: 'failed', error: err instanceof Error ? err.message : String(err) });
+
+  try {
+    const seen = present();
+    if (!seen.has('schema_migrations')) return { ...result, outcome: 'fresh' };
+    if (!INDEX_UNITS.some(unit => incomplete(seen, unit))) return result;
+    options.beforeLock?.();
+    db.exec('BEGIN IMMEDIATE');
+  } catch (err) {
+    return failed(err);
+  }
+
+  try {
+    const names = present();
+    const pending = INDEX_UNITS.filter(unit => incomplete(names, unit));
+    if (pending.length === 0) {
+      db.exec('ROLLBACK');
+      return { ...result, outcome: 'raced' };
+    }
+    for (const unit of pending) {
+      if (names.has(unit.vecTable) && !options.vecLoaded) {
+        result.deferred.push(...unit.tables);
+        continue;
+      }
+      for (const table of unit.dropOrder) {
+        if (!names.has(table)) continue;
+        db.exec(`DROP TABLE ${table}`);
+        result.dropped.push(table);
+      }
+      if (names.has(unit.vecTable)) {
+        db.exec(`DROP TABLE ${unit.vecTable}`);
+        db.exec(unit.vecDdl);
+        result.vectorTablesRecreated.push(unit.vecTable);
+      }
+      // Attribution is an ordinary table (migration 12; an older backup may predate it).
+      if (names.has('vector_attribution')) {
+        db.prepare('DELETE FROM vector_attribution WHERE vec_table = ?').run(unit.vecTable);
+      }
+      db.exec(unit.ddl);
+      result.created.push(...unit.tables);
+      if (unit.name === 'session') {
+        const placeholders = SESSION_INDEX_PROGRESS_KEYS.map(() => '?').join(', ');
+        db.prepare(`DELETE FROM project_meta WHERE key IN (${placeholders})`).run(...SESSION_INDEX_PROGRESS_KEYS);
+        result.sessionIndexReset = true;
+      }
+    }
+    db.prepare(`INSERT INTO project_meta (key, value, modified_at) VALUES (?, ?, datetime('now'))
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, modified_at = excluded.modified_at`).run(
+      INDEX_TABLES_RECREATED_KEY,
+      JSON.stringify({
+        at: (options.now?.() ?? new Date()).toISOString(),
+        created: result.created,
+        deferred: result.deferred,
+        dropped: result.dropped,
+        vector_tables_recreated: result.vectorTablesRecreated,
+        session_index_reset: result.sessionIndexReset,
+      }),
+    );
+    db.exec('COMMIT');
+    return { ...result, outcome: result.created.length > 0 ? 'recreated' : 'deferred' };
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch { /* no transaction left to roll back */ }
+    return failed(err);
   }
 }
 

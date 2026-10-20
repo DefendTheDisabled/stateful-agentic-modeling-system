@@ -3,8 +3,8 @@
  *
  * Reads messages from OpenCode's session DB, chunks text content,
  * populates BOTH session_content_fts (FTS5) AND vec_session_messages (vec0) in sams.db.
- * Tracks batch progress via `session_embedding_cursor` in project_meta and
- * bounded reconciliation scan progress via `session_reconciliation_cursor`.
+ * Tracks batch progress via `session_embedding_cursor` (and its tie-break companion
+ * `session_embedding_cursor_id`) in project_meta.
  * Handles orphan cleanup (sessions deleted from OpenCode).
  *
  * ⚠ FTS5 population works without embedding model — always index keywords
@@ -52,7 +52,7 @@ interface RawPartRow {
 
 type IndexableRole = 'user' | 'assistant';
 
-type NormalizedIndexMode = 'insert-ignore' | 'replace-if-changed' | 'repair';
+type NormalizedIndexMode = 'insert-ignore' | 'replace-if-changed';
 
 interface MessageIndexCache {
   sessionMessageIndices: Map<string, Map<string, number>>;
@@ -87,21 +87,6 @@ interface NormalizedIndexResult {
   changed: boolean;
   rowIds: number[];
 }
-
-interface ReconcileCandidateRow {
-  message_id: string;
-  session_id: string;
-  role: string;
-  time_created: number;
-  message_index: number;
-}
-
-interface SessionReconciliationCursor {
-  time_created: number;
-  message_id: string;
-}
-
-const SESSION_RECONCILIATION_CURSOR_KEY = 'session_reconciliation_cursor';
 
 // ─── Content Hashing ───────────────────────────────────────────
 
@@ -271,7 +256,7 @@ function isNonEmptyText(value: unknown): value is string {
 
 /**
  * CP-stm-086 D1/D2: the statements behind the per-message index operations shared by real
- * time, the batch catch-up and reconciliation. Exported so the R2 plan test plans exactly
+ * time and the batch catch-up. Exported so the R2 plan test plans exactly
  * these texts: no key-based statement on `session_content_fts` (FTS5 cannot index its
  * UNINDEXED `session_id`/`message_id` columns, so a key lookup scans the whole table), parts
  * pinned to OpenCode's `part(message_id, id)` index, and positions read from OpenCode's
@@ -558,7 +543,7 @@ function sessionInProject(
  * Extract durable text from OpenCode's DB. Batch mode intentionally preserves
  * historical behavior by reading all non-empty text parts for user/assistant
  * rows, including older assistant rows without `time.end`. Role-aware mode is
- * used by real-time and reconciliation: user text does not require `time.end`,
+ * used by real time: user text does not require `time.end`,
  * while assistant text must be complete.
  */
 function getMessageTextParts(
@@ -596,46 +581,6 @@ function buildDesiredChunks(fullText: string): DesiredChunk[] {
     contentHash: computeChunkHash(text),
     contentPreview: generateContentPreview(text),
   }));
-}
-
-function readSessionReconciliationCursor(samsDb: Database): SessionReconciliationCursor | null {
-  const row = samsDb.query<{ value: string }, [string]>(
-    `SELECT value FROM project_meta WHERE key = ?`
-  ).get(SESSION_RECONCILIATION_CURSOR_KEY);
-  if (!row) return null;
-
-  try {
-    const parsed = JSON.parse(row.value) as Partial<SessionReconciliationCursor>;
-    if (
-      typeof parsed.time_created === 'number'
-      && Number.isFinite(parsed.time_created)
-      && typeof parsed.message_id === 'string'
-      && parsed.message_id.length > 0
-    ) {
-      return { time_created: parsed.time_created, message_id: parsed.message_id };
-    }
-  } catch {
-    // Invalid cursor values are treated as absent. A successful reconciliation
-    // pass will overwrite or clear the key.
-  }
-
-  return null;
-}
-
-function writeSessionReconciliationCursor(samsDb: Database, cursor: SessionReconciliationCursor): void {
-  samsDb.query<void, [string, string]>(`
-    INSERT INTO project_meta (key, value, modified_at)
-    VALUES (?, ?, datetime('now'))
-    ON CONFLICT(key) DO UPDATE SET
-      value = excluded.value,
-      modified_at = excluded.modified_at
-  `).run(SESSION_RECONCILIATION_CURSOR_KEY, JSON.stringify(cursor));
-}
-
-function clearSessionReconciliationCursor(samsDb: Database): void {
-  samsDb.query<void, [string]>(
-    `DELETE FROM project_meta WHERE key = ?`
-  ).run(SESSION_RECONCILIATION_CURSOR_KEY);
 }
 
 function analyzeIndexState(
@@ -1140,7 +1085,8 @@ export function indexSessionPageSync(options: {
       // V1 (Fresh v0.6 review): a position that already holds index rows is skipped before the
       // message row or its parts are read. Insert-ignore did nothing more for it than repair FTS
       // parity when the content hashes match (rows with different content returned early), and
-      // real time writes FTS too; stage B's checks own that repair.
+      // real time writes FTS too. Wrong existing rows are an accepted v1 residual, repaired by a
+      // targeted operator action (CP-stm-086 v0.8.1 section 8.1), not by any in-window check.
       const indexed = ours && messageHasIndexRows(samsDb, head!.session_id, messageIndex);
       let roleNotice: MessageRoleNotice | null = null;
       if (ours && !indexed) {
@@ -1178,7 +1124,7 @@ export function indexSessionPageSync(options: {
         // Batch extraction intentionally preserves historical behavior: all non-empty text
         // parts are indexable, including older assistant rows whose text lacks `time.end`.
         const textParts = getMessageTextParts(sessionDb, message.sessionId, candidate.message_id, role, 'batch');
-        // CP-stm-086 D3: trimmed like real time and reconciliation.
+        // CP-stm-086 D3: trimmed like real time.
         const fullText = textParts.join('\n').trim();
         if (fullText.length > 0) {
           const written = indexNormalizedSessionMessage({
@@ -1503,10 +1449,16 @@ export async function indexSessionPart(options: {
     });
     ftsIndexed = indexed.ftsIndexed;
 
-    // Async vec0 embedding (fire-and-forget, outside transaction per HM-02-001)
-    if (embeddingProvider && vecAvailable && ftsIndexed > 0) {
+    // Async vec0 embedding (fire-and-forget, outside transaction per HM-02-001). CP-stm-086 B2:
+    // the drain waits for the mutex if another drain holds it, then claims this message's own
+    // rows while they are pending (including rows an earlier, failed drain of this message
+    // left pending), re-checking the hook's gate after the wait.
+    if (embeddingProvider && vecAvailable && indexed.embeddedQueued) {
       // Don't await — fire and forget
-      embedPendingChunks(samsDb, embeddingProvider, ftsIndexed).catch((err) => {
+      embedPendingChunks(samsDb, embeddingProvider, indexed.rowIds.length, undefined, {
+        rowIds: indexed.rowIds,
+        eligible: options.eligible,
+      }).catch((err) => {
         samsDebug.warn('session-embeddings', 'Async embedding failed (non-fatal)', {
           error: err instanceof Error ? err.message : String(err),
         });
@@ -1617,234 +1569,6 @@ export function createRealtimeIndexGate(options: {
   };
 }
 
-// ─── Cursor-Independent Missing/Inconsistent Row Reconciliation ──
-
-export interface ReconcileMissingSessionMessagesResult {
-  scanned: number;
-  missing: number;
-  indexed: number;
-  embedded: number;
-  ftsIndexed: number;
-}
-
-/**
- * Repair session-search index rows independently of `session_embedding_cursor`.
- *
- * This is deliberately two-phase: candidates are discovered from OpenCode's
- * read-only session DB, then SAMS index consistency is checked/repaired through
- * the SAMS DB connection. The function fails closed without a non-empty
- * OpenCode project_id to preserve CP-040 project isolation.
- */
-export async function reconcileMissingSessionMessages(options: {
-  sessionDb: Database;
-  samsDb: Database;
-  embeddingProvider: EmbeddingProvider | null;
-  vecAvailable?: boolean;
-  projectId?: string | null;
-  batchSize?: number;
-  sessionId?: string;
-  /** Maximum OpenCode candidates to scan in one run (repair budget remains batchSize). */
-  scanLimit?: number;
-}): Promise<ReconcileMissingSessionMessagesResult> {
-  const result: ReconcileMissingSessionMessagesResult = {
-    scanned: 0,
-    missing: 0,
-    indexed: 0,
-    embedded: 0,
-    ftsIndexed: 0,
-  };
-
-  const projectId = typeof options.projectId === 'string' ? options.projectId.trim() : '';
-  if (projectId.length === 0) {
-    samsDebug.warn('session-embeddings', 'reconcileMissingSessionMessages skipped — missing OpenCode project ID');
-    return result;
-  }
-
-  const repairBudget = Math.max(1, options.batchSize ?? 10);
-  const scanCap = Math.max(repairBudget, options.scanLimit ?? Math.max(100, repairBudget * 50));
-  const windowSize = Math.min(Math.max(repairBudget * 4, 25), scanCap);
-  const vecAvailable = options.vecAvailable ?? false;
-
-  try {
-    if (options.sessionId) {
-      const sessionRow = options.sessionDb.query<{ project_id: string }, [string]>(
-        `SELECT project_id FROM session WHERE id = ?`
-      ).get(options.sessionId);
-      if (!sessionRow || sessionRow.project_id !== projectId) {
-        samsDebug.debug('session-embeddings', 'Targeted reconciliation skipped — session is not in current project', {
-          sessionId: options.sessionId,
-          sessionProject: sessionRow?.project_id,
-          currentProject: projectId,
-        });
-        return result;
-      }
-    }
-
-    const scopedWhere = options.sessionId
-      ? 'm.session_id = ?'
-      : 'm.session_id IN (SELECT id FROM session WHERE project_id = ?)';
-    const useGlobalCursor = !options.sessionId;
-    let scanCursor = useGlobalCursor
-      ? readSessionReconciliationCursor(options.samsDb)
-      : null;
-    let lastScannedCursor: SessionReconciliationCursor | null = null;
-    let exhaustedCandidateCycle = false;
-    const indexCache: MessageIndexCache = { sessionMessageIndices: new Map() };
-
-    while (result.indexed < repairBudget && result.scanned < scanCap) {
-      const remainingScan = scanCap - result.scanned;
-      const limit = Math.min(windowSize, remainingScan);
-      if (limit <= 0) break;
-
-      const cursorWhere = scanCursor
-        ? `WHERE (time_created > ? OR (time_created = ? AND message_id > ?))`
-        : '';
-      const candidateSql = `
-        WITH ordered AS (
-          SELECT
-            m.id AS message_id,
-            m.session_id,
-            json_extract(m.data, '$.role') AS role,
-            json_extract(m.data, '$.notice') IS NOT NULL AS is_notice,
-            m.time_created,
-            ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY m.time_created ASC, m.id ASC) - 1 AS message_index
-          FROM message m
-          WHERE json_extract(m.data, '$.role') IN ('user', 'assistant')
-            AND ${scopedWhere}
-        ), candidates AS (
-          -- CP-stm-078 §4.9: stored notices keep their place in message_index (ordered)
-          -- but are never candidates, so the scan cursor moves past them.
-          SELECT o.message_id, o.session_id, o.role, o.time_created, o.message_index
-          FROM ordered o
-          WHERE o.is_notice = 0
-            AND EXISTS (
-            SELECT 1
-            FROM part p
-            WHERE p.message_id = o.message_id
-              AND p.session_id = o.session_id
-              AND json_extract(p.data, '$.type') = 'text'
-              AND COALESCE(json_extract(p.data, '$.text'), '') <> ''
-              AND (
-                o.role = 'user'
-                OR json_extract(p.data, '$.time.end') IS NOT NULL
-              )
-          )
-        )
-        SELECT message_id, session_id, role, time_created, message_index
-        FROM candidates
-        ${cursorWhere}
-        ORDER BY time_created ASC, message_id ASC
-        LIMIT ?
-      `;
-
-      const scopeParam = options.sessionId ?? projectId;
-      const candidateParams: (string | number)[] = [scopeParam];
-      if (scanCursor) {
-        candidateParams.push(scanCursor.time_created, scanCursor.time_created, scanCursor.message_id);
-      }
-      candidateParams.push(limit);
-
-      const candidates = options.sessionDb.query<ReconcileCandidateRow, (string | number)[]>(candidateSql)
-        .all(...candidateParams);
-      if (candidates.length === 0) {
-        exhaustedCandidateCycle = true;
-        break;
-      }
-
-      let processedWindow = 0;
-
-      for (const candidate of candidates) {
-        if (result.indexed >= repairBudget || result.scanned >= scanCap) break;
-        result.scanned++;
-        processedWindow++;
-
-        lastScannedCursor = {
-          time_created: candidate.time_created,
-          message_id: candidate.message_id,
-        };
-        scanCursor = lastScannedCursor;
-
-        const role = toIndexableRole(candidate.role);
-        if (!role) continue;
-
-        const textParts = getMessageTextParts(
-          options.sessionDb,
-          candidate.session_id,
-          candidate.message_id,
-          role,
-          'role-aware',
-        );
-        const fullText = textParts.join('\n').trim();
-        if (fullText.length === 0) continue;
-
-        const messageIndex = resolveSessionMessageIndex(
-          options.sessionDb,
-          candidate.session_id,
-          candidate.message_id,
-          indexCache,
-        );
-        const desiredChunks = buildDesiredChunks(fullText);
-        const analysis = analyzeIndexState(
-          options.samsDb,
-          candidate.session_id,
-          messageIndex,
-          role,
-          desiredChunks,
-          vecAvailable,
-        );
-        if (analysis.fullyConsistent) continue;
-
-        result.missing++;
-        const indexed = indexNormalizedSessionMessage({
-          samsDb: options.samsDb,
-          sessionId: candidate.session_id,
-          messageIndex,
-          role,
-          fullText,
-          embeddingProvider: options.embeddingProvider,
-          vecAvailable,
-          mode: 'repair',
-        });
-        if (indexed.changed) {
-          result.indexed++;
-          result.ftsIndexed += indexed.ftsIndexed;
-        }
-      }
-
-      const processedEntireWindow = processedWindow === candidates.length;
-      if (processedEntireWindow && candidates.length < limit) {
-        exhaustedCandidateCycle = true;
-        break;
-      }
-      if (!processedEntireWindow) break;
-    }
-
-    // Rolling progress for non-targeted reconciliation only. Targeted session repairs
-    // are ad hoc and must not move the global scan position. Exhaustion clears the
-    // cursor so the next maintenance/startup pass wraps to the beginning of the
-    // project-scoped candidate order.
-    if (useGlobalCursor) {
-      if (exhaustedCandidateCycle) {
-        clearSessionReconciliationCursor(options.samsDb);
-      } else if (lastScannedCursor) {
-        writeSessionReconciliationCursor(options.samsDb, lastScannedCursor);
-      }
-    }
-
-    if (options.embeddingProvider && vecAvailable && result.ftsIndexed > 0) {
-      result.embedded = await embedPendingChunks(options.samsDb, options.embeddingProvider, result.ftsIndexed);
-    }
-  } catch (err) {
-    samsDebug.warn('session-embeddings', 'reconcileMissingSessionMessages failed', {
-      error: err instanceof Error ? err.message : String(err),
-      projectId,
-      sessionId: options.sessionId,
-    });
-  }
-
-  return result;
-}
-
 /**
  * Module-level mutex — prevents overlapping concurrent embedPendingChunks calls (CP-025).
  * Multiple callers (real-time indexing fire-and-forget, maintenance, startup backfill)
@@ -1869,26 +1593,70 @@ async function acquireEmbeddingMutexWaiting(): Promise<void> {
 }
 
 /**
- * Embed pending session message chunks into vec0 (async helper, batched — CP-025).
- * Processes recently-added rows with embedding_status='pending'.
- * Uses mutex to prevent concurrent invocations and batch embedding for throughput.
+ * Embed pending session message chunks into vec0 (async helper, batched — CP-025): one pass
+ * under the per-process drain mutex. Returns the vectors committed.
+ *
+ * CP-stm-086 B2: a call that finds the mutex held WAITS for it (FIFO, the same queue the
+ * background drain uses) instead of returning 0. Real time used to skip there, and the later
+ * drains claim the newest pending rows first, so a skipped message's rows could stay `pending`
+ * for hours (6 such messages in the 2026-10-19 post-merge watch). The wait is an await — no lock
+ * or transaction is held across it. After it, a disposed caller stops before any database access:
+ * `slicer` aborts (SliceAbortedError), and `options.eligible` (the real-time hook's gate) returning
+ * false ends the call quietly, leaving the rows `pending` for a later drain.
+ *
+ * `options.rowIds`: claim exactly these rows (the ones the caller's write produced, while still
+ * `pending`), in passes of at most EMBEDDING_MAX_BATCH_SIZE, instead of the newest `limit` pending
+ * rows. A waiter that claimed the newest rows could take another writer's rows and leave its own,
+ * so every written row is claimed by the drain of the write that produced it. A failed or busy
+ * pass leaves its rows `pending` for the next drain, as before.
  */
 export async function embedPendingChunks(
   samsDb: Database,
   embeddingProvider: EmbeddingProvider,
   limit: number,
   slicer?: SliceController,
+  options?: { rowIds?: readonly number[]; eligible?: () => boolean },
 ): Promise<number> {
-  if (embeddingInProgress) {
-    samsDebug.debug('session-embeddings', 'embedPendingChunks already in progress — skipping');
-    return 0;
+  const waits = embeddingInProgress;
+  if (waits) {
+    slicer?.pause(); // the mutex wait frees the thread
+    await acquireEmbeddingMutexWaiting();
+  } else {
+    embeddingInProgress = true;
   }
-
-  embeddingInProgress = true;
   try {
-    return (await _embedPendingChunksInner(samsDb, embeddingProvider, limit, slicer)).embedded;
+    if (waits) slicer?.resume(); // throws if aborted while waiting, before any database access
+    const rowIds = options?.rowIds;
+    if (!rowIds) {
+      if (!stillEligible(options?.eligible)) return 0;
+      return (await _embedPendingChunksInner(samsDb, embeddingProvider, limit, slicer)).embedded;
+    }
+    let embedded = 0;
+    for (let start = 0; start < rowIds.length; start += EMBEDDING_MAX_BATCH_SIZE) {
+      if (!stillEligible(options?.eligible)) {
+        samsDebug.debug('session-embeddings', 'Real-time drain stopped: no longer eligible', { rows: rowIds.length - start });
+        break;
+      }
+      const ids = rowIds.slice(start, start + EMBEDDING_MAX_BATCH_SIZE);
+      const pass = await _embedPendingChunksInner(samsDb, embeddingProvider, ids.length, slicer, undefined, ids);
+      embedded += pass.embedded;
+      // A chunk that claimed nothing (its rows were already claimed or written) does not stop the
+      // rest; a busy, rolled-back or all-null pass does, leaving the later chunks `pending`.
+      if (pass.busy || pass.writeFailed || pass.allNull) break;
+    }
+    return embedded;
   } finally {
     releaseEmbeddingMutex();
+  }
+}
+
+/** A caller's eligibility gate (the real-time hook's), failing closed when it throws. */
+function stillEligible(eligible: (() => boolean) | undefined): boolean {
+  if (!eligible) return true;
+  try {
+    return eligible();
+  } catch {
+    return false;
   }
 }
 
@@ -1987,6 +1755,8 @@ interface PendingPassResult {
   busy?: boolean;
   /** Claims left `in_progress` because they could not be released (GPT audit 3). */
   stranded?: number;
+  /** CP-stm-086 B2: the provider returned no vector for any claimed row (claims released). */
+  allNull?: boolean;
 }
 
 async function _embedPendingChunksInner(
@@ -1995,6 +1765,8 @@ async function _embedPendingChunksInner(
   limit: number,
   slicer?: SliceController,
   backoff?: BusyBackoff,
+  /** CP-stm-086 B2: claim exactly these rows (still `pending`), not the newest `limit`. */
+  claimIds?: readonly number[],
 ): Promise<PendingPassResult> {
   const batchSize = Math.min(limit, EMBEDDING_MAX_BATCH_SIZE);
 
@@ -2007,16 +1779,23 @@ async function _embedPendingChunksInner(
   // busy nothing is claimed and the pass reports `busy` (the rows stay pending).
   let claimedRows: Array<{ id: number }>;
   try {
-    claimedRows = withShortBusyWait(samsDb, () => samsDb.prepare(`
-      UPDATE session_message_embeddings SET embedding_status = 'in_progress'
-      WHERE id IN (
-        SELECT id FROM session_message_embeddings
+    claimedRows = withShortBusyWait(samsDb, () => (claimIds
+      ? samsDb.prepare(`
+        UPDATE session_message_embeddings SET embedding_status = 'in_progress'
         WHERE embedding_status = 'pending'
-        ORDER BY id DESC
-        LIMIT ?
-      )
-      RETURNING id
-    `).all(batchSize) as Array<{ id: number }>);
+          AND id IN (SELECT value FROM json_each(?))
+        RETURNING id
+      `).all(JSON.stringify(claimIds.slice(0, batchSize)))
+      : samsDb.prepare(`
+        UPDATE session_message_embeddings SET embedding_status = 'in_progress'
+        WHERE id IN (
+          SELECT id FROM session_message_embeddings
+          WHERE embedding_status = 'pending'
+          ORDER BY id DESC
+          LIMIT ?
+        )
+        RETURNING id
+      `).all(batchSize)) as Array<{ id: number }>);
   } catch (err) {
     if (isSqliteBusy(err)) return { embedded: 0, writeFailed: false, busy: true };
     throw err;
@@ -2067,7 +1846,7 @@ async function _embedPendingChunksInner(
     samsDebug.warn('session-embeddings', 'Batch embedding failed — rows reset to pending', {
       count: rowsWithContent.length, stranded,
     });
-    return { embedded: 0, writeFailed: false, stranded: stranded + noContentStranded };
+    return { embedded: 0, writeFailed: false, stranded: stranded + noContentStranded, allNull: true };
   }
 
   // CP-stm-086 D10 + recheck N3: content-bound writes, committed and yielded in slices.

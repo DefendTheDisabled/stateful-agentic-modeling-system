@@ -11,7 +11,6 @@ import {
   generateContentPreview,
   processSessionBatch,
   indexSessionPart,
-  reconcileMissingSessionMessages,
   cleanupOrphanedEmbeddings,
 } from '../../src/session/session-embeddings.js';
 import { sessionSearch } from '../../src/session/session-access.js';
@@ -551,9 +550,9 @@ describe('processSessionBatch', () => {
   });
 });
 
-// ─── CP-059: Role-aware real-time indexing + reconciliation ─────
+// ─── CP-059: Role-aware real-time indexing (reconciliation retired, CP-stm-086 B4) ─────
 
-describe('CP-059: realtime user indexing and reconciliation', () => {
+describe('CP-059: realtime user indexing', () => {
   let sessionDb: Database;
   let samsDb: Database;
   let vecAvailable: boolean;
@@ -769,236 +768,6 @@ describe('CP-059: realtime user indexing and reconciliation', () => {
     expect(indexedText).not.toContain('EVENT PAYLOAD SHOULD NOT BE INDEXED');
   });
 
-  test('reconciliation repairs user message skipped behind cursor', async () => {
-    samsDb.prepare(
-      "INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('session_embedding_cursor', ?, datetime('now'))"
-    ).run(String(JAN_15_10AM + 30 * MIN));
-
-    const repaired = await reconcileMissingSessionMessages({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      projectId: PROJECT_IDS.MAIN,
-      batchSize: 1,
-    });
-
-    expect(repaired.scanned).toBeGreaterThan(0);
-    expect(repaired.indexed).toBe(1);
-    expect(ftsContents(samsDb, SESSION_IDS.S1, 0).join('\n')).toContain('JWT tokens');
-  });
-
-  test('reconciliation treats batchSize as repair budget and scans past already-indexed candidates', async () => {
-    await indexSessionPart({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      part: { id: 'part_001', sessionID: SESSION_IDS.S1, messageID: 'msg_001', type: 'text', text: 'trigger' },
-    });
-
-    const repaired = await reconcileMissingSessionMessages({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      projectId: PROJECT_IDS.MAIN,
-      batchSize: 1,
-      scanLimit: 20,
-    });
-
-    expect(repaired.scanned).toBeGreaterThan(1);
-    expect(repaired.indexed).toBe(1);
-    expect(countEmbeddings(samsDb, SESSION_IDS.S1)).toBeGreaterThan(1);
-  });
-
-  test('non-targeted reconciliation cursor resumes across runs and resets after exhausting candidates', async () => {
-    samsDb.prepare(
-      "INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('session_embedding_cursor', '777', datetime('now'))"
-    ).run();
-
-    const sessionId = 'ses_cp059_cursor_progress';
-    const baseTime = JAN_17_09AM + 120 * MIN;
-    insertSession(sessionDb, sessionId, PROJECT_IDS.OTHER, 'CP059 cursor progress', baseTime);
-
-    const oldCount = 4;
-    for (let i = 0; i < oldCount; i++) {
-      insertMessage(sessionDb, `msg_cp059_cursor_old_${i}`, sessionId, 'user', baseTime + i * MIN);
-      insertPart(sessionDb, `part_cp059_cursor_old_${i}`, `msg_cp059_cursor_old_${i}`, sessionId, baseTime + i * MIN, {
-        type: 'text',
-        text: `CP059 cursor old indexed ${i}`,
-      });
-      await indexSessionPart({
-        sessionDb,
-        samsDb,
-        embeddingProvider: null,
-        vecAvailable: false,
-        part: {
-          id: `part_cp059_cursor_old_${i}`,
-          sessionID: sessionId,
-          messageID: `msg_cp059_cursor_old_${i}`,
-          type: 'text',
-          text: 'trigger',
-        },
-      });
-    }
-
-    insertMessage(sessionDb, 'msg_cp059_cursor_later_missing', sessionId, 'user', baseTime + oldCount * MIN);
-    insertPart(sessionDb, 'part_cp059_cursor_later_missing', 'msg_cp059_cursor_later_missing', sessionId, baseTime + oldCount * MIN, {
-      type: 'text',
-      text: 'CP059 cursor later missing should repair on resumed scan',
-    });
-
-    const first = await reconcileMissingSessionMessages({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      projectId: PROJECT_IDS.OTHER,
-      batchSize: 1,
-      scanLimit: 3,
-    });
-
-    expect(first.scanned).toBe(3);
-    expect(first.indexed).toBe(0);
-    expect(ftsContents(samsDb, sessionId, oldCount).length).toBe(0);
-    const cursorAfterFirst = samsDb.query<{ value: string }, [string]>(
-      'SELECT value FROM project_meta WHERE key = ?'
-    ).get('session_reconciliation_cursor');
-    expect(cursorAfterFirst).toBeTruthy();
-    expect(cursorAfterFirst!.value).toContain('msg_cp059_cursor_old_2');
-
-    const second = await reconcileMissingSessionMessages({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      projectId: PROJECT_IDS.OTHER,
-      batchSize: 1,
-      scanLimit: 3,
-    });
-
-    expect(second.scanned).toBe(2);
-    expect(second.indexed).toBe(1);
-    expect(ftsContents(samsDb, sessionId, oldCount).join('\n')).toContain('resumed scan');
-    expect(samsDb.query<{ value: string }, [string]>(
-      'SELECT value FROM project_meta WHERE key = ?'
-    ).get('session_reconciliation_cursor')).toBeNull();
-    expect(samsDb.query<{ value: string }, [string]>(
-      'SELECT value FROM project_meta WHERE key = ?'
-    ).get('session_embedding_cursor')!.value).toBe('777');
-  });
-
-  test('targeted reconciliation ignores and preserves the global reconciliation cursor', async () => {
-    const sentinelCursor = JSON.stringify({ time_created: JAN_17_09AM, message_id: 'msg_cursor_sentinel' });
-    samsDb.prepare(
-      "INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('session_reconciliation_cursor', ?, datetime('now'))"
-    ).run(sentinelCursor);
-
-    const repaired = await reconcileMissingSessionMessages({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      projectId: PROJECT_IDS.MAIN,
-      sessionId: SESSION_IDS.S1,
-      batchSize: 1,
-      scanLimit: 2,
-    });
-
-    expect(repaired.indexed).toBe(1);
-    expect(samsDb.query<{ value: string }, [string]>(
-      'SELECT value FROM project_meta WHERE key = ?'
-    ).get('session_reconciliation_cursor')!.value).toBe(sentinelCursor);
-  });
-
-  test('reconciliation repairs CP-040 textless-fetched-message cursor skip', async () => {
-    await processSessionBatch({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      batchSize: 4,
-      projectId: PROJECT_IDS.MAIN,
-    });
-
-    expect(ftsContents(samsDb, SESSION_IDS.S1, 3).length).toBe(0);
-    insertPart(sessionDb, 'part_004_late_text', 'msg_004', SESSION_IDS.S1, JAN_15_10AM + 15 * MIN + 1, {
-      type: 'text',
-      text: 'Late text after cursor skip for CP059 repair',
-      time: { end: JAN_15_10AM + 15 * MIN + 2 },
-    });
-
-    const repaired = await reconcileMissingSessionMessages({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      projectId: PROJECT_IDS.MAIN,
-      batchSize: 10,
-    });
-
-    expect(repaired.indexed).toBeGreaterThan(0);
-    expect(ftsContents(samsDb, SESSION_IDS.S1, 3).join('\n')).toContain('Late text after cursor skip');
-  });
-
-  test('reconciliation fails closed on missing/empty projectId and verifies targeted session ownership', async () => {
-    const omitted = await reconcileMissingSessionMessages({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false });
-    const explicitNull = await reconcileMissingSessionMessages({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: null });
-    const empty = await reconcileMissingSessionMessages({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: '   ' });
-    expect(omitted.indexed).toBe(0);
-    expect(explicitNull.indexed).toBe(0);
-    expect(empty.indexed).toBe(0);
-
-    insertSession(sessionDb, 'ses_cp059_other', PROJECT_IDS.OTHER, 'Other CP059', JAN_17_09AM + 60 * MIN);
-    insertMessage(sessionDb, 'msg_cp059_other', 'ses_cp059_other', 'user', JAN_17_09AM + 60 * MIN);
-    insertPart(sessionDb, 'part_cp059_other', 'msg_cp059_other', 'ses_cp059_other', JAN_17_09AM + 60 * MIN, {
-      type: 'text',
-      text: 'Other project CP059 should not index',
-    });
-    const wrongProjectTarget = await reconcileMissingSessionMessages({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      projectId: PROJECT_IDS.MAIN,
-      sessionId: 'ses_cp059_other',
-    });
-    expect(wrongProjectTarget.indexed).toBe(0);
-    expect(countEmbeddings(samsDb, 'ses_cp059_other')).toBe(0);
-  });
-
-  test('same-timestamp messages resolve deterministic message_index via id tie-breaker', async () => {
-    const sessionId = 'ses_cp059_same_time';
-    const sameTime = JAN_17_09AM + 90 * MIN;
-    insertSession(sessionDb, sessionId, PROJECT_IDS.MAIN, 'Same time ordering', sameTime);
-    insertMessage(sessionDb, 'msg_cp059_b', sessionId, 'user', sameTime);
-    insertMessage(sessionDb, 'msg_cp059_a', sessionId, 'user', sameTime);
-    insertPart(sessionDb, 'part_cp059_b', 'msg_cp059_b', sessionId, sameTime, { type: 'text', text: 'same timestamp B' });
-    insertPart(sessionDb, 'part_cp059_a', 'msg_cp059_a', sessionId, sameTime, { type: 'text', text: 'same timestamp A' });
-
-    await indexSessionPart({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      part: { id: 'part_cp059_b', sessionID: sessionId, messageID: 'msg_cp059_b', type: 'text', text: 'trigger' },
-    });
-    expect(ftsContents(samsDb, sessionId, 1).join('\n')).toContain('same timestamp B');
-
-    const repaired = await reconcileMissingSessionMessages({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      projectId: PROJECT_IDS.MAIN,
-      sessionId,
-      batchSize: 10,
-    });
-    expect(repaired.indexed).toBeGreaterThan(0);
-    expect(ftsContents(samsDb, sessionId, 0).join('\n')).toContain('same timestamp A');
-  });
-
   test('replace path preserves FTS/metadata parity and removes stale chunks', async () => {
     await indexSessionPart({
       sessionDb,
@@ -1054,7 +823,7 @@ describe('CP-059: realtime user indexing and reconciliation', () => {
     ).get()!.cnt);
   });
 
-  test('real-time, batch, reconciliation, and session_search remain idempotent on identical content', async () => {
+  test('real-time, batch, and session_search remain idempotent on identical content', async () => {
     insertMessage(sessionDb, 'msg_cp059_unique_search', SESSION_IDS.S2, 'user', JAN_16_14PM + 30 * MIN);
     insertPart(sessionDb, 'part_cp059_unique_search', 'msg_cp059_unique_search', SESSION_IDS.S2, JAN_16_14PM + 30 * MIN, {
       type: 'text',
@@ -1071,7 +840,6 @@ describe('CP-059: realtime user indexing and reconciliation', () => {
     const countAfterRealtime = countEmbeddings(samsDb);
 
     await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN });
-    await reconcileMissingSessionMessages({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN, batchSize: 50 });
 
     const rowsForMessage = samsDb.query<{ cnt: number }, [string, number]>(
       'SELECT COUNT(*) AS cnt FROM session_message_embeddings WHERE session_id = ? AND message_index = ?'
@@ -1205,22 +973,6 @@ describe('stored notices are not indexed (CP-stm-078 §4.9)', () => {
       part: { id: 'part_msg_synth_rt', sessionID: SESSION_IDS.S2, messageID: 'msg_synth_rt', type: 'text', text: SYNTH_TEXT },
     });
     expect(indexed).toBeGreaterThan(0);
-    expect(previewAt(SESSION_IDS.S2, 4)).toContain('quillfeather');
-  });
-
-  test('reconciliation: a notice is never a candidate; the messages around it keep their positions', async () => {
-    insertSyntheticUser(sessionDb, 'msg_synth_rc', SESSION_IDS.S2, JAN_16_14PM + 12 * MIN, SYNTH_TEXT);
-    const result = await reconcileMissingSessionMessages({
-      sessionDb, samsDb, embeddingProvider: null, vecAvailable: false,
-      projectId: PROJECT_IDS.MAIN, sessionId: SESSION_IDS.S2, batchSize: 50,
-    });
-
-    // Candidates: 005, 007 and the synthetic message. 006's seeded assistant part has no
-    // time.end, so it is not a candidate; the notice would make this 4 if it were one.
-    expect(result.scanned).toBe(3);
-    expect(ftsHits('zebracrossing')).toBe(0);
-    expect(previewAt(SESSION_IDS.S2, 2)).toBeNull();
-    expect(previewAt(SESSION_IDS.S2, 3)).toContain('That fixed it');
     expect(previewAt(SESSION_IDS.S2, 4)).toContain('quillfeather');
   });
 });

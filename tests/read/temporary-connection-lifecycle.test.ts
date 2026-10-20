@@ -252,7 +252,9 @@ describe('Windows already-cached transient routes stay released', () => {
   for (const fail of [false, true]) {
     windows(`remote status ${fail ? 'error' : 'success'} releases its report/curation statements`, () => withRemote(async w => {
       remoteEntry(w);
-      if (fail) w.remote.db.exec('DROP TABLE session_message_embeddings');
+      // CP-stm-086 B1: status now reports a missing session table as an anomaly (a deferred
+      // re-creation), so the error is forced through the state-entry count instead.
+      if (fail) w.remote.db.exec('DROP TABLE state_entries');
       releaseSetup(w);
       const result = await getStatus({ readDb: w.local, federationDb: w.fed.fed,
         projectPath: 'C:/lifecycle-fixture', embeddingProvider: null }, { projects: ['other'] });

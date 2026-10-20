@@ -58,7 +58,9 @@ test('[CHANGE T-C1] status counts physical vector holes, maintenance/cursors/fai
   const before=snapshot(db); const report=(await status({embeddingProvider:provider()})).projects[0];
   expect(report.state_entries.by_embedding_status).toEqual({complete:2,failed:1}); expect(report.state_entries.complete_without_vector).toBe(1);
   expect(report.maintenance.sessions_since).toBe(50); expect(report.maintenance.recorded_at).toMatch(/Z$/); expect(report.maintenance.duration_ms).toBe(201);
-  expect(report.session_index.session_embedding_cursor).toBe('cursor'); expect(report.session_index.session_reconciliation_cursor).toBe('reconcile');
+  expect(report.session_index.session_embedding_cursor).toBe('cursor');
+  // CP-stm-086 B4: the retired reconciliation cursor stays stored (inert) but is no longer reported.
+  expect('session_reconciliation_cursor' in report.session_index).toBe(false);
   expect(report.anomalies.join('\n')).toContain('lack a stored vector'); expect(report.anomalies.join('\n')).toContain('session_indexing_backfill'); expect(report.embedding_service.available).toBe(true);
   expect(report.anomalies).toContain('50 sessions since last recorded maintenance');
   expect(report.anomalies).toContain('1 current state-entry embeddings failed');
