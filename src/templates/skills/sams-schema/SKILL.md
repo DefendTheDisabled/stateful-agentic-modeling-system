@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-10-19T03:13-05:00 — CP-stm-090 U1: legacy scoring columns are no longer written automatically; transition recording retired (table kept); Rating Effects table rewritten.
+Edited by: Partner-Opus 2026-10-19T03:14-05:00 — CP-stm-090 U2-N: Rating Effects - a rating below 0.4 renews nothing and no longer ends an index endorsement.
 
 ## Purpose
 
@@ -597,7 +597,6 @@ sams_merge refuses sources with a future preserve_until or that are always-loade
 | useful_score | Effect |
 |-------------|--------|
 | ≥ 0.4 | `retrieval_feedback` row; counts for the session-start rated-useful list (fewer than 30 active days), endorsement renewal and pin order; co-activation pairing |
-| 0.1–0.39 | `retrieval_feedback` row only |
-| < 0.1 | `retrieval_feedback` row; ends an active index endorsement |
+| < 0.4 | `retrieval_feedback` row only |
 
 This build updates no `state_entries` column when a rating is recorded; older builds still do.

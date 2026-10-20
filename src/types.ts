@@ -680,7 +680,7 @@ export interface SnapshotEvent extends ListedInjectionEntry {
 export type StartIndexHead = 'match' | 'cited' | 'revised' | 'rated useful';
 
 export interface IndexLease {
-  state: 'unendorsed' | 'active' | 'lapsed' | 'ended';
+  state: 'unendorsed' | 'active' | 'lapsed';
   tag_at: string | null;
   renewed_at: string | null;
 }
