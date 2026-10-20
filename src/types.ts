@@ -1234,6 +1234,12 @@ export interface SimilarEntry {
   version: number;
 }
 
+/** CP-stm-096: one exact edit of an entry's content, matched against the text of the version the caller read. */
+export type ContentEditOp = 'replace' | 'insert_after' | 'insert_before' | 'append';
+export interface ContentEdit { op: ContentEditOp; old_text?: string; new_text?: string; anchor?: string; text?: string }
+/** CP-stm-096 P9: lengths are UTF-16 code units (JavaScript string length). */
+export interface ContentEditReceipt { applied: number; chars_before: number; chars_after: number; line_endings_normalized?: true }
+
 /** sams_update input (§4.1) */
 export interface UpdateInput {
   entry_id: string;
@@ -1241,6 +1247,8 @@ export interface UpdateInput {
   valid_at?: string;
   type?: EntryType;
   content?: string;
+  /** CP-stm-096: edits to the stored content at `version`, instead of the complete text in `content`. */
+  content_edits?: ContentEdit[];
   title?: string;
   section?: string;
   tags?: string[];
@@ -1270,12 +1278,19 @@ export interface UpdateOutput {
   fields_changed: string[];
   history_id: number;
   warnings?: string[];
+  /** CP-stm-096 P9: present only when content_edits changed the stored body. */
+  content_edits?: ContentEditReceipt;
 }
 
 /** sams_supersede input (§4.1) */
 export interface SupersedeInput {
   entry_id: string;
-  new_content: string;
+  /** Exactly one of new_content and content_edits is given (CP-stm-096 P3). */
+  new_content?: string;
+  /** CP-stm-096 P6: the old entry's version as read. Required with content_edits; optional otherwise. */
+  version?: number;
+  /** CP-stm-096: the successor's content, built by editing the old entry's content at `version`. */
+  content_edits?: ContentEdit[];
   reason: string;
   tags?: string[];
   triggers?: string[];
@@ -1323,6 +1338,8 @@ export interface SupersedeOutput {
   /** Whether the new entry needs an agent-generated summary (CP-026). */
   compact_summary_status: CompactSummaryStatus;
   warnings?: string[];
+  /** CP-stm-096 P9: present whenever content_edits built the successor. */
+  content_edits?: ContentEditReceipt;
 }
 
 export interface SuccessorField<T> {

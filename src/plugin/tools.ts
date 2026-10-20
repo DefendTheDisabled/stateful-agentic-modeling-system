@@ -98,6 +98,7 @@ import {
   ValidationError,
   SqlSecurityError,
   SqlExecutionError,
+  ContentEditError,
 } from '../errors.js';
 import { executeFileSearchAsync } from '../files/search.js';
 import {
@@ -577,7 +578,7 @@ function applyRemoteMode3Batch(
  * as a JSON string to the agent (not thrown to crash the tool).
  *
  * Business errors: version conflict, superseded entry, protected entry,
- * validation failure, SQL security violation.
+ * validation failure, SQL security violation, refused content edits (CP-stm-096).
  *
  * Unexpected errors (DB corruption, null pointer, etc.) should propagate
  * so OpenCode's tool framework handles them correctly.
@@ -589,7 +590,8 @@ function isBusinessError(e: unknown): boolean {
     e instanceof ProtectedEntryError ||
     e instanceof ValidationError ||
     e instanceof SqlSecurityError ||
-    e instanceof SqlExecutionError
+    e instanceof SqlExecutionError ||
+    e instanceof ContentEditError
   );
 }
 
@@ -601,6 +603,16 @@ export function serializeBusinessError(e: unknown): Record<string, unknown> {
   if (e instanceof ValidationError) return { error, code: 'VALIDATION', field: e.field };
   if (e instanceof SqlSecurityError) return { error, code: 'SQL_REFUSED', violation: e.violation };
   if (e instanceof SqlExecutionError) return { error, code: 'SQL_ERROR' };
+  if (e instanceof ContentEditError) {
+    return {
+      error, code: 'CONTENT_EDIT', problem: e.problem, edit: e.edit,
+      ...(e.other_edit !== undefined ? { other_edit: e.other_edit } : {}),
+      ...(e.matches !== undefined ? { matches: e.matches } : {}),
+      ...(e.occurrences !== undefined ? { occurrences: e.occurrences } : {}),
+      ...(e.near_match !== undefined ? { near_match: e.near_match } : {}),
+      ...(e.failed_edits !== undefined ? { failed_edits: e.failed_edits } : {}),
+    };
+  }
   throw e;
 }
 
@@ -635,6 +647,28 @@ export const SQL_PROJECT_DESCRIPTION = "Read mode only, with target:'project': a
 export const UPDATE_VALID_AT_DESCRIPTION = 'When this entry\'s state became true (ISO 8601; no offset means UTC); replaces the stored value. Omit to leave it unchanged.';
 export const SUCCESSOR_VALID_AT_DESCRIPTION = 'When the successor\'s state became true (ISO 8601; no offset means UTC). Omit to record no start time: an unset valid_at has no lower bound in point-in-time queries; it does not mean "now". The old entry\'s valid_at is not copied.';
 export const GET_STATE_CORE_DESCRIPTION = "Get full entries by ID (project-name:number or project-uuid:number; other projects' entries are read through federation). Each requested ID returns the entry or an error saying why not. For an entry that is no longer current, superseded_by names its immediate replacement when available, and superseded_via says whether by supersession or merge. current_successor names a current entry only if following replacements reaches one. A null pointer means that lookup did not establish its target; it does not prove that no replacement was recorded or that the original entry still holds. Retrieve a named entry and inspect its validity before treating it as current. SAMS-generated times are UTC; times you supplied are returned as supplied.";
+// CP-stm-096 §5.6: content_edits on sams_update and sams_supersede. The bridge (mcp-bridge.ts) publishes the same strings.
+export const CONTENT_DESCRIPTION = "The entry's complete new text. To change only part of it, give content_edits instead.";
+export const NEW_CONTENT_DESCRIPTION = "The successor's complete text. Give this or content_edits.";
+export const CONTENT_EDIT_RULES = "Quote text exactly as the entry stores it, whitespace and punctuation included; CRLF line ends match LF, and an entry stored with CRLF is saved with LF throughout. Every quote is matched against the text you read, not against another edit's result. Edits may not overlap, and an insertion may not touch a replaced span or share its point with another insertion; combine such edits into one. All edits apply or none does: if a quote is missing or occurs more than once, the entry is not written; the error names each failing edit and shows the stored text around a repeated quote, or text that differs from a missing one only in whitespace. The result is stored as the same complete text would be: summary rules, keyword index, embedding and change history are unchanged.";
+export const UPDATE_CONTENT_EDITS_DESCRIPTION = "Changes to the entry's content at the version you name, instead of its complete text in content (give at most one of the two). " + CONTENT_EDIT_RULES;
+export const SUPERSEDE_CONTENT_EDITS_DESCRIPTION = "The successor's content, built by changing the old entry's content at the version you name (version is then required), instead of its complete text in new_content (give one of the two). " + CONTENT_EDIT_RULES;
+export const SUPERSEDE_VERSION_DESCRIPTION = "The old entry's version as you read it (sams_get_state). Required with content_edits; recommended with new_content. When given, the supersede is refused with VERSION_CONFLICT if the entry's version has changed since.";
+export const EDIT_OP_DESCRIPTION = "replace, insert_after, insert_before or append";
+export const EDIT_OLD_TEXT_DESCRIPTION = "replace: the exact text to replace, occurring exactly once";
+export const EDIT_NEW_TEXT_DESCRIPTION = "replace: the text that takes its place; required, and empty deletes";
+export const EDIT_ANCHOR_DESCRIPTION = "insert_after, insert_before: exact text occurring exactly once; text goes immediately after or before it, and it stays";
+export const EDIT_TEXT_DESCRIPTION = "insert_after, insert_before: the text to add. append: the text to add at the end as a new paragraph; SAMS adds line breaks until a blank line separates it";
+
+/** CP-stm-096 P12: a flat object with an op enum and optional strings (no union, no passthrough); core enforces per-op fields. */
+const CONTENT_EDIT_ITEM = z.object({
+  op: z.enum(['replace', 'insert_after', 'insert_before', 'append']).describe(EDIT_OP_DESCRIPTION),
+  old_text: z.string().optional().describe(EDIT_OLD_TEXT_DESCRIPTION),
+  new_text: z.string().optional().describe(EDIT_NEW_TEXT_DESCRIPTION),
+  anchor: z.string().optional().describe(EDIT_ANCHOR_DESCRIPTION),
+  text: z.string().optional().describe(EDIT_TEXT_DESCRIPTION),
+});
+
 
 /**
  * Create all SAMS OpenCode tool definitions.
@@ -711,7 +745,8 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       version: z.number().describe('Current version for optimistic lock'),
       valid_at: z.string().optional().describe(UPDATE_VALID_AT_DESCRIPTION),
       type: z.enum(['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'todo', 'observation', 'guide']).optional().describe('New entry type; re-derives injection priority/foundational unless deliberately pinned'),
-      content: z.string().optional().describe('New content'),
+      content: z.string().optional().describe(CONTENT_DESCRIPTION),
+      content_edits: z.array(CONTENT_EDIT_ITEM).optional().describe(UPDATE_CONTENT_EDITS_DESCRIPTION),
       title: z.string().optional().describe('New title'),
       section: z.string().optional().describe('New section'),
       tags: z.array(z.string()).optional().describe('New tags'),
@@ -756,7 +791,9 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     description: SUPERSEDE_DESCRIPTION,
     args: {
       entry_id: z.string().describe(ENTRY_ID_DESCRIPTION),
-      new_content: z.string().describe('Replacement content'),
+      new_content: z.string().optional().describe(NEW_CONTENT_DESCRIPTION),
+      content_edits: z.array(CONTENT_EDIT_ITEM).optional().describe(SUPERSEDE_CONTENT_EDITS_DESCRIPTION),
+      version: z.number().optional().describe(SUPERSEDE_VERSION_DESCRIPTION),
       compact_summary: z.string().optional().describe(CREATION_SUMMARY_DESCRIPTION),
       tags: z.array(z.string()).optional().describe("Successor tags; replaces the inherited set. Omit to keep the old entry's tags."),
       triggers: z.array(z.string()).optional().describe("Successor trigger phrases (words that bring the entry up in activation); replaces the inherited set. Omit to keep the old entry's."),
@@ -1346,6 +1383,8 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         if (name === 'sams_supersede') {
           for (const key of ['content', 'replacement_content']) if (unknown.includes(key)) hints[key] = 'new_content';
         }
+        // CP-stm-096: the likely misnaming of the edit list.
+        if ((name === 'sams_update' || name === 'sams_supersede') && unknown.includes('edits')) hints.edits = 'content_edits';
         return JSON.stringify({ error: `Unknown parameter(s) for ${name}: ${unknown.join(', ')}. Accepted: ${accepted.join(', ')}.`, code: 'UNKNOWN_PARAMETER', hints });
       }
       return execute(args, ctx);

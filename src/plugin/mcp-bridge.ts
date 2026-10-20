@@ -34,7 +34,10 @@ import { rateRetrieval } from '../read/feedback.js';
 import { logMode3Retrievals, CREATION_SUMMARY_DESCRIPTION, UPDATE_SUMMARY_DESCRIPTION, ENTRY_ID_DESCRIPTION,
   SUPERSEDE_DESCRIPTION, WRITE_DESCRIPTION, SKIP_AUDN_DESCRIPTION, SQL_PROJECT_DESCRIPTION,
   UPDATE_VALID_AT_DESCRIPTION, SUCCESSOR_VALID_AT_DESCRIPTION, GET_STATE_CORE_DESCRIPTION,
-  SEARCH_RANKING_DESCRIPTION, SEARCH_LABEL_DESCRIPTION } from './tools.js';
+  SEARCH_RANKING_DESCRIPTION, SEARCH_LABEL_DESCRIPTION,
+  CONTENT_DESCRIPTION, NEW_CONTENT_DESCRIPTION, UPDATE_CONTENT_EDITS_DESCRIPTION, SUPERSEDE_CONTENT_EDITS_DESCRIPTION,
+  SUPERSEDE_VERSION_DESCRIPTION, EDIT_OP_DESCRIPTION, EDIT_OLD_TEXT_DESCRIPTION, EDIT_NEW_TEXT_DESCRIPTION,
+  EDIT_ANCHOR_DESCRIPTION, EDIT_TEXT_DESCRIPTION } from './tools.js';
 import { getContext } from '../injection/pipeline.js';
 import { executeFileSearchAsync } from '../files/search.js';
 import {
@@ -96,6 +99,15 @@ export interface MCPBridgeDeps {
 }
 
 // ─── Tool Registration ──────────────────────────────────────
+
+/**
+ * CP-stm-096 §5.7: one content edit, equal in meaning to the native CONTENT_EDIT_ITEM. No additionalProperties
+ * keyword: JSON Schema's default already permits extra keys, which core names.
+ */
+const CONTENT_EDIT_ITEM_SCHEMA = { type: 'object', required: ['op'], properties: {
+  op: { type: 'string', enum: ['replace', 'insert_after', 'insert_before', 'append'], description: EDIT_OP_DESCRIPTION },
+  old_text: { type: 'string', description: EDIT_OLD_TEXT_DESCRIPTION }, new_text: { type: 'string', description: EDIT_NEW_TEXT_DESCRIPTION },
+  anchor: { type: 'string', description: EDIT_ANCHOR_DESCRIPTION }, text: { type: 'string', description: EDIT_TEXT_DESCRIPTION } } };
 
 /**
  * Create the transport-neutral SAMS tool-definition set.
@@ -174,7 +186,8 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           version: { type: 'number', description: 'Current version for optimistic lock.' },
           valid_at: { type: 'string', description: UPDATE_VALID_AT_DESCRIPTION },
           type: { type: 'string', enum: ['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'todo', 'observation', 'guide'], description: 'New entry type; re-derives injection priority/foundational unless deliberately pinned.' },
-          content: { type: 'string', description: 'New content.' },
+          content: { type: 'string', description: CONTENT_DESCRIPTION },
+          content_edits: { type: 'array', items: CONTENT_EDIT_ITEM_SCHEMA, description: UPDATE_CONTENT_EDITS_DESCRIPTION },
           title: { type: 'string', description: 'New title.' },
           section: { type: 'string', description: 'New section.' },
           tags: { type: 'array', items: { type: 'string' }, description: 'New tags.' },
@@ -210,7 +223,9 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         type: 'object',
         properties: {
           entry_id: { type: 'string', description: ENTRY_ID_DESCRIPTION },
-          new_content: { type: 'string', description: 'Replacement content.' },
+          new_content: { type: 'string', description: NEW_CONTENT_DESCRIPTION },
+          content_edits: { type: 'array', items: CONTENT_EDIT_ITEM_SCHEMA, description: SUPERSEDE_CONTENT_EDITS_DESCRIPTION },
+          version: { type: 'number', description: SUPERSEDE_VERSION_DESCRIPTION },
           compact_summary: { type: 'string', description: CREATION_SUMMARY_DESCRIPTION },
           tags: { type: 'array', items: { type: 'string' }, description: "Successor tags; replaces the inherited set. Omit to keep the old entry's tags." },
           triggers: { type: 'array', items: { type: 'string' }, description: "Successor trigger phrases (words that bring the entry up in activation); replaces the inherited set. Omit to keep the old entry's." },
@@ -232,7 +247,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           on_behalf_of_actor_id: { type: 'string', description: 'Delegation: original actor ID.' },
           target_project: { type: 'string', description: 'Cross-project target.' },
         },
-        required: ['entry_id', 'new_content', 'reason'],
+        required: ['entry_id', 'reason'],
       },
       handler: async (params) => {
         // CP-070 B-02: validate an EXPLICIT successor type when present; core independently
