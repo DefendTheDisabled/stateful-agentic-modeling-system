@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-10-19T21:39-05:00 - field-base-1 composition: CP-stm-090 U2-N (Rating Effects: a rating below 0.4 renews nothing and no longer ends an index endorsement); CP-stm-086 B3/B5 (`project_meta` key `session_index_last_full_run`, `index_tables_recreated` (B1), the orphan cleanup script (B5, re-run if orphans recur)); CP-stm-091 (`state_history` records every state field each write changes; bookkeeping columns excluded; codec and per-build completeness stated).
+Edited by: Partner-Opus 2026-10-19T21:39-05:00 — field-base-1 composition: CP-stm-090 U2-N (Rating Effects: a rating below 0.4 renews nothing and no longer ends an index endorsement); CP-stm-086 B3/B5 (`project_meta` key `session_index_last_full_run`, `index_tables_recreated` (B1), the orphan cleanup script (B5, re-run if orphans recur)); CP-stm-091 (`state_history` records every state field each write changes; bookkeeping columns excluded; codec and per-build completeness stated).
 
 ## Purpose
 
