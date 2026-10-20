@@ -276,6 +276,19 @@ describe('CP-stm-096 T10–T11 one text form', () => {
     expect(alone.version).toBe(2);
     expect(body(db, id).content).toBe(`${longContent}\n\nA dated note.`);
   });
+  // S3-01/S3-02 regression (round-3 audit): a given form is one whose argument is not undefined, so an empty
+  // string is given. A truthiness guard (`input.content_edits && input.content`) would accept this and commit v2.
+  test('[CHANGE T10 S3-02] update with content: \'\' beside content_edits is still two forms, nothing written', async () => {
+    const { db } = fixture(); open.push(db);
+    const id = seed(db, 1);
+    const before = snapshot(db);
+    const native = JSON.parse(await tools(db).sams_update.execute({ entry_id: id, version: 1, content: '', content_edits: [{ op: 'append', text: 'Note.' }] }, ctx));
+    expect(native).toEqual({ error: "Validation error on field 'content_edits': give either content or content_edits, not both", code: 'VALIDATION', field: 'content_edits' });
+    await expect(updateEntry(db, { entry_id: id, version: 1, content: '', content_edits: [{ op: 'append', text: 'Note.' }] } as any, null))
+      .rejects.toMatchObject({ name: 'ValidationError', field: 'content_edits' });
+    expect(snapshot(db)).toBe(before);
+    expect(body(db, id).version).toBe(1);
+  });
   test('[CHANGE T11] supersede: edits without version, two forms, and neither form are each refused', async () => {
     const { db } = fixture(); open.push(db);
     const id = seed(db, 1);
@@ -435,6 +448,31 @@ describe('CP-stm-096 T13–T16, T19 version guards', () => {
     await expect(refused).rejects.toBeInstanceOf(EntrySupersededError);
     await expect(refused).rejects.toMatchObject({ entry_id: id, superseded_by: first });
     expect(snapshot(db)).toBe(after());
+  });
+  // S3-01 regression (round-3 audit): the conjunction. The separate cases above pass under a version-before-currency
+  // re-read; only a predecessor that is both updated (v1 → v2) and retired tells the two orders apart.
+  test('[CHANGE T15 S3-01] updated AND retired during embedding: ENTRY_SUPERSEDED with its replacement, not VERSION_CONFLICT', async () => {
+    const { db } = fixture(); open.push(db);
+    const id = seed(db, 1);
+    let first = '';
+    const { provider, after } = interleaving(db, async () => {
+      await updateEntry(db, { entry_id: id, version: 1, title: 'Changed' }, null);
+      first = (await supersedeEntry(db, { entry_id: id, version: 2, new_content: 'The first successor.', reason: 'First' } as any, null)).new_entry_id;
+    });
+    const refused = supersedeEntry(db, { entry_id: id, version: 1, content_edits: [{ op: 'append', text: 'Second.' }], reason: 'Second' } as any, provider);
+    await expect(refused).rejects.toBeInstanceOf(EntrySupersededError);
+    await expect(refused).rejects.toMatchObject({ entry_id: id, superseded_by: first });
+    expect(snapshot(db)).toBe(after()); // the losing call writes nothing
+  });
+  test('[CHANGE T15 S3-01] updated AND retired before the call: the pre-check also reports ENTRY_SUPERSEDED first', async () => {
+    const { db } = fixture(); open.push(db);
+    const id = seed(db, 1);
+    await updateEntry(db, { entry_id: id, version: 1, title: 'Changed' }, null);
+    const first = (await supersedeEntry(db, { entry_id: id, new_content: 'The first successor.', reason: 'First' }, null)).new_entry_id;
+    const before = snapshot(db);
+    await expect(supersedeEntry(db, { entry_id: id, version: 1, content_edits: [{ op: 'append', text: 'Second.' }], reason: 'Second' } as any, null))
+      .rejects.toMatchObject({ name: 'EntrySupersededError', superseded_by: first });
+    expect(snapshot(db)).toBe(before);
   });
   test('[CHANGE T16] supersede new_content with a stale version is VERSION_CONFLICT (pre-check and in-transaction)', async () => {
     const { db } = fixture(); open.push(db);
