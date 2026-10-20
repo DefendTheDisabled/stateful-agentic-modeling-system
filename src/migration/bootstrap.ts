@@ -14,7 +14,7 @@ import { openDatabase, openInternal, loadExtensions, setPageSize } from '../core
 import { applySchema, applyVecSchema } from '../core/schema.js';
 import { initializeProjectDatabase } from '../core/migrations.js';
 import { openFederation, registerProject } from '../core/federation.js';
-import { writeEntry } from '../write/tools.js';
+import { processWritePipeline } from '../write/pipeline.js';
 import type { EmbeddingProvider, WriteInput, WriteOutput, MigrationResult } from '../types.js';
 
 
@@ -80,7 +80,7 @@ export async function bootstrapProject(
 
   // 2. Initialize database
   const db = openDatabase(dbPath);
-  // CP-stm-080 Part C (opener inventory): `db` is the connection the AGENTS.md scan's writeEntry
+  // CP-stm-080 Part C (opener inventory): `db` is the connection the AGENTS.md scan's pipeline
   // calls write vectors through; sqlite-vec is per-connection, so it needs its own load. Never
   // throws: on failure those entries end 'pending' for the backfill. Loaded before migrations,
   // as the plugin's own connections are. vecAvailable below still follows internalDb.
@@ -200,6 +200,9 @@ interface ScanResult {
  * - Build/test commands (if "Build/Lint/Test" or similar section found)
  * - File conventions (if "File Conventions" section found)
  */
+// Bootstrap entries are system-generated (FIX-M-MIGRATION-ACTOR). CP-stm-091 C11: the pipeline writes 'system'
+// in the creating transaction, so the row and its creation history row agree and no later, unjournaled
+// correction is needed. Bootstrap needs none of writeEntry's routing (no target project, migration source or carrier).
 async function scanAgentsFile(
   db: Database,
   content: string,
@@ -210,7 +213,7 @@ async function scanAgentsFile(
   // Extract project overview — content before first ## heading or first ~500 chars
   const overviewContent = extractOverview(content);
   if (overviewContent) {
-    const result = await writeEntry(db, {
+    const result = await processWritePipeline(db, {
       type: 'project_state',
       title: 'Project Overview',
       content: overviewContent,
@@ -221,10 +224,8 @@ async function scanAgentsFile(
       foundational: true,
       tags: ['project-overview', 'bootstrap'],
       skip_audn: true, // First run, no need for dedup
-    }, embeddingProvider);
+    }, embeddingProvider, undefined, { actorType: 'system' });
     if (result.action === 'CREATE') {
-      // Bootstrap entries are system-generated (FIX-M-MIGRATION-ACTOR)
-      db.run(`UPDATE state_entries SET actor_type = 'system' WHERE entry_id = ?`, [result.entry_id]);
       entryIds.push(result.entry_id);
     }
   }
@@ -232,7 +233,7 @@ async function scanAgentsFile(
   // Extract build/test commands
   const buildContent = extractSection(content, /^##\s+Build[\s\/]*(Lint|Test|Commands)/im);
   if (buildContent) {
-    const result = await writeEntry(db, {
+    const result = await processWritePipeline(db, {
       type: 'project_state',
       title: 'Build & Test Commands',
       content: buildContent,
@@ -243,9 +244,8 @@ async function scanAgentsFile(
       foundational: true,
       tags: ['build-commands', 'bootstrap'],
       skip_audn: true,
-    }, embeddingProvider);
+    }, embeddingProvider, undefined, { actorType: 'system' });
     if (result.action === 'CREATE') {
-      db.run(`UPDATE state_entries SET actor_type = 'system' WHERE entry_id = ?`, [result.entry_id]);
       entryIds.push(result.entry_id);
     }
   }
@@ -253,7 +253,7 @@ async function scanAgentsFile(
   // Extract file conventions
   const conventionsContent = extractSection(content, /^##\s+File\s+Conventions/im);
   if (conventionsContent) {
-    const result = await writeEntry(db, {
+    const result = await processWritePipeline(db, {
       type: 'project_state',
       title: 'File Conventions',
       content: conventionsContent,
@@ -264,9 +264,8 @@ async function scanAgentsFile(
       foundational: true,
       tags: ['file-conventions', 'bootstrap'],
       skip_audn: true,
-    }, embeddingProvider);
+    }, embeddingProvider, undefined, { actorType: 'system' });
     if (result.action === 'CREATE') {
-      db.run(`UPDATE state_entries SET actor_type = 'system' WHERE entry_id = ?`, [result.entry_id]);
       entryIds.push(result.entry_id);
     }
   }

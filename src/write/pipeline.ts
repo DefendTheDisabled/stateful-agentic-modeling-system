@@ -29,6 +29,7 @@ import { porterStem } from '../utils/porter.js';
 import { samsDebug } from '../core/debug.js';
 import { readSessionCounter } from '../core/session-clock.js';
 import { maintainWrittenCoverage } from './search-coverage-maintenance.js';
+import { readJournalImage, journalTimestamp, journalImageChanges } from './history.js';
 
 interface WritePipelineOptions {
   /** System-generated only after writeEntry has resolved a genuine target route. */
@@ -38,6 +39,11 @@ interface WritePipelineOptions {
     sourceSessionIndex: number | null;
     isForeignProject: boolean;
   };
+  /**
+   * CP-stm-091 C11: library migrations only; no tool or bridge passes it. The entry and its creation
+   * history row carry this actor category from the creating transaction (bootstrap's 'system').
+   */
+  actorType?: 'system';
 }
 
 /**
@@ -126,7 +132,7 @@ export async function processWritePipeline(
   // Actor attribution: on_behalf_of_* → logical attribution (§4.1)
   // The supplied framework role is never stored as a role: every role vocabulary,
   // ACF or otherwise, normalizes to actor category 'agent' (Decision 45, HM-01-010).
-  const actorType = 'agent';
+  const actorType = options?.actorType ?? 'agent';
   const actorId = input.on_behalf_of_actor_id ?? sessionContext?.agent_name ?? 'unknown';
   const directorSessionId = input.on_behalf_of_session_id ?? sessionContext?.session_id ?? null;
   const executorSessionId = sessionContext?.session_id ?? null;
@@ -340,11 +346,11 @@ export async function processWritePipeline(
     }
     const newId = idRow.id;
 
-    // INSERT state_history record (action='WRITE')
+    // INSERT state_history record (action='WRITE'); CP-stm-091 C1: its time is read after the INSERT.
     db.run(
-      `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, new_value, actor_type, actor_id, session_id)
-       VALUES (?, 'WRITE', 1, 'content', ?, ?, ?, ?)`,
-      [newId, input.content, actorType, actorId, directorSessionId]
+      `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, new_value, actor_type, actor_id, session_id, created_at)
+       VALUES (?, 'WRITE', 1, 'content', ?, ?, ?, ?, ?)`,
+      [newId, input.content, actorType, actorId, directorSessionId, journalTimestamp(db)]
     );
 
     if (sourceId !== null) {
@@ -423,6 +429,8 @@ function reinforceEntry(
     // Update existing entry: times_derived +1 and confidence REINFORCE: new = old + (1-old) × 0.15
     // (confidence is a live search input). CP-stm-090 A-W1/B-L1: storage_strength, access_count and
     // last_accessed_at are no longer changed.
+    // CP-stm-091 C4: confidence and confidence_source changes are journaled (times_derived is a counter, not journaled).
+    const before = readJournalImage(db, matchedId);
     db.run(
       `UPDATE state_entries
        SET times_derived = times_derived + 1,
@@ -431,6 +439,13 @@ function reinforceEntry(
        WHERE id = ?`,
       [CONFIDENCE_REINFORCE_RATE, matchedId]
     );
+    const after = readJournalImage(db, matchedId);
+    if (before && after) {
+      journalImageChanges(db, {
+        stateEntryId: matchedId, before, after, at: journalTimestamp(db),
+        reason, actorType, actorId, sessionId,
+      });
+    }
 
     // Log REINFORCE in write_audit_log
     logAudit(db, 'REINFORCE', matchedId, null, null,

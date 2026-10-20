@@ -46,6 +46,8 @@ import { maintainWrittenCoverage, lexicalTextChanged } from './search-coverage-m
 import { requireEntryId } from '../read/tools.js';
 import { findReplacement } from '../core/replacement.js';
 import { readSessionCounter } from '../core/session-clock.js';
+import { readJournalImage, journalTimestamp, journalImageChanges, RETIREMENT_FIELD_ORDER, type JournalImage } from './history.js';
+
 
 // ─── Row types ────────────────────────────────────────────────
 
@@ -76,10 +78,6 @@ interface EntryRow {
   access_count: number;
   compact_summary: string | null;
   metadata: string | null;
-}
-
-interface HistorySeqRow {
-  max_seq: number;
 }
 
 // ─── sams_write ─────────────────────────────────────────────
@@ -260,7 +258,6 @@ export async function updateEntry(
   const warnings: string[] = [];
   const setClauses: string[] = [];
   const params: any[] = [];
-  const historyNewValues: Record<string, any> = {};
 
   // Helper to track field changes
   function trackChange(fieldName: string, newValue: any, oldValue: any, sqlCol?: string) {
@@ -268,7 +265,6 @@ export async function updateEntry(
       fieldsChanged.push(fieldName);
       setClauses.push(`${sqlCol ?? fieldName} = ?`);
       params.push(newValue);
-      historyNewValues[fieldName] = newValue;
     }
   }
 
@@ -283,7 +279,6 @@ export async function updateEntry(
       fieldsChanged.push('tags');
       setClauses.push('tags = ?');
       params.push(newTags);
-      historyNewValues.tags = newTags;
     }
   }
   if (input.triggers !== undefined) {
@@ -292,7 +287,6 @@ export async function updateEntry(
       fieldsChanged.push('triggers');
       setClauses.push('triggers = ?');
       params.push(newTriggers);
-      historyNewValues.triggers = newTriggers;
     }
   }
   trackChange('subject_type', input.subject_type, entry.subject_type);
@@ -443,6 +437,9 @@ export async function updateEntry(
     const ftsOld = db.query<{ id: number; title: string | null; content: string; section: string | null; tags: string | null; triggers: string | null }, [number]>(
       `SELECT id, title, content, section, tags, triggers FROM state_entries WHERE id = ?`
     ).get(entry.id)!;
+    // CP-stm-091 C2: the old values come from this read inside the transaction, not from the pre-check read
+    // made before the embedding wait (a REINFORCE can change confidence without bumping version).
+    const before = readJournalImage(db, entry.id)!;
 
     // Temporarily disable FTS5 update trigger to avoid SQLITE_CORRUPT_VTAB
     // (bun:sqlite has known issues with FTS5 content-sync triggers on UPDATE)
@@ -498,41 +495,28 @@ export async function updateEntry(
     ).get(entry.id);
     const newVersion = updatedRow?.version ?? entry.version + 1;
 
-    // Get next sequence number for history
-    const seqRow = db.query<HistorySeqRow, [number]>(
-      `SELECT COALESCE(MAX(sequence_number), 0) as max_seq FROM state_history WHERE state_entry_id = ?`
-    ).get(entry.id);
-    let nextSeq = (seqRow?.max_seq ?? 0) + 1;
-
-    // INSERT state_history records for each changed field
-    // For compact_summary: log the validated/stored value, not raw input (CP-026 edge case — truncation)
-    let historyId = 0;
-    for (const field of fieldsChanged) {
-      const oldVal = (entry as any)[field];
-      // Use the actual stored value for compact_summary (may differ from input due to validation/truncation)
-      const newVal = field === 'compact_summary'
-        ? params[setClauses.findIndex(c => c.startsWith('compact_summary ='))]
-        : Object.prototype.hasOwnProperty.call(historyNewValues, field)
-          ? historyNewValues[field]
-          : (input as any)[field];
-      const result = db.query<{ id: number }, any[]>(
-        `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, old_value, new_value, change_reason, actor_type, actor_id, session_id)
-         VALUES (?, 'WRITE', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
-      ).get(
-        entry.id, nextSeq++, field,
-        typeof oldVal === 'object' ? JSON.stringify(oldVal) : String(oldVal ?? ''),
-        typeof newVal === 'object' ? JSON.stringify(newVal) : String(newVal ?? ''),
-        input.reason ?? null,
-        actorType, actorId, sessionId
-      );
-      if (result && historyId === 0) historyId = result.id;
-    }
+    // CP-stm-091 C2: journal every journaled field whose stored value changed: the requested fields in request
+    // order, then the summary and metadata a content edit rewrites. One timestamp for the whole write.
+    const after = readJournalImage(db, entry.id)!;
+    const at = journalTimestamp(db);
+    const historyIds = journalImageChanges(db, {
+      stateEntryId: entry.id, before, after, at,
+      reason: input.reason ?? null,
+      actorType, actorId, sessionId,
+      order: fieldsChanged,
+    });
+    const historyId = historyIds[0] ?? 0;
+    // fields_changed reports actual stored differences (DP5): the requested fields whose values changed, then
+    // compact_summary whenever the stored summary changed. metadata is journaled but never reported.
+    const differs = (field: string) => before[field as keyof JournalImage] !== after[field as keyof JournalImage];
+    const reportedFields = fieldsChanged.filter(differs);
+    if (!reportedFields.includes('compact_summary') && differs('compact_summary')) reportedFields.push('compact_summary');
 
     // INSERT write_audit_log
     db.run(
       `INSERT INTO write_audit_log (action, target_state_entry_id, decision_reason, actor_type, actor_id, session_id, processing_tier)
        VALUES ('UPDATE', ?, ?, ?, ?, ?, 'rule_based')`,
-      [entry.id, `Updated fields: ${fieldsChanged.join(', ')}`, actorType, actorId, sessionId]
+      [entry.id, `Updated fields: ${reportedFields.join(', ')}`, actorType, actorId, sessionId]
     );
 
     // Update vec_state_entries and embedding_status if content changed
@@ -597,7 +581,7 @@ export async function updateEntry(
 
     db.exec('COMMIT');
 
-    samsDebug.info('write', 'sams_update executed', { entryId: input.entry_id, version: newVersion, fieldsChanged });
+    samsDebug.info('write', 'sams_update executed', { entryId: input.entry_id, version: newVersion, fieldsChanged: reportedFields });
 
     // Cross-project notification parity (CP-028.11)
     if (targetProjectId && federationDb) {
@@ -633,7 +617,7 @@ export async function updateEntry(
     return {
       entry_id: input.entry_id,
       version: newVersion,
-      fields_changed: fieldsChanged,
+      fields_changed: reportedFields,
       history_id: historyId,
       warnings: warnings.length > 0 ? warnings : undefined,
     };
@@ -776,6 +760,8 @@ export async function supersedeEntry(
   db.exec('BEGIN IMMEDIATE');
   try {
     const sessionIndex = isForeignProject ? readSessionCounter(db) : sourceSessionIndex;
+    // CP-stm-091 C3: the retired entry's journaled fields, read inside the transaction before and after its retirement.
+    const oldBefore = readJournalImage(db, oldEntry.id);
     // (1) Update old entry: invalidate, archive, supersede, halve confidence
     // CP-stm-089 G1: only while it is still current. A concurrent call that retired it first is refused here, before
     // the successor insert, so the rollback leaves no successor, counter, history, audit, lineage or coverage change.
@@ -795,6 +781,7 @@ export async function supersedeEntry(
       const replacement = findReplacement(db, oldEntry.id).immediate;
       throw new EntrySupersededError(oldEntry.entry_id, replacement?.entry_id ?? null, replacement?.via ?? null);
     }
+    const oldAfter = readJournalImage(db, oldEntry.id)!;
 
     // (2) Generate new entry_id
     const seqRow = db.query<{ value: string }, []>(
@@ -874,21 +861,21 @@ export async function supersedeEntry(
       [newId, oldEntry.id, sessionId]
     );
 
-    // (4) Record state_history for old entry (supersession)
-    const oldSeqRow = db.query<HistorySeqRow, [number]>(
-      `SELECT COALESCE(MAX(sequence_number), 0) as max_seq FROM state_history WHERE state_entry_id = ?`
-    ).get(oldEntry.id);
-    db.run(
-      `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, old_value, new_value, change_reason, actor_type, actor_id, session_id)
-       VALUES (?, 'WRITE', ?, 'epistemic_status', ?, 'superseded', ?, ?, ?, ?)`,
-      [oldEntry.id, (oldSeqRow?.max_seq ?? 0) + 1, oldEntry.epistemic_status, input.reason, actorType, actorId, sessionId]
-    );
+    // (4) Record state_history for the old entry: every field its retirement changed (CP-stm-091 C3). One
+    // timestamp, taken after the successor INSERT, binds these rows and the successor's creation row.
+    const at = journalTimestamp(db);
+    journalImageChanges(db, {
+      stateEntryId: oldEntry.id, before: oldBefore!, after: oldAfter, at,
+      reason: field => field === 'epistemic_status' ? input.reason : `superseded by ${newEntryId}`,
+      actorType, actorId, sessionId,
+      order: RETIREMENT_FIELD_ORDER,
+    });
 
     // Record state_history for new entry
     db.run(
-      `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, new_value, actor_type, actor_id, session_id)
-       VALUES (?, 'WRITE', 1, 'content', ?, ?, ?, ?)`,
-      [newId, input.new_content, actorType, actorId, sessionId]
+      `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, new_value, actor_type, actor_id, session_id, created_at)
+       VALUES (?, 'WRITE', 1, 'content', ?, ?, ?, ?, ?)`,
+      [newId, input.new_content, actorType, actorId, sessionId, at]
     );
 
     // (4) Audit log entries for both operations
@@ -1264,8 +1251,11 @@ export async function mergeEntries(
     // (2) Invalidate source entries and (3) create lineage records
     const lineageIds: number[] = [];
     const invalidatedEntries: string[] = [];
+    // CP-stm-091 C3: each source's journaled fields before and after its retirement, journaled after the loop.
+    const retiredImages: Array<{ id: number; before: JournalImage; after: JournalImage }> = [];
 
     for (const source of sourceEntries) {
+      const sourceBefore = readJournalImage(db, source.id);
       // Invalidate source
       // CP-stm-089 G2: only while the source is still current; a source retired by a concurrent call refuses the merge.
       const invalidated = db.query<{ id: number }, [number]>(
@@ -1280,6 +1270,7 @@ export async function mergeEntries(
       if (invalidated.length !== 1) {
         throw new ValidationError(`Entry already invalidated: ${source.entry_id}`, 'source_entry_ids');
       }
+      retiredImages.push({ id: source.id, before: sourceBefore!, after: readJournalImage(db, source.id)! });
       invalidatedEntries.push(source.entry_id);
 
       // Create lineage record
@@ -1304,11 +1295,21 @@ export async function mergeEntries(
       [newId, `Merged from ${sourceEntries.map(entry => entry.entry_id).join(', ')}`, actorType, actorId, sessionId]
     );
 
-    // State history for new entry
+    // State history: every field each source's retirement changed (CP-stm-091 C3), then the merged entry's
+    // creation row, all with one timestamp taken after the merged INSERT and every source retirement.
+    const at = journalTimestamp(db);
+    for (const retired of retiredImages) {
+      journalImageChanges(db, {
+        stateEntryId: retired.id, before: retired.before, after: retired.after, at,
+        reason: `merged into ${newEntryId}`,
+        actorType, actorId, sessionId,
+        order: RETIREMENT_FIELD_ORDER,
+      });
+    }
     db.run(
-      `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, new_value, actor_type, actor_id, session_id)
-       VALUES (?, 'WRITE', 1, 'content', ?, ?, ?, ?)`,
-      [newId, input.content, actorType, actorId, sessionId]
+      `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, new_value, actor_type, actor_id, session_id, created_at)
+       VALUES (?, 'WRITE', 1, 'content', ?, ?, ?, ?, ?)`,
+      [newId, input.content, actorType, actorId, sessionId, at]
     );
 
     // Insert embedding for new entry if available

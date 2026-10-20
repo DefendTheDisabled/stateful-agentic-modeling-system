@@ -12,6 +12,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync } from '
 import { dirname, join, resolve } from 'node:path';
 import {
   AGENT_IDENTITY_MIGRATION_ID,
+  AGENT_IDENTITY_SEMANTIC_RESULTS_FORMAT_VERSION,
   AGENT_IDENTITY_REPRESENTATIVE,
   APPROVED_AGENT_IDENTITY_PROJECTS,
   AgentIdentityValidationError,
@@ -41,6 +42,9 @@ import {
   preflightSemanticPlanDatabases,
   readCp060SemanticBarrier,
   readCp060SemanticEntry,
+  cp060SupersedeRetirementFields,
+  historicalCp060Contract,
+  Cp060HistoricalContractError,
   readCp060AttemptEvidenceDirectory,
   serializeDeterministicJson,
   serializeSemanticResults,
@@ -164,7 +168,16 @@ function loadAuthority(options: ExecuteCp060SemanticOptions): LoadedAuthority {
   const runDir = realpathSync(resolve(options.runDir));
   const plan = parseStructuredPlan(readRequiredBytes(join(runDir, 'plan.json'), 'plan.json'));
   assertDigest(plan.sha256, options.approvedStructuredPlanSha256, 'approved structured plan');
-  const semanticPlan = parseSemanticPlan(readRequiredBytes(join(runDir, 'semantic-plan.json'), 'semantic-plan.json'));
+  const semanticPlanBytes = readRequiredBytes(join(runDir, 'semantic-plan.json'), 'semantic-plan.json');
+  const runnerSourceBytes = readRequiredBytes(join(runDir, 'runner-source.json'), 'runner-source.json');
+  // CP-stm-091 C7.6: a run prepared under an older contract stops here, before strict parsing, with its recorded
+  // revision; the two bytes it reads are first bound to the approved structured plan and semantic-plan digests.
+  assertDigest(sha256ExactBytes(semanticPlanBytes), plan.value.semantic_plan_sha256, 'plan/semantic plan bytes');
+  assertDigest(sha256ExactBytes(semanticPlanBytes), options.approvedSemanticPlanSha256, 'approved semantic plan bytes');
+  assertDigest(sha256ExactBytes(runnerSourceBytes), plan.value.runner_source_sha256, 'plan/runner source bytes');
+  const historical = historicalCp060Contract(semanticPlanBytes, runnerSourceBytes);
+  if (historical) throw new Cp060HistoricalContractError(historical);
+  const semanticPlan = parseSemanticPlan(semanticPlanBytes);
   assertDigest(semanticPlan.sha256, options.approvedSemanticPlanSha256, 'approved semantic plan');
   const targets = parseTargetsManifest(readRequiredBytes(join(runDir, 'targets.json'), 'targets.json'));
   const snapshotsBytes = readRequiredBytes(join(runDir, 'snapshots.json'), 'snapshots.json');
@@ -726,7 +739,8 @@ async function executeAction(input: {
       assertImmediateGuard({
         db, compiled, plan, before: baseGuard, federationPath: input.federationPath,
         expected: {
-          state_entries_delta: 1, state_history_delta: 2, write_audit_log_delta: 2,
+          // CP-stm-091 C7.4: the bound preimage's retirement rows plus the successor's creation row.
+          state_entries_delta: 1, state_history_delta: cp060SupersedeRetirementFields(action.expected_before).length + 1, write_audit_log_delta: 2,
           state_lineage_delta: 1, entry_sequence_delta: 1, backup_change_counter_delta: 1,
           fts_logical_change: true, new_vec_rows: 0,
         },
@@ -826,7 +840,8 @@ async function executeAction(input: {
 
   if (action.disposition === 'BOOTSTRAP') {
     const current = readCp060SemanticEntry(db, action.candidate_key);
-    const approvedAfter = { ...action.approved_entry, entry_id: action.candidate_key, invalid_at: null };
+    // CP-stm-091 C7.1: a BOOTSTRAP entry is created with confidence_source 'explicit' and no expired_at.
+    const approvedAfter = { ...action.approved_entry, entry_id: action.candidate_key, invalid_at: null, expired_at: null, confidence_source: 'explicit' as const };
     if (exactEntry(current, approvedAfter)) {
       recovered = true;
     } else if (current === null && cp060SemanticAbsenceGuardCount(db, action.absence_guard) === 0) {
@@ -1005,7 +1020,7 @@ function observedRecoveredResult(
   } else if (action.disposition === 'BOOTSTRAP') {
     const current = readCp060SemanticEntry(db, action.candidate_key);
     if (current === null && cp060SemanticAbsenceGuardCount(db, action.absence_guard) === 0) return { state: 'PENDING', result: null };
-    const expected = { ...action.approved_entry, entry_id: action.candidate_key, invalid_at: null };
+    const expected = { ...action.approved_entry, entry_id: action.candidate_key, invalid_at: null, expired_at: null, confidence_source: 'explicit' as const };
     if (!exactEntry(current, expected)) throw new AgentIdentityValidationError(`${action.action_id}: unknown BOOTSTRAP live state`);
     result = SemanticActionResultSchema.parse({
       ...base, disposition: 'BOOTSTRAP', before: null, after: current, created_entry_id: action.candidate_key,
@@ -1099,7 +1114,7 @@ function writeAttemptEvidence(runDir: string, attemptInput: SemanticAttempt): st
   mkdirSync(directory, { recursive: true });
   const path = join(directory, cp060AttemptEvidenceBasename(attempt));
   const artifact = SemanticAttemptEvidenceArtifactSchema.parse({
-    format_version: 2,
+    format_version: AGENT_IDENTITY_SEMANTIC_RESULTS_FORMAT_VERSION,
     migration_id: AGENT_IDENTITY_MIGRATION_ID,
     executor_kind: EXECUTOR_KIND,
     ...attempt,
@@ -1430,7 +1445,7 @@ async function executeProduction(
     return success.action_result;
   });
   const assembled = SemanticResultsSchema.parse({
-    format_version: 2,
+    format_version: AGENT_IDENTITY_SEMANTIC_RESULTS_FORMAT_VERSION,
     migration_id: AGENT_IDENTITY_MIGRATION_ID,
     executor_kind: EXECUTOR_KIND,
     run_id: runId,
