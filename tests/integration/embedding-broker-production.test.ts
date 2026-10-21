@@ -354,9 +354,9 @@ describe('CP-063 §14.2 — the flag selects the broker or the rollback provider
       const pair = withEmptyModelCache((modelsRoot) =>
         createEmbeddingProvider({ ...SELECTION, embedding_broker_enabled: true }, { modelsRoot }));
       expect(pair.foreground).toBeInstanceOf(UnavailableEmbeddingProvider);
-      // CP-stm-092 P7: the typed cause is on the provider from construction. Off Windows the
-      // platform check refuses first.
-      const expectedCause = process.platform === 'win32' ? 'model_artifacts_absent' : 'unsupported_platform';
+      // CP-093 §3.1 admits Linux CPU; missing artifacts are therefore the real
+      // structural cause on both supported hosts, before any native qualification.
+      const expectedCause = ['win32', 'linux'].includes(process.platform) ? 'model_artifacts_absent' : 'unsupported_platform';
       expect(pair.foreground.startRefusal).toEqual({ reason: 'broker_cannot_start', cause: expectedCause });
       expect(getEmbeddingAvailability()).toEqual({ available: true });
 
@@ -390,8 +390,36 @@ describe('CP-063 §14.2 — the flag selects the broker or the rollback provider
     expect(pair.foreground).not.toBeInstanceOf(InProcessEmbeddingProvider);
     expect(pair.foreground.startRefusal).toEqual({
       reason: 'broker_cannot_start',
-      cause: process.platform === 'win32' ? 'untabled_provider' : 'unsupported_platform',
+      cause: ['win32', 'linux'].includes(process.platform) ? 'untabled_provider' : 'unsupported_platform',
     });
+  });
+
+  test.skipIf(process.platform !== 'linux')('CP-093: known WebGPU pin refuses locally before profile/realm lookup; untabled values stay distinct', async () => {
+    resetEmbeddingHealthForTests();
+    const toasts: unknown[] = [];
+    registerToastAdapter(payload => { toasts.push(payload); });
+    try {
+      withEmptyModelCache(modelsRoot => {
+        // Even with no artifacts, known WebGPU must take the policy refusal,
+        // whereas CPU reaches model qualification and an unknown value the vocabulary check.
+        expect(composeProductionBroker({ executionProvider: 'webgpu', idleShutdownMs: 300_000, realmShared: true, modelsRoot }))
+          .toEqual({ ok: false, reason: 'linux_provider_unqualified' });
+        expect(composeProductionBroker({ executionProvider: 'cuda' as ExecutionProvider, idleShutdownMs: 300_000, modelsRoot }))
+          .toEqual({ ok: false, reason: 'untabled_provider' });
+        expect(composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 300_000, modelsRoot }))
+          .toEqual({ ok: false, reason: 'model_artifacts_absent' });
+      });
+      const pair = withEmptyModelCache(modelsRoot => createEmbeddingProvider({
+        ...SELECTION, embedding_broker_enabled: true, embedding_broker_execution_provider: 'webgpu',
+      }, { modelsRoot }));
+      expect(pair.foreground.startRefusal?.cause).toBe('linux_provider_unqualified');
+      expect(await pair.foreground.embedQuery('local refused project')).toBeNull();
+      // The provider carries its own P7 facts, but does not enter a realm outage
+      // or notify another project. No model/inference is started by this arm.
+      expect(getEmbeddingAvailability()).toEqual({ available: true });
+      expect(getSemanticUnavailableInfo()).toBeUndefined();
+      expect(toasts).toEqual([]);
+    } finally { resetEmbeddingHealthForTests(); }
   });
 
   test('the two configs reach DIFFERENT providers — the flag is genuinely read', () => {

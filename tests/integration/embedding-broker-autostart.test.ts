@@ -116,7 +116,8 @@ afterAll(async () => {
 
 function freshDir(name: string): string {
   const dir = join(root, name);
-  mkdirSync(dir, { recursive: true });
+  // CP-stm-093 §3.2: fake generations still use the real private-record writer.
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   return dir;
 }
 

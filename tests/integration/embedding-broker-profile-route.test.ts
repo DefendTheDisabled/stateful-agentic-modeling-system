@@ -233,7 +233,7 @@ describe('CP-063 B1 — launch contract', () => {
   const layout = getCurrentIsolationLayout();
   const dir = join(layout.temp, 'b1-launch');
   const workDir = join(dir, 'run');
-  mkdirSync(workDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true, mode: 0o700 });
   const scriptPath = join(dir, 'worker.mjs');
   Bun.write(scriptPath, '// present so the spec accepts it\n');
 
@@ -258,10 +258,12 @@ describe('CP-063 B1 — launch contract', () => {
     expect(flagIndex).toBeGreaterThan(scriptIndex);
     expect(args[flagIndex + 1]).toBe('cpu/q8');
     // The conditions flag still precedes the script, unchanged.
-    expect(args[0]).toBe('--conditions=browser');
+    // CP-093 §3.7 adds --no-env-file only to Linux's private launch.
+    expect(args[process.platform === 'linux' ? 1 : 0]).toBe('--conditions=browser');
+    if (process.platform === 'linux') expect(args[0]).toBe('--no-env-file');
   });
 
-  test('the ENVIRONMENT retains six keys plus fixed Bun mode; NUMBER_OF_PROCESSORS unchanged', async () => {
+  test('the platform ENVIRONMENT is closed; Windows retains its six keys plus fixed Bun mode', async () => {
     await Bun.write(scriptPath, '// present so the spec accepts it\n');
     const spec = buildBrokerLaunchSpec({
       scriptPath,
@@ -276,8 +278,24 @@ describe('CP-063 B1 — launch contract', () => {
     expect(MINIMAL_ENVIRONMENT_ALLOWLIST).toHaveLength(7);
     expect(spec.spec.environment.BUN_BE_BUN).toBe('1');
     expect(MINIMAL_ENVIRONMENT_ALLOWLIST.map((e) => e.key)).toContain('NUMBER_OF_PROCESSORS');
-    for (const key of Object.keys(spec.spec.environment)) {
-      expect(MINIMAL_ENVIRONMENT_ALLOWLIST.map((e) => e.key)).toContain(key);
+    if (process.platform === 'linux') {
+      // CP-093 §3.7: private roots replace global home/config/startup inputs.
+      expect(Object.keys(spec.spec.environment).sort()).toEqual([
+        'BUN_BE_BUN', 'BUN_RUNTIME_TRANSPILER_CACHE_PATH', 'HOME', 'TMPDIR',
+        'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME',
+      ].sort());
+      expect(spec.spec.environment.HOME).toBe(join(workDir, 'home'));
+      expect(spec.spec.environment.XDG_CONFIG_HOME).toBe(join(workDir, 'config'));
+      expect(spec.spec.environment.XDG_DATA_HOME).toBe(join(workDir, 'data'));
+      expect(spec.spec.environment.XDG_STATE_HOME).toBe(join(workDir, 'state'));
+      expect(spec.spec.environment.TMPDIR).toBe(join(workDir, 'tmp'));
+      expect(spec.spec.environment.XDG_CACHE_HOME).toBe(join(dir, 'cache'));
+      expect(spec.spec.environment.BUN_RUNTIME_TRANSPILER_CACHE_PATH).toBe('0');
+      expect(spec.spec.environment).not.toHaveProperty('NUMBER_OF_PROCESSORS');
+    } else {
+      for (const key of Object.keys(spec.spec.environment)) {
+        expect(MINIMAL_ENVIRONMENT_ALLOWLIST.map((e) => e.key)).toContain(key);
+      }
     }
     expect(JSON.stringify(spec.spec.environment)).not.toContain('profile');
   });
@@ -453,7 +471,7 @@ function makeRig(name: string, provider: 'cpu' | 'webgpu' = 'cpu'): Rig {
   const layout = getCurrentIsolationLayout();
   const dir = join(layout.temp, `b1 rig ${name}`);
   const run = join(dir, 'run');
-  mkdirSync(run, { recursive: true });
+  mkdirSync(run, { recursive: true, mode: 0o700 });
   const entry = join(dir, 'worker.mjs');
   // `buildBrokerLaunchSpec` requires an existing absolute script path even though this rig
   // never creates a process.

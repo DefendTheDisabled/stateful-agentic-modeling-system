@@ -64,7 +64,7 @@ afterAll(() => {
 
 function newRuntime(name: string): string {
   const dir = join(ROOT, name);
-  mkdirSync(join(dir, 'run'), { recursive: true });
+  mkdirSync(join(dir, 'run'), { recursive: true, mode: 0o700 });
   writeFileSync(join(dir, 'profile.json'), JSON.stringify(PROFILE));
   OWNED_RUNTIMES.push(dir);
   return dir;
@@ -277,7 +277,7 @@ describe('CP-stm-093 A2 — interpreter script proof', () => {
     expect(interpreterProofMatches(result.proof, process.execPath, BROKER_CONDITIONS, 'different-build')).toBe(false);
     expect(() => executingInterpreterProof(import.meta.path, 'not-a-supervisor-script')).toThrow();
     const script = join(ROOT, 'present-target.ts'); writeFileSync(script, '// no execution');
-    const cwd = join(ROOT, 'builder-cwd'); mkdirSync(cwd);
+    const cwd = join(ROOT, 'builder-cwd'); mkdirSync(cwd, { mode: 0o700 });
     expect(buildBrokerLaunchSpec({ scriptPath: script, workingDirectory: cwd, cacheRoot: ROOT }).ok).toBe(false);
     expect(buildBrokerLaunchSpec({ scriptPath: script, workingDirectory: cwd, cacheRoot: ROOT, interpreterProof: result.proof }).ok).toBe(true);
     const config = { workerEntry: script, workingDirectory: cwd, cacheRoot: ROOT, executionProvider: 'cpu' as const };

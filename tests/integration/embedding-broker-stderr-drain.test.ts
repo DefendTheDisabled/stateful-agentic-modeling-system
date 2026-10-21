@@ -163,7 +163,7 @@ function makeRig(name: string, spawnReal = false, childEnv: Record<string, strin
   const layout = getCurrentIsolationLayout();
   const dir = join(layout.temp, `row18-${name}`);
   const run = join(dir, 'run');
-  mkdirSync(run, { recursive: true });
+  mkdirSync(run, { recursive: true, mode: 0o700 });
   const entry = spawnReal ? BURST_FIXTURE : join(dir, 'worker.mjs');
   if (!spawnReal) Bun.write(entry, '// never executed by this rig\n');
 

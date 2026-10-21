@@ -464,8 +464,11 @@ export class LinuxChannel {
         get refusedDuringRestriction() { return refused; }, async close() {
           if (closed) return; closed = true; permitted = false;
           await new Promise<void>(resolve => server.close(() => resolve()));
-          // node:net normally removes its own socket. If retained, unlink only the
-          // exact inode this listener created; never a replacement's pathname.
+          // Bun 1.3.14's native close unlinks this pathname before the fallback
+          // inode check below. Legitimate successors always receive a new random
+          // path; same-UID unlink/rebind is an accepted residual (CP-093, ISC3981).
+          // Only the fallback unlink and lease-held dead-socket cleanup are
+          // inode-checked. Revisit if any product path starts reusing endpoints.
           try {
             const current = lstatSync(endpoint);
             if (current.dev === state.dev && current.ino === state.ino && current.isSocket()) unlinkSync(endpoint);

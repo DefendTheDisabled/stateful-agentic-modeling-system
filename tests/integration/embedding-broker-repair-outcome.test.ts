@@ -42,7 +42,7 @@ describe('CP-stm-093 A1 — elected-only repair result', () => {
   for (const arm of ['elected', 'blocked', 'records_unusable', 'spawn_failed'] as const) {
     test(`real monitor/elect ${arm}: tree operation, correct trace, one released lease`, async () => {
       const dir = join(root, arm);
-      mkdirSync(dir);
+      mkdirSync(dir, { mode: 0o700 });
       writeToken(dir, new Uint8Array(32).fill(10));
       writeEndpoint(dir, 'fixture-endpoint');
       let killed = 0;

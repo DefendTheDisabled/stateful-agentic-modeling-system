@@ -413,7 +413,7 @@ async function runKillPath(script: {
 }): Promise<{ events: Array<{ event: WorkerHostDiagnostic; detail?: string }>; readings: number }> {
   const layout = getCurrentIsolationLayout();
   const dir = join(layout.temp, `gpu-posture-liveness-${script.unanswerableReadings}-${script.thenValue}`);
-  mkdirSync(join(dir, 'run'), { recursive: true });
+  mkdirSync(join(dir, 'run'), { recursive: true, mode: 0o700 });
   const entry = join(dir, 'worker.mjs');
   await Bun.write(entry, '// never executed by this rig\n');
 

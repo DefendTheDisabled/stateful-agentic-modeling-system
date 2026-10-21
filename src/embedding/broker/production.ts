@@ -391,20 +391,20 @@ function onDiagnostic(diagnostic: ClientDiagnostic): void {
  * the caller wiring §7.2b deferred to Phase D.
  */
 export function composeProductionBroker(options: ProductionBrokerOptions): BrokerCompositionResult {
-  // §7.2a scopes the endpoint, custody and singleton mechanics to Windows. Checked FIRST so a
-  // non-Windows host refuses without touching the filesystem; the caller degrades to
+  // Refuse unsupported hosts without touching the filesystem; the caller degrades to
   // keyword-only (DD-09) and reports `broker_cannot_start`. The in-process path is reached only
   // by `embedding_broker_enabled: false`.
   if (process.platform !== 'win32' && process.platform !== 'linux') return { ok: false, reason: 'unsupported_platform' };
+  // CP-093 §3.1 qualifies a KNOWN Linux provider. An untabled value remains
+  // the existing vocabulary/configuration refusal, not a historical WebGPU pin.
+  const binding = bindingForProvider(options.executionProvider);
+  if (binding === null) return { ok: false, reason: 'untabled_provider' };
   if (process.platform === 'linux') {
     // Before ANY slot lookup: a historical generated WebGPU pin is not GPU
     // qualification and must neither borrow nor poison a healthy CPU realm.
     if (options.executionProvider !== 'cpu') return { ok: false, reason: 'linux_provider_unqualified' };
     if (process.arch !== 'x64') return { ok: false, reason: 'unsupported_architecture' };
   }
-
-  const binding = bindingForProvider(options.executionProvider);
-  if (binding === null) return { ok: false, reason: 'untabled_provider' };
 
   // Resolved ONCE, here, and threaded to both readers below. Two calls to `resolveModelsRoot`
   // could not disagree today, but the digest base and the child's `cacheRoot` are required to
