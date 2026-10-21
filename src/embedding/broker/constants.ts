@@ -56,13 +56,12 @@ import type { RequestKind, ServiceClass } from './protocol.js';
 /* ------------------------------------------------------------------------- */
 
 /**
- * Resolve the model cache exactly as `write/embedding-core.ts` does.
+ * Resolve the host's canonical model root, using the in-process provider's legacy formula.
  *
  * This is a deliberate mirror, including the `||` (not `??`), so an empty `XDG_CACHE_HOME`
- * falls through on both sides. A divergence here would make the worker digest a different
- * closure than the provider loads — which A1 would surface as a *parity* failure when it is
- * really an attribution error, and the A3-before-A1 ordering exists precisely to keep those
- * distinguishable.
+ * falls through on both sides. CP-stm-097 A passes the resulting actual root explicitly to
+ * the worker's loader AND digest reader. The worker must not call this derivation against
+ * its child XDG_CACHE_HOME, which already contains sams/models.
  *
  * ## Why it lives HERE rather than in `worker.ts`, where it was written
  *
@@ -78,8 +77,8 @@ import type { RequestKind, ServiceClass } from './protocol.js';
  *
  * `constants.ts` is the home that costs nothing: `worker.ts` already imports this module, and
  * this module is already in the client's closure through `client.ts`. The move therefore adds
- * **no** edge to either population. `worker.ts` re-exports it so its existing importers —
- * notably `tests/fixtures/embedding-broker/client-process.ts` — keep resolving it there.
+ * **no** edge to either population. `worker.ts` retains a compatibility re-export; the
+ * client-process fixture now takes its root explicitly rather than deriving it again.
  *
  * `node:os`/`node:path` are the only new specifiers, and both are builtins that every purity
  * predicate in this codebase skips explicitly.
@@ -91,6 +90,9 @@ export function resolveModelsRoot(): string {
       : join(homedir(), '.cache'));
   return join(cacheBase, 'sams', 'models');
 }
+
+/** Private worker argv; cacheRoot is a model root, not an XDG cache base (CP-stm-097 A). */
+export const WORKER_MODELS_ROOT_FLAG = '--models-root';
 
 /**
  * The process exit code carrying the broker-private **`terminal_guard`** exit class.

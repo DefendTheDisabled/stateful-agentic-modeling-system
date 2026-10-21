@@ -35,9 +35,8 @@
  *
  * `model_artifacts_absent`. §3.5.1's compared core carries `modelArtifactManifest` — a digest
  * over the model closure — and {@link closureDigest} computes it with `readFileSync`. So a
- * client **cannot state its expected profile before the model exists on disk**, and on a fresh
- * installation it does not: the 137 MB closure is downloaded lazily by the model provider on
- * first use.
+ * current client derives its expected profile from actual files on disk. A cold cache therefore
+ * refuses before election; this Part-A-only build has no automatic model supplier.
  *
  * The composition therefore refuses on a cold machine. **It does NOT fall back to the
  * in-process provider**, and an earlier revision of this comment said it did — a claim Rev 48
@@ -48,18 +47,12 @@
  * is DD-09's no-automatic-fallback rule — putting ONNX Runtime into a host that asked not to
  * have it is precisely the outcome that rule exists to prevent.
  *
- * The consequence for a cold machine is therefore stated plainly rather than softened: nothing
- * here downloads the closure, so the refusal persists for this provider's lifetime and clears
- * only when some *other* in-process embedding path populates the cache, or at the next session
- * once it has. That ordering is still the only one the artifact-digest identity permits — a
- * client cannot state its expected profile before the model exists on disk — and stating it
- * here is what stops a future reader reading the first-run refusal as a defect. The refusal's
- * *host-visible* ending is stated truthfully: since CP-stm-092 P7 every refusal below enters the
- * realm condition as `broker_cannot_start`, recovery class `operator_change`, with the typed
- * cause on the provider (`startRefusal`) for `sams_status`. A refused composition does not
- * recover within this process, and a restart with the same platform, installation and
- * configuration does not end it either (Rev 51's `broker_composition_refused`/`replace_realm`
- * promised that it would).
+ * Neither this compositor nor the broker's explicit-root, offline worker downloads the closure
+ * (CP-stm-097 Part A). The pre-A worker accidentally used a nested cache and could fetch mutable
+ * main there; that behavior is not a supported supplier. Populate a compatible canonical root
+ * separately, then compose a new provider. This build's refusal persists for that provider's
+ * lifetime. CP-stm-092 P7 reports `broker_cannot_start`, recovery class `operator_change`,
+ * with the typed static cause on this provider. Reopening unchanged does not install models.
  *
  * ## Purity (§9.1 item 21)
  *
@@ -227,10 +220,9 @@ export interface ProductionBrokerOptions {
    * process.env values"* exists to require exactly the injection point this field is. The
    * repair is to give the value a way in, not to exempt the writer.
    *
-   * **The shape is `worker.ts`'s, deliberately.** `worker.ts:651` already reads
-   * `options.modelsRoot ?? resolveModelsRoot()`; a second idiom for the same quantity on the
-   * other side of the wire would be one more thing to keep aligned, and the two roots must
-   * agree or the client digests a closure the worker never loads.
+   * The resolved value is passed through the supervisor's cacheRoot and the worker's required
+   * --models-root. The worker never re-derives it from its child XDG environment; the actual
+   * loader and both digest readers use this same root (CP-stm-097 Part A).
    */
   readonly modelsRoot?: string;
 }
@@ -443,7 +435,7 @@ export function composeProductionBroker(options: ProductionBrokerOptions): Broke
     supervisorEntry: join(import.meta.dir, 'supervisor-main.ts'),
     workerEntry: join(import.meta.dir, 'worker.ts'),
     cacheRoot: modelsRoot,
-    buildIdentity: `sams-${EMBEDDING_MODEL_ID}`,
+    buildIdentity: `sams-${EMBEDDING_MODEL_ID}-root1`,
     // Carried verbatim to the process that must act on it — the sixth supervisor flag. Before
     // B1 no flag carried a provider, so a spawned supervisor silently resolved CPU and the
     // production auto-start path could not start a GPU worker at all.

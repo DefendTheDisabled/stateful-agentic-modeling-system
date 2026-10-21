@@ -58,6 +58,7 @@ import {
   type ProfileBinding,
 } from '../../../src/embedding/broker/execution-profile.js';
 import { WORKER_READY_STATUS, type WorkerReadyFrame } from '../../../src/embedding/broker/worker.js';
+import { WORKER_MODELS_ROOT_FLAG } from '../../../src/embedding/broker/constants.js';
 
 const PACKAGE_ROOT = join(import.meta.dir, '..', '..', '..');
 const WORKER_ENTRY = join(PACKAGE_ROOT, 'src', 'embedding', 'broker', 'worker.ts');
@@ -90,20 +91,16 @@ export const MODEL_CACHE_AVAILABLE = SOURCE_MODEL_CACHE !== null;
 /**
  * The closure root a worker resolving against `cacheRoot` will digest and load.
  *
- * `resolveModelsRoot()` (`worker.ts:132`) reads `XDG_CACHE_HOME` and appends `sams/models`,
- * so a cache root and an artifact base differ by exactly that suffix plus the model id. Both
- * production routes end here: an in-process fixture sets `XDG_CACHE_HOME` through
- * `buildCurrentIsolatedChildEnvironment`, and a **spawned** supervisor's worker gets the same
- * value from `--cache-root` (`launch.ts:313` sets `XDG_CACHE_HOME` from `options.cacheRoot`,
- * and the allowlist at `launch.ts:55` passes it through).
+ * CP-stm-097 A: a supervisor cacheRoot is the actual MODEL root, not an XDG base.
+ * Its worker receives that root explicitly; the child XDG value is no longer a model locator.
  */
 export function modelArtifactBaseIn(cacheRoot: string): string {
-  return join(cacheRoot, 'sams', 'models', ...MODEL_ID.split('/'));
+  return join(cacheRoot, ...MODEL_ID.split('/'));
 }
 
 /** The isolated closure root the worker will digest and the provider will load. */
 export function isolatedArtifactBase(): string {
-  return modelArtifactBaseIn(getCurrentIsolationLayout().xdgCacheHome);
+  return modelArtifactBaseIn(join(getCurrentIsolationLayout().xdgCacheHome, 'sams', 'models'));
 }
 
 /**
@@ -133,7 +130,7 @@ export function stageModelCacheInto(cacheRoot: string): void {
 }
 
 export function stageModelCache(): void {
-  stageModelCacheInto(getCurrentIsolationLayout().xdgCacheHome);
+  stageModelCacheInto(join(getCurrentIsolationLayout().xdgCacheHome, 'sams', 'models'));
 }
 
 /**
@@ -251,6 +248,8 @@ export interface StartWorkerOptions {
   readonly requestTimeoutMs?: number;
   /** Override the launched profile argv. Defaults to {@link DEFAULT_WORKER_PROFILE_ARGS}. */
   readonly profileArgs?: readonly string[];
+  /** Explicit isolated model root; when supplied, the caller stages it (including absence). */
+  readonly modelsRoot?: string;
 }
 
 /**
@@ -341,11 +340,13 @@ export async function startWorker(
   const t0 = Date.now();
 
   mark('staging model cache');
-  stageModelCache();
-  mark(`staged; artifactBase=${isolatedArtifactBase()}`);
+  const modelsRoot = opts.modelsRoot ?? join(getCurrentIsolationLayout().xdgCacheHome, 'sams', 'models');
+  if (opts.modelsRoot === undefined) stageModelCache();
+  mark(`staged; artifactBase=${modelArtifactBaseIn(modelsRoot)}`);
   mark(`entry exists=${existsSync(WORKER_ENTRY)}; spawning worker`);
 
-  const child = Bun.spawn([process.execPath, WORKER_ENTRY, ...profileArgs], {
+  const child = Bun.spawn([process.execPath, WORKER_ENTRY,
+    ...profileArgs, WORKER_MODELS_ROOT_FLAG, modelsRoot], {
     cwd: PACKAGE_ROOT,
     env: buildCurrentIsolatedChildEnvironment({ SAMS_DEBUG: '' }),
     stdin: 'pipe',

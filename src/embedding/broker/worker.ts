@@ -77,7 +77,7 @@
  * classification.
  */
 
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 
 import {
   EXIT_TERMINAL_GUARD,
@@ -85,9 +85,9 @@ import {
   EXIT_WORKER_CLEAN,
   EXIT_WORKER_FATAL,
   EXIT_WORKER_PROTOCOL,
+  WORKER_MODELS_ROOT_FLAG,
   fatalLine,
   markFatal,
-  resolveModelsRoot,
 } from './constants.js';
 import {
   FrameReader,
@@ -147,21 +147,6 @@ const MODEL_ID = 'nomic-ai/nomic-embed-text-v1.5';
  */
 const TOKENIZER_CLOSURE = ['tokenizer.json', 'tokenizer_config.json'];
 
-/**
- * Re-exported, not defined here — CP-063 Phase D pass 2 moved the derivation to
- * `constants.ts`, which carries the full reasoning.
- *
- * The one-line version: the production client composition (`production.ts`) needs this value
- * for `AutoStartConfig.cacheRoot`, and this module is a `FORBIDDEN_SOURCES` member for the
- * §9.1 item-21 client population in both closure modes. The alternative was a third copy of a
- * formula whose own comment says divergence produces a misattributed parity failure.
- *
- * The re-export keeps every existing importer resolving it here — notably
- * `tests/fixtures/embedding-broker/client-process.ts`, which mirrors the worker's own profile
- * reconstruction and must read the same models root this module does.
- */
-export { resolveModelsRoot };
-
 /* ------------------------------------------------------------------------- */
 /* READY — PROVISIONAL frame shape                                            */
 /* ------------------------------------------------------------------------- */
@@ -189,7 +174,7 @@ export interface WorkerReadyFrame {
 /* ------------------------------------------------------------------------- */
 
 /**
- * The single flag this process accepts. Stage A accepted none.
+ * The binding flag and the explicit absolute model-root flag (CP-stm-097 A).
  *
  * **A separate contract from the supervisor's five flags, deliberately.** §7.2b's `launch.ts`
  * row requires *"five supervisor flags"* preserved while the selected provider/profile is
@@ -203,11 +188,11 @@ export interface WorkerReadyFrame {
  * spelling this parser reads and `worker.ts` is a forbidden import for the host's closure.
  */
 export type WorkerArgumentsResult =
-  | { readonly ok: true; readonly binding: ProfileBinding }
+  | { readonly ok: true; readonly binding: ProfileBinding; readonly modelsRoot: string }
   | { readonly ok: false; readonly reason: string };
 
 /**
- * Parse `--profile <provider>/<dtype>`, exactly.
+ * Parse `--profile <provider>/<dtype> --models-root <absolute-path>`, exactly.
  *
  * **Total, pure, and separated from the process for the same reason
  * `parseSupervisorArguments` is** — every refusal here is drivable without a spawn, so a
@@ -234,23 +219,35 @@ export type WorkerArgumentsResult =
  */
 export function parseWorkerArguments(argv: readonly string[]): WorkerArgumentsResult {
   let seen: string | null = null;
+  let modelsRoot: string | null = null;
 
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i]!;
-    if (flag !== WORKER_PROFILE_FLAG) return { ok: false, reason: `unknown argument ${flag}` };
-    const value = argv[i + 1];
-    if (value === undefined || value === WORKER_PROFILE_FLAG) {
-      return { ok: false, reason: `${WORKER_PROFILE_FLAG} requires a value` };
+    if (flag !== WORKER_PROFILE_FLAG && flag !== WORKER_MODELS_ROOT_FLAG) {
+      return { ok: false, reason: 'unknown argument' };
     }
-    if (seen !== null) return { ok: false, reason: `${WORKER_PROFILE_FLAG} given more than once` };
-    seen = value;
+    const value = argv[i + 1];
+    if (value === undefined || value.startsWith('--')) {
+      return { ok: false, reason: `${flag} requires a value` };
+    }
+    if (flag === WORKER_PROFILE_FLAG) {
+      if (seen !== null) return { ok: false, reason: `${flag} given more than once` };
+      seen = value;
+    } else {
+      if (modelsRoot !== null) return { ok: false, reason: `${flag} given more than once` };
+      if (!isAbsolute(value) || value.includes('\0')) {
+        return { ok: false, reason: 'models root must be an absolute path' };
+      }
+      modelsRoot = value;
+    }
     i += 1;
   }
 
   if (seen === null) return { ok: false, reason: `missing required argument ${WORKER_PROFILE_FLAG}` };
   const binding = parseProfileBinding(seen);
   if (binding === null) return { ok: false, reason: 'profile is not a tabled provider/dtype binding' };
-  return { ok: true, binding };
+  if (modelsRoot === null) return { ok: false, reason: `missing required argument ${WORKER_MODELS_ROOT_FLAG}` };
+  return { ok: true, binding, modelsRoot };
 }
 
 /* ------------------------------------------------------------------------- */
@@ -332,9 +329,8 @@ export interface WorkerOptions {
    * {@link parseWorkerArguments} for why the absent case is a refusal.
    */
   readonly binding: ProfileBinding;
-  /** Overridable so a fixture can point at its isolated closure; defaults to the same
-   *  resolution the provider performs. */
-  readonly modelsRoot?: string;
+  /** Required actual model root, shared by the offline loader and closure digests. */
+  readonly modelsRoot: string;
   /** Where to look for dependency manifests when reporting versions. */
   readonly packageRoot?: string;
   /** Environment the host fact is read from. Defaults to `process.env`. */
@@ -363,6 +359,10 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
     // arms named above assert on, and it stays exactly as it was. The mark only decides
     // which of `FATAL_CLASSES` the entrypoint's stderr line names (§13.5.1).
     throw markFatal(new Error('worker requires a tabled profile binding; none was supplied'), 'bad_argument');
+  }
+  const modelsRoot = options.modelsRoot;
+  if (typeof modelsRoot !== 'string' || !isAbsolute(modelsRoot) || modelsRoot.includes('\0')) {
+    throw markFatal(new Error('worker requires an absolute models root'), 'bad_argument');
   }
 
   // ---- 1. stdout becomes the protocol channel, BEFORE any governed import --------------
@@ -638,7 +638,7 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
     let activeProvider: ModelProvider;
     try {
       activeProvider = new embeddingModule.NomicEmbeddingProvider(
-        requested.executionProvider) as unknown as ModelProvider;
+        requested.executionProvider, { modelsRoot }) as unknown as ModelProvider;
 
       // Warm the runtime so `activeDevice` is resolved rather than assumed. `auto` fallback
       // across WebGPU/fp16, DML/fp16 and CPU/q8 is real provider behaviour, so a profile that
@@ -648,7 +648,6 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
       throw markFatal(e, 'provider_construction_failed');
     }
 
-    const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
     const artifactBase = join(modelsRoot, ...MODEL_ID.split('/'));
     const packageRoot = options.packageRoot ?? join(import.meta.dir, '..', '..', '..');
 
@@ -792,7 +791,7 @@ if (import.meta.main) {
     process.exit(EXIT_WORKER_BAD_PROFILE);
   }
 
-  runWorker({ binding: parsed.binding })
+  runWorker({ binding: parsed.binding, modelsRoot: parsed.modelsRoot })
     .then(() => { process.exit(EXIT_WORKER_CLEAN); })
     .catch((e: unknown) => {
       // Diagnostics go to stderr; stdout is protocol bytes and nothing else (§4.8a).

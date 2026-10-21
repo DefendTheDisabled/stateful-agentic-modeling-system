@@ -53,6 +53,7 @@ import {
   type ComparedCore,
 } from '../../src/embedding/broker/execution-profile.js';
 import { parseWorkerArguments } from '../../src/embedding/broker/worker.js';
+import { WORKER_MODELS_ROOT_FLAG } from '../../src/embedding/broker/constants.js';
 import {
   BrokerWorkerHost,
   type SpawnedChild,
@@ -73,7 +74,8 @@ import {
 
 describe('CP-063 B1 — parseWorkerArguments', () => {
   test('a tabled binding is accepted and carries both halves', () => {
-    const r = parseWorkerArguments([WORKER_PROFILE_FLAG, 'cpu/q8']);
+    const r = parseWorkerArguments([WORKER_PROFILE_FLAG, 'cpu/q8',
+      WORKER_MODELS_ROOT_FLAG, getCurrentIsolationLayout().xdgCacheHome]);
     expect(r.ok).toBe(true);
     if (!r.ok) throw new Error('unreachable');
     expect(r.binding).toEqual({ executionProvider: 'cpu', dtype: 'q8' });
@@ -84,7 +86,8 @@ describe('CP-063 B1 — parseWorkerArguments', () => {
     // is known to admit more than one value, which is what makes the refusals below mean
     // something. A parser that only ever accepted `cpu/q8` would refuse everything else for
     // the wrong reason and every negative arm would pass vacuously.
-    const r = parseWorkerArguments([WORKER_PROFILE_FLAG, 'webgpu/fp16']);
+    const r = parseWorkerArguments([WORKER_PROFILE_FLAG, 'webgpu/fp16',
+      WORKER_MODELS_ROOT_FLAG, getCurrentIsolationLayout().xdgCacheHome]);
     expect(r.ok).toBe(true);
     if (!r.ok) throw new Error('unreachable');
     expect(r.binding).toEqual({ executionProvider: 'webgpu', dtype: 'fp16' });
@@ -445,7 +448,7 @@ const rigs: Rig[] = [];
 
 function makeRig(name: string, provider: 'cpu' | 'webgpu' = 'cpu'): Rig {
   const layout = getCurrentIsolationLayout();
-  const dir = join(layout.temp, `b1-rig-${name}`);
+  const dir = join(layout.temp, `b1 rig ${name}`);
   const run = join(dir, 'run');
   mkdirSync(run, { recursive: true });
   const entry = join(dir, 'worker.mjs');
@@ -578,6 +581,11 @@ describe('CP-063 B1 — the host refuses a worker that is not the one it asked f
     const flagIndex = argv.indexOf(WORKER_PROFILE_FLAG);
     expect(flagIndex, 'the host must pass --profile to the worker').toBeGreaterThan(0);
     expect(argv[flagIndex + 1]).toBe('cpu/q8');
+    const rootIndex = argv.indexOf(WORKER_MODELS_ROOT_FLAG);
+    expect(rootIndex).toBeGreaterThan(flagIndex);
+    expect(argv[rootIndex + 1]).toBe(join(getCurrentIsolationLayout().temp, 'b1 rig argv', 'cache'));
+    const parsed = parseWorkerArguments(argv.slice(flagIndex));
+    expect(parsed.ok).toBe(true);
     // Interpreter first, then the conditions flag, then the entry, then our args.
     expect(argv.indexOf('--conditions=browser')).toBeLessThan(flagIndex);
   }, 30_000);
