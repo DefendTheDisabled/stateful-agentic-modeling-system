@@ -1,13 +1,18 @@
 /**
- * CP-stm-098 — maintenance mode runs without a per-operation approval prompt.
+ * CP-stm-098 — maintenance mode by default runs without a per-operation approval prompt.
  *
- * Sean retired the prompt on 2026-10-21 (state-model:1447). The config hook now allows the
- * `sams_sql:maintenance` key by default, so no model-visible surface may still tell an agent
- * that a human approves each maintenance edit, that the user must be present, or that headless
- * runs reject maintenance. This guard scans every canonical surface an agent reads: the
- * state-manager template, every bundled skill, every system instruction, and the plugin tool
- * definitions. Its own calibration cases prove it flags the retired wording and passes the
- * migration skill's unrelated "human-supervised maintenance".
+ * Sean retired the prompt on 2026-10-21 (state-model:1447). SAMS now sets no permission rule for
+ * `sams_sql:maintenance`; OpenCode v1's default allows it, and a user's own `ask` or `deny` rule
+ * still prompts or refuses. The pre-CP-098 surfaces told agents otherwise: that a human approves
+ * each maintenance edit, that the user must be present, and that headless runs reject maintenance.
+ *
+ * This is a bounded regression guard for those KNOWN retired assertions, as they stood at base
+ * d75a812 (16 occurrences across the state-manager template, three skills/system instructions and
+ * both tools files), so that a composition merge or a branch still carrying the old text cannot
+ * silently reintroduce them. Each pattern is scoped to its retired assertion's wording; it does
+ * not judge conditionality in general, and a paraphrase (for example the claim split across two
+ * sentences) can escape it. New maintenance wording is checked by reading and review, not by this
+ * guard. The calibration cases pin the retired forms and confusable accurate or unrelated wording.
  */
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
@@ -15,21 +20,22 @@ import { describe, expect, test } from 'bun:test';
 
 const SAMS_ROOT = resolve(import.meta.dir, '../..');
 
-const STALE_MAINTENANCE_WORDING: readonly RegExp[] = [
-  /human-approved/iu,
-  /human-attended/iu,
-  /user present/iu,
-  // Headless rejection stated as what keeps maintenance from running unattended (not a conditional note).
-  /auto-reject\w*[^.]{0,40}(?:unattended|autonomous)/iu,
-  /approved maintenance/iu,
+const RETIRED_MAINTENANCE_ASSERTIONS: readonly RegExp[] = [
+  // "human-approved recovery/correction path", "human-approved per session via `ctx.ask`", "Human-attended recovery/correction".
+  /human-(?:approved|attended)\b[^.]{0,40}(?:recovery|correction|maintenance|per[- ](?:session|op)|via `?ctx\.ask)/giu,
+  // "(request via state-manager, user present)", "maintenance mode is for genuine recovery/correction only, with the user present".
+  /(?:maintenance|recovery|correction|state-manager)[^.]{0,80}\buser present\b/giu,
+  // Headless rejection given as the reason maintenance cannot run unattended ("auto-reject the prompt, so it cannot fire unattended").
+  /auto-reject\w*[^.]{0,20}\bso\b[^.]{0,40}(?:unattended|autonomous)/giu,
+  // Unconditional "auto-rejected in unattended/headless runs".
+  /auto-rejected in (?:unattended|headless)/giu,
+  // Legacy-counter notes: "older running builds or approved maintenance may still change them".
+  /approved maintenance may/giu,
 ];
 
-/** Every retired phrase found in `text`, in pattern order. */
-function staleMaintenanceWording(text: string): string[] {
-  return STALE_MAINTENANCE_WORDING.flatMap(pattern => {
-    const match = pattern.exec(text);
-    return match ? [match[0]] : [];
-  });
+/** Every retired assertion found in `text`, all occurrences, in pattern order. */
+function retiredMaintenanceAssertions(text: string): string[] {
+  return RETIRED_MAINTENANCE_ASSERTIONS.flatMap(pattern => [...text.matchAll(pattern)].map(match => match[0]));
 }
 
 function markdownFilesUnder(dir: string): string[] {
@@ -50,20 +56,29 @@ const SURFACES: string[] = [
 ];
 
 describe('CP-stm-098 maintenance wording guard', () => {
-  test('calibration: the retired wording is flagged; unrelated maintenance wording is not', () => {
-    // Positive cases: passages as they stood before CP-stm-098 (state-manager.md, sams-schema, state-update.md).
-    expect(staleMaintenanceWording('maintenance mode is a privileged, human-approved recovery/correction path')).toEqual(['human-approved']);
-    expect(staleMaintenanceWording('the state-manager-only privileged path for human-attended recovery/correction')).toEqual(['human-attended']);
-    expect(staleMaintenanceWording('(request via state-manager, user present)')).toEqual(['user present']);
-    expect(staleMaintenanceWording('Headless permission prompts are auto-rejected, so this is not an autonomous repair path.')).toEqual(['auto-rejected, so this is not an autonomous']);
-    expect(staleMaintenanceWording('headless runs auto-reject the prompt, so it cannot fire unattended')).toEqual(['auto-reject the prompt, so it cannot fire unattended']);
-    expect(staleMaintenanceWording('older running builds or approved maintenance may still change them')).toEqual(['approved maintenance']);
-    // Negative cases that resemble them: the migration skill's fallback and the new wording.
-    expect(staleMaintenanceWording('an existing backup/restore path, or human-supervised maintenance.')).toEqual([]);
-    expect(staleMaintenanceWording('runs without a per-operation approval prompt, including in unattended runs')).toEqual([]);
-    expect(staleMaintenanceWording('older running builds or sams_sql maintenance edits may still change them')).toEqual([]);
-    // Accurate documentation of opt-in prompting is not stale wording.
-    expect(staleMaintenanceWording('A user `ask` restores per-operation approval; under it a headless root-session prompt is auto-rejected.')).toEqual([]);
+  test('calibration: the retired assertions are flagged', () => {
+    // Passages as they stood at d75a812 (state-manager.md, sams-schema, sams-state-update, state-update.md, tools.ts).
+    expect(retiredMaintenanceAssertions('maintenance mode is a privileged, human-approved recovery/correction path')).toEqual(['human-approved recovery/correction']);
+    expect(retiredMaintenanceAssertions('the state-manager-only privileged path for human-attended recovery/correction')).toEqual(['human-attended recovery/correction']);
+    expect(retiredMaintenanceAssertions('requires `reason` + `write_tables`, human-approved per session via `ctx.ask`')).toEqual(['human-approved per session via `ctx.ask']);
+    expect(retiredMaintenanceAssertions('(request via state-manager, user present)')).toEqual(['state-manager, user present']);
+    expect(retiredMaintenanceAssertions("state-manager's `sams_sql` maintenance mode is for genuine recovery/correction only, with the user present.")).toEqual(['maintenance mode is for genuine recovery/correction only, with the user present']);
+    expect(retiredMaintenanceAssertions('Headless permission prompts are auto-rejected, so this is not an autonomous repair path.')).toEqual(['auto-rejected, so this is not an autonomous']);
+    expect(retiredMaintenanceAssertions('headless runs auto-reject the prompt, so it cannot fire unattended')).toEqual(['auto-reject the prompt, so it cannot fire unattended']);
+    expect(retiredMaintenanceAssertions('per-op human-approved via `ctx.ask` (requires a `reason`; auto-rejected in unattended/headless runs)')).toEqual(['human-approved via `ctx.ask', 'auto-rejected in unattended']);
+    expect(retiredMaintenanceAssertions('older running builds or approved maintenance may still change them')).toEqual(['approved maintenance may']);
+  });
+
+  test('calibration: confusable accurate or unrelated wording is not flagged', () => {
+    // The migration skill's fallback and unrelated approval wording.
+    expect(retiredMaintenanceAssertions('an existing backup/restore path, or human-supervised maintenance.')).toEqual([]);
+    expect(retiredMaintenanceAssertions('Use a human-approved source inventory for migration.')).toEqual([]);
+    // The new wording.
+    expect(retiredMaintenanceAssertions('by default runs without a per-operation approval prompt, including in unattended runs')).toEqual([]);
+    expect(retiredMaintenanceAssertions('older running builds or sams_sql maintenance edits may still change them')).toEqual([]);
+    // Accurate conditional documentation of opt-in prompting.
+    expect(retiredMaintenanceAssertions('A user `ask` restores per-operation approval; under it a headless root-session prompt is auto-rejected.')).toEqual([]);
+    expect(retiredMaintenanceAssertions('Under an ask rule, headless runs auto-reject unattended root-session prompts.')).toEqual([]);
   });
 
   test('the surface list covers the template, skills, system instructions and tool definitions', () => {
@@ -73,11 +88,12 @@ describe('CP-stm-098 maintenance wording guard', () => {
     expect(names).toContain('src/templates/skills/sams-schema/SKILL.md');
     expect(names).toContain('src/prompts/system-instructions/state-update.md');
     expect(names).toContain('src/plugin/tools.ts');
+    expect(names).toContain('src/read/tools.ts');
   });
 
-  test('no agent-facing surface describes maintenance as human-approved, user-attended or headless-rejected', () => {
+  test('no agent-facing surface reintroduces a retired maintenance assertion', () => {
     const findings = SURFACES.flatMap(path => {
-      const found = staleMaintenanceWording(readFileSync(path, 'utf8'));
+      const found = retiredMaintenanceAssertions(readFileSync(path, 'utf8'));
       return found.length > 0 ? [`${relative(SAMS_ROOT, path)}: ${found.join(', ')}`] : [];
     });
     expect(findings).toEqual([]);
