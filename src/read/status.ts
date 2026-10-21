@@ -5,7 +5,9 @@ import { ENTRY_TYPES } from '../types.js';
 import { MAINTENANCE_INTERVAL } from '../constants.js';
 import { startFitStatus } from '../injection/start-fit.js';
 import { getEmbeddingAvailability } from '../core/embedding-health.js';
-import { resolveRegisteredReadProject, openRegisteredReadDb, ownFederationBinding, type RegisteredReadProject } from '../core/federation.js';
+import {
+  resolveRegisteredReadProject, openRegisteredReadDb, ownFederationBinding, federationLedgerSummary, type RegisteredReadProject,
+} from '../core/federation.js';
 import { describeFederationRuntime, type FederationRuntime } from '../plugin/federation-selection.js';
 import { getMaintenanceCandidates } from '../lifecycle/maintenance.js';
 import { STATE_ENTRY_MISSING_VECTOR_SQL } from '../lifecycle/state-entry-backfill.js';
@@ -293,6 +295,13 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
       if (fed.state === 'unavailable') anomalies.push(`Federation connection unavailable: ${fed.reason}`);
       else if (fed.state === 'selected' && fed.registration.binding !== 'active') {
         anomalies.push(`Federation registration not confirmed (${fed.registration.binding}); own-registration-dependent mutations and federation-target SQL writes are refused`);
+      }
+      // CP-stm-094 D9: retained inactive registrations and legacy orphan associations, report-only.
+      if (fed.state === 'selected') {
+        const ledgerDb = deps.federationReadDb ?? deps.federationDb;
+        let ledger: ReturnType<typeof federationLedgerSummary> | 'unknown' = 'unknown';
+        try { if (ledgerDb) ledger = federationLedgerSummary(ledgerDb); } catch { ledger = 'unknown'; }
+        (report.federation as Record<string, unknown>).ledger = ledger;
       }
     } else report.federation = 'unknown';
   }

@@ -1566,6 +1566,8 @@ export interface ProjectRegistration {
   entry_count: number;
   last_accessed: string | null;
   active: boolean;
+  /** CP-stm-094 D: first observed unavailability in the current absence episode (UTC), or null. */
+  missing_since: string | null;
 }
 
 // ─── Schema Status ──────────────────────────────────────────

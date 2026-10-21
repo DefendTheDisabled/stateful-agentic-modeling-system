@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-10-16T20:44-05:00 — CP-stm-088 r3: `project_meta` optional key `start_fit` (the session-start fit record).
+Edited by: Partner-Opus 2026-10-20T21:03-05:00 — CP-stm-094 D: federation `projects` active-only path claims, `missing_since` absence clock and linked-row retention.
 
 ## Purpose
 
@@ -220,7 +220,7 @@ Search observations: search_observations/search_observation_meta are unique hist
 
 ### Other Federation Tables
 
-- `projects` — Project registry (path, git remote, entry counts)
+- `projects` — Project registry (path, git remote, entry counts). `active = 1` rows are current path claims, unique per stored path (`idx_projects_active_path`); inactive rows keep their address and links without holding the path. `missing_since` is the first observed unavailability of the current absence episode (UTC; compare with `julianday`). Only unlinked inactive rows are pruned, after 30 days from that clock; routes select `active = 1`.
 - `project_groups` / `project_group_members` — Configurable grouping
 - `registry_project_associations` — Multi-project association for registry entries
 - `registry_cross_refs` — Cross-references between registry entries (`related`, `depends_on`, `blocks`, `spawned_from`, `supersedes`)

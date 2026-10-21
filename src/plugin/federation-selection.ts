@@ -201,12 +201,15 @@ export function refreshRegistration(
     else withShortBusyWait(fed, () => register(fed, own), options.busyWaitMs);
     facts = { binding: 'active', refresh: 'current', reason: null, cause: null };
   } catch (error) {
-    const lock = isSqliteBusy(error);
-    const identity = (error as { code?: unknown })?.code === 'FEDERATION_IDENTITY_CONFLICT';
+    // CP-stm-094 D5: unreadable/changing identity evidence defers like a lock (retried lazily);
+    // a typed identity conflict takes the named refusal route.
+    const code = (error as { code?: unknown })?.code;
+    const lock = isSqliteBusy(error) || code === 'FEDERATION_IDENTITY_DEFERRED';
+    const identity = code === 'FEDERATION_IDENTITY_CONFLICT';
     facts = {
       binding: readOwnBinding(fed, own.projectId, own.projectPath),
       refresh: lock ? 'deferred' : 'refused',
-      reason: lock ? 'Federation registration lock busy; refresh deferred' : errorText(error),
+      reason: isSqliteBusy(error) ? 'Federation registration lock busy; refresh deferred' : errorText(error),
       cause: lock ? 'registration_lock' : identity ? 'identity' : 'other',
     };
   }

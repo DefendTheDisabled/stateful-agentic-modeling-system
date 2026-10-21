@@ -25,7 +25,7 @@ import { isSqliteBusy, withShortBusyWait } from '../core/short-busy.js';
 import { applySchema, applyVecSchema } from '../core/schema.js';
 import { initializeProjectDatabase } from '../core/migrations.js';
 import {
-  openFederation, openFederationReadonly, registerProject, deactivateStaleProjects, closeCachedTargetDbs,
+  openFederation, openFederationReadonly, registerProject, deactivateStaleProjects, closeCachedTargetDbs, federationPathKey,
   bindFederationGuard, ownFederationBinding,
 } from '../core/federation.js';
 import {
@@ -414,9 +414,25 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     // unresolvable identity leaves own-ID effects refused rather than unguarded.
     let projectUuid = '';
     try {
-      projectUuid = resolveProjectUuid(db);
-      const projectName = resolveProjectName(db) ?? resolveProjectId(projectPath);
-      ownRegistration = { projectId: projectUuid, projectPath, projectName };
+      // CP-stm-094 D8: recognize the reserved/fixed identity BEFORE any UUID generation or
+      // default metadata, so the reserved folder never receives a random UUID, even transiently.
+      const localIdentity = inspectLocalProjectIdentity(db, projectPath, workspaceRoot);
+      if (localIdentity.kind === 'fixed') {
+        if (localIdentity.fresh) writeFixedRegistryIdentity(db);
+        projectUuid = DEV_REGISTRY_PROJECT_ID;
+        ownRegistration = { projectId: DEV_REGISTRY_PROJECT_ID, projectPath, projectName: DEV_REGISTRY_PROJECT_NAME };
+      } else if (localIdentity.kind === 'conflict') {
+        // Existing metadata stays exactly as it is; the named route resolves it (CP §3.D5).
+        if (federation.current.state === 'selected') {
+          federation.current.registration = {
+            binding: 'absent', refresh: 'refused', cause: 'identity', reason: localIdentity.reason.slice(0, 240),
+          };
+        }
+      } else {
+        projectUuid = resolveProjectUuid(db);
+        const projectName = resolveProjectName(db) ?? resolveProjectId(projectPath);
+        ownRegistration = { projectId: projectUuid, projectPath, projectName };
+      }
     } catch (err) {
       if (federation.current.state === 'selected') {
         federation.current.registration = {
@@ -679,10 +695,14 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   }
 
   // ─── Ensure project_meta has required keys ─────
+  // CP-stm-094 D8: identity recognition precedes the defaults and UUID generation. A fixed
+  // registry identity, or conflicting fixed/legacy metadata, never receives a random UUID.
+  const localIdentity = inspectLocalProjectIdentity(db, projectPath, workspaceRoot);
+  if (localIdentity.kind === 'fixed' && localIdentity.fresh) writeFixedRegistryIdentity(db);
   ensureProjectMeta(db, projectPath);
 
   // ─── Ensure project UUID exists (CP-028.07) ─────
-  resolveProjectUuid(db);
+  if (localIdentity.kind === 'ordinary') resolveProjectUuid(db);
 
   // ─── Write effective config snapshot (CP-050 Change 2) ────
   // Portable, full-config mirror for cross-project/federated reads — NOT the local
@@ -1673,17 +1693,19 @@ export function registerDevRegistryPseudoProject(fed: Database, workspaceRoot: s
     return;
   }
 
-  // Check if already registered
-  const existing = fed.query<{ id: string }, [string]>(
-    'SELECT id FROM projects WHERE id = ?'
+  // CP-stm-094 D8: (re-)register the fixed row when it is absent, inactive or at another path,
+  // not only when absent. A different active claim at this path is resolved by registerProject's
+  // verified-identity rules; a conflict throws and stays for the named route.
+  const existing = fed.query<{ id: string; path: string; active: number }, [string]>(
+    'SELECT id, path, active FROM projects WHERE id = ?'
   ).get(DEV_REGISTRY_PROJECT_ID);
 
-  if (!existing) {
+  if (!existing || existing.active !== 1 || federationPathKey(existing.path) !== federationPathKey(devRegistryPath)) {
     registerProject(
       fed,
       DEV_REGISTRY_PROJECT_ID,
       devRegistryPath,
-      'DTD Dev Registry',
+      DEV_REGISTRY_PROJECT_NAME,
     );
   }
 
@@ -1715,6 +1737,57 @@ export function registerDevRegistryPseudoProject(fed: Database, workspaceRoot: s
       });
     }
   }
+}
+
+// ─── Local identity recognition (CP-stm-094 D8) ────────────
+
+const DEV_REGISTRY_PROJECT_NAME = 'DTD Dev Registry';
+
+/**
+ * What this project's local metadata says it is, decided BEFORE UUID generation and defaults.
+ * `fixed`: the reserved `<workspace>/_dev-registry` folder carrying (or, `fresh`, about to receive)
+ * the fixed registry identity. `conflict`: fixed/legacy metadata that cannot be reconciled
+ * automatically — left exactly as it is for the named route. Otherwise `ordinary` (an unrelated
+ * folder with the same basename included).
+ */
+export type LocalProjectIdentity =
+  | { kind: 'ordinary' }
+  | { kind: 'fixed'; fresh: boolean }
+  | { kind: 'conflict'; reason: string };
+
+export function inspectLocalProjectIdentity(db: Database, projectPath: string, workspaceRoot: string | null): LocalProjectIdentity {
+  const rows = db.query<{ key: string; value: string }, []>(
+    "SELECT key, value FROM project_meta WHERE key IN ('project_uuid', 'project_id')",
+  ).all();
+  const uuid = rows.find(row => row.key === 'project_uuid')?.value ?? null;
+  const projectId = rows.find(row => row.key === 'project_id')?.value ?? null;
+  const fixedMarker = projectId === DEV_REGISTRY_PROJECT_ID;
+  const atReservedPath = workspaceRoot !== null
+    && federationPathKey(projectPath) === federationPathKey(join(workspaceRoot, '_dev-registry'));
+  if (atReservedPath) {
+    if (uuid !== null) {
+      return uuid === DEV_REGISTRY_PROJECT_ID
+        ? { kind: 'fixed', fresh: false }
+        : { kind: 'conflict', reason: 'The reserved _dev-registry folder carries an ordinary project UUID; its metadata was left unchanged' };
+    }
+    if (fixedMarker) return { kind: 'fixed', fresh: false };
+    if (projectId === null) return { kind: 'fixed', fresh: true };
+    return { kind: 'conflict', reason: `The reserved _dev-registry folder carries legacy project_id ${projectId}; its metadata was left unchanged` };
+  }
+  if (fixedMarker && uuid === null) {
+    return { kind: 'conflict', reason: 'The fixed registry identity was found outside the selected reserved folder; its metadata was left unchanged' };
+  }
+  return { kind: 'ordinary' };
+}
+
+/** The pseudo-project's existing fixed-ID initialization, for a fresh reserved database. */
+function writeFixedRegistryIdentity(db: Database): void {
+  db.query(
+    "INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES ('project_id', ?, datetime('now'))",
+  ).run(DEV_REGISTRY_PROJECT_ID);
+  db.query(
+    "INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES ('project_name', ?, datetime('now'))",
+  ).run(DEV_REGISTRY_PROJECT_NAME);
 }
 
 // ─── Helpers ────────────────────────────────────────────────
