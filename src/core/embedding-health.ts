@@ -110,6 +110,7 @@ const VALID_UNAVAILABLE_REASONS = [
   'ownership_stall',
   'broker_unavailable',
   'broker_composition_refused',
+  'broker_cannot_start',
 ] as const satisfies readonly EmbeddingUnavailableReason[];
 
 type RuntimeUnavailableReason = (typeof VALID_UNAVAILABLE_REASONS)[number];
@@ -137,11 +138,12 @@ export type ToastSelector =
   | 'entered:replace_realm'
   | 'entered:may_self_clear'
   | 'entered:broker_may_recover'
+  | 'entered:operator_change'
   | 'escalated:replace_realm'
   | 'cleared:broker_may_recover';
 
 /**
- * The five frozen toast payloads (§6.14). No identifier is retained. The four
+ * The six frozen toast payloads (§6.14). No identifier is retained. The five
  * outage/escalation payloads last 16 seconds; the recovery payload lasts 8.
  * Asserted byte-identical by V-23.
  *
@@ -175,6 +177,21 @@ export const FROZEN_TOAST_PAYLOADS = Object.freeze({
     variant: 'warning',
     duration: 16000,
   } as const),
+  /**
+   * CP-stm-092 P7. The broker could not be built in this process at all
+   * (`broker_cannot_start`): unsupported platform or architecture, a provider
+   * setting with no tabled binding, model files absent, or unreadable
+   * dependency manifests. Cause-neutral, because the text must be true for all
+   * five; `sams_status` carries the cause. `replace_realm`'s "recovery is
+   * replacement of that process" would be false here: a restart with the same
+   * platform, installation and configuration changes nothing.
+   */
+  'entered:operator_change': Object.freeze({
+    title: 'SAMS: semantic embeddings unavailable',
+    message: 'SAMS could not start its separate embedding service in this OpenCode process, so semantic search is unavailable. Keyword/FTS retrieval remains available. Restarting alone will not change this: it needs a change of platform support, installation or configuration; sams_status shows the cause. Where SAMS supports it, "embedding_broker_enabled": false in sams.json runs the model inside each newly opened OpenCode window instead, without the service\'s crash isolation.',
+    variant: 'warning',
+    duration: 16000,
+  } as const),
   'escalated:replace_realm': Object.freeze({
     title: 'SAMS: embedding fault is now terminal',
     message: 'The stalled embedding operation previously reported in an affected OpenCode process for this project has been classified as a terminal fault. It will no longer clear on its own; recovery is replacement of that process. Keyword/FTS retrieval remains available.',
@@ -190,7 +207,7 @@ export const FROZEN_TOAST_PAYLOADS = Object.freeze({
 });
 
 /**
- * AUDIT FINDING MF-12 — the payload type is the UNION OF THE FIVE CONSTANTS,
+ * AUDIT FINDING MF-12 — the payload type is the UNION OF THE FROZEN CONSTANTS,
  * not a structural shape.
  *
  * This was previously an interface declaring `title: string; message: string`,
@@ -199,7 +216,7 @@ export const FROZEN_TOAST_PAYLOADS = Object.freeze({
  * carrying arbitrary strings, so the closed-adapter property §6.14 freezes was
  * declared but not implemented (§16.1 criterion 41).
  *
- * Derived from the constants so the five literal payloads are the only
+ * Derived from the constants so the frozen literal payloads are the only
  * inhabitants: arbitrary text no longer typechecks. The runtime membership
  * check below closes the same hole for untyped callers.
  */
@@ -208,7 +225,7 @@ export type FrozenToastPayload = (typeof FROZEN_TOAST_PAYLOADS)[ToastSelector];
 export type ToastAdapter = (payload: FrozenToastPayload) => void;
 
 /**
- * Runtime membership: the value must BE one of the five frozen constants, by
+ * Runtime membership: the value must BE one of the frozen constants, by
  * identity. Types alone cannot protect a boundary that untyped callers reach,
  * and §6.14 makes the adapter closed rather than merely well-typed.
  */

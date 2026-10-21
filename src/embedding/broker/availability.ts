@@ -136,8 +136,8 @@ export class AvailabilitySeam {
  * splitting reasons is that *"the only statement that varies with reason is what ENDS the
  * condition"*. An ordinary composed-broker failure ends with a later successful embed, with
  * no user action and no process replacement. A provider whose composition was refused uses
- * the mirror's distinct `broker_composition_refused` host reason instead, because that
- * provider has no success path in this process.
+ * the mirror's distinct `broker_cannot_start` host reason instead (CP-stm-092 P7; formerly
+ * `broker_composition_refused`), because that provider has no success path in this process.
  *
  * The distinctions the broker vocabulary does carry are not discarded; the mirror retains the
  * precise reason in the content-free operational record as `broker_reason`, while §4.6 still
@@ -191,6 +191,14 @@ export const CORE_REALM_HOOKS: RealmAvailabilityHooks = {
   clearUnavailable: (token, generation) => clearUnavailable(token, generation),
 };
 
+/**
+ * The host reasons a mirror may enter. `broker_unavailable` is the composed broker's outage;
+ * `broker_cannot_start` (CP-stm-092 P7) is the factory's refused composition, which has no
+ * success path in this process; `broker_composition_refused` remains accepted for callers that
+ * construct a mirror directly, though the factory no longer enters it.
+ */
+export type BrokerRealmMirrorReason = 'broker_unavailable' | 'broker_composition_refused' | 'broker_cannot_start';
+
 /** Distinguishes episodes owned by different mirrors, so neither clears the other's. */
 let nextMirrorGeneration = 1;
 
@@ -222,7 +230,7 @@ let nextMirrorGeneration = 1;
  */
 export class BrokerRealmMirror {
   private readonly hooks: RealmAvailabilityHooks;
-  private readonly realmReason: 'broker_unavailable' | 'broker_composition_refused';
+  private readonly realmReason: BrokerRealmMirrorReason;
   private readonly generation: number;
   private episode: number | null = null;
   private nextEpisode = 1;
@@ -231,7 +239,7 @@ export class BrokerRealmMirror {
   constructor(
     seam: AvailabilitySeam,
     hooks: RealmAvailabilityHooks = CORE_REALM_HOOKS,
-    realmReason: 'broker_unavailable' | 'broker_composition_refused' = 'broker_unavailable',
+    realmReason: BrokerRealmMirrorReason = 'broker_unavailable',
   ) {
     this.hooks = hooks;
     this.realmReason = realmReason;

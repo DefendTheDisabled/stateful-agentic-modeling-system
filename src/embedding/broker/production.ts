@@ -53,10 +53,13 @@
  * only when some *other* in-process embedding path populates the cache, or at the next session
  * once it has. That ordering is still the only one the artifact-digest identity permits — a
  * client cannot state its expected profile before the model exists on disk — and stating it
- * here is what stops a future reader reading the first-run refusal as a defect. Rev 51 also
- * makes the refusal's *host-visible* ending truthful: it enters the realm condition as
- * `broker_composition_refused`, whose recovery class is `replace_realm`, because a refused
- * composition genuinely does not recover within this process.
+ * here is what stops a future reader reading the first-run refusal as a defect. The refusal's
+ * *host-visible* ending is stated truthfully: since CP-stm-092 P7 every refusal below enters the
+ * realm condition as `broker_cannot_start`, recovery class `operator_change`, with the typed
+ * cause on the provider (`startRefusal`) for `sams_status`. A refused composition does not
+ * recover within this process, and a restart with the same platform, installation and
+ * configuration does not end it either (Rev 51's `broker_composition_refused`/`replace_realm`
+ * promised that it would).
  *
  * ## Purity (§9.1 item 21)
  *
@@ -83,6 +86,7 @@ import { join } from 'node:path';
 
 import { EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_ID } from '../../constants.js';
 import { samsDebug } from '../../core/debug.js';
+import type { EmbeddingStartRefusalCause } from '../../types.js';
 
 import { AvailabilitySeam, CORE_REALM_HOOKS } from './availability.js';
 import {
@@ -157,21 +161,22 @@ const PACKAGE_ROOT = join(import.meta.dir, '..', '..', '..');
 /**
  * Why a production composition could not be built. Each member is a distinct operator story,
  * and they are kept apart because the correct response differs per member.
+ *
+ * - `unsupported_platform`: not Windows. §7.2a scopes the custody, endpoint and singleton
+ *   mechanics to win32.
+ * - `unsupported_architecture`: `process.arch` is neither `x64` nor `arm64`, so the profile
+ *   has no `arch` to declare.
+ * - `untabled_provider`: the configured provider has no unique tabled binding — see
+ *   {@link bindingForProvider}.
+ * - `model_artifacts_absent`: the model closure is not on disk yet, so `modelArtifactManifest`
+ *   cannot be computed. **The expected first-run state**, not a fault — see the module note.
+ * - `dependency_manifest_unreadable`: `@huggingface/transformers` or `onnxruntime-node`
+ *   package manifests were unreadable.
+ *
+ * CP-stm-092 P7 single-homes the vocabulary as {@link EmbeddingStartRefusalCause} in
+ * `types.ts`; this is an alias, so the two cannot drift.
  */
-export type BrokerCompositionRefusal =
-  /** Not Windows. §7.2a scopes the custody, endpoint and singleton mechanics to win32. */
-  | 'unsupported_platform'
-  /** `process.arch` is neither `x64` nor `arm64`, so the profile has no `arch` to declare. */
-  | 'unsupported_architecture'
-  /** The configured provider has no unique tabled binding — see {@link bindingForProvider}. */
-  | 'untabled_provider'
-  /**
-   * The model closure is not on disk yet, so `modelArtifactManifest` cannot be computed.
-   * **The expected first-run state**, not a fault — see the module note.
-   */
-  | 'model_artifacts_absent'
-  /** `@huggingface/transformers` or `onnxruntime-node` package manifests were unreadable. */
-  | 'dependency_manifest_unreadable';
+export type BrokerCompositionRefusal = EmbeddingStartRefusalCause;
 
 export interface BrokerComposition {
   readonly providers: BrokerProviderPair;
@@ -393,7 +398,9 @@ function onDiagnostic(diagnostic: ClientDiagnostic): void {
  */
 export function composeProductionBroker(options: ProductionBrokerOptions): BrokerCompositionResult {
   // §7.2a scopes the endpoint, custody and singleton mechanics to Windows. Checked FIRST so a
-  // non-Windows host takes the in-process path without touching the filesystem at all.
+  // non-Windows host refuses without touching the filesystem; the caller degrades to
+  // keyword-only (DD-09) and reports `broker_cannot_start`. The in-process path is reached only
+  // by `embedding_broker_enabled: false`.
   if (process.platform !== 'win32') return { ok: false, reason: 'unsupported_platform' };
 
   const binding = bindingForProvider(options.executionProvider);

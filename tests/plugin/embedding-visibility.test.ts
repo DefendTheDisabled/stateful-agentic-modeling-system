@@ -148,6 +148,7 @@ describe('CP-stm-079 C-B1 — the system prompt does not follow embedding health
     'ownership_stall',
     'broker_unavailable',
     'broker_composition_refused',
+    'broker_cannot_start',
   ];
 
   type Move = readonly [step: string, apply: () => void];
@@ -288,7 +289,10 @@ describe('CP-stm-079 C-B1 — the system prompt does not follow embedding health
     try {
       const real = new SystemInstructionHandler(db, config());
       const planted = new LiveWarningHandler(db, config());
-      for (const reason of ALL_REASONS) {
+      // The removed C-09 texts exist only for the three pre-CP-stm-092 recovery classes, so the
+      // planted append can only be re-added for reasons in those classes; the healthy-prompt arm
+      // above still covers every reason, `broker_cannot_start` included.
+      for (const reason of ALL_REASONS.filter(r => embeddingRecoveryClass(r) !== 'operator_change')) {
         for (const viewer of VIEWERS) {
           for (const sessionId of [undefined, 'ses_b1'] as const) {
             const key = `${reason}/${viewer.label}/${sessionId ?? 'no session id'}`;
@@ -816,15 +820,22 @@ describe('CP-062 §12.10 V-23 — frozen toast text is byte-exact', () => {
       variant: 'info',
       duration: 8000,
     },
+    // CP-stm-092 P7 §4 step 5, verbatim.
+    'entered:operator_change': {
+      title: 'SAMS: semantic embeddings unavailable',
+      message: 'SAMS could not start its separate embedding service in this OpenCode process, so semantic search is unavailable. Keyword/FTS retrieval remains available. Restarting alone will not change this: it needs a change of platform support, installation or configuration; sams_status shows the cause. Where SAMS supports it, "embedding_broker_enabled": false in sams.json runs the model inside each newly opened OpenCode window instead, without the service\'s crash isolation.',
+      variant: 'warning',
+      duration: 16000,
+    },
   };
 
-  test('all five toast payloads are byte-identical to the CP literals', () => {
+  test('all six toast payloads are byte-identical to the CP literals', () => {
     const selectors = [
       'entered:replace_realm', 'entered:may_self_clear',
       'entered:broker_may_recover', 'escalated:replace_realm',
-      'cleared:broker_may_recover',
+      'cleared:broker_may_recover', 'entered:operator_change',
     ] as const;
-    expect(Object.keys(FROZEN_TOAST_PAYLOADS)).toHaveLength(5);
+    expect(Object.keys(FROZEN_TOAST_PAYLOADS)).toHaveLength(6);
     for (const selector of selectors) {
       const shipped = FROZEN_TOAST_PAYLOADS[selector];
       const cp = CP_TOAST_PAYLOADS[selector]!;
@@ -845,7 +856,7 @@ describe('CP-062 §12.10 V-23 — frozen toast text is byte-exact', () => {
     for (const selector of [
       'entered:replace_realm', 'entered:may_self_clear',
       'entered:broker_may_recover', 'escalated:replace_realm',
-      'cleared:broker_may_recover',
+      'cleared:broker_may_recover', 'entered:operator_change',
     ] as const) {
       expect(FROZEN_TOAST_PAYLOADS[selector]).toBeDefined();
     }
@@ -876,10 +887,20 @@ describe('CP-062 §12.10 V-23 — frozen toast text is byte-exact', () => {
     const escalated = FROZEN_TOAST_PAYLOADS['escalated:replace_realm'].message;
     expect(escalated).toContain('It will no longer clear on its own; recovery is replacement of that process');
     expect(escalated).not.toContain('may clear on its own');
+
+    // CP-stm-092 P7: a broker that cannot be built is ended by an operator change, not by a
+    // restart and not by the service returning.
+    const operator = FROZEN_TOAST_PAYLOADS['entered:operator_change'].message;
+    expect(operator).toContain('Restarting alone will not change this');
+    expect(operator).toContain('platform support, installation or configuration');
+    expect(operator).toContain('sams_status shows the cause');
+    expect(operator).not.toContain('replacement of that process');
+    expect(operator).not.toContain('may clear on its own');
+    expect(operator).not.toContain('has not settled');
   });
 
-  test('all five toast payloads are byte-identical and frozen', () => {
-    expect(Object.keys(FROZEN_TOAST_PAYLOADS)).toHaveLength(5);
+  test('all six toast payloads are byte-identical and frozen', () => {
+    expect(Object.keys(FROZEN_TOAST_PAYLOADS)).toHaveLength(6);
     expect(Object.isFrozen(FROZEN_TOAST_PAYLOADS)).toBe(true);
     for (const [selector, payload] of Object.entries(FROZEN_TOAST_PAYLOADS)) {
       expect(Object.isFrozen(payload)).toBe(true);
@@ -976,19 +997,20 @@ describe('CP-062 audit finding MF-12 - the real toast adapter rejects non-frozen
     expect(calls.length).toBe(0);
   });
 
-  test('all five frozen payloads dispatch, and nothing else does', () => {
+  test('all six frozen payloads dispatch, and nothing else does', () => {
     const { calls, client } = harness();
     const adapter = adapterFor(client);
 
     for (const selector of Object.keys(FROZEN_TOAST_PAYLOADS) as Array<keyof typeof FROZEN_TOAST_PAYLOADS>) {
       adapter(FROZEN_TOAST_PAYLOADS[selector]);
     }
-    expect(calls.length).toBe(5);
+    expect(calls.length).toBe(6);
 
     // A structural COPY of a frozen payload is still rejected — identity, not shape, is what
-    // the closed adapter checks, and B3's added payload does not weaken that.
+    // the closed adapter checks, and B3's (and CP-stm-092 P7's) added payload does not weaken that.
     adapter({ ...FROZEN_TOAST_PAYLOADS['escalated:replace_realm'] } as never);
-    expect(calls.length).toBe(5);
+    adapter({ ...FROZEN_TOAST_PAYLOADS['entered:operator_change'] } as never);
+    expect(calls.length).toBe(6);
   });
 
   test('R-05 with no client, NOTHING is registered on the health module', () => {
