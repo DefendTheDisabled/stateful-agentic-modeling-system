@@ -124,18 +124,41 @@ if (mode === 'launch-input-control') {
   const adopted = custody.admitWorkerGeneration(child.pid, 'c'.repeat(32), ack);
   if (!adopted) throw new Error('adoption_refused');
   const attemptAfterAdmission=custody.readOwnership();
-  const secondLive = custody.admitWorkerGeneration(child.pid, 'd'.repeat(32), ack);
+  const nextChild = Bun.spawn([process.execPath, '--no-env-file', import.meta.path, 'guarded'],
+    { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env: { ...process.env } });
+  const nextFirst = await nextChild.stdout.getReader().read();
+  if (!nextFirst.value) throw new Error('missing_second_child_ack');
+  const nextAck = JSON.parse(Buffer.from(nextFirst.value).toString().trim());
+  custody.beginWorkerAttempt(nextChild.pid, 'd'.repeat(32));
+  const secondLive = custody.admitWorkerGeneration(nextChild.pid, 'd'.repeat(32), nextAck);
+  const afterLiveRefusal = custody.readOwnership();
+  const liveOwnerPreserved = afterLiveRefusal.status === 'ok' && attemptAfterAdmission.status === 'ok'
+    && JSON.stringify(afterLiveRefusal.record.worker) === JSON.stringify(attemptAfterAdmission.record.worker);
+  const originalCapture = LinuxProcessReference.capture;
+  let secondUnknown: ReturnType<LinuxCustody['admitWorkerGeneration']>;
+  try {
+    LinuxProcessReference.capture = (scope, identity, native) => identity.pid === child.pid
+      ? { status: 'unknown' } : originalCapture(scope, identity, native);
+    secondUnknown = custody.admitWorkerGeneration(nextChild.pid, 'd'.repeat(32), nextAck);
+  } finally { LinuxProcessReference.capture = originalCapture; }
   const before = custody.retire();
   const termination = await adopted.terminate(9);
   const killed = termination.ok && termination.value.death==='verified';
+  const secondAfterDeath = custody.admitWorkerGeneration(nextChild.pid, 'd'.repeat(32), nextAck);
+  if (!secondAfterDeath) throw new Error('valid_second_attempt_refused_after_prior_death');
+  const nextTermination = await secondAfterDeath.terminate(9);
+  if (!nextTermination.ok || nextTermination.value.death !== 'verified') throw new Error('second_worker_not_dead');
+  await secondAfterDeath.dispose();
   const after = custody.retire();
   const late = custody.markWorkerServing('c'.repeat(32));
   await adopted.dispose();
   writePrivateLinuxRecord(join(process.argv[3], 'worker-parent-result'), { adopted: true, release: adopted.release,
-    secondLive: secondLive !== null, before, killed, after, late,
+    secondLive: secondLive !== null, secondUnknown: secondUnknown !== null,
+    secondAfterDeath: secondAfterDeath !== null, liveOwnerPreserved, before, killed, after, late,
     attemptAfterAdmission:attemptAfterAdmission.status==='ok'?attemptAfterAdmission.record.workerAttempt:'unreadable',
     certificate: JSON.parse(readPrivateLinuxRecord(join(process.argv[3], 'linux-ownership'), 4096)!) }, 4096);
   await child.exited;
+  await nextChild.exited;
   forever(); // proves the retired/no-worker certificate need not await our exit
 } else if (mode === 'lock' || mode === 'lock-leak') {
   const result = acquireLinuxLock(process.argv[3]);

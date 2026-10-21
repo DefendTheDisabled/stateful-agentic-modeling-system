@@ -47,6 +47,7 @@ const SAFE_INHERITED_ENV_KEYS = [
   // Explicit marked public model copy supplied by the owning launcher. No
   // ancestor/HOME/XDG discovery; never point this at an ordinary user's cache.
   'SAMS_TEST_PUBLIC_MODELS_ROOT',
+  'SAMS_TEST_COMPILED_OPENCODE',
   // CP-063 Stage B. The opt-in marker for the VRAM-gated real-chain GPU arm
   // (`embedding-broker-end-to-end`). It must be INHERITED rather than set per run: the child
   // that evaluates `test.skipIf` is the isolated test process, and a marker that stops at the

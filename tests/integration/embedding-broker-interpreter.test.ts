@@ -26,9 +26,11 @@ const ROOT = mkdtempSync(join(getCurrentIsolationLayout().temp, 'cp093-interpret
 const IS_WINDOWS = process.platform === 'win32';
 const SRC = resolve(import.meta.dir, '../../src/embedding/broker');
 const WORKER = resolve(import.meta.dir, '../fixtures/embedding-broker/interpreter-worker.ts');
-// A real, retained compiled OpenCode, not a compiled metadata-only stand-in.
-const COMPILED_OPENCODE = 'C:\\ai-work\\DTD\\opencode-pr\\opencode_main\\packages\\opencode\\dist\\opencode-windows-x64\\bin\\opencode.exe';
-const COMPILED_AVAILABLE = IS_WINDOWS && existsSync(COMPILED_OPENCODE);
+// Explicit task-owned copy of a real compiled host. Never execute a canonical
+// checkout's artifact merely because that path happens to exist on this machine.
+const COMPILED_OPENCODE = process.env.SAMS_TEST_COMPILED_OPENCODE ?? '';
+const COMPILED_AVAILABLE = IS_WINDOWS && COMPILED_OPENCODE !== '' && existsSync(COMPILED_OPENCODE);
+if (IS_WINDOWS && !COMPILED_AVAILABLE) console.warn('[CP093 WB] no explicit owned compiled host: compiled gates UNRUN');
 const PROFILE = buildComparedCore({
   model: 'nomic-ai/nomic-embed-text-v1.5', modelArtifactManifest: 'sha256:aa', tokenizerArtifactManifest: 'sha256:bb',
   queryPrefix: 'search_query: ', documentPrefix: 'search_document: ', pooling: 'mean', normalize: true,

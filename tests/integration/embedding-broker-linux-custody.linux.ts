@@ -430,7 +430,7 @@ test('direct launch founder-death matrix: no C before publication; buffered C ma
   }
 }, 15000);
 
-test('actual guarded-child common-wrapper admission publishes identity before GO, clears attempt, refuses live overwrite and retires irreversibly', async () => {
+test('actual guarded-child common-wrapper admission publishes identity before GO, clears attempt, refuses valid live/unknown overwrite and retires irreversibly', async () => {
   const qualified = qualifyLinuxRuntime(join(root, 'adoption'));
   const custody = new LinuxCustody(qualified.runtimeDirectory), lease = custody.acquireLease();
   expect(lease.status).toBe('held');
@@ -444,7 +444,8 @@ test('actual guarded-child common-wrapper admission publishes identity before GO
   } finally { lease.release(); }
   try {
     const result = await waitRecord(qualified.runtimeDirectory, 'worker-parent-result');
-    expect(result).toMatchObject({ adopted: true, secondLive: false, before: false, killed: true, after: true, late: false,
+    expect(result).toMatchObject({ adopted: true, secondLive: false, secondUnknown: false,
+      secondAfterDeath: true, liveOwnerPreserved: true, before: false, killed: true, after: true, late: false,
       certificate: { phase: 'retired', worker: null } });
     expect(parseLinuxWorkerRelease(JSON.stringify(result.release))).not.toBeNull();
     expect(result.attemptAfterAdmission).toBeNull();
