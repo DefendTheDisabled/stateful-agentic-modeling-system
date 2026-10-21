@@ -73,6 +73,7 @@ import { createOwnerToken, releaseSingleFlightOwner } from '../core/single-fligh
 import { backfillStateEntryEmbeddings, reconcileStateEntryEmbeddingStatus } from '../lifecycle/state-entry-backfill.js';
 import { createLivenessState, probeSessionPipeline } from './liveness.js';
 import type { SessionPipelineState } from './liveness.js';
+import { registerSignalCleanup } from './signal-registry.js';
 import {
   clearSamsRuntimeReadiness,
   publishSamsRuntimeReadiness,
@@ -147,6 +148,8 @@ export interface SAMSPluginState {
   backgroundAbort?: AbortController;
   /** CP-stm-086 D12: the session-index background run bound to this instance. */
   sessionIndexRunner?: SessionIndexRunner | null;
+  /** CP-stm-092 P4: removes this instance's entry from the process-global signal record. */
+  signalDeregister?: () => void;
 }
 
 /** Module-level singleton state */
@@ -790,6 +793,11 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
 export function shutdownPlugin(state?: SAMSPluginState): void {
   const s = state ?? pluginState;
   if (!s) return;
+  // CP-stm-092 P4: closed on entry, so a second call (beforeExit after a signal, or a direct
+  // call) is a no-op; this instance leaves the process-global signal record first.
+  if (!s.initialized) return;
+  s.initialized = false;
+  try { s.signalDeregister?.(); } catch { /* ignore */ }
 
   samsDebug.info('plugin', 'Plugin shutdown starting');
 
@@ -814,9 +822,13 @@ export function shutdownPlugin(state?: SAMSPluginState): void {
     try { s.fileWatcher.stop(); } catch { /* ignore */ }
   }
 
-  // 1. Flush active sessions
+  // 1. Flush active sessions. A failed flush no longer stops the checkpoint and closes (CP-stm-092 P4).
   if (s.db) {
-    s.sessionManager.shutdownSessions(s.db);
+    try {
+      s.sessionManager.shutdownSessions(s.db);
+    } catch (error) {
+      samsDebug.warn('plugin', 'shutdown session flush failed', { error: error instanceof Error ? error.message : String(error) });
+    }
   }
 
   // 2. WAL checkpoint
@@ -837,7 +849,6 @@ export function shutdownPlugin(state?: SAMSPluginState): void {
   try { s.federationDb?.close(); } catch { /* ignore */ }
   try { s.federationReadDb?.close(); } catch { /* ignore */ }
 
-  s.initialized = false;
   if (s === pluginState) {
     pluginState = null;
   }
@@ -1352,17 +1363,15 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
   state.client = input.client;
 
   // CP-022.12: Register shutdown handlers (OpenCode has no shutdown hook).
-  // Use 'beforeExit' for normal exit (allows async), plus SIGINT/SIGTERM for manual termination.
-  // Closes DB connections, stops file watcher, runs WAL checkpoint.
+  // 'beforeExit' for normal exit (allows async), per instance. SIGINT/SIGTERM go through one
+  // process-global handler pair shared by every SAMS module copy (CP-stm-092 P4,
+  // signal-registry.ts): it defers to any other listener; otherwise it shuts down every registered
+  // instance and ends the process the platform's ordinary way (POSIX re-raise, Windows exit(0)).
+  // Shutdown closes DB connections, stops the file watcher, runs the WAL checkpoint.
   process.on('beforeExit', () => {
     shutdownPlugin(state);
   });
-  const cleanup = () => {
-    shutdownPlugin(state);
-    process.exit(0);
-  };
-  process.on('SIGINT', cleanup);
-  process.on('SIGTERM', cleanup);
+  state.signalDeregister = registerSignalCleanup(() => shutdownPlugin(state));
 
   // Create OpenCode tool definitions
   const tools = createOpenCodeTools({
