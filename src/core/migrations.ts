@@ -27,6 +27,7 @@ import { samsDebug } from './debug.js';
 import { SEARCH_RANKING_FAMILY } from '../constants.js';
 import { applySearchObservationSchema } from './search-observation-schema.js';
 import { installSearchCoverage } from './search-coverage-schema.js';
+import { referenceTableDefinition, storedTableDefinition } from './table-definition.js';
 
 interface Migration {
   version: number;
@@ -801,6 +802,13 @@ const MIGRATIONS: Migration[] = [
       // already-indexed skip path (no re-embedding). On a fresh database CORE_DDL already holds
       // the table and there is no cursor yet: a no-op.
       db.exec(SESSION_INDEX_DIRECTORIES_DDL);
+      // Audit S-E1: CREATE IF NOT EXISTS keeps whatever table is already there. An existing table
+      // with another definition (not STRICT, no CHECK, other columns) refuses the migration -
+      // before the reset, so neither the stamp nor the cursor reset happens - rather than be used.
+      if (storedTableDefinition(db, 'session_index_directories')
+        !== referenceTableDefinition(SESSION_INDEX_DIRECTORIES_DDL, 'session_index_directories')) {
+        throw new Error('session_index_directories exists with an incompatible definition; migration 16 refused (no cursor reset, not stamped)');
+      }
       const placeholders = SESSION_INDEX_PROGRESS_KEYS.map(() => '?').join(', ');
       db.prepare(`DELETE FROM project_meta WHERE key IN (${placeholders})`).run(...SESSION_INDEX_PROGRESS_KEYS);
     },

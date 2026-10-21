@@ -31,7 +31,12 @@ describe('CP-061 canonical backup and restore guidance', () => {
     expect(content).toContain('| In Backup (irreplaceable) | Excluded (generated data) |');
     // CP-stm-087 inserts the word-coverage recovery text between the FTS5 sentence and the session/file sentence.
     expect(content).toContain('**After restore**: State entry keyword search (FTS5) works immediately. Word coverage stays exact but slower (uncached) until rebuilt.');
-    expect(content).toContain('Preserve unique observations; startup and tools never full-build or reinstall. Session and file search recover as re-indexing progresses; state semantic recovery follows the backfill scope below. Completion time depends on corpus size and provider availability.');
+    // CP-stm-094 E inserts the ownership-catalog sentence between the re-indexing and backfill
+    // sentences (2026-10-21 implementation audit S-T1): the retained boundaries, then the new claim.
+    expect(content).toContain('Preserve unique observations; startup and tools never full-build or reinstall. Session and file search recover as re-indexing progresses;');
+    expect(content).toContain('State semantic recovery follows the backfill scope below. Completion time depends on corpus size and provider availability.');
+    expect(content).toContain('restored own sessions continue under the kept ownership catalog, including history from before a project move.');
+    expect(content).toContain('| `session_index_directories` (session ownership and source; CP-stm-094 E) | |');
     expect(content).toContain('- Embedding backfill regenerates vec0 vectors for current entries of active types. After normal vector-table cleanup, invalidated entries retain state/keyword data but do not regain vectors automatically.');
     expect(content).not.toContain('auto-regenerated on startup');
     expect(content).not.toContain('(typically minutes)');

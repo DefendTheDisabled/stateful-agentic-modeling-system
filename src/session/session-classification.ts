@@ -28,6 +28,7 @@ import { BACKGROUND_BUSY_WAIT_MS, tryBeginImmediate } from '../core/short-busy.j
 import type { BusyBackoff, SliceController } from './background-slice.js';
 import {
   certifySession,
+  deleteCatalogRow,
   getOnce,
   recordWithheldSession,
   type SessionOwnership,
@@ -44,16 +45,25 @@ export interface SessionScopeProgress {
   /**
    * `pending`: unclassified indexed sessions remain while the store is readable (the transient
    * search wrapper applies). `complete`: none remain. `source_unreadable` / `source_unknown`: the
-   * pass could not read / identify this store; remaining stock is status-only, no wrapper.
+   * pass could not read / identify this store; `evidence_unavailable`: the expected tenure
+   * evidence could not be read, so nothing was classified (audit M-E1). In those three states
+   * the remaining stock is status-only, no wrapper.
    */
-  state: 'pending' | 'complete' | 'source_unreadable' | 'source_unknown';
+  state: 'pending' | 'complete' | 'source_unreadable' | 'source_unknown' | 'evidence_unavailable';
   pending_sessions: number;
   /** This pass's outcomes. */
   admitted: number;
   withheld: number;
   source_absent: number;
   reexamined: number;
-  evidence_digest: string;
+  /**
+   * The evidence digest whose pass FINISHED, re-examination of this store's withheld rows
+   * included; null before any pass finished. Published only when that work is done, so an
+   * interrupted pass is resumed, never mistaken for done (audit M-E2).
+   */
+  evidence_digest: string | null;
+  /** The digest of a pass started and not yet finished (absent once it finishes). */
+  attempt_digest?: string;
   federation: string;
   error?: string;
 }
@@ -155,9 +165,15 @@ export async function classifyIndexedSessionsSliced(options: {
   const digest = evidenceDigest(ownership);
   const asOf = () => (options.now?.() ?? new Date()).toISOString();
   const sourceKey = ownership.sourceKey;
-  const base = (state: SessionScopeProgress['state'], pending: number, error?: string): SessionScopeProgress => ({
+  const previous = (() => { try { return readScopeProgress(samsDb); } catch { return null; } })();
+  // Audit M-E2: the digest whose pass finished. Only a finished pass publishes a new one.
+  const settled = previous?.evidence_digest ?? null;
+  const base = (
+    state: SessionScopeProgress['state'], pending: number, finished: boolean, error?: string,
+  ): SessionScopeProgress => ({
     as_of: asOf(), state, pending_sessions: pending, admitted: result.admitted, withheld: result.withheld,
-    source_absent: result.sourceAbsent, reexamined: result.reexamined, evidence_digest: digest,
+    source_absent: result.sourceAbsent, reexamined: result.reexamined,
+    evidence_digest: finished ? digest : settled, ...(!finished && settled !== digest ? { attempt_digest: digest } : {}),
     federation: evidence.federation, ...(error ? { error } : {}),
   });
   const record = async (progress: SessionScopeProgress): Promise<void> => {
@@ -166,12 +182,18 @@ export async function classifyIndexedSessionsSliced(options: {
   };
 
   if (!sourceKey) {
-    await record(base('source_unknown', countUnclassifiedSessions(samsDb)));
+    await record(base('source_unknown', countUnclassifiedSessions(samsDb), false));
     return result;
   }
-  const previous = (() => { try { return readScopeProgress(samsDb); } catch { return null; } })();
+  // Audit M-E1: expected tenure evidence that could not be read decides nothing: no row is
+  // classified, withheld or certified from it; the pass waits for readable evidence.
+  if (evidence.federation === 'error') {
+    await record(base('evidence_unavailable', countUnclassifiedSessions(samsDb), false,
+      'tenure evidence is expected (a federation is selected) but could not be read'));
+    return result;
+  }
   const initial = countUnclassifiedSessions(samsDb);
-  if (initial > 0) await record(base('pending', initial));
+  if (initial > 0) await record(base('pending', initial, false));
   if (result.busyGaveUp) return result;
   await slicer.maybeYield();
 
@@ -209,7 +231,8 @@ export async function classifyIndexedSessionsSliced(options: {
             ORDER BY e.session_id LIMIT ?`,
     },
   ];
-  if (previous?.evidence_digest !== digest) {
+  // Re-examine unless a FINISHED pass already used this evidence (an interrupted one did not).
+  if (settled !== digest) {
     passes.push({
       reexamine: true,
       sql: `SELECT session_id AS id FROM session_index_directories
@@ -235,7 +258,7 @@ export async function classifyIndexedSessionsSliced(options: {
       try {
         facts = readHostFacts(sessionDb, ids);
       } catch (err) {
-        await record(base('source_unreadable', countUnclassifiedSessions(samsDb), err instanceof Error ? err.message : String(err)));
+        await record(base('source_unreadable', countUnclassifiedSessions(samsDb), false, err instanceof Error ? err.message : String(err)));
         return result;
       }
       if (pass.reexamine) result.reexamined += ids.length;
@@ -248,8 +271,9 @@ export async function classifyIndexedSessionsSliced(options: {
     }
   }
 
+  // Both passes finished with this evidence: only now is its digest published as settled.
   const remaining = countUnclassifiedSessions(samsDb);
-  await record(base(remaining > 0 ? 'pending' : 'complete', remaining));
+  await record(base(remaining > 0 ? 'pending' : 'complete', remaining, true));
   return result;
 }
 
@@ -372,7 +396,7 @@ export async function applyGoneLegacyCleanup(
         for (const r of ids) deleteSessionIndexRow(samsDb, r.id, vecAvailable);
         out.deletedRows += ids.length;
         if (ids.length < maxRows) {
-          samsDb.query<void, [string]>('DELETE FROM session_index_directories WHERE session_id = ?').run(sessionId);
+          deleteCatalogRow(samsDb, sessionId);
           out.deletedSessions++;
           done = true;
         }

@@ -111,6 +111,13 @@ export async function runGoneLegacyCleanup(
   const after = planGoneLegacyCleanup(db, stores);
   report.after = { sessions: after.sessions.length, rows: after.rows };
   if (report.applied.deferredBusy) return { ...report, outcome: 'deferred_busy', reason: 'the write lock stayed busy; run the script again' };
+  // Audit S-E2: a store that became unreadable makes the verification plan empty by refusal, not
+  // because nothing remains. Zero remaining is a completion only on a readable re-plan.
+  if (after.unreadable.length > 0) {
+    report.unreadable = after.unreadable;
+    report.after = null;
+    return { ...report, outcome: 'incomplete', reason: 'a bound store could not be read after applying: what remains is unknown; run the script again' };
+  }
   report.outcome = after.sessions.length === 0 ? 'complete' : 'incomplete';
   if (after.sessions.length > 0) report.reason = `${after.sessions.length} planned sessions remain`;
   return report;

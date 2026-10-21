@@ -504,8 +504,11 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // `cp094_session_index_directories`: CREATE-only (the per-session ownership/source catalog,
     // declared by named constant like 11-15) plus the one cursor/run-health reset for the changed
     // indexing domain. Previous pin 0bd05536….
+    // The 2026-10-21 implementation audit (S-E1) then adds one refusal inside migration 16: an
+    // existing catalog with another definition aborts it before the reset (import of the
+    // table-definition comparison). No version, table, index or trigger added. Previous pin 697087f7….
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('697087f7e542ab0e2ab885150dce4603555b750aee9a2dd2563fb356ab34b83f');
+      .toBe('f80e1ae446ac3f09b5dc17bfffdde1bfed0ab8e7e13385ad1f22c301e237aa32');
     // NOTE ON WHAT THIS REGEX CAN AND CANNOT SEE — recorded because the arm's title is now
     // narrower than it sounds. `/version:\s*(\d+)/` matches NUMERIC LITERALS only. Both
     // CP-068 and CP-063 declare their slots as named constants (`version:

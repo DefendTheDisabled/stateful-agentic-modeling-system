@@ -606,6 +606,9 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       sourceKey: sessionSourceKey,
       projectUuid: () => ownRegistration?.projectId ?? null,
       federation: () => federationReadDb ?? federationDb,
+      // Audit M-E1: a selected federation - even one unavailable now - means recorded tenure is
+      // expected; only a disabled or unconfigured federation is the intentional local rule.
+      tenureExpected: () => federation.current.state === 'selected' || federation.current.state === 'unavailable',
     })
     : null;
   const sessionScopeReady = !!(sessionOwnership?.currentKey && sessionOwnership.sourceKey);

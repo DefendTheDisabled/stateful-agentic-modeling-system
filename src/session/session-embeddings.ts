@@ -34,6 +34,7 @@ import { recordVectorAttribution, deleteVectorAttribution } from '../core/schema
 import { samsDebug } from '../core/debug.js';
 import {
   admitSession,
+  deleteCatalogRow,
   directoryCandidateSql,
   ownSessionIdsJson,
   recordCustody,
@@ -1069,6 +1070,12 @@ export interface SessionBatchSliceResult {
   alreadyIndexed: number;
   /** The write lock stayed busy: nothing was done, the page is unchanged (audit S2). */
   busy: boolean;
+  /**
+   * CP-stm-094 audit M-E1: the slice stopped at a candidate whose admission needs tenure
+   * evidence that could not be read. The cursor stays before it (nothing is consumed past an
+   * undecidable session), so the catch-up resumes there once the evidence is readable.
+   */
+  evidenceUnavailable?: boolean;
 }
 
 /** Index rows exist at (session, position): one probe of the embeddings table's unique key. */
@@ -1148,6 +1155,11 @@ export function indexSessionPageSync(options: {
       const head = readMessageHead(sessionDb, candidate.message_id);
       // CP-stm-094 E: admission (directory, tenure, certificate), read inside this transaction.
       const admission = head !== null ? admissionFor(samsDb, sessionDb, head.session_id, ownership, membership) : null;
+      if (admission && !admission.ok && admission.detail === 'evidence_unavailable') {
+        // Audit M-E1: undecidable now, not foreign - stop BEFORE consuming it.
+        result.evidenceUnavailable = true;
+        break;
+      }
       const ours = admission?.ok === true;
       const messageIndex = ours
         ? resolveSessionMessageIndex(sessionDb, head!.session_id, candidate.message_id, indexCache)
@@ -1260,6 +1272,8 @@ export function indexSessionBatchSync(options: {
     samsDebug.warn('session-embeddings', 'indexSessionBatchSync called without session ownership - refusing to index unscoped');
     return empty;
   }
+  // Audit M-E1: expected tenure evidence that cannot be read defers the catch-up (cursor unchanged).
+  if (options.ownership.evidence().federation === 'error') return { ...empty, evidenceUnavailable: true };
   const page = fetchSessionBatchPage({
     sessionDb: options.sessionDb,
     samsDb: options.samsDb,
@@ -2279,7 +2293,7 @@ export function cleanupOrphanedEmbeddings(
         ).all(sessionId);
         // CP-063 §13.1a (I): vector, attribution (unconditionally), keyword row, metadata row.
         for (const row of rowids) deleteSessionIndexRow(samsDb, row.id, vecAvailable);
-        samsDb.query<void, [string]>(`DELETE FROM session_index_directories WHERE session_id = ?`).run(sessionId);
+        deleteCatalogRow(samsDb, sessionId);
         totalDeleted += rowids.length;
         deletedSessions.push(sessionId);
       }
@@ -2470,7 +2484,7 @@ export async function cleanupOrphanedSessionIndexSliced(options: {
           ).all(sessionId, Math.min(chunkRows, txMaxRows - deleted));
           if (rows.length === 0) {
             // CP-stm-094 E5: the record goes last, once no chunk of the session remains.
-            samsDb.query<void, [string]>(`DELETE FROM session_index_directories WHERE session_id = ?`).run(sessionId);
+            deleteCatalogRow(samsDb, sessionId);
             done = true;
             break;
           }

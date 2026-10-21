@@ -13,6 +13,7 @@ import { describe, test, expect } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { resolve } from 'node:path';
 import {
+  admitSession,
   attributeTenure,
   bindSessionSource,
   buildPathOccupancy,
@@ -21,10 +22,15 @@ import {
   directoryKey,
   parseLedgerInstant,
   ProjectLabeler,
+  readCatalogRow,
+  recordCustody,
   sessionSourceKey,
   SessionOwnership,
   type DirectoryPlatform,
 } from '../../src/session/session-directory.js';
+// Namespace access for symbols added by the audit repairs, so this file still loads on older code.
+import * as sessionDirectory from '../../src/session/session-directory.js';
+import { SESSION_INDEX_DIRECTORIES_DDL } from '../../src/core/schema.js';
 
 // ─── Keys ─────────────────────────────────────────────────────
 
@@ -246,13 +252,68 @@ describe('CP-stm-094 E3.1 - X leaves P for Q, then Y first claims P', () => {
     const broken = new Database(':memory:'); // no projects/path_history tables
     try {
       expect(new ProjectLabeler(broken).label(P, at('2026-10-05 00:00:00'))).toBeNull();
-      // Ownership falls back to the current-directory rule and says why.
-      const o = ownership(broken, 'Y', P);
-      expect(o.evidence().federation).toBe('error');
-      expect(kind(o, P, at('2026-10-05 00:00:00'))).toBe('own');
-      expect(kind(o, Q, at('2026-10-05 00:00:00'))).toBe('outside');
     } finally {
       broken.close();
+    }
+  });
+
+  // Audit M-E1 (2026-10-21 implementation review): expected-but-unreadable tenure evidence is
+  // not the intentional local rule. Healthy / intentional-local / failed-ledger, side by side.
+  test('healthy, intentional-local and failed-ledger evidence are three different states', () => {
+    const broken = new Database(':memory:'); // selected handle that cannot supply tenure evidence
+    try {
+      expect(kind(Y, P, at('2026-10-05 00:00:00'))).toBe('withheld:foreign'); // healthy: X's tenure
+      const local = new SessionOwnership({ projectPath: P, sourceKey: SOURCE, projectUuid: () => null, federation: () => null });
+      expect(local.evidence().federation).toBe('unavailable');
+      expect(kind(local, P, at('2026-10-05 00:00:00'))).toBe('own'); // no federation selected: current-directory rule
+      const failed = ownership(broken, 'Y', P);
+      expect(failed.evidence().federation).toBe('error');
+      expect(kind(failed, P, at('2026-10-05 00:00:00'))).toBe('withheld:evidence_unavailable');
+      expect(kind(failed, P, at('2026-10-15 00:00:00'))).toBe('withheld:evidence_unavailable'); // not even its own later time
+      // A selected federation that is unavailable right now (no handle) is expected evidence too.
+      const missing = new SessionOwnership({
+        projectPath: P, sourceKey: SOURCE, projectUuid: () => 'Y', federation: () => null, tenureExpected: () => true,
+      });
+      expect(missing.evidence().federation).toBe('error');
+      expect(kind(missing, P, at('2026-10-15 00:00:00'))).toBe('withheld:evidence_unavailable');
+      // A handle without this project's UUID (identity unresolved) cannot be attributed either.
+      expect(kind(ownership(fed, null, P), P, at('2026-10-15 00:00:00'))).toBe('withheld:evidence_unavailable');
+    } finally {
+      broken.close();
+    }
+  });
+
+  test('a failed read never mints a certificate that later bypasses the recovered attribution', () => {
+    const index = new Database(':memory:');
+    const host = new Database(':memory:');
+    const broken = new Database(':memory:');
+    let ledgerReadable = false;
+    const RETRY_MS = (sessionDirectory as Record<string, unknown>).TENURE_EVIDENCE_RETRY_MS as number;
+    try {
+      index.exec(SESSION_INDEX_DIRECTORIES_DDL);
+      host.exec('CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, time_created INTEGER)');
+      host.prepare('INSERT INTO session VALUES (?, ?, ?)').run('oldX', P, at('2026-10-05 00:00:00'));
+      const healthy = ownership(fed, 'Y', P);
+      expect(admitSession(index, host, 'oldX', healthy)).toEqual({ ok: false, reason: 'withheld', detail: 'foreign' });
+      // The same caller while the selected ledger cannot be read: no admission, so nothing to record.
+      let clock = 0;
+      const flaky = new SessionOwnership({
+        projectPath: P, sourceKey: SOURCE, projectUuid: () => 'Y',
+        federation: () => (ledgerReadable ? fed : broken), now: () => clock,
+      });
+      const during = admitSession(index, host, 'oldX', flaky);
+      expect(during).toEqual({ ok: false, reason: 'withheld', detail: 'evidence_unavailable' });
+      recordCustody(index, 'oldX', during, SOURCE);
+      expect(readCatalogRow(index, 'oldX')).toBeNull();
+      // Recovery: the error read is retried after the interval and the recorded tenure decides.
+      ledgerReadable = true;
+      clock = RETRY_MS - 1;
+      expect(flaky.evidence().federation).toBe('error'); // not yet retried
+      clock = RETRY_MS;
+      expect(flaky.evidence().federation).toBe('available');
+      expect(admitSession(index, host, 'oldX', flaky)).toEqual({ ok: false, reason: 'withheld', detail: 'foreign' });
+    } finally {
+      broken.close(); host.close(); index.close();
     }
   });
 });

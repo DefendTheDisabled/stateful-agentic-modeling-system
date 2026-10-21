@@ -21,6 +21,8 @@
 
 import type { Database } from 'bun:sqlite';
 import { resolve } from 'node:path';
+import { SESSION_INDEX_DIRECTORIES_DDL } from '../core/schema.js';
+import { referenceTableDefinition, storedTableDefinition } from '../core/table-definition.js';
 
 // ─── Directory keys (E1) ───────────────────────────────────────
 
@@ -126,30 +128,63 @@ export function readCatalogRow(samsDb: Database, sessionId: string): SessionCata
   ).get(sessionId);
 }
 
-/** Own certificate plus producing source, replacing a withheld or older record (text-write txn only). */
-export function certifySession(samsDb: Database, sessionId: string, key: string, sourceKey: string): void {
-  samsDb.query<void, [string, string, string]>(`
+/**
+ * CP-stm-094 audit M-E3: the catalog is unique data (an earlier admission may not be
+ * reproducible once its source or former path is gone), so every row it changes advances the
+ * project's backup change detection in the same transaction, like a state write. The counter is
+ * compared, not summed: one bump per changed row is enough, and a no-op changes nothing.
+ */
+function noteCatalogChange(samsDb: Database, changes: number): number {
+  if (changes > 0) {
+    try {
+      samsDb.query<void, []>(
+        "UPDATE project_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), modified_at = datetime('now') WHERE key = 'backup_change_counter'",
+      ).run();
+    } catch (err) {
+      // A bare index-only database (no project_meta) has no backup counter to advance.
+      if (!/no such table: project_meta/.test(err instanceof Error ? err.message : String(err))) throw err;
+    }
+  }
+  return changes;
+}
+
+/**
+ * Own certificate plus producing source, replacing a withheld or older record (text-write txn
+ * only). Returns the rows changed: rewriting identical values changes nothing.
+ */
+export function certifySession(samsDb: Database, sessionId: string, key: string, sourceKey: string): number {
+  return noteCatalogChange(samsDb, samsDb.query<void, [string, string, string]>(`
     INSERT INTO session_index_directories (session_id, directory_key, source_key) VALUES (?, ?, ?)
     ON CONFLICT(session_id) DO UPDATE SET directory_key = excluded.directory_key, source_key = excluded.source_key
-  `).run(sessionId, key, sourceKey);
+      WHERE directory_key IS NOT excluded.directory_key OR source_key IS NOT excluded.source_key
+  `).run(sessionId, key, sourceKey).changes);
 }
 
 /** A committed text write from this store takes custody of an established own session. */
-export function retagSessionSource(samsDb: Database, sessionId: string, sourceKey: string): void {
-  samsDb.query<void, [string, string]>(
-    `UPDATE session_index_directories SET source_key = ? WHERE session_id = ? AND directory_key IS NOT NULL`,
-  ).run(sourceKey, sessionId);
+export function retagSessionSource(samsDb: Database, sessionId: string, sourceKey: string): number {
+  return noteCatalogChange(samsDb, samsDb.query<void, [string, string, string]>(
+    `UPDATE session_index_directories SET source_key = ?
+     WHERE session_id = ? AND directory_key IS NOT NULL AND source_key IS NOT ?`,
+  ).run(sourceKey, sessionId, sourceKey).changes);
 }
 
 /**
  * Classified but not admitted: no certificate. Never downgrades an own certificate. `sourceKey`
  * null = unresolved legacy source (the session is absent from the readable store).
  */
-export function recordWithheldSession(samsDb: Database, sessionId: string, sourceKey: string | null): void {
-  samsDb.query<void, [string, string | null]>(`
+export function recordWithheldSession(samsDb: Database, sessionId: string, sourceKey: string | null): number {
+  return noteCatalogChange(samsDb, samsDb.query<void, [string, string | null]>(`
     INSERT INTO session_index_directories (session_id, directory_key, source_key) VALUES (?, NULL, ?)
-    ON CONFLICT(session_id) DO UPDATE SET source_key = excluded.source_key WHERE directory_key IS NULL
-  `).run(sessionId, sourceKey);
+    ON CONFLICT(session_id) DO UPDATE SET source_key = excluded.source_key
+      WHERE directory_key IS NULL AND source_key IS NOT excluded.source_key
+  `).run(sessionId, sourceKey).changes);
+}
+
+/** Remove a session's record (its last index row is gone), inside the caller's transaction. */
+export function deleteCatalogRow(samsDb: Database, sessionId: string): number {
+  return noteCatalogChange(samsDb, samsDb.query<void, [string]>(
+    'DELETE FROM session_index_directories WHERE session_id = ?',
+  ).run(sessionId).changes);
 }
 
 /**
@@ -167,17 +202,17 @@ export function allOnce<T>(db: Database, sql: string, ...params: Array<string | 
   try { return statement.all(...params) as T[]; } finally { statement.finalize(); }
 }
 
-/** The table exists with the exact three-column STRICT shape this build reads and writes. */
+/**
+ * The table exists with exactly the definition this build reads and writes: three columns,
+ * STRICT, and the certificate-needs-source CHECK. The stored definition is compared with what
+ * SQLite stores for the DDL (audit S-E1), so a non-STRICT copy or one without the CHECK is
+ * `incompatible`, not `present`.
+ */
 export function catalogShape(samsDb: Database): 'present' | 'missing' | 'incompatible' {
-  const row = getOnce<{ sql: string }>(samsDb,
-    `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'session_index_directories'`,
-  );
-  if (!row) return 'missing';
-  const cols = allOnce<{ name: string; type: string; pk: number }>(samsDb,
-    `SELECT name, type, pk FROM pragma_table_info('session_index_directories') ORDER BY cid`,
-  );
-  const shape = cols.map(c => `${c.name}:${c.type}:${c.pk}`).join(',');
-  return shape === 'session_id:TEXT:1,directory_key:TEXT:0,source_key:TEXT:0' ? 'present' : 'incompatible';
+  const stored = storedTableDefinition(samsDb, SESSION_INDEX_DIRECTORIES_TABLE);
+  if (stored === '') return 'missing';
+  return stored === referenceTableDefinition(SESSION_INDEX_DIRECTORIES_DDL, SESSION_INDEX_DIRECTORIES_TABLE)
+    ? 'present' : 'incompatible';
 }
 
 // ─── Recorded tenure (E3.1) ────────────────────────────────────
@@ -211,12 +246,19 @@ function markIncomplete(occ: PathOccupancy, uuid: string): void {
 }
 
 export interface TenureEvidence {
-  /** This project's UUID, or null (no federation / unresolved): current-directory rules only. */
+  /** This project's UUID, or null (no federation / unresolved). */
   projectUuid: string | null;
   currentKey: string | null;
   /** Current plus this UUID's recorded former path keys. */
   ownKeys: ReadonlySet<string>;
   occupancy: ReadonlyMap<string, PathOccupancy>;
+  /**
+   * `available`: the ledger was read for this UUID. `unavailable`: no federation is selected
+   * (intentionally local): the current-directory rule applies. `error`: tenure evidence is
+   * expected (a federation is selected) but could not be established - the ledger is
+   * unavailable or unreadable, or this project's UUID is unresolved. Under `error` nothing new
+   * is admitted (CP-stm-094 audit M-E1); established certificates continue.
+   */
   federation: 'available' | 'unavailable' | 'error';
 }
 
@@ -458,7 +500,11 @@ export function attributeTenure(occ: PathOccupancy, t: number): string | 'ambigu
   return owner;
 }
 
-/** Read the evidence from a federation handle; a read failure is `error`, never "no history". */
+/**
+ * Read the evidence from a federation handle. No handle is intentional local operation
+ * (`unavailable`); a read failure, or a handle without this project's UUID, is `error` - never
+ * "no history" and never the local rule (CP-stm-094 audit M-E1).
+ */
 export function loadTenureEvidence(
   fed: Database | null,
   projectUuid: string | null,
@@ -466,6 +512,7 @@ export function loadTenureEvidence(
   platform: DirectoryPlatform = hostDirectoryPlatform(),
 ): TenureEvidence {
   if (!fed) return buildTenureEvidence([], [], null, currentPath, platform, 'unavailable');
+  if (!projectUuid) return tenureEvidenceError(currentPath, null, platform);
   try {
     const projects = fed.query<LedgerProject, []>(`SELECT id, path, active, created_at FROM projects`).all();
     const moves = fed.query<LedgerMove, []>(
@@ -473,13 +520,21 @@ export function loadTenureEvidence(
     ).all();
     return buildTenureEvidence(projects, moves, projectUuid, currentPath, platform, 'available');
   } catch {
-    return buildTenureEvidence([], [], null, currentPath, platform, 'error');
+    return tenureEvidenceError(currentPath, projectUuid, platform);
   }
 }
 
+/** Expected evidence that could not be established: the current key only, nothing attributable. */
+function tenureEvidenceError(currentPath: string, projectUuid: string | null, platform: DirectoryPlatform): TenureEvidence {
+  return { ...buildTenureEvidence([], [], null, currentPath, platform, 'error'), projectUuid };
+}
+
+/** How long an `error` evidence read is reused before the next admission retries it. */
+export const TENURE_EVIDENCE_RETRY_MS = 30_000;
+
 // ─── Admission (E1/E3.4) ───────────────────────────────────────
 
-export type WithheldReason = 'foreign' | 'ambiguous' | 'unclaimed' | 'unsupported_directory';
+export type WithheldReason = 'foreign' | 'ambiguous' | 'unclaimed' | 'unsupported_directory' | 'evidence_unavailable';
 
 export type Attribution =
   | { kind: 'own'; key: string }
@@ -497,13 +552,22 @@ export interface HostSessionFacts { directory: string | null; time_created: numb
  */
 export class SessionOwnership {
   private cached: TenureEvidence | null = null;
+  private cachedAt = 0;
 
   constructor(private readonly options: {
     projectPath: string;
     sourceKey: string | null;
     projectUuid?: () => string | null;
     federation?: () => Database | null;
+    /**
+     * Whether recorded tenure is expected (a federation is selected, even if it is unavailable
+     * now). Default: a federation handle is present. When expected but the handle is missing,
+     * unreadable or this project's UUID is unresolved, the evidence is `error` (audit M-E1).
+     */
+    tenureExpected?: () => boolean;
     platform?: DirectoryPlatform;
+    /** Test seam: the clock for the `error` retry interval. */
+    now?: () => number;
   }) {}
 
   get platform(): DirectoryPlatform {
@@ -518,21 +582,34 @@ export class SessionOwnership {
     return directoryKey(this.options.projectPath, this.platform);
   }
 
+  /** The cached evidence; an `error` read is retried after {@link TENURE_EVIDENCE_RETRY_MS}. */
   evidence(): TenureEvidence {
-    if (!this.cached) this.refresh();
+    const now = this.options.now?.() ?? Date.now();
+    if (!this.cached || (this.cached.federation === 'error' && now - this.cachedAt >= TENURE_EVIDENCE_RETRY_MS)) this.refresh();
     return this.cached!;
   }
 
   refresh(): TenureEvidence {
+    const path = this.options.projectPath;
     let fed: Database | null = null;
     let uuid: string | null = null;
+    let expected: boolean;
     try {
       fed = this.options.federation?.() ?? null;
       uuid = this.options.projectUuid?.() ?? null;
+      expected = this.options.tenureExpected ? this.options.tenureExpected() : fed !== null;
     } catch {
-      fed = null;
+      // The providers themselves failed: what was expected is unknown, so nothing new is admitted.
+      this.cached = tenureEvidenceError(path, null, this.platform);
+      this.cachedAt = this.options.now?.() ?? Date.now();
+      return this.cached;
     }
-    this.cached = loadTenureEvidence(fed, uuid, this.options.projectPath, this.platform);
+    this.cached = !expected
+      ? buildTenureEvidence([], [], null, path, this.platform, 'unavailable')
+      : fed
+        ? loadTenureEvidence(fed, uuid, path, this.platform)
+        : tenureEvidenceError(path, uuid, this.platform);
+    this.cachedAt = this.options.now?.() ?? Date.now();
     return this.cached;
   }
 
@@ -551,9 +628,12 @@ export class SessionOwnership {
     const key = directoryKey(directory, this.platform);
     if (!key) return { kind: 'withheld', reason: 'unsupported_directory', key: null };
     const evidence = this.evidence();
+    // Audit M-E1: expected evidence that could not be read admits nothing new - not even the
+    // current directory, whose earlier history may belong to another claimant.
+    if (evidence.federation === 'error') return { kind: 'withheld', reason: 'evidence_unavailable', key };
     if (!evidence.ownKeys.has(key)) return { kind: 'outside' };
     if (!evidence.projectUuid) {
-      // No federation evidence: the existing current-directory rule, former paths unknown.
+      // No federation selected: the existing current-directory rule, former paths unknown.
       return key === evidence.currentKey ? { kind: 'own', key } : { kind: 'outside' };
     }
     const occ = evidence.occupancy.get(key);

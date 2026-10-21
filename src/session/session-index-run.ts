@@ -280,8 +280,12 @@ async function runSessionIndex(
       await slicer.maybeYield();
 
       // ── Step 2: batch catch-up, one page fetched and worked through across slices ──
+      // Audit M-E1: with expected tenure evidence unreadable, nothing new can be decided; the
+      // catch-up waits (cursor unchanged) and the run reports it rather than completing.
+      const evidenceUnavailable = 'session tenure evidence unavailable: the catch-up is deferred and its cursor unchanged';
       let page: SessionBatchPage | null = null;
       for (;;) {
+        if (ownership.evidence().federation === 'error') { error = evidenceUnavailable; break; }
         if (!page || page.next >= page.candidates.length) {
           page = fetchSessionBatchPage({
             sessionDb,
@@ -314,6 +318,7 @@ async function runSessionIndex(
           continue;
         }
         backoff.succeeded();
+        if (slice.evidenceUnavailable && slice.consumed === 0) { error = evidenceUnavailable; break; }
         batch.slices++;
         batch.consumed += slice.consumed;
         batch.processed += slice.processed;
