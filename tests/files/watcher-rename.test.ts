@@ -12,7 +12,7 @@
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { applySchema } from '../../src/core/schema.js';
 import { scanFilesystem } from '../../src/files/manifest.js';
@@ -125,7 +125,7 @@ describe('CP-stm-092 P3: rename events on Linux/macOS (real fs.watch)', () => {
 
     writeFileSync(join(project, 'c.md'), '# C\nsecond echo, rewritten in place\n');
     await settle();
-    expect(watcher.pendingDirectoryCount).toBe(0);
+    expect(watcher.pendingDirectoryCount ?? 0).toBe(0); // `?? 0`: a build without the accessor still reaches the content check
     expect(watcher.pendingCount).toBe(1);
     await tick(watcher);
     expect(indexedText('c.md')).toContain('second echo');
@@ -246,6 +246,36 @@ describe('CP-stm-092 P3: the reconcile itself (any platform)', () => {
     expect(watcher.pendingDirectoryCount).toBe(1);
     watcher.stop();
     expect(watcher.pendingDirectoryCount).toBe(0);
+  });
+
+  // Audit S1 (2026-10-21): the reconcile's two statements were left to GC; on Windows the closed
+  // database file then stayed open (rename EBUSY) until a collection. Both are finalized now.
+  // Minimal file-backed manifest, as the audit's probe: only the reconcile's own statements run.
+  test('a reconcile leaves no statement open: its file-backed database renames at once after close, without GC (discriminates on Windows)', async () => {
+    const dir = createIsolatedTestDir('files-watcher-release-');
+    const dbPath = join(dir, 'manifest.db');
+    const fileDb = new Database(dbPath);
+    try {
+      fileDb.exec('PRAGMA journal_mode = WAL; CREATE TABLE project_file_manifest (file_path TEXT PRIMARY KEY, file_mtime REAL, file_size INTEGER)');
+      writeFileSync(join(project, 'same.md'), 'unchanged');
+      const st = statSync(join(project, 'same.md'));
+      fileDb.exec(`INSERT INTO project_file_manifest VALUES ('same.md', ${st.mtimeMs / 1000}, ${st.size})`);
+      const watcher = new FileWatcher({
+        db: fileDb, projectPath: project, excludePatterns: [], includePatterns: ['**/*.md'], codeExtensions: [],
+        debounceMs: 1, embeddingProvider: null, categorySuffixes: {}, authorityPatterns: {}, renameReconcile: true,
+      });
+      (watcher as unknown as { handleEvent(n: string, t?: string): void }).handleEvent('.same.md.tmp', 'rename');
+      await Bun.sleep(5);
+      watcher.processQuietFiles();
+      expect(watcher.lastReconcileTick.directories).toBe(1);
+      expect(watcher.pendingCount).toBe(0); // unchanged: both statements ran (row lookup and directory rows)
+      watcher.stop();
+    } finally {
+      fileDb.close();
+    }
+    renameSync(dbPath, `${dbPath}.moved`);
+    expect(existsSync(`${dbPath}.moved`)).toBe(true);
+    rmSync(dir, { recursive: true, force: true });
   });
 
   test('a size/mtime-preserving replacement is not seen by the reconcile (declared residual)', async () => {

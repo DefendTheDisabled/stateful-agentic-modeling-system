@@ -81,6 +81,34 @@ describe('CP-stm-092 P4: another listener owns the outcome', () => {
   });
 });
 
+// Audit M1 (2026-10-21): a `once` listener is removed just before it is called, and an ordinary
+// listener may remove itself; when either ran BEFORE SAMS in the same delivery, a count taken at
+// SAMS's turn no longer showed it, and SAMS cleaned up and exited although the host had handled
+// the signal and chosen to continue. SAMS's handler is now prepended, so it decides first.
+describe('CP-stm-092 P4 (audit M1): a foreign listener owns the outcome in either registration order', () => {
+  const kinds = ['on', 'once', 'self'] as const;
+  for (const kind of kinds) {
+    for (const order of ['before', 'after'] as const) {
+      const expected = ['independent:true', 'entries:2', `listeners:${order === 'before' ? 2 : 1}`, 'foreign', 'still-running'];
+      test(`${kind} listener registered ${order} SAMS (emitted SIGINT, any platform): SAMS does nothing; the process continues`, () => {
+        const r = runChild(['SIGINT', `--foreign=${kind}-${order}`, '--emit']);
+        expect(r.lines).toEqual(expected);
+        expect(r.exitCode).toBe(7);
+      });
+      test.skipIf(!posix)(`${kind} listener registered ${order} SAMS (real SIGTERM): SAMS does nothing; the process continues`, () => {
+        const r = runChild(['SIGTERM', `--foreign=${kind}-${order}`]);
+        expect(r.lines).toEqual(expected);
+        expect(r.exitCode).toBe(7);
+      });
+    }
+  }
+
+  test('RESIDUAL (documents it; not a pass): a self-removing listener PREPENDED after SAMS installed runs first, unseen, and SAMS then treats the signal as its own', () => {
+    const r = runChild(['SIGINT', '--foreign=prepend-once-after', '--emit']);
+    expect(r.lines).toEqual(['independent:true', 'entries:2', 'listeners:1', 'foreign', 'cleanup:A', 'cleanup:B']);
+  });
+});
+
 describe('CP-stm-092 P4: shutdownPlugin', () => {
   function fakeState(flush: () => void) {
     const calls: string[] = [];

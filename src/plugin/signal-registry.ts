@@ -11,6 +11,13 @@
  * - If any other listener exists (the host, another plugin), SAMS returns: the host owns the
  *   outcome. SAMS's shutdown work is then skipped if the process ends, as on other host-driven
  *   exits; no durable state depends on it (CP-stm-092 4 P4 residual).
+ *   SAMS's handler is PREPENDED, so it decides before any other listener of that delivery runs.
+ *   EventEmitter removes a `once` listener just before calling it, and an ordinary listener may
+ *   remove itself, so a count taken after them misses a listener that has already handled this
+ *   very signal (and may have chosen to keep the process running). Listeners added with `on` or
+ *   `once` at any time, and listeners prepended before SAMS installed, are therefore all seen.
+ *   Residual: a listener another party prepends AFTER SAMS installed, and that removes itself
+ *   before SAMS's turn (`prependOnceListener`, or self-removal), is not seen.
  * - Otherwise every registered cleanup runs, each in its own `try`, then SAMS removes its listeners
  *   and ends the process the platform's ordinary way: re-raising the signal on POSIX (killed by
  *   the signal, status 128+n), `process.exit(0)` on Windows as before.
@@ -64,7 +71,8 @@ function signalRegistry(): SignalRegistry | null {
 function installHandlers(registry: SignalRegistry): void {
   const handlers = new Map<TerminationSignal, () => void>();
   const onSignal = (signal: TerminationSignal): void => {
-    // Another listener (the host or another plugin) owns the outcome.
+    // Another listener (the host or another plugin) owns the outcome. This handler runs first in
+    // the delivery (prepended below), so every other listener of it is still registered here.
     if (process.listenerCount(signal) > 1) return;
     for (const entry of [...registry.entries]) {
       try {
@@ -88,7 +96,7 @@ function installHandlers(registry: SignalRegistry): void {
   for (const sig of SIGNALS) {
     const handler = () => onSignal(sig);
     handlers.set(sig, handler);
-    process.on(sig, handler);
+    process.prependListener(sig, handler);
   }
   registry.installed = true;
 }

@@ -7,10 +7,15 @@
  * The parent reads the printed lines and this process's exit status.
  *
  * Usage: bun signal-child.ts <SIGINT|SIGTERM> [--throw-first] [--other-listener] [--emit] [--churn]
+ *                            [--foreign=<on|once|self|prepend-once>-<before|after>]
  *   --throw-first     the first cleanup throws after printing
  *   --other-listener  another listener (standing for the host) is added before the signal
  *   --emit            deliver by process.emit (the Windows entry) instead of process.kill
  *   --churn           register and deregister 50 extra entries first (instance reloads)
+ *   --foreign=K-O     a foreign listener that prints 'foreign' and lets the process continue,
+ *                     registered before SAMS installs its handlers (O=before) or after (O=after):
+ *                     K=on persistent, once `process.once`, self removes itself when called,
+ *                     prepend-once `process.prependOnceListener` (audit M1 matrix; CP-stm-092 P4)
  */
 
 import { cpSync, existsSync, mkdtempSync } from 'node:fs';
@@ -35,6 +40,18 @@ const [a, b] = await Promise.all(roots.map(root =>
   import(pathToFileURL(join(root, 'src', 'plugin', 'signal-registry.ts')).href))) as [Registry, Registry];
 out(`independent:${a.registerSignalCleanup !== b.registerSignalCleanup}`);
 
+const foreign = flags.find(flag => flag.startsWith('--foreign='))?.slice('--foreign='.length);
+const addForeign = (kind: string): void => {
+  const host = () => out('foreign');
+  if (kind === 'on') process.on(signal, host);
+  else if (kind === 'once') process.once(signal, host);
+  else if (kind === 'self') process.on(signal, function listener() { process.off(signal, listener); host(); });
+  else if (kind === 'prepend-once') process.prependOnceListener(signal, host);
+  else throw new Error(`unknown foreign listener kind ${kind}`);
+};
+const [foreignKind, foreignOrder] = foreign ? [foreign.slice(0, foreign.lastIndexOf('-')), foreign.slice(foreign.lastIndexOf('-') + 1)] : [];
+if (foreignKind && foreignOrder === 'before') addForeign(foreignKind);
+
 if (has('--churn')) {
   for (let i = 0; i < 50; i++) (i % 2 === 0 ? a : b).registerSignalCleanup(() => out('stale-cleanup'))();
 }
@@ -48,6 +65,7 @@ const record = (globalThis as unknown as Record<symbol, { entries: Set<unknown>;
 out(`entries:${record.entries.size}`);
 out(`listeners:${process.listenerCount(signal)}`);
 if (has('--other-listener')) process.on(signal, () => out('other-listener'));
+if (foreignKind && foreignOrder === 'after') addForeign(foreignKind);
 
 setTimeout(() => { out('still-running'); process.exit(7); }, 700);
 if (has('--emit')) process.emit(signal as never);

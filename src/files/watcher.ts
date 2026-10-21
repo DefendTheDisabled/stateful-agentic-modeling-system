@@ -347,19 +347,30 @@ export class FileWatcher {
       return;
     }
     const present = new Set(candidates);
+    // Both statements are finalized here, error paths included: an unfinalized bun:sqlite
+    // statement keeps its native resources (and, on Windows, the database file) until GC.
     const rowFor = this.db.prepare('SELECT file_mtime, file_size FROM project_file_manifest WHERE file_path = ?');
-    for (const relPath of candidates) {
-      let stat: { mtimeMs: number; size: number };
-      try { stat = statSync(join(this.projectPath, relPath)); } catch { continue; }
-      const row = rowFor.get(relPath) as { file_mtime: number; file_size: number } | null;
-      if (row && row.file_mtime === stat.mtimeMs / 1000 && row.file_size === stat.size) continue;
-      if (!this.dirtyFiles.has(relPath)) this.queueFile(relPath);
+    try {
+      for (const relPath of candidates) {
+        let stat: { mtimeMs: number; size: number };
+        try { stat = statSync(join(this.projectPath, relPath)); } catch { continue; }
+        const row = rowFor.get(relPath) as { file_mtime: number; file_size: number } | null;
+        if (row && row.file_mtime === stat.mtimeMs / 1000 && row.file_size === stat.size) continue;
+        if (!this.dirtyFiles.has(relPath)) this.queueFile(relPath);
+      }
+    } finally {
+      rowFor.finalize();
     }
     // Manifest rows directly inside `dir`: a '/'-free remainder after the 'dir/' prefix.
-    const rows = (dir === ''
-      ? this.db.prepare("SELECT file_path FROM project_file_manifest WHERE instr(file_path, '/') = 0").all()
-      : this.db.prepare('SELECT file_path FROM project_file_manifest WHERE file_path >= ? AND file_path < ?')
-        .all(dir + '/', dir + '0')) as { file_path: string }[];
+    const inDir = dir === ''
+      ? this.db.prepare("SELECT file_path FROM project_file_manifest WHERE instr(file_path, '/') = 0")
+      : this.db.prepare('SELECT file_path FROM project_file_manifest WHERE file_path >= ? AND file_path < ?');
+    let rows: { file_path: string }[];
+    try {
+      rows = (dir === '' ? inDir.all() : inDir.all(dir + '/', dir + '0')) as { file_path: string }[];
+    } finally {
+      inDir.finalize();
+    }
     for (const { file_path: relPath } of rows) {
       if (dir !== '' && relPath.slice(dir.length + 1).includes('/')) continue;
       if (present.has(relPath) || existsSync(join(this.projectPath, relPath))) continue;
