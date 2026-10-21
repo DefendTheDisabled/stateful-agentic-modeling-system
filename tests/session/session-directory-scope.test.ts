@@ -363,6 +363,34 @@ describe('CP-stm-094 E4 - search scope is applied before LIMIT / k', () => {
       expect(r.scope).toEqual(expect.objectContaining({ variant, allOwn: variant !== 'filter' }));
     }
   });
+
+  // G-E on state-model's real index: a bare `rowid IN (eligible)` beside MATCH was handed to FTS5 as a
+  // rowid constraint (plan `INDEX 32:=M3`), one FTS lookup per eligible row: 7.4 s per keyword search.
+  test('keyword scope filters after MATCH; no arm hands FTS5 a rowid constraint', async () => {
+    const captured: string[] = [];
+    const spy = new Proxy(samsDb, {
+      get(target, prop) {
+        if (prop === 'query') return (sql: string) => { captured.push(sql); return target.query(sql); };
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }) as Database;
+    for (const variant of ['filter', 'boundary', 'overfetch'] as const) {
+      for (const sessionId of [undefined, 'ses_own']) {
+        captured.length = 0;
+        const { results } = await sessionSearchDetailed(sessionDb, spy, null,
+          { query: QUERY, limit: 1, ...(sessionId ? { session_id: sessionId } : {}) }, undefined, { allOwnVariant: variant });
+        expect(results.length).toBe(1);
+        const fts = captured.filter(sql => sql.includes('FROM session_content_fts') && sql.includes('MATCH'));
+        expect(fts).toHaveLength(1);
+        const slots = (fts[0]!.match(/\?/g) ?? []).length;
+        const plan = samsDb.query(`EXPLAIN QUERY PLAN ${fts[0]}`).all(...Array(slots).fill(null) as never[]) as Array<{ detail: string }>;
+        const virtual = plan.map(p => p.detail).filter(d => d.includes('VIRTUAL TABLE'));
+        expect(virtual).toHaveLength(1);
+        expect(virtual[0]).not.toMatch(/INDEX \d+:=/);
+      }
+    }
+  });
 });
 
 // ─── E4: transient wrapper ─────────────────────────────────────

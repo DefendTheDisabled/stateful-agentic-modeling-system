@@ -926,8 +926,18 @@ export async function sessionSearchDetailed(
       if (sanitizedQuery) {
         const ftsParams: (string | number)[] = [sanitizedQuery];
         let scopeClause = '';
-        if (eligible) {
-          scopeClause = `AND rowid IN (${eligible})`;
+        // The FTS form of the same eligible set, applied after MATCH and before LIMIT. A bare
+        // `rowid IN (subquery)` is offered to FTS5 as a rowid constraint and costs one FTS lookup per
+        // eligible row (7.4 s per keyword search on state-model's 80,565-row index, CP-stm-094 G-E);
+        // the leading `+` keeps it a filter. `filter`: a certified session (the FTS row's own
+        // session_id, written with its metadata row) and a live metadata row; `boundary`: a live
+        // metadata row. The metadata lookup below re-checks the certificate for `filter`.
+        const liveRow = `+rowid IN (SELECT id FROM session_message_embeddings${params.session_id ? ' WHERE session_id = ?' : ''})`;
+        if (variant === 'filter') {
+          scopeClause = `AND session_id IN (SELECT session_id FROM session_index_directories WHERE directory_key IS NOT NULL) AND ${liveRow}`;
+          if (params.session_id) ftsParams.push(params.session_id);
+        } else if (variant === 'boundary') {
+          scopeClause = `AND ${liveRow}`;
           if (params.session_id) ftsParams.push(params.session_id);
         } else if (params.session_id) {
           scopeClause = 'AND session_id = ?';
@@ -1073,10 +1083,14 @@ export async function sessionSearchDetailed(
       for (const hit of ftsHits.values()) candidateRowids.add(hit.rowid);
       for (const hit of vecHits.values()) candidateRowids.add(hit.rowid);
 
+      // `filter` (mixed scope): the certificate is re-checked on the metadata row itself, so the
+      // FTS row's session_id is never the only scope evidence for a returned hit.
       const metaRows = samsDb.query<EmbeddingMetaRow, [string]>(
         `SELECT id, session_id, message_index, chunk_index, role, content_preview
          FROM session_message_embeddings
-         WHERE id IN (SELECT value FROM json_each(?))`
+         WHERE id IN (SELECT value FROM json_each(?))${variant === 'filter' ? `
+           AND EXISTS (SELECT 1 FROM session_index_directories d
+             WHERE d.session_id = session_message_embeddings.session_id AND d.directory_key IS NOT NULL)` : ''}`
       ).all(JSON.stringify(Array.from(candidateRowids)));
 
       const metaByKey = new Map<string, EmbeddingMetaRow>();
