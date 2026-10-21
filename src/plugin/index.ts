@@ -22,7 +22,7 @@ import {
   loadExtensions,
 } from '../core/database.js';
 import { isSqliteBusy, withShortBusyWait } from '../core/short-busy.js';
-import { applySchema, applyVecSchema } from '../core/schema.js';
+import { applySchema, applyVecSchema, ensureIndexTables } from '../core/schema.js';
 import { initializeProjectDatabase } from '../core/migrations.js';
 import {
   openFederation, openFederationReadonly, registerProject, deactivateStaleProjects, closeCachedTargetDbs, federationPathKey,
@@ -318,8 +318,10 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // db: writes embeddings to vec0 (backfill, write pipeline)
   // readDb: reads vec0 for search queries (hybrid search, file_search)
   const { vecLoaded } = loadExtensions(internalDb);
+  let dbVecLoaded = false;
   if (vecLoaded) {
     const { vecLoaded: dbLoaded } = loadExtensions(db);
+    dbVecLoaded = dbLoaded;
     const { vecLoaded: readLoaded } = loadExtensions(readDb);
     if (!dbLoaded || !readLoaded) {
       samsDebug.error('plugin', 'sqlite-vec failed on write/read connections', { dbLoaded, readLoaded });
@@ -327,16 +329,49 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   }
   samsDebug.info('plugin', 'Extensions loaded', { vecAvailable: vecLoaded });
 
+  // ─── CP-stm-086 B1: re-create index tables a restored database lacks ───
+  // A backup copy drops the session- and file-index tables, and only migration 1 creates them; an
+  // older backup (stamps 1-2) even fails migration 3, which names project_files. So this runs
+  // BEFORE the migrations, on an existing database only. An ordinary start reads sqlite_master
+  // once and writes nothing. After a restore, one write transaction re-creates the missing
+  // indexes (and a retained vector table of theirs, empty) and resets the session cursor, so the
+  // background run re-indexes all history and the file index rescans. Without sqlite-vec on this
+  // connection an index whose vector table survived is deferred to a window that has it.
+  const ensuredIndexes = ensureIndexTables(db, { vecLoaded: dbVecLoaded });
+  if (ensuredIndexes.outcome === 'recreated' || ensuredIndexes.outcome === 'deferred') {
+    samsDebug.warn('plugin', 'Index tables re-created or deferred (restored database?); session and file indexes rebuild in the background', {
+      created: ensuredIndexes.created,
+      deferred: ensuredIndexes.deferred,
+      dropped: ensuredIndexes.dropped,
+      vectorTablesRecreated: ensuredIndexes.vectorTablesRecreated,
+      sessionIndexReset: ensuredIndexes.sessionIndexReset,
+    });
+  } else if (ensuredIndexes.outcome === 'failed') {
+    samsDebug.warn('plugin', 'Index table check failed; session and file indexing stay unavailable until a later start', {
+      error: ensuredIndexes.error,
+    });
+  }
   // ─── Run migrations (sets page_size if fresh) ──
   const { migrationResult } = initializeProjectDatabase(db);
   if (!migrationResult.success) {
-    samsDebug.error('plugin', 'Migration failed', { error: migrationResult.error });
+    samsDebug.error('plugin', 'Migration failed', { error: migrationResult.error, deferredIndexTables: ensuredIndexes.deferred });
     try { db.close(); } catch { /* ignore close failure during abort */ }
     try { readDb.close(); } catch { /* ignore close failure during abort */ }
     try { internalDb.close(); } catch { /* ignore close failure during abort */ }
+    // GPT stage-B code audit B-F03: an older restored backup (stamps 1-2) that kept its vector
+    // tables, opened without sqlite-vec, defers its index tables above, and a later migration that
+    // names one of them (migration 3: project_files) then fails. Say what to do instead of a bare
+    // "no such table". Startup still fails closed: no stamp is bypassed, and no metadata table is
+    // created over a retained vector table.
+    const detail = ensuredIndexes.deferred.length > 0
+      ? `this restored database needs a window with sqlite-vec to rebuild its index tables `
+        + `(${ensuredIndexes.deferred.join(', ')}) before its migrations can finish: they kept vector tables, `
+        + `and sqlite-vec did not load in this window. Start SAMS where sqlite-vec loads; that window `
+        + `rebuilds the tables and completes the migrations. (Migration error: ${migrationResult.error})`
+      : migrationResult.error;
     throw new SAMSError(
       'MIGRATION_FAILED',
-      `SAMS database migration failed for ${dbPath}: ${migrationResult.error}`,
+      `SAMS database migration failed for ${dbPath}: ${detail}`,
     );
   } else {
     samsDebug.debug('plugin', 'Migrations applied', { version: migrationResult.current_version, applied: migrationResult.applied });
@@ -601,7 +636,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
 
       // CP-stm-086 D12/D7: start the background run (sliced batch catch-up, then the pending
       // drain) and await nothing. It replaces the former synchronous batch loop and the
-      // CP-059 reconciliation call here (D16: reconciliation is off until stage B).
+      // CP-059 reconciliation is retired (CP-stm-086 B4); nothing replaces it in a window.
       setTimeout(() => {
         const started = sessionIndexRunner.start('startup');
         if (started === 'skipped_no_project_id') {

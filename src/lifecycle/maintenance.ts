@@ -290,7 +290,7 @@ export async function runProgrammaticMaintenance(
             // CP-stm-086 D7: start the session-index background run (or find it running)
             // and return. Nothing here awaits session work: the batch catch-up and its
             // embedding drain run sliced in the background on the background provider the
-            // starter was bound to. Reconciliation is not called (D16).
+            // starter was bound to. CP-059 reconciliation is retired (CP-stm-086 B4).
             const started = options.startSessionIndexRun('maintenance');
             tasksRun.push(`session_indexing_backfill:${started}`);
             sessionRunStarted = started === 'background_started';

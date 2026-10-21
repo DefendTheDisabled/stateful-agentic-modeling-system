@@ -14,7 +14,6 @@ import {
   readSessionBatchCursor,
   embedPendingChunks,
   drainPendingSessionEmbeddings,
-  reconcileMissingSessionMessages,
   cleanupOrphanedSessionIndexSliced,
   indexSessionPart,
   SESSION_EMBEDDING_CURSOR_KEY,
@@ -463,11 +462,14 @@ describe('CP-stm-086 D12/D6 — the background run is sliced and keeps the threa
     cleanupDb(samsDb);
   });
 
-  test('CALIBRATION — the unchanged reconciliation blocks the thread for the whole scan', async () => {
-    const { maxGapMs } = await measureTickGaps(() => reconcileMissingSessionMessages({
-      sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN,
-      batchSize: total, scanLimit: total,
-    }));
+  test('CALIBRATION — the tick-gap instrument sees a synchronous block of known length', async () => {
+    // CP-stm-086 B4: the former subject, the retired reconciliation's whole-history scan, is gone, and
+    // stage A made an unsliced batch pass over this fixture too fast (~80 ms) to serve as a known block.
+    // The instrument is calibrated on a 250 ms synchronous block instead: it must report it.
+    const { maxGapMs } = await measureTickGaps(async () => {
+      const until = performance.now() + 250;
+      while (performance.now() < until) { /* hold the thread */ }
+    });
     expect(maxGapMs).toBeGreaterThan(150);
   });
 
@@ -487,7 +489,7 @@ describe('CP-stm-086 D12/D6 — the background run is sliced and keeps the threa
     expect(summary.batch.slices).toBeGreaterThan(1);
     // Audit S1: one fetch per page (512), plus the final empty fetch.
     expect(summary.batch.fetches).toBeLessThanOrEqual(Math.ceil(total / 512) + 1);
-    // Responsiveness: no gap near the reconciliation block above; bounded by ~a slice.
+    // Responsiveness: no gap near the calibrated block above; bounded by ~a slice.
     expect(maxGapMs).toBeLessThan(100);
     expect(ticks).toBeGreaterThan(10);
     // Duty cycle: rest ≥ work (timer granularity allowance).

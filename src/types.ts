@@ -1476,23 +1476,39 @@ export interface StateReplacementInfo {
   current_successor: string | null;
 }
 export interface StatusInput { projects?: string[] }
+/** A recorded session-index run summary as `sams_status` projects it (CP-stm-086). */
+export type SessionIndexRunHealth = 'unknown' | {
+  trigger: 'startup' | 'maintenance' | 'on_demand' | 'unknown'; steps: 'full' | 'cleanup_only' | 'unknown';
+  /** Normalized UTC timestamp, or the literal 'unknown'. */
+  finished_at: string; outcome: 'complete' | 'error' | 'deferred_busy';
+  drain: { ran: true; write_failed: boolean; claims_stranded: number }
+    | { ran: false; write_failed: 'not run'; claims_stranded: 'not run' };
+  /** Normal partial-run scope, not an anomaly or a reconstruction of an earlier full run. */
+  observation?: string;
+};
 export interface ProjectStatusReport {
   identity: { name: string; uuid: string | null; path: string; registry_match: unknown };
   state_entries: { by_embedding_status: Record<string, number>; complete_without_vector: number | 'unknown'; vector_error?: string;
     session_numbers_ahead: number | 'unknown'; session_numbers_error?: string };
   maintenance: Record<string, unknown> | 'no record';
   session_index: {
-    session_embedding_cursor: string | null; session_reconciliation_cursor: string | null; by_embedding_status: Record<string, number>;
-    /** Recorded last-run health, not a claim about a run currently in progress. */
-    last_run: 'unknown' | {
-      trigger: 'startup' | 'maintenance' | 'on_demand' | 'unknown'; steps: 'full' | 'cleanup_only' | 'unknown';
-      /** Normalized UTC timestamp, or the literal 'unknown'. */
-      finished_at: string; outcome: 'complete' | 'error' | 'deferred_busy';
-      drain: { ran: true; write_failed: boolean; claims_stranded: number }
-        | { ran: false; write_failed: 'not run'; claims_stranded: 'not run' };
-      /** Normal partial-run scope, not an anomaly or a reconstruction of an earlier full run. */
-      observation?: string;
-    };
+    session_embedding_cursor: string | null; by_embedding_status: Record<string, number>;
+    /** Recorded health of the last run of any kind, not a claim about a run currently in progress. */
+    last_run: SessionIndexRunHealth;
+    /**
+     * CP-stm-086 B3: the last FULL run's own health (`project_meta.session_index_last_full_run`,
+     * written only by full runs), so a later cleanup-only run cannot hide its failure.
+     */
+    last_full_run: SessionIndexRunHealth;
+  };
+  /**
+   * CP-stm-086 B1: the last time startup re-created (or deferred) the regenerable index tables
+   * after a restore, from `project_meta.index_tables_recreated`: an event record, not proof the
+   * rebuild finished. `session_rebuild` is `in_progress` until a full run completes after it.
+   */
+  index_tables_recreated: 'none' | 'unknown' | {
+    at: string; created: string[]; deferred: string[]; session_index_reset: boolean;
+    session_rebuild: 'in_progress' | 'completed' | 'not_reset';
   };
   notifications: Record<string, unknown>;
   curation: CurationReport;
