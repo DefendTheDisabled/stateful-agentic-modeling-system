@@ -77,7 +77,7 @@ function rawInsert(db: Database, entryId: string, content: string): number {
 describe('CP-087 installation and guard', () => {
   test('migration 15 installs hooks whose stored SQL is exactly the guard constants; a fresh project is immediately ready', () => {
     const { db } = project();
-    expect(getMigrationManifest().slice(-2)).toEqual([{ version: 14, name: 'cp087_search_observations' }, { version: 15, name: 'cp087_search_coverage' }]);
+    expect(getMigrationManifest().filter(m => m.version === 14 || m.version === 15)).toEqual([{ version: 14, name: 'cp087_search_observations' }, { version: 15, name: 'cp087_search_coverage' }]); // CP-stm-094 E adds 16 after them
     for (const [name, sql] of Object.entries(SEARCH_COVERAGE_TRIGGERS)) {
       expect(db.query<{ sql: string }, [string]>("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?").get(name)!.sql).toBe(sql);
     }

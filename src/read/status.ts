@@ -1,6 +1,8 @@
 /** CP-stm-084: on-demand integrity/curation observations, with no repair or consumption. */
 import type { Database } from 'bun:sqlite';
-import type { EmbeddingProvider, StatusInput, ProjectStatusReport, SessionIndexRunHealth } from '../types.js';
+import type { EmbeddingProvider, StatusInput, ProjectStatusReport, SessionIndexRunHealth, SessionScopeStatus } from '../types.js';
+import { catalogShape, getOnce } from '../session/session-directory.js';
+import { countUnclassifiedSessions, readScopeProgress } from '../session/session-classification.js';
 import { ENTRY_TYPES } from '../types.js';
 import { MAINTENANCE_INTERVAL } from '../constants.js';
 import { startFitStatus } from '../injection/start-fit.js';
@@ -35,6 +37,8 @@ const active = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 // Maintenance records these skip/deferral outcomes in tasks_run, not just tasks_skipped.
 const sessionBackfillSkipMarkers = new Set([
   'session_indexing_backfill:skipped_v2_suspected',
+  'session_indexing_backfill:skipped_no_session_scope',
+  // Recorded by pre-CP-stm-094 windows sharing this database; still a skip.
   'session_indexing_backfill:skipped_no_project_id',
   'session_indexing_backfill:deferred_state_queue',
   'session_indexing_backfill:skipped_no_session_db',
@@ -213,6 +217,42 @@ export async function getStatus(deps: StatusDeps, input: StatusInput): Promise<{
   return { projects };
 }
 
+/**
+ * CP-stm-094 E3/E5: the session-history scope of this database - own (certified), withheld
+ * (classified, not admitted), source-absent legacy (awaiting the one-time census-bound plan) and
+ * unclassified indexed sessions, plus the recorded classification progress. Counts only: no
+ * store addresses. A read failure is `unknown`, never zero.
+ */
+function sessionScopeStatus(db: Database, anomalies: string[]): SessionScopeStatus {
+  try {
+    const shape = catalogShape(db);
+    if (shape !== 'present') {
+      anomalies.push(`Session ownership catalog ${shape}: session list/search scope unavailable for this project`);
+      return { catalog: shape };
+    }
+    const counts = getOnce<{ own: number; withheld: number; source_absent: number }>(db, `
+      SELECT
+        (SELECT COUNT(*) FROM session_index_directories WHERE directory_key IS NOT NULL) AS own,
+        (SELECT COUNT(*) FROM session_index_directories WHERE directory_key IS NULL AND source_key IS NOT NULL) AS withheld,
+        (SELECT COUNT(*) FROM session_index_directories WHERE directory_key IS NULL AND source_key IS NULL) AS source_absent`)!;
+    const unclassified = countUnclassifiedSessions(db);
+    let progress: Record<string, unknown> | 'no record' | 'unknown';
+    try {
+      const recorded = readScopeProgress(db);
+      progress = recorded ? { ...recorded } : 'no record';
+    } catch {
+      progress = 'unknown';
+      anomalies.push('Session scope classification record unreadable');
+    }
+    return {
+      catalog: 'present', own_sessions: counts.own, withheld_sessions: counts.withheld,
+      source_absent_legacy_sessions: counts.source_absent, unclassified_sessions: unclassified, progress,
+    };
+  } catch (error) {
+    return { catalog: 'unknown', error: message(error) };
+  }
+}
+
 async function reportProject(db: Database, deps: StatusDeps, local: boolean, registry?: RegisteredReadProject, registryError?: string): Promise<ProjectStatusReport> {
   // Bun 1.3.14 close() finalizes only 20 cached query texts (remote status uses 17); growth past 20 needs explicit finalization.
   const rows = db.query<{ key: string; value: string; modified_at: string }, []>('SELECT key, value, modified_at FROM project_meta').all();
@@ -324,7 +364,7 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
       session_numbers_ahead: sessionNumbersAhead, ...(sessionNumbersError ? { session_numbers_error: sessionNumbersError } : {}) },
     maintenance, session_index: { session_embedding_cursor: value('session_embedding_cursor'),
       by_embedding_status: sessionCounts, last_run: lastRun,
-      last_full_run: lastFullRun },
+      last_full_run: lastFullRun, scope: sessionScopeStatus(db, anomalies) },
     index_tables_recreated: recreated,
     notifications, curation: await getMaintenanceCandidates(db), anomalies,
     search: searchStatus(db, local, anomalies),

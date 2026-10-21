@@ -76,6 +76,7 @@ import { createOpenCodeTools } from './tools.js';
 import { createWriteToolConfigHook } from './config-hook.js';
 import { installTemplates, logInstallResults, resolveOpenCodeConfigDir } from './installer.js';
 import { indexSessionPart, createRealtimeIndexGate, createSessionIndexRunner, resolveOpenCodeProjectId, resolveOpenCodeDbPath, getLatestUserAgent, getSessionParentStatus } from '../session/index.js';
+import { bindSessionSource, SessionOwnership } from '../session/session-directory.js';
 import type { SessionIndexRunner } from '../session/index.js';
 import { createOwnerToken, releaseSingleFlightOwner } from '../core/single-flight-registry.js';
 import { backfillStateEntryEmbeddings, reconcileStateEntryEmbeddingStatus } from '../lifecycle/state-entry-backfill.js';
@@ -138,6 +139,11 @@ export interface SAMSPluginState {
   sessionDb: Database | null;
   /** OpenCode project ID for session scoping (CP-040) */
   opencodeProjectId: string | null;
+  /**
+   * CP-stm-094 E: session ownership - start directory, actual session store and recorded tenure.
+   * Scopes indexing, cleanup and the default/named session list/search. Null without a session DB.
+   */
+  sessionOwnership: SessionOwnership | null;
   /** Session manager */
   sessionManager: SessionManager;
   /** Message handler */
@@ -557,6 +563,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // ⚠ Session tools degrade to "session database not found" if unavailable
   let sessionDbPath: string | null = null;
   let sessionDb: Database | null = null;
+  let sessionSourceKey: string | null = null;
   // Align-B: honor OPENCODE_DB (via resolveOpenCodeDbPath) so SAMS reads the SAME
   // session DB the host writes — critical for the isolated v1.17.11 staging build
   // (OPENCODE_DB → opencode-migration.db) and correct at cutover (canonical opencode.db).
@@ -567,6 +574,8 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       sessionDb.exec('PRAGMA query_only = ON');
       sessionDb.exec('PRAGMA busy_timeout = 2000');
       sessionDbPath = candidatePath;
+      // CP-stm-094 E2: the actual store address, captured at THIS open.
+      sessionSourceKey = bindSessionSource(sessionDb, candidatePath);
       samsDebug.info('plugin', 'OpenCode session DB opened', { sessionDbPath, opencodeDbOverride: Boolean(environment.OPENCODE_DB) });
     } catch (err) {
       samsDebug.warn('plugin', 'Session DB open failed', { error: err instanceof Error ? err.message : String(err) });
@@ -587,6 +596,19 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       samsDebug.warn('plugin', 'Could not resolve OpenCode project ID — session indexing will be skipped');
     }
   }
+
+  // ─── CP-stm-094 E: session ownership (start directory, actual store, recorded tenure) ─
+  // Replaces CP-040's repository-id scope for indexing, cleanup and the default/named session
+  // scopes. Fail-closed: an unsupported start directory or an unknown store indexes nothing.
+  const sessionOwnership: SessionOwnership | null = sessionDb
+    ? new SessionOwnership({
+      projectPath,
+      sourceKey: sessionSourceKey,
+      projectUuid: () => ownRegistration?.projectId ?? null,
+      federation: () => federationReadDb ?? federationDb,
+    })
+    : null;
+  const sessionScopeReady = !!(sessionOwnership?.currentKey && sessionOwnership.sourceKey);
 
   // ─── S3: V1/V2 liveness tripwire init + boot probe (best-effort) ─
   // Message-layer divergence detector. Fail-safe default 'v1-live'; dormant at
@@ -615,7 +637,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     samsDb: db,
     sessionDb,
     dbPath,
-    projectId: opencodeProjectId,
+    ownership: sessionOwnership,
     vecAvailable: vecLoaded,
     embeddingProvider: sessionIndexEmbedding,
     sessionPipeline,
@@ -639,8 +661,8 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       // CP-059 reconciliation is retired (CP-stm-086 B4); nothing replaces it in a window.
       setTimeout(() => {
         const started = sessionIndexRunner.start('startup');
-        if (started === 'skipped_no_project_id') {
-          samsDebug.warn('plugin', 'Session backfill skipped — no OpenCode project ID');
+        if (started === 'skipped_no_session_scope') {
+          samsDebug.warn('plugin', 'Session backfill skipped — no session scope (unsupported start directory or unknown session store)');
         } else if (started === 'skipped_v2_suspected') {
           if (!sessionPipeline.indexingSkipLogged) {
             sessionPipeline.indexingSkipLogged = true;
@@ -777,7 +799,8 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     acquireConfiguredRoster: options?.acquireConfiguredRoster,
     activationMode: resolvedConfig.activation_mode,
     hookEnabled: resolvedConfig.hook_enabled,
-    opencodeProjectId,  // CP-040: for session scoping in maintenance
+    // CP-stm-094 E (replacing CP-040's project id): maintenance starts session work only with a scope.
+    sessionScopeReady,
     backupConfig: {
       enabled: resolvedConfig.backup_enabled !== false,
       sessionInterval: resolvedConfig.backup_session_interval ?? BACKUP_SESSION_INTERVAL,
@@ -859,7 +882,9 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     backgroundEmbeddingProvider,
     sessionDbPath,
     sessionDb,
-    opencodeProjectId,  // CP-040: for session scoping
+    // The host's repository id for this path: metadata only since CP-stm-094 E (not scope).
+    opencodeProjectId,
+    sessionOwnership,
     sessionManager,
     messageHandler,
     systemInstructionHandler,
@@ -1145,9 +1170,12 @@ function computeSystemInstructions(
 function realtimeRetryGate(state: SAMSPluginState, sessionId: string): () => boolean {
   const sessionDb = state.sessionDb;
   if (!sessionDb) return () => false;
+  const samsDb = state.db;
+  if (!samsDb) return () => false;
   return createRealtimeIndexGate({
     sessionDb,
-    opencodeProjectId: state.opencodeProjectId,
+    samsDb,
+    ownership: state.sessionOwnership,
     sessionId,
     isActive: () => !state.backgroundAbort?.signal.aborted
       && !!state.db
@@ -1222,26 +1250,11 @@ function registerHooks(
               return;
             }
 
-            // CP-040: Fail-closed — no project ID means no indexing
-            if (!state.opencodeProjectId) return;
-
-            // CP-040: Defensive — verify session belongs to current project (fail-closed)
-            try {
-              const sessionRow = state.sessionDb.query<{ project_id: string }, [string]>(
-                'SELECT project_id FROM session WHERE id = ?'
-              ).get(part.sessionID);
-              if (!sessionRow || sessionRow.project_id !== state.opencodeProjectId) {
-                samsDebug.debug('plugin', 'Skipping non-current-project session part (legacy hooks)', {
-                  sessionId: part.sessionID,
-                  sessionProject: sessionRow?.project_id,
-                  currentProject: state.opencodeProjectId,
-                });
-                return;
-              }
-            } catch (err) {
-              samsDebug.debug('plugin', 'Session ownership check failed — skipping indexing (legacy hooks)', {
-                error: err instanceof Error ? err.message : String(err),
-              });
+            // CP-stm-094 E (replacing CP-040's project id): fail closed unless the session is
+            // admitted here - this start directory under recorded tenure, or an own certificate.
+            const gate = realtimeRetryGate(state, part.sessionID ?? '');
+            if (!gate()) {
+              samsDebug.debug('plugin', 'Skipping session part not admitted to this project (legacy hooks)', { sessionId: part.sessionID });
               return;
             }
 
@@ -1259,7 +1272,8 @@ function registerHooks(
               },
               embeddingProvider: state.embeddingProvider,
               vecAvailable: state.vecAvailable,
-              eligible: realtimeRetryGate(state, part.sessionID ?? ''),
+              ownership: state.sessionOwnership,
+              eligible: gate,
             }).catch((err: unknown) => {
               samsDebug.warn('plugin', 'Real-time session indexing error (non-fatal)', {
                 error: err instanceof Error ? err.message : String(err),
@@ -1575,26 +1589,11 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
             return;
           }
 
-          // CP-040: Fail-closed — no project ID means no indexing
-          if (!state.opencodeProjectId) return;
-
-          // CP-040: Defensive — verify session belongs to current project (fail-closed)
-          try {
-            const sessionRow = state.sessionDb.query<{ project_id: string }, [string]>(
-              'SELECT project_id FROM session WHERE id = ?'
-            ).get(part.sessionID);
-            if (!sessionRow || sessionRow.project_id !== state.opencodeProjectId) {
-              samsDebug.debug('plugin', 'Skipping non-current-project session part', {
-                sessionId: part.sessionID,
-                sessionProject: sessionRow?.project_id,
-                currentProject: state.opencodeProjectId,
-              });
-              return;
-            }
-          } catch (err) {
-            samsDebug.debug('plugin', 'Session ownership check failed — skipping indexing', {
-              error: err instanceof Error ? err.message : String(err),
-            });
+          // CP-stm-094 E (replacing CP-040's project id): fail closed unless the session is
+          // admitted here - this start directory under recorded tenure, or an own certificate.
+          const gate = realtimeRetryGate(state, part.sessionID ?? '');
+          if (!gate()) {
+            samsDebug.debug('plugin', 'Skipping session part not admitted to this project', { sessionId: part.sessionID });
             return;
           }
 
@@ -1611,7 +1610,8 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
             },
             embeddingProvider: state.embeddingProvider,
             vecAvailable: state.vecAvailable,
-            eligible: realtimeRetryGate(state, part.sessionID ?? ''),
+            ownership: state.sessionOwnership,
+            eligible: gate,
           }).catch((err: unknown) => {
             samsDebug.warn('plugin', 'Real-time session indexing error (non-fatal)', {
               error: err instanceof Error ? err.message : String(err),

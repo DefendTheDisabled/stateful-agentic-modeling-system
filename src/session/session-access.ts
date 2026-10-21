@@ -30,6 +30,17 @@ import type { SamsConfig } from '../plugin/config.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
 import { toSqliteUtcBound } from '../utils/date-bounds.js';
 import { samsDebug } from '../core/debug.js';
+import {
+  allOnce,
+  bindSessionSource,
+  catalogShape,
+  directoryCandidateSql,
+  getOnce,
+  ProjectLabeler,
+  SessionOwnership,
+  sessionSourceKey,
+} from './session-directory.js';
+import { readScopeProgress } from './session-classification.js';
 
 // ─── Module-level cached connection ────────────────────────────
 
@@ -94,6 +105,8 @@ export function openSessionDb(): Database | null {
       return null;
     }
 
+    // CP-stm-094 E2: the actual store address, captured at this open.
+    bindSessionSource(db, dbPath);
     cachedSessionDb = db;
     return db;
   } catch (err) {
@@ -335,6 +348,64 @@ export function buildProjectNameMap(
   return map;
 }
 
+// ─── CP-stm-094 E4: current/named session scope ───────────────
+
+/** A target project's admitted-own scope for session_list (current or named). */
+export interface SessionListScope {
+  ownership: SessionOwnership;
+  /** The target database's own-certified session ids. */
+  ownIds: readonly string[];
+}
+
+/** Own-certified session ids of a SAMS database; a missing/incompatible catalog is an error, never "none". */
+export function readOwnSessionIds(samsDb: Database): string[] {
+  const shape = catalogShape(samsDb);
+  if (shape !== 'present') {
+    throw new Error(`Session ownership catalog ${shape} in this project's index (CP-stm-094 E): session scope unavailable until a current SAMS window opens the project`);
+  }
+  return allOnce<{ session_id: string }>(samsDb,
+    'SELECT session_id FROM session_index_directories WHERE directory_key IS NOT NULL',
+  ).map(r => r.session_id);
+}
+
+/**
+ * Build the current/named scope for a resolved project: its start directory (with its recorded
+ * tenure from the federation) and its own-certified ids. `localSamsDb` serves the current scope;
+ * a named target's own `sams.db` is opened read-only. Returns an error message instead of
+ * falling back to an unscoped list.
+ */
+export function buildSessionListScope(
+  resolved: ResolvedProject,
+  sessionDb: Database,
+  localSamsDb: Database,
+  federationDb: Database | null,
+): SessionListScope | { error: string } {
+  if ('error' in resolved) return { error: resolved.error };
+  if (resolved.scope === 'all') return { error: 'all scope has no single-project session scope' };
+  const ownership = new SessionOwnership({
+    projectPath: resolved.projectPath,
+    sourceKey: sessionSourceKey(sessionDb),
+    projectUuid: () => resolved.samsProjectUuid || null,
+    federation: () => federationDb,
+  });
+  if (!ownership.currentKey) {
+    return { error: `Project '${resolved.projectName}' has no supported absolute directory for session scope: ${resolved.projectPath}` };
+  }
+  try {
+    if (resolved.scope === 'current') return { ownership, ownIds: readOwnSessionIds(localSamsDb) };
+    if (!existsSync(resolved.samsDbPath)) return { error: `Target sams.db not found: ${resolved.projectName}` };
+    const target = new Database(resolved.samsDbPath, { readonly: true });
+    try {
+      target.exec('PRAGMA busy_timeout = 2000');
+      return { ownership, ownIds: readOwnSessionIds(target) };
+    } finally {
+      target.close();
+    }
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 // ─── Row interfaces for OpenCode queries ───────────────────────
 
 /** Raw row from OpenCode session table */
@@ -407,12 +478,18 @@ interface VecHitRow {
 export function sessionList(
   sessionDb: Database,
   params: SessionListParams,
-  projectId?: string | null,
+  /**
+   * CP-stm-094 E4: current/named scope - the target's current directory (tenure-checked) UNION its
+   * own-certified session ids present in this host store. Null/undefined: explicit all-host listing.
+   */
+  scope?: SessionListScope | null,
   options?: {
     /** Uniform project name for all results (current/single scope) */
     projectName?: string;
-    /** Map from OpenCode project_id → SAMS project name (all scope) */
+    /** Map from OpenCode project_id → SAMS project name (all scope; legacy fallback) */
     projectNameMap?: Map<string, string>;
+    /** CP-stm-094 E4: all-scope labels from each session's own directory and recorded tenure. */
+    labeler?: ProjectLabeler | null;
   },
 ): SessionListResult[] {
   const limit = params.limit ?? 50;
@@ -427,10 +504,11 @@ export function sessionList(
     const conditions: string[] = [];
     const queryParams: (string | number)[] = [];
 
-    // ⚠ Project scoping — filter to current project only (audit fix: GPT HIGH #5)
-    if (projectId) {
-      conditions.push('s.project_id = ?');
-      queryParams.push(projectId);
+    // ⚠ Project scoping (CP-stm-094 E4, replacing CP-040's repository id): the target's directory
+    // candidates (a superset, validated per row below) UNION its own-certified session ids.
+    if (scope) {
+      conditions.push(`(s.id IN (SELECT value FROM json_each(?)) OR ${directoryCandidateSql('s.directory', scope.ownership.platform)} IN (SELECT value FROM json_each(?)))`);
+      queryParams.push(JSON.stringify(scope.ownIds), JSON.stringify(scope.ownership.candidateDirectoryValues()));
     }
 
     if (fromBound) {
@@ -461,6 +539,8 @@ export function sessionList(
         COALESCE(s.title, '') AS title,
         s.parent_id,
         s.project_id AS oc_project_id,
+        s.directory AS directory,
+        s.time_created AS session_created,
         COALESCE(m_stats.msg_count, 0) AS message_count,
         COALESCE(datetime(m_stats.first_ts / 1000, 'unixepoch'), '') AS first_date,
         COALESCE(datetime(m_stats.last_ts / 1000, 'unixepoch'), '') AS last_date
@@ -476,20 +556,38 @@ export function sessionList(
       ) m_stats ON m_stats.session_id = s.id
       ${whereClause}
       ORDER BY m_stats.last_ts DESC
-      LIMIT ?
+      ${scope ? '' : 'LIMIT ?'}
     `;
 
-    queryParams.push(limit);
+    if (!scope) queryParams.push(limit);
 
-    const rows = sessionDb.query<{
+    type ListRow = {
       session_id: string;
       title: string;
       parent_id: string | null;
       oc_project_id: string;
+      directory: string | null;
+      session_created: number | null;
       message_count: number;
       first_date: string;
       last_date: string;
-    }, (string | number)[]>(sql).all(...queryParams);
+    };
+    const statement = sessionDb.query<ListRow, (string | number)[]>(sql);
+    let rows: ListRow[];
+    if (scope) {
+      // CP-stm-094 E4: the SQL directory arm is a superset; keep own-certified ids and rows whose
+      // directory/tenure attribution is this project's, stopping at the limit (dates/origin kept).
+      const own = new Set(scope.ownIds);
+      rows = [];
+      for (const row of statement.iterate(...queryParams)) {
+        if (own.has(row.session_id) || scope.ownership.attribute(row.directory, row.session_created).kind === 'own') {
+          rows.push(row);
+          if (rows.length >= limit) break;
+        }
+      }
+    } else {
+      rows = statement.all(...queryParams);
+    }
 
     // For each session, extract distinct agent names from message data
     const agentQuery = sessionDb.query<{ agent: string }, [string]>(`
@@ -502,9 +600,11 @@ export function sessionList(
 
     return rows.map(row => {
       const agentRows = agentQuery.all(row.session_id);
-      // CP-037: Resolve project_name from uniform name or lookup map
+      // CP-037: Resolve project_name from uniform name or lookup map. CP-stm-094 E4: in all scope,
+      // the session's own directory and recorded tenure name it; unknown history stays unknown.
       const projectName = options?.projectName
-        ?? options?.projectNameMap?.get(row.oc_project_id)
+        ?? (options?.labeler ? options.labeler.label(row.directory, row.session_created)?.name : undefined)
+        ?? (options?.labeler ? undefined : options?.projectNameMap?.get(row.oc_project_id))
         ?? '';
       return {
         session_id: row.session_id,
@@ -702,127 +802,235 @@ export async function sessionSearch(
   embeddingProvider: EmbeddingProvider | null,
   params: SessionSearchParams,
   config?: SamsConfig, // CP-050 (1e): session_search_max_results authority (constant fallback)
+  options?: SessionSearchScopeOptions,
 ): Promise<SessionSearchResult[]> {
+  return (await sessionSearchDetailed(sessionDb, samsDb, embeddingProvider, params, config, options)).results;
+}
+
+/**
+ * CP-stm-094 E4 - how a search is held to the target's admitted-own sessions.
+ *
+ * - `filter`: the eligible-row subquery (own certificate join) before FTS LIMIT / vec k. Always
+ *   used when the database holds any non-own indexed session (mixed scope).
+ * - `boundary`: all-own proved in this read snapshot; the subquery keeps only rows with metadata,
+ *   without the catalog join.
+ * - `overfetch`: all-own proved; no subquery; FTS LIMIT and vec k grow by SESSION_SCOPE_OVERFETCH
+ *   (within CP-080's k clamp) and physical orphans (no metadata) are dropped. Orphans can displace
+ *   own hits: an elected recall trade, never a scope permission.
+ */
+export type SessionScopeVariant = 'filter' | 'boundary' | 'overfetch';
+
+/** Pre-registered (CP-stm-094 G-E, before any measurement): extra rows the no-boundary arm reads. */
+export const SESSION_SCOPE_OVERFETCH = 16;
+
+/** The all-own arm this build uses; chosen by the G-E measurement (see the CP-094 implementation report). */
+export const SESSION_SCOPE_ALL_OWN_VARIANT: SessionScopeVariant = 'boundary';
+
+export interface SessionSearchScopeOptions {
+  /** Measurement/test seam: the all-own arm to use (mixed scope always filters). */
+  allOwnVariant?: SessionScopeVariant;
+  /** Diagnostics: which arm ran and whether all-own was proved. */
+  onScope?: (info: { variant: SessionScopeVariant; allOwn: boolean; proofMs: number }) => void;
+}
+
+/** E4 transient wrapper condition: a recorded readable-source classification pass with pending sessions. */
+export interface SessionIndexScope {
+  state: 'partial';
+  /** null: the progress record could not be read (unknown, not zero). */
+  pending_sessions: number | null;
+}
+
+export class SessionScopeUnavailableError extends Error {
+  constructor(readonly shape: 'missing' | 'incompatible') {
+    super(`Session ownership catalog ${shape} in this project's index (CP-stm-094 E): session search scope unavailable until a current SAMS window opens the project`);
+    this.name = 'SessionScopeUnavailableError';
+  }
+}
+
+/** Every indexed session of this database is own-certified (one read; same snapshot as the query). */
+function proveAllOwn(samsDb: Database): boolean {
+  const row = getOnce<{ mixed: number }>(samsDb, `
+    SELECT EXISTS (
+      SELECT 1 FROM (SELECT DISTINCT session_id FROM session_message_embeddings) s
+      WHERE NOT EXISTS (
+        SELECT 1 FROM session_index_directories d
+        WHERE d.session_id = s.session_id AND d.directory_key IS NOT NULL)
+    ) AS mixed`);
+  return row?.mixed === 0;
+}
+
+/** E4: the transient wrapper, only while a recorded readable-source classification pass has pending sessions. */
+export function readIndexScope(samsDb: Database): SessionIndexScope | null {
+  try {
+    const progress = readScopeProgress(samsDb);
+    if (progress && progress.state === 'pending' && progress.pending_sessions > 0) {
+      return { state: 'partial', pending_sessions: progress.pending_sessions };
+    }
+    return null;
+  } catch {
+    return { state: 'partial', pending_sessions: null };
+  }
+}
+
+export async function sessionSearchDetailed(
+  sessionDb: Database,
+  samsDb: Database,
+  embeddingProvider: EmbeddingProvider | null,
+  params: SessionSearchParams,
+  config?: SamsConfig,
+  options?: SessionSearchScopeOptions,
+): Promise<{ results: SessionSearchResult[]; indexScope: SessionIndexScope | null }> {
   const limit = params.limit ?? config?.session_search_max_results ?? SESSION_SEARCH_MAX_RESULTS;
   const K = SESSION_SEARCH_RRF_K;
 
   if (!params.query || params.query.trim() === '') {
-    return [];
+    return { results: [], indexScope: null };
   }
 
+  // CP-stm-094 E4: a missing or incompatible ownership catalog is an error, never unscoped search.
+  const shape = catalogShape(samsDb);
+  if (shape !== 'present') throw new SessionScopeUnavailableError(shape);
+
   try {
-    // ─── Step 1: FTS5 keyword search in sams.db ──────────────────
-    const sanitizedQuery = sanitizeFTS5Query(params.query);
-    let ftsHits: Map<string, { rank: number; rowid: number; session_id: string; message_index: number; chunk_index: number }> = new Map();
+    // The query embedding is computed BEFORE the read snapshot: no proof is reused across an await.
+    let queryEmbedding: Float32Array | null = null;
+    if (embeddingProvider) queryEmbedding = await embeddingProvider.embedQuery(params.query);
 
-    if (sanitizedQuery) {
-      const ftsSessionFilter = params.session_id
-        ? `AND session_id = ?`
-        : '';
-      const ftsParams: (string | number)[] = [sanitizedQuery];
-      if (params.session_id) ftsParams.push(params.session_id);
+    const ownSnapshot = !samsDb.inTransaction;
+    if (ownSnapshot) samsDb.exec('BEGIN');
+    try {
+      const requested = options?.allOwnVariant ?? SESSION_SCOPE_ALL_OWN_VARIANT;
+      const proofStart = performance.now();
+      const allOwn = requested !== 'filter' && proveAllOwn(samsDb);
+      const variant: SessionScopeVariant = allOwn ? requested : 'filter';
+      options?.onScope?.({ variant, allOwn, proofMs: performance.now() - proofStart });
+      const extra = variant === 'overfetch' ? SESSION_SCOPE_OVERFETCH : 0;
+      // The eligible-row subquery, applied before FTS LIMIT / vec k (CP-080's subquery form).
+      const eligible = variant === 'filter'
+        ? `SELECT e.id FROM session_message_embeddings e JOIN session_index_directories d
+             ON d.session_id = e.session_id AND d.directory_key IS NOT NULL${params.session_id ? ' WHERE e.session_id = ?' : ''}`
+        : variant === 'boundary'
+          ? `SELECT id FROM session_message_embeddings${params.session_id ? ' WHERE session_id = ?' : ''}`
+          : null;
 
-      // session_content_fts columns: session_id (UNINDEXED), message_id (UNINDEXED), chunk_index (UNINDEXED), content
-      // rowid matches session_message_embeddings.id
-      const ftsSql = `
-        SELECT
-          rowid,
-          rank AS rank,
-          session_id,
-          message_id AS message_index,
-          chunk_index
-        FROM session_content_fts
-        WHERE content MATCH ?
-          ${ftsSessionFilter}
-        ORDER BY rank
-        LIMIT ?
-      `;
-      ftsParams.push(limit * 3); // 3× overfetch
+      // ─── Step 1: FTS5 keyword search in sams.db ──────────────────
+      const sanitizedQuery = sanitizeFTS5Query(params.query);
+      const ftsHits: Map<string, { rank: number; rowid: number; session_id: string; message_index: number; chunk_index: number }> = new Map();
 
-      try {
-        const ftsRows = samsDb.query<{
-          rowid: number;
-          rank: number;
-          session_id: string;
-          message_index: number;
-          chunk_index: number;
-        }, (string | number)[]>(ftsSql).all(...ftsParams);
+      if (sanitizedQuery) {
+        const ftsParams: (string | number)[] = [sanitizedQuery];
+        let scopeClause = '';
+        if (eligible) {
+          scopeClause = `AND rowid IN (${eligible})`;
+          if (params.session_id) ftsParams.push(params.session_id);
+        } else if (params.session_id) {
+          scopeClause = 'AND session_id = ?';
+          ftsParams.push(params.session_id);
+        }
 
-        // Assign rank by position (1-based, best BM25 = rank 1)
-        ftsRows.forEach((row, idx) => {
-          const key = `${row.session_id}:${row.message_index}`;
-          // Keep best chunk per message
-          if (!ftsHits.has(key) || (idx + 1) < (ftsHits.get(key)!.rank)) {
-            ftsHits.set(key, {
-              rank: idx + 1,
-              rowid: row.rowid,
-              session_id: row.session_id,
-              message_index: row.message_index,
-              chunk_index: row.chunk_index,
-            });
-          }
-        });
-      } catch (ftsErr) {
-        // FTS5 table may not exist yet — graceful degradation
-        samsDebug.warn('session-access', 'session_content_fts query failed', {
-          error: ftsErr instanceof Error ? ftsErr.message : String(ftsErr),
-        });
+        // session_content_fts columns: session_id (UNINDEXED), message_id (UNINDEXED), chunk_index (UNINDEXED), content
+        // rowid matches session_message_embeddings.id
+        const ftsSql = `
+          SELECT
+            rowid,
+            rank AS rank,
+            session_id,
+            message_id AS message_index,
+            chunk_index
+          FROM session_content_fts
+          WHERE content MATCH ?
+            ${scopeClause}
+          ORDER BY rank
+          LIMIT ?
+        `;
+        ftsParams.push(limit * 3 + extra); // 3× overfetch (+ the elected arm's orphan margin)
+
+        try {
+          const ftsRows = samsDb.query<{
+            rowid: number;
+            rank: number;
+            session_id: string;
+            message_index: number;
+            chunk_index: number;
+          }, (string | number)[]>(ftsSql).all(...ftsParams);
+
+          // Assign rank by position (1-based, best BM25 = rank 1)
+          ftsRows.forEach((row, idx) => {
+            const key = `${row.session_id}:${row.message_index}`;
+            // Keep best chunk per message
+            if (!ftsHits.has(key) || (idx + 1) < (ftsHits.get(key)!.rank)) {
+              ftsHits.set(key, {
+                rank: idx + 1,
+                rowid: row.rowid,
+                session_id: row.session_id,
+                message_index: row.message_index,
+                chunk_index: row.chunk_index,
+              });
+            }
+          });
+        } catch (ftsErr) {
+          // FTS5 table may not exist yet — graceful degradation
+          samsDebug.warn('session-access', 'session_content_fts query failed', {
+            error: ftsErr instanceof Error ? ftsErr.message : String(ftsErr),
+          });
+        }
       }
-    }
 
-    // ─── Step 2: vec0 semantic search in sams.db ─────────────────
-    let vecHits: Map<string, { rank: number; rowid: number; distance: number }> = new Map();
+      // ─── Step 2: vec0 semantic search in sams.db ─────────────────
+      const vecHits: Map<string, { rank: number; rowid: number; distance: number }> = new Map();
 
-    if (embeddingProvider) {
-      const queryEmbedding = await embeddingProvider.embedQuery(params.query);
       if (queryEmbedding) {
         try {
-          // vec_session_messages rowids match session_message_embeddings.id
-          const vecSql = `
-            SELECT rowid, distance
-            FROM vec_session_messages
-            WHERE content_embedding MATCH ?
-            ORDER BY distance
-            LIMIT ?
-          `;
-
           // CP-stm-080 C12: sqlite-vec rejects k > 4096, and the arm would silently go dark.
           // Below the limit the 3× chunk budget is unchanged.
-          const budget = limit * 3;
+          const budget = limit * 3 + extra;
           const k = Math.min(budget, VEC0_MAX_K);
           if (k < budget) {
             samsDebug.warn('session-access', 'vec0 KNN budget clamped to sqlite-vec limit', { budget, k });
           }
 
-          // CP-stm-080 C11: a session-scoped search takes its nearest chunks within that session.
-          // Always the rowid IN (SELECT …) form: sqlite-vec v0.1.9 applies a one-element literal
-          // rowid IN (?) after the cut, so a session with one eligible chunk would return none
-          // (DD17). Unscoped, the query is unchanged.
-          const vecRows = params.session_id
-            ? samsDb.query<VecHitRow, [Float32Array, string, number]>(`
-                SELECT rowid, distance
-                FROM vec_session_messages
-                WHERE content_embedding MATCH ?
-                  AND rowid IN (SELECT id FROM session_message_embeddings WHERE session_id = ?)
-                  AND k = ?
-                ORDER BY distance
-              `).all(queryEmbedding, params.session_id, k)
-            : samsDb.query<VecHitRow, [Float32Array, number]>(vecSql)
-              .all(queryEmbedding, k);
+          // CP-stm-080 C11: always the rowid IN (SELECT …) form for a scoped KNN - sqlite-vec v0.1.9
+          // applies a one-element literal rowid IN (?) after the cut (DD17). CP-stm-094 E4: the
+          // own-scope subquery uses the same form.
+          let vecRows: VecHitRow[];
+          if (eligible) {
+            vecRows = params.session_id
+              ? samsDb.query<VecHitRow, [Float32Array, string, number]>(`
+                  SELECT rowid, distance FROM vec_session_messages
+                  WHERE content_embedding MATCH ? AND rowid IN (${eligible}) AND k = ?
+                  ORDER BY distance`).all(queryEmbedding, params.session_id, k)
+              : samsDb.query<VecHitRow, [Float32Array, number]>(`
+                  SELECT rowid, distance FROM vec_session_messages
+                  WHERE content_embedding MATCH ? AND rowid IN (${eligible}) AND k = ?
+                  ORDER BY distance`).all(queryEmbedding, k);
+          } else {
+            vecRows = params.session_id
+              ? samsDb.query<VecHitRow, [Float32Array, string, number]>(`
+                  SELECT rowid, distance FROM vec_session_messages
+                  WHERE content_embedding MATCH ?
+                    AND rowid IN (SELECT id FROM session_message_embeddings WHERE session_id = ?)
+                    AND k = ?
+                  ORDER BY distance`).all(queryEmbedding, params.session_id, k)
+              : samsDb.query<VecHitRow, [Float32Array, number]>(`
+                  SELECT rowid, distance FROM vec_session_messages
+                  WHERE content_embedding MATCH ?
+                  ORDER BY distance
+                  LIMIT ?`).all(queryEmbedding, k);
+          }
 
           // Look up metadata for each vec hit to get session_id + message_index
           if (vecRows.length > 0) {
-            const metaPlaceholders = vecRows.map(() => '?').join(',');
-            const metaRows = samsDb.query<EmbeddingMetaRow, number[]>(
+            const metaRows = samsDb.query<EmbeddingMetaRow, [string]>(
               `SELECT id, session_id, message_index, chunk_index, role, content_preview
                FROM session_message_embeddings
-               WHERE id IN (${metaPlaceholders})`
-            ).all(...vecRows.map(r => r.rowid));
+               WHERE id IN (SELECT value FROM json_each(?))`
+            ).all(JSON.stringify(vecRows.map(r => r.rowid)));
 
             const metaMap = new Map<number, EmbeddingMetaRow>();
             for (const m of metaRows) metaMap.set(m.id, m);
 
-            // Assign ranks. A session-scoped KNN already holds only that session's chunks (C11).
+            // Assign ranks. A scoped KNN already holds only eligible chunks; the overfetch arm
+            // drops physical orphans (no metadata) here.
             vecRows.forEach((row, idx) => {
               const meta = metaMap.get(row.rowid);
               if (!meta) return;
@@ -845,91 +1053,92 @@ export async function sessionSearch(
           });
         }
       }
-    }
 
-    // ─── Step 3: RRF fusion ──────────────────────────────────────
-    // Collect all unique (session_id, message_index) keys
-    const allKeys = new Set<string>();
-    for (const key of ftsHits.keys()) allKeys.add(key);
-    for (const key of vecHits.keys()) allKeys.add(key);
+      // ─── Step 3: RRF fusion ──────────────────────────────────────
+      // Collect all unique (session_id, message_index) keys
+      const allKeys = new Set<string>();
+      for (const key of ftsHits.keys()) allKeys.add(key);
+      for (const key of vecHits.keys()) allKeys.add(key);
 
-    if (allKeys.size === 0) return [];
+      if (allKeys.size === 0) return { results: [], indexScope: readIndexScope(samsDb) };
 
-    // Gather metadata for all candidate rowids
-    const candidateRowids = new Set<number>();
-    for (const hit of ftsHits.values()) candidateRowids.add(hit.rowid);
-    for (const hit of vecHits.values()) candidateRowids.add(hit.rowid);
+      // Gather metadata for all candidate rowids. A hit without metadata never returns.
+      const candidateRowids = new Set<number>();
+      for (const hit of ftsHits.values()) candidateRowids.add(hit.rowid);
+      for (const hit of vecHits.values()) candidateRowids.add(hit.rowid);
 
-    const metaPlaceholders = Array.from(candidateRowids).map(() => '?').join(',');
-    const metaRows = samsDb.query<EmbeddingMetaRow, number[]>(
-      `SELECT id, session_id, message_index, chunk_index, role, content_preview
-       FROM session_message_embeddings
-       WHERE id IN (${metaPlaceholders})`
-    ).all(...Array.from(candidateRowids));
+      const metaRows = samsDb.query<EmbeddingMetaRow, [string]>(
+        `SELECT id, session_id, message_index, chunk_index, role, content_preview
+         FROM session_message_embeddings
+         WHERE id IN (SELECT value FROM json_each(?))`
+      ).all(JSON.stringify(Array.from(candidateRowids)));
 
-    const metaByKey = new Map<string, EmbeddingMetaRow>();
-    for (const m of metaRows) {
-      const key = `${m.session_id}:${m.message_index}`;
-      // Keep the meta with the lowest chunk_index (most representative)
-      if (!metaByKey.has(key) || m.chunk_index < metaByKey.get(key)!.chunk_index) {
-        metaByKey.set(key, m);
+      const metaByKey = new Map<string, EmbeddingMetaRow>();
+      for (const m of metaRows) {
+        const key = `${m.session_id}:${m.message_index}`;
+        // Keep the meta with the lowest chunk_index (most representative)
+        if (!metaByKey.has(key) || m.chunk_index < metaByKey.get(key)!.chunk_index) {
+          metaByKey.set(key, m);
+        }
       }
-    }
 
-    // Compute RRF scores per (session_id, message_index)
-    const candidates: SessionFusionCandidate[] = [];
+      // Compute RRF scores per (session_id, message_index)
+      const candidates: SessionFusionCandidate[] = [];
 
-    for (const key of allKeys) {
-      const ftsData = ftsHits.get(key);
-      const vecData = vecHits.get(key);
-      const meta = metaByKey.get(key);
+      for (const key of allKeys) {
+        const ftsData = ftsHits.get(key);
+        const vecData = vecHits.get(key);
+        const meta = metaByKey.get(key);
 
-      if (!meta) continue;
+        if (!meta) continue;
 
-      // RRF score = Σ 1/(K + rank) for each source
-      let rrfScore = 0;
-      if (ftsData) rrfScore += 1.0 / (K + ftsData.rank);
-      if (vecData) rrfScore += 1.0 / (K + vecData.rank);
+        // RRF score = Σ 1/(K + rank) for each source
+        let rrfScore = 0;
+        if (ftsData) rrfScore += 1.0 / (K + ftsData.rank);
+        if (vecData) rrfScore += 1.0 / (K + vecData.rank);
 
-      const matchType: 'keyword' | 'semantic' | 'both' =
-        ftsData && vecData ? 'both' :
-        ftsData ? 'keyword' :
-        'semantic';
+        const matchType: 'keyword' | 'semantic' | 'both' =
+          ftsData && vecData ? 'both' :
+          ftsData ? 'keyword' :
+          'semantic';
 
-      candidates.push({
-        key,
-        session_id: meta.session_id,
-        message_index: meta.message_index,
-        role: meta.role,
-        content_preview: meta.content_preview ?? '',
-        fts_rank: ftsData?.rank ?? null,
-        vec_rank: vecData?.rank ?? null,
-        rrf_score: rrfScore,
-        match_type: matchType,
-        embedding_row_id: meta.id,
+        candidates.push({
+          key,
+          session_id: meta.session_id,
+          message_index: meta.message_index,
+          role: meta.role,
+          content_preview: meta.content_preview ?? '',
+          fts_rank: ftsData?.rank ?? null,
+          vec_rank: vecData?.rank ?? null,
+          rrf_score: rrfScore,
+          match_type: matchType,
+          embedding_row_id: meta.id,
+        });
+      }
+
+      // Sort by RRF score descending, then by message_index descending (newer first)
+      candidates.sort((a, b) => {
+        if (b.rrf_score !== a.rrf_score) return b.rrf_score - a.rrf_score;
+        return b.message_index - a.message_index;
       });
+
+      // ─── Step 4: Build results ───────────────────────────────────
+      const results: SessionSearchResult[] = [];
+      for (const c of candidates.slice(0, limit)) {
+        results.push({
+          session_id: c.session_id,
+          message_index: c.message_index,
+          role: c.role,
+          content_excerpt: c.content_preview,
+          score: c.rrf_score,
+          match_type: c.match_type,
+        });
+      }
+
+      return { results, indexScope: readIndexScope(samsDb) };
+    } finally {
+      if (ownSnapshot && samsDb.inTransaction) samsDb.exec('COMMIT');
     }
-
-    // Sort by RRF score descending, then by message_index descending (newer first)
-    candidates.sort((a, b) => {
-      if (b.rrf_score !== a.rrf_score) return b.rrf_score - a.rrf_score;
-      return b.message_index - a.message_index;
-    });
-
-    // ─── Step 4: Build results ───────────────────────────────────
-    const results: SessionSearchResult[] = [];
-    for (const c of candidates.slice(0, limit)) {
-      results.push({
-        session_id: c.session_id,
-        message_index: c.message_index,
-        role: c.role,
-        content_excerpt: c.content_preview,
-        score: c.rrf_score,
-        match_type: c.match_type,
-      });
-    }
-
-    return results;
   } catch (err) {
     samsDebug.warn('session-access', 'session_search failed', {
       error: err instanceof Error ? err.message : String(err),
@@ -963,7 +1172,7 @@ export async function sessionSearchWithProject(
   resolved: ResolvedProject,
   federationDb: Database | null,
   config?: SamsConfig, // CP-050 (1e): session_search_max_results authority
-): Promise<SessionSearchResult[] | SessionSearchFanOutResult> {
+): Promise<SessionSearchResult[] | SessionSearchPartialResult | SessionSearchFanOutResult> {
   if ('error' in resolved) {
     throw new Error(resolved.error);
   }
@@ -973,7 +1182,9 @@ export async function sessionSearchWithProject(
   }
 
   if (resolved.scope === 'current') {
-    return sessionSearch(sessionDb, localSamsDb, embeddingProvider, params, config);
+    // CP-stm-094 E4: the local admitted-own set; the wrapper only while classification is pending.
+    const local = await sessionSearchDetailed(sessionDb, localSamsDb, embeddingProvider, params, config);
+    return local.indexScope ? { results: local.results, index_scope: local.indexScope } : local.results;
   }
 
   // single scope — open target project's sams.db (read-only, FTS5-only)
@@ -991,9 +1202,11 @@ export async function sessionSearchWithProject(
       targetSamsDb.query('PRAGMA schema_version').get();
       // No embedding provider for remote projects (FTS5-only, like cross-project state search).
       // CP-050: pass config so the result limit honors the local sams.json (local-UX concern).
-      const results = await sessionSearch(sessionDb, targetSamsDb, null, params, config);
+      // CP-stm-094 E4: the target's own admitted set (missing/incompatible catalog is an error).
+      const target = await sessionSearchDetailed(sessionDb, targetSamsDb, null, params, config);
       // Annotate with project_name for consistency (audit fix: Opus M-3)
-      return results.map(r => ({ ...r, project_name: resolved.projectName }));
+      const annotated = target.results.map(r => ({ ...r, project_name: resolved.projectName }));
+      return target.indexScope ? { results: annotated, index_scope: target.indexScope } : annotated;
     } finally {
       targetSamsDb.close();
     }
@@ -1013,6 +1226,14 @@ export async function sessionSearchWithProject(
 export interface SessionSearchFanOutResult {
   results: SessionSearchResult[];
   partial_failures: Array<{ project: string; error: string }>;
+  /** CP-stm-094 E4: one item per target whose classification pass is still pending. */
+  index_scope?: Array<{ project: string } & SessionIndexScope>;
+}
+
+/** CP-stm-094 E4: a current/named search while that target's classification pass is pending. */
+export interface SessionSearchPartialResult {
+  results: SessionSearchResult[];
+  index_scope: SessionIndexScope;
 }
 
 async function sessionSearchFanOut(
@@ -1023,12 +1244,15 @@ async function sessionSearchFanOut(
   federationDb: Database | null,
   config?: SamsConfig, // CP-050 (1e): session_search_max_results authority
 ): Promise<SessionSearchFanOutResult> {
-  // Search local project with full hybrid
-  const localResults = await sessionSearch(sessionDb, localSamsDb, embeddingProvider, params, config);
+  // Search local project with full hybrid (CP-stm-094 E4: its own admitted set)
+  const local = await sessionSearchDetailed(sessionDb, localSamsDb, embeddingProvider, params, config);
+  const localResults = local.results;
+  const indexScope: Array<{ project: string } & SessionIndexScope> = [];
 
   const partial_failures: SessionSearchFanOutResult['partial_failures'] = [];
   if (!federationDb) return { results: localResults,
-    partial_failures: [{ project: '*', error: 'Federation unavailable; only this project was searched' }] };
+    partial_failures: [{ project: '*', error: 'Federation unavailable; only this project was searched' }],
+    ...(local.indexScope ? { index_scope: [{ project: '', ...local.indexScope }] } : {}) };
 
   // Get current project UUID to exclude from fan-out
   let currentUuid: string | undefined;
@@ -1052,6 +1276,7 @@ async function sessionSearchFanOut(
   } catch { /* ignore */ }
 
   const allResults = [...localResults.map(r => ({ ...r, project_name: localProjectName }))];
+  if (local.indexScope) indexScope.push({ project: localProjectName, ...local.indexScope });
 
   for (const project of projects) {
     if (project.id === currentUuid) continue;
@@ -1070,7 +1295,9 @@ async function sessionSearchFanOut(
         // FTS5-only for remote projects (no semantic). H-02 fix (CP-050 audit): pass config
         // so each remote honors session_search_max_results > 20 — otherwise the per-remote
         // search truncated at the constant (20) before the final merge could recover them.
-        const remoteResults = await sessionSearch(sessionDb, remoteDb, null, params, config);
+        const remote = await sessionSearchDetailed(sessionDb, remoteDb, null, params, config);
+        const remoteResults = remote.results;
+        if (remote.indexScope) indexScope.push({ project: project.name, ...remote.indexScope });
         // Apply cross-project score multiplier (0.75) + annotate with project name
         allResults.push(...remoteResults.map(r => ({ ...r, score: r.score * 0.75, project_name: project.name })));
       } finally {
@@ -1091,7 +1318,11 @@ async function sessionSearchFanOut(
 
   // Trim to the config-resolved limit. Per-project remote searches above now also receive
   // `config` (H-02 fix), so each remote honors the configured cap before this final merge.
-  return { results: allResults.slice(0, params.limit ?? config?.session_search_max_results ?? SESSION_SEARCH_MAX_RESULTS), partial_failures };
+  return {
+    results: allResults.slice(0, params.limit ?? config?.session_search_max_results ?? SESSION_SEARCH_MAX_RESULTS),
+    partial_failures,
+    ...(indexScope.length > 0 ? { index_scope: indexScope } : {}),
+  };
 }
 
 // ─── session_info ──────────────────────────────────────────────
@@ -1118,8 +1349,10 @@ export function sessionInfo(
       title: string | null;
       parent_id: string | null;
       project_id: string;
+      directory: string | null;
+      time_created: number | null;
     }, [string]>(
-      `SELECT id, title, parent_id, project_id FROM session WHERE id = ?`
+      `SELECT id, title, parent_id, project_id, directory, time_created FROM session WHERE id = ?`
     ).get(params.session_id);
 
     if (!session) return null;
@@ -1130,23 +1363,15 @@ export function sessionInfo(
     let samsProjectUuid = '';
     const opencodeProjectId = session.project_id;
 
+    // CP-stm-094 E4 / ISC 3361: metadata comes from the session's OWN directory and the same
+    // recorded-tenure evidence as admission - never repository id -> parent, never the current
+    // reuser of a path for a proved older session. Unknown/ambiguous history stays unknown.
+    projectPath = session.directory ?? '';
     if (federationDb) {
-      // Get the worktree from OpenCode's project table
-      const projectRow = sessionDb.query<{ worktree: string }, [string]>(
-        'SELECT worktree FROM project WHERE id = ?'
-      ).get(session.project_id);
-
-      if (projectRow) {
-        projectPath = projectRow.worktree;
-        // Look up in federation DB by path (normalize separators for cross-platform)
-        const normalizedWorktree = projectRow.worktree.replace(/\\/g, '/');
-        const fedRow = federationDb.query<{ id: string; name: string }, [string, string]>(
-          "SELECT id, name FROM projects WHERE (path = ? OR REPLACE(path, '\\', '/') = ?) AND active = 1"
-        ).get(projectRow.worktree, normalizedWorktree);
-        if (fedRow) {
-          projectName = fedRow.name;
-          samsProjectUuid = fedRow.id;
-        }
+      const label = new ProjectLabeler(federationDb).label(session.directory, session.time_created);
+      if (label) {
+        projectName = label.name;
+        samsProjectUuid = label.uuid;
       }
     }
 

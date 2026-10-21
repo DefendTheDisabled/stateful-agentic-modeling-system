@@ -11,6 +11,7 @@ import { logMode3Retrievals } from '../../src/plugin/tools.js';
 import { executeFileSearch, executeFileSearchAsync } from '../../src/files/search.js';
 import type { EmbeddingProvider, FileSearchParams } from '../../src/types.js';
 import { fixture, federationFixture, seed, meta, vector, UUID, OTHER } from '../fixtures/cp084.js';
+import { certifyTestSessions } from '../session/session-test-helpers.js';
 
 // POSIX permits rename of an open file, so it cannot discriminate this Bun/SQLite lifetime bug.
 const windows = process.platform === 'win32' ? test : test.skip;
@@ -268,6 +269,7 @@ describe('Windows already-cached transient routes stay released', () => {
           VALUES (1,'lifecycle-session',0,0,'user','lifecycle-hash','lifecycle transcript','complete')`);
         w.remote.db.run(`INSERT INTO session_content_fts(rowid,session_id,message_id,chunk_index,content)
           VALUES (1,'lifecycle-session',0,0,'lifecycle transcript')`);
+        certifyTestSessions(w.remote.db, ['lifecycle-session']); // CP-stm-094 E: an own session
         if (fail) w.remote.db.exec('DROP TABLE session_message_embeddings');
         releaseSetup(w);
         let result: Awaited<ReturnType<typeof sessionSearchWithProject>> | undefined, failure: unknown;
@@ -282,7 +284,7 @@ describe('Windows already-cached transient routes stay released', () => {
           else { expect(failure).toBeUndefined(); expect(result).toHaveLength(1); }
         } else {
           expect(failure).toBeUndefined(); expect(Array.isArray(result)).toBe(false);
-          if (!result || Array.isArray(result)) throw new Error('Expected fan-out result');
+          if (!result || Array.isArray(result) || !('partial_failures' in result)) throw new Error('Expected fan-out result');
           expect(result.results).toHaveLength(fail ? 0 : 1);
           expect(result.partial_failures).toHaveLength(fail ? 1 : 0);
           if (fail) expect(result.partial_failures[0]).toMatchObject({ project: 'other' });

@@ -104,13 +104,14 @@ import { executeFileSearchAsync } from '../files/search.js';
 import {
   resolveOpenCodeProjectId,
   resolveProjectFilter,
-  buildProjectNameMap,
+  buildSessionListScope,
   sessionList,
   sessionRead,
   sessionSearch,
   sessionSearchWithProject,
   sessionInfo,
 } from '../session/session-access.js';
+import { ProjectLabeler } from '../session/session-directory.js';
 import type { SessionManager } from './session.js';
 import type { SamsConfig } from './config.js';
 import { annotateStale } from './liveness.js';
@@ -1214,23 +1215,22 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         }
 
         if (resolved.scope === 'all') {
-          // Fan-out: list all sessions across projects, annotate with project names
-          const projectNameMap = buildProjectNameMap(deps.federationDb, deps.sessionDb);
-          const result = sessionList(deps.sessionDb, params, null, { projectNameMap });
+          // Fan-out: list all sessions across projects. CP-stm-094 E4: each is labelled by its own
+          // directory and recorded tenure; unknown history stays unlabelled.
+          const labeler = deps.federationDb ? new ProjectLabeler(deps.federationDb) : null;
+          const result = sessionList(deps.sessionDb, params, null, { labeler });
           return JSON.stringify(annotateStale(deps.sessionPipeline, result));
         }
 
-        // current or single scope — MUST check for null opencodeProjectId
-        if (resolved.opencodeProjectId === null) {
-          return JSON.stringify({
-            error: `Could not resolve project '${resolved.projectName}' in OpenCode database. The project may not have been opened in OpenCode.`,
-          });
-        }
+        // current or single scope — CP-stm-094 E4: the target's directory (tenure-checked) union its
+        // own-certified ids present in this host store; never an unscoped fallback.
+        const scope = buildSessionListScope(resolved, deps.sessionDb, deps.db, deps.federationDb);
+        if ('error' in scope) return JSON.stringify({ error: scope.error });
 
         const result = sessionList(
           deps.sessionDb,
           params,
-          resolved.opencodeProjectId,
+          scope,
           { projectName: resolved.projectName },
         );
         return JSON.stringify(annotateStale(deps.sessionPipeline, result));
@@ -1311,15 +1311,13 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         if (params.session_id && hits.length === 0) {
           let notice = `No indexed content found for session ${params.session_id}. The session may exist but its content has not been indexed yet.`;
           if (resolved.scope === 'current' && deps.federationDb) {
-            const session = deps.sessionDb.query<{ directory: string }, [string]>(
-              'SELECT directory FROM session WHERE id = ?',
+            // CP-stm-094 E4: the session's own directory and recorded tenure name its project.
+            const session = deps.sessionDb.query<{ directory: string | null; time_created: number | null }, [string]>(
+              'SELECT directory, time_created FROM session WHERE id = ?',
             ).get(params.session_id);
-            if (session && deps.federationDb) {
-              const normalized = session.directory.replace(/\\/g, '/');
-              const project = deps.federationDb.query<{ id: string; name: string }, [string, string]>(
-                "SELECT id, name FROM projects WHERE active = 1 AND (path = ? OR REPLACE(path, '\\', '/') = ?)",
-              ).get(session.directory, normalized);
-              if (project && project.id !== projectUuid) notice = `No indexed content for session ${params.session_id} in this project's index. The session belongs to project ${project.name}; search with project:'${project.name}'.`;
+            if (session) {
+              const project = new ProjectLabeler(deps.federationDb).label(session.directory, session.time_created);
+              if (project && project.uuid !== projectUuid) notice = `No indexed content for session ${params.session_id} in this project's index. The session belongs to project ${project.name}; search with project:'${project.name}'.`;
             }
           }
           return JSON.stringify(annotateStale(deps.sessionPipeline, withSemanticUnavailable({

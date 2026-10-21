@@ -52,6 +52,8 @@ import {
   type PendingDrainResult,
   type SessionBatchPage,
 } from './session-embeddings.js';
+import { classifyIndexedSessionsSliced, type ClassificationResult } from './session-classification.js';
+import type { SessionOwnership } from './session-directory.js';
 
 export const SESSION_INDEX_LAST_RUN_KEY = 'session_index_last_run';
 
@@ -76,7 +78,7 @@ export type SessionIndexRunTrigger = 'startup' | 'maintenance' | 'on_demand';
 export type SessionIndexRunStart =
   | 'background_started'
   | 'background_running'
-  | 'skipped_no_project_id'
+  | 'skipped_no_session_scope'
   | 'skipped_no_session_db'
   | 'skipped_v2_suspected'
   | 'skipped_disposed';
@@ -100,6 +102,14 @@ export interface SessionIndexRunSummary {
   error?: string;
   /** Orphan cleanup (audit S4); runs on maintenance-triggered and cleanup-only runs. */
   cleanup: { ran: boolean; orphan_sessions: number; deleted_rows: number; deleted_sessions: number };
+  /**
+   * CP-stm-094 E3: classification of indexed sessions without a catalog row (and re-examination
+   * of this store's withheld rows when the tenure evidence changed). Progress, not ownership.
+   */
+  classification: {
+    ran: boolean; examined: number; admitted: number; withheld: number; source_absent: number;
+    reexamined: number; pending_sessions: number | null; state: string | null;
+  };
   batch: {
     /** Write transactions (slices) of the catch-up. */
     slices: number;
@@ -111,8 +121,12 @@ export interface SessionIndexRunSummary {
     consumed: number;
     processed: number;
     fts_rows_written: number;
-    /** Candidates gone, or no longer in this project, when re-read. */
+    /** Candidates gone when re-read. */
     skipped: number;
+    /** CP-stm-094 E: candidates whose session is not admitted here (directory/tenure/source). */
+    withheld: number;
+    /** CP-stm-094 E3.4: contradictory foreign content for an established own session, refused. */
+    refused: number;
     /** Consumed messages whose role is neither user nor assistant (audit C4; D2's premise). */
     other_roles: number;
     /** Consumed candidates already indexed at their position, skipped unread (Fresh v0.6 V1). */
@@ -142,8 +156,11 @@ export interface SessionIndexRunDeps {
   sessionDb: Database | null;
   /** The project's `sams.db` path — the registry key. */
   dbPath: string;
-  /** OpenCode project id (CP-040 fail-closed when absent). */
-  projectId: string | null;
+  /**
+   * CP-stm-094 E: this project's session ownership (start directory, actual store, recorded
+   * tenure). Fail-closed when absent or when the store is unknown: no session indexing.
+   */
+  ownership: SessionOwnership | null;
   vecAvailable: boolean;
   /** The BACKGROUND service class (CP-063 §7.2c). */
   embeddingProvider: EmbeddingProvider | null;
@@ -212,7 +229,7 @@ class BusyGaveUp extends Error {
 async function runSessionIndex(
   deps: SessionIndexRunDeps,
   sessionDb: Database,
-  projectId: string,
+  ownership: SessionOwnership,
   trigger: SessionIndexRunTrigger,
   steps: SessionIndexRunSteps,
 ): Promise<void> {
@@ -222,7 +239,7 @@ async function runSessionIndex(
   const backoff: BusyBackoff = createBusyBackoff(slicer, deps.busyBackoff);
   const batch: SessionIndexRunSummary['batch'] = {
     slices: 0, fetches: 0, fetch_ms_max: 0, fetch_ms_total: 0, fetched: 0, consumed: 0,
-    processed: 0, fts_rows_written: 0, skipped: 0, other_roles: 0, already_indexed: 0,
+    processed: 0, fts_rows_written: 0, skipped: 0, withheld: 0, refused: 0, other_roles: 0, already_indexed: 0,
     oversized_reads: [], oversized_count: 0, oversized_ms_max: 0, oversized_ms_total: 0,
   };
   const onOversizedRead = (read: OversizedMessageRead): void => {
@@ -232,6 +249,7 @@ async function runSessionIndex(
     if (batch.oversized_reads.length < SESSION_INDEX_OVERSIZED_READS_LISTED) batch.oversized_reads.push(read);
   };
   let cleanup: OrphanCleanupResult | null = null;
+  let classification: ClassificationResult | null = null;
   let drain: PendingDrainResult | null = null;
   let error: string | undefined;
   let deferredBusy = false;
@@ -246,7 +264,8 @@ async function runSessionIndex(
         sessionDb,
         samsDb: deps.samsDb,
         vecAvailable: deps.vecAvailable,
-        projectId,
+        // CP-stm-094 E5: absence counts only for sessions this store produced.
+        sourceKey: ownership.sourceKey,
         slicer,
         backoff,
       });
@@ -255,6 +274,11 @@ async function runSessionIndex(
     }
 
     if (steps === 'full') {
+      // ── Step 1c (CP-stm-094 E3): classify indexed sessions before the catch-up ──
+      classification = await classifyIndexedSessionsSliced({ samsDb: deps.samsDb, sessionDb, ownership, slicer, backoff });
+      if (classification.busyGaveUp) throw new BusyGaveUp();
+      await slicer.maybeYield();
+
       // ── Step 2: batch catch-up, one page fetched and worked through across slices ──
       let page: SessionBatchPage | null = null;
       for (;;) {
@@ -262,7 +286,7 @@ async function runSessionIndex(
           page = fetchSessionBatchPage({
             sessionDb,
             samsDb: deps.samsDb,
-            projectId,
+            ownership,
             limit: deps.batchSize ?? SESSION_INDEX_RUN_PAGE_SIZE,
           });
           batch.fetches++;
@@ -279,7 +303,7 @@ async function runSessionIndex(
           // Rows are queued 'pending' only when a provider and vec0 are present.
           embeddingProvider: deps.embeddingProvider,
           vecAvailable: deps.vecAvailable,
-          projectId,
+          ownership,
           page,
           slicer,
           shortBusyWait: true,
@@ -295,6 +319,8 @@ async function runSessionIndex(
         batch.processed += slice.processed;
         batch.fts_rows_written += slice.ftsIndexed;
         batch.skipped += slice.skipped;
+        batch.withheld += slice.withheld;
+        batch.refused += slice.refused;
         batch.other_roles += slice.otherRoles;
         batch.already_indexed += slice.alreadyIndexed;
         await slicer.yield();
@@ -346,6 +372,15 @@ async function runSessionIndex(
     cleanup: cleanup
       ? { ran: true, orphan_sessions: cleanup.orphanSessions, deleted_rows: cleanup.deletedRows, deleted_sessions: cleanup.deletedSessions }
       : { ran: false, orphan_sessions: 0, deleted_rows: 0, deleted_sessions: 0 },
+    classification: classification
+      ? {
+        ran: true, examined: classification.examined, admitted: classification.admitted,
+        withheld: classification.withheld, source_absent: classification.sourceAbsent,
+        reexamined: classification.reexamined,
+        pending_sessions: classification.progress?.pending_sessions ?? null,
+        state: classification.progress?.state ?? null,
+      }
+      : { ran: false, examined: 0, admitted: 0, withheld: 0, source_absent: 0, reexamined: 0, pending_sessions: null, state: null },
     batch,
     drain: drain
       ? {
@@ -389,8 +424,8 @@ export function createSessionIndexRunner(deps: SessionIndexRunDeps): SessionInde
     start(trigger, options) {
       if (deps.signal.aborted) return 'skipped_disposed';
       if (!deps.sessionDb) return 'skipped_no_session_db';
-      // CP-040: fail closed — no project ID, no session indexing.
-      if (!deps.projectId) return 'skipped_no_project_id';
+      // CP-stm-094 E (replacing CP-040's project id): fail closed without a session scope.
+      if (!deps.ownership?.currentKey || !deps.ownership.sourceKey) return 'skipped_no_session_scope';
       // S3: the V1/V2 pipeline has diverged; V1 reads are stale.
       if (deps.sessionPipeline?.status === 'v2-suspected') return 'skipped_v2_suspected';
 
@@ -398,9 +433,9 @@ export function createSessionIndexRunner(deps: SessionIndexRunDeps): SessionInde
       if (!lease) return 'background_running';
 
       const sessionDb = deps.sessionDb;
-      const projectId = deps.projectId;
+      const ownership = deps.ownership;
       const steps: SessionIndexRunSteps = options?.cleanupOnly ? 'cleanup_only' : 'full';
-      const run = runSessionIndex(deps, sessionDb, projectId, trigger, steps)
+      const run = runSessionIndex(deps, sessionDb, ownership, trigger, steps)
         .catch(err => {
           samsDebug.warn('session-index-run', 'Background run escaped its handler (non-fatal)', {
             error: err instanceof Error ? err.message : String(err),

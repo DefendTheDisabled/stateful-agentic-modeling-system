@@ -33,7 +33,7 @@ import { applyConnectionPragmas, loadExtensions } from '../../src/core/database.
 import { seedProjectMeta } from '../fixtures/test-helpers.js';
 import { EMBEDDING_DIMENSIONS, EMBEDDING_MAX_BATCH_SIZE } from '../../src/constants.js';
 import type { EmbeddingProvider, ReportedEmbeddings } from '../../src/types.js';
-import { createOpenCodeTestDb, ensureSessionFTS, PROJECT_IDS } from './session-test-helpers.js';
+import { createOpenCodeTestDb, ensureSessionFTS, PROJECT_IDS, PROJECT_DIRS, testOwnership } from './session-test-helpers.js';
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
@@ -183,7 +183,7 @@ describe('CP-stm-086 audit S2 - writes defer on a busy write lock instead of blo
     return row ? JSON.parse(row.value) as SessionIndexRunSummary : null;
   };
   const runner = (owner: string, extra: Partial<Parameters<typeof createSessionIndexRunner>[0]> = {}) => createSessionIndexRunner({
-    samsDb, sessionDb, dbPath: path, projectId: PROJECT_IDS.MAIN, vecAvailable: false,
+    samsDb, sessionDb, dbPath: path, ownership: testOwnership(), vecAvailable: false,
     embeddingProvider: null, owner: createOwnerToken(owner), signal: new AbortController().signal, ...extra,
   });
 
@@ -226,7 +226,7 @@ describe('CP-stm-086 audit S2 - writes defer on a busy write lock instead of blo
     holder.exec('BEGIN IMMEDIATE');
     const t0 = performance.now();
     const n = await indexSessionPart({
-      samsDb, sessionDb, embeddingProvider: null, vecAvailable: false,
+      ownership: testOwnership(), samsDb, sessionDb, embeddingProvider: null, vecAvailable: false,
       part: { id: 'part_msg_busy_0_0', sessionID: 'ses_busy_0', messageID: 'msg_busy_0_0', type: 'text', text: 'trigger' },
     } as Parameters<typeof indexSessionPart>[0]);
     expect(performance.now() - t0).toBeLessThan(GAP_BOUND_MS);
@@ -239,9 +239,9 @@ describe('CP-stm-086 audit S2 - writes defer on a busy write lock instead of blo
   describe('GPT recheck F08 - a busy retry re-runs the hook gate before touching either database', () => {
     const retryWithGate = async (change: () => void, isActive?: () => boolean) => {
       const decisions: boolean[] = [];
-      const gate = createRealtimeIndexGate({ sessionDb, opencodeProjectId: PROJECT_IDS.MAIN, sessionId: 'ses_busy_1', isActive });
+      const gate = createRealtimeIndexGate({ sessionDb, samsDb, ownership: testOwnership(), sessionId: 'ses_busy_1', isActive });
       holder.exec('BEGIN IMMEDIATE');
-      const n = await indexSessionPart({
+      const n = await indexSessionPart({ ownership: testOwnership(), 
         samsDb, sessionDb, embeddingProvider: null, vecAvailable: false,
         part: { id: 'part_msg_busy_1_0', sessionID: 'ses_busy_1', messageID: 'msg_busy_1_0', type: 'text', text: 'trigger' },
         eligible: () => { const ok = gate(); decisions.push(ok); return ok; },
@@ -259,10 +259,10 @@ describe('CP-stm-086 audit S2 - writes defer on a busy write lock instead of blo
       expect(indexed()).toBe(1);
     }, 30_000);
 
-    test('re-homed to another project meanwhile: the retry is dropped and nothing is written', async () => {
-      sessionDb.prepare('INSERT INTO project (id, worktree) VALUES (?, ?)').run(PROJECT_IDS.OTHER, '/o');
+    test('moved to another project\'s directory meanwhile: the retry is dropped and nothing is written', async () => {
+      // CP-stm-094 E: the gate is directory admission, not the repository ID.
       const decisions = await retryWithGate(() => {
-        sessionDb.prepare('UPDATE session SET project_id = ? WHERE id = ?').run(PROJECT_IDS.OTHER, 'ses_busy_1');
+        sessionDb.prepare('UPDATE session SET directory = ? WHERE id = ?').run(PROJECT_DIRS.OTHER, 'ses_busy_1');
       });
       expect(decisions).toEqual([false]);
       expect(indexed()).toBe(0); // d19d873 wrote the other project's text into this sams.db
@@ -287,7 +287,7 @@ describe('CP-stm-086 audit S2 - writes defer on a busy write lock instead of blo
   }, 30_000);
 
   test.skipIf(!VEC_AVAILABLE)('the pending drain: a busy claim and a busy result write both wait, then every vector lands', async () => {
-    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN, batchSize: total });
+    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, ownership: testOwnership(), batchSize: total });
     samsDb.exec("UPDATE session_message_embeddings SET embedding_status = 'pending'");
     const rows = indexed();
     const provider = new HoldableProvider();
@@ -312,7 +312,7 @@ describe('CP-stm-086 audit S2 - writes defer on a busy write lock instead of blo
   }, 30_000);
 
   test.skipIf(!VEC_AVAILABLE)('GPT F03: a result write busy past its back-off reports no progress, counts the claims it could not release, and the next drain releases them', async () => {
-    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN, batchSize: total });
+    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, ownership: testOwnership(), batchSize: total });
     samsDb.exec("UPDATE session_message_embeddings SET embedding_status = 'pending'");
     const inProgress = () => samsDb.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM session_message_embeddings WHERE embedding_status = 'in_progress'").get()!.c;
     const provider = new HoldableProvider();
@@ -339,7 +339,7 @@ describe('CP-stm-086 audit S2 - writes defer on a busy write lock instead of blo
   }, 30_000);
 
   test.skipIf(!VEC_AVAILABLE)('Opus recheck M1: a give-up at the default pass size releases its claims in one statement - no thread freeze, and the next drain neither', async () => {
-    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN, batchSize: total });
+    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, ownership: testOwnership(), batchSize: total });
     samsDb.exec("UPDATE session_message_embeddings SET embedding_status = 'pending'");
     expect(indexed()).toBeGreaterThan(EMBEDDING_MAX_BATCH_SIZE); // a full default pass is claimed
     const inProgress = () => samsDb.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM session_message_embeddings WHERE embedding_status = 'in_progress'").get()!.c;

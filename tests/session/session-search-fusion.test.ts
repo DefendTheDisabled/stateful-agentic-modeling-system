@@ -27,7 +27,10 @@ import {
   createOpenCodeTestDb,
   seedOpenCodeData,
   ensureSessionFTS,
+  certifyTestSessions,
 } from './session-test-helpers.js';
+import { SESSION_INDEX_DIRECTORIES_DDL } from '../../src/core/schema.js';
+import { SESSION_SCOPE_ALL_OWN_VARIANT, SESSION_SCOPE_OVERFETCH } from '../../src/session/session-access.js';
 
 // ─── Test DB with manually controlled index data ───────────────
 
@@ -55,6 +58,8 @@ function createSessionEmbeddingsTable(db: Database): void {
       UNIQUE(session_id, message_index, chunk_index)
     ) STRICT;
   `);
+  // CP-stm-094 E: search is held to the database's admitted-own sessions.
+  db.exec(SESSION_INDEX_DIRECTORIES_DDL);
 }
 
 /**
@@ -94,6 +99,7 @@ function seedFusionData(db: Database): void {
       VALUES (${e.id}, '${e.sid}', ${e.mi}, 0, '${e.content}')
     `);
   }
+  certifyTestSessions(db, ['ses_f1', 'ses_f2']);
 }
 
 /**
@@ -117,6 +123,7 @@ function seedMultiChunkData(db: Database): void {
       VALUES (${c.id}, 'ses_mc', 0, ${c.ci}, '${c.content}')
     `);
   }
+  certifyTestSessions(db, ['ses_mc']);
 }
 
 beforeAll(() => {
@@ -525,6 +532,8 @@ describe('session_search_max_results fan-out honors config across remote project
       `);
     }
 
+    certifyTestSessions(remoteDb, ['ses_remote']);
+
     // Register ONLY the remote project so fan-out targets it (local search runs on localSamsDb).
     registerProject(fedDb, 'remote-project', remoteDir, 'Remote Project');
 
@@ -559,7 +568,7 @@ describe('session_search_max_results fan-out honors config across remote project
       fedDb,
       { ...CONFIG_DEFAULTS, session_search_max_results: 25 },
     );
-    if (Array.isArray(results)) throw new Error('Expected all-project payload');
+    if (Array.isArray(results) || !('partial_failures' in results)) throw new Error('Expected all-project payload');
     expect(results.results.length).toBeGreaterThan(20);
     expect(results.partial_failures).toEqual([]);
   });
@@ -572,7 +581,7 @@ describe('session_search_max_results fan-out honors config across remote project
       fedDb,
       { ...CONFIG_DEFAULTS, session_search_max_results: 25 },
     );
-    if (Array.isArray(results)) throw new Error('Expected all-project payload');
+    if (Array.isArray(results) || !('partial_failures' in results)) throw new Error('Expected all-project payload');
     expect(results.results.length).toBeLessThanOrEqual(5);
   });
 });
@@ -595,6 +604,10 @@ describe('CP-stm-080 Part B: session_search vector eligibility (C11) and k limit
   let nextId: number;
   const QUERY = 'unshared vocabulary';
   const K = SESSION_SEARCH_RRF_K;
+  // CP-stm-094 E4: every chunk here is own-certified, so the build's elected all-own arm runs.
+  const OVER = SESSION_SCOPE_ALL_OWN_VARIANT === 'overfetch' ? SESSION_SCOPE_OVERFETCH : 0;
+  const LIMIT_BELOW = Math.floor((VEC0_MAX_K - OVER) / 3);
+  const LIMIT_ABOVE = LIMIT_BELOW + 1;
 
   function unitVector(cosine: number): Float32Array {
     const vector = new Float32Array(768);
@@ -616,6 +629,7 @@ describe('CP-stm-080 Part B: session_search vector eligibility (C11) and k limit
       INSERT INTO session_content_fts (rowid, session_id, message_id, chunk_index, content)
       VALUES (?, ?, ?, ?, 'aubergine specimen')
     `).run(id, sessionId, messageIndex, chunkIndex);
+    certifyTestSessions(vdb, [sessionId]);
     if (vector) {
       vdb.query('INSERT INTO vec_session_messages(rowid, content_embedding) VALUES (?, ?)').run(id, vector);
       expect(vdb.query('SELECT rowid FROM vec_session_messages WHERE rowid = ?').get(id)).toEqual({ rowid: id });
@@ -684,7 +698,7 @@ describe('CP-stm-080 Part B: session_search vector eligibility (C11) and k limit
       expect(scoped[1].score).toBeCloseTo(1 / (K + 2), 12);
       expect(vectors.calls).toHaveLength(1);
       expect(vectors.calls[0].sql).toContain('rowid IN (SELECT id FROM session_message_embeddings WHERE session_id = ?)');
-      expect(vectors.calls[0].args).toEqual(['ses_target', 6]);
+      expect(vectors.calls[0].args).toEqual(['ses_target', 6 + OVER]);
     } finally { vectors.restore(); }
   });
 
@@ -696,8 +710,13 @@ describe('CP-stm-080 Part B: session_search vector eligibility (C11) and k limit
       const unscoped = await search({ limit: 2 });
       expect(keys(unscoped)).toEqual(['ses_other:0', 'ses_other:1']);
       expect(unscoped.map(row => row.match_type)).toEqual(['semantic', 'semantic']);
-      expect(vectors.calls[0].sql).not.toContain('rowid IN');
-      expect(vectors.calls[0].args).toEqual([6]); // 3 × limit, as before
+      if (SESSION_SCOPE_ALL_OWN_VARIANT === 'boundary') {
+        // The metadata rowid boundary, without a catalog join (all-own proved in the snapshot).
+        expect(vectors.calls[0].sql).toContain('rowid IN (SELECT id FROM session_message_embeddings)');
+      } else {
+        expect(vectors.calls[0].sql).not.toContain('rowid IN');
+      }
+      expect(vectors.calls[0].args).toEqual([6 + OVER]); // 3 × limit, as before (+ the elected orphan margin)
 
       const sameSession = await search({ session_id: 'ses_other', limit: 2 });
       expect(keys(sameSession)).toEqual(['ses_other:0', 'ses_other:1']);
@@ -753,20 +772,21 @@ describe('CP-stm-080 Part B: session_search vector eligibility (C11) and k limit
     const vectors = spyVectorQueries();
     const warn = spyOn(samsDebug, 'warn');
     try {
-      const below = await search({ limit: 1365 });
-      expect(vectors.calls.at(-1)!.args).toEqual([4095]);
+      const below = await search({ limit: LIMIT_BELOW });
+      expect(vectors.calls.at(-1)!.args).toEqual([LIMIT_BELOW * 3 + OVER]);
+      expect(LIMIT_BELOW * 3 + OVER).toBeLessThanOrEqual(4096);
       expect(keys(below)).toEqual(['ses_small:0', 'ses_small:1']);
       expect(sessionWarnings(warn)).toEqual([]);
 
-      const above = await search({ limit: 1366 });
-      expect(vectors.calls.at(-1)!.args).toEqual([4096]); // 3 × 1366 = 4098, clamped
+      const above = await search({ limit: LIMIT_ABOVE });
+      expect(vectors.calls.at(-1)!.args).toEqual([4096]); // 3 × LIMIT_ABOVE (+ margin) > 4096, clamped
       expect(keys(above)).toEqual(['ses_small:0', 'ses_small:1']);
       expect(above.map(row => row.match_type)).toEqual(['semantic', 'semantic']);
       expect(sessionWarnings(warn)).toEqual([
-        ['session-access', 'vec0 KNN budget clamped to sqlite-vec limit', { budget: 4098, k: 4096 }],
+        ['session-access', 'vec0 KNN budget clamped to sqlite-vec limit', { budget: LIMIT_ABOVE * 3 + OVER, k: 4096 }],
       ]);
 
-      const scopedAbove = await search({ session_id: 'ses_small', limit: 1366 });
+      const scopedAbove = await search({ session_id: 'ses_small', limit: LIMIT_ABOVE });
       expect(vectors.calls.at(-1)!.args).toEqual(['ses_small', 4096]);
       expect(keys(scopedAbove)).toEqual(['ses_small:0', 'ses_small:1']);
       expect(sessionWarnings(warn)).toHaveLength(2);

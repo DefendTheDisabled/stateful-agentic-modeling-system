@@ -17,7 +17,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { applySchema, applyVecSchema } from '../../src/core/schema.js';
 import { applyConnectionPragmas, loadExtensions } from '../../src/core/database.js';
-import { sessionSearch } from '../../src/session/session-access.js';
+import { sessionSearch, SESSION_SCOPE_OVERFETCH } from '../../src/session/session-access.js';
+import { certifyTestSessions } from '../session/session-test-helpers.js';
 import {
   cleanupSessionIndexOrphans,
   ORPHAN_CLEANUP_MAX_ROWS_PER_TX,
@@ -214,8 +215,12 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 B5 - cleanup-session-index-orphans',
     expect(completed.after).toEqual({ fts: 0, vectors: 0, attribution: 0 });
   });
 
-  test('search control: 3 orphan vectors among 604 hide the valid document from an unscoped search until the cleanup', async () => {
+  test('search control: orphan vectors past the no-boundary arm\'s margin hide the valid document until the cleanup', async () => {
     // GPT's v0.8 review probe (relay 2026-10-19T14-30, appendix): an in-memory database.
+    // CP-stm-094 E4: the metadata-boundary and mixed-scope arms exclude physical orphans before k;
+    // the no-boundary arm reads SESSION_SCOPE_OVERFETCH extra rows and then drops orphans, so it is
+    // displaced only by more orphans than that margin. The control uses that arm explicitly.
+    const orphans = 3 + SESSION_SCOPE_OVERFETCH;
     const mem = new Database(':memory:');
     applySchema(mem);
     expect(loadExtensions(mem).vecLoaded).toBe(true);
@@ -226,18 +231,23 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 B5 - cleanup-session-index-orphans',
       const fts = mem.prepare("INSERT INTO session_content_fts(rowid, session_id, message_id, chunk_index, content) VALUES (?, 'ses_valid', ?, 0, ?)");
       const v = mem.prepare('INSERT INTO vec_session_messages(rowid, content_embedding) VALUES (?, ?)');
       mem.exec('BEGIN');
-      for (let id = 1; id <= 3; id++) v.run(id, E0); // no metadata: genuine orphans, the nearest neighbours
-      for (let id = 4; id <= 603; id++) { ins.run(id, id, 'far valid document'); fts.run(id, id, 'far valid document'); v.run(id, E1); }
+      for (let id = 1; id <= orphans; id++) v.run(id, E0); // no metadata: genuine orphans, the nearest neighbours
+      for (let id = orphans + 1; id <= orphans + 600; id++) { ins.run(id, id, 'far valid document'); fts.run(id, id, 'far valid document'); v.run(id, E1); }
       ins.run(1000, 1000, 'good valid document'); fts.run(1000, 1000, 'good valid document'); v.run(1000, NEAR);
       mem.exec('COMMIT');
+      certifyTestSessions(mem, ['ses_valid']);
       const provider = { dimensions: 768, modelId: 'cp086-b5-fake', embedQuery: async () => E0 } as never;
+      const noBoundary = { allOwnVariant: 'overfetch' as const };
 
-      const before = await sessionSearch(oc, mem, provider, { query: 'qzx_unmatched', limit: 1 });
+      const before = await sessionSearch(oc, mem, provider, { query: 'qzx_unmatched', limit: 1 }, undefined, noBoundary);
       expect(before).toEqual([]);
+      // The metadata-boundary arm is not displaced by the same orphans (an elected recall property).
+      const bounded = await sessionSearch(oc, mem, provider, { query: 'qzx_unmatched', limit: 1 }, undefined, { allOwnVariant: 'boundary' });
+      expect(bounded[0]?.content_excerpt).toBe('good valid document');
       const report = await cleanupSessionIndexOrphans(mem, { apply: true, vecLoaded: true });
       expect(report.outcome).toBe('complete');
-      expect(report.deleted.vectors).toBe(3);
-      const after = await sessionSearch(oc, mem, provider, { query: 'qzx_unmatched', limit: 1 });
+      expect(report.deleted.vectors).toBe(orphans);
+      const after = await sessionSearch(oc, mem, provider, { query: 'qzx_unmatched', limit: 1 }, undefined, noBoundary);
       expect(after[0]?.content_excerpt).toBe('good valid document');
     } finally {
       oc.close();

@@ -328,6 +328,23 @@ CREATE INDEX IF NOT EXISTS idx_session_msg_embed_status ON session_message_embed
     WHERE embedding_status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_session_msg_session ON session_message_embeddings(session_id);`;
 
+/**
+ * CP-stm-094 E2: one row per indexed session. A nonnull `directory_key` is this database's
+ * admitted-own certificate (and its provenance); a row with null key is classified but withheld;
+ * no row means awaiting classification. `source_key` names the session store whose text the
+ * index holds (null only for an unresolved legacy source). UNIQUE data: backups keep it, and
+ * B1's index re-creation leaves it in place. Shared by CORE_DDL (fresh) and migration 16.
+ */
+export const SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION = 16;
+export const SESSION_INDEX_DIRECTORIES_MIGRATION_NAME = 'cp094_session_index_directories';
+
+export const SESSION_INDEX_DIRECTORIES_DDL = `CREATE TABLE IF NOT EXISTS session_index_directories (
+    session_id TEXT PRIMARY KEY,
+    directory_key TEXT,
+    source_key TEXT,
+    CHECK (directory_key IS NULL OR source_key IS NOT NULL)
+) STRICT;`;
+
 const SESSION_CONTENT_FTS_DDL = `CREATE VIRTUAL TABLE IF NOT EXISTS session_content_fts USING fts5(
     session_id UNINDEXED,
     message_id UNINDEXED,
@@ -832,6 +849,9 @@ ${SESSION_MESSAGE_EMBEDDINGS_DDL}
 -- session_id, message_id, chunk_index are UNINDEXED (stored for joining, not searchable).
 -- Only content is FTS-indexed. Rowids correspond to session_message_embeddings.id.
 ${SESSION_CONTENT_FTS_DDL}
+
+-- CP-stm-094 E2: admitted-own certificates and producing sources of indexed sessions (unique data).
+${SESSION_INDEX_DIRECTORIES_DDL}
 `;
 
 /**
@@ -1016,18 +1036,23 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
   const result = empty();
   const present = (): Set<string> => new Set(db.query<{ name: string }, []>(
     `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (
-       'schema_migrations', 'vector_attribution',
+       'schema_migrations', 'vector_attribution', 'session_index_directories',
        'session_message_embeddings', 'session_content_fts', 'project_file_manifest', 'project_files',
        'project_files_fts', 'vec_session_messages', 'vec_project_files')`,
   ).all().map(row => row.name));
   const incomplete = (names: Set<string>, unit: IndexUnit): boolean => unit.tables.some(table => !names.has(table));
+  // CP-stm-094 E3.5: a database stamped with the catalog migration whose catalog table is gone gets
+  // an empty one back (its sessions are then reclassified); chunks and vector ownership stay.
+  const catalogMissing = (names: Set<string>): boolean => !names.has('session_index_directories')
+    && db.query<{ ok: number }, [number]>('SELECT 1 AS ok FROM schema_migrations WHERE version = ?')
+      .get(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION) !== null;
   const failed = (err: unknown): EnsureIndexTablesResult =>
     ({ ...empty(), outcome: 'failed', error: err instanceof Error ? err.message : String(err) });
 
   try {
     const seen = present();
     if (!seen.has('schema_migrations')) return { ...result, outcome: 'fresh' };
-    if (!INDEX_UNITS.some(unit => incomplete(seen, unit))) return result;
+    if (!INDEX_UNITS.some(unit => incomplete(seen, unit)) && !catalogMissing(seen)) return result;
     options.beforeLock?.();
     db.exec('BEGIN IMMEDIATE');
   } catch (err) {
@@ -1037,9 +1062,14 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
   try {
     const names = present();
     const pending = INDEX_UNITS.filter(unit => incomplete(names, unit));
-    if (pending.length === 0) {
+    const restoreCatalog = catalogMissing(names);
+    if (pending.length === 0 && !restoreCatalog) {
       db.exec('ROLLBACK');
       return { ...result, outcome: 'raced' };
+    }
+    if (restoreCatalog) {
+      db.exec(SESSION_INDEX_DIRECTORIES_DDL);
+      result.created.push('session_index_directories');
     }
     for (const unit of pending) {
       if (names.has(unit.vecTable) && !options.vecLoaded) {
@@ -1236,7 +1266,7 @@ const EXPECTED_TABLES = [
   'coactivation_pairs', 'transition_counts', 'session_agents', 'delegation_events',
   'retrieval_feedback', 'validation_findings', 'project_file_manifest', 'project_files',
   'schema_migrations', 'tool_write_log', 'session_message_embeddings',
-  'vector_attribution',
+  'vector_attribution', 'session_index_directories',
 ];
 
 const EXPECTED_FTS_TABLES = [

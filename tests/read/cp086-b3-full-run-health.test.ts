@@ -28,7 +28,7 @@ import { applySchema, ensureIndexTables, SESSION_INDEX_TABLES } from '../../src/
 import { applyConnectionPragmas } from '../../src/core/database.js';
 import { seedProjectMeta } from '../fixtures/test-helpers.js';
 import type { ProjectStatusReport } from '../../src/types.js';
-import { createOpenCodeTestDb, ensureSessionFTS, PROJECT_IDS, seedOpenCodeData } from '../session/session-test-helpers.js';
+import { createOpenCodeTestDb, ensureSessionFTS, PROJECT_IDS, seedOpenCodeData, testOwnership } from '../session/session-test-helpers.js';
 
 const opened: Database[] = [];
 const aborts: AbortController[] = [];
@@ -79,7 +79,7 @@ function windowRunner(db: Database, sessionDb: Database, label: string): Session
   const runner = createSessionIndexRunner({
     samsDb: db, sessionDb,
     dbPath: join(tmpdir(), `cp086-b3-${label}-${crypto.randomUUID()}`, '.state', 'sams.db'),
-    projectId: PROJECT_IDS.MAIN, vecAvailable: false, embeddingProvider: null,
+    ownership: testOwnership(), vecAvailable: false, embeddingProvider: null,
     owner: createOwnerToken(`cp086-b3-${label}`), signal: abort.signal,
   });
   runners.push(runner);

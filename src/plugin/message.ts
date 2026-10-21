@@ -194,8 +194,11 @@ export interface MessageHandlerDeps {
   activationMode?: ActivationMode;
   /** Read-type tool whitelist for stimulus extraction (CP-016) */
   readToolWhitelist?: Set<string>;
-  /** OpenCode project ID for session scoping (CP-040) */
-  opencodeProjectId?: string | null;
+  /**
+   * CP-stm-094 E (replacing CP-040's OpenCode project id): the session ownership scope is
+   * resolved (supported start directory and known store); maintenance's session work fails closed without it.
+   */
+  sessionScopeReady?: boolean;
   /** Master switch for SAMS hooks (§2.4 hook_enabled config key) */
   hookEnabled?: boolean;
   /** CP-027: Backup configuration */
@@ -1364,7 +1367,7 @@ export class MessageHandler {
           sessionDb: this.deps.sessionDb,
           vecAvailable: this.deps.vecAvailable,
           federationDb: this.deps.federationDb,
-          opencodeProjectId: this.deps.opencodeProjectId,  // CP-040
+          sessionScopeReady: this.deps.sessionScopeReady,  // CP-stm-094 E
           sessionOrphanCloser: this.deps.sessionManager,  // CP-044
           config: this.deps.resolvedConfig,  // CP-050: passive decay authority
           sessionPipelineStatus: this.deps.sessionPipeline?.status,  // S3: skip session indexing if v2-suspected

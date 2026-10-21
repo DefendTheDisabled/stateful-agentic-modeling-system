@@ -24,7 +24,7 @@ import { samsDebug } from '../../src/core/debug.js';
 import { createTestDb, cleanupDb } from '../fixtures/test-helpers.js';
 import { EMBEDDING_DIMENSIONS, EMBEDDING_MAX_BATCH_SIZE } from '../../src/constants.js';
 import type { EmbeddingProvider, ReportedEmbeddings } from '../../src/types.js';
-import { createOpenCodeTestDb, PROJECT_IDS } from './session-test-helpers.js';
+import { createOpenCodeTestDb, PROJECT_IDS, testOwnership, certifyTestSessions } from './session-test-helpers.js';
 
 const VEC_AVAILABLE = (() => {
   const probe = createTestDb();
@@ -104,6 +104,7 @@ async function holdMutex(): Promise<{ holder: GatedProvider; done: Promise<numbe
     VALUES ('ses_old', 0, 0, 'user', 'h-old', 'pending')`);
   const id = samsDb.query<{ id: number }, []>("SELECT id FROM session_message_embeddings WHERE session_id = 'ses_old'").get()!.id;
   samsDb.prepare("INSERT INTO session_content_fts (rowid, session_id, message_id, chunk_index, content) VALUES (?, 'ses_old', 0, 0, 'an older message')").run(id);
+  certifyTestSessions(samsDb, ['ses_old']); // CP-stm-094 E: claims require an own certificate
   const holder = new GatedProvider();
   holder.hold();
   const done = embedPendingChunks(samsDb, holder, 1);
@@ -152,7 +153,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 B2 — real-time drains wait for the
     addMessage('msg_b2_1', 1000, 'The first message written while the drain mutex is held.');
     addMessage('msg_b2_2', 2000, 'The second message written while the drain mutex is held.');
     for (const [id, text] of [['msg_b2_1', 'The first message written while the drain mutex is held.'], ['msg_b2_2', 'The second message written while the drain mutex is held.']]) {
-      expect(await indexSessionPart({ samsDb, sessionDb, part: partFor(id, text), embeddingProvider: provider, vecAvailable: true })).toBe(1);
+      expect(await indexSessionPart({ ownership: testOwnership(), samsDb, sessionDb, part: partFor(id, text), embeddingProvider: provider, vecAvailable: true })).toBe(1);
     }
     await sleep(30);
     expect(provider.calls).toBe(0); // waiting, not running alongside the holder
@@ -173,7 +174,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 B2 — real-time drains wait for the
     const { holder, done } = await holdMutex();
     const provider = new GatedProvider();
     addMessage('msg_b2_1', 1000, 'Only this message belongs to the waiter.');
-    expect(await indexSessionPart({ samsDb, sessionDb, part: partFor('msg_b2_1', 'Only this message belongs to the waiter.'), embeddingProvider: provider, vecAvailable: true })).toBe(1);
+    expect(await indexSessionPart({ ownership: testOwnership(), samsDb, sessionDb, part: partFor('msg_b2_1', 'Only this message belongs to the waiter.'), embeddingProvider: provider, vecAvailable: true })).toBe(1);
     // While it waits, NEWER pending rows appear from elsewhere (another window's write, a released
     // claim): a claim of the newest pending rows would take one of these instead of its own.
     samsDb.exec(`INSERT INTO session_message_embeddings (session_id, message_index, chunk_index, role, content_hash, embedding_status)
@@ -181,6 +182,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 B2 — real-time drains wait for the
     for (const row of samsDb.query<{ id: number }, []>("SELECT id FROM session_message_embeddings WHERE session_id = 'ses_other'").all()) {
       samsDb.prepare("INSERT INTO session_content_fts (rowid, session_id, message_id, chunk_index, content) VALUES (?, 'ses_other', 0, 0, 'elsewhere')").run(row.id);
     }
+    certifyTestSessions(samsDb, ['ses_other']); // claimable, so leaving them is the waiter's choice
     holder.release();
     await done;
     expect(await waitFor(() => provider.calls > 0 && (statusCounts().in_progress ?? 0) === 0, 3_000)).toBe(true);
@@ -196,7 +198,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 B2 — real-time drains wait for the
       const provider = new GatedProvider();
       let active = true;
       addMessage('msg_b2_1', 1000, 'Written just before the window closed.');
-      expect(await indexSessionPart({
+      expect(await indexSessionPart({ ownership: testOwnership(), 
         samsDb, sessionDb, part: partFor('msg_b2_1', 'Written just before the window closed.'), embeddingProvider: provider, vecAvailable: true,
         eligible: () => active,
       })).toBe(1);
@@ -234,7 +236,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 B2 — real-time drains wait for the
       const provider = new GatedProvider();
       const text = textOfChunks(n);
       addMessage(`msg_b2_${n}`, 1000, text);
-      expect(await indexSessionPart({ samsDb, sessionDb, part: partFor(`msg_b2_${n}`, text), embeddingProvider: provider, vecAvailable: true })).toBe(n);
+      expect(await indexSessionPart({ ownership: testOwnership(), samsDb, sessionDb, part: partFor(`msg_b2_${n}`, text), embeddingProvider: provider, vecAvailable: true })).toBe(n);
       expect(await waitFor(() => (statusCounts().pending ?? 0) === 0 && (statusCounts().in_progress ?? 0) === 0, 10_000)).toBe(true);
       expect(statusCounts()).toEqual({ complete: n });
       expect(samsDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM vec_session_messages_rowids').get()!.c).toBe(n);
@@ -248,7 +250,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 B2 — real-time drains wait for the
     const n = EMBEDDING_MAX_BATCH_SIZE + 1;
     const text = textOfChunks(n);
     addMessage('msg_b2_taken', 1000, text);
-    expect(await indexSessionPart({ samsDb, sessionDb, part: partFor('msg_b2_taken', text), embeddingProvider: provider, vecAvailable: true })).toBe(n);
+    expect(await indexSessionPart({ ownership: testOwnership(), samsDb, sessionDb, part: partFor('msg_b2_taken', text), embeddingProvider: provider, vecAvailable: true })).toBe(n);
     // While the waiter waits, another drain completes its first 128 rows (another window's pass).
     const ids = rowIdsOf('ses_b2');
     samsDb.prepare("UPDATE session_message_embeddings SET embedding_status = 'complete' WHERE id IN (SELECT value FROM json_each(?))")
@@ -266,7 +268,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 B2 — real-time drains wait for the
     const n = EMBEDDING_MAX_BATCH_SIZE + 1;
     const text = textOfChunks(n);
     addMessage('msg_b2_null', 1000, text);
-    expect(await indexSessionPart({ samsDb, sessionDb, part: partFor('msg_b2_null', text), embeddingProvider: provider, vecAvailable: true })).toBe(n);
+    expect(await indexSessionPart({ ownership: testOwnership(), samsDb, sessionDb, part: partFor('msg_b2_null', text), embeddingProvider: provider, vecAvailable: true })).toBe(n);
     expect(await waitFor(() => provider.calls > 0 && (statusCounts().in_progress ?? 0) === 0, 5_000)).toBe(true);
     await sleep(50);
     expect(provider.calls).toBe(1); // the second chunk was not attempted after the all-null pass
@@ -312,6 +314,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 B2 — a busy write lock leaves the 
       fileDb.prepare("INSERT INTO session_content_fts (rowid, session_id, message_id, chunk_index, content) VALUES (?, 'ses_busy', 0, ?, ?)").run(id, i, `busy chunk ${i}`);
       ids.push(id);
     }
+    certifyTestSessions(fileDb, ['ses_busy']);
     const provider = new GatedProvider();
     other.exec('BEGIN IMMEDIATE');
     const started = performance.now();
@@ -339,6 +342,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 B2 — a busy write lock leaves the 
         ids.push(row.id);
         fileDb.prepare("INSERT INTO session_content_fts (rowid, session_id, message_id, chunk_index, content) VALUES (?, 'ses_busy', 0, ?, 'synthetic busy chunk')").run(row.id, i);
       }
+      certifyTestSessions(fileDb, ['ses_busy']);
       let claims = 0;
       const prepare = fileDb.prepare.bind(fileDb);
       const spy = spyOn(fileDb, 'prepare').mockImplementation(((sql: string, ...args: unknown[]) => {

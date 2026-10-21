@@ -34,6 +34,7 @@ import { initializeTestPlugin, invokeTestSamsPlugin } from '../fixtures/plugin-t
 import type { SessionSearchParams } from '../../src/index.js';
 import { hybridSearch } from '../../src/read/search.js';
 import { SEARCH_RANKING_FAMILY } from '../../src/constants.js';
+import { certifyTestSessions } from '../session/session-test-helpers.js';
 
 // ─── Helpers ────────────────────────────────────────────────
 
@@ -1794,6 +1795,7 @@ describe('CP-stm-080 Part B: scoped file, session and state searches through the
       VALUES (?, ?, ?, 0, 'aubergine specimen')`).run(id, sessionId, messageIndex);
     db.query('INSERT INTO vec_session_messages(rowid, content_embedding) VALUES (?, ?)').run(id, unitVector(cosine));
     assertVector('vec_session_messages', id);
+    certifyTestSessions(db, [sessionId]); // CP-stm-094 E: an own session
   }
 
   function addEntry(entryId: string, section: string, cosine: number): void {

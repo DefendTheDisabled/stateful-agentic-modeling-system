@@ -71,6 +71,7 @@ test('[CHANGE T-C1] status recognizes recorded session-backfill skips and deferr
   meta(db,'session_counter','10'); meta(db,'last_maintenance_session_index','10');
   const markers=[
     'session_indexing_backfill:skipped_v2_suspected',
+    'session_indexing_backfill:skipped_no_session_scope',
     'session_indexing_backfill:skipped_no_project_id',
     'session_indexing_backfill:deferred_state_queue',
     'session_indexing_backfill:skipped_no_session_db',

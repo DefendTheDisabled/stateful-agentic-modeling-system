@@ -64,8 +64,11 @@ export interface MaintenanceOptions {
   vecAvailable?: boolean;
   /** Federation database for orphaned project cleanup (CP-028.06) */
   federationDb?: Database | null;
-  /** OpenCode project ID for session scoping (CP-040) */
-  opencodeProjectId?: string | null;
+  /**
+   * CP-stm-094 E (replacing CP-040's OpenCode project id): the session ownership scope is
+   * resolved - a supported start directory and a known session store. Fail-closed when false.
+   */
+  sessionScopeReady?: boolean;
   /** Session manager for stale session closure (CP-044) */
   sessionOrphanCloser?: SessionOrphanCloser | null;
   /** CP-050: in-memory resolved config — decay authority for passive decay (local path) */
@@ -280,10 +283,9 @@ export async function runProgrammaticMaintenance(
         }
 
         if (stateQueueEmpty) {
-          // CP-040: Fail-closed — skip session indexing without project ID
-          const opcProjectId = options?.opencodeProjectId;
-          if (!opcProjectId) {
-            tasksRun.push('session_indexing_backfill:skipped_no_project_id');
+          // CP-stm-094 E (replacing CP-040's project id): fail closed without a session scope
+          if (!options?.sessionScopeReady) {
+            tasksRun.push('session_indexing_backfill:skipped_no_session_scope');
           } else if (!options?.startSessionIndexRun) {
             tasksRun.push('session_indexing_backfill:skipped_no_run_starter');
           } else {
@@ -323,8 +325,8 @@ export async function runProgrammaticMaintenance(
         // and record the starter's answer (`background_running` while a run is in flight).
         if (sessionRunStarted) {
           tasksRun.push('session_orphan_cleanup:in_session_index_run');
-        } else if (!options?.opencodeProjectId) {
-          tasksRun.push('session_orphan_cleanup:skipped_no_project_id');
+        } else if (!options?.sessionScopeReady) {
+          tasksRun.push('session_orphan_cleanup:skipped_no_session_scope');
         } else if (!options?.startSessionIndexRun) {
           tasksRun.push('session_orphan_cleanup:skipped_no_run_starter');
         } else {

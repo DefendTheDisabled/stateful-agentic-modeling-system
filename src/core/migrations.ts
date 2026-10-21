@@ -15,6 +15,10 @@ import {
   SESSION_AGENTS_INDEX_DDL,
   SESSION_AGENTS_ROLE_CONSTRAINT_NAME,
   VECTOR_ATTRIBUTION_DDL,
+  SESSION_INDEX_DIRECTORIES_DDL,
+  SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION,
+  SESSION_INDEX_DIRECTORIES_MIGRATION_NAME,
+  SESSION_INDEX_PROGRESS_KEYS,
   applyInjectionLogCarrierSchema,
   toStoredDdl,
 } from './schema.js';
@@ -786,6 +790,21 @@ const MIGRATIONS: Migration[] = [
     name: CP087_COVERAGE_MIGRATION_NAME,
     apply: (db: Database) => { installSearchCoverage(db); },
   }] : []),
+  {
+    version: SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION,
+    name: SESSION_INDEX_DIRECTORIES_MIGRATION_NAME,
+    apply: (db: Database) => {
+      // CP-stm-094 E2/E3.5: the admitted-own/source catalog, then ONE reset of the session batch
+      // cursor (and its tie companion) and the run/full-run summaries for the changed domain.
+      // CREATE-ONLY for the table: no existing row is rewritten, no chunk/FTS/vector row is touched.
+      // The background run then classifies the indexed sessions and replays history through the
+      // already-indexed skip path (no re-embedding). On a fresh database CORE_DDL already holds
+      // the table and there is no cursor yet: a no-op.
+      db.exec(SESSION_INDEX_DIRECTORIES_DDL);
+      const placeholders = SESSION_INDEX_PROGRESS_KEYS.map(() => '?').join(', ');
+      db.prepare(`DELETE FROM project_meta WHERE key IN (${placeholders})`).run(...SESSION_INDEX_PROGRESS_KEYS);
+    },
+  },
 ];
 
 /**

@@ -32,6 +32,15 @@ import {
 import { embedDocumentBatchAttributed } from '../write/embedding.js';
 import { recordVectorAttribution, deleteVectorAttribution } from '../core/schema.js';
 import { samsDebug } from '../core/debug.js';
+import {
+  admitSession,
+  directoryCandidateSql,
+  ownSessionIdsJson,
+  recordCustody,
+  SESSION_DIRECTORY_SQL,
+  type Admission,
+  type SessionOwnership,
+} from './session-directory.js';
 
 // ─── Row interfaces for OpenCode queries ───────────────────────
 
@@ -86,6 +95,8 @@ interface NormalizedIndexResult {
   embeddedQueued: boolean;
   changed: boolean;
   rowIds: number[];
+  /** CP-stm-094 E: the admission refused the write; nothing was written. */
+  refused?: Admission;
 }
 
 // ─── Content Hashing ───────────────────────────────────────────
@@ -521,22 +532,45 @@ function classifyMessageHead(head: MessageHead, roleNotice: MessageRoleNotice): 
   };
 }
 
-/** A session's project, by primary key (audit S1: membership re-checked after every yield). */
-const SESSION_PROJECT_SQL = `SELECT project_id FROM session WHERE id = ?`;
-
-function sessionInProject(
+/**
+ * CP-stm-094 E: a session's admission, re-read inside each slice (audit S1: membership is
+ * re-checked after every yield) and cached for the slice only. Replaces the repository-id
+ * membership test: the session's directory and this database's certificate decide.
+ */
+function admissionFor(
+  samsDb: Database,
   sessionDb: Database,
   sessionId: string,
-  projectId: string,
-  cache: Map<string, boolean>,
-): boolean {
-  let ours = cache.get(sessionId);
-  if (ours === undefined) {
-    const row = sessionDb.query<{ project_id: string | null }, [string]>(SESSION_PROJECT_SQL).get(sessionId);
-    ours = row?.project_id === projectId;
-    cache.set(sessionId, ours);
+  ownership: SessionOwnership,
+  cache: Map<string, Admission>,
+): Admission {
+  let admission = cache.get(sessionId);
+  if (admission === undefined) {
+    admission = admitSession(samsDb, sessionDb, sessionId, ownership);
+    cache.set(sessionId, admission);
   }
-  return ours;
+  return admission;
+}
+
+/** After a committed-to-be text write: record custody once, then treat the session as established. */
+function custodyWritten(
+  samsDb: Database,
+  sessionId: string,
+  ownership: SessionOwnership,
+  cache: Map<string, Admission>,
+): void {
+  const admission = cache.get(sessionId);
+  if (!admission?.ok || !ownership.sourceKey) return;
+  recordCustody(samsDb, sessionId, admission, ownership.sourceKey);
+  cache.set(sessionId, { ok: true, established: true, key: admission.key, certify: false, retag: false });
+}
+
+/** Count of a refused admission, by kind (run diagnostics). */
+function countRefusal(result: { skipped: number; withheld: number; refused: number }, admission: Admission): void {
+  if (admission.ok) return;
+  if (admission.reason === 'gone') result.skipped++;
+  else if (admission.reason === 'contradictory') result.refused++;
+  else result.withheld++;
 }
 
 /**
@@ -700,6 +734,11 @@ function indexNormalizedSessionMessage(options: {
   vecAvailable: boolean;
   mode: NormalizedIndexMode;
   manageTransaction?: boolean;
+  /**
+   * CP-stm-094 E2/E3.4: admission checked inside the write transaction, and the certificate or
+   * source retag it earned written with the text (only when text is written).
+   */
+  custody?: { admit: () => Admission; sourceKey: string };
 }): NormalizedIndexResult {
   const {
     samsDb,
@@ -711,6 +750,7 @@ function indexNormalizedSessionMessage(options: {
     vecAvailable,
     mode,
     manageTransaction = true,
+    custody,
   } = options;
 
   const desiredChunks = buildDesiredChunks(fullText);
@@ -719,6 +759,19 @@ function indexNormalizedSessionMessage(options: {
   }
 
   const runBody = (): NormalizedIndexResult => {
+    let admission: Admission | null = null;
+    if (custody) {
+      admission = custody.admit();
+      if (!admission.ok) return { ftsIndexed: 0, embeddedQueued: false, changed: false, rowIds: [], refused: admission };
+    }
+    const result = writeBody();
+    if (admission?.ok && custody && (result.changed || result.ftsIndexed > 0)) {
+      recordCustody(samsDb, sessionId, admission, custody.sourceKey);
+    }
+    return result;
+  };
+
+  const writeBody = (): NormalizedIndexResult => {
     const analysis = analyzeIndexState(samsDb, sessionId, messageIndex, role, desiredChunks, vecAvailable);
     if (analysis.fullyConsistent) {
       return {
@@ -921,24 +974,30 @@ function writeSessionBatchCursor(samsDb: Database, cursor: SessionBatchCursor, g
  * ~94 ms cold at ~3k sessions), nearly independent of LIMIT - so the background run fetches
  * one large page and works through it across slices.
  */
-const BATCH_CANDIDATES_SQL = `
+/**
+ * CP-stm-094 E3.3: candidates are messages of sessions whose directory matches a current or
+ * recorded own path (a superset by the SQL expression, validated per session in the slice) OR
+ * that this database already certified as its own - bound ONCE per page as two JSON arrays, never
+ * per-chunk placeholders. Both arms are applied before the cursor order and LIMIT.
+ */
+function batchCandidatesSql(platform: 'win32' | 'posix'): string {
+  return `
   SELECT m.id AS message_id, m.session_id, m.time_created
   FROM message m
   WHERE (m.time_created, m.id) > (?, ?)
-    AND m.session_id IN (SELECT id FROM session WHERE project_id = ?)
+    AND m.session_id IN (
+      SELECT s.id FROM session s WHERE ${directoryCandidateSql('s.directory', platform)} IN (SELECT value FROM json_each(?))
+      UNION
+      SELECT value FROM json_each(?)
+    )
   ORDER BY m.time_created ASC, m.id ASC
   LIMIT ?`;
-const BATCH_CANDIDATES_UNSCOPED_SQL = `
-  SELECT m.id AS message_id, m.session_id, m.time_created
-  FROM message m
-  WHERE (m.time_created, m.id) > (?, ?)
-  ORDER BY m.time_created ASC, m.id ASC
-  LIMIT ?`;
+}
 
 export const SESSION_BATCH_SQL = Object.freeze({
-  candidates: BATCH_CANDIDATES_SQL,
-  candidatesUnscoped: BATCH_CANDIDATES_UNSCOPED_SQL,
-  sessionProject: SESSION_PROJECT_SQL,
+  candidates: batchCandidatesSql('win32'),
+  candidatesPosix: batchCandidatesSql('posix'),
+  sessionDirectory: SESSION_DIRECTORY_SQL,
 });
 
 export interface SessionBatchCandidate {
@@ -970,16 +1029,16 @@ export interface SessionBatchPage {
 export function fetchSessionBatchPage(options: {
   sessionDb: Database;
   samsDb: Database;
-  projectId?: string;
+  ownership: SessionOwnership;
   limit: number;
 }): SessionBatchPage {
   const cursor = readSessionBatchCursor(options.samsDb);
   const t0 = performance.now();
-  const candidates = options.projectId
-    ? options.sessionDb.query<SessionBatchCandidate, [number, string, string, number]>(BATCH_CANDIDATES_SQL)
-      .all(cursor.time, cursor.id, options.projectId, options.limit)
-    : options.sessionDb.query<SessionBatchCandidate, [number, string, number]>(BATCH_CANDIDATES_UNSCOPED_SQL)
-      .all(cursor.time, cursor.id, options.limit);
+  const directories = JSON.stringify(options.ownership.candidateDirectoryValues());
+  const ownIds = ownSessionIdsJson(options.samsDb);
+  const candidates = options.sessionDb
+    .query<SessionBatchCandidate, [number, string, string, string, number]>(batchCandidatesSql(options.ownership.platform))
+    .all(cursor.time, cursor.id, directories, ownIds, options.limit);
   return { candidates, next: 0, full: candidates.length >= options.limit, fetchMs: performance.now() - t0 };
 }
 
@@ -994,8 +1053,15 @@ export interface SessionBatchSliceResult {
   consumed: number;
   /** Consumed messages whose role is neither user nor assistant (audit C4; D2's premise). */
   otherRoles: number;
-  /** Consumed candidates gone, or no longer in this project, when re-read (audit S1). */
+  /** Consumed candidates gone when re-read (audit S1). */
   skipped: number;
+  /**
+   * CP-stm-094 E: consumed candidates whose session is not admitted here (another directory,
+   * another claimant's tenure, ambiguous evidence, unsupported directory, or no known source).
+   */
+  withheld: number;
+  /** CP-stm-094 E3.4: contradictory foreign content for an established own session, refused. */
+  refused: number;
   /**
    * Consumed candidates whose position already holds index rows: skipped without reading the
    * message row or its parts (Fresh v0.6 review V1).
@@ -1029,17 +1095,19 @@ export function indexSessionPageSync(options: {
   samsDb: Database;
   embeddingProvider: EmbeddingProvider | null;
   vecAvailable?: boolean;
-  projectId?: string;
+  /** CP-stm-094 E: this project's session ownership (start directory, source, tenure). */
+  ownership: SessionOwnership;
   page: SessionBatchPage;
   slicer?: SliceController;
   shortBusyWait?: boolean;
   /** Each oversized message read (audit round; the run's `oversized_reads`). */
   onOversizedRead?: OversizedReadObserver;
 }): SessionBatchSliceResult {
-  const { sessionDb, samsDb, embeddingProvider, page, slicer, projectId, onOversizedRead } = options;
+  const { sessionDb, samsDb, embeddingProvider, page, slicer, ownership, onOversizedRead } = options;
   const vecAvailable = options.vecAvailable ?? false;
   const result: SessionBatchSliceResult = {
-    processed: 0, ftsIndexed: 0, fetched: 0, consumed: 0, otherRoles: 0, skipped: 0, alreadyIndexed: 0, busy: false,
+    processed: 0, ftsIndexed: 0, fetched: 0, consumed: 0, otherRoles: 0, skipped: 0, withheld: 0, refused: 0,
+    alreadyIndexed: 0, busy: false,
   };
   if (page.next >= page.candidates.length) return result;
 
@@ -1052,7 +1120,7 @@ export function indexSessionPageSync(options: {
     const head = readMessageHead(sessionDb, first.message_id);
     if (
       head && isOversized(head)
-      && (!projectId || sessionInProject(sessionDb, head.session_id, projectId, new Map()))
+      && admitSession(samsDb, sessionDb, head.session_id, ownership).ok
       && !messageHasIndexRows(samsDb, head.session_id, resolveMessagePosition(sessionDb, head.session_id, first.message_id, head.time_created))
     ) {
       page.prepared = { messageId: first.message_id, roleNotice: readMessageRoleNotice(sessionDb, first.message_id, head, onOversizedRead) };
@@ -1070,7 +1138,7 @@ export function indexSessionPageSync(options: {
 
   const startNext = page.next;
   const indexCache: MessageIndexCache = { sessionMessageIndices: new Map() };
-  const membership = new Map<string, boolean>();
+  const membership = new Map<string, Admission>();
   let last: SessionBatchCandidate | null = null;
   try {
     while (page.next < page.candidates.length) {
@@ -1078,7 +1146,9 @@ export function indexSessionPageSync(options: {
       // The head (existence, session, size) and the position are always read fresh, without the
       // message JSON; only the role/marker read of an oversized row may come from before the lock.
       const head = readMessageHead(sessionDb, candidate.message_id);
-      const ours = head !== null && (!projectId || sessionInProject(sessionDb, head.session_id, projectId, membership));
+      // CP-stm-094 E: admission (directory, tenure, certificate), read inside this transaction.
+      const admission = head !== null ? admissionFor(samsDb, sessionDb, head.session_id, ownership, membership) : null;
+      const ours = admission?.ok === true;
       const messageIndex = ours
         ? resolveSessionMessageIndex(sessionDb, head!.session_id, candidate.message_id, indexCache)
         : -1;
@@ -1104,8 +1174,9 @@ export function indexSessionPageSync(options: {
       result.consumed++;
 
       if (!ours) {
-        // Gone, or its session is no longer in this project (audit S1).
-        result.skipped++;
+        // Gone (audit S1), or its session is not admitted here (CP-stm-094 E).
+        if (admission) countRefusal(result, admission);
+        else result.skipped++;
         if (slicer?.shouldYield()) break;
         continue;
       }
@@ -1138,6 +1209,8 @@ export function indexSessionPageSync(options: {
             mode: 'insert-ignore',
             manageTransaction: false,
           });
+          // CP-stm-094 E2: a real text write records the certificate/source with it.
+          if (written.changed || written.ftsIndexed > 0) custodyWritten(samsDb, message.sessionId, ownership, membership);
           result.ftsIndexed += written.ftsIndexed;
           result.processed++;
         }
@@ -1173,22 +1246,24 @@ export function indexSessionBatchSync(options: {
   samsDb: Database;
   embeddingProvider: EmbeddingProvider | null;
   vecAvailable?: boolean;
-  projectId?: string | null;
+  /** CP-stm-094 E: required; without it nothing is indexed (no unscoped indexing). */
+  ownership?: SessionOwnership | null;
   batchSize?: number;
   slicer?: SliceController;
   shortBusyWait?: boolean;
 }): SessionBatchSliceResult {
   const empty: SessionBatchSliceResult = {
-    processed: 0, ftsIndexed: 0, fetched: 0, consumed: 0, otherRoles: 0, skipped: 0, alreadyIndexed: 0, busy: false,
+    processed: 0, ftsIndexed: 0, fetched: 0, consumed: 0, otherRoles: 0, skipped: 0, withheld: 0, refused: 0,
+    alreadyIndexed: 0, busy: false,
   };
-  if (options.projectId === null) {
-    samsDebug.warn('session-embeddings', 'indexSessionBatchSync called with null projectId - refusing to index unscoped');
+  if (!options.ownership) {
+    samsDebug.warn('session-embeddings', 'indexSessionBatchSync called without session ownership - refusing to index unscoped');
     return empty;
   }
   const page = fetchSessionBatchPage({
     sessionDb: options.sessionDb,
     samsDb: options.samsDb,
-    projectId: options.projectId,
+    ownership: options.ownership,
     limit: options.batchSize ?? SESSION_EMBED_BATCH_SIZE,
   });
   if (page.candidates.length === 0) return empty;
@@ -1197,7 +1272,7 @@ export function indexSessionBatchSync(options: {
     samsDb: options.samsDb,
     embeddingProvider: options.embeddingProvider,
     vecAvailable: options.vecAvailable,
-    projectId: options.projectId,
+    ownership: options.ownership,
     page,
     slicer: options.slicer,
     shortBusyWait: options.shortBusyWait,
@@ -1229,8 +1304,11 @@ export async function processSessionBatch(options: {
   embeddingProvider: EmbeddingProvider | null;
   batchSize?: number;
   vecAvailable?: boolean;
-  /** OpenCode project_id to scope indexing to current project (audit fix: GPT HIGH #5) */
-  projectId?: string | null;
+  /**
+   * CP-stm-094 E: this project's session ownership. Required: without it nothing is indexed
+   * (replaces the repository-id scope of CP-040/GPT HIGH #5).
+   */
+  ownership?: SessionOwnership | null;
 }): Promise<{ processed: number; embedded: number; ftsIndexed: number; fetched: number }> {
   const {
     sessionDb,
@@ -1243,8 +1321,8 @@ export async function processSessionBatch(options: {
   // CP-040 audit fix: Defense-in-depth — reject explicit null projectId.
   // Callers should guard before calling, but this prevents silent unscoped indexing
   // if a future caller forgets the guard.
-  if (options.projectId === null) {
-    samsDebug.warn('session-embeddings', 'processSessionBatch called with null projectId — refusing to index unscoped');
+  if (!options.ownership) {
+    samsDebug.warn('session-embeddings', 'processSessionBatch called without session ownership — refusing to index unscoped');
     return { processed: 0, embedded: 0, ftsIndexed: 0, fetched: 0 };
   }
 
@@ -1260,7 +1338,7 @@ export async function processSessionBatch(options: {
       samsDb,
       embeddingProvider,
       vecAvailable,
-      projectId: options.projectId,
+      ownership: options.ownership,
       batchSize,
     });
     processed = slice.processed;
@@ -1281,11 +1359,13 @@ export async function processSessionBatch(options: {
         const chunkSize = Math.min(EMBEDDING_BATCH_SIZE, pendingLimit - totalEmbedded);
 
         // Claim next chunk atomically
+        // CP-stm-094 E3.4: only rows of sessions this database admitted as its own.
         const claimed = samsDb.prepare(`
           UPDATE session_message_embeddings SET embedding_status = 'in_progress'
           WHERE id IN (
             SELECT id FROM session_message_embeddings
             WHERE embedding_status = 'pending'
+              AND session_id IN (SELECT session_id FROM session_index_directories WHERE directory_key IS NOT NULL)
             ORDER BY id
             LIMIT ?
           )
@@ -1400,6 +1480,11 @@ export async function indexSessionPart(options: {
   /** Internal: retries already made after a busy write lock (audit S2). */
   busyAttempt?: number;
   /**
+   * CP-stm-094 E: this project's session ownership. Required: the write is admitted (and its
+   * certificate/source recorded) inside its own transaction; without it nothing is indexed.
+   */
+  ownership?: SessionOwnership | null;
+  /**
    * GPT recheck F08: the owning hook's fail-closed gate (project ownership, pipeline,
    * disposal), re-evaluated before a delayed busy retry touches either database. The hooks
    * pass `createRealtimeIndexGate(...)`; without it (direct callers) retries are ungated.
@@ -1413,6 +1498,11 @@ export async function indexSessionPart(options: {
   // assistant text is streamed and requires time.end; user prompt text is
   // written synchronously and may legitimately have no time.end.
   if (part.type !== 'text' || !isNonEmptyText(part.text)) {
+    return 0;
+  }
+  const ownership = options.ownership;
+  if (!ownership?.sourceKey) {
+    samsDebug.debug('session-embeddings', 'Real-time index skipped: no session ownership/source', { sessionId: part.sessionID });
     return 0;
   }
 
@@ -1446,7 +1536,18 @@ export async function indexSessionPart(options: {
       embeddingProvider,
       vecAvailable,
       mode: 'replace-if-changed',
+      // CP-stm-094 E2/E3.4: admitted, and its certificate/source written, in the text transaction.
+      custody: {
+        admit: () => admitSession(samsDb, sessionDb, part.sessionID, ownership),
+        sourceKey: ownership.sourceKey,
+      },
     });
+    if (indexed.refused) {
+      samsDebug.debug('session-embeddings', 'Real-time index refused by session admission', {
+        sessionId: part.sessionID, reason: indexed.refused.ok ? null : indexed.refused.reason,
+      });
+      return 0;
+    }
     ftsIndexed = indexed.ftsIndexed;
 
     // Async vec0 embedding (fire-and-forget, outside transaction per HM-02-001). CP-stm-086 B2:
@@ -1543,26 +1644,26 @@ function scheduleRealtimeBusyRetry(options: Parameters<typeof indexSessionPart>[
 
 /**
  * GPT recheck F08: the real-time indexing gate the plugin's event hooks apply before the first
- * call (CP-040 fail-closed project ownership: no OpenCode project id, an unknown session or a
- * session in another project means no indexing), as a function a delayed busy retry re-runs.
- * `isActive` adds the hook's lifetime conditions (not disposed, pipeline not `v2-suspected`).
- * The project id is OpenCode's, never SAMS's `project_meta.project_id`.
+ * call, as a function a delayed busy retry re-runs. CP-stm-094 E replaces CP-040's repository-id
+ * test with session admission: the session is in this start directory (subject to recorded
+ * tenure) or this database already certified it as its own, and the store is known. Fails
+ * closed: no ownership, an unknown session or a read error means no indexing. `isActive` adds
+ * the hook's lifetime conditions (not disposed, pipeline not `v2-suspected`). The write itself
+ * re-checks admission inside its transaction.
  */
 export function createRealtimeIndexGate(options: {
   sessionDb: Database;
-  opencodeProjectId: string | null | undefined;
+  samsDb: Database;
+  ownership: SessionOwnership | null | undefined;
   sessionId: string;
   isActive?: () => boolean;
 }): () => boolean {
-  const { sessionDb, opencodeProjectId, sessionId, isActive } = options;
+  const { sessionDb, samsDb, ownership, sessionId, isActive } = options;
   return () => {
     if (isActive && !isActive()) return false;
-    if (!opencodeProjectId) return false;
+    if (!ownership) return false;
     try {
-      const row = sessionDb.query<{ project_id: string | null }, [string]>(
-        'SELECT project_id FROM session WHERE id = ?'
-      ).get(sessionId);
-      return !!row && row.project_id === opencodeProjectId;
+      return admitSession(samsDb, sessionDb, sessionId, ownership).ok;
     } catch {
       return false;
     }
@@ -1779,11 +1880,14 @@ async function _embedPendingChunksInner(
   // busy nothing is claimed and the pass reports `busy` (the rows stay pending).
   let claimedRows: Array<{ id: number }>;
   try {
+    // CP-stm-094 E3.4: claims require the session's own certificate; withheld/unclassified
+    // legacy rows are never embedded (no provider call to classify existing text).
     claimedRows = withShortBusyWait(samsDb, () => (claimIds
       ? samsDb.prepare(`
         UPDATE session_message_embeddings SET embedding_status = 'in_progress'
         WHERE embedding_status = 'pending'
           AND id IN (SELECT value FROM json_each(?))
+          AND session_id IN (SELECT session_id FROM session_index_directories WHERE directory_key IS NOT NULL)
         RETURNING id
       `).all(JSON.stringify(claimIds.slice(0, batchSize)))
       : samsDb.prepare(`
@@ -1791,6 +1895,7 @@ async function _embedPendingChunksInner(
         WHERE id IN (
           SELECT id FROM session_message_embeddings
           WHERE embedding_status = 'pending'
+            AND session_id IN (SELECT session_id FROM session_index_directories WHERE directory_key IS NOT NULL)
           ORDER BY id DESC
           LIMIT ?
         )
@@ -2056,8 +2161,13 @@ async function writeSessionVectorResults(
         const row = rows[next];
         const vector = vectors[next];
         if (vector) {
+          // CP-stm-094 E3.4: the final write also requires the session's own certificate; losing
+          // own eligibility during the embedding await blocks publication (the claim goes back).
           const exists = samsDb.query<{ id: number }, [number]>(
-            `SELECT id FROM session_message_embeddings WHERE id = ?`
+            `SELECT e.id FROM session_message_embeddings e
+             WHERE e.id = ?
+               AND EXISTS (SELECT 1 FROM session_index_directories d
+                           WHERE d.session_id = e.session_id AND d.directory_key IS NOT NULL)`
           ).get(row.id);
           const fts = exists
             ? samsDb.query<{ content: string }, [number]>(`SELECT content FROM session_content_fts WHERE rowid = ?`).get(row.id)
@@ -2075,7 +2185,8 @@ async function writeSessionVectorResults(
             ).run(row.id);
             tx.embedded++;
           } else {
-            if (exists) releaseSessionEmbeddingClaim(samsDb, row.id);
+            // Gone, changed, or no longer certified: give our claim back (a no-op on a deleted row).
+            releaseSessionEmbeddingClaim(samsDb, row.id);
             tx.stale++;
           }
         } else {
@@ -2127,139 +2238,58 @@ async function writeSessionVectorResults(
 // ─── Orphan Cleanup ────────────────────────────────────────────
 
 /**
- * Clean up orphaned embeddings — sessions deleted from OpenCode (§5.8).
+ * Clean up the index of sessions deleted from their store (§5.8).
  *
- * Compare session_ids in SAMS session_message_embeddings against OpenCode session table.
- * Delete rows (embeddings + FTS + vec) for sessions that no longer exist.
+ * CP-stm-094 E5: absence is evidence only for the store that produced the indexed text. A
+ * session is removed here when its catalog row names THIS store (`sourceKey`) and this readable
+ * store no longer has it; rows tagged with another store, and untagged legacy rows (E3's one-time
+ * plan), are never erased by this inference. The former repository-id mismatch arm is gone: no
+ * directory-mismatch purge, no erasure of former own history. Without a known store nothing is
+ * deleted. Each session is re-tested (tag and absence) inside the deletion transaction.
  *
  * This is a Tier 1 maintenance task — lightweight, no agent reasoning needed.
  *
  * @param sessionDb - Read-only OpenCode session DB
  * @param samsDb - SAMS database with session indexes
  * @param vecAvailable - Whether vec0 tables are available
+ * @param sourceKey - The store address of `sessionDb` (session-directory.ts `sessionSourceKey`)
  * @returns Cleanup statistics
  */
 export function cleanupOrphanedEmbeddings(
   sessionDb: Database,
   samsDb: Database,
   vecAvailable: boolean,
-  projectId?: string | null,
+  sourceKey?: string | null,
 ): { deletedRows: number; deletedSessions: string[] } {
+  if (!sourceKey) return { deletedRows: 0, deletedSessions: [] };
   try {
-    // Get all distinct session_ids from SAMS embeddings
-    const samsSessionIds = samsDb.query<{ session_id: string }, []>(
-      `SELECT DISTINCT session_id FROM session_message_embeddings`
-    ).all();
-
-    if (samsSessionIds.length === 0) {
-      return { deletedRows: 0, deletedSessions: [] };
-    }
-
-    // Check which still exist in OpenCode's session table
-    const existingIds = new Set<string>();
-    // Query in batches to avoid SQL parameter limits
-    const batchSize = 500;
-    for (let i = 0; i < samsSessionIds.length; i += batchSize) {
-      const batch = samsSessionIds.slice(i, i + batchSize);
-      const placeholders = batch.map(() => '?').join(',');
-      const rows = sessionDb.query<{ id: string }, string[]>(
-        `SELECT id FROM session WHERE id IN (${placeholders})`
-      ).all(...batch.map(r => r.session_id));
-      for (const r of rows) existingIds.add(r.id);
-    }
-
-    // Find orphaned session_ids (in SAMS but not in OpenCode)
-    const orphanedIds = samsSessionIds
-      .map(r => r.session_id)
-      .filter(id => !existingIds.has(id));
-
-    // CP-040: Also detect cross-project contamination (sessions that exist but belong to other projects)
-    if (projectId) {
-      const orphanedSet = new Set(orphanedIds);
-      const nonOrphanIds = samsSessionIds
-        .map(r => r.session_id)
-        .filter(id => !orphanedSet.has(id)); // not already orphaned
-
-      // Check in batches to avoid SQL parameter limits
-      for (let i = 0; i < nonOrphanIds.length; i += batchSize) {
-        const batch = nonOrphanIds.slice(i, i + batchSize);
-        const placeholders = batch.map(() => '?').join(',');
-        const crossProjectRows = sessionDb.query<{ id: string }, string[]>(
-          `SELECT id FROM session WHERE id IN (${placeholders}) AND project_id != ?`
-        ).all(...batch, projectId);
-        for (const r of crossProjectRows) {
-          orphanedIds.push(r.id);
-        }
-      }
-    }
-
-    if (orphanedIds.length === 0) {
-      return { deletedRows: 0, deletedSessions: [] };
-    }
+    const gone = sourceAbsentSessions(sessionDb, samsDb, sourceKey);
+    if (gone.length === 0) return { deletedRows: 0, deletedSessions: [] };
 
     let totalDeleted = 0;
-
+    const deletedSessions: string[] = [];
+    const stillGone = sessionDb.query<{ id: string }, [string]>('SELECT id FROM session WHERE id = ?');
     samsDb.exec('BEGIN IMMEDIATE');
     try {
-      for (const sessionId of orphanedIds) {
-        // Get rowids before deletion (needed for FTS and vec cleanup)
+      for (const sessionId of gone) {
+        // Recheck under the lock: still tagged with this store, still absent from it.
+        if (readCatalogSource(samsDb, sessionId) !== sourceKey || stillGone.get(sessionId) !== null) continue;
         const rowids = samsDb.query<{ id: number }, [string]>(
           `SELECT id FROM session_message_embeddings WHERE session_id = ?`
         ).all(sessionId);
-
-        if (rowids.length === 0) continue;
-
-        // Delete from vec0 if available
-        if (vecAvailable) {
-          for (const row of rowids) {
-            try {
-              samsDb.query<void, [number]>(
-                `DELETE FROM vec_session_messages WHERE rowid = ?`
-              ).run(row.id);
-            } catch {
-              // vec0 row may not exist (pending status)
-            }
-          }
-        }
-
-        // CP-063 §13.1a (I): attribution follows the vector, and unconditionally — it lives in
-        // an ordinary table, so it is reachable with the extension absent. These rowids are
-        // about to be released by the session_message_embeddings delete below and WILL be
-        // re-used by later indexing; a surviving row would attribute a future vector to a
-        // binding that never produced it.
-        for (const row of rowids) {
-          deleteVectorAttribution(samsDb, 'vec_session_messages', row.id);
-        }
-
-        // Delete from FTS5
-        for (const row of rowids) {
-          try {
-            samsDb.query<void, [number]>(
-              `DELETE FROM session_content_fts WHERE rowid = ?`
-            ).run(row.id);
-          } catch {
-            // FTS row may not exist
-          }
-        }
-
-        // Delete from session_message_embeddings
-        const result = samsDb.query<void, [string]>(
-          `DELETE FROM session_message_embeddings WHERE session_id = ?`
-        ).run(sessionId);
-
+        // CP-063 §13.1a (I): vector, attribution (unconditionally), keyword row, metadata row.
+        for (const row of rowids) deleteSessionIndexRow(samsDb, row.id, vecAvailable);
+        samsDb.query<void, [string]>(`DELETE FROM session_index_directories WHERE session_id = ?`).run(sessionId);
         totalDeleted += rowids.length;
+        deletedSessions.push(sessionId);
       }
-
       samsDb.exec('COMMIT');
     } catch (txErr) {
       samsDb.exec('ROLLBACK');
       throw txErr;
     }
 
-    return {
-      deletedRows: totalDeleted,
-      deletedSessions: orphanedIds,
-    };
+    return { deletedRows: totalDeleted, deletedSessions };
   } catch (err) {
     samsDebug.warn('session-embeddings', 'cleanupOrphanedEmbeddings failed', {
       error: err instanceof Error ? err.message : String(err),
@@ -2268,18 +2298,46 @@ export function cleanupOrphanedEmbeddings(
   }
 }
 
+/** The catalog's source tag of a session, or null (no row / untagged). */
+function readCatalogSource(samsDb: Database, sessionId: string): string | null {
+  return samsDb.query<{ source_key: string | null }, [string]>(
+    `SELECT source_key FROM session_index_directories WHERE session_id = ?`
+  ).get(sessionId)?.source_key ?? null;
+}
+
+/**
+ * Sessions tagged with `sourceKey` that this readable store no longer has. The ids are bound as
+ * one JSON array per lookup batch, not as placeholders. A read failure throws: an unreadable
+ * store is not an empty one.
+ */
+function sourceAbsentSessions(sessionDb: Database, samsDb: Database, sourceKey: string): string[] {
+  const tagged = samsDb.query<{ session_id: string }, [string]>(
+    `SELECT session_id FROM session_index_directories WHERE source_key = ?`
+  ).all(sourceKey).map(r => r.session_id);
+  const gone: string[] = [];
+  const lookup = 500;
+  for (let i = 0; i < tagged.length; i += lookup) {
+    const batch = tagged.slice(i, i + lookup);
+    const present = new Set(sessionDb.query<{ id: string }, [string]>(
+      `SELECT id FROM session WHERE id IN (SELECT value FROM json_each(?))`
+    ).all(JSON.stringify(batch)).map(r => r.id));
+    for (const id of batch) if (!present.has(id)) gone.push(id);
+  }
+  return gone;
+}
+
 // ─── Orphan cleanup in the background run (CP-stm-086 audit S4) ─
 
 export interface OrphanCleanupResult {
-  /** Sessions with index rows that are deleted from OpenCode or belong to another project. */
+  /** Sessions tagged with this store that the store no longer has (CP-stm-094 E5). */
   orphanSessions: number;
   /** Rows deleted (committed). */
   deletedRows: number;
-  /** Orphan sessions whose rows are all gone. */
+  /** Orphan sessions whose rows and record are all gone. */
   deletedSessions: number;
   /**
-   * Discovered orphans that belonged to the project again when a deletion transaction re-tested
-   * them (GPT recheck F09); their remaining rows are kept.
+   * Discovered orphans that a deletion transaction found revived (back in the store) or retagged
+   * by another store's committed text write (GPT recheck F09; CP-stm-094 E5); their rows are kept.
    */
   revivedSessions: number;
   /** The write lock stayed busy past the back-off; the rest waits for the next run. */
@@ -2298,7 +2356,7 @@ export const ORPHAN_CLEANUP_TX_MAX_ROWS = 16;
 export const ORPHAN_CLEANUP_TX_BUDGET_MS = 5;
 
 /** One index row, by id: its vector, attribution, FTS row, then the metadata row. */
-function deleteSessionIndexRow(samsDb: Database, id: number, vecAvailable: boolean): void {
+export function deleteSessionIndexRow(samsDb: Database, id: number, vecAvailable: boolean): void {
   if (vecAvailable) {
     try {
       samsDb.query<void, [number]>(`DELETE FROM vec_session_messages WHERE rowid = ?`).run(id);
@@ -2320,17 +2378,20 @@ function deleteSessionIndexRow(samsDb: Database, id: number, vecAvailable: boole
 /**
  * CP-stm-086 audit S4 - the deleted-session cleanup as a step of the background run, instead
  * of one unsliced transaction on maintenance's awaited path. Same selection and the same
- * deletions as `cleanupOrphanedEmbeddings` (sessions gone from OpenCode, and with a project id
- * sessions now in another project; vector, attribution, FTS and metadata rows), done in small
- * transactions (at most 16 rows or 5 ms of work, Opus recheck S5), one per slice, each of which
- * first re-tests the session's orphanhood (GPT recheck F09). Locks are taken with a short wait;
- * a busy lock sleeps on the run's back-off.
+ * deletions as `cleanupOrphanedEmbeddings` (CP-stm-094 E5: sessions tagged with THIS store that
+ * the store no longer has; vector, attribution, FTS and metadata rows, then the session's record
+ * once its last chunk is gone), done in small transactions (at most 16 rows or 5 ms of work,
+ * Opus recheck S5), one per slice, each of which first re-tests the session's tag and absence
+ * (GPT recheck F09): a revived session or a newer custody write by another store wins. Locks
+ * are taken with a short wait; a busy lock sleeps on the run's back-off. Without a known store
+ * nothing is deleted.
  */
 export async function cleanupOrphanedSessionIndexSliced(options: {
   sessionDb: Database;
   samsDb: Database;
   vecAvailable: boolean;
-  projectId?: string | null;
+  /** CP-stm-094 E5: this store's address; absence is evidence only for sessions it produced. */
+  sourceKey: string | null;
   slicer: SliceController;
   backoff: BusyBackoff;
   chunkRows?: number;
@@ -2338,8 +2399,10 @@ export async function cleanupOrphanedSessionIndexSliced(options: {
   txMaxRows?: number;
   txBudgetMs?: number;
   now?: () => number;
+  /** Test seam: runs after a session's tag/absence recheck, before its rows are read (inside the transaction). */
+  beforeSliceDelete?: (sessionId: string) => void;
 }): Promise<OrphanCleanupResult> {
-  const { sessionDb, samsDb, vecAvailable, projectId, slicer, backoff } = options;
+  const { sessionDb, samsDb, vecAvailable, sourceKey, slicer, backoff } = options;
   const txMaxRows = Math.max(1, options.txMaxRows ?? ORPHAN_CLEANUP_TX_MAX_ROWS);
   const chunkRows = Math.min(Math.max(1, options.chunkRows ?? ORPHAN_CLEANUP_CHUNK_ROWS), txMaxRows);
   const txBudgetMs = options.txBudgetMs ?? ORPHAN_CLEANUP_TX_BUDGET_MS;
@@ -2347,37 +2410,28 @@ export async function cleanupOrphanedSessionIndexSliced(options: {
   const result: OrphanCleanupResult = {
     orphanSessions: 0, deletedRows: 0, deletedSessions: 0, revivedSessions: 0, busyGaveUp: false,
   };
-  // Gone from OpenCode, or (with a project id) in another project. As cleanupOrphanedEmbeddings:
-  // SQL `project_id != ?` never matches a NULL project_id.
-  const isOrphan = (row: { project_id: string | null } | undefined | null): boolean =>
-    !row || (!!projectId && row.project_id != null && row.project_id !== projectId);
+  if (!sourceKey) return result;
 
-  const samsSessionIds = samsDb.query<{ session_id: string }, []>(
-    `SELECT DISTINCT session_id FROM session_message_embeddings`
-  ).all().map(r => r.session_id);
-  if (samsSessionIds.length === 0) return result;
+  const tagged = samsDb.query<{ session_id: string }, [string]>(
+    `SELECT session_id FROM session_index_directories WHERE source_key = ?`
+  ).all(sourceKey).map(r => r.session_id);
+  if (tagged.length === 0) return result;
   await slicer.maybeYield();
 
-  // Which of them are gone from OpenCode, or (with a project id) now in another project.
+  // Which of them this store no longer has.
   const orphans: string[] = [];
   const lookup = 500;
-  for (let i = 0; i < samsSessionIds.length; i += lookup) {
-    const batch = samsSessionIds.slice(i, i + lookup);
-    const placeholders = batch.map(() => '?').join(',');
-    const present = new Map<string, string | null>();
-    for (const r of sessionDb.query<{ id: string; project_id: string | null }, string[]>(
-      `SELECT id, project_id FROM session WHERE id IN (${placeholders})`
-    ).all(...batch)) present.set(r.id, r.project_id);
-    for (const id of batch) {
-      if (isOrphan(present.has(id) ? { project_id: present.get(id) ?? null } : null)) orphans.push(id);
-    }
+  for (let i = 0; i < tagged.length; i += lookup) {
+    const batch = tagged.slice(i, i + lookup);
+    const present = new Set(sessionDb.query<{ id: string }, [string]>(
+      `SELECT id FROM session WHERE id IN (SELECT value FROM json_each(?))`
+    ).all(JSON.stringify(batch)).map(r => r.id));
+    for (const id of batch) if (!present.has(id)) orphans.push(id);
     await slicer.maybeYield();
   }
   result.orphanSessions = orphans.length;
 
-  const sessionNow = sessionDb.query<{ project_id: string | null }, [string]>(
-    'SELECT project_id FROM session WHERE id = ?'
-  );
+  const sessionNow = sessionDb.query<{ id: string }, [string]>('SELECT id FROM session WHERE id = ?');
   for (const sessionId of orphans) {
     for (;;) {
       if (!tryBeginImmediate(samsDb)) {
@@ -2388,12 +2442,12 @@ export async function cleanupOrphanedSessionIndexSliced(options: {
         continue;
       }
       backoff.succeeded();
-      // GPT recheck F09: the orphan list was built before a yield. Re-test it under the lock, in
-      // every deletion transaction: a session imported back into the project (and indexed by
-      // real time meanwhile) keeps its rows. Synchronous from here to COMMIT: nothing interleaves.
+      // GPT recheck F09 / CP-stm-094 E5: the orphan list was built before a yield. Re-test it
+      // under the lock, in every deletion transaction: a session back in this store, or one whose
+      // text another store has since written (retag), keeps its rows. Synchronous to COMMIT.
       let stillOrphan: boolean;
       try {
-        stillOrphan = isOrphan(sessionNow.get(sessionId));
+        stillOrphan = readCatalogSource(samsDb, sessionId) === sourceKey && sessionNow.get(sessionId) === null;
       } catch (err) {
         try { samsDb.exec('ROLLBACK'); } catch { /* already rolled back */ }
         throw err;
@@ -2407,6 +2461,7 @@ export async function cleanupOrphanedSessionIndexSliced(options: {
       let done = false;
       const txStart = now();
       try {
+        options.beforeSliceDelete?.(sessionId);
         // Opus recheck S5: a small transaction - at most txMaxRows rows or txBudgetMs of work -
         // so the COMMIT that writes the vec0 deletes' dirty pages stays inside a short slice.
         do {
@@ -2414,6 +2469,8 @@ export async function cleanupOrphanedSessionIndexSliced(options: {
             `SELECT id FROM session_message_embeddings WHERE session_id = ? LIMIT ?`
           ).all(sessionId, Math.min(chunkRows, txMaxRows - deleted));
           if (rows.length === 0) {
+            // CP-stm-094 E5: the record goes last, once no chunk of the session remains.
+            samsDb.query<void, [string]>(`DELETE FROM session_index_directories WHERE session_id = ?`).run(sessionId);
             done = true;
             break;
           }

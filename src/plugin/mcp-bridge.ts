@@ -40,13 +40,14 @@ import { getContext } from '../injection/pipeline.js';
 import { executeFileSearchAsync } from '../files/search.js';
 import {
   resolveProjectFilter,
-  buildProjectNameMap,
+  buildSessionListScope,
   sessionList,
   sessionRead,
   sessionSearch,
   sessionSearchWithProject,
   sessionInfo,
 } from '../session/session-access.js';
+import { ProjectLabeler } from '../session/session-directory.js';
 import type {
   SessionListParams,
   SessionReadParams,
@@ -520,15 +521,16 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         }
 
         if (resolved.scope === 'all') {
-          const projectNameMap = buildProjectNameMap(federationDb ?? null, sessionDb);
-          return annotateStale(deps.sessionPipeline, sessionList(sessionDb, listParams, null, { projectNameMap }));
+          // CP-stm-094 E4: labels from each session's own directory and recorded tenure.
+          const labeler = federationDb ? new ProjectLabeler(federationDb) : null;
+          return annotateStale(deps.sessionPipeline, sessionList(sessionDb, listParams, null, { labeler }));
         }
 
-        if (resolved.opencodeProjectId === null) {
-          return { error: `Could not resolve project '${resolved.projectName}' in OpenCode database.` };
-        }
+        // CP-stm-094 E4: directory (tenure-checked) union own-certified ids; never unscoped.
+        const scope = buildSessionListScope(resolved, sessionDb, db, federationDb ?? null);
+        if ('error' in scope) return { error: scope.error };
 
-        return annotateStale(deps.sessionPipeline, sessionList(sessionDb, listParams, resolved.opencodeProjectId, { projectName: resolved.projectName }));
+        return annotateStale(deps.sessionPipeline, sessionList(sessionDb, listParams, scope, { projectName: resolved.projectName }));
       },
     },
     {

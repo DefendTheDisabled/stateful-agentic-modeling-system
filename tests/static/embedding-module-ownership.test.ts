@@ -499,8 +499,13 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // Re-pinned by CP-stm-087 (production build), which added migration 14 `cp087_search_observations`
     // (always) and 15 `cp087_search_coverage` (only when the compiled ranking family is b2c): CREATE-only,
     // declared by named constants like 11-13. Previous pin 4b144d3d.
+    //
+    // Re-pinned by CP-stm-094 E (SAMS agent/cp-stm-094), which adds migration 16
+    // `cp094_session_index_directories`: CREATE-only (the per-session ownership/source catalog,
+    // declared by named constant like 11-15) plus the one cursor/run-health reset for the changed
+    // indexing domain. Previous pin 0bd05536….
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('0bd05536aed1435a5119baedddcfc734eb15b618c2b974c3837284fcf339f436');
+      .toBe('697087f7e542ab0e2ab885150dce4603555b750aee9a2dd2563fb356ab34b83f');
     // NOTE ON WHAT THIS REGEX CAN AND CANNOT SEE — recorded because the arm's title is now
     // narrower than it sounds. `/version:\s*(\d+)/` matches NUMERIC LITERALS only. Both
     // CP-068 and CP-063 declare their slots as named constants (`version:
@@ -534,8 +539,13 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // `ensureIndexTables`, which re-creates those EXISTING tables on a restored database. No new
     // table, index or trigger. Previous pin e00cbebe…. B3 adds the full-run summary key
     // (`session_index_last_full_run`) to SESSION_INDEX_PROGRESS_KEYS; B1 pin 7ca5315f….
+    //
+    // Re-pinned by CP-stm-094 E (SAMS agent/cp-stm-094), which DOES add a table under its own
+    // authority: `session_index_directories` (session_id, directory_key, source_key; STRICT), its
+    // DDL constant and migration-16 identity, its EXPECTED_TABLES entry and B1's re-creation of an
+    // absent catalog. No index or trigger. Previous pin cad8a465….
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('cad8a465ec98fb8ef24e8d6a2472e5eb00382360860bd3e868443518f85cc498');
+      .toBe('6a7fae96099af35b3bf1a5e2d5cd46f12a86757d030deabd44524ce5049223fa');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {
@@ -606,9 +616,11 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // provider, model or embedding payload is involved. Part C replaces the private federation
     // root walk with the posted endpoint (federationEndpoint dep). tests/plugin/notice-host.test.ts
     // 'CP-stm-094 A8' exercises the boundary. The file stays uniformly CRLF. Previous pin 8ab7d301…
+    // CP-stm-094 E then replaces the repository-ID readiness dependency (`opencodeProjectId`) with
+    // `sessionScopeReady` passed to maintenance; no part, hook or payload. Previous pin 515d3392….
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('515d33921fe27ce5599a5c9dbdc7ab2eea859d0c17a0f4dc84bfbc96064c1036');
+      .toBe('085a4dcf6c80b378e544ef6aac0241e54f90bde44778b2976d7042feacea3a40');
   });
 
   test('the registered hook set is frozen - none added', () => {
