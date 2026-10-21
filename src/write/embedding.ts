@@ -28,6 +28,7 @@ import type {
   EmbeddingDevice,
   AttributedEmbedding,
   AttributedEmbeddings,
+  EmbeddingStartRefusalCause,
   ExecutionBinding,
 } from '../types.js';
 import { isExecutionBinding, EXECUTION_BINDINGS } from '../types.js';
@@ -415,7 +416,8 @@ export class InProcessEmbeddingProvider implements EmbeddingProvider {
  * Returning nulls silently would leave CP-062's readers reporting a healthy semantic path while
  * nothing could embed. Each caller-visible failure therefore emits exactly one typed event on
  * the seam (§9.1 item 20), and a {@link BrokerRealmMirror} over that seam enters CP-062's live
- * condition once as `broker_composition_refused` and absorbs the rest.
+ * condition once as `broker_cannot_start` (CP-stm-092 P7) and absorbs the rest. The typed cause
+ * is on the provider itself from construction ({@link UnavailableEmbeddingProvider.startRefusal}).
  *
  * This reuses the broker's own proven machinery rather than a parallel path, which matters
  * because the episode semantics are subtle: first failure enters, later failures are absorbed,
@@ -433,11 +435,18 @@ export class UnavailableEmbeddingProvider implements EmbeddingProvider {
   /** Fixed facts about the model, answerable without one — as the broker façade answers them. */
   readonly dimensions = EMBEDDING_DIMENSIONS;
   readonly modelId = EMBEDDING_MODEL_ID;
+  /**
+   * CP-stm-092 P7: the refusal's typed cause, known at construction, so `sams_status` and search
+   * metadata report it before any embed has entered the realm condition. Absent when a caller
+   * constructs the provider without a cause.
+   */
+  readonly startRefusal?: { readonly reason: 'broker_cannot_start'; readonly cause: EmbeddingStartRefusalCause };
 
   private readonly seam: AvailabilitySeam;
 
-  constructor(seam: AvailabilitySeam) {
+  constructor(seam: AvailabilitySeam, cause?: EmbeddingStartRefusalCause) {
     this.seam = seam;
+    if (cause !== undefined) this.startRefusal = Object.freeze({ reason: 'broker_cannot_start', cause } as const);
   }
 
   /**
@@ -545,6 +554,31 @@ export interface EmbeddingProviderSelection {
  * Typed as a `Pick` of {@link ProductionBrokerOptions} rather than a fresh interface, so the
  * field cannot drift from the option it is spread into.
  */
+/**
+ * The factory's refusal branch (CP-stm-092 P7), for every non-conflict composition refusal.
+ *
+ * Exported so each of the five causes can be driven through the exact code the factory runs;
+ * only `model_artifacts_absent`, `untabled_provider` and (off Windows) `unsupported_platform`
+ * can be forced through `createEmbeddingProvider` itself.
+ *
+ * DD-09: degrade, never substitute the local model. One seam and one mirror are shared by both
+ * members, for the reason `createBrokerProviders` shares them: availability is a property of the
+ * broker, not of the class that observed it, and two mirrors would each open an episode for one
+ * outage. The mirror enters `broker_cannot_start` (class `operator_change`) on the first failed
+ * embed; the cause is on the provider from construction.
+ */
+export function refusedEmbeddingProviderPair(cause: EmbeddingStartRefusalCause): EmbeddingProviderPair {
+  // The cause is recorded so the two no-vector states — refused composition and a broker that is
+  // simply down — stay distinguishable in diagnosis rather than only in outcome.
+  samsDebug.info('embedding', `broker cannot start (${cause}) - degrading, NOT falling back to in-process`, {
+    reason: cause,
+  });
+  const seam = new AvailabilitySeam();
+  new BrokerRealmMirror(seam, CORE_REALM_HOOKS, 'broker_cannot_start');
+  const degraded = new UnavailableEmbeddingProvider(seam, cause);
+  return { foreground: degraded, background: degraded };
+}
+
 export function createEmbeddingProvider(
   config: EmbeddingProviderSelection,
   overrides?: Pick<ProductionBrokerOptions, 'modelsRoot'>,
@@ -579,19 +613,7 @@ export function createEmbeddingProvider(
       const local = new LocalUnavailableEmbeddingProvider();
       return { foreground: local, background: local };
     }
-    // DD-09: degrade, never substitute the local model. The reason is recorded so the two
-    // no-vector states — refused composition and a broker that is simply down — stay
-    // distinguishable in diagnosis rather than only in outcome.
-    samsDebug.info('embedding', 'broker unavailable — degrading, NOT falling back to in-process', {
-      reason: result.reason,
-    });
-    // One seam and one mirror shared by both members, for the reason `createBrokerProviders`
-    // shares them: availability is a property of the broker, not of the class that observed it.
-    // Two mirrors would each open an episode for one outage.
-    const seam = new AvailabilitySeam();
-    new BrokerRealmMirror(seam, CORE_REALM_HOOKS, 'broker_composition_refused');
-    const degraded = new UnavailableEmbeddingProvider(seam);
-    return { foreground: degraded, background: degraded };
+    return refusedEmbeddingProviderPair(result.reason);
   }
 
   return {

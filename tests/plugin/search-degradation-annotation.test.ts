@@ -39,6 +39,7 @@ import {
   LocalUnavailableEmbeddingProvider,
   MockEmbeddingProvider,
   UnavailableEmbeddingProvider,
+  refusedEmbeddingProviderPair,
 } from '../../src/write/embedding.js';
 import type { EmbeddingProvider } from '../../src/write/embedding.js';
 import { AvailabilitySeam, BrokerRealmMirror, CORE_REALM_HOOKS } from '../../src/embedding/broker/availability.js';
@@ -93,6 +94,7 @@ const REALM_REASONS: readonly EmbeddingUnavailableReason[] = [
   'ownership_stall',
   'broker_unavailable',
   'broker_composition_refused',
+  'broker_cannot_start',
 ];
 
 const LOCAL_REFUSAL = { reason: 'broker_composition_refused', scope: 'local_project' };
@@ -430,17 +432,17 @@ describe('T-A1 conflict arm — a conflicting initialization reports locally and
     }
   });
 
-  test('a refused composition and a conflicting initialization use the same words, but only the refusal changes realm health', async () => {
-    // The refusal path, built the way `createEmbeddingProvider` builds it: a seam, the realm
-    // mirror over it, and the provider that emits on the seam.
-    const seam = new AvailabilitySeam();
-    new BrokerRealmMirror(seam, CORE_REALM_HOOKS, 'broker_composition_refused');
-    const refused = new UnavailableEmbeddingProvider(seam);
+  test('a refused composition and a conflicting initialization use different words, and only the refusal changes realm health', async () => {
+    // CP-stm-092 P7: the refusal path is the factory's own refusal branch, so it carries the
+    // typed cause from construction and enters `broker_cannot_start`; the local conflict keeps
+    // `broker_composition_refused`, whose "replace the process" ending is true only for it.
+    const refused = refusedEmbeddingProviderPair('unsupported_platform').foreground;
     const conflicting = new LocalUnavailableEmbeddingProvider();
 
-    // Neither is told apart by the reason string; the discriminant is the local property.
     expect('localUnavailable' in refused).toBe(false);
+    expect(refused.startRefusal).toEqual({ reason: 'broker_cannot_start', cause: 'unsupported_platform' });
     expect(conflicting.localUnavailable).toEqual({ reason: 'broker_composition_refused', detail: 'realm_composition_conflict' });
+    expect((conflicting as EmbeddingProvider).startRefusal).toBeUndefined();
 
     // The conflict first: its failed call changes nothing, and its tools speak locally.
     expect(await conflicting.embedQuery('q')).toBeNull();
@@ -448,13 +450,34 @@ describe('T-A1 conflict arm — a conflicting initialization reports locally and
     const viaConflict = await run(rig(conflicting).tools, 'sams_search', { type: 'constraint' });
     expect(annotationOf(viaConflict)).toEqual(LOCAL_REFUSAL);
 
-    // The refusal: its first failed call raises the realm condition under the same reason.
+    // The refusal BEFORE any embed: the realm is still healthy, and search already reports
+    // `broker_cannot_start` from the provider's construction-time cause (G7).
+    expect(getEmbeddingAvailability()).toEqual({ available: true });
+    const beforeEmbed = await runAll(rig(refused).tools);
+    for (const { tool } of CALLS) {
+      expect({ tool, annotation: annotationOf(beforeEmbed[tool]) }).toEqual({ tool, annotation: info('broker_cannot_start') });
+    }
+
+    // Its first failed call raises the realm condition under the new reason.
     expect(await refused.embedQuery('q')).toBeNull();
     const raised = getEmbeddingAvailability();
     expect(raised.available).toBe(false);
-    expect(raised.available === false && raised.reason).toBe('broker_composition_refused');
+    expect(raised.available === false && raised.reason).toBe('broker_cannot_start');
     const viaRefusal = await run(rig(refused).tools, 'sams_search', { type: 'constraint' });
-    expect(annotationOf(viaRefusal)).toEqual(annotationOf(viaConflict));
+    expect(annotationOf(viaRefusal)).toEqual(info('broker_cannot_start'));
+    expect(annotationOf(viaRefusal)).not.toEqual(annotationOf(viaConflict));
+  });
+
+  test('a directly constructed refused provider without a cause still raises the realm reason its mirror names', async () => {
+    // Callers that build the parts themselves (as earlier revisions of this arm did) keep the
+    // mirror reason they pass; no start refusal is invented for them.
+    const seam = new AvailabilitySeam();
+    new BrokerRealmMirror(seam, CORE_REALM_HOOKS, 'broker_composition_refused');
+    const refused = new UnavailableEmbeddingProvider(seam);
+    expect(refused.startRefusal).toBeUndefined();
+    expect(await refused.embedQuery('q')).toBeNull();
+    const raised = getEmbeddingAvailability();
+    expect(raised.available === false && raised.reason).toBe('broker_composition_refused');
   });
 });
 

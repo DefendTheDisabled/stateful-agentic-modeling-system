@@ -340,6 +340,12 @@ export type EmbeddingDevice = 'auto' | 'webgpu' | 'cuda' | 'dml' | 'cpu';
 export interface EmbeddingProvider {
   /** CP-stm-079: local composition refusal; no realm mirror or health ownership. */
   readonly localUnavailable?: { readonly reason: 'broker_composition_refused'; readonly detail: 'realm_composition_conflict' };
+  /**
+   * CP-stm-092 P7: this provider's broker could not be built in this process, for a cause that
+   * only a platform, installation or configuration change ends. Set at construction, so status
+   * and search report it before the first embed.
+   */
+  readonly startRefusal?: { readonly reason: 'broker_cannot_start'; readonly cause: EmbeddingStartRefusalCause };
   /** Embed document text for indexing (prefix: search_document:) */
   embedDocument(text: string): Promise<Float32Array | null>;
   /** Embed query text for retrieval (prefix: search_query:) */
@@ -988,11 +994,18 @@ export type EmbeddingBrokerReason =
  * singleton is an initialization outcome, not a runtime condition.
  *
  * CP-063 B3 adds `broker_unavailable`; Rev 51 D-7 adds
- * `broker_composition_refused`. The latter is distinct because the factory's
- * refused provider has no success path in this process: telling an agent that
- * it may recover when the separate service returns would be false. It therefore
- * uses the existing `replace_realm` recovery class without adding instruction
- * text or a toast payload.
+ * `broker_composition_refused`. Since CP-stm-092 P7 the latter names only the
+ * local realm conflict (a second, incompatible initialization in one process,
+ * `LocalUnavailableEmbeddingProvider`), whose truthful ending is replacing the
+ * process with consistent versions; it keeps the `replace_realm` class and adds
+ * no toast.
+ *
+ * CP-stm-092 P7 adds `broker_cannot_start`: the factory could not build the
+ * broker in this process at all ({@link EmbeddingStartRefusalCause}). Restarting
+ * with the same platform, installation and configuration changes nothing, so
+ * neither "replace the process" nor "when the service returns" is true; it has
+ * its own `operator_change` class. The cause is reported in `sams_status`, not
+ * as separate reasons, because every cause ends the same way.
  *
  * `broker_unavailable` means: the model owner is a **separate process** (the
  * CP-063 broker) that is not currently returning vectors to this realm. It is
@@ -1017,7 +1030,27 @@ export type EmbeddingUnavailableReason =
   | 'terminal_device_loss'
   | 'ownership_stall'
   | 'broker_unavailable'
-  | 'broker_composition_refused';
+  | 'broker_composition_refused'
+  | 'broker_cannot_start';
+
+/**
+ * CP-stm-092 P7: why the broker could not be built in this process. Single-homed here so
+ * `types.ts` keeps its no-`embedding/` dependency direction; the broker's
+ * `BrokerCompositionRefusal` (`embedding/broker/production.ts`) is an alias of it.
+ *
+ * - `unsupported_platform`: no broker for this platform in this SAMS release.
+ * - `unsupported_architecture`: `process.arch` is neither `x64` nor `arm64`.
+ * - `untabled_provider`: `embedding_broker_execution_provider` has no unique tabled binding.
+ * - `model_artifacts_absent`: the model files are not in the cache; nothing in broker mode
+ *   downloads them.
+ * - `dependency_manifest_unreadable`: the installed model packages' manifests were unreadable.
+ */
+export type EmbeddingStartRefusalCause =
+  | 'unsupported_platform'
+  | 'unsupported_architecture'
+  | 'untabled_provider'
+  | 'model_artifacts_absent'
+  | 'dependency_manifest_unreadable';
 
 /**
  * Closed recovery class (§6.12). Reasons collapse to classes because the only
@@ -1031,11 +1064,16 @@ export type EmbeddingUnavailableReason =
  * false cause clause into a broker outage. D-7's composition-refusal reason
  * reuses `replace_realm` because replacing this host process is its truthful
  * ending condition.
+ *
+ * `operator_change` is CP-stm-092 P7's fourth class: a broker that cannot be
+ * built ends only with a change of platform support, installation or
+ * configuration. Restarting alone does not end it.
  */
 export type EmbeddingRecoveryClass =
   | 'replace_realm'
   | 'may_self_clear'
-  | 'broker_may_recover';
+  | 'broker_may_recover'
+  | 'operator_change';
 
 /**
  * Total recovery-class selector (§6.12), **exhaustive by switch** (CP-063
@@ -1064,6 +1102,7 @@ export function embeddingRecoveryClass(
     case 'ownership_stall': return 'may_self_clear';
     case 'broker_unavailable': return 'broker_may_recover';
     case 'broker_composition_refused': return 'replace_realm';
+    case 'broker_cannot_start': return 'operator_change';
     default: {
       const exhaustive: never = reason;
       void exhaustive;
@@ -1083,7 +1122,8 @@ export type EmbeddingAvailabilityCondition =
       /**
        * The episode key `clearUnavailable` matches on. Present for every
        * non-terminal reason — `ownership_stall`, CP-063 B3's
-       * `broker_unavailable`, and `broker_composition_refused` — and `null` for
+       * `broker_unavailable`, `broker_composition_refused` and CP-stm-092's
+       * `broker_cannot_start` — and `null` for
        * `terminal_device_loss`, which is absorbing and is never cleared.
        */
       readonly token: number | null;
@@ -1496,7 +1536,15 @@ export interface ProjectStatusReport {
   };
   notifications: Record<string, unknown>;
   curation: CurationReport;
-  embedding_service?: 'unknown' | { available: boolean; reason?: string; since?: string };
+  /**
+   * CP-stm-092 P7 adds `source` (whose fact this is), `detail` (this provider's start-refusal
+   * cause) and `detail_unknown` (a realm `broker_cannot_start` entered by another provider, whose
+   * cause this provider cannot know). All three are additive.
+   */
+  embedding_service?: 'unknown' | {
+    available: boolean; reason?: string; since?: string;
+    source?: 'this_provider' | 'realm'; detail?: string; detail_unknown?: string;
+  };
   session_pipeline?: unknown;
   /** CP-stm-087: observed search ranking, word-match index and search/fetch observation state (unknown is not zero). */
   search?: Record<string, unknown>;

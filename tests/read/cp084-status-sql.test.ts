@@ -14,6 +14,7 @@ import { openFederationReadonly, openRegisteredReadDb, resolveRegisteredReadProj
 import { fixture, seed, body, snapshot, tools, ctx, meta, UUID, OTHER, federationFixture, provider, vectorFor } from '../fixtures/cp084.js';
 import { resetEmbeddingHealthForTests } from '../../src/core/embedding-health.js';
 import { __resetEmbeddingBrokerSlotForTests } from '../../src/embedding/broker/realm-slot.js';
+import { refusedEmbeddingProviderPair } from '../../src/write/embedding.js';
 let db: Database;
 // CP-stm-092 P8/C7: embedding health and the broker realm slot are process-global;
 // an earlier file in the same run can leave them unavailable, and these tests read them.
@@ -105,6 +106,25 @@ test('[CHANGE T-C1] unreadable vectors are unknown, null provider unknown, and l
   const refusal={...provider(),localUnavailable:{reason:'broker_composition_refused',detail:'realm_composition_conflict'}};
   const report=(await status({embeddingProvider:refusal})).projects[0];
   expect(report.embedding_service).toEqual({available:false,reason:'broker_composition_refused'}); expect(report.anomalies.join('\n')).toContain('Local embedding service unavailable');
+});
+test('[CHANGE CP-stm-092 P7/G7] a refused provider reports broker_cannot_start with its own cause before any embed; another provider sees only the realm fact', async () => {
+  // Known at construction: the realm is still healthy, and status already reports the refusal.
+  const cold=refusedEmbeddingProviderPair('model_artifacts_absent').foreground;
+  const before=(await status({embeddingProvider:cold})).projects[0];
+  expect(before.embedding_service).toEqual({available:false,reason:'broker_cannot_start',detail:'model_artifacts_absent',source:'this_provider'});
+  expect(before.anomalies).toContain('Local embedding service unavailable: broker_cannot_start');
+  // Two refused providers in one process, different causes: each reports its own, also after one
+  // of them has entered the realm condition.
+  const a=refusedEmbeddingProviderPair('unsupported_platform').foreground, b=refusedEmbeddingProviderPair('untabled_provider').foreground;
+  expect(await a.embedQuery('enter the realm condition')).toBeNull();
+  expect((await status({embeddingProvider:a})).projects[0].embedding_service).toEqual({available:false,reason:'broker_cannot_start',detail:'unsupported_platform',source:'this_provider'});
+  expect((await status({embeddingProvider:b})).projects[0].embedding_service).toEqual({available:false,reason:'broker_cannot_start',detail:'untabled_provider',source:'this_provider'});
+  // A healthy provider in a realm holding another provider's refusal: the realm fact, and no cause.
+  const healthy=(await status({embeddingProvider:provider()})).projects[0].embedding_service;
+  expect(healthy).toMatchObject({available:false,reason:'broker_cannot_start',source:'realm',detail_unknown:'entered by another provider in this process'});
+  expect(healthy).not.toHaveProperty('detail'); expect(typeof healthy.since).toBe('string');
+  // The outer guards are unchanged: no provider is still 'unknown'.
+  expect((await status()).projects[0].embedding_service).toBe('unknown');
 });
 test('[CHANGE T-C1] named projects isolate missing/ambiguous/inactive/identity faults and count notifications without consuming them', async () => {
   const fed=federationFixture(); const a=fed.project('other',OTHER), b=fed.project('duplicate', '33333333-3333-4333-8333-333333333333');

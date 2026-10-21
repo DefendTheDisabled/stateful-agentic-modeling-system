@@ -272,10 +272,19 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
   if (local) {
     if (!deps.embeddingProvider) report.embedding_service = 'unknown';
     else {
+      // CP-stm-092 P7, inside the existing guards (local report, provider present): this
+      // provider's start refusal (known at construction), then the realm condition, then a local
+      // composition conflict, then available. One provider's cause is never reported as another's.
       const health = getEmbeddingAvailability();
-      report.embedding_service = health.available
-        ? deps.embeddingProvider.localUnavailable ? { available: false, reason: 'broker_composition_refused' } : { available: true }
-        : { available: false, reason: health.reason, since: new Date(health.enteredAtMs).toISOString() };
+      const refusal = deps.embeddingProvider.startRefusal;
+      report.embedding_service = refusal
+        ? { available: false, reason: refusal.reason, detail: refusal.cause, source: 'this_provider' }
+        : !health.available
+          ? {
+            available: false, reason: health.reason, since: new Date(health.enteredAtMs).toISOString(), source: 'realm',
+            ...(health.reason === 'broker_cannot_start' ? { detail_unknown: 'entered by another provider in this process' } : {}),
+          }
+          : deps.embeddingProvider.localUnavailable ? { available: false, reason: 'broker_composition_refused' } : { available: true };
       if (!report.embedding_service.available) anomalies.push(`Local embedding service unavailable: ${report.embedding_service.reason}`);
     }
     report.session_pipeline = deps.sessionPipeline ? {
