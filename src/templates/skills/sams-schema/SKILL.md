@@ -38,7 +38,7 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 | `tags` | TEXT | JSON array (participates in FTS5 search, 3.0× weight) |
 | `triggers` | TEXT | JSON array (activation phrases, 4.0× weight) |
 | `phase_context` | — | Phase matching uses `tags` and `section` against `project_meta.current_phase` |
-| `storage_strength` | REAL | Legacy (cap 5.0): this build stops updating it automatically; older builds and approved maintenance may still change it. Read by the internal `r0f` comparator and diagnostics |
+| `storage_strength` | REAL | Legacy (cap 5.0): this build stops updating it automatically; older builds and `sams_sql` maintenance edits may still change it. Read by the internal `r0f` comparator and diagnostics |
 | `retrieval_strength` | REAL | Legacy constant (inserted 1.0, not updated); a computed retrieval strength exists only in the `r0f` comparator |
 | `access_utility_sum` | REAL | Legacy: this build stops updating it automatically; older builds may still change it |
 | `negative_feedback_count` | INTEGER | Legacy count of ratings below 0.1: this build neither updates it nor uses it in scoring; older builds may still increment it. Ratings have no negative category |

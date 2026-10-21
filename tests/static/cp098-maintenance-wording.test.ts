@@ -20,6 +20,7 @@ const STALE_MAINTENANCE_WORDING: readonly RegExp[] = [
   /human-attended/iu,
   /user present/iu,
   /auto-reject/iu,
+  /approved maintenance/iu,
 ];
 
 /** Every retired phrase found in `text`, in pattern order. */
@@ -43,6 +44,8 @@ const SURFACES: string[] = [
   ...markdownFilesUnder(join(SAMS_ROOT, 'src', 'templates', 'skills')),
   ...markdownFilesUnder(join(SAMS_ROOT, 'src', 'prompts', 'system-instructions')),
   join(SAMS_ROOT, 'src', 'plugin', 'tools.ts'),
+  // read/tools.ts carries agent-facing result notes (e.g. LEGACY_COUNTERS_NOTE in sams_get_state).
+  join(SAMS_ROOT, 'src', 'read', 'tools.ts'),
 ];
 
 describe('CP-stm-098 maintenance wording guard', () => {
@@ -52,9 +55,11 @@ describe('CP-stm-098 maintenance wording guard', () => {
     expect(staleMaintenanceWording('the state-manager-only privileged path for human-attended recovery/correction')).toEqual(['human-attended']);
     expect(staleMaintenanceWording('(request via state-manager, user present)')).toEqual(['user present']);
     expect(staleMaintenanceWording('Headless permission prompts are auto-rejected, so this is not an autonomous repair path.')).toEqual(['auto-reject']);
+    expect(staleMaintenanceWording('older running builds or approved maintenance may still change them')).toEqual(['approved maintenance']);
     // Negative cases that resemble them: the migration skill's fallback and the new wording.
     expect(staleMaintenanceWording('an existing backup/restore path, or human-supervised maintenance.')).toEqual([]);
     expect(staleMaintenanceWording('runs without a per-operation approval prompt, including in unattended runs')).toEqual([]);
+    expect(staleMaintenanceWording('older running builds or sams_sql maintenance edits may still change them')).toEqual([]);
   });
 
   test('the surface list covers the template, skills, system instructions and tool definitions', () => {
