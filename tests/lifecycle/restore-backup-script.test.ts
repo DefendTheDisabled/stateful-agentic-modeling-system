@@ -10,13 +10,23 @@
  * A child process (tests/fixtures/restore-backup-child.ts) makes a real compressed backup with
  * performBackup and exits; the script then runs as an operator would run it, in a separate Bun
  * process inside the supervisor's isolated XDG/HOME/TEMP roots.
+ *
+ * CP-stm-092 P1 (G1, the real script): the gate refuses while a window holds the database in WAL
+ * mode, refuses an unreadable, a non-WAL (without --confirm-closed) or a missing-but-sidecar target,
+ * and treats -wal/-shm/-journal as part of the database. Holders are separate processes that open
+ * through SAMS's own openers (tests/fixtures/restore-holder.ts). The publication-boundary arms, which
+ * need an opener between the gate's close and the rename, are in restore-steps.test.ts.
  */
 
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdtempSync, rmSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
+import { loadExtensions } from '../../src/core/database.js';
+import {
+  integrityOf, makeDamagedDb, makeProbeDb, probeValues, spawnHolder, type Holder,
+} from '../fixtures/restore-test-helpers.js';
 
 const ROOT = resolve(import.meta.dir, '../..');
 const SCRIPT = join(ROOT, 'scripts', 'restore-backup.ts');
@@ -171,5 +181,273 @@ describe('Brotli decoder options', () => {
     const calls = decompressCalls(readFileSync(SCRIPT, 'utf8'));
     expect(calls).toHaveLength(1);
     expect(calls[0]).toContain('maxOutputLength: 500 * 1024 * 1024');
+  });
+});
+
+// ─── CP-stm-092 P1 (G1): the gate, the sidecar unit and the single rename ───────────────────
+
+const BACKUP_NAME = 'sams-backup-000001-20261020.db';
+const holders: Holder[] = [];
+
+function liveDb(): string {
+  return join(projectDir, '.state', 'sams.db');
+}
+
+/** An uncompressed backup in .state/backups holding g1_probe = ['restored']. */
+function plainBackup(dir = join(projectDir, '.state', 'backups'), name = BACKUP_NAME): string {
+  makeProbeDb(join(dir, name), 'delete', ['restored']);
+  return name;
+}
+
+function holder(cwd = projectDir): Holder {
+  const h = spawnHolder(cwd);
+  holders.push(h);
+  return h;
+}
+
+const output = (r: { out: string; err: string }) => r.out + r.err;
+const safetyCopies = (dir = join(projectDir, '.state', 'backups')) =>
+  readdirSync(dir).filter(name => name.startsWith('sams-pre-restore-') && name.endsWith('.db'));
+const leftovers = () => readdirSync(join(projectDir, '.state')).filter(name => name.endsWith('.restore-tmp'));
+const sidecarsBeside = (path: string) => ['-wal', '-shm', '-journal'].filter(suffix => existsSync(path + suffix));
+
+describe('CP-stm-092 P1: restore-backup.ts refuses while a window holds the database', () => {
+  afterEach(async () => {
+    for (const h of holders.splice(0)) await h.kill();
+  });
+
+  test('a missing database whose -wal/-journal remain is refused, files untouched', () => {
+    const name = plainBackup();
+    writeFileSync(liveDb() + '-wal', Buffer.alloc(4096, 7));
+    writeFileSync(liveDb() + '-journal', Buffer.from('d9d505f920a163d7', 'hex'));
+    const result = runScript(['--backup', name]);
+    expect(output(result)).toContain(`${liveDb()} is missing but its -wal, -journal file(s) remain`);
+    expect(output(result)).toContain('Nothing was changed.');
+    expect(result.code).toBe(1);
+    expect(existsSync(liveDb())).toBe(false);
+    expect(readFileSync(liveDb() + '-wal')).toEqual(Buffer.alloc(4096, 7));
+    expect(readFileSync(liveDb() + '-journal').toString('hex')).toBe('d9d505f920a163d7');
+    expect(leftovers()).toEqual([]);
+  });
+
+  test('a missing database with no sidecars restores into the empty path', () => {
+    const name = plainBackup();
+    const result = runScript(['--backup', name]);
+    expect(output(result)).toContain('✓ Restore complete!');
+    expect(result.code).toBe(0);
+    expect(probeValues(liveDb())).toEqual(['restored']);
+  });
+
+  test('an idle WAL holder is refused; the live file and the holder are untouched', async () => {
+    makeProbeDb(liveDb(), 'wal', ['prestate']);
+    const name = plainBackup();
+    const h = holder();
+    expect((await h.send(`open-project ${liveDb()}`)).ok).toBe(true);
+    expect((await h.send('write held-ack')).ok).toBe(true);
+    const ino = statSync(liveDb()).ino;
+
+    const result = runScript(['--backup', name]);
+
+    expect(output(result)).toContain(`✗ ${liveDb()} is open in another OpenCode window. Close every window using this project, then retry. Nothing was changed.`);
+    expect(output(result)).not.toContain('No active connections detected');
+    expect(result.code).toBe(1);
+    expect(statSync(liveDb()).ino).toBe(ino);
+    expect(safetyCopies()).toEqual([]);
+    expect(leftovers()).toEqual([]);
+    // The holder keeps working on the same file, and its later write survives at the live path.
+    expect((await h.send('write after-refusal')).ok).toBe(true);
+    expect((await h.send('close')).ok).toBe(true);
+    expect(probeValues(liveDb())).toEqual(['prestate', 'held-ack', 'after-refusal']);
+  });
+
+  test('a holder in the middle of a write is refused', async () => {
+    makeProbeDb(liveDb(), 'wal', ['prestate']);
+    const name = plainBackup();
+    const h = holder();
+    expect((await h.send(`open-project ${liveDb()}`)).ok).toBe(true);
+    expect((await h.send('begin-write uncommitted')).ok).toBe(true);
+    const result = runScript(['--backup', name]);
+    expect(output(result)).toContain('is open in another OpenCode window');
+    expect(result.code).toBe(1);
+    expect((await h.send('close')).ok).toBe(true);
+    expect(probeValues(liveDb())).toEqual(['prestate']);
+  });
+
+  test('a federation restore is refused while a window of another project holds federation.db', async () => {
+    const workspace = projectDir;
+    const projectA = join(workspace, 'project-a');
+    const projectB = join(workspace, 'project-b');
+    mkdirSync(projectA, { recursive: true });
+    mkdirSync(projectB, { recursive: true });
+    const federationDb = join(workspace, '.sams', 'federation.db');
+    const h = holder(projectB);
+    expect((await h.send(`open-federation ${workspace}`)).ok).toBe(true);
+    expect((await h.send('write registry-ack')).ok).toBe(true);
+    const name = plainBackup(join(workspace, '.sams', 'backups'), 'federation-backup-20261020.db');
+
+    const result = run([SCRIPT, '--project', projectA, '--federation', '--backup', name]);
+
+    expect(output(result)).toContain(`✗ ${federationDb} is open in another OpenCode window. Every window in every project of this workspace keeps the federation open; close them all, then retry. Nothing was changed.`);
+    expect(result.code).toBe(1);
+    expect((await h.send('write after-refusal')).ok).toBe(true);
+    expect((await h.send('close')).ok).toBe(true);
+    expect(probeValues(federationDb)).toEqual(['registry-ack', 'after-refusal']);
+  });
+
+  test('a non-WAL target is refused without --confirm-closed and restores with it', () => {
+    makeProbeDb(liveDb(), 'delete', ['prestate']);
+    const name = plainBackup();
+
+    const refused = runScript(['--backup', name]);
+    expect(output(refused)).toContain(`✗ ${liveDb()} is not in WAL mode, so this check cannot see a window that has it open but idle. Make sure every window using it is closed, then re-run with --confirm-closed. Nothing was changed.`);
+    expect(refused.code).toBe(1);
+    expect(probeValues(liveDb())).toEqual(['prestate']);
+    expect(safetyCopies()).toEqual([]);
+
+    const confirmed = runScript(['--backup', name, '--confirm-closed']);
+    expect(output(confirmed)).toContain('✓ Exclusive lock held (non-WAL; relying on --confirm-closed)');
+    expect(output(confirmed)).toContain('✓ Restore complete!');
+    expect(confirmed.code).toBe(0);
+    expect(probeValues(liveDb())).toEqual(['restored']);
+  });
+
+  test('a header-corrupt target is refused with the move-aside instruction, files unchanged', () => {
+    mkdirSync(join(projectDir, '.state'), { recursive: true });
+    writeFileSync(liveDb(), Buffer.alloc(8192, 0x41));
+    const name = plainBackup();
+    const result = runScript(['--backup', name]);
+    expect(output(result)).toContain(`✗ ${liveDb()} cannot be read as a database, so this script cannot check it or copy it safely. With every window closed, move it together with its -wal, -shm and -journal files out of this folder, then run the restore again: it restores into the empty path. Nothing was changed.`);
+    expect(result.code).toBe(1);
+    expect(readFileSync(liveDb())).toEqual(Buffer.alloc(8192, 0x41));
+    expect(safetyCopies()).toEqual([]);
+  });
+
+  test('success: backup-point rows, a safety copy of the diverged state, no temp file and no sidecar', () => {
+    makeProbeDb(liveDb(), 'wal', ['prestate']);
+    const name = plainBackup();
+    const result = runScript(['--backup', name]);
+    expect(output(result)).toContain('✓ No window has the database open (exclusive lock held)');
+    expect(output(result)).toContain('✓ WAL folded into the database; -wal and -shm removed');
+    expect(output(result)).toContain('✓ Restored database integrity verified');
+    expect(output(result)).toContain('✓ Restore complete!');
+    expect(result.code).toBe(0);
+    expect(probeValues(liveDb())).toEqual(['restored']);
+    const safety = safetyCopies();
+    expect(safety).toHaveLength(1);
+    expect(probeValues(join(projectDir, '.state', 'backups', safety[0]!))).toEqual(['prestate']);
+    expect(leftovers()).toEqual([]);
+    expect(sidecarsBeside(liveDb())).toEqual([]);
+  });
+
+  test('windows opened after a successful restore keep every acknowledged write', async () => {
+    makeProbeDb(liveDb(), 'wal', ['prestate']);
+    const name = plainBackup();
+    expect(runScript(['--backup', name]).code).toBe(0);
+    const a = holder();
+    const b = holder();
+    expect((await a.send(`open-project ${liveDb()}`)).ok).toBe(true);
+    expect((await a.send('write a-first')).ok).toBe(true);
+    expect((await b.send(`open-project ${liveDb()}`)).ok).toBe(true);
+    expect((await b.send('write b-only')).ok).toBe(true);
+    expect((await b.send('close')).ok).toBe(true);
+    expect((await a.send('write a-second')).ok).toBe(true);
+    expect((await a.send('close')).ok).toBe(true);
+    expect(probeValues(liveDb())).toEqual(['restored', 'a-first', 'b-only', 'a-second']);
+    expect(integrityOf(liveDb())).toBe('ok');
+  });
+
+  test('damaged data with a readable schema: raw copy of the whole unit (incl. -journal), re-gate, fold', () => {
+    makeDamagedDb(liveDb());
+    writeFileSync(liveDb() + '-journal', Buffer.alloc(512, 0)); // inactive journal: part of the unit
+    const name = plainBackup();
+    const result = runScript(['--backup', name]);
+    expect(output(result)).toContain('VACUUM INTO failed');
+    expect(output(result)).toContain('✓ Safety copy created (raw copy)');
+    expect(output(result)).toContain('✓ Restore complete!');
+    expect(result.code).toBe(0);
+    const safety = safetyCopies();
+    expect(safety).toHaveLength(1);
+    expect(existsSync(join(projectDir, '.state', 'backups', safety[0]! + '-journal'))).toBe(true);
+    expect(probeValues(liveDb())).toEqual(['restored']);
+    expect(sidecarsBeside(liveDb())).toEqual([]);
+  });
+
+  test('a hot rollback journal on a DELETE-mode target is rolled back by the gate and gone before the rename', async () => {
+    mkdirSync(join(projectDir, '.state'), { recursive: true });
+    const seed = new Database(liveDb(), { create: true });
+    seed.exec('PRAGMA journal_mode = DELETE; CREATE TABLE t(x)');
+    const insert = seed.prepare('INSERT INTO t VALUES (?)');
+    for (let i = 0; i < 200; i++) insert.run(`committed-${i}-${'o'.repeat(300)}`);
+    insert.finalize();
+    seed.close();
+    const killed = Bun.spawn([process.execPath, resolve(ROOT, 'tests', 'fixtures', 'restore-holder.ts'), 'hot-journal', liveDb()], {
+      cwd: projectDir, env: process.env, stdout: 'pipe',
+    });
+    const reader = killed.stdout.getReader();
+    let seen = '';
+    while (!seen.includes('IN-TXN')) seen += new TextDecoder().decode((await reader.read()).value);
+    killed.kill(9);
+    await killed.exited;
+    // A real hot journal: non-zero header, left by a killed transaction that spilled pages.
+    expect(readFileSync(liveDb() + '-journal').subarray(0, 8).toString('hex')).not.toBe('0000000000000000');
+    const name = plainBackup();
+
+    const result = runScript(['--backup', name, '--confirm-closed']);
+
+    expect(output(result)).toContain('✓ Restore complete!');
+    expect(result.code).toBe(0);
+    expect(sidecarsBeside(liveDb())).toEqual([]);
+    expect(probeValues(liveDb())).toEqual(['restored']);
+    expect(integrityOf(liveDb())).toBe('ok');
+    // The safety copy holds the committed rows: the gate rolled the uncommitted transaction back.
+    const safety = new Database(join(projectDir, '.state', 'backups', safetyCopies()[0]!), { readonly: true });
+    try {
+      const s = safety.prepare("SELECT count(*) AS n FROM t WHERE x LIKE 'committed-%'");
+      expect(s.get()).toEqual({ n: 200 });
+      s.finalize();
+    } finally {
+      safety.close();
+    }
+  });
+
+  test('an inactive (zero-header) journal beside a WAL target is removed before the rename', () => {
+    makeProbeDb(liveDb(), 'wal', ['prestate']);
+    writeFileSync(liveDb() + '-journal', Buffer.alloc(512, 0));
+    const name = plainBackup();
+    const result = runScript(['--backup', name]);
+    expect(output(result)).toContain('✓ Restore complete!');
+    expect(result.code).toBe(0);
+    expect(sidecarsBeside(liveDb())).toEqual([]);
+    expect(probeValues(liveDb())).toEqual(['restored']);
+  });
+
+  const vecAvailable = (() => {
+    const probe = new Database(':memory:');
+    try { return loadExtensions(probe).vecLoaded; } catch { return false; } finally { probe.close(); }
+  })();
+
+  test.skipIf(!vecAvailable)('a backup that retains vec0 tables restores and verifies without sqlite-vec', () => {
+    makeProbeDb(liveDb(), 'wal', ['prestate']);
+    const backupPath = join(projectDir, '.state', 'backups', BACKUP_NAME);
+    makeProbeDb(backupPath, 'delete', ['restored']);
+    const withVec = new Database(backupPath);
+    try {
+      loadExtensions(withVec);
+      withVec.exec('CREATE VIRTUAL TABLE vec_probe USING vec0(embedding float[4])');
+      withVec.exec("INSERT INTO vec_probe(rowid, embedding) VALUES (1, '[0.1, 0.2, 0.3, 0.4]')");
+    } finally {
+      withVec.close();
+    }
+    const result = runScript(['--backup', BACKUP_NAME]);
+    expect(output(result)).toContain('✓ Restored database integrity verified');
+    expect(result.code).toBe(0);
+    const restored = new Database(liveDb(), { readonly: true });
+    try {
+      const s = restored.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name = 'vec_probe'");
+      expect(s.get()).toEqual({ n: 1 });
+      s.finalize();
+    } finally {
+      restored.close();
+    }
   });
 });

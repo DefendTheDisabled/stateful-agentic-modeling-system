@@ -4,7 +4,7 @@ description: "SAMS backup status, recovery procedures, and restores. Load when a
 ---
 
 # SAMS Backup & Recovery
-Edited by: Partner-Opus 2026-10-14T17:16-05:00 — CP-stm-086 stage A: the backup runs in a background Worker; launch-marker keys, failed-attempt check and job temp files.
+Edited by: Partner-Opus 2026-10-20T20:01-05:00 — CP-stm-092 P1: the restore refuses while a window holds the database in WAL mode; -wal, -shm and -journal belong to the database; one rename; a sidecar after it fails the restore; close every window and start none.
 
 ## Purpose
 
@@ -115,7 +115,7 @@ Pattern: `sams-backup-{SESSION_INDEX}-{YYYYMMDD}.db.br`
 
 ### Prerequisites
 
-1. **Close ALL OpenCode sessions** using this project
+1. **Close every OpenCode window that uses the database, and start none until the restore finishes.** For a project restore, that is every window open on this project. For `--federation`, it is every window in every project of the workspace, because each one keeps the federation open. The script refuses, changing nothing, while a window has the database open in WAL mode (the mode SAMS always uses). It cannot reliably see a window that starts while it runs: on Linux and macOS such a window can undo the restore.
 2. Identify the correct backup to restore
 3. The restore script handles everything else (including decompression of `.db.br` files)
 
@@ -148,11 +148,11 @@ bun run sams/scripts/restore-backup.ts --backup sams-backup-000142-20260418.db.b
 
 1. Decompresses `.db.br` backup to temporary file (if Brotli compressed)
 2. Verifies decompressed backup integrity (`PRAGMA integrity_check`) — **before** replacing live DB
-3. Checks for active database connections (exclusive lock test)
-4. Creates pre-restore safety copy via `VACUUM INTO` (falls back to raw file copy if DB is corrupt)
-5. Atomic replacement: copy decompressed backup → `.tmp` → rename
-6. Removes stale WAL/SHM files
-7. Verifies restored database integrity
+3. Takes an exclusive lock on the live database and refuses, changing nothing, if any window has it open in WAL mode, idle or active. A database not in WAL mode (SAMS always uses WAL) needs `--confirm-closed`, because an idle window cannot be seen there. A file that cannot be read as a database is refused with instructions to move it aside together with its `-wal`, `-shm` and `-journal` files. A missing database whose `-wal`, `-shm` or `-journal` files remain is refused until they are moved with it
+4. Creates pre-restore safety copy via `VACUUM INTO` (if the database's data is damaged but its schema reads, falls back to a raw copy of the file with its `-wal`, `-shm` and `-journal` files)
+5. Folds the live database's WAL into it and removes its WAL, SHM and inactive journal files, so nothing of the old database is left beside the new one
+6. Replaces the live database with the decompressed backup in one rename (copied to `.restore-tmp` and flushed to disk first). On Windows, if a window opens the file at that moment, the rename fails and the live database stays as it was. On Linux and macOS the rename succeeds, and that window can overlay the restored database
+7. Verifies the restored database: fails if a `-wal`, `-shm` or `-journal` file has appeared beside it (another process wrote during the restore), then checks its integrity. A clean result does not prove that no window opened during the restore
 8. Cleans up temporary decompressed file
 
 ### After restore
