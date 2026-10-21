@@ -12,7 +12,12 @@ import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { canonicalizeMigrationManifestV1 } from '../../src/write/migration-source.js';
 import { openFederationReadonly, openRegisteredReadDb, resolveRegisteredReadProject } from '../../src/core/federation.js';
 import { fixture, seed, body, snapshot, tools, ctx, meta, UUID, OTHER, federationFixture, provider, vectorFor } from '../fixtures/cp084.js';
+import { resetEmbeddingHealthForTests } from '../../src/core/embedding-health.js';
+import { __resetEmbeddingBrokerSlotForTests } from '../../src/embedding/broker/realm-slot.js';
 let db: Database;
+// CP-stm-092 P8/C7: embedding health and the broker realm slot are process-global;
+// an earlier file in the same run can leave them unavailable, and these tests read them.
+beforeEach(() => { resetEmbeddingHealthForTests(); __resetEmbeddingBrokerSlotForTests(); });
 beforeEach(() => { db=fixture().db; });
 afterEach(() => db.close());
 

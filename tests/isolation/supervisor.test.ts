@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import {
   buildIsolatedProcessEnvironment,
   createIsolationLayout,
@@ -23,6 +23,7 @@ import {
   CLEANUP_RECORD_PREFIX,
   CLEANUP_RETRY_DELAYS_MS,
   createOwnedRunRoot,
+  getNamespaceParent,
   getRunNamespace,
   INFRASTRUCTURE_EXIT_CODE,
   INFRASTRUCTURE_RECORD_PREFIX,
@@ -36,11 +37,13 @@ import {
 } from './supervision.js';
 import {
   createBoundedSignalForwarder,
+  DEFAULT_TEST_TIMEOUT_MS,
   runSupervisor,
   SIGNAL_GRACE_MS,
   SUPERVISOR_TEST_SIGNAL_MESSAGE,
   validateForwardedTestArguments,
   validateSelectorTopology,
+  withDefaultTestTimeout,
   type ChildHandle,
   type SignalForwarder,
   type SupervisorRuntime,
@@ -859,11 +862,42 @@ describe('CP-064 reduced test supervisor', () => {
     });
     expect(await runSupervisor([], runtime)).toBe(0);
     expect(await runSupervisor([SUPERVISED_FIXTURE, '-t', 'CP064_FOCUSED'], runtime)).toBe(0);
+    expect(await runSupervisor([SUPERVISED_FIXTURE, '--timeout=5000'], runtime)).toBe(0);
+    expect(await runSupervisor([SUPERVISED_FIXTURE, '--timeout', '7000'], runtime)).toBe(0);
+    // CP-stm-092 P8/C5: the declared 30 s timeout is passed when the caller gives none.
     expect(commands).toEqual([
-      [process.execPath, '--no-env-file', 'test'],
-      [process.execPath, '--no-env-file', 'test', SUPERVISED_FIXTURE, '-t', 'CP064_FOCUSED'],
+      [process.execPath, '--no-env-file', 'test', `--timeout=${DEFAULT_TEST_TIMEOUT_MS}`],
+      [process.execPath, '--no-env-file', 'test', SUPERVISED_FIXTURE, '-t', 'CP064_FOCUSED', `--timeout=${DEFAULT_TEST_TIMEOUT_MS}`],
+      [process.execPath, '--no-env-file', 'test', SUPERVISED_FIXTURE, '--timeout=5000'],
+      [process.execPath, '--no-env-file', 'test', SUPERVISED_FIXTURE, '--timeout', '7000'],
     ]);
     expect(stderr).toEqual([]);
+  });
+
+  test('CP-stm-092 P8/C5 default timeout is 30 s and an explicit --timeout wins', () => {
+    expect(DEFAULT_TEST_TIMEOUT_MS).toBe(30_000);
+    expect(withDefaultTestTimeout([])).toEqual(['--timeout=30000']);
+    expect(withDefaultTestTimeout(['-t', 'x'])).toEqual(['-t', 'x', '--timeout=30000']);
+    expect(withDefaultTestTimeout(['--timeout=123'])).toEqual(['--timeout=123']);
+    expect(withDefaultTestTimeout(['--timeout', '123'])).toEqual(['--timeout', '123']);
+    // A selector or option that merely contains the word is not a timeout.
+    expect(withDefaultTestTimeout(['tests/timeout.test.ts'])).toEqual(['tests/timeout.test.ts', '--timeout=30000']);
+    expect(withDefaultTestTimeout(['--timeouts'])).toEqual(['--timeouts', '--timeout=30000']);
+  });
+
+  test('CP-stm-092 P8/C4 namespace is per-user on POSIX and unchanged on Windows', () => {
+    const temp = realpathSync.native(tmpdir());
+    expect(getNamespaceParent(temp, 'win32')).toBe(join(temp, 'opencode'));
+    expect(getNamespaceParent(temp, 'linux')).toBe(temp);
+    expect(getNamespaceParent(temp, 'darwin')).toBe(temp);
+    const namespace = getRunNamespace(temp);
+    if (process.platform === 'win32') {
+      expect(namespace).toBe(join(temp, 'opencode', 'sams-test-runs'));
+    } else {
+      expect(namespace).toBe(join(temp, `sams-test-runs-${process.getuid!()}`));
+    }
+    // The live supervised run (its exact root is this process's isolation root) sits in that namespace.
+    expect(dirname(getCurrentIsolationRoot())).toBe(getRunNamespace(realpathSync.native(process.env.SAMS_TEST_SYSTEM_TEMP_ROOT!)));
   });
 
   test('AT-11 supervised os.tmpdir is exactly the canonical isolation temp', () => {
