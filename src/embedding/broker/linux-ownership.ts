@@ -326,14 +326,29 @@ export function writePrivateLinuxRecord(path: string, value: unknown, cap: numbe
 export function linuxRealmId(canonicalRuntime: string): string {
   return createHash('sha256').update(canonicalRuntime, 'utf8').digest('hex');
 }
+/** A fixed qualification refusal needs operator repair, not an automatic retry.
+ * Unknown observation/compiler/resource errors remain retryable; no raw error
+ * text is exposed as a startup cause.
+ */
+export function linuxRuntimeQualificationRetryable(error: unknown): boolean {
+  if (object(error) && ['EACCES', 'EPERM', 'EROFS', 'ENOTDIR', 'ELOOP', 'ENOSYS'].includes(String(error.code))) return false;
+  return !(error instanceof Error && ['linux_directory_unqualified',
+    'linux_filesystem_unqualified', 'linux_scope_unavailable', 'linux_native_abi_unqualified'].includes(error.message));
+}
+function requireLocalFilesystem(fd: number): void {
+  const kind = linuxNative.filesystemType(fd);
+  if (kind < 0n) throw Object.assign(new Error('linux_filesystem_observation_unavailable'), {
+    code: kind === -1n ? 'EPERM' : kind === -13n ? 'EACCES' : kind === -38n ? 'ENOSYS' : undefined,
+  });
+  if (kind !== 0xef53n && kind !== 0x01021994n) throw new Error('linux_filesystem_unqualified');
+}
 /** Known-local filesystem classes only; success of flock itself is not evidence. */
 export function qualifyLinuxRuntime(base: string): { runtimeDirectory: string; scope: LinuxScope; realmId: string } {
   const canonical = ensurePrivateLinuxDirectory(base);
   const fd = openSync(canonical, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try {
     if (linuxNative.closeOnExec(fd) !== 1) throw new Error('linux_descriptor_unqualified');
-    const kind = linuxNative.filesystemType(fd);
-    if (kind !== 0xef53n && kind !== 0x01021994n) throw new Error('linux_filesystem_unqualified');
+    requireLocalFilesystem(fd);
   } finally { closeSync(fd); }
   const scope = readLinuxScope();
   const linux = ensurePrivateLinuxDirectory(join(canonical, 'linux'));
@@ -394,8 +409,7 @@ export function verifyLocalLinuxDirectory(path: string): string {
   const fd = openSync(canonical, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try {
     if (linuxNative.closeOnExec(fd) !== 1) throw new Error('linux_descriptor_unqualified');
-    const kind = linuxNative.filesystemType(fd);
-    if (kind !== 0xef53n && kind !== 0x01021994n) throw new Error('linux_filesystem_unqualified');
+    requireLocalFilesystem(fd);
   } finally { closeSync(fd); }
   return canonical;
 }

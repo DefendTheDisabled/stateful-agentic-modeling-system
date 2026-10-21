@@ -1189,6 +1189,7 @@ export class BrokerWorkerHost implements WorkerHost {
         const adopted = this.deps.custody.admitWorkerGeneration(child.pid, id, ack);
         if (!adopted) throw new Error('worker Linux admission failed');
         custody = adopted;
+        this.emit('worker_adopted', `pid=${child.pid}`);
       } catch (error) {
         await killChild('nesting_failure', 'Linux worker guard/admission failed');
         throw error;
@@ -1200,6 +1201,7 @@ export class BrokerWorkerHost implements WorkerHost {
         throw new Error(`worker adoption failed: ${adopted.failure.reason}`);
       }
       custody = adopted.value;
+      this.emit('worker_adopted', `pid=${child.pid}`);
       const verified = await this.verifyMembership(custody);
       if (verified !== null) {
         await killChild('nesting_failure', verified);
@@ -1207,7 +1209,6 @@ export class BrokerWorkerHost implements WorkerHost {
         throw new Error(`worker nesting assertion failed: ${verified}`);
       }
     }
-    this.emit('worker_adopted', `pid=${child.pid}`);
     const generation: Generation = {
       id, child, custody, requestedBinding: requested, channel,
       profile: null, canonicalProfile: null, runtimeFacts: null,

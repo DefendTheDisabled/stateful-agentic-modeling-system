@@ -925,6 +925,7 @@ describe('CP-063 §4.8 step 5 — the eager worker start', () => {
     expect(hostEventNames).toContain('worker_ready');
     // The skipped outer-membership check stays VISIBLE as skipped (§13.5.2).
     expect(hostEventNames).toContain('outer_membership_unverified');
+    expect(hostEventNames.indexOf('worker_adopted')).toBeLessThan(hostEventNames.indexOf('outer_membership_unverified'));
 
     // A real worker process ran and honoured the `go` gate before doing anything.
     const log = workerLog(rig.dir);
@@ -2816,8 +2817,8 @@ describe('CP-063 §4.10 — a worker death the supervisor did not cause', () => 
  * closed — *eventual* custody rather than the local death the step promises.
  */
 describe('§4.11.1a step 10 - a nesting failure verifies the worker died (D-2)', () => {
-  test.if(IS_WINDOWS)('an injected adoption failure leaves NO live worker process', async () => {
-    const { dir } = scaffoldScenario('d2-adopt-fail', { mode: 'noready' });
+  for (const stage of ['adoption', 'membership'] as const) test.if(IS_WINDOWS)(`an injected ${stage} failure leaves NO live worker process`, async () => {
+    const { dir } = scaffoldScenario(`d2-${stage}-fail`, { mode: 'noready' });
 
     const identity = await custody.readProcessIdentity(process.pid);
     expect(identity.ok, 'this process must be identity-readable').toBe(true);
@@ -2840,8 +2841,12 @@ describe('§4.11.1a step 10 - a nesting failure verifies the worker died (D-2)',
           aliveAtAdoption = alive.ok ? alive.value : null;
         }
         // The readback failure §4.11.2 exists for, injected rather than provoked.
-        return { ok: false, failure: { reason: 'custody_limit_readback_failed' } };
+        return stage === 'adoption'
+          ? { ok: false, failure: { reason: 'custody_limit_readback_failed' } }
+          : custody.adoptWorkerGeneration(params);
       },
+      containsProcess: async (tree, subject) => stage === 'membership'
+        ? { ok: true, value: false } : custody.containsProcess(tree, subject),
     };
 
     const events: Array<{ event: WorkerHostDiagnostic; detail?: string }> = [];
@@ -2866,7 +2871,7 @@ describe('§4.11.1a step 10 - a nesting failure verifies the worker died (D-2)',
       },
     );
 
-    await expect(host.ensureStarted()).rejects.toThrow(/adoption failed/);
+    await expect(host.ensureStarted()).rejects.toThrow(stage === 'adoption' ? /adoption failed/ : /nesting assertion failed/);
 
     // POSITIVE CONTROL first. Snapshotted through explicitly-typed locals because both are
     // written inside a callback, and TypeScript's control-flow analysis narrows them to
@@ -2881,6 +2886,12 @@ describe('§4.11.1a step 10 - a nesting failure verifies the worker died (D-2)',
 
     // The cause is recorded...
     expect(events.map((e) => e.event)).toContain('nesting_failure');
+    const names = events.map(value => value.event);
+    if (stage === 'membership') {
+      expect(names.indexOf('worker_adopted')).toBeGreaterThan(names.indexOf('worker_spawned'));
+      expect(names.indexOf('nesting_failure')).toBeGreaterThan(names.indexOf('worker_adopted'));
+      expect(names).not.toContain('worker_released');
+    } else expect(names).not.toContain('worker_adopted');
 
     // ...and the kill reached a VERDICT rather than being merely issued. Three-valued by
     // design, so this asserts the verified value specifically — an `unverified` verdict here

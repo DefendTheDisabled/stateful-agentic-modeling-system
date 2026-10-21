@@ -26,6 +26,16 @@ const fixture = new URL('../fixtures/embedding-broker/linux-native-role.ts', imp
 const scope = readLinuxScope();
 const self = readLinuxIdentity(process.pid, scope)!;
 const children = new Set<ReturnType<typeof Bun.spawn>>();
+for (const mode of ['custody', 'launch', 'qualification']) test(`audit S1/S3 ${mode}: native setup recovers in the same process without caching failure`, async () => {
+  const child = Bun.spawn([process.execPath, '--no-env-file', join(import.meta.dir, '../fixtures/embedding-broker/linux-native-transient.ts'), mode],
+    { env: { ...process.env }, stdout: 'pipe', stderr: 'pipe', stdin: 'ignore' });
+  children.add(child);
+  const output = new Response(child.stdout).text(), errors = new Response(child.stderr).text();
+  expect(await child.exited, await errors).toBe(0);
+  const lines = (await output).trim().split('\n').map(line => JSON.parse(line));
+  expect(lines.at(-1)).toMatchObject({ schema: 'cp093.native-transient/1', mode });
+  console.log('CP093 audit native recovery', JSON.stringify(lines));
+}, 20000);
 function spawn(...args: string[]) {
   const child = Bun.spawn([process.execPath, '--no-env-file', fixture, ...args],
     { stdout: 'pipe', stderr: 'pipe', stdin: 'pipe', env: { ...process.env, BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0' } });

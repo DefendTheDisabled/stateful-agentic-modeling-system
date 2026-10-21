@@ -455,13 +455,15 @@ function composeRuntimeBroker(options: ProductionBrokerOptions, binding: Profile
   // "two models are resident and I cannot tell why" into a fact an operator can read.
   const runtime = { ...resolveRuntimeDirectoryWithBranch() };
   if (process.platform === 'linux') {
+    let qualification: typeof import('./linux-ownership.js') | undefined;
     try {
       // The factory is synchronous. Literal lazy require is visible to the
       // same closure walker as import(), and never loads the binding on Windows.
-      const linux = require('./linux-ownership.js') as typeof import('./linux-ownership.js');
-      runtime.path = linux.qualifyLinuxRuntime(runtime.path).runtimeDirectory;
-    } catch {
-      return { ok: false, startupDetail: linuxStartupDetail('linux_runtime_directory_unavailable', true),
+      qualification = require('./linux-ownership.js') as typeof import('./linux-ownership.js');
+      runtime.path = qualification.qualifyLinuxRuntime(runtime.path).runtimeDirectory;
+    } catch (error) {
+      return { ok: false, startupDetail: linuxStartupDetail('linux_runtime_directory_unavailable',
+          qualification?.linuxRuntimeQualificationRetryable(error) ?? true),
         retry: () => composeRuntimeBroker(options, binding, modelsRoot, profile) };
     }
   }

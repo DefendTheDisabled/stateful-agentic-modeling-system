@@ -10,7 +10,7 @@ if (process.platform !== 'linux' || process.arch !== 'x64') {
   throw new Error('linux_native_abi_unqualified');
 }
 
-const native = cc({
+const createNative = () => cc({
   source,
   flags: ['-nostdlib'],
   symbols: {
@@ -35,29 +35,34 @@ const native = cc({
     sams_install_worker_filter: { args: [], returns: 'int' },
   },
 });
+// Keep module evaluation successful after a transient compiler/resource failure.
+// Assignment occurs only after cc returns: a later operation retries the same
+// closed source/table, never a caller-supplied compiler or symbol declaration.
+let native: ReturnType<typeof createNative> | null = null;
+const symbols = () => (native ??= createNative()).symbols;
 
 // No raw FFI library/pointer escapes. These functions accept only an owned FD or
 // the one expected creating-parent PID; there is no caller-selected syscall.
 export const linuxNative = Object.freeze({
-  closeOnExec: (fd: number): number => native.symbols.sams_fd_cloexec(fd),
-  descriptorFlags: (fd: number): number => native.symbols.sams_fd_flags(fd),
-  close: (fd: number): number => native.symbols.sams_fd_close(fd),
-  tryLock: (fd: number): number => native.symbols.sams_lock_try(fd),
-  unlock: (fd: number): number => native.symbols.sams_lock_release(fd),
-  filesystemType: (fd: number): bigint => BigInt(native.symbols.sams_filesystem_type(fd)),
-  openPid: (pid: number): number => native.symbols.sams_pidfd_open(pid),
-  exited: (fd: number): number => native.symbols.sams_pidfd_exited(fd),
-  kill: (fd: number): number => native.symbols.sams_pidfd_kill(fd),
-  parentPid: (): number => native.symbols.sams_parent_pid(),
-  parentDeathSignal: (): number => native.symbols.sams_parent_death_signal(),
-  armParentDeath: (expectedParent: number): number => native.symbols.sams_arm_parent_death(expectedParent),
-  coreHardAvailable: (): number => native.symbols.sams_core_hard_available(),
-  coreIsOne: (): number => native.symbols.sams_core_is_one(),
-  establishCoreOne: (): number => native.symbols.sams_establish_core_one(),
-  noNewPrivileges: (): number => native.symbols.sams_no_new_privileges(),
-  setNoNewPrivileges: (): number => native.symbols.sams_set_no_new_privileges(),
-  seccompCapability: (): number => native.symbols.sams_seccomp_capability(),
-  installWorkerFilter: (): number => native.symbols.sams_install_worker_filter(),
+  closeOnExec: (fd: number): number => symbols().sams_fd_cloexec(fd),
+  descriptorFlags: (fd: number): number => symbols().sams_fd_flags(fd),
+  close: (fd: number): number => symbols().sams_fd_close(fd),
+  tryLock: (fd: number): number => symbols().sams_lock_try(fd),
+  unlock: (fd: number): number => symbols().sams_lock_release(fd),
+  filesystemType: (fd: number): bigint => BigInt(symbols().sams_filesystem_type(fd)),
+  openPid: (pid: number): number => symbols().sams_pidfd_open(pid),
+  exited: (fd: number): number => symbols().sams_pidfd_exited(fd),
+  kill: (fd: number): number => symbols().sams_pidfd_kill(fd),
+  parentPid: (): number => symbols().sams_parent_pid(),
+  parentDeathSignal: (): number => symbols().sams_parent_death_signal(),
+  armParentDeath: (expectedParent: number): number => symbols().sams_arm_parent_death(expectedParent),
+  coreHardAvailable: (): number => symbols().sams_core_hard_available(),
+  coreIsOne: (): number => symbols().sams_core_is_one(),
+  establishCoreOne: (): number => symbols().sams_establish_core_one(),
+  noNewPrivileges: (): number => symbols().sams_no_new_privileges(),
+  setNoNewPrivileges: (): number => symbols().sams_set_no_new_privileges(),
+  seccompCapability: (): number => symbols().sams_seccomp_capability(),
+  installWorkerFilter: (): number => symbols().sams_install_worker_filter(),
 });
 
 export type LinuxNative = typeof linuxNative;

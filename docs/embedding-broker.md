@@ -1,6 +1,6 @@
 # Embedding broker launch and recovery
 Author: Partner-GPT 2026-10-20T19:42-05:00
-Edited by: Partner-GPT 2026-10-21T12:09-05:00 — specify actual Linux connect-error witness, retryable native failure, canonical aliases, tested inputs and ordinary costs; candidate field/publication gates remain separate.
+Edited by: Partner-GPT 2026-10-21T17:35-05:00 — audit follow-up: lazy success-only native bindings, definitive versus transient qualification, explicit filesystem/publication limits and Windows worker-start hardenings; missing-model advice remains documentary.
 
 This document covers CP-stm-093 Parts A1/A2 and the **candidate Part-B Linux CPU broker**.
 Built code is not field or publication acceptance. Linux GPU support (Part C) and automatic
@@ -185,13 +185,19 @@ the base directory itself refuses. A new boot or PID namespace gets a
 new realm without opening/signalling old PID coordinates; prior small directories remain.
 
 Operational directories are owned by the current UID and private `0700`; files are `0600`.
-The initial qualified local filesystem classes are ext4 and tmpfs. NFS/SMB, drvfs/9p, FUSE
+The initial qualified local filesystem classes are ext4 and tmpfs. **btrfs and xfs currently
+refuse too**: this affects default Fedora/openSUSE desktops and RHEL-family servers, not
+only remote mounts. Publication must either qualify them or explicitly exclude them and
+provide a SAMS-only records-base override that leaves OpenCode's state directory unchanged.
+Neither qualification nor that override is implemented by this audit follow-up. NFS/SMB, drvfs/9p, FUSE
 and unknown backing refuse rather than pretending flock proves locality. A socket uses a
 qualified private runtime directory, an eligible local fallback, or a short private temporary
 directory when pathname length requires it. Durable ownership/counters stay in the state
 directory even if the socket directory is logout-cleared. SAMS does not chmod or claim
 another owner's paths. Select a private local `XDG_STATE_HOME` before launching when needed;
-this changes broker operational records, not where project state lives.
+this changes broker operational records, not where project state lives, **but also relocates
+the OpenCode host's own state**. It is not a SAMS-only remedy; do not make that change without
+accounting for the host relocation. The publication gate above remains open.
 
 The lease inode, accounting and epoch records are retained across ordinary idle/restarts.
 No automatic epoch purge or operator-safe "clear the counters and retry" command is provided.
@@ -208,6 +214,8 @@ packaging result.
 | Eligible dead/hung supervisor | Existing client M-3 authorization and lease apply; a full accept queue is **not** eligible evidence. Repair kills/verifies the supervisor first, rereads its now-stable last admitted identity, and affirmatively proves that worker dead or kills/verifies it before any successor |
 | Linux connection backlog / translated connect error | Bun 1.3.14 reports both a full Unix backlog and a dead listener as `ENOENT`. Before treating that alias as unreachable, a host-only nonblocking kernel witness checks the current endpoint. Only actual kernel absence/refusal stays eligible; backlog, a successful witness connection and other unknown results remain non-observations, never repair triggers. A wedged supervisor with a full queue may need operator stop/restart |
 | Native connect witness cannot load/compile | Existing current-provider `linux_kernel_capability_unavailable` detail, no repair from an unverified alias. A failed native compile can retry in this process; an incomplete source installation needs repair/reopen. No raw compiler error or new health category is exposed |
+| Native custody or launch compile temporarily fails | Both bindings compile at first operation and cache only success, like the connect witness; a later operation in the same process can retry. The worker's fixed source/symbol table and filter policy are unchanged |
+| Runtime-directory qualification fails | Positive unsupported filesystem identity, unsafe directory or permission refusal is non-retryable metadata requiring operator action. Interrupted/resource/unclassified observations remain retryable; an unknown filesystem observation is not misreported as a definitive filesystem type. This creates no negative cache or new realm episode |
 | Clean idle | Under the lease: stop admission/worker, verify model death, publish irreversible `retired`/null, flush/fence diagnostics, then idle marker and pair removal. The model-free old supervisor need not exit before the next election |
 | Missing idle marker, or a valid torn pair after an elector crash | Linux routes exactly one valid token/endpoint plus absent other through the existing leased owner re-probe. A safe retired/dead owner permits recovery; missing marker remains conservatively unclean and is reconciled once. Windows policy is unchanged |
 | Live/unknown old owner | No rotation or successor while model ownership is unresolved. Pair absence is not death evidence |
@@ -216,6 +224,17 @@ packaging result.
 | Launcher hard core limit below 1, unreadable core policy, or Linux socket core-dump sink | Worker-guard setup refusal. Use hard limit ≥1 and a qualified file/pipe core policy; SAMS changes no host sysctl. Restart after an administrator changes that global setup under a live broker |
 | Worker-only guard refusal after issuance | The framed refusal can refine current-provider detail; the issued failure remains counted. No permanent negative latch prevents a later establishment from rechecking |
 | Missing model artifacts | This build has no supported model installer; reopening alone will not install them. Explicit-root offline loading is distinct from CP-stm-097's pending automatic supply |
+
+The missing-model advice above is **documentary interim guidance**, not a newly shipped
+provider/status/search `setup_action`. The existing typed missing-model refusal stays;
+CP-stm-097 owns the supported supply remedy. This bounded native/worker/qualification
+follow-up adds no Windows-visible shared-provider output.
+
+On the shared worker-start path, Windows adoption is recorded immediately after successful
+adoption, before membership verification (including a later verification failure). Two
+existing hardenings are intentional on Windows too: release-send failure enters the normal
+kill/dispose/clear unwind, and `awaitReady` immediately handles an already-ready/dead worker.
+Windows wire bytes, job predicates, profile selection and connection classification stay.
 
 Missing, stale or unusable diagnostic detail degrades to generic unavailability; it never
 authorizes admission. Causes are finite provider-local metadata, not raw exception logs or
