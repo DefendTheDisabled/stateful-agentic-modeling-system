@@ -795,10 +795,13 @@ describe('CP-stm-086 audit S1 - the candidate fetch is paid per page, not per sl
     seedProjectMeta(samsDb);
     ensureSessionFTS(samsDb);
     const { SESSION_BATCH_SQL } = await import('../../src/session/session-embeddings.js');
-    const counted = countingSessionDb(raw, SESSION_BATCH_SQL.candidates);
+    // CP-stm-094 E: the candidate text is the host platform's directory form (the WSL run caught
+    // a count of 0 when this pinned the win32 text on Linux).
+    const ownership = testOwnership();
+    const counted = countingSessionDb(raw, ownership.platform === 'win32' ? SESSION_BATCH_SQL.candidates : SESSION_BATCH_SQL.candidatesPosix);
     try {
       const runner = createSessionIndexRunner({
-        samsDb, sessionDb: counted.db, dbPath: uniqueDbPath(), ownership: testOwnership(), vecAvailable: false,
+        samsDb, sessionDb: counted.db, dbPath: uniqueDbPath(), ownership, vecAvailable: false,
         embeddingProvider: null, owner: createOwnerToken('s1'), signal: new AbortController().signal,
       });
       expect(runner.start('startup')).toBe('background_started');
