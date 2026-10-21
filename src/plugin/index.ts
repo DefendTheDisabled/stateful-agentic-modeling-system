@@ -30,7 +30,7 @@ import {
 } from '../core/federation.js';
 import {
   selectFederationRoot, runtimeFromSelection, markOpenFailed, refreshRegistration, observeBindingFact,
-  retryDeferredRegistration, federationFaultText, describeFederationSource,
+  retryDeferredRegistration, federationFaultText, describeFederationSource, federationTenureExpected,
   type FederationRuntime, type OwnRegistration,
 } from './federation-selection.js';
 import { FederationIdentityError, SAMSError } from '../errors.js';
@@ -606,9 +606,10 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       sourceKey: sessionSourceKey,
       projectUuid: () => ownRegistration?.projectId ?? null,
       federation: () => federationReadDb ?? federationDb,
-      // Audit M-E1: a selected federation - even one unavailable now - means recorded tenure is
-      // expected; only a disabled or unconfigured federation is the intentional local rule.
-      tenureExpected: () => federation.current.state === 'selected' || federation.current.state === 'unavailable',
+      // Audit M-E1/M-E4: a selected federation - even one unavailable now - means recorded tenure
+      // is expected; only a disabled or unconfigured federation is the intentional local rule.
+      // Current-project listing uses this same object (tools deps `sessionOwnership`).
+      tenureExpected: () => federationTenureExpected(federation),
     })
     : null;
   const sessionScopeReady = !!(sessionOwnership?.currentKey && sessionOwnership.sourceKey);
@@ -1502,6 +1503,7 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
     federation: state.federation,  // CP-stm-094 A: live federation facts for sams_status
     projectPath: state.projectPath,
     sessionDb: state.sessionDb,
+    sessionOwnership: state.sessionOwnership,  // CP-stm-094 E4 (audit M-E4): listing shares the indexer's ownership
     vecAvailable: state.vecAvailable,
     resolvedConfig: state.resolvedConfig,  // CP-050: config authority for search/file/session limits + decay
     sessionPipeline: state.sessionPipeline,  // S3: liveness annotation on session_* tools

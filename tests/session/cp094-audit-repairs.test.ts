@@ -13,6 +13,9 @@
  * - S-E1: a catalog with another definition (not STRICT, no CHECK) is incompatible, and refuses
  *   migration 16 before its cursor reset.
  * - S-E2: the gone-legacy operator does not report completion when a store became unreadable.
+ * - M-E4 (re-audit): the native current-project `session_list` uses the running project's own
+ *   ownership object, so a selected-but-unavailable federation withholds there exactly as in the
+ *   indexer instead of falling into the deliberately-local rule.
  *
  * New product symbols are reached through namespace imports so the file loads on the audited
  * code too: its failures there are behavioural, not missing exports.
@@ -55,6 +58,10 @@ import { initializeProjectDatabase, runMigrations } from '../../src/core/migrati
 import { loadExtensions } from '../../src/core/database.js';
 import { evaluateProjectBackupTriggers, getDefaultBackupConfig, performBackup } from '../../src/lifecycle/backup.js';
 import { createOwnerToken } from '../../src/core/single-flight-registry.js';
+import { createOpenCodeTools, type ToolRegistrationDeps } from '../../src/plugin/tools.js';
+import { SessionManager } from '../../src/plugin/session.js';
+import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
+import * as federationSelection from '../../src/plugin/federation-selection.js';
 import type { BusyBackoff, SliceController } from '../../src/session/background-slice.js';
 import { runGoneLegacyCleanup } from '../../scripts/session-scope-legacy.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
@@ -390,6 +397,69 @@ describe('audit S-E1: only the declared catalog definition is present', () => {
       expect(initializeProjectDatabase(fresh).migrationResult.success).toBe(true);
       expect(catalogShape(fresh)).toBe('present');
     } finally { fresh.close(); }
+  });
+});
+
+// ─── M-E4 (re-audit) ───────────────────────────────────────────
+
+describe('audit M-E4: current-project session_list takes the indexer\'s tenure decision', () => {
+  // X held P from Oct 1, moved P -> Q on Oct 10; Y first claimed P on Oct 12. Host sessions at P:
+  // oldX (Oct 5, X's proved history) and newY (Oct 15, already certified for Y).
+  const P = D('P');
+  const Q = D('Q');
+  const SOURCE = process.platform === 'win32' ? 'C:\\cp094-audit\\list\\opencode.db' : '/cp094-audit/list/opencode.db';
+  const tenureRule = (runtime: { current: { state: string } }) => {
+    const rule = (federationSelection as Record<string, unknown>).federationTenureExpected as ((r: unknown) => boolean) | undefined;
+    // The plugin's rule (index.ts): selected or unavailable federation expects recorded tenure.
+    return rule ? rule(runtime) : runtime.current.state === 'selected' || runtime.current.state === 'unavailable';
+  };
+
+  function harness(condition: 'readable' | 'unavailable' | 'disabled') {
+    const host = createOpenCodeTestDb();
+    bindSessionSource(host, SOURCE);
+    addSession(host, 'oldX', P, at('2026-10-05 00:00:00'));
+    addSession(host, 'newY', P, at('2026-10-15 00:00:00'));
+    addText(host, 'oldX', 'm_oldX', 1_000, 'old x');
+    addText(host, 'newY', 'm_newY', 2_000, 'new y');
+    const samsDb = createTestDb().db;
+    seedProjectMeta(samsDb);
+    samsDb.prepare("INSERT OR REPLACE INTO project_meta (key, value) VALUES ('project_uuid', 'Y'), ('project_name', 'y-project')").run();
+    certifySession(samsDb, 'newY', directoryKey(P)!, directoryKey(SOURCE)!);
+    const fed = condition === 'readable'
+      ? ledger([{ id: 'X', path: Q, created: '2026-10-01 00:00:00' }, { id: 'Y', path: P, created: '2026-10-12 00:00:00' }],
+        [{ id: 'X', from: P, to: Q, at: '2026-10-10 00:00:00' }])
+      : null;
+    const runtime = { current: { state: condition === 'readable' ? 'selected' : condition } };
+    // The running project's ownership object, built as the plugin builds the indexer's.
+    const sessionOwnership = new SessionOwnership({
+      projectPath: P, sourceKey: directoryKey(SOURCE), projectUuid: () => 'Y',
+      federation: () => fed, tenureExpected: () => tenureRule(runtime),
+    } as ConstructorParameters<typeof SessionOwnership>[0]);
+    const tools = createOpenCodeTools({
+      db: samsDb, readDb: samsDb, embeddingProvider: null, sessionManager: new SessionManager(),
+      federationDb: fed, projectPath: P, sessionDb: host, resolvedConfig: CONFIG_DEFAULTS,
+      federation: runtime as never, sessionOwnership,
+    } as ToolRegistrationDeps);
+    const list = async (): Promise<string[]> => {
+      const out = JSON.parse(await (tools.session_list as unknown as { execute: (a: unknown, c: unknown) => Promise<string> })
+        .execute({}, { sessionID: 'ses_caller' }));
+      const rows = (Array.isArray(out) ? out : out.sessions ?? out.results ?? []) as Array<{ session_id: string }>;
+      if (!Array.isArray(rows)) throw new Error(`unexpected session_list output: ${JSON.stringify(out)}`);
+      return rows.map(r => r.session_id).sort();
+    };
+    const close = () => { host.close(); fed?.close(); cleanupDb(samsDb); };
+    return { list, close };
+  }
+
+  test.each([
+    ['readable selected ledger: X\'s proved history is not Y\'s', 'readable', ['newY']],
+    ['selected but unavailable (no handle): only certified history, never the local rule', 'unavailable', ['newY']],
+    ['CONTROL deliberately disabled (no handle): the approved current-directory rule', 'disabled', ['newY', 'oldX']],
+  ] as const)('%s', async (_name, condition, expected) => {
+    const h = harness(condition);
+    try {
+      expect(await h.list()).toEqual([...expected]);
+    } finally { h.close(); }
   });
 });
 

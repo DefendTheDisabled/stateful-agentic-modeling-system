@@ -22,6 +22,8 @@ import {
 import { isSqliteBusy, withShortBusyWait } from '../core/short-busy.js';
 import { FederationRootError, type FederationRootProblem } from '../errors.js';
 import type { FederationRootProvenance } from './config.js';
+import type { SessionListOwnershipSource } from '../session/session-access.js';
+import type { SessionOwnership } from '../session/session-directory.js';
 
 // ─── Selection ──────────────────────────────────────────────
 
@@ -134,6 +136,34 @@ export type FederationRuntimeState =
  */
 export interface FederationRuntime {
   current: FederationRuntimeState;
+}
+
+/**
+ * CP-stm-094 E (audit M-E1/M-E4): recorded session tenure is expected whenever a federation is
+ * selected, even one unavailable right now; only a disabled or unconfigured federation is
+ * intentional local operation. The one rule every session-ownership construction uses (the
+ * indexer's object, which current-project listing shares, and named-target list scopes).
+ */
+export function federationTenureExpected(runtime: FederationRuntime): boolean {
+  return runtime.current.state === 'selected' || runtime.current.state === 'unavailable';
+}
+
+/**
+ * The ownership a current/named session-list scope uses (audit M-E4): the running project's own
+ * object - the indexer's - when supplied, and the runtime rule above for any object the scope
+ * builder must construct. Builders without a federation runtime (tests) fall back to "a
+ * federation handle is present". Shared by the native tools and the MCP bridge.
+ */
+export function listOwnershipSource(deps: {
+  sessionOwnership?: SessionOwnership | null;
+  federation?: FederationRuntime;
+  federationDb?: Database | null;
+}): SessionListOwnershipSource {
+  const runtime = deps.federation;
+  return {
+    current: deps.sessionOwnership ?? null,
+    tenureExpected: runtime ? () => federationTenureExpected(runtime) : () => (deps.federationDb ?? null) !== null,
+  };
 }
 
 export function runtimeFromSelection(selection: FederationSelection): FederationRuntime {

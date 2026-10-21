@@ -47,7 +47,8 @@ import {
   sessionSearchWithProject,
   sessionInfo,
 } from '../session/session-access.js';
-import { ProjectLabeler } from '../session/session-directory.js';
+import { ProjectLabeler, type SessionOwnership } from '../session/session-directory.js';
+import { listOwnershipSource, type FederationRuntime } from './federation-selection.js';
 import type {
   SessionListParams,
   SessionReadParams,
@@ -95,6 +96,13 @@ export interface MCPBridgeDeps {
    * in sams/src today. annotateStale() is a no-op when omitted.
    */
   sessionPipeline?: SessionPipelineState | null;
+  /**
+   * CP-stm-094 E4 (audit M-E4), forward-consistency like the two above: the running project's
+   * session-ownership object and live federation facts, so a future caller's `session_list`
+   * takes the indexer's tenure decision instead of re-inferring it from handle presence.
+   */
+  sessionOwnership?: SessionOwnership | null;
+  federation?: FederationRuntime;
 }
 
 // ─── Tool Registration ──────────────────────────────────────
@@ -527,7 +535,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         }
 
         // CP-stm-094 E4: directory (tenure-checked) union own-certified ids; never unscoped.
-        const scope = buildSessionListScope(resolved, sessionDb, db, federationDb ?? null);
+        const scope = buildSessionListScope(resolved, sessionDb, db, federationDb ?? null, listOwnershipSource(deps));
         if ('error' in scope) return { error: scope.error };
 
         return annotateStale(deps.sessionPipeline, sessionList(sessionDb, listParams, scope, { projectName: resolved.projectName }));

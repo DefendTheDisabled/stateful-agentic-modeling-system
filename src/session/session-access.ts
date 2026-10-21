@@ -369,6 +369,17 @@ export function readOwnSessionIds(samsDb: Database): string[] {
 }
 
 /**
+ * Where a list scope's ownership comes from (CP-stm-094 audit M-E4). `current` is the running
+ * project's own ownership object - the one its indexer uses - so listing and indexing take one
+ * tenure decision; `tenureExpected` is the runtime rule (a selected federation, even one
+ * unavailable now, expects recorded tenure) for any object this builder must construct.
+ */
+export interface SessionListOwnershipSource {
+  current: SessionOwnership | null;
+  tenureExpected: () => boolean;
+}
+
+/**
  * Build the current/named scope for a resolved project: its start directory (with its recorded
  * tenure from the federation) and its own-certified ids. `localSamsDb` serves the current scope;
  * a named target's own `sams.db` is opened read-only. Returns an error message instead of
@@ -379,15 +390,19 @@ export function buildSessionListScope(
   sessionDb: Database,
   localSamsDb: Database,
   federationDb: Database | null,
+  source: SessionListOwnershipSource,
 ): SessionListScope | { error: string } {
   if ('error' in resolved) return { error: resolved.error };
   if (resolved.scope === 'all') return { error: 'all scope has no single-project session scope' };
-  const ownership = new SessionOwnership({
-    projectPath: resolved.projectPath,
-    sourceKey: sessionSourceKey(sessionDb),
-    projectUuid: () => resolved.samsProjectUuid || null,
-    federation: () => federationDb,
-  });
+  const ownership = resolved.scope === 'current' && source.current
+    ? source.current
+    : new SessionOwnership({
+      projectPath: resolved.projectPath,
+      sourceKey: sessionSourceKey(sessionDb),
+      projectUuid: () => resolved.samsProjectUuid || null,
+      federation: () => federationDb,
+      tenureExpected: source.tenureExpected,
+    });
   if (!ownership.currentKey) {
     return { error: `Project '${resolved.projectName}' has no supported absolute directory for session scope: ${resolved.projectPath}` };
   }

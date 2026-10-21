@@ -91,7 +91,7 @@ import { computeObservedRevision } from '../injection/revision.js';
 import { STORAGE_STRENGTH_CAP, SAMS_SQL_MAINTENANCE_PERMISSION, SEARCH_RANKING_FAMILY } from '../constants.js';
 import { rateRetrieval } from '../read/feedback.js';
 import { getStatus } from '../read/status.js';
-import type { FederationRuntime } from './federation-selection.js';
+import { listOwnershipSource, type FederationRuntime } from './federation-selection.js';
 import {
   VersionConflictError,
   EntrySupersededError,
@@ -111,7 +111,7 @@ import {
   sessionSearchWithProject,
   sessionInfo,
 } from '../session/session-access.js';
-import { ProjectLabeler } from '../session/session-directory.js';
+import { ProjectLabeler, type SessionOwnership } from '../session/session-directory.js';
 import type { SessionManager } from './session.js';
 import type { SamsConfig } from './config.js';
 import { annotateStale } from './liveness.js';
@@ -134,6 +134,12 @@ export interface ToolRegistrationDeps {
   federation?: FederationRuntime;
   projectPath: string;
   sessionDb: Database | null;
+  /**
+   * CP-stm-094 E4 (audit M-E4): the indexer's session-ownership object. Current-project
+   * `session_list` uses it, so listing and indexing take one tenure decision. Omitted by test
+   * builders, which then get an object built with the runtime rule below.
+   */
+  sessionOwnership?: SessionOwnership | null;
   /** Whether sqlite-vec extension is available (gates vec0 search) */
   vecAvailable?: boolean;
   /**
@@ -1224,7 +1230,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
 
         // current or single scope — CP-stm-094 E4: the target's directory (tenure-checked) union its
         // own-certified ids present in this host store; never an unscoped fallback.
-        const scope = buildSessionListScope(resolved, deps.sessionDb, deps.db, deps.federationDb);
+        const scope = buildSessionListScope(resolved, deps.sessionDb, deps.db, deps.federationDb, listOwnershipSource(deps));
         if ('error' in scope) return JSON.stringify({ error: scope.error });
 
         const result = sessionList(
