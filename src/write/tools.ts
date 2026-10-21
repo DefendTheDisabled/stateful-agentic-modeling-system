@@ -40,7 +40,16 @@ import { cosineSimilarity } from '../utils/math.js';
 import { normalizeForHashing } from '../injection/anti-feedback.js';
 import { processWritePipeline, computeSHA256, deriveInjectionPriority, validateCompactSummary, compactSummaryRejectionReason, rederiveTier, markVectorWriteFailedPending, chooseCompactSummary, generateCompactSummary } from './pipeline.js';
 import { parseMigrationSource } from './migration-source.js';
-import { resolveTargetProject, openTargetDb, createCrossProjectNotification } from '../core/federation.js';
+import {
+  resolveTargetProject, openTargetDb, createCrossProjectNotification, ownFederationBinding, type OwnBindingFact,
+} from '../core/federation.js';
+
+/** CP-stm-094 A6: a refused optional cross-project notification, reported beside the committed write. */
+function notificationRefusedWarning(fact: OwnBindingFact): string {
+  return 'Cross-project notification not sent (FEDERATION_REGISTRATION_REQUIRED): this window has not confirmed an active federation'
+    + ` registration for this project at this path (${fact === 'unknown' ? 'registration unreadable' : 'no active registration'}).`
+    + ' The entry change itself is committed.';
+}
 import { samsDebug } from '../core/debug.js';
 import { maintainWrittenCoverage, lexicalTextChanged } from './search-coverage-maintenance.js';
 import { requireEntryId } from '../read/tools.js';
@@ -155,6 +164,12 @@ export async function writeEntry(
 
   // Auto-notification for cross-project writes
   if (targetProjectId && federationDb && currentProjectId && result.action === 'CREATE') {
+    // CP-stm-094 A6: the sender ID is an own-ID reference. Without a confirmed own registration
+    // the optional notification is refused; the committed write stands and says so.
+    const binding = crossProjectRouting!.isForeignProject ? ownFederationBinding(federationDb) : { allowed: true as const };
+    if (!binding.allowed) {
+      return { ...result, warnings: [...(result.warnings ?? []), notificationRefusedWarning(binding.fact)] };
+    }
     try {
       if (crossProjectRouting!.isForeignProject) createCrossProjectNotification(
         federationDb,
@@ -608,7 +623,12 @@ export async function updateEntry(
           `SELECT value FROM project_meta WHERE key = 'project_uuid'`
         ).get();
         currentProjectId = currentProjectRow?.value;
-        if (currentProjectId && targetProjectId !== currentProjectId) {
+        const binding = currentProjectId && targetProjectId !== currentProjectId
+          ? ownFederationBinding(federationDb) : { allowed: true as const };
+        if (!binding.allowed) {
+          // CP-stm-094 A6: refused optional notification; the committed update stands.
+          warnings.push(notificationRefusedWarning(binding.fact));
+        } else if (currentProjectId && targetProjectId !== currentProjectId) {
           createCrossProjectNotification(
             federationDb,
             currentProjectId,
@@ -933,7 +953,13 @@ export async function supersedeEntry(
   samsDebug.info('write', 'sams_supersede executed', { oldEntryId: input.entry_id, newEntryId, reason: input.reason?.substring(0, 80) });
 
   // Cross-project notification parity (CP-028.11)
-  if (targetProjectId && federationDb && currentProjectId) {
+  // CP-stm-094 A6: refused (no confirmed own registration) → warning; the replacement stands.
+  let notificationWarning: string | null = null;
+  if (targetProjectId && federationDb && currentProjectId && isForeignProject) {
+    const binding = ownFederationBinding(federationDb);
+    if (!binding.allowed) notificationWarning = notificationRefusedWarning(binding.fact);
+  }
+  if (targetProjectId && federationDb && currentProjectId && !notificationWarning) {
     try {
       if (isForeignProject) createCrossProjectNotification(
         federationDb,
@@ -980,7 +1006,7 @@ export async function supersedeEntry(
       preserve_until: { value: preserveUntil, source: input.preserve_until !== undefined ? 'explicit' : 'inherited' },
     },
     compact_summary_status: summary.status,
-    warnings: summary.warnings,
+    warnings: notificationWarning ? [...(summary.warnings ?? []), notificationWarning] : summary.warnings,
   };
 }
 

@@ -787,6 +787,7 @@ async function createFixture(options: FixtureOptions = {}): Promise<CliFixture> 
   roots.push(root);
   const projects = PROJECT_NAMES.map((name, index) => createProject(root, name, index, options));
   const federationRoot = join(root, 'federation-root');
+  mkdirSync(federationRoot, { recursive: true }); // CP-stm-094 A: the opener never creates the workspace itself
   const federation = openFederation(federationRoot);
   const federationPath = join(federationRoot, '.sams', 'federation.db');
   try {

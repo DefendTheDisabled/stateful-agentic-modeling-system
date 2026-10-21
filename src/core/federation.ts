@@ -10,11 +10,13 @@
  */
 
 import { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, opendirSync, statSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { applyFederationPragmas, applyConnectionPragmas, loadExtensions } from './database.js';
 import { runMigrations } from './migrations.js';
-import { SAMSError, ValidationError } from '../errors.js';
+import {
+  FEDERATION_REGISTRATION_REQUIRED, FederationRootError, SAMSError, ValidationError, type FederationRootProblem,
+} from '../errors.js';
 import type { ProjectRegistration, RegistryEntryType } from '../types.js';
 
 /** Federation DDL — Based on Appendix A (CP-028) */
@@ -120,20 +122,67 @@ CREATE INDEX IF NOT EXISTS idx_path_history_project ON path_history(project_id);
 `;
 
 /**
- * Open or create the federation database at {WORKSPACE_ROOT}/.sams/federation.db
- * Creates the .sams/ directory if it doesn't exist.
+ * CP-stm-094 A: whether a selected workspace root is an existing, readable directory.
+ * Returns null when it is, otherwise the problem and a bounded detail.
  */
-export function openFederation(workspaceRoot: string): Database {
+export function checkWorkspaceDirectory(root: string): { problem: FederationRootProblem; detail: string } | null {
+  let stats;
+  try { stats = statSync(root); } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { problem: 'missing_root', detail: 'Workspace directory does not exist' };
+    return { problem: 'root_unreadable', detail: `Workspace directory is not accessible (${code ?? 'unknown error'})` };
+  }
+  if (!stats.isDirectory()) return { problem: 'root_not_directory', detail: 'Workspace path is not a directory' };
+  try { opendirSync(root).closeSync(); } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    return { problem: 'root_unreadable', detail: `Workspace directory is not readable (${code ?? 'unknown error'})` };
+  }
+  return null;
+}
+
+/**
+ * Open or create the federation database at {WORKSPACE_ROOT}/.sams/federation.db.
+ *
+ * CP-stm-094 A: the workspace must already exist as a directory. `.sams` is created
+ * NON-recursively inside it, so a workspace removed or renamed after validation is never
+ * recreated (the creating opener once rebuilt a renamed workspace's tree with an empty ledger).
+ * Another opener's concurrent creation (`EEXIST`) is accepted once it is confirmed to be a
+ * directory. Database creation inside an existing workspace is unchanged. Failures throw
+ * {@link FederationRootError} (or the SQLite error) and leave no handle open.
+ */
+export function openFederation(
+  workspaceRoot: string,
+  /** Test seam: runs between validation and creation, to exercise the open race deterministically. */
+  seam?: { afterValidation?: () => void },
+): Database {
+  const problem = checkWorkspaceDirectory(workspaceRoot);
+  if (problem) throw new FederationRootError(problem.problem, workspaceRoot, problem.detail);
+  seam?.afterValidation?.();
   const samsDir = join(workspaceRoot, '.sams');
-  if (!existsSync(samsDir)) {
-    mkdirSync(samsDir, { recursive: true });
+  try {
+    mkdirSync(samsDir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') {
+      throw new FederationRootError('missing_root', workspaceRoot, 'Workspace directory disappeared before .sams could be created');
+    }
+    if (code !== 'EEXIST') throw error;
+    let isDirectory: boolean;
+    try { isDirectory = statSync(samsDir).isDirectory(); } catch {
+      throw new FederationRootError('missing_root', workspaceRoot, 'Workspace .sams disappeared while opening');
+    }
+    if (!isDirectory) throw new FederationRootError('marker_not_directory', workspaceRoot, 'Workspace .sams exists but is not a directory');
   }
 
   const dbPath = join(samsDir, 'federation.db');
   const db = new Database(dbPath, { create: true });
-  applyFederationPragmas(db);
-  db.exec(FEDERATION_DDL);
-
+  try {
+    applyFederationPragmas(db);
+    db.exec(FEDERATION_DDL);
+  } catch (error) {
+    try { db.close(); } catch { /* the open/initialization error is the one reported */ }
+    throw error;
+  }
   return db;
 }
 
@@ -189,35 +238,122 @@ export function registerProject(
   projectPath: string,
   projectName?: string,
 ): void {
-  // Check if path has changed (rename/move detection — CP-028.08)
-  const existing = fed.query<{ path: string }, [string]>(
-    'SELECT path FROM projects WHERE id = ?'
-  ).get(projectId);
-
-  if (existing && existing.path !== projectPath) {
-    // Record path change in history
-    fed.prepare(
-      `INSERT INTO path_history (project_id, old_path, new_path) VALUES (?, ?, ?)`
-    ).run(projectId, existing.path, projectPath);
-  }
-
-  fed.query(
-    `INSERT INTO projects (id, name, path, created_at, last_accessed)
-     VALUES (?, ?, ?, datetime('now'), datetime('now'))
-     ON CONFLICT(id) DO UPDATE SET
-       name = excluded.name,
-       path = excluded.path,
-       active = 1,
-       last_accessed = datetime('now')`
-  ).run(projectId, projectName ?? projectId, projectPath);
-
-  // CP-027 audit F1: Increment federation backup change counter
+  // CP-stm-094 A: register/update/history is ONE short transaction, so a lock failure (and the
+  // lazy maintenance retry after it) can never leave a path_history row without its update.
+  // A caller already inside a transaction keeps ownership of it.
+  const ownTransaction = !fed.inTransaction;
+  if (ownTransaction) fed.exec('BEGIN IMMEDIATE');
   try {
-    fed.exec(
-      `INSERT INTO user_preferences (key, value) VALUES ('federation_backup_change_counter', '1')
-       ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`
-    );
-  } catch { /* non-fatal — user_preferences may not exist in test DBs */ }
+    // Check if path has changed (rename/move detection — CP-028.08)
+    const existing = fed.query<{ path: string }, [string]>(
+      'SELECT path FROM projects WHERE id = ?'
+    ).get(projectId);
+
+    if (existing && existing.path !== projectPath) {
+      // Record path change in history
+      fed.prepare(
+        `INSERT INTO path_history (project_id, old_path, new_path) VALUES (?, ?, ?)`
+      ).run(projectId, existing.path, projectPath);
+    }
+
+    fed.query(
+      `INSERT INTO projects (id, name, path, created_at, last_accessed)
+       VALUES (?, ?, ?, datetime('now'), datetime('now'))
+       ON CONFLICT(id) DO UPDATE SET
+         name = excluded.name,
+         path = excluded.path,
+         active = 1,
+         last_accessed = datetime('now')`
+    ).run(projectId, projectName ?? projectId, projectPath);
+
+    // CP-027 audit F1: Increment federation backup change counter
+    try {
+      fed.exec(
+        `INSERT INTO user_preferences (key, value) VALUES ('federation_backup_change_counter', '1')
+         ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`
+      );
+    } catch { /* non-fatal — user_preferences may not exist in test DBs */ }
+    if (ownTransaction) fed.exec('COMMIT');
+  } catch (error) {
+    if (ownTransaction) {
+      try { fed.exec('ROLLBACK'); } catch { /* no transaction left to roll back */ }
+    }
+    throw error;
+  }
+}
+
+// ─── Own-registration binding (CP-stm-094 A) ───────────────
+
+/**
+ * Lexical comparison key for a registered project path: absolute, separators unified, no
+ * trailing separator; ASCII case-folded on Windows. Not a realpath/alias identity.
+ */
+export function federationPathKey(path: string): string {
+  let key = resolve(path).replace(/[\\/]+/g, '/');
+  if (key.length > 1 && key.endsWith('/') && !/^[A-Za-z]:\/$/.test(key)) key = key.replace(/\/+$/, '');
+  return process.platform === 'win32' ? key.toLowerCase() : key;
+}
+
+/**
+ * A ledger fact, not a refresh result: `active` when the federation holds an active row with
+ * this project's UUID at this path; `absent` when the read succeeded and no such row exists;
+ * `unknown` when the read failed (not evidence of absence).
+ */
+export type OwnBindingFact = 'active' | 'absent' | 'unknown';
+
+/** The project a plugin federation handle acts for, bound by `plugin/index.ts`. */
+export interface FederationBindingGuard {
+  readonly projectId: string;
+  readonly projectPath: string;
+  /** Live-fact observer (the plugin's runtime record updates itself from each check). */
+  onFact?: (fact: OwnBindingFact) => void;
+}
+
+const federationBindingGuards = new WeakMap<Database, FederationBindingGuard>();
+
+/** Bind the own-registration guard to a plugin federation handle (CP-stm-094 A6). */
+export function bindFederationGuard(fed: Database, guard: FederationBindingGuard): void {
+  federationBindingGuards.set(fed, guard);
+}
+
+/** Read the own-binding ledger fact for a project at a path. Never throws. */
+export function readOwnBinding(fed: Database, projectId: string, projectPath: string): OwnBindingFact {
+  try {
+    const row = fed.query<{ path: string; active: number }, [string]>(
+      'SELECT path, active FROM projects WHERE id = ?',
+    ).get(projectId);
+    return row && row.active === 1 && federationPathKey(row.path) === federationPathKey(projectPath) ? 'active' : 'absent';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/**
+ * Whether an own-ID-dependent federation mutation may proceed on this handle. Rechecked live at
+ * each mutation: a failed refresh or a copied flag is never the authority. A handle with no bound
+ * guard (library callers, test fixtures) is unaffected.
+ */
+export function ownFederationBinding(fed: Database | null | undefined): { allowed: true } | { allowed: false; fact: OwnBindingFact } {
+  if (!fed) return { allowed: true };
+  const guard = federationBindingGuards.get(fed);
+  if (!guard) return { allowed: true };
+  const fact = readOwnBinding(fed, guard.projectId, guard.projectPath);
+  try { guard.onFact?.(fact); } catch { /* the observer cannot change the decision */ }
+  return fact === 'active' ? { allowed: true } : { allowed: false, fact };
+}
+
+/** Message for a refused own-registration-dependent mutation. */
+export function federationRegistrationRequiredMessage(operation: string, fact: OwnBindingFact): string {
+  return `${operation} refused: this window has not confirmed an active federation registration for this project at this path`
+    + ` (${fact === 'unknown' ? 'registration unreadable' : 'no active registration'}). Federation reads, local state and other targets continue.`;
+}
+
+/** Throw FEDERATION_REGISTRATION_REQUIRED unless the own binding is confirmed (CP-stm-094 A6). */
+export function requireOwnFederationBinding(fed: Database | null | undefined, operation: string): void {
+  const binding = ownFederationBinding(fed);
+  if (!binding.allowed) {
+    throw new SAMSError(FEDERATION_REGISTRATION_REQUIRED, federationRegistrationRequiredMessage(operation, binding.fact));
+  }
 }
 
 /**

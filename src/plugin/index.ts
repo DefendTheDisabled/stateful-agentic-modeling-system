@@ -24,7 +24,15 @@ import {
 import { isSqliteBusy, withShortBusyWait } from '../core/short-busy.js';
 import { applySchema, applyVecSchema } from '../core/schema.js';
 import { initializeProjectDatabase } from '../core/migrations.js';
-import { openFederation, openFederationReadonly, registerProject, deactivateStaleProjects, closeCachedTargetDbs } from '../core/federation.js';
+import {
+  openFederation, openFederationReadonly, registerProject, deactivateStaleProjects, closeCachedTargetDbs,
+  bindFederationGuard, ownFederationBinding,
+} from '../core/federation.js';
+import {
+  selectFederationRoot, runtimeFromSelection, markOpenFailed, refreshRegistration, observeBindingFact,
+  retryDeferredRegistration, federationFaultText, describeFederationSource,
+  type FederationRuntime, type OwnRegistration,
+} from './federation-selection.js';
 import { SAMSError } from '../errors.js';
 import {
   DEV_REGISTRY_PROJECT_ID,
@@ -62,7 +70,7 @@ import {
   getAgentNameForSession,
 } from './system-instructions.js';
 import type { StateUpdateAgentsConfig } from './system-instructions.js';
-import { resolveConfig, writeEffectiveConfigSnapshot, pruneConfigFromProjectMeta } from './config.js';
+import { resolveConfigDetailed, writeEffectiveConfigSnapshot, pruneConfigFromProjectMeta } from './config.js';
 import type { SamsConfig } from './config.js';
 import { createOpenCodeTools } from './tools.js';
 import { createWriteToolConfigHook } from './config-hook.js';
@@ -101,6 +109,11 @@ export interface SAMSPluginState {
   /** Federation database */
   federationDb: Database | null;
   federationReadDb: Database | null;
+  /**
+   * CP-stm-094 A: live federation facts (selection, connection, binding, refresh). Shared by
+   * reference with status and the message handler, so later changes are never copied stale.
+   */
+  federation: FederationRuntime;
   /** Whether sqlite-vec is available */
   vecAvailable: boolean;
   /**
@@ -163,58 +176,24 @@ export function getPluginState(): SAMSPluginState | null {
 // ─── Workspace Root Discovery (§2.7) ────────────────────────
 
 /**
- * Discover workspace root directory for federation.
- * Precedence per §2.7 / CP-028:
- * 1. Config-provided federation_root (already merged: project > global sams.json)
- * 2. SAMS_WORKSPACE_ROOT env var (+ deprecated SAMS_DTD_ROOT alias)
- * 3. Walk up from startDir looking for .sams/federation.db or .sams/
+ * Discover workspace root directory for federation: the selected root, or null.
+ * Precedence per §2.7 / CP-028, implemented once in `federation-selection.ts` (CP-stm-094 A):
+ * 1. Config-provided federation_root (already merged: project > custom > installation sams.json)
+ * 2. SAMS_WORKSPACE_ROOT ?? SAMS_DTD_ROOT (an empty chosen value is no selection)
+ * 3. One walk from startDir: `.sams/federation.db`, then `.sams` at the same level, nearest first
  * 4. null (single-project mode, no federation)
+ * An explicit (config/environment) selection whose directory is unavailable returns null here
+ * without falling through; `initializePlugin` reports it as `unavailable`.
  */
 export function discoverWorkspaceRoot(
   configFederationRoot?: string | null | false,
   startDir?: string,
   environment: NodeJS.ProcessEnv = process.env,
 ): string | null {
-  // 1. Config-provided value (already merged: project > global) — trust explicit config
-  if (configFederationRoot === null || configFederationRoot === false) return null;
-  if (typeof configFederationRoot === 'string' && configFederationRoot.length > 0) {
-    return resolve(configFederationRoot);  // Trust explicit config, don't require existsSync
-  }
-
-  // 2. Environment variable: SAMS_WORKSPACE_ROOT (+ deprecated SAMS_DTD_ROOT)
-  const envRoot = environment.SAMS_WORKSPACE_ROOT ?? environment.SAMS_DTD_ROOT;
-  if (envRoot && existsSync(envRoot)) {
-    return resolve(envRoot);
-  }
-
-  // 3. Walk parent directories
-  let current = resolve(startDir ?? process.cwd());
-  const root = dirname(current) === current ? current : undefined; // filesystem root guard
-
-  while (true) {
-    const samsDir = join(current, '.sams');
-
-    // Look for .sams/federation.db
-    if (existsSync(join(samsDir, 'federation.db'))) {
-      return current;
-    }
-
-    // Look for .sams/ directory
-    if (existsSync(samsDir)) {
-      return current;
-    }
-
-    // Move up
-    const parent = dirname(current);
-    if (parent === current) {
-      // Reached filesystem root
-      break;
-    }
-    current = parent;
-  }
-
-  // 4. Failure — single-project mode
-  return null;
+  const selection = selectFederationRoot({
+    configRoot: configFederationRoot, startDir: startDir ?? process.cwd(), environment,
+  });
+  return selection.kind === 'selected' ? selection.root : null;
 }
 
 // ─── Plugin Initialization ──────────────────────────────────
@@ -259,7 +238,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // the search-result metadata the available visibility path there. Leaving a
   // false invariant here is what would let a later implementer assume coverage
   // the code does not provide (§11.3 item 40).
-  const resolvedConfig = resolveConfig(projectPath, environment);
+  const { config: resolvedConfig, federationRootSource } = resolveConfigDetailed(projectPath, environment);
 
   // ─── Upgrade debug logger from config (OR with SAMS_DEBUG env var) ─
   // Must happen before ANY samsDebug calls to avoid losing early messages.
@@ -270,8 +249,20 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
 
   samsDebug.info('plugin', 'Initializing SAMS plugin', { projectPath });
 
-  const workspaceRoot = discoverWorkspaceRoot(resolvedConfig.federation_root, projectPath, environment);
-  samsDebug.info('plugin', 'Workspace root discovery', { workspaceRoot: workspaceRoot ?? 'null (single-project mode)' });
+  // CP-stm-094 A: one selection with its provenance from the same config merge.
+  const federationSelection = selectFederationRoot({
+    configRoot: resolvedConfig.federation_root,
+    configSource: federationRootSource,
+    startDir: projectPath,
+    environment,
+  });
+  const workspaceRoot = federationSelection.kind === 'selected' ? federationSelection.root : null;
+  samsDebug.info('plugin', 'Workspace root discovery', {
+    selection: federationSelection.kind,
+    workspaceRoot: workspaceRoot ?? 'null (single-project mode)',
+    ...(federationSelection.kind === 'selected' || federationSelection.kind === 'unavailable' || federationSelection.kind === 'disabled'
+      ? { selectedBy: describeFederationSource(federationSelection.source) } : {}),
+  });
 
   // ─── Database paths ────────────────────────────
   const stateDir = join(projectPath, '.state');
@@ -388,29 +379,80 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     }
   } catch { /* column may not exist on first run before migration */ }
 
-  // ─── Federation DB ─────────────────────────────
+  // ─── Federation DB (CP-stm-094 A) ──────────────
+  // Connection, active binding and refresh are separate facts. Only a selection/guard/open/
+  // initialization failure leaves the endpoint null (`unavailable`, terminal for this window).
+  // A failed registration refresh keeps the handles: an existing active own-ID/path row keeps
+  // every ordinary operation; only a missing/unconfirmed binding restricts own-ID effects.
   let federationDb: Database | null = null;
   let federationReadDb: Database | null = null;
-  if (workspaceRoot) {
+  const federation: FederationRuntime = runtimeFromSelection(federationSelection);
+  let ownRegistration: OwnRegistration | null = null;
+  if (federationSelection.kind === 'selected') {
     try {
-      federationDb = openFederation(workspaceRoot);
-      try { federationReadDb = openFederationReadonly(workspaceRoot); }
-      catch (error) { samsDebug.warn('plugin', 'Read-only federation connection unavailable', { error: String(error) }); }
-      // Register this project using UUID (CP-028.07)
-      const projectUuid = resolveProjectUuid(db);
+      federationDb = openFederation(federationSelection.root);
+      federation.current = {
+        state: 'selected', root: federationSelection.root, dbPath: federationDb.filename, source: federationSelection.source,
+        registration: { binding: 'unknown', refresh: 'refused', reason: 'Registration not yet attempted', cause: 'other' },
+      };
+    } catch (err) {
+      markOpenFailed(federation, federationSelection, err);
+      samsDebug.warn('plugin', 'Federation unavailable — local project state only', {
+        root: federationSelection.root, error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  } else if (federationSelection.kind === 'unavailable') {
+    samsDebug.warn('plugin', 'Selected federation workspace unavailable — local project state only, no fallback', {
+      root: federationSelection.root, problem: federationSelection.problem,
+      selectedBy: describeFederationSource(federationSelection.source),
+    });
+  }
+  if (federationDb && workspaceRoot) {
+    try { federationReadDb = openFederationReadonly(workspaceRoot); }
+    catch (error) { samsDebug.warn('plugin', 'Read-only federation connection unavailable', { error: String(error) }); }
+    // Register this project using UUID (CP-028.07). The guard is bound first, so an
+    // unresolvable identity leaves own-ID effects refused rather than unguarded.
+    let projectUuid = '';
+    try {
+      projectUuid = resolveProjectUuid(db);
       const projectName = resolveProjectName(db) ?? resolveProjectId(projectPath);
-      registerProject(federationDb, projectUuid, projectPath, projectName);
+      ownRegistration = { projectId: projectUuid, projectPath, projectName };
+    } catch (err) {
+      if (federation.current.state === 'selected') {
+        federation.current.registration = {
+          binding: 'unknown', refresh: 'refused', cause: 'other',
+          reason: `Local project identity unreadable: ${err instanceof Error ? err.message : String(err)}`.slice(0, 240),
+        };
+      }
+    }
+    bindFederationGuard(federationDb, {
+      projectId: projectUuid, projectPath, onFact: fact => observeBindingFact(federation, fact),
+    });
+    if (ownRegistration) {
+      const facts = refreshRegistration(federation, federationDb, ownRegistration);
+      if (facts && facts.refresh !== 'current') {
+        samsDebug.warn('plugin', 'Federation registration refresh failed', {
+          binding: facts.binding, refresh: facts.refresh, reason: facts.reason,
+        });
+      }
+    }
 
-      // ─── Orphaned project cleanup (CP-028.06) ─
+    // ─── Orphaned project cleanup (CP-028.06) ─
+    try {
       const deactivated = deactivateStaleProjects(federationDb);
       if (deactivated > 0) {
         samsDebug.info('plugin', 'Deactivated stale federation projects', { count: deactivated });
       }
+    } catch (err) {
+      samsDebug.warn('plugin', 'Stale federation project check failed (non-fatal)', { error: err instanceof Error ? err.message : String(err) });
+    }
 
-      // ─── _dev-registry Pseudo-Project Registration (§8.6.6, §2.7 step 3) ─
+    // ─── _dev-registry Pseudo-Project Registration (§8.6.6, §2.7 step 3) ─
+    // Optional: its failure never disables a good ordinary connection.
+    try {
       registerDevRegistryPseudoProject(federationDb, workspaceRoot);
     } catch (err) {
-      samsDebug.warn('plugin', 'Federation DB error', { error: err instanceof Error ? err.message : String(err) });
+      samsDebug.warn('plugin', 'Dev-registry pseudo-project registration failed (non-fatal)', { error: err instanceof Error ? err.message : String(err) });
     }
   }
 
@@ -697,6 +739,15 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     // CP-stm-086 D8/D14: backup jobs belong to this instance; disposal terminates their Workers.
     backupOwner: instanceOwner,
     backgroundSignal: backgroundAbort.signal,
+    // CP-stm-094 A8: the current work-blocking federation fault, recomputed (with a live binding
+    // recheck) at each delivery opportunity, so a self-recovered condition is never reported.
+    federationFault: () => {
+      if (federationDb) ownFederationBinding(federationDb);
+      const fault = federationFaultText(federation);
+      return fault ? { key: `federation:${instanceOwner}:${fault.cause}`, text: fault.text } : null;
+    },
+    // CP-stm-094 A7: maintenance's lazy, nonblocking retry of a lock-deferred refresh.
+    federationRefresh: () => retryDeferredRegistration(federation, federationDb, ownRegistration),
   });
 
   // ─── System Instruction Handler (§2.6) ────────
@@ -745,6 +796,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     internalDb,
     federationDb,
     federationReadDb,
+    federation,
     vecAvailable: vecLoaded,
     embeddingProvider,
     backgroundEmbeddingProvider,
@@ -769,6 +821,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     dbPath,
     vecAvailable: vecLoaded,
     federationAvailable: !!federationDb,
+    federationState: federation.current.state,
     sessionDbAvailable: !!sessionDb,
     embeddingDevice: resolvedConfig.embedding_device,
     // Rev 33 / V-25 - content-free closed observation. Advisory only: silence
@@ -1372,6 +1425,7 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
     sessionManager: state.sessionManager,
     federationDb: state.federationDb,
     federationReadDb: state.federationReadDb,
+    federation: state.federation,  // CP-stm-094 A: live federation facts for sams_status
     projectPath: state.projectPath,
     sessionDb: state.sessionDb,
     vecAvailable: state.vecAvailable,

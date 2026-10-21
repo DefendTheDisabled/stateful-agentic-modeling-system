@@ -5,7 +5,8 @@ import { ENTRY_TYPES } from '../types.js';
 import { MAINTENANCE_INTERVAL } from '../constants.js';
 import { startFitStatus } from '../injection/start-fit.js';
 import { getEmbeddingAvailability } from '../core/embedding-health.js';
-import { resolveRegisteredReadProject, openRegisteredReadDb, type RegisteredReadProject } from '../core/federation.js';
+import { resolveRegisteredReadProject, openRegisteredReadDb, ownFederationBinding, type RegisteredReadProject } from '../core/federation.js';
+import { describeFederationRuntime, type FederationRuntime } from '../plugin/federation-selection.js';
 import { getMaintenanceCandidates } from '../lifecycle/maintenance.js';
 import { STATE_ENTRY_MISSING_VECTOR_SQL } from '../lifecycle/state-entry-backfill.js';
 import type { SessionPipelineState } from '../plugin/liveness.js';
@@ -20,6 +21,8 @@ export interface StatusDeps {
   readDb: Database;
   federationDb: Database | null;
   federationReadDb?: Database | null;
+  /** CP-stm-094 A: live federation facts, held by reference (never a copied snapshot). */
+  federation?: FederationRuntime;
   projectPath: string;
   embeddingProvider: EmbeddingProvider | null;
   sessionPipeline?: SessionPipelineState;
@@ -281,6 +284,17 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
     report.session_pipeline = deps.sessionPipeline ? {
       ...deps.sessionPipeline, observation: 'Recorded process-local liveness latch, not current indexing health',
     } : 'unknown';
+    // CP-stm-094 A: the selected federation and this project's registration, with a live binding
+    // recheck first so a recovered or newly lost binding is reported as it is now.
+    if (deps.federation) {
+      ownFederationBinding(deps.federationDb);
+      report.federation = describeFederationRuntime(deps.federation);
+      const fed = deps.federation.current;
+      if (fed.state === 'unavailable') anomalies.push(`Federation connection unavailable: ${fed.reason}`);
+      else if (fed.state === 'selected' && fed.registration.binding !== 'active') {
+        anomalies.push(`Federation registration not confirmed (${fed.registration.binding}); own-registration-dependent mutations and federation-target SQL writes are refused`);
+      }
+    } else report.federation = 'unknown';
   }
   // CP-stm-088 r3 D1: the start-fit record from the project_meta rows read above, and the current assessment entries;
   // entry IDs in display form when the project has a name.

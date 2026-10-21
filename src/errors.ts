@@ -118,6 +118,32 @@ export class SAMSError extends Error {
   }
 }
 
+/** CP-stm-094 A: why an explicitly selected federation workspace cannot be opened. */
+export type FederationRootProblem = 'missing_root' | 'root_not_directory' | 'root_unreadable' | 'marker_not_directory';
+
+/**
+ * CP-stm-094 A: the selected federation workspace is unusable. The opener never creates a
+ * missing workspace tree, so this is terminal for that selection: no other root is tried.
+ */
+export class FederationRootError extends SAMSError {
+  readonly problem: FederationRootProblem;
+  readonly root: string;
+
+  constructor(problem: FederationRootProblem, root: string, detail: string) {
+    super('FEDERATION_ROOT_UNAVAILABLE', `${detail} (${root})`);
+    this.name = 'FederationRootError';
+    this.problem = problem;
+    this.root = root;
+  }
+}
+
+/**
+ * CP-stm-094 A: an own-registration-dependent federation mutation while this window has no
+ * confirmed active registration (own UUID, active, at this path). Reads, local state and other
+ * targets are unaffected.
+ */
+export const FEDERATION_REGISTRATION_REQUIRED = 'FEDERATION_REGISTRATION_REQUIRED';
+
 /** A validated statement failed at SQLite execution, not at a policy boundary. */
 export class SqlExecutionError extends Error {
   constructor(message: string) {

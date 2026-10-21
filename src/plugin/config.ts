@@ -540,6 +540,32 @@ export function resolveConfig(
   projectPath: string,
   environment: NodeJS.ProcessEnv = process.env,
 ): SamsConfig {
+  return resolveConfigDetailed(projectPath, environment).config;
+}
+
+/** CP-stm-094 A: the config layer whose accepted `federation_root` value won the merge. */
+export interface FederationRootProvenance {
+  layer: 'installation' | 'custom' | 'project';
+  file: string;
+}
+
+/**
+ * CP-stm-094 A: {@link resolveConfig}'s single merge pass plus the provenance of its
+ * `federation_root`. Provenance is carried beside the config, never as a fabricated config key,
+ * so effective-config snapshots and the public return are unchanged.
+ */
+export function resolveConfigDetailed(
+  projectPath: string,
+  environment: NodeJS.ProcessEnv = process.env,
+): { config: SamsConfig; federationRootSource: FederationRootProvenance | null } {
+  let federationRootSource: FederationRootProvenance | null = null;
+  // Mirrors mergeFederationRoot: only null/false or a nonempty string replaces the base value.
+  const noteFederationRoot = (overrides: Record<string, unknown>, layer: FederationRootProvenance['layer'], file: string) => {
+    const value = overrides.federation_root;
+    if (value === null || value === false || (typeof value === 'string' && value.length > 0)) {
+      federationRootSource = { layer, file };
+    }
+  };
   let config: SamsConfig = { ...CONFIG_DEFAULTS };
 
   // 1. Global config: {XDG_CONFIG_HOME}/opencode/sams.json
@@ -572,6 +598,7 @@ export function resolveConfig(
   }
   if (globalOverrides) {
     config = applyOverrides(config, globalOverrides);
+    noteFederationRoot(globalOverrides, 'installation', globalPath);
   }
 
   // 2. CP-022.14: OPENCODE_CONFIG_DIR/sams.json (overrides global, below project)
@@ -589,6 +616,7 @@ export function resolveConfig(
     }
     if (customOverrides) {
       config = applyOverrides(config, customOverrides);
+      noteFederationRoot(customOverrides, 'custom', customPath);
     }
   }
 
@@ -597,9 +625,10 @@ export function resolveConfig(
   const projectOverrides = readJsonFile(projectJsonPath);
   if (projectOverrides) {
     config = applyOverrides(config, projectOverrides);
+    noteFederationRoot(projectOverrides, 'project', projectJsonPath);
   }
 
-  return config;
+  return { config, federationRootSource };
 }
 
 /**

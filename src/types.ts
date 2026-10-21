@@ -1498,6 +1498,12 @@ export interface ProjectStatusReport {
   curation: CurationReport;
   embedding_service?: 'unknown' | { available: boolean; reason?: string; since?: string };
   session_pipeline?: unknown;
+  /**
+   * CP-stm-094 A (local project only): the selected federation (`selected`, `disabled`,
+   * `unconfigured` or `unavailable`) and this project's registration binding/refresh facts, or
+   * 'unknown' when no live record was supplied. Bounded descriptors only, never handles.
+   */
+  federation?: 'unknown' | Record<string, unknown>;
   /** CP-stm-087: observed search ranking, word-match index and search/fetch observation state (unknown is not zero). */
   search?: Record<string, unknown>;
   anomalies: string[];

@@ -81,6 +81,12 @@ export interface MaintenanceOptions {
    * class-agnostic (CP-063 §7.2c). Absent → Task 5 reports `skipped_no_run_starter`.
    */
   startSessionIndexRun?: SessionIndexRunStarter | null;
+  /**
+   * CP-stm-094 A7: retry a lock-deferred federation registration refresh, at most once per pass
+   * and nonblocking (the plugin binds it; it restores the connection's busy wait itself).
+   * Returns a short outcome tag for `tasks_run`.
+   */
+  federationRefresh?: (() => string) | null;
 }
 
 // ─── Row types ────────────────────────────────────────────────
@@ -509,6 +515,21 @@ export async function runProgrammaticMaintenance(
   } else {
     budgetExceeded = true;
     tasksSkipped.push('passive_decay');
+  }
+
+  // ─── Task 8b: Lazy federation registration refresh (CP-stm-094 A7) ─
+  // At most once per pass and nonblocking: a lock-deferred refresh never adds a foreground wait.
+  if (options?.federationRefresh) {
+    if (!checkBudget()) {
+      try {
+        tasksRun.push(`federation_registration_refresh:${options.federationRefresh()}`);
+      } catch {
+        tasksRun.push('federation_registration_refresh:error');
+      }
+    } else {
+      budgetExceeded = true;
+      tasksSkipped.push('federation_registration_refresh');
+    }
   }
 
   // ─── Task 9: Federation project pruning (CP-028.06) ────────

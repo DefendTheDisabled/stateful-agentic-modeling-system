@@ -236,6 +236,14 @@ export interface MessageHandlerDeps {
   backgroundSignal?: AbortSignal | null;
   /** CP-stm-086 D8 test seam: replaces the backup Worker factory. */
   backupWorkerFactory?: BackupWorkerFactory | null;
+  /**
+   * CP-stm-094 A8: the current work-blocking federation fault (connection unavailable, or no
+   * confirmed own registration), recomputed live; null when healthy, deferred-with-binding or
+   * self-recovered. Reported once per instance in adopted ordinary primary conversations.
+   */
+  federationFault?: (() => { key: string; text: string } | null) | null;
+  /** CP-stm-094 A7: maintenance's lazy nonblocking retry of a lock-deferred registration refresh. */
+  federationRefresh?: (() => string) | null;
 }
 
 // ─── MessageHandler ─────────────────────────────────────────
@@ -276,6 +284,8 @@ export class MessageHandler {
   private readonly backupOwner: string;
   /** CP-stm-086 D8: the most recent backup launch (observability and tests; never awaited). */
   private lastBackupLaunch: BackupLaunch | null = null;
+  /** CP-stm-094 A8: the federation fault event is reported at most once per instance, on confirmed insertion. */
+  private federationFaultReported = false;
 
   constructor(deps: MessageHandlerDeps) {
     this.deps = deps;
@@ -539,6 +549,7 @@ export class MessageHandler {
       }
 
       await this.deliverChangeNotice(output, context, messages, host, history, generation);
+      await this.deliverFederationFault(output, context, host);
       this.signalRuntimeReady();
       return output;
     } catch (err) {
@@ -1036,6 +1047,42 @@ export class MessageHandler {
   }
 
   /**
+   * CP-stm-094 A8: report a still-current federation connection failure or missing/unconfirmed
+   * registration once per initialized instance, at its first eligible ordinary primary
+   * opportunity. Callers sit past the hook, exclusion, lifecycle (adopted) and compaction gates;
+   * subagent sessions are skipped here. On a notice host under `"refuse"` the event is stored and
+   * counts as reported only when the store answers `stored`/`existing`; otherwise it is added to
+   * this request, as change notices are. A refused store leaves it pending for a later
+   * opportunity; a recovered condition (`federationFault()` → null) is never delivered.
+   */
+  private async deliverFederationFault(
+    output: TransformOutput,
+    context: SessionContext,
+    host: NoticeHostTransform | null,
+  ): Promise<void> {
+    if (this.federationFaultReported || !this.deps.federationFault) return;
+    try {
+      if (this.deps.sessionManager.isSubagentSession(context.session_id, this.deps.db)) return;
+      const fault = this.deps.federationFault();
+      if (!fault) return;
+      if (host && host.requestOnly === 'refuse') {
+        if (!host.store) return;
+        const result = await host.store({ producer: SAMS_NOTICE_PRODUCER, key: fault.key, text: fault.text, kind: 'event' });
+        if (result === 'refused') return;
+      } else {
+        output.messages.push(this.createInjectionMessage(fault.text, context.session_id));
+      }
+      this.federationFaultReported = true;
+      samsDebug.info('message', 'Federation fault event reported', { sessionId: context.session_id, key: fault.key });
+    } catch (err) {
+      samsDebug.warn('message', 'Federation fault event not delivered (stays pending)', {
+        sessionId: context.session_id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  /**
    * Session-once maintenance before the first selection (§4.2), whichever hook contacts the
    * session first, including an excluded agent's ordinary hook. Every caller awaits the same
    * run before selecting. Cognitive startup/backup completion remains separate: an excluded
@@ -1289,6 +1336,7 @@ export class MessageHandler {
     if (!context.samsSessionStartupCompleted) {
       await this.finishStartup(context);
     }
+    await this.deliverFederationFault(output, context, null);
     if (runtimeSucceeded) {
       this.signalRuntimeReady();
     }
@@ -1315,6 +1363,7 @@ export class MessageHandler {
           config: this.deps.resolvedConfig,  // CP-050: passive decay authority
           sessionPipelineStatus: this.deps.sessionPipeline?.status,  // S3: skip session indexing if v2-suspected
           startSessionIndexRun: this.deps.startSessionIndexRun,  // CP-stm-086 D7
+          federationRefresh: this.deps.federationRefresh,  // CP-stm-094 A7
         },
       );
     } catch (err) {
@@ -1492,6 +1541,7 @@ export class MessageHandler {
     // Step 2: Run Mode 2 activation. `messages` aliases output.messages, which now holds the
     // replayed block at index 0 (not a pre-unshift snapshot); latest-user scans read from the end.
     const activation = await this.handleActivation(output, context, messages);
+    await this.deliverFederationFault(activation.output, context, null);
     if (replayedAuthoritativePayload || activation.succeeded) {
       this.signalRuntimeReady();
     }

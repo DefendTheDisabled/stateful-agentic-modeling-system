@@ -39,7 +39,7 @@ import {
   MAX_MAINTENANCE_ROWS,
 } from '../constants.js';
 import { SqlSecurityError, SqlExecutionError, ValidationError } from '../errors.js';
-import { resolveRegisteredReadProject, openRegisteredReadDb } from '../core/federation.js';
+import { resolveRegisteredReadProject, openRegisteredReadDb, requireOwnFederationBinding } from '../core/federation.js';
 import { findReplacement } from '../core/replacement.js';
 import { samsDebug } from '../core/debug.js';
 import {
@@ -2673,6 +2673,10 @@ export function executeSamsSQL(
         stmt?.finalize();
       }
     } else {
+      // CP-stm-094 A6: in the rare state with no confirmed own registration, EVERY federation-
+      // target write is refused with FEDERATION_REGISTRATION_REQUIRED — no inspection of values.
+      // With an active own-ID/path row (including a deferred refresh) writes proceed unchanged.
+      requireOwnFederationBinding(federationDb, 'Federation-target sams_sql write');
       // Write to federation DB (governed)
       try {
         const stmt = federationDb.prepare(request.query);
