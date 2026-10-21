@@ -200,6 +200,32 @@ describe('CP-stm-094 E2/E5 - one current producer per session; source-matched ab
   });
 });
 
+// ─── Inherited residual: one cursor per database ───────────────
+
+describe('CP-stm-094 E - DISCLOSED RESIDUAL: one batch cursor is shared by every producing store', () => {
+  test("a second store's older never-indexed session is skipped after the first store's replay passed it; a cursor reset recovers it", async () => {
+    const a = store(SOURCE_A);
+    const b = store(SOURCE_B);
+    const samsDb = newSamsDb();
+    try {
+      addSession(a, 'ses_in_a');
+      addText(a, 'ses_in_a', 'm_a', 5_000, 'quoll first store text');
+      addSession(b, 'ses_only_b');
+      addText(b, 'ses_only_b', 'm_b', 1_000, 'quoll older text only the second store has');
+      await catchUp(a, samsDb, KEY_A);
+      await catchUp(b, samsDb, KEY_B);
+      expect(rows(samsDb, 'ses_only_b')).toBe(0); // the miss: B's message is behind the shared cursor
+      resetCursor(samsDb);
+      await catchUp(b, samsDb, KEY_B);
+      expect(rows(samsDb, 'ses_only_b')).toBe(1);
+      expect(readCatalogRow(samsDb, 'ses_only_b')?.source_key).toBe(KEY_B);
+    } finally {
+      a.close();
+      b.close();
+      cleanupDb(samsDb);
+    }
+  });
+});
 // ─── E3.2 one-time gone-legacy plan ────────────────────────────
 
 describe('CP-stm-094 E3.2 - the one-time gone-legacy plan is bound to the contributing stores', () => {

@@ -11,6 +11,7 @@ import { Database } from 'bun:sqlite';
 import {
   processSessionBatch,
   createRealtimeIndexGate,
+  embedPendingChunks,
   indexSessionPart,
   SESSION_EMBEDDING_CURSOR_KEY,
   SESSION_EMBEDDING_CURSOR_ID_KEY,
@@ -36,6 +37,7 @@ import {
   SessionOwnership,
 } from '../../src/session/session-directory.js';
 import { createBusyBackoff, createSliceController } from '../../src/session/background-slice.js';
+import { SESSION_INDEX_DIRECTORIES_DDL } from '../../src/core/schema.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { EMBEDDING_DIMENSIONS } from '../../src/constants.js';
 import type { EmbeddingProvider } from '../../src/types.js';
@@ -61,6 +63,10 @@ const provider: EmbeddingProvider = {
   async embedDocument(t: string) { return vectorFor(t); },
   async embedQuery(t: string) { return vectorFor(t); },
   async embedDocumentBatch(texts: string[]) { return texts.map(vectorFor); },
+  async embedDocumentBatchAttributed(texts: string[]) {
+    const vectors = texts.map(vectorFor);
+    return { vectors, bindings: vectors.map(() => 'cpu/q8') };
+  },
 } as unknown as EmbeddingProvider;
 
 const D = (name: string): string => (process.platform === 'win32' ? `C:\\cp094-scope\\${name}` : `/cp094-scope/${name}`);
@@ -485,5 +491,83 @@ describe('CP-stm-094 E3.1 - classifying indexed legacy sessions', () => {
     });
     expect(r.progress).toEqual(expect.objectContaining({ state: 'source_unknown', pending_sessions: 3 }));
     expect(samsDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM session_index_directories').get()!.c).toBe(0);
+  });
+});
+
+// ─── E3.4/E3.5: vector work and a missing catalog ──────────────
+
+describe('CP-stm-094 E3.4/E3.5 - no vector work without a certificate; a missing catalog grants nothing', () => {
+  let sessionDb: Database;
+  let samsDb: Database;
+  const status = (id: string) => samsDb.query<{ s: string; c: number }, [string]>(
+    'SELECT embedding_status AS s, COUNT(*) AS c FROM session_message_embeddings WHERE session_id = ? GROUP BY embedding_status').all(id);
+
+  beforeEach(async () => {
+    sessionDb = createOpenCodeTestDb();
+    samsDb = newSamsDb();
+    addSession(sessionDb, 'ses_own', PROJECT_DIRS.MAIN, 1);
+    addSession(sessionDb, 'ses_other', PROJECT_DIRS.OTHER, 2);
+    addText(sessionDb, 'ses_own', 'm_own', 'user', 1_000, 'numbat own message text');
+    addText(sessionDb, 'ses_other', 'm_other', 'user', 2_000, 'numbat other directory text');
+    await catchUp(sessionDb, samsDb, testOwnership(PROJECT_DIRS.MAIN)); // rows stay pending (no provider)
+    resetCursor(samsDb);
+    await catchUp(sessionDb, samsDb, testOwnership(PROJECT_DIRS.OTHER));
+    samsDb.exec("UPDATE session_index_directories SET directory_key = NULL WHERE session_id = 'ses_other'"); // withheld
+    samsDb.exec("UPDATE session_message_embeddings SET embedding_status = 'pending'"); // indexed while no provider served
+  });
+  afterEach(() => {
+    cleanupDb(samsDb);
+    sessionDb.close();
+  });
+
+  test.skipIf(!VEC_AVAILABLE)('a withheld session is never embedded or sent to the provider; the own session is', async () => {
+    const seen: string[] = [];
+    const counting = {
+      ...provider,
+      async embedDocumentBatchAttributed(texts: string[]) {
+        seen.push(...texts);
+        const vectors = texts.map(vectorFor);
+        return { vectors, bindings: vectors.map(() => 'cpu/q8') };
+      },
+    } as unknown as EmbeddingProvider;
+    const embedded = await embedPendingChunks(samsDb, counting, 100);
+    expect(embedded).toBe(1);
+    expect(seen.some(text => text.includes('other directory'))).toBe(false); // no provider work for withheld text
+    expect(seen.some(text => text.includes('own message'))).toBe(true);
+    expect(status('ses_own')).toEqual([{ s: 'complete', c: 1 }]);
+    expect(status('ses_other')).toEqual([{ s: 'pending', c: 1 }]);
+  });
+
+  test.skipIf(!VEC_AVAILABLE)('losing the certificate during the embedding await blocks publication and releases the claim', async () => {
+    let release!: () => void;
+    let entered!: () => void;
+    const enteredP = new Promise<void>(r => { entered = r; });
+    const gate = new Promise<void>(r => { release = r; });
+    const gated = {
+      ...provider,
+      async embedDocumentBatchAttributed(texts: string[]) {
+        entered();
+        await gate;
+        const vectors = texts.map(vectorFor);
+        return { vectors, bindings: vectors.map(() => 'cpu/q8') };
+      },
+    } as unknown as EmbeddingProvider;
+    const run = embedPendingChunks(samsDb, gated, 100);
+    await enteredP;
+    samsDb.exec("UPDATE session_index_directories SET directory_key = NULL WHERE session_id = 'ses_own'");
+    release();
+    expect(await run).toBe(0);
+    expect(status('ses_own')).toEqual([{ s: 'pending', c: 1 }]);
+    expect(samsDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM vec_session_messages_rowids').get()!.c).toBe(0);
+  });
+
+  test('a missing catalog re-created empty grants no search scope; reclassification restores own results', async () => {
+    samsDb.exec('DROP TABLE session_index_directories');
+    samsDb.exec(SESSION_INDEX_DIRECTORIES_DDL); // what B1 does on a database stamped 16
+    expect((await sessionSearchDetailed(sessionDb, samsDb, null, { query: 'numbat', limit: 5 })).results).toEqual([]);
+    const s = createSliceController({ sleep: async () => {} });
+    await classifyIndexedSessionsSliced({ samsDb, sessionDb, ownership: testOwnership(PROJECT_DIRS.MAIN), slicer: s, backoff: createBusyBackoff(s) });
+    const after = (await sessionSearchDetailed(sessionDb, samsDb, null, { query: 'numbat', limit: 5 })).results.map(r => r.session_id);
+    expect(after).toEqual(['ses_own']);
   });
 });
