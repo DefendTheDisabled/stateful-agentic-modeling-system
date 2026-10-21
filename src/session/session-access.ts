@@ -572,21 +572,27 @@ export function sessionList(
       first_date: string;
       last_date: string;
     };
-    const statement = sessionDb.query<ListRow, (string | number)[]>(sql);
     let rows: ListRow[];
     if (scope) {
       // CP-stm-094 E4: the SQL directory arm is a superset; keep own-certified ids and rows whose
       // directory/tenure attribution is this project's, stopping at the limit (dates/origin kept).
+      // An uncached statement, finalized here: in Bun 1.3.14 leaving a cached `query()` statement
+      // mid-iteration (the early break at the limit) makes its next iterate() fail with SQLITE_MISUSE.
       const own = new Set(scope.ownIds);
       rows = [];
-      for (const row of statement.iterate(...queryParams)) {
-        if (own.has(row.session_id) || scope.ownership.attribute(row.directory, row.session_created).kind === 'own') {
-          rows.push(row);
-          if (rows.length >= limit) break;
+      const statement = sessionDb.prepare<ListRow, (string | number)[]>(sql);
+      try {
+        for (const row of statement.iterate(...queryParams)) {
+          if (own.has(row.session_id) || scope.ownership.attribute(row.directory, row.session_created).kind === 'own') {
+            rows.push(row);
+            if (rows.length >= limit) break;
+          }
         }
+      } finally {
+        statement.finalize();
       }
     } else {
-      rows = statement.all(...queryParams);
+      rows = sessionDb.query<ListRow, (string | number)[]>(sql).all(...queryParams);
     }
 
     // For each session, extract distinct agent names from message data

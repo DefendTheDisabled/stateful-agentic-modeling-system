@@ -222,6 +222,16 @@ describe('session_list', () => {
     expect(results.map(r => r.session_id)).toEqual([SESSION_IDS.S4, SESSION_IDS.S3]);
   });
 
+  // The G-E measurement on a real store found this: a scoped list that stops at its limit left a
+  // cached statement mid-iteration, and the next identical call failed with SQLITE_MISUSE.
+  test('a scoped list that stops at its limit can be repeated (no statement left mid-iteration)', () => {
+    const scope = { ownership: testOwnership(), ownIds: [] };
+    for (let i = 0; i < 3; i++) {
+      expect(sessionList(sessionDb, { limit: 1 }, scope).map(r => r.session_id)).toEqual([SESSION_IDS.S4]);
+    }
+    expect(sessionList(sessionDb, { limit: 50 }, scope)).toHaveLength(4);
+  });
+
   test('project scoping combines with date filtering', () => {
     const results = sessionList(sessionDb, { from_date: '2026-01-16' }, { ownership: testOwnership(), ownIds: [] });
     expect(results.length).toBe(3); // S2, S3, S4 (excludes S1 before Jan 16)
