@@ -262,22 +262,55 @@ function walkDirectory(
       walkDirectory(baseDir, fullPath, includePatterns, excludePatterns,
         codeExtensions, result);
     } else if (entry.isFile()) {
-      // Skip excluded files
-      if (matchesAny(relPath, excludePatterns)) continue;
-      // Skip .sams-export files (never ingest)
-      if (name.includes('.sams-export')) continue;
-      // Skip database-named files before the include check (CP-stm-092 P2)
-      if (isSqliteDatabaseName(name)) continue;
-
-      // Check include patterns
-      const ext = extname(name).toLowerCase();
-      const isCodeExt = codeExtensions.includes(ext);
-      const isIncluded = matchesAny(relPath, includePatterns) || isCodeExt;
-      if (isIncluded) {
+      if (isIndexCandidateFile(relPath, name, includePatterns, excludePatterns, codeExtensions)) {
         result.add(relPath);
       }
     }
   }
+}
+
+/** The scan's filter for a regular file: exclusions, .sams-export, database names, then inclusion. */
+function isIndexCandidateFile(
+  relPath: string,
+  name: string,
+  includePatterns: string[],
+  excludePatterns: string[],
+  codeExtensions: string[],
+): boolean {
+  // Skip excluded files
+  if (matchesAny(relPath, excludePatterns)) return false;
+  // Skip .sams-export files (never ingest)
+  if (name.includes('.sams-export')) return false;
+  // Skip database-named files before the include check (CP-stm-092 P2)
+  if (isSqliteDatabaseName(name)) return false;
+
+  // Check include patterns
+  const ext = extname(name).toLowerCase();
+  const isCodeExt = codeExtensions.includes(ext);
+  return matchesAny(relPath, includePatterns) || isCodeExt;
+}
+
+/**
+ * The index candidates directly inside one project directory (non-recursive), with the startup
+ * scan's filters (CP-stm-092 P3). `relDir` is project-relative with '/' separators; '' is the
+ * project root. Throws if the directory cannot be read; the caller skips it.
+ */
+export function listDirectoryCandidates(
+  projectPath: string,
+  relDir: string,
+  includePatterns: string[],
+  excludePatterns: string[],
+  codeExtensions: string[],
+): string[] {
+  const entries = readdirSync(relDir === '' ? projectPath : join(projectPath, relDir), { withFileTypes: true });
+  const candidates: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const name = String(entry.name);
+    const relPath = relDir === '' ? name : `${relDir}/${name}`;
+    if (isIndexCandidateFile(relPath, name, includePatterns, excludePatterns, codeExtensions)) candidates.push(relPath);
+  }
+  return candidates;
 }
 
 /**
