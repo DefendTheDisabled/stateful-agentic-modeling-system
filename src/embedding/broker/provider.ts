@@ -464,7 +464,9 @@ export interface BrokerProviderPair {
 export interface BrokerProviderFacade extends BrokerProviderSurface {
   readonly serviceClass: ServiceClass;
   readonly startup_detail?: BrokerStartupDetail;
-  readonly localUnavailable?: { readonly reason: 'broker_composition_refused'; readonly detail: 'realm_composition_conflict' };
+  readonly localUnavailable?:
+    | { readonly reason: 'broker_composition_refused'; readonly detail: 'realm_composition_conflict' }
+    | { readonly reason: 'broker_unavailable' };
   servedBinding(): BindingId | null;
   embedDocumentAttributed(text: string): Promise<AttributedVector>;
   embedDocumentBatchAttributed(texts: string[]): Promise<AttributedVectors>;
@@ -474,22 +476,34 @@ export type RetryableBrokerComposition =
   | { readonly kind: 'retry'; readonly detail: BrokerStartupDetail }
   | { readonly kind: 'conflict' };
 
+/** Project-owned notification only; never enters or clears process-realm health. */
+export type LocalBrokerNotice = (kind: 'unavailable' | 'restored') => void;
+
 /** Only the pre-slot Linux R qualification seam. No fake R/client, second queue,
  * global registry, background poller or negative cache. Both classes share it.
  */
 export function createRetryableBrokerProviders(options: {
   readonly modelId: string; readonly dimensions: number; readonly initialDetail: BrokerStartupDetail;
   readonly compose: () => RetryableBrokerComposition;
-  readonly realm?: RealmAvailabilityHooks | null;
+  readonly onLocalNotice?: LocalBrokerNotice;
 }): BrokerProviderPair {
   let resolved: BrokerProviderPair | null = null;
   let pending: Promise<BrokerProviderPair | null> | null = null;
   let detail: BrokerStartupDetail | undefined = options.initialDetail;
   let conflict = false;
-  const seam = new AvailabilitySeam();
-  // Retain this ORIGINAL keyed mirror across a later borrow of another client's
-  // mirror. Composition alone never clears impact; an actual vector does.
-  const mirror = options.realm ? new BrokerRealmMirror(seam, options.realm) : null;
+  // Principal ISC 3872: R is not qualified yet, so there is no realm key and
+  // therefore no global episode to enter (or later reclassify/clear). A single
+  // project warning spans retries; only an actual vector earns its recovery.
+  let localWarning = false;
+  const notice = (kind: 'unavailable' | 'restored'): void => {
+    try { options.onLocalNotice?.(kind); } catch { /* a notice cannot break embeddings */ }
+  };
+  const settled = (vectors: readonly (Float32Array | null)[]): void => {
+    if (localWarning && vectors.some(vector => vector !== null)) {
+      localWarning = false;
+      notice('restored');
+    }
+  };
   const acquire = (): Promise<BrokerProviderPair | null> => {
     if (resolved || conflict) return Promise.resolve(resolved);
     if (pending) return pending;
@@ -509,18 +523,21 @@ export function createRetryableBrokerProviders(options: {
     constructor(readonly serviceClass: ServiceClass) {}
     get startup_detail(): BrokerStartupDetail | undefined { return resolved?.[this.serviceClass].startup_detail ?? detail; }
     get localUnavailable(): BrokerProviderFacade['localUnavailable'] {
-      return conflict ? { reason: 'broker_composition_refused', detail: 'realm_composition_conflict' } : undefined;
+      if (resolved) return resolved[this.serviceClass].localUnavailable;
+      return conflict
+        ? { reason: 'broker_composition_refused', detail: 'realm_composition_conflict' }
+        : { reason: 'broker_unavailable' };
     }
     servedBinding(): BindingId | null { return resolved?.[this.serviceClass].servedBinding() ?? null; }
     private async target(): Promise<BrokerProviderFacade | null> {
       const pair = await acquire();
-      if (!pair && !conflict) seam.emit('unreachable');
+      if (!pair && !conflict && !localWarning) { localWarning = true; notice('unavailable'); }
       return pair?.[this.serviceClass] ?? null;
     }
     async embedQuery(text: string): Promise<Float32Array | null> {
       const target = await this.target();
       const vector = target ? await target.embedQuery(text) : null;
-      if (vector !== null) mirror?.recordSuccess();
+      settled([vector]);
       return vector;
     }
     async embedDocument(text: string): Promise<Float32Array | null> {
@@ -529,7 +546,7 @@ export function createRetryableBrokerProviders(options: {
     async embedDocumentAttributed(text: string): Promise<AttributedVector> {
       const target = await this.target();
       const value = target ? await target.embedDocumentAttributed(text) : { vector: null, binding: null };
-      if (value.vector !== null) mirror?.recordSuccess();
+      settled([value.vector]);
       return value; // SAME-CALL attribution object, not a reconstruction from servedBinding
     }
     async embedDocumentBatch(texts: string[]): Promise<(Float32Array | null)[]> {
@@ -540,7 +557,7 @@ export function createRetryableBrokerProviders(options: {
       const target = await this.target();
       const value = target ? await target.embedDocumentBatchAttributed(texts)
         : { vectors: texts.map(() => null), bindings: texts.map(() => null) };
-      if (value.vectors.some(vector => vector !== null)) mirror?.recordSuccess();
+      settled(value.vectors);
       return value;
     }
   }

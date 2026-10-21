@@ -338,8 +338,10 @@ export type EmbeddingDevice = 'auto' | 'webgpu' | 'cuda' | 'dml' | 'cpu';
  * All methods are async — model inference returns Promise (HM-01-007).
  */
 export interface EmbeddingProvider {
-  /** CP-stm-079: local composition refusal; no realm mirror or health ownership. */
-  readonly localUnavailable?: { readonly reason: 'broker_composition_refused'; readonly detail: 'realm_composition_conflict' };
+  /** Provider-local composition unavailability; no realm mirror or health ownership. */
+  readonly localUnavailable?:
+    | { readonly reason: 'broker_composition_refused'; readonly detail: 'realm_composition_conflict' }
+    | { readonly reason: 'broker_unavailable' };
   /**
    * CP-stm-092 P7: this provider's broker could not be built in this process, for a cause that
    * only a platform, installation or configuration change ends. Set at construction, so status

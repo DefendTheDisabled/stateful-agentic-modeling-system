@@ -40,7 +40,7 @@ import { samsDebug } from '../core/debug.js';
 // package, no FFI at load time, no realm guard), never the model itself.
 import { composeProductionBroker, type ProductionBrokerOptions } from '../embedding/broker/production.js';
 import type { ExecutionProvider } from '../embedding/broker/execution-profile.js';
-import { createRetryableBrokerProviders } from '../embedding/broker/provider.js';
+import { createRetryableBrokerProviders, type LocalBrokerNotice } from '../embedding/broker/provider.js';
 // DD-09's degradation machinery. Reused rather than reimplemented: the episode semantics
 // (first failure enters CP-062's condition, later ones absorbed) are subtle enough that a
 // parallel implementation would be a second thing to keep correct.
@@ -585,6 +585,7 @@ export function refusedEmbeddingProviderPair(cause: EmbeddingStartRefusalCause):
 export function createEmbeddingProvider(
   config: EmbeddingProviderSelection,
   overrides?: Pick<ProductionBrokerOptions, 'modelsRoot'>,
+  onLocalNotice?: LocalBrokerNotice,
 ): EmbeddingProviderPair {
   if (!config.embedding_broker_enabled) {
     // §14.2's rollback, reached ONLY here — by an explicit operator choice in sams.json.
@@ -611,7 +612,7 @@ export function createEmbeddingProvider(
   if (!result.ok) {
     if ('startupDetail' in result) {
       const deferred = createRetryableBrokerProviders({ modelId: EMBEDDING_MODEL_ID, dimensions: EMBEDDING_DIMENSIONS,
-        initialDetail: result.startupDetail, realm: CORE_REALM_HOOKS, compose: () => {
+        initialDetail: result.startupDetail, onLocalNotice, compose: () => {
           const retried = result.retry();
           if (retried.ok) return { kind: 'ready', providers: retried.composition.providers };
           if ('startupDetail' in retried) return { kind: 'retry', detail: retried.startupDetail };

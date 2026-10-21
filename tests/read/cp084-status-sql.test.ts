@@ -15,6 +15,8 @@ import { fixture, seed, body, snapshot, tools, ctx, meta, UUID, OTHER, federatio
 import { resetEmbeddingHealthForTests } from '../../src/core/embedding-health.js';
 import { __resetEmbeddingBrokerSlotForTests } from '../../src/embedding/broker/realm-slot.js';
 import { refusedEmbeddingProviderPair } from '../../src/write/embedding.js';
+import { createRetryableBrokerProviders } from '../../src/embedding/broker/provider.js';
+import { linuxStartupDetail } from '../../src/embedding/broker/custody-backend.js';
 let db: Database;
 // CP-stm-092 P8/C7: embedding health and the broker realm slot are process-global;
 // an earlier file in the same run can leave them unavailable, and these tests read them.
@@ -125,6 +127,21 @@ test('[CHANGE CP-stm-092 P7/G7] a refused provider reports broker_cannot_start w
   expect(healthy).not.toHaveProperty('detail'); expect(typeof healthy.since).toBe('string');
   // The outer guards are unchanged: no provider is still 'unknown'.
   expect((await status()).projects[0].embedding_service).toBe('unknown');
+});
+test('[CP-stm-093 3872] status keeps failed pre-slot qualification and later slot conflict project-local', async () => {
+  const detail=linuxStartupDetail('linux_runtime_directory_unavailable',true), notices:string[]=[];
+  let attempts=0;
+  const pair=createRetryableBrokerProviders({modelId:'test',dimensions:768,initialDetail:detail,
+    onLocalNotice:kind=>{notices.push(kind);}, compose:()=>++attempts===1?{kind:'retry',detail}:{kind:'conflict'}});
+  const before=(await status({embeddingProvider:pair.foreground})).projects[0].embedding_service;
+  expect(before).toMatchObject({available:false,reason:'broker_unavailable',source:'this_provider',startup_detail:detail,setup_action:detail.setup_action});
+  expect(await pair.foreground.embedQuery('first failed qualification')).toBeNull();
+  expect((await status({embeddingProvider:provider()})).projects[0].embedding_service).toEqual({available:true});
+  expect(await pair.background.embedQuery('later qualified but incompatible slot')).toBeNull();
+  const after=(await status({embeddingProvider:pair.foreground})).projects[0].embedding_service;
+  expect(after).toEqual({available:false,reason:'broker_composition_refused'});
+  expect((await status({embeddingProvider:provider()})).projects[0].embedding_service).toEqual({available:true});
+  expect(notices).toEqual(['unavailable']);
 });
 test('[CHANGE T-C1] named projects isolate missing/ambiguous/inactive/identity faults and count notifications without consuming them', async () => {
   const fed=federationFixture(); const a=fed.project('other',OTHER), b=fed.project('duplicate', '33333333-3333-4333-8333-333333333333');

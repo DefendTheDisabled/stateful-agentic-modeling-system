@@ -60,10 +60,10 @@ function withSemanticUnavailable<T extends object>(result: T, provider: Embeddin
     ?? (provider?.startRefusal
       ? { reason: 'broker_cannot_start' as const, scope: 'local_project' as const }
       : provider?.localUnavailable
-        ? { reason: 'broker_composition_refused' as const, scope: 'local_project' as const }
-         : provider?.startup_detail
-           ? { reason: 'broker_unavailable' as const, scope: 'local_project' as const }
-           : undefined);
+        ? { reason: provider.localUnavailable.reason, scope: 'local_project' as const }
+        : provider?.startup_detail
+          ? { reason: 'broker_unavailable' as const, scope: 'local_project' as const }
+          : undefined);
   const info = base === undefined ? undefined : { ...base,
     ...(provider?.startup_detail ? { startup_detail: provider.startup_detail } : {}),
     ...(provider?.setup_action ? { setup_action: provider.setup_action } : {}) };

@@ -1,10 +1,12 @@
 /** CP-stm-093 B: pure deferred-pair controls, not actual Linux R/slot/process proof. */
 import { expect, test } from 'bun:test';
-import { AvailabilitySeam, BrokerRealmMirror, type RealmAvailabilityHooks } from '../../src/embedding/broker/availability.js';
+import { afterEach } from 'bun:test';
+import { getEmbeddingAvailability, registerToastAdapter, resetEmbeddingHealthForTests } from '../../src/core/embedding-health.js';
 import { linuxStartupDetail } from '../../src/embedding/broker/custody-backend.js';
 import { createRetryableBrokerProviders, type BrokerProviderFacade, type BrokerProviderPair } from '../../src/embedding/broker/provider.js';
 
 const detail = linuxStartupDetail('linux_runtime_directory_unavailable', true);
+afterEach(() => resetEmbeddingHealthForTests());
 function targetPair(calls: string[] = []) {
   const vector = new Float32Array([1]);
   const scalar = { vector, binding: 'cpu/q8' as const };
@@ -34,33 +36,52 @@ test('empty batches are vacuous; both classes share one in-flight attempt and ex
   expect(calls.sort()).toEqual(['background', 'foreground']);
   expect(pair.foreground.startup_detail).toBeUndefined();
 });
-test('failed qualification rechecks in the same pair; the ORIGINAL keyed episode clears only on an actual vector after borrow', async () => {
-  let held: { token: number; generation: number } | null = null, entered = 0, clears = 0;
-  const hooks: RealmAvailabilityHooks = {
-    enterUnavailable(_reason, token, generation) {
-      if (held) return { transition: 'unchanged', episodeEpoch: entered, toastClaimed: false };
-      entered++; held = { token, generation };
-      return { transition: 'entered', episodeEpoch: entered, toastClaimed: true };
-    },
-    clearUnavailable(token, generation) {
-      if (!held || held.token !== token || held.generation !== generation) return false;
-      held = null; clears++; return true;
-    },
-  };
-  let attempts = 0;
-  const target = targetPair(), otherSeam = new AvailabilitySeam(), otherMirror = new BrokerRealmMirror(otherSeam, hooks);
-  const pair = createRetryableBrokerProviders({ modelId: 'test-model', dimensions: 1, initialDetail: detail, realm: hooks,
-    compose() { attempts++; return attempts <= 2 ? { kind: 'retry', detail } : { kind: 'ready', providers: target.pair }; } });
+test('3872: pre-slot failure and its warning stay with this project, not the global realm', async () => {
+  let globalNotices = 0;
+  registerToastAdapter(() => { globalNotices++; }); // represents the OTHER project's registered adapter
+  const localNotices: string[] = [];
+  const pair = createRetryableBrokerProviders({ modelId: 'test-model', dimensions: 1, initialDetail: detail,
+    onLocalNotice: kind => { localNotices.push(kind); }, compose: () => ({ kind: 'retry', detail }) });
   expect(await pair.foreground.embedQuery('a')).toBeNull();
   expect(await pair.background.embedQuery('b')).toBeNull();
-  expect(attempts).toBe(2); expect(entered).toBe(1); expect(clears).toBe(0);
   expect(pair.foreground.startup_detail).toEqual(detail);
   expect(pair.foreground).not.toHaveProperty('startRefusal');
-  otherSeam.emit('unreachable'); // another mirror cannot clear the first one's key
-  otherMirror.recordSuccess(); expect(clears).toBe(0);
-  expect((await pair.foreground.embedDocumentAttributed('c')).vector).not.toBeNull();
-  expect(attempts).toBe(3); expect(entered).toBe(1); expect(clears).toBe(1); expect(held).toBeNull();
+  expect(pair.foreground.localUnavailable?.reason).toBe('broker_unavailable');
+  expect(localNotices).toEqual(['unavailable']);
+  expect(globalNotices).toBe(0);
+  expect(getEmbeddingAvailability().available).toBe(true);
+});
+test('3872: another project still serves, and retry in the original pair clears only its local warning on a vector', async () => {
+  let attempts = 0;
+  const localNotices: string[] = [], otherNotices: string[] = [];
+  const target = targetPair();
+  const pair = createRetryableBrokerProviders({ modelId: 'test-model', dimensions: 1, initialDetail: detail,
+    onLocalNotice: kind => { localNotices.push(kind); },
+    compose() { return ++attempts === 1 ? { kind: 'retry', detail } : { kind: 'ready', providers: target.pair }; } });
+  const other = createRetryableBrokerProviders({ modelId: 'test-model', dimensions: 1, initialDetail: detail,
+    onLocalNotice: kind => { otherNotices.push(kind); }, compose: () => ({ kind: 'ready', providers: target.pair }) });
+  expect(await pair.foreground.embedQuery('a')).toBeNull();
+  expect(await other.foreground.embedQuery('b')).not.toBeNull();
+  expect(localNotices).toEqual(['unavailable']); expect(otherNotices).toEqual([]);
+  expect((await pair.foreground.embedDocumentAttributed('c'))).toBe(target.scalar);
+  expect(localNotices).toEqual(['unavailable', 'restored']); expect(attempts).toBe(2);
   expect(pair.background.startup_detail).toBeUndefined();
+  expect(pair.background.localUnavailable).toBeUndefined();
+  expect(getEmbeddingAvailability().available).toBe(true);
+});
+test('3872: later incompatible slot is a local conflict, with no realm episode or false restored notice', async () => {
+  let attempts = 0;
+  const localNotices: string[] = [];
+  const pair = createRetryableBrokerProviders({ modelId: 'test-model', dimensions: 1, initialDetail: detail,
+    onLocalNotice: kind => { localNotices.push(kind); },
+    compose() { return ++attempts === 1 ? { kind: 'retry', detail } : { kind: 'conflict' }; } });
+  expect(await pair.foreground.embedQuery('a')).toBeNull();
+  expect(await pair.foreground.embedQuery('b')).toBeNull();
+  expect(await pair.background.embedQuery('c')).toBeNull();
+  expect(attempts).toBe(2); expect(pair.foreground.startup_detail).toBeUndefined();
+  expect(pair.background.localUnavailable).toEqual({ reason: 'broker_composition_refused', detail: 'realm_composition_conflict' });
+  expect(localNotices).toEqual(['unavailable']);
+  expect(getEmbeddingAvailability().available).toBe(true);
 });
 test('unexpected retry-closure throw is all-null/generic and does not become a negative latch', async () => {
   let attempts = 0; const target = targetPair();
