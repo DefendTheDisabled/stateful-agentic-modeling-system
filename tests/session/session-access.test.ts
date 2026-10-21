@@ -23,6 +23,7 @@ import {
   MIN,
 } from './session-test-helpers.js';
 import { join } from 'node:path';
+import { homedir } from 'node:os';
 
 // ─── Align-B: resolveOpenCodeDbPath honors OPENCODE_DB ─────────
 describe('resolveOpenCodeDbPath (Align-B: OPENCODE_DB override)', () => {
@@ -43,6 +44,13 @@ describe('resolveOpenCodeDbPath (Align-B: OPENCODE_DB override)', () => {
   test('falls back to {XDG_DATA_HOME}/opencode/opencode.db when OPENCODE_DB unset', () => {
     expect(resolveOpenCodeDbPath({ XDG_DATA_HOME: '/xdg-root' }))
       .toBe(join('/xdg-root', 'opencode', 'opencode.db'));
+  });
+
+  test('CP-stm-092 P6: without XDG_DATA_HOME (or with it empty) the host rule <home>/.local/share applies on every platform', () => {
+    const expected = join(homedir(), '.local', 'share', 'opencode', 'opencode.db');
+    expect(resolveOpenCodeDbPath({})).toBe(expected);
+    expect(resolveOpenCodeDbPath({ XDG_DATA_HOME: '' })).toBe(expected);
+    expect(resolveOpenCodeDbPath({ LOCALAPPDATA: 'C:/Users/u/AppData/Local', HOME: '/ignored' })).toBe(expected);
   });
 
   test('ignores whitespace-only OPENCODE_DB and falls back to XDG', () => {
