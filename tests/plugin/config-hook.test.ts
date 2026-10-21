@@ -203,19 +203,17 @@ describe('applyWriteToolRestrictions', () => {
 
   // ─── CP-052 (T-02): sams_sql:maintenance permission gating ──
 
-  test('CP-stm-098: sams_sql:maintenance defaults to allow (set last), sams_sql stays allow, no maintenance tool key', () => {
+  test('CP-stm-098: SAMS sets no sams_sql:maintenance rule; sams_sql stays allow; no maintenance tool key', () => {
     const cfg: any = { agent: { 'state-manager': {} } };
     applyWriteToolRestrictions(cfg);
     const perm = cfg.agent['state-manager'].permission;
-    // sams_sql tool itself → allow (ordinary writes silent); maintenance sub-key → allow (no per-op prompt)
+    // sams_sql tool itself → allow (ordinary writes silent); the maintenance key is left to the user and host
     expect(perm.sams_sql).toBe('allow');
-    expect(perm[SAMS_SQL_MAINTENANCE_PERMISSION]).toBe('allow');
+    expect(Object.prototype.hasOwnProperty.call(perm, SAMS_SQL_MAINTENANCE_PERMISSION)).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(cfg.permission, SAMS_SQL_MAINTENANCE_PERMISSION)).toBe(false);
     // No separate sams_maintenance_sql tool key anywhere (folded into sams_sql)
     expect(cfg.permission.sams_maintenance_sql).toBeUndefined();
     expect(perm.sams_maintenance_sql).toBeUndefined();
-    // assigned LAST so findLast() beats a user global '*' rule, as the write tools do
-    const keys = Object.keys(perm);
-    expect(keys[keys.length - 1]).toBe(SAMS_SQL_MAINTENANCE_PERMISSION);
   });
 
   test('CP-052/CP-stm-098: respects an explicit user sams_sql:maintenance rule (agent-level ask/deny/allow not overridden)', () => {
@@ -234,15 +232,53 @@ describe('applyWriteToolRestrictions', () => {
     expect(cfgAllow.agent['state-manager'].permission[SAMS_SQL_MAINTENANCE_PERMISSION]).toBe('allow');
   });
 
-  test('CP-stm-098: a user global "*" rule is left untouched and the maintenance key is allowed after it', () => {
+  test('CP-stm-098: user global "*" rules are left untouched and no maintenance key is added after them', () => {
     const cfg: any = { permission: { '*': 'ask' }, agent: { 'state-manager': { permission: { '*': 'deny' } } } };
     applyWriteToolRestrictions(cfg);
     expect(cfg.permission['*']).toBe('ask');
     const perm = cfg.agent['state-manager'].permission;
     expect(perm['*']).toBe('deny');
-    expect(perm[SAMS_SQL_MAINTENANCE_PERMISSION]).toBe('allow');
-    const keys = Object.keys(perm);
-    expect(keys.indexOf(SAMS_SQL_MAINTENANCE_PERMISSION)).toBeGreaterThan(keys.indexOf('*'));
+    expect(Object.prototype.hasOwnProperty.call(perm, SAMS_SQL_MAINTENANCE_PERMISSION)).toBe(false);
+  });
+
+  /**
+   * CP-stm-098 effective-resolution matrix. Emulates OpenCode v1's evaluation of a plugin ctx.ask
+   * (packages/opencode/src/agent/agent.ts:132-151 and :323; session/tools.ts:90-97;
+   * permission/index.ts:72-89): rules in order — host defaults ('*': 'allow'), the user's top-level
+   * permission, the agent's permission (after this hook), then session rules — and the LAST rule whose
+   * permission is '*' or the exact key decides. Config rules carry pattern '*', so the session-scoped
+   * ask pattern always matches them. This models the host; it is not the host.
+   */
+  function effectiveMaintenanceAction(cfg: any, sessionRules: Array<[string, string]> = []): string {
+    applyWriteToolRestrictions(cfg);
+    const rules: Array<[string, string]> = [
+      ['*', 'allow'],
+      ...(Object.entries(cfg.permission ?? {}) as Array<[string, string]>),
+      ...(Object.entries(cfg.agent?.['state-manager']?.permission ?? {}) as Array<[string, string]>),
+      ...sessionRules,
+    ];
+    const match = rules.filter(([key, action]) =>
+      typeof action === 'string' && (key === '*' || key === SAMS_SQL_MAINTENANCE_PERMISSION));
+    return match.length > 0 ? match[match.length - 1]![1] : 'ask';
+  }
+
+  test('CP-stm-098: effective maintenance permission follows host default and user policy', () => {
+    // Default: no user rule → host default allows, no prompt.
+    expect(effectiveMaintenanceAction({ agent: { 'state-manager': {} } })).toBe('allow');
+    // A user's global policy governs the privileged path too.
+    expect(effectiveMaintenanceAction({ permission: { '*': 'ask' }, agent: { 'state-manager': {} } })).toBe('ask');
+    expect(effectiveMaintenanceAction({ permission: { '*': 'deny' }, agent: { 'state-manager': {} } })).toBe('deny');
+    // Exact user rules for the key, top-level or agent-level.
+    expect(effectiveMaintenanceAction({ permission: { [SAMS_SQL_MAINTENANCE_PERMISSION]: 'ask' }, agent: { 'state-manager': {} } })).toBe('ask');
+    expect(effectiveMaintenanceAction({ permission: { [SAMS_SQL_MAINTENANCE_PERMISSION]: 'deny' }, agent: { 'state-manager': {} } })).toBe('deny');
+    expect(effectiveMaintenanceAction({ agent: { 'state-manager': { permission: { [SAMS_SQL_MAINTENANCE_PERMISSION]: 'deny' } } } })).toBe('deny');
+    // Host precedence: a later agent-level wildcard outranks an earlier top-level exact rule.
+    expect(effectiveMaintenanceAction({
+      permission: { [SAMS_SQL_MAINTENANCE_PERMISSION]: 'deny' },
+      agent: { 'state-manager': { permission: { '*': 'allow' } } },
+    })).toBe('allow');
+    // Session rules (e.g. inherited by a Task child) come last.
+    expect(effectiveMaintenanceAction({ agent: { 'state-manager': {} } }, [[SAMS_SQL_MAINTENANCE_PERMISSION, 'deny']])).toBe('deny');
   });
 
   test('CP-052: respects an explicit user top-level sams_sql:maintenance rule (no agent-level force)', () => {

@@ -19,7 +19,8 @@ const STALE_MAINTENANCE_WORDING: readonly RegExp[] = [
   /human-approved/iu,
   /human-attended/iu,
   /user present/iu,
-  /auto-reject/iu,
+  // Headless rejection stated as what keeps maintenance from running unattended (not a conditional note).
+  /auto-reject\w*[^.]{0,40}(?:unattended|autonomous)/iu,
   /approved maintenance/iu,
 ];
 
@@ -54,12 +55,15 @@ describe('CP-stm-098 maintenance wording guard', () => {
     expect(staleMaintenanceWording('maintenance mode is a privileged, human-approved recovery/correction path')).toEqual(['human-approved']);
     expect(staleMaintenanceWording('the state-manager-only privileged path for human-attended recovery/correction')).toEqual(['human-attended']);
     expect(staleMaintenanceWording('(request via state-manager, user present)')).toEqual(['user present']);
-    expect(staleMaintenanceWording('Headless permission prompts are auto-rejected, so this is not an autonomous repair path.')).toEqual(['auto-reject']);
+    expect(staleMaintenanceWording('Headless permission prompts are auto-rejected, so this is not an autonomous repair path.')).toEqual(['auto-rejected, so this is not an autonomous']);
+    expect(staleMaintenanceWording('headless runs auto-reject the prompt, so it cannot fire unattended')).toEqual(['auto-reject the prompt, so it cannot fire unattended']);
     expect(staleMaintenanceWording('older running builds or approved maintenance may still change them')).toEqual(['approved maintenance']);
     // Negative cases that resemble them: the migration skill's fallback and the new wording.
     expect(staleMaintenanceWording('an existing backup/restore path, or human-supervised maintenance.')).toEqual([]);
     expect(staleMaintenanceWording('runs without a per-operation approval prompt, including in unattended runs')).toEqual([]);
     expect(staleMaintenanceWording('older running builds or sams_sql maintenance edits may still change them')).toEqual([]);
+    // Accurate documentation of opt-in prompting is not stale wording.
+    expect(staleMaintenanceWording('A user `ask` restores per-operation approval; under it a headless root-session prompt is auto-rejected.')).toEqual([]);
   });
 
   test('the surface list covers the template, skills, system instructions and tool definitions', () => {

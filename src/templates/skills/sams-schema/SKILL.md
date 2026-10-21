@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Principal-Opus 2026-10-21T14:16-05:00 — CP-stm-098: maintenance mode's permission key defaults to allow; a user rule can restore per-operation approval or disable it.
+Edited by: Principal-Opus 2026-10-21T14:16-05:00 — CP-stm-098: SAMS sets no rule for maintenance mode's permission key; the user's rules and the host default decide, so it runs without a prompt by default.
 
 ## Purpose
 
@@ -308,7 +308,7 @@ Keywords are case-insensitive and whitespace may vary. Identifiers are unquoted;
 
 ### Maintenance Mode (`sams_sql` `mode:'maintenance'`)
 
-`sams_sql` `mode:'maintenance'` is the state-manager-only privileged path for recovery/correction — folded into `sams_sql` (no separate tool, no config flag). `sams_sql` itself stays `allow`, so ordinary read/write never prompt; the handler raises `ctx.ask` for the maintenance branch only, under the distinct permission key `sams_sql:maintenance`, which the config hook sets to `allow` for state-manager unless the user set an explicit rule for that key. With no user rule, maintenance runs without a prompt, including in headless runs. A user `ask` restores per-operation approval, scoped by the pattern `sams_sql:maintenance:${sessionID}` so a TUI "Always allow" covers only the calling session; a user `deny` disables maintenance. It requires `reason`, `write_tables`, and a single `INSERT`/`UPDATE`/`DELETE`; default `max_rows` is 1 (logical rows) and the hard cap is 50.
+`sams_sql` `mode:'maintenance'` is the state-manager-only privileged path for recovery/correction — folded into `sams_sql` (no separate tool, no config flag). `sams_sql` itself stays `allow`, so ordinary read/write never prompt; the handler raises `ctx.ask` for the maintenance branch only, under the distinct permission key `sams_sql:maintenance`. SAMS sets no rule for that key, so the user's permission rules and the host default decide: with OpenCode's default and no user rule, maintenance runs without a prompt, including in headless runs. A user `ask` (for the key, or a broader rule such as `*`) restores per-operation approval, scoped by the pattern `sams_sql:maintenance:${sessionID}` so a TUI "Always allow" covers only the calling session; a user `deny` disables maintenance. It requires `reason`, `write_tables`, and a single `INSERT`/`UPDATE`/`DELETE`; default `max_rows` is 1 (logical rows) and the hard cap is 50.
 
 Use governed tools first:
 
