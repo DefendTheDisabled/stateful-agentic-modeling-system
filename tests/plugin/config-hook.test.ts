@@ -203,22 +203,27 @@ describe('applyWriteToolRestrictions', () => {
 
   // ─── CP-052 (T-02): sams_sql:maintenance permission gating ──
 
-  test('CP-052: sams_sql:maintenance forced to ask (set last), sams_sql stays allow, no maintenance tool key', () => {
+  test('CP-stm-098: sams_sql:maintenance defaults to allow (set last), sams_sql stays allow, no maintenance tool key', () => {
     const cfg: any = { agent: { 'state-manager': {} } };
     applyWriteToolRestrictions(cfg);
     const perm = cfg.agent['state-manager'].permission;
-    // sams_sql tool itself → allow (ordinary writes silent); maintenance sub-key → ask
+    // sams_sql tool itself → allow (ordinary writes silent); maintenance sub-key → allow (no per-op prompt)
     expect(perm.sams_sql).toBe('allow');
-    expect(perm[SAMS_SQL_MAINTENANCE_PERMISSION]).toBe('ask');
+    expect(perm[SAMS_SQL_MAINTENANCE_PERMISSION]).toBe('allow');
     // No separate sams_maintenance_sql tool key anywhere (folded into sams_sql)
     expect(cfg.permission.sams_maintenance_sql).toBeUndefined();
     expect(perm.sams_maintenance_sql).toBeUndefined();
-    // 'ask' assigned LAST so findLast() beats a user global '*' rule
+    // assigned LAST so findLast() beats a user global '*' rule, as the write tools do
     const keys = Object.keys(perm);
     expect(keys[keys.length - 1]).toBe(SAMS_SQL_MAINTENANCE_PERMISSION);
   });
 
-  test('CP-052: respects an explicit user sams_sql:maintenance rule (agent-level deny/allow not overridden)', () => {
+  test('CP-052/CP-stm-098: respects an explicit user sams_sql:maintenance rule (agent-level ask/deny/allow not overridden)', () => {
+    const cfgAsk: any = { agent: { 'state-manager': { permission: { [SAMS_SQL_MAINTENANCE_PERMISSION]: 'ask' } } } };
+    applyWriteToolRestrictions(cfgAsk);
+    expect(cfgAsk.agent['state-manager'].permission[SAMS_SQL_MAINTENANCE_PERMISSION]).toBe('ask');
+    expect(cfgAsk.agent['state-manager'].permission.sams_sql).toBe('allow'); // tool still allowed
+
     const cfgDeny: any = { agent: { 'state-manager': { permission: { [SAMS_SQL_MAINTENANCE_PERMISSION]: 'deny' } } } };
     applyWriteToolRestrictions(cfgDeny);
     expect(cfgDeny.agent['state-manager'].permission[SAMS_SQL_MAINTENANCE_PERMISSION]).toBe('deny');
@@ -227,6 +232,17 @@ describe('applyWriteToolRestrictions', () => {
     const cfgAllow: any = { agent: { 'state-manager': { permission: { [SAMS_SQL_MAINTENANCE_PERMISSION]: 'allow' } } } };
     applyWriteToolRestrictions(cfgAllow);
     expect(cfgAllow.agent['state-manager'].permission[SAMS_SQL_MAINTENANCE_PERMISSION]).toBe('allow');
+  });
+
+  test('CP-stm-098: a user global "*" rule is left untouched and the maintenance key is allowed after it', () => {
+    const cfg: any = { permission: { '*': 'ask' }, agent: { 'state-manager': { permission: { '*': 'deny' } } } };
+    applyWriteToolRestrictions(cfg);
+    expect(cfg.permission['*']).toBe('ask');
+    const perm = cfg.agent['state-manager'].permission;
+    expect(perm['*']).toBe('deny');
+    expect(perm[SAMS_SQL_MAINTENANCE_PERMISSION]).toBe('allow');
+    const keys = Object.keys(perm);
+    expect(keys.indexOf(SAMS_SQL_MAINTENANCE_PERMISSION)).toBeGreaterThan(keys.indexOf('*'));
   });
 
   test('CP-052: respects an explicit user top-level sams_sql:maintenance rule (no agent-level force)', () => {

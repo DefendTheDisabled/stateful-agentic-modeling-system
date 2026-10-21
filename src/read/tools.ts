@@ -2307,7 +2307,7 @@ function sqliteExecutionMessage(error: unknown): string {
 }
 
 /**
- * Execute a human-approved CP-052 maintenance SQL statement (sams_sql mode:'maintenance').
+ * Execute a CP-052 maintenance SQL statement (sams_sql mode:'maintenance'), after the plugin handler's permission check.
  * Shares sams_sql validation primitives, then applies the maintenance-mode A/B/C policy.
  */
 export function executeMaintenanceSQL(

@@ -1,4 +1,4 @@
-<!-- Edited by: Partner-GPT 2026-10-08T23:36-05:00 — CP-stm-079 C-B6: delete the runtime-addressed adoption sentence. -->
+<!-- Edited by: Principal-Opus 2026-10-21T14:16-05:00 — CP-stm-098: maintenance no longer requires the user to be present. -->
 # SAMS State-Update Layer
 
 ## Your Role in State Management
@@ -35,7 +35,7 @@ Your request includes state entries to create/update, retrieval ratings for entr
 
 ## Maintenance Edit Boundary
 
-Ordinary state evolution goes through state-manager's governed write tools. Surface state errors you detect and request correction when warranted; state-manager's `sams_sql` maintenance mode is for genuine recovery/correction only, with the user present. `/sams-state-update` supplies the boundary.
+Ordinary state evolution goes through state-manager's governed write tools. Surface state errors you detect and request correction when warranted; state-manager's `sams_sql` maintenance mode is for genuine recovery/correction only. `/sams-state-update` supplies the boundary.
 
 ## Tasking State-Manager
 
