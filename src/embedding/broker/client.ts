@@ -273,7 +273,8 @@ type MonitorStep =
   | 'repair_liveness_unanswerable'
   | 'repair_tree_terminated'
   | 'repair_death_unverified'
-  | 'repair_successor_elected';
+  | 'repair_successor_elected'
+  | 'repair_successor_not_started';
 
 /**
  * What one DD-10 repair episode produced, in the vocabulary the **client** acts on.
@@ -1804,7 +1805,7 @@ export class BrokerClient {
 
       // **Only `repaired` means a supervisor is coming up.** `repair_incomplete` explicitly
       // started none (§4.11.3: *"If death cannot be verified, no successor is started"*), and
-      // every refusal released the lease untouched. Treating any of them as "started" would
+      // `successor_not_started` reached repair but elected nobody. Treating it as "started" would
       // put this client into a bounded wait for a supervisor nobody elected.
       return outcome.status === 'repaired'
         ? { status: 'repaired' }

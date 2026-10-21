@@ -443,12 +443,26 @@ export type MonitorOutcome =
       readonly reason: 'death_unverified' | 'liveness_unavailable';
       readonly detail?: string;
     }
-  /** The full sequence ran. `terminated` is false when the tree was already dead. */
+  /** An elected successor was handed off. `terminated` is false for an already-dead tree. */
   | {
       readonly status: 'repaired';
       readonly terminated: boolean;
-      readonly successor: ElectionOutcome;
+      readonly successor: Extract<ElectionOutcome, { status: 'elected' }>;
+    }
+  /** Repair reached the tree, but election did not start a successor (CP-stm-093 A1). */
+  | {
+      readonly status: 'successor_not_started';
+      readonly terminated: boolean;
+      readonly successor: Exclude<ElectionOutcome, { status: 'elected' }>;
     };
+
+/** Total classification, including defensive non-elected members unreachable under a held lease. */
+export function repairSuccessorOutcome(terminated: boolean, successor: ElectionOutcome):
+  Extract<MonitorOutcome, { status: 'repaired' | 'successor_not_started' }> {
+  return successor.status === 'elected'
+    ? { status: 'repaired', terminated, successor }
+    : { status: 'successor_not_started', terminated, successor };
+}
 
 /**
  * Did this outcome reach §4.11.3's destructive branch?
@@ -461,7 +475,8 @@ export type MonitorOutcome =
  * observation is on the far side — that {@link MonitorTreeOps} was actually called.
  */
 export function enteredRepair(outcome: MonitorOutcome): boolean {
-  return outcome.status === 'repaired' || outcome.status === 'repair_incomplete';
+  return outcome.status === 'repaired' || outcome.status === 'repair_incomplete'
+    || outcome.status === 'successor_not_started';
 }
 
 /* ------------------------------------------------------------------------- */
@@ -528,7 +543,8 @@ export type MonitorStep =
   | 'repair_liveness_unanswerable'
   | 'repair_tree_terminated'
   | 'repair_death_unverified'
-  | 'repair_successor_elected';
+  | 'repair_successor_elected'
+  | 'repair_successor_not_started';
 
 /** §4.11.3's bounded gap between the two consecutive under-lock proof probes. */
 export const M3_REPROBE_GAP_MS = 250;
@@ -1034,8 +1050,9 @@ export async function monitor(
       deps.election,
     );
 
-    note('repair_successor_elected');
-    return { status: 'repaired', terminated, successor };
+    const outcome = repairSuccessorOutcome(terminated, successor);
+    note(outcome.status === 'repaired' ? 'repair_successor_elected' : 'repair_successor_not_started');
+    return outcome;
   } finally {
     // The monitor owns the lease for the whole sequence and releases it exactly once —
     // `elect` was handed it and deliberately does not release what it did not acquire.

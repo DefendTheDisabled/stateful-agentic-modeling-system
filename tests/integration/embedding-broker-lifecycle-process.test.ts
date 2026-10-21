@@ -4173,7 +4173,7 @@ describe('CP-063 §4.4 — CENSUS: a live supervisor at its cap survives 20 repa
     // by construction. The safety property holds either way, and it is the one that matters.
     const ADVANCED: readonly string[] = [
       'repair_probe_failed_first', 'repair_probe_failed_second',
-      'repair_successor_elected', 'repair_tree_terminated', 'repair_stuck_draining_confirmed',
+      'repair_successor_elected', 'repair_successor_not_started', 'repair_tree_terminated', 'repair_stuck_draining_confirmed',
     ];
     const advanced = results.filter((r) => r.repairTrace.some((s) => ADVANCED.includes(s)));
     const triaged = results.filter((r) => r.repairTrace.length > 0);

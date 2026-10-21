@@ -1,6 +1,6 @@
 # SAMS - Embedding Incident Containment (Developer Contract)
 Author: Partner-Opus 2026-08-27T05:47-05:00
-Edited by: Partner-GPT 2026-10-08T23:36-05:00 — CP-stm-079: remove system-prompt visibility claims; search metadata and toast stay live.
+Edited by: Partner-GPT 2026-10-20T19:09-05:00 — CP-stm-093 A1: distinguish verified old-tree repair from successful successor election.
 
 ---
 
@@ -183,6 +183,17 @@ A running process also **cannot self-detect** that its resident closure has dive
 ---
 
 ## 4. Testing this subsystem
+
+### Broker repair outcome (CP-stm-093 A1)
+
+The broker monitor reports `repaired` and `repair_successor_elected` only when election
+actually hands off an elected successor. If the old tree was terminated (or already dead)
+but election refuses or the issued spawn fails, it reports `successor_not_started` and
+`repair_successor_not_started`. This still counts as entering repair, not as starting a
+supervisor. The client returns `not_repaired` without polling ten seconds for an unstarted
+successor; its availability reason remains the original discovery-derived reason. A later
+call may use a successor another client subsequently starts. Actual issued-spawn failure
+accounting, elected repair, and death-before-successor requirements are unchanged.
 
 All tests run through CP-064's supervised entrypoint: `bun run test -- <selectors>` or `bun run test`. **Raw `bun test` fails closed.** Never patch the harness under CP-062 authority.
 
