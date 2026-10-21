@@ -36,6 +36,8 @@
  * tidy-up taken during the move would have invalidated the evidence rather than preserved
  * it. The §-references below therefore still point at CP-062, whose contract this class
  * implements and which this extraction does not reopen.
+ * CP-stm-097 Part A subsequently adds broker-only explicit-root/offline loading below;
+ * the default in-process constructor still uses the original cache/download route.
  *
  * ⚠ EmbeddingProvider is async — Promise<Float32Array | null> (HM-01-007)
  * ⚠ Task prefixes required — search_document: for indexing, search_query: for retrieval (HM-01-006)
@@ -51,6 +53,7 @@
  */
 
 import type { EmbeddingProvider, EmbeddingDevice } from '../types.js';
+import { isAbsolute, join } from 'node:path';
 import { EMBEDDING_DOCUMENT_TIMEOUT_MS, EMBEDDING_QUERY_TIMEOUT_MS, EMBEDDING_DIMENSIONS, DEFAULT_EMBEDDING_DEVICE, EMBEDDING_MAX_BATCH_SIZE } from '../constants.js';
 import { samsDebug } from '../core/debug.js';
 import {
@@ -88,6 +91,11 @@ const WEBGPU_BATCH_CHAR_BUDGET = 8 * MAX_CHARS_PER_TEXT;
 
 /** Sentinel for a won timeout race. A resolved `null` is a real pipeline value. */
 const TIMED_OUT = Symbol('sams.embedding.timeout');
+
+/** Broker-only: load the actual profiled root, never an SDK-selected cache/download. */
+export interface BrokerModelOptions {
+  readonly modelsRoot: string;
+}
 
 // ─── Typed diagnostic helpers (§7.1) ─────────────────────────
 
@@ -153,12 +161,18 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
 
   /** Configured device preference */
   private readonly deviceConfig: EmbeddingDevice;
+  private readonly brokerModelPath: string | null;
   /** The device that actually loaded successfully (set after init) */
   private _activeDevice: string | null = null;
   get activeDevice(): string | null { return this._activeDevice; }
 
-  constructor(device: EmbeddingDevice = DEFAULT_EMBEDDING_DEVICE) {
+  constructor(device: EmbeddingDevice = DEFAULT_EMBEDDING_DEVICE, broker?: BrokerModelOptions) {
+    if (broker !== undefined && (typeof broker.modelsRoot !== 'string'
+      || !isAbsolute(broker.modelsRoot) || broker.modelsRoot.includes('\0'))) {
+      throw new Error('broker requires an absolute models root');
+    }
     this.deviceConfig = device;
+    this.brokerModelPath = broker === undefined ? null : join(broker.modelsRoot, ...this.modelId.split('/'));
     getEmbeddingRealmGuard().configure();
   }
 
@@ -214,19 +228,30 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
     try {
       const hfModule = await import('@huggingface/transformers');
       const ortModule = await import('onnxruntime-node');
-      const { join } = await import('node:path');
       const { homedir } = await import('node:os');
 
       const hfEnv = (hfModule as unknown as { env: Record<string, unknown> }).env;
       const logLevel = (hfModule as unknown as { LogLevel: Record<string, number> }).LogLevel;
       const ortEnv = (ortModule as unknown as { env: Record<string, unknown> }).env;
 
-      // Stable model cache directory outside node_modules/
-      const cacheBase = process.env.XDG_CACHE_HOME
-        || (process.platform === 'win32'
-          ? (process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'))
-          : join(homedir(), '.cache'));
-      hfEnv.cacheDir = join(cacheBase, 'sams', 'models');
+      if (this.brokerModelPath !== null) {
+        // Transformers 4.0.1 consults caches BEFORE the absolute local path.
+        // Disable all model-cache substitution and remote lookup in the worker.
+        // No cacheDir/localModelPath derivation from child XDG_CACHE_HOME is used.
+        hfEnv.allowLocalModels = true;
+        hfEnv.allowRemoteModels = false;
+        hfEnv.useFSCache = false;
+        hfEnv.useBrowserCache = false;
+        hfEnv.useCustomCache = false;
+        if (!this.brokerLoaderReady(hfEnv)) throw new Error('broker loader setup failed');
+      } else {
+        // Explicit in-process rollback retains its existing cache/download behavior.
+        const cacheBase = process.env.XDG_CACHE_HOME
+          || (process.platform === 'win32'
+            ? (process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'))
+            : join(homedir(), '.cache'));
+        hfEnv.cacheDir = join(cacheBase, 'sams', 'models');
+      }
 
       // AUDIT N-03: bind ownership ONLY after every setup step has succeeded.
       //
@@ -257,6 +282,11 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
       // only. The caught object is never inspected, logged, or coerced.
       samsDebug.warn('embedding', 'embedding_logging_setup_failed', { operation: token });
     }
+  }
+
+  private brokerLoaderReady(env: Record<string, unknown>): boolean {
+    return env.allowLocalModels === true && env.allowRemoteModels === false
+      && env.useFSCache === false && env.useBrowserCache === false && env.useCustomCache === false;
   }
 
   /**
@@ -296,6 +326,10 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
     try {
       const hfModule = await import('@huggingface/transformers');
       const ortModule = await import('onnxruntime-node');
+      if (this.brokerModelPath !== null
+        && !this.brokerLoaderReady((hfModule as unknown as { env: Record<string, unknown> }).env)) {
+        return { ok: false, reason: 'setup_failed' };
+      }
       return guard.assertLoggingOwnership({
         transformers: hfModule as unknown as object,
         ort: ortModule as unknown as object,
@@ -409,7 +443,8 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
       // classification and the `initializing` generation cleanup below.
       const construction = this.invokeObservable(() =>
         (pipeline as unknown as (...args: unknown[]) => Promise<unknown>)(
-          'feature-extraction', this.modelId, { dtype, device } as unknown,
+          'feature-extraction', this.brokerModelPath ?? this.modelId,
+          { dtype, device, ...(this.brokerModelPath === null ? {} : { local_files_only: true }) } as unknown,
         ));
       const constructed = await guard.observeSettlement(token, construction, constructionContext);
 

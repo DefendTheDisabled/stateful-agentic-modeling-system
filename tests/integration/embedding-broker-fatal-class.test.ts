@@ -50,7 +50,8 @@ import {
 import { encodeRequestFrame } from '../../src/embedding/broker/framing.js';
 import { PROTOCOL_VERSION, WORKER_RELEASE_KIND } from '../../src/embedding/broker/protocol.js';
 import { WORKER_PROFILE_FLAG } from '../../src/embedding/broker/execution-profile.js';
-import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
+import { WORKER_MODELS_ROOT_FLAG } from '../../src/embedding/broker/constants.js';
+import { buildCurrentIsolatedChildEnvironment, getCurrentIsolationLayout } from '../isolation/harness.js';
 import {
   foreignShapedError,
   forgedMarkerError,
@@ -283,7 +284,8 @@ async function spawnWorkerWithFrames(
   frames: readonly Uint8Array[],
   timeoutMs = 30_000,
 ): Promise<SpawnCapture> {
-  const child = Bun.spawn([process.execPath, WORKER_ENTRY, ...scriptArgs], {
+  const child = Bun.spawn([process.execPath, WORKER_ENTRY, ...scriptArgs,
+    WORKER_MODELS_ROOT_FLAG, getCurrentIsolationLayout().xdgCacheHome], {
     cwd: PACKAGE_ROOT,
     env: buildCurrentIsolatedChildEnvironment({ SAMS_DEBUG: '' }),
     stdin: 'pipe',

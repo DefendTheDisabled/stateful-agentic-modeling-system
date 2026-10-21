@@ -96,6 +96,7 @@ import {
   TREE_DEATH_VERIFICATION_MS,
   TREE_DEATH_VERIFICATION_POLL_MS,
   TREE_TERMINATION_EXIT_CODE,
+  WORKER_MODELS_ROOT_FLAG,
   WORKER_REPLACEMENT_BOUND,
   WORKER_STDERR_COUNT_CAP_BYTES,
 } from './constants.js';
@@ -1015,7 +1016,8 @@ export class BrokerWorkerHost implements WorkerHost {
       // the script path (`launch.ts` `buildBrokerLaunchSpec`), so it lands on the *worker's*
       // argv and never touches the interpreter's flags or the supervisor's contract. The
       // environment is untouched: the six-key allowlist is unchanged and carries no profile.
-      scriptArgs: [WORKER_PROFILE_FLAG, formatProfileBinding(requested)],
+      scriptArgs: [WORKER_PROFILE_FLAG, formatProfileBinding(requested),
+        WORKER_MODELS_ROOT_FLAG, this.config.cacheRoot],
     });
     if (!spec.ok) throw new Error(`worker launch spec: ${spec.reason}`);
 

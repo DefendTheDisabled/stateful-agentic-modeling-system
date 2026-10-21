@@ -94,7 +94,7 @@ import {
   verifyProof,
   type FailureReason,
 } from '../../src/embedding/broker/protocol.js';
-import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
+import { buildCurrentIsolatedChildEnvironment, getCurrentIsolationLayout } from '../isolation/harness.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
 const PACKAGE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
@@ -1165,7 +1165,7 @@ describe('CP-063 §9.1 item 20 — the worker fails loudly on an incompatible he
       // B1's binding is supplied for the same reason as the leak arm below: a missing profile
       // now throws at `runWorker`'s first statement, which would satisfy `threw` while the
       // health validation this arm is about never ran.
-      'try { await w.runWorker({ binding: { executionProvider: "cpu", dtype: "q8" } }); }',
+      `try { await w.runWorker({ binding: { executionProvider: "cpu", dtype: "q8" }, modelsRoot: ${JSON.stringify(getCurrentIsolationLayout().xdgCacheHome)} }); }`,
       'catch (e) { threw = true; message = String(e && e.message ? e.message : e); }',
       'const loaded = Object.keys(require.cache).some((k) => k.replace(/\\\\/g, "/").endsWith("/src/write/embedding.ts"));',
       'emit({ threw, message, loadedEmbedding: loaded });',
@@ -1340,7 +1340,7 @@ describe('CP-063 §4.11.1a — a throwing runWorker() must not hang its caller',
       // throw, so `threw` would still be true and this arm would still go green, while never
       // entering the listener window whose leak it exists to detect. Passing a real binding
       // keeps the health carrier the only thing that throws here.
-      'try { await w.runWorker({ binding: { executionProvider: "cpu", dtype: "q8" } }); }',
+      `try { await w.runWorker({ binding: { executionProvider: "cpu", dtype: "q8" }, modelsRoot: ${JSON.stringify(getCurrentIsolationLayout().xdgCacheHome)} }); }`,
       'catch (e) { threw = true; message = String(e && e.message ? e.message : e); }',
       'emit({ threw, message, phase: "returned" });',
       '// no process.exit — whether this process ends is the assertion',

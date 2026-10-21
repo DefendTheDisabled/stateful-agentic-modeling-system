@@ -77,7 +77,6 @@ import {
   type ProfileBinding,
 } from '../../../src/embedding/broker/execution-profile.js';
 import type { RequestKind, ServiceClass } from '../../../src/embedding/broker/protocol.js';
-import { resolveModelsRoot } from '../../../src/embedding/broker/worker.js';
 
 /* ------------------------------------------------------------------------- */
 /* The job                                                                    */
@@ -165,9 +164,10 @@ const MODEL_DIMENSIONS = 768;
  */
 export function reconstructExpectedProfile(
   packageRoot: string,
+  modelsRoot: string,
   binding: ProfileBinding = { executionProvider: 'cpu', dtype: 'q8' },
 ): ComparedCore {
-  const artifactBase = join(resolveModelsRoot(), ...MODEL_ID.split('/'));
+  const artifactBase = join(modelsRoot, ...MODEL_ID.split('/'));
 
   const os = osNameFor();
   const arch = archNameFor();
@@ -223,9 +223,9 @@ async function main(): Promise<number> {
   ev({ ev: 'started', pid: process.pid, autoStart: job.autoStart });
 
   const packageRoot = join(import.meta.dir, '..', '..', '..');
-  const expectedProfile = reconstructExpectedProfile(packageRoot, binding);
+  const expectedProfile = reconstructExpectedProfile(packageRoot, job.cacheRoot, binding);
   const canonicalProfile = canonicalComparedCore(expectedProfile);
-  ev({ ev: 'profile_reconstructed', modelsRoot: resolveModelsRoot(), binding: formatProfileBinding(binding) });
+  ev({ ev: 'profile_reconstructed', modelsRoot: job.cacheRoot, binding: formatProfileBinding(binding) });
 
   const availability: AvailabilityUpdate[] = [];
   const seam = new AvailabilitySeam();

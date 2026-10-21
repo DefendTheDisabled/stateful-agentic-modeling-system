@@ -1,6 +1,6 @@
 # SAMS - Embedding Incident Containment (Developer Contract)
 Author: Partner-Opus 2026-08-27T05:47-05:00
-Edited by: Partner-GPT 2026-10-08T23:36-05:00 — CP-stm-079: remove system-prompt visibility claims; search metadata and toast stay live.
+Edited by: Partner-GPT 2026-10-20T19:28-05:00 — CP-stm-097 Part A: offline actual-root contract, canonical spawn-holder merge/rollback gate and pre-A recovery-cache hold.
 
 ---
 
@@ -221,3 +221,21 @@ The durable fix is to **calibrate the instrument before trusting its result**: p
 - **A behaviour-substituting carrier *inside* the realm defeats both singletons.** It is excluded by the §2.0 precondition rather than defended against, and it can falsify guard state, health state, both visibility surfaces, the claim decision, and the carrier disclosure itself. No test and no statement in this document claims otherwise; the accompanying Proxy fixtures characterize the boundary, they do not defend it.
 - **`hook_enabled: false`** does not disable search metadata, toast or operational logging. Availability is not a system-instruction contribution under any hook setting.
 - **`EMBEDDING_INIT_UNAVAILABLE_MS` is provisional** pending a cold-start measurement, and is labelled so wherever it appears.
+
+## 6. Explicit broker model root (CP-stm-097 Part A)
+
+The supervisor's existing `cacheRoot` is the actual model root **M**, containing `<model-id>/...`, not an XDG base. The worker receives required private `--models-root <absolute-path>` alongside `--profile`; it uses M for both its actual closure digests and its absolute SDK load. Broker mode is local-files-only, with remote access and SDK model-cache substitution disabled and read back before construction. Child `XDG_CACHE_HOME` is retained for compatibility, not used to reconstruct the model root. Public model ID, profile fields, prefixes, pooling, normalization, attribution, native lifecycle and failure accounting remain unchanged. The explicitly selected in-process rollback retains its existing default cache/download behavior.
+
+This part supplies no downloader, cache migration or cleanup. Missing canonical files fail rather than falling back to a nested cache or mutable remote `main`. A WebGPU-only canonical cache remains usable on WebGPU, but a later CPU replacement needs its CPU file; without it ordinary counted start failures remain possible. Part A adds no supervisor pre-start hash and does not remove the existing synchronous host expected-profile hash.
+
+### Canonical merge and code rollback precondition (§4.2.1)
+
+Field this code from an unmerged named worktree. **Before changing canonical source in either direction, establish freshly that no loaded or deferred-spawn supervisor can target that checkout with old/new incompatible worker argv.** Moving the selector, Git equality, a new window, or a census of model PIDs alone does not establish this. An older healthy supervisor may be reused by new clients and later spawn the now-changed worker file.
+
+The selector/field owner must bind actual supervisor identity/start and loaded-build evidence to its spawn-time worker-entry path, resolve canonical aliases, release older consumers, and protect the check-to-mutation interval against new canonical launches. Unknown holders/admission scope block the merge or rollback. No restart/kill authority follows from this document.
+
+### Nested-copy reclaim is separate (§4.2.2)
+
+Keep the nested copy untouched through implementation, tests and initial fielding. After actual A supervisor/worker/root and CPU/WebGPU/output acceptance, release old loaded **and deferred-spawn** consumers and explicitly retire/release **every designated runnable pre-A rollback/recovery build** that needs the nested layout. If one remains required, keep the duplicate. Field acceptance or closed windows alone do not release future recovery consumers; retained Git history alone does not invent one.
+
+Check other copy/evaluation/retention/supply holds, then compare current **full SHA-256 strings and exact sizes of all five files** immediately before separately authorized disposition. Earlier equality is not a currency check. Remove only the attested duplicate model subtree and separately proved empty owned parents; stop for extra files, links, unknown ownership/readers or holds. No broad `M/sams`, `M/bun`, another model or staging cleanup. Report logical bytes separately from measured free-space change. Do not delete the live duplicate to manufacture a nondependence test: use an isolated nested-absent, network-denied fixture instead.
