@@ -55,7 +55,10 @@
  * started a supervisor (evidence §24.8). Rev 37 enumerated four composition elements and this
  * link was not among them; the Principal authorized it as the fifth for Rev 38.
  *
- * The scope is exact and deliberately narrow — **`no_supervisor` only**. `discovery.ts`'s own
+ * Windows keeps the original **`no_supervisor` only** scope. CP-stm-093 also
+ * routes a Linux structurally torn pair through its lease-held model-owner
+ * re-probe; malformed content and complete unreachable pairs remain excluded.
+ * `discovery.ts`'s own
  * comment on `endpoint_unreachable` reads *"Auto-start is the §4.3 answer"*, which is a wider
  * reading of the same sentence; it is recorded for the CP rather than acted on here, because
  * electing over a live-but-unreachable endpoint is §4.11.3's repair path (monitor, under the
@@ -89,7 +92,7 @@ import {
   type ProfileBinding,
   type ProfileFollowRefusal,
 } from './execution-profile.js';
-import type { AclVerifier, FailureBoundConfig } from './failure-record.js';
+import { readEndpoint, readToken, type AclVerifier, type FailureBoundConfig } from './failure-record.js';
 import { requestFrameFits, type ByteSink } from './framing.js';
 import {
   MAX_TEXT_CHARS,
@@ -1360,7 +1363,7 @@ export class BrokerClient {
       // recovery action per establishment, never two.**
       //
       // The branches are genuine alternatives. `shouldAutoStart` fires only on
-      // `no_supervisor`, i.e. an ABSENT generation pair; repair is for a pair that is present
+      // `no_supervisor` (or Linux's narrowly recoverable torn pair); repair is for a pair that is present
       // and whose supervisor is dead, hung, or stuck `draining`. A call cannot need both, and
       // sequencing them would spend an election *and* a repair — lock wait, two probes, the
       // M-3 gap, a termination and a successor spawn — inside one `embed()`. §4.7 bounds a
@@ -1555,7 +1558,8 @@ export class BrokerClient {
   /**
    * Whether this discovery result is the one §4.3 answers by electing.
    *
-   * **`no_supervisor` only, and the two exclusions are the substance of the decision.**
+   * Windows keeps `no_supervisor` only. Linux also admits a structurally torn
+   * pair to the SAME lease-held owner re-probe, never to unguarded issuance.
    *
    * - `endpoint_unreachable` is *not* included, though `discovery.ts`'s own comment on that
    *   member says *"Auto-start is the §4.3 answer."* Records exist, so something published an
@@ -1563,17 +1567,31 @@ export class BrokerClient {
    *   stable-snapshot re-probe, with three-valued liveness. A client that elected here would
    *   fork the singleton against a supervisor that was merely slow. Queued for the CP as a
    *   text-versus-text divergence rather than resolved by an implementer.
-   * - `records_unusable` is not included because §4.11.5 fails closed: a corrupt `generations`
-   *   record is exactly the state an election must not paper over.
+   * - Corrupt records still refuse. Linux's one-valid/one-absent pair is different:
+   *   an elector can die after clearing the idle marker and writing only token.
+   *   No new owner received C; an irreversible retired/null predecessor still
+   *   proves model safety. The elector rechecks ownership under the lease before
+   *   any mutation and separately refuses a malformed generations record. A live
+   *   or unknown older owner cannot be bypassed by this ingress. Windows keeps
+   *   its existing policy; malformed token/endpoint content does not use it.
    *
    * The `reconnectsUsed` check is §4.7's shared budget made structural: *"That reread is
    * distinct from but **not additive to** the connect-and-start retry."* A `no_supervisor`
    * first read costs no reconnect and may elect. D-2 can now reach `no_supervisor` with one
    * reconnect spent when a torn first pair disappears before its fresh reread; this guard is
    * what keeps that path from converting the already-spent allowance into election authority.
+   * Linux's torn-pair exception follows discovery's spent paired reread, which
+   * may follow a failed probe if the pair tore between reads. It intentionally
+   * permits this election after that discovery budget; the existing straight-line
+   * branch still performs only one heavy recovery action in this establishment.
    */
   private shouldAutoStart(result: DiscoveryResult): boolean {
-    return result.status === 'no_supervisor' && result.reconnectsUsed === 0;
+    if (result.status === 'no_supervisor') return result.reconnectsUsed === 0;
+    if (process.platform !== 'linux' || result.status !== 'records_unusable') return false;
+    const token = readToken(this.config.runtimeDirectory, this.deps.verifyAcl);
+    const endpoint = readEndpoint(this.config.runtimeDirectory, this.deps.verifyAcl);
+    return (token.status === 'ok' && endpoint.status === 'absent')
+      || (token.status === 'absent' && endpoint.status === 'ok');
   }
 
   /**
@@ -2015,6 +2033,11 @@ export class BrokerClient {
       // That is a listener that is not accepting, and it stays `unreachable` (repair-eligible).
       if (process.platform === 'linux') {
         const code = (error as NodeJS.ErrnoException)?.code;
+        if (code === 'ENOSYS') {
+          const { linuxStartupDetail } = await import('./custody-backend.js');
+          this.startupDetail = linuxStartupDetail('linux_kernel_capability_unavailable', true);
+          return { ok: false, outcome: { status: 'connect_timeout', detail: 'Linux connection witness unavailable' } };
+        }
         if (code === 'EAGAIN' || code === 'EWOULDBLOCK') {
           return { ok: false, outcome: { status: 'connect_timeout', detail: 'Linux backlog non-observation' } };
         }
@@ -2141,9 +2164,10 @@ export class BrokerClient {
    * connection state, and the coupling would only bite on the race path — the one path with
    * no deterministic test.
    *
-   * The extra connect this costs is bounded and paid only when a pair is present under the
-   * lock, which in the client path is the race alone: `shouldAutoStart` fires on
-   * `no_supervisor`, and an absent pair is answered from the paired read with no probe at all.
+   * The extra connect this costs is bounded and paid only when a complete pair
+   * is present under the lock. Windows reaches this only by a cold-start race;
+   * Linux also admits a structurally torn pair to its model-owner re-probe.
+   * Absent/torn pairs have no connectable endpoint and cost no probe here.
    * §4.3 requires a fresh paired read immediately before each connection attempt regardless,
    * so reusing this socket would not have been correct without re-reading anyway.
    *

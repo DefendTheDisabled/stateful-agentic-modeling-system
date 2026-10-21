@@ -1,12 +1,12 @@
 # Embedding broker launch and recovery
 Author: Partner-GPT 2026-10-20T19:42-05:00
-Edited by: Partner-GPT 2026-10-21T02:15-05:00 — document explicit marked public test inputs; Linux product acceptance remains separate.
+Edited by: Partner-GPT 2026-10-21T12:09-05:00 — specify actual Linux connect-error witness, retryable native failure, canonical aliases, tested inputs and ordinary costs; candidate field/publication gates remain separate.
 
-This document covers CP-stm-093 Parts A1/A2. It does **not** claim that the Linux broker,
-Linux GPU extension or cold-install model supply is implemented. Their acceptance and
-delivery are separate. The broker computes embeddings; project database authority stays
-with the plugin. Existing queue, protocol, profile, custody and availability contracts
-remain in force.
+This document covers CP-stm-093 Parts A1/A2 and the **candidate Part-B Linux CPU broker**.
+Built code is not field or publication acceptance. Linux GPU support (Part C) and automatic
+cold-install model supply (CP-stm-097 Part B) have separate gates. The broker computes
+embeddings; project database authority stays with the plugin. Existing queue, public
+protocol, profile and availability contracts remain in force.
 
 ## Truthful repair outcome (A1)
 
@@ -144,3 +144,124 @@ A supplied but rejected input fails loudly. An absent input reports model gates
 not model acceptance. Record which model tests actually ran. In WSL, pass this
 variable explicitly into the ordinary user's private environment. This fixture
 does not install/download models or change production cache-resolution policy.
+
+## Linux CPU operation (candidate Part B)
+
+An absent `embedding_broker_execution_provider` resolves to **CPU on Linux, WebGPU on
+Windows**. Generated configuration deliberately omits this key instead of pinning a shared
+file to one platform. Existing explicit keys and global → custom-config → project precedence
+remain in effect. For an explicit CPU choice the key is:
+
+```json
+{"embedding_broker_execution_provider":"cpu"}
+```
+
+An old explicit Linux `webgpu` value is a provider-local, known-but-unqualified refusal in
+this CPU-stage build. Remove it from the applicable overriding layers and reopen to use the
+platform default. An explicit CPU value in a shared file also selects CPU on Windows.
+No configuration is silently rewritten into a different request. Part C changes this policy
+only after its own GPU qualification.
+
+The first client elects under a native `flock` lease and directly starts one detached
+supervisor. It durably records that actual child's identity before writing its one-byte
+launch permission. EOF before permission is model-free; founder exit after permission does
+not stop the supervisor. Other clients in the same qualified realm share that broker.
+No systemd user service, user bus, linger, delegated cgroup or per-project broker is needed.
+
+The worker installs/read-backs its parent-death guard, core limit, no-new-privileges and
+all-thread process-creation filter before the sole model import. The supervisor independently
+checks the actual child, publishes the admitted identity, and only then sends identity-bound
+model permission. A copied permission cannot authorize a helper with a different kernel
+identity. The CPU/q8 model, prefixes, pooling, normalization, dimensions and runtime-default
+thread/session choices are unchanged; batch composition is not assumed scalar-equivalent.
+
+### Where operational records live
+
+Linux adds `linux/<boot-uuid>/<pid-namespace-device>-<pid-namespace-inode>` to the existing
+base runtime-directory resolver (`XDG_STATE_HOME`, otherwise the user's local state root).
+This **effective runtime directory** is separate from project-local `sams.db` and the model
+cache. Aliases through a symlinked ancestor canonicalize to the same realm; a symlink at
+the base directory itself refuses. A new boot or PID namespace gets a
+new realm without opening/signalling old PID coordinates; prior small directories remain.
+
+Operational directories are owned by the current UID and private `0700`; files are `0600`.
+The initial qualified local filesystem classes are ext4 and tmpfs. NFS/SMB, drvfs/9p, FUSE
+and unknown backing refuse rather than pretending flock proves locality. A socket uses a
+qualified private runtime directory, an eligible local fallback, or a short private temporary
+directory when pathname length requires it. Durable ownership/counters stay in the state
+directory even if the socket directory is logout-cleared. SAMS does not chmod or claim
+another owner's paths. Select a private local `XDG_STATE_HOME` before launching when needed;
+this changes broker operational records, not where project state lives.
+
+The lease inode, accounting and epoch records are retained across ordinary idle/restarts.
+No automatic epoch purge or operator-safe "clear the counters and retry" command is provided.
+Development `bun:ffi` also creates small TinyCC headers under the private run tree. Publication
+still needs the separately qualified native artifact; source-development success is not that
+packaging result.
+
+### Recovery and refusal
+
+| Observation | Behavior / operator action |
+|---|---|
+| Slow live startup | Foreground patience (3 s) and starting poll (10 s) do not kill the owner or charge a failure. A later call can use the same completed establishment. Worker READY/custody bounds still apply; the guard-ACK wait can consume a separate READY-sized bound before model READY |
+| Crashed/hung admitted worker | The common supervisor settles that exact pidfd before inner replacement. Existing pre-READY/replacement bounds remain |
+| Eligible dead/hung supervisor | Existing client M-3 authorization and lease apply; a full accept queue is **not** eligible evidence. Repair kills/verifies the supervisor first, rereads its now-stable last admitted identity, and affirmatively proves that worker dead or kills/verifies it before any successor |
+| Linux connection backlog / translated connect error | Bun 1.3.14 reports both a full Unix backlog and a dead listener as `ENOENT`. Before treating that alias as unreachable, a host-only nonblocking kernel witness checks the current endpoint. Only actual kernel absence/refusal stays eligible; backlog, a successful witness connection and other unknown results remain non-observations, never repair triggers. A wedged supervisor with a full queue may need operator stop/restart |
+| Native connect witness cannot load/compile | Existing current-provider `linux_kernel_capability_unavailable` detail, no repair from an unverified alias. A failed native compile can retry in this process; an incomplete source installation needs repair/reopen. No raw compiler error or new health category is exposed |
+| Clean idle | Under the lease: stop admission/worker, verify model death, publish irreversible `retired`/null, flush/fence diagnostics, then idle marker and pair removal. The model-free old supervisor need not exit before the next election |
+| Missing idle marker, or a valid torn pair after an elector crash | Linux routes exactly one valid token/endpoint plus absent other through the existing leased owner re-probe. A safe retired/dead owner permits recovery; missing marker remains conservatively unclean and is reconciled once. Windows policy is unchanged |
+| Live/unknown old owner | No rotation or successor while model ownership is unresolved. Pair absence is not death evidence |
+| Malformed token/endpoint content, counters or ownership | Retain/refuse; do not erase records or invent a fresh accounting history. Diagnose under explicit recovery authority |
+| Known missing kernel/filter/pidfd capability | Current-provider setup detail and keyword fallback. Use a capable kernel/confinement policy; no numeric-PID or in-process automatic fallback |
+| Launcher hard core limit below 1, unreadable core policy, or Linux socket core-dump sink | Worker-guard setup refusal. Use hard limit ≥1 and a qualified file/pipe core policy; SAMS changes no host sysctl. Restart after an administrator changes that global setup under a live broker |
+| Worker-only guard refusal after issuance | The framed refusal can refine current-provider detail; the issued failure remains counted. No permanent negative latch prevents a later establishment from rechecking |
+| Missing model artifacts | This build has no supported model installer; reopening alone will not install them. Explicit-root offline loading is distinct from CP-stm-097's pending automatic supply |
+
+Missing, stale or unusable diagnostic detail degrades to generic unavailability; it never
+authorizes admission. Causes are finite provider-local metadata, not raw exception logs or
+additional realm warning categories. A success clears obsolete detail through the ordinary
+availability lifecycle. A post-write-ahead ownership recheck can conservatively count a
+transient refusal as an issued failure; it cannot create a second owner. Repeated durable
+torn-pair failures can now pay one lease/preflight attempt per establishment without issuing
+a generation. There is no added cross-call pacing cap.
+
+For a corrupt operational directory: first stop its known clients/brokers, establish absence
+of lease/model holders, and retain/move only that owned directory under explicit operator
+recovery authority. Reboot selects a new epoch; it does not validate a corrupt record. Do not
+delete unrelated runtime directories, caches or project databases. Diagnostics' Linux
+runtime-derivation label can still say `supplied` for a derived path; inspect the actual path
+rather than treating that known label limitation as a different storage location.
+
+### Support boundary and costs
+
+The recorded CPU surface is **x64/glibc, WSL2 kernel `6.18.33.2-microsoft-standard-WSL2`,
+Bun 1.3.14 and the named upstream compiled OpenCode 1.19.3 input**. Each evidence receipt
+still owns the exact source/gate it tested; this is not a final composed-tree declaration.
+This does not qualify arm64, musl/Alpine, macOS, arbitrary container/LSM defaults or native GPU
+drivers. Linux process custody is weaker than Windows's outer Job Object: it proves exact
+admitted model-owner death, not termination of every possible model-free helper. An
+administrator's global core-policy change during a live broker is outside the qualification.
+The immutable core limit suppresses ordinary file/pipe cores, deliberately preventing native
+worker core-dump debugging; socket core sinks are refused.
+
+Normal costs are one shared CPU model with runtime-selected threads, cold reload after idle,
+bounded record/native checks at establishment and retained per-epoch metadata. Private-source
+launch sets fixed `BUN_RUNTIME_TRANSPILER_CACHE_PATH=0`, so it re-transpiles rather than writing
+a transpiler cache into the selected model root; cold-start cost includes that work. No background
+descendant census, service-manager maintenance or epoch-cleanup worker is added. Measurements
+in CP-stm-093's evidence are warm/development samples, not cold-cache bounds, publication
+Node-API sizes or universal latency/RSS guarantees.
+
+On each failed Linux connect reported as `ENOENT`, the host pays one additional nonblocking
+socket/connect/close. The first such observation lazily compiles a small host-native module;
+there is no measured cold-compile bound. If the queue drained meanwhile, the witness may make
+and immediately close a zero-byte connection. Other aliased kernel errors (for example
+permission/resource failure) withhold repair instead of being mistaken for listener death.
+The publication native-addon/asset qualification must include this host-only witness too.
+
+The explicit existing `embedding_broker_enabled: false` opt-out uses per-window inference,
+with its own model memory and without broker sharing/native-isolation/idle/repair guarantees.
+It is not the Linux default and cannot repair missing runtime/model files or qualify an
+untested platform. Windows jobs, argv/framing and provider policy remain on their Windows
+paths; the send-failure unwind and already-READY/dead fast paths are intentional common
+worker-host correctness fixes, not new Linux frames on Windows.

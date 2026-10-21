@@ -1,6 +1,7 @@
 /** CP-stm-093 B: independent same-Linux, same-composition in-process oracle. */
 import { NomicEmbeddingProvider } from '../../../src/write/embedding-core.js';
 import { locatePublicTestModelCache } from '../public-model-cache.js';
+import { readFileSync } from 'node:fs';
 
 const modelsRoot = locatePublicTestModelCache();
 if (!modelsRoot) throw new Error('explicit public model input required');
@@ -15,5 +16,13 @@ for (const text of documents) scalar.push(bytes(await provider.embedDocument(tex
 const query = bytes(await provider.embedQuery('accessible entrance for a wheelchair'));
 const batch = (await provider.embedDocumentBatch(documents)).map(bytes);
 const singleton = (await provider.embedDocumentBatch([documents[0]!])).map(bytes);
+const warmMs: number[] = [];
+let warmVector = '';
+for (let i = 0; i < 20; i++) {
+  const start = performance.now();
+  warmVector = bytes(await provider.embedDocument('A single accessible route remains available.'));
+  warmMs.push(performance.now() - start);
+}
 console.log(JSON.stringify({ schema: 'cp093.cpu-oracle/1', activeDevice: provider.activeDevice,
-  scalar, query, batch, singleton }));
+  scalar, query, batch, singleton, warm: { text: 'A single accessible route remains available.', warmMs, vector: warmVector,
+    rss: readFileSync('/proc/self/status', 'utf8').split('\n').filter(line => /^(VmRSS|Threads):/.test(line)) } }));

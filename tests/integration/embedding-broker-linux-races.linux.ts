@@ -3,19 +3,25 @@
  * The repair is test-authorized under the real lease, not a new M-3 policy test.
  */
 import { expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { dlopen, FFIType } from 'bun:ffi';
+import { connect, type Socket } from 'node:net';
+import { cc, dlopen, FFIType, ptr } from 'bun:ffi';
+import connectProbeSource from '../fixtures/embedding-broker/linux-connect-errno.c' with { type: 'file' };
 import { BrokerClient, type BrokerClientConfig, type BrokerClientDependencies } from '../../src/embedding/broker/client.js';
 import { AvailabilitySeam } from '../../src/embedding/broker/availability.js';
-import { composeProductionBroker } from '../../src/embedding/broker/production.js';
+import { composeProductionBroker, productionConnect } from '../../src/embedding/broker/production.js';
 import { createBrokerProviders } from '../../src/embedding/broker/provider.js';
 import { LinuxCustody, LinuxChannel } from '../../src/embedding/broker/adapter-linux.js';
 import { acquireLinuxLock, LinuxProcessReference, qualifyLinuxRuntime, readLinuxOwnership,
   readLinuxScope, writePrivateLinuxRecord, type LinuxProcessIdentity, type LinuxOwnership } from '../../src/embedding/broker/linux-ownership.js';
 import { readLinuxIdentity, LINUX_OWNERSHIP_SCHEMA, LINUX_GUARD_POLICY } from '../../src/embedding/broker/linux-ownership.js';
-import { initialGenerations, readGenerations, writeGenerations, writeToken, writeEndpoint } from '../../src/embedding/broker/failure-record.js';
-import { generateToken } from '../../src/embedding/broker/protocol.js';
+import { initialGenerations, readGenerations, readToken, readEndpoint, readSupervisorExit, writeGenerations, writeToken, writeEndpoint } from '../../src/embedding/broker/failure-record.js';
+import { withGenerationPair } from '../../src/embedding/broker/discovery.js';
+import { generateToken, decodeUtf8Strict } from '../../src/embedding/broker/protocol.js';
+import { FrameReader } from '../../src/embedding/broker/framing.js';
+import { parseLinuxGuard, parseLinuxWorkerRelease } from '../../src/embedding/broker/linux-bootstrap.js';
+import { EXIT_WORKER_PROTOCOL } from '../../src/embedding/broker/constants.js';
 import { getCurrentIsolationLayout } from '../isolation/harness.js';
 import { locatePublicTestModelCache } from '../fixtures/public-model-cache.js';
 
@@ -49,8 +55,9 @@ test.skipIf(!modelsRoot || !ordinary)('real worker-only framed guard refusal rea
     expect(before.status).toBe('ok');
     if (before.status === 'ok') expect(before.record.generationsOpened).toBe(1);
     expect(readFileSync(join(dir, 'linux-startup'), 'utf8')).toContain('filter_install');
-    await terminate(dir);
-    await client.close();
+    const exitStart = performance.now();
+    await waitFor(() => state(refusedOwner.supervisor) === 'dead' ? true : null, 25000);
+    const autonomousExitMs = performance.now() - exitStart;
     // Correct ONLY the owned fixture launch input. Same process/client/façades;
     // no counter reset, no sidecar deletion, no negative-cache bypass.
     autoStart.workerEntry = original.deps.autoStart!.workerEntry;
@@ -63,7 +70,7 @@ test.skipIf(!modelsRoot || !ordinary)('real worker-only framed guard refusal rea
     const after = readGenerations(dir);
     expect(after.status).toBe('ok');
     if (after.status === 'ok') expect(after.record).toMatchObject({ generationsOpened: 2, generationsClosed: 1, failureCount: 1 });
-    console.log('CP093 framed refusal recovery', JSON.stringify({ detail, refusedOwner, before, after, metadata: metadata(dir) }));
+    console.log('CP093 framed refusal recovery', JSON.stringify({ detail, refusedOwner, autonomousExitMs, before, after, metadata: metadata(dir) }));
   } finally { await client.close(); await terminate(dir); }
 }, 90000);
 async function waitFor<T>(read: () => T | null, ms = 20000): Promise<T> {
@@ -84,6 +91,66 @@ function state(identity: LinuxProcessIdentity) {
 async function terminate(dir: string) {
   const lease = await waitFor(() => { const l = acquireLinuxLock(dir); return l.status === 'held' ? l : null; }, 6000);
   try { expect(await new LinuxCustody(dir).repair()).toBe(true); } finally { lease.release(); }
+}
+async function checkedRepair(dir: string) {
+  const lease = await waitFor(() => { const l = acquireLinuxLock(dir); return l.status === 'held' ? l : null; }, 6000);
+  const reads: { supervisor: ReturnType<typeof state>; worker: ReturnType<typeof state> | null; last: LinuxOwnership }[] = [];
+  class ObservedCustody extends LinuxCustody {
+    override readOwnership() {
+      const read = super.readOwnership();
+      if (read.status === 'ok') {
+        const supervisor = state(read.record.supervisor), worker = read.record.worker ? state(read.record.worker) : null;
+        reads.push({ supervisor, worker, last: read.record });
+        // Observe the actual adapter callback, not a substitute reread. A stale
+        // snapshot adapter makes only one read; a read-before-kill source fails here.
+        if (reads.length > 1) expect(supervisor).toBe('dead');
+      }
+      return read;
+    }
+  }
+  try {
+    const safe = await new ObservedCustody(dir).repair();
+    expect(safe).toBe(true);
+    expect(reads.length).toBe(2);
+    expect(reads[0].supervisor).toBe('live');
+    return { safe, reads };
+  } finally { lease.release(); }
+}
+function modelMappings(identity: LinuxProcessIdentity) {
+  return [...new Set(readFileSync(`/proc/${identity.pid}/maps`, 'utf8').split('\n')
+    .filter(line => /libonnxruntime\.so|\.onnx(?:\s|$)/.test(line)).map(line => line.trim().split(/\s+/).at(-1)))];
+}
+async function signalOwned(identity: LinuxProcessIdentity, number: number) {
+  const held = capture(identity), native = (await import('../../src/embedding/broker/ffi-linux.js')).linuxNative;
+  const fd = native.openPid(identity.pid);
+  try {
+    expect(fd).toBeGreaterThanOrEqual(0);
+    expect(state(identity)).toBe('live');
+    expect(signal.symbols.pidfd_send_signal(fd, number, null, 0)).toBe(0);
+  } finally { if (fd >= 0) native.close(fd); held.close(); }
+}
+async function vectorFrom(providers: ReturnType<typeof createBrokerProviders>, text = 'A single accessible route remains available.') {
+  const end = performance.now() + 35000;
+  while (performance.now() < end) {
+    const value = await providers.foreground.embedDocument(text);
+    if (value) { expect(value.length).toBe(768); expect(Array.from(value).every(Number.isFinite)).toBe(true); return value; }
+    await Bun.sleep(50);
+  }
+  throw new Error('actual lifecycle vector deadline');
+}
+function actor(directory: string, name: string, options: { base?: string; holdUntil?: string; waitMs?: number } = {}) {
+  const child = Bun.spawn([process.execPath, '--no-env-file', join(import.meta.dir, '../fixtures/embedding-broker/linux-client-actor.ts'),
+    JSON.stringify({ directory, name, ...options })], { env: { ...process.env }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
+  const stdout = new Response(child.stdout).text(), stderr = new Response(child.stderr).text();
+  return { child, async result() {
+    expect(await child.exited).toBe(0);
+    const out = await stdout, err = await stderr;
+    if (err) console.log('CP093 actor stderr', err);
+    return JSON.parse(out.trim()) as { name: string; pid: number; directory: string; spawns: number;
+      leases: { status: string; ms: number }[]; initialElectionLeases: { status: string; ms: number }[];
+      vector: string; nullCalls: number; elapsedMs: number;
+      owner: { status: 'ok'; record: LinuxOwnership }; repair: string[] };
+  }, async close() { if (child.exitCode === null) { child.kill('SIGKILL'); await child.exited; } } };
 }
 function metadata(dir: string) {
   const files: {name:string;kind:string;logical:number;allocated:number}[] = [];
@@ -107,8 +174,8 @@ for (const boundary of ['spawned', 'published', 'released'] as const) {
     const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, `cpu-race-${boundary}-`))).runtimeDirectory;
     writePrivateLinuxRecord(join(dir, 'cp093-race-config'), { boundary }, 1024);
     const availability = new AvailabilitySeam();
-    const client = new BrokerClient({ ...original.config, runtimeDirectory: dir }, { ...original.deps, availability,
-      autoStart: { ...original.deps.autoStart!, supervisorEntry: join(import.meta.dir, '../fixtures/embedding-broker/linux-supervisor-race.ts') } });
+    const autoStart = { ...original.deps.autoStart!, supervisorEntry: join(import.meta.dir, '../fixtures/embedding-broker/linux-supervisor-race.ts') };
+    const client = new BrokerClient({ ...original.config, runtimeDirectory: dir }, { ...original.deps, availability, autoStart });
     await base.composition.client.close();
     const providers = createBrokerProviders(client, availability);
     // Ordinary per-caller patience may initially return null; establishment is shared.
@@ -126,6 +193,8 @@ for (const boundary of ['spawned', 'published', 'released'] as const) {
       const oracle = Buffer.from((await getVector()).buffer).toString('base64');
       initial = snapshot(dir);
       if (!initial.worker) throw new Error('no initial actual CPU worker');
+      const initialMappings = modelMappings(initial.worker);
+      expect(initialMappings.some(path => path?.includes('libonnxruntime.so'))).toBe(true);
       const first = capture(initial.worker);
       const raw = (await import('../../src/embedding/broker/ffi-linux.js')).linuxNative.openPid(initial.worker.pid);
       expect(raw).toBeGreaterThanOrEqual(0);
@@ -141,7 +210,7 @@ for (const boundary of ['spawned', 'published', 'released'] as const) {
       const pending = providers.foreground.embedDocument('Trigger the actual inner replacement.');
       const marker = await waitFor(() => {
         const p = join(dir, 'cp093-race-reached');
-        return existsSync(p) ? JSON.parse(readFileSync(p, 'utf8')) as { boundary: string; child: LinuxProcessIdentity; owner: LinuxOwnership } : null;
+        return existsSync(p) ? JSON.parse(readFileSync(p, 'utf8')) as { boundary: string; child: LinuxProcessIdentity; owner: LinuxOwnership; modelMappings: string[] } : null;
       });
       b = marker.child;
       expect(marker.boundary).toBe(boundary);
@@ -149,13 +218,15 @@ for (const boundary of ['spawned', 'published', 'released'] as const) {
       expect(b.pid).not.toBe(initial.worker.pid);
       if (boundary === 'spawned') expect(marker.owner.worker).toEqual(initial.worker);
       else expect(marker.owner.worker?.pid).toBe(b.pid);
+      if (boundary !== 'released') expect(marker.modelMappings).toEqual([]);
       await waitFor(() => /^State:\s+T\s/m.test(readFileSync(`/proc/${initial!.supervisor.pid}/status`, 'utf8')) ? true : null);
-      await terminate(dir);
+      expect(state(initial.supervisor)).toBe('live'); // confusable wrong-order case is genuinely live
+      const repair = await checkedRepair(dir);
       expect(state(initial.supervisor)).toBe('dead');
-      await waitFor(() => state(b!) === 'dead' ? true : null);
-      await pending;
+      const childAtReturn = state(b);
+      if (boundary !== 'spawned') expect(childAtReturn).toBe('dead'); // no extra wait masks the gate
+      else if (childAtReturn === 'live') expect(modelMappings(b)).toEqual([]);
       // A fresh borrower uses the default product entry, not the pause fixture.
-      await client.close();
       const resumed = new BrokerClient({ ...original.config, runtimeDirectory: dir }, { ...original.deps,
         availability: new AvailabilitySeam() });
       const nextProviders = createBrokerProviders(resumed, new AvailabilitySeam());
@@ -166,15 +237,20 @@ for (const boundary of ['spawned', 'published', 'released'] as const) {
         expect(next).not.toBeNull();
         expect(Buffer.from(next!.buffer).toString('base64')).toBe(oracle);
         const successor = snapshot(dir);
+        const childAtSuccessor = state(b!);
+        if (boundary === 'spawned' && childAtSuccessor === 'live') expect(modelMappings(b!)).toEqual([]);
         expect(successor.supervisorGeneration).toBe(initial.supervisorGeneration + 1);
         expect(successor.worker?.pid).not.toBe(b.pid);
+        expect(modelMappings(successor.worker!).some(path => path?.includes('libonnxruntime.so'))).toBe(true);
         const generations = readGenerations(dir);
         expect(generations.status).toBe('ok');
         if (generations.status === 'ok') {
           expect(generations.record.failureCount).toBe(1);
           expect(generations.record.generationsClosed).toBe(initial.supervisorGeneration);
         }
-        console.log('CP093 replacement race', JSON.stringify({ boundary, initial, lastPossible: marker, successor, generations, metadata: metadata(dir) }));
+        await pending;
+        console.log('CP093 replacement race', JSON.stringify({ boundary, initial, initialMappings, lastPossible: marker,
+          repair, childAtReturn, childAtSuccessor, successor, generations, metadata: metadata(dir) }));
       } finally { await resumed.close(); }
     } finally { await client.close(); await terminate(dir); }
   }, 120000);
@@ -249,4 +325,457 @@ test.skipIf(!modelsRoot || !ordinary)('committed live startup beyond caller3s/po
     expect(readGenerations(dir)).toEqual(counts);
     console.log('CP093 slow live startup', JSON.stringify({ firstMs, vectorMs: performance.now() - start, counts, metadata: metadata(dir) }));
   } finally { await client.close(); await terminate(dir); }
+}, 60000);
+
+for (const boundary of ['retired', 'retired-alive'] as const) test.skipIf(!modelsRoot || !ordinary)(
+  `actual retirement ${boundary}: certificate survives producer/elector crash and ordinary client recovers once`, async () => {
+    const base = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
+    if (!base.ok) throw new Error('retirement base refused');
+    const original = base.composition.client as unknown as { config: BrokerClientConfig; deps: BrokerClientDependencies };
+    const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'actual-retire-'))).runtimeDirectory;
+    writePrivateLinuxRecord(join(dir, 'cp093-race-config'), { boundary }, 1024);
+    const availability = new AvailabilitySeam();
+    const autoStart = { ...original.deps.autoStart!, supervisorEntry: join(import.meta.dir, '../fixtures/embedding-broker/linux-supervisor-race.ts') };
+    const client = new BrokerClient({ ...original.config, runtimeDirectory: dir }, { ...original.deps, availability, autoStart });
+    await base.composition.client.close();
+    const providers = createBrokerProviders(client, availability);
+    let prior: LinuxOwnership | null = null;
+    try {
+      const originalVector = Buffer.from((await vectorFrom(providers)).buffer).toString('base64');
+      prior = snapshot(dir);
+      expect(prior.worker).not.toBeNull();
+      const produced = await waitFor(() => {
+        const p = join(dir, 'cp093-retirement');
+        return existsSync(p) ? JSON.parse(readFileSync(p, 'utf8')) : null;
+      }, 25000);
+      const retired = snapshot(dir), retained = metadata(dir);
+      expect(retired).toMatchObject({ phase: 'retired', worker: null, workerAttempt: null });
+      expect(retired.supervisor).toEqual(prior.supervisor);
+      expect(state(prior.worker!)).toBe('dead');
+      expect(state(prior.supervisor)).toBe('live');
+      let electorObservation: unknown = null;
+      if (boundary === 'retired') {
+        expect(produced.point).toBe('certificate-before-marker');
+        expect(readSupervisorExit(dir).status).toBe('absent');
+        const held = acquireLinuxLock(dir);
+        if (held.status === 'held') held.release();
+        expect(held.status).toBe('contended'); // real producer still owns retirement lease
+        const owner = capture(prior.supervisor);
+        try { expect(await owner.terminate(5000)).not.toBeNull(); } finally { owner.close(); }
+        expect(state(prior.supervisor)).toBe('dead');
+      } else {
+        expect(produced.point).toBe('complete-before-process-exit');
+        expect(readSupervisorExit(dir).status).toBe('ok');
+        expect(readToken(dir).status).toBe('absent');
+        expect(readEndpoint(dir).status).toBe('absent');
+        const countsBefore = readGenerations(dir);
+        const elector = Bun.spawn([process.execPath, '--no-env-file', join(import.meta.dir, '../fixtures/embedding-broker/linux-elector-crash.ts'), dir],
+          { env: { ...process.env }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
+        const text = new Response(elector.stderr).text();
+        try {
+          const atToken = await waitFor(() => {
+            const p = join(dir, 'cp093-elector-token');
+            return existsSync(p) ? JSON.parse(readFileSync(p, 'utf8')) as { elector: LinuxProcessIdentity } : null;
+          });
+          await waitFor(() => /^State:\s+T\s/m.test(readFileSync(`/proc/${elector.pid}/status`, 'utf8')) ? true : null);
+          expect(readToken(dir).status).toBe('ok');
+          expect(readEndpoint(dir).status).toBe('absent');
+          expect(readSupervisorExit(dir).status).toBe('absent');
+          expect(readGenerations(dir)).toEqual(countsBefore); // no new write-ahead/owner/C
+          expect(snapshot(dir)).toEqual(retired);
+          expect(modelMappings(atToken.elector)).toEqual([]);
+          const owner = capture(atToken.elector);
+          try { expect(await owner.terminate(5000)).not.toBeNull(); } finally { owner.close(); }
+          await elector.exited;
+          electorObservation = { ...atToken, exit: await elector.exited, stderr: await text, countsBefore };
+          expect(state(prior.supervisor)).toBe('live'); // no exit-wait dependency
+        } finally { if (elector.exitCode === null) { elector.kill('SIGKILL'); await elector.exited; } }
+      }
+      autoStart.supervisorEntry = original.deps.autoStart!.supervisorEntry;
+      const successorVector = await vectorFrom(providers);
+      expect(Buffer.from(successorVector.buffer).toString('base64')).toBe(originalVector);
+      const successor = snapshot(dir), counts = readGenerations(dir);
+      expect(successor.supervisorGeneration).toBe(prior.supervisorGeneration + 1);
+      expect(counts.status).toBe('ok');
+      if (counts.status === 'ok') expect(counts.record).toMatchObject({ generationsOpened: 2, generationsClosed: 1, failureCount: 1 });
+      await vectorFrom(providers);
+      expect(readGenerations(dir)).toEqual(counts); // reconciliation is not charged twice
+      let late: unknown = null;
+      if (boundary === 'retired-alive') {
+        writePrivateLinuxRecord(join(dir, 'cp093-late-request'), { after: successor.supervisorGeneration }, 1024);
+        late = await waitFor(() => existsSync(join(dir, 'cp093-late-result')) ? JSON.parse(readFileSync(join(dir, 'cp093-late-result'), 'utf8')) : null);
+        expect(late).toEqual({ attemptRefused: true, sharedUnchanged: true });
+        expect(snapshot(dir)).toEqual(successor);
+        expect(readGenerations(dir)).toEqual(counts);
+      }
+      console.log('CP093 actual retirement recovery', JSON.stringify({ boundary, prior, produced, retired, retained, electorObservation, successor, counts, late }));
+    } finally {
+      await client.close(); await terminate(dir);
+      if (prior && state(prior.supervisor) === 'live') {
+        const owner = capture(prior.supervisor);
+        try { expect(await owner.terminate(5000)).not.toBeNull(); } finally { owner.close(); }
+      }
+    }
+  }, 90000);
+
+test.skipIf(!modelsRoot || !ordinary)('slow admitted worker READY behind a live endpoint outlasts the actual starting verdict without failure or reissuance', async () => {
+  const base = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
+  if (!base.ok) throw new Error('slow worker base refused');
+  const original = base.composition.client as unknown as { config: BrokerClientConfig; deps: BrokerClientDependencies };
+  const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'slow-model-ready-'))).runtimeDirectory;
+  writePrivateLinuxRecord(join(dir, 'cp093-race-config'), { boundary: 'slow-worker' }, 1024);
+  const availability = new AvailabilitySeam();
+  const client = new BrokerClient({ ...original.config, runtimeDirectory: dir }, { ...original.deps, availability,
+    autoStart: { ...original.deps.autoStart!, supervisorEntry: join(import.meta.dir, '../fixtures/embedding-broker/linux-supervisor-race.ts') } });
+  await base.composition.client.close();
+  const observed = client as unknown as { establishOnce(): Promise<{ status: string; reason?: string }>;
+    discoverOnce(attempt: unknown): Promise<{ status: string; health?: { state: string } }> };
+  const establish = observed.establishOnce.bind(client), discover = observed.discoverOnce.bind(client);
+  const start = performance.now(), verdicts: unknown[] = [], discoveries: { status: string; state?: string }[] = [];
+  observed.establishOnce = async () => { const value = await establish();
+    verdicts.push({ value: { status: value.status, reason: value.reason }, ms: performance.now() - start }); return value; };
+  observed.discoverOnce = async attempt => { const value = await discover(attempt); discoveries.push({ status: value.status, state: value.health?.state }); return value; };
+  const providers = createBrokerProviders(client, availability);
+  try {
+    expect(await providers.foreground.embedDocument('Slow model loading is not death.')).toBeNull();
+    const callerMs = performance.now() - start;
+    expect(callerMs).toBeGreaterThanOrEqual(2500);
+    const waiting = snapshot(dir), counts = readGenerations(dir);
+    expect(waiting.worker).not.toBeNull();
+    expect(waiting.phase).toBe('admitting');
+    await waitFor(() => /^State:\s+T\s/m.test(readFileSync(`/proc/${waiting.worker!.pid}/status`, 'utf8')) ? true : null);
+    expect(modelMappings(waiting.worker!)).toEqual([]);
+    expect(discoveries.some(value => value.status === 'not_ready' && value.state === 'starting')).toBe(true);
+    await waitFor(() => verdicts.length ? true : null, 15000);
+    expect(verdicts[0]).toMatchObject({ value: { status: 'refused', reason: 'unavailable' } });
+    expect((verdicts[0] as { ms: number }).ms).toBeGreaterThanOrEqual(10000);
+    expect(state(waiting.supervisor)).toBe('live');
+    expect(state(waiting.worker!)).toBe('live');
+    expect(readGenerations(dir)).toEqual(counts);
+    if (counts.status === 'ok') expect(counts.record).toMatchObject({ generationsOpened: 1, generationsClosed: 0, failureCount: 0 });
+    await signalOwned(waiting.worker!, 18);
+    expect(await vectorFrom(providers)).not.toBeNull();
+    expect(snapshot(dir).supervisor).toEqual(waiting.supervisor);
+    expect(snapshot(dir).worker).toEqual(waiting.worker);
+    expect(readGenerations(dir)).toEqual(counts);
+    console.log('CP093 actual slow READY', JSON.stringify({ callerMs, verdicts, discoveries, waiting, counts, vectorMs: performance.now() - start }));
+  } finally { await client.close(); await terminate(dir); }
+}, 60000);
+
+test.skipIf(!ordinary)('actual backend repair kills a live recorded model-free worker independently of PDEATHSIG', async () => {
+  const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'repair-live-worker-'))).runtimeDirectory;
+  const child = () => Bun.spawn([process.execPath, '--no-env-file', '-e', 'setInterval(()=>{},1000)'],
+    { env: { ...process.env }, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
+  const supervisor = child(), worker = child(); // independent actual children, intentionally no parent-death link
+  try {
+    const parent = readLinuxIdentity(supervisor.pid, scope), admitted = readLinuxIdentity(worker.pid, scope);
+    if (!parent || !admitted) throw new Error('owned model-free identities absent');
+    const custody = new LinuxCustody(dir);
+    writePrivateLinuxRecord(join(dir, 'linux-ownership'), { ...scope, schema: LINUX_OWNERSHIP_SCHEMA, platform: 'linux', realmId: custody.realmId,
+      supervisor: parent, supervisorGeneration: 1, endpoint: new LinuxChannel(custody).freshEndpointName(),
+      worker: { ...admitted, generation: 'a'.repeat(32) }, workerAttempt: null, socketIdentity: null,
+      guardPolicy: LINUX_GUARD_POLICY, phase: 'serving' }, 4096);
+    const repair = await checkedRepair(dir);
+    expect(repair.reads[1].worker).toBe('live'); // killing S could not already kill W
+    expect(state(parent)).toBe('dead');
+    expect(state(admitted)).toBe('dead');
+    console.log('CP093 independent worker termination', JSON.stringify(repair));
+  } finally {
+    for (const proc of [supervisor, worker]) if (proc.exitCode === null) { proc.kill('SIGKILL'); await proc.exited; }
+  }
+}, 20000);
+
+test.skipIf(!ordinary || !process.env.SAMS_TEST_COMPILED_OPENCODE)('owned compiled Linux host executes the actual native connect witness in Bun mode', async () => {
+  const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'witness-compiled-'))).runtimeDirectory;
+  const endpoint = new LinuxChannel(new LinuxCustody(dir)).freshEndpointName();
+  const executable = process.env.SAMS_TEST_COMPILED_OPENCODE!;
+  const child = Bun.spawn([executable, '--conditions=browser', '--no-env-file', join(import.meta.dir, '../fixtures/embedding-broker/linux-connect-compiled.ts'), endpoint],
+    { env: { ...process.env, BUN_BE_BUN: '1' }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
+  const out = new Response(child.stdout).text(), err = new Response(child.stderr).text();
+  expect(await child.exited, await err).toBe(0);
+  const receipt = JSON.parse(await out); expect(receipt.code).toBe('ENOENT');
+  expect(receipt.executable).toBe(realpathSync(executable));
+  console.log('CP093 compiled witness', JSON.stringify(receipt));
+}, 15000);
+
+test.skipIf(!ordinary)('transient host witness compile failure is typed and retries in the same process', async () => {
+  const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'witness-retry-'))).runtimeDirectory;
+  const endpoint = new LinuxChannel(new LinuxCustody(dir)).freshEndpointName();
+  const child = Bun.spawn([process.execPath, '--no-env-file', join(import.meta.dir, '../fixtures/embedding-broker/linux-connect-transient.ts'), endpoint],
+    { env: { ...process.env }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
+  const out = new Response(child.stdout).text(), err = new Response(child.stderr).text();
+  expect(await child.exited, await err).toBe(0);
+  const receipt = JSON.parse(await out); expect(receipt.codes).toEqual(['ENOSYS', 'ENOENT', 'ENOENT']);
+  expect(receipt.witnessCompiles).toBe(2); console.log('CP093 transient witness', JSON.stringify(receipt));
+}, 15000);
+
+test.skipIf(!ordinary)('real Bun Unix backlog error shape differs from proved dead-listener refusal', async () => {
+  const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'unix-backlog-'))).runtimeDirectory;
+  const endpoint = new LinuxChannel(new LinuxCustody(dir)).freshEndpointName();
+  const nativeProbe = cc({ source: connectProbeSource, flags: ['-nostdlib'],
+    symbols: { cp093_connect_errno: { args: [FFIType.ptr], returns: FFIType.i32 } } });
+  const pathBytes = Buffer.from(`${endpoint}\0`);
+  const server = Bun.spawn([process.execPath, '--no-env-file', join(import.meta.dir, '../fixtures/embedding-broker/linux-channel-backlog.ts'), dir, endpoint],
+    { env: { ...process.env }, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
+  const open: Socket[] = [];
+  const attempt = () => new Promise<{ status: string; code?: string; errno?: number; syscall?: string }>(resolve => {
+    const socket = connect(endpoint);
+    let done = false;
+    const finish = (value: { status: string; code?: string; errno?: number; syscall?: string }) => {
+      if (done) return;
+      done = true; clearTimeout(timer);
+      if (value.status !== 'connected') socket.destroy();
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish({ status: 'deadline' }), 200);
+    socket.once('connect', () => { open.push(socket); finish({ status: 'connected' }); });
+    socket.once('error', error => { const typed = error as NodeJS.ErrnoException; finish({ status: 'error', code: typed.code, errno: typed.errno, syscall: typed.syscall }); });
+  });
+  try {
+    const ready = await waitFor(() => existsSync(join(dir, 'cp093-backlog-ready')) ? JSON.parse(readFileSync(join(dir, 'cp093-backlog-ready'), 'utf8')) : null);
+    await signalOwned(ready.self, 19);
+    await waitFor(() => /^State:\s+T\s/m.test(readFileSync(`/proc/${server.pid}/status`, 'utf8')) ? true : null);
+    const attempts = [], pathChecks = [];
+    for (let i = 0; i < 6; i++) {
+      const before = existsSync(endpoint), nativeBefore = i >= 2 ? nativeProbe.symbols.cp093_connect_errno(ptr(pathBytes)) : null;
+      const outcome = await attempt(); attempts.push(outcome);
+      pathChecks.push({ before, nativeBefore, after: existsSync(endpoint) });
+      if (outcome.status !== 'connected') break;
+    }
+    const productionError = async () => { try { const socket = await productionConnect(endpoint); socket.destroy(); return 'unexpected_connection'; }
+      catch (error) { return (error as NodeJS.ErrnoException).code; } };
+    const saturated = attempts.at(-1), kernelSaturated = pathChecks.at(-1)?.nativeBefore;
+    const classifiedBacklog = await productionError();
+    expect(state(ready.self)).toBe('live');
+    for (const socket of open) socket.destroy();
+    const held = capture(ready.self);
+    try { expect(await held.terminate(5000)).not.toBeNull(); } finally { held.close(); }
+    const nativeDead = nativeProbe.symbols.cp093_connect_errno(ptr(pathBytes)), dead = await attempt();
+    const classifiedDead = await productionError();
+    renameSync(endpoint, `${endpoint}.retained`); // exact dead test listener; retain its inode, exercise actual absence
+    const nativeAbsent = nativeProbe.symbols.cp093_connect_errno(ptr(pathBytes)), classifiedAbsent = await productionError();
+    const { linuxConnectIsUnreachable } = await import('../../src/embedding/broker/ffi-linux-connect.js');
+    expect(linuxConnectIsUnreachable('relative')).toBe(false);
+    expect(linuxConnectIsUnreachable('/bad\0path')).toBe(false);
+    expect(linuxConnectIsUnreachable(`/${'x'.repeat(108)}`)).toBe(false);
+    await Bun.sleep(20); // socket-error destruction settles before the independent descriptor census
+    const fdCount = () => readdirSync('/proc/self/fd').length, before = fdCount();
+    const positiveFd = openSync(join(dir, 'cp093-backlog-ready'), 'r');
+    expect(fdCount()).toBe(before + 1); closeSync(positiveFd); expect(fdCount()).toBe(before);
+    for (let i = 0; i < 128; i++) expect(linuxConnectIsUnreachable(endpoint)).toBe(true);
+    expect(fdCount()).toBe(before);
+    console.log('CP093 backlog saturation sample', JSON.stringify({ connected: attempts.filter(x => x.status === 'connected').length,
+      saturated, pathChecks, nativeDead, dead, classifiedBacklog, classifiedDead, nativeAbsent, classifiedAbsent,
+      probeDescriptorChecks: 128, descriptorsBefore: before, descriptorsAfter: fdCount() }));
+    expect(attempts.some(x => x.status === 'connected')).toBe(true);
+    expect(kernelSaturated).toBe(-11);
+    expect(saturated).toMatchObject({ status: 'error', code: 'ENOENT' }); // pinned Bun's actual alias
+    expect(classifiedBacklog).toBe('EAGAIN'); // existing client classifies non-observation, no M3
+    expect(state(ready.self)).toBe('dead');
+    expect(dead.status).toBe('error');
+    expect(nativeDead).toBe(-111);
+    expect(dead).toMatchObject({ status: 'error', code: 'ENOENT' });
+    expect(classifiedDead).toBe('ENOENT'); // distinct kernel refusal remains repair-eligible
+    expect(nativeAbsent).toBe(-2); expect(classifiedAbsent).toBe('ENOENT');
+    console.log('CP093 actual Unix backlog shape', JSON.stringify({ connected: attempts.filter(x => x.status === 'connected').length, saturated: attempts.at(-1), dead }));
+  } finally {
+    for (const socket of open) socket.destroy();
+    if (server.exitCode === null) { server.kill('SIGKILL'); await server.exited; }
+  }
+}, 20000);
+
+for (const scenario of ['live-owner', 'unknown-owner', 'corrupt-generations', 'malformed-token'] as const) {
+  test.skipIf(!modelsRoot || !ordinary)(`partial-pair ingress preserves ${scenario} without rotation or counter writes`, async () => {
+    const base = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
+    if (!base.ok) throw new Error('partial-pair control base refused');
+    const original = base.composition.client as unknown as { config: BrokerClientConfig; deps: BrokerClientDependencies };
+    const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'partial-negative-'))).runtimeDirectory;
+    const custody = new LinuxCustody(dir), self = readLinuxIdentity(process.pid, scope)!;
+    const supervisor = scenario === 'unknown-owner' ? { ...self, startTicks: String(BigInt(self.startTicks) + 1n) } : self;
+    writePrivateLinuxRecord(join(dir, 'linux-ownership'), { ...scope, schema: LINUX_OWNERSHIP_SCHEMA, platform: 'linux', realmId: custody.realmId,
+      supervisor, supervisorGeneration: 1, endpoint: new LinuxChannel(custody).freshEndpointName(),
+      worker: null, workerAttempt: null, socketIdentity: null, guardPolicy: LINUX_GUARD_POLICY,
+      phase: scenario === 'live-owner' || scenario === 'unknown-owner' ? 'admitting' : 'retired' }, 4096);
+    writeGenerations(dir, { ...initialGenerations(), generationsOpened: 1 });
+    writeToken(dir, generateToken());
+    if (scenario === 'corrupt-generations') writePrivateLinuxRecord(join(dir, 'generations'), { schema: 'wrong-counter-schema' }, 1024);
+    if (scenario === 'malformed-token') writePrivateLinuxRecord(join(dir, 'token'), { schema: 'wrong-token-schema' }, 1024);
+    const names = ['linux-ownership', 'generations', 'token'], before = names.map(name => readFileSync(join(dir, name), 'utf8'));
+    const availability = new AvailabilitySeam();
+    const client = new BrokerClient({ ...original.config, runtimeDirectory: dir }, { ...original.deps, availability });
+    await base.composition.client.close();
+    try {
+      expect(await createBrokerProviders(client, availability).foreground.embedDocument('No authority to overwrite uncertain ownership.')).toBeNull();
+      await (client as unknown as { establishment: { promise: Promise<unknown> } | null }).establishment?.promise;
+      expect(names.map(name => readFileSync(join(dir, name), 'utf8'))).toEqual(before);
+      expect(readEndpoint(dir).status).toBe('absent');
+      expect(state(self)).toBe('live');
+      console.log('CP093 partial-pair negative', JSON.stringify({ scenario, counts: readGenerations(dir), detail: client.startup_detail }));
+    } finally { await client.close(); } // synthetic live owner is this process, never authorize cleanup to kill it
+  }, 20000);
+}
+
+for (const wait of ['short', 'long'] as const) test.skipIf(!modelsRoot || !ordinary)(
+  `real cold founders ${wait} lease wait and canonical alias share one worker after founder exit`, async () => {
+    const root = mkdtempSync(join(getCurrentIsolationLayout().temp, 'founders-')), parent = join(root, 'real');
+    mkdirSync(parent, { mode: 0o700 });
+    const base = join(parent, 'records'), dir = qualifyLinuxRuntime(base).runtimeDirectory;
+    const alias = join(root, 'alias-parent'); symlinkSync(parent, alias, 'dir');
+    const aliasBase = join(alias, 'records');
+    const winner = actor(dir, 'winner', { base, holdUntil: wait === 'short' ? 'cp093-loser-waited' : 'cp093-loser-contended' });
+    let loser: ReturnType<typeof actor> | null = null;
+    try {
+      await waitFor(() => existsSync(join(dir, 'cp093-winner-lease')) ? true : null);
+      expect(readGenerations(dir).status).toBe('absent');
+      loser = actor(dir, 'loser', { base: aliasBase, waitMs: wait === 'short' ? 150 : 5000 });
+      const [first, second] = await Promise.all([winner.result(), loser.result()]);
+      expect(first.spawns).toBe(1);
+      expect(second.spawns).toBe(0);
+      expect(first.owner.status).toBe('ok'); expect(second.owner.status).toBe('ok');
+      expect(first.owner.record.supervisor).toEqual(second.owner.record.supervisor);
+      expect(first.owner.record.worker).toEqual(second.owner.record.worker);
+      expect(first.vector).toBe(second.vector);
+      expect(second.directory).toBe(dir);
+      expect(second.initialElectionLeases[0]?.status).toBe('lease_contended');
+      expect(second.initialElectionLeases.some((x: { status: string }) => x.status === 'held')).toBe(wait === 'long');
+      const counts = readGenerations(dir);
+      if (counts.status !== 'ok') throw new Error('founder counts missing');
+      expect(counts.record).toMatchObject({ generationsOpened: 1, generationsClosed: 0, failureCount: 0 });
+      // Both founding clients have really exited. A new independent borrower
+      // gets the same admitted CPU owner, not merely an endpoint-file match.
+      const borrower = actor(dir, 'borrower', { base: aliasBase });
+      try {
+        const third = await borrower.result();
+        expect(third.spawns).toBe(0);
+        expect(third.owner.record.worker).toEqual(first.owner.record.worker);
+        expect(third.vector).toBe(first.vector);
+        expect(readGenerations(dir)).toEqual(counts);
+        console.log('CP093 real founders', JSON.stringify({ wait, first, second, third, counts }));
+      } finally { await borrower.close(); }
+    } finally { await winner.close(); await loser?.close(); await terminate(dir); }
+  }, 90000);
+
+test.skipIf(!modelsRoot || !ordinary)('two real repair clients authorize one M3 kill and sole successor vector', async () => {
+  const base = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
+  if (!base.ok) throw new Error('repair contention base refused');
+  const original = base.composition.client as unknown as { config: BrokerClientConfig; deps: BrokerClientDependencies };
+  const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'repair-clients-'))).runtimeDirectory;
+  const availability = new AvailabilitySeam();
+  const client = new BrokerClient({ ...original.config, runtimeDirectory: dir }, { ...original.deps, availability });
+  await base.composition.client.close();
+  const providers = createBrokerProviders(client, availability);
+  let left: ReturnType<typeof actor> | null = null, right: ReturnType<typeof actor> | null = null;
+  try {
+    const oracle = Buffer.from((await vectorFrom(providers)).buffer).toString('base64'), prior = snapshot(dir);
+    await client.close();
+    await signalOwned(prior.supervisor, 19);
+    await waitFor(() => /^State:\s+T\s/m.test(readFileSync(`/proc/${prior.supervisor.pid}/status`, 'utf8')) ? true : null);
+    left = actor(dir, 'left'); right = actor(dir, 'right');
+    const results = await Promise.all([left.result(), right.result()]);
+    expect(results.reduce((n, r) => n + r.spawns, 0)).toBe(1);
+    expect(results.filter(r => r.repair.includes('repair_tree_terminated')).length).toBe(1);
+    expect(results.filter(r => r.repair.includes('repair_successor_elected')).length).toBe(1);
+    expect(results[0].owner.record.worker).toEqual(results[1].owner.record.worker);
+    expect(results.map(r => r.vector)).toEqual([oracle, oracle]);
+    expect(state(prior.supervisor)).toBe('dead');
+    expect(state(prior.worker!)).toBe('dead');
+    const counts = readGenerations(dir);
+    if (counts.status !== 'ok') throw new Error('repair contention counts missing');
+    expect(counts.record).toMatchObject({ generationsOpened: 2, generationsClosed: 1, failureCount: 1 });
+    console.log('CP093 real repair contenders', JSON.stringify({ prior, results, counts }));
+  } finally { await client.close(); await left?.close(); await right?.close(); await terminate(dir); }
+}, 90000);
+
+test.skipIf(!modelsRoot || !ordinary)('pre-filter helper receives copied real GO but actual worker entry rejects it before model import', async () => {
+  const base = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
+  if (!base.ok) throw new Error('copied GO base refused');
+  const original = base.composition.client as unknown as { config: BrokerClientConfig; deps: BrokerClientDependencies };
+  const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'copied-go-'))).runtimeDirectory;
+  const availability = new AvailabilitySeam();
+  const client = new BrokerClient({ ...original.config, runtimeDirectory: dir }, { ...original.deps, availability,
+    autoStart: { ...original.deps.autoStart!, workerEntry: join(import.meta.dir, '../fixtures/embedding-broker/linux-worker-copied-go.ts') } });
+  await base.composition.client.close();
+  let helper: LinuxProcessIdentity | null = null;
+  try {
+    expect(await vectorFrom(createBrokerProviders(client, availability))).not.toBeNull();
+    const prefix = join(dir, 'run/tmp/cp093-helper');
+    const copied = JSON.parse(readFileSync(`${prefix}-copied`, 'utf8'));
+    helper = copied.helper;
+    const copiedFrames = new FrameReader('request'); copiedFrames.push(Buffer.from(copied.releaseBase64, 'base64'));
+    const copiedFrame = copiedFrames.drain();
+    expect(copiedFrame.length).toBe(1);
+    const permissionText = decodeUtf8Strict(copiedFrame[0].jsonBytes);
+    expect(permissionText.ok).toBe(true);
+    if (permissionText.ok) expect(parseLinuxWorkerRelease(permissionText.value)).toMatchObject({ worker: copied.intended });
+    const outcome = await waitFor(() => {
+      if (existsSync(`${prefix}-result`)) return { result: JSON.parse(readFileSync(`${prefix}-result`, 'utf8')), modelOwnerDetected: false };
+      if (state(helper!) === 'live' && modelMappings(helper!).some(path => path?.includes('libonnxruntime.so'))) return { result: null, modelOwnerDetected: true };
+      return null;
+    }, 6000);
+    expect(outcome.modelOwnerDetected, 'copied-GO helper became an uncovered live model owner').toBe(false);
+    const result = outcome.result;
+    if (!result) throw new Error('no helper refusal result');
+    expect(copied.helper.pid).not.toBe(copied.intended.pid);
+    expect(copied.beforeGoMappings).toEqual([]);
+    expect(result.code).toBe(EXIT_WORKER_PROTOCOL);
+    expect(state(helper!)).toBe('dead');
+    const frames = new FrameReader('response'); frames.push(Buffer.from(result.stdoutBase64, 'base64'));
+    const parsed = frames.drain();
+    expect(parsed.length).toBe(1); // guarded ACK only; no READY, profile or vector
+    const text = decodeUtf8Strict(parsed[0].jsonBytes);
+    expect(text.ok).toBe(true);
+    if (text.ok) expect(parseLinuxGuard(text.value)).toMatchObject({ type: 'guarded', pid: helper!.pid });
+    const owner = snapshot(dir);
+    expect(owner.worker?.pid).toBe(copied.intended.pid);
+    expect(modelMappings(owner.worker!).some(path => path?.includes('libonnxruntime.so'))).toBe(true);
+    console.log('CP093 actual copied GO', JSON.stringify({ copied, result, owner }));
+  } finally {
+    await client.close(); await terminate(dir);
+    if (helper && state(helper) === 'live') { const held = capture(helper); try { expect(await held.terminate(5000)).not.toBeNull(); } finally { held.close(); } }
+    if (helper) expect(state(helper)).toBe('dead');
+  }
+}, 60000);
+
+test.skipIf(!modelsRoot || !ordinary)('explicit preload positive and ambient global-config/private-launch negatives retain the pre-import boundary', async () => {
+  const root = mkdtempSync(join(getCurrentIsolationLayout().temp, 'global-preload-'));
+  const fakeHome = join(root, 'home'), config = join(root, 'config'), sentinel = join(root, 'preload-seen');
+  mkdirSync(fakeHome, { mode: 0o700 }); mkdirSync(config, { mode: 0o700 });
+  const preload = join(root, 'preload.ts');
+  writeFileSync(preload, `import { appendFileSync } from 'node:fs'; appendFileSync(${JSON.stringify(sentinel)}, 'seen\\n');\n`, { mode: 0o600 });
+  writeFileSync(join(fakeHome, '.bunfig.toml'), `preload = [${JSON.stringify(preload)}]\n`, { mode: 0o600 });
+  writeFileSync(join(config, '.bunfig.toml'), `preload = [${JSON.stringify(preload)}]\n`, { mode: 0o600 });
+  const controlScript = join(root, 'control.ts'); writeFileSync(controlScript, 'process.exit(0);\n', { mode: 0o600 });
+  const oldHome = process.env.HOME, oldConfig = process.env.XDG_CONFIG_HOME;
+  const base = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
+  if (!base.ok) throw new Error('preload base refused');
+  const original = base.composition.client as unknown as { config: BrokerClientConfig; deps: BrokerClientDependencies };
+  const dir = qualifyLinuxRuntime(join(root, 'records')).runtimeDirectory;
+  const availability = new AvailabilitySeam();
+  const client = new BrokerClient({ ...original.config, runtimeDirectory: dir }, { ...original.deps, availability });
+  await base.composition.client.close();
+  try {
+    process.env.HOME = fakeHome; process.env.XDG_CONFIG_HOME = config;
+    const control = Bun.spawn([process.execPath, '--conditions=browser', '--no-env-file', '--preload', preload, controlScript],
+      { env: { ...process.env }, cwd: root, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
+    const error = new Response(control.stderr).text();
+    expect(await control.exited).toBe(0);
+    expect(await error).toBe('');
+    expect(existsSync(sentinel)).toBe(true); // the harmless marker itself really executes
+    const before = readFileSync(sentinel, 'utf8');
+    const globalOnly = Bun.spawn([process.execPath, '--conditions=browser', '--no-env-file', controlScript],
+      { env: { ...process.env }, cwd: root, stdin: 'ignore', stdout: 'ignore', stderr: 'pipe' });
+    const globalError = new Response(globalOnly.stderr).text();
+    expect(await globalOnly.exited).toBe(0); expect(await globalError).toBe('');
+    // Pinned Bun's runtime does not read the package-manager global bunfig as a
+    // preload source. Do not manufacture a global-config positive it lacks.
+    expect(readFileSync(sentinel, 'utf8')).toBe(before);
+    expect(await vectorFrom(createBrokerProviders(client, availability))).not.toBeNull();
+    expect(readFileSync(sentinel, 'utf8')).toBe(before);
+    console.log('CP093 preload controls', JSON.stringify({ explicitControl: before, globalOnly: before,
+      product: readFileSync(sentinel, 'utf8'), scope: 'global runtime preload premise does not apply to this pinned launch', owner: snapshot(dir) }));
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+    if (oldConfig === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = oldConfig;
+    await client.close(); await terminate(dir);
+  }
 }, 60000);

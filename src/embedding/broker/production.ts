@@ -323,7 +323,10 @@ function reconstructExpectedProfile(
 type BrokerSocket = Awaited<ReturnType<BrokerClientDependencies['connect']>>;
 
 /**
- * The first production `connect` in `src/` — a plain `net.connect` to the named pipe.
+ * The production transport is net.connect. Linux additionally witnesses an
+ * ambiguous ENOENT before making it repair-eligible: Bun 1.3.14 aliases a full
+ * Unix backlog and a dead listener to that same code. A host-only nonblocking
+ * kernel probe distinguishes them without sending content or loading a model.
  *
  * **Deliberately unbounded here.** The connect timeout is the client's own
  * (`BrokerClient.connectWithin`, bounded at `handshakeTimeoutMs ?? HANDSHAKE_DEADLINE_MS`,
@@ -338,11 +341,29 @@ type BrokerSocket = Awaited<ReturnType<BrokerClientDependencies['connect']>>;
  * `destroy` structurally, but its overload set is far wider than the three narrow interfaces
  * the broker declares, so TypeScript will not relate them directly.
  */
-function productionConnect(endpoint: string): Promise<BrokerSocket> {
+export function productionConnect(endpoint: string): Promise<BrokerSocket> {
   return new Promise<BrokerSocket>((resolve, reject) => {
     const socket = netConnect(endpoint);
-    socket.once('connect', () => { resolve(socket as unknown as BrokerSocket); });
-    socket.once('error', reject);
+    let connected = false;
+    socket.once('connect', () => { connected = true; resolve(socket as unknown as BrokerSocket); });
+    socket.once('error', error => {
+      if (connected || process.platform !== 'linux' || (error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        reject(error); return; // Windows and already-distinct runtime failures are unchanged.
+      }
+      socket.destroy();
+      void (async () => {
+        let unreachable = false;
+        try {
+          const { linuxConnectIsUnreachable } = await import('./ffi-linux-connect.js');
+          unreachable = linuxConnectIsUnreachable(endpoint);
+        } catch {
+          // Existing capability detail, no new health class; never trust the
+          // alias when the witness could not load/compile. Later calls retry CC.
+          reject(Object.assign(new Error('Linux connect witness unavailable'), { code: 'ENOSYS' })); return;
+        }
+        reject(unreachable ? error : Object.assign(new Error('Linux connect non-observation'), { code: 'EAGAIN' }));
+      })();
+    });
   });
 }
 

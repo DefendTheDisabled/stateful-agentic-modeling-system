@@ -306,10 +306,12 @@ export interface ElectionLiveness {
  *
  * ## The cold start costs no tree call, and that is deliberate
  *
- * `client.ts` reaches an election only on `no_supervisor` — records **absent** — so the
- * common path answers `dead` from the paired read alone, with no probe and no FFI.
+ * Windows `client.ts` reaches election only on `no_supervisor` — records
+ * **absent** — so that path answers `dead` from the paired read alone, with no
+ * probe/FFI. CP-stm-093 Linux also admits a structurally torn pair and consults
+ * model-owner liveness for both absent and torn records, before any mutation.
  *
- * **A live tree with no records is therefore not detected here, and the residual is stated
+ * **On Windows, a live tree with no records is therefore not detected here, and the residual is stated
  * rather than hidden.** Consulting the tree on an absent pair was considered and rejected:
  * §4.11.5's idle choreography removes the pair *before* the supervisor exits, so there is a
  * real window in which records are absent and the tree is still alive, and refusing there

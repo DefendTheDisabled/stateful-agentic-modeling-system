@@ -128,9 +128,13 @@ test('private record instrument accepts 0600 regular file; rejects overbroad, sy
 });
 
 test('effective realm is boot/namespace-qualified, case preserving and alias stable; unsafe backing refuses', () => {
-  const base = join(root, 'realm');
-  const first = qualifyLinuxRuntime(base), second = qualifyLinuxRuntime(join(root, '.', 'realm'));
+  const parent = ensurePrivateLinuxDirectory(join(root, 'realm-parent')), base = join(parent, 'realm');
+  const first = qualifyLinuxRuntime(base);
+  symlinkSync(parent, join(root, 'realm-parent-alias'), 'dir');
+  const second = qualifyLinuxRuntime(join(root, 'realm-parent-alias', 'realm'));
   expect(first).toEqual(second);
+  symlinkSync(base, join(root, 'realm-base-symlink'), 'dir');
+  expect(() => qualifyLinuxRuntime(join(root, 'realm-base-symlink'))).toThrow();
   expect(first.runtimeDirectory).toContain(`/linux/${scope.bootId}/${scope.pidNamespace.device}-${scope.pidNamespace.inode}`);
   expect(linuxRealmId('/a/R')).not.toBe(linuxRealmId('/a/r'));
   expect(() => qualifyLinuxRuntime('/proc')).toThrow();

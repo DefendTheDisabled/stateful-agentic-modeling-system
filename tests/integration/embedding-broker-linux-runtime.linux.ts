@@ -81,8 +81,20 @@ test.skipIf(!modelsRoot || !ordinaryUser)('actual common Linux CPU broker matche
     expect(answer.activeDevice).toBe('cpu');
     expect({ scalar, query, batch, singleton }).toEqual({ scalar: answer.scalar, query: answer.query,
       batch: answer.batch, singleton: answer.singleton });
+    expect(answer.warm.text).toBe('A single accessible route remains available.');
+    expect(answer.warm.warmMs.length).toBe(20);
+    const warmMs: number[] = [];
+    for (let i = 0; i < 20; i++) {
+      const began = performance.now(), value = await providers.foreground.embedDocument(answer.warm.text);
+      warmMs.push(performance.now() - began);
+      expect(bytes(value)).toBe(answer.warm.vector);
+    }
+    const rss = (pid: number) => readFileSync(`/proc/${pid}/status`, 'utf8').split('\n').filter(line => /^(VmRSS|Threads):/.test(line));
     console.log('CP093 runtime real CPU', JSON.stringify({ coldMs, threads, logicalProcessors: cpus().length,
-      profile: client.servedProfile(), ownership: active.record, workerRssKiB: workerStatus.match(/^VmRSS:\s*(\d+)/m)?.[1] }));
+      profile: client.servedProfile(), ownership: active.record, workerRssKiB: workerStatus.match(/^VmRSS:\s*(\d+)/m)?.[1],
+      matchedWarmOracle: answer.warm, matchedWarmBroker: { text: answer.warm.text, warmMs,
+        rss: { host: rss(process.pid), supervisor: rss(active.record.supervisor.pid), worker: rss(worker.pid) } },
+      warmScope: '20 repeated identical scalar documents, sequential not randomized; byte equality checked, not an isolated-overhead/cold-cache bound' }));
     await client.close();
     const end = performance.now() + 25000;
     let retired = ownership();
