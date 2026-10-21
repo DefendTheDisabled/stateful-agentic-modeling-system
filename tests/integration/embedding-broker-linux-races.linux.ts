@@ -16,7 +16,7 @@ import { LinuxCustody, LinuxChannel } from '../../src/embedding/broker/adapter-l
 import { acquireLinuxLock, LinuxProcessReference, qualifyLinuxRuntime, readLinuxOwnership,
   readLinuxScope, writePrivateLinuxRecord, type LinuxProcessIdentity, type LinuxOwnership } from '../../src/embedding/broker/linux-ownership.js';
 import { readLinuxIdentity, LINUX_OWNERSHIP_SCHEMA, LINUX_GUARD_POLICY } from '../../src/embedding/broker/linux-ownership.js';
-import { initialGenerations, readGenerations, readToken, readEndpoint, readSupervisorExit, writeGenerations, writeToken, writeEndpoint } from '../../src/embedding/broker/failure-record.js';
+import { initialGenerations, readGenerations, readToken, readEndpoint, readSupervisorExit, tokenBytes, writeGenerations, writeToken, writeEndpoint } from '../../src/embedding/broker/failure-record.js';
 import { withGenerationPair } from '../../src/embedding/broker/discovery.js';
 import { generateToken, decodeUtf8Strict } from '../../src/embedding/broker/protocol.js';
 import { FrameReader } from '../../src/embedding/broker/framing.js';
@@ -325,6 +325,69 @@ test.skipIf(!modelsRoot || !ordinary)('committed live startup beyond caller3s/po
     expect(readGenerations(dir)).toEqual(counts);
     console.log('CP093 slow live startup', JSON.stringify({ firstMs, vectorMs: performance.now() - start, counts, metadata: metadata(dir) }));
   } finally { await client.close(); await terminate(dir); }
+}, 60000);
+
+// ISC4123's remaining G3 physical case: a Linux transport/composition bypass of
+// the common proof gate could falsely report a served binding or send text to an
+// unproved endpoint. Reuse the real broker/client, not another socket harness.
+test.skipIf(!modelsRoot || !ordinary)('real Unix wrong proof sends no text or served status; rotated token is freshly reread and the same CPU owner serves', async () => {
+  const base = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
+  if (!base.ok) throw new Error('proof control base refused');
+  const original = base.composition.client as unknown as { config: BrokerClientConfig; deps: BrokerClientDependencies };
+  const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'proof-rotation-'))).runtimeDirectory;
+  const availability = new AvailabilitySeam();
+  const client = new BrokerClient({ ...original.config, runtimeDirectory: dir }, { ...original.deps, availability });
+  await base.composition.client.close();
+  let bad: BrokerClient | null = null, rotated: BrokerClient | null = null;
+  let restore: Uint8Array | null = null;
+  try {
+    const oracle = Buffer.from((await vectorFrom(createBrokerProviders(client, availability))).buffer).toString('base64');
+    const before = snapshot(dir), counts = readGenerations(dir), token = readToken(dir);
+    if (token.status !== 'ok') throw new Error('actual token absent');
+    restore = tokenBytes(token.record);
+    const observe = (rotate: boolean) => {
+      const seen = { connects: 0, textFrames: 0, rotated: false };
+      const connectObserved = async (endpoint: string) => {
+        seen.connects++;
+        const socket = await productionConnect(endpoint), reader = new FrameReader('request');
+        const write = socket.write.bind(socket);
+        socket.write = bytes => {
+          reader.push(bytes);
+          for (const frame of reader.drain()) if (Array.isArray(JSON.parse(frame.json).texts)) seen.textFrames++;
+          return write(bytes);
+        };
+        if (rotate && !seen.rotated) (socket as unknown as Socket).once('data', () => {
+          // The first server proof was computed with its original token, while
+          // this connection captured the wrong token. Only a fresh paired read
+          // can recover; reusing the failed connection's token cannot pass.
+          writeToken(dir, restore!); seen.rotated = true;
+        });
+        return socket;
+      };
+      return { seen, connectObserved };
+    };
+    writeToken(dir, generateToken());
+    const badWire = observe(false), badAvailability = new AvailabilitySeam();
+    bad = new BrokerClient({ ...original.config, runtimeDirectory: dir, handshakeTimeoutMs: 1000 },
+      { ...original.deps, availability: badAvailability, autoStart: undefined, connect: badWire.connectObserved });
+    expect(await bad.embed({ kind: 'document', texts: ['An unproved peer must never receive this text.'], serviceClass: 'foreground' })).toEqual([null]);
+    expect(bad.servedBinding()).toBeNull(); expect(bad.servedProfile()).toBeNull();
+    expect(badWire.seen.connects).toBe(2); expect(badWire.seen.textFrames).toBe(0);
+    await bad.close();
+    const freshWire = observe(true), freshAvailability = new AvailabilitySeam();
+    rotated = new BrokerClient({ ...original.config, runtimeDirectory: dir, handshakeTimeoutMs: 1000 },
+      { ...original.deps, availability: freshAvailability, autoStart: undefined, connect: freshWire.connectObserved });
+    const value = await vectorFrom(createBrokerProviders(rotated, freshAvailability));
+    expect(Buffer.from(value.buffer).toString('base64')).toBe(oracle);
+    expect(freshWire.seen).toEqual({ connects: 2, textFrames: 1, rotated: true });
+    expect(rotated.servedBinding()).toBe('cpu/q8');
+    expect(snapshot(dir).worker).toEqual(before.worker); expect(readGenerations(dir)).toEqual(counts);
+    console.log('CP093 actual proof/rotation', JSON.stringify({ bad: badWire.seen, recovered: freshWire.seen,
+      servedBinding: rotated.servedBinding(), sameWorker: true, counts })); // never log token bytes or request text
+  } finally {
+    if (restore) writeToken(dir, restore);
+    await bad?.close(); await rotated?.close(); await client.close(); await terminate(dir);
+  }
 }, 60000);
 
 for (const boundary of ['retired', 'retired-alive'] as const) test.skipIf(!modelsRoot || !ordinary)(
