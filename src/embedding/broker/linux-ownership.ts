@@ -253,8 +253,9 @@ export function readLinuxIdentity(processId: number, scope: LinuxScope): LinuxPr
 /** Existing parents are not chmodded. The exact owned directory must be 0700.
  * Resolve ancestor aliases, but never accept a symlink at the private root itself.
  */
+class LinuxQualificationRefusal extends Error {}
 export function ensurePrivateLinuxDirectory(path: string): string {
-  if (!isAbsolute(path) || path.includes('\0') || !process.getuid) throw new Error('linux_directory_unqualified');
+  if (!isAbsolute(path) || path.includes('\0') || !process.getuid) throw new LinuxQualificationRefusal('linux_directory_unqualified');
   const target = resolve(path);
   try { mkdirSync(target, { mode: 0o700 }); } catch (error) {
     if (object(error) && error.code === 'ENOENT') {
@@ -265,11 +266,11 @@ export function ensurePrivateLinuxDirectory(path: string): string {
   return verifyPrivateLinuxDirectory(target);
 }
 export function verifyPrivateLinuxDirectory(path: string): string {
-  if (!isAbsolute(path) || path.includes('\0') || !process.getuid) throw new Error('linux_directory_unqualified');
+  if (!isAbsolute(path) || path.includes('\0') || !process.getuid) throw new LinuxQualificationRefusal('linux_directory_unqualified');
   const target = resolve(path);
   const s = lstatSync(target);
   if (!s.isDirectory() || s.isSymbolicLink() || s.uid !== process.getuid() || (s.mode & 0o7777) !== 0o700) {
-    throw new Error('linux_directory_unqualified');
+    throw new LinuxQualificationRefusal('linux_directory_unqualified');
   }
   return realpathSync(target);
 }
@@ -331,16 +332,16 @@ export function linuxRealmId(canonicalRuntime: string): string {
  * text is exposed as a startup cause.
  */
 export function linuxRuntimeQualificationRetryable(error: unknown): boolean {
+  if (error instanceof LinuxQualificationRefusal) return false;
   if (object(error) && ['EACCES', 'EPERM', 'EROFS', 'ENOTDIR', 'ELOOP', 'ENOSYS'].includes(String(error.code))) return false;
-  return !(error instanceof Error && ['linux_directory_unqualified',
-    'linux_filesystem_unqualified', 'linux_scope_unavailable', 'linux_native_abi_unqualified'].includes(error.message));
+  return true;
 }
 function requireLocalFilesystem(fd: number): void {
   const kind = linuxNative.filesystemType(fd);
   if (kind < 0n) throw Object.assign(new Error('linux_filesystem_observation_unavailable'), {
     code: kind === -1n ? 'EPERM' : kind === -13n ? 'EACCES' : kind === -38n ? 'ENOSYS' : undefined,
   });
-  if (kind !== 0xef53n && kind !== 0x01021994n) throw new Error('linux_filesystem_unqualified');
+  if (kind !== 0xef53n && kind !== 0x01021994n) throw new LinuxQualificationRefusal('linux_filesystem_unqualified');
 }
 /** Known-local filesystem classes only; success of flock itself is not evidence. */
 export function qualifyLinuxRuntime(base: string): { runtimeDirectory: string; scope: LinuxScope; realmId: string } {

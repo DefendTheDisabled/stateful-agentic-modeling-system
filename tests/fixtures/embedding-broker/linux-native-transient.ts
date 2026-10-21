@@ -3,7 +3,7 @@
  */
 import { mock } from 'bun:test';
 import * as ffi from 'bun:ffi';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const mode = process.argv[2];
 const actualCC = ffi.cc;
@@ -46,7 +46,7 @@ if (mode === 'custody') {
   check(Number(custodyCompiles) === 1 && Number(launchCompiles) === 2, 'successful launch binding was not cached');
 } else if (mode === 'qualification') {
   const { composeProductionBroker } = await import('../../../src/embedding/broker/production.js');
-  const { linuxRuntimeQualificationRetryable } = await import('../../../src/embedding/broker/linux-ownership.js');
+  const { linuxRuntimeQualificationRetryable, qualifyLinuxRuntime } = await import('../../../src/embedding/broker/linux-ownership.js');
   const modelsRoot = mkdtempSync(join(process.env.TMPDIR!, 'audit-fake-cache-'));
   for (const file of ['config.json', 'tokenizer.json', 'tokenizer_config.json', 'onnx/model_quantized.onnx']) {
     const path = join(modelsRoot, 'nomic-ai/nomic-embed-text-v1.5', file);
@@ -65,8 +65,14 @@ if (mode === 'custody') {
   }
   for (const code of ['EACCES', 'EPERM', 'EROFS']) check(!linuxRuntimeQualificationRetryable(Object.assign(new Error('permission'), { code })), 'permission classified transient');
   for (const code of ['EINTR', 'EMFILE', 'ENOMEM']) check(linuxRuntimeQualificationRetryable(Object.assign(new Error('transient'), { code })), 'resource observation classified definitive');
-  check(!linuxRuntimeQualificationRetryable(new Error('linux_directory_unqualified')), 'unsafe directory classified transient');
   filesystem = null;
+  const unsafe = mkdtempSync(join(process.env.TMPDIR!, 'audit-unsafe-directory-'));
+  chmodSync(unsafe, 0o755);
+  let denied = false;
+  try { qualifyLinuxRuntime(unsafe); } catch (error) { denied = !linuxRuntimeQualificationRetryable(error); }
+  finally { chmodSync(unsafe, 0o700); }
+  check(denied, 'actual unsafe directory classified transient');
+  check(linuxRuntimeQualificationRetryable(new Error('linux_filesystem_unqualified')), 'raw exception text became classification authority');
   const recovered = compose(); check(recovered.ok, 'qualified filesystem did not recover in same process');
   if (recovered.ok) await recovered.composition.client.close();
   console.log(JSON.stringify({ mode, observations, recovered: recovered.ok }));
