@@ -11,6 +11,10 @@
  * Options:
  *   --project <path>     Project root directory (default: cwd)
  *   --federation         Restore federation.db instead of project sams.db
+ *   --federation-root <existing-workspace>
+ *                        Required with --federation for list, verify and restore: the one
+ *                        workspace whose .sams/federation.db and .sams/backups are used
+ *                        (CP-stm-094 C; no walk, no fallback to --project, cwd or config)
  *   --backup <filename>  Backup file to restore (in .state/backups/ or .sams/backups/)
  *   --list               List available backups with metadata
  *   --verify <filename>  Verify backup integrity without restoring
@@ -31,7 +35,11 @@ import * as zlib from 'node:zlib';
 
 interface Args {
   projectPath: string;
+  /** CP-stm-094 C: whether --project was given (incompatible with --federation). */
+  projectGiven: boolean;
   federation: boolean;
+  /** CP-stm-094 C: the explicit federation workspace (raw argument), or null. */
+  federationRoot: string | null;
   backupFilename: string | null;
   list: boolean;
   verifyFilename: string | null;
@@ -43,7 +51,9 @@ function parseArgs(): Args {
   const args = process.argv.slice(2);
   const result: Args = {
     projectPath: process.cwd(),
+    projectGiven: false,
     federation: false,
+    federationRoot: null,
     backupFilename: null,
     list: false,
     verifyFilename: null,
@@ -55,9 +65,13 @@ function parseArgs(): Args {
     switch (args[i]) {
       case '--project':
         result.projectPath = resolve(args[++i] ?? '.');
+        result.projectGiven = true;
         break;
       case '--federation':
         result.federation = true;
+        break;
+      case '--federation-root':
+        result.federationRoot = args[++i] ?? '';
         break;
       case '--backup':
         result.backupFilename = args[++i] ?? null;
@@ -93,6 +107,11 @@ Usage: bun run sams/scripts/restore-backup.ts [options]
 Options:
   --project <path>     Project root directory (default: cwd)
   --federation         Restore federation.db instead of project sams.db
+  --federation-root <existing-workspace>
+                       Required with --federation for --list, --verify and --backup: the one
+                       workspace whose .sams/federation.db is the target and whose
+                       .sams/backups holds the backups. No walk; no fallback to --project,
+                       the current directory, installation config or another marker.
   --backup <filename>  Backup file to restore (in .state/backups/ or .sams/backups/)
   --list               List available backups with metadata
   --verify <filename>  Verify backup integrity without restoring
@@ -103,44 +122,59 @@ Examples:
   bun run sams/scripts/restore-backup.ts --list
   bun run sams/scripts/restore-backup.ts --backup sams-backup-000142-20260418.db.br
   bun run sams/scripts/restore-backup.ts --verify sams-backup-000142-20260418.db.br
-  bun run sams/scripts/restore-backup.ts --federation --backup federation-backup-20260418.db.br
-  bun run sams/scripts/restore-backup.ts --federation --list
+  bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --backup federation-backup-20260418.db.br
+  bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --list
+  bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --verify federation-backup-20260418.db.br
+
+Federation restore replaces an EXISTING federation database only; close every OpenCode
+window that uses that workspace first.
 `);
 }
 
 // ─── Path Resolution ────────────────────────────────────────
 
-function resolveBackupDir(projectPath: string, federation: boolean): string {
-  if (federation) {
-    // Walk up from project to find .sams/ directory
-    let current = projectPath;
-    while (true) {
-      const samsDir = join(current, '.sams');
-      if (existsSync(samsDir)) {
-        return join(samsDir, 'backups');
-      }
-      const parent = resolve(current, '..');
-      if (parent === current) break;
-      current = parent;
-    }
-    // Fallback: try directly
-    return join(projectPath, '.sams', 'backups');
+/** CP-stm-094 C: the one federation endpoint named by --federation-root, resolved once. */
+interface FederationEndpoint {
+  root: string;
+  dbPath: string;
+  backupDir: string;
+}
+
+function fail(message: string): never {
+  console.error(message);
+  process.exit(1);
+}
+
+/**
+ * Resolve the explicit federation endpoint, or exit before any target access. Rejects
+ * incompatible flags; the root must be an existing directory. Nothing is created here.
+ */
+function resolveFederationEndpoint(args: Args): FederationEndpoint {
+  if (args.projectGiven) {
+    fail('--project cannot be combined with --federation: name the workspace with --federation-root <existing-workspace>.');
   }
+  if (!args.federationRoot) {
+    fail('--federation requires --federation-root <existing-workspace> for --list, --verify and --backup; no workspace is inferred from the current directory, --project or configuration.');
+  }
+  const root = resolve(args.federationRoot);
+  let isDirectory = false;
+  try { isDirectory = statSync(root).isDirectory(); } catch { /* reported below */ }
+  if (!isDirectory) fail(`Federation workspace not found or not a directory: ${root}`);
+  return { root, dbPath: join(root, '.sams', 'federation.db'), backupDir: join(root, '.sams', 'backups') };
+}
+
+/** A federation backup must be a plain file name inside the endpoint's backup folder. */
+function assertBackupFileName(name: string, backupDir: string): void {
+  if (!name || name !== basename(name) || /[\\/]/.test(name) || name === '.' || name === '..') {
+    fail(`Backup must be a file name inside ${backupDir}, not a path: ${name}`);
+  }
+}
+
+function resolveBackupDir(projectPath: string): string {
   return join(projectPath, '.state', 'backups');
 }
 
-function resolveDbPath(projectPath: string, federation: boolean): string {
-  if (federation) {
-    let current = projectPath;
-    while (true) {
-      const fedDb = join(current, '.sams', 'federation.db');
-      if (existsSync(fedDb)) return fedDb;
-      const parent = resolve(current, '..');
-      if (parent === current) break;
-      current = parent;
-    }
-    return join(projectPath, '.sams', 'federation.db');
-  }
+function resolveDbPath(projectPath: string): string {
   return join(projectPath, '.state', 'sams.db');
 }
 
@@ -492,8 +526,32 @@ if (args.help) {
   process.exit(0);
 }
 
-const backupDir = resolveBackupDir(args.projectPath, args.federation);
-const dbPath = resolveDbPath(args.projectPath, args.federation);
+if (args.federationRoot !== null && !args.federation) {
+  fail('--federation-root is only valid with --federation.');
+}
+
+// CP-stm-094 C: one resolution, before any target access. A federation operation uses only the
+// explicit endpoint; project operations keep their existing routing.
+let backupDir: string;
+let dbPath: string;
+if (args.federation) {
+  const endpoint = resolveFederationEndpoint(args);
+  backupDir = endpoint.backupDir;
+  dbPath = endpoint.dbPath;
+  console.log(`Federation target: ${dbPath}`);
+  console.log(`Backup folder: ${backupDir}`);
+  for (const name of [args.backupFilename, args.verifyFilename]) {
+    if (name !== null) assertBackupFileName(name, backupDir);
+  }
+  // Without CP-stm-092 P1's guarded absent-target path, a federation restore requires an existing
+  // target; this binding fixes redirection, not the known physical-restore hazards.
+  if (args.backupFilename && !args.list && !args.verifyFilename && !existsSync(dbPath)) {
+    fail(`Federation target does not exist: ${dbPath}. Restoring into an absent federation database is not available in this build; nothing was created.`);
+  }
+} else {
+  backupDir = resolveBackupDir(args.projectPath);
+  dbPath = resolveDbPath(args.projectPath);
+}
 
 if (args.list) {
   listBackups(backupDir, args.federation);

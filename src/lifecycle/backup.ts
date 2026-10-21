@@ -25,7 +25,7 @@
 
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, readdirSync, unlinkSync, statSync, renameSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import * as zlib from 'node:zlib';
 import { samsDebug } from '../core/debug.js';
 import {
@@ -120,6 +120,42 @@ function resolveBackupDir(config: BackupConfig, projectRoot: string): string {
 /** Federation backups live under `<federationRoot>/.sams/backups`. */
 export function resolveFederationBackupDir(federationRoot: string): string {
   return join(federationRoot, '.sams', 'backups');
+}
+
+/**
+ * CP-stm-094 C: the backup folder of ONE federation endpoint — the selected workspace root and
+ * the federation database actually opened there. Throws when the database is not that root's
+ * `.sams/federation.db`, so an inconsistent pair is refused before any destination write.
+ */
+export function federationEndpointBackupDir(federationRoot: string, federationDbPath: string): string {
+  const expected = join(federationRoot, '.sams', 'federation.db');
+  const key = (path: string) => {
+    const normalized = resolve(path).replace(/[\\/]+/g, '/');
+    return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+  };
+  if (key(expected) !== key(federationDbPath)) {
+    throw new Error(`Federation backup endpoint mismatch: database ${federationDbPath} is not ${expected}; nothing was written`);
+  }
+  return resolveFederationBackupDir(federationRoot);
+}
+
+/**
+ * Create `.sams/backups` non-recursively (CP-stm-094 C1). Another creator's `EEXIST` is accepted
+ * once confirmed to be a directory; a missing `.sams` (the workspace or marker disappeared) fails.
+ */
+export function ensureFederationBackupDir(backupDir: string): void {
+  try {
+    mkdirSync(backupDir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') {
+      throw new Error(`Federation backup destination parent is missing (${dirname(backupDir)}); nothing was created`);
+    }
+    if (code !== 'EEXIST') throw err;
+    let isDirectory = false;
+    try { isDirectory = statSync(backupDir).isDirectory(); } catch { /* reported below */ }
+    if (!isDirectory) throw new Error(`Federation backup destination is not a directory: ${backupDir}`);
+  }
 }
 
 /** A fresh backup job id: process id, time and a random suffix; no dots (temp-name parsing). */
@@ -839,12 +875,12 @@ export async function runFederationBackup(
   const { due, changeCounter } = evaluateFederationBackupDue(federationDb, config, now);
   if (!due) return null;
 
-  const backupDir = resolveFederationBackupDir(federationRoot);
-
-  // Perform federation backup
-  if (!existsSync(backupDir)) {
-    mkdirSync(backupDir, { recursive: true });
-  }
+  // CP-stm-094 C: one endpoint. The destination derives from the database this job actually
+  // opened and the selected root together, checked before any destination write, and the
+  // `backups` folder is created non-recursively inside the existing `.sams`: a vanished
+  // workspace is never recreated through the backup path.
+  const backupDir = federationEndpointBackupDir(federationRoot, federationDb.filename);
+  ensureFederationBackupDir(backupDir);
 
   const jobId = options.jobId ?? String(process.pid);
   removeAgedBackupTemps(backupDir, 'federation-backup-', protectedJobIdsFor(null, jobId, options, now), now);

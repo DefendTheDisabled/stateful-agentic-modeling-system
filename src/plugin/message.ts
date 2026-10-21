@@ -244,6 +244,12 @@ export interface MessageHandlerDeps {
   federationFault?: (() => { key: string; text: string } | null) | null;
   /** CP-stm-094 A7: maintenance's lazy nonblocking retry of a lock-deferred registration refresh. */
   federationRefresh?: (() => string) | null;
+  /**
+   * CP-stm-094 C: the one federation backup endpoint, fixed at initialization — the opened
+   * federation handle's database path and the selected workspace root. Absent: no federation
+   * backup part (there is no backup-time walk or config re-read).
+   */
+  federationEndpoint?: { root: string; dbPath: string } | null;
 }
 
 // ─── MessageHandler ─────────────────────────────────────────
@@ -1411,13 +1417,13 @@ export class MessageHandler {
       const vecAvailable = this.deps.vecAvailable ?? false;
       const project = evaluateProjectBackupTriggers(this.deps.db, context.session_index, primaryCount, backupConfig);
 
-      // Federation piggyback, evaluated independently of the project triggers
+      // Federation piggyback, evaluated independently of the project triggers. CP-stm-094 C:
+      // source and destination come from the ONE endpoint fixed at initialization (the actual
+      // federation handle's database and its selected workspace root) — no second walk.
       let federation: { dbPath: string; root: string } | null = null;
-      if (this.deps.federationDb && this.deps.projectRoot) {
-        const fedRoot = this.resolveFederationRoot();
-        if (fedRoot && evaluateFederationBackupDue(this.deps.federationDb, backupConfig).due) {
-          federation = { dbPath: this.deps.federationDb.filename, root: fedRoot };
-        }
+      const endpoint = this.deps.federationEndpoint ?? null;
+      if (this.deps.federationDb && endpoint && evaluateFederationBackupDue(this.deps.federationDb, backupConfig).due) {
+        federation = { dbPath: endpoint.dbPath, root: endpoint.root };
       }
       if (!project.due && !federation) return;
 
@@ -1844,27 +1850,6 @@ export class MessageHandler {
       return null;
     }
     return formatStateBlock(result);
-  }
-
-  /**
-   * CP-027: Resolve federation root directory by walking up from project path.
-   * Federation root contains the .sams/ directory.
-   */
-  private resolveFederationRoot(): string | null {
-    const projectRoot = this.deps.projectRoot ?? this.deps.projectPath;
-    // Walk up from project to find .sams/ directory (federation root is its parent)
-    const { dirname, join } = require('node:path');
-    const { existsSync } = require('node:fs');
-    let current = projectRoot;
-    while (true) {
-      const parent = dirname(current);
-      if (parent === current) break; // Filesystem root
-      if (existsSync(join(parent, '.sams'))) {
-        return parent;
-      }
-      current = parent;
-    }
-    return null;
   }
 
   /**

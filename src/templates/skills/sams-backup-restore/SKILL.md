@@ -4,7 +4,7 @@ description: "SAMS backup status, recovery procedures, and restores. Load when a
 ---
 
 # SAMS Backup & Recovery
-Edited by: Partner-Opus 2026-10-14T17:16-05:00 — CP-stm-086 stage A: the backup runs in a background Worker; launch-marker keys, failed-attempt check and job temp files.
+Edited by: Partner-Opus 2026-10-20T20:00-05:00 — CP-stm-094 C: federation backups and restores use the one selected workspace (--federation-root); misplaced-backup inventory before relocation.
 
 ## Purpose
 
@@ -68,10 +68,12 @@ sams-backup-000086-20260422.db      # session 86, April 22 2026 [legacy uncompre
 
 ### Federation backups
 
-Federation backups are at `{DTD_ROOT}/.sams/backups/`:
+Federation backups are at `{selected_workspace_root}/.sams/backups/`, beside the federation database selected by that window. A nearer marker does not redirect them:
 ```
 federation-backup-20260418T143022.db.br
 ```
+
+**Misplaced older backups (CP-stm-094 C)**: before CP-stm-094, a window could write federation backups to the nearest `.sams/backups` above its project instead of its selected workspace. Before relocating or deleting any such files, inventory the named folders (path, name, size, modification time) and protect them; location or name alone does not prove which federation a file came from. SAMS never moves, merges or rotates files in a folder other than the selected one. Copying or staging an old backup in the correct workspace for an explicit restore is separately approved, manifest-bound operator work, never an overwrite by file name.
 
 Federation metadata is in `user_preferences` table:
 ```sql
@@ -115,8 +117,8 @@ Pattern: `sams-backup-{SESSION_INDEX}-{YYYYMMDD}.db.br`
 
 ### Prerequisites
 
-1. **Close ALL OpenCode sessions** using this project
-2. Identify the correct backup to restore
+1. **Close ALL OpenCode sessions** using this project (for `federation.db`: every window that uses that workspace)
+2. Identify the correct backup to restore (for `federation.db`, in the backups folder of the workspace you name with `--federation-root`; the script prints the target and folder it uses)
 3. The restore script handles everything else (including decompression of `.db.br` files)
 
 ### Restore Script
@@ -134,8 +136,12 @@ bun run sams/scripts/restore-backup.ts --backup sams-backup-000142-20260418.db.b
 # Restore with custom project path
 bun run sams/scripts/restore-backup.ts --project /path/to/project --backup sams-backup-000142-20260418.db.br
 
-# Restore federation.db
-bun run sams/scripts/restore-backup.ts --federation --backup federation-backup-20260418.db.br
+# Federation: name the one workspace explicitly (required for list, verify and restore)
+bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --list
+bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --verify federation-backup-20260418.db.br
+
+# Restore federation.db (an existing federation database only; close every window using that workspace)
+bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --backup federation-backup-20260418.db.br
 
 # Restore legacy uncompressed backup (still supported)
 bun run sams/scripts/restore-backup.ts --backup sams-backup-000086-20260422.db

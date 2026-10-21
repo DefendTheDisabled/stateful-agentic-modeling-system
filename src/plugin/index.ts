@@ -748,6 +748,8 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     },
     // CP-stm-094 A7: maintenance's lazy, nonblocking retry of a lock-deferred refresh.
     federationRefresh: () => retryDeferredRegistration(federation, federationDb, ownRegistration),
+    // CP-stm-094 C: the one backup endpoint, fixed here with the handle it describes.
+    federationEndpoint: federationDb && workspaceRoot ? { root: workspaceRoot, dbPath: federationDb.filename } : null,
   });
 
   // ─── System Instruction Handler (§2.6) ────────
