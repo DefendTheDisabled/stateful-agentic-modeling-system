@@ -24,7 +24,7 @@ import {
   FILE_WATCHER_EMBED_DRAIN_MAX_BATCHES,
   FILE_WATCHER_EMBED_DRAIN_MAX_FAILURES,
 } from '../constants.js';
-import { matchesAny } from './manifest.js';
+import { isSqliteDatabaseName, matchesAny } from './manifest.js';
 import { processFile, backfillFileEmbeddings } from './indexer.js';
 
 export class FileWatcher {
@@ -111,9 +111,10 @@ export class FileWatcher {
   private handleEvent(filename: string): void {
     const relPath = filename.replace(/\\/g, '/');
 
-    // Filter: exclude patterns, sams-export
+    // Filter: exclude patterns, sams-export, database-named files (CP-stm-092 P2)
     if (matchesAny(relPath, this.excludePatterns)) return;
     if (relPath.includes('.sams-export')) return;
+    if (isSqliteDatabaseName(relPath)) return;
 
     // Filter: include patterns or code extensions
     const ext = extname(relPath).toLowerCase();

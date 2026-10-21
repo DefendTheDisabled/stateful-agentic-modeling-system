@@ -20,7 +20,7 @@ import { Database } from 'bun:sqlite';
 import { readFileSync, statSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { EmbeddingProvider, ParserType } from '../types.js';
-import { computeFileHash, upsertManifest, deleteFromManifest } from './manifest.js';
+import { computeFileHash, upsertManifest, deleteFromManifest, isDatabaseNamedTarget } from './manifest.js';
 import { getChunker } from './chunkers.js';
 import { embedDocumentBatchAttributed } from '../write/embedding.js';
 import { recordVectorAttribution, deleteVectorAttribution } from '../core/schema.js';
@@ -67,6 +67,13 @@ export function processFile(
 
   // Handle deleted files
   if (!existsSync(absPath)) {
+    deleteFromManifest(db, relPath);
+    return;
+  }
+
+  // Never read a database-named file or a symlink to one (CP-stm-092 P2): on POSIX the read
+  // would release this process's SQLite locks on a live database.
+  if (isDatabaseNamedTarget(absPath)) {
     deleteFromManifest(db, relPath);
     return;
   }
