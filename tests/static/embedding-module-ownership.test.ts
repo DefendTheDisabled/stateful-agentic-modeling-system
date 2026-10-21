@@ -591,9 +591,17 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // CP-086's file plus exactly CP-085's hunks (zero-context hunk bodies compared both ways),
     // so no hook, message part, push or payload is added beyond the two reviewed changes. The
     // file stays uniformly CRLF.
+    // Re-pinned by CP-stm-094 (SAMS agent/cp-stm-094). Unlike the earlier re-pins, Part A8 DOES add
+    // one CP-authorized message part: the federation fault event, at most once per initialized
+    // instance, adopted ordinary-primary sessions only (subagents skipped) - `host.store` kind
+    // 'event' on a notice host (a refused store stays pending), one pushed injection message on
+    // an older host (deliverFederationFault). It is not a Group-B embedding mechanism: no hook,
+    // provider, model or embedding payload is involved. Part C replaces the private federation
+    // root walk with the posted endpoint (federationEndpoint dep). tests/plugin/notice-host.test.ts
+    // 'CP-stm-094 A8' exercises the boundary. The file stays uniformly CRLF. Previous pin 8ab7d301…
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('8ab7d301eef659b554d027188af1aa8ae0967212b47b386d4f7519724bc7ad05');
+      .toBe('515d33921fe27ce5599a5c9dbdc7ab2eea859d0c17a0f4dc84bfbc96064c1036');
   });
 
   test('the registered hook set is frozen - none added', () => {
