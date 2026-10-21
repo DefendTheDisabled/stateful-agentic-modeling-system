@@ -1,6 +1,6 @@
 # Embedding broker launch and recovery
 Author: Partner-GPT 2026-10-20T19:42-05:00
-Edited by: Partner-GPT 2026-10-20T20:30-05:00 — bounded probe retirement, original interpreter defaults and observability limits after source audit.
+Edited by: Partner-GPT 2026-10-20T21:34-05:00 — disclose retained-key, filesystem-stat and in-place-upgrade limits after final source audit.
 
 This document covers CP-stm-093 Parts A1/A2. It does **not** claim that the Linux broker,
 Linux GPU extension or cold-install model supply is implemented. Their acceptance and
@@ -44,6 +44,10 @@ Callers receive a retryable refusal promptly, without piling up another same-key
 confirmed exit reaps/removes the root and automatically releases that guard. This is live
 ownership, not a negative eligibility verdict. No request,
 vector, model import or credential enters the probe.
+While that child remains unreaped, same-key work stays in generic unavailability/keyword
+fallback. A rejected `exited` promise supplies no exit witness and retains the guard until
+the owner process ends. Ending the owner before reaping can leave its private root in TEMP;
+there is no automatic purge or absolute kernel/host-shutdown cleanup guarantee.
 
 Failure returns internal typed `cause`, `retryable` and `action` fields. Timeouts,
 resource failures, empty non-answers and file-identity uncertainty remain retryable.
@@ -62,6 +66,10 @@ executable identity/change metadata, qualifier version, broker build and conditi
 receipt carries the proved Bun version. Concurrent same-key proofs coalesce. Only a
 positive proof is cached; file change invalidates reuse. Signed-negative NTFS file IDs are
 valid and preserved. There is no executable hash on the ordinary hot path.
+Identity is only as reliable as the filesystem's stat: without stable unique IDs, it
+degrades to volume/size/timestamps, and coarse or stale metadata can miss a replacement or
+collide across distinct library-override paths. Production selects one interpreter path per
+process. This is not content-hash or OS-mapped-image attestation.
 
 The actual supervisor entry captures an executing-script receipt from its current Bun
 executable, Bun version, main-script identity, explicit mode and browser conditions.
@@ -76,6 +84,14 @@ after election write-ahead.
 An executable changed after preflight but before an issued spawn can still fail the launch-
 spec identity recheck and count as that issued attempt's failure. The proof is not a filesystem
 lock across the repair gap; no new probe is inserted after write-ahead to hide that race.
+An eval-mode proof does not alone prove that every Bun build will also mint the script-mode
+receipt; a later receipt failure remains a counted, bounded supervisor failure. Both modes
+passed for the identified compiled artifact. Replacing an interpreter while a supervisor
+is alive can also refuse later workers and spend the existing replacement/failure budgets,
+including the configured cooldown. The sub-second exec-to-receipt window is not an atomic
+loaded-image attestation. Version-pinned development paths avoid in-place replacement;
+other upgrade paths may temporarily fall back to keyword search. Exact cooldown latency
+was not remeasured here.
 
 ## Probe environment versus target environment
 
@@ -85,7 +101,7 @@ Only SystemRoot, windir and PATHEXT cross from the system allowlist, with the fi
 `BUN_BE_BUN=1` constant. PATH, HOMEDRIVE/HOMEPATH, NODE_OPTIONS, BUN_OPTIONS and arbitrary
 BUN variables do not cross. The probe uses `--no-env-file`. Redirecting ordinary profile
 discovery is **not a sandbox against a malicious executable**.
-The calibrated mode-ignored control observes parent-environment profile writes, not every
+The calibrated mode-ignored control observes parent-environment creation/size/mtime changes, not every
 Windows known-folder API access or every descendant of an arbitrary wrong executable. It is
 not a whole-OS file-access audit.
 

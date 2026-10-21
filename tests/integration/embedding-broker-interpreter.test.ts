@@ -1,5 +1,5 @@
 import { afterAll, afterEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { connect } from 'node:net';
@@ -132,7 +132,8 @@ function ordinaryProfileSnapshot(): string[] {
   const visit = (directory: string): void => {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
       const path = join(directory, entry.name);
-      rows.push(path + (entry.isDirectory() ? '/' : `:${statSync(path).size}`));
+      const stat = statSync(path, { bigint: true });
+      rows.push(path + (entry.isDirectory() ? '/' : `:${stat.size}:${stat.mtimeNs}`));
       if (entry.isDirectory()) visit(path);
     }
   };
@@ -365,7 +366,22 @@ try {
     expect(ordinaryProfileSnapshot()).toEqual(before);
   });
 
-  test.if(COMPILED_AVAILABLE)('mode-ignored real OpenCode refuses with no parent-environment profile writes', async () => {
+  test('ordinary-profile predicate detects equal-size changes when modification metadata changes', () => {
+    const sentinel = join(getCurrentIsolationLayout().home, 'cp093-same-size-public-control');
+    try {
+      writeFileSync(sentinel, 'public-A');
+      const before = ordinaryProfileSnapshot();
+      const size = statSync(sentinel).size;
+      writeFileSync(sentinel, 'public-B');
+      const stat = statSync(sentinel);
+      // Ensure opposite metadata even on filesystems with a coarse timestamp quantum.
+      utimesSync(sentinel, stat.atimeMs / 1000, (stat.mtimeMs + 2_000) / 1000);
+      expect(statSync(sentinel).size).toBe(size);
+      expect(ordinaryProfileSnapshot()).not.toEqual(before);
+    } finally { rmSync(sentinel, { force: true }); }
+  });
+
+  test.if(COMPILED_AVAILABLE)('mode-ignored real OpenCode refuses with unchanged parent-environment profile metadata', async () => {
     const before = ordinaryProfileSnapshot();
     let probeRoot: string | undefined;
     const result = await qualifyBrokerInterpreter({ interpreterPath: COMPILED_OPENCODE, buildIdentity: 'cp093-real-mode-ignored', spawn: request => {

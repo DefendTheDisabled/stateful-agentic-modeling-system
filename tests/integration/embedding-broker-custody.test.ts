@@ -650,7 +650,7 @@ describe('CP-063 §9.1 — custody backend contract and platform scope', () => {
   /* ----------------------------------------------------------------------- */
 
   /**
-   * The six names, written out **in the order `launch.ts` declares them**. Not read from
+   * The seven names, written out **in the order `launch.ts` declares them**. Not read from
    * `MINIMAL_ENVIRONMENT_ALLOWLIST` — an expectation sourced from the constant under test
    * moves with it, which is the defect G-2 records for `L2_NORM_TOLERANCE`. Order is pinned
    * as well as membership because `encodeEnvironmentBlock` sorts case-insensitively and the
@@ -668,14 +668,14 @@ describe('CP-063 §9.1 — custody backend contract and platform scope', () => {
 
   test('the allowlist is EXACTLY the six original keys plus fixed Bun mode, in that order', () => {
     expect(MINIMAL_ENVIRONMENT_ALLOWLIST.map((e) => e.key)).toEqual([...SEVEN_ALLOWLISTED]);
-    // Every entry carries its own justification — the module's stated contract, so a seventh
+    // Every entry carries its own justification — the module's stated contract, so an eighth
     // key cannot be added silently without a reviewer seeing why.
     for (const entry of MINIMAL_ENVIRONMENT_ALLOWLIST) {
       expect(typeof entry.why === 'string' && entry.why.length > 20).toBe(true);
     }
   });
 
-  test('the helper admits ONLY the six, from a source that HAS the excluded keys', () => {
+  test('the helper admits ONLY the seven, from a source that HAS the excluded keys', () => {
     // The confusable control is inside the input: the synthetic source carries `PATH`,
     // `TEMP`, `TMP`, `NODE_OPTIONS` and identity material, so their absence in the result is
     // attributable to the allowlist rather than to an input that never had them. Against an
@@ -709,7 +709,7 @@ describe('CP-063 §9.1 — custody backend contract and platform scope', () => {
     expect(env.PATHEXT).toBe('.COM;.EXE');
   });
 
-  test('an override may fix a value but NEVER add a key — the helper enforces six itself', () => {
+  test('an override may fix a value but NEVER add a key — the helper enforces seven itself', () => {
     // Until pass 16C the override loop copied whatever it was given, so the six-key property
     // was a fact about `buildBrokerLaunchSpec`'s argument list rather than about this helper,
     // and a later caller could widen the environment with nothing to catch it.
@@ -721,7 +721,7 @@ describe('CP-063 §9.1 — custody backend contract and platform scope', () => {
     expect(() => buildAllowlistedEnvironment({ XDG_CACHE_HOME: 'C:\\c' }, {})).not.toThrow();
   });
 
-  test('the PRODUCTION spec carries no key beyond the six, and no PATH or TEMP', () => {
+  test('the PRODUCTION spec carries only the six plus fixed Bun mode, and no PATH or TEMP', () => {
     // ARRIVAL CALIBRATION, first: this process really has the variables whose absence is
     // asserted below. Without it, "the child gets no PATH" is equally satisfied by a parent
     // that has none — a different fact wearing the same result.
