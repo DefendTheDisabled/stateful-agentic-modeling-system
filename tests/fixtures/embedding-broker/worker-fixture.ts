@@ -342,7 +342,7 @@ export async function startWorker(
   mark('staging model cache');
   const modelsRoot = opts.modelsRoot ?? join(getCurrentIsolationLayout().xdgCacheHome, 'sams', 'models');
   if (opts.modelsRoot === undefined) stageModelCache();
-  mark(`staged; artifactBase=${isolatedArtifactBase()}`);
+  mark(`staged; artifactBase=${modelArtifactBaseIn(modelsRoot)}`);
   mark(`entry exists=${existsSync(WORKER_ENTRY)}; spawning worker`);
 
   const child = Bun.spawn([process.execPath, WORKER_ENTRY,

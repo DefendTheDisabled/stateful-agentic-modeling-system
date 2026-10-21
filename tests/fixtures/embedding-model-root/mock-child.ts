@@ -9,11 +9,13 @@ let logLevel = 30;
 const env: Record<string, unknown> = {
   allowLocalModels: false, allowRemoteModels: true,
   useFSCache: true, useBrowserCache: true, useCustomCache: true,
+  experimental_useCrossOriginStorage: true,
   cacheDir: 'unused-poison-cache',
   get logLevel() { return logLevel; },
   set logLevel(value: number) { logLevel = value; ortEnv.logLevel = 'fatal'; },
 };
-if (mode === 'readback-failure') Object.defineProperty(env, 'useFSCache', {
+if (mode === 'readback-failure' || mode === 'cross-origin-readback-failure') Object.defineProperty(env,
+  mode === 'readback-failure' ? 'useFSCache' : 'experimental_useCrossOriginStorage', {
   get: () => true, set: () => {}, configurable: true,
 });
 const factory: Array<{ task: unknown; model: unknown; options: unknown }> = [];
@@ -36,7 +38,8 @@ const provider = new NomicEmbeddingProvider('cpu', mode === 'legacy' ? undefined
 const vector = await provider.embedQuery('query-one');
 const callsBeforeDrift = calls.length;
 if (mode === 'drift') env.allowRemoteModels = true;
-const after = mode === 'drift' ? await provider.embedQuery('query-two') : null;
+if (mode === 'cross-origin-drift') env.experimental_useCrossOriginStorage = true;
+const after = mode === 'drift' || mode === 'cross-origin-drift' ? await provider.embedQuery('query-two') : null;
 console.log(JSON.stringify({
   ok: vector !== null, modelId: provider.modelId, factory, calls,
   loggingBound: getEmbeddingRealmGuard().isLoggingOwnershipBound(),

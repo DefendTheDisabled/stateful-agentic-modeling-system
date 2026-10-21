@@ -68,6 +68,7 @@ console.log(JSON.stringify({ mode, requested: device, activeDevice: provider.act
   document: b64(document), query: b64(query), batch: batch.map(b64), norms, calls, sessions,
   fetchAttempts, cacheAttempts, digests,
   flags: { allowLocalModels: env.allowLocalModels, allowRemoteModels: env.allowRemoteModels,
-    useFSCache: env.useFSCache, useBrowserCache: env.useBrowserCache, useCustomCache: env.useCustomCache },
+    useFSCache: env.useFSCache, useBrowserCache: env.useBrowserCache, useCustomCache: env.useCustomCache,
+    experimental_useCrossOriginStorage: env.experimental_useCrossOriginStorage },
 }));
 process.exit(0);

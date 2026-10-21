@@ -88,7 +88,6 @@ import {
   WORKER_MODELS_ROOT_FLAG,
   fatalLine,
   markFatal,
-  resolveModelsRoot,
 } from './constants.js';
 import {
   FrameReader,
@@ -147,20 +146,6 @@ const MODEL_ID = 'nomic-ai/nomic-embed-text-v1.5';
  * `onnx/model_fp16.onnx`.
  */
 const TOKENIZER_CLOSURE = ['tokenizer.json', 'tokenizer_config.json'];
-
-/**
- * Re-exported, not defined here — CP-063 Phase D pass 2 moved the derivation to
- * `constants.ts`, which carries the full reasoning.
- *
- * The one-line version: the production client composition (`production.ts`) needs this value
- * for `AutoStartConfig.cacheRoot`, and this module is a `FORBIDDEN_SOURCES` member for the
- * §9.1 item-21 client population in both closure modes. The alternative was a third copy of a
- * formula whose own comment says divergence produces a misattributed parity failure.
- *
- * The compatibility re-export remains. CP-stm-097 A's worker and client-process fixture
- * now receive an explicit root; neither derives the model root from its child environment.
- */
-export { resolveModelsRoot };
 
 /* ------------------------------------------------------------------------- */
 /* READY — PROVISIONAL frame shape                                            */

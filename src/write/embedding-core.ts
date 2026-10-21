@@ -243,6 +243,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
         hfEnv.useFSCache = false;
         hfEnv.useBrowserCache = false;
         hfEnv.useCustomCache = false;
+        hfEnv.experimental_useCrossOriginStorage = false;
         if (!this.brokerLoaderReady(hfEnv)) throw new Error('broker loader setup failed');
       } else {
         // Explicit in-process rollback retains its existing cache/download behavior.
@@ -286,7 +287,8 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
 
   private brokerLoaderReady(env: Record<string, unknown>): boolean {
     return env.allowLocalModels === true && env.allowRemoteModels === false
-      && env.useFSCache === false && env.useBrowserCache === false && env.useCustomCache === false;
+      && env.useFSCache === false && env.useBrowserCache === false && env.useCustomCache === false
+      && env.experimental_useCrossOriginStorage === false;
   }
 
   /**

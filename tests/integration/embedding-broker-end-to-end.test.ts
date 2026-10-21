@@ -69,11 +69,13 @@ import {
   SUPERVISOR_IDLE_SHUTDOWN_MAX_MS,
   SUPERVISOR_IDLE_SHUTDOWN_MIN_MS,
   SUPERVISOR_IDLE_SHUTDOWN_MS,
+  WORKER_MODELS_ROOT_FLAG,
 } from '../../src/embedding/broker/constants.js';
 import { createCustodyTreeOps } from '../../src/embedding/broker/monitor.js';
 import { buildCases, type CorpusCase } from '../fixtures/embedding-broker/corpus.js';
 import {
   MODEL_CACHE_AVAILABLE,
+  modelArtifactBaseIn,
   sourceClosureDigests,
   stageModelCacheInto,
   stageModelClosureInto,
@@ -307,7 +309,7 @@ function jobFor(tag: string, dir: string, over: Partial<ClientJob> = {}): Client
   return {
     tag,
     runtimeDirectory: dir,
-    cacheRoot: getCurrentIsolationLayout().xdgCacheHome,
+    cacheRoot: cpuModelsRoot(),
     supervisorEntry: SUPERVISOR_ENTRY,
     workerEntry: WORKER_ENTRY,
     buildIdentity: 'sams-test-e2e',
@@ -324,15 +326,23 @@ function jobFor(tag: string, dir: string, over: Partial<ClientJob> = {}): Client
   };
 }
 
+// CP-stm-097 A: the real Windows custody spawn must quote this opaque model root,
+// not merely a fake argv seam. The CPU-only staging and Arm E use this same root.
+function cpuModelsRoot(): string {
+  return join(getCurrentIsolationLayout().xdgCacheHome, 'e2e models with spaces');
+}
+
+function expectCpuRootHasNoFp16(modelsRoot: string): void {
+  expect(existsSync(join(modelArtifactBaseIn(modelsRoot), 'onnx', 'model_fp16.onnx')),
+    'the fp16 artifact is deliberately NOT staged in the actual CPU worker root').toBe(false);
+}
+
 /**
- * @param cacheHomeOverride Redirect the CLIENT's `XDG_CACHE_HOME`, for arms whose binding
- *   needs a closure the shared isolated cache deliberately does not stage.
+ * @param cacheHomeOverride Optional checked client-XDG isolation, retained for existing arms.
  *
- * **Why an override exists at all.** `job.cacheRoot` reaches the *supervisor and worker* (as
- * `--cache-root`); it does not reach the client, which resolves its own models root from the
- * ambient environment to reconstruct §4.4's expected profile. An arm running a non-CPU/q8
- * binding therefore needs both, pointed at the same root, or the client digests one closure
- * while the worker loads another.
+ * CP-stm-097 A makes `job.cacheRoot` the explicit model root for BOTH the client's
+ * expected-profile reconstruction and the supervisor/worker handoff. This override
+ * no longer determines profile agreement; it is harmless isolation, not a root contract.
  *
  * **Why it is CHECKED rather than merely documented.** `XDG_CACHE_HOME` is a
  * `PROTECTED_ENV_KEYS` member, and `buildIsolatedProcessEnvironment` rejects it as metadata
@@ -492,7 +502,7 @@ beforeAll(() => {
   if (!IS_WINDOWS) return;
   mkdirSync(ROOT, { recursive: true });
   writeFileSync(join(ROOT, 'OWNER.txt'), 'CP-063 Stage A pass 14 — Partner-Opus. Disposable.\n');
-  if (MODEL_CACHE_AVAILABLE) stageModelCacheInto(getCurrentIsolationLayout().xdgCacheHome);
+  if (MODEL_CACHE_AVAILABLE) stageModelCacheInto(cpuModelsRoot());
 });
 
 afterAll(async () => {
@@ -589,6 +599,7 @@ describe('CP-063 §4.3 — a first request spawns a supervisor and returns a rea
   test.skipIf(!RUNNABLE)('cold start → spawned supervisor → real worker → bitwise-correct vector', async () => {
     const dir = freshRuntimeDir('arm1-spawn');
     const job = jobFor('arm1-spawn', dir);
+    expect(job.cacheRoot, 'the real custody-spawn root must exercise Windows quoting').toContain(' ');
 
     // Nothing is serving, and that is asserted rather than assumed: a stale supervisor from a
     // previous arm would make "a supervisor exists afterwards" satisfiable without a spawn.
@@ -608,6 +619,7 @@ describe('CP-063 §4.3 — a first request spawns a supervisor and returns a rea
       expect(got, `item ${id} must be present — ${describeRun(run)}`).toBeDefined();
       expect(got!.vectorB64, `item ${id} must be a vector, not null — ${describeRun(run)}`).not.toBeNull();
       expect(got!.dimensions, `item ${id} dimensions`).toBe(768);
+      expect(got!.producingBinding, `item ${id} has same-call façade attribution`).toBe('cpu/q8');
 
       const oracle = refA.scalar[id]?.vec;
       expect(typeof oracle, `the oracle must carry ${id}`).toBe('string');
@@ -634,6 +646,7 @@ describe('CP-063 §4.3 — a first request spawns a supervisor and returns a rea
     // §24: the argv contract carries the endpoint but NEVER `T`.
     expect(sup.CommandLine, 'argv carries the runtime directory').toContain('--runtime-dir');
     expect(sup.CommandLine, 'argv carries the isolated cache root').toContain('--cache-root');
+    expect(sup.CommandLine, 'the supervisor received the spaced model root').toContain(job.cacheRoot);
 
     expect(await inOuterTree(dir, sup.ProcessId),
       'the supervisor must live inside the outer named job (§4.11.1a)').toBe(true);
@@ -642,8 +655,13 @@ describe('CP-063 §4.3 — a first request spawns a supervisor and returns a rea
     const workers = workersOf(sup.ProcessId);
     expect(workers.length, `the supervisor must own exactly one worker — ${JSON.stringify(workers)}`).toBe(1);
     expect(workers[0]!.CommandLine, 'the worker is the real entrypoint').toContain('worker.ts');
+    expect(workers[0]!.CommandLine, 'private argv carries the required model-root flag').toContain(WORKER_MODELS_ROOT_FLAG);
+    expect(workers[0]!.CommandLine, 'the Windows-spawned worker received the complete spaced root').toContain(job.cacheRoot);
     expect(await inOuterTree(dir, workers[0]!.ProcessId),
       'the worker must also be inside the outer tree').toBe(true);
+    console.warn(`[CP097A real-chain] ${JSON.stringify({ modelsRoot: job.cacheRoot,
+      supervisor: sup, worker: workers[0], items: run.result!.items.map(({ id, dimensions, producingBinding }) =>
+        ({ id, dimensions, producingBinding })) })}`);
 
     /* ---- the records the next election will read -------------------------------- */
     const generations = readGenerations(dir);
@@ -691,24 +709,21 @@ describe('CP-063 §4.3 — a first request spawns a supervisor and returns a rea
    *      non-run that reads exactly like a pass. Fixed by adding the key to
    *      `SAFE_INHERITED_ENV_KEYS`, beside the existing `SAMS_TEST_SIGNAL_FIXTURE` precedent.
    *
-   *   2. **The client digests a different root than the worker loads from.**
-   *      `client-process.ts` reconstructs §4.4's expected profile from its **ambient** models
-   *      root (`XDG_CACHE_HOME`), while `job.cacheRoot` reaches only the supervisor and worker
-   *      (as `--cache-root`). Staging fp16 into a private `gpuCacheRoot` was therefore
-   *      necessary and not sufficient — the client still digested the shared isolated cache
-   *      and died `ENOENT` on `model_fp16.onnx` before any worker existed. Fixed by pointing
-   *      BOTH halves at `gpuCacheRoot` through `spawnClient`'s checked override.
+   *   2. **The client historically digested a different root than the worker loaded.**
+   *      The old client fixture derived from ambient XDG while `job.cacheRoot` reached
+   *      only the supervisor and worker, requiring a checked override as well. CP-stm-097 A
+   *      replaces that dual contract: the client reconstructs directly from `job.cacheRoot`,
+   *      and the worker receives the same root through required `--models-root`.
    *
    *      Staging fp16 into the *shared* cache would also have made this arm run, and was
    *      rejected: `worker-fixture.ts` stages exactly the CPU/q8 closure *"so a silent fp16
    *      fallback fails loudly"*, and arm E asserts that absence. That safeguard protects
    *      every CPU arm in this file and outranks this one.
    *
-   *   3. **`nvidia-smi` cannot answer inside the isolated child** — exit 255, empty stderr,
-   *      under a bare name and the absolute `System32` path alike, while answering normally
-   *      from an ordinary shell. See {@link readFreeVram} for why the gate records that as a
-   *      reason and proceeds on the operator's marker rather than failing closed on an
-   *      instrument that cannot run here.
+   *   3. **`nvidia-smi` historically could not answer inside the isolated child.**
+   *      The inherited ProgramFiles/ProgramW6432 fix made that instrument usable. The current
+   *      gate requires an immediately preceding measured reading; an unmeasurable device
+   *      fails the arm rather than proceeding on the operator's marker alone.
    */
   test.skipIf(!RUNNABLE || !GPU_REQUESTED)(
     'REAL CHAIN on the GPU: cold start -> spawned supervisor -> webgpu/fp16 worker -> bitwise-correct vector',
@@ -741,9 +756,9 @@ describe('CP-063 §4.3 — a first request spawns a supervisor and returns a rea
       //
       // So this arm gets its own root, staged through B1's per-binding
       // `stageModelClosureInto`. Copy-never-link means the staged bytes are identical to the
-      // production cache's, so the client's digest reconstruction and the worker's load agree
-      // even though they resolve different roots.
-      const gpuCacheRoot = join(ROOT, 'gpu-cache');
+      // authorized source fixture's. The client digests and worker loads the SAME explicit
+      // model root; no ambient-XDG reconstruction or nested copy is involved.
+      const gpuCacheRoot = join(ROOT, 'gpu cache with spaces');
       stageModelClosureInto(gpuCacheRoot, { executionProvider: 'webgpu', dtype: 'fp16' });
 
       const dir = freshRuntimeDir('arm1-gpu');
@@ -755,8 +770,7 @@ describe('CP-063 §4.3 — a first request spawns a supervisor and returns a rea
       expect(supervisorsFor(dir).length, 'no supervisor may exist before the first request').toBe(0);
       expect(readEndpoint(dir).status, 'a cold R has no endpoint record').toBe('absent');
 
-      // Both halves point at the SAME root: the client digests its expected closure from
-      // `XDG_CACHE_HOME`, the worker loads from `--cache-root`. Pointed apart, §4.4 refuses.
+      // Both halves use job.cacheRoot. The checked XDG override is retained only as isolation.
       const run = await runClient(job, gpuCacheRoot);
       expect(run.result, `the client must produce a result file - ${describeRun(run)}`).not.toBeNull();
       expect(run.result!.error, `the client must not throw - ${describeRun(run)}`).toBeNull();
@@ -782,6 +796,7 @@ describe('CP-063 §4.3 — a first request spawns a supervisor and returns a rea
         expect(got, `item ${id} must be present - ${describeRun(run)}`).toBeDefined();
         expect(got!.vectorB64, `item ${id} must be a vector, not null - ${describeRun(run)}`).not.toBeNull();
         expect(got!.dimensions, `item ${id} dimensions`).toBe(768);
+        expect(got!.producingBinding, `item ${id} has same-call façade attribution`).toBe('webgpu/fp16');
 
         const oracle = fp16.scalar[id]?.vec;
         expect(typeof oracle, `the fp16 oracle must carry ${id}`).toBe('string');
@@ -798,7 +813,12 @@ describe('CP-063 §4.3 — a first request spawns a supervisor and returns a rea
       const workers = workersOf(sup.ProcessId);
       expect(workers.length, `the supervisor must own exactly one worker - ${JSON.stringify(workers)}`).toBe(1);
       expect(workers[0]!.CommandLine, 'the worker is the real entrypoint').toContain('worker.ts');
+      expect(workers[0]!.CommandLine, 'private argv carries the required model-root flag').toContain(WORKER_MODELS_ROOT_FLAG);
+      expect(workers[0]!.CommandLine, 'the Windows-spawned worker received the complete spaced root').toContain(gpuCacheRoot);
       expect(await inOuterTree(dir, workers[0]!.ProcessId), 'the worker is inside the outer tree').toBe(true);
+      console.warn(`[CP097A real-chain] ${JSON.stringify({ modelsRoot: gpuCacheRoot,
+        supervisor: sup, worker: workers[0], items: run.result!.items.map(({ id, dimensions, producingBinding }) =>
+          ({ id, dimensions, producingBinding })) })}`);
 
       // §4.4 refuses any peer whose profile is not exact-equal to the client's reconstruction,
       // so a returned vector is itself proof the worker ran THIS binding. Pinned explicitly so
@@ -830,6 +850,7 @@ describe('CP-063 §4.3 — a first request spawns a supervisor and returns a rea
     expect(run.result!.error, 'the control client must not throw').toBeNull();
     for (const item of run.result!.items) {
       expect(item.vectorB64, `${item.id} must be null without autoStart`).toBeNull();
+      expect(item.producingBinding, 'no nonexistent vector is attributed').toBeNull();
     }
     // §4.3: discovery found nothing serving and the client did not elect.
     expect(run.result!.availability.map((a) => a.reason),
@@ -1193,6 +1214,18 @@ describe('CP-063 §4.9 — the idle window travels on argv as the seventh flag',
 /* ========================================================================= */
 
 describe('CP-063 §7.2a — the copied closure, and the untouched original', () => {
+  test.skipIf(!IS_WINDOWS)('fp16 absence guard rejects an actual-root member despite an empty old nested root', () => {
+    const calibrationRoot = join(ROOT, 'absence calibration');
+    const model = 'nomic-ai/nomic-embed-text-v1.5';
+    const file = join(calibrationRoot, model, 'onnx', 'model_fp16.onnx');
+    mkdirSync(join(calibrationRoot, model, 'onnx'), { recursive: true });
+    expect(() => expectCpuRootHasNoFp16(calibrationRoot)).not.toThrow();
+    writeFileSync(file, new Uint8Array([1]));
+    expect(existsSync(join(calibrationRoot, 'sams', 'models', model, 'onnx', 'model_fp16.onnx'))).toBe(false);
+    try {
+      expect(() => expectCpuRootHasNoFp16(calibrationRoot)).toThrow();
+    } finally { rmSync(file); }
+  });
   /**
    * A1's discipline, applied to the staging this file added: **copy, never link**, so the
    * production cache is read and nothing else. Digests are taken over exactly the four files
@@ -1204,8 +1237,6 @@ describe('CP-063 §7.2a — the copied closure, and the untouched original', () 
     const after = sourceClosureDigests();
     expect(Object.keys(after).length, 'four CPU/q8 files are digested').toBe(4);
     expect(after, 'the production cache must be unchanged').toEqual(PRODUCTION_DIGESTS);
-    expect(existsSync(join(getCurrentIsolationLayout().xdgCacheHome,
-      'sams', 'models', 'nomic-ai', 'nomic-embed-text-v1.5', 'onnx', 'model_fp16.onnx')),
-      'the fp16 artifact is deliberately NOT staged').toBe(false);
+    expectCpuRootHasNoFp16(cpuModelsRoot());
   });
 });
