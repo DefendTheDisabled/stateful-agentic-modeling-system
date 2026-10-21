@@ -49,6 +49,8 @@
  */
 
 import { afterAll, describe, expect, test } from 'bun:test';
+import { testInterpreterProof } from '../fixtures/broker-interpreter-fixture.js';
+const INTERPRETER_PROOF = await testInterpreterProof();
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -172,6 +174,7 @@ function makeRig(name: string, spawnReal = false, childEnv: Record<string, strin
   const host = new BrokerWorkerHost(
     {
       workerEntry: entry,
+      interpreterProof: INTERPRETER_PROOF,
       workingDirectory: run,
       cacheRoot: join(dir, 'cache'),
       executionProvider: 'cpu',

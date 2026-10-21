@@ -126,7 +126,7 @@ import {
 } from './failure-record.js';
 import type { AclVerifier, ExitClass, GpuPosture } from './failure-record.js';
 import { FramingError, encodeResponseFrame, writeFrame } from './framing.js';
-import { safeWorkingDirectoryFor } from './launch.js';
+import { safeWorkingDirectoryFor, interpreterProofMatches, type InterpreterProof } from './launch.js';
 import {
   BrokerQueue,
   type SettledParent,
@@ -2155,6 +2155,8 @@ export function buildSupervisorArgv(args: SupervisorArguments): string[] {
 export interface SupervisorPlatform {
   readonly custody: CustodyBackend;
   readonly channel: ChannelAdapter;
+  /** The entry's actual executing-script receipt; no supervisor-child probe is permitted. */
+  readonly interpreterProof: InterpreterProof;
   /**
    * §4.9 / §4.11.5's teardown lock. **Required, not optional, and that is the fix.**
    *
@@ -2470,6 +2472,9 @@ export async function runSupervisor(
   options: RunSupervisorOptions = {},
 ): Promise<number> {
   const nowMs = options.nowMs ?? Date.now;
+  if (!interpreterProofMatches(platform.interpreterProof, process.execPath, undefined, args.buildIdentity)) {
+    return EXIT_SUPERVISOR_START_REFUSED;
+  }
 
   // §4.11.1a: a host that cannot form the two-level topology fails closed rather than
   // degrading to partial custody, and it must fail BEFORE an endpoint exists for a client
@@ -2711,6 +2716,7 @@ export async function runSupervisor(
       // makes "what was gated" and "what was launched" the same fact by construction.
       executionProvider: provider,
       environment: options.workerEnvironment,
+      interpreterProof: platform.interpreterProof,
       readyDeadlineMs: options.readyDeadlineMs,
       replacementBound: options.replacementBound,
     },
@@ -3147,4 +3153,3 @@ export async function waitForIdle(
  *
  * Recorded for Rev 38 as a CP-versus-code disagreement rather than resolved silently.
  */
-

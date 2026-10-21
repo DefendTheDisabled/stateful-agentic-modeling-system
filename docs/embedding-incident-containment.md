@@ -1,6 +1,6 @@
 # SAMS - Embedding Incident Containment (Developer Contract)
 Author: Partner-Opus 2026-08-27T05:47-05:00
-Edited by: Partner-GPT 2026-10-20T19:09-05:00 — CP-stm-093 A1: distinguish verified old-tree repair from successful successor election.
+Edited by: Partner-GPT 2026-10-20T19:42-05:00 — CP-stm-093 A1/A2: truthful repair outcomes and pre-counted interpreter proof; preserve the testing-section scope.
 
 ---
 
@@ -184,6 +184,8 @@ A running process also **cannot self-detect** that its resident closure has dive
 
 ## 4. Testing this subsystem
 
+All tests run through CP-064's supervised entrypoint: `bun run test -- <selectors>` or `bun run test`. **Raw `bun test` fails closed.** Never patch the harness under CP-062 authority.
+
 ### Broker repair outcome (CP-stm-093 A1)
 
 The broker monitor reports `repaired` and `repair_successor_elected` only when election
@@ -195,7 +197,15 @@ successor; its availability reason remains the original discovery-derived reason
 call may use a successor another client subsequently starts. Actual issued-spawn failure
 accounting, elected repair, and death-before-successor requirements are unchanged.
 
-All tests run through CP-064's supervised entrypoint: `bun run test -- <selectors>` or `bun run test`. **Raw `bun test` fails closed.** Never patch the harness under CP-062 authority.
+### Interpreter preflight (CP-stm-093 A2)
+
+Both real client recovery roots qualify the Bun script interpreter before entering election
+or repair. A proof timeout is retryable and uncounted: no generation/pair/exit-marker edit,
+old-owner termination, or issued-spawn failure. The running supervisor passes its matching
+executing-script receipt to the worker host, so cold and replacement workers need no
+metadata-probe child. Source and real compiled Windows OpenCode are separate acceptance
+arms. See [the broker launch contract](embedding-broker.md) for proof, cache and environment
+boundaries. This does not supply a missing model or change device policy.
 
 ### The paired privacy oracle
 

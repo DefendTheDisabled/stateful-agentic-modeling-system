@@ -76,6 +76,8 @@
  */
 
 import { describe, expect, test } from 'bun:test';
+import { testInterpreterProof } from '../fixtures/broker-interpreter-fixture.js';
+const INTERPRETER_PROOF = await testInterpreterProof();
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
 import { join } from 'node:path';
@@ -211,6 +213,7 @@ async function makeLiveRig(name: string, options: LiveRigOptions = {}): Promise<
   const host = new BrokerWorkerHost(
     {
       workerEntry: join(SRC, 'worker.ts'),
+      interpreterProof: INTERPRETER_PROOF,
       workingDirectory: join(dir, 'run'),
       // The staged CPU/q8 closure this process's own `reconstructExpectedProfile` digests, so
       // the client's expected core and the worker's reported one are built from one closure.

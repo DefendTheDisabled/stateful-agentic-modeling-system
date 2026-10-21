@@ -25,6 +25,8 @@
  */
 
 import { afterAll, describe, expect, test } from 'bun:test';
+import { testInterpreterProof } from '../fixtures/broker-interpreter-fixture.js';
+const INTERPRETER_PROOF = await testInterpreterProof();
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -233,6 +235,7 @@ describe('CP-063 B1 — launch contract', () => {
     await Bun.write(scriptPath, '// present so the spec accepts it\n');
     const spec = buildBrokerLaunchSpec({
       scriptPath,
+      interpreterProof: INTERPRETER_PROOF,
       workingDirectory: workDir,
       cacheRoot: join(dir, 'cache'),
       scriptArgs: [WORKER_PROFILE_FLAG, 'cpu/q8'],
@@ -252,18 +255,20 @@ describe('CP-063 B1 — launch contract', () => {
     expect(args[0]).toBe('--conditions=browser');
   });
 
-  test('the ENVIRONMENT is untouched — six keys, NUMBER_OF_PROCESSORS still among them', async () => {
+  test('the ENVIRONMENT retains six keys plus fixed Bun mode; NUMBER_OF_PROCESSORS unchanged', async () => {
     await Bun.write(scriptPath, '// present so the spec accepts it\n');
     const spec = buildBrokerLaunchSpec({
       scriptPath,
+      interpreterProof: INTERPRETER_PROOF,
       workingDirectory: workDir,
       cacheRoot: join(dir, 'cache'),
       scriptArgs: [WORKER_PROFILE_FLAG, 'cpu/q8'],
     });
     if (!spec.ok) throw new Error('unreachable');
-    // §7.2b: the six-key allowlist is unchanged and carries no profile. The binding travels
+    // CP-stm-093 A2: six existing keys plus fixed Bun mode, with no profile. The binding travels
     // on argv precisely so it does not become ambient environment state.
-    expect(MINIMAL_ENVIRONMENT_ALLOWLIST).toHaveLength(6);
+    expect(MINIMAL_ENVIRONMENT_ALLOWLIST).toHaveLength(7);
+    expect(spec.spec.environment.BUN_BE_BUN).toBe('1');
     expect(MINIMAL_ENVIRONMENT_ALLOWLIST.map((e) => e.key)).toContain('NUMBER_OF_PROCESSORS');
     for (const key of Object.keys(spec.spec.environment)) {
       expect(MINIMAL_ENVIRONMENT_ALLOWLIST.map((e) => e.key)).toContain(key);
@@ -456,6 +461,7 @@ function makeRig(name: string, provider: 'cpu' | 'webgpu' = 'cpu'): Rig {
   const host = new BrokerWorkerHost(
     {
       workerEntry: entry,
+      interpreterProof: INTERPRETER_PROOF,
       workingDirectory: run,
       cacheRoot: join(dir, 'cache'),
       executionProvider: provider,

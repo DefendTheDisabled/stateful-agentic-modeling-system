@@ -135,7 +135,7 @@ import {
   type WorkerRuntimeFacts,
 } from './execution-profile.js';
 import { FramingError, encodeRequestFrame, type ByteSink, type DecodedFrame } from './framing.js';
-import { buildBrokerLaunchSpec } from './launch.js';
+import { buildBrokerLaunchSpec, interpreterProofMatches, type InterpreterProof } from './launch.js';
 import {
   MAX_TEXT_CHARS,
   PROTOCOL_VERSION,
@@ -357,6 +357,8 @@ export interface WorkerHostConfig {
   /** The explicit model-cache/artifact root (§4.8 step 4). */
   readonly cacheRoot: string;
   readonly interpreterPath?: string;
+  /** Executing-supervisor receipt, or an explicit override qualified before counted startup. */
+  readonly interpreterProof: InterpreterProof;
   /**
    * The child's environment.
    *
@@ -737,6 +739,10 @@ export class BrokerWorkerHost implements WorkerHost {
   private unexpectedDeath: (() => void) | null = null;
 
   constructor(config: WorkerHostConfig, deps: WorkerHostDependencies) {
+    if (!interpreterProofMatches(config.interpreterProof,
+      config.interpreterPath ?? process.execPath)) {
+      throw new Error('worker interpreter proof required before counted startup');
+    }
     this.config = config;
     this.deps = deps;
     this.effectiveProvider = config.executionProvider;
@@ -1010,16 +1016,17 @@ export class BrokerWorkerHost implements WorkerHost {
       workingDirectory: this.config.workingDirectory,
       cacheRoot: this.config.cacheRoot,
       interpreterPath: this.config.interpreterPath,
+      interpreterProof: this.config.interpreterProof,
       // **The channel `launch.ts` already had, used rather than a sixth supervisor flag.**
       // §7.2b requires the five supervisor flags preserved; `scriptArgs` is appended after
       // the script path (`launch.ts` `buildBrokerLaunchSpec`), so it lands on the *worker's*
       // argv and never touches the interpreter's flags or the supervisor's contract. The
-      // environment is untouched: the six-key allowlist is unchanged and carries no profile.
+      // environment remains the original six keys plus fixed Bun mode, with no profile.
       scriptArgs: [WORKER_PROFILE_FLAG, formatProfileBinding(requested)],
     });
     if (!spec.ok) throw new Error(`worker launch spec: ${spec.reason}`);
 
-    const env = this.config.environment ?? spec.spec.environment;
+    const env = this.config.environment ? { ...this.config.environment, BUN_BE_BUN: '1' } : spec.spec.environment;
     // The spec's OWN argv, not a hand-rebuilt copy. Until pass 9 this line was
     // `[interpreter, '--conditions=browser', workerEntry]`, which hard-coded a flag whose
     // real source is `BuildLaunchOptions.conditions`: a change to that default would have

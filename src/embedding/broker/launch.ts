@@ -13,8 +13,8 @@
  *
  * 1. **`process.execPath` is NOT assumed correct.** OpenCode launches via
  *    `bun x bun@1.3.14`, so the running interpreter may not be the one a naive re-invoke
- *    would pick. The resolved path is **validated before use** and the resolution is
- *    reported, so a wrong interpreter is a typed refusal rather than a mysterious child.
+ *    would pick. CP-stm-093 A2 separates candidate resolution from metadata-only script
+ *    proof before election/repair. A wrong interpreter is an uncounted typed preflight.
  * 2. **Windows needs a fully-formed command line, not an argv array.** `CreateProcessW`
  *    takes one string, and the quoting rules are unforgiving — see {@link quoteWin32Argument}.
  *    `Bun.spawn` is not an option here at all: it cannot pass creation flags and
@@ -34,7 +34,9 @@
  * precisely because Stage A does *not* pin `intraOpNumThreads`; see the Rev 31 deviation).
  */
 
-import { existsSync, mkdirSync, statSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, readdirSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 
 /* ------------------------------------------------------------------------- */
@@ -55,6 +57,7 @@ export const MINIMAL_ENVIRONMENT_ALLOWLIST: ReadonlyArray<{ key: string; why: st
   { key: 'XDG_CACHE_HOME', why: 'THE explicit model-cache/artifact root required by §4.8 step 4. The provider resolves cacheBase from it.' },
   { key: 'NUMBER_OF_PROCESSORS', why: "ORT's default intra-op thread count derives from it. Load-bearing because Stage A does not pin intraOpNumThreads (Rev 31 deviation), so both sides must at least see the same machine." },
   { key: 'PATHEXT', why: 'Windows process creation consults it; a missing value produces surprising resolution behaviour.' },
+  { key: 'BUN_BE_BUN', why: 'Fixed at 1, never inherited: compiled OpenCode must execute the external Bun script, not its bundled application.' },
 ];
 
 /** Explicitly NOT inherited, recorded so the exclusions are reviewable rather than implicit. */
@@ -62,7 +65,7 @@ export const DELIBERATELY_EXCLUDED_ENVIRONMENT: ReadonlyArray<{ key: string; why
   { key: 'PATH', why: 'The interpreter is invoked fully qualified, so PATH is unnecessary; inheriting it would import arbitrary operator state into a custody-critical process.' },
   { key: 'USERNAME / USERDOMAIN / COMPUTERNAME', why: 'Identity material with no operational need; §4.1 keeps diagnostics content-free.' },
   { key: 'TEMP / TMP', why: 'A broker process must not inherit an ambient temp root; where scratch is needed it is given an explicit path.' },
-  { key: 'NODE_OPTIONS / BUN_* ', why: 'Would let ambient operator configuration change the runtime under a process whose whole purpose is a reproducible stack.' },
+  { key: 'NODE_OPTIONS / arbitrary BUN_*', why: 'Would let ambient configuration change the runtime. Only the fixed BUN_BE_BUN=1 constant is supplied.' },
 ];
 
 /**
@@ -96,6 +99,7 @@ export function buildAllowlistedEnvironment(
 ): Record<string, string> {
   const out: Record<string, string> = {};
   for (const { key } of MINIMAL_ENVIRONMENT_ALLOWLIST) {
+    if (key === 'BUN_BE_BUN') continue;
     const v = source[key];
     if (typeof v === 'string' && v.length > 0) out[key] = v;
   }
@@ -103,8 +107,10 @@ export function buildAllowlistedEnvironment(
     if (!MINIMAL_ENVIRONMENT_ALLOWLIST.some((entry) => entry.key === k)) {
       throw new Error(`environment override '${k}' is not on the broker allowlist`);
     }
+    if (k === 'BUN_BE_BUN' && v !== '1') throw new Error('broker Bun mode must be 1');
     out[k] = v;
   }
+  out.BUN_BE_BUN = '1';
   return out;
 }
 
@@ -170,13 +176,12 @@ export type InterpreterResolution =
   | { readonly ok: false; readonly reason: string };
 
 /**
- * Resolve and **validate** the Bun interpreter.
+ * Resolve the interpreter CANDIDATE; this synchronous file check is not script proof.
  *
  * §7.2a is explicit that `process.execPath` is not assumed correct, because OpenCode
  * launches through `bun x bun@1.3.14`. This therefore prefers an explicitly configured
  * path and, either way, validates that the result exists and is a file before it is used.
- * A failed validation is a typed refusal — the alternative is a `CreateProcessW` failure
- * whose cause is invisible at the call site.
+ * Async qualification below proves execution, before any counted launch.
  */
 export function resolveInterpreter(explicitPath?: string): InterpreterResolution {
   const candidate = explicitPath ?? process.execPath;
@@ -190,6 +195,308 @@ export function resolveInterpreter(explicitPath?: string): InterpreterResolution
     return { ok: false, reason: 'interpreter path could not be inspected' };
   }
   return { ok: true, path: candidate, source };
+}
+
+/* CP-stm-093 A2: qualification is client preflight, NEVER a counted spawn. */
+export const INTERPRETER_PROOF_VERSION = 'sams.broker.interpreter/1';
+export const INTERPRETER_QUALIFIER = 'cp093-a2-2';
+export const INTERPRETER_PROOF_TIMEOUT_MS = 2_000;
+export const BROKER_CONDITIONS: readonly string[] = Object.freeze(['browser']);
+export const INTERPRETER_METADATA_CAP_BYTES = 4_096;
+
+/** Fixed shipped code. The fresh challenge is argv data, never interpolated/evaluated code. */
+export const INTERPRETER_PROBE_SCRIPT = `
+const conditions = [];
+for (let i = 0; i < process.execArgv.length; i++) {
+  const a = process.execArgv[i];
+  if (a.startsWith('--conditions=')) conditions.push(a.slice(13));
+  else if (a === '--conditions') conditions.push(process.execArgv[++i]);
+}
+console.log(JSON.stringify({
+  schema: 'sams.broker.interpreter/1', challenge: process.argv.at(-1),
+  bun: process.versions.bun ?? null, platform: process.platform, arch: process.arch,
+  mode: process.env.BUN_BE_BUN === '1' ? 'bun-script' : null,
+  conditions: conditions.sort()
+}));`;
+
+export interface InterpreterProof {
+  readonly schema: typeof INTERPRETER_PROOF_VERSION;
+  readonly qualifier: typeof INTERPRETER_QUALIFIER;
+  readonly buildIdentity: string;
+  readonly path: string;
+  readonly fileIdentity: string;
+  readonly bunVersion: string;
+  readonly platform: NodeJS.Platform;
+  readonly arch: string;
+  readonly mode: 'bun-script';
+  readonly conditions: readonly string[];
+  readonly source: 'probe' | 'executing-script';
+}
+
+export interface InterpreterPreflightDetail {
+  readonly cause: 'candidate_unavailable' | 'probe_timeout' | 'probe_failed'
+    | 'probe_response_invalid' | 'interpreter_changed' | 'proof_unavailable';
+  readonly retryable: boolean;
+  readonly action: 'retry_preflight' | 'select_script_capable_bun';
+}
+export type InterpreterQualification =
+  | { readonly ok: true; readonly proof: InterpreterProof }
+  | { readonly ok: false; readonly detail: InterpreterPreflightDetail };
+
+export interface InterpreterProbeRequest {
+  readonly commandLine: readonly string[];
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string>>;
+}
+export interface InterpreterProbeChild {
+  readonly stdout: ReadableStream<Uint8Array>;
+  readonly stderr: ReadableStream<Uint8Array>;
+  readonly exited: Promise<number>;
+  kill(): void;
+}
+/** Concrete production spawning belongs ONLY to client composition. */
+export type InterpreterProbeSpawner = (request: InterpreterProbeRequest) => InterpreterProbeChild;
+
+interface PendingInterpreterProof {
+  readonly promise: Promise<InterpreterQualification>;
+  /** An unanswered kill remains owned; it cannot wedge callers or multiply probe children. */
+  retirement?: {
+    readonly child: InterpreterProbeChild;
+    readonly root: string | undefined;
+    readonly completion: Promise<void>;
+  };
+}
+interface InterpreterCache {
+  readonly positive: Map<string, InterpreterProof>;
+  readonly pending: Map<string, PendingInterpreterProof>;
+}
+const INTERPRETER_CACHE_KEY = Symbol.for(`dtd.sams.broker-interpreter.${INTERPRETER_QUALIFIER}`);
+function interpreterCache(): InterpreterCache {
+  const realm = globalThis as typeof globalThis & { [INTERPRETER_CACHE_KEY]?: InterpreterCache };
+  const existing = realm[INTERPRETER_CACHE_KEY];
+  if (existing) {
+    if (!(existing.positive instanceof Map) || !(existing.pending instanceof Map)) {
+      throw new Error('incompatible interpreter cache');
+    }
+    return existing;
+  }
+  return realm[INTERPRETER_CACHE_KEY] = { positive: new Map(), pending: new Map() };
+}
+
+/** No hashes of a 100+ MB executable on the hot path; native file ID and change metadata. */
+function interpreterFile(path: string): { path: string; identity: string } | null {
+  try {
+    const canonical = realpathSync.native(path);
+    const stat = statSync(canonical, { bigint: true });
+    if (!stat.isFile()) return null;
+    // Signed-negative NTFS IDs are valid; preserve them losslessly rather than reject them.
+    return { path: canonical, identity: [stat.dev, stat.ino, stat.size, stat.birthtimeNs, stat.mtimeNs, stat.ctimeNs].join(':') };
+  } catch { return null; }
+}
+
+function conditionsFromArgv(argv: readonly string[]): string[] {
+  const conditions: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a.startsWith('--conditions=')) conditions.push(a.slice(13));
+    else if (a === '--conditions' && argv[i + 1]) conditions.push(argv[++i]!);
+  }
+  return conditions.sort();
+}
+
+export function interpreterProofMatches(
+  proof: InterpreterProof | undefined,
+  path = process.execPath,
+  conditions: readonly string[] = BROKER_CONDITIONS,
+  buildIdentity?: string,
+): proof is InterpreterProof {
+  if (!proof || proof.schema !== INTERPRETER_PROOF_VERSION || proof.qualifier !== INTERPRETER_QUALIFIER
+    || proof.mode !== 'bun-script' || proof.platform !== process.platform || proof.arch !== process.arch
+    || typeof proof.bunVersion !== 'string' || !/^\d+\.\d+\.\d+[^\s]{0,64}$/.test(proof.bunVersion)
+    || (buildIdentity !== undefined && proof.buildIdentity !== buildIdentity)
+    || JSON.stringify(proof.conditions) !== JSON.stringify([...conditions].sort())) return false;
+  return interpreterFile(path)?.identity === proof.fileIdentity;
+}
+
+/** Entry-composed evidence: a compiled app process alone cannot mint a script receipt. */
+export function executingInterpreterProof(scriptPath: string, buildIdentity: string): InterpreterProof {
+  const file = interpreterFile(process.execPath);
+  const main = typeof Bun !== 'undefined' ? Bun.main : '';
+  if (!file || !process.versions.bun || process.env.BUN_BE_BUN !== '1'
+    || !isAbsolute(main) || realpathSync.native(main) !== realpathSync.native(scriptPath)) {
+    throw new Error('executing Bun script proof unavailable');
+  }
+  const conditions = conditionsFromArgv(process.execArgv);
+  if (JSON.stringify(conditions) !== JSON.stringify(BROKER_CONDITIONS)) {
+    throw new Error('executing Bun script conditions mismatch');
+  }
+  return Object.freeze({
+    schema: INTERPRETER_PROOF_VERSION, qualifier: INTERPRETER_QUALIFIER, buildIdentity,
+    path: file.path, fileIdentity: file.identity, bunVersion: process.versions.bun,
+    platform: process.platform, arch: process.arch, mode: 'bun-script', conditions: Object.freeze(conditions),
+    source: 'executing-script',
+  });
+}
+
+/** Probe-only roots. The target broker environment remains the original six keys + Bun mode. */
+export function interpreterProbeEnvironment(root: string, source = process.env): Record<string, string> {
+  const env: Record<string, string> = { BUN_BE_BUN: '1' };
+  for (const key of ['SystemRoot', 'windir', 'PATHEXT']) {
+    const value = source[key];
+    if (value) env[key] = value;
+  }
+  for (const key of ['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'TMPDIR',
+    'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME']) {
+    const directory = join(root, key.toLowerCase());
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    env[key] = directory;
+  }
+  return env;
+}
+
+/** Coalesced, positive-only, identity/build/conditions-qualified cache across module copies. */
+export async function qualifyBrokerInterpreter(options: {
+  readonly interpreterPath?: string;
+  readonly buildIdentity: string;
+  readonly conditions?: readonly string[];
+  readonly spawn: InterpreterProbeSpawner;
+}): Promise<InterpreterQualification> {
+  const deadline = performance.now() + INTERPRETER_PROOF_TIMEOUT_MS;
+  const refused = (cause: InterpreterPreflightDetail['cause'], retryable = true): InterpreterQualification =>
+    ({ ok: false, detail: { cause, retryable, action: retryable ? 'retry_preflight' : 'select_script_capable_bun' } });
+  const candidate = resolveInterpreter(options.interpreterPath);
+  if (!candidate.ok) return refused('candidate_unavailable');
+  const file = interpreterFile(candidate.path);
+  if (!file) return refused('candidate_unavailable');
+  const conditions = [...(options.conditions ?? BROKER_CONDITIONS)].sort();
+  const key = JSON.stringify([INTERPRETER_QUALIFIER, options.buildIdentity, file.identity, conditions]);
+  let cache: InterpreterCache;
+  try { cache = interpreterCache(); } catch { return refused('proof_unavailable'); }
+  const positive = cache.positive.get(key);
+  if (positive && interpreterProofMatches(positive, file.path, conditions, options.buildIdentity)) {
+    return { ok: true, proof: Object.freeze({ ...positive, path: file.path }) };
+  }
+  const pending = cache.pending.get(key);
+  if (pending) return pending.promise;
+
+  let retirement: PendingInterpreterProof['retirement'];
+  const run = async (): Promise<InterpreterQualification> => {
+    let root: string | undefined;
+    let child: InterpreterProbeChild | undefined;
+    let childExited = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let cause: InterpreterPreflightDetail['cause'] = 'probe_failed';
+    try {
+      root = mkdtempSync(join(tmpdir(), 'sams-broker-interpreter-'));
+      const env = interpreterProbeEnvironment(root);
+      const cwd = join(root, 'cwd');
+      mkdirSync(cwd, { mode: 0o700 });
+      const config = join(root, 'bunfig.toml');
+      writeFileSync(config, '');
+      const challenge = randomBytes(32).toString('hex');
+      child = options.spawn({
+        commandLine: [file.path, '--no-env-file', `--config=${config}`,
+          ...conditions.map(c => `--conditions=${c}`), '--eval', INTERPRETER_PROBE_SCRIPT, challenge],
+        cwd, env,
+      });
+      void child.exited.then(() => { childExited = true; }, () => {});
+      const drain = async (stream: ReadableStream<Uint8Array>): Promise<Buffer> => {
+        const chunks: Buffer[] = [];
+        let length = 0;
+        const reader = stream.getReader();
+        try {
+          for (;;) {
+            const next = await reader.read();
+            if (next.done) return Buffer.concat(chunks, length);
+            length += next.value.byteLength;
+            if (length > INTERPRETER_METADATA_CAP_BYTES) {
+              cause = 'probe_response_invalid';
+              throw new Error('interpreter metadata cap');
+            }
+            chunks.push(Buffer.from(next.value));
+          }
+        } finally { reader.releaseLock(); }
+      };
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => { cause = 'probe_timeout'; reject(new Error('interpreter timeout')); }, Math.max(0, deadline - performance.now()));
+      });
+      const [stdout, stderr, code] = await Promise.race([
+        Promise.all([drain(child.stdout), drain(child.stderr), child.exited]), timeout,
+      ]);
+      // A late answer cannot win merely because event-loop timers have not run yet.
+      if (performance.now() > deadline) return refused('probe_timeout');
+      if (code !== 0) return refused('probe_failed');
+      let wire: string;
+      try { wire = new TextDecoder('utf-8', { fatal: true }).decode(stdout).trim(); }
+      catch { return refused('probe_response_invalid', false); }
+      if (wire.length === 0) return refused('probe_failed');
+      let response: Record<string, unknown>;
+      try { response = JSON.parse(wire); }
+      catch { return refused('probe_response_invalid', false); }
+      if (!response || typeof response !== 'object' || Array.isArray(response)
+        || Object.keys(response).sort().join(',') !== 'arch,bun,challenge,conditions,mode,platform,schema'
+        || response.schema !== INTERPRETER_PROOF_VERSION || response.challenge !== challenge
+        || response.mode !== 'bun-script' || response.platform !== process.platform || response.arch !== process.arch
+        || typeof response.bun !== 'string' || !/^\d+\.\d+\.\d+[^\s]{0,64}$/.test(response.bun)
+        // The shipped literal emits compact JSON once. Reject duplicates and extra output,
+        // rather than let JSON.parse silently choose a last duplicate metadata field.
+        || wire !== JSON.stringify(response)
+        || JSON.stringify(response.conditions) !== JSON.stringify(conditions) || stderr.length !== 0) {
+        return refused('probe_response_invalid', false);
+      }
+      if (interpreterFile(file.path)?.identity !== file.identity) return refused('interpreter_changed');
+      const proof: InterpreterProof = Object.freeze({
+        schema: INTERPRETER_PROOF_VERSION, qualifier: INTERPRETER_QUALIFIER, buildIdentity: options.buildIdentity,
+        path: file.path, fileIdentity: file.identity, bunVersion: response.bun,
+        platform: process.platform, arch: process.arch, mode: 'bun-script',
+        conditions: Object.freeze(conditions), source: 'probe',
+      });
+      cache.positive.set(key, proof);
+      return { ok: true, proof };
+    } catch { return refused(cause, (cause as InterpreterPreflightDetail['cause']) !== 'probe_response_invalid'); }
+    finally {
+      if (timer) clearTimeout(timer);
+      if (child) {
+        // A kill request is not proof of exit. Keep the captured child/root until reaped,
+        // but never let a kernel-stuck child turn the 2-second proof into an infinite wait.
+        if (!childExited) { try { child.kill(); } catch { /* already exited */ } }
+        if (!childExited) {
+          const ownedChild = child;
+          const ownedRoot = root;
+          root = undefined;
+          const completion = ownedChild.exited.then(() => {
+            if (ownedRoot) { try { rmSync(ownedRoot, { recursive: true, force: true }); } catch { /* owned residue */ } }
+          });
+          void completion.catch(() => { /* retain ownership when no exit witness is available */ });
+          retirement = { child: ownedChild, root: ownedRoot, completion };
+          // Reaping uses only time left in the ORIGINAL deadline, never a fresh grace period.
+          const remaining = deadline - performance.now();
+          if (remaining > 0) {
+            let reapTimer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              await Promise.race([completion.catch(() => {}), new Promise<void>(resolve => {
+                reapTimer = setTimeout(resolve, Math.min(25, remaining));
+              })]);
+            } finally { if (reapTimer) clearTimeout(reapTimer); }
+          }
+        }
+      }
+      if (root) { try { rmSync(root, { recursive: true, force: true }); } catch { /* owned residue, no authority elsewhere */ } }
+    }
+  };
+  const promise = run();
+  const entry: PendingInterpreterProof = { promise };
+  cache.pending.set(key, entry);
+  try { return await promise; }
+  finally {
+    const release = (): void => { if (cache.pending.get(key) === entry) cache.pending.delete(key); };
+    if (retirement) {
+      // This is live child ownership, not a cached negative verdict: callers get the settled
+      // retryable refusal promptly, no second child piles up, and exit automatically reopens proof.
+      entry.retirement = retirement;
+      void retirement.completion.then(release, () => { /* no exit witness: keep captured ownership */ });
+    } else release();
+  }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -299,6 +606,8 @@ export interface BuildLaunchOptions {
   /** The explicit model-cache/artifact root required by §4.8 step 4. */
   readonly cacheRoot: string;
   readonly interpreterPath?: string;
+  /** Prepared outside counted startup; launch builders never run an interpreter probe. */
+  readonly interpreterProof?: InterpreterProof;
   /**
    * Module-resolution conditions to replicate the host's.
    *
@@ -319,6 +628,9 @@ export type LaunchSpecResult =
 export function buildBrokerLaunchSpec(options: BuildLaunchOptions): LaunchSpecResult {
   const interpreter = resolveInterpreter(options.interpreterPath);
   if (!interpreter.ok) return { ok: false, reason: `interpreter: ${interpreter.reason}` };
+  if (!interpreterProofMatches(options.interpreterProof, interpreter.path, options.conditions ?? BROKER_CONDITIONS)) {
+    return { ok: false, reason: 'interpreter: completed matching script proof required' };
+  }
 
   const cwd = verifySafeWorkingDirectory(options.workingDirectory);
   if (!cwd.ok) return { ok: false, reason: `working directory: ${cwd.reason}` };
@@ -327,7 +639,7 @@ export function buildBrokerLaunchSpec(options: BuildLaunchOptions): LaunchSpecRe
     return { ok: false, reason: 'script path must be absolute and exist' };
   }
 
-  const conditions = options.conditions ?? ['browser'];
+  const conditions = options.conditions ?? BROKER_CONDITIONS;
   const args = [
     ...conditions.map((c) => `--conditions=${c}`),
     options.scriptPath,

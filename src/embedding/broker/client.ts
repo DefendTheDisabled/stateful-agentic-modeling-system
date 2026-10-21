@@ -246,7 +246,7 @@ export type AutoStartOutcome =
     readonly reason: 'election_bound' | 'gpu_posture' | 'records_unusable' | 'liveness_unanswerable';
   }
   /** The spawn was attempted and failed, or the platform composition could not be loaded. */
-  | { readonly status: 'failed'; readonly detail: string };
+  | { readonly status: 'failed'; readonly detail: string; readonly preflight?: import('./launch.js').InterpreterPreflightDetail };
 
 /**
  * `MonitorStep`'s vocabulary, restated structurally rather than imported.
@@ -286,7 +286,7 @@ export type RepairOutcome =
   /** A successor was elected under the repair lease. Re-discover and wait for it. */
   | { readonly status: 'repaired' }
   /** Refused, released, or incomplete. Nothing was started; this call degrades. */
-  | { readonly status: 'not_repaired'; readonly reason: string };
+  | { readonly status: 'not_repaired'; readonly reason: string; readonly preflight?: import('./launch.js').InterpreterPreflightDetail };
 
 /** The request {@link BrokerClient} hands the election. See {@link BrokerClientDependencies.electOverride}. */
 export interface AutoStartRequest {
@@ -368,6 +368,7 @@ type SupervisorSpawnConfigLike = {
   readonly buildIdentity: string;
   readonly idleShutdownMs: number;
   readonly interpreterPath?: string;
+  readonly interpreterProof: import('./launch.js').InterpreterProof;
 };
 
 /**
@@ -378,14 +379,15 @@ type SupervisorSpawnConfigLike = {
  * identical five-field literals — the shape in which a field added to one and not the other is
  * invisible until a supervisor starts configured differently than the elector believed.
  */
-function supervisorSpawnConfig(config: AutoStartConfig): SupervisorSpawnConfigLike {
+function supervisorSpawnConfig(config: AutoStartConfig, proof: import('./launch.js').InterpreterProof): SupervisorSpawnConfigLike {
   return {
     supervisorEntry: config.supervisorEntry,
     workerEntry: config.workerEntry,
     cacheRoot: config.cacheRoot,
     buildIdentity: config.buildIdentity,
     idleShutdownMs: config.idleShutdownMs ?? SUPERVISOR_IDLE_SHUTDOWN_MS,
-    interpreterPath: config.interpreterPath,
+    interpreterPath: proof.path,
+    interpreterProof: proof,
   };
 }
 
@@ -531,6 +533,8 @@ export interface BrokerClientDependencies {
    * through the other. An arm that wants to drive repair supplies this seam and says so.
    */
   readonly repairOverride?: RepairFn;
+  /** Fixed-probe process seam only; never bypasses qualification or either preflight root. */
+  readonly interpreterProbeSpawn?: import('./launch.js').InterpreterProbeSpawner;
 }
 
 /** What {@link BrokerClientDependencies.repairOverride} replaces. */
@@ -830,6 +834,7 @@ export class BrokerClient {
    * by `elect()` at step 3½.
    */
   private repairTrace: MonitorStep[] = [];
+  private interpreterPreflight: import('./launch.js').InterpreterPreflightDetail | null = null;
 
   constructor(config: BrokerClientConfig, deps: BrokerClientDependencies) {
     this.config = config;
@@ -1501,6 +1506,11 @@ export class BrokerClient {
     return this.repairTrace;
   }
 
+  /** Internal launch detail, not a new health reason or lifetime refusal. */
+  lastInterpreterPreflight(): import('./launch.js').InterpreterPreflightDetail | null {
+    return this.interpreterPreflight;
+  }
+
   /**
    * Whether this discovery result is the one §4.3 answers by electing.
    *
@@ -1649,6 +1659,22 @@ export class BrokerClient {
     return result.status === 'not_ready' && result.health.state === 'starting';
   }
 
+  /** Fixed, client-owned metadata proof; neither counted recovery root has been entered. */
+  private async prepareInterpreter(config: AutoStartConfig): Promise<import('./launch.js').InterpreterQualification> {
+    const launch = await import('./launch.js');
+    const qualified = await launch.qualifyBrokerInterpreter({
+      interpreterPath: config.interpreterPath, buildIdentity: config.buildIdentity,
+      spawn: this.deps.interpreterProbeSpawn ?? ((probe) => {
+        const child = Bun.spawn([...probe.commandLine], {
+          cwd: probe.cwd, env: { ...probe.env }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+        });
+        return { stdout: child.stdout, stderr: child.stderr, exited: child.exited, kill: () => { child.kill(); } };
+      }),
+    });
+    this.interpreterPreflight = qualified.ok ? null : qualified.detail;
+    return qualified;
+  }
+
   /**
    * Elect and start a supervisor — the one place the client path names a platform module.
    *
@@ -1674,8 +1700,11 @@ export class BrokerClient {
 
     const override = this.deps.electOverride;
     if (override !== undefined) return override(request);
+    if (process.platform !== 'win32') return { status: 'failed', detail: 'no_platform_composition' };
 
     try {
+      const qualified = await this.prepareInterpreter(config);
+      if (!qualified.ok) return { status: 'failed', detail: qualified.detail.cause, preflight: qualified.detail };
       const [election, win32, monitor] = await Promise.all([
         import('./election.js'),
         import('./adapter-win32.js'),
@@ -1696,7 +1725,7 @@ export class BrokerClient {
           probe: (endpoint, token) => this.probeForLiveness(endpoint, token),
           verifyAcl: this.deps.verifyAcl,
         }),
-        spawn: election.createSupervisorSpawn(supervisorSpawnConfig(config), custody),
+        spawn: election.createSupervisorSpawn(supervisorSpawnConfig(config, qualified.proof), custody),
         failureBound: config.failureBound,
         nowMs: this.deps.nowMs,
         verifyAcl: this.deps.verifyAcl,
@@ -1751,8 +1780,11 @@ export class BrokerClient {
     if (this.deps.electOverride !== undefined) {
       return { status: 'not_repaired', reason: 'no_platform_composition' };
     }
+    if (process.platform !== 'win32') return { status: 'not_repaired', reason: 'no_platform_composition' };
 
     try {
+      const qualified = await this.prepareInterpreter(config);
+      if (!qualified.ok) return { status: 'not_repaired', reason: qualified.detail.cause, preflight: qualified.detail };
       const [election, win32, monitorModule] = await Promise.all([
         import('./election.js'),
         import('./adapter-win32.js'),
@@ -1791,7 +1823,7 @@ export class BrokerClient {
               probe: (endpoint, token) => this.probeForLiveness(endpoint, token),
               verifyAcl: this.deps.verifyAcl,
             }),
-            spawn: election.createSupervisorSpawn(supervisorSpawnConfig(config), custody),
+            spawn: election.createSupervisorSpawn(supervisorSpawnConfig(config, qualified.proof), custody),
             failureBound: config.failureBound,
             nowMs: this.deps.nowMs,
             verifyAcl: this.deps.verifyAcl,

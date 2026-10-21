@@ -28,6 +28,8 @@
  */
 
 import { describe, expect, test } from 'bun:test';
+import { testInterpreterProof } from '../fixtures/broker-interpreter-fixture.js';
+const INTERPRETER_PROOF = await testInterpreterProof();
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -421,6 +423,7 @@ async function runKillPath(script: {
   const host = new BrokerWorkerHost(
     {
       workerEntry: entry,
+      interpreterProof: INTERPRETER_PROOF,
       workingDirectory: join(dir, 'run'),
       cacheRoot: join(dir, 'cache'),
       executionProvider: 'cpu',

@@ -61,6 +61,9 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { testInterpreterProof } from '../fixtures/broker-interpreter-fixture.js';
+const INTERPRETER_PROOF = await testInterpreterProof();
+const SUPERVISOR_INTERPRETER_PROOF = await testInterpreterProof('sams-test');
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
 import { join } from 'node:path';
@@ -556,6 +559,7 @@ async function makeRig(name: string, options: RigOptions): Promise<Rig> {
   const host = new BrokerWorkerHost(
     {
       workerEntry: join(dir, 'worker.mjs'),
+      interpreterProof: INTERPRETER_PROOF,
       workingDirectory: join(dir, 'run'),
       cacheRoot: join(dir, 'cache'),
       // B1: the binding this host requests of its worker. A `worker.mjs` fixture loads no
@@ -777,7 +781,7 @@ function makeRunRig(name: string, options: RunRigOptions): RunRig {
       // where an idle exit firing mid-arm would be an unexplained teardown rather than a result.
       idleShutdownMs: options.idleShutdownMs ?? 600_000,
     },
-    { custody, channel, electionLock: options.electionLock ?? productionElectionLock },
+    { custody, channel, interpreterProof: SUPERVISOR_INTERPRETER_PROOF, electionLock: options.electionLock ?? productionElectionLock },
     {
       // The documented seam, one level up from `WorkerHostDependencies.outerTree`. This
       // process is not inside an outer job, and putting it in one would arm kill-on-close on
@@ -2844,6 +2848,7 @@ describe('§4.11.1a step 10 - a nesting failure verifies the worker died (D-2)',
     const host = new BrokerWorkerHost(
       {
         workerEntry: join(dir, 'worker.mjs'),
+        interpreterProof: INTERPRETER_PROOF,
         workingDirectory: join(dir, 'run'),
         cacheRoot: join(dir, 'cache'),
         // B1: the requested binding. A `worker.mjs` fixture loads no model; CPU is honest.
@@ -2953,6 +2958,7 @@ describe('§4.11.1a step 10 - a nesting failure verifies the worker died (D-2)',
     const host = new BrokerWorkerHost(
       {
         workerEntry: join(dir, 'worker.mjs'),
+        interpreterProof: INTERPRETER_PROOF,
         workingDirectory: join(dir, 'run'),
         cacheRoot: join(dir, 'cache'),
         // B1: the requested binding. A `worker.mjs` fixture loads no model; CPU is honest.
@@ -3320,6 +3326,7 @@ function makeFakeRig(name: string): FakeRig {
   const host = new BrokerWorkerHost(
     {
       workerEntry: join(dir, 'worker.mjs'),
+      interpreterProof: INTERPRETER_PROOF,
       workingDirectory: join(dir, 'run'),
       cacheRoot: join(dir, 'cache'),
       // B1: the requested binding. Nothing is spawned here, so this reaches no argv — it is

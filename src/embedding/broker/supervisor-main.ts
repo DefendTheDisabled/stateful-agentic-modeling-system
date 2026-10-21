@@ -45,6 +45,7 @@ import { EXIT_SUPERVISOR_FATAL, fatalClassLine, fatalLine } from './constants.js
 // static closure that would `dlopen` on import; the deferred binding below is unaffected.
 import { createCustodyElectionLock } from './election.js';
 import { parseSupervisorArguments, runSupervisor } from './supervisor.js';
+import { executingInterpreterProof } from './launch.js';
 
 if (import.meta.main) {
   void (async (): Promise<void> => {
@@ -90,6 +91,7 @@ if (import.meta.main) {
       const code = await runSupervisor(parsed.value, {
         custody,
         channel: win32.createWindowsChannelAdapter(),
+        interpreterProof: executingInterpreterProof(import.meta.path, parsed.value.buildIdentity),
         // §4.9 / §4.11.5's teardown compare-and-remove runs under this lease.
         electionLock: createCustodyElectionLock(custody),
       });

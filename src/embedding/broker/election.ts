@@ -55,7 +55,7 @@ import {
 import type { ProbeFn } from './discovery.js';
 import { resolveRuntimeDirectoryWithBranch, runtimeDirectoryIdentity, withGenerationPair } from './discovery.js';
 import type { ExecutionProvider } from './execution-profile.js';
-import { buildBrokerLaunchSpec, ensureSafeWorkingDirectory } from './launch.js';
+import { buildBrokerLaunchSpec, ensureSafeWorkingDirectory, interpreterProofMatches, type InterpreterProof } from './launch.js';
 import { buildSupervisorArgv } from './supervisor.js';
 import {
   type ElectionBlock,
@@ -509,6 +509,8 @@ export interface SupervisorSpawnConfig {
   /** §7.2a: `process.execPath` is not assumed correct, because OpenCode launches through
    *  `bun x bun@1.3.14`. Supplied explicitly where the caller knows better. */
   readonly interpreterPath?: string;
+  /** Completed client/library preflight, before entering elect/monitor and their accounting. */
+  readonly interpreterProof: InterpreterProof;
 }
 
 /**
@@ -540,6 +542,8 @@ export function createSupervisorSpawn(
   config: SupervisorSpawnConfig,
   custody: CustodyBackend,
 ): SpawnSupervisorFn {
+  if (!interpreterProofMatches(config.interpreterProof, config.interpreterPath ?? process.execPath,
+    undefined, config.buildIdentity)) throw new Error('supervisor interpreter proof required before election');
   return async ({ endpoint, runtimeDirectory, executionProvider }): Promise<void> => {
     // §4.8 step 4's fixed safe working directory. Created here rather than assumed: the
     // election lock holder is the last actor before a process exists, and nothing earlier in
@@ -563,6 +567,7 @@ export function createSupervisorSpawn(
       workingDirectory: workingDirectory.path,
       cacheRoot: config.cacheRoot,
       interpreterPath: config.interpreterPath,
+      interpreterProof: config.interpreterProof,
     });
     if (!spec.ok) throw new Error(`supervisor launch spec: ${spec.reason}`);
 

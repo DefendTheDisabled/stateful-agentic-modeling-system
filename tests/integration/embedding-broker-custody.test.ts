@@ -34,6 +34,8 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { testInterpreterProof } from '../fixtures/broker-interpreter-fixture.js';
+const INTERPRETER_PROOF = await testInterpreterProof();
 import { mkdirSync, rmSync, writeFileSync, existsSync, readFileSync, appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -644,7 +646,7 @@ describe('CP-063 §9.1 — custody backend contract and platform scope', () => {
   });
 
   /* ----------------------------------------------------------------------- */
-  /* G-2 — the six-key launch environment, as an EXACT set                    */
+  /* G-2 — six existing keys plus fixed Bun mode, as an EXACT set             */
   /* ----------------------------------------------------------------------- */
 
   /**
@@ -654,17 +656,18 @@ describe('CP-063 §9.1 — custody backend contract and platform scope', () => {
    * as well as membership because `encodeEnvironmentBlock` sorts case-insensitively and the
    * block is claimed byte-reproducible; a reordering here is a change to reviewed text.
    */
-  const SIX_ALLOWLISTED = [
+  const SEVEN_ALLOWLISTED = [
     'SystemRoot',
     'windir',
     'LOCALAPPDATA',
     'XDG_CACHE_HOME',
     'NUMBER_OF_PROCESSORS',
     'PATHEXT',
+    'BUN_BE_BUN',
   ] as const;
 
-  test('the allowlist is EXACTLY those six keys, in that order', () => {
-    expect(MINIMAL_ENVIRONMENT_ALLOWLIST.map((e) => e.key)).toEqual([...SIX_ALLOWLISTED]);
+  test('the allowlist is EXACTLY the six original keys plus fixed Bun mode, in that order', () => {
+    expect(MINIMAL_ENVIRONMENT_ALLOWLIST.map((e) => e.key)).toEqual([...SEVEN_ALLOWLISTED]);
     // Every entry carries its own justification — the module's stated contract, so a seventh
     // key cannot be added silently without a reviewer seeing why.
     for (const entry of MINIMAL_ENVIRONMENT_ALLOWLIST) {
@@ -683,6 +686,8 @@ describe('CP-063 §9.1 — custody backend contract and platform scope', () => {
       LOCALAPPDATA: 'C:\\lad',
       NUMBER_OF_PROCESSORS: '8',
       PATHEXT: '.COM;.EXE',
+      BUN_BE_BUN: 'ambient-value-must-not-cross',
+      BUN_OPTIONS: '--preload=ambient',
       PATH: 'C:\\evil;C:\\more',
       TEMP: 'C:\\temp',
       TMP: 'C:\\tmp',
@@ -693,7 +698,9 @@ describe('CP-063 §9.1 — custody backend contract and platform scope', () => {
     };
     const env = buildAllowlistedEnvironment({ XDG_CACHE_HOME: 'C:\\cache' }, source);
 
-    expect(Object.keys(env).sort()).toEqual([...SIX_ALLOWLISTED].sort());
+    expect(Object.keys(env).sort()).toEqual([...SEVEN_ALLOWLISTED].sort());
+    expect(env.BUN_BE_BUN).toBe('1');
+    expect(Object.hasOwn(env, 'BUN_OPTIONS')).toBe(false);
     for (const excluded of ['PATH', 'TEMP', 'TMP', 'NODE_OPTIONS', 'USERNAME', 'USERDOMAIN', 'SAMS_SECRET']) {
       expect(Object.hasOwn(env, excluded)).toBe(false);
     }
@@ -708,6 +715,7 @@ describe('CP-063 §9.1 — custody backend contract and platform scope', () => {
     // and a later caller could widen the environment with nothing to catch it.
     expect(() => buildAllowlistedEnvironment({ PATH: 'C:\\evil' }, {})).toThrow(/not on the broker allowlist/);
     expect(() => buildAllowlistedEnvironment({ TEMP: 'C:\\t' }, {})).toThrow(/not on the broker allowlist/);
+    expect(() => buildAllowlistedEnvironment({ BUN_BE_BUN: '0' }, {})).toThrow(/Bun mode/);
     // POSITIVE CONTROL: the one override production actually passes is accepted, so the
     // guard above is a discrimination and not a blanket refusal.
     expect(() => buildAllowlistedEnvironment({ XDG_CACHE_HOME: 'C:\\c' }, {})).not.toThrow();
@@ -726,6 +734,7 @@ describe('CP-063 §9.1 — custody backend contract and platform scope', () => {
     const cacheRoot = join(ROOT, 'g2-cache');
     const spec = buildBrokerLaunchSpec({
       scriptPath: join(ROOT, 'worker.mjs'),
+      interpreterProof: INTERPRETER_PROOF,
       workingDirectory: join(ROOT, 'run'),
       cacheRoot,
     });
@@ -739,7 +748,7 @@ describe('CP-063 §9.1 — custody backend contract and platform scope', () => {
     // pass all five inherited names through. Exactness is established by the helper arm
     // above against a synthetic source; what this arm adds is that the *production call*
     // introduces nothing the allowlist does not name.
-    for (const key of keys) expect(SIX_ALLOWLISTED).toContain(key as (typeof SIX_ALLOWLISTED)[number]);
+    for (const key of keys) expect(SEVEN_ALLOWLISTED).toContain(key as (typeof SEVEN_ALLOWLISTED)[number]);
     for (const excluded of ['PATH', 'TEMP', 'TMP', 'NODE_OPTIONS', 'USERNAME']) {
       expect(Object.hasOwn(spec.spec.environment, excluded), `${excluded} must not cross`).toBe(false);
     }
