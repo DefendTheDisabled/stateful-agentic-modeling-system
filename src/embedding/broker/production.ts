@@ -74,7 +74,7 @@
  * already echoes on every response header.
  */
 
-import { connect as netConnect } from 'node:net';
+import { connect as netConnect, Socket } from 'node:net';
 import { join } from 'node:path';
 
 import { EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_ID } from '../../constants.js';
@@ -343,7 +343,9 @@ type BrokerSocket = Awaited<ReturnType<BrokerClientDependencies['connect']>>;
  */
 export function productionConnect(endpoint: string): Promise<BrokerSocket> {
   return new Promise<BrokerSocket>((resolve, reject) => {
-    const socket = netConnect(endpoint);
+    // Bun can report a Unix failure during connect initiation. Attach the
+    // consumer before starting that operation; Windows keeps its original path.
+    const socket = process.platform === 'linux' ? new Socket() : netConnect(endpoint);
     let connected = false;
     socket.once('connect', () => { connected = true; resolve(socket as unknown as BrokerSocket); });
     socket.once('error', error => {
@@ -364,6 +366,7 @@ export function productionConnect(endpoint: string): Promise<BrokerSocket> {
         reject(unreachable ? error : Object.assign(new Error('Linux connect non-observation'), { code: 'EAGAIN' }));
       })();
     });
+    if (process.platform === 'linux') socket.connect(endpoint);
   });
 }
 

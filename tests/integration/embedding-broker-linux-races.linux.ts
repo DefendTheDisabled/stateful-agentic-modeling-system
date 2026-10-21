@@ -22,6 +22,7 @@ import { generateToken, decodeUtf8Strict } from '../../src/embedding/broker/prot
 import { FrameReader } from '../../src/embedding/broker/framing.js';
 import { parseLinuxGuard, parseLinuxWorkerRelease } from '../../src/embedding/broker/linux-bootstrap.js';
 import { EXIT_WORKER_PROTOCOL } from '../../src/embedding/broker/constants.js';
+import { buildComparedCore } from '../../src/embedding/broker/execution-profile.js';
 import { getCurrentIsolationLayout } from '../isolation/harness.js';
 import { locatePublicTestModelCache } from '../fixtures/public-model-cache.js';
 
@@ -33,6 +34,29 @@ function snapshot(dir: string) {
   if (value.status !== 'ok') throw new Error('race ownership absent/unusable');
   return value.record;
 }
+
+// No model input/owner is needed to discriminate the cold transport's failure
+// path. The listeners must exist before Bun starts the Unix connect operation.
+test.skipIf(!ordinary)('cold actual Unix absence rejects after listeners are installed, rather than escaping or leaving a pending connect', async () => {
+  const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'cold-connect-'))).runtimeDirectory;
+  const endpoint = new LinuxChannel(new LinuxCustody(dir)).freshEndpointName();
+  await expect(productionConnect(endpoint)).rejects.toMatchObject({ code: 'ENOENT' });
+}, 5000);
+
+test.skipIf(!ordinary)('cold actual Unix absence through BrokerClient remains all-null without an unhandled error or model/election', async () => {
+  const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'cold-client-'))).runtimeDirectory;
+  writeToken(dir, generateToken()); writeEndpoint(dir, new LinuxChannel(new LinuxCustody(dir)).freshEndpointName());
+  const expectedProfile = buildComparedCore({ model: 'test-model', modelArtifactManifest: 'sha256:test', tokenizerArtifactManifest: 'sha256:test',
+    queryPrefix: 'search_query: ', documentPrefix: 'search_document: ', pooling: 'mean', normalize: true, dimensions: 768,
+    dtype: 'q8', executionProvider: 'cpu', transformersVersion: '4.0.1', onnxruntimeVersion: '1.24.3', os: 'linux', arch: 'x64' });
+  const client = new BrokerClient({ runtimeDirectory: dir, expectedProfile, handshakeTimeoutMs: 500 },
+    { connect: productionConnect, nowMs: Date.now, availability: new AvailabilitySeam() });
+  try {
+    expect(await client.embed({ kind: 'document', texts: ['A public transport-control input.'], serviceClass: 'foreground' })).toEqual([null]);
+    expect(client.servedBinding()).toBeNull(); expect(readGenerations(dir).status).toBe('absent');
+    expect(new LinuxCustody(dir).readOwnership().status).toBe('absent');
+  } finally { await client.close(); }
+}, 5000);
 
 test.skipIf(!modelsRoot || !ordinary)('real worker-only framed guard refusal reaches the client; issued failure remains counted and same client recovers', async () => {
   const base = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
@@ -345,6 +369,9 @@ test.skipIf(!modelsRoot || !ordinary)('real Unix wrong proof sends no text or se
     const before = snapshot(dir), counts = readGenerations(dir), token = readToken(dir);
     if (token.status !== 'ok') throw new Error('actual token absent');
     restore = tokenBytes(token.record);
+    // Honest duplicate-client protection permits one admitted connection for
+    // this PID/start identity. Release the oracle borrower's slot, not its model.
+    await client.close();
     const observe = (rotate: boolean) => {
       const seen = { connects: 0, textFrames: 0, rotated: false };
       const connectObserved = async (endpoint: string) => {
