@@ -14,6 +14,7 @@ import { existsSync, mkdirSync, opendirSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { applyFederationPragmas, applyConnectionPragmas, loadExtensions } from './database.js';
 import { runMigrations } from './migrations.js';
+import { referenceTableDefinition, storedTableDefinition } from './table-definition.js';
 import {
   FEDERATION_REGISTRATION_REQUIRED, FederationIdentityError, FederationRootError, SAMSError, ValidationError,
   type FederationRootProblem,
@@ -298,6 +299,14 @@ export function classifyProjectsShape(db: Database): ProjectsShape {
     if (!unconditionalPath || unconditionalPath.origin !== 'u') {
       return { kind: 'drift', detail: 'legacy columns without the legacy path constraint' };
     }
+    // The rebuild re-creates the table from the current DDL, so anything the column/index pragmas
+    // do not show (CHECK, collation, an outbound foreign key, any other clause) would be dropped
+    // silently. Only the exact supported legacy definition is a rebuild source (audit M-D2).
+    const outbound = db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM pragma_foreign_key_list('projects')").get()?.count ?? 0;
+    if (outbound) return { kind: 'drift', detail: `projects declares ${outbound} foreign key reference(s) the supported legacy table does not` };
+    if (storedTableDefinition(db, 'projects') !== referenceTableDefinition(LEGACY_PROJECTS_SQL, 'projects')) {
+      return { kind: 'drift', detail: 'the projects definition differs from the supported legacy table (constraints, collations or other clauses)' };
+    }
     return { kind: 'legacy' };
   }
   if (columns === reference.current) {
@@ -454,6 +463,9 @@ function migrateLegacyProjectsTable(db: Database, seam?: ProjectsMigrationSeam):
       if (foreignKeyViolations(db) !== violationsBefore) throw migrationAbort('foreign-key violations changed');
       const final = classifyProjectsShape(db);
       if (final.kind !== 'current' || !final.activePathIndex) throw migrationAbort('rebuilt table does not have the current shape');
+      if (storedTableDefinition(db, 'projects') !== referenceTableDefinition(projectsTableSql('projects', false), 'projects')) {
+        throw migrationAbort('rebuilt table definition differs from the current DDL');
+      }
       try {
         db.exec(
           `INSERT INTO user_preferences (key, value) VALUES ('federation_backup_change_counter', '1')
@@ -477,11 +489,34 @@ function migrateLegacyProjectsTable(db: Database, seam?: ProjectsMigrationSeam):
 /** Existence/size/mtime observation of a database file: an observation guard, not identity. */
 export interface FileFingerprint { size: number; mtimeMs: number }
 
-export function fileFingerprint(path: string): FileFingerprint | null {
+/**
+ * What one stat of a database path establishes (CP-stm-094 audit S-D1). Only a missing path
+ * (`ENOENT`, or `ENOTDIR` for a non-directory component) is `absent`; a path that exists but is
+ * not a regular file, or cannot be observed (access denied, I/O error), is `unknown` - never
+ * absence evidence for a claim replacement, deactivation or pruning.
+ */
+export type FileObservation =
+  | { state: 'absent' }
+  | { state: 'file'; fingerprint: FileFingerprint }
+  | { state: 'unknown'; detail: string };
+
+export function observeDatabaseFile(path: string): FileObservation {
+  let stats;
   try {
-    const stats = statSync(path);
-    return stats.isFile() ? { size: stats.size, mtimeMs: stats.mtimeMs } : null;
-  } catch { return null; }
+    stats = statSync(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { state: 'absent' };
+    return { state: 'unknown', detail: `the database path could not be observed (${code ?? 'unknown error'})` };
+  }
+  if (!stats.isFile()) return { state: 'unknown', detail: 'the database path exists but is not a regular file' };
+  return { state: 'file', fingerprint: { size: stats.size, mtimeMs: stats.mtimeMs } };
+}
+
+/** The fingerprint of a regular file at `path`; null when absent or not observable as a file. */
+export function fileFingerprint(path: string): FileFingerprint | null {
+  const observation = observeDatabaseFile(path);
+  return observation.state === 'file' ? observation.fingerprint : null;
 }
 
 function sameFingerprint(a: FileFingerprint | null, b: FileFingerprint | null): boolean {
@@ -489,16 +524,24 @@ function sameFingerprint(a: FileFingerprint | null, b: FileFingerprint | null): 
   return a.size === b.size && a.mtimeMs === b.mtimeMs;
 }
 
+/** Under the ledger lock (stat only): the path still shows exactly what was observed outside it. */
+function observationUnchanged(path: string, expected: FileFingerprint | null): boolean {
+  const now = observeDatabaseFile(path);
+  if (now.state === 'unknown') return false;
+  return sameFingerprint(now.state === 'file' ? now.fingerprint : null, expected);
+}
+
 /**
  * What the database at a registered path says it is. `absent`: no file; `identity`: readable,
  * with `id` = its project UUID, or the fixed registry ID when it carries only that marker, or
- * null for legacy metadata without a UUID (`legacyId` keeps its project_id); `unreadable`:
- * present but its identity could not be read (busy, corrupt, not a SAMS database).
+ * null for legacy metadata without a UUID (`uuid`/`legacyId` keep the raw project_uuid and
+ * project_id); `unreadable`: its identity could not be read (busy, corrupt, not a SAMS
+ * database, not a regular file, or a path that could not be observed - `fingerprint` null).
  */
 export type FederationIdentityEvidence =
   | { state: 'absent'; fingerprint: null }
-  | { state: 'identity'; id: string | null; legacyId: string | null; fingerprint: FileFingerprint }
-  | { state: 'unreadable'; detail: string; fingerprint: FileFingerprint };
+  | { state: 'identity'; id: string | null; uuid: string | null; legacyId: string | null; fingerprint: FileFingerprint }
+  | { state: 'unreadable'; detail: string; fingerprint: FileFingerprint | null };
 
 export type FederationIdentityReader = (dbPath: string) => FederationIdentityEvidence;
 
@@ -507,8 +550,10 @@ export type FederationIdentityReader = (dbPath: string) => FederationIdentityEvi
  * extensions or initialization, a short busy wait. Never called while the ledger lock is held.
  */
 export function readProjectIdentity(dbPath: string): FederationIdentityEvidence {
-  const fingerprint = fileFingerprint(dbPath);
-  if (!fingerprint) return { state: 'absent', fingerprint: null };
+  const observation = observeDatabaseFile(dbPath);
+  if (observation.state === 'absent') return { state: 'absent', fingerprint: null };
+  if (observation.state === 'unknown') return { state: 'unreadable', detail: observation.detail, fingerprint: null };
+  const fingerprint = observation.fingerprint;
   let db: Database | null = null;
   try {
     db = new Database(dbPath, { readonly: true });
@@ -522,6 +567,7 @@ export function readProjectIdentity(dbPath: string): FederationIdentityEvidence 
     return {
       state: 'identity',
       id: uuid ?? (legacyId === DEV_REGISTRY_PROJECT_ID ? legacyId : null),
+      uuid,
       legacyId,
       fingerprint,
     };
@@ -602,7 +648,11 @@ export function registerProject(
           reason: 'A contested path claim needs identity evidence, which is never read inside a ledger transaction',
         });
       }
-      resolution = resolveContestedClaim(claim, projectId, projectPath, readIdentity);
+      // The requesting registration's own database: its row's location, or the default for a new row.
+      const requesterDbRelative = fed.query<{ db_relative: string }, [string]>(
+        'SELECT db_relative FROM projects WHERE id = ?',
+      ).get(projectId)?.db_relative ?? DEFAULT_PROJECT_DB_RELATIVE;
+      resolution = resolveContestedClaim(claim, projectId, projectPath, requesterDbRelative, readIdentity);
     }
     if (applyRegistration(fed, projectId, projectPath, projectName, resolution) === 'applied') return;
   }
@@ -612,18 +662,33 @@ export function registerProject(
   });
 }
 
-interface ContradictedClaim { claimId: string; dbRelative: string; dbPath: string; fingerprint: FileFingerprint | null }
+/** The `projects.db_relative` default: where a new registration's database is. */
+const DEFAULT_PROJECT_DB_RELATIVE = '.state/sams.db';
+
+interface ContradictedClaim {
+  claimId: string;
+  dbRelative: string;
+  dbPath: string;
+  fingerprint: FileFingerprint | null;
+  /** The requesting registration's database, verified to carry the requesting ID. */
+  verifiedPath: string;
+  verifiedFingerprint: FileFingerprint;
+}
 
 /**
  * Decide a different active claim at the requesting project's path (CP §3.D5). Returns the claim
- * to deactivate when the file at ITS path disproves it; otherwise throws the typed refusal. A
- * reserved claim is never overridden by an ordinary registration; a legacy identity without a
- * UUID is ambiguity, not evidence; unreadable evidence defers and never authorizes a takeover.
+ * to deactivate when the file at ITS path disproves it AND the requesting registration's own
+ * database verifiably carries the requesting ID; otherwise throws the typed refusal. Disproving
+ * the old claim does not prove the requester: a third identity, or no database, at the path
+ * never authorizes the requested ID (CP-stm-094 audit M-D1). A reserved claim is never overridden
+ * by an ordinary registration; a legacy identity without a UUID is ambiguity, not evidence;
+ * unreadable evidence defers and never authorizes a takeover.
  */
 function resolveContestedClaim(
   claim: { id: string; db_relative: string },
   projectId: string,
   projectPath: string,
+  requesterDbRelative: string,
   readIdentity: FederationIdentityReader,
 ): ContradictedClaim {
   const detail = (observedId: string | null, reason: string) => ({
@@ -648,8 +713,26 @@ function resolveContestedClaim(
           : 'The database at the claimed path has legacy metadata without a project UUID (unresolvable)'));
     }
   }
-  // Absent, or a different verified identity: the claim's file no longer carries it.
-  return { claimId: claim.id, dbRelative: claim.db_relative, dbPath, fingerprint: evidence.fingerprint };
+  // Absent, or a different verified identity: the claim's file no longer carries it. The
+  // replacement is bound to the identity verified for the REQUESTED registration.
+  const verifiedPath = join(projectPath, requesterDbRelative);
+  const requested = federationPathKey(verifiedPath) === federationPathKey(dbPath) ? evidence : readIdentity(verifiedPath);
+  if (requested.state === 'unreadable') {
+    throw new FederationIdentityError('deferred', detail(null, `Identity of the requesting project's database is unreadable (${requested.detail})`));
+  }
+  if (requested.state === 'absent') {
+    throw new FederationIdentityError('conflict', detail(null,
+      'The registered claim is disproved, but no database at the path carries the requesting project'));
+  }
+  if (requested.id !== projectId) {
+    throw new FederationIdentityError('conflict', detail(requested.id ?? requested.legacyId, requested.id === null
+      ? 'The database at the path has legacy metadata without a project UUID; it does not verify the requesting project'
+      : 'The database at the path carries another project, not the requesting one; a disproved claim does not authorize the requested ID'));
+  }
+  return {
+    claimId: claim.id, dbRelative: claim.db_relative, dbPath, fingerprint: evidence.fingerprint,
+    verifiedPath, verifiedFingerprint: requested.fingerprint,
+  };
 }
 
 /**
@@ -671,8 +754,10 @@ function applyRegistration(
   };
   try {
     if (resolution) {
-      // Stat only, never a foreign SQLite open, while the ledger lock is held.
-      if (!sameFingerprint(fileFingerprint(resolution.dbPath), resolution.fingerprint)) { rollback(); return 'retry'; }
+      // Stat only, never a foreign SQLite open, while the ledger lock is held: both the disproving
+      // and the verifying observation must be unchanged.
+      if (!observationUnchanged(resolution.dbPath, resolution.fingerprint)
+        || !observationUnchanged(resolution.verifiedPath, resolution.verifiedFingerprint)) { rollback(); return 'retry'; }
       const deactivated = fed.prepare(
         `UPDATE projects SET active = 0, missing_since = datetime('now')
          WHERE id = ? AND active = 1 AND path = ? AND db_relative = ?`,
@@ -1035,14 +1120,17 @@ const ABSENCE_CLOCK_STALE = `(active = 1 OR missing_since IS NULL OR julianday(m
 /**
  * Deactivate projects whose sams.db no longer exists on disk, starting or refreshing the absence
  * clock (CP-028.06; CP-stm-094 D1/D4). Called after registerProject() on each plugin init. Only
- * cheap file-existence checks: no project database is opened. One sourced UTC time per pass; an
- * inactive row whose episode clock is still valid keeps it. Mere file presence reactivates nothing.
- * Returns the number of rows that went from active to inactive.
+ * cheap stats: no project database is opened. Only established absence counts; a path that
+ * cannot be observed, or is not a regular file, is left as it is (audit S-D1). One sourced UTC
+ * time per pass; an inactive row whose episode clock is still valid keeps it. Mere file presence
+ * reactivates nothing. Returns the number of rows that went from active to inactive.
  */
 export function deactivateStaleProjects(fed: Database, options?: { now?: string }): number {
+  const absent = (p: { path: string; db_relative: string }) =>
+    observeDatabaseFile(join(p.path, p.db_relative)).state === 'absent';
   const candidates = fed.query<{ id: string; path: string; db_relative: string; active: number }, []>(
     `SELECT id, path, db_relative, active FROM projects WHERE ${ABSENCE_CLOCK_STALE}`,
-  ).all().filter(p => !existsSync(join(p.path, p.db_relative)));
+  ).all().filter(absent);
   if (!candidates.length) return 0;
   const ownTransaction = !fed.inTransaction;
   if (ownTransaction) fed.exec('BEGIN IMMEDIATE');
@@ -1056,7 +1144,7 @@ export function deactivateStaleProjects(fed: Database, options?: { now?: string 
     );
     for (const p of candidates) {
       // Recheck (stat only) under the lock: a project that came back is not marked missing.
-      if (existsSync(join(p.path, p.db_relative))) continue;
+      if (!absent(p)) continue;
       const changes = update.run(now, p.id, p.path, p.db_relative).changes;
       changed += changes;
       if (changes && p.active === 1) deactivated++;
@@ -1186,7 +1274,7 @@ export function pruneInactiveProjectsDetailed(
     try {
       let deleted = 0;
       for (const candidate of eligible) {
-        if (!sameFingerprint(fileFingerprint(candidate.dbPath), candidate.fingerprint)) { changedObservation.push(candidate); continue; }
+        if (!observationUnchanged(candidate.dbPath, candidate.fingerprint)) { changedObservation.push(candidate); continue; }
         // Re-registration, newer access or a new link since observation wins: zero changes.
         const changes = deleteOne.run(candidate.id, now).changes;
         if (changes) { report.pruned.push(candidate.id); deleted += changes; }

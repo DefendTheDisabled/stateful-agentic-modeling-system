@@ -26,14 +26,14 @@ import { applySchema, applyVecSchema, ensureIndexTables } from '../core/schema.j
 import { initializeProjectDatabase } from '../core/migrations.js';
 import {
   openFederation, openFederationReadonly, registerProject, deactivateStaleProjects, closeCachedTargetDbs, federationPathKey,
-  bindFederationGuard, ownFederationBinding,
+  bindFederationGuard, ownFederationBinding, readProjectIdentity,
 } from '../core/federation.js';
 import {
   selectFederationRoot, runtimeFromSelection, markOpenFailed, refreshRegistration, observeBindingFact,
   retryDeferredRegistration, federationFaultText, describeFederationSource,
   type FederationRuntime, type OwnRegistration,
 } from './federation-selection.js';
-import { SAMSError } from '../errors.js';
+import { FederationIdentityError, SAMSError } from '../errors.js';
 import {
   DEV_REGISTRY_PROJECT_ID,
   DEFAULT_FILE_INCLUDE_PATTERNS,
@@ -1728,6 +1728,53 @@ export function registerDevRegistryPseudoProject(fed: Database, workspaceRoot: s
     return;
   }
 
+  // CP-stm-094 audit M-D1: recognize the reserved folder's database BEFORE registering the fixed
+  // ID, with the same rule a window started there applies. A fresh (absent or identity-less)
+  // database receives the fixed identity first - the unchanged bootstrap - so the registration
+  // is bound to an identity the file actually carries; conflicting metadata takes the typed
+  // identity route with no ledger change. resolveTargetProject() also needs the file (Fix-6).
+  const stateDir = join(devRegistryPath, '.state');
+  const devDbPath = join(stateDir, 'sams.db');
+  let identity = readProjectIdentity(devDbPath);
+  const refuse = (disposition: 'conflict' | 'deferred', observedId: string | null, reason: string) =>
+    new FederationIdentityError(disposition, {
+      path: devRegistryPath, claimedId: '(automatic pseudo-project registration)', requestingId: DEV_REGISTRY_PROJECT_ID,
+      observedId, reason,
+    });
+  if (identity.state === 'unreadable') {
+    throw refuse('deferred', null, `The reserved _dev-registry database is unreadable (${identity.detail}); not registered`);
+  }
+  if (identity.state === 'absent' || (identity.uuid === null && identity.legacyId === null)) {
+    try {
+      if (!existsSync(stateDir)) {
+        mkdirSync(stateDir, { recursive: true });
+      }
+      const devDb = openDatabase(devDbPath);
+      try {
+        initializeProjectDatabase(devDb);
+        writeFixedRegistryIdentity(devDb);
+        devDb.query(
+          "INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES ('entry_sequence', '0', datetime('now'))"
+        ).run();
+      } finally {
+        devDb.close();
+      }
+    } catch (err) {
+      samsDebug.warn('plugin', 'Failed to create _dev-registry DB (non-fatal); not registered', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+    identity = readProjectIdentity(devDbPath);
+    if (identity.state !== 'identity') {
+      throw refuse('deferred', null, 'The reserved _dev-registry database could not be read back after creation; not registered');
+    }
+  }
+  const recognized = reservedFolderIdentity(identity.uuid, identity.legacyId);
+  if (recognized.kind === 'conflict') {
+    throw refuse('conflict', identity.uuid ?? identity.legacyId, recognized.reason);
+  }
+
   // CP-stm-094 D8: (re-)register the fixed row when it is absent, inactive or at another path,
   // not only when absent. A different active claim at this path is resolved by registerProject's
   // verified-identity rules; a conflict throws and stays for the named route.
@@ -1742,35 +1789,6 @@ export function registerDevRegistryPseudoProject(fed: Database, workspaceRoot: s
       devRegistryPath,
       DEV_REGISTRY_PROJECT_NAME,
     );
-  }
-
-  // Ensure the .state directory and sams.db exist for file indexing
-  // and resolveTargetProject() which requires the DB file to exist (Fix-6)
-  const stateDir = join(devRegistryPath, '.state');
-  if (!existsSync(stateDir)) {
-    mkdirSync(stateDir, { recursive: true });
-  }
-  const devDbPath = join(stateDir, 'sams.db');
-  if (!existsSync(devDbPath)) {
-    try {
-      const devDb = openDatabase(devDbPath);
-      initializeProjectDatabase(devDb);
-      // Set project_id in project_meta for this pseudo-project
-      devDb.query(
-        "INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES ('project_id', ?, datetime('now'))"
-      ).run(DEV_REGISTRY_PROJECT_ID);
-      devDb.query(
-        "INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES ('project_name', 'DTD Dev Registry', datetime('now'))"
-      ).run();
-      devDb.query(
-        "INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES ('entry_sequence', '0', datetime('now'))"
-      ).run();
-      devDb.close();
-    } catch (err) {
-      samsDebug.warn('plugin', 'Failed to create _dev-registry DB (non-fatal)', {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
   }
 }
 
@@ -1799,20 +1817,27 @@ export function inspectLocalProjectIdentity(db: Database, projectPath: string, w
   const fixedMarker = projectId === DEV_REGISTRY_PROJECT_ID;
   const atReservedPath = workspaceRoot !== null
     && federationPathKey(projectPath) === federationPathKey(join(workspaceRoot, '_dev-registry'));
-  if (atReservedPath) {
-    if (uuid !== null) {
-      return uuid === DEV_REGISTRY_PROJECT_ID
-        ? { kind: 'fixed', fresh: false }
-        : { kind: 'conflict', reason: 'The reserved _dev-registry folder carries an ordinary project UUID; its metadata was left unchanged' };
-    }
-    if (fixedMarker) return { kind: 'fixed', fresh: false };
-    if (projectId === null) return { kind: 'fixed', fresh: true };
-    return { kind: 'conflict', reason: `The reserved _dev-registry folder carries legacy project_id ${projectId}; its metadata was left unchanged` };
-  }
+  if (atReservedPath) return reservedFolderIdentity(uuid, projectId);
   if (fixedMarker && uuid === null) {
     return { kind: 'conflict', reason: 'The fixed registry identity was found outside the selected reserved folder; its metadata was left unchanged' };
   }
   return { kind: 'ordinary' };
+}
+
+/**
+ * The reserved folder's rule, shared by a window started there and the automatic pseudo-project
+ * registration: the fixed UUID or fixed marker is the registry; no identity at all is fresh;
+ * anything else (an ordinary UUID, another legacy project_id) is a conflict left unchanged.
+ */
+function reservedFolderIdentity(uuid: string | null, projectId: string | null): LocalProjectIdentity {
+  if (uuid !== null) {
+    return uuid === DEV_REGISTRY_PROJECT_ID
+      ? { kind: 'fixed', fresh: false }
+      : { kind: 'conflict', reason: 'The reserved _dev-registry folder carries an ordinary project UUID; its metadata was left unchanged' };
+  }
+  if (projectId === DEV_REGISTRY_PROJECT_ID) return { kind: 'fixed', fresh: false };
+  if (projectId === null) return { kind: 'fixed', fresh: true };
+  return { kind: 'conflict', reason: `The reserved _dev-registry folder carries legacy project_id ${projectId}; its metadata was left unchanged` };
 }
 
 /** The pseudo-project's existing fixed-ID initialization, for a fresh reserved database. */

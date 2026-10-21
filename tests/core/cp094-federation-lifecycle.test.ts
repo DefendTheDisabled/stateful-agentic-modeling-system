@@ -652,3 +652,150 @@ describe('G-D reserved identity is recognized before UUID generation', () => {
     expect(existsSync(join(ws, '_dev-registry', '.state', 'sams.db'))).toBe(true);
   });
 });
+
+// ─── Implementation-audit repairs (2026-10-21 review, M-D1/M-D2/S-D1) ─────
+
+describe('audit M-D1: a disproved claim does not prove the requested identity', () => {
+  const claims = (ledger: Database) => ledger.query('SELECT id, active FROM projects ORDER BY id').all();
+
+  test('a third identity at the path refuses the requested ID; the verified request is the control', () => {
+    const ws = dir('ws'); const ledger = fed(ws);
+    const p = dir('claim');
+    projectDb(p, { project_uuid: 'actualC' });
+    ledger.prepare('INSERT INTO projects (id, name, path) VALUES (?, ?, ?)').run('oldA', 'oldA', p);
+    const before = image(ledger);
+    let error: unknown;
+    try { registerProject(ledger, 'requestB', p, 'requestB'); } catch (e) { error = e; }
+    expect(error).toBeInstanceOf(FederationIdentityError);
+    expect((error as FederationIdentityError).disposition).toBe('conflict');
+    expect((error as FederationIdentityError).observedId).toBe('actualC');
+    expect(image(ledger)).toEqual(before); // no deactivation, no requestB row, counter unchanged
+    // CONTROL: the same prestate, requesting the identity the file actually carries.
+    registerProject(ledger, 'actualC', p, 'actualC');
+    expect(claims(ledger)).toEqual([{ id: 'actualC', active: 1 }, { id: 'oldA', active: 0 }]);
+  });
+
+  test('a disproved claim with no database at the path does not register the requester', () => {
+    const ws = dir('ws'); const ledger = fed(ws);
+    const p = dir('emptied');
+    ledger.prepare('INSERT INTO projects (id, name, path) VALUES (?, ?, ?)').run('oldA', 'oldA', p);
+    const before = image(ledger);
+    expect(() => registerProject(ledger, 'requestB', p, 'requestB')).toThrow(/no database at the path carries the requesting project/);
+    expect(image(ledger)).toEqual(before);
+    // CONTROL: once the requester's own database is there, the flip proceeds.
+    projectDb(p, { project_uuid: 'requestB' });
+    registerProject(ledger, 'requestB', p, 'requestB');
+    expect(claims(ledger)).toEqual([{ id: 'oldA', active: 0 }, { id: 'requestB', active: 1 }]);
+  });
+
+  test('the automatic pseudo-project route never registers the fixed ID against an ordinary-ID database', () => {
+    const ws = dir('ws'); const reserved = dir('ws', '_dev-registry');
+    const file = projectDb(reserved, { project_uuid: 'ordinaryC' });
+    const ledger = fed(ws);
+    ledger.prepare('INSERT INTO projects (id, name, path) VALUES (?, ?, ?)').run('staleA', 'old', reserved);
+    const before = image(ledger);
+    const fileBefore = readFileSync(file);
+    let error: unknown;
+    try { registerDevRegistryPseudoProject(ledger, ws); } catch (e) { error = e; }
+    expect(error).toBeInstanceOf(FederationIdentityError);
+    expect((error as FederationIdentityError).disposition).toBe('conflict');
+    expect(image(ledger)).toEqual(before); // staleA still active; no dtd-dev-registry row
+    expect(readFileSync(file).equals(fileBefore)).toBe(true); // no local rekey
+    // Without any contested claim the route still refuses rather than register an unverified ID.
+    ledger.exec("DELETE FROM projects WHERE id = 'staleA'");
+    const empty = image(ledger);
+    expect(() => registerDevRegistryPseudoProject(ledger, ws)).toThrow(FederationIdentityError);
+    expect(image(ledger)).toEqual(empty);
+  });
+
+  test('controls: a fresh reserved folder bootstraps; a fixed database replaces a stale ordinary claim', () => {
+    const ws = dir('ws'); const reserved = dir('ws', '_dev-registry');
+    const ledger = fed(ws);
+    registerDevRegistryPseudoProject(ledger, ws);
+    expect(readProjectIdentity(join(reserved, '.state', 'sams.db'))).toMatchObject({ state: 'identity', id: DEV_REGISTRY_PROJECT_ID });
+    expect(projectRow(ledger, DEV_REGISTRY_PROJECT_ID)).toMatchObject({ active: 1, path: reserved });
+    // A stale ordinary claim at the reserved path, whose file now carries the fixed marker.
+    ledger.exec(`DELETE FROM projects WHERE id = '${DEV_REGISTRY_PROJECT_ID}'`);
+    ledger.prepare('INSERT INTO projects (id, name, path) VALUES (?, ?, ?)').run('staleA', 'old', reserved);
+    registerDevRegistryPseudoProject(ledger, ws);
+    expect(claims(ledger)).toEqual([{ id: DEV_REGISTRY_PROJECT_ID, active: 1 }, { id: 'staleA', active: 0 }]);
+  });
+});
+
+describe('audit M-D2: only the exact supported legacy definition is a rebuild source', () => {
+  const LEGACY_PROJECTS = /CREATE TABLE IF NOT EXISTS projects \([\s\S]*?\) STRICT;/;
+  function legacyWith(ws: string, projectsDdl: (ddl: string) => string, seed?: (db: Database) => void): void {
+    mkdirSync(join(ws, '.sams'), { recursive: true });
+    const db = new Database(join(ws, '.sams', 'federation.db'), { create: true });
+    const ddl = LEGACY_DDL.replace(LEGACY_PROJECTS, match => projectsDdl(match));
+    db.exec(ddl);
+    db.exec("INSERT INTO user_preferences (key, value) VALUES ('old', 'x')");
+    db.exec("INSERT INTO projects (id, name, path) VALUES ('old', 'old', 'C:/old')");
+    seed?.(db);
+    db.close();
+  }
+  function snapshot(ws: string) {
+    const db = new Database(join(ws, '.sams', 'federation.db'), { readonly: true });
+    try {
+      return {
+        schema: JSON.stringify(db.query("SELECT type, name, sql FROM sqlite_master ORDER BY type, name").all()),
+        fks: JSON.stringify(db.query('PRAGMA foreign_key_list(projects)').all()),
+        data: image(db),
+      };
+    } finally { db.close(); }
+  }
+
+  test.each([
+    ['a CHECK constraint', (d: string) => d.replace('name TEXT NOT NULL,', 'name TEXT NOT NULL CHECK(length(name) > 0),')],
+    ['an outbound foreign key', (d: string) => d.replace(/\r?\n\) STRICT;$/, ",\n    FOREIGN KEY(name) REFERENCES user_preferences(key)\n) STRICT;")],
+    ['a column collation', (d: string) => d.replace('path TEXT NOT NULL UNIQUE,', 'path TEXT NOT NULL UNIQUE COLLATE NOCASE,')],
+  ])('%s that the column/index pragmas do not show refuses the rebuild with zero change', (_name, mutate) => {
+    const ws = dir('ws'); legacyWith(ws, mutate);
+    const before = snapshot(ws);
+    expect(before.data.projects).toContain('"old"');
+    expect(() => openFederation(ws)).toThrow(/unsupported shape/);
+    expect(snapshot(ws)).toEqual(before);
+    const raw = track(new Database(join(ws, '.sams', 'federation.db')));
+    expect(classifyProjectsShape(raw).kind).toBe('drift');
+    expect(() => ensureFederationProjectsShape(raw)).toThrow(/unsupported shape/);
+  });
+
+  test('the CHECK survives refusal: an empty name is still rejected afterwards', () => {
+    const ws = dir('ws');
+    legacyWith(ws, d => d.replace('name TEXT NOT NULL,', 'name TEXT NOT NULL CHECK(length(name) > 0),'));
+    expect(() => openFederation(ws)).toThrow(/unsupported shape/);
+    const raw = track(new Database(join(ws, '.sams', 'federation.db')));
+    expect(() => raw.prepare('INSERT INTO projects (id, name, path) VALUES (?, ?, ?)').run('empty', '', 'C:/empty')).toThrow(/CHECK/);
+  });
+
+  test('CONTROL: comments and spacing alone are the supported definition and migrate', () => {
+    const ws = dir('ws');
+    legacyWith(ws, d => d.replace('id TEXT PRIMARY KEY,', 'id   TEXT  PRIMARY KEY, -- reviewed\n   ').replace(/\r?\n\) STRICT;$/, '\n)   STRICT;'));
+    const ledger = fed(ws);
+    expect(classifyProjectsShape(ledger)).toEqual({ kind: 'current', activePathIndex: true });
+    expect(projectRow(ledger, 'old')).toMatchObject({ name: 'old', path: 'C:/old', active: 1, missing_since: null });
+  });
+});
+
+describe('audit S-D1: an unobservable database path is not absence evidence', () => {
+  test('a directory at the database path is unreadable, not absent: no deactivation, flip or prune', () => {
+    const ws = dir('ws'); const ledger = fed(ws);
+    const p = dir('odd');
+    mkdirSync(join(p, '.state', 'sams.db'), { recursive: true }); // exists, but is not a regular file
+    ledger.prepare('INSERT INTO projects (id, name, path) VALUES (?, ?, ?)').run('oddA', 'odd', p);
+    expect(readProjectIdentity(join(p, '.state', 'sams.db'))).toMatchObject({ state: 'unreadable', fingerprint: null });
+    expect(deactivateStaleProjects(ledger, { now: '2026-10-01 00:00:00' })).toBe(0);
+    expect(projectRow(ledger, 'oddA')).toMatchObject({ active: 1, missing_since: null });
+    let error: unknown;
+    try { registerProject(ledger, 'requestB', p, 'requestB'); } catch (e) { error = e; }
+    expect((error as FederationIdentityError).disposition).toBe('deferred');
+    expect(projectRow(ledger, 'oddA')).toMatchObject({ active: 1 });
+    // An inactive row with an elapsed clock at that path is retained as unverified, not pruned.
+    setRow(ledger, 'oddA', { active: 0, missing_since: '2026-08-01 00:00:00', last_accessed: '2026-07-01 00:00:00' });
+    const report = pruneInactiveProjectsDetailed(ledger, { now: '2026-10-21 00:00:00' });
+    expect(report).toMatchObject({ pruned: [], retainedUnverified: 1 });
+    // CONTROL: a truly missing database is absent and prunes after its grace.
+    rmSync(join(p, '.state'), { recursive: true });
+    expect(pruneInactiveProjectsDetailed(ledger, { now: '2026-10-21 00:00:00' }).pruned).toEqual(['oddA']);
+  });
+});
