@@ -101,7 +101,8 @@ import {
   WORKER_STDERR_COUNT_CAP_BYTES,
 } from './constants.js';
 import type {
-  CustodyBackend,
+  BrokerCustodyBackend,
+  BrokerWorkerGenerationCustody,
   ProcessIdentity,
   ProcessLiveness,
   TreeAddress,
@@ -446,7 +447,7 @@ export type SpawnWorkerFn = (params: {
 }) => SpawnedChild;
 
 export interface WorkerHostDependencies {
-  readonly custody: CustodyBackend;
+  readonly custody: BrokerCustodyBackend;
   /**
    * The OUTER tree this supervisor lives in, for the identity readback.
    *
@@ -677,7 +678,7 @@ const STDERR_SETTLE_BOUND_MS = 1_000;
 interface Generation {
   readonly id: string;
   readonly child: SpawnedChild;
-  readonly custody: WorkerGenerationCustody;
+  readonly custody: BrokerWorkerGenerationCustody;
   readonly channel: FramedChannel;
   /**
    * The binding this generation's worker was **launched with**, carried on its argv.
@@ -1007,6 +1008,7 @@ export class BrokerWorkerHost implements WorkerHost {
     // latches the GPU posture shut, the two differ, and launching the config value would be the
     // silence §4.11.6 exists to prevent.
     const provider = this.effectiveProvider;
+    if (this.deps.custody.platform === 'linux' && provider !== 'cpu') throw new Error('linux_provider_unqualified');
     const requested = bindingForProvider(provider);
     if (requested === null) {
       throw new Error(`no unique profile binding for provider ${provider}`);
@@ -1135,59 +1137,84 @@ export class BrokerWorkerHost implements WorkerHost {
       else this.emit('worker_terminated', `nesting failure: ${child.pid} verified dead`);
     };
 
-    // ---- 9. adopt into a FRESH inner job, then read the membership back ----------------
-    const adopted = await this.deps.custody.adoptWorkerGeneration({
-      processId: child.pid,
-      spawnedAfterMs,
-    });
-    if (!adopted.ok) {
-      await killChild('nesting_failure', `adopt failed: ${adopted.failure.reason}`);
-      throw new Error(`worker adoption failed: ${adopted.failure.reason}`);
-    }
-    const custody = adopted.value;
-    this.emit('worker_adopted', `pid=${child.pid}`);
-
-    // Re-ask the OS rather than trusting the backend's internal assertion. `containsProcess`
-    // was widened for exactly this (custody-backend.ts): a boolean the implementation
-    // recorded during construction would let it grade its own homework.
-    const verified = await this.verifyMembership(custody);
-    if (verified !== null) {
-      await killChild('nesting_failure', verified);
-      await custody.dispose();
-      throw new Error(`worker nesting assertion failed: ${verified}`);
-    }
-
-    // ---- 10. only now, `go` ------------------------------------------------------------
-    const id = generateNonce(); // 32 lowercase hex — the pinned `workerGeneration` shape.
-    const sink = fileSinkAsByteSink(child.stdin);
-    const source = new PumpedSource(child.stdout);
-
-    const generation: Generation = {
-      id, child, custody,
-      requestedBinding: requested,
-      channel: new FramedChannel('response', source, sink, {
+    // ONE FramedChannel/reader for Linux's private startup and all later frames.
+    // ACK is read before adoption; durable admission precedes identity-bound GO.
+    const id = generateNonce();
+    const sink = fileSinkAsByteSink(child.stdin), source = new PumpedSource(child.stdout);
+    let installedGeneration: Generation | null = null;
+    let guardResolve: ((frame: DecodedFrame) => void) | null = null;
+    let guardReject: ((error: Error) => void) | null = null;
+    let guardSeen = false, prematureFrame = false;
+    const guard = this.deps.custody.platform === 'linux'
+      ? new Promise<DecodedFrame>((resolve, reject) => { guardResolve = resolve; guardReject = reject; }) : null;
+    const channel = new FramedChannel('response', source, sink, {
         // **Generation-scoped, like every other callback here.** `onClose`, `onFatal` and the
         // exit handler all pass their source generation; `onFrame` alone did not, so
         // `onWorkerFrame` read whatever `generationState` happened to be current and a late
         // frame from a superseded worker was accepted as the live one's — the exact inverse
         // of what §4.6's generation echo exists to do.
-        onFrame: (frame) => { this.onWorkerFrame(frame, generation); },
+        onFrame: (frame) => {
+          if (installedGeneration) this.onWorkerFrame(frame, installedGeneration);
+          else if (guardResolve && !guardSeen) { guardSeen = true; guardResolve(frame); }
+          else { prematureFrame = true; guardReject?.(new Error('worker frame before admission')); }
+        },
         // `generation` is referenced from inside its own initializer, which is safe because
         // these callbacks cannot fire during construction: `FramedChannel` subscribes
         // synchronously but emits nothing, and `source.start()` is called afterwards.
         onFatal: (error: FramingError) => {
-          this.onWorkerGone(`framing fatal: ${error.reason}`, generation);
+          if (installedGeneration) this.onWorkerGone(`framing fatal: ${error.reason}`, installedGeneration);
+          else guardReject?.(new Error('worker startup framing failed'));
         },
         // **Not `onWorkerGone` directly, and the indirection is the fix.** See
         // {@link onChannelClosed}: resolving here would settle every waiter with
         // `'worker closed the channel'` before the exit code exists, which is what made
         // §4.10's terminal class unreachable on the dispatch outcome.
-        onClose: () => { void this.onChannelClosed(generation); },
-      }),
+        onClose: () => {
+          if (installedGeneration) void this.onChannelClosed(installedGeneration);
+          else guardReject?.(new Error('worker closed before admission'));
+        },
+    });
+    let custody: BrokerWorkerGenerationCustody;
+    if (this.deps.custody.platform === 'linux') {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        this.deps.custody.beginWorkerAttempt(child.pid, id);
+        source.start();
+        const ackFrame = await Promise.race([guard!, new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('worker guard timeout')), this.config.readyDeadlineMs ?? 180_000);
+        })]);
+        if (prematureFrame || ackFrame.jsonBytes.length > 2048 || ackFrame.payload?.length) throw new Error('worker guard frame invalid');
+        const ack: unknown = JSON.parse(ackFrame.json);
+        this.deps.custody.recordWorkerRefusal(child.pid, id, ack);
+        const adopted = this.deps.custody.admitWorkerGeneration(child.pid, id, ack);
+        if (!adopted) throw new Error('worker Linux admission failed');
+        custody = adopted;
+      } catch (error) {
+        await killChild('nesting_failure', 'Linux worker guard/admission failed');
+        throw error;
+      } finally { if (timer !== undefined) clearTimeout(timer); }
+    } else {
+      const adopted = await this.deps.custody.adoptWorkerGeneration({ processId: child.pid, spawnedAfterMs });
+      if (!adopted.ok) {
+        await killChild('nesting_failure', `adopt failed: ${adopted.failure.reason}`);
+        throw new Error(`worker adoption failed: ${adopted.failure.reason}`);
+      }
+      custody = adopted.value;
+      const verified = await this.verifyMembership(custody);
+      if (verified !== null) {
+        await killChild('nesting_failure', verified);
+        await custody.dispose();
+        throw new Error(`worker nesting assertion failed: ${verified}`);
+      }
+    }
+    this.emit('worker_adopted', `pid=${child.pid}`);
+    const generation: Generation = {
+      id, child, custody, requestedBinding: requested, channel,
       profile: null, canonicalProfile: null, runtimeFacts: null,
       state: 'starting', dead: false, reaped: false, exitCode: null,
       stderr,
     };
+    installedGeneration = generation;
     this.generationState = generation;
     source.start();
 
@@ -1211,11 +1238,11 @@ export class BrokerWorkerHost implements WorkerHost {
       this.emit('worker_stderr', `bytes=${counters.bytes} overflow=${counters.overflow}`);
     });
 
-    await generation.channel.send(encodeRequestFrameFor(encodeWorkerRelease(id)));
-    this.emit('worker_released', `generation=${id}`);
-
     // ---- READY (§4.8 step 7) ------------------------------------------------------------
     try {
+      await generation.channel.send(encodeRequestFrameFor('platform' in custody && custody.platform === 'linux'
+        ? JSON.stringify(custody.release) : encodeWorkerRelease(id)));
+      this.emit('worker_released', `generation=${id}`);
       await this.awaitReady(generation);
     } catch (error) {
       // **A failed start must leave no live worker — and pass 17 is what made that
@@ -1251,6 +1278,7 @@ export class BrokerWorkerHost implements WorkerHost {
    * Returns `null` when all hold, or a short mechanism string naming the first that did not.
    */
   private async verifyMembership(custody: WorkerGenerationCustody): Promise<string | null> {
+    if (this.deps.custody.platform === 'linux') return 'Windows membership requested from Linux backend';
     const workerIn = await this.deps.custody.containsProcess(custody, custody.worker);
     if (!workerIn.ok || workerIn.value !== true) return 'worker is not a member of the inner job';
 
@@ -1271,6 +1299,8 @@ export class BrokerWorkerHost implements WorkerHost {
   }
 
   private async awaitReady(generation: Generation): Promise<void> {
+    if (generation.state === 'ready' && !generation.dead) return;
+    if (generation.dead) throw new Error('worker unavailable before READY wait');
     const deadlineMs = this.config.readyDeadlineMs ?? 180_000;
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -1368,6 +1398,9 @@ export class BrokerWorkerHost implements WorkerHost {
       generation.profile = facts.executionProfile;
       generation.canonicalProfile = facts.canonicalProfile;
       generation.runtimeFacts = facts.runtimeFacts;
+      if (this.deps.custody.platform === 'linux' && !this.deps.custody.markWorkerServing(generation.id)) {
+        this.onWorkerGone('Linux serving publication failed', generation); return;
+      }
       generation.state = 'ready';
       // Host-scoped copies, so the two facts `diagnostics.ts` records outlive this generation
       // — see {@link lastReadyBinding}. Set AFTER the binding cross-check above, never before:

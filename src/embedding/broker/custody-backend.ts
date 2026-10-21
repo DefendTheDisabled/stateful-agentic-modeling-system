@@ -484,6 +484,8 @@ export interface SingletonScopeFacts {
 /* ------------------------------------------------------------------------- */
 
 export interface CustodyBackend {
+  /** Legacy/injected Windows backends may omit the tag; Linux is always explicit. */
+  readonly platform?: 'win32';
   /**
    * Whether this host can form the required custody topology at all.
    *
@@ -680,3 +682,76 @@ export interface CustodyBackend {
    */
   acquireElectionLease(runtimeDirectory: string): Promise<CustodyResult<ElectionLease>>;
 }
+
+/** CP-stm-093: the second OS backend does not pretend to own a Windows job.
+ * The existing Windows interface above remains its stronger tree contract.
+ * Linux covers the exact admitted model owner; a model-free helper is not a tree.
+ */
+export interface LinuxCustodyOwnership {
+  readonly platform: 'linux';
+  readonly guarantee: 'exact_admitted_model_owner';
+  readonly guardPolicy: string;
+  readonly parentDeathSignal: 9;
+  readonly allThreadFilter: 'verified';
+}
+export interface LinuxWorkerGenerationCustody {
+  readonly platform: 'linux';
+  readonly worker: ProcessIdentity;
+  readonly ownership: LinuxCustodyOwnership;
+  /** Private versioned frame, never a Windows/public protocol value. */
+  readonly release: unknown;
+  terminate(exitCode: number, options?: TerminationOptions): Promise<CustodyResult<TerminationOutcome>>;
+  dispose(): Promise<void>;
+}
+export type BrokerWorkerGenerationCustody = WorkerGenerationCustody | LinuxWorkerGenerationCustody;
+
+/** Exact last-owner snapshot proved safe under the election lease. A bare boolean
+ * cannot authorize a handed-lease successor for another generation. */
+export interface LinuxModelOwnerProof {
+  readonly platform: 'linux';
+  readonly realmId: string;
+  readonly supervisorGeneration: number | null;
+  readonly endpoint: string | null;
+  readonly ownershipDigest: string | null;
+}
+export interface BrokerStartupDetail {
+  readonly cause: 'linux_kernel_capability_unavailable' | 'linux_worker_sandbox_unavailable'
+    | 'linux_runtime_directory_unavailable' | 'linux_interpreter_unavailable';
+  readonly retryable: boolean;
+  readonly source: 'this_provider';
+  readonly setup_action: string;
+}
+export function linuxStartupDetail(cause: BrokerStartupDetail['cause'], retryable: boolean): BrokerStartupDetail {
+  const actions: Record<BrokerStartupDetail['cause'], string> = {
+    linux_kernel_capability_unavailable: 'Use a qualified Linux x64/glibc runtime with pidfd and seccomp support and readable process identity; ask the operator to permit those capabilities, then retry.',
+    linux_worker_sandbox_unavailable: 'Use a launcher hard core limit of at least 1 and a readable file/pipe core policy, and permit the worker guards. Restart after changing that setup or global core policy.',
+    linux_runtime_directory_unavailable: 'Set XDG_STATE_HOME to a private owner-only directory on qualified local Linux storage, then retry. Do not delete or chmod another owner\'s directory.',
+    linux_interpreter_unavailable: 'Select a qualified Bun script-capable interpreter and retry; a timed-out proof may be retried without resetting broker records.',
+  };
+  return { cause, retryable, source: 'this_provider', setup_action: actions[cause] };
+}
+export interface LinuxCustodyBackend {
+  readonly platform: 'linux';
+  readonly runtimeDirectory: string;
+  readonly realmId: string;
+  probeSupport(): Promise<CustodyResult<void>>;
+  preflight(): BrokerStartupDetail | null;
+  ownsSupervisor(endpoint: string): boolean;
+  acquireElectionLease(runtimeDirectory: string): Promise<CustodyResult<ElectionLease>>;
+  readProcessIdentity(processId: number): Promise<CustodyResult<ProcessIdentity>>;
+  isProcessAlive(identity: ProcessIdentity): Promise<CustodyResult<ProcessLiveness>>;
+  modelOwnerLiveness(): 'alive' | 'dead' | 'unknown';
+  modelOwnerProof(): LinuxModelOwnerProof | null;
+  validateModelOwnerProof(proof: LinuxModelOwnerProof): boolean;
+  repair(timeoutMs?: number): Promise<boolean>;
+  spawnSupervisor(request: CustodyLaunchRequest, generation: {
+    readonly endpoint: string; readonly supervisorGeneration: number;
+  }): Promise<{ readonly identity: { readonly pid: number; readonly startTicks: string }; dispose(): void }>;
+  beginWorkerAttempt(actualChild: number, workerGeneration: string): void;
+  recordWorkerRefusal(actualChild: number, workerGeneration: string, frame: unknown): void;
+  admitWorkerGeneration(actualChild: number, workerGeneration: string, ack: unknown): LinuxWorkerGenerationCustody | null;
+  markWorkerServing(workerGeneration: string): boolean;
+  readStartupDetail(): BrokerStartupDetail | null;
+  retire(): boolean;
+}
+export type BrokerCustodyBackend = CustodyBackend | LinuxCustodyBackend;

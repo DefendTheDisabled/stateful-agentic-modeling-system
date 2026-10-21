@@ -67,6 +67,19 @@ if (import.meta.main) {
     }
 
     try {
+      if (process.platform === 'linux') {
+        const bootstrap = await import('./linux-bootstrap.js');
+        if (!await bootstrap.consumeLinuxLaunchCommit(process.stdin)) process.exit(EXIT_SUPERVISOR_FATAL);
+        const linux = await import('./adapter-linux.js');
+        const custody = new linux.LinuxCustody(parsed.value.runtimeDirectory);
+        const code = await runSupervisor(parsed.value, {
+          custody, channel: new linux.LinuxChannel(custody),
+          interpreterProof: executingInterpreterProof(import.meta.path, parsed.value.buildIdentity),
+          electionLock: createCustodyElectionLock(custody),
+        });
+        process.exit(code);
+      }
+      if (process.platform !== 'win32') process.exit(EXIT_SUPERVISOR_FATAL);
       // **A string-literal DYNAMIC import, and both halves matter.**
       //
       // *Dynamic*: `adapter-win32.js` reaches `ffi-win32.ts`, which `dlopen`s kernel32 at

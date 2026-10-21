@@ -28,6 +28,7 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import { testInterpreterProof } from '../fixtures/broker-interpreter-fixture.js';
 const INTERPRETER_PROOF = await testInterpreterProof();
 import { mkdirSync } from 'node:fs';
+import { cpus } from 'node:os';
 import { join } from 'node:path';
 
 import { EXIT_WORKER_BAD_PROFILE } from '../../src/embedding/broker/constants.js';
@@ -50,6 +51,8 @@ import {
   parseProfileBinding,
   profileBindingsEqual,
   readHostLogicalProcessors,
+  readHostLogicalProcessorsFor,
+  osNameFor,
   type ComparedCore,
 } from '../../src/embedding/broker/execution-profile.js';
 import { parseWorkerArguments } from '../../src/embedding/broker/worker.js';
@@ -218,7 +221,7 @@ describe('CP-063 B1 — hostLogicalProcessors representation', () => {
     // Calibration for the equality arm far below. If this host had no
     // `NUMBER_OF_PROCESSORS`, the worker would refuse to start and the equality assertion
     // would never run; asserting it here means a green equality arm is a real comparison.
-    expect(readHostLogicalProcessors(process.env)).not.toBeNull();
+    expect(readHostLogicalProcessorsFor(osNameFor()!, process.env, () => cpus().length)).not.toBeNull();
   });
 });
 
@@ -723,9 +726,9 @@ REAL('CP-063 B1 — the real worker honours the requested binding', () => {
     expect(core.sessionOptions.intraOpNumThreads.mode).toBe('runtime_default');
   }, 240_000);
 
-  test('hostLogicalProcessors equals NUMBER_OF_PROCESSORS on both sides', async () => {
+  test('hostLogicalProcessors equals the fact this OS defines on both sides', async () => {
     expect(worker, 'the previous arm must have started a worker').not.toBeNull();
-    const parentValue = readHostLogicalProcessors(process.env);
+    const parentValue = readHostLogicalProcessorsFor(osNameFor()!, process.env, () => cpus().length);
     // A throw rather than `!`: a non-null assertion would silence the compiler and then
     // compare the worker's value against `null`, reporting a parity mismatch when the real
     // fact is that this host has no `NUMBER_OF_PROCESSORS`. Those are different diagnoses.
@@ -736,6 +739,7 @@ REAL('CP-063 B1 — the real worker honours the requested binding', () => {
     // child environment's inherited-key set, so this is a real comparison of two processes'
     // views rather than a constant compared with itself.
     expect(worker!.ready.runtimeFacts.hostLogicalProcessors).toBe(parentValue);
+    console.error(`[cp093 CPU fact] source=${osNameFor() === 'linux' ? 'os.cpus' : 'NUMBER_OF_PROCESSORS'} parent=${parentValue} worker=${worker!.ready.runtimeFacts.hostLogicalProcessors}`);
     expect(isPositiveInteger(worker!.ready.runtimeFacts.hostLogicalProcessors)).toBe(true);
   }, 60_000);
 });

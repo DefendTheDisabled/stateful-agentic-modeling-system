@@ -301,7 +301,8 @@ describe('CP-063 Phase D — composeProductionBroker is total', () => {
     //
     // Written as a value comparison rather than `expect(present.ok).toBe(true)` so a failure
     // names the refusal that actually occurred instead of reporting `false`.
-    expect(present.ok ? 'composed' : 'reason' in present ? present.reason : present.conflict).toBe('composed');
+    expect(present.ok ? 'composed' : 'reason' in present ? present.reason
+      : 'conflict' in present ? present.conflict : present.startupDetail.cause).toBe('composed');
   });
 });
 
@@ -524,7 +525,7 @@ describe('CP-063 DD-09 — the degraded provider makes the condition VISIBLE', (
 /* ------------------------------------------------------------------------- */
 
 /** Resolve config against an isolated global + project pair, touching no ambient env. */
-function resolveIsolated(projectOverrides: Record<string, unknown> | null): ReturnType<typeof resolveConfig> {
+function resolveIsolated(projectOverrides: Record<string, unknown> | null, platform = 'win32'): ReturnType<typeof resolveConfig> {
   const root = createIsolatedTestDir('broker-config-');
   const configHome = join(root, 'config');
   const projectPath = join(root, 'project');
@@ -533,7 +534,7 @@ function resolveIsolated(projectOverrides: Record<string, unknown> | null): Retu
   if (projectOverrides !== null) {
     writeFileSync(join(projectPath, 'sams.json'), JSON.stringify(projectOverrides), 'utf-8');
   }
-  return resolveConfig(projectPath, { XDG_CONFIG_HOME: configHome } as NodeJS.ProcessEnv);
+  return resolveConfig(projectPath, { XDG_CONFIG_HOME: configHome } as NodeJS.ProcessEnv, platform);
 }
 
 describe('CP-063 Phase D — the broker config keys', () => {

@@ -78,6 +78,7 @@
  */
 
 import { isAbsolute, join } from 'node:path';
+import { cpus } from 'node:os';
 
 import {
   EXIT_TERMINAL_GUARD,
@@ -118,7 +119,7 @@ import {
   modelClosureFor,
   parseProfileBinding,
   readDependencyVersion,
-  readHostLogicalProcessors,
+  readHostLogicalProcessorsFor,
   resolveLoadedNativeInferenceBuild,
   resolveNativeInferenceBuild,
   archNameFor,
@@ -360,6 +361,9 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
     // which of `FATAL_CLASSES` the entrypoint's stderr line names (§13.5.1).
     throw markFatal(new Error('worker requires a tabled profile binding; none was supplied'), 'bad_argument');
   }
+  if (process.platform === 'linux' && requested.executionProvider !== 'cpu') {
+    throw markFatal(new Error('linux_provider_unqualified'), 'bad_argument');
+  }
   const modelsRoot = options.modelsRoot;
   if (typeof modelsRoot !== 'string' || !isAbsolute(modelsRoot) || modelsRoot.includes('\0')) {
     throw markFatal(new Error('worker requires an absolute models root'), 'bad_argument');
@@ -372,6 +376,16 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
     write: (chunk: Uint8Array) => reserved.writeProtocol(chunk),
     once: (event: 'drain', listener: () => void) => process.stdout.once(event, listener),
   };
+
+  // Linux-only, model-free and statically visible. Never install these guards
+  // in the plugin host/supervisor and never replace the Windows release bytes.
+  const linuxBootstrap = process.platform === 'linux' ? await import('./linux-bootstrap.js') : null;
+  const linuxPrepared = linuxBootstrap?.prepareLinuxWorker() ?? null;
+  if (linuxPrepared && !linuxPrepared.ok) {
+    if (linuxPrepared.refusal) await writeFrame(sink, encodeResponseFrame(JSON.stringify(linuxPrepared.refusal)));
+    throw markFatal(new Error('linux_worker_sandbox_unavailable'), 'provider_construction_failed');
+  }
+  let linuxRelease: import('./linux-bootstrap.js').LinuxWorkerRelease | null = null;
 
   /* ----------------------------------------------------------------------- */
   /* 2. ONE reader, ONE stdin listener, phase-routed (§4.11.1a release gate)   */
@@ -493,8 +507,8 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
    * §4.11.5's write-ahead `generationsOpened` is what records that failure — so this exits
    * clean rather than manufacturing a fault the worker did not commit.
    */
-  let openGate: ((frame: WorkerReleaseFrame | null) => void) | null = null;
-  const released = new Promise<WorkerReleaseFrame | null>((resolve) => { openGate = resolve; });
+  let openGate: ((frame: Pick<WorkerReleaseFrame, 'workerGeneration'> | null) => void) | null = null;
+  const released = new Promise<Pick<WorkerReleaseFrame, 'workerGeneration'> | null>((resolve) => { openGate = resolve; });
 
   let finishRun: (() => void) | null = null;
   const finished = new Promise<void>((resolve) => { finishRun = resolve; });
@@ -539,6 +553,17 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
         if (!text.ok) {
           die(EXIT_WORKER_PROTOCOL, 'release frame is not valid UTF-8');
           return;
+        }
+        if (linuxBootstrap) {
+          linuxRelease = linuxBootstrap.parseLinuxWorkerRelease(text.value);
+          if (!linuxRelease || !linuxPrepared?.ok
+            || !linuxBootstrap.acceptLinuxWorkerRelease(linuxRelease, linuxPrepared)) {
+            die(EXIT_WORKER_PROTOCOL, 'first frame is not the identity-bound release gate');
+            return;
+          }
+          phase = 'running';
+          openGate?.({ workerGeneration: linuxRelease.workerGeneration });
+          continue;
         }
         const release = parseWorkerRelease(text.value);
         if (!release.ok) {
@@ -612,6 +637,7 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
     /* 3. THE GATE — nothing governed, and no process, exists before this line */
     /* --------------------------------------------------------------------- */
 
+    if (linuxPrepared?.ok) await writeFrame(sink, encodeResponseFrame(JSON.stringify(linuxPrepared.ack)));
     const release = await released;
     if (release === null) return;
     workerGeneration = release.workerGeneration;
@@ -632,6 +658,10 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
     // that reports it now names a class rather than serialising the exception (§13.5.1). The
     // exception object itself is untouched — `markFatal` marks, it does not wrap — so every
     // in-process caller still sees the original message and stack.
+    if (linuxBootstrap && (!linuxPrepared?.ok || !linuxRelease
+      || !linuxBootstrap.acceptLinuxWorkerRelease(linuxRelease, linuxPrepared))) {
+      throw markFatal(new Error('linux_model_permission_changed'), 'provider_construction_failed');
+    }
     const embeddingModule = await import('../../write/embedding-core.js')
       .catch((e: unknown) => { throw markFatal(e, 'import_failed'); });
 
@@ -712,9 +742,10 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
     // §3.5.1 Rev-42 / freeze row 4: the realized host fact, read AFTER load and warmup, from
     // the environment ORT's default derives from. Absent or malformed is a startup failure
     // rather than a substituted neighbouring measurement — see `readHostLogicalProcessors`.
-    const hostLogicalProcessors = readHostLogicalProcessors(options.environment ?? process.env);
+    const hostLogicalProcessors = readHostLogicalProcessorsFor(os, options.environment ?? process.env, () => cpus().length);
     if (hostLogicalProcessors === null) {
-      throw new Error('NUMBER_OF_PROCESSORS is absent or not a positive integer');
+      throw new Error(os === 'linux' ? 'OS logical-CPU enumeration is absent or not a positive integer'
+        : 'NUMBER_OF_PROCESSORS is absent or not a positive integer');
     }
 
     /* --------------------------------------------------------------------- */
@@ -767,6 +798,7 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
     // on every throw. See {@link detachStdin} for the leak this closes and why production
     // could never have surfaced it.
     detachStdin();
+    if (linuxPrepared?.ok) linuxPrepared.parent.close();
   }
 }
 

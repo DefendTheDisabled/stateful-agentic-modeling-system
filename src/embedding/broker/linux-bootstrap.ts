@@ -87,14 +87,25 @@ export function parseLinuxWorkerRelease(text: string): LinuxWorkerRelease | null
 /** Read-only host preflight as well as worker recheck: no global policy writes.
  * Linux @/@@ socket sinks are NOT suppressed by CORE=1 and therefore refuse.
  */
-export function linuxCorePolicyQualified(): boolean {
+export type LinuxCorePolicyObservation = { readonly status: 'qualified' }
+  | { readonly status: 'refused'; readonly retryable: boolean };
+export function inspectLinuxCorePolicy(
+  readPattern: () => string = () => readFileSync('/proc/sys/kernel/core_pattern', 'utf8'),
+  hardAvailable: () => number = () => linuxNative.coreHardAvailable(),
+): LinuxCorePolicyObservation {
   try {
-    const pattern = readFileSync('/proc/sys/kernel/core_pattern', 'utf8');
-    return pattern.length > 1 && Buffer.byteLength(pattern) <= 4096
-      && !pattern.includes('\0') && !pattern.trimStart().startsWith('@')
-      && pattern.trim().length > (pattern.startsWith('|') ? 1 : 0)
-      && linuxNative.coreHardAvailable() === 1;
-  } catch { return false; }
+    const pattern = readPattern();
+    if (!pattern.length || Buffer.byteLength(pattern) > 4096 || pattern.includes('\0')
+      || pattern.startsWith('@') || pattern.trim().length <= (pattern.startsWith('|') ? 1 : 0)) {
+      return { status: 'refused', retryable: false };
+    }
+    const available = hardAvailable();
+    if (available === 1) return { status: 'qualified' };
+    return { status: 'refused', retryable: ![0, -1, -13, -22, -38].includes(available) };
+  } catch { return { status: 'refused', retryable: true }; }
+}
+export function linuxCorePolicyQualified(): boolean {
+  return inspectLinuxCorePolicy().status === 'qualified';
 }
 interface ThreadGuards { readonly noNewPrivileges: number; readonly seccomp: number; readonly filters: number }
 function threadGuards(processId: number): Map<number, ThreadGuards> {
@@ -142,7 +153,8 @@ export function prepareLinuxWorker(): LinuxWorkerPrelude {
     const armed = linuxNative.armParentDeath(expectedParent.pid);
     if (armed !== 0 || parent.liveness() !== 'alive') return refuse(armed !== -1 && armed !== -38);
     stage = 'filter_install';
-    if (!linuxCorePolicyQualified()) return refuse(false);
+    const policy = inspectLinuxCorePolicy();
+    if (policy.status === 'refused') return refuse(policy.retryable);
     const core = linuxNative.establishCoreOne();
     if (core !== 0) return refuse(core !== -1 && core !== -22);
     const before = threadGuards(process.pid);

@@ -817,12 +817,14 @@ function loadedSharedObjects(): string[] | null {
 }
 
 /** The one mapped path whose basename matches, or `null` unless there is exactly one. */
-function uniqueMappedPath(objects: readonly string[], basename: string): string | null {
-  const lowered = basename.toLowerCase();
+function uniqueMappedPath(objects: readonly string[], basename: string, platform: string): string | null {
+  const fold = (value: string): string => platform === 'linux' ? value : value.toLowerCase();
+  const wanted = fold(basename);
+  const separators = platform === 'win32' ? ['\\', '/'] : ['/'];
   // The loader can list one module more than once; distinct PATHS are what constitute
   // ambiguity, so de-duplicate before counting. (Measured: the binding appears twice.)
   const hits = [...new Set(
-    objects.filter((o) => o.toLowerCase().endsWith(`${sep}${lowered}`) || o.toLowerCase().endsWith(`/${lowered}`)),
+    objects.filter(o => separators.some(separator => fold(o).endsWith(`${separator}${wanted}`))),
   )];
   return hits.length === 1 ? hits[0]! : null;
 }
@@ -846,10 +848,10 @@ function uniqueMappedPath(objects: readonly string[], basename: string): string 
  * root is what makes the two observations commensurable by construction: both now name the
  * artifact the same way, so equality means agreement rather than coincidence of formatting.
  */
-function ortPackageRelative(absolute: string): string | null {
-  const normalized = absolute.split(sep).join(posix.sep);
+function ortPackageRelative(absolute: string, platform: string): string | null {
+  const normalized = platform === 'win32' ? absolute.split('\\').join(posix.sep) : absolute;
   const marker = 'node_modules/onnxruntime-node/';
-  const at = normalized.toLowerCase().lastIndexOf(marker);
+  const at = (platform === 'linux' ? normalized : normalized.toLowerCase()).lastIndexOf(marker);
   if (at < 0) return null;
   const rel = normalized.slice(at + marker.length);
   return rel.length === 0 ? null : rel;
@@ -886,35 +888,46 @@ function fileBytes(path: string): number | null {
  *
  * @param manifest the manifest observation to cross-check against
  */
+export interface LoadedNativeView {
+  readonly platform?: string;
+  readonly arch?: string;
+  readonly sharedObjects?: readonly string[] | null;
+  readonly fileBytes?: (path: string) => number | null;
+}
+
 export function resolveLoadedNativeInferenceBuild(
   manifest: NativeInferenceBuild,
+  view: LoadedNativeView = {},
 ): NativeInferenceBuild {
   const unavailable: NativeInferenceBuild = {
     resolution: 'not_applicable', reason: 'loader_view_unavailable',
   };
 
-  const objects = loadedSharedObjects();
+  const platform = view.platform ?? process.platform;
+  const bytesOf = view.fileBytes ?? fileBytes;
+  const objects = view.sharedObjects === undefined ? loadedSharedObjects() : view.sharedObjects;
   if (objects === null) return unavailable;
 
-  const bindingAbs = uniqueMappedPath(objects, 'onnxruntime_binding.node');
+  const bindingAbs = uniqueMappedPath(objects, 'onnxruntime_binding.node', platform);
   if (bindingAbs === null) return unavailable;
 
   // The platform's native runtime library, alongside the binding.
-  const libraryName = process.platform === 'win32' ? 'onnxruntime.dll'
-    : process.platform === 'darwin' ? 'libonnxruntime.dylib' : 'libonnxruntime.so';
-  const libraryAbs = uniqueMappedPath(objects, libraryName);
+  const libraryName = platform === 'win32' ? 'onnxruntime.dll'
+    : platform === 'darwin' ? 'libonnxruntime.dylib'
+    : platform === 'linux' ? 'libonnxruntime.so.1' : 'libonnxruntime.so';
+  const libraryAbs = uniqueMappedPath(objects, libraryName, platform);
   if (libraryAbs === null) return unavailable;
 
-  const artifactRelativePath = ortPackageRelative(bindingAbs);
-  const runtimeLibraryRelativePath = ortPackageRelative(libraryAbs);
+  const artifactRelativePath = ortPackageRelative(bindingAbs, platform);
+  const runtimeLibraryRelativePath = ortPackageRelative(libraryAbs, platform);
   if (artifactRelativePath === null || runtimeLibraryRelativePath === null) return unavailable;
 
-  const artifactBytes = fileBytes(bindingAbs);
-  const runtimeLibraryBytes = fileBytes(libraryAbs);
+  const artifactBytes = bytesOf(bindingAbs);
+  const runtimeLibraryBytes = bytesOf(libraryAbs);
   if (artifactBytes === null || runtimeLibraryBytes === null) return unavailable;
 
-  const os = osNameFor();
-  const arch = archNameFor();
+  const os = osNameFor(platform);
+  const arch = archNameFor(view.arch ?? process.arch);
   if (os === null || arch === null) return unavailable;
 
   // The ABI and version come from the manifest observation, which is the only place they are
@@ -969,7 +982,8 @@ export function resolveLoadedNativeInferenceBuild(
  */
 export interface WorkerRuntimeFacts {
   readonly nativeInferenceBuild: NativeInferenceBuild;
-  /** The process-visible `NUMBER_OF_PROCESSORS`, as a positive integer. */
+  /** OS-selected positive observation: Windows NUMBER_OF_PROCESSORS; Linux
+   * os.cpus().length. Neither asserts affinity or the actual ORT thread count. */
   readonly hostLogicalProcessors: number;
 }
 
@@ -1006,6 +1020,14 @@ export function readHostLogicalProcessors(
   if (typeof raw !== 'string' || !/^[0-9]+$/.test(raw)) return null;
   const parsed = Number(raw);
   return isPositiveInteger(parsed) ? parsed : null;
+}
+
+/** Read the fact this OS defines, never a cross-OS fallback. */
+export function readHostLogicalProcessorsFor(os: OsName,
+  environment: Readonly<Record<string, string | undefined>>, enumerateLogicalCpus: () => number): number | null {
+  if (os !== 'linux') return readHostLogicalProcessors(environment);
+  try { const count = enumerateLogicalCpus(); return isPositiveInteger(count) ? count : null; }
+  catch { return null; }
 }
 
 /** Read a dependency version from a package manifest without resolving the package. */

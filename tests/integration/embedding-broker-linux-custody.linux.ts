@@ -11,7 +11,7 @@ import {
   qualifyLinuxRuntime, readLinuxIdentity, readLinuxScope, readPrivateLinuxRecord,
   repairLinuxModelOwner, writePrivateLinuxRecord, type LinuxProcessIdentity,
 } from '../../src/embedding/broker/linux-ownership.js';
-import { consumeLinuxLaunchCommit, parseLinuxGuard, parseLinuxWorkerRelease } from '../../src/embedding/broker/linux-bootstrap.js';
+import { consumeLinuxLaunchCommit, inspectLinuxCorePolicy, parseLinuxGuard, parseLinuxWorkerRelease } from '../../src/embedding/broker/linux-bootstrap.js';
 
 // All data are generated metadata in the runner's private TMPDIR; retained for
 // failure diagnosis, owned by the package's supervised test-run root.
@@ -191,6 +191,21 @@ test('commit byte and strict Linux-only parsers reject EOF, other bytes, duplica
   expect(parseLinuxGuard('{"type":"ready"}')).toBeNull();
 });
 
+test('core policy evidence distinguishes setup rejection from transient/read/resource uncertainty', () => {
+  expect(inspectLinuxCorePolicy(() => '|/fixed-helper %p\n', () => 1)).toEqual({ status: 'qualified' });
+  expect(inspectLinuxCorePolicy(() => 'core.%p\n', () => 1)).toEqual({ status: 'qualified' });
+  for (const pattern of ['@socket\n', '@@socket\n', '', '|\n']) {
+    expect(inspectLinuxCorePolicy(() => pattern, () => 1)).toEqual({ status: 'refused', retryable: false });
+  }
+  expect(inspectLinuxCorePolicy(() => 'core', () => 0)).toEqual({ status: 'refused', retryable: false });
+  expect(inspectLinuxCorePolicy(() => 'core', () => -38)).toEqual({ status: 'refused', retryable: false });
+  for (const error of [-4, -5, -11, -12, -23, -24]) {
+    expect(inspectLinuxCorePolicy(() => 'core', () => error)).toEqual({ status: 'refused', retryable: true });
+  }
+  expect(inspectLinuxCorePolicy(() => { throw Object.assign(new Error(), { code: 'EMFILE' }); }, () => 1))
+    .toEqual({ status: 'refused', retryable: true });
+});
+
 test('real pre-import filter TSYNC preserves old/new threads, blocks three spawn paths, freezes core+parent guards and binds GO', async () => {
   const filtered = spawn('filter');
   const yes = await firstLine(filtered);
@@ -199,10 +214,10 @@ test('real pre-import filter TSYNC preserves old/new threads, blocks three spawn
   const unfiltered = spawn('unfiltered');
   const no = await firstLine(unfiltered);
   expect(await unfiltered.exited).toBe(0);
-  expect(yes).toMatchObject({ guarded: true, queryCore: 0, queryOther: 0, setOther: 0,
+  expect(yes).toMatchObject({ guarded: true, rawSetCore: -1, queryCore: 0, queryOther: 0, setOther: 0,
     setCore: -1, mutateCore: -1, retainParent: 0, clearParent: -1, core: '1', bunSpawn: 'EPERM',
     nodeSpawn: 'EPERM', nativeSpawn: 1, oldThread: true, newThread: true, releaseOk: true, wrongRelease: false, onnxMapped: false });
-  expect(no).toMatchObject({ guarded: false, queryCore: 0, queryOther: 0, setOther: 0,
+  expect(no).toMatchObject({ guarded: false, rawSetCore: 0, queryCore: 0, queryOther: 0, setOther: 0,
     setCore: 0, mutateCore: 0, retainParent: 0, clearParent: 0, bunSpawn: 0, nodeSpawn: 0, nativeSpawn: 0 });
 }, 15000);
 
@@ -219,9 +234,55 @@ test('strict detector permits actual thread work, then opposite spawn control te
 test('core-dumping fatal signal under product guard reaches pidfd death without blocking same-UID identity', async () => {
   const child = spawn('abort'), ack = await firstLine(child);
   expect(parseLinuxGuard(JSON.stringify(ack))?.type).toBe('guarded');
-  await child.exited;
-  expect(child.signalCode).toBe('SIGABRT');
-  expect(LinuxProcessReference.capture(scope, { pid: ack.pid, startTicks: ack.startTicks }).status).toBe('dead');
+  const captured = LinuxProcessReference.capture(scope, { pid: ack.pid, startTicks: ack.startTicks });
+  expect(captured.status).toBe('live');
+  if (captured.status !== 'live') return;
+  try {
+    child.stdin.write('F'); await child.stdin.flush();
+    const end = performance.now() + 5000;
+    while (captured.reference.liveness() === 'alive' && performance.now() < end) await Bun.sleep(5);
+    expect(captured.reference.liveness()).toBe('dead');
+    await child.exited;
+    expect(child.signalCode).toBe('SIGABRT');
+  } finally { captured.reference.close(); }
+});
+
+test('liveness rereads the final admitted worker AFTER supervisor death, not the earlier null/dead snapshot', async () => {
+  const first = spawn('unguarded'), firstData = await firstLine(first);
+  const final = spawn('unguarded'), finalData = await firstLine(final);
+  await stopIdentity(firstData.identity); await first.exited;
+  const qualified = qualifyLinuxRuntime(join(root, 'liveness-reread'));
+  const record = { ...scope, schema: LINUX_OWNERSHIP_SCHEMA, platform: 'linux', realmId: qualified.realmId,
+    supervisor: firstData.identity, supervisorGeneration: 1, endpoint: '/tmp/native-reread',
+    worker: null, guardPolicy: LINUX_GUARD_POLICY, phase: 'admitting' };
+  try {
+    for (const oldWorker of [null, { ...firstData.identity, generation: 'e'.repeat(32) }]) {
+      writePrivateLinuxRecord(join(qualified.runtimeDirectory, 'linux-ownership'), { ...record, worker: oldWorker }, 4096);
+      class ChangedAfterSnapshot extends LinuxCustody {
+        reads = 0;
+        override readOwnership() {
+          const snapshot = super.readOwnership();
+          if (++this.reads === 1) writePrivateLinuxRecord(join(this.runtimeDirectory, 'linux-ownership'),
+            { ...record, worker: { ...finalData.identity, generation: 'f'.repeat(32) } }, 4096);
+          return snapshot;
+        }
+      }
+      const custody = new ChangedAfterSnapshot(qualified.runtimeDirectory);
+      expect(custody.modelOwnerLiveness()).toBe('alive');
+      expect(custody.reads).toBe(2); expect(final.exitCode).toBeNull();
+    }
+    writePrivateLinuxRecord(join(qualified.runtimeDirectory, 'linux-ownership'), record, 4096);
+    class ChangedGeneration extends LinuxCustody {
+      reads = 0;
+      override readOwnership() {
+        const snapshot = super.readOwnership();
+        if (++this.reads === 1) writePrivateLinuxRecord(join(this.runtimeDirectory, 'linux-ownership'),
+          { ...record, supervisorGeneration: 2 }, 4096);
+        return snapshot;
+      }
+    }
+    expect(new ChangedGeneration(qualified.runtimeDirectory).modelOwnerLiveness()).toBe('unknown');
+  } finally { await stopIdentity(finalData.identity); await final.exited; }
 });
 
 test('ordinary same-UID proc namespace/limits remain readable after guard; PDEATH kills versus surviving no-guard control', async () => {

@@ -42,6 +42,7 @@ import {
   PASSIVE_DECAY_INTERVAL,
   DEFAULT_EMBEDDING_BROKER_ENABLED,
   DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER,
+  DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER_LINUX,
   DEFAULT_EMBEDDING_BROKER_IDLE_SHUTDOWN_MS,
   EMBEDDING_BROKER_IDLE_SHUTDOWN_MAX_MS,
   EMBEDDING_BROKER_IDLE_SHUTDOWN_MIN_MS,
@@ -108,7 +109,9 @@ export interface SamsConfig {
    */
   embedding_broker_enabled: boolean;
   /**
-   * CP-063: the binding the broker expects and starts a supervisor for (default: 'webgpu').
+   * CP-093 B: absent key resolves Linux CPU / Windows WebGPU. Present values
+   * are preserved, including historical generated pins; omission prevents
+   * future default pins. Explicit CPU affects both OSes in a shared file.
    *
    * `cpu | webgpu` only — the two tabled `PROFILE_BINDINGS`. An unrecognised value falls back
    * to the current value rather than being accepted, because a client that declares an
@@ -150,6 +153,13 @@ export interface SamsConfig {
   passive_decay_interval: number;
 }
 
+/** Resolve once, below all config layers. Other platforms keep the prior inert
+ * value and are refused by composition, never given Linux custody. */
+export function defaultEmbeddingBrokerExecutionProvider(platform: string = process.platform): ExecutionProvider {
+  return platform === 'linux' ? DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER_LINUX
+    : DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER;
+}
+
 // ─── Defaults ────────────────────────────────────────────────
 
 const CONFIG_DEFAULTS: SamsConfig = {
@@ -175,7 +185,7 @@ const CONFIG_DEFAULTS: SamsConfig = {
   session_search_max_results: SESSION_SEARCH_MAX_RESULTS,
   embedding_device: DEFAULT_EMBEDDING_DEVICE,
   embedding_broker_enabled: DEFAULT_EMBEDDING_BROKER_ENABLED,
-  embedding_broker_execution_provider: DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER,
+  embedding_broker_execution_provider: defaultEmbeddingBrokerExecutionProvider(),
   embedding_broker_idle_shutdown_ms: DEFAULT_EMBEDDING_BROKER_IDLE_SHUTDOWN_MS,
   federation_root: undefined,
   backup_enabled: true,
@@ -236,7 +246,7 @@ const DEFAULT_SAMS_JSON = {
   // These deliberately do NOT join CONFIG_PROJECT_META_KEYS, which CP-050 froze at
   // twenty historical keys and a test pins at that count.
   embedding_broker_enabled: true,
-  embedding_broker_execution_provider: 'webgpu',
+  // Provider omitted: resolve per OS, preserve any present/historical pin.
   embedding_broker_idle_shutdown_ms: 300_000,
   // Backup settings (CP-027)
   backup_enabled: true,
@@ -539,8 +549,10 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
 export function resolveConfig(
   projectPath: string,
   environment: NodeJS.ProcessEnv = process.env,
+  platform: string = process.platform,
 ): SamsConfig {
-  let config: SamsConfig = { ...CONFIG_DEFAULTS };
+  let config: SamsConfig = { ...CONFIG_DEFAULTS,
+    embedding_broker_execution_provider: defaultEmbeddingBrokerExecutionProvider(platform) };
 
   // 1. Global config: {XDG_CONFIG_HOME}/opencode/sams.json
   const xdgConfigHome = environment.XDG_CONFIG_HOME

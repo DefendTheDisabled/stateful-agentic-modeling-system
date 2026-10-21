@@ -201,6 +201,17 @@ function parseSource(absolutePath: string, code: string): Parsed {
     };
     collect(file);
     const call = calls[0], options = call?.arguments[0];
+    const bindingUses = (node: ts.Node): void => {
+      if (ts.isIdentifier(node) && node.text === 'cc') {
+        const parent = node.parent;
+        const importBinding = ts.isImportSpecifier(parent) && parent.name === node;
+        const soleDirectCall = parent === call && ts.isCallExpression(parent) && parent.expression === node;
+        const propertyName = (ts.isPropertyAccessExpression(parent) || ts.isPropertyAssignment(parent)) && parent.name === node;
+        if (!importBinding && !soleDirectCall && !propertyName) record(node, 'import', 'Linux compiler binding escapes its sole direct call');
+      }
+      ts.forEachChild(node, bindingUses);
+    };
+    bindingUses(file);
     const property = (o: ts.ObjectLiteralExpression, name: string): ts.Expression | undefined => {
       const found = o.properties.find(p => ts.isPropertyAssignment(p) && p.name.getText(file) === name);
       return found && ts.isPropertyAssignment(found) ? found.initializer : undefined;
@@ -633,6 +644,11 @@ describe('CP-stm-093 B — the Linux worker prelude has a closed native capabili
     const generic = scanClosure([LINUX_BOOTSTRAP], seed('ffi-linux.ts', text =>
       "import { dlopen } from 'bun:ffi';\n" + text));
     expect(generic.findings.some(f => f.detail === 'unqualified worker native import')).toBe(true);
+    for (const extra of ['const compileNative = cc; compileNative(otherOptions);',
+      'cc.call(null, otherOptions);', 'cc.apply(null, [otherOptions]);', 'export { cc };']) {
+      const alias = scanClosure([LINUX_BOOTSTRAP], seed('ffi-linux.ts', text => `${text}\n${extra}\n`));
+      expect(alias.findings.some(f => f.detail === 'Linux compiler binding escapes its sole direct call'), extra).toBe(true);
+    }
     const spawn = scanClosure([LINUX_BOOTSTRAP], seed('linux-ownership.ts', text => 'Bun.spawn(["x"]);\n' + text));
     expect(spawn.findings.some(f => f.detail === 'Bun.spawn()')).toBe(true);
     const process = scanClosure([LINUX_BOOTSTRAP], seed('linux-bootstrap.ts', text => "import 'node:child_process';\n" + text));

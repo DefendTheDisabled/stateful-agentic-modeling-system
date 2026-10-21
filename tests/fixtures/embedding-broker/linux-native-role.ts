@@ -120,6 +120,9 @@ if (mode === 'launch-child') {
   const prepared = prepareLinuxWorker();
   if (!prepared.ok) throw new Error('abort_guard_failed');
   emit(prepared.ack);
+  // Capture the held live pidfd before the fatal signal; an after-exit PID read is not this proof.
+  const trigger = await new Promise<Buffer>(resolve => process.stdin.once('data', resolve));
+  if (trigger.length !== 1 || trigger[0] !== 0x46) process.exit(1);
   const libc = dlopen('libc.so.6', { raise: { args: ['int'], returns: 'int' } });
   libc.symbols.raise(6); // SIGABRT exercises the actual immutable CORE=1 policy
   throw new Error('abort_survived');
@@ -141,6 +144,7 @@ if (mode === 'launch-child') {
     waitpid: { args: ['int', 'ptr', 'int'], returns: 'int' },
   });
   const limits = Buffer.alloc(16), other = Buffer.alloc(16), zero = Buffer.alloc(16);
+  const rawSetCore = n.establishCoreOne(); // fixed raw syscall160, not libc's possible prlimit fallback
   const queryCore = libc.symbols.prlimit64(0, 4, null, ptr(limits));
   const queryOther = libc.symbols.prlimit64(0, 7, null, ptr(other)); // RLIMIT_NOFILE
   const setOther = libc.symbols.prlimit64(0, 7, ptr(other), null);
@@ -168,7 +172,7 @@ if (mode === 'launch-child') {
     wrongRelease = acceptLinuxWorkerRelease({ ...release, worker: { ...release.worker, pid: release.worker.pid + 1 } }, prepared);
     releaseOk = acceptLinuxWorkerRelease(release, prepared);
   }
-  emit({ mode, guarded: !!prepared?.ok, queryCore, queryOther, setOther, setCore, mutateCore, retainParent, clearParent,
+  emit({ mode, guarded: !!prepared?.ok, rawSetCore, queryCore, queryOther, setOther, setCore, mutateCore, retainParent, clearParent,
     core: limits.readBigUInt64LE(0).toString(), bunSpawn, nodeSpawn: (node.error as NodeJS.ErrnoException | undefined)?.code ?? node.status,
     nativeSpawn, oldThread: true, newThread: true, releaseOk, wrongRelease,
     onnxMapped: /onnxruntime/i.test(readFileSync('/proc/self/maps', 'utf8')) });

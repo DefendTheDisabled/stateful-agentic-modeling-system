@@ -5,18 +5,23 @@
  */
 import { chmodSync, lstatSync, unlinkSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
-import type { CustodyLaunchRequest } from './custody-backend.js';
+import { linuxStartupDetail, type BrokerStartupDetail, type CustodyLaunchRequest,
+  type CustodyResult, type ElectionLease, type LinuxCustodyBackend, type LinuxModelOwnerProof,
+  type LinuxWorkerGenerationCustody, type ProcessIdentity, type ProcessLiveness } from './custody-backend.js';
+import { linuxNative } from './ffi-linux.js';
+import { readEndpoint, readGenerations } from './failure-record.js';
 import {
   acquireLinuxLock, ensurePrivateLinuxDirectory, LINUX_GUARD_POLICY, LINUX_OWNERSHIP_SCHEMA,
   LinuxProcessReference, linuxRetirementCertificate, parseLinuxOwnership, readLinuxIdentity, readLinuxOwnership,
   repairLinuxModelOwner, sameLinuxIdentity, sameLinuxScope, validateEffectiveLinuxRuntime,
+  readPrivateLinuxRecord, parseLinuxStartup, LINUX_STARTUP_SCHEMA,
   verifyLocalLinuxDirectory, verifyPrivateLinuxDirectory, writePrivateLinuxRecord,
   type LinuxOwnership, type LinuxProcessIdentity, type LinuxScope, type LinuxWorkerIdentity,
 } from './linux-ownership.js';
 import {
-  LINUX_RELEASE_SCHEMA, parseLinuxGuard, verifyLinuxWorkerGuard,
+  LINUX_RELEASE_SCHEMA, inspectLinuxCorePolicy, parseLinuxGuard, verifyLinuxWorkerGuard,
   type LinuxWorkerRelease,
 } from './linux-bootstrap.js';
 
@@ -52,12 +57,13 @@ export type LinuxLaunchBoundary = 'spawned' | 'ownership_published' | 'committed
 /** Narrow Linux semantic API for the provisional common-contract integration.
  * This is NOT a second broker/client or a new launch-authority process.
  */
-export class LinuxCustody {
+export class LinuxCustody implements LinuxCustodyBackend {
   readonly platform = 'linux' as const;
   readonly runtimeDirectory: string;
   readonly scope: LinuxScope;
   readonly realmId: string;
   #retired = false;
+  #attempt: LinuxWorkerIdentity | null = null;
   constructor(runtimeDirectory: string) {
     const qualified = validateEffectiveLinuxRuntime(runtimeDirectory);
     this.runtimeDirectory = qualified.runtimeDirectory;
@@ -66,6 +72,66 @@ export class LinuxCustody {
   }
   acquireLease() { return acquireLinuxLock(this.runtimeDirectory); }
   readOwnership() { return readLinuxOwnership(this.runtimeDirectory, this.scope, this.realmId); }
+
+  /** Nonmutating checks in the host, before elect/monitor/accounting. */
+  preflight(): BrokerStartupDetail | null {
+    try {
+      const query = linuxNative.seccompCapability();
+      if (query !== 0) return linuxStartupDetail('linux_kernel_capability_unavailable', ![-1, -13, -22, -38].includes(query));
+      const fd = linuxNative.openPid(process.pid);
+      if (fd < 0) return linuxStartupDetail('linux_kernel_capability_unavailable', ![-1, -13, -22, -38].includes(fd));
+      try {
+        if (linuxNative.exited(fd) !== 0) return linuxStartupDetail('linux_kernel_capability_unavailable', true);
+      } finally { linuxNative.close(fd); }
+      if (!readLinuxIdentity(process.pid, this.scope)) return linuxStartupDetail('linux_kernel_capability_unavailable', true);
+      const corePolicy = inspectLinuxCorePolicy();
+      if (corePolicy.status === 'refused') return linuxStartupDetail('linux_worker_sandbox_unavailable', corePolicy.retryable);
+      return null;
+    } catch { return linuxStartupDetail('linux_kernel_capability_unavailable', true); }
+  }
+  async probeSupport(): Promise<CustodyResult<void>> {
+    return this.preflight() === null ? { ok: true, value: undefined }
+      : { ok: false, failure: { reason: 'platform_unsupported' } };
+  }
+  async acquireElectionLease(runtimeDirectory: string): Promise<CustodyResult<ElectionLease>> {
+    if (runtimeDirectory !== this.runtimeDirectory) return { ok: false, failure: { reason: 'identity_mismatch' } };
+    const lock = this.acquireLease();
+    return lock.status === 'held'
+      ? { ok: true, value: { priorHolderAbandoned: 'undetermined', scope: 'global', async release() { lock.release(); } } }
+      : { ok: false, failure: { reason: lock.status === 'contended' ? 'lease_contended' : 'platform_unsupported' } };
+  }
+  private identityToken(startTicks: string): string {
+    return [this.scope.bootId, this.scope.uid, this.scope.pidNamespace.device, this.scope.pidNamespace.inode, startTicks].join(':');
+  }
+  async readProcessIdentity(processId: number): Promise<CustodyResult<ProcessIdentity>> {
+    const identity = readLinuxIdentity(processId, this.scope);
+    return identity ? { ok: true, value: { resourceKind: 'process-identity', processId,
+      startToken: this.identityToken(identity.startTicks) } as ProcessIdentity }
+      : { ok: false, failure: { reason: 'identity_mismatch' } };
+  }
+  async isProcessAlive(identity: ProcessIdentity): Promise<CustodyResult<ProcessLiveness>> {
+    const parts = identity.startToken.split(':'), startTicks = parts.at(-1)!;
+    if (!/^[1-9]\d{0,19}$/.test(startTicks) || identity.startToken !== this.identityToken(startTicks)) {
+      return { ok: false, failure: { reason: 'identity_mismatch' } };
+    }
+    const capture = LinuxProcessReference.capture(this.scope, { pid: identity.processId, startTicks });
+    if (capture.status !== 'live') return { ok: true, value: capture.status === 'dead' ? 'dead' : 'unanswerable' };
+    capture.reference.close();
+    return { ok: true, value: 'alive' };
+  }
+  modelOwnerProof(): LinuxModelOwnerProof | null {
+    if (this.modelOwnerLiveness() !== 'dead') return null;
+    const read = this.readOwnership();
+    if (read.status === 'unusable') return null;
+    return { platform: 'linux', realmId: this.realmId,
+      supervisorGeneration: read.status === 'ok' ? read.record.supervisorGeneration : null,
+      endpoint: read.status === 'ok' ? read.record.endpoint : null,
+      ownershipDigest: read.status === 'ok' ? createHash('sha256').update(JSON.stringify(read.record)).digest('hex') : null };
+  }
+  validateModelOwnerProof(proof: LinuxModelOwnerProof): boolean {
+    const current = this.modelOwnerProof();
+    return current !== null && JSON.stringify(current) === JSON.stringify(proof);
+  }
 
   /** Called UNDER the existing election lease, including when the pair is absent. */
   modelOwnerLiveness(): 'alive' | 'dead' | 'unknown' {
@@ -76,9 +142,16 @@ export class LinuxCustody {
     const supervisor = LinuxProcessReference.capture(this.scope, read.record.supervisor);
     if (supervisor.status === 'unknown') return 'unknown';
     if (supervisor.status === 'live') { supervisor.reference.close(); return 'alive'; }
-    if (read.record.worker === null) return 'dead';
+    // Inner admission/replacement is not serialized by the election lease. The
+    // supervisor could have published another worker between our first record
+    // read and its death. Only its final, now-stable record covers that owner.
+    const final = this.readOwnership();
+    if (final.status !== 'ok' || !sameLinuxIdentity(final.record.supervisor, read.record.supervisor)
+      || final.record.supervisorGeneration !== read.record.supervisorGeneration
+      || final.record.endpoint !== read.record.endpoint) return 'unknown';
+    if (final.record.worker === null) return 'dead';
     const worker = LinuxProcessReference.capture(this.scope,
-      { pid: read.record.worker.pid, startTicks: read.record.worker.startTicks });
+      { pid: final.record.worker.pid, startTicks: final.record.worker.startTicks });
     if (worker.status === 'live') { worker.reference.close(); return 'alive'; }
     return worker.status === 'dead' ? 'dead' : 'unknown';
   }
@@ -150,9 +223,72 @@ export class LinuxCustody {
       || read.record.phase === 'retired') throw new Error('linux_not_current_supervisor');
     return read.record;
   }
+  ownsSupervisor(endpoint: string): boolean {
+    try { return this.ownRecord().endpoint === endpoint; } catch { return false; }
+  }
   private publish(record: LinuxOwnership): void {
     this.ownRecord();
     writePrivateLinuxRecord(join(this.runtimeDirectory, 'linux-ownership'), record, 4096);
+  }
+  private clearStartup(): void {
+    // Advisory only. Never remove an unqualified file and never make an
+    // unavailable diagnostic a model-admission authority.
+    try {
+      const path = join(this.runtimeDirectory, 'linux-startup');
+      if (readPrivateLinuxRecord(path, 2048) !== null) unlinkSync(path);
+    } catch { /* generic startup failure remains available */ }
+  }
+  beginWorkerAttempt(actualChild: number, workerGeneration: string): void {
+    const record = this.ownRecord(), identity = readLinuxIdentity(actualChild, this.scope);
+    if (!identity || !/^[0-9a-f]{32}$/.test(workerGeneration)) throw new Error('linux_attempt_identity_unavailable');
+    this.#attempt = { ...identity, generation: workerGeneration };
+    this.clearStartup();
+    this.publish({ ...record, phase: 'admitting' });
+  }
+  recordWorkerRefusal(actualChild: number, workerGeneration: string, frame: unknown): void {
+    try {
+      const record = this.ownRecord(), attempt = this.#attempt;
+      const refusal = parseLinuxGuard(JSON.stringify(frame));
+      if (!attempt || attempt.pid !== actualChild || attempt.generation !== workerGeneration
+        || !refusal || refusal.type !== 'refused' || !sameLinuxIdentity(refusal, attempt)
+        || !sameLinuxScope(refusal, this.scope) || !sameLinuxIdentity(refusal.parent, record.supervisor)) return;
+      writePrivateLinuxRecord(join(this.runtimeDirectory, 'linux-startup'), { ...this.scope,
+        schema: LINUX_STARTUP_SCHEMA, realmId: this.realmId, supervisorGeneration: record.supervisorGeneration,
+        endpoint: record.endpoint, worker: attempt, cause: refusal.cause, retryable: refusal.retryable, stage: refusal.stage }, 2048);
+    } catch { /* best effort: never raw stderr or a fabricated refined cause */ }
+  }
+  readStartupDetail(): BrokerStartupDetail | null {
+    const own = this.readOwnership();
+    if (own.status !== 'ok' || own.record.phase !== 'admitting') return null;
+    const endpoint = readEndpoint(this.runtimeDirectory), generations = readGenerations(this.runtimeDirectory);
+    if (endpoint.status !== 'ok' || endpoint.record.endpoint !== own.record.endpoint
+      || generations.status !== 'ok' || generations.record.generationsOpened !== own.record.supervisorGeneration) return null;
+    const raw = readPrivateLinuxRecord(join(this.runtimeDirectory, 'linux-startup'), 2048);
+    const detail = raw === null ? null : parseLinuxStartup(raw);
+    if (!detail || !sameLinuxScope(detail, this.scope) || detail.realmId !== this.realmId
+      || detail.supervisorGeneration !== own.record.supervisorGeneration || detail.endpoint !== own.record.endpoint) return null;
+    return linuxStartupDetail(detail.cause, detail.retryable);
+  }
+  admitWorkerGeneration(actualChild: number, workerGeneration: string, ack: unknown): LinuxWorkerGenerationCustody | null {
+    if (!this.#attempt || this.#attempt.pid !== actualChild || this.#attempt.generation !== workerGeneration) return null;
+    const admitted = this.admitWorker(actualChild, workerGeneration, ack);
+    if (!admitted || !sameLinuxIdentity(admitted.identity, this.#attempt)) { admitted?.dispose(); return null; }
+    this.clearStartup();
+    return { platform: 'linux', worker: { resourceKind: 'process-identity', processId: admitted.identity.pid,
+      startToken: this.identityToken(admitted.identity.startTicks) } as ProcessIdentity,
+      ownership: admitted.ownership, release: admitted.release,
+      async terminate(_exitCode, options) {
+        const start = performance.now();
+        return await admitted.terminate(options?.deathVerificationMs)
+          ? { ok: true, value: { death: 'verified', elapsedMs: performance.now() - start } }
+          : { ok: false, failure: { reason: 'termination_unverified' } };
+      }, async dispose() { admitted.dispose(); } };
+  }
+  markWorkerServing(workerGeneration: string): boolean {
+    const own = this.readOwnership();
+    if (own.status !== 'ok' || own.record.worker?.generation !== workerGeneration) return false;
+    if (!this.markServing(own.record.worker)) return false;
+    this.clearStartup(); return true;
   }
   /** Supervisor-only actual-child adoption: independent guard readback, then
    * publish identity BEFORE returning the only identity-bound model permission.
@@ -201,6 +337,7 @@ export class LinuxCustody {
       }
       this.publish({ ...record, worker: null, phase: 'retired' });
       this.#retired = true; // irreversible local fence, including late callbacks
+      this.#attempt = null;
       return true;
     } catch { return false; }
   }
@@ -228,6 +365,27 @@ export class LinuxChannel {
     verifyLocalLinuxDirectory(this.directory);
   }
   freshEndpointName(): string { return join(this.directory, `b-${randomBytes(16).toString('hex')}.sock`); }
+  async ensureRuntimeDirectory(path: string, childRecords: readonly string[]): Promise<{
+    ok: boolean; reason?: string; facts?: LinuxPathFacts;
+  }> {
+    try {
+      if (validateEffectiveLinuxRuntime(path).runtimeDirectory !== this.custody.runtimeDirectory) return { ok: false, reason: 'linux_runtime_scope_mismatch' };
+      for (const name of childRecords) {
+        if (name.includes('/') || name.includes('\\') || name === '.' || name === '..') return { ok: false };
+        if (readPrivateLinuxRecord(join(path, name), 16384) === null) return { ok: false, reason: 'linux_record_unqualified' };
+      }
+      return { ok: true, facts: { platform: 'linux', ownerUid: this.custody.scope.uid, mode: 0o700, pathType: 'directory' } };
+    } catch { return { ok: false, reason: 'linux_runtime_directory_unavailable' }; }
+  }
+  async createRestrictedEndpoint(params: {
+    endpoint: string; referentPath: string;
+    onConnection: (socket: NodeJS.ReadWriteStream & { destroy(): void }) => void;
+  }): Promise<{ ok: true; value: LinuxRestrictedEndpoint } | { ok: false; reason: string }> {
+    try {
+      if (verifyPrivateLinuxDirectory(params.referentPath) !== this.custody.runtimeDirectory) return { ok: false, reason: 'linux_runtime_scope_mismatch' };
+      return { ok: true, value: await this.createEndpoint(params.endpoint, socket => params.onConnection(socket)) };
+    } catch { return { ok: false, reason: 'linux_endpoint_unqualified' }; }
+  }
   async createEndpoint(endpoint: string, onConnection: (socket: Socket) => void): Promise<LinuxRestrictedEndpoint> {
     verifyPrivateLinuxDirectory(this.directory);
     if (dirname(endpoint) !== this.directory || Buffer.byteLength(endpoint) > 107 || !/^b-[0-9a-f]{32}\.sock$/.test(endpoint.slice(this.directory.length + 1))) {

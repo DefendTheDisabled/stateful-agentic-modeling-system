@@ -56,12 +56,17 @@ import { getSemanticUnavailableInfo } from '../core/embedding-health.js';
 function withSemanticUnavailable<T extends object>(result: T, provider: EmbeddingProvider | null): T | { results: T; semantic_unavailable: SemanticUnavailableInfo } {
   // Realm condition first; then (CP-stm-092 P7) this provider's start refusal, which is known at
   // construction, so a search answered before any embed still reports it; then a local conflict.
-  const info = getSemanticUnavailableInfo()
+  const base = getSemanticUnavailableInfo()
     ?? (provider?.startRefusal
       ? { reason: 'broker_cannot_start' as const, scope: 'local_project' as const }
       : provider?.localUnavailable
         ? { reason: 'broker_composition_refused' as const, scope: 'local_project' as const }
-        : undefined);
+         : provider?.startup_detail
+           ? { reason: 'broker_unavailable' as const, scope: 'local_project' as const }
+           : undefined);
+  const info = base === undefined ? undefined : { ...base,
+    ...(provider?.startup_detail ? { startup_detail: provider.startup_detail } : {}),
+    ...(provider?.setup_action ? { setup_action: provider.setup_action } : {}) };
   if (info === undefined) return result;
   return Array.isArray(result) ? { results: result, semantic_unavailable: info } : { ...result, semantic_unavailable: info };
 }

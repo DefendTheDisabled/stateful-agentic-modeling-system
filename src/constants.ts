@@ -160,6 +160,11 @@ export const DEFAULT_EMBEDDING_BROKER_ENABLED = true;
  */
 export const DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER = 'webgpu' as const;
 
+/** CP-stm-093 B: Linux's absent-key CPU default, selected in plugin/config.ts.
+ * Neither literal is generated/backfilled; existing values, including old
+ * generated WebGPU pins, are preserved rather than reinterpreted. */
+export const DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER_LINUX = 'cpu' as const;
+
 /**
  * CP-063 Phase D — how long a broker supervisor stays resident with no accepted dispatch
  * before it exits and releases the model (§4.9).

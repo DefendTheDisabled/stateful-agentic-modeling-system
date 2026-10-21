@@ -835,6 +835,8 @@ export class BrokerClient {
    */
   private repairTrace: MonitorStep[] = [];
   private interpreterPreflight: import('./launch.js').InterpreterPreflightDetail | null = null;
+  private startupDetail: import('./custody-backend.js').BrokerStartupDetail | null = null;
+  private startupObserver: (() => import('./custody-backend.js').BrokerStartupDetail | null) | null = null;
 
   constructor(config: BrokerClientConfig, deps: BrokerClientDependencies) {
     this.config = config;
@@ -1293,8 +1295,13 @@ export class BrokerClient {
     const attempt: Attempt = { reason: null, opened: null };
 
     /** The recorded reason wins: the handshake knows *why*, the mapping only knows *that*. */
-    const refused = (fallback: AvailabilityReason): Establishment =>
-      ({ status: 'refused', reason: attempt.reason ?? fallback });
+    const refused = (fallback: AvailabilityReason): Establishment => {
+      // One failure-time read, not a poller or a static startRefusal/lifetime latch.
+      if (process.platform === 'linux' && this.startupDetail === null) {
+        try { this.startupDetail = this.startupObserver?.() ?? null; } catch { /* generic unavailable */ }
+      }
+      return { status: 'refused', reason: attempt.reason ?? fallback };
+    };
 
     let result = await this.discoverOnce(attempt);
 
@@ -1368,6 +1375,7 @@ export class BrokerClient {
       const adopted = this.connection;
       if (adopted !== null && adopted.phase === 'ready') {
         this.adoptServedProfile(adopted);
+        this.startupDetail = null;
         return { status: 'connected', connection: adopted };
       }
       // Proven and healthy, but the socket did not survive to request traffic.
@@ -1509,6 +1517,27 @@ export class BrokerClient {
   /** Internal launch detail, not a new health reason or lifetime refusal. */
   lastInterpreterPreflight(): import('./launch.js').InterpreterPreflightDetail | null {
     return this.interpreterPreflight;
+  }
+  /** Provider-local current observation; Windows never reports a Linux detail. */
+  get startup_detail(): import('./custody-backend.js').BrokerStartupDetail | undefined {
+    return this.startupDetail ?? undefined;
+  }
+
+  private async loadPlatform(): Promise<import('./adapter.js').BrokerPlatformAdapter> {
+    if (process.platform === 'win32') {
+      const win32 = await import('./adapter-win32.js');
+      return { platform: 'win32', custody: win32.createWindowsCustodyBackend(), channel: win32.createWindowsChannelAdapter() };
+    }
+    const { linuxStartupDetail } = await import('./custody-backend.js');
+    let linux: typeof import('./adapter-linux.js');
+    try { linux = await import('./adapter-linux.js'); }
+    catch (error) { this.startupDetail = linuxStartupDetail('linux_kernel_capability_unavailable', true); throw error; }
+    try {
+      const custody = new linux.LinuxCustody(this.config.runtimeDirectory);
+      const channel = new linux.LinuxChannel(custody);
+      this.startupObserver = () => custody.readStartupDetail();
+      return { platform: 'linux', custody, channel };
+    } catch (error) { this.startupDetail = linuxStartupDetail('linux_runtime_directory_unavailable', true); throw error; }
   }
 
   /**
@@ -1661,6 +1690,7 @@ export class BrokerClient {
 
   /** Fixed, client-owned metadata proof; neither counted recovery root has been entered. */
   private async prepareInterpreter(config: AutoStartConfig): Promise<import('./launch.js').InterpreterQualification> {
+    if (process.platform === 'linux') { this.startupDetail = null; this.startupObserver = null; }
     const launch = await import('./launch.js');
     const qualified = await launch.qualifyBrokerInterpreter({
       interpreterPath: config.interpreterPath, buildIdentity: config.buildIdentity,
@@ -1672,6 +1702,10 @@ export class BrokerClient {
       }),
     });
     this.interpreterPreflight = qualified.ok ? null : qualified.detail;
+    if (process.platform === 'linux' && !qualified.ok) {
+      const detail = await import('./custody-backend.js');
+      this.startupDetail = detail.linuxStartupDetail('linux_interpreter_unavailable', qualified.detail.retryable);
+    }
     return qualified;
   }
 
@@ -1700,14 +1734,14 @@ export class BrokerClient {
 
     const override = this.deps.electOverride;
     if (override !== undefined) return override(request);
-    if (process.platform !== 'win32') return { status: 'failed', detail: 'no_platform_composition' };
+    if (process.platform !== 'win32' && process.platform !== 'linux') return { status: 'failed', detail: 'no_platform_composition' };
 
     try {
       const qualified = await this.prepareInterpreter(config);
       if (!qualified.ok) return { status: 'failed', detail: qualified.detail.cause, preflight: qualified.detail };
-      const [election, win32, monitor] = await Promise.all([
+      const [election, platform, monitor] = await Promise.all([
         import('./election.js'),
-        import('./adapter-win32.js'),
+        this.loadPlatform(),
         // §4.11.5's under-lock re-probe uses the MONITOR's tree instrument, not a second
         // implementation of it. `createCustodyTreeOps` disposes every handle it opens, which
         // is what stops the probe becoming the thing that keeps the job object alive — a
@@ -1716,7 +1750,11 @@ export class BrokerClient {
         import('./monitor.js'),
       ]);
 
-      const custody = win32.createWindowsCustodyBackend();
+      const custody = platform.custody;
+      if (custody.platform === 'linux') {
+        this.startupDetail = custody.preflight();
+        if (this.startupDetail) return { status: 'failed', detail: this.startupDetail.cause };
+      }
       const outcome = await election.elect(request, {
         // One backend instance for both, so the lease and the spawn address the same tree.
         lock: election.createCustodyElectionLock(custody),
@@ -1724,11 +1762,14 @@ export class BrokerClient {
           treeLiveness: (dir) => monitor.createCustodyTreeOps(custody).treeLiveness(dir),
           probe: (endpoint, token) => this.probeForLiveness(endpoint, token),
           verifyAcl: this.deps.verifyAcl,
+          inspectAbsentPair: custody.platform === 'linux',
         }),
         spawn: election.createSupervisorSpawn(supervisorSpawnConfig(config, qualified.proof), custody),
         failureBound: config.failureBound,
         nowMs: this.deps.nowMs,
         verifyAcl: this.deps.verifyAcl,
+        ...(platform.platform === 'linux' ? { freshEndpoint: () => platform.channel.freshEndpointName(),
+          validateModelOwnerProof: (proof: import('./custody-backend.js').LinuxModelOwnerProof) => platform.custody.validateModelOwnerProof(proof) } : {}),
       });
 
       // The real `ElectionOutcome` crosses into `ElectionOutcomeLike` here, and that is the
@@ -1780,18 +1821,22 @@ export class BrokerClient {
     if (this.deps.electOverride !== undefined) {
       return { status: 'not_repaired', reason: 'no_platform_composition' };
     }
-    if (process.platform !== 'win32') return { status: 'not_repaired', reason: 'no_platform_composition' };
+    if (process.platform !== 'win32' && process.platform !== 'linux') return { status: 'not_repaired', reason: 'no_platform_composition' };
 
     try {
       const qualified = await this.prepareInterpreter(config);
       if (!qualified.ok) return { status: 'not_repaired', reason: qualified.detail.cause, preflight: qualified.detail };
-      const [election, win32, monitorModule] = await Promise.all([
+      const [election, platform, monitorModule] = await Promise.all([
         import('./election.js'),
-        import('./adapter-win32.js'),
+        this.loadPlatform(),
         import('./monitor.js'),
       ]);
 
-      const custody = win32.createWindowsCustodyBackend();
+      const custody = platform.custody;
+      if (custody.platform === 'linux') {
+        this.startupDetail = custody.preflight();
+        if (this.startupDetail) return { status: 'not_repaired', reason: this.startupDetail.cause };
+      }
       const lock = election.createCustodyElectionLock(custody);
 
       const outcome = await monitorModule.monitor(
@@ -1822,11 +1867,14 @@ export class BrokerClient {
               treeLiveness: (dir) => monitorModule.createCustodyTreeOps(custody).treeLiveness(dir),
               probe: (endpoint, token) => this.probeForLiveness(endpoint, token),
               verifyAcl: this.deps.verifyAcl,
+              inspectAbsentPair: custody.platform === 'linux',
             }),
             spawn: election.createSupervisorSpawn(supervisorSpawnConfig(config, qualified.proof), custody),
             failureBound: config.failureBound,
             nowMs: this.deps.nowMs,
             verifyAcl: this.deps.verifyAcl,
+            ...(platform.platform === 'linux' ? { freshEndpoint: () => platform.channel.freshEndpointName(),
+              validateModelOwnerProof: (proof: import('./custody-backend.js').LinuxModelOwnerProof) => platform.custody.validateModelOwnerProof(proof) } : {}),
           },
           // The genuine `MonitorStep` crosses into this file's structural restatement here,
           // and this is the one place `tsc` checks the two agree.
@@ -1943,6 +1991,13 @@ export class BrokerClient {
     } catch (error) {
       // The platform gave up on its own — on Windows, thirty seconds with no free instance.
       // That is a listener that is not accepting, and it stays `unreachable` (repair-eligible).
+      if (process.platform === 'linux') {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (code === 'EAGAIN' || code === 'EWOULDBLOCK') {
+          return { ok: false, outcome: { status: 'connect_timeout', detail: 'Linux backlog non-observation' } };
+        }
+        return { ok: false, outcome: { status: 'unreachable', detail: 'Linux connection failed' } };
+      }
       return { ok: false, outcome: { status: 'unreachable', detail: (error as Error).message } };
     } finally {
       clearTimeout(timer);

@@ -559,7 +559,12 @@ export function ensureSafeWorkingDirectory(
 ): { ok: boolean; path: string; reason?: string } {
   const dir = safeWorkingDirectoryFor(runtimeDirectory);
   try {
-    mkdirSync(dir, { recursive: true });
+    if (process.platform === 'linux') {
+      // Literal lazy edge, also seen by the purity walker. No binding on Windows.
+      const linux = require('./linux-ownership.js') as typeof import('./linux-ownership.js');
+      linux.validateEffectiveLinuxRuntime(runtimeDirectory);
+      linux.ensurePrivateLinuxDirectory(dir);
+    } else mkdirSync(dir, { recursive: true });
   } catch (error) {
     return { ok: false, path: dir, reason: `could not create working directory: ${(error as Error).message}` };
   }
@@ -641,12 +646,26 @@ export function buildBrokerLaunchSpec(options: BuildLaunchOptions): LaunchSpecRe
 
   const conditions = options.conditions ?? BROKER_CONDITIONS;
   const args = [
+    ...(process.platform === 'linux' ? ['--no-env-file'] : []),
     ...conditions.map((c) => `--conditions=${c}`),
     options.scriptPath,
     ...(options.scriptArgs ?? []),
   ];
 
-  const environment = buildAllowlistedEnvironment({ XDG_CACHE_HOME: options.cacheRoot });
+  let environment: Record<string, string>;
+  if (process.platform === 'linux') {
+    const linux = require('./linux-ownership.js') as typeof import('./linux-ownership.js');
+    try {
+      const run = linux.verifyPrivateLinuxDirectory(options.workingDirectory);
+      environment = { BUN_BE_BUN: '1', XDG_CACHE_HOME: options.cacheRoot, BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0' };
+      // These are private empty startup roots, not inherited profile/preload or
+      // loader settings. The model's actual root is the CP-097 private argv pair.
+      for (const [key, child] of Object.entries({ HOME: 'home', XDG_CONFIG_HOME: 'config',
+        XDG_DATA_HOME: 'data', XDG_STATE_HOME: 'state', TMPDIR: 'tmp' })) {
+        environment[key] = linux.ensurePrivateLinuxDirectory(join(run, child));
+      }
+    } catch { return { ok: false, reason: 'linux_runtime_directory_unavailable' }; }
+  } else environment = buildAllowlistedEnvironment({ XDG_CACHE_HOME: options.cacheRoot });
 
   return {
     ok: true,

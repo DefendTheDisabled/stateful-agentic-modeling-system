@@ -114,6 +114,7 @@ import {
   type ProfileBinding,
 } from './execution-profile.js';
 import { createBrokerProviders, type BrokerProviderPair } from './provider.js';
+import { linuxStartupDetail, type BrokerStartupDetail } from './custody-backend.js';
 import { PROTOCOL_VERSION } from './protocol.js';
 import { installEmbeddingBrokerSlot, lookupEmbeddingBrokerSlot } from './realm-slot.js';
 
@@ -184,7 +185,8 @@ export interface BrokerComposition {
 export type BrokerCompositionResult =
   | { readonly ok: true; readonly composition: BrokerComposition }
   | { readonly ok: false; readonly reason: BrokerCompositionRefusal }
-  | { readonly ok: false; readonly conflict: 'realm_composition_conflict'; readonly diagnostic: string };
+  | { readonly ok: false; readonly conflict: 'realm_composition_conflict'; readonly diagnostic: string }
+  | { readonly ok: false; readonly startupDetail: BrokerStartupDetail; readonly retry: () => BrokerCompositionResult };
 
 export interface ProductionBrokerOptions {
   /** Share only on the default host path. Omitted/false preserves standalone test composition. */
@@ -393,7 +395,13 @@ export function composeProductionBroker(options: ProductionBrokerOptions): Broke
   // non-Windows host refuses without touching the filesystem; the caller degrades to
   // keyword-only (DD-09) and reports `broker_cannot_start`. The in-process path is reached only
   // by `embedding_broker_enabled: false`.
-  if (process.platform !== 'win32') return { ok: false, reason: 'unsupported_platform' };
+  if (process.platform !== 'win32' && process.platform !== 'linux') return { ok: false, reason: 'unsupported_platform' };
+  if (process.platform === 'linux') {
+    // Before ANY slot lookup: a historical generated WebGPU pin is not GPU
+    // qualification and must neither borrow nor poison a healthy CPU realm.
+    if (options.executionProvider !== 'cpu') return { ok: false, reason: 'linux_provider_unqualified' };
+    if (process.arch !== 'x64') return { ok: false, reason: 'unsupported_architecture' };
+  }
 
   const binding = bindingForProvider(options.executionProvider);
   if (binding === null) return { ok: false, reason: 'untabled_provider' };
@@ -407,10 +415,32 @@ export function composeProductionBroker(options: ProductionBrokerOptions): Broke
   const built = reconstructExpectedProfile(binding, modelsRoot);
   if (!built.ok) return { ok: false, reason: built.reason };
 
+  return composeRuntimeBroker(options, binding, modelsRoot, built.profile);
+}
+
+/** Structural checks above are not repeated/lifetime-reclassified by this retry
+ * seam. Qualification is before lookup; lookup+install below are synchronous,
+ * so concurrent project/module-copy calls borrow one existing same-version client.
+ */
+function composeRuntimeBroker(options: ProductionBrokerOptions, binding: ProfileBinding, modelsRoot: string,
+  profile: ComparedCore): BrokerCompositionResult {
+  const built = { profile };
+
   // The broker owns this derivation (§4.3). Two instances deriving different values fork the
   // singleton with every mechanism reporting correctly, so the branch is recorded: it converts
   // "two models are resident and I cannot tell why" into a fact an operator can read.
-  const runtime = resolveRuntimeDirectoryWithBranch();
+  const runtime = { ...resolveRuntimeDirectoryWithBranch() };
+  if (process.platform === 'linux') {
+    try {
+      // The factory is synchronous. Literal lazy require is visible to the
+      // same closure walker as import(), and never loads the binding on Windows.
+      const linux = require('./linux-ownership.js') as typeof import('./linux-ownership.js');
+      runtime.path = linux.qualifyLinuxRuntime(runtime.path).runtimeDirectory;
+    } catch {
+      return { ok: false, startupDetail: linuxStartupDetail('linux_runtime_directory_unavailable', true),
+        retry: () => composeRuntimeBroker(options, binding, modelsRoot, profile) };
+    }
+  }
 
   // All semantic facts are reconstructed BEFORE the sharing gate, exactly as before.
   // Do not follow across bindings here: reusing a client's semantics requires full equality.

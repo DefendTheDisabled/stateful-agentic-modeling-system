@@ -73,7 +73,7 @@
 
 import {
   BrokerRealmMirror,
-  type AvailabilitySeam,
+  AvailabilitySeam,
   type RealmAvailabilityHooks,
 } from './availability.js';
 import {
@@ -84,6 +84,7 @@ import {
   type CallEvents,
 } from './client.js';
 import type { BindingId, ComparedCore } from './execution-profile.js';
+import type { BrokerStartupDetail } from './custody-backend.js';
 import { MAX_BATCH_ITEMS, type ServiceClass } from './protocol.js';
 
 /* ------------------------------------------------------------------------- */
@@ -251,6 +252,7 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
   servedBinding(): BindingId | null {
     return this.client.servedBinding();
   }
+  get startup_detail(): BrokerStartupDetail | undefined { return this.client.startup_detail; }
 
   /**
    * Report recovery when the broker actually produced a vector.
@@ -454,8 +456,95 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
 /* ------------------------------------------------------------------------- */
 
 export interface BrokerProviderPair {
-  readonly foreground: BrokerEmbeddingProvider;
-  readonly background: BrokerEmbeddingProvider;
+  readonly foreground: BrokerProviderFacade;
+  readonly background: BrokerProviderFacade;
+}
+
+/** The full additive public façade, independent of a concrete client's lifetime. */
+export interface BrokerProviderFacade extends BrokerProviderSurface {
+  readonly serviceClass: ServiceClass;
+  readonly startup_detail?: BrokerStartupDetail;
+  readonly localUnavailable?: { readonly reason: 'broker_composition_refused'; readonly detail: 'realm_composition_conflict' };
+  servedBinding(): BindingId | null;
+  embedDocumentAttributed(text: string): Promise<AttributedVector>;
+  embedDocumentBatchAttributed(texts: string[]): Promise<AttributedVectors>;
+}
+export type RetryableBrokerComposition =
+  | { readonly kind: 'ready'; readonly providers: BrokerProviderPair }
+  | { readonly kind: 'retry'; readonly detail: BrokerStartupDetail }
+  | { readonly kind: 'conflict' };
+
+/** Only the pre-slot Linux R qualification seam. No fake R/client, second queue,
+ * global registry, background poller or negative cache. Both classes share it.
+ */
+export function createRetryableBrokerProviders(options: {
+  readonly modelId: string; readonly dimensions: number; readonly initialDetail: BrokerStartupDetail;
+  readonly compose: () => RetryableBrokerComposition;
+  readonly realm?: RealmAvailabilityHooks | null;
+}): BrokerProviderPair {
+  let resolved: BrokerProviderPair | null = null;
+  let pending: Promise<BrokerProviderPair | null> | null = null;
+  let detail: BrokerStartupDetail | undefined = options.initialDetail;
+  let conflict = false;
+  const seam = new AvailabilitySeam();
+  // Retain this ORIGINAL keyed mirror across a later borrow of another client's
+  // mirror. Composition alone never clears impact; an actual vector does.
+  const mirror = options.realm ? new BrokerRealmMirror(seam, options.realm) : null;
+  const acquire = (): Promise<BrokerProviderPair | null> => {
+    if (resolved || conflict) return Promise.resolve(resolved);
+    if (pending) return pending;
+    pending = Promise.resolve().then(() => {
+      const result = options.compose();
+      if (result.kind === 'ready') { resolved = result.providers; detail = undefined; }
+      else if (result.kind === 'retry') detail = result.detail;
+      else { conflict = true; detail = undefined; }
+      return resolved;
+    }).catch(() => { detail = undefined; return null; }) // unknown failure is generic, never an invented refined cause
+      .finally(() => { pending = null; });
+    return pending;
+  };
+  class DeferredFacade implements BrokerProviderFacade {
+    readonly modelId = options.modelId;
+    readonly dimensions = options.dimensions;
+    constructor(readonly serviceClass: ServiceClass) {}
+    get startup_detail(): BrokerStartupDetail | undefined { return resolved?.[this.serviceClass].startup_detail ?? detail; }
+    get localUnavailable(): BrokerProviderFacade['localUnavailable'] {
+      return conflict ? { reason: 'broker_composition_refused', detail: 'realm_composition_conflict' } : undefined;
+    }
+    servedBinding(): BindingId | null { return resolved?.[this.serviceClass].servedBinding() ?? null; }
+    private async target(): Promise<BrokerProviderFacade | null> {
+      const pair = await acquire();
+      if (!pair && !conflict) seam.emit('unreachable');
+      return pair?.[this.serviceClass] ?? null;
+    }
+    async embedQuery(text: string): Promise<Float32Array | null> {
+      const target = await this.target();
+      const vector = target ? await target.embedQuery(text) : null;
+      if (vector !== null) mirror?.recordSuccess();
+      return vector;
+    }
+    async embedDocument(text: string): Promise<Float32Array | null> {
+      return (await this.embedDocumentAttributed(text)).vector;
+    }
+    async embedDocumentAttributed(text: string): Promise<AttributedVector> {
+      const target = await this.target();
+      const value = target ? await target.embedDocumentAttributed(text) : { vector: null, binding: null };
+      if (value.vector !== null) mirror?.recordSuccess();
+      return value; // SAME-CALL attribution object, not a reconstruction from servedBinding
+    }
+    async embedDocumentBatch(texts: string[]): Promise<(Float32Array | null)[]> {
+      return (await this.embedDocumentBatchAttributed(texts)).vectors as (Float32Array | null)[];
+    }
+    async embedDocumentBatchAttributed(texts: string[]): Promise<AttributedVectors> {
+      if (texts.length === 0) return { vectors: [], bindings: [] };
+      const target = await this.target();
+      const value = target ? await target.embedDocumentBatchAttributed(texts)
+        : { vectors: texts.map(() => null), bindings: texts.map(() => null) };
+      if (value.vectors.some(vector => vector !== null)) mirror?.recordSuccess();
+      return value;
+    }
+  }
+  return { foreground: new DeferredFacade('foreground'), background: new DeferredFacade('background') };
 }
 
 /**

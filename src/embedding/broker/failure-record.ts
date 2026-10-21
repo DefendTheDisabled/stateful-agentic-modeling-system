@@ -173,6 +173,11 @@ export type AclVerifier = (path: string) => boolean;
  * ordering above is the part a copy would most plausibly get wrong.
  */
 export function atomicReplace(dir: string, name: string, contents: string): void {
+  if (process.platform === 'linux') {
+    const linux = require('./linux-ownership.js') as typeof import('./linux-ownership.js');
+    linux.writePrivateLinuxRecord(join(dir, name), JSON.parse(contents), 65536);
+    return;
+  }
   mkdirSync(dir, { recursive: true });
   const target = join(dir, name);
   const temp = join(dir, `.${name}.${process.pid}.${Date.now()}.tmp`);
@@ -210,7 +215,12 @@ function readStrict<T>(
 
   let raw: string;
   try {
-    raw = readFileSync(path, 'utf8');
+    if (process.platform === 'linux') {
+      const linux = require('./linux-ownership.js') as typeof import('./linux-ownership.js');
+      const privateRaw = linux.readPrivateLinuxRecord(path, 65536);
+      if (privateRaw === null) return { status: 'malformed', detail: 'Linux private record unqualified' };
+      raw = privateRaw;
+    } else raw = readFileSync(path, 'utf8');
   } catch (error) {
     return { status: 'malformed', detail: `unreadable: ${(error as Error).name}` };
   }

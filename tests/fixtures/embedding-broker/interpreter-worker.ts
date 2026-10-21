@@ -1,6 +1,7 @@
 /** Model-free WB target, speaking the real worker protocol through the production host. */
 import { appendFileSync, existsSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
+import { cpus } from 'node:os';
 import { FrameReader, encodeResponseFrame } from '../../../src/embedding/broker/framing.js';
 import { encodeSuccessHeader, encodeVectorPayload, parseEmbeddingRequestBytes, parseWorkerRelease } from '../../../src/embedding/broker/protocol.js';
 import { canonicalComparedCore, type ComparedCore } from '../../../src/embedding/broker/execution-profile.js';
@@ -24,7 +25,7 @@ process.stdin.on('data', (chunk: Buffer) => {
       generation = release.value.workerGeneration;
       process.stdout.write(encodeResponseFrame(JSON.stringify({
         status: 'ready', executionProfile: profile, canonicalProfile: canonicalComparedCore(profile),
-        runtimeFacts: { nativeInferenceBuild: { resolution: 'manifest_resolved' }, hostLogicalProcessors: Number(process.env.NUMBER_OF_PROCESSORS) },
+        runtimeFacts: { nativeInferenceBuild: { resolution: 'manifest_resolved' }, hostLogicalProcessors: process.platform === 'linux' ? cpus().length : Number(process.env.NUMBER_OF_PROCESSORS) },
       })));
       continue;
     }

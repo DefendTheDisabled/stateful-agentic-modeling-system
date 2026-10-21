@@ -43,7 +43,7 @@
  * to the cross-generation bound.
  */
 
-import type { CustodyBackend, SingletonScope } from './custody-backend.js';
+import type { BrokerCustodyBackend, LinuxModelOwnerProof, SingletonScope } from './custody-backend.js';
 import { generateNonce, generateToken } from './protocol.js';
 import {
   branchFor,
@@ -184,7 +184,7 @@ export const ELECTION_LEASE_POLL_MS = 25;
  * rather than an error.
  */
 export function createCustodyElectionLock(
-  custody: CustodyBackend,
+  custody: BrokerCustodyBackend,
   pollMs: number = ELECTION_LEASE_POLL_MS,
 ): ElectionLock {
   return {
@@ -320,6 +320,8 @@ export interface ElectionLiveness {
  * generation's records away.
  */
 export function createElectionLiveness(deps: {
+  /** Linux must ask about ownership even when the pair is absent. Windows keeps its shortcut. */
+  readonly inspectAbsentPair?: boolean;
   /** {@link createCustodyTreeOps}'s `treeLiveness`, structurally. See above. */
   readonly treeLiveness: (runtimeDirectory: string) => Promise<'alive' | 'dead' | 'unavailable'>;
   /** One connect-and-handshake attempt — the same {@link ProbeFn} discovery uses. */
@@ -348,6 +350,7 @@ export function createElectionLiveness(deps: {
 
       if (!probed.ok) {
         if (probed.read.status === 'absent') {
+          if (deps.inspectAbsentPair) return fromTree(runtimeDirectory, 'no pair; Linux owner check');
           return { liveness: 'dead', detail: 'no generation records — cold start' };
         }
         // A torn or corrupt pair cannot be probed at all, so the tree is the only instrument
@@ -470,6 +473,7 @@ export type SpawnSupervisorFn = (params: {
   endpoint: string;
   runtimeDirectory: string;
   executionProvider: ExecutionProvider;
+  supervisorGeneration?: number;
 }) => Promise<void>;
 
 /**
@@ -540,11 +544,12 @@ export interface SupervisorSpawnConfig {
  */
 export function createSupervisorSpawn(
   config: SupervisorSpawnConfig,
-  custody: CustodyBackend,
+  custody: BrokerCustodyBackend,
 ): SpawnSupervisorFn {
   if (!interpreterProofMatches(config.interpreterProof, config.interpreterPath ?? process.execPath,
     undefined, config.buildIdentity)) throw new Error('supervisor interpreter proof required before election');
-  return async ({ endpoint, runtimeDirectory, executionProvider }): Promise<void> => {
+  return async ({ endpoint, runtimeDirectory, executionProvider, supervisorGeneration }): Promise<void> => {
+    if (custody.platform === 'linux' && executionProvider !== 'cpu') throw new Error('linux_provider_unqualified');
     // §4.8 step 4's fixed safe working directory. Created here rather than assumed: the
     // election lock holder is the last actor before a process exists, and nothing earlier in
     // the chain owns `R/run` (see `ensureSafeWorkingDirectory`).
@@ -570,6 +575,15 @@ export function createSupervisorSpawn(
       interpreterProof: config.interpreterProof,
     });
     if (!spec.ok) throw new Error(`supervisor launch spec: ${spec.reason}`);
+
+    if (custody.platform === 'linux') {
+      if (!Number.isSafeInteger(supervisorGeneration) || supervisorGeneration! <= 0) throw new Error('linux_generation_unqualified');
+      const launched = await custody.spawnSupervisor({ executablePath: spec.spec.interpreter,
+        arguments: spec.spec.arguments, workingDirectory: spec.spec.workingDirectory, environment: spec.spec.environment },
+        { endpoint, supervisorGeneration: supervisorGeneration! });
+      launched.dispose();
+      return;
+    }
 
     const tree = await custody.deriveTreeAddress(runtimeDirectory);
     if (!tree.ok) throw new Error(`tree address: ${tree.failure.reason}`);
@@ -604,6 +618,8 @@ export function createSupervisorSpawn(
 }
 
 export interface ElectionDependencies {
+  readonly freshEndpoint?: (runtimeDirectory: string) => string;
+  readonly validateModelOwnerProof?: (proof: LinuxModelOwnerProof) => boolean;
   readonly lock: ElectionLock;
   /**
    * §4.11.5's under-lock liveness re-probe. **Required, not optional**, and that is the whole
@@ -622,6 +638,7 @@ export interface ElectionDependencies {
 }
 
 export interface ElectionRequest {
+  readonly modelOwnerProof?: LinuxModelOwnerProof;
   readonly runtimeDirectory: string;
   /** The profile the elected supervisor would run. Stage A is `cpu` (§9.1 item 1). */
   readonly executionProvider: ExecutionProvider;
@@ -697,6 +714,10 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
   if (handle === null) return { status: 'lost_race', reason: 'lock_unavailable' };
 
   try {
+    if (request.heldLock && deps.validateModelOwnerProof
+      && (!request.modelOwnerProof || !deps.validateModelOwnerProof(request.modelOwnerProof))) {
+      return { status: 'liveness_unanswerable', detail: 'Linux handed-lease model-owner proof does not match' };
+    }
     // ---- the under-lock liveness re-probe, BEFORE ANY issuance step ------------------
     //
     // §4.11.3 already owns this idiom for repair — *"one final under-lock record re-probe"*
@@ -817,7 +838,7 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
       token.fill(0);
     }
 
-    const endpoint = freshEndpointName(dir);
+    const endpoint = deps.freshEndpoint ? deps.freshEndpoint(dir) : freshEndpointName(dir);
     writeEndpoint(dir, endpoint);                                // 2. endpoint
 
     const opened = reconciliation.record.generationsOpened + 1;
@@ -901,7 +922,7 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
       // `request.executionProvider` verbatim — the elector's belief, handed to the process
       // that must act on it. Before the sixth flag this value stopped here and the spawned
       // supervisor defaulted to CPU (see the §4.11.6 note above).
-      await deps.spawn({ endpoint, runtimeDirectory: dir, executionProvider: request.executionProvider });
+      await deps.spawn({ endpoint, runtimeDirectory: dir, executionProvider: request.executionProvider, supervisorGeneration: opened });
     } catch (error) {
       // `generationsOpened` is deliberately NOT rolled back. A supervisor that could not
       // start IS a failure, and the next election must count it. Rolling back would hide a

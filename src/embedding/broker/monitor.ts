@@ -149,7 +149,7 @@ import { HANDSHAKE_DEADLINE_MS, TREE_TERMINATION_EXIT_CODE } from './constants.j
 // The custody **interface** module, never a binding module (§7.2a). This keeps `monitor.ts`
 // platform-neutral: `adapter.ts`'s `selectCustodyBackend()` is what refuses an unsupported
 // platform, and nothing here acquires an FFI import.
-import type { CustodyBackend } from './custody-backend.js';
+import type { BrokerCustodyBackend, LinuxModelOwnerProof } from './custody-backend.js';
 import type { DiscoveryFailure, ProbeFn } from './discovery.js';
 import { withGenerationPair } from './discovery.js';
 import type { AclVerifier } from './failure-record.js';
@@ -180,6 +180,8 @@ import type { HealthObject } from './protocol.js';
  * `openTreeByAddress` → `terminate`), and **never a binding module directly** (§7.2a).
  */
 export interface MonitorTreeOps {
+  /** Linux only: exact last-owner proof, not a boolean assertion of death. */
+  modelOwnerProof?(): LinuxModelOwnerProof | null;
   /**
    * §4.11.3 step 1: *"verify whether the supervisor process and its tree are alive."*
    *
@@ -239,7 +241,7 @@ export interface MonitorTreeOps {
  * successful open is disposed before returning — including on the failure paths.
  */
 export function createCustodyTreeOps(
-  backend: CustodyBackend,
+  backend: BrokerCustodyBackend,
   /**
    * Bound on verified death, forwarded to `terminate`. Omitted keeps the backend's
    * {@link TREE_DEATH_VERIFICATION_MS} default.
@@ -253,6 +255,21 @@ export function createCustodyTreeOps(
    */
   deathVerificationMs?: number,
 ): MonitorTreeOps {
+  if (backend.platform === 'linux') {
+    return {
+      async treeLiveness(runtimeDirectory) {
+        if (runtimeDirectory !== backend.runtimeDirectory) return 'unavailable';
+        const live = backend.modelOwnerLiveness();
+        return live === 'unknown' ? 'unavailable' : live;
+      },
+      async terminateTree(runtimeDirectory) {
+        if (runtimeDirectory !== backend.runtimeDirectory) return { terminated: false, deathVerified: false };
+        const safe = await backend.repair(deathVerificationMs);
+        return { terminated: safe, deathVerified: safe };
+      },
+      modelOwnerProof: () => backend.modelOwnerProof(),
+    };
+  }
   return {
     async treeLiveness(runtimeDirectory: string): Promise<'alive' | 'dead' | 'unavailable'> {
       const address = await backend.deriveTreeAddress(runtimeDirectory);
@@ -1046,6 +1063,7 @@ export async function monitor(
           : { userAuthorizedGpu: request.userAuthorizedGpu }),
         lockWaitMs: request.lockWaitMs,
         heldLock: handle,
+        ...(deps.tree.modelOwnerProof ? { modelOwnerProof: deps.tree.modelOwnerProof() ?? undefined } : {}),
       },
       deps.election,
     );
