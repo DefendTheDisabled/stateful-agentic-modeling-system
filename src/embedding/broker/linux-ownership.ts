@@ -15,6 +15,7 @@ export const LINUX_GUARD_POLICY = 'linux-x64-process-closure-core1/1' as const;
 export const LINUX_OWNERSHIP_SCHEMA = 'sams.broker.linux-ownership/1' as const;
 export const LINUX_STARTUP_SCHEMA = 'sams.broker.linux-startup/1' as const;
 export interface LinuxPidNamespace { readonly device: string; readonly inode: string }
+export interface LinuxSocketIdentity { readonly device: string; readonly inode: string }
 export interface LinuxScope {
   readonly bootId: string;
   readonly uid: number;
@@ -30,6 +31,10 @@ export interface LinuxOwnership extends LinuxScope {
   readonly supervisorGeneration: number;
   readonly endpoint: string;
   readonly worker: LinuxWorkerIdentity | null;
+  /** Model-free current attempt, never substituted for the admitted owner. */
+  readonly workerAttempt: LinuxWorkerIdentity | null;
+  /** Bound listener's pathname identity, retained after model death/retirement. */
+  readonly socketIdentity: LinuxSocketIdentity | null;
   readonly guardPolicy: typeof LINUX_GUARD_POLICY;
   readonly phase: 'admitting' | 'serving' | 'retired';
 }
@@ -82,14 +87,17 @@ function parseObject(text: string, cap: number): JsonObject | null {
 export function parseLinuxOwnership(text: string): LinuxOwnership | null {
   const x = parseObject(text, 4096);
   if (!x || !exactLinuxKeys(x, ['schema', 'platform', 'bootId', 'uid', 'pidNamespace', 'realmId',
-    'supervisor', 'supervisorGeneration', 'endpoint', 'worker', 'guardPolicy', 'phase'])
+    'supervisor', 'supervisorGeneration', 'endpoint', 'worker', 'workerAttempt', 'socketIdentity', 'guardPolicy', 'phase'])
     || x.schema !== LINUX_OWNERSHIP_SCHEMA || x.platform !== 'linux' || !validScope(x)
     || !realm(x.realmId) || !validLinuxIdentity(x.supervisor)
     || !Number.isSafeInteger(x.supervisorGeneration) || (x.supervisorGeneration as number) <= 0
     || !validEndpoint(x.endpoint) || x.guardPolicy !== LINUX_GUARD_POLICY
     || !(x.worker === null || validLinuxWorkerIdentity(x.worker))
+    || !(x.workerAttempt === null || validLinuxWorkerIdentity(x.workerAttempt))
+    || !(x.socketIdentity === null || validLinuxNamespace(x.socketIdentity))
     || !['admitting', 'serving', 'retired'].includes(x.phase as string)
-    || (x.phase === 'retired' && x.worker !== null) || (x.phase === 'serving' && x.worker === null)) return null;
+    || (x.phase === 'retired' && (x.worker !== null || x.workerAttempt !== null))
+    || (x.phase === 'serving' && (x.worker === null || x.workerAttempt !== null))) return null;
   return x as unknown as LinuxOwnership;
 }
 export function parseLinuxStartup(text: string): LinuxStartup | null {

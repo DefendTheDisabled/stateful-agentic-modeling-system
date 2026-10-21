@@ -1291,6 +1291,9 @@ export class BrokerClient {
 
   /** One establishment: discover, optionally elect and wait, and report what happened. */
   private async establishOnce(): Promise<Establishment> {
+    // Current establishment only. A previous worker-side observation cannot
+    // survive a later generic starting/wait failure that skips heavy preflight.
+    this.startupDetail = null;
     // One record per establishment — the scope the old client-global latch actually had.
     const attempt: Attempt = { reason: null, opened: null };
 
@@ -1298,7 +1301,16 @@ export class BrokerClient {
     const refused = (fallback: AvailabilityReason): Establishment => {
       // One failure-time read, not a poller or a static startRefusal/lifetime latch.
       if (process.platform === 'linux' && this.startupDetail === null) {
-        try { this.startupDetail = this.startupObserver?.() ?? null; } catch { /* generic unavailable */ }
+        try {
+          if (!this.startupObserver) {
+            // A fresh borrower may only wait for an already-starting peer; it
+            // still needs the failure-time read, not full channel construction.
+            const linux = require('./adapter-linux.js') as typeof import('./adapter-linux.js');
+            const custody = new linux.LinuxCustody(this.config.runtimeDirectory);
+            this.startupObserver = () => custody.readStartupDetail();
+          }
+          this.startupDetail = this.startupObserver() ?? null;
+        } catch { /* generic unavailable, never stale observation-derived detail */ }
       }
       return { status: 'refused', reason: attempt.reason ?? fallback };
     };
@@ -1769,6 +1781,11 @@ export class BrokerClient {
         nowMs: this.deps.nowMs,
         verifyAcl: this.deps.verifyAcl,
         ...(platform.platform === 'linux' ? { freshEndpoint: () => platform.channel.freshEndpointName(),
+          beforeIssue: () => {
+            const proof = platform.custody.modelOwnerProof();
+            if (!proof) throw new Error('linux_model_owner_unresolved');
+            platform.custody.cleanupProvedDeadSocket(proof);
+          },
           validateModelOwnerProof: (proof: import('./custody-backend.js').LinuxModelOwnerProof) => platform.custody.validateModelOwnerProof(proof) } : {}),
       });
 
@@ -1874,6 +1891,11 @@ export class BrokerClient {
             nowMs: this.deps.nowMs,
             verifyAcl: this.deps.verifyAcl,
             ...(platform.platform === 'linux' ? { freshEndpoint: () => platform.channel.freshEndpointName(),
+              beforeIssue: () => {
+                const proof = platform.custody.modelOwnerProof();
+                if (!proof) throw new Error('linux_model_owner_unresolved');
+                platform.custody.cleanupProvedDeadSocket(proof);
+              },
               validateModelOwnerProof: (proof: import('./custody-backend.js').LinuxModelOwnerProof) => platform.custody.validateModelOwnerProof(proof) } : {}),
           },
           // The genuine `MonitorStep` crosses into this file's structural restatement here,

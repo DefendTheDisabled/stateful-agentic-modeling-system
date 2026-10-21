@@ -44,6 +44,31 @@ int sams_fd_close(int fd) {
     /* Never retry close(EINTR): Linux has already released the descriptor. */
     return (int)kernel_call(3, fd, 0, 0, 0, 0, 0);
 }
+/* Host-only binding (ffi-linux-launch.ts); NOT in the worker's symbol table.
+ * Pack the two nonnegative descriptors into one 64-bit result, avoiding any
+ * JS-callable raw pointer/syscall interface. Negative values are kernel errno. */
+long sams_launch_pipe(void) {
+    int ends[2];
+    long result = kernel_call(293, (long)ends, 0x80000, 0, 0, 0, 0); /* pipe2(O_CLOEXEC) */
+    if (result < 0) return result;
+    int reader = fd_flags(ends[0]), writer = fd_flags(ends[1]);
+    if (reader < 0 || writer < 0 || !(reader & 1) || !(writer & 1)) {
+        sams_fd_close(ends[0]); sams_fd_close(ends[1]);
+        return reader < 0 ? reader : writer < 0 ? writer : -5;
+    }
+    return (long)(((unsigned long)(unsigned int)ends[1] << 32) | (unsigned int)ends[0]);
+}
+/* Dedicated supervisor prelude only. A live founder may stall before C by design.
+ * Read and close this inherited FD in one synchronous native operation: Bun's
+ * stdin and ReadStream wrappers both retained FD0 after iterator return in 1.3.14.
+ * Never call this blocking operation in an OpenCode client or model worker. */
+int sams_consume_launch_input(void) {
+    unsigned char bytes[2];
+    long result;
+    do { result = kernel_call(0, 0, (long)bytes, 2, 0, 0, 0); } while (result == -4);
+    int closed = sams_fd_close(0);
+    return result == 1 && bytes[0] == 'C' && (closed == 0 || closed == -4) ? 1 : 0;
+}
 int sams_lock_try(int fd) {
     return (int)kernel_call(73, fd, 2 | 4, 0, 0, 0, 0); /* LOCK_EX | LOCK_NB */
 }

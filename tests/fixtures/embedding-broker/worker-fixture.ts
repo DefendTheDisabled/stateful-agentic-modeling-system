@@ -33,7 +33,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, sep } from 'node:path';
 
 import { buildCurrentIsolatedChildEnvironment, getCurrentIsolationLayout } from '../../isolation/harness.js';
@@ -59,6 +59,9 @@ import {
 } from '../../../src/embedding/broker/execution-profile.js';
 import { WORKER_READY_STATUS, type WorkerReadyFrame } from '../../../src/embedding/broker/worker.js';
 import { WORKER_MODELS_ROOT_FLAG } from '../../../src/embedding/broker/constants.js';
+import { locatePublicTestModelCache } from '../public-model-cache.js';
+import type { LinuxCustody } from '../../../src/embedding/broker/adapter-linux.js';
+import type { LinuxWorkerGenerationCustody } from '../../../src/embedding/broker/custody-backend.js';
 
 const PACKAGE_ROOT = join(import.meta.dir, '..', '..', '..');
 const WORKER_ENTRY = join(PACKAGE_ROOT, 'src', 'embedding', 'broker', 'worker.ts');
@@ -73,17 +76,7 @@ const REQUIRED_MODEL_FILES = [
   join('onnx', 'model_quantized.onnx'),
 ] as const;
 
-export function locateSourceModelCache(): string | null {
-  let dir = PACKAGE_ROOT;
-  for (let hop = 0; hop < 10; hop += 1) {
-    const candidate = join(dir, 'test-home', 'cache', 'sams', 'models');
-    if (existsSync(join(candidate, ...MODEL_ID.split('/'), 'onnx', 'model_quantized.onnx'))) return candidate;
-    const parent = dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return null;
-}
+export const locateSourceModelCache = locatePublicTestModelCache;
 
 export const SOURCE_MODEL_CACHE = locateSourceModelCache();
 export const MODEL_CACHE_AVAILABLE = SOURCE_MODEL_CACHE !== null;
@@ -345,7 +338,27 @@ export async function startWorker(
   mark(`staged; artifactBase=${modelArtifactBaseIn(modelsRoot)}`);
   mark(`entry exists=${existsSync(WORKER_ENTRY)}; spawning worker`);
 
-  const child = Bun.spawn([process.execPath, WORKER_ENTRY,
+  const workerGeneration = 'a1f1c7009e5b4d2e8c3f60a9b7d14e52';
+  let linuxCustody: LinuxCustody | undefined;
+  let linuxAdmitted: LinuxWorkerGenerationCustody | undefined;
+  if (process.platform === 'linux') {
+    // This fixture is the model-free parent. Reuse the actual OS backend's
+    // identity/guard validation and durable-before-GO admission, not a second
+    // Linux release implementation. The production common host is tested too.
+    const { LinuxCustody, LinuxChannel } = await import('../../../src/embedding/broker/adapter-linux.js');
+    const { qualifyLinuxRuntime, readLinuxIdentity, writePrivateLinuxRecord,
+      LINUX_OWNERSHIP_SCHEMA, LINUX_GUARD_POLICY } = await import('../../../src/embedding/broker/linux-ownership.js');
+    const runtime = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'worker-parent-')));
+    linuxCustody = new LinuxCustody(runtime.runtimeDirectory);
+    const self = readLinuxIdentity(process.pid, runtime.scope);
+    if (!self) throw new Error('fixture parent identity unavailable');
+    writePrivateLinuxRecord(join(runtime.runtimeDirectory, 'linux-ownership'), { ...runtime.scope,
+      schema: LINUX_OWNERSHIP_SCHEMA, platform: 'linux', realmId: runtime.realmId,
+      supervisor: self, supervisorGeneration: 1, endpoint: new LinuxChannel(linuxCustody).freshEndpointName(),
+      worker: null, workerAttempt: null, socketIdentity: null, guardPolicy: LINUX_GUARD_POLICY, phase: 'admitting' }, 4096);
+  }
+
+  const child = Bun.spawn([process.execPath, '--no-env-file', WORKER_ENTRY,
     ...profileArgs, WORKER_MODELS_ROOT_FLAG, modelsRoot], {
     cwd: PACKAGE_ROOT,
     env: buildCurrentIsolatedChildEnvironment({ SAMS_DEBUG: '' }),
@@ -353,6 +366,8 @@ export async function startWorker(
     stdout: 'pipe',
     stderr: 'pipe',
   });
+  if (linuxCustody) linuxCustody.beginWorkerAttempt(child.pid, workerGeneration);
+  void child.exited.then(() => { void linuxAdmitted?.dispose(); });
   mark(`Bun.spawn RETURNED pid=${child.pid} argv=${JSON.stringify(profileArgs)}`);
 
   // ---- §4.11.1a's release gate: this fixture IS the supervisor ------------------------
@@ -373,9 +388,11 @@ export async function startWorker(
   // worker stamps whatever it is released with into every response header. A readable label
   // here was rejected by `parseResponseHeader` on the way back, and the only symptom was a
   // 120 s timeout with no response — see this fixture's `fatal` surfacing below.
-  child.stdin.write(encodeRequestFrame(encodeWorkerRelease('a1f1c7009e5b4d2e8c3f60a9b7d14e52')));
-  child.stdin.flush();
-  mark('release frame `go` written');
+  if (!linuxCustody) {
+    child.stdin.write(encodeRequestFrame(encodeWorkerRelease(workerGeneration)));
+    child.stdin.flush();
+    mark('release frame `go` written');
+  }
 
   const ids = new ConnectionRequestIds();
   const waiters = new Map<string, Waiter>();
@@ -413,6 +430,17 @@ export async function startWorker(
       header = JSON.parse(frame.json) as Record<string, unknown>;
     } catch {
       fatal = new Error(`worker emitted an unparseable header: ${frame.json.slice(0, 200)}`);
+      return;
+    }
+
+    if (linuxCustody && header.schema === 'sams.broker.linux-guard/1') {
+      if (linuxAdmitted) { fatal = new Error('duplicate Linux guard'); child.kill(); return; }
+      const admitted = linuxCustody.admitWorkerGeneration(child.pid, workerGeneration, header);
+      if (!admitted) { fatal = new Error(`Linux guard refused: ${header.type}`); child.kill(); return; }
+      linuxAdmitted = admitted;
+      child.stdin.write(encodeRequestFrame(JSON.stringify(admitted.release)));
+      child.stdin.flush();
+      mark('guard verified, worker identity published, identity-bound go written');
       return;
     }
 

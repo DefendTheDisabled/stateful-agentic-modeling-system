@@ -6,11 +6,12 @@
 import { chmodSync, lstatSync, unlinkSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { createHash, randomBytes } from 'node:crypto';
-import { dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { linuxStartupDetail, type BrokerStartupDetail, type CustodyLaunchRequest,
   type CustodyResult, type ElectionLease, type LinuxCustodyBackend, type LinuxModelOwnerProof,
   type LinuxWorkerGenerationCustody, type ProcessIdentity, type ProcessLiveness } from './custody-backend.js';
 import { linuxNative } from './ffi-linux.js';
+import { createLinuxLaunchPipe } from './ffi-linux-launch.js';
 import { readEndpoint, readGenerations } from './failure-record.js';
 import {
   acquireLinuxLock, ensurePrivateLinuxDirectory, LINUX_GUARD_POLICY, LINUX_OWNERSHIP_SCHEMA,
@@ -35,6 +36,7 @@ export interface LinuxRestrictedEndpoint {
   readonly endpoint: string;
   readonly facts: LinuxPathFacts;
   readonly refusedDuringRestriction: number;
+  readonly identity: { readonly device: string; readonly inode: string };
   close(): Promise<void>;
 }
 export interface LinuxCustodyFacts {
@@ -133,6 +135,32 @@ export class LinuxCustody implements LinuxCustodyBackend {
     return current !== null && JSON.stringify(current) === JSON.stringify(proof);
   }
 
+  /** Caller holds the election lease. Missing/changed socket identity retains
+   * residue; it is not model-owner uncertainty and never licenses a pathname sweep.
+   */
+  cleanupProvedDeadSocket(proof: LinuxModelOwnerProof): boolean {
+    try {
+      if (!this.validateModelOwnerProof(proof)) return false;
+      const read = this.readOwnership();
+      if (read.status !== 'ok' || !read.record.socketIdentity) return false;
+      const { endpoint, socketIdentity } = read.record;
+      if (!qualifiedEndpointName(endpoint)) return false;
+      verifyLocalLinuxDirectory(dirname(endpoint));
+      const matches = () => {
+        const s = lstatSync(endpoint, { bigint: true });
+        return s.isSocket() && !s.isSymbolicLink() && s.uid === BigInt(this.scope.uid)
+          && (s.mode & 0o7777n) === 0o600n && s.dev.toString() === socketIdentity.device && s.ino.toString() === socketIdentity.inode;
+      };
+      if (!matches() || !this.validateModelOwnerProof(proof) || !matches()) return false;
+      unlinkSync(endpoint); return true;
+    } catch { return false; } // absent or unqualified: retain/no-op, never admission authority
+  }
+  recordSocketIdentity(endpoint: string, identity: LinuxRestrictedEndpoint['identity']): void {
+    const record = this.ownRecord();
+    if (record.endpoint !== endpoint) throw new Error('linux_endpoint_generation_mismatch');
+    this.publish({ ...record, socketIdentity: identity });
+  }
+
   /** Called UNDER the existing election lease, including when the pair is absent. */
   modelOwnerLiveness(): 'alive' | 'dead' | 'unknown' {
     const read = this.readOwnership();
@@ -176,10 +204,15 @@ export class LinuxCustody implements LinuxCustodyBackend {
       readonly identity: LinuxProcessIdentity; dispose(): void;
     }> {
     if (this.modelOwnerLiveness() !== 'dead') throw new Error('linux_old_owner_unresolved');
-    const child = Bun.spawn([request.executablePath, ...request.arguments], {
-      cwd: request.workingDirectory, env: { ...request.environment },
-      stdin: 'pipe', stdout: 'ignore', stderr: 'ignore', detached: true,
-    });
+    const pipe = createLinuxLaunchPipe();
+    let child: ReturnType<typeof Bun.spawn>;
+    try {
+      child = Bun.spawn([request.executablePath, ...request.arguments], {
+        cwd: request.workingDirectory, env: { ...request.environment },
+        stdin: pipe.reader, stdout: 'ignore', stderr: 'ignore', detached: true,
+      });
+    } catch (error) { pipe.closeWriter(); throw error; }
+    finally { pipe.closeReader(); }
     let observation: LinuxProcessReference | null = null, committed = false;
     try {
       const identity = readLinuxIdentity(child.pid, this.scope);
@@ -190,17 +223,16 @@ export class LinuxCustody implements LinuxCustodyBackend {
       await observe?.('spawned', identity);
       const record: LinuxOwnership = { ...this.scope, ...generation,
         schema: LINUX_OWNERSHIP_SCHEMA, platform: 'linux', realmId: this.realmId, supervisor: identity,
-        worker: null, guardPolicy: LINUX_GUARD_POLICY, phase: 'admitting' };
+        worker: null, workerAttempt: null, socketIdentity: null, guardPolicy: LINUX_GUARD_POLICY, phase: 'admitting' };
       // Invalid caller metadata must not become a durable, permanently unusable record.
       if (!parseLinuxOwnership(JSON.stringify(record))) throw new Error('linux_generation_unqualified');
       writePrivateLinuxRecord(join(this.runtimeDirectory, 'linux-ownership'), record, 4096);
       await observe?.('ownership_published', identity);
       if (observation.liveness() !== 'alive') throw new Error('linux_supervisor_died_before_commit');
-      child.stdin.write('C');
-      await child.stdin.flush();
-      child.stdin.end();
+      pipe.commit();
       committed = true;
-      child.unref();
+      pipe.closeWriter();
+      try { child.unref(); } catch { /* local cleanup cannot revoke a successful C */ }
       // The transfer has happened. A diagnostic/test observer cannot turn it into
       // a counted spawn failure while the service is actually running.
       try { await observe?.('committed', identity); } catch { /* post-commit only */ }
@@ -208,10 +240,11 @@ export class LinuxCustody implements LinuxCustodyBackend {
       return { identity, dispose() { held.close(); } };
     } finally {
       if (!committed) {
-        child.stdin.end(); // EOF cannot release any worker/model
+        pipe.closeWriter(); // EOF cannot release any worker/model
         if (observation) await observation.terminate(5000);
         else { child.kill(); await child.exited; } // this actual owned child, not a remembered PID
       }
+      pipe.closeWriter();
       observation?.close();
     }
   }
@@ -234,8 +267,10 @@ export class LinuxCustody implements LinuxCustodyBackend {
     // Advisory only. Never remove an unqualified file and never make an
     // unavailable diagnostic a model-admission authority.
     try {
-      const path = join(this.runtimeDirectory, 'linux-startup');
-      if (readPrivateLinuxRecord(path, 2048) !== null) unlinkSync(path);
+      const record = this.ownRecord(), path = join(this.runtimeDirectory, 'linux-startup');
+      const raw = readPrivateLinuxRecord(path, 2048), sidecar = raw === null ? null : parseLinuxStartup(raw);
+      if (sidecar && sameLinuxScope(sidecar, this.scope) && sidecar.realmId === this.realmId
+        && sidecar.supervisorGeneration === record.supervisorGeneration && sidecar.endpoint === record.endpoint) unlinkSync(path);
     } catch { /* generic startup failure remains available */ }
   }
   beginWorkerAttempt(actualChild: number, workerGeneration: string): void {
@@ -243,13 +278,14 @@ export class LinuxCustody implements LinuxCustodyBackend {
     if (!identity || !/^[0-9a-f]{32}$/.test(workerGeneration)) throw new Error('linux_attempt_identity_unavailable');
     this.#attempt = { ...identity, generation: workerGeneration };
     this.clearStartup();
-    this.publish({ ...record, phase: 'admitting' });
+    this.publish({ ...record, workerAttempt: this.#attempt, phase: 'admitting' });
   }
   recordWorkerRefusal(actualChild: number, workerGeneration: string, frame: unknown): void {
     try {
       const record = this.ownRecord(), attempt = this.#attempt;
       const refusal = parseLinuxGuard(JSON.stringify(frame));
       if (!attempt || attempt.pid !== actualChild || attempt.generation !== workerGeneration
+        || !record.workerAttempt || !sameWorkerAttempt(record.workerAttempt, attempt)
         || !refusal || refusal.type !== 'refused' || !sameLinuxIdentity(refusal, attempt)
         || !sameLinuxScope(refusal, this.scope) || !sameLinuxIdentity(refusal.parent, record.supervisor)) return;
       writePrivateLinuxRecord(join(this.runtimeDirectory, 'linux-startup'), { ...this.scope,
@@ -259,20 +295,26 @@ export class LinuxCustody implements LinuxCustodyBackend {
   }
   readStartupDetail(): BrokerStartupDetail | null {
     const own = this.readOwnership();
-    if (own.status !== 'ok' || own.record.phase !== 'admitting') return null;
+    if (own.status !== 'ok' || own.record.phase !== 'admitting' || !own.record.workerAttempt) return null;
     const endpoint = readEndpoint(this.runtimeDirectory), generations = readGenerations(this.runtimeDirectory);
     if (endpoint.status !== 'ok' || endpoint.record.endpoint !== own.record.endpoint
       || generations.status !== 'ok' || generations.record.generationsOpened !== own.record.supervisorGeneration) return null;
     const raw = readPrivateLinuxRecord(join(this.runtimeDirectory, 'linux-startup'), 2048);
     const detail = raw === null ? null : parseLinuxStartup(raw);
     if (!detail || !sameLinuxScope(detail, this.scope) || detail.realmId !== this.realmId
-      || detail.supervisorGeneration !== own.record.supervisorGeneration || detail.endpoint !== own.record.endpoint) return null;
+      || detail.supervisorGeneration !== own.record.supervisorGeneration || detail.endpoint !== own.record.endpoint
+      || !sameWorkerAttempt(detail.worker, own.record.workerAttempt)) return null;
+    const final = this.readOwnership(), finalEndpoint = readEndpoint(this.runtimeDirectory), finalGenerations = readGenerations(this.runtimeDirectory);
+    if (final.status !== 'ok' || JSON.stringify(final.record) !== JSON.stringify(own.record)
+      || finalEndpoint.status !== 'ok' || finalEndpoint.record.endpoint !== detail.endpoint
+      || finalGenerations.status !== 'ok' || finalGenerations.record.generationsOpened !== detail.supervisorGeneration) return null;
     return linuxStartupDetail(detail.cause, detail.retryable);
   }
   admitWorkerGeneration(actualChild: number, workerGeneration: string, ack: unknown): LinuxWorkerGenerationCustody | null {
-    if (!this.#attempt || this.#attempt.pid !== actualChild || this.#attempt.generation !== workerGeneration) return null;
+    const attempt = this.#attempt;
+    if (!attempt || attempt.pid !== actualChild || attempt.generation !== workerGeneration) return null;
     const admitted = this.admitWorker(actualChild, workerGeneration, ack);
-    if (!admitted || !sameLinuxIdentity(admitted.identity, this.#attempt)) { admitted?.dispose(); return null; }
+    if (!admitted || !sameWorkerAttempt(admitted.identity, attempt)) { admitted?.dispose(); return null; }
     this.clearStartup();
     return { platform: 'linux', worker: { resourceKind: 'process-identity', processId: admitted.identity.pid,
       startToken: this.identityToken(admitted.identity.startTicks) } as ProcessIdentity,
@@ -299,6 +341,8 @@ export class LinuxCustody implements LinuxCustodyBackend {
       const ack = parseLinuxGuard(JSON.stringify(rawAck)), record = this.ownRecord();
       if (!ack || ack.type !== 'guarded' || ack.pid !== actualChild || !/^[0-9a-f]{32}$/.test(workerGeneration)) return null;
       const identity: LinuxWorkerIdentity = { pid: actualChild, startTicks: ack.startTicks, generation: workerGeneration };
+      if (!this.#attempt || !record.workerAttempt || !sameWorkerAttempt(identity, this.#attempt)
+        || !sameWorkerAttempt(identity, record.workerAttempt)) return null;
       held = verifyLinuxWorkerGuard(ack, { scope: this.scope, worker: { pid: identity.pid, startTicks: identity.startTicks }, supervisor: record.supervisor });
       if (!held) return null;
       if (record.worker !== null) {
@@ -306,7 +350,8 @@ export class LinuxCustody implements LinuxCustodyBackend {
         if (prior.status === 'live') prior.reference.close();
         if (prior.status !== 'dead') return null; // never overwrite an admitted live/unknown owner
       }
-      this.publish({ ...record, worker: identity, phase: 'admitting' });
+      this.publish({ ...record, worker: identity, workerAttempt: null, phase: 'admitting' });
+      this.#attempt = null;
       const reference = held; held = null;
       return { identity, ownership: { platform: 'linux', guarantee: 'exact_admitted_model_owner', guardPolicy: LINUX_GUARD_POLICY,
         parentDeathSignal: 9, allThreadFilter: 'verified' },
@@ -335,7 +380,7 @@ export class LinuxCustody implements LinuxCustodyBackend {
         if (old.status === 'live') old.reference.close();
         if (old.status !== 'dead') return false;
       }
-      this.publish({ ...record, worker: null, phase: 'retired' });
+      this.publish({ ...record, worker: null, workerAttempt: null, phase: 'retired' });
       this.#retired = true; // irreversible local fence, including late callbacks
       this.#attempt = null;
       return true;
@@ -346,7 +391,14 @@ export class LinuxCustody implements LinuxCustodyBackend {
 export class LinuxChannel {
   readonly platform = 'linux' as const;
   readonly directory: string;
-  constructor(readonly custody: LinuxCustody, runtimeEnvironment = process.env, privateTemporaryRoot = '/tmp') {
+  constructor(readonly custody: LinuxCustody, runtimeEnvironment = process.env, privateTemporaryRoot = '/tmp', issuedEndpoint?: string) {
+    if (issuedEndpoint !== undefined) {
+      // The child consumes the founder's qualified choice, not its sanitized
+      // HOME/XDG view. It never appends a new namespace or adds an env escape.
+      if (!qualifiedEndpointName(issuedEndpoint) || !custody.ownsSupervisor(issuedEndpoint)) throw new Error('linux_endpoint_unqualified');
+      this.directory = verifyLocalLinuxDirectory(dirname(issuedEndpoint));
+      return;
+    }
     const { uid } = custody.scope, suffix = `sams-${custody.realmId.slice(0, 24)}`;
     const candidates = [runtimeEnvironment.XDG_RUNTIME_DIR, `/run/user/${uid}`];
     let selected: string | null = null;
@@ -383,7 +435,10 @@ export class LinuxChannel {
   }): Promise<{ ok: true; value: LinuxRestrictedEndpoint } | { ok: false; reason: string }> {
     try {
       if (verifyPrivateLinuxDirectory(params.referentPath) !== this.custody.runtimeDirectory) return { ok: false, reason: 'linux_runtime_scope_mismatch' };
-      return { ok: true, value: await this.createEndpoint(params.endpoint, socket => params.onConnection(socket)) };
+      const endpoint = await this.createEndpoint(params.endpoint, socket => params.onConnection(socket));
+      try { this.custody.recordSocketIdentity(params.endpoint, endpoint.identity); }
+      catch (error) { await endpoint.close(); throw error; }
+      return { ok: true, value: endpoint };
     } catch { return { ok: false, reason: 'linux_endpoint_unqualified' }; }
   }
   async createEndpoint(endpoint: string, onConnection: (socket: Socket) => void): Promise<LinuxRestrictedEndpoint> {
@@ -403,7 +458,9 @@ export class LinuxChannel {
       if (!state.isSocket() || state.uid !== this.custody.scope.uid || (state.mode & 0o7777) !== 0o600) throw new Error('linux_endpoint_unqualified');
       permitted = true;
       let closed = false;
-      return { endpoint, facts: { platform: 'linux', ownerUid: state.uid, mode: 0o600, pathType: 'socket' },
+      const inode = lstatSync(endpoint, { bigint: true });
+      return { endpoint, identity: { device: inode.dev.toString(), inode: inode.ino.toString() },
+        facts: { platform: 'linux', ownerUid: state.uid, mode: 0o600, pathType: 'socket' },
         get refusedDuringRestriction() { return refused; }, async close() {
           if (closed) return; closed = true; permitted = false;
           await new Promise<void>(resolve => server.close(() => resolve()));
@@ -416,4 +473,12 @@ export class LinuxChannel {
         } };
     } catch (error) { server.close(); throw error; }
   }
+}
+
+function sameWorkerAttempt(a: LinuxWorkerIdentity, b: LinuxWorkerIdentity): boolean {
+  return sameLinuxIdentity(a, b) && a.generation === b.generation;
+}
+function qualifiedEndpointName(endpoint: string): boolean {
+  return isAbsolute(endpoint) && !endpoint.includes('\0') && Buffer.byteLength(endpoint) <= 107
+    && /^b-[0-9a-f]{32}\.sock$/.test(basename(endpoint));
 }

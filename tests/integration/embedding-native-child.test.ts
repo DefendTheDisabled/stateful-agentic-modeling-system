@@ -62,34 +62,9 @@ const REQUIRED_MODEL_FILES = [
   join('onnx', 'model_quantized.onnx'),
 ] as const;
 
-/**
- * Locates a populated model cache by walking upward from the package root.
- *
- * This is discovery, not a harness change: `SAFE_INHERITED_ENV_KEYS` has no
- * passthrough and `XDG_CACHE_HOME` is protected, so an operator variable cannot
- * reach an isolated test process, and adding one would mean editing a §10.5
- * non-edit file. Reading read-only reference data outside the run root is
- * already the norm for every test in this suite (`node_modules` sits there
- * too); what must stay inside the root is everything the run WRITES, and the
- * staged copy below guarantees that.
- *
- * Returns null when no populated cache exists, in which case the model-loading
- * proofs skip with a recorded reason rather than silently pulling ~131 MB.
- */
-function locateSourceModelCache(): string | null {
-  let dir = PACKAGE_ROOT;
-  for (let hop = 0; hop < 10; hop += 1) {
-    const candidate = join(dir, 'test-home', 'cache', 'sams', 'models');
-    const probe = join(candidate, ...MODEL_ID.split('/'), 'onnx', 'model_quantized.onnx');
-    if (existsSync(probe)) return candidate;
-    const parent = dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return null;
-}
-
-const SOURCE_MODEL_CACHE = locateSourceModelCache();
+/** Only an explicit marked public copy; no ancestor or ordinary-user cache discovery. */
+import { locatePublicTestModelCache } from '../fixtures/public-model-cache.js';
+const SOURCE_MODEL_CACHE = locatePublicTestModelCache();
 const MODEL_CACHE_AVAILABLE = SOURCE_MODEL_CACHE !== null;
 
 /**

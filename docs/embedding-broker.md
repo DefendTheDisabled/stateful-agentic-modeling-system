@@ -1,6 +1,6 @@
 # Embedding broker launch and recovery
 Author: Partner-GPT 2026-10-20T19:42-05:00
-Edited by: Partner-GPT 2026-10-20T21:34-05:00 — disclose retained-key, filesystem-stat and in-place-upgrade limits after final source audit.
+Edited by: Partner-GPT 2026-10-21T02:15-05:00 — document explicit marked public test inputs; Linux product acceptance remains separate.
 
 This document covers CP-stm-093 Parts A1/A2. It does **not** claim that the Linux broker,
 Linux GPU extension or cold-install model supply is implemented. Their acceptance and
@@ -125,3 +125,22 @@ spawn and qualification sites, with a call-versus-mention calibration.
 Windows acceptance does not certify Linux custody, compiled-Linux packaging, model supply,
 GPU/native-driver support or a field deployment. Reports must name their actual builds,
 test inputs, known-red baseline and remaining gates.
+
+## Owned public model inputs for tests
+
+Model tests never discover caches by walking checkout ancestors. Run the supervised
+`bun run test -- ...` entry with `SAMS_TEST_PUBLIC_MODELS_ROOT` set explicitly to an
+authorized **copied** public model root. Do not point it at a user's live cache.
+The root must be absolute and contain `.sams-test-model-input.json`:
+
+```json
+{"schema":"sams.test-model-input/1","kind":"owned-public-copy","owner_session":"the-owning-session"}
+```
+
+It must contain the CPU/q8 closure; fp16 remains optional for binding-specific tests.
+The resolver rejects symlink/junction traversal, linked files and an invalid marker.
+A supplied but rejected input fails loudly. An absent input reports model gates
+**UNRUN** and their existing skip guards apply; a green run without that input is
+not model acceptance. Record which model tests actually ran. In WSL, pass this
+variable explicitly into the ordinary user's private environment. This fixture
+does not install/download models or change production cache-resolution policy.

@@ -60,25 +60,9 @@ const REQUIRED_MODEL_FILES = [
   join('onnx', 'model_quantized.onnx'),
 ] as const;
 
-/**
- * Cache discovery and staging, duplicated from the privacy proof rather than
- * shared. These two integration files must each run standalone under a focused
- * selector, and refactoring a passing privacy oracle to extract ~20 lines of
- * test infrastructure is a worse trade than the duplication.
- */
-function locateSourceModelCache(): string | null {
-  let dir = PACKAGE_ROOT;
-  for (let hop = 0; hop < 10; hop += 1) {
-    const candidate = join(dir, 'test-home', 'cache', 'sams', 'models');
-    if (existsSync(join(candidate, ...MODEL_ID.split('/'), 'onnx', 'model_quantized.onnx'))) return candidate;
-    const parent = dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return null;
-}
-
-const SOURCE_MODEL_CACHE = locateSourceModelCache();
+/** Explicit owned public input; staging stays inside this run's private cache. */
+import { locatePublicTestModelCache } from '../fixtures/public-model-cache.js';
+const SOURCE_MODEL_CACHE = locatePublicTestModelCache();
 const OPTED_IN = existsSync(OPT_IN_MARKER);
 const HARDWARE_PROBE_ENABLED = OPTED_IN && SOURCE_MODEL_CACHE !== null;
 

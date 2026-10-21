@@ -8,22 +8,42 @@ import { linuxNative as n } from '../../../src/embedding/broker/ffi-linux.js';
 import {
   acquireLinuxLock, LINUX_GUARD_POLICY, LINUX_OWNERSHIP_SCHEMA,
   readLinuxIdentity, readLinuxScope, writePrivateLinuxRecord, readPrivateLinuxRecord,
+  LinuxProcessReference,
 } from '../../../src/embedding/broker/linux-ownership.js';
 import {
   acceptLinuxWorkerRelease, consumeLinuxLaunchCommit, LINUX_RELEASE_SCHEMA, prepareLinuxWorker, verifyLinuxWorkerGuard,
   type LinuxGuardAck, type LinuxWorkerRelease,
 } from '../../../src/embedding/broker/linux-bootstrap.js';
+import { consumeLinuxSupervisorLaunchInput } from '../../../src/embedding/broker/ffi-linux-launch.js';
 import nativeSource from '../../../src/embedding/broker/linux-native.c' with { type: 'file' };
 
 const mode = process.argv[2];
 const emit = (value: unknown) => console.log(JSON.stringify(value));
 const forever = () => { setInterval(() => {}, 1000); };
 
-if (mode === 'launch-child') {
+if (mode === 'launch-input-control') {
+  const allowed=consumeLinuxSupervisorLaunchInput();
+  let launchInput='closed';
+  try{launchInput=readlinkSync('/proc/self/fd/0');}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+  emit({allowed,launchInput,model:false});
+} else if (mode === 'launch-child') {
   const directory = process.argv[3], delay = Number(process.argv[4] ?? '0');
   if (delay) await Bun.sleep(delay);
-  if (!await consumeLinuxLaunchCommit(process.stdin)) process.exit(0);
-  writePrivateLinuxRecord(join(directory, 'commit-observed'), { pid: process.pid, model: false }, 1024);
+  if (!await consumeLinuxSupervisorLaunchInput()) process.exit(0);
+  let launchInput = 'closed';
+  try { launchInput = readlinkSync('/proc/self/fd/0'); }
+  catch(error) { if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error; }
+  writePrivateLinuxRecord(join(directory, 'commit-observed'), { pid: process.pid, model: false, launchInput }, 1024);
+  forever();
+} else if (mode === 'socket-owner') {
+  if (!await consumeLinuxSupervisorLaunchInput()) process.exit(0);
+  const { LinuxChannel } = await import('../../../src/embedding/broker/adapter-linux.js');
+  const directory=process.argv[3], custody=new LinuxCustody(directory), own=custody.readOwnership();
+  if(own.status!=='ok') throw new Error('missing_owner');
+  const channel=new LinuxChannel(custody,{},'/tmp',own.record.endpoint);
+  const endpoint=await channel.createRestrictedEndpoint({endpoint:own.record.endpoint,referentPath:directory,onConnection:s=>s.destroy()});
+  if(!endpoint.ok) throw new Error('socket_owner_bind_refused');
+  writePrivateLinuxRecord(join(directory,'socket-ready'),{identity:endpoint.value.identity},1024);
   forever();
 } else if (mode === 'launch-founder') {
   const directory = process.argv[3], pause = process.argv[4], delay = process.argv[5] ?? '0';
@@ -39,24 +59,81 @@ if (mode === 'launch-child') {
       });
     child.dispose();
   } finally { lease.release(); }
+} else if (mode === 'launch-fd-founder') {
+  const directory = process.argv[3], seed = process.argv[4];
+  const custody = new LinuxCustody(directory), lease = custody.acquireLease();
+  if (lease.status !== 'held') throw new Error('founder_lease_missing');
+  await custody.spawnSupervisor({ executablePath: process.execPath,
+    arguments: ['--no-env-file', import.meta.path, 'launch-child', directory],
+    workingDirectory: directory, environment: { ...process.env } as Record<string,string> },
+    { endpoint: '/tmp/owned-test-socket', supervisorGeneration: 1 }, async (boundary, identity) => {
+      if (boundary !== 'spawned') return;
+      const pipe = readlinkSync(`/proc/${identity.pid}/fd/0`);
+      const witnesses: {kind:string;fd:number;ino:string;link:string;flags:number}[]=[];
+      for (const entry of readdirSync('/proc/self/fd')) {
+        try {
+          const fd=Number(entry), link=readlinkSync(`/proc/self/fd/${fd}`), info=readFileSync(`/proc/self/fdinfo/${fd}`,'utf8');
+          const kind=link===pipe?'pipe':link.endsWith('/election.lock')?'lease':
+            link==='anon_inode:[pidfd]' && new RegExp(`^Pid:\\s+${identity.pid}$`,'m').test(info)?'pidfd':null;
+          if(kind) {
+            const ino=/^ino:\s+(\d+)/m.exec(info)?.[1],flags=n.descriptorFlags(fd);
+            if(!ino || !Number.isInteger(flags) || flags<0)throw new Error('fd_witness_unanswerable');
+            witnesses.push({kind,fd,link,ino,flags});
+          }
+        } catch(error) { if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error; }
+      }
+      // Bun also holds its own pidfd for this subprocess. Include every exact
+      // target pidfd instead of assuming there is only the custody reference.
+      if (!['pipe','lease','pidfd'].every(kind=>witnesses.some(w=>w.kind===kind))) {
+        throw new Error(`actual_launch_fd_witness_missing:${JSON.stringify(witnesses)}`);
+      }
+      const libc=dlopen('libc.so.6',{fcntl:{args:['int','int','int'],returns:'int'},
+        posix_spawn:{args:['ptr','ptr','ptr','ptr','ptr','ptr'],returns:'int'}});
+      const changed=witnesses.find(w=>w.kind===seed);
+      if(changed && libc.symbols.fcntl(changed.fd,2,changed.flags & ~1)!==0) throw new Error('leak_seed_failed');
+      const binary=Buffer.from('/usr/bin/sleep\0'), duration=Buffer.from('10\0');
+      const argv=new BigUint64Array([BigInt(ptr(binary)),BigInt(ptr(duration)),0n]), env=new BigUint64Array([0n]);
+      const processId=new Int32Array(1);
+      if(libc.symbols.posix_spawn(ptr(processId),ptr(binary),null,null,ptr(argv),ptr(env))!==0) throw new Error('tool_exec_failed');
+      const toolIdentity=readLinuxIdentity(processId[0],readLinuxScope());
+      if(!toolIdentity)throw new Error('tool_identity_unanswerable');
+      const toolReference=LinuxProcessReference.capture(readLinuxScope(),toolIdentity);
+      const bunTool=Bun.spawn([process.execPath,'--no-env-file','-e','setTimeout(()=>process.exit(0),10000);setInterval(()=>{},1000)'],
+        {stdin:'ignore',stdout:'ignore',stderr:'ignore',env:{...process.env}});
+      bunTool.unref();
+      const scope=readLinuxScope();
+      try {
+        writePrivateLinuxRecord(join(directory,'fd-witness'),{identity,witnesses,
+          unrelated:toolIdentity,bunTool:readLinuxIdentity(bunTool.pid,scope)},4096);
+        forever(); await new Promise(()=>{}); // controller kills founder before C
+      } catch(error) {
+        bunTool.kill('SIGKILL');await bunTool.exited;
+        if(toolReference.status==='live')await toolReference.reference.terminate();
+        throw error;
+      } finally {if(toolReference.status==='live')toolReference.reference.close();}
+    });
 } else if (mode === 'custody-worker-parent') {
-  if (!await consumeLinuxLaunchCommit(process.stdin)) process.exit(0);
+  if (!await consumeLinuxSupervisorLaunchInput()) process.exit(0);
   const custody = new LinuxCustody(process.argv[3]);
   const child = Bun.spawn([process.execPath, '--no-env-file', import.meta.path, 'guarded'],
     { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env: { ...process.env } });
   const first = await child.stdout.getReader().read();
   if (!first.value) throw new Error('missing_child_ack');
   const ack = JSON.parse(Buffer.from(first.value).toString().trim());
-  const adopted = custody.admitWorker(child.pid, 'c'.repeat(32), ack);
+  custody.beginWorkerAttempt(child.pid, 'c'.repeat(32));
+  const adopted = custody.admitWorkerGeneration(child.pid, 'c'.repeat(32), ack);
   if (!adopted) throw new Error('adoption_refused');
-  const secondLive = custody.admitWorker(child.pid, 'd'.repeat(32), ack);
+  const attemptAfterAdmission=custody.readOwnership();
+  const secondLive = custody.admitWorkerGeneration(child.pid, 'd'.repeat(32), ack);
   const before = custody.retire();
-  const killed = await adopted.terminate();
+  const termination = await adopted.terminate(9);
+  const killed = termination.ok && termination.value.death==='verified';
   const after = custody.retire();
-  const late = custody.markServing(adopted.identity);
-  adopted.dispose();
+  const late = custody.markWorkerServing('c'.repeat(32));
+  await adopted.dispose();
   writePrivateLinuxRecord(join(process.argv[3], 'worker-parent-result'), { adopted: true, release: adopted.release,
     secondLive: secondLive !== null, before, killed, after, late,
+    attemptAfterAdmission:attemptAfterAdmission.status==='ok'?attemptAfterAdmission.record.workerAttempt:'unreadable',
     certificate: JSON.parse(readPrivateLinuxRecord(join(process.argv[3], 'linux-ownership'), 4096)!) }, 4096);
   await child.exited;
   forever(); // proves the retired/no-worker certificate need not await our exit
@@ -192,7 +269,8 @@ if (mode === 'launch-child') {
   writePrivateLinuxRecord(join(directory, 'linux-ownership'), { ...scope,
     schema: LINUX_OWNERSHIP_SCHEMA, platform: 'linux', realmId,
     supervisor, supervisorGeneration: 1, endpoint: join(directory, 'socket'),
-    worker: { ...worker, generation: 'b'.repeat(32) }, guardPolicy: LINUX_GUARD_POLICY, phase: 'admitting' }, 4096);
+    worker: { ...worker, generation: 'b'.repeat(32) }, workerAttempt: null, socketIdentity: null,
+    guardPolicy: LINUX_GUARD_POLICY, phase: 'admitting' }, 4096);
   captured.close();
   emit({ supervisor, worker });
   forever();

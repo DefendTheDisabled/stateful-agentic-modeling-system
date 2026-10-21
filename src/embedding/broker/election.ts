@@ -618,6 +618,8 @@ export function createSupervisorSpawn(
 }
 
 export interface ElectionDependencies {
+  /** Linux exact dead-socket cleanup, under this lease and before pair rotation. */
+  readonly beforeIssue?: () => void;
   readonly freshEndpoint?: (runtimeDirectory: string) => string;
   readonly validateModelOwnerProof?: (proof: LinuxModelOwnerProof) => boolean;
   readonly lock: ElectionLock;
@@ -826,6 +828,7 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
     // Consume the prior marker first, so a stale one cannot later be credited to this
     // generation, and clear any stale pair unconditionally (§4.11.5: "The next lock holder
     // removes any stale matched pair before rotating both unconditionally").
+    deps.beforeIssue?.();
     clearSupervisorExit(dir);
     removeGenerationPair(dir);
 

@@ -68,12 +68,12 @@ if (import.meta.main) {
 
     try {
       if (process.platform === 'linux') {
-        const bootstrap = await import('./linux-bootstrap.js');
-        if (!await bootstrap.consumeLinuxLaunchCommit(process.stdin)) process.exit(EXIT_SUPERVISOR_FATAL);
+        const launch = await import('./ffi-linux-launch.js');
+        if (!launch.consumeLinuxSupervisorLaunchInput()) process.exit(EXIT_SUPERVISOR_FATAL);
         const linux = await import('./adapter-linux.js');
         const custody = new linux.LinuxCustody(parsed.value.runtimeDirectory);
         const code = await runSupervisor(parsed.value, {
-          custody, channel: new linux.LinuxChannel(custody),
+          custody, channel: new linux.LinuxChannel(custody, {}, '/tmp', parsed.value.endpoint),
           interpreterProof: executingInterpreterProof(import.meta.path, parsed.value.buildIdentity),
           electionLock: createCustodyElectionLock(custody),
         });

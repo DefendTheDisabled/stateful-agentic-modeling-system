@@ -743,6 +743,7 @@ export interface LinuxCustodyBackend {
   modelOwnerLiveness(): 'alive' | 'dead' | 'unknown';
   modelOwnerProof(): LinuxModelOwnerProof | null;
   validateModelOwnerProof(proof: LinuxModelOwnerProof): boolean;
+  cleanupProvedDeadSocket(proof: LinuxModelOwnerProof): boolean;
   repair(timeoutMs?: number): Promise<boolean>;
   spawnSupervisor(request: CustodyLaunchRequest, generation: {
     readonly endpoint: string; readonly supervisorGeneration: number;

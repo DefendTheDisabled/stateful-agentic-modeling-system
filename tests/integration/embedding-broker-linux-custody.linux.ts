@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from 'bun:test';
-import { constants, lstatSync, mkdtempSync, openSync, closeSync, readFileSync, writeFileSync, chmodSync, symlinkSync } from 'node:fs';
+import { constants, lstatSync, mkdtempSync, openSync, closeSync, readFileSync, readdirSync, readlinkSync, writeFileSync, chmodSync, symlinkSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { connect } from 'node:net';
@@ -12,6 +12,11 @@ import {
   repairLinuxModelOwner, writePrivateLinuxRecord, type LinuxProcessIdentity,
 } from '../../src/embedding/broker/linux-ownership.js';
 import { consumeLinuxLaunchCommit, inspectLinuxCorePolicy, parseLinuxGuard, parseLinuxWorkerRelease } from '../../src/embedding/broker/linux-bootstrap.js';
+import { initialGenerations, writeEndpoint, writeGenerations } from '../../src/embedding/broker/failure-record.js';
+import { createCustodyElectionLock, elect } from '../../src/embedding/broker/election.js';
+import { BrokerClient } from '../../src/embedding/broker/client.js';
+import { AvailabilitySeam } from '../../src/embedding/broker/availability.js';
+import { buildComparedCore } from '../../src/embedding/broker/execution-profile.js';
 
 // All data are generated metadata in the runner's private TMPDIR; retained for
 // failure diagnosis, owned by the package's supervised test-run root.
@@ -114,7 +119,8 @@ test('private record instrument accepts 0600 regular file; rejects overbroad, sy
   expect(readPrivateLinuxRecord(path, 2)).toBeNull();
   expect(() => writePrivateLinuxRecord(path, { a: 'x'.repeat(32) }, 32)).toThrow();
   const good = { ...scope, schema: LINUX_OWNERSHIP_SCHEMA, platform: 'linux', realmId: linuxRealmId(directory),
-    supervisor: self, supervisorGeneration: 1, endpoint: '/tmp/owned/socket', worker: null, guardPolicy: LINUX_GUARD_POLICY, phase: 'retired' };
+    supervisor: self, supervisorGeneration: 1, endpoint: '/tmp/owned/socket', worker: null,
+    workerAttempt: null, socketIdentity: null, guardPolicy: LINUX_GUARD_POLICY, phase: 'retired' };
   expect(parseLinuxOwnership(JSON.stringify(good))).not.toBeNull();
   expect(parseLinuxOwnership(JSON.stringify({ ...good, extra: true }))).toBeNull();
   expect(parseLinuxOwnership(JSON.stringify({ ...good, worker: { ...self, generation: 'a'.repeat(32) } }))).toBeNull();
@@ -166,6 +172,55 @@ test('CLOEXEC opposite control: clearing the bit really leaks the lease across e
   if (acquired.status === 'held') acquired.release();
 });
 
+for (const seed of ['none','pipe','lease','pidfd']) test(`actual launch pipe/lease/pidfd across native and Bun tool exec; one-bit seed=${seed}`, async () => {
+  const directory=qualifyLinuxRuntime(join(root,`actual-fds-${seed}`)).runtimeDirectory;
+  const founder=spawn('launch-fd-founder',directory,seed);
+  let record:any=null,supervisor:ReturnType<typeof LinuxProcessReference.capture>|null=null;
+  const inherited=(identity:LinuxProcessIdentity):string[]=>{
+    const found:string[]=[];
+    for(const fd of readdirSync(`/proc/${identity.pid}/fd`)) try {
+      const link=readlinkSync(`/proc/${identity.pid}/fd/${fd}`), info=readFileSync(`/proc/${identity.pid}/fdinfo/${fd}`,'utf8');
+      const ino=/^ino:\s+(\d+)/m.exec(info)?.[1];
+      if(!ino)throw new Error('inherited_fd_metadata_unanswerable');
+      for(const witness of record.witnesses) if(link===witness.link && ino===witness.ino) found.push(witness.kind);
+    } catch(error) {if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+    // Two independent pidfd opens for one target share its kernel inode; one
+    // inherited descriptor can therefore match both witnesses. Report kinds.
+    return [...new Set(found)].sort();
+  };
+  try {
+    record=await Promise.race([waitRecord(directory,'fd-witness'),founder.exited.then(async code=>{
+      throw new Error(`FD founder exited ${code}: ${await new Response(founder.stderr).text()}`);
+    })]);
+    supervisor=LinuxProcessReference.capture(scope,record.identity);
+    expect(supervisor.status).toBe('live');
+    expect([...new Set(record.witnesses.map((w:any)=>w.kind))].sort()).toEqual(['lease','pidfd','pipe']);
+    expect(record.witnesses.every((w:any)=>Number.isInteger(w.flags) && w.flags>=0 && (w.flags&1)===1)).toBe(true);
+    expect(inherited(record.unrelated)).toEqual(seed==='none'?[]:[seed]);
+    expect(inherited(record.bunTool)).toEqual([]); // actual ordinary tool path too, not only libc
+    founder.kill('SIGKILL'); await founder.exited;
+    expect(supervisor.status).toBe('live');
+    if(supervisor.status==='live') {
+      const end=performance.now()+1500;
+      while(supervisor.reference.liveness()==='alive' && performance.now()<end && seed!=='pipe') await Bun.sleep(10);
+      if(seed==='pipe') {await Bun.sleep(100);expect(supervisor.reference.liveness()).toBe('alive');}
+      else expect(supervisor.reference.liveness()).toBe('dead');
+    }
+    const lock=acquireLinuxLock(directory);
+    expect(lock.status).toBe(seed==='lease'?'contended':'held'); if(lock.status==='held')lock.release();
+    await stopIdentity(record.unrelated);
+    if(supervisor.status==='live') {
+      const end=performance.now()+1500;
+      while(supervisor.reference.liveness()==='alive' && performance.now()<end) await Bun.sleep(10);
+      expect(supervisor.reference.liveness()).toBe('dead');
+    }
+  } finally {
+    if(supervisor?.status==='live')supervisor.reference.close();
+    if(record){await stopIdentity(record.unrelated); await stopIdentity(record.bunTool); await stopIdentity(record.identity);}
+    if(founder.exitCode===null)founder.kill('SIGKILL');await founder.exited;
+  }
+},10000);
+
 test('hidden target namespace is UNKNOWN, not dead, even when stat/UID and pidfd are readable', async () => {
   const child = spawn('nondumpable'), observed = await firstLine(child);
   let signals = 0;
@@ -204,6 +259,18 @@ test('core policy evidence distinguishes setup rejection from transient/read/res
   }
   expect(inspectLinuxCorePolicy(() => { throw Object.assign(new Error(), { code: 'EMFILE' }); }, () => 1))
     .toEqual({ status: 'refused', retryable: true });
+});
+
+test('actual native supervisor input accepts only C and closes its inherited FD for C, EOF, X, CC and public GO',async()=>{
+  for(const bytes of ['C','','X','CC','{"type":"go"}']){
+    const child=spawn('launch-input-control');
+    if(bytes){child.stdin.write(bytes);await child.stdin.flush();}
+    child.stdin.end();
+    const result=await firstLine(child);expect(result).toEqual({allowed:bytes==='C',launchInput:'closed',model:false});
+    expect(await child.exited).toBe(0);
+  }
+  const entry=readFileSync(new URL('../../src/embedding/broker/supervisor-main.ts',import.meta.url),'utf8');
+  expect(entry).toContain('launch.consumeLinuxSupervisorLaunchInput()');
 });
 
 test('real pre-import filter TSYNC preserves old/new threads, blocks three spawn paths, freezes core+parent guards and binds GO', async () => {
@@ -254,7 +321,7 @@ test('liveness rereads the final admitted worker AFTER supervisor death, not the
   const qualified = qualifyLinuxRuntime(join(root, 'liveness-reread'));
   const record = { ...scope, schema: LINUX_OWNERSHIP_SCHEMA, platform: 'linux', realmId: qualified.realmId,
     supervisor: firstData.identity, supervisorGeneration: 1, endpoint: '/tmp/native-reread',
-    worker: null, guardPolicy: LINUX_GUARD_POLICY, phase: 'admitting' };
+    worker: null, workerAttempt: null, socketIdentity: null, guardPolicy: LINUX_GUARD_POLICY, phase: 'admitting' };
   try {
     for (const oldWorker of [null, { ...firstData.identity, generation: 'e'.repeat(32) }]) {
       writePrivateLinuxRecord(join(qualified.runtimeDirectory, 'linux-ownership'), { ...record, worker: oldWorker }, 4096);
@@ -336,7 +403,9 @@ test('direct launch founder-death matrix: no C before publication; buffered C ma
     try {
       await stopIdentity(founderIdentity); await founder.exited;
       if (boundary === 'committed') {
-        expect((await waitRecord(qualified.runtimeDirectory, 'commit-observed')).model).toBe(false);
+        const observation=await waitRecord(qualified.runtimeDirectory, 'commit-observed');
+        expect(observation.model).toBe(false);
+        expect(observation.launchInput).toBe('closed');
         expect(custody.modelOwnerLiveness()).toBe('alive');
         const lease = custody.acquireLease(); expect(lease.status).toBe('held');
         if (lease.status === 'held') {
@@ -361,7 +430,7 @@ test('direct launch founder-death matrix: no C before publication; buffered C ma
   }
 }, 15000);
 
-test('actual guarded-child adoption publishes identity before GO, refuses live overwrite, retires irreversibly while supervisor stays alive', async () => {
+test('actual guarded-child common-wrapper admission publishes identity before GO, clears attempt, refuses live overwrite and retires irreversibly', async () => {
   const qualified = qualifyLinuxRuntime(join(root, 'adoption'));
   const custody = new LinuxCustody(qualified.runtimeDirectory), lease = custody.acquireLease();
   expect(lease.status).toBe('held');
@@ -378,6 +447,7 @@ test('actual guarded-child adoption publishes identity before GO, refuses live o
     expect(result).toMatchObject({ adopted: true, secondLive: false, before: false, killed: true, after: true, late: false,
       certificate: { phase: 'retired', worker: null } });
     expect(parseLinuxWorkerRelease(JSON.stringify(result.release))).not.toBeNull();
+    expect(result.attemptAfterAdmission).toBeNull();
     const stillAlive = LinuxProcessReference.capture(scope, owner.identity);
     expect(stillAlive.status).toBe('live');
     if (stillAlive.status === 'live') stillAlive.reference.close();
@@ -388,7 +458,10 @@ test('actual guarded-child adoption publishes identity before GO, refuses live o
 
 test('private Unix endpoint has Linux UID/mode facts, echoes through the real socket, and never removes a preexisting pathname', async () => {
   const qualified = qualifyLinuxRuntime(join(root, 'channel'));
-  const channel = new LinuxChannel(new LinuxCustody(qualified.runtimeDirectory), {}, process.cwd());
+  // The ordinary /tmp fallback is short; process.cwd() may itself exceed the
+  // socket budget in a deep owned checkout. Do not weaken the product's cap.
+  const channel = new LinuxChannel(new LinuxCustody(qualified.runtimeDirectory), {}, '/tmp');
+  writePrivateLinuxRecord(join(channel.directory, 'test-owner'), { owner: 'cp093-b-integration', purpose: 'native channel fixture' }, 1024);
   const name = channel.freshEndpointName();
   const endpoint = await channel.createEndpoint(name, socket => {
     socket.once('data', bytes => socket.end(bytes));
@@ -409,3 +482,101 @@ test('private Unix endpoint has Linux UID/mode facts, echoes through the real so
   await expect(channel.createEndpoint(occupied, () => {})).rejects.toThrow('linux_endpoint_occupied');
   expect(readFileSync(occupied, 'utf8')).toBe('do-not-remove');
 });
+
+test('startup sidecar matches the durable attempt, not merely the supervisor; stale/malformed/late observations stay generic', async () => {
+  const directory=qualifyLinuxRuntime(join(root,'sidecar')).runtimeDirectory, custody=new LinuxCustody(directory);
+  const endpoint=new LinuxChannel(custody).freshEndpointName();
+  writePrivateLinuxRecord(join(directory,'linux-ownership'),{...scope,schema:LINUX_OWNERSHIP_SCHEMA,platform:'linux',realmId:custody.realmId,
+    supervisor:self,supervisorGeneration:1,endpoint,worker:null,workerAttempt:null,socketIdentity:null,
+    guardPolicy:LINUX_GUARD_POLICY,phase:'admitting'},4096);
+  writeEndpoint(directory,endpoint);writeGenerations(directory,{...initialGenerations(),generationsOpened:1});
+  const a=spawn('unguarded'), ai=(await firstLine(a)).identity, b=spawn('unguarded'), bi=(await firstLine(b)).identity;
+  const refusal=(worker:any)=>({...scope,schema:'sams.broker.linux-guard/1',type:'refused',pid:worker.pid,startTicks:worker.startTicks,
+    parent:self,cause:'linux_worker_sandbox_unavailable',stage:'filter_install',retryable:true});
+  const file=join(directory,'linux-startup');
+  custody.beginWorkerAttempt(ai.pid,'a'.repeat(32));custody.recordWorkerRefusal(ai.pid,'a'.repeat(32),refusal(ai));
+  const stale=JSON.parse(readPrivateLinuxRecord(file,2048)!);
+  expect(custody.readStartupDetail()?.cause).toBe('linux_worker_sandbox_unavailable');
+  custody.beginWorkerAttempt(bi.pid,'b'.repeat(32));
+  // Seed a failed clear: A's valid bytes survive after B began. No reliance on deletion.
+  writePrivateLinuxRecord(file,stale,2048);expect(custody.readStartupDetail()).toBeNull();
+  custody.recordWorkerRefusal(bi.pid,'b'.repeat(32),refusal(bi));
+  const good=JSON.parse(readPrivateLinuxRecord(file,2048)!);
+  expect(custody.readStartupDetail()?.retryable).toBe(true);
+  // Actual client failure-time consumer, with only network discovery/wait
+  // stubbed. A fresh borrower never enters heavy loadPlatform/preflight here.
+  const profile=buildComparedCore({model:'test-model',modelArtifactManifest:'sha256:test',tokenizerArtifactManifest:'sha256:test',
+    queryPrefix:'search_query: ',documentPrefix:'search_document: ',pooling:'mean',normalize:true,dimensions:768,
+    dtype:'q8',executionProvider:'cpu',transformersVersion:'4.0.1',onnxruntimeVersion:'1.24.3',os:'linux',arch:'x64'});
+  const client=new BrokerClient({runtimeDirectory:directory,expectedProfile:profile},{
+    connect:async()=>{throw new Error('network path stubbed');},nowMs:()=>Date.now(),availability:new AvailabilitySeam(),
+    autoStart:{supervisorEntry:'/owned/supervisor.ts',workerEntry:'/owned/worker.ts',cacheRoot:'/owned/models',buildIdentity:'test',
+      executionProvider:'cpu',lockWaitMs:1,startWaitMs:1,failureBound:{threshold:5,windowMs:600000,cooldownMs:300000}}});
+  const seam=client as any;
+  seam.discoverOnce=async()=>({status:'not_ready',health:{state:'starting'}});
+  seam.awaitStartedSupervisor=async()=>({status:'not_ready',health:{state:'starting'}});
+  expect((await seam.establishOnce()).status).toBe('refused');
+  expect(client.startup_detail?.cause).toBe('linux_worker_sandbox_unavailable');
+  writeFileSync(file,'{',{mode:0o600});
+  expect((await seam.establishOnce()).status).toBe('refused');expect(client.startup_detail).toBeUndefined();
+  writePrivateLinuxRecord(file,good,2048);
+  const variants=[{worker:{...good.worker,pid:good.worker.pid+1}},{worker:{...good.worker,startTicks:(BigInt(good.worker.startTicks)+1n).toString()}},
+    {worker:{...good.worker,generation:'c'.repeat(32)}},{bootId:'00000000-0000-0000-0000-000000000000'},
+    {uid:scope.uid+1},{pidNamespace:{...scope.pidNamespace,inode:(BigInt(scope.pidNamespace.inode)+1n).toString()}},
+    {realmId:'0'.repeat(64)},{supervisorGeneration:2},{endpoint:'/tmp/b-'+ 'd'.repeat(32)+'.sock'},
+    {cause:'invented'},{stage:'invented'},{retryable:'true'},{extra:true}];
+  for(const changed of variants){writePrivateLinuxRecord(file,{...good,...changed},2048);expect(custody.readStartupDetail()).toBeNull();}
+  writePrivateLinuxRecord(file,good,2048);
+  const before=readFileSync(file,'utf8');
+  custody.recordWorkerRefusal(ai.pid,'a'.repeat(32),refusal(ai));expect(readFileSync(file,'utf8')).toBe(before);
+  class ChangedAfterRead extends LinuxCustody {
+    reads=0;
+    override readOwnership(){const prior=super.readOwnership();if(++this.reads===1 && prior.status==='ok')
+      writePrivateLinuxRecord(join(directory,'linux-ownership'),{...prior.record,workerAttempt:{...good.worker,generation:'e'.repeat(32)}},4096);
+      return prior;}
+  }
+  expect(new ChangedAfterRead(directory).readStartupDetail()).toBeNull();
+  for(const raw of ['{','x'.repeat(2049)]){writeFileSync(file,raw,{mode:0o600});expect(custody.readStartupDetail()).toBeNull();}
+  writePrivateLinuxRecord(file,good,4096);chmodSync(file,0o644);expect(custody.readStartupDetail()).toBeNull();chmodSync(file,0o600);
+  unlinkSync(file);expect(custody.readStartupDetail()).toBeNull();
+  symlinkSync(join(directory,'linux-ownership'),file);expect(custody.readStartupDetail()).toBeNull();unlinkSync(file);
+  expect(custody.retire()).toBe(true);
+  custody.recordWorkerRefusal(bi.pid,'b'.repeat(32),refusal(bi));expect(readPrivateLinuxRecord(file,2048)).toBeNull();
+  await stopIdentity(ai);await stopIdentity(bi);
+});
+
+for(const handed of [false,true]) test(`dead socket cleanup is generation/inode-bound under real common election; handed lease=${handed}`,async()=>{
+  const directory=qualifyLinuxRuntime(join(root,`socket-clean-${handed}`)).runtimeDirectory;
+  const custody=new LinuxCustody(directory), channel=new LinuxChannel(custody), endpoint=channel.freshEndpointName();
+  writePrivateLinuxRecord(join(channel.directory,'test-owner'),{owner:'cp093-b-integration',purpose:'dead socket'},1024);
+  const owner=await custody.spawnSupervisor({executablePath:process.execPath,arguments:['--no-env-file',fixture,'socket-owner',directory],
+    workingDirectory:directory,environment:{...process.env} as Record<string,string>},{endpoint,supervisorGeneration:1});
+  try{
+    const bound=await waitRecord(directory,'socket-ready');expect(bound.identity).toBeDefined();
+    expect(custody.modelOwnerProof()).toBeNull();
+    expect(lstatSync(endpoint).isSocket()).toBe(true);
+    await stopIdentity(owner.identity);
+    const proof=custody.modelOwnerProof()!;expect(proof).not.toBeNull();
+    expect(custody.cleanupProvedDeadSocket({...proof,ownershipDigest:'not-the-owner'})).toBe(false);
+    expect(lstatSync(endpoint).isSocket()).toBe(true);
+    writeEndpoint(directory,endpoint);writeGenerations(directory,{...initialGenerations(),generationsOpened:1});
+    const lock=createCustodyElectionLock(custody), held=handed?await lock.tryAcquire(directory,1000):undefined;
+    let spawned=0,cleaned=0;
+    try{
+      const result=await elect({runtimeDirectory:directory,executionProvider:'cpu',lockWaitMs:1000,
+        ...(held?{heldLock:held,modelOwnerProof:custody.modelOwnerProof()!}:{})},{lock,
+        liveness:{recordedSupervisor:async()=>({liveness:'dead',detail:'native exact-owner proof'})},
+        validateModelOwnerProof:p=>custody.validateModelOwnerProof(p),beforeIssue:()=>{
+          expect(custody.cleanupProvedDeadSocket(custody.modelOwnerProof()!)).toBe(true);cleaned++;},
+        freshEndpoint:()=>channel.freshEndpointName(),spawn:async()=>{spawned++;},nowMs:()=>Date.now(),
+        failureBound:{threshold:5,windowMs:600000,cooldownMs:300000}});
+      expect(result.status).toBe('elected');expect(cleaned).toBe(1);expect(spawned).toBe(1);
+      expect(()=>lstatSync(endpoint)).toThrow();
+      // Same pathname after cleanup is not the dead listener's inode. A stale
+      // proof must preserve this new live socket, not just its random name.
+      const replacement=await channel.createEndpoint(endpoint,s=>s.destroy());
+      try{expect(custody.cleanupProvedDeadSocket(proof)).toBe(false);expect(lstatSync(endpoint).isSocket()).toBe(true);}
+      finally{await replacement.close();}
+    }finally{await held?.release();}
+  }finally{owner.dispose();await stopIdentity(owner.identity);}
+},15000);
