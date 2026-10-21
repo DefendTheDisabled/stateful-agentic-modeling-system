@@ -20,8 +20,9 @@ const warmMs: number[] = [];
 let warmVector = '';
 for (let i = 0; i < 20; i++) {
   const start = performance.now();
-  warmVector = bytes(await provider.embedDocument('A single accessible route remains available.'));
+  const value = await provider.embedDocument('A single accessible route remains available.');
   warmMs.push(performance.now() - start);
+  warmVector = bytes(value); // match the broker sample: serialization is outside the timed call
 }
 console.log(JSON.stringify({ schema: 'cp093.cpu-oracle/1', activeDevice: provider.activeDevice,
   scalar, query, batch, singleton, warm: { text: 'A single accessible route remains available.', warmMs, vector: warmVector,
