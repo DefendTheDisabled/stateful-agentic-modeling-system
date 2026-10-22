@@ -25,7 +25,7 @@
 
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as zlib from 'node:zlib';
@@ -63,6 +63,11 @@ import { createOpenCodeTools, type ToolRegistrationDeps } from '../../src/plugin
 import { SessionManager } from '../../src/plugin/session.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import * as federationSelection from '../../src/plugin/federation-selection.js';
+import { openDatabase } from '../../src/core/database.js';
+import { shutdownPlugin } from '../../src/plugin/index.js';
+import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { initializeTestPlugin } from '../fixtures/plugin-test-helpers.js';
+import { getCurrentIsolationLayout } from '../isolation/harness.js';
 import type { BusyBackoff, SliceController } from '../../src/session/background-slice.js';
 import { runGoneLegacyCleanup } from '../../scripts/session-scope-legacy.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
@@ -528,6 +533,103 @@ describe('migration 16 counts as E only under its own name', () => {
       expect(catalogShape(none)).toBe('present');
       expect(cursor(none)).toBeNull(); // the one reset for the changed domain
     } finally { none.close(); }
+  });
+});
+
+// ─── M-E5 / S-E3 (confirmation 2): the refusal comes before B1's destructive work ─────
+
+describe('audit M-E5: a foreign stamp at 16 is refused before B1 drops, deletes or resets anything', () => {
+  const FOREIGN = 'cp093_c1_embedding_profiles';
+  const metaOf = (db: Database, key: string) =>
+    db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get(key)?.value ?? null;
+  const tableSet = (db: Database) =>
+    new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(r => r.name));
+
+  /**
+   * The auditor's paired fixture, on disk at the plugin's path: a current database whose keyword
+   * index table is missing (as after a restore) while one cached text row and cursor 42 survive;
+   * slot 16 stamped `stamp` (or, `null`, an older database: no stamp 16 and no catalog).
+   */
+  function projectWithSlot(stamp: string | null): { projectPath: string; dbPath: string } {
+    const projectPath = join(getCurrentIsolationLayout().workspace, `cp094-me5-${crypto.randomUUID().slice(0, 8)}`);
+    mkdirSync(join(projectPath, '.state'), { recursive: true });
+    const dbPath = join(projectPath, '.state', 'sams.db');
+    const db = openDatabase(dbPath);
+    try {
+      expect(initializeProjectDatabase(db).migrationResult.success).toBe(true);
+      db.exec(`INSERT INTO session_message_embeddings (session_id, message_index, chunk_index, role, content_hash, embedding_status)
+               VALUES ('ses_cached', 0, 0, 'user', 'h', 'skipped')`);
+      db.exec('DROP TABLE session_content_fts');
+      db.prepare("INSERT OR REPLACE INTO project_meta (key, value) VALUES (?, '42')").run(SESSION_EMBEDDING_CURSOR_KEY);
+      db.prepare('DELETE FROM schema_migrations WHERE version = ?').run(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION);
+      if (stamp) db.prepare('INSERT INTO schema_migrations (version, name) VALUES (?, ?)').run(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION, stamp);
+      else db.exec('DROP TABLE session_index_directories');
+    } finally { db.close(); }
+    return { projectPath, dbPath };
+  }
+  const start = (projectPath: string) => initializeTestPlugin({ projectPath, embeddingProvider: new MockEmbeddingProvider() });
+
+  test('through the real startup order, the database another build migrated is left exactly as it was', () => {
+    const { projectPath, dbPath } = projectWithSlot(FOREIGN);
+    let error: unknown;
+    try { shutdownPlugin(start(projectPath)); } catch (e) { error = e; }
+    expect(String(error)).toContain('MIGRATION_SLOT_CONFLICT');
+    const db = new Database(dbPath, { readonly: true });
+    try {
+      expect(db.query('SELECT COUNT(*) AS c FROM session_message_embeddings').get()).toEqual({ c: 1 }); // cached row kept
+      expect(metaOf(db, SESSION_EMBEDDING_CURSOR_KEY)).toBe('42'); // no cursor reset
+      expect(tableSet(db).has('session_content_fts')).toBe(false); // nothing re-created either
+      expect(db.query('SELECT name FROM schema_migrations WHERE version = ?').get(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION))
+        .toEqual({ name: FOREIGN });
+    } finally { db.close(); }
+  });
+
+  test('S-E3: the refusal names the owner and safe recovery, never editing the stamp', () => {
+    const { projectPath } = projectWithSlot(FOREIGN);
+    let message = '';
+    try { shutdownPlugin(start(projectPath)); } catch (e) { message = String(e); }
+    expect(message).toContain(`stamped '${FOREIGN}'`);
+    expect(message).toContain("'cp093_...' is CP-stm-093");
+    expect(message).toContain('open this project with that build');
+    expect(message).toContain('restore its database from a backup taken before that build first opened it');
+    expect(message).toContain('Do not rename or delete schema_migrations rows');
+    expect(message).toContain("stop and ask the project's lead");
+    expect(message).toContain('Nothing was changed');
+  });
+
+  test('B1 itself refuses, and rechecks under its write lock', () => {
+    const { dbPath } = projectWithSlot(FOREIGN);
+    const db = new Database(dbPath);
+    try {
+      // The stamp appears only after B1's first look: the under-lock recheck still refuses.
+      db.prepare('DELETE FROM schema_migrations WHERE version = ?').run(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION);
+      const late = ensureIndexTables(db, {
+        vecLoaded: false,
+        beforeLock: () => {
+          const other = new Database(dbPath);
+          try { other.prepare('INSERT INTO schema_migrations (version, name) VALUES (?, ?)').run(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION, FOREIGN); }
+          finally { other.close(); }
+        },
+      });
+      expect(late.outcome as string).toBe('refused');
+      expect(db.query('SELECT COUNT(*) AS c FROM session_message_embeddings').get()).toEqual({ c: 1 });
+      expect(metaOf(db, SESSION_EMBEDDING_CURSOR_KEY)).toBe('42');
+      expect(ensureIndexTables(db, { vecLoaded: false }).outcome as string).toBe('refused'); // first-look refusal
+    } finally { db.close(); }
+  });
+
+  test('CONTROLS: E\'s own stamp and an older database without 16 start normally, B1 rebuilding first', () => {
+    for (const stamp of [SESSION_INDEX_DIRECTORIES_MIGRATION_NAME, null]) {
+      const { projectPath, dbPath } = projectWithSlot(stamp);
+      shutdownPlugin(start(projectPath));
+      const db = new Database(dbPath, { readonly: true });
+      try {
+        expect(tableSet(db).has('session_content_fts')).toBe(true); // B1 rebuilt the incomplete index
+        expect(tableSet(db).has('session_index_directories')).toBe(true);
+        expect(db.query('SELECT name FROM schema_migrations WHERE version = ?').get(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION))
+          .toEqual({ name: SESSION_INDEX_DIRECTORIES_MIGRATION_NAME });
+      } finally { db.close(); }
+    }
   });
 });
 

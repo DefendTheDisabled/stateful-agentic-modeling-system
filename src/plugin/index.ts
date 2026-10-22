@@ -356,6 +356,12 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     samsDebug.warn('plugin', 'Index table check failed; session and file indexing stay unavailable until a later start', {
       error: ensuredIndexes.error,
     });
+  } else if (ensuredIndexes.outcome === 'refused') {
+    // CP-stm-094 audit M-E5: version 16 belongs to another migration; nothing was touched and the
+    // migrations below refuse with the same recovery text.
+    samsDebug.error('plugin', 'Index table check refused: schema slot 16 is stamped by another migration', {
+      error: ensuredIndexes.error,
+    });
   }
   // ─── Run migrations (sets page_size if fresh) ──
   const { migrationResult } = initializeProjectDatabase(db);

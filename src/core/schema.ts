@@ -345,16 +345,37 @@ export const SESSION_INDEX_DIRECTORIES_MIGRATION_NAME = 'cp094_session_index_dir
  * without `schema_migrations` is `absent`.
  */
 export function sessionScopeMigrationStamp(db: Database): 'applied' | 'absent' | 'foreign' {
+  const stamp = sessionScopeSlotStamp(db);
+  if (!stamp) return 'absent';
+  return stamp.name === SESSION_INDEX_DIRECTORIES_MIGRATION_NAME ? 'applied' : 'foreign';
+}
+
+/** The `schema_migrations` row at version 16 (name and applied time), or null. Read-only. */
+export function sessionScopeSlotStamp(db: Database): { name: string; applied_at: string | null } | null {
   const statement = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'");
   let hasTable: boolean;
   try { hasTable = statement.get() !== null; } finally { statement.finalize(); }
-  if (!hasTable) return 'absent';
-  const stamp = db.prepare('SELECT name FROM schema_migrations WHERE version = ?');
+  if (!hasTable) return null;
+  const stamp = db.prepare('SELECT name, applied_at FROM schema_migrations WHERE version = ?');
   try {
-    const row = stamp.get(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION) as { name: string } | null;
-    if (!row) return 'absent';
-    return row.name === SESSION_INDEX_DIRECTORIES_MIGRATION_NAME ? 'applied' : 'foreign';
+    return (stamp.get(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION) as { name: string; applied_at: string | null } | null) ?? null;
   } finally { stamp.finalize(); }
+}
+
+/**
+ * The refusal for a version-16 stamp another migration made (CP-stm-094 audit M-E5/S-E3): what
+ * happened, how to identify the owner, and the safe ways out - never editing the stamp.
+ */
+export function sessionScopeSlotConflictMessage(stamp: { name: string; applied_at: string | null }): string {
+  return `MIGRATION_SLOT_CONFLICT: schema version ${SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION} of this project database is `
+    + `stamped '${stamp.name}' (applied ${stamp.applied_at ?? 'at an unrecorded time'} UTC), but this build defines that version `
+    + `as '${SESSION_INDEX_DIRECTORIES_MIGRATION_NAME}'. Nothing was changed. The stamp's name identifies the build that `
+    + `owns the slot: its prefix names the change proposal (for example 'cp093_...' is CP-stm-093), and that build's `
+    + `src/core/migrations.ts lists the name. Safe ways out: open this project with that build; or close every window `
+    + `of the project and restore its database from a backup taken before that build first opened it (the backup `
+    + `date must be before the applied time above; see /sams-backup-restore). Do not rename or delete schema_migrations `
+    + `rows: the stamp records changes the other build made, and editing it hides them. If neither way out is `
+    + `available, stop and ask the project's lead.`;
 }
 
 export const SESSION_INDEX_DIRECTORIES_DDL = `CREATE TABLE IF NOT EXISTS session_index_directories (
@@ -1004,8 +1025,10 @@ export interface EnsureIndexTablesResult {
    * missing but its retained vector table needs sqlite-vec, absent here; nothing was created.
    * `raced`: missing at the check, present under the lock (another window rebuilt it).
    * `failed`: the transaction failed (e.g. the write lock stayed busy); nothing changed.
+   * `refused`: version 16 is stamped by another migration (CP-stm-094 audit M-E5); nothing was
+   * dropped, deleted or reset, and the migration runner refuses the same slot.
    */
-  outcome: 'present' | 'fresh' | 'recreated' | 'deferred' | 'raced' | 'failed';
+  outcome: 'present' | 'fresh' | 'recreated' | 'deferred' | 'raced' | 'failed' | 'refused';
   created: string[];
   /** Tables of an index left uncreated: its vector table exists and sqlite-vec is not loaded. */
   deferred: string[];
@@ -1068,10 +1091,21 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
     && sessionScopeMigrationStamp(db) === 'applied';
   const failed = (err: unknown): EnsureIndexTablesResult =>
     ({ ...empty(), outcome: 'failed', error: err instanceof Error ? err.message : String(err) });
+  // CP-stm-094 audit M-E5: this runs BEFORE the migrations, which refuse a foreign stamp at 16.
+  // Refuse here first - before any drop, delete or cursor reset - so a database another build
+  // migrated is left exactly as it was; the check is repeated under the write lock below.
+  const foreignStamp = (): EnsureIndexTablesResult | null => {
+    const stamp = sessionScopeSlotStamp(db);
+    return stamp && stamp.name !== SESSION_INDEX_DIRECTORIES_MIGRATION_NAME
+      ? { ...empty(), outcome: 'refused', error: sessionScopeSlotConflictMessage(stamp) }
+      : null;
+  };
 
   try {
     const seen = present();
     if (!seen.has('schema_migrations')) return { ...result, outcome: 'fresh' };
+    const refused = foreignStamp();
+    if (refused) return refused;
     if (!INDEX_UNITS.some(unit => incomplete(seen, unit)) && !catalogMissing(seen)) return result;
     options.beforeLock?.();
     db.exec('BEGIN IMMEDIATE');
@@ -1080,6 +1114,11 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
   }
 
   try {
+    const refusedUnderLock = foreignStamp();
+    if (refusedUnderLock) {
+      db.exec('ROLLBACK');
+      return refusedUnderLock;
+    }
     const names = present();
     const pending = INDEX_UNITS.filter(unit => incomplete(names, unit));
     const restoreCatalog = catalogMissing(names);

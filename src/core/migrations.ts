@@ -20,6 +20,8 @@ import {
   SESSION_INDEX_DIRECTORIES_MIGRATION_NAME,
   SESSION_INDEX_PROGRESS_KEYS,
   applyInjectionLogCarrierSchema,
+  sessionScopeSlotConflictMessage,
+  sessionScopeSlotStamp,
   toStoredDdl,
 } from './schema.js';
 import { setPageSize, loadExtensions } from './database.js';
@@ -974,13 +976,10 @@ export function runMigrations(db: Database): MigrationResult {
   // never reach rule 4 below and would pass as having run E's catalog migration. That slot is
   // bound to its name here, whatever the max version: a foreign stamp refuses the run (typed, no
   // application), exactly as rule 4 does for a pending slot.
-  const sessionScopeSlot = db.query<{ name: string }, [number]>('SELECT name FROM schema_migrations WHERE version = ?')
-    .get(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION);
+  // The message names the owner and the safe recovery (audit S-E3), shared with B1's refusal.
+  const sessionScopeSlot = sessionScopeSlotStamp(db);
   if (sessionScopeSlot && sessionScopeSlot.name !== SESSION_INDEX_DIRECTORIES_MIGRATION_NAME) {
-    const conflict = new MigrationSlotConflictError(
-      SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION, SESSION_INDEX_DIRECTORIES_MIGRATION_NAME, sessionScopeSlot.name,
-    );
-    return { applied, current_version: startVersion, success: false, error: conflict.message };
+    return { applied, current_version: startVersion, success: false, error: sessionScopeSlotConflictMessage(sessionScopeSlot) };
   }
 
   for (const migration of pendingMigrations) {

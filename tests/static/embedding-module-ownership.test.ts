@@ -510,8 +510,10 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // After the CP-093 C1 slot-16 collision (ISC 4431), runMigrations binds slot 16 to its name
     // even when the max version is already past it (a foreign stamp refuses the run). No version,
     // table, index or trigger added. Previous pin f80e1ae4….
+    // That refusal then uses schema.ts's shared slot reader and recovery message (audit M-E5/S-E3).
+    // Previous pin 3ef8a1b8….
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('3ef8a1b8d2888740459bb11a5420033f669b4866e295d7c48bdb26fb7c5a4103');
+      .toBe('de291d3906b2b9018749c204ad38e6d21d0d2c4abe080fd51606f261237fd7d1');
     // NOTE ON WHAT THIS REGEX CAN AND CANNOT SEE — recorded because the arm's title is now
     // narrower than it sounds. `/version:\s*(\d+)/` matches NUMERIC LITERALS only. Both
     // CP-068 and CP-063 declare their slots as named constants (`version:
@@ -553,8 +555,11 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // Then `sessionScopeMigrationStamp` (read-only): B1 re-creates the catalog only for E's own
     // stamp (version 16 AND its name), never for slot 16 stamped by another migration. No table,
     // index or trigger. Previous pin 6a7fae96….
+    // Then (audit M-E5/S-E3) B1 refuses a foreign slot-16 stamp before any drop, delete or reset,
+    // rechecking under its lock (`refused` outcome), with the shared read-only slot reader and
+    // recovery message. No table, index or trigger. Previous pin 4e58d18a….
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('4e58d18adbd526b0266bc488ae6072ea1a6ab01c1c1bc64f58deaa93e1066349');
+      .toBe('03c3cf4a26351113bd411d6912c054ba3fa96edeb23cefa184429326e5811e1f');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {
