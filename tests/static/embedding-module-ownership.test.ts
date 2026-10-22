@@ -507,8 +507,11 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // The 2026-10-21 implementation audit (S-E1) then adds one refusal inside migration 16: an
     // existing catalog with another definition aborts it before the reset (import of the
     // table-definition comparison). No version, table, index or trigger added. Previous pin 697087f7….
+    // After the CP-093 C1 slot-16 collision (ISC 4431), runMigrations binds slot 16 to its name
+    // even when the max version is already past it (a foreign stamp refuses the run). No version,
+    // table, index or trigger added. Previous pin f80e1ae4….
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('f80e1ae446ac3f09b5dc17bfffdde1bfed0ab8e7e13385ad1f22c301e237aa32');
+      .toBe('3ef8a1b8d2888740459bb11a5420033f669b4866e295d7c48bdb26fb7c5a4103');
     // NOTE ON WHAT THIS REGEX CAN AND CANNOT SEE — recorded because the arm's title is now
     // narrower than it sounds. `/version:\s*(\d+)/` matches NUMERIC LITERALS only. Both
     // CP-068 and CP-063 declare their slots as named constants (`version:
@@ -547,8 +550,11 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // authority: `session_index_directories` (session_id, directory_key, source_key; STRICT), its
     // DDL constant and migration-16 identity, its EXPECTED_TABLES entry and B1's re-creation of an
     // absent catalog. No index or trigger. Previous pin cad8a465….
+    // Then `sessionScopeMigrationStamp` (read-only): B1 re-creates the catalog only for E's own
+    // stamp (version 16 AND its name), never for slot 16 stamped by another migration. No table,
+    // index or trigger. Previous pin 6a7fae96….
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('6a7fae96099af35b3bf1a5e2d5cd46f12a86757d030deabd44524ce5049223fa');
+      .toBe('4e58d18adbd526b0266bc488ae6072ea1a6ab01c1c1bc64f58deaa93e1066349');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {

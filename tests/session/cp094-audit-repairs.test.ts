@@ -53,7 +53,8 @@ import {
   retagSessionSource,
   SessionOwnership,
 } from '../../src/session/session-directory.js';
-import { SESSION_INDEX_DIRECTORIES_DDL, SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION } from '../../src/core/schema.js';
+import { ensureIndexTables, SESSION_INDEX_DIRECTORIES_DDL, SESSION_INDEX_DIRECTORIES_MIGRATION_NAME, SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION } from '../../src/core/schema.js';
+import * as schemaModule from '../../src/core/schema.js';
 import { initializeProjectDatabase, runMigrations } from '../../src/core/migrations.js';
 import { loadExtensions } from '../../src/core/database.js';
 import { evaluateProjectBackupTriggers, getDefaultBackupConfig, performBackup } from '../../src/lifecycle/backup.js';
@@ -460,6 +461,73 @@ describe('audit M-E4: current-project session_list takes the indexer\'s tenure d
     try {
       expect(await h.list()).toEqual([...expected]);
     } finally { h.close(); }
+  });
+});
+
+// ─── Slot 16 bound to its name (CP-093 C1 collision, ISC 4431) ─────
+
+describe('migration 16 counts as E only under its own name', () => {
+  const FOREIGN = 'cp093_c1_embedding_profiles'; // C1's former slot-16 claim, a stand-in name
+  const schemaMod = schemaModule as Record<string, unknown>;
+  const stampOf = (db: Database): string =>
+    (schemaMod.sessionScopeMigrationStamp as ((d: Database) => string) | undefined)?.(db) ?? 'no-helper';
+  const hasCatalog = (db: Database) =>
+    db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_index_directories'").get() !== null;
+
+  /** A current database, then: E's catalog and stamp removed, and slot 16 restamped `name`. */
+  function stampedSixteen(name: string | null): Database {
+    const db = new Database(':memory:');
+    expect(initializeProjectDatabase(db).migrationResult.success).toBe(true);
+    db.exec('DROP TABLE session_index_directories');
+    db.prepare('DELETE FROM schema_migrations WHERE version = ?').run(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION);
+    if (name) db.prepare('INSERT INTO schema_migrations (version, name) VALUES (?, ?)').run(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION, name);
+    db.prepare("INSERT OR REPLACE INTO project_meta (key, value) VALUES (?, '42')").run(SESSION_EMBEDDING_CURSOR_KEY);
+    return db;
+  }
+
+  test('a database stamped 16 by another migration is not E-complete: no catalog re-creation, the run is refused', () => {
+    const db = stampedSixteen(FOREIGN);
+    try {
+      // B1 (before migrations) must not read the foreign stamp as "E ran, catalog lost".
+      const b1 = ensureIndexTables(db, { vecLoaded: false });
+      expect(b1.created).not.toContain('session_index_directories');
+      expect(hasCatalog(db)).toBe(false);
+      // The runner never reaches slot 16 by version (max is already 16); it must still refuse it.
+      const run = runMigrations(db);
+      expect(run.success).toBe(false);
+      expect(run.error).toContain('MIGRATION_SLOT_CONFLICT');
+      expect(run.error).toContain(FOREIGN);
+      expect(db.query('SELECT name FROM schema_migrations WHERE version = ?').get(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION))
+        .toEqual({ name: FOREIGN }); // stamp untouched
+      expect(cursor(db)).toBe('42'); // E's cursor reset did not run
+      expect(catalogShape(db)).toBe('missing'); // search/list/status: an error, never unscoped
+    } finally { db.close(); }
+  });
+
+  test('the stamp is read by version AND name: applied, foreign, absent', () => {
+    for (const [name, expected] of [[SESSION_INDEX_DIRECTORIES_MIGRATION_NAME, 'applied'], [FOREIGN, 'foreign'], [null, 'absent']] as const) {
+      const db = stampedSixteen(name);
+      try { expect(stampOf(db)).toBe(expected); } finally { db.close(); }
+    }
+  });
+
+  test('CONTROLS: E\'s own stamp with the catalog lost is restored by B1; no stamp is migrated normally', () => {
+    const own = stampedSixteen(SESSION_INDEX_DIRECTORIES_MIGRATION_NAME);
+    try {
+      expect(ensureIndexTables(own, { vecLoaded: false }).created).toContain('session_index_directories');
+      expect(catalogShape(own)).toBe('present');
+      expect(runMigrations(own).success).toBe(true);
+      expect(cursor(own)).toBe('42'); // already applied: no second reset
+    } finally { own.close(); }
+    const none = stampedSixteen(null);
+    try {
+      expect(ensureIndexTables(none, { vecLoaded: false }).created).not.toContain('session_index_directories');
+      const run = runMigrations(none);
+      expect(run.success).toBe(true);
+      expect(run.applied).toEqual([SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION]);
+      expect(catalogShape(none)).toBe('present');
+      expect(cursor(none)).toBeNull(); // the one reset for the changed domain
+    } finally { none.close(); }
   });
 });
 

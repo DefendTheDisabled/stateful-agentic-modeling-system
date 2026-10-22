@@ -969,6 +969,20 @@ export function runMigrations(db: Database): MigrationResult {
   const startVersion = getCurrentVersion(db);
   const pendingMigrations = MIGRATIONS.filter(m => m.version > startVersion);
 
+  // CP-stm-094 E (2026-10-21, after the CP-093 C1 slot-16 collision): the pending list is chosen
+  // by version only, so a database stamped 16 by another migration - and therefore past it - would
+  // never reach rule 4 below and would pass as having run E's catalog migration. That slot is
+  // bound to its name here, whatever the max version: a foreign stamp refuses the run (typed, no
+  // application), exactly as rule 4 does for a pending slot.
+  const sessionScopeSlot = db.query<{ name: string }, [number]>('SELECT name FROM schema_migrations WHERE version = ?')
+    .get(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION);
+  if (sessionScopeSlot && sessionScopeSlot.name !== SESSION_INDEX_DIRECTORIES_MIGRATION_NAME) {
+    const conflict = new MigrationSlotConflictError(
+      SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION, SESSION_INDEX_DIRECTORIES_MIGRATION_NAME, sessionScopeSlot.name,
+    );
+    return { applied, current_version: startVersion, success: false, error: conflict.message };
+  }
+
   for (const migration of pendingMigrations) {
     let inTransaction = false;
     let failure: string | null = null;

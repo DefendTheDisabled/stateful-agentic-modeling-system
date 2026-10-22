@@ -338,6 +338,25 @@ CREATE INDEX IF NOT EXISTS idx_session_msg_session ON session_message_embeddings
 export const SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION = 16;
 export const SESSION_INDEX_DIRECTORIES_MIGRATION_NAME = 'cp094_session_index_directories';
 
+/**
+ * Whether this database ran CP-stm-094 E's catalog migration, by version AND name: `applied`
+ * (stamped 16 as `cp094_session_index_directories`), `absent` (no stamp 16), or `foreign` (16
+ * stamped by another migration - not E, whatever the max version says). Read-only; a database
+ * without `schema_migrations` is `absent`.
+ */
+export function sessionScopeMigrationStamp(db: Database): 'applied' | 'absent' | 'foreign' {
+  const statement = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'");
+  let hasTable: boolean;
+  try { hasTable = statement.get() !== null; } finally { statement.finalize(); }
+  if (!hasTable) return 'absent';
+  const stamp = db.prepare('SELECT name FROM schema_migrations WHERE version = ?');
+  try {
+    const row = stamp.get(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION) as { name: string } | null;
+    if (!row) return 'absent';
+    return row.name === SESSION_INDEX_DIRECTORIES_MIGRATION_NAME ? 'applied' : 'foreign';
+  } finally { stamp.finalize(); }
+}
+
 export const SESSION_INDEX_DIRECTORIES_DDL = `CREATE TABLE IF NOT EXISTS session_index_directories (
     session_id TEXT PRIMARY KEY,
     directory_key TEXT,
@@ -1042,10 +1061,11 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
   ).all().map(row => row.name));
   const incomplete = (names: Set<string>, unit: IndexUnit): boolean => unit.tables.some(table => !names.has(table));
   // CP-stm-094 E3.5: a database stamped with the catalog migration whose catalog table is gone gets
-  // an empty one back (its sessions are then reclassified); chunks and vector ownership stay.
+  // an empty one back (its sessions are then reclassified); chunks and vector ownership stay. The
+  // stamp counts only under its own NAME: version 16 stamped by another migration is not E's, and
+  // the migration runner refuses that slot (sessionScopeMigrationStamp).
   const catalogMissing = (names: Set<string>): boolean => !names.has('session_index_directories')
-    && db.query<{ ok: number }, [number]>('SELECT 1 AS ok FROM schema_migrations WHERE version = ?')
-      .get(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION) !== null;
+    && sessionScopeMigrationStamp(db) === 'applied';
   const failed = (err: unknown): EnsureIndexTablesResult =>
     ({ ...empty(), outcome: 'failed', error: err instanceof Error ? err.message : String(err) });
 
