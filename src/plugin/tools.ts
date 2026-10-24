@@ -1117,8 +1117,14 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     execute: async (args, ctx) => {
       try {
         const sessionContext = resolveSessionContext(deps, ctx);
+        // The host's parent session is this state-manager session's director (CP-stm-104 §3.6 binding); unknown without the host store.
+        let directorSession: string | null = null;
+        try {
+          directorSession = deps.sessionDb?.query<{ parent_id: string | null }, [string]>('SELECT parent_id FROM session WHERE id = ?')
+            .get(sessionContext.session_id)?.parent_id ?? null;
+        } catch { directorSession = null; }
         const result = executeFinding(deps.db, args as FindingArgs,
-          { session_id: sessionContext.session_id, agent: sessionContext.agent_name ?? ctx.agent ?? 'state-manager' });
+          { session_id: sessionContext.session_id, agent: sessionContext.agent_name ?? ctx.agent ?? 'state-manager', director_session: directorSession });
         return JSON.stringify(result);
       } catch (e: unknown) {
         if (isBusinessError(e)) return JSON.stringify(serializeBusinessError(e));

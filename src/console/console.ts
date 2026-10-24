@@ -10,7 +10,7 @@ import { ownProjectForms, type OwnProjectForms } from '../core/citations.js';
 import { findReplacements } from '../core/replacement.js';
 import { START_FIT_KEY, parseStartFit, samplePointers, sampleHeldCited, type StartFitSample } from '../injection/start-fit.js';
 import { searchObservationProcessCounters } from '../plugin/search-observations.js';
-import { parseNotes, recordState, type FindingNotes } from '../repair/findings.js';
+import { entryByNumber, parseNotes, readWrites, recordState, type FindingNotes } from '../repair/findings.js';
 import { buildQueue } from '../repair/queue.js';
 import { OWNERSHIP_CUE, citingSentences, entryNumber, type StateClass } from '../repair/keys.js';
 import { readFunnel } from './funnel.js';
@@ -21,6 +21,8 @@ export const CONSOLE_MAX_DAYS = 42;
 export const CONSOLE_FULL_PROJECTS = 3;
 export const CONSOLE_PROJECT_MAX_BYTES = 8192;
 const EXAMPLES = 5;
+/** Review lists the audit reads in full, up to this many, with the omitted count beside them (audit F16). */
+const REVIEW_LIST_MAX = 50;
 const DAY_MS = 24 * 3600 * 1000;
 const REFETCH_WINDOW_MS = 30 * 60 * 1000;
 
@@ -165,8 +167,9 @@ function contextFigures(rows: Observation[]) {
 }
 
 function startMetrics(db: Database, days: StartFitSample[], sinceMs: number) {
+  // Audit F1: the record keeps its days newest first.
   const kept = days.filter(d => sqliteMs(d.at) >= sinceMs);
-  const latest = kept.at(-1) ?? null;
+  const latest = kept[0] ?? null;
   const held = latest ? sampleHeldCited(latest) : 'absent';
   const pointers = latest ? samplePointers(latest) : 'absent';
   // H-size: the status entry's size at each sample time, from the change history (CP-091).
@@ -199,6 +202,34 @@ function startMetrics(db: Database, days: StartFitSample[], sinceMs: number) {
   };
 }
 
+/** A review list: every item up to REVIEW_LIST_MAX, then the count left out. */
+function listed(items: string[]): { items: string[]; omitted: number } {
+  return { items: items.slice(0, REVIEW_LIST_MAX), omitted: Math.max(0, items.length - REVIEW_LIST_MAX) };
+}
+
+/** Sentences removed plus added between two texts (a wide write changes more than one). */
+function sentenceChanges(before: string, after: string): number {
+  const split = (s: string) => s.split(/(?<=[.;!?])\s+|\r?\n/).map(x => x.replace(/\s+/g, ' ').trim()).filter(Boolean);
+  const count = (list: string[]) => { const m = new Map<string, number>(); for (const s of list) m.set(s, (m.get(s) ?? 0) + 1); return m; };
+  const b = count(split(before === 'null' ? '' : before)), a = count(split(after));
+  let n = 0;
+  for (const [s, k] of b) n += Math.max(0, k - (a.get(s) ?? 0));
+  for (const [s, k] of a) n += Math.max(0, k - (b.get(s) ?? 0));
+  return n;
+}
+
+/** The first write in the window that removed (repointed or dropped) a citation of `cited` from the unit's field. */
+function removingWrite(db: Database, forms: OwnProjectForms, unitPk: number, cited: string, field: 'content' | 'summary', sinceMs: number): number | null {
+  const column = field === 'summary' ? 'compact_summary' : 'content';
+  const count = (text: string) => citingSentences(text, cited, forms.name, forms.uuid).length;
+  for (const write of readWrites(db, unitPk, sqliteText(sinceMs))) {
+    const change = write.fields.get(column);
+    if (!change || change.old === null) continue;
+    if (count(change.new === 'null' ? '' : change.new) < count(change.old === 'null' ? '' : change.old)) return write.history_id;
+  }
+  return null;
+}
+
 interface Record104 { finding_id: string; state_entry_id: number | null; detected_at: string; notes: FindingNotes | null; raw: boolean }
 
 function readRecords(db: Database): Record104[] {
@@ -220,6 +251,9 @@ function queueHealth(db: Database, forms: OwnProjectForms, records: Record104[],
   const noChangeOnCue: string[] = [];
   const outcomeSessions = new Set<string>();
   const repairs: Array<{ entry: string; at: string; session: string; history_id: number }> = [];
+  // Audit F10: one correction can settle several records; it is verified and counted once, under every origin it served.
+  const rank: Record<Verification, number> = { delivered: 4, valid: 3, pending: 2, unverified: 1, not_computed: 0 };
+  const receipts = new Map<string, { verification: Verification; origins: Set<string> }>();
   for (const record of records) {
     const state = recordState(record.notes);
     if (state.full || state.deferrals >= 3) stuck++;
@@ -240,12 +274,25 @@ function queueHealth(db: Database, forms: OwnProjectForms, records: Record104[],
       if (outcome.outcome === 'deferred') deferrals++;
       outcomeSessions.add(outcome.session);
       if (outcome.repair) {
-        verification[verifyRepair({ db, forms, nowMs }, record.finding_id, record.notes!, outcome)]++;
-        repairs.push({ entry: outcome.repair.entry_id, at: outcome.at, session: outcome.session, history_id: outcome.repair.history_id });
+        const key = `${outcome.repair.entry_id}#${outcome.repair.history_id}`;
+        const verified = verifyRepair({ db, forms, nowMs }, record.finding_id, record.notes!, outcome);
+        const seen = receipts.get(key);
+        if (!seen) {
+          receipts.set(key, { verification: verified, origins: new Set([outcome.origin]) });
+          repairs.push({ entry: outcome.repair.entry_id, at: outcome.at, session: outcome.session, history_id: outcome.repair.history_id });
+        } else {
+          seen.origins.add(outcome.origin);
+          if (rank[verified] > rank[seen.verification]) seen.verification = verified;
+        }
         if (outcome.repair.attribution === 'caller') callerAttributed.push(`${record.finding_id} (${outcome.repair.entry_id})`);
-      } else if (outcome.outcome !== 'deferred') verification.valid++;
-      if (outcome.outcome === 'no_change' && record.finding_id.startsWith('cp104:stale:')) noChangeOnCue.push(record.finding_id);
+      }
+      if (outcome.outcome === 'no_change' && record.finding_id.startsWith('cp104:stale:')) noChangeOnCue.push(`${record.finding_id} ${outcome.at}`);
     }
+  }
+  const byOrigin: Record<string, Record<Verification, number>> = {};
+  for (const { verification: v, origins: set } of receipts.values()) {
+    verification[v]++;
+    for (const origin of set) { byOrigin[origin] ??= { valid: 0, delivered: 0, pending: 0, unverified: 0, not_computed: 0 }; byOrigin[origin][v]++; }
   }
   // (c) ownership pointers over the kept samples, classified now.
   const kept = days.filter(d => sqliteMs(d.at) >= sinceMs);
@@ -274,39 +321,81 @@ function queueHealth(db: Database, forms: OwnProjectForms, records: Record104[],
     const cue = sentences.filter(s => OWNERSHIP_CUE.test(s));
     if (!cue.length) {
       if (sentences.length) { nonCue.push(`${forms.name}:${entryNumber(unitId)} → ${forms.name}:${entryNumber(citedId)}`); continue; }
-      // The citation left the unit: find who removed it from this loop's records.
+      // The citation left the unit: the write that removed it, from the change history; an offer's receipt names it.
       const prefix = stateClass ? `cp104:stale:${entryNumber(citedId)}:${stateClass}:` : null;
       const record = prefix ? records.find(r => r.finding_id.startsWith(prefix) && r.finding_id.endsWith(`@${entryNumber(unitId)}`)) : undefined;
       const repair = record?.notes?.outcomes.findLast(o => o.repair);
-      if (repair?.origin === 'offer') ownership.by_offer++;
-      else if (repair) ownership.by_request_work++;
+      const removal = removingWrite(db, forms, unit.id, entryNumber(citedId), field, sinceMs);
+      if (repair?.origin === 'offer' && (!removal || repair.repair!.history_id === removal)) ownership.by_offer++;
+      else if (removal !== null || repair) ownership.by_request_work++;
       else ownership.unknown++;
       continue;
     }
     ownership.unresolved += cue.length;
   }
   // (d) cost signals: refetches of repaired units within 30 minutes by other sessions; writes beyond the item.
-  let refetches = 0;
-  for (const repair of repairs) {
-    const fromMs = sqliteMs(repair.at);
-    const statement = db.prepare<{ payload_json: string; executor_session_id: string | null }, [number, number]>(
-      `SELECT payload_json, executor_session_id FROM search_observations WHERE kind = 'fetch' AND started_at_ms >= ? AND started_at_ms <= ?`);
-    try {
-      for (const row of statement.all(fromMs, fromMs + REFETCH_WINDOW_MS)) {
-        if (row.executor_session_id === repair.session) continue;
-        try { if ((JSON.parse(row.payload_json).requested ?? []).some((q: any) => typeof q.canonical_id === 'string' && entryNumber(q.canonical_id) === entryNumber(repair.entry))) refetches++; }
-        catch { /* skip */ }
-      }
-    } finally { statement.finalize(); }
+  // A database without the observation table reports the refetch count unknown, not zero.
+  let refetches: number | 'unknown' = 0;
+  try {
+    for (const repair of repairs) {
+      const fromMs = sqliteMs(repair.at);
+      const ids = new Set([forms.canonical, forms.name, ...forms.prefixes].filter(Boolean).map(prefix => `${prefix}:${entryNumber(repair.entry)}`));
+      const statement = db.prepare<{ payload_json: string; executor_session_id: string | null }, [number, number]>(
+        `SELECT payload_json, executor_session_id FROM search_observations WHERE kind = 'fetch' AND started_at_ms >= ? AND started_at_ms <= ?`);
+      try {
+        for (const row of statement.all(fromMs, fromMs + REFETCH_WINDOW_MS)) {
+          if (row.executor_session_id === repair.session) continue;
+          try { if ((JSON.parse(row.payload_json).requested ?? []).some((q: any) => typeof q.canonical_id === 'string' && ids.has(q.canonical_id))) refetches = (refetches as number) + 1; }
+          catch { /* skip */ }
+        }
+      } finally { statement.finalize(); }
+    }
+  } catch { refetches = 'unknown'; }
+  // Writes attributed to an offer-origin state-manager session itself, in the window, to entries other than the item's
+  // unit (the item's write and its summary write are the item). Request work the session did as its own is counted too:
+  // the review audit separates it.
+  const offerSessions = new Map<string, Set<number>>();
+  for (const r of records) for (const o of r.notes?.outcomes ?? []) {
+    if (o.origin !== 'offer' || sqliteMs(o.at) < sinceMs || r.state_entry_id === null) continue;
+    if (!offerSessions.has(o.session)) offerSessions.set(o.session, new Set());
+    offerSessions.get(o.session)!.add(r.state_entry_id);
   }
-  const offerSessions = [...new Set(records.flatMap(r => (r.notes?.outcomes ?? []).filter(o => o.origin === 'offer' && sqliteMs(o.at) >= sinceMs).map(o => ({ session: o.session, item: r.finding_id, history: o.repair?.history_id ?? null }))).map(o => JSON.stringify(o)))].map(s => JSON.parse(s));
   let beyond = 0;
-  for (const offer of offerSessions) {
-    const statement = db.prepare<{ n: number }, [string]>(
-      `SELECT COUNT(DISTINCT state_entry_id || '@' || created_at) AS n FROM state_history WHERE session_id = ?`);
-    try { const writes = statement.get(offer.session)?.n ?? 0; beyond += Math.max(0, writes - (offer.history ? 1 : 0)); } finally { statement.finalize(); }
+  for (const [session, units] of offerSessions) {
+    const statement = db.prepare<{ state_entry_id: number; created_at: string }, [string, string]>(
+      `SELECT DISTINCT state_entry_id, created_at FROM state_history WHERE session_id = ? AND created_at >= ?`);
+    try { for (const row of statement.all(session, sqliteText(sinceMs))) if (!units.has(row.state_entry_id)) beyond++; } finally { statement.finalize(); }
   }
-  const latest = kept.at(-1);
+  // (d) own-attributed writes to item units: state-manager writes without caller attribution to a unit carrying a sampled
+  // stale pointer when written, other than recorded item writes — wide content changes and retirements (review figure).
+  const recordedHistory = new Set([...receipts.keys()].map(key => Number(key.slice(key.lastIndexOf('#') + 1))));
+  const ownAttributed: string[] = [];
+  for (const unitId of new Set([...pairs.values()].map(pair => pair[0]))) {
+    const unit = rowsById.get(unitId);
+    if (!unit) continue;
+    for (const write of readWrites(db, unit.id, sqliteText(sinceMs))) {
+      if (write.creation || !isSm(write.actor_id) || write.ids.some(id => recordedHistory.has(id))) continue;
+      const retired = write.fields.has('invalid_at') && write.fields.get('invalid_at')!.new !== 'null';
+      const content = write.fields.get('content');
+      const wide = !!content && sentenceChanges(content.old ?? '', content.new) > 1;
+      if (retired || wide) ownAttributed.push(`${forms.name}:${entryNumber(unitId)} ${write.at} ${retired ? 'retired' : 'wide content write'} (history ${write.history_id})`);
+    }
+  }
+  // (e) misled ratings in the window and the governed writes to their entries within seven days (owner-audit candidates).
+  const misledFollowups: string[] = [];
+  try {
+    const statement = db.prepare<{ id: number; entry_id: string; created_at: string }, [string]>(
+      `SELECT e.id, e.entry_id, f.created_at FROM retrieval_feedback f JOIN state_entries e ON e.id = f.state_entry_id
+        WHERE f.useful_score < 0.1 AND f.created_at >= ? AND ltrim(COALESCE(f.feedback_reason, ''), ' -') LIKE 'misled:%' ORDER BY f.created_at`);
+    let rows: Array<{ id: number; entry_id: string; created_at: string }>;
+    try { rows = statement.all(sqliteText(sinceMs)); } finally { statement.finalize(); }
+    for (const row of rows) {
+      const end = sqliteText(sqliteMs(row.created_at) + 7 * DAY_MS);
+      const writes = readWrites(db, row.id, row.created_at).filter(w => w.at <= end);
+      misledFollowups.push(`${forms.name}:${entryNumber(row.entry_id)} rated ${row.created_at}: ${writes.length} write(s) within 7 days${writes.length ? ` (history ${writes.map(w => w.history_id).join(', ')})` : ''}`);
+    }
+  } catch { misledFollowups.push('unknown: retrieval feedback unreadable'); }
+  const latest = kept[0];
   const smSessions = (() => {
     const statement = db.prepare<{ id: string }, [string]>(`SELECT id FROM sessions WHERE started_at >= ? AND primary_agent LIKE '%state%manager%'`);
     try { return statement.all(sqliteText(sinceMs)).map(r => r.id); } finally { statement.finalize(); }
@@ -315,16 +404,18 @@ function queueHealth(db: Database, forms: OwnProjectForms, records: Record104[],
     items: { eligible: build.candidates.length, by_class: build.candidates.reduce<Record<string, number>>((a, c) => { a[c.kind] = (a[c.kind] ?? 0) + 1; return a; }, {}),
       unknown_by_cause: build.unknown, clipped: build.clipped, sample: build.sample, suspended: !!build.suspended },
     outcomes: { by_outcome: outcomes, by_diagnosis: diagnoses, by_origin: origins, deferrals, stuck, routed, routed_target_revised_since: routedRevised,
-      verification, caller_attributed_repairs: callerAttributed.slice(-EXAMPLES) },
+      verification, verification_by_origin: byOrigin, caller_attributed_repairs: callerAttributed.slice(-EXAMPLES) },
     ownership_pointers: ownership,
-    cost: { refetches_within_30_minutes: refetches, writes_beyond_item_by_offer_sessions: beyond },
+    cost: { refetches_within_30_minutes: refetches, writes_beyond_item_by_offer_sessions: beyond,
+      own_attributed_item_unit_writes: listed(ownAttributed) },
     opportunity: { state_manager_sessions: smSessions.length, sessions_with_outcomes: smSessions.filter(s => outcomeSessions.has(s)).length,
       latest_sample_has_pointers: latest ? typeof samplePointers(latest) === 'object' : 'no sample' },
     switches: { repair_offers: repairOffers, suspended: !!build.suspended },
     audit_frame: {
       sessions_with_outcomes: smSessions.filter(s => outcomeSessions.has(s)).slice(-12),
       sessions_without_outcomes: smSessions.filter(s => !outcomeSessions.has(s)).slice(-6),
-      no_change_on_cue_items: noChangeOnCue.slice(-EXAMPLES), non_cue_redirects: nonCue.slice(0, 10),
+      no_change_on_cue_items: listed(noChangeOnCue), non_cue_redirects: nonCue.slice(0, 10),
+      misled_followups: listed(misledFollowups),
     },
   };
 }
@@ -343,7 +434,14 @@ export function projectConsole(db: Database, deps: { sessionDb?: Database | null
   const search = searchMetrics(observations.rows);
   const fetch = fetchMetrics(db, forms, observations.rows);
   const queue = queueHealth(db, forms, records, days, sinceMs, nowMs, deps.repairOffers ?? 'unknown');
-  const own = (ref: string) => { const m = /^(.+):([1-9][0-9]*)$/.exec(ref); return !!m && [forms.name, forms.uuid, ...forms.prefixes].some(f => f && f.toLowerCase() === m[1].toLowerCase()); };
+  // Audit F15: a written line names a real entry of this project.
+  const exists = new Map<string, boolean>();
+  const own = (ref: string) => {
+    const m = /^(.+):([1-9][0-9]*)$/.exec(ref);
+    if (!m || ![forms.name, forms.uuid, ...forms.prefixes].some(f => f && f.toLowerCase() === m[1].toLowerCase())) return false;
+    if (!exists.has(m[2])) exists.set(m[2], entryByNumber(db, forms, m[2]) !== null);
+    return exists.get(m[2])!;
+  };
   const funnel = readFunnel({ db, hostDb: deps.sessionDb ?? null, sinceMs, ownEntry: own });
   const versions = observations.rows.reduce<Record<string, number>>((a, r) => { const k = `v${r.version}/${r.payload?.surface ?? 'native'}`; a[k] = (a[k] ?? 0) + 1; return a; }, {});
   const counters = { ...searchObservationProcessCounters };
@@ -351,11 +449,11 @@ export function projectConsole(db: Database, deps: { sessionDb?: Database | null
     project: forms.name,
     headline: [
       `H-stale: ${typeof starts.h_stale === 'object' && 'held_cited_not_current' in starts.h_stale ? JSON.stringify((starts.h_stale as any).held_cited_not_current?.citations ?? (starts.h_stale as any).held_cited_not_current) : 'no sample'} marked citations in the latest start; redirects ${typeof starts.h_stale === 'object' && 'redirects' in starts.h_stale ? (starts.h_stale as any).redirects : 'unknown'}`,
-      `H-size: status ${starts.h_size.days.at(-1)?.status_tokens ?? 'unknown'} tokens at the latest sample`,
+      `H-size: status ${starts.h_size.days[0]?.status_tokens ?? 'unknown'} tokens at the latest sample`,
       `Q-empty: ${search.q_empty.count} of ${search.v2_searches} v2 searches (${search.q_empty.roots} roots); Q-hidden at risk ${search.q_hidden.rows_at_risk} rows, deferred ${search.q_hidden.deferred_rows}`,
       `F-stale: ${fetch.f_stale.requested_ids} requested IDs not current at fetch (${fetch.f_stale.roots} roots)`,
       `Queue: eligible ${queue.items.eligible}, routed ${queue.outcomes.routed}, stuck ${queue.outcomes.stuck}, offers ${queue.switches.suspended ? 'suspended' : queue.switches.repair_offers === false ? 'off' : queue.switches.repair_offers === true ? 'on' : 'unknown'}`,
-      `SAMS check: written ${funnel.written}, forwarded ${funnel.forwarded}, recorded ${funnel.recorded} (${funnel.state})`,
+      `SAMS check: written ${funnel.written ?? 'unknown'}, forwarded ${funnel.forwarded ?? 'unknown'}, recorded ${funnel.recorded} (${funnel.state})`,
     ],
     window_days: consoleDays,
     starts, search, fetch, queue, funnel, context: contextFigures(observations.rows),
@@ -363,6 +461,14 @@ export function projectConsole(db: Database, deps: { sessionDb?: Database | null
       observations_by_version_and_surface: versions, unreadable_observation_payloads: observations.unreadable,
       process_observation_losses: counters, start_samples_kept: days.length, records_unreadable: records.filter(r => r.raw).length },
   };
+}
+
+/** The first `max` UTF-8 bytes of a text, cut at a character boundary. */
+export function clip(text: string, max: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= max) return text;
+  let out = '';
+  for (const ch of text) { if (Buffer.byteLength(out + ch, 'utf8') > max - 3) break; out += ch; }
+  return out + '...';
 }
 
 /** Fit a body into `maxBytes` by trimming example lists last-first, then dropping detail to the headline. */
@@ -375,7 +481,7 @@ export function fitBody(body: Record<string, any>, maxBytes: number): Record<str
     if (!node || typeof node !== 'object') return;
     for (const [key, value] of Object.entries(node)) {
       if (Array.isArray(value) && (key === 'examples' || key.endsWith('_redirects') || key.startsWith('sessions_') || key.endsWith('_items')
-        || key === 'written' || key === 'not_forwarded' || key === 'caller_attributed_repairs' || key === 'days')) lists.push(value);
+        || key === 'written' || key === 'not_forwarded' || key === 'caller_attributed_repairs' || key === 'days' || key === 'items')) lists.push(value);
       else walk(value);
     }
   };
@@ -389,5 +495,9 @@ export function fitBody(body: Record<string, any>, maxBytes: number): Record<str
     longest.pop(); trimmed++;
   }
   if (size(copy) <= room) return { ...copy, examples_trimmed: trimmed };
-  return { project: body.project, headline: body.headline, window_days: body.window_days, detail: 'omitted: over the output budget', examples_trimmed: trimmed };
+  // Audit F12: the headline-only form is itself held to the budget (each line clipped, then lines dropped).
+  const brief: Record<string, any> = { project: clip(String(body.project), 200), headline: (body.headline as string[] ?? []).map(line => clip(line, 300)),
+    window_days: body.window_days, detail: 'omitted: over the output budget', examples_trimmed: trimmed };
+  while (size(brief) > maxBytes && brief.headline.length) brief.headline.pop();
+  return brief;
 }

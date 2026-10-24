@@ -19,6 +19,8 @@ import { OWNERSHIP_CUE, citingSentences, entryNumber, staleKey, unitRecordId, ty
 import { once } from '../console/sql.js';
 
 export const REPORTS_LIMIT = 10;
+/** Audit F2: the report rows stage 1 reads (oldest first); more are counted unknown (row_cap). */
+export const MAX_REPORT_ROWS = 256;
 export const MAX_UNITS = 32;
 export const MAX_ITEMS = 48;
 export const MAX_ROWS_PER_KEY = 32;
@@ -89,12 +91,17 @@ export function buildQueue(db: Database, options: { now?: number; clock?: () => 
   }
   if (wide.size >= HARM_THRESHOLD) { result.suspended = [...wide.values()]; return finish(); }
 
-  const reportRows = once(db).query<{ finding_id: string; state_entry_id: number | null; detected_at: string; detected_by_agent: string | null; notes: string | null }, []>(
-    `SELECT finding_id, state_entry_id, detected_at, detected_by_agent, notes FROM validation_findings
-      WHERE finding_id >= 'cp104:l1:' AND finding_id < 'cp104:l1;' AND disposition IN ('open', 'deferred')
-      ORDER BY detected_at, id`,
-  ).all();
+  // Audit F2: a report is eligible only with a current target of an active type, judged before the limit. Rows whose
+  // target is retired or gone are read no more (the join), so they cannot hold the allowance.
+  const reportRows = once(db).query<{ finding_id: string; state_entry_id: number; detected_at: string; detected_by_agent: string | null; notes: string | null } & { t: string }, [number]>(
+    `SELECT f.finding_id, f.state_entry_id, f.detected_at, f.detected_by_agent, f.notes, e.type AS t FROM validation_findings f
+       JOIN state_entries e ON e.id = f.state_entry_id AND e.invalid_at IS NULL
+      WHERE f.finding_id >= 'cp104:l1:' AND f.finding_id < 'cp104:l1;' AND f.disposition IN ('open', 'deferred')
+      ORDER BY f.detected_at, f.id LIMIT ?`,
+  ).all(MAX_REPORT_ROWS + 1);
+  if (reportRows.length > MAX_REPORT_ROWS) { reportRows.length = MAX_REPORT_ROWS; unknown('row_cap'); }
   const eligibleReports = reportRows.filter(row => {
+    if (!isActiveEntryType(row.t)) return false;
     const notes = parseNotes(row.notes);
     if (!notes) { unknown('unreadable'); return false; }
     const state = recordState(notes);
@@ -107,13 +114,13 @@ export function buildQueue(db: Database, options: { now?: number; clock?: () => 
   const reports = eligibleReports.slice(0, REPORTS_LIMIT);
   const targetRows = new Map<number, UnitRow>();
   if (reports.length) {
-    const pks = [...new Set(reports.map(row => row.state_entry_id).filter((id): id is number => id !== null))];
+    const pks = [...new Set(reports.map(row => row.state_entry_id))];
     for (const row of once(db).query<UnitRow, number[]>(`SELECT ${UNIT_COLUMNS} FROM state_entries WHERE id IN (${pks.map(() => '?').join(',')})`).all(...pks)) targetRows.set(row.id, row);
   }
   for (const row of reports) {
     const notes = parseNotes(row.notes)!;
-    const target = row.state_entry_id !== null ? targetRows.get(row.state_entry_id) : undefined;
-    if (!target || target.invalid_at !== null || !isActiveEntryType(target.type)) continue;
+    const target = targetRows.get(row.state_entry_id);
+    if (!target) continue;
     const kind = (notes.evidence.kind as string) === 'unfindable' ? 'reported-unfindable' : 'reported-stale';
     const block = {
       reporter: (row.detected_by_agent ?? 'an agent').replace(/ \/ .*$/, ''), line: String(notes.evidence.line ?? ''),
@@ -127,7 +134,8 @@ export function buildQueue(db: Database, options: { now?: number; clock?: () => 
 
   // ── Stage 2: the latest sample's stale pointers ──
   const parsed = parseStartFit(once(db).query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get(START_FIT_KEY)?.value);
-  const latest = parsed.state === 'ok' ? parsed.record.days.at(-1) ?? null : null;
+  // Audit F1: the record keeps its days newest first (start-fit.ts recordStartFit).
+  const latest = parsed.state === 'ok' ? parsed.record.days[0] ?? null : null;
   if (!latest) return finish();
   const pointers = samplePointers(latest);
   if (pointers === 'absent') { result.sample = 'absent'; return finish(); }
@@ -172,16 +180,27 @@ export function buildQueue(db: Database, options: { now?: number; clock?: () => 
   const byKey = new Map<string, { rows: KeyRow[]; capped: boolean }>();
   const readKey = once(db).query<{ finding_id: string; state_entry_id: number | null; notes: string | null }, [string, string, number]>(
     `SELECT finding_id, state_entry_id, notes FROM validation_findings WHERE finding_id >= ? AND finding_id < ? ORDER BY id DESC LIMIT ?`);
+  const readOwn = once(db).query<{ finding_id: string; state_entry_id: number | null; notes: string | null }, [string]>(
+    'SELECT finding_id, state_entry_id, notes FROM validation_findings WHERE finding_id = ?');
+  const asKeyRow = (row: { finding_id: string; state_entry_id: number | null; notes: string | null }): KeyRow =>
+    ({ finding_id: row.finding_id, state_entry_id: row.state_entry_id, notes: parseNotes(row.notes), unreadable: !!row.notes && !parseNotes(row.notes) });
+  // Audit F17: each candidate's own record by exact ID, whatever the key's other rows; those follow newest first.
+  const ownRows = new Map<string, KeyRow | null>();
   for (const item of items) {
-    if (byKey.has(item.key)) continue;
     if (stop()) break;
+    const ownId = unitRecordId(item.key, entryNumber(item.unit.entry_id));
+    if (ownRows.has(ownId)) continue;
+    if (rowBudget <= 0) break;
+    const own = readOwn.get(ownId);
+    ownRows.set(ownId, own ? asKeyRow(own) : null);
+    if (own) rowBudget--;
+    if (byKey.has(item.key)) continue;
     const limit = Math.min(MAX_ROWS_PER_KEY + 1, rowBudget + 1);
-    const got = readKey.all(`${item.key}@`, `${item.key}A`, limit);
-    const capped = got.length > Math.min(MAX_ROWS_PER_KEY, rowBudget);
+    const got = rowBudget > 0 ? readKey.all(`${item.key}@`, `${item.key}A`, limit) : [];
+    const capped = got.length > Math.min(MAX_ROWS_PER_KEY, rowBudget) || rowBudget <= 0;
     const kept = got.slice(0, Math.min(MAX_ROWS_PER_KEY, rowBudget));
     rowBudget -= kept.length;
-    byKey.set(item.key, { capped, rows: kept.map(row => ({ finding_id: row.finding_id, state_entry_id: row.state_entry_id,
-      notes: parseNotes(row.notes), unreadable: !!row.notes && !parseNotes(row.notes) })) });
+    byKey.set(item.key, { capped, rows: kept.map(asKeyRow) });
   }
   // Heads: each recorded unit's current successor (suppression of successors) and each cited entry's (closures).
   const recordedUnitPks = [...new Set([...byKey.values()].flatMap(entry => entry.rows.map(row => row.state_entry_id)).filter((id): id is number => id !== null))];
@@ -199,11 +218,12 @@ export function buildQueue(db: Database, options: { now?: number; clock?: () => 
 
   for (const item of items) {
     const entry = byKey.get(item.key);
-    if (!entry) { unknown('stopped'); continue; }
     const ownId = unitRecordId(item.key, entryNumber(item.unit.entry_id));
+    if (!entry || !ownRows.has(ownId)) { unknown('stopped'); continue; }
+    const ownRow = ownRows.get(ownId) ?? null;
     let suppressed = false, unsettled = false;
     let earlierRepairAt: string | null = null;
-    for (const row of entry.rows) {
+    for (const row of [...(ownRow ? [ownRow] : []), ...entry.rows.filter(r => r.finding_id !== ownId)]) {
       if (row.unreadable) { unsettled = true; continue; }
       const state = recordState(row.notes);
       const latest = state.latest;
@@ -228,6 +248,7 @@ export function buildQueue(db: Database, options: { now?: number; clock?: () => 
     }
     if (suppressed) continue;
     if (unsettled) { unknown('lineage'); continue; }
+    // A cap leaves the key's older rows unread; only a settling row read above could have decided the item.
     if (entry.capped) { unknown(rowBudget <= 0 ? 'row_cap' : 'key_cap'); continue; }
     result.candidates.push({
       id: ownId, kind: 'stale-pointer', evidenceAt: item.cited.invalid_at!,

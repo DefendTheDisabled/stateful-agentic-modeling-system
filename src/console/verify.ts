@@ -68,6 +68,16 @@ function versionsFrom(db: Database, entryPk: number, fromAt: string): Version[] 
 
 export interface VerifyContext { db: Database; forms: OwnProjectForms; nowMs: number }
 
+/** This project's stored and display forms of one entry number (audit F10: identity is project-qualified). */
+function ownIds(forms: OwnProjectForms, number: string): Set<string> {
+  return new Set([forms.canonical, forms.name, ...forms.prefixes].filter(Boolean).map(prefix => `${prefix}:${number}`));
+}
+
+/** When the correcting write happened: the history row the receipt names (audit F10: not the recording time). */
+function correctionAt(db: Database, historyId: number): string | null {
+  return once(db).query<{ created_at: string }, [number]>('SELECT created_at FROM state_history WHERE id = ?').get(historyId)?.created_at ?? null;
+}
+
 /**
  * The verification of one repair outcome on a record. `notes.evidence` names the unit and field; the item's key gives
  * the cited number and sentence digest.
@@ -86,8 +96,10 @@ export function verifyRepair(ctx: VerifyContext, findingId: string, notes: Findi
   if (item.kind === 'l1' && diagnosis === 'content') return 'valid';
   if (diagnosis === 'matching') return verifyMatching(ctx, entry.id, outcome) ?? fallback();
   // Stale-pointer repairs (offered, or a reported item settled as stale_pointer): confirmed starts, or a whole visible
-  // v2 fetch for reported items, within the interval.
-  const versions = versionsFrom(ctx.db, entry.id, outcome.at);
+  // v2 fetch for reported items, within the interval that starts at the correcting write.
+  const fixedAt = correctionAt(ctx.db, outcome.repair.history_id);
+  if (!fixedAt) return fallback();
+  const versions = versionsFrom(ctx.db, entry.id, fixedAt);
   if (!versions) return fallback();
   const field = notes.evidence.field === 'summary' ? 'summary' : 'content';
   if (field === 'summary') return fallback(); // summary-line delivery is computed offline (§3.7)
@@ -97,32 +109,37 @@ export function verifyRepair(ctx: VerifyContext, findingId: string, notes: Findi
   const revisions = new Set<string>([outcome.repair.observed_revision]);
   let endAt: string | null = null;
   for (const version of versions) {
-    if (sqliteMs(version.at) > sqliteMs(outcome.at) && (item.kind === 'l1' || fails(version.content))) { endAt = version.at; break; }
+    if (sqliteMs(version.at) > sqliteMs(fixedAt) && (item.kind === 'l1' || fails(version.content))) { endAt = version.at; break; }
     if (item.kind === 'stale') revisions.add(computeObservedRevision(version.content, version.status, version.invalid));
   }
   const list = [...revisions];
   const starts = once(ctx.db).query<{ n: number }, Array<string | number>>(
     `SELECT COUNT(*) AS n FROM injection_log WHERE state_entry_id = ? AND injection_type = 'initial' AND carrier_saved = 1
        AND observed_revision IN (${list.map(() => '?').join(',')}) AND injected_at >= datetime(?) ${endAt ? 'AND injected_at < datetime(?)' : ''}`,
-  ).get(entry.id, ...list, outcome.at, ...(endAt ? [endAt] : []));
+  ).get(entry.id, ...list, fixedAt, ...(endAt ? [endAt] : []));
   if ((starts?.n ?? 0) > 0) return 'delivered';
-  if (item.kind === 'l1' && fetchedWhole(ctx, outcome, endAt)) return 'delivered';
+  if (item.kind === 'l1' && fetchedWhole(ctx, outcome, fixedAt, endAt)) return 'delivered';
   return fallback();
 }
 
-function fetchedWhole(ctx: VerifyContext, outcome: FindingOutcome, endAt: string | null): boolean {
-  const fromMs = sqliteMs(outcome.at), endMs = endAt ? sqliteMs(endAt) : Number.MAX_SAFE_INTEGER;
-  let rows: Array<{ payload_json: string; started_at_ms: number }>;
+/** Sessions whose own reads are the repair's readback, not a delivery: the recording and the attributed session. */
+const repairerSessions = (outcome: FindingOutcome) => new Set([outcome.session, outcome.repair?.attributed_session].filter((s): s is string => !!s));
+
+function fetchedWhole(ctx: VerifyContext, outcome: FindingOutcome, fixedAt: string, endAt: string | null): boolean {
+  const fromMs = sqliteMs(fixedAt), endMs = endAt ? sqliteMs(endAt) : Number.MAX_SAFE_INTEGER;
+  let rows: Array<{ payload_json: string; executor_session_id: string | null }>;
   try {
-    rows = once(ctx.db).query<{ payload_json: string; started_at_ms: number }, [number, number]>(
-      `SELECT payload_json, started_at_ms FROM search_observations WHERE kind = 'fetch' AND payload_version >= 2 AND started_at_ms >= ? AND started_at_ms < ?`,
+    rows = once(ctx.db).query<{ payload_json: string; executor_session_id: string | null }, [number, number]>(
+      `SELECT payload_json, executor_session_id FROM search_observations WHERE kind = 'fetch' AND payload_version >= 2 AND started_at_ms >= ? AND started_at_ms < ?`,
     ).all(fromMs, endMs);
   } catch { return false; } // no observation table: no fetch witness
-  const number = entryNumber(outcome.repair!.entry_id);
+  const ids = ownIds(ctx.forms, entryNumber(outcome.repair!.entry_id));
+  const repairers = repairerSessions(outcome);
   return rows.some(row => {
+    if (row.executor_session_id && repairers.has(row.executor_session_id)) return false;
     try {
       const payload = JSON.parse(row.payload_json) as { requested?: Array<{ canonical_id?: string; returned_visible?: unknown; in_part?: string }> };
-      return (payload.requested ?? []).some(r => typeof r.canonical_id === 'string' && entryNumber(r.canonical_id) === number
+      return (payload.requested ?? []).some(r => typeof r.canonical_id === 'string' && ids.has(r.canonical_id)
         && r.returned_visible === true && r.in_part === 'whole');
     } catch { return false; }
   });
@@ -130,7 +147,7 @@ function fetchedWhole(ctx: VerifyContext, outcome: FindingOutcome, endAt: string
 
 /** Matching: a later working-agent v2 page presented the target within native limits while title/tags held the value. */
 function verifyMatching(ctx: VerifyContext, entryPk: number, outcome: FindingOutcome): Verification | null {
-  const writes = readWrites(ctx.db, entryPk, outcome.at);
+  const writes = readWrites(ctx.db, entryPk, null);
   const repair = writes.find(write => write.history_id === outcome.repair!.history_id);
   if (!repair) return null;
   const repairedTitle = repair.fields.get('title')?.new, repairedTags = repair.fields.get('tags')?.new;
@@ -138,19 +155,22 @@ function verifyMatching(ctx: VerifyContext, entryPk: number, outcome: FindingOut
     && ((repairedTitle !== undefined && write.fields.has('title')) || (repairedTags !== undefined && write.fields.has('tags'))));
   const fromMs = sqliteMs(repair.at), endMs = later ? sqliteMs(later.at) : Number.MAX_SAFE_INTEGER;
   const number = entryNumber(outcome.repair!.entry_id);
-  let rows: Array<{ payload_json: string; observed_agent_id: string | null }>;
+  let rows: Array<{ payload_json: string; observed_agent_id: string | null; executor_session_id: string | null }>;
   try {
-    rows = once(ctx.db).query<{ payload_json: string; observed_agent_id: string | null }, [number, number]>(
-      `SELECT payload_json, observed_agent_id FROM search_observations WHERE kind = 'search' AND payload_version >= 2 AND started_at_ms >= ? AND started_at_ms < ?`,
+    rows = once(ctx.db).query<{ payload_json: string; observed_agent_id: string | null; executor_session_id: string | null }, [number, number]>(
+      `SELECT payload_json, observed_agent_id, executor_session_id FROM search_observations WHERE kind = 'search' AND payload_version >= 2 AND started_at_ms >= ? AND started_at_ms < ?`,
     ).all(fromMs, endMs);
   } catch { return null; } // no observation table: no page witness
+  const ids = ownIds(ctx.forms, number);
+  const repairers = repairerSessions(outcome);
   for (const row of rows) {
     if (row.observed_agent_id && /state[-_]manager/i.test(row.observed_agent_id)) continue;
+    if (row.executor_session_id && repairers.has(row.executor_session_id)) continue;
     try {
       const payload = JSON.parse(row.payload_json) as { page?: Array<{ canonical_id?: string }>; produced?: { utf8_bytes?: number; lines?: number; native_truncation?: { bytes: number; lines: number } | null } };
       const produced = payload.produced;
       const within = !!produced?.native_truncation && (produced.utf8_bytes ?? 0) <= produced.native_truncation.bytes && (produced.lines ?? 0) <= produced.native_truncation.lines;
-      if (within && (payload.page ?? []).some(p => typeof p.canonical_id === 'string' && entryNumber(p.canonical_id) === number)) return 'delivered';
+      if (within && (payload.page ?? []).some(p => typeof p.canonical_id === 'string' && ids.has(p.canonical_id))) return 'delivered';
     } catch { /* unreadable payload: skip */ }
   }
   return null;

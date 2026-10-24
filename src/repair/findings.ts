@@ -4,14 +4,16 @@
  *
  * Two actions: `record` (a forwarded SAMS check line, optionally settled in the same request) and `resolve` (an outcome
  * for an offered, recorded, deferred or routed item). Repairs are bound to the change history (CP-091), never to
- * process memory: an offer repair to a write attributed to the calling session — or, recorded with
- * `attribution: "caller"`, to a write in this session's lifetime that kept the caller's attribution; a request repair
- * to the calling session's or the forwarding director's attribution; an owner completion to the correcting write of
- * any session. Severity is fixed (medium or low) so `trg_validation_confidence_reduce` never fires. The tool never
- * edits entries.
+ * process memory. The authorized writes are found first and `correction` only selects among them: an offer repair binds
+ * to a write attributed to the calling session — or, recorded with `attribution: "caller"`, to a write in this session's
+ * lifetime attributed to its own director (the host's parent session); a request or pass repair to the calling
+ * session's writes or, within its lifetime, the forwarding or commissioning director's; an owner completion to the
+ * correcting write of any session after the routing. A stale-pointer repair must be an update whose old text carried
+ * the keyed sentence and whose new text no longer does, with fewer citations of the cited entry. Severity is fixed
+ * (medium or low) so `trg_validation_confidence_reduce` never fires. The tool never edits entries.
  */
 import type { Database } from 'bun:sqlite';
-import { ownProjectForms, type OwnProjectForms } from '../core/citations.js';
+import { ownCitationPattern, ownProjectForms, type OwnProjectForms } from '../core/citations.js';
 import { findReplacements } from '../core/replacement.js';
 import { FindingRefusedError } from '../errors.js';
 import { computeObservedRevision } from '../injection/revision.js';
@@ -40,6 +42,8 @@ export interface FindingNotes {
   v: 1; class: 'reported' | 'stale-pointer';
   evidence: Record<string, unknown>;
   forwarded_by?: { session: string | null; agent: string | null; raw: string };
+  /** The state-manager session that recorded a reported line (CP-104 §3.6 same-request settlement). */
+  recorded_by?: { session: string; agent: string };
   routed_at?: string;
   outcomes: FindingOutcome[];
   deferrals_total: number; closures_total: number;
@@ -52,7 +56,8 @@ export interface FindingArgs {
   outcome?: unknown; diagnosis?: unknown; reason?: unknown; repaired_entry?: unknown; trigger?: unknown;
   correction?: unknown; caller_request?: unknown; tool_calls?: unknown;
 }
-export interface FindingCaller { session_id: string; agent: string }
+/** `director_session`: the host's parent session of the calling state-manager session, when the host knows it. */
+export interface FindingCaller { session_id: string; agent: string; director_session?: string | null }
 export interface FindingResult {
   finding_id: string; action: 'record' | 'resolve'; status: 'recorded' | 'appended' | 'unchanged';
   disposition: string; latest_outcome: Outcome | null; note?: string; repair?: RepairReceipt;
@@ -64,8 +69,8 @@ export const KEPT_TRIMMED = 5;
 export const COOL_DOWN_MS = 72 * 3600 * 1000;
 export const CLOSURE_LAPSE_MS = 28 * 24 * 3600 * 1000;
 export const STUCK_DEFERRALS = 3;
-const MAX_REASON = 1024;
-const MAX_LINE = 2048;
+/** UTF-8 byte limits on every string argument the record copies (§3.6). */
+export const ARG_LIMITS = { line: 2048, reason: 1024, id: 200, agent: 200, forwarded_by: 400, evidence_sentence: 1024 } as const;
 
 const OUTCOMES: readonly Outcome[] = ['repaired', 'no_change', 'routed', 'deferred', 'owner_repaired', 'owner_no_change'];
 const DIAGNOSES: readonly Diagnosis[] = ['stale_pointer', 'historical', 'matching', 'content', 'structural', 'no_defect', 'insufficient_evidence'];
@@ -76,9 +81,25 @@ const nowIso = (db: Database): string => db.query<{ now: string }, []>(`SELECT d
 const sqliteMs = (value: string): number => Date.parse(value.includes('T') ? value : `${value.replace(' ', 'T')}Z`);
 const str = (value: unknown): string | undefined => typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined;
 const isStateManagerName = (name: string | null | undefined) => !!name && /state[-_]manager/i.test(name);
+const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
 
 function refuse(reason: string, allowed: string): never {
   throw new FindingRefusedError(findingRefusal(reason, allowed));
+}
+
+/** A string argument within its UTF-8 byte limit, or a refusal. */
+function bounded(value: unknown, name: string, max: number): string | undefined {
+  const text = str(value);
+  if (text !== undefined && bytes(text) > max) refuse(`${name} is longer than ${max} bytes`, `a shorter ${name}`);
+  return text;
+}
+
+/** The first `max` UTF-8 bytes of a text, cut at a character boundary. */
+function clipBytes(text: string, max: number): string {
+  if (bytes(text) <= max) return text;
+  let out = '';
+  for (const ch of text) { if (bytes(out + ch) > max) break; out += ch; }
+  return out;
 }
 
 export interface EntryRow {
@@ -87,7 +108,7 @@ export interface EntryRow {
 }
 const ENTRY_COLUMNS = 'id, entry_id, type, title, content, compact_summary, tags, epistemic_status, invalid_at, version, estimated_tokens';
 
-/** An own-project entry from a reference (`name:n`, `uuid:n` or `n`); null when the reference names another project. */
+/** An own-project entry from a reference (`name:n`, `uuid:n` or `n`); 'foreign' when it names another project. */
 export function ownEntryByRef(db: Database, forms: OwnProjectForms, ref: string): EntryRow | null | 'foreign' {
   const match = /^(?:(.+):)?([1-9][0-9]*)$/.exec(ref.trim());
   if (!match) return null;
@@ -109,15 +130,22 @@ export const displayId = (forms: OwnProjectForms, entryId: string) => `${forms.n
 // ─── Change history: write boundaries ────────────────────────────
 
 export interface HistoryWrite {
-  history_id: number; at: string; session_id: string | null; actor_id: string | null; entry_pk: number;
+  /** The write's first history row (what sams_update returns). */
+  history_id: number; ids: number[]; seq_start: number; seq_end: number;
+  at: string; session_id: string | null; actor_id: string | null; entry_pk: number;
+  /** The entry's creation row (a supersession's or merge's new entry): sequence 1 with no old value. */
+  creation: boolean;
   fields: Map<string, { old: string | null; new: string }>;
 }
 
 /**
- * One entry's writes since `sinceAt` (inclusive), each the consecutive history rows that share one timestamp, session
- * and actor; `history_id` is the write's first row (what sams_update returns).
+ * One entry's writes since `sinceAt` (inclusive). A write is the consecutive history rows that share one timestamp,
+ * session and actor (CP-091 C1); a field journaled twice, or a row named in `splitAt` (a receipt the caller holds),
+ * starts a new write, so two updates by one session in one second stay apart whenever they touch the same field.
+ * Two same-second updates of different fields by one session remain indistinguishable in the history; they read as one
+ * write, which can only widen its recorded width (a stated residual, CP §17).
  */
-export function readWrites(db: Database, entryPk: number, sinceAt: string | null): HistoryWrite[] {
+export function readWrites(db: Database, entryPk: number, sinceAt: string | null, splitAt: ReadonlySet<number> = new Set()): HistoryWrite[] {
   const rows = db.query<{ id: number; sequence_number: number; field_changed: string; old_value: string | null; new_value: string;
     actor_id: string | null; session_id: string | null; created_at: string }, [number, string | null]>(
     // History times are datetime('now') text; datetime(?2) brings an ISO evidence time to the same form.
@@ -125,46 +153,119 @@ export function readWrites(db: Database, entryPk: number, sinceAt: string | null
        FROM state_history WHERE state_entry_id = ?1 AND (?2 IS NULL OR created_at >= datetime(?2)) ORDER BY sequence_number`,
   ).all(entryPk, sinceAt);
   const writes: HistoryWrite[] = [];
-  let last: { seq: number; write: HistoryWrite } | null = null;
+  let last: HistoryWrite | null = null;
   for (const row of rows) {
-    const continues = last && row.sequence_number === last.seq + 1 && row.created_at === last.write.at
-      && row.session_id === last.write.session_id && row.actor_id === last.write.actor_id;
+    const continues = last !== null && row.sequence_number === last.seq_end + 1 && row.created_at === last.at
+      && row.session_id === last.session_id && row.actor_id === last.actor_id
+      && !last.fields.has(row.field_changed) && !splitAt.has(row.id);
     if (!continues) {
-      const write: HistoryWrite = { history_id: row.id, at: row.created_at, session_id: row.session_id, actor_id: row.actor_id, entry_pk: entryPk, fields: new Map() };
-      writes.push(write);
-      last = { seq: row.sequence_number, write };
-    } else last!.seq = row.sequence_number;
-    last!.write.fields.set(row.field_changed, { old: row.old_value, new: row.new_value });
+      last = { history_id: row.id, ids: [], seq_start: row.sequence_number, seq_end: row.sequence_number, at: row.created_at,
+        session_id: row.session_id, actor_id: row.actor_id, entry_pk: entryPk,
+        creation: row.sequence_number === 1 && row.old_value === null, fields: new Map() };
+      writes.push(last);
+    }
+    last!.ids.push(row.id);
+    last!.seq_end = row.sequence_number;
+    last!.fields.set(row.field_changed, { old: row.old_value, new: row.new_value });
   }
   return writes;
 }
 
+/**
+ * The observed revision (injection/revision.ts) of an entry as it stood just after the write ending at `seqEnd`:
+ * today's row with every later journaled change of content, status or validity undone. Null when a later row cannot
+ * be undone (a creation row).
+ */
+export function revisionAfter(db: Database, entryPk: number, seqEnd: number): string | null {
+  const current = db.query<{ content: string; epistemic_status: string; invalid_at: string | null }, [number]>(
+    'SELECT content, epistemic_status, invalid_at FROM state_entries WHERE id = ?').get(entryPk);
+  if (!current) return null;
+  let { content, epistemic_status: status, invalid_at: invalid } = current;
+  const later = db.query<{ field_changed: string; old_value: string | null }, [number, number]>(
+    `SELECT field_changed, old_value FROM state_history WHERE state_entry_id = ? AND sequence_number > ?
+       AND field_changed IN ('content', 'epistemic_status', 'invalid_at') ORDER BY sequence_number DESC`).all(entryPk, seqEnd);
+  for (const row of later) {
+    if (row.old_value === null) return null;
+    if (row.field_changed === 'content') content = row.old_value;
+    else if (row.field_changed === 'epistemic_status') status = row.old_value;
+    else invalid = row.old_value === 'null' ? null : row.old_value;
+  }
+  return computeObservedRevision(content, status, invalid);
+}
+
 const decoded = (value: string | null | undefined): string => value === null || value === undefined || value === 'null' ? '' : value;
 
-/** Fields a content repair may change as side effects of the edit itself (the summary rewrite and its metadata). */
-const CONTENT_SIDE_FIELDS = new Set(['content', 'compact_summary', 'metadata']);
+/** Fields a content repair may change beside its own field: the summary's corresponding repoint and metadata. */
+const SIDE_FIELDS = new Set(['content', 'compact_summary', 'metadata']);
 const MATCHING_FIELDS = new Set(['title', 'tags', 'metadata']);
 
+const multiset = (list: string[]) => { const m = new Map<string, number>(); for (const s of list) m.set(s, (m.get(s) ?? 0) + 1); return m; };
+
+/** Sentences removed and added between two texts, with multiplicity. */
+function sentenceDiff(before: string, after: string): { removed: string[]; added: number } {
+  const b = multiset(splitSentences(before)), a = multiset(splitSentences(after));
+  const removed: string[] = [];
+  let added = 0;
+  for (const [sentence, n] of b) for (let k = (a.get(sentence) ?? 0); k < n; k++) removed.push(sentence);
+  for (const [sentence, n] of a) added += Math.max(0, n - (b.get(sentence) ?? 0));
+  return { removed, added };
+}
+
+/** Own-project citations of entry `cited` in a text. */
+function citationCount(text: string, cited: string, forms: OwnProjectForms): number {
+  let n = 0;
+  for (const match of text.matchAll(ownCitationPattern(forms.name, forms.uuid))) if (match[1] === cited) n++;
+  return n;
+}
+
+const carriesKey = (text: string, item: ParsedItem, forms: OwnProjectForms) =>
+  citingSentences(text, item.cited!, forms.name, forms.uuid).some(sentence => digest8(sentence) === item.digest);
+
 /**
- * §3.6 write width from the history's old and new text: `span` when the only sentences removed are ones carrying the
- * item's citation (`citing`) and no more sentences were added than removed; otherwise `wider`. Fields beyond the
- * content's own side effects also make it `wider`.
+ * §3.6 stale-pointer repair test for one write: in `content` or `compact_summary`, the old text (or, for a successor's
+ * creation, its predecessor's text) carried the keyed sentence, the new text does not, and it cites the cited entry
+ * fewer times — a repoint or removal, not a rewording. The width is `span` (content) or `field` (summary) when the only
+ * sentences removed are the keyed one and no more were added than removed, a summary change beside a content repair
+ * only repoints the same citation, and no other journaled field changed; otherwise `wider`.
  */
-export function contentWidth(write: HistoryWrite, field: 'content' | 'compact_summary', citing: (sentence: string) => boolean): WriteWidth {
-  for (const name of write.fields.keys()) if (!CONTENT_SIDE_FIELDS.has(name)) return 'wider';
-  const change = write.fields.get(field);
-  if (!change) return field === 'compact_summary' ? 'field' : 'wider';
-  if (field === 'compact_summary' && !write.fields.has('content')) return 'field';
-  const count = (list: string[]) => { const m = new Map<string, number>(); for (const s of list) m.set(s, (m.get(s) ?? 0) + 1); return m; };
-  const before = count(splitSentences(decoded(change.old)));
-  const after = count(splitSentences(decoded(change.new)));
-  let removed = 0, added = 0;
-  for (const [sentence, n] of before) {
-    const lost = n - (after.get(sentence) ?? 0);
-    if (lost > 0) { if (!citing(sentence)) return 'wider'; removed += lost; }
+export function stalePointerChange(write: HistoryWrite, item: ParsedItem, forms: OwnProjectForms,
+  predecessor?: { content: string; compact_summary: string | null }): { field: 'content' | 'compact_summary'; width: WriteWidth; before: string } | null {
+  for (const field of ['content', 'compact_summary'] as const) {
+    const change = write.fields.get(field);
+    if (!change) continue;
+    const before = change.old === null ? (predecessor ? decoded(predecessor[field]) : null) : decoded(change.old);
+    if (before === null) continue;
+    const after = decoded(change.new);
+    if (!carriesKey(before, item, forms) || carriesKey(after, item, forms)) continue;
+    if (citationCount(after, item.cited!, forms) >= citationCount(before, item.cited!, forms)) continue;
+    return { field, width: staleWidth(write, field, item, forms, before, after), before };
   }
-  for (const [sentence, n] of after) { const gained = n - (before.get(sentence) ?? 0); if (gained > 0) added += gained; }
-  return added <= Math.max(removed, 0) && (removed > 0 || added === 0) ? 'span' : 'wider';
+  return null;
+}
+
+function staleWidth(write: HistoryWrite, field: 'content' | 'compact_summary', item: ParsedItem, forms: OwnProjectForms,
+  before: string, after: string): WriteWidth {
+  for (const name of write.fields.keys()) if (!SIDE_FIELDS.has(name)) return 'wider';
+  const own = sentenceDiff(before, after);
+  if (own.removed.length === 0 || own.removed.some(sentence => digest8(sentence) !== item.digest) || own.added > own.removed.length) return 'wider';
+  if (field === 'compact_summary') return write.fields.has('content') ? 'wider' : 'field';
+  const summary = write.fields.get('compact_summary');
+  if (summary) {
+    const side = sentenceDiff(decoded(summary.old), decoded(summary.new));
+    const repoint = side.removed.length > 0 && side.added <= side.removed.length
+      && side.removed.every(sentence => citationCount(sentence, item.cited!, forms) > 0);
+    if (!repoint) return 'wider';
+  }
+  return 'span';
+}
+
+/** A reported item's content or citation change: `span` for at most one sentence out and one in, else `wider`. */
+function narrowOrWider(write: HistoryWrite): WriteWidth {
+  for (const name of write.fields.keys()) if (!SIDE_FIELDS.has(name)) return 'wider';
+  const change = write.fields.get('content');
+  if (!change) return 'wider';
+  const diff = sentenceDiff(decoded(change.old), decoded(change.new));
+  return diff.removed.length <= 1 && diff.added <= 1 ? 'span' : 'wider';
 }
 
 // ─── Reading this CP's rows ──────────────────────────────────────
@@ -175,11 +276,22 @@ interface FindingRow {
   corrected_by_agent: string | null; detected_at: string; resolved_at: string | null; notes: string | null;
 }
 
+const isOutcome = (o: unknown): o is FindingOutcome => {
+  const v = o as FindingOutcome;
+  return !!v && typeof v === 'object' && OUTCOMES.includes(v.outcome) && typeof v.at === 'string' && typeof v.session === 'string'
+    && (v.diagnosis === undefined || DIAGNOSES.includes(v.diagnosis))
+    && (v.repair === undefined || (!!v.repair && typeof v.repair === 'object' && typeof v.repair.history_id === 'number' && typeof v.repair.entry_id === 'string'));
+};
+
+/** The notes, structurally checked; null when they are not this CP's v1 form (counted unreadable by readers). */
 export function parseNotes(raw: string | null): FindingNotes | null {
   if (!raw) return null;
   try {
     const value = JSON.parse(raw) as FindingNotes;
-    return value && value.v === 1 && Array.isArray(value.outcomes) ? value : null;
+    const ok = !!value && value.v === 1 && (value.class === 'reported' || value.class === 'stale-pointer')
+      && !!value.evidence && typeof value.evidence === 'object' && Array.isArray(value.outcomes) && value.outcomes.every(isOutcome)
+      && Number.isSafeInteger(value.deferrals_total) && Number.isSafeInteger(value.closures_total);
+    return ok ? value : null;
   } catch { return null; }
 }
 
@@ -236,9 +348,13 @@ function trimmed(notes: FindingNotes): FindingNotes {
   return drop.size ? { ...notes, outcomes: notes.outcomes.filter((_, i) => !drop.has(i)) } : notes;
 }
 
-const notesBytes = (notes: FindingNotes) => Buffer.byteLength(JSON.stringify(notes), 'utf8');
+const notesBytes = (notes: FindingNotes) => bytes(JSON.stringify(notes));
+const NOTES_ROOM = NOTES_CAP_BYTES - NOTES_RESERVED_BYTES;
 
-/** The notes after appending, or a capacity marker when even the trimmed record would exceed the cap. */
+/**
+ * The notes after appending, or — when even the trimmed record would exceed the room — the unchanged notes with a
+ * capacity marker, which fits in the reserved bytes because the notes before it were within the room.
+ */
 function appendOutcome(notes: FindingNotes, outcome: FindingOutcome, at: string): { notes: FindingNotes; full: boolean } {
   const next: FindingNotes = {
     ...notes, outcomes: [...notes.outcomes, outcome],
@@ -247,53 +363,50 @@ function appendOutcome(notes: FindingNotes, outcome: FindingOutcome, at: string)
     ...(outcome.outcome === 'routed' ? { routed_at: at } : {}),
   };
   const fitted = trimmed(next);
-  if (notesBytes(fitted) <= NOTES_CAP_BYTES - NOTES_RESERVED_BYTES) return { notes: fitted, full: false };
+  if (notesBytes(fitted) <= NOTES_ROOM) return { notes: fitted, full: false };
   return { notes: { ...notes, capacity: { refused_at: at, needed_bytes: notesBytes(fitted) } }, full: true };
 }
 
-// ─── Qualifying writes ───────────────────────────────────────────
+/** A first record's notes must fit the room before anything is inserted. */
+function assertFirstNotesFit(notes: FindingNotes): void {
+  if (notesBytes(notes) > NOTES_ROOM) refuse(`${FINDING_RECORD_FULL}: the record would exceed ${NOTES_ROOM} bytes`, 'shorter arguments');
+}
 
-interface Qualifier { write: HistoryWrite; entry: EntryRow; width: WriteWidth }
+// ─── Qualifying writes and their authority ───────────────────────
 
-/**
- * Writes to `entry` (or reached through `repairedEntry`) after `sinceAt` whose changed field matches the diagnosis
- * and, for a stale pointer, leave the keyed sentence free of the citation.
- */
+interface Qualifier { write: HistoryWrite; entry: EntryRow; width: WriteWidth; field?: 'content' | 'compact_summary'; before?: string }
+
+interface QualifyOptions {
+  item: ParsedItem | null;
+  /** A repair of the unit itself: creation rows (a successor's) never qualify. */
+  inPlace: boolean;
+  /** For a successor's creation row, the routed unit's text the creation replaced. */
+  predecessor?: EntryRow;
+  splitAt: ReadonlySet<number>;
+}
+
+/** Writes to `entry` after `sinceAt` that change what the diagnosis names (§3.6). */
 function qualifyingWrites(db: Database, forms: OwnProjectForms, entry: EntryRow, sinceAt: string | null, diagnosis: Diagnosis,
-  item: ParsedItem | null, field: 'content' | 'compact_summary'): Qualifier[] {
+  options: QualifyOptions): Qualifier[] {
   const out: Qualifier[] = [];
-  for (const write of readWrites(db, entry.id, sinceAt)) {
+  for (const write of readWrites(db, entry.id, sinceAt, options.splitAt)) {
+    if (write.creation && options.inPlace) continue;
     if (diagnosis === 'matching') {
-      if (!write.fields.has('title') && !write.fields.has('tags')) continue;
+      if (write.creation || (!write.fields.has('title') && !write.fields.has('tags'))) continue;
       const beyond = [...write.fields.keys()].some(name => !MATCHING_FIELDS.has(name));
       out.push({ write, entry, width: beyond ? 'wider' : 'field' });
       continue;
     }
-    const change = write.fields.get(field) ?? (field === 'compact_summary' ? undefined : write.fields.get('content'));
-    if (!change) continue;
-    if (diagnosis === 'stale_pointer' && item?.kind === 'stale') {
-      const carries = citingSentences(decoded(change.new), item.cited!, forms.name, forms.uuid).some(s => digest8(s) === item.digest);
-      if (carries) continue;
-      const width = contentWidth(write, field, sentence => citingSentences(sentence, item.cited!, forms.name, forms.uuid).length > 0);
-      out.push({ write, entry, width });
+    if (diagnosis === 'stale_pointer' && options.item?.kind === 'stale') {
+      const change = stalePointerChange(write, options.item, forms, write.creation ? options.predecessor : undefined);
+      if (change) out.push({ write, entry, width: change.width, field: change.field, before: change.before });
       continue;
     }
-    // Reported items and content corrections: a content write; width judged on one changed sentence each way.
-    const width = contentWidth(write, 'content', () => true) === 'wider' ? 'wider' : 'span';
-    out.push({ write, entry, width: diagnosis === 'stale_pointer' ? narrowOrWider(write) : width });
+    // A reported item's content or citation correction: a content change in place, or a successor's creation.
+    if (!write.fields.has('content')) continue;
+    out.push({ write, entry, width: write.creation ? 'wider' : narrowOrWider(write) });
   }
   return out;
-}
-
-function narrowOrWider(write: HistoryWrite): WriteWidth {
-  for (const name of write.fields.keys()) if (!CONTENT_SIDE_FIELDS.has(name)) return 'wider';
-  const change = write.fields.get('content');
-  if (!change) return 'wider';
-  const before = new Set(splitSentences(decoded(change.old)));
-  const after = new Set(splitSentences(decoded(change.new)));
-  const removed = [...before].filter(s => !after.has(s)).length;
-  const added = [...after].filter(s => !before.has(s)).length;
-  return removed <= 1 && added <= 1 ? 'span' : 'wider';
 }
 
 /** The current successor of an entry (itself when current), or null when it has none or cannot be resolved. */
@@ -307,19 +420,83 @@ function sessionStartedAt(db: Database, session: string): string | null {
   return db.query<{ started_at: string | null }, [string]>('SELECT datetime(started_at) AS started_at FROM sessions WHERE id = ?').get(session)?.started_at ?? null;
 }
 
+/**
+ * Who may have made a qualifying write: the calling session itself (always), and the named other sessions (its
+ * director, a forwarding director, a director reporting its own line) only for writes inside the calling session's
+ * lifetime. Unknown lifetime admits only the calling session's own writes.
+ */
+interface Authority { own: string; others: Map<string, Attribution>; lifetimeFrom: string | null }
+
+function authorize(candidates: Qualifier[], auth: Authority): Array<Qualifier & { attribution: Attribution }> {
+  const out: Array<Qualifier & { attribution: Attribution }> = [];
+  for (const q of candidates) {
+    const session = q.write.session_id;
+    if (session === auth.own) { out.push({ ...q, attribution: 'own' }); continue; }
+    const as = session ? auth.others.get(session) : undefined;
+    if (as && auth.lifetimeFrom !== null && q.write.at >= auth.lifetimeFrom && !isStateManagerName(q.write.actor_id)) out.push({ ...q, attribution: as });
+  }
+  return out;
+}
+
+/**
+ * Pick the write among the authorized ones. `correction` selects within them, never beyond: a number is a history row
+ * of the write (the history_id an update returned); an entry ID selects the write to that entry and must be unique.
+ */
+function choose<T extends Qualifier>(forms: OwnProjectForms, db: Database, candidates: T[], args: FindingArgs, none: string): T {
+  const correction = str(args.correction);
+  if (correction) {
+    let matches: T[];
+    if (/^[1-9][0-9]*$/.test(correction)) matches = candidates.filter(q => q.write.ids.includes(Number(correction)));
+    else {
+      const named = ownEntryByRef(db, forms, correction);
+      matches = named && named !== 'foreign' ? candidates.filter(q => q.entry.entry_id === named.entry_id) : [];
+    }
+    if (matches.length === 0) refuse(`no write this item accepts matches correction ${correction}`, 'a correction naming a qualifying write by this session or its director');
+    if (matches.length > 1) refuse(`${matches.length} qualifying writes to ${correction}; name the history_id the write returned`, 'correction: the history_id of one write');
+    return matches[0];
+  }
+  if (candidates.length === 0) refuse(none, 'a repair bound to a write that changed what the diagnosis names');
+  if (candidates.length > 1) refuse(`${candidates.length} writes qualify; name one with correction`, 'correction: the history_id an update returned, or the new entry\'s ID');
+  return candidates[0];
+}
+
+function receipt(forms: OwnProjectForms, db: Database, q: Qualifier, attribution: Attribution): RepairReceipt {
+  const revision = revisionAfter(db, q.entry.id, q.write.seq_end);
+  if (revision === null) refuse('the history cannot reconstruct the entry as this write left it', 'a repair whose write the history can reconstruct');
+  return {
+    entry_id: displayId(forms, q.entry.entry_id), write: q.width, history_id: q.write.history_id,
+    observed_revision: revision, attributed_session: q.write.session_id, attribution,
+  };
+}
+
+const splitFrom = (args: FindingArgs): Set<number> => {
+  const c = str(args.correction);
+  return c && /^[1-9][0-9]*$/.test(c) ? new Set([Number(c)]) : new Set();
+};
+
 // ─── Allowed pairs ───────────────────────────────────────────────
 
-const PAIRS = {
+type Pairs = ReadonlyArray<readonly [Outcome, readonly Diagnosis[]]>;
+const PAIRS: { record: Pairs; offered: Pairs; reportedRequest: Pairs } = {
   record: [['repaired', ['content', 'stale_pointer', 'matching']], ['no_change', ['no_defect', 'insufficient_evidence']]],
   offered: [['repaired', ['stale_pointer', 'matching']], ['no_change', ['historical', 'no_defect', 'insufficient_evidence']],
     ['routed', ['stale_pointer', 'content', 'structural', 'matching']], ['deferred', []]],
-} as const;
-const pairsText = (pairs: ReadonlyArray<readonly [string, readonly string[]]>) =>
-  pairs.map(([o, d]) => d.length ? `${o} (${d.join(', ')})` : o).join('; ');
+  // A reported line resolved under a request's mandate: its settlements, and the offered routes.
+  reportedRequest: [['repaired', ['content', 'stale_pointer', 'matching']], ['no_change', ['no_defect', 'insufficient_evidence']],
+    ['routed', ['stale_pointer', 'content', 'structural', 'matching']], ['deferred', []]],
+};
+const pairsText = (pairs: Pairs) => pairs.map(([o, d]) => d.length ? `${o} (${d.join(', ')})` : o).join('; ');
+const allows = (pairs: Pairs, s: Settlement) => {
+  const allowed = pairs.find(([o]) => o === s.outcome);
+  return !!allowed && (s.outcome === 'deferred' || (!!s.diagnosis && allowed[1].includes(s.diagnosis)));
+};
 
 // ─── record ──────────────────────────────────────────────────────
 
 export function executeFinding(db: Database, args: FindingArgs, caller: FindingCaller): FindingResult {
+  for (const [name, max] of [['item', ARG_LIMITS.id], ['entry_id', ARG_LIMITS.id], ['repaired_entry', ARG_LIMITS.id], ['correction', ARG_LIMITS.id],
+    ['reported_by_agent', ARG_LIMITS.agent], ['reported_by_session', ARG_LIMITS.id], ['forwarded_by', ARG_LIMITS.forwarded_by],
+    ['line', ARG_LIMITS.line], ['reason', ARG_LIMITS.reason]] as const) bounded(args[name], name, max);
   const action = str(args.action);
   if (action === 'record') return recordLine(db, args, caller);
   if (action === 'resolve') return resolveItem(db, args, caller);
@@ -340,7 +517,6 @@ function recordLine(db: Database, args: FindingArgs, caller: FindingCaller): Fin
   if (kind !== 'stale' && kind !== 'unfindable') refuse('kind must be stale or unfindable (a misled line is a rating)', 'record with kind stale or unfindable');
   const line = str(args.line);
   if (!line) refuse('line is required', 'record with the line from its kind to its end');
-  if (line.length > MAX_LINE) refuse('line is longer than 2 KB', 'record with the line from its kind to its end');
   const reporterAgent = str(args.reported_by_agent), reporterSession = str(args.reported_by_session);
   if (!reporterAgent || !reporterSession) refuse('reported_by_agent and reported_by_session are required', 'record with who wrote the line');
   const ref = str(args.entry_id);
@@ -348,12 +524,10 @@ function recordLine(db: Database, args: FindingArgs, caller: FindingCaller): Fin
   const target = ownEntryByRef(db, forms, ref);
   if (target === 'foreign') refuse('the entry is another project\'s; record nothing, and correct it with target_project or report it to your director', 'this project\'s entries only');
   if (!target) refuse(`entry ${ref} was not found in this project`, 'record with this project\'s entry');
-  const reason = str(args.reason);
-  if (reason && reason.length > MAX_REASON) refuse('reason is longer than 1 KB', 'a shorter reason');
   const normalized = normalizeLine(line);
   const key = l1Key(kind, entryNumber(target.entry_id), normalized);
   const forwarder = parseForwarder(args.forwarded_by);
-  const settlement = settlementFrom(args);
+  const settlement = settlementFrom(args, PAIRS.record);
 
   return inTransaction(db, () => {
     const at = nowIso(db);
@@ -363,23 +537,32 @@ function recordLine(db: Database, args: FindingArgs, caller: FindingCaller): Fin
       const state = recordState(notes);
       // A forwarded retry deduplicates; an unsettled record completed by this request appends its settlement.
       if (!settlement || state.latest || !notes) return unchanged(existing, 'record', notes);
-      const outcome = settleRecord(db, forms, target, key, settlement, caller, forwarder ?? notes.forwarded_by, reporterSession, existing.detected_at, at, args);
+      const outcome = settleRecord(db, forms, target, settlement, caller, forwarder ?? notes.forwarded_by, reporterSession,
+        recordedSince(db, notes, existing.detected_at, caller), at, args);
       return writeOutcome(db, existing, notes, outcome, caller, at, 'record');
     }
     // A report must still name a current entry, unless this request already superseded it and names the successor.
     if (target.invalid_at !== null) {
       const repaired = str(args.repaired_entry) ? ownEntryByRef(db, forms, str(args.repaired_entry)!) : null;
-      if (!repaired || repaired === 'foreign' || currentOf(db, target) !== repaired.entry_id) {
+      if (!repaired || repaired === 'foreign' || currentOf(db, target) !== repaired.entry_id || settlement?.outcome !== 'repaired') {
         refuse(`entry ${ref} is no longer current`, 'record against the current entry, or give repaired_entry as its current successor with a repaired outcome');
       }
     }
     const notes: FindingNotes = {
       v: 1, class: 'reported', evidence: { kind, line: normalized, entry: target.entry_id },
-      ...(forwarder ? { forwarded_by: forwarder } : {}), outcomes: [], deferrals_total: 0, closures_total: 0,
+      ...(forwarder ? { forwarded_by: forwarder } : {}), recorded_by: { session: caller.session_id, agent: caller.agent },
+      outcomes: [], deferrals_total: 0, closures_total: 0,
     };
+    assertFirstNotesFit(notes);
     let outcome: FindingOutcome | null = null;
-    if (settlement) outcome = settleRecord(db, forms, target, key, settlement, caller, forwarder, reporterSession, null, at, args);
-    const finalNotes = outcome ? appendOutcome(notes, outcome, at).notes : notes;
+    // A new record settled in the request that recorded it: the correction may precede the record within this session.
+    if (settlement) outcome = settleRecord(db, forms, target, settlement, caller, forwarder, reporterSession, null, at, args);
+    let finalNotes = notes;
+    if (outcome) {
+      const appended = appendOutcome(notes, outcome, at);
+      if (appended.full) refuse(`${FINDING_RECORD_FULL}: the record with its outcome would exceed ${NOTES_ROOM} bytes`, 'a shorter reason');
+      finalNotes = appended.notes;
+    }
     const type = findingTypeOf(outcome?.diagnosis, !!outcome);
     db.query(`INSERT INTO validation_findings (finding_id, state_entry_id, session_id, finding_type, severity, disposition,
         root_cause_code, detected_by_agent, corrected_by_agent, detected_at, resolved_at, notes)
@@ -393,35 +576,50 @@ function recordLine(db: Database, args: FindingArgs, caller: FindingCaller): Fin
   });
 }
 
+/**
+ * The earliest time a correction of an already-recorded line may have: none for the session that recorded it (its
+ * correction may precede the record within that session), else the record's detection time.
+ */
+function recordedSince(db: Database, notes: FindingNotes, detectedAt: string, caller: FindingCaller): string | null {
+  return notes.recorded_by?.session === caller.session_id ? null : detectedAt;
+}
+
 interface Settlement { outcome: Outcome; diagnosis?: Diagnosis; reason: string }
-function settlementFrom(args: FindingArgs): Settlement | null {
+function settlementFrom(args: FindingArgs, pairs: Pairs): Settlement | null {
   const outcome = str(args.outcome) as Outcome | undefined;
   if (!outcome) return null;
-  if (!OUTCOMES.includes(outcome)) refuse(`outcome ${outcome} is not one of ${OUTCOMES.join(', ')}`, pairsText(PAIRS.offered));
+  if (!OUTCOMES.includes(outcome)) refuse(`outcome ${outcome} is not one of ${OUTCOMES.join(', ')}`, pairsText(pairs));
   const diagnosis = str(args.diagnosis) as Diagnosis | undefined;
-  if (diagnosis && !DIAGNOSES.includes(diagnosis)) refuse(`diagnosis ${diagnosis} is not one of ${DIAGNOSES.join(', ')}`, pairsText(PAIRS.offered));
+  if (diagnosis && !DIAGNOSES.includes(diagnosis)) refuse(`diagnosis ${diagnosis} is not one of ${DIAGNOSES.join(', ')}`, pairsText(pairs));
   const reason = str(args.reason);
-  if (!reason) refuse('a reason is required', pairsText(PAIRS.offered));
-  if (reason.length > MAX_REASON) refuse('reason is longer than 1 KB', pairsText(PAIRS.offered));
+  if (!reason) refuse('a reason is required', pairsText(pairs));
   return { outcome, diagnosis, reason };
 }
 
-function settleRecord(db: Database, forms: OwnProjectForms, target: EntryRow, key: string, s: Settlement, caller: FindingCaller,
-  forwarder: FindingNotes['forwarded_by'] | undefined, reporterSession: string, detectedAt: string | null, at: string, args: FindingArgs): FindingOutcome {
-  const allowed = PAIRS.record.find(([o]) => o === s.outcome);
-  if (!allowed || !s.diagnosis || !(allowed[1] as readonly string[]).includes(s.diagnosis)) {
+/** The other sessions whose writes a request repair accepts: the forwarder (or the reporting director) and the host's director. */
+function requestOthers(caller: FindingCaller, forwarder: FindingNotes['forwarded_by'] | undefined, reporterSession: string | undefined): Map<string, Attribution> {
+  const others = new Map<string, Attribution>();
+  const forwarding = forwarder?.session ?? reporterSession;
+  if (forwarding && forwarding !== caller.session_id) others.set(forwarding, 'director');
+  if (caller.director_session && caller.director_session !== caller.session_id) others.set(caller.director_session, 'director');
+  return others;
+}
+
+function settleRecord(db: Database, forms: OwnProjectForms, target: EntryRow, s: Settlement, caller: FindingCaller,
+  forwarder: FindingNotes['forwarded_by'] | undefined, reporterSession: string, sinceAt: string | null, at: string, args: FindingArgs): FindingOutcome {
+  if (!allows(PAIRS.record, s)) {
     refuse(`${s.outcome}${s.diagnosis ? ` with ${s.diagnosis}` : ''} is not a settlement of a recorded line`, pairsText(PAIRS.record));
   }
   const base: FindingOutcome = { outcome: s.outcome, diagnosis: s.diagnosis, reason: s.reason, at, session: caller.session_id, agent: caller.agent, origin: 'request', ...extras(args) };
   if (s.outcome !== 'repaired') return base;
-  // The request's own authority: this session's writes, or the forwarding director's (the reporter when none is named).
-  const bound = new Set([caller.session_id, forwarder?.session ?? reporterSession].filter(Boolean) as string[]);
-  const repair = bindRequestRepair(db, forms, target, s.diagnosis!, bound, detectedAt, args, caller);
+  const auth: Authority = { own: caller.session_id, others: requestOthers(caller, forwarder, reporterSession), lifetimeFrom: sessionStartedAt(db, caller.session_id) };
+  const repair = bindReportedRepair(db, forms, target, s.diagnosis!, sinceAt, auth, args);
   return { ...base, repair };
 }
 
-function bindRequestRepair(db: Database, forms: OwnProjectForms, target: EntryRow, diagnosis: Diagnosis, bound: Set<string>,
-  sinceAt: string | null, args: FindingArgs, caller: FindingCaller): RepairReceipt {
+/** A reported line's repair: a write to the entry, or to its current successor named by repaired_entry. */
+function bindReportedRepair(db: Database, forms: OwnProjectForms, target: EntryRow, diagnosis: Diagnosis, sinceAt: string | null,
+  auth: Authority, args: FindingArgs): RepairReceipt {
   const entries = [target];
   const repairedRef = str(args.repaired_entry);
   if (repairedRef) {
@@ -432,32 +630,12 @@ function bindRequestRepair(db: Database, forms: OwnProjectForms, target: EntryRo
     }
     if (repaired.entry_id !== target.entry_id) entries.push(repaired);
   }
-  const candidates = entries.flatMap(entry => qualifyingWrites(db, forms, entry, sinceAt, diagnosis, null, 'content'))
-    .filter(q => q.write.session_id !== null && bound.has(q.write.session_id));
-  const chosen = choose(candidates, args, `no write by this session or the forwarding director to ${displayId(forms, target.entry_id)} changed the field a ${diagnosis} repair changes`);
-  return receipt(db, forms, chosen, chosen.write.session_id === caller.session_id ? 'own' : 'director');
-}
-
-function choose(candidates: Qualifier[], args: FindingArgs, none: string): Qualifier {
-  const correction = str(args.correction);
-  if (correction) {
-    const match = candidates.find(q => String(q.write.history_id) === correction || q.entry.entry_id === correction
-      || entryNumber(q.entry.entry_id) === entryNumber(correction));
-    if (!match) refuse(`no qualifying write matches correction ${correction}`, 'a correction naming a qualifying write');
-    return match;
-  }
-  if (candidates.length === 0) refuse(none, 'a repair bound to a write that changed the field the diagnosis names');
-  if (candidates.length > 1) refuse(`${candidates.length} writes qualify; name one with correction`, 'correction: the history_id an update returned, or the new entry\'s ID');
-  return candidates[0];
-}
-
-function receipt(db: Database, forms: OwnProjectForms, q: Qualifier, attribution: Attribution): RepairReceipt {
-  const current = db.query<EntryRow, [number]>(`SELECT ${ENTRY_COLUMNS} FROM state_entries WHERE id = ?`).get(q.entry.id)!;
-  return {
-    entry_id: displayId(forms, current.entry_id), write: q.width, history_id: q.write.history_id,
-    observed_revision: computeObservedRevision(current.content, current.epistemic_status, current.invalid_at),
-    attributed_session: q.write.session_id, attribution,
-  };
+  const splitAt = splitFrom(args);
+  const candidates = entries.flatMap(entry => qualifyingWrites(db, forms, entry, sinceAt, diagnosis,
+    { item: null, inPlace: entry.entry_id === target.entry_id, splitAt }));
+  const authorized = authorize(candidates, auth);
+  const chosen = choose(forms, db, authorized, args, `no write by this session or its director to ${displayId(forms, target.entry_id)} changed what a ${diagnosis} repair changes`);
+  return receipt(forms, db, chosen, chosen.attribution);
 }
 
 const extras = (args: FindingArgs): Partial<FindingOutcome> => {
@@ -477,7 +655,7 @@ function resolveItem(db: Database, args: FindingArgs, caller: FindingCaller): Fi
   if (!itemText) refuse('item is required', 'the item as the offer or console names it');
   const item = parseItem(itemText);
   if (!item) refuse(`${itemText} is not an item of this loop`, 'an L1 key, or <key>@<unit> for a stale pointer');
-  const s = settlementFrom(args);
+  const s = settlementFrom(args, PAIRS.offered);
   if (!s) refuse('outcome is required', pairsText(PAIRS.offered));
   const trigger = str(args.trigger);
   const isOwner = s.outcome === 'owner_repaired' || s.outcome === 'owner_no_change';
@@ -491,28 +669,34 @@ function resolveItem(db: Database, args: FindingArgs, caller: FindingCaller): Fi
     const at = nowIso(db);
     const existing = readFinding(db, recordId);
     if (item.kind === 'l1' && !existing) refuse(`no record ${recordId}; record the line first`, 'resolve a recorded line');
-    const notes: FindingNotes = parseNotes(existing?.notes ?? null) ?? {
-      v: 1, class: 'stale-pointer', evidence: staleEvidence(db, forms, item, target), outcomes: [], deferrals_total: 0, closures_total: 0,
-    };
     if (existing && existing.notes && !parseNotes(existing.notes)) refuse('the record\'s notes are unreadable', 'a director-commissioned pass');
+    const notes: FindingNotes = parseNotes(existing?.notes ?? null) ?? {
+      v: 1, class: 'stale-pointer', evidence: staleEvidence(forms, item, target), outcomes: [], deferrals_total: 0, closures_total: 0,
+    };
     const state = recordState(notes);
     if (state.full) refuse(FINDING_RECORD_FULL, 'nothing more until a director-commissioned pass');
-
-    // Routed records admit only owner completions; owner_no_change is terminal for its unit.
-    if (state.routed && !isOwner) return unchanged(existing!, 'resolve', notes);
-    if (isOwner && !state.routed) refuse('the item is not routed', pairsText(PAIRS.offered));
     if (state.latest?.outcome === 'owner_no_change') return unchanged(existing!, 'resolve', notes);
-    if (!isOwner) {
-      const allowed = PAIRS.offered.find(([o]) => o === s.outcome);
-      if (!allowed || (s.outcome !== 'deferred' && (!s.diagnosis || !(allowed[1] as readonly string[]).includes(s.diagnosis)))) {
-        refuse(`${s.outcome}${s.diagnosis ? ` with ${s.diagnosis}` : ''} is not allowed for this item`, pairsText(PAIRS.offered));
-      }
-    } else {
-      const routedDiagnosis = [...notes.outcomes].reverse().find(o => o.outcome === 'routed')?.diagnosis;
-      if (s.diagnosis && routedDiagnosis && s.diagnosis !== routedDiagnosis) refuse(`an owner completion keeps the routed diagnosis ${routedDiagnosis}`, `${s.outcome} (${routedDiagnosis})`);
-    }
 
-    const origin: Origin = isOwner ? 'owner' : trigger === 'notice' ? 'offer' : 'pass';
+    // Owner completions: of a routed item; a retry of a completion already recorded returns it (event idempotence).
+    const routedIndex = notes.outcomes.findLastIndex(o => o.outcome === 'routed');
+    if (isOwner) {
+      if (routedIndex < 0) refuse('the item is not routed', pairsText(PAIRS.offered));
+      const routedDiagnosis = notes.outcomes[routedIndex].diagnosis;
+      if (s.diagnosis && routedDiagnosis && s.diagnosis !== routedDiagnosis) refuse(`an owner completion keeps the routed diagnosis ${routedDiagnosis}`, `${s.outcome} (${routedDiagnosis})`);
+      if (!state.routed) {
+        if (s.outcome === 'owner_repaired') {
+          const bound = bindOwnerRepair(db, forms, item, target, notes, routedDiagnosis ?? 'content', args);
+          if (notes.outcomes.some(o => o.repair?.history_id === bound.history_id)) return unchanged(existing!, 'resolve', notes);
+        }
+        refuse('the routed item already has its owner completion', 'nothing: the owner completion is recorded');
+      }
+    } else if (state.routed) return unchanged(existing!, 'resolve', notes);
+
+    const sameRequest = item.kind === 'l1' && trigger === 'request' && notes.recorded_by?.session === caller.session_id;
+    const pairs = isOwner ? PAIRS.offered : item.kind === 'l1' && trigger === 'request' ? PAIRS.reportedRequest : PAIRS.offered;
+    if (!isOwner && !allows(pairs, s)) refuse(`${s.outcome}${s.diagnosis ? ` with ${s.diagnosis}` : ''} is not allowed for this item`, pairsText(pairs));
+
+    const origin: Origin = isOwner ? 'owner' : trigger === 'notice' ? 'offer' : sameRequest ? 'request' : 'pass';
     const outcome: FindingOutcome = { outcome: s.outcome, ...(s.diagnosis ? { diagnosis: s.diagnosis } : {}), reason: s.reason,
       at, session: caller.session_id, agent: caller.agent, origin, ...extras(args) };
     let note: string | undefined;
@@ -529,21 +713,29 @@ function resolveItem(db: Database, args: FindingArgs, caller: FindingCaller): Fi
     }
     if (s.outcome !== 'repaired' && s.outcome !== 'owner_repaired' && item.kind === 'stale' && target.invalid_at === null) {
       // An outcome other than a repair must concern a sentence the unit still carries.
-      const field = (notes.evidence.field as string | undefined) === 'summary' ? decoded(target.compact_summary) : target.content;
-      if (!citingSentences(field, item.cited!, forms.name, forms.uuid).some(sentence => digest8(sentence) === item.digest)) {
+      if (!carriesKey(target.content, item, forms) && !carriesKey(decoded(target.compact_summary), item, forms)) {
         refuse('the unit no longer carries this sentence; nothing to record', 'nothing: the item no longer applies');
       }
     }
     if (s.outcome === 'repaired' || s.outcome === 'owner_repaired') {
-      const bound = bindResolveRepair(db, forms, item, target, notes, s.diagnosis ?? ([...notes.outcomes].reverse().find(o => o.outcome === 'routed')?.diagnosis as Diagnosis),
-        origin, caller, args);
+      let repair: RepairReceipt;
+      if (isOwner) repair = bindOwnerRepair(db, forms, item, target, notes, notes.outcomes[routedIndex].diagnosis ?? 'content', args);
+      else {
+        const bound = bindItemRepair(db, forms, item, target, notes, existing, s.diagnosis!, origin, caller, args);
+        repair = bound.repair;
+        // A first repair of a stale pointer records where its evidence was: the write's old text.
+        if (!existing && bound.field) notes.evidence = { ...notes.evidence, field: bound.field === 'compact_summary' ? 'summary' : 'content',
+          sentence: bound.sentence ?? notes.evidence.sentence ?? null };
+      }
       // Event idempotence: a receipt already on the record returns its outcome, from any session.
-      if (notes.outcomes.some(o => o.repair && o.repair.history_id === bound.repair.history_id)) return unchanged(existing!, 'resolve', notes);
-      outcome.repair = bound.repair;
-      if (bound.repair.attribution === 'caller') note = FINDING_CALLER_ATTRIBUTION_NOTE;
+      if (notes.outcomes.some(o => o.repair && o.repair.history_id === repair.history_id)) return unchanged(existing!, 'resolve', notes);
+      outcome.repair = repair;
+      if (repair.attribution === 'caller') note = FINDING_CALLER_ATTRIBUTION_NOTE;
     }
     if (!existing) {
+      assertFirstNotesFit(notes);
       const appended = appendOutcome(notes, outcome, at);
+      if (appended.full) refuse(`${FINDING_RECORD_FULL}: the record with its outcome would exceed ${NOTES_ROOM} bytes`, 'a shorter reason');
       const type = findingTypeOf(outcome.diagnosis, true);
       db.query(`INSERT INTO validation_findings (finding_id, state_entry_id, session_id, finding_type, severity, disposition,
           root_cause_code, detected_by_agent, corrected_by_agent, detected_at, resolved_at, notes)
@@ -559,10 +751,14 @@ function resolveItem(db: Database, args: FindingArgs, caller: FindingCaller): Fi
   });
 }
 
-function staleEvidence(db: Database, forms: OwnProjectForms, item: ParsedItem, unit: EntryRow): Record<string, unknown> {
-  const inContent = citingSentences(unit.content, item.cited!, forms.name, forms.uuid).find(s => digest8(s) === item.digest);
-  const inSummary = inContent ? undefined : citingSentences(decoded(unit.compact_summary), item.cited!, forms.name, forms.uuid).find(s => digest8(s) === item.digest);
-  return { unit: unit.entry_id, field: inSummary ? 'summary' : 'content', sentence: inContent ?? inSummary ?? null,
+/** A new stale-pointer record's evidence from the unit as it stands (the field is fixed by a repair's write, if any). */
+function staleEvidence(forms: OwnProjectForms, item: ParsedItem, unit: EntryRow): Record<string, unknown> {
+  const find = (text: string) => citingSentences(text, item.cited!, forms.name, forms.uuid).find(s => digest8(s) === item.digest);
+  const inContent = find(unit.content);
+  const inSummary = inContent ? undefined : find(decoded(unit.compact_summary));
+  const sentence = inContent ?? inSummary;
+  return { unit: unit.entry_id, field: inSummary ? 'summary' : inContent ? 'content' : null,
+    sentence: sentence ? clipBytes(sentence, ARG_LIMITS.evidence_sentence) : null,
     cited: `${forms.canonical}:${item.cited}`, state: item.stateClass };
 }
 
@@ -571,50 +767,68 @@ function citedHead(db: Database, forms: OwnProjectForms, cited: string): string 
   return row ? currentOf(db, row) : null;
 }
 
-function bindResolveRepair(db: Database, forms: OwnProjectForms, item: ParsedItem, target: EntryRow, notes: FindingNotes,
-  diagnosis: Diagnosis, origin: Origin, caller: FindingCaller, args: FindingArgs): { repair: RepairReceipt } {
-  const field = notes.evidence.field === 'summary' ? 'compact_summary' : 'content';
-  const lastRepairAt = [...notes.outcomes].reverse().find(o => o.repair)?.at ?? null;
-  const citedRow = item.kind === 'stale' ? entryByNumber(db, forms, item.cited!) : null;
-  const evidenceAt = lastRepairAt ?? (item.kind === 'stale' ? citedRow?.invalid_at ?? null : null);
-  if (origin === 'owner') {
-    const routedAt = notes.routed_at ?? null;
-    const repairedRef = str(args.repaired_entry);
-    let entry = target;
-    if (repairedRef) {
-      const repaired = ownEntryByRef(db, forms, repairedRef);
-      if (!repaired || repaired === 'foreign') refuse(`repaired_entry ${repairedRef} was not found in this project`, 'repaired_entry as the target or its current successor');
-      if (repaired.entry_id !== target.entry_id && currentOf(db, target) !== repaired.entry_id) refuse(`${repairedRef} is not the current successor of the routed entry`, 'repaired_entry as the target or its current successor');
-      entry = repaired;
-    }
-    if (item.kind === 'stale') {
-      const text = field === 'compact_summary' ? decoded(entry.compact_summary) : entry.content;
-      if (citingSentences(text, item.cited!, forms.name, forms.uuid).some(s => digest8(s) === item.digest)) refuse('the routed sentence still carries the citation', 'owner_repaired once the citation is gone; or owner_no_change');
-    }
-    const candidates = qualifyingWrites(db, forms, entry, routedAt, item.kind === 'stale' ? 'stale_pointer' : diagnosis, item.kind === 'stale' ? item : null, field);
-    const all = entry.entry_id !== target.entry_id && candidates.length === 0
-      ? readWrites(db, entry.id, routedAt).map(write => ({ write, entry, width: 'wider' as WriteWidth })) : candidates;
-    const chosen = choose(all, args, 'no governed write to that entry after the routing changed it');
-    return { repair: receipt(db, forms, chosen, chosen.write.session_id === caller.session_id ? 'own' : 'director') };
-  }
+/**
+ * An offer's or pass's repair of the item (§3.6): an in-place update of the unit after the evidence time. Offer: the
+ * calling session's own write, or — recorded with attribution "caller" — a write in its lifetime attributed to its
+ * director. Pass and request: the calling session's writes, or in its lifetime the director's or the forwarder's.
+ */
+function bindItemRepair(db: Database, forms: OwnProjectForms, item: ParsedItem, target: EntryRow, notes: FindingNotes, existing: FindingRow | null,
+  diagnosis: Diagnosis, origin: Origin, caller: FindingCaller, args: FindingArgs): { repair: RepairReceipt; field?: 'content' | 'compact_summary'; sentence?: string } {
   if (item.kind === 'stale' && target.invalid_at !== null) refuse('the unit was superseded or retired; an offered repair is an in-place update of the unit', 'no_change, routed or deferred; a successor\'s correction is an owner completion');
-  const candidates = qualifyingWrites(db, forms, target, evidenceAt, diagnosis, item.kind === 'stale' ? item : null, field);
-  if (origin === 'pass') {
-    const bound = candidates.filter(q => q.write.session_id !== null && (q.write.session_id === caller.session_id || !isStateManagerName(q.write.actor_id)));
-    const chosen = choose(bound, args, `no write by this session or its director to ${displayId(forms, target.entry_id)} changed the field a ${diagnosis} repair changes`);
-    return { repair: receipt(db, forms, chosen, chosen.write.session_id === caller.session_id ? 'own' : 'director') };
+  const lastRepairAt = [...notes.outcomes].reverse().find(o => o.repair)?.at ?? null;
+  let sinceAt: string | null;
+  if (item.kind === 'stale') {
+    const cited = entryByNumber(db, forms, item.cited!);
+    const times = [lastRepairAt, cited?.invalid_at ?? null].filter((t): t is string => !!t).sort((a, b) => sqliteMs(a) - sqliteMs(b));
+    sinceAt = times.at(-1) ?? null;
+  } else {
+    sinceAt = recordedSince(db, notes, existing!.detected_at, caller);
+    if (lastRepairAt && (sinceAt === null || sqliteMs(lastRepairAt) > sqliteMs(sinceAt))) sinceAt = lastRepairAt;
   }
-  // Offer repair: the calling session's own write; else a write in this session's lifetime that kept the caller's attribution.
-  const own = candidates.filter(q => q.write.session_id === caller.session_id);
-  if (own.length || str(args.correction)) {
-    const pool = own.length ? own : candidates;
-    const chosen = choose(pool, args, `no write by this session to ${displayId(forms, target.entry_id)} changed the field a ${diagnosis} repair changes`);
-    return { repair: receipt(db, forms, chosen, chosen.write.session_id === caller.session_id ? 'own' : 'caller') };
+  const candidates = qualifyingWrites(db, forms, target, sinceAt, diagnosis, { item: item.kind === 'stale' ? item : null, inPlace: true, splitAt: splitFrom(args) });
+  const lifetimeFrom = sessionStartedAt(db, caller.session_id);
+  const others = origin === 'offer'
+    ? new Map<string, Attribution>(caller.director_session && caller.director_session !== caller.session_id ? [[caller.director_session, 'caller']] : [])
+    : requestOthers(caller, notes.forwarded_by, item.kind === 'l1' && !notes.forwarded_by ? existing?.session_id ?? undefined : undefined);
+  const authorized = authorize(candidates, { own: caller.session_id, others, lifetimeFrom });
+  const chosen = choose(forms, db, authorized, args,
+    `no write by this session${origin === 'offer' ? '' : ' or its director'} to ${displayId(forms, target.entry_id)} changed what a ${diagnosis} repair changes`);
+  const sentence = chosen.before && item.kind === 'stale'
+    ? citingSentences(chosen.before, item.cited!, forms.name, forms.uuid).find(s => digest8(s) === item.digest) : undefined;
+  return { repair: receipt(forms, db, chosen, chosen.attribution), field: chosen.field,
+    sentence: sentence ? clipBytes(sentence, ARG_LIMITS.evidence_sentence) : undefined };
+}
+
+/**
+ * An owner completion: the correcting write of any session after the routing, to the routed entry or to its current
+ * successor (`repaired_entry`), where a stale pointer's sentence must have gone from the text that carried it.
+ */
+function bindOwnerRepair(db: Database, forms: OwnProjectForms, item: ParsedItem, target: EntryRow, notes: FindingNotes,
+  routedDiagnosis: Diagnosis, args: FindingArgs): RepairReceipt {
+  const routedAt = notes.routed_at ?? null;
+  const repairedRef = str(args.repaired_entry);
+  let entry = target;
+  if (repairedRef) {
+    const repaired = ownEntryByRef(db, forms, repairedRef);
+    if (!repaired || repaired === 'foreign') refuse(`repaired_entry ${repairedRef} was not found in this project`, 'repaired_entry as the target or its current successor');
+    if (repaired.entry_id !== target.entry_id && currentOf(db, target) !== repaired.entry_id) refuse(`${repairedRef} is not the current successor of the routed entry`, 'repaired_entry as the target or its current successor');
+    entry = repaired;
   }
-  const started = sessionStartedAt(db, caller.session_id);
-  const lifetime = candidates.filter(q => started !== null && q.write.at >= started && !isStateManagerName(q.write.actor_id));
-  const chosen = choose(lifetime, args, `no write by this session to ${displayId(forms, target.entry_id)} changed the field a ${diagnosis} repair changes`);
-  return { repair: receipt(db, forms, chosen, 'caller') };
+  const splitAt = splitFrom(args);
+  const stale = item.kind === 'stale' && (routedDiagnosis === 'stale_pointer' || routedDiagnosis === 'content');
+  if (stale && (carriesKey(entry.content, item, forms) || carriesKey(decoded(entry.compact_summary), item, forms))) {
+    refuse('the routed sentence still carries the citation', 'owner_repaired once the citation is gone; or owner_no_change');
+  }
+  let candidates: Qualifier[];
+  if (stale) {
+    candidates = qualifyingWrites(db, forms, entry, routedAt, 'stale_pointer',
+      { item, inPlace: entry.entry_id === target.entry_id, predecessor: entry.entry_id !== target.entry_id ? target : undefined, splitAt });
+  } else {
+    candidates = qualifyingWrites(db, forms, entry, routedAt, routedDiagnosis === 'matching' ? 'matching' : 'content',
+      { item: null, inPlace: entry.entry_id === target.entry_id, splitAt });
+  }
+  const chosen = choose(forms, db, candidates, args, 'no governed write to that entry after the routing changed it');
+  return receipt(forms, db, chosen, 'director');
 }
 
 // ─── Persistence ─────────────────────────────────────────────────

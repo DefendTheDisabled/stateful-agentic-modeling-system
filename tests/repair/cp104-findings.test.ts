@@ -156,7 +156,10 @@ describe('CP-stm-104 resolve: stale pointers', () => {
     db.query("INSERT INTO sessions (id, started_at) VALUES ('ses_sm', datetime('now', '-1 minute'))").run();
     await updateEntry(db, { entry_id: f.unit, version: version(db, f.unit), on_behalf_of_session_id: 'ses_director', on_behalf_of_actor_id: 'principal-opus',
       content_edits: [{ op: 'replace', old_text: `${NAME}:${num(f.owner)}`, new_text: `${NAME}:${num(f.successor)}` }], reason: 'repoint' } as any, null, SM);
-    const out = executeFinding(db, { action: 'resolve', item: f.item, outcome: 'repaired', diagnosis: 'stale_pointer', reason: 'r', trigger: 'notice' }, SM_CALLER);
+    const args = { action: 'resolve', item: f.item, outcome: 'repaired', diagnosis: 'stale_pointer', reason: 'r', trigger: 'notice' };
+    // Without the host's parent session the exception cannot be bound (audit F3): only own writes qualify.
+    expect(() => executeFinding(db, args, SM_CALLER)).toThrow(/no write by this session/);
+    const out = executeFinding(db, args, { ...SM_CALLER, director_session: 'ses_director' });
     expect(out.repair).toMatchObject({ attribution: 'caller', attributed_session: 'ses_director' });
     expect(out.note).toContain('on_behalf_of');
   });

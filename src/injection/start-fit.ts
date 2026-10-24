@@ -200,16 +200,25 @@ export function parseStartFit(raw: string | null | undefined): ParsedStartFit {
   } catch { return { state: 'malformed' }; }
 }
 
-/** CP-stm-104: H-stale counts in a fixed key order, so encounter order alone never reads as a change. */
-const canonicalHeld = (v: HeldCitedNotCurrent | undefined) => v === undefined ? 'null'
-  : JSON.stringify([v.citations, v.entries, v.checked, Object.entries(v.by_state).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))]);
+/**
+ * CP-stm-104: each optional field through its tolerant reader, in a fixed key order, so encounter order alone never
+ * reads as a change and a malformed stored field (audit F13) compares as 'unreadable' instead of throwing.
+ */
+const canonicalHeld = (sample: StartFitSample): string => {
+  const v = sampleHeldCited(sample);
+  return typeof v === 'string' ? v
+    : JSON.stringify([v.citations, v.entries, v.checked, Object.entries(v.by_state).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))]);
+};
+const canonicalPointers = (sample: StartFitSample): string => {
+  const v = samplePointers(sample);
+  return typeof v === 'string' ? v : JSON.stringify([v.total, v.pairs]);
+};
 
 /** Same day, same condition, same entry counts and the same shortened IDs: a later start that says nothing new. */
 const equivalent = (a: StartFitSample, b: StartFitSample) => a.day === b.day && a.allowance === b.allowance
   && START_FIT_SECTIONS.every(key => a.shortened[key] === b.shortened[key] && a.entries[key] === b.entries[key])
   && a.ids_total === b.ids_total && a.ids.length === b.ids.length && a.ids.every((id, i) => id === b.ids[i])
-  && canonicalHeld(a.held_cited_not_current) === canonicalHeld(b.held_cited_not_current)
-  && JSON.stringify(a.stale_pointers ?? null) === JSON.stringify(b.stale_pointers ?? null);
+  && canonicalHeld(a) === canonicalHeld(b) && canonicalPointers(a) === canonicalPointers(b);
 
 /**
  * The record after one sampled start, or null when nothing should be written: a newer-format record (left alone); a

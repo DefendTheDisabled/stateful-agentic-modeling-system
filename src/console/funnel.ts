@@ -17,8 +17,9 @@ export interface FunnelLine { kind: 'misled' | 'stale' | 'unfindable'; line: str
 export interface Funnel {
   state: 'complete' | 'partial' | 'unknown';
   reason?: string;
-  written: number; written_by_kind: Record<string, number>; sent_markers: number;
-  forwarded: number; recorded: number; misled_ratings: number;
+  /** Null when the host store could not be read (unknown, not zero). */
+  written: number | null; written_by_kind: Record<string, number>; sent_markers: number | null;
+  forwarded: number | null; recorded: number; misled_ratings: number;
   forwarded_share_within_7_days: number | null;
   examples: { written: string[]; not_forwarded: string[] };
 }
@@ -39,12 +40,17 @@ export function writtenLines(text: string): { lines: Array<{ kind: FunnelLine['k
   });
   if (start < 0) return { lines: [], sent };
   const lines: Array<{ kind: FunnelLine['kind']; line: string; entry: string }> = [];
-  for (const row of rows.slice(start + 1)) {
+  const rest = rows.slice(start + 1);
+  let i = 0;
+  for (; i < rest.length; i++) {
+    const row = rest[i];
     if (/^\s*```/.test(row) || /^\s*>/.test(row)) break;
     const match = LINE.exec(row);
     if (!match) { if (row.trim() === '' || /^\s{2,}/.test(row)) continue; break; }
     lines.push({ kind: match[1].toLowerCase() as FunnelLine['kind'], line: normalizeLine(row), entry: match[2].replace(/[.,;)]+$/, '') });
   }
+  // Audit F15: a block counts as written only when it ends the message (an example followed by prose does not).
+  if (rest.slice(i).some(row => row.trim() !== '')) return { lines: [], sent };
   return { lines, sent };
 }
 
@@ -62,6 +68,16 @@ export function forwardedLines(text: string): string[] {
   return out;
 }
 
+/** The last (or first) `max` UTF-8 bytes of a text, cut at a character boundary. */
+function clipUtf8(text: string, max: number, keepEnd: boolean): string {
+  const buffer = Buffer.from(text, 'utf8');
+  if (buffer.length <= max) return text;
+  let slice = keepEnd ? buffer.subarray(buffer.length - max) : buffer.subarray(0, max);
+  // Drop a split character at the cut edge.
+  const decoded = slice.toString('utf8');
+  return keepEnd ? decoded.replace(/^\uFFFD+/, '') : decoded.replace(/\uFFFD+$/, '');
+}
+
 export interface FunnelInput {
   db: Database; hostDb: Database | null; sinceMs: number; ownEntry: (ref: string) => boolean;
 }
@@ -73,7 +89,7 @@ export function readFunnel(input: FunnelInput): Funnel {
     `SELECT COUNT(*) AS n FROM validation_findings WHERE finding_id >= 'cp104:l1:' AND finding_id < 'cp104:l1;' AND detected_at >= ?`).get(since)?.n ?? 0;
   const misled = once(db).query<{ n: number }, [string]>(
     `SELECT COUNT(*) AS n FROM retrieval_feedback WHERE useful_score < 0.1 AND created_at >= ? AND ltrim(COALESCE(feedback_reason, ''), ' -') LIKE 'misled:%'`).get(since)?.n ?? 0;
-  const empty: Funnel = { state: 'unknown', written: 0, written_by_kind: {}, sent_markers: 0, forwarded: 0, recorded, misled_ratings: misled,
+  const empty: Funnel = { state: 'unknown', written: null, written_by_kind: {}, sent_markers: null, forwarded: null, recorded, misled_ratings: misled,
     forwarded_share_within_7_days: null, examples: { written: [], not_forwarded: [] } };
   if (!hostDb) return { ...empty, reason: 'no host session store in this process' };
   let partial = false;
@@ -101,11 +117,25 @@ export function readFunnel(input: FunnelInput): Funnel {
       ? `SELECT id, time_created FROM message WHERE session_id = ? AND json_extract(data, '$.role') = 'user' ORDER BY time_created, id LIMIT 1`
       : `SELECT id, time_created FROM message WHERE session_id = ? AND json_extract(data, '$.role') = 'assistant' ORDER BY time_created DESC, id DESC LIMIT 1`).get(session);
     if (!message) return null;
-    const parts = once(hostDb).query<{ text: string | null }, [string]>(
-      `SELECT json_extract(data, '$.text') AS text FROM part WHERE message_id = ? AND json_extract(data, '$.type') = 'text'
-         AND COALESCE(json_extract(data, '$.synthetic'), 0) = 0 ORDER BY id`).all(message.id);
-    let text = parts.map(p => p.text ?? '').join('\n');
-    if (Buffer.byteLength(text, 'utf8') > FUNNEL_MAX_MESSAGE_BYTES) { text = text.slice(-FUNNEL_MAX_MESSAGE_BYTES); partial = true; }
+    // Audit F11: at most FUNNEL_MAX_MESSAGE_BYTES of text per message reach JavaScript (plus one clipped part): parts
+    // are read one at a time — last first for a final message, first first for an opening — each clipped in SQL.
+    const fromEnd = order === 'last-assistant';
+    const statement = hostDb.prepare<{ text: string | null }, [string]>(
+      `SELECT ${fromEnd ? `substr(json_extract(data, '$.text'), -${FUNNEL_MAX_MESSAGE_BYTES})` : `substr(json_extract(data, '$.text'), 1, ${FUNNEL_MAX_MESSAGE_BYTES})`} AS text
+         FROM part WHERE message_id = ? AND json_extract(data, '$.type') = 'text'
+         AND COALESCE(json_extract(data, '$.synthetic'), 0) = 0 ORDER BY id ${fromEnd ? 'DESC' : 'ASC'}`);
+    const pieces: string[] = [];
+    let total = 0;
+    try {
+      for (const part of statement.iterate(message.id)) {
+        if (total >= FUNNEL_MAX_MESSAGE_BYTES) { partial = true; break; }
+        const piece = part.text ?? '';
+        pieces.push(piece);
+        total += Buffer.byteLength(piece, 'utf8') + 1;
+      }
+    } finally { statement.finalize(); }
+    let text = (fromEnd ? pieces.reverse() : pieces).join('\n');
+    if (Buffer.byteLength(text, 'utf8') > FUNNEL_MAX_MESSAGE_BYTES) { text = clipUtf8(text, FUNNEL_MAX_MESSAGE_BYTES, fromEnd); partial = true; }
     return { text, at: message.time_created };
   };
 
