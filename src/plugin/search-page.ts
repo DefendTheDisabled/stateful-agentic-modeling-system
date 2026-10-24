@@ -17,9 +17,10 @@ import {
   PASSAGE_LABEL_BYTES, READ_OUTPUT_MAX_LINES, SEARCH_EXCERPT_BYTES, SEARCH_PASSAGE_ROW_BYTES, SEARCH_PASSAGE_WINDOW_BYTES, SEARCH_PASSAGES_PER_ROW,
 } from '../constants.js';
 import { selectPassages, type ShownPassage } from './passages.js';
+import { utf8Length } from './read-output.js';
 import {
-  READ_EXTRACT_SUMMARY_SOURCE, READ_NOTE_SEARCH, READ_PAGE_SHIFT_CLAUSE, READ_PARTIAL_ROW_CUE, utf8Length,
-} from './read-output.js';
+  READ_EXTRACT_SUMMARY_SOURCE, READ_NOTE_SEARCH, READ_PAGE_EXACT_ID, READ_PARTIAL_ROW_CUE, searchPageText,
+} from './read-output-text.js';
 import { formatSearchOutputText } from './search-output.js';
 import type { SearchPresentationFacts } from './search-observations.js';
 
@@ -70,13 +71,7 @@ export function openingExcerpt(text: string, maxBytes: number): string {
 }
 
 /** The page string (CP §4.3). */
-export function searchPageLine(offset: number, delivered: number, total: number, next: number | null, order: 'best first' | 'newest first'): string {
-  if (total === 0 && delivered === 0) return 'no matching results';
-  if (delivered === 0) return `no results at offset ${offset}; ${total} matching`;
-  return `results ${offset + 1}-${offset + delivered} of ${total} matching, ${order}; `
-    + (next === null ? 'no more results' : `next page: offset=${next}`)
-    + (offset > 0 ? READ_PAGE_SHIFT_CLAUSE : '');
-}
+export const searchPageLine = searchPageText; // wording: read-output-text.ts
 
 /** One row in a given form: the read layer's keys in order without `highlight`, the body last (D-4, D-28). */
 function rowInForm(row: SearchResult, form: SearchRowForm, facts: EntryPresentationFacts | undefined, passages: () => { parts: ShownPassage[]; otherMatches: number }): Record<string, unknown> {
@@ -161,7 +156,7 @@ export function presentSearchPage(raw: SearchOutput & Record<string, unknown>, o
     const partial = forms.slice(0, n).some((f) => f !== 'full');
     return {
       ...head,
-      page: exact ? 'result 1 of 1' : searchPageLine(effectiveOffset, n, total, next, order),
+      page: exact ? READ_PAGE_EXACT_ID : searchPageLine(effectiveOffset, n, total, next, order),
       next_offset: next,
       ...(options.searchRef ? { search_ref: options.searchRef } : {}),
       ...(partial ? { note: READ_NOTE_SEARCH } : {}),

@@ -84,6 +84,10 @@ import { parseMigrationSource } from '../write/migration-source.js';
 import { hybridSearch, searchOffset, type DeliveredEntryState, type EntryPresentationFacts, type SearchCallObservation } from '../read/search.js';
 import { presentSearchPage, type SearchPage } from './search-page.js';
 import {
+  READ_FROM_CONTINUE_WITH, READ_HINT_CONTINUE_WITH, READ_HINT_NEXT_OFFSET, READ_OFFSET_ARG_DESCRIPTION, READ_PARTS_DESCRIPTION_SENTENCE,
+  SUMMARY_USE_SITES,
+} from './read-output-text.js';
+import {
   READ_HOW_ENTRIES, clipTitle, describeItems, fitToolOutput, itemRanges, overlapOf, readFullTextThreshold, readOutputBudget,
 } from './read-output.js';
 import { formatLinedOutput } from './search-output.js';
@@ -651,8 +655,8 @@ function maintenanceTargetTable(sql: string): string {
 
 // ─── Tool Definitions ───────────────────────────────────────
 
-export const CREATION_SUMMARY_DESCRIPTION = 'Your summary of the entry, used where the entry itself is not shown (session-start index; search results that show part of an entry; always-loaded fallback). After trimming, 10–600 characters and shorter than the content. When the entry is created: a short entry is its own summary and yours is not stored; otherwise valid text is stored, and invalid text is neither stored nor shortened - SAMS stores an extract awaiting your summary, with a warning saying why. A declined write (REINFORCE, MERGE_SUGGESTED) stores no summary.';
-export const UPDATE_SUMMARY_DESCRIPTION = 'Your summary of the entry, used where the entry itself is not shown (session-start index; search results that show part of an entry; always-loaded fallback). After trimming, 10–600 characters and shorter than the content. Rejected text is not stored or shortened. On rejection, unchanged content keeps its previous summary; changed long content gets an extract awaiting an agent summary; changed short content is its own summary and needs no agent summary. The warning reports which result was kept.';
+export const CREATION_SUMMARY_DESCRIPTION = 'Your summary of the entry, used where the entry itself is not shown ' + SUMMARY_USE_SITES + '. After trimming, 10–600 characters and shorter than the content. When the entry is created: a short entry is its own summary and yours is not stored; otherwise valid text is stored, and invalid text is neither stored nor shortened - SAMS stores an extract awaiting your summary, with a warning saying why. A declined write (REINFORCE, MERGE_SUGGESTED) stores no summary.';
+export const UPDATE_SUMMARY_DESCRIPTION = 'Your summary of the entry, used where the entry itself is not shown ' + SUMMARY_USE_SITES + '. After trimming, 10–600 characters and shorter than the content. Rejected text is not stored or shortened. On rejection, unchanged content keeps its previous summary; changed long content gets an extract awaiting an agent summary; changed short content is its own summary and needs no agent summary. The warning reports which result was kept.';
 export const ENTRY_ID_DESCRIPTION = 'Entry ID as SAMS shows it (project-name:number) or as stored (project-uuid:number). An entry of another project also needs target_project naming that project.';
 export const SUPERSEDE_DESCRIPTION = "Replace an entry with a successor when the understanding itself has changed. The old entry is marked superseded and linked to its successor; nothing is deleted. Fields you omit carry over from the old entry: title, type, section, tags, triggers, subject, confidence, confidence_source and preserve_until. epistemic_status starts as 'asserted' and valid_at is unset unless you supply them; injection_priority and foundational are re-derived unless supplied or deliberately pinned. successor_metadata reports each of these fields' value and source; compact_summary_status says whether an agent summary is pending.";
 export const WRITE_DESCRIPTION = "Create a new state entry, unless SAMS's duplicate check returns another action. If your content matches an existing entry's after ignoring dates (YYYY-MM-DD, with optional THH:MM) and whitespace, SAMS returns REINFORCE: the existing entry is strengthened, and your content and metadata are not stored. Otherwise, a closely similar entry of the same type (and section) returns MERGE_SUGGESTED with up to three similar entries and their summaries, and nothing is created; agent_state entries in section 'Session Performance' skip this similarity check. Check action before reporting what was stored.";
@@ -1034,7 +1038,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       include_archived: z.boolean().optional().describe('Include archived entries'),
       since: z.string().optional().describe('ISO 8601 — entries modified at or after this time; no offset means UTC'),
       max_results: z.number().optional().describe('Maximum results (default from sams.json sams_search_max_results; 10 if unset)'),
-      offset: z.number().optional().describe('Where this page starts in the result list (default 0); pass a page\'s next_offset.'),
+      offset: z.number().optional().describe(READ_OFFSET_ARG_DESCRIPTION),
       cross_project: z.boolean().optional().describe('Search every active federated project, this one included, unless project_ids or project_group selects projects.'),
       project_group: z.string().optional().describe('Search this group\'s member projects; this project only if a member. Used only when project_ids is not given.'),
       project_ids: z.array(z.string()).optional().describe('Search exactly these projects (names or UUIDs); this project only if named. An empty list searches this project only; ignored when cross_project is false.'),
@@ -1120,15 +1124,15 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.sams_get_state = {
-    description: GET_STATE_CORE_DESCRIPTION + ' Scoring counters are omitted unless include_scoring is true. A result too large for one output arrives in parts; each part\'s first line says what it holds and how to continue.',
+    description: GET_STATE_CORE_DESCRIPTION + ' Scoring counters are omitted unless include_scoring is true.' + READ_PARTS_DESCRIPTION_SENTENCE,
     args: {
       entry_ids: z.array(z.string()).describe('Entry IDs to retrieve'),
       include_history: z.boolean().optional().describe('Include version history'),
       include_lineage: z.boolean().optional().describe('Include merge lineage'),
       include_related: z.boolean().optional().describe('Include related entries'),
       include_scoring: z.boolean().optional().describe('Include the legacy scoring counters otherwise omitted (storage and retrieval strength, access and utility statistics, negative feedback count, TWU/TWEM and their session anchors), which this build no longer updates, and the content hash. merge_generation and times_derived are always returned.'),
-      output_offset: z.number().optional().describe('From continue_with.'),
-      output_fingerprint: z.string().optional().describe('From continue_with.'),
+      output_offset: z.number().optional().describe(READ_FROM_CONTINUE_WITH),
+      output_fingerprint: z.string().optional().describe(READ_FROM_CONTINUE_WITH),
     },
     execute: async (args, ctx) => {
       // CP-stm-087 A2: fetch observation; the watermark is read at fetch start, best effort.
@@ -1418,8 +1422,8 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           for (const key of ['content', 'replacement_content']) if (unknown.includes(key)) hints[key] = 'new_content';
         }
         // CP-stm-099 (C-0.7): continuation and paging fields copied into the wrong place.
-        if (unknown.includes('continue_with') && accepted.includes('output_offset')) hints.continue_with = 'pass its contents as the arguments';
-        if (unknown.includes('next_offset') && (name === 'sams_search' || name === 'session_search')) hints.next_offset = 'offset';
+        if (unknown.includes('continue_with') && accepted.includes('output_offset')) hints.continue_with = READ_HINT_CONTINUE_WITH;
+        if (unknown.includes('next_offset') && (name === 'sams_search' || name === 'session_search')) hints.next_offset = READ_HINT_NEXT_OFFSET;
         return JSON.stringify({ error: `Unknown parameter(s) for ${name}: ${unknown.join(', ')}. Accepted: ${accepted.join(', ')}.`, code: 'UNKNOWN_PARAMETER', hints });
       }
       return execute(args, ctx);
