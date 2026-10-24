@@ -118,6 +118,36 @@ describe('CP-100 A-read: sams_get_state', () => {
     expect(part1.includes('"cited_not_current"')).toBe(true);
     expect(part1.indexOf('"cited_not_current"')).toBeLessThan(part1.indexOf('"content"') < 0 ? Infinity : part1.indexOf('"content"'));
   });
+
+  test('G-R2: a cited entry superseded between two parts restarts the result once, which then completes', async () => {
+    const ids = await world(w.localDb, LOCAL_ID);
+    w.localDb.query('UPDATE state_entries SET content = ? WHERE entry_id = ?').run(`${ids.content} ${'z'.repeat(9000)}`, ids.self);
+    const tools = w.tools({ read_output_max_bytes: 4096 });
+    const call = async (args: Record<string, unknown>, n: number) => await tools.sams_get_state.execute(args as never, w.ctx(`r${n}`) as never) as string;
+    const head = (text: string) => JSON.parse(text.slice(0, text.indexOf('\n'))).output_part;
+    const first = await call({ entry_ids: [ids.self] }, 0);
+    const next = head(first).continue_with;
+    expect(next).not.toBeNull();
+    expect(first.includes(`"id":"${display(LOCAL_ID, ids.current)}"`)).toBe(false);
+    // the current entry the citer names is superseded after part 1: its list, ahead of the body, changes
+    const successor = await w.supersede(w.localDb, ids.current, 'A later current entry.', 'Current, revised');
+    let text = await call(next, 1);
+    expect(head(text).restarted).toBe(true);
+    let body = text.slice(text.indexOf('\n') + 1);
+    let restarts = 1;
+    for (let n = 2, args = head(text).continue_with; args; n++) {
+      text = await call(args, n);
+      if (text.startsWith('{"output_part"')) {
+        if (head(text).restarted) restarts++;
+        body += text.slice(text.indexOf('\n') + 1); args = head(text).continue_with;
+      } else { body += text; args = null; }
+      expect(n).toBeLessThan(20);
+    }
+    expect(restarts).toBe(1);
+    const whole = JSON.parse(body);
+    expect(whole.entries[0].cited_not_current[0]).toEqual({ id: display(LOCAL_ID, ids.old), state: 'superseded', current_successor: display(LOCAL_ID, ids.successor) });
+    expect(whole.entries[0].cited_not_current).toContainEqual({ id: display(LOCAL_ID, ids.current), state: 'superseded', current_successor: display(LOCAL_ID, successor) });
+  });
 });
 
 describe('CP-100 A-read: sams_search', () => {
