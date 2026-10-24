@@ -578,7 +578,7 @@ sams_merge refuses sources with a future preserve_until or that are always-loade
 | Constant | Value | Purpose |
 |----------|-------|---------|
 | `DEFAULT_MAX_INJECTION_TOKENS` | 25000 | Advisory held-model/recent-changes default |
-| `INDEX_TOKEN_BUDGET` | 8000 | Separate firm whole-index-section default; resolved 0 turns the index off |
+| `INDEX_TOKEN_BUDGET` | 8000 | Separate firm default for the session-start task block and the ranked index; resolved 0 turns both off |
 | `TIER_1_BUDGET_RATIO` | 0.25 | Legacy public helper value; not used by session-start selection |
 | `PHASE_RESERVED_RATIO` | 0.40 | Legacy fill-helper value; not used by session-start selection |
 | `SUBJECT_DAMPENING_FACTOR` | 0.7 | Legacy fill-helper value; not used by session-start selection |
