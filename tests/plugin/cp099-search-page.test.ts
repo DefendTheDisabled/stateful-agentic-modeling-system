@@ -1,6 +1,7 @@
 /**
  * CP-stm-099 Part A (§4.1–4.4; gates G-A2, G-A5 and the Part A focused tests of §13.1): the sams_search page.
  * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-24T00:21-05:00
+ * Edited by: Partner-Opus 2026-10-24T03:28-05:00 - note-clause seam test (audit confirmation F6)
  *
  * Every row the search returns appears, in its order; an entry of at most read_full_text_max_bytes is whole, a longer
  * one is its summary plus passages with its size and a fetch cue; the final page is measured against the budget and
@@ -221,6 +222,48 @@ describe('CP-099 Part A — the three-step backstop (presenter unit)', () => {
     expect(tight.facts.deferred_to_next_page).toBeGreaterThan(0);
     expect(String(tight.value.note)).not.toContain('C-clause.');
     expect(utf8Length(formatSearchOutputText(tight.value))).toBeLessThanOrEqual(8_192);
+  });
+  test('note-clause seam (audit confirmation F6): a frozen copy of the rows, one call per candidate page, and the page returned is the page measured', () => {
+    const one = [row(0, 'alpha short', 'T')];
+    type Provider = (rows: readonly Readonly<Record<string, unknown>>[]) => Record<string, string | undefined>;
+    const run = (provider: Provider) => presentSearchPage({ results: one, total_matches: 1 } as never,
+      { query: 'alpha', route: 'ranked', offset: 0, facts, budget: 8_192, fullMax: 16_384, noteClauses: provider });
+    const lineBytes = (value: Record<string, unknown>) => formatSearchOutputText(value).split('\n').slice(2, -2)
+      .map(l => Buffer.byteLength(l.replace(/,$/, ''), 'utf8'));
+    // pure control: one call, the note shown, byte facts equal to the wire rows
+    let calls = 0;
+    const pure = run(() => { calls++; return { meaning_cue: 'M.' }; });
+    expect(calls).toBe(1);
+    expect(pure.value.note).toBe('M.');
+    expect(pure.facts.rows.map(r => r.displayed_bytes)).toEqual(lineBytes(pure.value));
+    // a provider that tries to change a row receives a frozen copy: the wire row and its byte fact are unchanged
+    let threw = false;
+    const mut = run((rows) => {
+      try { (rows[0] as Record<string, unknown>).content = 'Z'.repeat(60_000); } catch { threw = true; }
+      return { meaning_cue: 'M.' };
+    });
+    expect(threw).toBe(true);
+    expect((mut.value.results as Record<string, unknown>[])[0].content).toBe('alpha short');
+    expect(utf8Length(formatSearchOutputText(mut.value))).toBe(utf8Length(formatSearchOutputText(pure.value)));
+    expect(mut.facts.rows.map(r => r.displayed_bytes)).toEqual(lineBytes(mut.value));
+    // a provider whose answer would change between calls is called once for this page: the returned note is the measured one
+    let k = 0;
+    const flip = run(() => (++k === 1 ? { meaning_cue: 'M.' } : { meaning_cue: 'Z'.repeat(60_000) }));
+    expect(k).toBe(1);
+    expect(flip.value.note).toBe('M.');
+    expect(utf8Length(formatSearchOutputText(flip.value))).toBeLessThanOrEqual(8_192);
+    // over several candidate pages (a tight page that defers rows) the page returned fits, with the note of its own rows
+    const many = [...Array(30).keys()].map(i => row(i, 'alpha ' + long('alpha', 3_000)));
+    let seen = 0;
+    const tight = presentSearchPage({ results: many, total_matches: 30 } as never, {
+      query: 'alpha', route: 'ranked', offset: 0, facts, budget: 8_192, fullMax: 16_384,
+      noteClauses: (rows) => { seen++; return { meaning_cue: `rows=${rows.length}.` }; },
+    });
+    expect(tight.facts.deferred_to_next_page).toBeGreaterThan(0);
+    expect(seen).toBeGreaterThan(1);
+    expect(String(tight.value.note)).toContain(`rows=${tight.returnedRows.length}.`);
+    expect(utf8Length(formatSearchOutputText(tight.value))).toBeLessThanOrEqual(8_192);
+    expect(tight.facts.rows.map(r => r.displayed_bytes)).toEqual(lineBytes(tight.value));
   });
   test('single-row residual: one summary row still over the budget is returned as is', () => {
     const p = present([row(0, 'alpha ' + long('alpha', 30_000), 'T'.repeat(10_000))], 8_192);
