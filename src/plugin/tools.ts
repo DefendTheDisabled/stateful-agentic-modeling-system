@@ -84,7 +84,7 @@ import { parseMigrationSource } from '../write/migration-source.js';
 import { hybridSearch, searchOffset, type DeliveredEntryState, type EntryPresentationFacts, type SearchCallObservation } from '../read/search.js';
 import { presentSearchPage, type SearchPage } from './search-page.js';
 import {
-  READ_FROM_CONTINUE_WITH, READ_HINT_CONTINUE_WITH, READ_HINT_NEXT_OFFSET, READ_OFFSET_ARG_DESCRIPTION,
+  READ_FROM_CONTINUE_WITH, READ_HINT_CONTINUE_WITH, READ_HINT_NEXT_OFFSET,
   SUMMARY_USE_SITES,
 } from './read-output-text.js';
 import {
@@ -1072,7 +1072,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       include_archived: z.boolean().optional().describe('Include archived entries'),
       since: z.string().optional().describe('ISO 8601 — entries modified at or after this time; no offset means UTC'),
       max_results: z.number().optional().describe('Maximum results (default from sams.json sams_search_max_results; 10 if unset)'),
-      offset: z.number().optional().describe(READ_OFFSET_ARG_DESCRIPTION),
+      offset: z.number().optional(),
       cross_project: z.boolean().optional().describe('Search every active federated project, this one included, unless project_ids or project_group selects projects.'),
       project_group: z.string().optional().describe('Search this group\'s member projects; this project only if a member. Used only when project_ids is not given.'),
       project_ids: z.array(z.string()).optional().describe('Search exactly these projects (names or UUIDs); this project only if named. An empty list searches this project only; ignored when cross_project is false.'),
@@ -1358,7 +1358,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       session_id: z.string().optional().describe('Search within specific session only'),
       limit: z.number().optional().describe('Maximum results (default from sams.json session_search_max_results; 20 if unset)'),
       project: z.string().optional().describe("Project filter: name, path, UUID, or 'all'. Routes to that project's session indexes."),
-      offset: z.number().optional().describe(READ_OFFSET_ARG_DESCRIPTION),
+      offset: z.number().optional(),
     },
     execute: async (args) => {
       try {
