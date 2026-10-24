@@ -12,8 +12,7 @@ import { readSnapshotData, isCurrentStartRow, isSessionPerformance, isProfile, n
 import { validQueryVector, readStartIndexEvidence, rankStartIndex, fitStartIndex, startIndexCapacity, curatedPrefix,
   selectTaskBlock, type TaskBlock } from './start-index.js';
 import { measureStateBlock, heldSectionLength, heldCitationStats, citedNumbers, HELD_SECTIONS } from './formatting.js';
-import { resolveEntryIds } from '../read/tools.js';
-import { findReplacement } from '../core/replacement.js';
+import { findReplacement, findReplacements } from '../core/replacement.js';
 import type { CitedCurrency, SnapshotCurrency } from '../types.js';
 
 export interface SnapshotSelectionInput {
@@ -107,11 +106,21 @@ export function resolveHeldCurrency(
     const numbers = new Set<string>();
     for (const text of texts) if (text) for (const number of citedNumbers(text, projectName, uuid)) numbers.add(number);
     const list = [...numbers];
-    const resolved = resolveEntryIds(db, list.map(number => uuid ? `${uuid}:${number}` : `${projectName}:${number}`));
+    // The snapshot already holds every row of an active type, keyed by stored ID: an own-project number resolves under
+    // the project's ID prefixes in resolveEntryIds' order without a lookup per number.
+    const meta = new Map(db.query<{ key: string; value: string }, []>(
+      "SELECT key, value FROM project_meta WHERE key IN ('project_uuid', 'project_id', 'project_name')",
+    ).all().map(row => [row.key, row.value]));
+    const prefixes = [...new Set([uuid ?? meta.get('project_uuid'), meta.get('project_id'), meta.get('project_name') ?? projectName]
+      .filter((prefix): prefix is string => !!prefix))];
+    const rows = list.map(number => prefixes.map(prefix => data.byId.get(`${prefix}:${number}`)).find(row => !!row));
+    // One pass over the replacement chains: old versions of one long chain share its walk (findReplacements).
+    const pending = rows.filter((row): row is SnapshotRow => !!row && row.invalid_at !== null && !data.evidence.get(row.id)!.replacement);
+    const routes = pending.length ? findReplacements(db, pending.map(row => row.id)) : new Map();
+    for (const row of pending) data.evidence.get(row.id)!.replacement = routes.get(row.id)!;
     const states: Record<string, CitedCurrency> = {};
     list.forEach((number, i) => {
-      const address = resolved[i];
-      const row = 'stored_id' in address ? data.byId.get(address.stored_id) : undefined;
+      const row = rows[i];
       if (!row) { states[number] = { state: 'not_found', current_successor: null }; return; }
       if (row.invalid_at === null) {
         states[number] = { state: row.epistemic_status === 'eliminated' ? 'ruled_out' : row.injection_priority === 'ARCHIVE' ? 'record' : 'current',

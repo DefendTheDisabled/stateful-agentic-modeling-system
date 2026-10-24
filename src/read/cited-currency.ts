@@ -4,7 +4,7 @@
  */
 import type { Database } from 'bun:sqlite';
 import { ownCitationPattern } from '../core/citations.js';
-import { findReplacement } from '../core/replacement.js';
+import { findReplacements, type Replacement } from '../core/replacement.js';
 import type { ReadNoteClauses } from '../plugin/read-output.js';
 import { READ_NOTE_CITED_CURRENCY, READ_NOTE_UNVERIFIED_CURRENCY } from '../plugin/read-output-text.js';
 import { isActiveEntryType } from '../types.js';
@@ -47,21 +47,24 @@ export function citedNotCurrent(db: Database, entryId: string, content: string):
     'SELECT id, entry_id, type, invalid_at, epistemic_status, injection_priority FROM state_entries WHERE entry_id = ?',
   );
   const display = (stored: string) => `${name}:${stored.split(':').at(-1)}`;
+  const rows = numbers.map(number => (uuid ? lookup.get(`${uuid}:${number}`) : null) ?? lookup.get(`${name}:${number}`));
+  // One pass over the replacement chains (old versions of one chain share its walk).
+  const invalid = rows.filter(row => !!row && isActiveEntryType(row.type) && row.invalid_at !== null).map(row => row!.id);
+  const routes = invalid.length ? findReplacements(db, invalid) : new Map<number, Replacement>();
   const items: CitedNotCurrentItem[] = [];
-  for (const number of numbers) {
+  numbers.forEach((number, i) => {
     const id = `${name}:${number}`;
-    const row = [uuid ? `${uuid}:${number}` : null, `${name}:${number}`].filter((v): v is string => !!v)
-      .map(address => lookup.get(address)).find(found => !!found);
-    if (!row || !isActiveEntryType(row.type)) { items.push({ id, state: 'not_found', current_successor: null }); continue; }
+    const row = rows[i];
+    if (!row || !isActiveEntryType(row.type)) { items.push({ id, state: 'not_found', current_successor: null }); return; }
     if (row.invalid_at === null) {
       if (row.epistemic_status === 'eliminated') items.push({ id, state: 'ruled_out', current_successor: null });
-      continue;
+      return;
     }
-    const route = findReplacement(db, row.id);
+    const route = routes.get(row.id)!;
     if (!route.immediate) items.push({ id, state: 'retired', current_successor: null });
     else if (!route.current) items.push({ id, state: 'replaced', current_successor: null });
     else items.push({ id, state: route.immediate.via === 'merge' ? 'merged' : 'superseded', current_successor: display(route.current) });
-  }
+  });
   return items;
 }
 

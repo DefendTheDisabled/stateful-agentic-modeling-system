@@ -16,6 +16,17 @@ export interface Replacement {
 }
 
 export function findReplacement(db: Database, rowId: number): Replacement {
+  return findReplacements(db, [rowId]).get(rowId)!;
+}
+
+/**
+ * CP-stm-100: findReplacement for many rows of one database in one pass, each result identical to findReplacement's.
+ * A row's current successor depends only on the row (the walk from it is fixed), so the successor reached from each
+ * row a walk passes through is kept for later walks: rows citing old versions of one long chain (a project status
+ * superseded fifty times) walk its shared suffix once instead of once per row. A walk that meets a cycle ends without a
+ * current successor, and so does any later walk reaching a row of that cycle, as it would alone.
+ */
+export function findReplacements(db: Database, rowIds: readonly number[]): Map<number, Replacement> {
   // The supplied handle may be a temporary foreign read; close owns these cached statements.
   const lookup = db.query<ReplacementRow, [number]>(
     'SELECT id, entry_id, type, invalid_at, metadata FROM state_entries WHERE id = ?',
@@ -44,18 +55,33 @@ export function findReplacement(db: Database, rowId: number): Replacement {
     }
     return null;
   }
-  const original = lookup.get(rowId);
-  if (!original || !isActiveEntryType(original.type)) return { immediate: null, current: null };
-  const first = next(original);
-  const immediate = first ? { id: first.row.id, entry_id: first.row.entry_id, via: first.via } : null;
-  const visited = new Set([rowId]);
-  let step = first;
-  while (step) {
-    const row = step.row;
-    if (visited.has(row.id)) break;
-    visited.add(row.id);
-    if (row.invalid_at === null) return { immediate, current: row.entry_id };
-    step = next(row);
+  /** The current successor a walk reaches from each row it stepped onto (the row itself when it is valid). */
+  const reached = new Map<number, string | null>();
+  const results = new Map<number, Replacement>();
+  for (const rowId of rowIds) {
+    if (results.has(rowId)) continue;
+    const original = lookup.get(rowId);
+    if (!original || !isActiveEntryType(original.type)) { results.set(rowId, { immediate: null, current: null }); continue; }
+    const first = next(original);
+    const immediate = first ? { id: first.row.id, entry_id: first.row.entry_id, via: first.via } : null;
+    const visited = new Set([rowId]);
+    const path: number[] = [];
+    // A walk from a valid row ends where it comes back to it, while a walk stepping onto that row stops there with it
+    // as the successor; so the kept successors neither serve nor come from a walk whose start is valid.
+    const shared = original.invalid_at !== null;
+    let current: string | null = null;
+    let step = first;
+    while (step) {
+      const row = step.row;
+      if (shared && reached.has(row.id)) { current = reached.get(row.id)!; break; }
+      if (visited.has(row.id)) break;
+      visited.add(row.id);
+      path.push(row.id);
+      if (row.invalid_at === null) { current = row.entry_id; break; }
+      step = next(row);
+    }
+    if (shared) for (const id of path) reached.set(id, current);
+    results.set(rowId, { immediate, current });
   }
-  return { immediate, current: null };
+  return results;
 }
