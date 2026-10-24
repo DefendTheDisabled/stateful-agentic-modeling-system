@@ -383,7 +383,7 @@ function presentationFactsOf(summary: string | null | undefined, metadata: strin
 /**
  * CP-stm-099: read the presentation facts of B2c's returned rows, by entry ID, inside the read snapshot that read
  * their content (metadata, L1/R0 and exact-ID rows take them from the content's own row read). A failure leaves the facts absent: the presenter
- * then shows the entry's opening as `excerpt`, never fails the search.
+ * then shows the entry's opening as `opening`, never fails the search.
  */
 function readPresentationFacts(db: Database, entryIds: readonly string[], facts: Map<string, EntryPresentationFacts> | undefined): void {
   if (!facts || entryIds.length === 0) return;
