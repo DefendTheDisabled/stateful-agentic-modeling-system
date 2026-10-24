@@ -25,7 +25,6 @@ import type {
 import { assertActiveEntryType } from '../types.js';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
 import { randomUUID } from 'node:crypto';
-import { READ_OFFSET_ARG_DESCRIPTION } from './read-output-text.js';
 import { hybridSearch, searchOffset, type EntryPresentationFacts, type SearchCallObservation } from '../read/search.js';
 import { presentSearchPage, type SearchPage } from './search-page.js';
 import { presentFileSearchPage } from './file-search-page.js';
@@ -302,7 +301,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           include_archived: { type: 'boolean', default: false },
           since: { type: 'string', description: 'ISO 8601 — only entries modified at or after this time; no offset means UTC.' },
           max_results: { type: 'integer', default: 10, description: 'Maximum results (default from sams.json sams_search_max_results; 10 if unset).' },
-          offset: { type: 'integer', default: 0, description: READ_OFFSET_ARG_DESCRIPTION },
+          offset: { type: 'integer', default: 0 },
           cross_project: { type: 'boolean', default: false, description: 'Search every active federated project, this one included, unless project_ids or project_group selects projects.' },
           project_group: { type: 'string', description: 'Search this group\'s member projects; this project only if a member. Used only when project_ids is not given.' },
           project_ids: { type: 'array', items: { type: 'string' }, description: 'Search exactly these projects (names or UUIDs); this project only if named. An empty list searches this project only; ignored when cross_project is false.' },
@@ -587,7 +586,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           session_id: { type: 'string', description: 'Search within specific session only.' },
           limit: { type: 'number', description: 'Maximum results (default from sams.json session_search_max_results; 20 if unset).' },
           project: { type: 'string', description: "Project filter: name, path, UUID, or 'all'. Routes to that project's session indexes." },
-          offset: { type: 'integer', default: 0, description: READ_OFFSET_ARG_DESCRIPTION },
+          offset: { type: 'integer', default: 0 },
         },
         required: ['query'],
       },

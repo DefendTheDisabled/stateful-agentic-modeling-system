@@ -47,8 +47,8 @@ export function searchPageText(offset: number, delivered: number, total: number,
     + (offset > 0 ? READ_PAGE_SHIFT_CLAUSE : '');
 }
 
-/** The `offset` argument of `sams_search` and `session_search` (native and bridge). */
-export const READ_OFFSET_ARG_DESCRIPTION = 'List position to start at (default 0).';
+// The `offset` argument of `sams_search` and `session_search` has no description: the page line's "next page: offset=N"
+// names it at the moment of use (prompt-craft A5, settled by the G-T1 v2 blind arm, 2026-10-24).
 
 // --- sams_get_state and session_read parts (Parts B, C) -------------------------------------------------------------
 

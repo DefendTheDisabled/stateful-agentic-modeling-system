@@ -314,7 +314,7 @@ describe('CP-stm-099 Part D: session_search excerpts, pages and shape', () => {
 
   test('bridge: offset is advertised and the answer is the same object, returned as an object', async () => {
     const def = bridge().find(d => d.name === 'session_search')!;
-    expect((def.inputSchema as any).properties.offset).toEqual({ type: 'integer', default: 0, description: 'List position to start at (default 0).' });
+    expect((def.inputSchema as any).properties.offset).toEqual({ type: 'integer', default: 0 });
     const out = await def.handler({ query: 'marmoset', session_id: 'ses_d_page', limit: 10, offset: 10 } as any) as any;
     const native = (await search({ query: 'marmoset', session_id: 'ses_d_page', limit: 10, offset: 10 })).value;
     expect(out).toEqual(native);
