@@ -1388,10 +1388,11 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           deps.resolvedConfig,  // CP-050 (1e): session_search_max_results authority
         );
 
-        // CP-037: Notice when session_id given but no indexed content found
+        // CP-037: Notice when session_id given but no indexed content found. CP-stm-099 (code audit 2): only on the first
+        // page; an empty later page is past the end of the results, which its page line says.
         const hits = Array.isArray(results) ? results : results.results;
         let emptyNotice: string | undefined;
-        if (params.session_id && hits.length === 0) {
+        if (params.session_id && hits.length === 0 && sessionSearchOffset(params) === 0) {
           let notice = `No indexed content found for session ${params.session_id}. The session may exist but its content has not been indexed yet.`;
           if (resolved.scope === 'current' && deps.federationDb) {
             // CP-stm-094 E4: the session's own directory and recorded tenure name its project.

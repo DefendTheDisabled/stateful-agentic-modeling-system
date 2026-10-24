@@ -339,3 +339,23 @@ describe('CP-stm-099 Part D: session_search excerpts, pages and shape', () => {
     expect(b.results[0].match_type).toBe('both');
   });
 });
+
+describe('CP-stm-099 code audit 2: the no-index notice belongs to the first page only', () => {
+  test('following a full last page\'s speculative next_offset gives an empty page without the notice; offset 0 keeps it', async () => {
+    const t = tools();
+    const first = JSON.parse(await t.session_search.execute({ query: 'aubergine', session_id: 'ses_d_excerpt', limit: 1 } as any, ctx));
+    expect(first.results.length).toBe(1);
+    expect(first.next_offset).toBe(1); // a full page: more may exist
+    const beyond = JSON.parse(await t.session_search.execute({ query: 'aubergine', session_id: 'ses_d_excerpt', limit: 1, offset: 1 } as any, ctx));
+    expect(beyond.results).toEqual([]);
+    expect(beyond.next_offset).toBeNull();
+    expect(beyond.page).toBe('no results at offset 1');
+    expect(beyond.notice).toBeUndefined();
+    // Controls: a session with nothing indexed still gets the notice on its first page; without session_id, no notice.
+    const missing = JSON.parse(await t.session_search.execute({ query: 'aubergine', session_id: 'ses_d_not_indexed' } as any, ctx));
+    expect(missing.results).toEqual([]);
+    expect(String(missing.notice)).toContain('No indexed content');
+    const plain = JSON.parse(await t.session_search.execute({ query: 'aubergine', limit: 1, offset: 5 } as any, ctx));
+    expect(plain.notice).toBeUndefined();
+  });
+});
