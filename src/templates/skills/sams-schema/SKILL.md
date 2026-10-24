@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-10-20T22:49-05:00 — CP-stm-094 D and E: federation `projects` active-only path claims, `missing_since` absence clock and linked-row retention; `session_index_directories` session ownership/source catalog.
+Edited by: Partner-Opus 2026-10-24T05:28-05:00 — CP-stm-100: INDEX_TOKEN_BUDGET covers the session-start task block and the ranked index
 
 ## Purpose
 
