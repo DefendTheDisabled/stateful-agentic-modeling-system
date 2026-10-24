@@ -1,10 +1,12 @@
 /**
  * CP-stm-099 Part 0: the lexical passage selector for long `sams_search` rows and `session_search` excerpts (CP §3.4).
  * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-23T23:23-05:00
+ * Edited by: Partner-Opus 2026-10-24T03:28-05:00 - reference is passages3.ts since the v0.7.1 tie-break (audit confirmation F7)
  *
  * Chooses up to K disjoint passages of at most W bytes that show the query's words, rarer words first, crediting a
  * word only when it is displayed. Specification and replay oracle: the reference selector
- * `Artifacts_Agents/evidence/cp099/v02-replay/harness/passages2.ts` (quadratic). This implementation returns the same
+ * `Artifacts_Agents/evidence/cp099/implementation/harness/passages3.ts` (quadratic; the v0.7.1 tie-break of CP §3.4 step 7
+ * added to `v02-replay/harness/passages2.ts`). This implementation returns the same
  * passages, spans, gains and `other_matches` in time linear in the text for a fixed window: precomputed UTF-8 byte
  * prefixes, sorted token and query-word positions, a sliding sentence window and at most K greedy passes.
  *

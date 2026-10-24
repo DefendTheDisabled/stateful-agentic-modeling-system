@@ -40,10 +40,12 @@ export interface SearchPageOptions {
   /** `<caller-home project UUID>/<observation UUID>`; absent when no observation ID could be drawn. */
   searchRef?: string;
   /**
-   * Further clauses of the composed line-1 `note` (CP-100, CP-101), computed from the rows the page delivers; called
-   * again whenever the page is measured. The partial-row clause is the presenter's own and is not taken from here.
+   * Further clauses of the composed line-1 `note` (CP-100, CP-101), computed from the rows a candidate page delivers.
+   * Called once per candidate page with a deep-frozen copy of its rows, so it cannot change a row, the order or the
+   * byte facts; the clauses it returns are measured with that page, and the page returned carries exactly the head
+   * that was measured (audit confirmation F6). The partial-row clause is the presenter's own and is not taken from here.
    */
-  noteClauses?: (deliveredRows: readonly Record<string, unknown>[]) => ReadNoteClauses;
+  noteClauses?: (deliveredRows: readonly Readonly<Record<string, unknown>>[]) => ReadNoteClauses;
 }
 
 export interface SearchPage {
@@ -73,6 +75,15 @@ export function openingExcerpt(text: string, maxBytes: number): string {
     end += units;
   }
   return text.slice(0, end);
+}
+
+/** A deep-frozen value: the note-clause seam receives rows it cannot change (F6). */
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const inner of Object.values(value as Record<string, unknown>)) deepFreeze(inner);
+  }
+  return value;
 }
 
 /** The page string (CP §4.3). */
@@ -156,20 +167,30 @@ export function presentSearchPage(raw: SearchOutput & Record<string, unknown>, o
     return hit;
   };
 
+  // One head per candidate page (its row count and forms): measured by fits(), returned by build() unchanged, and the
+  // note-clause seam called once for it (F6).
+  const headCache = new Map<string, Record<string, unknown>>();
   const headOf = (): Record<string, unknown> => {
+    const pageKey = `${n}|${forms.slice(0, n).join(',')}`;
+    const cached = headCache.get(pageKey);
+    if (cached) return cached;
     const next = !exact && (effectiveOffset + n < total || n < rows.length) ? effectiveOffset + n : null;
     const head: Record<string, unknown> = {};
     for (const key of Object.keys(raw)) if (key !== 'results') head[key] = raw[key];
     const partial = forms.slice(0, n).some((f) => f !== 'full');
-    const extra = options.noteClauses ? options.noteClauses(forms.slice(0, n).map((_, i) => rowAt(i))) : {};
+    const extra = options.noteClauses
+      ? options.noteClauses(deepFreeze(forms.slice(0, n).map((_, i) => structuredClone(rowAt(i)))))
+      : {};
     const note = composeReadNote({ ...extra, partial_rows: partial ? READ_NOTE_SEARCH : undefined });
-    return {
+    const built: Record<string, unknown> = {
       ...head,
       page: exact ? READ_PAGE_EXACT_ID : searchPageLine(effectiveOffset, n, total, next, order),
       next_offset: next,
       ...(options.searchRef ? { search_ref: options.searchRef } : {}),
       ...(note !== undefined ? { note } : {}),
     };
+    headCache.set(pageKey, built);
+    return built;
   };
   const build = (): Record<string, unknown> => ({ ...headOf(), results: forms.slice(0, n).map((_, i) => rowAt(i)) });
   /**
