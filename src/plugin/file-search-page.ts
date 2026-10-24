@@ -12,16 +12,13 @@
 import type { FileSearchResult } from '../types.js';
 import { fileLocationCue, fitsReadOutput, utf8Length } from './read-output.js';
 import { formatSearchOutputText } from './search-output.js';
+import { clipLabel } from './passages.js';
 
 const HEADING_LOCATION_BYTES = 200;
 
 /** A string cut to at most `maxBytes` UTF-8 bytes including a trailing ellipsis, at a code-point boundary. */
 function clipBytes(value: string, maxBytes: number): string {
-  if (utf8Length(value) <= maxBytes) return value;
-  let x = value;
-  while (x.length && utf8Length(x + '\u2026') > maxBytes) x = x.slice(0, -1);
-  if (/[\uD800-\uDBFF]$/.test(x)) x = x.slice(0, -1);
-  return x + '\u2026';
+  return clipLabel(value, maxBytes);
 }
 
 /** A chunk's location row: exactly these fields, in this order (CP §8). */

@@ -4,9 +4,10 @@
  *
  * The selector picks up to K disjoint windows of whole sentences (or clips of a sentence longer than W) that show the
  * query's words, rarest first, crediting only words it displays. These tests state its guarantees on the shown text.
- * The production module was also checked against the reference (evidence/cp099/v02-replay/harness/passages2.ts) on
+ * The production module was also checked against the reference (evidence/cp099/implementation/harness/passages3.ts, the
+ * v02-replay reference passages2.ts plus the v0.7.1 tie-break) on
  * every row of the 366-search A2 bundle at both parameter sets: 4,630 selections, 0 differences
- * (evidence/cp099/implementation/oracle-passages.txt).
+ * (evidence/cp099/implementation/results/oracle-passages3.txt).
  */
 import { describe, expect, test } from 'bun:test';
 import { selectPassages, tokenSpans } from '../../src/plugin/passages.js';
@@ -99,5 +100,30 @@ describe('CP-099 §3.4 passage selector', () => {
     const t0 = performance.now();
     for (let i = 0; i < 5; i++) selectPassages(text, 'policy settlement ledger closing', A);
     expect((performance.now() - t0) / 5).toBeLessThan(utf8Length(text) / 1024);
+  });
+});
+
+describe('CP-099 v0.7.1 tie-break (code audit finding 3)', () => {
+  const weather = 'The morning was grey and the wind came from the west. Rain fell on the harbour for most of the day. '.repeat(8);
+  test('when the heading supplies every query word, the sentence that also holds them wins the tie', () => {
+    const text = `# Decision on the embedding model\n${weather}The embedding model decision is to retain nomic for this build.\n`;
+    for (const opts of [A, D]) {
+      const sel = selectPassages(text, 'embedding model', opts);
+      expect(sel.basis).toBe('terms');
+      expect(sel.parts[0].section).toBe('Decision on the embedding model');
+      expect(sel.parts.map(p => p.text).join(' ')).toContain('retain nomic');
+    }
+  });
+  test('a heading-only match keeps the section opening (earlier start), as before', () => {
+    const text = `# Decision on the embedding model\n${weather}Nothing else here names it.\n`;
+    const sel = selectPassages(text, 'embedding model', D);
+    expect(sel.parts[0].section).toBe('Decision on the embedding model');
+    expect(sel.parts[0].text.startsWith('The morning was grey')).toBe(true);
+    expect(sel.otherMatches).toBe(0);
+  });
+  test('without a label the rule is unchanged: equal gains go to the earlier sentence', () => {
+    const text = `${weather}The ledger closed. The ledger reopened.`;
+    const sel = selectPassages(text, 'ledger', { ...D, window: 40 });
+    expect(sel.parts[0].text).toContain('The ledger closed.');
   });
 });

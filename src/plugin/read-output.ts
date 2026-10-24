@@ -14,6 +14,7 @@
  */
 import { createHash } from 'node:crypto';
 import { READ_FULL_TEXT_MAX_BYTES_DEFAULT, READ_OUTPUT_MAX_BYTES_DEFAULT, READ_OUTPUT_MAX_LINES } from '../constants.js';
+import { clipLabel } from './passages.js';
 
 /** The one-call byte budget of the read tools (`read_output_max_bytes`; CP §3.1). */
 export function readOutputBudget(config: { read_output_max_bytes?: number } | undefined): number {
@@ -148,13 +149,9 @@ export function overlapOf(r: ItemRange, o: number, e: number): 'whole' | 'begins
   return r.start >= o && r.end <= e ? 'whole' : r.start >= o ? 'begins' : r.end <= e ? 'ends' : 'continues';
 }
 
-/** A title cut to 80 UTF-8 bytes with an ellipsis (part-header descriptors). */
+/** A title cut to 80 UTF-8 bytes with an ellipsis (part-header descriptors); one bounded prefix walk. */
 export function clipTitle(value: unknown): string {
-  let x = String(value ?? '');
-  if (utf8Length(x) <= 80) return x;
-  while (x.length && utf8Length(x + '\u2026') > 80) x = x.slice(0, -1);
-  if (/[\uD800-\uDBFF]$/.test(x)) x = x.slice(0, -1);
-  return x + '\u2026';
+  return clipLabel(String(value ?? ''), 80);
 }
 
 // --- The fitter -----------------------------------------------------------------------------------------------------
