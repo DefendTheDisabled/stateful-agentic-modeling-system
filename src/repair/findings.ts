@@ -275,17 +275,22 @@ export function citationOnlyChange(before: string, after: string, cited: string,
   if (!removedAt.some(k => citesCited(a[k]))) return false;
   if (added.some(citesCited)) return false;
   if (added.some(w => !citation.test(w))) return false;
-  // Audit E2: a connective may leave only as part of the dropped citation's phrase - inside a run of consecutive removed
-  // positions that holds a removed citation of the cited entry. "under 100 per X" -> "100 per Y" removes "under" in a
-  // run of its own: a claim word, so a change.
+  // Audits E2/G2: a connective may leave only as the lead of a dropped citation's phrase - removed positions running,
+  // connectives only, straight up to a removed citation of the cited entry ("see X", "per X", "and X"). A word after the
+  // citation ("(per X) under 100") or apart from it ("under 100 per X") is a claim word, so a change; and a repointed
+  // citation keeps its phrase, so then no word may leave.
+  const others = removedAt.filter(k => !citation.test(a[k]));
+  if (others.length === 0) return true;
+  if (added.length > 0 || others.length > 3) return false;
   const removedSet = new Set(removedAt);
-  const runHoldsCited = (k: number): boolean => {
-    let s = k; while (removedSet.has(s - 1)) s--;
-    for (let e = s; removedSet.has(e); e++) if (citesCited(a[e])) return true;
+  const leadsDroppedCitation = (k: number): boolean => {
+    for (let e = k; removedSet.has(e); e++) {
+      if (citesCited(a[e])) return true;
+      if (!CITATION_CONNECTIVES.has(a[e].toLowerCase())) return false;
+    }
     return false;
   };
-  const others = removedAt.filter(k => !citation.test(a[k]));
-  return others.length <= 3 && others.every(k => CITATION_CONNECTIVES.has(a[k].toLowerCase()) && runHoldsCited(k));
+  return others.every(leadsDroppedCitation);
 }
 
 /**
@@ -575,13 +580,27 @@ function choose<T extends Qualifier>(forms: OwnProjectForms, db: Database, candi
   return candidates[0];
 }
 
+/**
+ * Audit G1: the history rows of the write a receipt was bound to, kept beside the receipt (never stored), so a retry
+ * matches a recorded event by its write even when the anchor the predicate picks has moved within that write.
+ */
+const receiptGroups = new WeakMap<RepairReceipt, readonly number[]>();
+
+/** The recorded outcome carrying a repair of the same write as `repair`, if any. */
+function sameEvent(notes: FindingNotes, repair: RepairReceipt): FindingOutcome | undefined {
+  const ids = receiptGroups.get(repair) ?? [repair.history_id];
+  return notes.outcomes.find(o => o.repair !== undefined && ids.includes(o.repair.history_id));
+}
+
 function receipt(forms: OwnProjectForms, db: Database, q: Qualifier, attribution: Attribution): RepairReceipt {
   const revision = revisionAfter(db, q.entry.id, q.write.seq_end);
   if (revision === null) refuse('the history cannot reconstruct the entry as this write left it', 'a repair whose write the history can reconstruct');
-  return {
+  const r: RepairReceipt = {
     entry_id: displayId(forms, q.entry.entry_id), write: q.width, history_id: q.anchor,
     observed_revision: revision, attributed_session: q.write.session_id, attribution,
   };
+  receiptGroups.set(r, q.write.ids);
+  return r;
 }
 
 // ─── Allowed pairs ───────────────────────────────────────────────
@@ -796,7 +815,7 @@ function resolveItem(db: Database, args: FindingArgs, caller: FindingCaller): Fi
       if (!state.routed) {
         if (s.outcome === 'owner_repaired') {
           const bound = bindOwnerRepair(db, forms, item, target, notes, routedDiagnosis ?? 'content', args);
-          const matched = notes.outcomes.find(o => o.repair?.history_id === bound.history_id);
+          const matched = sameEvent(notes, bound);
           if (matched) return unchanged(existing!, 'resolve', notes, matched);
         }
         refuse('the routed item already has its owner completion', 'nothing: the owner completion is recorded');
@@ -841,7 +860,7 @@ function resolveItem(db: Database, args: FindingArgs, caller: FindingCaller): Fi
           sentence: bound.sentence ?? notes.evidence.sentence ?? null };
       }
       // Event idempotence: a receipt already on the record returns its outcome, from any session.
-      const matched = notes.outcomes.find(o => o.repair && o.repair.history_id === repair.history_id);
+      const matched = sameEvent(notes, repair);
       if (matched) return unchanged(existing!, 'resolve', notes, matched);
       outcome.repair = repair;
       if (repair.attribution === 'caller') note = FINDING_CALLER_ATTRIBUTION_NOTE;
