@@ -141,7 +141,8 @@ export interface HistoryWrite {
   at: string; session_id: string | null; actor_id: string | null; reason: string | null; entry_pk: number;
   /** The entry's creation row (a supersession's or merge's new entry): sequence 1 with no old value. */
   creation: boolean;
-  fields: Map<string, { old: string | null; new: string }>;
+  /** Each journaled field's change and the history row that journaled it. */
+  fields: Map<string, { id: number; old: string | null; new: string }>;
 }
 
 /**
@@ -149,8 +150,9 @@ export interface HistoryWrite {
  * session, actor and change reason (CP-091 C1: one writer journals all its rows with one timestamp and one reason); a
  * field journaled twice starts a new write, since one write journals a field once. Nothing a caller supplies splits a
  * write. Residual (CP §3.6): two same-second writes of different fields by one session with the same reason read as
- * one write; a repair bound to it is the write the history shows, and its width is judged over both, which can only
- * read wider.
+ * one write. A receipt therefore names the history row of the field change that satisfied the item's predicate (audit
+ * E1), never the group's first row, so a metadata stamp in the same group cannot stand as the correction; the group's
+ * other fields still count toward the width, which can only read wider.
  */
 export function readWrites(db: Database, entryPk: number, sinceAt: string | null): HistoryWrite[] {
   const rows = db.query<{ id: number; sequence_number: number; field_changed: string; old_value: string | null; new_value: string;
@@ -173,7 +175,7 @@ export function readWrites(db: Database, entryPk: number, sinceAt: string | null
     }
     last!.ids.push(row.id);
     last!.seq_end = row.sequence_number;
-    last!.fields.set(row.field_changed, { old: row.old_value, new: row.new_value });
+    last!.fields.set(row.field_changed, { id: row.id, old: row.old_value, new: row.new_value });
   }
   return writes;
 }
@@ -260,19 +262,30 @@ export function citationOnlyChange(before: string, after: string, cited: string,
   for (let i = a.length - 1; i >= 0; i--) for (let j = b.length - 1; j >= 0; j--) {
     dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
   }
-  const removed: string[] = [], added: string[] = [];
+  // Positions in `a` the alignment removes, and the words it adds.
+  const removedAt: number[] = [], added: string[] = [];
   let i = 0, j = 0;
   while (i < a.length && j < b.length) {
-    if (a[i] === b[j]) { i++; j++; } else if (dp[i + 1][j] >= dp[i][j + 1]) removed.push(a[i++]); else added.push(b[j++]);
+    if (a[i] === b[j]) { i++; j++; } else if (dp[i + 1][j] >= dp[i][j + 1]) removedAt.push(i++); else added.push(b[j++]);
   }
-  removed.push(...a.slice(i)); added.push(...b.slice(j));
+  while (i < a.length) removedAt.push(i++);
+  added.push(...b.slice(j));
   const citation = new RegExp(`^(?:${ownCitationPattern(forms.name, forms.uuid).source})$`, 'i');
   const citesCited = (w: string) => { const m = citation.exec(w); return !!m && m[1] === cited; };
-  if (!removed.some(citesCited)) return false;
+  if (!removedAt.some(k => citesCited(a[k]))) return false;
   if (added.some(citesCited)) return false;
   if (added.some(w => !citation.test(w))) return false;
-  const others = removed.filter(w => !citation.test(w));
-  return others.length <= 3 && others.every(w => CITATION_CONNECTIVES.has(w.toLowerCase()));
+  // Audit E2: a connective may leave only as part of the dropped citation's phrase - inside a run of consecutive removed
+  // positions that holds a removed citation of the cited entry. "under 100 per X" -> "100 per Y" removes "under" in a
+  // run of its own: a claim word, so a change.
+  const removedSet = new Set(removedAt);
+  const runHoldsCited = (k: number): boolean => {
+    let s = k; while (removedSet.has(s - 1)) s--;
+    for (let e = s; removedSet.has(e); e++) if (citesCited(a[e])) return true;
+    return false;
+  };
+  const others = removedAt.filter(k => !citation.test(a[k]));
+  return others.length <= 3 && others.every(k => CITATION_CONNECTIVES.has(a[k].toLowerCase()) && runHoldsCited(k));
 }
 
 /**
@@ -458,7 +471,11 @@ function assertFirstNotesFit(notes: FindingNotes): void {
 
 // ─── Qualifying writes and their authority ───────────────────────
 
-interface Qualifier { write: HistoryWrite; entry: EntryRow; width: WriteWidth; field?: 'content' | 'compact_summary'; before?: string }
+interface Qualifier {
+  write: HistoryWrite; entry: EntryRow; width: WriteWidth; field?: 'content' | 'compact_summary'; before?: string;
+  /** Audit E1: the history row of the change that satisfied the predicate; the receipt names it. */
+  anchor: number;
+}
 
 interface QualifyOptions {
   item: ParsedItem | null;
@@ -484,22 +501,25 @@ function qualifyingWrites(db: Database, forms: OwnProjectForms, entry: EntryRow,
         const atCreation = fieldsAfter(db, entry.id, write.seq_end, ['title', 'tags']);
         if (!atCreation) continue;
         if (decoded(atCreation.get('title')) === decoded(pred.title) && decoded(atCreation.get('tags')) === decoded(pred.tags)) continue;
-        out.push({ write, entry, width: 'wider' });
+        out.push({ write, entry, width: 'wider', anchor: write.history_id });
         continue;
       }
-      if (!write.fields.has('title') && !write.fields.has('tags')) continue;
+      const matched = write.fields.get('title') ?? write.fields.get('tags');
+      if (!matched) continue;
       const beyond = [...write.fields.keys()].some(name => !MATCHING_FIELDS.has(name));
-      out.push({ write, entry, width: beyond ? 'wider' : 'field' });
+      out.push({ write, entry, width: beyond ? 'wider' : 'field', anchor: matched.id });
       continue;
     }
     if (diagnosis === 'stale_pointer' && options.item?.kind === 'stale') {
       const change = stalePointerChange(write, options.item, forms, write.creation ? options.predecessor : undefined);
-      if (change) out.push({ write, entry, width: change.width, field: change.field, before: change.before });
+      if (change) out.push({ write, entry, width: change.width, field: change.field, before: change.before,
+        anchor: write.creation ? write.history_id : write.fields.get(change.field)!.id });
       continue;
     }
     // A reported item's content or citation correction: a content change in place, or a successor's creation.
-    if (!write.fields.has('content')) continue;
-    out.push({ write, entry, width: write.creation ? 'wider' : narrowOrWider(write) });
+    const content = write.fields.get('content');
+    if (!content) continue;
+    out.push({ write, entry, width: write.creation ? 'wider' : narrowOrWider(write), anchor: write.creation ? write.history_id : content.id });
   }
   return out;
 }
@@ -559,7 +579,7 @@ function receipt(forms: OwnProjectForms, db: Database, q: Qualifier, attribution
   const revision = revisionAfter(db, q.entry.id, q.write.seq_end);
   if (revision === null) refuse('the history cannot reconstruct the entry as this write left it', 'a repair whose write the history can reconstruct');
   return {
-    entry_id: displayId(forms, q.entry.entry_id), write: q.width, history_id: q.write.history_id,
+    entry_id: displayId(forms, q.entry.entry_id), write: q.width, history_id: q.anchor,
     observed_revision: revision, attributed_session: q.write.session_id, attribution,
   };
 }

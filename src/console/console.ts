@@ -230,7 +230,8 @@ function removingWrite(db: Database, forms: OwnProjectForms, unitPk: number, cit
   for (const write of readWrites(db, unitPk, sqliteText(sinceMs))) {
     const change = write.fields.get(column);
     if (!change || change.old === null) continue;
-    if (count(change.new === 'null' ? '' : change.new) < count(change.old === 'null' ? '' : change.old)) return write.history_id;
+    // The removing change's own history row, as a receipt names it (audit E1).
+    if (count(change.new === 'null' ? '' : change.new) < count(change.old === 'null' ? '' : change.old)) return change.id;
   }
   return null;
 }
