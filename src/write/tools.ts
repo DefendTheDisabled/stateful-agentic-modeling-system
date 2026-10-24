@@ -18,8 +18,10 @@ import type {
   SessionContext,
   InjectionPriority,
   ExecutionBinding,
+  ContentEditReceipt,
 } from '../types.js';
 import { assertActiveEntryType } from '../types.js';
+import { applyContentEdits } from './content-edits.js';
 import { recordVectorAttribution, deleteVectorAttribution } from '../core/schema.js';
 import { embedDocumentAttributed } from './embedding.js';
 import {
@@ -87,6 +89,15 @@ interface EntryRow {
   access_count: number;
   compact_summary: string | null;
   metadata: string | null;
+}
+
+// ─── CP-stm-096 content edits: shared write-path pieces ──────
+
+/** P11: edits whose result equals the stored text. */
+const CONTENT_EDITS_UNCHANGED_WARNING = 'content_edits left the text unchanged';
+/** P10: the audit row records that edits were used; empty for writes without edits. */
+function contentEditsAuditSuffix(receipt: ContentEditReceipt | undefined): string {
+  return receipt ? ` (${receipt.applied} content edits)` : '';
 }
 
 // ─── sams_write ─────────────────────────────────────────────
@@ -230,6 +241,10 @@ export async function updateEntry(
   if (input.version === undefined || input.version === null) {
     throw new ValidationError('version is required for optimistic locking', 'version');
   }
+  // CP-stm-096 P3: exactly one text form per call; a form is given when its argument is not undefined.
+  if (input.content_edits !== undefined && input.content !== undefined) {
+    throw new ValidationError('give either content or content_edits, not both', 'content_edits');
+  }
 
   input = { ...input, entry_id: requireEntryId(db, input.entry_id, 'entry_id', input.target_project) };
   // Look up entry
@@ -259,6 +274,18 @@ export async function updateEntry(
     throw new VersionConflictError(input.entry_id, input.version, entry.version);
   }
 
+  const warnings: string[] = [];
+  // CP-stm-096 C3/P4: splice the edits into the text read at the checked version. The in-transaction guard below
+  // refuses the write if that version is no longer current, so the committed predecessor is the text spliced.
+  // Everything after this point reads input.content, exactly as for the same complete text sent whole.
+  let editReceipt: ContentEditReceipt | undefined;
+  if (input.content_edits !== undefined) {
+    const spliced = applyContentEdits(entry.content, input.content_edits, { entryId: input.entry_id, version: entry.version });
+    input = { ...input, content: spliced.text };
+    editReceipt = spliced.receipt;
+    if (spliced.text === entry.content) warnings.push(CONTENT_EDITS_UNCHANGED_WARNING);
+  }
+
   const typeChanged = input.type !== undefined && input.type !== entry.type;
   const sectionChanged = input.section !== undefined && input.section !== entry.section;
   const newType = input.type ?? entry.type;
@@ -270,7 +297,6 @@ export async function updateEntry(
 
   // Determine what fields are being changed
   const fieldsChanged: string[] = [];
-  const warnings: string[] = [];
   const setClauses: string[] = [];
   const params: any[] = [];
 
@@ -332,11 +358,13 @@ export async function updateEntry(
   if (fieldsChanged.length === 0 && input.compact_summary === undefined) {
     // Nothing to change — return current state
     // Note: compact_summary-only updates (CP-026 Phase 2) bypass this guard
+    // CP-stm-096: only edits can have pushed a warning by now, so calls without edits keep CP-060's pinned key set.
     return {
       entry_id: input.entry_id,
       version: entry.version,
       fields_changed: [],
       history_id: 0,
+      ...(warnings.length ? { warnings } : {}),
     };
   }
 
@@ -531,7 +559,7 @@ export async function updateEntry(
     db.run(
       `INSERT INTO write_audit_log (action, target_state_entry_id, decision_reason, actor_type, actor_id, session_id, processing_tier)
        VALUES ('UPDATE', ?, ?, ?, ?, ?, 'rule_based')`,
-      [entry.id, `Updated fields: ${reportedFields.join(', ')}`, actorType, actorId, sessionId]
+      [entry.id, `Updated fields: ${reportedFields.join(', ')}${contentEditsAuditSuffix(editReceipt)}`, actorType, actorId, sessionId]
     );
 
     // Update vec_state_entries and embedding_status if content changed
@@ -640,6 +668,8 @@ export async function updateEntry(
       fields_changed: reportedFields,
       history_id: historyId,
       warnings: warnings.length > 0 ? warnings : undefined,
+      // CP-stm-096 P9: the receipt only when edits changed the stored body.
+      ...(editReceipt && contentChanged ? { content_edits: editReceipt } : {}),
     };
   } catch (err) {
     db.exec('ROLLBACK');
@@ -692,8 +722,17 @@ export async function supersedeEntry(
   const isForeignProject = targetProjectId !== undefined && targetProjectId !== currentProjectId;
   // Validate required fields
   if (!input.entry_id) throw new ValidationError('entry_id is required', 'entry_id');
-  if (!input.new_content || input.new_content.trim().length === 0) {
+  // CP-stm-096 P3: exactly one text form; a form is given when its argument is not undefined (an empty
+  // new_content beside content_edits is still two forms).
+  if (input.new_content !== undefined && input.content_edits !== undefined) {
+    throw new ValidationError('give either new_content or content_edits, not both', 'content_edits');
+  }
+  if (input.content_edits === undefined && (!input.new_content || input.new_content.trim().length === 0)) {
     throw new ValidationError('new_content is required and must be non-empty', 'new_content');
+  }
+  // CP-stm-096 P6: an edit's meaning depends on the text it was composed against.
+  if (input.content_edits !== undefined && input.version === undefined) {
+    throw new ValidationError('content_edits needs version: the version of the entry you read', 'version');
   }
   if (!input.reason) throw new ValidationError('reason is required', 'reason');
 
@@ -719,11 +758,28 @@ export async function supersedeEntry(
     throw new EntrySupersededError(oldEntry.entry_id, replacement?.entry_id ?? null, replacement?.via ?? null);
   }
 
+  // CP-stm-096 P6: with `version`, the supersede is refused if the entry changed since the caller read it.
+  if (input.version !== undefined && oldEntry.version !== input.version) {
+    throw new VersionConflictError(input.entry_id, input.version, oldEntry.version);
+  }
+  // CP-stm-096 C4/P4: the successor's text, given whole or spliced from the text read at the checked version.
+  const contentWarnings: string[] = [];
+  let editReceipt: ContentEditReceipt | undefined;
+  let newContent: string;
+  if (input.content_edits !== undefined) {
+    const spliced = applyContentEdits(oldEntry.content, input.content_edits, { entryId: input.entry_id, version: oldEntry.version });
+    newContent = spliced.text;
+    editReceipt = spliced.receipt;
+    if (spliced.text === oldEntry.content) contentWarnings.push(CONTENT_EDITS_UNCHANGED_WARNING);
+  } else {
+    newContent = input.new_content!;
+  }
+
   // Inherit fields from old entry
   const newType = input.type ?? oldEntry.type;
   assertActiveEntryType(newType);
   const section = input.section ?? oldEntry.section;
-  const title = input.title ?? oldEntry.title ?? deriveTitle(input.new_content);
+  const title = input.title ?? oldEntry.title ?? deriveTitle(newContent);
   const tags = input.tags !== undefined ? JSON.stringify(input.tags) : oldEntry.tags;
   const triggers = input.triggers !== undefined ? JSON.stringify(input.triggers) : oldEntry.triggers;
   // These selected values also feed the result. Validate now, not after COMMIT/notification.
@@ -756,12 +812,12 @@ export async function supersedeEntry(
   const sourceSessionIndex = sessionContext?.session_index ?? null;
 
   // Compute new content hash and embedding BEFORE transaction (HM-02-001)
-  const normalized = normalizeForHashing(input.new_content);
+  const normalized = normalizeForHashing(newContent);
   const contentHash = await computeSHA256(normalized);
-  const estimatedTokens = Math.ceil(input.new_content.length / 4);
+  const estimatedTokens = Math.ceil(newContent.length / 4);
 
   // CP-026: Re-evaluate passthrough threshold for new content
-  const summary = chooseCompactSummary(input.new_content, input.compact_summary);
+  const summary = chooseCompactSummary(newContent, input.compact_summary);
   const compactSummary = summary.summary;
   const summarySource = summary.source;
 
@@ -769,7 +825,7 @@ export async function supersedeEntry(
   // CP-063 §13.1a (I): carried beside the vector from the one call that produced it.
   let newEmbeddingBinding: ExecutionBinding | null = null;
   if (embeddingProvider) {
-    const attributed = await embedDocumentAttributed(embeddingProvider, input.new_content);
+    const attributed = await embedDocumentAttributed(embeddingProvider, newContent);
     newEmbedding = attributed.vector;
     newEmbeddingBinding = attributed.binding;
   }
@@ -786,7 +842,10 @@ export async function supersedeEntry(
     // CP-stm-089 G1: only while it is still current. A concurrent call that retired it first is refused here, before
     // the successor insert, so the rollback leaves no successor, counter, history, audit, lineage or coverage change.
     // RETURNING counts only this statement's rows; bun:sqlite's `changes` also counts trigger-made writes.
-    const invalidated = db.query<{ id: number }, [number, number]>(
+    // CP-stm-096 P6: with `version`, only while the entry is still at that version. The guard binds the text (a
+    // REINFORCE's confidence change does not bump the version and is not detected).
+    const versionGuard = input.version !== undefined ? ' AND version = ?' : '';
+    const invalidated = db.query<{ id: number }, number[]>(
       `UPDATE state_entries
        SET invalid_at = datetime('now'),
            expired_at = datetime('now'),
@@ -794,12 +853,19 @@ export async function supersedeEntry(
            epistemic_status = 'superseded',
            confidence = confidence * ?,
            confidence_source = 'bayesian'
-       WHERE id = ? AND invalid_at IS NULL
+       WHERE id = ? AND invalid_at IS NULL${versionGuard}
        RETURNING id`
-    ).all(CONFIDENCE_CONTRADICTION_FACTOR, oldEntry.id);
+    ).all(...[CONFIDENCE_CONTRADICTION_FACTOR, oldEntry.id, ...(input.version !== undefined ? [input.version] : [])]);
     if (invalidated.length !== 1) {
-      const replacement = findReplacement(db, oldEntry.id).immediate;
-      throw new EntrySupersededError(oldEntry.entry_id, replacement?.entry_id ?? null, replacement?.via ?? null);
+      // Currency first: a retired entry is ENTRY_SUPERSEDED; a current entry at another version is VERSION_CONFLICT.
+      const current = db.query<{ invalid_at: string | null; version: number }, [number]>(
+        `SELECT invalid_at, version FROM state_entries WHERE id = ?`
+      ).get(oldEntry.id);
+      if (!current || current.invalid_at !== null || input.version === undefined) {
+        const replacement = findReplacement(db, oldEntry.id).immediate;
+        throw new EntrySupersededError(oldEntry.entry_id, replacement?.entry_id ?? null, replacement?.via ?? null);
+      }
+      throw new VersionConflictError(input.entry_id, input.version, current.version);
     }
     const oldAfter = readJournalImage(db, oldEntry.id)!;
 
@@ -862,7 +928,7 @@ export async function supersedeEntry(
         ?, ?, ?
       ) RETURNING id`
     ).get(
-      newEntryId, newType, section, title, input.new_content, compactSummary, estimatedTokens,
+      newEntryId, newType, section, title, newContent, compactSummary, estimatedTokens,
       validAt, executorSessionId, sessionId,
       actorType, actorId, subjectType, subjectId,
       epistemicStatus, tier.foundational, confidence, confidenceSource,
@@ -895,7 +961,7 @@ export async function supersedeEntry(
     db.run(
       `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, new_value, actor_type, actor_id, session_id, created_at)
        VALUES (?, 'WRITE', 1, 'content', ?, ?, ?, ?, ?)`,
-      [newId, input.new_content, actorType, actorId, sessionId, at]
+      [newId, newContent, actorType, actorId, sessionId, at]
     );
 
     // (4) Audit log entries for both operations
@@ -907,7 +973,7 @@ export async function supersedeEntry(
     db.run(
       `INSERT INTO write_audit_log (action, target_state_entry_id, decision_reason, actor_type, actor_id, session_id, processing_tier)
        VALUES ('CREATE', ?, ?, ?, ?, ?, 'rule_based')`,
-      [newId, `Supersession replacement for ${input.entry_id}`, actorType, actorId, sessionId]
+      [newId, `Supersession replacement for ${input.entry_id}${contentEditsAuditSuffix(editReceipt)}`, actorType, actorId, sessionId]
     );
 
     // Insert embedding for new entry if available
@@ -993,7 +1059,12 @@ export async function supersedeEntry(
       preserve_until: { value: preserveUntil, source: input.preserve_until !== undefined ? 'explicit' : 'inherited' },
     },
     compact_summary_status: summary.status,
-    warnings: notificationWarning ? [...(summary.warnings ?? []), notificationWarning] : summary.warnings,
+    // CP-stm-096: the unchanged-text warning joins the summary warnings; CP-stm-094 adds the notification refusal; undefined when all are empty.
+    warnings: (() => {
+      const all = [...contentWarnings, ...(summary.warnings ?? []), ...(notificationWarning ? [notificationWarning] : [])];
+      return all.length > 0 ? all : undefined;
+    })(),
+    ...(editReceipt ? { content_edits: editReceipt } : {}),
   };
 }
 

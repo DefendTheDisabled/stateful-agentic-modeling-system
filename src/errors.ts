@@ -176,6 +176,41 @@ export class FederationIdentityError extends SAMSError {
   }
 }
 
+/** CP-stm-096 P7: a content_edits call refused before anything is written. The message carries the CONTENT_EDIT prefix. */
+export type ContentEditProblem = 'not_found' | 'ambiguous' | 'overlap' | 'invalid' | 'empty_result';
+export interface ContentEditErrorDetails {
+  problem: ContentEditProblem;
+  /** 1-based; null for list-level problems. */
+  edit: number | null;
+  other_edit?: number;
+  matches?: number;
+  occurrences?: Array<{ before: string; after: string }>;
+  near_match?: string;
+  failed_edits?: number[];
+}
+export class ContentEditError extends Error {
+  readonly problem: ContentEditProblem;
+  readonly edit: number | null;                                // 1-based; null for list-level problems
+  readonly other_edit?: number;                                // overlap
+  readonly matches?: number;                                   // ambiguous
+  readonly occurrences?: Array<{ before: string; after: string }>; // ambiguous, ≤ 3
+  readonly near_match?: string;                                // not_found
+  readonly failed_edits?: number[];                            // not_found / ambiguous: every edit that failed to locate
+
+  constructor(message: string, details: ContentEditErrorDetails) {
+    super(message);
+    this.name = 'ContentEditError';
+    this.problem = details.problem;
+    this.edit = details.edit;
+    if (details.other_edit !== undefined) this.other_edit = details.other_edit;
+    if (details.matches !== undefined) this.matches = details.matches;
+    if (details.occurrences !== undefined) this.occurrences = details.occurrences;
+    if (details.near_match !== undefined) this.near_match = details.near_match;
+    if (details.failed_edits !== undefined) this.failed_edits = details.failed_edits;
+  }
+}
+
+
 /** A validated statement failed at SQLite execution, not at a policy boundary. */
 export class SqlExecutionError extends Error {
   constructor(message: string) {
