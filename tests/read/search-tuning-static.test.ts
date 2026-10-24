@@ -52,15 +52,19 @@ test('CP-stm-083 static: full native/bridge state/file descriptions and input su
   // Generated after exact SPEC/source warning parity passed; names/types and CTE/helper pins stay fixed.
   expect([hash(input), hash(native), hash(bridge), hash(nativeFile), hash(bridgeFile)])
     // CP-stm-099 re-pin (Partner-Opus 2026-10-24): SearchInput gains `offset` and both sams_search descriptors gain the
-    // `offset` argument (CP Appendix A.1/A.2), verified by line diff against d75a812 to be the only change in each
-    // surface (evidence/cp099/implementation/pins099.txt); the two file_search hashes are unchanged.
+    // `offset` argument (CP Appendix A.1/A.2), whose text is READ_OFFSET_ARG_DESCRIPTION in plugin/read-output-text.ts
+    // (pinned below), verified by line diff against d75a812 to be the only change in each surface
+    // (evidence/cp099/implementation/results/pins099-strings.txt); the two file_search hashes are unchanged.
     .toEqual(['1d33de17b62372baa7188a1f088a708c63382e0cab45f5e0b55768031f51787d',
       // CP-stm-087 re-pin: the two sams_search descriptions now compose SEARCH_RANKING_DESCRIPTION/SEARCH_LABEL_DESCRIPTION
       // (Appendix A text, pinned verbatim in tests/static/cp087-family-seam.test.ts); file_search and SearchInput unchanged.
-      '1169408c6ebcf522f55018601ca681378d7a7a3a2e5648fc96656b134575d24f',
-      '20a3bc70a2e71e258d592acc3d211dcfd398c0717a45d71cf060532b8f2b923f',
+      'db9e2dc850cc4ea6b0bfa9a56e4fa958d6b4e3f70f77c75f6dd04196031cecdb',
+      '21db1b608a183332f44f3909cfb627af76c8a1195eb5180f211ef9bc3b302f7d',
       '096052cfc70a6ad44622fb98b5390175f6ecd0fe67a43de48650d88e36445f5b',
       '5377f42aee4c36cdce0a0d1237abd57fbfe1a7c67938a6c304b0d255bb9ada3c']);
+  // CP-stm-099: the single home of the read tools' model-visible strings (descriptions' offset/parts text, notes, cues,
+  // page and part text, hints). Any wording change there is deliberate and re-pins here.
+  expect(hash(text('plugin/read-output-text.ts'))).toBe('33ccad1d410d93437f72c5f65f93b6b83b3e7d912bb1fb09592ad667ea65190c');
   for (const setting of ['idLookup', 'kFts', 'kVector', 'kImportance', 'importanceCredit', 'candidateSource', 'typeBoost', 'minListDepth', 'asOf', 'expectedEntryIds', 'SearchTuning', 'forceCoverageUncached', 'family:']) {
     for (const surface of [input, native, bridge, nativeFile, bridgeFile, text('plugin/config.ts')]) expect(surface.includes(setting)).toBe(false);
   }

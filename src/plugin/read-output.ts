@@ -10,7 +10,7 @@
  * restart, visibly, when anything already delivered changed. Reference implementation and boundary probes:
  * `Artifacts_Agents/evidence/cp099/v02-replay/harness/fit099.ts`.
  *
- * The model-visible output texts below are the single home of Appendix A.9's strings.
+ * Its model-visible texts live in read-output-text.ts.
  */
 import { createHash } from 'node:crypto';
 import { READ_FULL_TEXT_MAX_BYTES_DEFAULT, READ_OUTPUT_MAX_BYTES_DEFAULT, READ_OUTPUT_MAX_LINES } from '../constants.js';
@@ -28,45 +28,13 @@ export function readFullTextThreshold(config: { read_full_text_max_bytes?: numbe
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : READ_FULL_TEXT_MAX_BYTES_DEFAULT;
 }
 
-// --- Output texts (CP Appendix A.9) --------------------------------------------------------------------------------
+// --- Output texts: defined in read-output-text.ts (the single home of CP-099's model-visible strings) ----------
 
-/** Line-1 `note` of a `sams_search` page holding at least one passage or summary row. */
-export const READ_NOTE_SEARCH =
-  "Rows with shown: passages or summary hold only part of the entry: its summary, or its opening as excerpt if it has none; passage rows add passages showing the query's words once each where room allows, else the opening (a passage's section is its heading; \u2026 marks are not stored text), and other_matches, how many of its other sentences hold the query's rarest word in it. sams_get_state returns the whole entry: read it before relying on what the row does not show.";
-
-/** `full_text` cue of every passage or summary row. */
-export const READ_PARTIAL_ROW_CUE = 'not shown: sams_get_state returns it whole';
-
-/** `summary_source` of a partial row whose summary is SAMS's extractive placeholder. */
-export const READ_EXTRACT_SUMMARY_SOURCE = "extract (cut from the entry's opening, not written by an agent)";
-
-/** Appended to a `page` string at an effective offset above 0 (`sams_search`, `session_search`). */
-export const READ_PAGE_SHIFT_CLAUSE = '; each call recomputes, so rows can shift between pages';
-
-/** `how` of every non-final `sams_get_state` part. */
-export const READ_HOW_ENTRIES =
-  'call again with exactly the arguments in continue_with. An entry marked begins or continues is incomplete here: finish it before relying on it or writing to it, even if its version is shown.';
-
-/** `how` of every non-final `session_read` part. */
-export const READ_HOW_MESSAGES =
-  'call again with exactly the arguments in continue_with. A message marked begins or continues is incomplete here.';
-
-/** `note` of a non-empty `session_search` result. */
-export const READ_NOTE_SESSION_SEARCH =
-  "content_excerpt is the passage of the matched chunk that holds the query's words, or the chunk's start when it holds none (\u2026 marks are not message text); excerpt_section is that passage's section label.";
-
-/** `full_text` cue of a `file_search` location row, with the row's own line numbers. */
-export function fileLocationCue(lineStart: number | null, lineEnd: number | null): string {
-  if (lineStart === null || lineEnd === null) return 'not shown: too long for this page; read the file and search it for your query words';
-  return `not shown: too long for this page; read the file near lines ${lineStart}-${lineEnd} (approximate); search that range for your query words`;
-}
-
-export const READ_RESTART_NOTE_CHANGED =
-  "the result, or this call's other arguments, changed within what was already delivered; this part starts again from the beginning: discard earlier parts";
-export const READ_RESTART_NOTE_UNCHECKED =
-  'output_offset came without output_fingerprint, so it could not be checked; this part starts again from the beginning: discard earlier parts';
-export const READ_REFUSAL_TEXT =
-  "this part's continuation metadata leaves no room for content; request fewer items";
+export {
+  READ_EXTRACT_SUMMARY_SOURCE, READ_HOW_ENTRIES, READ_HOW_MESSAGES, READ_NOTE_SEARCH, READ_NOTE_SESSION_SEARCH, READ_PAGE_SHIFT_CLAUSE,
+  READ_PARTIAL_ROW_CUE, READ_REFUSAL_TEXT, READ_RESTART_NOTE_CHANGED, READ_RESTART_NOTE_UNCHECKED, fileLocationCue,
+} from './read-output-text.js';
+import { READ_REFUSAL_TEXT, READ_RESTART_NOTE_CHANGED, READ_RESTART_NOTE_UNCHECKED, partBytesText } from './read-output-text.js';
 
 // --- Measurement ----------------------------------------------------------------------------------------------------
 
@@ -252,7 +220,7 @@ export function fitToolOutput(text: string, options: FitOptions): FitResult {
   const header = (e: number): string =>
     JSON.stringify({
       output_part: {
-        bytes: `${o}-${e} of ${T}`,
+        bytes: partBytesText(o, e, T),
         complete: e >= T,
         ...(e < T && how ? { how } : {}),
         ...(describe ? describe(o, e) : {}),
@@ -270,7 +238,7 @@ export function fitToolOutput(text: string, options: FitOptions): FitResult {
     const e = cutPoint(buf, o, minBody, maxBodyNewlines);
     const h = header(e);
     if (utf8Length(h) + 1 + (e - o) <= budget) return deliver(e, h);
-    return { refused: true, part: null, text: JSON.stringify({ output_part: { error: READ_REFUSAL_TEXT, bytes: `${o}-${o} of ${T}` } }) };
+    return { refused: true, part: null, text: JSON.stringify({ output_part: { error: READ_REFUSAL_TEXT, bytes: partBytesText(o, o, T) } }) };
   };
   let bodyBudget = budget - (utf8Length(header(Math.min(T, o + budget))) + 1);
   for (let retry = 0; retry < MAX_FIT_RETRIES; retry++) {

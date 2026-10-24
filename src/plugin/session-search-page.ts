@@ -10,7 +10,8 @@
  * limit. Ranking, rows and their order are the library's.
  */
 import { READ_OUTPUT_MAX_LINES } from '../constants.js';
-import { READ_NOTE_SESSION_SEARCH, READ_PAGE_SHIFT_CLAUSE, lineCount, utf8Length } from './read-output.js';
+import { lineCount, utf8Length } from './read-output.js';
+import { READ_NOTE_SESSION_SEARCH, sessionSearchPageText } from './read-output-text.js';
 
 export interface SessionSearchPageOptions {
   /** The normalised requested offset (sessionSearchOffset). */
@@ -30,12 +31,7 @@ export interface SessionSearchPage {
 }
 
 /** The page string (CP §7). */
-export function sessionSearchPageLine(offset: number, delivered: number, next: number | null): string {
-  if (delivered === 0) return offset > 0 ? `no results at offset ${offset}` : 'no matching results';
-  return `results ${offset + 1}-${offset + delivered}, best first; `
-    + (next === null ? 'no more results' : `more may exist: next page: offset=${next}`)
-    + (offset > 0 ? READ_PAGE_SHIFT_CLAUSE : '');
-}
+export const sessionSearchPageLine = sessionSearchPageText; // wording: read-output-text.ts
 
 /** Present one session-search page. `raw` is the library's answer (an array, or an object with `results`). */
 export function presentSessionSearch(raw: unknown, extra: Record<string, unknown>, options: SessionSearchPageOptions): SessionSearchPage {
