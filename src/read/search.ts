@@ -63,6 +63,7 @@ import { indexedCoverage, uncachedCoverage } from './search-coverage-postings.js
 import type { CoverageResult } from './search-coverage-postings.js';
 import { coverageStoreCondition } from '../core/search-coverage-schema.js';
 import { withResultLabels } from './search-labels.js';
+import { citedCurrencyFields, type CitedNotCurrentItem } from './cited-currency.js';
 
 
 /** Row shape from FTS5 BM25 query */
@@ -363,6 +364,8 @@ export interface SearchCallObservation {
 export interface EntryPresentationFacts {
   compact_summary: string | null;
   summary_source: string | null;
+  /** CP-stm-100 C-R2: `cited_not_current` or `cited_currency_unverified`, placed by the presenter before the body. */
+  cited?: { cited_not_current?: CitedNotCurrentItem[]; cited_currency_unverified?: true };
 }
 
 /** CP-stm-099 §3.5: the requested list position (0-based); non-finite or negative is 0, a fraction is floored. */
@@ -393,6 +396,23 @@ function readPresentationFacts(db: Database, entryIds: readonly string[], facts:
     ).all(JSON.stringify(entryIds))) facts.set(row.entry_id, presentationFactsOf(row.compact_summary, row.metadata));
   } catch (error) {
     samsDebug.warn('search', 'CP099 presentation facts unavailable', { error: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+/**
+ * CP-stm-100 C-R2: add each returned row's cited-currency fields to its presentation facts, resolved in the row's home
+ * database (`db` is the pipeline's own). Not under an as-of replay: currency there would be today's, not the replayed
+ * moment's. Rows with nothing to show get no `cited` member.
+ */
+function addCitedCurrencyFacts(
+  db: Database, rows: Iterable<{ entry_id: string; content: string | null | undefined }>,
+  facts: Map<string, EntryPresentationFacts> | undefined, replay: SearchReplay | undefined,
+): void {
+  if (!facts || replay) return;
+  for (const row of rows) {
+    const cited = citedCurrencyFields(db, row.entry_id, row.content);
+    if (!cited.cited_not_current && !cited.cited_currency_unverified) continue;
+    facts.set(row.entry_id, { ...(facts.get(row.entry_id) ?? { compact_summary: null, summary_source: null }), cited });
   }
 }
 
@@ -943,6 +963,7 @@ export async function searchStateProject(
       const row = rowidToEntry.get(c.rowid);
       if (row) options.presentation.set(c.entry_id, presentationFactsOf(row.compact_summary, row.metadata));
     }
+    addCitedCurrencyFacts(db, topN, options.presentation, replay); // CP-stm-100 C-R2
   }
 
   // Build results
@@ -1186,6 +1207,8 @@ async function b2Search(
       if (options?.presentation) {
         if (replay) for (const { row } of top) options.presentation.set(row.entry_id, presentationFactsOf(row.compact_summary, row.metadata));
         else readPresentationFacts(db, top.map(({ row }) => row.entry_id), options.presentation);
+        addCitedCurrencyFacts(db, top.map(({ row }) => ({ entry_id: row.entry_id, content: bodies.get(row.id)?.content })),
+          options.presentation, replay); // CP-stm-100 C-R2
       }
       const resultDelivery = new Map<string, DeliveredEntryState>();
       const results: SearchResult[] = top.map(({ row, cosine, keyword, trigger, score, effConf, statusMult, typeBoost }) => {
@@ -1324,6 +1347,7 @@ function exactIdSearch(
     }
     if (endpoint.project_id === null) delivery?.set(row.entry_id, { epistemic_status: row.epistemic_status, invalid_at: row.invalid_at });
     presentation?.set(row.entry_id, presentationFactsOf(row.compact_summary, row.metadata)); // CP-stm-099
+    addCitedCurrencyFacts(home, [row], presentation, replay); // CP-stm-100 C-R2: in the entry's home database
     return { results: [withResultLabels(result, row.epistemic_status, row.invalid_at, row.injection_priority)], total_matches: 1 };
   } catch (err) {
     // The constructor can fail before remoteDb is assigned. Endpoint identity, not
@@ -1494,6 +1518,7 @@ function metadataOnlySearch(
   const active = entries.filter(entry => activeReplayType(entry, replay));
   for (const entry of active) sortKeys?.set(entry.entry_id, entry.modified_at);
   for (const entry of active) presentation?.set(entry.entry_id, presentationFactsOf(entry.compact_summary, entry.metadata)); // CP-stm-099
+  addCitedCurrencyFacts(db, active, presentation, replay); // CP-stm-100 C-R2
   if (delivery) {
     for (const entry of active) delivery.set(entry.entry_id, { epistemic_status: entry.epistemic_status, invalid_at: entry.invalid_at });
   }
