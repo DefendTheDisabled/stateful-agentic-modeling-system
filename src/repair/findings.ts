@@ -47,6 +47,8 @@ export interface FindingNotes {
   /** The state-manager session that recorded a reported line (CP-104 §3.6 same-request settlement). */
   recorded_by?: { session: string; agent: string };
   routed_at?: string;
+  /** Audit D4: recordState's routed flag as of the latest outcome (true from a route until an owner completion). */
+  routed_active?: boolean;
   outcomes: FindingOutcome[];
   deferrals_total: number; closures_total: number;
   capacity?: { refused_at: string; needed_bytes: number };
@@ -136,66 +138,66 @@ export const displayId = (forms: OwnProjectForms, entryId: string) => `${forms.n
 export interface HistoryWrite {
   /** The write's first history row (what sams_update returns). */
   history_id: number; ids: number[]; seq_start: number; seq_end: number;
-  at: string; session_id: string | null; actor_id: string | null; entry_pk: number;
+  at: string; session_id: string | null; actor_id: string | null; reason: string | null; entry_pk: number;
   /** The entry's creation row (a supersession's or merge's new entry): sequence 1 with no old value. */
   creation: boolean;
   fields: Map<string, { old: string | null; new: string }>;
-  /**
-   * True when the update audit log shows more updates of this entry by this session in this write's second than the
-   * history separates: two same-second updates of different fields read as one write, so this one cannot be bound.
-   */
-  ambiguous: boolean;
 }
 
 /**
  * One entry's writes since `sinceAt` (inclusive). A write is the consecutive history rows that share one timestamp,
- * session and actor (CP-091 C1); a field journaled twice starts a new write, since one write journals a field once.
- * Nothing a caller supplies splits a write. Two same-second updates of different fields by one session are one group
- * in the history; the update audit log (one row per update) shows when a group holds more than one, and such a group
- * is marked `ambiguous` and never bound to a repair (CP §3.6).
+ * session, actor and change reason (CP-091 C1: one writer journals all its rows with one timestamp and one reason); a
+ * field journaled twice starts a new write, since one write journals a field once. Nothing a caller supplies splits a
+ * write. Residual (CP §3.6): two same-second writes of different fields by one session with the same reason read as
+ * one write; a repair bound to it is the write the history shows, and its width is judged over both, which can only
+ * read wider.
  */
 export function readWrites(db: Database, entryPk: number, sinceAt: string | null): HistoryWrite[] {
   const rows = db.query<{ id: number; sequence_number: number; field_changed: string; old_value: string | null; new_value: string;
-    actor_id: string | null; session_id: string | null; created_at: string }, [number, string | null]>(
+    actor_id: string | null; session_id: string | null; change_reason: string | null; created_at: string }, [number, string | null]>(
     // History times are datetime('now') text; datetime(?2) brings an ISO evidence time to the same form.
-    `SELECT id, sequence_number, field_changed, old_value, new_value, actor_id, session_id, created_at
+    `SELECT id, sequence_number, field_changed, old_value, new_value, actor_id, session_id, change_reason, created_at
        FROM state_history WHERE state_entry_id = ?1 AND (?2 IS NULL OR created_at >= datetime(?2)) ORDER BY sequence_number`,
   ).all(entryPk, sinceAt);
   const writes: HistoryWrite[] = [];
   let last: HistoryWrite | null = null;
   for (const row of rows) {
     const continues = last !== null && row.sequence_number === last.seq_end + 1 && row.created_at === last.at
-      && row.session_id === last.session_id && row.actor_id === last.actor_id
+      && row.session_id === last.session_id && row.actor_id === last.actor_id && row.change_reason === last.reason
       && !last.fields.has(row.field_changed);
     if (!continues) {
       last = { history_id: row.id, ids: [], seq_start: row.sequence_number, seq_end: row.sequence_number, at: row.created_at,
-        session_id: row.session_id, actor_id: row.actor_id, entry_pk: entryPk,
-        creation: row.sequence_number === 1 && row.old_value === null, fields: new Map(), ambiguous: false };
+        session_id: row.session_id, actor_id: row.actor_id, reason: row.change_reason, entry_pk: entryPk,
+        creation: row.sequence_number === 1 && row.old_value === null, fields: new Map() };
       writes.push(last);
     }
     last!.ids.push(row.id);
     last!.seq_end = row.sequence_number;
     last!.fields.set(row.field_changed, { old: row.old_value, new: row.new_value });
   }
-  markAmbiguous(db, entryPk, writes);
   return writes;
 }
 
 /**
- * Mark non-creation writes whose second holds more updates of the entry by their session (write_audit_log, which
- * updates write once each, an update that changed nothing excluded) than the history shows as writes. The audit row is
- * written in the same transaction, at most a second later, so the count spans the write's second and the next.
+ * Journaled fields of an entry as they stood just after the write ending at `seqEnd`: today's row with every later
+ * journaled change of those fields undone; an old value journaled as 'null' is NULL (CP-091's codec). The whole image
+ * is null when a later row cannot be undone (a creation row) or the entry is gone.
+ * Audit D3: a successor's creation row journals only its content, so its title and tags at creation come from here.
  */
-function markAmbiguous(db: Database, entryPk: number, writes: HistoryWrite[]): void {
-  const audit = db.query<{ n: number }, [number, string | null, string, string]>(
-    `SELECT COUNT(*) AS n FROM write_audit_log WHERE action = 'UPDATE' AND target_state_entry_id = ?1 AND session_id IS ?2
-       AND created_at >= ?3 AND created_at <= ?4 AND decision_reason <> 'Updated fields: '`);
-  for (const w of writes) {
-    if (w.creation) continue;
-    const until = new Date(sqliteMs(w.at) + 1000).toISOString().replace('T', ' ').slice(0, 19);
-    const shown = writes.filter(o => !o.creation && o.session_id === w.session_id && o.at >= w.at && o.at <= until).length;
-    if ((audit.get(entryPk, w.session_id, w.at, until)?.n ?? 0) > shown) w.ambiguous = true;
+export function fieldsAfter(db: Database, entryPk: number, seqEnd: number, fields: readonly string[]): Map<string, string | null> | null {
+  const columns = fields.map(f => `"${f}"`).join(', ');
+  const current = db.query<Record<string, string | null>, [number]>(`SELECT ${columns} FROM state_entries WHERE id = ?`).get(entryPk);
+  if (!current) return null;
+  const values = new Map<string, string | null>(fields.map(f => [f, current[f] ?? null]));
+  // Callers pass fixed field lists (two shapes), so the statement texts stay few.
+  const later = db.query<{ field_changed: string; old_value: string | null }, Array<number | string>>(
+    `SELECT field_changed, old_value FROM state_history WHERE state_entry_id = ? AND sequence_number > ?
+       AND field_changed IN (${fields.map(() => '?').join(', ')}) ORDER BY sequence_number DESC`).all(entryPk, seqEnd, ...fields);
+  for (const row of later) {
+    if (row.old_value === null) return null;
+    values.set(row.field_changed, row.old_value === 'null' ? null : row.old_value);
   }
+  return values;
 }
 
 /**
@@ -204,20 +206,11 @@ function markAmbiguous(db: Database, entryPk: number, writes: HistoryWrite[]): v
  * be undone (a creation row).
  */
 export function revisionAfter(db: Database, entryPk: number, seqEnd: number): string | null {
-  const current = db.query<{ content: string; epistemic_status: string; invalid_at: string | null }, [number]>(
-    'SELECT content, epistemic_status, invalid_at FROM state_entries WHERE id = ?').get(entryPk);
-  if (!current) return null;
-  let { content, epistemic_status: status, invalid_at: invalid } = current;
-  const later = db.query<{ field_changed: string; old_value: string | null }, [number, number]>(
-    `SELECT field_changed, old_value FROM state_history WHERE state_entry_id = ? AND sequence_number > ?
-       AND field_changed IN ('content', 'epistemic_status', 'invalid_at') ORDER BY sequence_number DESC`).all(entryPk, seqEnd);
-  for (const row of later) {
-    if (row.old_value === null) return null;
-    if (row.field_changed === 'content') content = row.old_value;
-    else if (row.field_changed === 'epistemic_status') status = row.old_value;
-    else invalid = row.old_value === 'null' ? null : row.old_value;
-  }
-  return computeObservedRevision(content, status, invalid);
+  const image = fieldsAfter(db, entryPk, seqEnd, ['content', 'epistemic_status', 'invalid_at']);
+  if (!image) return null;
+  const content = image.get('content'), status = image.get('epistemic_status');
+  if (content === null || content === undefined || status === null || status === undefined) return null;
+  return computeObservedRevision(content, status, image.get('invalid_at') ?? null);
 }
 
 const decoded = (value: string | null | undefined): string => value === null || value === undefined || value === 'null' ? '' : value;
@@ -242,12 +235,25 @@ export function sentenceDiff(before: string, after: string): { removed: string[]
 const core = (token: string) => token.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
 
 /**
- * C4: whether `after` is `before` with only a citation of `cited` changed — repointed to another own entry or removed,
- * with at most three short connective words (letters only, at most eight) around it. `after` may be '' (the sentence
- * was only the citation and its connectives). Punctuation-only differences are ignored.
+ * Words that may leave a sentence together with a removed citation ("see state-model:5", "per state-model:5"); none may
+ * be added, and no other word may change. Audit D2: a short word is not thereby a connective ("not", "public").
+ */
+export const CITATION_CONNECTIVES: ReadonlySet<string> = new Set(['see', 'also', 'per', 'via', 'cf', 'and', 'or', 'in', 'under', 'by', 'at']);
+
+/** A timestamp a source check carries after a citation: `<citation> · checked <date or date-time>`. */
+const CHECKED_TIME = String.raw`\s*·?\s*checked\s+\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?`;
+
+/**
+ * C4/D2: whether `after` is `before` with only a citation of `cited` changed — repointed to another own entry or removed,
+ * with at most three connective words (CITATION_CONNECTIVES) removed beside it and none added. A checked time right
+ * after a citation may advance with it (the offer asks for that when it re-checks the source). `after` may be '' (the
+ * sentence was only the citation and its connectives). Punctuation-only differences are ignored.
  */
 export function citationOnlyChange(before: string, after: string, cited: string, forms: OwnProjectForms): boolean {
-  const words = (s: string) => normalizeWhitespace(s).split(' ').map(core).filter(w => w !== '');
+  // The checked time after any own citation compares equal on both sides: advancing it is part of the citation's change.
+  const checked = new RegExp(ownCitationPattern(forms.name, forms.uuid).source + CHECKED_TIME, 'gi');
+  const checkedTail = new RegExp(CHECKED_TIME + '$', 'i');
+  const words = (s: string) => normalizeWhitespace(s.replace(checked, m => m.replace(checkedTail, ' checked'))).split(' ').map(core).filter(w => w !== '');
   const a = words(before), b = words(after);
   // Longest common subsequence of the two word lists; what is left over on each side changed.
   const dp: number[][] = Array.from({ length: a.length + 1 }, () => new Array(b.length + 1).fill(0));
@@ -263,9 +269,10 @@ export function citationOnlyChange(before: string, after: string, cited: string,
   const citation = new RegExp(`^(?:${ownCitationPattern(forms.name, forms.uuid).source})$`, 'i');
   const citesCited = (w: string) => { const m = citation.exec(w); return !!m && m[1] === cited; };
   if (!removed.some(citesCited)) return false;
-  const others = [...removed, ...added].filter(w => !citation.test(w));
   if (added.some(citesCited)) return false;
-  return others.length <= 3 && others.every(w => /^\p{L}{1,8}$/u.test(w));
+  if (added.some(w => !citation.test(w))) return false;
+  const others = removed.filter(w => !citation.test(w));
+  return others.length <= 3 && others.every(w => CITATION_CONNECTIVES.has(w.toLowerCase()));
 }
 
 /**
@@ -436,6 +443,9 @@ function appendOutcome(notes: FindingNotes, outcome: FindingOutcome, at: string)
     closures_total: notes.closures_total + (outcome.outcome === 'no_change' ? 1 : 0),
     ...(outcome.outcome === 'routed' ? { routed_at: at } : {}),
   };
+  // Audit D4: whether routing is still active, stored as recordState computes it, so the builder's bounded SQL read
+  // tests the active route rather than whether one ever happened. routed_at keeps the history.
+  next.routed_active = recordState(next).routed;
   const fitted = trimmed(next);
   if (notesBytes(fitted) <= NOTES_ROOM) return { notes: fitted, full: false };
   return { notes: { ...notes, capacity: { refused_at: at, needed_bytes: notesBytes(fitted) } }, full: true };
@@ -469,8 +479,11 @@ function qualifyingWrites(db: Database, forms: OwnProjectForms, entry: EntryRow,
         // C8: an owner's supersession of a working model — the successor's title or tags differ from the predecessor's.
         const pred = options.predecessor;
         if (!pred) continue;
-        const title = write.fields.get('title')?.new, tags = write.fields.get('tags')?.new;
-        if (decoded(title) === decoded(pred.title) && decoded(tags) === decoded(pred.tags)) continue;
+        // Audit D3: the creation row journals only content; the successor's title and tags at creation are its
+        // current ones with every later journaled change undone.
+        const atCreation = fieldsAfter(db, entry.id, write.seq_end, ['title', 'tags']);
+        if (!atCreation) continue;
+        if (decoded(atCreation.get('title')) === decoded(pred.title) && decoded(atCreation.get('tags')) === decoded(pred.tags)) continue;
         out.push({ write, entry, width: 'wider' });
         continue;
       }
@@ -535,17 +548,11 @@ function choose<T extends Qualifier>(forms: OwnProjectForms, db: Database, candi
     }
     if (matches.length === 0) refuse(`no write this item accepts matches correction ${correction}`, 'a correction naming a qualifying write by this session or its director');
     if (matches.length > 1) refuse(`${matches.length} qualifying writes to ${correction}; name the history_id the write returned`, 'correction: the history_id of one write');
-    return unambiguous(forms, matches[0]);
+    return matches[0];
   }
   if (candidates.length === 0) refuse(none, 'a repair bound to a write that changed what the diagnosis names');
   if (candidates.length > 1) refuse(`${candidates.length} writes qualify; name one with correction`, 'correction: the history_id an update returned, or the new entry\'s ID');
-  return unambiguous(forms, candidates[0]);
-}
-
-function unambiguous<T extends Qualifier>(forms: OwnProjectForms, q: T): T {
-  if (q.write.ambiguous) refuse(`the change history cannot tell this update of ${displayId(forms, q.entry.entry_id)} from another update by the same session in the same second`,
-    'nothing for this write: a repair is bound only to a write the history separates');
-  return q;
+  return candidates[0];
 }
 
 function receipt(forms: OwnProjectForms, db: Database, q: Qualifier, attribution: Attribution): RepairReceipt {

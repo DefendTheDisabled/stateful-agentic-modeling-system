@@ -8,7 +8,7 @@
  */
 import type { Database } from 'bun:sqlite';
 import { computeObservedRevision } from '../injection/revision.js';
-import { readWrites, type FindingNotes, type FindingOutcome, type HistoryWrite } from '../repair/findings.js';
+import { fieldsAfter, readWrites, type FindingNotes, type FindingOutcome, type HistoryWrite } from '../repair/findings.js';
 import { citingSentences, digest8, entryNumber, parseItem } from '../repair/keys.js';
 import type { OwnProjectForms } from '../core/citations.js';
 import { once } from './sql.js';
@@ -149,15 +149,26 @@ function fetchedWhole(ctx: VerifyContext, outcome: FindingOutcome, fixedAt: stri
   });
 }
 
-/** Matching: a later working-agent v2 page presented the target within native limits while title/tags held the value. */
+/**
+ * Matching: a later working-agent v2 page presented the target within native limits while title/tags held the value.
+ * Audit D3: a successor's creation row journals only content, so for a creation the repaired fields are those whose
+ * value at creation (reconstructed from the later history) differs from the predecessor's; unknown → both.
+ */
 function verifyMatching(ctx: VerifyContext, entryPk: number, outcome: FindingOutcome): Verification | null {
   const writes = readWrites(ctx.db, entryPk, null);
   const repair = writes.find(write => write.ids.includes(outcome.repair!.history_id));
   if (!repair) return null;
-  const repairedTitle = repair.fields.get('title')?.new, repairedTags = repair.fields.get('tags')?.new;
+  let repairsTitle = repair.fields.has('title'), repairsTags = repair.fields.has('tags');
+  if (repair.creation) {
+    const atCreation = fieldsAfter(ctx.db, entryPk, repair.seq_end, ['title', 'tags']);
+    const pred = once(ctx.db).query<{ title: string | null; tags: string | null }, [number]>(
+      'SELECT p.title, p.tags FROM state_entries s JOIN state_entries p ON p.id = s.supersedes_id WHERE s.id = ?').get(entryPk);
+    repairsTitle = !atCreation || !pred || (atCreation.get('title') ?? null) !== (pred.title ?? null);
+    repairsTags = !atCreation || !pred || (atCreation.get('tags') ?? null) !== (pred.tags ?? null);
+  }
   // The first later write by sequence that changes a repaired field ends the interval.
   const later = writes.find(write => write.seq_start > repair.seq_end
-    && ((repairedTitle !== undefined && write.fields.has('title')) || (repairedTags !== undefined && write.fields.has('tags'))));
+    && ((repairsTitle && write.fields.has('title')) || (repairsTags && write.fields.has('tags'))));
   const fromMs = sqliteMs(repair.at), endMs = later ? sqliteMs(later.at) : Number.MAX_SAFE_INTEGER;
   const number = entryNumber(outcome.repair!.entry_id);
   let rows: Array<{ payload_json: string; observed_agent_id: string | null; executor_session_id: string | null }>;

@@ -230,8 +230,14 @@ test('C2: naming a row inside a write selects that write; no second identity', (
   expect(v.outcomes).toEqual([v.first.repair.history_id]);
   expect(v.retry.matched.repair.history_id).toBe(v.first.repair.history_id);
 });
-test('C2: two same-second updates the history cannot separate are never bound', () => {
-  expect(String(o('C3-disjoint-boundaries').repair.refused)).toContain('cannot tell this update');
+// Confirmation 2 D1 replaced the audit-count detector (incomplete and falsely positive) with the stated residual: two
+// same-second updates of different fields by one session with one reason are the one write the history shows.
+test('C2/D1: two same-second same-reason updates of different fields bind as the one write the history shows', () => {
+  const v = o('C3-disjoint-boundaries');
+  expect(v.writes).toHaveLength(1);
+  expect(v.repair.refused).toBeUndefined();
+  expect(v.repair.history_id).toBe(v.titleHistory);
+  expect(v.repair.write).toBe('field');
 });
 test('C4: a summary-side factual change beside a content repoint is wider', () => {
   expect(o('C4-summary-side-width').repair.write).toBe('wider');

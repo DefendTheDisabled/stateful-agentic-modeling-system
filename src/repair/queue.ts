@@ -95,12 +95,15 @@ export function buildQueue(db: Database, options: { now?: number; clock?: () => 
   // target is retired or gone are read no more (the join), so they cannot hold the allowance. Audit C9: rows whose own
   // notes say they can never be offered again until a director acts - routed, full, or stuck after three deferrals -
   // are excluded before the cap too; only rows in a lapsing cool-down still share it. Unreadable notes stay in, so the
-  // JavaScript check below reports them.
+  // JavaScript check below reports them. Audit D4: "routed" is the active route the notes store (routed_active, set by
+  // every outcome as recordState computes it), not whether one ever happened; notes without the flag (a first record,
+  // or a row this build did not write) fall back to whether a route was recorded.
   const reportRows = once(db).query<{ finding_id: string; state_entry_id: number; detected_at: string; detected_by_agent: string | null; notes: string | null } & { t: string }, [number, number]>(
     `SELECT f.finding_id, f.state_entry_id, f.detected_at, f.detected_by_agent, f.notes, e.type AS t FROM validation_findings f
        JOIN state_entries e ON e.id = f.state_entry_id AND e.invalid_at IS NULL
       WHERE f.finding_id >= 'cp104:l1:' AND f.finding_id < 'cp104:l1;' AND f.disposition IN ('open', 'deferred')
-        AND NOT (json_valid(f.notes) AND (json_extract(f.notes, '$.routed_at') IS NOT NULL OR json_extract(f.notes, '$.capacity') IS NOT NULL
+        AND NOT (json_valid(f.notes) AND (COALESCE(json_extract(f.notes, '$.routed_active'), json_extract(f.notes, '$.routed_at') IS NOT NULL) = 1
+          OR json_extract(f.notes, '$.capacity') IS NOT NULL
           OR COALESCE(json_extract(f.notes, '$.deferrals_total'), 0) >= ?2))
       ORDER BY f.detected_at, f.id LIMIT ?1`,
   ).all(MAX_REPORT_ROWS + 1, STUCK_DEFERRALS);

@@ -375,17 +375,16 @@ function queueHealth(db: Database, forms: OwnProjectForms, records: Record104[],
   }
   let beyond = 0;
   for (const [session, item] of offerSessions) {
-    const statement = db.prepare<{ id: number; state_entry_id: number; created_at: string; field_changed: string }, [string, string]>(
-      `SELECT id, state_entry_id, created_at, field_changed FROM state_history WHERE session_id = ? AND created_at >= ? ORDER BY state_entry_id, sequence_number`);
-    const writes = new Map<string, { entry: number; ids: number[]; fields: Set<string> }>();
-    try {
-      for (const row of statement.all(session, sqliteText(sinceMs))) {
-        const key = `${row.state_entry_id}@${row.created_at}`;
-        if (!writes.has(key)) writes.set(key, { entry: row.state_entry_id, ids: [], fields: new Set() });
-        writes.get(key)!.ids.push(row.id); writes.get(key)!.fields.add(row.field_changed);
-      }
-    } finally { statement.finalize(); }
-    for (const w of writes.values()) {
+    // Audit D6: the same write boundaries the tool binds (readWrites), not entry and second.
+    const statement = db.prepare<{ state_entry_id: number }, [string, string]>(
+      'SELECT DISTINCT state_entry_id FROM state_history WHERE session_id = ? AND created_at >= ?');
+    let touched: number[];
+    try { touched = statement.all(session, sqliteText(sinceMs)).map(row => row.state_entry_id); } finally { statement.finalize(); }
+    const writes: Array<{ entry: number; ids: number[]; fields: Set<string> }> = [];
+    for (const entry of touched) for (const w of readWrites(db, entry, sqliteText(sinceMs))) {
+      if (w.session_id === session) writes.push({ entry, ids: w.ids, fields: new Set(w.fields.keys()) });
+    }
+    for (const w of writes) {
       const receipt = w.ids.some(id => item.receipts.has(id));
       const summaryFollowUp = item.units.has(w.entry) && [...w.fields].every(f => f === 'compact_summary' || f === 'metadata');
       if (!receipt && !summaryFollowUp) beyond++;
