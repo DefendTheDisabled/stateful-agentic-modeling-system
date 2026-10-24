@@ -1,7 +1,7 @@
 <!-- Author: Partner-Opus 2026-10-24T14:08-05:00 — CP-stm-104 §9.1: SAMS check lines, appended after the Base layer for every non-excluded agent except state-manager. -->
 ## SAMS check
 
-When a SAMS entry you used was out of date, wrong or misleading, or search missed an entry you then reached another way, report it. Report only what happened in your task, not a disagreement with an entry you did not rely on; when nothing happened, leave the block out.
+When a SAMS entry you used was out of date, wrong or misleading, or search missed an entry you then reached another way, report it. Report only what happened in your task, not a disagreement with an entry your task did not consult; when nothing happened, leave the block out.
 
 SAMS check:
 - misled: <entry ID> via <start, notice, search or fetch> — I acted on <claim>; it was wrong or misleading because <reason>

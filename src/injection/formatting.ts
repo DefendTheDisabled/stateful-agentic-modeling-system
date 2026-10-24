@@ -435,8 +435,15 @@ function snapshotSectionBuilders(state: InjectionState, stats?: CitationStats): 
   const cue = (key: string, text: () => string, unit: string | null, skip: ReadonlySet<string> = new Set(), recent = false, owner?: CueUnit): string | null =>
     currency ? unitCue(key, text, unit, skip, recent, currency, project, stats, owner) : null;
   // CP-stm-104: a full unit's citation sits in its content unless only its generated Summary line carries it.
-  const fullOwner = (entry: InjectionEntry): CueUnit => ({ id: entry.entry_id,
-    field: number => currency && citedNumbers(entry.content, project, currency.uuid).includes(number) ? 'content' : 'summary' });
+  // A full unit's covered text is its content plus, for an unsettled entry only, a generated Summary line; so without
+  // that line every citation is in the content, and the content is scanned at most once per unit otherwise (G-PERF).
+  const fullOwner = (entry: InjectionEntry): CueUnit => {
+    let inContent: Set<string> | null = null;
+    const summaryLine = generatedSummaryLine(entry) !== null;
+    return { id: entry.entry_id,
+      field: number => !summaryLine || (inContent ??= new Set(currency ? citedNumbers(entry.content, project, currency.uuid) : [])).has(number)
+        ? 'content' : 'summary' };
+  };
   const fullCue = (entry: InjectionEntry): string[] => {
     const line = cue(`full:${entry.entry_id}`, () => fullEntryCoveredText(entry), entryNumber(entry.entry_id), undefined, false, fullOwner(entry));
     return line ? [line] : [];

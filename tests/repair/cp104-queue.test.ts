@@ -168,8 +168,7 @@ describe('CP-stm-104 offer builder', () => {
     const b = await create(db, 'Owner record B for the merge fixture, long enough to merge.', 'decision');
     const sentence = `The front belongs to ${NAME}:${num(a)}.`;
     const unit = await create(db, `${sentence} Other text.`);
-    const merged = (await mergeEntries(db, { source_entry_ids: [a, b], content: 'Merged owner record for the fixture, combining A and B into one entry.' } as any, null)).merged_entry_id
-      ?? (db.query<{ entry_id: string }, []>('SELECT entry_id FROM state_entries WHERE invalid_at IS NULL ORDER BY id DESC LIMIT 1').get()!.entry_id);
+    const merged = (await mergeEntries(db, { source_entry_ids: [a, b], content: 'Merged owner record for the fixture, combining A and B into one entry.' } as any, null)).new_entry_id;
     sample(db, [[unit, 'content', a]]);
     const build = buildQueue(db);
     expect(build.candidates.map(c => c.id)).toEqual([unitRecordId(staleKey(num(a), 'merged', sentence), num(unit))]);
