@@ -202,3 +202,37 @@ describe('CP-099 Part 0 — the two settings (§3.6)', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
+describe('CP-099 audit finding 4: titles and headings are clipped by one bounded prefix walk', () => {
+  const exact = (s: string) => enc.encode(s).length;
+  test('ASCII, CJK and astral text at the 80- and 200-byte limits keep whole code points and end with the ellipsis', async () => {
+    const { clipTitle } = await import('../../src/plugin/read-output.js');
+    const { fileLocationRow } = await import('../../src/plugin/file-search-page.js');
+    const heading = (s: string) => fileLocationRow({ project_id: 'p', file_path: 'f.md', section_heading: s, line_start: 1, line_end: 2 } as never).section_heading as string;
+    expect(clipTitle('x'.repeat(80))).toBe('x'.repeat(80));
+    expect(clipTitle('x'.repeat(81))).toBe('x'.repeat(77) + '\u2026');
+    expect(clipTitle('\u6f22'.repeat(27))).toBe('\u6f22'.repeat(25) + '\u2026'); // 81 bytes -> 75 + 3
+    expect(clipTitle('a' + '\u{1F600}'.repeat(20))).toBe('a' + '\u{1F600}'.repeat(19) + '\u2026'); // never half a pair
+    expect(heading('y'.repeat(200))).toBe('y'.repeat(200));
+    expect(heading('y'.repeat(201))).toBe('y'.repeat(197) + '\u2026');
+    expect(heading('\u6f22'.repeat(67))).toBe('\u6f22'.repeat(65) + '\u2026');
+    for (const s of [clipTitle('\u{1F600}'.repeat(30)), heading('\u{1F600}'.repeat(60))]) {
+      expect(s.endsWith('\u2026')).toBe(true);
+      expect(/[\uD800-\uDBFF]\u2026$/.test(s)).toBe(false);
+    }
+    expect(exact(clipTitle('\u6f22'.repeat(1000)))).toBeLessThanOrEqual(80);
+    expect(exact(heading('\u6f22'.repeat(1000)))).toBeLessThanOrEqual(200);
+  });
+
+  test('a 300 KB multibyte heading clips in a bounded walk (the tail-trimming clippers took about 0.6 s)', async () => {
+    const { clipTitle } = await import('../../src/plugin/read-output.js');
+    const { fileLocationRow } = await import('../../src/plugin/file-search-page.js');
+    const big = '\u6f22'.repeat(100_000);
+    const t0 = performance.now();
+    const title = clipTitle(big);
+    const head2 = fileLocationRow({ project_id: 'p', file_path: 'f.md', section_heading: big, line_start: 1, line_end: 2 } as never).section_heading as string;
+    const ms = performance.now() - t0;
+    expect(exact(title)).toBe(78);
+    expect(exact(head2)).toBe(198);
+    expect(ms).toBeLessThan(50);
+  });
+});

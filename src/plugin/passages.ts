@@ -114,6 +114,8 @@ interface Candidate {
   section: number;
   /** Weighted query words this candidate displays, in the reference's token-set order (span tokens, then label). */
   terms: string[];
+  /** How many of `terms` come from the span itself (the first ones); the rest come only from the section label. */
+  textTermCount: number;
 }
 
 /** Sections and sentences of a text (CP §3.4 steps 2–3). Sentences are sorted by start and disjoint. */
@@ -334,8 +336,9 @@ export function selectPassages(content: string, query: string, options: PassageO
       const x = weighted[k];
       if (x.end <= end && !inSet.has(x.tok)) { inSet.add(x.tok); shown.push(x.tok); }
     }
+    const textTermCount = shown.length;
     for (const t of sections[section].labelTerms) if (weight.has(t) && !inSet.has(t)) { inSet.add(t); shown.push(t); }
-    candidates.push({ start, end, section, terms: shown });
+    candidates.push({ start, end, section, terms: shown, textTermCount });
   };
   let runEnd = 0;
   for (let i = 0; i < sentences.length; i++) {
@@ -382,23 +385,33 @@ export function selectPassages(content: string, query: string, options: PassageO
     return { parts: [{ text: content.slice(0, e) }], spans: [{ start: 0, end: e, gain: 0 }], basis: 'opening', otherMatches: 0 };
   }
 
-  // Greedy choice (step 7).
+  // Greedy choice (step 7; ties: more gain from the passage text itself, then earlier start, then longer span).
   const chosen: { c: Candidate; gain: number }[] = [];
   const covered = new Set<string>();
   let total = 0;
   for (let k = 0; k < options.maxPassages; k++) {
     let best: Candidate | null = null;
     let bestGain = 0;
+    let bestText = 0;
     for (const c of candidates) {
       if (chosen.some((x) => c.start < x.c.end && x.c.start < c.end)) continue;
       let g = 0;
-      for (const t of c.terms) if (!covered.has(t)) g += weight.get(t)!;
+      let tg = 0; // the part of the gain the passage text itself shows (CP v0.7.1, code-audit finding 3)
+      for (let i = 0; i < c.terms.length; i++) {
+        const t = c.terms[i];
+        if (covered.has(t)) continue;
+        const wt = weight.get(t)!;
+        g += wt;
+        if (i < c.textTermCount) tg += wt;
+      }
       if (
         g > bestGain + EPSILON ||
-        (best && g > 0 && Math.abs(g - bestGain) <= EPSILON && (c.start < best.start || (c.start === best.start && c.end > best.end)))
+        (best && g > 0 && Math.abs(g - bestGain) <= EPSILON &&
+          (tg > bestText + EPSILON || (Math.abs(tg - bestText) <= EPSILON && (c.start < best.start || (c.start === best.start && c.end > best.end)))))
       ) {
         best = c;
         bestGain = g;
+        bestText = tg;
       }
     }
     if (!best || bestGain <= 0) break;

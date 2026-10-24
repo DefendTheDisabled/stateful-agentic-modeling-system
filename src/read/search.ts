@@ -381,8 +381,8 @@ function presentationFactsOf(summary: string | null | undefined, metadata: strin
 }
 
 /**
- * CP-stm-099: read the presentation facts of the returned rows, by entry ID, on the connection that read their
- * content (inside B2c's read snapshot; beside the read elsewhere). A failure leaves the facts absent: the presenter
+ * CP-stm-099: read the presentation facts of B2c's returned rows, by entry ID, inside the read snapshot that read
+ * their content (metadata, L1/R0 and exact-ID rows take them from the content's own row read). A failure leaves the facts absent: the presenter
  * then shows the entry's opening as `excerpt`, never fails the search.
  */
 function readPresentationFacts(db: Database, entryIds: readonly string[], facts: Map<string, EntryPresentationFacts> | undefined): void {
@@ -721,7 +721,7 @@ export async function searchStateProject(
       `SELECT id, entry_id, type, section, title, content, confidence, epistemic_status,
               foundational, tags, triggers, modified_at, subject_type, subject_id,
               estimated_tokens, invalid_at, injection_priority,
-              actor_type, actor_id
+              actor_type, actor_id, compact_summary, metadata
        FROM state_entries WHERE id IN (${placeholders})`
     ).all(...Array.from(candidateRowids));
     for (const r of rows) {
@@ -741,7 +741,7 @@ export async function searchStateProject(
         `SELECT id, entry_id, type, section, title, content, confidence, epistemic_status,
                 foundational, tags, triggers, modified_at, subject_type, subject_id,
                 estimated_tokens, invalid_at, injection_priority,
-                actor_type, actor_id
+                actor_type, actor_id, compact_summary, metadata
          FROM state_entries WHERE entry_id = ?`
       ).get(entryId);
       if (row) {
@@ -937,7 +937,13 @@ export async function searchStateProject(
 
   // Return the page (CP-stm-099: positions [offset, offset + maxResults))
   const topN = scored.slice(offset, offset + maxResults);
-  readPresentationFacts(db, topN.map(c => c.entry_id), options?.presentation);
+  // CP-stm-099: the summary facts come from the same row read as the content (trigger rows read se.*).
+  if (options?.presentation) {
+    for (const c of topN) {
+      const row = rowidToEntry.get(c.rowid);
+      if (row) options.presentation.set(c.entry_id, presentationFactsOf(row.compact_summary, row.metadata));
+    }
+  }
 
   // Build results
   const results: SearchResult[] = topN.map(c => {
@@ -1437,6 +1443,9 @@ interface MetadataRow {
   estimated_tokens: number | null;
   invalid_at: string | null;
   injection_priority: string | null;
+  /** CP-stm-099: read with the content, for the search presenter. */
+  compact_summary: string | null;
+  metadata: string | null;
 }
 
 /**
@@ -1473,7 +1482,8 @@ function metadataOnlySearch(
     `SELECT se.id, se.entry_id, se.type, se.section, se.title, se.content,
             se.confidence, se.epistemic_status, se.foundational,
             se.tags, se.modified_at, se.subject_type, se.subject_id,
-            se.estimated_tokens, se.invalid_at, se.injection_priority
+            se.estimated_tokens, se.invalid_at, se.injection_priority,
+            se.compact_summary, se.metadata
      FROM state_entries se ${whereClause}
      ORDER BY se.modified_at DESC, se.entry_id ASC
      LIMIT ? OFFSET ?`
@@ -1483,7 +1493,7 @@ function metadataOnlySearch(
   // CP-070 B-04: runtime narrowing of the DB-derived type, in addition to the SQL predicate.
   const active = entries.filter(entry => activeReplayType(entry, replay));
   for (const entry of active) sortKeys?.set(entry.entry_id, entry.modified_at);
-  readPresentationFacts(db, active.map(entry => entry.entry_id), presentation);
+  for (const entry of active) presentation?.set(entry.entry_id, presentationFactsOf(entry.compact_summary, entry.metadata)); // CP-stm-099
   if (delivery) {
     for (const entry of active) delivery.set(entry.entry_id, { epistemic_status: entry.epistemic_status, invalid_at: entry.invalid_at });
   }
