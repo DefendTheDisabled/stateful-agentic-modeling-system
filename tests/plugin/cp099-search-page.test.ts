@@ -63,14 +63,14 @@ describe('CP-099 Part A — row forms, page members, records', () => {
     expect('note' in allWhole).toBe(false);
   });
 
-  test('an extract summary is labelled; no summary gives the opening as excerpt (≤ 300 bytes)', async () => {
+  test('an extract summary is labelled; no summary gives the opening (≤ 300 bytes)', async () => {
     const id = await w.create(w.localDb, { title: 'Extract only', content: 'wombat ' + long('wombat', 20_000) });
     w.localDb.query(`UPDATE state_entries SET compact_summary = NULL, metadata = json_set(COALESCE(metadata,'{}'), '$.compact_summary_source', 'extractive') WHERE entry_id = ?`).run(id);
     let row = JSON.parse(await search({ query: 'wombat' })).results[0];
-    expect('summary' in row).toBe(false); expect(utf8Length(row.excerpt)).toBeLessThanOrEqual(300);
+    expect('summary' in row).toBe(false); expect('excerpt' in row).toBe(false); expect(utf8Length(row.opening)).toBeLessThanOrEqual(300);
     w.localDb.query('UPDATE state_entries SET compact_summary = ? WHERE entry_id = ?').run('Opening sentence copied by SAMS.', id);
     row = JSON.parse(await search({ query: 'wombat' })).results[0];
-    expect(row).toMatchObject({ summary: 'Opening sentence copied by SAMS.', summary_source: "extract (cut from the entry's opening, not written by an agent)" });
+    expect(row).toMatchObject({ summary: 'Opening sentence copied by SAMS.', summary_source: 'opening extract, not an agent summary' });
   });
 
   test("G-A2: rank 1 a 70 KB status entry and nine more rows — every row visible; d75a812's text shows none", async () => {
@@ -199,6 +199,28 @@ describe('CP-099 Part A — the three-step backstop (presenter unit)', () => {
     // a page whose summaries all fit keeps passages on the higher rows
     const q = present(rows.slice(0, 4), 8_192);
     expect(q.facts.rows.map(r => r.shown)).not.toContain('summary');
+  });
+  test('composed note (X3): other CPs\' clauses join the partial-row clause in the fixed order, from the delivered rows, inside the measured page', () => {
+    const cited = (r: SearchResult) => ({ ...r, cited_not_current: [{ id: 'p:9' }] } as unknown as SearchResult);
+    const clauses = (rows: readonly Record<string, unknown>[]) => ({
+      meaning_cue: 'M-clause.', cited_currency: rows.some(r => 'cited_not_current' in r) ? 'C-clause.' : undefined,
+    });
+    const withNote = (rows: SearchResult[], budget = 49_152) => presentSearchPage({ results: rows, total_matches: rows.length } as never,
+      { query: 'alpha', route: 'ranked', offset: 0, facts, budget, fullMax: 16_384, searchRef: 'u/ref', noteClauses: clauses });
+    const partial = withNote([cited(row(0, 'alpha ' + long('alpha', 20_000))), row(1, 'alpha short')]);
+    expect(partial.value.note).toBe(`${READ_NOTE_SEARCH} C-clause. M-clause.`);
+    const whole = withNote([row(0, 'alpha short'), cited(row(1, 'alpha also short'))]);
+    expect(whole.value.note).toBe('C-clause. M-clause.');
+    const plain = presentSearchPage({ results: [row(0, 'alpha short')], total_matches: 1 } as never,
+      { query: 'alpha', route: 'ranked', offset: 0, facts, budget: 49_152, fullMax: 16_384 });
+    expect('note' in plain.value).toBe(false);
+    expect(Object.keys(whole.value).indexOf('note')).toBe(Object.keys(whole.value).indexOf('results') - 1);
+    // A clause computed from the delivered rows: when the cited row is deferred off a tight page, its clause goes with it.
+    const rows = [...Array(30).keys()].map(i => i === 29 ? cited(row(i, 'alpha ' + long('alpha', 3_000))) : row(i, 'alpha ' + long('alpha', 3_000)));
+    const tight = withNote(rows, 8_192);
+    expect(tight.facts.deferred_to_next_page).toBeGreaterThan(0);
+    expect(String(tight.value.note)).not.toContain('C-clause.');
+    expect(utf8Length(formatSearchOutputText(tight.value))).toBeLessThanOrEqual(8_192);
   });
   test('single-row residual: one summary row still over the budget is returned as is', () => {
     const p = present([row(0, 'alpha ' + long('alpha', 30_000), 'T'.repeat(10_000))], 8_192);

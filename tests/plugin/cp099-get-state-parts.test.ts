@@ -133,12 +133,15 @@ describe('CP-099 Part B — check code (G-B3), refusal, records (G-B4), reads le
     fetches.forEach((e, i) => {
       const [start, rest] = heads[i].bytes.split('-'); const end = Number(rest.split(' ')[0]);
       expect(e.payload.output_part).toMatchObject({ start: Number(start), end, restarted: false });
-      expect(e.payload.output_part.next_fingerprint).toBe(heads[i].continue_with ? heads[i].continue_with!.output_fingerprint : null);
+      expect(e.payload.output_part.next_fingerprint).toBe(heads[i].continue_with ? String(heads[i].continue_with!.output_cursor).split(':')[1] : null);
+    // The decoded cursor the call came with: none on the first call, the previous part's end and check code after it.
+    expect(e.payload.output_part.cursor_offset).toBe(i === 0 ? null : fetches[i - 1].payload.output_part.end);
+    expect(e.payload.output_part.cursor_fingerprint).toBe(i === 0 ? null : fetches[i - 1].payload.output_part.next_fingerprint);
       expect(e.payload.requested.map((r: any) => r.in_part)).toEqual([a, b, a].map((_, pos) => {
         const listed = heads[i].entries!; const idx = pos - (heads[i].entries_earlier ?? 0);
         return idx >= 0 && idx < listed.length ? listed[idx].here : 'not_in_part';
       }));
-      if (i > 0) expect(e.payload.request.values.output_offset).toBe(fetches[i - 1].payload.output_part.end);
+      if (i > 0) expect(e.payload.request.values.output_cursor).toBe(`${fetches[i - 1].payload.output_part.end}:${fetches[i - 1].payload.output_part.next_fingerprint}`);
     });
     expect(fetches.flatMap(e => e.payload.requested.map((r: any) => r.returned_visible)).filter((v: unknown) => v === true).length)
       .toBe(fetches.flatMap(e => e.payload.requested.map((r: any) => r.in_part)).filter((v: unknown) => v === 'whole').length);
@@ -190,6 +193,6 @@ describe('CP-099 Part B — check code (G-B3), refusal, records (G-B4), reads le
     const first = await tool.execute({ entry_ids: [small, big], include_scoring: true } as never, w.ctx('b5c-stable') as never) as string;
     const cw = head(first).continue_with!;
     const again = await tool.execute({ entry_ids: [small, big], include_scoring: true } as never, w.ctx('b5c-stable2') as never) as string;
-    expect(head(again).continue_with!.output_fingerprint).toBe(cw.output_fingerprint);
+    expect(head(again).continue_with!.output_cursor).toBe(cw.output_cursor);
   });
 });

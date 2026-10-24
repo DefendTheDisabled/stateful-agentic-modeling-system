@@ -6,6 +6,7 @@
  * a first line naming its bytes, the items it overlaps and the exact next call, then the bytes. Following
  * `continue_with` reproduces the result byte for byte; a prefix check code restarts, visibly, when delivered bytes
  * changed. Every property here is checked against the result itself, not by re-running the fitter.
+ * Edited by: Partner-Opus 2026-10-24T02:31-05:00 - prompt-craft A3/A4/A12: one opaque output_cursor; the composed note.
  */
 import { describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
@@ -15,8 +16,8 @@ import { CONFIG_DEFAULTS, resolveConfig, writeEffectiveConfigSnapshot } from '..
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { formatLinedArray, formatLinedOutput, formatSearchOutputText } from '../../src/plugin/search-output.js';
 import {
-  READ_HOW_ENTRIES, READ_RESTART_NOTE_CHANGED, READ_RESTART_NOTE_UNCHECKED, cutPoint, describeItems, fitToolOutput,
-  insideJsonEscape, itemRanges, lineCount, outputFingerprint, utf8Length,
+  READ_HOW_ENTRIES, READ_NOTE_CLAUSE_ORDER, READ_NOTE_SEARCH, READ_RESTART_NOTE_CHANGED, READ_RESTART_NOTE_CURSOR, composeReadNote, cutPoint,
+  describeItems, fitToolOutput, formatOutputCursor, insideJsonEscape, itemRanges, lineCount, outputFingerprint, parseOutputCursor, utf8Length,
 } from '../../src/plugin/read-output.js';
 
 const enc = new TextEncoder();
@@ -30,8 +31,8 @@ function follow(source: () => string, budget: number, args: Record<string, unkno
   const parts: string[] = [];
   let call: Record<string, unknown> = { ...args };
   for (let i = 0; i < 10_000; i++) {
-    const { output_offset, output_fingerprint, ...rest } = call;
-    const fit = fitToolOutput(source(), { budget, args: rest, outputOffset: output_offset, outputFingerprint: output_fingerprint, describe, how: READ_HOW_ENTRIES });
+    const { output_cursor, ...rest } = call;
+    const fit = fitToolOutput(source(), { budget, args: rest, outputCursor: output_cursor, describe, how: READ_HOW_ENTRIES });
     parts.push(fit.text);
     if (fit.part === null || fit.refused) break;
     const h = head(fit.text);
@@ -105,36 +106,46 @@ describe('CP-099 Part 0 — fitToolOutput (§3.3; G0-1, G0-2)', () => {
     for (const p of parts) expect(lineCount(p)).toBeLessThanOrEqual(2000);
     expect(joined).toBe(text);
   });
-  test('prefix check: an after-prefix change continues; an in-prefix change restarts with the note; an absent code restarts', () => {
+  test('prefix check: an after-prefix change continues; an in-prefix change restarts with the note; an unrecognised cursor restarts', () => {
     const v1 = big(4, 6000);
     const first = fitToolOutput(v1, { budget: 49_152, args: { entry_ids: ['a'] } });
     const cw = head(first.text).continue_with!;
     const delivered = first.part!.end;
     const after = v1.slice(0, v1.length - 20) + 'Z'.repeat(20);
     expect(utf8Length(after.slice(0, 0))).toBe(0);
-    const cont = fitToolOutput(after, { budget: 49_152, args: { entry_ids: ['a'] }, outputOffset: cw.output_offset, outputFingerprint: cw.output_fingerprint });
+    expect(Object.keys(cw)).toEqual(['entry_ids', 'output_cursor']);
+    expect(cw.output_cursor).toBe(formatOutputCursor(delivered, outputFingerprint(enc.encode(v1).subarray(0, delivered))));
+    const cont = fitToolOutput(after, { budget: 49_152, args: { entry_ids: ['a'] }, outputCursor: cw.output_cursor });
     expect(cont.part!.start).toBe(delivered); expect(cont.part!.restarted).toBe(false);
     const before = 'Q' + v1.slice(1);
-    const restart = fitToolOutput(before, { budget: 49_152, args: { entry_ids: ['a'] }, outputOffset: cw.output_offset, outputFingerprint: cw.output_fingerprint });
+    const restart = fitToolOutput(before, { budget: 49_152, args: { entry_ids: ['a'] }, outputCursor: cw.output_cursor });
     expect(restart.part!.start).toBe(0); expect(head(restart.text)).toMatchObject({ restarted: true, note: READ_RESTART_NOTE_CHANGED });
-    const unchecked = fitToolOutput(v1, { budget: 49_152, args: {}, outputOffset: cw.output_offset });
-    expect(head(unchecked.text)).toMatchObject({ restarted: true, note: READ_RESTART_NOTE_UNCHECKED });
+    const unchecked = fitToolOutput(v1, { budget: 49_152, args: {}, outputCursor: String(delivered) });
+    expect(head(unchecked.text)).toMatchObject({ restarted: true, note: READ_RESTART_NOTE_CURSOR });
+    expect(unchecked.part).toMatchObject({ start: 0, restarted: true, cursorOffset: null, cursorFingerprint: null });
+    expect(cont.part).toMatchObject({ cursorOffset: delivered, cursorFingerprint: (cw.output_cursor as string).split(':')[1] });
     // A restart into a result that now fits still shows the note (and is the whole result).
     const small = big(1, 5);
-    const r2 = fitToolOutput(small, { budget: 49_152, args: {}, outputOffset: 9_999, outputFingerprint: 'deadbeefdeadbeef' });
+    const r2 = fitToolOutput(small, { budget: 49_152, args: {}, outputCursor: '9999:deadbeefdeadbeef' });
     expect(head(r2.text)).toMatchObject({ restarted: true, complete: true, continue_with: null });
     expect(body(r2.text)).toBe(small);
   });
-  test('offsets: NaN, negative and fractional are normalised; past the end is clamped; mid-character moves forward', () => {
+  test('cursor: absent starts at 0; anything this format does not emit restarts visibly; past the end is clamped; mid-character moves forward', () => {
     const text = big(4, 6000);
-    for (const bad of [NaN, -5, Infinity, '12', null]) expect(fitToolOutput(text, { budget: 49_152, args: {}, outputOffset: bad }).part!.start).toBe(0);
+    for (const absent of [undefined, null]) expect(fitToolOutput(text, { budget: 49_152, args: {}, outputCursor: absent }).part).toMatchObject({ start: 0, restarted: false });
+    for (const bad of [NaN, 12, '12', '-5:0123456789abcdef', '1.5:0123456789abcdef', '12:0123456789ABCDEF', '12:0123', ':0123456789abcdef', '1234567890123456:0123456789abcdef', { o: 1 }]) {
+      expect(parseOutputCursor(bad)).toBe('unrecognised');
+      const r = fitToolOutput(text, { budget: 49_152, args: {}, outputCursor: bad });
+      expect(r.part).toMatchObject({ start: 0, restarted: true }); expect(head(r.text).note).toBe(READ_RESTART_NOTE_CURSOR);
+    }
+    expect(parseOutputCursor('48576:ae068f06d1d65c47')).toEqual({ offset: 48_576, fingerprint: 'ae068f06d1d65c47' });
     const buf = enc.encode(text);
     let mid = 30_000; while ((buf[mid] & 0xc0) !== 0x80) mid++;
     const fp = (o: number) => outputFingerprint(buf.subarray(0, o));
     let next = mid; while ((buf[next] & 0xc0) === 0x80) next++;
-    const r = fitToolOutput(text, { budget: 49_152, args: {}, outputOffset: mid + 0.7, outputFingerprint: fp(next) });
+    const r = fitToolOutput(text, { budget: 49_152, args: {}, outputCursor: formatOutputCursor(mid, fp(next)) });
     expect(r.part!.start).toBe(next); expect(r.part!.restarted).toBe(false);
-    const end = fitToolOutput(text, { budget: 49_152, args: {}, outputOffset: buf.length + 100, outputFingerprint: fp(buf.length) });
+    const end = fitToolOutput(text, { budget: 49_152, args: {}, outputCursor: formatOutputCursor(buf.length + 100, fp(buf.length)) });
     expect(end.part).toMatchObject({ start: buf.length, end: buf.length }); expect(head(end.text).complete).toBe(true);
   });
   test('JSON escapes: a cut right after a complete \\u escape is legal; strictly inside one is not', () => {
@@ -234,5 +245,16 @@ describe('CP-099 audit finding 4: titles and headings are clipped by one bounded
     expect(exact(title)).toBe(78);
     expect(exact(head2)).toBe(198);
     expect(ms).toBeLessThan(50);
+  });
+});
+
+describe('CP-099 X3 - composeReadNote: one line-1 note from clauses in a fixed order', () => {
+  test('present clauses join in READ_NOTE_CLAUSE_ORDER with one space; empty or absent clauses are skipped; none gives undefined', () => {
+    expect(READ_NOTE_CLAUSE_ORDER).toEqual(['partial_rows', 'cited_currency', 'unverified_currency', 'meaning_cue']);
+    expect(composeReadNote({})).toBeUndefined();
+    expect(composeReadNote({ partial_rows: undefined, cited_currency: '' })).toBeUndefined();
+    expect(composeReadNote({ partial_rows: READ_NOTE_SEARCH })).toBe(READ_NOTE_SEARCH);
+    expect(composeReadNote({ meaning_cue: 'M.', cited_currency: 'C.', partial_rows: 'P.', unverified_currency: 'U.' })).toBe('P. C. U. M.');
+    expect(composeReadNote({ meaning_cue: 'M.', cited_currency: 'C.' })).toBe('C. M.');
   });
 });

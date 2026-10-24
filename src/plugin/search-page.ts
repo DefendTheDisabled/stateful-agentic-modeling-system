@@ -17,7 +17,7 @@ import {
   PASSAGE_LABEL_BYTES, READ_OUTPUT_MAX_LINES, SEARCH_EXCERPT_BYTES, SEARCH_PASSAGE_ROW_BYTES, SEARCH_PASSAGE_WINDOW_BYTES, SEARCH_PASSAGES_PER_ROW,
 } from '../constants.js';
 import { selectPassages, type ShownPassage } from './passages.js';
-import { utf8Length } from './read-output.js';
+import { composeReadNote, type ReadNoteClauses, utf8Length } from './read-output.js';
 import {
   READ_EXTRACT_SUMMARY_SOURCE, READ_NOTE_SEARCH, READ_PAGE_EXACT_ID, READ_PARTIAL_ROW_CUE, searchPageText,
 } from './read-output-text.js';
@@ -39,6 +39,11 @@ export interface SearchPageOptions {
   fullMax: number;
   /** `<caller-home project UUID>/<observation UUID>`; absent when no observation ID could be drawn. */
   searchRef?: string;
+  /**
+   * Further clauses of the composed line-1 `note` (CP-100, CP-101), computed from the rows the page delivers; called
+   * again whenever the page is measured. The partial-row clause is the presenter's own and is not taken from here.
+   */
+  noteClauses?: (deliveredRows: readonly Record<string, unknown>[]) => ReadNoteClauses;
 }
 
 export interface SearchPage {
@@ -94,7 +99,7 @@ function rowInForm(row: SearchResult, form: SearchRowForm, facts: EntryPresentat
     out.summary = summary;
     if (facts?.summary_source === 'extractive') out.summary_source = READ_EXTRACT_SUMMARY_SOURCE;
   } else {
-    out.excerpt = openingExcerpt(content, SEARCH_EXCERPT_BYTES);
+    out.opening = openingExcerpt(content, SEARCH_EXCERPT_BYTES);
   }
   if (form === 'passages') {
     const selected = passages();
@@ -154,12 +159,14 @@ export function presentSearchPage(raw: SearchOutput & Record<string, unknown>, o
     const head: Record<string, unknown> = {};
     for (const key of Object.keys(raw)) if (key !== 'results') head[key] = raw[key];
     const partial = forms.slice(0, n).some((f) => f !== 'full');
+    const extra = options.noteClauses ? options.noteClauses(forms.slice(0, n).map((_, i) => rowAt(i))) : {};
+    const note = composeReadNote({ ...extra, partial_rows: partial ? READ_NOTE_SEARCH : undefined });
     return {
       ...head,
       page: exact ? READ_PAGE_EXACT_ID : searchPageLine(effectiveOffset, n, total, next, order),
       next_offset: next,
       ...(options.searchRef ? { search_ref: options.searchRef } : {}),
-      ...(partial ? { note: READ_NOTE_SEARCH } : {}),
+      ...(note !== undefined ? { note } : {}),
     };
   };
   const build = (): Record<string, unknown> => ({ ...headOf(), results: forms.slice(0, n).map((_, i) => rowAt(i)) });

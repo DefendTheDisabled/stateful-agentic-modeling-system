@@ -381,7 +381,7 @@ export const SEARCH_PASSAGE_WINDOW_BYTES = 600;
 export const SEARCH_PASSAGES_PER_ROW = 3;
 /** CP-stm-099: most UTF-8 bytes of a passage row's passages, labels included (P). */
 export const SEARCH_PASSAGE_ROW_BYTES = 2000;
-/** CP-stm-099: most UTF-8 bytes of a partial row's `excerpt` (the opening, when it has no summary). */
+/** CP-stm-099: most UTF-8 bytes of a partial row's `opening` (shown when it has no summary). */
 export const SEARCH_EXCERPT_BYTES = 300;
 /** CP-stm-099 Part D: most UTF-8 bytes of a session-search excerpt's span (W). */
 export const SESSION_EXCERPT_WINDOW_BYTES = 300;

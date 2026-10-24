@@ -64,7 +64,7 @@ test('CP-stm-083 static: full native/bridge state/file descriptions and input su
       '5377f42aee4c36cdce0a0d1237abd57fbfe1a7c67938a6c304b0d255bb9ada3c']);
   // CP-stm-099: the single home of the read tools' model-visible strings (descriptions' offset/parts text, notes, cues,
   // page and part text, hints). Any wording change there is deliberate and re-pins here.
-  expect(hash(text('plugin/read-output-text.ts'))).toBe('33ccad1d410d93437f72c5f65f93b6b83b3e7d912bb1fb09592ad667ea65190c');
+  expect(hash(text('plugin/read-output-text.ts'))).toBe('68bff5af6048da19f8a5c8adfd31471e5f94cbca3a6e88739ec4a95d884bcedd');
   for (const setting of ['idLookup', 'kFts', 'kVector', 'kImportance', 'importanceCredit', 'candidateSource', 'typeBoost', 'minListDepth', 'asOf', 'expectedEntryIds', 'SearchTuning', 'forceCoverageUncached', 'family:']) {
     for (const surface of [input, native, bridge, nativeFile, bridgeFile, text('plugin/config.ts')]) expect(surface.includes(setting)).toBe(false);
   }

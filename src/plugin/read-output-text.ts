@@ -6,24 +6,31 @@
  * NOT here, and where it is:
  * - field names and enumerated values that are part of the result's data contract (`shown`: full | passages |
  *   summary | location; `here`: whole | begins | continues | ends; `output_part`, `continue_with`, `complete`,
- *   `page`, `next_offset`, `search_ref`, `note`, `how`, `other_matches`, `excerpt_section`): search-page.ts,
- *   read-output.ts (`fitToolOutput`, `overlapOf`, `describeItems`), file-search-page.ts, session-search-page.ts;
+ *   `page`, `next_offset`, `search_ref`, `note`, `how`, `other_matches`, `opening`, `passages[].heading`,
+ *   `excerpt_heading`, `output_cursor`): search-page.ts, read-output.ts (`fitToolOutput`, `overlapOf`, `describeItems`,
+ *   `composeReadNote`), file-search-page.ts, session-search-page.ts;
  * - agent-prompt lines: `src/templates/agent/state-manager.md` (lines 49, 71, 105, 279) and
  *   `src/templates/skills/sams-state-update/SKILL.md` (the search-provenance paragraph under Retrieval Ratings),
  *   mirrored to staging by the three-location rule.
+ *
+ * Wording revised by the prompt-craft review (relay 2026-10-24T02-06, rows A1-A12, X3; Principal's rulings 2026-10-24T02:20):
+ * no parts sentence in the descriptions, one opaque output_cursor, shorter offset and notes, self-defining field names.
  */
 
 // --- sams_search (Part A) ----------------------------------------------------------------------------------------
 
-/** Line-1 `note` of a `sams_search` page holding at least one passage or summary row. */
+/**
+ * The `partial_rows` clause of the composed line-1 `note` (read-output.ts `composeReadNote`): on a `sams_search` page
+ * holding at least one passage or summary row.
+ */
 export const READ_NOTE_SEARCH =
-  "Rows with shown: passages or summary hold only part of the entry: its summary, or its opening as excerpt if it has none; passage rows add passages showing the query's words once each where room allows, else the opening (a passage's section is its heading; \u2026 marks are not stored text), and other_matches, how many of its other sentences hold the query's rarest word in it. sams_get_state returns the whole entry: read it before relying on what the row does not show.";
+  "Rows with shown: passages or summary hold only part of the entry. Passages are chosen for the query's words (\u2026 marks a cut); other_matches counts other sentences holding the query's rarest word. Read the entry with sams_get_state before relying on what a row does not show.";
 
 /** `full_text` cue of every passage or summary row. */
 export const READ_PARTIAL_ROW_CUE = 'not shown: sams_get_state returns it whole';
 
 /** `summary_source` of a partial row whose summary is SAMS's extractive placeholder. */
-export const READ_EXTRACT_SUMMARY_SOURCE = "extract (cut from the entry's opening, not written by an agent)";
+export const READ_EXTRACT_SUMMARY_SOURCE = 'opening extract, not an agent summary';
 
 /** Appended to a `page` string at an effective offset above 0 (`sams_search`, `session_search`). */
 export const READ_PAGE_SHIFT_CLAUSE = '; each call recomputes, so rows can shift between pages';
@@ -41,19 +48,13 @@ export function searchPageText(offset: number, delivered: number, total: number,
 }
 
 /** The `offset` argument of `sams_search` and `session_search` (native and bridge). */
-export const READ_OFFSET_ARG_DESCRIPTION = "Where this page starts in the result list (default 0); pass a page's next_offset.";
+export const READ_OFFSET_ARG_DESCRIPTION = 'List position to start at (default 0).';
 
 // --- sams_get_state and session_read parts (Parts B, C) -------------------------------------------------------------
 
-/** Sentence appended to the `sams_get_state` and `session_read` descriptions. */
-export const READ_PARTS_DESCRIPTION_SENTENCE =
-  " A result too large for one output arrives in parts; each part's first line says what it holds and how to continue.";
-
-/** The `output_offset` / `output_fingerprint` argument descriptions (`sams_get_state`; `session_read`'s fingerprint). */
+/** The `output_cursor` argument description (`sams_get_state`, `session_read`). The descriptions add no parts sentence:
+ * each part's first line says it when it matters (prompt-craft A1/A2). */
 export const READ_FROM_CONTINUE_WITH = 'From continue_with.';
-
-/** `session_read`'s `output_offset` argument description (it also takes a message `offset`). */
-export const READ_SESSION_OUTPUT_OFFSET_ARG = 'From continue_with (a byte position in this result, not the message offset).';
 
 /** `how` of every non-final `sams_get_state` part. */
 export const READ_HOW_ENTRIES =
@@ -72,9 +73,9 @@ export function partBytesText(start: number, end: number, total: number): string
 export const READ_RESTART_NOTE_CHANGED =
   "the result, or this call's other arguments, changed within what was already delivered; this part starts again from the beginning: discard earlier parts";
 
-/** `note` of a part that restarted because `output_offset` came without its check code. */
-export const READ_RESTART_NOTE_UNCHECKED =
-  'output_offset came without output_fingerprint, so it could not be checked; this part starts again from the beginning: discard earlier parts';
+/** `note` of a part that restarted because `output_cursor` was not one this tool emits. */
+export const READ_RESTART_NOTE_CURSOR =
+  'output_cursor was not recognised; this part starts again from the beginning: discard earlier parts';
 
 /** `error` of a refused part (the continuation metadata alone exceeds the budget). */
 export const READ_REFUSAL_TEXT =
@@ -84,7 +85,7 @@ export const READ_REFUSAL_TEXT =
 
 /** `note` of a non-empty `session_search` result. */
 export const READ_NOTE_SESSION_SEARCH =
-  "content_excerpt is the passage of the matched chunk that holds the query's words, or the chunk's start when it holds none (\u2026 marks are not message text); excerpt_section is that passage's section label.";
+  "content_excerpt is the part of the matched chunk holding the query's words, or the chunk's start if none (\u2026 marks a cut, not message text).";
 
 /** `page` of a `session_search` page (CP 7): session search has no total. */
 export function sessionSearchPageText(offset: number, delivered: number, next: number | null): string {
@@ -107,7 +108,7 @@ export function fileLocationCue(lineStart: number | null, lineEnd: number | null
 /** Where a summary is used, inside the `compact_summary` argument descriptions of the write tools. */
 export const SUMMARY_USE_SITES = '(session-start index; search results that show part of an entry; always-loaded fallback)';
 
-/** Hint for `continue_with` passed as a parameter of a tool that takes `output_offset`. */
+/** Hint for `continue_with` passed as a parameter of a tool that takes `output_cursor`. */
 export const READ_HINT_CONTINUE_WITH = 'pass its contents as the arguments';
 
 /** Hint for `next_offset` passed as a parameter of `sams_search` or `session_search`. */

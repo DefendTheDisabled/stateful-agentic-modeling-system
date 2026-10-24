@@ -84,7 +84,7 @@ import { parseMigrationSource } from '../write/migration-source.js';
 import { hybridSearch, searchOffset, type DeliveredEntryState, type EntryPresentationFacts, type SearchCallObservation } from '../read/search.js';
 import { presentSearchPage, type SearchPage } from './search-page.js';
 import {
-  READ_FROM_CONTINUE_WITH, READ_HINT_CONTINUE_WITH, READ_HINT_NEXT_OFFSET, READ_OFFSET_ARG_DESCRIPTION, READ_PARTS_DESCRIPTION_SENTENCE,
+  READ_FROM_CONTINUE_WITH, READ_HINT_CONTINUE_WITH, READ_HINT_NEXT_OFFSET, READ_OFFSET_ARG_DESCRIPTION,
   SUMMARY_USE_SITES,
 } from './read-output-text.js';
 import {
@@ -1124,15 +1124,14 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.sams_get_state = {
-    description: GET_STATE_CORE_DESCRIPTION + ' Scoring counters are omitted unless include_scoring is true.' + READ_PARTS_DESCRIPTION_SENTENCE,
+    description: GET_STATE_CORE_DESCRIPTION + ' Scoring counters are omitted unless include_scoring is true.',
     args: {
       entry_ids: z.array(z.string()).describe('Entry IDs to retrieve'),
       include_history: z.boolean().optional().describe('Include version history'),
       include_lineage: z.boolean().optional().describe('Include merge lineage'),
       include_related: z.boolean().optional().describe('Include related entries'),
       include_scoring: z.boolean().optional().describe('Include the legacy scoring counters otherwise omitted (storage and retrieval strength, access and utility statistics, negative feedback count, TWU/TWEM and their session anchors), which this build no longer updates, and the content hash. merge_generation and times_derived are always returned.'),
-      output_offset: z.number().optional().describe(READ_FROM_CONTINUE_WITH),
-      output_fingerprint: z.string().optional().describe(READ_FROM_CONTINUE_WITH),
+      output_cursor: z.string().optional().describe(READ_FROM_CONTINUE_WITH),
     },
     execute: async (args, ctx) => {
       // CP-stm-087 A2: fetch observation; the watermark is read at fetch start, best effort.
@@ -1153,7 +1152,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       return text;
 
       async function executeGetState(): Promise<string> {
-        const input = args as unknown as GetStateInput & { output_offset?: unknown; output_fingerprint?: unknown };
+        const input = args as unknown as GetStateInput & { output_cursor?: unknown };
         const result = getState(deps.db, input, deps.federationDb);  // CP-029.04
         fetched = result.entries;
         // CP-stm-090 A-W2: transitions between fetched entries are no longer recorded.
@@ -1171,9 +1170,9 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         const lined = formatLinedOutput(result, ['entries']);
         const ranges = itemRanges(lined, 1);
         const aligned = ranges.length === result.entries.length;
-        const { output_offset: outputOffset, output_fingerprint: outputFingerprint, ...callArgs } = input;
+        const { output_cursor: outputCursor, ...callArgs } = input;
         const fit = fitToolOutput(lined, {
-          budget: readOutputBudget(deps.resolvedConfig), args: callArgs, outputOffset, outputFingerprint, how: READ_HOW_ENTRIES,
+          budget: readOutputBudget(deps.resolvedConfig), args: callArgs, outputCursor, how: READ_HOW_ENTRIES,
           describe: aligned ? describeItems(ranges, i => getStateEntryDescriptor(result.entries[i], ranges[i].end - ranges[i].start), 'entries') : undefined,
         });
         if (fit.refused) {
@@ -1184,7 +1183,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         const part = fit.part;
         const inPart = ranges.map(r => (part === null ? 'whole' as const : overlapOf(r, part.start, part.end) ?? 'not_in_part' as const));
         delivery = {
-          part: part && { start: part.start, end: part.end, total: part.total, restarted: part.restarted, next_fingerprint: part.nextFingerprint },
+          part: part && { start: part.start, end: part.end, total: part.total, restarted: part.restarted, cursor_offset: part.cursorOffset, cursor_fingerprint: part.cursorFingerprint, next_fingerprint: part.nextFingerprint },
           inPart: aligned ? inPart : [],
         };
         // §5.2: every entry whose line overlaps this part is logged with this call's message as carrier (error entries
@@ -1422,7 +1421,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           for (const key of ['content', 'replacement_content']) if (unknown.includes(key)) hints[key] = 'new_content';
         }
         // CP-stm-099 (C-0.7): continuation and paging fields copied into the wrong place.
-        if (unknown.includes('continue_with') && accepted.includes('output_offset')) hints.continue_with = READ_HINT_CONTINUE_WITH;
+        if (unknown.includes('continue_with') && accepted.includes('output_cursor')) hints.continue_with = READ_HINT_CONTINUE_WITH;
         if (unknown.includes('next_offset') && (name === 'sams_search' || name === 'session_search')) hints.next_offset = READ_HINT_NEXT_OFFSET;
         return JSON.stringify({ error: `Unknown parameter(s) for ${name}: ${unknown.join(', ')}. Accepted: ${accepted.join(', ')}.`, code: 'UNKNOWN_PARAMETER', hints });
       }

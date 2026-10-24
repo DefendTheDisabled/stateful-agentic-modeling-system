@@ -10,7 +10,8 @@
  * restart, visibly, when anything already delivered changed. Reference implementation and boundary probes:
  * `Artifacts_Agents/evidence/cp099/v02-replay/harness/fit099.ts`.
  *
- * Its model-visible texts live in read-output-text.ts.
+ * Its model-visible texts live in read-output-text.ts. `composeReadNote` assembles the one line-1 `note` of a read-tool
+ * result from those texts, in a fixed clause order shared by CP-099, CP-100 and CP-101 (prompt-craft X3).
  */
 import { createHash } from 'node:crypto';
 import { READ_FULL_TEXT_MAX_BYTES_DEFAULT, READ_OUTPUT_MAX_BYTES_DEFAULT, READ_OUTPUT_MAX_LINES } from '../constants.js';
@@ -32,9 +33,30 @@ export function readFullTextThreshold(config: { read_full_text_max_bytes?: numbe
 
 export {
   READ_EXTRACT_SUMMARY_SOURCE, READ_HOW_ENTRIES, READ_HOW_MESSAGES, READ_NOTE_SEARCH, READ_NOTE_SESSION_SEARCH, READ_PAGE_SHIFT_CLAUSE,
-  READ_PARTIAL_ROW_CUE, READ_REFUSAL_TEXT, READ_RESTART_NOTE_CHANGED, READ_RESTART_NOTE_UNCHECKED, fileLocationCue,
+  READ_PARTIAL_ROW_CUE, READ_REFUSAL_TEXT, READ_RESTART_NOTE_CHANGED, READ_RESTART_NOTE_CURSOR, fileLocationCue,
 } from './read-output-text.js';
-import { READ_REFUSAL_TEXT, READ_RESTART_NOTE_CHANGED, READ_RESTART_NOTE_UNCHECKED, partBytesText } from './read-output-text.js';
+import { READ_REFUSAL_TEXT, READ_RESTART_NOTE_CHANGED, READ_RESTART_NOTE_CURSOR, partBytesText } from './read-output-text.js';
+
+// --- The composed line-1 note (prompt-craft X3) ------------------------------------------------------------------
+
+/**
+ * The clauses of a read-tool result's one line-1 `note`, in the order they are joined: CP-099's partial-row clause,
+ * CP-100's cited-currency and unverified-currency clauses, CP-101's meaning-cue clause. Each CP adds its clause text
+ * to read-output-text.ts and passes it under its key; nothing else writes a `note` member.
+ */
+export const READ_NOTE_CLAUSE_ORDER = ['partial_rows', 'cited_currency', 'unverified_currency', 'meaning_cue'] as const;
+export type ReadNoteClause = typeof READ_NOTE_CLAUSE_ORDER[number];
+export type ReadNoteClauses = Partial<Record<ReadNoteClause, string | undefined>>;
+
+/** The `note` text: the present, non-empty clauses in READ_NOTE_CLAUSE_ORDER, joined by one space; undefined when none. */
+export function composeReadNote(clauses: ReadNoteClauses): string | undefined {
+  const parts: string[] = [];
+  for (const key of READ_NOTE_CLAUSE_ORDER) {
+    const text = clauses[key];
+    if (typeof text === 'string' && text !== '') parts.push(text);
+  }
+  return parts.length ? parts.join(' ') : undefined;
+}
 
 // --- Measurement ----------------------------------------------------------------------------------------------------
 
@@ -59,6 +81,22 @@ export function fitsReadOutput(s: string, budget: number): boolean {
 /** The prefix check code: the first 16 hexadecimal digits of SHA-256 of the delivered bytes. */
 export function outputFingerprint(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex').slice(0, 16);
+}
+
+/** The opaque `output_cursor` a part emits in `continue_with`: `<byte offset>:<check code of the bytes before it>`. */
+export function formatOutputCursor(offset: number, fingerprint: string): string {
+  return `${offset}:${fingerprint}`;
+}
+
+/**
+ * Decode an `output_cursor`: null when absent (start at the beginning), 'unrecognised' when it is not one this format
+ * emits (the part restarts, visibly), else its offset and check code.
+ */
+export function parseOutputCursor(cursor: unknown): { offset: number; fingerprint: string } | null | 'unrecognised' {
+  if (cursor === undefined || cursor === null) return null;
+  if (typeof cursor !== 'string') return 'unrecognised';
+  const m = /^(\d{1,15}):([0-9a-f]{16})$/.exec(cursor);
+  return m ? { offset: Number(m[1]), fingerprint: m[2] } : 'unrecognised';
 }
 
 // --- Item ranges and descriptors ----------------------------------------------------------------------------------
@@ -133,8 +171,8 @@ export interface FitOptions {
   budget: number;
   /** The call's own arguments, echoed in `continue_with`. */
   args: Record<string, unknown>;
-  outputOffset?: unknown;
-  outputFingerprint?: unknown;
+  /** The call's `output_cursor` argument, as given. */
+  outputCursor?: unknown;
   describe?: PartDescribe;
   /** The tool's continuation instruction, on every part that is not the last (§3.8). */
   how?: string;
@@ -145,7 +183,10 @@ export interface FitPart {
   end: number;
   total: number;
   restarted: boolean;
-  /** The check code this part emitted in continue_with; null on the last part. */
+  /** The decoded `output_cursor` this call came with (null when absent or not recognised). */
+  cursorOffset: number | null;
+  cursorFingerprint: string | null;
+  /** The check code this part emitted in continue_with's cursor; null on the last part. */
   nextFingerprint: string | null;
 }
 
@@ -201,19 +242,21 @@ export function fitToolOutput(text: string, options: FitOptions): FitResult {
   const { budget, args, describe, how } = options;
   const buf = encoder.encode(text);
   const T = buf.length;
-  const requested = typeof options.outputOffset === 'number' && Number.isFinite(options.outputOffset) ? Math.floor(options.outputOffset) : 0;
-  let o = Math.min(Math.max(0, requested), T);
-  while (o < T && isContinuation(buf[o])) o++;
+  const cursor = parseOutputCursor(options.outputCursor);
   let note: string | undefined;
-  if (o > 0) {
-    if (typeof options.outputFingerprint !== 'string') {
-      note = READ_RESTART_NOTE_UNCHECKED;
-      o = 0;
-    } else if (options.outputFingerprint !== outputFingerprint(buf.subarray(0, o))) {
+  let o = 0;
+  if (cursor === 'unrecognised') {
+    note = READ_RESTART_NOTE_CURSOR;
+  } else if (cursor !== null) {
+    o = Math.min(cursor.offset, T);
+    while (o < T && isContinuation(buf[o])) o++;
+    if (o > 0 && cursor.fingerprint !== outputFingerprint(buf.subarray(0, o))) {
       note = READ_RESTART_NOTE_CHANGED;
       o = 0;
     }
   }
+  const cursorOffset = cursor !== null && cursor !== 'unrecognised' ? cursor.offset : null;
+  const cursorFingerprint = cursor !== null && cursor !== 'unrecognised' ? cursor.fingerprint : null;
   const restarted = note !== undefined;
   if (o === 0 && !restarted && T <= budget && lineCount(text) <= READ_OUTPUT_MAX_LINES) return { text, part: null };
 
@@ -225,14 +268,14 @@ export function fitToolOutput(text: string, options: FitOptions): FitResult {
         ...(e < T && how ? { how } : {}),
         ...(describe ? describe(o, e) : {}),
         ...(note ? { restarted: true, note } : {}),
-        continue_with: e < T ? { ...args, output_offset: e, output_fingerprint: outputFingerprint(buf.subarray(0, e)) } : null,
+        continue_with: e < T ? { ...args, output_cursor: formatOutputCursor(e, outputFingerprint(buf.subarray(0, e))) } : null,
       },
     });
   const maxBodyNewlines = READ_OUTPUT_MAX_LINES - 2; // the header line and its newline count toward the host's limit
   const minBody = Math.min(T - o, MIN_PART_BODY_BYTES);
   const deliver = (e: number, h: string): FitResult => ({
     text: `${h}\n${decoder.decode(buf.subarray(o, e))}`,
-    part: { start: o, end: e, total: T, restarted, nextFingerprint: e < T ? outputFingerprint(buf.subarray(0, e)) : null },
+    part: { start: o, end: e, total: T, restarted, cursorOffset, cursorFingerprint, nextFingerprint: e < T ? outputFingerprint(buf.subarray(0, e)) : null },
   });
   const minimal = (): FitResult => {
     const e = cutPoint(buf, o, minBody, maxBodyNewlines);
