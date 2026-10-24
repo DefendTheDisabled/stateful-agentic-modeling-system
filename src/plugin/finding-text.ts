@@ -7,7 +7,7 @@
 export const FINDING_DESCRIPTION = [
   "Record a SAMS check line a director forwarded, or your outcome for the item SAMS offered you or an earlier record. SAMS check lines and repair items are recorded only with this tool, not with sams_sql. Records let SAMS stop offering settled items and check that repairs reached later sessions; they never change an entry, so make any change with your write tools first. Only this project's entries are recorded: for another project's entry, record nothing, and correct it with target_project under the ordinary rules or report it to your director.",
   "record: a forwarded stale or unfindable line, from its kind to its end without the list dash or the from-tag, with the agent and session that wrote it. When you settle it in this request, before or after recording it, give the outcome: repaired (diagnosis content, or stale_pointer or matching) when you corrected the entry through ordinary evolution, with repaired_entry if you superseded it; or no_change (no_defect, or insufficient_evidence when you read the report's source and it does not show the entry wrong). Settle a line when your request's mandate covers it; under a narrowed request, record it unsettled and SAMS offers it to a later session. A misled line arrives as a rating, not a record.",
-  "resolve: no_change (diagnosis historical, no_defect or insufficient_evidence); repaired (stale_pointer or matching: an in-place sams_update you made in this session fixed it, written as your own work, without your caller's on_behalf_of fields, when SAMS offered the item); routed (content, structural, or stale_pointer or matching on a working model; tell your director); deferred (with a reason; offered again after 72 hours). Give trigger notice when you took the item up from your instructions, or request when your caller asked for it. When a routed item's owner has since made the change, resolve it as owner_repaired with the entry that now carries it, or owner_no_change.",
+  "resolve: no_change (diagnosis historical, no_defect or insufficient_evidence); repaired (stale_pointer or matching: an in-place sams_update you made in this session fixed it, written as your own work, without your caller's on_behalf_of fields, when SAMS offered the item); routed (content, structural, a stale_pointer in a working model, or matching that needs a working model's title changed; tell your director); deferred (with a reason; offered again after 72 hours). Give trigger notice when you took the item up from your instructions, or request when your caller asked for it. When a routed item's owner has since made the change, resolve it as owner_repaired with the entry that now carries it, or owner_no_change.",
 ].join('\n');
 
 export const FINDING_ARGS = {
@@ -38,7 +38,7 @@ export const FINDING_CALLER_ATTRIBUTION_NOTE = "Recorded as a repair of the offe
 
 /** §9.5: a refusal; `allowed` names the outcome and diagnosis pairs the item accepts. */
 export function findingRefusal(reason: string, allowed: string): string {
-  return `sams_finding refused: ${reason}. For this item it accepts: ${allowed}. SAMS check lines and repair items are recorded only with sams_finding.`;
+  return `sams_finding refused: ${reason}. For this item it accepts: ${allowed}.`;
 }
 
 /** §3.6: the capacity refusal. */
@@ -46,7 +46,7 @@ export const FINDING_RECORD_FULL = 'record full';
 
 // ─── §9.4 the item notice ────────────────────────────────────────
 
-export const ITEM_NOTICE_OPENING = "## Item to check\n\nSAMS has one item that may need a small repair. Your request comes first: consider the item only when the request's work is done, before you report. Leave it when the request is read-only or urgent, when the caller explicitly limits you to its task (as Session-start model curation item 11 treats a Start fit notice), when your request superseded or rewrote the entry the item would change, or when it would take more than about 10K tokens of further reading or six tool calls. For this item alone, this notice is your authority to make the repair below under the ordinary write rules; make it as your own work, without your caller's on_behalf_of fields. If you already recorded an outcome for this item in this session, leave it.";
+export const ITEM_NOTICE_OPENING = "## Item to check\n\nSAMS has one item that may need a small repair. Your request comes first: consider the item only when the request's work is done, before you report. Leave it when the request is read-only or urgent, when the caller explicitly limits you to its task (as Session-start model curation item 11 treats a Start fit notice), when your request superseded or rewrote the entry the item would change, or when it would take more than about 10K tokens of reading beyond what your session-start state already shows, or more than six tool calls. For this item alone, this notice is your authority to make the repair below under the ordinary write rules; make it as your own work, without your caller's on_behalf_of fields. If you already recorded an outcome for this item in this session, leave it.";
 
 export const ITEM_NOTICE_CLOSING = 'Record the outcome with sams_finding: action "resolve", trigger "notice", for the item named above. If you leave the item, record nothing; record a deferral only when you looked into it and want the reason kept.';
 
@@ -69,7 +69,7 @@ export function stalePointerBlock(b: StalePointerBlock): string {
     const tool = b.summaryField
       ? `sams_update compact_summary${b.status ? ' (a citation-only change is not a material status change)' : ''}`
       : `sams_update content_edits${b.status ? ' (a citation-only change is not a material status change)' : ''}, passing the unit's current compact_summary in the same call (with that citation changed if the summary carries it)`;
-    lines.push(`- repaired, diagnosis stale_pointer: yes, and ${b.current} states that point. Change only that citation with ${tool}, or remove it where the sentence also names a stable owner, since a repoint into a fast-moving chain soon goes stale${b.checked ? `; re-check ${b.current} and advance the citation's checked time` : ''}. Its cascade review ends at this entry;`);
+    lines.push(`- repaired, diagnosis stale_pointer: yes, and ${b.current} states that point. Change only that citation — repoint it to ${b.current}, or remove it where the sentence also names a stable owner, since a repoint into a fast-moving chain soon goes stale — with ${tool}${b.checked ? `; re-check ${b.current} and advance the citation's checked time` : ''}. Its cascade review ends at this entry;`);
   }
   if (b.workingModel) lines.push(`- routed, diagnosis stale_pointer: yes, but ${b.unit} is a working model, whose content changes only by supersession;`);
   lines.push('- routed, diagnosis content: yes, and the point itself may be out of date.');
@@ -96,7 +96,7 @@ export function reportedUnfindableBlock(b: ReportedBlock): string {
     '- no_change, diagnosis no_defect: that query should not find it;',
   ];
   if (!b.workingModel) lines.push('- repaired, diagnosis matching: its words are missing from the title or tags, or they claim more than it covers; edit the title or add tags with sams_update, keeping the existing ones;');
-  else lines.push('- repaired, diagnosis matching: add the missing words as tags with sams_update, keeping the existing ones; routed, diagnosis matching: its title needs changing.');
+  else lines.push('- repaired, diagnosis matching: add the missing words as tags with sams_update, keeping the existing ones;', '- routed, diagnosis matching: its title needs changing.');
   return lines.join('\n');
 }
 
@@ -107,5 +107,5 @@ export function itemNotice(item: string, block: string): string {
 /** §9.4: the suspension notice, in the item notice's place while the harm stop holds. */
 export function suspensionNotice(writes: Array<{ entry: string; at: string }>): string {
   const list = writes.map(write => `${write.entry} at ${write.at}`).join('; ');
-  return `## Repair offers suspended\n\nSAMS has suspended repair offers in this project: ${writes.length} writes for items in the last 14 days changed text beyond their item or superseded its entry (${list}). Tell your director in your report.`;
+  return `## Repair offers suspended\n\nSAMS has suspended repair offers in this project: ${writes.length} repairs of offered items in the last 14 days changed text beyond the sentence they were offered for (${list}). Tell your director in your report.`;
 }

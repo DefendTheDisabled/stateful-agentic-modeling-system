@@ -144,6 +144,73 @@ describe('CP-stm-104 offer builder', () => {
     expect(offer.item).toBeNull();
     expect(offer.notice).toContain('## Repair offers suspended');
   });
+
+  // G-ORACLE fixtures (CP §10).
+  test('a cited ID followed by the verb "own" is an ownership cue (the opencode-pr:1348 summary form)', async () => {
+    const db = project();
+    const owner = await create(db, 'The port acceptance record, first version.', 'decision');
+    const sentence = `${NAME}:${num(owner)} and ${NAME}:9999 own scoped live evidence and implementation.`;
+    // Long enough that the agent summary is stored rather than passed through (CP-026).
+    const body = 'Constraint body without the citation. '.repeat(12);
+    const unit = await create(db, body, 'constraint', { compact_summary: `Version gate. ${sentence} Not this gate.` });
+    const successor = await supersede(db, owner, 'The port acceptance record, second version.');
+    sample(db, [[unit, 'summary', owner]]);
+    const build = buildQueue(db);
+    expect(build.candidates.map(c => c.id)).toEqual([unitRecordId(staleKey(num(owner), 'superseded', sentence), num(unit))]);
+    expect(build.candidates[0].block).toContain('sams_update compact_summary');
+    expect(build.candidates[0].block).toContain(`${NAME}:${num(successor)}`);
+  });
+
+  test('a merged cited entry gives the merged state class and the merge result as successor', async () => {
+    const { mergeEntries } = await import('../../src/write/tools.js');
+    const db = project();
+    const a = await create(db, 'Owner record A for the merge fixture, long enough to merge.', 'decision');
+    const b = await create(db, 'Owner record B for the merge fixture, long enough to merge.', 'decision');
+    const sentence = `The front belongs to ${NAME}:${num(a)}.`;
+    const unit = await create(db, `${sentence} Other text.`);
+    const merged = (await mergeEntries(db, { source_entry_ids: [a, b], content: 'Merged owner record for the fixture, combining A and B into one entry.' } as any, null)).merged_entry_id
+      ?? (db.query<{ entry_id: string }, []>('SELECT entry_id FROM state_entries WHERE invalid_at IS NULL ORDER BY id DESC LIMIT 1').get()!.entry_id);
+    sample(db, [[unit, 'content', a]]);
+    const build = buildQueue(db);
+    expect(build.candidates.map(c => c.id)).toEqual([unitRecordId(staleKey(num(a), 'merged', sentence), num(unit))]);
+    expect(build.candidates[0].block).toContain(`now merged; its current successor is ${NAME}:${num(merged)}`);
+  });
+
+  test('a retired cited entry offers no repair, only history or routing', async () => {
+    const db = project();
+    const owner = await create(db, 'The closeout record that owns the release gates.', 'decision');
+    const sentence = `The release gates are owned by ${NAME}:${num(owner)}.`;
+    const unit = await create(db, `${sentence} Other text.`);
+    db.query("UPDATE state_entries SET invalid_at = datetime('now', '-1 day') WHERE entry_id = ?").run(owner);
+    sample(db, [[unit, 'content', owner]]);
+    const build = buildQueue(db);
+    expect(build.candidates.map(c => c.id)).toEqual([unitRecordId(staleKey(num(owner), 'retired', sentence), num(unit))]);
+    expect(build.candidates[0].block).toContain('now retired');
+    expect(build.candidates[0].block).not.toContain('repaired, diagnosis stale_pointer');
+    expect(build.candidates[0].block).toContain('routed, diagnosis content');
+  });
+
+  test('a key with more unit rows than the per-key cap is unknown, not offered; other keys are unaffected', async () => {
+    const db = project();
+    const f = await ownerPointer(db);
+    const g = await (async () => {
+      const owner = await create(db, 'A second owner record, first version.', 'decision');
+      const sentence = `The second front belongs to ${NAME}:${num(owner)}.`;
+      const unit = await create(db, `${sentence} More text.`);
+      await supersede(db, owner, 'A second owner record, second version.');
+      return { owner, unit, sentence, item: unitRecordId(staleKey(num(owner), 'superseded', sentence), num(unit)) };
+    })();
+    sample(db, [[f.unit, 'content', f.owner], [g.unit, 'content', g.owner]]);
+    const key = f.item.slice(0, f.item.lastIndexOf('@'));
+    const notes = JSON.stringify({ v: 1, class: 'stale-pointer', evidence: {}, deferrals_total: 0, closures_total: 1,
+      outcomes: [{ outcome: 'no_change', diagnosis: 'historical', reason: 'r', at: '2026-10-01 00:00:00', session: 's', agent: 'state-manager', origin: 'offer' }] });
+    const insert = db.query(`INSERT INTO validation_findings (finding_id, finding_type, severity, disposition, detected_at, notes)
+      VALUES (?, 'citation_error', 'medium', 'rejected', '2026-10-01 00:00:00', ?)`);
+    for (let i = 0; i < 200; i++) insert.run(`${key}@${100000 + i}`, notes);
+    const build = buildQueue(db);
+    expect(build.candidates.map(c => c.id)).toEqual([g.item]);
+    expect(build.unknown.key_cap ?? 0).toBe(1);
+  });
 });
 
 describe('CP-stm-104 offer placement', () => {

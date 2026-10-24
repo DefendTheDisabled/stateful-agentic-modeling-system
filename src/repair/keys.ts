@@ -15,8 +15,11 @@ export const FINDING_PREFIX = 'cp104:';
 export type StateClass = 'superseded' | 'merged' | 'replaced' | 'retired';
 export type L1Kind = 'stale' | 'unfindable';
 
-/** The ownership cue (§3.4): words that make a citation name an owner or governing source. Admits and orders; never closes. */
-export const OWNERSHIP_CUE = /\b(?:owns|owned|owner|belongs? to|see|per|governs?)\b/i;
+/**
+ * The ownership cue (§3.4): words that make a citation name an owner or governing source, and a cited ID followed by
+ * the verb "own" ("opencode-pr:1849 and opencode-pr:1854 own …"; G-ORACLE). Admits and orders; never closes.
+ */
+export const OWNERSHIP_CUE = /\b(?:owns|owned|owner|belongs? to|see|per|governs?)\b|\d\s+own\b/i;
 
 export const normalizeWhitespace = (text: string): string => text.replace(/\s+/g, ' ').trim();
 
