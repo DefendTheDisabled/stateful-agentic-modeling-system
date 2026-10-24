@@ -16,7 +16,7 @@ plugin({
       contents: [
         'loadPrompt', 'loadBaseInstructions', 'loadStateUpdateInstructions', 'loadSetupInstructions',
         'loadOnboardingInstructions', 'loadSamsCompactionPrompt', 'loadStandardCompactionPrompt',
-        'loadFreshCompactionPrompt',
+        'loadFreshCompactionPrompt', 'loadSamsCheckInstructions', // CP-stm-104
       ].map(name => `export function ${name}(..._args: unknown[]): string { ${FAIL}; }`).join('\n')
         + '\nexport function clearPromptCache(): void {}\n',
     }));

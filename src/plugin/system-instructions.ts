@@ -20,6 +20,7 @@ import {
   loadBaseInstructions,
   loadStateUpdateInstructions,
   loadSetupInstructions,
+  loadSamsCheckInstructions,
 } from '../prompts/loader.js';
 import type { SessionManager } from './session.js';
 import type { SamsConfig } from './config.js';
@@ -322,6 +323,17 @@ try {
   SETUP_INSTRUCTIONS = '[SAMS Setup] state_update_agents is not configured. The primary director discusses state-update agents and, if sams_status reports an unconfigured federation, offers one consent-based federation choice with this installation setup. Valid selections or isolation need no question; unavailable selections need repair, not silent fallback. Subagents return setup needs to their caller. Configuration and restart do not establish project adoption.';
 }
 
+/** CP-stm-104 §9.1: the SAMS check block; loaded on its own so a missing file leaves it out rather than substituting text. */
+let SAMS_CHECK_INSTRUCTIONS: string | null;
+try {
+  SAMS_CHECK_INSTRUCTIONS = loadSamsCheckInstructions();
+} catch (err) {
+  SAMS_CHECK_INSTRUCTIONS = null;
+  samsDebug.warn('system-instructions', 'SAMS check instructions unavailable (left out)', {
+    error: err instanceof Error ? err.message : String(err),
+  });
+}
+
 /**
  * Minimal lifecycle-safe guidance until Partition E synchronizes the canonical
  * setup/onboarding prompt copies. It never infers freshness, adoption, legacy
@@ -396,6 +408,8 @@ export function buildInstructions(
   // Base layer — exact-adopted only (CP-061).
   if (layers.base) {
     parts.push(BASE_INSTRUCTIONS);
+    // CP-stm-104 §9.1: every non-excluded adopted agent except state-manager, which records the lines it receives.
+    if (SAMS_CHECK_INSTRUCTIONS && !isStateManager(agentName)) parts.push(SAMS_CHECK_INSTRUCTIONS);
   }
 
   // State-update layer — additive

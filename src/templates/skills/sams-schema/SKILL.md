@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-10-24T05:28-05:00 — CP-stm-100: INDEX_TOKEN_BUDGET covers the session-start task block and the ranked index
+Edited by: Partner-Opus 2026-10-24T14:08-05:00 — CP-stm-104: cp104 rows of validation_findings are recorded and resolved only with sams_finding
 
 ## Purpose
 
@@ -205,6 +205,8 @@ This build does not record transitions automatically; older builds may still add
 - `sessions` — Session reference data
 - `validation_findings` — Structured incident tracking
 - `schema_migrations` — Migration tracking
+
+Rows of `validation_findings` whose `finding_id` begins `cp104:` belong to the Search Console loop: read them freely, but record and resolve them only with `sams_finding`, which fixes their severity so no confidence trigger fires.
 
 Search observations: search_observations/search_observation_meta are unique historical search/fetch facts, retained indefinitely with review at 1 GB. search_fetch_routes joins possible recorded main listings in a known root; it proves neither use nor cause. search_cov_state includes retained disable intent; other search_cov_* tables are regenerable word coverage. Search/status never repair them. At project onboarding the owning Principal checks sams_status; needs-build follows /sams-backup-restore's authorized maintenance procedure. This reference grants no write/purge/repair authority; DDL/lifecycle is SPEC §§3.11/3.15 and Appendix A.
 
