@@ -9,10 +9,64 @@
  * classes already hold both cases and digits have none, so the flag changes only the name. Group 1 is the number.
  * Callers build the address from the configured name, never from the matched text.
  */
+import type { Database } from 'bun:sqlite';
+import { isActiveEntryType } from '../types.js';
+
 const escapePattern = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 export function ownCitationPattern(name: string, uuid?: string | null): RegExp {
   const forms = [...new Set([name, uuid].filter((value): value is string => !!value))].map(escapePattern);
   if (!forms.length) return /(?!)/g;
   return new RegExp(`(?<![A-Za-z0-9_.-])(?:${forms.join('|')}):([1-9][0-9]*)(?![A-Za-z0-9_])`, 'gi');
+}
+
+/** A database's own ID forms: display name, UUID, the canonical address prefix and resolveEntryIds' prefix order. */
+export interface OwnProjectForms {
+  /** project_name, else project_id, else project_uuid ('' when none is recorded). */
+  name: string;
+  uuid: string | null;
+  /** The prefix of the canonical address `<prefix>:<n>` (the UUID, else the name). */
+  canonical: string;
+  /** project_uuid, project_id, project_name: the order resolveEntryIds tries them in. */
+  prefixes: string[];
+}
+
+export function ownProjectForms(db: Database): OwnProjectForms {
+  const meta = new Map(db.query<{ key: string; value: string }, []>(
+    "SELECT key, value FROM project_meta WHERE key IN ('project_uuid', 'project_id', 'project_name')",
+  ).all().map(row => [row.key, row.value]));
+  const prefixes = ['project_uuid', 'project_id', 'project_name'].map(key => meta.get(key)).filter((value): value is string => !!value);
+  const uuid = meta.get('project_uuid') || null;
+  const name = meta.get('project_name') || meta.get('project_id') || uuid || '';
+  return { name, uuid, canonical: uuid ?? name, prefixes };
+}
+
+export interface OwnAddressRow {
+  id: number; entry_id: string; type: string; invalid_at: string | null; epistemic_status: string; injection_priority: string;
+}
+
+/**
+ * Own-project entry numbers resolved in one query exactly as resolveEntryIds resolves each canonical address
+ * `<canonical>:<n>`: that stored ID, then each of the project's prefixes in order; the first physically present row
+ * decides, and a row of an inactive type is no entry (null), like the resolver's not_found. A number present under no
+ * address is null. (A number beyond the safe integers, which the resolver calls malformed after its direct lookup, is
+ * looked up only at its canonical address.)
+ */
+export function resolveOwnNumbers(db: Database, forms: OwnProjectForms, numbers: readonly string[]): Map<string, OwnAddressRow | null> {
+  const order = (number: string): string[] => {
+    const direct = `${forms.canonical}:${number}`;
+    if (!Number.isSafeInteger(Number(number))) return [direct];
+    return [...new Set([direct, ...forms.prefixes.map(prefix => `${prefix}:${Number(number)}`)])];
+  };
+  const result = new Map<string, OwnAddressRow | null>();
+  if (!numbers.length || !forms.canonical) { for (const number of numbers) result.set(number, null); return result; }
+  const addresses = [...new Set(numbers.flatMap(order))];
+  const present = new Map(db.query<OwnAddressRow, [string]>(
+    'SELECT id, entry_id, type, invalid_at, epistemic_status, injection_priority FROM state_entries WHERE entry_id IN (SELECT value FROM json_each(?))',
+  ).all(JSON.stringify(addresses)).map(row => [row.entry_id, row]));
+  for (const number of numbers) {
+    const row = order(number).map(address => present.get(address)).find(found => !!found);
+    result.set(number, row && isActiveEntryType(row.type) ? row : null);
+  }
+  return result;
 }

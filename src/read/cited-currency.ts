@@ -3,11 +3,10 @@
  * read, resolved in that entry's own (home) database. Computed, never stored; a read changes nothing it returns.
  */
 import type { Database } from 'bun:sqlite';
-import { ownCitationPattern } from '../core/citations.js';
+import { ownCitationPattern, ownProjectForms, resolveOwnNumbers, type OwnAddressRow } from '../core/citations.js';
 import { findReplacements, type Replacement } from '../core/replacement.js';
 import type { ReadNoteClauses } from '../plugin/read-output.js';
 import { READ_NOTE_CITED_CURRENCY, READ_NOTE_UNVERIFIED_CURRENCY } from '../plugin/read-output-text.js';
-import { isActiveEntryType } from '../types.js';
 
 export interface CitedNotCurrentItem {
   id: string;
@@ -16,46 +15,34 @@ export interface CitedNotCurrentItem {
   current_successor: string | null;
 }
 
-const projectForms = new WeakMap<Database, { name: string; uuid: string | null }>();
-function formsOf(db: Database): { name: string; uuid: string | null } {
-  let forms = projectForms.get(db);
-  if (!forms) {
-    const meta = new Map(db.query<{ key: string; value: string }, []>(
-      "SELECT key, value FROM project_meta WHERE key IN ('project_name', 'project_uuid', 'project_id')",
-    ).all().map(row => [row.key, row.value]));
-    const uuid = meta.get('project_uuid') ?? null;
-    forms = { name: meta.get('project_name') ?? meta.get('project_id') ?? uuid ?? '', uuid };
-    projectForms.set(db, forms);
-  }
-  return forms;
-}
-
 /**
  * The list for one entry, in first-citation order, each ID once; the entry's own ID, current entries and records are
- * not listed. Throws when the database cannot be read: the caller marks the entry `cited_currency_unverified`.
+ * not listed. Each number resolves as resolveEntryIds resolves its canonical address (resolveOwnNumbers). Throws when
+ * the database cannot be read: the caller marks the entry `cited_currency_unverified`.
  */
 export function citedNotCurrent(db: Database, entryId: string, content: string): CitedNotCurrentItem[] {
-  const { name, uuid } = formsOf(db);
+  // Read on each call, not kept per connection: a maintenance edit of project_meta can rename the project.
+  const forms = ownProjectForms(db);
+  const { name, uuid } = forms;
   if (!name) return [];
   const own = entryId.split(':').at(-1);
   const numbers: string[] = [];
+  const seen = new Set<string>();
   for (const match of content.matchAll(ownCitationPattern(name, uuid))) {
-    if (match[1] !== own && !numbers.includes(match[1])) numbers.push(match[1]);
+    if (match[1] !== own && !seen.has(match[1])) { seen.add(match[1]); numbers.push(match[1]); }
   }
   if (!numbers.length) return [];
-  const lookup = db.query<{ id: number; entry_id: string; type: string; invalid_at: string | null; epistemic_status: string; injection_priority: string }, [string]>(
-    'SELECT id, entry_id, type, invalid_at, epistemic_status, injection_priority FROM state_entries WHERE entry_id = ?',
-  );
+  const resolved = resolveOwnNumbers(db, forms, numbers);
   const display = (stored: string) => `${name}:${stored.split(':').at(-1)}`;
-  const rows = numbers.map(number => (uuid ? lookup.get(`${uuid}:${number}`) : null) ?? lookup.get(`${name}:${number}`));
+  const rows = numbers.map(number => resolved.get(number) ?? null);
   // One pass over the replacement chains (old versions of one chain share its walk).
-  const invalid = rows.filter(row => !!row && isActiveEntryType(row.type) && row.invalid_at !== null).map(row => row!.id);
+  const invalid = rows.filter((row): row is OwnAddressRow => !!row && row.invalid_at !== null).map(row => row.id);
   const routes = invalid.length ? findReplacements(db, invalid) : new Map<number, Replacement>();
   const items: CitedNotCurrentItem[] = [];
   numbers.forEach((number, i) => {
     const id = `${name}:${number}`;
     const row = rows[i];
-    if (!row || !isActiveEntryType(row.type)) { items.push({ id, state: 'not_found', current_successor: null }); return; }
+    if (!row) { items.push({ id, state: 'not_found', current_successor: null }); return; }
     if (row.invalid_at === null) {
       if (row.epistemic_status === 'eliminated') items.push({ id, state: 'ruled_out', current_successor: null });
       return;

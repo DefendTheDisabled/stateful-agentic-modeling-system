@@ -47,6 +47,8 @@ function referenceFindReplacement(db: Database, rowId: number): Replacement {
 }
 
 let db: Database;
+/** Inactive physical type fixture: a replacement walk must skip a row of this retired type. */
+const INACTIVE_TYPE = 'context_consolidated';
 beforeEach(() => { db = createTestDb().db; seedProjectMeta(db, 'p'); });
 afterEach(() => cleanupDb(db));
 
@@ -79,7 +81,7 @@ describe('CP-stm-100 findReplacements', () => {
     const r1 = add({ invalid: true }); const r2 = add({ invalid: true }); supersededBy(r2, r1);
     const m1 = add({ invalid: true }); const m2 = add({ invalid: true }); const mt = add(); merged(mt, [m1, m2]);
     const w1 = add({ invalid: true }); const wt = add(); merged(wt, [w1], false);
-    const x1 = add({ invalid: true }); const xs = add({ type: 'context_consolidated' }); supersededBy(xs, x1);
+    const x1 = add({ invalid: true }); const xs = add({ type: INACTIVE_TYPE }); supersededBy(xs, x1);
     agree([...chain, r1, r2, m1, m2, mt, w1, wt, x1, xs, 99999]);
   });
 
@@ -98,7 +100,7 @@ describe('CP-stm-100 findReplacements', () => {
       db.exec('DELETE FROM state_lineage'); db.exec('DELETE FROM state_entries');
       let x = s * 2654435761 % 4294967296;
       const rnd = () => { x = (x * 1103515245 + 12345) % 2147483648; return x / 2147483648; };
-      const ids = Array.from({ length: 60 }, () => add({ invalid: rnd() < 0.7, type: rnd() < 0.05 ? 'context_consolidated' : 'observation' }));
+      const ids = Array.from({ length: 60 }, () => add({ invalid: rnd() < 0.7, type: rnd() < 0.05 ? INACTIVE_TYPE : 'observation' }));
       for (const id of ids) if (rnd() < 0.7) supersededBy(id, ids[Math.floor(rnd() * ids.length)]);
       for (let k = 0; k < 8; k++) { const t = ids[Math.floor(rnd() * ids.length)]; merged(t, [ids[Math.floor(rnd() * ids.length)], ids[Math.floor(rnd() * ids.length)]], rnd() < 0.8); }
       agree(ids);

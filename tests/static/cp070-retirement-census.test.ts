@@ -181,6 +181,8 @@ const TEST_FIXTURE_REFS = [
   'nested:tests/injection/formatting.test.ts',
   'nested:tests/injection/pipeline.test.ts',
   'nested:tests/injection/cp085-stage1.test.ts', // CP-stm-085: inactive-twin and mixed-inactive-batch negative controls
+  'nested:tests/core/cp100-find-replacements.test.ts', // CP-stm-100: an inactive successor is skipped by the walk
+  'nested:tests/core/cp100-own-address.test.ts', // CP-stm-100: an inactive canonical row is no entry, not its legacy twin
   'nested:tests/lifecycle/archival.test.ts',
   'nested:tests/lifecycle/coactivation.test.ts',
   'nested:tests/lifecycle/maintenance.test.ts',
@@ -533,6 +535,11 @@ const DIRECT_SOURCE_MAP: Readonly<Record<string, DirectClassification>> = {
     classification: 'guarded', purpose: 'active-type supersession and witnessed-merge replacement traversal',
     anchors: ['isActiveEntryType', 'merge_sources', 'source_state_entry_id'],
   },
+  'src/core/citations.ts': {
+    classification: 'guarded',
+    purpose: 'CP-stm-100 own-project cited numbers resolved at the canonical address; an inactive-type row is no entry',
+    anchors: ['isActiveEntryType', 'WHERE entry_id IN (SELECT value FROM json_each(?))'],
+  },
   'src/core/entry-events.ts': {
     classification: 'upstream-guarded',
     purpose: 'CP-stm-085 Stage-1 event-date projection for caller-supplied entry IDs (no production caller at Stage 2)',
@@ -679,7 +686,8 @@ const CP084_ACTIVE_CURRENT_PREDICATES: Readonly<Record<string, readonly SourcePr
   'src/core/replacement.ts': [
     {
       name: 'absent or retired starting row has no replacement',
-      pattern: /if \(!original \|\| !isActiveEntryType\(original\.type\)\) return \{ immediate: null, current: null \};/u,
+      // CP-stm-100: findReplacement delegates to the multi-row findReplacements; the predicate is the same statement.
+      pattern: /if \(!original \|\| !isActiveEntryType\(original\.type\)\) \{ results\.set\(rowId, \{ immediate: null, current: null \}\); continue; \}/u,
     },
     {
       name: 'supersede child must be an active type',
@@ -691,7 +699,7 @@ const CP084_ACTIVE_CURRENT_PREDICATES: Readonly<Record<string, readonly SourcePr
     },
     {
       name: 'chain ends only at a non-invalidated row',
-      pattern: /if \(row\.invalid_at === null\) return \{ immediate, current: row\.entry_id \};/u,
+      pattern: /if \(row\.invalid_at === null\) \{ current = row\.entry_id; break; \}/u,
     },
   ],
   'src/read/status.ts': [
@@ -799,8 +807,8 @@ const CP084_PREDICATE_MUTANTS: readonly PredicateMutant[] = [
   {
     path: 'src/core/replacement.ts',
     target: 'chain ends only at a non-invalidated row',
-    from: 'if (row.invalid_at === null) return',
-    to: 'if (true) return',
+    from: 'if (row.invalid_at === null) { current',
+    to: 'if (true) { current',
   },
   {
     path: 'src/read/status.ts',
@@ -1583,6 +1591,10 @@ describe('CP-070 B-11 executable retirement census', () => {
     // CP-stm-085 adds two local-only consumers: limit-entry source checks resolve only addresses whose
     // prefix is this project's (foreign citations are cued, never resolved), and the cited index list
     // matches only `<this project>:<n>` and keeps a resolution only inside the current active universe.
+    // CP-stm-100 adds a third local-only consumer, the named-entry task block (start-index.ts selectTaskBlock): it
+    // resolves only the opening's `<this project>:<n>` / `<uuid>:<n>` numbers at their canonical address, in this
+    // database, and renders only rows the snapshot holds (active types). The cited lane now takes its pattern from the
+    // shared ownCitationPattern (case-insensitive name, state-model:1517); its constructed address is unchanged.
     expect(productionFilesContaining(/\bresolveEntryIds\s*\(/u)).toEqual([
       'src/injection/snapshot-data.ts',
       'src/injection/start-index.ts',
@@ -1598,13 +1610,17 @@ describe('CP-070 B-11 executable retirement census', () => {
     ]));
     expect(counts).toEqual({
       'src/injection/snapshot-data.ts': 1,
-      'src/injection/start-index.ts': 1,
+      'src/injection/start-index.ts': 2,
       'src/read/tools.ts': 4,
     });
     expect(readText(join(SAMS_ROOT, 'src/injection/snapshot-data.ts')))
       .toContain('const resolvedAddresses = resolveEntryIds(db, localAddresses);');
-    expect(readText(join(SAMS_ROOT, 'src/injection/start-index.ts')))
-      .toContain("const pattern = new RegExp(`(?<![A-Za-z0-9_.-])${escaped}:([1-9][0-9]*)(?![A-Za-z0-9_])`, 'g');");
+    const startIndex = readText(join(SAMS_ROOT, 'src/injection/start-index.ts'));
+    expect(startIndex).toContain('const pattern = ownCitationPattern(project);');
+    expect(startIndex).toContain('resolved = resolveEntryIds(db, numbers.slice(0, TASK_NAMED_CAP).map(n => uuid ? `${uuid}:${n}` : `${project}:${n}`));');
+    // The shared pattern keeps the lane's boundaries and digits; only the name's case is free.
+    expect(readText(join(SAMS_ROOT, 'src/core/citations.ts')))
+      .toContain("return new RegExp(`(?<![A-Za-z0-9_.-])(?:${forms.join('|')}):([1-9][0-9]*)(?![A-Za-z0-9_])`, 'gi');");
     expect(productionFilesContaining(/\brequireEntryId\s*\(/u)).toEqual([
       'src/read/feedback.ts', 'src/read/tools.ts', 'src/write/pipeline.ts', 'src/write/tools.ts',
     ]);

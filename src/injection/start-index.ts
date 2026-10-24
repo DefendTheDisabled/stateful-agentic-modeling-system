@@ -250,8 +250,7 @@ export interface TaskBlock {
  */
 export function selectTaskBlock(input: TaskBlockInput): TaskBlock {
   const { db, data, project, uuid } = input;
-  const numbers: string[] = [];
-  for (const match of (input.opening ?? '').matchAll(ownCitationPattern(project, uuid))) if (!numbers.includes(match[1])) numbers.push(match[1]);
+  const numbers = [...new Set([...(input.opening ?? '').matchAll(ownCitationPattern(project, uuid))].map(match => match[1]))];
   const none = (state: TaskBlock['state']): TaskBlock => ({ state, lines: [], chars: 0, rendered: [], named: numbers.length });
   if (!numbers.length) return none('none');
   if (input.budget === 0) return none('disabled');
@@ -261,12 +260,17 @@ export function selectTaskBlock(input: TaskBlockInput): TaskBlock {
   const cap = Math.floor(input.capacity * TASK_BLOCK_SHARE);
   if (cap < heading + moreReserve) return none('no_room');
   let resolved: Array<ReturnType<typeof resolveEntryIds>[number]> | null = null;
-  try { resolved = resolveEntryIds(db, numbers.map(n => uuid ? `${uuid}:${n}` : `${project}:${n}`)); } catch { resolved = null; }
-  let tokensOf: ((entryId: string) => number | null) | null = null;
-  try {
-    const query = db.query<{ estimated_tokens: number | null }, [string]>('SELECT estimated_tokens FROM state_entries WHERE entry_id = ?');
-    tokensOf = (entryId: string) => query.get(entryId)?.estimated_tokens ?? null;
-  } catch { tokensOf = null; }
+  // Only the first TASK_NAMED_CAP can have a line; the rest are counted.
+  try { resolved = resolveEntryIds(db, numbers.slice(0, TASK_NAMED_CAP).map(n => uuid ? `${uuid}:${n}` : `${project}:${n}`)); } catch { resolved = null; }
+  // The entry's size is auxiliary: a failed size read (preparing or executing) leaves the size out, as for an entry with
+  // no recorded size; the line's currency and location come from the snapshot and stay as they are.
+  let sizeQuery: ReturnType<typeof db.query<{ estimated_tokens: number | null }, [string]>> | null = null;
+  try { sizeQuery = db.query<{ estimated_tokens: number | null }, [string]>('SELECT estimated_tokens FROM state_entries WHERE entry_id = ?'); }
+  catch { sizeQuery = null; }
+  const tokensOf = (entryId: string): number | null => {
+    if (!sizeQuery) return null;
+    try { return sizeQuery.get(entryId)?.estimated_tokens ?? null; } catch { return null; }
+  };
   const rendered: string[] = [];
   const renderedSet = new Set<string>();
   const show = (id: string | null) => { if (id && !renderedSet.has(id)) { renderedSet.add(id); rendered.push(id); } };
@@ -278,13 +282,13 @@ export function selectTaskBlock(input: TaskBlockInput): TaskBlock {
     const lead = `- ${displayEntryId(row.entry_id, project)} · `;
     const body = line.startsWith(lead) ? line.slice(lead.length) : line;
     const title = String(row.title ?? 'Untitled').replace(/\s+/g, ' ').trim();
-    const tokens = tokensOf?.(row.entry_id) ?? null;
+    const tokens = tokensOf(row.entry_id);
     const at = body.indexOf(' — ', Math.min(body.length, title.length + 3 + String(row.type).length));
     return at >= 0 && tokens ? `${body.slice(0, at)} · ${tokens} tokens${body.slice(at)}` : body;
   };
   const row = (n: string, i: number): { full: string; compact: string; shows: string | null } => {
     const id = `${project}:${n}`;
-    if (!resolved || !tokensOf) return { full: `- ${id} · ${TASK_UNCHECKED}`, compact: `- ${id} · ${TASK_UNCHECKED}`, shows: null };
+    if (!resolved) return { full: `- ${id} · ${TASK_UNCHECKED}`, compact: `- ${id} · ${TASK_UNCHECKED}`, shows: null };
     const address = resolved[i];
     const entry = 'stored_id' in address ? data.byId.get(address.stored_id) : undefined;
     if (!entry) return { full: `- ${id} · ${TASK_NOT_FOUND}`, compact: `- ${id} · ${TASK_NOT_FOUND}`, shows: null };

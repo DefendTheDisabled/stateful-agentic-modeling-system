@@ -13,6 +13,7 @@ import { validQueryVector, readStartIndexEvidence, rankStartIndex, fitStartIndex
   selectTaskBlock, type TaskBlock } from './start-index.js';
 import { measureStateBlock, heldSectionLength, heldCitationStats, citedNumbers, HELD_SECTIONS } from './formatting.js';
 import { findReplacement, findReplacements } from '../core/replacement.js';
+import { ownProjectForms, resolveOwnNumbers } from '../core/citations.js';
 import type { CitedCurrency, SnapshotCurrency } from '../types.js';
 
 export interface SnapshotSelectionInput {
@@ -106,14 +107,11 @@ export function resolveHeldCurrency(
     const numbers = new Set<string>();
     for (const text of texts) if (text) for (const number of citedNumbers(text, projectName, uuid)) numbers.add(number);
     const list = [...numbers];
-    // The snapshot already holds every row of an active type, keyed by stored ID: an own-project number resolves under
-    // the project's ID prefixes in resolveEntryIds' order without a lookup per number.
-    const meta = new Map(db.query<{ key: string; value: string }, []>(
-      "SELECT key, value FROM project_meta WHERE key IN ('project_uuid', 'project_id', 'project_name')",
-    ).all().map(row => [row.key, row.value]));
-    const prefixes = [...new Set([uuid ?? meta.get('project_uuid'), meta.get('project_id'), meta.get('project_name') ?? projectName]
-      .filter((prefix): prefix is string => !!prefix))];
-    const rows = list.map(number => prefixes.map(prefix => data.byId.get(`${prefix}:${number}`)).find(row => !!row));
+    // Each number resolves as resolveEntryIds resolves its canonical address, in one query (resolveOwnNumbers); the
+    // snapshot's own row (every active-type row, keyed by stored ID) then carries its replacement memo.
+    const forms = ownProjectForms(db);
+    const resolved = resolveOwnNumbers(db, { ...forms, name: forms.name || projectName, canonical: forms.canonical || projectName }, list);
+    const rows = list.map(number => { const hit = resolved.get(number); return hit ? data.byId.get(hit.entry_id) : undefined; });
     // One pass over the replacement chains: old versions of one long chain share its walk (findReplacements).
     const pending = rows.filter((row): row is SnapshotRow => !!row && row.invalid_at !== null && !data.evidence.get(row.id)!.replacement);
     const routes = pending.length ? findReplacements(db, pending.map(row => row.id)) : new Map();
