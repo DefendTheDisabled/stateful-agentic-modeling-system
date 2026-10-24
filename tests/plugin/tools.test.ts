@@ -938,8 +938,8 @@ describe('Tool Execute Integration Tests', () => {
         mockCtx,
       );
       const parsed = JSON.parse(result);
-      // No FTS data populated → empty results, but must not throw
-      expect(Array.isArray(parsed)).toBe(true);
+      // No FTS data populated → empty results, but must not throw (CP-stm-099 Part D: always an object)
+      expect(Array.isArray(parsed.results)).toBe(true);
     });
 
     test('handles empty query gracefully', async () => {
@@ -948,8 +948,7 @@ describe('Tool Execute Integration Tests', () => {
         mockCtx,
       );
       const parsed = JSON.parse(result);
-      expect(Array.isArray(parsed)).toBe(true);
-      expect(parsed.length).toBe(0);
+      expect(parsed).toEqual({ page: 'no matching results', next_offset: null, results: [] }); // CP-stm-099 Part D
     });
 
     test('T-10: direct raw execute refuses undeclared stale context_window', async () => {
@@ -962,7 +961,7 @@ describe('Tool Execute Integration Tests', () => {
         mockCtx,
       );
       expect(JSON.parse(staleExtra).code).toBe('UNKNOWN_PARAMETER');
-      expect(JSON.parse(baseline)).toEqual([]);
+      expect(JSON.parse(baseline)).toEqual({ page: 'no matching results', next_offset: null, results: [] }); // CP-stm-099 Part D
     });
   });
 

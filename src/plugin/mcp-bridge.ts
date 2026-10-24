@@ -29,7 +29,8 @@ import { hybridSearch, searchOffset, type EntryPresentationFacts, type SearchCal
 import { presentSearchPage, type SearchPage } from './search-page.js';
 import { presentFileSearchPage } from './file-search-page.js';
 import { readFullTextThreshold, readOutputBudget } from './read-output.js';
-import { SEARCH_RANKING_FAMILY } from '../constants.js';
+import { presentSessionSearch } from './session-search-page.js';
+import { SEARCH_RANKING_FAMILY, SESSION_SEARCH_MAX_RESULTS } from '../constants.js';
 import {
   recordSearchObservation, recordFetchObservation, readObservationWatermark, observationErrorCode, observeNonfatally, type ObservationSite,
 } from './search-observations.js';
@@ -48,6 +49,7 @@ import {
   sessionRead,
   sessionSearch,
   sessionSearchWithProject,
+  sessionSearchOffset,
   sessionInfo,
 } from '../session/session-access.js';
 import { ProjectLabeler, type SessionOwnership } from '../session/session-directory.js';
@@ -584,6 +586,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           session_id: { type: 'string', description: 'Search within specific session only.' },
           limit: { type: 'number', description: 'Maximum results (default from sams.json session_search_max_results; 20 if unset).' },
           project: { type: 'string', description: "Project filter: name, path, UUID, or 'all'. Routes to that project's session indexes." },
+          offset: { type: 'integer', default: 0, description: "Where this page starts in the result list (default 0); pass a page's next_offset." },
         },
         required: ['query'],
       },
@@ -610,7 +613,15 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           return { error: resolved.error };
         }
 
-        return annotateStale(deps.sessionPipeline, await sessionSearchWithProject(sessionDb, db, embeddingProvider, searchParams, resolved, federationDb ?? null, resolvedConfig));
+        const found = await sessionSearchWithProject(sessionDb, db, embeddingProvider, searchParams, resolved, federationDb ?? null, resolvedConfig);
+        // CP-stm-099 Part D: the same object as the native tool (page members, excerpt note), returned as an object.
+        const page = presentSessionSearch(found, {}, {
+          offset: sessionSearchOffset(searchParams),
+          limit: searchParams.limit ?? resolvedConfig?.session_search_max_results ?? SESSION_SEARCH_MAX_RESULTS,
+          budget: readOutputBudget(resolvedConfig),
+          finish: (value) => JSON.stringify(annotateStale(deps.sessionPipeline, value)),
+        });
+        return annotateStale(deps.sessionPipeline, page.value);
       },
     },
     {

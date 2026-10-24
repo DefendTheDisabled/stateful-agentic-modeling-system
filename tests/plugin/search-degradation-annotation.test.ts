@@ -2,7 +2,7 @@
  * Tests — CP-stm-079 C-B1 / T-B1b: how an agent learns that semantic search is degraded.
  *
  * Authored: Assistant-Sonnet 2026-10-08T22:58-05:00.
- * Edited by: Partner-Opus 2026-10-24T00:38-05:00 - CP-stm-099: sams_search pages add page, next_offset and search_ref to the first line.
+ * Edited by: Partner-Opus 2026-10-24T01:00-05:00 - CP-stm-099: sams_search pages add page, next_offset and search_ref to the first line; session_search (Part D) always answers with an object carrying page, next_offset and, when non-empty, the excerpt note, so the annotation is added in place and no longer wraps a bare array.
  *
  * With the system-prompt warning deleted, the only place an agent is told that semantic search is
  * degraded is the additive `semantic_unavailable` key on the results of the three search tools.
@@ -169,7 +169,7 @@ async function runAll(tools: Tools): Promise<Record<ToolName, any>> {
   return out;
 }
 
-/** The key under test. A bare array (healthy `session_search`) has none. */
+/** The key under test. Since CP-stm-099 Part D every tool answers with an object; the key is absent when healthy. */
 function annotationOf(payload: any): unknown {
   return payload !== null && typeof payload === 'object' ? payload.semantic_unavailable : undefined;
 }
@@ -211,7 +211,7 @@ afterEach(() => {
 // ─── Healthy shapes ──────────────────────────────────────────
 
 describe('T-B1b healthy realm and provider — nothing is added and no shape changes', () => {
-  test('sams_search and file_search return objects without the key; session_search stays a bare array', async () => {
+  test('the three tools return objects without the key; session_search carries its page members (CP-stm-099 Part D)', async () => {
     const { tools } = rig(new MockEmbeddingProvider());
     const seen = await runAll(tools);
 
@@ -223,16 +223,16 @@ describe('T-B1b healthy realm and provider — nothing is added and no shape cha
     // Non-vacuity: the search tool really answered, so "no key" is not "no answer".
     expect(seen.sams_search.results.length).toBeGreaterThan(0);
 
-    // The healthy array shape is the unchanged contract, and it is non-empty so it is not the
-    // empty-array JSON that any wrapper would also print as `[]`.
-    expect(Array.isArray(seen.session_search)).toBe(true);
-    expect(seen.session_search.length).toBeGreaterThan(0);
+    // CP-stm-099 Part D: an object with page members and the excerpt note, non-empty, without the key.
+    expect(Array.isArray(seen.session_search)).toBe(false);
+    expect(Object.keys(seen.session_search).sort()).toEqual(['next_offset', 'note', 'page', 'results']);
+    expect(seen.session_search.results.length).toBeGreaterThan(0);
   });
 
   test('the no-index notice object has exactly its two pre-existing keys', async () => {
     const { tools } = rig(new MockEmbeddingProvider());
     const notice = await run(tools, 'session_search', { query: 'authentication', session_id: 'ses_never_indexed' });
-    expect(Object.keys(notice).sort()).toEqual(['notice', 'results']);
+    expect(Object.keys(notice).sort()).toEqual(['next_offset', 'notice', 'page', 'results']); // CP-stm-099 page members
     expect(notice.results).toEqual([]);
     expect(notice.notice).toBe(NOTICE_TEXT);
   });
@@ -255,9 +255,9 @@ describe('V-15 / V-16 realm condition — all three tools carry exactly { reason
         expect({ tool, degraded: annotationOf(degraded[tool]) }).toEqual({ tool, degraded: info(reason) });
         expect({ tool, view: stableView(tool, degraded[tool]) }).toEqual({ tool, view: stableView(tool, healthy[tool]) });
       }
-      // The two object-returning tools gain the key in place; session_search is wrapped.
-      expect(Array.isArray(healthy.session_search)).toBe(true);
-      expect(Object.keys(degraded.session_search).sort()).toEqual(['results', 'semantic_unavailable']);
+      // Every tool gains the key in place (CP-stm-099 Part D: session_search is an object too).
+      expect(Array.isArray(healthy.session_search)).toBe(false);
+      expect(Object.keys(degraded.session_search).sort()).toEqual(['next_offset', 'note', 'page', 'results', 'semantic_unavailable']);
       expect(Array.isArray(degraded.sams_search.results)).toBe(true);
       expect(Array.isArray(degraded.file_search.results)).toBe(true);
     });
@@ -308,31 +308,28 @@ describe('V-15 / V-16 realm condition — all three tools carry exactly { reason
 // ─── session_search shapes ───────────────────────────────────
 
 describe('V-16 / T-B1b session_search', () => {
-  test('a degraded array becomes { results, semantic_unavailable }; the notice object gains the key', async () => {
+  test('a degraded answer gains the key in place, empty or not; the notice object gains the key (CP-stm-099: always an object)', async () => {
     const { tools } = rig(new MockEmbeddingProvider());
     const noticeArgs = { query: 'authentication', session_id: 'ses_never_indexed' };
 
     const healthyArray = await run(tools, 'session_search', { query: 'authentication' });
     const healthyEmpty = await run(tools, 'session_search', { query: 'zzqxjnomatch' });
-    expect(Array.isArray(healthyArray)).toBe(true);
-    expect(healthyArray.length).toBeGreaterThan(0);
-    expect(healthyEmpty).toEqual([]);
+    expect(healthyArray.results.length).toBeGreaterThan(0);
+    expect(healthyEmpty).toEqual({ page: 'no matching results', next_offset: null, results: [] });
 
     enterUnavailable('ownership_stall', 7, 3);
     const stall = info('ownership_stall');
 
     const degradedArray = await run(tools, 'session_search', { query: 'authentication' });
-    expect(Object.keys(degradedArray).sort()).toEqual(['results', 'semantic_unavailable']);
-    expect(degradedArray.results).toEqual(healthyArray); // the payload is carried verbatim
-    expect(degradedArray.semantic_unavailable).toEqual(stall);
+    expect(degradedArray).toEqual({ ...healthyArray, semantic_unavailable: stall }); // the payload is carried verbatim
 
-    // An empty array is wrapped too: the key follows the condition, not the count.
+    // An empty answer gains the key too: it follows the condition, not the count.
     expect(await run(tools, 'session_search', { query: 'zzqxjnomatch' }))
-      .toEqual({ results: [], semantic_unavailable: stall });
+      .toEqual({ page: 'no matching results', next_offset: null, results: [], semantic_unavailable: stall });
 
     // The notice case keeps its object shape and gains the key beside `notice`, not nested.
     expect(await run(tools, 'session_search', noticeArgs))
-      .toEqual({ results: [], notice: NOTICE_TEXT, semantic_unavailable: stall });
+      .toEqual({ results: [], notice: NOTICE_TEXT, page: 'no matching results', next_offset: null, semantic_unavailable: stall });
   });
 
   test('annotateStale stays the outermost wrapper, with the annotation inside its data', async () => {
@@ -344,7 +341,8 @@ describe('V-16 / T-B1b session_search', () => {
     const envelope = (data: unknown) => ({ warning: STALE_SESSION_WARNING, stale_session_pipeline: true, data });
 
     const plainArray = await run(plain.tools, 'session_search', { query: 'authentication' });
-    expect(plainArray.length).toBeGreaterThan(0);
+    expect(plainArray.results.length).toBeGreaterThan(0);
+    expect(plainArray.note).toBe("content_excerpt is the passage of the matched chunk that holds the query's words, or the chunk's start when it holds none (… marks are not message text); excerpt_section is that passage's section label.");
 
     // Healthy realm: only the envelope, around the untouched array.
     expect(await run(stale.tools, 'session_search', { query: 'authentication' })).toEqual(envelope(plainArray));
@@ -355,15 +353,15 @@ describe('V-16 / T-B1b session_search', () => {
     enterUnavailable('broker_unavailable', 7, 3);
     const unavailable = info('broker_unavailable');
     const wrapped = await run(stale.tools, 'session_search', { query: 'authentication' });
-    expect(wrapped).toEqual(envelope({ results: plainArray, semantic_unavailable: unavailable }));
+    expect(wrapped).toEqual(envelope({ ...plainArray, semantic_unavailable: unavailable }));
     expect(Object.keys(wrapped).sort()).toEqual(['data', 'stale_session_pipeline', 'warning']);
     expect('semantic_unavailable' in wrapped).toBe(false);
 
     expect(await run(stale.tools, 'session_search', noticeArgs))
-      .toEqual(envelope({ results: [], notice: NOTICE_TEXT, semantic_unavailable: unavailable }));
+      .toEqual(envelope({ results: [], notice: NOTICE_TEXT, page: 'no matching results', next_offset: null, semantic_unavailable: unavailable }));
     // The v1-live pipeline, degraded: annotation only, no envelope.
     expect(await run(live.tools, 'session_search', { query: 'authentication' }))
-      .toEqual({ results: plainArray, semantic_unavailable: unavailable });
+      .toEqual({ ...plainArray, semantic_unavailable: unavailable });
   });
 });
 
@@ -383,7 +381,7 @@ describe('T-A1 conflict arm — a conflicting initialization reports locally and
     }
     expect(Array.isArray(seen.sams_search.results)).toBe(true);
     expect(Array.isArray(seen.file_search.results)).toBe(true);
-    expect(Object.keys(seen.session_search).sort()).toEqual(['results', 'semantic_unavailable']);
+    expect(Object.keys(seen.session_search).sort()).toEqual(['next_offset', 'note', 'page', 'results', 'semantic_unavailable']);
 
     // The refused provider's own embedding failures raise and clear nothing in the realm.
     expect(await local.embedQuery('q')).toBeNull();
@@ -413,8 +411,8 @@ describe('T-A1 conflict arm — a conflicting initialization reports locally and
       expect({ tool, before: annotationOf(before[tool]) }).toEqual({ tool, before: undefined });
       expect({ tool, after: annotationOf(after[tool]) }).toEqual({ tool, after: undefined });
     }
-    expect(Array.isArray(before.session_search)).toBe(true);
-    expect(Array.isArray(after.session_search)).toBe(true);
+    expect(Array.isArray(before.session_search.results)).toBe(true);
+    expect(Array.isArray(after.session_search.results)).toBe(true);
   });
 
   test('a raised realm condition takes precedence, and the local reason returns when it clears', async () => {
@@ -471,7 +469,7 @@ describe('a null embedding provider (a valid ToolRegistrationDeps value)', () =>
       expect({ tool, error: seen[tool].error }).toEqual({ tool, error: undefined });
       expect({ tool, annotation: annotationOf(seen[tool]) }).toEqual({ tool, annotation: undefined });
     }
-    expect(Array.isArray(seen.session_search)).toBe(true);
+    expect(Array.isArray(seen.session_search.results)).toBe(true);
   });
 
   test('still carries the realm condition when it is raised', async () => {

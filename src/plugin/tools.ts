@@ -84,9 +84,10 @@ import { parseMigrationSource } from '../write/migration-source.js';
 import { hybridSearch, searchOffset, type DeliveredEntryState, type EntryPresentationFacts, type SearchCallObservation } from '../read/search.js';
 import { presentSearchPage, type SearchPage } from './search-page.js';
 import {
-  READ_HOW_ENTRIES, clipTitle, describeItems, fitToolOutput, itemRanges, overlapOf, readFullTextThreshold, readOutputBudget,
+  READ_HOW_ENTRIES, READ_HOW_MESSAGES, clipTitle, describeItems, fitToolOutput, itemRanges, overlapOf, readFullTextThreshold, readOutputBudget,
 } from './read-output.js';
-import { formatLinedOutput } from './search-output.js';
+import { formatLinedArray, formatLinedOutput } from './search-output.js';
+import { presentSessionSearch } from './session-search-page.js';
 import { presentFileSearchPage } from './file-search-page.js';
 import {
   recordSearchObservation, recordFetchObservation, readObservationWatermark, observationErrorCode, observeNonfatally, type ObservationSite,
@@ -94,7 +95,7 @@ import {
 import { getState, executeSamsSQL, executeMaintenanceSQL, resolveActiveStateEndpoint, serializeSqlParamsForAudit } from '../read/tools.js';
 import { computeContentHash } from '../injection/anti-feedback.js';
 import { computeObservedRevision } from '../injection/revision.js';
-import { SAMS_SQL_MAINTENANCE_PERMISSION, SEARCH_RANKING_FAMILY } from '../constants.js';
+import { SAMS_SQL_MAINTENANCE_PERMISSION, SEARCH_RANKING_FAMILY, SESSION_SEARCH_MAX_RESULTS } from '../constants.js';
 import { rateRetrieval } from '../read/feedback.js';
 import { getStatus } from '../read/status.js';
 import { listOwnershipSource, type FederationRuntime } from './federation-selection.js';
@@ -115,6 +116,7 @@ import {
   sessionRead,
   sessionSearch,
   sessionSearchWithProject,
+  sessionSearchOffset,
   sessionInfo,
 } from '../session/session-access.js';
 import { ProjectLabeler, type SessionOwnership } from '../session/session-directory.js';
@@ -232,6 +234,28 @@ export function getStateEntryDescriptor(entry: Record<string, unknown>, bytes: n
     epistemic_status: entry.epistemic_status ?? null, invalid_at: invalidAt,
     ...(invalidAt !== null ? { superseded_by: entry.superseded_by ?? null, current_successor: entry.current_successor ?? null } : {}),
   };
+}
+
+/**
+ * CP-stm-099 Part C (CP §6.1): a `session_read` answer within the output budget. The message array (or the stale
+ * envelope around it) is laid out one message per line; a text over the budget or line limit arrives in byte parts
+ * whose first line names the messages it overlaps by ID and 1-based position in this call's array.
+ */
+export function sessionReadOutput(
+  value: unknown, callArgs: Record<string, unknown>, outputOffset: unknown, outputFingerprint: unknown, budget: number,
+): string {
+  const enveloped = !Array.isArray(value);
+  const messages = enveloped ? (value as { data?: unknown } | null)?.data : value;
+  const lined = enveloped ? formatLinedOutput(value, ['data']) : formatLinedArray(value as unknown[]);
+  const list = Array.isArray(messages) ? messages as Array<Record<string, unknown> | null> : [];
+  const ranges = itemRanges(lined, enveloped ? 1 : 0);
+  const aligned = Array.isArray(messages) && ranges.length === list.length;
+  return fitToolOutput(lined, {
+    budget, args: callArgs, outputOffset, outputFingerprint, how: READ_HOW_MESSAGES,
+    describe: aligned
+      ? describeItems(ranges, i => ({ message_id: list[i]?.message_id ?? null, position: i + 1, bytes: ranges[i].end - ranges[i].start }), 'messages')
+      : undefined,
+  }).text;
 }
 
 /** CP-stm-087 A2: where this wrapper's observation is recorded (the caller-home database file). */
@@ -1295,7 +1319,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.session_read = {
-    description: 'Read messages and history from an OpenCode session. Times are UTC.',
+    description: 'Read messages and history from an OpenCode session. Times are UTC. A result too large for one output arrives in parts; each part\'s first line says what it holds and how to continue.',
     args: {
       session_id: z.string().describe('Session ID to read'),
       limit: z.number().optional().describe('Maximum messages to return'),
@@ -1303,17 +1327,21 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       exclude_textless_messages: z.boolean().optional().describe('When true, omit messages whose returned content has no text after applicable filtering. session_read returns text only — tool payloads are never included.'),
       role: z.enum(['user', 'assistant']).optional().describe('Restrict the source-message window to one stored role. Offset counts role-matched source rows before part filtering; filtered result positions are not session_search message_index.'),
       exclude_synthetic: z.boolean().optional().describe("When true, omit non-empty text parts whose stored `synthetic` value is exactly true. Current non-exhaustive examples include file/@ expansions, reminders, compaction and branch-closure notices, shell notices, and task-return envelopes; the flag, not the examples, controls. Combine with role:'user' and exclude_textless_messages for non-synthetic user-role text."),
+      output_offset: z.number().optional().describe('From continue_with (a byte position in this result, not the message offset).'),
+      output_fingerprint: z.string().optional().describe('From continue_with.'),
     },
     execute: async (args) => {
       try {
         if (!deps.sessionDb) {
           return JSON.stringify({ error: 'Session database not found' });
         }
+        // CP-stm-099 Part C: the same message window is read on every part; output_* select the part.
+        const { output_offset: outputOffset, output_fingerprint: outputFingerprint, ...callArgs } = args as Record<string, unknown>;
         const result = sessionRead(
           deps.sessionDb,
-          args as unknown as SessionReadParams,
+          callArgs as unknown as SessionReadParams,
         );
-        return JSON.stringify(annotateStale(deps.sessionPipeline, result));
+        return sessionReadOutput(annotateStale(deps.sessionPipeline, result), callArgs, outputOffset, outputFingerprint, readOutputBudget(deps.resolvedConfig));
       } catch (e: unknown) {
         samsDebug.warn('tools', 'session_read failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
@@ -1328,6 +1356,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       session_id: z.string().optional().describe('Search within specific session only'),
       limit: z.number().optional().describe('Maximum results (default from sams.json session_search_max_results; 20 if unset)'),
       project: z.string().optional().describe("Project filter: name, path, UUID, or 'all'. Routes to that project's session indexes."),
+      offset: z.number().optional().describe('Where this page starts in the result list (default 0); pass a page\'s next_offset.'),
     },
     execute: async (args) => {
       try {
@@ -1361,6 +1390,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
 
         // CP-037: Notice when session_id given but no indexed content found
         const hits = Array.isArray(results) ? results : results.results;
+        let emptyNotice: string | undefined;
         if (params.session_id && hits.length === 0) {
           let notice = `No indexed content found for session ${params.session_id}. The session may exist but its content has not been indexed yet.`;
           if (resolved.scope === 'current' && deps.federationDb) {
@@ -1373,13 +1403,21 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
               if (project && project.uuid !== projectUuid) notice = `No indexed content for session ${params.session_id} in this project's index. The session belongs to project ${project.name}; search with project:'${project.name}'.`;
             }
           }
-          return JSON.stringify(annotateStale(deps.sessionPipeline, withSemanticUnavailable({
-            ...(Array.isArray(results) ? { results: [] } : results),
-            notice,
-          }, deps.embeddingProvider)));
+          emptyNotice = notice;
         }
 
-        return JSON.stringify(annotateStale(deps.sessionPipeline, withSemanticUnavailable(results, deps.embeddingProvider)));
+        // CP-stm-099 Part D (CP §7): always an object with page, next_offset and, when non-empty, the excerpt note;
+        // one result per line (inside the stale envelope when present); the final text is measured.
+        return presentSessionSearch(results, emptyNotice !== undefined ? { notice: emptyNotice } : {}, {
+          offset: sessionSearchOffset(params),
+          limit: params.limit ?? deps.resolvedConfig?.session_search_max_results ?? SESSION_SEARCH_MAX_RESULTS,
+          budget: readOutputBudget(deps.resolvedConfig),
+          finish: (value) => {
+            const annotated = withSemanticUnavailable(value, deps.embeddingProvider);
+            const outer = annotateStale(deps.sessionPipeline, annotated);
+            return outer === annotated ? formatLinedOutput(outer, ['results']) : formatLinedOutput(outer, ['data', 'results']);
+          },
+        }).text;
       } catch (e: unknown) {
         samsDebug.warn('tools', 'session_search failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
