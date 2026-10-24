@@ -458,6 +458,8 @@ const FROZEN_TOOL_NAMES = [
   'sams_write', 'sams_update', 'sams_supersede', 'sams_merge', 'sams_sql',
   'sams_rate_retrieval', 'sams_search', 'sams_get_state', 'sams_status', 'file_search',
   'session_list', 'session_read', 'session_search', 'session_info',
+  // CP-stm-104 adds the state-manager-only Search Console record tool, under its own authority.
+  'sams_finding',
 ] as const;
 
 /**
