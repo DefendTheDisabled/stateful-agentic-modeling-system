@@ -1524,7 +1524,11 @@ export interface StateReplacementInfo {
   superseded_via: 'supersede' | 'merge' | null;
   current_successor: string | null;
 }
-export interface StatusInput { projects?: string[] }
+export interface StatusInput {
+  projects?: string[];
+  /** CP-stm-104: with a value (1-42), sams_status returns the Search Console for that many days instead. */
+  console_days?: number;
+}
 /** A recorded session-index run summary as `sams_status` projects it (CP-stm-086). */
 export type SessionIndexRunHealth = 'unknown' | {
   trigger: 'startup' | 'maintenance' | 'on_demand' | 'unknown'; steps: 'full' | 'cleanup_only' | 'unknown';

@@ -1,0 +1,141 @@
+/**
+ * CP-stm-104 §3.2 queue health (b): the SAMS check funnel — lines written (the block ending a subagent session's
+ * stored final message), forwarded (lines under `SAMS check reports:` in a state-manager session's opening message)
+ * and recorded (this loop's L1 rows) — read from the host's stored messages within fixed bounds. Missing or bounded
+ * sources make the figures partial or unknown, never zero.
+ */
+import type { Database } from 'bun:sqlite';
+import { normalizeLine } from '../repair/keys.js';
+import { once } from './sql.js';
+
+export const FUNNEL_MAX_SUBAGENT_SESSIONS = 2000;
+export const FUNNEL_MAX_SM_OPENINGS = 1000;
+export const FUNNEL_MAX_MESSAGE_BYTES = 64 * 1024;
+const FORWARD_WINDOW_MS = 7 * 24 * 3600 * 1000;
+
+export interface FunnelLine { kind: 'misled' | 'stale' | 'unfindable'; line: string; entry: string; session: string; at: number }
+export interface Funnel {
+  state: 'complete' | 'partial' | 'unknown';
+  reason?: string;
+  written: number; written_by_kind: Record<string, number>; sent_markers: number;
+  forwarded: number; recorded: number; misled_ratings: number;
+  forwarded_share_within_7_days: number | null;
+  examples: { written: string[]; not_forwarded: string[] };
+}
+
+const LINE = /^\s*[-*]?\s*(misled|stale|unfindable):\s*(\S+)/i;
+
+/** The SAMS check lines of a message's text: those after its last `SAMS check:` heading, outside code fences and quotes. */
+export function writtenLines(text: string): { lines: Array<{ kind: FunnelLine['kind']; line: string; entry: string }>; sent: boolean } {
+  const rows = text.split(/\r?\n/);
+  let fence = false;
+  let start = -1;
+  let sent = false;
+  rows.forEach((row, i) => {
+    if (/^\s*```/.test(row)) { fence = !fence; return; }
+    if (fence || /^\s*>/.test(row)) return;
+    if (/^\s*SAMS check:\s*sent to state-manager\s*$/i.test(row)) sent = true;
+    else if (/^\s*SAMS check:\s*$/i.test(row)) start = i;
+  });
+  if (start < 0) return { lines: [], sent };
+  const lines: Array<{ kind: FunnelLine['kind']; line: string; entry: string }> = [];
+  for (const row of rows.slice(start + 1)) {
+    if (/^\s*```/.test(row) || /^\s*>/.test(row)) break;
+    const match = LINE.exec(row);
+    if (!match) { if (row.trim() === '' || /^\s{2,}/.test(row)) continue; break; }
+    lines.push({ kind: match[1].toLowerCase() as FunnelLine['kind'], line: normalizeLine(row), entry: match[2].replace(/[.,;)]+$/, '') });
+  }
+  return { lines, sent };
+}
+
+/** Lines under `SAMS check reports:` in an opening message. */
+export function forwardedLines(text: string): string[] {
+  const rows = text.split(/\r?\n/);
+  const at = rows.findIndex(row => /^\s*\**SAMS check reports:?\**\s*$/i.test(row));
+  if (at < 0) return [];
+  const out: string[] = [];
+  for (const row of rows.slice(at + 1)) {
+    if (LINE.test(row)) { out.push(normalizeLine(row)); continue; }
+    if (row.trim() === '') { if (out.length) break; continue; }
+    break;
+  }
+  return out;
+}
+
+export interface FunnelInput {
+  db: Database; hostDb: Database | null; sinceMs: number; ownEntry: (ref: string) => boolean;
+}
+
+export function readFunnel(input: FunnelInput): Funnel {
+  const { db, hostDb, sinceMs } = input;
+  const since = new Date(sinceMs).toISOString().replace('T', ' ').slice(0, 19);
+  const recorded = once(db).query<{ n: number }, [string]>(
+    `SELECT COUNT(*) AS n FROM validation_findings WHERE finding_id >= 'cp104:l1:' AND finding_id < 'cp104:l1;' AND detected_at >= ?`).get(since)?.n ?? 0;
+  const misled = once(db).query<{ n: number }, [string]>(
+    `SELECT COUNT(*) AS n FROM retrieval_feedback WHERE useful_score < 0.1 AND created_at >= ? AND ltrim(COALESCE(feedback_reason, ''), ' -') LIKE 'misled:%'`).get(since)?.n ?? 0;
+  const empty: Funnel = { state: 'unknown', written: 0, written_by_kind: {}, sent_markers: 0, forwarded: 0, recorded, misled_ratings: misled,
+    forwarded_share_within_7_days: null, examples: { written: [], not_forwarded: [] } };
+  if (!hostDb) return { ...empty, reason: 'no host session store in this process' };
+  let partial = false;
+  // This project's sessions in the window (the plugin records each session it served).
+  const sessions = once(db).query<{ id: string; primary_agent: string | null }, [string]>(
+    'SELECT id, primary_agent FROM sessions WHERE started_at >= ? ORDER BY started_at').all(since);
+  const ids = sessions.map(s => s.id);
+  const parent = new Map<string, string | null>();
+  try {
+    for (let i = 0; i < ids.length; i += 500) {
+      const chunk = ids.slice(i, i + 500);
+      for (const row of once(hostDb).query<{ id: string; parent_id: string | null }, string[]>(
+        `SELECT id, parent_id FROM session WHERE id IN (${chunk.map(() => '?').join(',')})`).all(...chunk)) parent.set(row.id, row.parent_id);
+    }
+  } catch (error) { return { ...empty, reason: `host session table unreadable: ${error instanceof Error ? error.message : String(error)}` }; }
+  const isSm = (agent: string | null) => !!agent && /state[-_]manager/i.test(agent);
+  let subagents = sessions.filter(s => parent.get(s.id) && !isSm(s.primary_agent));
+  let managers = sessions.filter(s => isSm(s.primary_agent));
+  if (subagents.length > FUNNEL_MAX_SUBAGENT_SESSIONS) { subagents = subagents.slice(-FUNNEL_MAX_SUBAGENT_SESSIONS); partial = true; }
+  if (managers.length > FUNNEL_MAX_SM_OPENINGS) { managers = managers.slice(-FUNNEL_MAX_SM_OPENINGS); partial = true; }
+  if (sessions.some(s => !parent.has(s.id))) partial = true;
+
+  const messageText = (session: string, order: 'first-user' | 'last-assistant'): { text: string; at: number } | null => {
+    const message = once(hostDb).query<{ id: string; time_created: number }, [string]>(order === 'first-user'
+      ? `SELECT id, time_created FROM message WHERE session_id = ? AND json_extract(data, '$.role') = 'user' ORDER BY time_created, id LIMIT 1`
+      : `SELECT id, time_created FROM message WHERE session_id = ? AND json_extract(data, '$.role') = 'assistant' ORDER BY time_created DESC, id DESC LIMIT 1`).get(session);
+    if (!message) return null;
+    const parts = once(hostDb).query<{ text: string | null }, [string]>(
+      `SELECT json_extract(data, '$.text') AS text FROM part WHERE message_id = ? AND json_extract(data, '$.type') = 'text'
+         AND COALESCE(json_extract(data, '$.synthetic'), 0) = 0 ORDER BY id`).all(message.id);
+    let text = parts.map(p => p.text ?? '').join('\n');
+    if (Buffer.byteLength(text, 'utf8') > FUNNEL_MAX_MESSAGE_BYTES) { text = text.slice(-FUNNEL_MAX_MESSAGE_BYTES); partial = true; }
+    return { text, at: message.time_created };
+  };
+
+  const written: FunnelLine[] = [];
+  let sentMarkers = 0;
+  try {
+    for (const session of subagents) {
+      const message = messageText(session.id, 'last-assistant');
+      if (!message) continue;
+      const found = writtenLines(message.text);
+      if (found.sent) sentMarkers++;
+      for (const line of found.lines) if (input.ownEntry(line.entry)) written.push({ ...line, session: session.id, at: message.at });
+    }
+  } catch (error) { return { ...empty, reason: `host messages unreadable: ${error instanceof Error ? error.message : String(error)}` }; }
+  const forwarded: Array<{ line: string; at: number }> = [];
+  try {
+    for (const session of managers) {
+      const message = messageText(session.id, 'first-user');
+      if (message) for (const line of forwardedLines(message.text)) forwarded.push({ line, at: message.at });
+    }
+  } catch (error) { return { ...empty, reason: `host messages unreadable: ${error instanceof Error ? error.message : String(error)}` }; }
+
+  const relayable = written.filter(line => line.kind !== 'misled');
+  const matched = relayable.filter(line => forwarded.some(f => f.line === line.line && f.at >= line.at && f.at - line.at <= FORWARD_WINDOW_MS));
+  const byKind: Record<string, number> = {};
+  for (const line of written) byKind[line.kind] = (byKind[line.kind] ?? 0) + 1;
+  return {
+    state: partial ? 'partial' : 'complete', ...(partial ? { reason: 'bounded or incomplete host reads' } : {}),
+    written: written.length, written_by_kind: byKind, sent_markers: sentMarkers, forwarded: forwarded.length, recorded, misled_ratings: misled,
+    forwarded_share_within_7_days: relayable.length ? matched.length / relayable.length : null,
+    examples: { written: written.slice(-5).map(l => l.line), not_forwarded: relayable.filter(l => !matched.includes(l)).slice(-5).map(l => l.line) },
+  };
+}

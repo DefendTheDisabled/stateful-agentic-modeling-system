@@ -29,6 +29,10 @@ export const FINDING_ARGS = {
   tool_calls: 'tool calls the item took',
 } as const;
 
+/** §9.5: the sams_status description's added sentence and the console_days argument (every agent sees these). */
+export const STATUS_CONSOLE_SENTENCE = "With console_days, returns instead a bounded read-only console of search, session-start currency and repair-queue figures, for reviewing SAMS's own health.";
+export const STATUS_CONSOLE_DAYS = 'Days of records the console covers, 1 to 42.';
+
 /** §9.5: the reply to an offer repair whose write kept the caller's attribution. */
 export const FINDING_CALLER_ATTRIBUTION_NOTE = "Recorded as a repair of the offered item, but its write carried your caller's on_behalf_of fields; make an offered item's write as your own work, without them.";
 

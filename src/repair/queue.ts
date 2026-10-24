@@ -16,6 +16,7 @@ import {
   COOL_DOWN_MS, STUCK_DEFERRALS, closureHolds, findingGeneration, parseNotes, recordState, type FindingNotes,
 } from './findings.js';
 import { OWNERSHIP_CUE, citingSentences, entryNumber, staleKey, unitRecordId, type StateClass } from './keys.js';
+import { once } from '../console/sql.js';
 
 export const REPORTS_LIMIT = 10;
 export const MAX_UNITS = 32;
@@ -52,7 +53,7 @@ const UNIT_COLUMNS = 'id, entry_id, type, section, content, compact_summary, inv
 
 function readRows(db: Database, ids: readonly string[]): Map<string, UnitRow> {
   if (!ids.length) return new Map();
-  const rows = db.query<UnitRow, string[]>(`SELECT ${UNIT_COLUMNS} FROM state_entries WHERE entry_id IN (${ids.map(() => '?').join(',')})`).all(...ids);
+  const rows = once(db).query<UnitRow, string[]>(`SELECT ${UNIT_COLUMNS} FROM state_entries WHERE entry_id IN (${ids.map(() => '?').join(',')})`).all(...ids);
   return new Map(rows.map(row => [row.entry_id, row]));
 }
 
@@ -75,7 +76,7 @@ export function buildQueue(db: Database, options: { now?: number; clock?: () => 
 
   // ── Stage 1: the harm stop, then eligible reports ──
   const harmCut = new Date(nowMs - HARM_WINDOW_MS).toISOString().replace('T', ' ').slice(0, 19);
-  const recent = db.query<{ notes: string | null }, [string]>(
+  const recent = once(db).query<{ notes: string | null }, [string]>(
     `SELECT notes FROM validation_findings WHERE finding_id >= 'cp104:' AND finding_id < 'cp104;' AND resolved_at >= ?`,
   ).all(harmCut);
   const wide = new Map<number, { entry: string; at: string }>();
@@ -88,7 +89,7 @@ export function buildQueue(db: Database, options: { now?: number; clock?: () => 
   }
   if (wide.size >= HARM_THRESHOLD) { result.suspended = [...wide.values()]; return finish(); }
 
-  const reportRows = db.query<{ finding_id: string; state_entry_id: number | null; detected_at: string; detected_by_agent: string | null; notes: string | null }, []>(
+  const reportRows = once(db).query<{ finding_id: string; state_entry_id: number | null; detected_at: string; detected_by_agent: string | null; notes: string | null }, []>(
     `SELECT finding_id, state_entry_id, detected_at, detected_by_agent, notes FROM validation_findings
       WHERE finding_id >= 'cp104:l1:' AND finding_id < 'cp104:l1;' AND disposition IN ('open', 'deferred')
       ORDER BY detected_at, id`,
@@ -107,7 +108,7 @@ export function buildQueue(db: Database, options: { now?: number; clock?: () => 
   const targetRows = new Map<number, UnitRow>();
   if (reports.length) {
     const pks = [...new Set(reports.map(row => row.state_entry_id).filter((id): id is number => id !== null))];
-    for (const row of db.query<UnitRow, number[]>(`SELECT ${UNIT_COLUMNS} FROM state_entries WHERE id IN (${pks.map(() => '?').join(',')})`).all(...pks)) targetRows.set(row.id, row);
+    for (const row of once(db).query<UnitRow, number[]>(`SELECT ${UNIT_COLUMNS} FROM state_entries WHERE id IN (${pks.map(() => '?').join(',')})`).all(...pks)) targetRows.set(row.id, row);
   }
   for (const row of reports) {
     const notes = parseNotes(row.notes)!;
@@ -125,7 +126,7 @@ export function buildQueue(db: Database, options: { now?: number; clock?: () => 
   if (stop()) { unknown('stopped'); return finish(); }
 
   // ── Stage 2: the latest sample's stale pointers ──
-  const parsed = parseStartFit(db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get(START_FIT_KEY)?.value);
+  const parsed = parseStartFit(once(db).query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get(START_FIT_KEY)?.value);
   const latest = parsed.state === 'ok' ? parsed.record.days.at(-1) ?? null : null;
   if (!latest) return finish();
   const pointers = samplePointers(latest);
@@ -169,7 +170,7 @@ export function buildQueue(db: Database, options: { now?: number; clock?: () => 
   let rowBudget = MAX_ROWS;
   interface KeyRow { finding_id: string; state_entry_id: number | null; notes: FindingNotes | null; unreadable: boolean }
   const byKey = new Map<string, { rows: KeyRow[]; capped: boolean }>();
-  const readKey = db.query<{ finding_id: string; state_entry_id: number | null; notes: string | null }, [string, string, number]>(
+  const readKey = once(db).query<{ finding_id: string; state_entry_id: number | null; notes: string | null }, [string, string, number]>(
     `SELECT finding_id, state_entry_id, notes FROM validation_findings WHERE finding_id >= ? AND finding_id < ? ORDER BY id DESC LIMIT ?`);
   for (const item of items) {
     if (byKey.has(item.key)) continue;
@@ -186,7 +187,7 @@ export function buildQueue(db: Database, options: { now?: number; clock?: () => 
   const recordedUnitPks = [...new Set([...byKey.values()].flatMap(entry => entry.rows.map(row => row.state_entry_id)).filter((id): id is number => id !== null))];
   const unitHeads = recordedUnitPks.length ? findReplacements(db, recordedUnitPks, { shouldStop: stop }) : new Map<number, Replacement>();
   const recordedRows = recordedUnitPks.length
-    ? new Map(db.query<{ id: number; entry_id: string; invalid_at: string | null }, number[]>(
+    ? new Map(once(db).query<{ id: number; entry_id: string; invalid_at: string | null }, number[]>(
       `SELECT id, entry_id, invalid_at FROM state_entries WHERE id IN (${recordedUnitPks.map(() => '?').join(',')})`).all(...recordedUnitPks).map(row => [row.id, row]))
     : new Map<number, { id: number; entry_id: string; invalid_at: string | null }>();
   const headOf = (pk: number): string | null | undefined => {
