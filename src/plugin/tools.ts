@@ -102,6 +102,8 @@ import { computeContentHash } from '../injection/anti-feedback.js';
 import { computeObservedRevision } from '../injection/revision.js';
 import { SAMS_SQL_MAINTENANCE_PERMISSION, SEARCH_RANKING_FAMILY, SESSION_SEARCH_MAX_RESULTS } from '../constants.js';
 import { rateRetrieval } from '../read/feedback.js';
+import { executeFinding, type FindingArgs } from '../repair/findings.js';
+import { FINDING_ARGS, FINDING_DESCRIPTION } from './finding-text.js';
 import { getStatus } from '../read/status.js';
 import { listOwnershipSource, type FederationRuntime } from './federation-selection.js';
 import {
@@ -109,6 +111,7 @@ import {
   EntrySupersededError,
   ProtectedEntryError,
   ValidationError,
+  FindingRefusedError,
   SqlSecurityError,
   SqlExecutionError,
   ContentEditError,
@@ -656,7 +659,8 @@ function isBusinessError(e: unknown): boolean {
     e instanceof ValidationError ||
     e instanceof SqlSecurityError ||
     e instanceof SqlExecutionError ||
-    e instanceof ContentEditError
+    e instanceof ContentEditError ||
+    e instanceof FindingRefusedError
   );
 }
 
@@ -668,6 +672,7 @@ export function serializeBusinessError(e: unknown): Record<string, unknown> {
   if (e instanceof ValidationError) return { error, code: 'VALIDATION', field: e.field };
   if (e instanceof SqlSecurityError) return { error, code: 'SQL_REFUSED', violation: e.violation };
   if (e instanceof SqlExecutionError) return { error, code: 'SQL_ERROR' };
+  if (e instanceof FindingRefusedError) return { error, code: 'FINDING_REFUSED' };
   if (e instanceof ContentEditError) {
     return {
       error, code: 'CONTENT_EDIT', problem: e.problem, edit: e.edit,
@@ -1083,6 +1088,40 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         if (isBusinessError(e)) {
           return JSON.stringify(serializeBusinessError(e));
         }
+        throw e;
+      }
+    },
+  };
+
+  // CP-stm-104 §3.6: the Search Console loop's record (state-manager only, through SAMS_WRITE_TOOLS).
+  tools.sams_finding = {
+    description: FINDING_DESCRIPTION,
+    args: {
+      action: z.enum(['record', 'resolve']).describe(FINDING_ARGS.action),
+      item: z.string().optional().describe(FINDING_ARGS.item),
+      kind: z.enum(['stale', 'unfindable']).optional().describe(FINDING_ARGS.kind),
+      entry_id: z.string().optional().describe(FINDING_ARGS.entry_id),
+      line: z.string().optional().describe(FINDING_ARGS.line),
+      reported_by_agent: z.string().optional().describe(FINDING_ARGS.reported_by_agent),
+      reported_by_session: z.string().optional().describe(FINDING_ARGS.reported_by_session),
+      forwarded_by: z.string().optional().describe(FINDING_ARGS.forwarded_by),
+      outcome: z.enum(['repaired', 'no_change', 'routed', 'deferred', 'owner_repaired', 'owner_no_change']).optional().describe(FINDING_ARGS.outcome),
+      diagnosis: z.enum(['stale_pointer', 'historical', 'matching', 'content', 'structural', 'no_defect', 'insufficient_evidence']).optional().describe(FINDING_ARGS.diagnosis),
+      reason: z.string().optional().describe(FINDING_ARGS.reason),
+      repaired_entry: z.string().optional().describe(FINDING_ARGS.repaired_entry),
+      trigger: z.enum(['notice', 'request']).optional().describe(FINDING_ARGS.trigger),
+      correction: z.string().optional().describe(FINDING_ARGS.correction),
+      caller_request: z.enum(['completed', 'not_completed', 'unknown']).optional().describe(FINDING_ARGS.caller_request),
+      tool_calls: z.number().int().nonnegative().optional().describe(FINDING_ARGS.tool_calls),
+    },
+    execute: async (args, ctx) => {
+      try {
+        const sessionContext = resolveSessionContext(deps, ctx);
+        const result = executeFinding(deps.db, args as FindingArgs,
+          { session_id: sessionContext.session_id, agent: sessionContext.agent_name ?? ctx.agent ?? 'state-manager' });
+        return JSON.stringify(result);
+      } catch (e: unknown) {
+        if (isBusinessError(e)) return JSON.stringify(serializeBusinessError(e));
         throw e;
       }
     },

@@ -1,0 +1,107 @@
+/**
+ * CP-stm-104 §9: the single home of every agent-visible string of the Search Console loop's state-manager surface —
+ * the sams_finding description and argument descriptions, its replies and refusals, the item notice and the
+ * suspension notice. Wording changes here pass G-TEXT and the reading checks (CP §10).
+ */
+
+export const FINDING_DESCRIPTION = [
+  "Record a SAMS check line a director forwarded, or your outcome for the item SAMS offered you or an earlier record. SAMS check lines and repair items are recorded only with this tool, not with sams_sql. Records let SAMS stop offering settled items and check that repairs reached later sessions; they never change an entry, so make any change with your write tools first. Only this project's entries are recorded: for another project's entry, record nothing, and correct it with target_project under the ordinary rules or report it to your director.",
+  "record: a forwarded stale or unfindable line, from its kind to its end without the list dash or the from-tag, with the agent and session that wrote it. When you settle it in this request, before or after recording it, give the outcome: repaired (diagnosis content, or stale_pointer or matching) when you corrected the entry through ordinary evolution, with repaired_entry if you superseded it; or no_change (no_defect, or insufficient_evidence when you read the report's source and it does not show the entry wrong). Settle a line when your request's mandate covers it; under a narrowed request, record it unsettled and SAMS offers it to a later session. A misled line arrives as a rating, not a record.",
+  "resolve: no_change (diagnosis historical, no_defect or insufficient_evidence); repaired (stale_pointer or matching: an in-place sams_update you made in this session fixed it, written as your own work, without your caller's on_behalf_of fields, when SAMS offered the item); routed (content, structural, or stale_pointer or matching on a working model; tell your director); deferred (with a reason; offered again after 72 hours). Give trigger notice when you took the item up from your instructions, or request when your caller asked for it. When a routed item's owner has since made the change, resolve it as owner_repaired with the entry that now carries it, or owner_no_change.",
+].join('\n');
+
+export const FINDING_ARGS = {
+  action: 'record or resolve',
+  item: 'the item as the offer or console names it',
+  kind: 'stale or unfindable',
+  entry_id: 'the entry the line is about',
+  line: 'the line from its kind to its end',
+  reported_by_agent: 'the agent that wrote the line',
+  reported_by_session: 'the session that wrote the line',
+  forwarded_by: "the director that forwarded it, if not the writer: its session ID and agent, as in your request's on_behalf_of fields",
+  outcome: 'as described above',
+  diagnosis: 'as described above',
+  reason: 'as described above; a reason always',
+  repaired_entry: "the entry now carrying the correction, when it is the target's successor",
+  trigger: 'notice: you took up the item SAMS offered in your instructions; request: your caller asked for this item',
+  correction: "the write that made the correction — the history_id an update returned, or the new entry's ID for a supersession or merge; required when more than one write qualifies",
+  caller_request: "completed, not_completed or unknown: the caller's request when you took up the item",
+  tool_calls: 'tool calls the item took',
+} as const;
+
+/** §9.5: the reply to an offer repair whose write kept the caller's attribution. */
+export const FINDING_CALLER_ATTRIBUTION_NOTE = "Recorded as a repair of the offered item, but its write carried your caller's on_behalf_of fields; make an offered item's write as your own work, without them.";
+
+/** §9.5: a refusal; `allowed` names the outcome and diagnosis pairs the item accepts. */
+export function findingRefusal(reason: string, allowed: string): string {
+  return `sams_finding refused: ${reason}. For this item it accepts: ${allowed}. SAMS check lines and repair items are recorded only with sams_finding.`;
+}
+
+/** §3.6: the capacity refusal. */
+export const FINDING_RECORD_FULL = 'record full';
+
+// ─── §9.4 the item notice ────────────────────────────────────────
+
+export const ITEM_NOTICE_OPENING = "## Item to check\n\nSAMS has one item that may need a small repair. Your request comes first: consider the item only when the request's work is done, before you report. Leave it when the request is read-only or urgent, when the caller explicitly limits you to its task (as Session-start model curation item 11 treats a Start fit notice), when your request superseded or rewrote the entry the item would change, or when it would take more than about 10K tokens of further reading or six tool calls. For this item alone, this notice is your authority to make the repair below under the ordinary write rules; make it as your own work, without your caller's on_behalf_of fields. If you already recorded an outcome for this item in this session, leave it.";
+
+export const ITEM_NOTICE_CLOSING = 'Record the outcome with sams_finding: action "resolve", trigger "notice", for the item named above. If you leave the item, record nothing; record a deferral only when you looked into it and want the reason kept.';
+
+export interface StalePointerBlock {
+  unit: string; type: string; tokens: number; version: number; cited: string; stateClass: string;
+  current: string | null; currentTokens: number | null; sentence: string; earlierRepairAt: string | null;
+  workingModel: boolean; status: boolean; checked: boolean; summaryField: boolean;
+}
+
+export function stalePointerBlock(b: StalePointerBlock): string {
+  const retired = b.current === null;
+  const lines = [
+    `${b.unit} (${b.type}, about ${b.tokens} tokens, version ${b.version}) cites ${b.cited}, now ${b.stateClass}${b.current ? `; its current successor is ${b.current}${b.currentTokens !== null ? `, about ${b.currentTokens} tokens` : ''}` : ''}.`,
+    `Sentence: "${b.sentence}"`,
+  ];
+  if (b.earlierRepairAt) lines.push(`Earlier repair at ${b.earlierRepairAt}; the citation came back.`);
+  lines.push('', `Read ${b.unit}${b.current ? ` and ${b.current}` : ''}. Does the sentence rely on ${b.cited} as current authority — an owner or a governing decision?`);
+  lines.push('- no_change, diagnosis historical: no; it records history, grounds, lineage or a state as of a date, and the citation stays valid;');
+  if (!b.workingModel && !retired) {
+    const tool = b.summaryField
+      ? `sams_update compact_summary${b.status ? ' (a citation-only change is not a material status change)' : ''}`
+      : `sams_update content_edits${b.status ? ' (a citation-only change is not a material status change)' : ''}, passing the unit's current compact_summary in the same call (with that citation changed if the summary carries it)`;
+    lines.push(`- repaired, diagnosis stale_pointer: yes, and ${b.current} states that point. Change only that citation with ${tool}, or remove it where the sentence also names a stable owner, since a repoint into a fast-moving chain soon goes stale${b.checked ? `; re-check ${b.current} and advance the citation's checked time` : ''}. Its cascade review ends at this entry;`);
+  }
+  if (b.workingModel) lines.push(`- routed, diagnosis stale_pointer: yes, but ${b.unit} is a working model, whose content changes only by supersession;`);
+  lines.push('- routed, diagnosis content: yes, and the point itself may be out of date.');
+  return lines.join('\n');
+}
+
+export interface ReportedBlock { reporter: string; line: string; entry: string; type: string; tokens: number; workingModel: boolean; status: boolean }
+
+export function reportedStaleBlock(b: ReportedBlock): string {
+  const lines = [
+    `${b.reporter} reported "${b.line}" about ${b.entry} (${b.type}, about ${b.tokens} tokens). Read ${b.entry} and the report's source.`,
+    '- no_change, diagnosis no_defect: the entry still holds, or records a state as of a date;',
+    '- no_change, diagnosis insufficient_evidence: you read the source and it does not show the entry wrong;',
+  ];
+  if (!b.workingModel) lines.push(`- repaired, diagnosis stale_pointer: only a citation of a replaced entry is out of date; change only that citation with sams_update content_edits${b.status ? ' (a citation-only change is not a material status change)' : ''}, passing the entry's current compact_summary in the same call (with that citation changed if the summary carries it);`);
+  else lines.push(`- routed, diagnosis stale_pointer: only a citation is out of date, but ${b.entry} is a working model;`);
+  lines.push("- routed, diagnosis content: the claim itself is out of date; name the report's source to your director.");
+  return lines.join('\n');
+}
+
+export function reportedUnfindableBlock(b: ReportedBlock): string {
+  const lines = [
+    `${b.reporter} reported "${b.line}" about ${b.entry} (${b.type}). Word search reads the title, content, section and tags, not the summary.`,
+    '- no_change, diagnosis no_defect: that query should not find it;',
+  ];
+  if (!b.workingModel) lines.push('- repaired, diagnosis matching: its words are missing from the title or tags, or they claim more than it covers; edit the title or add tags with sams_update, keeping the existing ones;');
+  else lines.push('- repaired, diagnosis matching: add the missing words as tags with sams_update, keeping the existing ones; routed, diagnosis matching: its title needs changing.');
+  return lines.join('\n');
+}
+
+export function itemNotice(item: string, block: string): string {
+  return `${ITEM_NOTICE_OPENING}\n\nItem ${item}\n${block}\n\n${ITEM_NOTICE_CLOSING}`;
+}
+
+/** §9.4: the suspension notice, in the item notice's place while the harm stop holds. */
+export function suspensionNotice(writes: Array<{ entry: string; at: string }>): string {
+  const list = writes.map(write => `${write.entry} at ${write.at}`).join('; ');
+  return `## Repair offers suspended\n\nSAMS has suspended repair offers in this project: ${writes.length} writes for items in the last 14 days changed text beyond their item or superseded its entry (${list}). Tell your director in your report.`;
+}

@@ -15,6 +15,7 @@ export const SAMS_WRITE_TOOLS = [
   'sams_merge',
   'sams_sql',
   'sams_rate_retrieval',
+  'sams_finding',
 ] as const;
 
 /** Permission key for the sams_sql maintenance sub-mode (§5.1, CP-052 redesign, DD-2b).

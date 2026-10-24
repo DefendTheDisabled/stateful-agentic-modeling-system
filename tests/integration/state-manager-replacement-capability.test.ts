@@ -1092,7 +1092,7 @@ describe('historical CP-061 state-manager replacement capability evidence', () =
     const sams = createSamsFixture(root, 'ses-rc-registration');
     try {
       expect(Object.keys(sams.tools).sort()).toEqual([
-        'file_search', 'sams_get_state', 'sams_merge', 'sams_rate_retrieval',
+        'file_search', 'sams_finding', 'sams_get_state', 'sams_merge', 'sams_rate_retrieval',
         'sams_search', 'sams_sql', 'sams_status', 'sams_supersede', 'sams_update', 'sams_write',
         'session_info', 'session_list', 'session_read', 'session_search',
       ]);
