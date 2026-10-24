@@ -328,6 +328,63 @@ CREATE INDEX IF NOT EXISTS idx_session_msg_embed_status ON session_message_embed
     WHERE embedding_status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_session_msg_session ON session_message_embeddings(session_id);`;
 
+/**
+ * CP-stm-094 E2: one row per indexed session. A nonnull `directory_key` is this database's
+ * admitted-own certificate (and its provenance); a row with null key is classified but withheld;
+ * no row means awaiting classification. `source_key` names the session store whose text the
+ * index holds (null only for an unresolved legacy source). UNIQUE data: backups keep it, and
+ * B1's index re-creation leaves it in place. Shared by CORE_DDL (fresh) and migration 16.
+ */
+export const SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION = 16;
+export const SESSION_INDEX_DIRECTORIES_MIGRATION_NAME = 'cp094_session_index_directories';
+
+/**
+ * Whether this database ran CP-stm-094 E's catalog migration, by version AND name: `applied`
+ * (stamped 16 as `cp094_session_index_directories`), `absent` (no stamp 16), or `foreign` (16
+ * stamped by another migration - not E, whatever the max version says). Read-only; a database
+ * without `schema_migrations` is `absent`.
+ */
+export function sessionScopeMigrationStamp(db: Database): 'applied' | 'absent' | 'foreign' {
+  const stamp = sessionScopeSlotStamp(db);
+  if (!stamp) return 'absent';
+  return stamp.name === SESSION_INDEX_DIRECTORIES_MIGRATION_NAME ? 'applied' : 'foreign';
+}
+
+/** The `schema_migrations` row at version 16 (name and applied time), or null. Read-only. */
+export function sessionScopeSlotStamp(db: Database): { name: string; applied_at: string | null } | null {
+  const statement = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'");
+  let hasTable: boolean;
+  try { hasTable = statement.get() !== null; } finally { statement.finalize(); }
+  if (!hasTable) return null;
+  const stamp = db.prepare('SELECT name, applied_at FROM schema_migrations WHERE version = ?');
+  try {
+    return (stamp.get(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION) as { name: string; applied_at: string | null } | null) ?? null;
+  } finally { stamp.finalize(); }
+}
+
+/**
+ * The refusal for a version-16 stamp another migration made (CP-stm-094 audit M-E5/S-E3): what
+ * happened, how to identify the owner, and the safe ways out - never editing the stamp.
+ */
+export function sessionScopeSlotConflictMessage(stamp: { name: string; applied_at: string | null }): string {
+  return `MIGRATION_SLOT_CONFLICT: schema version ${SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION} of this project database is `
+    + `stamped '${stamp.name}' (applied ${stamp.applied_at ?? 'at an unrecorded time'} UTC), but this build defines that version `
+    + `as '${SESSION_INDEX_DIRECTORIES_MIGRATION_NAME}'. Nothing was changed. The stamp's name identifies the build that `
+    + `owns the slot: its prefix names the change proposal (for example 'cp093_...' is CP-stm-093), and that build's `
+    + `src/core/migrations.ts lists the name. Safe ways out: open this project with that build; or close every window `
+    + `of the project and restore its database from a backup taken before that build first opened it (the backup `
+    + `date must be before the applied time above; see /sams-backup-restore). Do not rename or delete schema_migrations `
+    + `rows: the stamp records changes the other build made, and editing it hides them. If neither way out is `
+    + `available, stop and ask the project's lead.`;
+}
+
+export const SESSION_INDEX_DIRECTORIES_DDL = `CREATE TABLE IF NOT EXISTS session_index_directories (
+    session_id TEXT PRIMARY KEY,
+    directory_key TEXT,
+    source_key TEXT,
+    CHECK (directory_key IS NULL OR source_key IS NOT NULL)
+) STRICT;`;
+
 const SESSION_CONTENT_FTS_DDL = `CREATE VIRTUAL TABLE IF NOT EXISTS session_content_fts USING fts5(
     session_id UNINDEXED,
     message_id UNINDEXED,
@@ -832,6 +889,9 @@ ${SESSION_MESSAGE_EMBEDDINGS_DDL}
 -- session_id, message_id, chunk_index are UNINDEXED (stored for joining, not searchable).
 -- Only content is FTS-indexed. Rowids correspond to session_message_embeddings.id.
 ${SESSION_CONTENT_FTS_DDL}
+
+-- CP-stm-094 E2: admitted-own certificates and producing sources of indexed sessions (unique data).
+${SESSION_INDEX_DIRECTORIES_DDL}
 `;
 
 /**
@@ -965,8 +1025,10 @@ export interface EnsureIndexTablesResult {
    * missing but its retained vector table needs sqlite-vec, absent here; nothing was created.
    * `raced`: missing at the check, present under the lock (another window rebuilt it).
    * `failed`: the transaction failed (e.g. the write lock stayed busy); nothing changed.
+   * `refused`: version 16 is stamped by another migration (CP-stm-094 audit M-E5); nothing was
+   * dropped, deleted or reset, and the migration runner refuses the same slot.
    */
-  outcome: 'present' | 'fresh' | 'recreated' | 'deferred' | 'raced' | 'failed';
+  outcome: 'present' | 'fresh' | 'recreated' | 'deferred' | 'raced' | 'failed' | 'refused';
   created: string[];
   /** Tables of an index left uncreated: its vector table exists and sqlite-vec is not loaded. */
   deferred: string[];
@@ -1016,18 +1078,35 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
   const result = empty();
   const present = (): Set<string> => new Set(db.query<{ name: string }, []>(
     `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (
-       'schema_migrations', 'vector_attribution',
+       'schema_migrations', 'vector_attribution', 'session_index_directories',
        'session_message_embeddings', 'session_content_fts', 'project_file_manifest', 'project_files',
        'project_files_fts', 'vec_session_messages', 'vec_project_files')`,
   ).all().map(row => row.name));
   const incomplete = (names: Set<string>, unit: IndexUnit): boolean => unit.tables.some(table => !names.has(table));
+  // CP-stm-094 E3.5: a database stamped with the catalog migration whose catalog table is gone gets
+  // an empty one back (its sessions are then reclassified); chunks and vector ownership stay. The
+  // stamp counts only under its own NAME: version 16 stamped by another migration is not E's, and
+  // the migration runner refuses that slot (sessionScopeMigrationStamp).
+  const catalogMissing = (names: Set<string>): boolean => !names.has('session_index_directories')
+    && sessionScopeMigrationStamp(db) === 'applied';
   const failed = (err: unknown): EnsureIndexTablesResult =>
     ({ ...empty(), outcome: 'failed', error: err instanceof Error ? err.message : String(err) });
+  // CP-stm-094 audit M-E5: this runs BEFORE the migrations, which refuse a foreign stamp at 16.
+  // Refuse here first - before any drop, delete or cursor reset - so a database another build
+  // migrated is left exactly as it was; the check is repeated under the write lock below.
+  const foreignStamp = (): EnsureIndexTablesResult | null => {
+    const stamp = sessionScopeSlotStamp(db);
+    return stamp && stamp.name !== SESSION_INDEX_DIRECTORIES_MIGRATION_NAME
+      ? { ...empty(), outcome: 'refused', error: sessionScopeSlotConflictMessage(stamp) }
+      : null;
+  };
 
   try {
     const seen = present();
     if (!seen.has('schema_migrations')) return { ...result, outcome: 'fresh' };
-    if (!INDEX_UNITS.some(unit => incomplete(seen, unit))) return result;
+    const refused = foreignStamp();
+    if (refused) return refused;
+    if (!INDEX_UNITS.some(unit => incomplete(seen, unit)) && !catalogMissing(seen)) return result;
     options.beforeLock?.();
     db.exec('BEGIN IMMEDIATE');
   } catch (err) {
@@ -1035,11 +1114,21 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
   }
 
   try {
+    const refusedUnderLock = foreignStamp();
+    if (refusedUnderLock) {
+      db.exec('ROLLBACK');
+      return refusedUnderLock;
+    }
     const names = present();
     const pending = INDEX_UNITS.filter(unit => incomplete(names, unit));
-    if (pending.length === 0) {
+    const restoreCatalog = catalogMissing(names);
+    if (pending.length === 0 && !restoreCatalog) {
       db.exec('ROLLBACK');
       return { ...result, outcome: 'raced' };
+    }
+    if (restoreCatalog) {
+      db.exec(SESSION_INDEX_DIRECTORIES_DDL);
+      result.created.push('session_index_directories');
     }
     for (const unit of pending) {
       if (names.has(unit.vecTable) && !options.vecLoaded) {
@@ -1236,7 +1325,7 @@ const EXPECTED_TABLES = [
   'coactivation_pairs', 'transition_counts', 'session_agents', 'delegation_events',
   'retrieval_feedback', 'validation_findings', 'project_file_manifest', 'project_files',
   'schema_migrations', 'tool_write_log', 'session_message_embeddings',
-  'vector_attribution',
+  'vector_attribution', 'session_index_directories',
 ];
 
 const EXPECTED_FTS_TABLES = [

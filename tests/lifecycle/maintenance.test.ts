@@ -23,7 +23,7 @@ import {
   FRAGMENT_AVG_TOKEN_THRESHOLD,
   DEMOTION_TIMEOUT_DAYS,
 } from '../../src/constants.js';
-import { createOpenCodeTestDb, PROJECT_IDS, seedOpenCodeData } from '../session/session-test-helpers.js';
+import { createOpenCodeTestDb, PROJECT_IDS, seedOpenCodeData, testOwnership } from '../session/session-test-helpers.js';
 import { createSessionIndexRunner } from '../../src/session/session-index-run.js';
 import { createOwnerToken } from '../../src/core/single-flight-registry.js';
 
@@ -33,7 +33,7 @@ function makeSessionIndexRun(db: Database, sessionDb: Database) {
     samsDb: db,
     sessionDb,
     dbPath: `memory-maintenance-${crypto.randomUUID()}`,
-    projectId: PROJECT_IDS.MAIN,
+    ownership: testOwnership(),
     vecAvailable: false,
     embeddingProvider: null,
     owner: createOwnerToken('maintenance-test'),
@@ -358,7 +358,7 @@ describe('runProgrammaticMaintenance', () => {
     try {
       const result = await runProgrammaticMaintenance(db, 20, {
         sessionDb,
-        opencodeProjectId: PROJECT_IDS.MAIN,
+        sessionScopeReady: true,
         vecAvailable: false,
         budgetMs: 10_000,
       });
@@ -386,7 +386,7 @@ describe('runProgrammaticMaintenance', () => {
       try {
         expect(db.prepare('SELECT COUNT(*) AS n FROM session_message_embeddings').get()).toEqual({ n: 0 });
         const run = makeSessionIndexRun(db, sessionDb);
-        const result = await runProgrammaticMaintenance(db, 20, { sessionDb, opencodeProjectId: PROJECT_IDS.MAIN, vecAvailable: false, budgetMs: 10_000, startSessionIndexRun: run.start });
+        const result = await runProgrammaticMaintenance(db, 20, { sessionDb, sessionScopeReady: true, vecAvailable: false, budgetMs: 10_000, startSessionIndexRun: run.start });
         // CP-stm-086 D7: Task 5 starts the background run and returns; observe its work.
         await run.whenIdle();
         expect(result.tasks_run.includes('session_indexing_backfill:deferred_state_queue')).toBe(fixture.deferred);
@@ -412,7 +412,7 @@ describe('runProgrammaticMaintenance', () => {
     const sessionDb = createOpenCodeTestDb(); seedOpenCodeData(sessionDb);
     try {
       const run = makeSessionIndexRun(db, sessionDb);
-        const result = await runProgrammaticMaintenance(db, 20, { sessionDb, opencodeProjectId: PROJECT_IDS.MAIN, vecAvailable: false, budgetMs: 10_000, startSessionIndexRun: run.start });
+        const result = await runProgrammaticMaintenance(db, 20, { sessionDb, sessionScopeReady: true, vecAvailable: false, budgetMs: 10_000, startSessionIndexRun: run.start });
         // CP-stm-086 D7: Task 5 starts the background run and returns; observe its work.
         await run.whenIdle();
       expect(result.tasks_run).not.toContain('session_indexing_backfill:deferred_state_queue');
@@ -426,7 +426,7 @@ describe('runProgrammaticMaintenance', () => {
     const sessionDb = createOpenCodeTestDb(); seedOpenCodeData(sessionDb);
     try {
       const run = makeSessionIndexRun(db, sessionDb);
-        const result = await runProgrammaticMaintenance(db, 20, { sessionDb, opencodeProjectId: PROJECT_IDS.MAIN, vecAvailable: false, budgetMs: 10_000, startSessionIndexRun: run.start });
+        const result = await runProgrammaticMaintenance(db, 20, { sessionDb, sessionScopeReady: true, vecAvailable: false, budgetMs: 10_000, startSessionIndexRun: run.start });
         // CP-stm-086 D7: Task 5 starts the background run and returns; observe its work.
         await run.whenIdle();
       expect(result.tasks_run).not.toContain('session_indexing_backfill:deferred_state_queue');

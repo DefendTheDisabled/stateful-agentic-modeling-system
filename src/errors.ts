@@ -118,6 +118,64 @@ export class SAMSError extends Error {
   }
 }
 
+/** CP-stm-094 A: why an explicitly selected federation workspace cannot be opened. */
+export type FederationRootProblem = 'missing_root' | 'root_not_directory' | 'root_unreadable' | 'marker_not_directory';
+
+/**
+ * CP-stm-094 A: the selected federation workspace is unusable. The opener never creates a
+ * missing workspace tree, so this is terminal for that selection: no other root is tried.
+ */
+export class FederationRootError extends SAMSError {
+  readonly problem: FederationRootProblem;
+  readonly root: string;
+
+  constructor(problem: FederationRootProblem, root: string, detail: string) {
+    super('FEDERATION_ROOT_UNAVAILABLE', `${detail} (${root})`);
+    this.name = 'FederationRootError';
+    this.problem = problem;
+    this.root = root;
+  }
+}
+
+/**
+ * CP-stm-094 A: an own-registration-dependent federation mutation while this window has no
+ * confirmed active registration (own UUID, active, at this path). Reads, local state and other
+ * targets are unaffected.
+ */
+export const FEDERATION_REGISTRATION_REQUIRED = 'FEDERATION_REGISTRATION_REQUIRED';
+
+/**
+ * CP-stm-094 D5: registration at a path whose current claim cannot be resolved automatically.
+ * `conflict` is the named refusal route (reserved/fixed claim, legacy identity without a UUID, or
+ * a claim the file at its path still carries); `deferred` means the identity evidence was
+ * unreadable/busy or changed under observation, and is retried later. Neither transfers links,
+ * rekeys a database or takes over a claim.
+ */
+export class FederationIdentityError extends SAMSError {
+  readonly disposition: 'conflict' | 'deferred';
+  readonly path: string;
+  readonly claimedId: string;
+  readonly requestingId: string;
+  readonly observedId: string | null;
+
+  constructor(
+    disposition: 'conflict' | 'deferred',
+    detail: { path: string; claimedId: string; requestingId: string; observedId: string | null; reason: string },
+  ) {
+    super(
+      disposition === 'conflict' ? 'FEDERATION_IDENTITY_CONFLICT' : 'FEDERATION_IDENTITY_DEFERRED',
+      `${detail.reason} (path ${detail.path}; registered ${detail.claimedId}; requesting ${detail.requestingId}`
+        + `; observed ${detail.observedId ?? 'none'})`,
+    );
+    this.name = 'FederationIdentityError';
+    this.disposition = disposition;
+    this.path = detail.path;
+    this.claimedId = detail.claimedId;
+    this.requestingId = detail.requestingId;
+    this.observedId = detail.observedId;
+  }
+}
+
 /** A validated statement failed at SQLite execution, not at a policy boundary. */
 export class SqlExecutionError extends Error {
   constructor(message: string) {

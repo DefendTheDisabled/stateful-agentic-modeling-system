@@ -1480,6 +1480,19 @@ export type SessionIndexRunHealth = 'unknown' | {
   /** Normal partial-run scope, not an anomaly or a reconstruction of an earlier full run. */
   observation?: string;
 };
+/** CP-stm-094 E: the session-history scope reported by sams_status (counts only, no store addresses). */
+export type SessionScopeStatus =
+  | { catalog: 'missing' | 'incompatible' }
+  | { catalog: 'unknown'; error: string }
+  | {
+    catalog: 'present';
+    own_sessions: number;
+    withheld_sessions: number;
+    source_absent_legacy_sessions: number;
+    unclassified_sessions: number;
+    progress: Record<string, unknown> | 'no record' | 'unknown';
+  };
+
 export interface ProjectStatusReport {
   identity: { name: string; uuid: string | null; path: string; registry_match: unknown };
   state_entries: { by_embedding_status: Record<string, number>; complete_without_vector: number | 'unknown'; vector_error?: string;
@@ -1494,6 +1507,8 @@ export interface ProjectStatusReport {
      * written only by full runs), so a later cleanup-only run cannot hide its failure.
      */
     last_full_run: SessionIndexRunHealth;
+    /** CP-stm-094 E: own/withheld/source-absent/unclassified session counts and classification progress. */
+    scope?: SessionScopeStatus;
   };
   /**
    * CP-stm-086 B1: the last time startup re-created (or deferred) the regenerable index tables
@@ -1508,6 +1523,12 @@ export interface ProjectStatusReport {
   curation: CurationReport;
   embedding_service?: 'unknown' | { available: boolean; reason?: string; since?: string };
   session_pipeline?: unknown;
+  /**
+   * CP-stm-094 A (local project only): the selected federation (`selected`, `disabled`,
+   * `unconfigured` or `unavailable`) and this project's registration binding/refresh facts, or
+   * 'unknown' when no live record was supplied. Bounded descriptors only, never handles.
+   */
+  federation?: 'unknown' | Record<string, unknown>;
   /** CP-stm-087: observed search ranking, word-match index and search/fetch observation state (unknown is not zero). */
   search?: Record<string, unknown>;
   anomalies: string[];
@@ -1570,6 +1591,8 @@ export interface ProjectRegistration {
   entry_count: number;
   last_accessed: string | null;
   active: boolean;
+  /** CP-stm-094 D: first observed unavailability in the current absence episode (UTC), or null. */
+  missing_since: string | null;
 }
 
 // ─── Schema Status ──────────────────────────────────────────

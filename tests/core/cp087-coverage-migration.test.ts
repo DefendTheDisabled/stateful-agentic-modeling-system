@@ -58,7 +58,7 @@ describe('CP-087 migrations 14/15 on a pre-CP-087 database', () => {
     db.exec('DROP VIEW search_cov_posting');
     const again = runMigrations(db);
     expect(again.success).toBe(true);
-    expect(stamps(db).slice(-2)).toEqual([14, 15]);
+    expect(stamps(db).filter(v => v >= 14)).toEqual([14, 15, 16]); // CP-stm-094 E's 16 re-applies idempotently after them
     expect(coverageStoreCondition(db, true)).toEqual({ state: 'usable', pending: 4 });
   });
 

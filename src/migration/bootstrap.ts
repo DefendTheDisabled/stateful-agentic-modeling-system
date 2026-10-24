@@ -139,13 +139,18 @@ export async function bootstrapProject(
   const environment = options.environment ?? process.env;
   const workspaceRoot = options.workspaceRoot ?? environment.SAMS_WORKSPACE_ROOT ?? environment.SAMS_DTD_ROOT;
   if (workspaceRoot) {
+    // CP-stm-094 A4: this exported library helper keeps its explicit option/environment root
+    // contract, and receives the opener's guard: a missing workspace is not created (intentional
+    // provisioning creates its chosen workspace first). Optional federation never fails bootstrap.
+    let fedDb: Database | null = null;
     try {
-      const fedDb = openFederation(workspaceRoot);
+      fedDb = openFederation(workspaceRoot);
       registerProject(fedDb, projectId, absProjectPath, projectName);
-      fedDb.close();
       federationRegistered = true;
     } catch {
       // Federation registration is optional — don't fail bootstrap
+    } finally {
+      try { fedDb?.close(); } catch { /* optional federation */ }
     }
   }
 

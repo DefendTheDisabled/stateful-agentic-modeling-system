@@ -10,23 +10,57 @@
  */
 
 import { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, opendirSync, statSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { applyFederationPragmas, applyConnectionPragmas, loadExtensions } from './database.js';
 import { runMigrations } from './migrations.js';
-import { SAMSError, ValidationError } from '../errors.js';
+import { referenceTableDefinition, storedTableDefinition } from './table-definition.js';
+import {
+  FEDERATION_REGISTRATION_REQUIRED, FederationIdentityError, FederationRootError, SAMSError, ValidationError,
+  type FederationRootProblem,
+} from '../errors.js';
+import { DEV_REGISTRY_PROJECT_ID } from '../constants.js';
 import type { ProjectRegistration, RegistryEntryType } from '../types.js';
 
-/** Federation DDL — Based on Appendix A (CP-028) */
-const FEDERATION_DDL = `
-CREATE TABLE IF NOT EXISTS projects (
+/**
+ * The `projects` table (CP-028; CP-stm-094 D). A current path CLAIM is unique only among active
+ * rows (`idx_projects_active_path`, created by {@link ensureFederationProjectsShape}); inactive
+ * rows keep their address and links without monopolizing the path. `missing_since` is the first
+ * observed unavailability in the current absence episode, not the disconnection time.
+ */
+function projectsTableSql(name: string, ifNotExists: boolean): string {
+  return `CREATE TABLE ${ifNotExists ? 'IF NOT EXISTS ' : ''}${name} (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL,
+    db_relative TEXT NOT NULL DEFAULT '.state/sams.db', git_remote TEXT,
+    git_common_dir TEXT, schema_version INTEGER DEFAULT 1,
+    entry_count INTEGER DEFAULT 0, last_accessed TEXT, last_synced TEXT,
+    state_summary TEXT, active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    missing_since TEXT
+) STRICT;`;
+}
+
+/** The pre-CP-stm-094 `projects` shape (unchanged since v0.21.2): the only rebuild source. */
+const LEGACY_PROJECTS_SQL = `CREATE TABLE projects (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE,
     db_relative TEXT NOT NULL DEFAULT '.state/sams.db', git_remote TEXT,
     git_common_dir TEXT, schema_version INTEGER DEFAULT 1,
     entry_count INTEGER DEFAULT 0, last_accessed TEXT, last_synced TEXT,
     state_summary TEXT, active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
-) STRICT;
+) STRICT;`;
+
+const LEGACY_PROJECT_COLUMNS = [
+  'id', 'name', 'path', 'db_relative', 'git_remote', 'git_common_dir', 'schema_version',
+  'entry_count', 'last_accessed', 'last_synced', 'state_summary', 'active', 'created_at',
+] as const;
+
+const PROJECTS_ACTIVE_INDEX_SQL = 'CREATE INDEX IF NOT EXISTS idx_projects_active ON projects(active, last_accessed DESC)';
+const PROJECTS_ACTIVE_PATH_INDEX_SQL = 'CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_active_path ON projects(path) WHERE active = 1';
+
+/** Federation DDL — Based on Appendix A (CP-028) */
+const FEDERATION_DDL = `
+${projectsTableSql('projects', true)}
 
 CREATE TABLE IF NOT EXISTS project_groups (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
@@ -120,21 +154,428 @@ CREATE INDEX IF NOT EXISTS idx_path_history_project ON path_history(project_id);
 `;
 
 /**
- * Open or create the federation database at {WORKSPACE_ROOT}/.sams/federation.db
- * Creates the .sams/ directory if it doesn't exist.
+ * CP-stm-094 A: whether a selected workspace root is an existing, readable directory.
+ * Returns null when it is, otherwise the problem and a bounded detail.
  */
-export function openFederation(workspaceRoot: string): Database {
+export function checkWorkspaceDirectory(root: string): { problem: FederationRootProblem; detail: string } | null {
+  let stats;
+  try { stats = statSync(root); } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { problem: 'missing_root', detail: 'Workspace directory does not exist' };
+    return { problem: 'root_unreadable', detail: `Workspace directory is not accessible (${code ?? 'unknown error'})` };
+  }
+  if (!stats.isDirectory()) return { problem: 'root_not_directory', detail: 'Workspace path is not a directory' };
+  try { opendirSync(root).closeSync(); } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    return { problem: 'root_unreadable', detail: `Workspace directory is not readable (${code ?? 'unknown error'})` };
+  }
+  return null;
+}
+
+/**
+ * Open or create the federation database at {WORKSPACE_ROOT}/.sams/federation.db.
+ *
+ * CP-stm-094 A: the workspace must already exist as a directory. `.sams` is created
+ * NON-recursively inside it, so a workspace removed or renamed after validation is never
+ * recreated (the creating opener once rebuilt a renamed workspace's tree with an empty ledger).
+ * Another opener's concurrent creation (`EEXIST`) is accepted once it is confirmed to be a
+ * directory. Database creation inside an existing workspace is unchanged. Failures throw
+ * {@link FederationRootError} (or the SQLite error) and leave no handle open.
+ */
+export function openFederation(
+  workspaceRoot: string,
+  /**
+   * Test seams: `afterValidation` runs between validation and creation, to exercise the open race
+   * deterministically; `migration` reaches the CP-stm-094 D projects rebuild.
+   */
+  seam?: { afterValidation?: () => void; migration?: ProjectsMigrationSeam },
+): Database {
+  const problem = checkWorkspaceDirectory(workspaceRoot);
+  if (problem) throw new FederationRootError(problem.problem, workspaceRoot, problem.detail);
+  seam?.afterValidation?.();
   const samsDir = join(workspaceRoot, '.sams');
-  if (!existsSync(samsDir)) {
-    mkdirSync(samsDir, { recursive: true });
+  try {
+    mkdirSync(samsDir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') {
+      throw new FederationRootError('missing_root', workspaceRoot, 'Workspace directory disappeared before .sams could be created');
+    }
+    if (code !== 'EEXIST') throw error;
+    let isDirectory: boolean;
+    try { isDirectory = statSync(samsDir).isDirectory(); } catch {
+      throw new FederationRootError('missing_root', workspaceRoot, 'Workspace .sams disappeared while opening');
+    }
+    if (!isDirectory) throw new FederationRootError('marker_not_directory', workspaceRoot, 'Workspace .sams exists but is not a directory');
   }
 
   const dbPath = join(samsDir, 'federation.db');
   const db = new Database(dbPath, { create: true });
-  applyFederationPragmas(db);
-  db.exec(FEDERATION_DDL);
-
+  try {
+    applyFederationPragmas(db);
+    db.exec(FEDERATION_DDL);
+    // CP-stm-094 D: one federation-only schema step (never the project runMigrations). A
+    // legacy ledger is rebuilt once; a current one is inspected only. Drift fails the open.
+    ensureFederationProjectsShape(db, seam?.migration);
+  } catch (error) {
+    try { db.close(); } catch { /* the open/initialization error is the one reported */ }
+    throw error;
+  }
   return db;
+}
+
+// ─── Projects table shape and its one-time rebuild (CP-stm-094 D) ─────
+
+/** Test seams for the legacy rebuild: each runs inside its transaction and may throw. */
+export interface ProjectsMigrationSeam {
+  afterCopy?: (db: Database) => void;
+  afterDrop?: (db: Database) => void;
+  beforeCommit?: (db: Database) => void;
+}
+
+const REBUILD_TABLE = 'projects_cp094_rebuild';
+/** Tables whose foreign keys reference `projects` in the supported schema. */
+const KNOWN_PROJECT_REFERENCERS = ['cross_project_notifications', 'path_history', 'project_group_members'] as const;
+
+interface ColumnShape { name: string; type: string; notnull: number; dflt_value: string | null; pk: number; hidden: number }
+interface IndexShape { name: string; unique: number; origin: string; partial: number; columns: string[]; sql: string | null }
+
+function columnShapes(db: Database, table: string): ColumnShape[] {
+  return db.query<ColumnShape, [string]>(
+    'SELECT name, type, "notnull" AS "notnull", dflt_value, pk, hidden FROM pragma_table_xinfo(?) ORDER BY cid',
+  ).all(table);
+}
+
+function indexShapes(db: Database, table: string): IndexShape[] {
+  const list = db.query<{ name: string; unique: number; origin: string; partial: number }, [string]>(
+    'SELECT name, "unique" AS "unique", origin, partial FROM pragma_index_list(?)',
+  ).all(table);
+  return list.map(index => ({
+    ...index,
+    columns: db.query<{ name: string | null }, [string]>('SELECT name FROM pragma_index_info(?) ORDER BY seqno')
+      .all(index.name).map(column => column.name ?? ''),
+    sql: db.query<{ sql: string | null }, [string]>("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?")
+      .get(index.name)?.sql ?? null,
+  }));
+}
+
+let projectsReferenceShapes: { legacy: string; current: string } | null = null;
+
+/** Column shapes of the legacy and current DDL, read from SQLite itself rather than hand-copied. */
+function referenceShapes(): { legacy: string; current: string } {
+  if (projectsReferenceShapes) return projectsReferenceShapes;
+  const reference = new Database(':memory:');
+  try {
+    reference.exec(LEGACY_PROJECTS_SQL);
+    const legacy = JSON.stringify(columnShapes(reference, 'projects'));
+    reference.exec('DROP TABLE projects');
+    reference.exec(projectsTableSql('projects', false));
+    projectsReferenceShapes = { legacy, current: JSON.stringify(columnShapes(reference, 'projects')) };
+    return projectsReferenceShapes;
+  } finally { reference.close(); }
+}
+
+function normalizedSql(sql: string | null): string {
+  return (sql ?? '').replace(/\s+IF\s+NOT\s+EXISTS\s+/i, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+export type ProjectsShape =
+  | { kind: 'current'; activePathIndex: boolean }
+  | { kind: 'legacy' }
+  | { kind: 'drift'; detail: string };
+
+/** Classify the `projects` table by inspection only (no writes). */
+export function classifyProjectsShape(db: Database): ProjectsShape {
+  const table = db.query<{ sql: string | null }, []>(
+    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'projects'",
+  ).get();
+  if (!table?.sql) return { kind: 'drift', detail: 'projects table missing' };
+  if (!/\)\s*STRICT\s*;?\s*$/i.test(table.sql)) return { kind: 'drift', detail: 'projects table is not STRICT' };
+  const columns = JSON.stringify(columnShapes(db, 'projects'));
+  const indexes = indexShapes(db, 'projects');
+  const unconditionalPath = indexes.find(index => index.unique && !index.partial && index.columns.join(',') === 'path');
+  const reference = referenceShapes();
+  if (columns === reference.legacy) {
+    if (!unconditionalPath || unconditionalPath.origin !== 'u') {
+      return { kind: 'drift', detail: 'legacy columns without the legacy path constraint' };
+    }
+    // The rebuild re-creates the table from the current DDL, so anything the column/index pragmas
+    // do not show (CHECK, collation, an outbound foreign key, any other clause) would be dropped
+    // silently. Only the exact supported legacy definition is a rebuild source (audit M-D2).
+    const outbound = db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM pragma_foreign_key_list('projects')").get()?.count ?? 0;
+    if (outbound) return { kind: 'drift', detail: `projects declares ${outbound} foreign key reference(s) the supported legacy table does not` };
+    if (storedTableDefinition(db, 'projects') !== referenceTableDefinition(LEGACY_PROJECTS_SQL, 'projects')) {
+      return { kind: 'drift', detail: 'the projects definition differs from the supported legacy table (constraints, collations or other clauses)' };
+    }
+    return { kind: 'legacy' };
+  }
+  if (columns === reference.current) {
+    if (unconditionalPath) return { kind: 'drift', detail: 'unconditional path uniqueness on the current columns' };
+    const activePath = indexes.find(index => index.name === 'idx_projects_active_path');
+    if (activePath && normalizedSql(activePath.sql) !== normalizedSql(PROJECTS_ACTIVE_PATH_INDEX_SQL)) {
+      return { kind: 'drift', detail: 'idx_projects_active_path has an unexpected definition' };
+    }
+    return { kind: 'current', activePathIndex: Boolean(activePath) };
+  }
+  return { kind: 'drift', detail: 'unrecognized projects columns' };
+}
+
+/**
+ * Bring `projects` to the CP-stm-094 D shape: inspection on a current ledger (creating only the
+ * active-path index when absent); one transactional rebuild on the exact legacy shape. Unknown
+ * schema throws and leaves the ledger unchanged.
+ */
+export function ensureFederationProjectsShape(
+  db: Database,
+  seam?: ProjectsMigrationSeam,
+): 'current' | 'created_index' | 'migrated' {
+  const shape = classifyProjectsShape(db);
+  if (shape.kind === 'drift') {
+    throw new SAMSError('FEDERATION_SCHEMA_DRIFT',
+      `Federation projects table has an unsupported shape (${shape.detail}); it was left unchanged`);
+  }
+  if (shape.kind === 'current') {
+    if (shape.activePathIndex) return 'current';
+    db.exec(PROJECTS_ACTIVE_PATH_INDEX_SQL);
+    return 'created_index';
+  }
+  return migrateLegacyProjectsTable(db, seam);
+}
+
+function migrationAbort(detail: string): SAMSError {
+  return new SAMSError('FEDERATION_MIGRATION_ABORTED', `Federation projects migration aborted: ${detail}; the ledger is unchanged`);
+}
+
+/** Every protected table except `projects`, serialized row by row (rowid order). */
+function protectedTableImages(db: Database): Map<string, string> {
+  const tables = db.query<{ name: string }, [string]>(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('projects', ?) ORDER BY name",
+  ).all(REBUILD_TABLE);
+  const images = new Map<string, string>();
+  for (const { name } of tables) {
+    images.set(name, JSON.stringify(db.query(`SELECT rowid AS _rowid, * FROM "${name.replace(/"/g, '""')}" ORDER BY rowid`).all()));
+  }
+  return images;
+}
+
+function foreignKeyViolations(db: Database): string {
+  const rows = db.query<Record<string, unknown>, []>('PRAGMA foreign_key_check').all();
+  return JSON.stringify(rows.map(row => JSON.stringify(row)).sort());
+}
+
+/** Abort unless the legacy rebuild's preconditions hold (run inside the write transaction). */
+function assertRebuildPreconditions(db: Database): void {
+  const triggers = db.query<{ count: number }, []>(
+    "SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'projects'",
+  ).get()?.count ?? 0;
+  if (triggers) throw migrationAbort(`${triggers} trigger(s) on projects`);
+  const views = db.query<{ name: string; sql: string | null }, []>("SELECT name, sql FROM sqlite_master WHERE type = 'view'").all()
+    .filter(view => /\bprojects\b/i.test(view.sql ?? ''));
+  if (views.length) throw migrationAbort(`view(s) referencing projects: ${views.map(view => view.name).join(', ')}`);
+  if (db.query<{ name: string }, [string]>("SELECT name FROM sqlite_master WHERE name = ?").get(REBUILD_TABLE)) {
+    throw migrationAbort(`leftover ${REBUILD_TABLE}`);
+  }
+  const tables = db.query<{ name: string }, []>(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'projects'",
+  ).all();
+  const referencers = tables.filter(({ name }) => db.query<{ table: string }, [string]>(
+    'SELECT "table" AS "table" FROM pragma_foreign_key_list(?)',
+  ).all(name).some(fk => fk.table.toLowerCase() === 'projects')).map(({ name }) => name).sort();
+  const unknown = referencers.filter(name => !(KNOWN_PROJECT_REFERENCERS as readonly string[]).includes(name));
+  if (unknown.length) throw migrationAbort(`unknown table(s) referencing projects: ${unknown.join(', ')}`);
+  const indexes = indexShapes(db, 'projects');
+  for (const index of indexes) {
+    const expected = index.origin === 'pk'
+      || (index.origin === 'u' && index.columns.join(',') === 'path')
+      || (index.name === 'idx_projects_active' && index.columns.join(',') === 'active,last_accessed');
+    if (!expected) throw migrationAbort(`unexpected index ${index.name} on projects`);
+  }
+  const invalidActive = db.query<{ count: number }, []>(
+    'SELECT COUNT(*) AS count FROM projects WHERE active NOT IN (0, 1)',
+  ).get()?.count ?? 0;
+  if (invalidActive) throw migrationAbort(`${invalidActive} row(s) with an invalid active flag`);
+  const duplicateActive = db.query<{ count: number }, []>(
+    'SELECT COUNT(*) AS count FROM (SELECT path FROM projects WHERE active = 1 GROUP BY path HAVING COUNT(*) > 1)',
+  ).get()?.count ?? 0;
+  if (duplicateActive) throw migrationAbort(`${duplicateActive} duplicate active path claim(s)`);
+}
+
+/**
+ * The one-table rebuild (CP §3.D3). FK enforcement is disabled on THIS connection only, outside
+ * the transaction, and restored in `finally`; the transaction rechecks the shape (another opener
+ * may have migrated while this one waited), copies every row with its rowid, drops and renames,
+ * recreates both indexes, then proves every original cell, every other table and the foreign-key
+ * violation set unchanged before COMMIT. Any mismatch or seam failure rolls back.
+ */
+function migrateLegacyProjectsTable(db: Database, seam?: ProjectsMigrationSeam): 'current' | 'created_index' | 'migrated' {
+  if (db.inTransaction) throw migrationAbort('the connection is already inside a transaction');
+  const priorForeignKeys = db.query<{ foreign_keys: number }, []>('PRAGMA foreign_keys').get()?.foreign_keys ?? 0;
+  db.exec('PRAGMA foreign_keys = OFF');
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const recheck = classifyProjectsShape(db);
+      if (recheck.kind === 'current') {
+        // Another opener completed the rebuild while this one waited for the lock.
+        if (!recheck.activePathIndex) db.exec(PROJECTS_ACTIVE_PATH_INDEX_SQL);
+        db.exec('COMMIT');
+        return recheck.activePathIndex ? 'current' : 'created_index';
+      }
+      if (recheck.kind !== 'legacy') throw migrationAbort(`shape changed under the lock (${recheck.detail})`);
+      assertRebuildPreconditions(db);
+
+      const migrationTime = db.query<{ now: string }, []>("SELECT datetime('now') AS now").get()!.now;
+      const before = db.query<Record<string, unknown>, []>('SELECT rowid AS _rowid, * FROM projects ORDER BY rowid').all();
+      const protectedBefore = protectedTableImages(db);
+      const violationsBefore = foreignKeyViolations(db);
+
+      const columns = LEGACY_PROJECT_COLUMNS.join(', ');
+      db.exec(projectsTableSql(REBUILD_TABLE, false));
+      const copied = db.prepare(
+        `INSERT INTO ${REBUILD_TABLE} (rowid, ${columns}, missing_since)
+         SELECT rowid, ${columns}, CASE WHEN active = 0 THEN ? ELSE NULL END FROM projects ORDER BY rowid`,
+      ).run(migrationTime).changes;
+      if (copied !== before.length) throw migrationAbort(`copied ${copied} of ${before.length} rows`);
+      seam?.afterCopy?.(db);
+      db.exec('DROP TABLE projects');
+      seam?.afterDrop?.(db);
+      db.exec(`ALTER TABLE ${REBUILD_TABLE} RENAME TO projects`);
+      db.exec(PROJECTS_ACTIVE_INDEX_SQL);
+      db.exec(PROJECTS_ACTIVE_PATH_INDEX_SQL);
+
+      const after = db.query<Record<string, unknown>, []>('SELECT rowid AS _rowid, * FROM projects ORDER BY rowid').all();
+      if (after.length !== before.length) throw migrationAbort(`row count ${before.length} became ${after.length}`);
+      for (let i = 0; i < before.length; i++) {
+        const original = before[i];
+        const rebuilt = after[i];
+        if (!Object.is(original._rowid, rebuilt._rowid)) throw migrationAbort(`rowid order changed at ${String(original.id)}`);
+        for (const column of LEGACY_PROJECT_COLUMNS) {
+          if (!Object.is(original[column], rebuilt[column])) throw migrationAbort(`cell ${column} of ${String(original.id)} changed`);
+        }
+        const expectedClock = original.active === 0 ? migrationTime : null;
+        if (!Object.is(rebuilt.missing_since, expectedClock)) throw migrationAbort(`absence clock of ${String(original.id)} is wrong`);
+      }
+      const protectedAfter = protectedTableImages(db);
+      for (const [name, image] of protectedBefore) {
+        if (protectedAfter.get(name) !== image) throw migrationAbort(`protected table ${name} changed`);
+      }
+      if (protectedAfter.size !== protectedBefore.size) throw migrationAbort('protected table set changed');
+      if (foreignKeyViolations(db) !== violationsBefore) throw migrationAbort('foreign-key violations changed');
+      const final = classifyProjectsShape(db);
+      if (final.kind !== 'current' || !final.activePathIndex) throw migrationAbort('rebuilt table does not have the current shape');
+      if (storedTableDefinition(db, 'projects') !== referenceTableDefinition(projectsTableSql('projects', false), 'projects')) {
+        throw migrationAbort('rebuilt table definition differs from the current DDL');
+      }
+      try {
+        db.exec(
+          `INSERT INTO user_preferences (key, value) VALUES ('federation_backup_change_counter', '1')
+           ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`,
+        );
+      } catch { /* non-fatal - user_preferences may not exist in test DBs */ }
+      seam?.beforeCommit?.(db);
+      db.exec('COMMIT');
+      return 'migrated';
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* the transaction may already be gone */ }
+      throw error;
+    }
+  } finally {
+    db.exec(`PRAGMA foreign_keys = ${priorForeignKeys ? 'ON' : 'OFF'}`);
+  }
+}
+
+// ─── Identity evidence at a registered path (CP-stm-094 D5/D6) ─────
+
+/** Existence/size/mtime observation of a database file: an observation guard, not identity. */
+export interface FileFingerprint { size: number; mtimeMs: number }
+
+/**
+ * What one stat of a database path establishes (CP-stm-094 audit S-D1). Only a missing path
+ * (`ENOENT`, or `ENOTDIR` for a non-directory component) is `absent`; a path that exists but is
+ * not a regular file, or cannot be observed (access denied, I/O error), is `unknown` - never
+ * absence evidence for a claim replacement, deactivation or pruning.
+ */
+export type FileObservation =
+  | { state: 'absent' }
+  | { state: 'file'; fingerprint: FileFingerprint }
+  | { state: 'unknown'; detail: string };
+
+export function observeDatabaseFile(path: string): FileObservation {
+  let stats;
+  try {
+    stats = statSync(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { state: 'absent' };
+    return { state: 'unknown', detail: `the database path could not be observed (${code ?? 'unknown error'})` };
+  }
+  if (!stats.isFile()) return { state: 'unknown', detail: 'the database path exists but is not a regular file' };
+  return { state: 'file', fingerprint: { size: stats.size, mtimeMs: stats.mtimeMs } };
+}
+
+/** The fingerprint of a regular file at `path`; null when absent or not observable as a file. */
+export function fileFingerprint(path: string): FileFingerprint | null {
+  const observation = observeDatabaseFile(path);
+  return observation.state === 'file' ? observation.fingerprint : null;
+}
+
+function sameFingerprint(a: FileFingerprint | null, b: FileFingerprint | null): boolean {
+  if (!a || !b) return a === b;
+  return a.size === b.size && a.mtimeMs === b.mtimeMs;
+}
+
+/** Under the ledger lock (stat only): the path still shows exactly what was observed outside it. */
+function observationUnchanged(path: string, expected: FileFingerprint | null): boolean {
+  const now = observeDatabaseFile(path);
+  if (now.state === 'unknown') return false;
+  return sameFingerprint(now.state === 'file' ? now.fingerprint : null, expected);
+}
+
+/**
+ * What the database at a registered path says it is. `absent`: no file; `identity`: readable,
+ * with `id` = its project UUID, or the fixed registry ID when it carries only that marker, or
+ * null for legacy metadata without a UUID (`uuid`/`legacyId` keep the raw project_uuid and
+ * project_id); `unreadable`: its identity could not be read (busy, corrupt, not a SAMS
+ * database, not a regular file, or a path that could not be observed - `fingerprint` null).
+ */
+export type FederationIdentityEvidence =
+  | { state: 'absent'; fingerprint: null }
+  | { state: 'identity'; id: string | null; uuid: string | null; legacyId: string | null; fingerprint: FileFingerprint }
+  | { state: 'unreadable'; detail: string; fingerprint: FileFingerprint | null };
+
+export type FederationIdentityReader = (dbPath: string) => FederationIdentityEvidence;
+
+/**
+ * Read a project database's identity existing-only and read-only: no create, migrations,
+ * extensions or initialization, a short busy wait. Never called while the ledger lock is held.
+ */
+export function readProjectIdentity(dbPath: string): FederationIdentityEvidence {
+  const observation = observeDatabaseFile(dbPath);
+  if (observation.state === 'absent') return { state: 'absent', fingerprint: null };
+  if (observation.state === 'unknown') return { state: 'unreadable', detail: observation.detail, fingerprint: null };
+  const fingerprint = observation.fingerprint;
+  let db: Database | null = null;
+  try {
+    db = new Database(dbPath, { readonly: true });
+    db.exec('PRAGMA query_only = ON');
+    db.exec('PRAGMA busy_timeout = 250');
+    const rows = db.query<{ key: string; value: string }, []>(
+      "SELECT key, value FROM project_meta WHERE key IN ('project_uuid', 'project_id')",
+    ).all();
+    const uuid = rows.find(row => row.key === 'project_uuid')?.value?.trim() || null;
+    const legacyId = rows.find(row => row.key === 'project_id')?.value ?? null;
+    return {
+      state: 'identity',
+      id: uuid ?? (legacyId === DEV_REGISTRY_PROJECT_ID ? legacyId : null),
+      uuid,
+      legacyId,
+      fingerprint,
+    };
+  } catch (error) {
+    return { state: 'unreadable', detail: (error instanceof Error ? error.message : String(error)).slice(0, 200), fingerprint };
+  } finally {
+    try { db?.close(); } catch { /* read-only handle */ }
+  }
 }
 
 /** Agent reads never reach the initializer or fall back to the writable handle. */
@@ -188,36 +629,255 @@ export function registerProject(
   projectId: string,
   projectPath: string,
   projectName?: string,
+  /** CP-stm-094 D5 test seam: how identity evidence at a contested path is read. */
+  options?: { readIdentity?: FederationIdentityReader },
 ): void {
-  // Check if path has changed (rename/move detection — CP-028.08)
-  const existing = fed.query<{ path: string }, [string]>(
-    'SELECT path FROM projects WHERE id = ?'
-  ).get(projectId);
-
-  if (existing && existing.path !== projectPath) {
-    // Record path change in history
-    fed.prepare(
-      `INSERT INTO path_history (project_id, old_path, new_path) VALUES (?, ?, ?)`
-    ).run(projectId, existing.path, projectPath);
+  const readIdentity = options?.readIdentity ?? readProjectIdentity;
+  // CP-stm-094 D5: a different ACTIVE claim at this path is resolved from the identity verified
+  // at its actual file, read OUTSIDE the ledger lock; the transaction rechecks the observation and
+  // the claim, and a mismatch is reprobed once, then deferred.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const claim = fed.query<{ id: string; db_relative: string }, [string, string]>(
+      'SELECT id, db_relative FROM projects WHERE active = 1 AND path = ? AND id <> ?',
+    ).get(projectPath, projectId);
+    let resolution: ContradictedClaim | null = null;
+    if (claim) {
+      if (fed.inTransaction) {
+        throw new FederationIdentityError('deferred', {
+          path: projectPath, claimedId: claim.id, requestingId: projectId, observedId: null,
+          reason: 'A contested path claim needs identity evidence, which is never read inside a ledger transaction',
+        });
+      }
+      // The requesting registration's own database: its row's location, or the default for a new row.
+      const requesterDbRelative = fed.query<{ db_relative: string }, [string]>(
+        'SELECT db_relative FROM projects WHERE id = ?',
+      ).get(projectId)?.db_relative ?? DEFAULT_PROJECT_DB_RELATIVE;
+      resolution = resolveContestedClaim(claim, projectId, projectPath, requesterDbRelative, readIdentity);
+    }
+    if (applyRegistration(fed, projectId, projectPath, projectName, resolution) === 'applied') return;
   }
+  throw new FederationIdentityError('deferred', {
+    path: projectPath, claimedId: '(changing)', requestingId: projectId, observedId: null,
+    reason: 'The path claim or its identity evidence changed during registration twice; registration deferred',
+  });
+}
 
-  fed.query(
-    `INSERT INTO projects (id, name, path, created_at, last_accessed)
-     VALUES (?, ?, ?, datetime('now'), datetime('now'))
-     ON CONFLICT(id) DO UPDATE SET
-       name = excluded.name,
-       path = excluded.path,
-       active = 1,
-       last_accessed = datetime('now')`
-  ).run(projectId, projectName ?? projectId, projectPath);
+/** The `projects.db_relative` default: where a new registration's database is. */
+const DEFAULT_PROJECT_DB_RELATIVE = '.state/sams.db';
 
-  // CP-027 audit F1: Increment federation backup change counter
+interface ContradictedClaim {
+  claimId: string;
+  dbRelative: string;
+  dbPath: string;
+  fingerprint: FileFingerprint | null;
+  /** The requesting registration's database, verified to carry the requesting ID. */
+  verifiedPath: string;
+  verifiedFingerprint: FileFingerprint;
+}
+
+/**
+ * Decide a different active claim at the requesting project's path (CP §3.D5). Returns the claim
+ * to deactivate when the file at ITS path disproves it AND the requesting registration's own
+ * database verifiably carries the requesting ID; otherwise throws the typed refusal. Disproving
+ * the old claim does not prove the requester: a third identity, or no database, at the path
+ * never authorizes the requested ID (CP-stm-094 audit M-D1). A reserved claim is never overridden
+ * by an ordinary registration; a legacy identity without a UUID is ambiguity, not evidence;
+ * unreadable evidence defers and never authorizes a takeover.
+ */
+function resolveContestedClaim(
+  claim: { id: string; db_relative: string },
+  projectId: string,
+  projectPath: string,
+  requesterDbRelative: string,
+  readIdentity: FederationIdentityReader,
+): ContradictedClaim {
+  const detail = (observedId: string | null, reason: string) => ({
+    path: projectPath, claimedId: claim.id, requestingId: projectId, observedId, reason,
+  });
+  if (claim.id === DEV_REGISTRY_PROJECT_ID && projectId !== DEV_REGISTRY_PROJECT_ID) {
+    throw new FederationIdentityError('conflict', detail(null, 'The path is held by the reserved registry claim, which an ordinary registration cannot override'));
+  }
+  const dbPath = join(projectPath, claim.db_relative);
+  const evidence = readIdentity(dbPath);
+  if (evidence.state === 'unreadable') {
+    throw new FederationIdentityError('deferred', detail(null, `Identity at the claimed path is unreadable (${evidence.detail})`));
+  }
+  if (evidence.state === 'identity') {
+    if (evidence.id === claim.id) {
+      throw new FederationIdentityError('conflict', detail(evidence.id, 'The database at the claimed path still carries the registered project'));
+    }
+    if (evidence.id === null) {
+      throw new FederationIdentityError('conflict', detail(evidence.legacyId,
+        evidence.legacyId === claim.id
+          ? 'The database at the claimed path carries a legacy marker equal to the registered ID (ambiguous)'
+          : 'The database at the claimed path has legacy metadata without a project UUID (unresolvable)'));
+    }
+  }
+  // Absent, or a different verified identity: the claim's file no longer carries it. The
+  // replacement is bound to the identity verified for the REQUESTED registration.
+  const verifiedPath = join(projectPath, requesterDbRelative);
+  const requested = federationPathKey(verifiedPath) === federationPathKey(dbPath) ? evidence : readIdentity(verifiedPath);
+  if (requested.state === 'unreadable') {
+    throw new FederationIdentityError('deferred', detail(null, `Identity of the requesting project's database is unreadable (${requested.detail})`));
+  }
+  if (requested.state === 'absent') {
+    throw new FederationIdentityError('conflict', detail(null,
+      'The registered claim is disproved, but no database at the path carries the requesting project'));
+  }
+  if (requested.id !== projectId) {
+    throw new FederationIdentityError('conflict', detail(requested.id ?? requested.legacyId, requested.id === null
+      ? 'The database at the path has legacy metadata without a project UUID; it does not verify the requesting project'
+      : 'The database at the path carries another project, not the requesting one; a disproved claim does not authorize the requested ID'));
+  }
+  return {
+    claimId: claim.id, dbRelative: claim.db_relative, dbPath, fingerprint: evidence.fingerprint,
+    verifiedPath, verifiedFingerprint: requested.fingerprint,
+  };
+}
+
+/**
+ * The registration transaction (CP-stm-094 A: one short transaction; D: claim flip). Returns
+ * `retry` when the contradicted claim's observation or predicates changed, or a new active claim
+ * appeared at the path, so the caller reprobes outside the lock.
+ */
+function applyRegistration(
+  fed: Database,
+  projectId: string,
+  projectPath: string,
+  projectName: string | undefined,
+  resolution: ContradictedClaim | null,
+): 'applied' | 'retry' {
+  const ownTransaction = !fed.inTransaction;
+  if (ownTransaction) fed.exec('BEGIN IMMEDIATE');
+  const rollback = () => {
+    if (ownTransaction) { try { fed.exec('ROLLBACK'); } catch { /* no transaction left to roll back */ } }
+  };
   try {
-    fed.exec(
-      `INSERT INTO user_preferences (key, value) VALUES ('federation_backup_change_counter', '1')
-       ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`
-    );
-  } catch { /* non-fatal — user_preferences may not exist in test DBs */ }
+    if (resolution) {
+      // Stat only, never a foreign SQLite open, while the ledger lock is held: both the disproving
+      // and the verifying observation must be unchanged.
+      if (!observationUnchanged(resolution.dbPath, resolution.fingerprint)
+        || !observationUnchanged(resolution.verifiedPath, resolution.verifiedFingerprint)) { rollback(); return 'retry'; }
+      const deactivated = fed.prepare(
+        `UPDATE projects SET active = 0, missing_since = datetime('now')
+         WHERE id = ? AND active = 1 AND path = ? AND db_relative = ?`,
+      ).run(resolution.claimId, projectPath, resolution.dbRelative).changes;
+      if (deactivated !== 1) { rollback(); return 'retry'; }
+    }
+
+    // Check if path has changed (rename/move detection — CP-028.08)
+    const existing = fed.query<{ path: string }, [string]>(
+      'SELECT path FROM projects WHERE id = ?'
+    ).get(projectId);
+
+    if (existing && existing.path !== projectPath) {
+      // Record path change in history
+      fed.prepare(
+        `INSERT INTO path_history (project_id, old_path, new_path) VALUES (?, ?, ?)`
+      ).run(projectId, existing.path, projectPath);
+    }
+
+    // CP-stm-094 D1: successful registration/reactivation clears the absence clock.
+    fed.query(
+      `INSERT INTO projects (id, name, path, created_at, last_accessed)
+       VALUES (?, ?, ?, datetime('now'), datetime('now'))
+       ON CONFLICT(id) DO UPDATE SET
+         name = excluded.name,
+         path = excluded.path,
+         active = 1,
+         missing_since = NULL,
+         last_accessed = datetime('now')`
+    ).run(projectId, projectName ?? projectId, projectPath);
+
+    // CP-027 audit F1: Increment federation backup change counter
+    try {
+      fed.exec(
+        `INSERT INTO user_preferences (key, value) VALUES ('federation_backup_change_counter', '1')
+         ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`
+      );
+    } catch { /* non-fatal — user_preferences may not exist in test DBs */ }
+    if (ownTransaction) fed.exec('COMMIT');
+    return 'applied';
+  } catch (error) {
+    rollback();
+    // A new active claim appeared at the path after observation: reprobe it outside the lock.
+    if (ownTransaction && /UNIQUE constraint failed: projects\.path/i.test(error instanceof Error ? error.message : '')) return 'retry';
+    throw error;
+  }
+}
+
+// ─── Own-registration binding (CP-stm-094 A) ───────────────
+
+/**
+ * Lexical comparison key for a registered project path: absolute, separators unified, no
+ * trailing separator; ASCII case-folded on Windows. Not a realpath/alias identity.
+ */
+export function federationPathKey(path: string): string {
+  let key = resolve(path).replace(/[\\/]+/g, '/');
+  if (key.length > 1 && key.endsWith('/') && !/^[A-Za-z]:\/$/.test(key)) key = key.replace(/\/+$/, '');
+  return process.platform === 'win32' ? key.toLowerCase() : key;
+}
+
+/**
+ * A ledger fact, not a refresh result: `active` when the federation holds an active row with
+ * this project's UUID at this path; `absent` when the read succeeded and no such row exists;
+ * `unknown` when the read failed (not evidence of absence).
+ */
+export type OwnBindingFact = 'active' | 'absent' | 'unknown';
+
+/** The project a plugin federation handle acts for, bound by `plugin/index.ts`. */
+export interface FederationBindingGuard {
+  readonly projectId: string;
+  readonly projectPath: string;
+  /** Live-fact observer (the plugin's runtime record updates itself from each check). */
+  onFact?: (fact: OwnBindingFact) => void;
+}
+
+const federationBindingGuards = new WeakMap<Database, FederationBindingGuard>();
+
+/** Bind the own-registration guard to a plugin federation handle (CP-stm-094 A6). */
+export function bindFederationGuard(fed: Database, guard: FederationBindingGuard): void {
+  federationBindingGuards.set(fed, guard);
+}
+
+/** Read the own-binding ledger fact for a project at a path. Never throws. */
+export function readOwnBinding(fed: Database, projectId: string, projectPath: string): OwnBindingFact {
+  try {
+    const row = fed.query<{ path: string; active: number }, [string]>(
+      'SELECT path, active FROM projects WHERE id = ?',
+    ).get(projectId);
+    return row && row.active === 1 && federationPathKey(row.path) === federationPathKey(projectPath) ? 'active' : 'absent';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/**
+ * Whether an own-ID-dependent federation mutation may proceed on this handle. Rechecked live at
+ * each mutation: a failed refresh or a copied flag is never the authority. A handle with no bound
+ * guard (library callers, test fixtures) is unaffected.
+ */
+export function ownFederationBinding(fed: Database | null | undefined): { allowed: true } | { allowed: false; fact: OwnBindingFact } {
+  if (!fed) return { allowed: true };
+  const guard = federationBindingGuards.get(fed);
+  if (!guard) return { allowed: true };
+  const fact = readOwnBinding(fed, guard.projectId, guard.projectPath);
+  try { guard.onFact?.(fact); } catch { /* the observer cannot change the decision */ }
+  return fact === 'active' ? { allowed: true } : { allowed: false, fact };
+}
+
+/** Message for a refused own-registration-dependent mutation. */
+export function federationRegistrationRequiredMessage(operation: string, fact: OwnBindingFact): string {
+  return `${operation} refused: this window has not confirmed an active federation registration for this project at this path`
+    + ` (${fact === 'unknown' ? 'registration unreadable' : 'no active registration'}). Federation reads, local state and other targets continue.`;
+}
+
+/** Throw FEDERATION_REGISTRATION_REQUIRED unless the own binding is confirmed (CP-stm-094 A6). */
+export function requireOwnFederationBinding(fed: Database | null | undefined, operation: string): void {
+  const binding = ownFederationBinding(fed);
+  if (!binding.allowed) {
+    throw new SAMSError(FEDERATION_REGISTRATION_REQUIRED, federationRegistrationRequiredMessage(operation, binding.fact));
+  }
 }
 
 /**
@@ -226,7 +886,7 @@ export function registerProject(
 export function getRegisteredProjects(fed: Database): ProjectRegistration[] {
   const rows = fed.query<ProjectRegistration, []>(
     `SELECT id, name, path, db_relative, git_remote, schema_version,
-            entry_count, last_accessed, active
+            entry_count, last_accessed, active, missing_since
      FROM projects
      ORDER BY last_accessed DESC`
   ).all();
@@ -450,61 +1110,228 @@ export function resolveTargetProject(
 // ─── Orphaned Project Cleanup (CP-028.06) ──────────────────
 
 /**
- * Deactivate projects whose sams.db no longer exists on disk.
- * Called after registerProject() on each plugin init.
- * Sets active=0 for dead projects (30-day grace period before deletion).
+ * CP-stm-094 D4: the absence clock needs (re)starting — the row is active, its clock is null or
+ * unparseable, or the clock predates the last access (an old window reactivated it, or an old
+ * window deactivated it without a clock). Instants are compared with julianday, never lexically.
  */
-export function deactivateStaleProjects(fed: Database): number {
-  const projects = fed.query<{ id: string; path: string; db_relative: string }, []>(
-    'SELECT id, path, db_relative FROM projects WHERE active = 1'
-  ).all();
-  let deactivated = 0;
-  for (const p of projects) {
-    const dbPath = join(p.path, p.db_relative);
-    if (!existsSync(dbPath)) {
-      fed.prepare('UPDATE projects SET active = 0 WHERE id = ?').run(p.id);
-      deactivated++;
+const ABSENCE_CLOCK_STALE = `(active = 1 OR missing_since IS NULL OR julianday(missing_since) IS NULL
+  OR (julianday(last_accessed) IS NOT NULL AND julianday(missing_since) < julianday(last_accessed)))`;
+
+/**
+ * Deactivate projects whose sams.db no longer exists on disk, starting or refreshing the absence
+ * clock (CP-028.06; CP-stm-094 D1/D4). Called after registerProject() on each plugin init. Only
+ * cheap stats: no project database is opened. Only established absence counts; a path that
+ * cannot be observed, or is not a regular file, is left as it is (audit S-D1). One sourced UTC
+ * time per pass; an inactive row whose episode clock is still valid keeps it. Mere file presence
+ * reactivates nothing. Returns the number of rows that went from active to inactive.
+ */
+export function deactivateStaleProjects(fed: Database, options?: { now?: string }): number {
+  const absent = (p: { path: string; db_relative: string }) =>
+    observeDatabaseFile(join(p.path, p.db_relative)).state === 'absent';
+  const candidates = fed.query<{ id: string; path: string; db_relative: string; active: number }, []>(
+    `SELECT id, path, db_relative, active FROM projects WHERE ${ABSENCE_CLOCK_STALE}`,
+  ).all().filter(absent);
+  if (!candidates.length) return 0;
+  const ownTransaction = !fed.inTransaction;
+  if (ownTransaction) fed.exec('BEGIN IMMEDIATE');
+  try {
+    const now = options?.now ?? fed.query<{ now: string }, []>("SELECT datetime('now') AS now").get()!.now;
+    let changed = 0;
+    let deactivated = 0;
+    const update = fed.prepare(
+      `UPDATE projects SET active = 0, missing_since = ?
+       WHERE id = ? AND path = ? AND db_relative = ? AND ${ABSENCE_CLOCK_STALE}`,
+    );
+    for (const p of candidates) {
+      // Recheck (stat only) under the lock: a project that came back is not marked missing.
+      if (!absent(p)) continue;
+      const changes = update.run(now, p.id, p.path, p.db_relative).changes;
+      changed += changes;
+      if (changes && p.active === 1) deactivated++;
     }
+    // CP-027: Increment federation backup change counter if any row changed
+    if (changed > 0) {
+      try {
+        fed.exec(
+          `INSERT INTO user_preferences (key, value) VALUES ('federation_backup_change_counter', '1')
+           ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`
+        );
+      } catch { /* non-fatal */ }
+    }
+    if (ownTransaction) fed.exec('COMMIT');
+    return deactivated;
+  } catch (error) {
+    if (ownTransaction) { try { fed.exec('ROLLBACK'); } catch { /* none */ } }
+    throw error;
   }
-  // CP-027: Increment federation backup change counter if any projects deactivated
-  if (deactivated > 0) {
-    try {
-      fed.exec(
-        `INSERT INTO user_preferences (key, value) VALUES ('federation_backup_change_counter', '1')
-         ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`
-      );
-    } catch { /* non-fatal */ }
-  }
-  return deactivated;
 }
 
 /**
- * Delete projects that have been inactive (active=0) for >30 days.
- * Also cleans up associated notifications and path_history.
- * Called during Tier 1 maintenance.
+ * Any link that keeps a project row (CP §3.D7): group membership, notification sender/recipient,
+ * path history, or a registry association/origin naming the project by UUID or by the documented
+ * legacy name/path forms (case-insensitive, either separator) — conservatively.
  */
-export function pruneInactiveProjects(fed: Database): number {
-  const result = fed.prepare(`
-    DELETE FROM projects WHERE active = 0 AND last_accessed < datetime('now', '-30 days')
-  `).run();
-  // Clean up orphaned data for deleted projects
-  fed.exec(`
-    DELETE FROM cross_project_notifications
-    WHERE from_project_id NOT IN (SELECT id FROM projects)
-       OR to_project_id NOT IN (SELECT id FROM projects);
-    DELETE FROM path_history
-    WHERE project_id NOT IN (SELECT id FROM projects);
-  `);
-  // CP-027: Increment federation backup change counter if any projects pruned
-  if (result.changes > 0) {
-    try {
-      fed.exec(
-        `INSERT INTO user_preferences (key, value) VALUES ('federation_backup_change_counter', '1')
-         ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`
-      );
-    } catch { /* non-fatal */ }
+const PROJECT_LINKED = (p: string) => `(
+  EXISTS (SELECT 1 FROM project_group_members m WHERE m.project_id = ${p}.id)
+  OR EXISTS (SELECT 1 FROM cross_project_notifications n WHERE n.from_project_id = ${p}.id OR n.to_project_id = ${p}.id)
+  OR EXISTS (SELECT 1 FROM path_history h WHERE h.project_id = ${p}.id)
+  OR EXISTS (SELECT 1 FROM registry_project_associations a
+             WHERE lower(a.project_id) IN (lower(${p}.id), lower(${p}.name), lower(${p}.path), lower(replace(${p}.path, char(92), '/'))))
+  OR EXISTS (SELECT 1 FROM registry_entries r WHERE r.created_in_project IS NOT NULL
+             AND lower(r.created_in_project) IN (lower(${p}.id), lower(${p}.name), lower(${p}.path), lower(replace(${p}.path, char(92), '/'))))
+)`;
+
+/** Grace elapsed on a valid clock that is not older than the last access (CP §3.D6). */
+const PRUNE_CLOCK_ELIGIBLE = (p: string) => `(${p}.active = 0
+  AND julianday(${p}.missing_since) IS NOT NULL
+  AND julianday(?) - julianday(${p}.missing_since) > 30
+  AND (${p}.last_accessed IS NULL
+       OR (julianday(${p}.last_accessed) IS NOT NULL AND julianday(${p}.missing_since) >= julianday(${p}.last_accessed))))`;
+
+/** What a prune pass did and why it kept the rest. Counts are of this pass, not a census. */
+export interface FederationPruneReport {
+  pruned: string[];
+  /** Grace-eligible rows kept because something links to them. */
+  retainedLinked: number;
+  /** The database at the row's path still carries this project (it came back). */
+  retainedPresent: number;
+  /** Identity evidence unreadable or a legacy identity without a UUID: never a deletion ground. */
+  retainedUnverified: number;
+  /** Inactive rows whose clock or last access cannot be parsed: retained and reported. */
+  retainedInvalidClock: number;
+  /** Observation changed under the lock twice. */
+  deferred: number;
+  /** A table/trigger outside the supported schema references projects: nothing was pruned. */
+  blocked: string | null;
+}
+
+function unknownProjectDependency(fed: Database): string | null {
+  const triggers = fed.query<{ name: string }, []>(
+    "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'projects'",
+  ).all();
+  if (triggers.length) return `trigger(s) on projects: ${triggers.map(t => t.name).join(', ')}`;
+  const tables = fed.query<{ name: string }, []>(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'projects'",
+  ).all();
+  const unknown = tables.filter(({ name }) => !(KNOWN_PROJECT_REFERENCERS as readonly string[]).includes(name)
+    && fed.query<{ table: string }, [string]>('SELECT "table" AS "table" FROM pragma_foreign_key_list(?)').all(name)
+      .some(fk => fk.table.toLowerCase() === 'projects'));
+  return unknown.length ? `unknown table(s) referencing projects: ${unknown.map(t => t.name).join(', ')}` : null;
+}
+
+/**
+ * Delete unlinked registration metadata whose absence grace has elapsed (CP-028.06; CP-stm-094
+ * D6/D7). Linked rows are retained, never cascaded or orphan-swept. Absence or a different
+ * verified UUID at the row's path is gathered OUTSIDE the write lock; the deletion transaction
+ * rechecks the file observation (stat only) and every row/clock/link predicate. A changed
+ * observation is reprobed once, then deferred. Called during Tier 1 maintenance.
+ */
+export function pruneInactiveProjectsDetailed(
+  fed: Database,
+  options?: { now?: string; readIdentity?: FederationIdentityReader },
+): FederationPruneReport {
+  const report: FederationPruneReport = {
+    pruned: [], retainedLinked: 0, retainedPresent: 0, retainedUnverified: 0, retainedInvalidClock: 0, deferred: 0, blocked: null,
+  };
+  const blocked = unknownProjectDependency(fed);
+  if (blocked) { report.blocked = blocked; return report; }
+  const readIdentity = options?.readIdentity ?? readProjectIdentity;
+  const now = options?.now ?? fed.query<{ now: string }, []>("SELECT datetime('now') AS now").get()!.now;
+
+  report.retainedInvalidClock = fed.query<{ count: number }, []>(
+    `SELECT COUNT(*) AS count FROM projects WHERE active = 0 AND (julianday(missing_since) IS NULL
+       OR (last_accessed IS NOT NULL AND julianday(last_accessed) IS NULL))`,
+  ).get()?.count ?? 0;
+  const candidates = fed.query<{ id: string; path: string; db_relative: string; linked: number }, [string]>(
+    `SELECT id, path, db_relative, ${PROJECT_LINKED('projects')} AS linked FROM projects WHERE ${PRUNE_CLOCK_ELIGIBLE('projects')}`,
+  ).all(now);
+
+  type Eligible = { id: string; dbPath: string; fingerprint: FileFingerprint | null };
+  const probe = (candidate: { id: string; path: string; db_relative: string }): Eligible | 'present' | 'unverified' => {
+    const dbPath = join(candidate.path, candidate.db_relative);
+    const evidence = readIdentity(dbPath);
+    if (evidence.state === 'absent') return { id: candidate.id, dbPath, fingerprint: null };
+    if (evidence.state === 'unreadable' || evidence.id === null) return 'unverified';
+    if (evidence.id === candidate.id) return 'present';
+    return { id: candidate.id, dbPath, fingerprint: evidence.fingerprint };
+  };
+
+  let eligible: Eligible[] = [];
+  for (const candidate of candidates) {
+    if (candidate.linked) { report.retainedLinked++; continue; }
+    const outcome = probe(candidate);
+    if (outcome === 'present') report.retainedPresent++;
+    else if (outcome === 'unverified') report.retainedUnverified++;
+    else eligible.push(outcome);
   }
-  return result.changes;
+
+  const deleteOne = fed.prepare(
+    `DELETE FROM projects WHERE id = ? AND ${PRUNE_CLOCK_ELIGIBLE('projects')} AND NOT ${PROJECT_LINKED('projects')}`,
+  );
+  for (let attempt = 0; attempt < 2 && eligible.length; attempt++) {
+    const changedObservation: Eligible[] = [];
+    fed.exec('BEGIN IMMEDIATE');
+    try {
+      let deleted = 0;
+      for (const candidate of eligible) {
+        if (!observationUnchanged(candidate.dbPath, candidate.fingerprint)) { changedObservation.push(candidate); continue; }
+        // Re-registration, newer access or a new link since observation wins: zero changes.
+        const changes = deleteOne.run(candidate.id, now).changes;
+        if (changes) { report.pruned.push(candidate.id); deleted += changes; }
+      }
+      if (deleted > 0) {
+        try {
+          fed.exec(
+            `INSERT INTO user_preferences (key, value) VALUES ('federation_backup_change_counter', '1')
+             ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`
+          );
+        } catch { /* non-fatal */ }
+      }
+      fed.exec('COMMIT');
+    } catch (error) {
+      try { fed.exec('ROLLBACK'); } catch { /* none */ }
+      report.pruned = [];
+      throw error;
+    }
+    if (attempt === 1) { report.deferred += changedObservation.length; break; }
+    // One outside-lock reprobe of the changed observations.
+    eligible = [];
+    for (const candidate of changedObservation) {
+      const row = fed.query<{ id: string; path: string; db_relative: string }, [string]>(
+        'SELECT id, path, db_relative FROM projects WHERE id = ?',
+      ).get(candidate.id);
+      if (!row) continue;
+      const outcome = probe(row);
+      if (outcome === 'present') report.retainedPresent++;
+      else if (outcome === 'unverified') report.retainedUnverified++;
+      else eligible.push(outcome);
+    }
+  }
+  return report;
+}
+
+/** Count-only form for maintenance (CP-028.06 contract). */
+export function pruneInactiveProjects(fed: Database, options?: { now?: string; readIdentity?: FederationIdentityReader }): number {
+  return pruneInactiveProjectsDetailed(fed, options).pruned.length;
+}
+
+/**
+ * CP-stm-094 D9 bounded reporting: retained inactive registrations and legacy orphan registry
+ * associations. Report-only: an absent project row never authorizes disposal of an authored link.
+ * SQL only (no project database is opened).
+ */
+export function federationLedgerSummary(fed: Database): {
+  inactive_projects: number; inactive_linked: number; inactive_invalid_clock: number; orphan_registry_associations: number;
+} {
+  const count = (sql: string) => fed.query<{ count: number }, []>(sql).get()?.count ?? 0;
+  return {
+    inactive_projects: count('SELECT COUNT(*) AS count FROM projects WHERE active = 0'),
+    inactive_linked: count(`SELECT COUNT(*) AS count FROM projects WHERE active = 0 AND ${PROJECT_LINKED('projects')}`),
+    inactive_invalid_clock: count(`SELECT COUNT(*) AS count FROM projects WHERE active = 0 AND (julianday(missing_since) IS NULL
+      OR (last_accessed IS NOT NULL AND julianday(last_accessed) IS NULL))`),
+    orphan_registry_associations: count(`SELECT COUNT(*) AS count FROM registry_project_associations a WHERE NOT EXISTS (
+      SELECT 1 FROM projects p WHERE lower(a.project_id) IN (lower(p.id), lower(p.name), lower(p.path), lower(replace(p.path, char(92), '/'))))`),
+  };
 }
 
 // ─── targetDbCache Shutdown Cleanup (CP-028.10) ─────────────

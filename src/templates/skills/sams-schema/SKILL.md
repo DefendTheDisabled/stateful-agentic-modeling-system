@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-10-19T21:39-05:00 — field-base-1 composition: CP-stm-090 U2-N (Rating Effects: a rating below 0.4 renews nothing and no longer ends an index endorsement); CP-stm-086 B3/B5 (`project_meta` key `session_index_last_full_run`, `index_tables_recreated` (B1), the orphan cleanup script (B5, re-run if orphans recur)); CP-stm-091 (`state_history` records every state field each write changes; bookkeeping columns excluded; codec and per-build completeness stated).
+Edited by: Partner-Opus 2026-10-20T22:49-05:00 — CP-stm-094 D and E: federation `projects` active-only path claims, `missing_since` absence clock and linked-row retention; `session_index_directories` session ownership/source catalog.
 
 ## Purpose
 
@@ -161,6 +161,25 @@ Key-value mirror of the complete resolved `SamsConfig`, regenerated (full-replac
 
 Metadata for session message chunks. Joins to OpenCode session DB via `session_id` + `message_index`. Companion tables: `vec_session_messages` (vec0), `session_content_fts` (FTS5); both use this table's `id` as their rowid, so join them by `rowid = id`. `session_id` and `message_id` are UNINDEXED in `session_content_fts`: filtering it on them scans the whole FTS table on every query. Indexing progress is in `project_meta`: `session_embedding_cursor` (time) with `session_embedding_cursor_id` (`{"t","id"}`) is the batch cursor, `session_index_last_run` is the last background run's JSON summary, and `session_index_last_full_run` the last FULL run's (written only by full runs, in the same statement, so a later cleanup-only run cannot replace it; CP-stm-086 B3). `index_tables_recreated` records a startup re-creation of the index tables after a restore (B1); `sams_status` reports all three. Orphan index rows — `session_content_fts` rows, `vec_session_messages` vectors or their `vector_attribution` rows whose id has no `session_message_embeddings` row — are removed once per project by the SAMS script `scripts/cleanup-session-index-orphans.ts --database <absolute sams.db path> [--apply]` (CP-stm-086 B5), run out of process, not through `sams_sql`: report-only by default; `--apply` deletes in transactions of at most 64 rows with a 50 ms busy wait (open windows may stay open), re-tests each row inside its transaction and refuses without sqlite-vec. Run it after a backup, report-only, `--apply`, report-only, under `/sams-calibrated-sqlite-migration`. It removes the measured historical stock; it does not make orphans impossible: when sqlite-vec is unavailable, replacing changed text still leaves the old vector without metadata (on AUTOINCREMENT databases a stray row, not a wrong binding). If a later census shows orphans again, run it again. To test whether a row has a vector, read `vec_session_messages_rowids` (sqlite-vec 0.1.9's shadow table, one row per stored vector) by `rowid`: a point lookup on `vec_session_messages` itself reads about 1.5 MB per id.
 
+### `session_index_directories` — Session Ownership and Source (CP-stm-094 E)
+
+| Column | Notes |
+|--------|-------|
+| `session_id` | PK; one row per indexed session |
+| `directory_key` | Nonnull = this project ADMITTED the session as its own (the certificate): a versioned key of the session's directory (`w1:` Windows, case folded; `p1:` POSIX). NULL = classified but withheld (another directory, another claimant's tenure, unresolved evidence) |
+| `source_key` | The session store (OpenCode database file) whose text the index holds; required when `directory_key` is set. NULL with NULL `directory_key` = untagged legacy, absent from this window's store |
+
+No row = indexed but not yet classified. Search and current/named `session_list` use only certified sessions; repository id (`session.project_id`) never decides scope. Absence cleanup deletes only rows whose `source_key` is the cleaning store's address. Progress: `project_meta.session_scope_classification` (JSON; `state` `pending|complete|source_unreadable|source_unknown`). Unique data: kept in backups. Untagged legacy rows absent from every contributing store are removed once by `scripts/session-scope-legacy.ts --database <abs sams.db> --store <abs opencode.db> [--store ...] [--apply]`, out of process, under `/sams-calibrated-sqlite-migration`. Never edit certificates through `sams_sql`.
+
+```sql
+-- Own / withheld / unclassified counts
+SELECT
+  (SELECT COUNT(*) FROM session_index_directories WHERE directory_key IS NOT NULL) AS own,
+  (SELECT COUNT(*) FROM session_index_directories WHERE directory_key IS NULL) AS withheld,
+  (SELECT COUNT(DISTINCT e.session_id) FROM session_message_embeddings e
+     WHERE NOT EXISTS (SELECT 1 FROM session_index_directories d WHERE d.session_id = e.session_id)) AS unclassified;
+```
+
 ### `coactivation_pairs` — Co-Access Tracking
 
 | Column | Notes |
@@ -222,7 +241,7 @@ Search observations: search_observations/search_observation_meta are unique hist
 
 ### Other Federation Tables
 
-- `projects` — Project registry (path, git remote, entry counts)
+- `projects` — Project registry (path, git remote, entry counts). `active = 1` rows are current path claims, unique per stored path (`idx_projects_active_path`); inactive rows keep their address and links without holding the path. `missing_since` is the first observed unavailability of the current absence episode (UTC; compare with `julianday`). Only unlinked inactive rows are pruned, after 30 days from that clock; routes select `active = 1`.
 - `project_groups` / `project_group_members` — Configurable grouping
 - `registry_project_associations` — Multi-project association for registry entries
 - `registry_cross_refs` — Cross-references between registry entries (`related`, `depends_on`, `blocks`, `spawned_from`, `supersedes`)

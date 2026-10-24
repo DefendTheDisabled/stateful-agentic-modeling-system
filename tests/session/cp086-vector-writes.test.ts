@@ -33,6 +33,7 @@ import {
   PROJECT_IDS,
   JAN_16_14PM,
   MIN,
+  testOwnership,
 } from './session-test-helpers.js';
 
 const VEC_AVAILABLE = (() => {
@@ -113,7 +114,7 @@ function indexedIds(db: Database): number[] {
 }
 
 async function realTime(sessionDb: Database, samsDb: Database, provider: EmbeddingProvider | null, partId: string, sessionId: string, messageId: string): Promise<void> {
-  await indexSessionPart({
+  await indexSessionPart({ ownership: testOwnership(), 
     samsDb, sessionDb, embeddingProvider: provider, vecAvailable: provider !== null,
     part: { id: partId, sessionID: sessionId, messageID: messageId, type: 'text', text: 'trigger' },
   });
@@ -149,7 +150,7 @@ for (const schema of SCHEMAS) {
     test('livelock (C E4): pending rows that already hold vectors complete — batch drain', async () => {
       const provider = new GatedProvider();
       provider.mode = 'all-null';
-      await processSessionBatch({ sessionDb, samsDb, embeddingProvider: provider, vecAvailable: true, projectId: PROJECT_IDS.MAIN });
+      await processSessionBatch({ sessionDb, samsDb, embeddingProvider: provider, vecAvailable: true, ownership: testOwnership() });
       const ids = indexedIds(samsDb);
       expect(ids.length).toBeGreaterThan(3);
       for (const id of ids) expect(status(samsDb, id)).toBe('pending');
@@ -163,7 +164,7 @@ for (const schema of SCHEMAS) {
         .run('msg_new', SESSION_IDS.S2, JAN_16_14PM + 10 * 24 * 60 * MIN, JAN_16_14PM + 10 * 24 * 60 * MIN, JSON.stringify({ role: 'user' }));
       sessionDb.prepare('INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)')
         .run('part_new', 'msg_new', SESSION_IDS.S2, JAN_16_14PM + 10 * 24 * 60 * MIN, JAN_16_14PM + 10 * 24 * 60 * MIN, JSON.stringify({ type: 'text', text: 'one more message' }));
-      const result = await processSessionBatch({ sessionDb, samsDb, embeddingProvider: provider, vecAvailable: true, projectId: PROJECT_IDS.MAIN });
+      const result = await processSessionBatch({ sessionDb, samsDb, embeddingProvider: provider, vecAvailable: true, ownership: testOwnership() });
 
       expect(result.embedded).toBe(ids.length + 1);
       for (const id of indexedIds(samsDb)) {
@@ -426,7 +427,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 recheck N3 — the drain commits and
   });
 
   test('a spent budget ends the write transaction before every yield', async () => {
-    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN });
+    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, ownership: testOwnership() });
     samsDb.exec("UPDATE session_message_embeddings SET embedding_status = 'pending'");
     const ids = indexedIds(samsDb);
     expect(ids.length).toBeGreaterThan(3);
@@ -447,7 +448,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 recheck N3 — the drain commits and
   });
 
   test('a failure in a later sub-transaction keeps earlier commits, resets only unwritten rows and stops the drain', async () => {
-    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN });
+    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, ownership: testOwnership() });
     samsDb.exec("UPDATE session_message_embeddings SET embedding_status = 'pending'");
     const ids = indexedIds(samsDb);
     expect(ids.length).toBeGreaterThan(3);
@@ -463,7 +464,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 recheck N3 — the drain commits and
   });
 
   test('an abort at a yield releases the unwritten claims and leaves nothing open', async () => {
-    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN });
+    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, ownership: testOwnership() });
     samsDb.exec("UPDATE session_message_embeddings SET embedding_status = 'pending'");
     const ids = indexedIds(samsDb);
     const controller = new AbortController();
