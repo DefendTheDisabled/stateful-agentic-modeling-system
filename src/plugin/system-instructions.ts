@@ -26,6 +26,7 @@ import type { SamsConfig } from './config.js';
 import { samsDebug } from '../core/debug.js';
 import { PENDING_SUMMARY_WHERE } from '../core/summary.js';
 import { START_FIT_KEY, parseStartFit, startFitNoticeDue, readStartFitAssessments, formatStartFitNotice } from '../injection/start-fit.js';
+import { offerFor } from '../repair/queue.js';
 import { ENTRY_TYPES } from '../types.js';
 import {
   hasAdoptedLifecycleAuthority,
@@ -432,11 +433,14 @@ export class SystemInstructionHandler {
   private excludedAgents: Set<string>;
   private migrationStatus: string | null;
   private readonly db: Database;
+  /** CP-stm-104: repair offers on (the default) or off (the emergency off), from the resolved config at load. */
+  private readonly repairOffers: boolean;
   /** Text only, never lifecycle authority. Inactivity bookkeeping cannot retire a resumption. */
   private readonly sessionSnapshots = new Map<string, { agentName: string; text: string }>();
 
   constructor(db: Database, config: SamsConfig) {
     this.db = db;
+    this.repairOffers = config.repair_offers !== false;
     // Bridge the resolved string arrays through the EXISTING raw-string parsers via
     // JSON.stringify. The default ['state-manager'] stringifies to '["state-manager"]',
     // which parseStateUpdateAgents maps to 'unconfigured', so the setup-prompt gate fires
@@ -511,6 +515,18 @@ export class SystemInstructionHandler {
         samsDebug.warn('system-instructions', 'Start fit notice skipped (non-fatal)', {
           error: err instanceof Error ? err.message : String(err),
         });
+      }
+      // CP-stm-104 §3.5: at most one Item to check, or the suspension notice, frozen with the same snapshot after the
+      // Start fit notice; only for a state-manager session with a session ID, while repair offers are on.
+      if (this.repairOffers && sessionId) {
+        try {
+          const offer = offerFor(this.db, sessionId);
+          if (offer) instructions += '\n\n' + offer.notice;
+        } catch (err) {
+          samsDebug.warn('system-instructions', 'Repair offer skipped (non-fatal)', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
     }
 
