@@ -1480,7 +1480,8 @@ describe('CP-stm-080 Phase 1: local meaning results beside remote keyword result
         { query: QUERY, cross_project: true, max_results: 2 },
         { ...TOOL_CONTEXT, directory: localDir, worktree: localDir } as any,
       ));
-      expect(Object.keys(out).filter(key => key !== 'semantic_unavailable').sort()).toEqual(['results', 'sources', 'total_matches']);
+      // CP-stm-099: page members join every search page; rows and counts are unchanged.
+      expect(Object.keys(out).filter(key => key !== 'semantic_unavailable').sort()).toEqual(['next_offset', 'page', 'results', 'search_ref', 'sources', 'total_matches']);
       for (const row of out.results) expect(Object.keys(row)).not.toContain('scoring_breakdown');
       const returnedRemote = out.results.find((row: { project_id: string }) => row.project_id === REMOTE_PROJECT_ID).entry_id as string;
       expect(out.results.map((row: { entry_id: string }) => row.entry_id)).toEqual([LOCAL.high, returnedRemote]);

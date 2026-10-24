@@ -2,6 +2,7 @@
  * Tests — CP-stm-079 C-B1 / T-B1b: how an agent learns that semantic search is degraded.
  *
  * Authored: Assistant-Sonnet 2026-10-08T22:58-05:00.
+ * Edited by: Partner-Opus 2026-10-24T00:38-05:00 - CP-stm-099: sams_search pages add page, next_offset and search_ref to the first line.
  *
  * With the system-prompt warning deleted, the only place an agent is told that semantic search is
  * degraded is the additive `semantic_unavailable` key on the results of the three search tools.
@@ -559,9 +560,12 @@ describe('CP-stm-080 Phase 1: annotation on query-path empties and federated res
           if (call.merged) expect({ label, homes: homesOf(payload) }).toEqual({ label, homes: [REMOTE_ID, 'test-project'] });
         }
         const scopeKeys = call.args.cross_project ? ['sources'] : [];
-        expect({ label, keys: Object.keys(healthy[index]).sort() }).toEqual({ label, keys: ['results', ...scopeKeys, 'total_matches'] });
+        // CP-stm-099 Part A: every page also carries page, next_offset and search_ref (and note when a row is partial;
+        // these fixtures are small, so none is). The annotation is still the only key degradation adds.
+        const pageKeys = ['next_offset', 'page', 'results', 'search_ref'];
+        expect({ label, keys: Object.keys(healthy[index]).sort() }).toEqual({ label, keys: [...pageKeys, ...scopeKeys, 'total_matches'].sort() });
         expect({ label, keys: Object.keys(degraded[index]).sort() })
-          .toEqual({ label, keys: ['results', 'semantic_unavailable', ...scopeKeys, 'total_matches'] });
+          .toEqual({ label, keys: [...pageKeys, 'semantic_unavailable', ...scopeKeys, 'total_matches'].sort() });
         if (call.args.cross_project) for (const payload of [healthy[index], degraded[index]]) {
           expect(payload.sources.mode).toBe('all');
           expect(payload.sources.searched.map((record: {project_id: string}) => record.project_id)).toEqual(['test-project', REMOTE_ID]);

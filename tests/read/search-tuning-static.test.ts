@@ -51,11 +51,14 @@ test('CP-stm-083 static: full native/bridge state/file descriptions and input su
   // Fix B deliberately replaces the old description-excluding pins with complete descriptor-block pins.
   // Generated after exact SPEC/source warning parity passed; names/types and CTE/helper pins stay fixed.
   expect([hash(input), hash(native), hash(bridge), hash(nativeFile), hash(bridgeFile)])
-    .toEqual(['06300220a857aa3172cfc1bff7ff042fa9630555d4990f933d5b1b3d4a259549',
+    // CP-stm-099 re-pin (Partner-Opus 2026-10-24): SearchInput gains `offset` and both sams_search descriptors gain the
+    // `offset` argument (CP Appendix A.1/A.2), verified by line diff against d75a812 to be the only change in each
+    // surface (evidence/cp099/implementation/pins099.txt); the two file_search hashes are unchanged.
+    .toEqual(['1d33de17b62372baa7188a1f088a708c63382e0cab45f5e0b55768031f51787d',
       // CP-stm-087 re-pin: the two sams_search descriptions now compose SEARCH_RANKING_DESCRIPTION/SEARCH_LABEL_DESCRIPTION
       // (Appendix A text, pinned verbatim in tests/static/cp087-family-seam.test.ts); file_search and SearchInput unchanged.
-      '02d5449510cd9a377909f263f9d274e877bcf374d09c1b772fd1042270ae8cbc',
-      'b8b283adae3965bbfadec1106cb3c6dd13b6cd075180aec5e2dddb352025dfc5',
+      '1169408c6ebcf522f55018601ca681378d7a7a3a2e5648fc96656b134575d24f',
+      '20a3bc70a2e71e258d592acc3d211dcfd398c0717a45d71cf060532b8f2b923f',
       '096052cfc70a6ad44622fb98b5390175f6ecd0fe67a43de48650d88e36445f5b',
       '5377f42aee4c36cdce0a0d1237abd57fbfe1a7c67938a6c304b0d255bb9ada3c']);
   for (const setting of ['idLookup', 'kFts', 'kVector', 'kImportance', 'importanceCredit', 'candidateSource', 'typeBoost', 'minListDepth', 'asOf', 'expectedEntryIds', 'SearchTuning', 'forceCoverageUncached', 'family:']) {

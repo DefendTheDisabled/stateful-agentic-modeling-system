@@ -81,7 +81,13 @@ import type {
 } from '../types.js';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
 import { parseMigrationSource } from '../write/migration-source.js';
-import { hybridSearch, type DeliveredEntryState, type SearchCallObservation } from '../read/search.js';
+import { hybridSearch, searchOffset, type DeliveredEntryState, type EntryPresentationFacts, type SearchCallObservation } from '../read/search.js';
+import { presentSearchPage, type SearchPage } from './search-page.js';
+import {
+  READ_HOW_ENTRIES, clipTitle, describeItems, fitToolOutput, itemRanges, overlapOf, readFullTextThreshold, readOutputBudget,
+} from './read-output.js';
+import { formatLinedOutput } from './search-output.js';
+import { presentFileSearchPage } from './file-search-page.js';
 import {
   recordSearchObservation, recordFetchObservation, readObservationWatermark, observationErrorCode, observeNonfatally, type ObservationSite,
 } from './search-observations.js';
@@ -202,14 +208,34 @@ export const SEARCH_RANKING_DESCRIPTION = SEARCH_RANKING_FAMILY === 'b2c'
   : 'hybrid FTS5+vector search with RRF fusion ranking.';
 export const SEARCH_LABEL_DESCRIPTION = ' class is current, record (ARCHIVE priority), ruled_out or retired; overlays lists disputed and/or status_inconsistent when superseded status and invalid_at disagree. Labels describe the entry, not its relevance or rank.';
 
+/**
+ * CP-stm-099 Part B (§5.1, D-22): what a part header says about one entry it overlaps — status, validity and, for a
+ * replaced entry, its successor — so an agent that stops after one part still knows whether the entry is current.
+ * `version` is deliberately absent. Successor keys appear exactly when `invalid_at` is not null (processEntryRow's
+ * predicate).
+ */
+export function getStateEntryDescriptor(entry: Record<string, unknown>, bytes: number): Record<string, unknown> {
+  if (Object.prototype.hasOwnProperty.call(entry, 'error')) return { entry_id: entry.entry_id ?? null, error: true, bytes };
+  const invalidAt = entry.invalid_at ?? null;
+  return {
+    entry_id: entry.entry_id ?? null, title: clipTitle(entry.title), bytes,
+    epistemic_status: entry.epistemic_status ?? null, invalid_at: invalidAt,
+    ...(invalidAt !== null ? { superseded_by: entry.superseded_by ?? null, current_successor: entry.current_successor ?? null } : {}),
+  };
+}
+
 /** CP-stm-087 A2: where this wrapper's observation is recorded (the caller-home database file). */
 function observationSite(deps: ToolRegistrationDeps, ctx: { sessionID?: string; messageID?: string; agent?: string }, surface: ObservationSite['surface']): ObservationSite {
   let ownerProjectUuid = 'local';
   try { ownerProjectUuid = readProjectMeta(deps.db).projectUuid; } catch { /* recorded as 'local' */ }
+  // CP-stm-099 (C-0.8): the OpenCode host spreads its tool context, including an optional callID, into plugin calls;
+  // the plugin's public ToolContext type does not declare it, so it is read structurally and kept only as a string.
+  const callID = (ctx as { callID?: unknown }).callID;
   return {
     db: deps.db,
     sessionDb: deps.sessionDb, ownerProjectUuid,
     executorSessionId: ctx.sessionID ?? null, executorMessageId: ctx.messageID ?? null, observedAgentId: ctx.agent ?? null, surface,
+    hostCallId: typeof callID === 'string' ? callID : null,
   };
 }
 
@@ -625,8 +651,8 @@ function maintenanceTargetTable(sql: string): string {
 
 // ─── Tool Definitions ───────────────────────────────────────
 
-export const CREATION_SUMMARY_DESCRIPTION = 'Your summary of the entry, used where the entry itself is not shown (session-start index; always-loaded fallback). After trimming, 10–600 characters and shorter than the content. When the entry is created: a short entry is its own summary and yours is not stored; otherwise valid text is stored, and invalid text is neither stored nor shortened - SAMS stores an extract awaiting your summary, with a warning saying why. A declined write (REINFORCE, MERGE_SUGGESTED) stores no summary.';
-export const UPDATE_SUMMARY_DESCRIPTION = 'Your summary of the entry, used where the entry itself is not shown (session-start index; always-loaded fallback). After trimming, 10–600 characters and shorter than the content. Rejected text is not stored or shortened. On rejection, unchanged content keeps its previous summary; changed long content gets an extract awaiting an agent summary; changed short content is its own summary and needs no agent summary. The warning reports which result was kept.';
+export const CREATION_SUMMARY_DESCRIPTION = 'Your summary of the entry, used where the entry itself is not shown (session-start index; search results that show part of an entry; always-loaded fallback). After trimming, 10–600 characters and shorter than the content. When the entry is created: a short entry is its own summary and yours is not stored; otherwise valid text is stored, and invalid text is neither stored nor shortened - SAMS stores an extract awaiting your summary, with a warning saying why. A declined write (REINFORCE, MERGE_SUGGESTED) stores no summary.';
+export const UPDATE_SUMMARY_DESCRIPTION = 'Your summary of the entry, used where the entry itself is not shown (session-start index; search results that show part of an entry; always-loaded fallback). After trimming, 10–600 characters and shorter than the content. Rejected text is not stored or shortened. On rejection, unchanged content keeps its previous summary; changed long content gets an extract awaiting an agent summary; changed short content is its own summary and needs no agent summary. The warning reports which result was kept.';
 export const ENTRY_ID_DESCRIPTION = 'Entry ID as SAMS shows it (project-name:number) or as stored (project-uuid:number). An entry of another project also needs target_project naming that project.';
 export const SUPERSEDE_DESCRIPTION = "Replace an entry with a successor when the understanding itself has changed. The old entry is marked superseded and linked to its successor; nothing is deleted. Fields you omit carry over from the old entry: title, type, section, tags, triggers, subject, confidence, confidence_source and preserve_until. epistemic_status starts as 'asserted' and valid_at is unset unless you supply them; injection_priority and foundational are re-derived unless supplied or deliberately pinned. successor_metadata reports each of these fields' value and source; compact_summary_status says whether an agent summary is pending.";
 export const WRITE_DESCRIPTION = "Create a new state entry, unless SAMS's duplicate check returns another action. If your content matches an existing entry's after ignoring dates (YYYY-MM-DD, with optional THH:MM) and whitespace, SAMS returns REINFORCE: the existing entry is strengthened, and your content and metadata are not stored. Otherwise, a closely similar entry of the same type (and section) returns MERGE_SUGGESTED with up to three similar entries and their summaries, and nothing is created; agent_state entries in section 'Session Performance' skip this similarity check. Check action before reporting what was stored.";
@@ -1008,6 +1034,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       include_archived: z.boolean().optional().describe('Include archived entries'),
       since: z.string().optional().describe('ISO 8601 — entries modified at or after this time; no offset means UTC'),
       max_results: z.number().optional().describe('Maximum results (default from sams.json sams_search_max_results; 10 if unset)'),
+      offset: z.number().optional().describe('Where this page starts in the result list (default 0); pass a page\'s next_offset.'),
       cross_project: z.boolean().optional().describe('Search every active federated project, this one included, unless project_ids or project_group selects projects.'),
       project_group: z.string().optional().describe('Search this group\'s member projects; this project only if a member. Used only when project_ids is not given.'),
       project_ids: z.array(z.string()).optional().describe('Search exactly these projects (names or UUIDs); this project only if named. An empty list searches this project only; ignored when cross_project is false.'),
@@ -1019,9 +1046,12 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     },
     execute: async (args, ctx) => {
       // CP-stm-087 A2: one caller-home observation per accepted call, appended after the output is produced.
+      // CP-stm-099 (§3.7): its ID is drawn first and returned as the page's search_ref; the append never gates the answer.
       const startedAtMs = Date.now();
+      const observationId = randomUUID();
       const observation: SearchCallObservation = { family: SEARCH_RANKING_FAMILY, route: null, targets: [] };
       let observed: Awaited<ReturnType<typeof hybridSearch>> | null = null;
+      let page: SearchPage | null = null;
       let text: string;
       let errorCode: string | null = null;
       try {
@@ -1036,6 +1066,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         // CP-stm-078 §4.3: the search fills each local result's status and validity, read with
         // its content, so the carrier row's revision describes what this call returned.
         const delivery = new Map<string, DeliveredEntryState>();
+        const presentationFacts = new Map<string, EntryPresentationFacts>();  // CP-stm-099: summaries of the returned rows
         const result = await hybridSearch(
           deps.db,
           args as unknown as SearchInput,
@@ -1047,12 +1078,20 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           delivery,
           undefined,
           observation,
+          presentationFacts,
         );
         observed = result;
+        // CP-stm-099 §4.4: the presented page (every row, within the output budget). Mode 3 logs the raw rows it shows.
+        page = presentSearchPage(withSemanticUnavailable(result, deps.embeddingProvider) as typeof result & Record<string, unknown>, {
+          query: typeof (args as { query?: unknown }).query === 'string' ? (args as { query: string }).query : '',
+          route: observation.route, offset: searchOffset(args as unknown as SearchInput), facts: presentationFacts,
+          budget: readOutputBudget(deps.resolvedConfig), fullMax: readFullTextThreshold(deps.resolvedConfig),
+          searchRef: `${projectUuid}/${observationId}`,
+        });
         // The map holds local reads only, keyed by entry ID: apply it only to results read from
         // this project (local results carry the search context's project_id; remote ones their
         // federation ID), so a remote result sharing an ID string never takes local status.
-        const returned: Mode3ReturnedEntry[] = result.results.map(r => {
+        const returned: Mode3ReturnedEntry[] = page.returnedRows.map(r => {
           const local = r.project_id === searchContext.project_id;
           return {
             entry_id: r.entry_id,
@@ -1062,7 +1101,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           };
         });
         logMode3Retrievals(deps.db, returned, ctx.sessionID, deps.federationDb, undefined, ctx.messageID);  // CP-029.07; CP-stm-078 carrier
-        text = formatSearchOutputText(withSemanticUnavailable(result, deps.embeddingProvider));
+        text = formatSearchOutputText(page.value);
       } catch (e: unknown) {
         samsDebug.warn('tools', 'sams_search failed', { error: e instanceof Error ? e.message : String(e) });
         errorCode = observationErrorCode(e);
@@ -1071,21 +1110,25 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       // A2 never changes the outcome: site, request and payload are computed inside the nonfatal boundary.
       observeNonfatally(() => recordSearchObservation(observationSite(deps, ctx, 'native'), {
         args, effectiveMaxResults: effectiveSearchMaxResults(args, deps.resolvedConfig), family: observation.family, route: observation.route,
-        targets: observation.targets, results: observed?.results ?? null, totalMatches: observed?.total_matches ?? null,
-        text, errorCode, startedAtMs,
+        targets: observation.targets, results: page && errorCode === null ? page.returnedRows : observed?.results ?? null,
+        totalMatches: observed?.total_matches ?? null, text, errorCode, startedAtMs,
+        effectiveOffset: page?.effectiveOffset ?? (observation.route === 'exact_id' ? 0 : searchOffset(args as unknown as SearchInput)),
+        presentation: errorCode === null ? page?.facts ?? null : null, observationId,
       }));
       return text;
     },
   };
 
   tools.sams_get_state = {
-    description: GET_STATE_CORE_DESCRIPTION + ' Scoring counters are omitted unless include_scoring is true.',
+    description: GET_STATE_CORE_DESCRIPTION + ' Scoring counters are omitted unless include_scoring is true. A result too large for one output arrives in parts; each part\'s first line says what it holds and how to continue.',
     args: {
       entry_ids: z.array(z.string()).describe('Entry IDs to retrieve'),
       include_history: z.boolean().optional().describe('Include version history'),
       include_lineage: z.boolean().optional().describe('Include merge lineage'),
       include_related: z.boolean().optional().describe('Include related entries'),
       include_scoring: z.boolean().optional().describe('Include the legacy scoring counters otherwise omitted (storage and retrieval strength, access and utility statistics, negative feedback count, TWU/TWEM and their session anchors), which this build no longer updates, and the content hash. merge_generation and times_derived are always returned.'),
+      output_offset: z.number().optional().describe('From continue_with.'),
+      output_fingerprint: z.string().optional().describe('From continue_with.'),
     },
     execute: async (args, ctx) => {
       // CP-stm-087 A2: fetch observation; the watermark is read at fetch start, best effort.
@@ -1093,6 +1136,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       const watermark = readObservationWatermark(deps.readDb);
       let fetched: Record<string, unknown>[] | null = null;
       let errorCode: string | null = null;
+      let delivery: Parameters<typeof recordFetchObservation>[1]['delivery'] = null;
       let text: string;
       try {
         text = await executeGetState();
@@ -1101,14 +1145,13 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         errorCode = observationErrorCode(e);
         text = JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
       }
-      observeNonfatally(() => recordFetchObservation(observationSite(deps, ctx, 'native'), { args, entries: fetched, watermark, text, errorCode, startedAtMs }));
+      observeNonfatally(() => recordFetchObservation(observationSite(deps, ctx, 'native'), { args, entries: fetched, watermark, text, errorCode, startedAtMs, delivery }));
       return text;
 
       async function executeGetState(): Promise<string> {
-        const result = getState(deps.db, args as unknown as GetStateInput, deps.federationDb);  // CP-029.04
+        const input = args as unknown as GetStateInput & { output_offset?: unknown; output_fingerprint?: unknown };
+        const result = getState(deps.db, input, deps.federationDb);  // CP-029.04
         fetched = result.entries;
-        const successful = result.entries.filter(entry => !Object.prototype.hasOwnProperty.call(entry, 'error'));
-        logMode3Retrievals(deps.db, successful, ctx.sessionID, deps.federationDb, undefined, ctx.messageID);  // CP-029.07; CP-stm-078 carrier
         // CP-stm-090 A-W2: transitions between fetched entries are no longer recorded.
         if (!(args as unknown as GetStateInput).include_scoring) {
           delete result.legacy_counters;  // CP-stm-090 Q16: the note travels with the counters
@@ -1119,7 +1162,33 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
               'content_hash', 'twu', 'twem', 'last_twu_session_index']) delete entry[field];
           }
         }
-        return JSON.stringify(result);
+        // CP-stm-099 Part B (§5.1): one entry per line; a result over the budget arrives in byte parts, each led by a
+        // line naming the entries it overlaps (with their status, validity and replacement) and the next call.
+        const lined = formatLinedOutput(result, ['entries']);
+        const ranges = itemRanges(lined, 1);
+        const aligned = ranges.length === result.entries.length;
+        const { output_offset: outputOffset, output_fingerprint: outputFingerprint, ...callArgs } = input;
+        const fit = fitToolOutput(lined, {
+          budget: readOutputBudget(deps.resolvedConfig), args: callArgs, outputOffset, outputFingerprint, how: READ_HOW_ENTRIES,
+          describe: aligned ? describeItems(ranges, i => getStateEntryDescriptor(result.entries[i], ranges[i].end - ranges[i].start), 'entries') : undefined,
+        });
+        if (fit.refused) {
+          // §5.1 (R3): no entry was delivered; a failed response, with no Mode-3 rows.
+          errorCode = 'output_part_refused';
+          return fit.text;
+        }
+        const part = fit.part;
+        const inPart = ranges.map(r => (part === null ? 'whole' as const : overlapOf(r, part.start, part.end) ?? 'not_in_part' as const));
+        delivery = {
+          part: part && { start: part.start, end: part.end, total: part.total, restarted: part.restarted, next_fingerprint: part.nextFingerprint },
+          inPart: aligned ? inPart : [],
+        };
+        // §5.2: every entry whose line overlaps this part is logged with this call's message as carrier (error entries
+        // excluded, as before); entries fetched internally but outside the part are not.
+        const shownHere = result.entries.filter((entry, i) => !Object.prototype.hasOwnProperty.call(entry, 'error')
+          && (part === null || !aligned || inPart[i] !== 'not_in_part'));
+        logMode3Retrievals(deps.db, shownHere, ctx.sessionID, deps.federationDb, undefined, ctx.messageID);  // CP-029.07; CP-stm-078 carrier
+        return fit.text;
       }
     },
   };
@@ -1147,7 +1216,9 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           deps.federationDb,
           deps.resolvedConfig,  // CP-050 (1e): file_search_max_results authority
         );
-        return formatSearchOutputText(withSemanticUnavailable(result, deps.embeddingProvider));
+        // CP-stm-099 Part E (§8): an oversized chunk is shown by its location, so it cannot hide the rows below it.
+        const annotated = withSemanticUnavailable(result, deps.embeddingProvider) as typeof result & Record<string, unknown>;
+        return formatSearchOutputText(presentFileSearchPage(annotated, { budget: readOutputBudget(deps.resolvedConfig) }).value);
       } catch (e: unknown) {
         samsDebug.warn('tools', 'file_search failed', { error: e instanceof Error ? e.message : String(e) });
         return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
@@ -1346,6 +1417,9 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         if (name === 'sams_supersede') {
           for (const key of ['content', 'replacement_content']) if (unknown.includes(key)) hints[key] = 'new_content';
         }
+        // CP-stm-099 (C-0.7): continuation and paging fields copied into the wrong place.
+        if (unknown.includes('continue_with') && accepted.includes('output_offset')) hints.continue_with = 'pass its contents as the arguments';
+        if (unknown.includes('next_offset') && (name === 'sams_search' || name === 'session_search')) hints.next_offset = 'offset';
         return JSON.stringify({ error: `Unknown parameter(s) for ${name}: ${unknown.join(', ')}. Accepted: ${accepted.join(', ')}.`, code: 'UNKNOWN_PARAMETER', hints });
       }
       return execute(args, ctx);

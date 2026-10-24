@@ -4,7 +4,7 @@
  * Author: Assistant-Sonnet (ses_ed0ce571effekaCt7I8H6rUfpH) 2026-10-13T04:24-05:00 — coauthored for Partner-GPT
  * (ses_ed1ff25e2ffegFPSB7Vpu38kI3), who directs the implementation for Principal-Opus (ses_ed2300fb8ffemtPE4o05VTgpCs).
  * Independent audit of these tests belongs to Principal.
- * Edited by: Partner-GPT 2026-10-14T01:12-05:00 — CP-stm-083 fix A extends native file-search layout coverage; MCP/error content remains unchanged.
+ * Edited by: Partner-Opus 2026-10-24T00:33-05:00 — CP-stm-099: the native and MCP sams_search answers are the presented page (every row, within the output budget); the layout oracle and parse-equality contract are unchanged; sams_get_state now has the lined layout.
  *
  * What is under test. `formatSearchOutputText` (src/plugin/search-output.ts) renders a search result object as the
  * same JSON that `JSON.stringify` would, laid out so that OpenCode's head truncation keeps what matters: the counts
@@ -42,7 +42,9 @@ import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { applySchema } from '../../src/core/schema.js';
 import { openFederation, registerProject } from '../../src/core/federation.js';
-import { hybridSearch } from '../../src/read/search.js';
+import { hybridSearch, type EntryPresentationFacts, type SearchCallObservation } from '../../src/read/search.js';
+import { presentSearchPage } from '../../src/plugin/search-page.js';
+import { presentFileSearchPage } from '../../src/plugin/file-search-page.js';
 import { executeFileSearchAsync } from '../../src/files/search.js';
 import { createOpenCodeTools } from '../../src/plugin/tools.js';
 import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
@@ -534,6 +536,26 @@ async function objectFor(w: World, args: Record<string, unknown>, provider: Embe
   );
 }
 
+/**
+ * CP-stm-099: the page the tool presents for the same call — the same raw search, presented with the default
+ * budget and threshold and the tool's own `search_ref` (a fresh UUID per call, so it is taken from the tool's text).
+ */
+async function presentedFor(w: World, args: Record<string, unknown>, searchRef: unknown, extra: Record<string, unknown> = {}, provider: EmbeddingProvider | null = null): Promise<object> {
+  const sessionIndex = w.sessions.getOrCreateSession(w.localDb, SESSION, w.localDir, 'build').context.session_index;
+  const observation: SearchCallObservation = { family: 'b2c', route: null, targets: [] };
+  const facts = new Map<string, EntryPresentationFacts>();
+  const raw = await hybridSearch(
+    w.localDb, args as unknown as SearchInput, provider,
+    { session_index: sessionIndex, current_phase: null, project_id: LOCAL_ID, project_uuid: LOCAL_UUID },
+    undefined, w.fedDb, CONFIG_DEFAULTS, new Map(), undefined, observation, facts,
+  );
+  return presentSearchPage({ ...raw, ...extra } as never, {
+    query: typeof args.query === 'string' ? args.query : '', route: observation.route, offset: 0, facts,
+    budget: CONFIG_DEFAULTS.read_output_max_bytes, fullMax: CONFIG_DEFAULTS.read_full_text_max_bytes,
+    searchRef: typeof searchRef === 'string' ? searchRef : undefined,
+  }).value;
+}
+
 describe('CP081 D — the native sams_search tool returns the new text for every route; everything else is unchanged', () => {
   let w: World;
   // The embedding-health realm state is process-global; start every test from a healthy realm.
@@ -544,14 +566,19 @@ describe('CP081 D — the native sams_search tool returns the new text for every
 
   /**
    * Runs the search as an object (read-only), then the tool, and checks the tool's text: the layout, and that it
-   * parses to exactly what `JSON.stringify` of the object would have printed. Returns the text and its parse.
+   * parses to exactly what `JSON.stringify` of the presented page (CP-stm-099) would have printed — the same rows,
+   * order and counts as the direct object, every row shown. Returns the text and its parse.
    */
   async function expectNewText(args: Record<string, unknown>, label: string): Promise<{ text: string; parsed: Parsed }> {
-    const direct = await objectFor(w, args);
+    const direct = await objectFor(w, args) as Parsed;
     const text = await toolsFor(w).sams_search.execute(args as never, toolCtx(w, `msg_${label}`) as never);
     expect({ label, problems: layoutProblems(text) }).toEqual({ label, problems: [] });
     const parsed = JSON.parse(text) as Parsed;
-    expect({ label, parsed }).toEqual({ label, parsed: today(direct) as Parsed });
+    expect(parsed.search_ref).toMatch(new RegExp(`^${LOCAL_UUID}/[0-9a-f-]{36}$`));
+    expect({ label, parsed }).toEqual({ label, parsed: today(await presentedFor(w, args, parsed.search_ref)) as Parsed });
+    // The presentation changes no row's identity, order or count.
+    expect(parsed.results.map(r => r.entry_id)).toEqual(direct.results.map(r => r.entry_id));
+    expect(parsed.total_matches).toBe(direct.total_matches);
     return { text, parsed };
   }
 
@@ -559,7 +586,7 @@ describe('CP081 D — the native sams_search tool returns the new text for every
     const { text, parsed } = await expectNewText({ query: TERM }, 'local');
     expect(parsed.results.length).toBeGreaterThanOrEqual(2); // non-vacuity: the search answered
     expect(new Set(parsed.results.map(r => r.project_id))).toEqual(new Set([LOCAL_ID]));
-    expect(text.split('\n')[0]).toBe(`{"total_matches":${parsed.total_matches},`);
+    expect(text.split('\n')[0].startsWith(`{"total_matches":${parsed.total_matches},"page":`)).toBe(true);
     expect(text.split('\n')).toHaveLength(parsed.results.length + 4);
   });
 
@@ -591,17 +618,17 @@ describe('CP081 D — the native sams_search tool returns the new text for every
   test('an empty result is the counts line, the opener and the two closing lines', async () => {
     const { text, parsed } = await expectNewText({ query: 'qzxwvu' }, 'empty');
     expect(parsed.results).toEqual([]);
-    expect(text).toBe('{"total_matches":0,\n"results": [\n]\n}');
+    expect(text).toBe(`{"total_matches":0,"page":"no matching results","next_offset":null,"search_ref":${JSON.stringify(parsed.search_ref)},\n"results": [\n]\n}`);
   });
 
   test('a degraded semantic search carries its annotation on the first line', async () => {
     const provider = new LocalUnavailableEmbeddingProvider();
-    const direct = await objectFor(w, { query: TERM }, provider);
     const text = await toolsFor(w, provider).sams_search.execute({ query: TERM } as never, toolCtx(w, 'msg_degraded') as never);
     expect(layoutProblems(text)).toEqual([]);
     const annotation = { reason: 'broker_composition_refused', scope: 'local_project' };
     expect(text.split('\n')[0]).toContain(`"semantic_unavailable":${JSON.stringify(annotation)}`);
-    expect(JSON.parse(text)).toEqual(today({ ...direct, semantic_unavailable: annotation }));
+    const ref = (JSON.parse(text) as { search_ref: string }).search_ref;
+    expect(JSON.parse(text)).toEqual(today(await presentedFor(w, { query: TERM }, ref, { semantic_unavailable: annotation }, provider)));
     expect((JSON.parse(text) as { results: unknown[] }).results.length).toBeGreaterThan(0);
   });
 
@@ -613,10 +640,10 @@ describe('CP081 D — the native sams_search tool returns the new text for every
     expect(JSON.parse(error).error).toContain('since');
     expect(error).toBe(JSON.stringify(JSON.parse(error)));
 
+    // CP-stm-099 Part B: sams_get_state has the lined layout (one entry per line); the parsed result is unchanged.
     const got = await tools.sams_get_state.execute({ entry_ids: [w.activeId] } as never, ctx as never);
-    expect(got.includes('\n')).toBe(false);
+    expect(got.split('\n')).toEqual(['{', '"entries": [', JSON.stringify(JSON.parse(got).entries[0]), ']', '}']);
     expect(JSON.parse(got).entries[0].entry_id).toBe(w.activeId);
-    expect(got).toBe(JSON.stringify(JSON.parse(got)));
 
     const files = await tools.file_search.execute({ query: 'anything' } as never, ctx as never);
     expect(layoutProblems(files)).toEqual([]); // CP-stm-083 fix A explicitly adopts the shared layout.
@@ -637,6 +664,7 @@ describe('CP081 D — the MCP definition scaffold: the handler still returns the
     }).find(t => t.name === 'sams_search')!;
     const result = await tool.handler({ query: TERM, cross_project: true });
     expect(typeof result).toBe('object');
+    expect((result as { search_ref?: string }).search_ref).toMatch(/\/[0-9a-f-]{36}$/); // CP-stm-099: the presented page
     const rows = (result as { results: Array<{ project_id: string }> }).results;
     expect(rows.length).toBeGreaterThanOrEqual(3);
     expect(new Set(rows.map(r => r.project_id))).toEqual(new Set([LOCAL_ID, REMOTE_UUID]));
@@ -743,12 +771,19 @@ describe('CP083 fix A — native file_search: counts/sources first, one row per 
     for (const [db, label] of [[w.localDb, 'local'], [w.remoteDb, 'remote']] as const)
       for (let i = 0; i < 2; i++) seedFile(db, `big/${label}-${i}.md`, `${TERM} ${'x'.repeat(20000)}`);
     const { value, text, parsed } = await expectFileText({ query: TERM, cross_project: true, max_results: 4 });
-    expect(parsed).toEqual(today(value)); expect(parsed.results).toHaveLength(4);
-    expect(Buffer.byteLength(text, 'utf-8')).toBeGreaterThan(MAX_BYTES);
+    // CP-stm-099 Part E: the over-limit page is now presented within the budget — every row, in rank order, the
+    // higher-ranked chunks whole and the rest by location — instead of being cut by the host after the rows that fit.
+    expect(Buffer.byteLength(formatSearchOutputText(value as object), 'utf-8')).toBeGreaterThan(MAX_BYTES);
+    expect(parsed).toEqual(today(presentFileSearchPage(value as never, { budget: CONFIG_DEFAULTS.read_output_max_bytes }).value));
+    expect(parsed.results).toHaveLength(4);
+    expect(parsed.results.map((r: { file_path: string }) => r.file_path)).toEqual((value as { results: Array<{ file_path: string }> }).results.map(r => r.file_path));
+    expect(parsed.results.map((r: { shown?: string }) => r.shown ?? 'whole')).toEqual(['whole', 'whole', 'location', 'location']);
+    expect(Buffer.byteLength(text, 'utf-8')).toBeLessThanOrEqual(CONFIG_DEFAULTS.read_output_max_bytes);
     const preview = headPreview(text);
-    expect(preview.truncated).toBe(true); expect(preview.keptLines).toBeGreaterThan(2);
-    expect(preview.text.split('\n')[0]).toBe(text.split('\n')[0]);
-    expect(previewRows(preview)).toEqual(parsed.results.slice(0, preview.keptLines - 2));
-    expect(headPreview(JSON.stringify(parsed)).keptLines).toBe(0);
+    expect(preview.truncated).toBe(false);
+    // Control: the unpresented page under the same host rule keeps only the rows that fit.
+    const unpresented = headPreview(formatSearchOutputText(value as object));
+    expect(unpresented.truncated).toBe(true); expect(unpresented.keptLines - 2).toBeLessThan(4);
+    expect(headPreview(JSON.stringify(parsed)).keptLines).toBe(1); // one line, within the limit: nothing is lost either way now
   });
 });

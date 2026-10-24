@@ -849,6 +849,8 @@ export interface SearchInput {
   include_archived?: boolean;
   since?: string;
   max_results?: number;
+  /** CP-stm-099: list position of the page's first result (0-based; default 0). Ignored by an entry-ID lookup. */
+  offset?: number;
   cross_project?: boolean;
   project_group?: string;
   include_scoring?: boolean;

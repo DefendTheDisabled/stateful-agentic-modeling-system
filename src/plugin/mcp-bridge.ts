@@ -24,7 +24,11 @@ import type {
 // state-write handlers validate explicit `type` values at runtime before casting into core.
 import { assertActiveEntryType } from '../types.js';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
-import { hybridSearch, type SearchCallObservation } from '../read/search.js';
+import { randomUUID } from 'node:crypto';
+import { hybridSearch, searchOffset, type EntryPresentationFacts, type SearchCallObservation } from '../read/search.js';
+import { presentSearchPage, type SearchPage } from './search-page.js';
+import { presentFileSearchPage } from './file-search-page.js';
+import { readFullTextThreshold, readOutputBudget } from './read-output.js';
 import { SEARCH_RANKING_FAMILY } from '../constants.js';
 import {
   recordSearchObservation, recordFetchObservation, readObservationWatermark, observationErrorCode, observeNonfatally, type ObservationSite,
@@ -286,6 +290,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           include_archived: { type: 'boolean', default: false },
           since: { type: 'string', description: 'ISO 8601 — only entries modified at or after this time; no offset means UTC.' },
           max_results: { type: 'integer', default: 10, description: 'Maximum results (default from sams.json sams_search_max_results; 10 if unset).' },
+          offset: { type: 'integer', default: 0, description: "Where this page starts in the result list (default 0); pass a page's next_offset." },
           cross_project: { type: 'boolean', default: false, description: 'Search every active federated project, this one included, unless project_ids or project_group selects projects.' },
           project_group: { type: 'string', description: 'Search this group\'s member projects; this project only if a member. Used only when project_ids is not given.' },
           project_ids: { type: 'array', items: { type: 'string' }, description: 'Search exactly these projects (names or UUIDs); this project only if named. An empty list searches this project only; ignored when cross_project is false.' },
@@ -316,29 +321,42 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           project_uuid: uuidRow?.value ?? undefined,
         };
         // CP-stm-087 A2: the bridge records the same observation as the native tool, with its own surface.
+        // CP-stm-099: the observation ID is drawn first and returned as the page's search_ref.
         const startedAtMs = Date.now();
+        const observationId = randomUUID();
         const observation: SearchCallObservation = { family: SEARCH_RANKING_FAMILY, route: null, targets: [] };
         let result: Awaited<ReturnType<typeof hybridSearch>> | null = null;
+        let page: SearchPage | null = null;
         try {
+          const facts = new Map<string, EntryPresentationFacts>();
           result = await hybridSearch(db, params as unknown as SearchInput, embeddingProvider, searchContext, vecAvailable, federationDb,
-            resolvedConfig, undefined, undefined, observation);
+            resolvedConfig, undefined, undefined, observation, facts);
+          // CP-stm-099 §4.4: presentation is inside the search-error path; the same threshold as native calls.
+          page = presentSearchPage(result as typeof result & Record<string, unknown>, {
+            query: typeof params.query === 'string' ? params.query : '', route: observation.route,
+            offset: searchOffset(params as unknown as SearchInput), facts,
+            budget: readOutputBudget(resolvedConfig), fullMax: readFullTextThreshold(resolvedConfig),
+            searchRef: `${uuidRow?.value ?? projectRow?.value ?? 'local'}/${observationId}`,
+          });
         } catch (error) {
           recordBridgeSearch(error);
           throw error;
         }
-        // CP-030.03: Testing Effect for MCP bridge — log Mode 3 retrievals
-        if (result.results && sessionContext?.session_id) {
-          logMode3Retrievals(db, result.results, sessionContext.session_id, federationDb);
+        // CP-030.03: Testing Effect for MCP bridge — log Mode 3 retrievals (the rows the page shows)
+        if (page.returnedRows.length && sessionContext?.session_id) {
+          logMode3Retrievals(db, page.returnedRows, sessionContext.session_id, federationDb);
         }
         recordBridgeSearch(null);
-        return result;
+        return page.value;
         function recordBridgeSearch(error: unknown): void {
           // A2 never changes the handler's outcome: the site, the output-size serialization and the payload are all
           // computed inside the nonfatal boundary (gate (g) M1-b); a failure is a counted loss, never a throw.
           observeNonfatally(() => recordSearchObservation(bridgeObservationSite(), {
             args: params, effectiveMaxResults: null, family: observation.family, route: observation.route, targets: observation.targets,
-            results: result?.results ?? null, totalMatches: result?.total_matches ?? null,
-            text: () => (result ? JSON.stringify(result) : ''), errorCode: error === null ? null : observationErrorCode(error), startedAtMs,
+            results: error === null && page ? page.returnedRows : result?.results ?? null, totalMatches: result?.total_matches ?? null,
+            text: () => (error === null && page ? JSON.stringify(page.value) : ''), errorCode: error === null ? null : observationErrorCode(error), startedAtMs,
+            effectiveOffset: page?.effectiveOffset ?? (observation.route === 'exact_id' ? 0 : searchOffset(params as unknown as SearchInput)),
+            presentation: error === null ? page?.facts ?? null : null, observationId,
           }));
         }
       },
@@ -465,8 +483,10 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         ).get('project_id');
         const pid = projectRow?.value ?? projectId ?? 'local';
         const uuidRow = db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get('project_uuid');
-        return await executeFileSearchAsync(db, params as any, embeddingProvider,
+        const result = await executeFileSearchAsync(db, params as any, embeddingProvider,
           { project_id: pid, project_uuid: uuidRow?.value, ...(projectPath === undefined ? {} : { root: projectPath }) }, federationDb, resolvedConfig);
+        // CP-stm-099 Part E (§8): the same row forms as the native tool.
+        return presentFileSearchPage(result as typeof result & Record<string, unknown>, { budget: readOutputBudget(resolvedConfig) }).value;
       },
     },
 
