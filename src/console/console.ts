@@ -10,7 +10,7 @@ import { ownProjectForms, type OwnProjectForms } from '../core/citations.js';
 import { findReplacements } from '../core/replacement.js';
 import { START_FIT_KEY, parseStartFit, samplePointers, sampleHeldCited, type StartFitSample } from '../injection/start-fit.js';
 import { searchObservationProcessCounters } from '../plugin/search-observations.js';
-import { entryByNumber, parseNotes, readWrites, recordState, type FindingNotes } from '../repair/findings.js';
+import { citationOnlyChange, entryByNumber, parseNotes, readWrites, recordState, sentenceDiff, type FindingNotes } from '../repair/findings.js';
 import { buildQueue } from '../repair/queue.js';
 import { OWNERSHIP_CUE, citingSentences, entryNumber, type StateClass } from '../repair/keys.js';
 import { readFunnel } from './funnel.js';
@@ -207,15 +207,20 @@ function listed(items: string[]): { items: string[]; omitted: number } {
   return { items: items.slice(0, REVIEW_LIST_MAX), omitted: Math.max(0, items.length - REVIEW_LIST_MAX) };
 }
 
-/** Sentences removed plus added between two texts (a wide write changes more than one). */
-function sentenceChanges(before: string, after: string): number {
-  const split = (s: string) => s.split(/(?<=[.;!?])\s+|\r?\n/).map(x => x.replace(/\s+/g, ' ').trim()).filter(Boolean);
-  const count = (list: string[]) => { const m = new Map<string, number>(); for (const s of list) m.set(s, (m.get(s) ?? 0) + 1); return m; };
-  const b = count(split(before === 'null' ? '' : before)), a = count(split(after));
-  let n = 0;
-  for (const [s, k] of b) n += Math.max(0, k - (a.get(s) ?? 0));
-  for (const [s, k] of a) n += Math.max(0, k - (b.get(s) ?? 0));
-  return n;
+/**
+ * Audit C11: a content write is wide when it changed a sentence other than by repointing or dropping a citation of one
+ * of the unit's sampled stale entries (each changed sentence paired with its replacement, or with nothing).
+ */
+function wideContentWrite(before: string, after: string, cited: readonly string[], forms: OwnProjectForms): boolean {
+  const { removed, added } = sentenceDiff(before === 'null' ? '' : before, after);
+  const open = [...removed];
+  const pairs = (r: string, a: string) => cited.some(c => citationOnlyChange(r, a, c, forms));
+  for (const sentence of added) {
+    const k = open.findIndex(r => pairs(r, sentence));
+    if (k < 0) return true;
+    open.splice(k, 1);
+  }
+  return !open.every(r => pairs(r, ''));
 }
 
 /** The first write in the window that removed (repointed or dropped) a citation of `cited` from the unit's field. */
@@ -253,7 +258,7 @@ function queueHealth(db: Database, forms: OwnProjectForms, records: Record104[],
   const repairs: Array<{ entry: string; at: string; session: string; history_id: number }> = [];
   // Audit F10: one correction can settle several records; it is verified and counted once, under every origin it served.
   const rank: Record<Verification, number> = { delivered: 4, valid: 3, pending: 2, unverified: 1, not_computed: 0 };
-  const receipts = new Map<string, { verification: Verification; origins: Set<string> }>();
+  const receipts = new Map<string, { verification: Verification; origins: Map<string, Verification> }>();
   for (const record of records) {
     const state = recordState(record.notes);
     if (state.full || state.deferrals >= 3) stuck++;
@@ -276,12 +281,16 @@ function queueHealth(db: Database, forms: OwnProjectForms, records: Record104[],
       if (outcome.repair) {
         const key = `${outcome.repair.entry_id}#${outcome.repair.history_id}`;
         const verified = verifyRepair({ db, forms, nowMs }, record.finding_id, record.notes!, outcome);
+        // Audit C1: a write attributed to the state-manager's director may have been the director's own work, so an
+        // offer repair bound to one is counted apart, for the review audit to confirm before it counts as offer yield.
+        const origin = outcome.origin === 'offer' && outcome.repair.attribution === 'caller' ? 'offer_caller_attributed' : outcome.origin;
         const seen = receipts.get(key);
         if (!seen) {
-          receipts.set(key, { verification: verified, origins: new Set([outcome.origin]) });
+          receipts.set(key, { verification: verified, origins: new Map([[origin, verified]]) });
           repairs.push({ entry: outcome.repair.entry_id, at: outcome.at, session: outcome.session, history_id: outcome.repair.history_id });
         } else {
-          seen.origins.add(outcome.origin);
+          const had = seen.origins.get(origin);
+          if (!had || rank[verified] > rank[had]) seen.origins.set(origin, verified);
           if (rank[verified] > rank[seen.verification]) seen.verification = verified;
         }
         if (outcome.repair.attribution === 'caller') callerAttributed.push(`${record.finding_id} (${outcome.repair.entry_id})`);
@@ -290,9 +299,10 @@ function queueHealth(db: Database, forms: OwnProjectForms, records: Record104[],
     }
   }
   const byOrigin: Record<string, Record<Verification, number>> = {};
-  for (const { verification: v, origins: set } of receipts.values()) {
+  for (const { verification: v, origins: perOrigin } of receipts.values()) {
     verification[v]++;
-    for (const origin of set) { byOrigin[origin] ??= { valid: 0, delivered: 0, pending: 0, unverified: 0, not_computed: 0 }; byOrigin[origin][v]++; }
+    // Each origin is credited with its own outcome's verification, not the best of another origin's.
+    for (const [origin, own] of perOrigin) { byOrigin[origin] ??= { valid: 0, delivered: 0, pending: 0, unverified: 0, not_computed: 0 }; byOrigin[origin][own]++; }
   }
   // (c) ownership pointers over the kept samples, classified now.
   const kept = days.filter(d => sqliteMs(d.at) >= sinceMs);
@@ -354,17 +364,32 @@ function queueHealth(db: Database, forms: OwnProjectForms, records: Record104[],
   // Writes attributed to an offer-origin state-manager session itself, in the window, to entries other than the item's
   // unit (the item's write and its summary write are the item). Request work the session did as its own is counted too:
   // the review audit separates it.
-  const offerSessions = new Map<string, Set<number>>();
+  // Audit C11: only the item's correcting write and a summary-only follow-up to the item's unit are the item.
+  const offerSessions = new Map<string, { units: Set<number>; receipts: Set<number> }>();
   for (const r of records) for (const o of r.notes?.outcomes ?? []) {
     if (o.origin !== 'offer' || sqliteMs(o.at) < sinceMs || r.state_entry_id === null) continue;
-    if (!offerSessions.has(o.session)) offerSessions.set(o.session, new Set());
-    offerSessions.get(o.session)!.add(r.state_entry_id);
+    if (!offerSessions.has(o.session)) offerSessions.set(o.session, { units: new Set(), receipts: new Set() });
+    const s = offerSessions.get(o.session)!;
+    s.units.add(r.state_entry_id);
+    if (o.repair) s.receipts.add(o.repair.history_id);
   }
   let beyond = 0;
-  for (const [session, units] of offerSessions) {
-    const statement = db.prepare<{ state_entry_id: number; created_at: string }, [string, string]>(
-      `SELECT DISTINCT state_entry_id, created_at FROM state_history WHERE session_id = ? AND created_at >= ?`);
-    try { for (const row of statement.all(session, sqliteText(sinceMs))) if (!units.has(row.state_entry_id)) beyond++; } finally { statement.finalize(); }
+  for (const [session, item] of offerSessions) {
+    const statement = db.prepare<{ id: number; state_entry_id: number; created_at: string; field_changed: string }, [string, string]>(
+      `SELECT id, state_entry_id, created_at, field_changed FROM state_history WHERE session_id = ? AND created_at >= ? ORDER BY state_entry_id, sequence_number`);
+    const writes = new Map<string, { entry: number; ids: number[]; fields: Set<string> }>();
+    try {
+      for (const row of statement.all(session, sqliteText(sinceMs))) {
+        const key = `${row.state_entry_id}@${row.created_at}`;
+        if (!writes.has(key)) writes.set(key, { entry: row.state_entry_id, ids: [], fields: new Set() });
+        writes.get(key)!.ids.push(row.id); writes.get(key)!.fields.add(row.field_changed);
+      }
+    } finally { statement.finalize(); }
+    for (const w of writes.values()) {
+      const receipt = w.ids.some(id => item.receipts.has(id));
+      const summaryFollowUp = item.units.has(w.entry) && [...w.fields].every(f => f === 'compact_summary' || f === 'metadata');
+      if (!receipt && !summaryFollowUp) beyond++;
+    }
   }
   // (d) own-attributed writes to item units: state-manager writes without caller attribution to a unit carrying a sampled
   // stale pointer when written, other than recorded item writes — wide content changes and retirements (review figure).
@@ -373,11 +398,12 @@ function queueHealth(db: Database, forms: OwnProjectForms, records: Record104[],
   for (const unitId of new Set([...pairs.values()].map(pair => pair[0]))) {
     const unit = rowsById.get(unitId);
     if (!unit) continue;
+    const citedHere = [...new Set([...pairs.values()].filter(pair => pair[0] === unitId).map(pair => entryNumber(pair[2])))];
     for (const write of readWrites(db, unit.id, sqliteText(sinceMs))) {
       if (write.creation || !isSm(write.actor_id) || write.ids.some(id => recordedHistory.has(id))) continue;
       const retired = write.fields.has('invalid_at') && write.fields.get('invalid_at')!.new !== 'null';
       const content = write.fields.get('content');
-      const wide = !!content && sentenceChanges(content.old ?? '', content.new) > 1;
+      const wide = !!content && wideContentWrite(content.old ?? '', content.new, citedHere, forms);
       if (retired || wide) ownAttributed.push(`${forms.name}:${entryNumber(unitId)} ${write.at} ${retired ? 'retired' : 'wide content write'} (history ${write.history_id})`);
     }
   }
@@ -477,12 +503,16 @@ export function fitBody(body: Record<string, any>, maxBytes: number): Record<str
   if (size(body) <= maxBytes) return body;
   const copy = JSON.parse(JSON.stringify(body));
   const lists: any[][] = [];
+  // A review list ({ items, omitted }) counts what fitting removes from it in its own omitted figure (audit C11).
+  const owners = new Map<any[], Record<string, any>>();
   const walk = (node: any) => {
     if (!node || typeof node !== 'object') return;
     for (const [key, value] of Object.entries(node)) {
       if (Array.isArray(value) && (key === 'examples' || key.endsWith('_redirects') || key.startsWith('sessions_') || key.endsWith('_items')
-        || key === 'written' || key === 'not_forwarded' || key === 'caller_attributed_repairs' || key === 'days' || key === 'items')) lists.push(value);
-      else walk(value);
+        || key === 'written' || key === 'not_forwarded' || key === 'caller_attributed_repairs' || key === 'days' || key === 'items')) {
+        lists.push(value);
+        if (key === 'items' && typeof node.omitted === 'number') owners.set(value, node);
+      } else walk(value);
     }
   };
   walk(copy);
@@ -493,6 +523,8 @@ export function fitBody(body: Record<string, any>, maxBytes: number): Record<str
     const longest = lists.reduce<any[] | null>((best, list) => (list.length && (!best || list.length > best.length) ? list : best), null);
     if (!longest) break;
     longest.pop(); trimmed++;
+    const owner = owners.get(longest);
+    if (owner) owner.omitted++;
   }
   if (size(copy) <= room) return { ...copy, examples_trimmed: trimmed };
   // Audit F12: the headline-only form is itself held to the budget (each line clipped, then lines dropped).

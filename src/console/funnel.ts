@@ -117,23 +117,34 @@ export function readFunnel(input: FunnelInput): Funnel {
       ? `SELECT id, time_created FROM message WHERE session_id = ? AND json_extract(data, '$.role') = 'user' ORDER BY time_created, id LIMIT 1`
       : `SELECT id, time_created FROM message WHERE session_id = ? AND json_extract(data, '$.role') = 'assistant' ORDER BY time_created DESC, id DESC LIMIT 1`).get(session);
     if (!message) return null;
-    // Audit F11: at most FUNNEL_MAX_MESSAGE_BYTES of text per message reach JavaScript (plus one clipped part): parts
-    // are read one at a time — last first for a final message, first first for an opening — each clipped in SQL.
+    // Audit F11/C7: at most FUNNEL_MAX_MESSAGE_BYTES of UTF-8 text per message reach JavaScript. The parts' byte lengths
+    // are read first (no text); then only the bytes that fit are read, part by part - last first for a final message,
+    // first first for an opening - as a byte span of the stored text. A clipped or skipped part makes the reading partial.
     const fromEnd = order === 'last-assistant';
-    const statement = hostDb.prepare<{ text: string | null }, [string]>(
-      `SELECT ${fromEnd ? `substr(json_extract(data, '$.text'), -${FUNNEL_MAX_MESSAGE_BYTES})` : `substr(json_extract(data, '$.text'), 1, ${FUNNEL_MAX_MESSAGE_BYTES})`} AS text
-         FROM part WHERE message_id = ? AND json_extract(data, '$.type') = 'text'
-         AND COALESCE(json_extract(data, '$.synthetic'), 0) = 0 ORDER BY id ${fromEnd ? 'DESC' : 'ASC'}`);
+    const TEXT = `CAST(json_extract(data, '$.text') AS BLOB)`;
+    const lengths = once(hostDb).query<{ id: string; n: number | null }, [string]>(
+      `SELECT id, length(${TEXT}) AS n FROM part WHERE message_id = ? AND json_extract(data, '$.type') = 'text'
+         AND COALESCE(json_extract(data, '$.synthetic'), 0) = 0 ORDER BY id ${fromEnd ? 'DESC' : 'ASC'}`).all(message.id);
+    const span = hostDb.prepare<{ b: Uint8Array | null }, [number, number, string]>(`SELECT substr(${TEXT}, ?, ?) AS b FROM part WHERE id = ?`);
     const pieces: string[] = [];
-    let total = 0;
+    let remaining = FUNNEL_MAX_MESSAGE_BYTES;
     try {
-      for (const part of statement.iterate(message.id)) {
-        if (total >= FUNNEL_MAX_MESSAGE_BYTES) { partial = true; break; }
-        const piece = part.text ?? '';
+      for (const part of lengths) {
+        const n = part.n ?? 0;
+        const room = remaining - (pieces.length ? 1 : 0); // a newline joins parts
+        if (room <= 0) { partial = true; break; }
+        const take = Math.min(n, room);
+        if (take < n) partial = true;
+        if (take === 0) { pieces.push(''); continue; }
+        const row = span.get(fromEnd ? n - take + 1 : 1, take, part.id);
+        let piece = row?.b ? Buffer.from(row.b).toString('utf8') : '';
+        // A cut inside a character decodes to replacement characters at the cut edge; drop them.
+        if (take < n) piece = fromEnd ? piece.replace(/^\uFFFD+/, '') : piece.replace(/\uFFFD+$/, '');
         pieces.push(piece);
-        total += Buffer.byteLength(piece, 'utf8') + 1;
+        remaining -= (pieces.length > 1 ? 1 : 0) + Buffer.byteLength(piece, 'utf8');
+        if (take < n) break;
       }
-    } finally { statement.finalize(); }
+    } finally { span.finalize(); }
     let text = (fromEnd ? pieces.reverse() : pieces).join('\n');
     if (Buffer.byteLength(text, 'utf8') > FUNNEL_MAX_MESSAGE_BYTES) { text = clipUtf8(text, FUNNEL_MAX_MESSAGE_BYTES, fromEnd); partial = true; }
     return { text, at: message.time_created };

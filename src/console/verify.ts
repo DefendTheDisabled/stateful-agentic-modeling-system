@@ -19,14 +19,14 @@ export const UNVERIFIED_AFTER_MS = 14 * 24 * 3600 * 1000;
 const sqliteMs = (value: string): number => Date.parse(value.includes('T') ? value : `${value.replace(' ', 'T')}Z`);
 const decoded = (value: string | null | undefined): string | null => value === undefined ? null : value === 'null' ? null : value;
 
-interface Version { at: string; content: string; status: string; invalid: string | null; title: string | null; tags: string | null }
+interface Version { at: string; seq: number; content: string; status: string; invalid: string | null; title: string | null; tags: string | null }
 
 /**
- * The entry's versions at and after `fromAt`, reconstructed from its history (each write boundary's new values over
- * the image before it). Returns null when the history cannot establish the image at `fromAt` (a field journaled
- * as the ambiguous text 'null', or no history row covering the start).
+ * The entry's versions from the write containing history row `historyId` on, in sequence order, reconstructed from its
+ * history (each write boundary's new values over the image before it). Returns null when that write is not found or the
+ * history cannot establish the image (a field journaled as the ambiguous text 'null').
  */
-function versionsFrom(db: Database, entryPk: number, fromAt: string): Version[] | null {
+function versionsFrom(db: Database, entryPk: number, historyId: number): Version[] | null {
   const all = readWrites(db, entryPk, null);
   const image: Partial<Version> = {};
   const apply = (write: HistoryWrite) => {
@@ -54,14 +54,14 @@ function versionsFrom(db: Database, entryPk: number, fromAt: string): Version[] 
   image.tags = start('tags', current.tags);
   image.content = start('content', current.content) ?? undefined;
   const out: Version[] = [];
-  const fromMs = sqliteMs(fromAt);
   let started = false;
   for (const write of all) {
     apply(write);
-    if (sqliteMs(write.at) < fromMs) continue;
-    if (image.content === undefined || image.status === undefined) return null;
-    out.push({ at: write.at, content: image.content, status: image.status, invalid: image.invalid ?? null, title: image.title ?? null, tags: image.tags ?? null });
+    // Audit C6: the interval starts at the correcting write itself, found by its history row, not by its second.
+    if (!started && !write.ids.includes(historyId)) continue;
     started = true;
+    if (image.content === undefined || image.status === undefined) return null;
+    out.push({ at: write.at, seq: write.seq_start, content: image.content, status: image.status, invalid: image.invalid ?? null, title: image.title ?? null, tags: image.tags ?? null });
   }
   return started ? out : null;
 }
@@ -92,24 +92,28 @@ export function verifyRepair(ctx: VerifyContext, findingId: string, notes: Findi
     'SELECT id FROM state_entries WHERE entry_id = ? OR entry_id = ? LIMIT 1',
   ).get(`${ctx.forms.canonical}:${entryNumber(outcome.repair.entry_id)}`, `${ctx.forms.name}:${entryNumber(outcome.repair.entry_id)}`);
   if (!entry) return fallback();
-  const diagnosis = outcome.diagnosis;
+  // Audit C6: an owner outcome recorded without a diagnosis takes the routed one.
+  const diagnosis = outcome.diagnosis
+    ?? (outcome.origin === 'owner' ? notes.outcomes.findLast(o => o.outcome === 'routed')?.diagnosis : undefined);
   if (item.kind === 'l1' && diagnosis === 'content') return 'valid';
   if (diagnosis === 'matching') return verifyMatching(ctx, entry.id, outcome) ?? fallback();
   // Stale-pointer repairs (offered, or a reported item settled as stale_pointer): confirmed starts, or a whole visible
   // v2 fetch for reported items, within the interval that starts at the correcting write.
   const fixedAt = correctionAt(ctx.db, outcome.repair.history_id);
   if (!fixedAt) return fallback();
-  const versions = versionsFrom(ctx.db, entry.id, fixedAt);
+  const versions = versionsFrom(ctx.db, entry.id, outcome.repair.history_id);
   if (!versions) return fallback();
   const field = notes.evidence.field === 'summary' ? 'summary' : 'content';
   if (field === 'summary') return fallback(); // summary-line delivery is computed offline (§3.7)
   const fails = (content: string) => item.kind === 'stale'
     ? citingSentences(content, item.cited!, ctx.forms.name, ctx.forms.uuid).some(sentence => digest8(sentence) === item.digest)
     : false;
+  // The interval runs from the correcting write to the first later write (by sequence) after which the predicate fails
+  // again; a start in the failing write's second is outside it (ties are not credited).
   const revisions = new Set<string>([outcome.repair.observed_revision]);
   let endAt: string | null = null;
-  for (const version of versions) {
-    if (sqliteMs(version.at) > sqliteMs(fixedAt) && (item.kind === 'l1' || fails(version.content))) { endAt = version.at; break; }
+  for (const [index, version] of versions.entries()) {
+    if (index > 0 && (item.kind === 'l1' || fails(version.content))) { endAt = version.at; break; }
     if (item.kind === 'stale') revisions.add(computeObservedRevision(version.content, version.status, version.invalid));
   }
   const list = [...revisions];
@@ -148,10 +152,11 @@ function fetchedWhole(ctx: VerifyContext, outcome: FindingOutcome, fixedAt: stri
 /** Matching: a later working-agent v2 page presented the target within native limits while title/tags held the value. */
 function verifyMatching(ctx: VerifyContext, entryPk: number, outcome: FindingOutcome): Verification | null {
   const writes = readWrites(ctx.db, entryPk, null);
-  const repair = writes.find(write => write.history_id === outcome.repair!.history_id);
+  const repair = writes.find(write => write.ids.includes(outcome.repair!.history_id));
   if (!repair) return null;
   const repairedTitle = repair.fields.get('title')?.new, repairedTags = repair.fields.get('tags')?.new;
-  const later = writes.find(write => write.history_id !== repair.history_id && sqliteMs(write.at) >= sqliteMs(repair.at)
+  // The first later write by sequence that changes a repaired field ends the interval.
+  const later = writes.find(write => write.seq_start > repair.seq_end
     && ((repairedTitle !== undefined && write.fields.has('title')) || (repairedTags !== undefined && write.fields.has('tags'))));
   const fromMs = sqliteMs(repair.at), endMs = later ? sqliteMs(later.at) : Number.MAX_SAFE_INTEGER;
   const number = entryNumber(outcome.repair!.entry_id);
