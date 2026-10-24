@@ -63,7 +63,7 @@ export function stalePointerBlock(b: StalePointerBlock): string {
     `Sentence: "${b.sentence}"`,
   ];
   if (b.earlierRepairAt) lines.push(`Earlier repair at ${b.earlierRepairAt}; the citation came back.`);
-  lines.push('', `Read ${b.unit}${b.current ? ` and ${b.current}` : ''}. Does the sentence rely on ${b.cited} as current authority — an owner or a governing decision?`);
+  lines.push('', `Read ${b.unit} and ${b.current ?? b.cited}. Does the sentence rely on ${b.cited} as current authority — an owner or a governing decision?`);
   lines.push('- no_change, diagnosis historical: no; it records history, grounds, lineage or a state as of a date, and the citation stays valid;');
   if (retired) lines.push(`- no_change, diagnosis no_defect: yes, and ${b.cited}'s point still holds; retirement alone is not a defect;`);
   if (!b.workingModel && !retired) {
