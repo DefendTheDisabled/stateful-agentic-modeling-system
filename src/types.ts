@@ -1706,7 +1706,7 @@ export interface SessionSearchResult {
    *  or, when neither retained chunk shows one, the chunk's stored preview. */
   content_excerpt: string;
   /** CP-stm-099 Part D: the section label (heading) of the passage in content_excerpt, when it has one. */
-  excerpt_section?: string;
+  excerpt_heading?: string;
   score: number;
   match_type: 'keyword' | 'semantic' | 'both';
   /** Project name for cross-project disambiguation (CP-037) */

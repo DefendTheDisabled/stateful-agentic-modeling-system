@@ -249,7 +249,12 @@ export function recordFetchObservation(site: ObservationSite, input: {
    * whole result unchanged) and, per position of `entries`, how that entry's line overlaps them.
    */
   delivery?: {
-    part: { start: number; end: number; total: number; restarted: boolean; next_fingerprint: string | null } | null;
+    part: {
+      start: number; end: number; total: number; restarted: boolean;
+      /** The decoded `output_cursor` the call came with; null when absent or not recognised. */
+      cursor_offset: number | null; cursor_fingerprint: string | null;
+      next_fingerprint: string | null;
+    } | null;
     inPart: ReadonlyArray<'whole' | 'begins' | 'continues' | 'ends' | 'not_in_part'>;
   } | null;
 }): boolean {
@@ -303,7 +308,8 @@ export function recordFetchObservation(site: ObservationSite, input: {
   const payload = { surface: site.surface, request: originalRequest(input.args), watermark_event_seq: input.watermark,
     fetch_status: fetchStatus, requested, produced, error_code: input.errorCode,
     output_part: part === null || responseFailed ? null
-      : { start: part.start, end: part.end, total: part.total, restarted: part.restarted, next_fingerprint: part.next_fingerprint } };
+      : { start: part.start, end: part.end, total: part.total, restarted: part.restarted, cursor_offset: part.cursor_offset,
+        cursor_fingerprint: part.cursor_fingerprint, next_fingerprint: part.next_fingerprint } };
   if (!site.db) { searchObservationProcessCounters.lost++; searchObservationProcessCounters.last_loss_code = 'no_connection'; return false; }
   return appendSearchObservation(site.db, site.sessionDb, { kind: 'fetch', ownerProjectUuid: site.ownerProjectUuid,
     executorSessionId: site.executorSessionId, executorMessageId: site.executorMessageId, observedAgentId: site.observedAgentId,

@@ -202,11 +202,14 @@ describe('CP-stm-099 Part C: session_read within the output budget', () => {
     expect(headOf(parts[0]).messages[0].position).toBe(1);
   });
 
-  test('the description says results arrive in parts; the output arguments come from continue_with', () => {
+  test('the description has no parts sentence; the one output argument, output_cursor, comes from continue_with', () => {
     const t = tools();
-    expect(t.session_read.description).toBe("Read messages and history from an OpenCode session. Times are UTC. A result too large for one output arrives in parts; each part's first line says what it holds and how to continue.");
-    expect((t.session_read.args as any).output_offset.description).toBe('From continue_with (a byte position in this result, not the message offset).');
-    expect((t.session_read.args as any).output_fingerprint.description).toBe('From continue_with.');
+    // Prompt-craft A2/A4: no parts sentence (each part's first line says it); one opaque cursor, whose name cannot be
+    // confused with the message offset.
+    expect(t.session_read.description).toBe('Read messages and history from an OpenCode session. Times are UTC.');
+    expect((t.session_read.args as any).output_cursor.description).toBe('From continue_with.');
+    expect('output_offset' in (t.session_read.args as any)).toBe(false);
+    expect('output_fingerprint' in (t.session_read.args as any)).toBe(false);
   });
 });
 
@@ -225,12 +228,12 @@ describe('CP-stm-099 Part D: session_search excerpts, pages and shape', () => {
     expect(value.note).toBe(READ_NOTE_SESSION_SEARCH);
   });
 
-  test('G-D1 (i): a word found only in a heading is shown through excerpt_section', async () => {
+  test('G-D1 (i): a word found only in a heading is shown through excerpt_heading', async () => {
     const { value } = await search({ query: 'quokka', session_id: 'ses_d_heading' });
     const row = value.results[0];
-    expect(`${row.excerpt_section ?? ''} ${row.content_excerpt}`.toLowerCase()).toContain('quokka');
-    expect(Object.keys(row)).toEqual(['session_id', 'message_index', 'role', 'content_excerpt', 'excerpt_section', 'score', 'match_type']);
-    expect(utf8Length(row.excerpt_section)).toBeLessThanOrEqual(60);
+    expect(`${row.excerpt_heading ?? ''} ${row.content_excerpt}`.toLowerCase()).toContain('quokka');
+    expect(Object.keys(row)).toEqual(['session_id', 'message_index', 'role', 'content_excerpt', 'excerpt_heading', 'score', 'match_type']);
+    expect(utf8Length(row.excerpt_heading)).toBeLessThanOrEqual(60);
   });
 
   test('G-D1 (i): the retained chunk that shows the words supplies the excerpt; ranking and fields are otherwise unchanged', async () => {
@@ -253,7 +256,7 @@ describe('CP-stm-099 Part D: session_search excerpts, pages and shape', () => {
     const multibyte = 'é'.repeat(150); // 300 bytes
     expect(selectPassages(`${FILLER.repeat(8)}${multibyte} closes it.`, multibyte, D).parts[0].text).toContain(multibyte);
     const heading = selectPassages(`# ${'Wombat '.repeat(3)}and a heading longer than sixty bytes in all\n${FILLER.repeat(3)}`, 'wombat', D);
-    expect(`${heading.parts[0].section ?? ''} ${heading.parts[0].text}`.toLowerCase()).toContain('wombat');
+    expect(`${heading.parts[0].heading ?? ''} ${heading.parts[0].text}`.toLowerCase()).toContain('wombat');
   });
 
   test('G-D2: pages concatenate to the unpaginated list; page strings and next_offset follow the rule', async () => {
@@ -311,7 +314,7 @@ describe('CP-stm-099 Part D: session_search excerpts, pages and shape', () => {
 
   test('bridge: offset is advertised and the answer is the same object, returned as an object', async () => {
     const def = bridge().find(d => d.name === 'session_search')!;
-    expect((def.inputSchema as any).properties.offset).toEqual({ type: 'integer', default: 0, description: "Where this page starts in the result list (default 0); pass a page's next_offset." });
+    expect((def.inputSchema as any).properties.offset).toEqual({ type: 'integer', default: 0, description: 'List position to start at (default 0).' });
     const out = await def.handler({ query: 'marmoset', session_id: 'ses_d_page', limit: 10, offset: 10 } as any) as any;
     const native = (await search({ query: 'marmoset', session_id: 'ses_d_page', limit: 10, offset: 10 })).value;
     expect(out).toEqual(native);
@@ -333,7 +336,7 @@ describe('CP-stm-099 Part D: session_search excerpts, pages and shape', () => {
     } as any);
     const m = JSON.parse(await t.session_search.execute({ query: 'capybara', session_id: 'ses_d_vec' } as any, ctx));
     expect(m.results[0].content_excerpt).toBe('決'.repeat(201));
-    expect(m.results[0].excerpt_section).toBeUndefined();
+    expect(m.results[0].excerpt_heading).toBeUndefined();
     const b = JSON.parse(await t.session_search.execute({ query: 'capybara', session_id: 'ses_d_vec2' } as any, ctx));
     expect(b.results[0].content_excerpt).toContain('Capybara');
     expect(b.results[0].match_type).toBe('both');

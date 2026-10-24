@@ -24,9 +24,9 @@ export interface PassageOptions {
   labelBytes: number;
 }
 
-/** A displayed passage: its section's label (absent when the section has none) and its text with elision marks. */
+/** A displayed passage: the heading it sits under (absent when none) and its text with elision marks. */
 export interface ShownPassage {
-  section?: string;
+  heading?: string;
   text: string;
 }
 
@@ -376,9 +376,9 @@ export function selectPassages(content: string, query: string, options: PassageO
   const render = (c: { start: number; end: number; section: number }): ShownPassage => {
     const label = sections[c.section].label;
     const text = (atLineStart(content, c.start) ? '' : `${ELLIPSIS} `) + content.slice(c.start, c.end) + (atLineEnd(content, c.end) ? '' : ` ${ELLIPSIS}`);
-    return label ? { section: label, text } : { text };
+    return label ? { heading: label, text } : { text };
   };
-  const renderedBytes = (p: ShownPassage) => utf8Bytes(p.section ?? '') + utf8Bytes(p.text);
+  const renderedBytes = (p: ShownPassage) => utf8Bytes(p.heading ?? '') + utf8Bytes(p.text);
 
   if (candidates.length === 0) {
     const e = index.advance(0, content.length, W);

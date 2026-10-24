@@ -342,7 +342,7 @@ describe('V-16 / T-B1b session_search', () => {
 
     const plainArray = await run(plain.tools, 'session_search', { query: 'authentication' });
     expect(plainArray.results.length).toBeGreaterThan(0);
-    expect(plainArray.note).toBe("content_excerpt is the passage of the matched chunk that holds the query's words, or the chunk's start when it holds none (… marks are not message text); excerpt_section is that passage's section label.");
+    expect(plainArray.note).toBe("content_excerpt is the part of the matched chunk holding the query's words, or the chunk's start if none (… marks a cut, not message text).");
 
     // Healthy realm: only the envelope, around the untouched array.
     expect(await run(stale.tools, 'session_search', { query: 'authentication' })).toEqual(envelope(plainArray));

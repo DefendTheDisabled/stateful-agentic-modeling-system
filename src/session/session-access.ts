@@ -827,8 +827,8 @@ const SESSION_EXCERPT_OPTIONS = {
  */
 function matchedExcerpt(
   samsDb: Database, query: string, rowIds: ReadonlyArray<number | null>, chunkIndexOf: ReadonlyMap<number, number>,
-): { text: string; section?: string } | null {
-  let best: { text: string; section?: string; gain: number; chunk: number } | null = null;
+): { text: string; heading?: string } | null {
+  let best: { text: string; heading?: string; gain: number; chunk: number } | null = null;
   const seen = new Set<number>();
   for (const id of rowIds) {
     if (id === null || seen.has(id)) continue;
@@ -846,11 +846,11 @@ function matchedExcerpt(
     const gain = selection.spans[0]?.gain ?? 0;
     if (selection.basis !== 'terms' || selection.parts.length === 0 || gain <= 0) continue;
     if (!best || gain > best.gain || (gain === best.gain && chunk < best.chunk)) {
-      best = { text: selection.parts[0].text, section: selection.parts[0].section, gain, chunk };
+      best = { text: selection.parts[0].text, heading: selection.parts[0].heading, gain, chunk };
     }
   }
   if (!best) return null;
-  return best.section !== undefined ? { text: best.text, section: best.section } : { text: best.text };
+  return best.heading !== undefined ? { text: best.text, heading: best.heading } : { text: best.text };
 }
 
 /**
@@ -1229,7 +1229,7 @@ export async function sessionSearchDetailed(
           message_index: c.message_index,
           role: c.role,
           content_excerpt: excerpt ? excerpt.text : c.content_preview,
-          ...(excerpt?.section !== undefined ? { excerpt_section: excerpt.section } : {}),
+          ...(excerpt?.heading !== undefined ? { excerpt_heading: excerpt.heading } : {}),
           score: c.rrf_score,
           match_type: c.match_type,
         });

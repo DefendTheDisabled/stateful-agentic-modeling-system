@@ -18,7 +18,7 @@ const A = { window: 600, maxPassages: 3, totalBytes: 2000, labelBytes: 80 };
 const D = { window: 300, maxPassages: 1, totalBytes: 368, labelBytes: 60 };
 const stripMarks = (s: string) => s.replace(/^… /, '').replace(/ …$/, '');
 const shownWords = (sel: ReturnType<typeof selectPassages>) =>
-  new Set(sel.parts.flatMap(p => [...textTokens(stripMarks(p.text)), ...textTokens(p.section ?? '')]));
+  new Set(sel.parts.flatMap(p => [...textTokens(stripMarks(p.text)), ...textTokens(p.heading ?? '')]));
 const lorem = (k: number) => 'lorem ipsum dolor sit amet consectetur adipiscing elit. '.repeat(k);
 
 describe('CP-099 §3.4 passage selector', () => {
@@ -42,7 +42,7 @@ describe('CP-099 §3.4 passage selector', () => {
   });
   test('a query word found only in a heading is shown through the section label, with or without prose', () => {
     const withProse = selectPassages('# First\nUnrelated prose here.\n# Quokka\nThe governing text is here.', 'quokka', A);
-    expect(withProse.parts.some(p => (p.section ?? '').includes('Quokka') || p.text.includes('Quokka'))).toBe(true);
+    expect(withProse.parts.some(p => (p.heading ?? '').includes('Quokka') || p.text.includes('Quokka'))).toBe(true);
     const noProse = selectPassages('# Quokka\n# Next\nUnrelated prose here.', 'quokka', A);
     expect(shownWords(noProse).has('quokka')).toBe(true);
     const beyondCap = selectPassages('# ' + 'label '.repeat(20) + 'Quokka\nThe governing text is here.', 'quokka', A);
@@ -70,9 +70,9 @@ describe('CP-099 §3.4 passage selector', () => {
     let total = 0;
     for (const p of sel.parts) {
       expect(utf8Length(p.text)).toBeLessThanOrEqual(608);
-      if (p.section !== undefined) expect(utf8Length(p.section)).toBeLessThanOrEqual(80);
-      if (p.section) expect(p.text.includes(p.section.replace(/…$/, ''))).toBe(false);
-      total += utf8Length(p.text) + utf8Length(p.section ?? '');
+      if (p.heading !== undefined) expect(utf8Length(p.heading)).toBeLessThanOrEqual(80);
+      if (p.heading) expect(p.text.includes(p.heading.replace(/…$/, ''))).toBe(false);
+      total += utf8Length(p.text) + utf8Length(p.heading ?? '');
     }
     expect(total).toBeLessThanOrEqual(2000);
     const plain = selectPassages('One sentence about alpha.', 'alpha', A);
@@ -92,7 +92,7 @@ describe('CP-099 §3.4 passage selector', () => {
     const headings = selectPassages('# Only\n## Headings', 'zzz', A);
     // Headings-only text: a heading in a section without prose is also a sentence (step 2), so the no-match result is
     // the first such candidate; the true opening fallback applies only when no candidate exists at all.
-    expect(headings.basis).toBe('opening'); expect(headings.parts).toEqual([{ section: 'Only', text: 'Only' }]);
+    expect(headings.basis).toBe('opening'); expect(headings.parts).toEqual([{ heading: 'Only', text: 'Only' }]);
     expect(selectPassages('', 'x', A)).toEqual({ parts: [], spans: [], basis: 'empty', otherMatches: 0 });
   });
   test('linear cost: an 84 KB entry selects in well under a millisecond per KB', () => {
@@ -110,14 +110,14 @@ describe('CP-099 v0.7.1 tie-break (code audit finding 3)', () => {
     for (const opts of [A, D]) {
       const sel = selectPassages(text, 'embedding model', opts);
       expect(sel.basis).toBe('terms');
-      expect(sel.parts[0].section).toBe('Decision on the embedding model');
+      expect(sel.parts[0].heading).toBe('Decision on the embedding model');
       expect(sel.parts.map(p => p.text).join(' ')).toContain('retain nomic');
     }
   });
   test('a heading-only match keeps the section opening (earlier start), as before', () => {
     const text = `# Decision on the embedding model\n${weather}Nothing else here names it.\n`;
     const sel = selectPassages(text, 'embedding model', D);
-    expect(sel.parts[0].section).toBe('Decision on the embedding model');
+    expect(sel.parts[0].heading).toBe('Decision on the embedding model');
     expect(sel.parts[0].text.startsWith('The morning was grey')).toBe(true);
     expect(sel.otherMatches).toBe(0);
   });
