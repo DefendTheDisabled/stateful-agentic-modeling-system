@@ -25,8 +25,15 @@ export function findReplacement(db: Database, rowId: number): Replacement {
  * row a walk passes through is kept for later walks: rows citing old versions of one long chain (a project status
  * superseded fifty times) walk its shared suffix once instead of once per row. A walk that meets a cycle ends without a
  * current successor, and so does any later walk reaching a row of that cycle, as it would alone.
+ *
+ * CP-stm-104 §3.4 stage 4: `shouldStop`, when given, is checked before each chain step. Once it returns true the call
+ * returns the rows resolved so far; rows it did not finish are absent from the map (unresolved, not "no successor").
+ * Without it, results and cost are unchanged.
  */
-export function findReplacements(db: Database, rowIds: readonly number[]): Map<number, Replacement> {
+export function findReplacements(
+  db: Database, rowIds: readonly number[], options?: { shouldStop?: () => boolean },
+): Map<number, Replacement> {
+  const shouldStop = options?.shouldStop;
   // The supplied handle may be a temporary foreign read; close owns these cached statements.
   const lookup = db.query<ReplacementRow, [number]>(
     'SELECT id, entry_id, type, invalid_at, metadata FROM state_entries WHERE id = ?',
@@ -60,6 +67,7 @@ export function findReplacements(db: Database, rowIds: readonly number[]): Map<n
   const results = new Map<number, Replacement>();
   for (const rowId of rowIds) {
     if (results.has(rowId)) continue;
+    if (shouldStop?.()) return results;
     const original = lookup.get(rowId);
     if (!original || !isActiveEntryType(original.type)) { results.set(rowId, { immediate: null, current: null }); continue; }
     const first = next(original);
@@ -78,6 +86,8 @@ export function findReplacements(db: Database, rowIds: readonly number[]): Map<n
       visited.add(row.id);
       path.push(row.id);
       if (row.invalid_at === null) { current = row.entry_id; break; }
+      // An unfinished walk records nothing: neither its result nor the successors of the rows it passed.
+      if (shouldStop?.()) return results;
       step = next(row);
     }
     if (shared) for (const id of path) reached.set(id, current);

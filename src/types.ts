@@ -852,6 +852,8 @@ export interface InjectionMetadata {
   index_unserved_curated_count?: number;
   /** CP-stm-100 §3.2 (H-stale): marked citations after the §3.1 exclusions, distinct marked IDs, occurrences by state. */
   held_cited_not_current?: { citations: number; entries: number; by_state: Partial<Record<CitedCurrencyState, number>>; checked: boolean };
+  /** CP-stm-104 3.6: held units' redirect triples [unit, field, cited] from the same render, deduplicated and sorted (stored IDs). */
+  held_stale_pointers?: Array<[string, 'content' | 'summary', string]>;
   /** CP-stm-100 §3.2: the status entry's stored content in UTF-16 code units ÷ 4, rounded up; absent without a status. */
   status_tokens?: number;
   /** CP-stm-100 Part B: the named-entry block's outcome, named-ID count and characters charged to the index allotment. */

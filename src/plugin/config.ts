@@ -101,6 +101,8 @@ export interface SamsConfig {
   read_output_max_bytes: number;
   /** CP-stm-099: sams_search shows entries of at most this many bytes whole, when the page has room (default 16384) */
   read_full_text_max_bytes: number;
+  /** CP-stm-104: offer state-manager one "Item to check" after its request (default true). An emergency off for the one CP-104 part that writes what no caller asked for; false removes only the notice. */
+  repair_offers: boolean;
   /** Max results for session_search (default: 20) */
   session_search_max_results: number;
   /** Embedding inference device (default: 'auto' → WebGPU → DML/CUDA by platform → CPU) */
@@ -181,6 +183,7 @@ const CONFIG_DEFAULTS: SamsConfig = {
   file_search_max_results: 8,
   read_output_max_bytes: READ_OUTPUT_MAX_BYTES_DEFAULT,
   read_full_text_max_bytes: READ_FULL_TEXT_MAX_BYTES_DEFAULT,
+  repair_offers: true,
   session_search_max_results: SESSION_SEARCH_MAX_RESULTS,
   embedding_device: DEFAULT_EMBEDDING_DEVICE,
   embedding_broker_enabled: DEFAULT_EMBEDDING_BROKER_ENABLED,
@@ -513,6 +516,7 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     file_search_max_results: mergeNumber(config.file_search_max_results, overrides.file_search_max_results, 1, 100),
     read_output_max_bytes: Math.floor(mergeNumber(config.read_output_max_bytes, overrides.read_output_max_bytes, 8192, 1048576)),
     read_full_text_max_bytes: Math.floor(mergeNumber(config.read_full_text_max_bytes, overrides.read_full_text_max_bytes, 0, 1048576)),
+    repair_offers: mergeBoolean(config.repair_offers, overrides.repair_offers),
     session_search_max_results: mergeNumber(config.session_search_max_results, overrides.session_search_max_results, 1, 100),
     embedding_device: mergeEmbeddingDevice(config.embedding_device, overrides.embedding_device),
     // CP-063: broker selection and its binding
