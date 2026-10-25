@@ -6,7 +6,7 @@ import { ENTRY_TYPES } from '../types.js';
 import { canStoreInto, meaningUsable, vectorProvenanceAvailable, vectorFamilyPopulation } from '../embedding/vector-space.js';
 import { vectorFamilies, vectorFamilySourcesPresent, vectorFamilyStatusCounts } from '../embedding/vector-family.js';
 import { getEmbeddingRecovery } from '../lifecycle/embedding-recovery.js';
-import { vectorCurrencyJobWork } from '../lifecycle/vector-currency.js';
+import { vectorCurrencyJobWork, VECTOR_JOB_CHECKPOINT_PREFIX } from '../lifecycle/vector-currency.js';
 import { localOffsetTime, providerRecoveryView, providerVectorSpace } from '../embedding/visibility.js';
 import { readGpuIncidents, summarizeGpuIncidents } from '../embedding/broker/gpu-incidents.js';
 
@@ -140,7 +140,7 @@ function vectorStatusSnapshot(db: Database, provider: EmbeddingProvider | null, 
     const raw = JSON.parse(meta.get('vector_job_completed_at') ?? 'null');
     if (raw && typeof raw.at === 'string' && Number.isFinite(Date.parse(raw.at))) {
       completed = { at: localOffsetTime(raw.at) };
-      for (const key of ['refreshed', 'checkedCohorts', 'retiredLegacy', 'unreadableSampleRows']) if (Number.isSafeInteger(raw[key]) && raw[key] >= 0) completed[key] = raw[key];
+      for (const key of ['refreshed', 'checkedCohorts', 'retiredLegacy', 'drawnSampleRows', 'readableSampleRows', 'unreadableSampleRows', 'sampleReadErrors']) if (Number.isSafeInteger(raw[key]) && raw[key] >= 0) completed[key] = raw[key];
     }
   } catch { /* not a completion receipt */ }
   const work = mode ? vectorCurrencyJobWork(reader, mode, observed?.spaceId) : null;
@@ -148,6 +148,19 @@ function vectorStatusSnapshot(db: Database, provider: EmbeddingProvider | null, 
     const recorded = meta.get(`vector_job_count:${key}`), value = recorded === undefined ? NaN : Number(recorded);
     return [key, Number.isSafeInteger(value) && value >= 0 ? value : 'not_recorded'];
   }));
+  const checkpoints: Record<string, unknown>[] = [];
+  for (const [key, value] of meta) if (key.startsWith(VECTOR_JOB_CHECKPOINT_PREFIX)) {
+    try {
+      const raw = JSON.parse(value);
+      if (raw?.reason !== 'veto_not_evaluable' || !Object.hasOwn(names, raw.table)
+        || typeof raw.cohort !== 'string' || typeof raw.spaceId !== 'string'
+        || (observed && raw.spaceId !== observed.spaceId)
+        || !['target', 'drawn', 'readable', 'unreadable'].every(field => Number.isSafeInteger(raw[field]) && raw[field] >= 0)) continue;
+      checkpoints.push({ reason: raw.reason, table: raw.table, cohort: raw.cohort, spaceId: raw.spaceId,
+        target: raw.target, drawn: raw.drawn, readable: raw.readable, unreadable: raw.unreadable });
+      anomalies.push(`${names[raw.table]}: known-binding integrity veto not evaluable; cohort retained pending a director checkpoint`);
+    } catch { /* no valid checkpoint inferred from unreadable metadata */ }
+  }
   let lastAudit: Record<string, unknown> | undefined, unresolvedAudit = false;
   try {
     const raw = JSON.parse(meta.get('vector_audit_last_result') ?? 'null');
@@ -174,7 +187,7 @@ function vectorStatusSnapshot(db: Database, provider: EmbeddingProvider | null, 
     observation: 'Store compatibility is policy, not proof of service. Eligibility is against a space observed from an actual successful vector in this process; stored declarations never stand in for it.',
     tables, job: { state: completed ? 'complete' : 'not_completed', current_legacy_entries: currentLegacy,
       retired_legacy_entries: retiredLegacy, remaining_cohorts: work?.remainingCohorts ?? 'unknown',
-      eligible_work: work?.eligible ?? 'unknown', progress,
+      eligible_work: work?.eligible ?? 'unknown', progress, checkpoints,
       counts_space: observed ? 'observed_in_this_process' : meta.has('vector_job_completed_space') ? 'last_completed_job' : 'not_yet_observed',
       ...(completed ? { completion: completed } : {}) }, ...(lastAudit ? { last_audit: lastAudit } : {}) };
   if (checking || pending > 0 || currentLegacy > 0 || withoutProvenance > 0 || unresolvedAudit) result.audit = vectorAuditCommands(databasePath);

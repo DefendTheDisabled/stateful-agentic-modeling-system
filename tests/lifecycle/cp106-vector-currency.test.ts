@@ -5,6 +5,7 @@ import * as schema from '../../src/core/schema.js';
 import { loadExtensions } from '../../src/core/database.js';
 import type { EmbeddingProvider } from '../../src/types.js';
 import { BLOB_FAMILY, createBlobFixture, enrollBlobFixture } from '../fixtures/cp106-blob-family.js';
+import { vectorStatus } from '../../src/read/embedding-status.js';
 
 const spacePath = '../../src/embedding/vector-space.js', currencyPath = '../../src/lifecycle/vector-currency.js';
 const registryPath = '../../src/embedding/vector-family.js';
@@ -88,7 +89,117 @@ function verdict(db: Database, table = 'vec_project_files', cohort = UNKNOWN) {
 }
 
 describe('CP106 conditional audit and synchronous-disposal boundaries', () => {
-  test('U3 S2: unreadable sampled session is isolated; later cohort and completion audit continue', async () => {
+  test('U3R N1: auditor 250-row missing-text repro never admits the unsampled sentinel remainder', async () => {
+    const { c, v } = contract(); const db = fixture(), provider = new Provider();
+    const ids = Array.from({ length: 250 }, (_, i) => { const id = session(db, `probe ${i}`); legacy(db, 'vec_session_messages', id); return id; });
+    const saved = db.query<{ rowid: number; content: string }, []>('SELECT rowid,content FROM session_content_fts').all();
+    db.exec('DELETE FROM session_content_fts');
+    const result = await c.runVectorCurrencyJob(db, provider, { yield: noYield });
+    expect(verdict(db, 'vec_session_messages')?.verdict).toBe('refused');
+    expect(JSON.parse(verdict(db, 'vec_session_messages').basis)).toMatchObject({ target: 200, drawn: 250, readable: 0, unreadable: 250, sampleSize: 0 });
+    expect(provider.batchCalls).toHaveLength(0);
+    expect(db.query<{ n: number }, []>('SELECT count(*) AS n FROM vec_session_messages').get()!.n).toBe(250);
+    for (const row of saved) db.query("INSERT INTO session_content_fts(rowid,session_id,message_id,chunk_index,content) VALUES (?,'currency-session',0,0,?)").run(row.rowid, row.content);
+    expect(v.getEligibleVectors(db, 'vec_session_messages', ids, v.spaceFromAttribution(GPU)).size).toBe(0);
+    expect(result.refusedCohorts).toBe(1);
+  });
+  test('U3R N1: thrown source read is failed job work, never row deletion or a cohort verdict', async () => {
+    const { c } = contract(); const db = fixture(), provider = new Provider();
+    db.transaction(() => { for (let i = 0; i < 250; i++) legacy(db, 'vec_session_messages', session(db, `read error ${i}`)); })();
+    const faulty = new Proxy(db, { get(target, key) {
+      if (key === 'query') return (sql: string) => {
+        if (sql.includes('session_content_fts')) throw new Error('injected systematic source read error');
+        return target.query(sql);
+      };
+      const value = Reflect.get(target, key, target); return typeof value === 'function' ? value.bind(target) : value;
+    } });
+    const result = await c.runVectorCurrencyJob(faulty, provider, { yield: noYield });
+    expect(result.failed).toBeGreaterThan(0); expect(result.done).toBe(false);
+    expect(verdict(db, 'vec_session_messages')).toBeNull();
+    expect(db.query<{ n: number }, []>('SELECT count(*) AS n FROM vec_session_messages').get()!.n).toBe(250);
+    expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM vector_provenance WHERE vec_table='vec_session_messages'").get()!.n).toBe(250);
+    expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM session_message_embeddings WHERE embedding_status='complete'").get()!.n).toBe(250);
+    expect(result).toMatchObject({ drawnSampleRows: 1, readableSampleRows: 0, unreadableSampleRows: 0, sampleReadErrors: 1 });
+  });
+  for (const readable of [0, 2]) test(`U3R N1: known binding with ${readable}/3 readable rows is a visible veto-not-evaluable checkpoint, not admission or re-embedding`, async () => {
+    const { c, v } = contract(); const db = fixture(), provider = new Provider(), known = v.legacySpaceForBinding(GPU.binding)!;
+    const ids = Array.from({ length: 3 }, (_, i) => { const id = session(db, `known ${i}`); legacy(db, 'vec_session_messages', id, { cohort: known.spaceId, binding: GPU.binding }); return id; });
+    db.query("INSERT INTO vector_legacy_provisional(vec_table,legacy_space_id,label,basis,decided_at) VALUES('vec_session_messages',?,?,'fixture',datetime('now'))").run(known.spaceId, known.label);
+    const space = v.spaceFromAttribution(GPU)!;
+    expect(v.getEligibleVectors(db, 'vec_session_messages', ids, space).size).toBe(3);
+    for (const id of ids.slice(readable)) db.query('DELETE FROM session_content_fts WHERE rowid=?').run(id);
+    const before = JSON.stringify(['vector_provenance', 'vec_session_messages', 'session_message_embeddings'].map(table => db.query(`SELECT * FROM ${table} ORDER BY rowid`).all()));
+    const result = await c.runVectorCurrencyJob(db, provider, { yield: noYield });
+    expect(verdict(db, 'vec_session_messages', known.spaceId)).toBeNull();
+    expect(result).toMatchObject({ done: false, remainingCohorts: 1, checkpoints: [{ reason: 'veto_not_evaluable', target: 3, drawn: 3, readable, unreadable: 3 - readable }] });
+    expect(JSON.stringify(['vector_provenance', 'vec_session_messages', 'session_message_embeddings'].map(table => db.query(`SELECT * FROM ${table} ORDER BY rowid`).all()))).toBe(before);
+    expect(v.getEligibleVectors(db, 'vec_session_messages', ids, space).size).toBe(0);
+    expect((vectorStatus(db, null, new Map(), ':memory:', []) as any).job.checkpoints).toMatchObject([{ reason: 'veto_not_evaluable', readable }]);
+    expect(provider.batchCalls).toHaveLength(0);
+  });
+  test('U3R N1: one confirmed-missing row draws a replacement and still yields a full valid sample', async () => {
+    const { c } = contract(); const db = fixture(), provider = new Provider();
+    const ids = Array.from({ length: 201 }, (_, i) => { const id = session(db, `replacement ${i}`); legacy(db, 'vec_session_messages', id); return id; });
+    db.query('DELETE FROM session_content_fts WHERE rowid=?').run(ids[0]);
+    const result = await c.runVectorCurrencyJob(db, provider, { yield: noYield });
+    const receipt = verdict(db, 'vec_session_messages');
+    expect(receipt.verdict).toBe('admitted');
+    expect(JSON.parse(receipt.basis)).toMatchObject({ target: 200, drawn: 201, readable: 200, unreadable: 1, sampleSize: 200 });
+    expect(result).toMatchObject({ done: true, failed: 0, drawnSampleRows: 201, readableSampleRows: 200, unreadableSampleRows: 1 });
+    expect(provider.batchCalls.flat()).toHaveLength(200);
+    expect(provenance(db, 'vec_session_messages', ids[0])).toBeNull();
+    expect(db.query<{ n: number }, []>('SELECT count(*) AS n FROM vec_session_messages').get()!.n).toBe(200);
+  });
+  test('U3R N1: a late thrown source read fails the job without publishing a verdict', async () => {
+    const { c } = contract(); const db = fixture(), provider = new Provider(); let fail = false;
+    legacy(db, 'vec_session_messages', session(db, 'late read fault'));
+    const faulty = new Proxy(db, { get(target, key) {
+      if (key === 'query') return (sql: string) => { if (fail && sql.includes('session_content_fts')) throw new Error('late source read'); return target.query(sql); };
+      const value = Reflect.get(target, key, target); return typeof value === 'function' ? value.bind(target) : value;
+    } });
+    const result = await c.runVectorCurrencyJob(faulty, provider, { yield: noYield, beforeVerdictCommit: async () => { fail = true; } });
+    expect(result.failed).toBeGreaterThan(0); expect(result.done).toBe(false);
+    expect(verdict(db, 'vec_session_messages')).toBeNull(); expect(provenance(db, 'vec_session_messages', 1)).not.toBeNull();
+    expect(db.query<{ n: number }, []>('SELECT count(*) AS n FROM vec_session_messages').get()!.n).toBe(1);
+  });
+  test('U3R N1: missing text restored before isolation is not deleted', async () => {
+    const { c } = contract(); const db = fixture(), provider = new Provider(); let restored = false;
+    const ids = Array.from({ length: 201 }, (_, i) => { const id = session(db, `restored ${i}`); legacy(db, 'vec_session_messages', id); return id; });
+    db.query('DELETE FROM session_content_fts WHERE rowid=?').run(ids[0]);
+    const result = await c.runVectorCurrencyJob(db, provider, { yield: async () => {
+      if (!restored) { restored = true; db.query("INSERT INTO session_content_fts(rowid,session_id,message_id,chunk_index,content) VALUES (?,'currency-session',0,0,'restored 0')").run(ids[0]); }
+    } });
+    expect(result.done).toBe(true); expect(verdict(db, 'vec_session_messages').verdict).toBe('admitted');
+    expect(provenance(db, 'vec_session_messages', ids[0])).not.toBeNull();
+    expect(db.query<{ n: number }, []>('SELECT count(*) AS n FROM vec_session_messages').get()!.n).toBe(201);
+  });
+  test('U3R N1: a concurrent completed check wins over a stale incomplete draw', async () => {
+    const { c, v } = contract(); const db = fixture(), provider = new Provider(), known = v.legacySpaceForBinding(GPU.binding)!;
+    const ids = Array.from({ length: 3 }, (_, i) => { const id = session(db, `concurrent ${i}`); legacy(db, 'vec_session_messages', id, { cohort: known.spaceId, binding: GPU.binding }); return id; });
+    db.query('DELETE FROM session_content_fts WHERE rowid=?').run(ids[0]); let resumed = false;
+    const result = await c.runVectorCurrencyJob(db, provider, { batchSize: 1, yield: async () => {
+      if (resumed) return; resumed = true;
+      db.query("INSERT INTO session_content_fts(rowid,session_id,message_id,chunk_index,content) VALUES (?,'currency-session',0,0,'concurrent 0')").run(ids[0]);
+      expect((await c.runVectorCurrencyJob(db, new Provider(), { yield: noYield })).done).toBe(true);
+    } });
+    expect(result.checkpoints).toEqual([]); expect(verdict(db, 'vec_session_messages', known.spaceId).verdict).toBe('admitted');
+    expect((vectorStatus(db, null, new Map(), ':memory:', []) as any).job.checkpoints).toEqual([]);
+  });
+  test('U3R N1: replacement cursor abort+close records draws but performs no late SQL', async () => {
+    const { c } = contract(); const db = fixture(), provider = new Provider(), abort = new AbortController(); let yields = 0, closed = false, late = 0;
+    for (let i = 0; i < 250; i++) legacy(db, 'vec_session_messages', session(db, `dispose ${i}`));
+    db.exec('DELETE FROM session_content_fts');
+    const guarded = new Proxy(db, { get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (typeof value !== 'function') return value;
+      return (...args: any[]) => { if (closed && ['query', 'prepare', 'exec'].includes(String(key))) { late++; throw new Error('late SQL'); } return value.apply(target, args); };
+    } });
+    const result = await c.runVectorCurrencyJob(guarded, provider, { signal: abort.signal, batchSize: 1, yield: async () => {
+      if (++yields === 201) { abort.abort(); close(db); closed = true; }
+    } });
+    expect(result.interrupted).toBe(true); expect(result.drawnSampleRows).toBe(201); expect(late).toBe(0);
+  });
+  test('U3 S2: unreadable sentinel cohort is logically isolated; later cohort and completion audit continue', async () => {
     const { c, v } = contract(); const db = fixture(), provider = new Provider();
     const bad = session(db, 'missing FTS'), good = session(db, 'healthy cohort');
     legacy(db, 'vec_session_messages', bad);
@@ -101,8 +212,9 @@ describe('CP106 conditional audit and synchronous-disposal boundaries', () => {
     expect(result).toMatchObject({ done: true, unreadableSampleRows: 1, failed: 0 });
     expect(verdict(db, 'vec_session_messages', known.spaceId)?.verdict).toBe('admitted');
     expect(row(db, stale).embedding_status).toBe('pending');
-    expect(provenance(db, 'vec_session_messages', bad)).toBeNull();
-    expect(db.query<{ embedding_status: string }, [number]>('SELECT embedding_status FROM session_message_embeddings WHERE id=?').get(bad)?.embedding_status).toBe('pending');
+    expect(verdict(db, 'vec_session_messages')?.verdict).toBe('refused');
+    expect(provenance(db, 'vec_session_messages', bad)).not.toBeNull();
+    expect(v.getEligibleVectors(db, 'vec_session_messages', [bad], v.spaceFromAttribution(GPU)).size).toBe(0);
     expect(JSON.parse(db.query<{ value: string }, []>("SELECT value FROM project_meta WHERE key='vector_job_completed_at'").get()!.value).unreadableSampleRows).toBe(1);
     expect(provider.batchCalls.flat()).toContain('healthy cohort');
   });
