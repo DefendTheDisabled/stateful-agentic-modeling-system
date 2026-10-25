@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { cosine, distribution, finiteConsistency, scanShape, shapeAdmission, scalarParity, replayGate0b } from '../fixtures/cp106-runtime/metrics.js';
+import { buildSupervisorArgv, parseSupervisorArguments } from '../../src/embedding/broker/supervisor.js';
+import { SUPERVISOR_IDLE_SHUTDOWN_MIN_MS } from '../../src/embedding/broker/constants.js';
 
 describe('CP106 runtime instrument discrimination (pure; not native GPU evidence)', () => {
   const a = new Float32Array([1, 0]), b = new Float32Array([0, 1]);
@@ -28,5 +30,11 @@ describe('CP106 runtime instrument discrimination (pure; not native GPU evidence
     const replay = replayGate0b(fixture); // synthetic parser control, NOT observed Qwen evidence
     expect(replay.mixed).toMatchObject({ pass: false, reason: 'nonfinite' });
     expect(replay.equal.pass).toBe(true);
+  });
+  test('real supervisor CLI accepts the fixture floor, not the old 1s value', () => {
+    const args = { runtimeDirectory: import.meta.dir, endpoint: 'owned-test', workerEntry: import.meta.path,
+      cacheRoot: import.meta.dir, buildIdentity: 'cp106-contract-only', executionProvider: 'webgpu' as const };
+    expect(parseSupervisorArguments(buildSupervisorArgv({ ...args, idleShutdownMs: SUPERVISOR_IDLE_SHUTDOWN_MIN_MS })).ok).toBe(true);
+    expect(parseSupervisorArguments(buildSupervisorArgv({ ...args, idleShutdownMs: 1_000 })).ok).toBe(false);
   });
 });

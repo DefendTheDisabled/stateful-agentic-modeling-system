@@ -45,7 +45,9 @@ export async function makeClient(job: RuntimeJob, diagnosticCold = false) {
     autoStart: { supervisorEntry: join(job.sourceRoot, 'tests/fixtures/cp106-runtime/supervisor-entry.ts'),
       workerEntry: job.workerEntry ?? join(job.sourceRoot, 'src/embedding/broker/worker.ts'), cacheRoot: models,
       buildIdentity: 'cp106-owned-native-runtime', executionProvider: binding.executionProvider,
-      idleShutdownMs: 1_000, lockWaitMs: constants.SUPERVISOR_TEARDOWN_LOCK_WAIT_MS,
+      // The real CLI parser refuses less than its derived 15s floor. The old
+      // 1s fixture value died before registration, not during GPU startup.
+      idleShutdownMs: constants.SUPERVISOR_IDLE_SHUTDOWN_MIN_MS, lockWaitMs: constants.SUPERVISOR_TEARDOWN_LOCK_WAIT_MS,
       startWaitMs: diagnosticCold ? 120_000 : constants.STARTING_SUPERVISOR_WAIT_MS,
       failureBound: { threshold: constants.CROSS_GENERATION_FAILURE_THRESHOLD,
         windowMs: constants.CROSS_GENERATION_FAILURE_WINDOW_MS, cooldownMs: constants.CROSS_GENERATION_FAILURE_COOLDOWN_MS } },
