@@ -2,34 +2,22 @@
  * This is not a live old binary, and never starts a process/model. */
 import { expect, test } from 'bun:test';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { existsSync, readFileSync } from 'node:fs';
+import { Database } from 'bun:sqlite';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { feature } from '../fixtures/cp106-runtime/contracts.js';
+import { ca56Modules } from '../fixtures/cp106-ca56-source.js';
 import { elect, type ElectionDependencies } from '../../src/embedding/broker/election.js';
 import * as failureRecord from '../../src/embedding/broker/failure-record.js';
 import { initialDiagnostics, readDiagnostics, writeDiagnostics } from '../../src/embedding/broker/diagnostics.js';
+import { initializeProjectDatabase } from '../../src/core/migrations.js';
+import { loadExtensions } from '../../src/core/database.js';
+import { applyVecSchema } from '../../src/core/schema.js';
+import { getEligibleVector, spaceFromAttribution, storeVector } from '../../src/embedding/vector-space.js';
+import { auditVectorCurrency } from '../../src/lifecycle/vector-currency.js';
 
-const BASE = 'a8615f925114fb33cd403ab23507310174e9d903';
-const packageRoot = join(import.meta.dir, '..', '..');
 const { initialGenerations, writeGenerations, writeSupervisorExit } = failureRecord;
 const readGpuRecovery = feature<typeof failureRecord.readGpuRecovery>(failureRecord, 'readGpuRecovery');
-// An archived whole base has no Git metadata. Its owner-recorded origin points
-// at the REAL repository only for this read-only `git show <exactbase>:...`.
-const origin = join(packageRoot, '.cp106-baseline-origin.json');
-const gitRoot = existsSync(origin) ? JSON.parse(readFileSync(origin, 'utf8')).repository : packageRoot;
-async function legacy(name: 'election' | 'diagnostics', dir: string): Promise<Record<string, any>> {
-  const source = Bun.spawnSync(['git', 'show', `${BASE}:src/embedding/broker/${name}.ts`], {
-    cwd: gitRoot, stdout: 'pipe', stderr: 'pipe', timeout: 5000,
-  });
-  expect(source.exitCode).toBe(0);
-  // Only move module-relative dependency coordinates to their existing home.
-  // The tested elector/parser body and its closed vocabularies remain base bytes.
-  const text = new TextDecoder().decode(source.stdout).replace(/(['"])\.\/([^'"\r\n]+)\1/g,
-    (_all, _quote, path) => JSON.stringify(join(packageRoot, 'src', 'embedding', 'broker', path).replaceAll('\\', '/')));
-  const target = join(dir, `base-${name}.ts`); await Bun.write(target, text);
-  return import(pathToFileURL(target).href);
-}
+const legacy = ca56Modules();
 test('CP106 G-MIX: old elector reads new generations but ignores the new recovery wait (outside guarantee)', async () => {
   const dir = createIsolatedTestDir('cp106-old-elector');
   const now = Date.now(), boot = now - 1_000_000; let spawns = 0;
@@ -41,12 +29,12 @@ test('CP106 G-MIX: old elector reads new generations but ignores the new recover
   writeGenerations(dir, { ...initialGenerations(), generationsOpened: 1 }); writeSupervisorExit(dir, 'gpu_context_lost');
   expect((await elect(request, deps)).status).toBe('gpu_blocked');
   expect(readGpuRecovery(dir).status).toBe('ok'); expect(spawns).toBe(0);
-  const old = await legacy('election', dir);
+  const old = await legacy('src/embedding/broker/election.ts');
   expect((await old.elect(request, deps)).status).toBe('elected'); expect(spawns).toBe(1);
 });
 test('CP106 G-MIX: new diagnostics members parse here, old reader rejects; old-vocabulary control parses in both', async () => {
   const dir = createIsolatedTestDir('cp106-old-diagnostics');
-  const old = await legacy('diagnostics', dir);
+  const old = await legacy('src/embedding/broker/diagnostics.ts');
   const record = initialDiagnostics({ runtimeDirectory: dir, runtimeDirectoryBranch: 'xdg_state_home',
     endpoint: 'cp106-test-endpoint', supervisorGeneration: 1, singletonScope: null, nowMs: 1_000_000 });
   writeDiagnostics(dir, record);
@@ -57,4 +45,73 @@ test('CP106 G-MIX: new diagnostics members parse here, old reader rejects; old-v
     if (read.status === 'ok') expect(read.record.events[0]?.event).toBe(event);
     expect(old.readDiagnostics(dir).status).toBe('malformed');
   }
+});
+
+test('U1 ca56 generation/exit parsers read candidate records; old-vocabulary positive remains readable', async () => {
+  const dir = createIsolatedTestDir('cp106-old-records');
+  const old: typeof failureRecord = await legacy('src/embedding/broker/failure-record.ts');
+  writeGenerations(dir, { ...initialGenerations(), generationsOpened: 1 });
+  expect(old.readGenerations(dir).status).toBe('ok');
+  writeSupervisorExit(dir, 'idle'); expect(old.readSupervisorExit(dir).status).toBe('ok');
+  writeSupervisorExit(dir, 'gpu_context_lost');
+  expect(old.readSupervisorExit(dir).status).toBe('ok');
+});
+
+test('U1 ca56 real open/runner/B1 reads genuine 17 and migrated 18 without resetting or altering the database', async () => {
+  const oldMigrations: typeof import('../../src/core/migrations.js') = await legacy('src/core/migrations.ts');
+  const oldDatabase: typeof import('../../src/core/database.js') = await legacy('src/core/database.ts');
+  const oldSchema: typeof import('../../src/core/schema.js') = await legacy('src/core/schema.ts');
+  expect(oldMigrations.getMigrationManifest().at(-1)).toEqual({ version: 17, name: 'cp104_history_write_id' });
+  const path = join(createIsolatedTestDir('cp106-old-open'), 'sams.db');
+  let db = new Database(path);
+  try {
+    expect(oldMigrations.initializeProjectDatabase(db).migrationResult).toMatchObject({ success: true, current_version: 17 });
+    expect(loadExtensions(db).vecLoaded).toBe(true); oldSchema.applyVecSchema(db);
+    db.exec("INSERT INTO state_entries(entry_id,type,content,actor_type,embedding_status) VALUES('u1:1','observation','rollback input','agent','complete')");
+    const vector = new Float32Array(768); vector[0] = 1;
+    db.query('INSERT INTO vec_state_entries(rowid,content_embedding) VALUES(1,?)').run(vector);
+    db.close(); db = oldDatabase.openExistingDatabase(path);
+    expect(oldMigrations.initializeProjectDatabase(db).migrationResult).toMatchObject({ success: true, applied: [], current_version: 17 });
+    expect(initializeProjectDatabase(db).migrationResult).toMatchObject({ success: true, applied: [18], current_version: 18 });
+    expect(loadExtensions(db).vecLoaded).toBe(true); applyVecSchema(db);
+    const attribution = { binding: 'webgpu/fp16', modelArtifactManifest: 'u1-model', tokenizerArtifactManifest: 'u1-tokenizer' };
+    expect(storeVector(db, { table: 'vec_state_entries', rowid: 1, sourceText: 'rollback input', vector, attribution, path: 'scalar', replace: true }).stored).toBe(true);
+    const snapshot = () => JSON.stringify(['schema_migrations', 'state_entries', 'vector_provenance', 'vector_spaces', 'vector_table_spaces']
+      .map(table => [table, db.query(`SELECT * FROM ${table} ORDER BY rowid`).all()]));
+    const before = snapshot();
+    db.close(); db = oldDatabase.openExistingDatabase(path); expect(oldDatabase.loadExtensions(db).vecLoaded).toBe(true);
+    expect(oldMigrations.initializeProjectDatabase(db).migrationResult).toMatchObject({ success: true, applied: [], current_version: 18 });
+    expect(oldSchema.ensureIndexTables(db, { vecLoaded: true }).outcome).toBe('present');
+    expect(snapshot()).toBe(before);
+    expect(new Float32Array(db.query<any, []>('SELECT content_embedding FROM vec_state_entries WHERE rowid=1').get().content_embedding.buffer)[0]).toBe(1);
+    expect(getEligibleVector(db, 'vec_state_entries', 1, spaceFromAttribution(attribution))).toEqual(vector);
+    expect(db.query('PRAGMA foreign_key_check').all()).toEqual([]);
+    expect(db.query('PRAGMA quick_check').get()).toEqual({ quick_check: 'ok' });
+  } finally { db.close(); }
+});
+
+test('U1 old FTS-only writer census residual: same text preserves; changed text needs the CP106 audit', async () => {
+  const old = await ca56Modules({ 'src/session/session-embeddings.ts': ['insertFtsRow'] })('src/session/session-embeddings.ts');
+  const db = new Database(':memory:');
+  try {
+    expect(initializeProjectDatabase(db).migrationResult.success).toBe(true);
+    expect(loadExtensions(db).vecLoaded).toBe(true); applyVecSchema(db);
+    db.exec("INSERT INTO session_message_embeddings(id,session_id,message_index,role,content_hash,embedding_status) VALUES(1,'u1-session',0,'user','metadata-hash','complete')");
+    db.exec("INSERT INTO session_content_fts(rowid,session_id,message_id,chunk_index,content) VALUES(1,'u1-session',0,0,'old FTS input')");
+    const attribution = { binding: 'webgpu/fp16', modelArtifactManifest: 'u1-model', tokenizerArtifactManifest: 'u1-tokenizer' };
+    const vector = new Float32Array(768); vector[0] = 1;
+    expect(storeVector(db, { table: 'vec_session_messages', rowid: 1, sourceText: 'old FTS input', vector, attribution, path: 'scalar', replace: true }).stored).toBe(true);
+    const pid = db.query<any, []>('SELECT pid FROM vector_provenance').get().pid;
+    old.insertFtsRow(db, 1, 'u1-session', 0, 0, 'old FTS input');
+    expect((await auditVectorCurrency(db, 'vec_session_messages', { repair: false })).findings).toBe(0);
+    expect(getEligibleVector(db, 'vec_session_messages', 1, spaceFromAttribution(attribution))).toEqual(vector);
+    old.insertFtsRow(db, 1, 'u1-session', 0, 0, 'changed FTS input');
+    // Virtual-FTS writes do not fire metadata status/hash triggers. This is an observed
+    // outside-H5-guarantee residual, not an assertion that the old writer is protected.
+    expect(db.query<any, []>('SELECT pid FROM vector_provenance').get().pid).toBe(pid);
+    expect(getEligibleVector(db, 'vec_session_messages', 1, spaceFromAttribution(attribution))).toEqual(vector);
+    expect((await auditVectorCurrency(db, 'vec_session_messages', { yield: async () => {} })).quarantined).toBe(1);
+    expect(getEligibleVector(db, 'vec_session_messages', 1, spaceFromAttribution(attribution))).toBeNull();
+    expect(db.query<any, []>('SELECT content FROM session_content_fts WHERE rowid=1').get().content).toBe('changed FTS input');
+  } finally { db.close(); }
 });
