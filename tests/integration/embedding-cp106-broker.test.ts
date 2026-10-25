@@ -3,13 +3,12 @@ import { mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'no
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
+import { feature, optionalSourceModule } from '../fixtures/cp106-runtime/contracts.js';
 import { elect, freshEndpointName, type ElectionDependencies } from '../../src/embedding/broker/election.js';
-import { advanceGpuRecovery, initialGenerations, readGenerations, readGpuRecovery, writeGenerations,
-  writeGpuRecovery, writeSupervisorExit, readSupervisorExit, loadGpuRecoverySnapshot,
-  writeToken, writeEndpoint, type GpuRecoveryRecord } from '../../src/embedding/broker/failure-record.js';
-import { appendGpuIncident, GpuStderrClassifier, makeGpuIncident, readGpuIncidents, summarizeGpuIncidents } from '../../src/embedding/broker/gpu-incidents.js';
+import * as failureRecord from '../../src/embedding/broker/failure-record.js';
+import type { GpuRecoveryRecord } from '../../src/embedding/broker/failure-record.js';
 import { Supervisor, resolveStartBinding, type WorkerHost, type SupervisorDiagnostic } from '../../src/embedding/broker/supervisor.js';
-import { BrokerClient, measuredEstablishmentPatienceMs } from '../../src/embedding/broker/client.js';
+import * as clientModule from '../../src/embedding/broker/client.js';
 import { BrokerEmbeddingProvider, createBrokerProviders, createRetryableBrokerProviders } from '../../src/embedding/broker/provider.js';
 import { linuxStartupDetail } from '../../src/embedding/broker/custody-backend.js';
 import { AvailabilitySeam, BrokerRealmMirror } from '../../src/embedding/broker/availability.js';
@@ -18,9 +17,30 @@ import { FrameReader, encodeResponseFrame } from '../../src/embedding/broker/fra
 import { PROOF_DOMAIN_SERVER, PROTOCOL_VERSION, computeProof, encodeHandshakeServerProof,
   encodeHealthObject, generateNonce, generateToken, encodeSuccessHeader, encodeVectorPayload,
   encodeFailureHeader } from '../../src/embedding/broker/protocol.js';
-import { embeddingDeviceChain, resolveEmbeddingMode } from '../../src/embedding/mode.js';
-import { embedDocumentAttributed, embedQueryAttributed, embedDocumentBatchAttributed, InProcessEmbeddingProvider } from '../../src/write/embedding.js';
+import * as embeddingModule from '../../src/write/embedding.js';
 import { getEmbeddingRealmGuard } from '../../src/write/embedding-process-guard.js';
+
+const { initialGenerations, readGenerations, writeGenerations, writeSupervisorExit, readSupervisorExit, writeToken, writeEndpoint } = failureRecord;
+const advanceGpuRecovery = feature<typeof failureRecord.advanceGpuRecovery>(failureRecord, 'advanceGpuRecovery');
+const readGpuRecovery = feature<typeof failureRecord.readGpuRecovery>(failureRecord, 'readGpuRecovery');
+const writeGpuRecovery = feature<typeof failureRecord.writeGpuRecovery>(failureRecord, 'writeGpuRecovery');
+const loadGpuRecoverySnapshot = feature<typeof failureRecord.loadGpuRecoverySnapshot>(failureRecord, 'loadGpuRecoverySnapshot');
+const incidentModule = await optionalSourceModule('src/embedding/broker/gpu-incidents.ts');
+type Incidents = typeof import('../../src/embedding/broker/gpu-incidents.js');
+const appendGpuIncident = feature<Incidents['appendGpuIncident']>(incidentModule, 'appendGpuIncident');
+const GpuStderrClassifier = feature<Incidents['GpuStderrClassifier']>(incidentModule, 'GpuStderrClassifier');
+const makeGpuIncident = feature<Incidents['makeGpuIncident']>(incidentModule, 'makeGpuIncident');
+const readGpuIncidents = feature<Incidents['readGpuIncidents']>(incidentModule, 'readGpuIncidents');
+const summarizeGpuIncidents = feature<Incidents['summarizeGpuIncidents']>(incidentModule, 'summarizeGpuIncidents');
+const { BrokerClient } = clientModule;
+type BrokerClient = InstanceType<typeof clientModule.BrokerClient>;
+const measuredEstablishmentPatienceMs = feature<typeof clientModule.measuredEstablishmentPatienceMs>(clientModule, 'measuredEstablishmentPatienceMs');
+const modeModule = await optionalSourceModule('src/embedding/mode.ts');
+type Modes = typeof import('../../src/embedding/mode.js');
+const embeddingDeviceChain = feature<Modes['embeddingDeviceChain']>(modeModule, 'embeddingDeviceChain');
+const resolveEmbeddingMode = feature<Modes['resolveEmbeddingMode']>(modeModule, 'resolveEmbeddingMode');
+const { embedDocumentAttributed, embedDocumentBatchAttributed, InProcessEmbeddingProvider } = embeddingModule;
+const embedQueryAttributed = feature<typeof embeddingModule.embedQueryAttributed>(embeddingModule, 'embedQueryAttributed');
 
 const root = createIsolatedTestDir('cp106-broker');
 const BOUND = { threshold: 5, windowMs: 600_000, cooldownMs: 300_000 };

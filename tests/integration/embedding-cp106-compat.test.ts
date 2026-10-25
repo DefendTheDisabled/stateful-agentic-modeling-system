@@ -3,16 +3,24 @@
 import { expect, test } from 'bun:test';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { existsSync, readFileSync } from 'node:fs';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
+import { feature } from '../fixtures/cp106-runtime/contracts.js';
 import { elect, type ElectionDependencies } from '../../src/embedding/broker/election.js';
-import { initialGenerations, writeGenerations, writeSupervisorExit, readGpuRecovery } from '../../src/embedding/broker/failure-record.js';
+import * as failureRecord from '../../src/embedding/broker/failure-record.js';
 import { initialDiagnostics, readDiagnostics, writeDiagnostics } from '../../src/embedding/broker/diagnostics.js';
 
 const BASE = 'a8615f925114fb33cd403ab23507310174e9d903';
 const packageRoot = join(import.meta.dir, '..', '..');
+const { initialGenerations, writeGenerations, writeSupervisorExit } = failureRecord;
+const readGpuRecovery = feature<typeof failureRecord.readGpuRecovery>(failureRecord, 'readGpuRecovery');
+// An archived whole base has no Git metadata. Its owner-recorded origin points
+// at the REAL repository only for this read-only `git show <exactbase>:...`.
+const origin = join(packageRoot, '.cp106-baseline-origin.json');
+const gitRoot = existsSync(origin) ? JSON.parse(readFileSync(origin, 'utf8')).repository : packageRoot;
 async function legacy(name: 'election' | 'diagnostics', dir: string): Promise<Record<string, any>> {
   const source = Bun.spawnSync(['git', 'show', `${BASE}:src/embedding/broker/${name}.ts`], {
-    cwd: packageRoot, stdout: 'pipe', stderr: 'pipe', timeout: 5000,
+    cwd: gitRoot, stdout: 'pipe', stderr: 'pipe', timeout: 5000,
   });
   expect(source.exitCode).toBe(0);
   // Only move module-relative dependency coordinates to their existing home.
