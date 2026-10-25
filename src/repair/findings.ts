@@ -15,7 +15,7 @@
  * (medium or low) so `trg_validation_confidence_reduce` never fires. The tool never edits entries.
  */
 import type { Database } from 'bun:sqlite';
-import { ownCitationPattern, ownProjectForms, type OwnProjectForms } from '../core/citations.js';
+import { ownCitationPattern, ownProjectForms, resolveOwnNumbers, type OwnProjectForms } from '../core/citations.js';
 import { findReplacements } from '../core/replacement.js';
 import { FindingRefusedError } from '../errors.js';
 import { computeObservedRevision } from '../injection/revision.js';
@@ -246,8 +246,10 @@ export function sentenceDiff(before: string, after: string): { removed: string[]
 /** A timestamp a source check carries after a citation: `<citation> · checked <date or date-time>`. */
 const CHECKED_TIME = String.raw`\s*·?\s*checked\s+\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?`;
 const CHECKED_TAIL = new RegExp('^' + CHECKED_TIME, 'i');
+/** Both recognized own-project citation forms are resolved as this canonical address (CP-stm-100). */
+const ownAddress = (forms: OwnProjectForms, number: string): string => `${forms.canonical}:${number}`;
 
-/** A permitted successor: true within the width allowance or at the head, null only for a later real lineage member. */
+/** Resolve an own number to its actual stored identity before checking width allowance or head membership. */
 export interface Successors { has(number: string): boolean | null }
 
 /** Conservative positive width coverage, not a bound on the complete resolver's statement reads. */
@@ -260,33 +262,41 @@ export const SUCCESSOR_WALK_STEPS = 256;
  * conservatively unresolved. Missing, deleted, inactive, retired and off-path targets are false, never unresolved:
  * even another lineage reaching the same head is not this lineage (fix-confirmation M1).
  *
- * For N distinct successor rows and P source-address lookups, at most P + 1 + 2(N + 1) statement reads (including a
- * terminal no-successor check); an ordinary N-hop supersession chain with a current head uses P + 1 + N. Target
- * checks then use only this map. Path memory is O(N); query candidate buffers and scanning add fan-out cost. This
+ * Source and candidate addresses use resolveOwnNumbers' canonical-first, first-present-row rules. Members and the
+ * head retain full stored IDs; a canonical twin must never inherit a legacy row's membership or position (C2-M1).
+ * For N distinct successor rows, at most 3 + 2(N + 1) statement reads: two batched address reads, one core source read,
+ * and the walk (including a terminal no-successor check). An ordinary current-head supersession chain uses N + 3.
+ * Target checks then use only the cached full addresses/IDs. Path memory is O(N); candidate buffers add fan-out cost. This
  * removes the repeated full-suffix resolutions, not the complete resolver's length-dependent cost (S1).
  */
 export function successorChain(db: Database, forms: OwnProjectForms, cited: string): Successors {
   const members = new Map<string, number>();
-  const start = entryByNumber(db, forms, cited);
+  const start = resolveOwnNumbers(db, forms, [cited]).get(cited);
+  if (!start) return { has: () => false };
+  const numbers = new Set([cited]);
   let steps = 0;
-  const head = start ? findReplacements(db, [start.id], {
+  const head = findReplacements(db, [start.id], {
     onStep(row, continues) {
       steps++;
       if (row.invalid_at !== null && !continues) return; // A retired chain end is not a repair destination.
-      members.set(entryNumber(row.entry_id), steps);
+      members.set(row.entry_id, steps);
+      numbers.add(entryNumber(row.entry_id)); // Only an address-resolution input, never a membership identity.
     },
-  }).get(start.id)?.current : null;
-  const headNumber = head ? entryNumber(head) : null;
+  }).get(start.id)?.current;
+  const targets = new Map([...resolveOwnNumbers(db, forms, [...numbers])].map(([number, row]) =>
+    [ownAddress(forms, number), row?.entry_id ?? null] as const));
   return {
     has(number: string): boolean | null {
-      const position = members.get(number);
+      const target = targets.get(ownAddress(forms, number));
+      if (!target) return false;
+      const position = members.get(target);
       if (position === undefined) return false;
-      return number === headNumber || position <= SUCCESSOR_WALK_STEPS ? true : null;
+      return target === head || position <= SUCCESSOR_WALK_STEPS ? true : null;
     },
   };
 }
 
-interface ChainCitation { number: string; checked: string | null; start: number; end: number }
+interface ChainCitation { number: string; address: string; checked: string | null; start: number; end: number }
 /**
  * A text with every own citation (and its checked time) masked, and those citations in order. Masking every citation,
  * not only a precomputed chain, lets the comparison ask about each changed citation's actual target (I2).
@@ -299,7 +309,7 @@ function maskChain(text: string, forms: OwnProjectForms): { canon: string; cites
     const start = match.index!, end = start + match[0].length;
     const tail = CHECKED_TAIL.exec(text.slice(end));
     canon += text.slice(last, start) + '\u0000';
-    cites.push({ number, checked: tail ? normalizeWhitespace(tail[0]) : null, start, end });
+    cites.push({ number, address: ownAddress(forms, number), checked: tail ? normalizeWhitespace(tail[0]) : null, start, end });
     last = end + (tail ? tail[0].length : 0);
   }
   return { canon: normalizeWhitespace(canon + text.slice(last)), cites };
@@ -318,10 +328,11 @@ export function citationRepointOnly(before: string, after: string, cited: string
   if (b.canon !== a.canon || b.cites.length !== a.cites.length) return null;
   let replaced = 0;
   let unresolved = false;
+  const citedAddress = ownAddress(forms, cited);
   for (let i = 0; i < b.cites.length; i++) {
     const was = b.cites[i], now = a.cites[i];
-    if (was.number === now.number) { if (was.checked !== now.checked) return null; continue; }
-    if (was.number !== cited) return null;
+    if (was.address === now.address) { if (was.checked !== now.checked) return null; continue; }
+    if (was.address !== citedAddress) return null;
     if (digest !== null && digest8(sentenceAround(before, was.start, was.end)) !== digest) return null;
     const member = chain.has(now.number);
     if (member === false) return null;
@@ -334,7 +345,8 @@ export function citationRepointOnly(before: string, after: string, cited: string
 /** Own-project citations of entry `cited` in a text. */
 function citationCount(text: string, cited: string, forms: OwnProjectForms): number {
   let n = 0;
-  for (const match of text.matchAll(ownCitationPattern(forms.name, forms.uuid))) if (match[1] === cited) n++;
+  const citedAddress = ownAddress(forms, cited);
+  for (const match of text.matchAll(ownCitationPattern(forms.name, forms.uuid))) if (ownAddress(forms, match[1]) === citedAddress) n++;
   return n;
 }
 
