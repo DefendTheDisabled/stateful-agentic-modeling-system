@@ -21,6 +21,8 @@ import {
   STATE_ENTRY_MISSING_VECTOR_SQL,
 } from './state-entry-backfill.js';
 import { pruneInactiveProjects } from '../core/federation.js';
+import { readSnapshotData, readActiveDays, readCarriedRatings, readCarryUse, carriedRatingWithinLife, subsequentActiveDays, isCurrentStartRow, newestCreated } from '../injection/snapshot-data.js';
+import { ratingCarryEnabled } from '../constants.js';
 import {
   MAINTENANCE_INTERVAL,
   MAINTENANCE_BUDGET_MS,
@@ -495,6 +497,35 @@ export async function getMaintenanceCandidates(db: Database): Promise<CurationRe
     longByDesign = db.query<{ count: number }, []>(`SELECT COUNT(*) AS count FROM state_entries
       WHERE ${current} AND estimated_tokens > ${OVERSIZED_ENTRY_TOKENS} AND section IN (${longByDesignSections})`).get()!.count;
   } catch (error) { longByDesign = { error: error instanceof Error ? error.message : String(error) }; }
+  // CP-stm-102 C-7 (5.2): entries the rated-useful list would show now only through carried ratings, with no renewal.
+  let carriedUnrenewed: CurationReport['carried_unrenewed'];
+  try {
+    if (!ratingCarryEnabled()) carriedUnrenewed = { count: 0, items: [] };
+    else {
+      const data = readSnapshotData(db, new Date().toISOString());
+      const days = readActiveDays(db, data.selectedMs);
+      const all = readCarriedRatings(db, data);
+      const A = (x: number) => subsequentActiveDays(days, x, data.selectedMs);
+      const rowById = new Map(data.rows.map(row => [row.id, row]));
+      const candidates: number[] = [];
+      for (const [id, list] of all) {
+        const row = rowById.get(id);
+        if (!row || !isCurrentStartRow(row) || row.epistemic_status === 'disputed') continue;
+        if (list.some(e => !e.carried && e.score >= 0.4 && A(e.at) < 30)) continue;
+        if (list.some(e => e.carried && e.score >= 0.4 && carriedRatingWithinLife(e, -Infinity, days, data.selectedMs))) candidates.push(id);
+      }
+      const out: { mentionsUnobserved?: boolean } = {};
+      const use = candidates.length ? readCarryUse(db, data, candidates, out) : new Map<number, number>();
+      const listed = candidates.filter(id => !use.has(id)).map(id => {
+        const latest = Math.max(...all.get(id)!.filter(e => e.carried && e.score >= 0.4 && carriedRatingWithinLife(e, -Infinity, days, data.selectedMs)).map(e => e.at));
+        return { id, latest };
+      }).sort((a, b) => b.latest - a.latest || rowById.get(b.id)!.foundational - rowById.get(a.id)!.foundational ||
+        newestCreated(rowById.get(a.id)!, rowById.get(b.id)!));
+      carriedUnrenewed = { count: listed.length, items: listed.slice(0, 10).map(({ id, latest }) => ({
+        entry_id: rowById.get(id)!.entry_id, title: rowById.get(id)!.title, carried_rating_at: new Date(latest).toISOString() })),
+        ...(out.mentionsUnobserved ? { mentions_unobserved: true as const } : {}) };
+    }
+  } catch (error) { carriedUnrenewed = { error: error instanceof Error ? error.message : String(error) }; }
   return {
     awaiting_summary: report(`SELECT entry_id, title, estimated_tokens FROM state_entries WHERE ${PENDING_SUMMARY_WHERE}`,
       'estimated_tokens DESC, entry_id ASC', [...ENTRY_TYPES]),
@@ -518,5 +549,6 @@ export async function getMaintenanceCandidates(db: Database): Promise<CurationRe
           WHERE ${current} AND subject_type = ? AND subject_id IS ? ORDER BY created_at ASC, entry_id ASC LIMIT 5`)
           .all(row.subject_type, row.subject_id).map(member => member.entry_id),
       })),
+    carried_unrenewed: carriedUnrenewed,
   };
 }

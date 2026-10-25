@@ -233,7 +233,7 @@ export function formatStartIndexLine(entry: StartIndexEntry, projectName: string
   const reasons = entry.reserved ? ['curated'] : [
     ...(entry.heads.match ? ['match'] : []), ...(entry.heads.cited ? ['cited'] : []),
     ...(entry.heads.revised ? [`revised ${age(entry.revision_at)}`] : []),
-    ...(entry.heads['rated useful'] ? [`rated useful ${age(entry.rated_useful_at)}`] : []),
+    ...(entry.heads['rated useful'] ? [`${entry.rated_useful_carried ? 'earlier version ' : ''}rated useful ${age(entry.rated_useful_at)}`] : []),
   ];
   return `${formatListedEntry(entry, projectName)} (${reasons.join(', ')})`;
 }

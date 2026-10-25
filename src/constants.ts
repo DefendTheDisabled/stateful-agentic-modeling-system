@@ -408,6 +408,13 @@ let testOnlyRatingCarry: boolean | null = null;
 /** Test-only; never called from src (pinned by tests/static/cp090-switch-seam.test.ts). null restores the compiled constant. */
 export function __testOnlySetRatingCarry(value: boolean | null): void { testOnlyRatingCarry = value; }
 export function ratingCarryEnabled(): boolean { return testOnlyRatingCarry ?? RATING_CARRY; }
+/**
+ * CP-stm-102 C-1: a carried rating (one taken from a version the entry replaced) counts in session start's rated-useful list
+ * only while fewer than this many active project days have passed since the later of its own time and the entry's latest
+ * renewal event (an own rating >= 0.4, a citation in a later-created entry, or an indexed session-text mention), and never
+ * past the rating's own 30 active days.
+ */
+export const CARRIED_RATING_LIFE_ACTIVE_DAYS = 15;
 
 /** sams_sql query timeout in ms (§5.1 Layer 5) */
 export const SQL_QUERY_TIMEOUT_MS = 5000;

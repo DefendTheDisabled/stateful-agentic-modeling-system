@@ -1,5 +1,5 @@
 /** CP-stm-084 B1/C1/C2/D1/D2/D3/E2/F4; tests call baseline-present APIs. */
-import { test, expect, beforeEach, afterEach, spyOn } from 'bun:test';
+import { test, expect, beforeEach, afterEach, spyOn, setSystemTime } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { join } from 'node:path';
 import { renameSync } from 'node:fs';
@@ -233,6 +233,87 @@ test('[PRESERVE G5 S-5] named status closes the real transient handle without le
     expect(refused).toEqual([]);
     if (process.platform === 'win32') expect(rename).not.toThrow(); // No GC after status.
   } finally { probe.mockRestore(); remote.db.close(); fed.close(); Bun.gc(true); }
+});
+
+/**
+ * CP-stm-102 C-7 / §7.4: a registered remote project holding carried ratings for three heads at a fixed call time
+ * (2026-10-14T12:00Z, ratings 3 active days old): OTHER:2 has no renewal (listed), OTHER:4 is renewed by an indexed
+ * session mention, OTHER:6 by a later entry naming it. Inserts use db.run so no statement object outlives the fixture.
+ */
+function carryRemote(fed: ReturnType<typeof federationFixture>) {
+  const remote = fed.project('other', OTHER);
+  const day = (k: number) => new Date(Date.UTC(2026, 9, 14 - k)).toISOString().slice(0, 10);
+  const add = (n: number, options: { created: string; supersedes?: number; retired?: boolean; content?: string }): number => Number(remote.db.run(
+    `INSERT INTO state_entries(entry_id, type, title, content, compact_summary, metadata, actor_type, created_at, modified_at,
+       supersedes_id, invalid_at, epistemic_status, injection_priority)
+     VALUES (?, 'observation', ?, ?, 'A summary', '{"compact_summary_source":"agent_generated"}', 'agent', ?, ?, ?, ?, ?, 'SEARCH_AVAILABLE')`,
+    [`${OTHER}:${n}`, `Carry fixture ${n}`, options.content ?? `Body ${n}`, options.created, options.created, options.supersedes ?? null,
+      options.retired ? '2026-10-02 00:00:00' : null, options.retired ? 'superseded' : 'asserted']).lastInsertRowid);
+  const pair = (n: number): number => { // a retired predecessor rated 3 days ago, and its current successor n + 1
+    const predecessor = add(n, { created: `${day(6)} 00:00:00`, retired: true });
+    remote.db.run(`INSERT INTO retrieval_feedback(state_entry_id, session_id, retrieval_mode, useful_score, created_at, feedback_actor_type)
+      VALUES (?, 's', 'context', 0.8, ?, 'agent')`, [predecessor, `${day(3)} 09:00:00`]);
+    return add(n + 1, { created: `${day(3)} 12:00:00`, supersedes: predecessor });
+  };
+  for (let k = 5; k >= 0; k--) remote.db.run('INSERT INTO sessions(id, started_at) VALUES (?, ?)', [`s-${day(k)}`, `${day(k)} 10:00:00`]);
+  pair(1);
+  pair(3);
+  remote.db.run(`INSERT INTO session_message_embeddings(id, session_id, message_index, chunk_index, role, content_hash, embedding_status, created_at)
+    VALUES (1, 'ses', 1, 0, 'user', 'h', 'complete', ?)`, [`${day(1)} 13:00:00`]);
+  remote.db.run("INSERT INTO session_content_fts(rowid, session_id, message_id, chunk_index, content) VALUES (1, 'ses', 1, 0, 'we revisited other:4 today')");
+  pair(5);
+  add(7, { created: `${day(1)} 13:00:00`, content: 'Follow-up on other:6.' });
+  return remote;
+}
+/** The existing real-handle probe: close once, never with a live statement (close(true) refuses), and the file stays renamable without GC. */
+async function namedStatusWithCloseProbe(fed: ReturnType<typeof federationFixture>, remote: { db: Database; dbPath: string }) {
+  remote.db.close(); Bun.gc(true);
+  const rename = () => { renameSync(remote.dbPath, `${remote.dbPath}.moved`); renameSync(`${remote.dbPath}.moved`, remote.dbPath); };
+  if (process.platform === 'win32') expect(rename).not.toThrow();
+  const realClose = Database.prototype.close, closed: string[] = [], refused: string[] = [];
+  const probe = spyOn(Database.prototype, 'close').mockImplementation(function (this: Database) {
+    closed.push(this.filename);
+    try { return realClose.call(this, true); }
+    catch (error) { refused.push(`${this.filename}: ${String(error)}`); throw error; }
+  } as any);
+  try {
+    const result = await status({ federationDb: fed.fed }, ['other']);
+    return { result, closed, refused, renamable: () => { if (process.platform === 'win32') expect(rename).not.toThrow(); } };
+  } finally { probe.mockRestore(); }
+}
+test('[CP-102 C-7] named status over carried-rating, citation and mention data lists the unrenewed head and still closes the real transient handle', async () => {
+  setSystemTime(new Date('2026-10-14T12:00:00.000Z'));
+  const fed = federationFixture(), remote = carryRemote(fed);
+  try {
+    const { result, closed, refused, renamable } = await namedStatusWithCloseProbe(fed, remote);
+    expect(result.projects[0].error).toBeUndefined();
+    const carried = result.projects[0].curation.carried_unrenewed;
+    expect(carried.error).toBeUndefined();
+    expect(carried.count).toBe(1);
+    expect(carried.items.map((item: { entry_id: string }) => item.entry_id)).toEqual([`${OTHER}:2`]);
+    expect(closed.filter(path => path === remote.dbPath)).toHaveLength(1);
+    expect(refused).toEqual([]);
+    renamable(); // No GC after status.
+  } finally { remote.db.close(); fed.close(); Bun.gc(true); setSystemTime(); }
+});
+test('[CP-102 C-7] a failing carried_unrenewed class reports its own error, the other classes still report, and the handle still closes cleanly', async () => {
+  setSystemTime(new Date('2026-10-14T12:00:00.000Z'));
+  const fed = federationFixture(), remote = carryRemote(fed);
+  remote.db.run('DROP TABLE retrieval_feedback');
+  try {
+    const { result, closed, refused, renamable } = await namedStatusWithCloseProbe(fed, remote);
+    expect(result.projects[0].error).toBeUndefined();
+    const curation = result.projects[0].curation;
+    expect(typeof curation.carried_unrenewed.error).toBe('string');
+    expect(curation.carried_unrenewed).not.toHaveProperty('count');
+    for (const name of ['awaiting_summary', 'oversized', 'identical_content', 'fragment_cluster', 'high_merge_generation']) {
+      expect(curation[name].error).toBeUndefined();
+      expect(curation[name].count).toBe(0);
+    }
+    expect(closed.filter(path => path === remote.dbPath)).toHaveLength(1);
+    expect(refused).toEqual([]);
+    renamable(); // No GC after status.
+  } finally { remote.db.close(); fed.close(); Bun.gc(true); setSystemTime(); }
 });
 
 test('[PRESERVE G5 S-5] registered read selectors exclude inactive UUIDs and names even when their databases exist', () => {

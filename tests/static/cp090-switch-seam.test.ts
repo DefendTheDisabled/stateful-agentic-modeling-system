@@ -2,7 +2,11 @@
  * CP-stm-090 B-S: the rating-carry switch is a compiled constant read only through ratingCarryEnabled(), per call. Its
  * test-only setter is defined in constants.ts and called from no source file; no tool input, bridge schema, config
  * key or package export reaches either.
+ * CP-stm-102 §7.4: the one warranted second reader is the `carried_unrenewed` curation class inside
+ * getMaintenanceCandidates (it returns an empty class without reading when carry is off). Nothing else may read the
+ * switch, and the carried life (CARRIED_RATING_LIFE_ACTIVE_DAYS) is a compiled constant with the same privacy.
  * Author: Partner-Opus 2026-10-19 (ses_eae5758c2ffe5Tn7J1JtWB2Wh9)
+ * Edited by: Assistant-Sonnet 2026-10-25T02:03-05:00 - CP-stm-102: admit the carried_unrenewed reader; pin the life constant's privacy
  */
 import { describe, expect, test } from 'bun:test';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
@@ -24,18 +28,40 @@ describe('CP-090 rating-carry switch stays private', () => {
     expect(sources.find(s => s.path === 'constants.ts')!.text.match(/__testOnlySetRatingCarry/g)!.length).toBe(1);
   });
 
-  test('RATING_CARRY is read only by its accessor; the accessor is called inside composeSessionStart, not at module level', () => {
+  test('RATING_CARRY is read only by its accessor; the accessor is called inside composeSessionStart and, for the carried_unrenewed class, inside getMaintenanceCandidates, never at module level', () => {
     expect(users(/\bRATING_CARRY\b/)).toEqual(['constants.ts']);
-    expect(users(/ratingCarryEnabled\(\)/)).toEqual(['constants.ts', 'injection/snapshot.ts']);
+    expect(users(/ratingCarryEnabled\(\)/)).toEqual(['constants.ts', 'injection/snapshot.ts', 'lifecycle/maintenance.ts']);
     const snapshot = sources.find(s => s.path === 'injection/snapshot.ts')!.text;
     const compose = snapshot.indexOf('export async function composeSessionStart(');
     expect(compose).toBeGreaterThan(0);
     expect(snapshot.indexOf('ratingCarryEnabled()')).toBeGreaterThan(compose);
+    // CP-102 C-7: every call in maintenance.ts sits after the declaration of getMaintenanceCandidates, i.e. inside it.
+    const maintenance = sources.find(s => s.path === 'lifecycle/maintenance.ts')!.text;
+    const candidates = maintenance.indexOf('export async function getMaintenanceCandidates(');
+    expect(candidates).toBeGreaterThan(0);
+    const calls = [...maintenance.matchAll(/ratingCarryEnabled\(\)/g)].map(match => match.index!);
+    expect(calls.length).toBeGreaterThan(0);
+    expect(calls.every(index => index > candidates)).toBe(true);
   });
 
   test('no package export, config key or bridge schema exposes the switch', () => {
     expect(sources.find(s => s.path === 'index.ts')!.text).not.toMatch(/RATING_CARRY|ratingCarryEnabled|__testOnlySetRatingCarry/);
     expect(sources.find(s => s.path === 'plugin/config.ts')!.text).not.toMatch(/rating_carry|RATING_CARRY/i);
     expect(sources.find(s => s.path === 'plugin/mcp-bridge.ts')!.text).not.toMatch(/rating_carry|ratingCarry/i);
+  });
+});
+
+describe('CP-102 C-1 the carried life is one compiled constant with no public surface', () => {
+  test('CARRIED_RATING_LIFE_ACTIVE_DAYS is defined once, in constants.ts, as 15', () => {
+    const constants = sources.find(s => s.path === 'constants.ts')!.text;
+    expect(constants.match(/export const CARRIED_RATING_LIFE_ACTIVE_DAYS\s*=\s*15\b/g)!.length).toBe(1);
+    expect(users(/\bCARRIED_RATING_LIFE_ACTIVE_DAYS\s*=/)).toEqual(['constants.ts']);
+  });
+
+  test('no package export, config key or bridge schema exposes the life', () => {
+    const exposure = /CARRIED_RATING_LIFE|carried_rating_life|carry_life|carried_life/i;
+    expect(sources.find(s => s.path === 'index.ts')!.text).not.toMatch(exposure);
+    expect(sources.find(s => s.path === 'plugin/config.ts')!.text).not.toMatch(exposure);
+    expect(sources.find(s => s.path === 'plugin/mcp-bridge.ts')!.text).not.toMatch(exposure);
   });
 });

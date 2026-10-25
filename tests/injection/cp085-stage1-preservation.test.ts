@@ -144,9 +144,11 @@ describe('CP-stm-085 P15–P22 — genuine use versus exposure consumers', () =>
     expect(db.query<{ n: number }, []>("SELECT COUNT(*) n FROM injection_log WHERE injection_type = 'mode3_retrieval'").get()!.n).toBe(1);
     expect(db.query<{ n: number }, []>('SELECT COUNT(*) n FROM transition_counts').get()!.n).toBe(0);
     const candidates = await getMaintenanceCandidates(db);
+    // CP-stm-102 C-7: the seventh key is the carried_unrenewed class; this fixture holds no carried rating, so it is empty.
     expect(Object.keys(candidates).sort()).toEqual([
-      'awaiting_summary', 'fragment_cluster', 'high_merge_generation', 'identical_content', 'long_by_design', 'oversized',
+      'awaiting_summary', 'carried_unrenewed', 'fragment_cluster', 'high_merge_generation', 'identical_content', 'long_by_design', 'oversized',
     ]);
+    expect(candidates.carried_unrenewed).toEqual({ count: 0, items: [] });
   });
 });
 
