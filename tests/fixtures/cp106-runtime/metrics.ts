@@ -72,6 +72,17 @@ export function distribution(values: readonly number[]) {
   return { n: sorted.length, min: sorted[0]!, p50: quantile(0.5), p95: quantile(0.95), max: sorted.at(-1)! };
 }
 
+/** A fresh election's persisted issuance, not earlier interpreter qualification. */
+export function coldElectionTiming(callStartedAtMs: number, firstVectorAtMs: number,
+  record: { supervisorGeneration: number; issuedAtMs: number }) {
+  if (record.supervisorGeneration !== 1 || ![callStartedAtMs, firstVectorAtMs, record.issuedAtMs].every(Number.isSafeInteger)
+    || record.issuedAtMs < callStartedAtMs || firstVectorAtMs < record.issuedAtMs) {
+    throw new Error('cold sample requires a fresh generation issued during this call');
+  }
+  return { callStartedAtMs, electionIssuedAtMs: record.issuedAtMs, firstVectorAtMs,
+    elapsedMs: firstVectorAtMs - record.issuedAtMs, timingOrigin: 'real generation issuedAtMs' };
+}
+
 /** gate0b-batch-console.txt ends in a truncated CPU object. Extract ONLY the
  * balanced, complete named object, never invent the missing tail. */
 export function completeObjectField(text: string, field: string): any {

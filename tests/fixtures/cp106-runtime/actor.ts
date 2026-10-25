@@ -4,7 +4,7 @@ import { strict as assert } from 'node:assert';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeClient } from './client.js';
-import { cosine, scanShape, shapeAdmission } from './metrics.js';
+import { coldElectionTiming, cosine, scanShape, shapeAdmission } from './metrics.js';
 import { readJob, output } from './owned.js';
 import { faultArm } from './faults.js';
 
@@ -21,14 +21,18 @@ const vector = (v: Float32Array | null) => { assert(v && v.length === 768, 'real
 const encode = (v: Float32Array) => Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('base64');
 try {
   if (job.arm === 'cold' || job.arm === 'smoke') {
-    const start = performance.now();
+    const start = performance.now(), callStartedAtMs = Date.now();
     const v = vector(await fg.embedQuery(selected.queries[0].text));
-    const elapsedMs = performance.now() - start;
+    const firstVectorAtMs = Date.now(), wholeCallElapsedMs = performance.now() - start;
+    const elected = JSON.parse(readFileSync(join(context.runtimeDirectory, 'diagnostics'), 'utf8'));
+    assert.equal(elected.schema, 'sams.broker.diagnostics/1');
+    assert.equal(elected.runtimeDirectory, context.runtimeDirectory);
+    const timing = coldElectionTiming(callStartedAtMs, firstVectorAtMs, elected);
     const validity = shapeAdmission(scanShape([v], [v], 768)); assert(validity.pass);
-    output(job, 'cold.json', { elapsedMs, binding: context.client.servedBinding(),
+    output(job, 'cold.json', { ...timing, wholeCallElapsedMs, validity, binding: context.client.servedBinding(),
       attributions: fg.lastProducedAttribution ?? null,
       runtimeFacts: context.observedRuntimeFacts(),
-      scope: 'one fresh realm, election through first native returned query vector; profile reconstruction excluded; diagnostic waits120s',
+      scope: 'real elected generation issuance to first native vector; profile/interpreter qualification excluded; whole-call time separate; diagnostic waits120s',
       expectedProfile: context.expectedProfile, availability: context.availability });
   } else {
     const documents: Float32Array[] = [], queries: Float32Array[] = [];

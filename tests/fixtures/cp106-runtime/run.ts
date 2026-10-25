@@ -68,7 +68,7 @@ if (job.arm === 'cold') {
   const d = distribution(values);
   output(job, 'cold-summary.json', { ...d, samples: values, percentile: 'nearest-rank (registered before run)',
     patienceMs: Math.min(10_000, Math.max(3_000, Math.ceil(d.p95 * 1.25))), capResidual: d.p95 > 10_000,
-    scope: 'fresh realm/model worker each sample, actual native vectors; diagnostic wait120s; no OS file-cache flush' });
+    scope: 'fresh realm/model worker each sample; persisted elected generation issuedAtMs to first native vector; diagnostic wait120s; no OS file-cache flush' });
 } else await launch(job);
 
 if (job.arm === 'parity' && !reference) {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { cosine, distribution, finiteConsistency, scanShape, shapeAdmission, scalarParity, replayGate0b } from '../fixtures/cp106-runtime/metrics.js';
+import { coldElectionTiming, cosine, distribution, finiteConsistency, scanShape, shapeAdmission, scalarParity, replayGate0b } from '../fixtures/cp106-runtime/metrics.js';
 import { buildSupervisorArgv, parseSupervisorArguments } from '../../src/embedding/broker/supervisor.js';
 import { SUPERVISOR_IDLE_SHUTDOWN_MIN_MS } from '../../src/embedding/broker/constants.js';
 
@@ -21,6 +21,12 @@ describe('CP106 runtime instrument discrimination (pure; not native GPU evidence
   test('nearest-rank p95 uses the upper observation with ten actual samples', () => {
     expect(distribution([10, 1, 9, 2, 8, 3, 7, 4, 6, 5])).toEqual({ n: 10, min: 1, p50: 5, p95: 10, max: 10 });
     expect(() => distribution([])).toThrow();
+  });
+  test('cold clock excludes pre-election work and rejects an already-issued realm', () => {
+    expect(coldElectionTiming(100, 350, { supervisorGeneration: 1, issuedAtMs: 150 }).elapsedMs).toBe(200);
+    expect(() => coldElectionTiming(100, 350, { supervisorGeneration: 1, issuedAtMs: 99 })).toThrow();
+    expect(() => coldElectionTiming(100, 350, { supervisorGeneration: 2, issuedAtMs: 150 })).toThrow();
+    expect(() => coldElectionTiming(100, 149, { supervisorGeneration: 1, issuedAtMs: 150 })).toThrow();
   });
   test('frozen-record adapter does not fabricate the truncated CPU tail', () => {
     const fixture = JSON.stringify({ webgpu_fp16: {
