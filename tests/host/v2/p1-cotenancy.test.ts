@@ -8,6 +8,7 @@ import { registerCotenancyProbe } from '../../../src/host/v2/cotenancy-probe.js'
 import { initializePlugin, shutdownPlugin } from '../../../src/plugin/index.js';
 import { releaseSingleFlightOwner, tryAcquireSingleFlight } from '../../../src/core/single-flight-registry.js';
 import { publishSamsRuntimeReadiness, clearAllSamsRuntimeReadiness } from '../../../src/plugin/runtime-readiness.js';
+import { activeBackupJobIds, launchBackupJob, type BackupLaunchRequest } from '../../../src/lifecycle/backup-launcher.js';
 import { fixture, deferred } from './p1-fixtures.js';
 
 const key = Symbol.for('acf.cotenancy.assert');
@@ -15,8 +16,36 @@ type Result = boolean | 'UNESTABLISHED';
 type Registry = Map<string, Map<string, (stage: string) => Promise<Result>>>;
 let registry: Registry;
 const cleanups: Array<() => unknown> = [];
-beforeEach(() => { registry = new Map(); Reflect.set(globalThis, key, registry); });
-afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); Reflect.deleteProperty(globalThis, key); clearAllSamsRuntimeReadiness(); });
+// The probe observes realm-wide slots AND the module-wide backup-job set. A fresh Map
+// alone cannot isolate it from unrelated Full-suite Workers or other files' realm slots.
+// A child-only entry module sets this before importing the tests. The package
+// supervisor strips unknown environment keys and Bun test hides its CLI flags.
+const isolatedCase = Reflect.get(globalThis, Symbol.for('cp107.h4.child')) === true;
+console.log('CP107-H4-DISPATCH ' + JSON.stringify({ isolated: isolatedCase, pid: process.pid }));
+if (isolatedCase) {
+  beforeEach(() => { registry = new Map(); Reflect.set(globalThis, key, registry); });
+  afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); Reflect.deleteProperty(globalThis, key); clearAllSamsRuntimeReadiness(); });
+}
+async function runIsolated(name: string, timeout = 30_000) {
+  const pattern = '^' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$';
+  const command = [process.execPath, 'run', 'test', '--', './tests/host/v2/p1-cotenancy-child.ts', '--test-name-pattern', pattern];
+  console.log('CP107-H4-ISOLATION ' + JSON.stringify({ name, parentPid: process.pid, foreignBackupJobs: activeBackupJobIds() }));
+  const child = Bun.spawn(command, { cwd: fileURLToPath(new URL('../../../', import.meta.url)),
+    env: { ...process.env }, stdout: 'pipe', stderr: 'pipe' });
+  // This handle and its exact command identify our child; never terminate a peer process.
+  const watchdog = setTimeout(() => child.kill(), timeout + 5_000);
+  try {
+    const [exitCode, stdout, stderr] = await Promise.all([child.exited,
+      new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    if (exitCode !== 0) throw new Error(JSON.stringify({ command, pid: child.pid, exitCode, stdout, stderr }));
+    expect(stderr).toContain('(pass) ' + name);
+    for (const line of stdout.split(/\r?\n/)) if (line.startsWith('CP107-H4')) console.log(line);
+  } finally { clearTimeout(watchdog); }
+}
+function h4Test(name: string, work: () => void | Promise<unknown>, timeout = 30_000) {
+  // Keep the case's own budget; only the parent's process-start/cleanup envelope is extra.
+  test(name, isolatedCase ? work : () => runIsolated(name, timeout), isolatedCase ? timeout : timeout + 10_000);
+}
 const receipt = (control: string, key: string, expected: Result, observed: Result) => {
   console.log('CP107-H4 ' + JSON.stringify({ control, key, expected, observed }));
   expect(observed).toBe(expected);
@@ -49,7 +78,7 @@ async function sample(stage: string) {
   return results;
 }
 
-test('H4 probe: absent harness Map remains inert', async () => {
+h4Test('H4 probe: absent harness Map remains inert', async () => {
   const f = fixture('cp107-h4-inert');
   Reflect.deleteProperty(globalThis, key);
   const a = await activate(f, f.directory);
@@ -58,7 +87,7 @@ test('H4 probe: absent harness Map remains inert', async () => {
   await a.activation.cleanup();
 });
 
-test('H4 actual manifest callbacks cover A/B/replacement/disposal; readiness stays unestablished', async () => {
+h4Test('H4 actual manifest callbacks cover A/B/replacement/disposal; readiness stays unestablished', async () => {
   const f = fixture('cp107-h4-positive');
   const a = await activate(f, f.directory), b = await activate(f, join(f.root, 'project-b'));
   const bOwner = b.activation, bWatcher = b.state.fileWatcher;
@@ -80,12 +109,12 @@ test('H4 actual manifest callbacks cover A/B/replacement/disposal; readiness sta
   console.log('CP107-H4-SNAPSHOTS ' + JSON.stringify({ home: f.root, pid: process.pid, activated, reloaded, disposed }));
 });
 
-test('H4 identity broken variant: actual owner is process.pid', async () => {
+h4Test('H4 identity broken variant: actual owner is process.pid', async () => {
   const f = fixture('cp107-h4-pid'); const a = await activate(f, f.directory, true);
   receipt('owner=process.pid', 'identity', false, await check('identity', a.activation));
 });
 
-test('H4 singleton broken variant: replacement has the same printed schema/name', async () => {
+h4Test('H4 singleton broken variant: replacement has the same printed schema/name', async () => {
   const f = fixture('cp107-h4-singleton'); const a = await activate(f, f.directory);
   const slot = Symbol.for('dtd.sams.v2.settlement.v1');
   const original = Object.getOwnPropertyDescriptor(globalThis, slot)!;
@@ -97,7 +126,7 @@ test('H4 singleton broken variant: replacement has the same printed schema/name'
   } finally { Object.defineProperty(globalThis, slot, original); }
 });
 
-test('H4 resources broken variant: disposed is true but the real DB remains usable', async () => {
+h4Test('H4 resources broken variant: disposed is true but the real DB remains usable', async () => {
   const f = fixture('cp107-h4-resource'); const a = await activate(f, f.directory);
   await check('resources', a.activation); // capture the actual running watcher before disposal
   const runtime = a.activation.resources.find(r => r.name.startsWith('runtime:'))!;
@@ -110,7 +139,7 @@ test('H4 resources broken variant: disposed is true but the real DB remains usab
   console.log('CP107-H4-BROKEN-RESOURCE ' + JSON.stringify({ resources: [{ id: a.activation.owner, value: observed === false ? 'FAIL' : observed }] }));
 }, 20_000);
 
-test('H4 locks broken variant: release residual backup/file leases at Cleanup', async () => {
+h4Test('H4 locks broken variant: release residual backup/file leases at Cleanup', async () => {
   const f = fixture('cp107-h4-locks'); const a = await activate(f, f.directory);
   const gate = deferred(); cleanups.push(() => gate.resolve());
   const lease = tryAcquireSingleFlight('backup', a.state.dbPath!, a.activation.owner)!;
@@ -125,7 +154,7 @@ test('H4 locks broken variant: release residual backup/file leases at Cleanup', 
   gate.resolve(); await wait(() => a.activation.disposed);
 });
 
-for (const mode of ['publish', 'clear', 'initializer'] as const) test(`H4 readiness broken variant: ${mode} changes an actual predicate`, async () => {
+for (const mode of ['publish', 'clear', 'initializer'] as const) h4Test(`H4 readiness broken variant: ${mode} changes an actual predicate`, async () => {
   const f = fixture('cp107-h4-ready-' + mode);
   const a = await activate(f, f.directory, false, mode === 'clear');
   receipt('readiness-negative-positive', 'readiness', 'UNESTABLISHED', await check('readiness', a.activation));
@@ -135,14 +164,16 @@ for (const mode of ['publish', 'clear', 'initializer'] as const) test(`H4 readin
   receipt('readiness-' + mode, 'readiness', false, await check('readiness', a.activation));
 });
 
-test('H4 specifics: actual files, a live owned child and false residual completion discriminate', async () => {
+h4Test('H4 specifics: actual files, a live owned child and false residual completion discriminate', async () => {
   const f = fixture('cp107-h4-specifics'); const a = await activate(f, f.directory);
   await sample('activated'); await a.activation.cleanup(); await sample('disposed');
   const snapshot = join(f.root, 'snapshot.json');
   writeFileSync(snapshot, JSON.stringify({ pid: process.pid, stage: 'disposed' }));
   const script = fileURLToPath(new URL('../../../scripts/v2/h4/check-specifics.ps1', import.meta.url));
   const run = () => {
+    const began = performance.now();
     const r = Bun.spawnSync(['C:\\Program Files\\PowerShell\\7\\pwsh.exe','-NoProfile','-File',script,'-Home',f.root,'-Snapshot',snapshot], { stdout:'pipe',stderr:'pipe' });
+    console.log('CP107-H4-SPECIFICS-STEP ' + JSON.stringify({ ms: performance.now() - began }));
     expect(r.exitCode).toBe(0); expect(r.stderr.toString()).toBe('');
     return r.stdout.toString().trim() === 'true';
   };
@@ -169,4 +200,26 @@ test('H4 specifics: actual files, a live owned child and false residual completi
   appendFileSync(ledger,JSON.stringify({owner:b.activation.owner,event:'residual-complete',operations:[{id:residual.id}]})+'\n');
   receipt('specifics-false-completion','specifics',false,run());
   gate.resolve(); await wait(()=>b.activation.disposed);
-}, 20_000);
+// Five external PowerShell/process censuses plus the live-child wait need an
+// execution envelope, not a weakened resource/lease/false-completion predicate.
+}, 40_000);
+
+h4Test('H4 fixture isolation discriminates an unrelated active backup job', async () => {
+  const f = fixture('cp107-h4-foreign-job');
+  const a = await activate(f, f.directory);
+  await check('resources', a.activation);
+  await a.activation.cleanup();
+  const controller = new AbortController();
+  // A non-I/O Worker fixture exercises the real launcher's active-job bookkeeping.
+  const foreign = launchBackupJob({ db: a.state.db!, owner: 'cp107-h4-foreign', signal: controller.signal,
+    config: {} as BackupLaunchRequest['config'],
+    federation: { dbPath: join(f.root, 'foreign-federation.db') } as BackupLaunchRequest['federation'],
+    workerFactory: () => ({ postMessage() {}, addEventListener() {}, terminate() {} }) });
+  try {
+    expect(foreign.status).toBe('started');
+    expect(activeBackupJobIds()).toContain(foreign.jobId!);
+    receipt('foreign-job-contaminates-same-realm', 'resources', false, await check('resources', a.activation, 'disposed'));
+    await runIsolated('H4 actual manifest callbacks cover A/B/replacement/disposal; readiness stays unestablished');
+    expect(activeBackupJobIds()).toContain(foreign.jobId!); // not a pass caused by the foreign job settling
+  } finally { controller.abort(); await foreign.done; }
+});

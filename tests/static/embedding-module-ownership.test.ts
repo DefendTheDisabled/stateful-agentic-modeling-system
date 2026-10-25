@@ -591,9 +591,10 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // CP-086's file plus exactly CP-085's hunks (zero-context hunk bodies compared both ways),
     // so no hook, message part, push or payload is added beyond the two reviewed changes. The
     // file stays uniformly CRLF.
+    // CP-stm-107 P1: reviewed diff only forwards optional backupLifetime; no message part or Group-B mechanism added.
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('8ab7d301eef659b554d027188af1aa8ae0967212b47b386d4f7519724bc7ad05');
+      .toBe('9ca27aae419d278dd8ba3cc0bc72da1bac54f11d18f09ffedf2667d4f34943a4');
   });
 
   test('the registered hook set is frozen - none added', () => {
