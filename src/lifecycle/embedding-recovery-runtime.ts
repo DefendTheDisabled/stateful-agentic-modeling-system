@@ -7,7 +7,7 @@ import { EMBEDDING_BATCH_SIZE } from '../constants.js';
 import { installProvenanceTriggers, missingProvenanceTriggers, provenanceTriggerDefinitions } from '../core/schema.js';
 import { samsDebug } from '../core/debug.js';
 import { tryAcquireSingleFlight } from '../core/single-flight-registry.js';
-import { GpuRecoveryPump, getEmbeddingAvailability, onEmbeddingAvailabilityChange } from '../core/embedding-health.js';
+import { GpuRecoveryPump, getEmbeddingAvailability, onEmbeddingAvailabilityChange, type GpuRecoveryPumpOptions } from '../core/embedding-health.js';
 import { loadGpuRecoverySnapshot } from '../embedding/broker/failure-record.js';
 import { auditVectorCurrency, runVectorCurrencyJob } from './vector-currency.js';
 import { backfillStateEntryEmbeddings, reconcileStateEntryEmbeddingStatus } from './state-entry-backfill.js';
@@ -40,6 +40,8 @@ export interface EmbeddingRecoveryOptions {
   signal: AbortSignal;
   watcher(): FileWatcher | null;
   sessionRunner: SessionIndexRunner;
+  /** Clock-only seam: inference, schedule loading, eligibility and mirror stay real. */
+  pumpClock?: Pick<GpuRecoveryPumpOptions, 'now' | 'random' | 'setTimer' | 'clearTimer'>;
 }
 export interface StartedEmbeddingRecovery extends EmbeddingRecoveryRuntime { start(): void }
 const emptyResult = (interrupted = false): EmbeddingDrainResult => ({ progress: 0, passes: 0, parked: 0, interrupted });
@@ -108,20 +110,28 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
     onParked: () => { if (live()) { parked = work(); recordParked(); } },
   });
 
+  function refreshPump(): void {
+    if (!started || !live()) return;
+    if (pump) { pump.refresh(); return; }
+    // Linux R qualification can defer construction of the real facade until an ordinary
+    // call. Bind when that call/event reveals its directory too, not only at plugin start.
+    const directory = provider?.brokerRuntimeDirectory;
+    if (!directory || (provider?.embeddingMode ?? 'gpu') !== 'gpu') return;
+    pump = new GpuRecoveryPump({ ...options.pumpClock, mode: 'gpu',
+      readSchedule: () => loadGpuRecoverySnapshot(directory),
+      eligibleWork: () => work().total,
+      registerIncident: () => provider?.registerGpuRecoveryEpisode?.(),
+      resumeEmbeddingDrains: () => runtime.resume('due'),
+    });
+    pump.start();
+  }
+
   const runtime: StartedEmbeddingRecovery = {
     start() {
       if (started || !live()) return;
       started = true;
       // Broker-only: the in-process rollback provider's terminal state remains absorbing.
-      if (provider?.brokerRuntimeDirectory && (provider.embeddingMode ?? 'gpu') === 'gpu') {
-        pump = new GpuRecoveryPump({ mode: 'gpu',
-          readSchedule: () => loadGpuRecoverySnapshot(provider.brokerRuntimeDirectory!),
-          eligibleWork: () => work().total,
-          registerIncident: () => provider.registerGpuRecoveryEpisode?.(),
-          resumeEmbeddingDrains: () => runtime.resume('due'),
-        });
-        pump.start();
-      }
+      refreshPump();
       timer = setTimeout(() => {
         timer = null;
         if (live()) void runtime.resume('startup').catch(logError);
@@ -166,7 +176,7 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
         return emptyResult(!live());
       }).finally(() => {
         if (running === active) running = null;
-        if (live()) pump?.refresh();
+        refreshPump();
       });
       running = active;
       return active;
@@ -189,8 +199,8 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
   };
   const unsubscribe = onEmbeddingAvailabilityChange(() => {
     if (!live()) return;
+    refreshPump();
     if (available()) void runtime.resume('recovery').catch(logError);
-    else pump?.refresh();
   });
   const unbinds = [db, ...(options.aliases ?? [])].map(alias => bindEmbeddingRecovery(alias, runtime));
   const onAbort = () => runtime.dispose();

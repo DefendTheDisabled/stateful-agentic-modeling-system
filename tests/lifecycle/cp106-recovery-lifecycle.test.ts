@@ -14,6 +14,10 @@ const { embeddingDrainWork, getEmbeddingRecovery, readParkedEmbeddingWork, resum
 const { missingProvenanceTriggers } = await import('../../src/core/schema.js');
 const { meaningUsable, spaceFromAttribution } = await import('../../src/embedding/vector-space.js');
 const { WriterProvider, GPU_ATTR, writerDb, seedState, seedFile, seedSession, plant, status } = await import('../fixtures/cp106-writer-fixture.js');
+const { recoveryRig } = await import('../fixtures/cp106-recovery-fixture.js');
+const { createRetryableBrokerProviders } = await import('../../src/embedding/broker/provider.js');
+const { linuxStartupDetail } = await import('../../src/embedding/broker/custody-backend.js');
+const { getEmbeddingAvailability } = await import('../../src/core/embedding-health.js');
 
 const dbs: Database[] = [], disposables: { dispose(): void }[] = [];
 afterEach(() => {
@@ -115,5 +119,33 @@ test('an already-disposed runtime binds no live handle and reads no closed DB me
     provider: null, vecAvailable: true, signal: abort.signal, watcher: () => null, sessionRunner });
   expect(await value.resume('startup')).toMatchObject({ interrupted: true });
   expect(getEmbeddingRecovery(db)).toBeNull(); expect(touches).toBe(0);
+});
+test('a deferred Linux-R facade acquires the recovery pump when its runtime directory becomes known; eager control also recovers', async () => {
+  for (const deferred of [false, true]) {
+    resetEmbeddingHealthForTests();
+    const db = fresh(), id = seedState(db).id, r = recoveryRig(); r.fail();
+    const provider = deferred ? createRetryableBrokerProviders({ modelId: r.provider.modelId,
+      dimensions: r.provider.dimensions, initialDetail: linuxStartupDetail('linux_runtime_directory_unavailable', true),
+      compose: () => ({ kind: 'ready', providers: { foreground: r.provider, background: r.provider } }),
+    }).background : r.provider;
+    if (deferred) expect(provider.brokerRuntimeDirectory).toBeUndefined();
+    const abort = new AbortController();
+    const value = createEmbeddingRecoveryRuntime({ db, dbPath: join(r.root, 'home.db'), owner: createOwnerToken('late-r'),
+      provider, vecAvailable: true, signal: abort.signal, watcher: () => null, sessionRunner,
+      pumpClock: { now: r.clock.now, random: () => 0, setTimer: r.clock.set, clearTimer: r.clock.clear } });
+    disposables.push(value, { dispose: () => r.mirror.detach() });
+    value.start();
+    if (deferred) {
+      expect(r.clock.timers.size).toBe(0);
+      await value.resume('startup'); // the ordinary first drain resolves R, then hits a real GPU wait
+    } else { r.clock.fireNext(); await value.whenIdle(); }
+    expect(status(db, 'vec_state_entries', id)).toBe('pending');
+    expect(provider.brokerRuntimeDirectory).toBe(r.dir);
+    expect(r.clock.timers.size).toBe(1); // no outside edit/query or synthetic success to restart it
+    r.clock.fireNext(); await value.whenIdle();
+    expect(status(db, 'vec_state_entries', id)).toBe('complete');
+    expect(getEmbeddingAvailability().available).toBe(true); expect(r.clock.timers.size).toBe(0);
+    expect(r.bindings).toEqual(['webgpu']); value.dispose();
+  }
 });
 }

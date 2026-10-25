@@ -7,7 +7,7 @@ import { BrokerEmbeddingProvider } from '../../src/embedding/broker/provider.js'
 import type { BrokerClient, CallAttribution } from '../../src/embedding/broker/client.js';
 import { elect, type ElectionDependencies } from '../../src/embedding/broker/election.js';
 import { buildComparedCore } from '../../src/embedding/broker/execution-profile.js';
-import { initialGenerations, loadGpuRecoverySnapshot, writeGenerations, writeSupervisorExit } from '../../src/embedding/broker/failure-record.js';
+import { initialGenerations, loadGpuRecoverySnapshot, machineBootEpochMs, writeGenerations, writeSupervisorExit } from '../../src/embedding/broker/failure-record.js';
 import { GPU_ATTR, unit } from './cp106-writer-fixture.js';
 
 export class RecoveryClock {
@@ -29,7 +29,7 @@ export class RecoveryClock {
 export function recoveryRig() {
   const root = createIsolatedTestDir('cp106-recovery-');
   const dir = join(root, 'runtime'); mkdirSync(dir);
-  const clock = new RecoveryClock(), boot = clock.time - 1_000_000;
+  const clock = new RecoveryClock(), boot = machineBootEpochMs(clock.time);
   const seam = new AvailabilitySeam(), mirror = new BrokerRealmMirror(seam);
   let ready = false, deviceUsable = true;
   let calls = 0, registrations = 0;
