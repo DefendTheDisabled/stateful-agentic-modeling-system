@@ -395,12 +395,16 @@ describe('CP085 B5/B6/B7/B10/B14/B15 — proportions, events, charges and presen
 
   test('one real semantic history read is reused for view, sorting and every model budget pass', async () => {
     seed(1, { type: 'working_model', priority: 'ALWAYS_LOADED', content: 'body'.repeat(5000) });
-    const query = spyOn(db, 'query'); const state = await select({ budget: 1 });
-    const historyQueries = query.mock.calls.filter(call => String(call[0]).includes('FROM state_history sh'));
-    expect(historyQueries).toHaveLength(1);
-    const projection = String(historyQueries[0][0]).split('FROM state_history')[0];
-    expect(projection).not.toMatch(/SELECT[\s\S]*,\s*sh\.(old_value|new_value)\s*[,\n]/);
-    const before = query.mock.calls.length; formatStateBlock(state); expect(query.mock.calls).toHaveLength(before);
-    query.mockRestore();
+    // CP102 finalizes prepared history statements; observe both APIs without changing that lifetime.
+    const query = spyOn(db, 'query'); const prepare = spyOn(db, 'prepare');
+    try {
+      const state = await select({ budget: 1 });
+      const calls = () => [...query.mock.calls, ...prepare.mock.calls];
+      const historyQueries = calls().filter(call => String(call[0]).includes('FROM state_history sh'));
+      expect(historyQueries).toHaveLength(1);
+      const projection = String(historyQueries[0][0]).split('FROM state_history')[0];
+      expect(projection).not.toMatch(/SELECT[\s\S]*,\s*sh\.(old_value|new_value)\s*[,\n]/);
+      const before = calls().length; formatStateBlock(state); expect(calls()).toHaveLength(before);
+    } finally { query.mockRestore(); prepare.mockRestore(); }
   });
 });
