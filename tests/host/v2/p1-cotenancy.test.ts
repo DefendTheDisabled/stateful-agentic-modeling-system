@@ -1,0 +1,169 @@
+import { afterEach, beforeEach, expect, test } from 'bun:test';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Activation } from '../../../src/host/v2/activation.js';
+import { capabilities } from '../../../src/host/v2/capabilities.js';
+import { registerCotenancyProbe } from '../../../src/host/v2/cotenancy-probe.js';
+import { initializePlugin, shutdownPlugin } from '../../../src/plugin/index.js';
+import { releaseSingleFlightOwner, tryAcquireSingleFlight } from '../../../src/core/single-flight-registry.js';
+import { publishSamsRuntimeReadiness, clearAllSamsRuntimeReadiness } from '../../../src/plugin/runtime-readiness.js';
+import { fixture, deferred } from './p1-fixtures.js';
+
+const key = Symbol.for('acf.cotenancy.assert');
+type Result = boolean | 'UNESTABLISHED';
+type Registry = Map<string, Map<string, (stage: string) => Promise<Result>>>;
+let registry: Registry;
+const cleanups: Array<() => unknown> = [];
+beforeEach(() => { registry = new Map(); Reflect.set(globalThis, key, registry); });
+afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); Reflect.deleteProperty(globalThis, key); clearAllSamsRuntimeReadiness(); });
+const receipt = (control: string, key: string, expected: Result, observed: Result) => {
+  console.log('CP107-H4 ' + JSON.stringify({ control, key, expected, observed }));
+  expect(observed).toBe(expected);
+};
+async function wait(check: () => boolean) {
+  const end = Date.now() + 2000;
+  while (!check()) { if (Date.now() > end) throw new Error('watcher startup did not settle'); await Bun.sleep(10); }
+}
+async function activate(f: ReturnType<typeof fixture>, directory: string, pid = false, ready = false) {
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(join(directory, 'sams.json'), JSON.stringify({ federation_root: false, file_include_patterns: ['**/*.md'] }));
+  const activation = new Activation(directory, () => {}, 5);
+  if (pid) Object.defineProperty(activation, 'owner', { value: String(process.pid) });
+  const host = capabilities(activation, () => {});
+  const state = initializePlugin({ projectPath: directory, environment: f.environment, embeddingProvider: null, host });
+  activation.own(`runtime:${state.dbPath}`, () => shutdownPlugin(state));
+  activation.register(() => state.fileWatcher?.stop());
+  cleanups.push(activation.cleanup);
+  if (ready) publishSamsRuntimeReadiness(directory);
+  registerCotenancyProbe(activation, state, f.root);
+  await wait(() => !!state.fileWatcher && state.backgroundTasks?.size === 0);
+  return { activation, state };
+}
+const check = (key: string, a: Activation, stage = 'activated') => registry.get(key)!.get(a.owner)!(stage);
+async function sample(stage: string) {
+  const results: Record<string, Array<{id: string; value: string}>> = {};
+  for (const [item, callbacks] of registry) results[item] = await Promise.all([...callbacks].map(async ([id, callback]) => {
+    const v = await callback(stage); return { id, value: v === true ? 'PASS' : v === false ? 'FAIL' : v };
+  }));
+  return results;
+}
+
+test('H4 probe: absent harness Map remains inert', async () => {
+  const f = fixture('cp107-h4-inert');
+  Reflect.deleteProperty(globalThis, key);
+  const a = await activate(f, f.directory);
+  expect(existsSync(join(f.root, 'cp107-h4'))).toBe(false);
+  expect(registry.size).toBe(0);
+  await a.activation.cleanup();
+});
+
+test('H4 actual manifest callbacks cover A/B/replacement/disposal; readiness stays unestablished', async () => {
+  const f = fixture('cp107-h4-positive');
+  const a = await activate(f, f.directory), b = await activate(f, join(f.root, 'project-b'));
+  const bOwner = b.activation, bWatcher = b.state.fileWatcher;
+  const activated = await sample('activated');
+  for (const item of ['identity', 'locks', 'singleton', 'resources']) expect(activated[item].every(r => r.value === 'PASS')).toBe(true);
+  expect(activated.readiness.every(r => r.value === 'UNESTABLISHED')).toBe(true);
+  await a.activation.cleanup();
+  const replacement = await activate(f, f.directory);
+  expect(replacement.activation).not.toBe(a.activation);
+  expect(b.activation).toBe(bOwner); expect(b.state.fileWatcher).toBe(bWatcher);
+  const reloaded = await sample('reload-1');
+  for (const item of ['identity', 'locks', 'singleton', 'resources']) expect(reloaded[item].map(r => r.value)).toEqual(['PASS','PASS','PASS']);
+  await replacement.activation.cleanup(); await b.activation.cleanup();
+  const disposed = await sample('disposed');
+  for (const item of ['identity', 'locks', 'singleton', 'resources']) expect(disposed[item].map(r => r.value)).toEqual(['PASS','PASS','PASS']);
+  console.log('CP107-H4-SNAPSHOTS ' + JSON.stringify({ home: f.root, pid: process.pid, activated, reloaded, disposed }));
+});
+
+test('H4 identity broken variant: actual owner is process.pid', async () => {
+  const f = fixture('cp107-h4-pid'); const a = await activate(f, f.directory, true);
+  receipt('owner=process.pid', 'identity', false, await check('identity', a.activation));
+});
+
+test('H4 singleton broken variant: replacement has the same printed schema/name', async () => {
+  const f = fixture('cp107-h4-singleton'); const a = await activate(f, f.directory);
+  const slot = Symbol.for('dtd.sams.v2.settlement.v1');
+  const original = Object.getOwnPropertyDescriptor(globalThis, slot)!;
+  const clone = { ...original.value };
+  expect(JSON.stringify(clone)).toBe(JSON.stringify(original.value));
+  try {
+    Object.defineProperty(globalThis, slot, { ...original, value: clone });
+    receipt('same-name-slot-replacement', 'singleton', false, await check('singleton', a.activation));
+  } finally { Object.defineProperty(globalThis, slot, original); }
+});
+
+test('H4 resources broken variant: disposed is true but the real DB remains usable', async () => {
+  const f = fixture('cp107-h4-resource'); const a = await activate(f, f.directory);
+  await check('resources', a.activation); // capture the actual running watcher before disposal
+  const runtime = a.activation.resources.find(r => r.name.startsWith('runtime:'))!;
+  const close = runtime.close; runtime.close = () => {};
+  cleanups.push(close);
+  await a.activation.cleanup(); expect(a.activation.disposed).toBe(true);
+  expect(a.state.db!.query('SELECT 1').get()).toBeTruthy();
+  const observed = await check('resources', a.activation, 'disposed');
+  receipt('disposed-with-live-db', 'resources', false, observed);
+  console.log('CP107-H4-BROKEN-RESOURCE ' + JSON.stringify({ resources: [{ id: a.activation.owner, value: observed === false ? 'FAIL' : observed }] }));
+}, 20_000);
+
+test('H4 locks broken variant: release residual backup/file leases at Cleanup', async () => {
+  const f = fixture('cp107-h4-locks'); const a = await activate(f, f.directory);
+  const gate = deferred(); cleanups.push(() => gate.resolve());
+  const lease = tryAcquireSingleFlight('backup', a.state.dbPath!, a.activation.owner)!;
+  a.activation.own(lease.key, () => { lease.release(); });
+  void a.activation.run('h4-uncooperative', () => gate.promise, [lease.key]);
+  await a.activation.cleanup();
+  expect(a.activation.registry.residuals.size).toBeGreaterThan(0);
+  receipt('residual-retained-positive', 'locks', true, await check('locks', a.activation, 'disposed'));
+  receipt('residual-is-not-closed', 'resources', 'UNESTABLISHED', await check('resources', a.activation, 'disposed'));
+  releaseSingleFlightOwner(a.activation.owner);
+  receipt('release-all-including-residual', 'locks', false, await check('locks', a.activation, 'disposed'));
+  gate.resolve(); await wait(() => a.activation.disposed);
+});
+
+for (const mode of ['publish', 'clear', 'initializer'] as const) test(`H4 readiness broken variant: ${mode} changes an actual predicate`, async () => {
+  const f = fixture('cp107-h4-ready-' + mode);
+  const a = await activate(f, f.directory, false, mode === 'clear');
+  receipt('readiness-negative-positive', 'readiness', 'UNESTABLISHED', await check('readiness', a.activation));
+  if (mode === 'publish') publishSamsRuntimeReadiness(f.directory);
+  if (mode === 'clear') clearAllSamsRuntimeReadiness();
+  if (mode === 'initializer') a.activation.publishReady('admission');
+  receipt('readiness-' + mode, 'readiness', false, await check('readiness', a.activation));
+});
+
+test('H4 specifics: actual files, a live owned child and false residual completion discriminate', async () => {
+  const f = fixture('cp107-h4-specifics'); const a = await activate(f, f.directory);
+  await sample('activated'); await a.activation.cleanup(); await sample('disposed');
+  const snapshot = join(f.root, 'snapshot.json');
+  writeFileSync(snapshot, JSON.stringify({ pid: process.pid, stage: 'disposed' }));
+  const script = fileURLToPath(new URL('../../../scripts/v2/h4/check-specifics.ps1', import.meta.url));
+  const run = () => {
+    const r = Bun.spawnSync(['C:\\Program Files\\PowerShell\\7\\pwsh.exe','-NoProfile','-File',script,'-Home',f.root,'-Snapshot',snapshot], { stdout:'pipe',stderr:'pipe' });
+    expect(r.exitCode).toBe(0); expect(r.stderr.toString()).toBe('');
+    return r.stdout.toString().trim() === 'true';
+  };
+  const ledger = join(f.root, 'cp107-h4/observations.jsonl');
+  const before = readFileSync(ledger, 'utf8');
+  receipt('specifics-owned-positive','specifics',true,run());
+  const outside = join(f.root, '..', 'cp107-owned-outside-home.txt');
+  writeFileSync(outside, 'owned negative control, outside THIS scratch home only');
+  appendFileSync(ledger, JSON.stringify({ owner:a.activation.owner,event:'write',path:outside })+'\n');
+  receipt('specifics-outside-write','specifics',false,run()); writeFileSync(ledger,before);
+  const childFile = join(f.root,'cp107-activation-child.ts');
+  writeFileSync(childFile,'await Bun.sleep(2500);\n');
+  const child = Bun.spawn([process.execPath,'--no-env-file',childFile],{stdout:'ignore',stderr:'ignore'});
+  appendFileSync(ledger,JSON.stringify({owner:a.activation.owner,event:'owned-child',pid:child.pid,operation:'none'})+'\n');
+  receipt('specifics-orphaned-owned-child','specifics',false,run());
+  await child.exited; writeFileSync(ledger,before);
+  const b = await activate(f,join(f.root,'residual-project'));
+  const gate=deferred(); cleanups.push(()=>gate.resolve());
+  void b.activation.run('h4-specifics-residual',()=>gate.promise);
+  await b.activation.cleanup(); await sample('disposed');
+  const residual=[...b.activation.registry.residuals.values()].find(op=>op.owner===b.activation.owner)!;
+  expect(residual).toBeTruthy();
+  receipt('specifics-live-residual-positive','specifics',true,run());
+  appendFileSync(ledger,JSON.stringify({owner:b.activation.owner,event:'residual-complete',operations:[{id:residual.id}]})+'\n');
+  receipt('specifics-false-completion','specifics',false,run());
+  gate.resolve(); await wait(()=>b.activation.disposed);
+}, 20_000);
