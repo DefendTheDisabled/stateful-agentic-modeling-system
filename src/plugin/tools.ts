@@ -83,7 +83,7 @@ import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/
 import { parseMigrationSource } from '../write/migration-source.js';
 import { hybridSearch, type DeliveredEntryState, type SearchCallObservation } from '../read/search.js';
 import {
-  recordSearchObservation, recordFetchObservation, readObservationWatermark, observationErrorCode, observeNonfatally, type ObservationSite,
+  recordSearchObservation, recordFetchObservation, readObservationWatermark, observationErrorCode, observeNonfatally, type ObservationSite, type ObservationHost,
 } from './search-observations.js';
 import { getState, executeSamsSQL, executeMaintenanceSQL, resolveActiveStateEndpoint, serializeSqlParamsForAudit } from '../read/tools.js';
 import { computeContentHash } from '../injection/anti-feedback.js';
@@ -120,6 +120,15 @@ import { recordTransitionsForGetState } from '../tracking/transitions.js';
 
 // ─── Types ───────────────────────────────────────────────────
 
+/** Host operations only; tool schemas, error handling and the parameter guard stay shared. */
+export interface SessionOperations {
+  list(params: SessionListParams): object | Promise<object>;
+  read(params: SessionReadParams): object | Promise<object>;
+  search(params: SessionSearchParams): object | Promise<object>;
+  info(params: SessionInfoParams): object | null | Promise<object | null>;
+  homeHint(sessionId: string): string | undefined | Promise<string | undefined>;
+}
+
 /** Dependencies for creating OpenCode tool definitions */
 export interface ToolRegistrationDeps {
   db: Database;
@@ -146,6 +155,8 @@ export interface ToolRegistrationDeps {
    * The live plugin threads state.sessionPipeline so mutations are visible here.
    */
   sessionPipeline?: SessionPipelineState;
+  sessionOperations?: SessionOperations;
+  observationHost?: ObservationHost;
 }
 
 // CP-022.15: ToolContext and ToolDefinition imported from @opencode-ai/plugin
@@ -204,13 +215,14 @@ export const SEARCH_RANKING_DESCRIPTION = SEARCH_RANKING_FAMILY === 'b2c'
 export const SEARCH_LABEL_DESCRIPTION = ' class is current, record (ARCHIVE priority), ruled_out or retired; overlays lists disputed and/or status_inconsistent when superseded status and invalid_at disagree. Labels describe the entry, not its relevance or rank.';
 
 /** CP-stm-087 A2: where this wrapper's observation is recorded (the caller-home database file). */
-function observationSite(deps: ToolRegistrationDeps, ctx: { sessionID?: string; messageID?: string; agent?: string }, surface: ObservationSite['surface']): ObservationSite {
+function observationSite(deps: ToolRegistrationDeps, ctx: { sessionID?: string; messageID?: string; agent?: string; id?: string }, surface: ObservationSite['surface']): ObservationSite {
   let ownerProjectUuid = 'local';
   try { ownerProjectUuid = readProjectMeta(deps.db).projectUuid; } catch { /* recorded as 'local' */ }
   return {
     db: deps.db,
     sessionDb: deps.sessionDb, ownerProjectUuid,
     executorSessionId: ctx.sessionID ?? null, executorMessageId: ctx.messageID ?? null, observedAgentId: ctx.agent ?? null, surface,
+    hostCallId: ctx.id, ...deps.observationHost,
   };
 }
 
@@ -1192,6 +1204,8 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     },
     execute: async (args) => {
       try {
+        if (deps.sessionOperations) return JSON.stringify(annotateStale(deps.sessionPipeline,
+          await deps.sessionOperations.list(args as unknown as SessionListParams)));
         if (!deps.sessionDb) {
           return JSON.stringify({ error: 'Session database not found' });
         }
@@ -1250,6 +1264,8 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     },
     execute: async (args) => {
       try {
+        if (deps.sessionOperations) return JSON.stringify(annotateStale(deps.sessionPipeline,
+          await deps.sessionOperations.read(args as unknown as SessionReadParams)));
         if (!deps.sessionDb) {
           return JSON.stringify({ error: 'Session database not found' });
         }
@@ -1275,6 +1291,19 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     },
     execute: async (args) => {
       try {
+        if (deps.sessionOperations) {
+          const params = args as unknown as SessionSearchParams;
+          const results = await deps.sessionOperations.search(params);
+          const hits = Array.isArray(results) ? results : 'results' in results ? results.results : undefined;
+          if (params.session_id && Array.isArray(hits) && hits.length === 0) {
+            const notice = await deps.sessionOperations.homeHint(params.session_id)
+              ?? `No indexed content found for session ${params.session_id}. The session may exist but its content has not been indexed yet.`;
+            return JSON.stringify(annotateStale(deps.sessionPipeline, withSemanticUnavailable({
+              ...(Array.isArray(results) ? { results: [] } : results), notice,
+            }, deps.embeddingProvider)));
+          }
+          return JSON.stringify(annotateStale(deps.sessionPipeline, withSemanticUnavailable(results, deps.embeddingProvider)));
+        }
         if (!deps.sessionDb) {
           return JSON.stringify({ error: 'Session database not found' });
         }
@@ -1340,6 +1369,11 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     },
     execute: async (args) => {
       try {
+        if (deps.sessionOperations) {
+          const result = await deps.sessionOperations.info(args as unknown as SessionInfoParams);
+          return result === null ? JSON.stringify({ error: `Session not found: ${(args as unknown as SessionInfoParams).session_id}` })
+            : JSON.stringify(annotateStale(deps.sessionPipeline, result));
+        }
         if (!deps.sessionDb) {
           return JSON.stringify({ error: 'Session database not found' });
         }

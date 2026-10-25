@@ -1,0 +1,67 @@
+import type { Context, ToolInfo } from '@sams/opencode-v2';
+import type { ToolDefinition, ToolContext } from '@opencode-ai/plugin';
+import { z } from 'zod';
+import { createOpenCodeTools, type SessionOperations } from '../../plugin/tools.js';
+import type { SAMSPluginState } from '../../plugin/index.js';
+import type { ObservationHost } from '../../plugin/search-observations.js';
+import type { Activation } from './activation.js';
+import { maintenanceAsk } from './permission.js';
+
+const unavailableReason = 'SAMS session history on OpenCode v2 is unavailable in P2; native session operations arrive in P4.';
+const unavailable = () => ({ unavailable: true as const, error: unavailableReason, reason: unavailableReason });
+export const pendingSessionOperations: SessionOperations = {
+  list: unavailable, read: unavailable, search: unavailable, info: unavailable, homeHint: () => unavailableReason,
+};
+export const pendingObservationHost: ObservationHost = {
+  ancestry: () => ({ status: 'unknown', reason: 'SAMS v2 ancestry is not installed in P2; P4 pending' }),
+  outputLimits: () => ({ status: 'unknown', reason: 'SAMS v2 output limits are not installed in P2; P4 pending' }),
+};
+
+/** One generic adapter; existing definitions own all fourteen schemas and handlers. */
+export async function adaptTools(context: Context, activation: Activation, definitions: Record<string, ToolDefinition>): Promise<void> {
+  const registration = await context.tool.transform(editor => {
+    for (const [name, definition] of Object.entries(definitions)) {
+      editor.add({
+        name, description: definition.description, input: z.object(definition.args).passthrough(),
+        options: { codemode: false },
+        execute: async (input, call) => {
+          try {
+            const signal = AbortSignal.any([call.signal, activation.abort.signal]);
+            return await activation.run(`tool:${name}`, async () => {
+              signal.throwIfAborted();
+              const normalized: ToolContext & { id: string; signal: AbortSignal } = {
+                sessionID: call.sessionID, agent: call.agent, messageID: call.messageID, id: call.id, signal,
+                abort: signal, directory: context.location.directory, worktree: context.location.directory,
+                metadata: update => { void call.progress(update).catch(() => {}); },
+                ask: maintenanceAsk(context, call, signal),
+              };
+              const text = await definition.execute(input as Parameters<ToolDefinition['execute']>[0], normalized);
+              // Disposal drains admitted work: do not misreport a committed write as
+              // failed merely because cleanup began. Caller cancellation still wins.
+              call.signal.throwIfAborted();
+              return { content: [{ type: 'text' as const, text }] };
+            }, [], call.sessionID);
+          } catch (error) {
+            // executePromiseTool (plugin/src/promise/adapter.ts:658–682) converts body
+            // rejections into Tool.Error, not defects. Keep permission errors intact;
+            // never convert a rejection to successful content or throw in a transform.
+            throw error instanceof Error ? error : new Error(String(error), { cause: error });
+          }
+        },
+      } satisfies ToolInfo);
+    }
+  });
+  // Admission closes synchronously. Dispose the domain before the DB, after draining.
+  try { activation.own('tool-registration', () => registration.dispose()); }
+  catch (error) { await registration.dispose(); throw error; }
+}
+
+export async function registerTools(context: Context, activation: Activation, state: SAMSPluginState): Promise<void> {
+  await adaptTools(context, activation, createOpenCodeTools({
+    db: state.db!, readDb: state.readDb!, embeddingProvider: state.embeddingProvider,
+    sessionManager: state.sessionManager, federationDb: state.federationDb, federationReadDb: state.federationReadDb,
+    projectPath: state.projectPath, sessionDb: state.sessionDb, vecAvailable: state.vecAvailable,
+    resolvedConfig: state.resolvedConfig, sessionPipeline: state.sessionPipeline,
+    sessionOperations: pendingSessionOperations, observationHost: pendingObservationHost,
+  }));
+}

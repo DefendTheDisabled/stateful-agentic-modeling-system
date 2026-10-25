@@ -7,6 +7,7 @@ import { capabilities } from './capabilities.js';
 import { resolvePaths } from './paths.js';
 import { debugSink } from './debug-sink.js';
 import { registerCotenancyProbe } from './cotenancy-probe.js';
+import { registerTools } from './tools.js';
 
 export interface SetupOptions {
   environment?: NodeJS.ProcessEnv;
@@ -30,6 +31,7 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     // Stop the live watcher before draining any handler that may be using its DB.
     activation.register(() => state.fileWatcher?.stop());
     registerCotenancyProbe(activation, state, paths.home);
+    await registerTools(context, activation, state);
     options.observe?.(activation, state);
     // Event effects are P3. P1 establishes the subscription's cancellation/lifetime only.
     void activation.run('event-consumer', async () => {

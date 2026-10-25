@@ -18,13 +18,19 @@ import { SEARCH_OBSERVATION_PAYLOAD_VERSION } from '../core/search-observation-s
 export const searchObservationProcessCounters = { appended: 0, lost: 0, last_loss_code: null as string | null, degraded_reads: 0 };
 
 export interface RootEvidence {
-  method: 'host_parent_walk';
+  method: 'host_parent_walk' | 'host_capability';
   status: 'root' | 'no_session' | 'session_missing' | 'missing_parent' | 'cycle' | 'depth_exhausted' | 'host_unavailable' | 'error';
   hops: number;
   chain: string[];
   error?: string;
 }
 const MAX_HOPS = 64;
+
+export interface UnknownHostFact { status: 'unknown'; reason: string }
+export interface ObservationHost {
+  ancestry?: (sessionId: string | null) => { root: string | null; evidence: RootEvidence } | UnknownHostFact;
+  outputLimits?: () => { lines: number; bytes: number } | UnknownHostFact;
+}
 
 /**
  * Root of the executor session from complete readonly host-parent evidence, in ONE statement (one snapshot).
@@ -58,15 +64,22 @@ export interface ObservationRecord {
   executorSessionId: string | null;
   executorMessageId: string | null;
   observedAgentId: string | null;
+  hostCallId?: string;
   startedAtMs: number;
   producedAtMs: number | null;
   payload: Record<string, unknown>;
 }
 
 /** Produced-output facts measured on the actual text returned to the host (after annotation and formatting). */
-export function producedTextFacts(text: string, surface: 'native' | 'mcp_bridge' = 'native'): { utf8_bytes: number; lines: number; native_truncation: { lines: number; bytes: number } | null; serialization: string } {
+export function producedTextFacts(text: string, surface: 'native' | 'mcp_bridge' = 'native', outputLimits?: ObservationHost['outputLimits']): { utf8_bytes: number; lines: number; native_truncation: { lines: number; bytes: number } | null; serialization: string; output_limits?: UnknownHostFact } {
   let lines = 1;
   for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) lines++;
+  if (outputLimits) {
+    const limits = outputLimits();
+    return { utf8_bytes: Buffer.byteLength(text, 'utf8'), lines,
+      native_truncation: 'status' in limits ? null : limits, serialization: 'returned_text',
+      ...('status' in limits ? { output_limits: limits } : {}) };
+  }
   // Known native threshold (OpenCode tool output: 2,000 lines or 50 KiB, head kept); provenance in search-output.ts.
   // The MCP bridge's transport serialization and any truncation threshold are unknown here: recorded as such.
   return surface === 'native'
@@ -95,10 +108,13 @@ export function readObservationWatermark(readDb: Database): number | null {
  * at its next read (WAL change detected), adding ~7 ms to the next search; a dedicated persistent handle keeps that
  * second cost. Appending on the same connection costs ~0.1 ms and leaves the cache intact.
  */
-export function appendSearchObservation(db: Database, sessionDb: Database | null, record: ObservationRecord): boolean {
+export function appendSearchObservation(db: Database, sessionDb: Database | null, record: ObservationRecord, ancestry?: ObservationHost['ancestry']): boolean {
   let inTransaction = false;
   try {
-    const { root, evidence } = resolveRootSession(sessionDb, record.executorSessionId);
+    const resolved = ancestry ? ancestry(record.executorSessionId) : resolveRootSession(sessionDb, record.executorSessionId);
+    const { root, evidence } = 'status' in resolved
+      ? { root: null, evidence: { method: 'host_capability', status: 'host_unavailable', hops: 0, chain: [], error: resolved.reason } }
+      : resolved;
     const payloadJson = JSON.stringify(record.payload);
     const bytes = Buffer.byteLength(payloadJson, 'utf8');
     if (db.inTransaction) throw Object.assign(new Error('caller connection already in a transaction'), { code: 'in_transaction' });
@@ -107,8 +123,9 @@ export function appendSearchObservation(db: Database, sessionDb: Database | null
     db.query(`INSERT INTO search_observations (observation_id, kind, owner_project_uuid, executor_session_id, executor_message_id,
         observed_agent_id, observed_agent_role, host_call_id, root_session_id, root_evidence_json, started_at_ms, produced_at_ms,
         payload_version, payload_json, stored_payload_bytes)
-      VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?)`).run(
+      VALUES (?, ?, ?, ?, ?, ?, NULL, ${record.hostCallId === undefined ? 'NULL' : '?'}, ?, ?, ?, ?, ?, ?, ?)`).run(
       randomUUID(), record.kind, record.ownerProjectUuid, record.executorSessionId, record.executorMessageId, record.observedAgentId,
+      ...(record.hostCallId === undefined ? [] : [record.hostCallId]),
       root, JSON.stringify(evidence), record.startedAtMs, record.producedAtMs, SEARCH_OBSERVATION_PAYLOAD_VERSION, payloadJson, bytes);
     const counted = db.query(`UPDATE search_observation_meta SET events = events + 1,
         searches = searches + (? = 'search'), fetches = fetches + (? = 'fetch'), payload_bytes = payload_bytes + ? WHERE id = 1`)
@@ -136,7 +153,7 @@ export function originalRequest(args: unknown): { supplied_keys: string[]; value
 }
 
 /** Where and on whose behalf an observation is recorded. */
-export interface ObservationSite {
+export interface ObservationSite extends ObservationHost {
   /** The caller-home WRITE connection. Null ⇒ not recordable (loss). */
   db: Database | null;
   sessionDb: Database | null;
@@ -144,6 +161,7 @@ export interface ObservationSite {
   executorSessionId: string | null;
   executorMessageId: string | null;
   observedAgentId: string | null;
+  hostCallId?: string;
   /** 'native' | 'mcp_bridge': which wrapper produced the output (its truncation threshold differs). */
   surface: 'native' | 'mcp_bridge';
 }
@@ -192,13 +210,13 @@ export function recordSearchObservation(site: ObservationSite, input: {
     // so search_fetch_routes never joins a fetch to a listing the caller did not receive (gate (g) M1-a, same rule).
     page: input.errorCode === null ? page : [], ...(input.errorCode === null ? {} : { undelivered_page: page }),
     total_matches: input.totalMatches,
-    produced: producedTextFacts(text, site.surface),
+    produced: producedTextFacts(text, site.surface, site.outputLimits),
     error_code: input.errorCode,
   };
   if (!site.db) { searchObservationProcessCounters.lost++; searchObservationProcessCounters.last_loss_code = 'no_connection'; return false; }
   return appendSearchObservation(site.db, site.sessionDb, { kind: 'search', ownerProjectUuid: site.ownerProjectUuid,
     executorSessionId: site.executorSessionId, executorMessageId: site.executorMessageId, observedAgentId: site.observedAgentId,
-    startedAtMs: input.startedAtMs, producedAtMs: Date.now(), payload });
+    hostCallId: site.hostCallId, startedAtMs: input.startedAtMs, producedAtMs: Date.now(), payload }, site.ancestry);
   });
 }
 
@@ -212,7 +230,7 @@ export function recordFetchObservation(site: ObservationSite, input: {
   return observeNonfatally(() => {
   const ids = (input.args as { entry_ids?: unknown } | null)?.entry_ids;
   const requestedIds: string[] = Array.isArray(ids) ? ids.map(id => String(id)) : [];
-  const produced = producedTextFacts(typeof input.text === 'function' ? input.text() : input.text, site.surface);
+  const produced = producedTextFacts(typeof input.text === 'function' ? input.text() : input.text, site.surface, site.outputLimits);
   // A single-line JSON output past the host's limit is cut: which entries survived is not known. The bridge has no
   // host truncation fact, so its output visibility is unknown.
   const outputVisible = produced.native_truncation !== null && produced.utf8_bytes <= produced.native_truncation.bytes
@@ -250,7 +268,7 @@ export function recordFetchObservation(site: ObservationSite, input: {
   if (!site.db) { searchObservationProcessCounters.lost++; searchObservationProcessCounters.last_loss_code = 'no_connection'; return false; }
   return appendSearchObservation(site.db, site.sessionDb, { kind: 'fetch', ownerProjectUuid: site.ownerProjectUuid,
     executorSessionId: site.executorSessionId, executorMessageId: site.executorMessageId, observedAgentId: site.observedAgentId,
-    startedAtMs: input.startedAtMs, producedAtMs: Date.now(), payload });
+    hostCallId: site.hostCallId, startedAtMs: input.startedAtMs, producedAtMs: Date.now(), payload }, site.ancestry);
   });
 }
 
