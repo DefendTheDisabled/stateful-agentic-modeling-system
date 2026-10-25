@@ -20,7 +20,7 @@ import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { samsDebug } from './debug.js';
 
-export type SingleFlightKind = 'session-index-run' | 'backup' | 'federation-backup' | 'file-index';
+export type SingleFlightKind = 'session-index-run' | 'backup' | 'federation-backup' | 'file-index' | 'embedding-drains';
 
 interface RegistryEntry {
   readonly owner: string;

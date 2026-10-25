@@ -803,7 +803,7 @@ function notifyAvailabilityObservers(): void {
 }
 
 type RecoverySchedule = Pick<ReturnType<typeof loadGpuRecoverySnapshot>,
-  'record' | 'pendingFailure' | 'needsReconciliation' | 'earliestRetryAtMs'>;
+  'record' | 'pendingFailure' | 'needsReconciliation' | 'earliestRetryAtMs' | 'recordsUnusable' | 'state'>;
 export interface GpuRecoveryPumpOptions {
   mode: EmbeddingMode;
   readSchedule: () => RecoverySchedule;
@@ -834,6 +834,10 @@ export class GpuRecoveryPump {
   start(): void { if (!this.disposed) { this.started = true; this.refresh(); } }
   private now(): number { return (this.options.now ?? Date.now)(); }
   private available(): boolean { return (this.options.available ?? (() => getEmbeddingAvailability().available))(); }
+  private hasWork(): boolean {
+    // Shutdown/custody gates belong to the caller. A failed count must not escape a timer finally.
+    try { return this.options.eligibleWork() > 0; } catch { return false; }
+  }
   private cancelTimer(): void {
     if (this.timer !== null) {
       (this.options.clearTimer ?? (timer => clearTimeout(timer as ReturnType<typeof setTimeout>)))(this.timer);
@@ -852,6 +856,7 @@ export class GpuRecoveryPump {
       if (this.disposed) return;
       const active = this.fire().catch(() => { /* failed work is retried, never an unhandled timer rejection */ }).finally(() => {
         if (this.running === active) this.running = null;
+        // Clear running BEFORE refresh, or the no-outside-event retry silently stops here.
         if (!this.disposed) this.refresh(this.now() + GPU_RECOVERY_PUMP_FLOOR_MS);
       });
       this.running = active;
@@ -863,7 +868,13 @@ export class GpuRecoveryPump {
     let schedule: RecoverySchedule;
     try { schedule = this.options.readSchedule(); } catch {
       // An unreadable record never becomes permission to elect. Re-read later without a model load.
-      if (!this.available() && this.options.eligibleWork() > 0) this.arm(this.now() + GPU_RECOVERY_PUMP_FLOOR_MS);
+      this.cancelTimer();
+      if (!this.available() && this.hasWork()) this.arm(this.now() + GPU_RECOVERY_PUMP_FLOOR_MS);
+      return;
+    }
+    if (schedule.recordsUnusable) {
+      this.cancelTimer();
+      if (this.hasWork()) this.arm(Math.max(minimumAt, this.now() + GPU_RECOVERY_PUMP_FLOOR_MS));
       return;
     }
     const record = schedule.record;
@@ -872,10 +883,19 @@ export class GpuRecoveryPump {
     const key = record ? `${record.incidentStartedAtMs}:${record.countedGeneration}`
       : pending ? `pending:${pending.generation}:${pending.markedAtMs}` : null;
     // Even a window without pending work must know an incident at start. No independent health flag.
-    if (incident && key !== null && key !== this.registeredKey) {
-      this.registeredKey = key; this.options.registerIncident();
+    // A pre-boot marker needs reconciliation now, not a newly invented historical outage.
+    const sameBootIncident = !!record?.consecutiveFailures || !!pending && !pending.beforeCurrentBoot;
+    if (sameBootIncident && key !== null && key !== this.registeredKey) {
+      try { this.options.registerIncident(); this.registeredKey = key; }
+      catch {
+        // A provider adapter failure is not an accepted availability episode. Retry registration
+        // later, without escaping a timer's finally or authorizing an embedding attempt now.
+        this.cancelTimer();
+        if (this.hasWork()) this.arm(Math.max(minimumAt, this.now() + GPU_RECOVERY_PUMP_FLOOR_MS));
+        return;
+      }
     }
-    if (this.options.eligibleWork() <= 0 || this.available()) { this.cancelTimer(); return; }
+    if (!this.hasWork() || this.available() && !schedule.needsReconciliation) { this.cancelTimer(); return; }
     if (this.running) return;
     if (!incident) {
       // A failure notification can precede the marker's atomic replace, or its record can
@@ -887,10 +907,11 @@ export class GpuRecoveryPump {
     this.arm(Math.max(this.now(), minimumAt, schedule.earliestRetryAtMs) + jitter);
   }
   private async fire(): Promise<void> {
-    if (this.disposed || this.options.eligibleWork() <= 0 || this.available()) return;
+    if (this.disposed || !this.hasWork()) return;
     let schedule: RecoverySchedule;
     try { schedule = this.options.readSchedule(); } catch { return; }
-    if (this.now() < schedule.earliestRetryAtMs) {
+    if (schedule.recordsUnusable || this.available() && !schedule.needsReconciliation
+      || this.now() < schedule.earliestRetryAtMs) {
       // Do not let a stale timer bypass another window's newly advanced deadline.
       return;
     }

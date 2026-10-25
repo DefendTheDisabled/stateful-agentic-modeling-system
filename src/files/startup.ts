@@ -53,6 +53,8 @@ export interface FileIndexStartupDeps {
   yieldTurn?: (point: FileIndexYieldPoint) => Promise<void>;
   /** Delay before the embedding backfill starts (default 500 ms). */
   backfillDelayMs?: number;
+  /** CP-stm-106: plugin recovery owns continuation when supplied; no parallel startup drain. */
+  onPendingEmbeddings?: () => void | Promise<unknown>;
 }
 
 const defaultYield = (): Promise<void> => new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -108,6 +110,7 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps): Promise<F
       categorySuffixes: config.file_category_suffixes,
       authorityPatterns: config.file_authority_patterns,
       vecAvailable: deps.vecAvailable,           // CP-049 C-05 — gate the embed drain
+      signal,
     });
 
     // Remove deleted files from manifest (stale rows from offline deletions)
@@ -157,7 +160,14 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps): Promise<F
     // ─── Startup file embedding backfill (Decision 72 priority) ───
     if (deps.embeddingProvider && deps.vecAvailable) {
       const backfillEmbed = deps.embeddingProvider;
-      setTimeout(() => { void runStartupFileBackfill(db, backfillEmbed, signal); }, deps.backfillDelayMs ?? 500);
+      setTimeout(() => {
+        if (signal.aborted) return;
+        if (deps.onPendingEmbeddings) {
+          void Promise.resolve(deps.onPendingEmbeddings()).catch(error => {
+            if (!signal.aborted) samsDebug.warn('files', 'Pending embedding continuation failed', { error: String(error) });
+          });
+        } else void runStartupFileBackfill(db, backfillEmbed, signal);
+      }, deps.backfillDelayMs ?? 500);
     }
     return 'completed';
   } catch (err) {
@@ -192,7 +202,7 @@ async function runStartupFileBackfill(db: Database, embed: EmbeddingProvider, si
     // Process in batches until no more pending or cap reached
     while (batchCount < MAX_BATCHES) {
       if (signal.aborted) return;
-      const embedded = await backfillFileEmbeddings(db, embed, BATCH_SIZE);
+      const embedded = await backfillFileEmbeddings(db, embed, BATCH_SIZE, { signal });
       if (signal.aborted) return;
 
       if (embedded === 0) {

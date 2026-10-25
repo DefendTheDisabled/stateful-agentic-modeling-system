@@ -83,11 +83,13 @@ export type SessionIndexRunStart =
   | 'skipped_v2_suspected'
   | 'skipped_disposed';
 
-export type SessionIndexRunSteps = 'full' | 'cleanup_only';
+export type SessionIndexRunSteps = 'full' | 'cleanup_only' | 'pending_only';
 
 export interface SessionIndexRunStartOptions {
   /** Maintenance Task 6 when Task 5 deferred session work: only the orphan cleanup (audit S4). */
   cleanupOnly?: boolean;
+  /** Recovery only: no classification, cleanup, catch-up or completed-row reindex. */
+  pendingOnly?: boolean;
 }
 
 export interface SessionIndexRunSummary {
@@ -180,6 +182,8 @@ export interface SessionIndexRunDeps {
 export interface SessionIndexRunner {
   /** Start a run unless one is running for this database. Never awaits the run. */
   start(trigger: SessionIndexRunTrigger, options?: SessionIndexRunStartOptions): SessionIndexRunStart;
+  /** Await this runner's pending-only pass under the SAME project/process single-flight key. */
+  resumePending(): Promise<number>;
   /** Resolves when this instance's current run (if any) has finished. For tests and shutdown diagnostics. */
   whenIdle(): Promise<void>;
 }
@@ -228,11 +232,11 @@ class BusyGaveUp extends Error {
 
 async function runSessionIndex(
   deps: SessionIndexRunDeps,
-  sessionDb: Database,
-  ownership: SessionOwnership,
+  sessionDb: Database | null,
+  ownership: SessionOwnership | null,
   trigger: SessionIndexRunTrigger,
   steps: SessionIndexRunSteps,
-): Promise<void> {
+): Promise<number> {
   const startedAt = new Date();
   const t0 = performance.now();
   const slicer: SliceController = createSliceController({ signal: deps.signal, ...deps.sliceOptions });
@@ -259,7 +263,8 @@ async function runSessionIndex(
     await slicer.yield();
 
     // ── Step 1b (audit S4): orphan cleanup, on maintenance and cleanup-only runs ──
-    if (steps === 'cleanup_only' || trigger === 'maintenance') {
+    if (steps === 'cleanup_only' || steps === 'full' && trigger === 'maintenance') {
+      if (!sessionDb || !ownership) throw new Error('session cleanup requires its producing store and ownership');
       cleanup = await cleanupOrphanedSessionIndexSliced({
         sessionDb,
         samsDb: deps.samsDb,
@@ -274,6 +279,7 @@ async function runSessionIndex(
     }
 
     if (steps === 'full') {
+      if (!sessionDb || !ownership) throw new Error('session catch-up requires its producing store and ownership');
       // ── Step 1c (CP-stm-094 E3): classify indexed sessions before the catch-up ──
       classification = await classifyIndexedSessionsSliced({ samsDb: deps.samsDb, sessionDb, ownership, slicer, backoff });
       if (classification.busyGaveUp) throw new BusyGaveUp();
@@ -331,22 +337,22 @@ async function runSessionIndex(
         await slicer.yield();
       }
 
-      // ── Step 5: pending drain on the background provider ──
-      if (deps.embeddingProvider && deps.vecAvailable) {
-        drain = await drainPendingSessionEmbeddings({
-          samsDb: deps.samsDb,
-          embeddingProvider: deps.embeddingProvider,
-          slicer,
-          backoff,
-        });
-        if (drain.busyGaveUp) deferredBusy = true;
-      }
+    }
+    // ── Step 5: pending drain on the background provider ──
+    if (steps !== 'cleanup_only' && deps.embeddingProvider && deps.vecAvailable) {
+      drain = await drainPendingSessionEmbeddings({
+        samsDb: deps.samsDb,
+        embeddingProvider: deps.embeddingProvider,
+        slicer,
+        backoff,
+      });
+      if (drain.busyGaveUp) deferredBusy = true;
     }
   } catch (err) {
     if (err instanceof SliceAbortedError || deps.signal.aborted) {
       // Disposal: stop quietly. The database may already be closed; record nothing.
       samsDebug.debug('session-index-run', 'Background run aborted by disposal', { trigger });
-      return;
+      return 0;
     }
     if (err instanceof BusyGaveUp) {
       deferredBusy = true;
@@ -360,7 +366,7 @@ async function runSessionIndex(
   // came back after disposal) still records nothing: the database may be closing.
   if (deps.signal.aborted) {
     samsDebug.debug('session-index-run', 'Background run ended after disposal; no summary', { trigger });
-    return;
+    return 0;
   }
 
   // ── Step 6: run summary ──
@@ -400,7 +406,7 @@ async function runSessionIndex(
   const sleep = deps.sliceOptions?.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
   for (let attempt = 0; ; attempt++) {
     // GPT audit (2): a gate after every await - here, the retry sleep.
-    if (deps.signal.aborted) return;
+    if (deps.signal.aborted) return 0;
     try {
       writeSummary(deps.samsDb, summary);
       break;
@@ -416,6 +422,7 @@ async function runSessionIndex(
     }
   }
   samsDebug.info('session-index-run', 'Background run finished', summary as unknown as Record<string, unknown>);
+  return drain?.embedded ?? 0;
 }
 
 /**
@@ -423,28 +430,30 @@ async function runSessionIndex(
  * provider; maintenance receives only the starter (D7).
  */
 export function createSessionIndexRunner(deps: SessionIndexRunDeps): SessionIndexRunner {
-  let current: Promise<void> | null = null;
+  let current: Promise<number> | null = null;
 
-  return {
-    start(trigger, options) {
+  function start(trigger: SessionIndexRunTrigger, options?: SessionIndexRunStartOptions): SessionIndexRunStart {
       if (deps.signal.aborted) return 'skipped_disposed';
-      if (!deps.sessionDb) return 'skipped_no_session_db';
-      // CP-stm-094 E (replacing CP-040's project id): fail closed without a session scope.
-      if (!deps.ownership?.currentKey || !deps.ownership.sourceKey) return 'skipped_no_session_scope';
-      // S3: the V1/V2 pipeline has diverged; V1 reads are stale.
-      if (deps.sessionPipeline?.status === 'v2-suspected') return 'skipped_v2_suspected';
+      // Pending-only uses already-saved text and the claim's own directory certificate, not
+      // the producing store. Full indexing/cleanup retain their existing scope/liveness gates.
+      if (!options?.pendingOnly) {
+        if (!deps.sessionDb) return 'skipped_no_session_db';
+        if (!deps.ownership?.currentKey || !deps.ownership.sourceKey) return 'skipped_no_session_scope';
+        if (deps.sessionPipeline?.status === 'v2-suspected') return 'skipped_v2_suspected';
+      }
 
       const lease: SingleFlightLease | null = tryAcquireSingleFlight('session-index-run', deps.dbPath, deps.owner);
       if (!lease) return 'background_running';
 
       const sessionDb = deps.sessionDb;
       const ownership = deps.ownership;
-      const steps: SessionIndexRunSteps = options?.cleanupOnly ? 'cleanup_only' : 'full';
+      const steps: SessionIndexRunSteps = options?.pendingOnly ? 'pending_only' : options?.cleanupOnly ? 'cleanup_only' : 'full';
       const run = runSessionIndex(deps, sessionDb, ownership, trigger, steps)
         .catch(err => {
           samsDebug.warn('session-index-run', 'Background run escaped its handler (non-fatal)', {
             error: err instanceof Error ? err.message : String(err),
           });
+          return 0;
         })
         .finally(() => {
           lease.release();
@@ -452,6 +461,14 @@ export function createSessionIndexRunner(deps: SessionIndexRunDeps): SessionInde
         });
       current = run;
       return 'background_started';
+  }
+  return {
+    start,
+    async resumePending() {
+      const started = start('on_demand', { pendingOnly: true });
+      // A competing startup/maintenance run owns the project key. Report no progress, never
+      // initiate a second classify/catch-up or bypass the registry with a direct drain call.
+      return started === 'background_started' && current ? await current : 0;
     },
     async whenIdle() {
       while (current) await current;

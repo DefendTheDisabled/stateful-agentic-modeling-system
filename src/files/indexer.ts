@@ -208,7 +208,9 @@ export async function backfillFileEmbeddings(
   db: Database,
   embeddingProvider: EmbeddingProvider,
   maxBatch: number = EMBEDDING_BATCH_SIZE,
+  options: { signal?: AbortSignal } = {},
 ): Promise<number> {
+  if (options.signal?.aborted) return 0;
   const batchSize = Math.min(maxBatch, EMBEDDING_MAX_BATCH_SIZE);
   const admission = canStoreInto(db, 'vec_project_files', embeddingProvider.embeddingMode ?? 'gpu');
   if (!admission.allowed) {
@@ -238,6 +240,8 @@ export async function backfillFileEmbeddings(
   // Per-item producing attribution is index-aligned with vectors, including when a batch
   // spans calls. Never replace it with mutable provider state observed after the await.
   const { vectors: embeddings, attributions } = await embedDocumentBatchAttributed(embeddingProvider, texts);
+  // Disposal owns the connection now. Intentionally defer claims to the next startup reset.
+  if (options.signal?.aborted) return 0;
 
   // Detect batch-level failure vs per-item failure.
   // Pipeline either succeeds for all or fails for all — allFailed means transient error.

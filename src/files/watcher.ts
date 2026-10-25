@@ -51,6 +51,9 @@ export class FileWatcher {
   private readonly renameReconcile: boolean;
   private checkInterval: ReturnType<typeof setInterval> | null = null;
   private draining = false;   // CP-049 C-05 — re-entrancy guard for the embed drain
+  private drainRun: Promise<number> | null = null;
+  private readonly abort = new AbortController();
+  private detachAbort: (() => void) | null = null;
   private drainFailureStreak = 0;  // CP-049 Phase 5 — consecutive zero-progress drain cycles (backoff breaker)
   private stopped = false;    // CP-049 Phase 5 — set in stop(); suppresses post-shutdown drains
   private readonly db: Database;
@@ -77,6 +80,8 @@ export class FileWatcher {
     vecAvailable?: boolean;   // CP-049 C-05 — trailing optional (default false); shared createWatcher() helper needs no change
     /** CP-stm-092 P3: reconcile the parent directory of 'rename' events. Default: every platform but Windows. */
     renameReconcile?: boolean;
+    /** Plugin disposal stops both watcher ticks and any in-flight embedding result sink. */
+    signal?: AbortSignal;
   }) {
     this.db = opts.db;
     this.projectPath = opts.projectPath;
@@ -89,10 +94,17 @@ export class FileWatcher {
     this.authorityPatterns = opts.authorityPatterns;
     this.vecAvailable = opts.vecAvailable ?? false;
     this.renameReconcile = opts.renameReconcile ?? process.platform !== 'win32';
+    if (opts.signal?.aborted) this.stop();
+    else if (opts.signal) {
+      const stop = () => this.stop();
+      opts.signal.addEventListener('abort', stop, { once: true });
+      this.detachAbort = () => opts.signal?.removeEventListener('abort', stop);
+    }
   }
 
   /** Start watching the project directory */
   start(): void {
+    if (this.stopped) return;
     try {
       this.watcher = watch(this.projectPath, { recursive: true },
         (eventType, filename) => {
@@ -114,6 +126,8 @@ export class FileWatcher {
   /** Stop the watcher and clear timers */
   stop(): void {
     this.stopped = true;   // CP-049 Phase 5 — block any in-flight/future drain from touching the DB
+    this.abort.abort();
+    this.detachAbort?.(); this.detachAbort = null;
     if (this.watcher) {
       this.watcher.close();
       this.watcher = null;
@@ -132,6 +146,7 @@ export class FileWatcher {
 
   /** Handle a filesystem event — mark file dirty, reset timer */
   private handleEvent(filename: string, eventType?: string): void {
+    if (this.stopped) return;
     const relPath = filename.replace(/\\/g, '/');
 
     // CP-stm-092 P3: the reported name may be an atomic save's temporary file, which the filters
@@ -163,6 +178,7 @@ export class FileWatcher {
 
   /** Check dirty files and process those past their quiet period */
   processQuietFiles(): void {
+    if (this.stopped) return;
     const now = Date.now();
     const toProcess: string[] = [];
 
@@ -193,6 +209,7 @@ export class FileWatcher {
 
   /** Manually queue a file for processing (used by startup scan) */
   queueFile(relPath: string): void {
+    if (this.stopped) return;
     this.dirtyFiles.set(relPath, {
       filePath: relPath,
       lastChangeAt: 0,  // Immediately processable
@@ -202,6 +219,7 @@ export class FileWatcher {
 
   /** Process all currently queued files immediately (startup scan bypass). */
   flushPendingFiles(): number {
+    if (this.stopped) return 0;
     const toProcess = Array.from(this.dirtyFiles.keys());
     this.processPaths(toProcess);
     return toProcess.length;
@@ -248,17 +266,29 @@ export class FileWatcher {
    * FILE_WATCHER_EMBED_DRAIN_MAX_FAILURES, so a failing provider cannot spin the 5s pump
    * in a perpetual claim→fail→reset→warn loop.
    */
-  private async drainPendingEmbeddings(): Promise<void> {
-    if (this.draining || this.stopped) return;
+  /** Recovery/maintenance re-opens the existing breaker, not a second file-index pump. */
+  resumePendingEmbeddings(): Promise<number> {
+    if (this.stopped) return Promise.resolve(0);
+    this.drainFailureStreak = 0;
+    return this.drainPendingEmbeddings();
+  }
+
+  private drainPendingEmbeddings(): Promise<number> {
+    if (this.drainRun) return this.drainRun;
+    if (this.stopped) return Promise.resolve(0);
     const provider = this.embeddingProvider;
-    if (!provider || !this.vecAvailable) return;
+    if (!provider || !this.vecAvailable) return Promise.resolve(0);
     this.draining = true;
+    const active = Promise.resolve().then(async () => {
+    let total = 0;
     try {
       const MAX_DRAIN_BATCHES = FILE_WATCHER_EMBED_DRAIN_MAX_BATCHES;
       let progressed = false;
       for (let i = 0; i < MAX_DRAIN_BATCHES; i++) {
         if (this.stopped) break;
-        const embedded = await backfillFileEmbeddings(this.db, provider);
+        const embedded = await backfillFileEmbeddings(this.db, provider, undefined, { signal: this.abort.signal });
+        if (this.stopped) break;
+        total += embedded;
         if (embedded > 0) {
           progressed = true;
           await new Promise(r => setTimeout(r, 50)); // yield between GPU batches
@@ -283,6 +313,10 @@ export class FileWatcher {
     } finally {
       this.draining = false;
     }
+    return total;
+    }).finally(() => { if (this.drainRun === active) this.drainRun = null; });
+    this.drainRun = active;
+    return active;
   }
 
   /** Get count of files waiting for processing */

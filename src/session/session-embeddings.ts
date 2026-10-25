@@ -1971,9 +1971,8 @@ async function _embedPendingChunksInner(
   const { vectors: embeddings, attributions } = await embedDocumentBatchAttributed(embeddingProvider, texts);
   if (slicer?.signal?.aborted) {
     // GPT audit (2): disposed while the call was out. Nothing below runs - no result write, no
-    // completed summary. The claims go back (best effort; a closed database throws inside
-    // releaseClaimIds, and the next start resets in_progress rows).
-    releaseRemainingClaims(samsDb, rowsWithContent, 0);
+    // completed summary or best-effort release against the now-closed DB. Claims deliberately
+    // remain in_progress until the next startup reset; this is interruption, not a clean drain.
     slicer.throwIfAborted();
   }
   slicer?.resume();
@@ -2141,12 +2140,12 @@ async function writeSessionVectorResults(
   const result: SessionVectorWriteResult = { embedded: 0, failed: 0, stale: 0, ok: true, stranded: 0 };
   if (slicer.signal?.aborted) {
     // Disposed while the embedding call was out: write nothing to a closing database.
-    releaseRemainingClaims(samsDb, rows, 0);
     slicer.throwIfAborted();
   }
   const busyBackoff = backoff ?? createBusyBackoff(slicer, { maxTotalMs: DRAIN_WRITE_BUSY_MAX_TOTAL_MS });
   let next = 0;
   while (next < rows.length) {
+    slicer.throwIfAborted();
     const txStart = next;
     // Counted into `result` only once the transaction commits.
     const tx = { embedded: 0, failed: 0, stale: 0 };
@@ -2171,7 +2170,7 @@ async function writeSessionVectorResults(
       try {
         retry = await busyBackoff.wait();
       } catch (abortErr) {
-        releaseRemainingClaims(samsDb, rows, next);
+        if (!slicer.signal?.aborted) releaseRemainingClaims(samsDb, rows, next);
         throw abortErr;
       }
       if (retry) continue;
@@ -2180,7 +2179,7 @@ async function writeSessionVectorResults(
       try {
         await slicer.yield();
       } catch (abortErr) {
-        releaseRemainingClaims(samsDb, rows, next);
+        if (!slicer.signal?.aborted) releaseRemainingClaims(samsDb, rows, next);
         throw abortErr;
       }
       // The lock is still held elsewhere, so the release - one statement, one short wait (Opus
@@ -2264,8 +2263,8 @@ async function writeSessionVectorResults(
       try {
         await slicer.yield();
       } catch (abortErr) {
-        // Disposal mid-drain: nothing is open; give the unwritten claims back.
-        releaseRemainingClaims(samsDb, rows, next);
+        // An ordinary yield failure still gives claims back; disposal cannot touch the DB.
+        if (!slicer.signal?.aborted) releaseRemainingClaims(samsDb, rows, next);
         throw abortErr;
       }
     }

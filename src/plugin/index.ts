@@ -41,7 +41,6 @@ import {
   DEFAULT_FILE_CATEGORY_SUFFIXES,
   DEFAULT_FILE_AUTHORITY_PATTERNS,
   DEFAULT_FILE_INDEX_CODE_EXTENSIONS,
-  EMBEDDING_BATCH_SIZE,
   BACKUP_SESSION_INTERVAL,
   BACKUP_MAX_AGE_DAYS,
   BACKUP_MAX_COUNT,
@@ -81,7 +80,9 @@ import { indexSessionPart, createRealtimeIndexGate, createSessionIndexRunner, re
 import { bindSessionSource, SessionOwnership } from '../session/session-directory.js';
 import type { SessionIndexRunner } from '../session/index.js';
 import { createOwnerToken, releaseSingleFlightOwner } from '../core/single-flight-registry.js';
-import { backfillStateEntryEmbeddings, reconcileStateEntryEmbeddingStatus } from '../lifecycle/state-entry-backfill.js';
+import { createEmbeddingRecoveryRuntime, prepareVectorRecoveryStartup } from '../lifecycle/embedding-recovery-runtime.js';
+import { getEmbeddingRecovery } from '../lifecycle/embedding-recovery.js';
+import { flushQueryEmbeddingMisses } from '../core/embedding-operational-log.js';
 import { createLivenessState, probeSessionPipeline } from './liveness.js';
 import type { SessionPipelineState } from './liveness.js';
 import { registerSignalCleanup } from './signal-registry.js';
@@ -396,6 +397,10 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     samsDebug.debug('plugin', 'Migrations applied', { version: migrationResult.current_version, applied: migrationResult.applied });
   }
 
+  // CP-stm-106: full invalidation DEFINITIONS, not names. Repair and checking flags commit
+  // together; only the affected table's background currency audit clears its withholding.
+  prepareVectorRecoveryStartup(db);
+
   // ─── Apply vec schema if extension loaded ──────
   if (vecLoaded) {
     try {
@@ -527,9 +532,8 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   }
 
   // ─── Embedding Provider ────────────────────────
-  // Production: NomicEmbeddingProvider with device auto-detection. `auto` is
-  // WebGPU-first, then the platform GPU, then CPU: Windows webgpu → dml → cpu,
-  // Linux webgpu → cuda → cpu, macOS webgpu → cpu (see getDeviceChain).
+  // Production mode is fixed at startup: GPU by default, CPU-only by explicit global config.
+  // A GPU outage leaves rows pending; it never changes device class.
   // Model downloads automatically on first use; graceful FTS5-only degradation if unavailable.
   // Tests can pass MockEmbeddingProvider via options.embeddingProvider.
   // ─── CP-062 §6.12 / C-08 — frozen initialization order, step (2) ───
@@ -677,6 +681,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       // drain) and await nothing. It replaces the former synchronous batch loop and the
       // CP-059 reconciliation is retired (CP-stm-086 B4); nothing replaces it in a window.
       setTimeout(() => {
+        if (backgroundAbort.signal.aborted) return;
         const started = sessionIndexRunner.start('startup');
         if (started === 'skipped_no_session_scope') {
           samsDebug.warn('plugin', 'Session backfill skipped — no session scope (unsupported start directory or unknown session store)');
@@ -694,64 +699,8 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     }
   }
 
-  // ─── Startup state entry embedding backfill (Decision 72 — highest priority) ───
-  // State entries get priority over sessions and files per Decision 72.
-  // Deferred to avoid blocking plugin init — 200ms delay (after sessions at 100ms, before files at 500ms).
-  if (backgroundEmbeddingProvider && vecLoaded) {
-    const stateBackfillDb = db;
-    // §7.2c: STARTUP state-entry drain → background. The guard reads the SAME façade the drain
-    // uses, so a null provider cannot be checked on one handle and used on the other.
-    const stateBackfillEmbed = backgroundEmbeddingProvider;
-    setTimeout(async () => {
-      try {
-        // CP-stm-080 Part C: the drain claims only 'pending' rows, so a row claiming 'complete'
-        // with no physical vector is re-queued here, immediately before it. Never throws.
-        reconcileStateEntryEmbeddingStatus(stateBackfillDb, 'startup');
-        let totalEmbedded = 0;
-        let batchCount = 0;
-        const BATCH_SIZE = EMBEDDING_BATCH_SIZE;
-        const MAX_BATCHES = 200; // Safety cap
-
-        while (batchCount < MAX_BATCHES) {
-          const embedded = await backfillStateEntryEmbeddings(stateBackfillDb, stateBackfillEmbed, BATCH_SIZE);
-
-          if (embedded === 0) {
-            // Check if genuinely done or transient failure
-            const pendingCount = stateBackfillDb.prepare(
-              `SELECT COUNT(*) as c FROM state_entries
-               WHERE embedding_status = 'pending' AND invalid_at IS NULL
-                 AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`
-            ).get() as { c: number };
-            // No more pending — done
-            if (pendingCount.c === 0) break;
-            // Pending remain but batch failed — stop (circuit breaker)
-            samsDebug.warn('lifecycle', 'State entry backfill stopping — batch returned 0', {
-              totalEmbedded,
-              pendingRemaining: pendingCount.c,
-            });
-            break;
-          }
-
-          totalEmbedded += embedded;
-          batchCount++;
-
-          // Yield event loop between batches
-          await new Promise(resolve => setTimeout(resolve, 50));
-        }
-
-        if (totalEmbedded > 0) {
-          samsDebug.info('lifecycle', 'Startup state entry embedding backfill complete', {
-            totalEmbedded,
-            batchesCompleted: batchCount,
-          });
-        }
-      } catch (err) {
-        samsDebug.warn('lifecycle', 'Startup state entry embedding backfill failed (non-fatal)', {
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }, 200);
-  }
+  // CP-stm-106: the deferred state progress loop now belongs to the coalesced recovery runtime.
+  // Its one-time reconciliation remains deferred too, not on the initialization thread.
 
   // ─── Session Manager ───────────────────────────
   const sessionManager = new SessionManager();
@@ -863,6 +812,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   let fileWatcher: FileWatcher | null = null;
 
   setTimeout(() => {
+    if (backgroundAbort.signal.aborted) return;
     void runFileIndexStartup({
       db,
       projectPath,
@@ -878,8 +828,13 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       vecAvailable: vecLoaded,
       owner: instanceOwner,
       signal: backgroundAbort.signal,
+      onPendingEmbeddings: () => getEmbeddingRecovery(db)?.resume('startup'),
       // Set on state asynchronously (mutable reference — CP-022.13)
       setWatcher: (watcher) => { state.fileWatcher = watcher; },
+    }).then(outcome => {
+      if (!backgroundAbort.signal.aborted && outcome === 'completed') {
+        void getEmbeddingRecovery(db)?.resume('startup');
+      }
     });
   }, 0);
   // ─── Assemble state ────────────────────────────
@@ -916,6 +871,12 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   };
 
   pluginState = state;
+  const embeddingRecovery = createEmbeddingRecoveryRuntime({
+    db, aliases: [readDb, internalDb], dbPath, owner: instanceOwner,
+    provider: backgroundEmbeddingProvider, vecAvailable: dbVecLoaded,
+    signal: backgroundAbort.signal, watcher: () => state.fileWatcher, sessionRunner: sessionIndexRunner,
+  });
+  embeddingRecovery.start();
   samsDebug.info('plugin', 'Init complete', {
     dbPath,
     vecAvailable: vecLoaded,
@@ -962,6 +923,10 @@ export function shutdownPlugin(state?: SAMSPluginState): void {
   // process starts work at its next trigger; then the existing session flush, TRUNCATE
   // checkpoint and closes.
   try { s.backgroundAbort?.abort(); } catch { /* ignore */ }
+  // Cancel timers and remove the DB adapter before release/checkpoint/close. Shutdown remains
+  // synchronous; outstanding work rechecks the aborted signal before its next DB access.
+  if (s.db) { try { getEmbeddingRecovery(s.db)?.dispose(); } catch { /* ignore */ } }
+  try { flushQueryEmbeddingMisses(); } catch { /* logging cannot prevent shutdown */ }
   if (s.owner) {
     try { releaseSingleFlightOwner(s.owner); } catch { /* ignore */ }
   }
