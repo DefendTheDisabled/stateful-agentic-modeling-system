@@ -24,7 +24,7 @@ const backend = createWindowsCustodyBackend();
 const self = await backend.readProcessIdentity(process.pid); assert(self.ok);
 const generation = readGenerations(args.runtimeDirectory); assert.equal(generation.status, 'ok');
 assert(generation.status === 'ok');
-log({ kind: 'supervisor', identity: backend.serializeIdentity(self.value), runtimeDirectory: args.runtimeDirectory,
+log({ kind: 'supervisor', identity: backend.serializeIdentity(self.value), executable: process.execPath, runtimeDirectory: args.runtimeDirectory,
   argv: process.argv.slice(1), endpoint: args.endpoint, generationsOpened: generation.record.generationsOpened });
 const adopted = backend.adoptWorkerGeneration.bind(backend);
 backend.adoptWorkerGeneration = async params => {
