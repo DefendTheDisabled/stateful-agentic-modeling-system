@@ -17,12 +17,13 @@ import type {
   EmbeddingProvider,
   SessionContext,
   InjectionPriority,
-  ExecutionBinding,
+  AttributedEmbedding,
+  WriteEmbeddingNote,
   ContentEditReceipt,
 } from '../types.js';
 import { assertActiveEntryType } from '../types.js';
 import { applyContentEdits } from './content-edits.js';
-import { recordVectorAttribution, deleteVectorAttribution } from '../core/schema.js';
+import { storeVector, getEligibleVector } from '../embedding/vector-space.js';
 import { embedDocumentAttributed } from './embedding.js';
 import {
   MERGE_COHERENCE_THRESHOLD,
@@ -40,7 +41,7 @@ import {
 } from '../errors.js';
 import { cosineSimilarity } from '../utils/math.js';
 import { normalizeForHashing } from '../injection/anti-feedback.js';
-import { processWritePipeline, computeSHA256, deriveInjectionPriority, validateCompactSummary, compactSummaryRejectionReason, rederiveTier, markVectorWriteFailedPending, chooseCompactSummary, generateCompactSummary } from './pipeline.js';
+import { processWritePipeline, computeSHA256, deriveInjectionPriority, validateCompactSummary, compactSummaryRejectionReason, rederiveTier, pendingEmbeddingNote, chooseCompactSummary, generateCompactSummary } from './pipeline.js';
 import { parseMigrationSource } from './migration-source.js';
 import {
   resolveTargetProject, openTargetDb, createCrossProjectNotification, ownFederationBinding, type OwnBindingFact,
@@ -370,9 +371,7 @@ export async function updateEntry(
 
   // If content changed: re-hash, re-embed, handle compact_summary (CP-026)
   let newContentHash: string | null = null;
-  let newEmbedding: Float32Array | null = null;
-  // CP-063 §13.1a (I): carried beside the vector from the one call that produced it.
-  let newEmbeddingBinding: ExecutionBinding | null = null;
+  let produced: AttributedEmbedding = { vector: null, binding: null, attribution: null };
 
   const contentChanged = input.content !== undefined && input.content !== entry.content;
   if (contentChanged) {
@@ -387,9 +386,7 @@ export async function updateEntry(
 
     // Re-embed BEFORE transaction (HM-02-001)
     if (embeddingProvider) {
-      const attributed = await embedDocumentAttributed(embeddingProvider, input.content!);
-      newEmbedding = attributed.vector;
-      newEmbeddingBinding = attributed.binding;
+      produced = await embedDocumentAttributed(embeddingProvider, input.content!);
     }
   }
 
@@ -562,57 +559,22 @@ export async function updateEntry(
       [entry.id, `Updated fields: ${reportedFields.join(', ')}${contentEditsAuditSuffix(editReceipt)}`, actorType, actorId, sessionId]
     );
 
-    // Update vec_state_entries and embedding_status if content changed
+    let embeddingNote: WriteEmbeddingNote | undefined;
+    // The primary update, history and FTS are outside the vector store's savepoint.
     if (contentChanged) {
-      // CP-stm-080 Part C: 'complete' is recorded only once the vector INSERT has actually
-      // succeeded. A caught vector-write failure (vec0 unavailable, or the INSERT rejected
-      // after the DELETE already removed the old vector) takes the same retry path as a failed
-      // re-embedding below — pending, attribution dropped, warned — never a false 'complete'.
-      // Attribution is NOT a vector-write signal: recordVectorAttribution never throws.
-      let vectorWritten = false;
-      let vectorWriteError: string | null = null;
-      if (newEmbedding) {
-        try {
-          // Delete old, insert new
-          db.run(`DELETE FROM vec_state_entries WHERE rowid = ?`, [entry.id]);
-          db.run(`INSERT INTO vec_state_entries (rowid, content_embedding) VALUES (?, ?)`, [entry.id, newEmbedding]);
-          vectorWritten = true;
-          // CP-063 §13.1a (I): scalar path. INSERT OR REPLACE on the composite key, so this
-          // rowid's previous attribution is overwritten rather than inherited.
-          recordVectorAttribution(db, 'vec_state_entries', entry.id, newEmbeddingBinding, 'scalar');
-        } catch (err) {
-          // vec0 may not be available, or vec0 rejected the INSERT
-          vectorWriteError = err instanceof Error ? err.message : String(err);
-        }
-      }
-      if (vectorWritten) {
-        // The unknown-binding case needs its own removal: the vector was REPLACED but nothing
-        // was written above, so a row surviving from the previous vector would now describe a
-        // vector that no longer exists — and be read as if it described this one.
-        if (newEmbeddingBinding === null) {
-          deleteVectorAttribution(db, 'vec_state_entries', entry.id);
-        }
-        db.run("UPDATE state_entries SET embedding_status = 'complete' WHERE id = ?", [entry.id]);
-      } else {
-        // Re-embedding or the vector write failed — remove stale vec entry to avoid mismatched search results
-        try {
-          db.run(`DELETE FROM vec_state_entries WHERE rowid = ?`, [entry.id]);
-        } catch {
-          // vec0 may not be available
-        }
-        // CP-063 §13.1a (I): the vector is gone, so its attribution goes with it. Left behind,
-        // it would be inherited by whatever vector the backfill later writes at this rowid.
-        deleteVectorAttribution(db, 'vec_state_entries', entry.id);
+      const stored = produced.vector ? storeVector(db, {
+        table: 'vec_state_entries', rowid: entry.id, sourceText: input.content!, vector: produced.vector,
+        attribution: produced.attribution, path: 'scalar', replace: true,
+        mode: embeddingProvider?.embeddingMode ?? 'gpu', dimensions: embeddingProvider?.dimensions,
+        modelId: embeddingProvider?.modelId,
+      }) : undefined;
+      if (!stored || (!stored.stored && stored.reason !== 'source_changed' && stored.reason !== 'row_gone')) {
+        // Content already invalidated provenance. A missing vec0 extension may prevent the
+        // physical deletion; the pending row still cannot contribute a stale meaning signal.
+        try { db.run('DELETE FROM vec_state_entries WHERE rowid = ?', [entry.id]); } catch { /* best effort */ }
         db.run("UPDATE state_entries SET embedding_status = 'pending' WHERE id = ?", [entry.id]);
-        if (newEmbedding) {
-          samsDebug.warn('write', 'Vector write failed — entry queued for backfill', {
-            entryId: input.entry_id,
-            error: vectorWriteError,
-          });
-        } else {
-          samsDebug.warn('write', 'Re-embedding failed — entry queued for backfill', { entryId: input.entry_id });
-        }
       }
+      embeddingNote = pendingEmbeddingNote(db, embeddingProvider, stored, produced);
     }
 
     // CP-stm-087 S04: only when THIS update's persisted five-field text actually changed (never because the row
@@ -670,6 +632,7 @@ export async function updateEntry(
       warnings: warnings.length > 0 ? warnings : undefined,
       // CP-stm-096 P9: the receipt only when edits changed the stored body.
       ...(editReceipt && contentChanged ? { content_edits: editReceipt } : {}),
+      ...(embeddingNote ? { embedding: embeddingNote } : {}),
     };
   } catch (err) {
     db.exec('ROLLBACK');
@@ -821,18 +784,15 @@ export async function supersedeEntry(
   const compactSummary = summary.summary;
   const summarySource = summary.source;
 
-  let newEmbedding: Float32Array | null = null;
-  // CP-063 §13.1a (I): carried beside the vector from the one call that produced it.
-  let newEmbeddingBinding: ExecutionBinding | null = null;
+  let produced: AttributedEmbedding = { vector: null, binding: null, attribution: null };
   if (embeddingProvider) {
-    const attributed = await embedDocumentAttributed(embeddingProvider, newContent);
-    newEmbedding = attributed.vector;
-    newEmbeddingBinding = attributed.binding;
+    produced = await embedDocumentAttributed(embeddingProvider, newContent);
   }
 
   const now = new Date().toISOString().replace(/\.\d{3}Z$/, '');
 
   let newEntryId: string;
+  let embeddingNote: WriteEmbeddingNote | undefined;
   db.exec('BEGIN IMMEDIATE');
   try {
     const sessionIndex = isForeignProject ? readSessionCounter(db) : sourceSessionIndex;
@@ -900,7 +860,7 @@ export async function supersedeEntry(
     }
 
     // Determine embedding_status for the new entry
-    const newEmbeddingStatus = newEmbedding ? 'complete' : 'pending';
+    const newEmbeddingStatus = 'pending';
 
     // (2) Insert new entry with supersedes_id
     const insertResult = db.query<{ id: number }, any[]>(
@@ -976,19 +936,15 @@ export async function supersedeEntry(
       [newId, `Supersession replacement for ${input.entry_id}${contentEditsAuditSuffix(editReceipt)}`, actorType, actorId, sessionId]
     );
 
-    // Insert embedding for new entry if available
-    if (newEmbedding) {
-      try {
-        db.run(`INSERT INTO vec_state_entries (rowid, content_embedding) VALUES (?, ?)`, [newId, newEmbedding]);
-        // CP-063 §13.1a (I): scalar path. `newId` is a freshly allocated entry id, so there is
-        // no prior attribution at this rowid to displace.
-        recordVectorAttribution(db, 'vec_state_entries', newId, newEmbeddingBinding, 'scalar');
-      } catch (err) {
-        // vec0 not available, or vec0 rejected the INSERT. CP-stm-080 Part C: the row was
-        // inserted claiming 'complete', but it has no vector — queue it for backfill instead.
-        markVectorWriteFailedPending(db, newId, newEntryId, err);
-      }
+    const stored = produced.vector ? storeVector(db, {
+      table: 'vec_state_entries', rowid: newId, sourceText: newContent, vector: produced.vector,
+      attribution: produced.attribution, path: 'scalar', mode: embeddingProvider?.embeddingMode ?? 'gpu',
+      dimensions: embeddingProvider?.dimensions, modelId: embeddingProvider?.modelId,
+    }) : undefined;
+    if (stored && !stored.stored && stored.reason !== 'source_changed' && stored.reason !== 'row_gone') {
+      db.run("UPDATE state_entries SET embedding_status='pending' WHERE id=?", [newId]);
     }
+    embeddingNote = pendingEmbeddingNote(db, embeddingProvider, stored, produced);
 
     // CP-stm-087 S08: the successor row joins the word-coverage store (the predecessor's validity change needs no posting work).
     maintainWrittenCoverage(db, [newId]);
@@ -1065,6 +1021,7 @@ export async function supersedeEntry(
       ? [...contentWarnings, ...(summary.warnings ?? []), ...(notificationWarning ? [notificationWarning] : [])]
       : undefined,
     ...(editReceipt ? { content_edits: editReceipt } : {}),
+    ...(embeddingNote ? { embedding: embeddingNote } : {}),
   };
 }
 
@@ -1152,27 +1109,9 @@ export async function mergeEntries(
   const sourceEmbeddings: Map<number, Float32Array> = new Map();
   let hasAllEmbeddings = true;
   for (const entry of sourceEntries) {
-    try {
-      const embRow = db.query<{ content_embedding: any }, [number]>(
-        `SELECT content_embedding FROM vec_state_entries WHERE rowid = ?`
-      ).get(entry.id);
-      if (embRow?.content_embedding) {
-        const emb = embRow.content_embedding instanceof Uint8Array
-          ? new Float32Array(embRow.content_embedding.buffer)
-          : embRow.content_embedding instanceof Float32Array
-            ? embRow.content_embedding
-            : null;
-        if (emb) {
-          sourceEmbeddings.set(entry.id, emb);
-        } else {
-          hasAllEmbeddings = false;
-        }
-      } else {
-        hasAllEmbeddings = false;
-      }
-    } catch {
-      hasAllEmbeddings = false;
-    }
+    const vector = getEligibleVector(db, 'vec_state_entries', entry.id, undefined, embeddingProvider?.embeddingMode ?? 'gpu');
+    if (vector) sourceEmbeddings.set(entry.id, vector);
+    else hasAllEmbeddings = false;
   }
 
   if (sourceEmbeddings.size >= 2) {
@@ -1261,13 +1200,9 @@ export async function mergeEntries(
   const compactSummary = summary.summary;
   const summarySource = summary.source;
 
-  let newEmbedding: Float32Array | null = null;
-  // CP-063 §13.1a (I): carried beside the vector from the one call that produced it.
-  let newEmbeddingBinding: ExecutionBinding | null = null;
+  let produced: AttributedEmbedding = { vector: null, binding: null, attribution: null };
   if (embeddingProvider) {
-    const attributed = await embedDocumentAttributed(embeddingProvider, input.content);
-    newEmbedding = attributed.vector;
-    newEmbeddingBinding = attributed.binding;
+    produced = await embedDocumentAttributed(embeddingProvider, input.content);
   }
 
   // Build metadata
@@ -1279,7 +1214,7 @@ export async function mergeEntries(
   if (!hasAllEmbeddings) metadata.coherence_check = 'skipped_no_embeddings';
 
   // Determine embedding_status for the merged entry
-  const mergedEmbeddingStatus = newEmbedding ? 'complete' : 'pending';
+  const mergedEmbeddingStatus = 'pending';
 
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -1409,19 +1344,15 @@ export async function mergeEntries(
       [newId, input.content, actorType, actorId, sessionId, at]
     );
 
-    // Insert embedding for new entry if available
-    if (newEmbedding) {
-      try {
-        db.run(`INSERT INTO vec_state_entries (rowid, content_embedding) VALUES (?, ?)`, [newId, newEmbedding]);
-        // CP-063 §13.1a (I): scalar path. `newId` is a freshly allocated entry id, so there is
-        // no prior attribution at this rowid to displace.
-        recordVectorAttribution(db, 'vec_state_entries', newId, newEmbeddingBinding, 'scalar');
-      } catch (err) {
-        // vec0 not available, or vec0 rejected the INSERT. CP-stm-080 Part C: the row was
-        // inserted claiming 'complete', but it has no vector — queue it for backfill instead.
-        markVectorWriteFailedPending(db, newId, newEntryId, err);
-      }
+    const stored = produced.vector ? storeVector(db, {
+      table: 'vec_state_entries', rowid: newId, sourceText: input.content, vector: produced.vector,
+      attribution: produced.attribution, path: 'scalar', mode: embeddingProvider?.embeddingMode ?? 'gpu',
+      dimensions: embeddingProvider?.dimensions, modelId: embeddingProvider?.modelId,
+    }) : undefined;
+    if (stored && !stored.stored && stored.reason !== 'source_changed' && stored.reason !== 'row_gone') {
+      db.run("UPDATE state_entries SET embedding_status='pending' WHERE id=?", [newId]);
     }
+    const embeddingNote = pendingEmbeddingNote(db, embeddingProvider, stored, produced);
 
     // CP-stm-087 S09: the merged result row joins the word-coverage store (sources' validity changes need no posting work).
     maintainWrittenCoverage(db, [newId]);
@@ -1440,6 +1371,7 @@ export async function mergeEntries(
       lineage_ids: lineageIds,
       compact_summary_status: summary.status,
       warnings: summary.warnings,
+      ...(embeddingNote ? { embedding: embeddingNote } : {}),
     };
 
     // Attach warning if applicable

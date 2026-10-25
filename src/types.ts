@@ -1345,8 +1345,33 @@ export interface WriteInput {
   source_entry_id?: string;
 }
 
+/** CP-stm-106: only a saved entry without a stored vector carries this note. */
+export interface WriteEmbeddingNote {
+  status: 'pending';
+  reason: 'gpu_recovering' | 'gpu_needs_attention' | 'space_mismatch' | 'model_files_differ'
+    | 'binding_not_admitted' | 'query_embedding_missed' | 'invalid_vector' | 'vector_write_failed' | 'embedding_unavailable';
+  note: string;
+  detail?: 'unknown_binding' | 'binding_not_admitted' | 'invalid_vector' | 'vector_write_failed'
+    | QueryEmbeddingMiss;
+}
+export interface WriteDuplicateCheckNote {
+  route: 'hash_and_words';
+  note: 'exact text and shared words only; a reworded duplicate would not be caught';
+}
+/** The document production call's actual miss, only when AUDN needed meaning. */
+export interface WriteMeaningSkipped {
+  reason: 'query_embedding_missed';
+  detail: QueryEmbeddingMiss;
+}
+export interface WriteEmbeddingNotes {
+  embedding?: WriteEmbeddingNote;
+  duplicate_check?: WriteDuplicateCheckNote;
+  meaning_skipped?: WriteMeaningSkipped;
+  semantic_unavailable?: SemanticUnavailableInfo;
+}
+
 /** sams_write output (§4.1) */
-export interface WriteOutput {
+export interface WriteOutput extends WriteEmbeddingNotes {
   entry_id: string;
   action: 'CREATE' | 'REINFORCE' | 'MERGE_SUGGESTED';
   similar_entry: SimilarEntry | null;
@@ -1411,7 +1436,7 @@ export interface UpdateInput {
 }
 
 /** sams_update output (§4.1) */
-export interface UpdateOutput {
+export interface UpdateOutput extends Pick<WriteEmbeddingNotes, 'embedding'> {
   entry_id: string;
   version: number;
   fields_changed: string[];
@@ -1454,7 +1479,7 @@ export interface SupersedeInput {
 }
 
 /** sams_supersede output (§4.1) */
-export interface SupersedeOutput {
+export interface SupersedeOutput extends Pick<WriteEmbeddingNotes, 'embedding'> {
   new_entry_id: string;
   old_entry_id: string;
   old_entry_invalidated_at: string;
@@ -1506,7 +1531,7 @@ export interface MergeInput {
 }
 
 /** sams_merge output (§4.1) */
-export interface MergeOutput {
+export interface MergeOutput extends Pick<WriteEmbeddingNotes, 'embedding'> {
   new_entry_id: string;
   source_entries_invalidated: string[];
   merge_generation: number;

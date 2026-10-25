@@ -15,7 +15,7 @@ import {
 } from '../../src/session/session-embeddings.js';
 import { sessionSearch } from '../../src/session/session-access.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { ProvenanceMockEmbeddingProvider as MockEmbeddingProvider } from '../fixtures/cp106-writer-fixture.js';
 import {
   SESSION_EMBED_CHUNK_SIZE,
   SESSION_EMBED_CHUNK_OVERLAP,
@@ -481,7 +481,7 @@ describe('processSessionBatch', () => {
     expect(nullHashes!.cnt).toBe(0);
   });
 
-  test('embedding_status is "skipped" when no embedding provider', async () => {
+  test('CP106: unavailable embedding provider leaves saved chunks pending for a later drain', async () => {
     await processSessionBatch({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
@@ -493,7 +493,7 @@ describe('processSessionBatch', () => {
       'SELECT embedding_status, COUNT(*) AS cnt FROM session_message_embeddings GROUP BY embedding_status'
     ).all();
     expect(statuses.length).toBe(1);
-    expect(statuses[0].embedding_status).toBe('skipped');
+    expect(statuses[0].embedding_status).toBe('pending');
   });
 
   test('FTS5 content is searchable after indexing', async () => {

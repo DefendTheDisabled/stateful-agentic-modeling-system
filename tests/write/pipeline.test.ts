@@ -5,9 +5,9 @@
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { processWritePipeline, deriveSection, deriveTitle, deriveInjectionPriority, generateAutoTags, generateCompactSummary, computeSHA256 } from '../../src/write/pipeline.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { ProvenanceMockEmbeddingProvider as MockEmbeddingProvider, createWriterTestDb as createTestDb } from '../fixtures/cp106-writer-fixture.js';
 import { getState } from '../../src/read/tools.js';
-import { createTestDb, seedProjectMeta } from '../fixtures/test-helpers.js';
+import { seedProjectMeta } from '../fixtures/test-helpers.js';
 import { normalizeForHashing } from '../../src/injection/anti-feedback.js';
 import { ENTRY_TYPES, assertActiveEntryType, isActiveEntryType } from '../../src/types.js';
 import type { EntryType, MigrationSource } from '../../src/types.js';

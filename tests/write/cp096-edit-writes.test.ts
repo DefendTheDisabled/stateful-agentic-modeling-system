@@ -14,7 +14,9 @@ import { computeSHA256 } from '../../src/write/pipeline.js';
 import { normalizeForHashing } from '../../src/injection/anti-feedback.js';
 import { installSearchCoverage, coverageTermValue } from '../../src/core/search-coverage-schema.js';
 import type { EmbeddingProvider, SessionContext, WriteInput } from '../../src/types.js';
-import { createTestDb, seedProjectMeta } from '../fixtures/test-helpers.js';
+import { seedProjectMeta } from '../fixtures/test-helpers.js';
+import { GPU_ATTR, createWriterTestDb as createTestDb } from '../fixtures/cp106-writer-fixture.js';
+import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
 import { fixture, seed, body, snapshot, tools, ctx, meta, longContent, federationFixture, UUID, OTHER } from '../fixtures/cp084.js';
 
 const PROJECT = '96960000-0000-4000-8000-000000000096';
@@ -44,10 +46,10 @@ function contentProvider(): EmbeddingProvider {
     return v;
   };
   return {
-    dimensions: 768, modelId: 'cp096-content-sensitive',
+    dimensions: 768, modelId: EMBEDDING_MODEL_ID,
     async embedDocument(text: string) { return embed(text); },
     async embedQuery(text: string) { return embed(text); },
-    async embedDocumentAttributed(text: string) { return { vector: embed(text), binding: 'cpu/q8' as const }; },
+    async embedDocumentAttributed(text: string) { return { vector: embed(text), binding: 'webgpu/fp16' as const, attribution: GPU_ATTR }; },
   };
 }
 
@@ -84,7 +86,7 @@ function derived(db: Database, id: number) {
   return {
     row: db.query('SELECT entry_id, content, content_hash, estimated_tokens, compact_summary, metadata, version, embedding_status, title, type, section, tags, triggers, confidence, invalid_at IS NULL AS current, supersedes_id FROM state_entries WHERE id = ?').get(id),
     vector: vectorHex(db, id),
-    attribution: db.query('SELECT execution_binding, embedding_path FROM vector_attribution WHERE vec_table = ? AND vec_rowid = ?').get('vec_state_entries', id),
+    attribution: db.query('SELECT execution_binding, embedding_path FROM vector_provenance WHERE vec_table = ? AND vec_rowid = ?').get('vec_state_entries', id),
     history: db.query('SELECT sequence_number, field_changed, old_value, new_value, change_reason, actor_type, actor_id, session_id FROM state_history WHERE state_entry_id = ? ORDER BY sequence_number').all(id),
     postings: postings(db, id),
   };
@@ -126,7 +128,7 @@ describe('CP-stm-096 T17 parity: edits and the same complete text derive identic
     expect((dA.row as any).content).toBe(FINAL);
     expect(dA).toEqual(dB);
     expect((dA.row as any).embedding_status).toBe('complete');
-    if (A.vec) { expect(dA.vector).not.toBeNull(); expect(dA.attribution).toEqual({ execution_binding: 'cpu/q8', embedding_path: 'scalar' }); }
+    if (A.vec) { expect(dA.vector).not.toBeNull(); expect(dA.attribution).toEqual({ execution_binding: 'webgpu/fp16', embedding_path: 'scalar' }); }
     expect(dA.history.length).toBeGreaterThan(0);
     expect(outA.fields_changed).toEqual(outB.fields_changed);
     expect(outA.version).toBe(outB.version);
@@ -505,13 +507,14 @@ describe('CP-stm-096 T13–T16, T19 version guards', () => {
 
 describe('CP-stm-096 T20 output key sets and the receipt', () => {
   const keys = (o: unknown) => Object.keys(JSON.parse(JSON.stringify(o))).sort();
-  test('[PRESERVE T20] default update and supersede outputs have exactly today\'s key sets', async () => {
+  test('[PRESERVE T20 + CP106] pending writes add only the embedding note; identity update retains its exact key set', async () => {
     const { db } = fixture(); open.push(db);
     const id = seed(db, 1);
     const up = await updateEntry(db, { entry_id: id, version: 1, content: `${longContent} More.` }, null);
-    expect(keys(up)).toEqual(['entry_id', 'fields_changed', 'history_id', 'version']);
+    expect(keys(up)).toEqual(['embedding', 'entry_id', 'fields_changed', 'history_id', 'version']);
+    expect(up.embedding?.status).toBe('pending');
     const sup = await supersedeEntry(db, { entry_id: id, new_content: `${longContent} Successor.`, reason: 'r' }, null);
-    expect(keys(sup)).toEqual(['compact_summary_status', 'new_entry_id', 'old_entry_id', 'old_entry_invalidated_at', 'successor_metadata']);
+    expect(keys(sup)).toEqual(['compact_summary_status', 'embedding', 'new_entry_id', 'old_entry_id', 'old_entry_invalidated_at', 'successor_metadata']);
     const noop = await updateEntry(db, { entry_id: sup.new_entry_id, version: 1, content: `${longContent} Successor.` }, null);
     expect(keys(noop)).toEqual(['entry_id', 'fields_changed', 'history_id', 'version']);
   });
@@ -522,12 +525,12 @@ describe('CP-stm-096 T20 output key sets and the receipt', () => {
     const expectedAfter = `${BASE.replace('Front one', 'Front 1')}\nNote.`;
     expect(body(db, id).content).toBe(expectedAfter);
     expect(up.content_edits).toEqual({ applied: 2, chars_before: BASE.length, chars_after: expectedAfter.length });
-    expect(keys(up)).toEqual(['content_edits', 'entry_id', 'fields_changed', 'history_id', 'version']);
+    expect(keys(up)).toEqual(['content_edits', 'embedding', 'entry_id', 'fields_changed', 'history_id', 'version']);
     const ident = await updateEntry(db, { entry_id: id, version: 2, content_edits: [{ op: 'replace', old_text: 'Note.', new_text: 'Note.' }] } as any, null);
     expect('content_edits' in ident).toBe(false);
     const sup = await supersedeEntry(db, { entry_id: id, version: 2, content_edits: [{ op: 'replace', old_text: 'Note.', new_text: 'Note.' }], reason: 'r' } as any, null);
     expect(sup.content_edits).toEqual({ applied: 1, chars_before: expectedAfter.length, chars_after: expectedAfter.length });
-    expect(keys(sup)).toEqual(['compact_summary_status', 'content_edits', 'new_entry_id', 'old_entry_id', 'old_entry_invalidated_at', 'successor_metadata', 'warnings']);
+    expect(keys(sup)).toEqual(['compact_summary_status', 'content_edits', 'embedding', 'new_entry_id', 'old_entry_id', 'old_entry_invalidated_at', 'successor_metadata', 'warnings']);
     const crlfId = seed(db, 2, { content: 'line one\r\nline two\r\n' });
     const crlf = await updateEntry(db, { entry_id: crlfId, version: 1, content_edits: [{ op: 'replace', old_text: 'two', new_text: '2' }] } as any, null);
     expect(crlf.content_edits).toEqual({ applied: 1, chars_before: 20, chars_after: 16, line_endings_normalized: true });

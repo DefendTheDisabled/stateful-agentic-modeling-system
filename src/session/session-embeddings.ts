@@ -18,7 +18,7 @@
  */
 
 import { Database } from 'bun:sqlite';
-import type { EmbeddingProvider, ExecutionBinding } from '../types.js';
+import type { EmbeddingProvider } from '../types.js';
 import { createSliceController, createBusyBackoff, type BusyBackoff, type SliceController } from './background-slice.js';
 import { beginImmediateOrDefer, isSqliteBusy, tryBeginImmediate, withShortBusyWait } from '../core/short-busy.js';
 import {
@@ -30,7 +30,7 @@ import {
   EMBEDDING_MAX_BATCH_SIZE,
 } from '../constants.js';
 import { embedDocumentBatchAttributed } from '../write/embedding.js';
-import { recordVectorAttribution, deleteVectorAttribution } from '../core/schema.js';
+import { canStoreInto, storeVector, type VectorAttribution, type VectorMode } from '../embedding/vector-space.js';
 import { samsDebug } from '../core/debug.js';
 import {
   admitSession,
@@ -701,7 +701,7 @@ function analyzeIndexState(
  * that another session left behind; an insert that kept it would bind this chunk's metadata
  * to foreign text.
  */
-function insertFtsRow(
+export function insertFtsRow(
   samsDb: Database,
   rowid: number,
   sessionId: string,
@@ -709,6 +709,13 @@ function insertFtsRow(
   chunkIndex: number,
   content: string,
 ): void {
+  const prior = samsDb.query<{ content: string }, [number]>(SESSION_INDEX_SQL.ftsRowById).get(rowid);
+  if (!prior || prior.content !== content) {
+    // FTS5 cannot carry triggers. Content-only repairs have to withdraw provenance here,
+    // before new text is installed, even if the metadata's content_hash already matched.
+    samsDb.query("DELETE FROM vector_provenance WHERE vec_table = 'vec_session_messages' AND vec_rowid = ?").run(rowid);
+    samsDb.query("UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE id = ?").run(rowid);
+  }
   samsDb.query<void, [number]>(SESSION_INDEX_SQL.ftsDeleteById).run(rowid);
   samsDb.query<void, [number, string, number, number, string]>(SESSION_INDEX_SQL.ftsInsert)
     .run(rowid, sessionId, messageIndex, chunkIndex, content);
@@ -720,7 +727,7 @@ function deleteVecRow(samsDb: Database, rowid: number, vecAvailable: boolean): v
   // behind would be inherited by whatever vector a later re-index writes at the same rowid.
   // Attribution lives in an ORDINARY table, so this is reachable with the extension absent —
   // which is exactly the case where the early return below would otherwise strand it.
-  deleteVectorAttribution(samsDb, 'vec_session_messages', rowid);
+  samsDb.query("DELETE FROM vector_provenance WHERE vec_table = 'vec_session_messages' AND vec_rowid = ?").run(rowid);
   if (!vecAvailable) return;
   samsDb.query<void, [number]>(SESSION_INDEX_SQL.vecDeleteById).run(rowid);
 }
@@ -816,7 +823,10 @@ function indexNormalizedSessionMessage(options: {
           ftsIndexed++;
         }
       }
-      return { ftsIndexed, embeddedQueued: false, changed: ftsIndexed > 0, rowIds };
+      const embeddedQueued = rowIds.some(id => samsDb.query<{ embedding_status: string }, [number]>(
+        'SELECT embedding_status FROM session_message_embeddings WHERE id = ?',
+      ).get(id)?.embedding_status === 'pending');
+      return { ftsIndexed, embeddedQueued, changed: ftsIndexed > 0, rowIds };
     }
 
     if (mode !== 'insert-ignore') {
@@ -1364,6 +1374,11 @@ export async function processSessionBatch(options: {
     // ⚠ Embedding MUST be done outside transaction to avoid holding write lock (HM-02-001 pattern)
     // CP-025: Batched embedding — claims rows per-chunk to limit crash blast radius
     if (embeddingProvider && vecAvailable) {
+      const admission = canStoreInto(samsDb, 'vec_session_messages', embeddingProvider.embeddingMode ?? 'gpu');
+      if (!admission.allowed) {
+        samsDebug.info('session-embeddings', 'Session embedding batch not claimed', { reason: admission.reason });
+        return { processed, embedded, ftsIndexed, fetched };
+      }
       const pendingLimit = batchSize * 5;
       const slicer = createSliceController();
 
@@ -1408,10 +1423,9 @@ export async function processSessionBatch(options: {
 
         // Batch embed
         const texts = rowsWithContent.map(r => r.content);
-        // CP-063 §13.1a (I): per-ITEM bindings, not one for the call. A batch is partitioned
-        // by MAX_BATCH_ITEMS and a GPU→CPU latch can land between partitions, so a single
-        // binding for the whole drain would have to misattribute one side of it.
-        const { vectors: batchEmbeddings, bindings: batchBindings } =
+        // Keep each vector's producing attribution across calls/reconnects, never the
+        // provider's mutable current connection sampled after the await.
+        const { vectors: batchEmbeddings, attributions } =
           await embedDocumentBatchAttributed(embeddingProvider, texts);
 
         const allFailed = batchEmbeddings.every(e => e === null);
@@ -1424,10 +1438,13 @@ export async function processSessionBatch(options: {
 
         // CP-stm-086 D10 + recheck N3: content-bound writes, committed and yielded in slices.
         const written = await writeSessionVectorResults(
-          samsDb, rowsWithContent, batchEmbeddings, batchBindings, slicer,
+          samsDb, rowsWithContent, batchEmbeddings, attributions, slicer, undefined,
+          embeddingProvider.embeddingMode ?? 'gpu', embeddingProvider.dimensions, embeddingProvider.modelId,
         );
         totalEmbedded += written.embedded;
-        if (!written.ok) break;  // Stop processing more chunks after tx failure
+        // Refused non-null vectors go back to pending too. Reclaiming them in this
+        // loop without progress would spin forever (the provider need not return null).
+        if (!written.ok || written.embedded === 0) break;
       }
 
       embedded = totalEmbedded;
@@ -1884,6 +1901,11 @@ async function _embedPendingChunksInner(
   claimIds?: readonly number[],
 ): Promise<PendingPassResult> {
   const batchSize = Math.min(limit, EMBEDDING_MAX_BATCH_SIZE);
+  const admission = canStoreInto(samsDb, 'vec_session_messages', embeddingProvider.embeddingMode ?? 'gpu');
+  if (!admission.allowed) {
+    samsDebug.info('session-embeddings', 'Session embedding drain not claimed', { reason: admission.reason });
+    return { embedded: 0, writeFailed: false };
+  }
 
   // GPT audit 3: claims an earlier pass could not give back (the lock stayed busy) go first,
   // in one statement (Opus recheck M1). If the lock is still busy, so is the claim below:
@@ -1942,12 +1964,11 @@ async function _embedPendingChunksInner(
 
   // Batch embed all texts
   const texts = rowsWithContent.map(r => r.content);
-  // CP-063 §13.1a (I): per-ITEM bindings, not one for the call. A batch is partitioned by
-  // MAX_BATCH_ITEMS and a GPU→CPU latch can land between partitions, so a single binding for
-  // the whole drain would have to misattribute one side of it.
+  // Keep each vector's producing attribution across calls/reconnects, never the
+  // provider's mutable current connection sampled after the await.
   // GPT audit: the await frees the thread - it is neither slice work nor rested for.
   slicer?.pause();
-  const { vectors: embeddings, bindings } = await embedDocumentBatchAttributed(embeddingProvider, texts);
+  const { vectors: embeddings, attributions } = await embedDocumentBatchAttributed(embeddingProvider, texts);
   if (slicer?.signal?.aborted) {
     // GPT audit (2): disposed while the call was out. Nothing below runs - no result write, no
     // completed summary. The claims go back (best effort; a closed database throws inside
@@ -1970,7 +1991,8 @@ async function _embedPendingChunksInner(
 
   // CP-stm-086 D10 + recheck N3: content-bound writes, committed and yielded in slices.
   const written = await writeSessionVectorResults(
-    samsDb, rowsWithContent, embeddings, bindings, slicer ?? createSliceController(), backoff,
+    samsDb, rowsWithContent, embeddings, attributions, slicer ?? createSliceController(), backoff,
+    embeddingProvider.embeddingMode ?? 'gpu', embeddingProvider.dimensions, embeddingProvider.modelId,
   );
   return {
     embedded: written.embedded,
@@ -2096,8 +2118,8 @@ const DRAIN_WRITE_BUSY_MAX_TOTAL_MS = 10_000;
  * slice budget is spent (recheck N3). Per row, inside the write transaction:
  *
  * - **result:** written only if the embeddings row still exists AND the FTS content at its
- *   row id is exactly the text that was embedded. Delete-then-insert (vec0 rejects a second
- *   insert at a row id — the August livelock, E12), then `complete` and the attribution.
+ *   row id is exactly the text that was embedded. storeVector owns complete → vector →
+ *   produced provenance LAST, with savepoint rollback on an embedding refusal.
  *   Status is not required: a claim another window reset is still a valid result.
  *   If the row exists with different text, its claim is released so the current text is
  *   embedded later; a vanished row gets nothing.
@@ -2109,9 +2131,12 @@ async function writeSessionVectorResults(
   samsDb: Database,
   rows: ReadonlyArray<{ id: number; content: string }>,
   vectors: ReadonlyArray<Float32Array | null>,
-  bindings: ReadonlyArray<ExecutionBinding | null>,
+  attributions: ReadonlyArray<VectorAttribution | null> | undefined,
   slicer: SliceController,
   backoff?: BusyBackoff,
+  mode: VectorMode = 'gpu',
+  dimensions?: number,
+  modelId?: string,
 ): Promise<SessionVectorWriteResult> {
   const result: SessionVectorWriteResult = { embedded: 0, failed: 0, stale: 0, ok: true, stranded: 0 };
   if (slicer.signal?.aborted) {
@@ -2187,19 +2212,18 @@ async function writeSessionVectorResults(
             ? samsDb.query<{ content: string }, [number]>(`SELECT content FROM session_content_fts WHERE rowid = ?`).get(row.id)
             : null;
           if (exists && fts && fts.content === row.content) {
-            deleteVecRow(samsDb, row.id, true);
-            samsDb.query<void, [number, Float32Array]>(
-              `INSERT INTO vec_session_messages (rowid, content_embedding) VALUES (?, ?)`
-            ).run(row.id, new Float32Array(vector));  // Copy from shared buffer
-            // CP-063 §13.1a (I): batch path, with THIS item's binding — `bindings` is
-            // index-aligned with `vectors` by contract in embedDocumentBatchAttributed.
-            recordVectorAttribution(samsDb, 'vec_session_messages', row.id, bindings[next] ?? null, 'batch');
-            samsDb.query<void, [number]>(
-              `UPDATE session_message_embeddings SET embedding_status = 'complete' WHERE id = ?`
-            ).run(row.id);
-            tx.embedded++;
+            const stored = storeVector(samsDb, {
+              table: 'vec_session_messages', rowid: row.id, sourceText: row.content,
+              vector: new Float32Array(vector), attribution: attributions?.[next], path: 'batch', replace: true,
+              mode, dimensions, modelId,
+            });
+            if (stored.stored) tx.embedded++;
+            else if (stored.reason === 'source_changed' || stored.reason === 'row_gone') tx.stale++;
+            else samsDb.query("UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE id = ?").run(row.id);
           } else {
-            // Gone, changed, or no longer certified: give our claim back (a no-op on a deleted row).
+            // Original D10 claim/freshness handling: release only an in-progress claim,
+            // a no-op on a vanished or newer completed row. A source_changed/row_gone
+            // store result above is different: it is left entirely untouched.
             releaseSessionEmbeddingClaim(samsDb, row.id);
             tx.stale++;
           }
@@ -2380,7 +2404,7 @@ export function deleteSessionIndexRow(samsDb: Database, id: number, vecAvailable
   }
   // CP-063 §13.1a (I): attribution follows the vector, unconditionally - the row id is about
   // to be released and may be reused by later indexing.
-  deleteVectorAttribution(samsDb, 'vec_session_messages', id);
+  samsDb.query("DELETE FROM vector_provenance WHERE vec_table = 'vec_session_messages' AND vec_rowid = ?").run(id);
   try {
     samsDb.query<void, [number]>(`DELETE FROM session_content_fts WHERE rowid = ?`).run(id);
   } catch {

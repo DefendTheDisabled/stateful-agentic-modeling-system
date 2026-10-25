@@ -23,7 +23,8 @@ import {
 } from '../../src/session/session-embeddings.js';
 import { createSliceController } from '../../src/session/background-slice.js';
 import { createTestDb, createMigratedSchemaTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
-import { EMBEDDING_DIMENSIONS } from '../../src/constants.js';
+import { EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_ID } from '../../src/constants.js';
+import { GPU_ATTR } from '../fixtures/cp106-writer-fixture.js';
 import type { EmbeddingProvider, ReportedEmbeddings } from '../../src/types.js';
 import {
   createOpenCodeTestDb,
@@ -47,15 +48,17 @@ function vectorFor(text: string, salt = 0): Float32Array {
   const v = new Float32Array(EMBEDDING_DIMENSIONS);
   for (let i = 0; i < text.length; i++) v[(i + salt) % EMBEDDING_DIMENSIONS] += text.charCodeAt(i) / 1000;
   v[EMBEDDING_DIMENSIONS - 1] += 1 + salt;
+  const norm = Math.sqrt(v.reduce((sum, value) => sum + value * value, 0));
+  for (let i = 0; i < v.length; i++) v[i] /= norm;
   return v;
 }
 
 /** A provider whose batch call can be held open and whose results can be forced null. */
 class GatedProvider implements EmbeddingProvider {
   readonly dimensions = EMBEDDING_DIMENSIONS;
-  readonly modelId = 'cp086-gated';
+  readonly modelId = EMBEDDING_MODEL_ID;
   mode: 'ok' | 'all-null' | 'per-item-null' = 'ok';
-  binding: 'cpu/q8' | 'webgpu/fp16' = 'cpu/q8';
+  binding: 'cpu/q8' | 'webgpu/fp16' = 'webgpu/fp16';
   salt = 0;
   calls: string[][] = [];
   private gate: Promise<void> | null = null;
@@ -78,6 +81,7 @@ class GatedProvider implements EmbeddingProvider {
   }
   async embedDocumentBatchAttributed(texts: string[]): Promise<ReportedEmbeddings> {
     this.calls.push(texts);
+    const attribution = { ...GPU_ATTR, binding: this.binding };
     this.enteredResolve?.();
     if (this.gate) await this.gate;
     const vectors = texts.map((t, i) => {
@@ -85,7 +89,7 @@ class GatedProvider implements EmbeddingProvider {
       if (this.mode === 'per-item-null' && i === 0) return null;
       return vectorFor(t, this.salt);
     });
-    return { vectors, bindings: vectors.map(() => this.binding) } as unknown as ReportedEmbeddings;
+    return { vectors, bindings: vectors.map(() => attribution.binding), attributions: vectors.map(() => attribution) };
   }
 }
 
@@ -101,7 +105,7 @@ function vecCount(db: Database, id: number): number {
 
 function attributions(db: Database, id: number): string[] {
   return db.query<{ execution_binding: string }, [number]>(
-    "SELECT execution_binding FROM vector_attribution WHERE vec_table = 'vec_session_messages' AND vec_rowid = ?"
+    "SELECT execution_binding FROM vector_provenance WHERE vec_table = 'vec_session_messages' AND vec_rowid = ?"
   ).all(id).map(r => r.execution_binding);
 }
 
@@ -209,7 +213,7 @@ for (const schema of SCHEMAS) {
       // No vector at either id: the old text's vector belongs to neither row.
       expect(vecCount(samsDb, oldId!)).toBe(0);
       expect(vecCount(samsDb, newId!)).toBe(0);
-      expect(status(samsDb, newId!)).toBe('skipped'); // the replacement was indexed without a provider
+      expect(status(samsDb, newId!)).toBe('pending'); // no provider leaves a future vector pending
       expect(attributions(samsDb, newId!)).toEqual([]);
     });
 
@@ -245,8 +249,7 @@ for (const schema of SCHEMAS) {
         plantVector(samsDb, id!, 7);
         samsDb.prepare("UPDATE session_message_embeddings SET embedding_status = 'complete' WHERE id = ?").run(id!);
         if (failure === 'transaction') {
-          // Fails the drain's write transaction at its status update (attribution writes
-          // swallow their own errors, so they cannot be the failure point).
+          // CP106 rolls this refusal back within the per-vector savepoint, then marks pending.
           samsDb.exec(`CREATE TEMP TRIGGER cp086_fail_write BEFORE UPDATE OF embedding_status ON session_message_embeddings
             WHEN NEW.embedding_status = 'complete'
             BEGIN SELECT RAISE(ABORT, 'cp086 forced write failure'); END`);
@@ -254,7 +257,7 @@ for (const schema of SCHEMAS) {
 
         provider.release();
         expect(await drain).toBe(0);
-        expect(status(samsDb, id!)).toBe('complete');
+        expect(status(samsDb, id!)).toBe(failure === 'transaction' ? 'pending' : 'complete');
         expect(vecCount(samsDb, id!)).toBe(1);
       });
     }
@@ -289,7 +292,7 @@ for (const schema of SCHEMAS) {
       expect({ status: status(samsDb, nullId), vectors: vecCount(samsDb, nullId), attributions: attributions(samsDb, nullId) })
         .toEqual({ status: 'complete', vectors: 1, attributions: [] });
       expect({ status: status(samsDb, vectorId), vectors: vecCount(samsDb, vectorId), attributions: attributions(samsDb, vectorId) })
-        .toEqual({ status: 'complete', vectors: 1, attributions: ['cpu/q8'] });
+        .toEqual({ status: 'complete', vectors: 1, attributions: ['webgpu/fp16'] });
     });
 
     test('a delayed vector never lands on an orphan FTS row whose metadata row was deleted', async () => {
@@ -321,31 +324,31 @@ for (const schema of SCHEMAS) {
         "INSERT INTO vector_attribution (vec_table, vec_rowid, execution_binding, embedding_path) VALUES ('vec_session_messages', ?, 'webgpu/fp16', 'scalar')"
       ).run(id!);
 
-      provider.binding = 'cpu/q8';
+      provider.binding = 'webgpu/fp16';
       expect(await embedPendingChunks(samsDb, provider, 50)).toBe(1);
       expect(vecCount(samsDb, id!)).toBe(1);
-      expect(attributions(samsDb, id!)).toEqual(['cpu/q8']);
+      expect(attributions(samsDb, id!)).toEqual(['webgpu/fp16']);
       const path = samsDb.query<{ embedding_path: string }, [number]>(
-        "SELECT embedding_path FROM vector_attribution WHERE vec_table = 'vec_session_messages' AND vec_rowid = ?"
+        "SELECT embedding_path FROM vector_provenance WHERE vec_table = 'vec_session_messages' AND vec_rowid = ?"
       ).get(id!)!.embedding_path;
       expect(path).toBe('batch');
     });
   });
 }
 
-/** Returns a malformed vector (wrong dimension) for the second item: vec0 rejects that write. */
+/** CP106 refuses the second item's malformed vector before the physical write. */
 class SecondWriteFailsProvider extends GatedProvider {
   override async embedDocumentBatchAttributed(texts: string[]): Promise<ReportedEmbeddings> {
     const vectors = texts.map((t, i) => (i === 1 ? new Float32Array(3) : vectorFor(t)));
-    return { vectors, bindings: vectors.map(() => 'cpu/q8') } as unknown as ReportedEmbeddings;
+    return { vectors, bindings: vectors.map(() => 'webgpu/fp16'), attributions: vectors.map(() => GPU_ATTR) };
   }
 }
 
-/** A malformed vector for the third item: vec0 rejects that write. */
+/** A malformed vector for the third item, without discarding valid siblings. */
 class ThirdWriteFailsProvider extends GatedProvider {
   override async embedDocumentBatchAttributed(texts: string[]): Promise<ReportedEmbeddings> {
     const vectors = texts.map((t, i) => (i === 2 ? new Float32Array(3) : vectorFor(t)));
-    return { vectors, bindings: vectors.map(() => 'cpu/q8') } as unknown as ReportedEmbeddings;
+    return { vectors, bindings: vectors.map(() => 'webgpu/fp16'), attributions: vectors.map(() => GPU_ATTR) };
   }
 }
 
@@ -369,17 +372,21 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 GPT recheck A1 — progress is commi
     cleanupDb(samsDb);
   });
 
-  test('the second write fails after the first succeeded: zero vectors, zero progress, the drain stops', async () => {
+  test('a second-row refusal retains only the first committed vector; all-refused next pass stops without false progress', async () => {
     const ids = indexedIds(samsDb);
     expect(ids).toHaveLength(2);
     const unsliced = () => createSliceController({ budgetMs: 1e9 });
     // The first claimed row (newest) gets a valid vector, the second a malformed one.
-    expect(await embedPendingChunks(samsDb, new SecondWriteFailsProvider(), 50, unsliced())).toBe(0);
-    for (const id of ids) expect({ id, status: status(samsDb, id), vectors: vecCount(samsDb, id) }).toEqual({ id, status: 'pending', vectors: 0 });
+    expect(await embedPendingChunks(samsDb, new SecondWriteFailsProvider(), 50, unsliced())).toBe(1);
+    expect(ids.filter(id => status(samsDb, id) === 'complete' && vecCount(samsDb, id) === 1)).toHaveLength(1);
+    expect(ids.filter(id => status(samsDb, id) === 'pending' && vecCount(samsDb, id) === 0)).toHaveLength(1);
 
     // The outer drain sees no committed progress and stops after one pass (no retry loop).
-    const drained = await drainPendingSessionEmbeddings({ samsDb, embeddingProvider: new SecondWriteFailsProvider(), slicer: unsliced() });
-    expect(drained).toEqual({ passes: 1, embedded: 0, pendingRemaining: 2, writeFailed: true, busyGaveUp: false, claimsStranded: 0 });
+    const refused = new GatedProvider();
+    refused.embedDocumentBatchAttributed = async texts => ({ vectors: texts.map(() => new Float32Array(3)),
+      bindings: texts.map(() => 'webgpu/fp16'), attributions: texts.map(() => GPU_ATTR) });
+    const drained = await drainPendingSessionEmbeddings({ samsDb, embeddingProvider: refused, slicer: unsliced() });
+    expect(drained).toEqual({ passes: 1, embedded: 0, pendingRemaining: 1, writeFailed: false, busyGaveUp: false, claimsStranded: 0 });
   });
 
   test('CONTROL — valid vectors through the same path complete', async () => {
@@ -447,19 +454,19 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 recheck N3 — the drain commits and
     for (const id of ids) expect(status(samsDb, id)).toBe('complete');
   });
 
-  test('a failure in a later sub-transaction keeps earlier commits, resets only unwritten rows and stops the drain', async () => {
+  test('a later per-vector refusal preserves every earlier slice and other valid siblings', async () => {
     await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, ownership: testOwnership() });
     samsDb.exec("UPDATE session_message_embeddings SET embedding_status = 'pending'");
     const ids = indexedIds(samsDb);
     expect(ids.length).toBeGreaterThan(3);
     let clock = 0;
     const slicer = createSliceController({ budgetMs: 1, now: () => (clock += 5), sleep: async () => {} });
-    const drained = await drainPendingSessionEmbeddings({ samsDb, embeddingProvider: new ThirdWriteFailsProvider(), slicer });
-    // One row per sub-transaction: the first two written commit, the third fails and the drain stops.
-    expect(drained).toEqual({ passes: 1, embedded: 2, pendingRemaining: ids.length - 2, writeFailed: true, busyGaveUp: false, claimsStranded: 0 });
+    const embedded = await embedPendingChunks(samsDb, new ThirdWriteFailsProvider(), 50, slicer);
+    // A vector savepoint refuses only item three; earlier and later valid slices commit.
+    expect(embedded).toBe(ids.length - 1);
     const rows = ids.map(id => ({ status: status(samsDb, id), vectors: vecCount(samsDb, id) }));
-    expect(rows.filter(r => r.status === 'complete' && r.vectors === 1)).toHaveLength(2);
-    expect(rows.filter(r => r.status === 'pending' && r.vectors === 0)).toHaveLength(ids.length - 2);
+    expect(rows.filter(r => r.status === 'complete' && r.vectors === 1)).toHaveLength(ids.length - 1);
+    expect(rows.filter(r => r.status === 'pending' && r.vectors === 0)).toHaveLength(1);
     expect(samsDb.inTransaction).toBe(false);
   });
 
