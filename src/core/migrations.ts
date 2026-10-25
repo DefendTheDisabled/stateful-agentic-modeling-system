@@ -23,6 +23,16 @@ import {
   sessionScopeSlotConflictMessage,
   sessionScopeSlotStamp,
   toStoredDdl,
+  VECTOR_PROVENANCE_DDL,
+  VECTOR_PROVENANCE_MIGRATION_VERSION,
+  VECTOR_PROVENANCE_MIGRATION_NAME,
+  UNKNOWN_LEGACY_SPACE_ID,
+  VECTOR_SOURCES,
+  ATTRIBUTABLE_VEC_TABLES,
+  installProvenanceTriggers,
+  assertProvenanceTriggers,
+  vectorProvenanceSlotConflict,
+  vectorProvenancePredecessorConflict,
 } from './schema.js';
 import { setPageSize, loadExtensions } from './database.js';
 import { samsDebug } from './debug.js';
@@ -30,6 +40,7 @@ import { SEARCH_RANKING_FAMILY } from '../constants.js';
 import { applySearchObservationSchema } from './search-observation-schema.js';
 import { installSearchCoverage } from './search-coverage-schema.js';
 import { referenceTableDefinition, storedTableDefinition } from './table-definition.js';
+import { legacySpaceForBinding, registerVectorSpace } from '../embedding/vector-space.js';
 
 interface Migration {
   version: number;
@@ -275,6 +286,7 @@ const MIGRATIONS: Migration[] = [
           CREATE INDEX IF NOT EXISTS idx_session_msg_embed_session ON session_message_embeddings(session_id);
         `);
       }
+      installProvenanceTriggers(db);
     },
   },
   {
@@ -484,6 +496,7 @@ const MIGRATIONS: Migration[] = [
       // Step 6: Drop old, rename new
       db.exec('DROP TABLE state_entries');
       db.exec('ALTER TABLE state_entries_new RENAME TO state_entries');
+      installProvenanceTriggers(db);
 
       // Step 6b: Restore external views and triggers (views first — triggers may be on views)
       for (const view of externalViews) {
@@ -815,7 +828,91 @@ const MIGRATIONS: Migration[] = [
       db.prepare(`DELETE FROM project_meta WHERE key IN (${placeholders})`).run(...SESSION_INDEX_PROGRESS_KEYS);
     },
   },
+  {
+    version: VECTOR_PROVENANCE_MIGRATION_VERSION,
+    name: VECTOR_PROVENANCE_MIGRATION_NAME,
+    apply: applyVectorProvenanceMigration,
+  },
 ];
+
+/**
+ * CP-stm-106: set-based legacy classification. Needs neither mode, model files nor sqlite-vec.
+ * Every check is inside the runner's transaction; no source text or vector is rewritten.
+ */
+export function applyVectorProvenanceMigration(db: Database): void {
+  const predecessorConflict = vectorProvenancePredecessorConflict(db);
+  if (predecessorConflict) throw new Error(predecessorConflict);
+  const tables = new Set(db.query<{ name: string }, []>(
+    "SELECT name FROM sqlite_master WHERE type='table'",
+  ).all().map(row => row.name));
+  if (Object.values(VECTOR_SOURCES).some(source => !tables.has(source.table))
+    || !tables.has('session_content_fts') || !tables.has('project_file_manifest')) {
+    throw new Error('CP106_INDEX_TABLES_MISSING: index_tables_missing; open in its own project to rebuild derived units before a routed write');
+  }
+  if (!tables.has('vector_attribution')) throw new Error('CP106_ATTRIBUTION_TABLE_MISSING: migration 12 schema is required');
+  db.exec(VECTOR_PROVENANCE_DDL);
+  for (const table of ['vector_spaces', 'vector_table_spaces', 'vector_legacy_provisional', 'vector_legacy_verdicts', 'vector_provenance']) {
+    if (storedTableDefinition(db, table) !== referenceTableDefinition(VECTOR_PROVENANCE_DDL, table)) {
+      throw new Error(`CP106_PROVENANCE_SCHEMA_CONFLICT: ${table}`);
+    }
+  }
+  db.query(`INSERT OR IGNORE INTO vector_spaces
+    (space_id,kind,label,model_id,weights_file,model_manifest,tokenizer_manifest,dimensions,text_preparation,recorded_at)
+    VALUES (?,'legacy-unknown',NULL,NULL,NULL,NULL,NULL,NULL,NULL,datetime('now'))`).run(UNKNOWN_LEGACY_SPACE_ID);
+  const known = ['webgpu/fp16', 'cpu/q8'].map(binding => ({ binding, space: legacySpaceForBinding(binding)! }));
+  // The fp16 identity also exists for an entirely unattributed database, but receives no permission.
+  for (const { space } of known) registerVectorSpace(db, space);
+  for (const table of ATTRIBUTABLE_VEC_TABLES) {
+    const source = VECTOR_SOURCES[table];
+    db.query('INSERT OR IGNORE INTO vector_table_spaces(vec_table,space_id) VALUES (?,NULL)').run(table);
+    const counts = db.query<{ execution_binding: string; count: number }, [string]>(`
+      SELECT execution_binding,count(*) AS count FROM vector_attribution WHERE vec_table=? GROUP BY execution_binding`).all(table);
+    const homogeneous = counts.length === 1 && counts[0].count > 0
+      ? known.find(item => item.binding === counts[0].execution_binding) : undefined;
+    const fallback = homogeneous?.space.spaceId ?? UNKNOWN_LEGACY_SPACE_ID;
+    const unattributed = db.query<{ count: number }, [string]>(`
+      SELECT count(*) AS count FROM ${source.table} s LEFT JOIN vector_attribution a
+      ON a.vec_table=? AND a.vec_rowid=s.id WHERE s.embedding_status='complete' AND a.vec_rowid IS NULL`).get(table)?.count ?? 0;
+    const classification = `CASE a.execution_binding WHEN 'webgpu/fp16' THEN '${known[0].space.spaceId}'
+      WHEN 'cpu/q8' THEN '${known[1].space.spaceId}' ELSE '${fallback}' END`;
+    db.query(`INSERT INTO vector_provenance
+      (vec_table,vec_rowid,space_id,execution_binding,embedding_path,input_sha256,basis)
+      SELECT ?,s.id,${classification},a.execution_binding,a.embedding_path,NULL,'legacy'
+      FROM ${source.table} s LEFT JOIN vector_attribution a ON a.vec_table=? AND a.vec_rowid=s.id
+      WHERE s.embedding_status='complete'`).run(table, table);
+    db.query('UPDATE vector_table_spaces SET legacy_label=? WHERE vec_table=? AND space_id IS NULL')
+      .run(homogeneous?.space.label ?? null, table);
+    if (homogeneous) db.query(`INSERT INTO vector_legacy_provisional
+      (vec_table,legacy_space_id,label,basis,decided_at) VALUES (?,?,?,?,datetime('now'))`).run(
+      table, homogeneous.space.spaceId, homogeneous.space.label,
+      JSON.stringify({ attributed: counts, unattributed, inference: 'this database has one attributed binding',
+        census: 'report80; seven frozen projects 2026-10-23; sampled cohort, not every row' }),
+    );
+    const expected = db.query<{ count: number }, []>(
+      `SELECT count(*) AS count FROM ${source.table} WHERE embedding_status='complete'`,
+    ).get()?.count ?? 0;
+    const actual = db.query<{ count: number }, [string]>(
+      'SELECT count(*) AS count FROM vector_provenance WHERE vec_table=?',
+    ).get(table)?.count ?? 0;
+    const wrong = db.query<{ count: number }, [string, string]>(`
+      SELECT count(*) AS count FROM vector_provenance p JOIN ${source.table} s ON s.id=p.vec_rowid
+      LEFT JOIN vector_attribution a ON a.vec_table=? AND a.vec_rowid=s.id
+      WHERE p.vec_table=? AND (p.space_id IS NOT (${classification}) OR p.basis!='legacy'
+        OR p.execution_binding IS NOT a.execution_binding OR p.embedding_path IS NOT a.embedding_path
+        OR p.input_sha256 IS NOT NULL OR s.embedding_status!='complete')`).get(table, table)?.count ?? 0;
+    if (expected !== actual || wrong) throw new Error(`CP106_PROVENANCE_MAPPING: ${table}; migration rolled back`);
+  }
+  if (db.query(`SELECT 1 FROM vector_provenance p LEFT JOIN vector_spaces s ON s.space_id=p.space_id
+    WHERE p.space_id IS NULL OR s.space_id IS NULL LIMIT 1`).get()
+    || db.query(`SELECT 1 FROM vector_legacy_verdicts v LEFT JOIN vector_spaces s ON s.space_id=v.legacy_space_id
+      LEFT JOIN vector_spaces q ON q.space_id=v.space_id WHERE s.space_id IS NULL OR q.space_id IS NULL LIMIT 1`).get()
+    || db.query<{ count: number }, []>("SELECT count(*) AS count FROM vector_spaces WHERE kind='legacy-unknown'").get()?.count !== 1
+    || db.query('SELECT 1 FROM vector_legacy_provisional WHERE legacy_space_id=?').get(UNKNOWN_LEGACY_SPACE_ID)) {
+    throw new Error('CP106_PROVENANCE_REFERENCES: unresolved or provisionally admitted unknown space');
+  }
+  installProvenanceTriggers(db);
+  assertProvenanceTriggers(db);
+}
 
 /**
  * Detached, immutable, ordered read-only view of the migration manifest.
@@ -970,6 +1067,8 @@ export function runMigrations(db: Database): MigrationResult {
   // migration and have the second re-apply it and then fail the primary-key insert (F-11).
   const startVersion = getCurrentVersion(db);
   const pendingMigrations = MIGRATIONS.filter(m => m.version > startVersion);
+  const provenanceConflict = vectorProvenanceSlotConflict(db);
+  if (provenanceConflict) return { applied, current_version: startVersion, success: false, error: provenanceConflict };
 
   // CP-stm-094 E (2026-10-21, after the CP-093 C1 slot-16 collision): the pending list is chosen
   // by version only, so a database stamped 16 by another migration - and therefore past it - would

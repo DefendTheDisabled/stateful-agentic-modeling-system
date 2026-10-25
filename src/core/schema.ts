@@ -13,6 +13,7 @@ import {
   type ExecutionBinding,
 } from '../types.js';
 import { samsDebug } from './debug.js';
+import { SEARCH_RANKING_FAMILY } from '../constants.js';
 
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
@@ -178,6 +179,167 @@ export const VECTOR_ATTRIBUTION_DDL = `CREATE TABLE IF NOT EXISTS vector_attribu
     CHECK (execution_binding IN ('cpu/q8','webgpu/fp16')),
     CHECK (embedding_path IN ('scalar','batch'))
 ) STRICT, WITHOUT ROWID;`;
+
+/** CP-stm-106: provisional 17; compose as 18 after cp104_history_write_id. */
+export const VECTOR_PROVENANCE_MIGRATION_VERSION = 17;
+export const VECTOR_PROVENANCE_MIGRATION_NAME = 'cp106_vector_provenance';
+export const UNKNOWN_LEGACY_SPACE_ID = 'legacy-unknown@legacy';
+
+/** Required predecessor identities; composition adds [17, 'cp104_history_write_id']. */
+export const VECTOR_PROVENANCE_PREDECESSORS: ReadonlyArray<readonly [number, string]> = Object.freeze([
+  [1, 'initial_schema'], [2, 'cp025_embedding_in_progress_status'],
+  [3, 'project_files_fts_update_content_only'], [4, 'state_entries_embedding_status'],
+  [5, 'state_entries_embedding_status_check'], [6, 'cp042_utility_decay_twu_twem'],
+  [7, 'cp042_audit_modified_at_trigger_columns'], [8, 'cp050_effective_config_snapshot'],
+  [9, 'cp052_fts_update_trigger_column_scope'], [10, 'cp053_rename_executor_director_session'],
+  [11, 'cp068_session_agents_partner_role'], [12, 'cp063_vector_attribution'],
+  [13, 'cp078_injection_log_carriers'], [14, 'cp087_search_observations'],
+  ...(SEARCH_RANKING_FAMILY === 'b2c' ? [[15, 'cp087_search_coverage'] as const] : []),
+  [16, 'cp094_session_index_directories'],
+] as const);
+
+/** Ordinary tables only: migration and routed writes do not require sqlite-vec or model files. */
+export const VECTOR_PROVENANCE_DDL = `
+CREATE TABLE IF NOT EXISTS vector_spaces (
+  space_id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('produced','legacy-known','legacy-unknown')),
+  label TEXT, model_id TEXT, weights_file TEXT, model_manifest TEXT,
+  tokenizer_manifest TEXT, dimensions INTEGER, text_preparation TEXT,
+  recorded_at TEXT NOT NULL,
+  CHECK (
+    (kind = 'produced' AND label IS NOT NULL AND model_id IS NOT NULL
+      AND weights_file IS NOT NULL AND model_manifest IS NOT NULL
+      AND tokenizer_manifest IS NOT NULL AND dimensions IS NOT NULL
+      AND text_preparation IS NOT NULL)
+    OR
+    (kind = 'legacy-known' AND label IS NOT NULL AND model_id IS NOT NULL
+      AND weights_file IS NOT NULL AND model_manifest IS NULL
+      AND tokenizer_manifest IS NULL AND dimensions IS NOT NULL
+      AND text_preparation IS NOT NULL)
+    OR
+    (kind = 'legacy-unknown' AND space_id = 'legacy-unknown@legacy'
+      AND label IS NULL AND model_id IS NULL AND weights_file IS NULL
+      AND model_manifest IS NULL AND tokenizer_manifest IS NULL
+      AND dimensions IS NULL AND text_preparation IS NULL)
+  )
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS vector_spaces_one_unknown ON vector_spaces(kind)
+  WHERE kind = 'legacy-unknown';
+CREATE TABLE IF NOT EXISTS vector_table_spaces (
+  vec_table TEXT PRIMARY KEY, space_id TEXT REFERENCES vector_spaces(space_id),
+  legacy_label TEXT, declared_at TEXT
+) STRICT;
+CREATE TABLE IF NOT EXISTS vector_legacy_provisional (
+  vec_table TEXT NOT NULL, legacy_space_id TEXT NOT NULL REFERENCES vector_spaces(space_id),
+  label TEXT NOT NULL, basis TEXT NOT NULL, decided_at TEXT NOT NULL,
+  PRIMARY KEY(vec_table,legacy_space_id)
+) STRICT;
+CREATE TABLE IF NOT EXISTS vector_legacy_verdicts (
+  vec_table TEXT NOT NULL, legacy_space_id TEXT NOT NULL REFERENCES vector_spaces(space_id),
+  space_id TEXT NOT NULL REFERENCES vector_spaces(space_id),
+  verdict TEXT NOT NULL CHECK(verdict IN ('admitted','refused')),
+  failing_pid INTEGER, basis TEXT NOT NULL, decided_at TEXT NOT NULL,
+  PRIMARY KEY(vec_table,legacy_space_id,space_id)
+) STRICT;
+CREATE TABLE IF NOT EXISTS vector_provenance (
+  pid INTEGER PRIMARY KEY AUTOINCREMENT, vec_table TEXT NOT NULL,
+  vec_rowid INTEGER NOT NULL, space_id TEXT NOT NULL REFERENCES vector_spaces(space_id),
+  execution_binding TEXT, embedding_path TEXT CHECK(embedding_path IN ('scalar','batch')),
+  input_sha256 TEXT, basis TEXT NOT NULL CHECK(basis IN ('produced','legacy')),
+  CHECK(basis='legacy' OR (space_id IS NOT NULL AND execution_binding IS NOT NULL
+    AND embedding_path IS NOT NULL AND input_sha256 IS NOT NULL)),
+  UNIQUE(vec_table,vec_rowid)
+) STRICT;
+CREATE INDEX IF NOT EXISTS vector_provenance_by_space ON vector_provenance(vec_table,space_id,vec_rowid);
+`;
+
+/** All source/column names are compiled identifiers, never caller-provided SQL. */
+export const VECTOR_SOURCES = Object.freeze({
+  vec_state_entries: { table: 'state_entries', text: 'content', vector: 'content_embedding', trigger: 'state' },
+  vec_project_files: { table: 'project_files', text: 'chunk_content', vector: 'chunk_embedding', trigger: 'files' },
+  vec_session_messages: { table: 'session_message_embeddings', text: 'content_hash', vector: 'content_embedding', trigger: 'sessions' },
+} as const);
+
+export function provenanceTriggerDefinitions(): ReadonlyArray<{ name: string; table: AttributableVecTable; sql: string }> {
+  return ATTRIBUTABLE_VEC_TABLES.flatMap(table => {
+    const source = VECTOR_SOURCES[table];
+    return [
+      { name: `vp_${source.trigger}_content`, table,
+        sql: `CREATE TRIGGER vp_${source.trigger}_content AFTER UPDATE OF ${source.text} ON ${source.table}
+          WHEN OLD.${source.text} IS NOT NEW.${source.text}
+          BEGIN DELETE FROM vector_provenance WHERE vec_table = '${table}' AND vec_rowid = NEW.id; END` },
+      { name: `vp_${source.trigger}_status`, table,
+        sql: `CREATE TRIGGER vp_${source.trigger}_status AFTER UPDATE OF embedding_status ON ${source.table}
+          BEGIN DELETE FROM vector_provenance WHERE vec_table = '${table}' AND vec_rowid = NEW.id; END` },
+      { name: `vp_${source.trigger}_delete`, table,
+        sql: `CREATE TRIGGER vp_${source.trigger}_delete AFTER DELETE ON ${source.table}
+          BEGIN DELETE FROM vector_provenance WHERE vec_table = '${table}' AND vec_rowid = OLD.id; END` },
+    ];
+  });
+}
+
+function normalizedTriggerDefinition(sql: string): string {
+  return sql.replace(/\bIF\s+NOT\s+EXISTS\s+/i, '').replace(/;\s*$/, '').replace(/\s+/g, ' ').trim();
+}
+
+/** Missing or changed definitions, not just missing names. No virtual-table access. */
+export function missingProvenanceTriggers(db: Database): ReturnType<typeof provenanceTriggerDefinitions> {
+  const stored = new Map(db.query<{ name: string; sql: string }, []>(
+    "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'vp_%'",
+  ).all().map(row => [row.name, row.sql]));
+  return provenanceTriggerDefinitions().filter(trigger =>
+    normalizedTriggerDefinition(stored.get(trigger.name) ?? '') !== normalizedTriggerDefinition(trigger.sql));
+}
+
+/**
+ * Phase-aware after every source rebuild. SQLite permits a trigger naming a missing sidecar,
+ * but the next ordinary write then fails; never install until that sidecar exists.
+ * Returns the affected tables so startup can withhold their meaning arm until currency audit.
+ */
+export function installProvenanceTriggers(db: Database): AttributableVecTable[] {
+  const tables = new Set(db.query<{ name: string }, []>(
+    "SELECT name FROM sqlite_master WHERE type = 'table'",
+  ).all().map(row => row.name));
+  if (!tables.has('vector_provenance')) return [];
+  const changed = new Set<AttributableVecTable>();
+  for (const trigger of missingProvenanceTriggers(db)) {
+    if (!tables.has(VECTOR_SOURCES[trigger.table].table)) continue;
+    db.exec(`DROP TRIGGER IF EXISTS ${trigger.name}`);
+    db.exec(trigger.sql);
+    changed.add(trigger.table);
+  }
+  return [...changed];
+}
+
+export function assertProvenanceTriggers(db: Database): void {
+  const missing = missingProvenanceTriggers(db);
+  if (missing.length) throw new Error(`CP106_PROVENANCE_TRIGGERS: ${missing.map(x => x.name).join(', ')}`);
+}
+
+/** B1 must reject a foreign CP-106 stamp before it rebuilds any derived source table. */
+export function vectorProvenanceSlotConflict(db: Database): string | null {
+  if (!db.query("SELECT 1 FROM sqlite_master WHERE name='schema_migrations' AND type='table'").get()) return null;
+  const stamp = db.query<{ name: string }, [number]>(
+    'SELECT name FROM schema_migrations WHERE version=?',
+  ).get(VECTOR_PROVENANCE_MIGRATION_VERSION);
+  if (stamp && stamp.name !== VECTOR_PROVENANCE_MIGRATION_NAME) {
+    return `CP106_MIGRATION_SLOT_CONFLICT: migration ${VECTOR_PROVENANCE_MIGRATION_VERSION} is '${stamp.name}', not '${VECTOR_PROVENANCE_MIGRATION_NAME}'; use the owning build or a compatible backup; do not edit migration stamps`;
+  }
+  const maximum = db.query<{ version: number | null }, []>('SELECT MAX(version) AS version FROM schema_migrations').get()?.version ?? 0;
+  // MAX-based runners cannot fill a missing lower stamp. Refuse before B1 rebuilds anything.
+  return vectorProvenancePredecessorConflict(db, maximum);
+}
+
+export function vectorProvenancePredecessorConflict(db: Database, throughVersion = Infinity): string | null {
+  const stamps = new Map(db.query<{ version: number; name: string }, []>(
+    'SELECT version, name FROM schema_migrations',
+  ).all().map(row => [row.version, row.name]));
+  for (const [version, name] of VECTOR_PROVENANCE_PREDECESSORS) {
+    if (version > throughVersion) continue;
+    if (stamps.get(version) !== name) return `CP106_PREDECESSOR_MISSING_OR_FOREIGN: expected ${version} '${name}'; use the owning build or a compatible backup; do not edit migration stamps`;
+  }
+  return null;
+}
 
 /**
  * CP-stm-078 §4.3 — what carried each delivery, and what it delivered.
@@ -699,6 +861,9 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 -- migrated one cannot diverge. Interpolated, not duplicated, for exactly that reason.
 ${VECTOR_ATTRIBUTION_DDL}
 
+-- CP-stm-106: same-space, current-input eligibility sidecars (ordinary tables).
+${VECTOR_PROVENANCE_DDL}
+
 -- FTS5 virtual tables
 CREATE VIRTUAL TABLE IF NOT EXISTS state_entries_fts USING fts5(
     title, content, section, tags, triggers,
@@ -1096,9 +1261,11 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
   // migrated is left exactly as it was; the check is repeated under the write lock below.
   const foreignStamp = (): EnsureIndexTablesResult | null => {
     const stamp = sessionScopeSlotStamp(db);
-    return stamp && stamp.name !== SESSION_INDEX_DIRECTORIES_MIGRATION_NAME
-      ? { ...empty(), outcome: 'refused', error: sessionScopeSlotConflictMessage(stamp) }
-      : null;
+    if (stamp && stamp.name !== SESSION_INDEX_DIRECTORIES_MIGRATION_NAME) {
+      return { ...empty(), outcome: 'refused', error: sessionScopeSlotConflictMessage(stamp) };
+    }
+    const conflict = vectorProvenanceSlotConflict(db);
+    return conflict ? { ...empty(), outcome: 'refused', error: conflict } : null;
   };
 
   try {
@@ -1149,7 +1316,11 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
       if (names.has('vector_attribution')) {
         db.prepare('DELETE FROM vector_attribution WHERE vec_table = ?').run(unit.vecTable);
       }
+      if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vector_provenance'").get()) {
+        db.prepare('DELETE FROM vector_provenance WHERE vec_table = ?').run(unit.vecTable);
+      }
       db.exec(unit.ddl);
+      installProvenanceTriggers(db);
       result.created.push(...unit.tables);
       if (unit.name === 'session') {
         const placeholders = SESSION_INDEX_PROGRESS_KEYS.map(() => '?').join(', ');
@@ -1198,10 +1369,15 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
  */
 export function resetVec0Tables(db: Database): void {
   const vecTables = ['vec_project_files', 'vec_session_messages', 'vec_state_entries', 'vec_state_nodes'];
+  const reset = new Set<string>();
 
   for (const vt of vecTables) {
     try {
       db.exec(`DROP TABLE IF EXISTS "${vt}"`);
+      reset.add(vt);
+      if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vector_provenance'").get()) {
+        db.prepare('DELETE FROM vector_provenance WHERE vec_table=?').run(vt);
+      }
     } catch (err) {
       samsDebug.warn('schema', `Failed to drop ${vt}`, { error: err instanceof Error ? err.message : String(err) });
     }
@@ -1217,7 +1393,7 @@ export function resetVec0Tables(db: Database): void {
   // try/catch below, whose `catch {}` exists for a first-run database where the STATUS tables
   // may not exist yet; a failure to clear attribution must not be swallowed with it.
   try {
-    db.exec('DELETE FROM vector_attribution');
+    for (const table of reset) db.prepare('DELETE FROM vector_attribution WHERE vec_table=?').run(table);
   } catch (err) {
     samsDebug.warn('schema', 'Failed to clear vector_attribution during vec0 reset', {
       error: err instanceof Error ? err.message : String(err),
@@ -1226,14 +1402,16 @@ export function resetVec0Tables(db: Database): void {
 
   // Reset embedding statuses so backfill re-processes
   try {
-    const fileReset = db.prepare("UPDATE project_files SET embedding_status = 'pending' WHERE embedding_status != 'pending'").run();
-    const sessionReset = db.prepare("UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE embedding_status != 'pending'").run();
-    const stateReset = db.prepare(
+    const fileReset = reset.has('vec_project_files')
+      ? db.prepare("UPDATE project_files SET embedding_status = 'pending' WHERE embedding_status != 'pending'").run() : { changes: 0 };
+    const sessionReset = reset.has('vec_session_messages')
+      ? db.prepare("UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE embedding_status != 'pending'").run() : { changes: 0 };
+    const stateReset = reset.has('vec_state_entries') ? db.prepare(
       `UPDATE state_entries SET embedding_status = 'pending'
        WHERE embedding_status != 'pending'
          AND invalid_at IS NULL
          AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`
-    ).run();
+    ).run() : { changes: 0 };
     samsDebug.info('schema', 'Vec0 tables reset', {
       filesReset: fileReset.changes,
       sessionsReset: sessionReset.changes,
@@ -1326,6 +1504,7 @@ const EXPECTED_TABLES = [
   'retrieval_feedback', 'validation_findings', 'project_file_manifest', 'project_files',
   'schema_migrations', 'tool_write_log', 'session_message_embeddings',
   'vector_attribution', 'session_index_directories',
+  'vector_spaces', 'vector_table_spaces', 'vector_legacy_provisional', 'vector_legacy_verdicts', 'vector_provenance',
 ];
 
 const EXPECTED_FTS_TABLES = [
