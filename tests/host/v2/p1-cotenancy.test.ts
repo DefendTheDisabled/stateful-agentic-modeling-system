@@ -71,9 +71,12 @@ test('H4 actual manifest callbacks cover A/B/replacement/disposal; readiness sta
   expect(b.activation).toBe(bOwner); expect(b.state.fileWatcher).toBe(bWatcher);
   const reloaded = await sample('reload-1');
   for (const item of ['identity', 'locks', 'singleton', 'resources']) expect(reloaded[item].map(r => r.value)).toEqual(['PASS','PASS','PASS']);
+  await b.activation.cleanup(); const changedB = await activate(f, join(f.root, 'project-b'));
+  receipt('B-owner-replaced-on-A-walk', 'identity', false, await check('identity', changedB.activation, 'reload-2'));
+  await changedB.activation.cleanup();
   await replacement.activation.cleanup(); await b.activation.cleanup();
   const disposed = await sample('disposed');
-  for (const item of ['identity', 'locks', 'singleton', 'resources']) expect(disposed[item].map(r => r.value)).toEqual(['PASS','PASS','PASS']);
+  for (const item of ['identity', 'locks', 'singleton', 'resources']) expect(disposed[item].map(r => r.value)).toEqual(['PASS','PASS','PASS','PASS']);
   console.log('CP107-H4-SNAPSHOTS ' + JSON.stringify({ home: f.root, pid: process.pid, activated, reloaded, disposed }));
 });
 
