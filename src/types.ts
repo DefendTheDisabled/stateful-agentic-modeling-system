@@ -332,12 +332,27 @@ export interface StateEntry {
  */
 export type EmbeddingDevice = 'auto' | 'webgpu' | 'cuda' | 'dml' | 'cpu';
 
+export type EmbeddingMode = 'gpu' | 'cpu_only';
+/** Captured from the producing connection/result, never sampled after a call. */
+export interface EmbeddingAttribution {
+  readonly binding: string;
+  readonly modelArtifactManifest: string;
+  readonly tokenizerArtifactManifest: string;
+}
+export type QueryEmbeddingMiss = 'service_starting' | 'timeout' | 'queue_full' | 'refused';
+
 /**
  * Pluggable embedding interface separating document from query embedding.
  * Implementations MUST prepend task prefixes (e.g., search_document:/search_query:).
  * All methods are async — model inference returns Promise (HM-01-007).
  */
 export interface EmbeddingProvider {
+  readonly embeddingMode?: EmbeddingMode;
+  readonly embeddingModeSource?: string;
+  readonly embeddingModeAnomaly?: string;
+  readonly brokerRuntimeDirectory?: string;
+  /** Broker-owned registration, cleared only by a real successful vector. */
+  registerGpuRecoveryEpisode?(): void;
   /** Provider-local composition unavailability; no realm mirror or health ownership. */
   readonly localUnavailable?:
     | { readonly reason: 'broker_composition_refused'; readonly detail: 'realm_composition_conflict' }
@@ -355,6 +370,7 @@ export interface EmbeddingProvider {
   embedDocument(text: string): Promise<Float32Array | null>;
   /** Embed query text for retrieval (prefix: search_query:) */
   embedQuery(text: string): Promise<Float32Array | null>;
+  embedQueryAttributed?(text: string): Promise<ReportedEmbedding & { readonly miss?: QueryEmbeddingMiss }>;
   /** Output vector dimensions (768 for nomic-embed-text-v1.5) */
   readonly dimensions: number;
   /** Model identifier for project_meta */
@@ -437,14 +453,17 @@ export function isExecutionBinding(value: unknown): value is ExecutionBinding {
  * The narrowing happens once, at `embedDocumentAttributed` in `write/embedding.ts`.
  */
 export interface ReportedEmbedding {
+  readonly miss?: QueryEmbeddingMiss;
   readonly vector: Float32Array | null;
   readonly binding: string | null;
+  readonly attribution?: EmbeddingAttribution | null;
 }
 
 /** A batch as the provider reports it — `bindings` is expected to match `vectors` in length. */
 export interface ReportedEmbeddings {
   readonly vectors: readonly (Float32Array | null)[];
   readonly bindings: readonly (string | null)[];
+  readonly attributions?: readonly (EmbeddingAttribution | null)[];
 }
 
 /**
@@ -456,14 +475,17 @@ export interface ReportedEmbeddings {
  * the vector reads as `unknown` rather than as a claim the project cannot support.
  */
 export interface AttributedEmbedding {
+  readonly miss?: QueryEmbeddingMiss;
   readonly vector: Float32Array | null;
   readonly binding: ExecutionBinding | null;
+  readonly attribution?: EmbeddingAttribution | null;
 }
 
 /** A batch's vectors with each one's tabled binding — always the same length as `vectors`. */
 export interface AttributedEmbeddings {
   readonly vectors: readonly (Float32Array | null)[];
   readonly bindings: readonly (ExecutionBinding | null)[];
+  readonly attributions?: readonly (EmbeddingAttribution | null)[];
 }
 
 // ─── Scoring Interfaces (§6.2, §7.4) ─────────────────────────
@@ -1088,6 +1110,7 @@ export type EmbeddingUnavailableReason =
  * - `dependency_manifest_unreadable`: the installed model packages' manifests were unreadable.
  */
 export type EmbeddingStartRefusalCause =
+  | 'gpu_unsupported_platform'
   | 'unsupported_platform'
   | 'unsupported_architecture'
   | 'untabled_provider'
