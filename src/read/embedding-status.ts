@@ -6,7 +6,7 @@ import { ENTRY_TYPES } from '../types.js';
 import { canStoreInto, meaningUsable, vectorProvenanceAvailable, vectorFamilyPopulation } from '../embedding/vector-space.js';
 import { vectorFamilies, vectorFamilySourcesPresent, vectorFamilyStatusCounts } from '../embedding/vector-family.js';
 import { getEmbeddingRecovery } from '../lifecycle/embedding-recovery.js';
-import { vectorCurrencyJobWork, VECTOR_JOB_CHECKPOINT_PREFIX } from '../lifecycle/vector-currency.js';
+import { vectorCurrencyJobWork, VECTOR_JOB_CHECKPOINT_PREFIX, VECTOR_JOB_CHECK_SPACE } from '../lifecycle/vector-currency.js';
 import { localOffsetTime, providerRecoveryView, providerVectorSpace } from '../embedding/visibility.js';
 import { readGpuIncidents, summarizeGpuIncidents } from '../embedding/broker/gpu-incidents.js';
 
@@ -51,7 +51,7 @@ export function vectorAuditCommands(databasePath: string): { check: string; repa
   const script = fileURLToPath(new URL('../../scripts/vector-audit.ts', import.meta.url));
   const prefix = `bun --no-env-file ${quote(script)} --db ${quote(databasePath)}`;
   return { check: `${prefix} --check`, repair: `${prefix} --repair`,
-    boundary: 'Check is read-only. Repair changes only derived vector provenance, vector rows and embedding status; it does not embed, edit entry bodies/history/FTS or restart the GPU. Obtain authorization before production execution. Pending work alone is not evidence of stale vectors.' };
+    boundary: 'Check is read-only. Repair changes only derived vector provenance, vector rows and embedding status, and re-arms checkpointed legacy checks for the next normal job pass; it does not embed, edit entry bodies/history/FTS or restart the GPU. Obtain authorization before production execution. Pending work alone is not evidence of stale vectors.' };
 }
 
 /** Remote projects get data observations, never another process's GPU/service facts. */
@@ -156,9 +156,12 @@ function vectorStatusSnapshot(db: Database, provider: EmbeddingProvider | null, 
         || typeof raw.cohort !== 'string' || typeof raw.spaceId !== 'string'
         || (observed && raw.spaceId !== observed.spaceId)
         || !['target', 'drawn', 'readable', 'unreadable'].every(field => Number.isSafeInteger(raw[field]) && raw[field] >= 0)) continue;
+      if (!once(db, "SELECT 1 FROM vector_provenance WHERE vec_table=? AND space_id=? AND basis='legacy' LIMIT 1", raw.table, raw.cohort)
+        || once(db, 'SELECT 1 FROM vector_legacy_verdicts WHERE vec_table=? AND legacy_space_id=? AND space_id=?', raw.table, raw.cohort, raw.spaceId)) continue;
       checkpoints.push({ reason: raw.reason, table: raw.table, cohort: raw.cohort, spaceId: raw.spaceId,
+        ...(Number.isSafeInteger(raw.poolSize) && raw.poolSize >= 0 ? { poolSize: raw.poolSize } : {}),
         target: raw.target, drawn: raw.drawn, readable: raw.readable, unreadable: raw.unreadable });
-      anomalies.push(`${names[raw.table]}: known-binding integrity veto not evaluable; cohort retained pending a director checkpoint`);
+      anomalies.push(`${names[raw.table]}: known-binding integrity veto not evaluable; investigate the missing source text, then re-run the audit with --repair to retry on the next job pass`);
     } catch { /* no valid checkpoint inferred from unreadable metadata */ }
   }
   let lastAudit: Record<string, unknown> | undefined, unresolvedAudit = false;
@@ -188,9 +191,9 @@ function vectorStatusSnapshot(db: Database, provider: EmbeddingProvider | null, 
     tables, job: { state: completed ? 'complete' : 'not_completed', current_legacy_entries: currentLegacy,
       retired_legacy_entries: retiredLegacy, remaining_cohorts: work?.remainingCohorts ?? 'unknown',
       eligible_work: work?.eligible ?? 'unknown', progress, checkpoints,
-      counts_space: observed ? 'observed_in_this_process' : meta.has('vector_job_completed_space') ? 'last_completed_job' : 'not_yet_observed',
+      counts_space: observed ? 'observed_in_this_process' : meta.has(VECTOR_JOB_CHECK_SPACE) ? 'last_checked_job' : meta.has('vector_job_completed_space') ? 'last_completed_job' : 'not_yet_observed',
       ...(completed ? { completion: completed } : {}) }, ...(lastAudit ? { last_audit: lastAudit } : {}) };
-  if (checking || pending > 0 || currentLegacy > 0 || withoutProvenance > 0 || unresolvedAudit) result.audit = vectorAuditCommands(databasePath);
+  if (checking || checkpoints.length || pending > 0 || currentLegacy > 0 || withoutProvenance > 0 || unresolvedAudit) result.audit = vectorAuditCommands(databasePath);
   return result;
 }
 

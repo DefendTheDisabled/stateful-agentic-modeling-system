@@ -1,5 +1,6 @@
 /** CP-stm-106: home-project-only, resumable derived-vector refresh and conditional audit. */
 import type { Database } from 'bun:sqlite';
+import { createHash } from 'node:crypto';
 import type { EmbeddingProvider } from '../types.js';
 import { ENTRY_TYPES } from '../types.js';
 import { EMBEDDING_BATCH_SIZE } from '../constants.js';
@@ -18,6 +19,7 @@ const ACTIVE_TYPES = ENTRY_TYPES.map(type => `'${type}'`).join(',');
 export const LEGACY_VECTOR_MIN_COSINE = 0.99;
 const JOB_COMPLETED = 'vector_job_completed_at';
 const JOB_SPACE = 'vector_job_completed_space';
+export const VECTOR_JOB_CHECK_SPACE = 'vector_job_check_space';
 export const VECTOR_JOB_CHECKPOINT_PREFIX = 'vector_job_checkpoint:';
 const pause = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
@@ -216,9 +218,72 @@ function* replacementSamples(db: Database, table: VectorTable, cohort: string, i
   finally { try { statement.finalize(); } catch { /* an aborted owner may already have closed the connection */ } }
 }
 
-interface SampleCounts { target: number; drawn: number; readable: number; unreadable: number }
+interface SampleCounts { poolSize: number; target: number; drawn: number; readable: number; unreadable: number }
 export interface VectorJobCheckpoint extends SampleCounts {
   reason: 'veto_not_evaluable'; table: VectorTable; cohort: string; spaceId: string;
+  membershipFingerprint: string;
+}
+
+/** IDs only, streamed in stable numeric order; equal count/max is not equal membership. */
+function cohortMembership(db: Database, table: VectorTable, cohort: string): string {
+  const hash = createHash('sha256');
+  const statement = db.prepare<{ id: string }, [string, string]>(`SELECT CAST(vec_rowid AS TEXT) AS id
+    FROM vector_provenance WHERE vec_table=? AND space_id=? AND basis='legacy' ORDER BY vec_rowid`);
+  try { for (const row of statement.iterate(table, cohort)) hash.update(`${row.id}\n`); }
+  finally { statement.finalize(); }
+  return hash.digest('hex');
+}
+
+function checkpointRecords(db: Database): Array<{ key: string; value: string; checkpoint: VectorJobCheckpoint }> {
+  const records: Array<{ key: string; value: string; checkpoint: VectorJobCheckpoint }> = [];
+  for (const row of db.query<{ key: string; value: string }, [string]>(
+    'SELECT key,value FROM project_meta WHERE key GLOB ?').all(`${VECTOR_JOB_CHECKPOINT_PREFIX}*`)) {
+    try {
+      const raw = JSON.parse(row.value);
+      if (raw?.reason === 'veto_not_evaluable' && typeof raw.table === 'string' && vectorFamily(raw.table)
+        && typeof raw.cohort === 'string' && typeof raw.spaceId === 'string'
+        && row.key === `${VECTOR_JOB_CHECKPOINT_PREFIX}${raw.table}:${raw.cohort}`) {
+        records.push({ ...row, checkpoint: raw });
+      }
+    } catch { /* malformed metadata cannot park work */ }
+  }
+  return records;
+}
+
+function unchangedCheckpoint(db: Database, table: VectorTable, cohort: string, spaceId?: string): VectorJobCheckpoint | null {
+  const key = `${VECTOR_JOB_CHECKPOINT_PREFIX}${table}:${cohort}`;
+  const value = db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key=?').get(key)?.value;
+  if (!value) return null;
+  let raw: VectorJobCheckpoint;
+  try { raw = JSON.parse(value); } catch { return null; }
+  if (!raw || raw.reason !== 'veto_not_evaluable' || raw.table !== table || raw.cohort !== cohort
+      || typeof raw.spaceId !== 'string' || (spaceId && raw.spaceId !== spaceId)
+      || typeof raw.membershipFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(raw.membershipFingerprint)
+      || !['poolSize', 'target', 'drawn', 'readable', 'unreadable'].every(field =>
+        Number.isSafeInteger(raw[field as keyof SampleCounts]) && raw[field as keyof SampleCounts] >= 0)) return null;
+  // An unreadable ID scan is an error, not evidence that membership changed.
+  return cohortMembership(db, table, cohort) === raw.membershipFingerprint ? raw : null;
+}
+
+function retireResolvedCheckpoints(db: Database): void {
+  for (const { key, value, checkpoint: row } of checkpointRecords(db)) {
+    db.query(`DELETE FROM project_meta WHERE key=? AND value=? AND
+      (NOT EXISTS (SELECT 1 FROM vector_provenance WHERE vec_table=? AND space_id=? AND basis='legacy')
+       OR EXISTS (SELECT 1 FROM vector_legacy_verdicts WHERE vec_table=? AND legacy_space_id=? AND space_id=?))`)
+      .run(key, value, row.table, row.cohort, row.table, row.cohort, row.spaceId);
+  }
+}
+
+/** Explicit audit-CLI repair only: re-arm checks for the next normal job, without inference. */
+export function rearmLegacyVectorChecks(db: Database, tables?: readonly string[]): number {
+  return transaction(db, () => {
+    let removed = 0;
+    for (const { key, value, checkpoint } of checkpointRecords(db)) {
+      if (tables && !tables.includes(checkpoint.table)) continue;
+      removed += db.query('DELETE FROM project_meta WHERE key=? AND value=?').run(key, value).changes;
+    }
+    return removed;
+  });
 }
 
 function attributionOf(result: { attribution?: unknown }): VectorAttribution | null {
@@ -250,7 +315,9 @@ export function vectorCurrencyJobWork(db: Database, mode: VectorMode = 'gpu', sp
   if (!vectorProvenanceAvailable(db)) return { currentLegacy: 0, retiredLegacy: 0, remainingCohorts: 0, eligible: 0 };
   // Fresh recovery windows must not count already-finished cohorts forever. This is the
   // job's actual recorded Q, not an inference from a vector table's mutable declaration.
-  spaceId ??= db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key=?').get(JOB_SPACE)?.value;
+  spaceId ??= db.query<{ value: string }, [string, string, string]>(
+    'SELECT value FROM project_meta WHERE key IN (?,?) ORDER BY key=? DESC LIMIT 1')
+    .get(VECTOR_JOB_CHECK_SPACE, JOB_SPACE, VECTOR_JOB_CHECK_SPACE)?.value;
   const currentLegacy = db.query<{ n: number }, []>(`SELECT count(*) AS n FROM vector_provenance p
     JOIN state_entries s ON s.id=p.vec_rowid WHERE p.vec_table='vec_state_entries' AND p.basis='legacy'
     AND s.invalid_at IS NULL AND s.type IN (${ACTIVE_TYPES})`).get()?.n ?? 0;
@@ -259,12 +326,14 @@ export function vectorCurrencyJobWork(db: Database, mode: VectorMode = 'gpu', sp
     AND (s.invalid_at IS NOT NULL OR s.type NOT IN (${ACTIVE_TYPES}))`).get()?.n ?? 0;
   let remainingCohorts = 0; let eligibleCohorts = 0;
   for (const table of ['vec_project_files', 'vec_session_messages'] as const) {
-    const count = db.query<{ n: number }, [string, string | null, string | null]>(`SELECT count(DISTINCT p.space_id) AS n
+    const cohorts = db.query<{ space_id: string }, [string, string | null, string | null]>(`SELECT DISTINCT p.space_id
       FROM vector_provenance p WHERE p.vec_table=? AND p.basis='legacy' AND (? IS NULL OR NOT EXISTS (
         SELECT 1 FROM vector_legacy_verdicts v WHERE v.vec_table=p.vec_table AND v.legacy_space_id=p.space_id
-        AND v.space_id=?))`).get(table, spaceId ?? null, spaceId ?? null)?.n ?? 0;
-    remainingCohorts += count;
-    if (canStoreInto(db, table, mode).allowed) eligibleCohorts += count;
+        AND v.space_id=?))`).all(table, spaceId ?? null, spaceId ?? null);
+    remainingCohorts += cohorts.length;
+    if (canStoreInto(db, table, mode).allowed) {
+      eligibleCohorts += cohorts.filter(row => !unchangedCheckpoint(db, table, row.space_id, spaceId)).length;
+    }
   }
   return { currentLegacy, retiredLegacy, remainingCohorts,
     eligible: (canStoreInto(db, 'vec_state_entries', mode).allowed ? currentLegacy : 0) + eligibleCohorts };
@@ -285,6 +354,7 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
     currentLegacy: 0, retiredLegacy: 0, remainingCohorts: 0, done: false, interrupted: false, audits: {} };
   const stopped = () => { if (!options.signal?.aborted) return false; result.interrupted = true; return true; };
   if (stopped() || !vectorProvenanceAvailable(db)) return result;
+  retireResolvedCheckpoints(db);
   const mode = providerMode(provider);
   const size = Math.max(1, Math.min(128, options.batchSize ?? EMBEDDING_BATCH_SIZE));
   const completion = db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key=?').get(JOB_COMPLETED);
@@ -357,6 +427,9 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
   }
   if (stopped()) return result;
   if (currentSpace && !options.signal?.aborted) {
+    // Counts may need Q before the whole job completes (another cohort can be parked).
+    // This is an actual successful attribution, not a declaration or service claim.
+    meta(db, VECTOR_JOB_CHECK_SPACE, currentSpace.spaceId);
     cohortChecks:
     for (const table of ['vec_project_files', 'vec_session_messages'] as const) {
       const cohorts = db.query<{ space_id: string }, [string, string]>(`SELECT DISTINCT p.space_id FROM vector_provenance p
@@ -364,6 +437,7 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
           WHERE v.vec_table=p.vec_table AND v.legacy_space_id=p.space_id AND v.space_id=?)`).all(table, currentSpace.spaceId);
       for (const { space_id: cohort } of cohorts) {
         if (stopped()) return result;
+        if (unchangedCheckpoint(db, table, cohort, currentSpace.spaceId)) continue;
         const bindingRows = () => db.query<{ recordedBindingRows: number; inferredBindingRows: number; unattributedRows: number }, [string, string]>(`
           SELECT count(p.execution_binding) AS recordedBindingRows,
             count(CASE WHEN p.execution_binding IS NULL AND s.kind='legacy-known' THEN 1 END) AS inferredBindingRows,
@@ -389,15 +463,17 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
         const checkpointKey = `${VECTOR_JOB_CHECKPOINT_PREFIX}${table}:${cohort}`;
         const decided = () => !!db.query(`SELECT 1 FROM vector_legacy_verdicts
           WHERE vec_table=? AND legacy_space_id=? AND space_id=?`).get(table, cohort, currentSpace!.spaceId);
+        // Cover the draw itself: a vector arriving after an empty draw is not an
+        // already-assessed member of a snapshot first taken after that arrival.
+        let snapshot = cohortSnapshot(db, table, cohort);
         let initial: SampleRow[];
         try { initial = samples(db, table, cohort); } catch { result.failed++; continue; }
         // The target is fixed BEFORE any missing-source isolation: an empty surviving
         // sample is not an empty physical pool. Fewer than 200 physical rows means all.
-        const counts: SampleCounts = { target: initial.length, drawn: 0, readable: 0, unreadable: 0 };
-        let snapshot = cohortSnapshot(db, table, cohort);
+        const counts: SampleCounts = { poolSize: JSON.parse(snapshot).physical, target: initial.length, drawn: 0, readable: 0, unreadable: 0 };
         const sample: SampleRow[] = [], missing: Array<Pick<SampleRow, 'pid' | 'vec_rowid'>> = [];
         const texts = new Map<number, string>();
-        let readError = false;
+        let readError = false, poolExhausted = true;
         const draws = (function* () { yield* initial; yield* replacementSamples(db, table, cohort, initial); })();
         try {
           if (counts.target) for (const row of draws) {
@@ -413,7 +489,7 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
               counts.readable++; texts.set(row.pid, source.text);
               sample.push({ ...row, embedding: new Uint8Array(embedding) });
             }
-            if (counts.readable === counts.target) break;
+            if (counts.readable === counts.target) { poolExhausted = false; break; }
             if (counts.drawn % size === 0) { await (options.yield ?? pause)(); if (stopped()) return result; }
           }
         } catch { readError = true; }
@@ -431,11 +507,18 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
             unreadableSampleRows: counts.unreadable, sampleReadErrors: Number(readError), failed: Number(readError) })) if (n) countWork(db, key, n);
         });
         if (readError) continue; // A thrown read is a job error: no verdict or row withdrawal.
-        if (counts.readable < counts.target) {
+        // The full readable target remains sufficient. On exhaustion compare every
+        // readable member, tolerating at most max(2,10% of the physical pool) missing.
+        // A nonempty all-unreadable pool or a larger observed loss is systematic.
+        const evaluable = counts.target === 0 || (counts.readable > 0
+          && counts.unreadable <= Math.max(2, counts.poolSize * 0.1)
+          && (counts.readable === counts.target || poolExhausted));
+        if (!evaluable) {
           if (kind === 'legacy-known') {
-            const checkpoint: VectorJobCheckpoint = { ...counts, reason: 'veto_not_evaluable', table, cohort, spaceId: currentSpace.spaceId };
             const recorded = transaction(db, () => {
               if (decided() || cohortSnapshot(db, table, cohort) !== snapshot) return false;
+              const checkpoint: VectorJobCheckpoint = { ...counts, reason: 'veto_not_evaluable', table, cohort,
+                spaceId: currentSpace.spaceId, membershipFingerprint: cohortMembership(db, table, cohort) };
               // Withdraw provisional permission only; retain all vectors, provenance
               // and source statuses. No refusal means no automatic cohort re-embed.
               db.query('DELETE FROM vector_legacy_provisional WHERE vec_table=? AND legacy_space_id=?').run(table, cohort);
@@ -443,10 +526,11 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
               db.query('DELETE FROM project_meta WHERE key=?').run(JOB_COMPLETED);
               return true;
             });
-            if (recorded) result.checkpoints.push(checkpoint); else result.skipped++;
+            if (!recorded) result.skipped++;
           } else {
             // Sampling is the sentinel's ONLY admission evidence. Insufficiency
-            // refuses/queues the cohort, without deleting its retained vectors.
+            // refuses the cohort, without deleting its retained vectors. Re-embedding
+            // is required; this branch itself does not dispatch file/session work.
             const check: LegacyCheckResult = { verdict: 'refused', failingPid: missing[0]?.pid ?? null,
               sampleSize: 0, minimumCosine: null, below9999: 0,
               basis: JSON.stringify({ basis: 'sample', ...counts, ...bindingRows(), sampleSize: 0,
@@ -531,6 +615,10 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
   if (stopped()) return result;
   const work = vectorCurrencyJobWork(db, mode, currentSpace?.spaceId);
   Object.assign(result, { currentLegacy: work.currentLegacy, retiredLegacy: work.retiredLegacy, remainingCohorts: work.remainingCohorts });
+  result.checkpoints = checkpointRecords(db).flatMap(({ checkpoint }) => {
+    const saved = unchangedCheckpoint(db, checkpoint.table, checkpoint.cohort, currentSpace?.spaceId);
+    return saved ? [saved] : [];
+  });
   // No legacy rows at all needs no model load. Static off-space work is not silently declared done.
   if (!result.interrupted && !result.failed && work.currentLegacy === 0 && work.remainingCohorts === 0
     && (!hasLegacy || currentSpace !== null)) {

@@ -1,11 +1,15 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { initializeProjectDatabase } from '../../src/core/migrations.js';
 import * as schema from '../../src/core/schema.js';
 import { loadExtensions } from '../../src/core/database.js';
 import type { EmbeddingProvider } from '../../src/types.js';
 import { BLOB_FAMILY, createBlobFixture, enrollBlobFixture } from '../fixtures/cp106-blob-family.js';
 import { vectorStatus } from '../../src/read/embedding-status.js';
+import { runVectorAuditCli } from '../../scripts/vector-audit.js';
 
 const spacePath = '../../src/embedding/vector-space.js', currencyPath = '../../src/lifecycle/vector-currency.js';
 const registryPath = '../../src/embedding/vector-family.js';
@@ -26,8 +30,8 @@ function contract() {
   expect(typeof c?.runVectorCurrencyJob).toBe('function');
   return { v: v!, c: c!, r: r! };
 }
-function fixture() {
-  contract(); const db = new Database(':memory:'); opened.push(db);
+function fixture(path = ':memory:') {
+  contract(); const db = new Database(path); opened.push(db);
   db.exec('PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=OFF; PRAGMA trusted_schema=OFF');
   expect(initializeProjectDatabase(db).migrationResult.success).toBe(true);
   expect(loadExtensions(db).vecLoaded).toBe(true); schema.applyVecSchema(db);
@@ -121,7 +125,7 @@ describe('CP106 conditional audit and synchronous-disposal boundaries', () => {
     expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM session_message_embeddings WHERE embedding_status='complete'").get()!.n).toBe(250);
     expect(result).toMatchObject({ drawnSampleRows: 1, readableSampleRows: 0, unreadableSampleRows: 0, sampleReadErrors: 1 });
   });
-  for (const readable of [0, 2]) test(`U3R N1: known binding with ${readable}/3 readable rows is a visible veto-not-evaluable checkpoint, not admission or re-embedding`, async () => {
+  for (const readable of [0]) test(`U3R N1: known binding with ${readable}/3 readable rows is a visible veto-not-evaluable checkpoint, not admission or re-embedding`, async () => {
     const { c, v } = contract(); const db = fixture(), provider = new Provider(), known = v.legacySpaceForBinding(GPU.binding)!;
     const ids = Array.from({ length: 3 }, (_, i) => { const id = session(db, `known ${i}`); legacy(db, 'vec_session_messages', id, { cohort: known.spaceId, binding: GPU.binding }); return id; });
     db.query("INSERT INTO vector_legacy_provisional(vec_table,legacy_space_id,label,basis,decided_at) VALUES('vec_session_messages',?,?,'fixture',datetime('now'))").run(known.spaceId, known.label);
@@ -136,6 +140,153 @@ describe('CP106 conditional audit and synchronous-disposal boundaries', () => {
     expect(v.getEligibleVectors(db, 'vec_session_messages', ids, space).size).toBe(0);
     expect((vectorStatus(db, null, new Map(), ':memory:', []) as any).job.checkpoints).toMatchObject([{ reason: 'veto_not_evaluable', readable }]);
     expect(provider.batchCalls).toHaveLength(0);
+  });
+  for (const knownBinding of [false, true]) for (const [poolSize, unreadable] of [[150, 1], [30, 3]]) test(`U3F1: normal exhausted pool ${poolSize}/${unreadable} missing, including auditor 150-row repro (known=${knownBinding})`, async () => {
+    const { c, v } = contract(); const db = fixture(), provider = new Provider();
+    const cohort = knownBinding ? v.legacySpaceForBinding(GPU.binding)!.spaceId : UNKNOWN;
+    const ids = Array.from({ length: poolSize }, (_, i) => {
+      const id = session(db, `F1 readable ${i}`); legacy(db, 'vec_session_messages', id, { cohort }); return id;
+    });
+    for (const id of ids.slice(0, unreadable)) db.query('DELETE FROM session_content_fts WHERE rowid=?').run(id);
+    const result = await c.runVectorCurrencyJob(db, provider, { yield: noYield });
+    const receipt = verdict(db, 'vec_session_messages', cohort);
+    expect(receipt?.verdict).toBe('admitted');
+    expect(JSON.parse(receipt.basis)).toMatchObject({ poolSize, target: poolSize, drawn: poolSize, readable: poolSize - unreadable, unreadable, sampleSize: poolSize - unreadable });
+    expect(provider.batchCalls.flat()).toHaveLength(poolSize - unreadable);
+    expect(result).toMatchObject({ done: true, failed: 0, checkpoints: [] });
+    expect(provenance(db, 'vec_session_messages', ids[0])).toBeNull();
+    expect(v.getEligibleVectors(db, 'vec_session_messages', ids, v.spaceFromAttribution(GPU)).size).toBe(poolSize - unreadable);
+    expect(db.query<{ n: number }, []>('SELECT count(*) AS n FROM vec_session_messages').get()!.n).toBe(poolSize - unreadable);
+  });
+  for (const readable of [1, 2]) test(`U3F1: the two-row allowance admits ${readable}/3 readable, including the former deliberate 2/3 checkpoint`, async () => {
+    const { c, v } = contract(); const db = fixture(), provider = new Provider(), cohort = v.legacySpaceForBinding(GPU.binding)!.spaceId;
+    const ids = Array.from({ length: 3 }, (_, i) => { const id = session(db, `tiny ${i}`); legacy(db, 'vec_session_messages', id, { cohort }); return id; });
+    for (const id of ids.slice(readable)) db.query('DELETE FROM session_content_fts WHERE rowid=?').run(id);
+    expect((await c.runVectorCurrencyJob(db, provider, { yield: noYield })).done).toBe(true);
+    expect(verdict(db, 'vec_session_messages', cohort)?.verdict).toBe('admitted');
+    expect(provider.batchCalls.flat()).toHaveLength(readable);
+  });
+  for (const knownBinding of [false, true]) for (const [poolSize, unreadable] of [[10, 3], [10, 10], [2, 2]]) test(`U3F1: systematic missing-text fault retains all rows (known=${knownBinding}, unreadable=${unreadable}/${poolSize})`, async () => {
+    const { c, v } = contract(); const db = fixture(), provider = new Provider();
+    const cohort = knownBinding ? v.legacySpaceForBinding(GPU.binding)!.spaceId : UNKNOWN;
+    const ids = Array.from({ length: poolSize }, (_, i) => { const id = session(db, `systematic ${i}`); legacy(db, 'vec_session_messages', id, { cohort }); return id; });
+    for (const id of ids.slice(0, unreadable)) db.query('DELETE FROM session_content_fts WHERE rowid=?').run(id);
+    const result = await c.runVectorCurrencyJob(db, provider, { yield: noYield });
+    expect(verdict(db, 'vec_session_messages', cohort)?.verdict ?? null).toBe(knownBinding ? null : 'refused');
+    expect(result.checkpoints).toHaveLength(knownBinding ? 1 : 0);
+    expect(provider.batchCalls).toHaveLength(0);
+    expect(db.query<{ n: number }, []>('SELECT count(*) AS n FROM vec_session_messages').get()!.n).toBe(poolSize);
+    expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM vector_provenance WHERE vec_table='vec_session_messages'").get()!.n).toBe(poolSize);
+    expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM session_message_embeddings WHERE embedding_status='pending'").get()!.n).toBe(0);
+  });
+  test('U3F1: unchanged checkpoint membership parks sampling and the GPU probe, even beside an admitted cohort', async () => {
+    const { c, v } = contract(); const db = fixture(), provider = new Provider(), cohort = v.legacySpaceForBinding(GPU.binding)!.spaceId;
+    legacy(db, 'vec_project_files', file(db, 'already admitted'), { cohort });
+    for (let i = 0; i < 10; i++) legacy(db, 'vec_session_messages', session(db, `park ${i}`), { cohort });
+    db.exec('DELETE FROM session_content_fts WHERE rowid<=3');
+    expect((await c.runVectorCurrencyJob(db, provider, { yield: noYield })).checkpoints).toHaveLength(1);
+    expect(verdict(db, 'vec_project_files', cohort)?.verdict).toBe('admitted');
+    // New PIDs alone are not new membership: fingerprint the row IDs, not PIDs/counts.
+    const sameId = db.query<{ vec_rowid: number }, []>("SELECT vec_rowid FROM vector_provenance WHERE vec_table='vec_session_messages' ORDER BY vec_rowid LIMIT 1").get()!.vec_rowid;
+    db.query("DELETE FROM vector_provenance WHERE vec_table='vec_session_messages' AND vec_rowid=?").run(sameId);
+    legacy(db, 'vec_session_messages', sameId, { cohort, physical: false });
+    const calls = [provider.scalarCalls.length, provider.batchCalls.length];
+    const result = await c.runVectorCurrencyJob(db, provider, { yield: noYield });
+    expect(result).toMatchObject({ done: false, drawnSampleRows: 0, remainingCohorts: 1 });
+    expect(result.checkpoints).toHaveLength(1);
+    expect([provider.scalarCalls.length, provider.batchCalls.length]).toEqual(calls);
+    expect(c.vectorCurrencyJobWork(db).eligible).toBe(0);
+    const anomalies: string[] = [], status = vectorStatus(db, null, new Map(), ':memory:', anomalies) as any;
+    expect(anomalies.join('\n')).toContain('investigate the missing source text, then re-run the audit');
+    expect(status.audit.repair).toContain('--repair');
+    expect(status.job.counts_space).toBe('last_checked_job');
+  });
+  test('U3F1: changed row-ID membership retries despite unchanged cohort size and maximum row ID', async () => {
+    const { c, v } = contract(); const db = fixture(), provider = new Provider(), cohort = v.legacySpaceForBinding(GPU.binding)!.spaceId;
+    const ids = Array.from({ length: 11 }, (_, i) => session(db, `membership ${i}`));
+    for (const id of ids) if (id !== ids[2]) legacy(db, 'vec_session_messages', id, { cohort });
+    const saved = db.query<{ rowid: number; content: string }, []>('SELECT rowid,content FROM session_content_fts').all();
+    db.exec('DELETE FROM session_content_fts');
+    await c.runVectorCurrencyJob(db, provider, { yield: noYield });
+    const key = `${c.VECTOR_JOB_CHECKPOINT_PREFIX}vec_session_messages:${cohort}`;
+    const before = db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key=?').get(key)!.value;
+    expect(c.vectorCurrencyJobWork(db).eligible).toBe(0);
+    db.query("DELETE FROM vector_provenance WHERE vec_table='vec_session_messages' AND vec_rowid=?").run(ids[1]);
+    legacy(db, 'vec_session_messages', ids[2], { cohort });
+    const changedWork = c.vectorCurrencyJobWork(db).eligible;
+    for (const row of saved) db.query("INSERT INTO session_content_fts(rowid,session_id,message_id,chunk_index,content) VALUES (?,'currency-session',0,0,?)").run(row.rowid, row.content);
+    const result = await c.runVectorCurrencyJob(db, provider, { yield: noYield });
+    expect(result.done).toBe(true); expect(provider.scalarCalls).toHaveLength(2);
+    expect(changedWork).toBe(1);
+    expect(verdict(db, 'vec_session_messages', cohort)?.verdict).toBe('admitted');
+    expect(JSON.parse(before).membershipFingerprint).toMatch(/^[a-f0-9]{64}$/);
+    expect(db.query('SELECT 1 FROM project_meta WHERE key=?').get(key)).toBeNull();
+  });
+  test('U3F1 K1: an emptied legacy cohort drops its checkpoint without another probe', async () => {
+    const { c, v } = contract(); const db = fixture(), provider = new Provider(), cohort = v.legacySpaceForBinding(GPU.binding)!.spaceId;
+    for (let i = 0; i < 3; i++) legacy(db, 'vec_session_messages', session(db, `empty ${i}`), { cohort });
+    db.exec('DELETE FROM session_content_fts');
+    await c.runVectorCurrencyJob(db, provider, { yield: noYield });
+    const key = `${c.VECTOR_JOB_CHECKPOINT_PREFIX}vec_session_messages:${cohort}`;
+    expect(db.query('SELECT 1 FROM project_meta WHERE key=?').get(key)).not.toBeNull();
+    db.exec("DELETE FROM vector_provenance WHERE vec_table='vec_session_messages'");
+    const result = await c.runVectorCurrencyJob(db, provider, { yield: noYield });
+    expect(result.done).toBe(true); expect(provider.scalarCalls).toHaveLength(1);
+    expect(db.query('SELECT 1 FROM project_meta WHERE key=?').get(key)).toBeNull();
+    expect(result.checkpoints).toEqual([]);
+    expect((vectorStatus(db, null, new Map(), ':memory:', []) as any).job.checkpoints).toEqual([]);
+  });
+  test('U3F1: a physical vector appearing after the empty draw is not admitted without a comparison', async () => {
+    const { c } = contract(); const db = fixture(), provider = new Provider(), id = session(db, 'late physical vector');
+    legacy(db, 'vec_session_messages', id, { physical: false });
+    let introduced = false;
+    const racing = new Proxy(db, { get(target, key) {
+      if (key === 'query') return (sql: string) => {
+        const statement = target.query(sql);
+        if (!sql.includes('ORDER BY random() LIMIT 100')) return statement;
+        return new Proxy(statement, { get(stmt, method) {
+          if (method === 'all') return (...args: any[]) => {
+            const rows = Reflect.apply(stmt.all, stmt, args);
+            if (!introduced) {
+              introduced = true; const storage = r!.vectorFamily('vec_session_messages')!.storage;
+              db.query(`INSERT INTO ${storage.table}(${storage.rowid},${storage.vector}) VALUES (?,?)`).run(id, new Uint8Array(unit(0.98).buffer));
+            }
+            return rows;
+          };
+          const value = Reflect.get(stmt, method, stmt); return typeof value === 'function' ? value.bind(stmt) : value;
+        } });
+      };
+      const value = Reflect.get(target, key, target); return typeof value === 'function' ? value.bind(target) : value;
+    } });
+    const result = await c.runVectorCurrencyJob(racing, provider, { yield: noYield });
+    expect(introduced).toBe(true); expect(verdict(db, 'vec_session_messages')).toBeNull();
+    expect(result).toMatchObject({ done: false, skipped: 1 });
+    expect(provider.batchCalls).toHaveLength(0);
+    await c.runVectorCurrencyJob(db, provider, { yield: noYield });
+    expect(verdict(db, 'vec_session_messages')?.verdict).toBe('refused');
+    expect(provider.batchCalls.flat()).toHaveLength(1);
+  });
+  test('U3F1: explicit CLI repair re-arms a checkpoint without embedding; check leaves it parked', async () => {
+    const { c, v } = contract(); const root = mkdtempSync(join(tmpdir(), 'cp106-f1-cli-')), path = join(root, 'sams.db');
+    const db = fixture(path), provider = new Provider(), cohort = v.legacySpaceForBinding(GPU.binding)!.spaceId;
+    for (let i = 0; i < 3; i++) legacy(db, 'vec_session_messages', session(db, `CLI retry ${i}`), { cohort });
+    db.exec('DELETE FROM session_content_fts');
+    await c.runVectorCurrencyJob(db, provider, { yield: noYield });
+    const key = `${c.VECTOR_JOB_CHECKPOINT_PREFIX}vec_session_messages:${cohort}`, output: string[] = [];
+    const log = spyOn(console, 'log').mockImplementation(value => { output.push(String(value)); });
+    try {
+      expect(await runVectorAuditCli(['--db', path, '--check', '--table', 'vec_session_messages'])).toBe(0);
+      expect(db.query('SELECT 1 FROM project_meta WHERE key=?').get(key)).not.toBeNull();
+      expect(await runVectorAuditCli(['--db', path, '--repair', '--table', 'vec_project_files'])).toBe(0);
+      expect(db.query('SELECT 1 FROM project_meta WHERE key=?').get(key)).not.toBeNull();
+      expect(await runVectorAuditCli(['--db', path, '--repair', '--table', 'vec_session_messages'])).toBe(0);
+    } finally { log.mockRestore(); }
+    expect(JSON.parse(output[1]).legacy_checks_rearmed).toBe(0);
+    expect(JSON.parse(output[2]).legacy_checks_rearmed).toBe(1);
+    expect(db.query('SELECT 1 FROM project_meta WHERE key=?').get(key)).toBeNull();
+    expect(provider.scalarCalls).toHaveLength(1); // The CLI itself never calls the provider.
+    expect((await c.runVectorCurrencyJob(db, provider, { yield: noYield })).drawnSampleRows).toBe(3);
+    expect(provider.scalarCalls).toHaveLength(2);
   });
   test('U3R N1: one confirmed-missing row draws a replacement and still yields a full valid sample', async () => {
     const { c } = contract(); const db = fixture(), provider = new Provider();
