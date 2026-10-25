@@ -49,7 +49,7 @@ beforeEach(() => {
   remote = new Database(join(root, 'remote', '.state', 'sams.db'), { create: true });
   applySchema(remote); expect(loadExtensions(remote).vecLoaded).toBe(true); applyVecSchema(remote);
   seedProjectMeta(remote, 'remote'); remote.query('INSERT INTO project_meta(key,value) VALUES (?,?)').run('project_uuid', REMOTE);
-  fed = openFederation(join(root, 'fed')); registerProject(fed, REMOTE, join(root, 'remote'), 'remote');
+  mkdirSync(join(root, 'fed'), { recursive: true }); fed = openFederation(join(root, 'fed')); registerProject(fed, REMOTE, join(root, 'remote'), 'remote');
 });
 afterEach(() => {
   local.close(); remote.close(); fed.close();

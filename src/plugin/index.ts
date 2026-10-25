@@ -24,8 +24,16 @@ import {
 import { isSqliteBusy, withShortBusyWait } from '../core/short-busy.js';
 import { applySchema, applyVecSchema, ensureIndexTables } from '../core/schema.js';
 import { initializeProjectDatabase } from '../core/migrations.js';
-import { openFederation, openFederationReadonly, registerProject, deactivateStaleProjects, closeCachedTargetDbs } from '../core/federation.js';
-import { SAMSError } from '../errors.js';
+import {
+  openFederation, openFederationReadonly, registerProject, deactivateStaleProjects, closeCachedTargetDbs, federationPathKey,
+  bindFederationGuard, ownFederationBinding, readProjectIdentity,
+} from '../core/federation.js';
+import {
+  selectFederationRoot, runtimeFromSelection, markOpenFailed, refreshRegistration, observeBindingFact,
+  retryDeferredRegistration, federationFaultText, describeFederationSource, federationTenureExpected,
+  type FederationRuntime, type OwnRegistration,
+} from './federation-selection.js';
+import { FederationIdentityError, SAMSError } from '../errors.js';
 import {
   DEV_REGISTRY_PROJECT_ID,
   DEFAULT_FILE_INCLUDE_PATTERNS,
@@ -62,12 +70,13 @@ import {
   getAgentNameForSession,
 } from './system-instructions.js';
 import type { StateUpdateAgentsConfig } from './system-instructions.js';
-import { resolveConfig, writeEffectiveConfigSnapshot, pruneConfigFromProjectMeta } from './config.js';
+import { resolveConfigDetailed, writeEffectiveConfigSnapshot, pruneConfigFromProjectMeta } from './config.js';
 import type { SamsConfig } from './config.js';
 import { createOpenCodeTools } from './tools.js';
 import { createWriteToolConfigHook } from './config-hook.js';
 import { installTemplates, logInstallResults, resolveOpenCodeConfigDir } from './installer.js';
 import { indexSessionPart, createRealtimeIndexGate, createSessionIndexRunner, resolveOpenCodeProjectId, resolveOpenCodeDbPath, getLatestUserAgent, getSessionParentStatus } from '../session/index.js';
+import { bindSessionSource, SessionOwnership } from '../session/session-directory.js';
 import type { SessionIndexRunner } from '../session/index.js';
 import { createOwnerToken, releaseSingleFlightOwner } from '../core/single-flight-registry.js';
 import { backfillStateEntryEmbeddings, reconcileStateEntryEmbeddingStatus } from '../lifecycle/state-entry-backfill.js';
@@ -101,6 +110,11 @@ export interface SAMSPluginState {
   /** Federation database */
   federationDb: Database | null;
   federationReadDb: Database | null;
+  /**
+   * CP-stm-094 A: live federation facts (selection, connection, binding, refresh). Shared by
+   * reference with status and the message handler, so later changes are never copied stale.
+   */
+  federation: FederationRuntime;
   /** Whether sqlite-vec is available */
   vecAvailable: boolean;
   /**
@@ -125,6 +139,11 @@ export interface SAMSPluginState {
   sessionDb: Database | null;
   /** OpenCode project ID for session scoping (CP-040) */
   opencodeProjectId: string | null;
+  /**
+   * CP-stm-094 E: session ownership - start directory, actual session store and recorded tenure.
+   * Scopes indexing, cleanup and the default/named session list/search. Null without a session DB.
+   */
+  sessionOwnership: SessionOwnership | null;
   /** Session manager */
   sessionManager: SessionManager;
   /** Message handler */
@@ -163,58 +182,24 @@ export function getPluginState(): SAMSPluginState | null {
 // ─── Workspace Root Discovery (§2.7) ────────────────────────
 
 /**
- * Discover workspace root directory for federation.
- * Precedence per §2.7 / CP-028:
- * 1. Config-provided federation_root (already merged: project > global sams.json)
- * 2. SAMS_WORKSPACE_ROOT env var (+ deprecated SAMS_DTD_ROOT alias)
- * 3. Walk up from startDir looking for .sams/federation.db or .sams/
+ * Discover workspace root directory for federation: the selected root, or null.
+ * Precedence per §2.7 / CP-028, implemented once in `federation-selection.ts` (CP-stm-094 A):
+ * 1. Config-provided federation_root (already merged: project > custom > installation sams.json)
+ * 2. SAMS_WORKSPACE_ROOT ?? SAMS_DTD_ROOT (an empty chosen value is no selection)
+ * 3. One walk from startDir: `.sams/federation.db`, then `.sams` at the same level, nearest first
  * 4. null (single-project mode, no federation)
+ * An explicit (config/environment) selection whose directory is unavailable returns null here
+ * without falling through; `initializePlugin` reports it as `unavailable`.
  */
 export function discoverWorkspaceRoot(
   configFederationRoot?: string | null | false,
   startDir?: string,
   environment: NodeJS.ProcessEnv = process.env,
 ): string | null {
-  // 1. Config-provided value (already merged: project > global) — trust explicit config
-  if (configFederationRoot === null || configFederationRoot === false) return null;
-  if (typeof configFederationRoot === 'string' && configFederationRoot.length > 0) {
-    return resolve(configFederationRoot);  // Trust explicit config, don't require existsSync
-  }
-
-  // 2. Environment variable: SAMS_WORKSPACE_ROOT (+ deprecated SAMS_DTD_ROOT)
-  const envRoot = environment.SAMS_WORKSPACE_ROOT ?? environment.SAMS_DTD_ROOT;
-  if (envRoot && existsSync(envRoot)) {
-    return resolve(envRoot);
-  }
-
-  // 3. Walk parent directories
-  let current = resolve(startDir ?? process.cwd());
-  const root = dirname(current) === current ? current : undefined; // filesystem root guard
-
-  while (true) {
-    const samsDir = join(current, '.sams');
-
-    // Look for .sams/federation.db
-    if (existsSync(join(samsDir, 'federation.db'))) {
-      return current;
-    }
-
-    // Look for .sams/ directory
-    if (existsSync(samsDir)) {
-      return current;
-    }
-
-    // Move up
-    const parent = dirname(current);
-    if (parent === current) {
-      // Reached filesystem root
-      break;
-    }
-    current = parent;
-  }
-
-  // 4. Failure — single-project mode
-  return null;
+  const selection = selectFederationRoot({
+    configRoot: configFederationRoot, startDir: startDir ?? process.cwd(), environment,
+  });
+  return selection.kind === 'selected' ? selection.root : null;
 }
 
 // ─── Plugin Initialization ──────────────────────────────────
@@ -259,7 +244,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // the search-result metadata the available visibility path there. Leaving a
   // false invariant here is what would let a later implementer assume coverage
   // the code does not provide (§11.3 item 40).
-  const resolvedConfig = resolveConfig(projectPath, environment);
+  const { config: resolvedConfig, federationRootSource } = resolveConfigDetailed(projectPath, environment);
 
   // ─── Upgrade debug logger from config (OR with SAMS_DEBUG env var) ─
   // Must happen before ANY samsDebug calls to avoid losing early messages.
@@ -270,8 +255,20 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
 
   samsDebug.info('plugin', 'Initializing SAMS plugin', { projectPath });
 
-  const workspaceRoot = discoverWorkspaceRoot(resolvedConfig.federation_root, projectPath, environment);
-  samsDebug.info('plugin', 'Workspace root discovery', { workspaceRoot: workspaceRoot ?? 'null (single-project mode)' });
+  // CP-stm-094 A: one selection with its provenance from the same config merge.
+  const federationSelection = selectFederationRoot({
+    configRoot: resolvedConfig.federation_root,
+    configSource: federationRootSource,
+    startDir: projectPath,
+    environment,
+  });
+  const workspaceRoot = federationSelection.kind === 'selected' ? federationSelection.root : null;
+  samsDebug.info('plugin', 'Workspace root discovery', {
+    selection: federationSelection.kind,
+    workspaceRoot: workspaceRoot ?? 'null (single-project mode)',
+    ...(federationSelection.kind === 'selected' || federationSelection.kind === 'unavailable' || federationSelection.kind === 'disabled'
+      ? { selectedBy: describeFederationSource(federationSelection.source) } : {}),
+  });
 
   // ─── Database paths ────────────────────────────
   const stateDir = join(projectPath, '.state');
@@ -359,6 +356,12 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     samsDebug.warn('plugin', 'Index table check failed; session and file indexing stay unavailable until a later start', {
       error: ensuredIndexes.error,
     });
+  } else if (ensuredIndexes.outcome === 'refused') {
+    // CP-stm-094 audit M-E5: version 16 belongs to another migration; nothing was touched and the
+    // migrations below refuse with the same recovery text.
+    samsDebug.error('plugin', 'Index table check refused: schema slot 16 is stamped by another migration', {
+      error: ensuredIndexes.error,
+    });
   }
   // ─── Run migrations (sets page_size if fresh) ──
   const { migrationResult } = initializeProjectDatabase(db);
@@ -423,29 +426,96 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     }
   } catch { /* column may not exist on first run before migration */ }
 
-  // ─── Federation DB ─────────────────────────────
+  // ─── Federation DB (CP-stm-094 A) ──────────────
+  // Connection, active binding and refresh are separate facts. Only a selection/guard/open/
+  // initialization failure leaves the endpoint null (`unavailable`, terminal for this window).
+  // A failed registration refresh keeps the handles: an existing active own-ID/path row keeps
+  // every ordinary operation; only a missing/unconfirmed binding restricts own-ID effects.
   let federationDb: Database | null = null;
   let federationReadDb: Database | null = null;
-  if (workspaceRoot) {
+  const federation: FederationRuntime = runtimeFromSelection(federationSelection);
+  let ownRegistration: OwnRegistration | null = null;
+  if (federationSelection.kind === 'selected') {
     try {
-      federationDb = openFederation(workspaceRoot);
-      try { federationReadDb = openFederationReadonly(workspaceRoot); }
-      catch (error) { samsDebug.warn('plugin', 'Read-only federation connection unavailable', { error: String(error) }); }
-      // Register this project using UUID (CP-028.07)
-      const projectUuid = resolveProjectUuid(db);
-      const projectName = resolveProjectName(db) ?? resolveProjectId(projectPath);
-      registerProject(federationDb, projectUuid, projectPath, projectName);
+      federationDb = openFederation(federationSelection.root);
+      federation.current = {
+        state: 'selected', root: federationSelection.root, dbPath: federationDb.filename, source: federationSelection.source,
+        registration: { binding: 'unknown', refresh: 'refused', reason: 'Registration not yet attempted', cause: 'other' },
+      };
+    } catch (err) {
+      markOpenFailed(federation, federationSelection, err);
+      samsDebug.warn('plugin', 'Federation unavailable — local project state only', {
+        root: federationSelection.root, error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  } else if (federationSelection.kind === 'unavailable') {
+    samsDebug.warn('plugin', 'Selected federation workspace unavailable — local project state only, no fallback', {
+      root: federationSelection.root, problem: federationSelection.problem,
+      selectedBy: describeFederationSource(federationSelection.source),
+    });
+  }
+  if (federationDb && workspaceRoot) {
+    try { federationReadDb = openFederationReadonly(workspaceRoot); }
+    catch (error) { samsDebug.warn('plugin', 'Read-only federation connection unavailable', { error: String(error) }); }
+    // Register this project using UUID (CP-028.07). The guard is bound first, so an
+    // unresolvable identity leaves own-ID effects refused rather than unguarded.
+    let projectUuid = '';
+    try {
+      // CP-stm-094 D8: recognize the reserved/fixed identity BEFORE any UUID generation or
+      // default metadata, so the reserved folder never receives a random UUID, even transiently.
+      const localIdentity = inspectLocalProjectIdentity(db, projectPath, workspaceRoot);
+      if (localIdentity.kind === 'fixed') {
+        if (localIdentity.fresh) writeFixedRegistryIdentity(db);
+        projectUuid = DEV_REGISTRY_PROJECT_ID;
+        ownRegistration = { projectId: DEV_REGISTRY_PROJECT_ID, projectPath, projectName: DEV_REGISTRY_PROJECT_NAME };
+      } else if (localIdentity.kind === 'conflict') {
+        // Existing metadata stays exactly as it is; the named route resolves it (CP §3.D5).
+        if (federation.current.state === 'selected') {
+          federation.current.registration = {
+            binding: 'absent', refresh: 'refused', cause: 'identity', reason: localIdentity.reason.slice(0, 240),
+          };
+        }
+      } else {
+        projectUuid = resolveProjectUuid(db);
+        const projectName = resolveProjectName(db) ?? resolveProjectId(projectPath);
+        ownRegistration = { projectId: projectUuid, projectPath, projectName };
+      }
+    } catch (err) {
+      if (federation.current.state === 'selected') {
+        federation.current.registration = {
+          binding: 'unknown', refresh: 'refused', cause: 'other',
+          reason: `Local project identity unreadable: ${err instanceof Error ? err.message : String(err)}`.slice(0, 240),
+        };
+      }
+    }
+    bindFederationGuard(federationDb, {
+      projectId: projectUuid, projectPath, onFact: fact => observeBindingFact(federation, fact),
+    });
+    if (ownRegistration) {
+      const facts = refreshRegistration(federation, federationDb, ownRegistration);
+      if (facts && facts.refresh !== 'current') {
+        samsDebug.warn('plugin', 'Federation registration refresh failed', {
+          binding: facts.binding, refresh: facts.refresh, reason: facts.reason,
+        });
+      }
+    }
 
-      // ─── Orphaned project cleanup (CP-028.06) ─
+    // ─── Orphaned project cleanup (CP-028.06) ─
+    try {
       const deactivated = deactivateStaleProjects(federationDb);
       if (deactivated > 0) {
         samsDebug.info('plugin', 'Deactivated stale federation projects', { count: deactivated });
       }
+    } catch (err) {
+      samsDebug.warn('plugin', 'Stale federation project check failed (non-fatal)', { error: err instanceof Error ? err.message : String(err) });
+    }
 
-      // ─── _dev-registry Pseudo-Project Registration (§8.6.6, §2.7 step 3) ─
+    // ─── _dev-registry Pseudo-Project Registration (§8.6.6, §2.7 step 3) ─
+    // Optional: its failure never disables a good ordinary connection.
+    try {
       registerDevRegistryPseudoProject(federationDb, workspaceRoot);
     } catch (err) {
-      samsDebug.warn('plugin', 'Federation DB error', { error: err instanceof Error ? err.message : String(err) });
+      samsDebug.warn('plugin', 'Dev-registry pseudo-project registration failed (non-fatal)', { error: err instanceof Error ? err.message : String(err) });
     }
   }
 
@@ -499,6 +569,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // ⚠ Session tools degrade to "session database not found" if unavailable
   let sessionDbPath: string | null = null;
   let sessionDb: Database | null = null;
+  let sessionSourceKey: string | null = null;
   // Align-B: honor OPENCODE_DB (via resolveOpenCodeDbPath) so SAMS reads the SAME
   // session DB the host writes — critical for the isolated v1.17.11 staging build
   // (OPENCODE_DB → opencode-migration.db) and correct at cutover (canonical opencode.db).
@@ -509,6 +580,8 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       sessionDb.exec('PRAGMA query_only = ON');
       sessionDb.exec('PRAGMA busy_timeout = 2000');
       sessionDbPath = candidatePath;
+      // CP-stm-094 E2: the actual store address, captured at THIS open.
+      sessionSourceKey = bindSessionSource(sessionDb, candidatePath);
       samsDebug.info('plugin', 'OpenCode session DB opened', { sessionDbPath, opencodeDbOverride: Boolean(environment.OPENCODE_DB) });
     } catch (err) {
       samsDebug.warn('plugin', 'Session DB open failed', { error: err instanceof Error ? err.message : String(err) });
@@ -529,6 +602,23 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       samsDebug.warn('plugin', 'Could not resolve OpenCode project ID — session indexing will be skipped');
     }
   }
+
+  // ─── CP-stm-094 E: session ownership (start directory, actual store, recorded tenure) ─
+  // Replaces CP-040's repository-id scope for indexing, cleanup and the default/named session
+  // scopes. Fail-closed: an unsupported start directory or an unknown store indexes nothing.
+  const sessionOwnership: SessionOwnership | null = sessionDb
+    ? new SessionOwnership({
+      projectPath,
+      sourceKey: sessionSourceKey,
+      projectUuid: () => ownRegistration?.projectId ?? null,
+      federation: () => federationReadDb ?? federationDb,
+      // Audit M-E1/M-E4: a selected federation - even one unavailable now - means recorded tenure
+      // is expected; only a disabled or unconfigured federation is the intentional local rule.
+      // Current-project listing uses this same object (tools deps `sessionOwnership`).
+      tenureExpected: () => federationTenureExpected(federation),
+    })
+    : null;
+  const sessionScopeReady = !!(sessionOwnership?.currentKey && sessionOwnership.sourceKey);
 
   // ─── S3: V1/V2 liveness tripwire init + boot probe (best-effort) ─
   // Message-layer divergence detector. Fail-safe default 'v1-live'; dormant at
@@ -557,7 +647,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     samsDb: db,
     sessionDb,
     dbPath,
-    projectId: opencodeProjectId,
+    ownership: sessionOwnership,
     vecAvailable: vecLoaded,
     embeddingProvider: sessionIndexEmbedding,
     sessionPipeline,
@@ -581,8 +671,8 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       // CP-059 reconciliation is retired (CP-stm-086 B4); nothing replaces it in a window.
       setTimeout(() => {
         const started = sessionIndexRunner.start('startup');
-        if (started === 'skipped_no_project_id') {
-          samsDebug.warn('plugin', 'Session backfill skipped — no OpenCode project ID');
+        if (started === 'skipped_no_session_scope') {
+          samsDebug.warn('plugin', 'Session backfill skipped — no session scope (unsupported start directory or unknown session store)');
         } else if (started === 'skipped_v2_suspected') {
           if (!sessionPipeline.indexingSkipLogged) {
             sessionPipeline.indexingSkipLogged = true;
@@ -672,10 +762,14 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   }
 
   // ─── Ensure project_meta has required keys ─────
+  // CP-stm-094 D8: identity recognition precedes the defaults and UUID generation. A fixed
+  // registry identity, or conflicting fixed/legacy metadata, never receives a random UUID.
+  const localIdentity = inspectLocalProjectIdentity(db, projectPath, workspaceRoot);
+  if (localIdentity.kind === 'fixed' && localIdentity.fresh) writeFixedRegistryIdentity(db);
   ensureProjectMeta(db, projectPath);
 
   // ─── Ensure project UUID exists (CP-028.07) ─────
-  resolveProjectUuid(db);
+  if (localIdentity.kind === 'ordinary') resolveProjectUuid(db);
 
   // ─── Write effective config snapshot (CP-050 Change 2) ────
   // Portable, full-config mirror for cross-project/federated reads — NOT the local
@@ -715,7 +809,8 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     acquireConfiguredRoster: options?.acquireConfiguredRoster,
     activationMode: resolvedConfig.activation_mode,
     hookEnabled: resolvedConfig.hook_enabled,
-    opencodeProjectId,  // CP-040: for session scoping in maintenance
+    // CP-stm-094 E (replacing CP-040's project id): maintenance starts session work only with a scope.
+    sessionScopeReady,
     backupConfig: {
       enabled: resolvedConfig.backup_enabled !== false,
       sessionInterval: resolvedConfig.backup_session_interval ?? BACKUP_SESSION_INTERVAL,
@@ -732,6 +827,17 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     // CP-stm-086 D8/D14: backup jobs belong to this instance; disposal terminates their Workers.
     backupOwner: instanceOwner,
     backgroundSignal: backgroundAbort.signal,
+    // CP-stm-094 A8: the current work-blocking federation fault, recomputed (with a live binding
+    // recheck) at each delivery opportunity, so a self-recovered condition is never reported.
+    federationFault: () => {
+      if (federationDb) ownFederationBinding(federationDb);
+      const fault = federationFaultText(federation);
+      return fault ? { key: `federation:${instanceOwner}:${fault.cause}`, text: fault.text } : null;
+    },
+    // CP-stm-094 A7: maintenance's lazy, nonblocking retry of a lock-deferred refresh.
+    federationRefresh: () => retryDeferredRegistration(federation, federationDb, ownRegistration),
+    // CP-stm-094 C: the one backup endpoint, fixed here with the handle it describes.
+    federationEndpoint: federationDb && workspaceRoot ? { root: workspaceRoot, dbPath: federationDb.filename } : null,
   });
 
   // ─── System Instruction Handler (§2.6) ────────
@@ -780,12 +886,15 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     internalDb,
     federationDb,
     federationReadDb,
+    federation,
     vecAvailable: vecLoaded,
     embeddingProvider,
     backgroundEmbeddingProvider,
     sessionDbPath,
     sessionDb,
-    opencodeProjectId,  // CP-040: for session scoping
+    // The host's repository id for this path: metadata only since CP-stm-094 E (not scope).
+    opencodeProjectId,
+    sessionOwnership,
     sessionManager,
     messageHandler,
     systemInstructionHandler,
@@ -804,6 +913,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     dbPath,
     vecAvailable: vecLoaded,
     federationAvailable: !!federationDb,
+    federationState: federation.current.state,
     sessionDbAvailable: !!sessionDb,
     embeddingDevice: resolvedConfig.embedding_device,
     // Rev 33 / V-25 - content-free closed observation. Advisory only: silence
@@ -1070,9 +1180,12 @@ function computeSystemInstructions(
 function realtimeRetryGate(state: SAMSPluginState, sessionId: string): () => boolean {
   const sessionDb = state.sessionDb;
   if (!sessionDb) return () => false;
+  const samsDb = state.db;
+  if (!samsDb) return () => false;
   return createRealtimeIndexGate({
     sessionDb,
-    opencodeProjectId: state.opencodeProjectId,
+    samsDb,
+    ownership: state.sessionOwnership,
     sessionId,
     isActive: () => !state.backgroundAbort?.signal.aborted
       && !!state.db
@@ -1147,26 +1260,11 @@ function registerHooks(
               return;
             }
 
-            // CP-040: Fail-closed — no project ID means no indexing
-            if (!state.opencodeProjectId) return;
-
-            // CP-040: Defensive — verify session belongs to current project (fail-closed)
-            try {
-              const sessionRow = state.sessionDb.query<{ project_id: string }, [string]>(
-                'SELECT project_id FROM session WHERE id = ?'
-              ).get(part.sessionID);
-              if (!sessionRow || sessionRow.project_id !== state.opencodeProjectId) {
-                samsDebug.debug('plugin', 'Skipping non-current-project session part (legacy hooks)', {
-                  sessionId: part.sessionID,
-                  sessionProject: sessionRow?.project_id,
-                  currentProject: state.opencodeProjectId,
-                });
-                return;
-              }
-            } catch (err) {
-              samsDebug.debug('plugin', 'Session ownership check failed — skipping indexing (legacy hooks)', {
-                error: err instanceof Error ? err.message : String(err),
-              });
+            // CP-stm-094 E (replacing CP-040's project id): fail closed unless the session is
+            // admitted here - this start directory under recorded tenure, or an own certificate.
+            const gate = realtimeRetryGate(state, part.sessionID ?? '');
+            if (!gate()) {
+              samsDebug.debug('plugin', 'Skipping session part not admitted to this project (legacy hooks)', { sessionId: part.sessionID });
               return;
             }
 
@@ -1184,7 +1282,8 @@ function registerHooks(
               },
               embeddingProvider: state.embeddingProvider,
               vecAvailable: state.vecAvailable,
-              eligible: realtimeRetryGate(state, part.sessionID ?? ''),
+              ownership: state.sessionOwnership,
+              eligible: gate,
             }).catch((err: unknown) => {
               samsDebug.warn('plugin', 'Real-time session indexing error (non-fatal)', {
                 error: err instanceof Error ? err.message : String(err),
@@ -1407,8 +1506,10 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
     sessionManager: state.sessionManager,
     federationDb: state.federationDb,
     federationReadDb: state.federationReadDb,
+    federation: state.federation,  // CP-stm-094 A: live federation facts for sams_status
     projectPath: state.projectPath,
     sessionDb: state.sessionDb,
+    sessionOwnership: state.sessionOwnership,  // CP-stm-094 E4 (audit M-E4): listing shares the indexer's ownership
     vecAvailable: state.vecAvailable,
     resolvedConfig: state.resolvedConfig,  // CP-050: config authority for search/file/session limits + decay
     sessionPipeline: state.sessionPipeline,  // S3: liveness annotation on session_* tools
@@ -1499,26 +1600,11 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
             return;
           }
 
-          // CP-040: Fail-closed — no project ID means no indexing
-          if (!state.opencodeProjectId) return;
-
-          // CP-040: Defensive — verify session belongs to current project (fail-closed)
-          try {
-            const sessionRow = state.sessionDb.query<{ project_id: string }, [string]>(
-              'SELECT project_id FROM session WHERE id = ?'
-            ).get(part.sessionID);
-            if (!sessionRow || sessionRow.project_id !== state.opencodeProjectId) {
-              samsDebug.debug('plugin', 'Skipping non-current-project session part', {
-                sessionId: part.sessionID,
-                sessionProject: sessionRow?.project_id,
-                currentProject: state.opencodeProjectId,
-              });
-              return;
-            }
-          } catch (err) {
-            samsDebug.debug('plugin', 'Session ownership check failed — skipping indexing', {
-              error: err instanceof Error ? err.message : String(err),
-            });
+          // CP-stm-094 E (replacing CP-040's project id): fail closed unless the session is
+          // admitted here - this start directory under recorded tenure, or an own certificate.
+          const gate = realtimeRetryGate(state, part.sessionID ?? '');
+          if (!gate()) {
+            samsDebug.debug('plugin', 'Skipping session part not admitted to this project', { sessionId: part.sessionID });
             return;
           }
 
@@ -1535,7 +1621,8 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
             },
             embeddingProvider: state.embeddingProvider,
             vecAvailable: state.vecAvailable,
-            eligible: realtimeRetryGate(state, part.sessionID ?? ''),
+            ownership: state.sessionOwnership,
+            eligible: gate,
           }).catch((err: unknown) => {
             samsDebug.warn('plugin', 'Real-time session indexing error (non-fatal)', {
               error: err instanceof Error ? err.message : String(err),
@@ -1652,48 +1739,126 @@ export function registerDevRegistryPseudoProject(fed: Database, workspaceRoot: s
     return;
   }
 
-  // Check if already registered
-  const existing = fed.query<{ id: string }, [string]>(
-    'SELECT id FROM projects WHERE id = ?'
+  // CP-stm-094 audit M-D1: recognize the reserved folder's database BEFORE registering the fixed
+  // ID, with the same rule a window started there applies. A fresh (absent or identity-less)
+  // database receives the fixed identity first - the unchanged bootstrap - so the registration
+  // is bound to an identity the file actually carries; conflicting metadata takes the typed
+  // identity route with no ledger change. resolveTargetProject() also needs the file (Fix-6).
+  const stateDir = join(devRegistryPath, '.state');
+  const devDbPath = join(stateDir, 'sams.db');
+  let identity = readProjectIdentity(devDbPath);
+  const refuse = (disposition: 'conflict' | 'deferred', observedId: string | null, reason: string) =>
+    new FederationIdentityError(disposition, {
+      path: devRegistryPath, claimedId: '(automatic pseudo-project registration)', requestingId: DEV_REGISTRY_PROJECT_ID,
+      observedId, reason,
+    });
+  if (identity.state === 'unreadable') {
+    throw refuse('deferred', null, `The reserved _dev-registry database is unreadable (${identity.detail}); not registered`);
+  }
+  if (identity.state === 'absent' || (identity.uuid === null && identity.legacyId === null)) {
+    try {
+      if (!existsSync(stateDir)) {
+        mkdirSync(stateDir, { recursive: true });
+      }
+      const devDb = openDatabase(devDbPath);
+      try {
+        initializeProjectDatabase(devDb);
+        writeFixedRegistryIdentity(devDb);
+        devDb.query(
+          "INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES ('entry_sequence', '0', datetime('now'))"
+        ).run();
+      } finally {
+        devDb.close();
+      }
+    } catch (err) {
+      samsDebug.warn('plugin', 'Failed to create _dev-registry DB (non-fatal); not registered', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+    identity = readProjectIdentity(devDbPath);
+    if (identity.state !== 'identity') {
+      throw refuse('deferred', null, 'The reserved _dev-registry database could not be read back after creation; not registered');
+    }
+  }
+  const recognized = reservedFolderIdentity(identity.uuid, identity.legacyId);
+  if (recognized.kind === 'conflict') {
+    throw refuse('conflict', identity.uuid ?? identity.legacyId, recognized.reason);
+  }
+
+  // CP-stm-094 D8: (re-)register the fixed row when it is absent, inactive or at another path,
+  // not only when absent. A different active claim at this path is resolved by registerProject's
+  // verified-identity rules; a conflict throws and stays for the named route.
+  const existing = fed.query<{ id: string; path: string; active: number }, [string]>(
+    'SELECT id, path, active FROM projects WHERE id = ?'
   ).get(DEV_REGISTRY_PROJECT_ID);
 
-  if (!existing) {
+  if (!existing || existing.active !== 1 || federationPathKey(existing.path) !== federationPathKey(devRegistryPath)) {
     registerProject(
       fed,
       DEV_REGISTRY_PROJECT_ID,
       devRegistryPath,
-      'DTD Dev Registry',
+      DEV_REGISTRY_PROJECT_NAME,
     );
   }
+}
 
-  // Ensure the .state directory and sams.db exist for file indexing
-  // and resolveTargetProject() which requires the DB file to exist (Fix-6)
-  const stateDir = join(devRegistryPath, '.state');
-  if (!existsSync(stateDir)) {
-    mkdirSync(stateDir, { recursive: true });
+// ─── Local identity recognition (CP-stm-094 D8) ────────────
+
+const DEV_REGISTRY_PROJECT_NAME = 'DTD Dev Registry';
+
+/**
+ * What this project's local metadata says it is, decided BEFORE UUID generation and defaults.
+ * `fixed`: the reserved `<workspace>/_dev-registry` folder carrying (or, `fresh`, about to receive)
+ * the fixed registry identity. `conflict`: fixed/legacy metadata that cannot be reconciled
+ * automatically — left exactly as it is for the named route. Otherwise `ordinary` (an unrelated
+ * folder with the same basename included).
+ */
+export type LocalProjectIdentity =
+  | { kind: 'ordinary' }
+  | { kind: 'fixed'; fresh: boolean }
+  | { kind: 'conflict'; reason: string };
+
+export function inspectLocalProjectIdentity(db: Database, projectPath: string, workspaceRoot: string | null): LocalProjectIdentity {
+  const rows = db.query<{ key: string; value: string }, []>(
+    "SELECT key, value FROM project_meta WHERE key IN ('project_uuid', 'project_id')",
+  ).all();
+  const uuid = rows.find(row => row.key === 'project_uuid')?.value ?? null;
+  const projectId = rows.find(row => row.key === 'project_id')?.value ?? null;
+  const fixedMarker = projectId === DEV_REGISTRY_PROJECT_ID;
+  const atReservedPath = workspaceRoot !== null
+    && federationPathKey(projectPath) === federationPathKey(join(workspaceRoot, '_dev-registry'));
+  if (atReservedPath) return reservedFolderIdentity(uuid, projectId);
+  if (fixedMarker && uuid === null) {
+    return { kind: 'conflict', reason: 'The fixed registry identity was found outside the selected reserved folder; its metadata was left unchanged' };
   }
-  const devDbPath = join(stateDir, 'sams.db');
-  if (!existsSync(devDbPath)) {
-    try {
-      const devDb = openDatabase(devDbPath);
-      initializeProjectDatabase(devDb);
-      // Set project_id in project_meta for this pseudo-project
-      devDb.query(
-        "INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES ('project_id', ?, datetime('now'))"
-      ).run(DEV_REGISTRY_PROJECT_ID);
-      devDb.query(
-        "INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES ('project_name', 'DTD Dev Registry', datetime('now'))"
-      ).run();
-      devDb.query(
-        "INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES ('entry_sequence', '0', datetime('now'))"
-      ).run();
-      devDb.close();
-    } catch (err) {
-      samsDebug.warn('plugin', 'Failed to create _dev-registry DB (non-fatal)', {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
+  return { kind: 'ordinary' };
+}
+
+/**
+ * The reserved folder's rule, shared by a window started there and the automatic pseudo-project
+ * registration: the fixed UUID or fixed marker is the registry; no identity at all is fresh;
+ * anything else (an ordinary UUID, another legacy project_id) is a conflict left unchanged.
+ */
+function reservedFolderIdentity(uuid: string | null, projectId: string | null): LocalProjectIdentity {
+  if (uuid !== null) {
+    return uuid === DEV_REGISTRY_PROJECT_ID
+      ? { kind: 'fixed', fresh: false }
+      : { kind: 'conflict', reason: 'The reserved _dev-registry folder carries an ordinary project UUID; its metadata was left unchanged' };
   }
+  if (projectId === DEV_REGISTRY_PROJECT_ID) return { kind: 'fixed', fresh: false };
+  if (projectId === null) return { kind: 'fixed', fresh: true };
+  return { kind: 'conflict', reason: `The reserved _dev-registry folder carries legacy project_id ${projectId}; its metadata was left unchanged` };
+}
+
+/** The pseudo-project's existing fixed-ID initialization, for a fresh reserved database. */
+function writeFixedRegistryIdentity(db: Database): void {
+  db.query(
+    "INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES ('project_id', ?, datetime('now'))",
+  ).run(DEV_REGISTRY_PROJECT_ID);
+  db.query(
+    "INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES ('project_name', ?, datetime('now'))",
+  ).run(DEV_REGISTRY_PROJECT_NAME);
 }
 
 // ─── Helpers ────────────────────────────────────────────────

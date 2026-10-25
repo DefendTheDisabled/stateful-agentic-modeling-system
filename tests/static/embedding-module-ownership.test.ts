@@ -499,8 +499,21 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // Re-pinned by CP-stm-087 (production build), which added migration 14 `cp087_search_observations`
     // (always) and 15 `cp087_search_coverage` (only when the compiled ranking family is b2c): CREATE-only,
     // declared by named constants like 11-13. Previous pin 4b144d3d.
+    //
+    // Re-pinned by CP-stm-094 E (SAMS agent/cp-stm-094), which adds migration 16
+    // `cp094_session_index_directories`: CREATE-only (the per-session ownership/source catalog,
+    // declared by named constant like 11-15) plus the one cursor/run-health reset for the changed
+    // indexing domain. Previous pin 0bd05536….
+    // The 2026-10-21 implementation audit (S-E1) then adds one refusal inside migration 16: an
+    // existing catalog with another definition aborts it before the reset (import of the
+    // table-definition comparison). No version, table, index or trigger added. Previous pin 697087f7….
+    // After the CP-093 C1 slot-16 collision (ISC 4431), runMigrations binds slot 16 to its name
+    // even when the max version is already past it (a foreign stamp refuses the run). No version,
+    // table, index or trigger added. Previous pin f80e1ae4….
+    // That refusal then uses schema.ts's shared slot reader and recovery message (audit M-E5/S-E3).
+    // Previous pin 3ef8a1b8….
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('0bd05536aed1435a5119baedddcfc734eb15b618c2b974c3837284fcf339f436');
+      .toBe('de291d3906b2b9018749c204ad38e6d21d0d2c4abe080fd51606f261237fd7d1');
     // NOTE ON WHAT THIS REGEX CAN AND CANNOT SEE — recorded because the arm's title is now
     // narrower than it sounds. `/version:\s*(\d+)/` matches NUMERIC LITERALS only. Both
     // CP-068 and CP-063 declare their slots as named constants (`version:
@@ -534,8 +547,19 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // `ensureIndexTables`, which re-creates those EXISTING tables on a restored database. No new
     // table, index or trigger. Previous pin e00cbebe…. B3 adds the full-run summary key
     // (`session_index_last_full_run`) to SESSION_INDEX_PROGRESS_KEYS; B1 pin 7ca5315f….
+    //
+    // Re-pinned by CP-stm-094 E (SAMS agent/cp-stm-094), which DOES add a table under its own
+    // authority: `session_index_directories` (session_id, directory_key, source_key; STRICT), its
+    // DDL constant and migration-16 identity, its EXPECTED_TABLES entry and B1's re-creation of an
+    // absent catalog. No index or trigger. Previous pin cad8a465….
+    // Then `sessionScopeMigrationStamp` (read-only): B1 re-creates the catalog only for E's own
+    // stamp (version 16 AND its name), never for slot 16 stamped by another migration. No table,
+    // index or trigger. Previous pin 6a7fae96….
+    // Then (audit M-E5/S-E3) B1 refuses a foreign slot-16 stamp before any drop, delete or reset,
+    // rechecking under its lock (`refused` outcome), with the shared read-only slot reader and
+    // recovery message. No table, index or trigger. Previous pin 4e58d18a….
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('cad8a465ec98fb8ef24e8d6a2472e5eb00382360860bd3e868443518f85cc498');
+      .toBe('03c3cf4a26351113bd411d6912c054ba3fa96edeb23cefa184429326e5811e1f');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {
@@ -598,9 +622,19 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // CP-086's file plus exactly CP-085's hunks (zero-context hunk bodies compared both ways),
     // so no hook, message part, push or payload is added beyond the two reviewed changes. The
     // file stays uniformly CRLF.
+    // Re-pinned by CP-stm-094 (SAMS agent/cp-stm-094). Unlike the earlier re-pins, Part A8 DOES add
+    // one CP-authorized message part: the federation fault event, at most once per initialized
+    // instance, adopted ordinary-primary sessions only (subagents skipped) - `host.store` kind
+    // 'event' on a notice host (a refused store stays pending), one pushed injection message on
+    // an older host (deliverFederationFault). It is not a Group-B embedding mechanism: no hook,
+    // provider, model or embedding payload is involved. Part C replaces the private federation
+    // root walk with the posted endpoint (federationEndpoint dep). tests/plugin/notice-host.test.ts
+    // 'CP-stm-094 A8' exercises the boundary. The file stays uniformly CRLF. Previous pin 8ab7d301…
+    // CP-stm-094 E then replaces the repository-ID readiness dependency (`opencodeProjectId`) with
+    // `sessionScopeReady` passed to maintenance; no part, hook or payload. Previous pin 515d3392….
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('8ab7d301eef659b554d027188af1aa8ae0967212b47b386d4f7519724bc7ad05');
+      .toBe('085a4dcf6c80b378e544ef6aac0241e54f90bde44778b2976d7042feacea3a40');
   });
 
   test('the registered hook set is frozen - none added', () => {

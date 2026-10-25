@@ -21,7 +21,11 @@ import {
   JAN_16_14PM,
   JAN_17_09AM,
   MIN,
+  PROJECT_DIRS,
+  testOwnership,
+  certifyTestSessions,
 } from './session-test-helpers.js';
+import { SESSION_INDEX_DIRECTORIES_DDL } from '../../src/core/schema.js';
 import { join } from 'node:path';
 
 // ─── Align-B: resolveOpenCodeDbPath honors OPENCODE_DB ─────────
@@ -184,39 +188,52 @@ describe('session_list', () => {
     expect(results.length).toBe(4);
   });
 
-  // ─── Project Scoping ─────────────────────────────────────────
+  // ─── Directory scope (CP-stm-094 E4, replacing CP-040's repository ID) ─────
 
-  test('project scoping filters to sessions for the specified project', () => {
-    const results = sessionList(sessionDb, {}, PROJECT_IDS.MAIN);
-    // All 4 test sessions belong to proj_test (3 direct + 1 delegated)
+  test('current scope lists the sessions recorded in the project directory', () => {
+    const results = sessionList(sessionDb, {}, { ownership: testOwnership(), ownIds: [] });
+    // All 4 test sessions are recorded in MAIN's directory (3 direct + 1 delegated)
     expect(results.length).toBe(4);
   });
 
-  test('project scoping with non-matching project returns empty', () => {
-    // proj_other has no sessions
-    const results = sessionList(sessionDb, {}, PROJECT_IDS.OTHER);
+  test('a directory with no sessions lists nothing', () => {
+    const results = sessionList(sessionDb, {}, { ownership: testOwnership(PROJECT_DIRS.OTHER), ownIds: [] });
     expect(results.length).toBe(0);
   });
 
-  test('project scoping with wrong project ID returns empty (the original bug)', () => {
-    // Passing a SAMS project name (e.g., 'state-model') instead of OpenCode's project ID
-    // should correctly return empty — this is the symptom of the bug
-    const results = sessionList(sessionDb, {}, 'state-model');
-    expect(results.length).toBe(0);
+  test('a near-prefix sibling or a descendant of the directory is not the directory', () => {
+    expect(sessionList(sessionDb, {}, { ownership: testOwnership(`${PROJECT_DIRS.MAIN}x`), ownIds: [] }).length).toBe(0);
+    expect(sessionList(sessionDb, {}, { ownership: testOwnership(join(PROJECT_DIRS.MAIN, 'child')), ownIds: [] }).length).toBe(0);
   });
 
-  test('null projectId returns all sessions (no scoping)', () => {
-    const results = sessionList(sessionDb, {}, null);
-    expect(results.length).toBe(4);
+  test('own-certified ids present in the store are listed even after their directory changed', () => {
+    // Directory evidence alone would exclude S1 from OTHER; its certificate in OTHER's database keeps it.
+    const scope = { ownership: testOwnership(PROJECT_DIRS.OTHER), ownIds: [SESSION_IDS.S1, 'ses_not_in_this_store'] };
+    expect(sessionList(sessionDb, {}, scope).map(r => r.session_id)).toEqual([SESSION_IDS.S1]);
   });
 
-  test('undefined projectId returns all sessions (no scoping)', () => {
-    const results = sessionList(sessionDb, {});
-    expect(results.length).toBe(4);
+  test('null or undefined scope is the explicit all-host listing', () => {
+    expect(sessionList(sessionDb, {}, null).length).toBe(4);
+    expect(sessionList(sessionDb, {}).length).toBe(4);
+  });
+
+  test('directory scope respects limit after validation', () => {
+    const results = sessionList(sessionDb, { limit: 2 }, { ownership: testOwnership(), ownIds: [] });
+    expect(results.map(r => r.session_id)).toEqual([SESSION_IDS.S4, SESSION_IDS.S3]);
+  });
+
+  // The G-E measurement on a real store found this: a scoped list that stops at its limit left a
+  // cached statement mid-iteration, and the next identical call failed with SQLITE_MISUSE.
+  test('a scoped list that stops at its limit can be repeated (no statement left mid-iteration)', () => {
+    const scope = { ownership: testOwnership(), ownIds: [] };
+    for (let i = 0; i < 3; i++) {
+      expect(sessionList(sessionDb, { limit: 1 }, scope).map(r => r.session_id)).toEqual([SESSION_IDS.S4]);
+    }
+    expect(sessionList(sessionDb, { limit: 50 }, scope)).toHaveLength(4);
   });
 
   test('project scoping combines with date filtering', () => {
-    const results = sessionList(sessionDb, { from_date: '2026-01-16' }, PROJECT_IDS.MAIN);
+    const results = sessionList(sessionDb, { from_date: '2026-01-16' }, { ownership: testOwnership(), ownIds: [] });
     expect(results.length).toBe(3); // S2, S3, S4 (excludes S1 before Jan 16)
     const ids = results.map(r => r.session_id);
     expect(ids).toContain(SESSION_IDS.S2);
@@ -943,13 +960,26 @@ describe('session_search (basic)', () => {
         VALUES (${i}, 'ses_limit', ${i - 1}, 0, 'authentication tokens JWT security testing entry ${i}')
       `);
     }
+    testSamsDb.exec(SESSION_INDEX_DIRECTORIES_DDL);
+    certifyTestSessions(testSamsDb, ['ses_limit']);
 
     const results = await sessionSearch(sessionDb, testSamsDb, null, {
       query: 'authentication',
       limit: 2,
     });
-    expect(results.length).toBeLessThanOrEqual(2);
+    expect(results.length).toBe(2);
     testSamsDb.close();
+  });
+
+  test('CP-stm-094 E4: a missing ownership catalog is an error, never an unscoped search', async () => {
+    const bare = new Database(':memory:');
+    ensureSessionFTS(bare);
+    await expect(sessionSearch(sessionDb, bare, null, { query: 'authentication' }))
+      .rejects.toThrow(/Session ownership catalog missing/);
+    bare.exec('CREATE TABLE session_index_directories (session_id TEXT PRIMARY KEY, directory_key TEXT) STRICT');
+    await expect(sessionSearch(sessionDb, bare, null, { query: 'authentication' }))
+      .rejects.toThrow(/Session ownership catalog incompatible/);
+    bare.close();
   });
 });
 

@@ -57,6 +57,7 @@ import {
   seedOpenCodeData,
   PROJECT_PATHS,
   SESSION_IDS,
+  certifyTestSessions,
 } from '../session/session-test-helpers.js';
 import { Database } from 'bun:sqlite';
 import { mkdirSync, rmSync } from 'node:fs';
@@ -115,6 +116,7 @@ function seedSessionIndex(db: Database): void {
       VALUES (?, ?, ?, 0, ?)
     `).run(row.id, row.session, row.index, row.content);
   }
+  certifyTestSessions(db, [SESSION_IDS.S1]); // CP-stm-094 E: an own session
 }
 
 interface Rig { tools: Tools; close(): void }

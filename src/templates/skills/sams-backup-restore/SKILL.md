@@ -4,7 +4,7 @@ description: "SAMS backup status, recovery procedures, and restores. Load when a
 ---
 
 # SAMS Backup & Recovery
-Edited by: Partner-Opus 2026-10-19T18:08-05:00 — CP-stm-086 B1: after a restore, startup re-creates the session- and file-index tables before the migrations (replacing or deferring a retained vector table) and rebuilds both indexes; an older backup with retained vector tables needs a window with sqlite-vec to start (B-F03); what sams_status shows; close every window first.
+Edited by: Partner-Opus 2026-10-24T19:21-05:00 — Build N composition: CP-stm-086 B1 (after a restore, startup re-creates the session- and file-index tables before the migrations and rebuilds both indexes; an older backup with retained vector tables needs a window with sqlite-vec to start (B-F03)); CP-stm-094 C and E (federation backups and restores use the one selected workspace (--federation-root); misplaced-backup inventory before relocation; the session ownership catalog is kept in backups).
 
 ## Purpose
 
@@ -68,10 +68,12 @@ sams-backup-000086-20260422.db      # session 86, April 22 2026 [legacy uncompre
 
 ### Federation backups
 
-Federation backups are at `{DTD_ROOT}/.sams/backups/`:
+Federation backups are at `{selected_workspace_root}/.sams/backups/`, beside the federation database selected by that window. A nearer marker does not redirect them:
 ```
 federation-backup-20260418T143022.db.br
 ```
+
+**Misplaced older backups (CP-stm-094 C)**: before CP-stm-094, a window could write federation backups to the nearest `.sams/backups` above its project instead of its selected workspace. Before relocating or deleting any such files, inventory the named folders (path, name, size, modification time) and protect them; location or name alone does not prove which federation a file came from. SAMS never moves, merges or rotates files in a folder other than the selected one. Copying or staging an old backup in the correct workspace for an explicit restore is separately approved, manifest-bound operator work, never an overwrite by file name.
 
 Federation metadata is in `user_preferences` table:
 ```sql
@@ -105,9 +107,10 @@ Pattern: `sams-backup-{SESSION_INDEX}-{YYYYMMDD}.db.br`
 | `delegation_events` | `vec_project_files` |
 | `state_edges` | `vec_session_messages` |
 | `state_history` | |
+| `session_index_directories` (session ownership and source; CP-stm-094 E) | |
 | `search_observations` + `search_observation_meta`; `search_cov_state` disable intent and the word-match hooks | `search_cov_term`/`search_cov_posting` contents (generated word coverage; the copy marks every entry pending in `search_cov_dirty`) |
 
-**After restore**: State entry keyword search (FTS5) works immediately. Word coverage stays exact but slower (uncached) until rebuilt. The owning Principal uses the approved release's external `bun --no-env-file run scripts/apply-migrations.ts` with the required database/project/version/UUID guards: `--build-search-coverage`, then `--verify-search-coverage` (READY), confirming with sams_status. A backup older than the word-match index gains it only through a writable migration (run the guarded migration first); a stamped partial or incompatible index needs separately approved `--reinstall-search-coverage`. These steps grant no authority: data-only permission does not cover reinstall, and retained disabled intent needs separately authorized `--reactivate-search-coverage`. Preserve unique observations; startup and tools never full-build or reinstall. Session and file search recover as re-indexing progresses; state semantic recovery follows the backfill scope below. Completion time depends on corpus size and provider availability.
+**After restore**: State entry keyword search (FTS5) works immediately. Word coverage stays exact but slower (uncached) until rebuilt. The owning Principal uses the approved release's external `bun --no-env-file run scripts/apply-migrations.ts` with the required database/project/version/UUID guards: `--build-search-coverage`, then `--verify-search-coverage` (READY), confirming with sams_status. A backup older than the word-match index gains it only through a writable migration (run the guarded migration first); a stamped partial or incompatible index needs separately approved `--reinstall-search-coverage`. These steps grant no authority: data-only permission does not cover reinstall, and retained disabled intent needs separately authorized `--reactivate-search-coverage`. Preserve unique observations; startup and tools never full-build or reinstall. Session and file search recover as re-indexing progresses; restored own sessions continue under the kept ownership catalog, including history from before a project move. State semantic recovery follows the backfill scope below. Completion time depends on corpus size and provider availability.
 
 ---
 
@@ -115,8 +118,8 @@ Pattern: `sams-backup-{SESSION_INDEX}-{YYYYMMDD}.db.br`
 
 ### Prerequisites
 
-1. **Close ALL OpenCode sessions** using this project
-2. Identify the correct backup to restore
+1. **Close ALL OpenCode sessions** using this project (for `federation.db`: every window that uses that workspace)
+2. Identify the correct backup to restore (for `federation.db`, in the backups folder of the workspace you name with `--federation-root`; the script prints the target and folder it uses)
 3. The restore script handles everything else (including decompression of `.db.br` files)
 
 ### Restore Script
@@ -134,8 +137,12 @@ bun run sams/scripts/restore-backup.ts --backup sams-backup-000142-20260418.db.b
 # Restore with custom project path
 bun run sams/scripts/restore-backup.ts --project /path/to/project --backup sams-backup-000142-20260418.db.br
 
-# Restore federation.db
-bun run sams/scripts/restore-backup.ts --federation --backup federation-backup-20260418.db.br
+# Federation: name the one workspace explicitly (required for list, verify and restore)
+bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --list
+bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --verify federation-backup-20260418.db.br
+
+# Restore federation.db (an existing federation database only; close every window using that workspace)
+bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --backup federation-backup-20260418.db.br
 
 # Restore legacy uncompressed backup (still supported)
 bun run sams/scripts/restore-backup.ts --backup sams-backup-000086-20260422.db

@@ -26,7 +26,7 @@ import { createOwnerToken } from '../../src/core/single-flight-registry.js';
 import { isStoredNotice } from '../../src/session/notice-marker.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { EMBEDDING_DIMENSIONS } from '../../src/constants.js';
-import { createOpenCodeTestDb, ensureSessionFTS, PROJECT_IDS } from './session-test-helpers.js';
+import { createOpenCodeTestDb, ensureSessionFTS, PROJECT_IDS, testOwnership } from './session-test-helpers.js';
 
 const MIB = 1_048_576;
 const SESSION = 'ses_big';
@@ -148,7 +148,7 @@ describe('CP-stm-086 audit round - oversized message rows', () => {
     insertRawMessage(sessionDb, 'msg_small_2', 1_003, JSON.stringify({ role: 'assistant' }), 'small assistant text');
 
     const runner = createSessionIndexRunner({
-      samsDb, sessionDb, dbPath: uniqueDbPath(), projectId: PROJECT_IDS.MAIN, vecAvailable: false,
+      samsDb, sessionDb, dbPath: uniqueDbPath(), ownership: testOwnership(), vecAvailable: false,
       embeddingProvider: null, owner: createOwnerToken('oversized'), signal: new AbortController().signal,
     });
     const largest = await largestJsonParse(async () => {
@@ -180,10 +180,10 @@ describe('CP-stm-086 audit round - oversized message rows', () => {
 
     const seen: Array<{ id: string; inTransaction: boolean }> = [];
     const onOversizedRead = (read: { message_id: string }) => seen.push({ id: read.message_id, inTransaction: samsDb.inTransaction });
-    const page = fetchSessionBatchPage({ sessionDb, samsDb, projectId: PROJECT_IDS.MAIN, limit: 10 });
+    const page = fetchSessionBatchPage({ sessionDb, samsDb, ownership: testOwnership(), limit: 10 });
     expect(page.candidates.length).toBe(3);
 
-    const options = { sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN, page, onOversizedRead };
+    const options = { sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, ownership: testOwnership(), page, onOversizedRead };
     const first = indexSessionPageSync(options);
     // 97073fb read msg_b inside the first transaction (consumed 3).
     expect(first.consumed).toBe(1);
@@ -198,7 +198,7 @@ describe('CP-stm-086 audit round - oversized message rows', () => {
   test('V1: a message already indexed when its row grew is skipped without reading its row or parts (CONTROL: unindexed, it is read)', async () => {
     insertRawMessage(sessionDb, 'msg_grow', 1_000, JSON.stringify({ role: 'user' }), 'indexed before it grew');
     // Real time indexes the user message while its row is small...
-    expect(await indexSessionPart({
+    expect(await indexSessionPart({ ownership: testOwnership(), 
       samsDb, sessionDb, embeddingProvider: null, vecAvailable: false,
       part: { id: 'part_msg_grow', sessionID: SESSION, messageID: 'msg_grow', type: 'text', text: 'indexed before it grew', time: { start: 1_000 } },
     })).toBe(1);
@@ -208,7 +208,7 @@ describe('CP-stm-086 audit round - oversized message rows', () => {
     const run = async () => {
       const log: string[] = [];
       const runner = createSessionIndexRunner({
-        samsDb, sessionDb: recording(sessionDb, log), dbPath: uniqueDbPath(), projectId: PROJECT_IDS.MAIN, vecAvailable: false,
+        samsDb, sessionDb: recording(sessionDb, log), dbPath: uniqueDbPath(), ownership: testOwnership(), vecAvailable: false,
         embeddingProvider: null, owner: createOwnerToken('grown'), signal: new AbortController().signal,
       });
       const largest = await largestJsonParse(async () => {
@@ -242,7 +242,7 @@ describe('CP-stm-086 audit round - oversized message rows', () => {
     insertRawMessage(sessionDb, 'msg_rt_big', 2_000, oversizedData('user', 1.5 * MIB), 'real-time oversized text');
     let indexed = 0;
     const largest = await largestJsonParse(async () => {
-      indexed = await indexSessionPart({
+      indexed = await indexSessionPart({ ownership: testOwnership(), 
         samsDb, sessionDb, embeddingProvider: null, vecAvailable: false,
         part: { id: 'part_msg_rt_big', sessionID: SESSION, messageID: 'msg_rt_big', type: 'text', text: 'real-time oversized text', time: { start: 2_000 } },
       });
@@ -271,7 +271,7 @@ describe('CP-stm-086 audit round - oversized message rows', () => {
     }).map(c => c.text);
 
     const runner = createSessionIndexRunner({
-      samsDb, sessionDb, dbPath: uniqueDbPath(), projectId: PROJECT_IDS.MAIN, vecAvailable: false,
+      samsDb, sessionDb, dbPath: uniqueDbPath(), ownership: testOwnership(), vecAvailable: false,
       embeddingProvider: null, owner: createOwnerToken('classify'), signal: new AbortController().signal,
     });
     expect(runner.start('startup')).toBe('background_started');
@@ -337,20 +337,20 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 audit round - vector presence from t
     ensureSessionFTS(samsDb);
     const part = { id: 'part_msg_v', sessionID: SESSION, messageID: 'msg_v', type: 'text', text: 'vector presence text', time: { start: 1_000 } };
     try {
-      expect(await indexSessionPart({ samsDb, sessionDb, embeddingProvider: null, vecAvailable: true, part })).toBe(1);
+      expect(await indexSessionPart({ ownership: testOwnership(), samsDb, sessionDb, embeddingProvider: null, vecAvailable: true, part })).toBe(1);
       const id = samsDb.query<{ id: number }, []>('SELECT id FROM session_message_embeddings').get()!.id;
       samsDb.prepare('INSERT INTO vec_session_messages (rowid, content_embedding) VALUES (?, ?)').run(id, vector(3));
       samsDb.prepare("UPDATE session_message_embeddings SET embedding_status = 'complete' WHERE id = ?").run(id);
 
       const log: string[] = [];
-      expect(await indexSessionPart({ samsDb: recording(samsDb, log), sessionDb, embeddingProvider: null, vecAvailable: true, part })).toBe(0);
+      expect(await indexSessionPart({ ownership: testOwnership(), samsDb: recording(samsDb, log), sessionDb, embeddingProvider: null, vecAvailable: true, part })).toBe(0);
       // 97073fb read the vec0 table itself here.
       expect(log.some(sql => sql.includes('vec_session_messages_rowids'))).toBe(true);
       expect(log.some(sql => /FROM vec_session_messages WHERE rowid/.test(sql))).toBe(false);
 
       // A missing vector is still found: the message is re-queued.
       samsDb.prepare('DELETE FROM vec_session_messages WHERE rowid = ?').run(id);
-      expect(await indexSessionPart({ samsDb, sessionDb, embeddingProvider: null, vecAvailable: true, part })).toBe(1);
+      expect(await indexSessionPart({ ownership: testOwnership(), samsDb, sessionDb, embeddingProvider: null, vecAvailable: true, part })).toBe(1);
     } finally {
       sessionDb.close();
       cleanupDb(samsDb);

@@ -2,6 +2,14 @@
 
 SAMS is installed, but this setup layer does not establish project adoption or authorize normal state payloads. Complete configuration without inferring lifecycle authority from database, config, or file presence.
 
+Subagents return setup needs to their caller; the primary director handles installation choices.
+
+### Federation — an installation choice
+
+Federation enables cross-project search and shared coordination while each project keeps its own state. During this installation setup, inspect `sams_status`'s federation result. If it is unconfigured, offer one choice in this conversation: approve a grouping workspace, choose another existing workspace, or set `federation_root: null` for isolation. Show which config file would change and obtain consent before writing. If the user defers, leave the key unset and do not repeat the question in this conversation; completing the other installation settings ends this setup layer. Do not reopen it merely because another project has not been adopted.
+
+A selected marker/config/environment or explicit isolation needs no question. An unavailable explicit selection needs correction or remounting, not another group chosen silently. Federation can be configured later on request; verify approved changes after restarting. No federation choice establishes project adoption.
+
 ### `state_update_agents` — Who helps gather state data?
 
 This setting controls which agents receive state-update instructions — persistence triggers, data gathering guidance, and SAMS skill loading directives for preparing state data to send to state-manager.

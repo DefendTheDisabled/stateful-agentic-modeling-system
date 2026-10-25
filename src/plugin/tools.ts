@@ -91,6 +91,7 @@ import { computeObservedRevision } from '../injection/revision.js';
 import { SAMS_SQL_MAINTENANCE_PERMISSION, SEARCH_RANKING_FAMILY } from '../constants.js';
 import { rateRetrieval } from '../read/feedback.js';
 import { getStatus } from '../read/status.js';
+import { listOwnershipSource, type FederationRuntime } from './federation-selection.js';
 import {
   VersionConflictError,
   EntrySupersededError,
@@ -104,13 +105,14 @@ import { executeFileSearchAsync } from '../files/search.js';
 import {
   resolveOpenCodeProjectId,
   resolveProjectFilter,
-  buildProjectNameMap,
+  buildSessionListScope,
   sessionList,
   sessionRead,
   sessionSearch,
   sessionSearchWithProject,
   sessionInfo,
 } from '../session/session-access.js';
+import { ProjectLabeler, type SessionOwnership } from '../session/session-directory.js';
 import type { SessionManager } from './session.js';
 import type { SamsConfig } from './config.js';
 import { annotateStale } from './liveness.js';
@@ -128,8 +130,16 @@ export interface ToolRegistrationDeps {
   sessionManager: SessionManager;
   federationDb: Database | null;
   federationReadDb?: Database | null;
+  /** CP-stm-094 A: live federation facts (by reference) for sams_status; omitted by test builders. */
+  federation?: FederationRuntime;
   projectPath: string;
   sessionDb: Database | null;
+  /**
+   * CP-stm-094 E4 (audit M-E4): the indexer's session-ownership object. Current-project
+   * `session_list` uses it, so listing and indexing take one tenure decision. Omitted by test
+   * builders, which then get an object built with the runtime rule below.
+   */
+  sessionOwnership?: SessionOwnership | null;
   /** Whether sqlite-vec extension is available (gates vec0 search) */
   vecAvailable?: boolean;
   /**
@@ -1025,7 +1035,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
 
   // ─── Read Tools (all non-excluded agents) ──────────────────
   tools.sams_status = {
-    description: "Inspect SAMS's recorded integrity and progress for this project or named registered projects: entries by embedding status and how many marked complete lack a stored vector, how many carry a session number ahead of the project's session count, the last recorded maintenance run and what it skipped, session-index cursors, status counts and the last run's outcome and write/claim failures, and cross-project notification counts. For this project only, it also reports this process's recorded embedding-service condition and session-pipeline status, not other running instances'. Read-only; lists anomalies found. An unreadable vector table gives an unknown count, not zero. A missing or unreadable session-index run record is unknown, not evidence of health. For cleanup-only runs or an embedding drain that did not run, indexing health is not established and undrained fields say 'not run'. These checks do not certify search completeness, index freshness or notification delivery. Also reports observed word-match-index mode (ready, degraded, needs-build, disabled, not-used-by-this-release or unknown), pending-row counts, retained search/fetch size against its 1 GB review point and degraded reads/record-write losses known to this process. Unavailable figures are unknown, not zero. It also lists curation candidates per project (entries awaiting a summary, oversized entries, groups identical after ignoring dates and whitespace, fragment clusters, entries merged three or more times), up to ten each with counts; candidates are for review, not defects. Long entries in exact sections project-identity, project-status and standing-decisions are counted separately as long_by_design, not listed as oversized candidates. Each project's curation report also gives its sampled session-start fit (start_fit): whether recent starts showed model entries as summary lines for lack of room, the latest sample and its condition tag, and the current start-fit assessments and whether one covers it. Samples are compositions on observed start days, not every start; 'no record' means nothing has been sampled, not that the start fits.",
+    description: "Inspect SAMS's recorded integrity and progress for this project or named registered projects: entries by embedding status and how many marked complete lack a stored vector, how many carry a session number ahead of the project's session count, the last recorded maintenance run and what it skipped, session-index cursors, status counts and the last run's outcome and write/claim failures, and cross-project notification counts. For this project only, it also reports the selected federation, this project's registration or their failure, this process's recorded embedding-service condition and session-pipeline status, not other running instances'. Read-only; lists anomalies found. An unreadable vector table gives an unknown count, not zero. A missing or unreadable session-index run record is unknown, not evidence of health. For cleanup-only runs or an embedding drain that did not run, indexing health is not established and undrained fields say 'not run'. These checks do not certify search completeness, index freshness or notification delivery. Also reports observed word-match-index mode (ready, degraded, needs-build, disabled, not-used-by-this-release or unknown), pending-row counts, retained search/fetch size against its 1 GB review point and degraded reads/record-write losses known to this process. Unavailable figures are unknown, not zero. It also lists curation candidates per project (entries awaiting a summary, oversized entries, groups identical after ignoring dates and whitespace, fragment clusters, entries merged three or more times), up to ten each with counts; candidates are for review, not defects. Long entries in exact sections project-identity, project-status and standing-decisions are counted separately as long_by_design, not listed as oversized candidates. Each project's curation report also gives its sampled session-start fit (start_fit): whether recent starts showed model entries as summary lines for lack of room, the latest sample and its condition tag, and the current start-fit assessments and whether one covers it. Samples are compositions on observed start days, not every start; 'no record' means nothing has been sampled, not that the start fits.",
     args: { projects: z.array(z.string()).optional().describe('Registered project names or UUIDs to report on; omit for this project only.') },
     execute: async args => {
       try { return JSON.stringify(await getStatus(deps, args)); }
@@ -1224,23 +1234,22 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         }
 
         if (resolved.scope === 'all') {
-          // Fan-out: list all sessions across projects, annotate with project names
-          const projectNameMap = buildProjectNameMap(deps.federationDb, deps.sessionDb);
-          const result = sessionList(deps.sessionDb, params, null, { projectNameMap });
+          // Fan-out: list all sessions across projects. CP-stm-094 E4: each is labelled by its own
+          // directory and recorded tenure; unknown history stays unlabelled.
+          const labeler = deps.federationDb ? new ProjectLabeler(deps.federationDb) : null;
+          const result = sessionList(deps.sessionDb, params, null, { labeler });
           return JSON.stringify(annotateStale(deps.sessionPipeline, result));
         }
 
-        // current or single scope — MUST check for null opencodeProjectId
-        if (resolved.opencodeProjectId === null) {
-          return JSON.stringify({
-            error: `Could not resolve project '${resolved.projectName}' in OpenCode database. The project may not have been opened in OpenCode.`,
-          });
-        }
+        // current or single scope — CP-stm-094 E4: the target's directory (tenure-checked) union its
+        // own-certified ids present in this host store; never an unscoped fallback.
+        const scope = buildSessionListScope(resolved, deps.sessionDb, deps.db, deps.federationDb, listOwnershipSource(deps));
+        if ('error' in scope) return JSON.stringify({ error: scope.error });
 
         const result = sessionList(
           deps.sessionDb,
           params,
-          resolved.opencodeProjectId,
+          scope,
           { projectName: resolved.projectName },
         );
         return JSON.stringify(annotateStale(deps.sessionPipeline, result));
@@ -1321,15 +1330,13 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         if (params.session_id && hits.length === 0) {
           let notice = `No indexed content found for session ${params.session_id}. The session may exist but its content has not been indexed yet.`;
           if (resolved.scope === 'current' && deps.federationDb) {
-            const session = deps.sessionDb.query<{ directory: string }, [string]>(
-              'SELECT directory FROM session WHERE id = ?',
+            // CP-stm-094 E4: the session's own directory and recorded tenure name its project.
+            const session = deps.sessionDb.query<{ directory: string | null; time_created: number | null }, [string]>(
+              'SELECT directory, time_created FROM session WHERE id = ?',
             ).get(params.session_id);
-            if (session && deps.federationDb) {
-              const normalized = session.directory.replace(/\\/g, '/');
-              const project = deps.federationDb.query<{ id: string; name: string }, [string, string]>(
-                "SELECT id, name FROM projects WHERE active = 1 AND (path = ? OR REPLACE(path, '\\', '/') = ?)",
-              ).get(session.directory, normalized);
-              if (project && project.id !== projectUuid) notice = `No indexed content for session ${params.session_id} in this project's index. The session belongs to project ${project.name}; search with project:'${project.name}'.`;
+            if (session) {
+              const project = new ProjectLabeler(deps.federationDb).label(session.directory, session.time_created);
+              if (project && project.uuid !== projectUuid) notice = `No indexed content for session ${params.session_id} in this project's index. The session belongs to project ${project.name}; search with project:'${project.name}'.`;
             }
           }
           return JSON.stringify(annotateStale(deps.sessionPipeline, withSemanticUnavailable({

@@ -275,7 +275,11 @@ export function determineAgentLayers(
       excluded: false,
       base: false,
       stateUpdate: false,
-      setupPrompt: false,
+      // CP-stm-094 B: the existing installation setup reaches the initial pre-adoption path
+      // (exact `not_started`, unconfigured installation settings) so its federation choice is
+      // reachable. Other non-adopted statuses keep lifecycle-only diagnosis; no payload
+      // authority changes, and completing `state_update_agents` ends the layer as before.
+      setupPrompt: migrationStatus === 'not_started' && config.kind === 'unconfigured' && !isStateManager(agentName),
       onboarding: true,
     };
   }
@@ -314,7 +318,7 @@ try {
   });
   BASE_INSTRUCTIONS = "[SAMS] Session-start state (<sams:state>) and activation notices (<sams:activation>) are message text, not tool outputs. Compressing a stored <sams:state> block or notice does not cause SAMS to send it again; current state remains available through sams_search and sams_get_state. Results from sams_search and sams_get_state are ordinary tool outputs; manage each by its value to the work ahead, not by its SAMS origin; identified state can be retrieved again when needed.";
   STATE_UPDATE_INSTRUCTIONS = '[SAMS State Updates] Load /sams-state-update before tasking state-manager. Task state-manager after major decisions, working-model changes, before delegation, approaching compaction.';
-  SETUP_INSTRUCTIONS = '[SAMS Setup] SAMS plugin is installed but state_update_agents is not configured. Discuss with user which agents should help with state updates.';
+  SETUP_INSTRUCTIONS = '[SAMS Setup] state_update_agents is not configured. The primary director discusses state-update agents and, if sams_status reports an unconfigured federation, offers one consent-based federation choice with this installation setup. Valid selections or isolation need no question; unavailable selections need repair, not silent fallback. Subagents return setup needs to their caller. Configuration and restart do not establish project adoption.';
 }
 
 /**

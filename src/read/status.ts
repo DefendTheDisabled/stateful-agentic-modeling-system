@@ -1,11 +1,16 @@
 /** CP-stm-084: on-demand integrity/curation observations, with no repair or consumption. */
 import type { Database } from 'bun:sqlite';
-import type { EmbeddingProvider, StatusInput, ProjectStatusReport, SessionIndexRunHealth } from '../types.js';
+import type { EmbeddingProvider, StatusInput, ProjectStatusReport, SessionIndexRunHealth, SessionScopeStatus } from '../types.js';
+import { catalogShape, getOnce } from '../session/session-directory.js';
+import { countUnclassifiedSessions, readScopeProgress } from '../session/session-classification.js';
 import { ENTRY_TYPES } from '../types.js';
 import { MAINTENANCE_INTERVAL } from '../constants.js';
 import { startFitStatus } from '../injection/start-fit.js';
 import { getEmbeddingAvailability } from '../core/embedding-health.js';
-import { resolveRegisteredReadProject, openRegisteredReadDb, type RegisteredReadProject } from '../core/federation.js';
+import {
+  resolveRegisteredReadProject, openRegisteredReadDb, ownFederationBinding, federationLedgerSummary, type RegisteredReadProject,
+} from '../core/federation.js';
+import { describeFederationRuntime, type FederationRuntime } from '../plugin/federation-selection.js';
 import { getMaintenanceCandidates } from '../lifecycle/maintenance.js';
 import { STATE_ENTRY_MISSING_VECTOR_SQL } from '../lifecycle/state-entry-backfill.js';
 import type { SessionPipelineState } from '../plugin/liveness.js';
@@ -20,6 +25,8 @@ export interface StatusDeps {
   readDb: Database;
   federationDb: Database | null;
   federationReadDb?: Database | null;
+  /** CP-stm-094 A: live federation facts, held by reference (never a copied snapshot). */
+  federation?: FederationRuntime;
   projectPath: string;
   embeddingProvider: EmbeddingProvider | null;
   sessionPipeline?: SessionPipelineState;
@@ -30,6 +37,8 @@ const active = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 // Maintenance records these skip/deferral outcomes in tasks_run, not just tasks_skipped.
 const sessionBackfillSkipMarkers = new Set([
   'session_indexing_backfill:skipped_v2_suspected',
+  'session_indexing_backfill:skipped_no_session_scope',
+  // Recorded by pre-CP-stm-094 windows sharing this database; still a skip.
   'session_indexing_backfill:skipped_no_project_id',
   'session_indexing_backfill:deferred_state_queue',
   'session_indexing_backfill:skipped_no_session_db',
@@ -208,6 +217,42 @@ export async function getStatus(deps: StatusDeps, input: StatusInput): Promise<{
   return { projects };
 }
 
+/**
+ * CP-stm-094 E3/E5: the session-history scope of this database - own (certified), withheld
+ * (classified, not admitted), source-absent legacy (awaiting the one-time census-bound plan) and
+ * unclassified indexed sessions, plus the recorded classification progress. Counts only: no
+ * store addresses. A read failure is `unknown`, never zero.
+ */
+function sessionScopeStatus(db: Database, anomalies: string[]): SessionScopeStatus {
+  try {
+    const shape = catalogShape(db);
+    if (shape !== 'present') {
+      anomalies.push(`Session ownership catalog ${shape}: session list/search scope unavailable for this project`);
+      return { catalog: shape };
+    }
+    const counts = getOnce<{ own: number; withheld: number; source_absent: number }>(db, `
+      SELECT
+        (SELECT COUNT(*) FROM session_index_directories WHERE directory_key IS NOT NULL) AS own,
+        (SELECT COUNT(*) FROM session_index_directories WHERE directory_key IS NULL AND source_key IS NOT NULL) AS withheld,
+        (SELECT COUNT(*) FROM session_index_directories WHERE directory_key IS NULL AND source_key IS NULL) AS source_absent`)!;
+    const unclassified = countUnclassifiedSessions(db);
+    let progress: Record<string, unknown> | 'no record' | 'unknown';
+    try {
+      const recorded = readScopeProgress(db);
+      progress = recorded ? { ...recorded } : 'no record';
+    } catch {
+      progress = 'unknown';
+      anomalies.push('Session scope classification record unreadable');
+    }
+    return {
+      catalog: 'present', own_sessions: counts.own, withheld_sessions: counts.withheld,
+      source_absent_legacy_sessions: counts.source_absent, unclassified_sessions: unclassified, progress,
+    };
+  } catch (error) {
+    return { catalog: 'unknown', error: message(error) };
+  }
+}
+
 async function reportProject(db: Database, deps: StatusDeps, local: boolean, registry?: RegisteredReadProject, registryError?: string): Promise<ProjectStatusReport> {
   // Bun 1.3.14 close() finalizes only 20 cached query texts (remote status uses 17); growth past 20 needs explicit finalization.
   const rows = db.query<{ key: string; value: string; modified_at: string }, []>('SELECT key, value, modified_at FROM project_meta').all();
@@ -319,7 +364,7 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
       session_numbers_ahead: sessionNumbersAhead, ...(sessionNumbersError ? { session_numbers_error: sessionNumbersError } : {}) },
     maintenance, session_index: { session_embedding_cursor: value('session_embedding_cursor'),
       by_embedding_status: sessionCounts, last_run: lastRun,
-      last_full_run: lastFullRun },
+      last_full_run: lastFullRun, scope: sessionScopeStatus(db, anomalies) },
     index_tables_recreated: recreated,
     notifications, curation: await getMaintenanceCandidates(db), anomalies,
     search: searchStatus(db, local, anomalies),
@@ -336,6 +381,24 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
     report.session_pipeline = deps.sessionPipeline ? {
       ...deps.sessionPipeline, observation: 'Recorded process-local liveness latch, not current indexing health',
     } : 'unknown';
+    // CP-stm-094 A: the selected federation and this project's registration, with a live binding
+    // recheck first so a recovered or newly lost binding is reported as it is now.
+    if (deps.federation) {
+      ownFederationBinding(deps.federationDb);
+      report.federation = describeFederationRuntime(deps.federation);
+      const fed = deps.federation.current;
+      if (fed.state === 'unavailable') anomalies.push(`Federation connection unavailable: ${fed.reason}`);
+      else if (fed.state === 'selected' && fed.registration.binding !== 'active') {
+        anomalies.push(`Federation registration not confirmed (${fed.registration.binding}); own-registration-dependent mutations and federation-target SQL writes are refused`);
+      }
+      // CP-stm-094 D9: retained inactive registrations and legacy orphan associations, report-only.
+      if (fed.state === 'selected') {
+        const ledgerDb = deps.federationReadDb ?? deps.federationDb;
+        let ledger: ReturnType<typeof federationLedgerSummary> | 'unknown' = 'unknown';
+        try { if (ledgerDb) ledger = federationLedgerSummary(ledgerDb); } catch { ledger = 'unknown'; }
+        (report.federation as Record<string, unknown>).ledger = ledger;
+      }
+    } else report.federation = 'unknown';
   }
   // CP-stm-088 r3 D1: the start-fit record from the project_meta rows read above, and the current assessment entries;
   // entry IDs in display form when the project has a name.

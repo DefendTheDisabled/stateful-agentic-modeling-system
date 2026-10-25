@@ -28,7 +28,7 @@ import { searchFileProject } from '../../src/files/search.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import type { EmbeddingProvider } from '../../src/types.js';
 import { createTestDb, cleanupDb } from '../fixtures/test-helpers.js';
-import { createOpenCodeTestDb, seedOpenCodeData, PROJECT_IDS, SESSION_IDS } from '../session/session-test-helpers.js';
+import { createOpenCodeTestDb, seedOpenCodeData, PROJECT_IDS, SESSION_IDS, testOwnership } from '../session/session-test-helpers.js';
 
 const VEC_AVAILABLE = (() => {
   const probe = createTestDb();
@@ -92,7 +92,7 @@ async function backupOfWorkingProject(sourceRoot: string, sessionDbPath: string)
     expect(initializeProjectDatabase(source).migrationResult.success).toBe(true);
     if (vec) applyVecSchema(source);
     const runner = createSessionIndexRunner({
-      samsDb: source, sessionDb: oc, dbPath: sourcePath, projectId: PROJECT_IDS.MAIN, vecAvailable: vec,
+      samsDb: source, sessionDb: oc, dbPath: sourcePath, ownership: testOwnership(), vecAvailable: vec,
       embeddingProvider: null, owner: createOwnerToken('cp086-b1-source'), signal: new AbortController().signal,
     });
     expect(runner.start('startup')).toBe('background_started');

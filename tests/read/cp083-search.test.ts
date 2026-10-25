@@ -68,7 +68,7 @@ beforeEach(() => {
   for (const db of [home, a, b]) { applySchema(db); const loaded = loadExtensions(db).vecLoaded; vecAvailable &&= loaded; if (loaded) applyVecSchema(db); }
   meta(home, H, 'home-name', 31, 'home-stored-phase'); meta(a, A, 'a-name', 9); meta(b, B, 'b-name', 39);
   home.query("UPDATE project_meta SET value='home-display' WHERE key='project_id'").run();
-  fed = openFederation(join(root, 'fed')); registerProject(fed, H, homeRoot, 'home-registry'); registerProject(fed, A, aRoot, 'a-name'); registerProject(fed, B, bRoot, 'b-name');
+  mkdirSync(join(root, 'fed'), { recursive: true }); fed = openFederation(join(root, 'fed')); registerProject(fed, H, homeRoot, 'home-registry'); registerProject(fed, A, aRoot, 'a-name'); registerProject(fed, B, bRoot, 'b-name');
   fed.query("INSERT INTO project_groups(id,name) VALUES (1,'others'),(2,'with-home')").run();
   for (const [group, id] of [[1,A],[1,B],[2,H],[2,A]] as const) fed.query('INSERT INTO project_group_members(group_id,project_id) VALUES (?,?)').run(group, id);
   state(home,H,1); state(a,A,1); state(b,B,1); file(home,'home.md'); file(a,'a.md'); file(b,'b.md');
@@ -187,7 +187,7 @@ test('a home UUID that sorts after the targets stays first in all mode, while a 
   // beforeEach's home UUID sorts before both targets, so "home first" and "registry order" coincide there. This separate fixture
   // gives home the LAST registry ID, so the three orders are distinguishable.
   const LATE = 'c0830000-0000-4000-8000-0000000000ff';
-  const late = new Database(':memory:'), fedLate = openFederation(join(root,'fed-late'));
+  mkdirSync(join(root, 'fed-late'), { recursive: true }); const late = new Database(':memory:'), fedLate = openFederation(join(root,'fed-late'));
   try {
     applySchema(late); meta(late,LATE,'late-name',31); late.query("UPDATE project_meta SET value='home-display' WHERE key='project_id'").run();
     state(late,LATE,1); file(late,'late.md');

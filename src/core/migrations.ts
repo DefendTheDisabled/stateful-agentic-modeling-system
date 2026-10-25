@@ -15,7 +15,13 @@ import {
   SESSION_AGENTS_INDEX_DDL,
   SESSION_AGENTS_ROLE_CONSTRAINT_NAME,
   VECTOR_ATTRIBUTION_DDL,
+  SESSION_INDEX_DIRECTORIES_DDL,
+  SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION,
+  SESSION_INDEX_DIRECTORIES_MIGRATION_NAME,
+  SESSION_INDEX_PROGRESS_KEYS,
   applyInjectionLogCarrierSchema,
+  sessionScopeSlotConflictMessage,
+  sessionScopeSlotStamp,
   toStoredDdl,
 } from './schema.js';
 import { setPageSize, loadExtensions } from './database.js';
@@ -23,6 +29,7 @@ import { samsDebug } from './debug.js';
 import { SEARCH_RANKING_FAMILY } from '../constants.js';
 import { applySearchObservationSchema } from './search-observation-schema.js';
 import { installSearchCoverage } from './search-coverage-schema.js';
+import { referenceTableDefinition, storedTableDefinition } from './table-definition.js';
 
 interface Migration {
   version: number;
@@ -786,6 +793,28 @@ const MIGRATIONS: Migration[] = [
     name: CP087_COVERAGE_MIGRATION_NAME,
     apply: (db: Database) => { installSearchCoverage(db); },
   }] : []),
+  {
+    version: SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION,
+    name: SESSION_INDEX_DIRECTORIES_MIGRATION_NAME,
+    apply: (db: Database) => {
+      // CP-stm-094 E2/E3.5: the admitted-own/source catalog, then ONE reset of the session batch
+      // cursor (and its tie companion) and the run/full-run summaries for the changed domain.
+      // CREATE-ONLY for the table: no existing row is rewritten, no chunk/FTS/vector row is touched.
+      // The background run then classifies the indexed sessions and replays history through the
+      // already-indexed skip path (no re-embedding). On a fresh database CORE_DDL already holds
+      // the table and there is no cursor yet: a no-op.
+      db.exec(SESSION_INDEX_DIRECTORIES_DDL);
+      // Audit S-E1: CREATE IF NOT EXISTS keeps whatever table is already there. An existing table
+      // with another definition (not STRICT, no CHECK, other columns) refuses the migration -
+      // before the reset, so neither the stamp nor the cursor reset happens - rather than be used.
+      if (storedTableDefinition(db, 'session_index_directories')
+        !== referenceTableDefinition(SESSION_INDEX_DIRECTORIES_DDL, 'session_index_directories')) {
+        throw new Error('session_index_directories exists with an incompatible definition; migration 16 refused (no cursor reset, not stamped)');
+      }
+      const placeholders = SESSION_INDEX_PROGRESS_KEYS.map(() => '?').join(', ');
+      db.prepare(`DELETE FROM project_meta WHERE key IN (${placeholders})`).run(...SESSION_INDEX_PROGRESS_KEYS);
+    },
+  },
 ];
 
 /**
@@ -941,6 +970,17 @@ export function runMigrations(db: Database): MigrationResult {
   // migration and have the second re-apply it and then fail the primary-key insert (F-11).
   const startVersion = getCurrentVersion(db);
   const pendingMigrations = MIGRATIONS.filter(m => m.version > startVersion);
+
+  // CP-stm-094 E (2026-10-21, after the CP-093 C1 slot-16 collision): the pending list is chosen
+  // by version only, so a database stamped 16 by another migration - and therefore past it - would
+  // never reach rule 4 below and would pass as having run E's catalog migration. That slot is
+  // bound to its name here, whatever the max version: a foreign stamp refuses the run (typed, no
+  // application), exactly as rule 4 does for a pending slot.
+  // The message names the owner and the safe recovery (audit S-E3), shared with B1's refusal.
+  const sessionScopeSlot = sessionScopeSlotStamp(db);
+  if (sessionScopeSlot && sessionScopeSlot.name !== SESSION_INDEX_DIRECTORIES_MIGRATION_NAME) {
+    return { applied, current_version: startVersion, success: false, error: sessionScopeSlotConflictMessage(sessionScopeSlot) };
+  }
 
   for (const migration of pendingMigrations) {
     let inTransaction = false;

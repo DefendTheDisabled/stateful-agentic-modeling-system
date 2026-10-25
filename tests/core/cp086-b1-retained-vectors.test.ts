@@ -21,7 +21,7 @@ import { indexSessionPart } from '../../src/session/session-embeddings.js';
 import { sessionSearch } from '../../src/session/session-access.js';
 import { processFile, backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../../src/files/indexer.js';
 import { searchFileProject } from '../../src/files/search.js';
-import { createOpenCodeTestDb, PROJECT_IDS } from '../session/session-test-helpers.js';
+import { createOpenCodeTestDb, PROJECT_IDS, testOwnership } from '../session/session-test-helpers.js';
 import type { EmbeddingProvider } from '../../src/types.js';
 
 const VEC_AVAILABLE = (() => {
@@ -103,7 +103,7 @@ function openCode(): Database {
  */
 async function indexNewAndQueryOld(db: Database): Promise<{ sessionHits: number; fileHits: number; fileId: number }> {
   const oc = openCode();
-  expect(await indexSessionPart({
+  expect(await indexSessionPart({ ownership: testOwnership(), 
     samsDb: db, sessionDb: oc, embeddingProvider: null, vecAvailable: false,
     part: { id: 'prt_new', sessionID: 'ses_new', messageID: 'msg_new', type: 'text', text: NEW_SESSION_TEXT } as Parameters<typeof indexSessionPart>[0]['part'],
   })).toBe(1);
