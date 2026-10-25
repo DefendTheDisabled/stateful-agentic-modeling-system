@@ -5,7 +5,7 @@
  * I1: a database another build stamped at slot 17 keeps its session-index rows and progress cursor at startup; index
  *     reconstruction refuses the foreign stamp before it drops anything, as it does for slot 16.
  * I2: a repoint to the cited entry's actual current head is a repoint however long the chain; a target the bounded walk
- *     cannot place is 'unresolved', never 'wider'.
+ *     cannot place is unresolved only if it is a real, non-retired lineage member (v0.9.2, Confirmation 7).
  */
 import { describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
@@ -92,7 +92,7 @@ describe('CP-104 Confirmation 6 I2: successor evidence for the actual target', (
     }, 60_000);
   }
 
-  test('a completed walk proves absence; an exhausted one is unresolved, not wider', async () => {
+  test('a completed short walk proves absence and preserves repoint-only width', async () => {
     const db = fresh();
     const old = await create(db, 'Owner revision zero.', { type: 'decision' });
     const other = await create(db, 'An unrelated entry.', { type: 'decision' });
@@ -104,11 +104,8 @@ describe('CP-104 Confirmation 6 I2: successor evidence for the actual target', (
     const before = `Owned by ${NAME}:${num(old)}.`;
     expect(citationRepointOnly(before, `Owned by ${NAME}:${num(next)}.`, num(old), chain, forms, null)).toBe(1);
     expect(citationRepointOnly(before, `Owned by ${NAME}:${num(other)}.`, num(old), chain, forms, null)).toBeNull();
-    // A lookup that cannot place the target (a walk out of steps) leaves the repoint unresolved.
-    const exhausted = { has: () => null };
-    expect(citationRepointOnly(before, `Owned by ${NAME}:${num(other)}.`, num(old), exhausted, forms, null)).toBe('unresolved');
-    // Anything else changed is still not a repoint, whatever the lookup says.
-    expect(citationRepointOnly(before, `Owned only by ${NAME}:${num(other)}.`, num(old), exhausted, forms, null)).toBeNull();
+    // Actual exhausted-lineage and bad-target contrasts live in Confirmation 7; do not fake unknown off-lineage membership.
+    expect(citationRepointOnly(before, `Owned only by ${NAME}:${num(next)}.`, num(old), chain, forms, null)).toBeNull();
     db.close();
   });
 });

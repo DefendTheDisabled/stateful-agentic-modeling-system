@@ -16,7 +16,7 @@
  */
 import type { Database } from 'bun:sqlite';
 import { ownCitationPattern, ownProjectForms, type OwnProjectForms } from '../core/citations.js';
-import { findReplacement, findReplacements } from '../core/replacement.js';
+import { findReplacements } from '../core/replacement.js';
 import { FindingRefusedError } from '../errors.js';
 import { computeObservedRevision } from '../injection/revision.js';
 import { historyHasWriteId } from '../write/history.js';
@@ -29,7 +29,7 @@ import {
 export type Outcome = 'repaired' | 'no_change' | 'routed' | 'deferred' | 'owner_repaired' | 'owner_no_change';
 export type Diagnosis = 'stale_pointer' | 'historical' | 'matching' | 'content' | 'structural' | 'no_defect' | 'insufficient_evidence';
 export type Origin = 'request' | 'offer' | 'pass' | 'owner';
-/** `unresolved`: the write repointed a citation to an entry the bounded successor walk could not place (I2); not counted as wider. */
+/** `unresolved`: a real, non-retired lineage member beyond the bounded width check, not the current head; not wider. */
 export type WriteWidth = 'field' | 'span' | 'wider' | 'unresolved';
 export type Attribution = 'own' | 'caller' | 'director';
 
@@ -247,41 +247,41 @@ export function sentenceDiff(before: string, after: string): { removed: string[]
 const CHECKED_TIME = String.raw`\s*·?\s*checked\s+\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?`;
 const CHECKED_TAIL = new RegExp('^' + CHECKED_TIME, 'i');
 
-/** Whether an entry number is in a cited entry's replacement chain: true, false, or null when the bounded walk could not tell. */
+/** A permitted successor: true within the width allowance or at the head, null only for a later real lineage member. */
 export interface Successors { has(number: string): boolean | null }
 
-/** Chain steps one lookup may walk before it reports unresolved; each step is one indexed read. */
+/** Conservative positive width coverage, not a bound on the complete resolver's statement reads. */
 export const SUCCESSOR_WALK_STEPS = 256;
 
 /**
  * The replacement chain after `cited` (each supersession's or merge's successor in turn, as core/replacement.ts walks
- * it), asked about one target at a time. The current head comes from the core resolver, whose walk is complete and
- * cycle-safe, so the target the offer names is always placed; any other target is looked for by walking forward from
- * `cited`, at most SUCCESSOR_WALK_STEPS steps in all. A walk that ends (no successor, or a cycle) proves absence; one
- * that runs out of steps answers null — unresolved, never "not a successor" (Confirmation 6 I2).
+ * it). One complete, cycle-safe core walk supplies both the current head and membership evidence. Only its first
+ * SUCCESSOR_WALK_STEPS members and its current head are accepted as spans; a later non-retired member stays
+ * conservatively unresolved. Missing, deleted, inactive, retired and off-path targets are false, never unresolved:
+ * even another lineage reaching the same head is not this lineage (fix-confirmation M1).
+ *
+ * For N distinct successor rows and P source-address lookups, at most P + 1 + 2(N + 1) statement reads (including a
+ * terminal no-successor check); an ordinary N-hop supersession chain with a current head uses P + 1 + N. Target
+ * checks then use only this map. Path memory is O(N); query candidate buffers and scanning add fan-out cost. This
+ * removes the repeated full-suffix resolutions, not the complete resolver's length-dependent cost (S1).
  */
 export function successorChain(db: Database, forms: OwnProjectForms, cited: string): Successors {
-  const members = new Set<string>();
+  const members = new Map<string, number>();
   const start = entryByNumber(db, forms, cited);
-  const head = start ? findReplacement(db, start.id).current : null;
-  const headNumber = head ? entryNumber(head) : null;
-  let rowId: number | undefined = start?.id;
-  let ended = rowId === undefined;
   let steps = 0;
+  const head = start ? findReplacements(db, [start.id], {
+    onStep(row, continues) {
+      steps++;
+      if (row.invalid_at !== null && !continues) return; // A retired chain end is not a repair destination.
+      members.set(entryNumber(row.entry_id), steps);
+    },
+  }).get(start.id)?.current : null;
+  const headNumber = head ? entryNumber(head) : null;
   return {
     has(number: string): boolean | null {
-      if (number === headNumber || members.has(number)) return true;
-      while (!ended && steps < SUCCESSOR_WALK_STEPS) {
-        steps++;
-        const next = findReplacement(db, rowId!).immediate;
-        if (!next) { ended = true; break; }
-        const found = entryNumber(next.entry_id);
-        if (found === cited || members.has(found)) { ended = true; break; }
-        members.add(found);
-        rowId = next.id;
-        if (found === number) return true;
-      }
-      return ended ? false : null;
+      const position = members.get(number);
+      if (position === undefined) return false;
+      return number === headNumber || position <= SUCCESSOR_WALK_STEPS ? true : null;
     },
   };
 }
@@ -310,7 +310,7 @@ function maskChain(text: string, forms: OwnProjectForms): { canon: string; cites
  * one for one, by citations of entries in its replacement chain, each with its checked time free to change; nothing
  * else differs but whitespace. When `digest` is given, every replaced citation lies in the sentence with that digest.
  * Returns how many citations were replaced, or null when anything else changed. A removed citation is not a repoint.
- * Returns 'unresolved' when the only doubt is a target the bounded successor walk could not place (I2).
+ * Returns 'unresolved' only for a real, non-retired lineage target beyond the bounded width check, not the head.
  */
 export function citationRepointOnly(before: string, after: string, cited: string, chain: Successors,
   forms: OwnProjectForms, digest: string | null): number | null | 'unresolved' {
