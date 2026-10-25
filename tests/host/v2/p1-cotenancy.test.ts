@@ -4,7 +4,10 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Activation } from '../../../src/host/v2/activation.js';
 import { capabilities } from '../../../src/host/v2/capabilities.js';
+import { registerShaping } from '../../../src/host/v2/shaping.js';
+import { fakeHost } from './fake-host.js';
 import { registerCotenancyProbe } from '../../../src/host/v2/cotenancy-probe.js';
+import { setup } from '../../../src/host/v2/server.js';
 import { initializePlugin, shutdownPlugin } from '../../../src/plugin/index.js';
 import { releaseSingleFlightOwner, tryAcquireSingleFlight } from '../../../src/core/single-flight-registry.js';
 import { publishSamsRuntimeReadiness, clearAllSamsRuntimeReadiness } from '../../../src/plugin/runtime-readiness.js';
@@ -54,7 +57,7 @@ async function wait(check: () => boolean) {
   const end = Date.now() + 2000;
   while (!check()) { if (Date.now() > end) throw new Error('watcher startup did not settle'); await Bun.sleep(10); }
 }
-async function activate(f: ReturnType<typeof fixture>, directory: string, pid = false, ready = false) {
+async function activate(f: ReturnType<typeof fixture>, directory: string, pid = false, ready = false, initializer = false) {
   mkdirSync(directory, { recursive: true });
   writeFileSync(join(directory, 'sams.json'), JSON.stringify({ federation_root: false, file_include_patterns: ['**/*.md'] }));
   const activation = new Activation(directory, () => {}, 5);
@@ -65,11 +68,24 @@ async function activate(f: ReturnType<typeof fixture>, directory: string, pid = 
   activation.register(() => state.fileWatcher?.stop());
   cleanups.push(activation.cleanup);
   if (ready) publishSamsRuntimeReadiness(directory);
+  if (initializer) activation.publishReady('authority');
   registerCotenancyProbe(activation, state, f.root);
   await wait(() => !!state.fileWatcher && state.backgroundTasks?.size === 0);
   return { activation, state };
 }
 const check = (key: string, a: Activation, stage = 'activated') => registry.get(key)!.get(a.owner)!(stage);
+async function authorityTurn(world: Awaited<ReturnType<typeof activate>>) {
+  const host = fakeHost(world.state.projectPath);
+  const sessionID = 'cp107-route2-' + world.activation.owner;
+  host.sessions.set(sessionID, { id: sessionID });
+  world.state.db!.query("UPDATE project_meta SET value = 'adopted' WHERE key = 'migration_status'").run();
+  await registerShaping(host, world.activation, world.state);
+  const event = { sessionID, agent: 'ordinary-agent', system: [] as Array<{ type: 'text'; text: string }>, tools: {} };
+  await host.request('context', event);
+  expect(event.system.length).toBe(1);
+  expect(world.activation.ready).toBe(true);
+  expect(world.activation.readinessRoute).toBe('authority');
+}
 async function sample(stage: string) {
   const results: Record<string, Array<{id: string; value: string}>> = {};
   for (const [item, callbacks] of registry) results[item] = await Promise.all([...callbacks].map(async ([id, callback]) => {
@@ -154,14 +170,62 @@ h4Test('H4 locks broken variant: release residual backup/file leases at Cleanup'
   gate.resolve(); await wait(() => a.activation.disposed);
 });
 
+h4Test('H4 readiness: route 2 survives A reload and detects a live B losing readiness', async () => {
+  const f = fixture('cp107-h4-route2');
+  const a = await activate(f, f.directory), b = await activate(f, join(f.root, 'project-b'));
+  expect(await check('readiness', b.activation)).toBe('UNESTABLISHED');
+  await authorityTurn(a); await authorityTurn(b);
+  const activated = await sample('activated');
+  expect(activated.readiness.map(row => row.value)).toEqual(['PASS', 'PASS']);
+  await a.activation.cleanup();
+  const replacement = await activate(f, f.directory);
+  expect(await check('readiness', b.activation, 'reload-1')).toBe('UNESTABLISHED');
+  await authorityTurn(replacement);
+  expect(await check('readiness', b.activation, 'reload-1')).toBe(true);
+  b.activation.ready = false;
+  receipt('B-loses-ready-after-A-reload', 'readiness', false, await check('readiness', replacement.activation, 'reload-2'));
+  b.activation.ready = true;
+  await b.activation.cleanup();
+  const changedB = await activate(f, join(f.root, 'project-b'));
+  await authorityTurn(changedB);
+  receipt('B-replaced-after-A-reload', 'readiness', false, await check('readiness', replacement.activation, 'reload-3'));
+  await changedB.activation.cleanup();
+  await replacement.activation.cleanup(); await b.activation.cleanup();
+  expect(await check('readiness', b.activation, 'disposed')).toBe(true);
+});
+
 for (const mode of ['publish', 'clear', 'initializer'] as const) h4Test(`H4 readiness broken variant: ${mode} changes an actual predicate`, async () => {
   const f = fixture('cp107-h4-ready-' + mode);
-  const a = await activate(f, f.directory, false, mode === 'clear');
-  receipt('readiness-negative-positive', 'readiness', 'UNESTABLISHED', await check('readiness', a.activation));
+  const a = await activate(f, f.directory, false, mode === 'clear', mode === 'initializer');
+  const b = await activate(f, join(f.root, 'project-b'));
+  await authorityTurn(b);
+  if (mode === 'initializer') {
+    receipt('readiness-initializer-before-route2', 'readiness', false, await check('readiness', a.activation));
+    await authorityTurn(a); // A later valid push cannot erase the early-ready defect.
+  } else {
+    await authorityTurn(a);
+    receipt('readiness-route2-positive', 'readiness', true, await check('readiness', a.activation));
+  }
   if (mode === 'publish') publishSamsRuntimeReadiness(f.directory);
   if (mode === 'clear') clearAllSamsRuntimeReadiness();
-  if (mode === 'initializer') a.activation.publishReady('admission');
   receipt('readiness-' + mode, 'readiness', false, await check('readiness', a.activation));
+});
+
+h4Test('H4 readiness broken variant: actual setup publishes authority on initializer return', async () => {
+  const f = fixture('cp107-h4-ready-late-initializer');
+  mkdirSync(f.directory, { recursive: true });
+  writeFileSync(join(f.directory, 'sams.json'), JSON.stringify({ federation_root: false }));
+  let actual!: Activation;
+  cleanups.push(await setup(fakeHost(f.directory), { environment: f.environment, embeddingProvider: null,
+    observe: activation => { actual = activation; activation.publishReady('authority'); } }));
+  receipt('late-initializer-authority-label', 'readiness', false, await check('readiness', actual));
+});
+
+h4Test('H4 readiness: non-adopted shaping publication cannot earn a guarded-route witness', async () => {
+  const f = fixture('cp107-h4-ready-not-adopted');
+  const a = await activate(f, f.directory);
+  await a.activation.run('shaping:context', () => a.activation.publishReady('authority'), [], 'non-adopted-session');
+  receipt('non-adopted-shaping-publication', 'readiness', false, await check('readiness', a.activation));
 });
 
 h4Test('H4 specifics: actual files, a live owned child and false residual completion discriminate', async () => {
