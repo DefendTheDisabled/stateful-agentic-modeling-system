@@ -156,16 +156,15 @@ export const DEFAULT_EMBEDDING_BROKER_ENABLED = true;
  * `mergeEmbeddingDevice` — which would silently accept values the broker cannot run.
  *
  * `webgpu` rather than `cpu` because B1/B2 established fp16 parity and automatic GPU worker
- * replacement on real hardware, and §4.10's latch falls back to CPU by mechanism when the GPU
- * path fails. Declared as a bare literal, exactly as the device default above is, so this file
+ * replacement on real hardware. CP-stm-106 keeps this device during recovery, never CPU.
+ * Declared as a bare literal, exactly as the device default above is, so this file
  * acquires no import from the broker area.
  */
 export const DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER = 'webgpu' as const;
 
-/** CP-stm-093 B: Linux's absent-key CPU default, selected in plugin/config.ts.
- * Neither literal is generated/backfilled; existing values, including old
- * generated WebGPU pins, are preserved rather than reinterpreted. */
-export const DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER_LINUX = 'cpu' as const;
+/** CP-stm-106: GPU on every platform. Linux without a qualified GPU binding
+ * degrades; only an explicit computer-layer CPU key selects CPU-only. */
+export const DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER_LINUX = 'webgpu' as const;
 
 /**
  * CP-063 Phase D — how long a broker supervisor stays resident with no accepted dispatch

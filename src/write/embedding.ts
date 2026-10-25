@@ -30,6 +30,7 @@ import type {
   AttributedEmbeddings,
   EmbeddingStartRefusalCause,
   ExecutionBinding,
+  EmbeddingAttribution, EmbeddingMode, QueryEmbeddingMiss, ReportedEmbedding,
 } from '../types.js';
 import { isExecutionBinding, EXECUTION_BINDINGS } from '../types.js';
 import { EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_ID, DEFAULT_EMBEDDING_DEVICE } from '../constants.js';
@@ -210,9 +211,20 @@ export async function embedDocumentAttributed(
 ): Promise<AttributedEmbedding> {
   if (provider.embedDocumentAttributed) {
     const attributed = await provider.embedDocumentAttributed(text);
-    return narrowOne(attributed.vector, attributed.binding);
+    return { ...narrowOne(attributed.vector, attributed.binding, attributed.attribution),
+      ...(attributed.miss ? { miss: attributed.miss } : {}) };
   }
-  return { vector: await provider.embedDocument(text), binding: null };
+  return { vector: await provider.embedDocument(text), binding: null, attribution: null };
+}
+
+export async function embedQueryAttributed(provider: EmbeddingProvider, text: string): Promise<AttributedEmbedding & { readonly miss?: QueryEmbeddingMiss }> {
+  if (provider.embedQueryAttributed) {
+    const value = await provider.embedQueryAttributed(text);
+    return { ...narrowOne(value.vector, value.binding, value.attribution),
+      ...(value.miss ? { miss: value.miss } : {}) };
+  }
+  const vector = await provider.embedQuery(text);
+  return { vector, binding: null, attribution: null, ...(vector === null ? { miss: 'refused' as const } : {}) };
 }
 
 /**
@@ -230,7 +242,7 @@ export async function embedDocumentBatchAttributed(
   provider: EmbeddingProvider,
   texts: string[],
 ): Promise<AttributedEmbeddings> {
-  if (texts.length === 0) return { vectors: [], bindings: [] };
+  if (texts.length === 0) return { vectors: [], bindings: [], attributions: [] };
 
   if (provider.embedDocumentBatchAttributed) {
     const attributed = await provider.embedDocumentBatchAttributed(texts);
@@ -239,6 +251,8 @@ export async function embedDocumentBatchAttributed(
       return {
         vectors,
         bindings: vectors.map((v, i) => narrowOne(v, attributed.bindings[i]).binding),
+        attributions: vectors.map((v, i) => attributed.attributions?.length === vectors.length
+          ? narrowOne(v, attributed.bindings[i], attributed.attributions[i]).attribution ?? null : null),
       };
     }
     samsDebug.warn('embedding', 'attributed batch length mismatch — attribution discarded', {
@@ -246,25 +260,28 @@ export async function embedDocumentBatchAttributed(
       vectors: vectors.length,
       bindings: attributed.bindings.length,
     });
-    return { vectors, bindings: vectors.map(() => null) };
+    return { vectors, bindings: vectors.map(() => null), attributions: vectors.map(() => null) };
   }
 
   const vectors = await embedDocumentBatch(provider, texts);
-  return { vectors, bindings: vectors.map(() => null) };
+  return { vectors, bindings: vectors.map(() => null), attributions: vectors.map(() => null) };
 }
 
 /** One vector's attribution, with the tabled-vocabulary narrowing applied. */
-function narrowOne(vector: Float32Array | null, binding: unknown): AttributedEmbedding {
-  if (vector === null) return { vector: null, binding: null };
-  if (binding === null || binding === undefined) return { vector, binding: null };
-  if (isExecutionBinding(binding)) return { vector, binding };
+function narrowOne(vector: Float32Array | null, binding: unknown, attribution?: EmbeddingAttribution | null): AttributedEmbedding {
+  if (vector === null) return { vector: null, binding: null, attribution: null };
+  if (binding === null || binding === undefined) return { vector, binding: null, attribution: null };
+  if (isExecutionBinding(binding)) return { vector, binding,
+    attribution: attribution?.binding === binding && typeof attribution.modelArtifactManifest === 'string'
+      && attribution.modelArtifactManifest.length > 0 && typeof attribution.tokenizerArtifactManifest === 'string'
+      && attribution.tokenizerArtifactManifest.length > 0 ? attribution : null };
   // A binding outside PROFILE_BINDINGS is a provenance claim SAMS never characterized. It is
   // dropped rather than stored, and warned about with the label withheld — the vocabulary is
   // closed, so an unexpected value is a defect to investigate, not content to log.
   samsDebug.warn('embedding', 'untabled execution binding reported — vector left unattributed', {
     tabled: EXECUTION_BINDINGS.length,
   });
-  return { vector, binding: null };
+  return { vector, binding: null, attribution: null };
 }
 
 /**
@@ -302,13 +319,20 @@ function narrowOne(vector: Float32Array | null, binding: unknown): AttributedEmb
 export class InProcessEmbeddingProvider implements EmbeddingProvider {
   readonly dimensions = EMBEDDING_DIMENSIONS;
   readonly modelId = EMBEDDING_MODEL_ID;
+  readonly embeddingMode: EmbeddingMode;
+  readonly embeddingModeSource: string;
+  readonly embeddingModeAnomaly?: string;
 
   private readonly device: EmbeddingDevice;
   private inner: EmbeddingProvider | null = null;
   private loading: Promise<EmbeddingProvider | null> | null = null;
 
-  constructor(device: EmbeddingDevice = DEFAULT_EMBEDDING_DEVICE) {
+  constructor(device: EmbeddingDevice = DEFAULT_EMBEDDING_DEVICE,
+    mode: EmbeddingMode = 'gpu', source = 'default', anomaly?: string) {
     this.device = device;
+    this.embeddingMode = mode;
+    this.embeddingModeSource = source;
+    this.embeddingModeAnomaly = anomaly;
     getEmbeddingRealmGuard().configure();
   }
 
@@ -331,7 +355,7 @@ export class InProcessEmbeddingProvider implements EmbeddingProvider {
     // interpolated specifier, because no static pass can resolve one.
     this.loading = import('./embedding-core.js')
       .then((core) => {
-        this.inner = new core.NomicEmbeddingProvider(this.device);
+        this.inner = new core.NomicEmbeddingProvider(this.device, undefined, this.embeddingMode);
         return this.inner;
       })
       .catch(() => null)
@@ -382,16 +406,20 @@ export class InProcessEmbeddingProvider implements EmbeddingProvider {
   }
 
   async embedDocumentAttributed(text: string): Promise<AttributedEmbedding> {
-    const vector = await this.embedDocument(text);
-    // Read AFTER the awaited call: `activeDevice` is null until the core's first successful
-    // acquisition, so sampling before the call would report unknown for the very first vector.
-    return { vector, binding: vector === null ? null : this.currentBinding() };
+    const inner = await this.load();
+    return inner ? embedDocumentAttributed(inner, text) : { vector: null, binding: null, attribution: null };
+  }
+
+  async embedQueryAttributed(text: string): Promise<ReportedEmbedding & { readonly miss?: QueryEmbeddingMiss }> {
+    const inner = await this.load();
+    return inner ? embedQueryAttributed(inner, text)
+      : { vector: null, binding: null, attribution: null, miss: 'refused' };
   }
 
   async embedDocumentBatchAttributed(texts: string[]): Promise<AttributedEmbeddings> {
-    const vectors = await this.embedDocumentBatch(texts);
-    const binding = this.currentBinding();
-    return { vectors, bindings: vectors.map((v) => (v === null ? null : binding)) };
+    const inner = await this.load();
+    return inner ? embedDocumentBatchAttributed(inner, texts)
+      : { vectors: texts.map(() => null), bindings: texts.map(() => null), attributions: texts.map(() => null) };
   }
 }
 
@@ -449,7 +477,7 @@ export class UnavailableEmbeddingProvider implements EmbeddingProvider {
   constructor(seam: AvailabilitySeam, cause?: EmbeddingStartRefusalCause) {
     this.seam = seam;
     if (cause !== undefined) this.startRefusal = Object.freeze({ reason: 'broker_cannot_start', cause } as const);
-    if (cause === 'linux_provider_unqualified') this.setup_action = 'Remove embedding_broker_execution_provider from the global, custom and project config layers that set it, then reopen. Absence selects Windows WebGPU and Linux CPU; an explicit CPU value affects both when a file is shared. Present values, including historical generated pins, are preserved.';
+    if (cause === 'gpu_unsupported_platform' || cause === 'linux_provider_unqualified') this.setup_action = 'This platform has no qualified GPU broker binding in this build. For a CPU-only computer, set embedding_broker_execution_provider to cpu in global configuration, then reopen. Do not use CPU-only as a remedy for a failing GPU: existing GPU-space vectors remain words-only in CPU-only mode.';
   }
 
   /**
@@ -503,6 +531,9 @@ export class LocalUnavailableEmbeddingProvider implements EmbeddingProvider {
  * two-valued rather than five.
  */
 export interface EmbeddingProviderSelection {
+  readonly embedding_mode?: EmbeddingMode;
+  readonly embedding_mode_source?: string;
+  readonly embedding_mode_anomaly?: string;
   readonly embedding_device: EmbeddingDevice;
   readonly embedding_broker_enabled: boolean;
   readonly embedding_broker_execution_provider: ExecutionProvider;
@@ -587,6 +618,18 @@ export function createEmbeddingProvider(
   overrides?: Pick<ProductionBrokerOptions, 'modelsRoot'>,
   onLocalNotice?: LocalBrokerNotice,
 ): EmbeddingProviderPair {
+  const mode = config.embedding_mode ?? 'gpu';
+  const source = config.embedding_mode_source ?? 'default';
+  const anomaly = config.embedding_mode_anomaly;
+  const describe = (pair: EmbeddingProviderPair): EmbeddingProviderPair => {
+    for (const provider of new Set([pair.foreground, pair.background])) {
+      if (provider.embeddingMode === undefined) Object.defineProperties(provider, {
+        embeddingMode: { value: mode, enumerable: true }, embeddingModeSource: { value: source, enumerable: true },
+        embeddingModeAnomaly: { value: anomaly, enumerable: true },
+      });
+    }
+    return pair;
+  };
   if (!config.embedding_broker_enabled) {
     // §14.2's rollback, reached ONLY here — by an explicit operator choice in sams.json.
     //
@@ -595,13 +638,14 @@ export function createEmbeddingProvider(
     // circuit breaker and a second pipeline — a different object graph than SAMS had before
     // CP-063, which is exactly what a rollback must not be.
     samsDebug.info('embedding', 'broker disabled by config — in-process rollback (§14.2)');
-    const inProcess = new InProcessEmbeddingProvider(config.embedding_device ?? DEFAULT_EMBEDDING_DEVICE);
+    const inProcess = new InProcessEmbeddingProvider(config.embedding_device ?? DEFAULT_EMBEDDING_DEVICE, mode, source, anomaly);
     return { foreground: inProcess, background: inProcess };
   }
 
   const result = composeProductionBroker({
     realmShared: overrides === undefined,
     executionProvider: config.embedding_broker_execution_provider,
+    embeddingMode: mode, embeddingModeSource: source, embeddingModeAnomaly: anomaly,
     idleShutdownMs: config.embedding_broker_idle_shutdown_ms,
     // Spread rather than named field-by-field: `overrides` is a `Pick` of the very type being
     // built, so every member it can hold is one this call may legally carry, and `undefined`
@@ -612,6 +656,7 @@ export function createEmbeddingProvider(
   if (!result.ok) {
     if ('startupDetail' in result) {
       const deferred = createRetryableBrokerProviders({ modelId: EMBEDDING_MODEL_ID, dimensions: EMBEDDING_DIMENSIONS,
+        embeddingMode: mode, embeddingModeSource: source, embeddingModeAnomaly: anomaly,
         initialDetail: result.startupDetail, onLocalNotice, compose: () => {
           const retried = result.retry();
           if (retried.ok) return { kind: 'ready', providers: retried.composition.providers };
@@ -625,13 +670,13 @@ export function createEmbeddingProvider(
         reason: result.conflict, diagnostic: result.diagnostic,
       });
       const local = new LocalUnavailableEmbeddingProvider();
-      return { foreground: local, background: local };
+      return describe({ foreground: local, background: local });
     }
-    if (result.reason === 'linux_provider_unqualified') {
+    if (result.reason === 'linux_provider_unqualified' || result.reason === 'gpu_unsupported_platform') {
       const local = new UnavailableEmbeddingProvider(new AvailabilitySeam(), result.reason);
-      return { foreground: local, background: local }; // NO realm mirror/toast for this local policy refusal
+      return describe({ foreground: local, background: local }); // NO realm mirror/toast for this local policy refusal
     }
-    return refusedEmbeddingProviderPair(result.reason);
+    return describe(refusedEmbeddingProviderPair(result.reason));
   }
 
   return {

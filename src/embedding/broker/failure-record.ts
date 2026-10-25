@@ -50,8 +50,11 @@
  * `R` (§4.3) — never application encryption.
  */
 
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync, fsyncSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync, fsyncSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { uptime } from 'node:os';
+import { GPU_RECOVERY_ATTENTION_AFTER, GPU_RECOVERY_BOOT_TOLERANCE_MS, GPU_RECOVERY_DELAYS_MS,
+  CROSS_GENERATION_FAILURE_COOLDOWN_MS, CROSS_GENERATION_FAILURE_THRESHOLD, CROSS_GENERATION_FAILURE_WINDOW_MS } from './constants.js';
 
 import { TOKEN_BYTES, bytesToHex, hexToBytes, isLowercaseHexOfLength } from './protocol.js';
 
@@ -284,14 +287,15 @@ export function readGenerations(dir: string, verifyAcl?: AclVerifier): RecordRea
         generationsClosed: o.generationsClosed,
         failureCount: o.failureCount,
         failureWindowStartedAtMs: o.failureWindowStartedAtMs as number | null,
-        gpuPosture: o.gpuPosture as GpuPosture,
+        // CP-stm-106 consumes historical latches, never falls into CPU.
+        gpuPosture: 'allowed',
       },
     };
   }, verifyAcl);
 }
 
 export function writeGenerations(dir: string, record: GenerationsRecord): void {
-  atomicReplace(dir, GENERATIONS_FILE, JSON.stringify(record));
+  atomicReplace(dir, GENERATIONS_FILE, JSON.stringify({ ...record, gpuPosture: 'allowed' }));
 }
 
 /**
@@ -455,7 +459,7 @@ export function reconcilePriorGeneration(
   }
 
   // §4.11.6: the observing supervisor's knowledge survives its death and reaches this client.
-  const gpuPosture: GpuPosture = priorClass === 'gpu_context_lost' ? 'blocked' : current.gpuPosture;
+  const gpuPosture: GpuPosture = 'allowed';
 
   return {
     priorClass,
@@ -487,6 +491,131 @@ export function electionBlock(
   if (start === null) return 'failure_bound_exceeded';
   if (nowMs - start <= config.cooldownMs) return 'cooldown_active';
   return null;   // the cooldown has expired; the next election may proceed
+}
+
+/* CP-stm-106: election-lock holder is the ONLY writer of this schedule. */
+export const GPU_RECOVERY_SCHEMA = 'sams.broker.gpu-recovery/1';
+export const GPU_RECOVERY_FILE = 'gpu-recovery';
+export interface GpuRecoveryRecord {
+  readonly schema: typeof GPU_RECOVERY_SCHEMA;
+  readonly consecutiveFailures: number;
+  readonly incidentStartedAtMs: number | null;
+  readonly lastFailureAtMs: number | null;
+  readonly countedGeneration: number;
+  readonly nextAttemptAtMs: number;
+  readonly bootEpochMs: number;
+}
+export type GpuRecoveryRead =
+  | { readonly status: 'ok'; readonly record: GpuRecoveryRecord }
+  | { readonly status: 'absent' | 'invalid' }
+  | { readonly status: 'unreadable' };
+
+export function machineBootEpochMs(nowMs = Date.now()): number { return nowMs - uptime() * 1000; }
+export function sameGpuRecoveryBoot(record: GpuRecoveryRecord, bootEpochMs: number): boolean {
+  return Math.abs(record.bootEpochMs - bootEpochMs) <= GPU_RECOVERY_BOOT_TOLERANCE_MS;
+}
+export function initialGpuRecovery(bootEpochMs: number): GpuRecoveryRecord {
+  return { schema: GPU_RECOVERY_SCHEMA, consecutiveFailures: 0, incidentStartedAtMs: null,
+    lastFailureAtMs: null, countedGeneration: 0, nextAttemptAtMs: 0, bootEpochMs };
+}
+export function readGpuRecovery(dir: string, verifyAcl?: AclVerifier): GpuRecoveryRead {
+  const path = join(dir, GPU_RECOVERY_FILE);
+  let raw: string;
+  try {
+    const stat = statSync(path);
+    if (!stat.isFile() || (verifyAcl && !verifyAcl(path))) return { status: 'unreadable' };
+    if (stat.size > 4096) return { status: 'invalid' };
+    if (process.platform === 'linux') {
+      const linux = require('./linux-ownership.js') as typeof import('./linux-ownership.js');
+      const value = linux.readPrivateLinuxRecord(path, 4096);
+      if (value === null) return { status: 'unreadable' };
+      raw = value;
+    } else raw = readFileSync(path, 'utf8');
+  } catch (error) {
+    return { status: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'absent' : 'unreadable' };
+  }
+  try {
+    const o = JSON.parse(raw);
+    const keys = ['schema', 'consecutiveFailures', 'incidentStartedAtMs', 'lastFailureAtMs',
+      'countedGeneration', 'nextAttemptAtMs', 'bootEpochMs'];
+    if (!o || typeof o !== 'object' || Array.isArray(o) || Object.keys(o).length !== keys.length
+      || keys.some(key => !Object.hasOwn(o, key)) || o.schema !== GPU_RECOVERY_SCHEMA
+      || !Number.isSafeInteger(o.consecutiveFailures) || o.consecutiveFailures < 0
+      || !Number.isSafeInteger(o.countedGeneration) || o.countedGeneration < 0
+      || !Number.isFinite(o.bootEpochMs) || o.bootEpochMs < 0
+      || !Number.isFinite(o.nextAttemptAtMs) || o.nextAttemptAtMs < 0
+      || (o.consecutiveFailures > 0 ? (!isCount(o.incidentStartedAtMs) || !isCount(o.lastFailureAtMs)
+        || o.incidentStartedAtMs > o.lastFailureAtMs || o.nextAttemptAtMs < o.lastFailureAtMs
+        || o.countedGeneration === 0) : (o.incidentStartedAtMs !== null || o.lastFailureAtMs !== null))) {
+      return { status: 'invalid' };
+    }
+    return { status: 'ok', record: o as GpuRecoveryRecord };
+  } catch { return { status: 'invalid' }; }
+}
+export function writeGpuRecovery(dir: string, record: GpuRecoveryRecord): void {
+  atomicReplace(dir, GPU_RECOVERY_FILE, JSON.stringify(record));
+}
+export function supervisorExitModifiedAtMs(dir: string): number | null {
+  try { return statSync(join(dir, SUPERVISOR_EXIT_FILE)).mtimeMs; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+/** Pure, idempotent per failed supervisor; missing incident evidence never resets. */
+export function advanceGpuRecovery(record: GpuRecoveryRecord | null, nowMs: number, bootEpochMs: number,
+  failed: { readonly generationsOpened: number; readonly servedStable?: boolean }): GpuRecoveryRecord {
+  const prior = record && sameGpuRecoveryBoot(record, bootEpochMs) ? record : null;
+  if (prior?.countedGeneration === failed.generationsOpened) return prior;
+  const count = (failed.servedStable ? 0 : prior?.consecutiveFailures ?? 0) + 1;
+  const delay = GPU_RECOVERY_DELAYS_MS[Math.min(count - 1, GPU_RECOVERY_DELAYS_MS.length - 1)]!;
+  return { schema: GPU_RECOVERY_SCHEMA, consecutiveFailures: count,
+    incidentStartedAtMs: count === 1 ? nowMs : prior!.incidentStartedAtMs,
+    lastFailureAtMs: nowMs, countedGeneration: failed.generationsOpened,
+    nextAttemptAtMs: nowMs + delay, bootEpochMs };
+}
+export function gpuRecoveryBlock(record: GpuRecoveryRecord | null, nowMs: number, bootEpochMs: number,
+  userAuthorizedGpu = false): boolean {
+  return !userAuthorizedGpu && record !== null && sameGpuRecoveryBoot(record, bootEpochMs)
+    && nowMs < record.nextAttemptAtMs;
+}
+/** Read-only pump/status seam. It does not elect, clear, or write a recovery record. */
+export function loadGpuRecoverySnapshot(dir: string, options: {
+  readonly nowMs?: number; readonly bootEpochMs?: number; readonly verifyAcl?: AclVerifier;
+  readonly failureBound?: FailureBoundConfig;
+} = {}) {
+  const nowMs = options.nowMs ?? Date.now();
+  const bootEpochMs = options.bootEpochMs ?? machineBootEpochMs(nowMs);
+  const read = readGpuRecovery(dir, options.verifyAcl);
+  const record = read.status === 'ok' && sameGpuRecoveryBoot(read.record, bootEpochMs) ? read.record : null;
+  const gen = readGenerations(dir, options.verifyAcl);
+  const marker = readSupervisorExit(dir, options.verifyAcl);
+  let markerUnreadable = false;
+  let pendingFailure: { readonly generation: number; readonly markedAtMs: number; readonly beforeCurrentBoot: boolean } | null = null;
+  // The first failed supervisor can leave a marker BEFORE any elector has
+  // created gpu-recovery. Expose a due reconciliation, not an invented count:
+  // the pump's real embedding triggers the next elector, which alone counts.
+  if (gen.status === 'ok' && gen.record.generationsOpened > gen.record.generationsClosed
+    && marker.status === 'ok' && marker.record.exitClass === 'gpu_context_lost'
+    && record?.countedGeneration !== gen.record.generationsOpened) {
+    try {
+      const at = supervisorExitModifiedAtMs(dir);
+      if (at !== null) pendingFailure = { generation: gen.record.generationsOpened,
+        markedAtMs: at, beforeCurrentBoot: at < bootEpochMs };
+    } catch { markerUnreadable = true; }
+  }
+  const bound = options.failureBound ?? { threshold: CROSS_GENERATION_FAILURE_THRESHOLD,
+    windowMs: CROSS_GENERATION_FAILURE_WINDOW_MS, cooldownMs: CROSS_GENERATION_FAILURE_COOLDOWN_MS };
+  const cooldownUntilMs = gen.status === 'ok' && gen.record.failureCount >= bound.threshold
+    && gen.record.failureWindowStartedAtMs !== null
+    ? gen.record.failureWindowStartedAtMs + bound.cooldownMs + 1 : 0;
+  return { status: read.status, record, pendingFailure, needsReconciliation: pendingFailure !== null,
+    generationStatus: gen.status,
+    recordsUnusable: read.status === 'unreadable' || gen.status === 'malformed' || marker.status === 'malformed' || markerUnreadable,
+    state: record && record.consecutiveFailures > 0
+      ? record.consecutiveFailures >= GPU_RECOVERY_ATTENTION_AFTER ? 'needs_attention' as const : 'recovering' as const
+      : pendingFailure && !pendingFailure.beforeCurrentBoot ? 'recovering' as const : 'not_started' as const,
+    earliestRetryAtMs: Math.max(pendingFailure ? 0 : record?.nextAttemptAtMs ?? 0, cooldownUntilMs), cooldownUntilMs };
 }
 
 /* ------------------------------------------------------------------------- */

@@ -119,6 +119,7 @@ import {
   verifyProof,
 } from './protocol.js';
 import { FramedChannel, type ReadableByteSource } from './worker-transport.js';
+import type { EmbeddingAttribution, EmbeddingMode, QueryEmbeddingMiss } from '../../types.js';
 
 type Socketish = ReadableByteSource & ByteSink & { destroy(): void };
 
@@ -141,6 +142,11 @@ const CONNECT_EXPIRED: unique symbol = Symbol('cp063.connect-bound-expired');
  * waits before silently falling back. The establishment continues either way.
  */
 export const FOREGROUND_ESTABLISHMENT_PATIENCE_MS = 3_000;
+/** G-PERF supplies a measured p95; until then construction keeps 3 seconds. */
+export function measuredEstablishmentPatienceMs(p95Ms: number): number {
+  if (!Number.isFinite(p95Ms) || p95Ms < 0) throw new RangeError('cold-start p95 must be finite and nonnegative');
+  return Math.min(10_000, Math.max(3_000, Math.ceil(p95Ms * 1.25)));
+}
 
 /** A caller verdict, never an establishment verdict. */
 const ESTABLISHMENT_ABANDONED: unique symbol = Symbol('cp063.establishment-abandoned');
@@ -191,6 +197,11 @@ export type ClientDiagnostic =
     };
 
 export interface BrokerClientConfig {
+  readonly embeddingMode?: EmbeddingMode;
+  readonly embeddingModeSource?: string;
+  readonly embeddingModeAnomaly?: string;
+  /** Measurement-gated production value; small injected values support timer tests. */
+  readonly foregroundEstablishmentPatienceMs?: number;
   readonly runtimeDirectory: string;
   /**
    * The compared core this client is **constructed** against (§3.5.1).
@@ -612,9 +623,11 @@ export function newCallEvents(): CallEvents { return { emitted: false }; }
 export interface CallAttribution {
   /** The binding the request was issued under, or null if no request was written. */
   binding: BindingId | null;
+  attribution: EmbeddingAttribution | null;
+  miss?: QueryEmbeddingMiss;
 }
 
-export function newCallAttribution(): CallAttribution { return { binding: null }; }
+export function newCallAttribution(): CallAttribution { return { binding: null, attribution: null }; }
 
 /**
  * What one **establishment** records on behalf of the calls awaiting it.
@@ -901,6 +914,14 @@ export class BrokerClient {
   expectedProfile(): ComparedCore {
     return this.config.expectedProfile;
   }
+  get embeddingMode(): EmbeddingMode { return this.config.embeddingMode ?? 'gpu'; }
+  get runtimeDirectory(): string { return this.config.runtimeDirectory; }
+  get embeddingModeSource(): string { return this.config.embeddingModeSource ?? 'default'; }
+  get embeddingModeAnomaly(): string | undefined {
+    return this.lastProfileRefusalReason === 'mode_mismatch'
+      ? 'A broker of the other device class serves this realm (close the windows running the other mode).'
+      : this.config.embeddingModeAnomaly;
+  }
 
   /**
    * The compared core this client is operating on, or `null` if no connection has been
@@ -989,8 +1010,11 @@ export class BrokerClient {
       return allNull();
     }
 
-    const connection = await this.ensureConnected(call, request.serviceClass);
-    if (connection === null) return allNull();
+    const connection = await this.ensureConnected(call, request.serviceClass, attribution);
+    if (connection === null) {
+      if (attribution && !attribution.miss) attribution.miss = 'refused';
+      return allNull();
+    }
 
     // **The profile this connection is SERVED on — the operative profile for everything
     // below.** Read once, from the connection, so the request's declaration, the budget and
@@ -1088,7 +1112,12 @@ export class BrokerClient {
 
     // §13.1a(I) — recorded HERE, at the last point before the write, so a call refused by any
     // of the local gates above reports no binding rather than one it never used.
-    if (attribution !== undefined) attribution.binding = servedBinding;
+    if (attribution !== undefined) {
+      attribution.binding = servedBinding;
+      attribution.attribution = { binding: servedBinding,
+        modelArtifactManifest: served.modelArtifactManifest,
+        tokenizerArtifactManifest: served.tokenizerArtifactManifest };
+    }
 
     const arrival = await this.exchange(connection, requestId, json, localWaitMs);
 
@@ -1103,6 +1132,8 @@ export class BrokerClient {
     }
 
     this.emitOnce(call, arrival.kind === 'error' ? arrival.reason : 'unreachable');
+    if (attribution) attribution.miss = arrival.kind === 'error' && arrival.reason === 'timeout' ? 'timeout'
+      : arrival.kind === 'error' && arrival.reason === 'queue_full' ? 'queue_full' : 'refused';
     return allNull();
   }
 
@@ -1127,12 +1158,13 @@ export class BrokerClient {
   private async ensureConnected(
     call: CallEvents,
     serviceClass: ServiceClass,
+    attribution?: CallAttribution,
   ): Promise<LiveConnection | null> {
     // The foreground deadline begins at method entry, before even the ready
     // connection check. We install no timer when that check succeeds, but any
     // synchronous setup cost before the wait is still charged to this caller.
     const foregroundDeadline = serviceClass === 'foreground'
-      ? this.deps.nowMs() + FOREGROUND_ESTABLISHMENT_PATIENCE_MS
+      ? this.deps.nowMs() + (this.config.foregroundEstablishmentPatienceMs ?? FOREGROUND_ESTABLISHMENT_PATIENCE_MS)
       : null;
 
     for (;;) {
@@ -1167,6 +1199,7 @@ export class BrokerClient {
         const remainingMs = Math.max(0, foregroundDeadline - this.deps.nowMs());
         if (remainingMs === 0) {
           releaseAwaiter();
+          if (attribution) attribution.miss = 'service_starting';
           return null;
         }
 
@@ -1189,7 +1222,10 @@ export class BrokerClient {
           releaseAwaiter();
         }
 
-        if (established === ESTABLISHMENT_ABANDONED) return null;
+        if (established === ESTABLISHMENT_ABANDONED) {
+          if (attribution) attribution.miss = 'service_starting';
+          return null;
+        }
       }
 
       if (established.status === 'connected') return established.connection;
@@ -2304,7 +2340,7 @@ export class BrokerClient {
       return;
     }
 
-    const verdict = profileFollowVerdict(this.config.expectedProfile, health.executionProfile);
+    const verdict = profileFollowVerdict(this.config.expectedProfile, health.executionProfile, this.embeddingMode);
     if (verdict.status === 'refused') {
       // Recorded so an arm can tell WHICH refusal fired. `refused_profile` is the availability
       // reason for this branch *and* for the `protocolVersion` branch above, so an arm that
@@ -2323,6 +2359,7 @@ export class BrokerClient {
     // a conditional here would leave the two cases textually distinguishable downstream, which
     // is how a consumer ends up reading the wrong one.
     connection.servedProfile = health.executionProfile;
+    this.lastProfileRefusalReason = null;
     connection.validatedGeneration = health.workerGeneration;
     connection.phase = 'ready';
     this.settle(connection, { status: 'healthy', health });

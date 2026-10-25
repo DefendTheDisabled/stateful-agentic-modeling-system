@@ -1081,6 +1081,20 @@ export const WORKER_REPLACEMENT_BOUND = 3;
  */
 export const GPU_REPLACEMENT_RETRY_ALLOWANCE = 1;
 
+/** CP-stm-106: bound repeated model loads without permanently disabling GPU. */
+export const GPU_RECOVERY_DELAYS_MS = [30_000, 120_000, 600_000] as const;
+/** A new incident requires actual successful service, not elapsed idle time. */
+export const GPU_RECOVERY_STABLE_MS = 900_000;
+/** Uptime-derived boot epochs have sampling/clock noise, not exact equality. */
+export const GPU_RECOVERY_BOOT_TOLERANCE_MS = 120_000;
+export const GPU_RECOVERY_ATTENTION_AFTER = 4;
+/** De-synchronise windows; keep refused drains from spinning. */
+export const GPU_RECOVERY_PUMP_JITTER_MS = 5_000;
+export const GPU_RECOVERY_PUMP_FLOOR_MS = 60_000;
+/** At most current+one rotated log; stderr is never a retained transcript. */
+export const GPU_INCIDENT_LOG_ROTATE_BYTES = 262_144;
+export const GPU_INCIDENT_CLASSIFIER_CARRY_BYTES = 256;
+
 /**
  * PROVISIONAL (§4.9, §4.11.5). How long a **retiring** supervisor waits for the election lease
  * on each attempt before it defers the retirement and goes back to serving.

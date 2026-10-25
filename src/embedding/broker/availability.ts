@@ -259,6 +259,10 @@ export class BrokerRealmMirror {
     }
   }
 
+  /** CP-stm-106: a fresh window joins an existing incident through THIS
+   * mirror's episode token, so its ordinary successful vector can clear it. */
+  registerRecoveryIncident(): void { this.onFailure('unavailable'); }
+
   /**
    * Recovery. Called by the façade on a settled successful embedding (§13.5.1: *"recovery
    * clears present impact"*). The realm clearer owns the recovery notice for a

@@ -54,11 +54,16 @@ import {
 // a pure function over two string literals — `execution-profile.ts` imports only node
 // builtins, so config resolution acquires no model code, no FFI and no broker runtime.
 import { parseExecutionProvider, type ExecutionProvider } from '../embedding/broker/execution-profile.js';
+import { resolveEmbeddingMode, type EmbeddingModeResolution } from '../embedding/mode.js';
 
 // ─── SamsConfig Interface ────────────────────────────────────
 
 /** Resolved SAMS configuration (§2.4). All fields have defaults. */
 export interface SamsConfig {
+  /** Runtime-only, resolved once from computer layers; not user config keys. */
+  readonly embedding_mode?: EmbeddingModeResolution['mode'];
+  readonly embedding_mode_source?: EmbeddingModeResolution['source'];
+  readonly embedding_mode_anomaly?: string;
   /** Enable debug logging (default: false). Also enabled by SAMS_DEBUG env var. */
   debug: boolean;
   /** Enable verbose (DEBUG-level) logging (default: false). Also enabled by SAMS_DEBUG=verbose. */
@@ -105,7 +110,7 @@ export interface SamsConfig {
   read_full_text_max_bytes: number;
   /** Max results for session_search (default: 20) */
   session_search_max_results: number;
-  /** Embedding inference device (default: 'auto' → WebGPU → DML/CUDA by platform → CPU) */
+  /** In-process device preference; CPU-only requires an explicit computer-layer CPU key. */
   embedding_device: EmbeddingDevice;
   /**
    * CP-063: run embedding compute in the out-of-process broker (default: true).
@@ -116,9 +121,8 @@ export interface SamsConfig {
    */
   embedding_broker_enabled: boolean;
   /**
-   * CP-093 B: absent key resolves Linux CPU / Windows WebGPU. Present values
-   * are preserved, including historical generated pins; omission prevents
-   * future default pins. Explicit CPU affects both OSes in a shared file.
+   * CP-stm-106: absent key requests GPU on every platform. CPU-only is an
+   * explicit global/custom choice, never a project override or failure fallback.
    *
    * `cpu | webgpu` only — the two tabled `PROFILE_BINDINGS`. An unrecognised value falls back
    * to the current value rather than being accepted, because a client that declares an
@@ -608,6 +612,7 @@ export function resolveConfigDetailed(
   };
   let config: SamsConfig = { ...CONFIG_DEFAULTS,
     embedding_broker_execution_provider: defaultEmbeddingBrokerExecutionProvider(platform) };
+  let customLayer: Record<string, unknown> | null = null;
 
   // 1. Global config: {XDG_CONFIG_HOME || <home>/.config}/opencode/sams.json, as the host resolves it
   const xdgConfigHome = hostXdgDir('config', environment);
@@ -653,6 +658,7 @@ export function resolveConfigDetailed(
       customOverrides = readJsonFile(customPath);
     }
     if (customOverrides) {
+      customLayer = customOverrides;
       config = applyOverrides(config, customOverrides);
       noteFederationRoot(customOverrides, 'custom', customPath);
     }
@@ -665,6 +671,14 @@ export function resolveConfigDetailed(
     config = applyOverrides(config, projectOverrides);
     noteFederationRoot(projectOverrides, 'project', projectJsonPath);
   }
+
+  const mode = resolveEmbeddingMode({ global: globalOverrides, custom: customLayer,
+    project: projectOverrides, brokerEnabled: config.embedding_broker_enabled });
+  // The merged project's CPU key must not leak back into provider selection.
+  config = { ...config, embedding_mode: mode.mode, embedding_mode_source: mode.source,
+    embedding_mode_anomaly: mode.anomaly,
+    embedding_broker_execution_provider: mode.mode === 'cpu_only' ? 'cpu' : 'webgpu',
+    embedding_device: mode.mode === 'cpu_only' ? 'cpu' : 'webgpu' };
 
   return { config, federationRootSource };
 }

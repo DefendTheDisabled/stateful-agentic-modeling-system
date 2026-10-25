@@ -52,8 +52,13 @@
  * identifiers, and bounded integers — never raw errors, input text, or paths.
  */
 
-import type { EmbeddingProvider, EmbeddingDevice } from '../types.js';
+import type { EmbeddingProvider, EmbeddingDevice, EmbeddingMode, EmbeddingAttribution, ReportedEmbedding, ReportedEmbeddings } from '../types.js';
 import { isAbsolute, join } from 'node:path';
+import { homedir } from 'node:os';
+import { closureDigest, modelClosureFor, bindingForProvider } from '../embedding/broker/execution-profile.js';
+import { embeddingDeviceChain } from '../embedding/mode.js';
+import { DOCUMENT_PREFIX as DOCUMENT_EMBED_PREFIX, QUERY_PREFIX, MAX_CHARS_PER_TEXT,
+  prepareDocumentInput, prepareQueryInput } from '../embedding/text-preparation.js';
 import { EMBEDDING_DOCUMENT_TIMEOUT_MS, EMBEDDING_QUERY_TIMEOUT_MS, EMBEDDING_DIMENSIONS, DEFAULT_EMBEDDING_DEVICE, EMBEDDING_MAX_BATCH_SIZE } from '../constants.js';
 import { samsDebug } from '../core/debug.js';
 import {
@@ -64,7 +69,6 @@ import {
   type LoggingOwnershipFailure,
 } from './embedding-process-guard.js';
 
-const DOCUMENT_EMBED_PREFIX = 'search_document: ';
 
 /**
  * Maximum characters per text input for embedding.
@@ -76,7 +80,6 @@ const DOCUMENT_EMBED_PREFIX = 'search_document: ';
  * Without this, long texts create massive attention buffers that exceed
  * WebGPU's 2GB buffer limit on batch inference.
  */
-const MAX_CHARS_PER_TEXT = 2048;
 
 /**
  * WebGPU has a 2GB single-buffer limit. Batch inference pads each item to the
@@ -95,6 +98,8 @@ const TIMED_OUT = Symbol('sams.embedding.timeout');
 /** Broker-only: load the actual profiled root, never an SDK-selected cache/download. */
 export interface BrokerModelOptions {
   readonly modelsRoot: string;
+  /** Closed stderr phase observation, not a protocol/health schema change. */
+  readonly onPhase?: (phase: 'loading' | 'warmup') => void;
 }
 
 // ─── Typed diagnostic helpers (§7.1) ─────────────────────────
@@ -162,16 +167,22 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
   /** Configured device preference */
   private readonly deviceConfig: EmbeddingDevice;
   private readonly brokerModelPath: string | null;
+  readonly embeddingMode: EmbeddingMode;
+  private readonly brokerOptions?: BrokerModelOptions;
+  private loadedAttribution: EmbeddingAttribution | null = null;
   /** The device that actually loaded successfully (set after init) */
   private _activeDevice: string | null = null;
   get activeDevice(): string | null { return this._activeDevice; }
 
-  constructor(device: EmbeddingDevice = DEFAULT_EMBEDDING_DEVICE, broker?: BrokerModelOptions) {
+  constructor(device: EmbeddingDevice = DEFAULT_EMBEDDING_DEVICE, broker?: BrokerModelOptions,
+    mode: EmbeddingMode = 'gpu') {
     if (broker !== undefined && (typeof broker.modelsRoot !== 'string'
       || !isAbsolute(broker.modelsRoot) || broker.modelsRoot.includes('\0'))) {
       throw new Error('broker requires an absolute models root');
     }
     this.deviceConfig = device;
+    this.embeddingMode = mode;
+    this.brokerOptions = broker;
     this.brokerModelPath = broker === undefined ? null : join(broker.modelsRoot, ...this.modelId.split('/'));
     getEmbeddingRealmGuard().configure();
   }
@@ -190,30 +201,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
    * is built without the CUDA execution provider.
    */
   private getDeviceChain(): string[] {
-    switch (this.deviceConfig) {
-      case 'auto':
-        // WebGPU first (cross-platform), then platform-specific GPU, then CPU
-        if (process.platform === 'win32') return ['webgpu', 'dml', 'cpu'];
-        if (process.platform === 'linux') return ['webgpu', 'cuda', 'cpu'];
-        return ['webgpu', 'cpu']; // macOS
-      case 'webgpu':
-        return ['webgpu', 'cpu'];
-      case 'cuda':
-        // CUDA only available on Linux — on Windows, fall through to WebGPU/DML
-        if (process.platform === 'win32') {
-          // Site 1 — retained static: fixed template only, no exception/path/content.
-          samsDebug.warn('embedding',
-            'CUDA not available on Windows via onnxruntime-node — using WebGPU/DML instead');
-          return ['webgpu', 'dml', 'cpu'];
-        }
-        return ['cuda', 'cpu'];
-      case 'dml':
-        return ['dml', 'cpu'];
-      case 'cpu':
-        return ['cpu'];
-      default:
-        return ['cpu'];
-    }
+    return embeddingDeviceChain(this.embeddingMode, this.deviceConfig);
   }
 
   // ─── Module identity and log-level ownership (§6.4, C-06) ──
@@ -402,6 +390,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
   }
 
   private async acquirePipeline(guard: EmbeddingRealmGuard, token: number): Promise<any> {
+    this.brokerOptions?.onPhase?.('loading');
     const deviceChain = this.getDeviceChain();
 
     for (const device of deviceChain) {
@@ -477,6 +466,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
       guard.registerGeneration(generation, pipe as object, device);
       guard.attachOperationPipeline(token, pipe);
       guard.advancePhase(token, 'warmup');
+      this.brokerOptions?.onPhase?.('warmup');
 
       // Warmup inference: absorbs device-specific compilation cost.
       // DML graph compilation on first inference can take 5-30s.
@@ -505,7 +495,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
       // my round-7 ledger wrongly called impossible.
       const warmup = guard.observeSettlement(
         token,
-        this.invokeObservable(() => pipe('search_document: warmup', { pooling: 'mean', normalize: true })),
+        this.invokeObservable(() => pipe(prepareDocumentInput('warmup'), { pooling: 'mean', normalize: true })),
         warmupContext,
       );
       const warmedUp = await warmup;
@@ -535,6 +525,17 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
       guard.markGenerationReady(generation, device);
       this.pipeline = pipe;
       this._activeDevice = device;
+      // Immutable for this one loaded pipeline. Failed identification leaves
+      // vectors unattributed/pending, never a guessed manifest from a later call.
+      try {
+        const binding = bindingForProvider(device as 'cpu' | 'webgpu');
+        const root = this.brokerModelPath ?? join(process.env.XDG_CACHE_HOME
+          || (process.platform === 'win32' ? (process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'))
+            : join(homedir(), '.cache')), 'sams', 'models', ...this.modelId.split('/'));
+        this.loadedAttribution = binding ? Object.freeze({ binding: `${binding.executionProvider}/${binding.dtype}`,
+          modelArtifactManifest: closureDigest(root, modelClosureFor(binding)),
+          tokenizerArtifactManifest: closureDigest(root, ['tokenizer.json', 'tokenizer_config.json']) }) : null;
+      } catch { this.loadedAttribution = null; }
       // Site 6 — allowlisted rewrite: fixed model ID, device, dtype, configured
       // device enum. No path or artifact location.
       samsDebug.info('embedding', 'embedding_model_loaded', {
@@ -634,7 +635,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
 
     if (!this.isWebGpuActive()) {
       return [{
-        texts: truncatedTexts.map(text => `${DOCUMENT_EMBED_PREFIX}${text}`),
+        texts: truncatedTexts.map(prepareDocumentInput),
         lengths: truncatedTexts.map(text => text.length),
       }];
     }
@@ -658,7 +659,7 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
         currentLongest = 0;
       }
 
-      currentTexts.push(`${DOCUMENT_EMBED_PREFIX}${truncated}`);
+      currentTexts.push(prepareDocumentInput(truncated));
       currentLengths.push(textLength);
       currentLongest = Math.max(currentLongest, textLength);
     }
@@ -847,7 +848,8 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
       // classification has already been applied when this code inspects it.
       const settled = guard.observeSettlement(
         token,
-        Promise.resolve(pipe(`${prefix}${truncatedText}`, { pooling: 'mean', normalize: true })),
+        Promise.resolve(pipe(prefix === QUERY_PREFIX ? prepareQueryInput(truncatedText)
+          : prepareDocumentInput(truncatedText), { pooling: 'mean', normalize: true })),
         context,
       );
 
@@ -956,7 +958,25 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
 
   /** Embed query text for retrieval (prefix: search_query: ) */
   async embedQuery(text: string): Promise<Float32Array | null> {
-    return this.embed(text, 'search_query: ', EMBEDDING_QUERY_TIMEOUT_MS);
+    return this.embed(text, QUERY_PREFIX, EMBEDDING_QUERY_TIMEOUT_MS);
+  }
+
+  async embedDocumentAttributed(text: string): Promise<ReportedEmbedding> {
+    const vector = await this.embedDocument(text);
+    const attribution = vector === null ? null : this.loadedAttribution;
+    return { vector, binding: attribution?.binding ?? null, attribution };
+  }
+  async embedQueryAttributed(text: string): Promise<ReportedEmbedding & { miss?: 'refused' }> {
+    const vector = await this.embedQuery(text);
+    const attribution = vector === null ? null : this.loadedAttribution;
+    return { vector, binding: attribution?.binding ?? null, attribution,
+      ...(vector === null ? { miss: 'refused' as const } : {}) };
+  }
+  async embedDocumentBatchAttributed(texts: string[]): Promise<ReportedEmbeddings> {
+    const vectors = await this.embedDocumentBatch(texts);
+    const attribution = this.loadedAttribution;
+    return { vectors, bindings: vectors.map(v => v === null ? null : attribution?.binding ?? null),
+      attributions: vectors.map(v => v === null ? null : attribution) };
   }
 
   /**

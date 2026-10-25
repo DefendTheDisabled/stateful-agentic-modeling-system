@@ -76,6 +76,7 @@
 
 import { connect as netConnect, Socket } from 'node:net';
 import { join } from 'node:path';
+import { QUERY_PREFIX, DOCUMENT_PREFIX } from '../text-preparation.js';
 
 import { EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_ID } from '../../constants.js';
 import { samsDebug } from '../../core/debug.js';
@@ -140,8 +141,6 @@ import { installEmbeddingBrokerSlot, lookupEmbeddingBrokerSlot } from './realm-s
  * {@link modelClosureFor} rather than each holding a copy that would need to change together.
  */
 const TOKENIZER_CLOSURE = ['tokenizer.json', 'tokenizer_config.json'];
-const QUERY_PREFIX = 'search_query: ';
-const DOCUMENT_PREFIX = 'search_document: ';
 const POOLING = 'mean';
 const NORMALIZE = true;
 
@@ -189,6 +188,9 @@ export type BrokerCompositionResult =
   | { readonly ok: false; readonly startupDetail: BrokerStartupDetail; readonly retry: () => BrokerCompositionResult };
 
 export interface ProductionBrokerOptions {
+  readonly embeddingMode?: 'gpu' | 'cpu_only';
+  readonly embeddingModeSource?: string;
+  readonly embeddingModeAnomaly?: string;
   /** Share only on the default host path. Omitted/false preserves standalone test composition. */
   readonly realmShared?: boolean;
   /** The provider the client expects, and the one an elected supervisor is started for. */
@@ -415,6 +417,9 @@ function onDiagnostic(diagnostic: ClientDiagnostic): void {
  * the caller wiring §7.2b deferred to Phase D.
  */
 export function composeProductionBroker(options: ProductionBrokerOptions): BrokerCompositionResult {
+  const mode = options.embeddingMode ?? 'gpu';
+  if (process.platform === 'linux' && mode === 'gpu') return { ok: false, reason: 'gpu_unsupported_platform' };
+  if ((options.executionProvider === 'cpu') !== (mode === 'cpu_only')) return { ok: false, reason: 'untabled_provider' };
   // Refuse unsupported hosts without touching the filesystem; the caller degrades to
   // keyword-only (DD-09) and reports `broker_cannot_start`. The in-process path is reached only
   // by `embedding_broker_enabled: false`.
@@ -521,6 +526,9 @@ function composeRuntimeBroker(options: ProductionBrokerOptions, binding: Profile
     {
       runtimeDirectory: runtime.path,
       expectedProfile: built.profile,
+      embeddingMode: options.embeddingMode ?? 'gpu',
+      embeddingModeSource: options.embeddingModeSource,
+      embeddingModeAnomaly: options.embeddingModeAnomaly,
       handshakeTimeoutMs: HANDSHAKE_DEADLINE_MS,
       onDiagnostic,
     },

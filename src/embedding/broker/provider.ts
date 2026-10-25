@@ -86,6 +86,7 @@ import {
 import type { BindingId, ComparedCore } from './execution-profile.js';
 import type { BrokerStartupDetail } from './custody-backend.js';
 import { MAX_BATCH_ITEMS, type ServiceClass } from './protocol.js';
+import type { EmbeddingAttribution, QueryEmbeddingMiss } from '../../types.js';
 
 /* ------------------------------------------------------------------------- */
 /* The interface, declared structurally                                       */
@@ -140,6 +141,8 @@ export interface BrokerProviderSurface {
 export interface AttributedVector {
   readonly vector: Float32Array | null;
   readonly binding: BindingId | null;
+  readonly attribution?: EmbeddingAttribution | null;
+  readonly miss?: QueryEmbeddingMiss;
 }
 
 /**
@@ -160,6 +163,7 @@ export interface AttributedVector {
 export interface AttributedVectors {
   readonly vectors: readonly (Float32Array | null)[];
   readonly bindings: readonly (BindingId | null)[];
+  readonly attributions?: readonly (EmbeddingAttribution | null)[];
 }
 
 /** Pair each vector with the binding its wire request was issued under. See {@link AttributedVector}. */
@@ -253,6 +257,11 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
     return this.client.servedBinding();
   }
   get startup_detail(): BrokerStartupDetail | undefined { return this.client.startup_detail; }
+  get embeddingMode() { return this.client.embeddingMode; }
+  get brokerRuntimeDirectory() { return this.client.runtimeDirectory; }
+  get embeddingModeSource() { return this.client.embeddingModeSource; }
+  get embeddingModeAnomaly() { return this.client.embeddingModeAnomaly; }
+  registerGpuRecoveryEpisode(): void { this.realm?.registerRecoveryIncident(); }
 
   /**
    * Report recovery when the broker actually produced a vector.
@@ -271,13 +280,21 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
   }
 
   async embedQuery(text: string): Promise<Float32Array | null> {
+    return (await this.embedQueryAttributed(text)).vector;
+  }
+
+  async embedQueryAttributed(text: string): Promise<AttributedVector> {
+    const attribution = newCallAttribution();
     const result = await this.client.embed({
       kind: 'query',
       texts: [text],
       serviceClass: this.serviceClass,
-    });
+    }, newCallEvents(), attribution);
     this.settled(result);
-    return result[0] ?? null;
+    const vector = result[0] ?? null;
+    return { vector, binding: vector === null ? null : attribution.binding,
+      attribution: vector === null ? null : attribution.attribution,
+      ...(vector === null ? { miss: attribution.miss ?? 'refused' } : {}) };
   }
 
   async embedDocument(text: string): Promise<Float32Array | null> {
@@ -291,10 +308,8 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
    * and the binding it records beside it come from **one** call and cannot be a pair assembled
    * from two.
    *
-   * There is deliberately no `embedQueryAttributed`. §13.1a(I) is about what a *write* records,
-   * and a query vector is compared against stored vectors rather than stored; adding a
-   * symmetric method for a need nobody has would be a surface to maintain and a claim to
-   * verify for nothing. It is three lines if Phase D finds the need.
+    * CP-stm-106 also attributes queries: comparing vectors needs the same provenance
+    * as storing them. Both paths capture it before the request is written.
    */
   async embedDocumentAttributed(text: string): Promise<AttributedVector> {
     return this.embedOne(text, newCallEvents());
@@ -316,7 +331,9 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
     }, call, attribution);
     this.settled(result);
     const vector = result[0] ?? null;
-    return { vector, binding: vector === null ? null : attribution.binding };
+    return { vector, binding: vector === null ? null : attribution.binding,
+      attribution: vector === null ? null : attribution.attribution,
+      ...(vector === null ? { miss: attribution.miss ?? 'refused' } : {}) };
   }
 
   async embedDocumentBatch(texts: string[]): Promise<(Float32Array | null)[]> {
@@ -337,7 +354,7 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
     // The empty case is NOT a failure: there was nothing to embed, no wire request is
     // written, and **no availability event is emitted**. Emitting one here would report the
     // broker unavailable on a call that succeeded vacuously.
-    if (texts.length === 0) return { vectors: [], bindings: [] };
+    if (texts.length === 0) return { vectors: [], bindings: [], attributions: [] };
 
     // **ONE event budget for the whole caller call (§9.1 item 20, F-9).**
     //
@@ -365,7 +382,7 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
     // Parity-critical: see the module note. A one-item batch is the scalar path.
     if (texts.length === 1) {
       const one = await this.embedOne(texts[0]!, call);
-      return { vectors: [one.vector], bindings: [one.binding] };
+      return { vectors: [one.vector], bindings: [one.binding], attributions: [one.attribution ?? null] };
     }
 
     if (texts.length <= MAX_BATCH_ITEMS) {
@@ -376,7 +393,8 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
         serviceClass: this.serviceClass,
       }, call, attribution);
       this.settled(embedded);
-      return { vectors: embedded, bindings: attribute(embedded, attribution) };
+      return { vectors: embedded, bindings: attribute(embedded, attribution),
+        attributions: embedded.map(vector => vector === null ? null : attribution.attribution) };
     }
 
     // §4.5 bounds one `document_batch` request at 1-128 items, so an over-length caller batch
@@ -404,6 +422,7 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
     // because the caller-facing shape is `vectors`, and building pairs only to unzip them
     // would make the aligned-length property depend on a second traversal.
     const outBindings: (BindingId | null)[] = [];
+    const outAttributions: (EmbeddingAttribution | null)[] = [];
     for (let start = 0; start < texts.length; start += MAX_BATCH_ITEMS) {
       const chunk = texts.slice(start, start + MAX_BATCH_ITEMS);
       // **A trailing chunk of exactly one takes the SCALAR path, and this is parity-critical.**
@@ -421,10 +440,12 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
       // correct, which is the shape no length or alignment assertion can see.
       let embedded: readonly (Float32Array | null)[];
       let bindings: readonly (BindingId | null)[];
+      let attributions: readonly (EmbeddingAttribution | null)[];
       if (chunk.length === 1) {
         const one = await this.embedOne(chunk[0]!, call);
         embedded = [one.vector];
         bindings = [one.binding];
+        attributions = [one.attribution ?? null];
       } else {
         const attribution = newCallAttribution();
         embedded = await this.client.embed({
@@ -433,6 +454,7 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
           serviceClass: this.serviceClass,
         }, call, attribution);
         bindings = attribute(embedded, attribution);
+        attributions = embedded.map(vector => vector === null ? null : attribution.attribution);
       }
       // Results concatenate IN ORDER, and the total is same-length by construction: every
       // chunk returns exactly its own length (all-or-none per request, §4.6), and the chunks
@@ -446,8 +468,9 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
       this.settled(embedded);
       out.push(...embedded);
       outBindings.push(...bindings);
+      outAttributions.push(...attributions);
     }
-    return { vectors: out, bindings: outBindings };
+    return { vectors: out, bindings: outBindings, attributions: outAttributions };
   }
 }
 
@@ -462,6 +485,12 @@ export interface BrokerProviderPair {
 
 /** The full additive public façade, independent of a concrete client's lifetime. */
 export interface BrokerProviderFacade extends BrokerProviderSurface {
+  readonly brokerRuntimeDirectory?: string;
+  readonly embeddingMode?: 'gpu' | 'cpu_only';
+  readonly embeddingModeSource?: string;
+  readonly embeddingModeAnomaly?: string;
+  registerGpuRecoveryEpisode?(): void;
+  embedQueryAttributed(text: string): Promise<AttributedVector>;
   readonly serviceClass: ServiceClass;
   readonly startup_detail?: BrokerStartupDetail;
   readonly localUnavailable?:
@@ -486,6 +515,9 @@ export function createRetryableBrokerProviders(options: {
   readonly modelId: string; readonly dimensions: number; readonly initialDetail: BrokerStartupDetail;
   readonly compose: () => RetryableBrokerComposition;
   readonly onLocalNotice?: LocalBrokerNotice;
+  readonly embeddingMode?: 'gpu' | 'cpu_only';
+  readonly embeddingModeSource?: string;
+  readonly embeddingModeAnomaly?: string;
 }): BrokerProviderPair {
   let resolved: BrokerProviderPair | null = null;
   let pending: Promise<BrokerProviderPair | null> | null = null;
@@ -518,8 +550,13 @@ export function createRetryableBrokerProviders(options: {
     return pending;
   };
   class DeferredFacade implements BrokerProviderFacade {
+    get brokerRuntimeDirectory() { return resolved?.[this.serviceClass].brokerRuntimeDirectory; }
     readonly modelId = options.modelId;
     readonly dimensions = options.dimensions;
+    readonly embeddingMode = options.embeddingMode ?? 'gpu';
+    readonly embeddingModeSource = options.embeddingModeSource ?? 'default';
+    get embeddingModeAnomaly() { return resolved?.[this.serviceClass].embeddingModeAnomaly ?? options.embeddingModeAnomaly; }
+    registerGpuRecoveryEpisode(): void { resolved?.[this.serviceClass].registerGpuRecoveryEpisode?.(); }
     constructor(readonly serviceClass: ServiceClass) {}
     get startup_detail(): BrokerStartupDetail | undefined { return resolved?.[this.serviceClass].startup_detail ?? detail; }
     get localUnavailable(): BrokerProviderFacade['localUnavailable'] {
@@ -535,10 +572,14 @@ export function createRetryableBrokerProviders(options: {
       return pair?.[this.serviceClass] ?? null;
     }
     async embedQuery(text: string): Promise<Float32Array | null> {
+      return (await this.embedQueryAttributed(text)).vector;
+    }
+    async embedQueryAttributed(text: string): Promise<AttributedVector> {
       const target = await this.target();
-      const vector = target ? await target.embedQuery(text) : null;
-      settled([vector]);
-      return vector;
+      const value = target ? await target.embedQueryAttributed(text)
+        : { vector: null, binding: null, attribution: null, miss: 'refused' as const };
+      settled([value.vector]);
+      return value;
     }
     async embedDocument(text: string): Promise<Float32Array | null> {
       return (await this.embedDocumentAttributed(text)).vector;

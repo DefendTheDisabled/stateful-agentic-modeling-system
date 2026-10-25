@@ -79,6 +79,7 @@
 
 import { isAbsolute, join } from 'node:path';
 import { cpus } from 'node:os';
+import { DOCUMENT_PREFIX, QUERY_PREFIX } from '../text-preparation.js';
 
 import {
   EXIT_TERMINAL_GUARD,
@@ -668,7 +669,11 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
     let activeProvider: ModelProvider;
     try {
       activeProvider = new embeddingModule.NomicEmbeddingProvider(
-        requested.executionProvider, { modelsRoot }) as unknown as ModelProvider;
+        requested.executionProvider, { modelsRoot, onPhase: phase => {
+          if (requested.executionProvider !== 'cpu') {
+            try { process.stderr.write(`sams.gpu_phase=${phase}\n`); } catch { /* diagnostics cannot fail a load */ }
+          }
+        } }, requested.executionProvider === 'cpu' ? 'cpu_only' : 'gpu') as unknown as ModelProvider;
 
       // Warm the runtime so `activeDevice` is resolved rather than assumed. `auto` fallback
       // across WebGPU/fp16, DML/fp16 and CPU/q8 is real provider behaviour, so a profile that
@@ -701,8 +706,8 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
       // fp16 ONNX it actually loads rather than the quantized file it never opens.
       modelArtifactManifest: closureDigest(artifactBase, modelClosureFor(requested)),
       tokenizerArtifactManifest: closureDigest(artifactBase, TOKENIZER_CLOSURE),
-      queryPrefix: 'search_query: ',
-      documentPrefix: 'search_document: ',
+      queryPrefix: QUERY_PREFIX,
+      documentPrefix: DOCUMENT_PREFIX,
       pooling: 'mean',
       normalize: true,
       dimensions: activeProvider.dimensions,

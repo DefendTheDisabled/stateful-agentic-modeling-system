@@ -181,10 +181,24 @@ export const PROFILE_BINDINGS: ReadonlyArray<{
   readonly executionProvider: ExecutionProvider;
   readonly dtype: Dtype;
   readonly batchCompositionDependent: boolean;
+  readonly device_class: 'gpu' | 'cpu';
 }> = [
-  { executionProvider: 'cpu', dtype: 'q8', batchCompositionDependent: true },
-  { executionProvider: 'webgpu', dtype: 'fp16', batchCompositionDependent: true },
+  { executionProvider: 'cpu', dtype: 'q8', batchCompositionDependent: true, device_class: 'cpu' },
+  { executionProvider: 'webgpu', dtype: 'fp16', batchCompositionDependent: true, device_class: 'gpu' },
 ];
+
+/** Admission evidence is explicit; G-PARITY-BATCH is not claimed complete. */
+export const BINDING_ADMISSIONS = [
+  { binding: 'webgpu/fp16', mode: 'gpu', label: 'nomic-embed-text-v1.5/fp16/tp1',
+    basis: 'report80: 24 entries/12 queries vs CPU fp32 .99996/.99993; 169 stored >=.99994; one adapter/driver',
+    qualification: 'grandfathered; G-PARITY-BATCH and other-vendor/driver coverage pending' },
+  { binding: 'cpu/q8', mode: 'cpu_only', label: 'nomic-embed-text-v1.5/q8/tp1',
+    basis: 'separate q8 space; incumbent deterministic scalar/batch paths',
+    qualification: 'G-PARITY-BATCH self-consistency pending; fp16-tuned thresholds uncalibrated' },
+] as const;
+export function admittedBindings(mode: 'gpu' | 'cpu_only' = 'gpu'): readonly BindingId[] {
+  return BINDING_ADMISSIONS.filter(row => row.mode === mode).map(row => row.binding);
+}
 
 /**
  * The model artifact closure each binding actually loads — **binding-dependent, and it has to
@@ -483,6 +497,7 @@ function bindingIndependentCore(core: ComparedCore): string {
 
 /** Why a served profile is not one this client may follow onto. */
 export type ProfileFollowRefusal =
+  | 'mode_mismatch'
   /** The two sides do not agree on what the fields *mean*. Checked first, for that reason. */
   | 'profile_version'
   /**
@@ -575,7 +590,14 @@ export type ProfileFollowVerdict =
  * @param served the peer's published `executionProfile`, already key-exact by
  *   `parseHealthObject`
  */
-export function profileFollowVerdict(expected: ComparedCore, served: ComparedCore): ProfileFollowVerdict {
+export function profileFollowVerdict(expected: ComparedCore, served: ComparedCore,
+  mode: 'gpu' | 'cpu_only' = 'gpu'): ProfileFollowVerdict {
+  // Before equality: an identically CPU-configured client with NO resolved mode
+  // still defaults GPU, never infers CPU-only from a peer or an expected profile.
+  if ((served.executionProvider === 'cpu') !== (mode === 'cpu_only')
+    || (expected.executionProvider === 'cpu') !== (mode === 'cpu_only')) {
+    return { status: 'refused', reason: 'mode_mismatch' };
+  }
   if (comparedCoresEqual(expected, served)) return { status: 'identical' };
 
   // 1. Versions first: they are what makes the other seventeen fields comparable at all.
