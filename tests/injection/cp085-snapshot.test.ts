@@ -395,16 +395,25 @@ describe('CP085 B5/B6/B7/B10/B14/B15 — proportions, events, charges and presen
 
   test('one real semantic history read is reused for view, sorting and every model budget pass', async () => {
     seed(1, { type: 'working_model', priority: 'ALWAYS_LOADED', content: 'body'.repeat(5000) });
-    // CP102 finalizes prepared history statements; observe both APIs without changing that lifetime.
-    const query = spyOn(db, 'query'); const prepare = spyOn(db, 'prepare');
+    // Observe both outer APIs. Bun query() internally calls prepare(); two independent spies double-count it.
+    const actual = db; const sql: string[] = [];
+    db = new Proxy(actual, { get(target, property) {
+      if (property === 'query' || property === 'prepare') return (text: string) => {
+        sql.push(text); return target[property](text);
+      };
+      const value = Reflect.get(target, property, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    } });
     try {
+      db.query('SELECT 1').get(); const prepared = db.prepare('SELECT 1'); prepared.get(); prepared.finalize();
+      expect(sql).toEqual(['SELECT 1', 'SELECT 1']); // Do not hide genuinely repeated identical SQL.
+      sql.length = 0;
       const state = await select({ budget: 1 });
-      const calls = () => [...query.mock.calls, ...prepare.mock.calls];
-      const historyQueries = calls().filter(call => String(call[0]).includes('FROM state_history sh'));
+      const historyQueries = sql.filter(text => text.includes('FROM state_history sh'));
       expect(historyQueries).toHaveLength(1);
-      const projection = String(historyQueries[0][0]).split('FROM state_history')[0];
+      const projection = historyQueries[0].split('FROM state_history')[0];
       expect(projection).not.toMatch(/SELECT[\s\S]*,\s*sh\.(old_value|new_value)\s*[,\n]/);
-      const before = calls().length; formatStateBlock(state); expect(calls()).toHaveLength(before);
-    } finally { query.mockRestore(); prepare.mockRestore(); }
+      const before = sql.length; formatStateBlock(state); expect(sql).toHaveLength(before);
+    } finally { db = actual; }
   });
 });
