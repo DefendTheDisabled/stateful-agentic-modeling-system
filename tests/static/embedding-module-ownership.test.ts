@@ -517,8 +517,10 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // Re-pinned by CP-stm-104 v0.9, which adds migration 17 `cp104_history_write_id` (Principal's registry ruling, ISC
     // 6169): one nullable state_history column, additive only, declared by named constant like 11-16, and slot 17 bound
     // to its name like slot 16 (shared slot reader and message). No table, index or trigger. Previous pin de291d39..
+    // Then (Confirmation 6 I1) migration 17's number and name move to schema.ts and are re-exported here; no version,
+    // table, index or trigger added. Previous pin 4f1e5811..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('4f1e58119434cdde97f62897cc6600d5799c97d90d0da27ac421e2c8d25956da');
+      .toBe('0a2c29ed560f1cfddfd3c91f1c4c5cd0b2d8c7af8ea4851ac85662f2918bb79e');
     // NOTE ON WHAT THIS REGEX CAN AND CANNOT SEE — recorded because the arm's title is now
     // narrower than it sounds. `/version:\s*(\d+)/` matches NUMERIC LITERALS only. Both
     // CP-068 and CP-063 declare their slots as named constants (`version:
@@ -566,8 +568,10 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // Re-pinned by CP-stm-104 v0.9: `applyHistoryWriteIdSchema` adds the nullable state_history.write_id column, called
     // by applySchema and by migration 17 so fresh and migrated DDL match; the slot-16 reader and message generalized to
     // any slot (version 16's output unchanged). No table, index or trigger. Previous pin 03c3cf4a..
+    // Then (Confirmation 6 I1) migration 17's number and name live here, and B1 refuses a foreign slot-17 stamp before
+    // any drop, delete or reset, as it does slot 16 (read-only). No table, index or trigger. Previous pin 2a5ba551..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('2a5ba5513786a1f646ed77e5e500887b7de0b88572b9c8b9318fe4f05a64a705');
+      .toBe('41bfbe0a9fdd68b7a5e561ed6fd7027b6b5aac9ae7f68ef70f6a28d903955330');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {

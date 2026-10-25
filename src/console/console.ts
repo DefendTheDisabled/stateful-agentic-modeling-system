@@ -209,11 +209,14 @@ function listed(items: string[]): { items: string[]; omitted: number } {
 
 /**
  * v0.9: a content write is wide unless it only repointed citations of one of the unit's sampled stale entries to that
- * entry's successors (the offer's one allowed change, citationRepointOnly); a removed citation is wide.
+ * entry's successors (the offer's one allowed change, citationRepointOnly); a removed citation is wide. 'unresolved'
+ * when the only doubt is a target the bounded successor walk could not place (Confirmation 6 I2).
  */
-function wideContentWrite(db: Database, before: string, after: string, cited: readonly string[], forms: OwnProjectForms): boolean {
+function wideContentWrite(db: Database, before: string, after: string, cited: readonly string[], forms: OwnProjectForms): boolean | 'unresolved' {
   const old = before === 'null' ? '' : before;
-  return !cited.some(c => (citationRepointOnly(old, after, c, successorChain(db, forms, c), forms, null) ?? 0) > 0);
+  const results = cited.map(c => citationRepointOnly(old, after, c, successorChain(db, forms, c), forms, null));
+  if (results.some(r => typeof r === 'number' && r > 0)) return false;
+  return results.includes('unresolved') ? 'unresolved' : true;
 }
 
 /** The first write in the window that removed (repointed or dropped) a citation of `cited` from the unit's field. */
@@ -396,8 +399,8 @@ function queueHealth(db: Database, forms: OwnProjectForms, records: Record104[],
       if (write.creation || !isSm(write.actor_id) || write.ids.some(id => recordedHistory.has(id))) continue;
       const retired = write.fields.has('invalid_at') && write.fields.get('invalid_at')!.new !== 'null';
       const content = write.fields.get('content');
-      const wide = !!content && wideContentWrite(db, content.old ?? '', content.new, citedHere, forms);
-      if (retired || wide) ownAttributed.push(`${forms.name}:${entryNumber(unitId)} ${write.at} ${retired ? 'retired' : 'wide content write'} (history ${write.history_id})`);
+      const wide = content ? wideContentWrite(db, content.old ?? '', content.new, citedHere, forms) : false;
+      if (retired || wide) ownAttributed.push(`${forms.name}:${entryNumber(unitId)} ${write.at} ${retired ? 'retired' : wide === 'unresolved' ? 'content write, successor unresolved' : 'wide content write'} (history ${write.history_id})`);
     }
   }
   // (e) misled ratings in the window and the governed writes to their entries within seven days (owner-audit candidates).

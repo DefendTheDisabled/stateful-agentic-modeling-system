@@ -29,7 +29,8 @@ import {
 export type Outcome = 'repaired' | 'no_change' | 'routed' | 'deferred' | 'owner_repaired' | 'owner_no_change';
 export type Diagnosis = 'stale_pointer' | 'historical' | 'matching' | 'content' | 'structural' | 'no_defect' | 'insufficient_evidence';
 export type Origin = 'request' | 'offer' | 'pass' | 'owner';
-export type WriteWidth = 'field' | 'span' | 'wider';
+/** `unresolved`: the write repointed a citation to an entry the bounded successor walk could not place (I2); not counted as wider. */
+export type WriteWidth = 'field' | 'span' | 'wider' | 'unresolved';
 export type Attribution = 'own' | 'caller' | 'director';
 
 export interface RepairReceipt {
@@ -246,33 +247,55 @@ export function sentenceDiff(before: string, after: string): { removed: string[]
 const CHECKED_TIME = String.raw`\s*·?\s*checked\s+\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?`;
 const CHECKED_TAIL = new RegExp('^' + CHECKED_TIME, 'i');
 
+/** Whether an entry number is in a cited entry's replacement chain: true, false, or null when the bounded walk could not tell. */
+export interface Successors { has(number: string): boolean | null }
+
+/** Chain steps one lookup may walk before it reports unresolved; each step is one indexed read. */
+export const SUCCESSOR_WALK_STEPS = 256;
+
 /**
- * Entry numbers after `cited` in its replacement chain (each supersession's or merge's successor in turn, as
- * core/replacement.ts walks it), at most 64 steps. Empty when the cited entry is current, unknown or retired without one.
+ * The replacement chain after `cited` (each supersession's or merge's successor in turn, as core/replacement.ts walks
+ * it), asked about one target at a time. The current head comes from the core resolver, whose walk is complete and
+ * cycle-safe, so the target the offer names is always placed; any other target is looked for by walking forward from
+ * `cited`, at most SUCCESSOR_WALK_STEPS steps in all. A walk that ends (no successor, or a cycle) proves absence; one
+ * that runs out of steps answers null — unresolved, never "not a successor" (Confirmation 6 I2).
  */
-export function successorChain(db: Database, forms: OwnProjectForms, cited: string): Set<string> {
-  const chain = new Set<string>();
+export function successorChain(db: Database, forms: OwnProjectForms, cited: string): Successors {
+  const members = new Set<string>();
   const start = entryByNumber(db, forms, cited);
+  const head = start ? findReplacement(db, start.id).current : null;
+  const headNumber = head ? entryNumber(head) : null;
   let rowId: number | undefined = start?.id;
-  for (let step = 0; rowId !== undefined && step < 64; step++) {
-    const next = findReplacement(db, rowId).immediate;
-    if (!next) break;
-    const number = entryNumber(next.entry_id);
-    if (number === cited || chain.has(number)) break;
-    chain.add(number);
-    rowId = next.id;
-  }
-  return chain;
+  let ended = rowId === undefined;
+  let steps = 0;
+  return {
+    has(number: string): boolean | null {
+      if (number === headNumber || members.has(number)) return true;
+      while (!ended && steps < SUCCESSOR_WALK_STEPS) {
+        steps++;
+        const next = findReplacement(db, rowId!).immediate;
+        if (!next) { ended = true; break; }
+        const found = entryNumber(next.entry_id);
+        if (found === cited || members.has(found)) { ended = true; break; }
+        members.add(found);
+        rowId = next.id;
+        if (found === number) return true;
+      }
+      return ended ? false : null;
+    },
+  };
 }
 
 interface ChainCitation { number: string; checked: string | null; start: number; end: number }
-/** A text with every own citation of `cited` or its successors (and its checked time) masked, and those citations. */
-function maskChain(text: string, cited: string, chain: ReadonlySet<string>, forms: OwnProjectForms): { canon: string; cites: ChainCitation[] } {
+/**
+ * A text with every own citation (and its checked time) masked, and those citations in order. Masking every citation,
+ * not only a precomputed chain, lets the comparison ask about each changed citation's actual target (I2).
+ */
+function maskChain(text: string, forms: OwnProjectForms): { canon: string; cites: ChainCitation[] } {
   let canon = '', last = 0;
   const cites: ChainCitation[] = [];
   for (const match of text.matchAll(ownCitationPattern(forms.name, forms.uuid))) {
     const number = match[1];
-    if (number !== cited && !chain.has(number)) continue;
     const start = match.index!, end = start + match[0].length;
     const tail = CHECKED_TAIL.exec(text.slice(end));
     canon += text.slice(last, start) + '\u0000';
@@ -287,20 +310,25 @@ function maskChain(text: string, cited: string, chain: ReadonlySet<string>, form
  * one for one, by citations of entries in its replacement chain, each with its checked time free to change; nothing
  * else differs but whitespace. When `digest` is given, every replaced citation lies in the sentence with that digest.
  * Returns how many citations were replaced, or null when anything else changed. A removed citation is not a repoint.
+ * Returns 'unresolved' when the only doubt is a target the bounded successor walk could not place (I2).
  */
-export function citationRepointOnly(before: string, after: string, cited: string, chain: ReadonlySet<string>,
-  forms: OwnProjectForms, digest: string | null): number | null {
-  const b = maskChain(before, cited, chain, forms), a = maskChain(after, cited, chain, forms);
+export function citationRepointOnly(before: string, after: string, cited: string, chain: Successors,
+  forms: OwnProjectForms, digest: string | null): number | null | 'unresolved' {
+  const b = maskChain(before, forms), a = maskChain(after, forms);
   if (b.canon !== a.canon || b.cites.length !== a.cites.length) return null;
   let replaced = 0;
+  let unresolved = false;
   for (let i = 0; i < b.cites.length; i++) {
     const was = b.cites[i], now = a.cites[i];
     if (was.number === now.number) { if (was.checked !== now.checked) return null; continue; }
-    if (was.number !== cited || !chain.has(now.number)) return null;
+    if (was.number !== cited) return null;
     if (digest !== null && digest8(sentenceAround(before, was.start, was.end)) !== digest) return null;
+    const member = chain.has(now.number);
+    if (member === false) return null;
+    if (member === null) unresolved = true;
     replaced++;
   }
-  return replaced;
+  return unresolved ? 'unresolved' : replaced;
 }
 
 /** Own-project citations of entry `cited` in a text. */
@@ -321,7 +349,7 @@ const carriesKey = (text: string, item: ParsedItem, forms: OwnProjectForms) =>
  * repointed citations of the cited entry the same way — changing no other journaled field but metadata; otherwise
  * `wider`. A removed citation, a reworded sentence or any other change is `wider`.
  */
-export function stalePointerChange(write: HistoryWrite, item: ParsedItem, forms: OwnProjectForms, chain: ReadonlySet<string>,
+export function stalePointerChange(write: HistoryWrite, item: ParsedItem, forms: OwnProjectForms, chain: Successors,
   predecessor?: { content: string; compact_summary: string | null }): { field: 'content' | 'compact_summary'; width: WriteWidth; before: string } | null {
   for (const field of ['content', 'compact_summary'] as const) {
     const change = write.fields.get(field);
@@ -339,12 +367,14 @@ export function stalePointerChange(write: HistoryWrite, item: ParsedItem, forms:
 }
 
 function staleWidth(write: HistoryWrite, field: 'content' | 'compact_summary', item: ParsedItem, forms: OwnProjectForms,
-  chain: ReadonlySet<string>, before: string, after: string): WriteWidth {
+  chain: Successors, before: string, after: string): WriteWidth {
   for (const name of write.fields.keys()) if (!SIDE_FIELDS.has(name)) return 'wider';
-  if (!citationRepointOnly(before, after, item.cited!, chain, forms, item.digest)) return 'wider';
+  const main = citationRepointOnly(before, after, item.cited!, chain, forms, item.digest);
+  if (main === null || main === 0) return 'wider';
   const other = write.fields.get(field === 'content' ? 'compact_summary' : 'content');
-  if (other && citationRepointOnly(decoded(other.old), decoded(other.new), item.cited!, chain, forms, null) === null) return 'wider';
-  return 'span';
+  const side = other ? citationRepointOnly(decoded(other.old), decoded(other.new), item.cited!, chain, forms, null) : 0;
+  if (side === null) return 'wider';
+  return main === 'unresolved' || side === 'unresolved' ? 'unresolved' : 'span';
 }
 
 /** A reported item's content or citation change: `span` for at most one sentence out and one in, else `wider`. */
@@ -481,7 +511,7 @@ interface QualifyOptions {
 function qualifyingWrites(db: Database, forms: OwnProjectForms, entry: EntryRow, sinceAt: string | null, diagnosis: Diagnosis,
   options: QualifyOptions): Qualifier[] {
   const out: Qualifier[] = [];
-  const chain = diagnosis === 'stale_pointer' && options.item?.kind === 'stale' ? successorChain(db, forms, options.item.cited!) : new Set<string>();
+  const chain: Successors = diagnosis === 'stale_pointer' && options.item?.kind === 'stale' ? successorChain(db, forms, options.item.cited!) : new Set<string>();
   for (const write of readWrites(db, entry.id, sinceAt)) {
     // v0.9: only a stamped write is one known write; history from before migration 17 binds nothing.
     if (!write.exact) continue;

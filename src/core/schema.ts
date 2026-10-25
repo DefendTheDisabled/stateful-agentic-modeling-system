@@ -350,6 +350,14 @@ export const SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION = 16;
 export const SESSION_INDEX_DIRECTORIES_MIGRATION_NAME = 'cp094_session_index_directories';
 
 /**
+ * CP-stm-104: per-write identity in the change history. The number follows ship order (Principal's registry ruling,
+ * ISC 6169): 17 ships with CP-104 in the coming deployment; CP-093 C1 moves to 18 at its later build. Change only by a
+ * new registry ruling; the composer re-checks ascending order with no gaps at every composition.
+ */
+export const CP104_HISTORY_WRITE_ID_MIGRATION_VERSION = 17;
+export const CP104_HISTORY_WRITE_ID_MIGRATION_NAME = 'cp104_history_write_id';
+
+/**
  * Whether this database ran CP-stm-094 E's catalog migration, by version AND name: `applied`
  * (stamped 16 as `cp094_session_index_directories`), `absent` (no stamp 16), or `foreign` (16
  * stamped by another migration - not E, whatever the max version says). Read-only; a database
@@ -1117,7 +1125,14 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
   // CP-stm-094 audit M-E5: this runs BEFORE the migrations, which refuse a foreign stamp at 16.
   // Refuse here first - before any drop, delete or cursor reset - so a database another build
   // migrated is left exactly as it was; the check is repeated under the write lock below.
+  // CP-stm-104 Confirmation 6 I1: slot 17 is guarded the same way, so a database another build stamped at 17 keeps
+  // its index rows and progress cursor when the migration runner then refuses it.
   const foreignStamp = (): EnsureIndexTablesResult | null => {
+    const writeIdStamp = migrationSlotStamp(db, CP104_HISTORY_WRITE_ID_MIGRATION_VERSION);
+    if (writeIdStamp && writeIdStamp.name !== CP104_HISTORY_WRITE_ID_MIGRATION_NAME) {
+      return { ...empty(), outcome: 'refused', error: migrationSlotConflictMessage(
+        CP104_HISTORY_WRITE_ID_MIGRATION_VERSION, CP104_HISTORY_WRITE_ID_MIGRATION_NAME, writeIdStamp) };
+    }
     const stamp = sessionScopeSlotStamp(db);
     return stamp && stamp.name !== SESSION_INDEX_DIRECTORIES_MIGRATION_NAME
       ? { ...empty(), outcome: 'refused', error: sessionScopeSlotConflictMessage(stamp) }

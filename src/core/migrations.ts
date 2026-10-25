@@ -21,6 +21,8 @@ import {
   SESSION_INDEX_PROGRESS_KEYS,
   applyInjectionLogCarrierSchema,
   applyHistoryWriteIdSchema,
+  CP104_HISTORY_WRITE_ID_MIGRATION_VERSION,
+  CP104_HISTORY_WRITE_ID_MIGRATION_NAME,
   migrationSlotStamp,
   migrationSlotConflictMessage,
   sessionScopeSlotConflictMessage,
@@ -105,13 +107,9 @@ export const CP087_COVERAGE_MIGRATION_NAME = 'cp087_search_coverage';
 
 export const CP078_MIGRATION_VERSION = 13;
 
-/**
- * CP-stm-104: per-write identity in the change history. The number follows ship order (Principal's registry ruling,
- * ISC 6169): 17 ships with CP-104 in the coming deployment; CP-093 C1 moves to 18 at its later build. Change only by a
- * new registry ruling; the composer re-checks ascending order with no gaps at every composition.
- */
-export const CP104_HISTORY_WRITE_ID_MIGRATION_VERSION = 17;
-export const CP104_HISTORY_WRITE_ID_MIGRATION_NAME = 'cp104_history_write_id';
+// CP-stm-104 migration 17: its number and name live in schema.ts beside slot 16's (one home; ensureIndexTables
+// refuses a foreign stamp in either slot before rebuilding anything). Re-exported here for existing importers.
+export { CP104_HISTORY_WRITE_ID_MIGRATION_VERSION, CP104_HISTORY_WRITE_ID_MIGRATION_NAME };
 
 /** Name stamped in `schema_migrations` for the CP-stm-078 migration. */
 export const CP078_MIGRATION_NAME = 'cp078_injection_log_carriers';
