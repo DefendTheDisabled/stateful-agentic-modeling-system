@@ -64,6 +64,7 @@ export function settlementRegistry(): SettlementRegistry {
       return [...new Set([...claims.values()].filter(claim => claim.dbPath === dbPath && claim.table === table)
         .flatMap(claim => [...claim.rows]))];
     },
+    // Diagnostic/test-only: lease labels report residuals; they do not enforce exclusion.
     held: lease => [...residuals.values()].some(operation => operation.leases.includes(lease)),
     retain(operations, close, record) {
       for (const operation of operations) residuals.set(operation.id, operation);
