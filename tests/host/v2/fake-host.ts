@@ -1,12 +1,46 @@
-import type { Context, Cleanup } from '@sams/opencode-v2';
+import type { Context, Cleanup, ToolInfo, ToolContext, PermissionInput } from '@sams/opencode-v2';
 
 /** P1 subset only. Native response envelopes and further domains arrive with their phases. */
 export function fakeHost(directory: string, canonical = directory) {
   let disposer: Cleanup | undefined;
+  const tools = new Map<string, ToolInfo>();
+  const assertions: PermissionInput[] = [];
+  const permissionHooks: Array<(evaluation: { effect: 'allow' | 'ask' | 'deny' }) => void> = [];
   const host = {
     location: { directory, project: { id: 'fixture-project', directory: canonical, canonical } },
     app: { name: 'opencode', version: 'f4570e46c9', channel: 'test' },
     options: {}, generationCalls: 0, subscriptions: 0,
+    tools, assertions,
+    prompts: 0,
+    directTools() { return [...tools.values()].filter(tool => tool.options?.codemode === false); },
+    async invoke(name: string, input: unknown, call: ToolContext) {
+      const tool = host.directTools().find(tool => tool.name === name);
+      if (!tool) throw new Error(`Direct tool not found: ${name}`);
+      const result = await tool.execute(tool.input.parse(input), call);
+      // The real host rejects schema-less output (core/src/tool/runtime.ts:47–48).
+      if ('output' in result) throw new Error('Tool result declared output without an output schema');
+      return result;
+    },
+    tool: {
+      async transform(callback: (editor: { add(tool: ToolInfo): void }) => void) {
+        const owned: string[] = [];
+        callback({ add(tool) { tools.set(tool.name, tool); owned.push(tool.name); } });
+        return { dispose: async () => { for (const name of owned) tools.delete(name); } };
+      },
+    },
+    permission: {
+      async hook(_name: 'evaluate', callback: (evaluation: { effect: 'allow' | 'ask' | 'deny' }) => void) {
+        permissionHooks.push(callback);
+        return { dispose: async () => { const index = permissionHooks.indexOf(callback); if (index >= 0) permissionHooks.splice(index, 1); } };
+      },
+      async assert(input: PermissionInput) {
+        assertions.push(input);
+        const evaluation = { effect: 'allow' as 'allow' | 'ask' | 'deny' };
+        for (const hook of permissionHooks) hook(evaluation);
+        if (evaluation.effect === 'deny') throw new Error('Permission denied');
+        if (evaluation.effect === 'ask') host.prompts++; // fake user approves once
+      },
+    },
     async mount(setup: (context: Context) => Cleanup | Promise<Cleanup>) {
       disposer = await setup(host); return disposer;
     },
