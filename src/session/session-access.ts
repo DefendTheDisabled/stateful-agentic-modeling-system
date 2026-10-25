@@ -30,6 +30,7 @@ import type { SamsConfig } from '../plugin/config.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
 import { toSqliteUtcBound } from '../utils/date-bounds.js';
 import { samsDebug } from '../core/debug.js';
+import { hostXdgDir } from '../plugin/config.js';
 import {
   allOnce,
   bindSessionSource,
@@ -55,7 +56,7 @@ let sessionDbAttempted = false;
  * reading the SAME DB the host writes, which matters for isolated builds (e.g. the
  * v1.17.11 staging build that points OPENCODE_DB at opencode-migration.db). When the
  * override is unset (default installs, and at cutover once the override is dropped),
- * falls back to {XDG_DATA_HOME}/opencode/opencode.db.
+ * falls back to {XDG_DATA_HOME || <home>/.local/share}/opencode/opencode.db, as the host does.
  *
  * Returns null when neither an override nor a usable data home is available.
  */
@@ -63,10 +64,8 @@ export function resolveOpenCodeDbPath(environment: NodeJS.ProcessEnv = process.e
   const override = environment.OPENCODE_DB;
   if (override && override.trim().length > 0) return override;
 
-  const dataHome = environment.XDG_DATA_HOME
-    ?? (process.platform === 'win32'
-      ? (environment.LOCALAPPDATA ?? '')
-      : `${environment.HOME}/.local/share`);
+  // CP-stm-092 P6: the host's rule, XDG_DATA_HOME || <home>/.local/share, on every platform.
+  const dataHome = hostXdgDir('data', environment);
 
   if (!dataHome) return null;
 

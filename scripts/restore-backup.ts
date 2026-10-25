@@ -19,17 +19,22 @@
  *   --list               List available backups with metadata
  *   --verify <filename>  Verify backup integrity without restoring
  *   --no-safety-copy     Skip creating pre-restore safety copy (not recommended)
+ *   --confirm-closed     I have closed every OpenCode window that uses this database
+ *                        (needed only for a database not in WAL mode)
  *   --help               Show this help
+ *
+ * The steps that touch the live database are in restore-steps.ts (CP-stm-092 P1).
  */
 
 import { Database } from 'bun:sqlite';
 import {
-  existsSync, readdirSync, statSync, copyFileSync, renameSync, unlinkSync,
+  existsSync, readdirSync, statSync, unlinkSync,
   readFileSync, writeFileSync,
 } from 'node:fs';
-import { join, resolve, basename } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as zlib from 'node:zlib';
+import { prepareRestore, publishRestore } from './restore-steps.js';
 
 // ─── Argument Parsing ───────────────────────────────────────
 
@@ -44,6 +49,7 @@ interface Args {
   list: boolean;
   verifyFilename: string | null;
   noSafetyCopy: boolean;
+  confirmClosed: boolean;
   help: boolean;
 }
 
@@ -58,6 +64,7 @@ function parseArgs(): Args {
     list: false,
     verifyFilename: null,
     noSafetyCopy: false,
+    confirmClosed: false,
     help: false,
   };
 
@@ -84,6 +91,9 @@ function parseArgs(): Args {
         break;
       case '--no-safety-copy':
         result.noSafetyCopy = true;
+        break;
+      case '--confirm-closed':
+        result.confirmClosed = true;
         break;
       case '--help':
       case '-h':
@@ -116,7 +126,14 @@ Options:
   --list               List available backups with metadata
   --verify <filename>  Verify backup integrity without restoring
   --no-safety-copy     Skip creating pre-restore safety copy (not recommended)
+  --confirm-closed     I have closed every OpenCode window that uses this database.
+                       Needed only for a database not in WAL mode (SAMS always uses
+                       WAL), where the script cannot see a window left open but idle.
   --help               Show this help
+
+Before restoring, close every OpenCode window that uses the database, and start none
+until the restore finishes. For --federation that is every window in every project
+of the workspace.
 
 Examples:
   bun run sams/scripts/restore-backup.ts --list
@@ -316,7 +333,7 @@ function restoreBackup(
   dbPath: string,
   backupDir: string,
   filename: string,
-  noSafetyCopy: boolean,
+  options: { noSafetyCopy: boolean; confirmClosed: boolean; federation: boolean },
 ): boolean {
   const backupPath = join(backupDir, filename);
 
@@ -371,133 +388,13 @@ function restoreBackup(
       return false;
     }
 
-    // 3. Check for active connections
-    if (existsSync(dbPath)) {
-      console.log('Step 2: Checking for active connections...');
-      try {
-        // Attempt exclusive lock
-        const testDb = new Database(dbPath);
-        try {
-          testDb.exec('BEGIN EXCLUSIVE');
-          testDb.exec('ROLLBACK');
-          console.log('  ✓ No active connections detected');
-        } finally {
-          testDb.close();
-        }
-      } catch (err) {
-        console.error('  ✗ Database is locked — close all OpenCode sessions before restoring.');
-        return false;
-      }
-
-      // Warn about WAL file
-      const walPath = `${dbPath}-wal`;
-      if (existsSync(walPath)) {
-        const walStat = statSync(walPath);
-        if (walStat.size > 0) {
-          console.warn('  ⚠ WAL file exists — may indicate recent activity or unclean shutdown.');
-        }
-      }
-    }
-
-    // 4. Create pre-restore safety copy
-    if (!noSafetyCopy && existsSync(dbPath)) {
-      console.log('Step 3: Creating pre-restore safety copy...');
-      try {
-        const ts = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
-        const safetyFilename = `sams-pre-restore-${ts}.db`;
-        const safetyPath = join(backupDir, safetyFilename);
-
-        // Try VACUUM INTO first (WAL-safe compacted copy)
-        try {
-          const srcDb = new Database(dbPath);
-          try {
-            // CP-027 audit F6: Load sqlite-vec for vec0-enabled DBs
-            try {
-              const sqliteVec = require('sqlite-vec');
-              srcDb.loadExtension(sqliteVec.getLoadablePath());
-            } catch { /* vec0 may not be in use */ }
-            const escapedPath = safetyPath.replace(/'/g, "''");
-            srcDb.exec(`VACUUM INTO '${escapedPath}'`);
-            console.log(`  ✓ Safety copy created: ${safetyFilename}`);
-          } finally {
-            srcDb.close();
-          }
-        } catch (vacErr) {
-          // CP-027 Rev 5: Fall back to raw file copy if VACUUM INTO fails (e.g., corrupt DB)
-          console.warn(`  ⚠ VACUUM INTO failed (DB may be corrupt): ${(vacErr as Error).message}`);
-          console.warn('  Falling back to raw file copy for safety...');
-          copyFileSync(dbPath, safetyPath);
-          // Also copy WAL/SHM if present
-          for (const suffix of ['-wal', '-shm']) {
-            const walSrc = `${dbPath}${suffix}`;
-            if (existsSync(walSrc)) {
-              copyFileSync(walSrc, `${safetyPath}${suffix}`);
-            }
-          }
-          console.log(`  ✓ Safety copy created (raw copy): ${safetyFilename}`);
-        }
-      } catch (err) {
-        console.error(`  ⚠ Safety copy failed: ${(err as Error).message}`);
-        console.error('  Use --no-safety-copy to skip (not recommended)');
-        return false;
-      }
-    } else if (noSafetyCopy) {
-      console.log('Step 3: Skipping safety copy (--no-safety-copy)');
-    }
-
-    // 5. Atomic replacement: copy decompressed source → .tmp → rename
-    console.log('Step 4: Restoring database...');
-    const tmpPath = `${dbPath}.restore-tmp`;
-    try {
-      // Copy source (decompressed .db, not original .db.br) to temp location
-      copyFileSync(sourcePath, tmpPath);
-
-      // CP-027 audit F5: Platform-safe replacement (Windows can't rename over existing files)
-      if (existsSync(dbPath)) {
-        unlinkSync(dbPath);
-      }
-      // Rename temp to final
-      renameSync(tmpPath, dbPath);
-      console.log('  ✓ Database restored');
-    } catch (err) {
-      console.error(`  ✗ Restore failed: ${(err as Error).message}`);
-      try { unlinkSync(tmpPath); } catch { /* ignore */ }
-      return false;
-    }
-
-    // 6. Remove stale WAL/SHM files
-    console.log('Step 5: Cleaning up WAL/SHM files...');
-    for (const suffix of ['-wal', '-shm']) {
-      const walPath = `${dbPath}${suffix}`;
-      if (existsSync(walPath)) {
-        try {
-          unlinkSync(walPath);
-          console.log(`  ✓ Removed ${basename(walPath)}`);
-        } catch (err) {
-          console.warn(`  ⚠ Could not remove ${basename(walPath)}: ${(err as Error).message}`);
-        }
-      }
-    }
-
-    // 7. Verify restored DB
-    console.log('Step 6: Verifying restored database...');
-    try {
-      const db = new Database(dbPath, { readonly: true });
-      try {
-        const check = db.query<{ integrity_check: string }, []>('PRAGMA integrity_check').get();
-        if (check?.integrity_check === 'ok') {
-          console.log('  ✓ Restored database integrity verified');
-        } else {
-          console.error(`  ✗ Restored database integrity FAILED: ${check?.integrity_check}`);
-          return false;
-        }
-      } finally {
-        db.close();
-      }
-    } catch (err) {
-      console.error(`  ✗ Cannot verify restored database: ${(err as Error).message}`);
-      return false;
-    }
+    // 3-7. Gate, safety copy, fold and sidecar disposal, one rename, sidecar and integrity checks
+    // (CP-stm-092 P1; restore-steps.ts).
+    const prepared = prepareRestore({
+      dbPath, sourcePath, backupDir, federation: options.federation,
+      noSafetyCopy: options.noSafetyCopy, confirmClosed: options.confirmClosed,
+    });
+    if (prepared === null || !publishRestore(prepared)) return false;
 
     // 8. Success
     console.log('\n✓ Restore complete!');
@@ -543,11 +440,6 @@ if (args.federation) {
   for (const name of [args.backupFilename, args.verifyFilename]) {
     if (name !== null) assertBackupFileName(name, backupDir);
   }
-  // Without CP-stm-092 P1's guarded absent-target path, a federation restore requires an existing
-  // target; this binding fixes redirection, not the known physical-restore hazards.
-  if (args.backupFilename && !args.list && !args.verifyFilename && !existsSync(dbPath)) {
-    fail(`Federation target does not exist: ${dbPath}. Restoring into an absent federation database is not available in this build; nothing was created.`);
-  }
 } else {
   backupDir = resolveBackupDir(args.projectPath);
   dbPath = resolveDbPath(args.projectPath);
@@ -564,7 +456,9 @@ if (args.verifyFilename) {
 }
 
 if (args.backupFilename) {
-  const ok = restoreBackup(dbPath, backupDir, args.backupFilename, args.noSafetyCopy);
+  const ok = restoreBackup(dbPath, backupDir, args.backupFilename, {
+    noSafetyCopy: args.noSafetyCopy, confirmClosed: args.confirmClosed, federation: args.federation,
+  });
   process.exit(ok ? 0 : 1);
 }
 

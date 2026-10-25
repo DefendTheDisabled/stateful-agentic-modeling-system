@@ -29,7 +29,7 @@ import { fileURLToPath } from 'node:url';
 
 import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
-import { composeProductionBroker } from '../../src/embedding/broker/production.js';
+import { composeProductionBroker, type BrokerCompositionRefusal } from '../../src/embedding/broker/production.js';
 import {
   bindingForProvider,
   modelClosureFor,
@@ -39,15 +39,18 @@ import {
   createEmbeddingProvider,
   InProcessEmbeddingProvider,
   UnavailableEmbeddingProvider,
+  refusedEmbeddingProviderPair,
 } from '../../src/write/embedding.js';
 import { AvailabilitySeam, type AvailabilityUpdate } from '../../src/embedding/broker/availability.js';
 import { resolveConfig } from '../../src/plugin/config.js';
 import {
+  FROZEN_TOAST_PAYLOADS,
   getEmbeddingAvailability,
   getSemanticUnavailableInfo,
+  registerToastAdapter,
   resetEmbeddingHealthForTests,
 } from '../../src/core/embedding-health.js';
-import { embeddingRecoveryClass } from '../../src/types.js';
+import { embeddingRecoveryClass, type EmbeddingStartRefusalCause } from '../../src/types.js';
 
 const PACKAGE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const WORKER_SOURCE = readFileSync(
@@ -350,6 +353,10 @@ describe('CP-063 §14.2 — the flag selects the broker or the rollback provider
       const pair = withEmptyModelCache((modelsRoot) =>
         createEmbeddingProvider({ ...SELECTION, embedding_broker_enabled: true }, { modelsRoot }));
       expect(pair.foreground).toBeInstanceOf(UnavailableEmbeddingProvider);
+      // CP-stm-092 P7: the typed cause is on the provider from construction. Off Windows the
+      // platform check refuses first.
+      const expectedCause = process.platform === 'win32' ? 'model_artifacts_absent' : 'unsupported_platform';
+      expect(pair.foreground.startRefusal).toEqual({ reason: 'broker_cannot_start', cause: expectedCause });
       expect(getEmbeddingAvailability()).toEqual({ available: true });
 
       expect(await pair.foreground.embedQuery('force the refused provider path')).toBeNull();
@@ -357,17 +364,33 @@ describe('CP-063 §14.2 — the flag selects the broker or the rollback provider
       const condition = getEmbeddingAvailability();
       expect(condition.available).toBe(false);
       if (condition.available) throw new Error('composition refusal was not made visible');
-      expect(condition.reason).toBe('broker_composition_refused');
+      expect(condition.reason).toBe('broker_cannot_start');
       expect(getSemanticUnavailableInfo()).toEqual({
-        reason: 'broker_composition_refused',
+        reason: 'broker_cannot_start',
         scope: 'local_project',
       });
 
+      // Neither "replace the process" nor "when the service returns": an operator change.
       const recovery = embeddingRecoveryClass(condition.reason);
-      expect(recovery).toBe('replace_realm');
+      expect(recovery).toBe('operator_change');
     } finally {
       resetEmbeddingHealthForTests();
     }
+  });
+
+  test('CP-stm-092 P7: an untabled provider setting is refused as broker_cannot_start, never substituted', () => {
+    const pair = withEmptyModelCache((modelsRoot) => createEmbeddingProvider({
+      ...SELECTION,
+      embedding_broker_enabled: true,
+      // Not a member of the two-valued vocabulary, so it has no tabled binding.
+      embedding_broker_execution_provider: 'cuda' as unknown as typeof SELECTION.embedding_broker_execution_provider,
+    }, { modelsRoot }));
+    expect(pair.foreground).toBeInstanceOf(UnavailableEmbeddingProvider);
+    expect(pair.foreground).not.toBeInstanceOf(InProcessEmbeddingProvider);
+    expect(pair.foreground.startRefusal).toEqual({
+      reason: 'broker_cannot_start',
+      cause: process.platform === 'win32' ? 'untabled_provider' : 'unsupported_platform',
+    });
   });
 
   test('the two configs reach DIFFERENT providers — the flag is genuinely read', () => {
@@ -380,6 +403,56 @@ describe('CP-063 §14.2 — the flag selects the broker or the rollback provider
 
     expect(disabled.foreground).toBeInstanceOf(InProcessEmbeddingProvider);
     expect(enabled.foreground).toBeInstanceOf(UnavailableEmbeddingProvider);
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* 3a — CP-stm-092 P7 (G7): every refusal row through the factory's branch      */
+/* ------------------------------------------------------------------------- */
+
+describe('CP-stm-092 P7 — every broker composition refusal is broker_cannot_start / operator_change', () => {
+  const CAUSES = [
+    'unsupported_platform',
+    'unsupported_architecture',
+    'untabled_provider',
+    'model_artifacts_absent',
+    'dependency_manifest_unreadable',
+  ] as const satisfies readonly EmbeddingStartRefusalCause[];
+
+  for (const cause of CAUSES) {
+    test(`${cause}: typed cause at construction, one operator_change toast on entry, no in-process provider`, async () => {
+      resetEmbeddingHealthForTests();
+      const toasts: unknown[] = [];
+      registerToastAdapter((payload) => { toasts.push(payload); });
+      try {
+        const pair = refusedEmbeddingProviderPair(cause);
+        expect(pair.foreground).toBe(pair.background);
+        expect(pair.foreground).toBeInstanceOf(UnavailableEmbeddingProvider);
+        expect(pair.foreground).not.toBeInstanceOf(InProcessEmbeddingProvider);
+        expect(pair.foreground.startRefusal).toEqual({ reason: 'broker_cannot_start', cause });
+        // Known before the first embed; the realm condition itself is entered by the first failure.
+        expect(getEmbeddingAvailability()).toEqual({ available: true });
+        expect(toasts).toEqual([]);
+
+        expect(await pair.foreground.embedQuery('a')).toBeNull();
+        expect(await pair.background.embedDocumentBatch!(['b', 'c'])).toEqual([null, null]);
+        const condition = getEmbeddingAvailability();
+        expect(condition.available === false && condition.reason).toBe('broker_cannot_start');
+        expect(embeddingRecoveryClass('broker_cannot_start')).toBe('operator_change');
+        // One toast for the episode, by identity, and it is the operator_change payload.
+        expect(toasts).toHaveLength(1);
+        expect(toasts[0]).toBe(FROZEN_TOAST_PAYLOADS['entered:operator_change']);
+      } finally {
+        resetEmbeddingHealthForTests();
+      }
+    });
+  }
+
+  test('the cause vocabulary is the composition refusal vocabulary (alias, not a copy)', () => {
+    // A compile-time equality: each direction must be assignable.
+    const asCause: EmbeddingStartRefusalCause = 'model_artifacts_absent' as BrokerCompositionRefusal;
+    const asRefusal: BrokerCompositionRefusal = 'unsupported_platform' as EmbeddingStartRefusalCause;
+    expect([asCause, asRefusal]).toEqual(['model_artifacts_absent', 'unsupported_platform']);
   });
 });
 

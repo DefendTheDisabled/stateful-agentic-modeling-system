@@ -171,19 +171,45 @@ export function resolveSystemTemp(): string {
   return assertCanonicalDirectory(systemTemp, 'System temp root');
 }
 
+/**
+ * The directory the SAMS test namespace lives in (CP-stm-092 P8/C4).
+ *
+ * On Windows it stays `<temp>\opencode`, the established per-user OpenCode
+ * temp root. On POSIX the system temp is shared by every local user, and a
+ * fixed `<temp>/opencode/sams-test-runs` created by the first user locked out
+ * every later one (measured: EACCES at root creation, exit 98). There the
+ * namespace sits directly in the system temp and carries the user's uid.
+ */
+export function getNamespaceParent(systemTemp: string, platform: NodeJS.Platform = process.platform): string {
+  return platform === 'win32' ? join(systemTemp, 'opencode') : systemTemp;
+}
+
 export function getRunNamespace(systemTemp = resolveSystemTemp()): string {
-  return join(systemTemp, 'opencode', 'sams-test-runs');
+  const name = process.platform === 'win32' ? 'sams-test-runs' : `sams-test-runs-${process.getuid!()}`;
+  return join(getNamespaceParent(systemTemp), name);
+}
+
+/**
+ * The parent is the system temp itself (POSIX) or its direct child (Windows),
+ * and the namespace is a direct child of the parent.
+ */
+function namespaceTopologyHolds(systemTemp: string, parent: string, namespace: string): boolean {
+  return (parent === systemTemp || isDirectChild(systemTemp, parent)) && isDirectChild(parent, namespace);
 }
 
 export function ensureRunNamespace(systemTemp = resolveSystemTemp()): string {
   const canonicalSystemTemp = assertCanonicalDirectory(systemTemp, 'System temp root');
-  const openCodeRoot = ensureCanonicalDirectory(join(canonicalSystemTemp, 'opencode'), 'OpenCode temp root');
-  if (!isDirectChild(canonicalSystemTemp, openCodeRoot)) {
-    throw new SupervisionError('namespace_containment', 'OpenCode temp root is not a direct child of system temp');
+  const parentPath = getNamespaceParent(canonicalSystemTemp);
+  // POSIX's parent is the canonical system temp, which already exists.
+  const parent = parentPath === canonicalSystemTemp
+    ? canonicalSystemTemp
+    : ensureCanonicalDirectory(parentPath, 'OpenCode temp root');
+  if (!(parent === canonicalSystemTemp || isDirectChild(canonicalSystemTemp, parent))) {
+    throw new SupervisionError('namespace_containment', 'SAMS test namespace parent is not the system temp or its direct child');
   }
-  const namespace = ensureCanonicalDirectory(join(openCodeRoot, 'sams-test-runs'), 'SAMS test namespace');
-  if (!isDirectChild(openCodeRoot, namespace)) {
-    throw new SupervisionError('namespace_containment', 'SAMS test namespace is not a direct child of OpenCode temp');
+  const namespace = ensureCanonicalDirectory(getRunNamespace(canonicalSystemTemp), 'SAMS test namespace');
+  if (!namespaceTopologyHolds(canonicalSystemTemp, parent, namespace)) {
+    throw new SupervisionError('namespace_containment', 'SAMS test namespace is not a direct child of its parent');
   }
   return namespace;
 }
@@ -197,9 +223,9 @@ function assertExistingRunNamespace(systemTemp: string, namespace: string): void
   if (expectedNamespace !== namespace) {
     throw new SupervisionError('namespace_drift', 'SAMS test namespace changed during supervised test run');
   }
-  const openCodeRoot = assertCanonicalDirectory(join(currentSystemTemp, 'opencode'), 'OpenCode temp root');
+  const parent = assertCanonicalDirectory(getNamespaceParent(currentSystemTemp), 'SAMS test namespace parent');
   const currentNamespace = assertCanonicalDirectory(expectedNamespace, 'SAMS test namespace');
-  if (!isDirectChild(currentSystemTemp, openCodeRoot) || !isDirectChild(openCodeRoot, currentNamespace)) {
+  if (!namespaceTopologyHolds(currentSystemTemp, parent, currentNamespace)) {
     throw new SupervisionError('namespace_containment', 'SAMS test namespace containment changed');
   }
 }

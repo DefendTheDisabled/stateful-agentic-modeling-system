@@ -2,12 +2,17 @@ import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { homedir } from 'node:os';
 import {
   extractFrontmatterField,
   getTemplatesDir,
   installTemplates,
+  removeFrontmatterField,
+  resolveOpenCodeConfigDir,
+  syncFile,
   TEMPLATE_MANIFEST,
 } from '../../src/plugin/installer.js';
+import { hostXdgDir } from '../../src/plugin/config.js';
 import { parseCp060SkillForOpenCodeDiscovery } from '../../src/migration/agent-identity.js';
 
 describe('SAMS template installer active migration-skill acceptance', () => {
@@ -66,10 +71,13 @@ describe('SAMS template installer active migration-skill acceptance', () => {
       const templatesDir = getTemplatesDir();
       const installedManager = readFileSync(managerPath, 'utf8');
       const canonicalManager = readFileSync(join(templatesDir, 'agent', 'state-manager.md'), 'utf8');
-      const expectedCustomManager = canonicalManager.replace(
+      // CP-stm-092 P5: the fixture changed the model and has no variant line, so the template's
+      // variant (which belongs to the template's model) is dropped.
+      const expectedCustomManager = removeFrontmatterField(canonicalManager.replace(
         /^model: .*$/mu,
         'model: user/custom-state-manager',
-      );
+      ), 'variant');
+      expect(extractFrontmatterField(expectedCustomManager, 'variant')).toBeNull();
       expect(extractFrontmatterField(installedManager, 'model')).toBe('user/custom-state-manager');
       expect(installedManager).toBe(expectedCustomManager);
       for (const asset of [
@@ -89,5 +97,96 @@ describe('SAMS template installer active migration-skill acceptance', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('CP-stm-092 P5: the installer keeps the user\'s model selection (model and variant)', () => {
+  const template = readFileSync(join(getTemplatesDir(), 'agent', 'state-manager.md'), 'utf8');
+  const templateModel = extractFrontmatterField(template, 'model');
+  const templateVariant = extractFrontmatterField(template, 'variant');
+
+  function withDeployed(content: string, run: (path: string) => void): void {
+    const root = mkdtempSync(join(tmpdir(), 'sams-p5-installer-'));
+    try {
+      const path = join(root, 'state-manager.md');
+      writeFileSync(path, content);
+      run(path);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+  const stale = (model: string, variant: string | null) => [
+    '---', 'description: older state-manager', 'mode: subagent', `model: ${model}`,
+    ...(variant === null ? [] : [`variant: ${variant}`]), '---', '', '# Older body', '',
+  ].join('\n');
+
+  test('the template carries both fields (premise of these arms)', () => {
+    expect(templateModel).not.toBeNull();
+    expect(templateVariant).not.toBeNull();
+  });
+
+  test('an edited model and variant are both preserved; a second run is a no-op', () => {
+    withDeployed(stale('anthropic/opus-5-5', 'max'), path => {
+      expect(syncFile(template, path, true)).toBe('updated');
+      const written = readFileSync(path, 'utf8');
+      expect(extractFrontmatterField(written, 'model')).toBe('anthropic/opus-5-5');
+      expect(extractFrontmatterField(written, 'variant')).toBe('max');
+      expect(written).toBe(template.replace(/^model: .*$/mu, 'model: anthropic/opus-5-5').replace(/^variant: .*$/mu, 'variant: max'));
+      expect(syncFile(template, path, true)).toBe('skipped');
+    });
+  });
+
+  test('a changed model with no variant line gets no variant (not the template\'s)', () => {
+    withDeployed(stale('anthropic/opus-5-5', null), path => {
+      expect(syncFile(template, path, true)).toBe('updated');
+      const written = readFileSync(path, 'utf8');
+      expect(extractFrontmatterField(written, 'model')).toBe('anthropic/opus-5-5');
+      expect(extractFrontmatterField(written, 'variant')).toBeNull();
+      expect(written).toBe(removeFrontmatterField(template.replace(/^model: .*$/mu, 'model: anthropic/opus-5-5'), 'variant'));
+      expect(syncFile(template, path, true)).toBe('skipped');
+    });
+  });
+
+  test('an unedited file (template model and variant) updates to the template exactly', () => {
+    withDeployed(stale(templateModel!, templateVariant!), path => {
+      expect(syncFile(template, path, true)).toBe('updated');
+      expect(readFileSync(path, 'utf8')).toBe(template);
+      expect(syncFile(template, path, true)).toBe('skipped');
+    });
+  });
+
+  test('the template model with no variant line gets the template variant back', () => {
+    withDeployed(stale(templateModel!, null), path => {
+      expect(syncFile(template, path, true)).toBe('updated');
+      expect(readFileSync(path, 'utf8')).toBe(template);
+    });
+  });
+
+  test('removeFrontmatterField touches only the frontmatter', () => {
+    const doc = '---\r\nmodel: a\r\nvariant: b\r\n---\r\n\r\nvariant: body text stays\r\n';
+    expect(removeFrontmatterField(doc, 'variant')).toBe('---\r\nmodel: a\r\n---\r\n\r\nvariant: body text stays\r\n');
+    expect(removeFrontmatterField('no frontmatter\nvariant: x\n', 'variant')).toBe('no frontmatter\nvariant: x\n');
+  });
+});
+
+describe('CP-stm-092 P6: SAMS resolves the host\'s directories', () => {
+  const home = join(tmpdir(), 'p6-home');
+
+  test('hostXdgDir follows XDG when set, else <home>/.config and <home>/.local/share; empty counts as unset', () => {
+    expect(hostXdgDir('config', { XDG_CONFIG_HOME: '/xdg/config' }, home)).toBe('/xdg/config');
+    expect(hostXdgDir('data', { XDG_DATA_HOME: '/xdg/data' }, home)).toBe('/xdg/data');
+    expect(hostXdgDir('config', {}, home)).toBe(join(home, '.config'));
+    expect(hostXdgDir('data', {}, home)).toBe(join(home, '.local', 'share'));
+    expect(hostXdgDir('config', { XDG_CONFIG_HOME: '' }, home)).toBe(join(home, '.config'));
+    expect(hostXdgDir('data', { XDG_DATA_HOME: '' }, home)).toBe(join(home, '.local', 'share'));
+    // No platform branch: Windows variables do not redirect it.
+    expect(hostXdgDir('config', { APPDATA: 'C:/Users/u/AppData/Roaming' }, home)).toBe(join(home, '.config'));
+    expect(hostXdgDir('data', { LOCALAPPDATA: 'C:/Users/u/AppData/Local' }, home)).toBe(join(home, '.local', 'share'));
+  });
+
+  test('the installer config directory follows the host rule', () => {
+    expect(resolveOpenCodeConfigDir({ XDG_CONFIG_HOME: '/xdg/config' })).toBe(join('/xdg/config', 'opencode'));
+    expect(resolveOpenCodeConfigDir({ APPDATA: 'C:/Users/u/AppData/Roaming' })).toBe(join(homedir(), '.config', 'opencode'));
+    expect(resolveOpenCodeConfigDir({ XDG_CONFIG_HOME: '' })).toBe(join(homedir(), '.config', 'opencode'));
   });
 });

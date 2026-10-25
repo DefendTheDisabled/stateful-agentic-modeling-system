@@ -186,6 +186,19 @@ export function validateForwardedTestArguments(arguments_: readonly string[]): s
   return validated;
 }
 
+/**
+ * The per-test timeout the suite declares (`bunfig.toml` `[test] timeout`).
+ * Bun 1.3.14 does not honour that bunfig key, so the effective limit was
+ * Bun's 5 s default (CP-stm-092 P8/C5, measured). The supervisor therefore
+ * passes it on the command line; an explicit `--timeout` from the caller wins.
+ */
+export const DEFAULT_TEST_TIMEOUT_MS = 30_000;
+
+export function withDefaultTestTimeout(arguments_: readonly string[]): string[] {
+  const hasTimeout = arguments_.some(argument => argument === '--timeout' || argument.startsWith('--timeout='));
+  return hasTimeout ? [...arguments_] : [...arguments_, `--timeout=${DEFAULT_TEST_TIMEOUT_MS}`];
+}
+
 function signalExitCode(signal: 'SIGINT' | 'SIGTERM'): number {
   return signal === 'SIGINT' ? 130 : 143;
 }
@@ -350,7 +363,7 @@ export async function runSupervisor(
     }
 
     stage = 'child_spawn';
-    const command = [process.execPath, '--no-env-file', 'test', ...validatedArguments];
+    const command = [process.execPath, '--no-env-file', 'test', ...withDefaultTestTimeout(validatedArguments)];
     child = runtime.spawnChild(command, buildSupervisorChildEnvironment(run));
     activeSignals.attach(child);
     stage = 'child_execution';

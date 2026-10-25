@@ -18,6 +18,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { samsDebug } from '../core/debug.js';
 import { join, dirname } from 'node:path';
+import { homedir } from 'node:os';
 import { Database } from 'bun:sqlite';
 import type { ActivationMode, EmbeddingDevice } from '../types.js';
 import {
@@ -532,6 +533,22 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
 }
 
 /**
+ * The host's XDG base directory (CP-stm-092 P6). OpenCode resolves these with xdg-basedir:
+ * `XDG_CONFIG_HOME || <home>/.config` and `XDG_DATA_HOME || <home>/.local/share`, on every
+ * platform; `||`, so an empty variable counts as unset. SAMS follows the same rule so that it
+ * installs its agent and skills where the host reads them and finds the host's session database.
+ */
+export function hostXdgDir(
+  kind: 'config' | 'data',
+  environment: NodeJS.ProcessEnv = process.env,
+  home: string = homedir(),
+): string {
+  return kind === 'config'
+    ? (environment.XDG_CONFIG_HOME || join(home, '.config'))
+    : (environment.XDG_DATA_HOME || join(home, '.local', 'share'));
+}
+
+/**
  * Resolve SAMS configuration by merging: defaults → global sams.json → project sams.json.
  *
  * @param projectPath - The project root directory
@@ -569,11 +586,8 @@ export function resolveConfigDetailed(
   };
   let config: SamsConfig = { ...CONFIG_DEFAULTS };
 
-  // 1. Global config: {XDG_CONFIG_HOME}/opencode/sams.json
-  const xdgConfigHome = environment.XDG_CONFIG_HOME
-    || (process.platform === 'win32'
-      ? (environment.APPDATA ?? join(environment.HOME ?? '', 'AppData', 'Roaming'))
-      : join(environment.HOME ?? '', '.config'));
+  // 1. Global config: {XDG_CONFIG_HOME || <home>/.config}/opencode/sams.json, as the host resolves it
+  const xdgConfigHome = hostXdgDir('config', environment);
   const globalConfigDir = join(xdgConfigHome, 'opencode');
   const globalPath = join(globalConfigDir, 'sams.json');
   let globalOverrides = readJsonFile(globalPath);

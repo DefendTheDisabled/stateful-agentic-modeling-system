@@ -7,7 +7,12 @@ import { sessionList, sessionRead, sessionSearch, sessionSearchWithProject, sess
 import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { createOpenCodeTestDb, seedOpenCodeData, SESSION_IDS, PROJECT_PATHS, certifyTestSessions } from './session-test-helpers.js';
 import { fixture, tools, ctx, meta, UUID, OTHER, federationFixture, provider } from '../fixtures/cp084.js';
+import { resetEmbeddingHealthForTests } from '../../src/core/embedding-health.js';
+import { __resetEmbeddingBrokerSlotForTests } from '../../src/embedding/broker/realm-slot.js';
 let db:Database,sessionDb:Database;
+// CP-stm-092 P8/C7: embedding health and the broker realm slot are process-global;
+// an earlier file in the same run can leave them unavailable, and these tests read them.
+beforeEach(()=>{resetEmbeddingHealthForTests();__resetEmbeddingBrokerSlotForTests();});
 beforeEach(()=>{db=fixture().db;sessionDb=createOpenCodeTestDb();seedOpenCodeData(sessionDb);});
 afterEach(()=>{db.close();sessionDb.close();});
 function index(home:Database,id:string) {

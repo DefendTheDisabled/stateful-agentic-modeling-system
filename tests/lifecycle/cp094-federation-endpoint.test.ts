@@ -11,7 +11,7 @@
  * Each script case runs from inside a decoy workspace whose own federation database and backup
  * folder would win a cwd walk; the decoy staying byte-identical is the discriminating check.
  * This is the standalone binding on the Brotli-fixed base, not CP-stm-092 P1's physical-safety
- * sequence (absent-target restore stays unavailable here).
+ * sequence (composed with CP-stm-092 P1: its guarded absent-target path governs).
  */
 
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
@@ -311,16 +311,18 @@ describe('CP-stm-094 G-C - restore-backup.ts --federation uses one explicit endp
     expect(treeHashes(target)).toEqual(before);
   });
 
-  test('an absent federation target is refused (no P1 guarded path in this build); nothing is created', () => {
+  // Composition with CP-stm-092 P1: C's interim absent-target refusal is removed and P1's guarded
+  // absent-target path governs, at the one selected endpoint.
+  test('an absent federation target follows the P1 guarded path at the selected endpoint; the decoy is untouched', () => {
     fixture();
     const empty = dir('empty-workspace', '.sams', 'backups');
     writeFileSync(join(empty, BACKUP), readFileSync(join(target, '.sams', 'backups', BACKUP)));
     const root = join(base, 'empty-workspace');
+    const decoyBefore = treeHashes(decoy);
     const r = script(['--federation', '--federation-root', root, '--backup', BACKUP]);
-    expect(r.code).toBe(1);
-    expect(r.err).toContain('not available in this build');
-    expect(existsSync(fedPath(root))).toBe(false);
-    // Verify and list stay available for the same endpoint.
-    expect(script(['--federation', '--federation-root', root, '--verify', BACKUP]).code).toBe(0);
+    expect(r.err).toBe('');
+    expect(r.code).toBe(0);
+    expect(projectIds(fedPath(root))).toEqual(['target-marker']);
+    expect(treeHashes(decoy)).toEqual(decoyBefore);
   });
 });
