@@ -5,6 +5,7 @@ import type { SessionPipelineState } from '../../plugin/liveness.js';
 import { createLivenessState } from '../../plugin/liveness.js';
 import type { Activation, OwnedRun } from './activation.js';
 import type { ClaimTable, ClaimTracker } from './settlement.js';
+import { embeddingClaimLease } from './settlement.js';
 
 export interface SamsHostCapabilities {
   sessionRuntime?: (input: { db: Database; dbPath: string; projectPath: string }) => {
@@ -20,6 +21,7 @@ export interface SamsHostCapabilities {
   schedule?: Activation['schedule'];
   liveClaims?: (dbPath: string, table: ClaimTable) => readonly number[];
   claim?: ClaimTracker;
+  claimLease?: (dbPath: string, table: ClaimTable) => string;
   releaseTargetCache?: () => void;
   backupLifetime?: { run: OwnedRun; waitForClose: true };
 }
@@ -42,6 +44,7 @@ export function capabilities(activation: Activation, configureDebug: (config: Sa
     },
     liveClaims: (path, table) => activation.registry.liveClaims(path, table),
     claim: (path, table, rows) => activation.registry.claim(activation.owner, path, table, rows),
+    claimLease: embeddingClaimLease,
     backupLifetime: { run: activation.run, waitForClose: true },
   };
 }

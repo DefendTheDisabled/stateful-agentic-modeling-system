@@ -79,7 +79,6 @@ import {
 } from './runtime-readiness.js';
 import { hasAdoptedLifecycleAuthority } from './lifecycle-authority.js';
 import type { SamsHostCapabilities } from '../host/v2/capabilities.js';
-import { embeddingClaimLease } from '../host/v2/settlement.js';
 
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
@@ -292,31 +291,33 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   const host = options?.host;
   const instanceOwner = host?.owner ?? createOwnerToken('sams-plugin');
   const backgroundAbort = host?.abort ?? new AbortController();
-  const startupTimers = new Set<ReturnType<typeof setTimeout>>();
-  const backgroundTasks = new Set<Promise<unknown>>();
+  const startupTimers = host ? new Set<ReturnType<typeof setTimeout>>() : undefined;
+  const backgroundTasks = host ? new Set<Promise<unknown>>() : undefined;
   const acquired: Database[] = [];
   const track = (connection: Database): Database => { acquired.push(connection); return connection; };
   const runOwned = <T>(kind: string, work: () => T | Promise<T>, leases: readonly string[] = []): Promise<T> => {
     const task = host?.run ? host.run(kind, work, leases) : Promise.resolve().then(work);
-    backgroundTasks.add(task);
-    void task.then(() => backgroundTasks.delete(task), () => backgroundTasks.delete(task));
+    backgroundTasks!.add(task);
+    void task.then(() => backgroundTasks!.delete(task), () => backgroundTasks!.delete(task));
     return task;
   };
   const schedule = (kind: string, delay: number, work: () => void | Promise<unknown>, leases: readonly string[] = []) => {
+    // v1 calls the original callback in the timer: no tracking, deferral or new catch.
+    if (!host) return setTimeout(work, delay);
     if (host?.schedule) return host.schedule(kind, delay, work, leases);
     const timer = setTimeout(() => {
-      startupTimers.delete(timer);
+      startupTimers!.delete(timer);
       if (backgroundAbort.signal.aborted) return;
       void runOwned(kind, work, leases).catch(error => {
         if (!backgroundAbort.signal.aborted) samsDebug.warn('plugin', 'Background operation failed', { kind, error: String(error) });
       });
     }, delay);
-    startupTimers.add(timer);
+    startupTimers!.add(timer);
     return timer;
   };
-  backgroundAbort.signal.addEventListener('abort', () => {
-    for (const timer of startupTimers) clearTimeout(timer);
-    startupTimers.clear();
+  if (host) backgroundAbort.signal.addEventListener('abort', () => {
+    for (const timer of startupTimers!) clearTimeout(timer);
+    startupTimers!.clear();
   }, { once: true });
 
   // No asynchronous work can run before this synchronous initializer returns. Record each
@@ -615,7 +616,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
         } else {
           samsDebug.debug('plugin', 'Startup session-index run', { started });
         }
-        return sessionIndexRunner.whenIdle();
+        if (host) return sessionIndexRunner.whenIdle();
       }); // Small delay to let plugin init complete first
     } catch (err) {
       samsDebug.warn('plugin', 'Session indexing cursor init failed', { error: err instanceof Error ? err.message : String(err) });
@@ -632,7 +633,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     const stateBackfillEmbed = backgroundEmbeddingProvider;
     schedule('state-backfill', 200, async () => {
       try {
-        if (backgroundAbort.signal.aborted) return;
+        if (host && backgroundAbort.signal.aborted) return;
         // CP-stm-080 Part C: the drain claims only 'pending' rows, so a row claiming 'complete'
         // with no physical vector is re-queued here, immediately before it. Never throws.
         reconcileStateEntryEmbeddingStatus(stateBackfillDb, 'startup');
@@ -642,10 +643,10 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
         const MAX_BATCHES = 200; // Safety cap
 
         while (batchCount < MAX_BATCHES) {
-          if (backgroundAbort.signal.aborted) return;
+          if (host && backgroundAbort.signal.aborted) return;
           const embedded = await backfillStateEntryEmbeddings(stateBackfillDb, stateBackfillEmbed, BATCH_SIZE,
-            host ? backgroundAbort.signal : undefined, host?.claim);
-          if (backgroundAbort.signal.aborted) return;
+            ...(host ? [backgroundAbort.signal, host.claim] : []) as [AbortSignal?, SamsHostCapabilities['claim']?]);
+          if (host && backgroundAbort.signal.aborted) return;
 
           if (embedded === 0) {
             // Check if genuinely done or transient failure
@@ -682,7 +683,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
           error: err instanceof Error ? err.message : String(err),
         });
       }
-    }, [embeddingClaimLease(dbPath, 'state_entries')]);
+    }, host?.claimLease ? [host.claimLease(dbPath, 'state_entries')] : []);
   }
 
   // ─── Session Manager ───────────────────────────
@@ -796,12 +797,12 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       owner: instanceOwner,
       signal: backgroundAbort.signal,
       embeddingLifetime: host ? { signal: backgroundAbort.signal, claim: host.claim } : undefined,
-      runOwned: host ? (kind, work) => runOwned(kind, work, [embeddingClaimLease(dbPath, 'project_files')]) : undefined,
-      schedule: host ? (kind, delay, work) => schedule(kind, delay, work, [embeddingClaimLease(dbPath, 'project_files')]) : undefined,
+      runOwned: host ? (kind, work) => runOwned(kind, work, host.claimLease ? [host.claimLease(dbPath, 'project_files')] : []) : undefined,
+      schedule: host ? (kind, delay, work) => schedule(kind, delay, work, host.claimLease ? [host.claimLease(dbPath, 'project_files')] : []) : undefined,
       // Set on state asynchronously (mutable reference — CP-022.13)
       setWatcher: (watcher) => { state.fileWatcher = watcher; },
     });
-  }, [embeddingClaimLease(dbPath, 'project_files')]);
+  }, host?.claimLease ? [host.claimLease(dbPath, 'project_files')] : []);
   // ─── Assemble state ────────────────────────────
   const state: SAMSPluginState = {
     client: null, // Set by samsPlugin() after init (CP-022.08)
@@ -868,8 +869,10 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
 export function shutdownPlugin(state?: SAMSPluginState): void | Promise<void> {
   const s = state ?? pluginState;
   if (!s) return;
-  if (s.shutdownStarted) return s.shutdownResult;
-  s.shutdownStarted = true;
+  if (s.host) {
+    if (s.shutdownStarted) return s.shutdownResult;
+    s.shutdownStarted = true;
+  }
 
   samsDebug.info('plugin', 'Plugin shutdown starting');
 
@@ -886,6 +889,9 @@ export function shutdownPlugin(state?: SAMSPluginState): void | Promise<void> {
   // process starts work at its next trigger; then the existing session flush, TRUNCATE
   // checkpoint and closes.
   try { s.backgroundAbort?.abort(); } catch { /* ignore */ }
+  if (!s.host && s.owner) {
+    try { releaseSingleFlightOwner(s.owner); } catch { /* ignore */ }
+  }
 
   // 0. Stop file watcher
   if (s.fileWatcher) {
@@ -893,13 +899,15 @@ export function shutdownPlugin(state?: SAMSPluginState): void | Promise<void> {
   }
 
   const close = () => {
-  if (s.owner) {
+  if (s.host && s.owner) {
     try { releaseSingleFlightOwner(s.owner); } catch { /* ignore */ }
   }
 
   // 1. Flush active sessions
   if (s.db) {
-    try { s.sessionManager.shutdownSessions(s.db); } catch { /* a flush failure must not skip closes */ }
+    if (s.host) {
+      try { s.sessionManager.shutdownSessions(s.db); } catch { /* a flush failure must not skip closes */ }
+    } else s.sessionManager.shutdownSessions(s.db);
   }
 
   // 2. WAL checkpoint
@@ -926,7 +934,7 @@ export function shutdownPlugin(state?: SAMSPluginState): void | Promise<void> {
     pluginState = null;
   }
   };
-  if (s.backgroundTasks?.size) {
+  if (s.host && s.backgroundTasks?.size) {
     s.shutdownResult = Promise.allSettled([...s.backgroundTasks]).then(close);
     return s.shutdownResult;
   }
