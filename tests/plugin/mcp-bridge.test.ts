@@ -14,6 +14,8 @@ import {
 } from '../../src/plugin/mcp-bridge.js';
 import { createTestDb, seedProjectMeta, seedEntries, cleanupDb } from '../fixtures/test-helpers.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { AttributedMockEmbeddingProvider } from '../fixtures/cp106-vectors.js';
+import { runMigrations } from '../../src/core/migrations.js';
 import {
   createOpenCodeTestDb,
   seedOpenCodeData,
@@ -250,12 +252,14 @@ describe('CP-stm-080 Phase 1: sams_search definition and handler', () => {
   let db: Database;
   beforeAll(() => {
     db = createTestDb().db;
+    expect(runMigrations(db).success).toBe(true);
     seedProjectMeta(db);
     seedEntries(db, GOLDEN_ENTRIES);
   });
   afterAll(() => { cleanupDb(db); });
   function searchDefinition(overrides: Partial<MCPBridgeDeps> = {}) {
-    const provider = new MockEmbeddingProvider();
+    // Healthy means an attributed query on the migrated schema, not a rejected legacy mock.
+    const provider = new AttributedMockEmbeddingProvider();
     const definition = createMCPTools({
       db, readDb: db, embeddingProvider: provider, vecAvailable: true, ...overrides,
     }).find(tool => tool.name === 'sams_search')!;
