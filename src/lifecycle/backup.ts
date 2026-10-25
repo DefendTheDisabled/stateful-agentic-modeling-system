@@ -72,6 +72,8 @@ export interface BackupJobOptions {
   onStep?: (step: BackupStep) => void;
   /** Clock for the aged-temp sweep and marker reads (tests). */
   now?: () => number;
+  /** CP-stm-106 fault seam: runs inside the copy's per-table drop savepoint. */
+  onVectorTableDropped?: (table: string) => void;
 }
 
 // ─── Configuration ──────────────────────────────────────────
@@ -535,43 +537,41 @@ export async function performBackup(
     // 2. Clean backup copy: drop generated tables, reset embedding_status
     const backupDb = new Database(tmpPath);
     try {
+      // CP-stm-106: a failed individual drop retains both the vector and its provenance.
+      // A retained state table must not undergo the pending flip below: its status trigger
+      // would destroy precisely the provenance this branch is required to retain.
+      const hasProvenance = !!backupDb.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vector_provenance'").get();
+      const droppedVectors = new Set<string>();
+      let vectorModuleLoaded = false;
       // Load sqlite-vec on backup connection if available — required for vec0 DROP TABLE (xDestroy)
       if (vecAvailable) {
         try {
           const sqliteVec = require('sqlite-vec');
           backupDb.loadExtension(sqliteVec.getLoadablePath());
-          backupDb.exec('DROP TABLE IF EXISTS vec_state_entries');
-          backupDb.exec('DROP TABLE IF EXISTS vec_project_files');
-          backupDb.exec('DROP TABLE IF EXISTS vec_session_messages');
+          vectorModuleLoaded = true;
         } catch (err) {
           samsDebug.warn('backup', 'Failed to load sqlite-vec on backup connection (non-fatal)', {
             error: err instanceof Error ? err.message : String(err),
           });
-          // A load/drop failure can retain vec0 tables. The copy-only status reset below
-          // still marks every row pending; retained vectors never justify false completion.
         }
       }
-
-      // CP-063 §13.1a (I): clear per-vector attribution from the BACKUP copy.
-      //
-      // This backup deliberately discards regenerable vectors — the three vec0 tables above,
-      // and `project_files` / `session_message_embeddings` below — and resets every state
-      // entry to `pending`. Only current active-type entries and regenerated indexes
-      // can be RE-EMBEDDED after restore by the serving binding; archived entry vectors are
-      // not automatically restored. File and session rowids are reallocated
-      // from scratch. Attribution rows carried into the backup would survive that and be read
-      // as describing the NEW vectors: a false provenance claim, which is worse than the
-      // honest `unknown` that row-absence means.
-      //
-      // The rows are DELETEd rather than the table DROPped so a restored database still
-      // satisfies `verifySchema`'s expected-table set without waiting for migration 12.
-      //
-      // Unconditional, and outside the `vecAvailable` branch above, deliberately: the file and
-      // session tables are dropped on every path, so their attribution is invalid on every
-      // path. In the rare case where sqlite-vec fails to load here, state-entry vectors do
-      // survive in the backup — and their attribution is discarded with the rest. That loses a
-      // true fact rather than preserving a false one, which is the right direction to err.
-      backupDb.exec('DELETE FROM vector_attribution');
+      if (vectorModuleLoaded) for (const table of ['vec_state_entries', 'vec_project_files', 'vec_session_messages']) {
+        backupDb.exec('SAVEPOINT backup_vector_drop');
+        try {
+          backupDb.exec(`DROP TABLE IF EXISTS ${table}`);
+          options.onVectorTableDropped?.(table);
+          if (hasProvenance) backupDb.query('DELETE FROM vector_provenance WHERE vec_table=?').run(table);
+          backupDb.query('DELETE FROM vector_attribution WHERE vec_table=?').run(table);
+          backupDb.exec('RELEASE backup_vector_drop');
+          droppedVectors.add(table);
+        } catch (err) {
+          backupDb.exec('ROLLBACK TO backup_vector_drop');
+          backupDb.exec('RELEASE backup_vector_drop');
+          samsDebug.warn('backup', 'Vector table retained with its provenance in backup copy', {
+            table, error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
 
       // Drop the session- and file-index tables: regenerable from OpenCode's database and the
       // project files. A restored copy lacks them until startup's ensureIndexTables (schema.ts,
@@ -583,11 +583,11 @@ export async function performBackup(
       backupDb.exec('DROP TABLE IF EXISTS project_files');
       backupDb.exec('DROP TABLE IF EXISTS project_files_fts');
 
-      // Vector tables are dropped wholesale on the normal path: no retained entry may claim
-      // completion without its vector. Reset every non-pending row in the copy, regardless of
-      // type or validity. Drain, reconcile and Task 5 still select only current active types.
-      // If vec0 cleanup failed, pending rows with surviving vectors err in the benign direction.
-      backupDb.exec(`UPDATE state_entries SET embedding_status = 'pending'
+      const stateVectorRetained = !droppedVectors.has('vec_state_entries')
+        && !!backupDb.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vec_state_entries'").get();
+      // Dropped/absent state vectors cannot justify completion. Retained vectors keep the
+      // copy's statuses/provenance; restore's ordinary currency checks still fence bad rows.
+      if (!stateVectorRetained) backupDb.exec(`UPDATE state_entries SET embedding_status = 'pending'
         WHERE embedding_status != 'pending'`);
 
       // CP-stm-087 BD6: the word-match index is regenerable. A complete compatible store keeps its tables, hooks and

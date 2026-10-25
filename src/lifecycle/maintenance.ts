@@ -32,6 +32,13 @@ import {
 } from '../constants.js';
 import type { SamsConfig } from '../plugin/config.js';
 import type { SessionPipelineStatus } from '../plugin/liveness.js';
+import { auditVectorCurrency } from './vector-currency.js';
+import { vectorFamilies, vectorFamily, vectorFamilySourcesPresent } from '../embedding/vector-family.js';
+import { vectorProvenanceAvailable } from '../embedding/vector-space.js';
+import { missingProvenanceTriggers, vectorProvenanceSlotConflict, VECTOR_PROVENANCE_MIGRATION_NAME,
+  VECTOR_PROVENANCE_MIGRATION_VERSION } from '../core/schema.js';
+import { localOffsetTime } from '../embedding/visibility.js';
+import { resumeEmbeddingDrains } from './embedding-recovery.js';
 
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
@@ -438,6 +445,14 @@ export async function runProgrammaticMaintenance(
     tasksSkipped.push('federation_project_pruning');
   }
 
+  // CP-stm-106: maintenance is an opportunity to revisit parked work. The bound local
+  // coordinator owns ordered background drains; do not await it inside this turn's budget
+  // or duplicate its file/session/job work in a foreground maintenance task.
+  try {
+    const continuation = resumeEmbeddingDrains(db, 'maintenance');
+    if (continuation) void continuation.catch(() => { /* coordinator records its own deferred outcome */ });
+  } catch { tasksRun.push('embedding_drain_resumption:error'); }
+
   // ─── Finalize ─────────────────────────────────────────────
   const durationMs = performance.now() - startTime;
   budgetExceeded = budgetExceeded || durationMs >= budget;
@@ -519,4 +534,42 @@ export async function getMaintenanceCandidates(db: Database): Promise<CurationRe
           .all(row.subject_type, row.subject_id).map(member => member.entry_id),
       })),
   };
+}
+
+/** CP-stm-106: explicit on-demand derived-data audit; no migrations, embedding or body/history/FTS edits. */
+export async function auditProjectVectorCurrency(db: Database, options: {
+  repair?: boolean; tables?: readonly string[]; signal?: AbortSignal;
+} = {}) {
+  const repair = options.repair === true;
+  const result = { schema: 'sams.vector-audit/1', mode: repair ? 'repair' : 'check',
+    observed_at: localOffsetTime(Date.now()), interrupted: false,
+    tables: {} as Record<string, Awaited<ReturnType<typeof auditVectorCurrency>>>,
+    skipped: {} as Record<string, string>,
+    boundary: 'Derived provenance, physical vectors and embedding status only; no embedding, re-spacing, primary content/history/FTS edits or GPU restart.' };
+  const stamp = db.query<{ name: string }, [number]>('SELECT name FROM schema_migrations WHERE version=?')
+    .get(VECTOR_PROVENANCE_MIGRATION_VERSION);
+  const conflict = vectorProvenanceSlotConflict(db);
+  if (!stamp || stamp.name !== VECTOR_PROVENANCE_MIGRATION_NAME || conflict || !vectorProvenanceAvailable(db)) {
+    throw new Error(`Vector audit refused: ${conflict ?? 'not_migrated; open this project with the compatible SAMS build first'}`);
+  }
+  const families = [...new Set(options.tables ?? vectorFamilies().map(family => family.id))];
+  for (const id of families) if (!vectorFamily(id)) throw new Error(`Vector audit refused: unregistered family ${id}`);
+  const missing = missingProvenanceTriggers(db).filter(trigger => families.includes(trigger.table));
+  if (repair && missing.length) throw new Error('Vector audit repair refused: provenance triggers are missing or changed; open the project with the compatible SAMS build to reinstall them before repair');
+  const wasQueryOnly = db.query<{ query_only: number }, []>('PRAGMA query_only').get()?.query_only === 1;
+  if (!repair && !wasQueryOnly) db.exec('PRAGMA query_only=ON');
+  try {
+    for (const id of families) {
+      if (options.signal?.aborted) { result.interrupted = true; break; }
+      const family = vectorFamily(id)!;
+      if (!vectorFamilySourcesPresent(db, family)) { result.skipped[id] = 'source_tables_missing'; continue; }
+      const auditOptions = { repair, signal: options.signal };
+      result.tables[id] = await auditVectorCurrency(db, id, auditOptions);
+      if (options.signal?.aborted || result.tables[id]!.interrupted) { result.interrupted = true; break; }
+    }
+    // Receipt contains counts only. A check never writes a receipt or clears a checking flag.
+    if (repair && !result.interrupted) db.query(`INSERT INTO project_meta(key,value) VALUES ('vector_audit_last_result',?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value,modified_at=datetime('now')`).run(JSON.stringify(result));
+    return result;
+  } finally { if (!repair && !wasQueryOnly) db.exec('PRAGMA query_only=OFF'); }
 }

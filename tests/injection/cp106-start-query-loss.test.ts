@@ -1,0 +1,129 @@
+/** Public start/write consumers on both trees. Broker abandonment itself has separate real-client arms. */
+import { afterEach, beforeEach, expect, setSystemTime, test } from 'bun:test';
+import type { Database } from 'bun:sqlite';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir, uptime } from 'node:os';
+import { getContext } from '../../src/injection/pipeline.js';
+import { formatStateBlock } from '../../src/injection/formatting.js';
+import { writeEntry } from '../../src/write/tools.js';
+import { runMigrations } from '../../src/core/migrations.js';
+import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
+import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
+import type { EmbeddingProvider, QueryEmbeddingMiss } from '../../src/types.js';
+import { enterUnavailable, getEmbeddingAvailability, resetEmbeddingHealthForTests } from '../../src/core/embedding-health.js';
+import * as operational from '../../src/core/embedding-operational-log.js';
+import { fixture, seed, vector } from '../fixtures/cp084.js';
+
+const T = '2026-10-25T09:00:00.000Z';
+const opened: Database[] = [], lines: string[] = [];
+let clock = Date.parse(T);
+const attribution = { binding: 'webgpu/fp16', modelArtifactManifest: '1'.repeat(64), tokenizerArtifactManifest: '2'.repeat(64) };
+beforeEach(() => {
+  setSystemTime(new Date(T)); clock = Date.parse(T); resetEmbeddingHealthForTests(); lines.length = 0;
+  operational.__setEmbeddingOplogSeamsForTests({ fileBytes: () => 0, ensureDir() {}, append: (_path, data) => { lines.push(data); }, now: () => clock });
+});
+afterEach(() => {
+  operational.flushQueryEmbeddingMisses?.(); operational.__setEmbeddingOplogSeamsForTests(null);
+  resetEmbeddingHealthForTests(); setSystemTime();
+  for (const db of opened.splice(0)) { try { db.close(); } catch { /* keep the assertion */ } }
+});
+function fresh(size = 35) {
+  const { db } = fixture(); opened.push(db); expect(runMigrations(db).success).toBe(true);
+  for (let n = 1; n <= size; n++) seed(db, n, { content: `navigation seed ${n}`, estimated_tokens: 4,
+    created_at: '2026-10-01 00:00:00', modified_at: '2026-10-01 00:00:00' });
+  return db;
+}
+function provider(detail: QueryEmbeddingMiss | 'healthy' | 'throw' = 'service_starting', root?: string) {
+  const calls = { query: 0, document: 0 };
+  const value: EmbeddingProvider = { modelId: EMBEDDING_MODEL_ID, dimensions: 768, embeddingMode: 'gpu',
+    ...(root ? { brokerRuntimeDirectory: root } : {}),
+    async embedQuery() { calls.query++; return detail === 'healthy' ? vector() : null; },
+    async embedDocument() { calls.document++; return detail === 'healthy' ? vector() : null; },
+    async embedQueryAttributed() {
+      calls.query++; if (detail === 'throw') throw new Error('not a diagnostic payload');
+      return detail === 'healthy' ? { vector: vector(), binding: 'webgpu/fp16', attribution }
+        : { vector: null, binding: null, attribution: null, miss: detail };
+    },
+    async embedDocumentAttributed() {
+      calls.document++;
+      return detail === 'healthy' ? { vector: vector(), binding: 'webgpu/fp16', attribution }
+        : { vector: null, binding: null, attribution: null, miss: detail === 'throw' ? 'refused' : detail };
+    } };
+  return { value, calls };
+}
+const start = (db: Database, value: EmbeddingProvider, budget = 8000) => getContext(db,
+  { user_prompt: 'paraphrase with no shared seeded terms', max_tokens: 100_000 }, value, undefined, undefined,
+  { ...CONFIG_DEFAULTS, index_token_budget: budget }, undefined, { roster: { status: 'known', agents: [] } });
+const misses = () => lines.map(line => JSON.parse(line)).filter(line => line.event === 'query_embedding_missed');
+
+test('G-START/G-QLAT slow establishment produces one dated frozen query-only notice and no realm episode', async () => {
+  const db = fresh(), p = provider(), result = await start(db, p.value), text = formatStateBlock(result);
+  expect(p.calls.query).toBe(1);
+  expect(result.metadata.embedding_notice).toContain('opening message only');
+  expect(result.metadata.embedding_notice).toMatch(/2026-10-25T\d\d:\d\d:\d\d[+-]\d\d:\d\d/);
+  expect(text).toContain('does not update after session start');
+  expect(text).toContain('sams_status shows the current');
+  expect(result.metadata.index_tokens).toBeLessThanOrEqual(8000);
+  expect(result.metadata.held_model_tokens).toBeGreaterThan(result.metadata.embedding_notice!.length / 4);
+  expect(getEmbeddingAvailability().available).toBe(true);
+  operational.flushQueryEmbeddingMisses?.(); expect(misses()).toMatchObject([{ kind: 'start', count: 1, detail: { service_starting: 1 } }]);
+});
+test('G-START caught inference exception is visible locally rather than silently disabling the match head', async () => {
+  const result = await start(fresh(), provider('throw').value);
+  expect(result.metadata.embedding_notice).toContain('refused');
+  expect(getEmbeddingAvailability().available).toBe(true);
+  operational.flushQueryEmbeddingMisses?.(); expect(misses()).toMatchObject([{ kind: 'start', count: 1, detail: { refused: 1 } }]);
+  expect(lines.join('')).not.toContain('not a diagnostic payload');
+});
+test('G-START recovering/needs-attention notices are frozen at selection and point to current status', async () => {
+  for (const failures of [1, 4]) {
+    resetEmbeddingHealthForTests(); const root = mkdtempSync(join(tmpdir(), 'cp106-start-gpu-')), now = Date.now();
+    writeFileSync(join(root, 'gpu-recovery'), JSON.stringify({ schema: 'sams.broker.gpu-recovery/1', consecutiveFailures: failures,
+      incidentStartedAtMs: now - 900_000, lastFailureAtMs: now - 1_000, countedGeneration: failures,
+      nextAttemptAtMs: now + 30_000, bootEpochMs: now - uptime() * 1_000 }), { mode: 0o600 });
+    enterUnavailable('broker_unavailable', 7, 3);
+    const result = await start(fresh(), provider('service_starting', root).value), frozen = formatStateBlock(result);
+    expect(result.metadata.embedding_notice).toContain(failures === 1 ? 'retrying automatically' : 'needs attention');
+    expect(frozen).toContain('does not update after session start');
+    clock += 600_000; setSystemTime(new Date(clock));
+    expect(formatStateBlock(result)).toBe(frozen);
+  }
+  operational.flushQueryEmbeddingMisses?.(); expect(misses()).toEqual([]); // already unavailable at call start
+});
+test('G-START healthy no-match, an empty pool and a disabled index never acquire an outage line', async () => {
+  const db = fresh(), failed = await start(db, provider().value);
+  expect(failed.metadata.embedding_notice).toContain('opening message only'); // discriminating positive
+  const healthy = provider('healthy');
+  const first = await start(db, healthy.value), again = await start(db, healthy.value);
+  expect(first.metadata.embedding_notice).toBeUndefined(); expect(first.metadata.match_list_enabled).toBe(false);
+  expect(formatStateBlock(first)).toBe(formatStateBlock(again));
+  const emptyProvider = provider(); const empty = await start(fresh(0), emptyProvider.value);
+  expect(emptyProvider.calls.query).toBe(0); expect(empty.metadata.embedding_notice).toBeUndefined();
+  const disabledProvider = provider(); const disabled = await start(db, disabledProvider.value, 0);
+  expect(disabledProvider.calls.query).toBe(0); expect(disabled.metadata.embedding_notice).toBeUndefined();
+});
+test('G-QLAT AUDN reports the document call miss without a second query embedding; hash/skip exceptions remain', async () => {
+  const db = fresh(0), p = provider();
+  const input = { type: 'observation' as const, content: 'a distinct document with its own meaningful explanation' };
+  const result = await writeEntry(db, input, p.value);
+  expect(result.meaning_skipped).toMatchObject({ reason: 'query_embedding_missed', detail: 'service_starting' });
+  expect(result.duplicate_check).toMatchObject({ route: 'hash_and_words' });
+  expect(p.calls).toEqual({ query: 0, document: 1 });
+  expect(getEmbeddingAvailability().available).toBe(true);
+  const same = await writeEntry(db, input, p.value);
+  expect(same.action).toBe('REINFORCE'); expect(p.calls.document).toBe(1);
+  const skipped = await writeEntry(db, { ...input, content: 'different skipped duplicate check', skip_audn: true }, p.value);
+  expect(skipped).not.toHaveProperty('duplicate_check'); expect(skipped).not.toHaveProperty('meaning_skipped');
+  operational.flushQueryEmbeddingMisses?.(); expect(misses()).toMatchObject([{ kind: 'audn', count: 1 }]);
+});
+test('G-QLAT one-minute coalescing retains all 100 misses with closed histograms and no content', () => {
+  expect(operational.recordQueryEmbeddingMiss).toBeFunction();
+  for (let n = 0; n < 100; n++) operational.recordQueryEmbeddingMiss('sams_search', n % 2 ? 'service_starting' : 'queue_full', n % 2 ? 1_000 : 4_000);
+  expect(misses()).toEqual([]);
+  operational.flushQueryEmbeddingMisses();
+  expect(misses()).toMatchObject([{ kind: 'sams_search', count: 100,
+    detail: { service_starting: 50, queue_full: 50 }, waited: { '200ms-2s': 50, '2-10s': 50 } }]);
+  expect(getEmbeddingAvailability().available).toBe(true);
+  expect(Object.keys(misses()[0]).sort()).toEqual(['count', 'detail', 'event', 'kind', 'pid', 'ts', 'waited']);
+});

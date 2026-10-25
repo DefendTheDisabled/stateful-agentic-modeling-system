@@ -21,6 +21,7 @@ import {
 } from '../core/search-coverage-schema.js';
 import { searchObservationProcessCounters } from '../plugin/search-observations.js';
 import { projectConsole, fitBody, clip, CONSOLE_MAX_DAYS, CONSOLE_FULL_PROJECTS, CONSOLE_PROJECT_MAX_BYTES } from '../console/console.js';
+import { gpuStatus, gpuStatusSetupAction, vectorStatus } from './embedding-status.js';
 
 export interface StatusDeps {
   readDb: Database;
@@ -70,8 +71,9 @@ function sessionIndexLastRun(raw: string | null): SessionIndexRunHealth {
     const health = drain as Record<string, unknown>;
     if (typeof health.ran !== 'boolean' || typeof health.write_failed !== 'boolean' || !Number.isSafeInteger(health.claims_stranded)
       || (health.claims_stranded as number) < 0) return 'unknown';
-    const steps = run.steps === 'full' || run.steps === 'cleanup_only' ? run.steps : 'unknown';
+    const steps = run.steps === 'full' || run.steps === 'cleanup_only' || run.steps === 'pending_only' ? run.steps : 'unknown';
     const observation = steps === 'cleanup_only' ? 'Cleanup-only run; indexing health not established.'
+      : steps === 'pending_only' ? 'Pending-only drain; indexing health not established.'
       : !health.ran ? 'Embedding drain not run; indexing health not established.' : null;
     return {
       trigger: run.trigger === 'startup' || run.trigger === 'maintenance' || run.trigger === 'on_demand' ? run.trigger : 'unknown',
@@ -434,6 +436,8 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
     notifications, curation: await getMaintenanceCandidates(db), anomalies,
     search: searchStatus(db, local, anomalies),
   };
+  report.vector_provenance = vectorStatus(db, deps.embeddingProvider,
+    new Map(rows.map(row => [row.key, row.value])), db.filename || `${path}/.state/sams.db`, anomalies);
   if (local) {
     if (!deps.embeddingProvider) report.embedding_service = 'unknown';
     else {
@@ -457,6 +461,25 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
       if (startup) report.embedding_service.startup_detail = startup;
       const action = deps.embeddingProvider.setup_action ?? startup?.setup_action;
       if (action) report.embedding_service.setup_action = action;
+      const gpu = gpuStatus(deps.embeddingProvider, anomalies);
+      report.embedding_service.mode = deps.embeddingProvider.embeddingMode ?? 'gpu';
+      report.embedding_service.mode_source = deps.embeddingProvider.embeddingModeSource ?? 'default';
+      report.embedding_service.gpu = gpu;
+      if (deps.embeddingProvider.embeddingModeAnomaly) {
+        report.embedding_service.mode_anomaly = deps.embeddingProvider.embeddingModeAnomaly;
+        anomalies.push(deps.embeddingProvider.embeddingModeAnomaly);
+      }
+      if (deps.embeddingProvider.embeddingModeConflict) {
+        report.embedding_service.mode_conflict = true;
+        report.embedding_service.available = false;
+        report.embedding_service.reason = 'broker_unavailable';
+        report.embedding_service.setup_action = 'Close the windows running the other embedding mode, then retry.';
+        anomalies.push('A broker of the other device class serves this realm (close the windows running the other mode)');
+      } else if (gpu.state === 'needs_attention' && !health.available) {
+        report.embedding_service.setup_action = health.reason === 'terminal_device_loss'
+          ? 'Replace the affected OpenCode process; this in-process fault does not recover automatically.'
+          : gpuStatusSetupAction(gpu);
+      }
       if (!report.embedding_service.available) anomalies.push(`Local embedding service unavailable: ${report.embedding_service.reason}`);
     }
     report.session_pipeline = deps.sessionPipeline ? {

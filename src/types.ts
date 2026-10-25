@@ -1351,7 +1351,7 @@ export interface WriteInput {
 export interface WriteEmbeddingNote {
   status: 'pending';
   reason: 'gpu_recovering' | 'gpu_needs_attention' | 'space_mismatch' | 'model_files_differ'
-    | 'binding_not_admitted' | 'query_embedding_missed' | 'invalid_vector' | 'vector_write_failed' | 'embedding_unavailable';
+    | 'mode_conflict' | 'binding_not_admitted' | 'query_embedding_missed' | 'invalid_vector' | 'vector_write_failed' | 'embedding_unavailable';
   note: string;
   detail?: 'unknown_binding' | 'binding_not_admitted' | 'invalid_vector' | 'vector_write_failed'
     | QueryEmbeddingMiss;
@@ -1657,7 +1657,7 @@ export interface StatusInput {
 }
 /** A recorded session-index run summary as `sams_status` projects it (CP-stm-086). */
 export type SessionIndexRunHealth = 'unknown' | {
-  trigger: 'startup' | 'maintenance' | 'on_demand' | 'unknown'; steps: 'full' | 'cleanup_only' | 'unknown';
+  trigger: 'startup' | 'maintenance' | 'on_demand' | 'unknown'; steps: 'full' | 'cleanup_only' | 'pending_only' | 'unknown';
   /** Normalized UTC timestamp, or the literal 'unknown'. */
   finished_at: string; outcome: 'complete' | 'error' | 'deferred_busy';
   drain: { ran: true; write_failed: boolean; claims_stranded: number }
@@ -1715,7 +1715,12 @@ export interface ProjectStatusReport {
     available: boolean; reason?: string; since?: string;
     source?: 'this_provider' | 'realm'; detail?: string; detail_unknown?: string;
     startup_detail?: EmbeddingStartupDetail; setup_action?: string;
+    /** CP-stm-106: computer policy and observed service are different facts. */
+    mode?: EmbeddingMode; mode_source?: string; mode_anomaly?: string; mode_conflict?: true;
+    gpu?: Record<string, unknown>;
   };
+  /** CP-stm-106: project data, compared with this process's actually observed space, if any. */
+  vector_provenance?: Record<string, unknown>;
   session_pipeline?: unknown;
   /**
    * CP-stm-094 A (local project only): the selected federation (`selected`, `disabled`,

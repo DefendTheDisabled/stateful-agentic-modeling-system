@@ -640,7 +640,9 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           budget: readOutputBudget(resolvedConfig),
           finish: (value) => JSON.stringify(annotateStale(deps.sessionPipeline, withSemanticUnavailable(value, embeddingProvider))),
         });
-        return annotateStale(deps.sessionPipeline, page.value);
+        // Return exactly the annotated object whose bytes were fitted, not the unannotated
+        // intermediate value (which would omit this call's meaning note/GPU condition).
+        return JSON.parse(page.text);
       },
     },
     {

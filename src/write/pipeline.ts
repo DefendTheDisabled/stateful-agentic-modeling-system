@@ -81,6 +81,10 @@ export function pendingEmbeddingNote(
 function buildPendingEmbeddingNote(
   db: Database, provider: EmbeddingProvider | null, result?: Exclude<StoreResult, { stored: true }>, produced?: AttributedEmbedding,
 ): WriteEmbeddingNote {
+  if (provider?.embeddingModeConflict) return {
+    status: 'pending', reason: 'mode_conflict',
+    note: "no vector was stored; close the windows running the other embedding mode, then retry embedding; the saved entry needs no rewrite",
+  };
   if (result && result.reason === 'space_mismatch') {
     const space = spaceFromAttribution(produced?.attribution, provider?.dimensions, provider?.modelId);
     const reason = meaningUsable(db, 'vec_state_entries', space).reason === 'model_files_differ'

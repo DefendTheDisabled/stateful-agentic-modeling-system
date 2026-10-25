@@ -10,6 +10,7 @@
 import { Database } from 'bun:sqlite';
 import { cosineSimilarity } from '../utils/math.js';
 import { ENTRY_TYPES, assertActiveEntryType, isActiveEntryType } from '../types.js';
+import { getEligibleVector, type VectorMode } from '../embedding/vector-space.js';
 import {
   MERGE_COHERENCE_THRESHOLD,
   DEMOTION_TIMEOUT_DAYS,
@@ -75,10 +76,6 @@ interface EntryRow {
   invalid_at: string | null;
 }
 
-interface EmbeddingRow {
-  content_embedding: any;
-}
-
 // ─── checkFalseCoherence ────────────────────────────────────
 
 /**
@@ -94,6 +91,7 @@ interface EmbeddingRow {
 export async function checkFalseCoherence(
   db: Database,
   entryIds: string[],
+  mode: VectorMode = 'gpu',
 ): Promise<FalseCoherenceResult> {
   const uniqueIds = [...new Set(entryIds)];
   const placeholders = uniqueIds.map(() => '?').join(',');
@@ -132,20 +130,8 @@ export async function checkFalseCoherence(
   const embeddings: Map<string, Float32Array> = new Map();
   for (const entry of entries) {
     try {
-      const embRow = db.query<EmbeddingRow, [number]>(
-        `SELECT content_embedding FROM vec_state_entries WHERE rowid = ?`
-      ).get(entry.id);
-
-      if (embRow?.content_embedding) {
-        const emb = embRow.content_embedding instanceof Uint8Array
-          ? new Float32Array(embRow.content_embedding.buffer)
-          : embRow.content_embedding instanceof Float32Array
-            ? embRow.content_embedding
-            : null;
-        if (emb) {
-          embeddings.set(entry.entry_id, emb);
-        }
-      }
+      const embedding = getEligibleVector(db, 'vec_state_entries', entry.id, undefined, mode);
+      if (embedding) embeddings.set(entry.entry_id, embedding);
     } catch {
       // vec0 not available — skip embedding check
     }
