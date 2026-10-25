@@ -17,18 +17,20 @@ export const SAMS_WRITE_TOOLS = [
   'sams_rate_retrieval',
 ] as const;
 
-/** Permission key for the sams_sql maintenance sub-mode (§5.1, CP-052 redesign, DD-2b).
+/** Permission key for the sams_sql maintenance sub-mode (§5.1, CP-052 redesign, DD-2b; CP-stm-098).
  *  NOT a tool — maintenance is folded into sams_sql (mode='maintenance'). The handler raises
- *  ctx.ask under this key, and the config hook forces it to 'ask' for state-manager (unless the user
- *  has set an explicit rule) so the per-op human approval is never bypassed (sams_sql itself stays
- *  'allow' for ordinary writes). The colon form ('sams_sql:maintenance') reads as a sub-function of
+ *  ctx.ask under this key. SAMS sets no rule for it (CP-stm-098; CP-052 forced 'ask'), so the user's
+ *  permission rules and the host default decide: OpenCode v1's default lets maintenance run without a
+ *  prompt; a user 'ask' restores per-op approval; a user 'deny' disables maintenance. sams_sql
+ *  itself stays 'allow' for ordinary writes. The colon form ('sams_sql:maintenance') reads as a sub-function of
  *  sams_sql and is a plain literal in OpenCode's Wildcard matcher (':' is neither escaped nor a regex
  *  metacharacter), so it matches cleanly and stays distinct from the 'sams_sql' tool key.
  *
  *  This is the permission KEY only. The handler builds a SESSION-SCOPED ctx.ask PATTERN —
- *  `sams_sql:maintenance:${ctx.sessionID}` (DD-2b) — for both `patterns` and `always`, so a TUI
- *  "Always allow" grant is scoped to the calling state-manager session: subsequent maintenance ops in
- *  that session are auto-allowed, while any other session re-prompts (fixes field-test Finding F). A
+ *  `sams_sql:maintenance:${ctx.sessionID}` (DD-2b) — for both `patterns` and `always`, so when the
+ *  user's rules make it prompt, a TUI "Always allow" grant is scoped to the calling state-manager
+ *  session: subsequent maintenance ops in that session are auto-allowed, while any other session
+ *  re-prompts (fixes field-test Finding F). A
  *  fixed pattern equal to this key would be project/process-scoped, not session-scoped. */
 export const SAMS_SQL_MAINTENANCE_PERMISSION = 'sams_sql:maintenance';
 

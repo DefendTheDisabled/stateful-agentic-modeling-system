@@ -707,7 +707,7 @@ describe('buildInstructions', () => {
   const REQUEST_OUTLINE =
     'Your request includes state entries to create/update, retrieval ratings for entries SAMS injected or you retrieved, agent assessments for new Session Performance entries, and your director attribution (your session ID, framework role, and agent identity) — concurrent parts of the same workflow.';
   const RECOVERY_BOUNDARY =
-    "Ordinary state evolution goes through state-manager's governed write tools. Surface state errors you detect and request correction when warranted; state-manager's `sams_sql` maintenance mode is for genuine recovery/correction only, with the user present. `/sams-state-update` supplies the boundary.";
+    "Ordinary state evolution goes through state-manager's governed write tools. Surface state errors you detect and request correction when warranted; state-manager's `sams_sql` maintenance mode is for genuine recovery/correction only. `/sams-state-update` supplies the boundary.";
   const QUALIFIED_MARKDOWN_LINE =
     '- Do not create markdown state without established `markdown_legacy`, `markdown_emergency`, or caller-explicit `explicit_dual_write` authority; infer neither legacy authority from file presence nor freshness from file absence.';
 

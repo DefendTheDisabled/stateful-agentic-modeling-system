@@ -13,7 +13,7 @@
  * ⚠ PermissionNext.merge() concatenates; findLast() means later rules win.
  */
 
-import { SAMS_WRITE_TOOLS, SAMS_SQL_MAINTENANCE_PERMISSION } from '../constants.js';
+import { SAMS_WRITE_TOOLS } from '../constants.js';
 import { isStateManager } from './system-instructions.js';
 import { samsDebug } from '../core/debug.js';
 
@@ -58,20 +58,13 @@ export function applyWriteToolRestrictions(cfg: any): void {
       delete perm[tool];
       perm[tool] = 'allow';
     }
-    // CP-052 (C-03): the sams_sql maintenance sub-mode is gated per-op by ctx.ask under the permission
-    // key 'sams_sql:maintenance' (a distinct key from the 'sams_sql' tool). Force it to 'ask' — set
-    // LAST via delete-then-assign so it wins over a user global '*' rule under PermissionNext.findLast —
-    // so the per-op human approval is never bypassed (sams_sql itself stays 'allow' for ordinary writes).
-    // EXCEPTION: respect an explicit user rule for this exact key (agent-level OR top-level): 'deny'
-    // disables maintenance for the project; 'allow' is the user's deliberate pre-approval. This restores
-    // the user-control path the removed maintenance_gate config flag provided.
-    const userSetMaintenance =
-      Object.prototype.hasOwnProperty.call(perm, SAMS_SQL_MAINTENANCE_PERMISSION) ||
-      Object.prototype.hasOwnProperty.call(cfg.permission, SAMS_SQL_MAINTENANCE_PERMISSION);
-    if (!userSetMaintenance) {
-      delete perm[SAMS_SQL_MAINTENANCE_PERMISSION];
-      perm[SAMS_SQL_MAINTENANCE_PERMISSION] = 'ask';
-    }
+    // CP-stm-098: SAMS sets NO rule for the sams_sql maintenance permission key ('sams_sql:maintenance',
+    // checked per-op by the handler's ctx.ask). CP-052 forced it to 'ask'; Sean retired that per-op
+    // approval prompt on 2026-10-21. Leaving the key unset lets the user's permission rules and the
+    // host default decide: OpenCode v1's default ('*': 'allow') runs maintenance without a prompt, a
+    // user 'ask' (for the key, or a broader rule such as '*') restores per-op approval, and a user
+    // 'deny' disables maintenance. Do not force a value here: forcing 'allow' would override a user's
+    // own wildcard policy for the privileged path; forcing 'ask' would reinstate the retired prompt.
   }
 
   samsDebug.info('plugin', 'Config hook: write tools restricted to state-manager', {

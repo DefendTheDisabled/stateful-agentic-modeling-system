@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-10-19T21:39-05:00 — field-base-1 composition: CP-stm-090 U2-N (Rating Effects: a rating below 0.4 renews nothing and no longer ends an index endorsement); CP-stm-086 B3/B5 (`project_meta` key `session_index_last_full_run`, `index_tables_recreated` (B1), the orphan cleanup script (B5, re-run if orphans recur)); CP-stm-091 (`state_history` records every state field each write changes; bookkeeping columns excluded; codec and per-build completeness stated).
+Edited by: Principal-Opus 2026-10-21T14:16-05:00 — CP-stm-098: SAMS sets no rule for maintenance mode's permission key; the user's rules and the host default decide, so it runs without a prompt by default.
 
 ## Purpose
 
@@ -38,7 +38,7 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 | `tags` | TEXT | JSON array (participates in FTS5 search, 3.0× weight) |
 | `triggers` | TEXT | JSON array (activation phrases, 4.0× weight) |
 | `phase_context` | — | Phase matching uses `tags` and `section` against `project_meta.current_phase` |
-| `storage_strength` | REAL | Legacy (cap 5.0): this build stops updating it automatically; older builds and approved maintenance may still change it. Read by the internal `r0f` comparator and diagnostics |
+| `storage_strength` | REAL | Legacy (cap 5.0): this build stops updating it automatically; older builds and `sams_sql` maintenance edits may still change it. Read by the internal `r0f` comparator and diagnostics |
 | `retrieval_strength` | REAL | Legacy constant (inserted 1.0, not updated); a computed retrieval strength exists only in the `r0f` comparator |
 | `access_utility_sum` | REAL | Legacy: this build stops updating it automatically; older builds may still change it |
 | `negative_feedback_count` | INTEGER | Legacy count of ratings below 0.1: this build neither updates it nor uses it in scoring; older builds may still increment it. Ratings have no negative category |
@@ -294,7 +294,7 @@ INSERT INTO project_meta (key, value) VALUES (?, ?)
 
 Use `target:'project'`, `mode:'write'`, exact `write_tables:['project_meta']`, a nonblank `reason`, and exact two-element params `['migration_manifest', canonicalJson]`. `canonicalJson` must be the unchanged string emitted by `/state-migration` aggregate `preflight-manifest`; it is a string, at most 1 MiB, and passes the shared closed `MigrationManifestV1` parser/canonicalizer. Do not parse or reserialize it. Alternate SQL casing/spacing, literal keys/JSON, comments, conflict clauses, named/numbered placeholders, extra columns/params/tables, upserts, subqueries, multi-row values, `RETURNING`, federation routing, and noncanonical JSON are not authorized.
 
-The insert runs under `BEGIN IMMEDIATE` only while exact `migration_status` is `not_started` or `in_progress`. Absent → insert plus same-transaction `tool_write_log`; byte-identical canonical retry → typed no-op (`row_count:0`, no new audit); malformed/different existing row → `migration_manifest_conflict`; audit failure rolls back the row. Adopted/opted-out/missing/malformed/other lifecycle values cannot create it through ordinary mode. Read it with ordinary `mode:'read'`; correction of a genuinely wrong row remains human-approved maintenance, not a second ordinary write path.
+The insert runs under `BEGIN IMMEDIATE` only while exact `migration_status` is `not_started` or `in_progress`. Absent → insert plus same-transaction `tool_write_log`; byte-identical canonical retry → typed no-op (`row_count:0`, no new audit); malformed/different existing row → `migration_manifest_conflict`; audit failure rolls back the row. Adopted/opted-out/missing/malformed/other lifecycle values cannot create it through ordinary mode. Read it with ordinary `mode:'read'`; correction of a genuinely wrong row remains maintenance, not a second ordinary write path.
 
 #### Closed ordinary `project_meta` UPDATE grammar
 
@@ -308,7 +308,7 @@ Keywords are case-insensitive and whitespace may vary. Identifiers are unquoted;
 
 ### Maintenance Mode (`sams_sql` `mode:'maintenance'`)
 
-`sams_sql` `mode:'maintenance'` is the state-manager-only privileged path for human-attended recovery/correction — folded into `sams_sql` (no separate tool, no config flag). `sams_sql` itself stays `allow`, so ordinary read/write never prompt; the handler raises `ctx.ask` for the maintenance branch only, under the distinct permission key `sams_sql:maintenance`, which the config hook forces to `ask` (unless the user set an explicit `deny`/`allow`). Approval uses a **session-scoped** pattern (`sams_sql:maintenance:${sessionID}`), so a TUI "Always allow" covers only the calling session; another session re-prompts. It requires `reason`, `write_tables`, and a single `INSERT`/`UPDATE`/`DELETE`; default `max_rows` is 1 (logical rows) and the hard cap is 50. Headless permission prompts are auto-rejected, so this is not an autonomous repair path.
+`sams_sql` `mode:'maintenance'` is the state-manager-only privileged path for recovery/correction — folded into `sams_sql` (no separate tool, no config flag). `sams_sql` itself stays `allow`, so ordinary read/write never prompt; the handler raises `ctx.ask` for the maintenance branch only, under the distinct permission key `sams_sql:maintenance`. SAMS sets no rule for that key, so the user's permission rules and the host default decide: with OpenCode's default and no user rule, maintenance runs without a prompt, including in headless runs. A user `ask` (for the key, or a broader rule such as `*`) restores per-operation approval, scoped by the pattern `sams_sql:maintenance:${sessionID}` so a TUI "Always allow" covers only the calling session; a user `deny` disables maintenance. It requires `reason`, `write_tables`, and a single `INSERT`/`UPDATE`/`DELETE`; default `max_rows` is 1 (logical rows) and the hard cap is 50.
 
 Use governed tools first:
 

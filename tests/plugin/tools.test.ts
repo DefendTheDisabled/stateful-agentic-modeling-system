@@ -128,7 +128,7 @@ describe('createOpenCodeTools', () => {
 
     const args = tools.sams_sql.args as Record<string, { description?: string }>;
     expect(args.mode!.description).toBe(
-      "Query mode: 'read' (default), 'write', or 'maintenance' (privileged recovery/correction — requires reason + write_tables; human-approved per session)",
+      "Query mode: 'read' (default), 'write', or 'maintenance' (privileged recovery/correction — requires reason + write_tables)",
     );
     expect(args.write_tables!.description).toBe('Tables to allow writes (required for write AND maintenance modes)');
     expect(args.reason!.description).toBe('Audit reason (recommended for write mode; REQUIRED for maintenance mode)');

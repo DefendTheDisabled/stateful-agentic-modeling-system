@@ -374,7 +374,7 @@ export function getState(
 }
 
 /** CP-stm-090 A-W1/Q16: what the legacy scoring counters on a state_entries row are now. */
-export const LEGACY_COUNTERS_NOTE = 'Legacy scoring counters (storage and retrieval strength, access and utility statistics, negative feedback count, TWU/TWEM and their session anchors): this build no longer updates them automatically; older running builds or approved maintenance may still change them. They do not establish current use, usefulness or freshness.';
+export const LEGACY_COUNTERS_NOTE = 'Legacy scoring counters (storage and retrieval strength, access and utility statistics, negative feedback count, TWU/TWEM and their session anchors): this build no longer updates them automatically; older running builds or sams_sql maintenance edits may still change them. They do not establish current use, usefulness or freshness.';
 
 /**
  * Process a single EntryDBRow into the output format with optional history/lineage/related.
@@ -2307,7 +2307,7 @@ function sqliteExecutionMessage(error: unknown): string {
 }
 
 /**
- * Execute a human-approved CP-052 maintenance SQL statement (sams_sql mode:'maintenance').
+ * Execute a CP-052 maintenance SQL statement (sams_sql mode:'maintenance'), after the plugin handler's permission check.
  * Shares sams_sql validation primitives, then applies the maintenance-mode A/B/C policy.
  */
 export function executeMaintenanceSQL(
