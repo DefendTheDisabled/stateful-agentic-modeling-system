@@ -3909,6 +3909,16 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
 
   test('CP-stm-091 C7.6/T-C6 (audit I1): a complete v2 run prepared by the contract-v2 build is HISTORICAL_CONTRACT, and its bindings are still checked', async () => {
     const fixture = await createFixture();
+    // CP-stm-104: the contract-v2 build (06dbba6) predates migration 17's state_history.write_id and checks the exact
+    // history column set, so its run is prepared on databases in the schema that build knew.
+    for (const project of fixture.projects) {
+      const db = new Database(project.dbPath, { readwrite: true });
+      try {
+        if (db.query<{ name: string }, []>('PRAGMA table_info(state_history)').all().some(c => c.name === 'write_id')) {
+          db.exec('ALTER TABLE state_history DROP COLUMN write_id');
+        }
+      } finally { db.close(); }
+    }
     const v2Runtime = await createCleanCommittedRuntime(fixture, root => materializeCommitSource(root, CP060_CONTRACT_V2_COMMIT));
     const v2Migration = v2Runtime.migration as unknown as {
       AGENT_IDENTITY_SEMANTIC_PLAN_FORMAT_VERSION: number;
