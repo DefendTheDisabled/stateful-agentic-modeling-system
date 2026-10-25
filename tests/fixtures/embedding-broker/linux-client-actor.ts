@@ -42,7 +42,7 @@ LinuxCustody.prototype.acquireElectionLease = async function (dir) {
   return result;
 };
 LinuxCustody.prototype.spawnSupervisor = async function (...args) { spawns++; return spawn.apply(this, args); };
-const base = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot });
+const base = composeProductionBroker({ executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 15000, modelsRoot });
 if (!base.ok) throw new Error('actor base refused');
 const original = base.composition.client as unknown as { config: BrokerClientConfig; deps: BrokerClientDependencies };
 const availability = new AvailabilitySeam();

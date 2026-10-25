@@ -277,6 +277,7 @@ function makeClient(dir: string, seam: AvailabilitySeam): BrokerClient {
       // side. §4.4 refuses any peer whose core is not exact-equal, so a wrong reconstruction
       // is a refusal and never a wrong vector.
       expectedProfile: reconstructExpectedProfile(PACKAGE_ROOT, getCurrentIsolationLayout().xdgCacheHome),
+      embeddingMode: 'cpu_only',
       handshakeTimeoutMs: 30_000,
     },
     {

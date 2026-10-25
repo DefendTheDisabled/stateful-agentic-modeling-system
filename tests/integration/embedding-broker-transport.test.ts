@@ -106,7 +106,7 @@ ${loadOrt ? `
 let dims = -1;
 try {
   const mod = await import(${JSON.stringify(providerUrl)});
-  const provider = new mod.NomicEmbeddingProvider('cpu');
+  const provider = new mod.NomicEmbeddingProvider('cpu', undefined, 'cpu_only');
   const v = await provider.embedDocument('cp063 transport purity probe');
   dims = v ? v.length : -1;
 } catch (e) {

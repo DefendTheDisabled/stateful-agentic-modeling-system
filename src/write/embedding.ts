@@ -326,6 +326,7 @@ export class InProcessEmbeddingProvider implements EmbeddingProvider {
   private readonly device: EmbeddingDevice;
   private inner: EmbeddingProvider | null = null;
   private loading: Promise<EmbeddingProvider | null> | null = null;
+  get lastProducedAttribution(): EmbeddingAttribution | null { return this.inner?.lastProducedAttribution ?? null; }
 
   constructor(device: EmbeddingDevice = DEFAULT_EMBEDDING_DEVICE,
     mode: EmbeddingMode = 'gpu', source = 'default', anomaly?: string) {
@@ -377,32 +378,6 @@ export class InProcessEmbeddingProvider implements EmbeddingProvider {
     const inner = await this.load();
     if (inner === null) return texts.map(() => null);
     return embedDocumentBatch(inner, texts);
-  }
-
-  /**
-   * The binding this provider is currently serving, or null when it is not one SAMS tabled.
-   *
-   * The core fixes the dtype from the device by one rule — `device === 'cpu' ? 'q8' : 'fp16'`
-   * (`write/embedding-core.ts`) — so the device determines the binding. Of the resulting
-   * labels only `cpu/q8` and `webgpu/fp16` are in `PROFILE_BINDINGS`; `dml/fp16` and
-   * `cuda/fp16` are reachable through the core's fallback chain and are **not** tabled.
-   *
-   * **A DML or CUDA vector is therefore recorded as unknown, and that is deliberate.** The
-   * value is known to this process but its corpus semantics were never measured, so storing it
-   * would assert provenance under a vocabulary that does not cover it. Losing a true fact is
-   * the lesser error against recording an uncharacterized one.
-   *
-   * **Limitation, stated rather than glossed:** this reads the provider's active device at the
-   * moment the call returns. It is not the per-call wire fact the broker's attributed calls
-   * carry — the core selects its device once at init, so within a process the reading is
-   * stable, but it is an inference from provider state rather than a property of the request.
-   * This path is §14.2's explicit rollback mode; the production field build does not use it.
-   */
-  private currentBinding(): ExecutionBinding | null {
-    const device = this.activeDevice;
-    if (device === 'cpu') return 'cpu/q8';
-    if (device === 'webgpu') return 'webgpu/fp16';
-    return null;
   }
 
   async embedDocumentAttributed(text: string): Promise<AttributedEmbedding> {

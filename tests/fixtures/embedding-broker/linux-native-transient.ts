@@ -52,7 +52,7 @@ if (mode === 'custody') {
     const path = join(modelsRoot, 'nomic-ai/nomic-embed-text-v1.5', file);
     mkdirSync(join(path, '..'), { recursive: true }); writeFileSync(path, 'audit metadata only, never loaded');
   }
-  const compose = () => composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot });
+  const compose = () => composeProductionBroker({ executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 15000, modelsRoot });
   const observations: Array<{ filesystem: string; retryable: boolean }> = [];
   for (const [kind, retryable] of [[0x9123683en, false], [-13n, false], [-4n, true], [-12n, true]] as const) {
     filesystem = kind;

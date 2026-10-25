@@ -25,7 +25,7 @@ function modelCache(): string {
   }
   return root;
 }
-const options = (modelsRoot: string, realmShared = true) => ({ executionProvider: 'cpu' as const, idleShutdownMs: 300_000, modelsRoot, realmShared });
+const options = (modelsRoot: string, realmShared = true) => ({ executionProvider: 'cpu' as const, embeddingMode: 'cpu_only' as const, idleShutdownMs: 300_000, modelsRoot, realmShared });
 
 describe('CP-stm-079 C-A1 — compatible realm slot and calibrated conflicts', () => {
   test('T-A1: independent module specifiers reuse the same entire composition and client', async () => {
@@ -55,7 +55,7 @@ describe('CP-stm-079 C-A1 — compatible realm slot and calibrated conflicts', (
     const cache = modelCache();
     expect(composeProductionBroker(options(cache)).ok).toBe(true);
     const original = realm[SLOT];
-    const providerConflict = composeProductionBroker({ ...options(cache), executionProvider: 'webgpu' });
+    const providerConflict = composeProductionBroker({ ...options(cache), executionProvider: 'webgpu', embeddingMode: 'gpu' });
     expect(providerConflict).toMatchObject({ ok: false, conflict: 'realm_composition_conflict', diagnostic: 'expected_profile_mismatch' });
     const tokenizer = join(cache, ...EMBEDDING_MODEL_ID.split('/'), 'tokenizer.json');
     writeFileSync(tokenizer, 'different tokenizer bytes');

@@ -59,7 +59,7 @@ test.skipIf(!ordinary)('cold actual Unix absence through BrokerClient remains al
 }, 5000);
 
 test.skipIf(!modelsRoot || !ordinary)('real worker-only framed guard refusal reaches the client; issued failure remains counted and same client recovers', async () => {
-  const base = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
+  const base = composeProductionBroker({ executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
   if (!base.ok) throw new Error('refusal base composition refused');
   const original = base.composition.client as unknown as { config: BrokerClientConfig; deps: BrokerClientDependencies };
   const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'framed-refusal-'))).runtimeDirectory;
@@ -190,7 +190,7 @@ function metadata(dir: string) {
 }
 for (const boundary of ['spawned', 'published', 'released'] as const) {
   test.skipIf(!modelsRoot || !ordinary)(`real CPU replacement ${boundary}: outside repair settles last possible owner before successor vector`, async () => {
-    const base = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
+    const base = composeProductionBroker({ executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
     if (!base.ok) throw new Error('race base composition refused');
     // Copy actual production dependencies; only R and the test-only observed
     // composition entry differ. Connection/election/worker/budgets stay actual.
@@ -282,7 +282,7 @@ for (const boundary of ['spawned', 'published', 'released'] as const) {
 
 for (const newerPair of [false, true]) test.skipIf(!modelsRoot || !ordinary)(
   `live model-free retired predecessor without marker; newer unmatched write-ahead=${newerPair}; actual successor and conservative single charge`, async () => {
-    const base = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
+    const base = composeProductionBroker({ executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
     if (!base.ok) throw new Error('accounting base refused');
     const original = base.composition.client as unknown as { config: BrokerClientConfig; deps: BrokerClientDependencies };
     const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'retired-account-'))).runtimeDirectory;
@@ -321,7 +321,7 @@ for (const newerPair of [false, true]) test.skipIf(!modelsRoot || !ordinary)(
   }, 90000);
 
 test.skipIf(!modelsRoot || !ordinary)('committed live startup beyond caller3s/poll10s is uncounted and the same client later receives a real vector', async () => {
-  const base = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
+  const base = composeProductionBroker({ executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
   if (!base.ok) throw new Error('slow base refused');
   const original = base.composition.client as unknown as { config: BrokerClientConfig; deps: BrokerClientDependencies };
   const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'slow-ready-'))).runtimeDirectory;
@@ -355,7 +355,7 @@ test.skipIf(!modelsRoot || !ordinary)('committed live startup beyond caller3s/po
 // the common proof gate could falsely report a served binding or send text to an
 // unproved endpoint. Reuse the real broker/client, not another socket harness.
 test.skipIf(!modelsRoot || !ordinary)('real Unix wrong proof sends no text or served status; rotated token is freshly reread and the same CPU owner serves', async () => {
-  const base = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
+  const base = composeProductionBroker({ executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
   if (!base.ok) throw new Error('proof control base refused');
   const original = base.composition.client as unknown as { config: BrokerClientConfig; deps: BrokerClientDependencies };
   const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'proof-rotation-'))).runtimeDirectory;
@@ -419,7 +419,7 @@ test.skipIf(!modelsRoot || !ordinary)('real Unix wrong proof sends no text or se
 
 for (const boundary of ['retired', 'retired-alive'] as const) test.skipIf(!modelsRoot || !ordinary)(
   `actual retirement ${boundary}: certificate survives producer/elector crash and ordinary client recovers once`, async () => {
-    const base = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
+    const base = composeProductionBroker({ executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
     if (!base.ok) throw new Error('retirement base refused');
     const original = base.composition.client as unknown as { config: BrokerClientConfig; deps: BrokerClientDependencies };
     const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'actual-retire-'))).runtimeDirectory;
@@ -509,7 +509,7 @@ for (const boundary of ['retired', 'retired-alive'] as const) test.skipIf(!model
   }, 90000);
 
 test.skipIf(!modelsRoot || !ordinary)('slow admitted worker READY behind a live endpoint outlasts the actual starting verdict without failure or reissuance', async () => {
-  const base = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
+  const base = composeProductionBroker({ executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
   if (!base.ok) throw new Error('slow worker base refused');
   const original = base.composition.client as unknown as { config: BrokerClientConfig; deps: BrokerClientDependencies };
   const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'slow-model-ready-'))).runtimeDirectory;
@@ -676,7 +676,7 @@ test.skipIf(!ordinary)('real Bun Unix backlog error shape differs from proved de
 
 for (const scenario of ['live-owner', 'unknown-owner', 'corrupt-generations', 'malformed-token'] as const) {
   test.skipIf(!modelsRoot || !ordinary)(`partial-pair ingress preserves ${scenario} without rotation or counter writes`, async () => {
-    const base = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
+    const base = composeProductionBroker({ executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
     if (!base.ok) throw new Error('partial-pair control base refused');
     const original = base.composition.client as unknown as { config: BrokerClientConfig; deps: BrokerClientDependencies };
     const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'partial-negative-'))).runtimeDirectory;
@@ -746,7 +746,7 @@ for (const wait of ['short', 'long'] as const) test.skipIf(!modelsRoot || !ordin
   }, 90000);
 
 test.skipIf(!modelsRoot || !ordinary)('two real repair clients authorize one M3 kill and sole successor vector', async () => {
-  const base = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
+  const base = composeProductionBroker({ executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
   if (!base.ok) throw new Error('repair contention base refused');
   const original = base.composition.client as unknown as { config: BrokerClientConfig; deps: BrokerClientDependencies };
   const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'repair-clients-'))).runtimeDirectory;
@@ -777,7 +777,7 @@ test.skipIf(!modelsRoot || !ordinary)('two real repair clients authorize one M3 
 }, 90000);
 
 test.skipIf(!modelsRoot || !ordinary)('pre-filter helper receives copied real GO but actual worker entry rejects it before model import', async () => {
-  const base = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
+  const base = composeProductionBroker({ executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
   if (!base.ok) throw new Error('copied GO base refused');
   const original = base.composition.client as unknown as { config: BrokerClientConfig; deps: BrokerClientDependencies };
   const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'copied-go-'))).runtimeDirectory;
@@ -836,7 +836,7 @@ test.skipIf(!modelsRoot || !ordinary)('explicit preload positive and ambient glo
   writeFileSync(join(config, '.bunfig.toml'), `preload = [${JSON.stringify(preload)}]\n`, { mode: 0o600 });
   const controlScript = join(root, 'control.ts'); writeFileSync(controlScript, 'process.exit(0);\n', { mode: 0o600 });
   const oldHome = process.env.HOME, oldConfig = process.env.XDG_CONFIG_HOME;
-  const base = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
+  const base = composeProductionBroker({ executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
   if (!base.ok) throw new Error('preload base refused');
   const original = base.composition.client as unknown as { config: BrokerClientConfig; deps: BrokerClientDependencies };
   const dir = qualifyLinuxRuntime(join(root, 'records')).runtimeDirectory;

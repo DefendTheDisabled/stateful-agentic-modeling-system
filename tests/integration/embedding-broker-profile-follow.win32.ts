@@ -60,7 +60,7 @@ import {
   formatProfileBinding,
   isValidProviderDtype,
   modelClosureFor,
-  profileFollowVerdict,
+  profileFollowVerdict as rawProfileFollowVerdict,
   type ComparedCore,
   type ExecutionProvider,
 } from '../../src/embedding/broker/execution-profile.js';
@@ -131,7 +131,12 @@ const Q8: ComparedCore = buildComparedCore({
 /* 1. The verdict — pure, so every refusal is drivable                        */
 /* ========================================================================= */
 
-describe('CP-063 B5 (c) — profileFollowVerdict', () => {
+// Explicit fixture policy, not product inference: these tests author the
+// expected computer class. The absent-mode GPU guard is tested in CP106's suite.
+const profileFollowVerdict = (expected: ComparedCore, served: ComparedCore) =>
+  rawProfileFollowVerdict(expected, served, expected.executionProvider === 'cpu' ? 'cpu_only' : 'gpu');
+
+describe('CP106 — profile follow and same-class integrity', () => {
   test('an identical core is `identical`, not `follow` — the Stage-A case is preserved', () => {
     // The distinction is not cosmetic: `identical` is what makes a re-handshake onto the same
     // binding emit no `profile_changed`. Collapsing the two would announce a change on every
@@ -140,14 +145,14 @@ describe('CP-063 B5 (c) — profileFollowVerdict', () => {
     expect(profileFollowVerdict(Q8, Q8)).toEqual({ status: 'identical' });
   });
 
-  test('the latch pair is a FOLLOW, and Stage A\u2019s predicate refuses the very same pair', () => {
+  test('the historical latch pair is refused in BOTH directions, never followed', () => {
     // The positive.
     expect(profileFollowVerdict(FP16, Q8)).toEqual({
-      status: 'follow', binding: { executionProvider: 'cpu', dtype: 'q8' },
+      status: 'refused', reason: 'mode_mismatch',
     });
     // …and in the other direction, so this is not a one-way accident.
     expect(profileFollowVerdict(Q8, FP16)).toEqual({
-      status: 'follow', binding: { executionProvider: 'webgpu', dtype: 'fp16' },
+      status: 'refused', reason: 'mode_mismatch',
     });
 
     // **The pre-change behaviour, reproduced as the failing negative.** This is not a
@@ -173,12 +178,12 @@ describe('CP-063 B5 (c) — profileFollowVerdict', () => {
     // The confusable positive, one field away: move the BINDING as well and it becomes a
     // legitimate follow. So the refusal above is about the binding not having changed, not
     // about the manifest differing.
-    expect(profileFollowVerdict(FP16, Q8).status).toBe('follow');
+    expect(profileFollowVerdict(Q8, Q8).status).toBe('identical');
   });
 
   test('a profileVersion mismatch is refused, and is asked BEFORE anything else', () => {
     const v3: ComparedCore = { ...Q8, profileVersion: '3' as ComparedCore['profileVersion'] };
-    expect(profileFollowVerdict(FP16, v3)).toEqual({ status: 'refused', reason: 'profile_version' });
+    expect(profileFollowVerdict(Q8, v3)).toEqual({ status: 'refused', reason: 'profile_version' });
 
     // **Ordering discrimination.** This core violates `profile_version` AND `same_binding_core`
     // at once. Reporting the version is what says the check ran in the specified order — an
@@ -196,13 +201,13 @@ describe('CP-063 B5 (c) — profileFollowVerdict', () => {
     // so this is the value only a peer, or a resolution mistake, can produce.
     const cpuFp16: ComparedCore = { ...Q8, dtype: 'fp16' };
     expect(isValidProviderDtype('cpu', 'fp16')).toBe(false);
-    expect(profileFollowVerdict(FP16, cpuFp16)).toEqual({
+    expect(profileFollowVerdict(Q8, cpuFp16)).toEqual({
       status: 'refused', reason: 'untabled_binding',
     });
 
     // The other untabled pair, from the other direction.
     const webgpuQ8: ComparedCore = { ...FP16, dtype: 'q8' };
-    expect(profileFollowVerdict(Q8, webgpuQ8)).toEqual({
+    expect(profileFollowVerdict(FP16, webgpuQ8)).toEqual({
       status: 'refused', reason: 'untabled_binding',
     });
   });
@@ -212,17 +217,17 @@ describe('CP-063 B5 (c) — profileFollowVerdict', () => {
     // A peer that publishes the opposite is publishing something it does not get to decide, and
     // it would ride in on a legitimate binding change if this were not checked.
     const lying: ComparedCore = { ...Q8, batchCompositionDependent: false };
-    expect(profileFollowVerdict(FP16, lying)).toEqual({
-      status: 'refused', reason: 'batch_composition',
+    expect(profileFollowVerdict(Q8, lying)).toEqual({
+      status: 'refused', reason: 'same_binding_core',
     });
 
     // Confusable negative: the SAME core with the table's own value is a clean follow. So the
     // refusal is about the declared value, not about the field being present.
-    expect(profileFollowVerdict(FP16, { ...lying, batchCompositionDependent: true }).status)
-      .toBe('follow');
+    expect(profileFollowVerdict(Q8, { ...lying, batchCompositionDependent: true }).status)
+      .toBe('identical');
   });
 
-  test('every binding-independent field is still compared across a follow', () => {
+  test('every binding-independent field remains protected within explicit CPU-only mode', () => {
     // One arm per residue field would be ceremony; what has to be established is that the
     // residue comparison is not vacuous and is not keyed to one field. Each of these is a
     // legitimate `cpu/q8` binding differing from `FP16` in exactly one residue field, and each
@@ -251,15 +256,15 @@ describe('CP-063 B5 (c) — profileFollowVerdict', () => {
     ];
 
     for (const [field, served] of variants) {
-      expect({ field, verdict: profileFollowVerdict(FP16, served) }).toEqual({
-        field, verdict: { status: 'refused', reason: 'binding_independent_core' },
+      expect({ field, verdict: profileFollowVerdict(Q8, served) }).toEqual({
+        field, verdict: { status: 'refused', reason: 'same_binding_core' },
       });
     }
 
     // Arrival calibration for the loop itself: the unmodified core, through the same path, is a
     // follow. Without this the loop would pass identically if `profileFollowVerdict` refused
     // everything.
-    expect(profileFollowVerdict(FP16, Q8).status).toBe('follow');
+    expect(profileFollowVerdict(Q8, Q8).status).toBe('identical');
   });
 
   test('the residue comparison covers the WHOLE core, not a hand-listed subset', () => {
@@ -445,7 +450,7 @@ function makeFollowRig(name: string, options: {
       executionProfile: () => published,
       runtimeFacts: () => ({ nativeInferenceBuild: { resolution: 'manifest_resolved' } }),
       executionProvider: () => provider,
-      blockGpuProfile: () => { provider = 'cpu'; published = Q8; },
+      blockGpuProfile: () => { /* CP106: no class mutation; supervisor fences starts */ },
       ensureStarted: async () => {
         starts.push(provider);
         // A replacement is a NEW generation. §4.6's echo is what lets a connected client
@@ -535,6 +540,7 @@ function makeTeedClient(
     {
       runtimeDirectory: dir,
       expectedProfile: expected,
+      embeddingMode: expected.executionProvider === 'cpu' ? 'cpu_only' : 'gpu',
       handshakeTimeoutMs: 5_000,
       onDiagnostic: (d) => {
         diagnostics.push(d);
@@ -580,8 +586,8 @@ function collect(seam: AvailabilitySeam): AvailabilityUpdate[] {
   return out;
 }
 
-describe('CP-063 B5 (c) — the latch, end to end', () => {
-  test('a client served fp16 follows its broker onto q8 after §4.10 latches', async () => {
+describe('CP106 — service failure and mode, end to end', () => {
+  test('a client served fp16 degrades after the second death and is NEVER served CPU', async () => {
     const rig = await makeFollowRig('latch', { provider: 'webgpu', initialProfile: FP16 });
     const seam = new AvailabilitySeam();
     const events = collect(seam);
@@ -620,8 +626,8 @@ describe('CP-063 B5 (c) — the latch, end to end', () => {
 
     rig.fire();
     await settle();
-    expect(rig.events, 'the second death in the window latches').toContain('gpu_posture_latched');
-    expect(rig.starts, 'and the replacement is CPU').toEqual(['webgpu', 'cpu']);
+    expect(rig.events, 'the second death is terminal').toContain('gpu_service_failed');
+    expect(rig.starts, 'no CPU replacement').toEqual(['webgpu']);
 
     /* --- The cost of a latch to an ALREADY-CONNECTED client ------------------ */
 
@@ -637,26 +643,18 @@ describe('CP-063 B5 (c) — the latch, end to end', () => {
     /* --- The follow ---------------------------------------------------------- */
 
     const after = await foreground.embedDocumentAttributed('charlie');
-    expect(after.vector, 'the client must be served on the new binding').not.toBeNull();
-    expect(after.binding, 'and the vector is attributed to the binding that produced it')
-      .toBe('cpu/q8');
-    expect(foreground.servedBinding()).toBe('cpu/q8');
-    expect(client.servedProfile()).toEqual(Q8);
+    expect(after.vector).toBeNull(); expect(after.binding).toBeNull();
+    expect(foreground.servedBinding()).toBe('webgpu/fp16');
 
     // Exactly one event, naming both ends and the generation it happened on.
-    expect(diagnostics).toEqual([{
-      kind: 'profile_changed',
-      from: 'webgpu/fp16',
-      to: 'cpu/q8',
-      generation: rig.generation(),
-    }]);
+    expect(diagnostics).toEqual([]);
 
     // The wire, after: the q8 profile and — the consumer with real teeth — the q8 BUDGET.
     // 16,400 rather than 3,824, re-keyed before the request was sent rather than after.
     const last = tee.requests[tee.requests.length - 1]!;
-    expect(last.executionProfile.dtype).toBe('q8');
-    expect(last.executionProfile.executionProvider).toBe('cpu');
-    expect(last.remainingBudgetMs).toBe(16_400);
+    expect(last.executionProfile.dtype).toBe('fp16');
+    expect(last.executionProfile.executionProvider).toBe('webgpu');
+    expect(last.remainingBudgetMs).toBe(3_824);
 
     // The façade's fixed fields are unmoved, because the follow guard guarantees they cannot
     // move. This is the pair that would have become false under a guard that exempted them.
@@ -666,7 +664,7 @@ describe('CP-063 B5 (c) — the latch, end to end', () => {
     await client.close();
   });
 
-  test('a throwing profile diagnostic sink cannot recategorize a ready broker as unavailable', async () => {
+  test('a throwing diagnostic sink cannot turn a forbidden CPU peer into a GPU result', async () => {
     const rig = await makeFollowRig('throwing-diagnostic-sink', {
       provider: 'cpu', initialProfile: Q8,
     });
@@ -684,16 +682,11 @@ describe('CP-063 B5 (c) — the latch, end to end', () => {
 
     const served = await foreground.embedDocumentAttributed('successful follow');
 
-    expect(served.vector).not.toBeNull();
-    expect(served.binding).toBe('cpu/q8');
-    expect(foreground.servedBinding()).toBe('cpu/q8');
-    expect(diagnostics).toEqual([{
-      kind: 'profile_changed',
-      from: 'webgpu/fp16',
-      to: 'cpu/q8',
-      generation: rig.generation(),
-    }]);
-    expect(events).toEqual([]);
+    expect(served.vector).toBeNull(); expect(served.binding).toBeNull();
+    expect(foreground.embeddingModeConflict).toBe(true);
+    expect(foreground.servedBinding()).toBeNull(); // no peer was adopted, no vector produced
+    expect(diagnostics).toEqual([]);
+    expect(events.map(e => e.reason)).toEqual(['refused_profile']);
     await client.close();
   });
 
@@ -744,7 +737,7 @@ describe('CP-063 B5 (c) — refusals, driven through a real handshake', () => {
     const seam = new AvailabilitySeam();
     const events = collect(seam);
     const diagnostics: ClientDiagnostic[] = [];
-    const { client } = makeTeedClient(rig.dir, seam, FP16, diagnostics);
+    const { client } = makeTeedClient(rig.dir, seam, Q8, diagnostics);
 
     const vectors = await client.embed({
       kind: 'document', texts: ['payload'], serviceClass: 'foreground',
@@ -766,7 +759,7 @@ describe('CP-063 B5 (c) — refusals, driven through a real handshake', () => {
     const seam = new AvailabilitySeam();
     const events = collect(seam);
     const diagnostics: ClientDiagnostic[] = [];
-    const { client } = makeTeedClient(rig.dir, seam, FP16, diagnostics);
+    const { client } = makeTeedClient(rig.dir, seam, Q8, diagnostics);
 
     const vectors = await client.embed({
       kind: 'document', texts: ['payload'], serviceClass: 'foreground',

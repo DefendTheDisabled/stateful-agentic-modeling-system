@@ -350,6 +350,9 @@ export interface EmbeddingProvider {
   readonly embeddingMode?: EmbeddingMode;
   readonly embeddingModeSource?: string;
   readonly embeddingModeAnomaly?: string;
+  readonly embeddingModeConflict?: boolean;
+  /** Metadata of a real successful result, or unknown; a read never starts work. */
+  readonly lastProducedAttribution?: EmbeddingAttribution | null;
   readonly brokerRuntimeDirectory?: string;
   /** Broker-owned registration, cleared only by a real successful vector. */
   registerGpuRecoveryEpisode?(): void;

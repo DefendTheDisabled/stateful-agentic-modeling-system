@@ -462,6 +462,7 @@ function clientRig(
     {
       runtimeDirectory: dir,
       expectedProfile: PROFILE,
+      embeddingMode: 'cpu_only',
       ...(options.handshakeTimeoutMs === undefined ? {} : { handshakeTimeoutMs: options.handshakeTimeoutMs }),
       ...(options.onDiagnostic === undefined ? {} : { onDiagnostic: options.onDiagnostic }),
     },

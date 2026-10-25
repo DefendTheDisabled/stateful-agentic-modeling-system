@@ -57,6 +57,7 @@ import { isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
 import { closureDigest, modelClosureFor, bindingForProvider } from '../embedding/broker/execution-profile.js';
 import { embeddingDeviceChain } from '../embedding/mode.js';
+import { vectorContractViolation } from '../embedding/broker/protocol.js';
 import { DOCUMENT_PREFIX as DOCUMENT_EMBED_PREFIX, QUERY_PREFIX, MAX_CHARS_PER_TEXT,
   prepareDocumentInput, prepareQueryInput } from '../embedding/text-preparation.js';
 import { EMBEDDING_DOCUMENT_TIMEOUT_MS, EMBEDDING_QUERY_TIMEOUT_MS, EMBEDDING_DIMENSIONS, DEFAULT_EMBEDDING_DEVICE, EMBEDDING_MAX_BATCH_SIZE } from '../constants.js';
@@ -170,6 +171,8 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
   readonly embeddingMode: EmbeddingMode;
   private readonly brokerOptions?: BrokerModelOptions;
   private loadedAttribution: EmbeddingAttribution | null = null;
+  private lastProducedAttributionValue: EmbeddingAttribution | null = null;
+  get lastProducedAttribution(): EmbeddingAttribution | null { return this.lastProducedAttributionValue; }
   /** The device that actually loaded successfully (set after init) */
   private _activeDevice: string | null = null;
   get activeDevice(): string | null { return this._activeDevice; }
@@ -902,6 +905,9 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
 
       const vec = data instanceof Float32Array ? data : new Float32Array(data);
       this.recordSuccess();
+      if (this.loadedAttribution && vectorContractViolation([vec], { normalize: true }) === null) {
+        this.lastProducedAttributionValue = this.loadedAttribution;
+      }
       return vec;
     } catch (err) {
       // AUDIT FINDING 14 - restores the baseline `catch` this method lost.
@@ -1083,6 +1089,9 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
       }
 
       this.recordSuccess();
+      if (this.loadedAttribution && vectors.some(v => v !== null && vectorContractViolation([v], { normalize: true }) === null)) {
+        this.lastProducedAttributionValue = this.loadedAttribution;
+      }
       return vectors;
     } catch (err) {
       // AUDIT FINDING R-03. This method previously had only `try/finally`, and

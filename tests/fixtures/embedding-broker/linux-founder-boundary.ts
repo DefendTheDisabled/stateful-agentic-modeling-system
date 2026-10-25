@@ -37,7 +37,7 @@ LinuxCustody.prototype.spawnSupervisor = async function (request, generation) {
 };
 const modelsRoot = locatePublicTestModelCache();
 if (!modelsRoot) throw new Error('explicit public model input required');
-const base = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot });
+const base = composeProductionBroker({ executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 15000, modelsRoot });
 if (!base.ok) throw new Error('founder composition refused');
 const old = base.composition.client as unknown as { config: BrokerClientConfig; deps: BrokerClientDependencies };
 const availability = new AvailabilitySeam();

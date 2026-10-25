@@ -187,7 +187,7 @@ describe('CP-063 §4.11.5 — reconciliation: recorded exit class, never inferre
     const allowed = opened(1, { gpuPosture: 'allowed' });
     const out = reconcilePriorGeneration(allowed, { status: 'ok', record: { schema: 'sams.broker.supervisor-exit/1', exitClass: 'gpu_context_lost' } }, 1_000, BOUND);
     expect(out.priorClass).toBe('gpu_context_lost');
-    expect(out.record.gpuPosture).toBe('blocked');
+    expect(out.record.gpuPosture).toBe('allowed'); // CP106: separate timed recovery, never a CPU latch
     expect(out.record.failureCount).toBe(0);   // a written marker means a clean exit
   });
 
@@ -275,7 +275,7 @@ describe('CP-063 §4.11.5 — reconciliation: recorded exit class, never inferre
       1_000,
       BOUND,
     );
-    expect(lost.record.gpuPosture).toBe('blocked');
+    expect(lost.record.gpuPosture).toBe('allowed');
     // …and it stays a posture latch, not a failure: §4.11.5 does not count device loss.
     expect(lost.record.failureCount).toBe(0);
   });

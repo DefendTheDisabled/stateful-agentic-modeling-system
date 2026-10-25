@@ -48,7 +48,7 @@ pipelineClass._call = function(input: unknown, options: unknown) {
 };
 const { NomicEmbeddingProvider } = await import('../../../src/write/embedding-core.js');
 const legacy = mode === 'legacy' || mode === 'network-control';
-const provider = new NomicEmbeddingProvider(device, legacy ? undefined : { modelsRoot: root });
+const provider = new NomicEmbeddingProvider(device, legacy ? undefined : { modelsRoot: root }, device === 'cpu' ? 'cpu_only' : 'gpu');
 const b64 = (v: Float32Array | null) => v === null ? null
   : Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('base64');
 const document = await provider.embedDocument('root-preservation document');

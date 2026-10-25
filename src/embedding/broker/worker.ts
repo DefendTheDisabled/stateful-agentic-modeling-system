@@ -671,7 +671,7 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
       activeProvider = new embeddingModule.NomicEmbeddingProvider(
         requested.executionProvider, { modelsRoot, onPhase: phase => {
           if (requested.executionProvider !== 'cpu') {
-            try { process.stderr.write(`sams.gpu_phase=${phase}\n`); } catch { /* diagnostics cannot fail a load */ }
+            try { process.stderr.write(`worker: gpu_phase=${phase}\n`); } catch { /* diagnostics cannot fail a load */ }
           }
         } }, requested.executionProvider === 'cpu' ? 'cpu_only' : 'gpu') as unknown as ModelProvider;
 

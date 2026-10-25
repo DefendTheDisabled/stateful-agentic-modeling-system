@@ -812,6 +812,8 @@ export class BrokerClient {
    * that answered with an expectation would be the relabelling §13.5.1 forbids elsewhere.
    */
   private servedProfileValue: ComparedCore | null = null;
+  private lastProducedAttributionValue: EmbeddingAttribution | null = null;
+  get lastProducedAttribution(): EmbeddingAttribution | null { return this.lastProducedAttributionValue; }
 
   /**
    * Why the follow guard last refused a peer, or null if it never has.
@@ -917,6 +919,7 @@ export class BrokerClient {
   get embeddingMode(): EmbeddingMode { return this.config.embeddingMode ?? 'gpu'; }
   get runtimeDirectory(): string { return this.config.runtimeDirectory; }
   get embeddingModeSource(): string { return this.config.embeddingModeSource ?? 'default'; }
+  get embeddingModeConflict(): boolean { return this.lastProfileRefusalReason === 'mode_mismatch'; }
   get embeddingModeAnomaly(): string | undefined {
     return this.lastProfileRefusalReason === 'mode_mismatch'
       ? 'A broker of the other device class serves this realm (close the windows running the other mode).'
@@ -1112,11 +1115,12 @@ export class BrokerClient {
 
     // §13.1a(I) — recorded HERE, at the last point before the write, so a call refused by any
     // of the local gates above reports no binding rather than one it never used.
+    const producingAttribution = Object.freeze({ binding: servedBinding,
+      modelArtifactManifest: served.modelArtifactManifest,
+      tokenizerArtifactManifest: served.tokenizerArtifactManifest });
     if (attribution !== undefined) {
       attribution.binding = servedBinding;
-      attribution.attribution = { binding: servedBinding,
-        modelArtifactManifest: served.modelArtifactManifest,
-        tokenizerArtifactManifest: served.tokenizerArtifactManifest };
+      attribution.attribution = producingAttribution;
     }
 
     const arrival = await this.exchange(connection, requestId, json, localWaitMs);
@@ -1128,6 +1132,7 @@ export class BrokerClient {
         this.emitOnce(call, 'invalid_request');
         return allNull();
       }
+      if (arrival.vectors.length > 0) this.lastProducedAttributionValue = producingAttribution;
       return [...arrival.vectors];
     }
 

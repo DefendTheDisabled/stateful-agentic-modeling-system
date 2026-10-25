@@ -1096,7 +1096,7 @@ class RawPeer {
 
 function makeClient(dir: string, seam: AvailabilitySeam): BrokerClient {
   return new BrokerClient(
-    { runtimeDirectory: dir, expectedProfile: PROFILE, handshakeTimeoutMs: 2_000 },
+    { runtimeDirectory: dir, expectedProfile: PROFILE, embeddingMode: 'cpu_only', handshakeTimeoutMs: 2_000 },
     {
       connect: (endpoint) => new Promise((resolve, reject) => {
         const s = connect(endpoint);
@@ -1132,7 +1132,7 @@ describe('§9.1 item 9(4)(a) - a legitimate client completes, both directions as
     const outbound: string[] = [];
     const inbound: string[] = [];
     const client = new BrokerClient(
-      { runtimeDirectory: h.dir, expectedProfile: PROFILE, handshakeTimeoutMs: 2_000 },
+      { runtimeDirectory: h.dir, expectedProfile: PROFILE, embeddingMode: 'cpu_only', handshakeTimeoutMs: 2_000 },
       {
         connect: (endpoint) => new Promise((resolve, reject) => {
           const s = connect(endpoint);

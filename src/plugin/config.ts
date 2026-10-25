@@ -677,8 +677,10 @@ export function resolveConfigDetailed(
   // The merged project's CPU key must not leak back into provider selection.
   config = { ...config, embedding_mode: mode.mode, embedding_mode_source: mode.source,
     embedding_mode_anomaly: mode.anomaly,
-    embedding_broker_execution_provider: mode.mode === 'cpu_only' ? 'cpu' : 'webgpu',
-    embedding_device: mode.mode === 'cpu_only' ? 'cpu' : 'webgpu' };
+    embedding_broker_execution_provider: config.embedding_broker_enabled
+      ? mode.mode === 'cpu_only' ? 'cpu' : 'webgpu' : config.embedding_broker_execution_provider,
+    embedding_device: config.embedding_broker_enabled ? config.embedding_device
+      : mode.mode === 'cpu_only' ? 'cpu' : 'webgpu' };
 
   return { config, federationRootSource };
 }

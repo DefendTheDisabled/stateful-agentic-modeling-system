@@ -40,7 +40,7 @@ const [firstSlot, secondSlot] = await Promise.all(roots.map(root => import(pathT
   [typeof import('../../../src/embedding/broker/realm-slot.js'), typeof import('../../../src/embedding/broker/realm-slot.js')];
 assert.notEqual(firstModule.composeProductionBroker, secondModule.composeProductionBroker, 'production copies must be independently evaluated');
 assert.notEqual(firstSlot.lookupEmbeddingBrokerSlot, secondSlot.lookupEmbeddingBrokerSlot, 'slot copies must also be independently evaluated');
-const options = { executionProvider: 'cpu' as const, idleShutdownMs: 300_000, modelsRoot: cache, realmShared: true };
+const options = { executionProvider: 'cpu' as const, embeddingMode: 'cpu_only' as const, idleShutdownMs: 300_000, modelsRoot: cache, realmShared: true };
 const first = firstModule.composeProductionBroker(options);
 const second = secondModule.composeProductionBroker(options);
 assert.equal(first.ok, true); assert.equal(second.ok, true);

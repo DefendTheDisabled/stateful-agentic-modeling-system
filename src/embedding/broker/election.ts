@@ -72,7 +72,10 @@ import {
   writeEndpoint,
   writeGenerations,
   writeToken,
+  advanceGpuRecovery, gpuRecoveryBlock, initialGpuRecovery, machineBootEpochMs,
+  readGpuRecovery, sameGpuRecoveryBoot, supervisorExitModifiedAtMs, writeGpuRecovery,
 } from './failure-record.js';
+import { failedGenerationIncident } from './gpu-incidents.js';
 import type { AclVerifier } from './failure-record.js';
 
 /* ------------------------------------------------------------------------- */
@@ -620,6 +623,9 @@ export function createSupervisorSpawn(
 }
 
 export interface ElectionDependencies {
+  readonly bootEpochMs?: () => number;
+  /** Fault-injection seam, after each durable reconciliation boundary. */
+  readonly afterReconcileWrite?: (boundary: 'recovery' | 'generations' | 'marker_cleared') => void;
   /** Linux exact dead-socket cleanup, under this lease and before pair rotation. */
   readonly beforeIssue?: () => void;
   readonly freshEndpoint?: (runtimeDirectory: string) => string;
@@ -771,12 +777,54 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
       ? generationsRead.record
       : initialGenerations();
 
+    const exitRead = readSupervisorExit(dir, deps.verifyAcl);
+    const now = deps.nowMs();
+    const bootEpoch = deps.bootEpochMs?.() ?? machineBootEpochMs(now);
+    const recoveryRead = readGpuRecovery(dir, deps.verifyAcl);
+    if (recoveryRead.status === 'unreadable') return { status: 'records_unusable', detail: 'gpu-recovery unreadable' };
+    let recovery = recoveryRead.status === 'ok' && sameGpuRecoveryBoot(recoveryRead.record, bootEpoch)
+      ? recoveryRead.record : null;
+    let recoveryChanged = recoveryRead.status === 'invalid'
+      || (recoveryRead.status === 'ok' && recovery === null);
     const reconciliation = reconcilePriorGeneration(
       current,
-      readSupervisorExit(dir, deps.verifyAcl),
-      deps.nowMs(),
+      exitRead,
+      now,
       deps.failureBound,
     );
+
+    if (reconciliation.priorClass === 'gpu_context_lost') {
+      let markerAt: number | null;
+      try { markerAt = supervisorExitModifiedAtMs(dir); }
+      catch { return { status: 'records_unusable', detail: 'supervisor-exit metadata unreadable' }; }
+      if (markerAt !== null && markerAt < bootEpoch) {
+        // Old boot's failure is already in history, not a failure of this boot.
+        recovery = initialGpuRecovery(bootEpoch);
+        recoveryChanged = true;
+      } else if (recovery?.countedGeneration !== current.generationsOpened) {
+        const incident = failedGenerationIncident(dir, current.generationsOpened);
+        recovery = advanceGpuRecovery(recovery, now, bootEpoch, {
+          generationsOpened: current.generationsOpened, servedStable: incident?.servedStable,
+        });
+        recoveryChanged = true;
+      }
+    }
+
+    // Before clearing a marker, ALWAYS durably write recovery then reconciled
+    // generations. A crash at any boundary cannot recount this generation.
+    // Pollers without a marker only read and compare: they move no deadline.
+    const needsReconciliation = exitRead.status !== 'absent' || reconciliation.priorClass !== 'none';
+    if (needsReconciliation || recoveryChanged) {
+      if (recovery !== null || recoveryChanged) {
+        recovery ??= initialGpuRecovery(bootEpoch);
+        writeGpuRecovery(dir, recovery);
+        deps.afterReconcileWrite?.('recovery');
+      }
+      writeGenerations(dir, reconciliation.record);
+      deps.afterReconcileWrite?.('generations');
+      clearSupervisorExit(dir);
+      deps.afterReconcileWrite?.('marker_cleared');
+    }
 
     // ---- the two gates, both BEFORE any issuance -------------------------------------
     const blocked = electionBlock(reconciliation.record, deps.nowMs(), deps.failureBound);
@@ -784,12 +832,17 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
       // Persist the classification even though we are refusing: the failure we just counted
       // must survive, or a client that refuses and exits leaves the count where it was and
       // the loop resets one refusal at a time.
-      writeGenerations(dir, reconciliation.record);
-      clearSupervisorExit(dir);
       return { status: 'blocked', reason: blocked };
     }
 
-    // §4.11.6 / §4.10 — **the GPU-posture REFUSAL is retired here; the fallback is CPU.**
+    // CP-stm-106: recovery is a timed refusal, never a CPU latch. The old
+    // generations schema remains readable; old blocked postures read allowed.
+    if (request.executionProvider !== 'cpu'
+      && gpuRecoveryBlock(recovery, now, bootEpoch, request.userAuthorizedGpu)) {
+      return { status: 'gpu_blocked' };
+    }
+
+    /* Historical CP-063 fallback rationale (superseded by CP-stm-106).
     //
     // `gpuPosture` is still carried across supervisor death by the record, so the knowledge of
     // a lost GPU context still reaches this client. What changed is what that knowledge does.
@@ -826,6 +879,7 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
     // also owes §4.11.6's text — that section still says a successor *"does not spawn a worker
     // without explicit user or operator action."*
 
+    */
     // ---- issuance, in §4.11.5's NORMATIVE order --------------------------------------
     // Consume the prior marker first, so a stale one cannot later be credited to this
     // generation, and clear any stale pair unconditionally (§4.11.5: "The next lock holder

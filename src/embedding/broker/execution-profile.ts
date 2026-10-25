@@ -181,10 +181,9 @@ export const PROFILE_BINDINGS: ReadonlyArray<{
   readonly executionProvider: ExecutionProvider;
   readonly dtype: Dtype;
   readonly batchCompositionDependent: boolean;
-  readonly device_class: 'gpu' | 'cpu';
 }> = [
-  { executionProvider: 'cpu', dtype: 'q8', batchCompositionDependent: true, device_class: 'cpu' },
-  { executionProvider: 'webgpu', dtype: 'fp16', batchCompositionDependent: true, device_class: 'gpu' },
+  { executionProvider: 'cpu', dtype: 'q8', batchCompositionDependent: true },
+  { executionProvider: 'webgpu', dtype: 'fp16', batchCompositionDependent: true },
 ];
 
 /** Admission evidence is explicit; G-PARITY-BATCH is not claimed complete. */

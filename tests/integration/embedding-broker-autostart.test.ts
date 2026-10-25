@@ -283,7 +283,7 @@ function rig(
   let connects = 0;
 
   const client = new BrokerClient(
-    { runtimeDirectory: dir, expectedProfile: PROFILE, handshakeTimeoutMs: 2_000 },
+    { runtimeDirectory: dir, expectedProfile: PROFILE, embeddingMode: 'cpu_only', handshakeTimeoutMs: 2_000 },
     {
       connect: (endpoint) => new Promise((resolve, reject) => {
         connects += 1;

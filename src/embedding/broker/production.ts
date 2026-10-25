@@ -418,8 +418,6 @@ function onDiagnostic(diagnostic: ClientDiagnostic): void {
  */
 export function composeProductionBroker(options: ProductionBrokerOptions): BrokerCompositionResult {
   const mode = options.embeddingMode ?? 'gpu';
-  if (process.platform === 'linux' && mode === 'gpu') return { ok: false, reason: 'gpu_unsupported_platform' };
-  if ((options.executionProvider === 'cpu') !== (mode === 'cpu_only')) return { ok: false, reason: 'untabled_provider' };
   // Refuse unsupported hosts without touching the filesystem; the caller degrades to
   // keyword-only (DD-09) and reports `broker_cannot_start`. The in-process path is reached only
   // by `embedding_broker_enabled: false`.
@@ -428,10 +426,11 @@ export function composeProductionBroker(options: ProductionBrokerOptions): Broke
   // the existing vocabulary/configuration refusal, not a historical WebGPU pin.
   const binding = bindingForProvider(options.executionProvider);
   if (binding === null) return { ok: false, reason: 'untabled_provider' };
+  if ((options.executionProvider === 'cpu') !== (mode === 'cpu_only')) return { ok: false, reason: 'untabled_provider' };
+  if (process.platform === 'linux' && mode === 'gpu') return { ok: false, reason: 'gpu_unsupported_platform' };
   if (process.platform === 'linux') {
     // Before ANY slot lookup: a historical generated WebGPU pin is not GPU
     // qualification and must neither borrow nor poison a healthy CPU realm.
-    if (options.executionProvider !== 'cpu') return { ok: false, reason: 'linux_provider_unqualified' };
     if (process.arch !== 'x64') return { ok: false, reason: 'unsupported_architecture' };
   }
 

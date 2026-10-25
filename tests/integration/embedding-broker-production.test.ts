@@ -100,11 +100,15 @@ describe('CP-063 Phase D — the client restates the worker profile facts exactl
   });
 
   test('the prefixes, pooling and normalize are identical in worker.ts and production.ts', () => {
+    // CP106 single-homes task prefixes rather than comparing two inline copies.
+    for (const source of [WORKER_SOURCE, PRODUCTION_SOURCE]) {
+      expect(source).toContain("from '../text-preparation.js'");
+      expect(source).toMatch(/queryPrefix: QUERY_PREFIX/u);
+      expect(source).toMatch(/documentPrefix: DOCUMENT_PREFIX/u);
+    }
     // `worker.ts` writes these inline in its `buildComparedCore({...})` call; `production.ts`
     // hoists them to named constants. Two shapes, one contract.
     const pairs: ReadonlyArray<readonly [string, RegExp, RegExp]> = [
-      ['queryPrefix', /queryPrefix: '([^']*)'/u, /const QUERY_PREFIX = '([^']*)'/u],
-      ['documentPrefix', /documentPrefix: '([^']*)'/u, /const DOCUMENT_PREFIX = '([^']*)'/u],
       ['pooling', /pooling: '([^']*)'/u, /const POOLING = '([^']*)'/u],
     ];
 
@@ -258,7 +262,7 @@ describe('CP-063 Phase D — composeProductionBroker is total', () => {
     // fresh installation, and the path that must fall back rather than fail.
     withEmptyModelCache((modelsRoot) => {
       const result = composeProductionBroker({
-        executionProvider: 'cpu', idleShutdownMs: 300_000, modelsRoot,
+        executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 300_000, modelsRoot,
       });
 
       expect(result.ok).toBe(false);
@@ -285,10 +289,10 @@ describe('CP-063 Phase D — composeProductionBroker is total', () => {
     // process environment changes between them, so an implementation reading the environment
     // must answer the same for both.
     const absent = withEmptyModelCache((modelsRoot) => composeProductionBroker({
-      executionProvider: 'cpu', idleShutdownMs: 300_000, modelsRoot,
+      executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 300_000, modelsRoot,
     }));
     const present = withFabricatedModelCache((modelsRoot) => composeProductionBroker({
-      executionProvider: 'cpu', idleShutdownMs: 300_000, modelsRoot,
+      executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 300_000, modelsRoot,
     }));
 
     expect(absent.ok).toBe(false);
@@ -312,6 +316,7 @@ describe('CP-063 Phase D — composeProductionBroker is total', () => {
 
 describe('CP-063 §14.2 — the flag selects the broker or the rollback provider', () => {
   const SELECTION = {
+    embedding_mode: 'cpu_only',
     embedding_device: 'cpu',
     embedding_broker_execution_provider: 'cpu',
     // Required by the selection type since the seventh flag landed. These arms assert which
@@ -403,16 +408,16 @@ describe('CP-063 §14.2 — the flag selects the broker or the rollback provider
         // Even with no artifacts, known WebGPU must take the policy refusal,
         // whereas CPU reaches model qualification and an unknown value the vocabulary check.
         expect(composeProductionBroker({ executionProvider: 'webgpu', idleShutdownMs: 300_000, realmShared: true, modelsRoot }))
-          .toEqual({ ok: false, reason: 'linux_provider_unqualified' });
+          .toEqual({ ok: false, reason: 'gpu_unsupported_platform' });
         expect(composeProductionBroker({ executionProvider: 'cuda' as ExecutionProvider, idleShutdownMs: 300_000, modelsRoot }))
           .toEqual({ ok: false, reason: 'untabled_provider' });
-        expect(composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 300_000, modelsRoot }))
+        expect(composeProductionBroker({ executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 300_000, modelsRoot }))
           .toEqual({ ok: false, reason: 'model_artifacts_absent' });
       });
       const pair = withEmptyModelCache(modelsRoot => createEmbeddingProvider({
-        ...SELECTION, embedding_broker_enabled: true, embedding_broker_execution_provider: 'webgpu',
+        ...SELECTION, embedding_mode: 'gpu', embedding_broker_enabled: true, embedding_broker_execution_provider: 'webgpu',
       }, { modelsRoot }));
-      expect(pair.foreground.startRefusal?.cause).toBe('linux_provider_unqualified');
+      expect(pair.foreground.startRefusal?.cause).toBe('gpu_unsupported_platform');
       expect(await pair.foreground.embedQuery('local refused project')).toBeNull();
       // The provider carries its own P7 facts, but does not enter a realm outage
       // or notify another project. No model/inference is started by this arm.
@@ -560,7 +565,8 @@ function resolveIsolated(projectOverrides: Record<string, unknown> | null, platf
   mkdirSync(join(configHome, 'opencode'), { recursive: true });
   mkdirSync(projectPath, { recursive: true });
   if (projectOverrides !== null) {
-    writeFileSync(join(projectPath, 'sams.json'), JSON.stringify(projectOverrides), 'utf-8');
+    // CPU-only is now a computer-layer setting, not a project override.
+    writeFileSync(join(configHome, 'opencode', 'sams.json'), JSON.stringify(projectOverrides), 'utf-8');
   }
   return resolveConfig(projectPath, { XDG_CONFIG_HOME: configHome } as NodeJS.ProcessEnv, platform);
 }

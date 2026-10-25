@@ -30,7 +30,7 @@ test.skipIf(!modelsRoot || !ordinaryUser)('actual common Linux CPU broker matche
   const status = readFileSync('/proc/self/status', 'utf8');
   console.log('CP093 runner ordinary-user surface', JSON.stringify({ uid: process.getuid?.(),
     guards: status.split('\n').filter(line => /^(Cap|NoNewPrivs)/.test(line)) }));
-  const result = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
+  const result = composeProductionBroker({ executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
   expect(result.ok, JSON.stringify(result)).toBe(true);
   if (!result.ok) throw new Error('production composition refused');
   const { client, providers, runtimeDirectory } = result.composition;
@@ -124,7 +124,7 @@ test.skipIf(!modelsRoot || !ordinaryUser)('actual common Linux CPU broker matche
 }, 120000);
 
 test.skipIf(!modelsRoot || !ordinaryUser)('real CPU inner ABRT replacement, parent death and monitor-owned stopped-supervisor repair produce successor vectors', async () => {
-  const result = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
+  const result = composeProductionBroker({ executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
   if (!result.ok) throw new Error('production composition refused');
   const { client, providers, runtimeDirectory } = result.composition;
   const scope = readLinuxScope(), realmId = linuxRealmId(runtimeDirectory);

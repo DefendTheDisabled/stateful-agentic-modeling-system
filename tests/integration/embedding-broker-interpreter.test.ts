@@ -107,7 +107,7 @@ function makeClient(dir: string, name: string, interpreterPath: string, spawn?: 
     startWaitMs: 10_000, startPollMs: 25, lockWaitMs: 5_000,
     failureBound: { threshold: 3, windowMs: 600_000, cooldownMs: 300_000 },
   };
-  const client = new BrokerClient({ runtimeDirectory: dir, expectedProfile: PROFILE }, {
+  const client = new BrokerClient({ runtimeDirectory: dir, expectedProfile: PROFILE, embeddingMode: 'cpu_only' }, {
     verifyAcl: () => true, nowMs: Date.now,
     connect: endpoint => new Promise((resolve, reject) => {
       const socket = connect(endpoint);

@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 
 const modelsRoot = locatePublicTestModelCache();
 if (!modelsRoot) throw new Error('explicit public model input required');
-const provider = new NomicEmbeddingProvider('cpu', { modelsRoot });
+const provider = new NomicEmbeddingProvider('cpu', { modelsRoot }, 'cpu_only');
 const bytes = (vector: Float32Array | null): string => {
   if (!vector) throw new Error('oracle returned null');
   return Buffer.from(vector.buffer, vector.byteOffset, vector.byteLength).toString('base64');

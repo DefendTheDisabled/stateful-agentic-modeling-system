@@ -96,7 +96,7 @@ async function clientArm(fault: Fault) {
   const triggers: string[] = [];
   let connects = 0;
   let elections = 0;
-  const client = new BrokerClient({ runtimeDirectory: dir, expectedProfile: PROFILE, handshakeTimeoutMs: 50 }, {
+  const client = new BrokerClient({ runtimeDirectory: dir, expectedProfile: PROFILE, embeddingMode: 'cpu_only', handshakeTimeoutMs: 50 }, {
     connect: async () => { connects++; return new PeerSocket(token, fault) as unknown as Awaited<ReturnType<BrokerClientDependencies['connect']>>; },
     nowMs: Date.now, availability,
     autoStart: {

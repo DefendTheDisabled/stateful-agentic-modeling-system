@@ -152,6 +152,7 @@ import {
 } from './protocol.js';
 import type { WorkerDispatchOutcome, WorkerHost } from './supervisor.js';
 import { FramedChannel, type ReadableByteSource } from './worker-transport.js';
+import { GpuStderrClassifier, inFlightSummary, type GpuWorkerFailureFacts, type GpuInFlight } from './gpu-incidents.js';
 
 /* ------------------------------------------------------------------------- */
 /* The worker's READY frame, structurally rather than by import               */
@@ -586,6 +587,7 @@ export interface StderrCounters {
  * guarantee structural here rather than a matter of who calls what.
  */
 class StderrDrain {
+  readonly classifier = new GpuStderrClassifier();
   private counted = 0;
   private saturated = false;
   private started = false;
@@ -616,6 +618,7 @@ class StderrDrain {
           const { done, value } = await reader.read();
           if (done) break;
           if (value === undefined) continue;
+          this.classifier.feed(value);
           const next = this.counted + value.byteLength;
           if (next >= this.capBytes) {
             this.counted = this.capBytes;
@@ -623,7 +626,7 @@ class StderrDrain {
           } else {
             this.counted = next;
           }
-          // `value` leaves scope here, unread. This is the entirety of "discard".
+          // Only a closed class and <=256 transient carry bytes survive this read.
         }
       } catch {
         // A read error is a closed pipe as far as counting goes. Swallowed rather than
@@ -676,6 +679,7 @@ const STDERR_SETTLE_BOUND_MS = 1_000;
 /* ------------------------------------------------------------------------- */
 
 interface Generation {
+  readonly incident: IncidentTracking;
   readonly id: string;
   readonly child: SpawnedChild;
   readonly custody: BrokerWorkerGenerationCustody;
@@ -725,6 +729,16 @@ interface Waiter {
   resolve(outcome: WorkerDispatchOutcome): void;
 }
 
+interface IncidentTracking {
+  workerGeneration: string;
+  readyAtMs: number | null;
+  requestsServed: number;
+  inFlight: GpuInFlight | null;
+  exitCode: number | null;
+  retiring: boolean;
+  stderr: StderrDrain | null;
+}
+
 export class BrokerWorkerHost implements WorkerHost {
   private readonly config: WorkerHostConfig;
   private readonly deps: WorkerHostDependencies;
@@ -733,6 +747,21 @@ export class BrokerWorkerHost implements WorkerHost {
   private starting: Promise<void> | null = null;
   private replacements = 0;
   private stopped = false;
+  private gpuStartBlocked = false;
+  private gpuLoadAttempts = 0;
+  private lastIncident: IncidentTracking | null = null;
+
+  /** Bounded metadata only. It outlives termination, never retains request text. */
+  gpuFailureFacts(): GpuWorkerFailureFacts | null {
+    const g = this.lastIncident;
+    if (this.effectiveProvider === 'cpu' || g === null) return null;
+    const classified = g.stderr?.classifier.snapshot();
+    return { workerGeneration: g.workerGeneration, binding: 'webgpu/fp16',
+      phase: g.retiring ? 'retiring' : g.readyAtMs === null ? g.stderr?.classifier.startupPhase() ?? 'loading'
+        : g.inFlight ? 'serving' : 'idle',
+      readyAtMs: g.readyAtMs, requestsServed: g.requestsServed, inFlight: g.inFlight,
+      exitCode: g.exitCode, fatalClass: classified?.fatalClass ?? 'unknown', cause: classified?.cause ?? 'none' };
+  }
 
   private readonly waiters = new Map<string, Waiter>();
   private requestCounter = 0;
@@ -888,7 +917,9 @@ export class BrokerWorkerHost implements WorkerHost {
    * error, because the caller's question is "may GPU be used" and the answer is already no.
    */
   blockGpuProfile(): void {
-    this.effectiveProvider = 'cpu';
+    // Historical method name retained for source compatibility. It blocks a
+    // future GPU start; it NEVER changes device class (CP-stm-106).
+    if (this.effectiveProvider !== 'cpu') this.gpuStartBlocked = true;
   }
 
   /**
@@ -976,6 +1007,7 @@ export class BrokerWorkerHost implements WorkerHost {
    * race two `Bun.spawn` calls into two inner jobs.
    */
   async ensureStarted(): Promise<void> {
+    if (this.gpuStartBlocked) throw new Error('GPU service failed');
     if (this.stopped) throw new Error('worker host stopped');
     const g = this.generationState;
     if (g !== null && !g.dead && g.state === 'ready') return;
@@ -991,6 +1023,12 @@ export class BrokerWorkerHost implements WorkerHost {
       throw new Error('worker replacement bound reached');
     }
 
+    if (this.effectiveProvider !== 'cpu' && this.gpuLoadAttempts >= bound + 1) {
+      throw new Error('GPU load bound reached');
+    }
+    if (this.effectiveProvider !== 'cpu') this.gpuLoadAttempts++;
+    this.lastIncident = { workerGeneration: generateNonce(), readyAtMs: null, requestsServed: 0,
+      inFlight: null, exitCode: null, retiring: false, stderr: null };
     this.starting = this.startGeneration().finally(() => { this.starting = null; });
     return this.starting;
   }
@@ -1057,6 +1095,8 @@ export class BrokerWorkerHost implements WorkerHost {
     // to load prints hardest. Attaching here also means the counter covers the model load,
     // where `stderrCounters()` is most worth reading.
     const stderr = new StderrDrain(child.stderr);
+    const incident = this.lastIncident!;
+    incident.stderr = stderr;
     stderr.start();
 
     // The identity is captured **eagerly, on the happy path**, because the paths that need it
@@ -1139,7 +1179,7 @@ export class BrokerWorkerHost implements WorkerHost {
 
     // ONE FramedChannel/reader for Linux's private startup and all later frames.
     // ACK is read before adoption; durable admission precedes identity-bound GO.
-    const id = generateNonce();
+    const id = incident.workerGeneration;
     const sink = fileSinkAsByteSink(child.stdin), source = new PumpedSource(child.stdout);
     let installedGeneration: Generation | null = null;
     let guardResolve: ((frame: DecodedFrame) => void) | null = null;
@@ -1210,6 +1250,7 @@ export class BrokerWorkerHost implements WorkerHost {
       }
     }
     const generation: Generation = {
+      incident,
       id, child, custody, requestedBinding: requested, channel,
       profile: null, canonicalProfile: null, runtimeFacts: null,
       state: 'starting', dead: false, reaped: false, exitCode: null,
@@ -1221,6 +1262,7 @@ export class BrokerWorkerHost implements WorkerHost {
 
     void child.exited.then(async (code) => {
       generation.exitCode = code;
+      incident.exitCode = code;
       // Host-scoped, so the fact outlives the generation — see {@link lastExitCode}. Set
       // beside the generation-scoped field rather than in `onWorkerGone`, because that method
       // is also reached by a framing fatal and a channel close, where no exit code exists yet.
@@ -1403,6 +1445,7 @@ export class BrokerWorkerHost implements WorkerHost {
         this.onWorkerGone('Linux serving publication failed', generation); return;
       }
       generation.state = 'ready';
+      generation.incident.readyAtMs = this.deps.nowMs();
       // Host-scoped copies, so the two facts `diagnostics.ts` records outlive this generation
       // — see {@link lastReadyBinding}. Set AFTER the binding cross-check above, never before:
       // a READY that reported a binding it was not launched with is refused, and recording it
@@ -1595,6 +1638,7 @@ export class BrokerWorkerHost implements WorkerHost {
       texts: params.texts.map((t) => (t.length > MAX_TEXT_CHARS ? t.substring(0, MAX_TEXT_CHARS) : t)),
     };
 
+    generation.incident.inFlight = inFlightSummary(params.kind, params.texts);
     const outcome = new Promise<WorkerDispatchOutcome>((resolve) => {
       this.waiters.set(requestId, { resolve });
     });
@@ -1606,7 +1650,12 @@ export class BrokerWorkerHost implements WorkerHost {
       // Attributable to this generation: its channel is the one that refused the write.
       return { status: 'worker_failed', detail: `write failed: ${(error as Error).message}`, generation: generation.id };
     }
-    return outcome;
+    const result = await outcome;
+    if (result.status === 'ok') {
+      generation.incident.requestsServed++;
+      generation.incident.inFlight = null;
+    }
+    return result;
   }
 
   /* ----------------------------------------------------------------------- */
@@ -1666,6 +1715,7 @@ export class BrokerWorkerHost implements WorkerHost {
   /** §4.9 — release the model allocation and stop. Not a custody event. */
   async stop(): Promise<void> {
     this.stopped = true;
+    if (this.lastIncident) this.lastIncident.retiring = true;
     const generation = this.generationState;
     if (generation === null) return;
     try { generation.child.stdin.end(); } catch { /* already gone */ }

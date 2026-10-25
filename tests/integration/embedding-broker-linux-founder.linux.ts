@@ -87,7 +87,7 @@ for (const boundary of ['spawned', 'ownership_published', 'committed'] as LinuxL
         return read.status === 'ok' && sameLinuxIdentity(read.record.supervisor, at.supervisor)
           && read.record.socketIdentity !== null ? true : null;
       }); // bind, not READY: avoid a cold-bind delay falsely authorising M3
-      const base = composeProductionBroker({ executionProvider: 'cpu', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
+      const base = composeProductionBroker({ executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
       if (!base.ok) throw new Error('borrower composition refused');
       const old = base.composition.client as unknown as { config: BrokerClientConfig; deps: BrokerClientDependencies };
       const availability = new AvailabilitySeam();

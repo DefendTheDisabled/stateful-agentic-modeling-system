@@ -97,6 +97,7 @@ function harness(options: {
     },
     failureBound: BOUND,
     nowMs: () => 1_000_000,
+    bootEpochMs: () => 0, // same synthetic wall-clock coordinate as nowMs
     // **`dead` is the honest default for this file, not a convenience.** Every arm here has
     // a stub `spawn` that pushes a string, so no supervisor process has ever existed and
     // §4.11.5's re-probe — which asks whether the RECORDED supervisor is alive — has nothing
@@ -506,12 +507,12 @@ describe('CP-063 §4.11.6 — GPU posture survives across generations', () => {
     // latch's consequence, not whether the knowledge survives: the supervisor that observed
     // the loss is dead, so the record is the only carrier, and this still asserts it arrived.
     const g = readGenerations(dir);
-    if (g.status === 'ok') expect(g.record.gpuPosture).toBe('blocked');
+    if (g.status === 'ok') expect(g.record.gpuPosture).toBe('allowed'); // CP106 schedule replaces the legacy latch
 
     // The election now PROCEEDS under that blocked posture rather than refusing - the
     // successor runs CPU. Through Rev 44 this expected `gpu_blocked`, which meant a device
     // loss took embedding down until an explicit reset.
-    expect(r.status).toBe('elected');
+    expect(r.status).toBe('gpu_blocked'); // CP106: recorded failure schedules a wait, never CPU
   });
 
   test('CONTROL: with posture `allowed` and no loss recorded, GPU election proceeds', async () => {

@@ -34,7 +34,7 @@ mock.module('@huggingface/transformers', () => ({
 mock.module('onnxruntime-node', () => ({ env: ortEnv }));
 const { NomicEmbeddingProvider } = await import('../../../src/write/embedding-core.js');
 const { getEmbeddingRealmGuard } = await import('../../../src/write/embedding-process-guard.js');
-const provider = new NomicEmbeddingProvider('cpu', mode === 'legacy' ? undefined : { modelsRoot: root });
+const provider = new NomicEmbeddingProvider('cpu', mode === 'legacy' ? undefined : { modelsRoot: root }, 'cpu_only');
 const vector = await provider.embedQuery('query-one');
 const callsBeforeDrift = calls.length;
 if (mode === 'drift') env.allowRemoteModels = true;

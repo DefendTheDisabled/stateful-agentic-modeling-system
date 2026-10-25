@@ -1,6 +1,6 @@
 # SAMS - Embedding Incident Containment (Developer Contract)
 Author: Partner-Opus 2026-08-27T05:47-05:00
-Edited by: Associate-GPT 2026-10-20T23:52-05:00 — compose CP-stm-093 A1/A2 and CP-stm-097 Part A without dropping either contract.
+Edited by: Associate-GPT 2026-10-24T23:13-05:00 — CP-stm-106 GPU-only recovery and narrowly scoped incident-time amendment.
 
 ---
 
@@ -156,6 +156,10 @@ Any other order permits a health failure or a first transition before the adapte
 ## 3. Privacy contract
 
 Embedding diagnostics may contain only closed enumerations, opaque realm-local IDs, finite model/device facts, counts, and bounded duration buckets. **Forbidden:** raw message/name/stack/cause, raw error objects or `Record<string, unknown>` spreads, input/token/tensor/vector data, filesystem paths, environment or config contents, and message fingerprints or hashes - deterministic or otherwise.
+
+**CP-stm-106 amendment.** `R/gpu-incidents.jsonl` alone may carry absolute `at` and `bootEpochMs` for read-only OS event-log matching. It carries closed cause/phase/exit classes, bucketed durations/request counts/free memory and the in-flight request's kind, bounded item count and length class; never stderr payload. The classifier drains continuously, retains at most 256 transient carry bytes, and persists only its classes. The log rotates at 256 KiB to one `.1` file (512 KiB total). `sams_status` and the stored session-start line may carry absolute incident/retry times with the machine's UTC offset; search payloads still contain **no time value of any kind**. A vector-provenance input fingerprint is project data, not a diagnostic: it is never logged, emitted or reported (status exposes counts only).
+
+GPU mode is the default on every platform; CPU-only requires an explicit computer-layer CPU setting. A GPU failure never changes mode. The broker keeps one immediate GPU replacement episode (up to three fully unwound attempts); service failure exits with `gpu_context_lost`. The election-lock holder counts that generation once and enforces 30-second, 2-minute, then repeating 10-minute waits. Reboot retries immediately. The in-process rollback provider has no CPU tail and retains its restart-required terminal state. See [GPU incident diagnosis](gpu-incident-diagnosis.md) for operator roles and evidence limits.
 
 Two layers, deliberately separate. Conflating them is what produced a check that could not fail.
 

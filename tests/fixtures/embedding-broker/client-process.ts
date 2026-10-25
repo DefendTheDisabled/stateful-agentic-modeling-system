@@ -253,6 +253,7 @@ async function main(): Promise<number> {
     {
       runtimeDirectory: job.runtimeDirectory,
       expectedProfile,
+      embeddingMode: binding.executionProvider === 'cpu' ? 'cpu_only' : 'gpu',
       handshakeTimeoutMs: job.handshakeTimeoutMs,
     },
     {

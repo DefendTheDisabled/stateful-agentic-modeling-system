@@ -320,6 +320,7 @@ function makeClient(
     {
       runtimeDirectory: dir,
       expectedProfile: expected,
+      embeddingMode: expected.executionProvider === 'cpu' ? 'cpu_only' : 'gpu',
       handshakeTimeoutMs: options.handshakeTimeoutMs ?? 2_000,
     },
     {

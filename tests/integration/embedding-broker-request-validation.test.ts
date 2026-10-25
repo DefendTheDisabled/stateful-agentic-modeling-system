@@ -262,7 +262,7 @@ function makeClient(
 ): { client: BrokerClient; connects: () => number } {
   let connects = 0;
   const client = new BrokerClient(
-    { runtimeDirectory: dir, expectedProfile: expected, handshakeTimeoutMs: 2_000 },
+    { runtimeDirectory: dir, expectedProfile: expected, embeddingMode: expected.executionProvider === 'cpu' ? 'cpu_only' : 'gpu', handshakeTimeoutMs: 2_000 },
     {
       connect: (endpoint) => {
         connects += 1;

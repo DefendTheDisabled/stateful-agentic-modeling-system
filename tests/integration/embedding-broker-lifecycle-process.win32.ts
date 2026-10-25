@@ -612,7 +612,7 @@ async function makeRig(name: string, options: RigOptions): Promise<Rig> {
 
 function makeClient(dir: string, seam: AvailabilitySeam): BrokerClient {
   return new BrokerClient(
-    { runtimeDirectory: dir, expectedProfile: PROFILE, handshakeTimeoutMs: 5_000 },
+    { runtimeDirectory: dir, expectedProfile: PROFILE, embeddingMode: 'cpu_only', handshakeTimeoutMs: 5_000 },
     {
       connect: (endpoint) => new Promise((resolve, reject) => {
         const s = connect(endpoint);
@@ -3839,7 +3839,7 @@ describe('CP-063 §4.4 — the pre-handshake cap refuses with a typed frame, and
     const seam = new AvailabilitySeam();
     const events = collect(seam);
     const client = new BrokerClient(
-      { runtimeDirectory: rig.dir, expectedProfile: PROFILE, handshakeTimeoutMs: 5_000 },
+      { runtimeDirectory: rig.dir, expectedProfile: PROFILE, embeddingMode: 'cpu_only', handshakeTimeoutMs: 5_000 },
       {
         connect: (endpoint) => new Promise((resolve, reject) => {
           const s = connect(endpoint);
@@ -4363,7 +4363,7 @@ describe('CP-063 §4.9 — CENSUS: a retiring supervisor is never doubled', () =
       // spending 5,000 ms on a handshake timeout cannot take the election lock before the
       // retiring supervisor reaches it — measured, and the reason the first attempt at this
       // negative saw the supervisor acquire the lease on its very first try.
-      { runtimeDirectory: rig.dir, expectedProfile: PROFILE, handshakeTimeoutMs: 500 },
+      { runtimeDirectory: rig.dir, expectedProfile: PROFILE, embeddingMode: 'cpu_only', handshakeTimeoutMs: 500 },
       {
         connect: (endpoint) => new Promise((resolve, reject) => {
           const s = connect(endpoint);

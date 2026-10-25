@@ -309,7 +309,11 @@ describe('CP-063 §7.2c — flat embedding_broker_* config', () => {
 
   function resolveWith(json: Record<string, unknown> | null): SamsConfig {
     tempDir = createTempDir('broker-config');
-    if (json) writeFileSync(join(tempDir, 'sams.json'), JSON.stringify(json));
+    if (json) {
+      const global = join(tempDir, 'fake-config', 'opencode');
+      mkdirSync(global, { recursive: true });
+      writeFileSync(join(global, 'sams.json'), JSON.stringify(json));
+    }
     return resolveTestConfig(tempDir, undefined, 'win32');
   }
 

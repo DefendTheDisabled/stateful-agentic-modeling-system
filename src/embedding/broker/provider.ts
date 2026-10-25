@@ -261,6 +261,8 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
   get brokerRuntimeDirectory() { return this.client.runtimeDirectory; }
   get embeddingModeSource() { return this.client.embeddingModeSource; }
   get embeddingModeAnomaly() { return this.client.embeddingModeAnomaly; }
+  get embeddingModeConflict() { return this.client.embeddingModeConflict; }
+  get lastProducedAttribution(): EmbeddingAttribution | null { return this.client.lastProducedAttribution ?? null; }
   registerGpuRecoveryEpisode(): void { this.realm?.registerRecoveryIncident(); }
 
   /**
@@ -489,6 +491,8 @@ export interface BrokerProviderFacade extends BrokerProviderSurface {
   readonly embeddingMode?: 'gpu' | 'cpu_only';
   readonly embeddingModeSource?: string;
   readonly embeddingModeAnomaly?: string;
+  readonly embeddingModeConflict?: boolean;
+  readonly lastProducedAttribution?: EmbeddingAttribution | null;
   registerGpuRecoveryEpisode?(): void;
   embedQueryAttributed(text: string): Promise<AttributedVector>;
   readonly serviceClass: ServiceClass;
@@ -556,6 +560,8 @@ export function createRetryableBrokerProviders(options: {
     readonly embeddingMode = options.embeddingMode ?? 'gpu';
     readonly embeddingModeSource = options.embeddingModeSource ?? 'default';
     get embeddingModeAnomaly() { return resolved?.[this.serviceClass].embeddingModeAnomaly ?? options.embeddingModeAnomaly; }
+    get embeddingModeConflict() { return resolved?.[this.serviceClass].embeddingModeConflict ?? false; }
+    get lastProducedAttribution() { return resolved?.[this.serviceClass].lastProducedAttribution ?? null; }
     registerGpuRecoveryEpisode(): void { resolved?.[this.serviceClass].registerGpuRecoveryEpisode?.(); }
     constructor(readonly serviceClass: ServiceClass) {}
     get startup_detail(): BrokerStartupDetail | undefined { return resolved?.[this.serviceClass].startup_detail ?? detail; }
