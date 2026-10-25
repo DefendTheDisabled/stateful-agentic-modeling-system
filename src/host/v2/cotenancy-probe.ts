@@ -1,13 +1,20 @@
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, relative, isAbsolute } from 'node:path';
 import type { SAMSPluginState } from '../../plugin/index.js';
-import { singleFlightHolder } from '../../core/single-flight-registry.js';
+import { normalizeRegistryPath, singleFlightHolder } from '../../core/single-flight-registry.js';
 import { getEmbeddingRealmGuard } from '../../write/embedding-process-guard.js';
+import { isSamsRuntimeReady } from '../../plugin/runtime-readiness.js';
+import { activeBackupJobIds } from '../../lifecycle/backup-launcher.js';
 import type { Activation } from './activation.js';
 
 type Predicate = (stage: string) => boolean | 'UNESTABLISHED' | Promise<boolean | 'UNESTABLISHED'>;
 type Assertions = Map<string, Map<string, Predicate>>;
-type Facts = { activation: Activation; state: SAMSPluginState; watcher: SAMSPluginState['fileWatcher'] };
+type Watcher = { watcher: { on(event: string, listener: () => void): unknown } | null;
+  checkInterval: unknown; pendingCount: number; stopped: boolean };
+type Facts = { activation: Activation; owner: string; state: SAMSPluginState;
+  watcher: Watcher | null; changes: number };
+type Shared = { facts: Map<Activation, Facts>; slots: ReadonlyArray<readonly [symbol, unknown]>;
+  readiness: unknown; roots: Map<string, boolean> };
 const FACTS = Symbol.for('dtd.sams.v2.cotenancy.facts');
 const SLOTS = ['dtd.sams.embedding-health.v1', 'dtd.sams.embedding-realm-guard.v1',
   'dtd.sams.single-flight-registry', 'dtd.sams.v2.settlement.v1', 'dtd.sams.v2.outage-router.v1'];
@@ -18,67 +25,100 @@ export function registerCotenancyProbe(activation: Activation, state: SAMSPlugin
   const assertions = realm[Symbol.for('acf.cotenancy.assert')];
   if (!(assertions instanceof Map)) return;
   const registry = assertions as Assertions;
-  const shared = registry as Assertions & { [FACTS]?: Map<string, Facts> };
-  const facts = shared[FACTS] ??= new Map();
-  const mine: Facts = { activation, state, watcher: null };
-  facts.set(activation.owner, mine);
   // These accessors install-if-absent at SETUP, never on replacement-module import.
   singleFlightHolder('file-index', state.projectPath);
   getEmbeddingRealmGuard();
-  const slots = SLOTS.map(key => [Symbol.for(key), realm[Symbol.for(key)]] as const);
-  const readiness = realm[Symbol.for('dtd.sams.runtime-readiness.v1')];
-  const readinessEntries = readiness instanceof Set ? [...readiness] : undefined;
+  const shared = registry as Assertions & { [FACTS]?: Shared };
+  const first = shared[FACTS] ??= { facts: new Map(),
+    slots: SLOTS.map(key => [Symbol.for(key), realm[Symbol.for(key)]] as const),
+    readiness: realm[Symbol.for('dtd.sams.runtime-readiness.v1')], roots: new Map() };
+  const mine: Facts = { activation, owner: activation.owner, state, watcher: null, changes: 0 };
+  first.facts.set(activation, mine);
+  if (!first.roots.has(state.projectPath)) first.roots.set(state.projectPath, isSamsRuntimeReady(state.projectPath));
   const handles = [state.db, state.readDb, state.internalDb, state.federationDb, state.federationReadDb].filter(Boolean);
   const ledgerRoot = join(home, 'cp107-h4');
   mkdirSync(ledgerRoot, { recursive: true });
   const ledger = join(ledgerRoot, 'observations.jsonl');
   const observe = (event: string, detail: Record<string, unknown>) => appendFileSync(ledger,
     JSON.stringify({ at: new Date().toISOString(), owner: activation.owner, event, ...detail }) + '\n');
-  observe('opened', { directory: state.projectPath, handles: handles.map(handle => handle!.filename) });
+  observe('opened', { directory: state.projectPath, handles: handles.map(handle => handle!.filename),
+    scope: 'P1 only: RPC/outage routes absent; broker witnesses deferred to S04' });
   const usable = (handle: typeof state.db) => {
     try { handle!.query('SELECT 1').get(); return true; } catch { return false; }
   };
   const underHome = (path: string) => { const rel = relative(home, path); return rel !== '..' && !rel.startsWith('..\\') && !rel.startsWith('../') && !isAbsolute(rel); };
+  const residuals = () => [...activation.registry.residuals.values()].filter(operation => operation.owner === mine.owner);
+  const identities = () => residuals().map(({ done: _, ...identity }) => identity);
   const add = (key: string, callback: Predicate) => {
     if (!registry.has(key)) registry.set(key, new Map());
-    registry.get(key)!.set(activation.owner, callback); // retained after disposal, for all generations
+    registry.get(key)!.set(activation.owner, async stage => {
+      const value = await callback(stage);
+      observe('owner-check', { key, stage, value, admitting: activation.admitting,
+        disposed: activation.disposed, residuals: identities() });
+      return value;
+    }); // retained after disposal, for all generations
   };
-  add('identity', () => new Set([...facts.values()].map(fact => fact.activation)).size === facts.size
-    && new Set([...facts.values()].map(fact => fact.activation.owner)).size === facts.size
-    && [...facts.values()].every(fact => fact.activation.owner.startsWith('sams-v2:') && fact.activation.owner.includes('@')));
-  add('singleton', () => slots.every(([key, value]) => realm[key] === value));
+  add('identity', () => {
+    const facts = [...first.facts.values()];
+    // The keys are the actual objects, not owner strings: duplicate PID-derived owners
+    // cannot hide a generation by overwriting a fact. Each peer retains its captured token.
+    return new Set(facts.map(fact => fact.activation.owner)).size === facts.length
+      && facts.every(fact => fact.activation.owner === fact.owner && fact.state.owner === fact.owner
+        && typeof fact.owner === 'string' && /^sams-v2:[0-9a-f-]{36}@/.test(fact.owner)
+        && fact.owner.endsWith('@' + fact.activation.locationKey));
+  });
+  add('singleton', () => first.slots.every(([key, value]) => realm[key] === value));
   add('locks', () => {
+    const flights = realm[Symbol.for('dtd.sams.single-flight-registry')] as
+      { entries: Map<string, { owner: string }> };
+    if (!(flights?.entries instanceof Map)) return false;
+    const pending = [...activation.operations.values(), ...residuals()];
+    // Backup and other exclusive leases remain held until the ACTUAL operation settles.
+    if (pending.some(operation => operation.leases.some(lease =>
+      /^(file-index|backup|federation-backup|session-index-run):/.test(lease)
+      && flights.entries.get(lease)?.owner !== mine.owner))) return false;
     const holder = singleFlightHolder('file-index', state.projectPath);
     if (activation.admitting) {
       if (!state.fileWatcher) return 'UNESTABLISHED';
-      return holder === activation.owner;
+      return holder === mine.owner && flights.entries.get(`file-index:${normalizeRegistryPath(state.projectPath)}`)?.owner === mine.owner;
     }
-    if ([...activation.registry.residuals.values()].some(operation => operation.owner === activation.owner)) return 'UNESTABLISHED';
-    return holder !== activation.owner;
+    if (residuals().length) {
+      observe('retained-leases', { operations: identities() });
+      return !state.fileWatcher || holder === mine.owner; // retained, NOT counted as released
+    }
+    return [...flights.entries.values()].every(entry => entry.owner !== mine.owner);
   });
   add('resources', async () => {
-    if (state.fileWatcher) mine.watcher = state.fileWatcher;
-    if (activation.admitting) return handles.every(usable);
-    const residuals = [...activation.registry.residuals.values()].filter(operation => operation.owner === activation.owner);
-    if (residuals.length) {
-      observe('unestablished-resources', { operations: residuals.map(({ done: _, ...identity }) => identity) });
+    if (state.fileWatcher && !mine.watcher) {
+      mine.watcher = state.fileWatcher as unknown as Watcher;
+      mine.watcher.watcher?.on('change', () => { mine.changes++; });
+    }
+    if (activation.admitting) return handles.every(usable) && (!mine.watcher || !!mine.watcher.watcher);
+    if (residuals().length) {
+      observe('unestablished-resources', { operations: identities() });
       return 'UNESTABLISHED';
     }
-    const fired = activation.timerFirings;
+    const fired = activation.timerFirings, changes = mine.changes;
     const path = join(state.projectPath, `cp107-h4-${activation.owner.split('@')[0].replaceAll(':', '-')}.md`);
     writeFileSync(path, 'CP107 owned watcher-close observation\n');
     await new Promise(resolve => setTimeout(resolve, 550));
-    const watcher = mine.watcher as unknown as { watcher: unknown; checkInterval: unknown; pendingCount: number } | null;
+    const watcher = mine.watcher;
+    const workerJobs = activeBackupJobIds();
     const closed = !handles.some(usable) && activation.timers.size === 0 && activation.timerFirings === fired
-      && (!watcher || (watcher.watcher === null && watcher.checkInterval === null && watcher.pendingCount === 0))
-      && activation.operations.size === 0 && activation.disposed;
-    observe('closed-observed', { closed, timerFirings: activation.timerFirings, path, underHome: underHome(path) });
+      && (!watcher || (watcher.stopped && watcher.watcher === null && watcher.checkInterval === null && watcher.pendingCount === 0 && mine.changes === changes))
+      && activation.operations.size === 0 && activation.disposed && state.backgroundTasks?.size === 0 && workerJobs.length === 0;
+    observe('closed-observed', { closed, timerFirings: activation.timerFirings, watcherChanges: mine.changes - changes,
+      workerJobs, path, underHome: underHome(path) });
     return closed;
   });
   add('readiness', () => {
     const now = realm[Symbol.for('dtd.sams.runtime-readiness.v1')];
-    const unchanged = now === readiness && (!(now instanceof Set) || JSON.stringify([...now]) === JSON.stringify(readinessEntries));
-    observe('readiness-unestablished', { reason: 'P1 has neither guarded native route; PASS owed at P2', realmUnchanged: unchanged });
+    // The v1 registry is a frozen envelope: its roots live in a closure, not in
+    // the envelope's enumerable fields. Compare real isReady calls on known roots.
+    const roots = [...first.roots].map(([root, before]) => ({ root, before, after: isSamsRuntimeReady(root) }));
+    const unchanged = now === first.readiness && roots.every(root => root.before === root.after)
+      && !activation.ready && activation.readinessRoute === null;
+    observe('readiness-unestablished', { reason: 'P1 has neither guarded native route; PASS owed at P2', realmUnchanged: unchanged, roots });
     return unchanged ? 'UNESTABLISHED' : false;
   });
 }
