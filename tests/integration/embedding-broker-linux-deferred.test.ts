@@ -15,6 +15,7 @@ function targetPair(calls: string[] = []) {
     serviceClass, modelId: 'test-model', dimensions: 1,
     servedBinding: () => 'webgpu/fp16', // deliberately different: attribution may not be reconstructed from this
     async embedQuery() { calls.push(serviceClass); return vector; },
+    async embedQueryAttributed() { calls.push(serviceClass); return scalar; },
     async embedDocument() { calls.push(serviceClass); return vector; },
     async embedDocumentAttributed() { calls.push(serviceClass); return scalar; },
     async embedDocumentBatch() { calls.push(serviceClass); return batch.vectors; },
