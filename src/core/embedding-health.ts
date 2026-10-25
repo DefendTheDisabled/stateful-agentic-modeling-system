@@ -879,12 +879,12 @@ export class GpuRecoveryPump {
     }
     const record = schedule.record;
     const pending = schedule.pendingFailure;
-    const incident = !!record?.consecutiveFailures || schedule.needsReconciliation;
-    const key = record ? `${record.incidentStartedAtMs}:${record.countedGeneration}`
-      : pending ? `pending:${pending.generation}:${pending.markedAtMs}` : null;
+    const sameBootIncident = schedule.state === 'recovering' || schedule.state === 'needs_attention';
+    const incident = sameBootIncident || schedule.needsReconciliation;
+    const key = pending ? `pending:${pending.generation}:${pending.markedAtMs}`
+      : record ? `${record.incidentStartedAtMs}:${record.countedGeneration}` : null;
     // Even a window without pending work must know an incident at start. No independent health flag.
     // A pre-boot marker needs reconciliation now, not a newly invented historical outage.
-    const sameBootIncident = !!record?.consecutiveFailures || !!pending && !pending.beforeCurrentBoot;
     if (sameBootIncident && key !== null && key !== this.registeredKey) {
       try { this.options.registerIncident(); this.registeredKey = key; }
       catch {

@@ -84,6 +84,7 @@ test('fresh future and already-due windows register mirror episodes; a preboot m
     else {
       const record = advanceGpuRecovery(null, when === 'due' ? r.clock.time - 30_001 : r.clock.time, r.boot, { generationsOpened: 1 });
       writeGpuRecovery(r.dir, { ...record, nextAttemptAtMs: when === 'due' ? record.nextAttemptAtMs : r.clock.time + 120_000 });
+      writeGenerations(r.dir, { ...initialGenerations(), generationsOpened: 1, generationsClosed: 1 });
     }
     const pump = rigPump(r, () => embeddingDrainWork(db, r.provider).total, () => backfillStateEntryEmbeddings(db, r.provider));
     pump.start();
@@ -105,6 +106,28 @@ test('no eligible or solely static-ineligible rows disarm with no inference; CPU
       : rigPump(r, () => embeddingDrainWork(db, r.provider).total, () => backfillStateEntryEmbeddings(db, r.provider));
     resources.push(pump); pump.start(); if (variant === 'disposed') pump.dispose();
     expect(pump.armed).toBe(false); expect(r.calls()).toBe(0); expect(r.bindings).toEqual([]);
+  }
+});
+test('U3 M1: a later elected generation closes the incident; un-recovered and pending failures still register', () => {
+  for (const variant of ['retired', 'running', 'due', 'future', 'pending'] as const) {
+    health.resetEmbeddingHealthForTests();
+    const r = recoveryRig();
+    const recovered = variant === 'retired' || variant === 'running';
+    writeGpuRecovery(r.dir, { ...advanceGpuRecovery(null, r.clock.time - 600_001, r.boot, { generationsOpened: 7 }),
+      consecutiveFailures: 4, nextAttemptAtMs: variant === 'future' ? r.clock.time + 600_000 : r.clock.time - 1 });
+    writeGenerations(r.dir, { ...initialGenerations(), generationsOpened: recovered || variant === 'pending' ? 8 : 7,
+      generationsClosed: variant === 'retired' ? 8 : recovered || variant === 'pending' ? 7 : 7 });
+    if (variant === 'pending') {
+      const { writeSupervisorExit } = require('../../src/embedding/broker/failure-record.js');
+      writeSupervisorExit(r.dir, 'gpu_context_lost');
+    }
+    const snapshot = r.snapshot();
+    expect(snapshot.state).toBe(recovered ? 'not_started' : 'needs_attention');
+    const pump = rigPump(r, () => 1, async () => {}); pump.start();
+    expect(r.registrations()).toBe(recovered ? 0 : 1);
+    expect(pump.armed).toBe(!recovered);
+    expect(health.getEmbeddingAvailability().available).toBe(recovered);
+    pump.dispose();
   }
 });
 test('newly advanced deadline and cross-generation cooldown cannot be bypassed by an older timer', async () => {

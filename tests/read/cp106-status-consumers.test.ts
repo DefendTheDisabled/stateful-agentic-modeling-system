@@ -11,6 +11,7 @@ import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
 import { resetEmbeddingHealthForTests } from '../../src/core/embedding-health.js';
 import type { EmbeddingProvider } from '../../src/types.js';
 import { fixture, meta, seed, vector } from '../fixtures/cp084.js';
+import { initialGenerations, writeGenerations } from '../../src/embedding/broker/failure-record.js';
 
 const opened: Database[] = [];
 const attribution = { binding: 'webgpu/fp16', modelArtifactManifest: '1'.repeat(64), tokenizerArtifactManifest: '2'.repeat(64) };
@@ -127,6 +128,7 @@ test('G-STATUS pending-only completion never certifies source indexing or overwr
 test('G-STATUS same-boot recovery history distinguishes recovering and needs-attention with a bounded diagnostic action', async () => {
   const db = fresh(), root = mkdtempSync(join(tmpdir(), 'cp106-status-record-'));
   const now = Date.now();
+  writeGenerations(root, { ...initialGenerations(), generationsOpened: 4, generationsClosed: 4 });
   for (const failures of [1, 4]) {
     writeFileSync(join(root, 'gpu-recovery'), JSON.stringify({ schema: 'sams.broker.gpu-recovery/1', consecutiveFailures: failures,
       incidentStartedAtMs: now - 900_000, lastFailureAtMs: now - 1_000, countedGeneration: 4,
@@ -140,4 +142,15 @@ test('G-STATUS same-boot recovery history distinguishes recovering and needs-att
     if (failures === 4) expect((value.embedding_service as any)?.setup_action).toContain('Lead agent:');
     else expect((value.embedding_service as any)?.setup_action).toBeUndefined();
   }
+});
+test('U3 M1: a recovered incident gives a fresh window no attention state, anomaly or setup action', async () => {
+  const db = fresh(), root = mkdtempSync(join(tmpdir(), 'cp106-status-recovered-')), now = Date.now();
+  writeFileSync(join(root, 'gpu-recovery'), JSON.stringify({ schema: 'sams.broker.gpu-recovery/1', consecutiveFailures: 4,
+    incidentStartedAtMs: now - 900_000, lastFailureAtMs: now - 600_001, countedGeneration: 7,
+    nextAttemptAtMs: now - 1, bootEpochMs: now - uptime() * 1_000 }), { mode: 0o600 });
+  writeGenerations(root, { ...initialGenerations(), generationsOpened: 8, generationsClosed: 8 });
+  const value = await report(db, provider({ brokerRuntimeDirectory: root }));
+  expect((value.embedding_service as any)?.gpu?.state).toBe('not_started');
+  expect((value.embedding_service as any)?.setup_action).toBeUndefined();
+  expect(value.anomalies.join(' ')).not.toMatch(/GPU embedding service/);
 });

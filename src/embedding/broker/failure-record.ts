@@ -609,13 +609,18 @@ export function loadGpuRecoverySnapshot(dir: string, options: {
   const cooldownUntilMs = gen.status === 'ok' && gen.record.failureCount >= bound.threshold
     && gen.record.failureWindowStartedAtMs !== null
     ? gen.record.failureWindowStartedAtMs + bound.cooldownMs + 1 : 0;
+  // Counts describe the last incident, not a permanent outage. A later election
+  // closes that incident; an uncounted same-boot failure reopens it immediately.
+  const countedIncidentOpen = !!record?.consecutiveFailures && gen.status === 'ok'
+    && gen.record.generationsOpened === record.countedGeneration;
+  const incidentOpen = countedIncidentOpen || !!pendingFailure && !pendingFailure.beforeCurrentBoot;
   return { status: read.status, record, pendingFailure, needsReconciliation: pendingFailure !== null,
     generationStatus: gen.status,
     recordsUnusable: read.status === 'unreadable' || gen.status === 'malformed' || marker.status === 'malformed' || markerUnreadable,
-    state: record && record.consecutiveFailures > 0
-      ? record.consecutiveFailures >= GPU_RECOVERY_ATTENTION_AFTER ? 'needs_attention' as const : 'recovering' as const
-      : pendingFailure && !pendingFailure.beforeCurrentBoot ? 'recovering' as const : 'not_started' as const,
-    earliestRetryAtMs: Math.max(pendingFailure ? 0 : record?.nextAttemptAtMs ?? 0, cooldownUntilMs), cooldownUntilMs };
+    state: incidentOpen
+      ? (record?.consecutiveFailures ?? 0) >= GPU_RECOVERY_ATTENTION_AFTER ? 'needs_attention' as const : 'recovering' as const
+      : 'not_started' as const,
+    earliestRetryAtMs: Math.max(pendingFailure || !countedIncidentOpen ? 0 : record!.nextAttemptAtMs, cooldownUntilMs), cooldownUntilMs };
 }
 
 /* ------------------------------------------------------------------------- */
