@@ -83,6 +83,33 @@ export function journalTimestamp(db: Database): string {
   return db.query<{ now: string }, []>(`SELECT datetime('now') AS now`).get()!.now;
 }
 
+/**
+ * CP-stm-104 (migration 17, `cp104_history_write_id`): each write's history rows carry `write_id`, the id of the write's
+ * first row — the `history_id` sams_update returns. Rows journaled before the migration keep NULL. A database whose
+ * state_history lacks the column (a fixture built from older DDL) is written as before, without the stamp.
+ */
+const writeIdColumn = new WeakMap<Database, boolean>();
+export function historyHasWriteId(db: Database): boolean {
+  let known = writeIdColumn.get(db);
+  if (known === undefined) {
+    known = db.query<{ name: string }, []>('PRAGMA table_info(state_history)').all().some(c => c.name === 'write_id');
+    writeIdColumn.set(db, known);
+  }
+  return known;
+}
+
+/** Stamp one write's history rows with its write identity: the first row's id. Call inside the writer's transaction. */
+export function stampWriteId(db: Database, ids: ReadonlyArray<number | bigint>): void {
+  if (ids.length === 0 || !historyHasWriteId(db)) return;
+  db.query<unknown, [number | bigint, string]>(
+    // Ids travel as decimal text and are cast back, so an id above Number.MAX_SAFE_INTEGER stays exact.
+    'UPDATE state_history SET write_id = ?1 WHERE id IN (SELECT CAST(value AS INTEGER) FROM json_each(?2))',
+  ).run(ids[0], JSON.stringify(ids.map(id => String(id))));
+}
+
+/** Forget a database's cached column check (after migration 17 adds the column to an open connection). */
+export function forgetWriteIdColumn(db: Database): void { writeIdColumn.delete(db); }
+
 /** The existing sams_update codec: NULL is the text 'null'; numbers round-trip through String(). */
 export function encodeHistoryValue(value: JournalValue): string {
   return value === null ? 'null' : String(value);
@@ -153,5 +180,6 @@ export function journalImageChanges(db: Database, input: JournalChangesInput): n
     );
     if (row) ids.push(row.id);
   });
+  stampWriteId(db, ids);
   return ids;
 }

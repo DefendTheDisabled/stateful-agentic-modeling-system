@@ -62,6 +62,11 @@ export function loadStateUpdateInstructions(): string {
   return loadPrompt('system-instructions/state-update.md');
 }
 
+/** CP-stm-104: SAMS check lines - every non-excluded agent except state-manager, after the Base layer */
+export function loadSamsCheckInstructions(): string {
+  return loadPrompt('system-instructions/sams-check.md');
+}
+
 /** Setup prompt when state_update_agents is not configured */
 export function loadSetupInstructions(): string {
   return loadPrompt('system-instructions/setup.md');

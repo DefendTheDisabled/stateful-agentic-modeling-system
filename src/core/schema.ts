@@ -14,6 +14,8 @@ import {
 } from '../types.js';
 import { samsDebug } from './debug.js';
 import { SEARCH_RANKING_FAMILY } from '../constants.js';
+import { VECTOR_SOURCES, vectorFamilies, vectorFamilySourcesPresent } from '../embedding/vector-family.js';
+export { VECTOR_SOURCES } from '../embedding/vector-family.js';
 
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
@@ -180,12 +182,12 @@ export const VECTOR_ATTRIBUTION_DDL = `CREATE TABLE IF NOT EXISTS vector_attribu
     CHECK (embedding_path IN ('scalar','batch'))
 ) STRICT, WITHOUT ROWID;`;
 
-/** CP-stm-106: provisional 17; compose as 18 after cp104_history_write_id. */
-export const VECTOR_PROVENANCE_MIGRATION_VERSION = 17;
+/** CP-stm-106 ships after CP-104's slot 17; old provisional-17 labs must not be restamped. */
+export const VECTOR_PROVENANCE_MIGRATION_VERSION = 18;
 export const VECTOR_PROVENANCE_MIGRATION_NAME = 'cp106_vector_provenance';
 export const UNKNOWN_LEGACY_SPACE_ID = 'legacy-unknown@legacy';
 
-/** Required predecessor identities; composition adds [17, 'cp104_history_write_id']. */
+/** Required predecessor identities, checked before any destructive index reconstruction. */
 export const VECTOR_PROVENANCE_PREDECESSORS: ReadonlyArray<readonly [number, string]> = Object.freeze([
   [1, 'initial_schema'], [2, 'cp025_embedding_in_progress_status'],
   [3, 'project_files_fts_update_content_only'], [4, 'state_entries_embedding_status'],
@@ -196,6 +198,7 @@ export const VECTOR_PROVENANCE_PREDECESSORS: ReadonlyArray<readonly [number, str
   [13, 'cp078_injection_log_carriers'], [14, 'cp087_search_observations'],
   ...(SEARCH_RANKING_FAMILY === 'b2c' ? [[15, 'cp087_search_coverage'] as const] : []),
   [16, 'cp094_session_index_directories'],
+  [17, 'cp104_history_write_id'],
 ] as const);
 
 /** Ordinary tables only: migration and routed writes do not require sqlite-vec or model files. */
@@ -253,29 +256,9 @@ CREATE TABLE IF NOT EXISTS vector_provenance (
 CREATE INDEX IF NOT EXISTS vector_provenance_by_space ON vector_provenance(vec_table,space_id,vec_rowid);
 `;
 
-/** All source/column names are compiled identifiers, never caller-provided SQL. */
-export const VECTOR_SOURCES = Object.freeze({
-  vec_state_entries: { table: 'state_entries', text: 'content', vector: 'content_embedding', trigger: 'state' },
-  vec_project_files: { table: 'project_files', text: 'chunk_content', vector: 'chunk_embedding', trigger: 'files' },
-  vec_session_messages: { table: 'session_message_embeddings', text: 'content_hash', vector: 'content_embedding', trigger: 'sessions' },
-} as const);
-
-export function provenanceTriggerDefinitions(): ReadonlyArray<{ name: string; table: AttributableVecTable; sql: string }> {
-  return ATTRIBUTABLE_VEC_TABLES.flatMap(table => {
-    const source = VECTOR_SOURCES[table];
-    return [
-      { name: `vp_${source.trigger}_content`, table,
-        sql: `CREATE TRIGGER vp_${source.trigger}_content AFTER UPDATE OF ${source.text} ON ${source.table}
-          WHEN OLD.${source.text} IS NOT NEW.${source.text}
-          BEGIN DELETE FROM vector_provenance WHERE vec_table = '${table}' AND vec_rowid = NEW.id; END` },
-      { name: `vp_${source.trigger}_status`, table,
-        sql: `CREATE TRIGGER vp_${source.trigger}_status AFTER UPDATE OF embedding_status ON ${source.table}
-          BEGIN DELETE FROM vector_provenance WHERE vec_table = '${table}' AND vec_rowid = NEW.id; END` },
-      { name: `vp_${source.trigger}_delete`, table,
-        sql: `CREATE TRIGGER vp_${source.trigger}_delete AFTER DELETE ON ${source.table}
-          BEGIN DELETE FROM vector_provenance WHERE vec_table = '${table}' AND vec_rowid = OLD.id; END` },
-    ];
-  });
+export function provenanceTriggerDefinitions(db?: Database): ReadonlyArray<{ name: string; table: string; sourceTable: string; sql: string }> {
+  return vectorFamilies().filter(family => !db || family.id in VECTOR_SOURCES || vectorFamilySourcesPresent(db, family))
+    .flatMap(family => family.invalidation.map(trigger => ({ ...trigger, table: family.id })));
 }
 
 function normalizedTriggerDefinition(sql: string): string {
@@ -287,7 +270,7 @@ export function missingProvenanceTriggers(db: Database): ReturnType<typeof prove
   const stored = new Map(db.query<{ name: string; sql: string }, []>(
     "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'vp_%'",
   ).all().map(row => [row.name, row.sql]));
-  return provenanceTriggerDefinitions().filter(trigger =>
+  return provenanceTriggerDefinitions(db).filter(trigger =>
     normalizedTriggerDefinition(stored.get(trigger.name) ?? '') !== normalizedTriggerDefinition(trigger.sql));
 }
 
@@ -296,14 +279,14 @@ export function missingProvenanceTriggers(db: Database): ReturnType<typeof prove
  * but the next ordinary write then fails; never install until that sidecar exists.
  * Returns the affected tables so startup can withhold their meaning arm until currency audit.
  */
-export function installProvenanceTriggers(db: Database): AttributableVecTable[] {
+export function installProvenanceTriggers(db: Database): string[] {
   const tables = new Set(db.query<{ name: string }, []>(
     "SELECT name FROM sqlite_master WHERE type = 'table'",
   ).all().map(row => row.name));
   if (!tables.has('vector_provenance')) return [];
-  const changed = new Set<AttributableVecTable>();
+  const changed = new Set<string>();
   for (const trigger of missingProvenanceTriggers(db)) {
-    if (!tables.has(VECTOR_SOURCES[trigger.table].table)) continue;
+    if (!tables.has(trigger.sourceTable)) continue;
     db.exec(`DROP TRIGGER IF EXISTS ${trigger.name}`);
     db.exec(trigger.sql);
     changed.add(trigger.table);
@@ -326,6 +309,9 @@ export function vectorProvenanceSlotConflict(db: Database): string | null {
     return `CP106_MIGRATION_SLOT_CONFLICT: migration ${VECTOR_PROVENANCE_MIGRATION_VERSION} is '${stamp.name}', not '${VECTOR_PROVENANCE_MIGRATION_NAME}'; use the owning build or a compatible backup; do not edit migration stamps`;
   }
   const maximum = db.query<{ version: number | null }, []>('SELECT MAX(version) AS version FROM schema_migrations').get()?.version ?? 0;
+  if (!stamp && maximum >= VECTOR_PROVENANCE_MIGRATION_VERSION) {
+    return `CP106_MIGRATION_STAMP_MISSING: expected ${VECTOR_PROVENANCE_MIGRATION_VERSION} '${VECTOR_PROVENANCE_MIGRATION_NAME}' behind MAX(version)=${maximum}; use the owning build or a compatible backup; do not edit migration stamps`;
+  }
   // MAX-based runners cannot fill a missing lower stamp. Refuse before B1 rebuilds anything.
   return vectorProvenancePredecessorConflict(db, maximum);
 }
@@ -395,6 +381,17 @@ export function applyInjectionLogCarrierSchema(db: Database): void {
     if (!present.has(name)) db.exec(`ALTER TABLE injection_log ADD COLUMN ${name} ${type}`);
   }
   for (const ddl of INJECTION_LOG_CARRIER_INDEX_DDL) db.exec(ddl);
+}
+
+/**
+ * CP-stm-104 migration 17 (`cp104_history_write_id`): one nullable `state_history.write_id`, the id of the first row of
+ * the write a row belongs to. Writers stamp it (write/history.ts stampWriteId); rows journaled before it keep NULL; no
+ * backfill. Like applyInjectionLogCarrierSchema, applySchema calls this same function after CORE_DDL, so fresh and
+ * migrated stored DDL are identical. Additive: writes and rewrites no row. Idempotent.
+ */
+export function applyHistoryWriteIdSchema(db: Database): void {
+  const present = db.query<{ name: string }, []>('PRAGMA table_info(state_history)').all().some(c => c.name === 'write_id');
+  if (!present) db.exec('ALTER TABLE state_history ADD COLUMN write_id INTEGER');
 }
 
 // ─── Regenerable index DDL (CP-stm-086 B1) ────────────────────────────────────
@@ -501,6 +498,14 @@ export const SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION = 16;
 export const SESSION_INDEX_DIRECTORIES_MIGRATION_NAME = 'cp094_session_index_directories';
 
 /**
+ * CP-stm-104: per-write identity in the change history. The number follows ship order (Principal's registry ruling,
+ * ISC 6169): 17 ships with CP-104 in the coming deployment; CP-093 C1 moves to 18 at its later build. Change only by a
+ * new registry ruling; the composer re-checks ascending order with no gaps at every composition.
+ */
+export const CP104_HISTORY_WRITE_ID_MIGRATION_VERSION = 17;
+export const CP104_HISTORY_WRITE_ID_MIGRATION_NAME = 'cp104_history_write_id';
+
+/**
  * Whether this database ran CP-stm-094 E's catalog migration, by version AND name: `applied`
  * (stamped 16 as `cp094_session_index_directories`), `absent` (no stamp 16), or `foreign` (16
  * stamped by another migration - not E, whatever the max version says). Read-only; a database
@@ -514,13 +519,18 @@ export function sessionScopeMigrationStamp(db: Database): 'applied' | 'absent' |
 
 /** The `schema_migrations` row at version 16 (name and applied time), or null. Read-only. */
 export function sessionScopeSlotStamp(db: Database): { name: string; applied_at: string | null } | null {
+  return migrationSlotStamp(db, SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION);
+}
+
+/** The stamp row of one migration version, or null (no stamp, or no schema_migrations table yet). */
+export function migrationSlotStamp(db: Database, version: number): { name: string; applied_at: string | null } | null {
   const statement = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'");
   let hasTable: boolean;
   try { hasTable = statement.get() !== null; } finally { statement.finalize(); }
   if (!hasTable) return null;
   const stamp = db.prepare('SELECT name, applied_at FROM schema_migrations WHERE version = ?');
   try {
-    return (stamp.get(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION) as { name: string; applied_at: string | null } | null) ?? null;
+    return (stamp.get(version) as { name: string; applied_at: string | null } | null) ?? null;
   } finally { stamp.finalize(); }
 }
 
@@ -529,9 +539,14 @@ export function sessionScopeSlotStamp(db: Database): { name: string; applied_at:
  * happened, how to identify the owner, and the safe ways out - never editing the stamp.
  */
 export function sessionScopeSlotConflictMessage(stamp: { name: string; applied_at: string | null }): string {
-  return `MIGRATION_SLOT_CONFLICT: schema version ${SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION} of this project database is `
+  return migrationSlotConflictMessage(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION, SESSION_INDEX_DIRECTORIES_MIGRATION_NAME, stamp);
+}
+
+/** The refusal for a numbered slot stamped by another migration (state-model:1460); version 16's text, any slot. */
+export function migrationSlotConflictMessage(version: number, definedName: string, stamp: { name: string; applied_at: string | null }): string {
+  return `MIGRATION_SLOT_CONFLICT: schema version ${version} of this project database is `
     + `stamped '${stamp.name}' (applied ${stamp.applied_at ?? 'at an unrecorded time'} UTC), but this build defines that version `
-    + `as '${SESSION_INDEX_DIRECTORIES_MIGRATION_NAME}'. Nothing was changed. The stamp's name identifies the build that `
+    + `as '${definedName}'. Nothing was changed. The stamp's name identifies the build that `
     + `owns the slot: its prefix names the change proposal (for example 'cp093_...' is CP-stm-093), and that build's `
     + `src/core/migrations.ts lists the name. Safe ways out: open this project with that build; or close every window `
     + `of the project and restore its database from a backup taken before that build first opened it (the backup `
@@ -1067,6 +1082,8 @@ export function applySchema(db: Database): void {
   db.exec(CORE_DDL);
   // CP-stm-078: the same function migration 13 calls, so fresh and migrated DDL are identical.
   applyInjectionLogCarrierSchema(db);
+  // CP-stm-104: the same function migration 17 calls.
+  applyHistoryWriteIdSchema(db);
 }
 
 /** The session index's vector table (vec0; rowids match `session_message_embeddings.id`). */
@@ -1259,7 +1276,14 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
   // CP-stm-094 audit M-E5: this runs BEFORE the migrations, which refuse a foreign stamp at 16.
   // Refuse here first - before any drop, delete or cursor reset - so a database another build
   // migrated is left exactly as it was; the check is repeated under the write lock below.
+  // CP-stm-104 Confirmation 6 I1: slot 17 is guarded the same way, so a database another build stamped at 17 keeps
+  // its index rows and progress cursor when the migration runner then refuses it.
   const foreignStamp = (): EnsureIndexTablesResult | null => {
+    const writeIdStamp = migrationSlotStamp(db, CP104_HISTORY_WRITE_ID_MIGRATION_VERSION);
+    if (writeIdStamp && writeIdStamp.name !== CP104_HISTORY_WRITE_ID_MIGRATION_NAME) {
+      return { ...empty(), outcome: 'refused', error: migrationSlotConflictMessage(
+        CP104_HISTORY_WRITE_ID_MIGRATION_VERSION, CP104_HISTORY_WRITE_ID_MIGRATION_NAME, writeIdStamp) };
+    }
     const stamp = sessionScopeSlotStamp(db);
     if (stamp && stamp.name !== SESSION_INDEX_DIRECTORIES_MIGRATION_NAME) {
       return { ...empty(), outcome: 'refused', error: sessionScopeSlotConflictMessage(stamp) };

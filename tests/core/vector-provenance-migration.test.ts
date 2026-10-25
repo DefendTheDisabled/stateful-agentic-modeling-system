@@ -7,7 +7,7 @@ const opened: Database[] = [];
 afterEach(() => { for (const db of opened.splice(0)) db.close(); });
 const tables = ['vector_provenance', 'vector_legacy_provisional', 'vector_legacy_verdicts', 'vector_table_spaces', 'vector_spaces'];
 const unknown = 'legacy-unknown@legacy';
-const slot = 17; // Provisional; composition promotes this and the manifest to 18 after CP-104.
+const slot = 18; // CP-104 owns 17; this final lane never rewrites provisional-17 lab stamps.
 
 function has(db: Database, name: string): boolean {
   return !!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
@@ -131,12 +131,34 @@ describe('CP-stm-106 G-MIG and G-TRIG', () => {
   test('foreign own-slot stamp is refused even behind a higher MAX, before B1 repair', () => {
     const db = legacy(); seed(db);
     db.query('INSERT INTO schema_migrations(version,name) VALUES (?,?)').run(slot, 'foreign_migration');
+    db.query('INSERT INTO schema_migrations(version,name) VALUES (99,?)').run('fixture_future_migration');
     db.exec('DROP TABLE project_files; DROP TABLE project_file_manifest;');
     const before = JSON.stringify(db.query('SELECT * FROM schema_migrations ORDER BY version').all());
     const repaired = ensureIndexTables(db, { vecLoaded: false });
     expect(repaired.outcome).toBe('refused');
     expect(has(db, 'project_file_manifest')).toBe(false);
     expect(runMigrations(db).success).toBe(false);
+    expect(JSON.stringify(db.query('SELECT * FROM schema_migrations ORDER BY version').all())).toBe(before);
+  });
+
+  for (const missing of [16, 17, 18]) test(`final N18 predecessor/own stamp ${missing} missing behind MAX refuses before destructive B1`, () => {
+    const db = fresh();
+    db.query('DELETE FROM schema_migrations WHERE version=?').run(missing);
+    db.query('INSERT INTO schema_migrations(version,name) VALUES (99,?)').run('fixture_future_migration');
+    db.exec('DROP TABLE project_files; DROP TABLE project_file_manifest');
+    const before = JSON.stringify(db.query('SELECT * FROM schema_migrations ORDER BY version').all());
+    expect(ensureIndexTables(db, { vecLoaded: false }).outcome).toBe('refused');
+    expect(has(db, 'project_file_manifest')).toBe(false); expect(runMigrations(db).success).toBe(false);
+    expect(JSON.stringify(db.query('SELECT * FROM schema_migrations ORDER BY version').all())).toBe(before);
+  });
+
+  test('an actual provisional-slot identity is a refusal, never relabelled to make final N18 pass', () => {
+    const db = fresh();
+    // Synthetic foreign-stamp negative, not a restamping repair or reuse of an old lab DB.
+    db.exec('DELETE FROM schema_migrations WHERE version=18');
+    db.query('UPDATE schema_migrations SET name=? WHERE version=17').run('cp106_vector_provenance');
+    const before = JSON.stringify(db.query('SELECT * FROM schema_migrations ORDER BY version').all());
+    expect(runMigrations(db).success).toBe(false); expect(ensureIndexTables(db, { vecLoaded: false }).outcome).toBe('refused');
     expect(JSON.stringify(db.query('SELECT * FROM schema_migrations ORDER BY version').all())).toBe(before);
   });
 

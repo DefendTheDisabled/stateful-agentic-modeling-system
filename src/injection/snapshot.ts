@@ -11,7 +11,7 @@ import { readSnapshotData, isCurrentStartRow, isSessionPerformance, isProfile, n
   readActiveDays, readAgentActivity, limitOrigin, type SnapshotRow } from './snapshot-data.js';
 import { validQueryVector, readStartIndexEvidence, rankStartIndex, fitStartIndex, startIndexCapacity, curatedPrefix,
   selectTaskBlock, type TaskBlock } from './start-index.js';
-import { measureStateBlock, heldSectionLength, heldCitationStats, citedNumbers, HELD_SECTIONS } from './formatting.js';
+import { measureStateBlock, heldSectionLength, heldCitations, citedNumbers, HELD_SECTIONS } from './formatting.js';
 import { findReplacement, findReplacements } from '../core/replacement.js';
 import { ownProjectForms, resolveOwnNumbers } from '../core/citations.js';
 import type { CitedCurrency, SnapshotCurrency } from '../types.js';
@@ -445,7 +445,10 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
     state.metadata.held_model_full_tokens = (measured.modelTokens * 4 - sum(used) + sum(need)) / 4;
     // CP-stm-100: index_tokens is the navigation count (task block + index, §4.2); H-stale goes to metadata (§3.2).
     state.metadata.index_tokens = measured.indexTokens;
-    state.metadata.held_cited_not_current = heldCitationStats(state);
+    // CP-stm-104 3.6: the same render supplies the held units' redirect triples for the start sample.
+    const held = heldCitations(state);
+    state.metadata.held_cited_not_current = held.stats;
+    state.metadata.held_stale_pointers = held.redirects;
     chosen = state;
     const fixedNow = measured.modelTokens * 4 - sum(used);
     // The footer grows with what it reports; plan again with the larger fixed text if that pushed the block over.

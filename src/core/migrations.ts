@@ -20,6 +20,11 @@ import {
   SESSION_INDEX_DIRECTORIES_MIGRATION_NAME,
   SESSION_INDEX_PROGRESS_KEYS,
   applyInjectionLogCarrierSchema,
+  applyHistoryWriteIdSchema,
+  CP104_HISTORY_WRITE_ID_MIGRATION_VERSION,
+  CP104_HISTORY_WRITE_ID_MIGRATION_NAME,
+  migrationSlotStamp,
+  migrationSlotConflictMessage,
   sessionScopeSlotConflictMessage,
   sessionScopeSlotStamp,
   toStoredDdl,
@@ -41,6 +46,7 @@ import { applySearchObservationSchema } from './search-observation-schema.js';
 import { installSearchCoverage } from './search-coverage-schema.js';
 import { referenceTableDefinition, storedTableDefinition } from './table-definition.js';
 import { legacySpaceForBinding, registerVectorSpace } from '../embedding/vector-space.js';
+import { forgetWriteIdColumn } from '../write/history.js';
 
 interface Migration {
   version: number;
@@ -111,6 +117,10 @@ export const CP087_COVERAGE_MIGRATION_VERSION = 15;
 export const CP087_COVERAGE_MIGRATION_NAME = 'cp087_search_coverage';
 
 export const CP078_MIGRATION_VERSION = 13;
+
+// CP-stm-104 migration 17: its number and name live in schema.ts beside slot 16's (one home; ensureIndexTables
+// refuses a foreign stamp in either slot before rebuilding anything). Re-exported here for existing importers.
+export { CP104_HISTORY_WRITE_ID_MIGRATION_VERSION, CP104_HISTORY_WRITE_ID_MIGRATION_NAME };
 
 /** Name stamped in `schema_migrations` for the CP-stm-078 migration. */
 export const CP078_MIGRATION_NAME = 'cp078_injection_log_carriers';
@@ -829,6 +839,15 @@ const MIGRATIONS: Migration[] = [
     },
   },
   {
+    version: CP104_HISTORY_WRITE_ID_MIGRATION_VERSION,
+    name: CP104_HISTORY_WRITE_ID_MIGRATION_NAME,
+    apply: (db: Database) => {
+      // CP-104 owns slot 17. The nullable column is additive; historical rows keep NULL.
+      applyHistoryWriteIdSchema(db);
+      forgetWriteIdColumn(db);
+    },
+  },
+  {
     version: VECTOR_PROVENANCE_MIGRATION_VERSION,
     name: VECTOR_PROVENANCE_MIGRATION_NAME,
     apply: applyVectorProvenanceMigration,
@@ -1067,8 +1086,6 @@ export function runMigrations(db: Database): MigrationResult {
   // migration and have the second re-apply it and then fail the primary-key insert (F-11).
   const startVersion = getCurrentVersion(db);
   const pendingMigrations = MIGRATIONS.filter(m => m.version > startVersion);
-  const provenanceConflict = vectorProvenanceSlotConflict(db);
-  if (provenanceConflict) return { applied, current_version: startVersion, success: false, error: provenanceConflict };
 
   // CP-stm-094 E (2026-10-21, after the CP-093 C1 slot-16 collision): the pending list is chosen
   // by version only, so a database stamped 16 by another migration - and therefore past it - would
@@ -1080,6 +1097,17 @@ export function runMigrations(db: Database): MigrationResult {
   if (sessionScopeSlot && sessionScopeSlot.name !== SESSION_INDEX_DIRECTORIES_MIGRATION_NAME) {
     return { applied, current_version: startVersion, success: false, error: sessionScopeSlotConflictMessage(sessionScopeSlot) };
   }
+  // CP-stm-104: slot 17 is bound to its name the same way (a test or scratch database stamped 17 by an earlier C1 build
+  // must not pass as having the write_id column).
+  const writeIdSlot = migrationSlotStamp(db, CP104_HISTORY_WRITE_ID_MIGRATION_VERSION);
+  if (writeIdSlot && writeIdSlot.name !== CP104_HISTORY_WRITE_ID_MIGRATION_NAME) {
+    return { applied, current_version: startVersion, success: false,
+      error: migrationSlotConflictMessage(CP104_HISTORY_WRITE_ID_MIGRATION_VERSION, CP104_HISTORY_WRITE_ID_MIGRATION_NAME, writeIdSlot) };
+  }
+  // Keep each earlier slot's specific owner/refusal message, then enforce CP-106's
+  // own identity and all required predecessors before the first migration transaction.
+  const provenanceConflict = vectorProvenanceSlotConflict(db);
+  if (provenanceConflict) return { applied, current_version: startVersion, success: false, error: provenanceConflict };
 
   for (const migration of pendingMigrations) {
     let inTransaction = false;

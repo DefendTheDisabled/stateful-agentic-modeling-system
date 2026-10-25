@@ -458,6 +458,8 @@ const FROZEN_TOOL_NAMES = [
   'sams_write', 'sams_update', 'sams_supersede', 'sams_merge', 'sams_sql',
   'sams_rate_retrieval', 'sams_search', 'sams_get_state', 'sams_status', 'file_search',
   'session_list', 'session_read', 'session_search', 'session_info',
+  // CP-stm-104 adds the state-manager-only Search Console record tool, under its own authority.
+  'sams_finding',
 ] as const;
 
 /**
@@ -512,8 +514,13 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // table, index or trigger added. Previous pin f80e1ae4….
     // That refusal then uses schema.ts's shared slot reader and recovery message (audit M-E5/S-E3).
     // Previous pin 3ef8a1b8….
+    // Re-pinned by CP-stm-104 v0.9, which adds migration 17 `cp104_history_write_id` (Principal's registry ruling, ISC
+    // 6169): one nullable state_history column, additive only, declared by named constant like 11-16, and slot 17 bound
+    // to its name like slot 16 (shared slot reader and message). No table, index or trigger. Previous pin de291d39..
+    // Then (Confirmation 6 I1) migration 17's number and name move to schema.ts and are re-exported here; no version,
+    // table, index or trigger added. Previous pin 4f1e5811..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('de291d3906b2b9018749c204ad38e6d21d0d2c4abe080fd51606f261237fd7d1');
+      .toBe('0a2c29ed560f1cfddfd3c91f1c4c5cd0b2d8c7af8ea4851ac85662f2918bb79e');
     // NOTE ON WHAT THIS REGEX CAN AND CANNOT SEE — recorded because the arm's title is now
     // narrower than it sounds. `/version:\s*(\d+)/` matches NUMERIC LITERALS only. Both
     // CP-068 and CP-063 declare their slots as named constants (`version:
@@ -558,8 +565,13 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // Then (audit M-E5/S-E3) B1 refuses a foreign slot-16 stamp before any drop, delete or reset,
     // rechecking under its lock (`refused` outcome), with the shared read-only slot reader and
     // recovery message. No table, index or trigger. Previous pin 4e58d18a….
+    // Re-pinned by CP-stm-104 v0.9: `applyHistoryWriteIdSchema` adds the nullable state_history.write_id column, called
+    // by applySchema and by migration 17 so fresh and migrated DDL match; the slot-16 reader and message generalized to
+    // any slot (version 16's output unchanged). No table, index or trigger. Previous pin 03c3cf4a..
+    // Then (Confirmation 6 I1) migration 17's number and name live here, and B1 refuses a foreign slot-17 stamp before
+    // any drop, delete or reset, as it does slot 16 (read-only). No table, index or trigger. Previous pin 2a5ba551..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('03c3cf4a26351113bd411d6912c054ba3fa96edeb23cefa184429326e5811e1f');
+      .toBe('41bfbe0a9fdd68b7a5e561ed6fd7027b6b5aac9ae7f68ef70f6a28d903955330');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {

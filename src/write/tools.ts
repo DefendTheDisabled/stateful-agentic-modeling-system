@@ -58,7 +58,7 @@ import { maintainWrittenCoverage, lexicalTextChanged } from './search-coverage-m
 import { requireEntryId } from '../read/tools.js';
 import { findReplacement } from '../core/replacement.js';
 import { readSessionCounter } from '../core/session-clock.js';
-import { readJournalImage, journalTimestamp, journalImageChanges, RETIREMENT_FIELD_ORDER, type JournalImage } from './history.js';
+import { readJournalImage, journalTimestamp, journalImageChanges, stampWriteId, RETIREMENT_FIELD_ORDER, type JournalImage } from './history.js';
 
 
 // ─── Row types ────────────────────────────────────────────────
@@ -917,12 +917,13 @@ export async function supersedeEntry(
       order: RETIREMENT_FIELD_ORDER,
     });
 
-    // Record state_history for new entry
-    db.run(
+    // Record state_history for new entry; CP-stm-104: the creation row is its own write.
+    const creationRow = db.run(
       `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, new_value, actor_type, actor_id, session_id, created_at)
        VALUES (?, 'WRITE', 1, 'content', ?, ?, ?, ?, ?)`,
       [newId, newContent, actorType, actorId, sessionId, at]
     );
+    stampWriteId(db, [creationRow.lastInsertRowid]);
 
     // (4) Audit log entries for both operations
     db.run(
@@ -1338,11 +1339,13 @@ export async function mergeEntries(
         order: RETIREMENT_FIELD_ORDER,
       });
     }
-    db.run(
+    const creationRow = db.run(
       `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, new_value, actor_type, actor_id, session_id, created_at)
        VALUES (?, 'WRITE', 1, 'content', ?, ?, ?, ?, ?)`,
       [newId, input.content, actorType, actorId, sessionId, at]
     );
+    // CP-stm-104: the creation row is its own write.
+    stampWriteId(db, [creationRow.lastInsertRowid]);
 
     const stored = produced.vector ? storeVector(db, {
       table: 'vec_state_entries', rowid: newId, sourceText: input.content, vector: produced.vector,

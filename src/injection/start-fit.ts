@@ -12,6 +12,11 @@
  * A start misfits when any backbone model, collaborator profile (its primary representation; `also` lines are always
  * listed) or standing pin was shown as its summary line. Recent-change lines cut toward their floor, and standing
  * decisions over their share while every model entry is full, are by design and do not count (CP §11.2 A1, DD27).
+ *
+ * CP-stm-104 §3.6 adds two optional fields to a sample (record version unchanged): CP-100's `held_cited_not_current` and
+ * the held units' redirect triples as `stale_pointers`. Older windows' samples lack them and older readers ignore them;
+ * each is validated on its own, so a malformed one is ignored without invalidating the sample. Both count in the change
+ * test. The ordinary sams_status view leaves both out.
  */
 import type { Database } from 'bun:sqlite';
 import { ENTRY_TYPES, type InjectionState, type SnapshotRepresentation, type StartFitStatusReport } from '../types.js';
@@ -25,6 +30,8 @@ export const START_FIT_DAYS = 7;
 export const START_FIT_PATTERN_DAYS = 2;
 /** Shortened entry IDs kept per sample; `ids_total` keeps the full count. */
 export const START_FIT_MAX_IDS = 64;
+/** CP-stm-104: redirect triples kept per sample; `stale_pointers.total` keeps the full count. */
+export const START_FIT_MAX_POINTERS = 32;
 /** The assessment entry state-manager writes (Session-start model curation item 11). Its tags name what it assessed. */
 export const START_FIT_ASSESSMENT = { subject_type: 'concept', subject_id: 'start-fit-assessment', section: 'start-fit' } as const;
 /** Current assessment entries read per check, newest first. */
@@ -56,7 +63,15 @@ export interface StartFitSample extends StartFitCondition {
   /** Shortened entry IDs: backbone, then profiles, then pins; at most START_FIT_MAX_IDS. */
   ids: string[];
   ids_total: number;
+  /** CP-stm-104: CP-100's H-stale counts for this composition (optional; absent in older windows' samples). */
+  held_cited_not_current?: HeldCitedNotCurrent;
+  /** CP-stm-104: held units' redirect triples, sorted, at most START_FIT_MAX_POINTERS (optional). */
+  stale_pointers?: SampledStalePointers;
 }
+
+export type HeldCitedNotCurrent = NonNullable<InjectionState['metadata']['held_cited_not_current']>;
+export type StalePointerTriple = [string, 'content' | 'summary', string];
+export interface SampledStalePointers { total: number; pairs: StalePointerTriple[] }
 
 export interface StartFitRecord { version: typeof START_FIT_VERSION; days: StartFitSample[] }
 
@@ -119,7 +134,38 @@ export function observeStartFit(state: InjectionState, at: string, session: stri
     full_fit_tokens: round(state.metadata.held_model_full_tokens),
     over_share: round(state.metadata.standing_decisions_over_share),
     ids: ids.slice(0, START_FIT_MAX_IDS), ids_total: ids.length,
+    ...(state.metadata.held_cited_not_current ? { held_cited_not_current: state.metadata.held_cited_not_current } : {}),
+    ...(state.metadata.held_stale_pointers ? { stale_pointers: {
+      total: state.metadata.held_stale_pointers.length,
+      pairs: state.metadata.held_stale_pointers.slice(0, START_FIT_MAX_POINTERS),
+    } } : {}),
   };
+}
+
+const isStoredId = (value: unknown) => typeof value === 'string' && /^[^:\s]+:\d+$/.test(value);
+/**
+ * CP-stm-104: a sample's own stale_pointers field — 'absent' (an older window's sample), 'unreadable' (malformed), or
+ * the value. Validated apart from the sample, whose Start fit data stand either way.
+ */
+export function samplePointers(sample: StartFitSample): 'absent' | 'unreadable' | SampledStalePointers {
+  const value = (sample as { stale_pointers?: unknown }).stale_pointers;
+  if (value === undefined) return 'absent';
+  const v = value as SampledStalePointers;
+  const ok = !!v && typeof v === 'object' && count(v.total) && Array.isArray(v.pairs)
+    && v.pairs.length === Math.min(v.total, START_FIT_MAX_POINTERS)
+    && v.pairs.every(pair => Array.isArray(pair) && pair.length === 3 && isStoredId(pair[0])
+      && (pair[1] === 'content' || pair[1] === 'summary') && isStoredId(pair[2]));
+  return ok ? v : 'unreadable';
+}
+
+/** CP-stm-104: a sample's own held_cited_not_current field, as samplePointers. */
+export function sampleHeldCited(sample: StartFitSample): 'absent' | 'unreadable' | HeldCitedNotCurrent {
+  const value = (sample as { held_cited_not_current?: unknown }).held_cited_not_current;
+  if (value === undefined) return 'absent';
+  const v = value as HeldCitedNotCurrent;
+  const ok = !!v && typeof v === 'object' && count(v.citations) && count(v.entries) && typeof v.checked === 'boolean'
+    && !!v.by_state && typeof v.by_state === 'object' && Object.values(v.by_state).every(count);
+  return ok ? v : 'unreadable';
 }
 
 const count = (value: unknown) => Number.isSafeInteger(value) && (value as number) >= 0;
@@ -154,10 +200,25 @@ export function parseStartFit(raw: string | null | undefined): ParsedStartFit {
   } catch { return { state: 'malformed' }; }
 }
 
+/**
+ * CP-stm-104: each optional field through its tolerant reader, in a fixed key order, so encounter order alone never
+ * reads as a change and a malformed stored field (audit F13) compares as 'unreadable' instead of throwing.
+ */
+const canonicalHeld = (sample: StartFitSample): string => {
+  const v = sampleHeldCited(sample);
+  return typeof v === 'string' ? v
+    : JSON.stringify([v.citations, v.entries, v.checked, Object.entries(v.by_state).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))]);
+};
+const canonicalPointers = (sample: StartFitSample): string => {
+  const v = samplePointers(sample);
+  return typeof v === 'string' ? v : JSON.stringify([v.total, v.pairs]);
+};
+
 /** Same day, same condition, same entry counts and the same shortened IDs: a later start that says nothing new. */
 const equivalent = (a: StartFitSample, b: StartFitSample) => a.day === b.day && a.allowance === b.allowance
   && START_FIT_SECTIONS.every(key => a.shortened[key] === b.shortened[key] && a.entries[key] === b.entries[key])
-  && a.ids_total === b.ids_total && a.ids.length === b.ids.length && a.ids.every((id, i) => id === b.ids[i]);
+  && a.ids_total === b.ids_total && a.ids.length === b.ids.length && a.ids.every((id, i) => id === b.ids[i])
+  && canonicalHeld(a) === canonicalHeld(b) && canonicalPointers(a) === canonicalPointers(b);
 
 /**
  * The record after one sampled start, or null when nothing should be written: a newer-format record (left alone); a
@@ -279,7 +340,8 @@ export function startFitStatus(db: Database, raw: string | null | undefined, pro
       pattern_holds: pattern.holds, notice_due: pattern.holds && !covering,
       misfit_days: pattern.misfit_days, observed_days: pattern.observed_days,
       condition: latest ? conditionTag(latest) : null,
-      latest: latest ? { ...latest, ids: latest.ids.map(display) } : null,
+      // CP-stm-104: the ordinary view leaves the sample's console fields out, so its output is unchanged.
+      latest: latest ? (({ held_cited_not_current: _h, stale_pointers: _s, ...rest }) => ({ ...rest, ids: latest.ids.map(display) }))(latest) : null,
       days: parsed.record.days.map(day => ({ day: day.day, allowance: day.allowance, shortened: day.shortened })),
       assessments: assessments.slice(0, ASSESSMENTS_READ).map(entry => ({ entry_id: display(entry.entry_id), created_at: entry.created_at, conditions: entry.conditions.map(conditionTag) })),
       assessments_clipped: assessments.length > ASSESSMENTS_READ,

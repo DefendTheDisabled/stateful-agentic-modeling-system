@@ -2,10 +2,11 @@
 import { createHash } from 'node:crypto';
 import type { Database, SQLQueryBindings } from 'bun:sqlite';
 import { EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_ID } from '../constants.js';
-import { VECTOR_SOURCES, type AttributableVecTable } from '../core/schema.js';
+import { physicalVectorRowidsSql, vectorFamily, vectorFamilySourcesPresent, type VectorSourceRow } from './vector-family.js';
 import { prepareDocumentInput, TEXT_PREPARATION_ID } from './text-preparation.js';
 
-export type VectorTable = AttributableVecTable;
+/** Family IDs are compiled registrations; a string alone grants no store/read permission. */
+export type VectorTable = string;
 export type VectorMode = 'gpu' | 'cpu_only';
 export type MeaningSkipReason = 'gpu_recovering' | 'gpu_needs_attention' | 'checking' | 'not_migrated'
   | 'legacy_refused' | 'space_mismatch' | 'model_files_differ' | 'mode_conflict'
@@ -52,6 +53,10 @@ const BINDINGS = Object.freeze({
 export function admittedBindings(mode: VectorMode): string[] {
   return Object.entries(BINDINGS).filter(([, binding]) => binding.mode === mode).map(([id]) => id);
 }
+export function admittedFamilyBindings(table: VectorTable, mode: VectorMode): string[] {
+  const family = vectorFamily(table);
+  return family ? admittedBindings(mode).filter(binding => !family.allowedBindings || family.allowedBindings.includes(binding)) : [];
+}
 
 function bindingDescription(binding: string): (typeof BINDINGS)[keyof typeof BINDINGS] | null {
   return Object.hasOwn(BINDINGS, binding) ? BINDINGS[binding as keyof typeof BINDINGS] : null;
@@ -60,6 +65,11 @@ function bindingDescription(binding: string): (typeof BINDINGS)[keyof typeof BIN
 function labelFor(binding: string, modelId: string): string | null {
   const description = bindingDescription(binding);
   return description ? `${modelId.split('/').at(-1)}/${description.precision}/${TEXT_PREPARATION_ID}` : null;
+}
+
+/** A recorded binding is not numerical evidence: unknown/foreign bindings never match Q. */
+export function bindingMatchesSpace(binding: string, space: Pick<VectorSpace, 'label' | 'modelId'>): boolean {
+  return labelFor(binding, space.modelId) === space.label;
 }
 
 /** Attribution is per result, never a later observation of a mutable connection. */
@@ -136,7 +146,7 @@ export function vectorProvenanceAvailable(db: Database): boolean {
 }
 
 export function tableActiveSpace(db: Database, table: VectorTable): string | null {
-  if (!vectorProvenanceAvailable(db)) return null;
+  if (!vectorFamily(table) || !vectorProvenanceAvailable(db)) return null;
   return db.query<{ space_id: string | null }, [string]>(
     'SELECT space_id FROM vector_table_spaces WHERE vec_table=?',
   ).get(table)?.space_id ?? null;
@@ -149,7 +159,10 @@ export function vectorTableChecking(db: Database, table: VectorTable): boolean {
 
 export function canStoreInto(db: Database, table: VectorTable, mode: VectorMode = 'gpu'):
   { allowed: true } | { allowed: false; reason: MeaningSkipReason } {
-  if (!vectorProvenanceAvailable(db)) return { allowed: false, reason: 'not_migrated' };
+  const family = vectorFamily(table);
+  if (!family || !vectorProvenanceAvailable(db) || !vectorFamilySourcesPresent(db, family)) return { allowed: false, reason: 'not_migrated' };
+  const bindings = admittedFamilyBindings(table, mode);
+  if (!bindings.length) return { allowed: false, reason: 'binding_not_admitted' };
   const record = db.query<TableSpaceRow, [string]>(
     'SELECT space_id,legacy_label FROM vector_table_spaces WHERE vec_table=?',
   ).get(table);
@@ -157,7 +170,7 @@ export function canStoreInto(db: Database, table: VectorTable, mode: VectorMode 
     'SELECT * FROM vector_spaces WHERE space_id=?',
   ).get(record.space_id) : null;
   const label = active?.label ?? record?.legacy_label;
-  if (!label || admittedBindings(mode).some(binding => labelFor(binding, EMBEDDING_MODEL_ID) === label)) return { allowed: true };
+  if (!label || bindings.some(binding => labelFor(binding, EMBEDDING_MODEL_ID) === label)) return { allowed: true };
   return { allowed: false, reason: 'space_mismatch' };
 }
 
@@ -171,25 +184,17 @@ export interface StoreVectorInput {
 
 /** Read the exact text the model consumes; no fallback from session FTS to a preview. */
 export function vectorSourceRow(db: Database, table: VectorTable, rowid: number):
-  { text: string; retired: boolean; status: string } | null {
-  const source = VECTOR_SOURCES[table];
-  if (table === 'vec_session_messages') {
-    const row = db.query<{ text: string | null; status: string }, [number]>(`
-      SELECT f.content AS text, s.embedding_status AS status FROM session_message_embeddings s
-      LEFT JOIN session_content_fts f ON f.rowid=s.id WHERE s.id=?`).get(rowid);
-    return row && typeof row.text === 'string' ? { text: row.text, retired: false, status: row.status } : null;
-  }
-  const row = db.query<{ text: string; status: string; invalid_at?: string | null }, [number]>(`
-    SELECT ${source.text} AS text, embedding_status AS status${table === 'vec_state_entries' ? ', invalid_at' : ''}
-    FROM ${source.table} WHERE id=?`).get(rowid);
-  return row ? { text: row.text, status: row.status, retired: row.invalid_at != null } : null;
+  VectorSourceRow | null {
+  return vectorFamily(table)?.readSource(db, rowid) ?? null;
 }
 
 /** Owns status → vector → provenance ordering in a savepoint, inside the caller's transaction. */
 export function storeVector(db: Database, input: StoreVectorInput): StoreResult {
   const { table, rowid, attribution, vector } = input;
+  const family = vectorFamily(table);
+  if (!family) return { stored: false, reason: 'vector_write_failed' };
   if (!attribution || !attribution.binding) return { stored: false, reason: 'unknown_binding' };
-  if (!admittedBindings(input.mode ?? 'gpu').includes(attribution.binding)) return { stored: false, reason: 'binding_not_admitted' };
+  if (!admittedFamilyBindings(table, input.mode ?? 'gpu').includes(attribution.binding)) return { stored: false, reason: 'binding_not_admitted' };
   const space = spaceFromAttribution(attribution, input.dimensions, input.modelId);
   if (!space) return { stored: false, reason: 'unknown_binding' };
   if (!validNormalizedVector(vector, space.dimensions)) return { stored: false, reason: 'invalid_vector' };
@@ -212,15 +217,14 @@ export function storeVector(db: Database, input: StoreVectorInput): StoreResult 
     if (tableActiveSpace(db, table) !== space.spaceId) return refuse('space_mismatch');
     const current = vectorSourceRow(db, table, rowid);
     if (!current || current.retired) return refuse('row_gone');
+    if (current.current === false) return refuse('source_changed');
     const prepared = prepareDocumentInput(current.text);
     if (prepared !== prepareDocumentInput(input.sourceText)
       || (input.expectedInput !== undefined && prepared !== input.expectedInput)) return refuse('source_changed');
-    const source = VECTOR_SOURCES[table];
-    db.query(`UPDATE ${source.table} SET embedding_status='complete' WHERE id=?`).run(rowid);
-    if (input.replace) db.query(`DELETE FROM ${table} WHERE rowid=?`).run(rowid);
-    db.query(`INSERT INTO ${table}(rowid,${source.vector}) VALUES (?,?)`).run(
-      rowid, new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength),
-    );
+    family.markComplete(db, rowid);
+    family.writeVector(db, rowid, new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength), attribution.binding, !!input.replace);
+    // A set-owned status callback can be a no-op. Replacement still gets a new, never-reused PID.
+    db.query('DELETE FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').run(table, rowid);
     db.query(`INSERT INTO vector_provenance
       (vec_table,vec_rowid,space_id,execution_binding,embedding_path,input_sha256,basis)
       VALUES (?,?,?,?,?,?,'produced')`).run(table, rowid, space.spaceId, attribution.binding,
@@ -236,23 +240,28 @@ export function storeVector(db: Database, input: StoreVectorInput): StoreResult 
 /** Unknown legacy cohorts have a real ID but no provisional admission. */
 export function eligibleSpaces(db: Database, table: VectorTable, querySpace?: VectorSpace | string | null,
   mode?: VectorMode): string[] {
-  if (!vectorProvenanceAvailable(db)) return [];
+  if (!vectorFamily(table) || !vectorProvenanceAvailable(db)) return [];
   if (vectorTableChecking(db, table)) return [];
   const id = typeof querySpace === 'string' ? querySpace : querySpace?.spaceId ?? tableActiveSpace(db, table);
   if (!id) return [];
   const label = typeof querySpace === 'object' && querySpace ? querySpace.label
     : db.query<{ label: string | null }, [string]>('SELECT label FROM vector_spaces WHERE space_id=?').get(id)?.label;
   if (!label) return [];
+  const family = vectorFamily(table)!;
+  if (family.allowedBindings && !family.allowedBindings.some(binding => labelFor(binding, EMBEDDING_MODEL_ID) === label)) return [];
   // Explicit query spaces have passed their provider's mode guard. Stored-to-stored readers
   // have no query, so they must supply CPU-only mode explicitly rather than inherit a q8 table.
   if ((querySpace == null || mode !== undefined)
     && !admittedBindings(mode ?? 'gpu').some(binding => labelFor(binding, EMBEDDING_MODEL_ID) === label)) return [];
-  const admitted = db.query<{ legacy_space_id: string }, [string, string]>(`
-    SELECT legacy_space_id FROM vector_legacy_verdicts WHERE vec_table=? AND space_id=? AND verdict='admitted'`).all(table, id);
+  const admitted = db.query<{ legacy_space_id: string }, [string, string, string]>(`
+    SELECT v.legacy_space_id FROM vector_legacy_verdicts v JOIN vector_spaces s ON s.space_id=v.legacy_space_id
+    WHERE v.vec_table=? AND v.space_id=? AND v.verdict='admitted'
+      AND ((s.kind='legacy-known' AND s.label=?) OR
+        (s.kind='legacy-unknown' AND s.space_id='legacy-unknown@legacy'))`).all(table, id, label);
   const provisional = db.query<{ legacy_space_id: string }, [string, string, string]>(`
     SELECT p.legacy_space_id FROM vector_legacy_provisional p
     JOIN vector_spaces s ON s.space_id=p.legacy_space_id AND s.kind='legacy-known'
-    WHERE p.vec_table=? AND p.label=? AND NOT EXISTS (
+    WHERE p.vec_table=? AND p.label=? AND s.label=p.label AND NOT EXISTS (
       SELECT 1 FROM vector_legacy_verdicts v WHERE v.vec_table=p.vec_table
       AND v.legacy_space_id=p.legacy_space_id AND v.space_id=?)`).all(table, label, id);
   return [...new Set([id, ...admitted.map(row => row.legacy_space_id), ...provisional.map(row => row.legacy_space_id)])];
@@ -265,20 +274,39 @@ export function eligibleRowidsSql(
 ): { sql: string; params: unknown[] } {
   const spaces = eligibleSpaces(db, table, querySpace, mode);
   if (!spaces.length) return { sql: 'SELECT NULL WHERE 0', params: [] };
+  const family = vectorFamily(table)!;
+  const id = typeof querySpace === 'string' ? querySpace : querySpace?.spaceId ?? tableActiveSpace(db, table);
+  const query = typeof querySpace === 'object' && querySpace ? querySpace : db.query<SpaceRow, [string]>(
+    'SELECT * FROM vector_spaces WHERE space_id=?').get(id!);
+  const modelId = 'modelId' in query! ? query.modelId : query?.model_id;
+  const label = query?.label;
+  const bindings = Object.keys(BINDINGS).filter(binding => labelFor(binding, modelId ?? EMBEDDING_MODEL_ID) === label
+    && (!family.allowedBindings || family.allowedBindings.includes(binding)));
+  const storage = family.storage;
+  const physical = storage.binding ? ` JOIN ${storage.table} v ON v.${storage.rowid}=p.vec_rowid` : '';
+  const physicalBinding = storage.binding ? ` AND (v.${storage.binding} IN (SELECT value FROM json_each(?))
+    OR (v.${storage.binding} IS NULL AND p.basis='legacy'))` : '';
   return {
-    sql: `SELECT p.vec_rowid FROM vector_provenance p WHERE p.vec_table=?
-      AND p.space_id IN (SELECT value FROM json_each(?))${scopeSql ? ` AND p.vec_rowid IN (${scopeSql})` : ''}`,
-    params: [table, JSON.stringify(spaces), ...scopeParams],
+    sql: `SELECT p.vec_rowid FROM vector_provenance p${physical} WHERE p.vec_table=?
+      AND p.space_id IN (SELECT value FROM json_each(?))
+      AND (p.execution_binding IN (SELECT value FROM json_each(?)) OR (p.execution_binding IS NULL AND p.basis='legacy'))
+      ${physicalBinding}
+      ${storage.kind === 'blob' && storage.binding ? `AND v.${storage.vector} IS NOT NULL` : ''}
+      AND p.vec_rowid IN (${family.currentRowidsSql})${scopeSql ? ` AND p.vec_rowid IN (${scopeSql})` : ''}`,
+    params: [table, JSON.stringify(spaces), JSON.stringify(bindings), ...(storage.binding ? [JSON.stringify(bindings)] : []), ...scopeParams],
   };
 }
 
 export function getEligibleVector(db: Database, table: VectorTable, rowid: number,
   querySpace?: VectorSpace | string | null, mode?: VectorMode): Float32Array | null {
   try {
+    const family = vectorFamily(table);
+    if (!family) return null;
+    const storage = family.storage;
     const eligible = eligibleRowidsSql(db, table, querySpace, 'SELECT ?', [rowid], mode);
     const row = db.query<{ embedding: Uint8Array }, SQLQueryBindings[]>(`
-      SELECT ${VECTOR_SOURCES[table].vector} AS embedding FROM ${table}
-      WHERE rowid IN (${eligible.sql})`).get(...eligible.params as SQLQueryBindings[]);
+      SELECT ${storage.vector} AS embedding FROM ${storage.table}
+      WHERE ${storage.rowid} IN (${eligible.sql})`).get(...eligible.params as SQLQueryBindings[]);
     if (!row?.embedding) return null;
     const bytes = new Uint8Array(row.embedding);
     return new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / Float32Array.BYTES_PER_ELEMENT);
@@ -289,10 +317,30 @@ export interface MeaningUsability {
   usable: boolean; reason?: MeaningSkipReason; partial?: true; eligible: number; total: number;
 }
 
+/** Read-only, uncached, backend-neutral status population. No phantom provenance counts.
+ * null means unavailable (extension/table/sidecar missing), not a certified zero.
+ */
+export function vectorFamilyPopulation(db: Database, table: VectorTable, querySpace?: VectorSpace | string | null,
+  mode?: VectorMode): { total: number; eligible: number; produced: number; legacy: number; ineligible: number } | null {
+  if (!vectorFamily(table) || !vectorProvenanceAvailable(db)) return null;
+  try {
+    const physical = physicalVectorRowidsSql(table);
+    const total = db.query<{ n: number }, []>(`SELECT count(*) AS n FROM (${physical})`).get()!.n;
+    const ids = eligibleRowidsSql(db, table, querySpace, undefined, [], mode);
+    const eligible = db.query<{ n: number }, SQLQueryBindings[]>(`SELECT count(*) AS n FROM (${physical})
+      WHERE rowid IN (${ids.sql})`).get(...ids.params as SQLQueryBindings[])!.n;
+    const byBasis = new Map(db.query<{ basis: string; n: number }, [string]>(`SELECT p.basis,count(*) AS n
+      FROM (${physical}) v JOIN vector_provenance p ON p.vec_table=? AND p.vec_rowid=v.rowid GROUP BY p.basis`).all(table)
+      .map(row => [row.basis, row.n]));
+    return { total, eligible, produced: byBasis.get('produced') ?? 0, legacy: byBasis.get('legacy') ?? 0, ineligible: total - eligible };
+  } catch { return null; }
+}
+
 /** Caller runs this and its cut in the same read snapshot. No per-process space cache. */
 export function meaningUsable(db: Database, table: VectorTable, querySpace: VectorSpace | null): MeaningUsability {
   const refused = (reason: MeaningSkipReason): MeaningUsability => ({ usable: false, reason, eligible: 0, total: 0 });
-  if (!vectorProvenanceAvailable(db)) return refused('not_migrated');
+  const family = vectorFamily(table);
+  if (!family || !vectorProvenanceAvailable(db)) return refused('not_migrated');
   if (!querySpace) return refused('binding_not_admitted');
   if (vectorTableChecking(db, table)) return refused('checking');
   const declaration = db.query<TableSpaceRow, [string]>(
@@ -305,9 +353,10 @@ export function meaningUsable(db: Database, table: VectorTable, querySpace: Vect
   if (!declaration?.space_id && declaration?.legacy_label && declaration.legacy_label !== querySpace.label) return refused('space_mismatch');
   try {
     const ids = eligibleRowidsSql(db, table, querySpace);
-    const total = db.query<{ count: number }, []>(`SELECT count(*) AS count FROM ${table}`).get()?.count ?? 0;
+    const physical = physicalVectorRowidsSql(table);
+    const total = db.query<{ count: number }, []>(`SELECT count(*) AS count FROM (${physical})`).get()?.count ?? 0;
     const eligible = db.query<{ count: number }, SQLQueryBindings[]>(`
-      SELECT count(*) AS count FROM ${table} WHERE rowid IN (${ids.sql})`).get(...ids.params as SQLQueryBindings[])?.count ?? 0;
+      SELECT count(*) AS count FROM (${physical}) WHERE rowid IN (${ids.sql})`).get(...ids.params as SQLQueryBindings[])?.count ?? 0;
     const concreteRefusal = !!db.query<{ found: number }, [string, string]>(`
       SELECT 1 AS found FROM vector_legacy_verdicts WHERE vec_table=? AND space_id=? AND verdict='refused' LIMIT 1`).get(table, querySpace.spaceId);
     const reason: MeaningSkipReason = concreteRefusal ? 'legacy_refused' : 'checking';

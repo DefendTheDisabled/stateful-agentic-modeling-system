@@ -1,0 +1,373 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { initializeProjectDatabase } from '../../src/core/migrations.js';
+import * as schema from '../../src/core/schema.js';
+import { loadExtensions } from '../../src/core/database.js';
+import type { EmbeddingProvider } from '../../src/types.js';
+import { BLOB_FAMILY, createBlobFixture, enrollBlobFixture } from '../fixtures/cp106-blob-family.js';
+
+const spacePath = '../../src/embedding/vector-space.js', currencyPath = '../../src/lifecycle/vector-currency.js';
+const registryPath = '../../src/embedding/vector-family.js';
+const v: typeof import('../../src/embedding/vector-space.js') | null = await import(spacePath).catch(() => null);
+const c: typeof import('../../src/lifecycle/vector-currency.js') | null = await import(currencyPath).catch(() => null);
+const r: typeof import('../../src/embedding/vector-family.js') | null = await import(registryPath).catch(() => null);
+const GPU = { binding: 'webgpu/fp16', modelArtifactManifest: 'currency-model', tokenizerArtifactManifest: 'currency-tokenizer' };
+const CPU = { ...GPU, binding: 'cpu/q8' };
+const UNKNOWN = 'legacy-unknown@legacy';
+const unit = (cos = 1) => { const out = new Float32Array(768); out[0] = cos; out[1] = Math.sqrt(1 - cos * cos); return out; };
+const opened: Database[] = [];
+const noYield = async () => {};
+afterEach(() => { for (const db of opened.splice(0)) db.close(); });
+function contract() {
+  expect(v, 'vector-space feature contract; not an absent-import behavioral proof').not.toBeNull();
+  expect(c, 'currency job/audit feature contract').not.toBeNull();
+  expect(r, 'generic family feature contract').not.toBeNull();
+  expect(typeof c?.runVectorCurrencyJob).toBe('function');
+  return { v: v!, c: c!, r: r! };
+}
+function fixture() {
+  contract(); const db = new Database(':memory:'); opened.push(db);
+  db.exec('PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=OFF; PRAGMA trusted_schema=OFF');
+  expect(initializeProjectDatabase(db).migrationResult.success).toBe(true);
+  expect(loadExtensions(db).vecLoaded).toBe(true); schema.applyVecSchema(db);
+  return db;
+}
+function close(db: Database) { opened.splice(opened.indexOf(db), 1); db.close(); }
+class Provider implements EmbeddingProvider {
+  readonly dimensions = 768; readonly modelId = 'nomic-ai/nomic-embed-text-v1.5';
+  embeddingMode: 'gpu' | 'cpu_only' = 'gpu'; attribution = GPU;
+  scalarCalls: string[] = []; batchCalls: string[][] = [];
+  vector: Float32Array | null = unit();
+  beforeReturn?: (kind: 'scalar' | 'batch', texts: string[]) => void | Promise<void>;
+  async embedDocument(text: string) { return (await this.embedDocumentAttributed(text)).vector; }
+  async embedQuery() { return this.vector; }
+  async embedDocumentAttributed(text: string) {
+    this.scalarCalls.push(text); const vector = this.vector;
+    await this.beforeReturn?.('scalar', [text]);
+    return { vector, binding: this.attribution.binding, attribution: this.attribution };
+  }
+  async embedDocumentBatch(texts: string[]) { return [...(await this.embedDocumentBatchAttributed(texts)).vectors]; }
+  async embedDocumentBatchAttributed(texts: string[]) {
+    this.batchCalls.push([...texts]); const vectors = texts.map(() => this.vector);
+    await this.beforeReturn?.('batch', texts);
+    return { vectors, bindings: texts.map(() => this.attribution.binding), attributions: texts.map(() => this.attribution) };
+  }
+}
+function state(db: Database, text = 'state input', retired = false): number {
+  return Number(db.query(`INSERT INTO state_entries(entry_id,type,content,actor_type,embedding_status,invalid_at)
+    VALUES (?,'observation',?,'agent','complete',?)`).run(`currency:${crypto.randomUUID()}`, text, retired ? '2026-01-01T00:00:00Z' : null).lastInsertRowid);
+}
+function file(db: Database, text: string): number {
+  db.exec("INSERT OR IGNORE INTO project_file_manifest(id,file_path,file_hash,file_mtime,file_size) VALUES(1,'currency.md','hash',0,4)");
+  const index = db.query<{ n: number }, []>('SELECT count(*) AS n FROM project_files').get()!.n;
+  return Number(db.query(`INSERT INTO project_files(file_id,section_key,section_hash,chunk_index,chunk_content,embedding_status)
+    VALUES(1,?,'hash',?,?,'complete')`).run(`section-${index}`, index, text).lastInsertRowid);
+}
+function session(db: Database, text: string): number {
+  const index = db.query<{ n: number }, []>('SELECT count(*) AS n FROM session_message_embeddings').get()!.n;
+  const id = Number(db.query(`INSERT INTO session_message_embeddings(session_id,message_index,role,content_hash,embedding_status)
+    VALUES('currency-session',?,'user','hash','complete')`).run(index).lastInsertRowid);
+  db.query('INSERT INTO session_content_fts(rowid,session_id,message_id,chunk_index,content) VALUES (?,\'currency-session\',?,0,?)').run(id, index, text);
+  return id;
+}
+function legacy(db: Database, table: string, rowid: number, options: { physical?: boolean; cosine?: number; binding?: string | null; cohort?: string } = {}): number {
+  const storage = r!.vectorFamily(table)!.storage;
+  if (options.physical !== false) db.query(`INSERT INTO ${storage.table}(${storage.rowid},${storage.vector}) VALUES (?,?)`)
+    .run(rowid, new Uint8Array(unit(options.cosine).buffer));
+  return Number(db.query(`INSERT INTO vector_provenance(vec_table,vec_rowid,space_id,execution_binding,basis)
+    VALUES (?,?,?,?,'legacy')`).run(table, rowid, options.cohort ?? UNKNOWN, options.binding ?? null).lastInsertRowid);
+}
+function produced(db: Database, id: number, text: string, provider = new Provider()) {
+  expect(v!.storeVector(db, { table: 'vec_state_entries', rowid: id, sourceText: text, vector: unit(),
+    attribution: provider.attribution, path: 'scalar', replace: true, mode: provider.embeddingMode }).stored).toBe(true);
+}
+function row(db: Database, id: number) { return db.query<any, [number]>('SELECT content,embedding_status,invalid_at FROM state_entries WHERE id=?').get(id)!; }
+function provenance(db: Database, table: string, id: number) { return db.query<any, [string, number]>('SELECT * FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(table, id); }
+function verdict(db: Database, table = 'vec_project_files', cohort = UNKNOWN) {
+  return db.query<any, [string, string]>('SELECT * FROM vector_legacy_verdicts WHERE vec_table=? AND legacy_space_id=?').get(table, cohort);
+}
+
+describe('CP106 conditional audit and synchronous-disposal boundaries', () => {
+  test('stale produced and complete-without-provenance quarantine, while current control and primary text survive', async () => {
+    const { c } = contract(); const db = fixture(), stale = state(db, 'stale input'), missing = state(db, 'missing'), good = state(db, 'good');
+    for (const [id, text] of [[stale, 'stale input'], [missing, 'missing'], [good, 'good']] as const) produced(db, id, text);
+    db.query('UPDATE vector_provenance SET input_sha256=? WHERE vec_rowid=?').run(v!.inputFingerprint('different input'), stale);
+    db.query('DELETE FROM vector_provenance WHERE vec_rowid=?').run(missing);
+    db.query("INSERT INTO project_meta(key,value) VALUES ('vector_checking:vec_state_entries','true')").run();
+    expect(await c.auditVectorCurrency(db, 'vec_state_entries', { yield: noYield })).toEqual({ assessed: 2, findings: 1, quarantined: 1, missingProvenance: 1, queuedMissingProvenance: 1, interrupted: false });
+    expect(row(db, stale)).toMatchObject({ content: 'stale input', embedding_status: 'pending' });
+    expect(row(db, missing).embedding_status).toBe('pending'); expect(row(db, good).embedding_status).toBe('complete');
+    expect(db.query('SELECT rowid FROM vec_state_entries').all()).toEqual([{ rowid: good }]);
+    expect(db.query("SELECT value FROM project_meta WHERE key='vector_checking:vec_state_entries'").get()).toBeNull();
+  });
+
+  test('repair:false reports observed findings separately and performs no writes/transaction/flag clear', async () => {
+    const { c } = contract(); const db = fixture(), stale = state(db, 'stale'), missing = state(db, 'missing');
+    produced(db, stale, 'stale'); produced(db, missing, 'missing');
+    db.query('UPDATE vector_provenance SET input_sha256=? WHERE vec_rowid=?').run(v!.inputFingerprint('wrong'), stale);
+    db.query('DELETE FROM vector_provenance WHERE vec_rowid=?').run(missing);
+    db.exec("INSERT INTO project_meta(key,value) VALUES('vector_checking:vec_state_entries','true')");
+    const before = db.query<any, []>('SELECT total_changes() AS n').get().n;
+    const readOnly = new Proxy(db, { get(target, key) {
+      if (key === 'exec') return () => { throw new Error('readonly-audit write/transaction guard'); };
+      const value = Reflect.get(target, key, target); return typeof value === 'function' ? value.bind(target) : value;
+    } });
+    const result = await c.auditVectorCurrency(readOnly, 'vec_state_entries', { repair: false, yield: noYield });
+    expect(result).toEqual({ assessed: 1, findings: 1, quarantined: 0, missingProvenance: 1, queuedMissingProvenance: 0, interrupted: false });
+    expect(db.query<any, []>('SELECT total_changes() AS n').get().n).toBe(before);
+    expect(row(db, stale).embedding_status).toBe('complete'); expect(row(db, missing).embedding_status).toBe('complete');
+    expect(db.query<any, []>("SELECT value FROM project_meta WHERE key='vector_checking:vec_state_entries'").get().value).toBe('true');
+    // Confusable positive: this same instrument must detect the repair transaction.
+    await expect(c.auditVectorCurrency(readOnly, 'vec_state_entries', { yield: noYield })).rejects.toThrow('readonly-audit write/transaction guard');
+    expect((await c.auditVectorCurrency(db, 'vec_state_entries', { yield: noYield })).quarantined).toBe(1);
+  });
+
+  for (const leaveStale of [false, true]) test(`highest-PID A→B→A re-production is never an assessed-record update (leave newer stale=${leaveStale})`, async () => {
+    const { c } = contract(); const db = fixture(), id = state(db, 'A'); produced(db, id, 'A');
+    const oldPid = provenance(db, 'vec_state_entries', id).pid;
+    db.exec('DROP TRIGGER vp_state_content'); db.query('UPDATE state_entries SET content=? WHERE id=?').run('B', id);
+    const result = await c.auditVectorCurrency(db, 'vec_state_entries', { yield: noYield, beforeConditionalWrite: async () => {
+      produced(db, id, 'B'); db.query('UPDATE state_entries SET content=? WHERE id=?').run('A', id); produced(db, id, 'A');
+      if (leaveStale) db.query('UPDATE state_entries SET content=? WHERE id=?').run('B', id);
+    } });
+    expect(result.quarantined).toBe(0); expect(provenance(db, 'vec_state_entries', id).pid).toBeGreaterThan(oldPid);
+    expect(row(db, id).embedding_status).toBe('complete'); expect(db.query('SELECT rowid FROM vec_state_entries').all()).toEqual([{ rowid: id }]);
+    schema.installProvenanceTriggers(db);
+  });
+
+  test('generic BLOB audit uses owner quarantine and independently computed slice, not a fabricated source status', async () => {
+    const { c, r, v } = contract(); const db = fixture(); enrollBlobFixture(r); createBlobFixture(db); schema.installProvenanceTriggers(db);
+    expect(v.storeVector(db, { table: BLOB_FAMILY, rowid: 1, sourceText: v.vectorSourceRow(db, BLOB_FAMILY, 1)!.text,
+      attribution: GPU, vector: unit(), path: 'batch' }).stored).toBe(true);
+    db.exec("UPDATE fixture_vector_sets SET state='embedded'");
+    db.exec('DROP TRIGGER vp_fixture_source'); db.exec("UPDATE fixture_vector_sources SET content='A😀changed slice input'");
+    expect((await c.auditVectorCurrency(db, BLOB_FAMILY, { yield: noYield })).quarantined).toBe(1);
+    expect(db.query<any, []>('SELECT state FROM fixture_vector_sets').get().state).toBe('retry');
+    expect(db.query('SELECT * FROM fixture_blob_vectors').all()).toEqual([]);
+  });
+
+  test('checking is cleared only after uninterrupted audit with definitions restored', async () => {
+    const { c } = contract(); const db = fixture(), id = state(db, 'current'); produced(db, id, 'current');
+    db.exec("INSERT INTO project_meta(key,value) VALUES('vector_checking:vec_state_entries','true'); DROP TRIGGER vp_state_content");
+    await c.auditVectorCurrency(db, 'vec_state_entries', { yield: noYield });
+    expect(db.query<any, []>("SELECT value FROM project_meta WHERE key='vector_checking:vec_state_entries'").get().value).toBe('true');
+    schema.installProvenanceTriggers(db); const signal = new AbortController();
+    const interrupted = await c.auditVectorCurrency(db, 'vec_state_entries', { signal: signal.signal, yield: async () => { signal.abort(); } });
+    expect(interrupted.interrupted).toBe(true);
+    expect(db.query<any, []>("SELECT value FROM project_meta WHERE key='vector_checking:vec_state_entries'").get().value).toBe('true');
+    await c.auditVectorCurrency(db, 'vec_state_entries', { yield: noYield });
+    expect(db.query("SELECT 1 FROM project_meta WHERE key='vector_checking:vec_state_entries'").get()).toBeNull();
+  });
+
+  for (const boundary of ['before-write', 'yield', 'missing-yield'] as const) test(`audit stops all SQL after abort+close at ${boundary} await`, async () => {
+    const { c } = contract(); const db = fixture(), id = state(db, 'input'); produced(db, id, 'input');
+    if (boundary === 'before-write') db.query('UPDATE vector_provenance SET input_sha256=?').run(v!.inputFingerprint('wrong'));
+    if (boundary === 'missing-yield') db.exec('DELETE FROM vector_provenance');
+    const signal = new AbortController(), dispose = async () => { signal.abort(); close(db); };
+    const result = await c.auditVectorCurrency(db, 'vec_state_entries', { signal: signal.signal,
+      beforeConditionalWrite: boundary === 'before-write' ? dispose : undefined,
+      yield: boundary !== 'before-write' ? dispose : noYield });
+    expect(result.interrupted).toBe(true);
+  });
+
+  test('final completion recount notices work introduced across an audit await', async () => {
+    const { c } = contract(); const db = fixture(), id = state(db, 'already produced'); produced(db, id, 'already produced');
+    let once = false;
+    const result = await c.runVectorCurrencyJob(db, new Provider(), { yield: async () => {
+      if (!once) { once = true; legacy(db, 'vec_project_files', file(db, 'arrived during audit')); }
+    } });
+    expect(result).toMatchObject({ done: false, remainingCohorts: 1 });
+    expect(db.query("SELECT value FROM project_meta WHERE key='vector_job_completed_at'").get()).toBeNull();
+  });
+});
+
+describe('CP106 one-time state refresh, counters and resumability', () => {
+  test('refreshes current active modified-newest; retired legacy remains and terminal next start loads no model', async () => {
+    const { c } = contract(); const db = fixture(), p = new Provider();
+    const old = state(db, 'older'), recent = state(db, 'newer'), retired = state(db, 'retired', true);
+    for (const id of [old, recent, retired]) legacy(db, 'vec_state_entries', id);
+    db.query('UPDATE state_entries SET modified_at=? WHERE id=?').run('2026-01-01T00:00:00Z', old);
+    db.query('UPDATE state_entries SET modified_at=? WHERE id=?').run('2026-02-01T00:00:00Z', recent);
+    const result = await c.runVectorCurrencyJob(db, p, { batchSize: 1, yield: noYield });
+    expect(p.batchCalls.slice(0, 2)).toEqual([['newer'], ['older']]); expect(result).toMatchObject({ refreshed: 2, retiredLegacy: 1, currentLegacy: 0, done: true });
+    expect(provenance(db, 'vec_state_entries', retired).basis).toBe('legacy');
+    const again = new Provider(); expect((await c.runVectorCurrencyJob(db, again)).done).toBe(true);
+    expect(again.scalarCalls.length + again.batchCalls.length).toBe(0); expect(c.vectorCurrencyJobWork(db).eligible).toBe(0);
+    const receipt = JSON.parse(db.query<any, []>("SELECT value FROM project_meta WHERE key='vector_job_completed_at'").get().value);
+    expect(receipt).toMatchObject({ refreshed: 2, retiredLegacy: 1 });
+  });
+
+  for (const race of ['source-change', 'new-producer', 'retire'] as const) test(`refresh rechecks prepared input and exact legacy PID under lock: ${race}`, async () => {
+    const { c } = contract(); const db = fixture(), id = state(db, 'old input'); legacy(db, 'vec_state_entries', id); const p = new Provider();
+    const result = await c.runVectorCurrencyJob(db, p, { yield: noYield, maxBatches: 1, beforeRefreshCommit: async () => {
+      if (race === 'source-change') db.query('UPDATE state_entries SET content=? WHERE id=?').run('new input', id);
+      if (race === 'new-producer') produced(db, id, 'old input');
+      if (race === 'retire') db.query('UPDATE state_entries SET invalid_at=? WHERE id=?').run('2026-01-01T00:00:00Z', id);
+    } });
+    expect(result.refreshed).toBe(0); expect(result.skipped).toBe(1);
+    if (race === 'source-change') expect(row(db, id).content).toBe('new input');
+    if (race === 'new-producer') expect(provenance(db, 'vec_state_entries', id).basis).toBe('produced');
+    if (race === 'retire') expect(provenance(db, 'vec_state_entries', id).basis).toBe('legacy');
+  });
+
+  test('first embedding failure leaves old status/vector unchanged, then resumes with committed cumulative counts', async () => {
+    const { c } = contract(); const db = fixture(), id = state(db, 'resume'); const pid = legacy(db, 'vec_state_entries', id); const p = new Provider(); p.vector = null;
+    const failed = await c.runVectorCurrencyJob(db, p, { yield: noYield });
+    expect(failed).toMatchObject({ failed: 1, refreshed: 0, done: false });
+    expect(row(db, id).embedding_status).toBe('complete'); expect(provenance(db, 'vec_state_entries', id).pid).toBe(pid);
+    expect(db.query('SELECT rowid FROM vec_state_entries').all()).toHaveLength(1);
+    p.vector = unit(); expect((await c.runVectorCurrencyJob(db, p, { yield: noYield })).done).toBe(true);
+    expect(provenance(db, 'vec_state_entries', id).basis).toBe('produced');
+  });
+
+  test('refresh store failure rolls back status/vector/provenance and leaves the old compatible vector serving', async () => {
+    const { c, v } = contract(); const db = fixture(), id = state(db, 'refresh rollback'), p = new Provider();
+    const cohort = v.legacySpaceForBinding('webgpu/fp16')!;
+    const pid = legacy(db, 'vec_state_entries', id, { binding: 'webgpu/fp16', cohort: cohort.spaceId, cosine: 0.8 });
+    db.query(`INSERT INTO vector_legacy_provisional VALUES('vec_state_entries',?,?,'fixture',datetime('now'))`).run(cohort.spaceId, cohort.label);
+    db.exec("CREATE TRIGGER fixture_refuse_refresh BEFORE INSERT ON vector_provenance WHEN NEW.basis='produced' BEGIN SELECT RAISE(ABORT,'refresh fault'); END");
+    const result = await c.runVectorCurrencyJob(db, p, { yield: noYield });
+    expect(result).toMatchObject({ refreshed: 0, failed: 1, done: false });
+    expect(row(db, id).embedding_status).toBe('complete'); expect(provenance(db, 'vec_state_entries', id).pid).toBe(pid);
+    expect(v.getEligibleVector(db, 'vec_state_entries', id, v.spaceFromAttribution(GPU))![0]).toBeCloseTo(0.8, 5);
+    db.exec('DROP TRIGGER fixture_refuse_refresh');
+    expect((await c.runVectorCurrencyJob(db, p, { yield: noYield })).done).toBe(true);
+  });
+
+  test('two refresh jobs condition on the exact legacy PID and commit one replacement/counter', async () => {
+    const { c } = contract(); const db = fixture(), id = state(db, 'two refreshers'); legacy(db, 'vec_state_entries', id);
+    const gates: Array<() => void> = []; let arrivals = 0;
+    const hold = async () => { arrivals++; await new Promise<void>(resolve => gates.push(resolve)); };
+    const first = c.runVectorCurrencyJob(db, new Provider(), { yield: noYield, beforeRefreshCommit: hold });
+    const second = c.runVectorCurrencyJob(db, new Provider(), { yield: noYield, beforeRefreshCommit: hold });
+    while (arrivals < 2) await Promise.resolve(); gates[0](); const a = await first; gates[1](); const b = await second;
+    expect(a.refreshed + b.refreshed).toBe(1); expect(a.skipped + b.skipped).toBe(1);
+    expect(provenance(db, 'vec_state_entries', id).basis).toBe('produced');
+    expect(db.query<any, []>("SELECT value FROM project_meta WHERE key='vector_job_count:refreshed'").get().value).toBe('1');
+  });
+
+  test('CPU-only corpus refresh uses its own binding, never a GPU-produced replacement', async () => {
+    const { c } = contract(); const db = fixture(), id = state(db, 'cpu input'), p = new Provider(); p.embeddingMode = 'cpu_only'; p.attribution = CPU;
+    legacy(db, 'vec_state_entries', id, { binding: 'cpu/q8', cohort: v!.legacySpaceForBinding('cpu/q8')!.spaceId });
+    db.query('UPDATE vector_table_spaces SET legacy_label=? WHERE vec_table=?').run(v!.legacySpaceForBinding('cpu/q8')!.label, 'vec_state_entries');
+    expect((await c.runVectorCurrencyJob(db, p, { yield: noYield })).done).toBe(true);
+    expect(provenance(db, 'vec_state_entries', id).execution_binding).toBe('cpu/q8');
+    expect(v!.getEligibleVector(db, 'vec_state_entries', id, v!.spaceFromAttribution(CPU), 'cpu_only')).toEqual(unit());
+    expect(v!.getEligibleVector(db, 'vec_state_entries', id)).toBeNull();
+  });
+
+  for (const boundary of ['inference', 'refresh-hook', 'yield', 'probe', 'sample', 'verdict', 'audit-yield'] as const) test(`job abort+close after ${boundary} await performs no late counts/meta SQL`, async () => {
+    const { c } = contract(); const db = fixture(), p = new Provider(), signal = new AbortController();
+    if (['inference', 'refresh-hook', 'yield'].includes(boundary)) legacy(db, 'vec_state_entries', state(db, 'state input'));
+    else if (boundary === 'audit-yield') { const id = state(db, 'produced'); produced(db, id, 'produced'); }
+    else legacy(db, 'vec_project_files', file(db, 'sample input'));
+    const dispose = async () => { signal.abort(); close(db); };
+    p.beforeReturn = async kind => { if ((boundary === 'inference' && kind === 'batch') || (boundary === 'probe' && kind === 'scalar') || (boundary === 'sample' && kind === 'batch')) await dispose(); };
+    const result = await c.runVectorCurrencyJob(db, p, { signal: signal.signal,
+      beforeRefreshCommit: boundary === 'refresh-hook' ? dispose : undefined,
+      beforeVerdictCommit: boundary === 'verdict' ? dispose : undefined,
+      yield: boundary === 'yield' || boundary === 'audit-yield' ? dispose : noYield });
+    expect(result.interrupted).toBe(true); expect(result.done).toBe(false);
+  });
+});
+
+describe('CP106 unknown-only legacy checks and monotone publication', () => {
+  for (const [cosine, disposition] of [[0.99988, 'admitted'], [0.98, 'refused']] as const) test(`unknown physical precision control ${cosine} is ${disposition}, independent of 0.9999 reporting`, async () => {
+    const { c, v } = contract(); const db = fixture(), id = file(db, 'unknown input'); legacy(db, 'vec_project_files', id, { cosine }); const p = new Provider();
+    expect(v.getEligibleVector(db, 'vec_project_files', id, v.spaceFromAttribution(GPU))).toBeNull();
+    const result = await c.runVectorCurrencyJob(db, p, { yield: noYield });
+    const receipt = verdict(db), basis = JSON.parse(receipt.basis);
+    expect(receipt.verdict).toBe(disposition); expect(basis.sampleSize).toBe(1); expect(basis.below9999).toBe(1);
+    expect(basis.minimumCosine).toBeCloseTo(cosine, 5); expect(result.done).toBe(true);
+    expect(!!v.getEligibleVector(db, 'vec_project_files', id, v.spaceFromAttribution(GPU))).toBe(disposition === 'admitted');
+    expect(provenance(db, 'vec_project_files', id).basis).toBe('legacy');
+  });
+
+  test('known q8 cosine=1 is refused/queued without numerical admission; sentinel known binding cannot launder it', async () => {
+    const { c, v } = contract(); const db = fixture(), p = new Provider(), cohort = v.legacySpaceForBinding('cpu/q8')!.spaceId;
+    const known = file(db, 'known cpu sample would numerically pass'), unknownKnown = session(db, 'sentinel with known CPU binding');
+    legacy(db, 'vec_project_files', known, { cohort, binding: 'cpu/q8' }); legacy(db, 'vec_session_messages', unknownKnown, { binding: 'cpu/q8' });
+    expect(unit()[0] * unit()[0]).toBe(1); // the disallowed numeric arm would pass, not a threshold failure
+    const result = await c.runVectorCurrencyJob(db, p, { yield: noYield });
+    expect(result).toMatchObject({ refusedCohorts: 2, done: true }); expect(p.batchCalls).toEqual([]);
+    expect(verdict(db, 'vec_project_files', cohort).verdict).toBe('refused'); expect(verdict(db, 'vec_session_messages').verdict).toBe('refused');
+    expect(provenance(db, 'vec_session_messages', unknownKnown).execution_binding).toBe('cpu/q8');
+    // A contrary stored verdict is no authority for either recorded binding or label.
+    db.exec("UPDATE vector_legacy_verdicts SET verdict='admitted'");
+    expect(v.getEligibleVector(db, 'vec_project_files', known, v.spaceFromAttribution(GPU))).toBeNull();
+    expect(v.getEligibleVector(db, 'vec_session_messages', unknownKnown, v.spaceFromAttribution(GPU))).toBeNull();
+  });
+
+  for (const n of [0, 7, 250]) test(`sample physical rows only, 100 oldest +100 random without replacement: ${n} physical`, async () => {
+    const { c } = contract(); const db = fixture(), phantom = file(db, 'phantom'); legacy(db, 'vec_project_files', phantom, { physical: false });
+    for (let i = 0; i < n; i++) legacy(db, 'vec_project_files', file(db, `physical-${i}`));
+    const p = new Provider(); expect((await c.runVectorCurrencyJob(db, p, { yield: noYield })).done).toBe(true);
+    const texts = p.batchCalls.flat(); expect(texts).toHaveLength(Math.min(n, 200)); expect(new Set(texts).size).toBe(texts.length); expect(texts).not.toContain('phantom');
+    if (n >= 200) for (let i = 0; i < 100; i++) expect(texts).toContain(`physical-${i}`);
+    const basis = JSON.parse(verdict(db).basis); expect(basis.sampleSize).toBe(Math.min(n, 200));
+    if (!n) expect(basis.note).toBe('no physical vectors');
+  });
+
+  for (const race of ['new-cohort-row', 'new-producer', 'source-replacement'] as const) test(`sample publication rechecks snapshot/PID/input: ${race}`, async () => {
+    const { c } = contract(); const db = fixture(), id = file(db, 'sampled'); legacy(db, 'vec_project_files', id); const p = new Provider();
+    const result = await c.runVectorCurrencyJob(db, p, { yield: noYield, beforeVerdictCommit: async () => {
+      if (race === 'new-cohort-row') legacy(db, 'vec_project_files', file(db, 'arrived after sample'));
+      if (race === 'new-producer') expect(v!.storeVector(db, { table: 'vec_project_files', rowid: id, sourceText: 'sampled', vector: unit(), attribution: GPU, path: 'scalar', replace: true }).stored).toBe(true);
+      if (race === 'source-replacement') { db.query("UPDATE project_files SET chunk_content='new sampled text' WHERE id=?").run(id);
+        db.query(`INSERT INTO vector_provenance(vec_table,vec_rowid,space_id,basis) VALUES('vec_project_files',?,?,'legacy')`).run(id, UNKNOWN); }
+    } });
+    expect(verdict(db)).toBeNull(); expect(result.skipped).toBe(1);
+    expect(result.done).toBe(race === 'new-producer');
+  });
+
+  for (const order of ['pass-first', 'fail-first'] as const) test(`two actual jobs converge on refusal in ${order} order; ordinary resume never re-admits`, async () => {
+    const { c } = contract(); const db = fixture(), id = file(db, 'shared sample'); legacy(db, 'vec_project_files', id);
+    const pass = new Provider(), fail = new Provider(); fail.vector = unit(0.98);
+    const gates: Array<() => void> = []; let arrivals = 0;
+    const hold = async () => { arrivals++; await new Promise<void>(resolve => gates.push(resolve)); };
+    const passing = c.runVectorCurrencyJob(db, pass, { yield: noYield, beforeVerdictCommit: hold });
+    const failing = c.runVectorCurrencyJob(db, fail, { yield: noYield, beforeVerdictCommit: hold });
+    while (arrivals < 2) await Promise.resolve();
+    gates[order === 'pass-first' ? 0 : 1](); await (order === 'pass-first' ? passing : failing);
+    gates[order === 'pass-first' ? 1 : 0](); await (order === 'pass-first' ? failing : passing);
+    expect(verdict(db).verdict).toBe('refused');
+    db.query("DELETE FROM vector_provenance WHERE vec_table='vec_project_files'").run();
+    db.query(`INSERT INTO vector_provenance(vec_table,vec_rowid,space_id,basis) VALUES('vec_project_files',?,?,'legacy')`).run(id, UNKNOWN);
+    await c.runVectorCurrencyJob(db, new Provider(), { yield: noYield }); expect(verdict(db).verdict).toBe('refused');
+    expect(c.publishLegacyVerdict(db, 'vec_project_files', UNKNOWN, v!.spaceFromAttribution(GPU)!, {
+      verdict: 'admitted', sampleSize: 1, minimumCosine: 1, below9999: 0, failingPid: null, basis: 'passing after correction is not reassessment authority' })).toBe(false);
+  });
+
+  test('same-count nonsampled replacement is caught by monotonically increasing cohort PID, not sampled-row luck', async () => {
+    const { c } = contract(); const db = fixture();
+    for (let i = 0; i < 250; i++) legacy(db, 'vec_project_files', file(db, `counter-${i}`));
+    const p = new Provider();
+    const result = await c.runVectorCurrencyJob(db, p, { yield: noYield, beforeVerdictCommit: async () => {
+      const sampled = new Set(p.batchCalls.flat());
+      const unsampled = db.query<any, []>(`SELECT p.pid,f.chunk_content FROM vector_provenance p JOIN project_files f ON f.id=p.vec_rowid
+        WHERE p.vec_table='vec_project_files' ORDER BY p.pid`).all().find(row => !sampled.has(row.chunk_content));
+      expect(unsampled).toBeDefined(); db.query('DELETE FROM vector_provenance WHERE pid=?').run(unsampled.pid);
+      legacy(db, 'vec_project_files', file(db, 'counter-new'));
+    } });
+    expect(result).toMatchObject({ skipped: 1, done: false, remainingCohorts: 1 }); expect(verdict(db)).toBeNull();
+  });
+
+  test('refusal cannot publish for a retired failing PID, whereas the live exact failing record can', () => {
+    const { c, v } = contract(); const db = fixture(), id = file(db, 'old failing sample'), pid = legacy(db, 'vec_project_files', id);
+    const check = { verdict: 'refused' as const, sampleSize: 1, minimumCosine: 0.98, below9999: 1, failingPid: pid, basis: 'fixture failure' };
+    db.query('DELETE FROM vector_provenance WHERE pid=?').run(pid);
+    const newPid = Number(db.query(`INSERT INTO vector_provenance(vec_table,vec_rowid,space_id,basis) VALUES('vec_project_files',?,?,'legacy')`).run(id, UNKNOWN).lastInsertRowid);
+    expect(c.publishLegacyVerdict(db, 'vec_project_files', UNKNOWN, v.spaceFromAttribution(GPU)!, check)).toBe(false);
+    expect(verdict(db)).toBeNull();
+    expect(c.publishLegacyVerdict(db, 'vec_project_files', UNKNOWN, v.spaceFromAttribution(GPU)!, { ...check, failingPid: newPid })).toBe(true);
+    expect(verdict(db).verdict).toBe('refused');
+  });
+
+  test('static foreign-label work is reported, not silently declared complete or dispatched', async () => {
+    const { c, v } = contract(); const db = fixture(), id = state(db, 'foreign state'), p = new Provider();
+    legacy(db, 'vec_state_entries', id, { binding: 'cpu/q8', cohort: v.legacySpaceForBinding('cpu/q8')!.spaceId });
+    db.query('UPDATE vector_table_spaces SET legacy_label=? WHERE vec_table=?').run(v.legacySpaceForBinding('cpu/q8')!.label, 'vec_state_entries');
+    expect(c.vectorCurrencyJobWork(db)).toMatchObject({ currentLegacy: 1, eligible: 0 });
+    expect((await c.runVectorCurrencyJob(db, p, { yield: noYield })).done).toBe(false); expect(p.scalarCalls.concat(p.batchCalls.flat())).toEqual([]);
+  });
+});

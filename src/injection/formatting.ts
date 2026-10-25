@@ -39,7 +39,21 @@ export function formatTaskSection(lines: readonly string[] | undefined): string 
 }
 
 /** Occurrence counts a render accumulates for the start's metadata (H-stale, §3.2). */
-export interface CitationStats { citations: number; ids: Set<string>; by_state: Partial<Record<CitedCurrencyState, number>> }
+export interface CitationStats {
+  citations: number; ids: Set<string>; by_state: Partial<Record<CitedCurrencyState, number>>;
+  /**
+   * CP-stm-104 §3.6: when present, the (unit, field, cited) triples of held units' redirects are appended here —
+   * citations of a superseded, merged, replaced or retired entry that is not the unit's own predecessor or merged into
+   * it. Recent changes lines are not units and add none. Stored entry IDs (`<uuid>:<n>`); may repeat across renders.
+   */
+  redirects?: Array<StalePointerPair>;
+}
+
+/** CP-stm-104: one held unit's citation of a replaced entry: [unit entry ID, field, cited entry ID]. */
+export type StalePointerPair = [string, 'content' | 'summary', string];
+
+/** CP-stm-104 §3.4: the cited-entry states a stale-pointer pair records (CP-100's redirect states with a state class). */
+export const STALE_POINTER_STATES: ReadonlySet<CitedCurrencyState> = new Set(['superseded', 'merged', 'replaced', 'retired']);
 
 const citationPatterns = new Map<string, RegExp>();
 function citationPattern(project: string, uuid: string | null): RegExp {
@@ -62,7 +76,7 @@ export function citedNumbers(text: string, project: string, uuid: string | null)
  */
 export function currencyCue(
   text: string, unit: string | null, skip: ReadonlySet<string>, recent: boolean,
-  currency: SnapshotCurrency, project: string, stats?: CitationStats,
+  currency: SnapshotCurrency, project: string, stats?: CitationStats, redirectNumbers?: string[],
 ): string | null {
   if (!currency.checked) return null;
   const redirects: string[] = [], earlier: string[] = [], mergedIn: string[] = [];
@@ -83,8 +97,12 @@ export function currencyCue(
     const successorNumber = successor?.split(':').at(-1) ?? null;
     if (!recent && unit !== null && successorNumber === unit && resolved.state === 'superseded') earlier.push(id);
     else if (!recent && unit !== null && successorNumber === unit && resolved.state === 'merged') mergedIn.push(id);
-    else redirects.push(`${id} → ${(resolved.state === 'superseded' || resolved.state === 'merged') && successor
-      ? displayEntryId(successor, project) : CURRENCY_STATE_WORDS[resolved.state as keyof typeof CURRENCY_STATE_WORDS]}`);
+    else {
+      redirects.push(`${id} → ${(resolved.state === 'superseded' || resolved.state === 'merged') && successor
+        ? displayEntryId(successor, project) : CURRENCY_STATE_WORDS[resolved.state as keyof typeof CURRENCY_STATE_WORDS]}`);
+      // CP-stm-104: a held unit's redirect with a state class, for the start sample's stale_pointers.
+      if (redirectNumbers && !recent && unit !== null && STALE_POINTER_STATES.has(resolved.state)) redirectNumbers.push(number);
+    }
   }
   const tail: string[] = [];
   if (earlier.length) tail.push(`${earlier.length > 1 ? 'earlier versions' : 'earlier version'} of this entry: ${earlier.join(', ')}`);
@@ -99,17 +117,20 @@ const entryNumber = (entryId: string): string => entryId.split(':').at(-1)!;
  * A unit's cue and counts depend only on its covered text and exclusions, which are fixed per unit and form within one
  * selection; the planner renders each section many times, so results are kept per selection's currency object.
  */
-const cueCache = new WeakMap<SnapshotCurrency, Map<string, { cue: string | null; stats: CitationStats }>>();
+const cueCache = new WeakMap<SnapshotCurrency, Map<string, { cue: string | null; stats: CitationStats; redirects: string[] }>>();
+/** CP-stm-104: which unit a cue belongs to, for its redirect triples; `field` decides which stored field cited each number. */
+interface CueUnit { id: string; field: (number: string) => 'content' | 'summary' }
 function unitCue(
   key: string, text: () => string, unit: string | null, skip: ReadonlySet<string>, recent: boolean,
-  currency: SnapshotCurrency, project: string, stats?: CitationStats,
+  currency: SnapshotCurrency, project: string, stats?: CitationStats, owner?: CueUnit,
 ): string | null {
   let cache = cueCache.get(currency);
   if (!cache) { cache = new Map(); cueCache.set(currency, cache); }
   let hit = cache.get(key);
   if (!hit) {
     const own: CitationStats = { citations: 0, ids: new Set(), by_state: {} };
-    hit = { cue: currencyCue(text(), unit, skip, recent, currency, project, own), stats: own };
+    const redirects: string[] = [];
+    hit = { cue: currencyCue(text(), unit, skip, recent, currency, project, own, redirects), stats: own, redirects };
     cache.set(key, hit);
   }
   if (stats) {
@@ -117,6 +138,10 @@ function unitCue(
     for (const id of hit.stats.ids) stats.ids.add(id);
     for (const [state, count] of Object.entries(hit.stats.by_state) as Array<[CitedCurrencyState, number]>) {
       stats.by_state[state] = (stats.by_state[state] ?? 0) + count;
+    }
+    if (stats.redirects && owner) {
+      const prefix = owner.id.slice(0, owner.id.lastIndexOf(':') + 1);
+      for (const number of hit.redirects) stats.redirects.push([owner.id, owner.field(number), `${prefix}${number}`]);
     }
   }
   return hit.cue;
@@ -407,16 +432,27 @@ function snapshotSectionBuilders(state: InjectionState, stats?: CitationStats): 
   const project = meta.project_name;
   const full = new Map(fullEntries(state).map(entry => [entry.entry_id, entry]));
   const currency = plan.currency;
-  const cue = (key: string, text: () => string, unit: string | null, skip: ReadonlySet<string> = new Set(), recent = false): string | null =>
-    currency ? unitCue(key, text, unit, skip, recent, currency, project, stats) : null;
+  const cue = (key: string, text: () => string, unit: string | null, skip: ReadonlySet<string> = new Set(), recent = false, owner?: CueUnit): string | null =>
+    currency ? unitCue(key, text, unit, skip, recent, currency, project, stats, owner) : null;
+  // CP-stm-104: a full unit's citation sits in its content unless only its generated Summary line carries it.
+  // A full unit's covered text is its content plus, for an unsettled entry only, a generated Summary line; so without
+  // that line every citation is in the content, and the content is scanned at most once per unit otherwise (G-PERF).
+  const fullOwner = (entry: InjectionEntry): CueUnit => {
+    let inContent: Set<string> | null = null;
+    const summaryLine = generatedSummaryLine(entry) !== null;
+    return { id: entry.entry_id,
+      field: number => !summaryLine || (inContent ??= new Set(currency ? citedNumbers(entry.content, project, currency.uuid) : [])).has(number)
+        ? 'content' : 'summary' };
+  };
   const fullCue = (entry: InjectionEntry): string[] => {
-    const line = cue(`full:${entry.entry_id}`, () => fullEntryCoveredText(entry), entryNumber(entry.entry_id));
+    const line = cue(`full:${entry.entry_id}`, () => fullEntryCoveredText(entry), entryNumber(entry.entry_id), undefined, false, fullOwner(entry));
     return line ? [line] : [];
   };
   const representation = (item: SnapshotRepresentation, before: string[] = []): string => {
     if (item.kind === 'summary') {
       const line = formatListedEntry(item.entry, project);
-      const marked = cue(`summary:${line}`, () => line, entryNumber(item.entry.entry_id));
+      const marked = cue(`summary:${line}`, () => line, entryNumber(item.entry.entry_id), undefined, false,
+        { id: item.entry.entry_id, field: () => 'summary' });
       return [line, ...before, ...(marked ? [`  ${marked}`] : [])].join('\n');
     }
     const entry = full.get(item.entry_id)!;
@@ -437,7 +473,7 @@ function snapshotSectionBuilders(state: InjectionState, stats?: CitationStats): 
       const entry = full.get(limit.entry_id)!;
       // A limit's own Source check lines already state their sources' replacements (§3.1 exclusion).
       const skip = new Set(limit.source_checks.flatMap(line => currency ? citedNumbers(line, project, currency.uuid) : []));
-      const marked = cue(`limit:${entry.entry_id}:${[...skip].join(',')}`, () => fullEntryCoveredText(entry), entryNumber(entry.entry_id), skip);
+      const marked = cue(`limit:${entry.entry_id}:${[...skip].join(',')}`, () => fullEntryCoveredText(entry), entryNumber(entry.entry_id), skip, false, fullOwner(entry));
       parts.push(formatFullEntry(entry, project, { limit: { origin: limit.origin },
         after: [...limit.source_checks, ...(marked ? [marked] : [])] }));
     }
@@ -508,9 +544,31 @@ export function heldSectionLength(state: InjectionState, key: HeldSection): numb
 
 /** CP-stm-100 §3.2: the marked occurrences in the held sections as this plan renders them (H-stale metadata). */
 export function heldCitationStats(state: InjectionState): NonNullable<InjectionState['metadata']['held_cited_not_current']> {
-  const stats: CitationStats = { citations: 0, ids: new Set(), by_state: {} };
+  return heldCitations(state).stats;
+}
+
+/**
+ * CP-stm-100 §3.2 with CP-stm-104 §3.6: the H-stale counts and, from the same single render of the held sections, the
+ * held units' redirect triples — deduplicated, sorted by unit then cited number. Counts are unchanged by the triples.
+ */
+export function heldCitations(state: InjectionState): {
+  stats: NonNullable<InjectionState['metadata']['held_cited_not_current']>; redirects: StalePointerPair[];
+} {
+  const stats: CitationStats = { citations: 0, ids: new Set(), by_state: {}, redirects: [] };
   for (const part of snapshotSectionBuilders(state, stats)) if ((HELD_SECTIONS as readonly string[]).includes(part.key)) part.text();
-  return { citations: stats.citations, entries: stats.ids.size, by_state: stats.by_state, checked: state.snapshot?.currency?.checked ?? false };
+  return {
+    stats: { citations: stats.citations, entries: stats.ids.size, by_state: stats.by_state, checked: state.snapshot?.currency?.checked ?? false },
+    redirects: sortStalePointers(stats.redirects!),
+  };
+}
+
+const trailingNumber = (id: string): number => Number(id.slice(id.lastIndexOf(':') + 1));
+/** CP-stm-104: one entry per (unit, field, cited); sorted by unit number, then cited number, then field. */
+export function sortStalePointers(pairs: readonly StalePointerPair[]): StalePointerPair[] {
+  const seen = new Map<string, StalePointerPair>();
+  for (const pair of pairs) seen.set(pair.join('\u0000'), pair);
+  return [...seen.values()].sort((a, b) => trailingNumber(a[0]) - trailingNumber(b[0]) || a[0].localeCompare(b[0])
+    || trailingNumber(a[2]) - trailingNumber(b[2]) || a[2].localeCompare(b[2]) || a[1].localeCompare(b[1]));
 }
 
 const SHORTENED_LABELS: Record<'backbone' | 'collaborators' | 'pins', [string, string]> = {

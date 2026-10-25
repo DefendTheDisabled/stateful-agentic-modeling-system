@@ -3,12 +3,13 @@ import type { Database } from 'bun:sqlite';
 import type { EmbeddingProvider } from '../types.js';
 import { ENTRY_TYPES } from '../types.js';
 import { EMBEDDING_BATCH_SIZE } from '../constants.js';
-import { ATTRIBUTABLE_VEC_TABLES, VECTOR_SOURCES } from '../core/schema.js';
+import { missingProvenanceTriggers } from '../core/schema.js';
+import { vectorFamily, vectorFamilies, vectorFamilySourcesPresent } from '../embedding/vector-family.js';
 import { embedDocumentAttributed, embedDocumentBatchAttributed } from '../write/embedding.js';
 import { cosineSimilarity } from '../utils/math.js';
 import { prepareDocumentInput } from '../embedding/text-preparation.js';
 import {
-  admittedBindings, canStoreInto, inputFingerprint, registerVectorSpace, spaceFromAttribution,
+  admittedBindings, bindingMatchesSpace, canStoreInto, inputFingerprint, registerVectorSpace, spaceFromAttribution,
   storeVector, tableActiveSpace, validNormalizedVector, vectorProvenanceAvailable, vectorSourceRow,
   type VectorAttribution, type VectorMode, type VectorSpace, type VectorTable,
 } from '../embedding/vector-space.js';
@@ -25,16 +26,32 @@ function meta(db: Database, key: string, value: string): void {
 }
 
 function transaction<T>(db: Database, run: () => T): T {
-  // May be called under maintenance's transaction, so don't take ownership of BEGIN/COMMIT.
-  db.exec('SAVEPOINT vector_currency');
-  try { const result = run(); db.exec('RELEASE vector_currency'); return result; }
-  catch (error) { db.exec('ROLLBACK TO vector_currency'); db.exec('RELEASE vector_currency'); throw error; }
+  // Recheck under the writer lock. Under maintenance preserve the caller's transaction.
+  const nested = db.inTransaction;
+  db.exec(nested ? 'SAVEPOINT vector_currency' : 'BEGIN IMMEDIATE');
+  try { const result = run(); db.exec(nested ? 'RELEASE vector_currency' : 'COMMIT'); return result; }
+  catch (error) {
+    if (nested) db.exec('ROLLBACK TO vector_currency; RELEASE vector_currency');
+    else db.exec('ROLLBACK');
+    throw error;
+  }
 }
 
 interface ProducedRow { pid: number; vec_rowid: number; input_sha256: string; space_id: string }
-export interface CurrencyAuditResult { assessed: number; quarantined: number; missingProvenance: number; interrupted: boolean }
+export interface CurrencyAuditResult {
+  assessed: number;
+  /** Produced preimage findings, including ones a newer producer owns before repair. */
+  findings: number;
+  quarantined: number;
+  /** Observed complete source rows lacking provenance; not a claim they were repaired. */
+  missingProvenance: number;
+  queuedMissingProvenance: number;
+  interrupted: boolean;
+}
 export interface CurrencyAuditOptions {
   signal?: AbortSignal; sliceSize?: number; yield?: () => Promise<void>;
+  /** False is a strictly read-only check: no transactions, status writes or flag clearing. */
+  repair?: boolean;
   /** Injected by race tests; no content or fingerprint is exposed. */
   beforeConditionalWrite?: (row: { pid: number; rowid: number }) => Promise<void>;
 }
@@ -45,16 +62,18 @@ export interface CurrencyAuditOptions {
  */
 export async function auditVectorCurrency(db: Database, table: VectorTable,
   options: CurrencyAuditOptions = {}): Promise<CurrencyAuditResult> {
-  const result: CurrencyAuditResult = { assessed: 0, quarantined: 0, missingProvenance: 0, interrupted: false };
-  if (!vectorProvenanceAvailable(db)) return result;
+  const result: CurrencyAuditResult = { assessed: 0, findings: 0, quarantined: 0, missingProvenance: 0, queuedMissingProvenance: 0, interrupted: false };
+  const stopped = () => { if (!options.signal?.aborted) return false; result.interrupted = true; return true; };
+  if (stopped() || !vectorProvenanceAvailable(db)) return result;
+  const family = vectorFamily(table);
+  if (!family || !vectorFamilySourcesPresent(db, family)) return result;
   const size = Math.max(1, Math.min(512, options.sliceSize ?? 128));
-  const source = VECTOR_SOURCES[table];
   const maximum = db.query<{ pid: number | null }, [string]>(
     "SELECT MAX(pid) AS pid FROM vector_provenance WHERE vec_table=? AND basis='produced'",
   ).get(table)?.pid ?? 0;
   let cursor = 0;
   while (cursor < maximum) {
-    if (options.signal?.aborted) { result.interrupted = true; break; }
+    if (stopped()) return result;
     const rows = db.query<ProducedRow, [string, number, number, number]>(`
       SELECT pid,vec_rowid,input_sha256,space_id FROM vector_provenance
       WHERE vec_table=? AND basis='produced' AND pid>? AND pid<=? ORDER BY pid LIMIT ?`).all(table, cursor, maximum, size);
@@ -62,50 +81,59 @@ export async function auditVectorCurrency(db: Database, table: VectorTable,
     for (const row of rows) {
       cursor = row.pid; result.assessed++;
       const current = vectorSourceRow(db, table, row.vec_rowid);
-      const stale = !current || row.space_id !== tableActiveSpace(db, table)
+      const stale = !current || current.current === false || current.status !== 'complete' || row.space_id !== tableActiveSpace(db, table)
         || row.input_sha256 !== inputFingerprint(current.text);
       if (!stale) continue;
+      result.findings++;
+      if (options.repair === false) continue;
       await options.beforeConditionalWrite?.({ pid: row.pid, rowid: row.vec_rowid });
-      if (options.signal?.aborted) { result.interrupted = true; break; }
+      if (stopped()) return result;
       transaction(db, () => {
         const after = vectorSourceRow(db, table, row.vec_rowid);
-        if (after && row.space_id === tableActiveSpace(db, table)
+        if (after && after.current !== false && after.status === 'complete' && row.space_id === tableActiveSpace(db, table)
           && row.input_sha256 === inputFingerprint(after.text)) return;
         const removed = db.query(`DELETE FROM vector_provenance
           WHERE pid=? AND input_sha256=? AND vec_table=? AND basis='produced'`).run(row.pid, row.input_sha256, table);
         if (!removed.changes) return; // A-to-B-to-A/new PID: a newer producer owns the row.
-        db.query(`UPDATE ${source.table} SET embedding_status='pending' WHERE id=?`).run(row.vec_rowid);
-        try { db.query(`DELETE FROM ${table} WHERE rowid=?`).run(row.vec_rowid); } catch { /* absent vec0: provenance still quarantines it */ }
+        family.markPending(db, row.vec_rowid);
+        try { family.deleteVector(db, row.vec_rowid); } catch { /* absent vec0: provenance still quarantines it */ }
         result.quarantined++;
       });
     }
     await (options.yield ?? pause)();
+    if (stopped()) return result;
   }
   if (result.interrupted) return result;
   // A complete row without provenance is an older writer's result, not a trusted vector.
   let sourceCursor = 0;
-  const sourceMaximum = db.query<{ id: number | null }, []>(`SELECT MAX(id) AS id FROM ${source.table}`).get()?.id ?? 0;
+  const sourceMaximum = db.query<{ id: number | null }, []>(`SELECT MAX(rowid) AS id FROM (${family.sourceRowidsSql})`).get()?.id ?? 0;
   while (!result.interrupted && sourceCursor < sourceMaximum) {
-    if (options.signal?.aborted) { result.interrupted = true; break; }
+    if (stopped()) return result;
     const rows = db.query<{ id: number }, [string, number, number, number]>(`
-      SELECT s.id FROM ${source.table} s LEFT JOIN vector_provenance p ON p.vec_table=? AND p.vec_rowid=s.id
-      WHERE s.id>? AND s.id<=? AND s.embedding_status='complete' AND p.pid IS NULL ORDER BY s.id LIMIT ?`)
+      SELECT s.rowid AS id FROM (${family.sourceRowidsSql}) s LEFT JOIN vector_provenance p ON p.vec_table=? AND p.vec_rowid=s.rowid
+      WHERE s.rowid>? AND s.rowid<=? AND s.status='complete' AND p.pid IS NULL ORDER BY s.rowid LIMIT ?`)
       .all(table, sourceCursor, sourceMaximum, size);
     if (!rows.length) break;
-    transaction(db, () => {
+    const inspect = () => {
       for (const { id } of rows) {
         sourceCursor = id;
-        const changed = db.query(`UPDATE ${source.table} SET embedding_status='pending'
-          WHERE id=? AND embedding_status='complete' AND NOT EXISTS (
-            SELECT 1 FROM vector_provenance WHERE vec_table=? AND vec_rowid=?)`).run(id, table, id);
-        if (!changed.changes) continue;
-        try { db.query(`DELETE FROM ${table} WHERE rowid=?`).run(id); } catch { /* provenance absence is already a fence */ }
+        const current = vectorSourceRow(db, table, id);
+        if (!current || current.status !== 'complete' || db.query('SELECT 1 FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(table, id)) continue;
         result.missingProvenance++;
+        if (options.repair === false) continue;
+        family.markPending(db, id);
+        try { family.deleteVector(db, id); } catch { /* provenance absence is already a fence */ }
+        result.queuedMissingProvenance++;
       }
-    });
+    };
+    if (options.repair === false) inspect(); else transaction(db, inspect);
     await (options.yield ?? pause)();
+    if (stopped()) return result;
   }
-  if (!result.interrupted) db.query('DELETE FROM project_meta WHERE key=?').run(`vector_checking:${table}`);
+  if (stopped()) return result;
+  if (options.repair !== false && !missingProvenanceTriggers(db).some(trigger => trigger.table === table)) {
+    db.query('DELETE FROM project_meta WHERE key=?').run(`vector_checking:${table}`);
+  }
   return result;
 }
 
@@ -118,32 +146,54 @@ export interface LegacyCheckResult {
 
 /** Refusal dominates passing jobs in either commit order while its exact failing record lives. */
 export function publishLegacyVerdict(db: Database, table: VectorTable, cohort: string, space: VectorSpace,
-  check: LegacyCheckResult): boolean {
+  check: LegacyCheckResult, current?: () => boolean): boolean {
   return transaction(db, () => {
+    if (!vectorFamily(table) || (current && !current())) return false;
+    if (check.verdict === 'admitted' && incompatibleLegacyPid(db, table, cohort, space) !== null) return false;
     registerVectorSpace(db, space);
     if (check.verdict === 'refused') {
       if (check.failingPid === null || !db.query(`SELECT 1 FROM vector_provenance
         WHERE pid=? AND vec_table=? AND space_id=? AND basis='legacy'`).get(check.failingPid, table, cohort)) return false;
-      db.query(`INSERT INTO vector_legacy_verdicts
+      const written = db.query(`INSERT INTO vector_legacy_verdicts
         (vec_table,legacy_space_id,space_id,verdict,failing_pid,basis,decided_at)
         VALUES (?,?,?,'refused',?,?,datetime('now'))
         ON CONFLICT(vec_table,legacy_space_id,space_id) DO UPDATE SET
           verdict='refused',failing_pid=excluded.failing_pid,basis=excluded.basis,decided_at=excluded.decided_at`)
         .run(table, cohort, space.spaceId, check.failingPid, check.basis);
+      return written.changes > 0;
     } else {
       // No ordinary job can erase a refusal, including after later corrective writes.
-      db.query(`INSERT INTO vector_legacy_verdicts
+      const written = db.query(`INSERT INTO vector_legacy_verdicts
         (vec_table,legacy_space_id,space_id,verdict,failing_pid,basis,decided_at)
         VALUES (?,?,?,'admitted',NULL,?,datetime('now'))
         ON CONFLICT(vec_table,legacy_space_id,space_id) DO NOTHING`).run(table, cohort, space.spaceId, check.basis);
+      return written.changes > 0;
     }
-    return true;
   });
 }
 
+/** Known binding/label information outranks any numeric sample, including on a sentinel row. */
+function incompatibleLegacyPid(db: Database, table: string, cohort: string, space: VectorSpace): number | null {
+  const compatible = admittedBindings('gpu').concat(admittedBindings('cpu_only')).filter(binding => bindingMatchesSpace(binding, space));
+  return db.query<{ pid: number }, [string, string, string, string]>(`SELECT p.pid FROM vector_provenance p
+    JOIN vector_spaces s ON s.space_id=p.space_id WHERE p.vec_table=? AND p.space_id=? AND p.basis='legacy'
+    AND ((s.kind='legacy-known' AND s.label IS NOT ?) OR
+      (p.execution_binding IS NOT NULL AND p.execution_binding NOT IN (SELECT value FROM json_each(?))))
+    ORDER BY p.pid LIMIT 1`).get(table, cohort, space.label, JSON.stringify(compatible))?.pid ?? null;
+}
+
+function cohortSnapshot(db: Database, table: VectorTable, cohort: string): string {
+  const storage = vectorFamily(table)!.storage;
+  return JSON.stringify(db.query(`SELECT count(*) AS n,max(p.pid) AS high,
+    count(v.${storage.rowid}) AS physical,max(CASE WHEN v.${storage.rowid} IS NOT NULL THEN p.pid END) AS physicalHigh
+    FROM vector_provenance p LEFT JOIN ${storage.table} v ON v.${storage.rowid}=p.vec_rowid
+    WHERE p.vec_table=? AND p.space_id=? AND p.basis='legacy'`).get(table, cohort));
+}
+
 function samples(db: Database, table: VectorTable, cohort: string): SampleRow[] {
-  const projection = `SELECT p.pid,p.vec_rowid,v.${VECTOR_SOURCES[table].vector} AS embedding
-    FROM vector_provenance p JOIN ${table} v ON v.rowid=p.vec_rowid
+  const storage = vectorFamily(table)!.storage;
+  const projection = `SELECT p.pid,p.vec_rowid,v.${storage.vector} AS embedding
+    FROM vector_provenance p JOIN ${storage.table} v ON v.${storage.rowid}=p.vec_rowid
     WHERE p.vec_table=? AND p.space_id=? AND p.basis='legacy'`;
   const oldest = db.query<SampleRow, [string, string]>(`${projection} ORDER BY p.vec_rowid LIMIT 100`).all(table, cohort);
   const random = db.query<SampleRow, [string, string, string]>(`${projection}
@@ -170,27 +220,40 @@ export interface VectorJobOptions {
   signal?: AbortSignal; batchSize?: number; yield?: () => Promise<void>; maxBatches?: number;
   /** Deterministic race injection at the inference/commit boundary. */
   beforeRefreshCommit?: (row: { id: number; pid: number }) => Promise<void>;
+  /** Race seam after inference and before the short verdict transaction. */
+  beforeVerdictCommit?: (cohort: { table: string; spaceId: string }) => Promise<void>;
 }
 
 export function vectorCurrencyJobWork(db: Database, mode: VectorMode = 'gpu', spaceId?: string):
   { currentLegacy: number; retiredLegacy: number; remainingCohorts: number; eligible: number } {
   if (!vectorProvenanceAvailable(db)) return { currentLegacy: 0, retiredLegacy: 0, remainingCohorts: 0, eligible: 0 };
+  // Fresh recovery windows must not count already-finished cohorts forever. This is the
+  // job's actual recorded Q, not an inference from a vector table's mutable declaration.
+  spaceId ??= db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key=?').get(JOB_SPACE)?.value;
   const currentLegacy = db.query<{ n: number }, []>(`SELECT count(*) AS n FROM vector_provenance p
     JOIN state_entries s ON s.id=p.vec_rowid WHERE p.vec_table='vec_state_entries' AND p.basis='legacy'
     AND s.invalid_at IS NULL AND s.type IN (${ACTIVE_TYPES})`).get()?.n ?? 0;
   const retiredLegacy = db.query<{ n: number }, []>(`SELECT count(*) AS n FROM vector_provenance p
     JOIN state_entries s ON s.id=p.vec_rowid WHERE p.vec_table='vec_state_entries' AND p.basis='legacy'
     AND (s.invalid_at IS NOT NULL OR s.type NOT IN (${ACTIVE_TYPES}))`).get()?.n ?? 0;
-  let remainingCohorts = 0;
+  let remainingCohorts = 0; let eligibleCohorts = 0;
   for (const table of ['vec_project_files', 'vec_session_messages'] as const) {
-    if (!canStoreInto(db, table, mode).allowed) continue;
-    remainingCohorts += db.query<{ n: number }, [string, string | null, string | null]>(`SELECT count(DISTINCT p.space_id) AS n
+    const count = db.query<{ n: number }, [string, string | null, string | null]>(`SELECT count(DISTINCT p.space_id) AS n
       FROM vector_provenance p WHERE p.vec_table=? AND p.basis='legacy' AND (? IS NULL OR NOT EXISTS (
         SELECT 1 FROM vector_legacy_verdicts v WHERE v.vec_table=p.vec_table AND v.legacy_space_id=p.space_id
         AND v.space_id=?))`).get(table, spaceId ?? null, spaceId ?? null)?.n ?? 0;
+    remainingCohorts += count;
+    if (canStoreInto(db, table, mode).allowed) eligibleCohorts += count;
   }
   return { currentLegacy, retiredLegacy, remainingCohorts,
-    eligible: (canStoreInto(db, 'vec_state_entries', mode).allowed ? currentLegacy : 0) + remainingCohorts };
+    eligible: (canStoreInto(db, 'vec_state_entries', mode).allowed ? currentLegacy : 0) + eligibleCohorts };
+}
+
+/** Counts committed work across resumptions. An abort after commit need not perform late SQL. */
+function countWork(db: Database, kind: string, n = 1): void {
+  db.query(`INSERT INTO project_meta(key,value) VALUES (?,CAST(? AS TEXT))
+    ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+? AS TEXT),modified_at=datetime('now')`)
+    .run(`vector_job_count:${kind}`, n, n);
 }
 
 /** Runs only for the opened home project. Call again after interruption/no-progress; no lease needed. */
@@ -198,7 +261,8 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
   options: VectorJobOptions = {}): Promise<VectorJobResult> {
   const result: VectorJobResult = { refreshed: 0, skipped: 0, failed: 0, checkedCohorts: 0, refusedCohorts: 0,
     currentLegacy: 0, retiredLegacy: 0, remainingCohorts: 0, done: false, interrupted: false, audits: {} };
-  if (!vectorProvenanceAvailable(db)) return result;
+  const stopped = () => { if (!options.signal?.aborted) return false; result.interrupted = true; return true; };
+  if (stopped() || !vectorProvenanceAvailable(db)) return result;
   const mode = providerMode(provider);
   const size = Math.max(1, Math.min(128, options.batchSize ?? EMBEDDING_BATCH_SIZE));
   const completion = db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key=?').get(JOB_COMPLETED);
@@ -206,8 +270,8 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
   if (completion) {
     const work = vectorCurrencyJobWork(db, mode, completedSpace);
     Object.assign(result, { currentLegacy: work.currentLegacy, retiredLegacy: work.retiredLegacy,
-      remainingCohorts: work.remainingCohorts, done: true });
-    return result; // This is a one-time job, not an embedding probe on every startup.
+      remainingCohorts: work.remainingCohorts, done: work.currentLegacy === 0 && work.remainingCohorts === 0 });
+    if (result.done) return result; // No embedding probe on every completed startup.
   }
   let currentSpace: VectorSpace | null = null;
   let batches = 0;
@@ -222,17 +286,18 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
       if (!rows.length) break;
       const inputs = rows.map(row => prepareDocumentInput(row.content));
       const embedded = await embedDocumentBatchAttributed(provider, rows.map(row => row.content));
+      if (stopped()) return result;
       const attributed = embedded as typeof embedded & { attributions?: readonly (VectorAttribution | null)[] };
       batches++;
       let progress = 0;
       for (let i = 0; i < rows.length; i++) {
-        if (options.signal?.aborted) break;
+        if (stopped()) return result;
         const row = rows[i]; const attribution = attributed.attributions?.[i] ?? null;
         const space = allowed(attribution); const vector = embedded.vectors[i];
         if (!space || !validNormalizedVector(vector, provider.dimensions)) { result.failed++; continue; }
         currentSpace = space;
         await options.beforeRefreshCommit?.({ id: row.id, pid: row.pid });
-        if (options.signal?.aborted) break;
+        if (stopped()) return result;
         transaction(db, () => {
           if (!db.query("SELECT 1 FROM vector_provenance WHERE pid=? AND vec_table='vec_state_entries' AND basis='legacy'").get(row.pid)) {
             result.skipped++; return;
@@ -240,18 +305,19 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
           const stored = storeVector(db, { table: 'vec_state_entries', rowid: row.id, sourceText: row.content,
             vector, attribution, path: 'batch', replace: true, expectedInput: inputs[i], mode,
             dimensions: provider.dimensions, modelId: provider.modelId });
-          if (stored.stored) { result.refreshed++; progress++; }
+          if (stored.stored) { result.refreshed++; progress++; countWork(db, 'refreshed'); }
           else if (stored.reason === 'source_changed' || stored.reason === 'row_gone') result.skipped++;
           else result.failed++; // Refresh leaves the old vector/status untouched on refusal.
         });
       }
       await (options.yield ?? pause)();
+      if (stopped()) return result;
       if (!progress) break;
     }
   }
   // A real attributed inference identifies this installation's concrete space even when the
   // only remaining cohort has zero physical vectors. It never fabricates a success event.
-  if (options.signal?.aborted) { result.interrupted = true; return result; }
+  if (stopped()) return result;
   const hasLegacy = vectorCurrencyJobWork(db, mode).eligible > 0;
   // A failed state pass pauses the job rather than immediately issuing another doomed call.
   if (result.failed && !currentSpace) {
@@ -262,28 +328,45 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
   }
   if (!currentSpace && hasLegacy && !options.signal?.aborted) {
     const probe = await embedDocumentAttributed(provider, 'SAMS vector space admission');
+    if (stopped()) return result;
     currentSpace = validNormalizedVector(probe.vector, provider.dimensions) ? allowed(attributionOf(probe)) : null;
     if (!currentSpace) result.failed++;
   }
-  if (options.signal?.aborted) { result.interrupted = true; return result; }
+  if (stopped()) return result;
   if (currentSpace && !options.signal?.aborted) {
     cohortChecks:
     for (const table of ['vec_project_files', 'vec_session_messages'] as const) {
-      if (!canStoreInto(db, table, mode).allowed) continue;
       const cohorts = db.query<{ space_id: string }, [string, string]>(`SELECT DISTINCT p.space_id FROM vector_provenance p
         WHERE p.vec_table=? AND p.basis='legacy' AND NOT EXISTS (SELECT 1 FROM vector_legacy_verdicts v
           WHERE v.vec_table=p.vec_table AND v.legacy_space_id=p.space_id AND v.space_id=?)`).all(table, currentSpace.spaceId);
       for (const { space_id: cohort } of cohorts) {
-        if (options.signal?.aborted) break;
+        if (stopped()) return result;
+        const incompatible = incompatibleLegacyPid(db, table, cohort, currentSpace);
+        if (incompatible !== null) {
+          const check: LegacyCheckResult = { verdict: 'refused', failingPid: incompatible, sampleSize: 0,
+            minimumCosine: null, below9999: 0, basis: JSON.stringify({ criterion: 'known binding/label incompatible; numerical admission forbidden', bindingMode: mode }) };
+          if (publishLegacyVerdict(db, table, cohort, currentSpace, check)) {
+            result.checkedCohorts++; result.refusedCohorts++; countWork(db, 'checkedCohorts'); countWork(db, 'refusedCohorts');
+          } else result.skipped++;
+          continue;
+        }
+        if (!canStoreInto(db, table, mode).allowed) continue;
+        const kind = db.query<{ kind: string }, [string]>('SELECT kind FROM vector_spaces WHERE space_id=?').get(cohort)?.kind;
+        // ISC6609 owns the known-compatible concrete disposition. Until answered, it is
+        // deliberately unfinished, not silently admitted by this numerical sample.
+        if (kind !== 'legacy-unknown') continue;
+        const snapshot = cohortSnapshot(db, table, cohort);
         let sample: SampleRow[];
         try { sample = samples(db, table, cohort); } catch { result.failed++; continue; }
         let minimum = Infinity; let below = 0; let failingPid: number | null = null; let failed = false;
+        const prepared = new Map<number, string>();
         for (let start = 0; start < sample.length && !failed; start += size) {
           const slice = sample.slice(start, start + size);
           const texts = slice.map(row => vectorSourceRow(db, table, row.vec_rowid)?.text);
           if (texts.some(text => text === undefined)) { failed = true; break; }
+          slice.forEach((row, i) => prepared.set(row.pid, prepareDocumentInput(texts[i]!)));
           const embedded = await embedDocumentBatchAttributed(provider, texts as string[]);
-          if (options.signal?.aborted) { failed = true; break; }
+          if (stopped()) return result;
           const attributed = embedded as typeof embedded & { attributions?: readonly (VectorAttribution | null)[] };
           for (let i = 0; i < slice.length; i++) {
             const space = allowed(attributed.attributions?.[i] ?? null); const fresh = embedded.vectors[i];
@@ -296,7 +379,7 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
             if (cosine < LEGACY_VECTOR_MIN_COSINE && failingPid === null) failingPid = slice[i].pid;
           }
           await (options.yield ?? pause)();
-          if (options.signal?.aborted) { failed = true; break; }
+          if (stopped()) return result;
         }
         if (failed) { result.failed++; break cohortChecks; }
         const check: LegacyCheckResult = {
@@ -306,13 +389,21 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
             below9999: below, bindingMode: mode, criterion: 'minimum >=0.99',
             ...(sample.length ? {} : { note: 'no physical vectors' }) }),
         };
-        if (publishLegacyVerdict(db, table, cohort, currentSpace, check)) {
-          result.checkedCohorts++; if (check.verdict === 'refused') result.refusedCohorts++;
+        await options.beforeVerdictCommit?.({ table, spaceId: cohort });
+        if (stopped()) return result;
+        const stillCurrent = () => cohortSnapshot(db, table, cohort) === snapshot && sample.every(row => {
+          const provenance = db.query('SELECT 1 FROM vector_provenance WHERE pid=? AND vec_table=? AND space_id=? AND basis=\'legacy\'').get(row.pid, table, cohort);
+          const source = vectorSourceRow(db, table, row.vec_rowid);
+          return provenance && source && prepareDocumentInput(source.text) === prepared.get(row.pid);
+        });
+        if (publishLegacyVerdict(db, table, cohort, currentSpace, check, stillCurrent)) {
+          result.checkedCohorts++; countWork(db, 'checkedCohorts');
+          if (check.verdict === 'refused') { result.refusedCohorts++; countWork(db, 'refusedCohorts'); }
         } else result.skipped++;
       }
     }
   }
-  result.interrupted = !!options.signal?.aborted;
+  if (stopped()) return result;
   const work = vectorCurrencyJobWork(db, mode, currentSpace?.spaceId);
   Object.assign(result, { currentLegacy: work.currentLegacy, retiredLegacy: work.retiredLegacy, remainingCohorts: work.remainingCohorts });
   // No legacy rows at all needs no model load. Static off-space work is not silently declared done.
@@ -320,15 +411,26 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
     && (!hasLegacy || currentSpace !== null)) {
     if (!db.query('SELECT 1 FROM project_meta WHERE key=?').get(JOB_COMPLETED)
       || (currentSpace && completedSpace !== currentSpace.spaceId)) {
-      for (const table of ATTRIBUTABLE_VEC_TABLES) result.audits[table] = await auditVectorCurrency(db, table, options);
-      if (Object.values(result.audits).some(audit => audit?.interrupted)) result.interrupted = true;
-      if (!result.interrupted) {
-        meta(db, JOB_COMPLETED, JSON.stringify({ at: new Date().toISOString(), refreshed: result.refreshed,
-          checkedCohorts: result.checkedCohorts, retiredLegacy: result.retiredLegacy }));
-        if (currentSpace) meta(db, JOB_SPACE, currentSpace.spaceId);
+      for (const family of vectorFamilies().filter(f => vectorFamilySourcesPresent(db, f))) {
+        result.audits[family.id] = await auditVectorCurrency(db, family.id, options);
+        if (stopped()) return result;
       }
+      if (Object.values(result.audits).some(audit => audit?.interrupted)) result.interrupted = true;
+      if (stopped() || result.interrupted) return result;
+      // Recount after every audit await and under the final write lock. Another window may
+      // have added work while this job yielded; never publish completion from a stale count.
+      transaction(db, () => {
+        const final = vectorCurrencyJobWork(db, mode, currentSpace?.spaceId);
+        Object.assign(result, { currentLegacy: final.currentLegacy, retiredLegacy: final.retiredLegacy, remainingCohorts: final.remainingCohorts });
+        if (final.currentLegacy || final.remainingCohorts) return;
+        const counts = Object.fromEntries(db.query<{ key: string; value: string }, []>("SELECT key,value FROM project_meta WHERE key LIKE 'vector_job_count:%'")
+          .all().map(row => [row.key.slice('vector_job_count:'.length), Number(row.value)]));
+        meta(db, JOB_COMPLETED, JSON.stringify({ at: new Date().toISOString(), ...counts, retiredLegacy: final.retiredLegacy }));
+        if (currentSpace) meta(db, JOB_SPACE, currentSpace.spaceId);
+        result.done = true;
+      });
     }
-    result.done = !result.interrupted;
+    else result.done = true;
   }
   return result;
 }

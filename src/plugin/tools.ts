@@ -94,13 +94,16 @@ import { computeContentHash } from '../injection/anti-feedback.js';
 import { computeObservedRevision } from '../injection/revision.js';
 import { SAMS_SQL_MAINTENANCE_PERMISSION, SEARCH_RANKING_FAMILY, SESSION_SEARCH_MAX_RESULTS } from '../constants.js';
 import { rateRetrieval } from '../read/feedback.js';
-import { getStatus } from '../read/status.js';
+import { executeFinding, type FindingArgs } from '../repair/findings.js';
+import { FINDING_ARGS, FINDING_DESCRIPTION, STATUS_CONSOLE_DAYS, STATUS_CONSOLE_SENTENCE } from './finding-text.js';
+import { getStatus, getConsole } from '../read/status.js';
 import { listOwnershipSource, type FederationRuntime } from './federation-selection.js';
 import {
   VersionConflictError,
   EntrySupersededError,
   ProtectedEntryError,
   ValidationError,
+  FindingRefusedError,
   SqlSecurityError,
   SqlExecutionError,
   ContentEditError,
@@ -648,7 +651,8 @@ function isBusinessError(e: unknown): boolean {
     e instanceof ValidationError ||
     e instanceof SqlSecurityError ||
     e instanceof SqlExecutionError ||
-    e instanceof ContentEditError
+    e instanceof ContentEditError ||
+    e instanceof FindingRefusedError
   );
 }
 
@@ -660,6 +664,7 @@ export function serializeBusinessError(e: unknown): Record<string, unknown> {
   if (e instanceof ValidationError) return { error, code: 'VALIDATION', field: e.field };
   if (e instanceof SqlSecurityError) return { error, code: 'SQL_REFUSED', violation: e.violation };
   if (e instanceof SqlExecutionError) return { error, code: 'SQL_ERROR' };
+  if (e instanceof FindingRefusedError) return { error, code: 'FINDING_REFUSED' };
   if (e instanceof ContentEditError) {
     return {
       error, code: 'CONTENT_EDIT', problem: e.problem, edit: e.edit,
@@ -1080,12 +1085,56 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     },
   };
 
+  // CP-stm-104 §3.6: the Search Console loop's record (state-manager only, through SAMS_WRITE_TOOLS).
+  tools.sams_finding = {
+    description: FINDING_DESCRIPTION,
+    args: {
+      action: z.enum(['record', 'resolve']).describe(FINDING_ARGS.action),
+      item: z.string().optional().describe(FINDING_ARGS.item),
+      kind: z.enum(['stale', 'unfindable']).optional().describe(FINDING_ARGS.kind),
+      entry_id: z.string().optional().describe(FINDING_ARGS.entry_id),
+      line: z.string().optional().describe(FINDING_ARGS.line),
+      reported_by_agent: z.string().optional().describe(FINDING_ARGS.reported_by_agent),
+      reported_by_session: z.string().optional().describe(FINDING_ARGS.reported_by_session),
+      forwarded_by: z.string().optional().describe(FINDING_ARGS.forwarded_by),
+      outcome: z.enum(['repaired', 'no_change', 'routed', 'deferred', 'owner_repaired', 'owner_no_change']).optional().describe(FINDING_ARGS.outcome),
+      diagnosis: z.enum(['stale_pointer', 'historical', 'matching', 'content', 'structural', 'no_defect', 'insufficient_evidence']).optional().describe(FINDING_ARGS.diagnosis),
+      reason: z.string().optional().describe(FINDING_ARGS.reason),
+      repaired_entry: z.string().optional().describe(FINDING_ARGS.repaired_entry),
+      trigger: z.enum(['notice', 'request']).optional().describe(FINDING_ARGS.trigger),
+      correction: z.string().optional().describe(FINDING_ARGS.correction),
+      caller_request: z.enum(['completed', 'not_completed', 'unknown']).optional().describe(FINDING_ARGS.caller_request),
+      tool_calls: z.number().int().nonnegative().optional().describe(FINDING_ARGS.tool_calls),
+    },
+    execute: async (args, ctx) => {
+      try {
+        const sessionContext = resolveSessionContext(deps, ctx);
+        // The host's parent session is this state-manager session's director (CP-stm-104 §3.6 binding); unknown without the host store.
+        let directorSession: string | null = null;
+        try {
+          directorSession = deps.sessionDb?.query<{ parent_id: string | null }, [string]>('SELECT parent_id FROM session WHERE id = ?')
+            .get(sessionContext.session_id)?.parent_id ?? null;
+        } catch { directorSession = null; }
+        const result = executeFinding(deps.db, args as FindingArgs,
+          { session_id: sessionContext.session_id, agent: sessionContext.agent_name ?? ctx.agent ?? 'state-manager', director_session: directorSession });
+        return JSON.stringify(result);
+      } catch (e: unknown) {
+        if (isBusinessError(e)) return JSON.stringify(serializeBusinessError(e));
+        throw e;
+      }
+    },
+  };
+
   // ─── Read Tools (all non-excluded agents) ──────────────────
   tools.sams_status = {
-    description: "Inspect SAMS's recorded integrity and progress for this project or named registered projects: entries by embedding status and how many marked complete lack a stored vector, how many carry a session number ahead of the project's session count, the last recorded maintenance run and what it skipped, session-index cursors, status counts and the last run's outcome and write/claim failures, and cross-project notification counts. For this project only, it also reports the selected federation, this project's registration or their failure, this process's recorded embedding-service condition and session-pipeline status, not other running instances'. Read-only; lists anomalies found. An unreadable vector table gives an unknown count, not zero. A missing or unreadable session-index run record is unknown, not evidence of health. For cleanup-only runs or an embedding drain that did not run, indexing health is not established and undrained fields say 'not run'. These checks do not certify search completeness, index freshness or notification delivery. Also reports observed word-match-index mode (ready, degraded, needs-build, disabled, not-used-by-this-release or unknown), pending-row counts, retained search/fetch size against its 1 GB review point and degraded reads/record-write losses known to this process. Unavailable figures are unknown, not zero. It also lists curation candidates per project (entries awaiting a summary, oversized entries, groups identical after ignoring dates and whitespace, fragment clusters, entries merged three or more times), up to ten each with counts; candidates are for review, not defects. Long entries in exact sections project-identity, project-status and standing-decisions are counted separately as long_by_design, not listed as oversized candidates. Each project's curation report also gives its sampled session-start fit (start_fit): whether recent starts showed model entries as summary lines for lack of room, the latest sample and its condition tag, and the current start-fit assessments and whether one covers it. Samples are compositions on observed start days, not every start; 'no record' means nothing has been sampled, not that the start fits.",
-    args: { projects: z.array(z.string()).optional().describe('Registered project names or UUIDs to report on; omit for this project only.') },
+    description: "Inspect SAMS's recorded integrity and progress for this project or named registered projects: entries by embedding status and how many marked complete lack a stored vector, how many carry a session number ahead of the project's session count, the last recorded maintenance run and what it skipped, session-index cursors, status counts and the last run's outcome and write/claim failures, and cross-project notification counts. For this project only, it also reports the selected federation, this project's registration or their failure, this process's recorded embedding-service condition and session-pipeline status, not other running instances'. Read-only; lists anomalies found. An unreadable vector table gives an unknown count, not zero. A missing or unreadable session-index run record is unknown, not evidence of health. For cleanup-only runs or an embedding drain that did not run, indexing health is not established and undrained fields say 'not run'. These checks do not certify search completeness, index freshness or notification delivery. Also reports observed word-match-index mode (ready, degraded, needs-build, disabled, not-used-by-this-release or unknown), pending-row counts, retained search/fetch size against its 1 GB review point and degraded reads/record-write losses known to this process. Unavailable figures are unknown, not zero. It also lists curation candidates per project (entries awaiting a summary, oversized entries, groups identical after ignoring dates and whitespace, fragment clusters, entries merged three or more times), up to ten each with counts; candidates are for review, not defects. Long entries in exact sections project-identity, project-status and standing-decisions are counted separately as long_by_design, not listed as oversized candidates. Each project's curation report also gives its sampled session-start fit (start_fit): whether recent starts showed model entries as summary lines for lack of room, the latest sample and its condition tag, and the current start-fit assessments and whether one covers it. Samples are compositions on observed start days, not every start; 'no record' means nothing has been sampled, not that the start fits. " + STATUS_CONSOLE_SENTENCE,
+    args: {
+      projects: z.array(z.string()).optional().describe('Registered project names or UUIDs to report on; omit for this project only.'),
+      console_days: z.number().int().min(1).max(42).optional().describe(STATUS_CONSOLE_DAYS),
+    },
     execute: async args => {
-      try { return JSON.stringify(await getStatus(deps, args)); }
+      // CP-stm-104: with console_days, only the console; ordinary output is unchanged without it.
+      try { return JSON.stringify(args.console_days !== undefined ? await getConsole(deps, args) : await getStatus(deps, args)); }
       catch (error) { return JSON.stringify({ error: error instanceof Error ? error.message : String(error) }); }
     },
   };

@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-10-24T19:29-05:00 — Build N composition: CP-stm-090 U2-N (Rating Effects: a rating below 0.4 renews nothing and no longer ends an index endorsement); CP-stm-086 B3/B5 (`project_meta` key `session_index_last_full_run`, `index_tables_recreated` (B1), the orphan cleanup script (B5, re-run if orphans recur)); CP-stm-091 (`state_history` records every state field each write changes; bookkeeping columns excluded; codec and per-build completeness stated); CP-stm-098 (SAMS sets no rule for maintenance mode's permission key; the user's rules and the host default decide, so it runs without a prompt by default); CP-stm-094 D and E (federation `projects` active-only path claims, `missing_since` absence clock and linked-row retention; `session_index_directories` session ownership/source catalog); CP-stm-100 (INDEX_TOKEN_BUDGET covers the session-start task block and the ranked index).
+Edited by: Associate-GPT 2026-10-25T02:01-05:00 — Merge-only CP-stm-104 dependency resolution: preserve Build N guidance and CP-104's sams_finding restriction; no instruction redesign.
 
 ## Purpose
 
@@ -205,6 +205,8 @@ This build does not record transitions automatically; older builds may still add
 - `sessions` — Session reference data
 - `validation_findings` — Structured incident tracking
 - `schema_migrations` — Migration tracking
+
+Rows of `validation_findings` whose `finding_id` begins `cp104:` belong to the Search Console loop: read them freely, but record and resolve them only with `sams_finding`, which fixes their severity so no confidence trigger fires.
 
 Search observations: search_observations/search_observation_meta are unique historical search/fetch facts, retained indefinitely with review at 1 GB. search_fetch_routes joins possible recorded main listings in a known root; it proves neither use nor cause. search_cov_state includes retained disable intent; other search_cov_* tables are regenerable word coverage. Search/status never repair them. At project onboarding the owning Principal checks sams_status; needs-build follows /sams-backup-restore's authorized maintenance procedure. This reference grants no write/purge/repair authority; DDL/lifecycle is SPEC §§3.11/3.15 and Appendix A.
 

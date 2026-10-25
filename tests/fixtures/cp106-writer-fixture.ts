@@ -133,7 +133,7 @@ export const SOURCES = {
   vec_state_entries: 'state_entries', vec_project_files: 'project_files', vec_session_messages: 'session_message_embeddings',
 } as const;
 export function status(db: Database, table: VectorTable, id: number): string | null {
-  return db.query<{ embedding_status: string }, [number]>(`SELECT embedding_status FROM ${SOURCES[table]} WHERE id=?`).get(id)?.embedding_status ?? null;
+  return db.query<{ embedding_status: string }, [number]>(`SELECT embedding_status FROM ${(SOURCES as Readonly<Record<string, string>>)[table]} WHERE id=?`).get(id)?.embedding_status ?? null;
 }
 export function provenance(db: Database, table: VectorTable, id: number): Record<string, unknown> | null {
   return db.query<Record<string, unknown>, [string, number]>(`SELECT * FROM vector_provenance WHERE vec_table=? AND vec_rowid=?`).get(table, id);

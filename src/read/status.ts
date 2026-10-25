@@ -20,6 +20,7 @@ import {
   SEARCH_COVERAGE_FORMAT, SEARCH_COVERAGE_TOKENIZER, SEARCH_COVERAGE_TABLES, SEARCH_COVERAGE_TRIGGERS,
 } from '../core/search-coverage-schema.js';
 import { searchObservationProcessCounters } from '../plugin/search-observations.js';
+import { projectConsole, fitBody, clip, CONSOLE_MAX_DAYS, CONSOLE_FULL_PROJECTS, CONSOLE_PROJECT_MAX_BYTES } from '../console/console.js';
 
 export interface StatusDeps {
   readDb: Database;
@@ -30,6 +31,10 @@ export interface StatusDeps {
   projectPath: string;
   embeddingProvider: EmbeddingProvider | null;
   sessionPipeline?: SessionPipelineState;
+  /** CP-stm-104: the host's stored sessions, read by the console's SAMS check funnel; absent → funnel unknown. */
+  sessionDb?: Database | null;
+  /** CP-stm-104: the console honours the resolved read-output budget and reports the repair_offers switch. */
+  resolvedConfig?: { read_output_max_bytes?: number; repair_offers?: boolean };
 }
 export type { StatusInput, ProjectStatusReport } from '../types.js';
 
@@ -215,6 +220,66 @@ export async function getStatus(deps: StatusDeps, input: StatusInput): Promise<{
     finally { remote?.close(); }
   }
   return { projects };
+}
+
+export interface ConsoleReport {
+  console: { window_days: number; pooled?: Record<string, unknown>; projects: Array<Record<string, unknown>> };
+}
+
+/**
+ * CP-stm-104 §3.2: the console mode — only the console, for this project or the named ones: the first three in full,
+ * any more as headlines, a pooled headline first when several. The serialized whole honours the resolved
+ * read_output_max_bytes: each project body gets an equal share, at most 8 KB, trimmed examples last-first.
+ */
+export async function getConsole(deps: StatusDeps, input: StatusInput): Promise<ConsoleReport> {
+  const days = input.console_days!;
+  if (!Number.isInteger(days) || days < 1 || days > CONSOLE_MAX_DAYS) throw new Error(`console_days must be a whole number from 1 to ${CONSOLE_MAX_DAYS}`);
+  const localMeta = deps.readDb.query<{ key: string; value: string }, []>(
+    "SELECT key, value FROM project_meta WHERE key IN ('project_uuid', 'project_name', 'project_id')").all();
+  const names = localMeta.map(row => row.value);
+  // Audit F12: one console per distinct selector.
+  const selectors = [...new Set(input.projects ?? [localMeta.find(row => row.key === 'project_uuid')?.value ?? names[0] ?? 'local'])];
+  const budget = deps.resolvedConfig?.read_output_max_bytes ?? 49152;
+  const full = Math.min(selectors.length, CONSOLE_FULL_PROJECTS);
+  const share = Math.min(CONSOLE_PROJECT_MAX_BYTES, Math.floor((budget - 512 * (selectors.length > 1 ? 2 : 1)) / Math.max(1, full)) - 64);
+  const projects: Array<Record<string, unknown>> = [];
+  for (const [index, selector] of selectors.entries()) {
+    let remote: Database | undefined;
+    try {
+      const local = names.includes(selector) || (selector === 'local' && !names.length);
+      const home = local ? deps.readDb : (remote = openRegisteredReadDb(resolveRegisteredReadProject(deps.federationDb, selector)));
+      const body = projectConsole(home, { sessionDb: deps.sessionDb ?? null, repairOffers: local ? deps.resolvedConfig?.repair_offers ?? 'unknown' : 'unknown' }, days);
+      projects.push(index < CONSOLE_FULL_PROJECTS ? fitBody(body, share)
+        : { project: clip(String(body.project), 200), headline: (body.headline as string[]).map(line => clip(line, 300)) });
+    } catch (error) { projects.push({ project: clip(selector, 200), error: clip(message(error), 300) }); }
+    finally { remote?.close(); }
+  }
+  const pooled = projects.length > 1 ? {
+    projects: projects.length,
+    headlines: projects.flatMap(p => (Array.isArray(p.headline) ? [`${p.project}: ${(p.headline as string[])[4] ?? ''}`] : [])),
+  } : undefined;
+  return fitConsole({ console: { window_days: days, ...(pooled ? { pooled } : {}), projects } }, budget);
+}
+
+/**
+ * Audit F12: the whole serialized console within the budget. In order: the pooled headlines become a count; full
+ * bodies after the first become headlines; headline-only projects are dropped from the end with their number stated;
+ * finally only the window, the counts and a note remain.
+ */
+function fitConsole(report: ConsoleReport, budget: number): ConsoleReport {
+  const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value), 'utf8');
+  if (size(report) <= budget) return report;
+  const c = report.console;
+  if (c.pooled) c.pooled = { projects: c.pooled.projects };
+  for (let i = c.projects.length - 1; i >= 1 && size(report) > budget; i--) {
+    const p = c.projects[i];
+    if (!('detail' in p) && Array.isArray(p.headline) && Object.keys(p).length > 2) c.projects[i] = { project: p.project, headline: p.headline };
+  }
+  let omitted = 0;
+  while (size(report) > budget && c.projects.length > 1) { c.projects.pop(); omitted++; (c as Record<string, unknown>).projects_omitted = omitted; }
+  if (size(report) <= budget) return report;
+  return { console: { window_days: c.window_days, projects: [], ...({ projects_requested: (c.pooled?.projects as number | undefined) ?? c.projects.length + omitted,
+    detail: 'omitted: over the output budget; call once per project' } as Record<string, unknown>) } } as ConsoleReport;
 }
 
 /**

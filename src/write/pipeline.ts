@@ -32,7 +32,7 @@ import { porterStem } from '../utils/porter.js';
 import { samsDebug } from '../core/debug.js';
 import { readSessionCounter } from '../core/session-clock.js';
 import { maintainWrittenCoverage } from './search-coverage-maintenance.js';
-import { readJournalImage, journalTimestamp, journalImageChanges } from './history.js';
+import { readJournalImage, journalTimestamp, journalImageChanges, stampWriteId } from './history.js';
 
 interface WritePipelineOptions {
   /** System-generated only after writeEntry has resolved a genuine target route. */
@@ -418,11 +418,13 @@ export async function processWritePipeline(
     const newId = idRow.id;
 
     // INSERT state_history record (action='WRITE'); CP-stm-091 C1: its time is read after the INSERT.
-    db.run(
+    const creationRow = db.run(
       `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, new_value, actor_type, actor_id, session_id, created_at)
        VALUES (?, 'WRITE', 1, 'content', ?, ?, ?, ?, ?)`,
       [newId, input.content, actorType, actorId, directorSessionId, journalTimestamp(db)]
     );
+    // CP-stm-104: the creation row is its own write.
+    stampWriteId(db, [creationRow.lastInsertRowid]);
 
     if (sourceId !== null) {
       db.run(
