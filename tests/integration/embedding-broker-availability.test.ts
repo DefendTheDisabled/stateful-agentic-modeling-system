@@ -708,7 +708,7 @@ describe('CP-063 §9.1 item 20 — the two conditions that never reach the wire'
   });
 
   test('foreground abandons while background completes the one shared delayed handshake', async () => {
-    expect(FOREGROUND_ESTABLISHMENT_PATIENCE_MS).toBe(3_000);
+    expect(FOREGROUND_ESTABLISHMENT_PATIENCE_MS).toBe(3_540);
     const healthDelayMs = FOREGROUND_ESTABLISHMENT_PATIENCE_MS + 1_000;
     const server = await startProvingServer('foreground-background-delayed-ready', {
       answer: null,

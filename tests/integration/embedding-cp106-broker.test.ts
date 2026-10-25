@@ -290,6 +290,7 @@ describe('CP106 G-INCIDENT and mode-paired controls', () => {
   });
   test('patience formula is measured/capped, not an invented production increase', () => {
     expect(measuredEstablishmentPatienceMs(1000)).toBe(3000);
+    expect(measuredEstablishmentPatienceMs(2832)).toBe(3540);
     expect(measuredEstablishmentPatienceMs(4000)).toBe(5000);
     expect(measuredEstablishmentPatienceMs(20_000)).toBe(10_000);
   });

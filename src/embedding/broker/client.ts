@@ -139,10 +139,12 @@ const CONNECT_EXPIRED: unique symbol = Symbol('cp063.connect-bound-expired');
  *
  * This is deliberately independent of `foregroundBudgetMs`: that is a wire
  * work budget, while this bound decides only how long an interactive caller
- * waits before silently falling back. The establishment continues either way.
+ * waits before returning without a query vector. Establishment continues either way.
+ * CP106 cold-gpu-001: 10 QUIET elected-generation-to-vector samples, p95=2832ms;
+ * min(10000, max(3000, ceil(p95 * 1.25))) = 3540ms. See NATIVE-GATES evidence.
  */
-export const FOREGROUND_ESTABLISHMENT_PATIENCE_MS = 3_000;
-/** G-PERF supplies a measured p95; until then construction keeps 3 seconds. */
+export const FOREGROUND_ESTABLISHMENT_PATIENCE_MS = 3_540;
+/** G-PERF's measured-p95 rule, including the unchanged 3s floor and 10s cap. */
 export function measuredEstablishmentPatienceMs(p95Ms: number): number {
   if (!Number.isFinite(p95Ms) || p95Ms < 0) throw new RangeError('cold-start p95 must be finite and nonnegative');
   return Math.min(10_000, Math.max(3_000, Math.ceil(p95Ms * 1.25)));
