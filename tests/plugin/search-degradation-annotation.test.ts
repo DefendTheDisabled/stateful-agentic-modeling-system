@@ -38,10 +38,10 @@ import { STALE_SESSION_WARNING, createLivenessState } from '../../src/plugin/liv
 import type { SessionPipelineState } from '../../src/plugin/liveness.js';
 import {
   LocalUnavailableEmbeddingProvider,
-  MockEmbeddingProvider,
   UnavailableEmbeddingProvider,
   refusedEmbeddingProviderPair,
 } from '../../src/write/embedding.js';
+import { AttributedMockEmbeddingProvider as MockEmbeddingProvider } from '../fixtures/cp106-vectors.js';
 import type { EmbeddingProvider } from '../../src/write/embedding.js';
 import { AvailabilitySeam, BrokerRealmMirror, CORE_REALM_HOOKS } from '../../src/embedding/broker/availability.js';
 import { createRetryableBrokerProviders } from '../../src/embedding/broker/provider.js';
@@ -54,7 +54,7 @@ import {
   resetEmbeddingHealthForTests,
 } from '../../src/core/embedding-health.js';
 import type { EmbeddingUnavailableReason } from '../../src/types.js';
-import { createTestDb, seedProjectMeta, seedEntries, cleanupDb } from '../fixtures/test-helpers.js';
+import { createTestDb as createBareTestDb, seedProjectMeta, seedEntries, cleanupDb } from '../fixtures/test-helpers.js';
 import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
 import {
   createOpenCodeTestDb,
@@ -66,7 +66,9 @@ import {
 import { Database } from 'bun:sqlite';
 import { mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { applySchema } from '../../src/core/schema.js';
+import { applySchema, applyVecSchema } from '../../src/core/schema.js';
+import { runMigrations } from '../../src/core/migrations.js';
+import { loadExtensions } from '../../src/core/database.js';
 import { openFederation, registerProject } from '../../src/core/federation.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
@@ -103,6 +105,16 @@ const REALM_REASONS: readonly EmbeddingUnavailableReason[] = [
 
 const LOCAL_REFUSAL = { reason: 'broker_composition_refused', scope: 'local_project' };
 const NOTICE_TEXT = 'No indexed content found for session ses_never_indexed. The session may exist but its content has not been indexed yet.';
+const WORDS_ONLY_NOTE = 'Meaning search is unavailable in this window; these results do not establish that paraphrases are absent. Words-only searches can miss paraphrases. Try specific terms, titles or IDs, or search again after meaning search returns, before concluding something is absent.';
+
+function createTestDb() {
+  const created = createBareTestDb();
+  expect(runMigrations(created.db).success).toBe(true);
+  return created;
+}
+function degradedPage<T extends object>(page: T, semantic_unavailable: unknown) {
+  return { ...page, semantic_unavailable, note: [(page as { note?: string }).note, WORDS_ONLY_NOTE].filter(Boolean).join(' ') };
+}
 
 /** Two indexed session messages, so `session_search` has a real array to return. */
 function seedSessionIndex(db: Database): void {
@@ -193,14 +205,18 @@ function stableView(tool: ToolName, payload: any): unknown {
     return { ids: resultsOf(payload).map((r: any) => r.entry_id).sort(), total: payload.total_matches };
   }
   if (tool === 'file_search') {
-    const { semantic_unavailable: _annotation, ...rest } = payload;
+    // CP-stm-106 adds a separately asserted words-only note; the underlying answer stays exact.
+    const { semantic_unavailable: _annotation, note: _note, ...rest } = payload;
     return rest;
   }
   return resultsOf(payload);
 }
 
-function info(reason: string): { reason: string; scope: 'local_project' } {
-  return { reason, scope: 'local_project' };
+function info(reason: string) {
+  return { reason, scope: 'local_project' as const, ...(reason === 'terminal_device_loss' ? {
+    gpu: { state: 'needs_attention' },
+    setup_action: 'Replace the affected OpenCode process; this in-process fault does not recover automatically.',
+  } : {}) };
 }
 
 beforeEach(() => {
@@ -258,6 +274,7 @@ describe('V-15 / V-16 realm condition — all three tools carry exactly { reason
         expect({ tool, healthy: annotationOf(healthy[tool]) }).toEqual({ tool, healthy: undefined });
         expect({ tool, degraded: annotationOf(degraded[tool]) }).toEqual({ tool, degraded: info(reason) });
         expect({ tool, view: stableView(tool, degraded[tool]) }).toEqual({ tool, view: stableView(tool, healthy[tool]) });
+        expect(degraded[tool].note).toContain(WORDS_ONLY_NOTE);
       }
       // Every tool gains the key in place (CP-stm-099 Part D: session_search is an object too).
       expect(Array.isArray(healthy.session_search)).toBe(false);
@@ -325,15 +342,15 @@ describe('V-16 / T-B1b session_search', () => {
     const stall = info('ownership_stall');
 
     const degradedArray = await run(tools, 'session_search', { query: 'authentication' });
-    expect(degradedArray).toEqual({ ...healthyArray, semantic_unavailable: stall }); // the payload is carried verbatim
+    expect(degradedArray).toEqual(degradedPage(healthyArray, stall));
 
     // An empty answer gains the key too: it follows the condition, not the count.
     expect(await run(tools, 'session_search', { query: 'zzqxjnomatch' }))
-      .toEqual({ page: 'no matching results', next_offset: null, results: [], semantic_unavailable: stall });
+      .toEqual(degradedPage({ page: 'no matching results', next_offset: null, results: [] }, stall));
 
     // The notice case keeps its object shape and gains the key beside `notice`, not nested.
     expect(await run(tools, 'session_search', noticeArgs))
-      .toEqual({ results: [], notice: NOTICE_TEXT, page: 'no matching results', next_offset: null, semantic_unavailable: stall });
+      .toEqual(degradedPage({ results: [], notice: NOTICE_TEXT, page: 'no matching results', next_offset: null }, stall));
   });
 
   test('annotateStale stays the outermost wrapper, with the annotation inside its data', async () => {
@@ -357,15 +374,15 @@ describe('V-16 / T-B1b session_search', () => {
     enterUnavailable('broker_unavailable', 7, 3);
     const unavailable = info('broker_unavailable');
     const wrapped = await run(stale.tools, 'session_search', { query: 'authentication' });
-    expect(wrapped).toEqual(envelope({ ...plainArray, semantic_unavailable: unavailable }));
+    expect(wrapped).toEqual(envelope(degradedPage(plainArray, unavailable)));
     expect(Object.keys(wrapped).sort()).toEqual(['data', 'stale_session_pipeline', 'warning']);
     expect('semantic_unavailable' in wrapped).toBe(false);
 
     expect(await run(stale.tools, 'session_search', noticeArgs))
-      .toEqual(envelope({ results: [], notice: NOTICE_TEXT, page: 'no matching results', next_offset: null, semantic_unavailable: unavailable }));
+      .toEqual(envelope(degradedPage({ results: [], notice: NOTICE_TEXT, page: 'no matching results', next_offset: null }, unavailable)));
     // The v1-live pipeline, degraded: annotation only, no envelope.
     expect(await run(live.tools, 'session_search', { query: 'authentication' }))
-      .toEqual({ ...plainArray, semantic_unavailable: unavailable });
+      .toEqual(degradedPage(plainArray, unavailable));
   });
 });
 
@@ -540,6 +557,8 @@ describe('CP-stm-080 Phase 1: annotation on query-path empties and federated res
     remote.exec('PRAGMA journal_mode = WAL');
     remote.exec('PRAGMA foreign_keys = ON');
     applySchema(remote);
+    expect(runMigrations(remote).success).toBe(true);
+    expect(loadExtensions(remote).vecLoaded).toBe(true); applyVecSchema(remote);
     remote.prepare(`
       INSERT INTO state_entries (
         entry_id, type, title, content, confidence, epistemic_status, foundational, actor_type,
@@ -605,7 +624,8 @@ describe('CP-stm-080 Phase 1: annotation on query-path empties and federated res
         const pageKeys = ['next_offset', 'page', 'results', 'search_ref'];
         expect({ label, keys: Object.keys(healthy[index]).sort() }).toEqual({ label, keys: [...pageKeys, ...scopeKeys, 'total_matches'].sort() });
         expect({ label, keys: Object.keys(degraded[index]).sort() })
-          .toEqual({ label, keys: [...pageKeys, 'semantic_unavailable', ...scopeKeys, 'total_matches'].sort() });
+          .toEqual({ label, keys: [...pageKeys, 'note', 'semantic_unavailable', ...scopeKeys, 'total_matches'].sort() });
+        expect(degraded[index].note).toBe(WORDS_ONLY_NOTE);
         if (call.args.cross_project) for (const payload of [healthy[index], degraded[index]]) {
           expect(payload.sources.mode).toBe('all');
           expect(payload.sources.searched.map((record: {project_id: string}) => record.project_id)).toEqual(['test-project', REMOTE_ID]);

@@ -112,20 +112,20 @@ test('[CHANGE T-C1] unreadable vectors are unknown, null provider unknown, and l
   expect(missing.anomalies).toContain('No maintenance record (absence does not establish that maintenance never ran)');
   const refusal={...provider(),localUnavailable:{reason:'broker_composition_refused',detail:'realm_composition_conflict'}};
   const report=(await status({embeddingProvider:refusal})).projects[0];
-  expect(report.embedding_service).toEqual({available:false,reason:'broker_composition_refused'}); expect(report.anomalies.join('\n')).toContain('Local embedding service unavailable');
+  expect(report.embedding_service).toEqual({available:false,reason:'broker_composition_refused',mode:'gpu',mode_source:'default',gpu:{state:'not_started'}}); expect(report.anomalies.join('\n')).toContain('Local embedding service unavailable');
 });
 test('[CHANGE CP-stm-092 P7/G7] a refused provider reports broker_cannot_start with its own cause before any embed; another provider sees only the realm fact', async () => {
   // Known at construction: the realm is still healthy, and status already reports the refusal.
   const cold=refusedEmbeddingProviderPair('model_artifacts_absent').foreground;
   const before=(await status({embeddingProvider:cold})).projects[0];
-  expect(before.embedding_service).toEqual({available:false,reason:'broker_cannot_start',detail:'model_artifacts_absent',source:'this_provider'});
+  expect(before.embedding_service).toEqual({available:false,reason:'broker_cannot_start',detail:'model_artifacts_absent',source:'this_provider',mode:'gpu',mode_source:'default',gpu:{state:'not_started'}});
   expect(before.anomalies).toContain('Local embedding service unavailable: broker_cannot_start');
   // Two refused providers in one process, different causes: each reports its own, also after one
   // of them has entered the realm condition.
   const a=refusedEmbeddingProviderPair('unsupported_platform').foreground, b=refusedEmbeddingProviderPair('untabled_provider').foreground;
   expect(await a.embedQuery('enter the realm condition')).toBeNull();
-  expect((await status({embeddingProvider:a})).projects[0].embedding_service).toEqual({available:false,reason:'broker_cannot_start',detail:'unsupported_platform',source:'this_provider'});
-  expect((await status({embeddingProvider:b})).projects[0].embedding_service).toEqual({available:false,reason:'broker_cannot_start',detail:'untabled_provider',source:'this_provider'});
+  expect((await status({embeddingProvider:a})).projects[0].embedding_service).toEqual({available:false,reason:'broker_cannot_start',detail:'unsupported_platform',source:'this_provider',mode:'gpu',mode_source:'default',gpu:{state:'not_started'}});
+  expect((await status({embeddingProvider:b})).projects[0].embedding_service).toEqual({available:false,reason:'broker_cannot_start',detail:'untabled_provider',source:'this_provider',mode:'gpu',mode_source:'default',gpu:{state:'not_started'}});
   // A healthy provider in a realm holding another provider's refusal: the realm fact, and no cause.
   const healthy=(await status({embeddingProvider:provider()})).projects[0].embedding_service;
   expect(healthy).toMatchObject({available:false,reason:'broker_cannot_start',source:'realm',detail_unknown:'entered by another provider in this process'});
@@ -141,11 +141,11 @@ test('[CP-stm-093 3872] status keeps failed pre-slot qualification and later slo
   const before=(await status({embeddingProvider:pair.foreground})).projects[0].embedding_service;
   expect(before).toMatchObject({available:false,reason:'broker_unavailable',source:'this_provider',startup_detail:detail,setup_action:detail.setup_action});
   expect(await pair.foreground.embedQuery('first failed qualification')).toBeNull();
-  expect((await status({embeddingProvider:provider()})).projects[0].embedding_service).toEqual({available:true});
+  expect((await status({embeddingProvider:provider()})).projects[0].embedding_service).toEqual({available:true,mode:'gpu',mode_source:'default',gpu:{state:'not_started'}});
   expect(await pair.background.embedQuery('later qualified but incompatible slot')).toBeNull();
   const after=(await status({embeddingProvider:pair.foreground})).projects[0].embedding_service;
-  expect(after).toEqual({available:false,reason:'broker_composition_refused'});
-  expect((await status({embeddingProvider:provider()})).projects[0].embedding_service).toEqual({available:true});
+  expect(after).toEqual({available:false,reason:'broker_composition_refused',mode:'gpu',mode_source:'default',gpu:{state:'not_started'}});
+  expect((await status({embeddingProvider:provider()})).projects[0].embedding_service).toEqual({available:true,mode:'gpu',mode_source:'default',gpu:{state:'not_started'}});
   expect(notices).toEqual(['unavailable']);
 });
 test('[CHANGE T-C1] named projects isolate missing/ambiguous/inactive/identity faults and count notifications without consuming them', async () => {

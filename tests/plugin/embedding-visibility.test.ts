@@ -633,20 +633,17 @@ describe('CP-062 §10.9 / V-19 — hook_enabled: false is a stated scope boundar
     expect(initAt).toBeGreaterThan(registerAt);
   });
 
-  test('step 19: the stale CUDA-first auto chain is corrected in both comments', () => {
-    // The chain is WebGPU-first and platform-dependent (getDeviceChain):
-    // win32 webgpu->dml->cpu, linux webgpu->cuda->cpu, macOS webgpu->cpu.
-    // Both comments previously claimed CUDA -> DML -> CPU.
+  test('step 19: comments name GPU default and explicit computer-layer CPU-only, never a CPU fallback', () => {
+    // CP-stm-106 intentionally supersedes the old WebGPU-to-CPU auto chain.
     for (const path of ['src/plugin/index.ts', 'src/plugin/config.ts']) {
       const source = readFileSync(join(PACKAGE_ROOT, path), 'utf8');
       expect(source.includes('(CUDA \u2192 DML \u2192 CPU)')).toBe(false);
       expect(source.includes("'auto' \u2192 CUDA")).toBe(false);
     }
-    // And the corrected text names WebGPU first.
     expect(readFileSync(join(PACKAGE_ROOT, 'src/plugin/config.ts'), 'utf8'))
-      .toContain('WebGPU \u2192 DML/CUDA by platform \u2192 CPU');
+      .toContain('CPU-only requires an explicit computer-layer CPU key');
     expect(readFileSync(join(PACKAGE_ROOT, 'src/plugin/index.ts'), 'utf8'))
-      .toContain('WebGPU-first');
+      .toContain('GPU by default, CPU-only by explicit global config');
   });
 
   test('no test or document claims instruction coverage under hook_enabled: false', () => {

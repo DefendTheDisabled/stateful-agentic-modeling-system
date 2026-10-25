@@ -135,5 +135,9 @@ test('G-STATUS same-boot recovery history distinguishes recovering and needs-att
     expect((value.embedding_service as any)?.gpu?.state).toBe(failures === 1 ? 'recovering' : 'needs_attention');
     expect((value.embedding_service as any)?.gpu?.consecutive_failures).toBe(failures);
     expect((value.embedding_service as any)?.gpu?.last_failure_cause).toBe('not_retained');
+    // A fresh window has not yet had a call that marks realm health unavailable.
+    // Its needs-attention anomaly must still lead to an actual setup action.
+    if (failures === 4) expect((value.embedding_service as any)?.setup_action).toContain('Lead agent:');
+    else expect((value.embedding_service as any)?.setup_action).toBeUndefined();
   }
 });

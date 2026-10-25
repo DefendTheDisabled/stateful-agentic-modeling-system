@@ -475,8 +475,10 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
         report.embedding_service.reason = 'broker_unavailable';
         report.embedding_service.setup_action = 'Close the windows running the other embedding mode, then retry.';
         anomalies.push('A broker of the other device class serves this realm (close the windows running the other mode)');
-      } else if (gpu.state === 'needs_attention' && !health.available) {
-        report.embedding_service.setup_action = health.reason === 'terminal_device_loss'
+      } else if (gpu.state === 'needs_attention') {
+        // Fresh windows may have read a recovery record before making any call that
+        // changes realm health. The needs-attention anomaly still needs its action.
+        report.embedding_service.setup_action = !health.available && health.reason === 'terminal_device_loss'
           ? 'Replace the affected OpenCode process; this in-process fault does not recover automatically.'
           : gpuStatusSetupAction(gpu);
       }
