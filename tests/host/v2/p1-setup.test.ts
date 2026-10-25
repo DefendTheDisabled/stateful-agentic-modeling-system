@@ -10,6 +10,9 @@ import * as connections from '../../../src/core/database.js';
 import { buildCurrentIsolatedChildEnvironment } from '../../isolation/harness.js';
 import { createIsolatedTestDir } from '../../fixtures/isolation-paths.js';
 import { fakeHost } from './fake-host.js';
+import { MockEmbeddingProvider } from '../../../src/write/embedding.js';
+import * as hostCapabilities from '../../../src/host/v2/capabilities.js';
+import * as readiness from '../../../src/plugin/runtime-readiness.js';
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -25,11 +28,11 @@ function fixture(label: string, debug = false) {
   return { root, directory, config, environment };
 }
 
-test('P1-T1/T8/T10: real initializer, synchronous disposer function, Location directory not canonical/cwd, no host generate', async () => {
+test('P1-T1/T8/T10: async setup resolves to Cleanup; synchronous memoized shutdown; Location not canonical/cwd', async () => {
   const f = fixture('cp107-setup');
   const host = fakeHost(f.directory, f.root);
   let state!: SAMSPluginState;
-  const cleanup = await setup(host, { environment: f.environment, embeddingProvider: null, observe: (_a, s) => { state = s; } });
+  const cleanup = await host.mount(context => setup(context, { environment: f.environment, embeddingProvider: null, observe: (_a, s) => { state = s; } }));
   cleanups.push(cleanup);
   expect(typeof cleanup).toBe('function');
   expect(state.dbPath).toBe(join(f.directory, '.state', 'sams.db'));
@@ -37,7 +40,7 @@ test('P1-T1/T8/T10: real initializer, synchronous disposer function, Location di
   expect(state.sessionDb).toBeNull();
   expect(state.sessionRuntimeUnavailable).toContain('P1');
   expect(host.generationCalls).toBe(0);
-  const first = cleanup();
+  const first = host.evict(); // actual stored disposer, with no replacement setup
   expect(cleanup()).toBe(first);
   await first;
   expect(host.subscriptions).toBe(0);
@@ -67,36 +70,57 @@ test('P1-T2: health validation failure unwinds every acquired handle', () => {
   }
 });
 
-test('P1-T2: late metadata failure cancels timers and closes handles before rethrow', () => {
+test('P1-T2: late metadata failure has a real armed timer; setup unwinds before rethrow [control: remove-unwind]', async () => {
   const f = fixture('cp107-metadata-unwind');
-  const activation = new Activation(f.directory);
-  const host = capabilities(activation, () => {});
-  const unavailable = host.sessionRuntime!;
+  let activation!: Activation;
   let db!: import('bun:sqlite').Database;
-  host.sessionRuntime = input => {
-    db = input.db;
-    db.exec("CREATE TRIGGER cp107_fail_meta BEFORE INSERT ON project_meta BEGIN SELECT RAISE(ABORT, 'cp107 metadata failure'); END");
-    return unavailable(input);
-  };
-  expect(() => initializePlugin({ projectPath: f.directory, environment: f.environment, embeddingProvider: null, host })).toThrow('cp107 metadata failure');
-  expect(activation.abort.signal.aborted).toBe(true);
-  expect(() => db.query('SELECT 1').get()).toThrow();
+  let armed = false;
+  const original = hostCapabilities.capabilities;
+  const instrument = spyOn(hostCapabilities, 'capabilities').mockImplementation((a, configure) => {
+    activation = a;
+    const host = original(a, configure);
+    const unavailable = host.sessionRuntime!;
+    host.sessionRuntime = input => {
+      db = input.db;
+      db.exec("CREATE TRIGGER cp107_fail_meta BEFORE INSERT ON project_meta BEGIN SELECT RAISE(ABORT, 'cp107 metadata failure'); END");
+      return unavailable(input);
+    };
+    host.installTemplates = () => { armed = a.timers.size > 0; };
+    return host;
+  });
+  try {
+    await expect(setup(fakeHost(f.directory), { environment: f.environment, embeddingProvider: new MockEmbeddingProvider() }))
+      .rejects.toThrow('cp107 metadata failure');
+    expect(armed).toBe(true);
+    expect(activation.abort.signal.aborted).toBe(true);
+    expect(activation.timers.size).toBe(0);
+    expect(() => db.query('SELECT 1').get()).toThrow();
+    const firings = activation.timerFirings;
+    await Bun.sleep(220);
+    expect(activation.timerFirings).toBe(firings);
+  } finally { instrument.mockRestore(); await activation?.cleanup(); }
 });
 
-test('P1-T6: actual P1 capability seam keeps the OR predicate and initializer-only negative', async () => {
+test('P1-T6: actual guarded OR, initializer-only negative and no realm writes [controls: initializer-ready/AND/realm-publish]', async () => {
   const f = fixture('cp107-readiness');
   const realmKey = Symbol.for('dtd.sams.runtime-readiness.v1');
+  const peerRoot = join(f.root, 'peer-root');
+  readiness.publishSamsRuntimeReadiness(peerRoot);
   const before = Object.getOwnPropertyDescriptor(globalThis, realmKey)?.value;
+  const publish = spyOn(readiness, 'publishSamsRuntimeReadiness');
+  const release = spyOn(readiness, 'clearSamsRuntimeReadiness');
   let state!: SAMSPluginState;
   let activation!: Activation;
   const cleanup = await setup(fakeHost(f.directory), { environment: f.environment, embeddingProvider: null,
     observe: (a, s) => { activation = a; state = s; } });
   cleanups.push(cleanup);
+  cleanups.push(() => { publish.mockRestore(); release.mockRestore(); readiness.clearSamsRuntimeReadiness(peerRoot); });
   expect(activation.ready).toBe(false);
   const admission = (state.messageHandler as unknown as { deps: { onRuntimeReady: () => void } }).deps.onRuntimeReady;
   admission();
   expect(activation.ready).toBe(true);
   expect(activation.readinessRoute).toBe('admission');
+  expect(readiness.isSamsRuntimeReady(f.directory)).toBe(false);
   state.host!.readiness!.release(f.directory);
   expect(activation.ready).toBe(false);
   state.db!.prepare("UPDATE project_meta SET value = 'adopted' WHERE key = 'migration_status'").run();
@@ -107,6 +131,9 @@ test('P1-T6: actual P1 capability seam keeps the OR predicate and initializer-on
   expect(activation.readinessRoute).toBe('authority');
   await cleanup();
   expect(Object.getOwnPropertyDescriptor(globalThis, realmKey)?.value).toBe(before);
+  expect(readiness.isSamsRuntimeReady(peerRoot)).toBe(true);
+  expect(readiness.isSamsRuntimeReady(f.directory)).toBe(false);
+  expect(publish).not.toHaveBeenCalled(); expect(release).not.toHaveBeenCalled();
 });
 
 test('P1-T9/T13: selected-home diagnostics; off means no owned diagnostic and no deployed artifacts', async () => {

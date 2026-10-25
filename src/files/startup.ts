@@ -56,6 +56,7 @@ export interface FileIndexStartupDeps {
   backfillDelayMs?: number;
   /** CP107: optional host lifetime; defaults preserve the standalone/v1 path. */
   runOwned?: OwnedRun;
+  embeddingLifetime?: import('../host/v2/settlement.js').EmbeddingLifetime;
   schedule?: (kind: string, delay: number, work: () => void | Promise<unknown>) => unknown;
 }
 
@@ -123,6 +124,7 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps): Promise<F
       authorityPatterns: config.file_authority_patterns,
       vecAvailable: deps.vecAvailable,           // CP-049 C-05 — gate the embed drain
       runOwned: deps.runOwned,
+      embeddingLifetime: deps.embeddingLifetime,
     });
 
     // Remove deleted files from manifest (stale rows from offline deletions)
@@ -172,7 +174,7 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps): Promise<F
     // ─── Startup file embedding backfill (Decision 72 priority) ───
     if (deps.embeddingProvider && deps.vecAvailable) {
       const backfillEmbed = deps.embeddingProvider;
-      if (deps.schedule) deps.schedule('file-backfill', deps.backfillDelayMs ?? 500, () => runStartupFileBackfill(db, backfillEmbed, signal, true));
+      if (deps.schedule) deps.schedule('file-backfill', deps.backfillDelayMs ?? 500, () => runStartupFileBackfill(db, backfillEmbed, signal, true, deps.embeddingLifetime));
       else setTimeout(() => { void runStartupFileBackfill(db, backfillEmbed, signal); }, deps.backfillDelayMs ?? 500);
     }
     return 'completed';
@@ -195,7 +197,8 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps): Promise<F
 }
 
 /** Startup file embedding backfill (Decision 72 priority); stops once the instance is disposed. */
-async function runStartupFileBackfill(db: Database, embed: EmbeddingProvider, signal: AbortSignal, cancellableWait = false): Promise<void> {
+async function runStartupFileBackfill(db: Database, embed: EmbeddingProvider, signal: AbortSignal, cancellableWait = false,
+  lifetime?: import('../host/v2/settlement.js').EmbeddingLifetime): Promise<void> {
   try {
     let totalEmbedded = 0;
     let batchCount = 0;
@@ -208,7 +211,7 @@ async function runStartupFileBackfill(db: Database, embed: EmbeddingProvider, si
     // Process in batches until no more pending or cap reached
     while (batchCount < MAX_BATCHES) {
       if (signal.aborted) return;
-      const embedded = await backfillFileEmbeddings(db, embed, BATCH_SIZE);
+      const embedded = await backfillFileEmbeddings(db, embed, BATCH_SIZE, lifetime);
       if (signal.aborted) return;
 
       if (embedded === 0) {

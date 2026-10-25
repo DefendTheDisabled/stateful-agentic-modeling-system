@@ -409,10 +409,14 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   try {
     // CP-stm-086 audit S2: index resets take the write lock with a short wait. When another
     // window holds it, the reset is skipped (logged below); stuck rows wait for a later start.
-    const resetFiles = host?.isHeldByResidual?.(dbPath, 'project_files') ? { changes: 0 }
-      : withShortBusyWait(db, () => db.prepare("UPDATE project_files SET embedding_status = 'pending' WHERE embedding_status = 'in_progress'").run());
-    const resetSessions = host?.isHeldByResidual?.(dbPath, 'session_message_embeddings') ? { changes: 0 }
-      : withShortBusyWait(db, () => db.prepare("UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE embedding_status = 'in_progress'").run());
+    const resetFiles = withShortBusyWait(db, () => host?.liveClaims
+      ? db.prepare("UPDATE project_files SET embedding_status = 'pending' WHERE embedding_status = 'in_progress' AND id NOT IN (SELECT value FROM json_each(?))")
+        .run(JSON.stringify(host.liveClaims(dbPath, 'project_files')))
+      : db.prepare("UPDATE project_files SET embedding_status = 'pending' WHERE embedding_status = 'in_progress'").run());
+    const resetSessions = withShortBusyWait(db, () => host?.liveClaims
+      ? db.prepare("UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE embedding_status = 'in_progress' AND id NOT IN (SELECT value FROM json_each(?))")
+        .run(JSON.stringify(host.liveClaims(dbPath, 'session_message_embeddings')))
+      : db.prepare("UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE embedding_status = 'in_progress'").run());
     if (resetFiles.changes > 0 || resetSessions.changes > 0) {
       samsDebug.info('plugin', 'Reset stuck in_progress embeddings', { files: resetFiles.changes, sessions: resetSessions.changes });
     }
@@ -423,7 +427,12 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
 
   // Reset stuck/failed state entry embeddings — every startup is a fresh retry opportunity
   try {
-    const resetStateEntries = host?.isHeldByResidual?.(dbPath, 'state_entries') ? { changes: 0 } : db.prepare(
+    const resetStateEntries = host?.liveClaims ? db.prepare(
+      `UPDATE state_entries SET embedding_status = 'pending'
+       WHERE embedding_status IN ('in_progress', 'failed')
+         AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
+         AND id NOT IN (SELECT value FROM json_each(?))`
+    ).run(JSON.stringify(host.liveClaims(dbPath, 'state_entries'))) : db.prepare(
       `UPDATE state_entries SET embedding_status = 'pending'
        WHERE embedding_status IN ('in_progress', 'failed')
          AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`
@@ -634,7 +643,8 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
 
         while (batchCount < MAX_BATCHES) {
           if (backgroundAbort.signal.aborted) return;
-          const embedded = await backfillStateEntryEmbeddings(stateBackfillDb, stateBackfillEmbed, BATCH_SIZE, host ? backgroundAbort.signal : undefined);
+          const embedded = await backfillStateEntryEmbeddings(stateBackfillDb, stateBackfillEmbed, BATCH_SIZE,
+            host ? backgroundAbort.signal : undefined, host?.claim);
           if (backgroundAbort.signal.aborted) return;
 
           if (embedded === 0) {
@@ -785,6 +795,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       vecAvailable: vecLoaded,
       owner: instanceOwner,
       signal: backgroundAbort.signal,
+      embeddingLifetime: host ? { signal: backgroundAbort.signal, claim: host.claim } : undefined,
       runOwned: host ? (kind, work) => runOwned(kind, work, [embeddingClaimLease(dbPath, 'project_files')]) : undefined,
       schedule: host ? (kind, delay, work) => schedule(kind, delay, work, [embeddingClaimLease(dbPath, 'project_files')]) : undefined,
       // Set on state asynchronously (mutable reference — CP-022.13)

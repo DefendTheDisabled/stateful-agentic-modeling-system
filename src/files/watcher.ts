@@ -46,6 +46,7 @@ export class FileWatcher {
   private readonly authorityPatterns: Record<string, string[]>;
   private readonly vecAvailable: boolean;   // CP-049 C-05 — gate the embed drain (vec0 availability)
   private readonly runOwned?: OwnedRun;
+  private readonly embeddingLifetime?: import('../host/v2/settlement.js').EmbeddingLifetime;
 
   constructor(opts: {
     db: Database;
@@ -59,6 +60,7 @@ export class FileWatcher {
     authorityPatterns: Record<string, string[]>;
     vecAvailable?: boolean;   // CP-049 C-05 — trailing optional (default false); shared createWatcher() helper needs no change
     runOwned?: OwnedRun;
+    embeddingLifetime?: import('../host/v2/settlement.js').EmbeddingLifetime;
   }) {
     this.db = opts.db;
     this.projectPath = opts.projectPath;
@@ -71,6 +73,7 @@ export class FileWatcher {
     this.authorityPatterns = opts.authorityPatterns;
     this.vecAvailable = opts.vecAvailable ?? false;
     this.runOwned = opts.runOwned;
+    this.embeddingLifetime = opts.embeddingLifetime;
   }
 
   /** Start watching the project directory */
@@ -234,7 +237,7 @@ export class FileWatcher {
       let progressed = false;
       for (let i = 0; i < MAX_DRAIN_BATCHES; i++) {
         if (this.stopped) break;
-        const embedded = await backfillFileEmbeddings(this.db, provider);
+        const embedded = await backfillFileEmbeddings(this.db, provider, undefined, this.embeddingLifetime);
         if (embedded > 0) {
           progressed = true;
           await new Promise(r => setTimeout(r, 50)); // yield between GPU batches

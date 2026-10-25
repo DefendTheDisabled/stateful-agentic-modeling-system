@@ -4,7 +4,7 @@ import type { SessionIndexRunner } from '../../session/session-index-run.js';
 import type { SessionPipelineState } from '../../plugin/liveness.js';
 import { createLivenessState } from '../../plugin/liveness.js';
 import type { Activation, OwnedRun } from './activation.js';
-import { embeddingClaimLease } from './settlement.js';
+import type { ClaimTable, ClaimTracker } from './settlement.js';
 
 export interface SamsHostCapabilities {
   sessionRuntime?: (input: { db: Database; dbPath: string; projectPath: string }) => {
@@ -18,7 +18,8 @@ export interface SamsHostCapabilities {
   abort?: AbortController;
   run?: OwnedRun;
   schedule?: Activation['schedule'];
-  isHeldByResidual?: (dbPath: string, table: string) => boolean;
+  liveClaims?: (dbPath: string, table: ClaimTable) => readonly number[];
+  claim?: ClaimTracker;
   releaseTargetCache?: () => void;
   backupLifetime?: { run: OwnedRun; waitForClose: true };
 }
@@ -39,7 +40,8 @@ export function capabilities(activation: Activation, configureDebug: (config: Sa
       publish: (_root, route) => activation.publishReady(route),
       release: () => { activation.ready = false; },
     },
-    isHeldByResidual: (path, table) => activation.registry.held(embeddingClaimLease(path, table)),
+    liveClaims: (path, table) => activation.registry.liveClaims(path, table),
+    claim: (path, table, rows) => activation.registry.claim(activation.owner, path, table, rows),
     backupLifetime: { run: activation.run, waitForClose: true },
   };
 }

@@ -201,7 +201,9 @@ export async function backfillFileEmbeddings(
   db: Database,
   embeddingProvider: EmbeddingProvider,
   maxBatch: number = EMBEDDING_BATCH_SIZE,
+  lifetime?: import('../host/v2/settlement.js').EmbeddingLifetime,
 ): Promise<number> {
+  if (lifetime?.signal?.aborted) return 0;
   const batchSize = Math.min(maxBatch, EMBEDDING_MAX_BATCH_SIZE);
 
   // Claim rows atomically — prevents concurrent workers from picking the same rows.
@@ -218,6 +220,8 @@ export async function backfillFileEmbeddings(
   `).all(batchSize) as Array<{ id: number; chunk_content: string }>;
 
   if (claimed.length === 0) return 0;
+  const releaseClaim = lifetime?.claim?.(db.filename, 'project_files', claimed.map(row => row.id));
+  try {
 
   samsDebug.info('files', 'Embedding backfill batch starting', { claimedCount: claimed.length });
 
@@ -227,6 +231,13 @@ export async function backfillFileEmbeddings(
   // MAX_BATCH_ITEMS and a GPU→CPU latch can land between partitions, so a single binding for
   // the whole drain would have to misattribute one side of it.
   const { vectors: embeddings, bindings } = await embedDocumentBatchAttributed(embeddingProvider, texts);
+  if (lifetime?.signal?.aborted) {
+    // Release this operation's claims at settlement, without publishing cancelled vectors.
+    for (const row of claimed) db.prepare(
+      "UPDATE project_files SET embedding_status = 'pending' WHERE id = ? AND embedding_status = 'in_progress' AND chunk_content = ?"
+    ).run(row.id, row.chunk_content);
+    return 0;
+  }
 
   // Detect batch-level failure vs per-item failure.
   // Pipeline either succeeds for all or fails for all — allFailed means transient error.
@@ -296,6 +307,7 @@ export async function backfillFileEmbeddings(
 
   samsDebug.info('files', 'Embedding backfill batch complete', { embedded, total: claimed.length });
   return embedded;
+  } finally { releaseClaim?.(); }
 }
 
 /**

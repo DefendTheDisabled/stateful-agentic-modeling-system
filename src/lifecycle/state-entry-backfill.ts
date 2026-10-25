@@ -85,6 +85,7 @@ export async function backfillStateEntryEmbeddings(
   embeddingProvider: EmbeddingProvider,
   maxBatch: number = EMBEDDING_BATCH_SIZE,
   signal?: AbortSignal,
+  claim?: import('../host/v2/settlement.js').ClaimTracker,
 ): Promise<number> {
   if (signal?.aborted) return 0;
   const batchSize = Math.min(maxBatch, EMBEDDING_MAX_BATCH_SIZE);
@@ -114,6 +115,8 @@ export async function backfillStateEntryEmbeddings(
   const activeClaims = claimed.filter(row => isActiveEntryType(row.type));
 
   if (activeClaims.length === 0) return 0;
+  const releaseClaim = claim?.(db.filename, 'state_entries', activeClaims.map(row => row.id));
+  try {
 
   samsDebug.info('lifecycle', 'State entry embedding backfill batch starting', { claimedCount: activeClaims.length });
 
@@ -235,4 +238,5 @@ export async function backfillStateEntryEmbeddings(
 
   samsDebug.info('lifecycle', 'State entry embedding backfill batch complete', { embedded, total: activeClaims.length });
   return embedded;
+  } finally { releaseClaim?.(); }
 }
