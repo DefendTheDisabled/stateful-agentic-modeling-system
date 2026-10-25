@@ -271,13 +271,59 @@ describe('CP106 one-time state refresh, counters and resumability', () => {
   });
 });
 
-describe('CP106 unknown-only legacy checks and monotone publication', () => {
+describe('CP106 binding admission, sample veto and monotone publication', () => {
+  for (const table of ['vec_project_files', 'vec_session_messages'] as const) {
+    test(`U1 same binding + passing sample admits by binding and finishes: ${table}`, async () => {
+      const { c, v } = contract(); const db = fixture(), p = new Provider();
+      const cohort = v.legacySpaceForBinding(GPU.binding)!;
+      const id = table === 'vec_project_files' ? file(db, 'compatible input') : session(db, 'compatible input');
+      legacy(db, table, id, { cohort: cohort.spaceId, binding: GPU.binding, cosine: 0.99988 });
+      const result = await c.runVectorCurrencyJob(db, p, { yield: noYield });
+      const receipt = verdict(db, table, cohort.spaceId), basis = JSON.parse(receipt?.basis ?? '{}');
+      expect(receipt?.verdict).toBe('admitted'); expect(basis.basis).toBe('binding');
+      expect(basis.sampleSize).toBe(1); expect(basis.below9999).toBe(1);
+      expect(basis.minimumCosine).toBeCloseTo(0.99988, 5);
+      expect(result).toMatchObject({ checkedCohorts: 1, refusedCohorts: 0, remainingCohorts: 0, done: true });
+      expect(v.getEligibleVector(db, table, id, v.spaceFromAttribution(GPU))).not.toBeNull();
+      const next = new Provider(); expect((await c.runVectorCurrencyJob(db, next)).done).toBe(true);
+      expect(next.scalarCalls.concat(next.batchCalls.flat())).toEqual([]);
+    });
+
+    test(`U1 same binding + failing sample is vetoed and logically queued: ${table}`, async () => {
+      const { c, v } = contract(); const db = fixture(), p = new Provider();
+      const cohort = v.legacySpaceForBinding(GPU.binding)!;
+      const id = table === 'vec_project_files' ? file(db, 'stale compatible') : session(db, 'stale compatible');
+      const pid = legacy(db, table, id, { cohort: cohort.spaceId, binding: GPU.binding, cosine: 0.98 });
+      const result = await c.runVectorCurrencyJob(db, p, { yield: noYield });
+      const receipt = verdict(db, table, cohort.spaceId), basis = JSON.parse(receipt?.basis ?? '{}');
+      expect(receipt).toMatchObject({ verdict: 'refused', failing_pid: pid });
+      expect(basis.basis).toBe('binding'); expect(basis.integrityVeto).toBe(true);
+      expect(basis.minimumCosine).toBeCloseTo(0.98, 5);
+      expect(result).toMatchObject({ checkedCohorts: 1, refusedCohorts: 1, remainingCohorts: 0, done: true });
+      expect(v.getEligibleVector(db, table, id, v.spaceFromAttribution(GPU))).toBeNull();
+      // Refusal queues derived work; it does not grant dispatch or alter the old source/vector.
+      expect(provenance(db, table, id).pid).toBe(pid);
+      const source = table === 'vec_project_files' ? 'project_files' : 'session_message_embeddings';
+      expect(db.query<any, [number]>(`SELECT embedding_status FROM ${source} WHERE id=?`).get(id).embedding_status).toBe('complete');
+    });
+  }
+
+  test('U1 unknown recorded binding + passing numerical sample is refused, not sentinel admission', async () => {
+    const { c, v } = contract(); const db = fixture(), p = new Provider(), id = file(db, 'unrecognized binding');
+    legacy(db, 'vec_project_files', id, { binding: 'unregistered/gpu', cosine: 1 });
+    const result = await c.runVectorCurrencyJob(db, p, { yield: noYield });
+    expect(verdict(db).verdict).toBe('refused'); expect(p.batchCalls).toEqual([]);
+    expect(result).toMatchObject({ refusedCohorts: 1, remainingCohorts: 0, done: true });
+    expect(v.getEligibleVector(db, 'vec_project_files', id, v.spaceFromAttribution(GPU))).toBeNull();
+  });
+
   for (const [cosine, disposition] of [[0.99988, 'admitted'], [0.98, 'refused']] as const) test(`unknown physical precision control ${cosine} is ${disposition}, independent of 0.9999 reporting`, async () => {
     const { c, v } = contract(); const db = fixture(), id = file(db, 'unknown input'); legacy(db, 'vec_project_files', id, { cosine }); const p = new Provider();
     expect(v.getEligibleVector(db, 'vec_project_files', id, v.spaceFromAttribution(GPU))).toBeNull();
     const result = await c.runVectorCurrencyJob(db, p, { yield: noYield });
     const receipt = verdict(db), basis = JSON.parse(receipt.basis);
-    expect(receipt.verdict).toBe(disposition); expect(basis.sampleSize).toBe(1); expect(basis.below9999).toBe(1);
+    expect(receipt.verdict).toBe(disposition); expect(basis.basis).toBe('sample');
+    expect(basis.sampleSize).toBe(1); expect(basis.below9999).toBe(1);
     expect(basis.minimumCosine).toBeCloseTo(cosine, 5); expect(result.done).toBe(true);
     expect(!!v.getEligibleVector(db, 'vec_project_files', id, v.spaceFromAttribution(GPU))).toBe(disposition === 'admitted');
     expect(provenance(db, 'vec_project_files', id).basis).toBe('legacy');

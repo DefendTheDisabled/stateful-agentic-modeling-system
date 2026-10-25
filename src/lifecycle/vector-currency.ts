@@ -344,7 +344,7 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
         const incompatible = incompatibleLegacyPid(db, table, cohort, currentSpace);
         if (incompatible !== null) {
           const check: LegacyCheckResult = { verdict: 'refused', failingPid: incompatible, sampleSize: 0,
-            minimumCosine: null, below9999: 0, basis: JSON.stringify({ criterion: 'known binding/label incompatible; numerical admission forbidden', bindingMode: mode }) };
+            minimumCosine: null, below9999: 0, basis: JSON.stringify({ basis: 'binding', criterion: 'known binding/label incompatible; numerical admission forbidden', bindingMode: mode }) };
           if (publishLegacyVerdict(db, table, cohort, currentSpace, check)) {
             result.checkedCohorts++; result.refusedCohorts++; countWork(db, 'checkedCohorts'); countWork(db, 'refusedCohorts');
           } else result.skipped++;
@@ -352,9 +352,10 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
         }
         if (!canStoreInto(db, table, mode).allowed) continue;
         const kind = db.query<{ kind: string }, [string]>('SELECT kind FROM vector_spaces WHERE space_id=?').get(cohort)?.kind;
-        // ISC6609 owns the known-compatible concrete disposition. Until answered, it is
-        // deliberately unfinished, not silently admitted by this numerical sample.
-        if (kind !== 'legacy-unknown') continue;
+        // ISC8433: a compatible known label admits by binding; the sample can only veto.
+        // Only the unattributed sentinel admits by sample. Recorded unknown/foreign
+        // bindings were refused above, regardless of how similar their vectors are.
+        if (kind !== 'legacy-known' && !(kind === 'legacy-unknown' && cohort === 'legacy-unknown@legacy')) continue;
         const snapshot = cohortSnapshot(db, table, cohort);
         let sample: SampleRow[];
         try { sample = samples(db, table, cohort); } catch { result.failed++; continue; }
@@ -385,8 +386,11 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
         const check: LegacyCheckResult = {
           verdict: failingPid === null ? 'admitted' : 'refused', sampleSize: sample.length,
           minimumCosine: sample.length ? minimum : null, below9999: below, failingPid,
-          basis: JSON.stringify({ sampleSize: sample.length, minimumCosine: sample.length ? minimum : null,
-            below9999: below, bindingMode: mode, criterion: 'minimum >=0.99',
+          basis: JSON.stringify({ basis: kind === 'legacy-known' ? 'binding' : 'sample',
+            integrityVeto: kind === 'legacy-known' && failingPid !== null,
+            sampleSize: sample.length, minimumCosine: sample.length ? minimum : null,
+            below9999: below, bindingMode: mode, criterion: kind === 'legacy-known'
+              ? 'compatible binding; minimum <0.99 vetoes only' : 'minimum >=0.99',
             ...(sample.length ? {} : { note: 'no physical vectors' }) }),
         };
         await options.beforeVerdictCommit?.({ table, spaceId: cohort });
