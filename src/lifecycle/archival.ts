@@ -10,7 +10,7 @@
 import { Database } from 'bun:sqlite';
 import { cosineSimilarity } from '../utils/math.js';
 import { ENTRY_TYPES, assertActiveEntryType, isActiveEntryType } from '../types.js';
-import { getEligibleVector, type VectorMode } from '../embedding/vector-space.js';
+import { getEligibleVectors, type VectorMode } from '../embedding/vector-space.js';
 import {
   MERGE_COHERENCE_THRESHOLD,
   DEMOTION_TIMEOUT_DAYS,
@@ -128,13 +128,10 @@ export async function checkFalseCoherence(
 
   // Get embeddings for all entries
   const embeddings: Map<string, Float32Array> = new Map();
+  const vectors = getEligibleVectors(db, 'vec_state_entries', entries.map(entry => entry.id), undefined, mode);
   for (const entry of entries) {
-    try {
-      const embedding = getEligibleVector(db, 'vec_state_entries', entry.id, undefined, mode);
-      if (embedding) embeddings.set(entry.entry_id, embedding);
-    } catch {
-      // vec0 not available — skip embedding check
-    }
+    const embedding = vectors.get(entry.id);
+    if (embedding) embeddings.set(entry.entry_id, embedding);
   }
 
   // If we don't have enough embeddings, return degenerate result

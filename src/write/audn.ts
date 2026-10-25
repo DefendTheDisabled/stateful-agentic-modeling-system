@@ -12,7 +12,7 @@ import { Database } from 'bun:sqlite';
 import { ENTRY_TYPES, assertActiveEntryType, isActiveEntryType } from '../types.js';
 import { cosineSimilarity } from '../utils/math.js';
 import type { SimilarEntrySuggestion, EntryType, WriteDuplicateCheckNote } from '../types.js';
-import { admittedBindings, getEligibleVector, spaceFromAttribution, type VectorMode, type VectorSpace } from '../embedding/vector-space.js';
+import { admittedBindings, getEligibleVectors, spaceFromAttribution, type VectorMode, type VectorSpace } from '../embedding/vector-space.js';
 import {
   AUDN_MERGE_THRESHOLD,
   AUDN_FTS5_MERGE_THRESHOLD,
@@ -166,9 +166,10 @@ function audnEmbeddingSimilarity(
   let bestSimilarity = -1;
   let compared = false;
   const matches: Array<{ row: CandidateRow; similarity: number }> = [];
+  const vectors = getEligibleVectors(db, 'vec_state_entries', candidates.map(candidate => candidate.id), options?.vectorSpace, options?.mode ?? 'gpu');
 
   for (const candidate of candidates) {
-    const embRow = getEligibleVector(db, 'vec_state_entries', candidate.id, options?.vectorSpace, options?.mode ?? 'gpu');
+    const embRow = vectors.get(candidate.id);
     if (!embRow) continue;
 
     compared = true;

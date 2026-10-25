@@ -1,7 +1,7 @@
 /** CP-stm-106 reader discriminants. Run unchanged with the production readers reverted to a8615f9.
  * The CP106 schema/store fixture stays identical in both arms; no absent-export/import is a red result.
  */
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -21,6 +21,8 @@ import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { enterUnavailable, getEmbeddingAvailability, resetEmbeddingHealthForTests } from '../../src/core/embedding-health.js';
 import * as oplog from '../../src/core/embedding-operational-log.js';
 import type { EmbeddingProvider, QueryEmbeddingMissDetail } from '../../src/types.js';
+import { checkAUDN } from '../../src/write/audn.js';
+import { checkFalseCoherence } from '../../src/lifecycle/archival.js';
 
 const ATTR = { binding: 'webgpu/fp16', modelArtifactManifest: 'cp106-model-a', tokenizerArtifactManifest: 'cp106-tokenizer-a' };
 const SPACE = spaceFromAttribution(ATTR)!;
@@ -95,6 +97,36 @@ function search(db: Database, p: EmbeddingProvider, family: 'r0f' | 'l1' | 'b2c'
 }
 
 describe('G-QUERY: native cuts and physical B2c populations', () => {
+  test('U3 M2: start and scoped readers execute eligibility a bounded number of times at 2000 entries', async () => {
+    const db = fixture();
+    db.transaction(() => { for (let i = 1; i <= 2000; i++) state(db, `home:${i}`, 0.99); })();
+    const data = readSnapshotData(db, '2026-10-25T00:00:00Z');
+    let executions = 0;
+    const spies = (['query', 'prepare'] as const).map(method => {
+      const original = db[method].bind(db);
+      return spyOn(db, method).mockImplementation(((sql: string, ...args: any[]) => {
+        const statement = (original as any)(sql, ...args);
+        if (!/FROM vector_provenance p\b/.test(sql)) return statement;
+        return new Proxy(statement, { get(target, property) {
+          const value = Reflect.get(target, property);
+          return typeof value === 'function' ? (...params: any[]) => {
+            if (property === 'get' || property === 'all' || property === 'run') executions++;
+            return value.apply(target, params);
+          } : value;
+        } });
+      }) as any);
+    });
+    try {
+      const evidence = readStartIndexEvidence(db, data, data.rows, [], 'home', unit(), new Map(), [], SPACE);
+      expect(evidence.cosines.size).toBe(2000); expect(executions).toBeGreaterThan(0); expect(executions).toBeLessThanOrEqual(4);
+      executions = 0;
+      const decision = checkAUDN(db, 'different text', 'different hash', unit(), { type: 'observation', section: 'selected', vectorSpace: SPACE });
+      expect(decision.action).toBe('MERGE_SUGGESTED'); expect(executions).toBeGreaterThan(0); expect(executions).toBeLessThanOrEqual(4);
+      executions = 0;
+      expect((await checkFalseCoherence(db, data.rows.slice(0, 20).map(row => row.entry_id))).pair_similarities).toHaveLength(190);
+      expect(executions).toBeGreaterThan(0); expect(executions).toBeLessThanOrEqual(4);
+    } finally { for (const spy of spies) spy.mockRestore(); }
+  });
   for (const family of ['r0f', 'l1', 'b2c'] as const) test(`${family}: provenance and scope intersect before k; ineligible crowd cannot consume slots`, async () => {
     const db = fixture(), { p } = provider();
     const target = state(db, 'home:1');

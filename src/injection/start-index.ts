@@ -1,7 +1,7 @@
 /** CP-stm-085 B4: local evidence, ordinal head fusion and expiring curated reserve. */
 import type { Database } from 'bun:sqlite';
 import type { IndexLease, StartIndexEntry, StartIndexHead, MeaningSkipped } from '../types.js';
-import { eligibleRowidsSql, type VectorSpace } from '../embedding/vector-space.js';
+import { getEligibleVectors, type VectorSpace } from '../embedding/vector-space.js';
 import { withSearchReadSnapshot } from '../read/search-experiment.js';
 import { searchMeaningVerdict } from '../core/search-scope.js';
 import { eventTimeMs } from '../core/entry-events.js';
@@ -96,13 +96,10 @@ export function readStartIndexEvidence(
         queryEvaluated = verdict.usable;
         if (!verdict.usable) return;
         // Eligibility is resolved once in THIS snapshot, not re-read for every entry and never cached across starts.
-        const eligible = eligibleRowidsSql(db, 'vec_state_entries', querySpace);
-        const lookup = db.prepare<{ content_embedding: unknown }, any[]>(
-          `SELECT content_embedding FROM vec_state_entries WHERE rowid=? AND rowid IN (${eligible.sql})`,
-        );
+        const vectors = getEligibleVectors(db, 'vec_state_entries', universe.map(row => row.id), querySpace);
         for (const row of universe) {
           try {
-            const stored = vector(lookup.get(row.id, ...eligible.params)?.content_embedding);
+            const stored = vector(vectors.get(row.id));
             const value = stored ? cosine(query, stored) : null;
             if (value !== null) cosines.set(row.id, value);
           } catch { /* A missing/bad row vector affects matching only. */ }

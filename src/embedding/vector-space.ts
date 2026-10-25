@@ -306,22 +306,30 @@ export function eligibleRowidsSql(
 
 export function getEligibleVector(db: Database, table: VectorTable, rowid: number,
   querySpace?: VectorSpace | string | null, mode?: VectorMode): Float32Array | null {
+  return getEligibleVectors(db, table, [rowid], querySpace, mode).get(rowid) ?? null;
+}
+
+/** Resolve eligibility once per reader call, in the same snapshot as every physical fetch. */
+export function getEligibleVectors(db: Database, table: VectorTable, rowids: readonly number[],
+  querySpace?: VectorSpace | string | null, mode?: VectorMode): Map<number, Float32Array> {
+  const result = new Map<number, Float32Array>();
+  if (!rowids.length) return result;
   let opened = false;
   try {
     const family = vectorFamily(table);
-    if (!family) return null;
+    if (!family) return result;
     const storage = family.storage;
     // The first metadata read pins a WAL snapshot through the physical fetch. A
     // nested read savepoint never commits or takes over the caller's transaction.
     db.exec('SAVEPOINT read_eligible_vector'); opened = true;
-    const eligible = eligibleRowidsSql(db, table, querySpace, 'SELECT ?', [rowid], mode);
-    const row = db.query<{ embedding: Uint8Array }, SQLQueryBindings[]>(`
-      SELECT ${storage.vector} AS embedding FROM ${storage.table}
-      WHERE ${storage.rowid} IN (${eligible.sql})`).get(...eligible.params as SQLQueryBindings[]);
-    let result: Float32Array | null = null;
-    if (row?.embedding) {
+    const eligible = eligibleRowidsSql(db, table, querySpace, 'SELECT value FROM json_each(?)', [JSON.stringify(rowids)], mode);
+    const rows = db.query<{ rowid: number; embedding: Uint8Array }, SQLQueryBindings[]>(`
+      SELECT ${storage.rowid} AS rowid,${storage.vector} AS embedding FROM ${storage.table}
+      WHERE ${storage.rowid} IN (${eligible.sql})`).all(...eligible.params as SQLQueryBindings[]);
+    for (const row of rows) {
+      if (!row.embedding || row.embedding.byteLength % Float32Array.BYTES_PER_ELEMENT) continue;
       const bytes = new Uint8Array(row.embedding);
-      result = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / Float32Array.BYTES_PER_ELEMENT);
+      result.set(row.rowid, new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / Float32Array.BYTES_PER_ELEMENT));
     }
     db.exec('RELEASE read_eligible_vector'); opened = false;
     return result;
@@ -329,7 +337,7 @@ export function getEligibleVector(db: Database, table: VectorTable, rowid: numbe
     if (opened) {
       try { db.exec('ROLLBACK TO read_eligible_vector; RELEASE read_eligible_vector'); } catch { /* preserve caller transaction on connection failure */ }
     }
-    return null;
+    return new Map();
   }
 }
 

@@ -23,7 +23,7 @@ import type {
 } from '../types.js';
 import { assertActiveEntryType } from '../types.js';
 import { applyContentEdits } from './content-edits.js';
-import { storeVector, getEligibleVector } from '../embedding/vector-space.js';
+import { storeVector, getEligibleVectors } from '../embedding/vector-space.js';
 import { embedDocumentAttributed } from './embedding.js';
 import {
   MERGE_COHERENCE_THRESHOLD,
@@ -1107,13 +1107,9 @@ export async function mergeEntries(
   const lowPairs: { entry_a: string; entry_b: string; similarity: number }[] = [];
 
   // Get embeddings for all source entries
-  const sourceEmbeddings: Map<number, Float32Array> = new Map();
-  let hasAllEmbeddings = true;
-  for (const entry of sourceEntries) {
-    const vector = getEligibleVector(db, 'vec_state_entries', entry.id, undefined, embeddingProvider?.embeddingMode ?? 'gpu');
-    if (vector) sourceEmbeddings.set(entry.id, vector);
-    else hasAllEmbeddings = false;
-  }
+  const sourceEmbeddings = getEligibleVectors(db, 'vec_state_entries', sourceEntries.map(entry => entry.id),
+    undefined, embeddingProvider?.embeddingMode ?? 'gpu');
+  const hasAllEmbeddings = sourceEntries.every(entry => sourceEmbeddings.has(entry.id));
 
   if (sourceEmbeddings.size >= 2) {
     // Check pairwise cosine similarity
