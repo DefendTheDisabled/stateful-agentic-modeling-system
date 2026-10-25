@@ -14,6 +14,7 @@ import { loadExtensions } from '../../src/core/database.js';
 import { applyVecSchema } from '../../src/core/schema.js';
 import { getEligibleVector, spaceFromAttribution, storeVector } from '../../src/embedding/vector-space.js';
 import { auditVectorCurrency } from '../../src/lifecycle/vector-currency.js';
+import { prepareVectorRecoveryStartup } from '../../src/lifecycle/embedding-recovery-runtime.js';
 
 const { initialGenerations, writeGenerations, writeSupervisorExit } = failureRecord;
 const readGpuRecovery = feature<typeof failureRecord.readGpuRecovery>(failureRecord, 'readGpuRecovery');
@@ -120,5 +121,36 @@ test('U1 old FTS-only writer census residual: same text preserves; changed text 
     expect((await auditVectorCurrency(db, 'vec_session_messages', { yield: async () => {} })).quarantined).toBe(1);
     expect(getEligibleVector(db, 'vec_session_messages', 1, spaceFromAttribution(attribution))).toBeNull();
     expect(db.query<any, []>('SELECT content FROM session_content_fts WHERE rowid=1').get().content).toBe('changed FTS input');
+  } finally { db.close(); }
+});
+
+test('U3R S-B: actual ca56 B1 rebuild rolls forward through the startup fence and audit without restoring unique state', async () => {
+  const oldSchema: typeof import('../../src/core/schema.js') = await legacy('src/core/schema.ts');
+  const db = new Database(':memory:');
+  try {
+    expect(initializeProjectDatabase(db).migrationResult.success).toBe(true);
+    expect(loadExtensions(db).vecLoaded).toBe(true); applyVecSchema(db);
+    db.exec("UPDATE schema_migrations SET applied_at='2000-01-01 00:00:00' WHERE version=18");
+    db.exec("INSERT INTO state_entries(entry_id,type,content,actor_type) VALUES('rollback:unique','observation','unique state written during rollback','agent')");
+    const unique = JSON.stringify(db.query("SELECT * FROM state_entries WHERE entry_id='rollback:unique'").get());
+    db.exec("INSERT INTO session_message_embeddings(id,session_id,message_index,role,content_hash,embedding_status) VALUES(1,'old',0,'user','old','complete')");
+    db.exec("INSERT INTO session_content_fts(rowid,session_id,message_id,chunk_index,content) VALUES(1,'old',0,0,'old source')");
+    const vector = new Float32Array(768); vector[0] = 1;
+    db.query('INSERT INTO vec_session_messages(rowid,content_embedding) VALUES(1,?)').run(vector);
+    db.exec("INSERT INTO vector_provenance(vec_table,vec_rowid,space_id,basis) VALUES('vec_session_messages',1,'legacy-unknown@legacy','legacy')");
+    // Exercise the unchanged exported ca56 module, not a hand-written event or rebuild.
+    db.exec('DROP TABLE session_content_fts');
+    expect(oldSchema.ensureIndexTables(db, { vecLoaded: true }).outcome).not.toBe('present');
+    const event = JSON.parse(db.query<{ value: string }, []>("SELECT value FROM project_meta WHERE key='index_tables_recreated'").get()!.value);
+    expect([...event.created, ...event.dropped, ...event.vector_tables_recreated]).toContain('session_message_embeddings');
+    db.exec("INSERT INTO session_message_embeddings(id,session_id,message_index,role,content_hash,embedding_status) VALUES(1,'new',0,'user','new','complete')");
+    db.exec("INSERT INTO session_content_fts(rowid,session_id,message_id,chunk_index,content) VALUES(1,'new',0,0,'new source at reused id')");
+    db.query('INSERT INTO vec_session_messages(rowid,content_embedding) VALUES(1,?)').run(vector);
+    expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM vector_provenance WHERE vec_table='vec_session_messages'").get()!.n).toBe(1);
+    prepareVectorRecoveryStartup(db);
+    expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM vector_provenance WHERE vec_table='vec_session_messages'").get()!.n).toBe(0);
+    expect((await auditVectorCurrency(db, 'vec_session_messages', { yield: async () => {} })).queuedMissingProvenance).toBe(1);
+    expect(db.query<{ embedding_status: string }, []>('SELECT embedding_status FROM session_message_embeddings WHERE id=1').get()!.embedding_status).toBe('pending');
+    expect(JSON.stringify(db.query("SELECT * FROM state_entries WHERE entry_id='rollback:unique'").get())).toBe(unique);
   } finally { db.close(); }
 });
