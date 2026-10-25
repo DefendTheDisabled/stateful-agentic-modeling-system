@@ -40,6 +40,7 @@ import { samsDebug } from '../core/debug.js';
 // package, no FFI at load time, no realm guard), never the model itself.
 import { composeProductionBroker, type ProductionBrokerOptions } from '../embedding/broker/production.js';
 import type { ExecutionProvider } from '../embedding/broker/execution-profile.js';
+import { createRetryableBrokerProviders, type LocalBrokerNotice } from '../embedding/broker/provider.js';
 // DD-09's degradation machinery. Reused rather than reimplemented: the episode semantics
 // (first failure enters CP-062's condition, later ones absorbed) are subtle enough that a
 // parallel implementation would be a second thing to keep correct.
@@ -435,6 +436,7 @@ export class UnavailableEmbeddingProvider implements EmbeddingProvider {
   /** Fixed facts about the model, answerable without one — as the broker façade answers them. */
   readonly dimensions = EMBEDDING_DIMENSIONS;
   readonly modelId = EMBEDDING_MODEL_ID;
+  readonly setup_action?: string;
   /**
    * CP-stm-092 P7: the refusal's typed cause, known at construction, so `sams_status` and search
    * metadata report it before any embed has entered the realm condition. Absent when a caller
@@ -447,6 +449,7 @@ export class UnavailableEmbeddingProvider implements EmbeddingProvider {
   constructor(seam: AvailabilitySeam, cause?: EmbeddingStartRefusalCause) {
     this.seam = seam;
     if (cause !== undefined) this.startRefusal = Object.freeze({ reason: 'broker_cannot_start', cause } as const);
+    if (cause === 'linux_provider_unqualified') this.setup_action = 'Remove embedding_broker_execution_provider from the global, custom and project config layers that set it, then reopen. Absence selects Windows WebGPU and Linux CPU; an explicit CPU value affects both when a file is shared. Present values, including historical generated pins, are preserved.';
   }
 
   /**
@@ -582,6 +585,7 @@ export function refusedEmbeddingProviderPair(cause: EmbeddingStartRefusalCause):
 export function createEmbeddingProvider(
   config: EmbeddingProviderSelection,
   overrides?: Pick<ProductionBrokerOptions, 'modelsRoot'>,
+  onLocalNotice?: LocalBrokerNotice,
 ): EmbeddingProviderPair {
   if (!config.embedding_broker_enabled) {
     // §14.2's rollback, reached ONLY here — by an explicit operator choice in sams.json.
@@ -606,12 +610,26 @@ export function createEmbeddingProvider(
   });
 
   if (!result.ok) {
+    if ('startupDetail' in result) {
+      const deferred = createRetryableBrokerProviders({ modelId: EMBEDDING_MODEL_ID, dimensions: EMBEDDING_DIMENSIONS,
+        initialDetail: result.startupDetail, onLocalNotice, compose: () => {
+          const retried = result.retry();
+          if (retried.ok) return { kind: 'ready', providers: retried.composition.providers };
+          if ('startupDetail' in retried) return { kind: 'retry', detail: retried.startupDetail };
+          return { kind: 'conflict' };
+        } });
+      return deferred;
+    }
     if ('conflict' in result) {
       samsDebug.info('embedding', 'local broker composition conflict — realm client retained', {
         reason: result.conflict, diagnostic: result.diagnostic,
       });
       const local = new LocalUnavailableEmbeddingProvider();
       return { foreground: local, background: local };
+    }
+    if (result.reason === 'linux_provider_unqualified') {
+      const local = new UnavailableEmbeddingProvider(new AvailabilitySeam(), result.reason);
+      return { foreground: local, background: local }; // NO realm mirror/toast for this local policy refusal
     }
     return refusedEmbeddingProviderPair(result.reason);
   }

@@ -1293,7 +1293,7 @@ describe('CP-062 audit finding MF-10 - no generation metadata survives a preflig
 
 // Edited by: Assistant-Sonnet 2026-10-09T23:36-05:00 - CP-stm-080 integration-preservation arms, authored for Partner-GPT.
 if (!MODEL_CACHE_AVAILABLE) {
-  console.warn('[CP-stm-080] REPORTED SKIP: real-provider unit-norm test - no populated model cache (test-home/cache/sams/models) was found above the package root');
+  console.warn('[CP-stm-080] REPORTED SKIP: real-provider unit-norm test - no explicit marked public model input (SAMS_TEST_PUBLIC_MODELS_ROOT)');
 }
 describe('CP-stm-080 C1 premise: real-provider vectors are unit length', () => {
   function expectUnit(path: string, vector: Float32Array | null): void {

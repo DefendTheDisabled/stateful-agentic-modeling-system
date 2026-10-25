@@ -173,12 +173,19 @@ describe('CP-063 §4.11.1a / §4.11.2 — the identity derived from `R` for obje
   test('DISCRIMINATING: case-insensitive, because Windows paths are', () => {
     // Two instances spelling LOCALAPPDATA with different casing must reach the SAME object,
     // or they fork the singleton while both believe they hold it.
-    expect(runtimeDirectoryIdentity('C:\\LocalApp\\sams'))
-      .toBe(runtimeDirectoryIdentity('c:\\localapp\\SAMS'));
+    expect(runtimeDirectoryIdentity('C:\\LocalApp\\sams', 'win32'))
+      .toBe(runtimeDirectoryIdentity('c:\\localapp\\SAMS', 'win32'));
     // CONTROL: genuinely different directories must NOT collide, or the case-folding above
     // would be passing on an implementation that returns a constant.
-    expect(runtimeDirectoryIdentity('C:\\LocalApp\\sams'))
-      .not.toBe(runtimeDirectoryIdentity('C:\\LocalApp\\sams2'));
+    expect(runtimeDirectoryIdentity('C:\\LocalApp\\sams', 'win32'))
+      .not.toBe(runtimeDirectoryIdentity('C:\\LocalApp\\sams2', 'win32'));
+  });
+
+  test('CP-093 §3.2: Linux case-distinct directories must not share an identity', () => {
+    expect(runtimeDirectoryIdentity('/private/SAMS', 'linux'))
+      .not.toBe(runtimeDirectoryIdentity('/private/sams', 'linux'));
+    expect(runtimeDirectoryIdentity('/private/SAMS', 'linux'))
+      .toBe(runtimeDirectoryIdentity('/private/SAMS', 'linux'));
   });
 });
 

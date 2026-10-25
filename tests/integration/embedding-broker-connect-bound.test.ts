@@ -158,7 +158,7 @@ afterAll(() => {
 /** A directory with a valid, readable generation pair — what discovery requires to probe. */
 function freshPair(name: string): { dir: string; endpoint: string } {
   const dir = join(root, name);
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   writeToken(dir, generateToken());
   const endpoint = freshEndpointName(dir);
   writeEndpoint(dir, endpoint);
@@ -736,7 +736,7 @@ describe('CP-063 §4.7 — a starting supervisor whose connects time out is WAIT
     // publishes its endpoint BEFORE its model is loaded; clients arriving in that window meet a
     // listener that cannot yet accept them.
     const dir = join(root, 'still-starting');
-    mkdirSync(dir, { recursive: true });
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
 
     const rig = clientRig(dir, async () => new Promise(() => { /* never settles */ }), {
       handshakeTimeoutMs: 120,

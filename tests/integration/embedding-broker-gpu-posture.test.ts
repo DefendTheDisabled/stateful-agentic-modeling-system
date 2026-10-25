@@ -28,6 +28,8 @@
  */
 
 import { describe, expect, test } from 'bun:test';
+import { testInterpreterProof } from '../fixtures/broker-interpreter-fixture.js';
+const INTERPRETER_PROOF = await testInterpreterProof();
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -411,7 +413,7 @@ async function runKillPath(script: {
 }): Promise<{ events: Array<{ event: WorkerHostDiagnostic; detail?: string }>; readings: number }> {
   const layout = getCurrentIsolationLayout();
   const dir = join(layout.temp, `gpu-posture-liveness-${script.unanswerableReadings}-${script.thenValue}`);
-  mkdirSync(join(dir, 'run'), { recursive: true });
+  mkdirSync(join(dir, 'run'), { recursive: true, mode: 0o700 });
   const entry = join(dir, 'worker.mjs');
   await Bun.write(entry, '// never executed by this rig\n');
 
@@ -421,6 +423,7 @@ async function runKillPath(script: {
   const host = new BrokerWorkerHost(
     {
       workerEntry: entry,
+      interpreterProof: INTERPRETER_PROOF,
       workingDirectory: join(dir, 'run'),
       cacheRoot: join(dir, 'cache'),
       executionProvider: 'cpu',

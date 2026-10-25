@@ -55,7 +55,10 @@
  * started a supervisor (evidence §24.8). Rev 37 enumerated four composition elements and this
  * link was not among them; the Principal authorized it as the fifth for Rev 38.
  *
- * The scope is exact and deliberately narrow — **`no_supervisor` only**. `discovery.ts`'s own
+ * Windows keeps the original **`no_supervisor` only** scope. CP-stm-093 also
+ * routes a Linux structurally torn pair through its lease-held model-owner
+ * re-probe; malformed content and complete unreachable pairs remain excluded.
+ * `discovery.ts`'s own
  * comment on `endpoint_unreachable` reads *"Auto-start is the §4.3 answer"*, which is a wider
  * reading of the same sentence; it is recorded for the CP rather than acted on here, because
  * electing over a live-but-unreachable endpoint is §4.11.3's repair path (monitor, under the
@@ -89,7 +92,7 @@ import {
   type ProfileBinding,
   type ProfileFollowRefusal,
 } from './execution-profile.js';
-import type { AclVerifier, FailureBoundConfig } from './failure-record.js';
+import { readEndpoint, readToken, type AclVerifier, type FailureBoundConfig } from './failure-record.js';
 import { requestFrameFits, type ByteSink } from './framing.js';
 import {
   MAX_TEXT_CHARS,
@@ -246,7 +249,7 @@ export type AutoStartOutcome =
     readonly reason: 'election_bound' | 'gpu_posture' | 'records_unusable' | 'liveness_unanswerable';
   }
   /** The spawn was attempted and failed, or the platform composition could not be loaded. */
-  | { readonly status: 'failed'; readonly detail: string };
+  | { readonly status: 'failed'; readonly detail: string; readonly preflight?: import('./launch.js').InterpreterPreflightDetail };
 
 /**
  * `MonitorStep`'s vocabulary, restated structurally rather than imported.
@@ -273,7 +276,8 @@ type MonitorStep =
   | 'repair_liveness_unanswerable'
   | 'repair_tree_terminated'
   | 'repair_death_unverified'
-  | 'repair_successor_elected';
+  | 'repair_successor_elected'
+  | 'repair_successor_not_started';
 
 /**
  * What one DD-10 repair episode produced, in the vocabulary the **client** acts on.
@@ -285,7 +289,7 @@ export type RepairOutcome =
   /** A successor was elected under the repair lease. Re-discover and wait for it. */
   | { readonly status: 'repaired' }
   /** Refused, released, or incomplete. Nothing was started; this call degrades. */
-  | { readonly status: 'not_repaired'; readonly reason: string };
+  | { readonly status: 'not_repaired'; readonly reason: string; readonly preflight?: import('./launch.js').InterpreterPreflightDetail };
 
 /** The request {@link BrokerClient} hands the election. See {@link BrokerClientDependencies.electOverride}. */
 export interface AutoStartRequest {
@@ -367,6 +371,7 @@ type SupervisorSpawnConfigLike = {
   readonly buildIdentity: string;
   readonly idleShutdownMs: number;
   readonly interpreterPath?: string;
+  readonly interpreterProof: import('./launch.js').InterpreterProof;
 };
 
 /**
@@ -377,14 +382,15 @@ type SupervisorSpawnConfigLike = {
  * identical five-field literals — the shape in which a field added to one and not the other is
  * invisible until a supervisor starts configured differently than the elector believed.
  */
-function supervisorSpawnConfig(config: AutoStartConfig): SupervisorSpawnConfigLike {
+function supervisorSpawnConfig(config: AutoStartConfig, proof: import('./launch.js').InterpreterProof): SupervisorSpawnConfigLike {
   return {
     supervisorEntry: config.supervisorEntry,
     workerEntry: config.workerEntry,
     cacheRoot: config.cacheRoot,
     buildIdentity: config.buildIdentity,
     idleShutdownMs: config.idleShutdownMs ?? SUPERVISOR_IDLE_SHUTDOWN_MS,
-    interpreterPath: config.interpreterPath,
+    interpreterPath: proof.path,
+    interpreterProof: proof,
   };
 }
 
@@ -530,6 +536,8 @@ export interface BrokerClientDependencies {
    * through the other. An arm that wants to drive repair supplies this seam and says so.
    */
   readonly repairOverride?: RepairFn;
+  /** Fixed-probe process seam only; never bypasses qualification or either preflight root. */
+  readonly interpreterProbeSpawn?: import('./launch.js').InterpreterProbeSpawner;
 }
 
 /** What {@link BrokerClientDependencies.repairOverride} replaces. */
@@ -829,6 +837,9 @@ export class BrokerClient {
    * by `elect()` at step 3½.
    */
   private repairTrace: MonitorStep[] = [];
+  private interpreterPreflight: import('./launch.js').InterpreterPreflightDetail | null = null;
+  private startupDetail: import('./custody-backend.js').BrokerStartupDetail | null = null;
+  private startupObserver: (() => import('./custody-backend.js').BrokerStartupDetail | null) | null = null;
 
   constructor(config: BrokerClientConfig, deps: BrokerClientDependencies) {
     this.config = config;
@@ -1283,12 +1294,29 @@ export class BrokerClient {
 
   /** One establishment: discover, optionally elect and wait, and report what happened. */
   private async establishOnce(): Promise<Establishment> {
+    // Current establishment only. A previous worker-side observation cannot
+    // survive a later generic starting/wait failure that skips heavy preflight.
+    this.startupDetail = null;
     // One record per establishment — the scope the old client-global latch actually had.
     const attempt: Attempt = { reason: null, opened: null };
 
     /** The recorded reason wins: the handshake knows *why*, the mapping only knows *that*. */
-    const refused = (fallback: AvailabilityReason): Establishment =>
-      ({ status: 'refused', reason: attempt.reason ?? fallback });
+    const refused = (fallback: AvailabilityReason): Establishment => {
+      // One failure-time read, not a poller or a static startRefusal/lifetime latch.
+      if (process.platform === 'linux' && this.startupDetail === null) {
+        try {
+          if (!this.startupObserver) {
+            // A fresh borrower may only wait for an already-starting peer; it
+            // still needs the failure-time read, not full channel construction.
+            const linux = require('./adapter-linux.js') as typeof import('./adapter-linux.js');
+            const custody = new linux.LinuxCustody(this.config.runtimeDirectory);
+            this.startupObserver = () => custody.readStartupDetail();
+          }
+          this.startupDetail = this.startupObserver() ?? null;
+        } catch { /* generic unavailable, never stale observation-derived detail */ }
+      }
+      return { status: 'refused', reason: attempt.reason ?? fallback };
+    };
 
     let result = await this.discoverOnce(attempt);
 
@@ -1335,7 +1363,7 @@ export class BrokerClient {
       // recovery action per establishment, never two.**
       //
       // The branches are genuine alternatives. `shouldAutoStart` fires only on
-      // `no_supervisor`, i.e. an ABSENT generation pair; repair is for a pair that is present
+      // `no_supervisor` (or Linux's narrowly recoverable torn pair); repair is for a pair that is present
       // and whose supervisor is dead, hung, or stuck `draining`. A call cannot need both, and
       // sequencing them would spend an election *and* a repair — lock wait, two probes, the
       // M-3 gap, a termination and a successor spawn — inside one `embed()`. §4.7 bounds a
@@ -1362,6 +1390,7 @@ export class BrokerClient {
       const adopted = this.connection;
       if (adopted !== null && adopted.phase === 'ready') {
         this.adoptServedProfile(adopted);
+        this.startupDetail = null;
         return { status: 'connected', connection: adopted };
       }
       // Proven and healthy, but the socket did not survive to request traffic.
@@ -1500,10 +1529,37 @@ export class BrokerClient {
     return this.repairTrace;
   }
 
+  /** Internal launch detail, not a new health reason or lifetime refusal. */
+  lastInterpreterPreflight(): import('./launch.js').InterpreterPreflightDetail | null {
+    return this.interpreterPreflight;
+  }
+  /** Provider-local current observation; Windows never reports a Linux detail. */
+  get startup_detail(): import('./custody-backend.js').BrokerStartupDetail | undefined {
+    return this.startupDetail ?? undefined;
+  }
+
+  private async loadPlatform(): Promise<import('./adapter.js').BrokerPlatformAdapter> {
+    if (process.platform === 'win32') {
+      const win32 = await import('./adapter-win32.js');
+      return { platform: 'win32', custody: win32.createWindowsCustodyBackend(), channel: win32.createWindowsChannelAdapter() };
+    }
+    const { linuxStartupDetail } = await import('./custody-backend.js');
+    let linux: typeof import('./adapter-linux.js');
+    try { linux = await import('./adapter-linux.js'); }
+    catch (error) { this.startupDetail = linuxStartupDetail('linux_kernel_capability_unavailable', true); throw error; }
+    try {
+      const custody = new linux.LinuxCustody(this.config.runtimeDirectory);
+      const channel = new linux.LinuxChannel(custody);
+      this.startupObserver = () => custody.readStartupDetail();
+      return { platform: 'linux', custody, channel };
+    } catch (error) { this.startupDetail = linuxStartupDetail('linux_runtime_directory_unavailable', true); throw error; }
+  }
+
   /**
    * Whether this discovery result is the one §4.3 answers by electing.
    *
-   * **`no_supervisor` only, and the two exclusions are the substance of the decision.**
+   * Windows keeps `no_supervisor` only. Linux also admits a structurally torn
+   * pair to the SAME lease-held owner re-probe, never to unguarded issuance.
    *
    * - `endpoint_unreachable` is *not* included, though `discovery.ts`'s own comment on that
    *   member says *"Auto-start is the §4.3 answer."* Records exist, so something published an
@@ -1511,17 +1567,31 @@ export class BrokerClient {
    *   stable-snapshot re-probe, with three-valued liveness. A client that elected here would
    *   fork the singleton against a supervisor that was merely slow. Queued for the CP as a
    *   text-versus-text divergence rather than resolved by an implementer.
-   * - `records_unusable` is not included because §4.11.5 fails closed: a corrupt `generations`
-   *   record is exactly the state an election must not paper over.
+   * - Corrupt records still refuse. Linux's one-valid/one-absent pair is different:
+   *   an elector can die after clearing the idle marker and writing only token.
+   *   No new owner received C; an irreversible retired/null predecessor still
+   *   proves model safety. The elector rechecks ownership under the lease before
+   *   any mutation and separately refuses a malformed generations record. A live
+   *   or unknown older owner cannot be bypassed by this ingress. Windows keeps
+   *   its existing policy; malformed token/endpoint content does not use it.
    *
    * The `reconnectsUsed` check is §4.7's shared budget made structural: *"That reread is
    * distinct from but **not additive to** the connect-and-start retry."* A `no_supervisor`
    * first read costs no reconnect and may elect. D-2 can now reach `no_supervisor` with one
    * reconnect spent when a torn first pair disappears before its fresh reread; this guard is
    * what keeps that path from converting the already-spent allowance into election authority.
+   * Linux's torn-pair exception follows discovery's spent paired reread, which
+   * may follow a failed probe if the pair tore between reads. It intentionally
+   * permits this election after that discovery budget; the existing straight-line
+   * branch still performs only one heavy recovery action in this establishment.
    */
   private shouldAutoStart(result: DiscoveryResult): boolean {
-    return result.status === 'no_supervisor' && result.reconnectsUsed === 0;
+    if (result.status === 'no_supervisor') return result.reconnectsUsed === 0;
+    if (process.platform !== 'linux' || result.status !== 'records_unusable') return false;
+    const token = readToken(this.config.runtimeDirectory, this.deps.verifyAcl);
+    const endpoint = readEndpoint(this.config.runtimeDirectory, this.deps.verifyAcl);
+    return (token.status === 'ok' && endpoint.status === 'absent')
+      || (token.status === 'absent' && endpoint.status === 'ok');
   }
 
   /**
@@ -1648,6 +1718,27 @@ export class BrokerClient {
     return result.status === 'not_ready' && result.health.state === 'starting';
   }
 
+  /** Fixed, client-owned metadata proof; neither counted recovery root has been entered. */
+  private async prepareInterpreter(config: AutoStartConfig): Promise<import('./launch.js').InterpreterQualification> {
+    if (process.platform === 'linux') { this.startupDetail = null; this.startupObserver = null; }
+    const launch = await import('./launch.js');
+    const qualified = await launch.qualifyBrokerInterpreter({
+      interpreterPath: config.interpreterPath, buildIdentity: config.buildIdentity,
+      spawn: this.deps.interpreterProbeSpawn ?? ((probe) => {
+        const child = Bun.spawn([...probe.commandLine], {
+          cwd: probe.cwd, env: { ...probe.env }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+        });
+        return { stdout: child.stdout, stderr: child.stderr, exited: child.exited, kill: () => { child.kill(); } };
+      }),
+    });
+    this.interpreterPreflight = qualified.ok ? null : qualified.detail;
+    if (process.platform === 'linux' && !qualified.ok) {
+      const detail = await import('./custody-backend.js');
+      this.startupDetail = detail.linuxStartupDetail('linux_interpreter_unavailable', qualified.detail.retryable);
+    }
+    return qualified;
+  }
+
   /**
    * Elect and start a supervisor — the one place the client path names a platform module.
    *
@@ -1673,11 +1764,14 @@ export class BrokerClient {
 
     const override = this.deps.electOverride;
     if (override !== undefined) return override(request);
+    if (process.platform !== 'win32' && process.platform !== 'linux') return { status: 'failed', detail: 'no_platform_composition' };
 
     try {
-      const [election, win32, monitor] = await Promise.all([
+      const qualified = await this.prepareInterpreter(config);
+      if (!qualified.ok) return { status: 'failed', detail: qualified.detail.cause, preflight: qualified.detail };
+      const [election, platform, monitor] = await Promise.all([
         import('./election.js'),
-        import('./adapter-win32.js'),
+        this.loadPlatform(),
         // §4.11.5's under-lock re-probe uses the MONITOR's tree instrument, not a second
         // implementation of it. `createCustodyTreeOps` disposes every handle it opens, which
         // is what stops the probe becoming the thing that keeps the job object alive — a
@@ -1686,7 +1780,11 @@ export class BrokerClient {
         import('./monitor.js'),
       ]);
 
-      const custody = win32.createWindowsCustodyBackend();
+      const custody = platform.custody;
+      if (custody.platform === 'linux') {
+        this.startupDetail = custody.preflight();
+        if (this.startupDetail) return { status: 'failed', detail: this.startupDetail.cause };
+      }
       const outcome = await election.elect(request, {
         // One backend instance for both, so the lease and the spawn address the same tree.
         lock: election.createCustodyElectionLock(custody),
@@ -1694,11 +1792,19 @@ export class BrokerClient {
           treeLiveness: (dir) => monitor.createCustodyTreeOps(custody).treeLiveness(dir),
           probe: (endpoint, token) => this.probeForLiveness(endpoint, token),
           verifyAcl: this.deps.verifyAcl,
+          inspectAbsentPair: custody.platform === 'linux',
         }),
-        spawn: election.createSupervisorSpawn(supervisorSpawnConfig(config), custody),
+        spawn: election.createSupervisorSpawn(supervisorSpawnConfig(config, qualified.proof), custody),
         failureBound: config.failureBound,
         nowMs: this.deps.nowMs,
         verifyAcl: this.deps.verifyAcl,
+        ...(platform.platform === 'linux' ? { freshEndpoint: () => platform.channel.freshEndpointName(),
+          beforeIssue: () => {
+            const proof = platform.custody.modelOwnerProof();
+            if (!proof) throw new Error('linux_model_owner_unresolved');
+            platform.custody.cleanupProvedDeadSocket(proof);
+          },
+          validateModelOwnerProof: (proof: import('./custody-backend.js').LinuxModelOwnerProof) => platform.custody.validateModelOwnerProof(proof) } : {}),
       });
 
       // The real `ElectionOutcome` crosses into `ElectionOutcomeLike` here, and that is the
@@ -1750,15 +1856,22 @@ export class BrokerClient {
     if (this.deps.electOverride !== undefined) {
       return { status: 'not_repaired', reason: 'no_platform_composition' };
     }
+    if (process.platform !== 'win32' && process.platform !== 'linux') return { status: 'not_repaired', reason: 'no_platform_composition' };
 
     try {
-      const [election, win32, monitorModule] = await Promise.all([
+      const qualified = await this.prepareInterpreter(config);
+      if (!qualified.ok) return { status: 'not_repaired', reason: qualified.detail.cause, preflight: qualified.detail };
+      const [election, platform, monitorModule] = await Promise.all([
         import('./election.js'),
-        import('./adapter-win32.js'),
+        this.loadPlatform(),
         import('./monitor.js'),
       ]);
 
-      const custody = win32.createWindowsCustodyBackend();
+      const custody = platform.custody;
+      if (custody.platform === 'linux') {
+        this.startupDetail = custody.preflight();
+        if (this.startupDetail) return { status: 'not_repaired', reason: this.startupDetail.cause };
+      }
       const lock = election.createCustodyElectionLock(custody);
 
       const outcome = await monitorModule.monitor(
@@ -1789,11 +1902,19 @@ export class BrokerClient {
               treeLiveness: (dir) => monitorModule.createCustodyTreeOps(custody).treeLiveness(dir),
               probe: (endpoint, token) => this.probeForLiveness(endpoint, token),
               verifyAcl: this.deps.verifyAcl,
+              inspectAbsentPair: custody.platform === 'linux',
             }),
-            spawn: election.createSupervisorSpawn(supervisorSpawnConfig(config), custody),
+            spawn: election.createSupervisorSpawn(supervisorSpawnConfig(config, qualified.proof), custody),
             failureBound: config.failureBound,
             nowMs: this.deps.nowMs,
             verifyAcl: this.deps.verifyAcl,
+            ...(platform.platform === 'linux' ? { freshEndpoint: () => platform.channel.freshEndpointName(),
+              beforeIssue: () => {
+                const proof = platform.custody.modelOwnerProof();
+                if (!proof) throw new Error('linux_model_owner_unresolved');
+                platform.custody.cleanupProvedDeadSocket(proof);
+              },
+              validateModelOwnerProof: (proof: import('./custody-backend.js').LinuxModelOwnerProof) => platform.custody.validateModelOwnerProof(proof) } : {}),
           },
           // The genuine `MonitorStep` crosses into this file's structural restatement here,
           // and this is the one place `tsc` checks the two agree.
@@ -1804,7 +1925,7 @@ export class BrokerClient {
 
       // **Only `repaired` means a supervisor is coming up.** `repair_incomplete` explicitly
       // started none (§4.11.3: *"If death cannot be verified, no successor is started"*), and
-      // every refusal released the lease untouched. Treating any of them as "started" would
+      // `successor_not_started` reached repair but elected nobody. Treating it as "started" would
       // put this client into a bounded wait for a supervisor nobody elected.
       return outcome.status === 'repaired'
         ? { status: 'repaired' }
@@ -1910,6 +2031,18 @@ export class BrokerClient {
     } catch (error) {
       // The platform gave up on its own — on Windows, thirty seconds with no free instance.
       // That is a listener that is not accepting, and it stays `unreachable` (repair-eligible).
+      if (process.platform === 'linux') {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (code === 'ENOSYS') {
+          const { linuxStartupDetail } = await import('./custody-backend.js');
+          this.startupDetail = linuxStartupDetail('linux_kernel_capability_unavailable', true);
+          return { ok: false, outcome: { status: 'connect_timeout', detail: 'Linux connection witness unavailable' } };
+        }
+        if (code === 'EAGAIN' || code === 'EWOULDBLOCK') {
+          return { ok: false, outcome: { status: 'connect_timeout', detail: 'Linux backlog non-observation' } };
+        }
+        return { ok: false, outcome: { status: 'unreachable', detail: 'Linux connection failed' } };
+      }
       return { ok: false, outcome: { status: 'unreachable', detail: (error as Error).message } };
     } finally {
       clearTimeout(timer);
@@ -2031,9 +2164,10 @@ export class BrokerClient {
    * connection state, and the coupling would only bite on the race path — the one path with
    * no deterministic test.
    *
-   * The extra connect this costs is bounded and paid only when a pair is present under the
-   * lock, which in the client path is the race alone: `shouldAutoStart` fires on
-   * `no_supervisor`, and an absent pair is answered from the paired read with no probe at all.
+   * The extra connect this costs is bounded and paid only when a complete pair
+   * is present under the lock. Windows reaches this only by a cold-start race;
+   * Linux also admits a structurally torn pair to its model-owner re-probe.
+   * Absent/torn pairs have no connectable endpoint and cost no probe here.
    * §4.3 requires a fresh paired read immediately before each connection attempt regardless,
    * so reusing this socket would not have been correct without re-reading anyway.
    *

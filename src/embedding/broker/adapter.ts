@@ -66,7 +66,7 @@
  * §7.2a's step 0 exists to prevent — so it is named as owed and left unbuilt.
  */
 
-import type { CustodyBackend } from './custody-backend.js';
+import type { CustodyBackend, LinuxCustodyBackend } from './custody-backend.js';
 
 /* ------------------------------------------------------------------------- */
 /* Channel and account boundary (§4.2 items 1, 2, 5)                          */
@@ -281,6 +281,36 @@ export interface PlatformAdapter {
    *  Stage A on every platform** (§9.3). */
   readonly onSessionEnd?: (handler: () => void) => void;
 }
+
+/** Linux account restriction is UID/type/mode, not SID/SDDL/mandatory label. */
+export interface LinuxPathFacts {
+  readonly platform: 'linux';
+  readonly ownerUid: number;
+  readonly mode: number;
+  readonly pathType: 'directory' | 'socket';
+}
+export interface LinuxRestrictedEndpoint {
+  readonly endpoint: string;
+  readonly facts: LinuxPathFacts;
+  readonly refusedDuringRestriction: number;
+  close(): Promise<void>;
+}
+export interface LinuxChannelAdapter {
+  readonly platform: 'linux';
+  freshEndpointName(): string;
+  ensureRuntimeDirectory(path: string, childRecords: readonly string[]): Promise<{
+    readonly ok: boolean; readonly reason?: string; readonly facts?: LinuxPathFacts;
+  }>;
+  createRestrictedEndpoint(params: {
+    endpoint: string; referentPath: string;
+    onConnection: (socket: NodeJS.ReadWriteStream & { destroy(): void }) => void;
+  }): Promise<{ readonly ok: true; readonly value: LinuxRestrictedEndpoint } | { readonly ok: false; readonly reason: string }>;
+}
+export type BrokerChannelAdapter = ChannelAdapter | LinuxChannelAdapter;
+export type BrokerRestrictedEndpoint = RestrictedEndpoint | LinuxRestrictedEndpoint;
+export type BrokerPlatformAdapter = PlatformAdapter | {
+  readonly platform: 'linux'; readonly custody: LinuxCustodyBackend; readonly channel: LinuxChannelAdapter;
+};
 
 /* ------------------------------------------------------------------------- */
 /* Dispatch                                                                   */

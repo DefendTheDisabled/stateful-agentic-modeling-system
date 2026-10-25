@@ -51,6 +51,7 @@ import {
 import { MockEmbeddingProvider, createEmbeddingProvider } from '../write/embedding.js';
 import {
   EmbeddingHealthIncompatibleError,
+  FROZEN_TOAST_PAYLOADS,
   isFrozenToastPayload,
   registerToastAdapter,
   validateEmbeddingHealthSingleton,
@@ -60,6 +61,7 @@ import {
 import type { FileWatcher } from '../files/watcher.js';
 import { runFileIndexStartup } from '../files/startup.js';
 import type { ConfiguredRoster, EmbeddingProvider, SessionContext } from '../types.js';
+import type { LocalBrokerNotice } from '../embedding/broker/provider.js';
 import { ENTRY_TYPES } from '../types.js';
 import { SessionManager } from './session.js';
 import { MessageHandler } from './message.js';
@@ -228,6 +230,8 @@ export interface InitializePluginOptions {
   environment?: NodeJS.ProcessEnv;
   /** Optional bounded host capability; core selection receives only its plain result. */
   acquireConfiguredRoster?: () => Promise<ConfiguredRoster>;
+  /** This project's client, not the last adapter registered in the process realm. */
+  onLocalBrokerNotice?: LocalBrokerNotice;
 }
 
 export function initializePlugin(options?: InitializePluginOptions): SAMSPluginState {
@@ -559,7 +563,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   const embeddingProviders: { foreground: EmbeddingProvider | null; background: EmbeddingProvider | null } =
     options?.embeddingProvider !== undefined
       ? { foreground: options.embeddingProvider, background: options.embeddingProvider }
-      : createEmbeddingProvider(resolvedConfig);
+      : createEmbeddingProvider(resolvedConfig, undefined, options?.onLocalBrokerNotice);
   // Named `embeddingProvider` deliberately: this is the FOREGROUND façade, and every
   // interactive/query/write consumer below keeps the identifier it already had, so §7.2c's
   // routing is expressed by which of the two a call site is handed — not by a call-shape change.
@@ -1438,6 +1442,14 @@ export function createToastAdapter(client: unknown): ToastAdapter | null {
   };
 }
 
+/** A project-owned route, deliberately independent of the process-global adapter. */
+export function createLocalBrokerNotice(client: unknown): LocalBrokerNotice | undefined {
+  const adapter = createToastAdapter(client);
+  if (adapter === null) return undefined;
+  return kind => adapter(FROZEN_TOAST_PAYLOADS[kind === 'unavailable'
+    ? 'entered:broker_may_recover' : 'cleared:broker_may_recover']);
+}
+
 export async function samsPlugin(input: PluginInput): Promise<Hooks> {
   // ─── CP-062 §6.14 / C-11 — frozen initialization order, step (1) ───
   //
@@ -1464,6 +1476,7 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
     state = initializePlugin({
       projectPath: input.directory ?? process.cwd(),
       acquireConfiguredRoster: () => acquireConfiguredRoster(input.client),
+      onLocalBrokerNotice: createLocalBrokerNotice(input.client),
     });
   } catch (err) {
     // AUDIT FINDING SF-03 — CP-062 added a throw path into this PRE-EXISTING

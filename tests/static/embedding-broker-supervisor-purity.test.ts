@@ -396,6 +396,9 @@ describe('CP-063 §9.1 items 7/21 — static import closure', () => {
     expect(violations(loadTime)).toEqual([]);
     expect(loadTime.files).not.toContain('src/embedding/broker/adapter-win32.ts');
     expect(loadTime.files).not.toContain('src/embedding/broker/ffi-win32.ts');
+    expect(loadTime.files).not.toContain('src/embedding/broker/adapter-linux.ts');
+    expect(loadTime.files).not.toContain('src/embedding/broker/ffi-linux.ts');
+    expect(loadTime.files).not.toContain('src/embedding/broker/ffi-linux-connect.ts');
     // `election.ts` is excluded too — deliberately, and it is why `AutoStartOutcome` is
     // declared in `client.ts` rather than imported: an `import type` is erased at runtime but
     // is still an edge this walker traverses (evidence §23.4), so a type-only import would
@@ -411,6 +414,9 @@ describe('CP-063 §9.1 items 7/21 — static import closure', () => {
     expect(full.files).toContain('src/embedding/broker/election.ts');
     expect(full.files).toContain('src/embedding/broker/adapter-win32.ts');
     expect(full.files).toContain('src/embedding/broker/ffi-win32.ts');
+    expect(full.files).toContain('src/embedding/broker/adapter-linux.ts');
+    expect(full.files).toContain('src/embedding/broker/ffi-linux.ts');
+    expect(full.files).toContain('src/embedding/broker/ffi-linux-connect.ts');
   });
 
   test('SEEDED CONTROL — a STATIC binding import on the client path fails the load-time half', () => {
@@ -428,6 +434,11 @@ describe('CP-063 §9.1 items 7/21 — static import closure', () => {
     );
     expect(seeded.files).toContain('src/embedding/broker/adapter-win32.ts');
     expect(seeded.files).toContain('src/embedding/broker/ffi-win32.ts');
+    for (const name of ['ffi-linux', 'ffi-linux-connect']) {
+      const linuxStatic = computeClosure(CLIENT_ROOTS,
+        seed('src/embedding/broker/production.ts', `import './${name}.js';`), { followDynamic: false });
+      expect(linuxStatic.files).toContain(`src/embedding/broker/${name}.ts`);
+    }
 
     // And the opposite seeding — the election path losing its import — must break the
     // PRESENCE half, or that assertion would be satisfied by any client at all.

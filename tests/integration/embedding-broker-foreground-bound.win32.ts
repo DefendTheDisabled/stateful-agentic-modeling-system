@@ -76,6 +76,8 @@
  */
 
 import { describe, expect, test } from 'bun:test';
+import { testInterpreterProof } from '../fixtures/broker-interpreter-fixture.js';
+const INTERPRETER_PROOF = await testInterpreterProof();
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
 import { join } from 'node:path';
@@ -211,6 +213,7 @@ async function makeLiveRig(name: string, options: LiveRigOptions = {}): Promise<
   const host = new BrokerWorkerHost(
     {
       workerEntry: join(SRC, 'worker.ts'),
+      interpreterProof: INTERPRETER_PROOF,
       workingDirectory: join(dir, 'run'),
       // The staged CPU/q8 closure this process's own `reconstructExpectedProfile` digests, so
       // the client's expected core and the worker's reported one are built from one closure.
@@ -273,7 +276,7 @@ function makeClient(dir: string, seam: AvailabilitySeam): BrokerClient {
       // The REAL profile, rebuilt from the staged closure exactly as the worker builds its
       // side. §4.4 refuses any peer whose core is not exact-equal, so a wrong reconstruction
       // is a refusal and never a wrong vector.
-      expectedProfile: reconstructExpectedProfile(PACKAGE_ROOT),
+      expectedProfile: reconstructExpectedProfile(PACKAGE_ROOT, getCurrentIsolationLayout().xdgCacheHome),
       handshakeTimeoutMs: 30_000,
     },
     {
@@ -322,7 +325,7 @@ const PROBE_KINDS: ReadonlyArray<{ kind: RequestKind; label: string }> = [
  * made the served/expired column unreadable against them.
  */
 const probeBudgetMs = (kind: RequestKind): number => foregroundBudgetMs(
-  kind, 1, formatProfileBinding(reconstructExpectedProfile(PACKAGE_ROOT)),
+  kind, 1, formatProfileBinding(reconstructExpectedProfile(PACKAGE_ROOT, getCurrentIsolationLayout().xdgCacheHome)),
 );
 
 interface ProbeResult {
@@ -619,7 +622,7 @@ describe('CP-063 B5 (b) — the foreground bound under a background flood, CPU/q
           // the bare incumbent scalars they are built from, so the artefact carries both the
           // number in force and the number it replaced rather than leaving a reader to guess
           // which one a latency should be read against.
-          chunkWorstMs: chunkWorstMs(formatProfileBinding(reconstructExpectedProfile(PACKAGE_ROOT))),
+          chunkWorstMs: chunkWorstMs(formatProfileBinding(reconstructExpectedProfile(PACKAGE_ROOT, getCurrentIsolationLayout().xdgCacheHome))),
           queryBudgetMs: probeBudgetMs('query'),
           documentBudgetMs: probeBudgetMs('document'),
           documentBatch1BudgetMs: probeBudgetMs('document_batch'),
@@ -627,11 +630,11 @@ describe('CP-063 B5 (b) — the foreground bound under a background flood, CPU/q
             queryBudgetMs: EMBEDDING_QUERY_TIMEOUT_MS,
             documentBudgetMs: EMBEDDING_DOCUMENT_TIMEOUT_MS,
             documentBatch1BudgetMs: batchTimeoutMs(
-              1, formatProfileBinding(reconstructExpectedProfile(PACKAGE_ROOT)),
+              1, formatProfileBinding(reconstructExpectedProfile(PACKAGE_ROOT, getCurrentIsolationLayout().xdgCacheHome)),
             ),
           },
           backgroundComputeBudget128Ms: batchTimeoutMs(
-            128, formatProfileBinding(reconstructExpectedProfile(PACKAGE_ROOT)),
+            128, formatProfileBinding(reconstructExpectedProfile(PACKAGE_ROOT, getCurrentIsolationLayout().xdgCacheHome)),
           ),
           backgroundClientWaitMs: BACKGROUND_CLIENT_WAIT_MS,
         },

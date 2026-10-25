@@ -43,6 +43,8 @@ import {
 } from '../../src/write/embedding.js';
 import type { EmbeddingProvider } from '../../src/write/embedding.js';
 import { AvailabilitySeam, BrokerRealmMirror, CORE_REALM_HOOKS } from '../../src/embedding/broker/availability.js';
+import { createRetryableBrokerProviders } from '../../src/embedding/broker/provider.js';
+import { linuxStartupDetail } from '../../src/embedding/broker/custody-backend.js';
 import {
   clearUnavailable,
   enterUnavailable,
@@ -371,6 +373,21 @@ describe('V-16 / T-B1b session_search', () => {
 // ─── Local composition refusal (the T-A1 conflict arm) ───────
 
 describe('T-A1 conflict arm — a conflicting initialization reports locally and touches nothing shared', () => {
+  test('3872 pre-slot detail and later conflict survive all three tool outputs without poisoning another project', async () => {
+    const detail=linuxStartupDetail('linux_runtime_directory_unavailable',true);
+    let conflict=false;
+    const pair=createRetryableBrokerProviders({modelId:'test',dimensions:768,initialDetail:detail,
+      compose:()=>conflict?{kind:'conflict'}:{kind:'retry',detail}});
+    const local=rig(pair.foreground), other=rig(new MockEmbeddingProvider());
+    const failed=await runAll(local.tools);
+    for(const {tool} of CALLS) expect(annotationOf(failed[tool])).toEqual({reason:'broker_unavailable',scope:'local_project',startup_detail:detail});
+    for(const {tool} of CALLS) expect(annotationOf((await runAll(other.tools))[tool])).toBeUndefined();
+    conflict=true;
+    expect(await pair.foreground.embedQuery('qualify to incompatible slot')).toBeNull();
+    const refused=await runAll(local.tools);
+    for(const {tool} of CALLS) expect(annotationOf(refused[tool])).toEqual(LOCAL_REFUSAL);
+    expect(getEmbeddingAvailability()).toEqual({available:true});
+  });
   test('all three tools carry the local reason while the realm stays healthy', async () => {
     const local = new LocalUnavailableEmbeddingProvider();
     const { tools } = rig(local);

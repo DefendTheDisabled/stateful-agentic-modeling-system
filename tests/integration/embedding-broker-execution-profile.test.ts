@@ -9,9 +9,10 @@
  */
 
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
+import { locatePublicTestModelCache } from '../fixtures/public-model-cache.js';
 
 import {
   COMPARED_CORE_KEYS,
@@ -56,18 +57,7 @@ const BASE: BuildComparedCoreInput = {
   arch: 'x64',
 };
 
-function locateSourceModelCache(): string | null {
-  let dir = PACKAGE_ROOT;
-  for (let hop = 0; hop < 10; hop += 1) {
-    const candidate = join(dir, 'test-home', 'cache', 'sams', 'models');
-    if (existsSync(join(candidate, ...MODEL_ID.split('/'), 'onnx', 'model_quantized.onnx'))) return candidate;
-    const parent = dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return null;
-}
-const SOURCE_MODEL_CACHE = locateSourceModelCache();
+const SOURCE_MODEL_CACHE = locatePublicTestModelCache();
 
 describe('CP-063 §3.5.1 — canonical form and exact-string comparison', () => {
   test('canonical form is key-sorted with no INSIGNIFICANT whitespace, recursively', () => {

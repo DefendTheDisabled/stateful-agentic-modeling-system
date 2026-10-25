@@ -46,6 +46,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test
 import { createServer, connect, type Server, type Socket } from 'node:net';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { releaseTestWorker } from '../fixtures/embedding-broker/release-test-worker.js';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -94,7 +95,7 @@ import {
   verifyProof,
   type FailureReason,
 } from '../../src/embedding/broker/protocol.js';
-import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
+import { buildCurrentIsolatedChildEnvironment, getCurrentIsolationLayout } from '../isolation/harness.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
 const PACKAGE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
@@ -186,7 +187,7 @@ interface ProvingServer {
 
 async function startProvingServer(name: string, options: ProvingServerOptions): Promise<ProvingServer> {
   const dir = join(root, name);
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   const token = generateToken();
   writeToken(dir, token);
   const endpoint = freshEndpointName(dir);
@@ -432,7 +433,7 @@ describe('CP-063 §9.1 item 20 — the two conditions that never reach the wire'
     // Nothing is listening: records exist, but no endpoint answers. This is decided
     // client-side before any response, so it has no §4.6 reason.
     const dir = join(root, 'no-listener');
-    mkdirSync(dir, { recursive: true });
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
     writeToken(dir, generateToken());
     writeEndpoint(dir, freshEndpointName(dir));
 
@@ -1106,15 +1107,16 @@ async function runInChild(
     // Writing immediately after spawn is safe — the child's stdin is a pipe, and bytes sent
     // before it attaches a `data` listener are buffered by the OS and delivered when it does.
     // 32 lowercase hex — `workerGeneration` is a pinned wire format (§3.5.2), not a label.
-    child.stdin.write(encodeRequestFrame(encodeWorkerRelease('0f1e2d3c4b5a69788796a5b4c3d2e1f0')));
-    child.stdin.flush();
+    await releaseTestWorker(child, '0f1e2d3c4b5a69788796a5b4c3d2e1f0');
   }
   // Close the write half in every case. A child holding an open stdin pipe it never reads
   // has no reason to linger, and an EOF is what lets a released worker's `runWorker()`
   // return rather than waiting on a peer that has already said everything it intends to.
   child.stdin.end();
   const [, stderr, exitCode] = await Promise.all([
-    new Response(child.stdout).text(),
+    // releaseTestWorker has consumed Linux's ACK. Bun's Response refuses an
+    // already-disturbed stream even after releaseLock; drain its remainder directly.
+    (async () => { for await (const _part of child.stdout) { /* protocol drain */ } })(),
     new Response(child.stderr).text(),
     child.exited,
   ]);
@@ -1165,7 +1167,7 @@ describe('CP-063 §9.1 item 20 — the worker fails loudly on an incompatible he
       // B1's binding is supplied for the same reason as the leak arm below: a missing profile
       // now throws at `runWorker`'s first statement, which would satisfy `threw` while the
       // health validation this arm is about never ran.
-      'try { await w.runWorker({ binding: { executionProvider: "cpu", dtype: "q8" } }); }',
+      `try { await w.runWorker({ binding: { executionProvider: "cpu", dtype: "q8" }, modelsRoot: ${JSON.stringify(getCurrentIsolationLayout().xdgCacheHome)} }); }`,
       'catch (e) { threw = true; message = String(e && e.message ? e.message : e); }',
       'const loaded = Object.keys(require.cache).some((k) => k.replace(/\\\\/g, "/").endsWith("/src/write/embedding.ts"));',
       'emit({ threw, message, loadedEmbedding: loaded });',
@@ -1268,8 +1270,7 @@ describe('CP-063 §4.11.1a — a throwing runWorker() must not hang its caller',
 
     if (releaseWorker) {
       // 32 lowercase hex — `workerGeneration` is a pinned wire format (§3.5.2).
-      child.stdin.write(encodeRequestFrame(encodeWorkerRelease('0f1e2d3c4b5a69788796a5b4c3d2e1f0')));
-      child.stdin.flush();
+      await releaseTestWorker(child, '0f1e2d3c4b5a69788796a5b4c3d2e1f0');
     }
     // NO `child.stdin.end()` — see the block comment. EOF would mask the property.
 
@@ -1340,7 +1341,7 @@ describe('CP-063 §4.11.1a — a throwing runWorker() must not hang its caller',
       // throw, so `threw` would still be true and this arm would still go green, while never
       // entering the listener window whose leak it exists to detect. Passing a real binding
       // keeps the health carrier the only thing that throws here.
-      'try { await w.runWorker({ binding: { executionProvider: "cpu", dtype: "q8" } }); }',
+      `try { await w.runWorker({ binding: { executionProvider: "cpu", dtype: "q8" }, modelsRoot: ${JSON.stringify(getCurrentIsolationLayout().xdgCacheHome)} }); }`,
       'catch (e) { threw = true; message = String(e && e.message ? e.message : e); }',
       'emit({ threw, message, phase: "returned" });',
       '// no process.exit — whether this process ends is the assertion',

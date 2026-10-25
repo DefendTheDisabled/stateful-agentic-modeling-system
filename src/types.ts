@@ -338,14 +338,19 @@ export type EmbeddingDevice = 'auto' | 'webgpu' | 'cuda' | 'dml' | 'cpu';
  * All methods are async — model inference returns Promise (HM-01-007).
  */
 export interface EmbeddingProvider {
-  /** CP-stm-079: local composition refusal; no realm mirror or health ownership. */
-  readonly localUnavailable?: { readonly reason: 'broker_composition_refused'; readonly detail: 'realm_composition_conflict' };
+  /** Provider-local composition unavailability; no realm mirror or health ownership. */
+  readonly localUnavailable?:
+    | { readonly reason: 'broker_composition_refused'; readonly detail: 'realm_composition_conflict' }
+    | { readonly reason: 'broker_unavailable' };
   /**
    * CP-stm-092 P7: this provider's broker could not be built in this process, for a cause that
    * only a platform, installation or configuration change ends. Set at construction, so status
    * and search report it before the first embed.
    */
   readonly startRefusal?: { readonly reason: 'broker_cannot_start'; readonly cause: EmbeddingStartRefusalCause };
+  /** Current recheckable Linux startup observation, never a static startRefusal. */
+  readonly startup_detail?: EmbeddingStartupDetail;
+  readonly setup_action?: string;
   /** Embed document text for indexing (prefix: search_document:) */
   embedDocument(text: string): Promise<Float32Array | null>;
   /** Embed query text for retrieval (prefix: search_query:) */
@@ -1049,7 +1054,20 @@ export type EmbeddingStartRefusalCause =
   | 'unsupported_architecture'
   | 'untabled_provider'
   | 'model_artifacts_absent'
-  | 'dependency_manifest_unreadable';
+  | 'dependency_manifest_unreadable'
+  | 'linux_kernel_capability_unavailable'
+  | 'linux_worker_sandbox_unavailable'
+  | 'linux_runtime_directory_unavailable'
+  | 'linux_provider_unqualified'
+  | 'linux_interpreter_unavailable';
+
+export interface EmbeddingStartupDetail {
+  readonly cause: 'linux_kernel_capability_unavailable' | 'linux_worker_sandbox_unavailable'
+    | 'linux_runtime_directory_unavailable' | 'linux_interpreter_unavailable';
+  readonly retryable: boolean;
+  readonly source: 'this_provider';
+  readonly setup_action: string;
+}
 
 /**
  * Closed recovery class (§6.12). Reasons collapse to classes because the only
@@ -1143,6 +1161,8 @@ export type EmbeddingAvailabilityCondition =
  * Carries no time value of any kind (§6.13).
  */
 export interface SemanticUnavailableInfo {
+  readonly startup_detail?: EmbeddingStartupDetail;
+  readonly setup_action?: string;
   reason: EmbeddingUnavailableReason;
   scope: 'local_project';
 }
@@ -1584,6 +1604,7 @@ export interface ProjectStatusReport {
   embedding_service?: 'unknown' | {
     available: boolean; reason?: string; since?: string;
     source?: 'this_provider' | 'realm'; detail?: string; detail_unknown?: string;
+    startup_detail?: EmbeddingStartupDetail; setup_action?: string;
   };
   session_pipeline?: unknown;
   /**

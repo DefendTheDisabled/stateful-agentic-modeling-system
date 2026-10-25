@@ -61,6 +61,9 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { testInterpreterProof } from '../fixtures/broker-interpreter-fixture.js';
+const INTERPRETER_PROOF = await testInterpreterProof();
+const SUPERVISOR_INTERPRETER_PROOF = await testInterpreterProof('sams-test');
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
 import { join } from 'node:path';
@@ -556,6 +559,7 @@ async function makeRig(name: string, options: RigOptions): Promise<Rig> {
   const host = new BrokerWorkerHost(
     {
       workerEntry: join(dir, 'worker.mjs'),
+      interpreterProof: INTERPRETER_PROOF,
       workingDirectory: join(dir, 'run'),
       cacheRoot: join(dir, 'cache'),
       // B1: the binding this host requests of its worker. A `worker.mjs` fixture loads no
@@ -777,7 +781,7 @@ function makeRunRig(name: string, options: RunRigOptions): RunRig {
       // where an idle exit firing mid-arm would be an unexplained teardown rather than a result.
       idleShutdownMs: options.idleShutdownMs ?? 600_000,
     },
-    { custody, channel, electionLock: options.electionLock ?? productionElectionLock },
+    { custody, channel, interpreterProof: SUPERVISOR_INTERPRETER_PROOF, electionLock: options.electionLock ?? productionElectionLock },
     {
       // The documented seam, one level up from `WorkerHostDependencies.outerTree`. This
       // process is not inside an outer job, and putting it in one would arm kill-on-close on
@@ -921,6 +925,7 @@ describe('CP-063 §4.8 step 5 — the eager worker start', () => {
     expect(hostEventNames).toContain('worker_ready');
     // The skipped outer-membership check stays VISIBLE as skipped (§13.5.2).
     expect(hostEventNames).toContain('outer_membership_unverified');
+    expect(hostEventNames.indexOf('worker_adopted')).toBeLessThan(hostEventNames.indexOf('outer_membership_unverified'));
 
     // A real worker process ran and honoured the `go` gate before doing anything.
     const log = workerLog(rig.dir);
@@ -2812,8 +2817,8 @@ describe('CP-063 §4.10 — a worker death the supervisor did not cause', () => 
  * closed — *eventual* custody rather than the local death the step promises.
  */
 describe('§4.11.1a step 10 - a nesting failure verifies the worker died (D-2)', () => {
-  test.if(IS_WINDOWS)('an injected adoption failure leaves NO live worker process', async () => {
-    const { dir } = scaffoldScenario('d2-adopt-fail', { mode: 'noready' });
+  for (const stage of ['adoption', 'membership'] as const) test.if(IS_WINDOWS)(`an injected ${stage} failure leaves NO live worker process`, async () => {
+    const { dir } = scaffoldScenario(`d2-${stage}-fail`, { mode: 'noready' });
 
     const identity = await custody.readProcessIdentity(process.pid);
     expect(identity.ok, 'this process must be identity-readable').toBe(true);
@@ -2836,14 +2841,19 @@ describe('§4.11.1a step 10 - a nesting failure verifies the worker died (D-2)',
           aliveAtAdoption = alive.ok ? alive.value : null;
         }
         // The readback failure §4.11.2 exists for, injected rather than provoked.
-        return { ok: false, failure: { reason: 'custody_limit_readback_failed' } };
+        return stage === 'adoption'
+          ? { ok: false, failure: { reason: 'custody_limit_readback_failed' } }
+          : custody.adoptWorkerGeneration(params);
       },
+      containsProcess: async (tree, subject) => stage === 'membership'
+        ? { ok: true, value: false } : custody.containsProcess(tree, subject),
     };
 
     const events: Array<{ event: WorkerHostDiagnostic; detail?: string }> = [];
     const host = new BrokerWorkerHost(
       {
         workerEntry: join(dir, 'worker.mjs'),
+        interpreterProof: INTERPRETER_PROOF,
         workingDirectory: join(dir, 'run'),
         cacheRoot: join(dir, 'cache'),
         // B1: the requested binding. A `worker.mjs` fixture loads no model; CPU is honest.
@@ -2861,7 +2871,7 @@ describe('§4.11.1a step 10 - a nesting failure verifies the worker died (D-2)',
       },
     );
 
-    await expect(host.ensureStarted()).rejects.toThrow(/adoption failed/);
+    await expect(host.ensureStarted()).rejects.toThrow(stage === 'adoption' ? /adoption failed/ : /nesting assertion failed/);
 
     // POSITIVE CONTROL first. Snapshotted through explicitly-typed locals because both are
     // written inside a callback, and TypeScript's control-flow analysis narrows them to
@@ -2876,6 +2886,12 @@ describe('§4.11.1a step 10 - a nesting failure verifies the worker died (D-2)',
 
     // The cause is recorded...
     expect(events.map((e) => e.event)).toContain('nesting_failure');
+    const names = events.map(value => value.event);
+    if (stage === 'membership') {
+      expect(names.indexOf('worker_adopted')).toBeGreaterThan(names.indexOf('worker_spawned'));
+      expect(names.indexOf('nesting_failure')).toBeGreaterThan(names.indexOf('worker_adopted'));
+      expect(names).not.toContain('worker_released');
+    } else expect(names).not.toContain('worker_adopted');
 
     // ...and the kill reached a VERDICT rather than being merely issued. Three-valued by
     // design, so this asserts the verified value specifically — an `unverified` verdict here
@@ -2953,6 +2969,7 @@ describe('§4.11.1a step 10 - a nesting failure verifies the worker died (D-2)',
     const host = new BrokerWorkerHost(
       {
         workerEntry: join(dir, 'worker.mjs'),
+        interpreterProof: INTERPRETER_PROOF,
         workingDirectory: join(dir, 'run'),
         cacheRoot: join(dir, 'cache'),
         // B1: the requested binding. A `worker.mjs` fixture loads no model; CPU is honest.
@@ -3320,6 +3337,7 @@ function makeFakeRig(name: string): FakeRig {
   const host = new BrokerWorkerHost(
     {
       workerEntry: join(dir, 'worker.mjs'),
+      interpreterProof: INTERPRETER_PROOF,
       workingDirectory: join(dir, 'run'),
       cacheRoot: join(dir, 'cache'),
       // B1: the requested binding. Nothing is spawned here, so this reaches no argv — it is
@@ -4173,7 +4191,7 @@ describe('CP-063 §4.4 — CENSUS: a live supervisor at its cap survives 20 repa
     // by construction. The safety property holds either way, and it is the one that matters.
     const ADVANCED: readonly string[] = [
       'repair_probe_failed_first', 'repair_probe_failed_second',
-      'repair_successor_elected', 'repair_tree_terminated', 'repair_stuck_draining_confirmed',
+      'repair_successor_elected', 'repair_successor_not_started', 'repair_tree_terminated', 'repair_stuck_draining_confirmed',
     ];
     const advanced = results.filter((r) => r.repairTrace.some((s) => ADVANCED.includes(s)));
     const triaged = results.filter((r) => r.repairTrace.length > 0);

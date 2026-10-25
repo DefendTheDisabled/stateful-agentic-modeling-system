@@ -50,11 +50,11 @@ function removeTempDir(dir: string): void {
   try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
 }
 
-function resolveTestConfig(projectPath: string, xdgConfigHome = join(projectPath, 'fake-config')): SamsConfig {
+function resolveTestConfig(projectPath: string, xdgConfigHome = join(projectPath, 'fake-config'), platform?: string): SamsConfig {
   return resolveConfig(projectPath, {
     XDG_CONFIG_HOME: xdgConfigHome,
     HOME: join(xdgConfigHome, 'home'),
-  });
+  }, platform);
 }
 
 // ─── resolveConfig Tests ────────────────────────────────────
@@ -310,7 +310,7 @@ describe('CP-063 §7.2c — flat embedding_broker_* config', () => {
   function resolveWith(json: Record<string, unknown> | null): SamsConfig {
     tempDir = createTempDir('broker-config');
     if (json) writeFileSync(join(tempDir, 'sams.json'), JSON.stringify(json));
-    return resolveTestConfig(tempDir);
+    return resolveTestConfig(tempDir, undefined, 'win32');
   }
 
   test('defaults: broker ON, webgpu binding, 300,000 ms idle window', () => {

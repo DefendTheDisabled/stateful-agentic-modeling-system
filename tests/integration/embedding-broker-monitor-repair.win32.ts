@@ -701,6 +701,32 @@ function productionClient(
 }
 
 describe('CP-063 §13.5.1 / DD-10 — the production client actor repairs a real tree', () => {
+  test('CP-stm-093 A1 — failed successor does not poll for ten seconds; discovery reason survives', async () => {
+    if (!IS_WINDOWS) return;
+    const tree = await startTree('clientrepair-no-successor');
+    const { client, events } = productionClient(tree.dir, {
+      // The interpreter is valid, but the issued target cannot be launched.
+      supervisorEntry: join(ROOT, 'absent-successor.mjs'),
+      startWaitMs: 10_000,
+    });
+    const started = performance.now();
+    try {
+      expect(await client.embed({ ...QUERY, serviceClass: 'background' })).toEqual([null]);
+      // M-3 still pays its required 5,250-ms gap. An extra 10-s await-start must not occur.
+      expect(performance.now() - started).toBeLessThan(12_000);
+      expect(client.lastRepairTrace()).toContain('repair_tree_terminated');
+      expect(client.lastRepairTrace()).toContain('repair_successor_not_started');
+      expect(client.lastRepairTrace()).not.toContain('repair_successor_elected');
+      expect(events.map(event => event.reason)).toEqual(['unreachable']);
+      expect(await waitDead(tree.supervisorPid)).toBe(true);
+      expect(await waitDead(tree.workerPid)).toBe(true);
+      expect(await waitDead(tree.grandchildPid)).toBe(true);
+    } finally {
+      client.close();
+      await tree.dispose();
+    }
+  }, 90_000);
+
   test('DECISIVE — client.embed() terminates the tree by name and elects one successor', async () => {
     if (!IS_WINDOWS) return;
     mkdirSync(join(ROOT, 'cache'), { recursive: true });

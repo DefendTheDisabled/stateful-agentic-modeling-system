@@ -69,7 +69,7 @@
 
 import { randomUUID } from 'node:crypto';
 
-import type { ChannelAdapter, RestrictedEndpoint } from './adapter.js';
+import type { BrokerChannelAdapter, BrokerRestrictedEndpoint } from './adapter.js';
 import {
   BUSY_REFUSAL_DRAIN_MS,
   CROSS_GENERATION_FAILURE_WINDOW_MS,
@@ -99,7 +99,7 @@ import {
   admissionDeadlineMs,
   chunkItemsFor,
 } from './constants.js';
-import type { CustodyBackend, SingletonScope, TreeAddress } from './custody-backend.js';
+import type { BrokerCustodyBackend, SingletonScope, TreeAddress } from './custody-backend.js';
 import {
   claimDiagnostics,
   workerExitClassOf,
@@ -126,7 +126,7 @@ import {
 } from './failure-record.js';
 import type { AclVerifier, ExitClass, GpuPosture } from './failure-record.js';
 import { FramingError, encodeResponseFrame, writeFrame } from './framing.js';
-import { safeWorkingDirectoryFor } from './launch.js';
+import { safeWorkingDirectoryFor, interpreterProofMatches, type InterpreterProof } from './launch.js';
 import {
   BrokerQueue,
   type SettledParent,
@@ -523,7 +523,7 @@ export interface SupervisorConfig {
 }
 
 export interface SupervisorDependencies {
-  readonly channel: ChannelAdapter;
+  readonly channel: BrokerChannelAdapter;
   readonly worker: WorkerHost;
   readonly nowMs: () => number;
   readonly diagnostic?: DiagnosticSink;
@@ -552,7 +552,7 @@ export interface SupervisorDependencies {
 }
 
 export type StartOutcome =
-  | { readonly ok: true; readonly endpoint: string; readonly facts: RestrictedEndpoint['facts'] }
+  | { readonly ok: true; readonly endpoint: string; readonly facts: BrokerRestrictedEndpoint['facts'] }
   /**
    * §9.1 item 9(c)'s **live** supervisor-side fail-closed path. `reason` is local only; a
    * peer never learns it, because on this path there is no endpoint for a peer to reach.
@@ -658,7 +658,7 @@ export class Supervisor {
   private readonly deps: SupervisorDependencies;
   private readonly queue: BrokerQueue;
 
-  private endpointHandle: RestrictedEndpoint | null = null;
+  private endpointHandle: BrokerRestrictedEndpoint | null = null;
 
   /**
    * The generation's `T`. Held for the supervisor's lifetime, and that is correct rather
@@ -2153,8 +2153,10 @@ export function buildSupervisorArgv(args: SupervisorArguments): string[] {
  * `supervisor.ts` importable on a host where that `dlopen` would throw.
  */
 export interface SupervisorPlatform {
-  readonly custody: CustodyBackend;
-  readonly channel: ChannelAdapter;
+  readonly custody: BrokerCustodyBackend;
+  readonly channel: BrokerChannelAdapter;
+  /** The entry's actual executing-script receipt; no supervisor-child probe is permitted. */
+  readonly interpreterProof: InterpreterProof;
   /**
    * §4.9 / §4.11.5's teardown lock. **Required, not optional, and that is the fix.**
    *
@@ -2470,6 +2472,9 @@ export async function runSupervisor(
   options: RunSupervisorOptions = {},
 ): Promise<number> {
   const nowMs = options.nowMs ?? Date.now;
+  if (!interpreterProofMatches(platform.interpreterProof, process.execPath, undefined, args.buildIdentity)) {
+    return EXIT_SUPERVISOR_START_REFUSED;
+  }
 
   // §4.11.1a: a host that cannot form the two-level topology fails closed rather than
   // degrading to partial custody, and it must fail BEFORE an endpoint exists for a client
@@ -2477,6 +2482,10 @@ export async function runSupervisor(
   // discoverable, unrepairable, and holding a model process nothing owns.
   const support = await platform.custody.probeSupport();
   if (!support.ok) return EXIT_SUPERVISOR_START_REFUSED;
+  if (platform.custody.platform === 'linux'
+    && (args.executionProvider !== 'cpu' || !platform.custody.ownsSupervisor(args.endpoint))) {
+    return EXIT_SUPERVISOR_START_REFUSED;
+  }
 
   // The token hex is read here for the TEARDOWN compare-and-remove only; the raw bytes are
   // `Supervisor`'s business and are zeroed there. Reading the record twice is correct rather
@@ -2489,7 +2498,9 @@ export async function runSupervisor(
   // §4.11.1a: the outer tree this supervisor lives in, for the host's membership readback.
   // An explicit option — including `null` — is the documented seam; production derives.
   let outerTree: TreeAddress | null;
-  if (options.outerTree !== undefined) {
+  if (platform.custody.platform === 'linux') {
+    outerTree = null; // exact admitted-owner proof, never a fabricated Job Object address
+  } else if (options.outerTree !== undefined) {
     outerTree = options.outerTree;
   } else {
     const derived = await platform.custody.deriveTreeAddress(args.runtimeDirectory);
@@ -2571,6 +2582,7 @@ export async function runSupervisor(
   // §7.2c's debounced counterpart, assigned at the same point and for the same reason: the
   // supervisor's `connectionsChanged` dependency is read during its own construction.
   let flushDiagnosticsOnCounts: () => void = () => { /* not composed yet */ };
+  let retiredWriter = false;
 
   /**
    * The events worth an fsync at the moment they happen, rather than at the next lifecycle
@@ -2666,6 +2678,7 @@ export async function runSupervisor(
    * offering the elector a way to write one.
    */
   const noteTransition = (reason: GenerationTransitionReason, exitClass?: WorkerExitClass): void => {
+    if (retiredWriter) return;
     writer?.noteTransition({
       generation: writer.snapshot().supervisorGeneration,
       atMs: nowMs(),
@@ -2680,6 +2693,7 @@ export async function runSupervisor(
   // them would change what those arms establish.
   const noteSupervisor: DiagnosticSink = (event, connectionId) => {
     options.diagnostic?.(event, connectionId);
+    if (retiredWriter) return;
     if (!RING_EXCLUDED_SUPERVISOR.has(event)) writer?.note('supervisor', event);
     // Before the flush below, so an event that is both a transition and a flush trigger —
     // `worker_custody_deadline` is both — writes a record that already carries it. After it,
@@ -2691,6 +2705,7 @@ export async function runSupervisor(
   };
   const noteWorker: WorkerHostDiagnosticSink = (event, detail) => {
     options.workerDiagnostic?.(event, detail);
+    if (retiredWriter) return;
     // **`detail` is deliberately dropped here.** It is an open string; `diagnostics.ts`
     // records only closed-vocabulary members, and the facts these details carried
     // (`bytes=`, `requested=`, `bound=`) are first-class fields on the record instead.
@@ -2711,6 +2726,7 @@ export async function runSupervisor(
       // makes "what was gated" and "what was launched" the same fact by construction.
       executionProvider: provider,
       environment: options.workerEnvironment,
+      interpreterProof: platform.interpreterProof,
       readyDeadlineMs: options.readyDeadlineMs,
       replacementBound: options.replacementBound,
     },
@@ -2772,7 +2788,7 @@ export async function runSupervisor(
   currentWorkerExitClass = (): WorkerExitClass => workerExitClassOf(host.lastExitCode(), WORKER_EXIT_CODES);
 
   const writeDiagnosticsRecord = (): void => {
-    if (writer === null) return;
+    if (writer === null || retiredWriter) return;
     const stderr = host.lastStderrCounters();
     writer.observe({
       workerBinding: host.lastReadyBinding(),
@@ -2949,6 +2965,19 @@ export async function runSupervisor(
   // 2. Release the model allocation. This is §4.9's actual purpose, and it is not a custody
   //    event — a clean worker stop is not a terminated tree.
   await host.stop();
+  if (platform.custody.platform === 'linux') {
+    // The ownership certificate is independent of the marker/pair and must be
+    // durable before either. Once retired, only this final diagnostic/marker
+    // sequence under the lease is allowed; asynchronous old callbacks are fenced.
+    if (!platform.custody.retire()) {
+      await lease.release();
+      return EXIT_SUPERVISOR_START_REFUSED;
+    }
+    const ending = supervisor.durableExitClass() ?? 'idle';
+    noteTransition(ending === 'failure_bound_reached' ? 'failure_bound' : 'idle_retirement');
+    flushDiagnostics();
+    retiredWriter = true;
+  }
   // 3. The marker BEFORE the pair removal. If this process dies between the two, the next
   //    elector reads `idle`, treats the generation as cleanly closed, and clears the stale
   //    pair unconditionally (§4.11.5) — harmless. Reversing the order would leave a window
@@ -3147,4 +3176,3 @@ export async function waitForIdle(
  *
  * Recorded for Rev 38 as a CP-versus-code disagreement rather than resolved silently.
  */
-

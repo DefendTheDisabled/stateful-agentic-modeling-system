@@ -25,7 +25,10 @@
  */
 
 import { afterAll, describe, expect, test } from 'bun:test';
+import { testInterpreterProof } from '../fixtures/broker-interpreter-fixture.js';
+const INTERPRETER_PROOF = await testInterpreterProof();
 import { mkdirSync } from 'node:fs';
+import { cpus } from 'node:os';
 import { join } from 'node:path';
 
 import { EXIT_WORKER_BAD_PROFILE } from '../../src/embedding/broker/constants.js';
@@ -48,9 +51,12 @@ import {
   parseProfileBinding,
   profileBindingsEqual,
   readHostLogicalProcessors,
+  readHostLogicalProcessorsFor,
+  osNameFor,
   type ComparedCore,
 } from '../../src/embedding/broker/execution-profile.js';
 import { parseWorkerArguments } from '../../src/embedding/broker/worker.js';
+import { WORKER_MODELS_ROOT_FLAG } from '../../src/embedding/broker/constants.js';
 import {
   BrokerWorkerHost,
   type SpawnedChild,
@@ -71,7 +77,8 @@ import {
 
 describe('CP-063 B1 — parseWorkerArguments', () => {
   test('a tabled binding is accepted and carries both halves', () => {
-    const r = parseWorkerArguments([WORKER_PROFILE_FLAG, 'cpu/q8']);
+    const r = parseWorkerArguments([WORKER_PROFILE_FLAG, 'cpu/q8',
+      WORKER_MODELS_ROOT_FLAG, getCurrentIsolationLayout().xdgCacheHome]);
     expect(r.ok).toBe(true);
     if (!r.ok) throw new Error('unreachable');
     expect(r.binding).toEqual({ executionProvider: 'cpu', dtype: 'q8' });
@@ -82,7 +89,8 @@ describe('CP-063 B1 — parseWorkerArguments', () => {
     // is known to admit more than one value, which is what makes the refusals below mean
     // something. A parser that only ever accepted `cpu/q8` would refuse everything else for
     // the wrong reason and every negative arm would pass vacuously.
-    const r = parseWorkerArguments([WORKER_PROFILE_FLAG, 'webgpu/fp16']);
+    const r = parseWorkerArguments([WORKER_PROFILE_FLAG, 'webgpu/fp16',
+      WORKER_MODELS_ROOT_FLAG, getCurrentIsolationLayout().xdgCacheHome]);
     expect(r.ok).toBe(true);
     if (!r.ok) throw new Error('unreachable');
     expect(r.binding).toEqual({ executionProvider: 'webgpu', dtype: 'fp16' });
@@ -213,7 +221,7 @@ describe('CP-063 B1 — hostLogicalProcessors representation', () => {
     // Calibration for the equality arm far below. If this host had no
     // `NUMBER_OF_PROCESSORS`, the worker would refuse to start and the equality assertion
     // would never run; asserting it here means a green equality arm is a real comparison.
-    expect(readHostLogicalProcessors(process.env)).not.toBeNull();
+    expect(readHostLogicalProcessorsFor(osNameFor()!, process.env, () => cpus().length)).not.toBeNull();
   });
 });
 
@@ -225,7 +233,7 @@ describe('CP-063 B1 — launch contract', () => {
   const layout = getCurrentIsolationLayout();
   const dir = join(layout.temp, 'b1-launch');
   const workDir = join(dir, 'run');
-  mkdirSync(workDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true, mode: 0o700 });
   const scriptPath = join(dir, 'worker.mjs');
   Bun.write(scriptPath, '// present so the spec accepts it\n');
 
@@ -233,6 +241,7 @@ describe('CP-063 B1 — launch contract', () => {
     await Bun.write(scriptPath, '// present so the spec accepts it\n');
     const spec = buildBrokerLaunchSpec({
       scriptPath,
+      interpreterProof: INTERPRETER_PROOF,
       workingDirectory: workDir,
       cacheRoot: join(dir, 'cache'),
       scriptArgs: [WORKER_PROFILE_FLAG, 'cpu/q8'],
@@ -249,24 +258,44 @@ describe('CP-063 B1 — launch contract', () => {
     expect(flagIndex).toBeGreaterThan(scriptIndex);
     expect(args[flagIndex + 1]).toBe('cpu/q8');
     // The conditions flag still precedes the script, unchanged.
-    expect(args[0]).toBe('--conditions=browser');
+    // CP-093 §3.7 adds --no-env-file only to Linux's private launch.
+    expect(args[process.platform === 'linux' ? 1 : 0]).toBe('--conditions=browser');
+    if (process.platform === 'linux') expect(args[0]).toBe('--no-env-file');
   });
 
-  test('the ENVIRONMENT is untouched — six keys, NUMBER_OF_PROCESSORS still among them', async () => {
+  test('the platform ENVIRONMENT is closed; Windows retains its six keys plus fixed Bun mode', async () => {
     await Bun.write(scriptPath, '// present so the spec accepts it\n');
     const spec = buildBrokerLaunchSpec({
       scriptPath,
+      interpreterProof: INTERPRETER_PROOF,
       workingDirectory: workDir,
       cacheRoot: join(dir, 'cache'),
       scriptArgs: [WORKER_PROFILE_FLAG, 'cpu/q8'],
     });
     if (!spec.ok) throw new Error('unreachable');
-    // §7.2b: the six-key allowlist is unchanged and carries no profile. The binding travels
+    // CP-stm-093 A2: six existing keys plus fixed Bun mode, with no profile. The binding travels
     // on argv precisely so it does not become ambient environment state.
-    expect(MINIMAL_ENVIRONMENT_ALLOWLIST).toHaveLength(6);
+    expect(MINIMAL_ENVIRONMENT_ALLOWLIST).toHaveLength(7);
+    expect(spec.spec.environment.BUN_BE_BUN).toBe('1');
     expect(MINIMAL_ENVIRONMENT_ALLOWLIST.map((e) => e.key)).toContain('NUMBER_OF_PROCESSORS');
-    for (const key of Object.keys(spec.spec.environment)) {
-      expect(MINIMAL_ENVIRONMENT_ALLOWLIST.map((e) => e.key)).toContain(key);
+    if (process.platform === 'linux') {
+      // CP-093 §3.7: private roots replace global home/config/startup inputs.
+      expect(Object.keys(spec.spec.environment).sort()).toEqual([
+        'BUN_BE_BUN', 'BUN_RUNTIME_TRANSPILER_CACHE_PATH', 'HOME', 'TMPDIR',
+        'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME',
+      ].sort());
+      expect(spec.spec.environment.HOME).toBe(join(workDir, 'home'));
+      expect(spec.spec.environment.XDG_CONFIG_HOME).toBe(join(workDir, 'config'));
+      expect(spec.spec.environment.XDG_DATA_HOME).toBe(join(workDir, 'data'));
+      expect(spec.spec.environment.XDG_STATE_HOME).toBe(join(workDir, 'state'));
+      expect(spec.spec.environment.TMPDIR).toBe(join(workDir, 'tmp'));
+      expect(spec.spec.environment.XDG_CACHE_HOME).toBe(join(dir, 'cache'));
+      expect(spec.spec.environment.BUN_RUNTIME_TRANSPILER_CACHE_PATH).toBe('0');
+      expect(spec.spec.environment).not.toHaveProperty('NUMBER_OF_PROCESSORS');
+    } else {
+      for (const key of Object.keys(spec.spec.environment)) {
+        expect(MINIMAL_ENVIRONMENT_ALLOWLIST.map((e) => e.key)).toContain(key);
+      }
     }
     expect(JSON.stringify(spec.spec.environment)).not.toContain('profile');
   });
@@ -440,9 +469,9 @@ const rigs: Rig[] = [];
 
 function makeRig(name: string, provider: 'cpu' | 'webgpu' = 'cpu'): Rig {
   const layout = getCurrentIsolationLayout();
-  const dir = join(layout.temp, `b1-rig-${name}`);
+  const dir = join(layout.temp, `b1 rig ${name}`);
   const run = join(dir, 'run');
-  mkdirSync(run, { recursive: true });
+  mkdirSync(run, { recursive: true, mode: 0o700 });
   const entry = join(dir, 'worker.mjs');
   // `buildBrokerLaunchSpec` requires an existing absolute script path even though this rig
   // never creates a process.
@@ -456,6 +485,7 @@ function makeRig(name: string, provider: 'cpu' | 'webgpu' = 'cpu'): Rig {
   const host = new BrokerWorkerHost(
     {
       workerEntry: entry,
+      interpreterProof: INTERPRETER_PROOF,
       workingDirectory: run,
       cacheRoot: join(dir, 'cache'),
       executionProvider: provider,
@@ -572,6 +602,11 @@ describe('CP-063 B1 — the host refuses a worker that is not the one it asked f
     const flagIndex = argv.indexOf(WORKER_PROFILE_FLAG);
     expect(flagIndex, 'the host must pass --profile to the worker').toBeGreaterThan(0);
     expect(argv[flagIndex + 1]).toBe('cpu/q8');
+    const rootIndex = argv.indexOf(WORKER_MODELS_ROOT_FLAG);
+    expect(rootIndex).toBeGreaterThan(flagIndex);
+    expect(argv[rootIndex + 1]).toBe(join(getCurrentIsolationLayout().temp, 'b1 rig argv', 'cache'));
+    const parsed = parseWorkerArguments(argv.slice(flagIndex));
+    expect(parsed.ok).toBe(true);
     // Interpreter first, then the conditions flag, then the entry, then our args.
     expect(argv.indexOf('--conditions=browser')).toBeLessThan(flagIndex);
   }, 30_000);
@@ -709,9 +744,9 @@ REAL('CP-063 B1 — the real worker honours the requested binding', () => {
     expect(core.sessionOptions.intraOpNumThreads.mode).toBe('runtime_default');
   }, 240_000);
 
-  test('hostLogicalProcessors equals NUMBER_OF_PROCESSORS on both sides', async () => {
+  test('hostLogicalProcessors equals the fact this OS defines on both sides', async () => {
     expect(worker, 'the previous arm must have started a worker').not.toBeNull();
-    const parentValue = readHostLogicalProcessors(process.env);
+    const parentValue = readHostLogicalProcessorsFor(osNameFor()!, process.env, () => cpus().length);
     // A throw rather than `!`: a non-null assertion would silence the compiler and then
     // compare the worker's value against `null`, reporting a parity mismatch when the real
     // fact is that this host has no `NUMBER_OF_PROCESSORS`. Those are different diagnoses.
@@ -722,6 +757,7 @@ REAL('CP-063 B1 — the real worker honours the requested binding', () => {
     // child environment's inherited-key set, so this is a real comparison of two processes'
     // views rather than a constant compared with itself.
     expect(worker!.ready.runtimeFacts.hostLogicalProcessors).toBe(parentValue);
+    console.error(`[cp093 CPU fact] source=${osNameFor() === 'linux' ? 'os.cpus' : 'NUMBER_OF_PROCESSORS'} parent=${parentValue} worker=${worker!.ready.runtimeFacts.hostLogicalProcessors}`);
     expect(isPositiveInteger(worker!.ready.runtimeFacts.hostLogicalProcessors)).toBe(true);
   }, 60_000);
 });

@@ -52,6 +52,7 @@ import { getEmbeddingRealmGuard } from '../../src/write/embedding-process-guard.
 // B-01: `initializePlugin`/`shutdownPlugin` for the real-initialization arms.
 import {
   createToastAdapter,
+  createLocalBrokerNotice,
   getPluginState,
   shutdownPlugin,
   type SAMSPluginState,
@@ -75,6 +76,24 @@ function config(overrides: Partial<SamsConfig> = {}): SamsConfig {
 
 beforeEach(() => {
   resetEmbeddingHealthForTests();
+});
+
+test('CP-stm-093 3872: real local notice route reaches only its own client with exact frozen selectors', () => {
+  const a: unknown[] = [], b: unknown[] = [];
+  const ownClient = { tui: { showToast: (request: unknown) => { a.push(request); } } };
+  const otherClient = { tui: { showToast: (request: unknown) => { b.push(request); } } };
+  registerToastAdapter(createToastAdapter(otherClient)!); // most recently registered realm adapter is B
+  const local = createLocalBrokerNotice(ownClient)!;
+  local('unavailable'); local('restored');
+  expect(a).toEqual([{ body: FROZEN_TOAST_PAYLOADS['entered:broker_may_recover'] },
+    { body: FROZEN_TOAST_PAYLOADS['cleared:broker_may_recover'] }]);
+  expect((a[0] as any).body).toBe(FROZEN_TOAST_PAYLOADS['entered:broker_may_recover']);
+  expect((a[1] as any).body).toBe(FROZEN_TOAST_PAYLOADS['cleared:broker_may_recover']);
+  expect(b).toEqual([]); expect(getEmbeddingAvailability()).toEqual({ available: true });
+  expect(createLocalBrokerNotice({})).toBeUndefined();
+  const source=codeOnly('src/plugin/index.ts');
+  expect(source).toContain('onLocalBrokerNotice: createLocalBrokerNotice(input.client)');
+  expect(source).toContain('createEmbeddingProvider(resolvedConfig, undefined, options?.onLocalBrokerNotice)');
 });
 
 // ─── T-B1 — the system prompt does not follow embedding health ──────────────
@@ -591,7 +610,7 @@ describe('CP-062 §10.9 / V-19 — hook_enabled: false is a stated scope boundar
     // ANCHOR for an ordering property, not the property itself. What is asserted is still
     // CP-062's frozen order — health validation precedes provider construction — and the
     // non-vacuity guard below still fails closed if the anchor stops matching.
-    const providerAt = source.indexOf('createEmbeddingProvider(resolvedConfig)');
+    const providerAt = source.indexOf('createEmbeddingProvider(resolvedConfig,');
     // Frozen order: health validation precedes provider construction.
     expect(validateAt).toBeGreaterThan(0);
     expect(providerAt).toBeGreaterThan(validateAt);
