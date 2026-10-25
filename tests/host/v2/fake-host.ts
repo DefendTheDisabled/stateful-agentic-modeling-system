@@ -1,16 +1,43 @@
-import type { Context, Cleanup, ToolInfo, ToolContext, PermissionInput } from '@sams/opencode-v2';
+import type { Context, Cleanup, ToolInfo, ToolContext, PermissionInput, ShapingKind, ShapingRequest, SessionInfo } from '@sams/opencode-v2';
 
-/** P1 subset only. Native response envelopes and further domains arrive with their phases. */
+/** Consumed P1/P2 subset. Native response envelopes match their pinned domains. */
 export function fakeHost(directory: string, canonical = directory) {
   let disposer: Cleanup | undefined;
   const tools = new Map<string, ToolInfo>();
   const assertions: PermissionInput[] = [];
   const permissionHooks: Array<(evaluation: { effect: 'allow' | 'ask' | 'deny' }) => void> = [];
+  const hooks = new Map<ShapingKind, Array<(event: ShapingRequest) => void | Promise<void>>>();
+  const sessions = new Map<string, SessionInfo>();
   const host = {
     location: { directory, project: { id: 'fixture-project', directory: canonical, canonical } },
     app: { name: 'opencode', version: 'f4570e46c9', channel: 'test' },
     options: {}, generationCalls: 0, subscriptions: 0,
-    tools, assertions,
+    tools, assertions, hooks, sessions, agents: [] as Array<{ id: string }>, rosterCalls: 0,
+    agent: { async list() { host.rosterCalls++; return { location: { directory }, data: host.agents }; } },
+    session: {
+      async get({ sessionID }: { sessionID: string }): Promise<SessionInfo> {
+        const session = sessions.get(sessionID);
+        if (!session) throw new Error(`Session not found: ${sessionID}`);
+        return session;
+      },
+      async hook(name: ShapingKind, callback: (event: ShapingRequest) => void | Promise<void>) {
+        const callbacks = hooks.get(name) ?? [];
+        hooks.set(name, callbacks); callbacks.push(callback);
+        return { dispose: async () => { const index = callbacks.indexOf(callback); if (index >= 0) callbacks.splice(index, 1); } };
+      },
+    },
+    async request(kind: ShapingKind, event: ShapingRequest) {
+      for (const callback of hooks.get(kind) ?? []) await callback(event);
+      // The real host validates structured SystemParts after hooks, outside their catch.
+      // A permissive fake here would turn invalid plugin output into a false green.
+      for (const part of event.system) {
+        if (!part || typeof part !== 'object' || part.type !== 'text' || typeof part.text !== 'string') {
+          throw new TypeError('Invalid SystemPart: expected { type: text, text: string }');
+        }
+      }
+      return event;
+    },
+    permissionHookCount() { return permissionHooks.length; },
     prompts: 0,
     directTools() { return [...tools.values()].filter(tool => tool.options?.codemode === false); },
     async invoke(name: string, input: unknown, call: ToolContext) {
