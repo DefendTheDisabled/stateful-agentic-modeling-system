@@ -1107,8 +1107,10 @@ export async function mergeEntries(
   const lowPairs: { entry_a: string; entry_b: string; similarity: number }[] = [];
 
   // Get embeddings for all source entries
-  const fetchedEmbeddings = getEligibleVectors(db, 'vec_state_entries', sourceEntries.map(entry => entry.id),
-    undefined, embeddingProvider?.embeddingMode ?? 'gpu');
+  let fetchedEmbeddings = new Map<number, Float32Array>();
+  try { fetchedEmbeddings = getEligibleVectors(db, 'vec_state_entries', sourceEntries.map(entry => entry.id),
+    undefined, embeddingProvider?.embeddingMode ?? 'gpu'); }
+  catch { /* optional coherence evidence; do not turn its read failure into a blocked merge */ }
   // Preserve caller order in low_pairs; the batched physical SELECT returns rowid order.
   const sourceEmbeddings = new Map(sourceEntries.flatMap(entry => {
     const vector = fetchedEmbeddings.get(entry.id);

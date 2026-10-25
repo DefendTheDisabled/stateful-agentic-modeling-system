@@ -128,7 +128,9 @@ export async function checkFalseCoherence(
 
   // Get embeddings for all entries
   const embeddings: Map<string, Float32Array> = new Map();
-  const vectors = getEligibleVectors(db, 'vec_state_entries', entries.map(entry => entry.id), undefined, mode);
+  let vectors = new Map<number, Float32Array>();
+  try { vectors = getEligibleVectors(db, 'vec_state_entries', entries.map(entry => entry.id), undefined, mode); }
+  catch { /* preserve the optional coherence reader's degenerate fallback */ }
   for (const entry of entries) {
     const embedding = vectors.get(entry.id);
     if (embedding) embeddings.set(entry.entry_id, embedding);

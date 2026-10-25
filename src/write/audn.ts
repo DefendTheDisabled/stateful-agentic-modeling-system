@@ -166,7 +166,9 @@ function audnEmbeddingSimilarity(
   let bestSimilarity = -1;
   let compared = false;
   const matches: Array<{ row: CandidateRow; similarity: number }> = [];
-  const vectors = getEligibleVectors(db, 'vec_state_entries', candidates.map(candidate => candidate.id), options?.vectorSpace, options?.mode ?? 'gpu');
+  let vectors: Map<number, Float32Array>;
+  try { vectors = getEligibleVectors(db, 'vec_state_entries', candidates.map(candidate => candidate.id), options?.vectorSpace, options?.mode ?? 'gpu'); }
+  catch { return null; } // Preserve the existing words-only fallback on a vector read failure.
 
   for (const candidate of candidates) {
     const embRow = vectors.get(candidate.id);

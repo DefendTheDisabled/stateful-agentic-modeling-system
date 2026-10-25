@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { initializeProjectDatabase } from '../../src/core/migrations.js';
 import { applyVecSchema } from '../../src/core/schema.js';
 import { loadExtensions } from '../../src/core/database.js';
-import { spaceFromAttribution, registerVectorSpace, storeVector } from '../../src/embedding/vector-space.js';
+import { spaceFromAttribution, registerVectorSpace, storeVector, getEligibleVector, getEligibleVectors } from '../../src/embedding/vector-space.js';
 import { hybridSearch, type SearchTrace } from '../../src/read/search.js';
 import { executeFileSearchAsync } from '../../src/files/search.js';
 import { sessionSearchDetailed, sessionSearchWithProject } from '../../src/session/session-access.js';
@@ -97,6 +97,30 @@ function search(db: Database, p: EmbeddingProvider, family: 'r0f' | 'l1' | 'b2c'
 }
 
 describe('G-QUERY: native cuts and physical B2c populations', () => {
+  test('U3R S-A: failed physical batch read reaches start checking; healthy and optional readers discriminate', async () => {
+    const db = fixture(); const id = state(db, 'home:1', 0.99);
+    state(db, 'home:2', 0.98);
+    const data = readSnapshotData(db, '2026-10-25T00:00:00Z');
+    expect(readStartIndexEvidence(db, data, data.rows, [], 'home', unit(), new Map(), [], SPACE).cosines.size).toBe(2);
+    let injected = 0;
+    const faulty = new Proxy(db, { get(target, key) {
+      if (key === 'query') return (sql: string) => {
+        if (sql.includes(' AS embedding FROM vec_state_entries')) { injected++; throw new Error('injected physical batch read'); }
+        return target.query(sql);
+      };
+      const value = Reflect.get(target, key, target); return typeof value === 'function' ? value.bind(target) : value;
+    } });
+    const out = readStartIndexEvidence(faulty, data, data.rows, [], 'home', unit(), new Map(), [], SPACE);
+    expect(injected).toBe(1); expect(out.queryEvaluated).toBe(false);
+    expect(out.meaning_skipped).toEqual({ reason: 'checking', scope: 'entries' }); expect(db.inTransaction).toBe(false);
+    expect(() => getEligibleVectors(faulty, 'vec_state_entries', [id], SPACE)).toThrow('injected physical batch read');
+    expect(getEligibleVector(faulty, 'vec_state_entries', id, SPACE)).toBeNull();
+    db.exec('BEGIN');
+    try { expect(() => getEligibleVectors(faulty, 'vec_state_entries', [id], SPACE)).toThrow(); expect(db.inTransaction).toBe(true); }
+    finally { db.exec('ROLLBACK'); }
+    expect(checkAUDN(faulty, 'different text', 'different hash', unit(), { type: 'observation', vectorSpace: SPACE }).action).toBe('CREATE');
+    expect((await checkFalseCoherence(faulty, ['home:1', 'home:2'])).has_low_coherence).toBe(false);
+  });
   test('U3 M2: start and scoped readers execute eligibility a bounded number of times at 2000 entries', async () => {
     const db = fixture();
     db.transaction(() => { for (let i = 1; i <= 2000; i++) state(db, `home:${i}`, 0.99); })();

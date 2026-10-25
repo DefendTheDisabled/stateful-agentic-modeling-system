@@ -308,7 +308,8 @@ export function eligibleRowidsSql(
 
 export function getEligibleVector(db: Database, table: VectorTable, rowid: number,
   querySpace?: VectorSpace | string | null, mode?: VectorMode): Float32Array | null {
-  return getEligibleVectors(db, table, [rowid], querySpace, mode).get(rowid) ?? null;
+  try { return getEligibleVectors(db, table, [rowid], querySpace, mode).get(rowid) ?? null; }
+  catch { return null; } // Preserve the optional singular reader's historical fallback.
 }
 
 /** Resolve eligibility once per reader call, in the same snapshot as every physical fetch. */
@@ -335,11 +336,11 @@ export function getEligibleVectors(db: Database, table: VectorTable, rowids: rea
     }
     db.exec('RELEASE read_eligible_vector'); opened = false;
     return result;
-  } catch {
+  } catch (error) {
     if (opened) {
       try { db.exec('ROLLBACK TO read_eligible_vector; RELEASE read_eligible_vector'); } catch { /* preserve caller transaction on connection failure */ }
     }
-    return new Map();
+    throw error; // No vectors and an unreadable vector set are different observations.
   }
 }
 
