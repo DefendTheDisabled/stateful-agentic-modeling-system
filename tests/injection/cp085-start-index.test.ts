@@ -6,7 +6,7 @@ import { evaluateIndexLease, fitStartIndex, rankStartIndex, readStartIndexEviden
 import { readSnapshotData, readRatings, readActiveDays, subsequentActiveDays } from '../../src/injection/snapshot-data.js';
 import { formatStartIndexLine, formatStartIndexSection, formatStateBlock, startIndexOverhead, START_INDEX_LEGEND, formatStartIndexOmission } from '../../src/injection/formatting.js';
 import { getContext } from '../../src/injection/pipeline.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 
 const T = '2026-10-14T12:00:00.000Z';
@@ -315,6 +315,7 @@ describe('CP085 B4/B8/L5 — ordinal head union and exact whole-section fitting'
     const q = padded([1]);
     db.prepare('INSERT INTO vec_state_entries(rowid,content_embedding) VALUES (?,?)').run(target, padded([13, 15, 2, 1, 1]));
     db.prepare('INSERT INTO vec_state_entries(rowid,content_embedding) VALUES (?,?)').run(weak, padded([1, 2]));
+    attestTestVectors(db, 'vec_state_entries');
     let calls = 0; const provider = new MockEmbeddingProvider();
     provider.embedQuery = async () => { calls++; return q; };
     const select = () => getContext(db, { user_prompt: 'task', max_tokens: 100000 }, provider, undefined, undefined,
@@ -322,8 +323,10 @@ describe('CP085 B4/B8/L5 — ordinal head union and exact whole-section fitting'
     const exact = await select(); expect(calls).toBe(1); expect(exact.metadata.match_list_enabled).toBe(true);
     expect(exact.snapshot!.index.find(entry => entry.entry_id === 'p:101')!.heads.match).toBe(2);
     db.prepare('UPDATE vec_state_entries SET content_embedding=? WHERE rowid=?').run(padded([13, 15, 2, 1, 2]), target);
+    attestTestVectors(db, 'vec_state_entries', [target]);
     const below = await select(); expect(below.metadata.match_list_enabled).toBe(false); expect(below.metadata.scoring_mode).toBe('query_aware');
     db.prepare('INSERT INTO vec_state_entries(rowid,content_embedding) VALUES (?,?)').run(1, q);
+    attestTestVectors(db, 'vec_state_entries', [1]);
     expect((await select()).metadata.match_list_enabled).toBe(false); // The perfect vector belongs to a shown recent row.
     provider.embedQuery = async () => { throw new Error('provider failed'); };
     const failed = await select(); expect(failed.metadata.scoring_mode).toBe('base');

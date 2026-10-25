@@ -3,7 +3,8 @@ import { Database } from 'bun:sqlite';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadExtensions } from './database.js';
-import type { SearchSources, SearchNotSearched, SearchIgnored } from '../types.js';
+import type { SearchSources, SearchNotSearched, SearchIgnored, MeaningSkipped } from '../types.js';
+import { meaningUsable, type VectorSpace, type VectorTable } from '../embedding/vector-space.js';
 
 export interface SearchScopeInput {
   cross_project?: boolean;
@@ -156,17 +157,30 @@ export function openSearchProject(project: SearchProject): { db: Database; vecLo
 
 /** A missing or differently sized table means the arm did not run, not an arm failure. */
 export function searchVectorTableUsable(
-  db: Database, table: 'vec_state_entries' | 'vec_project_files', dimensions: number, vecLoaded = true,
+  db: Database, table: VectorTable, dimensions: number, vecLoaded = true,
 ): boolean {
   if (!vecLoaded) return false;
   try {
     db.query('SELECT vec_version()').get();
     const row = db.query<{ sql: string }, [string, string]>('SELECT sql FROM sqlite_master WHERE type = ? AND name = ?')
       .get('table', table);
-    const column = table === 'vec_state_entries' ? 'content_embedding' : 'chunk_embedding';
+    const column = table === 'vec_project_files' ? 'chunk_embedding' : 'content_embedding';
     const size = row?.sql.match(new RegExp(`${column}\\s+float\\s*\\[\\s*(\\d+)\\s*\\]`, 'i'))?.[1];
     return Number(size) === dimensions;
   } catch { return false; }
+}
+
+/** Caller owns the same read snapshot for this verdict and all ensuing comparisons. Never cached. */
+export function searchMeaningVerdict(db: Database, table: VectorTable, space: VectorSpace | null,
+  dimensions: number, vecLoaded = true): { usable: boolean; meaning_skipped?: MeaningSkipped } {
+  const scope = table === 'vec_state_entries' ? 'entries' : table === 'vec_project_files' ? 'files' : 'sessions';
+  const verdict = meaningUsable(db, table, space);
+  if (!verdict.usable && verdict.reason) return { usable: false, meaning_skipped: {
+    reason: verdict.reason, scope, ...(verdict.partial ? { partial: true } : {}) } };
+  if (!searchVectorTableUsable(db, table, dimensions, vecLoaded)) return {
+    usable: false, meaning_skipped: { reason: 'space_mismatch', scope } };
+  return { usable: verdict.usable, ...(verdict.reason ? { meaning_skipped: {
+    reason: verdict.reason, scope, ...(verdict.partial ? { partial: true as const } : {}) } } : {}) };
 }
 
 /** Ran lists only: a healthy zero-hit arm is true, a skipped arm has no entry. */

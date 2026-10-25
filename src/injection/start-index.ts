@@ -1,6 +1,9 @@
 /** CP-stm-085 B4: local evidence, ordinal head fusion and expiring curated reserve. */
 import type { Database } from 'bun:sqlite';
-import type { IndexLease, StartIndexEntry, StartIndexHead } from '../types.js';
+import type { IndexLease, StartIndexEntry, StartIndexHead, MeaningSkipped } from '../types.js';
+import { eligibleRowidsSql, type VectorSpace } from '../embedding/vector-space.js';
+import { withSearchReadSnapshot } from '../read/search-experiment.js';
+import { searchMeaningVerdict } from '../core/search-scope.js';
 import { eventTimeMs } from '../core/entry-events.js';
 import { cosineSimilarity } from '../utils/math.js';
 import { resolveEntryIds } from '../read/tools.js';
@@ -69,6 +72,7 @@ export function evaluateIndexLease(tags: string | null, ratings: RatingEvidence[
 }
 
 export interface StartIndexEvidence {
+  meaning_skipped?: MeaningSkipped;
   queryEvaluated: boolean;
   cosines: Map<number, number>;
   cited: Map<string, number>;
@@ -79,21 +83,35 @@ export interface StartIndexEvidence {
 export function readStartIndexEvidence(
   db: Database, data: SnapshotData, universe: SnapshotRow[], owners: SnapshotRow[], project: string,
   query: Float32Array | null, ratings: Map<number, RatingEvidence[]>, days: ActiveDays,
+  querySpace?: VectorSpace | null,
 ): StartIndexEvidence {
   const cosines = new Map<number, number>();
+  let meaningSkipped: MeaningSkipped | undefined;
+  let queryEvaluated = query !== null;
   if (query) {
     try {
-      const lookup = db.prepare<{ content_embedding: unknown }, [number]>(
-        'SELECT content_embedding FROM vec_state_entries WHERE rowid = ?',
-      );
-      for (const row of universe) {
-        try {
-          const stored = vector(lookup.get(row.id)?.content_embedding);
-          const value = stored ? cosine(query, stored) : null;
-          if (value !== null) cosines.set(row.id, value);
-        } catch { /* A missing/bad row vector affects matching only. */ }
-      }
-    } catch { /* An unavailable vec0 table disables matching, not the start. */ }
+      withSearchReadSnapshot(db, () => {
+        const verdict = searchMeaningVerdict(db, 'vec_state_entries', querySpace ?? null, query.length);
+        meaningSkipped = verdict.meaning_skipped;
+        queryEvaluated = verdict.usable;
+        if (!verdict.usable) return;
+        // Eligibility is resolved once in THIS snapshot, not re-read for every entry and never cached across starts.
+        const eligible = eligibleRowidsSql(db, 'vec_state_entries', querySpace);
+        const lookup = db.prepare<{ content_embedding: unknown }, any[]>(
+          `SELECT content_embedding FROM vec_state_entries WHERE rowid=? AND rowid IN (${eligible.sql})`,
+        );
+        for (const row of universe) {
+          try {
+            const stored = vector(lookup.get(row.id, ...eligible.params)?.content_embedding);
+            const value = stored ? cosine(query, stored) : null;
+            if (value !== null) cosines.set(row.id, value);
+          } catch { /* A missing/bad row vector affects matching only. */ }
+        }
+      });
+    } catch {
+      queryEvaluated = false;
+      meaningSkipped = { reason: 'checking', scope: 'entries' };
+    }
   }
   // CP-stm-100 C-B5 (state-model:1517): the lane's name-only form, matched case-insensitively; the address is built
   // from the configured name, so `State-model:42` and `state-model:42` count as the same citation.
@@ -111,7 +129,7 @@ export function readStartIndexEvidence(
     }));
     for (const id of stored) cited.set(id, (cited.get(id) ?? 0) + 1);
   }
-  return { queryEvaluated: query !== null, cosines, cited, ratings, days };
+  return { queryEvaluated, cosines, cited, ratings, days, ...(meaningSkipped ? { meaning_skipped: meaningSkipped } : {}) };
 }
 
 export function rankStartIndex(pool: SnapshotRow[], data: SnapshotData, evidence: StartIndexEvidence): {

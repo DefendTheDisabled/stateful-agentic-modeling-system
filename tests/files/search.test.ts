@@ -11,7 +11,7 @@ import { applySchema } from '../../src/core/schema.js';
 import { processFile } from '../../src/files/indexer.js';
 import { executeFileSearch, executeFileSearchAsync } from '../../src/files/search.js';
 import type { FileSearchParams, FileSearchOutput } from '../../src/types.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 import { samsDebug } from '../../src/core/debug.js';
 import { createTestDb, cleanupDb } from '../fixtures/test-helpers.js';
 import { openFederation, registerProject } from '../../src/core/federation.js';
@@ -278,6 +278,7 @@ describe('CP-stm-080 Part B: file_search vector eligibility (C10) and k limit (C
     `).get(fileId, name, `h:${name}`, `${name} aubergine specimen`, name)!.id;
     if (vector) {
       vdb.query('INSERT INTO vec_project_files(rowid, chunk_embedding) VALUES (?, ?)').run(id, vector);
+      attestTestVectors(vdb, 'vec_project_files', [id]);
       expect(vdb.query('SELECT rowid FROM vec_project_files WHERE rowid = ?').get(id)).toEqual({ rowid: id });
     }
     return id;
@@ -301,9 +302,9 @@ describe('CP-stm-080 Part B: file_search vector eligibility (C10) and k limit (C
     const calls: { sql: string; args: unknown[] }[] = [];
     const spy = spyOn(vdb, 'prepare').mockImplementation(((sql: string) => {
       const statement = original(sql);
-      if (!sql.includes('vec_project_files')) return statement;
+      if (!sql.includes('chunk_embedding MATCH')) return statement;
       return { all: (...args: any[]) => {
-        calls.push({ sql, args: args.slice(1) });
+        calls.push({ sql, args: args.slice(3) }); // omit vector + CP106 table/space bindings
         return statement.all(...args);
       } } as any;
     }) as any);
@@ -337,7 +338,8 @@ describe('CP-stm-080 Part B: file_search vector eligibility (C10) and k limit (C
       expect(scoped.results.map(row => row.match_type)).toEqual(['semantic', 'semantic']);
       expect(scoped.results.every(row => row.file_path === 'inside/target.md')).toBe(true);
       expect(vectors.calls).toHaveLength(1);
-      expect(vectors.calls[0].sql).toContain('rowid IN (SELECT pf.id FROM project_files pf WHERE pf.file_id IN (SELECT m.id');
+      expect(vectors.calls[0].sql).toContain('SELECT pf.id FROM project_files pf WHERE pf.file_id IN (SELECT m.id');
+      expect(vectors.calls[0].sql).toContain('vector_provenance');
       expect(vectors.calls[0].args).toEqual(['inside/*', 6]); // filter value, then k = overfetch, no ×2 cushion
     } finally { vectors.restore(); }
   });
@@ -352,7 +354,7 @@ describe('CP-stm-080 Part B: file_search vector eligibility (C10) and k limit (C
       expect(headings(unscoped)).not.toContain('inside-target');
       expect(unscoped.results.map(row => row.match_type)).toEqual(['semantic', 'semantic']);
       expect(vectors.calls).toHaveLength(1);
-      expect(vectors.calls[0].sql).not.toContain('rowid IN');
+      expect(vectors.calls[0].sql).toContain('vector_provenance');
       expect(vectors.calls[0].args).toEqual([12]); // 6 × max_results, as before
     } finally { vectors.restore(); }
   });
@@ -419,9 +421,10 @@ describe('CP-stm-080 Part B: file_search vector eligibility (C10) and k limit (C
       }
       const vector = calls.filter(call => call.sql.includes('chunk_embedding MATCH'));
       expect(vector).toHaveLength(1);
-      expect(vector[0].args.slice(1)).toEqual(['spec', 'bulk/*', 6]);
+      expect(vector[0].args.slice(3)).toEqual(['spec', 'bulk/*', 6]);
       expect(vector[0].sql).toContain('WITH nearest AS MATERIALIZED (');
-      expect(vector[0].sql).toContain('rowid IN (SELECT pf.id FROM project_files pf WHERE pf.file_id IN (SELECT m.id');
+      expect(vector[0].sql).toContain('SELECT pf.id FROM project_files pf WHERE pf.file_id IN (SELECT m.id');
+      expect(vector[0].sql).toContain('vector_provenance');
     } finally { spy.mockRestore(); }
   });
 
@@ -469,7 +472,8 @@ describe('CP-stm-080 Part B: file_search vector eligibility (C10) and k limit (C
       expect(headings(scoped)).toEqual(['singleton-target']);
       expect(scoped.results[0].match_type).toBe('semantic');
       expect(vectors.calls).toHaveLength(1);
-      expect(vectors.calls[0].sql).toContain('rowid IN (SELECT pf.id FROM project_files pf WHERE pf.file_id IN (SELECT m.id');
+      expect(vectors.calls[0].sql).toContain('SELECT pf.id FROM project_files pf WHERE pf.file_id IN (SELECT m.id');
+      expect(vectors.calls[0].sql).toContain('vector_provenance');
       expect(vectors.calls[0].args).toEqual(['inside/only.md', 6]);
     } finally { vectors.restore(); }
   });

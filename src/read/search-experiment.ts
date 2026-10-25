@@ -12,6 +12,7 @@ import { FTS5_WEIGHTS, K_FTS, K_VECTOR, VEC0_MAX_K, B2C_ALPHA } from '../constan
 import type { CcScoringBreakdown } from '../types.js';
 import { samsDebug } from '../core/debug.js';
 import { textTokens } from './search-coverage.js';
+import { eligibleRowidsSql, type VectorSpace } from '../embedding/vector-space.js';
 
 /** The frozen profile of the selected B2c-0.5 ranking (e1060cb resolveSearchExperiment output for B2ca50). */
 export interface SearchExperimentProfile {
@@ -88,6 +89,7 @@ export function gatherCompleteEvidence(
   db: Database, rows: readonly EvidenceEntry[], filter: { predicates: string; params: (string | number)[] },
   sanitizedQuery: string, queryVector: Float32Array | null, profile: SearchExperimentProfile,
   progress: SearchGatheringTrace,
+  querySpace?: VectorSpace | null,
 ): CompleteEvidence {
   const physicalWord = new Set<number>(), bm25 = new Map<number, number>(), cosines = new Map<number, number>();
   const rowById = new Map(rows.map(row => [row.id, row]));
@@ -110,13 +112,15 @@ export function gatherCompleteEvidence(
     progress.word = 'complete';
   } catch (error) { throw new EvidenceGatheringError('fts', error); }
   let physicalVectors: Set<number> | null = null;
-  if (queryVector !== null) {
+  if (queryVector !== null && querySpace != null) {
     physicalVectors = new Set<number>();
     try {
-      const ids = rows.length ? db.query<{ rowid: number }, (string | number)[]>(`
-        SELECT vse.rowid FROM vec_state_entries vse
-        CROSS JOIN state_entries se ON se.id = vse.rowid WHERE ${filter.predicates}
-      `).all(...filter.params) : [];
+      const eligible = eligibleRowidsSql(db, 'vec_state_entries', querySpace,
+        `SELECT se.id FROM state_entries se WHERE ${filter.predicates}`, filter.params);
+      const ids = rows.length ? db.query<{ rowid: number }, any[]>(`
+         SELECT vse.rowid FROM vec_state_entries vse
+        WHERE vse.rowid IN (${eligible.sql})
+      `).all(...eligible.params) : [];
       for (const { rowid } of ids) {
         if (!Number.isSafeInteger(rowid) || !rowById.has(rowid) || physicalVectors.has(rowid)) throw new Error('unexpected/duplicate physical vector rowid');
         physicalVectors.add(rowid);

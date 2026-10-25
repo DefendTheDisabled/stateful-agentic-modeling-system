@@ -24,6 +24,7 @@ import type {
   SessionInfoParams, SessionInfoResult,
   EmbeddingProvider,
   ResolvedProject,
+  MeaningSkipped, SemanticUnavailableInfo,
 } from '../types.js';
 import {
   SESSION_SEARCH_RRF_K, SESSION_CONTENT_PREVIEW_LENGTH, SESSION_SEARCH_MAX_RESULTS, VEC0_MAX_K,
@@ -46,6 +47,9 @@ import {
   sessionSourceKey,
 } from './session-directory.js';
 import { readScopeProgress } from './session-classification.js';
+import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
+import { eligibleRowidsSql } from '../embedding/vector-space.js';
+import { searchMeaningVerdict } from '../core/search-scope.js';
 
 // ─── Module-level cached connection ────────────────────────────
 
@@ -953,7 +957,8 @@ export async function sessionSearchDetailed(
   params: SessionSearchParams,
   config?: SamsConfig,
   options?: SessionSearchScopeOptions,
-): Promise<{ results: SessionSearchResult[]; indexScope: SessionIndexScope | null }> {
+): Promise<{ results: SessionSearchResult[]; indexScope: SessionIndexScope | null;
+  meaning_skipped?: MeaningSkipped; semantic_unavailable?: SemanticUnavailableInfo }> {
   const limit = params.limit ?? config?.session_search_max_results ?? SESSION_SEARCH_MAX_RESULTS;
   // CP-stm-099 Part D: the page is list positions [offset, offset + limit); both arms read to that depth.
   const offset = sessionSearchOffset(params);
@@ -970,12 +975,17 @@ export async function sessionSearchDetailed(
 
   try {
     // The query embedding is computed BEFORE the read snapshot: no proof is reused across an await.
-    let queryEmbedding: Float32Array | null = null;
-    if (embeddingProvider) queryEmbedding = await embeddingProvider.embedQuery(params.query);
+    const queryResult: QueryVectorResult = embeddingProvider ? await queryVector(embeddingProvider, params.query, 'session_search') : { vector: null, space: null };
+    let queryEmbedding = queryResult.vector;
 
     const ownSnapshot = !samsDb.inTransaction;
     if (ownSnapshot) samsDb.exec('BEGIN');
     try {
+      if (queryEmbedding) {
+        const verdict = searchMeaningVerdict(samsDb, 'vec_session_messages', queryResult.space, queryEmbedding.length);
+        if (verdict.meaning_skipped) queryResult.meaning_skipped = verdict.meaning_skipped;
+        if (!verdict.usable) queryEmbedding = null;
+      }
       const requested = options?.allOwnVariant ?? SESSION_SCOPE_ALL_OWN_VARIANT;
       const proofStart = performance.now();
       const allOwn = requested !== 'filter' && proveAllOwn(samsDb);
@@ -1079,31 +1089,13 @@ export async function sessionSearchDetailed(
           // CP-stm-080 C11: always the rowid IN (SELECT …) form for a scoped KNN - sqlite-vec v0.1.9
           // applies a one-element literal rowid IN (?) after the cut (DD17). CP-stm-094 E4: the
           // own-scope subquery uses the same form.
-          let vecRows: VecHitRow[];
-          if (eligible) {
-            vecRows = params.session_id
-              ? samsDb.query<VecHitRow, [Float32Array, string, number]>(`
-                  SELECT rowid, distance FROM vec_session_messages
-                  WHERE content_embedding MATCH ? AND rowid IN (${eligible}) AND k = ?
-                  ORDER BY distance`).all(queryEmbedding, params.session_id, k)
-              : samsDb.query<VecHitRow, [Float32Array, number]>(`
-                  SELECT rowid, distance FROM vec_session_messages
-                  WHERE content_embedding MATCH ? AND rowid IN (${eligible}) AND k = ?
-                  ORDER BY distance`).all(queryEmbedding, k);
-          } else {
-            vecRows = params.session_id
-              ? samsDb.query<VecHitRow, [Float32Array, string, number]>(`
-                  SELECT rowid, distance FROM vec_session_messages
-                  WHERE content_embedding MATCH ?
-                    AND rowid IN (SELECT id FROM session_message_embeddings WHERE session_id = ?)
-                    AND k = ?
-                  ORDER BY distance`).all(queryEmbedding, params.session_id, k)
-              : samsDb.query<VecHitRow, [Float32Array, number]>(`
-                  SELECT rowid, distance FROM vec_session_messages
-                  WHERE content_embedding MATCH ?
-                  ORDER BY distance
-                  LIMIT ?`).all(queryEmbedding, k);
-          }
+          const vectorScope = eligible ?? `SELECT id FROM session_message_embeddings${params.session_id ? ' WHERE session_id = ?' : ''}`;
+          const admitted = eligibleRowidsSql(samsDb, 'vec_session_messages', queryResult.space,
+            vectorScope, params.session_id ? [params.session_id] : []);
+          const vecRows = samsDb.query<VecHitRow, any[]>(`
+            SELECT rowid, distance FROM vec_session_messages
+            WHERE content_embedding MATCH ? AND rowid IN (${admitted.sql}) AND k = ?
+            ORDER BY distance`).all(queryEmbedding, ...admitted.params, k);
 
           // Look up metadata for each vec hit to get session_id + message_index
           if (vecRows.length > 0) {
@@ -1147,7 +1139,7 @@ export async function sessionSearchDetailed(
       for (const key of ftsHits.keys()) allKeys.add(key);
       for (const key of vecHits.keys()) allKeys.add(key);
 
-      if (allKeys.size === 0) return { results: [], indexScope: readIndexScope(samsDb) };
+      if (allKeys.size === 0) return { results: [], indexScope: readIndexScope(samsDb), ...queryLossFields(queryResult) };
 
       // Gather metadata for all candidate rowids. A hit without metadata never returns.
       const candidateRowids = new Set<number>();
@@ -1234,7 +1226,7 @@ export async function sessionSearchDetailed(
         });
       }
 
-      return { results, indexScope: readIndexScope(samsDb) };
+      return { results, indexScope: readIndexScope(samsDb), ...queryLossFields(queryResult) };
     } finally {
       if (ownSnapshot && samsDb.inTransaction) samsDb.exec('COMMIT');
     }
@@ -1283,7 +1275,9 @@ export async function sessionSearchWithProject(
   if (resolved.scope === 'current') {
     // CP-stm-094 E4: the local admitted-own set; the wrapper only while classification is pending.
     const local = await sessionSearchDetailed(sessionDb, localSamsDb, embeddingProvider, params, config);
-    return local.indexScope ? { results: local.results, index_scope: local.indexScope } : local.results;
+    return local.indexScope || local.meaning_skipped || local.semantic_unavailable
+      ? { results: local.results, ...(local.indexScope ? { index_scope: local.indexScope } : {}),
+        ...queryLossFields({ ...local, vector: null, space: null }) } : local.results;
   }
 
   // single scope — open target project's sams.db (read-only, FTS5-only)
@@ -1323,6 +1317,8 @@ export async function sessionSearchWithProject(
  * with a 0.75 score multiplier (matching cross-project state search pattern).
  */
 export interface SessionSearchFanOutResult {
+  meaning_skipped?: MeaningSkipped;
+  semantic_unavailable?: SemanticUnavailableInfo;
   results: SessionSearchResult[];
   partial_failures: Array<{ project: string; error: string }>;
   /** CP-stm-094 E4: one item per target whose classification pass is still pending. */
@@ -1331,8 +1327,10 @@ export interface SessionSearchFanOutResult {
 
 /** CP-stm-094 E4: a current/named search while that target's classification pass is pending. */
 export interface SessionSearchPartialResult {
+  meaning_skipped?: MeaningSkipped;
+  semantic_unavailable?: SemanticUnavailableInfo;
   results: SessionSearchResult[];
-  index_scope: SessionIndexScope;
+  index_scope?: SessionIndexScope;
 }
 
 async function sessionSearchFanOut(
@@ -1356,6 +1354,7 @@ async function sessionSearchFanOut(
   const partial_failures: SessionSearchFanOutResult['partial_failures'] = [];
   if (!federationDb) return { results: localResults.slice(pageOffset, pageOffset + pageLimit),
     partial_failures: [{ project: '*', error: 'Federation unavailable; only this project was searched' }],
+    ...queryLossFields({ ...local, vector: null, space: null }),
     ...(local.indexScope ? { index_scope: [{ project: '', ...local.indexScope }] } : {}) };
 
   // Get current project UUID to exclude from fan-out
@@ -1425,6 +1424,7 @@ async function sessionSearchFanOut(
   return {
     results: allResults.slice(pageOffset, pageOffset + pageLimit),
     partial_failures,
+    ...queryLossFields({ ...local, vector: null, space: null }),
     ...(indexScope.length > 0 ? { index_scope: indexScope } : {}),
   };
 }

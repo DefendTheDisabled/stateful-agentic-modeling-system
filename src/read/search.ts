@@ -47,7 +47,7 @@ import { buildSearchReplay, SEARCH_PROJECTED_FIELDS } from './search-replay.js';
 import type { SearchReplay, SearchReconstructionTrace } from './search-replay.js';
 import {
   resolveSearchScope, searchScopeMode, searchSources, openSearchProject,
-  searchProjectFailure, searchVectorTableUsable,
+  searchProjectFailure, searchMeaningVerdict,
 } from '../core/search-scope.js';
 import type { SearchListOutcomes } from '../core/search-scope.js';
 // CP-stm-087: compiled ranking family, B2c kernels, word-coverage store and A1 labels.
@@ -64,6 +64,8 @@ import type { CoverageResult } from './search-coverage-postings.js';
 import { coverageStoreCondition } from '../core/search-coverage-schema.js';
 import { withResultLabels } from './search-labels.js';
 import { citedCurrencyFields, type CitedNotCurrentItem } from './cited-currency.js';
+import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
+import { eligibleRowidsSql, type VectorSpace } from '../embedding/vector-space.js';
 
 
 /** Row shape from FTS5 BM25 query */
@@ -342,8 +344,8 @@ type StateList = 'keyword' | 'meaning' | 'importance' | 'trigger';
 type StateContext = { session_index: number; current_phase: string | null; project_id: string; project_uuid?: string };
 
 /** Both scope paths share one query producer; only their existing readiness/order gates differ. */
-function embedStateQuery(embeddingProvider: EmbeddingProvider, query: string): Promise<Float32Array | null> {
-  return embeddingProvider.embedQuery(query);
+function embedStateQuery(embeddingProvider: EmbeddingProvider, query: string): Promise<QueryVectorResult> {
+  return queryVector(embeddingProvider, query, 'sams_search');
 }
 
 /**
@@ -480,9 +482,9 @@ export async function hybridSearch(
   // CP-stm-099 §3.5: each home returns its prefix to depth offset + page at offset 0; the merged order is sliced.
   const offset = searchOffset(input);
   // Query inference is call-level, outside every project's failure catch. Home readiness never disables a target.
-  const queryEmbedding = queryMode && embeddingProvider
+  const queryResult = queryMode && embeddingProvider
     && scope.projects.some(project => !project.home || vecAvailable !== false)
-    ? await embedStateQuery(embeddingProvider, input.query!) : null;
+    ? await embedStateQuery(embeddingProvider, input.query!) : { vector: null, space: null };
   const candidates: Array<{ row: SearchResult; position: number; order: number; modified: string }> = [];
   const projectTraces: Record<string, SearchTrace> = {};
   const homeDelivery = delivery ? new Map<string, DeliveredEntryState>() : undefined;
@@ -508,13 +510,12 @@ export async function hybridSearch(
         context = { session_index: counter, current_phase: meta.find(row => row.key === 'current_phase')?.value ?? null,
           project_id: project.id, project_uuid: project.id };
       }
-      usable = !!queryEmbedding && searchVectorTableUsable(target, 'vec_state_entries', queryEmbedding.length, usable);
       const outcomes: SearchListOutcomes<StateList> = new Map();
       const sortKeys = new Map<string, string>();
       const output = await searchStateProject(target, { ...input, max_results: offset + maxResults, offset: 0 }, null, context,
         usable, federationDb, project.home ? config : undefined, project.home ? homeDelivery : undefined,
         tuning ? { ...tuning, trace: tuning.trace ? trace => { projectTraces[project.result_id] = trace; } : undefined } : undefined,
-        { queryEmbedding: usable ? queryEmbedding : null, outcomes, metadataSortKeys: sortKeys,
+        { queryResult, outcomes, metadataSortKeys: sortKeys,
           ...(observe ? { observe: observe(project.result_id) } : {}), ...(presentation ? { presentation } : {}) });
       if (queryMode && ![...outcomes.values()].some(success => success)) {
         (sources.not_searched ??= []).push(searchProjectFailure(project, 'error'));
@@ -523,6 +524,8 @@ export async function hybridSearch(
       const failed = [...outcomes].filter(([, success]) => !success).map(([list]) => list);
       sources.searched.push({ project: project.name, project_id: project.result_id,
         search: !queryMode ? 'metadata' : outcomes.has('meaning') ? 'hybrid' : 'keyword',
+        ...(output.meaning_skipped ? { meaning: { status: output.meaning_skipped.partial ? 'partial' as const : 'skipped' as const,
+          reason: output.meaning_skipped.reason } } : {}),
         ...(failed.length ? { failed } : {}) });
       totalMatches += output.total_matches;
       output.results.forEach((row, order) => candidates.push({ row, position, order, modified: sortKeys.get(row.entry_id) ?? '' }));
@@ -552,10 +555,13 @@ export async function hybridSearch(
     tuning.trace({ ...aggregate, project_traces: projectTraces,
       ...(Object.keys(remoteDiagnostics).length ? { remote_reconstruction: remoteDiagnostics } : {}) });
   }
-  return { sources, results, total_matches: totalMatches };
+  return { sources, results, total_matches: totalMatches, ...queryLossFields(queryResult) };
 }
 
 export interface StateProjectSearchOptions {
+  queryResult?: QueryVectorResult;
+  /** Required with a supplied queryEmbedding. An unattributed vector is never compared. */
+  querySpace?: VectorSpace | null;
   /** Present (including null) means inference already ran once at the dispatcher. */
   queryEmbedding?: Float32Array | null;
   outcomes?: SearchListOutcomes<StateList>;
@@ -657,12 +663,16 @@ export async function searchStateProject(
 
   // At this point, input.query is guaranteed non-empty (query-omitted path returned above)
   const query = input.query!;
+  let queryResult: QueryVectorResult = options?.queryResult ? { ...options.queryResult } : {
+    vector: options?.queryEmbedding ?? null, space: options?.querySpace ?? null,
+  };
   // One producer coordinate and one invocation per request. The hook prepares this before
   // metadata filtering for diagnostics; production still embeds after its keyword arm.
   async function embedCurrentQuery(): Promise<Float32Array | null> {
-    if (options && 'queryEmbedding' in options) return options.queryEmbedding ?? null;
+    if (options && ('queryEmbedding' in options || 'queryResult' in options)) return queryResult.vector;
     if (!embeddingProvider || vecAvailable === false) return null;
-    return await embedStateQuery(embeddingProvider, query);
+    queryResult = await embedStateQuery(embeddingProvider, query);
+    return queryResult.vector;
   }
 
   // Step 1: Sanitize query for FTS5 (HM-04-003 — MUST)
@@ -695,12 +705,17 @@ export async function searchStateProject(
   // The provider, not search, supplies the model's search_query: prefix.
   let vecResults: Map<number, { rank: number; distance: number }> = new Map();
   let excludedInvalidVectorCount: number | null = input.include_archived ? 0 : null;
-  if ((embeddingProvider || options && 'queryEmbedding' in options) && vecAvailable !== false) {
+  if ((embeddingProvider || options && ('queryEmbedding' in options || 'queryResult' in options)) && vecAvailable !== false) {
     if (!replay) queryEmbedding = await embedCurrentQuery();
     if (queryEmbedding) {
-      const vectorSearch = vec0Search(db, queryEmbedding, overfetch, input.include_archived ?? false, entryFilter, options?.outcomes);
-      vecResults = vectorSearch.results;
-      excludedInvalidVectorCount = vectorSearch.excludedInvalidVectorCount;
+      withSearchReadSnapshot(db, () => {
+        const verdict = searchMeaningVerdict(db, 'vec_state_entries', queryResult.space, queryEmbedding!.length, vecAvailable);
+        if (verdict.meaning_skipped) queryResult.meaning_skipped = verdict.meaning_skipped;
+        if (!verdict.usable) { queryEmbedding = null; return; }
+        const vectorSearch = vec0Search(db, queryEmbedding!, overfetch, input.include_archived ?? false, entryFilter, options?.outcomes, queryResult.space);
+        vecResults = vectorSearch.results;
+        excludedInvalidVectorCount = vectorSearch.excludedInvalidVectorCount;
+      });
     }
   }
 
@@ -1028,6 +1043,7 @@ export async function searchStateProject(
   const localOutput: SearchOutput = {
     results,
     total_matches: totalMatches,
+    ...queryLossFields(queryResult),
   };
 
   if (pendingTrace) {
@@ -1078,7 +1094,8 @@ async function b2Search(
   const progress: SearchGatheringTrace = { requested: 'exhaustive', applied: 'exhaustive', complete: false,
     block_size: profile.vectorBlockSize, blocks_attempted: 0, blocks_completed: 0, eligible_entries: null,
     eligible_vectors: null, idf_population: null, word: 'not_run', meaning: 'not_run', degraded_reason: null };
-  const supplied = !!options && 'queryEmbedding' in options;
+  const supplied = !!options && ('queryEmbedding' in options || 'queryResult' in options);
+  let queryResult: QueryVectorResult = options?.queryResult ? { ...options.queryResult } : { vector: options?.queryEmbedding ?? null, space: options?.querySpace ?? null };
   let queryEmbedding: Float32Array | null = null;
   let attempted = false;
   const query = input.query!, sanitized = sanitizeFTS5Query(query);
@@ -1093,7 +1110,7 @@ async function b2Search(
         applied: 'l1_fallback', complete: false, word: 'bounded', meaning: 'bounded', degraded_reason: reason } }) } : {}) };
     const observe = options?.observe;
     return searchStateProject(db, input, embeddingProvider, sessionContext, vecAvailable, federationDb, config, delivery, legacy, {
-      ...options, ...(supplied || attempted ? { queryEmbedding } : {}),
+      ...options, ...(supplied || attempted ? { queryResult: { ...queryResult, vector: queryEmbedding } } : {}),
       ...(observe ? { observe: (o: SearchTargetObservation | null) => observe(o ? { ...o, fallback: reason } : o) } : {}),
     });
   }
@@ -1103,7 +1120,8 @@ async function b2Search(
   else {
     attempted = true;
     try {
-      queryEmbedding = supplied ? (options!.queryEmbedding ?? null) : await embedStateQuery(embeddingProvider!, query); // before the read snapshot
+      if (!supplied) queryResult = await embedStateQuery(embeddingProvider!, query); // before the read snapshot
+      queryEmbedding = queryResult.vector;
       progress.meaning = queryEmbedding === null ? 'embedding_unavailable' : 'not_run';
     } catch (error) {
       const reason = `embedding: ${error instanceof Error ? error.message : String(error)}`;
@@ -1116,6 +1134,11 @@ async function b2Search(
   let evaluated: Evaluated;
   try {
     evaluated = withSearchReadSnapshot(db, (): Evaluated => {
+      if (queryEmbedding) {
+        const verdict = searchMeaningVerdict(db, 'vec_state_entries', queryResult.space, queryEmbedding.length, vecAvailable);
+        if (verdict.meaning_skipped) queryResult.meaning_skipped = verdict.meaning_skipped;
+        if (!verdict.usable) queryEmbedding = null;
+      }
       // Replay construction, both populations, FTS, every native block, coverage and page hydration share THIS snapshot.
       const replay = createSearchReplay(db, tuning, federationDb);
       if (replay) detectReplayUncertainty(db, replay, sanitized, query, queryEmbedding);
@@ -1161,7 +1184,7 @@ async function b2Search(
           }
         };
       }
-      const evidence = gatherCompleteEvidence(db, applied, filter, sanitized, queryEmbedding, profile, progress);
+      const evidence = gatherCompleteEvidence(db, applied, filter, sanitized, queryEmbedding, profile, progress, queryResult.space);
       const { result: covered, store } = coverageFor();
       progress.idf_population = covered.idfPopulation;
       // Principal's v0.5.2 ruling: coverage is its OWN signal, including non-FTS rows and rows
@@ -1234,7 +1257,7 @@ async function b2Search(
       });
       progress.complete = progress.meaning === 'complete' || progress.meaning === 'empty_population' || progress.meaning === 'no_vectors';
       if (!progress.complete) progress.degraded_reason = `meaning: ${progress.meaning}`;
-      const output: SearchOutput = { results, total_matches: scored.length };
+      const output: SearchOutput = { results, total_matches: scored.length, ...queryLossFields(queryResult) };
       const observation: SearchTargetObservation = {
         family: 'b2c', path: replay ? 'replay' : covered.path, fallback: null, coverage_store: store,
         tokenized_rows: covered.tokenizedRows, pending_rows: covered.pendingRows, tokenize_ms: covered.tokenizeMs,
@@ -1696,6 +1719,7 @@ function vec0Search(
   includeArchived: boolean,
   filter: EntryFilterSql,
   outcomes?: SearchListOutcomes<StateList>,
+  querySpace?: VectorSpace | null,
 ): { results: Map<number, { rank: number; distance: number }>; excludedInvalidVectorCount: number | null } {
   const results = new Map<number, { rank: number; distance: number }>();
   let excludedInvalidVectorCount: number | null = includeArchived ? 0 : null;
@@ -1726,12 +1750,14 @@ function vec0Search(
         M: limit, k: knnK, filtered: filter.hasRequestFilter,
       });
     }
-    const rows = db.query<VecRow & { type: string }, (Float32Array | string | number)[]>(
+    const eligible = eligibleRowidsSql(db, 'vec_state_entries', querySpace,
+      `SELECT se.id FROM state_entries se WHERE ${filter.predicates}`, filter.params);
+    const rows = db.query<VecRow & { type: string }, any[]>(
       `WITH nearest AS MATERIALIZED (
          SELECT rowid, distance
          FROM vec_state_entries
          WHERE content_embedding MATCH ?
-           AND rowid IN (SELECT se.id FROM state_entries se WHERE ${filter.predicates})
+            AND rowid IN (${eligible.sql})
            AND k = ?
        )
        SELECT nearest.rowid, nearest.distance, se.type
@@ -1739,7 +1765,7 @@ function vec0Search(
        JOIN state_entries se ON se.id = nearest.rowid
        ORDER BY nearest.distance
        LIMIT ?`
-    ).all(queryEmbedding, ...filter.params, knnK, limit)
+    ).all(queryEmbedding, ...eligible.params, knnK, limit)
       .filter(row => filter.diagnosticOnly || (filter.replay ? typeof filter.replay.projections.get(row.rowid)?.type === 'string'
         && isActiveEntryType(filter.replay.projections.get(row.rowid)!.type as string) : isActiveEntryType(row.type)));
 

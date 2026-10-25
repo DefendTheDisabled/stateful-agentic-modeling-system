@@ -17,6 +17,7 @@ import { CONFIG_DEFAULTS, writeEffectiveConfigSnapshot } from '../../src/plugin/
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import type { SearchInput, SearchResult, FileSearchParams, EmbeddingProvider } from '../../src/types.js';
 import { pinR0FamilyForThisFile } from '../fixtures/cp087-family.js';
+import { attributeTestProvider, attestTestVectors, TEST_VECTOR_SPACE } from '../fixtures/cp106-vectors.js';
 // CP-stm-087: R0-pipeline contract suite; B2c is covered by the cp087-* suites and gate (a).
 pinR0FamilyForThisFile();
 
@@ -40,7 +41,10 @@ function state(db: Database, uuid: string, seq: number, content = 'quasar orchar
      created_at,modified_at,created_session_index,last_useful_accessed_session_index,storage_strength,injection_priority)
     VALUES (?, 'observation', ?, ?, 'Target_%/child','user','author-A',0.8,'verified','["alpha","beta"]','["quasar"]',
       '2026-10-01 00:00:00','2026-10-01 00:00:00',2,5,1,'SEARCH_AVAILABLE') RETURNING id`).get(id, `entry ${seq}`, content)!;
-  if (cos !== undefined) db.query('INSERT INTO vec_state_entries(rowid,content_embedding) VALUES (?,?)').run(row.id, vector(cos));
+  if (cos !== undefined) {
+    db.query('INSERT INTO vec_state_entries(rowid,content_embedding) VALUES (?,?)').run(row.id, vector(cos));
+    attestTestVectors(db, 'vec_state_entries', [row.id]);
+  }
   return id;
 }
 function file(db: Database, path: string, content = 'quasar orchard', cos?: number, category = 'project_file', heading = 'Target heading') {
@@ -50,10 +54,13 @@ function file(db: Database, path: string, content = 'quasar orchard', cos?: numb
   const chunk = db.query<{ id: number }, any[]>(`INSERT INTO project_files
     (file_id,section_key,section_hash,chunk_index,chunk_content,section_heading,line_start,line_end,embedding_status)
     VALUES (?,?,'fixture',0,?,?,1,2,'complete') RETURNING id`).get(manifest.id, path, content, heading)!;
-  if (cos !== undefined) db.query('INSERT INTO vec_project_files(rowid,chunk_embedding) VALUES (?,?)').run(chunk.id, vector(cos));
+  if (cos !== undefined) {
+    db.query('INSERT INTO vec_project_files(rowid,chunk_embedding) VALUES (?,?)').run(chunk.id, vector(cos));
+    attestTestVectors(db, 'vec_project_files', [chunk.id]);
+  }
   return chunk.id;
 }
-const provider = (answer: Float32Array | null = vector()) => ({ dimensions: 768, modelId: 'fixture',
+const provider = (answer: Float32Array | null = vector()) => attributeTestProvider({ dimensions: 768, modelId: 'fixture',
   embedQuery: async (_query: string) => answer, embedDocument: async (_content: string) => answer });
 const homeContext = () => ({ project_id: context.project_id, project_uuid: H, root: homeRoot });
 function direct(input: SearchInput, ep: EmbeddingProvider | null = null, ready = false, federation: Database | null = fed) {
@@ -243,10 +250,10 @@ test('one query vector finds a target even with home vecAvailable=false; own tar
   const input = {query:'unshared vocabulary',project_ids:[A],include_scoring:true,max_results:10};
   const out = await hybridSearch(home,input,ep,context,false,fed,{...CONFIG_DEFAULTS,utility_prior_mean:0.01},undefined,{trace:t=>{trace=t;}});
   expect(spy).toHaveBeenCalledTimes(1); expect(out.results[0].entry_id).toBe(phaseWinner); expect(out.sources!.searched[0].search).toBe('hybrid');
-  const own = await searchStateProject(a,{...input,project_ids:undefined},null,{project_id:A,project_uuid:A,session_index:9,current_phase:'target-phase'},true,fed,undefined,undefined,undefined,{queryEmbedding:vector()});
+  const own = await searchStateProject(a,{...input,project_ids:undefined},null,{project_id:A,project_uuid:A,session_index:9,current_phase:'target-phase'},true,fed,undefined,undefined,undefined,{queryEmbedding:vector(),querySpace:TEST_VECTOR_SPACE});
   expect(out.results).toEqual(own.results); expect(out.total_matches).toBe(own.total_matches);
   let borrowedTrace: SearchTrace | undefined;
-  const borrowed = await searchStateProject(a,input,null,{...context,project_id:A},true,fed,{...CONFIG_DEFAULTS,utility_prior_mean:0.01},undefined,{trace:t=>{borrowedTrace=t;}},{queryEmbedding:vector()});
+  const borrowed = await searchStateProject(a,input,null,{...context,project_id:A},true,fed,{...CONFIG_DEFAULTS,utility_prior_mean:0.01},undefined,{trace:t=>{borrowedTrace=t;}},{queryEmbedding:vector(),querySpace:TEST_VECTOR_SPACE});
   expect(trace!.project_traces![A].candidates.map(row=>row.importance_score)).not.toEqual(borrowedTrace!.candidates.map(row=>row.importance_score));
   expect(borrowed.results[0].entry_id).toBe(onlyMeaning); // A borrowed phase/counter/config must fail the own-order oracle.
   expect(borrowed.results[0].scoring_breakdown!.project_multiplier).toBe(1);
@@ -336,7 +343,7 @@ for (const mode of ['local','named','all'] as const) test(`query inference error
   const absent = await direct({query:'quasar',...selection});
   const noVector = await direct({query:'quasar',...selection},provider(null),true); expect(noVector.results).toEqual(absent.results);
   if (noVector.sources) expect(noVector.sources.searched.every(source=>source.search==='keyword')).toBe(true);
-  const ep = {...provider(),embedQuery:async()=>{throw new Error('query-inference-fault');}};
+  const ep = attributeTestProvider({...provider(),embedQuery:async()=>{throw new Error('query-inference-fault');}});
   const attempts = spyOn(ep,'embedQuery');
   await expect(direct({query:'quasar',...selection},ep,true)).rejects.toThrow('query-inference-fault');
   await expect(executeFileSearchAsync(home,{query:'quasar',...selection},ep,homeContext(),fed)).rejects.toThrow('query-inference-fault');
@@ -385,7 +392,7 @@ test('file keyword prepare/execution faults preserve meaning, meaning faults pre
   for (const arm of ['keyword-prepare','keyword-execute','meaning','both'] as const) {
     const original=Database.prototype.query;
     const spy=spyOn(Database.prototype,'query').mockImplementation(function(this:Database,sql:string){
-      const keyword=/FROM project_files_fts/.test(sql), meaning=/FROM vec_project_files/.test(sql);
+      const keyword=/FROM project_files_fts/.test(sql), meaning=/chunk_embedding MATCH/.test(sql);
       if ((arm==='keyword-prepare'||arm==='both')&&keyword || (arm==='meaning'||arm==='both')&&meaning) throw new Error(arm);
       const statement=original.call(this,sql);
       if(arm==='keyword-execute'&&keyword) return {...statement,all:()=>{throw new Error(arm);}};
@@ -404,7 +411,7 @@ test('file filters are target-relative, keep physical depth and own ranking, and
   file(a,'docs/target.md','aubergine specimen',0.8,'spec','Target keep'); file(a,'outside.md','aubergine specimen',0.99,'project_file','Target keep');
   const ep=provider(); const spy=spyOn(ep,'embedQuery'); const input={query:'unshared vocabulary',project_ids:[A],file_category:'spec' as const,file_path_pattern:'docs/*',section_heading:'KEEP',max_results:1};
   const out=await executeFileSearchAsync(home,input,ep,homeContext(),fed);
-  const own=searchFileProject(a,input,A,vector()); expect(out.results).toEqual(own.results);expect(out.total_matches).toBe(own.total_matches);expect(out.truncated).toBe(own.truncated); expect(out.results[0].file_path).toBe('docs/target.md');
+  const own=searchFileProject(a,input,A,vector(),undefined,{querySpace:TEST_VECTOR_SPACE}); expect(out.results).toEqual(own.results);expect(out.total_matches).toBe(own.total_matches);expect(out.truncated).toBe(own.truncated); expect(out.results[0].file_path).toBe('docs/target.md');
   expect(spy).toHaveBeenCalledTimes(1);
   const empty=await executeFileSearchAsync(home,{...input,file_path_pattern:'missing/*'},ep,homeContext(),fed);expect(empty.results).toEqual([]);expect(empty.sources!.searched[0].search).toBe('keyword');expect(spy).toHaveBeenCalledTimes(1);
   a.query("INSERT INTO project_file_manifest(file_path,file_hash,file_mtime,file_size,parser_type,file_category,write_authority,index_status) VALUES ('empty.md','fixture',0,0,'markdown','spec','project','indexed')").run();
@@ -479,7 +486,7 @@ test('file healthy zero vectors, missing/wrong dimensions, target physical KNN d
   a.exec('CREATE VIRTUAL TABLE vec_project_files USING vec0(chunk_embedding float[3])');
   const wrong=await executeFileSearchAsync(home,{query:'quasar',project_ids:[A]},ep,homeContext(),fed);expect(wrong.sources!.searched[0].search).toBe('keyword');expect(wrong.sources!.searched[0]).not.toHaveProperty('failed');
   const calls:Array<{sql:string,k:number}>=[]; const original=Database.prototype.query;
-  const capture=spyOn(Database.prototype,'query').mockImplementation(function(this:Database,sql:string){const statement=original.call(this,sql);if(!/FROM vec_project_files/.test(sql))return statement;return {all:(...args:any[])=>{calls.push({sql,k:args.at(-1)});return statement.all(...args);}};} as never);
+  const capture=spyOn(Database.prototype,'query').mockImplementation(function(this:Database,sql:string){const statement=original.call(this,sql);if(!/chunk_embedding MATCH/.test(sql))return statement;return {all:(...args:any[])=>{calls.push({sql,k:args.at(-1)});return statement.all(...args);}};} as never);
   try {
     await executeFileSearchAsync(home,{query:'quasar',project_ids:[B],max_results:2},ep,homeContext(),fed);
     await executeFileSearchAsync(home,{query:'quasar',project_ids:[B],max_results:2,file_path_pattern:'*.md'},ep,homeContext(),fed);

@@ -13,10 +13,11 @@ import { join } from 'node:path';
 import { sessionSearch, sessionSearchWithProject } from '../../src/session/session-access.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { applySchema } from '../../src/core/schema.js';
+import { initializeProjectDatabase } from '../../src/core/migrations.js';
 import { openFederation, registerProject } from '../../src/core/federation.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 import { samsDebug } from '../../src/core/debug.js';
 import {
   SESSION_SEARCH_RRF_K,
@@ -136,6 +137,8 @@ beforeAll(() => {
   samsDb.exec('PRAGMA journal_mode = WAL');
   samsDb.exec('PRAGMA foreign_keys = ON');
 
+  // CP106 meaning fixtures use the real full manifest, not an unmigrated standalone session table.
+  initializeProjectDatabase(samsDb);
   // Create required tables
   createSessionEmbeddingsTable(samsDb);
   ensureSessionFTS(samsDb);
@@ -303,11 +306,13 @@ describe('Semantic-only results', () => {
 
     // Search for a term not in FTS content but semantically related
     // The mock embeddings are hash-based, so any query will produce results by distance
+    attestTestVectors(samsDb, 'vec_session_messages');
     const results = await sessionSearch(sessionDb, samsDb, provider, {
       query: 'completely unique unrelated query xyz123',
     });
 
     // With vec0 but no FTS match for this query, results should be semantic-only
+    expect(results.length).toBeGreaterThan(0);
     if (results.length > 0) {
       for (const r of results) {
         expect(['semantic', 'both']).toContain(r.match_type);
@@ -341,6 +346,7 @@ describe('RRF fusion (both sources)', () => {
       }
     }
 
+    attestTestVectors(samsDb, 'vec_session_messages');
     const results = await sessionSearch(sessionDb, samsDb, provider, {
       query: 'authentication JWT tokens',
     });
@@ -632,6 +638,7 @@ describe('CP-stm-080 Part B: session_search vector eligibility (C11) and k limit
     certifyTestSessions(vdb, [sessionId]);
     if (vector) {
       vdb.query('INSERT INTO vec_session_messages(rowid, content_embedding) VALUES (?, ?)').run(id, vector);
+      attestTestVectors(vdb, 'vec_session_messages', [id]);
       expect(vdb.query('SELECT rowid FROM vec_session_messages WHERE rowid = ?').get(id)).toEqual({ rowid: id });
     }
     return id;
@@ -656,9 +663,9 @@ describe('CP-stm-080 Part B: session_search vector eligibility (C11) and k limit
     const calls: { sql: string; args: unknown[] }[] = [];
     const spy = spyOn(vdb, 'query').mockImplementation(((sql: string) => {
       const statement = original(sql);
-      if (!sql.includes('vec_session_messages')) return statement;
+      if (!sql.includes('content_embedding MATCH')) return statement;
       return { all: (...args: any[]) => {
-        calls.push({ sql, args: args.slice(1) });
+        calls.push({ sql, args: args.slice(3) }); // omit vector + CP106 table/space bindings
         return statement.all(...args);
       } } as any;
     }) as any);
@@ -714,7 +721,7 @@ describe('CP-stm-080 Part B: session_search vector eligibility (C11) and k limit
         // The metadata rowid boundary, without a catalog join (all-own proved in the snapshot).
         expect(vectors.calls[0].sql).toContain('rowid IN (SELECT id FROM session_message_embeddings)');
       } else {
-        expect(vectors.calls[0].sql).not.toContain('rowid IN');
+        expect(vectors.calls[0].sql).toContain('vector_provenance');
       }
       expect(vectors.calls[0].args).toEqual([6 + OVER]); // 3 × limit, as before (+ the elected orphan margin)
 
