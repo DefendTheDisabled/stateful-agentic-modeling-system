@@ -309,7 +309,7 @@ describe('CP-stm-094 E3.5 - migration 16, catalog reconstruction and unique-data
     db.exec('PRAGMA foreign_keys = ON');
     expect(initializeProjectDatabase(db).migrationResult.success).toBe(true);
     db.exec('DROP TABLE session_index_directories');
-    db.prepare('DELETE FROM schema_migrations WHERE version = ?').run(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION);
+    db.prepare('DELETE FROM schema_migrations WHERE version >= ?').run(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION); // CP-stm-104: a pre-16 database also lacks 17
     for (const key of PROGRESS) setMeta(db, key, 'old');
     setMeta(db, 'project_name', 'cp094');
     db.exec(`INSERT INTO session_message_embeddings (session_id, message_index, chunk_index, role, content_hash, embedding_status)

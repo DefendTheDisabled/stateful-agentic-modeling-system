@@ -23,6 +23,7 @@
  * Author: Partner-Opus 2026-10-21 (CP-stm-094 audit repairs).
  */
 
+import { CP104_HISTORY_WRITE_ID_MIGRATION_VERSION } from '../../src/core/migrations.js';
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -383,7 +384,7 @@ describe('audit S-E1: only the declared catalog definition is present', () => {
     try {
       expect(initializeProjectDatabase(db).migrationResult.success).toBe(true);
       db.exec('DROP TABLE session_index_directories');
-      db.prepare('DELETE FROM schema_migrations WHERE version = ?').run(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION);
+      db.prepare('DELETE FROM schema_migrations WHERE version >= ?').run(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION); // CP-stm-104: a pre-16 database also lacks 17
       db.exec(ddl);
       db.prepare("INSERT OR REPLACE INTO project_meta (key, value) VALUES (?, '42')").run(SESSION_EMBEDDING_CURSOR_KEY);
       expect(runMigrations(db).success).toBe(false);
@@ -484,7 +485,7 @@ describe('migration 16 counts as E only under its own name', () => {
     const db = new Database(':memory:');
     expect(initializeProjectDatabase(db).migrationResult.success).toBe(true);
     db.exec('DROP TABLE session_index_directories');
-    db.prepare('DELETE FROM schema_migrations WHERE version = ?').run(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION);
+    db.prepare('DELETE FROM schema_migrations WHERE version >= ?').run(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION); // CP-stm-104: a pre-16 database also lacks 17
     if (name) db.prepare('INSERT INTO schema_migrations (version, name) VALUES (?, ?)').run(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION, name);
     db.prepare("INSERT OR REPLACE INTO project_meta (key, value) VALUES (?, '42')").run(SESSION_EMBEDDING_CURSOR_KEY);
     return db;
@@ -529,7 +530,7 @@ describe('migration 16 counts as E only under its own name', () => {
       expect(ensureIndexTables(none, { vecLoaded: false }).created).not.toContain('session_index_directories');
       const run = runMigrations(none);
       expect(run.success).toBe(true);
-      expect(run.applied).toEqual([SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION]);
+      expect(run.applied).toEqual([SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION, CP104_HISTORY_WRITE_ID_MIGRATION_VERSION]);
       expect(catalogShape(none)).toBe('present');
       expect(cursor(none)).toBeNull(); // the one reset for the changed domain
     } finally { none.close(); }
@@ -561,7 +562,7 @@ describe('audit M-E5: a foreign stamp at 16 is refused before B1 drops, deletes 
                VALUES ('ses_cached', 0, 0, 'user', 'h', 'skipped')`);
       db.exec('DROP TABLE session_content_fts');
       db.prepare("INSERT OR REPLACE INTO project_meta (key, value) VALUES (?, '42')").run(SESSION_EMBEDDING_CURSOR_KEY);
-      db.prepare('DELETE FROM schema_migrations WHERE version = ?').run(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION);
+      db.prepare('DELETE FROM schema_migrations WHERE version >= ?').run(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION); // CP-stm-104: a pre-16 database also lacks 17
       if (stamp) db.prepare('INSERT INTO schema_migrations (version, name) VALUES (?, ?)').run(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION, stamp);
       else db.exec('DROP TABLE session_index_directories');
     } finally { db.close(); }
@@ -602,7 +603,7 @@ describe('audit M-E5: a foreign stamp at 16 is refused before B1 drops, deletes 
     const db = new Database(dbPath);
     try {
       // The stamp appears only after B1's first look: the under-lock recheck still refuses.
-      db.prepare('DELETE FROM schema_migrations WHERE version = ?').run(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION);
+      db.prepare('DELETE FROM schema_migrations WHERE version >= ?').run(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION); // CP-stm-104: a pre-16 database also lacks 17
       const late = ensureIndexTables(db, {
         vecLoaded: false,
         beforeLock: () => {

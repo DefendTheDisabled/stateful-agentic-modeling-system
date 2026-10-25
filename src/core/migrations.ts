@@ -20,6 +20,11 @@ import {
   SESSION_INDEX_DIRECTORIES_MIGRATION_NAME,
   SESSION_INDEX_PROGRESS_KEYS,
   applyInjectionLogCarrierSchema,
+  applyHistoryWriteIdSchema,
+  CP104_HISTORY_WRITE_ID_MIGRATION_VERSION,
+  CP104_HISTORY_WRITE_ID_MIGRATION_NAME,
+  migrationSlotStamp,
+  migrationSlotConflictMessage,
   sessionScopeSlotConflictMessage,
   sessionScopeSlotStamp,
   toStoredDdl,
@@ -30,6 +35,7 @@ import { SEARCH_RANKING_FAMILY } from '../constants.js';
 import { applySearchObservationSchema } from './search-observation-schema.js';
 import { installSearchCoverage } from './search-coverage-schema.js';
 import { referenceTableDefinition, storedTableDefinition } from './table-definition.js';
+import { forgetWriteIdColumn } from '../write/history.js';
 
 interface Migration {
   version: number;
@@ -100,6 +106,10 @@ export const CP087_COVERAGE_MIGRATION_VERSION = 15;
 export const CP087_COVERAGE_MIGRATION_NAME = 'cp087_search_coverage';
 
 export const CP078_MIGRATION_VERSION = 13;
+
+// CP-stm-104 migration 17: its number and name live in schema.ts beside slot 16's (one home; ensureIndexTables
+// refuses a foreign stamp in either slot before rebuilding anything). Re-exported here for existing importers.
+export { CP104_HISTORY_WRITE_ID_MIGRATION_VERSION, CP104_HISTORY_WRITE_ID_MIGRATION_NAME };
 
 /** Name stamped in `schema_migrations` for the CP-stm-078 migration. */
 export const CP078_MIGRATION_NAME = 'cp078_injection_log_carriers';
@@ -815,6 +825,17 @@ const MIGRATIONS: Migration[] = [
       db.prepare(`DELETE FROM project_meta WHERE key IN (${placeholders})`).run(...SESSION_INDEX_PROGRESS_KEYS);
     },
   },
+  {
+    version: CP104_HISTORY_WRITE_ID_MIGRATION_VERSION,
+    name: CP104_HISTORY_WRITE_ID_MIGRATION_NAME,
+    apply: (db: Database) => {
+      // CP-stm-104: one nullable state_history column. ADDITIVE ONLY: no default, so no row is written or rewritten;
+      // history journaled before it keeps NULL and stays readable as before. No backfill: a migration cannot know
+      // which earlier rows one write made. Fresh databases get it from applySchema (same function).
+      applyHistoryWriteIdSchema(db);
+      forgetWriteIdColumn(db);
+    },
+  },
 ];
 
 /**
@@ -980,6 +1001,13 @@ export function runMigrations(db: Database): MigrationResult {
   const sessionScopeSlot = sessionScopeSlotStamp(db);
   if (sessionScopeSlot && sessionScopeSlot.name !== SESSION_INDEX_DIRECTORIES_MIGRATION_NAME) {
     return { applied, current_version: startVersion, success: false, error: sessionScopeSlotConflictMessage(sessionScopeSlot) };
+  }
+  // CP-stm-104: slot 17 is bound to its name the same way (a test or scratch database stamped 17 by an earlier C1 build
+  // must not pass as having the write_id column).
+  const writeIdSlot = migrationSlotStamp(db, CP104_HISTORY_WRITE_ID_MIGRATION_VERSION);
+  if (writeIdSlot && writeIdSlot.name !== CP104_HISTORY_WRITE_ID_MIGRATION_NAME) {
+    return { applied, current_version: startVersion, success: false,
+      error: migrationSlotConflictMessage(CP104_HISTORY_WRITE_ID_MIGRATION_VERSION, CP104_HISTORY_WRITE_ID_MIGRATION_NAME, writeIdSlot) };
   }
 
   for (const migration of pendingMigrations) {

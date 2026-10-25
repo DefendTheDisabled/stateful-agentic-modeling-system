@@ -43,6 +43,14 @@ export class BudgetExceededError extends Error {
 }
 
 /** Input validation failure — malformed tool input or constraint violation */
+/** CP-stm-104 §3.6: a refused sams_finding call; the message is the agent-visible refusal itself (finding-text.ts). */
+export class FindingRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'FindingRefusedError';
+  }
+}
+
 export class ValidationError extends Error {
   readonly field: string;
 

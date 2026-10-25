@@ -19,6 +19,7 @@ import {
   loadBaseInstructions,
   loadStateUpdateInstructions,
   loadSetupInstructions,
+  loadSamsCheckInstructions,
   loadOnboardingInstructions,
 } from '../../src/prompts/loader.js';
 import {
@@ -1354,6 +1355,7 @@ describe('CP-stm-094 G-B - installation setup reaches the initial pre-adoption p
   const SETUP = loadSetupInstructions();
   const BASE = loadBaseInstructions();
   const STATE_UPDATE = loadStateUpdateInstructions();
+  const SAMS_CHECK = loadSamsCheckInstructions();
   const LIFECYCLE_HEADING = '## SAMS Lifecycle Setup / Onboarding';
   const FEDERATION_HEADING = '### Federation — an installation choice';
   // The whole existing setup, not only the new paragraph: agent choice, model choice, restart.
@@ -1416,12 +1418,14 @@ describe('CP-stm-094 G-B - installation setup reaches the initial pre-adoption p
     }
   });
 
-  test('adopted behaviour is unchanged: unconfigured keeps base + setup; configured text is exactly base + state-update', () => {
-    expect(buildInstructionsRaw('Principal-Opus', UNCONFIGURED, excluded, false, 'adopted')).toBe([BASE, SETUP].join('\n\n'));
+  test('adopted behaviour: unconfigured keeps base + setup; configured text is exactly base + state-update (CP-stm-104: SAMS check after base)', () => {
+    // CP-stm-104 §9.1 adds the SAMS check block after the Base layer for every non-excluded agent except state-manager.
+    expect(buildInstructionsRaw('Principal-Opus', UNCONFIGURED, excluded, false, 'adopted')).toBe([BASE, SAMS_CHECK, SETUP].join('\n\n'));
     const configured = buildInstructionsRaw('Principal-Opus', CONFIGURED, excluded, false, 'adopted')!;
-    expect(configured).toBe([BASE, STATE_UPDATE].join('\n\n'));
+    expect(configured).toBe([BASE, SAMS_CHECK, STATE_UPDATE].join('\n\n'));
     expect(configured).not.toContain(FEDERATION_HEADING);
-    expect(buildInstructionsRaw('Associate-Gemini', CONFIGURED, excluded, true, 'adopted')).toBe(BASE);
+    expect(buildInstructionsRaw('Associate-Gemini', CONFIGURED, excluded, true, 'adopted')).toBe([BASE, SAMS_CHECK].join('\n\n'));
+    expect(buildInstructionsRaw('state-manager', CONFIGURED, excluded, true, 'adopted')).not.toContain(SAMS_CHECK);
   });
 
   test('the real SystemInstructionHandler delivers the setup on a fresh not_started project with default (unconfigured) settings', () => {

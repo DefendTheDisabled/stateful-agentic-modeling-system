@@ -235,6 +235,17 @@ export function applyInjectionLogCarrierSchema(db: Database): void {
   for (const ddl of INJECTION_LOG_CARRIER_INDEX_DDL) db.exec(ddl);
 }
 
+/**
+ * CP-stm-104 migration 17 (`cp104_history_write_id`): one nullable `state_history.write_id`, the id of the first row of
+ * the write a row belongs to. Writers stamp it (write/history.ts stampWriteId); rows journaled before it keep NULL; no
+ * backfill. Like applyInjectionLogCarrierSchema, applySchema calls this same function after CORE_DDL, so fresh and
+ * migrated stored DDL are identical. Additive: writes and rewrites no row. Idempotent.
+ */
+export function applyHistoryWriteIdSchema(db: Database): void {
+  const present = db.query<{ name: string }, []>('PRAGMA table_info(state_history)').all().some(c => c.name === 'write_id');
+  if (!present) db.exec('ALTER TABLE state_history ADD COLUMN write_id INTEGER');
+}
+
 // ─── Regenerable index DDL (CP-stm-086 B1) ────────────────────────────────────
 //
 // The session-index and file-index tables are regenerable: a backup copy drops them, and
@@ -339,6 +350,14 @@ export const SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION = 16;
 export const SESSION_INDEX_DIRECTORIES_MIGRATION_NAME = 'cp094_session_index_directories';
 
 /**
+ * CP-stm-104: per-write identity in the change history. The number follows ship order (Principal's registry ruling,
+ * ISC 6169): 17 ships with CP-104 in the coming deployment; CP-093 C1 moves to 18 at its later build. Change only by a
+ * new registry ruling; the composer re-checks ascending order with no gaps at every composition.
+ */
+export const CP104_HISTORY_WRITE_ID_MIGRATION_VERSION = 17;
+export const CP104_HISTORY_WRITE_ID_MIGRATION_NAME = 'cp104_history_write_id';
+
+/**
  * Whether this database ran CP-stm-094 E's catalog migration, by version AND name: `applied`
  * (stamped 16 as `cp094_session_index_directories`), `absent` (no stamp 16), or `foreign` (16
  * stamped by another migration - not E, whatever the max version says). Read-only; a database
@@ -352,13 +371,18 @@ export function sessionScopeMigrationStamp(db: Database): 'applied' | 'absent' |
 
 /** The `schema_migrations` row at version 16 (name and applied time), or null. Read-only. */
 export function sessionScopeSlotStamp(db: Database): { name: string; applied_at: string | null } | null {
+  return migrationSlotStamp(db, SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION);
+}
+
+/** The stamp row of one migration version, or null (no stamp, or no schema_migrations table yet). */
+export function migrationSlotStamp(db: Database, version: number): { name: string; applied_at: string | null } | null {
   const statement = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'");
   let hasTable: boolean;
   try { hasTable = statement.get() !== null; } finally { statement.finalize(); }
   if (!hasTable) return null;
   const stamp = db.prepare('SELECT name, applied_at FROM schema_migrations WHERE version = ?');
   try {
-    return (stamp.get(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION) as { name: string; applied_at: string | null } | null) ?? null;
+    return (stamp.get(version) as { name: string; applied_at: string | null } | null) ?? null;
   } finally { stamp.finalize(); }
 }
 
@@ -367,9 +391,14 @@ export function sessionScopeSlotStamp(db: Database): { name: string; applied_at:
  * happened, how to identify the owner, and the safe ways out - never editing the stamp.
  */
 export function sessionScopeSlotConflictMessage(stamp: { name: string; applied_at: string | null }): string {
-  return `MIGRATION_SLOT_CONFLICT: schema version ${SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION} of this project database is `
+  return migrationSlotConflictMessage(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION, SESSION_INDEX_DIRECTORIES_MIGRATION_NAME, stamp);
+}
+
+/** The refusal for a numbered slot stamped by another migration (state-model:1460); version 16's text, any slot. */
+export function migrationSlotConflictMessage(version: number, definedName: string, stamp: { name: string; applied_at: string | null }): string {
+  return `MIGRATION_SLOT_CONFLICT: schema version ${version} of this project database is `
     + `stamped '${stamp.name}' (applied ${stamp.applied_at ?? 'at an unrecorded time'} UTC), but this build defines that version `
-    + `as '${SESSION_INDEX_DIRECTORIES_MIGRATION_NAME}'. Nothing was changed. The stamp's name identifies the build that `
+    + `as '${definedName}'. Nothing was changed. The stamp's name identifies the build that `
     + `owns the slot: its prefix names the change proposal (for example 'cp093_...' is CP-stm-093), and that build's `
     + `src/core/migrations.ts lists the name. Safe ways out: open this project with that build; or close every window `
     + `of the project and restore its database from a backup taken before that build first opened it (the backup `
@@ -902,6 +931,8 @@ export function applySchema(db: Database): void {
   db.exec(CORE_DDL);
   // CP-stm-078: the same function migration 13 calls, so fresh and migrated DDL are identical.
   applyInjectionLogCarrierSchema(db);
+  // CP-stm-104: the same function migration 17 calls.
+  applyHistoryWriteIdSchema(db);
 }
 
 /** The session index's vector table (vec0; rowids match `session_message_embeddings.id`). */
@@ -1094,7 +1125,14 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
   // CP-stm-094 audit M-E5: this runs BEFORE the migrations, which refuse a foreign stamp at 16.
   // Refuse here first - before any drop, delete or cursor reset - so a database another build
   // migrated is left exactly as it was; the check is repeated under the write lock below.
+  // CP-stm-104 Confirmation 6 I1: slot 17 is guarded the same way, so a database another build stamped at 17 keeps
+  // its index rows and progress cursor when the migration runner then refuses it.
   const foreignStamp = (): EnsureIndexTablesResult | null => {
+    const writeIdStamp = migrationSlotStamp(db, CP104_HISTORY_WRITE_ID_MIGRATION_VERSION);
+    if (writeIdStamp && writeIdStamp.name !== CP104_HISTORY_WRITE_ID_MIGRATION_NAME) {
+      return { ...empty(), outcome: 'refused', error: migrationSlotConflictMessage(
+        CP104_HISTORY_WRITE_ID_MIGRATION_VERSION, CP104_HISTORY_WRITE_ID_MIGRATION_NAME, writeIdStamp) };
+    }
     const stamp = sessionScopeSlotStamp(db);
     return stamp && stamp.name !== SESSION_INDEX_DIRECTORIES_MIGRATION_NAME
       ? { ...empty(), outcome: 'refused', error: sessionScopeSlotConflictMessage(stamp) }

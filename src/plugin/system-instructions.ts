@@ -20,12 +20,14 @@ import {
   loadBaseInstructions,
   loadStateUpdateInstructions,
   loadSetupInstructions,
+  loadSamsCheckInstructions,
 } from '../prompts/loader.js';
 import type { SessionManager } from './session.js';
 import type { SamsConfig } from './config.js';
 import { samsDebug } from '../core/debug.js';
 import { PENDING_SUMMARY_WHERE } from '../core/summary.js';
 import { START_FIT_KEY, parseStartFit, startFitNoticeDue, readStartFitAssessments, formatStartFitNotice } from '../injection/start-fit.js';
+import { offerFor } from '../repair/queue.js';
 import { ENTRY_TYPES } from '../types.js';
 import {
   hasAdoptedLifecycleAuthority,
@@ -321,6 +323,17 @@ try {
   SETUP_INSTRUCTIONS = '[SAMS Setup] state_update_agents is not configured. The primary director discusses state-update agents and, if sams_status reports an unconfigured federation, offers one consent-based federation choice with this installation setup. Valid selections or isolation need no question; unavailable selections need repair, not silent fallback. Subagents return setup needs to their caller. Configuration and restart do not establish project adoption.';
 }
 
+/** CP-stm-104 §9.1: the SAMS check block; loaded on its own so a missing file leaves it out rather than substituting text. */
+let SAMS_CHECK_INSTRUCTIONS: string | null;
+try {
+  SAMS_CHECK_INSTRUCTIONS = loadSamsCheckInstructions();
+} catch (err) {
+  SAMS_CHECK_INSTRUCTIONS = null;
+  samsDebug.warn('system-instructions', 'SAMS check instructions unavailable (left out)', {
+    error: err instanceof Error ? err.message : String(err),
+  });
+}
+
 /**
  * Minimal lifecycle-safe guidance until Partition E synchronizes the canonical
  * setup/onboarding prompt copies. It never infers freshness, adoption, legacy
@@ -395,6 +408,8 @@ export function buildInstructions(
   // Base layer — exact-adopted only (CP-061).
   if (layers.base) {
     parts.push(BASE_INSTRUCTIONS);
+    // CP-stm-104 §9.1: every non-excluded adopted agent except state-manager, which records the lines it receives.
+    if (SAMS_CHECK_INSTRUCTIONS && !isStateManager(agentName)) parts.push(SAMS_CHECK_INSTRUCTIONS);
   }
 
   // State-update layer — additive
@@ -432,11 +447,14 @@ export class SystemInstructionHandler {
   private excludedAgents: Set<string>;
   private migrationStatus: string | null;
   private readonly db: Database;
+  /** CP-stm-104: repair offers on (the default) or off (the emergency off), from the resolved config at load. */
+  private readonly repairOffers: boolean;
   /** Text only, never lifecycle authority. Inactivity bookkeeping cannot retire a resumption. */
   private readonly sessionSnapshots = new Map<string, { agentName: string; text: string }>();
 
   constructor(db: Database, config: SamsConfig) {
     this.db = db;
+    this.repairOffers = config.repair_offers !== false;
     // Bridge the resolved string arrays through the EXISTING raw-string parsers via
     // JSON.stringify. The default ['state-manager'] stringifies to '["state-manager"]',
     // which parseStateUpdateAgents maps to 'unconfigured', so the setup-prompt gate fires
@@ -511,6 +529,18 @@ export class SystemInstructionHandler {
         samsDebug.warn('system-instructions', 'Start fit notice skipped (non-fatal)', {
           error: err instanceof Error ? err.message : String(err),
         });
+      }
+      // CP-stm-104 §3.5: at most one Item to check, or the suspension notice, frozen with the same snapshot after the
+      // Start fit notice; only for a state-manager session with a session ID, while repair offers are on.
+      if (this.repairOffers && sessionId) {
+        try {
+          const offer = offerFor(this.db, sessionId);
+          if (offer) instructions += '\n\n' + offer.notice;
+        } catch (err) {
+          samsDebug.warn('system-instructions', 'Repair offer skipped (non-fatal)', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
     }
 

@@ -4946,7 +4946,9 @@ function validateCompleteEvidenceRows(
     for (const row of rows) {
       validateCreatedAt(row.created_at, 'history');
       const expectedKeys = ['id','state_entry_id','action','sequence_number','field_changed','old_value','new_value','change_reason','actor_type','actor_id','session_id','created_at'];
-      if (JSON.stringify(Object.keys(row).sort(compareText)) !== JSON.stringify(expectedKeys.sort(compareText))) {
+      // CP-stm-104 migration 17 adds the nullable write_id; a database with or without it has a known column set.
+      const keys = Object.keys(row).filter(key => key !== 'write_id');
+      if (JSON.stringify(keys.sort(compareText)) !== JSON.stringify(expectedKeys.sort(compareText))) {
         violations.push(`${action.action_id}: history evidence schema/column set mismatch`);
       }
       const key = Number(row.state_entry_id);
