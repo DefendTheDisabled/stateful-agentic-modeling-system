@@ -14,7 +14,7 @@ type Watcher = { watcher: { on(event: string, listener: () => void): unknown } |
 type Facts = { activation: Activation; owner: string; state: SAMSPluginState;
   watcher: Watcher | null; changes: number };
 type Shared = { facts: Map<Activation, Facts>; slots: ReadonlyArray<readonly [symbol, unknown]>;
-  readiness: unknown; roots: Map<string, boolean> };
+  readiness: unknown; roots: Map<string, boolean>; initial?: Map<string, Activation> };
 const FACTS = Symbol.for('dtd.sams.v2.cotenancy.facts');
 const SLOTS = ['dtd.sams.embedding-health.v1', 'dtd.sams.embedding-realm-guard.v1',
   'dtd.sams.single-flight-registry', 'dtd.sams.v2.settlement.v1', 'dtd.sams.v2.outage-router.v1'];
@@ -29,7 +29,7 @@ export function registerCotenancyProbe(activation: Activation, state: SAMSPlugin
   singleFlightHolder('file-index', state.projectPath);
   getEmbeddingRealmGuard();
   const shared = registry as Assertions & { [FACTS]?: Shared };
-  const first = shared[FACTS] ??= { facts: new Map(),
+  const first: Shared = shared[FACTS] ??= { facts: new Map(),
     slots: SLOTS.map(key => [Symbol.for(key), realm[Symbol.for(key)]] as const),
     readiness: realm[Symbol.for('dtd.sams.runtime-readiness.v1')], roots: new Map() };
   const mine: Facts = { activation, owner: activation.owner, state, watcher: null, changes: 0 };
@@ -58,14 +58,29 @@ export function registerCotenancyProbe(activation: Activation, state: SAMSPlugin
       return value;
     }); // retained after disposal, for all generations
   };
-  add('identity', () => {
+  add('identity', stage => {
     const facts = [...first.facts.values()];
     // The keys are the actual objects, not owner strings: duplicate PID-derived owners
     // cannot hide a generation by overwriting a fact. Each peer retains its captured token.
-    return new Set(facts.map(fact => fact.activation.owner)).size === facts.length
+    const unique = new Set(facts.map(fact => fact.activation.owner)).size === facts.length
       && facts.every(fact => fact.activation.owner === fact.owner && fact.state.owner === fact.owner
         && typeof fact.owner === 'string' && /^sams-v2:[0-9a-f-]{36}@/.test(fact.owner)
         && fact.owner.endsWith('@' + fact.activation.locationKey));
+    if (!unique) return false;
+    const live = facts.filter(fact => fact.activation.admitting);
+    if (stage === 'activated') first.initial ??= new Map(live.map(fact => [fact.state.projectPath, fact.activation]));
+    if (stage.startsWith('reload-')) {
+      // HOUSE08 names its two projects project-a/project-b and changes A alone.
+      // Check the real peer object as well as its retained owner token. Global reload
+      // is separately labelled and legitimately replaces both objects.
+      const roots = [...(first.initial?.keys() ?? [])].sort();
+      if (roots.length !== 2) return 'UNESTABLISHED';
+      const a = live.filter(fact => fact.state.projectPath === roots[0]);
+      const b = live.filter(fact => fact.state.projectPath === roots[1]);
+      return a.length === 1 && b.length === 1 && a[0].activation !== first.initial!.get(roots[0])
+        && b[0].activation === first.initial!.get(roots[1]);
+    }
+    return true;
   });
   add('singleton', () => first.slots.every(([key, value]) => realm[key] === value));
   add('locks', () => {
