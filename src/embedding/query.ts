@@ -1,0 +1,61 @@
+/** CP-stm-106 §2.3.7: exact-call loss reporting, independent of availability episodes. Client-safe. */
+import type { EmbeddingProvider, MeaningSkipped, QueryEmbeddingMissDetail, SemanticUnavailableInfo } from '../types.js';
+import { getSemanticUnavailableInfo } from '../core/embedding-health.js';
+import { recordQueryEmbeddingMiss, type QueryEmbeddingKind } from '../core/embedding-operational-log.js';
+import { admittedBindings, spaceFromAttribution, type VectorSpace } from './vector-space.js';
+
+export interface QueryVectorResult {
+  vector: Float32Array | null;
+  space: VectorSpace | null;
+  meaning_skipped?: MeaningSkipped;
+  /** Captured at call start; wrappers may additionally read the current realm condition on return. */
+  semantic_unavailable?: SemanticUnavailableInfo;
+}
+export interface QueryVectorContext {
+  availability?: () => SemanticUnavailableInfo | undefined;
+  now?: () => number;
+  logMiss?: typeof recordQueryEmbeddingMiss;
+}
+
+/** Never falls back to the unattributed embedQuery method, including external/legacy providers. */
+export async function queryVector(
+  provider: EmbeddingProvider, text: string, kind: QueryEmbeddingKind, context: QueryVectorContext = {},
+): Promise<QueryVectorResult> {
+  const realmAtStart = (context.availability ?? getSemanticUnavailableInfo)(); // BEFORE inference, never inferred after it
+  // The existing tool wrapper treats these provider-local refusals as known unavailability too.
+  const unavailable = realmAtStart ?? (provider.startRefusal
+    ? { reason: 'broker_cannot_start' as const, scope: 'local_project' as const }
+    : provider.localUnavailable ? { reason: provider.localUnavailable.reason, scope: 'local_project' as const }
+      : provider.startup_detail ? { reason: 'broker_unavailable' as const, scope: 'local_project' as const } : undefined);
+  const now = context.now ?? Date.now, started = now();
+  // Keep the existing call-level inference-exception contract. A thrown call is not a words-only search;
+  // provider refusals/abandonments are settled null results and carry their exact miss classification below.
+  const result = await provider.embedQueryAttributed?.(text);
+  let detail: QueryEmbeddingMissDetail = 'refused';
+  try {
+    if (result) {
+      detail = result.miss && ['service_starting', 'timeout', 'queue_full', 'refused'].includes(result.miss)
+        ? result.miss : 'refused';
+      const attribution = result.attribution;
+      const mode = provider.embeddingMode ?? 'gpu';
+      // Only this build's admitted bindings; an absent mode is never evidence of CPU-only configuration.
+      const admitted = !!attribution && admittedBindings(mode).includes(attribution.binding);
+      const vector = result.vector;
+      const space = admitted && vector ? spaceFromAttribution(attribution, vector.length) : null;
+      if (space && vector && vector.length === provider.dimensions && vector.every(Number.isFinite)) {
+        let norm = 0;
+        for (const x of vector) norm += x * x;
+        if (Math.abs(Math.sqrt(norm) - 1) <= 1e-3) return { vector, space };
+      }
+    }
+  } catch { /* No raw exception crosses into diagnostic metadata, and no guessed timeout classification. */ }
+  if (unavailable) return { vector: null, space: null, semantic_unavailable: unavailable };
+  (context.logMiss ?? recordQueryEmbeddingMiss)(kind, detail, Math.max(0, now() - started));
+  return { vector: null, space: null, meaning_skipped: { reason: 'query_embedding_missed', detail } };
+}
+
+/** Spread only these optional fields into a read result; healthy results acquire no new keys. */
+export function queryLossFields(result: QueryVectorResult): Pick<QueryVectorResult, 'meaning_skipped' | 'semantic_unavailable'> {
+  return { ...(result.meaning_skipped ? { meaning_skipped: result.meaning_skipped } : {}),
+    ...(result.semantic_unavailable ? { semantic_unavailable: result.semantic_unavailable } : {}) };
+}

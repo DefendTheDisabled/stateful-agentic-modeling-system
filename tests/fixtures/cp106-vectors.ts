@@ -1,0 +1,49 @@
+/** Explicit synthetic attribution for pre-existing reader tests. Never installed in production or in refusal tests. */
+import type { Database, SQLQueryBindings } from 'bun:sqlite';
+import type { EmbeddingProvider } from '../../src/types.js';
+import { registerVectorSpace, spaceFromAttribution, inputFingerprint, type VectorTable } from '../../src/embedding/vector-space.js';
+import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+
+export const TEST_VECTOR_ATTRIBUTION = Object.freeze({
+  binding: 'webgpu/fp16', modelArtifactManifest: '1'.repeat(64), tokenizerArtifactManifest: '2'.repeat(64),
+});
+export const TEST_VECTOR_SPACE = spaceFromAttribution(TEST_VECTOR_ATTRIBUTION)!;
+
+/** Explicit opt-in replacement for reader fixtures; the production MockEmbeddingProvider stays unattributed. */
+export class AttributedMockEmbeddingProvider extends MockEmbeddingProvider {
+  readonly embeddingMode = 'gpu' as const;
+  async embedQueryAttributed(text: string) {
+    return { vector: await this.embedQuery(text), binding: 'webgpu/fp16' as const, attribution: TEST_VECTOR_ATTRIBUTION };
+  }
+}
+
+/** Test owner explicitly asserts that its supplied query vector was produced in this synthetic space. */
+export function attributeTestProvider<T extends EmbeddingProvider>(provider: T): T {
+  Object.assign(provider, { embedQueryAttributed: async (text: string) => ({
+    vector: await provider.embedQuery(text), binding: TEST_VECTOR_ATTRIBUTION.binding, attribution: TEST_VECTOR_ATTRIBUTION,
+  }) });
+  return provider;
+}
+
+/** Attest only caller-named fixture rows (or the physical vectors in its declared table). No phantom/orphan attestation. */
+export function attestTestVectors(db: Database, table: VectorTable, rowids?: readonly number[]): void {
+  registerVectorSpace(db, TEST_VECTOR_SPACE);
+  db.query(`INSERT INTO vector_table_spaces(vec_table,space_id) VALUES (?,?)
+    ON CONFLICT(vec_table) DO UPDATE SET space_id=excluded.space_id`).run(table, TEST_VECTOR_SPACE.spaceId);
+  const source = table === 'vec_state_entries' ? 'state_entries' : table === 'vec_project_files' ? 'project_files' : 'session_message_embeddings';
+  const text = table === 'vec_state_entries' ? 's.content' : table === 'vec_project_files' ? 's.chunk_content' : 'f.content';
+  const rows = db.query<{ rowid: number; text: string }, SQLQueryBindings[]>(`
+    SELECT v.rowid, ${text} AS text FROM ${table} v JOIN ${source} s ON s.id=v.rowid
+    ${table === 'vec_session_messages' ? 'JOIN session_content_fts f ON f.rowid=s.id' : ''}
+    ${rowids ? 'WHERE v.rowid IN (SELECT value FROM json_each(?))' : ''}
+  `).all(...(rowids ? [JSON.stringify(rowids)] : []));
+  for (const row of rows) {
+    db.query(`UPDATE ${source} SET embedding_status='complete' WHERE id=?`).run(row.rowid);
+    db.query(`INSERT INTO vector_provenance
+      (vec_table,vec_rowid,space_id,execution_binding,embedding_path,input_sha256,basis)
+      VALUES (?,?,?,?,'scalar',?,'produced') ON CONFLICT(vec_table,vec_rowid) DO UPDATE SET
+      space_id=excluded.space_id,execution_binding=excluded.execution_binding,embedding_path=excluded.embedding_path,
+      input_sha256=excluded.input_sha256,basis=excluded.basis`).run(table, row.rowid, TEST_VECTOR_SPACE.spaceId,
+      TEST_VECTOR_ATTRIBUTION.binding, inputFingerprint(row.text));
+  }
+}

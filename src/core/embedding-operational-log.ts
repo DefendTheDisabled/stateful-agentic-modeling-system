@@ -1,7 +1,7 @@
 /**
  * CP-062 §7.4 / C-12 — the narrow operational-event log.
  *
- * Records availability transitions and nothing else. It exists because the user
+ * Records availability transitions and coalesced CP-stm-106 query losses. It exists because the user
  * asked that transient, self-recovered failures be tracked *"in diagnostic
  * logs, not warranting a notification"* — so a stall that cleared before anyone
  * saw it still leaves a trace.
@@ -60,6 +60,7 @@ import type {
   EmbeddingClassifierSignalId,
   EmbeddingOperationPhase,
   EmbeddingUnavailableReason,
+  QueryEmbeddingMissDetail,
 } from '../types.js';
 
 // ─── Closed event set (§7.4) ────────────────────────────────────────────────
@@ -191,7 +192,59 @@ export function __setEmbeddingOplogSeamsForTests(
   overrides: Partial<OplogSeams> | null,
 ): void {
   if (process.env.SAMS_TEST_PROCESS !== '1') return;
+  for (const pending of queryMisses.values()) clearTimeout(pending.timer);
+  queryMisses.clear();
   seams = overrides === null ? defaultSeams : { ...defaultSeams, ...overrides };
+}
+
+export type QueryEmbeddingKind = 'sams_search' | 'file_search' | 'session_search' | 'start' | 'audn' | 'activation';
+type WaitBucket = '<200ms' | '200ms-2s' | '2-10s' | '>=10s';
+interface QueryMissBatch {
+  started: number; count: number; details: Partial<Record<QueryEmbeddingMissDetail, number>>;
+  waited: Partial<Record<WaitBucket, number>>; timer: ReturnType<typeof setTimeout>;
+}
+const queryMisses = new Map<QueryEmbeddingKind, QueryMissBatch>();
+
+/** Flushes at most one buffered line per kind/window. Histograms preserve mixed misses without payload or clocks in outputs. */
+export function flushQueryEmbeddingMisses(kind?: QueryEmbeddingKind): void {
+  for (const [key, batch] of queryMisses) {
+    if (kind !== undefined && key !== kind) continue;
+    clearTimeout(batch.timer);
+    queryMisses.delete(key);
+    try {
+      const json = JSON.stringify({ pid: process.pid, ts: seams.now(), event: 'query_embedding_missed',
+        kind: key, count: batch.count, detail: batch.details, waited: batch.waited });
+      const bytes = Buffer.byteLength(json, 'utf8');
+      if (bytes > EMBEDDING_OPLOG_MAX_RECORD_BYTES) continue;
+      const path = getEmbeddingOperationalLogPath();
+      seams.ensureDir(SAMS_LOG_ROOT);
+      if (seams.fileBytes(path) + bytes + 1 > EMBEDDING_OPLOG_MAX_BYTES) {
+        try { seams.discard(rotatedPath()); } catch { /* best effort */ }
+        seams.rotate(path, rotatedPath());
+      }
+      seams.append(path, `${json}\n`);
+    } catch { /* Logging never changes a query outcome or an availability episode. */ }
+  }
+}
+
+export function recordQueryEmbeddingMiss(kind: QueryEmbeddingKind, detail: QueryEmbeddingMissDetail, waitedMs: number): void {
+  try {
+    if (!['sams_search', 'file_search', 'session_search', 'start', 'audn', 'activation'].includes(kind)
+      || !['service_starting', 'timeout', 'queue_full', 'refused'].includes(detail)) return;
+    const now = seams.now();
+    if (queryMisses.has(kind) && now - queryMisses.get(kind)!.started >= 60_000) flushQueryEmbeddingMisses(kind);
+    let batch = queryMisses.get(kind);
+    if (!batch) {
+      const timer = setTimeout(() => flushQueryEmbeddingMisses(kind), 60_000);
+      timer.unref?.(); // diagnostics do not keep an otherwise disposed process alive
+      batch = { started: now, count: 0, details: {}, waited: {}, timer };
+      queryMisses.set(kind, batch);
+    }
+    const bucket: WaitBucket = waitedMs < 200 ? '<200ms' : waitedMs < 2_000 ? '200ms-2s' : waitedMs < 10_000 ? '2-10s' : '>=10s';
+    batch.count++;
+    batch.details[detail] = (batch.details[detail] ?? 0) + 1;
+    batch.waited[bucket] = (batch.waited[bucket] ?? 0) + 1;
+  } catch { /* total, like recordAvailabilityTransition */ }
 }
 
 export function getEmbeddingOperationalLogPath(): string {

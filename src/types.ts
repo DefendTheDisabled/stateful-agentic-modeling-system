@@ -1222,6 +1222,7 @@ export type EmbeddingAvailabilityCondition =
  * Carries no time value of any kind (§6.13).
  */
 export interface SemanticUnavailableInfo {
+  readonly gpu?: { state: 'recovering' | 'needs_attention' };
   readonly startup_detail?: EmbeddingStartupDetail;
   readonly setup_action?: string;
   reason: EmbeddingUnavailableReason;
@@ -1235,6 +1236,16 @@ export interface SearchNotSearched {
   reason: 'unresolved' | 'unavailable' | 'error' | 'no_federation';
 }
 
+/** CP-stm-106: table refusals are not realm outages or failed search lists. No clocks or payloads. */
+export type MeaningSkipReason = import('./embedding/vector-space.js').MeaningSkipReason;
+export type QueryEmbeddingMissDetail = QueryEmbeddingMiss;
+export interface MeaningSkipped {
+  reason: MeaningSkipReason;
+  scope?: 'entries' | 'files' | 'sessions';
+  partial?: true;
+  detail?: QueryEmbeddingMissDetail;
+}
+
 export interface SearchIgnored {
   given: string;
   reason: 'cross_project_false' | 'project_ids_given';
@@ -1243,7 +1254,8 @@ export interface SearchIgnored {
 /** CP-stm-083: scope and list outcomes, not result completeness or an absence check. */
 export interface SearchSources<K extends string, L extends string> {
   mode: 'named' | 'all' | 'local';
-  searched: Array<{ project: string; project_id: string; search: K; failed?: L[]; root?: string }>;
+  searched: Array<{ project: string; project_id: string; search: K; failed?: L[]; root?: string;
+    meaning?: { status: 'skipped' | 'partial'; reason: MeaningSkipReason } }>;
   not_searched?: SearchNotSearched[];
   ignored?: SearchIgnored[];
 }
@@ -1252,6 +1264,7 @@ export type FileSearchSources = SearchSources<'hybrid' | 'keyword', 'keyword' | 
 
 /** sams_search output; every project's query-mode rows support scoring breakdowns. */
 export interface SearchOutput {
+  meaning_skipped?: MeaningSkipped;
   sources?: StateSearchSources;
   results: SearchResult[];
   total_matches: number;
@@ -1994,6 +2007,7 @@ export interface FileSearchResult {
 
 /** file_search output (§5.9) */
 export interface FileSearchOutput {
+  meaning_skipped?: MeaningSkipped;
   sources?: FileSearchSources;
   results: FileSearchResult[];
   total_matches: number;
