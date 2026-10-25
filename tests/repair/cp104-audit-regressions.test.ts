@@ -187,7 +187,7 @@ describe('audit F7: a summary-only pointer repair can be recorded first time', (
     await updateEntry(db, { entry_id: unit, version: version(db, unit), compact_summary: `The front belongs to ${NAME}:${num(successor)}. The rest of the summary stands as written.`, reason: 'summary' } as any, null, SM);
     const item = unitRecordId(staleKey(num(owner), 'superseded', sentence), num(unit));
     const out = executeFinding(db, resolve(item), SM_CALLER);
-    expect(out.repair!.write).toBe('field');
+    expect(out.repair!.write).toBe('span'); // v0.9: a summary-only repoint is a span, like a content repoint
     expect(parseNotes(readFinding(db, item)!.notes)!.evidence.field).toBe('summary');
   });
 });

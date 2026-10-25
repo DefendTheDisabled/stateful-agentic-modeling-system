@@ -10,7 +10,7 @@ import { ownProjectForms, type OwnProjectForms } from '../core/citations.js';
 import { findReplacements } from '../core/replacement.js';
 import { START_FIT_KEY, parseStartFit, samplePointers, sampleHeldCited, type StartFitSample } from '../injection/start-fit.js';
 import { searchObservationProcessCounters } from '../plugin/search-observations.js';
-import { citationOnlyChange, entryByNumber, parseNotes, readWrites, recordState, sentenceDiff, type FindingNotes } from '../repair/findings.js';
+import { citationRepointOnly, entryByNumber, parseNotes, readWrites, recordState, successorChain, type FindingNotes } from '../repair/findings.js';
 import { buildQueue } from '../repair/queue.js';
 import { OWNERSHIP_CUE, citingSentences, entryNumber, type StateClass } from '../repair/keys.js';
 import { readFunnel } from './funnel.js';
@@ -208,19 +208,12 @@ function listed(items: string[]): { items: string[]; omitted: number } {
 }
 
 /**
- * Audit C11: a content write is wide when it changed a sentence other than by repointing or dropping a citation of one
- * of the unit's sampled stale entries (each changed sentence paired with its replacement, or with nothing).
+ * v0.9: a content write is wide unless it only repointed citations of one of the unit's sampled stale entries to that
+ * entry's successors (the offer's one allowed change, citationRepointOnly); a removed citation is wide.
  */
-function wideContentWrite(before: string, after: string, cited: readonly string[], forms: OwnProjectForms): boolean {
-  const { removed, added } = sentenceDiff(before === 'null' ? '' : before, after);
-  const open = [...removed];
-  const pairs = (r: string, a: string) => cited.some(c => citationOnlyChange(r, a, c, forms));
-  for (const sentence of added) {
-    const k = open.findIndex(r => pairs(r, sentence));
-    if (k < 0) return true;
-    open.splice(k, 1);
-  }
-  return !open.every(r => pairs(r, ''));
+function wideContentWrite(db: Database, before: string, after: string, cited: readonly string[], forms: OwnProjectForms): boolean {
+  const old = before === 'null' ? '' : before;
+  return !cited.some(c => (citationRepointOnly(old, after, c, successorChain(db, forms, c), forms, null) ?? 0) > 0);
 }
 
 /** The first write in the window that removed (repointed or dropped) a citation of `cited` from the unit's field. */
@@ -403,7 +396,7 @@ function queueHealth(db: Database, forms: OwnProjectForms, records: Record104[],
       if (write.creation || !isSm(write.actor_id) || write.ids.some(id => recordedHistory.has(id))) continue;
       const retired = write.fields.has('invalid_at') && write.fields.get('invalid_at')!.new !== 'null';
       const content = write.fields.get('content');
-      const wide = !!content && wideContentWrite(content.old ?? '', content.new, citedHere, forms);
+      const wide = !!content && wideContentWrite(db, content.old ?? '', content.new, citedHere, forms);
       if (retired || wide) ownAttributed.push(`${forms.name}:${entryNumber(unitId)} ${write.at} ${retired ? 'retired' : 'wide content write'} (history ${write.history_id})`);
     }
   }

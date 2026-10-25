@@ -44,7 +44,7 @@ import { findReplacement } from '../core/replacement.js';
 import { samsDebug } from '../core/debug.js';
 import { composeReadNote } from '../plugin/read-output.js';
 import { citedCurrencyFields, citedCurrencyNoteClauses } from './cited-currency.js';
-import { readJournalImage, journalTimestamp, journalImageChanges, type JournalImage } from '../write/history.js';
+import { readJournalImage, journalTimestamp, journalImageChanges, stampWriteId, type JournalImage } from '../write/history.js';
 import {
   MIGRATION_MANIFEST_MAX_UTF8_BYTES,
   parseCanonicalMigrationManifestV1Json,
@@ -2220,10 +2220,12 @@ function appendStateEntryMaintenanceAudit(
         );
       }
     }
+    // CP-stm-104: one maintenance statement's rows for one entry are one write.
+    const writeRows: Array<number | bigint> = [];
     for (let changeIndex = 0; changeIndex < changes.length; changeIndex += 1) {
       const { col, oldValue, newValue } = changes[changeIndex];
       const sequenceNumber = seq + BigInt(changeIndex);
-      historyInsert.run(
+      const inserted = historyInsert.run(
         id,
         sequenceNumber,
         col,
@@ -2235,8 +2237,10 @@ function appendStateEntryMaintenanceAudit(
         sessionId,
         at,
       );
+      writeRows.push(inserted.lastInsertRowid);
       historyRows += 1;
     }
+    stampWriteId(db, writeRows);
     auditInsert.run(id, `[MAINTENANCE_EDIT] ${input.reason}`, actorType, actorId, sessionId);
   }
   return historyRows;

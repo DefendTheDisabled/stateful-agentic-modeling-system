@@ -16,12 +16,13 @@
  */
 import type { Database } from 'bun:sqlite';
 import { ownCitationPattern, ownProjectForms, type OwnProjectForms } from '../core/citations.js';
-import { findReplacements } from '../core/replacement.js';
+import { findReplacement, findReplacements } from '../core/replacement.js';
 import { FindingRefusedError } from '../errors.js';
 import { computeObservedRevision } from '../injection/revision.js';
+import { historyHasWriteId } from '../write/history.js';
 import { FINDING_CALLER_ATTRIBUTION_NOTE, FINDING_RECORD_FULL, findingRefusal } from '../plugin/finding-text.js';
 import {
-  FINDING_PREFIX, citingSentences, digest8, entryNumber, l1Key, normalizeLine, normalizeWhitespace, parseItem, splitSentences,
+  FINDING_PREFIX, citingSentences, digest8, entryNumber, l1Key, normalizeLine, normalizeWhitespace, parseItem, sentenceAround, splitSentences,
   unitRecordId, type L1Kind, type ParsedItem,
 } from './keys.js';
 
@@ -136,8 +137,13 @@ export const displayId = (forms: OwnProjectForms, entryId: string) => `${forms.n
 // ─── Change history: write boundaries ────────────────────────────
 
 export interface HistoryWrite {
-  /** The write's first history row (what sams_update returns). */
+  /** The write's first history row (what sams_update returns); for a stamped write, its write_id. */
   history_id: number; ids: number[]; seq_start: number; seq_end: number;
+  /**
+   * Migration 17 (CP-stm-104 v0.9): the rows' write_id, or null for history journaled before it. `exact` is true when
+   * the write is read from its stamp — the rows of one write and nothing else; only exact writes bind repairs.
+   */
+  write_id: number | null; exact: boolean;
   at: string; session_id: string | null; actor_id: string | null; reason: string | null; entry_pk: number;
   /** The entry's creation row (a supersession's or merge's new entry): sequence 1 with no old value. */
   creation: boolean;
@@ -146,29 +152,32 @@ export interface HistoryWrite {
 }
 
 /**
- * One entry's writes since `sinceAt` (inclusive). A write is the consecutive history rows that share one timestamp,
- * session, actor and change reason (CP-091 C1: one writer journals all its rows with one timestamp and one reason); a
- * field journaled twice starts a new write, since one write journals a field once. Nothing a caller supplies splits a
- * write. Residual (CP §3.6): two same-second writes of different fields by one session with the same reason read as
- * one write. A receipt therefore names the history row of the field change that satisfied the item's predicate (audit
- * E1), never the group's first row, so a metadata stamp in the same group cannot stand as the correction; the group's
- * other fields still count toward the width, which can only read wider.
+ * One entry's writes since `sinceAt` (inclusive). A stamped write (migration 17) is exactly the rows sharing its
+ * `write_id`: two writes in one second by one session stay two, and nothing a caller supplies joins or splits them.
+ * History journaled before migration 17 has no stamp; those rows are grouped as before (consecutive rows sharing one
+ * timestamp, session, actor and change reason, a field journaled twice starting a new write). Such legacy writes are
+ * read for the console's figures only and never bind a repair.
  */
 export function readWrites(db: Database, entryPk: number, sinceAt: string | null): HistoryWrite[] {
+  const writeId = historyHasWriteId(db) ? 'write_id' : 'NULL AS write_id';
   const rows = db.query<{ id: number; sequence_number: number; field_changed: string; old_value: string | null; new_value: string;
-    actor_id: string | null; session_id: string | null; change_reason: string | null; created_at: string }, [number, string | null]>(
+    actor_id: string | null; session_id: string | null; change_reason: string | null; created_at: string; write_id: number | null },
+    [number, string | null]>(
     // History times are datetime('now') text; datetime(?2) brings an ISO evidence time to the same form.
-    `SELECT id, sequence_number, field_changed, old_value, new_value, actor_id, session_id, change_reason, created_at
+    `SELECT id, sequence_number, field_changed, old_value, new_value, actor_id, session_id, change_reason, created_at, ${writeId}
        FROM state_history WHERE state_entry_id = ?1 AND (?2 IS NULL OR created_at >= datetime(?2)) ORDER BY sequence_number`,
   ).all(entryPk, sinceAt);
   const writes: HistoryWrite[] = [];
   let last: HistoryWrite | null = null;
   for (const row of rows) {
-    const continues = last !== null && row.sequence_number === last.seq_end + 1 && row.created_at === last.at
-      && row.session_id === last.session_id && row.actor_id === last.actor_id && row.change_reason === last.reason
-      && !last.fields.has(row.field_changed);
+    const continues = last !== null && (row.write_id !== null
+      ? last.write_id === row.write_id
+      : last.write_id === null && row.sequence_number === last.seq_end + 1 && row.created_at === last.at
+        && row.session_id === last.session_id && row.actor_id === last.actor_id && row.change_reason === last.reason
+        && !last.fields.has(row.field_changed));
     if (!continues) {
-      last = { history_id: row.id, ids: [], seq_start: row.sequence_number, seq_end: row.sequence_number, at: row.created_at,
+      last = { history_id: row.write_id ?? row.id, ids: [], seq_start: row.sequence_number, seq_end: row.sequence_number,
+        write_id: row.write_id, exact: row.write_id !== null, at: row.created_at,
         session_id: row.session_id, actor_id: row.actor_id, reason: row.change_reason, entry_pk: entryPk,
         creation: row.sequence_number === 1 && row.old_value === null, fields: new Map() };
       writes.push(last);
@@ -233,78 +242,65 @@ export function sentenceDiff(before: string, after: string): { removed: string[]
   return { removed, added };
 }
 
-/** A word's core: the token without leading or trailing punctuation (a citation keeps its inner colon). */
-const core = (token: string) => token.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
-
-/**
- * Words that may leave a sentence together with a removed citation ("see state-model:5", "per state-model:5"); none may
- * be added, and no other word may change. Audit D2: a short word is not thereby a connective ("not", "public").
- */
-export const CITATION_CONNECTIVES: ReadonlySet<string> = new Set(['see', 'also', 'per', 'via', 'cf', 'and', 'or', 'in', 'under', 'by', 'at']);
-
 /** A timestamp a source check carries after a citation: `<citation> · checked <date or date-time>`. */
 const CHECKED_TIME = String.raw`\s*·?\s*checked\s+\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?`;
+const CHECKED_TAIL = new RegExp('^' + CHECKED_TIME, 'i');
 
 /**
- * C4/D2: whether `after` is `before` with only a citation of `cited` changed — repointed to another own entry or removed,
- * with at most three connective words (CITATION_CONNECTIVES) removed beside it and none added. A checked time right
- * after a citation may advance with it (the offer asks for that when it re-checks the source). `after` may be '' (the
- * sentence was only the citation and its connectives). Punctuation-only differences are ignored.
+ * Entry numbers after `cited` in its replacement chain (each supersession's or merge's successor in turn, as
+ * core/replacement.ts walks it), at most 64 steps. Empty when the cited entry is current, unknown or retired without one.
  */
-export function citationOnlyChange(before: string, after: string, cited: string, forms: OwnProjectForms): boolean {
-  // The checked time after any own citation compares equal on both sides: advancing it is part of the citation's change.
-  const checked = new RegExp(ownCitationPattern(forms.name, forms.uuid).source + CHECKED_TIME, 'gi');
-  const checkedTail = new RegExp(CHECKED_TIME + '$', 'i');
-  const words = (s: string) => normalizeWhitespace(s.replace(checked, m => m.replace(checkedTail, ' checked'))).split(' ').map(core).filter(w => w !== '');
-  const a = words(before), b = words(after);
-  // Longest common subsequence of the two word lists; what is left over on each side changed.
-  const dp: number[][] = Array.from({ length: a.length + 1 }, () => new Array(b.length + 1).fill(0));
-  for (let i = a.length - 1; i >= 0; i--) for (let j = b.length - 1; j >= 0; j--) {
-    dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+export function successorChain(db: Database, forms: OwnProjectForms, cited: string): Set<string> {
+  const chain = new Set<string>();
+  const start = entryByNumber(db, forms, cited);
+  let rowId: number | undefined = start?.id;
+  for (let step = 0; rowId !== undefined && step < 64; step++) {
+    const next = findReplacement(db, rowId).immediate;
+    if (!next) break;
+    const number = entryNumber(next.entry_id);
+    if (number === cited || chain.has(number)) break;
+    chain.add(number);
+    rowId = next.id;
   }
-  // Positions in `a` the alignment removes, and the words it adds.
-  const removedAt: number[] = [], added: string[] = [];
-  let i = 0, j = 0;
-  while (i < a.length && j < b.length) {
-    if (a[i] === b[j]) { i++; j++; } else if (dp[i + 1][j] >= dp[i][j + 1]) removedAt.push(i++); else added.push(b[j++]);
+  return chain;
+}
+
+interface ChainCitation { number: string; checked: string | null; start: number; end: number }
+/** A text with every own citation of `cited` or its successors (and its checked time) masked, and those citations. */
+function maskChain(text: string, cited: string, chain: ReadonlySet<string>, forms: OwnProjectForms): { canon: string; cites: ChainCitation[] } {
+  let canon = '', last = 0;
+  const cites: ChainCitation[] = [];
+  for (const match of text.matchAll(ownCitationPattern(forms.name, forms.uuid))) {
+    const number = match[1];
+    if (number !== cited && !chain.has(number)) continue;
+    const start = match.index!, end = start + match[0].length;
+    const tail = CHECKED_TAIL.exec(text.slice(end));
+    canon += text.slice(last, start) + '\u0000';
+    cites.push({ number, checked: tail ? normalizeWhitespace(tail[0]) : null, start, end });
+    last = end + (tail ? tail[0].length : 0);
   }
-  while (i < a.length) removedAt.push(i++);
-  added.push(...b.slice(j));
-  const citation = new RegExp(`^(?:${ownCitationPattern(forms.name, forms.uuid).source})$`, 'i');
-  const citesCited = (w: string) => { const m = citation.exec(w); return !!m && m[1] === cited; };
-  if (!removedAt.some(k => citesCited(a[k]))) return false;
-  if (added.some(citesCited)) return false;
-  if (added.some(w => !citation.test(w))) return false;
-  // Audits E2/G2: a connective may leave only as the lead of a dropped citation's phrase - removed positions running,
-  // connectives only, straight up to a removed citation of the cited entry ("see X", "per X", "and X"). A word after the
-  // citation ("(per X) under 100") or apart from it ("under 100 per X") is a claim word, so a change; and a repointed
-  // citation keeps its phrase, so then no word may leave.
-  const others = removedAt.filter(k => !citation.test(a[k]));
-  if (others.length === 0) return true;
-  if (added.length > 0 || others.length > 3) return false;
-  const removedSet = new Set(removedAt);
-  const leadsDroppedCitation = (k: number): boolean => {
-    for (let e = k; removedSet.has(e); e++) {
-      if (citesCited(a[e])) return true;
-      if (!CITATION_CONNECTIVES.has(a[e].toLowerCase())) return false;
-    }
-    return false;
-  };
-  return others.every(leadsDroppedCitation);
+  return { canon: normalizeWhitespace(canon + text.slice(last)), cites };
 }
 
 /**
- * Pair each added sentence with a removed one it changes by citation only; unpaired removed sentences must be only a
- * citation and connectives. True when every sentence that changed is accounted for that way.
+ * v0.9 width rule (Principal's ruling 2026-10-24T18:57): `after` is `before` with only citations of `cited` replaced,
+ * one for one, by citations of entries in its replacement chain, each with its checked time free to change; nothing
+ * else differs but whitespace. When `digest` is given, every replaced citation lies in the sentence with that digest.
+ * Returns how many citations were replaced, or null when anything else changed. A removed citation is not a repoint.
  */
-function citationOnlyPairs(removed: string[], added: string[], cited: string, forms: OwnProjectForms): boolean {
-  const open = [...removed];
-  for (const sentence of added) {
-    const k = open.findIndex(r => citationOnlyChange(r, sentence, cited, forms));
-    if (k < 0) return false;
-    open.splice(k, 1);
+export function citationRepointOnly(before: string, after: string, cited: string, chain: ReadonlySet<string>,
+  forms: OwnProjectForms, digest: string | null): number | null {
+  const b = maskChain(before, cited, chain, forms), a = maskChain(after, cited, chain, forms);
+  if (b.canon !== a.canon || b.cites.length !== a.cites.length) return null;
+  let replaced = 0;
+  for (let i = 0; i < b.cites.length; i++) {
+    const was = b.cites[i], now = a.cites[i];
+    if (was.number === now.number) { if (was.checked !== now.checked) return null; continue; }
+    if (was.number !== cited || !chain.has(now.number)) return null;
+    if (digest !== null && digest8(sentenceAround(before, was.start, was.end)) !== digest) return null;
+    replaced++;
   }
-  return open.every(r => citationOnlyChange(r, '', cited, forms));
+  return replaced;
 }
 
 /** Own-project citations of entry `cited` in a text. */
@@ -319,12 +315,13 @@ const carriesKey = (text: string, item: ParsedItem, forms: OwnProjectForms) =>
 
 /**
  * §3.6 stale-pointer repair test for one write: in `content` or `compact_summary`, the old text (or, for a successor's
- * creation, its predecessor's text) carried the keyed sentence, the new text does not, and it cites the cited entry
- * fewer times — a repoint or removal, not a rewording. The width is `span` (content) or `field` (summary) when the only
- * sentences removed are the keyed one and no more were added than removed, a summary change beside a content repair
- * only repoints the same citation, and no other journaled field changed; otherwise `wider`.
+ * creation, its predecessor's text) carried the keyed sentence, the new text does not, it cites the cited entry fewer
+ * times, and no sentence it added cites it again. The width (v0.9) is `span` when the write only repointed citations
+ * of the cited entry in the keyed sentence to entries of its replacement chain — and, in the other text field, only
+ * repointed citations of the cited entry the same way — changing no other journaled field but metadata; otherwise
+ * `wider`. A removed citation, a reworded sentence or any other change is `wider`.
  */
-export function stalePointerChange(write: HistoryWrite, item: ParsedItem, forms: OwnProjectForms,
+export function stalePointerChange(write: HistoryWrite, item: ParsedItem, forms: OwnProjectForms, chain: ReadonlySet<string>,
   predecessor?: { content: string; compact_summary: string | null }): { field: 'content' | 'compact_summary'; width: WriteWidth; before: string } | null {
   for (const field of ['content', 'compact_summary'] as const) {
     const change = write.fields.get(field);
@@ -336,25 +333,17 @@ export function stalePointerChange(write: HistoryWrite, item: ParsedItem, forms:
     if (citationCount(after, item.cited!, forms) >= citationCount(before, item.cited!, forms)) continue;
     // C3: a sentence the write added must not cite the entry again (a rewording that keeps the pointer is no repair).
     if (sentenceDiff(before, after).added.some(sentence => citationCount(sentence, item.cited!, forms) > 0)) continue;
-    return { field, width: staleWidth(write, field, item, forms, before, after), before };
+    return { field, width: staleWidth(write, field, item, forms, chain, before, after), before };
   }
   return null;
 }
 
 function staleWidth(write: HistoryWrite, field: 'content' | 'compact_summary', item: ParsedItem, forms: OwnProjectForms,
-  before: string, after: string): WriteWidth {
+  chain: ReadonlySet<string>, before: string, after: string): WriteWidth {
   for (const name of write.fields.keys()) if (!SIDE_FIELDS.has(name)) return 'wider';
-  const own = sentenceDiff(before, after);
-  if (own.removed.length === 0 || own.removed.some(sentence => digest8(sentence) !== item.digest)) return 'wider';
-  if (!citationOnlyPairs(own.removed, own.added, item.cited!, forms)) return 'wider';
-  if (field === 'compact_summary') return write.fields.has('content') ? 'wider' : 'field';
-  const summary = write.fields.get('compact_summary');
-  if (summary) {
-    // The summary beside a content repair may only repoint or drop the same citation, sentence for sentence.
-    const side = sentenceDiff(decoded(summary.old), decoded(summary.new));
-    if (side.removed.length === 0 || !side.removed.every(sentence => citationCount(sentence, item.cited!, forms) > 0)
-      || !citationOnlyPairs(side.removed, side.added, item.cited!, forms)) return 'wider';
-  }
+  if (!citationRepointOnly(before, after, item.cited!, chain, forms, item.digest)) return 'wider';
+  const other = write.fields.get(field === 'content' ? 'compact_summary' : 'content');
+  if (other && citationRepointOnly(decoded(other.old), decoded(other.new), item.cited!, chain, forms, null) === null) return 'wider';
   return 'span';
 }
 
@@ -478,8 +467,6 @@ function assertFirstNotesFit(notes: FindingNotes): void {
 
 interface Qualifier {
   write: HistoryWrite; entry: EntryRow; width: WriteWidth; field?: 'content' | 'compact_summary'; before?: string;
-  /** Audit E1: the history row of the change that satisfied the predicate; the receipt names it. */
-  anchor: number;
 }
 
 interface QualifyOptions {
@@ -494,7 +481,10 @@ interface QualifyOptions {
 function qualifyingWrites(db: Database, forms: OwnProjectForms, entry: EntryRow, sinceAt: string | null, diagnosis: Diagnosis,
   options: QualifyOptions): Qualifier[] {
   const out: Qualifier[] = [];
+  const chain = diagnosis === 'stale_pointer' && options.item?.kind === 'stale' ? successorChain(db, forms, options.item.cited!) : new Set<string>();
   for (const write of readWrites(db, entry.id, sinceAt)) {
+    // v0.9: only a stamped write is one known write; history from before migration 17 binds nothing.
+    if (!write.exact) continue;
     if (write.creation && options.inPlace) continue;
     if (diagnosis === 'matching') {
       if (write.creation) {
@@ -506,25 +496,24 @@ function qualifyingWrites(db: Database, forms: OwnProjectForms, entry: EntryRow,
         const atCreation = fieldsAfter(db, entry.id, write.seq_end, ['title', 'tags']);
         if (!atCreation) continue;
         if (decoded(atCreation.get('title')) === decoded(pred.title) && decoded(atCreation.get('tags')) === decoded(pred.tags)) continue;
-        out.push({ write, entry, width: 'wider', anchor: write.history_id });
+        out.push({ write, entry, width: 'wider' });
         continue;
       }
       const matched = write.fields.get('title') ?? write.fields.get('tags');
       if (!matched) continue;
       const beyond = [...write.fields.keys()].some(name => !MATCHING_FIELDS.has(name));
-      out.push({ write, entry, width: beyond ? 'wider' : 'field', anchor: matched.id });
+      out.push({ write, entry, width: beyond ? 'wider' : 'field' });
       continue;
     }
     if (diagnosis === 'stale_pointer' && options.item?.kind === 'stale') {
-      const change = stalePointerChange(write, options.item, forms, write.creation ? options.predecessor : undefined);
-      if (change) out.push({ write, entry, width: change.width, field: change.field, before: change.before,
-        anchor: write.creation ? write.history_id : write.fields.get(change.field)!.id });
+      const change = stalePointerChange(write, options.item, forms, chain, write.creation ? options.predecessor : undefined);
+      if (change) out.push({ write, entry, width: change.width, field: change.field, before: change.before });
       continue;
     }
     // A reported item's content or citation correction: a content change in place, or a successor's creation.
     const content = write.fields.get('content');
     if (!content) continue;
-    out.push({ write, entry, width: write.creation ? 'wider' : narrowOrWider(write), anchor: write.creation ? write.history_id : content.id });
+    out.push({ write, entry, width: write.creation ? 'wider' : narrowOrWider(write) });
   }
   return out;
 }
@@ -580,27 +569,18 @@ function choose<T extends Qualifier>(forms: OwnProjectForms, db: Database, candi
   return candidates[0];
 }
 
-/**
- * Audit G1: the history rows of the write a receipt was bound to, kept beside the receipt (never stored), so a retry
- * matches a recorded event by its write even when the anchor the predicate picks has moved within that write.
- */
-const receiptGroups = new WeakMap<RepairReceipt, readonly number[]>();
-
-/** The recorded outcome carrying a repair of the same write as `repair`, if any. */
+/** The recorded outcome carrying a repair of the same write as `repair`, if any (v0.9: the write's stamp is its identity). */
 function sameEvent(notes: FindingNotes, repair: RepairReceipt): FindingOutcome | undefined {
-  const ids = receiptGroups.get(repair) ?? [repair.history_id];
-  return notes.outcomes.find(o => o.repair !== undefined && ids.includes(o.repair.history_id));
+  return notes.outcomes.find(o => o.repair !== undefined && o.repair.history_id === repair.history_id && o.repair.entry_id === repair.entry_id);
 }
 
 function receipt(forms: OwnProjectForms, db: Database, q: Qualifier, attribution: Attribution): RepairReceipt {
   const revision = revisionAfter(db, q.entry.id, q.write.seq_end);
   if (revision === null) refuse('the history cannot reconstruct the entry as this write left it', 'a repair whose write the history can reconstruct');
-  const r: RepairReceipt = {
-    entry_id: displayId(forms, q.entry.entry_id), write: q.width, history_id: q.anchor,
+  return {
+    entry_id: displayId(forms, q.entry.entry_id), write: q.width, history_id: q.write.history_id,
     observed_revision: revision, attributed_session: q.write.session_id, attribution,
   };
-  receiptGroups.set(r, q.write.ids);
-  return r;
 }
 
 // ─── Allowed pairs ───────────────────────────────────────────────

@@ -6,7 +6,11 @@ import { Database } from 'bun:sqlite';
 import { createTestDb, seedProjectMeta } from '../fixtures/test-helpers.js';
 import { writeEntry, updateEntry, supersedeEntry } from '../../src/write/tools.js';
 import { executeSamsSQL } from '../../src/read/tools.js';
-import { citationOnlyChange, executeFinding, readWrites, parseNotes, readFinding, recordState } from '../../src/repair/findings.js';
+import { citationRepointOnly, executeFinding, readWrites, parseNotes, readFinding, recordState } from '../../src/repair/findings.js';
+// v0.9: the width rule is repoint-only (citationRepointOnly); these probes keep their names, with the fixtures' successor 103.
+const citationOnlyChange = (before: string, after: string, cited: string, forms: Parameters<typeof citationRepointOnly>[4]) =>
+  citationRepointOnly(before, after, cited, new Set(['103']), forms, null) !== null;
+
 import { staleKey, unitRecordId, entryNumber } from '../../src/repair/keys.js';
 import { buildQueue } from '../../src/repair/queue.js';
 import { ownProjectForms } from '../../src/core/citations.js';

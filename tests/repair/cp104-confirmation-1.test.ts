@@ -88,7 +88,10 @@ function observe(db:Database,kind:string,payload:any,at:number,session='ses_read
   const writes=readWrites(db,pk(db,id),null).filter(w=>w.session_id==='ses_sm');
   const rec:any=attempt(()=>executeFinding(db,{action:'record',kind:'unfindable',entry_id:id,line:`unfindable: ${NAME}:${num(id)} — searched second-matching-tag`,
     reported_by_agent:'partner-gpt',reported_by_session:'ses_reporter',outcome:'repaired',diagnosis:'matching',reason:'The tags fix'},sm));
-  output('C3-disjoint-boundaries',{titleHistory:title.history_id,tagsHistory:tags.history_id,writes:writes.map(w=>({id:w.history_id,fields:[...w.fields.keys()]})),repair:rec.repair??rec});
+  // v0.9: with per-write identity the two updates are two writes; naming the tags write binds exactly it.
+  const named:any=attempt(()=>executeFinding(db,{action:'record',kind:'unfindable',entry_id:id,line:`unfindable: ${NAME}:${num(id)} - searched second-matching-tag`,
+    reported_by_agent:'partner-gpt',reported_by_session:'ses_reporter',outcome:'repaired',diagnosis:'matching',reason:'The tags fix',correction:String(tags.history_id)},sm));
+  output('C3-disjoint-boundaries',{titleHistory:title.history_id,tagsHistory:tags.history_id,writes:writes.map(w=>({id:w.history_id,fields:[...w.fields.keys()]})),repair:rec.repair??rec,named:named.repair??named});
 }
 // C4: a summary-side factual change still reads as a narrow repoint.
 {
@@ -232,12 +235,13 @@ test('C2: naming a row inside a write selects that write; no second identity', (
 });
 // Confirmation 2 D1 replaced the audit-count detector (incomplete and falsely positive) with the stated residual: two
 // same-second updates of different fields by one session with one reason are the one write the history shows.
-test('C2/D1: two same-second same-reason updates of different fields bind as the one write the history shows', () => {
+test('C2/D1 (v0.9): two same-second same-reason updates stay two writes; a correction names one exactly', () => {
   const v = o('C3-disjoint-boundaries');
-  expect(v.writes).toHaveLength(1);
-  expect(v.repair.refused).toBeUndefined();
-  expect(v.repair.history_id).toBe(v.titleHistory);
-  expect(v.repair.write).toBe('field');
+  expect(v.writes).toHaveLength(2);
+  expect(String(v.repair.refused ?? '')).toContain('2 writes qualify');
+  expect(v.named.refused).toBeUndefined();
+  expect(v.named.history_id).toBe(v.tagsHistory);
+  expect(v.named.write).toBe('field');
 });
 test('C4: a summary-side factual change beside a content repoint is wider', () => {
   expect(o('C4-summary-side-width').repair.write).toBe('wider');

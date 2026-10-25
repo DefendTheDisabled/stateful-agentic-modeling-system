@@ -69,8 +69,9 @@ export function stalePointerBlock(b: StalePointerBlock): string {
   if (!b.workingModel && !retired) {
     const tool = b.summaryField
       ? `sams_update compact_summary${b.status ? ' (a citation-only change is not a material status change)' : ''}`
-      : `sams_update content_edits${b.status ? ' (a citation-only change is not a material status change)' : ''}, passing the unit's current compact_summary in the same call (with that citation changed if the summary carries it)`;
-    lines.push(`- repaired, diagnosis stale_pointer: yes, and ${b.current} states that point. Change only that citation — repoint it to ${b.current}, or remove it where the sentence also names a stable owner, since a repoint into a fast-moving chain soon goes stale — with ${tool}${b.checked ? `; re-check ${b.current} and advance the citation's checked time` : ''}. Its cascade review ends at this entry;`);
+      : `sams_update content_edits${b.status ? ' (a citation-only change is not a material status change)' : ''}, passing the unit's current compact_summary in the same call (with that citation repointed if the summary carries it)`;
+    lines.push(`- repaired, diagnosis stale_pointer: yes, and ${b.current} states that point. Repoint that citation to ${b.current} with ${tool}${b.checked ? `; re-check ${b.current} and advance the citation's checked time` : ''}, changing nothing else. Its cascade review ends at this entry;`);
+    lines.push('- routed, diagnosis structural: yes, but the sentence needs more than a repoint, such as naming a stable owner instead of a fast-moving chain;');
   }
   if (b.workingModel) lines.push(`- routed, diagnosis stale_pointer: yes, but ${b.unit} is a working model, whose content changes only by supersession;`);
   lines.push('- routed, diagnosis content: yes, and the point itself may be out of date.');
@@ -85,7 +86,7 @@ export function reportedStaleBlock(b: ReportedBlock): string {
     '- no_change, diagnosis no_defect: the entry still holds, or records a state as of a date;',
     '- no_change, diagnosis insufficient_evidence: you read the source and it does not show the entry wrong;',
   ];
-  if (!b.workingModel) lines.push(`- repaired, diagnosis stale_pointer: only a citation of a replaced entry is out of date; change only that citation with sams_update content_edits${b.status ? ' (a citation-only change is not a material status change)' : ''}, passing the entry's current compact_summary in the same call (with that citation changed if the summary carries it);`);
+  if (!b.workingModel) lines.push(`- repaired, diagnosis stale_pointer: only a citation of a replaced entry is out of date; repoint that citation to the replaced entry's current successor with sams_update content_edits${b.status ? ' (a citation-only change is not a material status change)' : ''}, changing nothing else and passing the entry's current compact_summary in the same call (with that citation repointed if the summary carries it);`);
   else lines.push(`- routed, diagnosis stale_pointer: only a citation is out of date, but ${b.entry} is a working model;`);
   lines.push("- routed, diagnosis content: the claim itself is out of date; name the report's source to your director.");
   return lines.join('\n');

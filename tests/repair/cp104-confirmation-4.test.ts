@@ -4,7 +4,11 @@ import { expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { createTestDb, seedProjectMeta } from '../fixtures/test-helpers.js';
 import { writeEntry, updateEntry, supersedeEntry } from '../../src/write/tools.js';
-import { executeFinding, readWrites, readFinding, parseNotes, citationOnlyChange } from '../../src/repair/findings.js';
+import { executeFinding, readWrites, readFinding, parseNotes, citationRepointOnly } from '../../src/repair/findings.js';
+// v0.9: the width rule is repoint-only (citationRepointOnly); these probes keep their names, with the fixtures' successor 103.
+const citationOnlyChange = (before: string, after: string, cited: string, forms: Parameters<typeof citationRepointOnly>[4]) =>
+  citationRepointOnly(before, after, cited, new Set(['103']), forms, null) !== null;
+
 import { staleKey, unitRecordId, entryNumber } from '../../src/repair/keys.js';
 import { ownProjectForms } from '../../src/core/citations.js';
 
@@ -104,7 +108,7 @@ test('S3/G1: a retry after the write group grows returns the recorded event', ()
 test('S4/G2: a connective leaves only as the lead of a dropped citation; a repoint keeps every other word', () => {
   const v = o('S4-phrase-roles');
   expect(v.repointOnly).toBe(true);
-  expect(v.dropCitationOnly).toBe(true);
+  expect(v.dropCitationOnly).toBe(false); // v0.9: removing a citation is not a repoint
   expect(v.repointAndLoseBound).toBe(false);
   expect(v.dropAndLoseBound).toBe(false);
   expect(v.previousCounterRefused).toBe(true);
