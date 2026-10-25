@@ -4,6 +4,7 @@ import type { SAMSPluginState } from '../../plugin/index.js';
 import { normalizeRegistryPath, singleFlightHolder } from '../../core/single-flight-registry.js';
 import { getEmbeddingRealmGuard } from '../../write/embedding-process-guard.js';
 import { isSamsRuntimeReady } from '../../plugin/runtime-readiness.js';
+import { hasAdoptedLifecycleAuthority, readMigrationStatus } from '../../plugin/lifecycle-authority.js';
 import { activeBackupJobIds } from '../../lifecycle/backup-launcher.js';
 import type { Activation } from './activation.js';
 
@@ -12,9 +13,11 @@ type Assertions = Map<string, Map<string, Predicate>>;
 type Watcher = { watcher: { on(event: string, listener: () => void): unknown } | null;
   checkInterval: unknown; pendingCount: number; stopped: boolean };
 type Facts = { activation: Activation; owner: string; state: SAMSPluginState;
-  watcher: Watcher | null; changes: number };
+  watcher: Watcher | null; changes: number; readyAtSetup: boolean;
+  routeAtSetup: Activation['readinessRoute']; earnedAuthority: boolean; invalidPublication: boolean };
 type Shared = { facts: Map<Activation, Facts>; slots: ReadonlyArray<readonly [symbol, unknown]>;
-  readiness: unknown; roots: Map<string, boolean>; initial?: Map<string, Activation> };
+  readiness: unknown; roots: Map<string, boolean>; initial?: Map<string, Activation>;
+  readinessInitial?: Map<string, Activation> };
 const FACTS = Symbol.for('dtd.sams.v2.cotenancy.facts');
 const SLOTS = ['dtd.sams.embedding-health.v1', 'dtd.sams.embedding-realm-guard.v1',
   'dtd.sams.single-flight-registry', 'dtd.sams.v2.settlement.v1', 'dtd.sams.v2.outage-router.v1'];
@@ -32,7 +35,8 @@ export function registerCotenancyProbe(activation: Activation, state: SAMSPlugin
   const first: Shared = shared[FACTS] ??= { facts: new Map(),
     slots: SLOTS.map(key => [Symbol.for(key), realm[Symbol.for(key)]] as const),
     readiness: realm[Symbol.for('dtd.sams.runtime-readiness.v1')], roots: new Map() };
-  const mine: Facts = { activation, owner: activation.owner, state, watcher: null, changes: 0 };
+  const mine: Facts = { activation, owner: activation.owner, state, watcher: null, changes: 0,
+    readyAtSetup: activation.ready, routeAtSetup: activation.readinessRoute, earnedAuthority: false, invalidPublication: false };
   first.facts.set(activation, mine);
   if (!first.roots.has(state.projectPath)) first.roots.set(state.projectPath, isSamsRuntimeReady(state.projectPath));
   const handles = [state.db, state.readDb, state.internalDb, state.federationDb, state.federationReadDb].filter(Boolean);
@@ -41,6 +45,23 @@ export function registerCotenancyProbe(activation: Activation, state: SAMSPlugin
   const ledger = join(ledgerRoot, 'observations.jsonl');
   const observe = (event: string, detail: Record<string, unknown>) => appendFileSync(ledger,
     JSON.stringify({ at: new Date().toISOString(), owner: activation.owner, event, ...detail }) + '\n');
+  const publishReady = activation.publishReady.bind(activation);
+  // Test-only wrapper around the actual predicate's producer, not a ready setter.
+  // A route label alone cannot establish a request: late setup/timer mutations
+  // must not earn PASS. Observe the live operation and exact stored authority.
+  activation.publishReady = route => {
+    if (!activation.admitting) return publishReady(route);
+    const operation = [...activation.operations.values()].find(operation =>
+      /^shaping:(context|compaction|generate)$/.test(operation.kind) && !!operation.sessionID);
+    let adopted = false;
+    try { adopted = hasAdoptedLifecycleAuthority(readMigrationStatus(state.db!)); } catch { /* missing evidence */ }
+    const eligible = route === 'authority' && !!operation && adopted;
+    publishReady(route);
+    if (eligible && activation.ready && activation.readinessRoute === 'authority') mine.earnedAuthority = true;
+    else mine.invalidPublication = true;
+    observe('readiness-publication', { route, operation: operation?.id, kind: operation?.kind,
+      sessionID: operation?.sessionID, adopted, eligible, ready: activation.ready });
+  };
   observe('opened', { directory: state.projectPath, handles: handles.map(handle => handle!.filename),
     scope: 'P1 only: RPC/outage routes absent; broker witnesses deferred to S04' });
   const usable = (handle: typeof state.db) => {
@@ -126,14 +147,36 @@ export function registerCotenancyProbe(activation: Activation, state: SAMSPlugin
       workerJobs, path, underHome: underHome(path) });
     return closed;
   });
-  add('readiness', () => {
+  add('readiness', stage => {
     const now = realm[Symbol.for('dtd.sams.runtime-readiness.v1')];
     // The v1 registry is a frozen envelope: its roots live in a closure, not in
     // the envelope's enumerable fields. Compare real isReady calls on known roots.
     const roots = [...first.roots].map(([root, before]) => ({ root, before, after: isSamsRuntimeReady(root) }));
-    const unchanged = now === first.readiness && roots.every(root => root.before === root.after)
-      && !activation.ready && activation.readinessRoute === null;
-    observe('readiness-unestablished', { reason: 'P1 has neither guarded native route; PASS owed at P2', realmUnchanged: unchanged, roots });
-    return unchanged ? 'UNESTABLISHED' : false;
+    const unchanged = now === first.readiness && roots.every(root => root.before === root.after);
+    const facts = [...first.facts.values()];
+    const live = facts.filter(fact => fact.activation.admitting);
+    if (stage === 'activated') first.readinessInitial ??= new Map(live.map(fact => [fact.state.projectPath, fact.activation]));
+    // Probe registration follows initialization and precedes the first request.
+    // A ready initializer is a defect even if a later real turn also earns route 2.
+    const premature = facts.some(fact => fact.readyAtSetup || fact.routeAtSetup !== null || fact.invalidPublication);
+    const invalid = facts.some(({ activation: peer, earnedAuthority }) =>
+      (peer.ready && (!earnedAuthority || peer.readinessRoute !== 'authority'))
+      || (peer.admitting && earnedAuthority && !peer.ready));
+    let peerChanged = false;
+    if (stage.startsWith('reload-') && first.readinessInitial?.size === 2) {
+      const bRoot = [...first.readinessInitial.keys()].sort()[1];
+      const b = live.filter(fact => fact.state.projectPath === bRoot);
+      peerChanged = b.length !== 1 || b[0].activation !== first.readinessInitial.get(bRoot)
+        || !b[0].activation.ready || !b[0].earnedAuthority;
+    }
+    // Cleanup clears its own ready bit. Retain its earlier guarded-route witness,
+    // but never let that witness excuse a live peer losing readiness on A's reload.
+    const complete = first.readinessInitial?.size === 2 && facts.every(fact => fact.earnedAuthority);
+    const value = !unchanged || premature || invalid || peerChanged ? false : complete ? true : 'UNESTABLISHED';
+    observe('readiness-observed', { value, realmUnchanged: unchanged, roots, premature, invalid, peerChanged,
+      activations: facts.map(fact => ({ owner: fact.owner, admitting: fact.activation.admitting,
+        ready: fact.activation.ready, route: fact.activation.readinessRoute, earnedAuthority: fact.earnedAuthority })),
+      ...(value === 'UNESTABLISHED' ? { reason: 'Missing two-location baseline or successful adopted shaping publication for an activation' } : {}) });
+    return value;
   });
 }
