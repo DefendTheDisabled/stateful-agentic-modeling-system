@@ -234,6 +234,8 @@ export interface MessageHandlerDeps {
    */
   backupOwner?: string;
   backgroundSignal?: AbortSignal | null;
+  /** CP107: a v2 Worker retains leases until close, and joins the activation drain. */
+  backupLifetime?: import('../host/v2/capabilities.js').SamsHostCapabilities['backupLifetime'];
   /** CP-stm-086 D8 test seam: replaces the backup Worker factory. */
   backupWorkerFactory?: BackupWorkerFactory | null;
 }
@@ -1376,6 +1378,7 @@ export class MessageHandler {
         db: this.deps.db,
         owner: this.backupOwner,
         signal: this.deps.backgroundSignal ?? null,
+        lifetime: this.deps.backupLifetime,
         config: backupConfig,
         project: project.due ? {
           dbPath: this.deps.db.filename,

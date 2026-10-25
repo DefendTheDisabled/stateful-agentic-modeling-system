@@ -26,6 +26,7 @@ import {
 } from '../constants.js';
 import { matchesAny } from './manifest.js';
 import { processFile, backfillFileEmbeddings } from './indexer.js';
+import type { OwnedRun } from '../host/v2/activation.js';
 
 export class FileWatcher {
   private watcher: FSWatcher | null = null;
@@ -44,6 +45,7 @@ export class FileWatcher {
   private readonly categorySuffixes: Record<string, string>;
   private readonly authorityPatterns: Record<string, string[]>;
   private readonly vecAvailable: boolean;   // CP-049 C-05 — gate the embed drain (vec0 availability)
+  private readonly runOwned?: OwnedRun;
 
   constructor(opts: {
     db: Database;
@@ -56,6 +58,7 @@ export class FileWatcher {
     categorySuffixes: Record<string, string>;
     authorityPatterns: Record<string, string[]>;
     vecAvailable?: boolean;   // CP-049 C-05 — trailing optional (default false); shared createWatcher() helper needs no change
+    runOwned?: OwnedRun;
   }) {
     this.db = opts.db;
     this.projectPath = opts.projectPath;
@@ -67,6 +70,7 @@ export class FileWatcher {
     this.categorySuffixes = opts.categorySuffixes;
     this.authorityPatterns = opts.authorityPatterns;
     this.vecAvailable = opts.vecAvailable ?? false;
+    this.runOwned = opts.runOwned;
   }
 
   /** Start watching the project directory */
@@ -157,7 +161,8 @@ export class FileWatcher {
       // backfill's give-up-and-recover-later breaker; the 5s tick cadence is its cooldown).
       if (this.drainFailureStreak < FILE_WATCHER_EMBED_DRAIN_MAX_FAILURES
           && (toProcess.length > 0 || this.pendingFileEmbeddings() > 0)) {
-        void this.drainPendingEmbeddings(); // fire-and-forget; re-entrancy guarded
+        if (this.runOwned) void this.runOwned('file-watch-drain', () => this.drainPendingEmbeddings()).catch(() => {});
+        else void this.drainPendingEmbeddings(); // fire-and-forget; re-entrancy guarded
       }
     }
   }

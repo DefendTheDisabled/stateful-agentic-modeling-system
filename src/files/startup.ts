@@ -23,6 +23,7 @@ import { onSingleFlightRelease, tryAcquireSingleFlight } from '../core/single-fl
 import { scanFilesystem, deleteFromManifest } from './manifest.js';
 import { FileWatcher } from './watcher.js';
 import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from './indexer.js';
+import type { OwnedRun } from '../host/v2/activation.js';
 
 export type FileIndexYieldPoint = 'after_scan' | 'after_watcher_start' | 'after_flush';
 
@@ -53,9 +54,21 @@ export interface FileIndexStartupDeps {
   yieldTurn?: (point: FileIndexYieldPoint) => Promise<void>;
   /** Delay before the embedding backfill starts (default 500 ms). */
   backfillDelayMs?: number;
+  /** CP107: optional host lifetime; defaults preserve the standalone/v1 path. */
+  runOwned?: OwnedRun;
+  schedule?: (kind: string, delay: number, work: () => void | Promise<unknown>) => unknown;
 }
 
 const defaultYield = (): Promise<void> => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener('abort', done, { once: true });
+  });
+}
 
 /** Run the file-index startup work once for this instance (or arrange a takeover). Never throws. */
 export async function runFileIndexStartup(deps: FileIndexStartupDeps): Promise<FileIndexStartupOutcome> {
@@ -70,7 +83,8 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps): Promise<F
       unsubscribe();
       signal.removeEventListener('abort', unsubscribe);
       if (signal.aborted) return;
-      setTimeout(() => { void runFileIndexStartup(deps); }, 0);
+      if (deps.schedule) deps.schedule('file-takeover', 0, () => runFileIndexStartup(deps));
+      else setTimeout(() => { void runFileIndexStartup(deps); }, 0);
     });
     signal.addEventListener('abort', unsubscribe, { once: true });
     samsDebug.info('files', 'File indexing already runs in another plugin instance of this process', { projectPath });
@@ -108,6 +122,7 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps): Promise<F
       categorySuffixes: config.file_category_suffixes,
       authorityPatterns: config.file_authority_patterns,
       vecAvailable: deps.vecAvailable,           // CP-049 C-05 — gate the embed drain
+      runOwned: deps.runOwned,
     });
 
     // Remove deleted files from manifest (stale rows from offline deletions)
@@ -157,7 +172,8 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps): Promise<F
     // ─── Startup file embedding backfill (Decision 72 priority) ───
     if (deps.embeddingProvider && deps.vecAvailable) {
       const backfillEmbed = deps.embeddingProvider;
-      setTimeout(() => { void runStartupFileBackfill(db, backfillEmbed, signal); }, deps.backfillDelayMs ?? 500);
+      if (deps.schedule) deps.schedule('file-backfill', deps.backfillDelayMs ?? 500, () => runStartupFileBackfill(db, backfillEmbed, signal, true));
+      else setTimeout(() => { void runStartupFileBackfill(db, backfillEmbed, signal); }, deps.backfillDelayMs ?? 500);
     }
     return 'completed';
   } catch (err) {
@@ -179,7 +195,7 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps): Promise<F
 }
 
 /** Startup file embedding backfill (Decision 72 priority); stops once the instance is disposed. */
-async function runStartupFileBackfill(db: Database, embed: EmbeddingProvider, signal: AbortSignal): Promise<void> {
+async function runStartupFileBackfill(db: Database, embed: EmbeddingProvider, signal: AbortSignal, cancellableWait = false): Promise<void> {
   try {
     let totalEmbedded = 0;
     let batchCount = 0;
@@ -223,7 +239,8 @@ async function runStartupFileBackfill(db: Database, embed: EmbeddingProvider, si
           retryIn: RETRY_DELAY_MS,
           attempt: consecutiveEmpty,
         });
-        await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS));
+        if (cancellableWait) await pause(RETRY_DELAY_MS, signal);
+        else await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS));
         continue;
       }
 
@@ -243,7 +260,8 @@ async function runStartupFileBackfill(db: Database, embed: EmbeddingProvider, si
       // Yield event loop between batches — let message handlers and hooks
       // run without competing with the backfill. Without this, the backfill
       // monopolizes the event loop and causes noticeable latency on prompts.
-      await new Promise(resolve => setTimeout(resolve, 50));
+      if (cancellableWait) await pause(50, signal);
+      else await new Promise(resolve => setTimeout(resolve, 50));
     }
     if (signal.aborted) return;
 

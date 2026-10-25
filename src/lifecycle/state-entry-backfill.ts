@@ -84,7 +84,9 @@ export async function backfillStateEntryEmbeddings(
   db: Database,
   embeddingProvider: EmbeddingProvider,
   maxBatch: number = EMBEDDING_BATCH_SIZE,
+  signal?: AbortSignal,
 ): Promise<number> {
+  if (signal?.aborted) return 0;
   const batchSize = Math.min(maxBatch, EMBEDDING_MAX_BATCH_SIZE);
 
   // Claim rows atomically — prevents concurrent workers from picking the same rows.
@@ -121,6 +123,14 @@ export async function backfillStateEntryEmbeddings(
   // MAX_BATCH_ITEMS and a GPU→CPU latch can land between partitions, so a single binding for
   // the whole drain would have to misattribute one side of it.
   const { vectors: embeddings, bindings } = await embedDocumentBatchAttributed(embeddingProvider, texts);
+  if (signal?.aborted) {
+    // The operation still owns its handle until this settlement edge. Release only claims;
+    // cancelled work must not publish vectors or begin another batch.
+    for (const row of activeClaims) db.prepare(
+      "UPDATE state_entries SET embedding_status = 'pending' WHERE id = ? AND embedding_status = 'in_progress' AND content = ?"
+    ).run(row.id, row.content);
+    return 0;
+  }
 
   // Detect batch-level failure vs per-item failure.
   // Pipeline either succeeds for all or fails for all — allFailed means transient error.

@@ -78,6 +78,8 @@ import {
   publishSamsRuntimeReadiness,
 } from './runtime-readiness.js';
 import { hasAdoptedLifecycleAuthority } from './lifecycle-authority.js';
+import type { SamsHostCapabilities } from '../host/v2/capabilities.js';
+import { embeddingClaimLease } from '../host/v2/settlement.js';
 
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
@@ -147,6 +149,13 @@ export interface SAMSPluginState {
   backgroundAbort?: AbortController;
   /** CP-stm-086 D12: the session-index background run bound to this instance. */
   sessionIndexRunner?: SessionIndexRunner | null;
+  /** CP-stm-107: optional host seams and initializer-owned background work. */
+  host?: SamsHostCapabilities;
+  startupTimers?: Set<ReturnType<typeof setTimeout>>;
+  backgroundTasks?: Set<Promise<unknown>>;
+  shutdownStarted?: boolean;
+  shutdownResult?: Promise<void>;
+  sessionRuntimeUnavailable?: string;
 }
 
 /** Module-level singleton state */
@@ -240,6 +249,7 @@ export interface InitializePluginOptions {
   environment?: NodeJS.ProcessEnv;
   /** Optional bounded host capability; core selection receives only its plain result. */
   acquireConfiguredRoster?: () => Promise<ConfiguredRoster>;
+  host?: SamsHostCapabilities;
 }
 
 export function initializePlugin(options?: InitializePluginOptions): SAMSPluginState {
@@ -263,7 +273,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
 
   // ─── Upgrade debug logger from config (OR with SAMS_DEBUG env var) ─
   // Must happen before ANY samsDebug calls to avoid losing early messages.
-  samsDebug.configure({
+  (options?.host?.configureDebug ?? samsDebug.configure)({
     debug: resolvedConfig.debug,
     debug_verbose: resolvedConfig.debug_verbose,
   });
@@ -279,6 +289,39 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     mkdirSync(stateDir, { recursive: true });
   }
   const dbPath = join(stateDir, 'sams.db');
+  const host = options?.host;
+  const instanceOwner = host?.owner ?? createOwnerToken('sams-plugin');
+  const backgroundAbort = host?.abort ?? new AbortController();
+  const startupTimers = new Set<ReturnType<typeof setTimeout>>();
+  const backgroundTasks = new Set<Promise<unknown>>();
+  const acquired: Database[] = [];
+  const track = (connection: Database): Database => { acquired.push(connection); return connection; };
+  const runOwned = <T>(kind: string, work: () => T | Promise<T>, leases: readonly string[] = []): Promise<T> => {
+    const task = host?.run ? host.run(kind, work, leases) : Promise.resolve().then(work);
+    backgroundTasks.add(task);
+    void task.then(() => backgroundTasks.delete(task), () => backgroundTasks.delete(task));
+    return task;
+  };
+  const schedule = (kind: string, delay: number, work: () => void | Promise<unknown>, leases: readonly string[] = []) => {
+    if (host?.schedule) return host.schedule(kind, delay, work, leases);
+    const timer = setTimeout(() => {
+      startupTimers.delete(timer);
+      if (backgroundAbort.signal.aborted) return;
+      void runOwned(kind, work, leases).catch(error => {
+        if (!backgroundAbort.signal.aborted) samsDebug.warn('plugin', 'Background operation failed', { kind, error: String(error) });
+      });
+    }, delay);
+    startupTimers.add(timer);
+    return timer;
+  };
+  backgroundAbort.signal.addEventListener('abort', () => {
+    for (const timer of startupTimers) clearTimeout(timer);
+    startupTimers.clear();
+  }, { once: true });
+
+  // No asynchronous work can run before this synchronous initializer returns. Record each
+  // handle at acquisition so a health/metadata/constructor failure unwinds the partial setup.
+  try {
 
   // ─── Ensure .state/ is in .gitignore ──────────
   // Standard plugin hygiene: don't commit database files to git.
@@ -311,9 +354,9 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   let readDb: Database;
   let internalDb: Database;
   try {
-    db = openDatabase(dbPath);
-    readDb = openReadonly(dbPath);
-    internalDb = openInternal(dbPath);
+    db = track(openDatabase(dbPath));
+    readDb = track(openReadonly(dbPath));
+    internalDb = track(openInternal(dbPath));
     samsDebug.info('plugin', 'Database connections opened');
   } catch (err) {
     samsDebug.error('plugin', 'Failed to open databases', { error: err instanceof Error ? err.message : String(err), dbPath });
@@ -366,8 +409,10 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   try {
     // CP-stm-086 audit S2: index resets take the write lock with a short wait. When another
     // window holds it, the reset is skipped (logged below); stuck rows wait for a later start.
-    const resetFiles = withShortBusyWait(db, () => db.prepare("UPDATE project_files SET embedding_status = 'pending' WHERE embedding_status = 'in_progress'").run());
-    const resetSessions = withShortBusyWait(db, () => db.prepare("UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE embedding_status = 'in_progress'").run());
+    const resetFiles = host?.isHeldByResidual?.(dbPath, 'project_files') ? { changes: 0 }
+      : withShortBusyWait(db, () => db.prepare("UPDATE project_files SET embedding_status = 'pending' WHERE embedding_status = 'in_progress'").run());
+    const resetSessions = host?.isHeldByResidual?.(dbPath, 'session_message_embeddings') ? { changes: 0 }
+      : withShortBusyWait(db, () => db.prepare("UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE embedding_status = 'in_progress'").run());
     if (resetFiles.changes > 0 || resetSessions.changes > 0) {
       samsDebug.info('plugin', 'Reset stuck in_progress embeddings', { files: resetFiles.changes, sessions: resetSessions.changes });
     }
@@ -378,7 +423,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
 
   // Reset stuck/failed state entry embeddings — every startup is a fresh retry opportunity
   try {
-    const resetStateEntries = db.prepare(
+    const resetStateEntries = host?.isHeldByResidual?.(dbPath, 'state_entries') ? { changes: 0 } : db.prepare(
       `UPDATE state_entries SET embedding_status = 'pending'
        WHERE embedding_status IN ('in_progress', 'failed')
          AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`
@@ -393,8 +438,8 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   let federationReadDb: Database | null = null;
   if (workspaceRoot) {
     try {
-      federationDb = openFederation(workspaceRoot);
-      try { federationReadDb = openFederationReadonly(workspaceRoot); }
+      federationDb = track(openFederation(workspaceRoot));
+      try { federationReadDb = track(openFederationReadonly(workspaceRoot)); }
       catch (error) { samsDebug.warn('plugin', 'Read-only federation connection unavailable', { error: String(error) }); }
       // Register this project using UUID (CP-028.07)
       const projectUuid = resolveProjectUuid(db);
@@ -464,13 +509,14 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // ⚠ Session tools degrade to "session database not found" if unavailable
   let sessionDbPath: string | null = null;
   let sessionDb: Database | null = null;
+  const sessionRuntime = host?.sessionRuntime?.({ db, dbPath, projectPath });
   // Align-B: honor OPENCODE_DB (via resolveOpenCodeDbPath) so SAMS reads the SAME
   // session DB the host writes — critical for the isolated v1.17.11 staging build
   // (OPENCODE_DB → opencode-migration.db) and correct at cutover (canonical opencode.db).
-  const candidatePath = resolveOpenCodeDbPath(environment);
+  const candidatePath = sessionRuntime ? null : resolveOpenCodeDbPath(environment);
   if (candidatePath && existsSync(candidatePath)) {
     try {
-      sessionDb = new Database(candidatePath, { readonly: true });
+      sessionDb = track(new Database(candidatePath, { readonly: true }));
       sessionDb.exec('PRAGMA query_only = ON');
       sessionDb.exec('PRAGMA busy_timeout = 2000');
       sessionDbPath = candidatePath;
@@ -486,7 +532,13 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
 
   // ─── CP-040: Resolve OpenCode project ID for session scoping (fail-closed) ─
   let opencodeProjectId: string | null = null;
-  if (sessionDb) {
+  if (sessionRuntime) {
+    sessionDb = sessionRuntime.db;
+    sessionDbPath = sessionRuntime.path;
+    opencodeProjectId = sessionRuntime.projectId;
+    if (sessionDb) track(sessionDb);
+  }
+  if (sessionDb && !sessionRuntime) {
     opencodeProjectId = resolveOpenCodeProjectId(sessionDb, projectPath);
     if (opencodeProjectId) {
       samsDebug.info('plugin', 'OpenCode project ID resolved', { opencodeProjectId });
@@ -498,8 +550,8 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // ─── S3: V1/V2 liveness tripwire init + boot probe (best-effort) ─
   // Message-layer divergence detector. Fail-safe default 'v1-live'; dormant at
   // the v1.17.11 pin. The boot probe can never break init (fully swallowed).
-  const sessionPipeline = createLivenessState();
-  if (sessionDb) {
+  const sessionPipeline = sessionRuntime?.pipeline ?? createLivenessState();
+  if (sessionDb && !sessionRuntime) {
     try {
       probeSessionPipeline(sessionPipeline, sessionDb);
     } catch {
@@ -513,12 +565,10 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // ⚠ Real-time indexing handles new messages via event-driven indexSessionPart().
   // ⚠ FTS5 indexing proceeds regardless of embedding model; vec0 requires model.
   // CP-stm-086 D14: one owner token and one disposal signal per plugin instance.
-  const instanceOwner = createOwnerToken('sams-plugin');
-  const backgroundAbort = new AbortController();
   // §7.2c: the session-index run is fire-and-forget behind a timer and maintenance's
   // starter, with no turn waiting on it → background class.
   const sessionIndexEmbedding = backgroundEmbeddingProvider;
-  const sessionIndexRunner: SessionIndexRunner = createSessionIndexRunner({
+  const sessionIndexRunner: SessionIndexRunner = sessionRuntime?.runner ?? createSessionIndexRunner({
     samsDb: db,
     sessionDb,
     dbPath,
@@ -529,7 +579,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     owner: instanceOwner,
     signal: backgroundAbort.signal,
   });
-  if (sessionDb && db) {
+  if (sessionDb && db && !sessionRuntime) {
     try {
       const cursor = db.query<{ value: string }, []>(
         "SELECT value FROM project_meta WHERE key = 'session_embedding_cursor'"
@@ -544,7 +594,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       // CP-stm-086 D12/D7: start the background run (sliced batch catch-up, then the pending
       // drain) and await nothing. It replaces the former synchronous batch loop and the
       // CP-059 reconciliation call here (D16: reconciliation is off until stage B).
-      setTimeout(() => {
+      schedule('session-startup', 100, () => {
         const started = sessionIndexRunner.start('startup');
         if (started === 'skipped_no_project_id') {
           samsDebug.warn('plugin', 'Session backfill skipped — no OpenCode project ID');
@@ -556,7 +606,8 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
         } else {
           samsDebug.debug('plugin', 'Startup session-index run', { started });
         }
-      }, 100); // Small delay to let plugin init complete first
+        return sessionIndexRunner.whenIdle();
+      }); // Small delay to let plugin init complete first
     } catch (err) {
       samsDebug.warn('plugin', 'Session indexing cursor init failed', { error: err instanceof Error ? err.message : String(err) });
     }
@@ -570,8 +621,9 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     // §7.2c: STARTUP state-entry drain → background. The guard reads the SAME façade the drain
     // uses, so a null provider cannot be checked on one handle and used on the other.
     const stateBackfillEmbed = backgroundEmbeddingProvider;
-    setTimeout(async () => {
+    schedule('state-backfill', 200, async () => {
       try {
+        if (backgroundAbort.signal.aborted) return;
         // CP-stm-080 Part C: the drain claims only 'pending' rows, so a row claiming 'complete'
         // with no physical vector is re-queued here, immediately before it. Never throws.
         reconcileStateEntryEmbeddingStatus(stateBackfillDb, 'startup');
@@ -581,7 +633,9 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
         const MAX_BATCHES = 200; // Safety cap
 
         while (batchCount < MAX_BATCHES) {
-          const embedded = await backfillStateEntryEmbeddings(stateBackfillDb, stateBackfillEmbed, BATCH_SIZE);
+          if (backgroundAbort.signal.aborted) return;
+          const embedded = await backfillStateEntryEmbeddings(stateBackfillDb, stateBackfillEmbed, BATCH_SIZE, host ? backgroundAbort.signal : undefined);
+          if (backgroundAbort.signal.aborted) return;
 
           if (embedded === 0) {
             // Check if genuinely done or transient failure
@@ -618,7 +672,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
           error: err instanceof Error ? err.message : String(err),
         });
       }
-    }, 200);
+    }, [embeddingClaimLease(dbPath, 'state_entries')]);
   }
 
   // ─── Session Manager ───────────────────────────
@@ -628,8 +682,8 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // Install/update SAMS template files (agents, skills, plugin) to OpenCode config dir.
   // Runs on every plugin load: compare-and-sync (missing → install, different → update, identical → skip).
   try {
-    const installResults = installTemplates(resolveOpenCodeConfigDir(environment));
-    logInstallResults(installResults);
+    if (host?.installTemplates) host.installTemplates();
+    else logInstallResults(installTemplates(resolveOpenCodeConfigDir(environment)));
   } catch (err) {
     samsDebug.warn('plugin', 'Template installation failed (non-fatal)', {
       error: err instanceof Error ? err.message : String(err),
@@ -691,12 +745,13 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       brotliMaxSize: BACKUP_BROTLI_MAX_SIZE,
     },
     projectRoot: projectPath,
-    onRuntimeReady: () => publishSamsRuntimeReadiness(projectPath),
+    onRuntimeReady: () => host?.readiness ? host.readiness.publish(projectPath, 'admission') : publishSamsRuntimeReadiness(projectPath),
     // CP-stm-086 D7: maintenance Task 5 starts the background run; it receives no provider.
     startSessionIndexRun: (trigger, options) => sessionIndexRunner.start(trigger, options),
     // CP-stm-086 D8/D14: backup jobs belong to this instance; disposal terminates their Workers.
     backupOwner: instanceOwner,
     backgroundSignal: backgroundAbort.signal,
+    backupLifetime: host?.backupLifetime,
   });
 
   // ─── System Instruction Handler (§2.6) ────────
@@ -714,8 +769,8 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // orphan cleanup, with disposal checks; once per project per process (D14 'file-index').
   let fileWatcher: FileWatcher | null = null;
 
-  setTimeout(() => {
-    void runFileIndexStartup({
+  schedule('file-startup', 0, () => {
+    return runFileIndexStartup({
       db,
       projectPath,
       config: {
@@ -730,10 +785,12 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       vecAvailable: vecLoaded,
       owner: instanceOwner,
       signal: backgroundAbort.signal,
+      runOwned: host ? (kind, work) => runOwned(kind, work, [embeddingClaimLease(dbPath, 'project_files')]) : undefined,
+      schedule: host ? (kind, delay, work) => schedule(kind, delay, work, [embeddingClaimLease(dbPath, 'project_files')]) : undefined,
       // Set on state asynchronously (mutable reference — CP-022.13)
       setWatcher: (watcher) => { state.fileWatcher = watcher; },
     });
-  }, 0);
+  }, [embeddingClaimLease(dbPath, 'project_files')]);
   // ─── Assemble state ────────────────────────────
   const state: SAMSPluginState = {
     client: null, // Set by samsPlugin() after init (CP-022.08)
@@ -762,6 +819,8 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     owner: instanceOwner,
     backgroundAbort,
     sessionIndexRunner,
+    host, startupTimers, backgroundTasks,
+    sessionRuntimeUnavailable: sessionRuntime?.unavailable,
   };
 
   pluginState = state;
@@ -777,6 +836,14 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     healthCarrier,
   });
   return state;
+  } catch (error) {
+    backgroundAbort.abort();
+    try { releaseSingleFlightOwner(instanceOwner); } catch { /* still unwind handles */ }
+    for (const connection of acquired.reverse()) {
+      try { connection.close(); } catch { /* isolate close failures */ }
+    }
+    throw error;
+  }
 }
 
 // ─── Plugin Shutdown ────────────────────────────────────────
@@ -787,16 +854,19 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
  * 2. WAL checkpoint
  * 3. Close all database connections
  */
-export function shutdownPlugin(state?: SAMSPluginState): void {
+export function shutdownPlugin(state?: SAMSPluginState): void | Promise<void> {
   const s = state ?? pluginState;
   if (!s) return;
+  if (s.shutdownStarted) return s.shutdownResult;
+  s.shutdownStarted = true;
 
   samsDebug.info('plugin', 'Plugin shutdown starting');
 
   // CP-061 Partition C: readiness is process-local and root-scoped. A project
   // shutdown removes only its marker so other roots in the same process remain
   // isolated. Publication from successful hooks is intentionally a later phase.
-  clearSamsRuntimeReadiness(s.projectPath);
+  if (s.host?.readiness) s.host.readiness.release(s.projectPath);
+  else clearSamsRuntimeReadiness(s.projectPath);
 
   // CP-stm-086 D14 shutdown order: (1) abort background runs — each stops at its next
   // slice, with nothing open; (2) the same abort terminates this instance's backup Workers
@@ -805,18 +875,20 @@ export function shutdownPlugin(state?: SAMSPluginState): void {
   // process starts work at its next trigger; then the existing session flush, TRUNCATE
   // checkpoint and closes.
   try { s.backgroundAbort?.abort(); } catch { /* ignore */ }
-  if (s.owner) {
-    try { releaseSingleFlightOwner(s.owner); } catch { /* ignore */ }
-  }
 
   // 0. Stop file watcher
   if (s.fileWatcher) {
     try { s.fileWatcher.stop(); } catch { /* ignore */ }
   }
 
+  const close = () => {
+  if (s.owner) {
+    try { releaseSingleFlightOwner(s.owner); } catch { /* ignore */ }
+  }
+
   // 1. Flush active sessions
   if (s.db) {
-    s.sessionManager.shutdownSessions(s.db);
+    try { s.sessionManager.shutdownSessions(s.db); } catch { /* a flush failure must not skip closes */ }
   }
 
   // 2. WAL checkpoint
@@ -829,7 +901,8 @@ export function shutdownPlugin(state?: SAMSPluginState): void {
   }
 
   // 3. Close databases (including cached target DBs — CP-028.10)
-  closeCachedTargetDbs();
+  if (s.host?.releaseTargetCache) s.host.releaseTargetCache();
+  else closeCachedTargetDbs();
   try { s.sessionDb?.close(); } catch { /* ignore */ }
   try { s.internalDb?.close(); } catch { /* ignore */ }
   try { s.readDb?.close(); } catch { /* ignore */ }
@@ -841,6 +914,12 @@ export function shutdownPlugin(state?: SAMSPluginState): void {
   if (s === pluginState) {
     pluginState = null;
   }
+  };
+  if (s.backgroundTasks?.size) {
+    s.shutdownResult = Promise.allSettled([...s.backgroundTasks]).then(close);
+    return s.shutdownResult;
+  }
+  close();
 }
 
 // ─── system.transform identity resolution (CP-051 C3.2 / DD-2) ──────
@@ -963,7 +1042,8 @@ export function handleSystemTransform(
   output.system.push(instructions);
   if (hasAdoptedLifecycleAuthority(state.systemInstructionHandler.getMigrationStatus())) {
     try {
-      publishSamsRuntimeReadiness(state.projectPath);
+      if (state.host?.readiness) state.host.readiness.publish(state.projectPath, 'authority');
+      else publishSamsRuntimeReadiness(state.projectPath);
     } catch (err) {
       samsDebug.warn('plugin', 'Runtime readiness publication failed (non-fatal)', {
         error: err instanceof Error ? err.message : String(err),

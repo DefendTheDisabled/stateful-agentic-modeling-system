@@ -54,6 +54,8 @@ export interface BackupLaunchRequest {
   now?: () => number;
   /** Test seam, forwarded to the Worker (honored only in a test process). */
   testExitAfterStep?: BackupStep | null;
+  /** CP107 v2 only: join actual Worker closure before releasing exclusivity. */
+  lifetime?: { run: import('../host/v2/activation.js').OwnedRun; waitForClose: true };
 }
 
 export type BackupPartLaunch = 'launched' | 'not_requested' | 'in_flight' | 'marker' | 'backoff' | 'busy' | 'marker_write_failed';
@@ -190,11 +192,25 @@ export function launchBackupJob(request: BackupLaunchRequest): BackupLaunch {
   let settled = false;
   let resolveDone!: (outcome: BackupJobOutcome) => void;
   const done = new Promise<BackupJobOutcome>((resolve) => { resolveDone = resolve; });
+  let pendingOutcome: BackupJobOutcome | undefined;
+  let workerClosed = false;
+  if (request.lifetime) {
+    void request.lifetime.run('backup-worker', () => done,
+      [projectLease?.key, federationLease?.key].filter((key): key is string => Boolean(key)))
+      .catch(error => samsDebug.warn('backup', 'Backup lifetime tracking failed', { error: String(error) }));
+  }
 
   const onAbort = (): void => settle({ jobId, status: 'failed', reason: 'disposed' });
 
   function settle(outcome: BackupJobOutcome): void {
     if (settled) return;
+    if (request.lifetime?.waitForClose && !workerClosed) {
+      pendingOutcome ??= outcome;
+      // A terminate request is not a close witness. Keep the DB-path lease until the
+      // real Worker closes, including when cancellation is ignored past the drain bound.
+      try { worker.terminate(); } catch { /* retained for inspection, not assumed dead */ }
+      return;
+    }
     settled = true;
     activeJobIds.delete(jobId);
     projectLease?.release();
@@ -227,7 +243,8 @@ export function launchBackupJob(request: BackupLaunchRequest): BackupLaunch {
     settle({ jobId, status: 'failed', reason: `worker_error: ${event?.message ?? errorText(event?.error)}` });
   });
   worker.addEventListener('close', () => {
-    settle({ jobId, status: 'failed', reason: 'closed_without_result' });
+    workerClosed = true;
+    settle(pendingOutcome ?? { jobId, status: 'failed', reason: 'closed_without_result' });
   });
   request.signal?.addEventListener('abort', onAbort, { once: true });
 
