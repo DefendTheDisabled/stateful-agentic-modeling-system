@@ -36,6 +36,7 @@ import {
 } from './search-observations.js';
 import { getState, executeSamsSQL } from '../read/tools.js';
 import { citedCurrencyNoteClauses } from '../read/cited-currency.js';
+import { withSemanticUnavailable, meaningCue } from '../embedding/visibility.js';
 import { rateRetrieval } from '../read/feedback.js';
 import { logMode3Retrievals, CREATION_SUMMARY_DESCRIPTION, UPDATE_SUMMARY_DESCRIPTION, ENTRY_ID_DESCRIPTION,
   SUPERSEDE_DESCRIPTION, WRITE_DESCRIPTION, SKIP_AUDN_DESCRIPTION, SQL_PROJECT_DESCRIPTION,
@@ -359,12 +360,13 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           result = await hybridSearch(db, params as unknown as SearchInput, embeddingProvider, searchContext, vecAvailable, federationDb,
             resolvedConfig, undefined, undefined, observation, facts);
           // CP-stm-099 §4.4: presentation is inside the search-error path; the same threshold as native calls.
-          page = presentSearchPage(result as typeof result & Record<string, unknown>, {
+          const annotated = withSemanticUnavailable(result, embeddingProvider);
+          page = presentSearchPage(annotated as typeof result & Record<string, unknown>, {
             query: typeof params.query === 'string' ? params.query : '', route: observation.route,
             offset: searchOffset(params as unknown as SearchInput), facts,
             budget: readOutputBudget(resolvedConfig), fullMax: readFullTextThreshold(resolvedConfig),
             searchRef: `${uuidRow?.value ?? projectRow?.value ?? 'local'}/${observationId}`,
-            noteClauses: citedCurrencyNoteClauses, // CP-stm-100 C-R3
+            noteClauses: rows => ({ ...citedCurrencyNoteClauses(rows), meaning_cue: meaningCue(annotated) }),
           });
         } catch (error) {
           recordBridgeSearch(error);
@@ -514,7 +516,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         const result = await executeFileSearchAsync(db, params as any, embeddingProvider,
           { project_id: pid, project_uuid: uuidRow?.value, ...(projectPath === undefined ? {} : { root: projectPath }) }, federationDb, resolvedConfig);
         // CP-stm-099 Part E (§8): the same row forms as the native tool.
-        return presentFileSearchPage(result as typeof result & Record<string, unknown>, { budget: readOutputBudget(resolvedConfig) }).value;
+        return presentFileSearchPage(withSemanticUnavailable(result, embeddingProvider) as typeof result & Record<string, unknown>, { budget: readOutputBudget(resolvedConfig) }).value;
       },
     },
 
@@ -636,7 +638,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           offset: sessionSearchOffset(searchParams),
           limit: searchParams.limit ?? resolvedConfig?.session_search_max_results ?? SESSION_SEARCH_MAX_RESULTS,
           budget: readOutputBudget(resolvedConfig),
-          finish: (value) => JSON.stringify(annotateStale(deps.sessionPipeline, value)),
+          finish: (value) => JSON.stringify(annotateStale(deps.sessionPipeline, withSemanticUnavailable(value, embeddingProvider))),
         });
         return annotateStale(deps.sessionPipeline, page.value);
       },

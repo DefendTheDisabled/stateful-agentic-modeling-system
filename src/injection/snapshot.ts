@@ -15,6 +15,10 @@ import { measureStateBlock, heldSectionLength, heldCitationStats, citedNumbers, 
 import { findReplacement, findReplacements } from '../core/replacement.js';
 import { ownProjectForms, resolveOwnNumbers } from '../core/citations.js';
 import type { CitedCurrency, SnapshotCurrency } from '../types.js';
+import { queryVector, type QueryVectorResult } from '../embedding/query.js';
+import { startEmbeddingNotice, semanticUnavailableFor } from '../embedding/visibility.js';
+import { recordQueryEmbeddingMiss } from '../core/embedding-operational-log.js';
+import type { VectorSpace } from '../embedding/vector-space.js';
 
 export interface SnapshotSelectionInput {
   projectId: string; projectName: string; selectedAt: string; sessionBoundary: string | null;
@@ -190,14 +194,27 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
   const statusTokens = status ? Math.ceil(status.content.length / 4) : undefined;
   const universe = eligible.filter(row => !reserved.has(row.entry_id));
   let query: Float32Array | null = null;
+  let querySpace: VectorSpace | null = null;
+  let queryAttempt: QueryVectorResult | null = null;
   if (input.indexBudget > 0 && universe.length && input.prompt?.trim() && input.provider) {
-    try { query = validQueryVector(await input.provider.embedQuery(input.prompt)); }
-    catch { /* Embedding failure disables only the match head. */ }
+    const known = semanticUnavailableFor(input.provider), started = Date.now();
+    try {
+      queryAttempt = await queryVector(input.provider, input.prompt, 'start');
+      query = validQueryVector(queryAttempt.vector); querySpace = queryAttempt.space;
+    }
+    catch {
+      queryAttempt = { vector: null, space: null, ...(known ? { semantic_unavailable: known }
+        : { meaning_skipped: { reason: 'query_embedding_missed' as const, detail: 'refused' as const } }) };
+      if (!known) recordQueryEmbeddingMiss('start', 'refused', Math.max(0, Date.now() - started));
+    }
   }
   const ratings = input.indexBudget > 0 || pins.length ? readRatings(db, data.selectedMs) : new Map();
   const days = input.indexBudget > 0 ? readActiveDays(db, data.selectedMs) : [];
   const owners = [...project, ...limits, ...backbone, ...pins];
-  const indexEvidence = readStartIndexEvidence(db, data, universe, owners, input.projectName, query, ratings, days);
+  const indexEvidence = readStartIndexEvidence(db, data, universe, owners, input.projectName, query, ratings, days, querySpace);
+  const startFailure = queryAttempt?.meaning_skipped ?? queryAttempt?.semantic_unavailable ?? indexEvidence.meaning_skipped;
+  const embeddingNotice = queryAttempt && startFailure
+    ? startEmbeddingNotice(input.selectedAt, input.provider ?? null, startFailure) : undefined;
 
   // r2: shortening orders, least important first.
   const latest = (row: SnapshotRow) => data.evidence.get(row.id)?.latest ?? -Infinity;
@@ -308,6 +325,7 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
         input.notifications.length === 0 && task.state !== 'rendered',
       scoring_mode: indexEvidence.queryEvaluated ? 'query_aware' : 'base', cold_start_scenario: null,
       match_list_enabled: ranked.matchEnabled,
+      ...(embeddingNotice ? { embedding_notice: embeddingNotice } : {}),
       held_model_token_budget: input.modelBudget, index_token_budget: input.indexBudget,
       yielded_sections: [
         ...(choice.pins.size ? ['standing pins'] : []),

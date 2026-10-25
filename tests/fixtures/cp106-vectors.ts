@@ -3,6 +3,7 @@ import type { Database, SQLQueryBindings } from 'bun:sqlite';
 import type { EmbeddingProvider } from '../../src/types.js';
 import { registerVectorSpace, spaceFromAttribution, inputFingerprint, type VectorTable } from '../../src/embedding/vector-space.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
 
 export const TEST_VECTOR_ATTRIBUTION = Object.freeze({
   binding: 'webgpu/fp16', modelArtifactManifest: '1'.repeat(64), tokenizerArtifactManifest: '2'.repeat(64),
@@ -11,6 +12,7 @@ export const TEST_VECTOR_SPACE = spaceFromAttribution(TEST_VECTOR_ATTRIBUTION)!;
 
 /** Explicit opt-in replacement for reader fixtures; the production MockEmbeddingProvider stays unattributed. */
 export class AttributedMockEmbeddingProvider extends MockEmbeddingProvider {
+  constructor() { super(); Object.defineProperty(this, 'modelId', { value: EMBEDDING_MODEL_ID }); }
   readonly embeddingMode = 'gpu' as const;
   async embedQueryAttributed(text: string) {
     return { vector: await this.embedQuery(text), binding: 'webgpu/fp16' as const, attribution: TEST_VECTOR_ATTRIBUTION };
@@ -19,7 +21,7 @@ export class AttributedMockEmbeddingProvider extends MockEmbeddingProvider {
 
 /** Test owner explicitly asserts that its supplied query vector was produced in this synthetic space. */
 export function attributeTestProvider<T extends EmbeddingProvider>(provider: T): T {
-  Object.assign(provider, { embedQueryAttributed: async (text: string) => ({
+  Object.assign(provider, { modelId: EMBEDDING_MODEL_ID, embedQueryAttributed: async (text: string) => ({
     vector: await provider.embedQuery(text), binding: TEST_VECTOR_ATTRIBUTION.binding, attribution: TEST_VECTOR_ATTRIBUTION,
   }) });
   return provider;

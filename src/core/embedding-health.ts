@@ -77,6 +77,9 @@ import {
 } from '../types.js';
 import { recordAvailabilityTransition } from './embedding-operational-log.js';
 import { types as utilTypes } from 'node:util';
+import type { EmbeddingMode } from '../types.js';
+import type { loadGpuRecoverySnapshot } from '../embedding/broker/failure-record.js';
+import { GPU_RECOVERY_PUMP_FLOOR_MS, GPU_RECOVERY_PUMP_JITTER_MS } from '../embedding/broker/constants.js';
 
 /**
  * Rev 33 / V-25 - the closed carrier observation.
@@ -688,6 +691,8 @@ export function enterUnavailable(
   // The claim was taken above; dispatch happens here, before returning.
   dispatchToast(env, selector);
 
+  notifyAvailabilityObservers();
+
   return { transition, episodeEpoch, toastClaimed: true };
 }
 
@@ -737,6 +742,8 @@ export function clearUnavailable(token: number, generation: number): boolean {
     dispatchToast(env, 'cleared:broker_may_recover');
   }
 
+  notifyAvailabilityObservers();
+
   return true;
 }
 
@@ -780,4 +787,117 @@ export function getSemanticUnavailableInfo(): { reason: EmbeddingUnavailableReas
 export function resetEmbeddingHealthForTests(): void {
   if (process.env.SAMS_TEST_PROCESS !== '1') return;
   realm[HEALTH_SYMBOL] = createEnvelope();
+}
+
+// Observers do not change the frozen health carrier or its six notification payloads.
+const availabilityObservers = new Set<() => void>();
+export function onEmbeddingAvailabilityChange(observer: () => void): () => void {
+  availabilityObservers.add(observer);
+  return () => { availabilityObservers.delete(observer); };
+}
+function notifyAvailabilityObservers(): void {
+  for (const observer of availabilityObservers) queueMicrotask(() => {
+    if (!availabilityObservers.has(observer)) return;
+    try { observer(); } catch { /* an observer cannot break an accepted health transition */ }
+  });
+}
+
+type RecoverySchedule = Pick<ReturnType<typeof loadGpuRecoverySnapshot>,
+  'record' | 'pendingFailure' | 'needsReconciliation' | 'earliestRetryAtMs'>;
+export interface GpuRecoveryPumpOptions {
+  mode: EmbeddingMode;
+  readSchedule: () => RecoverySchedule;
+  eligibleWork: () => number;
+  resumeEmbeddingDrains: () => Promise<unknown>;
+  /** The provider's mirror owns this registration's token and clears it on a real vector. */
+  registerIncident: () => void;
+  available?: () => boolean;
+  now?: () => number;
+  random?: () => number;
+  setTimer?: (callback: () => void, delay: number) => unknown;
+  clearTimer?: (timer: unknown) => void;
+  subscribe?: (callback: () => void) => () => void;
+}
+
+/** One per window. Timers initiate ordinary work; only the elector may count/write a failure. */
+export class GpuRecoveryPump {
+  private timer: unknown = null;
+  private dueAt = 0;
+  private disposed = false;
+  private started = false;
+  private running: Promise<void> | null = null;
+  private registeredKey: string | null = null;
+  private readonly unsubscribe: () => void;
+  constructor(private readonly options: GpuRecoveryPumpOptions) {
+    this.unsubscribe = (options.subscribe ?? onEmbeddingAvailabilityChange)(() => this.refresh());
+  }
+  start(): void { if (!this.disposed) { this.started = true; this.refresh(); } }
+  private now(): number { return (this.options.now ?? Date.now)(); }
+  private available(): boolean { return (this.options.available ?? (() => getEmbeddingAvailability().available))(); }
+  private cancelTimer(): void {
+    if (this.timer !== null) {
+      (this.options.clearTimer ?? (timer => clearTimeout(timer as ReturnType<typeof setTimeout>)))(this.timer);
+      this.timer = null;
+    }
+    this.dueAt = 0;
+  }
+  private arm(at: number): void {
+    if (this.timer !== null && this.dueAt <= at) return;
+    this.cancelTimer(); this.dueAt = at;
+    const set = this.options.setTimer ?? ((callback, delay) => {
+      const timer = setTimeout(callback, delay); timer.unref?.(); return timer;
+    });
+    this.timer = set(() => {
+      this.timer = null; this.dueAt = 0;
+      if (this.disposed) return;
+      const active = this.fire().catch(() => { /* failed work is retried, never an unhandled timer rejection */ }).finally(() => {
+        if (this.running === active) this.running = null;
+        if (!this.disposed) this.refresh(this.now() + GPU_RECOVERY_PUMP_FLOOR_MS);
+      });
+      this.running = active;
+    }, Math.max(0, at - this.now()));
+  }
+  /** Called after an outage, pending work change, startup or successful-vector transition. */
+  refresh(minimumAt = 0): void {
+    if (!this.started || this.disposed || this.options.mode !== 'gpu') { this.cancelTimer(); return; }
+    let schedule: RecoverySchedule;
+    try { schedule = this.options.readSchedule(); } catch {
+      // An unreadable record never becomes permission to elect. Re-read later without a model load.
+      if (!this.available() && this.options.eligibleWork() > 0) this.arm(this.now() + GPU_RECOVERY_PUMP_FLOOR_MS);
+      return;
+    }
+    const record = schedule.record;
+    const pending = schedule.pendingFailure;
+    const incident = !!record?.consecutiveFailures || schedule.needsReconciliation;
+    const key = record ? `${record.incidentStartedAtMs}:${record.countedGeneration}`
+      : pending ? `pending:${pending.generation}:${pending.markedAtMs}` : null;
+    // Even a window without pending work must know an incident at start. No independent health flag.
+    if (incident && key !== null && key !== this.registeredKey) {
+      this.registeredKey = key; this.options.registerIncident();
+    }
+    if (this.options.eligibleWork() <= 0 || this.available()) { this.cancelTimer(); return; }
+    if (this.running) return;
+    if (!incident) {
+      // A failure notification can precede the marker's atomic replace, or its record can
+      // be invalid/absent. A later ordinary call lets the elector reconcile it under lock.
+      this.arm(Math.max(minimumAt, this.now() + GPU_RECOVERY_PUMP_FLOOR_MS));
+      return;
+    }
+    const jitter = Math.floor(Math.max(0, Math.min(1, (this.options.random ?? Math.random)())) * GPU_RECOVERY_PUMP_JITTER_MS);
+    this.arm(Math.max(this.now(), minimumAt, schedule.earliestRetryAtMs) + jitter);
+  }
+  private async fire(): Promise<void> {
+    if (this.disposed || this.options.eligibleWork() <= 0 || this.available()) return;
+    let schedule: RecoverySchedule;
+    try { schedule = this.options.readSchedule(); } catch { return; }
+    if (this.now() < schedule.earliestRetryAtMs) {
+      // Do not let a stale timer bypass another window's newly advanced deadline.
+      return;
+    }
+    await this.options.resumeEmbeddingDrains();
+  }
+  get armed(): boolean { return this.timer !== null; }
+  get nextFireAtMs(): number | null { return this.timer === null ? null : this.dueAt; }
+  async whenIdle(): Promise<void> { if (this.running) await this.running; }
+  dispose(): void { this.disposed = true; this.cancelTimer(); this.unsubscribe(); }
 }

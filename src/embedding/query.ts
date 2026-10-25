@@ -41,7 +41,7 @@ export async function queryVector(
       // Only this build's admitted bindings; an absent mode is never evidence of CPU-only configuration.
       const admitted = !!attribution && admittedBindings(mode).includes(attribution.binding);
       const vector = result.vector;
-      const space = admitted && vector ? spaceFromAttribution(attribution, vector.length) : null;
+      const space = admitted && vector ? spaceFromAttribution(attribution, vector.length, provider.modelId) : null;
       if (space && vector && vector.length === provider.dimensions && vector.every(Number.isFinite)) {
         let norm = 0;
         for (const x of vector) norm += x * x;

@@ -860,6 +860,8 @@ export interface InjectionMetadata {
   cold_start_scenario?: 'C' | null;
   /** CP-stm-085: evaluation of a usable query vector is distinct from head admission. */
   match_list_enabled?: boolean;
+  /** CP-stm-106: frozen, non-live notice after an actually failed/refused start match attempt. */
+  embedding_notice?: string;
   held_model_token_budget?: number;
   held_model_tokens?: number;
   held_model_overage?: number;

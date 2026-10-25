@@ -34,7 +34,7 @@ import { Database } from 'bun:sqlite';
 // CP-070 B-04b: Mode-3 logging is a second side-effect boundary; DB-derived types are narrowed
 // here before any log, accessibility, or counter effect.
 import { isActiveEntryType } from '../types.js';
-import { getSemanticUnavailableInfo } from '../core/embedding-health.js';
+import { withSemanticUnavailable, meaningCue } from '../embedding/visibility.js';
 
 /**
  * CP-062 C-10 / §6.13 — attach the additive `semantic_unavailable` key.
@@ -53,26 +53,8 @@ import { getSemanticUnavailableInfo } from '../core/embedding-health.js';
  * not a per-project execution claim. `sources` reports those outcomes.
  * Absent whenever the condition does not hold.
  */
-function withSemanticUnavailable<T extends object>(result: T, provider: EmbeddingProvider | null): T | { results: T; semantic_unavailable: SemanticUnavailableInfo } {
-  // Realm condition first; then (CP-stm-092 P7) this provider's start refusal, which is known at
-  // construction, so a search answered before any embed still reports it; then a local conflict.
-  const base = getSemanticUnavailableInfo()
-    ?? (provider?.startRefusal
-      ? { reason: 'broker_cannot_start' as const, scope: 'local_project' as const }
-      : provider?.localUnavailable
-        ? { reason: provider.localUnavailable.reason, scope: 'local_project' as const }
-        : provider?.startup_detail
-          ? { reason: 'broker_unavailable' as const, scope: 'local_project' as const }
-          : undefined);
-  const info = base === undefined ? undefined : { ...base,
-    ...(provider?.startup_detail ? { startup_detail: provider.startup_detail } : {}),
-    ...(provider?.setup_action ? { setup_action: provider.setup_action } : {}) };
-  if (info === undefined) return result;
-  return Array.isArray(result) ? { results: result, semantic_unavailable: info } : { ...result, semantic_unavailable: info };
-}
 import type {
   EmbeddingProvider,
-  SemanticUnavailableInfo,
   SessionContext,
   WriteInput,
   UpdateInput,
@@ -1168,12 +1150,13 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         );
         observed = result;
         // CP-stm-099 §4.4: the presented page (every row, within the output budget). Mode 3 logs the raw rows it shows.
-        page = presentSearchPage(withSemanticUnavailable(result, deps.embeddingProvider) as typeof result & Record<string, unknown>, {
+        const annotated = withSemanticUnavailable(result, deps.embeddingProvider);
+        page = presentSearchPage(annotated as typeof result & Record<string, unknown>, {
           query: typeof (args as { query?: unknown }).query === 'string' ? (args as { query: string }).query : '',
           route: observation.route, offset: searchOffset(args as unknown as SearchInput), facts: presentationFacts,
           budget: readOutputBudget(deps.resolvedConfig), fullMax: readFullTextThreshold(deps.resolvedConfig),
           searchRef: `${projectUuid}/${observationId}`,
-          noteClauses: citedCurrencyNoteClauses, // CP-stm-100 C-R2
+          noteClauses: rows => ({ ...citedCurrencyNoteClauses(rows), meaning_cue: meaningCue(annotated) }),
         });
         // The map holds local reads only, keyed by entry ID: apply it only to results read from
         // this project (local results carry the search context's project_id; remote ones their

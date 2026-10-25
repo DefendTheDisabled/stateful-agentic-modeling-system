@@ -523,7 +523,8 @@ function renderSnapshotBody(state: InjectionState, wholeTokens: number, modelTok
   const plan = state.snapshot!;
   const meta = state.metadata;
   const sections = snapshotSectionBuilders(state).map(part => ({ ...part, text: part.text() }));
-  const body = snapshotOpening(sections.filter(part => part.text).map(part => part.phrase)) + sections.map(part => part.text).join('');
+  const body = snapshotOpening(sections.filter(part => part.text).map(part => part.phrase))
+    + (meta.embedding_notice ? `\n\n${meta.embedding_notice}` : '') + sections.map(part => part.text).join('');
   // CP-stm-100 §4.2: one navigation count, the task block and the index together, charged to the firm allotment.
   const taskText = sections.find(part => part.key === 'task')!.text;
   const indexTokens = (taskText.length + sections.find(part => part.key === 'index')!.text.length) / 4;
