@@ -174,8 +174,12 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps): Promise<F
     // ─── Startup file embedding backfill (Decision 72 priority) ───
     if (deps.embeddingProvider && deps.vecAvailable) {
       const backfillEmbed = deps.embeddingProvider;
-      if (deps.schedule) deps.schedule('file-backfill', deps.backfillDelayMs ?? 500, () => runStartupFileBackfill(db, backfillEmbed, signal, true, deps.embeddingLifetime));
-      else setTimeout(() => { void runStartupFileBackfill(db, backfillEmbed, signal); }, deps.backfillDelayMs ?? 500);
+      const owned = !!deps.schedule;
+      const lifetime = owned ? deps.embeddingLifetime : undefined;
+      const schedule = deps.schedule ?? ((_kind: string, delay: number, work: () => void | Promise<unknown>) =>
+        setTimeout(() => { void work(); }, delay));
+      schedule('file-backfill', deps.backfillDelayMs ?? 500,
+        () => runStartupFileBackfill(db, backfillEmbed, signal, owned, lifetime));
     }
     return 'completed';
   } catch (err) {
