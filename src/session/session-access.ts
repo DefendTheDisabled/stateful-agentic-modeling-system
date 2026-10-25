@@ -25,7 +25,11 @@ import type {
   EmbeddingProvider,
   ResolvedProject,
 } from '../types.js';
-import { SESSION_SEARCH_RRF_K, SESSION_CONTENT_PREVIEW_LENGTH, SESSION_SEARCH_MAX_RESULTS, VEC0_MAX_K } from '../constants.js';
+import {
+  SESSION_SEARCH_RRF_K, SESSION_CONTENT_PREVIEW_LENGTH, SESSION_SEARCH_MAX_RESULTS, VEC0_MAX_K,
+  SESSION_EXCERPT_LABEL_BYTES, SESSION_EXCERPT_WINDOW_BYTES,
+} from '../constants.js';
+import { selectPassages } from '../plugin/passages.js';
 import type { SamsConfig } from '../plugin/config.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
 import { toSqliteUtcBound } from '../utils/date-bounds.js';
@@ -796,6 +800,56 @@ interface SessionFusionCandidate {
   match_type: 'keyword' | 'semantic' | 'both';
   /** Best embedding row id for metadata lookup */
   embedding_row_id: number;
+  /** CP-stm-099 Part D: the message's best FTS chunk and best vector chunk (rowid = session_message_embeddings.id);
+   *  kept for the excerpt only, never read by ranking. */
+  fts_row_id: number | null;
+  vec_row_id: number | null;
+}
+
+/** CP-stm-099 Part D (CP §3.5): the requested list position (0-based); non-finite or negative is 0, a fraction is floored. */
+export function sessionSearchOffset(params: Pick<SessionSearchParams, 'offset'>): number {
+  const raw = params.offset;
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+}
+
+/** CP-stm-099 Part D (CP §7): one passage, window 300 bytes, label 60; the pair is at most 368 bytes. */
+const SESSION_EXCERPT_OPTIONS = {
+  window: SESSION_EXCERPT_WINDOW_BYTES, maxPassages: 1, labelBytes: SESSION_EXCERPT_LABEL_BYTES,
+  totalBytes: SESSION_EXCERPT_WINDOW_BYTES + 8 + SESSION_EXCERPT_LABEL_BYTES,
+};
+
+/**
+ * CP-stm-099 Part D: the excerpt of a returned message - the passage, of its best FTS chunk and its best vector chunk,
+ * that shows the query's words, the higher gain winning and ties going to the lower chunk_index. Chunk texts are read
+ * by rowid from this (the producing) database, inside the caller's read; a chunk without a live metadata row in
+ * `chunkIndexOf` is not read. null when neither chunk shows a query word: the caller keeps the stored preview.
+ */
+function matchedExcerpt(
+  samsDb: Database, query: string, rowIds: ReadonlyArray<number | null>, chunkIndexOf: ReadonlyMap<number, number>,
+): { text: string; heading?: string } | null {
+  let best: { text: string; heading?: string; gain: number; chunk: number } | null = null;
+  const seen = new Set<number>();
+  for (const id of rowIds) {
+    if (id === null || seen.has(id)) continue;
+    seen.add(id);
+    const chunk = chunkIndexOf.get(id);
+    if (chunk === undefined) continue;
+    let content: string | undefined;
+    try {
+      content = samsDb.query<{ content: string }, [number]>('SELECT content FROM session_content_fts WHERE rowid = ?').get(id)?.content;
+    } catch {
+      content = undefined; // no FTS text: this chunk offers no excerpt
+    }
+    if (typeof content !== 'string' || content === '') continue;
+    const selection = selectPassages(content, query, SESSION_EXCERPT_OPTIONS);
+    const gain = selection.spans[0]?.gain ?? 0;
+    if (selection.basis !== 'terms' || selection.parts.length === 0 || gain <= 0) continue;
+    if (!best || gain > best.gain || (gain === best.gain && chunk < best.chunk)) {
+      best = { text: selection.parts[0].text, heading: selection.parts[0].heading, gain, chunk };
+    }
+  }
+  if (!best) return null;
+  return best.heading !== undefined ? { text: best.text, heading: best.heading } : { text: best.text };
 }
 
 /**
@@ -901,6 +955,9 @@ export async function sessionSearchDetailed(
   options?: SessionSearchScopeOptions,
 ): Promise<{ results: SessionSearchResult[]; indexScope: SessionIndexScope | null }> {
   const limit = params.limit ?? config?.session_search_max_results ?? SESSION_SEARCH_MAX_RESULTS;
+  // CP-stm-099 Part D: the page is list positions [offset, offset + limit); both arms read to that depth.
+  const offset = sessionSearchOffset(params);
+  const depth = offset + limit;
   const K = SESSION_SEARCH_RRF_K;
 
   if (!params.query || params.query.trim() === '') {
@@ -973,7 +1030,7 @@ export async function sessionSearchDetailed(
           ORDER BY rank
           LIMIT ?
         `;
-        ftsParams.push(limit * 3 + extra); // 3× overfetch (+ the elected arm's orphan margin)
+        ftsParams.push(depth * 3 + extra); // 3× overfetch of the page's depth (+ the elected arm's orphan margin)
 
         try {
           const ftsRows = samsDb.query<{
@@ -1013,7 +1070,7 @@ export async function sessionSearchDetailed(
         try {
           // CP-stm-080 C12: sqlite-vec rejects k > 4096, and the arm would silently go dark.
           // Below the limit the 3× chunk budget is unchanged.
-          const budget = limit * 3 + extra;
+          const budget = depth * 3 + extra; // CP-stm-099: of the page's depth (offset + limit)
           const k = Math.min(budget, VEC0_MAX_K);
           if (k < budget) {
             samsDebug.warn('session-access', 'vec0 KNN budget clamped to sqlite-vec limit', { budget, k });
@@ -1147,6 +1204,8 @@ export async function sessionSearchDetailed(
           rrf_score: rrfScore,
           match_type: matchType,
           embedding_row_id: meta.id,
+          fts_row_id: ftsData?.rowid ?? null,
+          vec_row_id: vecData?.rowid ?? null,
         });
       }
 
@@ -1157,13 +1216,19 @@ export async function sessionSearchDetailed(
       });
 
       // ─── Step 4: Build results ───────────────────────────────────
+      // CP-stm-099 Part D (CP §7): the page's rows; each excerpt is the passage of its best FTS or vector chunk that
+      // shows the query's words, read here inside the same snapshot. Ranking and order are unchanged.
+      const chunkIndexOf = new Map<number, number>();
+      for (const m of metaRows) chunkIndexOf.set(m.id, m.chunk_index);
       const results: SessionSearchResult[] = [];
-      for (const c of candidates.slice(0, limit)) {
+      for (const c of candidates.slice(offset, offset + limit)) {
+        const excerpt = matchedExcerpt(samsDb, params.query, [c.fts_row_id, c.vec_row_id], chunkIndexOf);
         results.push({
           session_id: c.session_id,
           message_index: c.message_index,
           role: c.role,
-          content_excerpt: c.content_preview,
+          content_excerpt: excerpt ? excerpt.text : c.content_preview,
+          ...(excerpt?.heading !== undefined ? { excerpt_heading: excerpt.heading } : {}),
           score: c.rrf_score,
           match_type: c.match_type,
         });
@@ -1278,13 +1343,18 @@ async function sessionSearchFanOut(
   federationDb: Database | null,
   config?: SamsConfig, // CP-050 (1e): session_search_max_results authority
 ): Promise<SessionSearchFanOutResult> {
+  // CP-stm-099 Part D (CP §3.5): every home returns its prefix of depth offset + limit at offset 0; the merged order
+  // is sliced, never a per-home offset.
+  const pageLimit = params.limit ?? config?.session_search_max_results ?? SESSION_SEARCH_MAX_RESULTS;
+  const pageOffset = sessionSearchOffset(params);
+  const prefix: SessionSearchParams = { ...params, offset: 0, limit: pageOffset + pageLimit };
   // Search local project with full hybrid (CP-stm-094 E4: its own admitted set)
-  const local = await sessionSearchDetailed(sessionDb, localSamsDb, embeddingProvider, params, config);
+  const local = await sessionSearchDetailed(sessionDb, localSamsDb, embeddingProvider, prefix, config);
   const localResults = local.results;
   const indexScope: Array<{ project: string } & SessionIndexScope> = [];
 
   const partial_failures: SessionSearchFanOutResult['partial_failures'] = [];
-  if (!federationDb) return { results: localResults,
+  if (!federationDb) return { results: localResults.slice(pageOffset, pageOffset + pageLimit),
     partial_failures: [{ project: '*', error: 'Federation unavailable; only this project was searched' }],
     ...(local.indexScope ? { index_scope: [{ project: '', ...local.indexScope }] } : {}) };
 
@@ -1329,7 +1399,7 @@ async function sessionSearchFanOut(
         // FTS5-only for remote projects (no semantic). H-02 fix (CP-050 audit): pass config
         // so each remote honors session_search_max_results > 20 — otherwise the per-remote
         // search truncated at the constant (20) before the final merge could recover them.
-        const remote = await sessionSearchDetailed(sessionDb, remoteDb, null, params, config);
+        const remote = await sessionSearchDetailed(sessionDb, remoteDb, null, prefix, config);
         const remoteResults = remote.results;
         if (remote.indexScope) indexScope.push({ project: project.name, ...remote.indexScope });
         // Apply cross-project score multiplier (0.75) + annotate with project name
@@ -1353,7 +1423,7 @@ async function sessionSearchFanOut(
   // Trim to the config-resolved limit. Per-project remote searches above now also receive
   // `config` (H-02 fix), so each remote honors the configured cap before this final merge.
   return {
-    results: allResults.slice(0, params.limit ?? config?.session_search_max_results ?? SESSION_SEARCH_MAX_RESULTS),
+    results: allResults.slice(pageOffset, pageOffset + pageLimit),
     partial_failures,
     ...(indexScope.length > 0 ? { index_scope: indexScope } : {}),
   };

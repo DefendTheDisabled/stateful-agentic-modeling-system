@@ -317,6 +317,9 @@ interface EntryRow {
   actor_id: string | null;
   /** CP-stm-087 A1: stored priority, read with the row (ARCHIVE → class record). */
   injection_priority?: string | null;
+  /** CP-stm-099: present on full-row reads (SELECT *); the search presenter's summary facts. */
+  compact_summary?: string | null;
+  metadata?: string | null;
 }
 
 /**
@@ -352,12 +355,54 @@ export interface SearchCallObservation {
   targets: Array<{ project_id: string; observation: SearchTargetObservation | null }>;
 }
 
+/**
+ * CP-stm-099: what the search tool's presenter needs about a returned row besides its content: the stored
+ * `compact_summary` and its source (`metadata.compact_summary_source`). Filled, keyed by entry ID (local and remote
+ * IDs are both `<uuid>:<n>`), only when a caller supplies the map; never read by ranking.
+ */
+export interface EntryPresentationFacts {
+  compact_summary: string | null;
+  summary_source: string | null;
+}
+
+/** CP-stm-099 §3.5: the requested list position (0-based); non-finite or negative is 0, a fraction is floored. */
+export function searchOffset(input: Pick<SearchInput, 'offset'>): number {
+  const raw = input.offset;
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+}
+
+function presentationFactsOf(summary: string | null | undefined, metadata: string | null | undefined): EntryPresentationFacts {
+  let source: string | null = null;
+  try {
+    const value: unknown = JSON.parse(metadata ?? '{}')?.compact_summary_source;
+    if (typeof value === 'string') source = value;
+  } catch { /* unparseable metadata: source unknown */ }
+  return { compact_summary: typeof summary === 'string' ? summary : null, summary_source: source };
+}
+
+/**
+ * CP-stm-099: read the presentation facts of B2c's returned rows, by entry ID, inside the read snapshot that read
+ * their content (metadata, L1/R0 and exact-ID rows take them from the content's own row read). A failure leaves the facts absent: the presenter
+ * then shows the entry's opening as `opening`, never fails the search.
+ */
+function readPresentationFacts(db: Database, entryIds: readonly string[], facts: Map<string, EntryPresentationFacts> | undefined): void {
+  if (!facts || entryIds.length === 0) return;
+  try {
+    for (const row of db.query<{ entry_id: string; compact_summary: string | null; metadata: string | null }, [string]>(
+      'SELECT entry_id, compact_summary, metadata FROM state_entries WHERE entry_id IN (SELECT value FROM json_each(?))',
+    ).all(JSON.stringify(entryIds))) facts.set(row.entry_id, presentationFactsOf(row.compact_summary, row.metadata));
+  } catch (error) {
+    samsDebug.warn('search', 'CP099 presentation facts unavailable', { error: error instanceof Error ? error.message : String(error) });
+  }
+}
+
 /** CP-stm-083 dispatcher: one address lookup, then each requested project's own pipeline. */
 export async function hybridSearch(
   db: Database, input: SearchInput, embeddingProvider?: EmbeddingProvider | null,
   sessionContext?: StateContext, vecAvailable?: boolean, federationDb?: Database | null,
   config?: SamsConfig, delivery?: Map<string, DeliveredEntryState>, tuning?: Partial<SearchTuning>,
   observation?: SearchCallObservation,
+  presentation?: Map<string, EntryPresentationFacts>, // CP-stm-099: trailing; filled for returned rows only when supplied
 ): Promise<SearchOutput> {
   const cc = resolveCcProfile(tuning); // The existing hook rejects invalid profiles before I/O.
   const family = resolveSearchFamily(tuning);
@@ -383,7 +428,7 @@ export async function hybridSearch(
     if (idMatch) {
       const addressed = exactIdSearch(db, `${idMatch[2]}:${idMatch[3]}`, input, projectId,
         sessionContext?.project_uuid ?? projectId, federationDb, delivery,
-        createSearchReplay(db, tuning, federationDb), tuning);
+        createSearchReplay(db, tuning, federationDb), tuning, presentation);
       if (addressed) {
         if (observation) observation.route = 'exact_id';
         return addressed;
@@ -397,7 +442,8 @@ export async function hybridSearch(
   // The plain local request preserves the home pipeline's embedding order and failure behavior.
   if (!decision.report) {
     const out = await searchStateProject(db, input, embeddingProvider, sessionContext,
-      vecAvailable, federationDb, config, delivery, tuning, observe ? { observe: observe(projectId) } : undefined);
+      vecAvailable, federationDb, config, delivery, tuning, observe || presentation
+        ? { ...(observe ? { observe: observe(projectId) } : {}), ...(presentation ? { presentation } : {}) } : undefined);
     if (observation && queryMode && observation.targets.length === 0) observation.route = 'no_word_query';
     return out;
   }
@@ -411,6 +457,8 @@ export async function hybridSearch(
   }
   let maxResults = input.max_results ?? config?.sams_search_max_results ?? 10;
   if (isNaN(maxResults) || maxResults < 1) maxResults = 10;
+  // CP-stm-099 §3.5: each home returns its prefix to depth offset + page at offset 0; the merged order is sliced.
+  const offset = searchOffset(input);
   // Query inference is call-level, outside every project's failure catch. Home readiness never disables a target.
   const queryEmbedding = queryMode && embeddingProvider
     && scope.projects.some(project => !project.home || vecAvailable !== false)
@@ -443,11 +491,11 @@ export async function hybridSearch(
       usable = !!queryEmbedding && searchVectorTableUsable(target, 'vec_state_entries', queryEmbedding.length, usable);
       const outcomes: SearchListOutcomes<StateList> = new Map();
       const sortKeys = new Map<string, string>();
-      const output = await searchStateProject(target, { ...input, max_results: maxResults }, null, context,
+      const output = await searchStateProject(target, { ...input, max_results: offset + maxResults, offset: 0 }, null, context,
         usable, federationDb, project.home ? config : undefined, project.home ? homeDelivery : undefined,
         tuning ? { ...tuning, trace: tuning.trace ? trace => { projectTraces[project.result_id] = trace; } : undefined } : undefined,
         { queryEmbedding: usable ? queryEmbedding : null, outcomes, metadataSortKeys: sortKeys,
-          ...(observe ? { observe: observe(project.result_id) } : {}) });
+          ...(observe ? { observe: observe(project.result_id) } : {}), ...(presentation ? { presentation } : {}) });
       if (queryMode && ![...outcomes.values()].some(success => success)) {
         (sources.not_searched ??= []).push(searchProjectFailure(project, 'error'));
         continue;
@@ -468,7 +516,7 @@ export async function hybridSearch(
     : (b.modified > a.modified ? 1 : b.modified < a.modified ? -1 : 0)
       || (a.row.project_id < b.row.project_id ? -1 : a.row.project_id > b.row.project_id ? 1 : 0)
       || (a.row.entry_id < b.row.entry_id ? -1 : a.row.entry_id > b.row.entry_id ? 1 : 0));
-  const results = candidates.slice(0, maxResults).map(candidate => candidate.row);
+  const results = candidates.slice(offset, offset + maxResults).map(candidate => candidate.row);
   if (delivery && homeDelivery) for (const row of results) {
     const state = homeDelivery.get(row.entry_id);
     if (state) delivery.set(row.entry_id, state);
@@ -494,6 +542,8 @@ export interface StateProjectSearchOptions {
   metadataSortKeys?: Map<string, string>;
   /** CP-stm-087 A2: receives this project's ranking observation (query routes only). */
   observe?: (observation: SearchTargetObservation | null) => void;
+  /** CP-stm-099: filled with the returned rows' presentation facts when supplied. */
+  presentation?: Map<string, EntryPresentationFacts>;
 }
 
 /** One supplied database/context, no address lookup and no federation dispatch. Acceptance seam. */
@@ -544,11 +594,13 @@ export async function searchStateProject(
   // constant default. No longer read from project_meta (config authority is in-memory).
   let maxResults = input.max_results ?? config?.sams_search_max_results ?? 10;
   if (isNaN(maxResults) || maxResults < 1) maxResults = 10;
+  // CP-stm-099 §3.5: the page holds list positions [offset, offset + maxResults); each call recomputes.
+  const offset = searchOffset(input);
   const projectId = sessionContext?.project_id ?? 'local';
   const projectUuid = sessionContext?.project_uuid ?? projectId;
   const searchStartMs = Date.now();
   if (family === 'b2c' && input.query?.trim()) {
-    return b2Search(db, input, maxResults, projectId, embeddingProvider, sessionContext, vecAvailable, federationDb,
+    return b2Search(db, input, maxResults, offset, projectId, embeddingProvider, sessionContext, vecAvailable, federationDb,
       config, delivery, tuning, options);
   }
   const replay = createSearchReplay(db, tuning, federationDb);
@@ -567,7 +619,8 @@ export async function searchStateProject(
   if (!input.query || input.query.trim() === '') {
     if (replay) detectReplayUncertainty(db, replay, '', '', null);
     const bufferedDelivery = tuning?.trace ? new Map<string, DeliveredEntryState>() : delivery;
-    const localMeta = metadataOnlySearch(db, input, maxResults, projectId, bufferedDelivery, replay, options?.metadataSortKeys);
+    const localMeta = metadataOnlySearch(db, input, maxResults, projectId, bufferedDelivery, replay, options?.metadataSortKeys,
+      offset, options?.presentation);
     countReplayContentChanges(replay, localMeta.results.map(row => row.entry_id));
     tuning?.trace?.({ max_results: maxResults, list_depth: maxResults, as_of: replay?.requestedAsOf ?? null,
       reconstruction: replay?.trace ?? null, semantic_arm_operational: false,
@@ -577,7 +630,8 @@ export async function searchStateProject(
   }
 
   // ─── Standard hybrid search pipeline ─────────────────────────
-  const overfetch = Math.max(maxResults * OVERFETCH_MULTIPLIER, tuning?.minListDepth ?? 0);
+  // CP-stm-099: list depth grows with the page's end, so deeper pages come from deeper bounded lists (disclosed, D-8).
+  const overfetch = Math.max((offset + maxResults) * OVERFETCH_MULTIPLIER, tuning?.minListDepth ?? 0);
   const currentSessionIndex = sessionContext?.session_index ?? 25;
   const currentPhase = sessionContext?.current_phase ?? null;
 
@@ -667,7 +721,7 @@ export async function searchStateProject(
       `SELECT id, entry_id, type, section, title, content, confidence, epistemic_status,
               foundational, tags, triggers, modified_at, subject_type, subject_id,
               estimated_tokens, invalid_at, injection_priority,
-              actor_type, actor_id
+              actor_type, actor_id, compact_summary, metadata
        FROM state_entries WHERE id IN (${placeholders})`
     ).all(...Array.from(candidateRowids));
     for (const r of rows) {
@@ -687,7 +741,7 @@ export async function searchStateProject(
         `SELECT id, entry_id, type, section, title, content, confidence, epistemic_status,
                 foundational, tags, triggers, modified_at, subject_type, subject_id,
                 estimated_tokens, invalid_at, injection_priority,
-                actor_type, actor_id
+                actor_type, actor_id, compact_summary, metadata
          FROM state_entries WHERE entry_id = ?`
       ).get(entryId);
       if (row) {
@@ -881,8 +935,15 @@ export async function searchStateProject(
     };
   }
 
-  // Return top N
-  const topN = scored.slice(0, maxResults);
+  // Return the page (CP-stm-099: positions [offset, offset + maxResults))
+  const topN = scored.slice(offset, offset + maxResults);
+  // CP-stm-099: the summary facts come from the same row read as the content (trigger rows read se.*).
+  if (options?.presentation) {
+    for (const c of topN) {
+      const row = rowidToEntry.get(c.rowid);
+      if (row) options.presentation.set(c.entry_id, presentationFactsOf(row.compact_summary, row.metadata));
+    }
+  }
 
   // Build results
   const results: SearchResult[] = topN.map(c => {
@@ -935,7 +996,7 @@ export async function searchStateProject(
     family: family === 'l1' ? 'l1' : 'r0f', path: 'lists', fallback: null, coverage_store: null,
     tokenized_rows: null, pending_rows: null, tokenize_ms: null, total_matches: totalMatches,
     page: topN.map((c, index) => ({
-      entry_id: c.entry_id, rank: index + 1, final_score: c.finalScore, cosine: c.cosine_sim, coverage: null,
+      entry_id: c.entry_id, rank: offset + index + 1, final_score: c.finalScore, cosine: c.cosine_sim, coverage: null,
       word_rank: c.fts_rank, meaning_rank: c.vec_rank, physical_word: c.fts_rank !== null ? true : null,
       physical_vector: c.vec_rank !== null ? true : null, trigger: c.trigger_match,
     })),
@@ -986,7 +1047,7 @@ function projectedRowsCoverage(query: string, population: readonly EntryRow[], r
  * failure takes the frozen L1 fallback, with the SAME vector and no partial outcome.
  */
 async function b2Search(
-  db: Database, input: SearchInput, maxResults: number, projectId: string,
+  db: Database, input: SearchInput, maxResults: number, offset: number, projectId: string,
   embeddingProvider: EmbeddingProvider | null | undefined, sessionContext: StateContext | undefined,
   vecAvailable: boolean | undefined, federationDb: Database | null | undefined, config: SamsConfig | undefined,
   delivery: Map<string, DeliveredEntryState> | undefined, tuning: Partial<SearchTuning> | undefined,
@@ -1109,7 +1170,7 @@ async function b2Search(
         return { row, entry, cosine, keyword, trigger, ftsRank, vecRank, wordRank, covered: coveredValue, score, effConf, statusMult, typeBoost, admitted };
       }
       const scored = all.filter(value => value.admitted).sort((a, b) => b.score.final - a.score.final || evidenceTie(a.row, b.row));
-      const top = scored.slice(0, maxResults);
+      const top = scored.slice(offset, offset + maxResults); // CP-stm-099: the page; only it is hydrated
       // Page hydration by physical id, emitted in ranked order (narrow rows carry no body).
       const bodies = new Map<number, { title: string | null; content: string }>();
       if (replay) for (const { row } of top) bodies.set(row.id, { title: row.title, content: row.content });
@@ -1120,6 +1181,11 @@ async function b2Search(
           if (bodies.has(body.id)) throw new Error(`CP087 page hydration: duplicate row ${body.id}`);
           bodies.set(body.id, { title: body.title, content: body.content });
         }
+      }
+      // CP-stm-099: the page's summaries, in this same snapshot (replay rows carry their own columns).
+      if (options?.presentation) {
+        if (replay) for (const { row } of top) options.presentation.set(row.entry_id, presentationFactsOf(row.compact_summary, row.metadata));
+        else readPresentationFacts(db, top.map(({ row }) => row.entry_id), options.presentation);
       }
       const resultDelivery = new Map<string, DeliveredEntryState>();
       const results: SearchResult[] = top.map(({ row, cosine, keyword, trigger, score, effConf, statusMult, typeBoost }) => {
@@ -1150,7 +1216,7 @@ async function b2Search(
         family: 'b2c', path: replay ? 'replay' : covered.path, fallback: null, coverage_store: store,
         tokenized_rows: covered.tokenizedRows, pending_rows: covered.pendingRows, tokenize_ms: covered.tokenizeMs,
         total_matches: scored.length,
-        page: top.map((value, index) => ({ entry_id: value.row.entry_id, rank: index + 1, final_score: value.score.final,
+        page: top.map((value, index) => ({ entry_id: value.row.entry_id, rank: offset + index + 1, final_score: value.score.final,
           cosine: value.cosine, coverage: value.covered, word_rank: value.ftsRank, meaning_rank: value.vecRank,
           physical_word: value.keyword, physical_vector: evidence.physicalVectors ? evidence.physicalVectors.has(value.row.id) : null,
           trigger: value.trigger })),
@@ -1223,6 +1289,7 @@ function exactIdSearch(
   db: Database, endpointId: string, input: SearchInput, projectId: string, projectUuid: string,
   federationDb: Database | null | undefined, delivery: Map<string, DeliveredEntryState> | undefined,
   replay: SearchReplay | undefined, tuning: Partial<SearchTuning> | undefined,
+  presentation?: Map<string, EntryPresentationFacts>,
 ): SearchOutput | null {
   const endpoint = resolveActiveStateEndpoint(db, endpointId, federationDb);
   if (!endpoint) return null;
@@ -1256,6 +1323,7 @@ function exactIdSearch(
         excluded_invalid_vector_count: null, candidates: [] });
     }
     if (endpoint.project_id === null) delivery?.set(row.entry_id, { epistemic_status: row.epistemic_status, invalid_at: row.invalid_at });
+    presentation?.set(row.entry_id, presentationFactsOf(row.compact_summary, row.metadata)); // CP-stm-099
     return { results: [withResultLabels(result, row.epistemic_status, row.invalid_at, row.injection_priority)], total_matches: 1 };
   } catch (err) {
     // The constructor can fail before remoteDb is assigned. Endpoint identity, not
@@ -1375,6 +1443,9 @@ interface MetadataRow {
   estimated_tokens: number | null;
   invalid_at: string | null;
   injection_priority: string | null;
+  /** CP-stm-099: read with the content, for the search presenter. */
+  compact_summary: string | null;
+  metadata: string | null;
 }
 
 /**
@@ -1392,6 +1463,8 @@ function metadataOnlySearch(
   delivery?: Map<string, DeliveredEntryState>, // CP-stm-078: passed by the local call only
   replay?: SearchReplay,
   sortKeys?: Map<string, string>,
+  offset = 0, // CP-stm-099: list position of the page's first row
+  presentation?: Map<string, EntryPresentationFacts>,
 ): SearchOutput {
   // The same active/validity/request predicates govern the count and returned rows.
   const filter = entryFilterSql(input, replay);
@@ -1409,16 +1482,18 @@ function metadataOnlySearch(
     `SELECT se.id, se.entry_id, se.type, se.section, se.title, se.content,
             se.confidence, se.epistemic_status, se.foundational,
             se.tags, se.modified_at, se.subject_type, se.subject_id,
-            se.estimated_tokens, se.invalid_at, se.injection_priority
+            se.estimated_tokens, se.invalid_at, se.injection_priority,
+            se.compact_summary, se.metadata
      FROM state_entries se ${whereClause}
      ORDER BY se.modified_at DESC, se.entry_id ASC
-     LIMIT ?`
-  ).all(...params, maxResults);
+     LIMIT ? OFFSET ?`
+  ).all(...params, maxResults, offset);
 
   // Build results — score, highlight, scoring_breakdown ABSENT (not null)
   // CP-070 B-04: runtime narrowing of the DB-derived type, in addition to the SQL predicate.
   const active = entries.filter(entry => activeReplayType(entry, replay));
   for (const entry of active) sortKeys?.set(entry.entry_id, entry.modified_at);
+  for (const entry of active) presentation?.set(entry.entry_id, presentationFactsOf(entry.compact_summary, entry.metadata)); // CP-stm-099
   if (delivery) {
     for (const entry of active) delivery.set(entry.entry_id, { epistemic_status: entry.epistemic_status, invalid_at: entry.invalid_at });
   }

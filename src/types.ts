@@ -860,6 +860,8 @@ export interface SearchInput {
   include_archived?: boolean;
   since?: string;
   max_results?: number;
+  /** CP-stm-099: list position of the page's first result (0-based; default 0). Ignored by an entry-ID lookup. */
+  offset?: number;
   cross_project?: boolean;
   project_group?: string;
   include_scoring?: boolean;
@@ -1772,6 +1774,8 @@ export interface SessionSearchParams {
   limit?: number;
   /** Project filter: name, path, UUID, or 'all'. Defaults to current project. (CP-037) */
   project?: string;
+  /** CP-stm-099 Part D: list position of the page's first result (0-based; default 0). */
+  offset?: number;
 }
 
 /** Single result from session_search */
@@ -1784,7 +1788,11 @@ export interface SessionSearchResult {
    *  NOT an OpenCode message UUID. */
   message_index: number;
   role: string;
+  /** CP-stm-099 Part D: the passage of the matched chunk that shows the query's words (marks `… ` / ` …` where it is cut),
+   *  or, when neither retained chunk shows one, the chunk's stored preview. */
   content_excerpt: string;
+  /** CP-stm-099 Part D: the section label (heading) of the passage in content_excerpt, when it has one. */
+  excerpt_heading?: string;
   score: number;
   match_type: 'keyword' | 'semantic' | 'both';
   /** Project name for cross-project disambiguation (CP-037) */

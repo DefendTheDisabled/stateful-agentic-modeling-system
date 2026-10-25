@@ -370,6 +370,31 @@ export const SEARCH_COVERAGE_DEFAULT_MAX_ROWS = 5000;
 /** CP-stm-087 A2: retained search/fetch observation payload review point (logical UTF-8 bytes). */
 export const SEARCH_OBSERVATION_REVIEW_BYTES = 1024 * 1024 * 1024;
 
+/**
+ * CP-stm-099 (read tools deliver within the host output budget). The host keeps a tool result's whole lines while
+ * they fit 2,000 lines (and `tool_output.max_bytes`, default 51,200; SAMS's byte budget is the
+ * `read_output_max_bytes` setting). Every returned read-tool text has at most this many lines, header included.
+ */
+export const READ_OUTPUT_MAX_LINES = 2000;
+/** CP-stm-099: default of the `read_output_max_bytes` setting (most UTF-8 bytes one native read-tool call returns). */
+export const READ_OUTPUT_MAX_BYTES_DEFAULT = 49152;
+/** CP-stm-099: default of the `read_full_text_max_bytes` setting (search entries up to this size are shown whole). */
+export const READ_FULL_TEXT_MAX_BYTES_DEFAULT = 16384;
+/** CP-stm-099: most UTF-8 bytes of a search passage's section label (H). */
+export const PASSAGE_LABEL_BYTES = 80;
+/** CP-stm-099: most UTF-8 bytes of one search passage's span (W). */
+export const SEARCH_PASSAGE_WINDOW_BYTES = 600;
+/** CP-stm-099: most passages on a search passage row (K). */
+export const SEARCH_PASSAGES_PER_ROW = 3;
+/** CP-stm-099: most UTF-8 bytes of a passage row's passages, labels included (P). */
+export const SEARCH_PASSAGE_ROW_BYTES = 2000;
+/** CP-stm-099: most UTF-8 bytes of a partial row's `opening` (shown when it has no summary). */
+export const SEARCH_EXCERPT_BYTES = 300;
+/** CP-stm-099 Part D: most UTF-8 bytes of a session-search excerpt's span (W). */
+export const SESSION_EXCERPT_WINDOW_BYTES = 300;
+/** CP-stm-099 Part D: most UTF-8 bytes of a session-search excerpt's section label (H). */
+export const SESSION_EXCERPT_LABEL_BYTES = 60;
+
 /** Token budget for available-state index (§5.5) */
 export const INDEX_TOKEN_BUDGET = 8000;
 

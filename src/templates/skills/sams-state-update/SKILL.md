@@ -4,7 +4,7 @@ description: "Recognize and synthesize state-worthy understanding for persistenc
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Principal-Opus 2026-10-21T14:42-05:00 — CP-stm-098: maintenance by default runs without a per-operation approval prompt; directors task state-manager with evidence; corrections it cannot justify or that would cross a user decision go to the user.
+Edited by: Partner-Opus 2026-10-24T19:28-05:00 — Build N composition: CP-stm-098 (maintenance by default runs without a per-operation approval prompt; directors task state-manager with evidence; corrections it cannot justify or that would cross a user decision go to the user); CP-stm-099 (a rating of an entry found by search gives that page's search_ref and who used the entry, in the reason).
 
 ## Purpose
 
@@ -302,6 +302,8 @@ them to be corrected (updated, superseded or marked disputed); a low score alone
 not correct the entry. Failed pulls, and entries that simply did not help, stay unrated.
 
 Per rating: `entry_id`, `useful_score` (0.0–1.0), `retrieval_mode` (one of: `context`, `activation`, `search`, `direct_get`). Optional: `reason` (recommended for scores below 0.3; give it whenever the score is below 0.1, since state-manager's check of the entry starts from it).
+
+For an entry found on a `sams_search` page, add to the `reason` that page's `search_ref` and who used the entry — you, or the subagent whose use you relay (its session ID and agent) — so the rating can be traced to the search that supplied it. Leave them out when you do not have them; the rating stands either way.
 
 ---
 

@@ -10,7 +10,15 @@
  */
 import type { Database } from 'bun:sqlite';
 
-export const SEARCH_OBSERVATION_PAYLOAD_VERSION = 1;
+/**
+ * Payload version written in each event's own `payload_version` column, which is authoritative per event.
+ * 1: CP-stm-087 A2. 2 (CP-stm-099): search events add the effective offset, absolute ranks (offset + position),
+ * each row's displayed form and bytes, the returned `next_offset`, the presentation facts and the pre-drawn
+ * observation ID returned as `search_ref`; fetch events add `output_part` and positional `in_part`; both store
+ * `host_call_id` when the host supplies it. The meta singleton's `payload_version` is written once, at table creation
+ * (INSERT OR IGNORE below), and keeps meaning "version at creation"; no historical payload is migrated.
+ */
+export const SEARCH_OBSERVATION_PAYLOAD_VERSION = 2;
 export const SEARCH_OBSERVATION_SIZE_ESTIMATE = 'design §3: 4–8 KiB/search at N≈8, excluding fetch, SQLite page/index overhead and backup copies';
 
 const DDL = [

@@ -243,7 +243,7 @@ describe('CP-070: definition-handler type validation and scaffold preservation',
 describe('CP-stm-080 Phase 1: sams_search definition and handler', () => {
   const PUBLISHED_PROPERTIES: Record<string, string> = {
     query: 'string', type: 'string', section: 'string', subject_type: 'string', subject_id: 'string',
-    epistemic_status: 'array', include_archived: 'boolean', since: 'string', max_results: 'integer',
+    epistemic_status: 'array', include_archived: 'boolean', since: 'string', max_results: 'integer', offset: 'integer',
     cross_project: 'boolean', project_group: 'string', project_ids: 'array', include_scoring: 'boolean',
     actor_type: 'string', actor_id: 'string', confidence_min: 'number', tags: 'array',
   };
@@ -261,7 +261,9 @@ describe('CP-stm-080 Phase 1: sams_search definition and handler', () => {
     }).find(tool => tool.name === 'sams_search')!;
     return { provider, definition };
   }
-  test('the published schema keeps the same 17 properties and types, none required', () => {
+  // CP-stm-099 (Partner-Opus 2026-10-24): sams_search gains the `offset` argument, and every page carries page,
+  // next_offset and search_ref beside results and total_matches (CP §3.5, §4.5); rows, order and counts are unchanged.
+  test('the published schema keeps the same 17 properties and types plus offset, none required', () => {
     const schema = searchDefinition().definition.inputSchema as unknown as {
       type: string; properties: Record<string, { type: string }>; required: string[];
     };
@@ -278,11 +280,11 @@ describe('CP-stm-080 Phase 1: sams_search definition and handler', () => {
     const found = await definition.handler({ query, max_results: 5 }) as SearchOutput;
     expect(provider.embedQueryCalls).toEqual([query]);
     expect(found.results.length).toBeGreaterThan(0);
-    expect(Object.keys(found).sort()).toEqual(['results', 'total_matches']);
+    expect(Object.keys(found).sort()).toEqual(['next_offset', 'page', 'results', 'search_ref', 'total_matches']);
     const metadata = await definition.handler({ type: 'constraint', max_results: 5 }) as SearchOutput;
     expect(provider.embedQueryCalls).toEqual([query]);
     expect(metadata.results.length).toBeGreaterThan(0);
-    expect(Object.keys(metadata).sort()).toEqual(['results', 'total_matches']);
+    expect(Object.keys(metadata).sort()).toEqual(['next_offset', 'page', 'results', 'search_ref', 'total_matches']);
   });
   test('the handler still threads resolvedConfig, the seventh hybridSearch argument', async () => {
     const { definition } = searchDefinition({ resolvedConfig: { ...CONFIG_DEFAULTS, sams_search_max_results: 1 } });

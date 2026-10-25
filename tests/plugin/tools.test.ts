@@ -147,7 +147,7 @@ describe('createOpenCodeTools', () => {
     );
     expect(Object.keys(tools.sams_search.args)).toEqual([
       'query', 'type', 'section', 'subject_type', 'subject_id', 'epistemic_status', 'include_archived',
-      'since', 'max_results', 'cross_project', 'project_group', 'project_ids', 'include_scoring',
+      'since', 'max_results', 'offset', 'cross_project', 'project_group', 'project_ids', 'include_scoring', // CP-stm-099: offset
       'actor_type', 'actor_id', 'confidence_min', 'tags',
     ]);
 
@@ -938,8 +938,8 @@ describe('Tool Execute Integration Tests', () => {
         mockCtx,
       );
       const parsed = JSON.parse(result);
-      // No FTS data populated → empty results, but must not throw
-      expect(Array.isArray(parsed)).toBe(true);
+      // No FTS data populated → empty results, but must not throw (CP-stm-099 Part D: always an object)
+      expect(Array.isArray(parsed.results)).toBe(true);
     });
 
     test('handles empty query gracefully', async () => {
@@ -948,8 +948,7 @@ describe('Tool Execute Integration Tests', () => {
         mockCtx,
       );
       const parsed = JSON.parse(result);
-      expect(Array.isArray(parsed)).toBe(true);
-      expect(parsed.length).toBe(0);
+      expect(parsed).toEqual({ page: 'no matching results', next_offset: null, results: [] }); // CP-stm-099 Part D
     });
 
     test('T-10: direct raw execute refuses undeclared stale context_window', async () => {
@@ -962,7 +961,7 @@ describe('Tool Execute Integration Tests', () => {
         mockCtx,
       );
       expect(JSON.parse(staleExtra).code).toBe('UNKNOWN_PARAMETER');
-      expect(JSON.parse(baseline)).toEqual([]);
+      expect(JSON.parse(baseline)).toEqual({ page: 'no matching results', next_offset: null, results: [] }); // CP-stm-099 Part D
     });
   });
 
@@ -1703,17 +1702,19 @@ describe('CP-stm-080 Phase 1: sams_search tool wrapper', () => {
     return JSON.parse(await wrapped.sams_search.execute(args as never, ctx));
   }
   const shapeOf = (payload: object): string[] => Object.keys(payload).filter(key => key !== 'semantic_unavailable').sort();
+  // CP-stm-099 (Partner-Opus 2026-10-24): sams_search gains the `offset` argument, and every page carries page,
+  // next_offset and search_ref beside results and total_matches (CP §3.5, §4.5); rows, order and counts are unchanged.
   test('the tool embeds the query as written and returns exactly results and total_matches', async () => {
     const query = 'depositions schedule';
     const before = provider.embedQueryCalls.length;
     const found = await search({ query, max_results: 5 });
     expect(provider.embedQueryCalls.slice(before)).toEqual([query]);
     expect(found.results.length).toBeGreaterThan(0);
-    expect(shapeOf(found)).toEqual(['results', 'total_matches']);
+    expect(shapeOf(found)).toEqual(['next_offset', 'page', 'results', 'search_ref', 'total_matches']);
     const metadata = await search({ type: 'constraint', max_results: 5 });
     expect(provider.embedQueryCalls.length).toBe(before + 1);
     expect(metadata.results.length).toBeGreaterThan(0);
-    expect(shapeOf(metadata)).toEqual(['results', 'total_matches']);
+    expect(shapeOf(metadata)).toEqual(['next_offset', 'page', 'results', 'search_ref', 'total_matches']);
   });
   test('with include_scoring the filter inputs reach the JSON as null / boolean / boolean; without it there is no breakdown', async () => {
     const scored = await search({ query: 'depositions', include_scoring: true, max_results: 5 });
@@ -1879,7 +1880,7 @@ describe('CP-stm-080 Part B: scoped file, session and state searches through the
 
   toolVectorTest('sams_search: a section-filtered call returns its in-section semantic target in the unchanged output shape', async () => {
     const parsed = JSON.parse(await healthyTools().sams_search.execute({ query: QUERY, section: 'cp080-target' } as never, ctx));
-    expect(shapeOf(parsed)).toEqual(['results', 'total_matches']);
+    expect(shapeOf(parsed)).toEqual(['next_offset', 'page', 'results', 'search_ref', 'total_matches']); // CP-stm-099 page members
     expect(parsed.results.map((row: any) => row.entry_id)).toEqual(['cp080-section-target']);
     expect(parsed.results[0]).toMatchObject({ project_id: 'test-project', section: 'cp080-target' });
     const unscoped = JSON.parse(await healthyTools().sams_search.execute({ query: QUERY } as never, ctx));
