@@ -14,6 +14,7 @@ import type { EmbeddingProvider, QueryEmbeddingMiss } from '../../src/types.js';
 import { enterUnavailable, getEmbeddingAvailability, resetEmbeddingHealthForTests } from '../../src/core/embedding-health.js';
 import * as operational from '../../src/core/embedding-operational-log.js';
 import { fixture, seed, vector } from '../fixtures/cp084.js';
+import { initialGenerations, writeGenerations } from '../../src/embedding/broker/failure-record.js';
 
 const T = '2026-10-25T09:00:00.000Z';
 const opened: Database[] = [], lines: string[] = [];
@@ -79,6 +80,7 @@ test('G-START caught inference exception is visible locally rather than silently
 test('G-START recovering/needs-attention notices are frozen at selection and point to current status', async () => {
   for (const failures of [1, 4]) {
     resetEmbeddingHealthForTests(); const root = mkdtempSync(join(tmpdir(), 'cp106-start-gpu-')), now = Date.now();
+    writeGenerations(root, { ...initialGenerations(), generationsOpened: failures, generationsClosed: failures });
     writeFileSync(join(root, 'gpu-recovery'), JSON.stringify({ schema: 'sams.broker.gpu-recovery/1', consecutiveFailures: failures,
       incidentStartedAtMs: now - 900_000, lastFailureAtMs: now - 1_000, countedGeneration: failures,
       nextAttemptAtMs: now + 30_000, bootEpochMs: now - uptime() * 1_000 }), { mode: 0o600 });

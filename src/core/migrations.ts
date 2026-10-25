@@ -885,7 +885,9 @@ export function applyVectorProvenanceMigration(db: Database): void {
     const source = VECTOR_SOURCES[table];
     db.query('INSERT OR IGNORE INTO vector_table_spaces(vec_table,space_id) VALUES (?,NULL)').run(table);
     const counts = db.query<{ execution_binding: string; count: number }, [string]>(`
-      SELECT execution_binding,count(*) AS count FROM vector_attribution WHERE vec_table=? GROUP BY execution_binding`).all(table);
+      SELECT a.execution_binding,count(*) AS count FROM vector_attribution a
+      JOIN ${source.table} s ON s.id=a.vec_rowid AND s.embedding_status='complete'
+      WHERE a.vec_table=? GROUP BY a.execution_binding`).all(table);
     const homogeneous = counts.length === 1 && counts[0].count > 0
       ? known.find(item => item.binding === counts[0].execution_binding) : undefined;
     const fallback = homogeneous?.space.spaceId ?? UNKNOWN_LEGACY_SPACE_ID;

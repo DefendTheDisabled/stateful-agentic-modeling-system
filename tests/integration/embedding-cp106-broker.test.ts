@@ -19,6 +19,10 @@ import { PROOF_DOMAIN_SERVER, PROTOCOL_VERSION, computeProof, encodeHandshakeSer
   encodeFailureHeader } from '../../src/embedding/broker/protocol.js';
 import * as embeddingModule from '../../src/write/embedding.js';
 import { getEmbeddingRealmGuard } from '../../src/write/embedding-process-guard.js';
+import { getEmbeddingAvailability, resetEmbeddingHealthForTests } from '../../src/core/embedding-health.js';
+import { withSemanticUnavailable } from '../../src/embedding/visibility.js';
+import { hybridSearch } from '../../src/read/search.js';
+import { writerDb, seedState } from '../fixtures/cp106-writer-fixture.js';
 
 const { initialGenerations, readGenerations, writeGenerations, writeSupervisorExit, readSupervisorExit, writeToken, writeEndpoint } = failureRecord;
 const advanceGpuRecovery = feature<typeof failureRecord.advanceGpuRecovery>(failureRecord, 'advanceGpuRecovery');
@@ -132,6 +136,7 @@ describe('CP106 G-SCHED — real election and durable boundaries', () => {
     const idle = advanceGpuRecovery(record, r.now(), r.boot, { generationsOpened: 9, servedStable: false });
     expect(idle.consecutiveFailures).toBe(9);
     writeGpuRecovery(r.dir, idle);
+    writeGenerations(r.dir, { ...initialGenerations(), generationsOpened: 9, generationsClosed: 9 });
     expect(loadGpuRecoverySnapshot(r.dir, { nowMs: r.now(), bootEpochMs: r.boot }).state).toBe('needs_attention');
     const reboot = advanceGpuRecovery(record, r.now(), r.boot + 120_001, { generationsOpened: 10 });
     expect(reboot.consecutiveFailures).toBe(1);
@@ -326,7 +331,7 @@ function memoryPeer(name: string, options: { delay?: number; refused?: boolean; 
       } }); return a as never;
     } });
   clients.push(client);
-  return { client, failures, requests: () => requests, flights: () => flights, providers: createBrokerProviders(client, seam) };
+  return { client, seam, failures, requests: () => requests, flights: () => flights, providers: createBrokerProviders(client, seam) };
 }
 describe('CP106 query attribution and abandonment (real client/protocol, in-memory transport)', () => {
   test('observed metadata: shared facades cache only real successful results, never READY or a failed call', async () => {
@@ -399,6 +404,19 @@ describe('CP106 query attribution and abandonment (real client/protocol, in-memo
     const r = memoryPeer(reason, { answer: reason });
     const result = await r.providers.foreground.embedQueryAttributed('raw');
     expect(result.miss).toBe(reason); expect(result.attribution).toBeNull(); expect(r.failures).toEqual([reason]);
+  });
+  for (const reason of ['timeout', 'queue_full'] as const) test(`U3 S4 row 8: real ${reason} response carries per-call loss and episode in the same search output`, async () => {
+    resetEmbeddingHealthForTests();
+    const r = memoryPeer(`output-${reason}`, { answer: reason }), db = writerDb(); seedState(db, 'search specimen');
+    const mirror = new BrokerRealmMirror(r.seam), provider = new BrokerEmbeddingProvider(r.client, 'foreground', mirror);
+    try {
+      const raw = await hybridSearch(db, { query: 'specimen' }, provider,
+        { project_id: 'cp106', project_uuid: 'c1060000-0000-4000-8000-000000000001', session_index: 1, current_phase: null }, true, null);
+      const out = withSemanticUnavailable(raw, provider);
+      expect(out.meaning_skipped).toMatchObject({ reason: 'query_embedding_missed', detail: reason });
+      expect(out.semantic_unavailable).toMatchObject({ reason: 'broker_unavailable' });
+      expect(r.failures).toEqual([reason]); expect(getEmbeddingAvailability().available).toBe(false);
+    } finally { mirror.detach(); db.close(); resetEmbeddingHealthForTests(); }
   });
   test('batch partitions keep SAME-CALL manifests; legacy provider without attributed capability supplies null', async () => {
     let calls = 0;

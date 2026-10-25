@@ -140,7 +140,7 @@ function vectorStatusSnapshot(db: Database, provider: EmbeddingProvider | null, 
     const raw = JSON.parse(meta.get('vector_job_completed_at') ?? 'null');
     if (raw && typeof raw.at === 'string' && Number.isFinite(Date.parse(raw.at))) {
       completed = { at: localOffsetTime(raw.at) };
-      for (const key of ['refreshed', 'checkedCohorts', 'retiredLegacy']) if (Number.isSafeInteger(raw[key]) && raw[key] >= 0) completed[key] = raw[key];
+      for (const key of ['refreshed', 'checkedCohorts', 'retiredLegacy', 'unreadableSampleRows']) if (Number.isSafeInteger(raw[key]) && raw[key] >= 0) completed[key] = raw[key];
     }
   } catch { /* not a completion receipt */ }
   const work = mode ? vectorCurrencyJobWork(reader, mode, observed?.spaceId) : null;

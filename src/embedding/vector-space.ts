@@ -45,6 +45,8 @@ export const VECTOR_REASON_PHRASES: Readonly<Record<MeaningSkipReason, string>> 
   query_embedding_missed: 'meaning search was unavailable for this query only; search again before concluding something is absent',
 });
 
+// Incumbent webgpu/fp16 is grandfathered by production provenance, not a new
+// G-PARITY-BATCH pass (accepted CP106 verification plan row 12; new bindings: Gate 1).
 const BINDINGS = Object.freeze({
   'webgpu/fp16': { mode: 'gpu', precision: 'fp16', weights: 'model_fp16.onnx' },
   'cpu/q8': { mode: 'cpu_only', precision: 'q8', weights: 'model_quantized.onnx' },

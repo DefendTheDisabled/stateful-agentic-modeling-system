@@ -88,6 +88,31 @@ function verdict(db: Database, table = 'vec_project_files', cohort = UNKNOWN) {
 }
 
 describe('CP106 conditional audit and synchronous-disposal boundaries', () => {
+  test('U3 S2: unreadable sampled session is isolated; later cohort and completion audit continue', async () => {
+    const { c, v } = contract(); const db = fixture(), provider = new Provider();
+    const bad = session(db, 'missing FTS'), good = session(db, 'healthy cohort');
+    legacy(db, 'vec_session_messages', bad);
+    const known = v.legacySpaceForBinding(GPU.binding)!;
+    legacy(db, 'vec_session_messages', good, { cohort: known.spaceId, binding: GPU.binding });
+    db.query('DELETE FROM session_content_fts WHERE rowid=?').run(bad);
+    const stale = state(db, 'stale produced'); produced(db, stale, 'stale produced');
+    db.query("UPDATE vector_provenance SET input_sha256='not-current' WHERE vec_table='vec_state_entries'").run();
+    const result = await c.runVectorCurrencyJob(db, provider, { yield: noYield });
+    expect(result).toMatchObject({ done: true, unreadableSampleRows: 1, failed: 0 });
+    expect(verdict(db, 'vec_session_messages', known.spaceId)?.verdict).toBe('admitted');
+    expect(row(db, stale).embedding_status).toBe('pending');
+    expect(provenance(db, 'vec_session_messages', bad)).toBeNull();
+    expect(db.query<{ embedding_status: string }, [number]>('SELECT embedding_status FROM session_message_embeddings WHERE id=?').get(bad)?.embedding_status).toBe('pending');
+    expect(JSON.parse(db.query<{ value: string }, []>("SELECT value FROM project_meta WHERE key='vector_job_completed_at'").get()!.value).unreadableSampleRows).toBe(1);
+    expect(provider.batchCalls.flat()).toContain('healthy cohort');
+  });
+  test('U3 S3: same-binding receipt distinguishes recorded and inferred rows', async () => {
+    const { c, v } = contract(); const db = fixture(), provider = new Provider(), known = v.legacySpaceForBinding(GPU.binding)!;
+    legacy(db, 'vec_project_files', file(db, 'recorded'), { cohort: known.spaceId, binding: GPU.binding });
+    legacy(db, 'vec_project_files', file(db, 'inferred'), { cohort: known.spaceId });
+    expect((await c.runVectorCurrencyJob(db, provider, { yield: noYield })).done).toBe(true);
+    expect(JSON.parse(verdict(db, 'vec_project_files', known.spaceId).basis)).toMatchObject({ basis: 'binding', recordedBindingRows: 1, inferredBindingRows: 1 });
+  });
   test('stale produced and complete-without-provenance quarantine, while current control and primary text survive', async () => {
     const { c } = contract(); const db = fixture(), stale = state(db, 'stale input'), missing = state(db, 'missing'), good = state(db, 'good');
     for (const [id, text] of [[stale, 'stale input'], [missing, 'missing'], [good, 'good']] as const) produced(db, id, text);
@@ -208,6 +233,19 @@ describe('CP106 one-time state refresh, counters and resumability', () => {
     if (race === 'source-change') expect(row(db, id).content).toBe('new input');
     if (race === 'new-producer') expect(provenance(db, 'vec_state_entries', id).basis).toBe('produced');
     if (race === 'retire') expect(provenance(db, 'vec_state_entries', id).basis).toBe('legacy');
+  });
+  test('U3 S4 row 9: state edited during inference reaches source_changed even if legacy PID survives', async () => {
+    for (const changed of [false, true]) {
+      const { c } = contract(), db = fixture(), id = state(db, 'old input'), p = new Provider();
+      legacy(db, 'vec_state_entries', id);
+      // Keep the exact PID to exercise the store guard, not only the job's earlier PID guard.
+      db.exec('DROP TRIGGER vp_state_content');
+      p.beforeReturn = kind => { if (kind === 'batch' && changed) db.query("UPDATE state_entries SET content='new input' WHERE id=?").run(id); };
+      const result = await c.runVectorCurrencyJob(db, p, { yield: noYield, maxBatches: 1 });
+      expect(result.refreshed).toBe(changed ? 0 : 1); expect(result.skipped).toBe(changed ? 1 : 0);
+      expect(row(db, id).content).toBe(changed ? 'new input' : 'old input');
+      expect(provenance(db, 'vec_state_entries', id).basis).toBe(changed ? 'legacy' : 'produced');
+    }
   });
 
   test('first embedding failure leaves old status/vector unchanged, then resumes with committed cumulative counts', async () => {

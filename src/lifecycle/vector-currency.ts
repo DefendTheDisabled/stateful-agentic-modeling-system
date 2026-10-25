@@ -213,6 +213,7 @@ function providerMode(provider: EmbeddingProvider): VectorMode {
 
 export interface VectorJobResult {
   refreshed: number; skipped: number; failed: number; checkedCohorts: number; refusedCohorts: number;
+  unreadableSampleRows: number;
   currentLegacy: number; retiredLegacy: number; remainingCohorts: number; done: boolean; interrupted: boolean;
   audits: Partial<Record<VectorTable, CurrencyAuditResult>>;
 }
@@ -259,7 +260,7 @@ function countWork(db: Database, kind: string, n = 1): void {
 /** Runs only for the opened home project. Call again after interruption/no-progress; no lease needed. */
 export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProvider,
   options: VectorJobOptions = {}): Promise<VectorJobResult> {
-  const result: VectorJobResult = { refreshed: 0, skipped: 0, failed: 0, checkedCohorts: 0, refusedCohorts: 0,
+  const result: VectorJobResult = { refreshed: 0, skipped: 0, failed: 0, checkedCohorts: 0, refusedCohorts: 0, unreadableSampleRows: 0,
     currentLegacy: 0, retiredLegacy: 0, remainingCohorts: 0, done: false, interrupted: false, audits: {} };
   const stopped = () => { if (!options.signal?.aborted) return false; result.interrupted = true; return true; };
   if (stopped() || !vectorProvenanceAvailable(db)) return result;
@@ -341,10 +342,17 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
           WHERE v.vec_table=p.vec_table AND v.legacy_space_id=p.space_id AND v.space_id=?)`).all(table, currentSpace.spaceId);
       for (const { space_id: cohort } of cohorts) {
         if (stopped()) return result;
+        const bindingRows = () => db.query<{ recordedBindingRows: number; inferredBindingRows: number; unattributedRows: number }, [string, string]>(`
+          SELECT count(p.execution_binding) AS recordedBindingRows,
+            count(CASE WHEN p.execution_binding IS NULL AND s.kind='legacy-known' THEN 1 END) AS inferredBindingRows,
+            count(CASE WHEN p.execution_binding IS NULL AND s.kind!='legacy-known' THEN 1 END) AS unattributedRows
+          FROM vector_provenance p JOIN vector_spaces s ON s.space_id=p.space_id
+          WHERE p.vec_table=? AND p.space_id=? AND p.basis='legacy'`).get(table, cohort)!;
         const incompatible = incompatibleLegacyPid(db, table, cohort, currentSpace);
         if (incompatible !== null) {
           const check: LegacyCheckResult = { verdict: 'refused', failingPid: incompatible, sampleSize: 0,
-            minimumCosine: null, below9999: 0, basis: JSON.stringify({ basis: 'binding', criterion: 'known binding/label incompatible; numerical admission forbidden', bindingMode: mode }) };
+            minimumCosine: null, below9999: 0, basis: JSON.stringify({ basis: 'binding', ...bindingRows(),
+              criterion: 'known binding/label incompatible; numerical admission forbidden', bindingMode: mode }) };
           if (publishLegacyVerdict(db, table, cohort, currentSpace, check)) {
             result.checkedCohorts++; result.refusedCohorts++; countWork(db, 'checkedCohorts'); countWork(db, 'refusedCohorts');
           } else result.skipped++;
@@ -356,17 +364,32 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
         // Only the unattributed sentinel admits by sample. Recorded unknown/foreign
         // bindings were refused above, regardless of how similar their vectors are.
         if (kind !== 'legacy-known' && !(kind === 'legacy-unknown' && cohort === 'legacy-unknown@legacy')) continue;
-        const snapshot = cohortSnapshot(db, table, cohort);
         let sample: SampleRow[];
         try { sample = samples(db, table, cohort); } catch { result.failed++; continue; }
+        const texts = new Map<number, string>();
+        sample = sample.filter(row => {
+          let source = null;
+          try { source = vectorSourceRow(db, table, row.vec_rowid); } catch { /* unreadable row is isolated below */ }
+          if (source) { texts.set(row.pid, source.text); return true; }
+          transaction(db, () => {
+            const removed = db.query("DELETE FROM vector_provenance WHERE pid=? AND vec_table=? AND space_id=? AND basis='legacy'")
+              .run(row.pid, table, cohort);
+            if (!removed.changes) return;
+            const family = vectorFamily(table)!;
+            family.markPending(db, row.vec_rowid);
+            try { family.deleteVector(db, row.vec_rowid); } catch { /* withdrawn provenance already fences the row */ }
+            result.unreadableSampleRows++; countWork(db, 'unreadableSampleRows');
+          });
+          return false;
+        });
+        const snapshot = cohortSnapshot(db, table, cohort);
         let minimum = Infinity; let below = 0; let failingPid: number | null = null; let failed = false;
         const prepared = new Map<number, string>();
         for (let start = 0; start < sample.length && !failed; start += size) {
           const slice = sample.slice(start, start + size);
-          const texts = slice.map(row => vectorSourceRow(db, table, row.vec_rowid)?.text);
-          if (texts.some(text => text === undefined)) { failed = true; break; }
-          slice.forEach((row, i) => prepared.set(row.pid, prepareDocumentInput(texts[i]!)));
-          const embedded = await embedDocumentBatchAttributed(provider, texts as string[]);
+          const inputs = slice.map(row => texts.get(row.pid)!);
+          slice.forEach((row, i) => prepared.set(row.pid, prepareDocumentInput(inputs[i])));
+          const embedded = await embedDocumentBatchAttributed(provider, inputs);
           if (stopped()) return result;
           const attributed = embedded as typeof embedded & { attributions?: readonly (VectorAttribution | null)[] };
           for (let i = 0; i < slice.length; i++) {
@@ -387,6 +410,7 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
           verdict: failingPid === null ? 'admitted' : 'refused', sampleSize: sample.length,
           minimumCosine: sample.length ? minimum : null, below9999: below, failingPid,
           basis: JSON.stringify({ basis: kind === 'legacy-known' ? 'binding' : 'sample',
+            ...bindingRows(), bindingEvidence: kind === 'legacy-known' ? 'recorded and/or inferred homogeneous binding; see row counts' : 'unattributed sentinel',
             integrityVeto: kind === 'legacy-known' && failingPid !== null,
             sampleSize: sample.length, minimumCosine: sample.length ? minimum : null,
             below9999: below, bindingMode: mode, criterion: kind === 'legacy-known'
@@ -431,6 +455,9 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
           .all().map(row => [row.key.slice('vector_job_count:'.length), Number(row.value)]));
         meta(db, JOB_COMPLETED, JSON.stringify({ at: new Date().toISOString(), ...counts, retiredLegacy: final.retiredLegacy }));
         if (currentSpace) meta(db, JOB_SPACE, currentSpace.spaceId);
+        // Legacy attribution is now copied to provenance. Empty it once the audit
+        // completes so later old-writer inserts/REPLACEs are a startup tripwire.
+        db.query('DELETE FROM vector_attribution').run();
         result.done = true;
       });
     }

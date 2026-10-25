@@ -197,6 +197,13 @@ describe('G-QUERY: native cuts and physical B2c populations', () => {
     const noQuery = readStartIndexEvidence(db, data, data.rows, [], 'home', null, new Map(), []);
     expect(noQuery.queryEvaluated).toBe(false); expect(noQuery).not.toHaveProperty('meaning_skipped');
   });
+  test('U3 S4 row 10: maintenance coherence excludes ineligible vectors, with the identical admitted-vector control', async () => {
+    const db = fixture(); state(db, 'home:1', 1); const other = state(db, 'home:2', 0);
+    offspace(db, 'vec_state_entries', other);
+    expect((await checkFalseCoherence(db, ['home:1', 'home:2'])).pair_similarities).toEqual([]);
+    db.query("UPDATE vector_provenance SET space_id=? WHERE vec_table='vec_state_entries' AND vec_rowid=?").run(SPACE.spaceId, other);
+    expect(await checkFalseCoherence(db, ['home:1', 'home:2'])).toMatchObject({ has_low_coherence: true, low_pair_count: 1, min_similarity: 0 });
+  });
 
   test('novelty never compares an ineligible context vector; admitting it restores suppression', () => {
     const db = fixture(); state(db, 'home:1', 1); const context = state(db, 'home:2', 1);
@@ -222,7 +229,7 @@ describe('G-QUERY: native cuts and physical B2c populations', () => {
 });
 
 describe('G-FED: fresh per-project verdicts, no error mislabelling', () => {
-  test('same-space, other files, unmigrated and partial remotes; query once and healthy source shape unchanged', async () => {
+  test('U3 S4 row 7: same-space, q8 and 384-dimension remotes disclose skipped meaning without failed; query once', async () => {
     const root = createIsolatedTestDir('cp106-fed-'); roots.push(root);
     const home = fixture(), fed = new Database(':memory:'); databases.push(fed);
     fed.exec('CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT,path TEXT,db_relative TEXT,active INTEGER)');

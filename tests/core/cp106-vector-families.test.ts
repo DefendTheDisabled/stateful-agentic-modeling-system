@@ -73,6 +73,30 @@ describe('CP106 compiled generic vector families and hard binding boundaries', (
     db.query("UPDATE vector_table_spaces SET legacy_label=? WHERE vec_table='vec_state_entries'").run(q.label);
     expect(v.getEligibleVector(db, 'vec_state_entries', id, q)).toEqual(unit());
   });
+  test('U3 S4 row 6: competing first stores with different labels have one writer and one durable winner', () => {
+    for (const firstCpu of [false, true]) {
+      const path = join(createIsolatedTestDir('cp106-label-cas-'), 'vectors.db');
+      const { db, v } = fixture(false, path), peer = new Database(path); opened.push(peer);
+      expect(loadExtensions(peer).vecLoaded).toBe(true); peer.exec('PRAGMA busy_timeout=1');
+      for (const id of [1, 2]) db.query("INSERT INTO state_entries(id,entry_id,type,content,actor_type) VALUES (?,?,'observation','claim','agent')").run(id, `claim:${id}`);
+      const input = (cpu: boolean, rowid: number) => ({ table: 'vec_state_entries', rowid, sourceText: 'claim', vector: unit(),
+        attribution: { ...ATTR, binding: cpu ? 'cpu/q8' : 'webgpu/fp16' }, path: 'scalar' as const, mode: cpu ? 'cpu_only' as const : 'gpu' as const });
+      let concurrent: ReturnType<typeof v.storeVector> | null = null;
+      const observed = new Proxy(db, { get(target, property) {
+        if (property === 'query') return (sql: string) => {
+          if (!concurrent && sql.includes('SELECT space_id,legacy_label FROM vector_table_spaces')) concurrent = v.storeVector(peer, input(!firstCpu, 2));
+          return target.query(sql);
+        };
+        const value = Reflect.get(target, property, target); return typeof value === 'function' ? value.bind(target) : value;
+      } });
+      expect(v.storeVector(observed, input(firstCpu, 1))).toEqual({ stored: true });
+      expect(concurrent as ReturnType<typeof v.storeVector> | null).toEqual({ stored: false, reason: 'vector_write_failed' }); // actual overlapping SQLite writer lock
+      expect(v.storeVector(peer, input(!firstCpu, 2))).toEqual({ stored: false, reason: 'space_mismatch' });
+      expect(v.tableActiveSpace(db, 'vec_state_entries')).toBe(v.spaceFromAttribution(input(firstCpu, 1).attribution)!.spaceId);
+      expect(db.query('SELECT vec_rowid FROM vector_provenance').all()).toEqual([{ vec_rowid: 1 }]);
+      expect(db.query('SELECT embedding_status FROM state_entries WHERE id=2').get()).toEqual({ embedding_status: 'pending' });
+    }
+  });
 
   for (const change of ['verdict', 'first-active-cas'] as const) test(`direct fetch pins admission and physical bytes to one WAL snapshot: ${change}`, () => {
     const path = join(createIsolatedTestDir('cp106-direct-snapshot-'), 'vectors.db');

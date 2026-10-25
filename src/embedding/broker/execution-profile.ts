@@ -186,11 +186,13 @@ export const PROFILE_BINDINGS: ReadonlyArray<{
   { executionProvider: 'webgpu', dtype: 'fp16', batchCompositionDependent: true },
 ];
 
-/** Admission evidence is explicit; G-PARITY-BATCH is not claimed complete. */
+/** CP106 accepted verification plan row 12: incumbent admission is grandfathered from
+ * production provenance. The larger scalar/reference/batch measurement transfers to
+ * Gate 1 before any NEW binding admission; it is not claimed complete for this binding. */
 export const BINDING_ADMISSIONS = [
   { binding: 'webgpu/fp16', mode: 'gpu', label: 'nomic-embed-text-v1.5/fp16/tp1',
     basis: 'report80: 24 entries/12 queries vs CPU fp32 .99996/.99993; 169 stored >=.99994; one adapter/driver',
-    qualification: 'grandfathered; G-PARITY-BATCH and other-vendor/driver coverage pending' },
+    qualification: 'grandfathered by production provenance; new-binding measurement at Gate 1; other-vendor/driver coverage pending' },
   { binding: 'cpu/q8', mode: 'cpu_only', label: 'nomic-embed-text-v1.5/q8/tp1',
     basis: 'separate q8 space; incumbent deterministic scalar/batch paths',
     qualification: 'G-PARITY-BATCH self-consistency pending; fp16-tuned thresholds uncalibrated' },

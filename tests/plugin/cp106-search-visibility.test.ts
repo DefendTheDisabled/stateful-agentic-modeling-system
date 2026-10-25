@@ -14,6 +14,7 @@ import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
 import type { EmbeddingProvider } from '../../src/types.js';
 import { fixture, seed, meta, vector } from '../fixtures/cp084.js';
 import { createOpenCodeTestDb, seedOpenCodeData, certifyTestSessions, SESSION_IDS, PROJECT_PATHS } from '../session/session-test-helpers.js';
+import { initialGenerations, writeGenerations } from '../../src/embedding/broker/failure-record.js';
 
 const opened: Database[] = [];
 beforeEach(() => resetEmbeddingHealthForTests());
@@ -73,6 +74,7 @@ for (const kind of ['native', 'mcp'] as const) for (const tool of ['sams_search'
 }
 for (const kind of ['native', 'mcp'] as const) test(`G-WORD ${kind} an already-down GPU carries state but no clock or per-call miss`, async () => {
   const root = mkdtempSync(join(tmpdir(), 'cp106-visible-gpu-')), now = Date.now();
+  writeGenerations(root, { ...initialGenerations(), generationsOpened: 1, generationsClosed: 1 });
   writeFileSync(join(root, 'gpu-recovery'), JSON.stringify({ schema: 'sams.broker.gpu-recovery/1', consecutiveFailures: 1,
     incidentStartedAtMs: now - 10_000, lastFailureAtMs: now - 1_000, countedGeneration: 1,
     nextAttemptAtMs: now + 30_000, bootEpochMs: now - uptime() * 1_000 }), { mode: 0o600 });

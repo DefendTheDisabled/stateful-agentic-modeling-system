@@ -265,6 +265,31 @@ test('merge coherence ignores ineligible retained rows but checks same-space eli
     expect(provenance(db, 'vec_state_entries', db.query<{ id: number }, [string]>('SELECT id FROM state_entries WHERE entry_id=?').get(out.new_entry_id)!.id)?.basis).toBe('produced');
   }
 });
+test('U3 M2: batched merge resolves eligibility once and preserves caller-ordered warning pairs', async () => {
+  const db = fresh(), rows = Array.from({ length: 20 }, (_, i) => {
+    const row = seedState(db, `merge source ${i}`); plant(db, 'vec_state_entries', row.id, `merge source ${i}`, unit(i)); return row;
+  }).reverse();
+  let executions = 0;
+  const observed = new Proxy(db, { get(target, property) {
+    if (property === 'query' || property === 'prepare') return (sql: string) => {
+      const statement = target[property](sql);
+      if (!/FROM vector_provenance p\b/.test(sql)) return statement;
+      return new Proxy(statement, { get(stmt, method) {
+        const value = Reflect.get(stmt, method);
+        return typeof value === 'function' ? (...args: any[]) => {
+          if (method === 'all' || method === 'get') executions++;
+          return value.apply(stmt, args);
+        } : value;
+      } });
+    };
+    const value = Reflect.get(target, property, target); return typeof value === 'function' ? value.bind(target) : value;
+  } });
+  const result = await mergeEntries(observed, { source_entry_ids: rows.map(row => row.entryId), content: 'merged independent source topics' }, new WriterProvider());
+  expect(executions).toBeGreaterThan(0); expect(executions).toBeLessThanOrEqual(4);
+  const expected = rows.flatMap((a, i) => rows.slice(i + 1).map(b => ({ entry_a: a.entryId, entry_b: b.entryId, similarity: 0 })));
+  expect(result.warning?.low_pairs).toHaveLength(expected.length);
+  for (const [i, pair] of expected.entries()) expect(result.warning?.low_pairs[i]).toEqual(pair);
+});
 
 test('state/file stale or retired claims do not overwrite a newer writer; unaffected sibling still gets provenance', async () => {
   for (const sink of drainSinks.slice(0, 2)) {

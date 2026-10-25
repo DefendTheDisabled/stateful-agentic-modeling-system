@@ -18,6 +18,7 @@ const { recoveryRig } = await import('../fixtures/cp106-recovery-fixture.js');
 const { createRetryableBrokerProviders } = await import('../../src/embedding/broker/provider.js');
 const { linuxStartupDetail } = await import('../../src/embedding/broker/custody-backend.js');
 const { getEmbeddingAvailability } = await import('../../src/core/embedding-health.js');
+const { runVectorCurrencyJob } = await import('../../src/lifecycle/vector-currency.js');
 
 const dbs: Database[] = [], disposables: { dispose(): void }[] = [];
 afterEach(() => {
@@ -73,6 +74,49 @@ test('ordinary startup does not audit on every start; one-time completion and mi
   prepareVectorRecoveryStartup(db); await r.value.resume('startup');
   expect(status(db, 'vec_state_entries', id)).toBe('complete');
   expect(db.query("SELECT value FROM project_meta WHERE key='vector_job_completed_at'").get()).toEqual(completed);
+});
+test('U3 S1: old embedding attribution re-arms a completed audit, with no-old-writer control', async () => {
+  const db = fresh(), id = seedState(db, 'current').id; plant(db, 'vec_state_entries', id, 'current');
+  await runVectorCurrencyJob(db, new WriterProvider());
+  const completed = db.query("SELECT value FROM project_meta WHERE key='vector_job_completed_at'").get();
+  prepareVectorRecoveryStartup(db);
+  expect(db.query("SELECT value FROM project_meta WHERE key='vector_job_completed_at'").get()).toEqual(completed);
+  // Old code writes exactly this compatibility table; CP106 no longer does.
+  db.query("INSERT OR REPLACE INTO vector_attribution VALUES ('vec_state_entries',?,'webgpu/fp16','batch')").run(id);
+  db.query("UPDATE vector_provenance SET input_sha256='old-writer-stale' WHERE vec_rowid=? AND vec_table='vec_state_entries'").run(id);
+  prepareVectorRecoveryStartup(db);
+  expect(db.query("SELECT value FROM project_meta WHERE key='vector_job_completed_at'").get()).toBeNull();
+  expect(meaningUsable(db, 'vec_state_entries', spaceFromAttribution(GPU_ATTR)!).reason).toBe('checking');
+  const result = await runVectorCurrencyJob(db, new WriterProvider());
+  expect(result.done).toBe(true); expect(result.audits.vec_state_entries?.quarantined).toBe(1);
+  expect(status(db, 'vec_state_entries', id)).toBe('pending');
+  expect(db.query('SELECT * FROM vector_attribution').all()).toEqual([]);
+});
+test('U3 S1: ca56-style rebuild and reused rowids cannot revive legacy provenance on re-entry', async () => {
+  const db = fresh(), id = seedSession(db, 'old source'); plant(db, 'vec_session_messages', id, 'old source');
+  const space = spaceFromAttribution(GPU_ATTR)!;
+  const cohort = 'nomic-embed-text-v1.5/fp16/tp1@legacy';
+  db.query("UPDATE vector_provenance SET space_id=?,basis='legacy',input_sha256=NULL WHERE vec_table='vec_session_messages'").run(cohort);
+  db.query("INSERT INTO vector_legacy_provisional VALUES ('vec_session_messages',?,?,'fixture',datetime('now'))").run(cohort, space.label);
+  expect(meaningUsable(db, 'vec_session_messages', space).usable).toBe(true);
+  // Drop/recreate the source table exactly as the older B1 unit does. Reused ID, new text,
+  // old provenance, and missing source triggers discriminate the unsafe roll-forward.
+  const ddl = db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE name='session_message_embeddings'").get()!.sql;
+  db.exec('DROP TABLE session_message_embeddings'); db.exec(ddl);
+  db.query("INSERT INTO session_message_embeddings(id,session_id,message_index,role,content_hash,embedding_status) VALUES (?,'reused',0,'user','new-hash','complete')").run(id);
+  db.query("UPDATE session_content_fts SET content='new source' WHERE rowid=?").run(id);
+  db.exec("UPDATE schema_migrations SET applied_at='2026-01-01 00:00:00' WHERE version=18");
+  db.query("INSERT OR REPLACE INTO project_meta(key,value) VALUES ('index_tables_recreated',?)")
+    .run(JSON.stringify({ at: '2026-01-02T00:00:00Z', created: ['session_message_embeddings','session_content_fts'], dropped: [], vector_tables_recreated: ['vec_session_messages'] }));
+  prepareVectorRecoveryStartup(db);
+  expect(db.query("SELECT * FROM vector_provenance WHERE vec_table='vec_session_messages'").all()).toEqual([]);
+  expect(db.query("SELECT * FROM vector_legacy_provisional WHERE vec_table='vec_session_messages'").all()).toEqual([]);
+  expect(meaningUsable(db, 'vec_session_messages', space).usable).toBe(false);
+  await runVectorCurrencyJob(db, new WriterProvider());
+  expect(status(db, 'vec_session_messages', id)).toBe('pending');
+  // Reopening after the acknowledged event must not discard a new CP106 vector.
+  plant(db, 'vec_session_messages', id, 'new source'); prepareVectorRecoveryStartup(db);
+  expect(meaningUsable(db, 'vec_session_messages', space).usable).toBe(true);
 });
 test('readDb alias requests same coalesced runtime; running is local, parked persists as counts, disposal unbinds aliases', async () => {
   const db = fresh(), alias = fresh(), provider = new WriterProvider(); seedState(db);

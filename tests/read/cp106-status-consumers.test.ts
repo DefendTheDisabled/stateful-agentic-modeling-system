@@ -108,10 +108,10 @@ test('G-STATUS parked counts and job receipts are content-free; arbitrary metada
   const db = fresh();
   meta(db, 'embedding_drains_parked', JSON.stringify({ entries: 1, files: 2, sessions: 3, job: 4, total: 10, payload: 'DO_NOT_EMIT_BODY' }));
   meta(db, 'vector_job_completed_at', JSON.stringify({ at: new Date().toISOString(), refreshed: 8, checkedCohorts: 2,
-    retiredLegacy: 3, input_sha256: 'DO_NOT_EMIT_INPUT_SHA' }));
+    retiredLegacy: 3, unreadableSampleRows: 1, input_sha256: 'DO_NOT_EMIT_INPUT_SHA' }));
   const value = await report(db);
   expect((value.vector_provenance?.tables as any)?.files?.parked).toBe(2);
-  expect((value.vector_provenance?.job as any)?.completion).toMatchObject({ refreshed: 8, checkedCohorts: 2, retiredLegacy: 3 });
+  expect((value.vector_provenance?.job as any)?.completion).toMatchObject({ refreshed: 8, checkedCohorts: 2, retiredLegacy: 3, unreadableSampleRows: 1 });
   expect(JSON.stringify(value)).not.toMatch(/DO_NOT_EMIT_BODY|DO_NOT_EMIT_INPUT_SHA|input_sha256/);
 });
 test('G-STATUS pending-only completion never certifies source indexing or overwrites full-run evidence', async () => {

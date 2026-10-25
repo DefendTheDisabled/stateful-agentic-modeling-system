@@ -4,7 +4,10 @@ import type { EmbeddingProvider } from '../types.js';
 import type { FileWatcher } from '../files/watcher.js';
 import type { SessionIndexRunner } from '../session/session-index-run.js';
 import { EMBEDDING_BATCH_SIZE } from '../constants.js';
-import { installProvenanceTriggers, missingProvenanceTriggers, provenanceTriggerDefinitions } from '../core/schema.js';
+import { installProvenanceTriggers, missingProvenanceTriggers, provenanceTriggerDefinitions,
+  INDEX_TABLES_RECREATED_KEY, VECTOR_PROVENANCE_MIGRATION_VERSION } from '../core/schema.js';
+import { clearVectorFamilyProvenance, VECTOR_SOURCES } from '../embedding/vector-family.js';
+import { vectorProvenanceAvailable } from '../embedding/vector-space.js';
 import { samsDebug } from '../core/debug.js';
 import { tryAcquireSingleFlight } from '../core/single-flight-registry.js';
 import { GpuRecoveryPump, getEmbeddingAvailability, onEmbeddingAvailabilityChange, type GpuRecoveryPumpOptions } from '../core/embedding-health.js';
@@ -19,9 +22,38 @@ import { bindEmbeddingRecovery, embeddingDrainWork, emptyEmbeddingWork, readPark
  * triggers with unassessed meaning admitted. Persisted checking flags also survive disposal. */
 export function prepareVectorRecoveryStartup(db: Database): void {
   db.transaction(() => {
+    if (!vectorProvenanceAvailable(db)) return;
     const missing = missingProvenanceTriggers(db);
-    if (!missing.length) return;
-    const affected = installProvenanceTriggers(db);
+    const affected = new Set(missing.length ? installProvenanceTriggers(db) : []);
+    // CP106 never writes the old attribution table. After successful completion it
+    // is empty; any later row is evidence of an older producer, including REPLACE.
+    if (db.query("SELECT 1 FROM project_meta WHERE key='vector_job_completed_at'").get()) {
+      for (const row of db.query<{ vec_table: string }, []>('SELECT DISTINCT vec_table FROM vector_attribution').all()) {
+        if (Object.hasOwn(VECTOR_SOURCES, row.vec_table)) affected.add(row.vec_table);
+      }
+    }
+    // An older B1 rebuild can reuse IDs without touching the new sidecars. Never
+    // sample/admit stale permission for that rebuilt unit; queue its derived rows.
+    const rebuild = db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key=?').get(INDEX_TABLES_RECREATED_KEY)?.value;
+    const seen = db.query<{ value: string }, []>("SELECT value FROM project_meta WHERE key='vector_reentry_rebuild_seen'").get()?.value;
+    if (rebuild && rebuild !== seen) {
+      let event: { at?: string; created?: string[]; dropped?: string[]; vector_tables_recreated?: string[] } | null = null;
+      try { event = JSON.parse(rebuild); } catch { /* not a recorded rebuild */ }
+      const migration = db.query<{ applied_at: string }, [number]>('SELECT applied_at FROM schema_migrations WHERE version=?')
+        .get(VECTOR_PROVENANCE_MIGRATION_VERSION)?.applied_at;
+      if (typeof event?.at === 'string' && migration
+        && db.query<{ later: number }, [string, string]>('SELECT julianday(?) > julianday(?) AS later').get(event.at, migration)?.later) {
+        const names = [...(Array.isArray(event.created) ? event.created : []), ...(Array.isArray(event.dropped) ? event.dropped : []),
+          ...(Array.isArray(event.vector_tables_recreated) ? event.vector_tables_recreated : [])];
+        for (const table of ['vec_project_files', 'vec_session_messages'] as const) {
+          if (!names.includes(table) && !names.includes(VECTOR_SOURCES[table].table)) continue;
+          clearVectorFamilyProvenance(db, table); affected.add(table);
+        }
+      }
+      db.query(`INSERT INTO project_meta(key,value) VALUES ('vector_reentry_rebuild_seen',?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value,modified_at=datetime('now')`).run(rebuild);
+    }
+    if (affected.size) db.query("DELETE FROM project_meta WHERE key='vector_job_completed_at'").run();
     for (const table of affected) {
       db.query(`INSERT INTO project_meta(key,value) VALUES (?,'true')
         ON CONFLICT(key) DO UPDATE SET value='true',modified_at=datetime('now')`).run(`vector_checking:${table}`);

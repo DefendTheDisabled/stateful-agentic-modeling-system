@@ -100,12 +100,48 @@ describe('CP-stm-106 G-MIG and G-TRIG', () => {
     expect(() => db.query(`INSERT INTO vector_provenance(vec_table,vec_rowid,space_id,basis)
       VALUES ('vec_project_files',99,NULL,'legacy')`).run()).toThrow('NOT NULL');
   });
+  test('U3 S3: homogeneity ignores attribution for pending or absent source rows', () => {
+    const db = legacy(); seed(db);
+    db.exec("INSERT INTO state_entries(entry_id,type,content,actor_type,embedding_status) VALUES ('pending','observation','pending','agent','pending')");
+    db.exec("INSERT INTO vector_attribution VALUES ('vec_state_entries',3,'cpu/q8','batch'),('vec_state_entries',999,'cpu/q8','batch')");
+    migrate(db);
+    expect(db.query<{ space_id: string }, []>("SELECT space_id FROM vector_provenance WHERE vec_table='vec_state_entries' AND vec_rowid=2").get()?.space_id)
+      .toBe('nomic-embed-text-v1.5/fp16/tp1@legacy');
+    expect(db.query("SELECT * FROM vector_legacy_provisional WHERE vec_table='vec_state_entries'").all()).toHaveLength(1);
+  });
 
   test('a repeat migration is an exact no-op, including monotonically allocated provenance IDs', () => {
     const db = legacy(); seed(db); migrate(db);
     const before = JSON.stringify(tables.map(table => db.query(`SELECT * FROM ${table} ORDER BY rowid`).all()));
     expect(runMigrations(db).applied).toEqual([]);
     expect(JSON.stringify(tables.map(table => db.query(`SELECT * FROM ${table} ORDER BY rowid`).all()))).toBe(before);
+  });
+  test('U3 S4 row 4: injected mapping defect aborts migration 18 and rolls back all derived writes', () => {
+    for (const defect of [false, true]) {
+      const db = legacy(); seed(db); const before = sourceSnapshot(db); let injected = 0;
+      const observed = new Proxy(db, { get(target, property) {
+        if (property === 'query') return (sql: string) => {
+          const stmt = target.query(sql);
+          if (!defect || !/INSERT INTO vector_provenance\s/.test(sql)) return stmt;
+          return new Proxy(stmt, { get(statement, method) {
+            if (method === 'run') return (...args: any[]) => {
+              const out = (statement.run as any)(...args);
+              if (!injected++) target.exec("UPDATE vector_provenance SET space_id='legacy-unknown@legacy' WHERE vec_table='vec_state_entries' AND vec_rowid=1");
+              return out;
+            };
+            const value = Reflect.get(statement, method); return typeof value === 'function' ? value.bind(statement) : value;
+          } });
+        };
+        const value = Reflect.get(target, property, target); return typeof value === 'function' ? value.bind(target) : value;
+      } });
+      const result = runMigrations(observed);
+      expect(result.success).toBe(!defect); expect(sourceSnapshot(db)).toBe(before);
+      if (defect) {
+        expect(injected).toBe(1); expect(result.error).toContain('CP106_PROVENANCE_MAPPING');
+        expect(has(db, 'vector_provenance')).toBe(false);
+        expect(db.query('SELECT 1 FROM schema_migrations WHERE version=18').get()).toBeNull();
+      }
+    }
   });
 
   test('status complete-to-complete invalidates but identical content preserves provenance', () => {
