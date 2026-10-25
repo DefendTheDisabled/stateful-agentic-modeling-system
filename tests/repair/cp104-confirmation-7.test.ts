@@ -143,6 +143,7 @@ describe('CP-104 Confirmation 7 M1: only actual, non-retired lineage members can
         .toEqual([true, true, null, null, true, false, false, false]);
       const before = `Owned by ${ref(1)}.`;
       expect(citationRepointOnly(before, `Owned by ${ref(258)}.`, '1', chain, forms, null)).toBe('unresolved');
+      expect(citationRepointOnly(before, `Owned only by ${ref(258)}.`, '1', chain, forms, null)).toBeNull();
       expect(citationRepointOnly(before, `Owned by ${ref(9000)}.`, '1', chain, forms, null)).toBeNull();
       // Uncertainty on one valid target must not hide another, demonstrably bad target in the same write.
       expect(citationRepointOnly(`${before} Per ${ref(1)}.`, `Owned by ${ref(258)}. Per ${ref(99999)}.`, '1', chain, forms, null)).toBeNull();
