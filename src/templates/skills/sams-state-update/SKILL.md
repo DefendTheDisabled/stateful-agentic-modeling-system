@@ -287,9 +287,6 @@ list's 150-entry head and the index's room still decide what is shown; it renews
 active index endorsement made before it; it gives the latest useful time that orders
 which pinned entries are shortened first, with no 30-day limit; and it pairs the entry
 with other entries rated useful in the same session, for related-entry discovery.
-Except for that pairing, these effects follow the subject: after a supersession or
-merge they count for the successor too, at their original times, unless a different
-subject was declared.
 Higher scores within that band have no further ranking effect; the score is stored and
 the response reports its rating zone.
 
