@@ -35,6 +35,7 @@ import {
   recordSearchObservation, recordFetchObservation, readObservationWatermark, observationErrorCode, observeNonfatally, type ObservationSite,
 } from './search-observations.js';
 import { getState, executeSamsSQL } from '../read/tools.js';
+import { citedCurrencyNoteClauses } from '../read/cited-currency.js';
 import { rateRetrieval } from '../read/feedback.js';
 import { logMode3Retrievals, CREATION_SUMMARY_DESCRIPTION, UPDATE_SUMMARY_DESCRIPTION, ENTRY_ID_DESCRIPTION,
   SUPERSEDE_DESCRIPTION, WRITE_DESCRIPTION, SKIP_AUDN_DESCRIPTION, SQL_PROJECT_DESCRIPTION,
@@ -363,6 +364,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
             offset: searchOffset(params as unknown as SearchInput), facts,
             budget: readOutputBudget(resolvedConfig), fullMax: readFullTextThreshold(resolvedConfig),
             searchRef: `${uuidRow?.value ?? projectRow?.value ?? 'local'}/${observationId}`,
+            noteClauses: citedCurrencyNoteClauses, // CP-stm-100 C-R3
           });
         } catch (error) {
           recordBridgeSearch(error);

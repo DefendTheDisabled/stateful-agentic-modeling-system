@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-10-24T19:21-05:00 — Build N composition: CP-stm-090 U2-N (Rating Effects: a rating below 0.4 renews nothing and no longer ends an index endorsement); CP-stm-086 B3/B5 (`project_meta` key `session_index_last_full_run`, `index_tables_recreated` (B1), the orphan cleanup script (B5, re-run if orphans recur)); CP-stm-091 (`state_history` records every state field each write changes; bookkeeping columns excluded; codec and per-build completeness stated); CP-stm-098 (SAMS sets no rule for maintenance mode's permission key; the user's rules and the host default decide, so it runs without a prompt by default); CP-stm-094 D and E (federation `projects` active-only path claims, `missing_since` absence clock and linked-row retention; `session_index_directories` session ownership/source catalog).
+Edited by: Partner-Opus 2026-10-24T19:29-05:00 — Build N composition: CP-stm-090 U2-N (Rating Effects: a rating below 0.4 renews nothing and no longer ends an index endorsement); CP-stm-086 B3/B5 (`project_meta` key `session_index_last_full_run`, `index_tables_recreated` (B1), the orphan cleanup script (B5, re-run if orphans recur)); CP-stm-091 (`state_history` records every state field each write changes; bookkeeping columns excluded; codec and per-build completeness stated); CP-stm-098 (SAMS sets no rule for maintenance mode's permission key; the user's rules and the host default decide, so it runs without a prompt by default); CP-stm-094 D and E (federation `projects` active-only path claims, `missing_since` absence clock and linked-row retention; `session_index_directories` session ownership/source catalog); CP-stm-100 (INDEX_TOKEN_BUDGET covers the session-start task block and the ranked index).
 
 ## Purpose
 
@@ -578,7 +578,7 @@ sams_merge refuses sources with a future preserve_until or that are always-loade
 | Constant | Value | Purpose |
 |----------|-------|---------|
 | `DEFAULT_MAX_INJECTION_TOKENS` | 25000 | Advisory held-model/recent-changes default |
-| `INDEX_TOKEN_BUDGET` | 8000 | Separate firm whole-index-section default; resolved 0 turns the index off |
+| `INDEX_TOKEN_BUDGET` | 8000 | Separate firm default for the session-start task block and the ranked index; resolved 0 turns both off |
 | `TIER_1_BUDGET_RATIO` | 0.25 | Legacy public helper value; not used by session-start selection |
 | `PHASE_RESERVED_RATIO` | 0.40 | Legacy fill-helper value; not used by session-start selection |
 | `SUBJECT_DAMPENING_FACTOR` | 0.7 | Legacy fill-helper value; not used by session-start selection |

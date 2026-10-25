@@ -42,6 +42,8 @@ import { SqlSecurityError, SqlExecutionError, ValidationError } from '../errors.
 import { resolveRegisteredReadProject, openRegisteredReadDb, requireOwnFederationBinding } from '../core/federation.js';
 import { findReplacement } from '../core/replacement.js';
 import { samsDebug } from '../core/debug.js';
+import { composeReadNote } from '../plugin/read-output.js';
+import { citedCurrencyFields, citedCurrencyNoteClauses } from './cited-currency.js';
 import { readJournalImage, journalTimestamp, journalImageChanges, type JournalImage } from '../write/history.js';
 import {
   MIGRATION_MANIFEST_MAX_UTF8_BYTES,
@@ -291,7 +293,7 @@ export function getState(
   db: Database,
   input: GetStateInput,
   federationDb?: Database | null,
-): { entries: any[]; legacy_counters?: string } {
+): { note?: string; entries: any[]; legacy_counters?: string } {
   if (!input.entry_ids || input.entry_ids.length === 0) {
     return { entries: [] };
   }
@@ -368,9 +370,12 @@ export function getState(
   // CP-stm-090 Q16: state_entries rows carry the legacy scoring counters (SELECT *), so a result
   // holding any entry says once what they are. The native tool removes it with the counter fields
   // unless include_scoring is true.
+  // CP-stm-100 C-R1: CP-100's clauses of the composed `note`, first so it arrives in part 1.
+  const note = composeReadNote(citedCurrencyNoteClauses(allEntries));
+  const head = note !== undefined ? { note } : {};
   return allEntries.some(entry => !Object.prototype.hasOwnProperty.call(entry, 'error'))
-    ? { entries: allEntries, legacy_counters: LEGACY_COUNTERS_NOTE }
-    : { entries: allEntries };
+    ? { ...head, entries: allEntries, legacy_counters: LEGACY_COUNTERS_NOTE }
+    : { ...head, entries: allEntries };
 }
 
 /** CP-stm-090 A-W1/Q16: what the legacy scoring counters on a state_entries row are now. */
@@ -381,7 +386,14 @@ export const LEGACY_COUNTERS_NOTE = 'Legacy scoring counters (storage and retrie
  * Extracted from getState to reuse for both local and remote entries.
  */
 function processEntryRow(db: Database, entry: EntryDBRow, input: GetStateInput): any {
-  const obj: any = { ...entry };
+  // CP-stm-100 C-R1: own-project cited IDs no longer current, resolved in the entry's home database, immediately
+  // before `content` so the list travels with the entry's first fetch part.
+  const cited = citedCurrencyFields(db, entry.entry_id, entry.content);
+  const obj: any = {};
+  for (const [key, value] of Object.entries(entry)) {
+    if (key === 'content') Object.assign(obj, cited);
+    obj[key] = value;
+  }
   if (entry.invalid_at !== null) {
     const replacement = findReplacement(db, entry.id);
     obj.superseded_by = replacement.immediate?.entry_id ?? null;

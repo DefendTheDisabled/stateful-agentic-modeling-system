@@ -334,14 +334,14 @@ describe('CP-stm-085 Stage 2: one session-start model curation method, called by
       '| `injection_max_tokens` | number | `25000` | Advisory held-model/recent-changes allotment; overage disclosed |',
     );
     expect(installation).toContain(
-      '| `index_token_budget` | number | `8000` | Separate firm whole-index-section allotment; 0 turns it off; existing explicit values retained |',
+      '| `index_token_budget` | number | `8000` | Separate firm allotment for the session-start task block and the ranked index; 0 turns both off; existing explicit values retained |',
     );
     expect(installation).not.toContain('Available-state index size limit');
     expect(text(join(STAGING_ROOT, 'initial-migration.md'))).toContain(
       'Embedding status, Model conventions and pin audit, Section distribution',
     );
     expect(sourceText('prompts', 'system-instructions', 'setup.md')).toContain(
-      '| `index_token_budget` | `8000` | Separate firm rendered-token allotment for the whole ranked-index section; 0 turns it off |',
+      '| `index_token_budget` | `8000` | Separate firm rendered-token allotment for the session-start task block and the ranked index; 0 turns both off |',
     );
 
     const pairs = [

@@ -97,6 +97,8 @@ function rowInForm(row: SearchResult, form: SearchRowForm, facts: EntryPresentat
     if (key === 'highlight' || key === 'content') continue;
     out[key] = source[key];
   }
+  // CP-stm-100 C-R2: `cited_not_current` (or `cited_currency_unverified`) immediately before the body block.
+  if (facts?.cited) Object.assign(out, facts.cited);
   const content = typeof row.content === 'string' ? row.content : '';
   if (form === 'full') {
     out.content = row.content;

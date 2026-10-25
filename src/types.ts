@@ -728,7 +728,35 @@ export interface HeldSectionAccount {
   next_restore: number;
 }
 
+/** CP-stm-100 §3.1: what a cited own-project ID is at selection. */
+export type CitedCurrencyState = 'current' | 'record' | 'superseded' | 'merged' | 'replaced' | 'retired' | 'ruled_out' | 'not_found';
+
+export interface CitedCurrency {
+  state: CitedCurrencyState;
+  /** Stored entry ID of the current successor (superseded or merged only). */
+  current_successor: string | null;
+}
+
+/**
+ * CP-stm-100 A-start: the selection's resolution of every own-project entry number that held text can cite, keyed by
+ * the number as written (`1397`). `checked: false` means resolution failed: no cue lines, and the footer says so.
+ */
+export interface SnapshotCurrency {
+  checked: boolean;
+  uuid: string | null;
+  states: Record<string, CitedCurrency>;
+}
+
+/** CP-stm-100 Part B: the rendered named-entry block (lines after its heading), or none. */
+export interface SnapshotTaskBlock {
+  lines: string[];
+}
+
 export interface SessionStartSnapshot {
+  /** CP-stm-100 Part B: present only when the block has lines. */
+  task?: SnapshotTaskBlock;
+  /** CP-stm-100 A-start: present on every new composition; absent on plans built before CP-100. */
+  currency?: SnapshotCurrency;
   project: string[];
   limits: Array<{ entry_id: string; open_question: boolean; source_checks: string[]; origin: LimitOrigin | null }>;
   backbone: SnapshotRepresentation[];
@@ -833,6 +861,14 @@ export interface InjectionMetadata {
   index_active_curated_count?: number;
   index_reserved_count?: number;
   index_unserved_curated_count?: number;
+  /** CP-stm-100 §3.2 (H-stale): marked citations after the §3.1 exclusions, distinct marked IDs, occurrences by state. */
+  held_cited_not_current?: { citations: number; entries: number; by_state: Partial<Record<CitedCurrencyState, number>>; checked: boolean };
+  /** CP-stm-100 §3.2: the status entry's stored content in UTF-16 code units ÷ 4, rounded up; absent without a status. */
+  status_tokens?: number;
+  /** CP-stm-100 Part B: the named-entry block's outcome, named-ID count and characters charged to the index allotment. */
+  task_state?: 'none' | 'disabled' | 'no_room' | 'empty' | 'rendered';
+  task_named_count?: number;
+  task_block_chars?: number;
 }
 
 // ─── Tool Input/Output Interfaces (§4.1, §5.1) ──────────────

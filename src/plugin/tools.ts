@@ -107,6 +107,7 @@ import {
   recordSearchObservation, recordFetchObservation, readObservationWatermark, observationErrorCode, observeNonfatally, type ObservationSite,
 } from './search-observations.js';
 import { getState, executeSamsSQL, executeMaintenanceSQL, resolveActiveStateEndpoint, serializeSqlParamsForAudit } from '../read/tools.js';
+import { citedCurrencyNoteClauses } from '../read/cited-currency.js';
 import { computeContentHash } from '../injection/anti-feedback.js';
 import { computeObservedRevision } from '../injection/revision.js';
 import { SAMS_SQL_MAINTENANCE_PERMISSION, SEARCH_RANKING_FAMILY, SESSION_SEARCH_MAX_RESULTS } from '../constants.js';
@@ -1172,6 +1173,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           route: observation.route, offset: searchOffset(args as unknown as SearchInput), facts: presentationFacts,
           budget: readOutputBudget(deps.resolvedConfig), fullMax: readFullTextThreshold(deps.resolvedConfig),
           searchRef: `${projectUuid}/${observationId}`,
+          noteClauses: citedCurrencyNoteClauses, // CP-stm-100 C-R2
         });
         // The map holds local reads only, keyed by entry ID: apply it only to results read from
         // this project (local results carry the search context's project_id; remote ones their

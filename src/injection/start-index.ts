@@ -4,7 +4,10 @@ import type { IndexLease, StartIndexEntry, StartIndexHead } from '../types.js';
 import { eventTimeMs } from '../core/entry-events.js';
 import { cosineSimilarity } from '../utils/math.js';
 import { resolveEntryIds } from '../read/tools.js';
-import { formatStartIndexLine, formatStartIndexSection, startIndexOverhead } from './formatting.js';
+import { ownCitationPattern } from '../core/citations.js';
+import { findReplacement } from '../core/replacement.js';
+import { formatStartIndexLine, formatStartIndexSection, startIndexOverhead, formatListedEntry, displayEntryId,
+  TASK_HEADING, TASK_WHERE, TASK_NOT_FOUND, TASK_UNCHECKED, TASK_NO_SUCCESSOR, TASK_NOT_ESTABLISHED, taskMoreLine } from './formatting.js';
 import { navigation, newestCreated, isoInstant, subsequentActiveDays, type RatingEvidence,
   type SnapshotData, type SnapshotRow } from './snapshot-data.js';
 
@@ -92,8 +95,9 @@ export function readStartIndexEvidence(
       }
     } catch { /* An unavailable vec0 table disables matching, not the start. */ }
   }
-  const escaped = project.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const pattern = new RegExp(`(?<![A-Za-z0-9_.-])${escaped}:([1-9][0-9]*)(?![A-Za-z0-9_])`, 'g');
+  // CP-stm-100 C-B5 (state-model:1517): the lane's name-only form, matched case-insensitively; the address is built
+  // from the configured name, so `State-model:42` and `state-model:42` count as the same citation.
+  const pattern = ownCitationPattern(project);
   const byOwner = owners.map(owner => new Set([...owner.content.matchAll(pattern)].map(match => `${project}:${match[1]}`)));
   const addresses = [...new Set(byOwner.flatMap(ids => [...ids]))];
   const resolved = resolveEntryIds(db, addresses);
@@ -160,37 +164,165 @@ export interface FittedStartIndex {
   omitted: number; activeCurated: number; reserved: number; unserved: number;
 }
 
-export function fitStartIndex(ranked: StartIndexEntry[], poolCount: number, budget: number, project: string, at: string): FittedStartIndex {
+/** The incumbent figure: the firm allotment less the heading, legend and widest omission line (start-index.ts:173). */
+export function startIndexCapacity(poolCount: number, budget: number): number {
+  return Math.max(0, budget * 4 - startIndexOverhead(poolCount));
+}
+
+/** The curated prefix: active leases in fused order while their lines fit in half the capacity (CP-085 B4). */
+export function curatedPrefix(ranked: StartIndexEntry[], capacity: number, project: string, at: string): { entries: StartIndexEntry[]; used: number } {
+  const entries: StartIndexEntry[] = [];
+  let used = 0;
+  for (const entry of ranked.filter(item => item.lease.state === 'active')) {
+    const item = { ...entry, reserved: true };
+    const cost = formatStartIndexLine(item, project, at).length + 1;
+    if (used + cost > capacity / 2) break;
+    entries.push(item); used += cost;
+  }
+  return { entries, used };
+}
+
+/**
+ * CP-stm-100 §4.2: `taken` is the task block's charge against the same allotment: `chars` count against the capacity
+ * left after the curated prefix, and `ids` (the block's rendered pool entries) are not listed again. Without `taken`
+ * this is the incumbent function.
+ */
+export function fitStartIndex(ranked: StartIndexEntry[], poolCount: number, budget: number, project: string, at: string,
+  taken?: { chars: number; ids: ReadonlySet<string> }): FittedStartIndex {
   const curated = ranked.filter(entry => entry.lease.state === 'active');
+  const skipped = taken?.ids.size ?? 0;
   const result = (entries: StartIndexEntry[], reserved: number, state: FittedStartIndex['state']): FittedStartIndex => ({
-    entries, reserved, state, omitted: poolCount - entries.length,
+    entries, reserved, state, omitted: poolCount - entries.length - skipped,
     activeCurated: curated.length, unserved: curated.length - reserved,
   });
   if (budget === 0) return result([], 0, 'disabled');
   if (!ranked.length) return result([], 0, 'empty');
   // Principal's fixed pool-size reservation (CP6b84593): neither the capacity nor
   // the curated half depends on the actual omission count. No width iteration/scan.
-  const capacity = Math.max(0, budget * 4 - startIndexOverhead(poolCount));
-  const entries: StartIndexEntry[] = [];
-  const served = new Set<string>();
-  let used = 0; let reserveUsed = 0;
-  for (const entry of curated) {
-    const item = { ...entry, reserved: true };
-    const cost = formatStartIndexLine(item, project, at).length + 1;
-    if (reserveUsed + cost > capacity / 2) break;
-    entries.push(item); served.add(item.entry_id); used += cost; reserveUsed += cost;
-  }
+  const capacity = startIndexCapacity(poolCount, budget);
+  const prefix = curatedPrefix(ranked, capacity, project, at);
+  const entries: StartIndexEntry[] = [...prefix.entries];
+  const served = new Set<string>(entries.map(entry => entry.entry_id));
+  const blockChars = taken?.chars ?? 0;
+  let used = prefix.used;
   const reserved = entries.length;
   for (const entry of ranked) {
-    if (served.has(entry.entry_id)) continue;
+    if (served.has(entry.entry_id) || taken?.ids.has(entry.entry_id)) continue;
     const item = { ...entry, reserved: false };
     const cost = formatStartIndexLine(item, project, at).length + 1;
-    if (used + cost > capacity) break;
+    if (used + blockChars + cost > capacity) break;
     entries.push(item); used += cost;
   }
   if (!entries.length) return result([], 0, 'below_floor');
-  if (formatStartIndexSection(entries, poolCount - entries.length, project, at).length > budget * 4) {
+  if (blockChars + formatStartIndexSection(entries, poolCount - entries.length - skipped, project, at).length > budget * 4) {
     throw new Error('Start index exceeded its firm rendered allowance');
   }
   return result(entries, reserved, 'rendered');
+}
+
+// ─── CP-stm-100 Part B: the named-entry task block ─────────────────────────────────────────────────────────────────
+
+export const TASK_NAMED_CAP = 40;
+export const TASK_NAMED_FULL_SHARE = 0.4;
+export const TASK_BLOCK_SHARE = 0.5;
+
+export interface TaskBlockInput {
+  db: Database; data: SnapshotData; project: string; uuid: string | null; opening: string | undefined;
+  budget: number; capacity: number; poolIds: ReadonlySet<string>;
+  /** Where entries already show in this start: held in full, as summary lines, in Recent changes, in the curated prefix. */
+  heldFull: ReadonlySet<string>; summaryShown: ReadonlySet<string>; recentShown: ReadonlySet<string>; curated: ReadonlySet<string>;
+}
+
+export interface TaskBlock {
+  state: 'none' | 'disabled' | 'no_room' | 'empty' | 'rendered';
+  lines: string[];
+  /** Characters charged to the allotment: heading and every line with its newline (report 77 §3.2). */
+  chars: number;
+  /** Entries whose substantive line the block renders, in order; their pool part is not listed in the index. */
+  rendered: string[];
+  named: number;
+}
+
+/**
+ * The own-project IDs the opening names in canonical form, first 40 distinct by order of first mention, each with its
+ * currency and where it shows; full lines while the block is within 0.40 of the capacity, then compact lines, then one
+ * count line whose room is reserved; the whole block within half the capacity. No match head (S-4 declined).
+ */
+export function selectTaskBlock(input: TaskBlockInput): TaskBlock {
+  const { db, data, project, uuid } = input;
+  const numbers = [...new Set([...(input.opening ?? '').matchAll(ownCitationPattern(project, uuid))].map(match => match[1]))];
+  const none = (state: TaskBlock['state']): TaskBlock => ({ state, lines: [], chars: 0, rendered: [], named: numbers.length });
+  if (!numbers.length) return none('none');
+  if (input.budget === 0) return none('disabled');
+  const lineCost = (line: string) => line.length + 1;
+  const heading = `\n\n## ${TASK_HEADING}\n`.length;
+  const moreReserve = lineCost(taskMoreLine(numbers.length));
+  const cap = Math.floor(input.capacity * TASK_BLOCK_SHARE);
+  if (cap < heading + moreReserve) return none('no_room');
+  let resolved: Array<ReturnType<typeof resolveEntryIds>[number]> | null = null;
+  // Only the first TASK_NAMED_CAP can have a line; the rest are counted.
+  try { resolved = resolveEntryIds(db, numbers.slice(0, TASK_NAMED_CAP).map(n => uuid ? `${uuid}:${n}` : `${project}:${n}`)); } catch { resolved = null; }
+  // The entry's size is auxiliary: a failed size read (preparing or executing) leaves the size out, as for an entry with
+  // no recorded size; the line's currency and location come from the snapshot and stay as they are.
+  let sizeQuery: ReturnType<typeof db.query<{ estimated_tokens: number | null }, [string]>> | null = null;
+  try { sizeQuery = db.query<{ estimated_tokens: number | null }, [string]>('SELECT estimated_tokens FROM state_entries WHERE entry_id = ?'); }
+  catch { sizeQuery = null; }
+  const tokensOf = (entryId: string): number | null => {
+    if (!sizeQuery) return null;
+    try { return sizeQuery.get(entryId)?.estimated_tokens ?? null; } catch { return null; }
+  };
+  const rendered: string[] = [];
+  const renderedSet = new Set<string>();
+  const show = (id: string | null) => { if (id && !renderedSet.has(id)) { renderedSet.add(id); rendered.push(id); } };
+  const where = (id: string): keyof typeof TASK_WHERE | null => input.heldFull.has(id) ? 'full' : input.summaryShown.has(id) ? 'summary'
+    : input.recentShown.has(id) ? 'recent' : input.curated.has(id) ? 'index' : renderedSet.has(id) ? 'block' : null;
+  // The listed line without its "- {id} · " lead, with the entry's size before its summary.
+  const rest = (row: SnapshotRow): string => {
+    const line = formatListedEntry(navigation(row, data), project);
+    const lead = `- ${displayEntryId(row.entry_id, project)} · `;
+    const body = line.startsWith(lead) ? line.slice(lead.length) : line;
+    const title = String(row.title ?? 'Untitled').replace(/\s+/g, ' ').trim();
+    const tokens = tokensOf(row.entry_id);
+    const at = body.indexOf(' — ', Math.min(body.length, title.length + 3 + String(row.type).length));
+    return at >= 0 && tokens ? `${body.slice(0, at)} · ${tokens} tokens${body.slice(at)}` : body;
+  };
+  const row = (n: string, i: number): { full: string; compact: string; shows: string | null } => {
+    const id = `${project}:${n}`;
+    if (!resolved) return { full: `- ${id} · ${TASK_UNCHECKED}`, compact: `- ${id} · ${TASK_UNCHECKED}`, shows: null };
+    const address = resolved[i];
+    const entry = 'stored_id' in address ? data.byId.get(address.stored_id) : undefined;
+    if (!entry) return { full: `- ${id} · ${TASK_NOT_FOUND}`, compact: `- ${id} · ${TASK_NOT_FOUND}`, shows: null };
+    const title = String(entry.title ?? 'Untitled').replace(/\s+/g, ' ').trim();
+    if (entry.invalid_at !== null) {
+      let route: ReturnType<typeof findReplacement>;
+      try { route = data.evidence.get(entry.id)!.replacement ??= findReplacement(db, entry.id); }
+      catch { return { full: `- ${id} · ${TASK_UNCHECKED}`, compact: `- ${id} · ${TASK_UNCHECKED}`, shows: null }; }
+      const current = route.current ? data.byId.get(route.current) : undefined;
+      if (!route.immediate) return { full: `- ${id} · ${TASK_NO_SUCCESSOR} · ${title}`, compact: `- ${id} · ${TASK_NO_SUCCESSOR}`, shows: null };
+      if (!current) return { full: `- ${id} · ${TASK_NOT_ESTABLISHED} · ${title}`, compact: `- ${id} · ${TASK_NOT_ESTABLISHED}`, shows: null };
+      const verb = route.immediate.via === 'merge' ? 'merged into' : 'superseded by';
+      const successor = displayEntryId(current.entry_id, project);
+      const shown = where(current.entry_id);
+      return { full: `- ${id} · ${verb} ${successor} · ${title}${shown ? ` — ${successor} is ${TASK_WHERE[shown]}` : ` — ${successor}: ${rest(current)}`}`,
+        compact: `- ${id} · ${verb} ${successor}`, shows: shown ? null : current.entry_id };
+    }
+    const word = entry.epistemic_status === 'eliminated' ? 'ruled out' : entry.injection_priority === 'ARCHIVE' ? 'record' : 'current';
+    const shown = where(entry.entry_id);
+    if (shown) return { full: `- ${id} · ${word} · ${title} — ${TASK_WHERE[shown]}`, compact: `- ${id} · ${word}`, shows: null };
+    return { full: `- ${id} · ${word} · ${rest(entry)}`, compact: `- ${id} · ${word}`, shows: entry.entry_id };
+  };
+  const lines: string[] = [];
+  let length = heading;
+  let omitted = Math.max(0, numbers.length - TASK_NAMED_CAP);
+  numbers.slice(0, TASK_NAMED_CAP).forEach((n, i) => {
+    // Resolved lazily, so "above" reflects the lines already rendered.
+    const line = row(n, i);
+    if (length + lineCost(line.full) <= TASK_NAMED_FULL_SHARE * input.capacity && length + lineCost(line.full) + moreReserve <= cap) {
+      lines.push(line.full); length += lineCost(line.full); show(line.shows);
+    } else if (length + lineCost(line.compact) + moreReserve <= cap) { lines.push(line.compact); length += lineCost(line.compact); }
+    else omitted++;
+  });
+  if (omitted) { const line = taskMoreLine(omitted); lines.push(line); length += lineCost(line); }
+  if (!lines.length) return none('empty');
+  return { state: 'rendered', lines, chars: length, rendered, named: numbers.length };
 }

@@ -26,6 +26,16 @@
 export const READ_NOTE_SEARCH =
   "Rows with shown: passages or summary hold only part of the entry. Passages are chosen for the query's words (\u2026 marks a cut); other_matches counts other sentences holding the query's rarest word. Read the entry with sams_get_state before relying on what a row does not show.";
 
+/**
+ * CP-stm-100 §3.3 (prompt-craft B6): the `cited_currency` clause of the composed `note`, on a `sams_search` page or a
+ * `sams_get_state` result where any delivered row or entry carries a nonempty `cited_not_current`.
+ */
+export const READ_NOTE_CITED_CURRENCY = "cited_not_current checks only IDs of the entry's own project.";
+
+/** CP-stm-100 §3.3: the `unverified_currency` clause, where any delivered row or entry carries `cited_currency_unverified`. */
+export const READ_NOTE_UNVERIFIED_CURRENCY =
+  'cited_currency_unverified marks an entry whose cited IDs could not be checked; there, a missing cited_not_current does not mean none.';
+
 /** `full_text` cue of every passage or summary row. */
 export const READ_PARTIAL_ROW_CUE = 'not shown: sams_get_state returns it whole';
 
