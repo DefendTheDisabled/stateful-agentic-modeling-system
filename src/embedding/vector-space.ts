@@ -247,6 +247,13 @@ export function eligibleSpaces(db: Database, table: VectorTable, querySpace?: Ve
   const label = typeof querySpace === 'object' && querySpace ? querySpace.label
     : db.query<{ label: string | null }, [string]>('SELECT label FROM vector_spaces WHERE space_id=?').get(id)?.label;
   if (!label) return [];
+  // Every consumer, including direct fetches, obeys the table's concrete boundary.
+  // Same-label legacy permission cannot bridge two different manifest identities.
+  const declaration = db.query<TableSpaceRow, [string]>(
+    'SELECT space_id,legacy_label FROM vector_table_spaces WHERE vec_table=?',
+  ).get(table);
+  if (declaration?.space_id && declaration.space_id !== id) return [];
+  if (!declaration?.space_id && declaration?.legacy_label && declaration.legacy_label !== label) return [];
   const family = vectorFamily(table)!;
   if (family.allowedBindings && !family.allowedBindings.some(binding => labelFor(binding, EMBEDDING_MODEL_ID) === label)) return [];
   // Explicit query spaces have passed their provider's mode guard. Stored-to-stored readers
@@ -299,18 +306,31 @@ export function eligibleRowidsSql(
 
 export function getEligibleVector(db: Database, table: VectorTable, rowid: number,
   querySpace?: VectorSpace | string | null, mode?: VectorMode): Float32Array | null {
+  let opened = false;
   try {
     const family = vectorFamily(table);
     if (!family) return null;
     const storage = family.storage;
+    // The first metadata read pins a WAL snapshot through the physical fetch. A
+    // nested read savepoint never commits or takes over the caller's transaction.
+    db.exec('SAVEPOINT read_eligible_vector'); opened = true;
     const eligible = eligibleRowidsSql(db, table, querySpace, 'SELECT ?', [rowid], mode);
     const row = db.query<{ embedding: Uint8Array }, SQLQueryBindings[]>(`
       SELECT ${storage.vector} AS embedding FROM ${storage.table}
       WHERE ${storage.rowid} IN (${eligible.sql})`).get(...eligible.params as SQLQueryBindings[]);
-    if (!row?.embedding) return null;
-    const bytes = new Uint8Array(row.embedding);
-    return new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / Float32Array.BYTES_PER_ELEMENT);
-  } catch { return null; }
+    let result: Float32Array | null = null;
+    if (row?.embedding) {
+      const bytes = new Uint8Array(row.embedding);
+      result = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / Float32Array.BYTES_PER_ELEMENT);
+    }
+    db.exec('RELEASE read_eligible_vector'); opened = false;
+    return result;
+  } catch {
+    if (opened) {
+      try { db.exec('ROLLBACK TO read_eligible_vector; RELEASE read_eligible_vector'); } catch { /* preserve caller transaction on connection failure */ }
+    }
+    return null;
+  }
 }
 
 export interface MeaningUsability {

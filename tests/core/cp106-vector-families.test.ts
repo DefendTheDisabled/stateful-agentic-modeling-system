@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import { join } from 'node:path';
 import { initializeProjectDatabase } from '../../src/core/migrations.js';
 import * as schema from '../../src/core/schema.js';
 import { loadExtensions } from '../../src/core/database.js';
 import { BLOB_FAMILY, createBlobFixture, enrollBlobFixture } from '../fixtures/cp106-blob-family.js';
+import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
 // Optional runtime loaders keep whole-a8615f9 discovery intact. The feature contract is
 // asserted explicitly; internal semantic reverts (not import failure) prove the guards.
@@ -21,9 +23,10 @@ function api() {
   expect(typeof registry?.registerVectorFamily).toBe('function');
   return { r: registry!, v: spaces! };
 }
-function fixture(blob = false) {
+function fixture(blob = false, path = ':memory:') {
   const { r, v } = api();
-  const db = new Database(':memory:'); opened.push(db);
+  const db = new Database(path, { create: true }); opened.push(db);
+  if (path !== ':memory:') db.exec('PRAGMA journal_mode=WAL');
   db.exec('PRAGMA foreign_keys=ON'); initializeProjectDatabase(db);
   expect(loadExtensions(db).vecLoaded).toBe(true); schema.applyVecSchema(db);
   if (blob) { enrollBlobFixture(r); createBlobFixture(db); schema.installProvenanceTriggers(db); }
@@ -40,8 +43,94 @@ function state(db: Database, cosine = 1): number {
   expect(v.storeVector(db, { table: 'vec_state_entries', rowid: id, sourceText: 'state input', vector: unit(cosine), attribution: ATTR, path: 'scalar' }).stored).toBe(true);
   return id;
 }
+function knownLegacy(db: Database, id: number): string {
+  const { v } = api(), legacy = v.legacySpaceForBinding('webgpu/fp16')!;
+  db.query("UPDATE vector_provenance SET space_id=?,basis='legacy',input_sha256=NULL WHERE vec_table='vec_state_entries' AND vec_rowid=?")
+    .run(legacy.spaceId, id);
+  db.query(`INSERT INTO vector_legacy_provisional(vec_table,legacy_space_id,label,basis,decided_at)
+    VALUES('vec_state_entries',?,?,'boundary fixture',datetime('now'))`).run(legacy.spaceId, legacy.label);
+  return legacy.spaceId;
+}
 
 describe('CP106 compiled generic vector families and hard binding boundaries', () => {
+  test('direct legacy fetch respects the active concrete space, not only its matching label/dimension', () => {
+    const { db, v, q } = fixture(), id = state(db); knownLegacy(db, id);
+    const different = v.spaceFromAttribution({ ...ATTR, modelArtifactManifest: 'different exact model files' })!;
+    expect(different.label).toBe(q.label); expect(different.dimensions).toBe(q.dimensions); expect(different.spaceId).not.toBe(q.spaceId);
+    expect(v.meaningUsable(db, 'vec_state_entries', different).reason).toBe('model_files_differ');
+    expect(v.getEligibleVector(db, 'vec_state_entries', id, q)).toEqual(unit());
+    expect(v.getEligibleVector(db, 'vec_state_entries', id, different)).toBeNull();
+    expect(v.eligibleSpaces(db, 'vec_state_entries', different)).toEqual([]);
+  });
+
+  test('undeclared-table legacy label constrains direct eligibility, with a same-label provisional control', () => {
+    const { db, v, q } = fixture(), id = state(db); knownLegacy(db, id);
+    const cpu = v.legacySpaceForBinding('cpu/q8')!;
+    db.query("UPDATE vector_table_spaces SET space_id=NULL,legacy_label=? WHERE vec_table='vec_state_entries'").run(cpu.label);
+    expect(v.meaningUsable(db, 'vec_state_entries', q).reason).toBe('space_mismatch');
+    expect(v.getEligibleVector(db, 'vec_state_entries', id, q)).toBeNull();
+    expect(v.eligibleSpaces(db, 'vec_state_entries', q)).toEqual([]);
+    db.query("UPDATE vector_table_spaces SET legacy_label=? WHERE vec_table='vec_state_entries'").run(q.label);
+    expect(v.getEligibleVector(db, 'vec_state_entries', id, q)).toEqual(unit());
+  });
+
+  for (const change of ['verdict', 'first-active-cas'] as const) test(`direct fetch pins admission and physical bytes to one WAL snapshot: ${change}`, () => {
+    const path = join(createIsolatedTestDir('cp106-direct-snapshot-'), 'vectors.db');
+    const { db, v, q } = fixture(false, path), id = state(db), cohort = knownLegacy(db, id);
+    const different = v.spaceFromAttribution({ ...ATTR, modelArtifactManifest: 'cas winner exact files' })!;
+    v.registerVectorSpace(db, different);
+    if (change === 'verdict') db.query(`INSERT INTO vector_legacy_verdicts
+      VALUES ('vec_state_entries',?,?,'admitted',NULL,'before race',datetime('now'))`).run(cohort, q.spaceId);
+    else db.query("UPDATE vector_table_spaces SET space_id=NULL,legacy_label=? WHERE vec_table='vec_state_entries'").run(q.label);
+    const writer = new Database(path); opened.push(writer);
+    expect(loadExtensions(writer).vecLoaded).toBe(true); writer.exec('PRAGMA busy_timeout=2000');
+    let writes = 0;
+    const observed = new Proxy(db, { get(target, key) {
+      if (key === 'query') return (sql: string) => {
+        // Run the second connection's atomic commit AFTER eligibility was computed,
+        // BEFORE the physical SELECT. Distinct bytes discriminate a torn admission.
+        if (!writes && sql.includes('AS embedding FROM vec_state_entries')) {
+          writes++;
+          writer.transaction(() => {
+            if (change === 'verdict') writer.query(`UPDATE vector_legacy_verdicts SET verdict='refused'
+              WHERE vec_table='vec_state_entries' AND legacy_space_id=? AND space_id=?`).run(cohort, q.spaceId);
+            else expect(writer.query(`UPDATE vector_table_spaces SET space_id=?
+              WHERE vec_table='vec_state_entries' AND space_id IS NULL`).run(different.spaceId).changes).toBe(1);
+            writer.query('DELETE FROM vec_state_entries WHERE rowid=?').run(id);
+            writer.query('INSERT INTO vec_state_entries(rowid,content_embedding) VALUES (?,?)').run(id, new Uint8Array(unit(0).buffer));
+          })();
+        }
+        return target.query(sql);
+      };
+      const value = Reflect.get(target, key, target); return typeof value === 'function' ? value.bind(target) : value;
+    } });
+    expect(v.getEligibleVector(observed, 'vec_state_entries', id, q)).toEqual(unit()); // coherent OLD snapshot
+    expect(writes).toBe(1); expect(db.inTransaction).toBe(false);
+    expect(v.getEligibleVector(db, 'vec_state_entries', id, q)).toBeNull(); // coherent NEW refusal/space
+    expect(db.inTransaction).toBe(false); // even an empty/refused fetch releases its own savepoint
+    if (change === 'first-active-cas') expect(v.getEligibleVector(db, 'vec_state_entries', id, different)).toEqual(unit(0));
+  });
+
+  test('direct fetch owns a read savepoint outside a transaction and preserves the caller transaction inside one', () => {
+    const { db, v, q } = fixture(), id = state(db); let physicalReadInTransaction = false;
+    const observed = new Proxy(db, { get(target, key) {
+      if (key === 'query') return (sql: string) => {
+        if (sql.includes('AS embedding FROM vec_state_entries')) physicalReadInTransaction = target.inTransaction;
+        return target.query(sql);
+      };
+      const value = Reflect.get(target, key, target); return typeof value === 'function' ? value.bind(target) : value;
+    } });
+    db.exec('PRAGMA query_only=ON');
+    expect(v.getEligibleVector(observed, 'vec_state_entries', id, q)).toEqual(unit());
+    expect(() => db.exec("INSERT INTO project_meta(key,value) VALUES('read-only-probe','must not write')")).toThrow();
+    db.exec('PRAGMA query_only=OFF');
+    expect(physicalReadInTransaction).toBe(true); expect(db.inTransaction).toBe(false);
+    db.exec('BEGIN'); db.exec("INSERT INTO project_meta(key,value) VALUES('direct-fetch-outer-transaction','uncommitted')");
+    expect(v.getEligibleVector(observed, 'vec_state_entries', id, q)).toEqual(unit());
+    expect(db.inTransaction).toBe(true); db.exec('ROLLBACK');
+    expect(db.query("SELECT 1 FROM project_meta WHERE key='direct-fetch-outer-transaction'").get()).toBeNull();
+  });
+
   test('ordinary BLOB store fingerprints independent UTF16 slice and waits for owner atomic publication', () => {
     const { db, v, r, q } = fixture(true);
     expect(r.vectorFamilyPhysicalCount(db, BLOB_FAMILY)).toBe(0);
