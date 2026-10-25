@@ -30,7 +30,13 @@ test('CP106 G-MIX: old elector reads new generations but ignores the new recover
   expect((await elect(request, deps)).status).toBe('gpu_blocked');
   expect(readGpuRecovery(dir).status).toBe('ok'); expect(spawns).toBe(0);
   const old = await legacy('src/embedding/broker/election.ts');
+  const oldDiagnostics = await legacy('src/embedding/broker/diagnostics.ts');
+  writeDiagnostics(dir, { ...initialDiagnostics({ runtimeDirectory: dir, runtimeDirectoryBranch: 'xdg_state_home',
+    endpoint: 'cp106-test-endpoint', supervisorGeneration: 1, singletonScope: null, nowMs: now }),
+    events: [{ atMs: now, source: 'supervisor', event: 'gpu_recovery_wait' }] });
+  expect(oldDiagnostics.readDiagnostics(dir).status).toBe('malformed');
   expect((await old.elect(request, deps)).status).toBe('elected'); expect(spawns).toBe(1);
+  expect(oldDiagnostics.readDiagnostics(dir).status).toBe('ok'); // cold election replaces, not trusts, the incompatible diagnostic
 });
 test('CP106 G-MIX: new diagnostics members parse here, old reader rejects; old-vocabulary control parses in both', async () => {
   const dir = createIsolatedTestDir('cp106-old-diagnostics');
@@ -70,7 +76,7 @@ test('U1 ca56 real open/runner/B1 reads genuine 17 and migrated 18 without reset
     db.exec("INSERT INTO state_entries(entry_id,type,content,actor_type,embedding_status) VALUES('u1:1','observation','rollback input','agent','complete')");
     const vector = new Float32Array(768); vector[0] = 1;
     db.query('INSERT INTO vec_state_entries(rowid,content_embedding) VALUES(1,?)').run(vector);
-    db.close(); db = oldDatabase.openExistingDatabase(path);
+    db.close(); db = oldDatabase.openDatabase(path);
     expect(oldMigrations.initializeProjectDatabase(db).migrationResult).toMatchObject({ success: true, applied: [], current_version: 17 });
     expect(initializeProjectDatabase(db).migrationResult).toMatchObject({ success: true, applied: [18], current_version: 18 });
     expect(loadExtensions(db).vecLoaded).toBe(true); applyVecSchema(db);
@@ -79,9 +85,10 @@ test('U1 ca56 real open/runner/B1 reads genuine 17 and migrated 18 without reset
     const snapshot = () => JSON.stringify(['schema_migrations', 'state_entries', 'vector_provenance', 'vector_spaces', 'vector_table_spaces']
       .map(table => [table, db.query(`SELECT * FROM ${table} ORDER BY rowid`).all()]));
     const before = snapshot();
-    db.close(); db = oldDatabase.openExistingDatabase(path); expect(oldDatabase.loadExtensions(db).vecLoaded).toBe(true);
-    expect(oldMigrations.initializeProjectDatabase(db).migrationResult).toMatchObject({ success: true, applied: [], current_version: 18 });
+    db.close(); db = oldDatabase.openDatabase(path); expect(oldDatabase.loadExtensions(db).vecLoaded).toBe(true);
+    // Match ca56 plugin/index.ts:353-374: B1 precedes the migration runner.
     expect(oldSchema.ensureIndexTables(db, { vecLoaded: true }).outcome).toBe('present');
+    expect(oldMigrations.initializeProjectDatabase(db).migrationResult).toMatchObject({ success: true, applied: [], current_version: 18 });
     expect(snapshot()).toBe(before);
     expect(new Float32Array(db.query<any, []>('SELECT content_embedding FROM vec_state_entries WHERE rowid=1').get().content_embedding.buffer)[0]).toBe(1);
     expect(getEligibleVector(db, 'vec_state_entries', 1, spaceFromAttribution(attribution))).toEqual(vector);
