@@ -8,6 +8,7 @@ import { S9Source, createHistoryAdapter } from './history.js';
 import { admissionIdentity } from './identity.js';
 import { attachAdmission, noticeWriter, startFallback, tailMessage, MINIMAL_START_PREFIX, type NoticePolicy } from './notices.js';
 import { record } from './normalize.js';
+import { forkSettlement } from './fork.js';
 
 /** Internal DTO only: host identity survives summaries without inventing authored text. */
 const identityCarrier = (sessionID: string, agent: string): OpenCodeMessage => ({
@@ -67,6 +68,8 @@ export async function registerWork(context: Context, activation: Activation, sta
     state.systemInstructionHandler?.getSessionStartFacts(agent ?? 'unknown', id) ?? '');
   const minimal = new Map<string, NoticeStoreInput>();
   const stagedAdmissions = new Map<string, string>();
+  // P3c: fork inheritance settles before SAMS's first write in a forked session.
+  const forks = forkSettlement(context, activation, state);
   const report = (kind: string, error: unknown) => {
     try { activation.record('work-failed', { owner: activation.owner, kind, error: String(error) }); } catch { /* nonfatal */ }
   };
@@ -121,6 +124,8 @@ export async function registerWork(context: Context, activation: Activation, sta
     } else if (!session.revert) stagedAdmissions.delete(event.sessionID);
     entry = await history.enter(event.sessionID, { storeOnly: true }, session.revert ? { beforeID: session.revert.messageID } : undefined);
     if (!activation.admitting) return;
+    await forks.settle(session, entry.deps, 'prompt');
+    if (!activation.admitting) return;
     // Readiness belongs to a successful attachment, not an internally selected/discarded block.
     let ready = false;
     await state.messageHandler!.forHistory({ ...entry.deps, onRuntimeReady: () => { ready = true; } })
@@ -156,6 +161,8 @@ export async function registerWork(context: Context, activation: Activation, sta
     if (session.revert) return;
     entry = await history.enter(sessionID, event ? { served: event.model } : { storeOnly: true });
     if (!activation.admitting || !entry.deps.historyAvailable!(sessionID)) return;
+    await forks.settle(session, entry.deps, event ? 'context' : 'refresh');
+    if (!activation.admitting) return;
     const writer = noticeWriter(context, sessionID, entry.deps);
     const generation = state.sessionManager.historyGeneration(sessionID);
     if (!hasAdoptedLifecycleAuthority(readMigrationStatus(state.db!))) {
@@ -223,6 +230,16 @@ export async function registerWork(context: Context, activation: Activation, sta
     });
     activation.register(() => { void registration.dispose().catch(error => report(`${kind}:dispose`, error)); });
   }
+  // S11 (CP-ocp-074 Part B): awaited after the copy commits, in the child's Location, with the exact
+  // ordered [parentRowID, childRowID] map. A failure here does not undo the fork; recovery covers it.
+  const forkRegistration = await context.session.hook('fork', async event => {
+    try {
+      if (!activation.admitting) return;
+      await activation.run('work:fork', () => forks.eager(event,
+        sessionID => history.enter(sessionID, { storeOnly: true })), [], event.sessionID);
+    } catch (error) { report('fork', error); }
+  });
+  activation.register(() => { void forkRegistration.dispose().catch(error => report('fork:dispose', error)); });
   return { history, refresh: (sessionID: string) => prepare(sessionID),
     created: (event: { data: { sessionID: string; parentID?: string; agent?: string; model?: SessionInfo['model'] } }) => {
       const data = event.data;
@@ -233,5 +250,12 @@ export async function registerWork(context: Context, activation: Activation, sta
         state.sessionManager.setResolvedAgentName(data.sessionID, data.agent, state.db!);
       }
     },
-    forked: async (_event: unknown) => { /* P3-c: S11 eager map and witnessed cold recovery. */ } };
+    // session.forked carries no row map and is NOT delegation: no created()/session-tree edge.
+    // It is the earliest recovery chance when S11 failed or never ran; it waits for a complete witness.
+    forked: async (event: { data: { sessionID: string } }) => {
+      if (!state.resolvedConfig.hook_enabled) return;
+      const session = await context.session.get({ sessionID: event.data.sessionID });
+      if (session.id !== event.data.sessionID || !session.fork || session.location.directory !== context.location.directory) return;
+      await forks.settle(session, async () => (await history.enter(session.id, { storeOnly: true })).deps, 'event');
+    } };
 }

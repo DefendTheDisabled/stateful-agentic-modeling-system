@@ -11,7 +11,7 @@ export interface EventEffects {
   manager: SessionManager;
   created(event: Extract<SessionEvent, { type: 'session.created' }>): void | Promise<void>;
   refresh(sessionID: string): Promise<void>;
-  /** P3-c replaces this stub with fork recovery, never delegated-child classification. */
+  /** P3c fork recovery (work.ts/fork.ts); never delegated-child classification. */
   forked?(event: Extract<SessionEvent, { type: 'session.forked' }>): void | Promise<void>;
 }
 
