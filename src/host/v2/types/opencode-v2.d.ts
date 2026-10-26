@@ -125,6 +125,7 @@ declare module '@sams/opencode-v2' {
     readonly durable: { readonly aggregateID: string; readonly seq: number; readonly version: number };
   }
   export type SessionEvent =
+    | EventEnvelope<'session.deleted', { sessionID: string }>
     | EventEnvelope<'session.created', { sessionID: string; projectID: string; location: LocationRef; slug: string; version: string; parentID?: string; agent?: string; model?: ModelRef; [key: string]: unknown }>
     | EventEnvelope<'session.compaction.ended', { sessionID: string; reason: 'auto' | 'manual'; text: string; model?: ModelRef; native?: Record<string, unknown>; [key: string]: unknown }>
     | EventEnvelope<'session.revert.committed', { sessionID: string; to: string }>

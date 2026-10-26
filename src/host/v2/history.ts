@@ -163,7 +163,12 @@ export function materializeHistory(rows: readonly EncodedSessionMessage[], sessi
 
 export type HistoryDeps = Pick<MessageHandlerDeps, 'readHistory' | 'historyAvailable' | 'presenceEpoch' | 'startFacts'>;
 
-/** P3-b awaits enter at EVERY hook entry, then binds deps only for that invocation. No hooks installed here. */
+/**
+ * P3-b awaits enter at EVERY hook entry, then binds deps only for that invocation. No hooks installed here.
+ * Production's per-invocation MessageHandler.forHistory clones already prevent a positive cache from
+ * crossing entries. Retain presenceEpoch too: it carries that guarantee for a long-lived handler
+ * composition (including a future shared-instance-state fix), independently of the cloning strategy.
+ */
 export function createHistoryAdapter(source: HistorySource, startFacts?: MessageHandlerDeps['startFacts']) {
   const generations = new Map<string, number>();
   return {

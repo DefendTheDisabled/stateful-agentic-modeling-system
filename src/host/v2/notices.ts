@@ -1,6 +1,7 @@
 import type { Context, SessionPrompt } from '@sams/opencode-v2';
 import type { HistoryDeps } from './history.js';
 import type { NoticeStoreInput, NoticeStoreResult } from '../../plugin/message.js';
+import type { Activation } from './activation.js';
 
 /** Minimal facts are context notices, but cannot satisfy an adopted full-state selection. */
 export const MINIMAL_START_PREFIX = 'minimal:';
@@ -13,14 +14,18 @@ export function attachAdmission(event: SessionPrompt, notices: readonly NoticeSt
 }
 
 /** A CP-060 success returns an inbox item. Only the hook-entry history can prove a stored row. */
-export function noticeWriter(context: Context, sessionID: string, deps: HistoryDeps) {
+export function noticeWriter(context: Context, sessionID: string, deps: HistoryDeps,
+  activation: Pick<Activation, 'admitting' | 'abort'>, onPending?: (notice: NoticeStoreInput) => void) {
   const accepted: NoticeStoreInput[] = [];
   const store = async (notice: NoticeStoreInput): Promise<NoticeStoreResult> => {
+    // Cleanup may begin while the shared handler is still selecting. Never enqueue from its predecessor.
+    if (!activation.admitting || activation.abort.signal.aborted) return 'refused';
     const read = deps.readHistory!(sessionID, [], { storeOnly: true });
     if (read.status !== 'available') return 'refused';
     if (read.storedSnapshot.noticeKeys.has(notice.key)) return 'existing';
     await context.session.synthetic({ sessionID, text: notice.text,
       metadata: { stored_notice: { producer: notice.producer, key: notice.key, kind: notice.kind ?? 'event' } } });
+    onPending?.(notice);
     accepted.push(notice);
     return 'pending';
   };

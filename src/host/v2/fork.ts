@@ -52,8 +52,6 @@ export function forkSettlement(context: Context, activation: Activation, state: 
     if (has(readRecordedCarriers(db, child))) { settled.add(child); return; }
     const parent = readRecordedCarriers(db, parentID);
     if (!has(parent)) { settled.add(child); return; }
-    const deps = typeof entry === 'function' ? await entry() : entry;
-    if (!activation.admitting) return;
     let map = exact;
     const unknown = map ? 0 : parent.carrierIds.length;
     // S9's current seq relation is not the relation at fork time. Core remove/import reuses
@@ -67,6 +65,8 @@ export function forkSettlement(context: Context, activation: Activation, state: 
         return;
       }
     }
+    const deps = typeof entry === 'function' ? await entry() : entry;
+    if (!activation.admitting) return;
     // A late owned event may have invalidated this entry: the handler then copies nothing, and so do we.
     const read = deps.readHistory!(child, [], { storeOnly: true });
     if (read.status !== 'available' || !deps.historyAvailable!(child)) {

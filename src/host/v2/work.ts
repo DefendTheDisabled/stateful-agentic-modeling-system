@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import type { Context, SessionContext, SessionPrompt, SessionInfo } from '@sams/opencode-v2';
 import type { SAMSPluginState } from '../../plugin/index.js';
 import type { OpenCodeMessage, NoticeStoreInput } from '../../plugin/message.js';
@@ -6,9 +5,10 @@ import { hasAdoptedLifecycleAuthority, readMigrationStatus } from '../../plugin/
 import type { Activation } from './activation.js';
 import { S9Source, createHistoryAdapter } from './history.js';
 import { admissionIdentity } from './identity.js';
-import { attachAdmission, noticeWriter, startFallback, tailMessage, MINIMAL_START_PREFIX, type NoticePolicy } from './notices.js';
+import { attachAdmission, noticeWriter, startFallback, tailMessage, MINIMAL_START_PREFIX, minimalStartKey, type NoticePolicy } from './notices.js';
 import { record } from './normalize.js';
 import { forkSettlement, forkCopy } from './fork.js';
+import { pendingStartStore } from './pending-start.js';
 
 /** Internal DTO only: host identity survives summaries without inventing authored text. */
 const identityCarrier = (sessionID: string, agent: string): OpenCodeMessage => ({
@@ -74,6 +74,7 @@ export async function registerWork(context: Context, activation: Activation, sta
   const report = (kind: string, error: unknown) => {
     try { activation.record('work-failed', { owner: activation.owner, kind, error: String(error) }); } catch { /* nonfatal */ }
   };
+  const pendingStarts = pendingStartStore(state.db!, report);
   const identify = (session: SessionInfo, agent: string) => {
     const { context: sessionContext } = state.sessionManager.getOrCreateSession(state.db!, session.id, state.projectPath, agent);
     state.sessionManager.setResolvedAgentName(session.id, agent, state.db!);
@@ -87,14 +88,36 @@ export async function registerWork(context: Context, activation: Activation, sta
     return state.systemInstructionHandler.getStableInstructions(agent, session.parentID !== undefined, session.id) !== null;
   };
   type Entry = Awaited<ReturnType<typeof history.enter>>;
+  const restorePending = (id: string, entry: Entry) => {
+    const read = entry.deps.readHistory!(id, [], { storeOnly: true });
+    if (read.status !== 'available') return;
+    const saved = pendingStarts.read(id);
+    const session = state.sessionManager.getSession(id);
+    if (!session || !saved) return;
+    if (saved.epochId !== read.storedSnapshot.presence.epochId || read.storedSnapshot.noticeKeys.has(saved.key)) {
+      pendingStarts.remove(id);
+      if (!session.startWrite && session.pendingStart?.key === saved.key) session.pendingStart = null;
+      if (minimal.get(id)?.key === saved.key) minimal.delete(id);
+      return;
+    }
+    if (minimalStartKey(saved.key)) {
+      if (!minimal.has(id)) minimal.set(id, { producer: 'sams', key: saved.key, text: saved.text, kind: 'context' });
+    } else if (!session.pendingStart && !read.storedSnapshot.presence.present) {
+      session.pendingStart = { key: saved.key, text: saved.text, selectionMs: saved.selectionMs };
+    }
+  };
   const minimalStart = (id: string, entry: Entry): NoticeStoreInput | null => {
     const view = entry.deps.readHistory!(id, [], { storeOnly: true });
     if (view.status !== 'available') return null;
     if (entry.minimalStartPresent || view.storedSnapshot.presence.present) { minimal.delete(id); return null; }
     let notice = minimal.get(id);
+    if (notice && notice.key !== `${MINIMAL_START_PREFIX}${view.storedSnapshot.presence.epochId}`) {
+      minimal.delete(id); notice = undefined;
+    }
     if (notice && view.storedSnapshot.noticeKeys.has(notice.key)) { minimal.delete(id); notice = undefined; }
     if (!notice) {
-      notice = { producer: 'sams', key: `${MINIMAL_START_PREFIX}${randomUUID()}`, kind: 'context', text: `\n\nYour session ID: ${id}` };
+      // CP-060 scopes dedupe by session. No consumer depends on the old random suffix.
+      notice = { producer: 'sams', key: `${MINIMAL_START_PREFIX}${view.storedSnapshot.presence.epochId}`, kind: 'context', text: `\n\nYour session ID: ${id}` };
       minimal.set(id, notice);
     }
     return notice;
@@ -145,11 +168,15 @@ export async function registerWork(context: Context, activation: Activation, sta
       // Old waiting inputs will be deleted by this commit. Do not reuse an unrequested
       // pre-undo selection; an already-requested writer remains the one-key authority.
       state.sessionManager.markHistoryRemoval(event.sessionID);
-      if (!sessionContext.startWrite) sessionContext.pendingStart = null;
+      if (!sessionContext.startWrite) {
+        sessionContext.pendingStart = null;
+        pendingStarts.remove(event.sessionID);
+      }
       minimal.delete(event.sessionID);
     } else if (!session.revert) stagedAdmissions.delete(event.sessionID);
     entry = await history.enter(event.sessionID, { storeOnly: true }, session.revert ? { beforeID: session.revert.messageID } : undefined);
     if (!activation.admitting) return;
+    restorePending(event.sessionID, entry);
     await forks.settle(session, entry.deps, 'prompt');
     if (!activation.admitting) return;
     // Readiness belongs to a successful attachment, not an internally selected/discarded block.
@@ -189,9 +216,16 @@ export async function registerWork(context: Context, activation: Activation, sta
     if (session.revert) return;
     entry = await history.enter(sessionID, event ? { served: event.model } : { storeOnly: true });
     if (!activation.admitting || !entry.deps.historyAvailable!(sessionID)) return;
+    restorePending(sessionID, entry);
     await forks.settle(session, entry.deps, event ? 'context' : 'refresh');
     if (!activation.admitting) return;
-    const writer = noticeWriter(context, sessionID, entry.deps);
+    const writer = noticeWriter(context, sessionID, entry.deps, activation, notice => {
+      if (notice.producer !== 'sams' || notice.kind !== 'context') return;
+      const read = entry!.deps.readHistory!(sessionID, [], { storeOnly: true });
+      if (read.status !== 'available') return; // a removed/obsolete session must not recreate the record
+      pendingStarts.save({ sessionID, key: notice.key, text: notice.text,
+        selectionMs: sessionContext.pendingStart?.selectionMs ?? Date.now(), epochId: read.storedSnapshot.presence.epochId });
+    });
     const generation = state.sessionManager.historyGeneration(sessionID);
     const facts = forkFacts(session, agent, entry);
     if (!hasAdoptedLifecycleAuthority(readMigrationStatus(state.db!))) {
@@ -282,6 +316,12 @@ export async function registerWork(context: Context, activation: Activation, sta
   });
   activation.register(() => { void forkRegistration.dispose().catch(error => report('fork:dispose', error)); });
   return { history, refresh: (sessionID: string) => prepare(sessionID),
+    removed: (sessionID: string) => {
+      pendingStarts.remove(sessionID);
+      minimal.delete(sessionID); pendingForkFacts.delete(sessionID); stagedAdmissions.delete(sessionID);
+      const session = state.sessionManager.getSession(sessionID);
+      if (session) session.pendingStart = null;
+    },
     created: (event: { data: { sessionID: string; parentID?: string; agent?: string; model?: SessionInfo['model'] } }) => {
       const data = event.data;
       const { context: existing } = state.sessionManager.getOrCreateSession(state.db!, data.sessionID, state.projectPath);
