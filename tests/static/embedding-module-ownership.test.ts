@@ -593,9 +593,13 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // file stays uniformly CRLF.
     // CP-stm-107 P1: reviewed diff only forwards optional backupLifetime, preserving CRLF;
     // no message part or Group-B mechanism added. Re-pinned on the final CRLF bytes (F3).
+    // CP-stm-107 P3a: optional synchronous stored-snapshot readers, per-view presence token,
+    // membership-qualified reconciliation and start-facts decoration. Absent deps retain v1;
+    // no hook or message part is appended. Intent checked against the diff and Fable review;
+    // message.ts remains uniform CRLF. Previous pin ca9c392f… .
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('ca9c392fca0d7da8606c8765280b76daf630530a8b07ab331a765d6b2bc336cb');
+      .toBe('15ba0d98191e1778ee1390004842c5d8eef034b97ba5ba59a2d3041f14289710');
   });
 
   test('the registered hook set is frozen - none added', () => {
