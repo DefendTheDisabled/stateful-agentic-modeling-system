@@ -94,7 +94,7 @@ export function startEmbeddingNotice(selectedAt: string, provider: EmbeddingProv
   const at = localOffsetTime(selectedAt);
   let report: string;
   if ('covered' in failure) {
-    report = `Meaning matching at session start (${at}) covered ${failure.covered} of ${failure.total} current entries; the rest await re-embedding and were matched by words only.`;
+    report = `Meaning matching at session start covered ${failure.covered} of ${failure.total} listable entries; the other ${failure.total - failure.covered} await embedding and could not be listed as matches. sams_search still finds them by words.`;
   } else if (failure.reason === 'query_embedding_missed') {
     report = `Meaning matching at session start (${at}) was unavailable for this opening message only (${(failure as MeaningSkipped).detail ?? 'refused'}). Search again before concluding something is absent.`;
   } else if (view.state === 'recovering' || view.state === 'needs_attention') {

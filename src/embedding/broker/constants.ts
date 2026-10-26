@@ -598,12 +598,12 @@ export function backgroundBudgetMs(
 
 /**
  * The largest `remainingBudgetMs` **this implementation** can put on the wire, over every
- * kind, class and legal item count on the one measured binding.
+ * kind, class and legal item count on every measured binding.
  *
- * `foreground` dominates `background` for every kind because it adds a positive term, and
- * `document_batch` at {@link EMBEDDING_MAX_BATCH_SIZE} dominates the scalars, so per binding
- * the maximum is one expression rather than a search. It is written as the explicit maximum
- * anyway, so the shape holds without re-reasoning.
+ * `foreground` dominates background scalars because it adds a positive term. Background
+ * `document_batch` has a separate 15 s floor that can exceed foreground on a fast binding,
+ * so both classes' batch budgets are included at {@link EMBEDDING_MAX_BATCH_SIZE}, where
+ * their monotone formulas reach the largest legal item-count budget.
  *
  * ## Now a maximum over EVERY measured binding — B1
  *
@@ -633,6 +633,7 @@ export const LARGEST_CLIENT_WIRE_BUDGET_MS = Math.max(
     foregroundBudgetMs('query', 1, binding),
     foregroundBudgetMs('document', 1, binding),
     foregroundBudgetMs('document_batch', EMBEDDING_MAX_BATCH_SIZE, binding),
+    backgroundBudgetMs('document_batch', EMBEDDING_MAX_BATCH_SIZE, binding),
   ]),
 );
 

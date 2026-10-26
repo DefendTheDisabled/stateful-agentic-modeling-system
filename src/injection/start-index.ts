@@ -11,7 +11,7 @@ import { ownCitationPattern } from '../core/citations.js';
 import { findReplacement } from '../core/replacement.js';
 import { formatStartIndexLine, formatStartIndexSection, startIndexOverhead, formatListedEntry, displayEntryId,
   TASK_HEADING, TASK_WHERE, TASK_NOT_FOUND, TASK_UNCHECKED, TASK_NO_SUCCESSOR, TASK_NOT_ESTABLISHED, taskMoreLine } from './formatting.js';
-import { navigation, newestCreated, isoInstant, subsequentActiveDays, isCurrentStartRow, type RatingEvidence,
+import { navigation, newestCreated, isoInstant, subsequentActiveDays, type RatingEvidence,
   type SnapshotData, type SnapshotRow } from './snapshot-data.js';
 
 // Provisional nomic-v1.5/768 embedQuery search_query:/mean-normalized pilot calibration
@@ -98,18 +98,17 @@ export function readStartIndexEvidence(
         queryEvaluated = verdict.usable;
         if (!verdict.usable) return;
         // Eligibility is resolved once in THIS snapshot, not re-read for every entry and never cached across starts.
-        const current = data.rows.filter(isCurrentStartRow);
-        const vectors = getEligibleVectors(db, 'vec_state_entries', current.map(row => row.id), querySpace);
-        const rankedIds = new Set(universe.map(row => row.id));
+        // The ranking universe excludes held entries, Session Performance and hidden profiles.
+        const vectors = getEligibleVectors(db, 'vec_state_entries', universe.map(row => row.id), querySpace);
         let covered = 0;
-        for (const row of current) {
+        for (const row of universe) {
           try {
             const stored = vector(vectors.get(row.id));
             const value = stored ? cosine(query, stored) : null;
-            if (value !== null) { covered++; if (rankedIds.has(row.id)) cosines.set(row.id, value); }
+            if (value !== null) { covered++; cosines.set(row.id, value); }
           } catch { /* A missing/bad row vector affects matching only. */ }
         }
-        meaningCoverage = { covered, total: current.length };
+        meaningCoverage = { covered, total: universe.length };
       });
     } catch {
       queryEvaluated = false;

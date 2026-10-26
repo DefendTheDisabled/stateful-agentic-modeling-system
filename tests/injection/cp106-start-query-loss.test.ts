@@ -123,7 +123,7 @@ for (const retained of [false, true]) for (const missing of [0, 5, 10, 15]) {
     expect(p.calls.query).toBe(1); expect(result.metadata.scoring_mode).toBe('query_aware');
     if (missing < 10) expect(result.metadata.embedding_notice).toBeUndefined();
     else {
-      expect(result.metadata.embedding_notice).toContain(`covered ${100 - missing} of 100 current entries; the rest await re-embedding and were matched by words only.`);
+      expect(result.metadata.embedding_notice).toContain(`Meaning matching at session start covered ${100 - missing} of 100 listable entries; the other ${missing} await embedding and could not be listed as matches. sams_search still finds them by words.`);
       expect(result.metadata.embedding_notice).not.toMatch(/skipped|unavailable/);
     }
   });
@@ -131,7 +131,7 @@ for (const retained of [false, true]) for (const missing of [0, 5, 10, 15]) {
 test('U6 F-B pending-only pool ran with zero coverage, not an unavailable lane', async () => {
   const result = await start(fresh(100), provider('healthy').value);
   expect(result.metadata.scoring_mode).toBe('query_aware');
-  expect(result.metadata.embedding_notice).toContain('covered 0 of 100 current entries');
+  expect(result.metadata.embedding_notice).toContain('covered 0 of 100 listable entries; the other 100 await embedding');
   expect(result.metadata.embedding_notice).not.toMatch(/skipped|unavailable/);
 });
 test('U6 F-B provider down keeps the actual skipped-lane notice', async () => {
@@ -141,6 +141,19 @@ test('U6 F-B provider down keeps the actual skipped-lane notice', async () => {
   expect(result.metadata.embedding_notice).toContain('was skipped (broker_unavailable:');
   expect(result.metadata.embedding_notice).toContain('similar-entries lane was unavailable');
 });
+for (const excluded of ['Session Performance', 'hidden profiles', 'held entries']) for (const missing of [0, 15]) {
+  test(`U6 CU6-2 listable coverage excludes pending ${excluded}, with ${missing}% real uncovered`, async () => {
+    const db = fresh(100); cover(db, missing);
+    const fields = excluded === 'Session Performance' ? { type: 'agent_state', section: 'Session Performance/test' }
+      : excluded === 'hidden profiles' ? { type: 'agent_state', section: 'Performance Patterns', subject_id: 'hidden-agent' }
+        : { injection_priority: 'ALWAYS_LOADED' };
+    for (let n = 101; n <= 125; n++) seed(db, n, { ...fields, content: `pending excluded ${n}`, estimated_tokens: 4,
+      created_at: '2026-10-01 00:00:00', modified_at: '2026-10-01 00:00:00' });
+    const result = await start(db, provider('healthy').value);
+    if (missing === 0) expect(result.metadata.embedding_notice).toBeUndefined();
+    else expect(result.metadata.embedding_notice).toContain('covered 85 of 100 listable entries; the other 15 await embedding');
+  });
+}
 test('G-QLAT AUDN reports the document call miss without a second query embedding; hash/skip exceptions remain', async () => {
   const db = fresh(0), p = provider();
   const input = { type: 'observation' as const, content: 'a distinct document with its own meaningful explanation' };

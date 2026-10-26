@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import type { Database, SQLQueryBindings } from 'bun:sqlite';
 import { EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_ID } from '../constants.js';
-import { sourcedVectorRowidsSql, vectorFamily, vectorFamilySourcesPresent, type VectorSourceRow } from './vector-family.js';
+import { physicalVectorRowidsSql, sourcedVectorRowidsSql, vectorFamily, vectorFamilySourcesPresent, type VectorSourceRow } from './vector-family.js';
 import { prepareDocumentInput, TEXT_PREPARATION_ID } from './text-preparation.js';
 
 /** Family IDs are compiled registrations; a string alone grants no store/read permission. */
@@ -358,7 +358,8 @@ export function vectorFamilyPopulation(db: Database, table: VectorTable, querySp
     const physical = sourcedVectorRowidsSql(table);
     const total = db.query<{ n: number }, []>(`SELECT count(*) AS n FROM (${physical})`).get()!.n;
     const ids = eligibleRowidsSql(db, table, querySpace, undefined, [], mode);
-    const eligible = db.query<{ n: number }, SQLQueryBindings[]>(`SELECT count(*) AS n FROM (${physical})
+    // Eligibility already requires a current source row; do not repeat the orphan lookup.
+    const eligible = db.query<{ n: number }, SQLQueryBindings[]>(`SELECT count(*) AS n FROM (${physicalVectorRowidsSql(table)})
       WHERE rowid IN (${ids.sql})`).get(...ids.params as SQLQueryBindings[])!.n;
     const byBasis = new Map(db.query<{ basis: string; n: number }, [string]>(`SELECT p.basis,count(*) AS n
       FROM (${physical}) v JOIN vector_provenance p ON p.vec_table=? AND p.vec_rowid=v.rowid GROUP BY p.basis`).all(table)
@@ -387,7 +388,7 @@ export function meaningUsable(db: Database, table: VectorTable, querySpace: Vect
     const physical = sourcedVectorRowidsSql(table);
     const total = db.query<{ count: number }, []>(`SELECT count(*) AS count FROM (${physical})`).get()?.count ?? 0;
     const eligible = db.query<{ count: number }, SQLQueryBindings[]>(`
-      SELECT count(*) AS count FROM (${physical}) WHERE rowid IN (${ids.sql})`).get(...ids.params as SQLQueryBindings[])?.count ?? 0;
+      SELECT count(*) AS count FROM (${physicalVectorRowidsSql(table)}) WHERE rowid IN (${ids.sql})`).get(...ids.params as SQLQueryBindings[])?.count ?? 0;
     const concreteRefusal = !!db.query<{ found: number }, [string, string]>(`
       SELECT 1 AS found FROM vector_legacy_verdicts WHERE vec_table=? AND space_id=? AND verdict='refused' LIMIT 1`).get(table, querySpace.spaceId);
     const reason: MeaningSkipReason = concreteRefusal ? 'legacy_refused' : 'checking';
