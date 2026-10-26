@@ -615,6 +615,24 @@ describe('CP-106 coverage refuses uniqueness constraints its victim triggers do 
     a.exec('DROP INDEX probe_partial_title');
     expect(paths(a, 'vec_state_entries')).toEqual(['built']);
   });
+  test('a unique index repeating a provenance column is not mistaken for (vec_table, vec_rowid)', () => {
+    for (const columns of ['vec_table,vec_table', 'vec_rowid,vec_table'] as const) { // the second is the genuine-key control
+      const { a } = fixture(); pragmas(a);
+      const [x, y] = [state(a), state(a)];
+      a.query("DELETE FROM vector_provenance WHERE vec_table='vec_state_entries' AND vec_rowid=?").run(y);
+      a.exec(`CREATE UNIQUE INDEX probe_repeat ON vector_provenance(${columns})`);
+      installCoverageLogTriggers(a);
+      expect(missingCoverageLogTriggers(a)).toEqual([]);
+      expectExact(a, `${columns}: initial`);
+      a.query(`INSERT OR REPLACE INTO vector_provenance(vec_table,vec_rowid,space_id,execution_binding,embedding_path,input_sha256,basis)
+        SELECT vec_table,?,space_id,execution_binding,embedding_path,input_sha256,basis FROM vector_provenance
+        WHERE vec_table='vec_state_entries' AND vec_rowid=?`).run(y, x);
+      if (columns === 'vec_table,vec_table') expect(a.query("SELECT 1 FROM vector_provenance WHERE vec_table='vec_state_entries' AND vec_rowid=?").get(x)).toBeNull();
+      expectExact(a, `${columns}: provenance REPLACE for another rowid`);
+      cutEqualsJoin(a, `${columns}: provenance REPLACE for another rowid`);
+      expect(paths(a, 'vec_state_entries')).toEqual(['replayed']);
+    }
+  });
   test('M3-C: REPLACE substituting a NOT NULL key column default for NULL (shipped session chunk_index) is logged', () => {
     for (const value of [null, 0] as const) { // 0 is the control: the same victim without the substitution
       const { a } = fixture(); pragmas(a);

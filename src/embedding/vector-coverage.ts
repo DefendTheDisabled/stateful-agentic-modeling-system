@@ -101,11 +101,12 @@ export function coverageLogTriggerDefinitions(db: Database): TriggerDefinition[]
   const log = (rows: string) => `INSERT INTO vector_coverage_log(vec_table,vec_rowid) ${rows};`;
   const columns = (names: string[]) => [...new Set(names)].map(quoted).join(',');
   const defs: TriggerDefinition[] = [{ name: 'vcl_prune', sourceTable: 'vector_coverage_log', sql: PRUNE_TRIGGER_SQL }];
-  /** keyColumns: a constraint on exactly these columns names only victims with the new row's own key (logged after). */
+  /** keyColumns: a constraint on exactly this set of columns names only rows with the new row's own key (logged after).
+   * Compared as distinct sets: an index repeating one column, e.g. (vec_table, vec_table), is not this key. */
   const victims = (prefix: string, table: string, key: (row: string) => string, rowidVictims: boolean, keyColumns: string[] = []) => {
     const all = uniqueKeys(db, table);
     if (!all) return; // supported() refuses this table's families
-    const same = (cols: string[]) => cols.length === keyColumns.length && cols.every(c => keyColumns.includes(c));
+    const same = (cols: string[]) => { const distinct = new Set(cols); return distinct.size === keyColumns.length && keyColumns.every(c => distinct.has(c)); };
     const keys = all.filter(cols => !same(cols));
     // A REPLACE stores a NOT NULL column's default in place of an explicit NULL only after BEFORE triggers have seen
     // NEW = NULL. When such a key column is NULL, a second match takes any value of it (an over-approximation that runs
