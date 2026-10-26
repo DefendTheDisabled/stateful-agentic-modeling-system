@@ -45,7 +45,6 @@ import {
   PASSIVE_DECAY_INTERVAL,
   DEFAULT_EMBEDDING_BROKER_ENABLED,
   DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER,
-  DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER_LINUX,
   DEFAULT_EMBEDDING_BROKER_IDLE_SHUTDOWN_MS,
   EMBEDDING_BROKER_IDLE_SHUTDOWN_MAX_MS,
   EMBEDDING_BROKER_IDLE_SHUTDOWN_MIN_MS,
@@ -54,7 +53,7 @@ import {
 // a pure function over two string literals — `execution-profile.ts` imports only node
 // builtins, so config resolution acquires no model code, no FFI and no broker runtime.
 import { parseExecutionProvider, type ExecutionProvider } from '../embedding/broker/execution-profile.js';
-import { resolveEmbeddingMode, type EmbeddingModeResolution } from '../embedding/mode.js';
+import { resolveEmbeddingMode, platformDefaultEmbeddingMode, type EmbeddingModeResolution } from '../embedding/mode.js';
 
 // ─── SamsConfig Interface ────────────────────────────────────
 
@@ -123,8 +122,9 @@ export interface SamsConfig {
    */
   embedding_broker_enabled: boolean;
   /**
-   * CP-stm-106: absent key requests GPU on every platform. CPU-only is an
-   * explicit global/custom choice, never a project override or failure fallback.
+   * CP-stm-106 (G1 option 3): an absent key takes this build's platform default, GPU-only where the
+   * build has a GPU binding and CPU-only where it has none (embedding/mode.ts GPU_EMBEDDING_PLATFORMS).
+   * Otherwise the mode is an explicit global/custom choice, never a project override or failure fallback.
    *
    * `cpu | webgpu` only — the two tabled `PROFILE_BINDINGS`. An unrecognised value falls back
    * to the current value rather than being accepted, because a client that declares an
@@ -167,11 +167,11 @@ export interface SamsConfig {
   passive_decay_interval: number;
 }
 
-/** Resolve once, below all config layers. Other platforms keep the prior inert
- * value and are refused by composition, never given Linux custody. */
+/** Resolve once, below all config layers, from this build's platform capability (embedding/mode.ts):
+ * GPU-only where the build has a GPU binding, the CPU-only single space where it has none (CP-stm-106 G1
+ * option 3). Unsupported platforms are still refused by composition, never given Linux custody. */
 export function defaultEmbeddingBrokerExecutionProvider(platform: string = process.platform): ExecutionProvider {
-  return platform === 'linux' ? DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER_LINUX
-    : DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER;
+  return platformDefaultEmbeddingMode(platform) === 'cpu_only' ? 'cpu' : DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER;
 }
 
 // ─── Defaults ────────────────────────────────────────────────
@@ -677,7 +677,7 @@ export function resolveConfigDetailed(
   }
 
   const mode = resolveEmbeddingMode({ global: globalOverrides, custom: customLayer,
-    project: projectOverrides, brokerEnabled: config.embedding_broker_enabled });
+    project: projectOverrides, brokerEnabled: config.embedding_broker_enabled, platform });
   // The merged project's CPU key must not leak back into provider selection.
   config = { ...config, embedding_mode: mode.mode, embedding_mode_source: mode.source,
     embedding_mode_anomaly: mode.anomaly,
