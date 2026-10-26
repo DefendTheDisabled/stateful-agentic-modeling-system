@@ -1,5 +1,5 @@
 import type { Context, Cleanup, ToolInfo, ToolContext, PermissionInput, ShapingKind, ShapingRequest, SessionInfo,
-  SessionHooks, MessagesInput, EncodedSessionMessage, SyntheticInput, SyntheticItem, SessionEvent, StoredNotice } from '@sams/opencode-v2';
+  SessionHooks, SessionPrompt, MessagesInput, EncodedSessionMessage, SyntheticInput, SyntheticItem, SessionEvent, StoredNotice } from '@sams/opencode-v2';
 
 /** ede71dcb74 Promise subset. Sequence positions are private, never part of S9 output.
  * This is a controllable fixture, not Core's complete decoder, scheduler or durable event log. */
@@ -13,6 +13,9 @@ export function fakeHost(directory: string, canonical = directory) {
   const messageRows = new Map<string, Array<{ seq: number; message: EncodedSessionMessage }>>();
   const messageFailures = new Map<string, Error>();
   const waiting = new Map<string, SyntheticItem[]>();
+  const prompts = new Map<string, SessionPrompt>();
+  /** Bounded CP-060 fixture: a control already ahead of every waiting notice. */
+  const controlAhead = new Set<string>();
   const subscribers = new Set<{ queue: SessionEvent[]; wake?: () => void }>();
   let nextID = 0;
   // Effect4 runPromise preserves these tagged Error objects (p3-0/error-shapes.json).
@@ -39,7 +42,7 @@ export function fakeHost(directory: string, canonical = directory) {
     location: { directory, project: { id: 'fixture-project', directory: canonical, canonical } },
     app: { name: 'opencode', version: 'ede71dcb74', channel: 'test' },
     options: {}, generationCalls: 0, subscriptions: 0,
-    tools, assertions, hooks, sessions, messageRows, messageFailures, waiting,
+    tools, assertions, hooks, sessions, messageRows, messageFailures, waiting, queuedPrompts: prompts, controlAhead,
     agents: [] as Array<{ id: string }>, rosterCalls: 0, wakes: 0,
     agent: { async list() { host.rosterCalls++; return { location: { directory }, data: host.agents }; } },
     session: {
@@ -108,10 +111,37 @@ export function fakeHost(directory: string, canonical = directory) {
     },
     /** Explicit boundary control; admission alone never populates S9. */
     promoteSynthetics(sessionID: string) {
+      if (controlAhead.has(sessionID)) return;
       const rows = messageRows.get(sessionID) ?? [];
-      for (const item of waiting.get(sessionID) ?? []) rows.push({ seq: Math.max(-1, ...rows.map(row => row.seq)) + 1,
-        message: { id: item.id, type: 'synthetic', time: item.time, ...item.payload } });
+      for (const item of waiting.get(sessionID) ?? []) {
+        const notice = marker(item.payload.metadata?.stored_notice);
+        if (notice && rows.some(row => {
+          const previous = row.message.type === 'synthetic' && marker(row.message.metadata?.stored_notice);
+          return previous && previous.producer === notice.producer && previous.key === notice.key;
+        })) continue;
+        rows.push({ seq: Math.max(-1, ...rows.map(row => row.seq)) + 1,
+          message: { id: item.id, type: 'synthetic', time: item.time, ...item.payload } });
+      }
       messageRows.set(sessionID, rows); waiting.set(sessionID, []);
+    },
+    queuePrompt(event: SessionPrompt) { prompts.set(event.messageID, structuredClone(event)); },
+    cancelPrompt(messageID: string) { prompts.delete(messageID); },
+    /** CP-060: a prompt and its attachments store atomically, notices first, deduped per session/key. */
+    promotePrompt(messageID: string) {
+      const event = prompts.get(messageID);
+      if (!event) throw new Error('Unknown queued prompt');
+      const rows = structuredClone(messageRows.get(event.sessionID) ?? []);
+      const append = (message: EncodedSessionMessage) => rows.push({ seq: Math.max(-1, ...rows.map(row => row.seq)) + 1, message });
+      for (const attachment of event.notices) {
+        const notice = marker(attachment.stored_notice, true);
+        if (!notice) continue;
+        if (rows.some(row => { const old = row.message.type === 'synthetic' && marker(row.message.metadata?.stored_notice);
+          return old && old.producer === notice.producer && old.key === notice.key; })) continue;
+        append({ id: `msg_fixture_${++nextID}`, type: 'synthetic', text: attachment.text,
+          time: { created: Date.now() }, metadata: { stored_notice: notice } });
+      }
+      append({ id: event.messageID, type: 'user', text: event.prompt.text, time: { created: Date.now() } });
+      messageRows.set(event.sessionID, rows); prompts.delete(messageID);
     },
     async dispatch<Name extends keyof SessionHooks>(name: Name, event: SessionHooks[Name]) {
       for (const callback of hooks.get(name) ?? []) await callback(event as unknown as ShapingRequest);

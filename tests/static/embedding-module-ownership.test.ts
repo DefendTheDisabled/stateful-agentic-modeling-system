@@ -597,9 +597,14 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // membership-qualified reconciliation and start-facts decoration. Absent deps retain v1;
     // no hook or message part is appended. Intent checked against the diff and Fable review;
     // message.ts remains uniform CRLF. Previous pin ca9c392f… .
+    // CP-stm-107 P3b: forHistory binds an immutable entry/callback; pending receipts
+    // cannot confirm rows, and an injected whole-store reader retains a late-event
+    // pending key. Without those deps, v1 still clears on removal and uses its exact
+    // stored/existing answers. No hook, message part or Group-B mechanism is added
+    // here. Intent checked against the diff and the targeted Opus source audit.
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('15ba0d98191e1778ee1390004842c5d8eef034b97ba5ba59a2d3041f14289710');
+      .toBe('127d28e2f74d3fd5bee515e2837a8ab317c4c92e28c4e0522b28d7e50edfdac8');
   });
 
   test('the registered hook set is frozen - none added', () => {
