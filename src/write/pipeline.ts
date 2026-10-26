@@ -70,6 +70,11 @@ export function pendingEmbeddingNote(
   produced?: AttributedEmbedding,
 ): WriteEmbeddingNote | undefined {
   if (result?.stored || (result && (result.reason === 'source_changed' || result.reason === 'row_gone'))) return undefined;
+  // CP-stm-106 G1 R-2: a caller that supplies no producer asked for no vector (CP-060's semantic executor,
+  // provider-less migrations). Its row stays pending for the drains exactly as before CP-106, and its result keeps
+  // the pre-CP-106 key set that CP-060's post-execution verifier pins. The 2.3.1 note reports why a REQUESTED
+  // vector was not stored (outage, refusal, unavailable producer); with no producer there is nothing to report.
+  if (!provider) return undefined;
   try { return buildPendingEmbeddingNote(db, provider, result, produced); }
   catch {
     // Optional diagnostics cannot turn an embedding refusal into a failed primary write.

@@ -507,14 +507,16 @@ describe('CP-stm-096 T13–T16, T19 version guards', () => {
 
 describe('CP-stm-096 T20 output key sets and the receipt', () => {
   const keys = (o: unknown) => Object.keys(JSON.parse(JSON.stringify(o))).sort();
-  test('[PRESERVE T20 + CP106] pending writes add only the embedding note; identity update retains its exact key set', async () => {
+  // CP-stm-106 G1 R-2: restored to CP-096's original PRESERVE contract. These writes supply no embedding producer,
+  // so CP-106 adds no `embedding` note (write/pipeline.ts pendingEmbeddingNote); a supplied producer that stores no
+  // vector still gets the note (tests/write/cp106-g1-providerless-output.test.ts, cp106-g1-g2-key-order.test.ts).
+  test('[PRESERVE T20] default update and supersede outputs have exactly today\'s key sets', async () => {
     const { db } = fixture(); open.push(db);
     const id = seed(db, 1);
     const up = await updateEntry(db, { entry_id: id, version: 1, content: `${longContent} More.` }, null);
-    expect(keys(up)).toEqual(['embedding', 'entry_id', 'fields_changed', 'history_id', 'version']);
-    expect(up.embedding?.status).toBe('pending');
+    expect(keys(up)).toEqual(['entry_id', 'fields_changed', 'history_id', 'version']);
     const sup = await supersedeEntry(db, { entry_id: id, new_content: `${longContent} Successor.`, reason: 'r' }, null);
-    expect(keys(sup)).toEqual(['compact_summary_status', 'embedding', 'new_entry_id', 'old_entry_id', 'old_entry_invalidated_at', 'successor_metadata']);
+    expect(keys(sup)).toEqual(['compact_summary_status', 'new_entry_id', 'old_entry_id', 'old_entry_invalidated_at', 'successor_metadata']);
     const noop = await updateEntry(db, { entry_id: sup.new_entry_id, version: 1, content: `${longContent} Successor.` }, null);
     expect(keys(noop)).toEqual(['entry_id', 'fields_changed', 'history_id', 'version']);
   });
@@ -525,12 +527,12 @@ describe('CP-stm-096 T20 output key sets and the receipt', () => {
     const expectedAfter = `${BASE.replace('Front one', 'Front 1')}\nNote.`;
     expect(body(db, id).content).toBe(expectedAfter);
     expect(up.content_edits).toEqual({ applied: 2, chars_before: BASE.length, chars_after: expectedAfter.length });
-    expect(keys(up)).toEqual(['content_edits', 'embedding', 'entry_id', 'fields_changed', 'history_id', 'version']);
+    expect(keys(up)).toEqual(['content_edits', 'entry_id', 'fields_changed', 'history_id', 'version']);
     const ident = await updateEntry(db, { entry_id: id, version: 2, content_edits: [{ op: 'replace', old_text: 'Note.', new_text: 'Note.' }] } as any, null);
     expect('content_edits' in ident).toBe(false);
     const sup = await supersedeEntry(db, { entry_id: id, version: 2, content_edits: [{ op: 'replace', old_text: 'Note.', new_text: 'Note.' }], reason: 'r' } as any, null);
     expect(sup.content_edits).toEqual({ applied: 1, chars_before: expectedAfter.length, chars_after: expectedAfter.length });
-    expect(keys(sup)).toEqual(['compact_summary_status', 'content_edits', 'embedding', 'new_entry_id', 'old_entry_id', 'old_entry_invalidated_at', 'successor_metadata', 'warnings']);
+    expect(keys(sup)).toEqual(['compact_summary_status', 'content_edits', 'new_entry_id', 'old_entry_id', 'old_entry_invalidated_at', 'successor_metadata', 'warnings']);
     const crlfId = seed(db, 2, { content: 'line one\r\nline two\r\n' });
     const crlf = await updateEntry(db, { entry_id: crlfId, version: 1, content_edits: [{ op: 'replace', old_text: 'two', new_text: '2' }] } as any, null);
     expect(crlf.content_edits).toEqual({ applied: 1, chars_before: 20, chars_after: 16, line_endings_normalized: true });
