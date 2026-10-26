@@ -31,26 +31,33 @@ export function platformDefaultEmbeddingMode(platform: string = process.platform
 /**
  * Resolve once from the actual computer layers; with no computer-level setting, from this build's platform
  * capability above. Never from a project layer, a runtime probe or a failure.
+ *
+ * CP-stm-106 G1 M2: the computer layers choose WHICH key controls (the broker provider key when the computer's
+ * transport is the broker, `embedding_device` when it is the in-process path) as well as its value. A project may
+ * still choose its own transport through `embedding_broker_enabled`, but that transport then runs in this
+ * computer-level mode (plugin/config.ts derives both transports' devices from the mode); it never selects which
+ * computer key is read.
  */
 export function resolveEmbeddingMode(layers: {
   readonly global?: Readonly<Record<string, unknown>> | null;
   readonly custom?: Readonly<Record<string, unknown>> | null;
   readonly project?: Readonly<Record<string, unknown>> | null;
+  /** The effective (project-merged) transport. Used only to recognise a project's own CPU request; never for the mode. */
   readonly brokerEnabled?: boolean;
   /** Node platform name; defaults to this process's platform. */
   readonly platform?: string;
 }): EmbeddingModeResolution {
-  let enabled = true;
-  for (const layer of [layers.global, layers.custom, layers.project]) {
-    if (typeof layer?.embedding_broker_enabled === 'boolean') enabled = layer.embedding_broker_enabled;
+  // The computer's transport: the broker unless a computer layer disables it (the shipped default is enabled).
+  let computerBroker = true;
+  for (const layer of [layers.global, layers.custom]) {
+    if (typeof layer?.embedding_broker_enabled === 'boolean') computerBroker = layer.embedding_broker_enabled;
   }
-  enabled = layers.brokerEnabled ?? enabled;
-  const key = enabled ? 'embedding_broker_execution_provider' : 'embedding_device';
+  const key = computerBroker ? 'embedding_broker_execution_provider' : 'embedding_device';
   let value: unknown;
   let source: EmbeddingModeSource = 'default';
   for (const [name, layer] of [['global', layers.global], ['custom', layers.custom]] as const) {
     const candidate = layer?.[key];
-    if (enabled ? candidate === 'cpu' || candidate === 'webgpu'
+    if (computerBroker ? candidate === 'cpu' || candidate === 'webgpu'
       : ['auto', 'cpu', 'webgpu', 'dml', 'cuda'].includes(candidate as string)) {
       value = candidate;
       source = name;
@@ -58,8 +65,10 @@ export function resolveEmbeddingMode(layers: {
   }
   const mode: EmbeddingMode = value === undefined ? platformDefaultEmbeddingMode(layers.platform)
     : value === 'cpu' ? 'cpu_only' : 'gpu';
-  return { mode, source,
-    ...(layers.project?.[key] === 'cpu' ? { anomaly: PROJECT_CPU_MODE_ANOMALY } : {}) };
+  // A project asking for CPU, on the computer's key or on the key of the transport it selected, is ignored with an anomaly.
+  const projectTransportKey = (layers.brokerEnabled ?? computerBroker) ? 'embedding_broker_execution_provider' : 'embedding_device';
+  const projectCpu = layers.project?.[key] === 'cpu' || layers.project?.[projectTransportKey] === 'cpu';
+  return { mode, source, ...(projectCpu ? { anomaly: PROJECT_CPU_MODE_ANOMALY } : {}) };
 }
 
 /** GPU mode has one GPU device and no cross-class fallback (including rollback). */

@@ -47,6 +47,7 @@ import { createRetryableBrokerProviders, type LocalBrokerNotice } from '../embed
 // parallel implementation would be a second thing to keep correct.
 import { AvailabilitySeam, BrokerRealmMirror, CORE_REALM_HOOKS } from '../embedding/broker/availability.js';
 import { getEmbeddingRealmGuard } from './embedding-process-guard.js';
+import { buildHasGpuEmbedding } from '../embedding/mode.js';
 
 // Re-export the interface from types
 export type { EmbeddingProvider };
@@ -452,7 +453,7 @@ export class UnavailableEmbeddingProvider implements EmbeddingProvider {
   constructor(seam: AvailabilitySeam, cause?: EmbeddingStartRefusalCause) {
     this.seam = seam;
     if (cause !== undefined) this.startRefusal = Object.freeze({ reason: 'broker_cannot_start', cause } as const);
-    if (cause === 'gpu_unsupported_platform' || cause === 'linux_provider_unqualified') this.setup_action = 'This platform has no qualified GPU broker binding in this build. For a CPU-only computer, set embedding_broker_execution_provider to cpu in global configuration, then reopen. Do not use CPU-only as a remedy for a failing GPU: existing GPU-space vectors remain words-only in CPU-only mode.';
+    if (cause === 'gpu_unsupported_platform' || cause === 'linux_provider_unqualified') this.setup_action = 'This platform has no qualified GPU embedding binding in this build. For a CPU-only computer, set embedding_broker_execution_provider to cpu in global configuration, then reopen. Do not use CPU-only as a remedy for a failing GPU: existing GPU-space vectors remain words-only in CPU-only mode.';
   }
 
   /**
@@ -613,6 +614,13 @@ export function createEmbeddingProvider(
     // circuit breaker and a second pipeline — a different object graph than SAMS had before
     // CP-063, which is exactly what a rollback must not be.
     samsDebug.info('embedding', 'broker disabled by config — in-process rollback (§14.2)');
+    // CP-stm-106 G1 M2: the in-process transport runs in the computer's mode (config derives its device from the
+    // mode). Where this build has no GPU binding on this platform (embedding/mode.ts), it cannot honour GPU mode:
+    // refuse it visibly with the broker's named reason rather than try an unqualified device.
+    if (mode === 'gpu' && !buildHasGpuEmbedding(process.platform)) {
+      const local = new UnavailableEmbeddingProvider(new AvailabilitySeam(), 'gpu_unsupported_platform');
+      return describe({ foreground: local, background: local });
+    }
     const inProcess = new InProcessEmbeddingProvider(config.embedding_device ?? DEFAULT_EMBEDDING_DEVICE, mode, source, anomaly);
     return { foreground: inProcess, background: inProcess };
   }

@@ -267,11 +267,14 @@ describe('CP106 G-INCIDENT and mode-paired controls', () => {
     expect(summarizeGpuIncidents(dir, at + 1000)).not.toHaveProperty('incidents');
   });
   test('global/custom only; project CPU ignored; absent mode never infers CPU; no CPU chain or cross-class follow', () => {
-    expect(resolveEmbeddingMode({ project: { embedding_broker_execution_provider: 'cpu' } })).toMatchObject({ mode: 'gpu', source: 'default' });
+    expect(resolveEmbeddingMode({ project: { embedding_broker_execution_provider: 'cpu' }, platform: 'win32' })).toMatchObject({ mode: 'gpu', source: 'default' });
     expect(resolveEmbeddingMode({ project: { embedding_broker_execution_provider: 'cpu' } }).anomaly).toContain('computer setting');
     expect(resolveEmbeddingMode({ global: { embedding_broker_execution_provider: 'cpu' } }).mode).toBe('cpu_only');
     expect(resolveEmbeddingMode({ global: { embedding_broker_execution_provider: 'cpu' }, custom: { embedding_broker_execution_provider: 'webgpu' } }).mode).toBe('gpu');
-    expect(resolveEmbeddingMode({ global: { embedding_device: 'cpu' }, brokerEnabled: false }).mode).toBe('cpu_only');
+    // CP-stm-106 G1 M2: the computer layers choose the controlling key. A computer-level in-process transport with a
+    // CPU device is CPU-only; the merged (possibly project) transport flag alone no longer selects the device key.
+    expect(resolveEmbeddingMode({ global: { embedding_broker_enabled: false, embedding_device: 'cpu' } }).mode).toBe('cpu_only');
+    expect(resolveEmbeddingMode({ global: { embedding_device: 'cpu' }, brokerEnabled: false, platform: 'win32' })).toMatchObject({ mode: 'gpu', source: 'default' });
     expect(embeddingDeviceChain('gpu', 'auto')).toEqual(['webgpu']); expect(embeddingDeviceChain('cpu_only')).toEqual(['cpu']);
     expect(resolveStartBinding('webgpu', 'blocked', false)).toEqual({ provider: 'webgpu', fellBackToCpu: false });
     expect(profileFollowVerdict(gpu, cpu)).toEqual({ status: 'refused', reason: 'mode_mismatch' });

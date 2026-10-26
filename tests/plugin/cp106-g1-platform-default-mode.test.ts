@@ -4,12 +4,13 @@
  * A platform with a GPU binding defaults to GPU-only; one without defaults to the explicit CPU-only space. Only
  * computer-level configuration changes it. CP-093 C1 flips Linux by adding it to the table.
  */
-import { expect, test } from 'bun:test';
+import { describe, expect, test } from 'bun:test';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { defaultEmbeddingBrokerExecutionProvider, resolveConfig } from '../../src/plugin/config.js';
-import { GPU_EMBEDDING_PLATFORMS, buildHasGpuEmbedding, platformDefaultEmbeddingMode, resolveEmbeddingMode } from '../../src/embedding/mode.js';
+import { GPU_EMBEDDING_PLATFORMS, buildHasGpuEmbedding, embeddingDeviceChain, platformDefaultEmbeddingMode, resolveEmbeddingMode } from '../../src/embedding/mode.js';
+import { createEmbeddingProvider } from '../../src/write/embedding.js';
 
 function rig() {
   const root = createIsolatedTestDir('cp106-g1-platform-mode');
@@ -87,4 +88,79 @@ test('G1 option 3: the in-process rollback path follows the same platform defaul
   expect([linux.embedding_mode, linux.embedding_device]).toEqual(['cpu_only', 'cpu']);
   const windows = resolveConfig(r.project, r.env, 'win32');
   expect([windows.embedding_mode, windows.embedding_device]).toEqual(['gpu', 'webgpu']);
+});
+
+/**
+ * CP-stm-106 G1 M2 (cross-family review, Associate-GPT ses_e87a0c25affe, relay 2026-10-26T08-51 Appendix B,
+ * verbatim): on 1b10fda a project changing only `embedding_broker_enabled` made the resolver read the other
+ * computer key and fall back to the platform default, turning a CPU-only computer into GPU mode. The control
+ * (a project device key without a transport change) stayed CPU-only on both trees.
+ */
+test('reviewer option 3: a project transport override cannot change the computer embedding mode', () => {
+  const r = rig();
+  r.global({ embedding_broker_enabled: true, embedding_broker_execution_provider: 'cpu' });
+  r.projectConfig({});
+  const before = resolveConfig(r.project, r.env, 'win32');
+  r.projectConfig({ embedding_broker_enabled: false });
+  const after = resolveConfig(r.project, r.env, 'win32');
+  console.log(JSON.stringify({ before: { mode: before.embedding_mode, source: before.embedding_mode_source },
+    after: { mode: after.embedding_mode, source: after.embedding_mode_source, device: after.embedding_device } }));
+  expect(before.embedding_mode).toBe('cpu_only');
+  expect(after.embedding_mode).toBe(before.embedding_mode);
+});
+test('reviewer option 3 CONTROL: a project device setting without a transport override is ignored', () => {
+  const r = rig();
+  r.global({ embedding_broker_enabled: true, embedding_broker_execution_provider: 'cpu' });
+  r.projectConfig({ embedding_device: 'webgpu' });
+  expect(resolveConfig(r.project, r.env, 'win32').embedding_mode).toBe('cpu_only');
+});
+
+describe('CP-stm-106 G1 M2 - a project chooses its transport, never the mode', () => {
+  test('the reverse cross-key case: a computer in-process CPU setting holds when a project re-enables the broker', () => {
+    const r = rig();
+    r.global({ embedding_broker_enabled: false, embedding_device: 'cpu' });
+    r.customConfig({ embedding_broker_enabled: false });
+    r.projectConfig({ embedding_broker_enabled: true });
+    const config = resolveConfig(r.project, r.env, 'win32');
+    expect([config.embedding_broker_enabled, config.embedding_mode, config.embedding_mode_source, config.embedding_broker_execution_provider])
+      .toEqual([true, 'cpu_only', 'global', 'cpu']);
+  });
+
+  test('each transport runs in the computer mode: CPU computer -> in-process CPU; GPU computer -> in-process WebGPU (fp16)', () => {
+    const cpu = rig();
+    cpu.global({ embedding_broker_execution_provider: 'cpu' });
+    cpu.projectConfig({ embedding_broker_enabled: false, embedding_device: 'webgpu' });
+    const onCpu = resolveConfig(cpu.project, cpu.env, 'win32');
+    expect([onCpu.embedding_broker_enabled, onCpu.embedding_mode, onCpu.embedding_device]).toEqual([false, 'cpu_only', 'cpu']);
+    const cpuPair = createEmbeddingProvider(onCpu);
+    expect(cpuPair.foreground.embeddingMode).toBe('cpu_only');
+    expect(cpuPair.foreground.startRefusal).toBeUndefined();
+
+    const gpu = rig();
+    gpu.projectConfig({ embedding_broker_enabled: false, embedding_device: 'cpu' });
+    const onGpu = resolveConfig(gpu.project, gpu.env, 'win32');
+    expect([onGpu.embedding_broker_enabled, onGpu.embedding_mode, onGpu.embedding_device]).toEqual([false, 'gpu', 'webgpu']);
+    // The project's own CPU request on the transport it selected is reported, not obeyed.
+    expect(onGpu.embedding_mode_anomaly).toContain('computer setting');
+    expect(embeddingDeviceChain(onGpu.embedding_mode)).toEqual(['webgpu']);
+    expect(createEmbeddingProvider(onGpu).foreground.embeddingMode).toBe('gpu');
+  });
+
+  test('a transport that cannot honour the computer mode is refused with a named reason; the honoured control is not', () => {
+    const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { ...descriptor, value: 'linux' });
+    try {
+      const refused = createEmbeddingProvider({ embedding_broker_enabled: false, embedding_device: 'webgpu', embedding_mode: 'gpu',
+        embedding_mode_source: 'global' } as Parameters<typeof createEmbeddingProvider>[0]);
+      expect(refused.foreground.startRefusal?.cause).toBe('gpu_unsupported_platform');
+      expect((refused.foreground as { setup_action?: string }).setup_action).toContain('no qualified GPU embedding binding');
+      expect(refused.foreground.embeddingMode).toBe('gpu');
+      const honoured = createEmbeddingProvider({ embedding_broker_enabled: false, embedding_device: 'cpu', embedding_mode: 'cpu_only',
+        embedding_mode_source: 'default' } as Parameters<typeof createEmbeddingProvider>[0]);
+      expect(honoured.foreground.startRefusal).toBeUndefined();
+      expect(honoured.foreground.embeddingMode).toBe('cpu_only');
+    } finally {
+      Object.defineProperty(process, 'platform', descriptor);
+    }
+  });
 });
