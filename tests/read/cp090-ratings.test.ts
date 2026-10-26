@@ -12,7 +12,8 @@ import { loadExtensions } from '../../src/core/database.js';
 import { applyVecSchema } from '../../src/core/schema.js';
 import { hybridSearch, type SearchTrace } from '../../src/read/search.js';
 import { writeEntry } from '../../src/write/tools.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+// CP-stm-106 G1 (§2.4.3-§2.4.4): vectors are compared only with produced provenance in the query's space.
+import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 import type { SearchInput, SessionContext, WriteInput } from '../../src/types.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
@@ -69,7 +70,9 @@ async function search(db: Database, provider: unknown, input: SearchInput, vec: 
   return { out, scores, trace: trace as SearchTrace | null };
 }
 
-const failingProvider = () => ({ ...new MockEmbeddingProvider(), embedQuery: async () => { throw new Error('provider down'); } });
+// CP-stm-106 G1: the query is embedded only through embedQueryAttributed (src/embedding/query.ts), so the fault goes there.
+const failingProvider = () => ({ ...new MockEmbeddingProvider(), embedQuery: async () => { throw new Error('provider down'); },
+  embedQueryAttributed: async () => { throw new Error('provider down'); } });
 const INPUT: SearchInput = { query: 'quokka ledger policy', max_results: 10, include_scoring: true };
 
 describe('T-B12 negative damping is gone from B2c and its L1 fallback', () => {

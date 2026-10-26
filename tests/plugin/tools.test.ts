@@ -15,7 +15,10 @@ import { createOpenCodeTools, logMode3Retrievals } from '../../src/plugin/tools.
 import type { ToolRegistrationDeps } from '../../src/plugin/tools.js';
 import { shutdownPlugin } from '../../src/plugin/index.js';
 import type { SAMSPluginState } from '../../src/plugin/index.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+// CP-stm-106 G1 (§2.4.3-§2.4.4, §2.3.5): healthy tool fixtures produce attributed vectors in one synthetic GPU space;
+// planted vectors carry provenance (attestTestVectors). An unattributed vector is neither stored nor compared.
+import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
+import { ProvenanceMockEmbeddingProvider } from '../fixtures/cp106-writer-fixture.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { createTestDb, seedProjectMeta, seedEntries, cleanupDb } from '../fixtures/test-helpers.js';
 import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
@@ -761,7 +764,10 @@ describe('Tool Execute Integration Tests', () => {
     const deps: ToolRegistrationDeps = {
       db: samsDb,
       readDb: samsDb,  // In-memory: same connection for read (no separate readonly for :memory:)
-      embeddingProvider: new MockEmbeddingProvider(),
+      // CP-stm-106 G1: document vectors carry full GPU attribution, so writes store vectors and AUDN uses meaning
+      // (an unattributed vector is neither stored nor compared, §2.3.5/§2.4.3; words-only AUDN then flags 'Fresh
+      // merge source A./B.' as identical, MERGE_SUGGESTED, and the merge test received no second entry ID).
+      embeddingProvider: new ProvenanceMockEmbeddingProvider(),
       sessionManager,
       federationDb: null,
       projectPath: PROJECT_PATHS.MAIN,  // Must match seedOpenCodeData project worktree
@@ -1783,6 +1789,7 @@ describe('CP-stm-080 Part B: scoped file, session and state searches through the
     `).get(fileId, name, `h:${name}`, `${name} aubergine specimen`, name)!.id;
     db.query('INSERT INTO vec_project_files(rowid, chunk_embedding) VALUES (?, ?)').run(id, unitVector(cosine));
     assertVector('vec_project_files', id);
+    attestTestVectors(db, 'vec_project_files', [id]);
   }
 
   let sessionRowId = 1;
@@ -1797,6 +1804,7 @@ describe('CP-stm-080 Part B: scoped file, session and state searches through the
       VALUES (?, ?, ?, 0, 'aubergine specimen')`).run(id, sessionId, messageIndex);
     db.query('INSERT INTO vec_session_messages(rowid, content_embedding) VALUES (?, ?)').run(id, unitVector(cosine));
     assertVector('vec_session_messages', id);
+    attestTestVectors(db, 'vec_session_messages', [id]);
     certifyTestSessions(db, [sessionId]); // CP-stm-094 E: an own session
   }
 
@@ -1811,6 +1819,7 @@ describe('CP-stm-080 Part B: scoped file, session and state searches through the
     `).get(entryId, entryId, section)!.id;
     db.query('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(id, unitVector(cosine));
     assertVector('vec_state_entries', id);
+    attestTestVectors(db, 'vec_state_entries', [id]);
   }
 
   function toolsWith(provider: MockEmbeddingProvider) {

@@ -8,9 +8,11 @@ import { createOpenCodeTools } from '../../src/plugin/tools.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { openFederation, registerProject, closeCachedTargetDbs } from '../../src/core/federation.js';
-import { applySchema, applyVecSchema } from '../../src/core/schema.js';
+import { applySchema, applyVecSchema, installProvenanceTriggers } from '../../src/core/schema.js';
 import { loadExtensions } from '../../src/core/database.js';
 import type { EmbeddingProvider } from '../../src/types.js';
+import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
+import { TEST_VECTOR_ATTRIBUTION, attestTestVectors } from './cp106-vectors.js';
 
 export const UUID = '11111111-1111-4111-8111-111111111111';
 export const OTHER = '22222222-2222-4222-8222-222222222222';
@@ -20,6 +22,9 @@ export function meta(db: Database, key: string, value: string) {
 }
 export function fixture() {
   const { db, vecAvailable } = createTestDb();
+  // CP-stm-106 G1: every migrated database carries the provenance invalidation triggers (migration 18,
+  // §2.4.2); the bare-CORE helper does not, so this fixture opts in (as cp106-writer-fixture does).
+  installProvenanceTriggers(db);
   seedProjectMeta(db, 'own-internal');
   meta(db, 'project_name', 'own-name');
   meta(db, 'project_uuid', UUID);
@@ -58,6 +63,17 @@ export function provider(v = vector()): EmbeddingProvider {
 export function vectorFor(db: Database, id: string, v = vector()) {
   db.run('INSERT INTO vec_state_entries(rowid,content_embedding) VALUES (?,?)', [body(db, id).id, v]);
 }
+/** CP-stm-106 G1: a provider whose document and question vectors carry the synthetic test space (§2.4.3-2.4.4). */
+export function attributedProvider(v = vector()): EmbeddingProvider {
+  const attributed = async () => ({ vector: v, binding: TEST_VECTOR_ATTRIBUTION.binding, attribution: TEST_VECTOR_ATTRIBUTION });
+  return { dimensions: 768, modelId: EMBEDDING_MODEL_ID, embeddingMode: 'gpu', async embedDocument() { return v; }, async embedQuery() { return v; },
+    embedDocumentAttributed: attributed, embedQueryAttributed: attributed };
+}
+/** CP-stm-106 G1: {@link vectorFor} plus the provenance a producing build records; marks the row complete. */
+export function attestedVectorFor(db: Database, id: string, v = vector()) {
+  vectorFor(db, id, v);
+  attestTestVectors(db, 'vec_state_entries', [body(db, id).id]);
+}
 export function federationFixture() {
   const root = mkdtempSync(join(tmpdir(), 'cp084-'));
   const fed = openFederation(root);
@@ -66,6 +82,7 @@ export function federationFixture() {
     const dbPath = join(path, '.state', 'sams.db');
     const db = new Database(dbPath, { create: true });
     applySchema(db); if (loadExtensions(db).vecLoaded) applyVecSchema(db);
+    installProvenanceTriggers(db); // CP-stm-106 G1: as every migrated project database has (§2.4.2)
     seedProjectMeta(db, name); meta(db, 'project_name', name); meta(db, 'project_uuid', uuid);
     registerProject(fed, uuid, path, name);
     return { db, path, dbPath };

@@ -519,8 +519,11 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // to its name like slot 16 (shared slot reader and message). No table, index or trigger. Previous pin de291d39..
     // Then (Confirmation 6 I1) migration 17's number and name move to schema.ts and are re-exported here; no version,
     // table, index or trigger added. Previous pin 4f1e5811..
+    // Re-pinned by CP-stm-106 G1 (U7 Full, sub-class static): migration 18 `cp106_vector_provenance` (CP-106 §2.4.2),
+    // declared by named constant from schema.ts like 16-17, and runMigrations' slot/predecessor guard
+    // (vectorProvenanceSlotConflict) before any pending migration. Previous pin 0a2c29ed..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('0a2c29ed560f1cfddfd3c91f1c4c5cd0b2d8c7af8ea4851ac85662f2918bb79e');
+      .toBe('9cf8f1a0de3ef57d47326ae1b90aa6014318bfd9f269a0f396a21e7850bc19d5');
     // NOTE ON WHAT THIS REGEX CAN AND CANNOT SEE — recorded because the arm's title is now
     // narrower than it sounds. `/version:\s*(\d+)/` matches NUMERIC LITERALS only. Both
     // CP-068 and CP-063 declare their slots as named constants (`version:
@@ -570,8 +573,13 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // any slot (version 16's output unchanged). No table, index or trigger. Previous pin 03c3cf4a..
     // Then (Confirmation 6 I1) migration 17's number and name live here, and B1 refuses a foreign slot-17 stamp before
     // any drop, delete or reset, as it does slot 16 (read-only). No table, index or trigger. Previous pin 2a5ba551..
+    // Re-pinned by CP-stm-106 G1 (U7 Full, sub-class static), which DOES add tables and triggers under its own
+    // authority (§2.4.2): five provenance tables (vector_spaces, vector_table_spaces, vector_legacy_provisional,
+    // vector_legacy_verdicts, vector_provenance) plus one index, the nine vp_* source triggers with
+    // installProvenanceTriggers/assertProvenanceTriggers (reinstalled after every rebuild), migration 18's number,
+    // name, predecessors and slot guard. Previous pin 41bfbe0a..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('41bfbe0a9fdd68b7a5e561ed6fd7027b6b5aac9ae7f68ef70f6a28d903955330');
+      .toBe('d64df8a66409c6651ebf64d40791e31e27d2bab8c5cbb5e94362f6316e714f8b');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {

@@ -18,6 +18,7 @@ import { bootstrapProject } from '../../src/migration/bootstrap.js';
 import { loadExtensions } from '../../src/core/database.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import type { EmbeddingProvider } from '../../src/types.js';
+import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
 import { cleanupDb } from '../fixtures/test-helpers.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
@@ -40,15 +41,23 @@ bun --no-env-file run test
 | .ts | TypeScript source |
 `;
 
-/** Scalar provider: mock vectors, attributed `cpu/q8`. */
+/**
+ * Scalar provider: mock vectors, attributed `cpu/q8` in explicit CPU-only mode.
+ *
+ * CP-stm-106 §2.1/§2.4.3: a vector is stored only with a complete attribution (binding plus the
+ * model and tokenizer manifests that define its space), and `cpu/q8` is admitted only in explicit
+ * CPU-only mode. A bare binding label (the pre-CP-106 shape) is `unknown_binding` and stays pending.
+ */
 function attributedProvider(): EmbeddingProvider {
   const mock = new MockEmbeddingProvider();
+  const attribution = { binding: 'cpu/q8', modelArtifactManifest: '3'.repeat(64), tokenizerArtifactManifest: '4'.repeat(64) } as const;
   return {
     dimensions: 768,
-    modelId: 'cp080-bootstrap-attributed',
+    modelId: EMBEDDING_MODEL_ID,
+    embeddingMode: 'cpu_only',
     embedDocument: text => mock.embedDocument(text),
     embedQuery: text => mock.embedQuery(text),
-    embedDocumentAttributed: async text => ({ vector: await mock.embedDocument(text), binding: 'cpu/q8' }),
+    embedDocumentAttributed: async text => ({ vector: await mock.embedDocument(text), binding: 'cpu/q8', attribution }),
   };
 }
 
@@ -60,7 +69,7 @@ interface EntryState {
   content: string;
   embedding_status: string;
   vector: number[] | null;
-  attribution: { execution_binding: string; embedding_path: string } | null;
+  attribution: { execution_binding: string; embedding_path: string; basis: string } | null;
 }
 
 /** Independent module-loaded reader opened after bootstrap closed its connections. */
@@ -73,9 +82,10 @@ function readEntries(dbPath: string, entryIds: string[]): EntryState[] {
         .get(entryId) as { id: number; content: string; embedding_status: string };
       const vector = conn.prepare('SELECT content_embedding FROM vec_state_entries WHERE rowid = ?')
         .get(row.id) as { content_embedding: Uint8Array } | null;
+      // CP-stm-106 §2.4.2: new code records vector_provenance; vector_attribution is no longer written.
       const attribution = conn.prepare(
-        "SELECT execution_binding, embedding_path FROM vector_attribution WHERE vec_table = 'vec_state_entries' AND vec_rowid = ?",
-      ).get(row.id) as { execution_binding: string; embedding_path: string } | null;
+        "SELECT execution_binding, embedding_path, basis FROM vector_provenance WHERE vec_table = 'vec_state_entries' AND vec_rowid = ?",
+      ).get(row.id) as { execution_binding: string; embedding_path: string; basis: string } | null;
       return {
         content: row.content,
         embedding_status: row.embedding_status,
@@ -110,7 +120,7 @@ describe('bootstrapProject writes AGENTS.md entries with real vectors', () => {
     for (const entry of entries) {
       expect(entry.embedding_status).toBe('complete');
       expect(entry.vector).toEqual(bytesOf((await new MockEmbeddingProvider().embedDocument(entry.content))!));
-      expect(entry.attribution).toEqual({ execution_binding: 'cpu/q8', embedding_path: 'scalar' });
+      expect(entry.attribution).toEqual({ execution_binding: 'cpu/q8', embedding_path: 'scalar', basis: 'produced' });
     }
   });
 

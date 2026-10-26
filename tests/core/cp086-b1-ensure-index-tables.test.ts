@@ -23,8 +23,10 @@ import {
   applyVecSchema,
   ensureIndexTables,
   verifySchema,
+  installProvenanceTriggers,
   INDEX_TABLES_RECREATED_KEY,
   SESSION_INDEX_PROGRESS_KEYS,
+  VECTOR_PROVENANCE_MIGRATION_VERSION,
 } from '../../src/core/schema.js';
 import { SESSION_EMBEDDING_CURSOR_KEY, SESSION_EMBEDDING_CURSOR_ID_KEY } from '../../src/session/session-embeddings.js';
 import { SESSION_INDEX_LAST_RUN_KEY, SESSION_INDEX_LAST_FULL_RUN_KEY } from '../../src/session/session-index-run.js';
@@ -170,9 +172,12 @@ describe('CP-stm-086 B1 — ensureIndexTables', () => {
     expect(result.deferred).toEqual([]);
     expect(result.sessionIndexReset).toBe(true);
 
-    // The same objects as a fresh applySchema database, except the two metadata tables' key.
+    // The same objects as a fresh applySchema database, except the two metadata tables' key,
+    // plus the CP-stm-106 provenance triggers (§2.4.2): B1 reinstalls them after every rebuild;
+    // CORE_DDL alone has the sidecar tables but leaves trigger installation to the caller.
     const fresh = new Database(':memory:');
     applySchema(fresh);
+    installProvenanceTriggers(fresh);
     const autoincrement = ['session_message_embeddings', 'project_files'];
     const normalized = indexObjects(db).map(o => autoincrement.includes(o.name) && o.type === 'table'
       ? { ...o, sql: o.sql!.replace('INTEGER PRIMARY KEY AUTOINCREMENT,', 'INTEGER PRIMARY KEY,') } : o);
@@ -234,6 +239,12 @@ describe('CP-stm-086 B1 — ensureIndexTables', () => {
       if (stamp <= 2) {
         expect(controlResult.success).toBe(false);
         expect(controlResult.error ?? '').toMatch(/Migration 3.*no such table.*project_files/);
+      } else if (stamp < VECTOR_PROVENANCE_MIGRATION_VERSION) {
+        // CP-stm-106 §2.4.2 step 1: migration 18 refuses missing source tables (a restored copy
+        // before ensureIndexTables) with index_tables_missing rather than creating anything.
+        expect(controlResult.success).toBe(false);
+        expect(controlResult.error ?? '').toContain('CP106_INDEX_TABLES_MISSING');
+        for (const table of ALL_TABLES) expect(tables(control).has(table)).toBe(false);
       } else {
         expect(controlResult.success).toBe(true);
         for (const table of ALL_TABLES) expect(tables(control).has(table)).toBe(false);

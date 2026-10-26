@@ -1688,7 +1688,7 @@ describe('CP-stm-080: cosine, eligibility, keyword membership and trace', () => 
       const statement = original(sql);
       if (sql.includes('FROM vec_state_entries vse')) inflationCounts++;
       if (sql.includes('SELECT nearest.rowid')) return { all: (...args: any[]) => {
-        calls.push({ sql, args: args.slice(3) }); // omit vector and the two CP106 provenance bindings
+        calls.push({ sql, args: args.slice(4) }); // omit vector and the three CP106 provenance bindings (table, spaces, binding labels; CP-stm-106 G1, §2.4.4)
         return statement.all(...args);
       } } as any;
       return statement;

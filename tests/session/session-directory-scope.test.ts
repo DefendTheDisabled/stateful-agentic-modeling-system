@@ -39,7 +39,8 @@ import {
 import { createBusyBackoff, createSliceController } from '../../src/session/background-slice.js';
 import { SESSION_INDEX_DIRECTORIES_DDL } from '../../src/core/schema.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
-import { EMBEDDING_DIMENSIONS } from '../../src/constants.js';
+import { EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_ID } from '../../src/constants.js';
+import { gpuAttributedBatch, unitTestVector } from '../fixtures/cp106-vectors.js';
 import type { EmbeddingProvider } from '../../src/types.js';
 import { createOpenCodeTestDb, ensureSessionFTS, PROJECT_DIRS, TEST_SOURCE_KEY, TEST_SOURCE_PATH, testOwnership } from './session-test-helpers.js';
 
@@ -54,18 +55,19 @@ function vectorFor(text: string): Float32Array {
   const v = new Float32Array(EMBEDDING_DIMENSIONS);
   for (let i = 0; i < text.length; i++) v[i % EMBEDDING_DIMENSIONS] += text.charCodeAt(i) / 1000;
   v[0] += 1;
-  return v;
+  // CP-stm-106 G1: storeVector admits only unit-norm vectors.
+  return unitTestVector(v);
 }
 
 const provider: EmbeddingProvider = {
   dimensions: EMBEDDING_DIMENSIONS,
-  modelId: 'cp094-scope',
+  modelId: EMBEDDING_MODEL_ID,
   async embedDocument(t: string) { return vectorFor(t); },
   async embedQuery(t: string) { return vectorFor(t); },
   async embedDocumentBatch(texts: string[]) { return texts.map(vectorFor); },
   async embedDocumentBatchAttributed(texts: string[]) {
     const vectors = texts.map(vectorFor);
-    return { vectors, bindings: vectors.map(() => 'cpu/q8') };
+    return gpuAttributedBatch(vectors);
   },
 } as unknown as EmbeddingProvider;
 
@@ -555,7 +557,7 @@ describe('CP-stm-094 E3.4/E3.5 - no vector work without a certificate; a missing
       async embedDocumentBatchAttributed(texts: string[]) {
         seen.push(...texts);
         const vectors = texts.map(vectorFor);
-        return { vectors, bindings: vectors.map(() => 'cpu/q8') };
+        return gpuAttributedBatch(vectors);
       },
     } as unknown as EmbeddingProvider;
     const embedded = await embedPendingChunks(samsDb, counting, 100);
@@ -577,7 +579,7 @@ describe('CP-stm-094 E3.4/E3.5 - no vector work without a certificate; a missing
         entered();
         await gate;
         const vectors = texts.map(vectorFor);
-        return { vectors, bindings: vectors.map(() => 'cpu/q8') };
+        return gpuAttributedBatch(vectors);
       },
     } as unknown as EmbeddingProvider;
     const run = embedPendingChunks(samsDb, gated, 100);

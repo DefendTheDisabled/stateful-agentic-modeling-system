@@ -51,7 +51,7 @@ assert.equal(first.composition.providers, second.composition.providers);
 const [firstFactory, secondFactory] = await Promise.all(roots.map(root => import(pathToFileURL(join(root, 'src/write/embedding.ts')).href))) as
   [typeof import('../../../src/write/embedding.js'), typeof import('../../../src/write/embedding.js')];
 assert.notEqual(firstFactory.createEmbeddingProvider, secondFactory.createEmbeddingProvider);
-const factoryOptions = { embedding_device: 'cpu', embedding_broker_enabled: true, embedding_broker_execution_provider: 'cpu', embedding_broker_idle_shutdown_ms: 300_000 } as const;
+const factoryOptions = { embedding_device: 'cpu', embedding_broker_enabled: true, embedding_broker_execution_provider: 'cpu', embedding_mode: 'cpu_only', embedding_broker_idle_shutdown_ms: 300_000 } as const; // CP-stm-106 G1: explicit CPU-only mode (2.1)
 const firstDefault = firstFactory.createEmbeddingProvider(factoryOptions);
 const secondDefault = secondFactory.createEmbeddingProvider(factoryOptions);
 assert.equal(firstDefault.foreground, first.composition.providers.foreground);

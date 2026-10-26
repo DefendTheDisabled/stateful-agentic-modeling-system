@@ -23,6 +23,8 @@ import { processFile, backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from
 import { searchFileProject } from '../../src/files/search.js';
 import { createOpenCodeTestDb, PROJECT_IDS, testOwnership } from '../session/session-test-helpers.js';
 import type { EmbeddingProvider } from '../../src/types.js';
+import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
+import { TEST_VECTOR_ATTRIBUTION, TEST_VECTOR_SPACE, attestTestVectors, gpuAttributedBatch, provenanceCount } from '../fixtures/cp106-vectors.js';
 
 const VEC_AVAILABLE = (() => {
   const probe = new Database(':memory:');
@@ -33,11 +35,16 @@ const VEC_AVAILABLE = (() => {
 
 const E0 = new Float32Array(768); E0[0] = 1; // the old occupant's vector, and the old-topic query
 const E1 = new Float32Array(768); E1[1] = 1; // what the provider returns for new text
+// CP-stm-106 G1 (§2.4.3, §2.4.4): every vector this provider produces, and its question vector, carry the
+// synthetic test space, so stores are admitted and the meaning arm runs; the vectors are unchanged.
 const provider = {
-  dimensions: 768, modelId: 'cp086-b1-fake',
+  dimensions: 768, modelId: EMBEDDING_MODEL_ID, embeddingMode: 'gpu',
   embedQuery: async () => E0,
   embedDocument: async () => E1,
   embedDocumentBatch: async (texts: string[]) => texts.map(() => E1),
+  embedQueryAttributed: async () => ({ vector: E0, binding: TEST_VECTOR_ATTRIBUTION.binding, attribution: TEST_VECTOR_ATTRIBUTION }),
+  embedDocumentAttributed: async () => ({ vector: E1, binding: TEST_VECTOR_ATTRIBUTION.binding, attribution: TEST_VECTOR_ATTRIBUTION }),
+  embedDocumentBatchAttributed: async (texts: string[]) => gpuAttributedBatch(texts.map(() => E1)),
 } as unknown as EmbeddingProvider;
 const NEW_SESSION_TEXT = 'CURRENT_SESSION_TEXT_WITHOUT_OLD_TOPIC';
 const NEW_FILE_TEXT = 'CURRENT_FILE_TEXT_WITHOUT_OLD_TOPIC';
@@ -68,6 +75,9 @@ function sourceProject(): { db: Database; projectRoot: string } {
   db.exec("INSERT INTO project_file_manifest (id, file_path, file_hash, file_mtime, file_size) VALUES (1, 'old.txt', 'old', 0, 14)");
   db.exec("INSERT INTO project_files (id, file_id, section_key, section_hash, chunk_index, chunk_content, embedding_status) VALUES (1, 1, 'old', 'old', 0, 'OLD_TOPIC_TEXT', 'complete')");
   db.prepare('INSERT INTO vec_project_files (rowid, chunk_embedding) VALUES (1, ?)').run(E0);
+  // CP-stm-106 G1: the old vectors were produced by a working build, so they carry provenance (§2.4.2).
+  attestTestVectors(db, 'vec_session_messages', [1]);
+  attestTestVectors(db, 'vec_project_files', [1]);
   return { db, projectRoot };
 }
 
@@ -113,8 +123,17 @@ async function indexNewAndQueryOld(db: Database): Promise<{ sessionHits: number;
   processFile(db, fileDir, 'new.txt', {}, {}, [], null);
   const fileId = db.query<{ id: number }, []>('SELECT id FROM project_files').get()!.id;
   const sessionHits = (await sessionSearch(oc, db, provider, { query: 'qzx_OLD_VECTOR_TOPIC', limit: 1 })).length;
-  const fileHits = searchFileProject(db, { query: 'qzx_OLD_VECTOR_TOPIC', max_results: 1 } as Parameters<typeof searchFileProject>[1], 'fixture', E0).results.length;
+  const fileHits = searchFileProject(db, { query: 'qzx_OLD_VECTOR_TOPIC', max_results: 1 } as Parameters<typeof searchFileProject>[1], 'fixture', E0,
+    undefined, { querySpace: TEST_VECTOR_SPACE }).results.length;
   return { sessionHits, fileHits, fileId };
+}
+
+/** Raw vec0 hits for the old question, bypassing every reader (CP-stm-106 G1: the physical residue). */
+function physicalOldHits(db: Database): { session: number; file: number } {
+  return {
+    session: db.query<{ rowid: number }, [Float32Array]>('SELECT rowid FROM vec_session_messages WHERE content_embedding MATCH ? AND k = 1 AND distance < 0.5').all(E0).length,
+    file: db.query<{ rowid: number }, [Float32Array]>('SELECT rowid FROM vec_project_files WHERE chunk_embedding MATCH ? AND k = 1 AND distance < 0.5').all(E0).length,
+  };
 }
 
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'cp086-b1-vec-')); });
@@ -137,16 +156,21 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 B1 — retained vectors from a real 
     const ensured = ensureIndexTables(db, { vecLoaded: true });
     expect(ensured.outcome).toBe('recreated');
     expect([...ensured.vectorTablesRecreated].sort()).toEqual(['vec_project_files', 'vec_session_messages']);
+    // CP-stm-106 G1 (§2.4.5): the replaced tables' provenance goes with their vectors.
+    expect(provenanceCount(db, 'vec_session_messages')).toBe(0);
+    expect(provenanceCount(db, 'vec_project_files')).toBe(0);
     expect(initializeProjectDatabase(db).migrationResult.success).toBe(true);
     applyVecSchema(db);
 
     const { sessionHits, fileHits, fileId } = await indexNewAndQueryOld(db);
+    expect(physicalOldHits(db)).toEqual({ session: 0, file: 0 });
     expect(sessionHits).toBe(0);
     expect(fileHits).toBe(0);
     // The file path then completes normally: no orphan, and the backfill writes the new vector.
     expect(cleanupFileEmbeddingOrphans(db)).toBe(0);
     expect(await backfillFileEmbeddings(db, provider, 1)).toBe(1);
     expect(db.query<{ s: string }, [number]>('SELECT embedding_status AS s FROM project_files WHERE id = ?').get(fileId)!.s).toBe('complete');
+    expect(provenanceCount(db, 'vec_project_files', fileId)).toBe(1);
     const distance = db.query<{ d: number }, [Float32Array]>('SELECT distance AS d FROM vec_project_files WHERE chunk_embedding MATCH ? AND k = 1').get(E0)!.d;
     expect(distance).toBeGreaterThan(1); // the stored vector is the new text's (E1), not the old (E0)
   });
@@ -174,8 +198,11 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 B1 — retained vectors from a real 
     expect(await backfillFileEmbeddings(db, provider, 1)).toBe(1);
   });
 
-  test('control: re-creating the tables but keeping the old vectors serves them as hits on new text', async () => {
+  test('control: re-creating the tables but keeping the old vectors leaves them at the new rows\' ids; CP-106 eligibility keeps them out of answers while those rows are pending', async () => {
     // What B1 must not do (GPT R1): the same recovery with the vector tables left in place.
+    // CP-stm-106 G1: before CP-106 these old vectors were served as hits on the new text. CP-106's
+    // eligibility (§2.4.4: provenance in the query space AND a current complete source row) now withholds
+    // them, so the hazard is asserted physically (raw vec0) and the readers' zero is the second layer.
     const db = track(openDatabase(restoredCopy(await backupKeepingVectors(), 'control')));
     expect(loadExtensions(db).vecLoaded).toBe(true);
     const fresh = track(new Database(':memory:'));
@@ -188,7 +215,12 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 B1 — retained vectors from a real 
     }
     expect(initializeProjectDatabase(db).migrationResult.success).toBe(true);
     const { sessionHits, fileHits } = await indexNewAndQueryOld(db);
-    expect(sessionHits).toBe(1);
-    expect(fileHits).toBe(1);
+    // The old vectors sit at the ids the new text now occupies. The session write cleared its occupant's
+    // provenance even without sqlite-vec (an ordinary table, CP-063 13.1a / CP-106); the file chunk's old
+    // provenance stays, and only the pending status of the new chunk keeps it out of the reader.
+    expect(physicalOldHits(db)).toEqual({ session: 1, file: 1 });
+    expect({ session: provenanceCount(db, 'vec_session_messages', 1), file: provenanceCount(db, 'vec_project_files', 1) }).toEqual({ session: 0, file: 1 });
+    expect(sessionHits).toBe(0);
+    expect(fileHits).toBe(0);
   });
 });

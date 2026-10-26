@@ -470,7 +470,10 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 recheck N3 — the drain commits and
     expect(samsDb.inTransaction).toBe(false);
   });
 
-  test('an abort at a yield releases the unwritten claims and leaves nothing open', async () => {
+  // CP-stm-106 G1: an abort is disposal, and CP-106 commit 1a2c4c0 (ISC 6641) makes disposal touch the
+  // database not at all; the unwritten claims wait in_progress for the next startup reset. An ordinary
+  // yield failure still releases them (tests/lifecycle/cp106-recovery-disposal, the session slice case).
+  test('an abort at a yield leaves the unwritten claims for the next startup reset and nothing open', async () => {
     await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, ownership: testOwnership() });
     samsDb.exec("UPDATE session_message_embeddings SET embedding_status = 'pending'");
     const ids = indexedIds(samsDb);
@@ -486,7 +489,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 recheck N3 — the drain commits and
     expect(samsDb.inTransaction).toBe(false);
     const statuses = ids.map(id => status(samsDb, id));
     expect(statuses.filter(s => s === 'complete')).toHaveLength(1);
-    expect(statuses.filter(s => s === 'pending')).toHaveLength(ids.length - 1);
-    expect(statuses.filter(s => s === 'in_progress')).toHaveLength(0);
+    expect(statuses.filter(s => s === 'pending')).toHaveLength(0);
+    expect(statuses.filter(s => s === 'in_progress')).toHaveLength(ids.length - 1);
   });
 });

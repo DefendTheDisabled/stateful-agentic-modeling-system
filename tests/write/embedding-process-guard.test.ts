@@ -1282,7 +1282,7 @@ describe('CP-062 §12.5 — module ownership and logging guard', () => {
    * survives losing its subject, where this count assertion fails loudly; both
    * had to move, and only one of them told us so.
    */
-  test('§7.2 — the diagnostic census is exactly 22 + 2 emission sites (MF-07)', async () => {
+  test('§7.2 — the diagnostic census is exactly 21 + 2 emission sites (MF-07; CP-stm-106 removed P-01)', async () => {
     const providerSource = await Bun.file(
       new URL('../../src/write/embedding-core.ts', import.meta.url),
     ).text();
@@ -1303,7 +1303,13 @@ describe('CP-062 §12.5 — module ownership and logging guard', () => {
     expect((probe.match(emitters) ?? []).length).toBe(1);
     expect((probe.match(/samsDebug\./g) ?? []).length).toBe(2);
 
-    expect((providerSource.match(emitters) ?? []).length).toBe(22);
+    // CP-stm-106 G1 re-census: 21. CP-106 replaced the per-device chain switch with
+    // embeddingDeviceChain (one device per mode, §2.2/§2.8 "Removes ... the CPU tail of GPU device
+    // chains"), which deleted exactly one emitter: P-01, the retained-static "CUDA not available on
+    // Windows" notice of the `cuda` arm. Measured by set difference against ca56ea01: no emitter was
+    // added and no other was removed.
+    expect((providerSource.match(emitters) ?? []).length).toBe(21);
+    expect(providerSource).not.toContain('CUDA not available on Windows');
     expect((guardSource.match(emitters) ?? []).length).toBe(2);
 
     // The disputed twenty-third provider occurrence is that property read; its

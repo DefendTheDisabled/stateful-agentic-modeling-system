@@ -1,7 +1,7 @@
 /** Explicit synthetic attribution for pre-existing reader tests. Never installed in production or in refusal tests. */
 import type { Database, SQLQueryBindings } from 'bun:sqlite';
 import type { EmbeddingProvider } from '../../src/types.js';
-import { registerVectorSpace, spaceFromAttribution, inputFingerprint, type VectorTable } from '../../src/embedding/vector-space.js';
+import { registerVectorSpace, spaceFromAttribution, inputFingerprint, legacySpaceForBinding, type VectorTable } from '../../src/embedding/vector-space.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
 
@@ -9,6 +9,46 @@ export const TEST_VECTOR_ATTRIBUTION = Object.freeze({
   binding: 'webgpu/fp16', modelArtifactManifest: '1'.repeat(64), tokenizerArtifactManifest: '2'.repeat(64),
 });
 export const TEST_VECTOR_SPACE = spaceFromAttribution(TEST_VECTOR_ATTRIBUTION)!;
+
+/**
+ * CP-stm-106 §2.4.3 (G1 fixture repair): storeVector admits only a finite, unit-norm vector with a
+ * complete attribution (binding plus both manifests) whose binding the process's mode admits. Older
+ * drain fixtures returned un-normalized vectors labelled with a bare `cpu/q8` binding, which CP-106
+ * correctly leaves pending; these helpers make such a fixture an explicit GPU-mode producer instead.
+ */
+export function unitTestVector(vector: Float32Array): Float32Array {
+  let norm = 0;
+  for (const component of vector) norm += component * component;
+  norm = Math.sqrt(norm);
+  if (norm > 0) for (let i = 0; i < vector.length; i++) vector[i] /= norm;
+  return vector;
+}
+export function gpuAttributedBatch<T extends Float32Array | null>(vectors: T[]) {
+  return {
+    vectors,
+    bindings: vectors.map(vector => vector === null ? null : TEST_VECTOR_ATTRIBUTION.binding),
+    attributions: vectors.map(vector => vector === null ? null : TEST_VECTOR_ATTRIBUTION),
+  };
+}
+
+/**
+ * A legacy provenance record at one row id (the shape migration 18 writes for a pre-CP-106 vector).
+ * CP-stm-106 §2.4.2/§2.8: new code never writes `vector_attribution`; deletion paths that used to
+ * clear attribution now clear provenance, so fixtures plant provenance to make that observable.
+ */
+export function plantLegacyProvenance(db: Database, table: VectorTable, rowid: number, binding = 'webgpu/fp16'): void {
+  const space = legacySpaceForBinding(binding);
+  if (!space) throw new Error(`untabled legacy binding: ${binding}`);
+  registerVectorSpace(db, space);
+  db.query(`INSERT INTO vector_provenance (vec_table,vec_rowid,space_id,execution_binding,embedding_path,input_sha256,basis)
+    VALUES (?,?,?,?,'batch',NULL,'legacy') ON CONFLICT(vec_table,vec_rowid) DO UPDATE SET space_id=excluded.space_id`)
+    .run(table, rowid, space.spaceId, binding);
+}
+export function provenanceCount(db: Database, table: VectorTable, rowid?: number): number {
+  return rowid === undefined
+    ? db.query<{ c: number }, [string]>('SELECT count(*) AS c FROM vector_provenance WHERE vec_table=?').get(table)!.c
+    : db.query<{ c: number }, [string, number]>('SELECT count(*) AS c FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(table, rowid)!.c;
+}
 
 /** Explicit opt-in replacement for reader fixtures; the production MockEmbeddingProvider stays unattributed. */
 export class AttributedMockEmbeddingProvider extends MockEmbeddingProvider {

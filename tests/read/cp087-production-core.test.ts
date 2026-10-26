@@ -14,7 +14,8 @@ import { applyVecSchema } from '../../src/core/schema.js';
 import { hybridSearch, resolveSearchFamily, type SearchCallObservation, type SearchTrace, type SearchTuning } from '../../src/read/search.js';
 import { drainCoverageBatch } from '../../src/write/search-coverage-maintenance.js';
 import { supersedeEntry, writeEntry } from '../../src/write/tools.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+// CP-stm-106 G1 (§2.4.3-§2.4.4): vectors are compared only with produced provenance in the query's space.
+import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 import { resultLabels } from '../../src/read/search-labels.js';
 import type { SearchInput, SessionContext, SupersedeInput, WriteInput } from '../../src/types.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
@@ -140,7 +141,10 @@ describe('CP-087 B2c: indexed hybrid equals exact uncached (BD3)', () => {
   test('local embedding failure takes the frozen L1 fallback without a second provider call', async () => {
     const { db, vec } = await fixture();
     let calls = 0;
-    const failing = { ...new MockEmbeddingProvider(), embedQuery: async () => { calls++; throw new Error('provider down'); } } as unknown as MockEmbeddingProvider;
+    // CP-stm-106 G1: queries go only through embedQueryAttributed (src/embedding/query.ts never falls back to
+    // embedQuery), so the provider-down fault must be thrown there to reach the call-level L1 fallback.
+    const fail = async () => { calls++; throw new Error('provider down'); };
+    const failing = { ...new MockEmbeddingProvider(), embedQuery: fail, embedQueryAttributed: fail } as unknown as MockEmbeddingProvider;
     const r = await run(db, failing, QUERIES[0]!, {}, vec);
     expect(calls).toBe(1);
     expect(r.trace!.gathering!.applied).toBe('l1_fallback');

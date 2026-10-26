@@ -19,6 +19,7 @@ import { detectStimulus, stripSAMSMarkers } from '../../src/activation/stimulus.
 import { applyGates, scoreActivation } from '../../src/activation/scoring.js';
 import { checkActivation } from '../../src/activation/engine.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { attestTestVectors } from '../fixtures/cp106-vectors.js';
 import { openFederation, registerProject } from '../../src/core/federation.js';
 import type { InjectionState } from '../../src/types.js';
 
@@ -158,6 +159,8 @@ describe('CP-stm-085 P31/P32/P35 — held awareness, novelty and marker boundari
     const other = new Float32Array(768); other[1] = 1;
     for (const id of [first, duplicate]) db.prepare('INSERT INTO vec_state_entries(rowid,content_embedding) VALUES (?,?)').run(id, vector);
     db.prepare('INSERT INTO vec_state_entries(rowid,content_embedding) VALUES (?,?)').run(distinct, other);
+    // CP-stm-106 G1 (§2.4.4): Mode-2 semantic novelty compares only vectors with provenance in the table's space.
+    attestTestVectors(db, 'vec_state_entries', [first, duplicate, distinct]);
     const manager = new SessionManager();
     const context = manager.getOrCreateSession(db, 'current', '/isolated/cp085').context;
     const provider = new MockEmbeddingProvider();

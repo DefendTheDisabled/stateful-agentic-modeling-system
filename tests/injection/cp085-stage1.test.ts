@@ -516,7 +516,12 @@ describe('CP-stm-085 A7 — delivery rows without reinforcement, real use unchan
     seed(1); seed(2); seed(3, { priority: 'SEARCH_AVAILABLE' });
     const provider = new MockEmbeddingProvider();
     // Entry 2, the LAST of the batch, turns inactive after selection read it: a per-entry check would already have logged entry 1.
-    provider.embedQuery = async () => { db.exec(`UPDATE state_entries SET type = 'context_consolidated' WHERE id = 2`); return new Float32Array(768); };
+    // CP-stm-106 G1: the opening message is embedded only through embedQueryAttributed (src/embedding/query.ts),
+    // so the mid-selection mutation hooks that call (it still returns an unusable all-zero vector, as before).
+    Object.assign(provider, { embedQueryAttributed: async () => {
+      db.exec(`UPDATE state_entries SET type = 'context_consolidated' WHERE id = 2`);
+      return { vector: new Float32Array(768), binding: null, attribution: null };
+    } });
     await expect(getContext(db, { session_id: 'current', user_prompt: 'a substantive query' }, provider)).rejects.toThrow();
     expect(db.query<{ n: number }, []>('SELECT COUNT(*) n FROM injection_log').get()!.n).toBe(0);
     expect(db.query<{ n: number }, []>('SELECT COUNT(*) n FROM state_entries WHERE access_count = 7').get()!.n).toBe(3);

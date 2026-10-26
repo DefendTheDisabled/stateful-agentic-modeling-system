@@ -180,7 +180,10 @@ describe('CP-063 §9.1 item 19(a) — the §2.4 census anchors still resolve', (
       { file: 'src/injection/pipeline.ts', symbol: 'getContext' },
       // CP-stm-085: getContext still lives in pipeline.ts, but Mode 1's prompt embedding moved to
       // composeSessionStart (the start index's match head), so the embedQuery anchor follows it.
-      { file: 'src/injection/snapshot.ts', symbol: 'embedQuery' },
+      // CP-stm-106 G1 (§2.3.7, §2.4.4): that call is now `queryVector`, the only query path, which
+      // reaches the provider through `embedQueryAttributed` and never the unattributed embedQuery.
+      { file: 'src/injection/snapshot.ts', symbol: 'queryVector' },
+      { file: 'src/embedding/query.ts', symbol: 'embedQueryAttributed' },
       { file: 'src/files/indexer.ts', symbol: 'processFile' },
       { file: 'src/files/indexer.ts', symbol: 'backfillFileEmbeddings' },
       // CP-063 PHASE D SPLIT THIS ROW GROUP IN TWO, and the split is the point rather than

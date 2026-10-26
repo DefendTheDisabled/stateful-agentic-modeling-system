@@ -209,8 +209,14 @@ const CENSUS_EVENT_IDS: ReadonlyArray<readonly [string, string]> = [
  *   - G-01 / G-02 are guard sites needing a live WebGPU context or an elapsed
  *     watchdog deadline; they are exercised by the guard unit suite.
  */
+//
+// CP-stm-106 G1: P-01 and P-05 leave the covered set by design. CP-106 makes every device chain one
+// device for its mode (embedding/mode.ts embeddingDeviceChain: GPU ['webgpu'], CPU-only ['cpu'];
+// §2.2, §2.8 "Removes ... the CPU tail of GPU device chains"). P-01's emitter (the `cuda` arm's
+// Windows notice) was deleted with the switch; P-05 ("trying next") remains in source but needs a
+// next device, which no chain has any more. The census fallback child still reaches P-06.
 const EXPECTED_COVERED_ROWS: readonly string[] = [
-  'P-01', 'P-02', 'P-03', 'P-04/07/14', 'P-05', 'P-06', 'P-08', 'P-09',
+  'P-02', 'P-03', 'P-04/07/14', 'P-06', 'P-08', 'P-09',
   'P-10', 'P-12', 'P-13', 'P-15', 'P-16', 'P-17', 'P-18', 'P-19', 'P-20', 'P-22',
 ];
 
