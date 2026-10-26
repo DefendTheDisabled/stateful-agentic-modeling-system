@@ -1,6 +1,5 @@
-/** Type-only public subset: OpenCode ede71dcb74679844b66af3467d59216a7fd7dbd5.
- * Edited by: Partner-GPT 2026-10-25T23:17-05:00 — P3-0 repin; Promise session hooks,
- * SessionInput.Messages and encoded schema/session-{message,inbox,event}.ts.
+/** Type-only public subset: OpenCode 8408fe5178787b83a9abb0d1d26c4c2acea2f482.
+ * Edited by: Partner-GPT 2026-10-26T14:49-05:00 — P3d repin; optional S14 and CP075 context fields.
  * No runtime host import. Opaque nested payloads below are deliberately not decoded here. */
 declare module '@sams/opencode-v2' {
   import type { z } from 'zod';
@@ -39,6 +38,12 @@ declare module '@sams/opencode-v2' {
     /** Exclusive insertion position, NOT a modification cursor; S9 returns no seq. */
     afterSeq?: number;
     cursor?: { id: string; direction: 'previous' | 'next' };
+  }
+  export interface ChangesInput { sessionID: string; after?: string }
+  export interface ChangesResult {
+    readonly revision: string; readonly reset: boolean;
+    /** Original stored positions, never update stamps. Rows arrive whole, in ascending seq order. */
+    readonly entries: ReadonlyArray<{ readonly seq: number; readonly message: EncodedSessionMessage }>;
   }
   export interface EncodedMessageBase {
     readonly id: string; readonly metadata?: Record<string, unknown>;
@@ -91,6 +96,8 @@ declare module '@sams/opencode-v2' {
     system: SystemPart[]; messages: unknown[]; tail?: unknown[]; options: Record<string, unknown>;
   }
   export interface SessionContext extends SessionRequest {
+    readonly notices?: { readonly requestOnly: 'allow' | 'refuse'; readonly source: 'user' | 'plugin' | 'default' };
+    readonly declare?: (ids: ReadonlyArray<string>) => void;
     readonly agent: string; tools: Record<string, unknown>;
     readonly compaction?: { readonly auto: boolean; readonly buffer?: number; readonly ceiling?: number };
     readonly assistantMessageID?: string; readonly apiModelID?: string;
@@ -141,6 +148,8 @@ declare module '@sams/opencode-v2' {
     readonly session: {
       get: (input: { sessionID: string }) => Promise<SessionInfo>;
       messages?: (input: MessagesInput) => Promise<ReadonlyArray<EncodedSessionMessage>>;
+      /** Opaque revisions are session/life/server scoped; reset is applied before reuse. */
+      changes?: (input: ChangesInput) => Promise<ChangesResult>;
       rebaselineInstructions?: (input: { sessionID: string }) => Promise<void>;
       synthetic: (input: SyntheticInput) => Promise<SyntheticItem>;
       hook: <Name extends keyof SessionHooks>(name: Name, callback: (event: SessionHooks[Name]) => void | Promise<void>,

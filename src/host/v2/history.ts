@@ -8,6 +8,9 @@ import type { MessageHandlerDeps, HistoryRequestView, HistoryReadResult } from '
 import { normalizeMessages, samsNotice, refused, keptCarrierIntact } from './normalize.js';
 import { SourceStatus, sourceFailure } from './source-status.js';
 import { minimalStartKey } from './notices.js';
+import { createChangesAdapter, ChangesSource } from './history-changes.js';
+import { ACTIVATION_KEYWORD_WINDOW } from '../../constants.js';
+import { isAuthoredUserMessage, isUserWrittenTextPart } from '../../session/notice-marker.js';
 
 export interface HistorySource {
   read(sessionID: string): Promise<readonly EncodedSessionMessage[]>;
@@ -54,7 +57,7 @@ const media = z.object({ source, providerMetadata: providerMetadata.optional(), 
   width: z.number().optional(), height: z.number().optional(), durationSeconds: z.number().optional(), sampleRate: z.number().optional(),
   channels: z.number().optional(), encoding: z.string().optional(), format: z.string().optional(),
 }).optional() });
-const nativeWindow = z.array(z.object({ id: z.string().optional(), role: z.enum(['system', 'user', 'assistant', 'tool']),
+export const nativeWindow = z.array(z.object({ id: z.string().optional(), role: z.enum(['system', 'user', 'assistant', 'tool']),
   metadata: object.optional(), content: z.array(z.union([
     z.object({ type: z.literal('text'), text: z.string(), ...common }),
     z.object({ type: z.literal('reasoning'), text: z.string(), encrypted: z.string().optional(), ...common }),
@@ -75,7 +78,7 @@ const native = (row: EncodedSessionMessage): row is Completed => row.type === 'c
 const position = (row: EncodedSessionMessage): HistoryPosition => ({ id: row.id, timeCreated: row.time.created });
 
 /** Content proof, not ID-only credit, for original rows echoed inside a provider replacement window. */
-function nativeMembership(window: z.infer<typeof nativeWindow>, rows: readonly EncodedSessionMessage[]): string[] {
+export function nativeMembership(window: z.infer<typeof nativeWindow>, rows: readonly EncodedSessionMessage[]): string[] {
   const byID = new Map(window.filter(message => message.id !== undefined).map(message => [message.id!, message]));
   const results = window.flatMap(message => message.content).filter(part => part.type === 'tool-result');
   return rows.filter(row => {
@@ -206,6 +209,25 @@ export function createHistoryAdapter(source: HistorySource, startFacts?: Message
       };
       return { deps, snapshotMessages: data?.snapshotMessages ?? null, minimalStartPresent: data?.minimalStartPresent ?? false,
         authoredUserIDs: data?.authoredUserIDs ?? new Set<string>() };
+    },
+  };
+}
+
+/** The S14 swap is the entire adapter, not a source hidden behind full-refresh materialization. */
+export function createHookHistory(session: Pick<Context['session'], 'messages' | 'changes'>, startFacts?: MessageHandlerDeps['startFacts']) {
+  if (typeof session.changes === 'function') return createChangesAdapter(new ChangesSource(session), startFacts);
+  const full = createHistoryAdapter(new S9Source(session), startFacts);
+  return { status: full.status, markStale: full.markStale, forget: full.markStale,
+    async enter(...args: Parameters<typeof full.enter>) {
+      const entry = await full.enter(...args), messages = entry.snapshotMessages ?? [];
+      const byID = new Map(messages.map(message => [message.info.id, message]));
+      const users = messages.filter(message => isAuthoredUserMessage(message.info));
+      const prompts = users.filter(message => message.parts.some(isUserWrittenTextPart));
+      const first = users.at(-ACTIVATION_KEYWORD_WINDOW) ?? users[0];
+      const boundary = first ? messages.indexOf(first) : messages.length;
+      return { deps: entry.deps, minimalStartPresent: entry.minimalStartPresent, authoredUserIDs: entry.authoredUserIDs,
+        lookup: (id: string) => byID.get(id) ?? null, latestAuthoredPrompt: prompts.at(-1) ?? null,
+        recentMessages: [...prompts.slice(-1).filter(message => messages.indexOf(message) < boundary), ...messages.slice(boundary)] };
     },
   };
 }

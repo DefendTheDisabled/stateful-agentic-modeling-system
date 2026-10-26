@@ -41,7 +41,7 @@ export function normalizeMessage(row: EncodedSessionMessage, sessionID = ''): Op
         // Reasoning and non-read payloads are never carried into the activation stimulus.
         else if (item.type === 'tool' && ['read', 'grep', 'glob', 'webfetch'].includes(item.name)) {
           parts.push({ type: 'tool', tool: item.name, callID: item.id,
-            state: { status: item.state.status, input: record(item.state.input),
+            state: { status: item.state.status, input: record(structuredClone(item.state.input)),
               ...(item.state.status === 'completed' ? { output: serializeToolContent(item.state.content) } : {}) } });
         }
       }

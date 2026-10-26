@@ -3,7 +3,7 @@ import type { SAMSPluginState } from '../../plugin/index.js';
 import type { OpenCodeMessage, NoticeStoreInput } from '../../plugin/message.js';
 import { hasAdoptedLifecycleAuthority, readMigrationStatus } from '../../plugin/lifecycle-authority.js';
 import type { Activation } from './activation.js';
-import { S9Source, createHistoryAdapter } from './history.js';
+import { createHookHistory } from './history.js';
 import { admissionIdentity } from './identity.js';
 import { attachAdmission, noticeWriter, startFallback, tailMessage, MINIMAL_START_PREFIX, minimalStartKey, type NoticePolicy } from './notices.js';
 import { record } from './normalize.js';
@@ -18,9 +18,12 @@ const identityCarrier = (sessionID: string, agent: string): OpenCodeMessage => (
 
 /** Adapt the ACTUAL prepared messages for shared stimulus logic, not the S9 snapshot as delivery. */
 export function requestMessages(input: readonly unknown[], sessionID: string, agent: string,
-  snapshot: readonly OpenCodeMessage[], authoredIDs: ReadonlySet<string> = new Set(snapshot.filter(message => message.info.role === 'user'
-    && !message.parts.some(part => part.synthetic === true)).map(message => message.info.id))): OpenCodeMessage[] {
-  const known = new Map(snapshot.map(message => [message.info.id, message]));
+  snapshot: readonly OpenCodeMessage[] | ((id: string) => OpenCodeMessage | null),
+  authoredIDs?: Pick<ReadonlySet<string>, 'has'>): OpenCodeMessage[] {
+  const byID = typeof snapshot === 'function' ? undefined : new Map(snapshot.map(message => [message.info.id, message]));
+  const lookup = typeof snapshot === 'function' ? snapshot : (id: string) => byID!.get(id) ?? null;
+  const authored = authoredIDs ?? { has: (id: string) => { const message = lookup(id); return message?.info.role === 'user'
+    && !message.parts.some(part => part.synthetic === true); } };
   const calls = new Map<string, { name: string; input: Record<string, unknown> | undefined }>();
   for (const value of input) {
     const message = record(value);
@@ -37,8 +40,8 @@ export function requestMessages(input: readonly unknown[], sessionID: string, ag
     if (!message || !['user', 'assistant', 'tool'].includes(String(message.role))) continue;
     const id = typeof message.id === 'string' ? message.id : `request:${index}`;
     // Skills, shells, recovery narration and ID-less native replay are not a new task.
-    if (message.role === 'user' && !authoredIDs.has(id)) continue;
-    const previous = known.get(id);
+    if (message.role === 'user' && !authored.has(id)) continue;
+    const previous = lookup(id);
     const synthetic = previous?.parts.some(part => part.synthetic === true) ?? false;
     const parts: OpenCodeMessage['parts'] = [];
     for (const value of Array.isArray(message.content) ? message.content : []) {
@@ -65,7 +68,7 @@ export function requestMessages(input: readonly unknown[], sessionID: string, ag
 export async function registerWork(context: Context, activation: Activation, state: SAMSPluginState,
   options: { policy?: NoticePolicy } = {}) {
   const policy = options.policy ?? 'allow'; // no production policy input until K2
-  const history = createHistoryAdapter(new S9Source(context.session), (id, agent) =>
+  const history = createHookHistory(context.session, (id, agent) =>
     state.systemInstructionHandler?.getSessionStartFacts(agent ?? 'unknown', id) ?? '');
   const minimal = new Map<string, NoticeStoreInput>();
   const pendingForkFacts = new Map<string, NoticeStoreInput>();
@@ -245,8 +248,8 @@ export async function registerWork(context: Context, activation: Activation, sta
         if (facts) await writer.store(facts);
         return;
       }
-      const messages = event ? requestMessages(event.messages, sessionID, agent, entry.snapshotMessages ?? [], entry.authoredUserIDs)
-        : [identityCarrier(sessionID, agent), ...(entry.snapshotMessages ?? []).map(message => ({ ...message, info: { ...message.info, agent } }))];
+      const messages = event ? requestMessages(event.messages, sessionID, agent, entry.lookup, entry.authoredUserIDs)
+        : [identityCarrier(sessionID, agent), ...entry.recentMessages.map(message => ({ ...message, info: { ...message.info, agent } }))];
       const output = { messages: [...messages] };
       // Missing tail is a capability failure, not K2 refusal policy. Reconcile, but defer
       // ephemeral changes (no writer) rather than acknowledge text we cannot deliver.
@@ -294,7 +297,7 @@ export async function registerWork(context: Context, activation: Activation, sta
         await activation.run(`work:${kind}`, async () => {
           // Approved CP107 v0.5.2 bounded re-entry (ISC 11621): a late event may invalidate an
           // already-post-transition view. The handler still rejects stale snapshots;
-          // re-enter ONCE, never incrementally, then defer if that read is invalidated too.
+          // re-enter ONCE with a fresh S14 delta (or full S9), then defer if invalidated again.
           for (let attempt = 0; attempt < 2; attempt++) {
             const completion = { stale: false };
             if (kind === 'prompt') await prompt(event as SessionPrompt, completion);
@@ -323,6 +326,7 @@ export async function registerWork(context: Context, activation: Activation, sta
     // Prior owned work (cached context or this project's pending record) still proves cleanup scope.
     knownSession: (sessionID: string) => state.sessionManager.getSession(sessionID) !== undefined || pendingStarts.has(sessionID),
     removed: (sessionID: string) => {
+      history.forget(sessionID);
       pendingStarts.remove(sessionID);
       minimal.delete(sessionID); pendingForkFacts.delete(sessionID); stagedAdmissions.delete(sessionID);
       const session = state.sessionManager.getSession(sessionID);
