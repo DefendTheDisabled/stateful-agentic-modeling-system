@@ -22,6 +22,9 @@ export function pendingStartStore(db: Database, report: (kind: string, error: un
   });
   return {
     remove,
+    has(sessionID: string): boolean {
+      return attempt('read', () => db.query('SELECT 1 FROM project_meta WHERE key = ?').get(pendingStartKey(sessionID)) !== null) ?? false;
+    },
     save(value: PendingStart): void {
       attempt('save', () => db.query(`INSERT INTO project_meta (key, value, modified_at) VALUES (?, ?, datetime('now'))
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, modified_at = excluded.modified_at`)
@@ -31,10 +34,16 @@ export function pendingStartStore(db: Database, report: (kind: string, error: un
       return attempt('read', () => {
         const row = db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get(pendingStartKey(sessionID));
         if (!row) return undefined;
-        const value = JSON.parse(row.value) as PendingStart;
-        if (!value || value.sessionID !== sessionID || typeof value.key !== 'string' || !value.key
-          || typeof value.text !== 'string' || !Number.isFinite(value.selectionMs) || typeof value.epochId !== 'string') {
-          throw new Error('Invalid pending start record');
+        let value: PendingStart;
+        try {
+          value = JSON.parse(row.value) as PendingStart;
+          if (!value || value.sessionID !== sessionID || typeof value.key !== 'string' || !value.key
+            || typeof value.text !== 'string' || !Number.isFinite(value.selectionMs) || typeof value.epochId !== 'string') throw new Error();
+        } catch {
+          // JSON.parse can quote input in its error. Diagnose the shape, never saved text.
+          report('pending-start:invalid', 'Invalid pending start record');
+          remove(sessionID); // invalid runtime state must not produce the same report on every hook
+          return undefined;
         }
         return value;
       });

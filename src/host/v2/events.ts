@@ -12,6 +12,7 @@ export interface EventEffects {
   created(event: Extract<SessionEvent, { type: 'session.created' }>): void | Promise<void>;
   refresh(sessionID: string): Promise<void>;
   removed?(sessionID: string): void;
+  knownSession?(sessionID: string): boolean;
   /** P3c fork recovery (work.ts/fork.ts); never delegated-child classification. */
   forked?(event: Extract<SessionEvent, { type: 'session.forked' }>): void | Promise<void>;
 }
@@ -27,7 +28,12 @@ export function registerEvents(context: Context, activation: Activation, effects
     const ref = location && typeof location.directory === 'string'
       ? { directory: location.directory, ...(typeof location.workspaceID === 'string' ? { workspaceID: location.workspaceID } : {}) }
       : undefined;
-    if (!await ownsSession(context, data.sessionID, ref) || !activation.admitting) return;
+    const deletion = event.type === 'session.deleted';
+    // A contradictory location is never excused by cached ownership. Native HTTP deletion
+    // may be location-less AFTER deleting Session.Info; permit only already-owned local cleanup.
+    if (deletion && location && (!ref || ref.directory !== context.location.directory || ref.workspaceID !== context.location.workspaceID)) return;
+    const owned = deletion && !ref ? effects.knownSession?.(data.sessionID) === true : await ownsSession(context, data.sessionID, ref);
+    if (!owned || !activation.admitting) return;
     const accepted = input as SessionEvent;
     switch (accepted.type) {
       case 'session.created': await effects.created(accepted); break;

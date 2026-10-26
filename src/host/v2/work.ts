@@ -9,6 +9,7 @@ import { attachAdmission, noticeWriter, startFallback, tailMessage, MINIMAL_STAR
 import { record } from './normalize.js';
 import { forkSettlement, forkCopy } from './fork.js';
 import { pendingStartStore } from './pending-start.js';
+import { parseStartSelectionMs } from '../../session/stored-history.js';
 
 /** Internal DTO only: host identity survives summaries without inventing authored text. */
 const identityCarrier = (sessionID: string, agent: string): OpenCodeMessage => ({
@@ -94,7 +95,10 @@ export async function registerWork(context: Context, activation: Activation, sta
     const saved = pendingStarts.read(id);
     const session = state.sessionManager.getSession(id);
     if (!session || !saved) return;
-    if (saved.epochId !== read.storedSnapshot.presence.epochId || read.storedSnapshot.noticeKeys.has(saved.key)) {
+    // Core can run a manual compaction while a notice waits at idle, then promote that
+    // SAME notice into the new epoch. Retire on a stored key or a current start already
+    // present (as the shared handler does after revert), not on the diagnostic epochId.
+    if (read.storedSnapshot.noticeKeys.has(saved.key) || read.storedSnapshot.presence.present) {
       pendingStarts.remove(id);
       if (!session.startWrite && session.pendingStart?.key === saved.key) session.pendingStart = null;
       if (minimal.get(id)?.key === saved.key) minimal.delete(id);
@@ -111,9 +115,6 @@ export async function registerWork(context: Context, activation: Activation, sta
     if (view.status !== 'available') return null;
     if (entry.minimalStartPresent || view.storedSnapshot.presence.present) { minimal.delete(id); return null; }
     let notice = minimal.get(id);
-    if (notice && notice.key !== `${MINIMAL_START_PREFIX}${view.storedSnapshot.presence.epochId}`) {
-      minimal.delete(id); notice = undefined;
-    }
     if (notice && view.storedSnapshot.noticeKeys.has(notice.key)) { minimal.delete(id); notice = undefined; }
     if (!notice) {
       // CP-060 scopes dedupe by session. No consumer depends on the old random suffix.
@@ -224,7 +225,9 @@ export async function registerWork(context: Context, activation: Activation, sta
       const read = entry!.deps.readHistory!(sessionID, [], { storeOnly: true });
       if (read.status !== 'available') return; // a removed/obsolete session must not recreate the record
       pendingStarts.save({ sessionID, key: notice.key, text: notice.text,
-        selectionMs: sessionContext.pendingStart?.selectionMs ?? Date.now(), epochId: read.storedSnapshot.presence.epochId });
+        selectionMs: parseStartSelectionMs(notice.key)
+          ?? (sessionContext.pendingStart?.key === notice.key ? sessionContext.pendingStart.selectionMs : null) ?? Date.now(),
+        epochId: read.storedSnapshot.presence.epochId });
     });
     const generation = state.sessionManager.historyGeneration(sessionID);
     const facts = forkFacts(session, agent, entry);
@@ -316,6 +319,9 @@ export async function registerWork(context: Context, activation: Activation, sta
   });
   activation.register(() => { void forkRegistration.dispose().catch(error => report('fork:dispose', error)); });
   return { history, refresh: (sessionID: string) => prepare(sessionID),
+    // HTTP deletion has no envelope location and its Session.Info row is already gone.
+    // Prior owned work (cached context or this project's pending record) still proves cleanup scope.
+    knownSession: (sessionID: string) => state.sessionManager.getSession(sessionID) !== undefined || pendingStarts.has(sessionID),
     removed: (sessionID: string) => {
       pendingStarts.remove(sessionID);
       minimal.delete(sessionID); pendingForkFacts.delete(sessionID); stagedAdmissions.delete(sessionID);
