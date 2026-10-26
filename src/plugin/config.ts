@@ -65,6 +65,8 @@ export interface SamsConfig {
   readonly embedding_mode_anomaly?: string;
   /** CP-stm-106 G1 M3: the computer key that controls the mode here, named by the CPU-only setup action. */
   readonly embedding_mode_key?: EmbeddingModeResolution['key'];
+  /** CP-stm-106 G1 M3-L: the computer configuration file whose layer set the mode (custom when it won, else global). */
+  readonly embedding_mode_config_file?: string;
   /** Enable debug logging (default: false). Also enabled by SAMS_DEBUG env var. */
   debug: boolean;
   /** Enable verbose (DEBUG-level) logging (default: false). Also enabled by SAMS_DEBUG=verbose. */
@@ -619,6 +621,7 @@ export function resolveConfigDetailed(
   let config: SamsConfig = { ...CONFIG_DEFAULTS,
     embedding_broker_execution_provider: defaultEmbeddingBrokerExecutionProvider(platform) };
   let customLayer: Record<string, unknown> | null = null;
+  let customPath: string | null = null;
 
   // 1. Global config: {XDG_CONFIG_HOME || <home>/.config}/opencode/sams.json, as the host resolves it
   const xdgConfigHome = hostXdgDir('config', environment);
@@ -652,7 +655,7 @@ export function resolveConfigDetailed(
 
   // 2. CP-022.14: OPENCODE_CONFIG_DIR/sams.json (overrides global, below project)
   if (opencodeConfigDir) {
-    const customPath = join(opencodeConfigDir, 'sams.json');
+    customPath = join(opencodeConfigDir, 'sams.json');
     let customOverrides = readJsonFile(customPath);
     if (!customOverrides && !existsSync(customPath)) {
       // Auto-create only if file truly doesn't exist (same protection as global path)
@@ -683,6 +686,7 @@ export function resolveConfigDetailed(
   // The merged project's CPU key must not leak back into provider selection.
   config = { ...config, embedding_mode: mode.mode, embedding_mode_source: mode.source,
     embedding_mode_anomaly: mode.anomaly, embedding_mode_key: mode.key,
+    embedding_mode_config_file: mode.source === 'custom' && customPath ? customPath : globalPath,
     embedding_broker_execution_provider: config.embedding_broker_enabled
       ? mode.mode === 'cpu_only' ? 'cpu' : 'webgpu' : config.embedding_broker_execution_provider,
     embedding_device: config.embedding_broker_enabled ? config.embedding_device

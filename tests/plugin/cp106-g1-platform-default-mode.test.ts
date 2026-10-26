@@ -165,53 +165,82 @@ describe('CP-stm-106 G1 M2 - a project chooses its transport, never the mode', (
   });
 });
 /**
- * CP-stm-106 G1 M3 (cross-family confirmation, accepted): the gpu_unsupported_platform setup action names the key
- * that controls the mode in THIS configuration (resolveEmbeddingMode's key) and the value that selects CPU-only.
- * Following it literally must end CPU-only with no refusal whether the computer is broker- or device-controlled.
- * The in-process transport is used so the refusal is reached without starting a broker.
+ * CP-stm-106 G1 M3 and M3-L (cross-family confirmations, accepted): the gpu_unsupported_platform setup action names
+ * the key that controls the mode in THIS configuration (resolveEmbeddingMode's key), the value that selects CPU-only,
+ * and the computer configuration file whose layer won (custom overrides global). Following it literally must end
+ * CPU-only with no refusal for each controlling key in each computer layer. The in-process transport is used so the
+ * refusal is reached without starting a broker.
  */
-describe('CP-stm-106 G1 M3 - the CPU-only setup action names the key that controls the mode', () => {
-  const advice = (action: string | undefined): { key: string; value: string } => {
-    const match = /set (\w+) to (\w+) in global configuration/u.exec(action ?? '');
+describe('CP-stm-106 G1 M3/M3-L - the CPU-only setup action names the key, value and file that control the mode', () => {
+  const advice = (action: string | undefined): { key: string; value: string; file: string | null } => {
+    const match = /set (\w+) to (\w+) in (?:the computer configuration file (.+?)|global configuration), then reopen/u.exec(action ?? '');
     expect(match).not.toBeNull();
-    return { key: match![1]!, value: match![2]! };
+    return { key: match![1]!, value: match![2]!, file: match![3] ?? null };
+  };
+  const follow = ({ key, value, file }: { key: string; value: string; file: string | null }): void => {
+    expect(file).not.toBeNull();
+    const current = JSON.parse(readFileSync(file!, 'utf8')) as Record<string, unknown>;
+    writeFileSync(file!, JSON.stringify({ ...current, [key]: value }));
   };
   const onLinux = <T>(run: () => T): T => {
     const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
     Object.defineProperty(process, 'platform', { ...descriptor, value: 'linux' });
     try { return run(); } finally { Object.defineProperty(process, 'platform', descriptor); }
   };
+  const layerFile = (r: ReturnType<typeof rig>, layer: 'global' | 'custom'): string => layer === 'custom'
+    ? join(r.env.OPENCODE_CONFIG_DIR, 'sams.json') : join(r.env.XDG_CONFIG_HOME, 'opencode', 'sams.json');
   const arms = [
-    { name: 'broker-controlled', global: { embedding_broker_execution_provider: 'webgpu' }, custom: {}, key: 'embedding_broker_execution_provider' },
-    { name: 'device-controlled', global: { embedding_broker_enabled: false, embedding_device: 'webgpu' }, custom: { embedding_broker_enabled: false }, key: 'embedding_device' },
+    // M3: the global layer sets the mode, for each controlling key.
+    { name: 'broker key set in the global layer', global: { embedding_broker_execution_provider: 'webgpu' }, custom: {},
+      key: 'embedding_broker_execution_provider', layer: 'global' },
+    { name: 'device key set in the global layer', global: { embedding_broker_enabled: false, embedding_device: 'webgpu' },
+      custom: { embedding_broker_enabled: false }, key: 'embedding_device', layer: 'global' },
+    // M3-L: the custom computer layer (OPENCODE_CONFIG_DIR/sams.json) overrides a global CPU value, for each controlling key.
+    { name: 'broker key won by the custom layer', global: { embedding_broker_execution_provider: 'cpu' },
+      custom: { embedding_broker_execution_provider: 'webgpu' }, key: 'embedding_broker_execution_provider', layer: 'custom' },
+    { name: 'device key won by the custom layer', global: { embedding_broker_enabled: false, embedding_device: 'cpu' },
+      custom: { embedding_broker_enabled: false, embedding_device: 'webgpu' }, key: 'embedding_device', layer: 'custom' },
   ] as const;
+  const setUp = (arm: typeof arms[number]) => {
+    const r = rig();
+    r.global(arm.global); r.customConfig(arm.custom); r.projectConfig({ embedding_broker_enabled: false });
+    return r;
+  };
   for (const arm of arms) {
     test(`${arm.name}: following the advice literally ends CPU-only with no refusal`, () => {
-      const r = rig();
-      r.global(arm.global); r.customConfig(arm.custom); r.projectConfig({ embedding_broker_enabled: false });
+      const r = setUp(arm);
       onLinux(() => {
         const before = resolveConfig(r.project, r.env, 'linux');
-        expect(before.embedding_mode).toBe('gpu');
+        expect([before.embedding_mode, before.embedding_mode_source]).toEqual(['gpu', arm.layer]);
         const refused = createEmbeddingProvider(before).foreground;
         expect(refused.startRefusal?.cause).toBe('gpu_unsupported_platform');
-        const { key, value } = advice((refused as { setup_action?: string }).setup_action);
-        expect([key, value]).toEqual([arm.key, 'cpu']);
-        r.global({ ...arm.global, [key]: value });
+        const named = advice((refused as { setup_action?: string }).setup_action);
+        expect([named.key, named.value, named.file]).toEqual([arm.key, 'cpu', layerFile(r, arm.layer)]);
+        follow(named);
         const after = resolveConfig(r.project, r.env, 'linux');
-        expect([after.embedding_mode, after.embedding_mode_source]).toEqual(['cpu_only', 'global']);
+        expect([after.embedding_mode, after.embedding_mode_source]).toEqual(['cpu_only', arm.layer]);
         expect(createEmbeddingProvider(after).foreground.startRefusal).toBeUndefined();
       });
     });
   }
-  test('control: the former fixed advice (the broker key) changes nothing on a device-controlled computer', () => {
-    const r = rig();
-    const global = { embedding_broker_enabled: false, embedding_device: 'webgpu' };
-    r.global(global); r.customConfig({ embedding_broker_enabled: false }); r.projectConfig({ embedding_broker_enabled: false });
+  test('control (M3): the former fixed broker-key advice changes nothing on a device-controlled computer', () => {
+    const r = setUp(arms[1]);
     onLinux(() => {
-      r.global({ ...global, embedding_broker_execution_provider: 'cpu' });
+      follow({ key: 'embedding_broker_execution_provider', value: 'cpu', file: layerFile(r, 'global') });
       const after = resolveConfig(r.project, r.env, 'linux');
       expect(after.embedding_mode).toBe('gpu');
       expect(createEmbeddingProvider(after).foreground.startRefusal?.cause).toBe('gpu_unsupported_platform');
     });
   });
+  for (const arm of [arms[2], arms[3]]) {
+    test(`control (M3-L): the former "global configuration" advice changes nothing when the ${arm.key} is won by the custom layer`, () => {
+      const r = setUp(arm);
+      onLinux(() => {
+        follow({ key: arm.key, value: 'cpu', file: layerFile(r, 'global') });
+        const after = resolveConfig(r.project, r.env, 'linux');
+        expect([after.embedding_mode, after.embedding_mode_source]).toEqual(['gpu', 'custom']);
+        expect(createEmbeddingProvider(after).foreground.startRefusal?.cause).toBe('gpu_unsupported_platform');
+      });
+    });
+  }
 });

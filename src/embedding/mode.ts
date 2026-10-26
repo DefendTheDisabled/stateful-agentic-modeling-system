@@ -77,12 +77,14 @@ export function resolveEmbeddingMode(layers: {
 }
 
 /**
- * The setup action for a platform with no GPU binding in this build (CP-stm-106 G1 M3): it names the key that controls the
- * mode in THIS configuration (from resolveEmbeddingMode) and the value that selects CPU-only, so following it works on a
- * broker-controlled and an in-process-controlled computer alike.
+ * The setup action for a platform with no GPU binding in this build (CP-stm-106 G1 M3/M3-L): it names the key that controls
+ * the mode in THIS configuration (from resolveEmbeddingMode), the value that selects CPU-only, and the computer configuration
+ * file whose value won, so following it works on a broker- or in-process-controlled computer, global or custom layer alike.
  */
-export function cpuOnlySetupAction(key: EmbeddingModeKey = 'embedding_broker_execution_provider'): string {
-  return `This platform has no qualified GPU embedding binding in this build. For a CPU-only computer, set ${key} to cpu in global configuration, then reopen. Do not use CPU-only as a remedy for a failing GPU: existing GPU-space vectors remain words-only in CPU-only mode.`;
+export function cpuOnlySetupAction(key: EmbeddingModeKey = 'embedding_broker_execution_provider', file?: string): string {
+  // M3-L: name the computer configuration file whose value won (the custom layer overrides global), when known.
+  const where = file ? `the computer configuration file ${file}` : 'global configuration';
+  return `This platform has no qualified GPU embedding binding in this build. For a CPU-only computer, set ${key} to cpu in ${where}, then reopen. Do not use CPU-only as a remedy for a failing GPU: existing GPU-space vectors remain words-only in CPU-only mode.`;
 }
 
 /** GPU mode has one GPU device and no cross-class fallback (including rollback). */
