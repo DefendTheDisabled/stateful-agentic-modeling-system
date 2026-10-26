@@ -6,7 +6,7 @@ import { hasAdoptedLifecycleAuthority, readMigrationStatus } from '../../plugin/
 import type { Activation } from './activation.js';
 import { S9Source, createHistoryAdapter } from './history.js';
 import { admissionIdentity } from './identity.js';
-import { attachAdmission, noticeWriter, startFallback, tailMessage, MINIMAL_START_PREFIX, minimalStartKey, type NoticePolicy } from './notices.js';
+import { attachAdmission, noticeWriter, startFallback, tailMessage, MINIMAL_START_PREFIX, type NoticePolicy } from './notices.js';
 import { record } from './normalize.js';
 import { forkSettlement, forkCopy } from './fork.js';
 
@@ -99,21 +99,21 @@ export async function registerWork(context: Context, activation: Activation, sta
     }
     return notice;
   };
-  /** ISC 11691: copied state remains valid, but the source session's facts do not identify this fork. */
+  /** ISC 11691: copied state remains valid, but the source session's facts do not identify this session. */
   const forkFacts = (session: SessionInfo, agent: string, entry: Entry): NoticeStoreInput | null => {
-    if (!session.fork) return null;
     const id = session.id, key = `start-facts:${id}`;
     const read = entry.deps.readHistory!(id, [], { storeOnly: true });
     if (read.status !== 'available') return null;
     if (read.storedSnapshot.noticeKeys.has(key)) { pendingForkFacts.delete(id); return null; }
-    const adopted = hasAdoptedLifecycleAuthority(readMigrationStatus(state.db!));
-    const current = read.storedSnapshot.presence.present || (!adopted && entry.minimalStartPresent);
-    const start = read.storedSnapshot.notices.findLast(notice => notice.kind === 'context'
-      && (!adopted || !minimalStartKey(notice.key)));
+    const start = read.storedSnapshot.notices.findLast(notice => notice.kind === 'context');
     // Core ede71dcb74: projector.ts:187,213 makes copy IDs `fromEvent_seq`; fresh admission notices
     // use message-updater.ts:168-174, and our synthetic writes omit id (session/session.ts:313).
-    // Thus a current start with a copy ID is inherited. A fresh full/minimal start already has its own facts.
-    if (!current || !start || !forkCopy(start.id)) return null;
+    // Import preserves these IDs but drops Session.Info.fork (transfer.ts:93-109), so the
+    // stored row's origin, not the session flag, governs. Normal own starts pay no SQL read.
+    if (!start || !forkCopy(start.id)) return null;
+    const adopted = hasAdoptedLifecycleAuthority(readMigrationStatus(state.db!));
+    const current = read.storedSnapshot.presence.present || (!adopted && entry.minimalStartPresent);
+    if (!current) return null;
     let notice = pendingForkFacts.get(id);
     if (!notice) {
       const facts = entry.deps.startFacts?.(id, agent);
@@ -292,7 +292,7 @@ export async function registerWork(context: Context, activation: Activation, sta
       }
     },
     // session.forked carries no row map and is NOT delegation: no created()/session-tree edge.
-    // It is the earliest recovery chance when S11 failed or never ran; it waits for a complete witness.
+    // Keyed-only recovery is sound. Unknown carriers defer here to S11 or the first request boundary.
     forked: async (event: { data: { sessionID: string } }) => {
       if (!state.resolvedConfig.hook_enabled) return;
       const session = await context.session.get({ sessionID: event.data.sessionID });
