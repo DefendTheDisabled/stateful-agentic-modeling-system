@@ -46,7 +46,9 @@ describe('T-B13 sams_supersede', () => {
     expect(metadata(declaredFalse.new_entry_id)).not.toHaveProperty('subject_continuity');
     const omitted = await supersede({ entry_id: seed(db, 2) });
     // The default output is unchanged from 06dbba6 (exact-key consumers such as the CP-060 verifier pin it).
-    expect(Object.keys(omitted).sort()).toEqual(['compact_summary_status', 'new_entry_id', 'old_entry_id', 'old_entry_invalidated_at', 'successor_metadata', ...('warnings' in omitted ? ['warnings'] : [])].sort());
+    expect(Object.keys(omitted).sort()).toEqual(['compact_summary_status', 'new_entry_id', 'old_entry_id', 'old_entry_invalidated_at', 'successor_metadata', ...('warnings' in omitted ? ['warnings'] : []),
+      // CP-stm-106 G2 (Principal's ruling): an optional pending-embedding note, placed before any CP-096 receipt.
+      ...('embedding' in omitted ? ['embedding'] : [])].sort());
     expect(metadata(omitted.new_entry_id)).not.toHaveProperty('subject_continuity');
   });
 
