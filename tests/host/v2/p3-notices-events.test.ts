@@ -234,7 +234,7 @@ test('foreign notice classification survives metadata-free Core request projecti
     const entry = await f.work.history.enter('ses_root', { served: MODEL });
     const actual = f.projected('ses_root');
     expect(text(actual)).toContain('Foreign operational notice');
-    const stimulus = requestMessages(actual, 'ses_root', 'ordinary-agent', entry.snapshotMessages!, entry.authoredUserIDs);
+    const stimulus = requestMessages(actual, 'ses_root', 'ordinary-agent', entry.lookup, entry.authoredUserIDs);
     expect(f.state.messageHandler!.getRecentUserMessages(stimulus)).toEqual(['Review the authentication rule carefully']);
     expect(f.state.messageHandler!.findLatestUserMessage(stimulus)?.info.id).toBe('msg_prompt_1');
   } finally { await f.close(); }

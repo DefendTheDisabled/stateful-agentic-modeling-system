@@ -2,6 +2,8 @@ import type { EncodedSessionMessage as Row, EncodedAssistantContent, ModelRef } 
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 import { fakeHost } from './fake-host.js';
+import { isAuthoredUserMessage, isUserWrittenTextPart } from '../../../src/session/notice-marker.js';
+import type { OpenCodeMessage } from '../../../src/plugin/message.js';
 
 /** Mutations run against an isolated source copy, never by temporarily changing the product. */
 const source = process.env.CP107_P3A_CONTROL_ROOT ?? resolve(import.meta.dir, '../../../src');
@@ -9,6 +11,13 @@ export const { materializeHistory, S9Source, createHistoryAdapter } = await impo
 export const { normalizeMessages } = await import(pathToFileURL(`${source}/host/v2/normalize.ts`).href) as typeof import('../../../src/host/v2/normalize.js');
 export const { MessageHandler } = await import(pathToFileURL(`${source}/plugin/message.ts`).href) as typeof import('../../../src/plugin/message.js');
 export type { Row };
+/** Full-read oracle for the narrowed event-first input; query consumers keep the original shared predicates. */
+export function narrowReference(messages: OpenCodeMessage[]) {
+  const users = messages.filter(message => isAuthoredUserMessage(message.info));
+  const first = users.at(-5) ?? users[0], boundary = first ? messages.indexOf(first) : messages.length;
+  const prompt = users.findLast(message => message.parts.some(isUserWrittenTextPart)) ?? null;
+  return { prompt, messages: [...(prompt && messages.indexOf(prompt) < boundary ? [prompt] : []), ...messages.slice(boundary)] };
+}
 export const served: ModelRef = { providerID: 'fixture', id: 'served' };
 export const incompatible: ModelRef = { providerID: 'fixture', id: 'other' };
 export const user = (id: string, text = 'Authored user task with enough words'): Row => ({ id, type: 'user', text, time: { created: 1 } });

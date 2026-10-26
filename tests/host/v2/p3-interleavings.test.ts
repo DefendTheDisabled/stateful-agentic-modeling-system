@@ -170,7 +170,7 @@ test('only native user rows drive authored stimulus, not skills, shells or ID-le
     const actual = [...f.projected('ses_root'), { id: 'msg_skill', role: 'user', content: [{ type: 'text', text: 'Skill body' }] },
       { id: 'msg_shell', role: 'user', content: [{ type: 'text', text: 'Shell command and output' }] },
       { role: 'user', content: [{ type: 'text', text: 'Recovered snapshot narration' }] }];
-    const stimulus = requestMessages(actual, 'ses_root', 'ordinary-agent', entry.snapshotMessages!, entry.authoredUserIDs);
+    const stimulus = requestMessages(actual, 'ses_root', 'ordinary-agent', entry.lookup, entry.authoredUserIDs);
     expect(f.state.messageHandler!.getRecentUserMessages(stimulus)).toEqual(['Review the authentication rule carefully']);
   } finally { await f.close(); }
 });

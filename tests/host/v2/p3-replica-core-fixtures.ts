@@ -1,0 +1,90 @@
+/** CP107 P3d real-Core lane. Author: Associate-GPT. No server, provider or production home. */
+import { expect } from 'bun:test';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { assertPathInsideIsolationRoot, getCurrentIsolationRoot } from '../../isolation/harness.js';
+
+export const CORE_PIN = '8408fe5178787b83a9abb0d1d26c4c2acea2f482';
+export const served = { providerID: 'fixture', id: 'served' };
+export const other = { providerID: 'fixture', id: 'other' };
+export const tokens = { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } };
+export const failure = { type: 'unknown', message: 'P3-T16 isolated fixture failure' };
+
+async function loadCore() {
+  const root = getCurrentIsolationRoot(); // Refuse unsupervised execution BEFORE importing Core's globals.
+  for (const name of ['HOME', 'USERPROFILE', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME',
+    'OPENCODE_CONFIG_DIR', 'OPENCODE_DB', 'TEMP', 'TMP', 'TMPDIR']) {
+    if (!process.env[name]) throw new Error(`Missing isolated ${name}`);
+    assertPathInsideIsolationRoot(process.env[name]!, root);
+  }
+  process.env.OPENCODE_TEST_HOME = process.env.HOME;
+  expect(['1.3.14', '1.4.2']).toContain(Bun.version); // The commissioned focused matrix uses both stable runtimes.
+  const host = process.env.CP107_P3A_HOST_ROOT ?? 'C:/ai-work/DTD/_agent-worktrees/opencode-pr/opencode_main/cp107-p3d/worktree';
+  const pin = Bun.spawnSync(['git', '-C', host, 'rev-parse', 'HEAD'], { stdout: 'pipe', stderr: 'pipe' });
+  expect(pin.exitCode).toBe(0); expect(pin.stdout.toString().trim()).toBe(CORE_PIN);
+  const status = Bun.spawnSync(['git', '-C', host, 'diff', '--name-only', 'HEAD', '--', 'packages/core', 'packages/plugin',
+    'packages/schema', 'packages/ai', 'packages/util'], { stdout: 'pipe', stderr: 'pipe' });
+  expect(status.exitCode).toBe(0); expect(status.stdout.toString().trim()).toBe('');
+  const from = join(host, 'packages/core/test/plugin');
+  const load = (name: string) => import(pathToFileURL(Bun.resolveSync(name, from)).href);
+  // Resolve EVERYTHING through this installed Core graph, including Effect and the Promise adapter.
+  const names = {
+    effect: 'effect', http: 'effect/http', Plugin: '@opencode/core/plugin', PluginHost: '@opencode/core/plugin/host',
+    PluginPromise: '@opencode/core/plugin/promise', Bus: '@opencode/core/bus', Database: '@opencode/core/database/database',
+    SessionEvent: '@opencode/core/session/event', SessionMessage: '@opencode/core/session/message',
+    Session: '@opencode/core/session', SessionTransfer: '@opencode/core/session/transfer', SessionInbox: '@opencode/core/session/inbox',
+    SessionHistory: '@opencode/core/session/history', Global: '@opencode/util/global', Location: '@opencode/core/location',
+    Config: '@opencode/core/config', Npm: '@opencode/util/npm', Mcp: '@opencode/core/mcp/index', Generate: '@opencode/core/generate',
+    SessionExecution: '@opencode/core/session/execution', AppNodeBuilder: '@opencode/core/effect/app-node-builder',
+    LayerNode: '@opencode/util/effect/layer-node',
+  };
+  const m: Record<string, any> = {};
+  await Promise.all(Object.entries(names).map(async ([key, name]) => {
+    const mod = await load(name); m[key] = key === 'effect' || key === 'http' ? mod : mod[key];
+  }));
+  const location = await import(pathToFileURL(join(host, 'packages/core/test/fixture/location.ts')).href);
+  const mcp = await import(pathToFileURL(join(host, 'packages/core/test/fixture/mcp.ts')).href);
+  return { ...m, root, tempLocationLayer: location.tempLocationLayer, emptyMcpLayer: mcp.emptyMcpLayer } as Record<string, any>;
+}
+export type Core = Awaited<ReturnType<typeof loadCore>>;
+let loaded: Promise<Core> | undefined;
+
+/** Same fixture replacements as Core test/plugin/fixture.ts, with Transfer added to the SAME graph/DB. */
+export async function realCore(body: (m: Core, host: any, ctx: any) => any) {
+  const m = await (loaded ??= loadCore()), { Effect: E, Layer } = m.effect;
+  const npm = Layer.succeed(m.Npm.Service, m.Npm.Service.of({
+    add: (name: string) => E.succeed({ directory: '', name }), resolve: (name: string) => E.succeed({ directory: '', name }),
+    check: () => E.succeed(false), update: (name: string) => E.succeed({ directory: '', name }), which: () => E.undefined,
+  }));
+  const layer = m.AppNodeBuilder.build(m.LayerNode.group([m.PluginHost.requirements, m.Plugin.node, m.SessionTransfer.node,
+    m.SessionInbox.node, m.Database.node, m.Bus.node, m.Global.node]), [
+    m.Global.node.replace(m.Global.layerWith({ home: process.env.HOME,
+      data: process.env.XDG_DATA_HOME, config: process.env.OPENCODE_CONFIG_DIR, state: process.env.XDG_STATE_HOME,
+      cache: process.env.XDG_CACHE_HOME, tmp: process.env.TEMP, systemTmp: process.env.TEMP })),
+    m.Database.node.replace(m.Database.configured({ path: ':memory:' })),
+    m.Location.node.replace(m.tempLocationLayer), m.Npm.node.replace(npm), m.Config.node.replace(m.Config.testLayer()),
+    m.Mcp.node.replace(m.emptyMcpLayer), m.Generate.node.replace(Layer.succeed(m.Generate.Service, { text: () => E.succeed('') })),
+    m.SessionExecution.node.replace(m.SessionExecution.noopLayer),
+  ]);
+  const network: string[] = [];
+  const refuse = Object.assign((input: string | URL | Request) => {
+    network.push(String(input)); return Promise.reject(new Error('P3-T16 forbids network access'));
+  }, { preconnect: fetch.preconnect });
+  try {
+    await E.runPromise(E.gen(function* () {
+      const global = yield* m.Global.Service;
+      for (const name of ['home', 'data', 'config', 'state', 'cache', 'tmp', 'bin', 'log', 'repos'])
+        assertPathInsideIsolationRoot(global[name], m.root);
+      const host = yield* m.PluginHost.make(yield* m.Plugin.Service);
+      let ctx: any;
+      yield* m.PluginPromise.fromPromise({ id: 'cp107.p3-t16', async setup(value: any) { ctx = value; } }).effect(host);
+      expect(typeof ctx.session.messages).toBe('function'); expect(typeof ctx.session.changes).toBe('function');
+      yield* body(m, host, ctx);
+    }).pipe(E.scoped, E.provide(layer), E.provideService(m.http.FetchHttpClient.Fetch, refuse)));
+  } finally { expect(network).toEqual([]); }
+}
+
+export function random(seed: number) {
+  let value = seed >>> 0;
+  return () => (value = (Math.imul(value, 1664525) + 1013904223) >>> 0);
+}

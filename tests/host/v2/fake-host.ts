@@ -1,7 +1,7 @@
 import type { Context, Cleanup, ToolInfo, ToolContext, PermissionInput, ShapingKind, ShapingRequest, SessionInfo,
-  SessionHooks, SessionPrompt, MessagesInput, EncodedSessionMessage, SyntheticInput, SyntheticItem, SessionEvent, StoredNotice } from '@sams/opencode-v2';
+  SessionHooks, SessionPrompt, MessagesInput, ChangesInput, ChangesResult, EncodedSessionMessage, SyntheticInput, SyntheticItem, SessionEvent, StoredNotice } from '@sams/opencode-v2';
 
-/** ede71dcb74 Promise subset. Sequence positions are private, never part of S9 output.
+/** 8408fe5178 Promise subset. Sequence positions are private to S9, public on S14.
  * This is a controllable fixture, not Core's complete decoder, scheduler or durable event log. */
 export function fakeHost(directory: string, canonical = directory) {
   let disposer: Cleanup | undefined;
@@ -9,7 +9,13 @@ export function fakeHost(directory: string, canonical = directory) {
   const assertions: PermissionInput[] = [];
   const permissionHooks: Array<(evaluation: { effect: 'allow' | 'ask' | 'deny' }) => void> = [];
   const hooks = new Map<keyof SessionHooks, Array<(event: ShapingRequest) => void | Promise<void>>>();
-  const sessions = new Map<string, Omit<SessionInfo, 'location'> & { location?: { directory: string } }>();
+  const lives = new Map<string, number>();
+  const sessions = new class extends Map<string, Omit<SessionInfo, 'location'> & { location?: { directory: string } }> {
+    override set(id: string, value: Omit<SessionInfo, 'location'> & { location?: { directory: string } }) {
+      if (!this.has(id)) lives.set(id, (lives.get(id) ?? 0) + 1);
+      return super.set(id, value);
+    }
+  }();
   const messageRows = new Map<string, Array<{ seq: number; message: EncodedSessionMessage }>>();
   const messageFailures = new Map<string, Error>();
   const waiting = new Map<string, SyntheticItem[]>();
@@ -40,12 +46,13 @@ export function fakeHost(directory: string, canonical = directory) {
   };
   const host = {
     location: { directory, project: { id: 'fixture-project', directory: canonical, canonical } },
-    app: { name: 'opencode', version: 'ede71dcb74', channel: 'test' },
+    app: { name: 'opencode', version: '8408fe5178', channel: 'test' },
     options: {}, generationCalls: 0, subscriptions: 0,
     tools, assertions, hooks, sessions, messageRows, messageFailures, waiting, queuedPrompts: prompts, controlAhead,
     agents: [] as Array<{ id: string }>, rosterCalls: 0, wakes: 0,
     agent: { async list() { host.rosterCalls++; return { location: { directory }, data: host.agents }; } },
     session: {
+      changes: undefined as ((input: ChangesInput) => Promise<ChangesResult>) | undefined,
       async get({ sessionID }: { sessionID: string }): Promise<SessionInfo> {
         const value = requireSession(sessionID);
         return structuredClone({ ...value, location: { directory: value.location?.directory ?? directory } });
@@ -108,6 +115,26 @@ export function fakeHost(directory: string, canonical = directory) {
         hooks.set(name, callbacks); callbacks.push(erased);
         return { dispose: async () => { const index = callbacks.indexOf(erased); if (index >= 0) callbacks.splice(index, 1); } };
       },
+    },
+    /** S14 opt-in: existing S9 race fixtures deliberately keep the absent-capability reference path.
+     * Snapshot diffing models the contract, NOT Core's writer stamps or its performance. */
+    enableChanges() {
+      let serial = 0;
+      const snapshots = new Map<string, { revision: string; life: number; entries: ChangesResult['entries'] }>();
+      host.session.changes = async ({ sessionID, after }) => {
+        requireSession(sessionID);
+        const rows = await host.session.messages({ sessionID, order: 'asc' }); // decoder/error semantics
+        const entries = rows.map(message => ({ seq: messageRows.get(sessionID)!.find(row => row.message.id === message.id)!.seq, message }));
+        const prior = snapshots.get(sessionID), life = lives.get(sessionID)!;
+        const equal = prior?.life === life && JSON.stringify(prior.entries) === JSON.stringify(entries);
+        const revision = equal ? prior!.revision : `fixture:${++serial}`;
+        const old = new Map(prior?.entries.map(row => [row.message.id, row]));
+        const reset = !prior || prior.life !== life || after !== prior.revision
+          || prior.entries.some(row => !entries.some(next => next.message.id === row.message.id));
+        const changed = reset ? entries : entries.filter(row => JSON.stringify(old.get(row.message.id)) !== JSON.stringify(row));
+        snapshots.set(sessionID, { revision, life, entries: structuredClone(entries) });
+        return { revision, reset, entries: changed };
+      };
     },
     /** Explicit boundary control; admission alone never populates S9. */
     promoteSynthetics(sessionID: string) {
