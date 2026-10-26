@@ -663,6 +663,13 @@ function decodeSupersedeArray(value: string | null, field: 'tags' | 'triggers'):
  * @param federationDb Optional federation DB for cross-project resolution
  * @param currentProjectId Current project ID for provenance metadata
  */
+/** CP-stm-090 B-D (Q17): `different_subject`, when supplied, must be a boolean; checked before any read or write. */
+function requireSubjectFlag(value: unknown): void {
+  if (value !== undefined && typeof value !== 'boolean') {
+    throw new ValidationError('different_subject must be true or false when supplied', 'different_subject');
+  }
+}
+
 export async function supersedeEntry(
   db: Database,
   input: SupersedeInput,
@@ -671,6 +678,7 @@ export async function supersedeEntry(
   federationDb?: Database | null,
   currentProjectId?: string,
 ): Promise<SupersedeOutput> {
+  requireSubjectFlag((input as { different_subject?: unknown }).different_subject);
   let targetProjectId: string | undefined;
   // Cross-project resolution (§8.5, CP-017)
   if (input.target_project) {
@@ -853,6 +861,8 @@ export async function supersedeEntry(
       compact_summary_source: summarySource,
       supersession_source: input.entry_id,
     };
+    // CP-stm-090 B-D: the successor answers a different topic or question; its predecessors' ratings stop here.
+    if (input.different_subject === true) metadata.subject_continuity = 'different';
     // Resolved routing alone supplies provenance, including an explicit self-target.
     if (targetProjectId !== undefined) {
       if (currentProjectId) metadata.source_project_id = currentProjectId;
@@ -1018,6 +1028,8 @@ export async function supersedeEntry(
       preserve_until: { value: preserveUntil, source: input.preserve_until !== undefined ? 'explicit' : 'inherited' },
     },
     compact_summary_status: summary.status,
+    // CP-stm-090 B-D: reported only when the caller supplied the declaration, so the default output keeps its shape.
+    ...(input.different_subject === undefined ? {} : { subject_continues: input.different_subject !== true }),
     // CP-stm-096: the unchanged-text warning joins the summary warnings; CP-stm-094 A: so does a refused
     // optional notification. Undefined when all are empty.
     warnings: contentWarnings.length + (summary.warnings?.length ?? 0) + (notificationWarning ? 1 : 0) > 0
@@ -1048,6 +1060,7 @@ export async function mergeEntries(
   embeddingProvider: EmbeddingProvider | null,
   sessionContext?: SessionContext,
 ): Promise<MergeOutput> {
+  requireSubjectFlag((input as { different_subject?: unknown }).different_subject);
   // Validate required fields
   if (!input.content || input.content.trim().length === 0) {
     throw new ValidationError('content is required and must be non-empty', 'content');
@@ -1218,6 +1231,8 @@ export async function mergeEntries(
     merge_sources: sourceEntries.map(entry => entry.entry_id),
     merge_generation: mergeGeneration,
   };
+  // CP-stm-090 B-D: the merged entry answers a different topic or question; the sources' ratings stop here.
+  if (input.different_subject === true) metadata.subject_continuity = 'different';
   if (!hasAllEmbeddings) metadata.coherence_check = 'skipped_no_embeddings';
 
   // Determine embedding_status for the merged entry
@@ -1379,6 +1394,7 @@ export async function mergeEntries(
       merge_generation: mergeGeneration,
       lineage_ids: lineageIds,
       compact_summary_status: summary.status,
+      ...(input.different_subject === undefined ? {} : { subject_continues: input.different_subject !== true }),
       warnings: summary.warnings,
       ...(embeddingNote ? { embedding: embeddingNote } : {}),
     };

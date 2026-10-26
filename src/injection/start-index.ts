@@ -57,7 +57,7 @@ export function evaluateIndexLease(tags: string | null, ratings: RatingEvidence[
   }
   if (tag === null) return { state: 'unendorsed', tag_at: null, renewed_at: null };
   let renewed = tag;
-  const own = ratings.filter(rating => rating.at >= tag! && rating.at <= at)
+  const own = ratings.filter(rating => !rating.carried && rating.at >= tag! && rating.at <= at)
     .sort((a, b) => a.at - b.at || a.score - b.score);
   let state: IndexLease['state'] = 'active';
   for (let i = 0; i < own.length;) {
@@ -142,10 +142,14 @@ export function rankStartIndex(pool: SnapshotRow[], data: SnapshotData, evidence
   const ties = (a: SnapshotRow, b: SnapshotRow) => b.foundational - a.foundational || newestCreated(a, b);
   const latest = (row: SnapshotRow) => data.evidence.get(row.id)?.latest ?? -Infinity;
   const useful = new Map<number, number>();
+  const usefulCarried = new Map<number, boolean>();
   for (const row of pool) {
     for (const rating of evidence.ratings.get(row.id) ?? []) {
       if (rating.score >= 0.4 && subsequentActiveDays(evidence.days, rating.at, data.selectedMs) < 30) {
-        useful.set(row.id, Math.max(useful.get(row.id) ?? rating.at, rating.at));
+        const previous = useful.get(row.id);
+        // CP-stm-102 C-4: the deciding rating is the latest qualifying one; an own rating at the same instant wins.
+        if (previous === undefined || rating.at > previous) { useful.set(row.id, rating.at); usefulCarried.set(row.id, !!rating.carried); }
+        else if (rating.at === previous && !rating.carried) usefulCarried.set(row.id, false);
       }
     }
   }
@@ -167,6 +171,7 @@ export function rankStartIndex(pool: SnapshotRow[], data: SnapshotData, evidence
         item = { ...navigation(row, data), heads: {}, fused_score: 0,
           revision_at: revision === null ? null : isoInstant(revision),
           rated_useful_at: useful.has(row.id) ? isoInstant(useful.get(row.id)!) : null,
+          ...(usefulCarried.get(row.id) ? { rated_useful_carried: true } : {}),
           lease: evaluateIndexLease(row.tags, evidence.ratings.get(row.id) ?? [], evidence.days, data.selectedMs),
           reserved: false };
         candidates.set(row.id, item);

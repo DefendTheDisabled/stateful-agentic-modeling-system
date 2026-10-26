@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Associate-GPT 2026-10-25T02:01-05:00 — Merge-only CP-stm-104 dependency resolution: preserve Build N guidance and CP-104's sams_finding restriction; no instruction redesign.
+Edited by: Partner-Opus 2026-10-26T02:22-05:00 — Build N final composition (CP-stm-104 + CP-stm-106 + CP-stm-102 with CP-stm-090 U2-C): keeps Associate-GPT's merge-only CP-stm-104 resolution (Build N guidance and CP-104's sams_finding restriction) and adds CP-stm-090 U2-C (Rating Effects - session start reads ratings 0.4 or above through the carried view (supersede/merge, unless subject_continuity is 'different')); provenance line only, no instruction text changed by this merge.
 
 ## Purpose
 
@@ -617,7 +617,7 @@ sams_merge refuses sources with a future preserve_until or that are always-loade
 
 | useful_score | Effect |
 |-------------|--------|
-| ≥ 0.4 | `retrieval_feedback` row; counts for the session-start rated-useful list (fewer than 30 active days), endorsement renewal and pin order; co-activation pairing |
+| ≥ 0.4 | `retrieval_feedback` row; counts for the session-start rated-useful list (fewer than 30 active days), endorsement renewal and pin order, for the entry and the versions that replace it unless a different subject is declared; co-activation pairing (version-keyed) |
 | < 0.4 | `retrieval_feedback` row only |
 
 This build updates no `state_entries` column when a rating is recorded; older builds still do.

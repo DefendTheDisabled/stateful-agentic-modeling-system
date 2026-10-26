@@ -44,7 +44,8 @@ import { logMode3Retrievals, CREATION_SUMMARY_DESCRIPTION, UPDATE_SUMMARY_DESCRI
   SEARCH_RANKING_DESCRIPTION, SEARCH_LABEL_DESCRIPTION,
   CONTENT_DESCRIPTION, NEW_CONTENT_DESCRIPTION, UPDATE_CONTENT_EDITS_DESCRIPTION, SUPERSEDE_CONTENT_EDITS_DESCRIPTION,
   SUPERSEDE_VERSION_DESCRIPTION, EDIT_OP_DESCRIPTION, EDIT_OLD_TEXT_DESCRIPTION, EDIT_NEW_TEXT_DESCRIPTION,
-  EDIT_ANCHOR_DESCRIPTION, EDIT_TEXT_DESCRIPTION } from './tools.js';
+  EDIT_ANCHOR_DESCRIPTION, EDIT_TEXT_DESCRIPTION, SUPERSEDE_DIFFERENT_SUBJECT_DESCRIPTION,
+  MERGE_DIFFERENT_SUBJECT_DESCRIPTION } from './tools.js';
 import { getContext } from '../injection/pipeline.js';
 import { executeFileSearchAsync } from '../files/search.js';
 import {
@@ -263,6 +264,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           on_behalf_of_actor_type: { type: 'string', description: 'Optional. Framework role of the directing actor, e.g. principal, partner, associate, assistant, build, plan.' },
           on_behalf_of_actor_id: { type: 'string', description: 'Delegation: original actor ID.' },
           target_project: { type: 'string', description: 'Cross-project target.' },
+          different_subject: { type: 'boolean', description: SUPERSEDE_DIFFERENT_SUBJECT_DESCRIPTION },
         },
         required: ['entry_id', 'reason'],
       },
@@ -284,6 +286,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           tags: { type: 'array', items: { type: 'string' }, description: "Merged entry tags; replaces the default union of the sources' tags." },
           triggers: { type: 'array', items: { type: 'string' }, description: "Merged entry trigger phrases; replaces the default union of the sources' triggers." },
           source_entry_ids: { type: 'array', items: { type: 'string' }, minItems: 2, description: "IDs of this project's entries to merge (project-name:number or project-uuid:number)." },
+          different_subject: { type: 'boolean', description: MERGE_DIFFERENT_SUBJECT_DESCRIPTION },
           title: { type: 'string', description: 'Merged entry title.' },
           type: { type: 'string', enum: ['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'todo', 'observation', 'guide'], description: 'Entry type for merged entry.' },
           section: { type: 'string', description: 'Section path.' },

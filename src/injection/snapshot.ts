@@ -7,8 +7,9 @@ import type { Database } from 'bun:sqlite';
 import type { ConfiguredRoster, CrossProjectNotification, EmbeddingProvider, InjectionState, HeldSection,
   SessionStartSnapshot, SnapshotRepresentation, SnapshotProfile, InjectionMetadata } from '../types.js';
 import { readSnapshotData, isCurrentStartRow, isSessionPerformance, isProfile, newestCreated,
-  latestEventOrder, navigation, fullEntry, recentEvents, checkedCitationCues, readRatings,
+  latestEventOrder, navigation, fullEntry, recentEvents, checkedCitationCues, readRatings, readCarriedRatings, suspendDisputed,
   readActiveDays, readAgentActivity, limitOrigin, type SnapshotRow } from './snapshot-data.js';
+import { ratingCarryEnabled } from '../constants.js';
 import { validQueryVector, readStartIndexEvidence, rankStartIndex, fitStartIndex, startIndexCapacity, curatedPrefix,
   selectTaskBlock, type TaskBlock } from './start-index.js';
 import { measureStateBlock, heldSectionLength, heldCitations, citedNumbers, HELD_SECTIONS } from './formatting.js';
@@ -208,8 +209,13 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
       if (!known) recordQueryEmbeddingMiss('start', 'refused', Math.max(0, Date.now() - started));
     }
   }
-  const ratings = input.indexBudget > 0 || pins.length ? readRatings(db, data.selectedMs) : new Map();
+  // CP-stm-090 B-C2 as calibrated by CP-stm-102 C-3: carried ratings feed the rated-useful list only, within their life;
+  // leases and pin order read own ratings; a current disputed entry has none counted.
   const days = input.indexBudget > 0 ? readActiveDays(db, data.selectedMs) : [];
+  const carryOut: { mentionsUnobserved?: boolean } = {};
+  const ratings = input.indexBudget > 0 || pins.length
+    ? suspendDisputed(input.indexBudget > 0 && ratingCarryEnabled() ? readCarriedRatings(db, data, days, carryOut)
+      : readRatings(db, data.selectedMs), data.rows) : new Map();
   const owners = [...project, ...limits, ...backbone, ...pins];
   const indexEvidence = readStartIndexEvidence(db, data, universe, owners, input.projectName, query, ratings, days, querySpace);
   const startFailure = queryAttempt?.meaning_skipped ?? queryAttempt?.semantic_unavailable ?? indexEvidence.meaning_skipped;
@@ -226,7 +232,8 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
   const backboneOrder = [...backbone].sort((a, b) => (backboneCited.get(a.entry_id) ?? 0) - (backboneCited.get(b.entry_id) ?? 0) ||
     latest(a) - latest(b) || a.entry_id.localeCompare(b.entry_id)).map(row => row.entry_id);
   const usefulAt = (row: SnapshotRow) => Math.max(-Infinity,
-    ...(ratings.get(row.id) ?? []).filter((rating: { score: number }) => rating.score >= 0.4).map((rating: { at: number }) => rating.at));
+    ...(ratings.get(row.id) ?? []).filter((rating: { score: number; carried?: true }) => rating.score >= 0.4 && !rating.carried)
+      .map((rating: { at: number }) => rating.at));
   const pinKey = (row: SnapshotRow) => Math.max(latest(row), usefulAt(row));
   const pinOrder = [...pins].sort((a, b) => pinKey(a) - pinKey(b) || typePosition(b) - typePosition(a) ||
     a.entry_id.localeCompare(b.entry_id)).map(row => row.entry_id);
@@ -343,6 +350,9 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
       index_reserved_count: fitted.reserved, index_unserved_curated_count: fitted.unserved,
       ...(statusTokens !== undefined ? { status_tokens: statusTokens } : {}),
       ...(withIndex ? { task_state: task.state, task_named_count: task.named, task_block_chars: task.state === 'rendered' ? task.chars : 0 } : {}),
+      ...(carryOut.mentionsUnobserved ? { carry_mentions_unobserved: true as const } : {}),
+      ...(input.indexBudget > 0 && ratingCarryEnabled()
+        ? { carried_reserved: fitted.entries.slice(0, fitted.reserved).filter(entry => entry.rated_useful_carried).length } : {}),
     };
     return { tier_1_content: held, tier_2_content: [], listed_pins: [],
       delta_summary: null, available_state_index: [], top_tags: '', notifications: input.notifications, metadata,

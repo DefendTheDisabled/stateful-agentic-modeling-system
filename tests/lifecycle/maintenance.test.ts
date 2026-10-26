@@ -534,8 +534,10 @@ describe('getMaintenanceCandidates', () => {
   test('usage-derived stale, promotion and demotion classes are absent', async () => {
     seedEntryForMaintenance({ entry_id: 'old-low-utility', access_utility_sum: 0.2, created_session_index: 5 });
     const candidates = await getMaintenanceCandidates(db);
-    expect(Object.keys(candidates).sort()).toEqual(['awaiting_summary','oversized','long_by_design','identical_content','fragment_cluster','high_merge_generation'].sort());
+    // CP-stm-102 C-7: the seventh key is the carried_unrenewed class; no carried rating exists here, so it is empty.
+    expect(Object.keys(candidates).sort()).toEqual(['awaiting_summary','carried_unrenewed','oversized','long_by_design','identical_content','fragment_cluster','high_merge_generation'].sort());
     expect(candidates.long_by_design).toBe(0);
+    expect(candidates.carried_unrenewed).toEqual({ count: 0, items: [] });
   });
 
   describe('fragment clusters', () => {
@@ -632,6 +634,8 @@ describe('getMaintenanceCandidates', () => {
         candidates.identical_content, candidates.fragment_cluster, candidates.high_merge_generation];
       for (const result of recommendationClasses) expect(result).toEqual({ count: 0, items: [] });
       expect(candidates.long_by_design).toBe(0);
+      // CP-stm-102 C-7: the carried-rating class is empty on an empty project, with no error and no unobserved flag.
+      expect(candidates.carried_unrenewed).toEqual({ count: 0, items: [] });
     });
   });
 

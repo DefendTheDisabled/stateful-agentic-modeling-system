@@ -4,7 +4,7 @@ description: "Recognize and synthesize state-worthy understanding for persistenc
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Associate-GPT 2026-10-25T02:01-05:00 — Merge-only CP-stm-104 dependency resolution: preserve Build N maintenance/search-ref guidance and CP-104's SAMS-check forwarding; no instruction redesign.
+Edited by: Partner-Opus 2026-10-26T02:22-05:00 — Build N final composition (CP-stm-104 + CP-stm-106 + CP-stm-102 with CP-stm-090 U2-C): keeps Associate-GPT's merge-only CP-stm-104 resolution (Build N maintenance/search-ref guidance and CP-104's SAMS-check forwarding) and adds CP-stm-090 U2-C (ratings follow the subject across supersede and merge; when to ask for different_subject; a rating counts for the successors that continue its subject); provenance line only, no instruction text changed by this merge.
 
 ## Purpose
 
@@ -126,6 +126,8 @@ The status connects open fronts: why each matters, what controls its next step, 
 Supersede for material status-content change, not every metric change; use ordinary update for metadata-only correction. Include affected standing-decision citations when their sources are superseded, merged or change status, with checked time advanced only after confirming each line. Unsettled scope goes to the director/user, not into a rule. Use display IDs `<project>:<n>` for the entries the status and backbone rest on; the index reads those citations from stored content even when a model yields to a summary.
 
 Include index feedback in the ordinary request: lines that informed work, needed further entries warranting endorsement, and misleading/stale entries needing correction. **Index-line contribution uses `retrieval_mode: 'context'`**; later retrieval has its own mode. Ratings reflect contribution, not exposure/lease/rank retention; failed pulls and lines that simply did not help stay unrated. A score below 0.1 is for an entry you used that misled or was wrong; it carries no penalty, so give its `reason` and name the entry for correction as well. Ask for a current UTC-minute `startindex-YYYYMMDDTHHMMZ` only for further entries, not those already in the held model in full or summary. State-manager applies Index curation, checks AUDN creation results and verifies the surviving entry/tag: REINFORCE may discard the submitted tag. Useful ratings renew active leases; lower scores do nothing, late ratings cannot revive a lapse, removing the tag withdraws an endorsement, and same-day re-endorsement uses later tag time. Modified-time/`since` listings can surface a tag renewal without content change; do not infer a recent-change event from that. No map/sweep or keep-alive rating.
+
+**Ratings follow the subject.** A supersession or merge carries the replaced entries' ratings to the successor at their original times, so a subject's usefulness wears down with age instead of resetting at each revision. A corrected or reversed claim about the same topic is the same subject. When a supersession or merge you request replaces an entry with one that answers a different topic or question, say so; state-manager then declares `different_subject`, and nothing carries across that write.
 
 **Start fit.** When state-manager's report proposes a different session-start allowance for a project, bring the proposal and its evidence to the user: the allowance is the user's decision. When the report says a Start fit notice went unassessed because the request was narrowed, read-only or urgent, deciding whether to ask for the assessment is yours.
 
@@ -285,6 +287,9 @@ list's 150-entry head and the index's room still decide what is shown; it renews
 active index endorsement made before it; it gives the latest useful time that orders
 which pinned entries are shortened first, with no 30-day limit; and it pairs the entry
 with other entries rated useful in the same session, for related-entry discovery.
+Except for that pairing, these effects follow the subject: after a supersession or
+merge they count for the successor too, at their original times, unless a different
+subject was declared.
 Higher scores within that band have no further ranking effect; the score is stored and
 the response reports its rating zone.
 
