@@ -2505,6 +2505,14 @@ export class BrokerClient {
       // already dropped it, retain that first terminal cause rather than
       // relabelling it as a retryable write loss.
       this.drop(connection, 'closed');
+      // drop can be a no-op on an already-closed connection. Retire this
+      // exchange's own waiter as well, independently of the early guard.
+      const waiter = connection.waiters.get(requestId);
+      if (waiter) {
+        connection.waiters.delete(requestId);
+        if (waiter.timer !== null) clearTimeout(waiter.timer);
+        waiter.resolve({ kind: connection.closedArrival });
+      }
     }
     return arrival;
   }
