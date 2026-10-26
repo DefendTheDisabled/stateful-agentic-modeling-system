@@ -163,14 +163,29 @@ describe('P3-T11b waiting starts across activation replacement', () => {
   test('staged revert cannot restore the pre-commit waiting selection from project_meta', async () => {
     const f = await startWorld();
     try {
-      await f.admit(); await f.prepare(); f.compact();
-      await f.events.handle(f.event('session.compaction.ended'));
+      await f.host.session.synthetic({ sessionID: 'ses_root', text: 'Pre-existing unmarked history' });
+      f.host.promoteSynthetics('ses_root');
+      await f.prepare();
       const saved = durable(f)!;
+      expect(saved.epochId).toBe('none'); // the preview has the SAME epoch; its explicit clear is necessary
       const boundary = f.host.messageRows.get('ses_root')![0].message.id;
       f.host.sessions.set('ses_root', { id: 'ses_root', revert: { messageID: boundary } });
       const admission = await f.admit('ses_root', false);
       expect(admission.notices[0].stored_notice.key).not.toBe(saved.key);
       expect(durable(f)).toBeNull();
+    } finally { await f.close(); }
+  });
+
+  test('durable selections are scoped to the session, even though both views have epoch none', async () => {
+    const f = await startWorld(); f.add('ses_other', 'ordinary-agent');
+    try {
+      await f.prepare(); await f.prepare('ses_other');
+      const root = durable(f)!, other = durable(f, 'ses_other')!;
+      expect(root).toMatchObject({ sessionID: 'ses_root', epochId: 'none' });
+      expect(other).toMatchObject({ sessionID: 'ses_other', epochId: 'none' });
+      expect(root.text).toContain('Your session ID: ses_root');
+      expect(other.text).toContain('Your session ID: ses_other');
+      expect(root.key).not.toBe(other.key);
     } finally { await f.close(); }
   });
 
