@@ -17,7 +17,7 @@
  * and pruning removes old entries; either way the memo is rebuilt. Unsupported databases (no log or triggers, another
  * sqlite-vec layout, unusual rowids) use 9f1a61e's two-pass computation unchanged.
  */
-import type { Database, SQLQueryBindings } from 'bun:sqlite';
+import type { Database, SQLQueryBindings, Statement } from 'bun:sqlite';
 import { physicalVectorRowidsSql, sourcedVectorRowidsSql, vectorFamily, VECTOR_SOURCES } from './vector-family.js';
 
 export interface CoverageCounts { total: number; eligible: number }
@@ -51,6 +51,30 @@ export const COVERAGE_LOG_DDL = `CREATE TABLE IF NOT EXISTS vector_coverage_log 
 ) STRICT;
 ${PRUNE_TRIGGER_SQL.replace('CREATE TRIGGER', 'CREATE TRIGGER IF NOT EXISTS')};`;
 
+/** Statements live only for the outermost exported call that prepared them: prepared once per SQL text, reused within
+ * the call, finalized before it returns, whatever it returns or throws. Not the connection's `db.query` cache: Bun keeps
+ * only a connection's first 20 distinct `query` statements and finalizes only those on close; any later one is
+ * finalized by garbage collection alone, and until then the closed connection keeps its database file open (on Windows,
+ * renaming, moving or restoring it fails EBUSY). Cross-project searches open a connection per call and reach this module
+ * through meaningUsable and eligibleCutSql, so it must leave nothing prepared behind. */
+const scopes = new WeakMap<Database, Map<string, Statement>>();
+function scoped<T>(db: Database, run: () => T): T {
+  if (scopes.has(db)) return run(); // nested in an exported call that owns the statements
+  const statements = new Map<string, Statement>();
+  scopes.set(db, statements);
+  try { return run(); } finally {
+    scopes.delete(db);
+    for (const statement of statements.values()) statement.finalize();
+  }
+}
+function query<R = unknown, P extends SQLQueryBindings[] = SQLQueryBindings[]>(db: Database, sql: string): Statement<R, P> {
+  const statements = scopes.get(db);
+  if (!statements) throw new Error('vector-coverage: statement prepared outside a scoped call');
+  let statement = statements.get(sql);
+  if (!statement) { statement = db.prepare(sql); statements.set(sql, statement); }
+  return statement as unknown as Statement<R, P>;
+}
+
 const quoted = (name: string) => `"${name.replaceAll('"', '""')}"`;
 /** Uniqueness constraints of `table` besides its rowid, as column lists: with the rowid, the only ways a REPLACE
  * conflict deletes a row. The victim triggers match a constraint by plain column equality, so only constraints that
@@ -63,12 +87,12 @@ const quoted = (name: string) => `"${name.replaceAll('"', '""')}"`;
  * Other unique-index features cannot delete rows on REPLACE beyond these keys. */
 function uniqueKeys(db: Database, table: string): string[][] | null {
   const keys: string[][] = [];
-  const generated = new Set(db.query<{ name: string }, [string]>('SELECT name FROM pragma_table_xinfo(?) WHERE hidden IN (2, 3)').all(table).map(c => c.name));
-  for (const index of db.query<{ name: string; unique: number; partial: number }, [string]>(
+  const generated = new Set(query<{ name: string }, [string]>(db, 'SELECT name FROM pragma_table_xinfo(?) WHERE hidden IN (2, 3)').all(table).map(c => c.name));
+  for (const index of query<{ name: string; unique: number; partial: number }, [string]>(db,
     'SELECT name, "unique", partial FROM pragma_index_list(?) ORDER BY name').all(table)) {
     if (!index.unique) continue;
     if (index.partial) return null;
-    const columns = db.query<{ cid: number; name: string | null; coll: string | null }, [string]>(
+    const columns = query<{ cid: number; name: string | null; coll: string | null }, [string]>(db,
       'SELECT cid, name, coll FROM pragma_index_xinfo(?) WHERE key = 1 ORDER BY seqno').all(index.name);
     if (!columns.length || columns.some(c => c.cid < 0 || !c.name || generated.has(c.name) || (c.coll ?? '').toUpperCase() !== 'BINARY')) return null;
     keys.push(columns.map(c => c.name!));
@@ -81,7 +105,7 @@ interface TriggerDefinition { name: string; sourceTable: string; sql: string }
  * SQLite matches an `UPDATE OF` column list against the names in the SET clause, so a trigger watching the key must list
  * them all (`UPDATE OF id` alone misses `SET rowid=`). */
 function rowidNames(db: Database, table: string): string[] {
-  const pk = db.query<{ name: string; type: string }, [string]>('SELECT name, type FROM pragma_table_info(?) WHERE pk > 0').all(table);
+  const pk = query<{ name: string; type: string }, [string]>(db, 'SELECT name, type FROM pragma_table_info(?) WHERE pk > 0').all(table);
   return [...(pk.length === 1 && pk[0]!.type.toUpperCase() === 'INTEGER' ? [pk[0]!.name] : []), 'rowid', '_rowid_', 'oid'];
 }
 /** Triggers that write to vector_coverage_log every row whose coverage inputs (source status and existence, provenance)
@@ -97,7 +121,8 @@ function rowidNames(db: Database, table: string): string[] {
  * The definitions follow the live schema's uniqueness constraints; a later constraint changes them, and a mismatch makes
  * the affected families use the reference computation until the next install. A constraint the victim triggers cannot
  * model (see uniqueKeys) keeps those families there after reinstall too. */
-export function coverageLogTriggerDefinitions(db: Database): TriggerDefinition[] {
+export function coverageLogTriggerDefinitions(db: Database): TriggerDefinition[] { return scoped(db, () => definitions(db)); }
+function definitions(db: Database): TriggerDefinition[] {
   const log = (rows: string) => `INSERT INTO vector_coverage_log(vec_table,vec_rowid) ${rows};`;
   const columns = (names: string[]) => [...new Set(names)].map(quoted).join(',');
   const defs: TriggerDefinition[] = [{ name: 'vcl_prune', sourceTable: 'vector_coverage_log', sql: PRUNE_TRIGGER_SQL }];
@@ -111,7 +136,7 @@ export function coverageLogTriggerDefinitions(db: Database): TriggerDefinition[]
     // A REPLACE stores a NOT NULL column's default in place of an explicit NULL only after BEFORE triggers have seen
     // NEW = NULL. When such a key column is NULL, a second match takes any value of it (an over-approximation that runs
     // only then: its NULL test does not depend on the table, so SQLite evaluates it once, before any row is read).
-    const defaulted = new Set(db.query<{ name: string }, [string]>(
+    const defaulted = new Set(query<{ name: string }, [string]>(db,
       'SELECT name FROM pragma_table_info(?) WHERE "notnull" = 1 AND dflt_value IS NOT NULL').all(table).map(c => c.name));
     const equal = (c: string) => `v.${quoted(c)} = NEW.${quoted(c)}`;
     const matches: string[] = [];
@@ -160,19 +185,21 @@ export function coverageLogTriggerDefinitions(db: Database): TriggerDefinition[]
   return defs;
 }
 /** Missing or changed definitions, the prune trigger included. */
-export function missingCoverageLogTriggers(db: Database): TriggerDefinition[] {
-  const stored = new Map(db.query<{ name: string; sql: string }, []>(
+export function missingCoverageLogTriggers(db: Database): TriggerDefinition[] { return scoped(db, () => missing(db)); }
+function missing(db: Database): TriggerDefinition[] {
+  const stored = new Map(query<{ name: string; sql: string }, []>(db,
     "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'vcl_%'").all().map(row => [row.name, row.sql]));
-  return coverageLogTriggerDefinitions(db).filter(t => normalized(stored.get(t.name) ?? '') !== normalized(t.sql));
+  return definitions(db).filter(t => normalized(stored.get(t.name) ?? '') !== normalized(t.sql));
 }
 /** Installed wherever provenance triggers are (installProvenanceTriggers) and at startup; a source-table rebuild drops
  * its triggers, and a missing or altered prune trigger is restored here too. Never installs before the log table exists,
  * nor on a missing source table. Not a currency event: the log only enables reuse of exact coverage, and while any
  * trigger is missing the reference computation is used. */
-export function installCoverageLogTriggers(db: Database): void {
-  const tables = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(r => r.name));
+export function installCoverageLogTriggers(db: Database): void { scoped(db, () => install(db)); }
+function install(db: Database): void {
+  const tables = new Set(query<{ name: string }, []>(db, "SELECT name FROM sqlite_master WHERE type = 'table'").all().map(r => r.name));
   if (!tables.has('vector_coverage_log')) return;
-  for (const trigger of missingCoverageLogTriggers(db)) {
+  for (const trigger of missing(db)) {
     if (!tables.has(trigger.sourceTable)) continue;
     db.exec(`DROP TRIGGER IF EXISTS ${trigger.name}`);
     db.exec(trigger.sql);
@@ -181,8 +208,11 @@ export function installCoverageLogTriggers(db: Database): void {
 
 /** 9f1a61e's two-pass computation: the fallback, and the reference the maintained form must equal. */
 export function referenceCoverageCounts(db: Database, table: string, ids: { sql: string; params: unknown[] }): CoverageCounts {
-  const total = db.query<{ count: number }, []>(`SELECT count(*) AS count FROM (${sourcedVectorRowidsSql(table)})`).get()?.count ?? 0;
-  const eligible = ids.sql === NO_ELIGIBLE_ROWIDS_SQL ? 0 : db.query<{ count: number }, SQLQueryBindings[]>(`
+  return scoped(db, () => referenceCounts(db, table, ids));
+}
+function referenceCounts(db: Database, table: string, ids: { sql: string; params: unknown[] }): CoverageCounts {
+  const total = query<{ count: number }, []>(db, `SELECT count(*) AS count FROM (${sourcedVectorRowidsSql(table)})`).get()?.count ?? 0;
+  const eligible = ids.sql === NO_ELIGIBLE_ROWIDS_SQL ? 0 : query<{ count: number }, SQLQueryBindings[]>(db, `
     SELECT count(*) AS count FROM (${physicalVectorRowidsSql(table)}) WHERE rowid IN (${ids.sql})`).get(...ids.params as SQLQueryBindings[])?.count ?? 0;
   return { total, eligible };
 }
@@ -204,8 +234,9 @@ interface Memo {
   grp: Uint32Array;
   groups: Group[]; groupIndex: Map<string, number>;
   key: string | null; eligibleGroup: Uint8Array; total: number; eligible: number; ineligible: Set<number>;
-  /** The connection that last built or advanced it. */
-  owner: Database;
+  /** The connection that last built or advanced it; weak, so the process-wide store never keeps a closed per-call
+   * connection alive. */
+  owner: WeakRef<Database>;
 }
 /** A file database's memos are shared by this process's connections to that file, because cross-project searches open
  * a fresh connection per call. Sharing assumes nothing about the other connection: every reuse validates schema, log
@@ -235,7 +266,7 @@ export function observeCoverage(next: typeof observer): void { observer = next; 
 
 class Unsupported extends Error {}
 
-const schemaVersion = (db: Database) => db.query<{ schema_version: number }, []>('PRAGMA schema_version').get()!.schema_version;
+const schemaVersion = (db: Database) => query<{ schema_version: number }, []>(db, 'PRAGMA schema_version').get()!.schema_version;
 function supported(db: Database, table: string): boolean {
   const schema = schemaVersion(db);
   let entry = support.get(db);
@@ -250,9 +281,9 @@ function supported(db: Database, table: string): boolean {
       && uniqueKeys(db, 'vector_provenance') !== null && uniqueKeys(db, family.sourceTables[0]!) !== null
       // The prune, provenance and this family's source triggers, each exactly as defined; another family's missing
       // trigger does not matter.
-      && !missingCoverageLogTriggers(db).some(t => ['vector_coverage_log', 'vector_provenance', family.sourceTables[0]].includes(t.sourceTable))
-      && db.query<{ v: string }, []>('SELECT vec_version() AS v').get()?.v === VEC0_LAYOUT_VERSION
-      && db.query<{ name: string }, []>(`SELECT name FROM pragma_table_info('${table}_chunks') ORDER BY cid`).all()
+      && !missing(db).some(t => ['vector_coverage_log', 'vector_provenance', family.sourceTables[0]].includes(t.sourceTable))
+      && query<{ v: string }, []>(db, 'SELECT vec_version() AS v').get()?.v === VEC0_LAYOUT_VERSION
+      && query<{ name: string }, []>(db, `SELECT name FROM pragma_table_info('${table}_chunks') ORDER BY cid`).all()
         .map(r => r.name).join(',') === 'chunk_id,size,validity,rowids';
   } catch { ok = false; }
   entry.tables.set(table, ok);
@@ -272,7 +303,7 @@ function decode(chunk: Chunk, visit: (rowid: number) => void): void {
 }
 function readChunks(db: Database, table: string): Map<number, Chunk> {
   const out = new Map<number, Chunk>();
-  for (const [id, size, validity, rowids] of db.query(`SELECT chunk_id, size, validity, rowids FROM ${table}_chunks`).values() as [number, number, unknown, unknown][]) {
+  for (const [id, size, validity, rowids] of query(db, `SELECT chunk_id, size, validity, rowids FROM ${table}_chunks`).values() as [number, number, unknown, unknown][]) {
     if (!(validity instanceof Uint8Array) || !(rowids instanceof Uint8Array)) throw new Unsupported();
     out.set(id, { size, validity, rowids });
   }
@@ -290,8 +321,8 @@ interface LogPosition { seq: number; tag: number | null; high: number | null }
 /** The newest log entry, and the log's AUTOINCREMENT high-water mark (null before its first insert). The mark moves on
  * every insert, survives deletion of every entry and returns with a rollback. */
 function latest(db: Database): LogPosition {
-  const row = db.query<{ seq: number; tag: number }, []>('SELECT seq, tag FROM vector_coverage_log ORDER BY seq DESC LIMIT 1').get();
-  const high = db.query<{ seq: number }, []>("SELECT seq FROM sqlite_sequence WHERE name = 'vector_coverage_log'").get()?.seq ?? null;
+  const row = query<{ seq: number; tag: number }, []>(db, 'SELECT seq, tag FROM vector_coverage_log ORDER BY seq DESC LIMIT 1').get();
+  const high = query<{ seq: number }, []>(db, "SELECT seq FROM sqlite_sequence WHERE name = 'vector_coverage_log'").get()?.seq ?? null;
   return row ? { seq: row.seq, tag: row.tag, high } : { seq: 0, tag: null, high };
 }
 function groupOf(memo: Memo, space: string, binding: string | null, basis: string): number {
@@ -309,12 +340,12 @@ function build(db: Database, table: string): Memo {
   for (const chunk of chunks.values()) decode(chunk, rowid => physical.push(rowid));
   let max = 0; for (const r of physical) if (r > max) max = r;
   const memo: Memo = { schema: schemaVersion(db), seq, tag, high, chunks, inP: new Uint8Array(max + 1), st: new Uint8Array(max + 1), grp: new Uint32Array(max + 1),
-    groups: [], groupIndex: new Map(), key: null, eligibleGroup: new Uint8Array(0), total: 0, eligible: 0, ineligible: new Set(), owner: db };
+    groups: [], groupIndex: new Map(), key: null, eligibleGroup: new Uint8Array(0), total: 0, eligible: 0, ineligible: new Set(), owner: new WeakRef(db) };
   for (const r of physical) { if (memo.inP[r]) throw new Unsupported(); memo.inP[r] = 1; } // a rowid valid twice is not this layout
-  for (const [id, current] of db.query(`SELECT id, embedding_status = 'complete' FROM ${source}`).values() as [number, number][]) {
+  for (const [id, current] of query(db, `SELECT id, embedding_status = 'complete' FROM ${source}`).values() as [number, number][]) {
     if (id >= 1 && id <= max && memo.inP[id]) memo.st[id] = current ? 2 : 1;
   }
-  for (const [r, space, binding, basis] of db.query('SELECT vec_rowid, space_id, execution_binding, basis FROM vector_provenance WHERE vec_table = ?')
+  for (const [r, space, binding, basis] of query(db, 'SELECT vec_rowid, space_id, execution_binding, basis FROM vector_provenance WHERE vec_table = ?')
     .values(table) as [number, string, string | null, string][]) {
     if (r >= 1 && r <= max && memo.inP[r]) memo.grp[r] = groupOf(memo, space, binding, basis);
   }
@@ -323,9 +354,9 @@ function build(db: Database, table: string): Memo {
 
 /** Inputs of g(r) re-read for one rowid, in the caller's snapshot. */
 function refresh(db: Database, memo: Memo, table: string, source: string, r: number): void {
-  const status = db.query<{ c: number }, [number]>(`SELECT embedding_status = 'complete' AS c FROM ${source} WHERE id = ?`).get(r);
+  const status = query<{ c: number }, [number]>(db, `SELECT embedding_status = 'complete' AS c FROM ${source} WHERE id = ?`).get(r);
   memo.st[r] = !status ? 0 : status.c ? 2 : 1;
-  const prov = db.query<{ space_id: string; execution_binding: string | null; basis: string }, [string, number]>(
+  const prov = query<{ space_id: string; execution_binding: string | null; basis: string }, [string, number]>(db,
     'SELECT space_id, execution_binding, basis FROM vector_provenance WHERE vec_table = ? AND vec_rowid = ?').get(table, r);
   memo.grp[r] = prov ? groupOf(memo, prov.space_id, prov.execution_binding, prov.basis) : 0;
 }
@@ -336,12 +367,12 @@ function delta(db: Database, memo: Memo, table: string): Delta | null {
   if (schemaVersion(db) !== memo.schema) return null;
   const now = latest(db);
   if (memo.seq > 0) {
-    if (db.query<{ tag: number }, [number]>('SELECT tag FROM vector_coverage_log WHERE seq = ?').get(memo.seq)?.tag !== memo.tag) return null;
+    if (query<{ tag: number }, [number]>(db, 'SELECT tag FROM vector_coverage_log WHERE seq = ?').get(memo.seq)?.tag !== memo.tag) return null;
   } else if (now.high !== memo.high) return null; // taken from an empty log: any insert since, even one pruned or deleted
   if (now.seq < memo.seq) return null;
   const logged = new Set<number>();
   if (now.seq !== memo.seq) {
-    for (const [r] of db.query('SELECT vec_rowid FROM vector_coverage_log WHERE seq > ? AND vec_table = ?').values(memo.seq, table) as [number][]) {
+    for (const [r] of query(db, 'SELECT vec_rowid FROM vector_coverage_log WHERE seq > ? AND vec_table = ?').values(memo.seq, table) as [number][]) {
       logged.add(r);
       if (logged.size > REPLAY_LIMIT) return null;
     }
@@ -393,14 +424,17 @@ function rekey(memo: Memo, key: NonNullable<ReturnType<typeof keyOf>>): void {
 
 /** Exact coverage for `ids`, an unscoped eligibleRowidsSql for this table, in one snapshot of the caller's view. */
 export function coverage(db: Database, table: string, ids: { sql: string; params: unknown[] }): Coverage {
+  return scoped(db, () => coverageIn(db, table, ids));
+}
+function coverageIn(db: Database, table: string, ids: { sql: string; params: unknown[] }): Coverage {
   const key = keyOf(table, ids);
-  const reference = (): Coverage => { observer?.('reference', table); return { ...referenceCoverageCounts(db, table, ids), ineligible: null }; };
+  const reference = (): Coverage => { observer?.('reference', table); return { ...referenceCounts(db, table, ids), ineligible: null }; };
   if (!key || !supported(db, table)) return reference();
   let opened = false;
   const byTable = memoStore(db);
   let memo = byTable.get(table);
   byTable.delete(table); // re-stored only after this call completes
-  if (memo && memo.owner !== db && memo.seq === 0) memo = undefined;
+  if (memo && memo.owner.deref() !== db && memo.seq === 0) memo = undefined;
   try {
     db.exec('SAVEPOINT vector_coverage'); opened = true;
     const d = memo ? delta(db, memo, table) : null;
@@ -424,7 +458,7 @@ export function coverage(db: Database, table: string, ids: { sql: string; params
     } else memo = undefined;
     if (!memo) { memo = build(db, table); observer?.('built', table); rekey(memo, key); }
     db.exec('RELEASE vector_coverage'); opened = false;
-    memo.owner = db;
+    if (memo.owner.deref() !== db) memo.owner = new WeakRef(db);
     byTable.set(table, memo);
     const list = memo.ineligible.size > INELIGIBLE_LIST_LIMIT ? null : [...memo.ineligible].sort((a, b) => a - b);
     return { total: memo.total, eligible: memo.eligible, ineligible: list };
