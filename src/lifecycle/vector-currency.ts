@@ -507,11 +507,12 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
             unreadableSampleRows: counts.unreadable, sampleReadErrors: Number(readError), failed: Number(readError) })) if (n) countWork(db, key, n);
         });
         if (readError) continue; // A thrown read is a job error: no verdict or row withdrawal.
-        // The full readable target remains sufficient. On exhaustion compare every
-        // readable member, tolerating at most max(2,10% of the physical pool) missing.
-        // A nonempty all-unreadable pool or a larger observed loss is systematic.
+        // Reaching the readable target still requires a sufficient observed draw.
+        // On exhaustion compare every readable member against the whole pool's
+        // missing share. No readable rows or loss over max(2,10%) is systematic.
+        const missingShareBase = counts.readable === counts.target ? counts.drawn : counts.poolSize;
         const evaluable = counts.target === 0 || (counts.readable > 0
-          && counts.unreadable <= Math.max(2, counts.poolSize * 0.1)
+          && counts.unreadable <= Math.max(2, missingShareBase * 0.1)
           && (counts.readable === counts.target || poolExhausted));
         if (!evaluable) {
           if (kind === 'legacy-known') {

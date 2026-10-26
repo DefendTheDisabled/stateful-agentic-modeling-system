@@ -201,6 +201,58 @@ describe('CP106 conditional audit and synchronous-disposal boundaries', () => {
     expect(status.audit.repair).toContain('--repair');
     expect(status.job.counts_space).toBe('last_checked_job');
   });
+  test('U3K3: the cohort-loop guard draws zero parked session rows beside undecided file work', async () => {
+    const { c, v } = contract(); const db = fixture(), provider = new Provider(), cohort = v.legacySpaceForBinding(GPU.binding)!.spaceId;
+    for (let i = 0; i < 10; i++) legacy(db, 'vec_session_messages', session(db, `parked loop ${i}`), { cohort });
+    db.exec('DELETE FROM session_content_fts WHERE rowid<=3');
+    expect((await c.runVectorCurrencyJob(db, provider, { yield: noYield })).checkpoints).toHaveLength(1);
+    for (let i = 0; i < 5; i++) legacy(db, 'vec_project_files', file(db, `undecided file ${i}`), { cohort });
+    expect(c.vectorCurrencyJobWork(db).eligible).toBe(1); // The work-count filter cannot stop this call.
+    const result = await c.runVectorCurrencyJob(db, provider, { yield: noYield });
+    const files = verdict(db, 'vec_project_files', cohort);
+    expect(files?.verdict).toBe('admitted');
+    const fileDraws = JSON.parse(files.basis).drawn;
+    expect(fileDraws).toBe(5);
+    // All other work in this call is the parked session cohort. Protect the loop
+    // guard itself, independently of the earlier work-count checkpoint filter.
+    expect(result.drawnSampleRows - fileDraws).toBe(0);
+    expect(result).toMatchObject({ done: false, failed: 0, drawnSampleRows: 5, readableSampleRows: 5, unreadableSampleRows: 0 });
+    expect(result.checkpoints).toHaveLength(1);
+    expect(verdict(db, 'vec_session_messages', cohort)).toBeNull();
+  });
+  for (const knownBinding of [false, true]) for (const [label, allowedMissing, excessiveMissing] of [
+    ['low/high share', 10, 80], ['integer boundary', 22, 23],
+  ] as const) test(`U3K5: drawn-share ${label} admits only the sufficient sample (known=${knownBinding})`, async () => {
+    const { c, v } = contract(), poolSize = 1000;
+    // At 200 readable rows, the last passing integer is 22/222 missing; 23/223
+    // fails. Exact 10% is not representable with 200 readable integer rows.
+    for (const missing of [allowedMissing, excessiveMissing]) {
+      const db = fixture(), provider = new Provider(), admitted = missing === allowedMissing;
+      const cohort = knownBinding ? v.legacySpaceForBinding(GPU.binding)!.spaceId : UNKNOWN;
+      const ids: number[] = [];
+      db.transaction(() => {
+        for (let i = 0; i < poolSize; i++) {
+          const id = session(db, `large pool ${i}`); ids.push(id);
+          legacy(db, 'vec_session_messages', id, { cohort });
+        }
+        // Every missing row is among the oldest 100. Random draws and replacements
+        // are therefore all readable: observed counts need no RNG mock or seed.
+        for (const id of ids.slice(0, missing)) db.query('DELETE FROM session_content_fts WHERE rowid=?').run(id);
+      })();
+      const result = await c.runVectorCurrencyJob(db, provider, { yield: noYield });
+      const receipt = verdict(db, 'vec_session_messages', cohort);
+      expect(receipt?.verdict ?? null).toBe(admitted ? 'admitted' : knownBinding ? null : 'refused');
+      const counts = admitted || !knownBinding ? JSON.parse(receipt.basis) : result.checkpoints[0];
+      expect(counts).toMatchObject({ poolSize, target: 200, drawn: 200 + missing, readable: 200, unreadable: missing });
+      expect(result).toMatchObject({ failed: 0, sampleReadErrors: 0, drawnSampleRows: 200 + missing, readableSampleRows: 200, unreadableSampleRows: missing });
+      expect(result.checkpoints).toHaveLength(!admitted && knownBinding ? 1 : 0);
+      expect(provider.batchCalls.flat()).toHaveLength(admitted ? 200 : 0);
+      expect(v.getEligibleVectors(db, 'vec_session_messages', ids, v.spaceFromAttribution(GPU)).size).toBe(admitted ? poolSize - missing : 0);
+      expect(db.query<{ n: number }, []>('SELECT count(*) AS n FROM vec_session_messages').get()!.n).toBe(admitted ? poolSize - missing : poolSize);
+      expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM session_message_embeddings WHERE embedding_status='pending'").get()!.n).toBe(admitted ? missing : 0);
+      close(db);
+    }
+  });
   test('U3F1: changed row-ID membership retries despite unchanged cohort size and maximum row ID', async () => {
     const { c, v } = contract(); const db = fixture(), provider = new Provider(), cohort = v.legacySpaceForBinding(GPU.binding)!.spaceId;
     const ids = Array.from({ length: 11 }, (_, i) => session(db, `membership ${i}`));
