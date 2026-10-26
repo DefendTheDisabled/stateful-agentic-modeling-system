@@ -6,9 +6,9 @@ import { hasAdoptedLifecycleAuthority, readMigrationStatus } from '../../plugin/
 import type { Activation } from './activation.js';
 import { S9Source, createHistoryAdapter } from './history.js';
 import { admissionIdentity } from './identity.js';
-import { attachAdmission, noticeWriter, startFallback, tailMessage, MINIMAL_START_PREFIX, type NoticePolicy } from './notices.js';
+import { attachAdmission, noticeWriter, startFallback, tailMessage, MINIMAL_START_PREFIX, minimalStartKey, type NoticePolicy } from './notices.js';
 import { record } from './normalize.js';
-import { forkSettlement } from './fork.js';
+import { forkSettlement, forkCopy } from './fork.js';
 
 /** Internal DTO only: host identity survives summaries without inventing authored text. */
 const identityCarrier = (sessionID: string, agent: string): OpenCodeMessage => ({
@@ -67,6 +67,7 @@ export async function registerWork(context: Context, activation: Activation, sta
   const history = createHistoryAdapter(new S9Source(context.session), (id, agent) =>
     state.systemInstructionHandler?.getSessionStartFacts(agent ?? 'unknown', id) ?? '');
   const minimal = new Map<string, NoticeStoreInput>();
+  const pendingForkFacts = new Map<string, NoticeStoreInput>();
   const stagedAdmissions = new Map<string, string>();
   // P3c: fork inheritance settles before SAMS's first write in a forked session.
   const forks = forkSettlement(context, activation, state);
@@ -95,6 +96,31 @@ export async function registerWork(context: Context, activation: Activation, sta
     if (!notice) {
       notice = { producer: 'sams', key: `${MINIMAL_START_PREFIX}${randomUUID()}`, kind: 'context', text: `\n\nYour session ID: ${id}` };
       minimal.set(id, notice);
+    }
+    return notice;
+  };
+  /** ISC 11691: copied state remains valid, but the source session's facts do not identify this fork. */
+  const forkFacts = (session: SessionInfo, agent: string, entry: Entry): NoticeStoreInput | null => {
+    if (!session.fork) return null;
+    const id = session.id, key = `start-facts:${id}`;
+    const read = entry.deps.readHistory!(id, [], { storeOnly: true });
+    if (read.status !== 'available') return null;
+    if (read.storedSnapshot.noticeKeys.has(key)) { pendingForkFacts.delete(id); return null; }
+    const adopted = hasAdoptedLifecycleAuthority(readMigrationStatus(state.db!));
+    const current = read.storedSnapshot.presence.present || (!adopted && entry.minimalStartPresent);
+    const start = read.storedSnapshot.notices.findLast(notice => notice.kind === 'context'
+      && (!adopted || !minimalStartKey(notice.key)));
+    // Core ede71dcb74: projector.ts:187,213 makes copy IDs `fromEvent_seq`; fresh admission notices
+    // use message-updater.ts:168-174, and our synthetic writes omit id (session/session.ts:313).
+    // Thus a current start with a copy ID is inherited. A fresh full/minimal start already has its own facts.
+    if (!current || !start || !forkCopy(start.id)) return null;
+    let notice = pendingForkFacts.get(id);
+    if (!notice) {
+      const facts = entry.deps.startFacts?.(id, agent);
+      if (!facts) return null;
+      notice = { producer: 'sams', key, kind: 'event',
+        text: `These facts apply to this session and replace the inherited session facts:${facts}` };
+      pendingForkFacts.set(id, notice);
     }
     return notice;
   };
@@ -131,13 +157,15 @@ export async function registerWork(context: Context, activation: Activation, sta
     await state.messageHandler!.forHistory({ ...entry.deps, onRuntimeReady: () => { ready = true; } })
       .handleChatMessage({ sessionID: event.sessionID, agent, messageID: event.messageID }, output);
     if (!activation.admitting || !entry.deps.historyAvailable!(event.sessionID)) return;
+    const facts = forkFacts(session, agent, entry);
     if (!hasAdoptedLifecycleAuthority(readMigrationStatus(state.db!))) {
-      const notice = minimalStart(event.sessionID, entry);
+      const notice = facts ?? minimalStart(event.sessionID, entry);
       if (notice) attachAdmission(event, [notice]);
       return;
     }
     if (activation.admitting && entry.deps.historyAvailable!(event.sessionID)) {
       attachAdmission(event, output.notices);
+      if (facts) attachAdmission(event, [facts]);
       if (ready && output.notices.length) state.host?.readiness?.publish(state.projectPath, 'admission');
     }
     } finally { noteStale(entry, event.sessionID, completion); }
@@ -165,17 +193,21 @@ export async function registerWork(context: Context, activation: Activation, sta
     if (!activation.admitting) return;
     const writer = noticeWriter(context, sessionID, entry.deps);
     const generation = state.sessionManager.historyGeneration(sessionID);
+    const facts = forkFacts(session, agent, entry);
     if (!hasAdoptedLifecycleAuthority(readMigrationStatus(state.db!))) {
       state.sessionManager.updateLastActivity(sessionID, state.db!);
       sessionContext.samsLifecycleAdopted = false;
       sessionContext.noticeHistory = null;
       if (event) sessionContext.message_count = (sessionContext.message_count ?? 0) + 1;
-      const notice = minimalStart(sessionID, entry);
+      const notice = facts ?? minimalStart(sessionID, entry);
       if (notice) await writer.store(notice);
     } else {
       const presence = entry.deps.readHistory!(sessionID, [], { storeOnly: true });
       // Event-first work selects ONLY a due start; it never acknowledges unsent change text.
-      if (!event && (presence.status !== 'available' || presence.storedSnapshot.presence.present)) return;
+      if (!event && (presence.status !== 'available' || presence.storedSnapshot.presence.present)) {
+        if (facts) await writer.store(facts);
+        return;
+      }
       const messages = event ? requestMessages(event.messages, sessionID, agent, entry.snapshotMessages ?? [], entry.authoredUserIDs)
         : [identityCarrier(sessionID, agent), ...(entry.snapshotMessages ?? []).map(message => ({ ...message, info: { ...message.info, agent } }))];
       const output = { messages: [...messages] };
@@ -206,7 +238,16 @@ export async function registerWork(context: Context, activation: Activation, sta
       }
     }
     if (event && activation.admitting && entry.deps.historyAvailable!(sessionID)
-      && state.sessionManager.historyGeneration(sessionID) === generation) startFallback(event.tail, writer.accepted, policy);
+      && state.sessionManager.historyGeneration(sessionID) === generation) {
+      if (facts && !writer.accepted.some(notice => notice.key === facts.key)) await writer.store(facts);
+      if (!activation.admitting || !entry.deps.historyAvailable!(sessionID)
+        || state.sessionManager.historyGeneration(sessionID) !== generation) return;
+      startFallback(event.tail, writer.accepted, policy);
+      // An inbox receipt is not delivery. Bridge only this new, still-pending facts notice;
+      // a stored key suppresses replay even when a co-tenant rewrites or removes its text.
+      if (facts && policy === 'allow' && Array.isArray(event.tail)
+        && writer.accepted.some(notice => notice.key === facts.key)) event.tail.push(tailMessage(facts.text));
+    }
     } finally { noteStale(entry, sessionID, completion); }
   };
   for (const kind of ['prompt', 'context'] as const) {
@@ -214,7 +255,7 @@ export async function registerWork(context: Context, activation: Activation, sta
       try {
         if (!activation.admitting) return;
         await activation.run(`work:${kind}`, async () => {
-          // Declared CP107 P3b exception (ISC 11621): a late event may invalidate an
+          // Approved CP107 v0.5.2 bounded re-entry (ISC 11621): a late event may invalidate an
           // already-post-transition view. The handler still rejects stale snapshots;
           // re-enter ONCE, never incrementally, then defer if that read is invalidated too.
           for (let attempt = 0; attempt < 2; attempt++) {
