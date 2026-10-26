@@ -164,3 +164,54 @@ describe('CP-stm-106 G1 M2 - a project chooses its transport, never the mode', (
     }
   });
 });
+/**
+ * CP-stm-106 G1 M3 (cross-family confirmation, accepted): the gpu_unsupported_platform setup action names the key
+ * that controls the mode in THIS configuration (resolveEmbeddingMode's key) and the value that selects CPU-only.
+ * Following it literally must end CPU-only with no refusal whether the computer is broker- or device-controlled.
+ * The in-process transport is used so the refusal is reached without starting a broker.
+ */
+describe('CP-stm-106 G1 M3 - the CPU-only setup action names the key that controls the mode', () => {
+  const advice = (action: string | undefined): { key: string; value: string } => {
+    const match = /set (\w+) to (\w+) in global configuration/u.exec(action ?? '');
+    expect(match).not.toBeNull();
+    return { key: match![1]!, value: match![2]! };
+  };
+  const onLinux = <T>(run: () => T): T => {
+    const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { ...descriptor, value: 'linux' });
+    try { return run(); } finally { Object.defineProperty(process, 'platform', descriptor); }
+  };
+  const arms = [
+    { name: 'broker-controlled', global: { embedding_broker_execution_provider: 'webgpu' }, custom: {}, key: 'embedding_broker_execution_provider' },
+    { name: 'device-controlled', global: { embedding_broker_enabled: false, embedding_device: 'webgpu' }, custom: { embedding_broker_enabled: false }, key: 'embedding_device' },
+  ] as const;
+  for (const arm of arms) {
+    test(`${arm.name}: following the advice literally ends CPU-only with no refusal`, () => {
+      const r = rig();
+      r.global(arm.global); r.customConfig(arm.custom); r.projectConfig({ embedding_broker_enabled: false });
+      onLinux(() => {
+        const before = resolveConfig(r.project, r.env, 'linux');
+        expect(before.embedding_mode).toBe('gpu');
+        const refused = createEmbeddingProvider(before).foreground;
+        expect(refused.startRefusal?.cause).toBe('gpu_unsupported_platform');
+        const { key, value } = advice((refused as { setup_action?: string }).setup_action);
+        expect([key, value]).toEqual([arm.key, 'cpu']);
+        r.global({ ...arm.global, [key]: value });
+        const after = resolveConfig(r.project, r.env, 'linux');
+        expect([after.embedding_mode, after.embedding_mode_source]).toEqual(['cpu_only', 'global']);
+        expect(createEmbeddingProvider(after).foreground.startRefusal).toBeUndefined();
+      });
+    });
+  }
+  test('control: the former fixed advice (the broker key) changes nothing on a device-controlled computer', () => {
+    const r = rig();
+    const global = { embedding_broker_enabled: false, embedding_device: 'webgpu' };
+    r.global(global); r.customConfig({ embedding_broker_enabled: false }); r.projectConfig({ embedding_broker_enabled: false });
+    onLinux(() => {
+      r.global({ ...global, embedding_broker_execution_provider: 'cpu' });
+      const after = resolveConfig(r.project, r.env, 'linux');
+      expect(after.embedding_mode).toBe('gpu');
+      expect(createEmbeddingProvider(after).foreground.startRefusal?.cause).toBe('gpu_unsupported_platform');
+    });
+  });
+});

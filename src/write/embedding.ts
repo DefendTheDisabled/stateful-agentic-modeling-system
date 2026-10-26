@@ -47,7 +47,7 @@ import { createRetryableBrokerProviders, type LocalBrokerNotice } from '../embed
 // parallel implementation would be a second thing to keep correct.
 import { AvailabilitySeam, BrokerRealmMirror, CORE_REALM_HOOKS } from '../embedding/broker/availability.js';
 import { getEmbeddingRealmGuard } from './embedding-process-guard.js';
-import { buildHasGpuEmbedding } from '../embedding/mode.js';
+import { buildHasGpuEmbedding, cpuOnlySetupAction, type EmbeddingModeKey } from '../embedding/mode.js';
 
 // Re-export the interface from types
 export type { EmbeddingProvider };
@@ -450,10 +450,10 @@ export class UnavailableEmbeddingProvider implements EmbeddingProvider {
 
   private readonly seam: AvailabilitySeam;
 
-  constructor(seam: AvailabilitySeam, cause?: EmbeddingStartRefusalCause) {
+  constructor(seam: AvailabilitySeam, cause?: EmbeddingStartRefusalCause, modeKey?: EmbeddingModeKey) {
     this.seam = seam;
     if (cause !== undefined) this.startRefusal = Object.freeze({ reason: 'broker_cannot_start', cause } as const);
-    if (cause === 'gpu_unsupported_platform' || cause === 'linux_provider_unqualified') this.setup_action = 'This platform has no qualified GPU embedding binding in this build. For a CPU-only computer, set embedding_broker_execution_provider to cpu in global configuration, then reopen. Do not use CPU-only as a remedy for a failing GPU: existing GPU-space vectors remain words-only in CPU-only mode.';
+    if (cause === 'gpu_unsupported_platform' || cause === 'linux_provider_unqualified') this.setup_action = cpuOnlySetupAction(modeKey);
   }
 
   /**
@@ -510,6 +510,8 @@ export interface EmbeddingProviderSelection {
   readonly embedding_mode?: EmbeddingMode;
   readonly embedding_mode_source?: string;
   readonly embedding_mode_anomaly?: string;
+  /** CP-stm-106 G1 M3: the computer key controlling the mode (from resolveEmbeddingMode), named by the CPU-only setup action. */
+  readonly embedding_mode_key?: EmbeddingModeKey;
   readonly embedding_device: EmbeddingDevice;
   readonly embedding_broker_enabled: boolean;
   readonly embedding_broker_execution_provider: ExecutionProvider;
@@ -618,7 +620,7 @@ export function createEmbeddingProvider(
     // mode). Where this build has no GPU binding on this platform (embedding/mode.ts), it cannot honour GPU mode:
     // refuse it visibly with the broker's named reason rather than try an unqualified device.
     if (mode === 'gpu' && !buildHasGpuEmbedding(process.platform)) {
-      const local = new UnavailableEmbeddingProvider(new AvailabilitySeam(), 'gpu_unsupported_platform');
+      const local = new UnavailableEmbeddingProvider(new AvailabilitySeam(), 'gpu_unsupported_platform', config.embedding_mode_key);
       return describe({ foreground: local, background: local });
     }
     const inProcess = new InProcessEmbeddingProvider(config.embedding_device ?? DEFAULT_EMBEDDING_DEVICE, mode, source, anomaly);
@@ -656,7 +658,7 @@ export function createEmbeddingProvider(
       return describe({ foreground: local, background: local });
     }
     if (result.reason === 'linux_provider_unqualified' || result.reason === 'gpu_unsupported_platform') {
-      const local = new UnavailableEmbeddingProvider(new AvailabilitySeam(), result.reason);
+      const local = new UnavailableEmbeddingProvider(new AvailabilitySeam(), result.reason, config.embedding_mode_key);
       return describe({ foreground: local, background: local }); // NO realm mirror/toast for this local policy refusal
     }
     return describe(refusedEmbeddingProviderPair(result.reason));

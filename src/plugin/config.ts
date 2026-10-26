@@ -63,6 +63,8 @@ export interface SamsConfig {
   readonly embedding_mode?: EmbeddingModeResolution['mode'];
   readonly embedding_mode_source?: EmbeddingModeResolution['source'];
   readonly embedding_mode_anomaly?: string;
+  /** CP-stm-106 G1 M3: the computer key that controls the mode here, named by the CPU-only setup action. */
+  readonly embedding_mode_key?: EmbeddingModeResolution['key'];
   /** Enable debug logging (default: false). Also enabled by SAMS_DEBUG env var. */
   debug: boolean;
   /** Enable verbose (DEBUG-level) logging (default: false). Also enabled by SAMS_DEBUG=verbose. */
@@ -680,7 +682,7 @@ export function resolveConfigDetailed(
     project: projectOverrides, brokerEnabled: config.embedding_broker_enabled, platform });
   // The merged project's CPU key must not leak back into provider selection.
   config = { ...config, embedding_mode: mode.mode, embedding_mode_source: mode.source,
-    embedding_mode_anomaly: mode.anomaly,
+    embedding_mode_anomaly: mode.anomaly, embedding_mode_key: mode.key,
     embedding_broker_execution_provider: config.embedding_broker_enabled
       ? mode.mode === 'cpu_only' ? 'cpu' : 'webgpu' : config.embedding_broker_execution_provider,
     embedding_device: config.embedding_broker_enabled ? config.embedding_device

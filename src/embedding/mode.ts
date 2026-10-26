@@ -1,9 +1,14 @@
 import type { EmbeddingDevice, EmbeddingMode } from '../types.js';
 
 export type EmbeddingModeSource = 'default' | 'global' | 'custom';
+/** The computer-level key that sets the mode in a given configuration; 'cpu' on it selects CPU-only (CP-stm-106 G1 M2/M3). */
+export type EmbeddingModeKey = 'embedding_broker_execution_provider' | 'embedding_device';
+
 export interface EmbeddingModeResolution {
   readonly mode: EmbeddingMode;
   readonly source: EmbeddingModeSource;
+  /** The computer key that controls the mode here; setting it to 'cpu' in global configuration selects CPU-only. */
+  readonly key: EmbeddingModeKey;
   readonly anomaly?: string;
 }
 
@@ -52,7 +57,7 @@ export function resolveEmbeddingMode(layers: {
   for (const layer of [layers.global, layers.custom]) {
     if (typeof layer?.embedding_broker_enabled === 'boolean') computerBroker = layer.embedding_broker_enabled;
   }
-  const key = computerBroker ? 'embedding_broker_execution_provider' : 'embedding_device';
+  const key: EmbeddingModeKey = computerBroker ? 'embedding_broker_execution_provider' : 'embedding_device';
   let value: unknown;
   let source: EmbeddingModeSource = 'default';
   for (const [name, layer] of [['global', layers.global], ['custom', layers.custom]] as const) {
@@ -68,7 +73,16 @@ export function resolveEmbeddingMode(layers: {
   // A project asking for CPU, on the computer's key or on the key of the transport it selected, is ignored with an anomaly.
   const projectTransportKey = (layers.brokerEnabled ?? computerBroker) ? 'embedding_broker_execution_provider' : 'embedding_device';
   const projectCpu = layers.project?.[key] === 'cpu' || layers.project?.[projectTransportKey] === 'cpu';
-  return { mode, source, ...(projectCpu ? { anomaly: PROJECT_CPU_MODE_ANOMALY } : {}) };
+  return { mode, source, key, ...(projectCpu ? { anomaly: PROJECT_CPU_MODE_ANOMALY } : {}) };
+}
+
+/**
+ * The setup action for a platform with no GPU binding in this build (CP-stm-106 G1 M3): it names the key that controls the
+ * mode in THIS configuration (from resolveEmbeddingMode) and the value that selects CPU-only, so following it works on a
+ * broker-controlled and an in-process-controlled computer alike.
+ */
+export function cpuOnlySetupAction(key: EmbeddingModeKey = 'embedding_broker_execution_provider'): string {
+  return `This platform has no qualified GPU embedding binding in this build. For a CPU-only computer, set ${key} to cpu in global configuration, then reopen. Do not use CPU-only as a remedy for a failing GPU: existing GPU-space vectors remain words-only in CPU-only mode.`;
 }
 
 /** GPU mode has one GPU device and no cross-class fallback (including rollback). */
