@@ -6,8 +6,9 @@ import { assertPrivateEnvironment, output, receipt, runRoot, until, within, type
 
 /** The real client -> real election -> real custodied runSupervisor -> real worker.
  * The only composition difference is the thin identity-registration entrypoint.
- * Diagnostic patience/startWait are extended solely to avoid censored cold samples. */
-export async function makeClient(job: RuntimeJob, diagnosticCold = false) {
+ * Diagnostic patience/startWait are extended solely to avoid censored cold samples.
+ * Bulk jobs use normal idle policy; intentional-retirement arms may override it. */
+export async function makeClient(job: RuntimeJob, diagnosticCold = false, idleShutdownMs?: number) {
   assertPrivateEnvironment(job); assert.equal(process.platform, 'win32');
   const load = (file: string): Promise<any> => import(pathToFileURL(join(job.sourceRoot, file)).href);
   const [{ BrokerClient }, { createBrokerProviders }, { AvailabilitySeam, CORE_REALM_HOOKS }, { productionConnect },
@@ -45,9 +46,8 @@ export async function makeClient(job: RuntimeJob, diagnosticCold = false) {
     autoStart: { supervisorEntry: join(job.sourceRoot, 'tests/fixtures/cp106-runtime/supervisor-entry.ts'),
       workerEntry: job.workerEntry ?? join(job.sourceRoot, 'src/embedding/broker/worker.ts'), cacheRoot: models,
       buildIdentity: 'cp106-owned-native-runtime', executionProvider: binding.executionProvider,
-      // The real CLI parser refuses less than its derived 15s floor. The old
-      // 1s fixture value died before registration, not during GPU startup.
-      idleShutdownMs: constants.SUPERVISOR_IDLE_SHUTDOWN_MIN_MS, lockWaitMs: constants.SUPERVISOR_TEARDOWN_LOCK_WAIT_MS,
+      idleShutdownMs: idleShutdownMs ?? constants.SUPERVISOR_IDLE_SHUTDOWN_MS,
+      lockWaitMs: constants.SUPERVISOR_TEARDOWN_LOCK_WAIT_MS,
       startWaitMs: diagnosticCold ? 120_000 : constants.STARTING_SUPERVISOR_WAIT_MS,
       failureBound: { threshold: constants.CROSS_GENERATION_FAILURE_THRESHOLD,
         windowMs: constants.CROSS_GENERATION_FAILURE_WINDOW_MS, cooldownMs: constants.CROSS_GENERATION_FAILURE_COOLDOWN_MS } },
@@ -61,7 +61,16 @@ export async function makeClient(job: RuntimeJob, diagnosticCold = false) {
     observedRuntimeFacts: () => (client as any).connection?.health?.runtimeFacts ?? null,
     async close() {
       await client.close();
-      try { await until(async () => await tree.treeLiveness(runtimeDirectory) === 'dead', 30_000); }
+      try {
+        // This is the explicitly private, exclusively owned fixture tree, not
+        // a shared live broker. Terminate through custody, never an inferred
+        // PID/port, rather than waiting five minutes for normal idle retirement.
+        if (await tree.treeLiveness(runtimeDirectory) === 'alive') {
+          const termination = await tree.terminateTree(runtimeDirectory);
+          assert(termination.terminated && termination.deathVerified, 'owned fixture death must be verified');
+        }
+        await until(async () => await tree.treeLiveness(runtimeDirectory) === 'dead', 30_000);
+      }
       catch (error) {
         output(job, 'teardown-incomplete.json', { runtimeDirectory, liveness: await tree.treeLiveness(runtimeDirectory),
           policy: 'no unverified or port-based kill; retain owned records for exact identity teardown' });

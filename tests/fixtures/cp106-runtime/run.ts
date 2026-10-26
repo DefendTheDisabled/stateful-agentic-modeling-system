@@ -39,7 +39,8 @@ async function emergencyTeardown(run: RuntimeJob) {
 }
 async function launch(run: RuntimeJob) {
   const dir = runRoot(run), jobFile = join(dir, 'job.json'); writeFileSync(jobFile, JSON.stringify(run));
-  const script = join(run.sourceRoot, 'tests/fixtures/cp106-runtime', reference ? 'reference.ts' : 'actor.ts');
+  const script = join(run.sourceRoot, 'tests/fixtures/cp106-runtime', reference ? 'reference.ts'
+    : run.arm === 'idle_bulk' || run.arm === 'idle_retire' ? 'idle.ts' : 'actor.ts');
   const env = childEnvironment(run); env.CP106_NATIVE_ADMISSION = run.hold;
   const start = performance.now();
   const child = Bun.spawn([process.execPath, '--no-env-file', script, jobFile], { cwd: dir, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
