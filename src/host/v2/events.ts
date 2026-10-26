@@ -4,7 +4,7 @@ import type { Activation } from './activation.js';
 import { ownsSession } from './identity.js';
 import { record } from './normalize.js';
 
-const handled = new Set(['session.created', 'session.compaction.ended', 'session.revert.committed', 'session.forked', 'session.deleted']);
+const handled = new Set(['session.created', 'session.compaction.ended', 'session.revert.committed', 'session.forked', 'session.deleted', 'session.moved']);
 
 export interface EventEffects {
   history: { markStale(sessionID: string): void };
@@ -13,6 +13,7 @@ export interface EventEffects {
   refresh(sessionID: string): Promise<void>;
   removed?(sessionID: string): void;
   knownSession?(sessionID: string): boolean;
+  moved?(sessionID: string): void | Promise<void>;
   /** P3c fork recovery (work.ts/fork.ts); never delegated-child classification. */
   forked?(event: Extract<SessionEvent, { type: 'session.forked' }>): void | Promise<void>;
 }
@@ -25,8 +26,12 @@ export function registerEvents(context: Context, activation: Activation, effects
     const event = record(input), data = record(event?.data), location = record(event?.location);
     if (!activation.admitting || !event || !data || typeof data.sessionID !== 'string') return;
     if (!handled.has(String(event.type))) return;
-    const ref = location && typeof location.directory === 'string'
-      ? { directory: location.directory, ...(typeof location.workspaceID === 'string' ? { workspaceID: location.workspaceID } : {}) }
+    // session.moved names its destination in data.location. Its bus envelope may
+    // still be the source Location, so never route destination work by that envelope.
+    const placement = event.type === 'session.moved' ? record(data.location) : location;
+    if (event.type === 'session.moved' && typeof placement?.directory !== 'string') return;
+    const ref = placement && typeof placement.directory === 'string'
+      ? { directory: placement.directory, ...(typeof placement.workspaceID === 'string' ? { workspaceID: placement.workspaceID } : {}) }
       : undefined;
     const deletion = event.type === 'session.deleted';
     // A contradictory location is never excused by cached ownership. Native HTTP deletion
@@ -38,6 +43,7 @@ export function registerEvents(context: Context, activation: Activation, effects
     switch (accepted.type) {
       case 'session.created': await effects.created(accepted); break;
       case 'session.forked': await effects.forked?.(accepted); break;
+      case 'session.moved': await effects.moved?.(data.sessionID); break;
       case 'session.deleted':
         effects.history.markStale(data.sessionID);
         effects.manager.markHistoryRemoval(data.sessionID);

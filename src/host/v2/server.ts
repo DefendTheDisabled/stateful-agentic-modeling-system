@@ -11,6 +11,8 @@ import { registerTools } from './tools.js';
 import { registerShaping } from './shaping.js';
 import { registerWork } from './work.js';
 import { registerEvents } from './events.js';
+import { acquireConfiguredRoster } from './roster.js';
+import { registerDelegation } from './delegation.js';
 
 export interface SetupOptions {
   environment?: NodeJS.ProcessEnv;
@@ -29,15 +31,17 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     // cache close follows the module's ordinary scope; no realm reset is introduced here.
     host.releaseTargetCache = closeCachedTargetDbs;
     const state = initializePlugin({ projectPath: paths.project, environment: paths.environment,
-      embeddingProvider: options.embeddingProvider, host });
+      embeddingProvider: options.embeddingProvider, host,
+      acquireConfiguredRoster: () => acquireConfiguredRoster(context, 2000, activation.abort.signal) });
     activation.own(`runtime:${state.dbPath}`, () => shutdownPlugin(state));
     // Stop the live watcher before draining any handler that may be using its DB.
     activation.register(() => state.fileWatcher?.stop());
     registerCotenancyProbe(activation, state, paths.home);
-    await registerTools(context, activation, state);
+    await registerTools(context, activation, state, paths.environment);
     await registerShaping(context, activation, state);
     const work = await registerWork(context, activation, state);
-    registerEvents(context, activation, { ...work, manager: state.sessionManager });
+    const delegation = await registerDelegation(context, activation, state);
+    registerEvents(context, activation, { ...work, manager: state.sessionManager, created: delegation.created });
     options.observe?.(activation, state);
     sink('setup-complete', { owner: activation.owner, directory: paths.project, dbPath: state.dbPath,
       sessionSource: state.sessionRuntimeUnavailable, ready: activation.ready });

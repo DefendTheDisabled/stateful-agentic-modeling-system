@@ -5,11 +5,12 @@ import { hasAdoptedLifecycleAuthority, readMigrationStatus } from '../../plugin/
 import type { Activation } from './activation.js';
 import { S9Source, createHistoryAdapter } from './history.js';
 import { admissionIdentity } from './identity.js';
-import { attachAdmission, noticeWriter, startFallback, tailMessage, MINIMAL_START_PREFIX, minimalStartKey, type NoticePolicy } from './notices.js';
+import { attachAdmission, noticeWriter, startFallback, tailMessage, minimalStartKey, type NoticePolicy } from './notices.js';
 import { record } from './normalize.js';
 import { forkSettlement, forkCopy } from './fork.js';
 import { pendingStartStore } from './pending-start.js';
 import { parseStartSelectionMs } from '../../session/stored-history.js';
+import { startOwnership } from './start-ownership.js';
 
 /** Internal DTO only: host identity survives summaries without inventing authored text. */
 const identityCarrier = (sessionID: string, agent: string): OpenCodeMessage => ({
@@ -65,7 +66,8 @@ export function requestMessages(input: readonly unknown[], sessionID: string, ag
 export async function registerWork(context: Context, activation: Activation, state: SAMSPluginState,
   options: { policy?: NoticePolicy } = {}) {
   const policy = options.policy ?? 'allow'; // no production policy input until K2
-  const history = createHistoryAdapter(new S9Source(context.session), (id, agent) =>
+  const ownership = startOwnership(state.db!, state.projectPath);
+  const history = createHistoryAdapter(ownership.source(new S9Source(context.session)), (id, agent) =>
     state.systemInstructionHandler?.getSessionStartFacts(agent ?? 'unknown', id) ?? '');
   const minimal = new Map<string, NoticeStoreInput>();
   const pendingForkFacts = new Map<string, NoticeStoreInput>();
@@ -74,6 +76,10 @@ export async function registerWork(context: Context, activation: Activation, sta
   const forks = forkSettlement(context, activation, state);
   const report = (kind: string, error: unknown) => {
     try { activation.record('work-failed', { owner: activation.owner, kind, error: String(error) }); } catch { /* nonfatal */ }
+  };
+  const recordOwnership = (key: string) => {
+    try { ownership.record(key); return true; }
+    catch (error) { report('start-ownership:save', error); return false; }
   };
   const pendingStarts = pendingStartStore(state.db!, report);
   const identify = (session: SessionInfo, agent: string) => {
@@ -118,7 +124,7 @@ export async function registerWork(context: Context, activation: Activation, sta
     if (notice && view.storedSnapshot.noticeKeys.has(notice.key)) { minimal.delete(id); notice = undefined; }
     if (!notice) {
       // CP-060 scopes dedupe by session. No consumer depends on the old random suffix.
-      notice = { producer: 'sams', key: `${MINIMAL_START_PREFIX}${view.storedSnapshot.presence.epochId}`, kind: 'context', text: `\n\nYour session ID: ${id}` };
+      notice = { producer: 'sams', key: ownership.minimalKey(view.storedSnapshot.presence.epochId), kind: 'context', text: `\n\nYour session ID: ${id}` };
       minimal.set(id, notice);
     }
     return notice;
@@ -188,13 +194,14 @@ export async function registerWork(context: Context, activation: Activation, sta
     const facts = forkFacts(session, agent, entry);
     if (!hasAdoptedLifecycleAuthority(readMigrationStatus(state.db!))) {
       const notice = facts ?? minimalStart(event.sessionID, entry);
-      if (notice) attachAdmission(event, [notice]);
+      if (notice && (notice.kind !== 'context' || recordOwnership(notice.key))) attachAdmission(event, [notice]);
       return;
     }
     if (activation.admitting && entry.deps.historyAvailable!(event.sessionID)) {
-      attachAdmission(event, output.notices);
+      const notices = output.notices.filter(notice => notice.kind !== 'context' || recordOwnership(notice.key));
+      attachAdmission(event, notices);
       if (facts) attachAdmission(event, [facts]);
-      if (ready && output.notices.length) state.host?.readiness?.publish(state.projectPath, 'admission');
+      if (ready && notices.length) state.host?.readiness?.publish(state.projectPath, 'admission');
     }
     } finally { noteStale(entry, event.sessionID, completion); }
   };
@@ -220,7 +227,7 @@ export async function registerWork(context: Context, activation: Activation, sta
     restorePending(sessionID, entry);
     await forks.settle(session, entry.deps, event ? 'context' : 'refresh');
     if (!activation.admitting) return;
-    const writer = noticeWriter(context, sessionID, entry.deps, activation, notice => {
+    const nativeWriter = noticeWriter(context, sessionID, entry.deps, activation, notice => {
       if (notice.producer !== 'sams' || notice.kind !== 'context') return;
       const read = entry!.deps.readHistory!(sessionID, [], { storeOnly: true });
       if (read.status !== 'available') return; // a removed/obsolete session must not recreate the record
@@ -229,6 +236,13 @@ export async function registerWork(context: Context, activation: Activation, sta
           ?? (sessionContext.pendingStart?.key === notice.key ? sessionContext.pendingStart.selectionMs : null) ?? Date.now(),
         epochId: read.storedSnapshot.presence.epochId });
     });
+    const writer = { ...nativeWriter, store: async (notice: NoticeStoreInput) => {
+      if (!activation.admitting || activation.abort.signal.aborted) return 'refused' as const;
+      // Provenance must exist BEFORE Core can queue a row. A failed ownership write
+      // must neither queue an unowned start nor bypass P3e's pending persistence.
+      if (notice.kind === 'context' && !recordOwnership(notice.key)) return 'refused' as const;
+      return nativeWriter.store(notice);
+    } };
     const generation = state.sessionManager.historyGeneration(sessionID);
     const facts = forkFacts(session, agent, entry);
     if (!hasAdoptedLifecycleAuthority(readMigrationStatus(state.db!))) {
@@ -327,6 +341,13 @@ export async function registerWork(context: Context, activation: Activation, sta
       minimal.delete(sessionID); pendingForkFacts.delete(sessionID); stagedAdmissions.delete(sessionID);
       const session = state.sessionManager.getSession(sessionID);
       if (session) session.pendingStart = null;
+    },
+    moved: async (sessionID: string) => {
+      // Destination ownership has already been checked by events.ts. A cold destination
+      // also reaches this rule on its first prompt/context through the scoped source.
+      history.markStale(sessionID);
+      state.sessionManager.markHistoryRemoval(sessionID);
+      await prepare(sessionID);
     },
     created: (event: { data: { sessionID: string; parentID?: string; agent?: string; model?: SessionInfo['model'] } }) => {
       const data = event.data;

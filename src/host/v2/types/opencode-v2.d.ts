@@ -1,5 +1,5 @@
-/** Type-only public subset: OpenCode ede71dcb74679844b66af3467d59216a7fd7dbd5.
- * Edited by: Partner-GPT 2026-10-25T23:17-05:00 — P3-0 repin; Promise session hooks,
+/** Type-only public subset: OpenCode 8408fe5178787b83a9abb0d1d26c4c2acea2f482.
+ * Edited by: Partner-GPT 2026-10-26T15:42-05:00 — P4 repin; S9 and lifecycle unchanged,
  * SessionInput.Messages and encoded schema/session-{message,inbox,event}.ts.
  * No runtime host import. Opaque nested payloads below are deliberately not decoded here. */
 declare module '@sams/opencode-v2' {
@@ -15,6 +15,11 @@ declare module '@sams/opencode-v2' {
     readonly options?: { readonly codemode?: boolean };
     readonly execute: (input: unknown, context: ToolContext) => Promise<{ content: readonly { type: 'text'; text: string }[] }>;
   }
+  export type ToolAfter = {
+    readonly tool: string; readonly sessionID: string; readonly agent: string;
+    readonly messageID: string; readonly id: string; readonly input: unknown;
+  } & ({ readonly status: 'completed'; result: { readonly output?: unknown; readonly metadata?: unknown; readonly content?: unknown } }
+    | { readonly status: 'error'; error: { readonly message: string; readonly metadata?: unknown } });
   export interface PermissionInput {
     sessionID: string; agent?: string; action: string; resources: readonly string[]; save?: readonly string[];
     metadata?: Record<string, unknown>; source?: { type: 'tool'; messageID: string; id: string };
@@ -27,6 +32,9 @@ declare module '@sams/opencode-v2' {
   /** Consumed Session.Info subset; Promise get returns the encoded Info, with no envelope. */
   export interface SessionInfo {
     readonly id: string; readonly parentID?: string; readonly agent?: string; readonly model?: ModelRef;
+    /** Optional in the minimal test subset; native Session.Info always has projectID/time. */
+    readonly projectID?: string; readonly title?: string; readonly metadata?: Record<string, unknown>;
+    readonly time?: { readonly created: number; readonly updated: number; readonly [key: string]: number | undefined };
     /** Promise get uses PublicSessionInfo: required directory, no workspaceID. */
     readonly location: { readonly directory: string }; readonly fork?: { readonly sessionID: string; readonly boundary: ForkBoundary };
     readonly revert?: { readonly messageID: string; readonly partID?: string; readonly snapshot?: string;
@@ -126,6 +134,7 @@ declare module '@sams/opencode-v2' {
   }
   export type SessionEvent =
     | EventEnvelope<'session.deleted', { sessionID: string }>
+    | EventEnvelope<'session.moved', { sessionID: string; location: LocationRef; projectID: string; subpath?: string }>
     | EventEnvelope<'session.created', { sessionID: string; projectID: string; location: LocationRef; slug: string; version: string; parentID?: string; agent?: string; model?: ModelRef; [key: string]: unknown }>
     | EventEnvelope<'session.compaction.ended', { sessionID: string; reason: 'auto' | 'manual'; text: string; model?: ModelRef; native?: Record<string, unknown>; [key: string]: unknown }>
     | EventEnvelope<'session.revert.committed', { sessionID: string; to: string }>
@@ -135,7 +144,10 @@ declare module '@sams/opencode-v2' {
     readonly app: { name: string; version: string; channel: string };
     readonly options: Record<string, unknown>;
     readonly event: { subscribe: (options?: { signal?: AbortSignal }) => AsyncIterable<unknown> };
-    readonly tool: { transform: (callback: (editor: { add(tool: ToolInfo): void }) => void) => Promise<Registration> };
+    readonly tool: {
+      transform: (callback: (editor: { add(tool: ToolInfo): void }) => void) => Promise<Registration>;
+      hook: (name: 'execute.after', callback: (event: ToolAfter) => void | Promise<void>) => Promise<Registration>;
+    };
     readonly permission: { assert: (input: PermissionInput) => Promise<void> };
     readonly agent: { list: () => Promise<AgentListOutput> };
     readonly session: {
