@@ -20,7 +20,7 @@ import { createOpenCodeTools } from '../../src/plugin/tools.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 // CP-stm-106 G1 (§2.4.3-§2.4.4): vectors are compared only with produced provenance in the query's space.
-import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
+import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors, storedMeaningCorpus } from '../fixtures/cp106-vectors.js';
 import { writeEntry } from '../../src/write/tools.js';
 import type { SessionContext, WriteInput } from '../../src/types.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
@@ -57,6 +57,9 @@ async function project(uuid: string, name: string, provider: MockEmbeddingProvid
   for (const [k, v] of [['project_id', name], ['project_uuid', uuid], ['project_name', name], ['entry_sequence', '0'], ['session_counter', '25'], ['backup_change_counter', '0']]) stmt.run(k, v);
   const ids: string[] = [];
   for (const content of contents) ids.push((await writeEntry(db, { type: 'observation', skip_audn: true, injection_priority: 'SEARCH_AVAILABLE', content } as WriteInput, provider, WRITER)).entry_id);
+  // CP-stm-106 G1 review S1: the writer-backed corpus is stored meaning, not only a query census: one physical vector
+  // with produced provenance per written entry.
+  if (vec) expect(storedMeaningCorpus(db)).toEqual({ vectors: contents.length, provenance: contents.length });
   return { dir, db, ids, vec };
 }
 /** Make a project look exactly like a pre-CP-087 (v13) database: no observation/coverage objects, no 14/15 stamps. */

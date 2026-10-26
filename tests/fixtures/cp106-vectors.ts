@@ -50,13 +50,33 @@ export function provenanceCount(db: Database, table: VectorTable, rowid?: number
     : db.query<{ c: number }, [string, number]>('SELECT count(*) AS c FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(table, rowid)!.c;
 }
 
-/** Explicit opt-in replacement for reader fixtures; the production MockEmbeddingProvider stays unattributed. */
+/**
+ * Explicit opt-in replacement for reader fixtures; the production MockEmbeddingProvider stays unattributed.
+ * Attributes queries AND documents (scalar and batch) in the synthetic GPU space, so a fixture whose corpus is
+ * written through the real writers stores real vectors with provenance (CP-stm-106 G1 review S1: with query
+ * attribution alone, writer-backed corpora stayed pending and vectorless while their query census passed).
+ */
 export class AttributedMockEmbeddingProvider extends MockEmbeddingProvider {
   constructor() { super(); Object.defineProperty(this, 'modelId', { value: EMBEDDING_MODEL_ID }); }
   readonly embeddingMode = 'gpu' as const;
   async embedQueryAttributed(text: string) {
     return { vector: await this.embedQuery(text), binding: 'webgpu/fp16' as const, attribution: TEST_VECTOR_ATTRIBUTION };
   }
+  async embedDocumentAttributed(text: string) {
+    const vector = await this.embedDocument(text);
+    return vector === null ? { vector: null, binding: null, attribution: null }
+      : { vector, binding: 'webgpu/fp16' as const, attribution: TEST_VECTOR_ATTRIBUTION };
+  }
+  async embedDocumentBatchAttributed(texts: string[]) {
+    return gpuAttributedBatch(await this.embedDocumentBatch(texts));
+  }
+}
+
+/** Physical vectors and provenance rows in `table`: a writer-backed healthy fixture must have both, equal and non-zero. */
+export function storedMeaningCorpus(db: Database, table: VectorTable = 'vec_state_entries'): { vectors: number; provenance: number } {
+  const vectors = db.query<{ c: number }, []>(`SELECT count(*) AS c FROM ${table}`).get()!.c;
+  const provenance = db.query<{ c: number }, [string]>('SELECT count(*) AS c FROM vector_provenance WHERE vec_table=?').get(table)!.c;
+  return { vectors, provenance };
 }
 
 /** Test owner explicitly asserts that its supplied query vector was produced in this synthetic space. */
