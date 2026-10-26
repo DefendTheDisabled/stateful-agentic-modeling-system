@@ -2420,7 +2420,8 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
     })).rejects.toThrow('Markdown');
     expect(existsSync(markdown.runDir)).toBe(false);
-  }, 20_000);
+    // CP-stm-106 G1: load hardening (state-model:1463 item 3): 8-10 s in the control Full, over 20 s at ~90% host CPU.
+  }, 60_000);
 
   test('apply/verify/rollback require plan-bound PASS rehearsal and preserve Fresh', async () => {
     const fixture = await createFixture();
@@ -2480,7 +2481,8 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       'apply', '--plan', join(rehearsal.runDir, 'plan.json'),
       '--approve-plan-sha256', rehearsalPlanSha, '--stage', 'structured', '--project', 'state-model', '--live', '--fixture-test-only',
     ]))).rejects.toThrow('rehearsal PASS report');
-  }, 20_000);
+    // CP-stm-106 G1: load hardening (state-model:1463 item 3): 8-10 s in the control Full, over 20 s at ~90% host CPU.
+  }, 60_000);
 
   test('read-only semantic verifier detects live/result/hash/lineage/follow-up mismatches', async () => {
     const fixture = await createFixture();
@@ -5077,7 +5079,8 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     })).toThrow('must be a single-link fixture file');
     rmSync(hardLink);
     expect(planSha).toMatch(/^[0-9a-f]{64}$/u);
-  }, 20_000);
+    // CP-stm-106 G1: load hardening (state-model:1463 item 3): 8-10 s in the control Full, over 20 s at ~90% host CPU.
+  }, 60_000);
 
   test('Git authority is absolute/exact, pre-exec pinned, bounded, and prepare failures preserve immutable evidence', async () => {
     const digest = 'd'.repeat(64);
