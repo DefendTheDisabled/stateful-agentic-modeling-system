@@ -110,3 +110,98 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-106 G1 R-1 — the startup session-index
     }, 60_000);
   }
 });
+
+/**
+ * CP-stm-106 G1 M1 (cross-family review, Associate-GPT ses_e87a0c25affe, relay 2026-10-26T08-51 Appendix A, verbatim):
+ * a PEER instance's pending-only recovery run can hold the shared 'session-index-run' key when a new instance
+ * starts. On e43ff41 the new instance's single start('startup') returned 'background_running' and its catch-up
+ * was lost (peerPending=true fails); the no-contender control passes on both trees.
+ */
+describe.skipIf(!VEC_AVAILABLE)('reviewer R-1 peer pending-only contender', () => {
+  for (const peerPending of [false, true]) test(`peer pending-only contender=${peerPending}: new startup still catches up`, async () => {
+    const { getEmbeddingRecovery } = await import('../../src/lifecycle/embedding-recovery.js');
+    const { singleFlightHolder } = await import('../../src/core/single-flight-registry.js');
+    const layout = getCurrentIsolationLayout();
+    const projectPath = join(layout.workspace, `reviewer-peer-${crypto.randomUUID().slice(0, 8)}`);
+    mkdirSync(join(projectPath, '.state'), { recursive: true });
+    writeFileSync(join(projectPath, 'notes.md'), '# Notes\nA small file.\n');
+    pointOpenCodeProjectAt(layout.sessionDb, projectPath);
+    const provider = new ProvenanceMockEmbeddingProvider();
+    const first = initializeTestPlugin({ projectPath, embeddingProvider: provider });
+    let second: SAMSPluginState | null = null;
+    try {
+      await waitFor(() => count(first.db!, 'SELECT COUNT(*) AS c FROM session_message_embeddings') > 0
+        && count(first.db!, "SELECT COUNT(*) AS c FROM session_message_embeddings WHERE embedding_status <> 'complete'") === 0,
+        'first startup to complete');
+      await getEmbeddingRecovery(first.db!)!.whenIdle();
+      await waitFor(() => count(first.db!, "SELECT COUNT(*) AS c FROM project_meta WHERE key='session_index_last_full_run'") > 0
+        && singleFlightHolder('session-index-run', join(projectPath, '.state', 'sams.db')) === null,
+        'first FULL startup summary and released key');
+      let pending: Promise<unknown> | null = null;
+      if (peerPending) {
+        provider.setDelay(1_500);
+        first.db!.exec("UPDATE session_message_embeddings SET embedding_status='pending'");
+        pending = getEmbeddingRecovery(first.db!)!.resume('maintenance');
+        await waitFor(() => count(first.db!, "SELECT COUNT(*) AS c FROM session_message_embeddings WHERE embedding_status='in_progress'") > 0,
+          'peer pending-only run to acquire and claim');
+      }
+      const marker = `reviewerpeercatchup${peerPending ? 'p' : 'c'}`;
+      addOfflineMessage(layout.sessionDb, `msg_${marker}`, `An offline message about ${marker}.`);
+      second = initializeTestPlugin({ projectPath, embeddingProvider: new ProvenanceMockEmbeddingProvider() });
+      await pending;
+      const run = first.db!.query<{ value: string }, []>("SELECT value FROM project_meta WHERE key='session_index_last_run'").get();
+      console.log('reviewer-peer-completed', JSON.stringify({ peerPending,
+        indexed: count(second.db!, `SELECT COUNT(*) AS c FROM session_content_fts WHERE content LIKE '%${marker}%'`),
+        runSteps: run ? JSON.parse(run.value).steps : null,
+        holderAfterPeer: singleFlightHolder('session-index-run', join(projectPath, '.state', 'sams.db')) }));
+      await waitFor(() => count(second!.db!, `SELECT COUNT(*) AS c FROM session_content_fts WHERE content LIKE '%${marker}%'`) > 0,
+        'new startup despite peer pending-only key', 4_000);
+    } finally {
+      if (second) shutdownPlugin(second);
+      shutdownPlugin(first);
+    }
+  }, 30_000);
+});
+
+/**
+ * CP-stm-106 G1 M1, the fix's boundary: a startup blocked by a holder that is not a full run (declared
+ * 'pending_only', or declared nothing) runs once the key is released; a holder declaring a full run is not
+ * duplicated, because that run already classifies and catches up. The holder here is a bare registry lease
+ * (the same key any instance's run takes), so the arms differ only in the holder's declared steps.
+ */
+describe.skipIf(!VEC_AVAILABLE)('CP-stm-106 G1 M1 - a blocked startup demand waits for the key; a full holder is not duplicated', () => {
+  for (const detail of ['pending_only', undefined, 'full'] as const) {
+    test(`holder declares ${detail ?? 'nothing'}: ${detail === 'full' ? 'no second full run' : 'the startup run follows the release'}`, async () => {
+      const { tryAcquireSingleFlight } = await import('../../src/core/single-flight-registry.js');
+      const layout = getCurrentIsolationLayout();
+      const projectPath = join(layout.workspace, `cp106-g1-m1-${detail ?? 'undeclared'}-${crypto.randomUUID().slice(0, 8)}`);
+      mkdirSync(join(projectPath, '.state'), { recursive: true });
+      writeFileSync(join(projectPath, 'notes.md'), '# Notes\nA small file.\n');
+      pointOpenCodeProjectAt(layout.sessionDb, projectPath);
+      const marker = `m1holder${(detail ?? 'none').replace('_', '')}`;
+      addOfflineMessage(layout.sessionDb, `msg_${marker}`, `An offline message about ${marker}.`);
+      const peer = tryAcquireSingleFlight('session-index-run', join(projectPath, '.state', 'sams.db'), 'test-peer', detail);
+      expect(peer).not.toBeNull();
+      const state = initializeTestPlugin({ projectPath, embeddingProvider: new ProvenanceMockEmbeddingProvider() });
+      const fullRuns = (): number => count(state.db!, "SELECT COUNT(*) AS c FROM project_meta WHERE key='session_index_last_full_run'");
+      const indexed = (): number => count(state.db!, `SELECT COUNT(*) AS c FROM session_content_fts WHERE content LIKE '%${marker}%'`);
+      try {
+        // The 100 ms startup timer fires while the key is held.
+        await new Promise(resolve => setTimeout(resolve, 1_500));
+        expect([fullRuns(), indexed()]).toEqual([0, 0]);
+        peer!.release();
+        if (detail === 'full') {
+          await new Promise(resolve => setTimeout(resolve, 1_500));
+          expect([fullRuns(), indexed()]).toEqual([0, 0]);
+        } else {
+          await waitFor(() => fullRuns() > 0 && indexed() > 0, 'the deferred startup run after the release', 10_000);
+          const summary = state.db!.query<{ value: string }, []>("SELECT value FROM project_meta WHERE key='session_index_last_full_run'").get()!;
+          expect(JSON.parse(summary.value)).toMatchObject({ trigger: 'startup', steps: 'full' });
+        }
+      } finally {
+        peer?.release();
+        shutdownPlugin(state);
+      }
+    }, 30_000);
+  }
+});
