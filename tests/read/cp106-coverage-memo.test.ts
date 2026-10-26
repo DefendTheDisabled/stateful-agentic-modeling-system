@@ -8,8 +8,8 @@
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { copyFileSync, mkdirSync, rmSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { initializeProjectDatabase } from '../../src/core/migrations.js';
 import { applyVecSchema, installProvenanceTriggers } from '../../src/core/schema.js';
 import { loadExtensions } from '../../src/core/database.js';
@@ -214,6 +214,15 @@ describe('CP-106 maintained coverage equals the two-pass reference', () => {
     b.exec('COMMIT');
     expect(b.query("SELECT count(*) AS n FROM vector_coverage_log WHERE vec_table='vec_state_entries'").get()).toEqual({ n: 0 });
     expectExact(a, 'first entries pruned after an empty-log memo');
+    // An empty-log memo, then a change whose entries are all deleted before the next call: the log is empty again,
+    // but its AUTOINCREMENT high-water mark moved.
+    b.exec('DELETE FROM vector_coverage_log');
+    expectExact(a, 'empty log again');
+    b.query('DELETE FROM state_entries WHERE id=?').run(rows[2]!); // its vector stays physical, now unsourced
+    b.exec('DELETE FROM vector_coverage_log');
+    watch();
+    expectExact(a, 'every entry since an empty-log memo deleted');
+    expect(events.some(e => e.event === 'built' && e.table === 'vec_state_entries')).toBe(true);
     // A missing trigger: the reference form answers while it is missing, and reinstalling rebuilds.
     b.exec('DROP TRIGGER vcl_sessions_delete');
     expect(missingCoverageLogTriggers(b).map(t => t.name)).toEqual(['vcl_sessions_delete']);
@@ -232,6 +241,67 @@ describe('CP-106 maintained coverage equals the two-pass reference', () => {
     expectExact(a, 'schema change');
     expect(events.filter(e => e.event === 'built').length).toBe(3);
     expect(rows.length).toBe(4);
+  });
+
+  test('a file database memo serves fresh connections, validated in each one\'s own snapshot', () => {
+    const { path, a } = fixture();
+    const b = connect(path);
+    const rows = [session(a), session(a), state(a), file(a)];
+    expectExact(a, 'initial');
+    watch();
+    const c = connect(path); // a cross-project search opens a fresh connection per call
+    expectExact(c, 'fresh connection reuses the memo');
+    expect(events.filter(e => e.event === 'built')).toEqual([]);
+    // Another connection's uncommitted memo: its last entry is invisible here, so this snapshot rebuilds.
+    b.exec('BEGIN IMMEDIATE');
+    b.query("UPDATE session_message_embeddings SET embedding_status='pending' WHERE id=?").run(rows[0]!);
+    session(b);
+    expectExact(b, 'writer memo inside its own transaction');
+    watch();
+    expectExact(connect(path), 'reader does not see the writer\'s uncommitted memo');
+    expect(events.some(e => e.event === 'built' && e.table === 'vec_session_messages')).toBe(true);
+    // The writer rolls back; the same sequence numbers are reused by a different committed change.
+    b.exec('ROLLBACK');
+    b.query("UPDATE session_message_embeddings SET embedding_status='pending' WHERE id=?").run(rows[1]!);
+    expectExact(connect(path), 'after the writer rolled back and committed something else');
+    expectExact(b, 'writer after rollback');
+    expect(rows.length).toBe(4);
+  });
+
+  test('a memo taken from a never-written log stays with its connection; another database at the same path rebuilds', () => {
+    // Upgraded copies (as the U6 fixtures) carry data but a log never written: no entry, no high-water mark.
+    const neverLogged = (db: Database) => db.exec("DELETE FROM vector_coverage_log; DELETE FROM sqlite_sequence WHERE name='vector_coverage_log'");
+    const release = () => { for (const db of open.splice(0)) { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); db.close(); } Bun.gc(true); };
+    const one = fixture(), two = fixture();
+    const place = (from: string) => { copyFileSync(from, one.path); for (const s of ['-wal', '-shm']) rmSync(one.path + s, { force: true }); };
+    const rows = [session(one.a), session(one.a), state(one.a), file(one.a)];
+    session(two.a); session(two.a); state(two.a);
+    neverLogged(one.a);
+    expectExact(one.a, 'never-written-log memo');
+    watch();
+    expectExact(connect(one.path), 'a fresh connection builds its own');
+    expect(events.filter(e => e.event === 'built').length).toBe(3);
+    // A copy whose one row changed and whose log was again never written: same chunks, same empty log, same mark.
+    const variant = join(dirname(one.path), 'variant.db');
+    release();
+    copyFileSync(one.path, variant);
+    const v = connect(variant);
+    v.query("UPDATE session_message_embeddings SET embedding_status='pending' WHERE id=?").run(rows[0]!);
+    neverLogged(v);
+    release();
+    place(variant);
+    watch();
+    expectExact(connect(one.path), 'the variant at the same path');
+    expect(events.filter(e => e.event === 'built').length).toBe(3);
+    // A tagged memo; then an unrelated database at the same path.
+    const again = connect(one.path);
+    session(again);
+    expectExact(again, 'tagged memo');
+    release();
+    place(two.path);
+    watch();
+    expectExact(connect(one.path), 'an unrelated database at the same path');
+    expect(events.filter(e => e.event === 'built').length).toBe(3);
   });
 
   test('the ineligible set is exactly the sourced physical vectors outside the eligible set; limit gives null', () => {

@@ -4,7 +4,8 @@
  * source row, eligible those whose provenance is in an eligible space with an admitted binding and whose source row is
  * current, and the ineligible set I = sourced and not eligible. 9f1a61e recounted the whole population twice per call.
  *
- * Here each connection keeps g's inputs per physical rowid and refreshes only rowids that may have changed:
+ * Here each connection (for a file database, this process; see memoStore) keeps g's inputs per physical rowid and
+ * refreshes only rowids that may have changed:
  * - source rows and provenance change only through writes that fire vector_coverage_log triggers (any writer, any
  *   connection, including REPLACE, whose insert half fires); the log is read in the caller's snapshot;
  * - physical vectors cannot carry triggers (vec0 shadow tables refuse them), so every call re-reads the vec0 chunk
@@ -95,6 +96,8 @@ interface Memo {
   /** DDL (DROP TABLE, a rebuilt source or vec0 table) removes rows without firing triggers: any schema change rebuilds. */
   schema: number;
   seq: number; tag: number | null;
+  /** The log's high-water mark when taken; checked instead of a tag while seq is 0. */
+  high: number | null;
   chunks: Map<number, Chunk>;
   /** Per rowid: 1 = physical. Only physical rowids carry meaningful st/grp. */
   inP: Uint8Array;
@@ -104,8 +107,30 @@ interface Memo {
   grp: Uint32Array;
   groups: Group[]; groupIndex: Map<string, number>;
   key: string | null; eligibleGroup: Uint8Array; total: number; eligible: number; ineligible: Set<number>;
+  /** The connection that last built or advanced it. */
+  owner: Database;
 }
+/** A file database's memos are shared by this process's connections to that file, because cross-project searches open
+ * a fresh connection per call. Sharing assumes nothing about the other connection: every reuse validates schema, log
+ * tag and chunks in the caller's own snapshot, exactly as for a later call on one connection. The exception is a memo
+ * at log sequence 0, which has no tag to tell this file from another later placed at the same path; only the
+ * connection that built it reuses it. Other databases (in-memory) keep memos per connection. */
 const memos = new WeakMap<Database, Map<string, Memo>>();
+const fileMemos = new Map<string, Map<string, Memo>>();
+/** Files whose memos are kept, least recently used dropped first. */
+const FILE_MEMO_LIMIT = 16;
+function memoStore(db: Database): Map<string, Memo> {
+  const file = db.filename;
+  if (!file || file === ':memory:' || file.startsWith('file:')) {
+    let store = memos.get(db);
+    if (!store) { store = new Map(); memos.set(db, store); }
+    return store;
+  }
+  const store = fileMemos.get(file) ?? new Map<string, Memo>();
+  fileMemos.delete(file); fileMemos.set(file, store); // most recently used last
+  while (fileMemos.size > FILE_MEMO_LIMIT) fileMemos.delete(fileMemos.keys().next().value!);
+  return store;
+}
 const support = new WeakMap<Database, { schema: number; tables: Map<string, boolean> }>();
 let observer: ((event: 'built' | 'replayed' | 'reference', table: string, changed?: number) => void) | null = null;
 /** Test seam: reports which path answered. Not used by production code. */
@@ -162,9 +187,13 @@ function grow<T extends Uint8Array | Uint32Array>(array: T, need: number): T {
   const next = new (array.constructor as new (n: number) => T)(Math.max(need + 1, array.length * 2));
   next.set(array); return next;
 }
-function latest(db: Database): { seq: number; tag: number | null } {
+interface LogPosition { seq: number; tag: number | null; high: number | null }
+/** The newest log entry, and the log's AUTOINCREMENT high-water mark (null before its first insert). The mark moves on
+ * every insert, survives deletion of every entry and returns with a rollback. */
+function latest(db: Database): LogPosition {
   const row = db.query<{ seq: number; tag: number }, []>('SELECT seq, tag FROM vector_coverage_log ORDER BY seq DESC LIMIT 1').get();
-  return row ? { seq: row.seq, tag: row.tag } : { seq: 0, tag: null };
+  const high = db.query<{ seq: number }, []>("SELECT seq FROM sqlite_sequence WHERE name = 'vector_coverage_log'").get()?.seq ?? null;
+  return row ? { seq: row.seq, tag: row.tag, high } : { seq: 0, tag: null, high };
 }
 function groupOf(memo: Memo, space: string, binding: string | null, basis: string): number {
   const legacy = binding === null && basis === 'legacy', id = `${space}\u0000${binding ?? ''}\u0000${legacy ? 1 : 0}`;
@@ -175,13 +204,13 @@ function groupOf(memo: Memo, space: string, binding: string | null, basis: strin
 
 function build(db: Database, table: string): Memo {
   const source = VECTOR_SOURCES[table as keyof typeof VECTOR_SOURCES].table;
-  const { seq, tag } = latest(db);
+  const { seq, tag, high } = latest(db);
   const chunks = readChunks(db, table);
   const physical: number[] = [];
   for (const chunk of chunks.values()) decode(chunk, rowid => physical.push(rowid));
   let max = 0; for (const r of physical) if (r > max) max = r;
-  const memo: Memo = { schema: schemaVersion(db), seq, tag, chunks, inP: new Uint8Array(max + 1), st: new Uint8Array(max + 1), grp: new Uint32Array(max + 1),
-    groups: [], groupIndex: new Map(), key: null, eligibleGroup: new Uint8Array(0), total: 0, eligible: 0, ineligible: new Set() };
+  const memo: Memo = { schema: schemaVersion(db), seq, tag, high, chunks, inP: new Uint8Array(max + 1), st: new Uint8Array(max + 1), grp: new Uint32Array(max + 1),
+    groups: [], groupIndex: new Map(), key: null, eligibleGroup: new Uint8Array(0), total: 0, eligible: 0, ineligible: new Set(), owner: db };
   for (const r of physical) { if (memo.inP[r]) throw new Unsupported(); memo.inP[r] = 1; } // a rowid valid twice is not this layout
   for (const [id, current] of db.query(`SELECT id, embedding_status = 'complete' FROM ${source}`).values() as [number, number][]) {
     if (id >= 1 && id <= max && memo.inP[id]) memo.st[id] = current ? 2 : 1;
@@ -202,17 +231,14 @@ function refresh(db: Database, memo: Memo, table: string, source: string, r: num
   memo.grp[r] = prov ? groupOf(memo, prov.space_id, prov.execution_binding, prov.basis) : 0;
 }
 
-interface Delta { now: { seq: number; tag: number | null }; logged: Set<number>; chunks: Map<number, Chunk>; leave: number[]; enter: number[] }
+interface Delta { now: LogPosition; logged: Set<number>; chunks: Map<number, Chunk>; leave: number[]; enter: number[] }
 /** Reads what changed since the memo, in the caller's snapshot, without applying it; null means rebuild. */
 function delta(db: Database, memo: Memo, table: string): Delta | null {
   if (schemaVersion(db) !== memo.schema) return null;
+  const now = latest(db);
   if (memo.seq > 0) {
     if (db.query<{ tag: number }, [number]>('SELECT tag FROM vector_coverage_log WHERE seq = ?').get(memo.seq)?.tag !== memo.tag) return null;
-  } else {
-    const min = db.query<{ m: number | null }, []>('SELECT min(seq) AS m FROM vector_coverage_log').get()?.m ?? null;
-    if (min !== null && min > 1) return null; // entries the memo never saw were pruned
-  }
-  const now = latest(db);
+  } else if (now.high !== memo.high) return null; // taken from an empty log: any insert since, even one pruned or deleted
   if (now.seq < memo.seq) return null;
   const logged = new Set<number>();
   if (now.seq !== memo.seq) {
@@ -241,7 +267,7 @@ function apply(db: Database, memo: Memo, table: string, d: Delta): Set<number> |
   const was = new Map<number, number>(); // rowid -> inP before, for rowids the chunks moved
   for (const r of d.leave) { if (!memo.inP[r] || was.has(r)) return null; was.set(r, 1); memo.inP[r] = 0; }
   for (const r of d.enter) { if (memo.inP[r]) return null; if (!was.has(r)) was.set(r, 0); memo.inP[r] = 1; }
-  memo.chunks = d.chunks; memo.seq = d.now.seq; memo.tag = d.now.tag;
+  memo.chunks = d.chunks; memo.seq = d.now.seq; memo.tag = d.now.tag; memo.high = d.now.high;
   const touched = new Set<number>(d.logged);
   for (const [r, before] of was) if (before !== memo.inP[r] || d.logged.has(r)) touched.add(r);
   for (const r of touched) if (r < memo.inP.length && memo.inP[r]) refresh(db, memo, table, source, r);
@@ -272,12 +298,12 @@ export function coverage(db: Database, table: string, ids: { sql: string; params
   const reference = (): Coverage => { observer?.('reference', table); return { ...referenceCoverageCounts(db, table, ids), ineligible: null }; };
   if (!key || !supported(db, table)) return reference();
   let opened = false;
+  const byTable = memoStore(db);
+  let memo = byTable.get(table);
+  byTable.delete(table); // re-stored only after this call completes
+  if (memo && memo.owner !== db && memo.seq === 0) memo = undefined;
   try {
     db.exec('SAVEPOINT vector_coverage'); opened = true;
-    let byTable = memos.get(db);
-    if (!byTable) { byTable = new Map(); memos.set(db, byTable); }
-    let memo = byTable.get(table);
-    byTable.delete(table); // re-stored only after this call completes
     const d = memo ? delta(db, memo, table) : null;
     if (memo && d) {
       // Contributions before the change, under the memo's own key; then apply, refresh and adjust.
@@ -299,11 +325,11 @@ export function coverage(db: Database, table: string, ids: { sql: string; params
     } else memo = undefined;
     if (!memo) { memo = build(db, table); observer?.('built', table); rekey(memo, key); }
     db.exec('RELEASE vector_coverage'); opened = false;
+    memo.owner = db;
     byTable.set(table, memo);
     const list = memo.ineligible.size > INELIGIBLE_LIST_LIMIT ? null : [...memo.ineligible].sort((a, b) => a - b);
     return { total: memo.total, eligible: memo.eligible, ineligible: list };
   } catch (error) {
-    memos.get(db)?.delete(table);
     if (opened) { try { db.exec('ROLLBACK TO vector_coverage; RELEASE vector_coverage'); } catch { /* caller owns connection failure */ } }
     if (error instanceof Unsupported) return reference();
     throw error;
