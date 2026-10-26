@@ -24,7 +24,7 @@ const currentStarts = (f: World) => {
 };
 
 /** A real activation replacement: new manager, instructions, handler and owned registrations, same host + DB. */
-async function successor(f: World) {
+async function successor(f: World, prime = true) {
   const activation = new Activation('p3e-successor'), manager = new SessionManager();
   const config = f.state.resolvedConfig;
   const state = { ...f.state, sessionManager: manager,
@@ -33,8 +33,8 @@ async function successor(f: World) {
       embeddingProvider: null, resolvedConfig: config }) };
   const work = await registerWork(f.host, activation, state);
   const events = registerEvents(f.host, activation, { ...work, manager });
-  manager.getOrCreateSession(f.db, 'ses_root', f.host.location.directory).context.samsSessionStartupCompleted = true;
-  return { activation, manager, events };
+  if (prime) manager.getOrCreateSession(f.db, 'ses_root', f.host.location.directory).context.samsSessionStartupCompleted = true;
+  return { activation, manager, events, work };
 }
 
 describe('P3-T11b waiting starts across activation replacement', () => {
@@ -131,18 +131,80 @@ describe('P3-T11b waiting starts across activation replacement', () => {
     } finally { await next?.activation.cleanup(); await f.close(); }
   });
 
-  for (const restart of [false, true]) test(`epoch change discards the durable record and its old selection; restart=${restart}`, async () => {
+  for (const restart of [false, true]) test(`epoch change retires a record whose key is already stored, then selects afresh; restart=${restart}`, async () => {
     const f = await startWorld();
     let next: Awaited<ReturnType<typeof successor>> | undefined;
     try {
       await f.prepare();
       const saved = durable(f)!;
+      f.host.promoteSynthetics('ses_root'); // unlike a waiting key, this one really precedes compaction
       f.compact();
       if (restart) { await f.activation.cleanup(); next = await successor(f); }
       const fresh = await f.admit('ses_root', false);
       expect(fresh.notices[0].stored_notice.key).not.toBe(saved.key);
       expect(durable(f)).toBeNull(); // only a pending writer, not a new admission, persists
+      for (const [id] of f.host.queuedPrompts) f.host.promotePrompt(id);
+      expect(currentStarts(f)).toHaveLength(1);
     } finally { await next?.activation.cleanup(); await f.close(); }
+  });
+
+  for (const eventFirst of [false, true]) for (const restart of [false, true]) {
+    test(`waiting start survives another manual compaction: origin=${eventFirst ? 'event' : 'R5'}, restart=${restart}`, async () => {
+      const f = await startWorld();
+      let next: Awaited<ReturnType<typeof successor>> | undefined;
+      try {
+        if (eventFirst) { await f.admit(); await f.prepare(); f.compact(); await f.events.handle(f.event('session.compaction.ended')); }
+        else await f.prepare();
+        const saved = durable(f)!, before = f.logs();
+        f.compact(); // Core previews but does NOT promote pending notices for this control
+        if (restart) { await f.activation.cleanup(); next = await successor(f); }
+        else await f.events.handle(f.event('session.compaction.ended'));
+        const admitted = await f.admit('ses_root', false);
+        expect(admitted.notices[0].stored_notice.key).toBe(saved.key);
+        expect(admitted.notices[0].text).toBe(saved.text);
+        expect(f.logs()).toEqual(before);
+        f.host.promoteSynthetics('ses_root');
+        for (const [id] of f.host.queuedPrompts) f.host.promotePrompt(id);
+        expect(currentStarts(f)).toHaveLength(1);
+        expect(text((await f.prepare()).messages).match(/Your session ID: ses_root/g)).toHaveLength(1);
+        expect(durable(f)).toBeNull();
+      } finally { await next?.activation.cleanup(); await f.close(); }
+    });
+  }
+
+  for (const restart of [false, true]) test(`waiting minimal start keeps its old key through manual compaction; restart=${restart}`, async () => {
+    const f = await startWorld('allow', { status: 'not_started' });
+    let next: Awaited<ReturnType<typeof successor>> | undefined;
+    try {
+      await f.prepare(); const saved = durable(f)!; f.compact();
+      if (restart) { await f.activation.cleanup(); next = await successor(f); }
+      else await f.events.handle(f.event('session.compaction.ended'));
+      const admitted = await f.admit('ses_root', false);
+      expect(admitted.notices[0].stored_notice.key).toBe(saved.key);
+      f.host.promoteSynthetics('ses_root');
+      for (const [id] of f.host.queuedPrompts) f.host.promotePrompt(id);
+      expect(currentStarts(f)).toHaveLength(1);
+      expect(text((await f.prepare()).messages).match(/Your session ID: ses_root/g)).toHaveLength(1);
+      expect(durable(f)).toBeNull();
+    } finally { await next?.activation.cleanup(); await f.close(); }
+  });
+
+  test('revert to an already-present start retires the discarded waiting selection before a later epoch', async () => {
+    const f = await startWorld();
+    try {
+      await f.admit(); await f.prepare();
+      const retained = structuredClone(f.host.messageRows.get('ses_root')!);
+      f.compact(); await f.events.handle(f.event('session.compaction.ended'));
+      const abandoned = durable(f)!;
+      // Core's explicit commit removes the compaction and its later inbox entries, retaining K0.
+      f.host.messageRows.set('ses_root', retained); f.host.waiting.set('ses_root', []);
+      await f.events.handle(f.event('session.revert.committed'));
+      expect(durable(f)).toBeNull();
+      f.compact(); await f.events.handle(f.event('session.compaction.ended'));
+      expect(durable(f)!.key).not.toBe(abandoned.key);
+      f.host.promoteSynthetics('ses_root');
+      expect(currentStarts(f)).toHaveLength(1);
+    } finally { await f.close(); }
   });
 
   test('owned session deletion clears the record and invalidates an entry; foreign deletion cannot clear it', async () => {
@@ -153,11 +215,34 @@ describe('P3-T11b waiting starts across activation replacement', () => {
       await f.events.handle(f.event('session.deleted', 'ses_root', { directory: f.host.location.directory, workspaceID: 'foreign' }));
       expect(durable(f)).not.toBeNull();
       f.host.sessions.delete('ses_root'); // Core deletes the session before asynchronous subscribers finish
-      await f.events.handle(f.event('session.deleted'));
+      const get = spyOn(f.host.session, 'get');
+      await f.events.handle(f.event('session.deleted', 'ses_root', null)); // native HTTP deletion has no envelope location
+      expect(get).not.toHaveBeenCalled(); get.mockRestore();
       expect(durable(f)).toBeNull();
       expect(f.manager.getSession('ses_root')!.pendingStart).toBeNull();
       expect(entry.deps.historyAvailable!('ses_root')).toBe(false);
     } finally { await f.close(); }
+  });
+
+  test('cold deletion uses the durable ownership proof; unknown and explicitly foreign deletions stay refused', async () => {
+    const f = await startWorld();
+    let next: Awaited<ReturnType<typeof successor>> | undefined;
+    try {
+      await f.prepare(); await f.activation.cleanup(); next = await successor(f, false);
+      expect(next.manager.getSession('ses_root')).toBeUndefined();
+      f.host.sessions.delete('ses_root');
+      await next.events.handle(f.event('session.deleted', 'ses_root', { directory: 'C:/foreign' }));
+      expect(durable(f)).not.toBeNull();
+      f.host.sessions.set('ses_unknown', { id: 'ses_unknown' });
+      const unknownEntry = await next.work.history.enter('ses_unknown', { storeOnly: true });
+      f.host.sessions.delete('ses_unknown');
+      await next.events.handle(f.event('session.deleted', 'ses_unknown', null));
+      expect(next.manager.historyGeneration('ses_unknown')).toBe(0);
+      expect(unknownEntry.deps.historyAvailable!('ses_unknown')).toBe(true);
+      await next.events.handle(f.event('session.deleted', 'ses_root', null));
+      expect(durable(f)).toBeNull();
+      expect(next.manager.historyGeneration('ses_root')).toBe(1);
+    } finally { await next?.activation.cleanup(); await f.close(); }
   });
 
   test('staged revert cannot restore the pre-commit waiting selection from project_meta', async () => {
@@ -209,13 +294,36 @@ describe('P3-T11b waiting starts across activation replacement', () => {
     const f = await startWorld(), reports: Array<[string, string]> = [];
     const store = pendingStartStore(f.db, (kind, error) => reports.push([kind, String(error)]));
     try {
-      f.db.query('INSERT INTO project_meta(key,value) VALUES (?,?)').run(pendingStartKey('ses_root'), '{');
+      f.db.query('INSERT INTO project_meta(key,value) VALUES (?,?)').run(pendingStartKey('ses_root'), 'fixture-text-not-for-diagnostics');
+      expect(store.has('ses_root')).toBe(true);
+      expect(reports).toHaveLength(0); // the ownership check is existence-only, never parsing or cleaning
       expect(store.read('ses_root')).toBeUndefined();
-      expect(reports[0][0]).toBe('pending-start:read');
+      expect(reports[0][0]).toBe('pending-start:invalid');
+      expect(reports[0][1]).toBe('Invalid pending start record');
+      expect(durable(f)).toBeNull();
+      expect(store.read('ses_root')).toBeUndefined();
+      expect(reports).toHaveLength(1);
+      f.db.query('INSERT INTO project_meta(key,value) VALUES (?,?)').run(pendingStartKey('ses_root'), '{}');
       f.db.exec(`CREATE TRIGGER reject_pending_delete BEFORE DELETE ON project_meta
         WHEN OLD.key LIKE 'v2.pending_start:%' BEGIN SELECT RAISE(ABORT, 'fixture delete refusal'); END`);
       expect(() => store.remove('ses_root')).not.toThrow();
       expect(reports[1][0]).toBe('pending-start:remove');
     } finally { await f.close(); }
+  });
+
+  test('full-start selection time falls back to the exact key, not the later receipt clock', async () => {
+    const f = await startWorld(); let clock = Date.now();
+    const now = spyOn(Date, 'now').mockImplementation(() => clock), original = f.host.session.synthetic.bind(f.host.session);
+    f.host.session.synthetic = async input => {
+      const result = await original(input);
+      f.manager.getSession('ses_root')!.pendingStart = null; // another read can clear memory while the write awaits
+      clock += 1000;
+      return result;
+    };
+    try {
+      await f.prepare(); const saved = durable(f)!;
+      expect(saved.selectionMs).toBe(Number(saved.key.split(':')[1]));
+      expect(saved.selectionMs).not.toBe(clock);
+    } finally { now.mockRestore(); await f.close(); }
   });
 });
