@@ -10,8 +10,9 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { copyFileSync, mkdirSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { initializeProjectDatabase } from '../../src/core/migrations.js';
-import { applyVecSchema, installProvenanceTriggers } from '../../src/core/schema.js';
+import { createHash } from 'node:crypto';
+import { initializeProjectDatabase, runMigrations } from '../../src/core/migrations.js';
+import { applyVecSchema, installProvenanceTriggers, VECTOR_PROVENANCE_MIGRATION_VERSION } from '../../src/core/schema.js';
 import { loadExtensions } from '../../src/core/database.js';
 import { prepareVectorRecoveryStartup } from '../../src/lifecycle/embedding-recovery-runtime.js';
 import { spaceFromAttribution, storeVector, meaningUsable, eligibleRowidsSql, eligibleCutSql, getEligibleVectors, POINT_FETCH_LIMIT,
@@ -679,5 +680,56 @@ describe('CP-106 coverage refuses uniqueness constraints its victim triggers do 
       cutEqualsJoin(a, `${collation}: column-collation-equal key`);
       expect(paths(a, 'vec_state_entries')).toEqual(['replayed']);
     }
+  });
+});
+
+/** CP-stm-106 final merge: the runtime companion to V-21's schema.ts pin (tests/static/embedding-module-ownership.test.ts).
+ * schema.ts interpolates the log table's DDL and calls installCoverageLogTriggers, but the 21 trigger definitions are
+ * generated in vector-coverage.ts, which no static pin reads. This pins what a database actually stores, so a change to
+ * them is deliberate (re-pin here, with its reason) rather than silent. */
+describe('CP-106 V-21 companion: the stored coverage-log schema is pinned (fresh and migration-18 paths)', () => {
+  // Pinned at the final merge from the G-PERF definitions (SAMS 145a2da); fresh and migration-18 paths give the same value.
+  const COVERAGE_SCHEMA_SHA256 = '84d8d2cd3ce4aa2346b07968704ed55b7de97205e6c4e53536792fdce71db82b';
+  // Same normalization as vector-coverage.ts `normalized`: the prune trigger is stored from CORE_DDL's IF NOT EXISTS form
+  // on one path and from the plain form on the other.
+  const norm = (sql: string) => sql.replace(/\bIF\s+NOT\s+EXISTS\s+/i, '').replace(/;\s*$/, '').replace(/\s+/g, ' ').trim();
+  const stored = (db: Database) => db.query<{ type: string; name: string; sql: string }, []>(
+    "SELECT type, name, sql FROM sqlite_master WHERE (type='trigger' AND name LIKE 'vcl_%') OR (type='table' AND name='vector_coverage_log') ORDER BY type, name").all();
+  const digest = (db: Database) => createHash('sha256')
+    .update(stored(db).map(r => `${r.type} ${r.name}\n${norm(r.sql)}`).join('\n\n'), 'utf8').digest('hex');
+  const shape = (db: Database) => {
+    const rows = stored(db);
+    return { tables: rows.filter(r => r.type === 'table').map(r => r.name), triggers: rows.filter(r => r.type === 'trigger').length };
+  };
+
+  test('a fresh database stores the log table and exactly the 21 pinned triggers', () => {
+    const { a } = fixture();
+    expect(shape(a)).toEqual({ tables: ['vector_coverage_log'], triggers: 21 });
+    expect(missingCoverageLogTriggers(a)).toEqual([]);
+    expect(digest(a)).toBe(COVERAGE_SCHEMA_SHA256);
+  });
+
+  test('migration 18 applied to a database without the log installs the same pinned schema', () => {
+    const { a } = fixture();
+    // A database whose migration 18 has not run: no log, no vcl_* triggers, slot 18 unstamped (dropping the table drops vcl_prune).
+    for (const { name } of a.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'vcl_%'").all()) {
+      a.exec(`DROP TRIGGER IF EXISTS ${name}`);
+    }
+    a.exec('DROP TABLE vector_coverage_log');
+    a.query('DELETE FROM schema_migrations WHERE version = ?').run(VECTOR_PROVENANCE_MIGRATION_VERSION);
+    expect(shape(a)).toEqual({ tables: [], triggers: 0 });
+    const run = runMigrations(a);
+    expect(run.success).toBe(true);
+    expect(run.applied).toEqual([VECTOR_PROVENANCE_MIGRATION_VERSION]);
+    expect(shape(a)).toEqual({ tables: ['vector_coverage_log'], triggers: 21 });
+    expect(digest(a)).toBe(COVERAGE_SCHEMA_SHA256);
+  });
+
+  test('CONTROL: the digest discriminates an altered trigger that keeps its name and count', () => {
+    const { a } = fixture();
+    expect(digest(a)).toBe(COVERAGE_SCHEMA_SHA256);
+    a.exec('DROP TRIGGER vcl_prune; CREATE TRIGGER vcl_prune AFTER INSERT ON vector_coverage_log WHEN NEW.seq % 2048 = 0 BEGIN DELETE FROM vector_coverage_log WHERE seq <= NEW.seq - 65536; END');
+    expect(shape(a)).toEqual({ tables: ['vector_coverage_log'], triggers: 21 });
+    expect(digest(a)).not.toBe(COVERAGE_SCHEMA_SHA256);
   });
 });

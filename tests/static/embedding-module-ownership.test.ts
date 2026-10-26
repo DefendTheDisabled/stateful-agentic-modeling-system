@@ -578,8 +578,12 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // vector_legacy_verdicts, vector_provenance) plus one index, the nine vp_* source triggers with
     // installProvenanceTriggers/assertProvenanceTriggers (reinstalled after every rebuild), migration 18's number,
     // name, predecessors and slot guard. Previous pin 41bfbe0a..
+    // Re-pinned at the CP-stm-106 final merge (G1 + G-PERF + idle): G-PERF adds the vector_coverage_log table to
+    // migration 18's DDL (COVERAGE_LOG_DDL, interpolated from vector-coverage.ts) and installProvenanceTriggers also
+    // installs its 21 vcl_* triggers. Their definitions live in vector-coverage.ts, outside this pin; the stored table
+    // and triggers are pinned at run time by tests/read/cp106-coverage-memo.test.ts 'V-21 companion'. Previous pin d64df8a6..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('d64df8a66409c6651ebf64d40791e31e27d2bab8c5cbb5e94362f6316e714f8b');
+      .toBe('52dc052b68f5d4c822c05fcdb932cbb87a209ba4adff542ff23fe97817533a62');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {
