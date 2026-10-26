@@ -1,5 +1,7 @@
-/** Type-only public subset: OpenCode f4570e46c9, packages/plugin/src/promise/plugin.ts
- * and packages/schema/src/location.ts. No runtime host import. Extend per phase. */
+/** Type-only public subset: OpenCode ede71dcb74679844b66af3467d59216a7fd7dbd5.
+ * Edited by: Partner-GPT 2026-10-25T23:17-05:00 — P3-0 repin; Promise session hooks,
+ * SessionInput.Messages and encoded schema/session-{message,inbox,event}.ts.
+ * No runtime host import. Opaque nested payloads below are deliberately not decoded here. */
 declare module '@sams/opencode-v2' {
   import type { z } from 'zod';
   export interface Registration { readonly dispose: () => Promise<void> }
@@ -19,18 +21,114 @@ declare module '@sams/opencode-v2' {
   }
   export interface Location { directory: string; workspaceID?: string; project: { id: string; directory: string; canonical: string } }
   export interface AgentListOutput { readonly location: { readonly directory: string }; readonly data: ReadonlyArray<{ readonly id: string }> }
-  /** Consumed subset of promise/session.ts and Session.Info; get returns no envelope. */
-  export interface SessionInfo { readonly id: string; readonly parentID?: string }
+  export interface ModelRef { readonly providerID: string; readonly id: string; readonly variant?: string }
+  export interface LocationRef { readonly directory: string; readonly workspaceID?: string }
+  export type ForkBoundary = { readonly type: 'before' | 'through'; readonly messageID: string };
+  /** Consumed Session.Info subset; Promise get returns the encoded Info, with no envelope. */
+  export interface SessionInfo {
+    readonly id: string; readonly parentID?: string; readonly agent?: string; readonly model?: ModelRef;
+    /** Promise get uses PublicSessionInfo: required directory, no workspaceID. */
+    readonly location: { readonly directory: string }; readonly fork?: { readonly sessionID: string; readonly boundary: ForkBoundary };
+    readonly revert?: { readonly messageID: string; readonly partID?: string; readonly snapshot?: string;
+      readonly files?: readonly unknown[]; readonly restoreFiles?: readonly string[]; readonly messagesOnly?: boolean };
+  }
+  export type MessageType = 'agent-switched' | 'model-switched' | 'location-switched' | 'user'
+    | 'synthetic' | 'system' | 'skill' | 'shell' | 'assistant' | 'compaction' | 'idle';
+  export interface MessagesInput {
+    sessionID: string; order?: 'asc' | 'desc'; limit?: number; type?: MessageType;
+    /** Exclusive insertion position, NOT a modification cursor; S9 returns no seq. */
+    afterSeq?: number;
+    cursor?: { id: string; direction: 'previous' | 'next' };
+  }
+  export interface EncodedMessageBase {
+    readonly id: string; readonly metadata?: Record<string, unknown>;
+    /** Promise output uses epoch milliseconds, not Date/Effect DateTime. No seq is returned. */
+    readonly time: { readonly created: number; readonly completed?: number; readonly streamed?: number };
+  }
+  export type EncodedAssistantContent =
+    | { readonly type: 'text'; readonly text: string; readonly native?: Record<string, unknown> }
+    | { readonly type: 'reasoning'; readonly text: string; readonly native?: Record<string, unknown>; readonly time?: { readonly created: number; readonly completed?: number } }
+    | { readonly type: 'tool'; readonly id: string; readonly name: string; readonly executed?: boolean;
+        readonly native?: Record<string, unknown>; readonly state: { readonly status: 'streaming' | 'running' | 'completed' | 'error'; readonly [key: string]: unknown };
+        readonly time: { readonly created: number; readonly ran?: number; readonly completed?: number } };
+  /** Current encoded row union. Nested schema values not yet consumed remain opaque; never v1 parts or SQL wrappers. */
+  export type EncodedSessionMessage = EncodedMessageBase & (
+    | { readonly type: 'user'; readonly text: string; readonly files?: readonly unknown[]; readonly agents?: readonly unknown[]; readonly skills?: readonly unknown[] }
+    | { readonly type: 'synthetic' | 'system'; readonly text: string; readonly description?: string }
+    | { readonly type: 'assistant'; readonly agent: string; readonly model: ModelRef; readonly content: readonly EncodedAssistantContent[];
+        readonly finish?: string; readonly error?: Record<string, unknown>; readonly native?: Record<string, unknown>; readonly [key: string]: unknown }
+    | { readonly type: 'compaction'; readonly status: 'running'; readonly reason: 'auto' | 'manual'; readonly summary: string;
+        readonly retry?: { readonly attempt: number; readonly at: number; readonly error: Record<string, unknown> } }
+    | { readonly type: 'compaction'; readonly status: 'completed'; readonly reason: 'auto' | 'manual'; readonly summary: string;
+        readonly model?: ModelRef; readonly native?: Record<string, unknown>; readonly cost?: number; readonly tokens?: unknown }
+    | { readonly type: 'compaction'; readonly status: 'failed'; readonly reason: 'auto' | 'manual'; readonly error: Record<string, unknown>;
+        readonly cost?: number; readonly tokens?: unknown }
+    | { readonly type: 'idle'; readonly outcome: 'succeeded' | 'failed' | 'interrupted'; readonly error?: Record<string, unknown> }
+    | { readonly type: 'agent-switched'; readonly agent: string; readonly previous?: string }
+    | { readonly type: 'model-switched'; readonly model: ModelRef; readonly previous?: ModelRef }
+    | { readonly type: 'location-switched'; readonly location: LocationRef; readonly projectID?: string; readonly subpath?: string; readonly previous?: unknown }
+    | { readonly type: 'skill'; readonly skill: string; readonly name: string; readonly text: string }
+    | { readonly type: 'shell'; readonly shellID: string; readonly command: string; readonly status: string; readonly exit?: number; readonly output?: unknown }
+  );
+  export interface StoredNotice { readonly producer: string; readonly key: string; readonly kind?: 'event' | 'context' }
+  export interface SyntheticInput {
+    sessionID: string; id?: string; text: string; description?: string; metadata?: Record<string, unknown>;
+    delivery?: 'steer' | 'queue'; resume?: boolean;
+  }
+  /** Promise synthetic unwraps the endpoint's sole data member. A waiting inbox item is NOT proof of a stored row. */
+  export interface SyntheticItem {
+    readonly id: string; readonly sessionID: string; readonly type: 'synthetic'; readonly delivery: 'steer' | 'queue';
+    readonly payload: { readonly text: string; readonly description?: string; readonly metadata?: Record<string, unknown> };
+    readonly time: { readonly created: number };
+  }
   /** ai/src/schema/messages.ts:23–31. System arrays contain parts, never strings. */
   export interface SystemPart {
     readonly type: 'text'; readonly text: string;
     readonly cache?: unknown; readonly metadata?: Record<string, unknown>;
   }
-  export interface ShapingRequest {
-    readonly sessionID: string; readonly agent: string;
-    system: SystemPart[]; tools: Record<string, unknown>;
+  export interface SessionRequest {
+    readonly sessionID: string; readonly model: ModelRef;
+    system: SystemPart[]; messages: unknown[]; tail?: unknown[]; options: Record<string, unknown>;
   }
+  export interface SessionContext extends SessionRequest {
+    readonly agent: string; tools: Record<string, unknown>;
+    readonly compaction?: { readonly auto: boolean; readonly buffer?: number; readonly ceiling?: number };
+    readonly assistantMessageID?: string; readonly apiModelID?: string;
+  }
+  export interface SessionCompactionSummary {
+    readonly kind: 'initial' | 'update'; instruction: string; accept: { lines: string[] } | 'text'; nudge?: string;
+  }
+  export interface SessionCompaction extends SessionContext {
+    result?: { summary: string; native?: Record<string, unknown>; metadata?: Record<string, unknown>; tokens?: unknown };
+    summary?: SessionCompactionSummary;
+  }
+  export interface SessionPrompt {
+    readonly sessionID: string; readonly messageID: string; prompt: { text: string; [key: string]: unknown };
+    metadata?: Record<string, unknown>; delivery: 'steer' | 'queue'; notices: Array<{ text: string; stored_notice: StoredNotice }>;
+  }
+  export interface SessionFork { readonly parentID: string; readonly sessionID: string; readonly rows: ReadonlyArray<readonly [string, string]> }
+  export interface SessionTextCompleted {
+    readonly sessionID: string; readonly agent: string; readonly model: ModelRef;
+    readonly assistantMessageID: string; readonly ordinal: number; text: string;
+  }
+  export interface SessionHooks {
+    context: SessionContext; compaction: SessionCompaction; generate: SessionContext; prompt: SessionPrompt;
+    fork: SessionFork; 'text.completed': SessionTextCompleted;
+  }
+  /** Minimum input accepted by older P1/P2 unit fixtures; NOT the native hook signature. */
+  export type ShapingRequest = Pick<SessionContext, 'sessionID' | 'agent' | 'system' | 'tools'>
+    & Partial<Omit<SessionContext, 'sessionID' | 'agent' | 'system' | 'tools'>>;
   export type ShapingKind = 'context' | 'compaction' | 'generate';
+  export interface EventEnvelope<Type extends string, Data> {
+    readonly id: string; readonly type: Type; readonly created: number; readonly data: Data;
+    readonly location?: LocationRef; readonly metadata?: Record<string, unknown>;
+    readonly durable: { readonly aggregateID: string; readonly seq: number; readonly version: number };
+  }
+  export type SessionEvent =
+    | EventEnvelope<'session.created', { sessionID: string; projectID: string; location: LocationRef; slug: string; version: string; parentID?: string; agent?: string; model?: ModelRef; [key: string]: unknown }>
+    | EventEnvelope<'session.compaction.ended', { sessionID: string; reason: 'auto' | 'manual'; text: string; model?: ModelRef; native?: Record<string, unknown>; [key: string]: unknown }>
+    | EventEnvelope<'session.revert.committed', { sessionID: string; to: string }>
+    | EventEnvelope<'session.forked', { sessionID: string; parentID: string; boundary: ForkBoundary; [key: string]: unknown }>;
   export interface Context {
     readonly location: Location;
     readonly app: { name: string; version: string; channel: string };
@@ -41,7 +139,11 @@ declare module '@sams/opencode-v2' {
     readonly agent: { list: () => Promise<AgentListOutput> };
     readonly session: {
       get: (input: { sessionID: string }) => Promise<SessionInfo>;
-      hook: (name: ShapingKind, callback: (event: ShapingRequest) => void | Promise<void>) => Promise<Registration>;
+      messages?: (input: MessagesInput) => Promise<ReadonlyArray<EncodedSessionMessage>>;
+      rebaselineInstructions?: (input: { sessionID: string }) => Promise<void>;
+      synthetic: (input: SyntheticInput) => Promise<SyntheticItem>;
+      hook: <Name extends keyof SessionHooks>(name: Name, callback: (event: SessionHooks[Name]) => void | Promise<void>,
+        options?: SessionHooks[Name] extends { readonly model: unknown } ? { readonly providerID?: string } : never) => Promise<Registration>;
     };
   }
   export type Cleanup = () => Promise<void> | void;

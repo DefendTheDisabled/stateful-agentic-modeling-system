@@ -1,32 +1,126 @@
-import type { Context, Cleanup, ToolInfo, ToolContext, PermissionInput, ShapingKind, ShapingRequest, SessionInfo } from '@sams/opencode-v2';
+import type { Context, Cleanup, ToolInfo, ToolContext, PermissionInput, ShapingKind, ShapingRequest, SessionInfo,
+  SessionHooks, MessagesInput, EncodedSessionMessage, SyntheticInput, SyntheticItem, SessionEvent, StoredNotice } from '@sams/opencode-v2';
 
-/** Consumed P1/P2 subset. Native response envelopes match their pinned domains. */
+/** ede71dcb74 Promise subset. Sequence positions are private, never part of S9 output.
+ * This is a controllable fixture, not Core's complete decoder, scheduler or durable event log. */
 export function fakeHost(directory: string, canonical = directory) {
   let disposer: Cleanup | undefined;
   const tools = new Map<string, ToolInfo>();
   const assertions: PermissionInput[] = [];
   const permissionHooks: Array<(evaluation: { effect: 'allow' | 'ask' | 'deny' }) => void> = [];
-  const hooks = new Map<ShapingKind, Array<(event: ShapingRequest) => void | Promise<void>>>();
-  const sessions = new Map<string, SessionInfo>();
+  const hooks = new Map<keyof SessionHooks, Array<(event: ShapingRequest) => void | Promise<void>>>();
+  const sessions = new Map<string, Omit<SessionInfo, 'location'> & { location?: { directory: string } }>();
+  const messageRows = new Map<string, Array<{ seq: number; message: EncodedSessionMessage }>>();
+  const messageFailures = new Map<string, Error>();
+  const waiting = new Map<string, SyntheticItem[]>();
+  const subscribers = new Set<{ queue: SessionEvent[]; wake?: () => void }>();
+  let nextID = 0;
+  // Effect4 runPromise preserves these tagged Error objects (p3-0/error-shapes.json).
+  // Match the observable tag/fields/message, not Core's concrete class identity.
+  const sessionError = (tag: string, sessionID: string, detail: { messageID?: string; inputID?: string } = {}) => {
+    const message = tag === 'Session.MessageDecodeError' ? `Failed to decode message ${detail.messageID} in session ${sessionID}` : '';
+    const error = Object.assign(new Error(message), { _tag: tag, sessionID, ...detail });
+    Object.defineProperty(error, 'name', { value: tag });
+    return error;
+  };
+  const requireSession = (sessionID: string) => {
+    const value = sessions.get(sessionID);
+    if (!value) throw sessionError('Session.NotFoundError', sessionID);
+    return value;
+  };
+  const marker = (value: unknown, writing = false): StoredNotice | undefined => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+    const v = value as Record<string, unknown>, kind = writing && v.kind === undefined ? 'event' : v.kind;
+    if (typeof v.producer !== 'string' || !v.producer.length || typeof v.key !== 'string' || !v.key.length
+      || (kind !== 'context' && kind !== 'event')) return;
+    return { producer: v.producer, key: v.key, kind };
+  };
   const host = {
     location: { directory, project: { id: 'fixture-project', directory: canonical, canonical } },
-    app: { name: 'opencode', version: 'f4570e46c9', channel: 'test' },
+    app: { name: 'opencode', version: 'ede71dcb74', channel: 'test' },
     options: {}, generationCalls: 0, subscriptions: 0,
-    tools, assertions, hooks, sessions, agents: [] as Array<{ id: string }>, rosterCalls: 0,
+    tools, assertions, hooks, sessions, messageRows, messageFailures, waiting,
+    agents: [] as Array<{ id: string }>, rosterCalls: 0, wakes: 0,
     agent: { async list() { host.rosterCalls++; return { location: { directory }, data: host.agents }; } },
     session: {
       async get({ sessionID }: { sessionID: string }): Promise<SessionInfo> {
-        const session = sessions.get(sessionID);
-        if (!session) throw new Error(`Session not found: ${sessionID}`);
-        return session;
+        const value = requireSession(sessionID);
+        return structuredClone({ ...value, location: { directory: value.location?.directory ?? directory } });
       },
-      async hook(name: ShapingKind, callback: (event: ShapingRequest) => void | Promise<void>) {
+      async messages(input: MessagesInput): Promise<ReadonlyArray<EncodedSessionMessage>> {
+        requireSession(input.sessionID);
+        const failure = messageFailures.get(input.sessionID);
+        if (failure) throw failure;
+        const all = messageRows.get(input.sessionID) ?? [];
+        const anchor = input.cursor && all.find(row => row.message.id === input.cursor!.id);
+        if (input.cursor && !anchor) return [];
+        const previous = input.cursor?.direction === 'previous';
+        const ascending = (input.order ?? 'desc') === 'asc';
+        const queryAscending = previous ? !ascending : ascending;
+        let rows = all.filter(row => (!anchor || (queryAscending ? row.seq > anchor.seq : row.seq < anchor.seq))
+          && (input.afterSeq === undefined || row.seq > input.afterSeq)
+          && (input.type === undefined || row.message.type === input.type))
+          .sort((a, b) => queryAscending ? a.seq - b.seq : b.seq - a.seq);
+        if (input.limit !== undefined && input.limit >= 0) rows = rows.slice(0, input.limit);
+        if (previous) rows.reverse();
+        // A corrupt selected row fails the entire call, never returns a partial page.
+        for (const { message } of rows) if (!message.id.startsWith('msg_') || typeof message.time?.created !== 'number') {
+          throw sessionError('Session.MessageDecodeError', input.sessionID, { messageID: message.id });
+        }
+        return structuredClone(rows.map(row => row.message));
+      },
+      async synthetic(input: SyntheticInput): Promise<SyntheticItem> {
+        requireSession(input.sessionID);
+        const inputID = input.id ?? `msg_fixture_${++nextID}`;
+        const marked = input.metadata?.stored_notice !== undefined;
+        const notice = marker(input.metadata?.stored_notice, true);
+        if (marked && !notice) throw sessionError('Session.SyntheticConflictError', input.sessionID, { inputID });
+        const pending = waiting.get(input.sessionID) ?? [];
+        const same = (metadata?: Record<string, unknown>) => {
+          const existing = marker(metadata?.stored_notice);
+          return notice && existing?.producer === notice.producer && existing.key === notice.key;
+        };
+        const existing = notice && pending.find(item => same(item.payload.metadata));
+        if (existing) return structuredClone(existing);
+        const stored = notice && (messageRows.get(input.sessionID) ?? []).find(row => row.message.type === 'synthetic' && same(row.message.metadata));
+        if (stored && stored.message.type === 'synthetic') return structuredClone({ id: stored.message.id, sessionID: input.sessionID,
+          type: 'synthetic', delivery: 'steer', payload: { text: stored.message.text,
+            ...(stored.message.description === undefined ? {} : { description: stored.message.description }),
+            ...(stored.message.metadata === undefined ? {} : { metadata: stored.message.metadata }) }, time: stored.message.time });
+        if (notice && (pending.some(item => item.id === inputID) || (messageRows.get(input.sessionID) ?? []).some(row => row.message.id === inputID))) {
+          throw sessionError('Session.SyntheticConflictError', input.sessionID, { inputID });
+        }
+        const item: SyntheticItem = { id: inputID, sessionID: input.sessionID,
+          type: 'synthetic', delivery: notice ? 'steer' : input.delivery ?? 'steer', time: { created: Date.now() },
+          payload: { text: input.text, ...(input.description === undefined ? {} : { description: input.description }),
+            ...(input.metadata === undefined ? {} : { metadata: notice ? { ...input.metadata, stored_notice: notice } : input.metadata }) } };
+        pending.push(item); waiting.set(input.sessionID, pending);
+        if (!notice && input.resume !== false && !requireSession(input.sessionID).revert) host.wakes++;
+        return structuredClone(item); // bare encoded inbox item, not {data} and not a stored row
+      },
+      async hook<Name extends keyof SessionHooks>(name: Name, callback: (event: SessionHooks[Name]) => void | Promise<void>,
+        _options?: SessionHooks[Name] extends { readonly model: unknown } ? { readonly providerID?: string } : never) {
         const callbacks = hooks.get(name) ?? [];
-        hooks.set(name, callbacks); callbacks.push(callback);
-        return { dispose: async () => { const index = callbacks.indexOf(callback); if (index >= 0) callbacks.splice(index, 1); } };
+        const erased = callback as unknown as (event: ShapingRequest) => void | Promise<void>;
+        hooks.set(name, callbacks); callbacks.push(erased);
+        return { dispose: async () => { const index = callbacks.indexOf(erased); if (index >= 0) callbacks.splice(index, 1); } };
       },
     },
+    /** Explicit boundary control; admission alone never populates S9. */
+    promoteSynthetics(sessionID: string) {
+      const rows = messageRows.get(sessionID) ?? [];
+      for (const item of waiting.get(sessionID) ?? []) rows.push({ seq: Math.max(-1, ...rows.map(row => row.seq)) + 1,
+        message: { id: item.id, type: 'synthetic', time: item.time, ...item.payload } });
+      messageRows.set(sessionID, rows); waiting.set(sessionID, []);
+    },
+    async dispatch<Name extends keyof SessionHooks>(name: Name, event: SessionHooks[Name]) {
+      for (const callback of hooks.get(name) ?? []) await callback(event as unknown as ShapingRequest);
+      return event;
+    },
     async request(kind: ShapingKind, event: ShapingRequest) {
+      // Native required fields; old P1/P2 fixture callers supply only their consumed minimum.
+      Object.assign(event, { model: event.model ?? { providerID: 'fixture', id: 'fake' }, messages: event.messages ?? [],
+        tail: event.tail ?? [], options: event.options ?? {} });
       for (const callback of hooks.get(kind) ?? []) await callback(event);
       // The real host validates structured SystemParts after hooks, outside their catch.
       // A permissive fake here would turn invalid plugin output into a false green.
@@ -76,15 +170,24 @@ export function fakeHost(directory: string, canonical = directory) {
       return disposer(); // idle eviction does not import or set up another generation
     },
     event: {
+      emit(event: SessionEvent) {
+        for (const subscriber of subscribers) { subscriber.queue.push(structuredClone(event)); subscriber.wake?.(); }
+      },
       subscribe({ signal }: { signal?: AbortSignal } = {}): AsyncIterable<unknown> {
         return {
           async *[Symbol.asyncIterator]() {
             host.subscriptions++;
+            const subscriber: { queue: SessionEvent[]; wake?: () => void } = { queue: [] };
+            subscribers.add(subscriber);
             try {
-              if (!signal?.aborted) await new Promise<void>(resolve => {
-                signal?.addEventListener('abort', () => resolve(), { once: true });
-              });
-            } finally { host.subscriptions--; }
+              while (!signal?.aborted) {
+                if (subscriber.queue.length) { yield subscriber.queue.shift()!; continue; }
+                await new Promise<void>(resolve => {
+                  const wake = () => { signal?.removeEventListener('abort', wake); subscriber.wake = undefined; resolve(); };
+                  subscriber.wake = wake; signal?.addEventListener('abort', wake, { once: true });
+                });
+              }
+            } finally { subscribers.delete(subscriber); host.subscriptions--; }
           },
         };
       },
