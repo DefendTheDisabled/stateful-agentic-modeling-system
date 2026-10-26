@@ -334,10 +334,12 @@ export function getEligibleVector(db: Database, table: VectorTable, rowid: numbe
 }
 
 /** Largest requested-rowid list fetched by vec0 point lookups (duplicate checks, merge coherence); larger lists,
- * such as a start's whole ranking universe, keep the single scan. Both forms return the same vectors. */
+ * such as a start's whole ranking universe, keep the single scan. Both forms return the same rowids and vectors; the scan
+ * yields them in the eligible list's order (grouped by provenance space), the point form in rowid order. */
 export const POINT_FETCH_LIMIT = 64;
 
-/** Resolve eligibility once per reader call, in the same snapshot as every physical fetch. */
+/** Resolve eligibility once per reader call, in the same snapshot as every physical fetch. The map's iteration order is
+ * not part of the result: every caller reads it by rowid in its own order. */
 export function getEligibleVectors(db: Database, table: VectorTable, rowids: readonly number[],
   querySpace?: VectorSpace | string | null, mode?: VectorMode): Map<number, Float32Array> {
   const result = new Map<number, Float32Array>();
@@ -354,7 +356,7 @@ export function getEligibleVectors(db: Database, table: VectorTable, rowids: rea
     let rows: { rowid: number; embedding: Uint8Array }[];
     if (storage.kind !== 'blob' && rowids.length <= POINT_FETCH_LIMIT) {
       // vec0 answers `rowid = ?` by direct lookup but scans the whole table for `rowid IN (subquery)` outside a
-      // KNN. Resolve eligibility on ordinary tables first, then fetch only those vectors, in rowid order as the scan.
+      // KNN. Resolve eligibility on ordinary tables first, then fetch only those vectors.
       const ids = db.query<{ vec_rowid: number }, SQLQueryBindings[]>(eligible.sql).all(...eligible.params as SQLQueryBindings[])
         .map(row => row.vec_rowid).sort((a, b) => a - b);
       const fetch = db.query<{ rowid: number; embedding: Uint8Array }, [number]>(`

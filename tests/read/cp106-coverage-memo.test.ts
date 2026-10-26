@@ -390,7 +390,7 @@ describe('CP-106 per-row currentness equals the materialised current set', () =>
 });
 
 describe('CP-106 small-list vector fetch', () => {
-  test('point lookups return exactly the scan form: same rowids, order and bytes, ineligible rows excluded', () => {
+  test('point lookups return exactly the scan form\'s rowids and bytes, ineligible rows excluded', () => {
     const { a } = fixture();
     const rows = Array.from({ length: 12 }, () => state(a));
     a.query("UPDATE state_entries SET embedding_status='pending' WHERE id=?").run(rows[3]!);
@@ -402,7 +402,9 @@ describe('CP-106 small-list vector fetch', () => {
     const eligible = eligibleRowidsSql(a, 'vec_state_entries', SPACE, 'SELECT value FROM json_each(?)', [JSON.stringify(requested)]);
     const scan = a.query<{ rowid: number; embedding: Uint8Array }, any[]>(`SELECT rowid, content_embedding AS embedding FROM vec_state_entries
       WHERE rowid IN (${eligible.sql})`).all(...eligible.params);
-    expect([...point.keys()]).toEqual(scan.map(r => r.rowid));
+    // Callers read the map by rowid; its iteration order is not part of the result. (The scan follows the eligible list's
+    // order, which groups rows by provenance space; the point form is in rowid order.)
+    expect([...point.keys()].sort((x, y) => x - y)).toEqual(scan.map(r => r.rowid).sort((x, y) => x - y));
     for (const r of scan) { const v = point.get(r.rowid)!; expect(Buffer.from(v.buffer, v.byteOffset, v.byteLength).equals(Buffer.from(r.embedding))).toBe(true); }
     expect([...point.keys()].sort((x, y) => x - y)).toEqual(rows.filter((_, i) => ![3, 5, 7].includes(i)).sort((x, y) => x - y));
   });

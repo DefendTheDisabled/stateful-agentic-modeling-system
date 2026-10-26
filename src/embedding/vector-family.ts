@@ -149,8 +149,10 @@ for (const id of Object.keys(VECTOR_SOURCES) as (keyof typeof VECTOR_SOURCES)[])
     id, storage: { table: id, rowid: 'rowid', vector: source.vector }, sourceTables: [source.table],
     sourceRowidsSql: `SELECT id AS rowid,embedding_status AS status FROM ${source.table}`,
     currentRowidsSql: `SELECT id AS rowid FROM ${source.table} WHERE embedding_status='complete'`,
+    // A scalar subquery, not EXISTS: SQLite can flatten EXISTS into a join whose Bloom filter scans the whole source
+    // table even for a 17-row duplicate-check list. id is the primary key, so at most one row answers.
     currentPredicateSql: (rowidExpr: string) =>
-      `EXISTS (SELECT 1 FROM ${source.table} cur WHERE cur.id=${rowidExpr} AND cur.embedding_status='complete')`,
+      `(SELECT cur.embedding_status FROM ${source.table} cur WHERE cur.id=${rowidExpr})='complete'`,
     statusCountsSql: `SELECT embedding_status AS status,count(*) AS count FROM ${source.table} GROUP BY embedding_status`,
     readSource(db, rowid) {
       if (id === 'vec_session_messages') {
