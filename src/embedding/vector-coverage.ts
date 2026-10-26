@@ -53,13 +53,24 @@ ${PRUNE_TRIGGER_SQL.replace('CREATE TRIGGER', 'CREATE TRIGGER IF NOT EXISTS')};`
 
 const quoted = (name: string) => `"${name.replaceAll('"', '""')}"`;
 /** Uniqueness constraints of `table` besides its rowid, as column lists: with the rowid, the only ways a REPLACE
- * conflict deletes a row. Null when a key column is an expression, whose conflicts cannot be named in SQL here. */
+ * conflict deletes a row. The victim triggers match a constraint by plain column equality, so only constraints that
+ * equality models exactly or over-approximates are admitted. Fail closed (null: the families that read this table
+ * use the reference computation, before and after any reinstall) on any unique index that:
+ * - has a WHERE clause: a write that only changes its predicate can delete a row without assigning a key column;
+ * - compares a key with a collation other than BINARY: BINARY-equal keys are equal under every column collation, so
+ *   column equality finds a BINARY index's victims (perhaps more), but under e.g. a NOCASE index it can miss them;
+ * - has a key that is an expression, the rowid, or a generated column (no plain NEW value to compare).
+ * Other unique-index features cannot delete rows on REPLACE beyond these keys. */
 function uniqueKeys(db: Database, table: string): string[][] | null {
   const keys: string[][] = [];
-  for (const index of db.query<{ name: string; unique: number }, [string]>('SELECT name, "unique" FROM pragma_index_list(?) ORDER BY name').all(table)) {
+  const generated = new Set(db.query<{ name: string }, [string]>('SELECT name FROM pragma_table_xinfo(?) WHERE hidden IN (2, 3)').all(table).map(c => c.name));
+  for (const index of db.query<{ name: string; unique: number; partial: number }, [string]>(
+    'SELECT name, "unique", partial FROM pragma_index_list(?) ORDER BY name').all(table)) {
     if (!index.unique) continue;
-    const columns = db.query<{ name: string | null }, [string]>('SELECT name FROM pragma_index_info(?) ORDER BY seqno').all(index.name);
-    if (!columns.length || columns.some(c => !c.name)) return null;
+    if (index.partial) return null;
+    const columns = db.query<{ cid: number; name: string | null; coll: string | null }, [string]>(
+      'SELECT cid, name, coll FROM pragma_index_xinfo(?) WHERE key = 1 ORDER BY seqno').all(index.name);
+    if (!columns.length || columns.some(c => c.cid < 0 || !c.name || generated.has(c.name) || (c.coll ?? '').toUpperCase() !== 'BINARY')) return null;
     keys.push(columns.map(c => c.name!));
   }
   return keys;
@@ -84,7 +95,8 @@ function rowidNames(db: Database, table: string): string[] {
  *   row that is not deleted (no conflict, OR IGNORE) only refreshes it.
  * - Foreign-key cascades fire the child's DELETE / UPDATE triggers (with recursive_triggers OFF too).
  * The definitions follow the live schema's uniqueness constraints; a later constraint changes them, and a mismatch makes
- * the affected families use the reference computation until the next install. */
+ * the affected families use the reference computation until the next install. A constraint the victim triggers cannot
+ * model (see uniqueKeys) keeps those families there after reinstall too. */
 export function coverageLogTriggerDefinitions(db: Database): TriggerDefinition[] {
   const log = (rows: string) => `INSERT INTO vector_coverage_log(vec_table,vec_rowid) ${rows};`;
   const columns = (names: string[]) => [...new Set(names)].map(quoted).join(',');
@@ -221,7 +233,7 @@ function supported(db: Database, table: string): boolean {
   try {
     const family = vectorFamily(table);
     ok = !!family && table in VECTOR_SOURCES && (family.storage.kind ?? 'vec0') === 'vec0' && !family.storage.binding
-      // Every uniqueness constraint of the inputs can be named in a victim trigger (no expression keys).
+      // Every uniqueness constraint of the inputs is one the victim triggers model (uniqueKeys fails closed otherwise).
       && uniqueKeys(db, 'vector_provenance') !== null && uniqueKeys(db, family.sourceTables[0]!) !== null
       // The prune, provenance and this family's source triggers, each exactly as defined; another family's missing
       // trigger does not matter.

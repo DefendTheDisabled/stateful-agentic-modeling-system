@@ -16,7 +16,7 @@ import { loadExtensions } from '../../src/core/database.js';
 import { prepareVectorRecoveryStartup } from '../../src/lifecycle/embedding-recovery-runtime.js';
 import { spaceFromAttribution, storeVector, meaningUsable, eligibleRowidsSql, eligibleCutSql, getEligibleVectors, POINT_FETCH_LIMIT,
   legacySpaceForBinding, registerVectorSpace } from '../../src/embedding/vector-space.js';
-import { coverage, coverageLogTriggerDefinitions, missingCoverageLogTriggers, observeCoverage, referenceCoverageCounts,
+import { coverage, coverageLogTriggerDefinitions, installCoverageLogTriggers, missingCoverageLogTriggers, observeCoverage, referenceCoverageCounts,
   INELIGIBLE_LIST_LIMIT } from '../../src/embedding/vector-coverage.js';
 import { sourcedVectorRowidsSql, vectorFamily } from '../../src/embedding/vector-family.js';
 import { certifyTestSessions } from '../session/session-test-helpers.js';
@@ -536,5 +536,83 @@ describe('CP-106 coverage log sees every row change: REPLACE victims, rowid alia
       expect(a.query<{ n: number }, []>('SELECT count(*) AS n FROM vector_coverage_log').get()!.n).toBeLessThanOrEqual(66_559);
       expectExact(a, 'after restore');
     }
+  });
+});
+
+describe('CP-106 coverage refuses uniqueness constraints its victim triggers do not model (cross-family M3)', () => {
+  const pragmas = (db: Database) => { db.exec('PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=OFF'); return db; };
+  /** Counts only (both the verdict and the maintained call) against the reference, whichever path answers. */
+  const expectCounts = (db: Database, label: string) => {
+    for (const table of TABLES) {
+      const ref = reference(db, table), verdict = meaningUsable(db, table, SPACE), got = maintained(db, table);
+      expect({ label, table, verdict: [verdict.total, verdict.eligible], maintained: [got.total, got.eligible] })
+        .toEqual({ label, table, verdict: [ref.total, ref.eligible], maintained: [ref.total, ref.eligible] });
+    }
+  };
+  const paths = (db: Database, table: string) => { watch(); maintained(db, table); return events.filter(e => e.table === table).map(e => e.event); };
+  const cutEqualsJoin = (db: Database, label: string) => {
+    db.exec('BEGIN');
+    try {
+      const scope = 'SELECT x.id FROM state_entries x', run = (cut: { sql: string; params: unknown[] }) =>
+        db.query<{ rowid: number }, any[]>(`SELECT rowid FROM vec_state_entries WHERE content_embedding MATCH ? AND rowid IN (${cut.sql}) AND k = 50 ORDER BY distance`)
+          .all(unit(3), ...cut.params).map(r => r.rowid);
+      expect({ label, rows: run(eligibleCutSql(db, 'vec_state_entries', SPACE, scope)) })
+        .toEqual({ label, rows: run(eligibleRowidsSql(db, 'vec_state_entries', SPACE, scope)) });
+    } finally { db.exec('COMMIT'); }
+  };
+
+  test('a NOCASE unique index on provenance (vec_table,vec_rowid): reference path; the BINARY duplicate keeps the fast path', () => {
+    for (const collation of ['BINARY', 'NOCASE'] as const) {
+      const { a } = fixture(); pragmas(a);
+      state(a); expectExact(a, `${collation}: initial`);
+      a.exec(`CREATE UNIQUE INDEX probe_provenance_${collation} ON vector_provenance(vec_table COLLATE ${collation},vec_rowid)`);
+      installCoverageLogTriggers(a);
+      expect(missingCoverageLogTriggers(a)).toEqual([]);
+      maintained(a, 'vec_state_entries');
+      // The reviewer's probe: under NOCASE, the upper-cased replacement deletes the lower-case row, a different key.
+      a.exec(`INSERT OR REPLACE INTO vector_provenance(vec_table,vec_rowid,space_id,execution_binding,embedding_path,input_sha256,basis)
+        SELECT upper(vec_table),vec_rowid,space_id,execution_binding,embedding_path,input_sha256,basis FROM vector_provenance WHERE vec_table='vec_state_entries'`);
+      expectExact(a, `${collation}: upper-case provenance REPLACE`, collation === 'NOCASE' ? TABLES : []);
+      cutEqualsJoin(a, `${collation}: upper-case provenance REPLACE`);
+      expect(paths(a, 'vec_state_entries')).toEqual([collation === 'NOCASE' ? 'reference' : 'replayed']);
+    }
+  });
+
+  test('a NOCASE unique index on state_entries.entry_id: reference path after reinstall; the BINARY index keeps the fast path', () => {
+    for (const collation of ['BINARY', 'NOCASE'] as const) {
+      const { a } = fixture(); pragmas(a);
+      const id = state(a);
+      const entry = a.query<{ entry_id: string }, [number]>('SELECT entry_id FROM state_entries WHERE id=?').get(id)!.entry_id;
+      a.exec(`CREATE UNIQUE INDEX probe_entry_${collation} ON state_entries(entry_id COLLATE ${collation})`);
+      installCoverageLogTriggers(a);
+      expect(missingCoverageLogTriggers(a)).toEqual([]);
+      maintained(a, 'vec_state_entries');
+      a.query(`INSERT OR REPLACE INTO state_entries(entry_id,type,content,actor_type,embedding_status) VALUES (?,'observation','text','agent','complete')`)
+        .run(entry.toUpperCase());
+      if (collation === 'NOCASE') expect(a.query('SELECT 1 FROM state_entries WHERE id=?').get(id)).toBeNull();
+      expectExact(a, `${collation}: case-variant entry_id REPLACE`, collation === 'NOCASE' ? ['vec_state_entries'] : []);
+      cutEqualsJoin(a, `${collation}: case-variant entry_id REPLACE`);
+      expect(paths(a, 'vec_state_entries')).toEqual([collation === 'NOCASE' ? 'reference' : 'replayed']);
+    }
+  });
+
+  test('a partial unique index: a predicate-only update that deletes a row is counted exactly (reference path after reinstall)', () => {
+    const { a } = fixture(); pragmas(a);
+    const [x, y] = [state(a), state(a)];
+    a.query('UPDATE state_entries SET confidence=0.1 WHERE id=?').run(x);
+    a.exec('CREATE UNIQUE INDEX probe_partial_title ON state_entries(title) WHERE confidence>=0.5');
+    installCoverageLogTriggers(a);
+    expect(missingCoverageLogTriggers(a)).toEqual([]);
+    expectCounts(a, 'partial index installed');
+    a.query('UPDATE OR REPLACE state_entries SET confidence=0.2 WHERE id=?').run(x); // control: predicate still false
+    expectCounts(a, 'predicate still false');
+    a.query('UPDATE OR REPLACE state_entries SET confidence=0.9 WHERE id=?').run(x); // predicate true: y is the victim
+    expect(a.query('SELECT 1 FROM state_entries WHERE id=?').get(y)).toBeNull();
+    expectCounts(a, 'predicate became true and deleted another row');
+    cutEqualsJoin(a, 'predicate became true');
+    expect(paths(a, 'vec_state_entries')).toEqual(['reference']);
+    // Dropping the index returns the family to the maintained path.
+    a.exec('DROP INDEX probe_partial_title');
+    expect(paths(a, 'vec_state_entries')).toEqual(['built']);
   });
 });
