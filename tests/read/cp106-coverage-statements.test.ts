@@ -5,7 +5,10 @@
  * after the search the other project's sams.db could not be renamed (Windows EBUSY; temporary-connection-lifecycle).
  * - every statement the coverage module prepares is finalized before its call returns, on each path (build, replay,
  *   reference, a failing read) and for each exported entry point;
- * - on Windows, a per-call connection whose statement cache is already full releases its file once closed.
+ * - on Windows, a per-call connection whose statement cache is already full releases its file once closed;
+ * - a per-call search lease (openSearchProject) finalizes every statement prepared on it when it closes, so a remote
+ *   search whose route prepares more than 20 distinct texts (meaning arm, word coverage, filter, presentation) also
+ *   leaves the other project's file renamable.
  */
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { Database, type Statement } from 'bun:sqlite';
@@ -17,6 +20,13 @@ import { loadExtensions } from '../../src/core/database.js';
 import { spaceFromAttribution, storeVector, eligibleRowidsSql } from '../../src/embedding/vector-space.js';
 import { coverage, coverageLogTriggerDefinitions, installCoverageLogTriggers, missingCoverageLogTriggers, observeCoverage,
   referenceCoverageCounts } from '../../src/embedding/vector-coverage.js';
+import { openSearchProject, type SearchProject } from '../../src/core/search-scope.js';
+import { installSearchCoverage } from '../../src/core/search-coverage-schema.js';
+import { hybridSearch } from '../../src/read/search.js';
+import type { EmbeddingProvider } from '../../src/types.js';
+import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
+import { fixture as homeFixture, federationFixture, seed as seedEntry, vector, UUID, OTHER, meta } from '../fixtures/cp084.js';
+import { attestTestVectors, TEST_VECTOR_ATTRIBUTION } from '../fixtures/cp106-vectors.js';
 import { certifyTestSessions } from '../session/session-test-helpers.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
@@ -197,5 +207,63 @@ describe('Windows: a per-call connection releases its file after coverage', () =
     expect(failure).toMatchObject({ code: 'EBUSY' });
     leaked.finalize();
     expect(() => renameAndRestore(path)).not.toThrow();
+  });
+});
+
+describe('per-call search leases finalize every statement prepared on them when they close', () => {
+  function renameAndRestore(path: string): void { renameSync(path, `${path}.moved`); renameSync(`${path}.moved`, path); }
+  /** A lease on a fixture file that 25 distinct query texts, a direct prepare and a transaction have used. */
+  function usedLease(): { path: string; db: Database; recorded: Statement[] } {
+    const { path, a } = fixture();
+    a.close(); Bun.gc(true);
+    const recorded: Statement[] = [], original = Database.prototype.prepare;
+    const spy = spyOn(Database.prototype, 'prepare').mockImplementation(function (this: Database, ...args: any[]) {
+      const statement = (original as any).apply(this, args) as Statement;
+      if (this.filename === path) recorded.push(statement);
+      return statement;
+    } as any);
+    try {
+      const lease = openSearchProject({ path: join(path, '..'), db_relative: 'sams.db' } as SearchProject)!;
+      for (let i = 0; i < 25; i++) lease.db.query(`SELECT ${i} AS n FROM state_entries LIMIT 1`).all();
+      lease.db.prepare('SELECT count(*) AS n FROM project_files').get();
+      lease.db.transaction(() => lease.db.query('SELECT 1 AS one').get())();
+      return { path, db: lease.db, recorded };
+    } finally { spy.mockRestore(); }
+  }
+  test('every recorded statement is finalized by close (any platform)', () => {
+    const { db, recorded } = usedLease();
+    expect(recorded.length).toBeGreaterThan(20);
+    db.close();
+    expect(recorded.filter(s => !(s as any).isFinalized).length).toBe(0);
+  });
+  windows('the closed lease leaves its file renamable without garbage collection', () => {
+    const { path, db } = usedLease();
+    db.close();
+    expect(() => renameAndRestore(path)).not.toThrow();
+  });
+  windows('remote semantic state search with word coverage, a type filter and presentation releases the other file', async () => {
+    const local = homeFixture().db, fed = federationFixture(), remote = fed.project('other', OTHER);
+    try {
+      meta(remote.db, 'session_counter', '100');
+      seedEntry(remote.db, 1, { entry_id: `${OTHER}:1`, content: 'lease route original', type: 'observation' });
+      const row = remote.db.query<{ id: number }, [string]>('SELECT id FROM state_entries WHERE entry_id = ?').get(`${OTHER}:1`)!;
+      remote.db.run("UPDATE state_entries SET embedding_status='complete' WHERE id=?", [row.id]);
+      remote.db.run('INSERT INTO vec_state_entries(rowid,content_embedding) VALUES (?,?)', [row.id, vector()]);
+      attestTestVectors(remote.db, 'vec_state_entries', [row.id]);
+      installSearchCoverage(remote.db);
+      remote.db.close(); Bun.gc(true);
+      renameAndRestore(remote.dbPath); // positive control: setup holds nothing
+      const stub: EmbeddingProvider = { dimensions: 768, modelId: EMBEDDING_MODEL_ID,
+        async embedDocument() { throw new Error('unused'); }, async embedQuery() { return vector(); },
+        async embedQueryAttributed(text: string) {
+          return { vector: await this.embedQuery(text), binding: TEST_VECTOR_ATTRIBUTION.binding, attribution: TEST_VECTOR_ATTRIBUTION };
+        } };
+      const context = { session_index: 7, current_phase: null, project_id: 'own-name', project_uuid: UUID };
+      const result = await hybridSearch(local, { query: 'zzqx unmatched', cross_project: true, project_ids: ['other'], type: 'observation' },
+        stub, context, true, fed.fed, undefined, undefined, undefined, undefined, new Map());
+      // Deliberately synchronous: no GC between the search and the rename.
+      expect(() => renameAndRestore(remote.dbPath)).not.toThrow();
+      expect(result.results.map(r => r.entry_id)).toEqual([`${OTHER}:1`]); // reached through the meaning arm
+    } finally { Bun.gc(true); local.close(); fed.fed.close(); }
   });
 });
