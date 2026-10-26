@@ -1,5 +1,5 @@
 /** CP-stm-083: one scope contract for state and file search; no writable target opener. */
-import { Database } from 'bun:sqlite';
+import { Database, type Statement } from 'bun:sqlite';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadExtensions } from './database.js';
@@ -141,11 +141,31 @@ export function searchSources<K extends string, L extends string>(scope: SearchS
   };
 }
 
+/** A lease's connection: close() finalizes every statement prepared on it, directly or through `query`, before closing.
+ * Bun's own close() finalizes only the first 20 distinct `query` texts it caches; any other statement is finalized by
+ * garbage collection alone, and until then the closed connection keeps the other project's file open (on Windows,
+ * renaming, moving or restoring it fails EBUSY). How many distinct statements a search prepares varies with its route
+ * (filters, word coverage, presentation, the meaning arm), so the lease owns their lifetime rather than each caller.
+ * A lease lives for one call, so keeping its statements until close costs little. */
+export class SearchLeaseDatabase extends Database {
+  readonly #statements: Statement[] = [];
+  // Bun's query() prepares through this method (with an extra flags argument), so its statements are recorded too.
+  override prepare(...args: unknown[]): any {
+    const statement = (super.prepare as (...a: unknown[]) => Statement).apply(this, args);
+    this.#statements.push(statement);
+    return statement;
+  }
+  override close(throwOnError?: boolean): void {
+    for (const statement of this.#statements.splice(0)) if (!(statement as { isFinalized?: boolean }).isFinalized) statement.finalize();
+    super.close(throwOnError);
+  }
+}
+
 /** Per-call read-only lease. Does not create, migrate, cache, or use openTargetDb. */
 export function openSearchProject(project: SearchProject): { db: Database; vecLoaded: boolean } | null {
   const path = join(project.path!, project.db_relative!);
   if (!existsSync(path)) return null;
-  const db = new Database(path, { readonly: true });
+  const db = new SearchLeaseDatabase(path, { readonly: true });
   try {
     db.exec('PRAGMA busy_timeout = 2000');
     return { db, vecLoaded: loadExtensions(db).vecLoaded };
