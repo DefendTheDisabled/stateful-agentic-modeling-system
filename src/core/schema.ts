@@ -15,6 +15,7 @@ import {
 import { samsDebug } from './debug.js';
 import { SEARCH_RANKING_FAMILY } from '../constants.js';
 import { VECTOR_SOURCES, vectorFamilies, vectorFamilySourcesPresent } from '../embedding/vector-family.js';
+import { COVERAGE_LOG_DDL, installCoverageLogTriggers } from '../embedding/vector-coverage.js';
 export { VECTOR_SOURCES } from '../embedding/vector-family.js';
 
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
@@ -254,6 +255,9 @@ CREATE TABLE IF NOT EXISTS vector_provenance (
   UNIQUE(vec_table,vec_rowid)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS vector_provenance_by_space ON vector_provenance(vec_table,space_id,vec_rowid);
+-- G-PERF: rowids whose coverage inputs changed, written by the vcl_* triggers; the last 65536 entries are retained
+-- (vector-coverage.ts, which also restores the prune trigger).
+${COVERAGE_LOG_DDL}
 `;
 
 export function provenanceTriggerDefinitions(db?: Database): ReadonlyArray<{ name: string; table: string; sourceTable: string; sql: string }> {
@@ -291,6 +295,8 @@ export function installProvenanceTriggers(db: Database): string[] {
     db.exec(trigger.sql);
     changed.add(trigger.table);
   }
+  // Same rebuild points; not a currency event (vector-coverage.ts uses its reference form while any is missing).
+  installCoverageLogTriggers(db);
   return [...changed];
 }
 

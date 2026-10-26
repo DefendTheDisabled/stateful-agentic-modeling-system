@@ -48,7 +48,7 @@ import {
 } from './session-directory.js';
 import { readScopeProgress } from './session-classification.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
-import { eligibleRowidsSql } from '../embedding/vector-space.js';
+import { eligibleCutSql } from '../embedding/vector-space.js';
 import { searchMeaningVerdict } from '../core/search-scope.js';
 
 // ─── Module-level cached connection ────────────────────────────
@@ -1090,7 +1090,7 @@ export async function sessionSearchDetailed(
           // applies a one-element literal rowid IN (?) after the cut (DD17). CP-stm-094 E4: the
           // own-scope subquery uses the same form.
           const vectorScope = eligible ?? `SELECT id FROM session_message_embeddings${params.session_id ? ' WHERE session_id = ?' : ''}`;
-          const admitted = eligibleRowidsSql(samsDb, 'vec_session_messages', queryResult.space,
+          const admitted = eligibleCutSql(samsDb, 'vec_session_messages', queryResult.space,
             vectorScope, params.session_id ? [params.session_id] : []);
           const vecRows = samsDb.query<VecHitRow, any[]>(`
             SELECT rowid, distance FROM vec_session_messages

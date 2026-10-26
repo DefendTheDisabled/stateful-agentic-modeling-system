@@ -7,6 +7,7 @@ import { EMBEDDING_BATCH_SIZE } from '../constants.js';
 import { installProvenanceTriggers, missingProvenanceTriggers, provenanceTriggerDefinitions,
   INDEX_TABLES_RECREATED_KEY, VECTOR_PROVENANCE_MIGRATION_VERSION } from '../core/schema.js';
 import { clearVectorFamilyProvenance, VECTOR_SOURCES } from '../embedding/vector-family.js';
+import { installCoverageLogTriggers } from '../embedding/vector-coverage.js';
 import { vectorProvenanceAvailable } from '../embedding/vector-space.js';
 import { samsDebug } from '../core/debug.js';
 import { tryAcquireSingleFlight } from '../core/single-flight-registry.js';
@@ -25,6 +26,7 @@ export function prepareVectorRecoveryStartup(db: Database): void {
     if (!vectorProvenanceAvailable(db)) return;
     const missing = missingProvenanceTriggers(db);
     const affected = new Set(missing.length ? installProvenanceTriggers(db) : []);
+    installCoverageLogTriggers(db); // G-PERF: reuse of exact coverage only; not a currency event
     // CP106 never writes the old attribution table. After successful completion it
     // is empty; any later row is evidence of an older producer, including REPLACE.
     if (db.query("SELECT 1 FROM project_meta WHERE key='vector_job_completed_at'").get()) {

@@ -12,7 +12,7 @@ import { FTS5_WEIGHTS, K_FTS, K_VECTOR, VEC0_MAX_K, B2C_ALPHA } from '../constan
 import type { CcScoringBreakdown } from '../types.js';
 import { samsDebug } from '../core/debug.js';
 import { textTokens } from './search-coverage.js';
-import { eligibleRowidsSql, type VectorSpace } from '../embedding/vector-space.js';
+import { eligibleCutSql, type VectorSpace } from '../embedding/vector-space.js';
 
 /** The frozen profile of the selected B2c-0.5 ranking (e1060cb resolveSearchExperiment output for B2ca50). */
 export interface SearchExperimentProfile {
@@ -115,7 +115,7 @@ export function gatherCompleteEvidence(
   if (queryVector !== null && querySpace != null) {
     physicalVectors = new Set<number>();
     try {
-      const eligible = eligibleRowidsSql(db, 'vec_state_entries', querySpace,
+      const eligible = eligibleCutSql(db, 'vec_state_entries', querySpace,
         `SELECT se.id FROM state_entries se WHERE ${filter.predicates}`, filter.params);
       const ids = rows.length ? db.query<{ rowid: number }, any[]>(`
          SELECT vse.rowid FROM vec_state_entries vse
