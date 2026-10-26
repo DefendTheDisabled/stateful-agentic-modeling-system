@@ -2,14 +2,13 @@
 import type { Context, ChangesResult, EncodedSessionMessage as Row } from '@sams/opencode-v2';
 import type { MessageHandlerDeps, HistoryRequestView, HistoryReadResult, OpenCodeMessage } from '../../plugin/message.js';
 import type { HistoryView } from '../../session/stored-history.js';
-import { parseStartSelectionMs } from '../../session/stored-history.js';
 import { ACTIVATION_KEYWORD_WINDOW } from '../../constants.js';
 import { isAuthoredUserMessage } from '../../session/notice-marker.js';
 import { normalizeMessage, samsNotice, refused, keptCarrierIntact } from './normalize.js';
-import { minimalStartKey } from './notices.js';
 import { SourceStatus, sourceFailure } from './source-status.js';
 import { get, put, range, type Index } from './history-index.js';
 import { nativeWindow, nativeMembership, type HistoryDeps } from './history.js';
+import { startView, type StartRecognition } from './start-view.js';
 
 type Entry = ChangesResult['entries'][number];
 type Store = { byID?: Index<string, Entry>; rows?: Index<number, Entry>; notices?: Index<number, Entry | undefined>;
@@ -67,7 +66,7 @@ function apply(previous: Store | undefined, result: ChangesResult): Store {
   return store;
 }
 
-function materialize(store: Store, sessionID: string, revision: string, beforeID?: string) {
+function materialize(store: Store, sessionID: string, revision: string, beforeID?: string, ownership?: StartRecognition) {
   const upper = beforeID === undefined ? undefined : get(store.byID, beforeID)?.seq;
   if (beforeID !== undefined && upper === undefined) throw new PreviewMissing('staged revert boundary is absent from S14');
   const find = (id: string) => { const entry = get(store.byID, id); return entry && (upper === undefined || entry.seq < upper) ? entry : undefined; };
@@ -75,16 +74,14 @@ function materialize(store: Store, sessionID: string, revision: string, beforeID
   const compactions = [...range(store.compactions, undefined, upper, true)].filter((entry): entry is Entry => !!entry);
   const completed = compactions.find(entry => entry.message.type === 'compaction' && entry.message.status === 'completed');
   const compaction = completed ? position(completed.message) : null, completedSeq = completed?.seq ?? -Infinity;
-  const starts = notices.filter(notice => notice.kind === 'context' && !minimalStartKey(notice.key));
-  const presence = { present: starts.some(notice => notice.seq > completedSeq),
-    boundMs: starts.map(notice => parseStartSelectionMs(notice.key)).find(ms => ms !== null) ?? null, epochId: compaction?.id ?? 'none' };
+  const local = startView(notices, sessionID, notice => notice.seq > completedSeq, compaction?.id ?? 'none', ownership);
   const windows = new WeakMap<Row, ReturnType<typeof nativeWindow.safeParse>>();
   const window = (row: Row) => {
     let decoded = windows.get(row);
     if (!decoded) { decoded = nativeWindow.safeParse(row.type === 'compaction' && row.status === 'completed' ? row.native?.messages : undefined); windows.set(row, decoded); }
     return decoded.success ? decoded.data : null;
   };
-  const lookup = (id: string): OpenCodeMessage | null => { const entry = find(id); return entry ? normalizeMessage(entry.message, sessionID) : null; };
+  const lookup = (id: string): OpenCodeMessage | null => { const entry = find(id); return entry && local.allows(id) ? normalizeMessage(entry.message, sessionID) : null; };
   const recentUsers: Entry[] = [];
   for (const entry of range(store.users, undefined, upper, true)) if (entry) { recentUsers.push(entry); if (recentUsers.length === ACTIVATION_KEYWORD_WINDOW) break; }
   const recentPrompts: Entry[] = [];
@@ -95,7 +92,7 @@ function materialize(store: Store, sessionID: string, revision: string, beforeID
     // Preserve its latest non-empty authored prompt even beyond five empty/attachment-only turns.
     const older = recentPrompts.filter(entry => lower === undefined || entry.seq < lower);
     const entries = lower === undefined ? older : [...older, ...range(store.rows, lower, upper)];
-    return entries.flatMap(entry => { const row = normalizeMessage(entry.message, sessionID); return row ? [row] : []; });
+    return entries.flatMap(entry => { const row = lookup(entry.message.id); return row ? [row] : []; });
   };
   function readHistory(carrierIds: readonly string[] = [], view: HistoryRequestView = { storeOnly: true }): HistoryView {
     const boundary = 'served' in view ? compactions.find(entry => {
@@ -112,20 +109,21 @@ function materialize(store: Store, sessionID: string, revision: string, beforeID
       if (entry.seq >= (boundary?.seq ?? -Infinity) && ['user', 'synthetic', 'assistant'].includes(entry.message.type)) return true;
       return !!(keep && boundary && keep.seq < boundary.seq && entry.seq >= keep.seq && entry.seq < boundary.seq && keptCarrierIntact(entry.message));
     };
-    const projected = notices.map(({ seq: _seq, producer: _producer, ...notice }) => ({ ...notice, inView: inView(find(notice.id)!) }));
+    const facts = local.query();
+    const projected = facts.notices.map(({ seq: _seq, producer: _producer, ...notice }) => ({ ...notice, inView: inView(find(notice.id)!) }));
     const noticeKeys = new Map<string, { inView: boolean }>();
     for (const notice of projected) noticeKeys.set(notice.key, { inView: notice.inView || (noticeKeys.get(notice.key)?.inView ?? false) });
     const carriers = new Map<string, { inView: boolean }>();
     for (const id of carrierIds) { const entry = find(id); if (entry) carriers.set(id, { inView: inView(entry) }); }
-    return { notices: projected, noticeKeys, carriers, compaction: compaction ? { ...compaction } : null, presence: { ...presence } };
+    return { notices: projected, noticeKeys, carriers, compaction: compaction ? { ...compaction } : null, presence: { ...facts.presence } };
   }
-  return { viewGeneration: beforeID === undefined ? revision : JSON.stringify([revision, beforeID]), lookup, readHistory,
+  return { get viewGeneration() { return local.epoch(beforeID === undefined ? revision : JSON.stringify([revision, beforeID])); }, lookup, readHistory,
     get recentMessages() { return recentMessages(); }, get latestAuthoredPrompt() { return recentPrompts[0] ? lookup(recentPrompts[0].message.id) : null; },
     authoredUserIDs: { has: (id: string) => find(id)?.message.type === 'user' },
-    minimalStartPresent: notices.some(notice => notice.kind === 'context' && minimalStartKey(notice.key) && notice.seq > completedSeq) };
+    get minimalStartPresent() { return local.query().minimal; } };
 }
 
-export function createChangesAdapter(source: ChangesSource, startFacts?: MessageHandlerDeps['startFacts']) {
+export function createChangesAdapter(source: ChangesSource, startFacts?: MessageHandlerDeps['startFacts'], ownership?: StartRecognition) {
   type Data = ReturnType<typeof materialize>;
   const generations = new Map<string, number>(), replicas = new Map<string, { revision: string; store: Store; data: Data }>();
   const forgotten = new Map<string, number>();
@@ -156,7 +154,7 @@ export function createChangesAdapter(source: ChangesSource, startFacts?: Message
           if (!result.reset) throw new Error('S14 refused the required full baseline');
           store = apply(undefined, result);
         }
-        const next = { revision: result.revision, store, data: materialize(store, sessionID, result.revision) };
+        const next = { revision: result.revision, store, data: materialize(store, sessionID, result.revision, undefined, ownership) };
         // publish only after complete validation, application and view construction; a deleted
         // session's in-flight read cannot resurrect its cache. Invocation roots survive eviction.
         if (retention === (forgotten.get(sessionID) ?? 0)) {
@@ -168,7 +166,7 @@ export function createChangesAdapter(source: ChangesSource, startFacts?: Message
       flights.set(sessionID, pending);
       try {
         const replica = await pending;
-        data = preview ? materialize(replica.store, sessionID, replica.revision, preview.beforeID) : replica.data;
+        data = preview ? materialize(replica.store, sessionID, replica.revision, preview.beforeID, ownership) : replica.data;
       } catch (error) {
         failure = sourceFailure(error);
         if (!(error instanceof PreviewMissing)) source.status.record(sessionID, { status: 'failed', reason: failure });
@@ -177,17 +175,18 @@ export function createChangesAdapter(source: ChangesSource, startFacts?: Message
       const stale = () => generation !== (generations.get(sessionID) ?? 0), available = () => !!data && !stale();
       const deps: HistoryDeps = {
         historyAvailable: id => id === sessionID && available(),
-        presenceEpoch: id => id === sessionID && available() ? data!.viewGeneration : null,
+        presenceEpoch: id => { try { return id === sessionID && available() ? data!.viewGeneration : null; } catch { return null; } },
         readHistory: (id, carrierIds, requested = view): HistoryReadResult => {
           if (id !== sessionID) return { status: 'unavailable', reason: 'session was not materialized at this hook entry' };
           if (stale()) return { status: 'stale', reason: 'owned history event arrived after hook entry' };
           if (!data) return { status: 'unavailable', reason: failure ?? 'S14 unavailable' };
-          return { status: 'available', storedSnapshot: data.readHistory(carrierIds, requested), membership: 'served' in requested ? 'served' : 'none' };
+          try { return { status: 'available', storedSnapshot: data.readHistory(carrierIds, requested), membership: 'served' in requested ? 'served' : 'none' }; }
+          catch (error) { return { status: 'unavailable', reason: sourceFailure(error) }; }
         }, ...(startFacts ? { startFacts } : {}),
       };
       return { deps, lookup: data?.lookup ?? (() => null), latestAuthoredPrompt: data?.latestAuthoredPrompt ?? null,
         get recentMessages() { return data?.recentMessages ?? []; }, authoredUserIDs: data?.authoredUserIDs ?? { has: () => false },
-        minimalStartPresent: data?.minimalStartPresent ?? false };
+        get minimalStartPresent() { return data?.minimalStartPresent ?? false; } };
     },
   };
 }

@@ -1,11 +1,14 @@
 import type { Context, Cleanup, ToolInfo, ToolContext, PermissionInput, ShapingKind, ShapingRequest, SessionInfo,
-  SessionHooks, SessionPrompt, MessagesInput, ChangesInput, ChangesResult, EncodedSessionMessage, SyntheticInput, SyntheticItem, SessionEvent, StoredNotice } from '@sams/opencode-v2';
+  SessionHooks, SessionPrompt, MessagesInput, ChangesInput, ChangesResult, EncodedSessionMessage, SyntheticInput, SyntheticItem, SessionEvent, StoredNotice, ToolAfter } from '@sams/opencode-v2';
 
+// Native IDs are unique across Locations, not per fakeHost invocation (P4 moves).
+let nextID = 0;
 /** 8408fe5178 Promise subset. Sequence positions are private to S9, public on S14.
  * This is a controllable fixture, not Core's complete decoder, scheduler or durable event log. */
 export function fakeHost(directory: string, canonical = directory) {
   let disposer: Cleanup | undefined;
   const tools = new Map<string, ToolInfo>();
+  const toolAfter: Array<(event: ToolAfter) => void | Promise<void>> = [];
   const assertions: PermissionInput[] = [];
   const permissionHooks: Array<(evaluation: { effect: 'allow' | 'ask' | 'deny' }) => void> = [];
   const hooks = new Map<keyof SessionHooks, Array<(event: ShapingRequest) => void | Promise<void>>>();
@@ -23,7 +26,6 @@ export function fakeHost(directory: string, canonical = directory) {
   /** Bounded CP-060 fixture: a control already ahead of every waiting notice. */
   const controlAhead = new Set<string>();
   const subscribers = new Set<{ queue: SessionEvent[]; wake?: () => void }>();
-  let nextID = 0;
   // Effect4 runPromise preserves these tagged Error objects (p3-0/error-shapes.json).
   // Match the observable tag/fields/message, not Core's concrete class identity.
   const sessionError = (tag: string, sessionID: string, detail: { messageID?: string; inputID?: string } = {}) => {
@@ -194,12 +196,24 @@ export function fakeHost(directory: string, canonical = directory) {
     async invoke(name: string, input: unknown, call: ToolContext) {
       const tool = host.directTools().find(tool => tool.name === name);
       if (!tool) throw new Error(`Direct tool not found: ${name}`);
-      const result = await tool.execute(tool.input.parse(input), call);
+      const parsed = tool.input.parse(input);
+      let result;
+      try { result = await tool.execute(parsed, call); }
+      catch (error) {
+        for (const callback of toolAfter) await callback({ tool: name, ...call, input: parsed,
+          status: 'error', error: { message: String(error) } });
+        throw error;
+      }
+      for (const callback of toolAfter) await callback({ tool: name, ...call, input: parsed, status: 'completed', result });
       // The real host rejects schema-less output (core/src/tool/runtime.ts:47–48).
       if ('output' in result) throw new Error('Tool result declared output without an output schema');
       return result;
     },
     tool: {
+      async hook(_name: 'execute.after', callback: (event: ToolAfter) => void | Promise<void>) {
+        toolAfter.push(callback);
+        return { dispose: async () => { const index = toolAfter.indexOf(callback); if (index >= 0) toolAfter.splice(index, 1); } };
+      },
       async transform(callback: (editor: { add(tool: ToolInfo): void }) => void) {
         const owned: string[] = [];
         callback({ add(tool) { tools.set(tool.name, tool); owned.push(tool.name); } });

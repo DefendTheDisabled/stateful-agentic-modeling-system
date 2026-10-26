@@ -20,13 +20,13 @@ export const text = (messages: readonly unknown[]) => messages.flatMap(value => 
   return message.content?.flatMap(part => part.type === 'text' ? [part.text ?? ''] : []) ?? [];
 }).join('\n');
 
-export async function startWorld(policy: NoticePolicy = 'allow', options: { status?: string; workspaceID?: string } = {}) {
+export async function startWorld(policy: NoticePolicy = 'allow', options: { status?: string; workspaceID?: string; directory?: string } = {}) {
   const { db } = createTestDb(); seedProjectMeta(db);
   if (options.status) db.query("UPDATE project_meta SET value=? WHERE key='migration_status'").run(options.status);
   db.query(`INSERT INTO state_entries(entry_id,type,title,content,actor_type,injection_priority,content_hash,created_at,modified_at)
     VALUES ('test-project:1','constraint','Authentication rule','Original authentication rule.','agent','ALWAYS_LOADED',?,'2026-01-01','2026-01-01')`)
     .run(computeContentHash('Original authentication rule.'));
-  const host = fakeHost('C:/synthetic-p3b');
+  const host = fakeHost(options.directory ?? 'C:/synthetic-p3b');
   if (options.workspaceID) Object.assign(host.location, { workspaceID: options.workspaceID });
   host.agents = [{ id: 'ordinary-agent' }, { id: 'state-manager' }, { id: 'associate-fresh' }];
   const activation = new Activation('p3b-fixture');

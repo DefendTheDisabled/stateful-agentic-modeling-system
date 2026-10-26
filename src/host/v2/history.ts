@@ -3,14 +3,13 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Context, EncodedSessionMessage } from '@sams/opencode-v2';
 import type { HistoryView, HistoryPosition, StoredSamsNotice } from '../../session/stored-history.js';
-import { parseStartSelectionMs } from '../../session/stored-history.js';
 import type { MessageHandlerDeps, HistoryRequestView, HistoryReadResult } from '../../plugin/message.js';
 import { normalizeMessages, samsNotice, refused, keptCarrierIntact } from './normalize.js';
 import { SourceStatus, sourceFailure } from './source-status.js';
-import { minimalStartKey } from './notices.js';
 import { createChangesAdapter, ChangesSource } from './history-changes.js';
 import { ACTIVATION_KEYWORD_WINDOW } from '../../constants.js';
 import { isAuthoredUserMessage, isUserWrittenTextPart } from '../../session/notice-marker.js';
+import { startView, type StartRecognition } from './start-view.js';
 
 export interface HistorySource {
   read(sessionID: string): Promise<readonly EncodedSessionMessage[]>;
@@ -102,12 +101,13 @@ export function nativeMembership(window: z.infer<typeof nativeWindow>, rows: rea
 }
 
 /** Snapshot data is owned by this hook invocation, never replaced underneath another await. */
-export function materializeHistory(rows: readonly EncodedSessionMessage[], sessionID = '') {
+export function materializeHistory(rows: readonly EncodedSessionMessage[], sessionID = '', ownership?: StartRecognition) {
   // Principal V5-1: every view gets a fresh token, even when every row ID/time stays unchanged.
   // No semantic digest/witness is needed or trusted when the entire source is refreshed anyway.
   const viewGeneration = randomUUID();
   const byID = new Map(rows.map((row, index) => [row.id, index]));
   const snapshotMessages = normalizeMessages(rows, sessionID);
+  const normalized = new Map(snapshotMessages.map(message => [message.info.id, message]));
   // Core's synthetic -> LLM projection drops metadata. Only stored native user
   // IDs prove authored stimulus; this also excludes every notice producer.
   const authoredUserIDs = new Set(rows.filter(row => row.type === 'user').map(row => row.id));
@@ -123,11 +123,7 @@ export function materializeHistory(rows: readonly EncodedSessionMessage[], sessi
     const marker = samsNotice(row);
     return marker ? [{ ...position(row), ...marker, index }] : [];
   });
-  const starts = notices.filter(row => row.kind === 'context' && !minimalStartKey(row.key));
-  const minimalStartPresent = notices.some(row => row.kind === 'context' && minimalStartKey(row.key) && row.index > completed);
-  const presence = { present: starts.some(row => row.index > completed),
-    boundMs: starts.map(row => parseStartSelectionMs(row.key)).find(ms => ms !== null) ?? null,
-    epochId: compaction?.id ?? 'none' };
+  const local = startView(notices, sessionID, notice => notice.index > completed, compaction?.id ?? 'none', ownership);
 
   function readHistory(carrierIds: readonly string[] = [], view: HistoryRequestView = { storeOnly: true }): HistoryView {
     // Admission has no model. Existence and obligation only, NEVER membership.
@@ -153,15 +149,20 @@ export function materializeHistory(rows: readonly EncodedSessionMessage[], sessi
         for (let i = keep; i < boundary; i++) if (keptCarrierIntact(rows[i])) membership.add(rows[i].id);
       }
     }
-    const projected: StoredSamsNotice[] = notices.map(({ index: _index, producer: _producer, ...row }) =>
+    const facts = local.query();
+    const projected: StoredSamsNotice[] = facts.notices.map(({ index: _index, producer: _producer, ...row }) =>
       ({ ...row, inView: membership.has(row.id) }));
     const noticeKeys = new Map<string, { inView: boolean }>();
     for (const row of projected) noticeKeys.set(row.key, { inView: row.inView || (noticeKeys.get(row.key)?.inView ?? false) });
     const carriers = new Map<string, { inView: boolean }>();
     for (const id of carrierIds) if (byID.has(id)) carriers.set(id, { inView: membership.has(id) });
-    return { notices: projected, noticeKeys, carriers, compaction, presence };
+    return { notices: projected, noticeKeys, carriers, compaction: compaction ? { ...compaction } : null, presence: { ...facts.presence } };
   }
-  return { viewGeneration, snapshotMessages, readHistory, minimalStartPresent, authoredUserIDs };
+  return { get viewGeneration() { return local.epoch(viewGeneration); },
+    rawMessages: snapshotMessages,
+    get snapshotMessages() { return ownership ? snapshotMessages.filter(message => local.allows(message.info.id)) : snapshotMessages; },
+    lookup: (id: string) => local.allows(id) ? normalized.get(id) ?? null : null,
+    readHistory, get minimalStartPresent() { return local.query().minimal; }, authoredUserIDs };
 }
 
 export type HistoryDeps = Pick<MessageHandlerDeps, 'readHistory' | 'historyAvailable' | 'presenceEpoch' | 'startFacts'>;
@@ -172,7 +173,7 @@ export type HistoryDeps = Pick<MessageHandlerDeps, 'readHistory' | 'historyAvail
  * crossing entries. Retain presenceEpoch too: it carries that guarantee for a long-lived handler
  * composition (including a future shared-instance-state fix), independently of the cloning strategy.
  */
-export function createHistoryAdapter(source: HistorySource, startFacts?: MessageHandlerDeps['startFacts']) {
+export function createHistoryAdapter(source: HistorySource, startFacts?: MessageHandlerDeps['startFacts'], ownership?: StartRecognition) {
   const generations = new Map<string, number>();
   return {
     status: source.status,
@@ -187,7 +188,7 @@ export function createHistoryAdapter(source: HistorySource, startFacts?: Message
         // Staged revert is committed AFTER prompt hooks. Preview the exact retained prefix
         // in S9's authoritative ascending order; missing is unknown, never an empty prefix.
         if (boundary < 0) failure = 'staged revert boundary is absent from S9';
-        else data = materializeHistory(preview ? rows.slice(0, boundary) : rows, sessionID);
+        else data = materializeHistory(preview ? rows.slice(0, boundary) : rows, sessionID, ownership);
       }
       catch (error) {
         failure = sourceFailure(error);
@@ -197,37 +198,39 @@ export function createHistoryAdapter(source: HistorySource, startFacts?: Message
       const available = () => data !== undefined && !stale();
       const deps: HistoryDeps = {
         historyAvailable: id => id === sessionID && available(),
-        presenceEpoch: id => id === sessionID && available() ? data!.viewGeneration : null,
+        presenceEpoch: id => { try { return id === sessionID && available() ? data!.viewGeneration : null; } catch { return null; } },
         readHistory: (id, carrierIds, requested = view): HistoryReadResult => {
           if (id !== sessionID) return { status: 'unavailable', reason: 'session was not materialized at this hook entry' };
           if (stale()) return { status: 'stale', reason: 'owned history event arrived after hook entry' };
           if (!data) return { status: 'unavailable', reason: failure ?? 'S9 unavailable' };
           // Reconstructed membership in a stored snapshot is NOT proof of actual request delivery.
-          return { status: 'available', storedSnapshot: data.readHistory(carrierIds, requested), membership: 'served' in requested ? 'served' : 'none' };
+          try { return { status: 'available', storedSnapshot: data.readHistory(carrierIds, requested), membership: 'served' in requested ? 'served' : 'none' }; }
+          catch (error) { return { status: 'unavailable', reason: sourceFailure(error) }; }
         },
         ...(startFacts ? { startFacts } : {}),
       };
-      return { deps, snapshotMessages: data?.snapshotMessages ?? null, minimalStartPresent: data?.minimalStartPresent ?? false,
+      return { deps, rawMessages: data?.rawMessages ?? [], get snapshotMessages() { return data?.snapshotMessages ?? null; }, lookup: (id: string) => data?.lookup(id) ?? null,
+        get minimalStartPresent() { return data?.minimalStartPresent ?? false; },
         authoredUserIDs: data?.authoredUserIDs ?? new Set<string>() };
     },
   };
 }
 
 /** The S14 swap is the entire adapter, not a source hidden behind full-refresh materialization. */
-export function createHookHistory(session: Pick<Context['session'], 'messages' | 'changes'>, startFacts?: MessageHandlerDeps['startFacts']) {
-  if (typeof session.changes === 'function') return createChangesAdapter(new ChangesSource(session), startFacts);
-  const full = createHistoryAdapter(new S9Source(session), startFacts);
+export function createHookHistory(session: Pick<Context['session'], 'messages' | 'changes'>, startFacts?: MessageHandlerDeps['startFacts'], ownership?: StartRecognition) {
+  if (typeof session.changes === 'function') return createChangesAdapter(new ChangesSource(session), startFacts, ownership);
+  const full = createHistoryAdapter(new S9Source(session), startFacts, ownership);
   return { status: full.status, markStale: full.markStale, forget: full.markStale,
     async enter(...args: Parameters<typeof full.enter>) {
-      const entry = await full.enter(...args), messages = entry.snapshotMessages ?? [];
-      const byID = new Map(messages.map(message => [message.info.id, message]));
+      const entry = await full.enter(...args), messages = entry.rawMessages;
       const users = messages.filter(message => isAuthoredUserMessage(message.info));
       const prompts = users.filter(message => message.parts.some(isUserWrittenTextPart));
       const first = users.at(-ACTIVATION_KEYWORD_WINDOW) ?? users[0];
       const boundary = first ? messages.indexOf(first) : messages.length;
-      return { deps: entry.deps, minimalStartPresent: entry.minimalStartPresent, authoredUserIDs: entry.authoredUserIDs,
-        lookup: (id: string) => byID.get(id) ?? null, latestAuthoredPrompt: prompts.at(-1) ?? null,
-        recentMessages: [...prompts.slice(-1).filter(message => messages.indexOf(message) < boundary), ...messages.slice(boundary)] };
+      return { deps: entry.deps, get minimalStartPresent() { return entry.minimalStartPresent; }, authoredUserIDs: entry.authoredUserIDs,
+        lookup: entry.lookup, latestAuthoredPrompt: prompts.at(-1) ?? null,
+        get recentMessages() { return [...prompts.slice(-1).filter(message => messages.indexOf(message) < boundary), ...messages.slice(boundary)]
+          .filter(message => entry.lookup(message.info.id) !== null); } };
     },
   };
 }
