@@ -4480,7 +4480,10 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       restore.query("DELETE FROM project_meta WHERE key='ambient_extra_key'").run();
       restore.close();
     }
-  }, 60_000);
+    // CP-stm-106 G1: load hardening (state-model:1463 item 3). Nominal 43 s (control Full) against a 60 s limit;
+    // 82.5 s passing at 86-93% host CPU. A timeout here leaves the in-process CLI work running into later files
+    // (observed: broker/static failures and a 10-minute Full stall after it). The assertions are unchanged.
+  }, 180_000);
 
   test('legacy stored-hash authority survives execution, recovery, strict verification, and Full without repair', async () => {
     const fixture = await createFixture({ legacyStoredHash: true });
