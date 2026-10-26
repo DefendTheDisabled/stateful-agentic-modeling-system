@@ -80,7 +80,7 @@ describe('P3-T1 admission attachment and CP-060 semantics', () => {
     try {
       for (const sid of ['ses_root', 'ses_other']) {
         const entry = await f.work.history.enter(sid, { storeOnly: true });
-        const writer = noticeWriter(f.host, sid, entry.deps);
+        const writer = noticeWriter(f.host, sid, entry.deps, f.activation);
         const notice = { producer: 'sams', key: 'same-key', kind: 'context' as const, text: 'same state' };
         expect(await writer.store(notice)).toBe('pending');
         expect(await writer.store(notice)).toBe('pending');

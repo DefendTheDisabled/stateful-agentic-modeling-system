@@ -541,6 +541,7 @@ test('P3-T8 cold recovery reports UNKNOWN without probing a parent projection or
     Object.defineProperty(f.activation, 'record', { value: (event: string, detail: unknown) => { records.push([event, detail]); record(event, detail as never); } });
     await fork.event();
     expect(records.find(([event]) => event === 'fork-deferred')?.[1]).toMatchObject({ source: 'event', unknown: 1 });
+    expect(reads).toEqual([]); // F5: deferral is decided before the full child S9 entry
     await f.admit(fork.child); await f.prepare(fork.child);
     expect(reads.every(input => input.sessionID === fork.child && input.afterSeq === undefined && input.type === undefined)).toBe(true);
     expect(records.find(([event]) => event === 'fork-settled')?.[1]).toMatchObject({ map: 'keyed-only', carriers: { proven: 0, unknown: 1 } });
