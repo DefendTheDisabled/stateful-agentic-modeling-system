@@ -15,7 +15,7 @@ import {
 import { samsDebug } from './debug.js';
 import { SEARCH_RANKING_FAMILY } from '../constants.js';
 import { VECTOR_SOURCES, vectorFamilies, vectorFamilySourcesPresent } from '../embedding/vector-family.js';
-import { installCoverageLogTriggers } from '../embedding/vector-coverage.js';
+import { COVERAGE_LOG_DDL, installCoverageLogTriggers } from '../embedding/vector-coverage.js';
 export { VECTOR_SOURCES } from '../embedding/vector-family.js';
 
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
@@ -255,14 +255,9 @@ CREATE TABLE IF NOT EXISTS vector_provenance (
   UNIQUE(vec_table,vec_rowid)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS vector_provenance_by_space ON vector_provenance(vec_table,space_id,vec_rowid);
--- G-PERF: rowids whose coverage inputs changed, written by the vcl_* triggers (vector-coverage.ts). The random tag
--- lets a reader detect rollback-reused sequence numbers; the last 65536 entries are retained.
-CREATE TABLE IF NOT EXISTS vector_coverage_log (
-  seq INTEGER PRIMARY KEY AUTOINCREMENT, vec_table TEXT NOT NULL, vec_rowid INTEGER NOT NULL,
-  tag INTEGER NOT NULL DEFAULT (random())
-) STRICT;
-CREATE TRIGGER IF NOT EXISTS vcl_prune AFTER INSERT ON vector_coverage_log WHEN NEW.seq % 1024 = 0
-BEGIN DELETE FROM vector_coverage_log WHERE seq <= NEW.seq - 65536; END;
+-- G-PERF: rowids whose coverage inputs changed, written by the vcl_* triggers; the last 65536 entries are retained
+-- (vector-coverage.ts, which also restores the prune trigger).
+${COVERAGE_LOG_DDL}
 `;
 
 export function provenanceTriggerDefinitions(db?: Database): ReadonlyArray<{ name: string; table: string; sourceTable: string; sql: string }> {

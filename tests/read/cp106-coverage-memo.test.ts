@@ -13,6 +13,7 @@ import { dirname, join } from 'node:path';
 import { initializeProjectDatabase } from '../../src/core/migrations.js';
 import { applyVecSchema, installProvenanceTriggers } from '../../src/core/schema.js';
 import { loadExtensions } from '../../src/core/database.js';
+import { prepareVectorRecoveryStartup } from '../../src/lifecycle/embedding-recovery-runtime.js';
 import { spaceFromAttribution, storeVector, meaningUsable, eligibleRowidsSql, eligibleCutSql, getEligibleVectors, POINT_FETCH_LIMIT,
   legacySpaceForBinding, registerVectorSpace } from '../../src/embedding/vector-space.js';
 import { coverage, coverageLogTriggerDefinitions, missingCoverageLogTriggers, observeCoverage, referenceCoverageCounts,
@@ -324,7 +325,11 @@ describe('CP-106 maintained coverage equals the two-pass reference', () => {
   test('fresh and migrated databases carry the log and every trigger', () => {
     const { a } = fixture();
     expect(missingCoverageLogTriggers(a)).toEqual([]);
-    expect(a.query("SELECT count(*) AS n FROM sqlite_master WHERE type='trigger' AND name LIKE 'vcl_%'").get()).toEqual({ n: coverageLogTriggerDefinitions().length + 1 });
+    // The prune trigger, plus AFTER INSERT/DELETE/UPDATE and BEFORE INSERT/UPDATE conflict-victim triggers on
+    // vector_provenance and each of the three source tables: 21.
+    const names = a.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'vcl_%' ORDER BY name").all().map(r => r.name);
+    expect(names).toEqual(coverageLogTriggerDefinitions(a).map(t => t.name).sort());
+    expect(names.length).toBe(21);
     watch();
     session(a); maintained(a, 'vec_session_messages'); session(a); maintained(a, 'vec_session_messages');
     expect(events.map(e => e.event)).toEqual(['built', 'replayed']);
@@ -407,5 +412,129 @@ describe('CP-106 small-list vector fetch', () => {
     expect([...point.keys()].sort((x, y) => x - y)).toEqual(scan.map(r => r.rowid).sort((x, y) => x - y));
     for (const r of scan) { const v = point.get(r.rowid)!; expect(Buffer.from(v.buffer, v.byteOffset, v.byteLength).equals(Buffer.from(r.embedding))).toBe(true); }
     expect([...point.keys()].sort((x, y) => x - y)).toEqual(rows.filter((_, i) => ![3, 5, 7].includes(i)).sort((x, y) => x - y));
+  });
+});
+
+describe('CP-106 coverage log sees every row change: REPLACE victims, rowid aliases, prune restore (cross-family M1/M2/S1)', () => {
+  const UNIQUE = { vec_state_entries: ['entry_id'], vec_project_files: ['file_id', 'section_key', 'chunk_index'],
+    vec_session_messages: ['session_id', 'message_index', 'chunk_index'] } as const;
+  const columnsOf = (db: Database, table: string) => db.query<{ name: string }, [string]>(
+    "SELECT name FROM pragma_table_info(?) WHERE name <> 'id' ORDER BY cid").all(table).map(r => r.name).join(',');
+  const knn = (db: Database, table: Table, cut: { sql: string; params: unknown[] }) =>
+    db.query<{ rowid: number; distance: number }, any[]>(`SELECT rowid, distance FROM ${table} WHERE ${COLUMN[table]} MATCH ? AND rowid IN (${cut.sql})
+      AND k = 50 ORDER BY distance`).all(unit(3), ...cut.params);
+  /** The native cut, in one snapshot, reaches exactly the provenance join's vectors. */
+  function expectCutExact(db: Database, table: Table, label: string) {
+    db.exec('BEGIN');
+    try {
+      const scope = `SELECT x.id FROM ${source(table)} x`;
+      expect({ label, table, rows: knn(db, table, eligibleCutSql(db, table, SPACE, scope)) })
+        .toEqual({ label, table, rows: knn(db, table, eligibleRowidsSql(db, table, SPACE, scope)) });
+    } finally { db.exec('COMMIT'); }
+  }
+  const pragmas = (db: Database) => { db.exec('PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=OFF'); return db; };
+
+  for (const table of TABLES) test(`${table}: REPLACE conflicts on the secondary unique key, by INSERT and by UPDATE`, () => {
+    const { path, a } = fixture(); pragmas(a);
+    const b = pragmas(connect(path));
+    const src = source(table), cols = columnsOf(a, src);
+    const [x, y, z] = [make[table](a), make[table](a), make[table](a)];
+    make[table](a);
+    expectExact(a, 'initial');
+    // Control: REPLACE keeping the same id (its victim is the new row's own key).
+    b.query(`INSERT OR REPLACE INTO ${src}(id,${cols}) SELECT id,${cols} FROM ${src} WHERE id=?`).run(x);
+    expectExact(a, 'same-id REPLACE');
+    expectCutExact(a, table, 'same-id REPLACE');
+    // The reviewer's M1: REPLACE copying the unique key without the id deletes row x and inserts a new id.
+    b.query(`INSERT OR REPLACE INTO ${src}(${cols}) SELECT ${cols} FROM ${src} WHERE id=?`).run(x);
+    expect(b.query(`SELECT 1 FROM ${src} WHERE id=?`).get(x)).toBeNull();
+    expectExact(a, 'unique-key REPLACE deleted a different row');
+    expectCutExact(a, table, 'unique-key REPLACE');
+    // UPDATE OR REPLACE moving y onto z's unique key deletes z.
+    const key = UNIQUE[table];
+    b.query(`UPDATE OR REPLACE ${src} SET ${key.map(c => `${c}=(SELECT ${c} FROM ${src} WHERE id=?)`).join(',')} WHERE id=?`).run(...key.map(() => z), y);
+    expect(b.query(`SELECT 1 FROM ${src} WHERE id=?`).get(z)).toBeNull();
+    expectExact(a, 'UPDATE OR REPLACE deleted a different row');
+    expectCutExact(a, table, 'UPDATE OR REPLACE');
+  });
+
+  test('provenance REPLACE on another row\'s pid: counts and the KNN cut stay exact', () => {
+    const { path, a } = fixture(); pragmas(a);
+    const b = pragmas(connect(path));
+    const [x, y] = [state(a), state(a)];
+    expectExact(a, 'initial');
+    const pid = (id: number) => b.query<{ pid: number }, [number]>("SELECT pid FROM vector_provenance WHERE vec_table='vec_state_entries' AND vec_rowid=?").get(id)?.pid;
+    b.query(`INSERT OR REPLACE INTO vector_provenance(pid,vec_table,vec_rowid,space_id,execution_binding,embedding_path,input_sha256,basis)
+      SELECT ?,vec_table,vec_rowid,space_id,execution_binding,embedding_path,input_sha256,basis FROM vector_provenance
+      WHERE vec_table='vec_state_entries' AND vec_rowid=?`).run(pid(x)!, y);
+    expect(pid(x)).toBeUndefined(); // x's provenance was the conflict victim
+    expectExact(a, 'INSERT OR REPLACE onto another pid');
+    expectCutExact(a, 'vec_state_entries', 'INSERT OR REPLACE onto another pid');
+    const z = state(a);
+    expectExact(a, 'before UPDATE OR REPLACE');
+    b.query("UPDATE OR REPLACE vector_provenance SET pid=? WHERE vec_table='vec_state_entries' AND vec_rowid=?").run(pid(y)!, z);
+    expect(pid(y)).toBeUndefined();
+    expectExact(a, 'UPDATE OR REPLACE onto another pid');
+    expectCutExact(a, 'vec_state_entries', 'UPDATE OR REPLACE onto another pid');
+  });
+
+  for (const table of TABLES) test(`${table}: a key moved through rowid, _rowid_ or oid is logged`, () => {
+    const { path, a } = fixture(); pragmas(a);
+    const b = pragmas(connect(path));
+    const src = source(table);
+    const [x, y] = [make[table](a), make[table](a)];
+    b.query(`UPDATE ${src} SET embedding_status='pending' WHERE id=?`).run(y);
+    expectExact(a, 'initial');
+    expectCutExact(a, table, 'initial');
+    // The reviewer's swap: x (eligible) and y (pending) exchange source keys; no physical vector changes.
+    b.query(`UPDATE ${src} SET rowid=1000000 WHERE id=?`).run(x);
+    b.query(`UPDATE ${src} SET _rowid_=? WHERE id=?`).run(x, y);
+    b.query(`UPDATE ${src} SET oid=? WHERE id=1000000`).run(y);
+    expectExact(a, 'keys swapped through rowid aliases');
+    expectCutExact(a, table, 'keys swapped through rowid aliases');
+    // Other spellings SQLite accepts: case, quoting, a row-value SET.
+    b.query(`UPDATE ${src} SET OID=2000000 WHERE id=?`).run(x);
+    b.query(`UPDATE ${src} SET (embedding_status, "_rowid_") = ('complete', ?) WHERE id=2000000`).run(x);
+    expectExact(a, 'aliases in other spellings');
+    expectCutExact(a, table, 'aliases in other spellings');
+    // Controls: the named key and an UPSERT moving it.
+    b.query(`UPDATE ${src} SET id=id+100 WHERE id=?`).run(x);
+    expectExact(a, 'UPDATE SET id');
+    const cols = columnsOf(b, src);
+    b.query(`INSERT INTO ${src}(${cols}) SELECT ${cols} FROM ${src} WHERE id=? ON CONFLICT DO UPDATE SET id=id+100`).run(y);
+    expectExact(a, 'UPSERT DO UPDATE SET id');
+  });
+
+  test('a foreign-key cascade from the file manifest is logged (plain DELETE and a REPLACE on the parent)', () => {
+    const { path, a } = fixture(); pragmas(a);
+    const b = pragmas(connect(path));
+    const [x, y] = [file(a), file(a)];
+    expectExact(a, 'initial');
+    const parent = (id: number) => b.query<{ file_id: number }, [number]>('SELECT file_id FROM project_files WHERE id=?').get(id)!.file_id;
+    b.query('DELETE FROM project_file_manifest WHERE id=?').run(parent(x));
+    expectExact(a, 'cascade from DELETE');
+    const p = parent(y);
+    b.query(`INSERT OR REPLACE INTO project_file_manifest(file_path,file_hash,file_mtime,file_size,parser_type,file_category,write_authority,index_status)
+      SELECT file_path,'changed',file_mtime,file_size,parser_type,file_category,write_authority,index_status FROM project_file_manifest WHERE id=?`).run(p);
+    expect(b.query('SELECT 1 FROM project_files WHERE id=?').get(y)).toBeNull();
+    expectExact(a, 'cascade from a REPLACE conflict on the parent');
+  });
+
+  test('startup restores a missing or altered prune trigger, and the log stays bounded', () => {
+    const { a } = fixture(); pragmas(a);
+    const id = state(a);
+    const toggle = a.query("UPDATE state_entries SET embedding_status=CASE embedding_status WHEN 'complete' THEN 'pending' ELSE 'complete' END WHERE id=?");
+    for (const damage of ['DROP TRIGGER vcl_prune', "DROP TRIGGER vcl_prune; CREATE TRIGGER vcl_prune AFTER INSERT ON vector_coverage_log WHEN 0 BEGIN SELECT 1; END"]) {
+      a.exec(damage);
+      expect(missingCoverageLogTriggers(a).map(t => t.name)).toEqual(['vcl_prune']);
+      watch();
+      expectExact(a, `prune damaged: ${damage.slice(0, 20)}`, TABLES); // the reference form has no ineligible list
+      expect(events.every(e => e.event === 'reference')).toBe(true); // exact, by the reference path, while it is damaged
+      prepareVectorRecoveryStartup(a);
+      expect(missingCoverageLogTriggers(a)).toEqual([]);
+      a.exec('BEGIN'); for (let i = 0; i < 70_000; i++) toggle.run(id); a.exec('COMMIT');
+      expect(a.query<{ n: number }, []>('SELECT count(*) AS n FROM vector_coverage_log').get()!.n).toBeLessThanOrEqual(66_559);
+      expectExact(a, 'after restore');
+    }
   });
 });

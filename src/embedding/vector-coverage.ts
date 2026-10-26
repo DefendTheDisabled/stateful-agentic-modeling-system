@@ -7,7 +7,8 @@
  * Here each connection (for a file database, this process; see memoStore) keeps g's inputs per physical rowid and
  * refreshes only rowids that may have changed:
  * - source rows and provenance change only through writes that fire vector_coverage_log triggers (any writer, any
- *   connection, including REPLACE, whose insert half fires); the log is read in the caller's snapshot;
+ *   connection; REPLACE conflict victims and key changes through any rowid alias included, see
+ *   coverageLogTriggerDefinitions); the log is read in the caller's snapshot;
  * - physical vectors cannot carry triggers (vec0 shadow tables refuse them), so every call re-reads the vec0 chunk
  *   records and diffs them against the previous read: a changed chunk's rowids are re-checked;
  * - the eligibility key (spaces, bindings) is read fresh by the caller on every call; a new key re-sums the inputs.
@@ -38,40 +39,111 @@ const REPLAY_LIMIT = 20_000;
 
 const normalized = (sql: string) => sql.replace(/\bIF\s+NOT\s+EXISTS\s+/i, '').replace(/;\s*$/, '').replace(/\s+/g, ' ').trim();
 
-/** Triggers that write a rowid to vector_coverage_log whenever a coverage input other than the vec0 rows changes. */
-export function coverageLogTriggerDefinitions(): ReadonlyArray<{ name: string; sourceTable: string; sql: string }> {
-  const log = (table: string, row: string) => `INSERT INTO vector_coverage_log(vec_table,vec_rowid) VALUES (${table},${row});`;
-  const defs = [
+/** The log keeps its last 65536 entries; whatever else is missing, this trigger alone bounds it (it is restored with the
+ * input triggers). */
+const PRUNE_TRIGGER_SQL = `CREATE TRIGGER vcl_prune AFTER INSERT ON vector_coverage_log WHEN NEW.seq % 1024 = 0
+BEGIN DELETE FROM vector_coverage_log WHERE seq <= NEW.seq - 65536; END`;
+/** Migration 18's log DDL (schema.ts VECTOR_PROVENANCE_DDL). The random tag lets a reader detect rollback-reused
+ * sequence numbers. */
+export const COVERAGE_LOG_DDL = `CREATE TABLE IF NOT EXISTS vector_coverage_log (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, vec_table TEXT NOT NULL, vec_rowid INTEGER NOT NULL,
+  tag INTEGER NOT NULL DEFAULT (random())
+) STRICT;
+${PRUNE_TRIGGER_SQL.replace('CREATE TRIGGER', 'CREATE TRIGGER IF NOT EXISTS')};`;
+
+const quoted = (name: string) => `"${name.replaceAll('"', '""')}"`;
+/** Uniqueness constraints of `table` besides its rowid, as column lists: with the rowid, the only ways a REPLACE
+ * conflict deletes a row. Null when a key column is an expression, whose conflicts cannot be named in SQL here. */
+function uniqueKeys(db: Database, table: string): string[][] | null {
+  const keys: string[][] = [];
+  for (const index of db.query<{ name: string; unique: number }, [string]>('SELECT name, "unique" FROM pragma_index_list(?) ORDER BY name').all(table)) {
+    if (!index.unique) continue;
+    const columns = db.query<{ name: string | null }, [string]>('SELECT name FROM pragma_index_info(?) ORDER BY seqno').all(index.name);
+    if (!columns.length || columns.some(c => !c.name)) return null;
+    keys.push(columns.map(c => c.name!));
+  }
+  return keys;
+}
+
+interface TriggerDefinition { name: string; sourceTable: string; sql: string }
+/** Every name an UPDATE can use for `table`'s rowid: its INTEGER PRIMARY KEY column, if any, and the three aliases.
+ * SQLite matches an `UPDATE OF` column list against the names in the SET clause, so a trigger watching the key must list
+ * them all (`UPDATE OF id` alone misses `SET rowid=`). */
+function rowidNames(db: Database, table: string): string[] {
+  const pk = db.query<{ name: string; type: string }, [string]>('SELECT name, type FROM pragma_table_info(?) WHERE pk > 0').all(table);
+  return [...(pk.length === 1 && pk[0]!.type.toUpperCase() === 'INTEGER' ? [pk[0]!.name] : []), 'rowid', '_rowid_', 'oid'];
+}
+/** Triggers that write to vector_coverage_log every row whose coverage inputs (source status and existence, provenance)
+ * may change, whatever statement changes them, plus the log's prune trigger:
+ * - AFTER INSERT / DELETE log the row; AFTER UPDATE logs it when its status or key changes, watching every spelling of
+ *   the key (rowidNames). Updates of other columns fire nothing, so access tracking pays no trigger cost.
+ * - A REPLACE conflict deletes rows without firing DELETE triggers (SAMS connections keep recursive_triggers OFF, as do
+ *   other writers by default), so BEFORE INSERT, and BEFORE UPDATE of a uniqueness constraint's columns, log every row
+ *   that constraint could make the victim. A source row's rowid victim has the new row's own key, which the AFTER
+ *   trigger logs; provenance is keyed by (vec_table,vec_rowid), so its rowid (pid) victim is logged here too. Logging a
+ *   row that is not deleted (no conflict, OR IGNORE) only refreshes it.
+ * - Foreign-key cascades fire the child's DELETE / UPDATE triggers (with recursive_triggers OFF too).
+ * The definitions follow the live schema's uniqueness constraints; a later constraint changes them, and a mismatch makes
+ * the affected families use the reference computation until the next install. */
+export function coverageLogTriggerDefinitions(db: Database): TriggerDefinition[] {
+  const log = (rows: string) => `INSERT INTO vector_coverage_log(vec_table,vec_rowid) ${rows};`;
+  const columns = (names: string[]) => [...new Set(names)].map(quoted).join(',');
+  const defs: TriggerDefinition[] = [{ name: 'vcl_prune', sourceTable: 'vector_coverage_log', sql: PRUNE_TRIGGER_SQL }];
+  /** keyColumns: a constraint on exactly these columns names only victims with the new row's own key (logged after). */
+  const victims = (prefix: string, table: string, key: (row: string) => string, rowidVictims: boolean, keyColumns: string[] = []) => {
+    const all = uniqueKeys(db, table);
+    if (!all) return; // supported() refuses this table's families
+    const same = (cols: string[]) => cols.length === keyColumns.length && cols.every(c => keyColumns.includes(c));
+    const keys = all.filter(cols => !same(cols));
+    const matches = keys.map(cols => (row: string) => cols.map(c => `v.${quoted(c)} = ${row}.${quoted(c)}`).join(' AND '));
+    if (rowidVictims) matches.push(row => `v.rowid = ${row}.rowid`);
+    if (!matches.length) return;
+    const select = (extra: string) => matches.map(match => `SELECT ${key('v')} FROM ${table} v WHERE ${match('NEW')}${extra}`).join(' UNION ALL ');
+    const watched = [...keys.flat(), ...(rowidVictims ? rowidNames(db, table) : [])];
+    const changed = [...new Set(keys.flat())].map(c => `NEW.${quoted(c)} IS NOT OLD.${quoted(c)}`)
+      .concat(rowidVictims ? ['NEW.rowid IS NOT OLD.rowid'] : []).join(' OR ');
+    defs.push(
+      { name: `${prefix}_victims_insert`, sourceTable: table,
+        sql: `CREATE TRIGGER ${prefix}_victims_insert BEFORE INSERT ON ${table} BEGIN ${log(select(''))} END` },
+      { name: `${prefix}_victims_update`, sourceTable: table,
+        sql: `CREATE TRIGGER ${prefix}_victims_update BEFORE UPDATE OF ${columns(watched)} ON ${table} WHEN ${changed}
+          BEGIN ${log(select(' AND v.rowid IS NOT OLD.rowid'))} END` });
+  };
+  const provenance = (row: string) => `${row}.vec_table,${row}.vec_rowid`;
+  defs.push(
     { name: 'vcl_provenance_insert', sourceTable: 'vector_provenance',
-      sql: `CREATE TRIGGER vcl_provenance_insert AFTER INSERT ON vector_provenance BEGIN ${log('NEW.vec_table', 'NEW.vec_rowid')} END` },
+      sql: `CREATE TRIGGER vcl_provenance_insert AFTER INSERT ON vector_provenance BEGIN ${log(`VALUES (${provenance('NEW')})`)} END` },
     { name: 'vcl_provenance_delete', sourceTable: 'vector_provenance',
-      sql: `CREATE TRIGGER vcl_provenance_delete AFTER DELETE ON vector_provenance BEGIN ${log('OLD.vec_table', 'OLD.vec_rowid')} END` },
+      sql: `CREATE TRIGGER vcl_provenance_delete AFTER DELETE ON vector_provenance BEGIN ${log(`VALUES (${provenance('OLD')})`)} END` },
+    // No production writer updates provenance in place; any update is logged.
     { name: 'vcl_provenance_update', sourceTable: 'vector_provenance',
-      sql: `CREATE TRIGGER vcl_provenance_update AFTER UPDATE ON vector_provenance BEGIN ${log('OLD.vec_table', 'OLD.vec_rowid')} ${log('NEW.vec_table', 'NEW.vec_rowid')} END` },
-  ];
+      sql: `CREATE TRIGGER vcl_provenance_update AFTER UPDATE ON vector_provenance BEGIN ${log(`VALUES (${provenance('OLD')})`)} ${log(`VALUES (${provenance('NEW')})`)} END` });
+  victims('vcl_provenance', 'vector_provenance', provenance, true, ['vec_table', 'vec_rowid']);
   for (const [id, source] of Object.entries(VECTOR_SOURCES)) {
-    const name = `vcl_${source.trigger}`, table = `'${id}'`;
+    const name = `vcl_${source.trigger}`, family = `'${id}'`;
     defs.push(
       { name: `${name}_insert`, sourceTable: source.table,
-        sql: `CREATE TRIGGER ${name}_insert AFTER INSERT ON ${source.table} BEGIN ${log(table, 'NEW.id')} END` },
+        sql: `CREATE TRIGGER ${name}_insert AFTER INSERT ON ${source.table} BEGIN ${log(`VALUES (${family},NEW.rowid)`)} END` },
       { name: `${name}_delete`, sourceTable: source.table,
-        sql: `CREATE TRIGGER ${name}_delete AFTER DELETE ON ${source.table} BEGIN ${log(table, 'OLD.id')} END` },
+        sql: `CREATE TRIGGER ${name}_delete AFTER DELETE ON ${source.table} BEGIN ${log(`VALUES (${family},OLD.rowid)`)} END` },
       { name: `${name}_update`, sourceTable: source.table,
-        sql: `CREATE TRIGGER ${name}_update AFTER UPDATE OF embedding_status,id ON ${source.table}
-          WHEN OLD.embedding_status IS NOT NEW.embedding_status OR OLD.id IS NOT NEW.id
-          BEGIN ${log(table, 'OLD.id')} ${log(table, 'NEW.id')} END` });
+        sql: `CREATE TRIGGER ${name}_update AFTER UPDATE OF ${columns(['embedding_status', ...rowidNames(db, source.table)])} ON ${source.table}
+          WHEN OLD.embedding_status IS NOT NEW.embedding_status OR OLD.rowid IS NOT NEW.rowid
+          BEGIN ${log(`VALUES (${family},OLD.rowid)`)} ${log(`VALUES (${family},NEW.rowid)`)} END` });
+    victims(name, source.table, row => `${family},${row}.rowid`, false);
   }
   return defs;
 }
-/** Missing or changed definitions. The log table's own prune trigger is part of its DDL and checked with it. */
-export function missingCoverageLogTriggers(db: Database): ReturnType<typeof coverageLogTriggerDefinitions> {
+/** Missing or changed definitions, the prune trigger included. */
+export function missingCoverageLogTriggers(db: Database): TriggerDefinition[] {
   const stored = new Map(db.query<{ name: string; sql: string }, []>(
     "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'vcl_%'").all().map(row => [row.name, row.sql]));
-  return coverageLogTriggerDefinitions().filter(t => normalized(stored.get(t.name) ?? '') !== normalized(t.sql));
+  return coverageLogTriggerDefinitions(db).filter(t => normalized(stored.get(t.name) ?? '') !== normalized(t.sql));
 }
-/** Installed wherever provenance triggers are (installProvenanceTriggers); a source-table rebuild drops its triggers.
- * Never installs before the log table exists, nor on a missing source table. Not a currency event: the log only
- * enables reuse of exact coverage, and while any trigger is missing the reference computation is used. */
+/** Installed wherever provenance triggers are (installProvenanceTriggers) and at startup; a source-table rebuild drops
+ * its triggers, and a missing or altered prune trigger is restored here too. Never installs before the log table exists,
+ * nor on a missing source table. Not a currency event: the log only enables reuse of exact coverage, and while any
+ * trigger is missing the reference computation is used. */
 export function installCoverageLogTriggers(db: Database): void {
   const tables = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(r => r.name));
   if (!tables.has('vector_coverage_log')) return;
@@ -149,9 +221,11 @@ function supported(db: Database, table: string): boolean {
   try {
     const family = vectorFamily(table);
     ok = !!family && table in VECTOR_SOURCES && (family.storage.kind ?? 'vec0') === 'vec0' && !family.storage.binding
-      && !!db.query("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='vcl_prune'").get()
-      // This family's source triggers and the provenance triggers; another family's missing trigger does not matter.
-      && !missingCoverageLogTriggers(db).some(t => t.sourceTable === 'vector_provenance' || t.sourceTable === family.sourceTables[0])
+      // Every uniqueness constraint of the inputs can be named in a victim trigger (no expression keys).
+      && uniqueKeys(db, 'vector_provenance') !== null && uniqueKeys(db, family.sourceTables[0]!) !== null
+      // The prune, provenance and this family's source triggers, each exactly as defined; another family's missing
+      // trigger does not matter.
+      && !missingCoverageLogTriggers(db).some(t => ['vector_coverage_log', 'vector_provenance', family.sourceTables[0]].includes(t.sourceTable))
       && db.query<{ v: string }, []>('SELECT vec_version() AS v').get()?.v === VEC0_LAYOUT_VERSION
       && db.query<{ name: string }, []>(`SELECT name FROM pragma_table_info('${table}_chunks') ORDER BY cid`).all()
         .map(r => r.name).join(',') === 'chunk_id,size,validity,rowids';
@@ -184,7 +258,7 @@ const sameBytes = (a: Uint8Array, b: Uint8Array) => a.byteLength === b.byteLengt
 function grow<T extends Uint8Array | Uint32Array>(array: T, need: number): T {
   if (need < array.length) return array;
   if (need > MAX_TRACKED_ROWID) throw new Unsupported();
-  const next = new (array.constructor as new (n: number) => T)(Math.max(need + 1, array.length * 2));
+  const next = new (array.constructor as new (n: number) => T)(Math.min(Math.max(need + 1, array.length * 2), MAX_TRACKED_ROWID + 1));
   next.set(array); return next;
 }
 interface LogPosition { seq: number; tag: number | null; high: number | null }
