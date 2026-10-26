@@ -576,7 +576,7 @@ interface Waiter {
 type ResponseArrival =
   | { readonly kind: 'ok'; readonly vectors: readonly Float32Array[] }
   | { readonly kind: 'error'; readonly reason: FailureReason }
-  | { readonly kind: 'lost' };
+  | { readonly kind: 'lost' | 'closed' };
 
 /**
  * One `embed()` invocation's event budget (§9.1 item 20).
@@ -700,6 +700,8 @@ interface LiveConnection {
    *  would catch a genuinely uninitialised channel. */
   channel: FramedChannel;
   phase: Phase;
+  /** First terminal cause: only a transport close permits the one resend. */
+  closedArrival: 'lost' | 'closed';
   readonly nonceC: string;
   nonceS: string | null;
   health: HealthObject | null;
@@ -772,6 +774,7 @@ export class BrokerClient {
   private readonly deps: BrokerClientDependencies;
 
   private connection: LiveConnection | null = null;
+  private closeRevision = 0;
   private requestCounter = 0;
 
   /**
@@ -957,6 +960,7 @@ export class BrokerClient {
   }
 
   async close(): Promise<void> {
+    this.closeRevision += 1;
     if (this.connection !== null) this.drop(this.connection, 'lost');
     await Promise.resolve();
   }
@@ -984,12 +988,26 @@ export class BrokerClient {
    * refused locally reports no binding at all — and is read from the connection rather than
    * from the client, because only the former is a fact about *these* vectors. See
    * {@link CallAttribution}.
+   *
+   * CP-106 idle recovery permits one fresh establishment after a READY transport
+   * closes. Its discovery/election/repair stages retain their existing bounds;
+   * a second request loss fails closed, with no CPU fallback.
    */
   async embed(
     request: EmbedRequest,
     call: CallEvents = newCallEvents(),
     attribution?: CallAttribution,
   ): Promise<(Float32Array | null)[]> {
+    return this.embedAttempt(request, call, attribution, true);
+  }
+
+  private async embedAttempt(
+    request: EmbedRequest,
+    call: CallEvents,
+    attribution: CallAttribution | undefined,
+    retryClosed: boolean,
+  ): Promise<(Float32Array | null)[]> {
+    const closeRevision = this.closeRevision;
     const allNull = (): (Float32Array | null)[] => request.texts.map(() => null);
 
     // §4.5's kind/item-count agreement, refused LOCALLY and before a connection is opened.
@@ -1136,6 +1154,20 @@ export class BrokerClient {
       }
       if (arrival.vectors.length > 0) this.lastProducedAttributionValue = producingAttribution;
       return [...arrival.vectors];
+    }
+
+    // A busy caller can miss the socket-close callback while the supervisor
+    // retires normally. Reuse the ordinary shared establishment, including its
+    // proof/READY/profile gates, then resend ONCE with a fresh request id and
+    // per-connection attribution. Protocol refusals and explicit close() are
+    // deliberately not this case. A recovered transport loss is not an outage.
+    if (arrival.kind === 'closed' && retryClosed && closeRevision === this.closeRevision) {
+      if (attribution) {
+        attribution.binding = null;
+        attribution.attribution = null;
+        delete attribution.miss;
+      }
+      return this.embedAttempt(request, call, attribution, false);
     }
 
     this.emitOnce(call, arrival.kind === 'error' ? arrival.reason : 'unreachable');
@@ -1365,14 +1397,11 @@ export class BrokerClient {
 
     // §4.3's auto-start, composition element (e). ONE election per establishment.
     //
-    // **"Exactly once" is expressed as straight-line code, not as a counter.** §4.7 freezes
-    // the budget as *"one call performs at most one reconnect in total"* — per call, not per
-    // client — and there is no loop back to this branch, so a second `no_supervisor` after the
-    // election falls through to the refusal below. A guard variable was written and removed:
-    // with no loop it could never be false, which is an assertion whose passing is not
-    // evidence of the property it names. The counting election seam in the test is what makes
-    // the property observable, because a functional arm passes either way — the call fails
-    // whether it elected once or twice.
+    // Exactly once per establishment, not per client: no loop returns to this
+    // branch, so a second no_supervisor after election falls through to refusal.
+    // The CP-106 READY-transport-close exception may start one fresh establishment
+    // from embedAttempt; it never retries a completed startup/repair refusal.
+    // The counting election seam tests this bound, not merely the final failure.
     const autoStart = this.deps.autoStart;
 
     if (autoStart !== undefined && this.shouldAutoStart(result)) {
@@ -1409,9 +1438,9 @@ export class BrokerClient {
       // `no_supervisor` (or Linux's narrowly recoverable torn pair); repair is for a pair that is present
       // and whose supervisor is dead, hung, or stuck `draining`. A call cannot need both, and
       // sequencing them would spend an election *and* a repair — lock wait, two probes, the
-      // M-3 gap, a termination and a successor spawn — inside one `embed()`. §4.7 bounds a
-      // call to one recovery attempt in total; the next request retries if this one did not
-      // fix it, which is §4.11.5's already-accepted one-request recovery delay.
+      // M-3 gap, a termination and a successor spawn — inside one establishment.
+      // A failed establishment remains final for this call; the READY-transport-
+      // close resend in embedAttempt does not retry that refusal.
       //
       // **Exactly-once is straight-line code, not a counter** — the same reasoning the
       // election branch records above. There is no loop back to here, so a guard variable
@@ -2122,6 +2151,7 @@ export class BrokerClient {
       // so the two cannot be constructed in one expression.
       channel: undefined as unknown as FramedChannel,
       phase: 'awaiting_server_proof',
+      closedArrival: 'lost',
       nonceC,
       nonceS: null,
       health: null,
@@ -2143,11 +2173,19 @@ export class BrokerClient {
     connection.channel = new FramedChannel('response', socket, socket, {
       onFrame: (frame) => { this.onFrame(connection, frame.json, frame.payload); },
       onFatal: (error) => {
+        if (connection.phase === 'ready' && error.reason === 'partial_write') {
+          this.drop(connection, 'closed');
+          return;
+        }
         const postProofWrite = connection.phase === 'awaiting_health' && error.reason === 'partial_write';
         this.failHandshake(connection, postProofWrite ? 'proven_peer_closed' : 'proof_failed',
           postProofWrite ? 'outbound write failed after server proof' : 'framing error');
       },
       onClose: () => {
+        if (connection.phase === 'ready') {
+          this.drop(connection, 'closed');
+          return;
+        }
         const postProof = connection.phase === 'awaiting_health';
         this.failHandshake(connection, postProof ? 'proven_peer_closed' : 'unreachable',
           postProof ? 'closed after server proof' : 'peer closed');
@@ -2445,6 +2483,9 @@ export class BrokerClient {
     json: string,
     localWaitMs: number,
   ): Promise<ResponseArrival> {
+    // Closure can be observed after ensureConnected returned but before this
+    // continuation. Do not install a new waiter on an already-dropped channel.
+    if (connection.phase === 'closed') return { kind: connection.closedArrival };
     const arrival = new Promise<ResponseArrival>((resolve) => {
       const timer = setTimeout(() => {
         connection.waiters.delete(requestId);
@@ -2460,9 +2501,10 @@ export class BrokerClient {
     try {
       await connection.channel.sendRequest(json);
     } catch {
-      connection.waiters.delete(requestId);
-      this.drop(connection, 'lost');
-      return { kind: 'lost' };
+      // drop resolves AND clears the waiter's timer. If a protocol failure
+      // already dropped it, retain that first terminal cause rather than
+      // relabelling it as a retryable write loss.
+      this.drop(connection, 'closed');
     }
     return arrival;
   }
@@ -2588,8 +2630,9 @@ export class BrokerClient {
     this.drop(connection, 'lost');
   }
 
-  private drop(connection: LiveConnection, arrival: 'lost'): void {
+  private drop(connection: LiveConnection, arrival: 'lost' | 'closed'): void {
     if (connection.phase === 'closed') return;
+    connection.closedArrival = arrival;
     connection.phase = 'closed';
     for (const [, waiter] of connection.waiters) {
       if (waiter.timer !== null) clearTimeout(waiter.timer);

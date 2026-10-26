@@ -5,8 +5,9 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 
 export interface RuntimeJob {
   root: string; owner: string; hold: string; run: string; sourceRoot: string;
-  mode: 'gpu' | 'cpu_only'; arm: 'smoke' | 'cold' | 'parity' | 'deaths' | 'no_device' | 'replacement_exhaustion' | 'hang';
+  mode: 'gpu' | 'cpu_only'; arm: 'smoke' | 'cold' | 'parity' | 'deaths' | 'no_device' | 'replacement_exhaustion' | 'hang' | 'idle_bulk' | 'idle_retire';
   workerEntry?: string; custodyDeadlineMs?: number; coldSamples?: number; childWatchdogMs?: number;
+  controlSourceRoot?: string;
 }
 export function readJob(path: string): RuntimeJob {
   const job = JSON.parse(readFileSync(path, 'utf8')) as RuntimeJob;
@@ -16,7 +17,8 @@ export function readJob(path: string): RuntimeJob {
   assert.equal(marker.owner, job.owner);
   assert(/CP106 runtime/.test(marker.purpose), 'old broker evidence is not a runtime test root');
   assert(['gpu', 'cpu_only'].includes(job.mode));
-  assert(['smoke', 'cold', 'parity', 'deaths', 'no_device', 'replacement_exhaustion', 'hang'].includes(job.arm), 'explicit known arm required');
+  assert(['smoke', 'cold', 'parity', 'deaths', 'no_device', 'replacement_exhaustion', 'hang', 'idle_bulk', 'idle_retire'].includes(job.arm), 'explicit known arm required');
+  if (job.arm === 'idle_bulk') assert(job.controlSourceRoot && isAbsolute(job.controlSourceRoot), 'explicit migration-17 control source required');
   if (job.childWatchdogMs !== undefined) assert(Number.isInteger(job.childWatchdogMs) && job.childWatchdogMs >= 1_000 && job.childWatchdogMs <= 20 * 60_000);
   if (job.arm === 'no_device' || job.arm === 'replacement_exhaustion') {
     assert.equal(job.workerEntry, join(job.sourceRoot, 'tests/fixtures/cp106-runtime/fault-worker.ts'), 'GPU factory fault requires the explicit real-worker fixture');
