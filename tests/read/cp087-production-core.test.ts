@@ -14,7 +14,8 @@ import { applyVecSchema } from '../../src/core/schema.js';
 import { hybridSearch, resolveSearchFamily, type SearchCallObservation, type SearchTrace, type SearchTuning } from '../../src/read/search.js';
 import { drainCoverageBatch } from '../../src/write/search-coverage-maintenance.js';
 import { supersedeEntry, writeEntry } from '../../src/write/tools.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+// CP-stm-106 G1 (§2.4.3-§2.4.4): vectors are compared only with produced provenance in the query's space.
+import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors, storedMeaningCorpus } from '../fixtures/cp106-vectors.js';
 import { resultLabels } from '../../src/read/search-labels.js';
 import type { SearchInput, SessionContext, SupersedeInput, WriteInput } from '../../src/types.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
@@ -34,7 +35,7 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) { try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch { /* supervisor cleanup */ } }
 });
 
-async function fixture(): Promise<{ db: Database; provider: MockEmbeddingProvider; vec: boolean; ids: Record<string, string> }> {
+async function fixture(): Promise<{ db: Database; provider: MockEmbeddingProvider; vec: boolean; ids: Record<string, string>; written: number }> {
   const dir = createIsolatedTestDir('cp087-core');
   dirs.push(dir);
   mkdirSync(join(dir, '.state'), { recursive: true });
@@ -64,7 +65,23 @@ async function fixture(): Promise<{ db: Database; provider: MockEmbeddingProvide
   await add('rare', { type: 'decision', title: 'Rare term', content: 'zygomorphic coverage appears once', confidence: 0.6 });
   ids.retired = (await supersedeEntry(db, { entry_id: ids.cost, new_content: 'latency of coverage after the index: postings make search fast', reason: 'fixture' } as SupersedeInput, provider, WRITER)).new_entry_id;
   ids.retiredOld = ids.cost;
-  return { db, provider, vec, ids };
+  // CP-stm-106 G1 review S1/S2: every suite here rests on a STORED meaning corpus written by the real writers, not only
+  // on query embedding. Checked against an independent count: the six writes and one supersede above.
+  const written = WRITER_CALLS;
+  if (vec) expectStoredCorpus(db, written);
+  return { db, provider, vec, ids, written };
+}
+
+/** The fixture's writer calls (six writeEntry, one supersedeEntry); each installs one row and must store its vector. */
+const WRITER_CALLS = 7;
+
+/** One physical vector, one produced provenance row and one complete row per written entry; nothing more, nothing less. */
+function expectStoredCorpus(db: Database, written: number): void {
+  const corpus = storedMeaningCorpus(db);
+  const produced = db.query<{ c: number }, []>("SELECT count(*) AS c FROM vector_provenance WHERE vec_table='vec_state_entries' AND basis='produced'").get()!.c;
+  const complete = db.query<{ c: number }, []>("SELECT count(*) AS c FROM state_entries WHERE embedding_status='complete'").get()!.c;
+  const rows = db.query<{ c: number }, []>('SELECT count(*) AS c FROM state_entries').get()!.c;
+  expect({ rows, ...corpus, produced, complete }).toEqual({ rows: written, vectors: written, provenance: written, produced: written, complete: written });
 }
 
 const rowOf = (db: Database, entryId: string) => db.query<{ id: number }, [string]>('SELECT id FROM state_entries WHERE entry_id = ?').get(entryId)!.id;
@@ -83,6 +100,16 @@ const QUERIES: SearchInput[] = [
   { query: 'postings coverage latency', include_archived: true, max_results: 10 },
   { query: 'zygomorphic', max_results: 5 },
 ];
+
+describe('CP-stm-106 G1 S2 - the stored-corpus check discriminates', () => {
+  test('control: deleting one physical vector fails the check the fixture applies', async () => {
+    const { db, vec, ids, written } = await fixture();
+    expect(vec).toBe(true);
+    expectStoredCorpus(db, written);
+    db.query('DELETE FROM vec_state_entries WHERE rowid = ?').run(rowOf(db, ids.ranker));
+    expect(() => expectStoredCorpus(db, written)).toThrow();
+  });
+});
 
 describe('CP-087 B2c: indexed hybrid equals exact uncached (BD3)', () => {
   test('clean index: every query mode reads postings and equals forced uncached, byte for byte', async () => {
@@ -140,7 +167,10 @@ describe('CP-087 B2c: indexed hybrid equals exact uncached (BD3)', () => {
   test('local embedding failure takes the frozen L1 fallback without a second provider call', async () => {
     const { db, vec } = await fixture();
     let calls = 0;
-    const failing = { ...new MockEmbeddingProvider(), embedQuery: async () => { calls++; throw new Error('provider down'); } } as unknown as MockEmbeddingProvider;
+    // CP-stm-106 G1: queries go only through embedQueryAttributed (src/embedding/query.ts never falls back to
+    // embedQuery), so the provider-down fault must be thrown there to reach the call-level L1 fallback.
+    const fail = async () => { calls++; throw new Error('provider down'); };
+    const failing = { ...new MockEmbeddingProvider(), embedQuery: fail, embedQueryAttributed: fail } as unknown as MockEmbeddingProvider;
     const r = await run(db, failing, QUERIES[0]!, {}, vec);
     expect(calls).toBe(1);
     expect(r.trace!.gathering!.applied).toBe('l1_fallback');

@@ -12,6 +12,8 @@ import { executeFileSearch, executeFileSearchAsync } from '../../src/files/searc
 import type { EmbeddingProvider, FileSearchParams } from '../../src/types.js';
 import { fixture, federationFixture, seed, meta, vector, UUID, OTHER } from '../fixtures/cp084.js';
 import { certifyTestSessions } from '../session/session-test-helpers.js';
+import { attestTestVectors, TEST_VECTOR_ATTRIBUTION } from '../fixtures/cp106-vectors.js';
+import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
 
 // POSIX permits rename of an open file, so it cannot discriminate this Bun/SQLite lifetime bug.
 const windows = process.platform === 'win32' ? test : test.skip;
@@ -210,6 +212,8 @@ function seedFile(db: Database): void {
   db.run(`INSERT INTO project_files(id,file_id,section_key,section_hash,chunk_index,chunk_content,section_heading,line_start,line_end)
     VALUES (1,1,'lifecycle','lifecycle-hash',0,'lifecycle file body','Lifecycle',1,3)`);
   db.run('INSERT INTO vec_project_files(rowid,chunk_embedding) VALUES (?,?)', [1, vector()]);
+  // CP-stm-106 G1 (§2.4.3-§2.4.4): a planted vector is compared only with produced provenance.
+  attestTestVectors(db, 'vec_project_files', [1]);
 }
 
 describe('Windows transient file-search statements', () => {
@@ -222,9 +226,13 @@ describe('Windows transient file-search statements', () => {
         ...(kind.startsWith('filtered') || kind === 'inference-error' ? { file_path_pattern: kind === 'filtered-empty' ? 'missing/*' : 'docs/*' } : {}) };
       let result: ReturnType<typeof executeFileSearch> | undefined, failure: unknown, inferred = false;
       // Deterministic vector/fault only: no embedding backend, model, GPU, or external provider is loaded.
-      const stub: EmbeddingProvider = { dimensions: 768, modelId: 'lifecycle-fixture',
+      // CP-stm-106 G1: queries are embedded only through embedQueryAttributed, in the vectors' (synthetic) space.
+      const stub: EmbeddingProvider = { dimensions: 768, modelId: EMBEDDING_MODEL_ID,
         async embedDocument() { throw new Error('unused'); }, async embedQuery() {
           inferred = true; if (kind === 'inference-error') throw new Error('fixture inference failure'); return vector();
+        },
+        async embedQueryAttributed(text: string) {
+          return { vector: await this.embedQuery(text), binding: TEST_VECTOR_ATTRIBUTION.binding, attribution: TEST_VECTOR_ATTRIBUTION };
         } };
       try {
         result = kind.includes('semantic') || kind === 'inference-error'

@@ -14,6 +14,7 @@ import { READ_HOW_MESSAGES, READ_NOTE_SESSION_SEARCH, lineCount, utf8Length } fr
 import { selectPassages } from '../../src/plugin/passages.js';
 import { sessionRead } from '../../src/session/session-access.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { AttributedMockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 import { cleanupDb, createTestDb, seedProjectMeta } from '../fixtures/test-helpers.js';
 import { PROJECT_IDS, PROJECT_PATHS, certifyTestSessions, createOpenCodeTestDb, seedOpenCodeData } from './session-test-helpers.js';
 
@@ -322,7 +323,8 @@ describe('CP-stm-099 Part D: session_search excerpts, pages and shape', () => {
 
   vectorTest('vector arm: a meaning-only match keeps the stored preview; a vector chunk without the words loses to the FTS chunk with them', async () => {
     expect(vecAvailable).toBe(true);
-    const provider = new MockEmbeddingProvider();
+    // CP-stm-106 G1 (§2.4.3-§2.4.4): an attributed query, and provenance for the planted vectors (below).
+    const provider = new AttributedMockEmbeddingProvider();
     provider.registerQueryEmbedding('capybara', unitVector(1));
     const meaning = indexChunk('ses_d_vec', 0, 0, `${FILLER.repeat(3)}`, '決'.repeat(201));
     db.query('INSERT INTO vec_session_messages(rowid, content_embedding) VALUES (?, ?)').run(meaning, unitVector(0.99));
@@ -330,6 +332,7 @@ describe('CP-stm-099 Part D: session_search excerpts, pages and shape', () => {
     db.query('INSERT INTO vec_session_messages(rowid, content_embedding) VALUES (?, ?)').run(vecChunk, unitVector(0.98));
     indexChunk('ses_d_vec2', 0, 1, `${FILLER}Capybara herds graze. ${FILLER}`);
     certifyTestSessions(db, ['ses_d_vec', 'ses_d_vec2']);
+    attestTestVectors(db, 'vec_session_messages', [meaning, vecChunk]);
     const t = createOpenCodeTools({
       db, readDb: db, embeddingProvider: provider, vecAvailable: true, sessionManager: new SessionManager(), federationDb: null,
       projectPath: PROJECT_PATHS.MAIN, sessionDb: openCodeDb, resolvedConfig: CONFIG_DEFAULTS,

@@ -48,9 +48,10 @@ const PRE_CP068_VERSION = CP068_MIGRATION_VERSION - 1;
  */
 const MANIFEST_HEAD = getMigrationManifest().at(-1)?.version ?? CP068_MIGRATION_VERSION;
 
+/** Real stamps 1..version: CP-stm-106 refuses a lower stamp under a foreign name (state-model:1460). */
 function stampThrough(db: Database, version: number): void {
-  for (let v = 1; v <= version; v++) {
-    db.exec(`INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (${v}, 'fixture-v${v}')`);
+  for (const m of getMigrationManifest()) {
+    if (m.version <= version) db.query('INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (?, ?)').run(m.version, m.name);
   }
 }
 

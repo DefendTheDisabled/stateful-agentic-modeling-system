@@ -25,7 +25,8 @@ import { SqlSecurityError } from '../../src/errors.js';
 import type { SessionContext, SearchInput } from '../../src/types.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { createTestDb } from '../fixtures/test-helpers.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+// CP-stm-106 G1 (§2.4.3-§2.4.4): vectors are compared only with produced provenance in the query's space.
+import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 import { RELEVANCE_GATEKEEPER_THRESHOLD } from '../../src/constants.js';
 import { pinR0FamilyForThisFile } from '../fixtures/cp087-family.js';
 // CP-stm-087: R0-pipeline contract suite; B2c is covered by the cp087-* suites and gate (a).
@@ -1403,6 +1404,7 @@ describe('CP-stm-080 Phase 1: local meaning results beside remote keyword result
       seedEntry(db, entryId, { title, content, confidence });
       const rowid = db.query<{ id: number }, [string]>('SELECT id FROM state_entries WHERE entry_id = ?').get(entryId)!.id;
       db.prepare('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(rowid, unitVector(cosine));
+      attestTestVectors(db, 'vec_state_entries', [rowid]);
     };
     expect(COSINE.mid).toBeGreaterThanOrEqual(RELEVANCE_GATEKEEPER_THRESHOLD);
     expect(COSINE.low).toBeLessThan(RELEVANCE_GATEKEEPER_THRESHOLD);
@@ -1481,7 +1483,11 @@ describe('CP-stm-080 Phase 1: local meaning results beside remote keyword result
         { ...TOOL_CONTEXT, directory: localDir, worktree: localDir } as any,
       ));
       // CP-stm-099: page members join every search page; rows and counts are unchanged.
-      expect(Object.keys(out).filter(key => key !== 'semantic_unavailable').sort()).toEqual(['next_offset', 'page', 'results', 'search_ref', 'sources', 'total_matches']);
+      // CP-stm-106 G1 (§2.4.4, §2.3.3): this remote fixture has no vector table, so its meaning arm is skipped and
+      // disclosed (sources.searched[].meaning plus the composed page note); the rows and counts are unchanged.
+      expect(Object.keys(out).filter(key => key !== 'semantic_unavailable' && key !== 'note').sort()).toEqual(['next_offset', 'page', 'results', 'search_ref', 'sources', 'total_matches']);
+      expect(out.sources.searched.find((s: { project_id: string }) => s.project_id === REMOTE_PROJECT_ID)).toMatchObject({ search: 'keyword', meaning: { status: 'skipped' } });
+      expect(out.note).toContain('remote-project: meaning skipped');
       for (const row of out.results) expect(Object.keys(row)).not.toContain('scoring_breakdown');
       const returnedRemote = out.results.find((row: { project_id: string }) => row.project_id === REMOTE_PROJECT_ID).entry_id as string;
       expect(out.results.map((row: { entry_id: string }) => row.entry_id)).toEqual([LOCAL.high, returnedRemote]);

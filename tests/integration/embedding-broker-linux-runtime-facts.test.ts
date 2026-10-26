@@ -59,9 +59,12 @@ describe('CP-stm-093 B provider defaults are resolved, never generated', () => {
     return { root, global, project, read };
   }
   test('one generated/backfilled file yields Linux CPU and Windows WebGPU without a stored pin', () => {
+    // CP-stm-106 G1 option 3 (Principal's ruling): the default follows this build's static platform capability
+    // (embedding/mode.ts). Linux (until CP-093 C1) and macOS have no GPU binding, so their default is the explicit
+    // CPU-only space; Windows has one, so GPU-only. macOS changes from webgpu to cpu under that rule.
     expect(defaultEmbeddingBrokerExecutionProvider('linux')).toBe('cpu');
     expect(defaultEmbeddingBrokerExecutionProvider('win32')).toBe('webgpu');
-    expect(defaultEmbeddingBrokerExecutionProvider('darwin')).toBe('webgpu');
+    expect(defaultEmbeddingBrokerExecutionProvider('darwin')).toBe('cpu');
     const l = layout();
     expect(l.read('linux')).toBe('cpu');
     expect(l.read('win32')).toBe('webgpu');
@@ -85,8 +88,9 @@ describe('CP-stm-093 B provider defaults are resolved, never generated', () => {
     const custom = join(l.root, 'custom'); mkdirSync(custom);
     writeFileSync(join(custom, 'sams.json'), JSON.stringify({ embedding_broker_execution_provider: 'cpu' }));
     expect(l.read('linux', { OPENCODE_CONFIG_DIR: custom })).toBe('cpu');
+    // CP-stm-106 P1: embedding mode is a computer setting; a project layer no longer overrides the custom layer.
     writeFileSync(join(l.project, 'sams.json'), JSON.stringify({ embedding_broker_execution_provider: 'webgpu' }));
-    expect(l.read('linux', { OPENCODE_CONFIG_DIR: custom })).toBe('webgpu');
+    expect(l.read('linux', { OPENCODE_CONFIG_DIR: custom })).toBe('cpu');
     writeFileSync(l.global, '{}');
     writeFileSync(join(l.project, 'sams.json'), '{"embedding_broker_execution_provider":"auto"}');
     expect(l.read('linux')).toBe('cpu'); expect(l.read('win32')).toBe('webgpu');

@@ -5,7 +5,8 @@ import { writeEntry, supersedeEntry } from '../../src/write/tools.js';
 import { rateRetrieval } from '../../src/read/feedback.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import type { SessionContext, RateRetrievalInput } from '../../src/types.js';
-import { body, federationFixture, meta, OTHER, provider, seed, snapshot, UUID } from '../fixtures/cp084.js';
+import { attributedProvider, body, federationFixture, meta, OTHER, provider, seed, snapshot, UUID } from '../fixtures/cp084.js';
+import { TEST_VECTOR_SPACE } from '../fixtures/cp106-vectors.js';
 
 let fed: ReturnType<typeof federationFixture>;
 let local: ReturnType<typeof fed.project>;
@@ -173,7 +174,8 @@ for (const previous of [null, 90]) test(`[CHANGE CP-stm-090] own-ID local rating
 for (const selector of ['own-name', UUID]) {
   for (const operation of ['CREATE', 'supersede'] as const) {
     test(`[PRESERVE T-H1] self-target ${operation} ${selector} keeps resumed clock vectors and no notification`, async () => {
-      const old = seed(local.db, 1), p = provider();
+      // CP-stm-106 G1 (§2.4.3): a stored vector needs an attributed producer; the clock contract is unchanged.
+      const old = seed(local.db, 1), p = attributedProvider();
       const result = operation === 'CREATE'
         ? await writeEntry(local.db, { type: 'observation', content: 'Self-target creation.', tags: ['clock'], skip_audn: true, target_project: selector }, p, context(40), fed.fed, UUID)
         : await supersedeEntry(local.db, { entry_id: old, new_content: 'Self-target successor.', reason: 'Changed evidence', target_project: selector }, p, context(40), fed.fed, UUID);
@@ -183,6 +185,25 @@ for (const selector of ['own-name', UUID]) {
       const expected = await p.embedDocument('ignored'); expect(expected).not.toBeNull();
       expect(new Float32Array(vector.content_embedding.buffer, vector.content_embedding.byteOffset, 768)).toEqual(expected!);
       expect(fed.fed.query('SELECT * FROM cross_project_notifications').all()).toEqual([]);
+    });
+    if (selector === UUID) test(`[CP-stm-106 G1] routed ${operation} into another project stores the vector with produced provenance there; an unattributed producer leaves it pending`, async () => {
+      // G1 class (b) production-path check: a cross-project routed write is a physical sink on the TARGET
+      // database (write/tools.ts opens it with openTargetDb) and must record provenance in the target.
+      const run = async (attributed: boolean) => {
+        const p = attributed ? attributedProvider() : provider();
+        const result = operation === 'CREATE'
+          ? await writeEntry(local.db, { type: 'observation', content: `Routed embedding ${attributed}.`, skip_audn: true, target_project: 'other' } as any, p, context(40), fed.fed, UUID)
+          : await supersedeEntry(local.db, { entry_id: seed(target.db, attributed ? 7 : 8, { entry_id: `${OTHER}:${attributed ? 7 : 8}` }),
+            new_content: `Routed successor ${attributed}.`, reason: 'Changed evidence', target_project: 'other' } as any, p, context(40), fed.fed, UUID);
+        const row = body(target.db, 'entry_id' in result ? result.entry_id : result.new_entry_id);
+        const prov = target.db.query<any, [number]>(`SELECT space_id, execution_binding, basis FROM vector_provenance
+          WHERE vec_table='vec_state_entries' AND vec_rowid=?`).get(row.id);
+        const vector = target.db.query<any, [number]>('SELECT rowid FROM vec_state_entries WHERE rowid=?').get(row.id);
+        return { status: row.embedding_status, provenance: prov, vector: !!vector, local: body(local.db, row.entry_id) ?? null };
+      };
+      expect(await run(true)).toEqual({ status: 'complete', vector: true, local: null,
+        provenance: { space_id: TEST_VECTOR_SPACE.spaceId, execution_binding: 'webgpu/fp16', basis: 'produced' } });
+      expect(await run(false)).toEqual({ status: 'pending', vector: false, local: null, provenance: null });
     });
     test(`[CHANGE T-H1] self-target ${operation} ${selector} adds system provenance without changing old metadata`, async () => {
       const result = operation === 'CREATE' ? await create(40, selector) : await supersede(40, selector);

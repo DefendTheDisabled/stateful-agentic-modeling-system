@@ -5,7 +5,8 @@ import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpe
 import { hybridSearch } from '../../src/read/search.js';
 import type { SearchTuning, SearchTrace } from '../../src/read/search.js';
 import { supersedeEntry, mergeEntries, updateEntry, writeEntry } from '../../src/write/tools.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+// CP-stm-106 G1 (§2.4.3-§2.4.4): vectors are compared only with produced provenance in the query's space.
+import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 import { TYPE_BOOSTS } from '../../src/constants.js';
 import { effectiveConfidence } from '../../src/utils/scoring-helpers.js';
 import type { SearchInput } from '../../src/types.js';
@@ -37,6 +38,7 @@ function seed(content: string, options: { status?: string; confidence?: number; 
     options.subject_type ?? null, options.subject_id ?? null)!.id;
   if (options.vector !== undefined) {
     db.query('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(id, vector(options.vector));
+    attestTestVectors(db, 'vec_state_entries', [id]);
     expect(db.query('SELECT rowid FROM vec_state_entries WHERE rowid = ?').get(id)).toEqual({ rowid: id });
   }
   return entryId;

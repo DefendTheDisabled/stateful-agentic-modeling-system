@@ -995,7 +995,7 @@ describe('CP-063 §4.8 step 5 — the eager worker start', () => {
    *     `initialGenerations()` starts there, so a fresh machine cannot be permitted a GPU
    *     worker by mere absence.
    *   - a **webgpu** profile under the same posture **falls back to the CPU binding** and
-   *     serves, reporting the fallback.
+   *     serves, reporting the fallback. (Superseded by CP-stm-106: see the arm's second half.)
    *
    * **Rev 45 corrected this arm's second half rather than weakening it.** It previously
    * required the webgpu request to be *refused* — unavailable condition published, nothing
@@ -1010,7 +1010,7 @@ describe('CP-063 §4.8 step 5 — the eager worker start', () => {
    * serve webgpu without reporting a fallback, and one that still refused would not serve at
    * all — so both failure directions remain visible.
    */
-  test.if(IS_WINDOWS)('§4.11.6 — CPU proceeds under a blocked posture; webgpu falls back to CPU', async () => {
+  test.if(IS_WINDOWS)('§4.11.6 / CP-106 — CPU proceeds under a blocked posture; webgpu stays webgpu and is never served by CPU', async () => {
     /* ---- CPU under `blocked`: starts normally ----------------------------- */
     const cpu = makeRunRig('posture-cpu', { mode: 'echo', gpuPosture: 'blocked' });
     expect(await awaitServing(cpu), 'a CPU successor must start under a blocked posture').toBe(true);
@@ -1027,36 +1027,27 @@ describe('CP-063 §4.8 step 5 — the eager worker start', () => {
     cpu.stop();
     await cpu.exit;
 
-    /* ---- webgpu under the SAME posture: falls back to CPU and serves ------- */
+    /* ---- webgpu under the SAME posture: stays webgpu (CP-stm-106) ----------- */
+    // CP-stm-106 G1 (§2.2, §2.8 "Removes: CPU fallback by mechanism", Sean's GPU-only decision
+    // state-model:1558): a historical `blocked` posture no longer changes the requested device
+    // class. The supervisor launches the webgpu binding and reports no fallback. This fixture's
+    // echo worker can only report the CPU profile, so the host refuses it as a cross-class binding
+    // and the GPU service failure (the recovery path) is recorded instead of a CPU serve. Before
+    // CP-106 this half fell back to cpu/q8 and served, reporting `gpu_fallback_cpu`; that is the
+    // discriminator. The positive GPU serve is unit-level here (gpu-posture resolveStartBinding)
+    // and native in CP-106's U4 gates.
     const gpu = makeRunRig('posture-gpu', {
       mode: 'echo', gpuPosture: 'blocked', executionProvider: 'webgpu',
     });
-    // A worker DOES start now, so the serving wait is the right instrument again. Under the
-    // retired behaviour this would have hung by design, which is exactly the outage the
-    // fallback removes.
-    expect(await awaitServing(gpu), 'a blocked posture must start the CPU binding, not refuse').toBe(true);
-    const gpuSeam = new AvailabilitySeam();
-    const gpuClient = makeClient(gpu.dir, gpuSeam);
-    const gpuVectors = await gpuClient.embed({ kind: 'query', texts: ['gpu'], serviceClass: 'foreground' });
-
-    // It served. The endpoint was published and a real vector came back — the outage the
-    // refuse-and-drain path produced is gone.
-    expect(gpuVectors[0], 'the fallback worker must actually serve').not.toBeNull();
-    expect(gpu.supEvents).toContain('endpoint_published');
-
-    // **The load-bearing assertion, and the one that makes the pair discriminate.** Serving
-    // alone no longer separates the halves, because both serve. Only a request that asked for
-    // GPU and was given CPU reports this.
-    expect(gpu.supEvents).toContain('gpu_fallback_cpu');
-    // The retired refusal must be gone, not merely unobserved.
-    expect(gpu.supEvents).not.toContain('worker_unavailable');
-
-    // A worker really was spawned — the half that would catch a "fallback" that reported
-    // itself and then started nothing.
+    expect(await waitFor(() => gpu.supEvents.includes('gpu_service_failed'), 30_000),
+      'webgpu under a historical blocked posture must not be served by a CPU worker').toBe(true);
+    expect(gpu.supEvents).not.toContain('gpu_fallback_cpu');
+    expect(gpu.hostEvents.map((e) => e.event)).not.toContain('worker_ready');
+    expect(gpu.hostEvents.find((e) => e.event === 'worker_binding_mismatch')?.detail)
+      .toBe('requested=webgpu/fp16 reported=cpu/q8');
+    // A worker really was spawned for the requested GPU binding: the gate did not simply refuse.
     expect(gpu.hostEvents.map((e) => e.event)).toContain('worker_spawned');
-    expect(workerLog(gpu.dir).length).toBeGreaterThan(0);
 
-    await gpuClient.close();
     gpu.stop();
     await gpu.exit;
   }, 180_000);
@@ -3710,7 +3701,9 @@ const reasons = [];
 seam.subscribe((u) => { reasons.push(u.reason); });
 
 const client = new BrokerClient(
-  { runtimeDirectory: job.runtimeDirectory, expectedProfile, handshakeTimeoutMs: job.handshakeTimeoutMs },
+  // CP-stm-106 G1 (§2.2 follow guard mode_mismatch): a CPU-profile client declares explicit CPU-only
+  // mode, as makeClient does; a default (GPU-mode) client refuses to follow a CPU supervisor.
+  { runtimeDirectory: job.runtimeDirectory, expectedProfile, embeddingMode: 'cpu_only', handshakeTimeoutMs: job.handshakeTimeoutMs },
   {
     connect: (endpoint) => new Promise((resolve, reject) => {
       const s = net.connect(endpoint);

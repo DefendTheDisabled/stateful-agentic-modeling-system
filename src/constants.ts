@@ -162,10 +162,8 @@ export const DEFAULT_EMBEDDING_BROKER_ENABLED = true;
  * acquires no import from the broker area.
  */
 export const DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER = 'webgpu' as const;
-
-/** CP-stm-106: GPU on every platform. Linux without a qualified GPU binding
- * degrades; only an explicit computer-layer CPU key selects CPU-only. */
-export const DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER_LINUX = 'webgpu' as const;
+// CP-stm-106 G1 option 3: the per-platform default (GPU-only, or CPU-only where this build has no GPU
+// binding) is derived from the single capability table in embedding/mode.ts, not from a Linux constant here.
 
 /**
  * CP-063 Phase D — how long a broker supervisor stays resident with no accepted dispatch

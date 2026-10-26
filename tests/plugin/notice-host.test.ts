@@ -489,17 +489,20 @@ function gatedEmbedding(): {
   });
   let gate: Promise<void> | null = null;
   let waiting = 0;
+  const held = async () => {
+    if (gate) {
+      waiting += 1;
+      try { await gate; } finally { waiting -= 1; }
+    }
+  };
+  // CP-stm-106 G1 (§2.4.4, embedding/query.ts): question vectors are requested only through
+  // embedQueryAttributed, never the unattributed embedQuery, so the hold sits on that call.
   const provider = {
     dimensions: 768,
     modelId: 'gated-test',
     embedDocument: async () => null,
-    embedQuery: async () => {
-      if (gate) {
-        waiting += 1;
-        try { await gate; } finally { waiting -= 1; }
-      }
-      return null;
-    },
+    embedQuery: async () => { await held(); return null; },
+    embedQueryAttributed: async () => { await held(); return { vector: null, binding: null, attribution: null }; },
   } as unknown as NonNullable<MessageHandlerDeps['embeddingProvider']>;
   return {
     provider,

@@ -22,7 +22,8 @@ import { applyConnectionPragmas, loadExtensions } from '../../src/core/database.
 import { chunkMessage, embedPendingChunks, indexSessionPart } from '../../src/session/session-embeddings.js';
 import { samsDebug } from '../../src/core/debug.js';
 import { createTestDb, cleanupDb } from '../fixtures/test-helpers.js';
-import { EMBEDDING_DIMENSIONS, EMBEDDING_MAX_BATCH_SIZE } from '../../src/constants.js';
+import { EMBEDDING_DIMENSIONS, EMBEDDING_MAX_BATCH_SIZE, EMBEDDING_MODEL_ID } from '../../src/constants.js';
+import { gpuAttributedBatch, unitTestVector } from '../fixtures/cp106-vectors.js';
 import type { EmbeddingProvider, ReportedEmbeddings } from '../../src/types.js';
 import { createOpenCodeTestDb, PROJECT_IDS, testOwnership, certifyTestSessions } from './session-test-helpers.js';
 
@@ -37,12 +38,13 @@ function vectorFor(text: string): Float32Array {
   const v = new Float32Array(EMBEDDING_DIMENSIONS);
   for (let i = 0; i < text.length; i++) v[i % EMBEDDING_DIMENSIONS] += text.charCodeAt(i) / 1000;
   v[0] += 1;
-  return v;
+  // CP-stm-106 G1: storeVector admits only unit-norm vectors.
+  return unitTestVector(v);
 }
 
 class GatedProvider implements EmbeddingProvider {
   readonly dimensions = EMBEDDING_DIMENSIONS;
-  readonly modelId = 'cp086-b2-gated';
+  readonly modelId = EMBEDDING_MODEL_ID;
   calls = 0;
   embeddedTexts: string[] = [];
   private gate: Promise<void> | null = null;
@@ -63,7 +65,8 @@ class GatedProvider implements EmbeddingProvider {
     this.enteredResolve?.();
     if (this.gate) await this.gate;
     const vectors = texts.map(t => vectorFor(t));
-    return { vectors, bindings: vectors.map(() => 'cpu/q8') } as unknown as ReportedEmbeddings;
+    // CP-stm-106 G1: a GPU-mode producer reports each vector's full attribution (was a bare cpu/q8 label).
+    return gpuAttributedBatch(vectors) as unknown as ReportedEmbeddings;
   }
 }
 

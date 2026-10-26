@@ -24,6 +24,7 @@
  */
 
 import { CP104_HISTORY_WRITE_ID_MIGRATION_VERSION } from '../../src/core/migrations.js';
+import { VECTOR_PROVENANCE_MIGRATION_VERSION } from '../../src/core/schema.js';
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -530,7 +531,8 @@ describe('migration 16 counts as E only under its own name', () => {
       expect(ensureIndexTables(none, { vecLoaded: false }).created).not.toContain('session_index_directories');
       const run = runMigrations(none);
       expect(run.success).toBe(true);
-      expect(run.applied).toEqual([SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION, CP104_HISTORY_WRITE_ID_MIGRATION_VERSION]);
+      // CP-stm-106 appends 18 (cp106_vector_provenance) behind CP-104's 17; a pre-16 database applies all three.
+      expect(run.applied).toEqual([SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION, CP104_HISTORY_WRITE_ID_MIGRATION_VERSION, VECTOR_PROVENANCE_MIGRATION_VERSION]);
       expect(catalogShape(none)).toBe('present');
       expect(cursor(none)).toBeNull(); // the one reset for the changed domain
     } finally { none.close(); }

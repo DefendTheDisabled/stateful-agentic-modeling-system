@@ -665,7 +665,7 @@ describe('CP-stm-080 Part B: session_search vector eligibility (C11) and k limit
       const statement = original(sql);
       if (!sql.includes('content_embedding MATCH')) return statement;
       return { all: (...args: any[]) => {
-        calls.push({ sql, args: args.slice(3) }); // omit vector + CP106 table/space bindings
+        calls.push({ sql, args: args.slice(4) }); // omit vector + CP106 table/space/binding-label bindings (CP-stm-106 G1: 173c650 added the binding guard, §2.4.4)
         return statement.all(...args);
       } } as any;
     }) as any);

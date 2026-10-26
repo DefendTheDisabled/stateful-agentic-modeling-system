@@ -665,6 +665,17 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     owner: instanceOwner,
     signal: backgroundAbort.signal,
   });
+  // CP-stm-106 G1 R-1: the window-start run below (classification, catch-up, cleanup, then its own pending
+  // drain) must not lose the 'session-index-run' key to the embedding recovery runtime's pending-only
+  // session leg, which file startup can trigger within milliseconds (resume('startup')). A lost key made
+  // start('startup') return 'background_running' with no retry, skipping this window's catch-up. Until the
+  // startup run has been attempted, the recovery leg reports no progress, as it does while that run holds
+  // the key. Without a session store no startup run is scheduled, so pending-only stays available at once.
+  let startupSessionRunAttempted = !(sessionDb && db);
+  const recoverySessionRunner: SessionIndexRunner = {
+    ...sessionIndexRunner,
+    resumePending: () => startupSessionRunAttempted ? sessionIndexRunner.resumePending() : Promise.resolve(0),
+  };
   if (sessionDb && db) {
     try {
       const cursor = db.query<{ value: string }, []>(
@@ -681,6 +692,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       // drain) and await nothing. It replaces the former synchronous batch loop and the
       // CP-059 reconciliation is retired (CP-stm-086 B4); nothing replaces it in a window.
       setTimeout(() => {
+        startupSessionRunAttempted = true;
         if (backgroundAbort.signal.aborted) return;
         const started = sessionIndexRunner.start('startup');
         if (started === 'skipped_no_session_scope') {
@@ -695,6 +707,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
         }
       }, 100); // Small delay to let plugin init complete first
     } catch (err) {
+      startupSessionRunAttempted = true; // no startup run was scheduled
       samsDebug.warn('plugin', 'Session indexing cursor init failed', { error: err instanceof Error ? err.message : String(err) });
     }
   }
@@ -874,7 +887,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   const embeddingRecovery = createEmbeddingRecoveryRuntime({
     db, aliases: [readDb, internalDb], dbPath, owner: instanceOwner,
     provider: backgroundEmbeddingProvider, vecAvailable: dbVecLoaded,
-    signal: backgroundAbort.signal, watcher: () => state.fileWatcher, sessionRunner: sessionIndexRunner,
+    signal: backgroundAbort.signal, watcher: () => state.fileWatcher, sessionRunner: recoverySessionRunner,
   });
   embeddingRecovery.start();
   samsDebug.info('plugin', 'Init complete', {

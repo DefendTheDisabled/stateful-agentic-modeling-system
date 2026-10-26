@@ -11,7 +11,8 @@ import { openFederation, registerProject } from '../../src/core/federation.js';
 import { hybridSearch } from '../../src/read/search.js';
 import type { SearchTrace } from '../../src/read/search.js';
 import { supersedeEntry, mergeEntries } from '../../src/write/tools.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+// CP-stm-106 G1 (§2.4.3-§2.4.4): vectors are compared only with produced provenance in the query's space.
+import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 import { CONFIG_DEFAULTS, writeEffectiveConfigSnapshot } from '../../src/plugin/config.js';
 import { pinR0FamilyForThisFile } from '../fixtures/cp087-family.js';
 // CP-stm-087: R0-pipeline contract suite; B2c is covered by the cp087-* suites and gate (a).
@@ -37,6 +38,7 @@ function seed(db: Database, uuid: string, seq: number, content: string, status =
     VALUES (?, 'observation', ?, 'agent', 0.9, ?, 'SEARCH_AVAILABLE', ?, ?) RETURNING id`).get(id, content, status, created, created)!;
   if (cos !== undefined) {
     db.query('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(row.id, vector(cos));
+    attestTestVectors(db, 'vec_state_entries', [row.id]);
     expect(db.query('SELECT rowid FROM vec_state_entries WHERE rowid = ?').get(row.id)).toEqual({ rowid: row.id });
   }
   return id;

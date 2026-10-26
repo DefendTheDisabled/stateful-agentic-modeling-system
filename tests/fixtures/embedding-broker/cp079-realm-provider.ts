@@ -16,7 +16,7 @@ for (const relative of [...modelClosureFor(bindingForProvider('cpu')!), 'tokeniz
   const absolute = join(artifactBase, ...relative.split('/'));
   mkdirSync(dirname(absolute), { recursive: true }); writeFileSync(absolute, `fabricated ${relative}`);
 }
-const config = { embedding_device: 'cpu', embedding_broker_enabled: true, embedding_broker_execution_provider: 'cpu', embedding_broker_idle_shutdown_ms: 300_000 } as const;
+const config = { embedding_device: 'cpu', embedding_broker_enabled: true, embedding_broker_execution_provider: 'cpu', embedding_mode: 'cpu_only', embedding_broker_idle_shutdown_ms: 300_000 } as const; // CP-stm-106 G1: explicit CPU-only mode (2.1)
 resetEmbeddingHealthForTests();
 const first = createEmbeddingProvider(config);
 const second = createEmbeddingProvider(config);

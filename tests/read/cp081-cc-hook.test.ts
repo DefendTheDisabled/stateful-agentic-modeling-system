@@ -26,7 +26,8 @@ import {
   hybridSearch, resolveCcProfile, ccSimilarity, ccKeywordB, ccKeywordL, ccRelevance, ccScoreParts, ccRemoteRelevance,
 } from '../../src/read/search.js';
 import type { CcInput, CcProfile, SearchTrace, SearchTraceCandidate, SearchTuning } from '../../src/read/search.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+// CP-stm-106 G1 (§2.4.3-§2.4.4): vectors are compared only with produced provenance in the query's space.
+import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 import { supersedeEntry, writeEntry } from '../../src/write/tools.js';
 import type { SearchInput, SearchOutput, SearchResult, SessionContext, SupersedeInput, WriteInput } from '../../src/types.js';
 import { createTestDb } from '../fixtures/test-helpers.js';
@@ -88,6 +89,7 @@ const rowidOf = (db: Database, entryId: string): number => db.query<{ id: number
 const vec = (cos: number): Float32Array => { const v = new Float32Array(768); v[0] = cos; v[1] = Math.sqrt(1 - cos * cos); return v; };
 function addVector(db: Database, entryId: string, cos: number): void {
   db.query('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(rowidOf(db, entryId), vec(cos));
+  attestTestVectors(db, 'vec_state_entries', [rowidOf(db, entryId)]);
 }
 const FILLER = ['amber', 'brook', 'cedar', 'dune', 'ember', 'fjord', 'grove', 'heath', 'inlet', 'juniper', 'knoll', 'lichen'];
 /** Twelve tokens, `n` of them the term: equal length, so term frequency alone orders BM25. */

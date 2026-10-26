@@ -3,7 +3,7 @@
  * Every database and path is disposable and created under a unique system-temp root.
  */
 
-import { afterAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { afterAll, afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import {
   copyFileSync,
@@ -133,6 +133,8 @@ type InternalTestCliModule = Omit<
 };
 
 const TEST_PARENT = mkdtempSync(join(tmpdir(), 'sams-cp060-suite-'));
+/** CP-stm-106 G1 load-safe budget for the real committed-source CLI test (43 s nominal, 82.5 s seen at 86-93% host CPU). */
+const REAL_COMMITTED_SOURCE_CLI_BUDGET_MS = 180_000;
 const GIT_EXECUTABLE = realpathSync(Bun.which('git') ?? (() => { throw new Error('Git executable not found'); })());
 const TEST_APPROVED_BUN_EXECUTABLE_PATH = String.raw`C:\Users\Sean\AppData\Roaming\npm\node_modules\bun\bin\bun.exe`;
 const TEST_APPROVED_BUN_EXECUTABLE_SHA256 = '648b29d72198fabde1300863f9ea0511f186d3a7996db12aa5a33ecddb3a9b0d' as const;
@@ -276,7 +278,42 @@ function removeAgentIdentityFixtureRoots(): void {
   rmSync(TEST_PARENT, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
 
-afterAll(removeAgentIdentityFixtureRoots);
+/**
+ * CP-stm-106 G1 (ISC 11750): a test that Bun has timed out keeps running in the background, and here that
+ * continuation reached this file's cleanup and the next files (database and fixture opens on removed roots, EBUSY
+ * cleanup, then the account-boundary freeze). A guarded test body checks at its await points and stops once its
+ * budget has passed or its test has ended; the hooks below then wait (bounded) for the stopped body to finish its
+ * current step before the next test or this file's cleanup runs. The checks change no assertion.
+ */
+interface ContinuationGuard { check(step: string): void }
+const activeContinuationBodies = new Set<{ stop(): void; settled: Promise<void> }>();
+/** Below the file's 60 s hook timeout; one CLI step under heavy load takes a few seconds. */
+const CONTINUATION_SETTLE_LIMIT_MS = 45_000;
+function runGuarded(label: string, budgetMs: number, body: (guard: ContinuationGuard) => Promise<void>): Promise<void> {
+  const startedAt = performance.now();
+  let stopped = false;
+  const guard: ContinuationGuard = {
+    check(step) {
+      if (stopped || performance.now() - startedAt > budgetMs) {
+        stopped = true;
+        throw new Error(`${label}: continuation stopped at '${step}' after its ${budgetMs} ms budget or its test's end`);
+      }
+    },
+  };
+  const run = body(guard);
+  const entry = { stop(): void { stopped = true; }, settled: run.then(() => undefined, () => undefined) };
+  activeContinuationBodies.add(entry);
+  void entry.settled.then(() => activeContinuationBodies.delete(entry));
+  return run;
+}
+async function stopContinuationBodies(): Promise<void> {
+  const entries = [...activeContinuationBodies];
+  for (const entry of entries) entry.stop();
+  if (entries.length === 0) return;
+  await Promise.race([Promise.all(entries.map(entry => entry.settled)), Bun.sleep(CONTINUATION_SETTLE_LIMIT_MS)]);
+}
+afterEach(stopContinuationBodies);
+afterAll(async () => { await stopContinuationBodies(); removeAgentIdentityFixtureRoots(); });
 
 function stampSchemaVersion(db: Database, version = 10): void {
   for (let current = 1; current <= version; current++) {
@@ -2420,7 +2457,8 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
     })).rejects.toThrow('Markdown');
     expect(existsSync(markdown.runDir)).toBe(false);
-  }, 20_000);
+    // CP-stm-106 G1: load hardening (state-model:1463 item 3): 8-10 s in the control Full, over 20 s at ~90% host CPU.
+  }, 60_000);
 
   test('apply/verify/rollback require plan-bound PASS rehearsal and preserve Fresh', async () => {
     const fixture = await createFixture();
@@ -2480,7 +2518,8 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       'apply', '--plan', join(rehearsal.runDir, 'plan.json'),
       '--approve-plan-sha256', rehearsalPlanSha, '--stage', 'structured', '--project', 'state-model', '--live', '--fixture-test-only',
     ]))).rejects.toThrow('rehearsal PASS report');
-  }, 20_000);
+    // CP-stm-106 G1: load hardening (state-model:1463 item 3): 8-10 s in the control Full, over 20 s at ~90% host CPU.
+  }, 60_000);
 
   test('read-only semantic verifier detects live/result/hash/lineage/follow-up mismatches', async () => {
     const fixture = await createFixture();
@@ -4014,15 +4053,18 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     expect((await runAgentIdentityCli(verifyArgs('full'))).status).toBe('HISTORICAL_CONTRACT');
   }, 180_000);
 
-  test('real committed-source CLI executes semantic packet in total order and source-integrated Full passes', async () => {
+  test('real committed-source CLI executes semantic packet in total order and source-integrated Full passes', () => runGuarded('real committed-source CLI', REAL_COMMITTED_SOURCE_CLI_BUDGET_MS, async guard => {
     const fixture = await createFixture();
+    guard.check('fixture');
     authorizeBootstrapDecision(fixture);
     writeDocumentContractFixture(fixture);
     const runtime = await createCleanCommittedRuntime(fixture);
+    guard.check('runtime');
     const prepared = await runtime.cli.runAgentIdentityCli(prepareArgs(fixture), {
       documentaryDeployedConfigRootForPrepare: fixture.deployedConfigRoot,
       externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
     });
+    guard.check('prepare');
     expect(prepared.status).toBe('PASS');
     const planSha = String((prepared.details as { plan_sha256: string }).plan_sha256);
     const planPath = join(fixture.runDir, 'plan.json');
@@ -4031,12 +4073,14 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
         'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
         '--stage', 'structured', '--project', project, '--live', '--fixture-test-only',
       ]));
+      guard.check(`apply structured ${project}`);
     }
     const applied = await runtime.cli.runAgentIdentityCli(runtime.cli.parseAgentIdentityCliArgs([
       'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
       '--stage', 'semantic', '--semantic-plan', fixture.semanticPlanPath,
       '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live', '--fixture-test-only',
     ]));
+    guard.check('apply semantic');
     const semantic = applied.details as SemanticResults;
     expect(semantic.director_attribution).toEqual(EXPECTED_DIRECTOR_ATTRIBUTION);
     const runtimeVerifyAuthority = {
@@ -4118,6 +4162,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       '--stage', 'full', '--semantic-plan', fixture.semanticPlanPath,
       '--approve-semantic-plan-sha256', fixture.semanticPlanSha256,
     ]));
+    guard.check('verify full');
     expect(full.status).toBe('PASS');
     expect(existsSync(join(fixture.runDir, 'verify', 'verify-full.json'))).toBe(true);
     const fullArtifact = JSON.parse(readFileSync(join(fixture.runDir, 'verify', 'verify-full.json'), 'utf8')) as { format_version: number; status: string; checks: Record<string, boolean> };
@@ -4165,6 +4210,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
         ...fullInput,
         semanticResultsBytes: runtime.migration.serializeDeterministicJson(forgedResults),
       })).rejects.toThrow();
+      guard.check('forged results');
     }
     {
       const forgedPacket = JSON.parse(readFileSync(join(fixture.runDir, 'semantic-execution-input.json'), 'utf8')) as {
@@ -4175,9 +4221,13 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
         ...fullInput,
         semanticExecutionInputBytes: runtime.migration.serializeDeterministicJson(forgedPacket),
       })).rejects.toThrow();
+      guard.check('forged packet');
     }
+    // Each mutation block opens the project database before this call: stop before and after every verification.
     const rejectsFull = async (): Promise<void> => {
+      guard.check('before a mutation verification');
       await expect(runtime.migration.verifyCp060Full(fullInput)).rejects.toThrow();
+      guard.check('after a mutation verification');
     };
 
     {
@@ -4480,7 +4530,11 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       restore.query("DELETE FROM project_meta WHERE key='ambient_extra_key'").run();
       restore.close();
     }
-  }, 60_000);
+    // CP-stm-106 G1: load hardening (state-model:1463 item 3). Nominal 43 s (control Full) against a 60 s limit;
+    // 82.5 s passing at 86-93% host CPU. A timeout here leaves the in-process CLI work running into later files
+    // (observed: broker/static failures and a 10-minute Full stall after it). The assertions are unchanged; the
+    // continuation guard above stops that work at its next await point if the budget is ever exceeded.
+  }), REAL_COMMITTED_SOURCE_CLI_BUDGET_MS);
 
   test('legacy stored-hash authority survives execution, recovery, strict verification, and Full without repair', async () => {
     const fixture = await createFixture({ legacyStoredHash: true });
@@ -5074,7 +5128,8 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     })).toThrow('must be a single-link fixture file');
     rmSync(hardLink);
     expect(planSha).toMatch(/^[0-9a-f]{64}$/u);
-  }, 20_000);
+    // CP-stm-106 G1: load hardening (state-model:1463 item 3): 8-10 s in the control Full, over 20 s at ~90% host CPU.
+  }, 60_000);
 
   test('Git authority is absolute/exact, pre-exec pinned, bounded, and prepare failures preserve immutable evidence', async () => {
     const digest = 'd'.repeat(64);

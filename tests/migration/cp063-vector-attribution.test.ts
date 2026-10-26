@@ -64,8 +64,6 @@ const PRE_CP063_VERSION = CP063_MIGRATION_VERSION - 1;
 const MANIFEST_HEAD = getMigrationManifest().at(-1)?.version ?? CP063_MIGRATION_VERSION;
 const versionsFrom = (v: number): number[] =>
   getMigrationManifest().map((m) => m.version).filter((x) => x >= v);
-const versionsAbove = (v: number): number[] =>
-  getMigrationManifest().map((m) => m.version).filter((x) => x > v);
 
 let root: string;
 
@@ -152,8 +150,9 @@ function stampThrough(db: Database, version: number): void {
   db.exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
       version INTEGER PRIMARY KEY, name TEXT NOT NULL,
       applied_at TEXT NOT NULL DEFAULT (datetime('now')), checksum TEXT) STRICT;`);
-  for (let v = 1; v <= version; v++) {
-    db.exec(`INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (${v}, 'fixture-v${v}')`);
+  // Real stamps 1..version: CP-stm-106 refuses a lower stamp under a foreign name (state-model:1460).
+  for (const m of getMigrationManifest()) {
+    if (m.version <= version) db.query('INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (?, ?)').run(m.version, m.name);
   }
 }
 
@@ -354,7 +353,13 @@ describe('CP-063 pass 3 — B: migration mechanics', () => {
    * field test detects it immediately (§7.2c observable 1: every NEW vector must carry valid
    * attribution). Reported to the CP as a Rev-49 finding.
    */
-  test('a foreign stamp in slot 12 mutates nothing — skipped, not refused (see note)', () => {
+  //
+  // CP-stm-106 (§2.4.2 step 1; state-model:1460) supersedes the "skipped" half of the note above:
+  // the runner now binds every required lower stamp, migration 12 included, to its number AND name
+  // before the first migration transaction, so a foreign slot-12 stamp is REFUSED with a named
+  // reason and nothing at all is applied — later migrations included. The load-bearing claim (no
+  // mutation under slot drift) is unchanged and now holds by refusal rather than by the watermark.
+  test('a foreign stamp in slot 12 mutates nothing — refused before any migration (CP-stm-106 predecessor guard)', () => {
     const { db } = makeLegacyDb(join(root, 'conflict.db'));
     db.exec(
       `INSERT INTO schema_migrations (version, name) VALUES (${CP063_MIGRATION_VERSION}, 'someone_elses_migration')`,
@@ -362,11 +367,12 @@ describe('CP-063 pass 3 — B: migration mechanics', () => {
 
     const result = runMigrations(db);
 
-    // The load-bearing claim: NO mutation under slot drift. Later migrations (above the foreign
-    // stamp's watermark) still apply; slot 12 itself does not.
+    // The load-bearing claim: NO mutation under slot drift. CP-106 refuses the foreign predecessor
+    // by name before any migration runs, so neither slot 12 nor anything above it is applied.
+    expect(result.success).toBe(false);
+    expect(result.error).toContain(`CP106_PREDECESSOR_MISSING_OR_FOREIGN: expected ${CP063_MIGRATION_VERSION} '${CP063_MIGRATION_NAME}'`);
     expect(tableSql(db, 'vector_attribution')).toBeNull();
-    expect(result.applied).not.toContain(CP063_MIGRATION_VERSION);
-    expect(result.applied).toEqual(versionsAbove(CP063_MIGRATION_VERSION));
+    expect(result.applied).toEqual([]);
     // …and the foreign stamp is left exactly as found, not overwritten with our name.
     expect(
       db

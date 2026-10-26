@@ -25,7 +25,9 @@ import { createSessionIndexRunner } from '../../src/session/session-index-run.js
 import { createOwnerToken } from '../../src/core/single-flight-registry.js';
 import { sessionSearch } from '../../src/session/session-access.js';
 import { searchFileProject } from '../../src/files/search.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+// CP-stm-106 G1 (§2.4.3): a stored vector needs full attribution (binding + manifests) admitted for the mode;
+// the unattributed MockEmbeddingProvider's vectors stay pending. Same deterministic vectors, attributed.
+import { ProvenanceMockEmbeddingProvider as MockEmbeddingProvider } from '../fixtures/cp106-writer-fixture.js';
 import type { EmbeddingProvider } from '../../src/types.js';
 import { createTestDb, cleanupDb } from '../fixtures/test-helpers.js';
 import { createOpenCodeTestDb, seedOpenCodeData, PROJECT_IDS, SESSION_IDS, testOwnership } from '../session/session-test-helpers.js';

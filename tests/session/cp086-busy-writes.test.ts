@@ -31,7 +31,8 @@ import { claimBackupMarker } from '../../src/lifecycle/backup.js';
 import { applySchema, applyVecSchema } from '../../src/core/schema.js';
 import { applyConnectionPragmas, loadExtensions } from '../../src/core/database.js';
 import { seedProjectMeta } from '../fixtures/test-helpers.js';
-import { EMBEDDING_DIMENSIONS, EMBEDDING_MAX_BATCH_SIZE } from '../../src/constants.js';
+import { EMBEDDING_DIMENSIONS, EMBEDDING_MAX_BATCH_SIZE, EMBEDDING_MODEL_ID } from '../../src/constants.js';
+import { gpuAttributedBatch, unitTestVector } from '../fixtures/cp106-vectors.js';
 import type { EmbeddingProvider, ReportedEmbeddings } from '../../src/types.js';
 import { createOpenCodeTestDb, ensureSessionFTS, PROJECT_IDS, PROJECT_DIRS, testOwnership } from './session-test-helpers.js';
 
@@ -83,12 +84,13 @@ function vectorFor(text: string): Float32Array {
   const v = new Float32Array(EMBEDDING_DIMENSIONS);
   for (let i = 0; i < text.length; i++) v[i % EMBEDDING_DIMENSIONS] += text.charCodeAt(i) / 1000;
   v[0] += 1;
-  return v;
+  // CP-stm-106 G1: storeVector admits only unit-norm vectors.
+  return unitTestVector(v);
 }
 
 class HoldableProvider implements EmbeddingProvider {
   readonly dimensions = EMBEDDING_DIMENSIONS;
-  readonly modelId = 'cp086-busy';
+  readonly modelId = EMBEDDING_MODEL_ID;
   private gate: Promise<void> | null = null;
   private releaseGate: (() => void) | null = null;
   private enteredResolve: (() => void) | null = null;
@@ -105,7 +107,7 @@ class HoldableProvider implements EmbeddingProvider {
     this.enteredResolve?.();
     if (this.gate) await this.gate;
     const vectors = texts.map(t => vectorFor(t));
-    return { vectors, bindings: vectors.map(() => 'cpu/q8') } as unknown as ReportedEmbeddings;
+    return gpuAttributedBatch(vectors) as unknown as ReportedEmbeddings;
   }
 }
 

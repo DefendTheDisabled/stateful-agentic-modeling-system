@@ -45,7 +45,6 @@ import {
   PASSIVE_DECAY_INTERVAL,
   DEFAULT_EMBEDDING_BROKER_ENABLED,
   DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER,
-  DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER_LINUX,
   DEFAULT_EMBEDDING_BROKER_IDLE_SHUTDOWN_MS,
   EMBEDDING_BROKER_IDLE_SHUTDOWN_MAX_MS,
   EMBEDDING_BROKER_IDLE_SHUTDOWN_MIN_MS,
@@ -54,7 +53,7 @@ import {
 // a pure function over two string literals — `execution-profile.ts` imports only node
 // builtins, so config resolution acquires no model code, no FFI and no broker runtime.
 import { parseExecutionProvider, type ExecutionProvider } from '../embedding/broker/execution-profile.js';
-import { resolveEmbeddingMode, type EmbeddingModeResolution } from '../embedding/mode.js';
+import { resolveEmbeddingMode, platformDefaultEmbeddingMode, type EmbeddingModeResolution } from '../embedding/mode.js';
 
 // ─── SamsConfig Interface ────────────────────────────────────
 
@@ -64,6 +63,10 @@ export interface SamsConfig {
   readonly embedding_mode?: EmbeddingModeResolution['mode'];
   readonly embedding_mode_source?: EmbeddingModeResolution['source'];
   readonly embedding_mode_anomaly?: string;
+  /** CP-stm-106 G1 M3: the computer key that controls the mode here, named by the CPU-only setup action. */
+  readonly embedding_mode_key?: EmbeddingModeResolution['key'];
+  /** CP-stm-106 G1 M3-L: the computer configuration file whose layer set the mode (custom when it won, else global). */
+  readonly embedding_mode_config_file?: string;
   /** Enable debug logging (default: false). Also enabled by SAMS_DEBUG env var. */
   debug: boolean;
   /** Enable verbose (DEBUG-level) logging (default: false). Also enabled by SAMS_DEBUG=verbose. */
@@ -123,8 +126,9 @@ export interface SamsConfig {
    */
   embedding_broker_enabled: boolean;
   /**
-   * CP-stm-106: absent key requests GPU on every platform. CPU-only is an
-   * explicit global/custom choice, never a project override or failure fallback.
+   * CP-stm-106 (G1 option 3): an absent key takes this build's platform default, GPU-only where the
+   * build has a GPU binding and CPU-only where it has none (embedding/mode.ts GPU_EMBEDDING_PLATFORMS).
+   * Otherwise the mode is an explicit global/custom choice, never a project override or failure fallback.
    *
    * `cpu | webgpu` only — the two tabled `PROFILE_BINDINGS`. An unrecognised value falls back
    * to the current value rather than being accepted, because a client that declares an
@@ -167,11 +171,11 @@ export interface SamsConfig {
   passive_decay_interval: number;
 }
 
-/** Resolve once, below all config layers. Other platforms keep the prior inert
- * value and are refused by composition, never given Linux custody. */
+/** Resolve once, below all config layers, from this build's platform capability (embedding/mode.ts):
+ * GPU-only where the build has a GPU binding, the CPU-only single space where it has none (CP-stm-106 G1
+ * option 3). Unsupported platforms are still refused by composition, never given Linux custody. */
 export function defaultEmbeddingBrokerExecutionProvider(platform: string = process.platform): ExecutionProvider {
-  return platform === 'linux' ? DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER_LINUX
-    : DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER;
+  return platformDefaultEmbeddingMode(platform) === 'cpu_only' ? 'cpu' : DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER;
 }
 
 // ─── Defaults ────────────────────────────────────────────────
@@ -617,6 +621,7 @@ export function resolveConfigDetailed(
   let config: SamsConfig = { ...CONFIG_DEFAULTS,
     embedding_broker_execution_provider: defaultEmbeddingBrokerExecutionProvider(platform) };
   let customLayer: Record<string, unknown> | null = null;
+  let customPath: string | null = null;
 
   // 1. Global config: {XDG_CONFIG_HOME || <home>/.config}/opencode/sams.json, as the host resolves it
   const xdgConfigHome = hostXdgDir('config', environment);
@@ -650,7 +655,7 @@ export function resolveConfigDetailed(
 
   // 2. CP-022.14: OPENCODE_CONFIG_DIR/sams.json (overrides global, below project)
   if (opencodeConfigDir) {
-    const customPath = join(opencodeConfigDir, 'sams.json');
+    customPath = join(opencodeConfigDir, 'sams.json');
     let customOverrides = readJsonFile(customPath);
     if (!customOverrides && !existsSync(customPath)) {
       // Auto-create only if file truly doesn't exist (same protection as global path)
@@ -677,10 +682,11 @@ export function resolveConfigDetailed(
   }
 
   const mode = resolveEmbeddingMode({ global: globalOverrides, custom: customLayer,
-    project: projectOverrides, brokerEnabled: config.embedding_broker_enabled });
+    project: projectOverrides, brokerEnabled: config.embedding_broker_enabled, platform });
   // The merged project's CPU key must not leak back into provider selection.
   config = { ...config, embedding_mode: mode.mode, embedding_mode_source: mode.source,
-    embedding_mode_anomaly: mode.anomaly,
+    embedding_mode_anomaly: mode.anomaly, embedding_mode_key: mode.key,
+    embedding_mode_config_file: mode.source === 'custom' && customPath ? customPath : globalPath,
     embedding_broker_execution_provider: config.embedding_broker_enabled
       ? mode.mode === 'cpu_only' ? 'cpu' : 'webgpu' : config.embedding_broker_execution_provider,
     embedding_device: config.embedding_broker_enabled ? config.embedding_device

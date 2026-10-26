@@ -8,11 +8,36 @@ import { createIsolatedTestDir } from './isolation-paths.js';
 
 export const CP106_ROLLBACK_BASE = 'ca56ea01b2ec6dbd8c6139db8ebeb071a9b4c840';
 const repository = join(import.meta.dir, '..', '..');
+const GIT_SHOW_TIMEOUT_MS = 5000;
+
+/**
+ * One timed `git show`, retried once only when the timeout fired far too early to be real.
+ *
+ * CP-stm-106 G1 (sub-class f): on Bun 1.3.14 / Windows a timed `execFileSync` fires ETIMEDOUT within
+ * a few milliseconds when more than its timeout has passed since the process's previous timed
+ * spawnSync (stale loop clock). Measured by `Artifacts_Agents/evidence/cp106/g1/spawn-probe.ts`:
+ * a 6,000 ms gap fails in 5-7 ms, a 2,000 ms gap succeeds, and an immediate timed retry succeeds. In a
+ * Full, earlier files leave such a gap, so G-MIX failed deterministically at ~50 ms. The retry keeps
+ * the hang guard: a real timeout (elapsed near the limit) is rethrown, never retried.
+ */
+export function timedGitShow(spec: string, run: typeof execFileSync = execFileSync,
+  now: () => number = () => performance.now()): string {
+  for (let attempt = 0; ; attempt++) {
+    const started = now();
+    try {
+      return run('git', ['show', spec], {
+        cwd: repository, encoding: 'utf8', timeout: GIT_SHOW_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024,
+      }) as string;
+    } catch (error) {
+      const early = (error as { code?: string }).code === 'ETIMEDOUT' && now() - started < GIT_SHOW_TIMEOUT_MS / 2;
+      if (!early || attempt > 0) throw error;
+    }
+  }
+}
+
 export function ca56Source(path: string): string {
   if (!/^(src|scripts)\/[\w./-]+$/.test(path) || path.includes('..')) throw new Error('invalid legacy source path');
-  return execFileSync('git', ['show', `${CP106_ROLLBACK_BASE}:${path}`], {
-    cwd: repository, encoding: 'utf8', timeout: 5000, maxBuffer: 4 * 1024 * 1024,
-  });
+  return timedGitShow(`${CP106_ROLLBACK_BASE}:${path}`);
 }
 
 export function ca56Modules(expose: Readonly<Record<string, readonly string[]>> = {}): (name: string) => Promise<any> {

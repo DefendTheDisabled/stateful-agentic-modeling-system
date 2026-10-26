@@ -304,7 +304,7 @@ describe('CP-stm-080 Part B: file_search vector eligibility (C10) and k limit (C
       const statement = original(sql);
       if (!sql.includes('chunk_embedding MATCH')) return statement;
       return { all: (...args: any[]) => {
-        calls.push({ sql, args: args.slice(3) }); // omit vector + CP106 table/space bindings
+        calls.push({ sql, args: args.slice(4) }); // omit vector + CP106 table/space/binding-label bindings (CP-stm-106 G1: 173c650 added the binding guard, §2.4.4)
         return statement.all(...args);
       } } as any;
     }) as any);
@@ -421,7 +421,7 @@ describe('CP-stm-080 Part B: file_search vector eligibility (C10) and k limit (C
       }
       const vector = calls.filter(call => call.sql.includes('chunk_embedding MATCH'));
       expect(vector).toHaveLength(1);
-      expect(vector[0].args.slice(3)).toEqual(['spec', 'bulk/*', 6]);
+      expect(vector[0].args.slice(4)).toEqual(['spec', 'bulk/*', 6]); // after vector, table, spaces, binding labels
       expect(vector[0].sql).toContain('WITH nearest AS MATERIALIZED (');
       expect(vector[0].sql).toContain('SELECT pf.id FROM project_files pf WHERE pf.file_id IN (SELECT m.id');
       expect(vector[0].sql).toContain('vector_provenance');

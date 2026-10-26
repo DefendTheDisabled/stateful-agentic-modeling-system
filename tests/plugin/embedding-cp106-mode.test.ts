@@ -14,13 +14,19 @@ function rig() {
     projectConfig: (value: object) => writeFileSync(join(project, 'sams.json'), JSON.stringify(value)),
     customConfig: (value: object) => writeFileSync(join(custom, 'sams.json'), JSON.stringify(value)) };
 }
-test('CP106: Linux and Windows absence is GPU; project CPU is ignored with anomaly in actual merged configuration', () => {
+// CP-stm-106 G1 option 3 (Principal's ruling): absence takes the build's platform capability; Windows (GPU binding)
+// defaults to GPU-only, Linux (no GPU binding until CP-093 C1) to the explicit CPU-only space. A project layer is
+// ignored with the anomaly on both, so the project's webgpu cannot lift Linux to GPU either.
+test('CP106: Windows absence is GPU, Linux absence is CPU-only; project settings are ignored with anomaly in actual merged configuration', () => {
   const r = rig(); r.projectConfig({ embedding_broker_execution_provider: 'cpu' });
-  for (const platform of ['linux', 'win32']) {
+  const expected = { win32: ['gpu', 'webgpu'], linux: ['cpu_only', 'cpu'] } as const;
+  for (const platform of ['linux', 'win32'] as const) {
     const config = resolveConfig(r.project, r.env, platform);
-    expect(config.embedding_mode).toBe('gpu'); expect(config.embedding_broker_execution_provider).toBe('webgpu');
+    expect(config.embedding_mode).toBe(expected[platform][0]); expect(config.embedding_broker_execution_provider).toBe(expected[platform][1]);
     expect(config.embedding_mode_source).toBe('default'); expect(config.embedding_mode_anomaly).toContain('computer setting');
   }
+  r.projectConfig({ embedding_broker_execution_provider: 'webgpu' });
+  expect(resolveConfig(r.project, r.env, 'linux').embedding_mode).toBe('cpu_only');
 });
 test('CP106: explicit global CPU wins over project GPU; custom GPU overrides global CPU', () => {
   const r = rig(); r.global({ embedding_broker_execution_provider: 'cpu' });

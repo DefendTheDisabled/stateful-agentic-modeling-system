@@ -30,7 +30,8 @@ import {
 } from '../../src/core/single-flight-registry.js';
 import { runProgrammaticMaintenance } from '../../src/lifecycle/maintenance.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
-import { EMBEDDING_DIMENSIONS } from '../../src/constants.js';
+import { EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_ID } from '../../src/constants.js';
+import { gpuAttributedBatch, unitTestVector, plantLegacyProvenance, provenanceCount, TEST_VECTOR_ATTRIBUTION } from '../fixtures/cp106-vectors.js';
 import type { EmbeddingProvider, ReportedEmbeddings } from '../../src/types.js';
 import { createOpenCodeTestDb, seedOpenCodeData, ensureSessionFTS, PROJECT_IDS, PROJECT_DIRS, SESSION_IDS, testOwnership, TEST_SOURCE_KEY } from './session-test-helpers.js';
 
@@ -45,12 +46,13 @@ function vectorFor(text: string): Float32Array {
   const v = new Float32Array(EMBEDDING_DIMENSIONS);
   for (let i = 0; i < text.length; i++) v[i % EMBEDDING_DIMENSIONS] += text.charCodeAt(i) / 1000;
   v[0] += 1;
-  return v;
+  // CP-stm-106 G1: storeVector admits only unit-norm vectors.
+  return unitTestVector(v);
 }
 
 class GatedProvider implements EmbeddingProvider {
   readonly dimensions = EMBEDDING_DIMENSIONS;
-  readonly modelId = 'cp086-gated';
+  readonly modelId = EMBEDDING_MODEL_ID;
   allNull = false;
   /** Item 0 of each call is null (a mixed result). */
   firstNull = false;
@@ -66,13 +68,16 @@ class GatedProvider implements EmbeddingProvider {
   release(): void { this.releaseGate?.(); this.gate = null; }
   async embedDocument(t: string) { return vectorFor(t); }
   async embedQuery(t: string) { return vectorFor(t); }
+  // CP-stm-106 §2.4.4 (G1): an unattributed query vector is refused, so the semantic route needs
+  // the query's space too (the same synthetic GPU space as the stored vectors).
+  async embedQueryAttributed(t: string) { return { vector: vectorFor(t), binding: TEST_VECTOR_ATTRIBUTION.binding, attribution: TEST_VECTOR_ATTRIBUTION }; }
   async embedDocumentBatch(texts: string[]) { return (await this.embedDocumentBatchAttributed(texts)).vectors as (Float32Array | null)[]; }
   async embedDocumentBatchAttributed(texts: string[]): Promise<ReportedEmbeddings> {
     this.calls++;
     this.enteredResolve?.();
     if (this.gate) await this.gate;
     const vectors = texts.map((t, i) => (this.allNull || (this.firstNull && i === 0) ? null : vectorFor(t)));
-    return { vectors, bindings: vectors.map(() => 'cpu/q8') } as unknown as ReportedEmbeddings;
+    return gpuAttributedBatch(vectors) as unknown as ReportedEmbeddings;
   }
 }
 
@@ -647,7 +652,10 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 D12 step 5 — the pending drain', (
     expect(await embedPendingChunks(samsDb, new GatedProvider(), 5)).toBe(1);
   });
 
-  test('disposal during an embedding await: no vector is written and every claim is released', async () => {
+  // CP-stm-106 G1: CP-106 commit 1a2c4c0 (ISC 6641; tests/lifecycle/cp106-recovery-disposal) makes
+  // disposal perform ZERO database access, replacing CP-086's best-effort release against a closing
+  // connection. The claims therefore wait, in_progress, for the next startup reset; nothing completes.
+  test('disposal during an embedding await: no vector is written and the claims wait for the next startup reset', async () => {
     const backlog = pending();
     const provider = new GatedProvider();
     provider.hold();
@@ -659,9 +667,11 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 D12 step 5 — the pending drain', (
     disposed.abort();
     provider.release();
     expect(await drain).toBe('SliceAbortedError');
-    expect(samsDb.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM session_message_embeddings WHERE embedding_status IN ('complete', 'in_progress')").get()!.c).toBe(0);
+    expect(samsDb.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM session_message_embeddings WHERE embedding_status = 'complete'").get()!.c).toBe(0);
+    const claimed = samsDb.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM session_message_embeddings WHERE embedding_status = 'in_progress'").get()!.c;
+    expect(claimed).toBeGreaterThan(0);
     expect(samsDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM vec_session_messages').get()!.c).toBe(0);
-    expect(pending()).toBe(backlog);
+    expect(pending() + claimed).toBe(backlog);
   });
 
   test('stops when a pass makes no progress', async () => {
@@ -873,10 +883,13 @@ describe('CP-stm-086 audit S4 - orphan cleanup is a sliced step of the run (CP-s
     seedProjectMeta(samsDb);
     ensureSessionFTS(samsDb);
     await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, ownership: testOwnership(), batchSize: 500 });
-    // Attribution rows on every index row (they must follow the deletions).
+    // Provenance on every index row (it must follow the deletions). CP-stm-106 §2.4.2/§2.8 (G1):
+    // provenance replaced attribution as the record readers rely on, and CP-106 code never writes
+    // vector_attribution (the one-time job empties it), so pre-CP-106 attribution rows stay as planted.
     const { recordVectorAttribution } = await import('../../src/core/schema.js');
     for (const { id } of samsDb.query<{ id: number }, []>('SELECT id FROM session_message_embeddings').all()) {
       recordVectorAttribution(samsDb, 'vec_session_messages', id, 'cpu/q8', 'batch');
+      plantLegacyProvenance(samsDb, 'vec_session_messages', id);
     }
     // OpenCode deletes two sessions from this store; a third's directory changes to another project.
     for (const sid of ['ses_gone', 'ses_back']) {
@@ -911,7 +924,8 @@ describe('CP-stm-086 audit S4 - orphan cleanup is a sliced step of the run (CP-s
     // No directory-mismatch purge: the moved session keeps its rows and its certificate.
     expect([rowsOf('ses_moved'), ftsOf('ses_moved'), recordOf('ses_moved')]).toEqual([30, 30, 1]);
     expect(rowsOf('ses_keep')).toBe(30);
-    expect(attributionCount()).toBe(60); // the live and moved sessions' attribution remains
+    expect(provenanceCount(samsDb, 'vec_session_messages')).toBe(60); // the live and moved sessions' provenance remains
+    expect(attributionCount()).toBe(120); // CP-106 never writes vector_attribution
     const summary = lastRun(samsDb)!;
     expect(summary.cleanup).toEqual({ ran: true, orphan_sessions: 2, deleted_rows: 60, deleted_sessions: 2 });
     expect(summary.slices.count).toBeGreaterThan(3);
@@ -1117,8 +1131,11 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 GPT audit - the drain after disposal
   const count = (status: string) => samsDb.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM session_message_embeddings WHERE embedding_status = ?').get(status)!.c;
 
   // GPT code audit F02: every result kind returning after disposal - not only vectors.
+  // CP-stm-106 G1: after disposal nothing touches the database (commit 1a2c4c0, ISC 6641), so the
+  // run's claims stay in_progress for the next startup reset instead of a best-effort release.
   for (const result of ['all-null', 'mixed', 'all vectors'] as const) {
     test(`an embedding call that returns ${result} after disposal writes nothing and records no summary`, async () => {
+      const total = samsDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM session_message_embeddings').get()!.c;
       const provider = new GatedProvider();
       provider.allNull = result === 'all-null';
       provider.firstNull = result === 'mixed';
@@ -1136,7 +1153,8 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 GPT audit - the drain after disposal
       expect(lastRun(samsDb)).toBeNull();
       expect(count('complete')).toBe(0);
       expect(count('failed')).toBe(0);
-      expect(count('in_progress')).toBe(0);
+      expect(count('in_progress')).toBe(total);
+      expect(samsDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM vec_session_messages').get()!.c).toBe(0);
     });
   }
 

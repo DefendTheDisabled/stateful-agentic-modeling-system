@@ -53,6 +53,7 @@ import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { formatSearchOutputText } from '../../src/plugin/search-output.js';
 import { resetEmbeddingHealthForTests } from '../../src/core/embedding-health.js';
 import { LocalUnavailableEmbeddingProvider } from '../../src/write/embedding.js';
+import { meaningCue } from '../../src/embedding/visibility.js';
 import { supersedeEntry, writeEntry } from '../../src/write/tools.js';
 import type { EmbeddingProvider, FileSearchParams, SearchInput, SessionContext, SupersedeInput, WriteInput } from '../../src/types.js';
 import { createTestDb } from '../fixtures/test-helpers.js';
@@ -540,7 +541,7 @@ async function objectFor(w: World, args: Record<string, unknown>, provider: Embe
  * CP-stm-099: the page the tool presents for the same call — the same raw search, presented with the default
  * budget and threshold and the tool's own `search_ref` (a fresh UUID per call, so it is taken from the tool's text).
  */
-async function presentedFor(w: World, args: Record<string, unknown>, searchRef: unknown, extra: Record<string, unknown> = {}, provider: EmbeddingProvider | null = null): Promise<object> {
+async function presentedFor(w: World, args: Record<string, unknown>, searchRef: unknown, extra: Record<string, unknown> = {}, provider: EmbeddingProvider | null = null, meaningCueClause?: string): Promise<object> {
   const sessionIndex = w.sessions.getOrCreateSession(w.localDb, SESSION, w.localDir, 'build').context.session_index;
   const observation: SearchCallObservation = { family: 'b2c', route: null, targets: [] };
   const facts = new Map<string, EntryPresentationFacts>();
@@ -553,6 +554,8 @@ async function presentedFor(w: World, args: Record<string, unknown>, searchRef: 
     query: typeof args.query === 'string' ? args.query : '', route: observation.route, offset: 0, facts,
     budget: CONFIG_DEFAULTS.read_output_max_bytes, fullMax: CONFIG_DEFAULTS.read_full_text_max_bytes,
     searchRef: typeof searchRef === 'string' ? searchRef : undefined,
+    // CP-stm-106 G1 (§2.3.3): the tool composes a words-only page's meaning cue through this seam.
+    ...(meaningCueClause ? { noteClauses: () => ({ meaning_cue: meaningCueClause }) } : {}),
   }).value;
 }
 
@@ -628,7 +631,9 @@ describe('CP081 D — the native sams_search tool returns the new text for every
     const annotation = { reason: 'broker_composition_refused', scope: 'local_project' };
     expect(text.split('\n')[0]).toContain(`"semantic_unavailable":${JSON.stringify(annotation)}`);
     const ref = (JSON.parse(text) as { search_ref: string }).search_ref;
-    expect(JSON.parse(text)).toEqual(today(await presentedFor(w, { query: TERM }, ref, { semantic_unavailable: annotation }, provider)));
+    // CP-stm-106 G1 (§2.3.3): the degraded page also carries the composed words-only meaning cue as its note.
+    expect(JSON.parse(text)).toEqual(today(await presentedFor(w, { query: TERM }, ref, { semantic_unavailable: annotation }, provider,
+      meaningCue({ semantic_unavailable: annotation }))));
     expect((JSON.parse(text) as { results: unknown[] }).results.length).toBeGreaterThan(0);
   });
 
@@ -739,7 +744,8 @@ describe('CP083 fix A — native file_search: counts/sources first, one row per 
     const provider = new LocalUnavailableEmbeddingProvider();
     const { value, text, parsed } = await expectFileText({ query: TERM, cross_project: true }, provider);
     const annotation = { reason: 'broker_composition_refused', scope: 'local_project' };
-    expect(parsed).toEqual(today({ ...value, semantic_unavailable: annotation }));
+    // CP-stm-106 G1 (§2.3.3): the words-only file page carries the composed meaning cue as its note.
+    expect(parsed).toEqual(today({ ...value, semantic_unavailable: annotation, note: meaningCue({ semantic_unavailable: annotation }) }));
     expect(text.split('\n')[0]).toContain(`"semantic_unavailable":${JSON.stringify(annotation)}`);
     expect(text.split('\n')[0]).toContain('"sources"');
   });
@@ -747,6 +753,8 @@ describe('CP083 fix A — native file_search: counts/sources first, one row per 
   test('native file error JSON remains the exact one-line error object', async () => {
     const provider: EmbeddingProvider = { dimensions: 768, modelId: 'file-format-fault',
       embedQuery: async () => { throw new Error('file-format-query-inference-fault'); },
+      // CP-stm-106 G1: queries are embedded only through embedQueryAttributed, so the inference fault is thrown there.
+      embedQueryAttributed: async () => { throw new Error('file-format-query-inference-fault'); },
       embedDocument: async () => null };
     await expect(fileObjectFor(w, { query: TERM }, provider)).rejects.toThrow('file-format-query-inference-fault');
     const text = await toolsFor(w, provider).file_search.execute({ query: TERM } as never, toolCtx(w, 'file-error') as never);

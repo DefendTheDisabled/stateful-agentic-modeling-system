@@ -630,9 +630,11 @@ export async function updateEntry(
       fields_changed: reportedFields,
       history_id: historyId,
       warnings: warnings.length > 0 ? warnings : undefined,
+      // CP-stm-106 G2 (Principal's ruling): the pending-embedding note precedes the edit receipt, so CP-096's
+      // receipt stays the LAST key of the output.
+      ...(embeddingNote ? { embedding: embeddingNote } : {}),
       // CP-stm-096 P9: the receipt only when edits changed the stored body.
       ...(editReceipt && contentChanged ? { content_edits: editReceipt } : {}),
-      ...(embeddingNote ? { embedding: embeddingNote } : {}),
     };
   } catch (err) {
     db.exec('ROLLBACK');
@@ -1021,8 +1023,9 @@ export async function supersedeEntry(
     warnings: contentWarnings.length + (summary.warnings?.length ?? 0) + (notificationWarning ? 1 : 0) > 0
       ? [...contentWarnings, ...(summary.warnings ?? []), ...(notificationWarning ? [notificationWarning] : [])]
       : undefined,
-    ...(editReceipt ? { content_edits: editReceipt } : {}),
+    // CP-stm-106 G2 (Principal's ruling): the pending-embedding note precedes CP-096's receipt, which stays last.
     ...(embeddingNote ? { embedding: embeddingNote } : {}),
+    ...(editReceipt ? { content_edits: editReceipt } : {}),
   };
 }
 

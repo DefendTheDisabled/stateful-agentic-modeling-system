@@ -32,7 +32,7 @@
 import type { Database } from 'bun:sqlite';
 import type { EmbeddingProvider } from '../types.js';
 import { samsDebug } from '../core/debug.js';
-import { tryAcquireSingleFlight, type SingleFlightLease } from '../core/single-flight-registry.js';
+import { tryAcquireSingleFlight, singleFlightDetail, onSingleFlightRelease, type SingleFlightLease } from '../core/single-flight-registry.js';
 import { isSqliteBusy, withShortBusyWait } from '../core/short-busy.js';
 import {
   createBusyBackoff,
@@ -431,6 +431,45 @@ async function runSessionIndex(
  */
 export function createSessionIndexRunner(deps: SessionIndexRunDeps): SessionIndexRunner {
   let current: Promise<number> | null = null;
+  /** Clears this instance's waiting startup demand (M1), when one is recorded. */
+  let startupDemand: (() => void) | null = null;
+
+  /**
+   * CP-stm-106 G1 M1: a window's startup run owes classification, offline catch-up and cleanup. When the
+   * project's key is held by a run that is not a full run (for example any instance's pending-only recovery
+   * drain, which does none of that), record the demand and start the startup run once the key is released.
+   * A full run already in flight does that work, so it records nothing (no duplicate). A holder that declared
+   * nothing is treated as not full. Single flight is kept: the retry acquires the key normally and records the
+   * demand again if another non-full run took it first. Disposal drops the demand.
+   */
+  function recordStartupDemand(): void {
+    if (startupDemand) return;
+    const holder = singleFlightDetail('session-index-run', deps.dbPath);
+    if (holder === null || holder === 'full') return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const onAbort = (): void => {
+      clear();
+      if (timer) clearTimeout(timer);
+    };
+    const unsubscribe = onSingleFlightRelease('session-index-run', deps.dbPath, () => {
+      clear();
+      // Not inside the releasing run's own completion: start on the next turn, if this instance is still live.
+      timer = setTimeout(() => {
+        timer = null;
+        deps.signal.removeEventListener('abort', onAbort);
+        if (deps.signal.aborted) return;
+        const started = start('startup');
+        samsDebug.info('session-index-run', 'Deferred startup run', { started });
+      }, 0);
+    });
+    function clear(): void {
+      unsubscribe();
+      if (startupDemand === clear) startupDemand = null;
+    }
+    deps.signal.addEventListener('abort', onAbort, { once: true });
+    startupDemand = clear;
+    samsDebug.info('session-index-run', 'Startup run waits for the key held by a non-full run', { holder: holder ?? 'undeclared' });
+  }
 
   function start(trigger: SessionIndexRunTrigger, options?: SessionIndexRunStartOptions): SessionIndexRunStart {
       if (deps.signal.aborted) return 'skipped_disposed';
@@ -442,12 +481,15 @@ export function createSessionIndexRunner(deps: SessionIndexRunDeps): SessionInde
         if (deps.sessionPipeline?.status === 'v2-suspected') return 'skipped_v2_suspected';
       }
 
-      const lease: SingleFlightLease | null = tryAcquireSingleFlight('session-index-run', deps.dbPath, deps.owner);
-      if (!lease) return 'background_running';
+      const steps: SessionIndexRunSteps = options?.pendingOnly ? 'pending_only' : options?.cleanupOnly ? 'cleanup_only' : 'full';
+      const lease: SingleFlightLease | null = tryAcquireSingleFlight('session-index-run', deps.dbPath, deps.owner, steps);
+      if (!lease) {
+        if (trigger === 'startup' && steps === 'full') recordStartupDemand();
+        return 'background_running';
+      }
 
       const sessionDb = deps.sessionDb;
       const ownership = deps.ownership;
-      const steps: SessionIndexRunSteps = options?.pendingOnly ? 'pending_only' : options?.cleanupOnly ? 'cleanup_only' : 'full';
       const run = runSessionIndex(deps, sessionDb, ownership, trigger, steps)
         .catch(err => {
           samsDebug.warn('session-index-run', 'Background run escaped its handler (non-fatal)', {

@@ -25,7 +25,7 @@ import {
   indexSessionPart,
 } from '../../src/session/session-embeddings.js';
 import { createTestDb, createMigratedSchemaTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
-import { recordVectorAttribution } from '../../src/core/schema.js';
+import { plantLegacyProvenance, provenanceCount } from '../fixtures/cp106-vectors.js';
 import { EMBEDDING_DIMENSIONS } from '../../src/constants.js';
 import {
   createOpenCodeTestDb,
@@ -400,7 +400,9 @@ for (const schema of SCHEMAS) {
         samsDb.prepare('INSERT INTO vec_session_messages (rowid, content_embedding) VALUES (?, ?)')
           .run(rowid, new Float32Array(EMBEDDING_DIMENSIONS));
       }
-      recordVectorAttribution(samsDb, 'vec_session_messages', rowid, 'cpu/q8', 'batch');
+      // CP-stm-106 §2.4.2/§2.8 (G1): the occupant's usable-vector record is now its provenance;
+      // CP-106 code never writes (or clears) vector_attribution, which the one-time job empties.
+      plantLegacyProvenance(samsDb, 'vec_session_messages', rowid);
     }
 
     function expectCleanRow(rowid: number, sessionId: string, messageIndex: number, text: string): void {
@@ -411,7 +413,7 @@ for (const schema of SCHEMAS) {
       if (vecAvailable) {
         expect(samsDb.query('SELECT rowid FROM vec_session_messages WHERE rowid = ?').get(rowid)).toBeNull();
       }
-      expect(samsDb.query("SELECT 1 FROM vector_attribution WHERE vec_table = 'vec_session_messages' AND vec_rowid = ?").get(rowid)).toBeNull();
+      expect(provenanceCount(samsDb, 'vec_session_messages', rowid)).toBe(0);
     }
 
     test('schema form is what this block claims', () => {

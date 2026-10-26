@@ -528,12 +528,18 @@ describe('CP-063 §13.5.1 — no stderr writer in the two entrypoints serialises
       'supervisor-main.ts', readFileSync(join(BROKER_SRC, 'supervisor-main.ts'), 'utf8'));
 
     expect({ worker: worker.length, supervisor: supervisor.length })
-      .toEqual({ worker: 3, supervisor: 2 });
+      .toEqual({ worker: 4, supervisor: 2 });
 
-    // `die`'s composer, the argv refusal deliberately left in place (see below), and the
-    // entrypoint catch.
+    // `die`'s composer, CP-stm-106's GPU load-phase line, the argv refusal deliberately left in
+    // place (see below), and the entrypoint catch.
+    //
+    // CP-stm-106 G1 audit of the fourth writer (§2.7 "Finding why GPU workers fail"): its only
+    // interpolation is `phase`, typed `'loading' | 'warmup'` (embedding-core.ts onPhase), emitted
+    // only for a non-CPU request and wrapped so it cannot fail a load. It carries no exception
+    // text; the predicate below still checks it.
     expect(worker.map((w) => w.argText)).toEqual([
       '`worker: ${message}\\n`',
+      '`worker: gpu_phase=${phase}\\n`',
       '`worker: ${parsed.reason}\\n`',
       "fatalLine('worker', e)",
     ]);

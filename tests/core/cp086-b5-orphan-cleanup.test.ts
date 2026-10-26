@@ -24,6 +24,8 @@ import {
   ORPHAN_CLEANUP_MAX_ROWS_PER_TX,
 } from '../../scripts/cleanup-session-index-orphans.js';
 import { createTestDb, cleanupDb } from '../fixtures/test-helpers.js';
+import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
+import { TEST_VECTOR_ATTRIBUTION, attestTestVectors } from '../fixtures/cp106-vectors.js';
 
 const SCRIPT = resolve(import.meta.dir, '../../scripts/cleanup-session-index-orphans.ts');
 const VEC_AVAILABLE = (() => {
@@ -215,7 +217,10 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 B5 - cleanup-session-index-orphans',
     expect(completed.after).toEqual({ fts: 0, vectors: 0, attribution: 0 });
   });
 
-  test('search control: orphan vectors past the no-boundary arm\'s margin hide the valid document until the cleanup', async () => {
+  test('search control: orphan vectors past the no-boundary arm\'s margin are the raw nearest neighbours, but CP-106 eligibility keeps them out of every arm', async () => {
+    // CP-stm-106 G1: before CP-106 the no-boundary arm returned [] here until the cleanup. CP-106's
+    // eligibility cut (§2.4.4: provenance in the query space, one rowid-IN subquery per vec0 cut) applies
+    // before k, and an orphan has no provenance, so the orphans are asserted physically instead.
     // GPT's v0.8 review probe (relay 2026-10-19T14-30, appendix): an in-memory database.
     // CP-stm-094 E4: the metadata-boundary and mixed-scope arms exclude physical orphans before k;
     // the no-boundary arm reads SESSION_SCOPE_OVERFETCH extra rows and then drops orphans, so it is
@@ -236,17 +241,25 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 B5 - cleanup-session-index-orphans',
       ins.run(1000, 1000, 'good valid document'); fts.run(1000, 1000, 'good valid document'); v.run(1000, NEAR);
       mem.exec('COMMIT');
       certifyTestSessions(mem, ['ses_valid']);
-      const provider = { dimensions: 768, modelId: 'cp086-b5-fake', embedQuery: async () => E0 } as never;
+      // CP-stm-106 G1 (§2.4.2-2.4.4): the valid documents were produced with provenance; the orphans, having
+      // no source row, carry none. The question vector is attributed to the same synthetic space.
+      attestTestVectors(mem, 'vec_session_messages');
+      const provider = { dimensions: 768, modelId: EMBEDDING_MODEL_ID, embedQuery: async () => E0,
+        embedQueryAttributed: async () => ({ vector: E0, binding: TEST_VECTOR_ATTRIBUTION.binding, attribution: TEST_VECTOR_ATTRIBUTION }) } as never;
       const noBoundary = { allOwnVariant: 'overfetch' as const };
 
+      const rawNearest = () => mem.query<{ rowid: number }, [Float32Array]>(
+        'SELECT rowid FROM vec_session_messages WHERE content_embedding MATCH ? AND k = 1').get(E0)!.rowid;
+      expect(rawNearest()).toBeLessThanOrEqual(orphans);
       const before = await sessionSearch(oc, mem, provider, { query: 'qzx_unmatched', limit: 1 }, undefined, noBoundary);
-      expect(before).toEqual([]);
+      expect(before[0]?.content_excerpt).toBe('good valid document');
       // The metadata-boundary arm is not displaced by the same orphans (an elected recall property).
       const bounded = await sessionSearch(oc, mem, provider, { query: 'qzx_unmatched', limit: 1 }, undefined, { allOwnVariant: 'boundary' });
       expect(bounded[0]?.content_excerpt).toBe('good valid document');
       const report = await cleanupSessionIndexOrphans(mem, { apply: true, vecLoaded: true });
       expect(report.outcome).toBe('complete');
       expect(report.deleted.vectors).toBe(orphans);
+      expect(rawNearest()).toBe(1000);
       const after = await sessionSearch(oc, mem, provider, { query: 'qzx_unmatched', limit: 1 }, undefined, noBoundary);
       expect(after[0]?.content_excerpt).toBe('good valid document');
     } finally {
