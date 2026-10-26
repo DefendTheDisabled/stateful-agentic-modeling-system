@@ -114,7 +114,7 @@ describe('P3-T11b waiting starts across activation replacement', () => {
     try {
       await f.prepare();
       const saved = durable(f)!;
-      expect(saved.key).toBe('minimal:none');
+      expect(saved.key).toMatch(/^minimal:none:[0-9a-f]{64}$/);
       expect(saved.text).toBe('\n\nYour session ID: ses_root');
       await f.activation.cleanup();
       f.db.query('DELETE FROM project_meta WHERE key = ?').run(pendingStartKey('ses_root'));
