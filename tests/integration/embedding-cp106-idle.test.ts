@@ -120,6 +120,49 @@ describe('CP106 cached READY transport loss (no native inference)', () => {
     expect(await r.providers.background.embedDocument('write loss')).not.toBeNull();
     expect(r.state.connects).toBe(2); expect(r.events).toEqual([]);
   });
+  test('closed handoff returns immediately without sending and resends exactly once', async () => {
+    const r = rig(); await warm(r); const stale = r.cached();
+    const client = r.client as any, exchange = client.exchange.bind(client);
+    const arrivals: string[] = []; let sendsOnClosed = 0;
+    client.exchange = async (connection: any, ...args: any[]) => {
+      if (connection === stale) {
+        // ensureConnected has handed this reference to embedAttempt. Another
+        // caller's close now wins before exchange installs/sends anything.
+        r.knownClose(); expect(connection.phase).toBe('closed');
+        connection.channel.sendRequest = async () => { sendsOnClosed++; throw new Error('already closed'); };
+      }
+      const pending = exchange(connection, ...args); let settled = false;
+      pending.then(() => { settled = true; });
+      await Promise.resolve();
+      const immediate = settled, result = await pending;
+      if (connection === stale) {
+        expect(connection.waiters.size).toBe(0);
+        expect(result.kind).toBe('closed'); expect(immediate).toBe(true);
+      }
+      arrivals.push(result.kind); return result;
+    };
+    expect((await r.providers.foreground.embedQueryAttributed('closed handoff')).binding).toBe('webgpu/fp16');
+    expect(arrivals).toEqual(['closed', 'ok']); expect(sendsOnClosed).toBe(0);
+    expect(r.state.connects).toBe(2); expect(r.state.handshakes).toBe(2);
+    expect(r.wire).toHaveLength(2); expect(r.events).toEqual([]);
+  });
+  test('send rejection without a close signal retires its request and resends once', async () => {
+    const r = rig(); await warm(r); const stale = r.cached();
+    const client = r.client as any, exchange = client.exchange.bind(client);
+    const arrivals: string[] = []; let rejected = 0;
+    stale.channel.sendRequest = async () => {
+      expect(stale.phase).toBe('ready'); rejected++;
+      throw new Error('send rejected without onFatal or onClose');
+    };
+    client.exchange = async (...args: any[]) => {
+      const result = await exchange(...args); arrivals.push(result.kind); return result;
+    };
+    const result = await r.providers.background.embedDocumentAttributed('send rejection');
+    expect(arrivals).toEqual(['closed', 'ok']); expect(result.binding).toBe('webgpu/fp16'); expect(rejected).toBe(1);
+    expect(stale.waiters.size).toBe(0); expect(stale.phase).toBe('closed');
+    expect(r.state.connects).toBe(2); expect(r.state.handshakes).toBe(2);
+    expect(r.wire).toHaveLength(2); expect(r.events).toEqual([]);
+  });
   test('concurrent foreground/background losses share one fresh establishment', async () => {
     const r = rig(); await warm(r); r.retire();
     const results = await Promise.all([r.providers.foreground.embedQuery('query'), r.providers.background.embedDocument('write')]);
