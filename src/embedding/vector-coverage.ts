@@ -107,18 +107,30 @@ export function coverageLogTriggerDefinitions(db: Database): TriggerDefinition[]
     if (!all) return; // supported() refuses this table's families
     const same = (cols: string[]) => cols.length === keyColumns.length && cols.every(c => keyColumns.includes(c));
     const keys = all.filter(cols => !same(cols));
-    const matches = keys.map(cols => (row: string) => cols.map(c => `v.${quoted(c)} = ${row}.${quoted(c)}`).join(' AND '));
-    if (rowidVictims) matches.push(row => `v.rowid = ${row}.rowid`);
+    // A REPLACE stores a NOT NULL column's default in place of an explicit NULL only after BEFORE triggers have seen
+    // NEW = NULL. When such a key column is NULL, a second match takes any value of it (an over-approximation that runs
+    // only then: its NULL test does not depend on the table, so SQLite evaluates it once, before any row is read).
+    const defaulted = new Set(db.query<{ name: string }, [string]>(
+      'SELECT name FROM pragma_table_info(?) WHERE "notnull" = 1 AND dflt_value IS NOT NULL').all(table).map(c => c.name));
+    const equal = (c: string) => `v.${quoted(c)} = NEW.${quoted(c)}`;
+    const matches: string[] = [];
+    for (const cols of keys) {
+      matches.push(cols.map(equal).join(' AND '));
+      const substituted = cols.filter(c => defaulted.has(c));
+      if (substituted.length) matches.push([`(${substituted.map(c => `NEW.${quoted(c)} IS NULL`).join(' OR ')})`,
+        ...cols.map(c => substituted.includes(c) ? `(${equal(c)} OR NEW.${quoted(c)} IS NULL)` : equal(c))].join(' AND '));
+    }
+    if (rowidVictims) matches.push('v.rowid = NEW.rowid');
     if (!matches.length) return;
-    const select = (extra: string) => matches.map(match => `SELECT ${key('v')} FROM ${table} v WHERE ${match('NEW')}${extra}`).join(' UNION ALL ');
+    const select = (extra: string) => matches.map(match => `SELECT ${key('v')} FROM ${table} v WHERE ${match}${extra}`).join(' UNION ALL ');
     const watched = [...keys.flat(), ...(rowidVictims ? rowidNames(db, table) : [])];
-    const changed = [...new Set(keys.flat())].map(c => `NEW.${quoted(c)} IS NOT OLD.${quoted(c)}`)
-      .concat(rowidVictims ? ['NEW.rowid IS NOT OLD.rowid'] : []).join(' OR ');
+    // No WHEN: a key comparison there would use the column's collation, which can call two keys equal that a BINARY
+    // index distinguishes. The OF list already limits it to statements that assign a key column.
     defs.push(
       { name: `${prefix}_victims_insert`, sourceTable: table,
         sql: `CREATE TRIGGER ${prefix}_victims_insert BEFORE INSERT ON ${table} BEGIN ${log(select(''))} END` },
       { name: `${prefix}_victims_update`, sourceTable: table,
-        sql: `CREATE TRIGGER ${prefix}_victims_update BEFORE UPDATE OF ${columns(watched)} ON ${table} WHEN ${changed}
+        sql: `CREATE TRIGGER ${prefix}_victims_update BEFORE UPDATE OF ${columns(watched)} ON ${table}
           BEGIN ${log(select(' AND v.rowid IS NOT OLD.rowid'))} END` });
   };
   const provenance = (row: string) => `${row}.vec_table,${row}.vec_rowid`;

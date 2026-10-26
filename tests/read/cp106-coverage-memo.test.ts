@@ -615,4 +615,51 @@ describe('CP-106 coverage refuses uniqueness constraints its victim triggers do 
     a.exec('DROP INDEX probe_partial_title');
     expect(paths(a, 'vec_state_entries')).toEqual(['built']);
   });
+  test('M3-C: REPLACE substituting a NOT NULL key column default for NULL (shipped session chunk_index) is logged', () => {
+    for (const value of [null, 0] as const) { // 0 is the control: the same victim without the substitution
+      const { a } = fixture(); pragmas(a);
+      const victim = session(a);
+      const sid = a.query<{ s: string }, [number]>('SELECT session_id AS s FROM session_message_embeddings WHERE id=?').get(victim)!.s;
+      expectExact(a, `insert ${value}: initial`);
+      a.query(`INSERT OR REPLACE INTO session_message_embeddings (session_id,message_index,chunk_index,role,content_hash,content_preview,embedding_status)
+        VALUES (?,1,?,'user','h','text','complete')`).run(sid, value);
+      expect(a.query('SELECT 1 FROM session_message_embeddings WHERE id=?').get(victim)).toBeNull();
+      expectExact(a, `insert ${value}: REPLACE deleted the chunk-0 row`);
+      expect(paths(a, 'vec_session_messages')).toEqual(['replayed']);
+    }
+    for (const value of [null, 0] as const) {
+      const { a } = fixture(); pragmas(a);
+      const victim = session(a); // chunk 0
+      const sid = a.query<{ s: string }, [number]>('SELECT session_id AS s FROM session_message_embeddings WHERE id=?').get(victim)!.s;
+      const mover = Number(a.query(`INSERT INTO session_message_embeddings (session_id,message_index,chunk_index,role,content_hash,content_preview)
+        VALUES (?,1,1,'user','h','mover')`).run(sid).lastInsertRowid);
+      a.query('INSERT INTO session_content_fts(rowid,session_id,message_id,chunk_index,content) VALUES (?,?,1,1,?)').run(mover, sid, 'mover');
+      expect(storeVector(a, { table: 'vec_session_messages', rowid: mover, sourceText: 'mover', vector: unit(4321), attribution: ATTR, path: 'scalar' })).toEqual({ stored: true });
+      expectExact(a, `update ${value}: initial`);
+      a.query('UPDATE OR REPLACE session_message_embeddings SET chunk_index=? WHERE id=?').run(value, mover);
+      expect(a.query('SELECT 1 FROM session_message_embeddings WHERE id=?').get(victim)).toBeNull();
+      expectExact(a, `update ${value}: UPDATE OR REPLACE deleted the chunk-0 row`);
+      expect(paths(a, 'vec_session_messages')).toEqual(['replayed']);
+    }
+  });
+
+  test('M3-D: a BINARY unique index on a NOCASE or RTRIM column keeps the fast path and logs its victims', () => {
+    for (const [collation, kept, moved] of [['NOCASE', 'A', 'a'], ['RTRIM', 'a ', 'a'], ['BINARY', 'A', 'a']] as const) {
+      const { a } = fixture(); pragmas(a);
+      const [x, y] = [state(a), state(a)];
+      a.exec(`ALTER TABLE state_entries ADD COLUMN probe_key TEXT COLLATE ${collation}`);
+      a.query('UPDATE state_entries SET probe_key=? WHERE id=?').run(moved, x);
+      a.query('UPDATE state_entries SET probe_key=? WHERE id=?').run(kept, y);
+      a.exec('CREATE UNIQUE INDEX probe_binary_key ON state_entries(probe_key COLLATE BINARY)');
+      installCoverageLogTriggers(a);
+      expect(missingCoverageLogTriggers(a)).toEqual([]);
+      expectExact(a, `${collation}: initial`);
+      // Equal under the column's collation (NOCASE, RTRIM), different under the BINARY index: y is the victim.
+      a.query('UPDATE OR REPLACE state_entries SET probe_key=? WHERE id=?').run(kept, x);
+      expect(a.query('SELECT 1 FROM state_entries WHERE id=?').get(y)).toBeNull();
+      expectExact(a, `${collation}: UPDATE OR REPLACE onto a key the column collation calls equal`);
+      cutEqualsJoin(a, `${collation}: column-collation-equal key`);
+      expect(paths(a, 'vec_state_entries')).toEqual(['replayed']);
+    }
+  });
 });
