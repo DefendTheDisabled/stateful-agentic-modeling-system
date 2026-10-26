@@ -16,6 +16,8 @@ import { Activation } from '../../../src/host/v2/activation.js';
 import { registerWork } from '../../../src/host/v2/work.js';
 import { registerEvents } from '../../../src/host/v2/events.js';
 import { forkCopy, holdsSeq, witnessCarriers } from '../../../src/host/v2/fork.js';
+import { setPending, setStartFit } from './p2-instructions-fixtures.js';
+import { materializeHistory } from '../../../src/host/v2/history.js';
 
 type World = Awaited<ReturnType<typeof startWorld>>;
 type Row = { notice_key: string | null; carrier_message_id: string | null; still_in_context: number; carrier_saved: number };
@@ -90,6 +92,10 @@ async function seeded(policy: 'allow' | 'refuse' = 'allow') {
   return { f, startKey, search };
 }
 const startsWith = (f: World, sid: string) => deliveries(f.db, sid).filter(row => row.notice_key?.startsWith('start:'));
+const ownFacts = (f: World, sid: string) => (f.host.messageRows.get(sid) ?? []).filter(row => row.message.type === 'synthetic'
+  && (row.message.metadata?.stored_notice as { key?: string })?.key === `start-facts:${sid}`);
+const ownIDCount = (request: { messages: readonly unknown[]; tail?: readonly unknown[] }, sid: string) =>
+  text([...request.messages, ...(request.tail ?? [])]).split(`Your session ID: ${sid}`).length - 1;
 
 test('P3-T8 eager S11: exact map copies keyed and carrier rows before the fork returns; fork is not delegation', async () => {
   const { f, startKey, search } = await seeded();
@@ -104,10 +110,22 @@ test('P3-T8 eager S11: exact map copies keyed and carrier rows before the fork r
     // S11's parentID is the fork source, NOT delegated ancestry.
     expect(f.manager.getSessionTree().get(fork.child)?.parentSessionId ?? null).toBeNull();
     expect(f.manager.isSubagentSession(fork.child, f.db)).toBe(false);
-    // The copied start is current in the child: admission selects none and the request carries it once.
-    expect((await f.admit(fork.child)).notices).toEqual([]);
+    // The copied full start stays current; only its inherited session facts need correction (ISC11691).
+    const parentBefore = structuredClone(f.host.messageRows.get('ses_root'));
+    const admitted = await f.admit(fork.child);
     const request = await f.prepare(fork.child);
+    const identifiers = [...text(request.messages).matchAll(/^Your session ID: (.+)$/gm)].map(match => match[1]);
+    console.log('CP107-FORK-FACTS ' + JSON.stringify({ fixture: true, parent: 'ses_root', child: fork.child,
+      identifiers, governing: identifiers.at(-1) }));
+    expect(identifiers.at(-1)).toBe(fork.child);
+    expect(admitted.notices).toHaveLength(1);
+    expect(admitted.notices[0].stored_notice).toEqual({ producer: 'sams', key: `start-facts:${fork.child}`, kind: 'event' });
+    expect(admitted.notices[0].text).toContain(`Your session ID: ${fork.child}`);
+    expect(admitted.notices[0].text).not.toContain('<sams:state');
     expect(text(request.messages).match(/sams:state/g)?.length ?? 0).toBeGreaterThan(0);
+    expect(text(request.messages).split(`Your session ID: ${fork.child}`).length - 1).toBe(1);
+    expect(text(request.messages).match(/^Your session ID: (.+)$/gm)?.at(-1)).toBe(`Your session ID: ${fork.child}`);
+    expect(f.host.messageRows.get('ses_root')).toEqual(parentBefore);
     expect(f.starts(fork.child)).toHaveLength(1);
     expect(request.tail).toEqual([]);
     expect(f.manager.getSessionTree().get(fork.child)?.parentSessionId ?? null).toBeNull();
@@ -259,7 +277,7 @@ test('P3-T8 cold resume: a new activation recovers a fork that no earlier activa
     await f.activation.cleanup(); // the fork happened while no SAMS activation handled S11 or the event
     const work = await registerWork(f.host, second, f.state);
     registerEvents(f.host, second, { ...work, manager: f.manager });
-    expect((await f.admit(fork.child)).notices).toEqual([]);
+    expect((await f.admit(fork.child)).notices.map(notice => notice.stored_notice.key)).toEqual([`start-facts:${fork.child}`]);
     const rows = deliveries(f.db, fork.child);
     expect(rows.some(row => row.notice_key === startKey)).toBe(true);
     expect(rows.some(row => row.carrier_message_id === fork.copyID(fork.seqOf(search.id)))).toBe(true);
@@ -293,6 +311,149 @@ test('P3-T8 boundary recovery with an unprovable carrier copies keyed rows and l
     expect(deliveries(f.db, fork.child).some(row => row.notice_key === startKey)).toBe(true);
     expect(deliveries(f.db, fork.child).some(row => row.carrier_message_id !== null)).toBe(false);
     expect(records.find(([event]) => event === 'fork-settled')?.[1]).toMatchObject({ carriers: { proven: 0, unknown: 1 }, map: 'witness' });
+  } finally { await f.close(); }
+});
+
+test('P3-T10 fork facts: a cold context bridges pending facts once, then stored identity suppresses co-tenant replay', async () => {
+  const { f } = await seeded();
+  try {
+    const fork = forkSession(f, 'ses_root'); // neither S11 nor the event is observed
+    const first = await f.prepare(fork.child, false);
+    expect(ownIDCount(first, fork.child)).toBe(1);
+    expect(first.tail).toHaveLength(1);
+    expect(ownFacts(f, fork.child)).toHaveLength(0); // pending receipt is not stored
+    expect(f.host.waiting.get(fork.child)).toHaveLength(1);
+    const second = await f.prepare(fork.child);
+    expect(ownIDCount(second, fork.child)).toBe(1);
+    expect(second.tail).toEqual([]);
+    expect(ownFacts(f, fork.child)).toHaveLength(1);
+    // The actual request has been pruned by an earlier co-tenant. Stored existence is not
+    // delivery, but cannot justify resending the facts or the copied full-state block.
+    const pruned = { ...second, messages: [], tail: [] };
+    await f.host.dispatch('context', pruned);
+    expect(pruned.tail).toEqual([]);
+    expect(f.host.waiting.get(fork.child) ?? []).toEqual([]);
+    expect(ownFacts(f, fork.child)).toHaveLength(1);
+  } finally { await f.close(); }
+});
+
+test('P3-T10 fork facts: a non-adopted copied minimal start gets the fork identity, not false full-state presence', async () => {
+  const f = await startWorld('allow', { status: 'pending' });
+  try {
+    await f.admit(); await f.prepare();
+    const parentBefore = structuredClone(f.host.messageRows.get('ses_root'));
+    const fork = forkSession(f, 'ses_root');
+    const admitted = await f.admit(fork.child);
+    expect(admitted.notices).toHaveLength(1);
+    expect(admitted.notices[0].stored_notice).toEqual({ producer: 'sams', key: `start-facts:${fork.child}`, kind: 'event' });
+    const request = await f.prepare(fork.child);
+    expect(ownIDCount(request, fork.child)).toBe(1);
+    expect(text(request.messages)).not.toContain('<sams:state');
+    expect(ownFacts(f, fork.child)).toHaveLength(1);
+    const factsOnly = ownFacts(f, fork.child).map(row => row.message);
+    expect(materializeHistory(factsOnly, fork.child).readHistory().presence.present).toBe(false);
+    expect(materializeHistory(factsOnly, fork.child).minimalStartPresent).toBe(false);
+    expect(deliveries(f.db, fork.child)).toEqual([]);
+    expect(f.host.messageRows.get('ses_root')).toEqual(parentBefore);
+  } finally { await f.close(); }
+});
+
+test('P3-T10 fork facts: invalidation during the pending store rejects its stale tail before the one re-entry', async () => {
+  const { f } = await seeded();
+  try {
+    const fork = forkSession(f, 'ses_root'); await fork.s11();
+    const synthetic = f.host.session.synthetic.bind(f.host.session);
+    let writes = 0;
+    f.host.session.synthetic = async input => {
+      const receipt = await synthetic(input);
+      if ((input.metadata?.stored_notice as { key?: string })?.key === `start-facts:${fork.child}` && ++writes === 1) {
+        f.work.history.markStale(fork.child);
+      }
+      return receipt;
+    };
+    const request = await f.prepare(fork.child, false);
+    expect(writes).toBe(2);
+    expect(ownIDCount(request, fork.child)).toBe(1);
+    expect(request.tail).toHaveLength(1);
+    expect(f.host.waiting.get(fork.child)).toHaveLength(1);
+    expect(ownIDCount(await f.prepare(fork.child), fork.child)).toBe(1);
+  } finally { await f.close(); }
+});
+
+test('P3-T10 fork facts: manager correction carries the child current tables unchanged, not the parent snapshot', async () => {
+  const f = await startWorld();
+  try {
+    f.add('ses_manager', 'state-manager');
+    await f.admit('ses_manager'); await f.prepare('ses_manager');
+    const parentBefore = structuredClone(f.host.messageRows.get('ses_manager'));
+    setPending(f.db, true); setStartFit(f.db, true);
+    const fork = forkSession(f, 'ses_manager');
+    f.host.sessions.set(fork.child, { ...f.host.sessions.get(fork.child)!, agent: 'state-manager' });
+    await fork.s11();
+    const admitted = await f.admit(fork.child);
+    expect(admitted.notices).toHaveLength(1);
+    const facts = f.instructions.getSessionStartFacts('state-manager', fork.child)!;
+    expect(admitted.notices[0].text.endsWith(facts)).toBe(true);
+    expect(admitted.notices[0].text).toContain('replace the inherited session facts');
+    expect(admitted.notices[0].text).toContain('Pending compact_summary Generation');
+    expect(admitted.notices[0].text).toContain('Start fit');
+    expect(ownIDCount(await f.prepare(fork.child), fork.child)).toBe(1);
+    expect(f.starts(fork.child)).toHaveLength(1);
+    expect(f.host.messageRows.get('ses_manager')).toEqual(parentBefore);
+  } finally { await f.close(); }
+});
+
+test('P3-T10 fork facts: a fork of a fork earns its own key, while a post-compaction native start needs no correction', async () => {
+  const { f } = await seeded();
+  try {
+    const a = forkSession(f, 'ses_root'); await a.s11(); await f.admit(a.child); await f.prepare(a.child);
+    const b = forkSession(f, a.child); await b.s11(); await f.admit(b.child);
+    expect(ownIDCount(await f.prepare(b.child), b.child)).toBe(1);
+    expect(ownFacts(f, b.child)).toHaveLength(1);
+    f.compact(a.child);
+    const fresh = await f.admit(a.child);
+    expect(fresh.notices).toHaveLength(1);
+    expect(fresh.notices[0].stored_notice.kind).toBe('context');
+    expect(ownIDCount(await f.prepare(a.child), a.child)).toBe(1);
+    expect(ownFacts(f, a.child)).toHaveLength(1); // old row only; no per-compaction facts notice
+    expect((await f.admit(a.child)).notices).toEqual([]);
+  } finally { await f.close(); }
+});
+
+test('P3-T10 fork facts: revert removes a correction but not the copied start, so the same key is restored once', async () => {
+  const { f } = await seeded();
+  try {
+    const fork = forkSession(f, 'ses_root'); await fork.s11(); await f.admit(fork.child); await f.prepare(fork.child);
+    const before = f.host.messageRows.get(fork.child)!;
+    const facts = ownFacts(f, fork.child)[0];
+    // Committed control retains the copied prefix and deletes the later facts and input.
+    f.host.messageRows.set(fork.child, before.filter(row => row.seq < facts.seq));
+    await f.events.handle(f.event('session.revert.committed', fork.child));
+    const request = await f.prepare(fork.child);
+    expect(ownIDCount(request, fork.child)).toBe(1);
+    f.host.promoteSynthetics(fork.child);
+    expect(ownFacts(f, fork.child)).toHaveLength(1);
+    expect(ownIDCount(await f.prepare(fork.child), fork.child)).toBe(1);
+    expect((await f.admit(fork.child)).notices).toEqual([]);
+  } finally { await f.close(); }
+});
+
+test('P3-T10 fork facts: cancellation keeps a deterministic child key and no correction replaces a due own start', async () => {
+  const { f } = await seeded();
+  try {
+    const fork = forkSession(f, 'ses_root'); await fork.s11();
+    const cancelled = await f.admit(fork.child, false, 'queue');
+    f.host.cancelPrompt(cancelled.messageID);
+    const retry = await f.admit(fork.child);
+    expect(retry.notices[0].stored_notice.key).toBe(cancelled.notices[0].stored_notice.key);
+    expect(ownIDCount(await f.prepare(fork.child), fork.child)).toBe(1);
+    const noCurrent = forkSession(f, 'ses_root', { before: f.starts('ses_root')[0].message.id });
+    await noCurrent.s11();
+    const ownStart = await f.admit(noCurrent.child);
+    expect(ownStart.notices).toHaveLength(1);
+    expect(ownStart.notices[0].stored_notice.kind).toBe('context');
+    expect(ownIDCount(await f.prepare(noCurrent.child), noCurrent.child)).toBe(1);
+    expect(ownFacts(f, noCurrent.child)).toEqual([]);
   } finally { await f.close(); }
 });
 

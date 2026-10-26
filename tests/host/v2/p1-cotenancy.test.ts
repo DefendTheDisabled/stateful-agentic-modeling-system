@@ -244,6 +244,14 @@ for (const kind of ['initializer', 'work:context', 'shaping:context', 'non-adopt
     expect(await check('readiness', a.activation)).toBe(false);
   });
 
+h4Test('H4 readiness: an authority label cannot borrow the admission operation', async () => {
+  const f = fixture('cp107-h4-authority-in-admission');
+  const a = await activate(f, f.directory);
+  a.state.db!.query("UPDATE project_meta SET value = 'adopted' WHERE key = 'migration_status'").run();
+  await a.activation.run('work:prompt', () => a.activation.publishReady('authority'), [], 'cp107-wrong-authority');
+  receipt('authority-inside-work-prompt', 'readiness', false, await check('readiness', a.activation));
+});
+
 for (const mode of ['publish', 'clear', 'initializer'] as const) h4Test(`H4 readiness broken variant: ${mode} changes an actual predicate`, async () => {
   const f = fixture('cp107-h4-ready-' + mode);
   const a = await activate(f, f.directory, false, mode === 'clear', mode === 'initializer');
