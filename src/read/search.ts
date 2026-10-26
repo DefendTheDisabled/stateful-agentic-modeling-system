@@ -65,7 +65,7 @@ import { coverageStoreCondition } from '../core/search-coverage-schema.js';
 import { withResultLabels } from './search-labels.js';
 import { citedCurrencyFields, type CitedNotCurrentItem } from './cited-currency.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
-import { eligibleRowidsSql, type VectorSpace } from '../embedding/vector-space.js';
+import { eligibleCutSql, type VectorSpace } from '../embedding/vector-space.js';
 
 
 /** Row shape from FTS5 BM25 query */
@@ -1750,7 +1750,7 @@ function vec0Search(
         M: limit, k: knnK, filtered: filter.hasRequestFilter,
       });
     }
-    const eligible = eligibleRowidsSql(db, 'vec_state_entries', querySpace,
+    const eligible = eligibleCutSql(db, 'vec_state_entries', querySpace,
       `SELECT se.id FROM state_entries se WHERE ${filter.predicates}`, filter.params);
     const rows = db.query<VecRow & { type: string }, any[]>(
       `WITH nearest AS MATERIALIZED (

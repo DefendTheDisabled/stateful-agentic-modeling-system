@@ -12,7 +12,7 @@ import { sanitizeFTS5Query } from '../utils/fts5.js';
 import { samsDebug } from '../core/debug.js';
 import { resolveSearchScope, searchScopeMode, searchSources, searchProjectFailure, openSearchProject, searchMeaningVerdict } from '../core/search-scope.js';
 import { withSearchReadSnapshot } from '../read/search-experiment.js';
-import { eligibleRowidsSql, type VectorSpace } from '../embedding/vector-space.js';
+import { eligibleCutSql, type VectorSpace } from '../embedding/vector-space.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
 import type { SearchHomeContext, SearchProject, SearchScope, SearchListOutcomes } from '../core/search-scope.js';
 export type { SearchHomeContext } from '../core/search-scope.js';
@@ -125,7 +125,7 @@ function searchFileProjectSnapshot(
       const budget = manifestFilter ? overfetch : overfetch * 2;
       const k = Math.min(budget, VEC0_MAX_K);
       if (k < budget) samsDebug.warn('files', 'vec0 KNN budget clamped to sqlite-vec limit', { budget, k });
-      const eligible = eligibleRowidsSql(db, 'vec_project_files', options?.querySpace,
+      const eligible = eligibleCutSql(db, 'vec_project_files', options?.querySpace,
         `SELECT pf.id FROM project_files pf${manifestFilter ? ` WHERE pf.file_id IN (${manifestFilter.sql})` : ''}`,
         manifestFilter?.params);
       if (manifestFilter) {

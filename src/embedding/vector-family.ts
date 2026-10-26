@@ -38,6 +38,10 @@ export interface VectorFamily {
    * Re-evaluated for every query, even when the producer caches physical vectors.
    */
   currentRowidsSql: string;
+  /** Optional per-row form of exactly `rowidExpr IN (currentRowidsSql)`, for eligibility subqueries. A primary-key
+   * probe avoids materialising the whole current set when the source has no full status index (CP-106 G-PERF).
+   */
+  currentPredicateSql?(rowidExpr: string): string;
   /** Optional producer-owned aggregate, returning semantic status/count columns. */
   statusCountsSql?: string;
   readSource(db: Database, rowid: number): VectorSourceRow | null;
@@ -145,6 +149,8 @@ for (const id of Object.keys(VECTOR_SOURCES) as (keyof typeof VECTOR_SOURCES)[])
     id, storage: { table: id, rowid: 'rowid', vector: source.vector }, sourceTables: [source.table],
     sourceRowidsSql: `SELECT id AS rowid,embedding_status AS status FROM ${source.table}`,
     currentRowidsSql: `SELECT id AS rowid FROM ${source.table} WHERE embedding_status='complete'`,
+    currentPredicateSql: (rowidExpr: string) =>
+      `EXISTS (SELECT 1 FROM ${source.table} cur WHERE cur.id=${rowidExpr} AND cur.embedding_status='complete')`,
     statusCountsSql: `SELECT embedding_status AS status,count(*) AS count FROM ${source.table} GROUP BY embedding_status`,
     readSource(db, rowid) {
       if (id === 'vec_session_messages') {

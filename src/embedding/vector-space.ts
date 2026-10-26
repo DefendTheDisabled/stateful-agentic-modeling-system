@@ -4,6 +4,7 @@ import type { Database, SQLQueryBindings } from 'bun:sqlite';
 import { EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_ID } from '../constants.js';
 import { physicalVectorRowidsSql, sourcedVectorRowidsSql, vectorFamily, vectorFamilySourcesPresent, type VectorSourceRow } from './vector-family.js';
 import { prepareDocumentInput, TEXT_PREPARATION_ID } from './text-preparation.js';
+import { coverage, NO_ELIGIBLE_ROWIDS_SQL } from './vector-coverage.js';
 
 /** Family IDs are compiled registrations; a string alone grants no store/read permission. */
 export type VectorTable = string;
@@ -282,7 +283,7 @@ export function eligibleRowidsSql(
   scopeSql?: string, scopeParams: readonly unknown[] = [], mode?: VectorMode,
 ): { sql: string; params: unknown[] } {
   const spaces = eligibleSpaces(db, table, querySpace, mode);
-  if (!spaces.length) return { sql: 'SELECT NULL WHERE 0', params: [] };
+  if (!spaces.length) return { sql: NO_ELIGIBLE_ROWIDS_SQL, params: [] };
   const family = vectorFamily(table)!;
   const id = typeof querySpace === 'string' ? querySpace : querySpace?.spaceId ?? tableActiveSpace(db, table);
   const query = typeof querySpace === 'object' && querySpace ? querySpace : db.query<SpaceRow, [string]>(
@@ -301,9 +302,29 @@ export function eligibleRowidsSql(
       AND (p.execution_binding IN (SELECT value FROM json_each(?)) OR (p.execution_binding IS NULL AND p.basis='legacy'))
       ${physicalBinding}
       ${storage.kind === 'blob' && storage.binding ? `AND v.${storage.vector} IS NOT NULL` : ''}
-      AND p.vec_rowid IN (${family.currentRowidsSql})${scopeSql ? ` AND p.vec_rowid IN (${scopeSql})` : ''}`,
+      AND ${family.currentPredicateSql?.('p.vec_rowid') ?? `p.vec_rowid IN (${family.currentRowidsSql})`}${scopeSql ? ` AND p.vec_rowid IN (${scopeSql})` : ''}`,
     params: [table, JSON.stringify(spaces), JSON.stringify(bindings), ...(storage.binding ? [JSON.stringify(bindings)] : []), ...scopeParams],
   };
+}
+
+/** A KNN cut's restriction: exactly the eligible rows of `scopeSql`, which must select one column named `id` from this
+ * family's own source table. Inside the caller's read snapshot, coverage (vector-coverage.ts) yields the exact set I
+ * of sourced physical vectors that are not eligible. Scope rows are sourced, and a KNN reaches only physical vectors,
+ * so the scope minus I reaches exactly the vectors the provenance join admits. Without a snapshot, an exact I, or with
+ * more than INELIGIBLE_LIST_LIMIT of them, the provenance join itself.
+ */
+export function eligibleCutSql(db: Database, table: VectorTable, querySpace: VectorSpace | null | undefined,
+  scopeSql: string, scopeParams: readonly unknown[] = []): { sql: string; params: unknown[] } {
+  const joined = () => eligibleRowidsSql(db, table, querySpace, scopeSql, scopeParams);
+  const family = vectorFamily(table);
+  if (!db.inTransaction || !querySpace || !family || family.storage.kind === 'blob') return joined();
+  const ids = eligibleRowidsSql(db, table, querySpace);
+  if (ids.sql === NO_ELIGIBLE_ROWIDS_SQL) return joined();
+  const { ineligible } = coverage(db, table, ids);
+  if (ineligible === null) return joined();
+  if (!ineligible.length) return { sql: scopeSql, params: [...scopeParams] };
+  return { sql: `SELECT cut_scope.id FROM (${scopeSql}) cut_scope WHERE cut_scope.id NOT IN (SELECT value FROM json_each(?))`,
+    params: [...scopeParams, JSON.stringify(ineligible)] };
 }
 
 export function getEligibleVector(db: Database, table: VectorTable, rowid: number,
@@ -311,6 +332,10 @@ export function getEligibleVector(db: Database, table: VectorTable, rowid: numbe
   try { return getEligibleVectors(db, table, [rowid], querySpace, mode).get(rowid) ?? null; }
   catch { return null; } // Preserve the optional singular reader's historical fallback.
 }
+
+/** Largest requested-rowid list fetched by vec0 point lookups (duplicate checks, merge coherence); larger lists,
+ * such as a start's whole ranking universe, keep the single scan. Both forms return the same vectors. */
+export const POINT_FETCH_LIMIT = 64;
 
 /** Resolve eligibility once per reader call, in the same snapshot as every physical fetch. */
 export function getEligibleVectors(db: Database, table: VectorTable, rowids: readonly number[],
@@ -326,9 +351,20 @@ export function getEligibleVectors(db: Database, table: VectorTable, rowids: rea
     // nested read savepoint never commits or takes over the caller's transaction.
     db.exec('SAVEPOINT read_eligible_vector'); opened = true;
     const eligible = eligibleRowidsSql(db, table, querySpace, 'SELECT value FROM json_each(?)', [JSON.stringify(rowids)], mode);
-    const rows = db.query<{ rowid: number; embedding: Uint8Array }, SQLQueryBindings[]>(`
-      SELECT ${storage.rowid} AS rowid,${storage.vector} AS embedding FROM ${storage.table}
-      WHERE ${storage.rowid} IN (${eligible.sql})`).all(...eligible.params as SQLQueryBindings[]);
+    let rows: { rowid: number; embedding: Uint8Array }[];
+    if (storage.kind !== 'blob' && rowids.length <= POINT_FETCH_LIMIT) {
+      // vec0 answers `rowid = ?` by direct lookup but scans the whole table for `rowid IN (subquery)` outside a
+      // KNN. Resolve eligibility on ordinary tables first, then fetch only those vectors, in rowid order as the scan.
+      const ids = db.query<{ vec_rowid: number }, SQLQueryBindings[]>(eligible.sql).all(...eligible.params as SQLQueryBindings[])
+        .map(row => row.vec_rowid).sort((a, b) => a - b);
+      const fetch = db.query<{ rowid: number; embedding: Uint8Array }, [number]>(`
+        SELECT ${storage.rowid} AS rowid,${storage.vector} AS embedding FROM ${storage.table} WHERE ${storage.rowid} = ?`);
+      rows = ids.flatMap(id => { const row = fetch.get(id); return row ? [row] : []; });
+    } else {
+      rows = db.query<{ rowid: number; embedding: Uint8Array }, SQLQueryBindings[]>(`
+        SELECT ${storage.rowid} AS rowid,${storage.vector} AS embedding FROM ${storage.table}
+        WHERE ${storage.rowid} IN (${eligible.sql})`).all(...eligible.params as SQLQueryBindings[]);
+    }
     for (const row of rows) {
       if (!row.embedding || row.embedding.byteLength % Float32Array.BYTES_PER_ELEMENT) continue;
       const bytes = new Uint8Array(row.embedding);
@@ -368,7 +404,8 @@ export function vectorFamilyPopulation(db: Database, table: VectorTable, querySp
   } catch { return null; }
 }
 
-/** Caller runs this and its cut in the same read snapshot. No per-process space cache. */
+/** Caller runs this and its cut in the same read snapshot. Spaces are read fresh on every call; the population counts
+ * are exact for that snapshot, maintained per connection by vector-coverage.ts. */
 export function meaningUsable(db: Database, table: VectorTable, querySpace: VectorSpace | null): MeaningUsability {
   const refused = (reason: MeaningSkipReason): MeaningUsability => ({ usable: false, reason, eligible: 0, total: 0 });
   const family = vectorFamily(table);
@@ -385,10 +422,8 @@ export function meaningUsable(db: Database, table: VectorTable, querySpace: Vect
   if (!declaration?.space_id && declaration?.legacy_label && declaration.legacy_label !== querySpace.label) return refused('space_mismatch');
   try {
     const ids = eligibleRowidsSql(db, table, querySpace);
-    const physical = sourcedVectorRowidsSql(table);
-    const total = db.query<{ count: number }, []>(`SELECT count(*) AS count FROM (${physical})`).get()?.count ?? 0;
-    const eligible = db.query<{ count: number }, SQLQueryBindings[]>(`
-      SELECT count(*) AS count FROM (${physicalVectorRowidsSql(table)}) WHERE rowid IN (${ids.sql})`).get(...ids.params as SQLQueryBindings[])?.count ?? 0;
+    // Exact counts for this snapshot, without a population recount when little changed (vector-coverage.ts).
+    const { total, eligible } = coverage(db, table, ids);
     const concreteRefusal = !!db.query<{ found: number }, [string, string]>(`
       SELECT 1 AS found FROM vector_legacy_verdicts WHERE vec_table=? AND space_id=? AND verdict='refused' LIMIT 1`).get(table, querySpace.spaceId);
     const reason: MeaningSkipReason = concreteRefusal ? 'legacy_refused' : 'checking';
