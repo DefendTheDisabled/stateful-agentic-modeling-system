@@ -7,6 +7,7 @@ import { parseStartSelectionMs } from '../../session/stored-history.js';
 import type { MessageHandlerDeps, HistoryRequestView, HistoryReadResult } from '../../plugin/message.js';
 import { normalizeMessages, samsNotice, refused, keptCarrierIntact } from './normalize.js';
 import { SourceStatus, sourceFailure } from './source-status.js';
+import { minimalStartKey } from './notices.js';
 
 export interface HistorySource {
   read(sessionID: string): Promise<readonly EncodedSessionMessage[]>;
@@ -104,6 +105,9 @@ export function materializeHistory(rows: readonly EncodedSessionMessage[], sessi
   const viewGeneration = randomUUID();
   const byID = new Map(rows.map((row, index) => [row.id, index]));
   const snapshotMessages = normalizeMessages(rows, sessionID);
+  // Core's synthetic -> LLM projection drops metadata. Only stored native user
+  // IDs prove authored stimulus; this also excludes every notice producer.
+  const authoredUserIDs = new Set(rows.filter(row => row.type === 'user').map(row => row.id));
   // Decode each provider window once per materialization, not again for each sync consumption.
   const windows = new Map<string, z.infer<typeof nativeWindow> | null>();
   for (const row of rows) if (native(row)) {
@@ -116,7 +120,8 @@ export function materializeHistory(rows: readonly EncodedSessionMessage[], sessi
     const marker = samsNotice(row);
     return marker ? [{ ...position(row), ...marker, index }] : [];
   });
-  const starts = notices.filter(row => row.kind === 'context');
+  const starts = notices.filter(row => row.kind === 'context' && !minimalStartKey(row.key));
+  const minimalStartPresent = notices.some(row => row.kind === 'context' && minimalStartKey(row.key) && row.index > completed);
   const presence = { present: starts.some(row => row.index > completed),
     boundMs: starts.map(row => parseStartSelectionMs(row.key)).find(ms => ms !== null) ?? null,
     epochId: compaction?.id ?? 'none' };
@@ -153,7 +158,7 @@ export function materializeHistory(rows: readonly EncodedSessionMessage[], sessi
     for (const id of carrierIds) if (byID.has(id)) carriers.set(id, { inView: membership.has(id) });
     return { notices: projected, noticeKeys, carriers, compaction, presence };
   }
-  return { viewGeneration, snapshotMessages, readHistory };
+  return { viewGeneration, snapshotMessages, readHistory, minimalStartPresent, authoredUserIDs };
 }
 
 export type HistoryDeps = Pick<MessageHandlerDeps, 'readHistory' | 'historyAvailable' | 'presenceEpoch' | 'startFacts'>;
@@ -165,10 +170,17 @@ export function createHistoryAdapter(source: HistorySource, startFacts?: Message
     status: source.status,
     /** Only P3-b's ownership-checked committed/completed event consumer calls this. */
     markStale(sessionID: string): void { generations.set(sessionID, (generations.get(sessionID) ?? 0) + 1); },
-    async enter(sessionID: string, view: HistoryRequestView) {
+    async enter(sessionID: string, view: HistoryRequestView, preview?: { beforeID: string }) {
       const generation = generations.get(sessionID) ?? 0;
       let data: ReturnType<typeof materializeHistory> | undefined, failure: string | undefined;
-      try { data = materializeHistory(await source.read(sessionID), sessionID); }
+      try {
+        const rows = await source.read(sessionID);
+        const boundary = preview ? rows.findIndex(row => row.id === preview.beforeID) : rows.length;
+        // Staged revert is committed AFTER prompt hooks. Preview the exact retained prefix
+        // in S9's authoritative ascending order; missing is unknown, never an empty prefix.
+        if (boundary < 0) failure = 'staged revert boundary is absent from S9';
+        else data = materializeHistory(preview ? rows.slice(0, boundary) : rows, sessionID);
+      }
       catch (error) {
         failure = sourceFailure(error);
         if (source.status.read(sessionID).s9.status !== 'absent') source.status.record(sessionID, { status: 'failed', reason: failure });
@@ -187,7 +199,8 @@ export function createHistoryAdapter(source: HistorySource, startFacts?: Message
         },
         ...(startFacts ? { startFacts } : {}),
       };
-      return { deps, snapshotMessages: data?.snapshotMessages ?? null };
+      return { deps, snapshotMessages: data?.snapshotMessages ?? null, minimalStartPresent: data?.minimalStartPresent ?? false,
+        authoredUserIDs: data?.authoredUserIDs ?? new Set<string>() };
     },
   };
 }

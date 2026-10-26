@@ -1,0 +1,237 @@
+import { randomUUID } from 'node:crypto';
+import type { Context, SessionContext, SessionPrompt, SessionInfo } from '@sams/opencode-v2';
+import type { SAMSPluginState } from '../../plugin/index.js';
+import type { OpenCodeMessage, NoticeStoreInput } from '../../plugin/message.js';
+import { hasAdoptedLifecycleAuthority, readMigrationStatus } from '../../plugin/lifecycle-authority.js';
+import type { Activation } from './activation.js';
+import { S9Source, createHistoryAdapter } from './history.js';
+import { admissionIdentity } from './identity.js';
+import { attachAdmission, noticeWriter, startFallback, tailMessage, MINIMAL_START_PREFIX, type NoticePolicy } from './notices.js';
+import { record } from './normalize.js';
+
+/** Internal DTO only: host identity survives summaries without inventing authored text. */
+const identityCarrier = (sessionID: string, agent: string): OpenCodeMessage => ({
+  info: { id: 'request:identity', sessionID, role: 'user', agent }, parts: [],
+});
+
+/** Adapt the ACTUAL prepared messages for shared stimulus logic, not the S9 snapshot as delivery. */
+export function requestMessages(input: readonly unknown[], sessionID: string, agent: string,
+  snapshot: readonly OpenCodeMessage[], authoredIDs: ReadonlySet<string> = new Set(snapshot.filter(message => message.info.role === 'user'
+    && !message.parts.some(part => part.synthetic === true)).map(message => message.info.id))): OpenCodeMessage[] {
+  const known = new Map(snapshot.map(message => [message.info.id, message]));
+  const calls = new Map<string, { name: string; input: Record<string, unknown> | undefined }>();
+  for (const value of input) {
+    const message = record(value);
+    for (const value of Array.isArray(message?.content) ? message.content : []) {
+      const part = record(value);
+      if (part?.type === 'tool-call' && typeof part.id === 'string' && typeof part.name === 'string') {
+        calls.set(part.id, { name: part.name, input: record(part.input) });
+      }
+    }
+  }
+  const messages: OpenCodeMessage[] = [];
+  for (const [index, value] of input.entries()) {
+    const message = record(value);
+    if (!message || !['user', 'assistant', 'tool'].includes(String(message.role))) continue;
+    const id = typeof message.id === 'string' ? message.id : `request:${index}`;
+    // Skills, shells, recovery narration and ID-less native replay are not a new task.
+    if (message.role === 'user' && !authoredIDs.has(id)) continue;
+    const previous = known.get(id);
+    const synthetic = previous?.parts.some(part => part.synthetic === true) ?? false;
+    const parts: OpenCodeMessage['parts'] = [];
+    for (const value of Array.isArray(message.content) ? message.content : []) {
+      const part = record(value);
+      if (part?.type === 'text' && typeof part.text === 'string') parts.push({ type: 'text', text: part.text, synthetic });
+      if (part?.type !== 'tool-result' || typeof part.id !== 'string') continue;
+      const call = calls.get(part.id), result = record(part.result);
+      if (call && ['read', 'grep', 'glob', 'webfetch'].includes(call.name)) {
+        const output = result?.type === 'text' ? result.value : result?.type === 'content' && Array.isArray(result.value)
+          ? result.value.flatMap(value => { const p = record(value); return p?.type === 'text' ? [p.text] : []; }).join('\n') : '';
+        parts.push({ type: 'tool', tool: call.name, callID: part.id,
+          state: { status: 'completed', input: call.input, output: typeof output === 'string' ? output : '' } });
+      }
+    }
+    messages.push({ info: { ...previous?.info, id, sessionID,
+      role: previous?.info.summary || message.role !== 'user' ? 'assistant' : 'user', agent }, parts });
+  }
+  // A child may have only a checkpoint + assistant/tool rows after compaction.
+  // Resolve its authoritative event.agent even when no authored user row survives.
+  messages.unshift(identityCarrier(sessionID, agent));
+  return messages;
+}
+
+export async function registerWork(context: Context, activation: Activation, state: SAMSPluginState,
+  options: { policy?: NoticePolicy } = {}) {
+  const policy = options.policy ?? 'allow'; // no production policy input until K2
+  const history = createHistoryAdapter(new S9Source(context.session), (id, agent) =>
+    state.systemInstructionHandler?.getSessionStartFacts(agent ?? 'unknown', id) ?? '');
+  const minimal = new Map<string, NoticeStoreInput>();
+  const stagedAdmissions = new Map<string, string>();
+  const report = (kind: string, error: unknown) => {
+    try { activation.record('work-failed', { owner: activation.owner, kind, error: String(error) }); } catch { /* nonfatal */ }
+  };
+  const identify = (session: SessionInfo, agent: string) => {
+    const { context: sessionContext } = state.sessionManager.getOrCreateSession(state.db!, session.id, state.projectPath, agent);
+    state.sessionManager.setResolvedAgentName(session.id, agent, state.db!);
+    if (session.parentID !== undefined) state.sessionManager.addToSessionTree(session.parentID, session.id, agent,
+      session.model ? `${session.model.providerID}/${session.model.id}` : 'unknown', state.db!);
+    return sessionContext;
+  };
+  const eligible = (session: SessionInfo, agent: string) => {
+    if (!state.resolvedConfig.hook_enabled || !state.systemInstructionHandler) return false;
+    // P2b: prime the snapshot with KNOWN ancestry before reading any facts.
+    return state.systemInstructionHandler.getStableInstructions(agent, session.parentID !== undefined, session.id) !== null;
+  };
+  type Entry = Awaited<ReturnType<typeof history.enter>>;
+  const minimalStart = (id: string, entry: Entry): NoticeStoreInput | null => {
+    const view = entry.deps.readHistory!(id, [], { storeOnly: true });
+    if (view.status !== 'available') return null;
+    if (entry.minimalStartPresent || view.storedSnapshot.presence.present) { minimal.delete(id); return null; }
+    let notice = minimal.get(id);
+    if (notice && view.storedSnapshot.noticeKeys.has(notice.key)) { minimal.delete(id); notice = undefined; }
+    if (!notice) {
+      notice = { producer: 'sams', key: `${MINIMAL_START_PREFIX}${randomUUID()}`, kind: 'context', text: `\n\nYour session ID: ${id}` };
+      minimal.set(id, notice);
+    }
+    return notice;
+  };
+  type Completion = { stale: boolean };
+  const noteStale = (entry: Entry | undefined, sessionID: string, completion?: Completion) => {
+    if (completion && entry && !entry.deps.historyAvailable!(sessionID)) {
+      completion.stale = entry.deps.readHistory!(sessionID, [], { storeOnly: true }).status === 'stale';
+    }
+  };
+  const prompt = async (event: SessionPrompt, completion?: Completion) => {
+    let entry: Entry | undefined;
+    try {
+    const { session, agent } = await admissionIdentity(context, event.sessionID);
+    if (!state.resolvedConfig.hook_enabled || !state.systemInstructionHandler) return;
+    const cognitive = eligible(session, agent);
+    const sessionContext = identify(session, agent);
+    const output = { message: { role: 'user', agent, sessionID: event.sessionID },
+      parts: [{ type: 'text', text: event.prompt.text }], notices: [] as NoticeStoreInput[] };
+    if (!cognitive) { await state.messageHandler!.handleChatMessage({ sessionID: event.sessionID, agent }, output); return; }
+    if (session.revert && stagedAdmissions.get(event.sessionID) !== session.revert.messageID) {
+      stagedAdmissions.set(event.sessionID, session.revert.messageID);
+      // Old waiting inputs will be deleted by this commit. Do not reuse an unrequested
+      // pre-undo selection; an already-requested writer remains the one-key authority.
+      state.sessionManager.markHistoryRemoval(event.sessionID);
+      if (!sessionContext.startWrite) sessionContext.pendingStart = null;
+      minimal.delete(event.sessionID);
+    } else if (!session.revert) stagedAdmissions.delete(event.sessionID);
+    entry = await history.enter(event.sessionID, { storeOnly: true }, session.revert ? { beforeID: session.revert.messageID } : undefined);
+    if (!activation.admitting) return;
+    // Readiness belongs to a successful attachment, not an internally selected/discarded block.
+    let ready = false;
+    await state.messageHandler!.forHistory({ ...entry.deps, onRuntimeReady: () => { ready = true; } })
+      .handleChatMessage({ sessionID: event.sessionID, agent, messageID: event.messageID }, output);
+    if (!activation.admitting || !entry.deps.historyAvailable!(event.sessionID)) return;
+    if (!hasAdoptedLifecycleAuthority(readMigrationStatus(state.db!))) {
+      const notice = minimalStart(event.sessionID, entry);
+      if (notice) attachAdmission(event, [notice]);
+      return;
+    }
+    if (activation.admitting && entry.deps.historyAvailable!(event.sessionID)) {
+      attachAdmission(event, output.notices);
+      if (ready && output.notices.length) state.host?.readiness?.publish(state.projectPath, 'admission');
+    }
+    } finally { noteStale(entry, event.sessionID, completion); }
+  };
+  const prepare = async (sessionID: string, event?: SessionContext, completion?: Completion) => {
+    let entry: Entry | undefined;
+    try {
+    const identity = event ? { session: await context.session.get({ sessionID }), agent: event.agent }
+      : await admissionIdentity(context, sessionID);
+    const { session, agent } = identity;
+    if (session.id !== sessionID || session.location.directory !== context.location.directory
+      || !state.resolvedConfig.hook_enabled || !state.systemInstructionHandler) return;
+    const cognitive = eligible(session, agent);
+    const sessionContext = identify(session, agent);
+    if (!cognitive) {
+      if (event) await state.messageHandler!.handleTransform({ purpose: 'prompt', notices: { requestOnly: policy } },
+        { messages: [{ info: { id: 'request:excluded', sessionID, role: 'user', agent }, parts: [] }] });
+      return;
+    }
+    // Core withholds ordinary requests during staged control; events do not select against it.
+    if (session.revert) return;
+    entry = await history.enter(sessionID, event ? { served: event.model } : { storeOnly: true });
+    if (!activation.admitting || !entry.deps.historyAvailable!(sessionID)) return;
+    const writer = noticeWriter(context, sessionID, entry.deps);
+    const generation = state.sessionManager.historyGeneration(sessionID);
+    if (!hasAdoptedLifecycleAuthority(readMigrationStatus(state.db!))) {
+      state.sessionManager.updateLastActivity(sessionID, state.db!);
+      sessionContext.samsLifecycleAdopted = false;
+      sessionContext.noticeHistory = null;
+      if (event) sessionContext.message_count = (sessionContext.message_count ?? 0) + 1;
+      const notice = minimalStart(sessionID, entry);
+      if (notice) await writer.store(notice);
+    } else {
+      const presence = entry.deps.readHistory!(sessionID, [], { storeOnly: true });
+      // Event-first work selects ONLY a due start; it never acknowledges unsent change text.
+      if (!event && (presence.status !== 'available' || presence.storedSnapshot.presence.present)) return;
+      const messages = event ? requestMessages(event.messages, sessionID, agent, entry.snapshotMessages ?? [], entry.authoredUserIDs)
+        : [identityCarrier(sessionID, agent), ...(entry.snapshotMessages ?? []).map(message => ({ ...message, info: { ...message.info, agent } }))];
+      const output = { messages: [...messages] };
+      // Missing tail is a capability failure, not K2 refusal policy. Reconcile, but defer
+      // ephemeral changes (no writer) rather than acknowledge text we cannot deliver.
+      const noTail = event !== undefined && policy === 'allow' && !Array.isArray(event.tail);
+      await state.messageHandler!.forHistory({ ...entry.deps, onRuntimeReady: () => {} }).handleTransform({ purpose: 'prompt',
+        notices: { requestOnly: noTail ? 'refuse' : policy,
+          store: noTail && presence.status === 'available' && presence.storedSnapshot.presence.present ? null : writer.store } }, output);
+      // The shared handler appended and acknowledged these atomically. Once acknowledged,
+      // forward even if Cleanup/invalidation arrived during its finally await: never lose it.
+      if (event && policy === 'allow' && Array.isArray(event.tail)) {
+        for (const message of output.messages.slice(messages.length)) {
+          event.tail.push(tailMessage(message.parts.flatMap(part => part.type === 'text' ? [part.text] : []).join('\n')));
+        }
+      }
+      // Another event-first/admission invocation may own the one writer or selection.
+      // Reuse its pending key rather than suppressing this request's delivery bridge.
+      const pending = sessionContext.startWrite ?? sessionContext.pendingStart;
+      // Never replay an already-stored start because a co-tenant changed its request
+      // text. Native notice promotion precedes the request history load (Core pin).
+      const bridge = presence.status === 'available' && !presence.storedSnapshot.presence.present && pending
+        ? { producer: 'sams', key: pending.key, text: pending.text, kind: 'context' as const } : null;
+      if (event && bridge && !writer.accepted.some(notice => notice.key === bridge.key)
+        && activation.admitting && entry.deps.historyAvailable!(sessionID)
+        && state.sessionManager.historyGeneration(sessionID) === generation) {
+        await writer.store(bridge);
+      }
+    }
+    if (event && activation.admitting && entry.deps.historyAvailable!(sessionID)
+      && state.sessionManager.historyGeneration(sessionID) === generation) startFallback(event.tail, writer.accepted, policy);
+    } finally { noteStale(entry, sessionID, completion); }
+  };
+  for (const kind of ['prompt', 'context'] as const) {
+    const registration = await context.session.hook(kind, async event => {
+      try {
+        if (!activation.admitting) return;
+        await activation.run(`work:${kind}`, async () => {
+          // Declared CP107 P3b exception (ISC 11621): a late event may invalidate an
+          // already-post-transition view. The handler still rejects stale snapshots;
+          // re-enter ONCE, never incrementally, then defer if that read is invalidated too.
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const completion = { stale: false };
+            if (kind === 'prompt') await prompt(event as SessionPrompt, completion);
+            else await prepare(event.sessionID, event as SessionContext, completion);
+            if (!completion.stale || !activation.admitting) break;
+            try { activation.record(attempt === 0 ? 'history-reentry' : 'history-reentry-exhausted',
+              { owner: activation.owner, sessionID: event.sessionID, kind }); } catch { /* diagnostics only */ }
+          }
+        }, [], event.sessionID);
+      } catch (error) { report(kind, error); }
+    });
+    activation.register(() => { void registration.dispose().catch(error => report(`${kind}:dispose`, error)); });
+  }
+  return { history, refresh: (sessionID: string) => prepare(sessionID),
+    created: (event: { data: { sessionID: string; parentID?: string; agent?: string; model?: SessionInfo['model'] } }) => {
+      const data = event.data;
+      const { context: existing } = state.sessionManager.getOrCreateSession(state.db!, data.sessionID, state.projectPath);
+      if (data.parentID !== undefined) state.sessionManager.addToSessionTree(data.parentID, data.sessionID, data.agent ?? 'unknown',
+        data.model ? `${data.model.providerID}/${data.model.id}` : 'unknown', state.db!);
+      if (data.agent && (!existing.agent_name || ['primary', 'unknown'].includes(existing.agent_name))) {
+        state.sessionManager.setResolvedAgentName(data.sessionID, data.agent, state.db!);
+      }
+    },
+    forked: async (_event: unknown) => { /* P3-c: S11 eager map and witnessed cold recovery. */ } };
+}

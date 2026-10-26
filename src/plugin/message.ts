@@ -125,7 +125,7 @@ export interface NoticeStoreInput {
   kind?: 'event' | 'context';
 }
 
-export type NoticeStoreResult = 'stored' | 'existing' | 'refused';
+export type NoticeStoreResult = 'stored' | 'existing' | 'refused' | 'pending';
 
 /** What SAMS reads from a notice host's transform input. Every field may be absent. */
 export interface NoticeHostTransform {
@@ -298,6 +298,11 @@ export class MessageHandler {
     this.readToolWhitelist = deps.readToolWhitelist ?? new Set(DEFAULT_ACTIVATION_READ_TOOLS);
     this.hookEnabled = deps.hookEnabled ?? true;
     this.excludedAgents = parseExcludedAgents(JSON.stringify(this.deps.resolvedConfig.sams_excluded_agents));
+  }
+
+  /** CP107: bind one immutable history entry without replacing another invocation's deps. */
+  forHistory(history: Pick<MessageHandlerDeps, 'readHistory' | 'historyAvailable' | 'presenceEpoch' | 'startFacts' | 'onRuntimeReady'>): MessageHandler {
+    return new MessageHandler({ ...this.deps, ...history });
   }
 
   /**
@@ -770,7 +775,9 @@ export class MessageHandler {
     // Undo discards a pending start: never saved, or saved and now removed, the next opportunity
     // selects afresh (§4.5: a removed later start falls due again). Undo cleanup runs before the
     // next admission, so it cannot remove an admission still being saved.
-    if (pending.historyRemoval) context.pendingStart = null;
+    // v2's boundary reader reconciles the whole store. A late committed event must not
+    // discard a post-commit pending key: re-store it and let native per-key dedupe decide.
+    if (pending.historyRemoval && !this.deps.readHistory) context.pendingStart = null;
     context.recentTurns = [];
     context.ignoreTracking?.clear();
     context.noticeHistory = null;
@@ -998,6 +1005,9 @@ export class MessageHandler {
       });
       return;
     }
+    // v2 CP-060 may have admitted only a waiting inbox item. A later history read alone
+    // confirms it; keep the same pending key for racing admission and the R5 fallback.
+    if (result === 'pending') return;
     // The store answered for its write; a removal recorded meanwhile may have removed it. Leave
     // the flags to the next read's reconciliation against what stored history actually holds.
     if (this.historyChangedSince(context, generation, 'Notice host: stored history changed while the start was stored — reconciling at the next call')) return;
@@ -1071,7 +1081,7 @@ export class MessageHandler {
         });
         return;
       }
-      if (result === 'refused') return;
+      if (result === 'refused' || result === 'pending') return;
       // Not acknowledged if a removal was recorded meanwhile (it may have removed this notice):
       // the changes stay pending, and recomputing the same list answers "existing" if it survived.
       if (this.historyChangedSince(context, generation, 'Notice host: stored history changed while the notice was stored — not acknowledged')) return;

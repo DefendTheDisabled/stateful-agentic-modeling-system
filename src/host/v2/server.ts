@@ -9,6 +9,8 @@ import { debugSink } from './debug-sink.js';
 import { registerCotenancyProbe } from './cotenancy-probe.js';
 import { registerTools } from './tools.js';
 import { registerShaping } from './shaping.js';
+import { registerWork } from './work.js';
+import { registerEvents } from './events.js';
 
 export interface SetupOptions {
   environment?: NodeJS.ProcessEnv;
@@ -34,17 +36,9 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     registerCotenancyProbe(activation, state, paths.home);
     await registerTools(context, activation, state);
     await registerShaping(context, activation, state);
+    const work = await registerWork(context, activation, state);
+    registerEvents(context, activation, { ...work, manager: state.sessionManager });
     options.observe?.(activation, state);
-    // Event effects are P3. P1 establishes the subscription's cancellation/lifetime only.
-    void activation.run('event-consumer', async () => {
-      try {
-        for await (const _event of context.event.subscribe({ signal: activation.abort.signal })) {
-          if (!activation.admitting) break;
-        }
-      } catch (error) {
-        if (!activation.abort.signal.aborted) sink('event-consumer-failed', { owner: activation.owner, error: String(error) });
-      }
-    }).catch(error => sink('event-consumer-failed', { owner: activation.owner, error: String(error) }));
     sink('setup-complete', { owner: activation.owner, directory: paths.project, dbPath: state.dbPath,
       sessionSource: state.sessionRuntimeUnavailable, ready: activation.ready });
     return activation.cleanup;

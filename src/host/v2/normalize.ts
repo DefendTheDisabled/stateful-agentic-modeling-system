@@ -9,12 +9,18 @@ export const record = (value: unknown): Record<string, unknown> | undefined =>
 export const refused = (row: EncodedSessionMessage): boolean => row.type === 'assistant'
   && (row.finish === 'content-filter' || row.error?.type === 'provider.content-filter');
 
-export function samsNotice(row: EncodedSessionMessage): { producer: string; key: string; kind: 'context' | 'event' } | undefined {
+/** All canonical producers are non-authored notices; only SAMS earns SAMS delivery evidence. */
+export function nativeNotice(row: EncodedSessionMessage): { producer: string; key: string; kind: 'context' | 'event' } | undefined {
   if (row.type !== 'synthetic') return;
   const marker = record(row.metadata?.stored_notice);
-  if (marker?.producer !== 'sams' || typeof marker.key !== 'string' || !marker.key
+  if (typeof marker?.producer !== 'string' || !marker.producer || typeof marker.key !== 'string' || !marker.key
     || (marker.kind !== 'context' && marker.kind !== 'event')) return;
-  return { producer: 'sams', key: marker.key, kind: marker.kind };
+  return { producer: marker.producer, key: marker.key, kind: marker.kind };
+}
+
+export function samsNotice(row: EncodedSessionMessage) {
+  const marker = nativeNotice(row);
+  return marker?.producer === 'sams' ? marker : undefined;
 }
 
 /** Native synthetics remain synthetic user parts; non-SAMS stored notices are not SAMS stimulus. */
