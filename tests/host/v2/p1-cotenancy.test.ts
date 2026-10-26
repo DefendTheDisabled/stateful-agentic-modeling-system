@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { Activation } from '../../../src/host/v2/activation.js';
 import { capabilities } from '../../../src/host/v2/capabilities.js';
 import { registerShaping } from '../../../src/host/v2/shaping.js';
+import { registerWork } from '../../../src/host/v2/work.js';
+import type { SessionPrompt } from '@sams/opencode-v2';
 import { fakeHost } from './fake-host.js';
 import { registerCotenancyProbe } from '../../../src/host/v2/cotenancy-probe.js';
 import { setup } from '../../../src/host/v2/server.js';
@@ -85,6 +87,23 @@ async function authorityTurn(world: Awaited<ReturnType<typeof activate>>) {
   expect(event.system.length).toBe(1);
   expect(world.activation.ready).toBe(true);
   expect(world.activation.readinessRoute).toBe('authority');
+}
+async function admissionTurn(world: Awaited<ReturnType<typeof activate>>) {
+  const host = fakeHost(world.state.projectPath);
+  const sessionID = 'cp107-route1-' + world.activation.owner;
+  host.agents = [{ id: 'ordinary-agent' }];
+  host.sessions.set(sessionID, { id: sessionID });
+  world.state.db!.query("UPDATE project_meta SET value = 'adopted' WHERE key = 'migration_status'").run();
+  world.state.sessionManager.getOrCreateSession(world.state.db!, sessionID, world.state.projectPath)
+    .context.samsSessionStartupCompleted = true;
+  await registerWork(host, world.activation, world.state);
+  const event: SessionPrompt = { sessionID, messageID: 'msg_route1', prompt: { text: 'Review the synthetic project.' },
+    delivery: 'steer', notices: [] };
+  await host.dispatch('prompt', event);
+  expect(event.notices).toHaveLength(1);
+  expect(event.notices[0].text).toContain('Your session ID: ' + sessionID);
+  expect(world.activation.ready).toBe(true);
+  expect(world.activation.readinessRoute).toBe('admission');
 }
 async function sample(stage: string) {
   const results: Record<string, Array<{id: string; value: string}>> = {};
@@ -193,6 +212,37 @@ h4Test('H4 readiness: route 2 survives A reload and detects a live B losing read
   await replacement.activation.cleanup(); await b.activation.cleanup();
   expect(await check('readiness', b.activation, 'disposed')).toBe(true);
 });
+
+h4Test('H4 readiness: successful admission route 1 survives replacement and cleanup', async () => {
+  const f = fixture('cp107-h4-route1');
+  const a = await activate(f, f.directory), b = await activate(f, join(f.root, 'project-b'));
+  await admissionTurn(a); await admissionTurn(b);
+  expect((await sample('activated')).readiness.map(row => row.value)).toEqual(['PASS', 'PASS']);
+  await a.activation.cleanup();
+  const replacement = await activate(f, f.directory);
+  expect(await check('readiness', b.activation, 'reload-1')).toBe('UNESTABLISHED');
+  await admissionTurn(replacement);
+  expect(await check('readiness', b.activation, 'reload-1')).toBe(true);
+  // A normal context publication may subsequently earn route 2 for the same activation.
+  await authorityTurn(replacement);
+  expect(await check('readiness', replacement.activation, 'reload-1')).toBe(true);
+  await replacement.activation.cleanup(); await b.activation.cleanup();
+  expect(await check('readiness', b.activation, 'disposed')).toBe(true);
+});
+
+for (const kind of ['initializer', 'work:context', 'shaping:context', 'non-adopted'] as const)
+  h4Test(`H4 readiness broken admission variant: ${kind}`, async () => {
+    const f = fixture('cp107-h4-invalid-admission-' + kind.replace(':', '-'));
+    const a = await activate(f, f.directory);
+    if (kind !== 'non-adopted') a.state.db!.query("UPDATE project_meta SET value = 'adopted' WHERE key = 'migration_status'").run();
+    if (kind === 'initializer') a.activation.publishReady('admission');
+    else await a.activation.run(kind === 'non-adopted' ? 'work:prompt' : kind,
+      () => a.activation.publishReady('admission'), [], 'cp107-invalid-admission');
+    receipt('invalid-admission-' + kind, 'readiness', false, await check('readiness', a.activation));
+    // A later valid attachment cannot erase the premature/wrong-route publication.
+    await admissionTurn(a);
+    expect(await check('readiness', a.activation)).toBe(false);
+  });
 
 for (const mode of ['publish', 'clear', 'initializer'] as const) h4Test(`H4 readiness broken variant: ${mode} changes an actual predicate`, async () => {
   const f = fixture('cp107-h4-ready-' + mode);
