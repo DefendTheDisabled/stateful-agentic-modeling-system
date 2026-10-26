@@ -11,7 +11,7 @@ import { ownCitationPattern } from '../core/citations.js';
 import { findReplacement } from '../core/replacement.js';
 import { formatStartIndexLine, formatStartIndexSection, startIndexOverhead, formatListedEntry, displayEntryId,
   TASK_HEADING, TASK_WHERE, TASK_NOT_FOUND, TASK_UNCHECKED, TASK_NO_SUCCESSOR, TASK_NOT_ESTABLISHED, taskMoreLine } from './formatting.js';
-import { navigation, newestCreated, isoInstant, subsequentActiveDays, type RatingEvidence,
+import { navigation, newestCreated, isoInstant, subsequentActiveDays, isCurrentStartRow, type RatingEvidence,
   type SnapshotData, type SnapshotRow } from './snapshot-data.js';
 
 // Provisional nomic-v1.5/768 embedQuery search_query:/mean-normalized pilot calibration
@@ -73,6 +73,7 @@ export function evaluateIndexLease(tags: string | null, ratings: RatingEvidence[
 
 export interface StartIndexEvidence {
   meaning_skipped?: MeaningSkipped;
+  meaningCoverage?: { covered: number; total: number };
   queryEvaluated: boolean;
   cosines: Map<number, number>;
   cited: Map<string, number>;
@@ -87,6 +88,7 @@ export function readStartIndexEvidence(
 ): StartIndexEvidence {
   const cosines = new Map<number, number>();
   let meaningSkipped: MeaningSkipped | undefined;
+  let meaningCoverage: StartIndexEvidence['meaningCoverage'];
   let queryEvaluated = query !== null;
   if (query) {
     try {
@@ -96,17 +98,22 @@ export function readStartIndexEvidence(
         queryEvaluated = verdict.usable;
         if (!verdict.usable) return;
         // Eligibility is resolved once in THIS snapshot, not re-read for every entry and never cached across starts.
-        const vectors = getEligibleVectors(db, 'vec_state_entries', universe.map(row => row.id), querySpace);
-        for (const row of universe) {
+        const current = data.rows.filter(isCurrentStartRow);
+        const vectors = getEligibleVectors(db, 'vec_state_entries', current.map(row => row.id), querySpace);
+        const rankedIds = new Set(universe.map(row => row.id));
+        let covered = 0;
+        for (const row of current) {
           try {
             const stored = vector(vectors.get(row.id));
             const value = stored ? cosine(query, stored) : null;
-            if (value !== null) cosines.set(row.id, value);
+            if (value !== null) { covered++; if (rankedIds.has(row.id)) cosines.set(row.id, value); }
           } catch { /* A missing/bad row vector affects matching only. */ }
         }
+        meaningCoverage = { covered, total: current.length };
       });
     } catch {
       queryEvaluated = false;
+      meaningCoverage = undefined;
       meaningSkipped = { reason: 'checking', scope: 'entries' };
     }
   }
@@ -126,7 +133,8 @@ export function readStartIndexEvidence(
     }));
     for (const id of stored) cited.set(id, (cited.get(id) ?? 0) + 1);
   }
-  return { queryEvaluated, cosines, cited, ratings, days, ...(meaningSkipped ? { meaning_skipped: meaningSkipped } : {}) };
+  return { queryEvaluated, cosines, cited, ratings, days, ...(meaningSkipped ? { meaning_skipped: meaningSkipped } : {}),
+    ...(meaningCoverage ? { meaningCoverage } : {}) };
 }
 
 export function rankStartIndex(pool: SnapshotRow[], data: SnapshotData, evidence: StartIndexEvidence): {

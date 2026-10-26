@@ -555,7 +555,8 @@ export function foregroundBudgetMs(
 
 /**
  * The budget a **`background`** request carries: its own compute, with **no queueing
- * allowance and none needed**.
+ * allowance**. CP-stm-106 U6 adds a 15 s batch floor for compute spikes under load;
+ * scalar and foreground budgets retain their existing formulas.
  *
  * ## The finding
  *
@@ -566,7 +567,7 @@ export function foregroundBudgetMs(
  *
  * ## The remedy: this number is a COMPUTE budget, and only compute is charged to it
  *
- * `remainingBudgetMs` on the wire is unchanged in value and changed in meaning: the supervisor
+ * B5 kept `remainingBudgetMs` unchanged in value and changed its meaning: the supervisor
  * holds a background parent in the queue without consuming it (`queue.ts`'s class-dependent
  * expiry), and charges only the parent's own dispatch time against it. §4.5's pre-dispatch
  * staleness drop applies to the **foreground class only** — foreground staleness is what
@@ -589,7 +590,10 @@ export function backgroundBudgetMs(
   itemCount: number,
   binding: string,
 ): number {
-  return baseBudgetMs(kind, itemCount, binding);
+  const base = baseBudgetMs(kind, itemCount, binding);
+  // CP-stm-106 U6: comparison/refresh batches tolerate load spikes without changing
+  // foreground query/write deadlines, batch composition or fail-closed retry semantics.
+  return kind === 'document_batch' ? Math.max(15_000, base) : base;
 }
 
 /**

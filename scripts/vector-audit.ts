@@ -5,6 +5,7 @@ import { existsSync, statSync } from 'node:fs';
 import { loadExtensions } from '../src/core/database.js';
 import { auditProjectVectorCurrency } from '../src/lifecycle/maintenance.js';
 import { rearmLegacyVectorChecks } from '../src/lifecycle/vector-currency.js';
+import { physicalVectorRowidsSql, vectorFamily } from '../src/embedding/vector-family.js';
 
 const usage = 'bun --no-env-file scripts/vector-audit.ts --db <existing sams.db> [--check | --repair] [--table <compiled-family>]';
 
@@ -59,7 +60,17 @@ export async function runVectorAuditCli(args = process.argv.slice(2)): Promise<n
     const result = await auditProjectVectorCurrency(db, { repair: parsed.repair, tables: parsed.tables, signal: abort.signal });
     const rearmed = parsed.repair && !result.interrupted && !abort.signal.aborted
       ? rearmLegacyVectorChecks(db, parsed.tables) : 0;
-    console.log(JSON.stringify({ ...result, vector_extension_loaded: extension.vecLoaded, legacy_checks_rearmed: rearmed,
+    const auditDb = db;
+    const derived_cleanup_candidates = Object.fromEntries(Object.keys(result.tables).map(table => {
+      const family = vectorFamily(table)!;
+      let orphan_vectors: number | null = null;
+      try {
+        orphan_vectors = auditDb.query<{ n: number }, []>(`SELECT count(*) AS n FROM (${physicalVectorRowidsSql(table)})
+          WHERE rowid NOT IN (SELECT rowid FROM (${family.sourceRowidsSql}))`).get()!.n;
+      } catch { /* Unreadable storage is unknown, not zero or permission to delete. */ }
+      return [table, { orphan_vectors }];
+    }));
+    console.log(JSON.stringify({ ...result, derived_cleanup_candidates, vector_extension_loaded: extension.vecLoaded, legacy_checks_rearmed: rearmed,
       ...(rearmed ? { legacy_check_retry: 'Re-armed for the next normal one-time-job pass; no embeddings dispatched by this CLI.' } : {}),
       production_execution: 'Requires separate authorization; this command does not grant it.' }, null, 2));
     return result.interrupted ? 130 : 0;

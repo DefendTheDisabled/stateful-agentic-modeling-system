@@ -213,8 +213,11 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
   const owners = [...project, ...limits, ...backbone, ...pins];
   const indexEvidence = readStartIndexEvidence(db, data, universe, owners, input.projectName, query, ratings, days, querySpace);
   const startFailure = queryAttempt?.meaning_skipped ?? queryAttempt?.semantic_unavailable ?? indexEvidence.meaning_skipped;
-  const embeddingNotice = queryAttempt && startFailure
-    ? startEmbeddingNotice(input.selectedAt, input.provider ?? null, startFailure) : undefined;
+  const coverage = indexEvidence.meaningCoverage;
+  const partialCoverage = coverage && coverage.total > 0 && (coverage.total - coverage.covered) / coverage.total >= 0.1;
+  const embeddingNotice = !queryAttempt ? undefined : indexEvidence.queryEvaluated
+    ? partialCoverage ? startEmbeddingNotice(input.selectedAt, input.provider ?? null, coverage) : undefined
+    : startFailure ? startEmbeddingNotice(input.selectedAt, input.provider ?? null, startFailure) : undefined;
 
   // r2: shortening orders, least important first.
   const latest = (row: SnapshotRow) => data.evidence.get(row.id)?.latest ?? -Infinity;

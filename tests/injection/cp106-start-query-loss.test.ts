@@ -15,6 +15,7 @@ import { enterUnavailable, getEmbeddingAvailability, resetEmbeddingHealthForTest
 import * as operational from '../../src/core/embedding-operational-log.js';
 import { fixture, seed, vector } from '../fixtures/cp084.js';
 import { initialGenerations, writeGenerations } from '../../src/embedding/broker/failure-record.js';
+import { storeVector } from '../../src/embedding/vector-space.js';
 
 const T = '2026-10-25T09:00:00.000Z';
 const opened: Database[] = [], lines: string[] = [];
@@ -57,6 +58,15 @@ const start = (db: Database, value: EmbeddingProvider, budget = 8000) => getCont
   { user_prompt: 'paraphrase with no shared seeded terms', max_tokens: 100_000 }, value, undefined, undefined,
   { ...CONFIG_DEFAULTS, index_token_budget: budget }, undefined, { roster: { status: 'known', agents: [] } });
 const misses = () => lines.map(line => JSON.parse(line)).filter(line => line.event === 'query_embedding_missed');
+function cover(db: Database, missing = 0, retained = false, match = true) {
+  const rows = db.query<{ id: number; content: string }, []>('SELECT id,content FROM state_entries ORDER BY id').all();
+  for (const [i, row] of rows.entries()) {
+    if (i < missing && !retained) continue;
+    expect(storeVector(db, { table: 'vec_state_entries', rowid: row.id, sourceText: row.content,
+      vector: vector(match ? 1 : 0), attribution, path: 'scalar' })).toEqual({ stored: true });
+    if (i < missing) db.query("UPDATE state_entries SET embedding_status='pending' WHERE id=?").run(row.id);
+  }
+}
 
 test('G-START/G-QLAT slow establishment produces one dated frozen query-only notice and no realm episode', async () => {
   const db = fresh(), p = provider(), result = await start(db, p.value), text = formatStateBlock(result);
@@ -97,6 +107,7 @@ test('G-START healthy no-match, an empty pool and a disabled index never acquire
   const db = fresh(), failed = await start(db, provider().value);
   expect(failed.metadata.embedding_notice).toContain('opening message only'); // discriminating positive
   const healthy = provider('healthy');
+  cover(db, 0, false, false); // Full coverage, deliberately below the match gate: not a pending-only pool.
   const first = await start(db, healthy.value), again = await start(db, healthy.value);
   expect(first.metadata.embedding_notice).toBeUndefined(); expect(first.metadata.match_list_enabled).toBe(false);
   expect(formatStateBlock(first)).toBe(formatStateBlock(again));
@@ -104,6 +115,31 @@ test('G-START healthy no-match, an empty pool and a disabled index never acquire
   expect(emptyProvider.calls.query).toBe(0); expect(empty.metadata.embedding_notice).toBeUndefined();
   const disabledProvider = provider(); const disabled = await start(db, disabledProvider.value, 0);
   expect(disabledProvider.calls.query).toBe(0); expect(disabled.metadata.embedding_notice).toBeUndefined();
+});
+for (const retained of [false, true]) for (const missing of [0, 5, 10, 15]) {
+  test(`U6 F-B lane ran: ${missing}% uncovered, ${retained ? 'retained stale vectors' : 'pending without vectors'}`, async () => {
+    const db = fresh(100); cover(db, missing, retained);
+    const p = provider('healthy'), result = await start(db, p.value);
+    expect(p.calls.query).toBe(1); expect(result.metadata.scoring_mode).toBe('query_aware');
+    if (missing < 10) expect(result.metadata.embedding_notice).toBeUndefined();
+    else {
+      expect(result.metadata.embedding_notice).toContain(`covered ${100 - missing} of 100 current entries; the rest await re-embedding and were matched by words only.`);
+      expect(result.metadata.embedding_notice).not.toMatch(/skipped|unavailable/);
+    }
+  });
+}
+test('U6 F-B pending-only pool ran with zero coverage, not an unavailable lane', async () => {
+  const result = await start(fresh(100), provider('healthy').value);
+  expect(result.metadata.scoring_mode).toBe('query_aware');
+  expect(result.metadata.embedding_notice).toContain('covered 0 of 100 current entries');
+  expect(result.metadata.embedding_notice).not.toMatch(/skipped|unavailable/);
+});
+test('U6 F-B provider down keeps the actual skipped-lane notice', async () => {
+  enterUnavailable('broker_unavailable', 7, 3);
+  const result = await start(fresh(100), provider().value);
+  expect(result.metadata.scoring_mode).toBe('base');
+  expect(result.metadata.embedding_notice).toContain('was skipped (broker_unavailable:');
+  expect(result.metadata.embedding_notice).toContain('similar-entries lane was unavailable');
 });
 test('G-QLAT AUDN reports the document call miss without a second query embedding; hash/skip exceptions remain', async () => {
   const db = fresh(0), p = provider();

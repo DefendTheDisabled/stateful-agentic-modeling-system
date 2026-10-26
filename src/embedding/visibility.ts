@@ -89,11 +89,13 @@ export function localOffsetTime(value: string | number): string {
 }
 
 export function startEmbeddingNotice(selectedAt: string, provider: EmbeddingProvider | null,
-  failure: MeaningSkipped | SemanticUnavailableInfo): string {
+  failure: MeaningSkipped | SemanticUnavailableInfo | { covered: number; total: number }): string {
   const view = providerRecoveryView(provider);
   const at = localOffsetTime(selectedAt);
   let report: string;
-  if ('reason' in failure && failure.reason === 'query_embedding_missed') {
+  if ('covered' in failure) {
+    report = `Meaning matching at session start (${at}) covered ${failure.covered} of ${failure.total} current entries; the rest await re-embedding and were matched by words only.`;
+  } else if (failure.reason === 'query_embedding_missed') {
     report = `Meaning matching at session start (${at}) was unavailable for this opening message only (${(failure as MeaningSkipped).detail ?? 'refused'}). Search again before concluding something is absent.`;
   } else if (view.state === 'recovering' || view.state === 'needs_attention') {
     const since = view.snapshot?.record?.incidentStartedAtMs ?? view.snapshot?.pendingFailure?.markedAtMs;

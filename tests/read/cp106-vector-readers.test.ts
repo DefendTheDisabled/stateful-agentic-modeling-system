@@ -8,7 +8,8 @@ import { join } from 'node:path';
 import { initializeProjectDatabase } from '../../src/core/migrations.js';
 import { applyVecSchema } from '../../src/core/schema.js';
 import { loadExtensions } from '../../src/core/database.js';
-import { spaceFromAttribution, registerVectorSpace, storeVector, getEligibleVector, getEligibleVectors } from '../../src/embedding/vector-space.js';
+import { spaceFromAttribution, registerVectorSpace, storeVector, getEligibleVector, getEligibleVectors, meaningUsable, vectorFamilyPopulation } from '../../src/embedding/vector-space.js';
+import { meaningCue } from '../../src/embedding/visibility.js';
 import { hybridSearch, type SearchTrace } from '../../src/read/search.js';
 import { executeFileSearchAsync } from '../../src/files/search.js';
 import { sessionSearchDetailed, sessionSearchWithProject } from '../../src/session/session-access.js';
@@ -253,6 +254,28 @@ describe('G-QUERY: native cuts and physical B2c populations', () => {
 });
 
 describe('G-FED: fresh per-project verdicts, no error mislabelling', () => {
+  for (const kind of ['state', 'files', 'sessions'] as const) test(`U6 F-A ${kind}: orphan-heavy coverage is silent; real uncovered source rows still disclose`, async () => {
+    const db = fixture(), { p } = provider();
+    const table = kind === 'state' ? 'vec_state_entries' : kind === 'files' ? 'vec_project_files' : 'vec_session_messages';
+    const column = kind === 'files' ? 'chunk_embedding' : 'content_embedding';
+    const ids: number[] = [];
+    for (let i = 1; i <= 20; i++) ids.push(kind === 'state' ? state(db, `home:${i}`)
+      : kind === 'files' ? file(db, `target-${i}.md`) : session(db, `target-${i}`));
+    for (let i = 1; i <= 40; i++) db.query(`INSERT INTO ${table}(rowid,${column}) VALUES (?,?)`).run(1000 + i, unit());
+    const run = () => kind === 'state' ? search(db, p) : kind === 'files'
+      ? executeFileSearchAsync(db, { query: QUERY }, p, 'home') : sessionSearchDetailed(db, db, p, { query: QUERY });
+    expect(meaningUsable(db, table, SPACE)).toEqual({ usable: true, eligible: 20, total: 20 });
+    expect(vectorFamilyPopulation(db, table, SPACE)).toMatchObject({ total: 20, eligible: 20, ineligible: 0, produced: 20 });
+    const full = await run();
+    expect(full).not.toHaveProperty('meaning_skipped'); expect(meaningCue(full)).toBeUndefined();
+    for (const id of ids.slice(0, 3)) offspace(db, table, id);
+    const partial = await run();
+    expect(partial.meaning_skipped).toMatchObject({ partial: true });
+    expect(meaningCue(partial)).toContain('covered only part');
+    expect(vectorFamilyPopulation(db, table, SPACE)).toMatchObject({ total: 20, eligible: 17, ineligible: 3 });
+    expect(db.query<{ n: number }, []>(`SELECT count(*) AS n FROM ${table}`).get()!.n).toBe(60);
+  });
+
   test('U3 S4 row 7: same-space, q8 and 384-dimension remotes disclose skipped meaning without failed; query once', async () => {
     const root = createIsolatedTestDir('cp106-fed-'); roots.push(root);
     const home = fixture(), fed = new Database(':memory:'); databases.push(fed);

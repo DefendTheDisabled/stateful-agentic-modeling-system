@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import type { Database, SQLQueryBindings } from 'bun:sqlite';
 import { EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_ID } from '../constants.js';
-import { physicalVectorRowidsSql, vectorFamily, vectorFamilySourcesPresent, type VectorSourceRow } from './vector-family.js';
+import { sourcedVectorRowidsSql, vectorFamily, vectorFamilySourcesPresent, type VectorSourceRow } from './vector-family.js';
 import { prepareDocumentInput, TEXT_PREPARATION_ID } from './text-preparation.js';
 
 /** Family IDs are compiled registrations; a string alone grants no store/read permission. */
@@ -355,7 +355,7 @@ export function vectorFamilyPopulation(db: Database, table: VectorTable, querySp
   mode?: VectorMode): { total: number; eligible: number; produced: number; legacy: number; ineligible: number } | null {
   if (!vectorFamily(table) || !vectorProvenanceAvailable(db)) return null;
   try {
-    const physical = physicalVectorRowidsSql(table);
+    const physical = sourcedVectorRowidsSql(table);
     const total = db.query<{ n: number }, []>(`SELECT count(*) AS n FROM (${physical})`).get()!.n;
     const ids = eligibleRowidsSql(db, table, querySpace, undefined, [], mode);
     const eligible = db.query<{ n: number }, SQLQueryBindings[]>(`SELECT count(*) AS n FROM (${physical})
@@ -384,7 +384,7 @@ export function meaningUsable(db: Database, table: VectorTable, querySpace: Vect
   if (!declaration?.space_id && declaration?.legacy_label && declaration.legacy_label !== querySpace.label) return refused('space_mismatch');
   try {
     const ids = eligibleRowidsSql(db, table, querySpace);
-    const physical = physicalVectorRowidsSql(table);
+    const physical = sourcedVectorRowidsSql(table);
     const total = db.query<{ count: number }, []>(`SELECT count(*) AS count FROM (${physical})`).get()?.count ?? 0;
     const eligible = db.query<{ count: number }, SQLQueryBindings[]>(`
       SELECT count(*) AS count FROM (${physical}) WHERE rowid IN (${ids.sql})`).get(...ids.params as SQLQueryBindings[])?.count ?? 0;

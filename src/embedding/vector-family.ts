@@ -78,6 +78,13 @@ export function physicalVectorRowidsSql(id: string): string {
   return storage ? `SELECT ${storage.rowid} AS rowid FROM ${storage.table}${storage.kind === 'blob' ? ` WHERE ${storage.vector} IS NOT NULL` : ''}`
     : 'SELECT NULL AS rowid WHERE 0';
 }
+/** Coverage excludes physical vectors whose source row no longer exists. No deletion. */
+export function sourcedVectorRowidsSql(id: string): string {
+  const family = vectorFamily(id);
+  // EXISTS leaves the caller's single vec0 rowid-IN constraint available for eligibility.
+  return family ? `SELECT v.rowid AS rowid FROM (${physicalVectorRowidsSql(id)}) v
+    WHERE EXISTS (SELECT 1 FROM (${family.sourceRowidsSql}) s WHERE s.rowid=v.rowid)` : 'SELECT NULL AS rowid WHERE 0';
+}
 /** Read-only and uncached. null is unavailable/unknown, never a disguised zero. */
 export function vectorFamilyPhysicalCount(db: Database, id: string): number | null {
   if (!vectorFamily(id)) return null;

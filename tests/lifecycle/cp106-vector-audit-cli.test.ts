@@ -75,6 +75,21 @@ test('explicit repair quarantines derived records only and records counts withou
     history: db.query('SELECT * FROM state_history').all(), fts: db.query('SELECT * FROM state_entries_fts').all() })).toBe(primary);
   expect(db.query("SELECT 1 FROM project_meta WHERE key='vector_audit_last_result'").get()).not.toBeNull();
 });
+test('U6 F-A audit reports source-less vectors as cleanup candidates, never deletes them', async () => {
+  const { db, path } = fixture();
+  const vector = new Float32Array(768); vector[0] = 1;
+  for (const table of ['vec_state_entries', 'vec_project_files', 'vec_session_messages']) {
+    db.query(`INSERT INTO ${table}(rowid,${table === 'vec_project_files' ? 'chunk_embedding' : 'content_embedding'}) VALUES(1000,?)`).run(vector);
+  }
+  for (const flag of ['--check', '--repair']) {
+    const result = await invoke(['--db', path, flag]); expect(result.code).toBe(0);
+    const output = JSON.parse(result.logs.join(''));
+    for (const table of ['vec_state_entries', 'vec_project_files', 'vec_session_messages']) {
+      expect(output.derived_cleanup_candidates[table]).toEqual({ orphan_vectors: 1 });
+      expect(db.query(`SELECT rowid FROM ${table} WHERE rowid=1000`).get()).not.toBeNull();
+    }
+  }
+});
 test('audit CLI never creates a missing database and refuses unsupported family/schema before repair', async () => {
   required(); const { db, root, path } = fixture(), missing = join(root, 'missing.db');
   expect((await invoke(['--db', missing, '--repair'])).code).toBe(2);
