@@ -10,12 +10,12 @@
  */
 import { expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
-import type { EncodedSessionMessage, SessionEvent, Context } from '@sams/opencode-v2';
+import type { EncodedSessionMessage, SessionEvent } from '@sams/opencode-v2';
 import { startWorld, text, MODEL } from './p3-start-fixtures.js';
 import { Activation } from '../../../src/host/v2/activation.js';
 import { registerWork } from '../../../src/host/v2/work.js';
 import { registerEvents } from '../../../src/host/v2/events.js';
-import { forkCopy, holdsSeq, witnessCarriers } from '../../../src/host/v2/fork.js';
+import { forkCopy } from '../../../src/host/v2/fork.js';
 import { setPending, setStartFit } from './p2-instructions-fixtures.js';
 import { materializeHistory } from '../../../src/host/v2/history.js';
 
@@ -198,10 +198,11 @@ test('P3-T8 only settled evidence: a running carrier stays on the parent, eagerl
     const row = f.host.messageRows.get('ses_root')!.find(r => r.message.id === running.id)!;
     Object.assign(row.message, { time: { created: running.time.created, completed: running.time.created + 5 } });
     await cold.event();
-    for (const fork of [eager, cold]) {
-      expect(deliveries(f.db, fork.child).filter(r => r.carrier_message_id !== null).map(r => r.carrier_message_id))
-        .toEqual([fork.copyID(fork.seqOf(search.id))]);
-    }
+    expect(deliveries(f.db, eager.child).filter(r => r.carrier_message_id !== null).map(r => r.carrier_message_id))
+      .toEqual([eager.copyID(eager.seqOf(search.id))]);
+    await f.prepare(cold.child); // explicit-unknown recovery cannot reconstruct unkeyed identities
+    expect(deliveries(f.db, cold.child).filter(r => r.carrier_message_id !== null)).toEqual([]);
+    expect(startsWith(f, cold.child)).toHaveLength(startsWith(f, 'ses_root').length);
   } finally { await f.close(); }
 });
 
@@ -228,21 +229,40 @@ test('P3-T8 compaction boundary: provisional inherited flags are reconciled by t
   } finally { await f.close(); }
 });
 
-test('P3-T8 missed S11, delivered event: witness recovery equals the exact map', async () => {
+test('P3-T8 missed S11, delivered event: unknown carriers defer, then the boundary recovers keyed rows only', async () => {
   const { f, startKey, search } = await seeded();
   try {
     const exact = forkSession(f, 'ses_root'), recovered = forkSession(f, 'ses_root');
     await exact.s11(); await recovered.event();
+    expect(deliveries(f.db, recovered.child)).toEqual([]);
+    await f.admit(recovered.child); await f.prepare(recovered.child);
     const shape = (fork: typeof exact) => deliveries(f.db, fork.child).map(row => ({ ...row,
       carrier_message_id: row.carrier_message_id && Object.fromEntries(fork.rows.map(([p, c]) => [c, p]))[row.carrier_message_id] }));
-    expect(shape(recovered)).toEqual(shape(exact));
+    expect(shape(recovered)).toEqual(shape(exact).filter(row => row.carrier_message_id === null));
     expect(deliveries(f.db, recovered.child).some(row => row.notice_key === startKey)).toBe(true);
-    expect(shape(recovered).some(row => row.carrier_message_id === search.id)).toBe(true);
+    expect(shape(exact).some(row => row.carrier_message_id === search.id)).toBe(true);
+    expect(shape(recovered).some(row => row.carrier_message_id !== null)).toBe(false);
+  } finally { await f.close(); }
+});
+
+test('P3-T8 keyed-only event recovery: without parent carriers the event copies settled keys before a request', async () => {
+  const f = await startWorld();
+  try {
+    await f.admit(); await f.prepare();
+    const fork = forkSession(f, 'ses_root');
+    expect(deliveries(f.db, fork.child)).toEqual([]);
+    await fork.event();
+    expect(deliveries(f.db, fork.child)).toEqual(startsWith(f, 'ses_root'));
+    expect(deliveries(f.db, fork.child)).toHaveLength(1);
+    expect(f.host.waiting.get(fork.child) ?? []).toEqual([]);
+    const before = structuredClone(deliveries(f.db, fork.child));
+    await fork.s11();
+    expect(deliveries(f.db, fork.child)).toEqual(before);
   } finally { await f.close(); }
 });
 
 test('P3-T8 missed S11 and event: recovered at the first prompt, before admission writes into the child', async () => {
-  const { f } = await seeded();
+  const { f, startKey } = await seeded();
   try {
     // A copied compaction makes the child's first prompt select and log a NEW start; recovery must precede it.
     f.compact('ses_root');
@@ -251,13 +271,14 @@ test('P3-T8 missed S11 and event: recovered at the first prompt, before admissio
     const admitted = await f.admit(fork.child);
     expect(admitted.notices).toHaveLength(1);
     await f.prepare(fork.child);
-    expect(deliveries(f.db, fork.child).find(row => row.carrier_message_id === fork.copyID(fork.seqOf(late.id))))
-      .toMatchObject({ still_in_context: 1, carrier_saved: 1 });
+    expect(deliveries(f.db, fork.child).some(row => row.notice_key === startKey)).toBe(true);
+    expect(deliveries(f.db, fork.child).some(row => row.carrier_message_id !== null)).toBe(false);
+    expect(fork.rows.some(([id]) => id === late.id)).toBe(true); // copy exists, but its identity is UNKNOWN without S11
   } finally { await f.close(); }
 });
 
 test('P3-T8 failed S11 (S9 failing in the callback) is not settled and is recovered at the first request', async () => {
-  const { f, search } = await seeded();
+  const { f, startKey } = await seeded();
   try {
     const fork = forkSession(f, 'ses_root');
     f.host.messageFailures.set(fork.child, new Error('transient S9 failure'));
@@ -265,7 +286,8 @@ test('P3-T8 failed S11 (S9 failing in the callback) is not settled and is recove
     expect(deliveries(f.db, fork.child)).toEqual([]);
     f.host.messageFailures.delete(fork.child);
     await f.prepare(fork.child);
-    expect(deliveries(f.db, fork.child).some(row => row.carrier_message_id === fork.copyID(fork.seqOf(search.id)))).toBe(true);
+    expect(deliveries(f.db, fork.child).some(row => row.notice_key === startKey)).toBe(true);
+    expect(deliveries(f.db, fork.child).some(row => row.carrier_message_id !== null)).toBe(false);
   } finally { await f.close(); }
 });
 
@@ -280,12 +302,13 @@ test('P3-T8 cold resume: a new activation recovers a fork that no earlier activa
     expect((await f.admit(fork.child)).notices.map(notice => notice.stored_notice.key)).toEqual([`start-facts:${fork.child}`]);
     const rows = deliveries(f.db, fork.child);
     expect(rows.some(row => row.notice_key === startKey)).toBe(true);
-    expect(rows.some(row => row.carrier_message_id === fork.copyID(fork.seqOf(search.id)))).toBe(true);
+    expect(rows.some(row => row.carrier_message_id !== null)).toBe(false);
+    expect(fork.rows.some(([id]) => id === search.id)).toBe(true);
     expect(f.manager.getSessionTree().get(fork.child)?.parentSessionId ?? null).toBeNull();
   } finally { await second.cleanup(); await f.close(); }
 });
 
-test('P3-T8 event waits for a complete witness; a later exact S11 still copies the carrier the witness could not prove', async () => {
+test('P3-T8 event waits for an exact map; a later S11 still copies the unknown carrier', async () => {
   const { f, startKey, search } = await seeded();
   try {
     const fork = forkSession(f, 'ses_root');
@@ -310,7 +333,8 @@ test('P3-T8 boundary recovery with an unprovable carrier copies keyed rows and l
     await f.prepare(fork.child);
     expect(deliveries(f.db, fork.child).some(row => row.notice_key === startKey)).toBe(true);
     expect(deliveries(f.db, fork.child).some(row => row.carrier_message_id !== null)).toBe(false);
-    expect(records.find(([event]) => event === 'fork-settled')?.[1]).toMatchObject({ carriers: { proven: 0, unknown: 1 }, map: 'witness' });
+    expect(records.find(([event]) => event === 'fork-settled')?.[1]).toMatchObject({ carriers: { proven: 0, unknown: 1 }, map: 'keyed-only' });
+    expect((records.find(([event]) => event === 'fork-settled')?.[1] as { reason: string }).reason).toContain('incarnation');
   } finally { await f.close(); }
 });
 
@@ -355,6 +379,21 @@ test('P3-T10 fork facts: a non-adopted copied minimal start gets the fork identi
     expect(materializeHistory(factsOnly, fork.child).minimalStartPresent).toBe(false);
     expect(deliveries(f.db, fork.child)).toEqual([]);
     expect(f.host.messageRows.get('ses_root')).toEqual(parentBefore);
+  } finally { await f.close(); }
+});
+
+test('P3-T10 fork facts: import drops the fork flag but the preserved copy ID still requires own identity', async () => {
+  const { f } = await seeded();
+  try {
+    const fork = forkSession(f, 'ses_root'); await fork.s11();
+    // Core transfer.ts:93-109 recreates the session without fork fields and preserves message IDs.
+    f.host.sessions.set(fork.child, { id: fork.child, agent: 'ordinary-agent' });
+    const admitted = await f.admit(fork.child);
+    expect(admitted.notices).toHaveLength(1);
+    expect(admitted.notices[0].stored_notice.kind).toBe('event');
+    expect(ownIDCount(await f.prepare(fork.child), fork.child)).toBe(1);
+    expect(f.starts(fork.child)).toHaveLength(1);
+    expect(ownFacts(f, fork.child)).toHaveLength(1);
   } finally { await f.close(); }
 });
 
@@ -457,80 +496,62 @@ test('P3-T10 fork facts: cancellation keeps a deterministic child key and no cor
   } finally { await f.close(); }
 });
 
-// ── Witness discrimination: confusable negatives through the same path as the positive ──
+// ── A current seq is not a historical identity witness across Core incarnations ──
 
-test('P3-T8 witness: an equal creation time on a different copied row is not a copy of the carrier', async () => {
+test('P3-T8 incarnation: normal export/import renumbering makes all three current seq probes agree on the wrong copy', async () => {
   const f = await startWorld();
   try {
-    f.add('ses_parent', 'ordinary-agent');
-    const created = Date.now();
-    const other = assistant(f, 'ses_parent', { created }); // copied
-    const fork = forkSession(f, 'ses_parent');
-    const search = assistant(f, 'ses_parent', { created }); // same millisecond, after the fork: NOT copied
-    const witness = await witnessCarriers(f.host.session, 'ses_parent', fork.child, [search.id, other.id]);
-    expect(witness.map).toEqual({ [other.id]: fork.copyID(fork.seqOf(other.id)) });
-    expect(witness.unknown).toEqual([]);
+    await f.admit(); await f.prepare();
+    const created = Date.now(), d = assistant(f, 'ses_root', { created });
+    if (d.type === 'assistant') {
+      const tool = d.content.find(part => part.type === 'tool');
+      if (tool?.type === 'tool') Object.assign(tool.state, { content: [{ type: 'text', text: 'D is a different retrieval, not the carrier C.' }] });
+    }
+    const source = f.host.messageRows.get('ses_root')!;
+    source.find(row => row.message.id === d.id)!.seq = 4; high.set('ses_root', 4);
+    const fork = forkSession(f, 'ses_root', { through: d.id });
+    const c = assistant(f, 'ses_root', { created }); carrier(f.db, 'ses_root', c.id);
+    source.find(row => row.message.id === c.id)!.seq = 6; high.set('ses_root', 6);
+    // Core transfer.ts:77-89 preserves ID/data/time and sets seq=index+1, removing Bus gaps.
+    // Ordinary export order is unchanged: [start,user,D,C]. C now holds the old D's seq=4.
+    f.host.messageRows.set('ses_root', source.sort((a, b) => a.seq - b.seq).map((row, index) => ({ seq: index + 1, message: row.message })));
+    const first = async (afterSeq: number) => (await f.host.session.messages({ sessionID: 'ses_root', order: 'asc', type: 'assistant', afterSeq, limit: 1 }))[0]?.id;
+    expect(await first(3)).toBe(c.id);
+    expect(await first(4)).not.toBe(c.id);
+    expect(await first(3)).toBe(c.id); // old three-probe proof would accept C -> the copy of D
+    await f.prepare(fork.child);
+    expect(fork.rows.find(([id]) => id === d.id)?.[1]).toBe(fork.copyID(4));
+    expect(fork.rows.some(([id]) => id === c.id)).toBe(false);
+    expect(deliveries(f.db, fork.child).filter(row => row.carrier_message_id !== null)).toEqual([]);
+    expect(startsWith(f, fork.child)).toHaveLength(1); // keyed evidence still recovers
   } finally { await f.close(); }
 });
 
-test('P3-T8 witness: a reverted source row is not replaced by a later carrier with the copy\'s time', async () => {
-  const f = await startWorld();
+test('P3-T8 cold recovery reports UNKNOWN without probing a parent projection or claiming absent carriers', async () => {
+  const { f } = await seeded();
+  const records: Array<[string, unknown]> = [], reads: Array<{ sessionID: string; afterSeq?: number; type?: string }> = [];
   try {
-    f.add('ses_parent', 'ordinary-agent');
-    const created = Date.now();
-    const gone = assistant(f, 'ses_parent', { created });
-    const fork = forkSession(f, 'ses_parent');
-    // Parent reverts the copied source row, then a new carrier lands with a coincident timestamp.
-    f.host.messageRows.set('ses_parent', f.host.messageRows.get('ses_parent')!.filter(row => row.message.id !== gone.id));
-    const later = assistant(f, 'ses_parent', { created });
-    const witness = await witnessCarriers(f.host.session, 'ses_parent', fork.child, [later.id]);
-    expect(witness.map).toEqual({});
-    expect(witness.unknown).toEqual([]);
+    const fork = forkSession(f, 'ses_root'), messages = f.host.session.messages.bind(f.host.session);
+    f.host.session.messages = async input => {
+      reads.push({ ...input });
+      if (input.sessionID === 'ses_root') throw new Error('Parent projection unavailable');
+      return messages(input);
+    };
+    const record = f.activation.record;
+    Object.defineProperty(f.activation, 'record', { value: (event: string, detail: unknown) => { records.push([event, detail]); record(event, detail as never); } });
+    await fork.event();
+    expect(records.find(([event]) => event === 'fork-deferred')?.[1]).toMatchObject({ source: 'event', unknown: 1 });
+    await f.admit(fork.child); await f.prepare(fork.child);
+    expect(reads.every(input => input.sessionID === fork.child && input.afterSeq === undefined && input.type === undefined)).toBe(true);
+    expect(records.find(([event]) => event === 'fork-settled')?.[1]).toMatchObject({ map: 'keyed-only', carriers: { proven: 0, unknown: 1 } });
+    expect((records.find(([event]) => event === 'fork-settled')?.[1] as { reason: string }).reason).toContain('incarnation');
+    expect(deliveries(f.db, fork.child).filter(row => row.carrier_message_id !== null)).toEqual([]);
+    expect(startsWith(f, fork.child)).toHaveLength(1);
   } finally { await f.close(); }
 });
 
-test('P3-T8 witness: a carrier deleted between probe reads is unknown, never proven', async () => {
-  const f = await startWorld();
-  try {
-    f.add('ses_parent', 'ordinary-agent');
-    const created = Date.now();
-    const first = assistant(f, 'ses_parent', { created: created - 10 });
-    const fork = forkSession(f, 'ses_parent');
-    f.host.messageRows.set('ses_parent', f.host.messageRows.get('ses_parent')!.filter(row => row.message.id !== first.id));
-    const search = assistant(f, 'ses_parent', { created: created - 10 });
-    assistant(f, 'ses_parent');
-    let reads = 0;
-    const session: Pick<Context['session'], 'messages'> = { messages: async input => {
-      const rows = await f.host.session.messages(input);
-      // After the first probe read, the parent reverts the carrier.
-      if (input.afterSeq !== undefined && ++reads === 1) {
-        f.host.messageRows.set('ses_parent', f.host.messageRows.get('ses_parent')!.filter(row => row.message.id !== search.id));
-      }
-      return rows;
-    } };
-    const seq = fork.seqOf(first.id);
-    expect(await holdsSeq(session.messages!, 'ses_parent', search.id, seq)).toBe('unknown');
-  } finally { await f.close(); }
-});
-
-test('P3-T8 witness: exact-seq probe positives and negatives; copy IDs parse only in Core\'s fork shape', async () => {
-  const f = await startWorld();
-  try {
-    f.add('ses_parent', 'ordinary-agent');
-    const a = assistant(f, 'ses_parent'), b = assistant(f, 'ses_parent');
-    const seqA = f.host.messageRows.get('ses_parent')!.find(row => row.message.id === a.id)!.seq;
-    const messages = f.host.session.messages.bind(f.host.session);
-    expect(await holdsSeq(messages, 'ses_parent', a.id, seqA)).toBe('yes');
-    expect(await holdsSeq(messages, 'ses_parent', b.id, seqA)).toBe('no');
-    expect(await holdsSeq(messages, 'ses_parent', b.id, seqA + 1)).toBe('yes');
-    expect(forkCopy('msg_0123456789abABCDEFGHIJKLMN_42')).toEqual({ base: 'msg_0123456789abABCDEFGHIJKLMN', seq: 42 });
-    for (const id of ['msg_0123456789abABCDEFGHIJKLMN', 'msg_prompt_4', 'msg_compact_3', 'msg_0123456789abABCDEFGHIJKLM_4'])
-      expect(forkCopy(id)).toBeUndefined();
-    // Copies of two forks in one child cannot be attributed: every carrier stays unknown.
-    f.add('ses_mixed', 'ordinary-agent');
-    f.host.messageRows.set('ses_mixed', [a, b].map((message, i) => ({ seq: i + 1, message: { ...message,
-      id: `msg_${String(i).padStart(12, '0')}ABCDEFGHIJKLMN_${i + 1}` } })));
-    expect(await witnessCarriers(f.host.session, 'ses_parent', 'ses_mixed', [a.id])).toMatchObject({ map: {}, unknown: [a.id] });
-    expect(await witnessCarriers({}, 'ses_parent', 'ses_mixed', [a.id])).toMatchObject({ map: {}, unknown: [a.id], reason: 'S9 absent' });
-  } finally { await f.close(); }
+test('P3-T8 copy IDs prove only Core fork-copy shape, not an unkeyed parent identity', () => {
+  expect(forkCopy('msg_0123456789abABCDEFGHIJKLMN_42')).toEqual({ base: 'msg_0123456789abABCDEFGHIJKLMN', seq: 42 });
+  for (const id of ['msg_0123456789abABCDEFGHIJKLMN', 'msg_prompt_4', 'msg_compact_3', 'msg_0123456789abABCDEFGHIJKLM_4'])
+    expect(forkCopy(id)).toBeUndefined();
 });
