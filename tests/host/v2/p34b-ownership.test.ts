@@ -38,7 +38,10 @@ for (const sessions of [10000, 40000]) test(`P34b moved three foreign starts: sc
       systemInstructionHandler:new SystemInstructionHandler(reopened,f.state.resolvedConfig),
       messageHandler:new MessageHandler({db:reopened,sessionManager:manager,embeddingProvider:null,projectPath:f.state.projectPath,resolvedConfig:f.state.resolvedConfig})};
     await registerWork(f.host,cold,state); const after = scans(reopened);
-    await f.prepare(); await f.admit(); expect(after.count()).toBe(0); after.restore();
+    await f.prepare(); await f.admit(); expect(after.count()).toBe(0);
+    // Confusable cold-path control: prove the zero wasn't an early return before owns().
+    reopened.query('DELETE FROM project_meta WHERE key=?').run('v2.start_foreign:'+keys[0]);
+    await f.prepare(); expect(after.count()).toBe(1); await f.prepare(); expect(after.count()).toBe(1); after.restore();
   } finally { await cold?.cleanup(); reopened?.close(); await f.close(); }
 });
 
