@@ -3,7 +3,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { adaptTools } from '../../../src/host/v2/tools.js';
+import { adaptTools, pendingObservationHost } from '../../../src/host/v2/tools.js';
 import { setup } from '../../../src/host/v2/server.js';
 import { fixture, deferred } from './p1-fixtures.js';
 import { fakeHost } from './fake-host.js';
@@ -112,10 +112,14 @@ test('P2: session tools explicitly report unavailable, never empty-success; obse
     session_search: { query: 'x', session_id: 'absent' }, session_info: { session_id: 'absent' } })) {
     const result = JSON.parse(text(await host.invoke(name, args, call())));
     expect(result.unavailable).toBe(true);
-    expect(result.error).toContain('P4');
-    expect(result.reason).toContain('P2');
+    expect(result.error).toBe('SAMS session history is unavailable: no native session operations were supplied.');
+    expect(result.reason).toBe(result.error);
     expect(result.results).toBeUndefined();
   }
+  expect(pendingObservationHost.ancestry!('absent')).toEqual({ status: 'unknown',
+    reason: 'SAMS ancestry is unknown: no native observation host was supplied.' });
+  expect(pendingObservationHost.outputLimits!()).toEqual({ status: 'unknown',
+    reason: 'SAMS output limits are unknown: no native observation host was supplied.' });
   await host.invoke('sams_get_state', { entry_ids: ['p2-fixture:999'] }, call());
   const row = db.query<{ host_call_id: string; root_session_id: null; root_evidence_json: string; payload_json: string }, []>(
     'SELECT host_call_id, root_session_id, root_evidence_json, payload_json FROM search_observations').get()!;
