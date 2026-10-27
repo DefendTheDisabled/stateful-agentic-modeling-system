@@ -179,7 +179,7 @@ export function registerCotenancyProbe(activation: Activation, state: SAMSPlugin
       const b = live.filter(fact => fact.state.projectPath === bRoot);
       const before = first.readinessBefore?.get(bRoot);
       peerChanged = b.length !== 1 || !!before && (b[0].activation !== before.activation
-        || b[0].activation.ready !== before.ready || b[0].earnedRoute !== before.earnedRoute);
+        || before.ready && !b[0].activation.ready || before.earnedRoute !== null && b[0].earnedRoute === null);
     }
     // Cleanup clears its own ready bit. Retain its earlier guarded-route witness,
     // but never let that witness excuse a live peer losing readiness on A's reload.

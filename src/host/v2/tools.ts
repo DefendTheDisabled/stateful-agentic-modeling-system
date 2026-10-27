@@ -11,14 +11,14 @@ import { sessionDatabase } from './session-db.js';
 import { observationHost } from './observations.js';
 import type { StatusHostView } from '../../types.js';
 
-const unavailableReason = 'SAMS session history on OpenCode v2 is unavailable in P2; native session operations arrive in P4.';
+const unavailableReason = 'SAMS session history is unavailable: no native session operations were supplied.';
 const unavailable = () => ({ unavailable: true as const, error: unavailableReason, reason: unavailableReason });
 export const pendingSessionOperations: SessionOperations = {
   list: unavailable, read: unavailable, search: unavailable, info: unavailable, homeHint: () => unavailableReason,
 };
 export const pendingObservationHost: ObservationHost = {
-  ancestry: () => ({ status: 'unknown', reason: 'SAMS v2 ancestry is not installed in P2; P4 pending' }),
-  outputLimits: () => ({ status: 'unknown', reason: 'SAMS v2 output limits are not installed in P2; P4 pending' }),
+  ancestry: () => ({ status: 'unknown', reason: 'SAMS ancestry is unknown: no native observation host was supplied.' }),
+  outputLimits: () => ({ status: 'unknown', reason: 'SAMS output limits are unknown: no native observation host was supplied.' }),
 };
 
 /** One generic adapter; existing definitions own all fourteen schemas and handlers. */

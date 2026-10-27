@@ -538,7 +538,7 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
  */
 export interface ConfigSource {
   layer: 'global' | 'custom' | 'project'; path: string;
-  state: 'absent' | 'unreadable' | 'read'; missing_keys: string[];
+  state: 'absent' | 'unreadable' | 'read'; missing_keys?: string[];
 }
 
 export function resolveConfig(
@@ -568,7 +568,7 @@ export function resolveConfig(
     const layer = (name: ConfigSource['layer'], path: string, create: boolean, fill: boolean) => {
       const raw = readJsonFile(path), present = existsSync(path);
       options.sources?.push({ layer: name, path, state: raw ? 'read' : present ? 'unreadable' : 'absent',
-        missing_keys: Object.keys(CONFIG_DEFAULTS).filter(key => !raw || !(key in raw)) });
+        ...(raw ? { missing_keys: Object.keys(CONFIG_DEFAULTS).filter(key => !(key in raw)) } : {}) });
       const overrides = raw ? (fill ? { ...DEFAULT_SAMS_JSON, ...raw } : raw)
         : !present && create ? DEFAULT_SAMS_JSON : null;
       if (overrides) config = applyOverrides(config, overrides);

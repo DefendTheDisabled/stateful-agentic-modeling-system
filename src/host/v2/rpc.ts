@@ -29,6 +29,11 @@ export const TOASTS = Object.freeze({
     message: 'The separate embedding service is returning results again. Semantic embeddings are available in the shared OpenCode service.',
     variant: 'info', duration: 8000,
   } as const),
+  'disabled:newer_database': Object.freeze({
+    title: 'SAMS: off for this project',
+    message: "This project's SAMS database was migrated by a newer SAMS version, so SAMS is off here and has changed nothing.",
+    variant: 'warning', duration: 16000,
+  } as const),
 });
 export type OutageSelector = keyof typeof TOASTS;
 export interface Outage {

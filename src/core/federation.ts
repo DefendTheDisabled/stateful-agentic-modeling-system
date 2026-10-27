@@ -19,7 +19,7 @@ import { SAMSError, ValidationError } from '../errors.js';
 import type { ProjectRegistration, RegistryEntryType } from '../types.js';
 
 /** Federation DDL — Based on Appendix A (CP-028) */
-const FEDERATION_DDL = `
+export const FEDERATION_DDL = `
 CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE,
     db_relative TEXT NOT NULL DEFAULT '.state/sams.db', git_remote TEXT,

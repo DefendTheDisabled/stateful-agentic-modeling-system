@@ -20,6 +20,7 @@ import { registerDelegation } from './delegation.js';
 import { registerTemplates } from './templates.js';
 import { registerCompaction } from './compaction.js';
 import { registerOutage } from './outage.js';
+import { SAMSError } from '../../errors.js';
 
 export interface SetupOptions {
   environment?: NodeJS.ProcessEnv;
@@ -33,15 +34,22 @@ export async function setup(context: Context, options: SetupOptions = {}) {
   let sink = debugSink(paths.config, false);
   const activation = new Activation(`${paths.project}#${context.location.workspaceID ?? ''}`, (event, detail) => sink(event, detail));
   try {
-    await registerTemplates(context, activation);
     const host = capabilities(activation, config => { sink = debugSink(paths.config, config.debug || config.debug_verbose); });
     // P1-W2 observes actual cache sharing in both packet layouts. Until that observation,
     // cache close follows the module's ordinary scope; no realm reset is introduced here.
     host.releaseTargetCache = closeCachedTargetDbs;
-    await registerOutage(context, activation);
+    const outage = await registerOutage(context, activation);
     const sources: ConfigSource[] = [];
     host.resolvedConfig = resolveConfig(paths.project, paths.environment, { persist: false, sources });
-    admitStoredSchemas(paths.project, host.resolvedConfig, paths.environment);
+    try { admitStoredSchemas(paths.project, host.resolvedConfig, paths.environment); }
+    catch (error) {
+      if (!(error instanceof SAMSError) || error.code !== 'NEWER_SAMS_DATABASE') throw error;
+      outage.refuseNewerDatabase();
+      // Keep only the warning carrier alive for late/reconnecting TUI clients.
+      // No initializer, provider, tools, work handlers or project writes run.
+      return activation.cleanup;
+    }
+    await registerTemplates(context, activation);
     const embeddingProvider = options.embeddingProvider === undefined
       ? configuredModelAbsence(host.resolvedConfig) : options.embeddingProvider;
     const statusHostView: StatusHostView = {

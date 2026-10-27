@@ -340,7 +340,8 @@ export type EmbeddingDevice = 'auto' | 'webgpu' | 'cuda' | 'dml' | 'cpu';
 export interface EmbeddingProvider {
   /** CP-stm-079: local composition refusal; no realm mirror or health ownership. */
   readonly localUnavailable?: { readonly reason: 'broker_composition_refused';
-    readonly detail: 'realm_composition_conflict' | 'model_artifacts_missing'; readonly explanation?: string };
+    readonly detail: 'realm_composition_conflict' | 'model_artifacts_missing'; readonly explanation?: string;
+    readonly missing_artifacts?: readonly string[] };
   /** Embed document text for indexing (prefix: search_document:) */
   embedDocument(text: string): Promise<Float32Array | null>;
   /** Embed query text for retrieval (prefix: search_query:) */
@@ -1482,7 +1483,7 @@ export interface StatusHostView {
   sessionPipeline: { host: 'v2'; indexing: 'inactive'; observation: string };
   sessionIndexing: { active: false; existing_indexes: 'read-only'; observation: string };
   configuration: { mode: 'read-only'; observation: string;
-    sources: Array<{ layer: string; path: string; state: string; missing_keys: string[] }> };
+    sources: Array<{ layer: string; path: string; state: string; missing_keys?: string[] }> };
 }
 export interface ProjectStatusReport {
   identity: { name: string; uuid: string | null; path: string; registry_match: unknown };

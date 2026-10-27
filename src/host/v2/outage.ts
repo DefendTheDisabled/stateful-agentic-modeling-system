@@ -60,6 +60,15 @@ export function attachOutageRoute(owner: string, location: LocationRef, emit: Em
         episode: `${router.id}:${health.episodeEpoch}`, selector: `entered:${embeddingRecoveryClass(health.reason)}` as OutageSelector }));
       return { location: route.location, realmID: router.id, outages: [...outages, ...route.local.values()] };
     },
+    refuseNewerDatabase(): void {
+      if (router.routes.get(owner) !== route || route.local.get('')?.selector === 'disabled:newer_database') return;
+      const event: Outage = Object.freeze({ location: route.location, scope: 'local',
+        // Stable across an owner reload: one warning per selected Location, also
+        // discoverable by late clients through currentAvailability.
+        episode: `${router.id}:disabled:${JSON.stringify(route.location)}`, selector: 'disabled:newer_database' });
+      route.local.set('', event);
+      send(route, event);
+    },
     /** Owner-only adapter for project-local producers (Build N wires its local
      * broker notice here at merge). No realm health write or peer fan-out. */
     local(payload: FrozenToastPayload, sessionID?: string): void {
@@ -78,7 +87,7 @@ export function attachOutageRoute(owner: string, location: LocationRef, emit: Em
     },
   };
 }
-export async function registerOutage(context: Context, activation: Activation): Promise<void> {
+export async function registerOutage(context: Context, activation: Activation) {
   let route: ReturnType<typeof attachOutageRoute> | undefined;
   const registration = await context.rpc.register(rpc, { currentAvailability: async () => {
     if (!activation.admitting || !route) throw new Error('SAMS activation is closing');
@@ -91,4 +100,5 @@ export async function registerOutage(context: Context, activation: Activation): 
   activation.register(() => { void dispose().catch(() => {}); });
   route = attachOutageRoute(activation.owner, context.location, event => registration.events.emit('outage', event));
   activation.register(() => route!.detach());
+  return route;
 }

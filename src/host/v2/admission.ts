@@ -2,12 +2,44 @@ import { Database } from 'bun:sqlite';
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { getMigrationManifest } from '../../core/migrations.js';
+import { FEDERATION_DDL } from '../../core/federation.js';
 import { discoverWorkspaceRoot } from '../../plugin/index.js';
 import { setRemoteDatabaseAdmission } from '../../core/remote-admission.js';
 import { SAMSError } from '../../errors.js';
 import type { SamsConfig } from '../../plugin/config.js';
 
 const known = new Map(getMigrationManifest().map(row => [row.version, row.name]));
+type SchemaObject = { type: string; name: string; tbl_name: string; sql: string | null };
+let federationShape: Map<string, SchemaObject & { columns: Set<string> }> | undefined;
+function rows<T>(db: Database, sql: string, ...bindings: string[]): T[] {
+  const statement = db.prepare(sql);
+  try { return statement.all(...bindings) as T[]; } finally { statement.finalize(); }
+}
+function refuse(): never {
+  throw new SAMSError('NEWER_SAMS_DATABASE', 'This SAMS database was migrated by a newer SAMS version; this SAMS will not open or write it.');
+}
+function admitFederationShape(db: Database): void {
+  const objects = (db: Database) => rows<SchemaObject>(db, 'SELECT type, name, tbl_name, sql FROM sqlite_master');
+  const columns = (db: Database, name: string) => rows<{ name: string }>(db,
+    'SELECT name FROM pragma_table_xinfo(?)', name).map(row => row.name);
+  // Derive the allowed shape from the actual 3.x DDL, in memory only. No second
+  // hand-maintained schema, file creation or writable target connection.
+  if (!federationShape) {
+    const model = new Database(':memory:');
+    try {
+      model.exec(FEDERATION_DDL);
+      federationShape = new Map(objects(model).map(row => [row.name,
+        { ...row, columns: new Set(row.type === 'table' ? columns(model, row.name) : []) }]));
+    } finally { model.close(); }
+  }
+  for (const object of objects(db)) {
+    const expected = federationShape.get(object.name);
+    if (!expected || object.type !== expected.type || object.tbl_name !== expected.tbl_name) refuse();
+    if (object.type === 'table') {
+      if (columns(db, object.name).some(column => !expected.columns.has(column))) refuse();
+    } else if (object.sql !== expected.sql) refuse();
+  }
+}
 
 /** Read WAL too: immutable=1 would silently miss another window's migration stamps. */
 export function admitDatabase(path: string, federation = false): void {
@@ -18,6 +50,7 @@ export function admitDatabase(path: string, federation = false): void {
   const db = new Database(path, { readonly: true });
   try {
     db.exec('PRAGMA query_only = ON');
+    if (federation) admitFederationShape(db);
     const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'");
     let exists: unknown;
     try { exists = table.get(); } finally { table.finalize(); }
@@ -26,7 +59,7 @@ export function admitDatabase(path: string, federation = false): void {
     try {
       for (const row of statement.all() as Array<{ version: number; name: string }>) {
         if (federation || known.get(row.version) !== row.name) {
-          throw new SAMSError('NEWER_SAMS_DATABASE', 'This SAMS database was migrated by a newer SAMS version; this SAMS will not open or write it.');
+          refuse();
         }
       }
     } finally { statement.finalize(); }
