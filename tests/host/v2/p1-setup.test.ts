@@ -38,7 +38,7 @@ test('P1-T1/T8/T10: async setup resolves to Cleanup; synchronous memoized shutdo
   expect(state.dbPath).toBe(join(f.directory, '.state', 'sams.db'));
   expect(existsSync(join(f.root, '.state', 'sams.db'))).toBe(false);
   expect(state.sessionDb).toBeNull();
-  expect(state.sessionRuntimeUnavailable).toContain('P1');
+  expect(state.sessionRuntimeUnavailable).toBe('Session indexing is not yet available on OpenCode v2; existing session indexes are read-only.');
   expect(host.generationCalls).toBe(0);
   const first = host.evict(); // actual stored disposer, with no replacement setup
   expect(cleanup()).toBe(first);

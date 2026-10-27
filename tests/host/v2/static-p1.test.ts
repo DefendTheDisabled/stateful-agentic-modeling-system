@@ -68,3 +68,21 @@ test('P1-2: unchanged-by-rule Git diff and exact samsPlugin function/hook bytes 
   expect(current).toBe(before);
   expect(samsPluginSpan(baseline.stdout.replace('export async function samsPlugin(input:', 'export async function samsPlugin(changed:'))).not.toBe(before);
 });
+
+test('packet b preservation: embedding-health bytes and v1 createToastAdapter span stay exact', () => {
+  const health = git(['show', 'a9867a6:src/core/embedding-health.ts']);
+  expect(health.exitCode).toBe(0);
+  expect(readFileSync(join(root, 'src/core/embedding-health.ts'))).toEqual(Buffer.from(health.stdout));
+  const before = git(['show', 'a9867a6:src/plugin/index.ts']);
+  const span = (text: string) => {
+    const ast = ts.createSourceFile('index.ts', text, ts.ScriptTarget.Latest, true);
+    const fn = ast.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'createToastAdapter');
+    if (!fn) throw new Error('v1 toast adapter absent');
+    return text.slice(fn.getStart(ast), fn.getEnd());
+  };
+  expect(before.exitCode).toBe(0);
+  const expected = span(before.stdout);
+  expect(span(readFileSync(join(root, 'src/plugin/index.ts'), 'utf8'))).toBe(expected);
+  expect(span(before.stdout + '\n// outside the adapter\n')).toBe(expected);
+  expect(span(before.stdout.replace('function createToastAdapter(client:', 'function createToastAdapter(changed:'))).not.toBe(expected);
+});

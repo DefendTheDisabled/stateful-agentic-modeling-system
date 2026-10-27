@@ -67,8 +67,8 @@ test('P1-T13 four cases: missing/backfilled settings, debug, restored real insta
     try {
       const cleanup = await setup(fakeHost(f.directory), { environment, embeddingProvider: null });
       cleanups.push(cleanup); await cleanup();
-      expect(existsSync(join(f.config, 'sams.json'))).toBe(true);
-      if (mode === 'backfill') expect(Object.keys(JSON.parse(readFileSync(join(f.config, 'sams.json'), 'utf8'))).length).toBeGreaterThan(1);
+      expect(existsSync(join(f.config, 'sams.json'))).toBe(mode === 'backfill');
+      if (mode === 'backfill') expect(readFileSync(join(f.config, 'sams.json'), 'utf8')).toBe('{"backup_enabled":false}');
       expect(prohibited(f.config).length > 0).toBe(mode === 'restored-installer');
       expect(prohibited(installerConfig)).toEqual([]);
       expect(existsSync(join(f.config, 'logs/sams/v2/lifecycle.jsonl'))).toBe(mode === 'debug');

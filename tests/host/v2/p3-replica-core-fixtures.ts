@@ -1,11 +1,11 @@
 /** CP107 P3d real-Core lane. Author: Associate-GPT. No server, provider or production home. */
-// Edited by: Partner-GPT 2026-10-26T23:42:56-05:00 — packet repin; explicit override supports the lead's later CP-082 A re-walk without a runtime-product change.
+// Edited by: Partner-GPT 2026-10-27T04:45:41-05:00 — c990 is the literal qualification default; supervisor metadata need not carry a private pin override.
 import { expect } from 'bun:test';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { assertPathInsideIsolationRoot, getCurrentIsolationRoot } from '../../isolation/harness.js';
 
-export const CORE_PIN = process.env.CP107_P3A_CORE_PIN ?? '197fc1117e34137c75efc45603d51673910eee2d';
+export const CORE_PIN = process.env.CP107_P3A_CORE_PIN ?? 'c990fe2440e126d8b00215b7b82671395573f2b9';
 export const served = { providerID: 'fixture', id: 'served' };
 export const other = { providerID: 'fixture', id: 'other' };
 export const tokens = { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } };

@@ -1,11 +1,11 @@
 import { expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { copyFileSync, cpSync, mkdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createIsolatedTestDir } from '../../fixtures/isolation-paths.js';
 import { assertMemberPath, assertSameNativeGeneration, nativePackageEntries, PACKET_BUN_SHA256,
   readPacketManifest, verifyInstalledPacket, type VerifiableManifest } from '../../../scripts/v2/verify-packet.js';
-import { inventory } from '../../../scripts/v2/materialize-packet.js';
+import { copyTree, inventory } from '../../../scripts/v2/materialize-packet.js';
 
 const hash = (content: Uint8Array | string) => createHash('sha256').update(content).digest('hex');
 const blob = (content: Uint8Array) => createHash('sha1').update(`blob ${content.byteLength}\0`).update(content).digest('hex');
@@ -48,6 +48,24 @@ test('D12 verifier rejects missing, extra and equal-count wrong-name closures', 
     await expect(verifyInstalledPacket(root, manifest)).rejects.toThrow('file closure differs');
   }
 }, 20000);
+
+test('D12 verifier rejects unexpected empty directories, including nested ones', async () => {
+  for (const member of ['extra-empty-directory', 'src/extra-empty-directory']) {
+    const { root, manifest } = fixture();
+    mkdirSync(join(root, member));
+    await expect(verifyInstalledPacket(root, manifest)).rejects.toThrow(`Unexpected packet directory: ${member}`);
+  }
+}, 15000);
+
+test('D12 materializer copies declared file ancestors without shipping unused empty directories', async () => {
+  const { home, root, manifest } = fixture(), destination = join(home, 'copy-without-empty-directories');
+  mkdirSync(join(root, 'empty-source-directory'));
+  mkdirSync(join(root, 'src/empty-source-directory'));
+  copyTree(root, destination);
+  expect(existsSync(join(destination, 'empty-source-directory'))).toBe(false);
+  expect(existsSync(join(destination, 'src/empty-source-directory'))).toBe(false);
+  expect((await verifyInstalledPacket(destination, manifest)).files).toBe(4);
+}, 15000);
 
 test('D12 verifier rejects root package/tsconfig even when a manifest declares their bytes', async () => {
   for (const name of ['package.json', 'tsconfig.json']) {
