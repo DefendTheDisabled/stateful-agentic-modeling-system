@@ -59,13 +59,15 @@ export function setupTui(context: TuiContext): () => void {
     void client.currentAvailability({}, { location: { directory: location.directory }, signal: abort.signal }).then(result => {
       if (abort.signal.aborted || id !== request || !sameLocation(context.location, location)) return;
       const current = result as Availability | null;
-      if (!current || !sameLocation(current.location, location) || !Array.isArray(current.outages)) return;
+      if (!current || typeof current.realmID !== 'string' || !sameLocation(current.location, location) || !Array.isArray(current.outages)) return;
       if (!current.outages.every(isOutage)) return;
       const unchanged = (event: Outage) => versions.get(key(event)) === revisions.get(key(event));
       for (const event of current.outages) if (unchanged(event)) show(event);
       // Close only broker statements this window actually showed. No historical
-      // recovery replay, and no inference that another scope/session recovered.
+      // recovery replay. A new realm's healthy default is NOT observed broker
+      // recovery; local producers need their own continuity identity at merge.
       for (const prior of Object.values(memory.shown)) if (prior.selector === 'entered:broker_may_recover'
+        && prior.scope === 'realm' && prior.episode.startsWith(`${current.realmID}:`)
         && accepts(prior) && unchanged(prior) && !current.outages.some(event => key(event) === key(prior))) {
         show({ ...prior, selector: 'cleared:broker_may_recover' });
       }

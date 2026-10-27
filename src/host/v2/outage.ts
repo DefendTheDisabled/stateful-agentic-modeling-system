@@ -58,7 +58,7 @@ export function attachOutageRoute(owner: string, location: LocationRef, emit: Em
       const outages: Outage[] = [];
       if (!health.available) outages.push(Object.freeze({ location: route.location, scope: 'realm',
         episode: `${router.id}:${health.episodeEpoch}`, selector: `entered:${embeddingRecoveryClass(health.reason)}` as OutageSelector }));
-      return { location: route.location, outages: [...outages, ...route.local.values()] };
+      return { location: route.location, realmID: router.id, outages: [...outages, ...route.local.values()] };
     },
     /** Owner-only adapter for project-local producers (Build N wires its local
      * broker notice here at merge). No realm health write or peer fan-out. */

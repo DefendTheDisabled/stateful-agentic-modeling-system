@@ -38,7 +38,7 @@ export interface Outage {
   readonly episode: string;
   readonly selector: OutageSelector;
 }
-export interface Availability { readonly location: LocationRef; readonly outages: readonly Outage[] }
+export interface Availability { readonly location: LocationRef; readonly realmID: string; readonly outages: readonly Outage[] }
 const location = { type: 'object', properties: { directory: { type: 'string' }, workspaceID: { type: 'string' } },
   required: ['directory'], additionalProperties: false } as const;
 const outage = { type: 'object', properties: { location, scope: { enum: ['realm', 'local'] },
@@ -46,8 +46,8 @@ const outage = { type: 'object', properties: { location, scope: { enum: ['realm'
   required: ['location', 'scope', 'episode', 'selector'], additionalProperties: false } as const;
 export const rpc = { id: 'sams', methods: { currentAvailability: {
   input: { type: 'object', properties: {}, additionalProperties: false },
-  output: { type: 'object', properties: { location, outages: { type: 'array', items: outage } },
-    required: ['location', 'outages'], additionalProperties: false },
+  output: { type: 'object', properties: { location, realmID: { type: 'string' }, outages: { type: 'array', items: outage } },
+    required: ['location', 'realmID', 'outages'], additionalProperties: false },
 } }, events: { outage: { schema: outage } } } as const;
 export default rpc;
 
