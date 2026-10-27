@@ -138,7 +138,9 @@ test('P34 imported local and cross-session ownership use indexed seeks, never a 
     expect(scansRows(plan(CROSS_SESSION_START))).toBe(false);
     expect(plan(CROSS_SESSION_START)).toContain('SEARCH');
     f.db.query('UPDATE injection_log SET notice_key=? WHERE session_id=? AND notice_key=?').run('start:30000:foreign', 'ses_log_999', 'start:19999:imported');
-    expect(ownership.owns('ses_cold_fork', 'start:19999:imported')).toBe(false);
+    expect(ownership.owns('ses_cold_fork', 'start:19999:imported')).toBe(true); // durable selected-key evidence survives log edits
+    expect(ownership.owns('ses_moved', 'start:30000:foreign')).toBe(false); // negative verdict, until local admission records it
+    ownership.record('start:30000:foreign');
     expect(ownership.owns('ses_moved', 'start:30000:foreign')).toBe(true);
   } finally { await f.close(); }
 });
