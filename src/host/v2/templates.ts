@@ -4,6 +4,27 @@ import matter from 'gray-matter';
 import type { AgentInfo, Context, PermissionRule, SkillInfo } from '@sams/opencode-v2';
 import { getTemplatesDir, TEMPLATE_MANIFEST } from '../../plugin/installer.js';
 import type { Activation } from './activation.js';
+import { ValidationError } from '../../errors.js';
+
+export interface StateManagerOverrides { model?: string; variant?: string; permissions?: PermissionRule[] }
+function applyHomeOverrides(agent: ReturnType<typeof migrateAgentTemplate>, raw: unknown): void {
+  if (raw === undefined) return;
+  const value = raw as StateManagerOverrides;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)
+    || Object.keys(raw).some(key => !['model', 'variant', 'permissions'].includes(key))
+    || value.model !== undefined && (typeof value.model !== 'string' || !/^[^/#]+\/[^#]+$/.test(value.model))
+    || value.variant !== undefined && (typeof value.variant !== 'string' || !value.variant.length || value.variant.includes('#'))
+    || value.permissions !== undefined && (!Array.isArray(value.permissions) || value.permissions.some(rule => !rule
+      || typeof rule.action !== 'string' || typeof rule.resource !== 'string' || !['allow', 'deny', 'ask'].includes(rule.effect)))) {
+    throw new ValidationError('SAMS stateManager accepts only model, variant and native permissions overrides.', 'stateManager');
+  }
+  if (value.model !== undefined) {
+    const slash = value.model.indexOf('/');
+    agent.model = { providerID: value.model.slice(0, slash), model: value.model.slice(slash + 1) };
+  }
+  if (value.variant !== undefined && agent.model) agent.model = { ...agent.model, variant: value.variant };
+  agent.permissions.push(...value.permissions ?? []);
+}
 
 /** R6 step 1: the consumed v1 ConfigMigrateV1.migrateAgent fields (Core 8408fe5178).
  * Keep config's `model` distinct from Agent.Info's `id`; no host runtime import. */
@@ -47,9 +68,10 @@ export function applyAgentTemplate(agent: AgentInfo, item: ReturnType<typeof mig
 }
 
 /** Read canonical bytes at setup. No deployed tier, config write, installer call or reload. */
-export async function registerTemplates(context: Context, activation: Activation): Promise<void> {
+export async function registerTemplates(context: Context, activation: Activation, overrides?: unknown): Promise<void> {
   const root = getTemplatesDir();
   const agent = migrateAgentTemplate(readFileSync(join(root, 'agent/state-manager.md'), 'utf8'));
+  applyHomeOverrides(agent, overrides);
   const skills: SkillInfo[] = TEMPLATE_MANIFEST.filter(item => /^skills\/[^/]+\/SKILL\.md$/.test(item.source)).map(item => {
     const path = join(root, item.source);
     const { data, content } = matter(readFileSync(path, 'utf8'));

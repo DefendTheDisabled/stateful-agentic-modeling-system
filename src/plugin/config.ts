@@ -17,7 +17,7 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { samsDebug } from '../core/debug.js';
-import { join, dirname } from 'node:path';
+import { join, dirname, resolve } from 'node:path';
 import { Database } from 'bun:sqlite';
 import type { ActivationMode, EmbeddingDevice } from '../types.js';
 import {
@@ -541,10 +541,14 @@ export interface ConfigSource {
   state: 'absent' | 'unreadable' | 'read'; missing_keys?: string[];
 }
 
+/** Paths and glob-valued settings are home-owned in native contained mode. */
+export const HOME_PATH_CONFIG_KEYS = ['federation_root', 'backup_path', 'file_include_patterns',
+  'file_exclude_patterns', 'file_authority_patterns'] as const satisfies readonly (keyof SamsConfig)[];
+
 export function resolveConfig(
   projectPath: string,
   environment: NodeJS.ProcessEnv = process.env,
-  options: { persist?: boolean; sources?: ConfigSource[] } = {},
+  options: { persist?: boolean; sources?: ConfigSource[]; homeOnlyPaths?: boolean; ignoredKeys?: string[] } = {},
 ): SamsConfig {
   let config: SamsConfig = { ...CONFIG_DEFAULTS };
 
@@ -571,7 +575,16 @@ export function resolveConfig(
         ...(raw ? { missing_keys: Object.keys(CONFIG_DEFAULTS).filter(key => !(key in raw)) } : {}) });
       const overrides = raw ? (fill ? { ...DEFAULT_SAMS_JSON, ...raw } : raw)
         : !present && create ? DEFAULT_SAMS_JSON : null;
-      if (overrides) config = applyOverrides(config, overrides);
+      if (overrides) {
+        const effective = { ...overrides };
+        if (options.homeOnlyPaths && name !== 'global') for (const key of HOME_PATH_CONFIG_KEYS) {
+          const homePath = (file: string) => process.platform === 'win32' ? resolve(file).toLowerCase() : resolve(file);
+          if (raw && homePath(path) !== homePath(globalPath) && Object.hasOwn(raw, key)
+            && !options.ignoredKeys?.includes(key)) options.ignoredKeys?.push(key);
+          delete (effective as Record<string, unknown>)[key];
+        }
+        config = applyOverrides(config, effective);
+      }
     };
     layer('global', globalPath, !opencodeConfigDir, true);
     if (opencodeConfigDir) layer('custom', autoCreatePath, true, true);

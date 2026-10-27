@@ -15,6 +15,7 @@
  */
 
 import { Database } from 'bun:sqlite';
+import { admitDatabaseFrom } from '../core/remote-admission.js';
 import { join } from 'node:path';
 import type {
   SearchInput, SearchOutput, SearchResult,
@@ -431,7 +432,7 @@ export async function hybridSearch(
       let usable = vecAvailable !== false;
       let context = sessionContext;
       if (!project.home) {
-        const lease = openSearchProject(project);
+        const lease = openSearchProject(project, db);
         if (!lease) {
           (sources.not_searched ??= []).push(searchProjectFailure(project, 'unavailable'));
           continue;
@@ -1246,7 +1247,9 @@ function exactIdSearch(
       const project = resolveRemoteProjects(federationDb, projectUuid, input, db, projectId)
         .find(row => row.id === endpoint.project_id);
       if (!project) return null;
-      remoteDb = new Database(join(project.path, project.db_relative), { readonly: true });
+      const path = join(project.path, project.db_relative);
+      admitDatabaseFrom(federationDb, path);
+      remoteDb = new Database(path, { readonly: true });
       remoteDb.exec('PRAGMA busy_timeout = 2000');
       home = remoteDb;
       homeId = project.id;

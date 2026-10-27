@@ -17,6 +17,7 @@
  */
 
 import { Database } from 'bun:sqlite';
+import { admitDatabaseFrom } from '../core/remote-admission.js';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
@@ -257,6 +258,7 @@ export function resolveActiveStateEndpoint(
   let remoteDb: Database;
   try {
     const dbPath = join(project.path, project.db_relative);
+    admitDatabaseFrom(federationDb, dbPath);
     if (!existsSync(dbPath)) return null;
     // READ-ONLY only: no writable handle, no PRAGMA journal_mode, no -wal/-shm sidecars.
     remoteDb = new Database(dbPath, { readonly: true });
@@ -345,6 +347,7 @@ export function getState(
         }
 
         const dbPath = join(projectRow.path, projectRow.db_relative);
+        admitDatabaseFrom(federationDb, dbPath);
         if (!existsSync(dbPath)) {
           fail(`Project database not found: ${projectRow.name}`);
           continue;
@@ -2729,7 +2732,7 @@ export function executeSamsSQL(
     let remoteDb: Database | undefined;
     if (request.project !== undefined) {
       const project = resolveRegisteredReadProject(federationDb, request.project);
-      remoteDb = openRegisteredReadDb(project);
+      remoteDb = openRegisteredReadDb(project, federationDb);
       try {
         const uuid = remoteDb.query<{ value: string }, []>("SELECT value FROM project_meta WHERE key = 'project_uuid'").get()?.value;
         if (uuid !== project.id) throw new ValidationError(`Project identity mismatch: registry ${project.id}, opened ${uuid ?? 'missing'}`, 'project');

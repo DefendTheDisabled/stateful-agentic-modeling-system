@@ -163,7 +163,7 @@ export async function getStatus(deps: StatusDeps, input: StatusInput): Promise<{
         try { registration = resolveRegisteredReadProject(deps.federationDb, selector); }
         catch (error) { registryError = message(error); }
       } else registration = resolveRegisteredReadProject(deps.federationDb, selector);
-      const home = local ? deps.readDb : (remote = openRegisteredReadDb(registration!));
+      const home = local ? deps.readDb : (remote = openRegisteredReadDb(registration!, deps.federationDb));
       projects.push(await reportProject(home, deps, local, registration, registryError));
     } catch (error) { projects.push({ project: selector, error: message(error) }); }
     finally { remote?.close(); }

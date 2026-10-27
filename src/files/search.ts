@@ -168,7 +168,7 @@ function prepareProjects(db: Database, params: FileSearchParams, scope: SearchSc
   for (const project of scope.projects) {
     let remote: Database | undefined;
     try {
-      const lease = project.home ? { db, vecLoaded: true } : openSearchProject(project);
+      const lease = project.home ? { db, vecLoaded: true } : openSearchProject(project, db);
       if (!lease) { scope.not_searched.push(searchProjectFailure(project, 'unavailable')); continue; }
       if (!project.home) remote = lease.db;
       targets.push({ project, ...lease, remote: !project.home, matches: hasMatchingManifest(lease.db, manifestFilterSql(params)) });

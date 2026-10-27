@@ -1483,7 +1483,8 @@ export interface StatusHostView {
   sessionPipeline: { host: 'v2'; indexing: 'inactive'; observation: string };
   sessionIndexing: { active: false; existing_indexes: 'read-only'; observation: string };
   configuration: { mode: 'read-only'; observation: string;
-    sources: Array<{ layer: string; path: string; state: string; missing_keys?: string[] }> };
+    sources: Array<{ layer: string; path: string; state: string; missing_keys?: string[] }>;
+    ignored_keys?: string[]; ignored?: string };
 }
 export interface ProjectStatusReport {
   identity: { name: string; uuid: string | null; path: string; registry_match: unknown };

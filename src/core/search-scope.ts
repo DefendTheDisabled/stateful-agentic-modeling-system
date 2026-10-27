@@ -3,6 +3,7 @@ import { Database } from 'bun:sqlite';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadExtensions } from './database.js';
+import { admitDatabaseFrom } from './remote-admission.js';
 import type { SearchSources, SearchNotSearched, SearchIgnored } from '../types.js';
 
 export interface SearchScopeInput {
@@ -141,8 +142,9 @@ export function searchSources<K extends string, L extends string>(scope: SearchS
 }
 
 /** Per-call read-only lease. Does not create, migrate, cache, or use openTargetDb. */
-export function openSearchProject(project: SearchProject): { db: Database; vecLoaded: boolean } | null {
+export function openSearchProject(project: SearchProject, source?: Database): { db: Database; vecLoaded: boolean } | null {
   const path = join(project.path!, project.db_relative!);
+  admitDatabaseFrom(source, path);
   if (!existsSync(path)) return null;
   const db = new Database(path, { readonly: true });
   try {

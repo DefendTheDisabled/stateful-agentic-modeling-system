@@ -34,6 +34,16 @@ export const TOASTS = Object.freeze({
     message: "This project's SAMS database was migrated by a newer SAMS version, so SAMS is off here and has changed nothing.",
     variant: 'warning', duration: 16000,
   } as const),
+  'disabled:outside_project_roots': Object.freeze({
+    title: 'SAMS: off for this folder',
+    message: 'SAMS is not enabled for this folder in this OpenCode home, so it is off here and has changed nothing.',
+    variant: 'info', duration: 8000,
+  } as const),
+  'disabled:invalid_project_roots': Object.freeze({
+    title: 'SAMS: off (configuration error)',
+    message: "SAMS's projectRoots setting is not a list of absolute folders, so SAMS is off everywhere in this OpenCode home and has changed nothing.",
+    variant: 'warning', duration: 16000,
+  } as const),
 });
 export type OutageSelector = keyof typeof TOASTS;
 export interface Outage {

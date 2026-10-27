@@ -14,7 +14,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { applyFederationPragmas, applyConnectionPragmas, loadExtensions } from './database.js';
 import { runMigrations } from './migrations.js';
-import { admitRemoteDatabase } from './remote-admission.js';
+import { admitDatabaseFrom, admitRemoteDatabase } from './remote-admission.js';
 import { SAMSError, ValidationError } from '../errors.js';
 import type { ProjectRegistration, RegistryEntryType } from '../types.js';
 
@@ -168,12 +168,14 @@ export function resolveRegisteredReadProject(fed: Database | null | undefined, s
   const row = matches[0];
   if (!row.active) throw new ValidationError(`Registered project is inactive: ${selector}`, 'project');
   const dbPath = join(row.path, row.db_relative);
+  admitDatabaseFrom(fed, dbPath);
   if (!existsSync(dbPath)) throw new ValidationError(`Project database not found: ${row.name}`, 'project');
   return { id: row.id, name: row.name, path: row.path, dbPath };
 }
 
 /** No schema, migration, journal-mode change or target-db cache on this path. */
-export function openRegisteredReadDb(project: RegisteredReadProject): Database {
+export function openRegisteredReadDb(project: RegisteredReadProject, source?: Database | null): Database {
+  admitDatabaseFrom(source, project.dbPath);
   const db = openPlainReadonly(project.dbPath);
   try { loadExtensions(db); return db; }
   catch (error) { db.close(); throw error; }
@@ -439,6 +441,7 @@ export function resolveTargetProject(
   if (!row) return null;
 
   const dbPath = join(row.path, row.db_relative);
+  admitDatabaseFrom(fed, dbPath);
   if (!existsSync(dbPath)) return null;
 
   return {
@@ -525,7 +528,8 @@ export function closeCachedTargetDbs(): void {
  * Open or get cached target project DB for cross-project writes (§8.5, CP-017).
  * Lazily cached — connections remain open for repeated cross-project writes.
  */
-export function openTargetDb(dbPath: string): Database {
+export function openTargetDb(dbPath: string, source?: Database | null): Database {
+  admitDatabaseFrom(source, dbPath);
   admitRemoteDatabase(dbPath);
   const cached = targetDbCache.get(dbPath);
   if (cached) return cached;

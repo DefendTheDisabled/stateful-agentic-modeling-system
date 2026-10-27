@@ -21,6 +21,8 @@ import { registerTemplates } from './templates.js';
 import { registerCompaction } from './compaction.js';
 import { registerOutage } from './outage.js';
 import { SAMSError } from '../../errors.js';
+import { projectRootsPolicy, containedFederationRoot } from './project-roots.js';
+import { bindDatabaseAdmission } from '../../core/remote-admission.js';
 
 export interface SetupOptions {
   environment?: NodeJS.ProcessEnv;
@@ -39,29 +41,45 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     // cache close follows the module's ordinary scope; no realm reset is introduced here.
     host.releaseTargetCache = closeCachedTargetDbs;
     const outage = await registerOutage(context, activation);
+    const pluginOptions = context.options ?? {};
+    const roots = projectRootsPolicy(pluginOptions);
+    if (roots.invalid || !roots.allows(paths.project)) {
+      outage.disable(roots.invalid ? 'disabled:invalid_project_roots' : 'disabled:outside_project_roots');
+      return activation.cleanup;
+    }
     const sources: ConfigSource[] = [];
-    host.resolvedConfig = resolveConfig(paths.project, paths.environment, { persist: false, sources });
-    try { admitStoredSchemas(paths.project, host.resolvedConfig, paths.environment); }
+    const ignoredKeys: string[] = [];
+    host.resolvedConfig = resolveConfig(paths.project, paths.environment, { persist: false, sources,
+      homeOnlyPaths: roots.contained, ignoredKeys });
+    if (roots.contained) host.resolvedConfig.federation_root = containedFederationRoot(pluginOptions);
+    try { admitStoredSchemas(paths.project, host.resolvedConfig, paths.environment, roots.contained ? roots.admit : undefined); }
     catch (error) {
-      if (!(error instanceof SAMSError) || error.code !== 'NEWER_SAMS_DATABASE') throw error;
-      outage.refuseNewerDatabase();
+      if (!(error instanceof SAMSError)) throw error;
+      if (error.code === 'NEWER_SAMS_DATABASE') outage.refuseNewerDatabase();
+      else if (error.code === 'OUTSIDE_PROJECT_ROOTS') outage.disable('disabled:outside_project_roots');
+      else throw error;
       // Keep only the warning carrier alive for late/reconnecting TUI clients.
       // No initializer, provider, tools, work handlers or project writes run.
       return activation.cleanup;
     }
-    await registerTemplates(context, activation);
+    await registerTemplates(context, activation, pluginOptions.stateManager);
     const embeddingProvider = options.embeddingProvider === undefined
       ? configuredModelAbsence(host.resolvedConfig) : options.embeddingProvider;
     const statusHostView: StatusHostView = {
       sessionPipeline: { host: 'v2', indexing: 'inactive', observation: INDEXING_INACTIVE },
       sessionIndexing: { active: false, existing_indexes: 'read-only', observation: INDEXING_INACTIVE },
       configuration: { mode: 'read-only', sources,
+        ...(ignoredKeys.length ? { ignored_keys: ignoredKeys.sort(),
+          ignored: `Ignored in this OpenCode home: ${ignoredKeys.join(', ')} (set only by the home's SAMS configuration).` } : {}),
         observation: 'SAMS reads sams.json on OpenCode v2 without writing it. Missing keys take defaults or higher-priority layers; invalid present values are not diagnosed here.' },
     };
     const state = initializePlugin({ projectPath: paths.project, environment: paths.environment,
       embeddingProvider, host,
       acquireConfiguredRoster: () => acquireConfiguredRoster(context, 2000, activation.abort.signal) });
     activation.own(`runtime:${state.dbPath}`, () => shutdownPlugin(state));
+    if (roots.contained) for (const db of [state.db, state.readDb, state.internalDb, state.federationDb, state.federationReadDb]) {
+      if (db) bindDatabaseAdmission(db, roots.admit);
+    }
     // Stop the live watcher before draining any handler that may be using its DB.
     activation.register(() => state.fileWatcher?.stop());
     registerCotenancyProbe(activation, state, paths.home);

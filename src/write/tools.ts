@@ -132,7 +132,7 @@ export async function writeEntry(
       throw new SAMSError('TARGET_NOT_FOUND', `Target project not found: ${input.target_project}`);
     }
     targetProjectId = target.projectId;
-    targetDb = openTargetDb(target.dbPath);
+    targetDb = openTargetDb(target.dbPath, federationDb);
 
     // Build system-owned routing data only after genuine target resolution.
     // It travels outside WriteInput so caller fields can never impersonate it.
@@ -207,7 +207,7 @@ export async function updateEntry(
       throw new SAMSError('TARGET_NOT_FOUND', `Target project not found: ${input.target_project}`);
     }
     targetProjectId = target.projectId;
-    targetDb = openTargetDb(target.dbPath);
+    targetDb = openTargetDb(target.dbPath, federationDb);
     db = targetDb;
   }
   // Validate required fields
@@ -683,7 +683,7 @@ export async function supersedeEntry(
       throw new SAMSError('TARGET_NOT_FOUND', `Target project not found: ${input.target_project}`);
     }
     targetProjectId = target.projectId;
-    db = openTargetDb(target.dbPath);
+    db = openTargetDb(target.dbPath, federationDb);
   }
   const isForeignProject = targetProjectId !== undefined && targetProjectId !== currentProjectId;
   // Validate required fields

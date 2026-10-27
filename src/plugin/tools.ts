@@ -92,7 +92,7 @@ import { STORAGE_STRENGTH_CAP, SAMS_SQL_MAINTENANCE_PERMISSION, SEARCH_RANKING_F
 import { rateRetrieval } from '../read/feedback.js';
 import { getStatus } from '../read/status.js';
 import type { StatusHostView } from '../types.js';
-import { admitRemoteDatabase } from '../core/remote-admission.js';
+import { admitDatabaseFrom, admitRemoteDatabase } from '../core/remote-admission.js';
 import {
   VersionConflictError,
   EntrySupersededError,
@@ -309,7 +309,7 @@ export function logMode3Retrievals(
 
   for (const batch of plan.remote) {
     try {
-      applyRemoteMode3Batch(batch, sessionId, executionHooks);
+      applyRemoteMode3Batch(batch, sessionId, executionHooks, federationDb);
     } catch (err) {
       samsDebug.warn('tools', 'logMode3Retrievals remote batch failed', {
         projectId: batch.projectId,
@@ -445,6 +445,7 @@ function preflightMode3Retrievals(
   // `PRAGMA journal_mode` change, no -wal/-shm sidecar creation during preflight.
   const remote: Mode3RemoteBatch[] = [];
   for (const [projectId, group] of remoteGroups) {
+    admitDatabaseFrom(federationDb, group.dbPath);
     const readOnlyDb = new Database(group.dbPath, { readonly: true });
     try {
       readOnlyDb.exec('PRAGMA busy_timeout = 2000');
@@ -574,7 +575,9 @@ function applyRemoteMode3Batch(
   batch: Mode3RemoteBatch,
   sessionId: string,
   executionHooks?: Mode3ExecutionHooks,
+  source?: Database | null,
 ): void {
+  admitDatabaseFrom(source, batch.dbPath);
   admitRemoteDatabase(batch.dbPath);
   const remoteDb = new Database(batch.dbPath);
   try {

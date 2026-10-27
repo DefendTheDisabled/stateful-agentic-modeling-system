@@ -21,7 +21,7 @@ import type {
   SessionContext, RetrievalMode,
 } from '../types.js';
 import { samsDebug } from '../core/debug.js';
-import { admitRemoteDatabase } from '../core/remote-admission.js';
+import { admitDatabaseFrom, admitRemoteDatabase } from '../core/remote-admission.js';
 import {
   STORAGE_STRENGTH_CAP,
   UTILITY_BOOSTS,
@@ -396,6 +396,7 @@ function rateRemoteRetrieval(
   // An inactive or missing remote target must leave the remote database's journal mode, -wal/-shm
   // sidecars, tables, and counters completely unchanged. Core then revalidates the resolved row
   // after the writable open and before the transaction (see rateRetrieval).
+  admitDatabaseFrom(federationDb, dbPath);
   admitRemoteDatabase(dbPath);
   let preflightDb: Database;
   try {
@@ -424,6 +425,7 @@ function rateRemoteRetrieval(
 
   let remoteDb: Database;
   try {
+    admitDatabaseFrom(federationDb, dbPath);
     remoteDb = new Database(dbPath);
   } catch (err) {
     throw new ValidationError(

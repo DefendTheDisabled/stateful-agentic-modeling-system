@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import { statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { getMigrationManifest } from '../../core/migrations.js';
 import { FEDERATION_DDL } from '../../core/federation.js';
@@ -66,9 +66,17 @@ export function admitDatabase(path: string, federation = false): void {
   } finally { db.close(); }
 }
 
-export function admitStoredSchemas(project: string, config: SamsConfig, environment: NodeJS.ProcessEnv): void {
-  admitDatabase(join(project, '.state', 'sams.db'));
+export function admitStoredSchemas(project: string, config: SamsConfig, environment: NodeJS.ProcessEnv, admitPath?: (path: string) => void): void {
+  const projectDb = join(project, '.state', 'sams.db');
   const root = discoverWorkspaceRoot(config.federation_root, project, environment);
+  admitPath?.(projectDb);
+  if (config.backup_path) admitPath?.(config.backup_path);
+  if (root) {
+    admitPath?.(join(root, '.sams', 'federation.db'));
+    const registry = join(root, '_dev-registry');
+    if (existsSync(registry)) admitPath?.(join(registry, '.state', 'sams.db'));
+  }
+  admitDatabase(projectDb);
   if (root) admitDatabase(join(root, '.sams', 'federation.db'), true);
   // Packet policy, not activation state: peer activations retain it after this one disposes.
   setRemoteDatabaseAdmission(admitDatabase);
