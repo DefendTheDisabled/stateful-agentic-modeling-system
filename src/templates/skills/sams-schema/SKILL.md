@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-10-26T02:22-05:00 — Build N final composition (CP-stm-104 + CP-stm-106 + CP-stm-102 with CP-stm-090 U2-C): keeps Associate-GPT's merge-only CP-stm-104 resolution (Build N guidance and CP-104's sams_finding restriction) and adds CP-stm-090 U2-C (Rating Effects - session start reads ratings 0.4 or above through the carried view (supersede/merge, unless subject_continuity is 'different')); provenance line only, no instruction text changed by this merge.
+Edited by: Partner-Opus 2026-10-26T22:05-05:00 — Build N prompt finalisation: Rating Effects completed for carried and disputed ratings; session-scope sentence and ownership-count example corrected; earlier history is in Git.
 
 ## Purpose
 
@@ -169,13 +169,14 @@ Metadata for session message chunks. Joins to OpenCode session DB via `session_i
 | `directory_key` | Nonnull = this project ADMITTED the session as its own (the certificate): a versioned key of the session's directory (`w1:` Windows, case folded; `p1:` POSIX). NULL = classified but withheld (another directory, another claimant's tenure, unresolved evidence) |
 | `source_key` | The session store (OpenCode database file) whose text the index holds; required when `directory_key` is set. NULL with NULL `directory_key` = untagged legacy, absent from this window's store |
 
-No row = indexed but not yet classified. Search and current/named `session_list` use only certified sessions; repository id (`session.project_id`) never decides scope. Absence cleanup deletes only rows whose `source_key` is the cleaning store's address. Progress: `project_meta.session_scope_classification` (JSON; `state` `pending|complete|source_unreadable|source_unknown`). Unique data: kept in backups. Untagged legacy rows absent from every contributing store are removed once by `scripts/session-scope-legacy.ts --database <abs sams.db> --store <abs opencode.db> [--store ...] [--apply]`, out of process, under `/sams-calibrated-sqlite-migration`. Never edit certificates through `sams_sql`.
+No row = indexed but not yet classified. Session search uses only certified sessions; current/named `session_list` also admits sessions by directory and recorded tenure. Repository id (`session.project_id`) never decides scope. Absence cleanup deletes only rows whose `source_key` is the cleaning store's address. Progress: `project_meta.session_scope_classification` (JSON; `state` `pending|complete|source_unreadable|source_unknown`). Unique data: kept in backups. Untagged legacy rows absent from every contributing store are removed once by `scripts/session-scope-legacy.ts --database <abs sams.db> --store <abs opencode.db> [--store ...] [--apply]`, out of process, under `/sams-calibrated-sqlite-migration`. Never edit certificates through `sams_sql`.
 
 ```sql
--- Own / withheld / unclassified counts
+-- Own / withheld / source-absent legacy / unclassified counts
 SELECT
   (SELECT COUNT(*) FROM session_index_directories WHERE directory_key IS NOT NULL) AS own,
-  (SELECT COUNT(*) FROM session_index_directories WHERE directory_key IS NULL) AS withheld,
+  (SELECT COUNT(*) FROM session_index_directories WHERE directory_key IS NULL AND source_key IS NOT NULL) AS withheld,
+  (SELECT COUNT(*) FROM session_index_directories WHERE directory_key IS NULL AND source_key IS NULL) AS source_absent_legacy,
   (SELECT COUNT(DISTINCT e.session_id) FROM session_message_embeddings e
      WHERE NOT EXISTS (SELECT 1 FROM session_index_directories d WHERE d.session_id = e.session_id)) AS unclassified;
 ```
@@ -617,7 +618,7 @@ sams_merge refuses sources with a future preserve_until or that are always-loade
 
 | useful_score | Effect |
 |-------------|--------|
-| ≥ 0.4 | `retrieval_feedback` row; counts for the session-start rated-useful list (fewer than 30 active days), endorsement renewal and pin order; co-activation pairing (version-keyed) |
+| ≥ 0.4 | `retrieval_feedback` row; for the rated entry itself, counts for the session-start rated-useful list (fewer than 30 active project days), endorsement renewal and pin order; co-activation pairing with entries rated useful in the same session within 60 seconds (version-keyed) |
 | < 0.4 | `retrieval_feedback` row only |
 
-This build updates no `state_entries` column when a rating is recorded; older builds still do.
+An entry that replaced others through `sams_supersede` or `sams_merge` also counts their ratings of 0.4 or above at their original times, unless that write declared `different_subject: true` (stored as `metadata.subject_continuity = 'different'`). These carried ratings count only for the rated-useful list, not endorsement renewal or pin order, and each only while it is fewer than 30 active project days old and fewer than 15 have passed since the later of its own time and the entry's latest renewal: its own rating of 0.4 or above, a later-created entry citing it, or an indexed session-text mention after it was written. A fetch is not a renewal. While an entry is `disputed`, none of its ratings, own or carried, count at session start; the rows remain. This build updates no `state_entries` column when a rating is recorded; older builds still do.

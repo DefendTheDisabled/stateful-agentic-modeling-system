@@ -164,7 +164,7 @@ describe('model-visible text', () => {
     expect((native.sams_merge.args as any).different_subject.description).toBe(MERGE_DIFFERENT_SUBJECT_DESCRIPTION);
     expect((scaffold('sams_supersede').inputSchema as any).properties.different_subject).toEqual({ type: 'boolean', description: SUPERSEDE_DIFFERENT_SUBJECT_DESCRIPTION });
     expect((scaffold('sams_merge').inputSchema as any).properties.different_subject).toEqual({ type: 'boolean', description: MERGE_DIFFERENT_SUBJECT_DESCRIPTION });
-    expect(SUPERSEDE_DESCRIPTION.endsWith(' The old entry\'s ratings count for the successor unless different_subject is true.')).toBe(true);
+    expect(SUPERSEDE_DESCRIPTION.endsWith(' The old entry\'s ratings can count for the successor unless different_subject is true.')).toBe(true);
     expect(SUPERSEDE_DIFFERENT_SUBJECT_DESCRIPTION).toContain('whenever you are unsure');
     expect(SUPERSEDE_DIFFERENT_SUBJECT_DESCRIPTION).toContain('it cannot be changed afterwards');
     void UUID;

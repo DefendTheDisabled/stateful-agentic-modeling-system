@@ -95,7 +95,7 @@ function buildPendingEmbeddingNote(
     const reason = meaningUsable(db, 'vec_state_entries', space).reason === 'model_files_differ'
       ? 'model_files_differ' : 'space_mismatch';
     return { status: 'pending', reason,
-      note: `the vector waits until this project's vectors can be re-made in this computer's space; ${VECTOR_REASON_PHRASES[reason]}; Sean decides configuration or re-making` };
+      note: `the vector waits until this project's vectors can be re-made in this computer's space; ${VECTOR_REASON_PHRASES[reason]}; the user decides configuration or re-making` };
   }
   if (result && (result.reason === 'unknown_binding' || result.reason === 'binding_not_admitted')) return {
     status: 'pending', reason: 'binding_not_admitted', detail: result.reason,

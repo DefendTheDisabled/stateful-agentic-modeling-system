@@ -9,7 +9,7 @@ type ObservedProvider = EmbeddingProvider & {
   readonly embeddingModeConflict?: boolean;
   servedBinding?: () => string | null;
 };
-export const GPU_ATTENTION_ACTION = 'Lead agent: read the recent embedding incidents in sams_status and inspect the operating system GPU logs within two minutes of the last failure. Report the likely cause once and record an observation. Ask the user for driver work or a reboot; do not kill brokers or switch to CPU as a remedy.';
+export const GPU_ATTENTION_ACTION = 'Lead agent: follow the setup action in sams_status. Other agents: continue, and note words-only search in your reports. Do not kill brokers or switch to CPU as a remedy.';
 export const WORD_ONLY_CUE = 'Words-only searches can miss paraphrases. Try specific terms, titles or IDs, or search again after meaning search returns, before concluding something is absent.';
 
 export function providerVectorSpace(provider: EmbeddingProvider | null) {
@@ -94,7 +94,7 @@ export function startEmbeddingNotice(selectedAt: string, provider: EmbeddingProv
   const at = localOffsetTime(selectedAt);
   let report: string;
   if ('covered' in failure) {
-    report = `Meaning matching at session start covered ${failure.covered} of ${failure.total} listable entries; the other ${failure.total - failure.covered} await embedding and could not be listed as matches. sams_search still finds them by words.`;
+    report = `Meaning matching at session start covered ${failure.covered} of ${failure.total} listable entries; the other ${failure.total - failure.covered} have no usable vector and could not be listed as matches. sams_search can still find them by words.`;
   } else if (failure.reason === 'query_embedding_missed') {
     report = `Meaning matching at session start (${at}) was unavailable for this opening message only (${(failure as MeaningSkipped).detail ?? 'refused'}). Search again before concluding something is absent.`;
   } else if (view.state === 'recovering' || view.state === 'needs_attention') {

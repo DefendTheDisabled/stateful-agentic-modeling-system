@@ -123,7 +123,7 @@ for (const retained of [false, true]) for (const missing of [0, 5, 10, 15]) {
     expect(p.calls.query).toBe(1); expect(result.metadata.scoring_mode).toBe('query_aware');
     if (missing < 10) expect(result.metadata.embedding_notice).toBeUndefined();
     else {
-      expect(result.metadata.embedding_notice).toContain(`Meaning matching at session start covered ${100 - missing} of 100 listable entries; the other ${missing} await embedding and could not be listed as matches. sams_search still finds them by words.`);
+      expect(result.metadata.embedding_notice).toContain(`Meaning matching at session start covered ${100 - missing} of 100 listable entries; the other ${missing} have no usable vector and could not be listed as matches. sams_search can still find them by words.`);
       expect(result.metadata.embedding_notice).not.toMatch(/skipped|unavailable/);
     }
   });
@@ -131,7 +131,7 @@ for (const retained of [false, true]) for (const missing of [0, 5, 10, 15]) {
 test('U6 F-B pending-only pool ran with zero coverage, not an unavailable lane', async () => {
   const result = await start(fresh(100), provider('healthy').value);
   expect(result.metadata.scoring_mode).toBe('query_aware');
-  expect(result.metadata.embedding_notice).toContain('covered 0 of 100 listable entries; the other 100 await embedding');
+  expect(result.metadata.embedding_notice).toContain('covered 0 of 100 listable entries; the other 100 have no usable vector');
   expect(result.metadata.embedding_notice).not.toMatch(/skipped|unavailable/);
 });
 test('U6 F-B provider down keeps the actual skipped-lane notice', async () => {
@@ -151,7 +151,7 @@ for (const excluded of ['Session Performance', 'hidden profiles', 'held entries'
       created_at: '2026-10-01 00:00:00', modified_at: '2026-10-01 00:00:00' });
     const result = await start(db, provider('healthy').value);
     if (missing === 0) expect(result.metadata.embedding_notice).toBeUndefined();
-    else expect(result.metadata.embedding_notice).toContain('covered 85 of 100 listable entries; the other 15 await embedding');
+    else expect(result.metadata.embedding_notice).toContain('covered 85 of 100 listable entries; the other 15 have no usable vector');
   });
 }
 test('G-QLAT AUDN reports the document call miss without a second query embedding; hash/skip exceptions remain', async () => {
