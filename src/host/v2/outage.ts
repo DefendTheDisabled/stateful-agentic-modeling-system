@@ -69,6 +69,7 @@ export function attachOutageRoute(owner: string, location: LocationRef, emit: Em
       const key = sessionID ?? '';
       const prior = route.local.get(key);
       if (prior?.selector === selector) return;
+      if (selector === 'cleared:broker_may_recover' && prior?.selector !== 'entered:broker_may_recover') return;
       const event: Outage = { location: route.location, scope: 'local',
         ...(sessionID === undefined ? {} : { sessionID }), episode: `${router.id}:local:${++router.serial}`, selector };
       if (selector === 'cleared:broker_may_recover') route.local.delete(key);

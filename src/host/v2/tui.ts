@@ -8,7 +8,10 @@ export interface TuiContext {
     currentAvailability(input: {}, options: { location: LocationRef; signal: AbortSignal }): Promise<unknown>;
     events: { on(name: 'outage', handler: (event: { data: unknown; location?: LocationRef }) => void): () => void };
   } };
-  readonly data: { on(type: 'server.connected', handler: () => void): () => void };
+  readonly data: {
+    on(type: 'server.connected' | 'plugin.updated', handler: () => void): () => void;
+    on(type: 'rpc.sams.outage', handler: (event: { data: unknown; location?: LocationRef }) => void): () => void;
+  };
   readonly storage: { memory<T extends object>(key: string, options: { initial: T }):
     readonly [T, (mutation: (draft: T) => void) => void] };
   readonly ui: { toast: { show(options: (typeof TOASTS)[keyof typeof TOASTS]): void };
@@ -24,38 +27,58 @@ function isOutage(value: unknown): value is Outage {
 /** Setup never waits on RPC: first paint must not depend on a network roundtrip. */
 export function setupTui(context: TuiContext): () => void {
   const client = context.client.rpc(rpc);
-  const [memory, update] = context.storage.memory('sams.outage.v1', { initial: { shown: {} as Record<string, string> } });
+  const [memory, update] = context.storage.memory('sams.outage.v1', { initial: { shown: {} as Record<string, Outage> } });
   const abort = new AbortController();
-  let revision = 0, request = 0;
+  const revisions = new Map<string, number>();
+  let request = 0;
+  const key = (event: Outage) => JSON.stringify([event.location.directory, event.location.workspaceID ?? '', event.scope, event.sessionID ?? '']);
+  const stamp = (event: Outage) => `${event.episode}:${event.selector.split(':')[1]}:${event.selector.startsWith('cleared:')}`;
   const accepts = (event: Outage) => sameLocation(context.location, event.location)
     && (event.sessionID === undefined || context.ui.router.current().sessionID === event.sessionID);
   const show = (event: Outage) => {
     if (abort.signal.aborted || !accepts(event)) return;
-    const key = JSON.stringify([event.location, event.scope, event.sessionID ?? '']);
     // A snapshot of a terminal condition uses 'entered', even if its live
     // transition was 'escalated'. It is the same condition, not a repeat toast.
-    const stamp = `${event.episode}:${event.selector.split(':')[1]}:${event.selector.startsWith('cleared:')}`;
-    if (memory.shown[key] === stamp) return;
+    const prior = memory.shown[key(event)];
+    if (prior && stamp(prior) === stamp(event)) return;
     context.ui.toast.show(TOASTS[event.selector]);
-    update(draft => { draft.shown[key] = stamp; });
+    update(draft => { draft.shown[key(event)] = event; });
   };
-  const off = client.events.on('outage', event => {
-    if (!isOutage(event.data) || !accepts(event.data) || event.location?.directory !== event.data.location.directory) return;
-    revision++; show(event.data);
+  // The host emitter survives transport replacement; rpc.events.on is a single
+  // iterator and terminates permanently on disconnect at Core 8408.
+  const off = context.data.on('rpc.sams.outage', event => {
+    try {
+      if (!isOutage(event.data) || !accepts(event.data) || event.location?.directory !== event.data.location.directory) return;
+      const k = key(event.data); revisions.set(k, (revisions.get(k) ?? 0) + 1); show(event.data);
+    } catch { /* A toast must not break the host's reconnecting event consumer. */ }
   });
   const sync = () => {
     const location = context.location;
     if (!location || abort.signal.aborted) return;
-    const version = revision, id = ++request;
-    void client.currentAvailability({}, { location: { ...location }, signal: abort.signal }).then(result => {
-      if (abort.signal.aborted || version !== revision || id !== request || !sameLocation(context.location, location)) return;
+    const versions = new Map(revisions), id = ++request;
+    void client.currentAvailability({}, { location: { directory: location.directory }, signal: abort.signal }).then(result => {
+      if (abort.signal.aborted || id !== request || !sameLocation(context.location, location)) return;
       const current = result as Availability | null;
       if (!current || !sameLocation(current.location, location) || !Array.isArray(current.outages)) return;
-      for (const event of current.outages) if (isOutage(event)) show(event);
+      if (!current.outages.every(isOutage)) return;
+      const unchanged = (event: Outage) => versions.get(key(event)) === revisions.get(key(event));
+      for (const event of current.outages) if (unchanged(event)) show(event);
+      // Close only broker statements this window actually showed. No historical
+      // recovery replay, and no inference that another scope/session recovered.
+      for (const prior of Object.values(memory.shown)) if (prior.selector === 'entered:broker_may_recover'
+        && accepts(prior) && unchanged(prior) && !current.outages.some(event => key(event) === key(prior))) {
+        show({ ...prior, selector: 'cleared:broker_may_recover' });
+      }
     }).catch(() => { /* A reconnect resynchronizes current state, never historical outages. */ });
   };
   const reconnect = context.data.on('server.connected', sync);
+  const reload = context.data.on('plugin.updated', sync);
+  const selection = () => JSON.stringify([context.location?.directory, context.location?.workspaceID, context.ui.router.current().sessionID]);
+  let selected = selection();
+  // Public context has a live Location getter but no navigation subscription.
+  // One cheap check/second; RPC runs only when that selection actually changes.
+  const timer = setInterval(() => { const next = selection(); if (next !== selected) { selected = next; sync(); } }, 1000);
   sync();
-  return () => { abort.abort(); off(); reconnect(); };
+  return () => { abort.abort(); clearInterval(timer); off(); reconnect(); reload(); };
 }
 export default { id: 'sams', setup: setupTui };
