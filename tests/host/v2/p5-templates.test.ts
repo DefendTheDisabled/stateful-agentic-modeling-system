@@ -20,9 +20,10 @@ async function registered() {
   return { host, activation, agent: host.registeredAgents.get('state-manager')! };
 }
 
-test('P5-T1 canonical frontmatter stays within the deliberately consumed migration subset', () => {
+test('P5-T1 canonical frontmatter stays within the supported or explicitly retired migration subset', () => {
   const withinSubset = (data: Record<string, unknown>) => {
     const allowed = ['description', 'mode', 'model', 'variant', 'temperature', 'top_p', 'options', 'permission', 'hidden', 'steps', 'color'];
+    // The canonical temperature field remains until master's three-tier change; v2 deliberately ignores it.
     if (Object.keys(data).some(key => !allowed.includes(key))) return false;
     const permissions = data.permission;
     return typeof permissions === 'object' && permissions !== null && !Array.isArray(permissions)
@@ -44,7 +45,7 @@ test('P5-T1 runtime: canonical body, model ref, request and appended Ruleset pre
   const parsed = matter(template());
   expect(agent.system).toBe(parsed.content.trim());
   expect(agent.model).toEqual({ providerID: 'openai', id: 'gpt-6.1-sol', variant: 'xhigh' });
-  expect(agent.request).toEqual({ settings: {}, headers: {}, body: { temperature: 0.3 } });
+  expect(agent.request).toEqual({ settings: {}, headers: {}, body: {} });
   expect(agent.mode).toBe('subagent'); expect(agent.hidden).toBe(false); expect(agent.name).toBe('state-manager');
   expect(agent.description).toBe(parsed.data.description);
   expect(agent.permissions).toEqual([
@@ -65,8 +66,8 @@ test('P5-T1 mapping keeps existing headers/settings/body/defaults and profile mo
   agent.request.headers.keep = 'header'; agent.request.body.keep = 'body'; agent.request.settings.keep = 'settings';
   applyAgentTemplate(agent, migrateAgentTemplate(template()));
   expect(agent.model).toEqual(profile);
-  expect(agent.request).toEqual({ headers: { keep: 'header' }, settings: { keep: 'settings' }, body: { keep: 'body', temperature: 0.3 } });
-  const migration = migrateAgentTemplate('---\nmodel: fixture/model\nvariant: high\noptions:\n  seed: 7\ntop_p: 0.8\npermission:\n  bash:\n    "*": deny\n    "git *": allow\n  task: ask\n---\nbody');
+  expect(agent.request).toEqual({ headers: { keep: 'header' }, settings: { keep: 'settings' }, body: { keep: 'body' } });
+  const migration = migrateAgentTemplate('---\nmodel: fixture/model\nvariant: high\ntemperature: 0.3\noptions:\n  seed: 7\ntop_p: 0.8\npermission:\n  bash:\n    "*": deny\n    "git *": allow\n  task: ask\n---\nbody');
   expect(migration.model).toEqual({ providerID: 'fixture', model: 'model', variant: 'high' });
   expect(migration.request.body).toEqual({ seed: 7, top_p: 0.8 });
   expect(migration.permissions).toEqual([{ action: 'shell', resource: '*', effect: 'deny' },

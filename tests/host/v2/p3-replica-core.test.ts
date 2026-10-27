@@ -292,7 +292,7 @@ test('P3-T16 S14-absent feature detection uses unchanged real Promise S9', () =>
   expect(reads).toBe(2);
 })), 60_000);
 
-test('P3-T16 native-window accept/reject agrees with Core 8408 NativeWindow decode', () => realCore((m, host, ctx) => m.effect.Effect.gen(function* () {
+test('P3-T16 native-window accept/reject agrees with Core NativeWindow decode at the declared pin', () => realCore((m, host, ctx) => m.effect.Effect.gen(function* () {
   const session = yield* host.session.create({ title: 'P3-T16 NativeWindow parity' });
   const bus = yield* m.Bus.Service, E = m.effect.Effect;
   const parts = [

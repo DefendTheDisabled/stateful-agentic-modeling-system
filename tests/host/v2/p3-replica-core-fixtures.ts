@@ -1,10 +1,11 @@
 /** CP107 P3d real-Core lane. Author: Associate-GPT. No server, provider or production home. */
+// Edited by: Partner-GPT 2026-10-26T23:42:56-05:00 — packet repin; explicit override supports the lead's later CP-082 A re-walk without a runtime-product change.
 import { expect } from 'bun:test';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { assertPathInsideIsolationRoot, getCurrentIsolationRoot } from '../../isolation/harness.js';
 
-export const CORE_PIN = '8408fe5178787b83a9abb0d1d26c4c2acea2f482';
+export const CORE_PIN = process.env.CP107_P3A_CORE_PIN ?? '197fc1117e34137c75efc45603d51673910eee2d';
 export const served = { providerID: 'fixture', id: 'served' };
 export const other = { providerID: 'fixture', id: 'other' };
 export const tokens = { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } };
@@ -19,11 +20,12 @@ async function loadCore() {
   }
   process.env.OPENCODE_TEST_HOME = process.env.HOME;
   expect(['1.3.14', '1.4.2']).toContain(Bun.version); // The commissioned focused matrix uses both stable runtimes.
-  const host = process.env.CP107_P3A_HOST_ROOT ?? 'C:/ai-work/DTD/_agent-worktrees/opencode-pr/opencode_main/cp107-p3d/worktree';
-  const pin = Bun.spawnSync(['git', '-C', host, 'rev-parse', 'HEAD'], { stdout: 'pipe', stderr: 'pipe' });
+  if (!/^[0-9a-f]{40}$/.test(CORE_PIN)) throw new Error('An explicit full Core qualification pin is required');
+  const host = process.env.CP107_P3A_HOST_ROOT ?? 'C:/ai-work/DTD/_agent-worktrees/opencode-pr/opencode_main/cp107-packet/worktree';
+  const pin = Bun.spawnSync(['git', '-C', host, 'rev-parse', 'HEAD'], { env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' }, stdout: 'pipe', stderr: 'pipe' });
   expect(pin.exitCode).toBe(0); expect(pin.stdout.toString().trim()).toBe(CORE_PIN);
   const status = Bun.spawnSync(['git', '-C', host, 'diff', '--name-only', 'HEAD', '--', 'packages/core', 'packages/plugin',
-    'packages/schema', 'packages/ai', 'packages/util'], { stdout: 'pipe', stderr: 'pipe' });
+    'packages/schema', 'packages/ai', 'packages/util'], { env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' }, stdout: 'pipe', stderr: 'pipe' });
   expect(status.exitCode).toBe(0); expect(status.stdout.toString().trim()).toBe('');
   const from = join(host, 'packages/core/test/plugin');
   const load = (name: string) => import(pathToFileURL(Bun.resolveSync(name, from)).href);
