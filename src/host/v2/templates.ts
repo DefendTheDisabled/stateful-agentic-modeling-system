@@ -16,7 +16,8 @@ export function migrateAgentTemplate(source: string) {
       ? [{ action: normalize(key), resource: '*', effect: rule as PermissionRule['effect'] }]
       : Object.entries(rule as Record<string, PermissionRule['effect']>)
         .map(([resource, effect]) => ({ action: normalize(key), resource, effect })));
-  const body = { ...data.options, ...(data.temperature === undefined ? {} : { temperature: data.temperature }),
+  // Temperature retired by Sean's decision (ISC 12077); Core 8408 does not consume agent request parameters.
+  const body = { ...data.options,
     ...(data.top_p === undefined ? {} : { top_p: data.top_p }) };
   const separator = typeof data.model === 'string' && /^[^/#]+\/[^#]+$/.test(data.model) ? data.model.indexOf('/') : -1;
   const provider = separator < 0 ? undefined : data.model.slice(0, separator);
