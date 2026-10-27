@@ -5,8 +5,8 @@ import type { Context } from '@sams/opencode-v2';
 import type { Activation } from './activation.js';
 import * as prompts from './compaction-prompts.js';
 
-// R8: copied selection from v1 acf-compaction.ts. Only the host identity and
-// readiness inputs change: v2 has the request agent and an activation-local owner.
+// R8: copied selection from v1 acf-compaction.ts. The native inputs are the request
+// agent, the current checkout root (not canonical), and activation-local readiness.
 function hasLegacyStateFiles(root: string): boolean {
   return ['project-state.md', 'project-state-archive.md', 'agent-state.md', 'working-model.md']
     .some(file => existsSync(join(root, file)));
@@ -63,13 +63,15 @@ export async function registerCompaction(context: Context, activation: Activatio
   const registration = await context.session.hook('compaction', event => {
     try {
       if (!activation.admitting || !event.summary) return; // provider-native compaction has no summary
-      const instruction = selectCompactionPrompt(context.location.directory, context.location.project.canonical, event.agent,
+      const instruction = selectCompactionPrompt(context.location.directory, context.location.project.directory, event.agent,
         root => resolve(root) === resolve(context.location.directory) && activation.ready);
       if (instruction === undefined) return;
-      event.summary = { kind: event.summary.kind, instruction, accept: 'text' }; // v1 accepted any text; no nudge
+      event.summary = { kind: event.summary.kind, instruction, accept: 'text' }; // commissioned v1 text acceptance; no nudge
     } catch (error) {
       try { activation.record('compaction-selection-failed', { error: String(error) }); } catch { /* diagnostic only */ }
     }
   });
-  activation.register(() => registration.dispose());
+  activation.register(() => { void registration.dispose().catch(error => {
+    try { activation.record('compaction-dispose-failed', { owner: activation.owner, error: String(error) }); } catch { /* nonfatal */ }
+  }); });
 }

@@ -55,7 +55,11 @@ export async function registerTemplates(context: Context, activation: Activation
     return { id: data.name, name: data.name, description: data.description, path, content: content.trim() };
   });
   const agentRegistration = await context.agent.transform(editor => editor.update('state-manager', current => applyAgentTemplate(current, agent)));
-  activation.register(() => agentRegistration.dispose());
+  activation.register(() => { void agentRegistration.dispose().catch(error => {
+    try { activation.record('agent-template-dispose-failed', { owner: activation.owner, error: String(error) }); } catch { /* nonfatal */ }
+  }); });
   const skillRegistration = await context.skill.transform(editor => { for (const skill of skills) editor.add(skill); });
-  activation.register(() => skillRegistration.dispose());
+  activation.register(() => { void skillRegistration.dispose().catch(error => {
+    try { activation.record('skill-template-dispose-failed', { owner: activation.owner, error: String(error) }); } catch { /* nonfatal */ }
+  }); });
 }
