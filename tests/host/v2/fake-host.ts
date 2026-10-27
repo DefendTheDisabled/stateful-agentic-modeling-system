@@ -1,5 +1,6 @@
 import type { Context, Cleanup, ToolInfo, ToolContext, PermissionInput, ShapingKind, ShapingRequest, SessionInfo,
   SessionHooks, SessionPrompt, MessagesInput, ChangesInput, ChangesResult, EncodedSessionMessage, SyntheticInput, SyntheticItem, SessionEvent, StoredNotice, ToolAfter } from '@sams/opencode-v2';
+import type { Availability, Outage, OutageRpcHost } from '../../../src/host/v2/rpc.js';
 
 // Native IDs are unique across Locations, not per fakeHost invocation (P4 moves).
 let nextID = 0;
@@ -26,6 +27,8 @@ export function fakeHost(directory: string, canonical = directory) {
   /** Bounded CP-060 fixture: a control already ahead of every waiting notice. */
   const controlAhead = new Set<string>();
   const subscribers = new Set<{ queue: SessionEvent[]; wake?: () => void }>();
+  const rpcRoutes = new Map<string, { currentAvailability(input: unknown): Promise<Availability> }>();
+  const rpcEvents: Outage[] = [];
   // Effect4 runPromise preserves these tagged Error objects (p3-0/error-shapes.json).
   // Match the observable tag/fields/message, not Core's concrete class identity.
   const sessionError = (tag: string, sessionID: string, detail: { messageID?: string; inputID?: string } = {}) => {
@@ -50,6 +53,14 @@ export function fakeHost(directory: string, canonical = directory) {
     location: { directory, project: { id: 'fixture-project', directory: canonical, canonical } },
     app: { name: 'opencode', version: '8408fe5178', channel: 'test' },
     options: {}, generationCalls: 0, subscriptions: 0,
+    rpcRoutes, rpcEvents,
+    rpc: { register: async (definition, handlers) => {
+      if (rpcRoutes.has(definition.id)) throw new Error('Duplicate RPC registration');
+      rpcRoutes.set(definition.id, handlers);
+      return { dispose: async () => { rpcRoutes.delete(definition.id); }, events: {
+        emit: async (_name, event) => { rpcEvents.push(structuredClone(event)); },
+      } };
+    } } satisfies OutageRpcHost,
     tools, assertions, hooks, sessions, messageRows, messageFailures, waiting, queuedPrompts: prompts, controlAhead,
     agents: [] as Array<{ id: string }>, rosterCalls: 0, wakes: 0,
     agent: { async list() { host.rosterCalls++; return { location: { directory }, data: host.agents }; } },
