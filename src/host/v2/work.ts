@@ -69,7 +69,10 @@ export function requestMessages(input: readonly unknown[], sessionID: string, ag
 export async function registerWork(context: Context, activation: Activation, state: SAMSPluginState,
   options: { policy?: NoticePolicy } = {}) {
   const policy = options.policy ?? 'allow'; // no production policy input until K2
-  const ownership = startOwnership(state.db!, state.projectPath);
+  const report = (kind: string, error: unknown) => {
+    try { activation.record('work-failed', { owner: activation.owner, kind, error: String(error) }); } catch { /* nonfatal */ }
+  };
+  const ownership = startOwnership(state.db!, state.projectPath, report);
   const history = createHookHistory(context.session, (id, agent) =>
     state.systemInstructionHandler?.getSessionStartFacts(agent ?? 'unknown', id) ?? '', ownership);
   const minimal = new Map<string, NoticeStoreInput>();
@@ -77,9 +80,6 @@ export async function registerWork(context: Context, activation: Activation, sta
   const stagedAdmissions = new Map<string, string>();
   // P3c: fork inheritance settles before SAMS's first write in a forked session.
   const forks = forkSettlement(context, activation, state);
-  const report = (kind: string, error: unknown) => {
-    try { activation.record('work-failed', { owner: activation.owner, kind, error: String(error) }); } catch { /* nonfatal */ }
-  };
   const recordOwnership = (key: string) => {
     try { ownership.record(key); return true; }
     catch (error) { report('start-ownership:save', error); return false; }
@@ -352,15 +352,6 @@ export async function registerWork(context: Context, activation: Activation, sta
       history.markStale(sessionID);
       state.sessionManager.markHistoryRemoval(sessionID);
       await prepare(sessionID);
-    },
-    created: (event: { data: { sessionID: string; parentID?: string; agent?: string; model?: SessionInfo['model'] } }) => {
-      const data = event.data;
-      const { context: existing } = state.sessionManager.getOrCreateSession(state.db!, data.sessionID, state.projectPath);
-      if (data.parentID !== undefined) state.sessionManager.addToSessionTree(data.parentID, data.sessionID, data.agent ?? 'unknown',
-        data.model ? `${data.model.providerID}/${data.model.id}` : 'unknown', state.db!);
-      if (data.agent && (!existing.agent_name || ['primary', 'unknown'].includes(existing.agent_name))) {
-        state.sessionManager.setResolvedAgentName(data.sessionID, data.agent, state.db!);
-      }
     },
     // session.forked carries no row map and is NOT delegation: no created()/session-tree edge.
     // Keyed-only recovery is sound. Unknown carriers defer here to S11 or the first request boundary.

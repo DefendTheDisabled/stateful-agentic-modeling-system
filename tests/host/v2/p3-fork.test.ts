@@ -15,6 +15,7 @@ import { startWorld, text, MODEL } from './p3-start-fixtures.js';
 import { Activation } from '../../../src/host/v2/activation.js';
 import { registerWork } from '../../../src/host/v2/work.js';
 import { registerEvents } from '../../../src/host/v2/events.js';
+import { registerDelegation } from '../../../src/host/v2/delegation.js';
 import { forkCopy } from '../../../src/host/v2/fork.js';
 import { setPending, setStartFit } from './p2-instructions-fixtures.js';
 import { materializeHistory } from '../../../src/host/v2/history.js';
@@ -298,7 +299,8 @@ test('P3-T8 cold resume: a new activation recovers a fork that no earlier activa
     const fork = forkSession(f, 'ses_root');
     await f.activation.cleanup(); // the fork happened while no SAMS activation handled S11 or the event
     const work = await registerWork(f.host, second, f.state);
-    registerEvents(f.host, second, { ...work, manager: f.manager });
+    const delegation = await registerDelegation(f.host, second, f.state);
+    registerEvents(f.host, second, { ...work, manager: f.manager, created: delegation.created });
     expect((await f.admit(fork.child)).notices.map(notice => notice.stored_notice.key)).toEqual([`start-facts:${fork.child}`]);
     const rows = deliveries(f.db, fork.child);
     expect(rows.some(row => row.notice_key === startKey)).toBe(true);

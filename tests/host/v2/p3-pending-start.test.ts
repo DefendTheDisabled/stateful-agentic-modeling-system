@@ -5,6 +5,7 @@ import { SystemInstructionHandler } from '../../../src/plugin/system-instruction
 import { Activation } from '../../../src/host/v2/activation.js';
 import { registerWork } from '../../../src/host/v2/work.js';
 import { registerEvents } from '../../../src/host/v2/events.js';
+import { registerDelegation } from '../../../src/host/v2/delegation.js';
 import { noticeWriter } from '../../../src/host/v2/notices.js';
 import { pendingStartKey, pendingStartStore } from '../../../src/host/v2/pending-start.js';
 import type { PendingStart } from '../../../src/host/v2/pending-start.js';
@@ -32,7 +33,8 @@ async function successor(f: World, prime = true) {
     messageHandler: new MessageHandler({ db: f.db, projectPath: f.host.location.directory, sessionManager: manager,
       embeddingProvider: null, resolvedConfig: config }) };
   const work = await registerWork(f.host, activation, state);
-  const events = registerEvents(f.host, activation, { ...work, manager });
+  const delegation = await registerDelegation(f.host, activation, state);
+  const events = registerEvents(f.host, activation, { ...work, manager, created: delegation.created });
   if (prime) manager.getOrCreateSession(f.db, 'ses_root', f.host.location.directory).context.samsSessionStartupCompleted = true;
   return { activation, manager, events, work };
 }

@@ -7,6 +7,7 @@ import { Activation } from '../../../src/host/v2/activation.js';
 import { capabilities } from '../../../src/host/v2/capabilities.js';
 import { registerWork } from '../../../src/host/v2/work.js';
 import { registerEvents } from '../../../src/host/v2/events.js';
+import { registerDelegation } from '../../../src/host/v2/delegation.js';
 import type { NoticePolicy } from '../../../src/host/v2/notices.js';
 import type { SAMSPluginState } from '../../../src/plugin/index.js';
 import { computeContentHash } from '../../../src/injection/anti-feedback.js';
@@ -40,7 +41,8 @@ export async function startWorld(policy: NoticePolicy = 'allow', options: { stat
   const state = { db, projectPath: host.location.directory, resolvedConfig: config, sessionManager: manager,
     messageHandler: handler, systemInstructionHandler: instructions, host: hostCaps } as unknown as SAMSPluginState;
   const work = await registerWork(host, activation, state, { policy });
-  const events = registerEvents(host, activation, { ...work, manager });
+  const delegation = await registerDelegation(host, activation, state);
+  const events = registerEvents(host, activation, { ...work, manager, created: delegation.created });
   let sequence = 0;
   const add = (sid: string, agent?: string, parentID?: string) => {
     host.sessions.set(sid, { id: sid, ...(agent ? { agent } : {}), ...(parentID ? { parentID } : {}) });
