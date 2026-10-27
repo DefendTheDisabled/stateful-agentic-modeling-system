@@ -23,7 +23,7 @@ function route(owner: string, directory = owner) {
   cleanups.push(r.detach);
   return { ...r, events };
 }
-function tui(directory: string, current: () => Promise<unknown> = async () => ({ location: { directory }, outages: [] })) {
+function tui(directory: string, current: () => Promise<unknown> = async () => ({ location: { directory }, realmID: 'fixture', outages: [] })) {
   const events = new Set<(event: { data: unknown; location?: { directory: string } }) => void>();
   const rpcSubscribers = new Set<(event: { data: unknown; location?: { directory: string } }) => void>();
   const connected = new Set<() => void>();
@@ -169,9 +169,9 @@ test('P6-T1: stale sync cannot resurrect a clear; cleanup suppresses pending wor
   const off = t.attach();
   const event: Outage = { location: { directory: 'a' }, scope: 'realm', episode: '1', selector: 'entered:broker_may_recover' };
   t.emit({ ...event, selector: 'cleared:broker_may_recover' });
-  finish({ location: { directory: 'a' }, outages: [event] }); await tick();
+  finish({ location: { directory: 'a' }, realmID: 'fixture', outages: [event] }); await tick();
   expect(t.toasts).toEqual([TOASTS['cleared:broker_may_recover']]);
-  t.reconnect(); off(); finish({ location: { directory: 'a' }, outages: [event] }); await tick();
+  t.reconnect(); off(); finish({ location: { directory: 'a' }, realmID: 'fixture', outages: [event] }); await tick();
   expect(t.events.size).toBe(0); expect(t.connected.size).toBe(0); expect(t.toasts).toHaveLength(1);
 });
 test('P6-T1 H1: transport subscriber ends on disconnect; host emitter still delivers after reconnect', async () => {
@@ -182,7 +182,7 @@ test('P6-T1 H1: transport subscriber ends on disconnect; host emitter still deli
 });
 test('P6-T1 M1: late Location, navigation and plugin reload resync current availability', async () => {
   let directory = 'a';
-  const t = tui('a', async () => ({ location: { directory }, outages: [
+  const t = tui('a', async () => ({ location: { directory }, realmID: 'fixture', outages: [
     { location: { directory }, scope: 'realm', episode: directory, selector: 'entered:replace_realm' },
   ] }));
   Object.assign(t.context, { location: undefined }); t.attach(); await tick(); expect(t.calls()).toBe(0);
@@ -196,11 +196,24 @@ test('P6-T1 L1/L2: unrelated local event does not discard realm snapshot; missed
   let finish!: (current: Availability) => void;
   const t = tui('a', () => new Promise(resolve => { finish = resolve; })); t.attach();
   t.emit({ location: { directory: 'a' }, scope: 'local', episode: 'local', selector: 'entered:may_self_clear' });
-  finish({ location: { directory: 'a' }, outages: [
-    { location: { directory: 'a' }, scope: 'realm', episode: 'realm', selector: 'entered:broker_may_recover' },
+  finish({ location: { directory: 'a' }, realmID: 'fixture', outages: [
+    { location: { directory: 'a' }, scope: 'realm', episode: 'fixture:realm', selector: 'entered:broker_may_recover' },
   ] }); await tick(); expect(t.toasts).toHaveLength(2);
-  t.disconnect(); t.reconnect(); finish({ location: { directory: 'a' }, outages: [] }); await tick();
+  t.disconnect(); t.reconnect(); finish({ location: { directory: 'a' }, realmID: 'fixture', outages: [] }); await tick();
   expect(t.toasts.at(-1)).toBe(TOASTS['cleared:broker_may_recover']);
+});
+test('P6-T1 N1: a new realm or local-owner reload is not proof of broker recovery', async () => {
+  let current: Availability = { location: { directory: 'a' }, realmID: 'old', outages: [
+    { location: { directory: 'a' }, scope: 'realm', episode: 'old:1', selector: 'entered:broker_may_recover' },
+    { location: { directory: 'a' }, scope: 'local', episode: 'old:local:1', selector: 'entered:broker_may_recover' },
+  ] };
+  const t = tui('a', async () => current); t.attach(); await tick(); expect(t.toasts).toHaveLength(2);
+  // Same realm, but a local owner's empty map still does not establish recovery.
+  current = { location: { directory: 'a' }, realmID: 'old', outages: [current.outages[0]] };
+  t.updated(); await tick();
+  expect(t.toasts).toHaveLength(2);
+  current = { location: { directory: 'a' }, realmID: 'new', outages: [] };
+  t.reconnect(); await tick(); expect(t.toasts).toHaveLength(2);
 });
 test('P6-T1: real setup attaches before initialization and Cleanup removes RPC and router routes', async () => {
   const root = createIsolatedTestDir('cp107-p6-setup'), project = join(root, 'project'), config = join(root, 'config');
