@@ -15,9 +15,11 @@ type Watcher = { watcher: { on(event: string, listener: () => void): unknown } |
 type Facts = { activation: Activation; owner: string; state: SAMSPluginState;
   watcher: Watcher | null; changes: number; readyAtSetup: boolean;
   routeAtSetup: Activation['readinessRoute']; earnedRoute: Activation['readinessRoute']; invalidPublication: boolean };
+type PeerReadiness = { activation: Activation; ready: boolean; earnedRoute: Activation['readinessRoute'] };
 type Shared = { facts: Map<Activation, Facts>; slots: ReadonlyArray<readonly [symbol, unknown]>;
   readiness: unknown; roots: Map<string, boolean>; initial?: Map<string, Activation>;
-  readinessInitial?: Map<string, Activation> };
+  readinessInitial?: Map<string, Activation>; readinessStage?: string;
+  readinessLast?: Map<string, PeerReadiness>; readinessBefore?: Map<string, PeerReadiness> };
 const FACTS = Symbol.for('dtd.sams.v2.cotenancy.facts');
 const SLOTS = ['dtd.sams.embedding-health.v1', 'dtd.sams.embedding-realm-guard.v1',
   'dtd.sams.single-flight-registry', 'dtd.sams.v2.settlement.v1', 'dtd.sams.v2.outage-router.v1'];
@@ -157,6 +159,14 @@ export function registerCotenancyProbe(activation: Activation, state: SAMSPlugin
     const facts = [...first.facts.values()];
     const live = facts.filter(fact => fact.activation.admitting);
     if (stage === 'activated') first.readinessInitial ??= new Map(live.map(fact => [fact.state.projectPath, fact.activation]));
+    // Save values, not just mutable activation references. All owner callbacks for a
+    // stage compare against the last observation of the preceding stage.
+    if (first.readinessStage !== stage) {
+      first.readinessBefore = first.readinessLast;
+      first.readinessStage = stage;
+    }
+    first.readinessLast = new Map(live.map(fact => [fact.state.projectPath,
+      { activation: fact.activation, ready: fact.activation.ready, earnedRoute: fact.earnedRoute }]));
     // Probe registration follows initialization and precedes the first request.
     // A ready initializer is a defect even if a later real turn also earns route 2.
     const premature = facts.some(fact => fact.readyAtSetup || fact.routeAtSetup !== null || fact.invalidPublication);
@@ -167,8 +177,9 @@ export function registerCotenancyProbe(activation: Activation, state: SAMSPlugin
     if (stage.startsWith('reload-') && first.readinessInitial?.size === 2) {
       const bRoot = [...first.readinessInitial.keys()].sort()[1];
       const b = live.filter(fact => fact.state.projectPath === bRoot);
-      peerChanged = b.length !== 1 || b[0].activation !== first.readinessInitial.get(bRoot)
-        || !b[0].activation.ready || b[0].earnedRoute === null;
+      const before = first.readinessBefore?.get(bRoot);
+      peerChanged = b.length !== 1 || !!before && (b[0].activation !== before.activation
+        || b[0].activation.ready !== before.ready || b[0].earnedRoute !== before.earnedRoute);
     }
     // Cleanup clears its own ready bit. Retain its earlier guarded-route witness,
     // but never let that witness excuse a live peer losing readiness on A's reload.
