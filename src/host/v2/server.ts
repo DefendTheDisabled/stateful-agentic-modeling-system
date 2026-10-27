@@ -15,6 +15,7 @@ import { acquireConfiguredRoster } from './roster.js';
 import { registerDelegation } from './delegation.js';
 import { registerTemplates } from './templates.js';
 import { registerCompaction } from './compaction.js';
+import { registerOutage } from './outage.js';
 
 export interface SetupOptions {
   environment?: NodeJS.ProcessEnv;
@@ -33,6 +34,7 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     // P1-W2 observes actual cache sharing in both packet layouts. Until that observation,
     // cache close follows the module's ordinary scope; no realm reset is introduced here.
     host.releaseTargetCache = closeCachedTargetDbs;
+    await registerOutage(context, activation);
     const state = initializePlugin({ projectPath: paths.project, environment: paths.environment,
       embeddingProvider: options.embeddingProvider, host,
       acquireConfiguredRoster: () => acquireConfiguredRoster(context, 2000, activation.abort.signal) });

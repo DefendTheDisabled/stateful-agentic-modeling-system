@@ -158,6 +158,7 @@ declare module '@sams/opencode-v2' {
     | EventEnvelope<'session.revert.committed', { sessionID: string; to: string }>
     | EventEnvelope<'session.forked', { sessionID: string; parentID: string; boundary: ForkBoundary; [key: string]: unknown }>;
   export interface Context {
+    readonly rpc: import('../rpc.js').OutageRpcHost;
     readonly location: Location;
     readonly app: { name: string; version: string; channel: string };
     readonly options: Record<string, unknown>;

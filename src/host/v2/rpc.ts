@@ -1,0 +1,60 @@
+import type { LocationRef } from '@sams/opencode-v2';
+
+/** C14: JSON-only portable Rpc definition. Rpc.define at 8408 is an identity
+ * function for definitions without errors; keeping the literal avoids a host
+ * runtime import in the v1/test graph. Each packet half imports its own copy. */
+export const TOASTS = Object.freeze({
+  'entered:replace_realm': Object.freeze({
+    title: 'SAMS: semantic embeddings unavailable',
+    message: 'Semantic embeddings are unavailable in the shared OpenCode service. Keyword/FTS retrieval remains available. Restart the shared service to recover; reopening this window is not enough.',
+    variant: 'warning', duration: 16000,
+  } as const),
+  'entered:may_self_clear': Object.freeze({
+    title: 'SAMS: semantic embeddings unavailable',
+    message: 'An embedding operation has not settled in the shared OpenCode service. Semantic embeddings are unavailable; keyword/FTS retrieval remains available. This may clear when the operation settles.',
+    variant: 'warning', duration: 16000,
+  } as const),
+  'entered:broker_may_recover': Object.freeze({
+    title: 'SAMS: semantic embeddings unavailable',
+    message: 'The separate embedding service is not returning results. Semantic embeddings are unavailable; keyword/FTS retrieval remains available. This may clear when the embedding service returns.',
+    variant: 'warning', duration: 16000,
+  } as const),
+  'escalated:replace_realm': Object.freeze({
+    title: 'SAMS: embedding fault is now terminal',
+    message: 'The embedding fault in the shared OpenCode service is now terminal and will not clear on its own. Restart the shared service to recover; reopening this window is not enough. Keyword/FTS retrieval remains available.',
+    variant: 'warning', duration: 16000,
+  } as const),
+  'cleared:broker_may_recover': Object.freeze({
+    title: 'SAMS: semantic embeddings restored',
+    message: 'The separate embedding service is returning results again. Semantic embeddings are available in the shared OpenCode service.',
+    variant: 'info', duration: 8000,
+  } as const),
+});
+export type OutageSelector = keyof typeof TOASTS;
+export interface Outage {
+  readonly location: LocationRef;
+  readonly scope: 'realm' | 'local';
+  readonly sessionID?: string;
+  readonly episode: string;
+  readonly selector: OutageSelector;
+}
+export interface Availability { readonly location: LocationRef; readonly realmID: string; readonly outages: readonly Outage[] }
+const location = { type: 'object', properties: { directory: { type: 'string' }, workspaceID: { type: 'string' } },
+  required: ['directory'], additionalProperties: false } as const;
+const outage = { type: 'object', properties: { location, scope: { enum: ['realm', 'local'] },
+  sessionID: { type: 'string' }, episode: { type: 'string' }, selector: { enum: Object.keys(TOASTS) } },
+  required: ['location', 'scope', 'episode', 'selector'], additionalProperties: false } as const;
+export const rpc = { id: 'sams', methods: { currentAvailability: {
+  input: { type: 'object', properties: {}, additionalProperties: false },
+  output: { type: 'object', properties: { location, realmID: { type: 'string' }, outages: { type: 'array', items: outage } },
+    required: ['location', 'realmID', 'outages'], additionalProperties: false },
+} }, events: { outage: { schema: outage } } } as const;
+export default rpc;
+
+export interface OutageRpcHost {
+  register(definition: typeof rpc, handlers: { currentAvailability(input: unknown): Promise<Availability> }):
+    Promise<{ dispose(): Promise<void>; events: { emit(name: 'outage', data: Outage): Promise<void> } }>;
+}
+export function sameLocation(a: LocationRef | undefined, b: LocationRef | undefined): boolean {
+  return !!a && !!b && a.directory === b.directory && a.workspaceID === b.workspaceID;
+}
