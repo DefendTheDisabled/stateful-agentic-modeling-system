@@ -135,6 +135,7 @@ h4Test('H4 actual manifest callbacks cover A/B/replacement/disposal; readiness s
   expect(b.activation).toBe(bOwner); expect(b.state.fileWatcher).toBe(bWatcher);
   const reloaded = await sample('reload-1');
   for (const item of ['identity', 'locks', 'singleton', 'resources']) expect(reloaded[item].map(r => r.value)).toEqual(['PASS','PASS','PASS']);
+  expect(reloaded.readiness.map(r => r.value)).toEqual(['UNESTABLISHED','UNESTABLISHED','UNESTABLISHED']);
   await b.activation.cleanup(); const changedB = await activate(f, join(f.root, 'project-b'));
   receipt('B-owner-replaced-on-A-walk', 'identity', false, await check('identity', changedB.activation, 'reload-2'));
   await changedB.activation.cleanup();
@@ -187,6 +188,50 @@ h4Test('H4 locks broken variant: release residual backup/file leases at Cleanup'
   releaseSingleFlightOwner(a.activation.owner);
   receipt('release-all-including-residual', 'locks', false, await check('locks', a.activation, 'disposed'));
   gate.resolve(); await wait(() => a.activation.disposed);
+});
+
+h4Test('H4 readiness snapshot: never-ready peer unchanged by A reload stays UNESTABLISHED', async () => {
+  const f = fixture('cp107-h4-never-ready');
+  const a = await activate(f, f.directory), b = await activate(f, join(f.root, 'project-b'));
+  expect((await sample('activated')).readiness.map(row => row.value)).toEqual(['UNESTABLISHED','UNESTABLISHED']);
+  await a.activation.cleanup();
+  const replacement = await activate(f, f.directory);
+  expect(b.activation.ready).toBe(false);
+  expect((await sample('reload-1')).readiness.map(row => row.value)).toEqual(['UNESTABLISHED','UNESTABLISHED','UNESTABLISHED']);
+  const rows = readFileSync(join(f.root, 'cp107-h4/observations.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  const observation = rows.findLast(row => row.event === 'readiness-observed');
+  expect(observation.peerChanged).toBe(false);
+  expect(observation.reason).toBe('Missing two-location baseline or successful adopted admission/shaping publication for an activation');
+  expect(replacement.activation.ready).toBe(false);
+});
+
+h4Test('H4 readiness snapshot: ready peer cleared by A reload FAILs', async () => {
+  const f = fixture('cp107-h4-ready-lost');
+  const a = await activate(f, f.directory), b = await activate(f, join(f.root, 'project-b'));
+  await authorityTurn(a); await authorityTurn(b); await sample('activated');
+  await a.activation.cleanup(); const replacement = await activate(f, f.directory); await authorityTurn(replacement);
+  b.activation.ready = false; // Broken A reload: the peer loses its real ready bit.
+  expect(await check('readiness', replacement.activation, 'reload-1')).toBe(false);
+  const rows = readFileSync(join(f.root, 'cp107-h4/observations.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  expect(rows.findLast(row => row.event === 'readiness-observed').peerChanged).toBe(true);
+});
+
+h4Test('H4 readiness snapshot: ready peer unchanged by A reload PASSes', async () => {
+  const f = fixture('cp107-h4-ready-unchanged');
+  const a = await activate(f, f.directory), b = await activate(f, join(f.root, 'project-b'));
+  await authorityTurn(a); await authorityTurn(b); await sample('activated');
+  await a.activation.cleanup(); const replacement = await activate(f, f.directory); await authorityTurn(replacement);
+  expect((await sample('reload-1')).readiness.map(row => row.value)).toEqual(['PASS','PASS','PASS']);
+});
+
+h4Test('H4 readiness snapshot: a changed earned route FAILs even when the peer stays ready', async () => {
+  const f = fixture('cp107-h4-route-changed');
+  const a = await activate(f, f.directory), b = await activate(f, join(f.root, 'project-b'));
+  await authorityTurn(a); await authorityTurn(b); await sample('activated');
+  await a.activation.cleanup(); const replacement = await activate(f, f.directory); await authorityTurn(replacement);
+  await admissionTurn(b); // A different, correctly earned route is still a peer change.
+  expect(b.activation.ready).toBe(true);
+  expect(await check('readiness', replacement.activation, 'reload-1')).toBe(false);
 });
 
 h4Test('H4 readiness: route 2 survives A reload and detects a live B losing readiness', async () => {
