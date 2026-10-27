@@ -180,6 +180,26 @@ test('P6-T1 H1: transport subscriber ends on disconnect; host emitter still deli
   t.emit({ location: { directory: 'a' }, scope: 'realm', episode: 'new', selector: 'entered:replace_realm' });
   expect(t.toasts).toEqual([TOASTS['entered:replace_realm']]);
 });
+test('P6-1: reverse availability responses cannot reopen an already-cleared outage', async () => {
+  const opening: Availability = { location: { directory: 'a' }, realmID: 'ordered', outages: [
+    { location: { directory: 'a' }, scope: 'realm', episode: 'ordered:1', selector: 'entered:broker_may_recover' },
+  ] };
+  let resolveOlder!: (value: Availability) => void, resolveNewer!: (value: Availability) => void;
+  const older = new Promise<Availability>(resolve => { resolveOlder = resolve; });
+  const newer = new Promise<Availability>(resolve => { resolveNewer = resolve; });
+  let request = 0;
+  const t = tui('a', () => ++request === 1 ? Promise.resolve(opening) : request === 2 ? older : newer);
+  t.attach(); await tick(); await tick();
+  expect(t.toasts).toEqual([TOASTS['entered:broker_may_recover']]);
+  t.reconnect(); t.updated();
+  expect(t.calls()).toBe(3);
+  // No live events intervene: per-key revisions cannot mask the request-order guard.
+  resolveNewer({ location: { directory: 'a' }, realmID: 'ordered', outages: [] });
+  await tick(); await tick();
+  expect(t.toasts).toEqual([TOASTS['entered:broker_may_recover'], TOASTS['cleared:broker_may_recover']]);
+  resolveOlder(opening); await tick(); await tick();
+  expect(t.toasts).toEqual([TOASTS['entered:broker_may_recover'], TOASTS['cleared:broker_may_recover']]);
+});
 test('P6-T1 M1: late Location, navigation and plugin reload resync current availability', async () => {
   let directory = 'a';
   const t = tui('a', async () => ({ location: { directory }, realmID: 'fixture', outages: [

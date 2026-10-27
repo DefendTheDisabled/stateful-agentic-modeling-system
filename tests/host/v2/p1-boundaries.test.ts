@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from 'bun:test';
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { constants } from 'node:os';
@@ -7,7 +7,7 @@ import { setup } from '../../../src/host/v2/server.js';
 import { Activation } from '../../../src/host/v2/activation.js';
 import * as caps from '../../../src/host/v2/capabilities.js';
 import * as connections from '../../../src/core/database.js';
-import { installTemplates } from '../../../src/plugin/installer.js';
+import { installTemplates, resolveOpenCodeConfigDir } from '../../../src/plugin/installer.js';
 import { validateEmbeddingHealthSingleton } from '../../../src/core/embedding-health.js';
 import { getEmbeddingRealmGuard } from '../../../src/write/embedding-process-guard.js';
 import { tryAcquireSingleFlight } from '../../../src/core/single-flight-registry.js';
@@ -49,8 +49,15 @@ function prohibited(config: string): string[] {
 }
 
 test('P1-T13 four cases: missing/backfilled settings, debug, restored real installer [control: restored-installer]', async () => {
-  for (const mode of ['missing', 'backfill', 'debug', 'restored-installer'] as const) {
-    const f = fixture(`cp107-boundary-${mode}`, mode === 'debug');
+  for (const resolution of ['xdg', 'fallback'] as const) for (const mode of ['missing', 'backfill', 'debug', 'restored-installer'] as const) {
+    const f = fixture(`cp107-boundary-${resolution}-${mode}`, mode === 'debug');
+    const environment: NodeJS.ProcessEnv = { ...f.environment, APPDATA: join(f.root, 'roaming') };
+    if (resolution === 'xdg') environment.XDG_CONFIG_HOME = join(f.root, 'xdg');
+    else delete environment.XDG_CONFIG_HOME;
+    const installerConfig = resolveOpenCodeConfigDir(environment);
+    expect(installerConfig).not.toBe(f.config);
+    mkdirSync(installerConfig, { recursive: true });
+    writeFileSync(join(installerConfig, 'opencode.json'), '{"cp107":"host-config-sentinel"}');
     writeFileSync(join(f.config, 'opencode.json'), '{"cp107":"host-config-sentinel"}');
     if (mode === 'backfill') writeFileSync(join(f.config, 'sams.json'), '{"backup_enabled":false}');
     const original = caps.capabilities;
@@ -58,11 +65,12 @@ test('P1-T13 four cases: missing/backfilled settings, debug, restored real insta
       const host = original(a, configure); host.installTemplates = () => { installTemplates(f.config); }; return host;
     }) : null;
     try {
-      const cleanup = await setup(fakeHost(f.directory), { environment: f.environment, embeddingProvider: null });
+      const cleanup = await setup(fakeHost(f.directory), { environment, embeddingProvider: null });
       cleanups.push(cleanup); await cleanup();
       expect(existsSync(join(f.config, 'sams.json'))).toBe(true);
       if (mode === 'backfill') expect(Object.keys(JSON.parse(readFileSync(join(f.config, 'sams.json'), 'utf8'))).length).toBeGreaterThan(1);
       expect(prohibited(f.config).length > 0).toBe(mode === 'restored-installer');
+      expect(prohibited(installerConfig)).toEqual([]);
       expect(existsSync(join(f.config, 'logs/sams/v2/lifecycle.jsonl'))).toBe(mode === 'debug');
     } finally { restore?.mockRestore(); }
   }

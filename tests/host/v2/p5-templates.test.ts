@@ -5,7 +5,7 @@ import matter from 'gray-matter';
 import { Activation } from '../../../src/host/v2/activation.js';
 import { applyAgentTemplate, migrateAgentTemplate, registerTemplates } from '../../../src/host/v2/templates.js';
 import { setup } from '../../../src/host/v2/server.js';
-import { getTemplatesDir } from '../../../src/plugin/installer.js';
+import { getTemplatesDir, resolveOpenCodeConfigDir } from '../../../src/plugin/installer.js';
 import { createIsolatedTestDir } from '../../fixtures/isolation-paths.js';
 import { buildCurrentIsolatedChildEnvironment } from '../../isolation/harness.js';
 import { fakeHost } from './fake-host.js';
@@ -107,19 +107,31 @@ test('P5 template disposer rejections are contained in activation diagnostics', 
 });
 
 test('P5-T4 real setup/registration writes no host config or deployed artifacts; disposal withdraws transforms', async () => {
-  const root = createIsolatedTestDir('cp107-p5-template-boundary'), project = join(root, 'project'), config = join(root, 'selected-config');
-  mkdirSync(project, { recursive: true }); mkdirSync(config, { recursive: true });
-  writeFileSync(join(project, 'sams.json'), JSON.stringify({ federation_root: false }));
-  writeFileSync(join(config, 'opencode.json'), '{"sentinel":"unchanged"}\n');
-  const host = fakeHost(project);
-  const cleanup = await setup(host, { embeddingProvider: null, environment: {
-    ...buildCurrentIsolatedChildEnvironment(), HOME: root, OPENCODE_CONFIG_DIR: config,
-  } });
-  cleanups.push(cleanup);
-  expect(host.registeredAgents.has('state-manager')).toBe(true); expect(host.registeredSkills.size).toBe(6);
-  expect(readFileSync(join(config, 'opencode.json'), 'utf8')).toBe('{"sentinel":"unchanged"}\n');
-  const prohibited = readdirSync(config).filter(name => !['opencode.json', 'sams.json', 'logs'].includes(name));
-  expect(prohibited).toEqual([]);
-  for (const name of ['agent', 'agents', 'skill', 'skills', 'plugin', 'plugins']) expect(existsSync(join(config, name))).toBe(false);
-  await cleanup(); expect(host.registeredAgents.size).toBe(0); expect(host.registeredSkills.size).toBe(0);
+  for (const resolution of ['xdg', 'fallback'] as const) {
+    const root = createIsolatedTestDir(`cp107-p5-template-boundary-${resolution}`), project = join(root, 'project'), config = join(root, 'selected-config');
+    const environment: NodeJS.ProcessEnv = {
+      ...buildCurrentIsolatedChildEnvironment(), HOME: root, APPDATA: join(root, 'roaming'), OPENCODE_CONFIG_DIR: config,
+    };
+    if (resolution === 'xdg') environment.XDG_CONFIG_HOME = join(root, 'xdg');
+    else delete environment.XDG_CONFIG_HOME;
+    const installerConfig = resolveOpenCodeConfigDir(environment);
+    expect(installerConfig).not.toBe(config);
+    mkdirSync(project, { recursive: true });
+    for (const dir of [config, installerConfig]) {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'opencode.json'), '{"sentinel":"unchanged"}\n');
+    }
+    writeFileSync(join(project, 'sams.json'), JSON.stringify({ federation_root: false }));
+    const host = fakeHost(project);
+    const cleanup = await setup(host, { embeddingProvider: null, environment });
+    cleanups.push(cleanup);
+    expect(host.registeredAgents.has('state-manager')).toBe(true); expect(host.registeredSkills.size).toBe(6);
+    for (const dir of [config, installerConfig]) {
+      expect(readFileSync(join(dir, 'opencode.json'), 'utf8')).toBe('{"sentinel":"unchanged"}\n');
+      const prohibited = readdirSync(dir).filter(name => !['opencode.json', 'sams.json', 'logs'].includes(name));
+      expect(prohibited).toEqual([]);
+      for (const name of ['agent', 'agents', 'skill', 'skills', 'plugin', 'plugins']) expect(existsSync(join(dir, name))).toBe(false);
+    }
+    await cleanup(); expect(host.registeredAgents.size).toBe(0); expect(host.registeredSkills.size).toBe(0);
+  }
 });
