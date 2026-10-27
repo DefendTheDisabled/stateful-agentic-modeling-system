@@ -11,6 +11,8 @@ import { fakeHost } from './fake-host.js';
 import { registerShaping } from '../../../src/host/v2/shaping.js';
 import { startWorld } from './p3-start-fixtures.js';
 import { SAMS_WRITE_TOOLS } from '../../../src/constants.js';
+import { setup } from '../../../src/host/v2/server.js';
+import { buildCurrentIsolatedChildEnvironment } from '../../isolation/harness.js';
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -33,6 +35,8 @@ function event(kind: SessionCompactionSummary['kind'] = 'initial'): SessionCompa
 }
 
 test('K1 drift: every copied prompt equals the v1 shipping template literal, not stale prompt Markdown', () => {
+  const names = [...source().matchAll(/\bconst ([A-Z_]+_COMPACTION_PROMPT) = `/g)].map(match => match[1]);
+  expect(Object.keys(prompts).sort()).toEqual(names.sort());
   for (const [name, text] of Object.entries(prompts)) {
     const match = source().match(new RegExp('const ' + name + ' = `([\\s\\S]*?)`;'));
     expect(match, name).not.toBeNull(); expect(text, name).toBe(match![1]);
@@ -82,6 +86,25 @@ test('K1 kind: initial/update use v1 text, text acceptance and no inherited nudg
   }
 });
 
+test('K1 checkout fallback: use the current checkout root, never the main canonical checkout', async () => {
+  const root = fixture(), checkout = fixture(undefined, true), canonical = fixture('adopted');
+  const host = fakeHost(root), activation = new Activation(root, () => {}); cleanups.push(activation.cleanup);
+  await registerCompaction({ ...host, location: { ...host.location,
+    project: { ...host.location.project, directory: checkout, canonical } } }, activation);
+  const request = event(); await host.dispatch('compaction', request);
+  expect(request.summary!.instruction).toBe(prompts.STANDARD_ACF_COMPACTION_PROMPT);
+});
+
+test('K1 disposal rejection is contained in activation diagnostics', async () => {
+  const root = fixture(), host = fakeHost(root), records: string[] = [];
+  const activation = new Activation(root, type => { records.push(type); });
+  const hook = host.session.hook.bind(host.session);
+  host.session.hook = async (name, callback) => { const registration = await hook(name, callback);
+    return { async dispose() { await registration.dispose(); throw new Error('expected fixture rejection'); } }; };
+  await registerCompaction(host, activation); await activation.cleanup(); await Bun.sleep(0);
+  expect(records).toContain('compaction-dispose-failed'); expect(host.hooks.get('compaction')?.length ?? 0).toBe(0);
+});
+
 test('K1 untouched: native-provider, ordinary project, disposed activation and later plugin composition', async () => {
   const root = fixture(), host = fakeHost(root), activation = new Activation(root, () => {});
   cleanups.push(activation.cleanup); await registerCompaction(host, activation);
@@ -115,6 +138,20 @@ test('P5-T5 integrated: native hook shaping + K1 selection, then event-first pos
   const prepared = await w.prepare(); expect(prepared.tail).toEqual([]);
   expect(w.starts().length).toBe(before + 1);
   expect(w.db.query('SELECT count(*) AS n FROM state_entries').get()).toEqual({ n: 1 }); // no automatic summary forwarding
+});
+
+test('P5-T5 server wiring: real setup registers both shaping and the K1 policy', async () => {
+  const root = fixture(), project = join(root, 'project'), config = join(root, 'config');
+  mkdirSync(project); mkdirSync(config); writeFileSync(join(project, 'sams.json'), JSON.stringify({ federation_root: false }));
+  const host = fakeHost(project); host.agents = [{ id: 'ordinary-agent' }];
+  host.sessions.set('ses_k1', { id: 'ses_k1', agent: 'ordinary-agent' });
+  const cleanup = await setup(host, { embeddingProvider: null,
+    environment: { ...buildCurrentIsolatedChildEnvironment(), HOME: root, OPENCODE_CONFIG_DIR: config },
+    observe(_activation, state) { state.db!.exec("UPDATE project_meta SET value = 'adopted' WHERE key = 'migration_status'"); } });
+  cleanups.push(cleanup);
+  const request = event(); await host.dispatch('compaction', request);
+  expect(request.system).toHaveLength(1);
+  expect(request.summary).toEqual({ kind: 'initial', instruction: prompts.SAMS_ACF_COMPACTION_PROMPT, accept: 'text' });
 });
 
 test('K1 consumed blocks: no summary parser or automatic state-forwarding is added to the v1-only mechanism', () => {

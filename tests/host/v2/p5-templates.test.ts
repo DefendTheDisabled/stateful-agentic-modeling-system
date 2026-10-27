@@ -20,6 +20,24 @@ async function registered() {
   return { host, activation, agent: host.registeredAgents.get('state-manager')! };
 }
 
+test('P5-T1 canonical frontmatter stays within the deliberately consumed migration subset', () => {
+  const withinSubset = (data: Record<string, unknown>) => {
+    const allowed = ['description', 'mode', 'model', 'variant', 'temperature', 'top_p', 'options', 'permission', 'hidden', 'steps', 'color'];
+    if (Object.keys(data).some(key => !allowed.includes(key))) return false;
+    const permissions = data.permission;
+    return typeof permissions === 'object' && permissions !== null && !Array.isArray(permissions)
+      && Object.values(permissions).every(rule => typeof rule === 'string' ? ['allow', 'ask', 'deny'].includes(rule)
+        : typeof rule === 'object' && rule !== null && !Array.isArray(rule)
+          && Object.entries(rule).every(([resource, effect]) => !/^(?:~|\$HOME)(?:[/\\]|$)/.test(resource)
+            && ['allow', 'ask', 'deny'].includes(String(effect))));
+  };
+  const data = matter(template()).data;
+  expect(withinSubset(data)).toBe(true);
+  expect(withinSubset({ ...data, permission: 'deny' })).toBe(false);
+  expect(withinSubset({ ...data, tools: { edit: false } })).toBe(false);
+  expect(withinSubset({ ...data, permission: { read: { '$HOME/private/**': 'deny' } } })).toBe(false);
+});
+
 test('P5-T1 runtime: canonical body, model ref, request and appended Ruleset preserve Info.default', async () => {
   const { host, agent } = await registered();
   expect((await host.agent.list()).data).toContainEqual(agent);
@@ -73,6 +91,19 @@ test('P5-T3 duplicate IDs use the native Map add semantics; native post-config p
   await host.skill.transform(editor => editor.add({ id: 'sams-state-update', name: 'override', path: '/fixture/SKILL.md', content: 'override' }));
   expect((await host.skill.list()).data.filter(item => item.id === 'sams-state-update')).toHaveLength(1);
   expect(host.registeredSkills.get('sams-state-update')!.content).toBe('override');
+});
+
+test('P5 template disposer rejections are contained in activation diagnostics', async () => {
+  const host = fakeHost('/p5-disposal-fixture'), records: string[] = [];
+  const activation = new Activation('p5', type => { records.push(type); });
+  for (const domain of [host.agent, host.skill]) {
+    const transform = domain.transform.bind(domain);
+    domain.transform = async (callback: any) => { const registration = await transform(callback);
+      return { async dispose() { await registration.dispose(); throw new Error('expected fixture rejection'); } }; };
+  }
+  await registerTemplates(host, activation); await activation.cleanup(); await Bun.sleep(0);
+  expect(records).toContain('agent-template-dispose-failed'); expect(records).toContain('skill-template-dispose-failed');
+  expect(host.registeredAgents.size).toBe(0); expect(host.registeredSkills.size).toBe(0);
 });
 
 test('P5-T4 real setup/registration writes no host config or deployed artifacts; disposal withdraws transforms', async () => {
