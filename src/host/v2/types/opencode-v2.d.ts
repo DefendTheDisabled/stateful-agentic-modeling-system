@@ -26,6 +26,17 @@ declare module '@sams/opencode-v2' {
   export interface Location { directory: string; workspaceID?: string; project: { id: string; directory: string; canonical: string } }
   export interface AgentListOutput { readonly location: { readonly directory: string }; readonly data: ReadonlyArray<{ readonly id: string }> }
   export interface ModelRef { readonly providerID: string; readonly id: string; readonly variant?: string }
+  /** P5: plugin/promise/{agent,skill}.ts and schema/{agent,skill}.ts at the pinned Core. */
+  export interface PermissionRule { action: string; resource: string; effect: 'allow' | 'ask' | 'deny' }
+  export interface AgentInfo {
+    id: string; name: string; model?: ModelRef; system?: string; description?: string;
+    mode: 'primary' | 'subagent' | 'all'; hidden: boolean; color?: string; steps?: number;
+    request: { settings: Record<string, unknown>; headers: Record<string, string>; body: Record<string, unknown> };
+    permissions: PermissionRule[]; modelProfiles?: Array<{ alias: string; model: ModelRef }>;
+  }
+  export interface SkillInfo { id: string; name: string; description?: string; path: string; content: string }
+  export interface AgentEditor { update(id: string, update: (agent: AgentInfo) => void): void }
+  export interface SkillEditor { add(skill: SkillInfo): void }
   export interface LocationRef { readonly directory: string; readonly workspaceID?: string }
   export type ForkBoundary = { readonly type: 'before' | 'through'; readonly messageID: string };
   /** Consumed Session.Info subset; Promise get returns the encoded Info, with no envelope. */
@@ -156,7 +167,9 @@ declare module '@sams/opencode-v2' {
       hook: (name: 'execute.after', callback: (event: ToolAfter) => void | Promise<void>) => Promise<Registration>;
     };
     readonly permission: { assert: (input: PermissionInput) => Promise<void> };
-    readonly agent: { list: () => Promise<AgentListOutput> };
+    readonly agent: { list: () => Promise<AgentListOutput>;
+      transform: (callback: (editor: AgentEditor) => void) => Promise<Registration> };
+    readonly skill: { transform: (callback: (editor: SkillEditor) => void) => Promise<Registration> };
     readonly session: {
       get: (input: { sessionID: string }) => Promise<SessionInfo>;
       messages?: (input: MessagesInput) => Promise<ReadonlyArray<EncodedSessionMessage>>;
