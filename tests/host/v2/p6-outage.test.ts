@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from 'bun:test';
+import { afterEach, beforeEach, expect, test, spyOn } from 'bun:test';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { FROZEN_TOAST_PAYLOADS as V1, enterUnavailable, clearUnavailable, resetEmbeddingHealthForTests,
@@ -11,6 +11,7 @@ import { setup } from '../../../src/host/v2/server.js';
 import { fakeHost } from './fake-host.js';
 import { createIsolatedTestDir } from '../../fixtures/isolation-paths.js';
 import { buildCurrentIsolatedChildEnvironment } from '../../isolation/harness.js';
+import * as plugin from '../../../src/plugin/index.js';
 
 const cleanups: Array<() => void | Promise<void>> = [];
 beforeEach(() => { resetEmbeddingHealthForTests(); });
@@ -24,21 +25,28 @@ function route(owner: string, directory = owner) {
 }
 function tui(directory: string, current: () => Promise<unknown> = async () => ({ location: { directory }, outages: [] })) {
   const events = new Set<(event: { data: unknown; location?: { directory: string } }) => void>();
+  const rpcSubscribers = new Set<(event: { data: unknown; location?: { directory: string } }) => void>();
   const connected = new Set<() => void>();
+  const updated = new Set<() => void>();
   const toasts: Array<(typeof TOASTS)[keyof typeof TOASTS]> = [];
-  const state = { shown: {} as Record<string, string> };
+  const state = { shown: {} as Record<string, Outage> };
   let calls = 0;
   const context: TuiContext = { location: { directory }, client: { rpc: definition => {
     expect(definition).toBe(rpc);
     return { currentAvailability: async (_input, options) => { expect(options.location).toEqual(context.location!); calls++; return current(); },
-      events: { on: (_name, fn) => { events.add(fn); return () => { events.delete(fn); }; } } };
-  } }, data: { on: (_type, fn) => { connected.add(fn); return () => { connected.delete(fn); }; } },
+      events: { on: (_name, fn) => { rpcSubscribers.add(fn); return () => { rpcSubscribers.delete(fn); }; } } };
+  } }, data: { on: ((type: string, fn: (...args: any[]) => void) => {
+    const set = type === 'rpc.sams.outage' ? events : type === 'plugin.updated' ? updated : connected;
+    set.add(fn); return () => { set.delete(fn); };
+  }) as TuiContext['data']['on'] },
     storage: { memory: <T extends object>(_key: string, _options: { initial: T }) =>
       [state as unknown as T, (mutation: (draft: T) => void) => mutation(state as unknown as T)] as const },
     ui: { toast: { show: toast => { toasts.push(toast); } }, router: { current: () => ({ type: 'session', sessionID: 'session-a' }) } } };
   const attach = () => { const off = setupTui(context); cleanups.push(off); return off; };
   return { context, toasts, events, connected, attach, calls: () => calls,
-    emit(data: unknown, location = { directory }) { for (const fn of events) fn({ data, location }); },
+    emit(data: unknown, location = { directory }) { for (const fn of [...events, ...rpcSubscribers]) fn({ data, location }); },
+    disconnect() { rpcSubscribers.clear(); },
+    updated() { for (const fn of updated) fn(); },
     reconnect() { for (const fn of connected) fn(); } };
 }
 
@@ -166,22 +174,78 @@ test('P6-T1: stale sync cannot resurrect a clear; cleanup suppresses pending wor
   t.reconnect(); off(); finish({ location: { directory: 'a' }, outages: [event] }); await tick();
   expect(t.events.size).toBe(0); expect(t.connected.size).toBe(0); expect(t.toasts).toHaveLength(1);
 });
+test('P6-T1 H1: transport subscriber ends on disconnect; host emitter still delivers after reconnect', async () => {
+  const t = tui('a'); t.attach(); await tick();
+  t.disconnect(); t.reconnect(); await tick();
+  t.emit({ location: { directory: 'a' }, scope: 'realm', episode: 'new', selector: 'entered:replace_realm' });
+  expect(t.toasts).toEqual([TOASTS['entered:replace_realm']]);
+});
+test('P6-T1 M1: late Location, navigation and plugin reload resync current availability', async () => {
+  let directory = 'a';
+  const t = tui('a', async () => ({ location: { directory }, outages: [
+    { location: { directory }, scope: 'realm', episode: directory, selector: 'entered:replace_realm' },
+  ] }));
+  Object.assign(t.context, { location: undefined }); t.attach(); await tick(); expect(t.calls()).toBe(0);
+  Object.assign(t.context, { location: { directory } }); await Bun.sleep(1100);
+  expect(t.toasts).toHaveLength(1);
+  directory = 'b'; Object.assign(t.context, { location: { directory } }); await Bun.sleep(1100);
+  expect(t.toasts).toHaveLength(2);
+  t.updated(); await tick(); expect(t.calls()).toBe(3); expect(t.toasts).toHaveLength(2);
+});
+test('P6-T1 L1/L2: unrelated local event does not discard realm snapshot; missed broker clear closes shown statement', async () => {
+  let finish!: (current: Availability) => void;
+  const t = tui('a', () => new Promise(resolve => { finish = resolve; })); t.attach();
+  t.emit({ location: { directory: 'a' }, scope: 'local', episode: 'local', selector: 'entered:may_self_clear' });
+  finish({ location: { directory: 'a' }, outages: [
+    { location: { directory: 'a' }, scope: 'realm', episode: 'realm', selector: 'entered:broker_may_recover' },
+  ] }); await tick(); expect(t.toasts).toHaveLength(2);
+  t.disconnect(); t.reconnect(); finish({ location: { directory: 'a' }, outages: [] }); await tick();
+  expect(t.toasts.at(-1)).toBe(TOASTS['cleared:broker_may_recover']);
+});
 test('P6-T1: real setup attaches before initialization and Cleanup removes RPC and router routes', async () => {
   const root = createIsolatedTestDir('cp107-p6-setup'), project = join(root, 'project'), config = join(root, 'config');
   mkdirSync(project, { recursive: true }); mkdirSync(config, { recursive: true });
   writeFileSync(join(project, 'sams.json'), JSON.stringify({ federation_root: false }));
   const host = fakeHost(project);
-  const off = await setup(host, { environment: { ...buildCurrentIsolatedChildEnvironment(), HOME: root, OPENCODE_CONFIG_DIR: config },
+  const original = plugin.initializePlugin;
+  const order = spyOn(plugin, 'initializePlugin').mockImplementation(options => {
+    expect(host.rpcRoutes.has('sams')).toBe(true);
+    expect([...outageRouter().routes.values()].some(r => r.location.directory === project)).toBe(true);
+    return original(options);
+  });
+  let off!: () => Promise<void>;
+  try { off = await setup(host, { environment: { ...buildCurrentIsolatedChildEnvironment(), HOME: root, OPENCODE_CONFIG_DIR: config },
     embeddingProvider: null, observe: (activation) => {
       expect(host.rpcRoutes.has('sams')).toBe(true);
       expect(outageRouter().routes.has(activation.owner)).toBe(true);
-    } });
+    } }); } finally { order.mockRestore(); }
   cleanups.push(off);
   enterUnavailable('terminal_device_loss'); expect(host.rpcEvents).toHaveLength(1);
   const active = await host.rpcRoutes.get('sams')!.currentAvailability({});
   expect(active.outages[0].selector).toBe('entered:replace_realm');
   await off(); expect(host.rpcRoutes.size).toBe(0);
   expect([...outageRouter().routes.values()].some(r => r.location.directory === project)).toBe(false);
+});
+test('P6-T1 L3/L5: local clear requires a broker opening; identity disposal preserves overlapping RPC owners', async () => {
+  const r = route('local'); r.local(V1['cleared:broker_may_recover']); expect(r.events).toEqual([]);
+  r.local(V1['entered:may_self_clear']); r.local(V1['cleared:broker_may_recover']); expect(r.events).toHaveLength(1);
+  r.local(V1['entered:broker_may_recover']); r.local(V1['cleared:broker_may_recover']);
+  r.local(V1['cleared:broker_may_recover']); expect(r.events).toHaveLength(3);
+  const host = fakeHost('a'), a = new Activation('a'), b = new Activation('a');
+  cleanups.push(a.cleanup, b.cleanup); await registerOutage(host, a); await registerOutage(host, b);
+  const latest = host.rpcRoutes.get('sams'); await a.cleanup();
+  expect(host.rpcRoutes.get('sams')).toBe(latest);
+  await b.cleanup(); expect(host.rpcRoutes.has('sams')).toBe(false);
+});
+test('P6-T1: failed setup with incompatible router unwinds its RPC registration', async () => {
+  const root = createIsolatedTestDir('cp107-p6-failure'), project = join(root, 'project'), config = join(root, 'config');
+  mkdirSync(project, { recursive: true }); mkdirSync(config, { recursive: true });
+  const host = fakeHost(project), realm = globalThis as unknown as Record<symbol, unknown>, prior = realm[OUTAGE_ROUTER];
+  realm[OUTAGE_ROUTER] = { version: 'bad' };
+  try {
+    await expect(setup(host, { environment: { ...buildCurrentIsolatedChildEnvironment(), HOME: root, OPENCODE_CONFIG_DIR: config }, embeddingProvider: null })).rejects.toThrow('incompatible');
+    expect(host.rpcRoutes.size).toBe(0);
+  } finally { realm[OUTAGE_ROUTER] = prior; }
 });
 test('P6-T1: registration withdrawn on Cleanup admission edge, even with a residual', async () => {
   const a = new Activation('a', () => {}, 1), host = fakeHost('a');

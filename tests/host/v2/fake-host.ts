@@ -28,6 +28,7 @@ export function fakeHost(directory: string, canonical = directory) {
   const controlAhead = new Set<string>();
   const subscribers = new Set<{ queue: SessionEvent[]; wake?: () => void }>();
   const rpcRoutes = new Map<string, { currentAvailability(input: unknown): Promise<Availability> }>();
+  const rpcStacks = new Map<string, Array<{ currentAvailability(input: unknown): Promise<Availability> }>>();
   const rpcEvents: Outage[] = [];
   // Effect4 runPromise preserves these tagged Error objects (p3-0/error-shapes.json).
   // Match the observable tag/fields/message, not Core's concrete class identity.
@@ -55,9 +56,14 @@ export function fakeHost(directory: string, canonical = directory) {
     options: {}, generationCalls: 0, subscriptions: 0,
     rpcRoutes, rpcEvents,
     rpc: { register: async (definition, handlers) => {
-      if (rpcRoutes.has(definition.id)) throw new Error('Duplicate RPC registration');
+      const stack = rpcStacks.get(definition.id) ?? [];
+      rpcStacks.set(definition.id, stack); stack.push(handlers);
       rpcRoutes.set(definition.id, handlers);
-      return { dispose: async () => { rpcRoutes.delete(definition.id); }, events: {
+      return { dispose: async () => {
+        const index = stack.indexOf(handlers); if (index >= 0) stack.splice(index, 1);
+        if (stack.length) rpcRoutes.set(definition.id, stack.at(-1)!);
+        else { rpcRoutes.delete(definition.id); rpcStacks.delete(definition.id); }
+      }, events: {
         emit: async (_name, event) => { rpcEvents.push(structuredClone(event)); },
       } };
     } } satisfies OutageRpcHost,
