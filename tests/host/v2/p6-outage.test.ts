@@ -51,8 +51,8 @@ function tui(directory: string, current: () => Promise<unknown> = async () => ({
 }
 
 test('P6-T1: closed five selectors preserve urgency, duration and factual v2 recovery', () => {
-  expect(Object.keys(TOASTS).filter(key => key !== 'disabled:newer_database')).toEqual(Object.keys(V1));
-  expect(rpc.events.outage.schema.properties.selector.enum).toEqual([...Object.keys(V1), 'disabled:newer_database']);
+  expect(Object.keys(TOASTS).filter(key => !key.startsWith('disabled:'))).toEqual(Object.keys(V1));
+  expect(rpc.events.outage.schema.properties.selector.enum).toEqual([...Object.keys(V1), 'disabled:newer_database', 'disabled:outside_project_roots', 'disabled:invalid_project_roots']);
   expect(rpc.events.outage.schema.additionalProperties).toBe(false);
   expect(rpc.events.outage.schema.required).toContain('location');
   for (const selector of Object.keys(V1) as Array<keyof typeof V1>) {
@@ -85,6 +85,20 @@ test('packet b refusal: one Location-only warning survives owner reload and late
   expect(ui.toasts).toHaveLength(1);
   const late = tui('project-a', async () => replacement.current()); late.attach(); await tick();
   expect(late.toasts).toEqual([expected]);
+});
+for (const selector of ['disabled:outside_project_roots', 'disabled:invalid_project_roots'] as const)
+test(`packet c refusal carrier: ${selector} is local, once-only and available to late clients`, async () => {
+  const a = route('root-a', 'root-a'), b = route('root-b', 'root-b');
+  const ui = tui('root-a', async () => a.current()); ui.attach();
+  const peer = tui('root-b'); peer.attach();
+  a.disable(selector); a.disable(selector);
+  expect(a.events).toHaveLength(1); expect(b.events).toEqual([]);
+  expect(a.events[0]).toMatchObject({ location: { directory: 'root-a' }, scope: 'local', selector });
+  ui.emit(a.events[0]); peer.emit(a.events[0], { directory: 'root-a' }); await tick();
+  expect(ui.toasts).toEqual([TOASTS[selector]]); expect(peer.toasts).toEqual([]);
+  a.detach(); const replacement = route('root-a-next', 'root-a'); replacement.disable(selector);
+  ui.emit(replacement.events[0]); ui.reconnect(); await tick(); expect(ui.toasts).toHaveLength(1);
+  const late = tui('root-a', async () => replacement.current()); late.attach(); await tick(); expect(late.toasts).toEqual([TOASTS[selector]]);
 });
 test('P6-T1: realm fans out once to each Location; repeat, escalation and clear follow health', () => {
   const a = route('a'), b = route('b');

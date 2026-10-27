@@ -1,0 +1,220 @@
+import { afterEach, expect, spyOn, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { setup } from '../../../src/host/v2/server.js';
+import * as admission from '../../../src/host/v2/admission.js';
+import * as configModule from '../../../src/plugin/config.js';
+import { CONFIG_DEFAULTS, HOME_PATH_CONFIG_KEYS, resolveConfig } from '../../../src/plugin/config.js';
+import type { SamsConfig } from '../../../src/plugin/config.js';
+import type { PermissionRule } from '@sams/opencode-v2';
+import { projectRootsPolicy } from '../../../src/host/v2/project-roots.js';
+import { migrateAgentTemplate } from '../../../src/host/v2/templates.js';
+import { TOASTS } from '../../../src/host/v2/rpc.js';
+import { bindDatabaseAdmission, setRemoteDatabaseAdmission } from '../../../src/core/remote-admission.js';
+import { closeCachedTargetDbs, openFederation, openTargetDb, registerProject } from '../../../src/core/federation.js';
+import { rateRetrieval } from '../../../src/read/feedback.js';
+import { logMode3Retrievals } from '../../../src/plugin/tools.js';
+import { processFile } from '../../../src/files/indexer.js';
+import { resetEmbeddingHealthForTests } from '../../../src/core/embedding-health.js';
+import type { SAMSPluginState } from '../../../src/plugin/index.js';
+import { fixture } from './p1-fixtures.js';
+import { fakeHost } from './fake-host.js';
+import { federationFixture, seed, OTHER, tools as sharedTools, ctx as sharedContext } from '../../fixtures/cp084.js';
+
+const cleanups: Array<() => unknown | Promise<unknown>> = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  closeCachedTargetDbs(); setRemoteDatabaseAdmission(); resetEmbeddingHealthForTests();
+});
+const json = (file: string, value: unknown) => writeFileSync(file, JSON.stringify(value));
+function home(label: string) {
+  const f = fixture(label), xdg = join(f.root, 'config');
+  mkdirSync(join(xdg, 'opencode'), { recursive: true });
+  const environment = { ...f.environment, XDG_CONFIG_HOME: xdg, SAMS_WORKSPACE_ROOT: f.root };
+  json(join(xdg, 'opencode/sams.json'), { ...CONFIG_DEFAULTS, federation_root: false,
+    backup_enabled: false, file_include_patterns: ['**/__none__'] });
+  json(join(f.config, 'sams.json'), { backup_enabled: false });
+  return { ...f, environment, global: join(xdg, 'opencode/sams.json') };
+}
+function tree(root: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (existsSync(root)) for (const entry of readdirSync(root, { withFileTypes: true })) {
+    const path = join(root, entry.name);
+    if (entry.isDirectory()) for (const [key, value] of Object.entries(tree(path))) result[entry.name + '/' + key] = value;
+    else result[entry.name] = readFileSync(path).toString('hex');
+  }
+  return result;
+}
+const call: any = { id: 'packet-c-call', sessionID: 'packet-c-session', messageID: 'packet-c-message',
+  agent: 'state-manager', signal: new AbortController().signal, progress: async () => {} };
+async function invoke(host: ReturnType<typeof fakeHost>, name: string, args: object) {
+  const result: any = await host.tools.get(name)!.execute(args, call);
+  return JSON.parse(result.content[0].text);
+}
+async function start(f: ReturnType<typeof home>, directory: string, options: object) {
+  const h = fakeHost(directory); h.options = options;
+  let state: SAMSPluginState | undefined;
+  cleanups.push(await setup(h, { environment: f.environment, embeddingProvider: null, observe(_a, value) { state = value; } }));
+  return { h, state };
+}
+
+test('packet c inside root activates canonical templates and all tools', async () => {
+  const f = home('packet-c-inside'), { h, state } = await start(f, f.directory, { projectRoots: [f.directory] });
+  expect(state?.db).toBeDefined(); expect(h.tools.size).toBe(14);
+  expect(h.registeredAgents.has('state-manager')).toBe(true); expect(h.registeredSkills.size).toBe(6);
+  expect(h.rpcEvents).toEqual([]);
+});
+
+for (const sibling of [false, true]) test(`packet c outside ${sibling ? 'segment-confusable sibling' : 'folder'} is off before config or storage`, async () => {
+  const f = home('packet-c-outside'), directory = sibling ? f.directory + '2' : join(f.root, 'outside'); mkdirSync(directory);
+  const resolve = spyOn(configModule, 'resolveConfig');
+  try {
+    const { h, state } = await start(f, directory, { projectRoots: [f.directory] });
+    expect(resolve).not.toHaveBeenCalled(); expect(state).toBeUndefined();
+    expect(h.tools.size).toBe(0); expect(h.hooks.size).toBe(0); expect(h.registeredAgents.size).toBe(0); expect(h.registeredSkills.size).toBe(0);
+    expect(existsSync(join(directory, '.state'))).toBe(false); expect(existsSync(join(directory, '.gitignore'))).toBe(false);
+    expect(h.rpcEvents.map(event => event.selector)).toEqual(['disabled:outside_project_roots']);
+    expect(TOASTS[h.rpcEvents[0].selector]).toEqual({ title: 'SAMS: off for this folder',
+      message: 'SAMS is not enabled for this folder in this OpenCode home, so it is off here and has changed nothing.', variant: 'info', duration: 8000 });
+  } finally { resolve.mockRestore(); }
+});
+
+test('packet c planted outside database bytes and adjacent files stay exact', async () => {
+  const f = home('packet-c-planted'), directory = join(f.root, 'outside'); mkdirSync(join(directory, '.state'), { recursive: true });
+  const db = new Database(join(directory, '.state/sams.db')); db.exec('PRAGMA user_version = 7'); db.close();
+  json(join(directory, 'sams.json'), { federation_root: 'C:/ai-work/DTD' });
+  const before = tree(directory), { h } = await start(f, directory, { projectRoots: [f.directory] });
+  expect(h.tools.size).toBe(0); expect(tree(directory)).toEqual(before);
+  expect(h.rpcEvents.map(event => event.selector)).toEqual(['disabled:outside_project_roots']);
+});
+
+test('packet c case-variant inside root activates and nonexistent-prefix matching folds Windows case', async () => {
+  const f = home('packet-c-case');
+  const directory = process.platform === 'win32' ? f.directory.toUpperCase() : f.directory;
+  const { h } = await start(f, directory, { projectRoots: [f.directory] }); expect(h.tools.size).toBe(14);
+  if (process.platform === 'win32') {
+    const future = join(f.root, 'FutureRoot');
+    expect(projectRootsPolicy({ projectRoots: [future.toLowerCase()] }).allows(join(future.toUpperCase(), 'child'))).toBe(true);
+  }
+});
+
+for (const value of [null, 'all', {}, ['relative'], [''], [1]]) test(`packet c malformed roots fail closed: ${JSON.stringify(value)}`, async () => {
+  const f = home('packet-c-invalid'), { h, state } = await start(f, f.directory, { projectRoots: value });
+  expect(state).toBeUndefined(); expect(h.tools.size).toBe(0); expect(h.registeredAgents.size).toBe(0);
+  expect(existsSync(join(f.directory, '.state'))).toBe(false);
+  expect(h.rpcEvents.map(event => event.selector)).toEqual(['disabled:invalid_project_roots']);
+  expect(TOASTS[h.rpcEvents[0].selector]).toMatchObject({ variant: 'warning', duration: 16000 });
+});
+test('packet c empty roots are a valid off-everywhere choice with the info carrier', async () => {
+  const f = home('packet-c-empty'), { h } = await start(f, f.directory, { projectRoots: [] });
+  expect(h.tools.size).toBe(0); expect(h.rpcEvents.map(event => event.selector)).toEqual(['disabled:outside_project_roots']);
+});
+test('packet c absent option preserves unrestricted native activation', async () => {
+  const f = home('packet-c-default'), { h, state } = await start(f, f.directory, {});
+  expect(state?.db).toBeDefined(); expect(h.tools.size).toBe(14); expect(h.rpcEvents).toEqual([]);
+});
+
+test('packet c database junction escaping an allowed folder is refused before SQLite opens it', async () => {
+  const f = home('packet-c-junction'), outside = join(f.root, 'outside'); mkdirSync(outside);
+  const planted = new Database(join(outside, 'sams.db')); planted.exec('PRAGMA user_version = 7'); planted.close();
+  symlinkSync(outside, join(f.directory, '.state'), 'junction');
+  const before = tree(outside), { h, state } = await start(f, f.directory, { projectRoots: [f.directory] });
+  expect(state).toBeUndefined(); expect(h.tools.size).toBe(0); expect(tree(outside)).toEqual(before);
+  expect(h.rpcEvents.map(event => event.selector)).toEqual(['disabled:outside_project_roots']);
+  expect(existsSync(join(f.directory, '.gitignore'))).toBe(false);
+});
+
+test('packet c federation false leaves the dev registry and workspace untouched', async () => {
+  const f = home('packet-c-registry'), registry = join(f.root, '_dev-registry'); mkdirSync(registry);
+  writeFileSync(join(registry, 'README.md'), 'Owned registry sentinel'); const before = tree(registry);
+  const { state } = await start(f, f.directory, { projectRoots: [f.root] });
+  expect(state?.federationDb).toBeNull(); expect(tree(registry)).toEqual(before);
+  expect(existsSync(join(registry, '.state'))).toBe(false); expect(existsSync(join(f.root, '.sams'))).toBe(false);
+});
+
+test('packet c home pins all path settings and reports ignored custom/project keys without external access', async () => {
+  const f = home('packet-c-pins');
+  const homeConfig: SamsConfig = { ...CONFIG_DEFAULTS, federation_root: false, backup_enabled: false, backup_path: null,
+    file_include_patterns: ['**/home-only.md'], file_exclude_patterns: ['**/home-excluded.md'],
+    file_authority_patterns: { user_authored: ['home/**'] } };
+  json(f.global, homeConfig);
+  const expectedHome = resolveConfig(f.directory, f.environment, { persist: false, homeOnlyPaths: true });
+  const escaped = { federation_root: 'C:/ai-work/DTD', backup_path: join(f.root, 'outside-backups'),
+    file_include_patterns: ['../outside/**'], file_exclude_patterns: ['../outside/**'], file_authority_patterns: { user_authored: ['../outside/**'] } };
+  json(join(f.config, 'sams.json'), { ...escaped, backup_enabled: false }); json(join(f.directory, 'sams.json'), escaped);
+  const beforeGlobal = tree(join(f.root, 'config')), beforeCustom = tree(f.config);
+  const original = admission.admitStoredSchemas;
+  // Assert at the actual admission input BEFORE a control could touch the named real federation.
+  const guard = spyOn(admission, 'admitStoredSchemas').mockImplementation((project, config, env, admit) => {
+    expect(config.federation_root).toBe(false); return original(project, config, env, admit);
+  });
+  try {
+    const { h, state } = await start(f, f.directory, { projectRoots: [f.directory], federationRoot: false });
+    expect(state?.federationDb).toBeNull(); expect(h.tools.size).toBe(14);
+    expect(HOME_PATH_CONFIG_KEYS.slice().sort()).toEqual(['backup_path', 'federation_root', 'file_authority_patterns', 'file_exclude_patterns', 'file_include_patterns']);
+    for (const key of HOME_PATH_CONFIG_KEYS) expect(state!.resolvedConfig[key]).toEqual(expectedHome[key]);
+    const report = (await invoke(h, 'sams_status', {})).projects[0];
+    expect(report.configuration.ignored_keys).toEqual(HOME_PATH_CONFIG_KEYS.slice().sort());
+    expect(report.configuration.ignored).toBe(`Ignored in this OpenCode home: ${HOME_PATH_CONFIG_KEYS.slice().sort().join(', ')} (set only by the home's SAMS configuration).`);
+    expect(tree(join(f.root, 'config'))).toEqual(beforeGlobal); expect(tree(f.config)).toEqual(beforeCustom);
+    expect(existsSync(join(f.root, 'outside-backups'))).toBe(false); expect(existsSync(join(f.root, '.sams'))).toBe(false);
+  } finally { guard.mockRestore(); }
+});
+
+test('packet c uncontained and v1 config retain ordinary project/custom precedence', () => {
+  const f = home('packet-c-config-default'); json(join(f.directory, 'sams.json'), { federation_root: f.root, backup_path: 'local-backups' });
+  for (const persist of [false, true]) expect(resolveConfig(f.directory, f.environment, { persist })).toMatchObject({ federation_root: f.root, backup_path: 'local-backups' });
+});
+
+test('packet c home state-manager overrides preserve canonical body, mode and description', async () => {
+  const f = home('packet-c-agent'), permissions: PermissionRule[] = [{ action: 'subagent', resource: '*', effect: 'deny' },
+    { action: 'edit', resource: '*', effect: 'allow' }, { action: 'shell', resource: '*', effect: 'allow' }, { action: 'webfetch', resource: '*', effect: 'deny' }];
+  const { h } = await start(f, f.directory, { projectRoots: [f.directory], stateManager: { model: 'fixture/home-model', variant: 'home-variant', permissions } });
+  const agent = h.registeredAgents.get('state-manager')!, canonical = migrateAgentTemplate(readFileSync(new URL('../../../src/templates/agent/state-manager.md', import.meta.url), 'utf8'));
+  expect(agent.system).toBe(canonical.system); expect(canonical.mode).toBe('subagent'); expect(agent.mode).toBe('subagent'); expect(agent.description).toBe(canonical.description);
+  expect(agent.model).toEqual({ providerID: 'fixture', id: 'home-model', variant: 'home-variant' });
+  expect(agent.permissions.slice(-permissions.length)).toEqual(permissions);
+});
+
+for (const [overrides, message] of [
+  [{ federationRoot: 'relative' }, 'SAMS federationRoot must be false or an absolute folder path.'],
+  [{ stateManager: { system: 'Do not replace the canonical role.' } }, 'SAMS stateManager accepts only model, variant and native permissions overrides.'],
+] as const) test(`packet c invalid companion option refuses before project writes: ${message}`, async () => {
+  const f = home('packet-c-companion'), h = fakeHost(f.directory);
+  h.options = { projectRoots: [f.directory], ...overrides };
+  await expect(setup(h, { environment: f.environment, embeddingProvider: null })).rejects.toThrow(message);
+  expect(h.tools.size).toBe(0); expect(h.registeredAgents.size).toBe(0);
+  expect(existsSync(join(f.directory, '.state'))).toBe(false); expect(existsSync(join(f.directory, '.gitignore'))).toBe(false);
+});
+
+test('packet c caller-bound remote reads and writes cannot escape, including cached targets', async () => {
+  const f = home('packet-c-remote'), foreign = federationFixture(), outside = foreign.project('outside', OTHER);
+  const id = seed(outside.db, 1, { entry_id: `${OTHER}:1`, title: 'ROOTCBOUNDARY', content: 'ROOTCBOUNDARY evidence' });
+  writeFileSync(join(outside.path, 'remote.md'), '# ROOTCBOUNDARY\n\nOwned searchable evidence');
+  processFile(outside.db, outside.path, 'remote.md', {}, {}, [], null);
+  const reference = sharedTools(outside.db, { projectPath: outside.path });
+  for (const name of ['sams_search', 'file_search'] as const) {
+    const result = JSON.parse(await reference[name].execute({ query: 'ROOTCBOUNDARY' }, sharedContext));
+    expect(result.results).toHaveLength(1); // a denied zero is not an unindexed-corpus zero
+  }
+  outside.db.close(); foreign.close();
+  const ledger = openFederation(f.directory); registerProject(ledger, OTHER, outside.path, 'outside'); ledger.close();
+  const { h, state } = await start(f, f.directory, { projectRoots: [f.directory], federationRoot: f.directory });
+  const before = tree(outside.path);
+  const fetched = await invoke(h, 'sams_get_state', { entry_ids: [id] });
+  expect(typeof fetched.entries[0]?.error).toBe('string'); expect(fetched.entries[0].error).toContain('projectRoots');
+  expect((await invoke(h, 'sams_search', { query: 'ROOTCBOUNDARY', cross_project: true })).results).toEqual([]);
+  expect((await invoke(h, 'file_search', { query: 'ROOTCBOUNDARY', cross_project: true })).results).toEqual([]);
+  expect((await invoke(h, 'sams_status', { projects: ['outside'] })).projects[0].error).toContain('projectRoots');
+  await expect(invoke(h, 'sams_sql', { query: 'SELECT COUNT(*) AS n FROM state_entries', project: 'outside' })).rejects.toThrow('projectRoots');
+  expect(() => rateRetrieval(state!.db!, { entry_id: id, useful_score: 0.8, retrieval_mode: 'direct_get' }, null, state!.federationDb!)).toThrow('not a uniquely active state entry');
+  logMode3Retrievals(state!.db!, [{ entry_id: id, content: 'remote' }], 'packet-c-session', state!.federationDb);
+  expect(tree(outside.path)).toEqual(before);
+  const broad = new Database(':memory:'); cleanups.push(() => broad.close());
+  bindDatabaseAdmission(broad, projectRootsPolicy({ projectRoots: [foreign.root] }).admit);
+  expect(() => openTargetDb(outside.dbPath, broad)).not.toThrow();
+  const cachedBefore = tree(outside.path);
+  expect(() => openTargetDb(outside.dbPath, state!.federationDb)).toThrow('projectRoots');
+  expect(tree(outside.path)).toEqual(cachedBefore);
+});
