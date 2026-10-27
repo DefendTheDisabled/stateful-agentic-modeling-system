@@ -224,14 +224,24 @@ h4Test('H4 readiness snapshot: ready peer unchanged by A reload PASSes', async (
   expect((await sample('reload-1')).readiness.map(row => row.value)).toEqual(['PASS','PASS','PASS']);
 });
 
-h4Test('H4 readiness snapshot: a changed earned route FAILs even when the peer stays ready', async () => {
+h4Test('H4 readiness snapshot: a legitimately changed earned route is not a loss', async () => {
   const f = fixture('cp107-h4-route-changed');
   const a = await activate(f, f.directory), b = await activate(f, join(f.root, 'project-b'));
   await authorityTurn(a); await authorityTurn(b); await sample('activated');
   await a.activation.cleanup(); const replacement = await activate(f, f.directory); await authorityTurn(replacement);
-  await admissionTurn(b); // A different, correctly earned route is still a peer change.
+  await admissionTurn(b); // B's own legitimate turn may earn a different route.
   expect(b.activation.ready).toBe(true);
-  expect(await check('readiness', replacement.activation, 'reload-1')).toBe(false);
+  expect(await check('readiness', replacement.activation, 'reload-1')).toBe(true);
+});
+
+h4Test('H4 readiness snapshot: B legitimately gains readiness during the walk without FAIL', async () => {
+  const f = fixture('cp107-h4-readiness-gain');
+  const a = await activate(f, f.directory), b = await activate(f, join(f.root, 'project-b'));
+  await authorityTurn(a); await sample('activated');
+  expect(b.activation.ready).toBe(false);
+  await a.activation.cleanup(); const replacement = await activate(f, f.directory); await authorityTurn(replacement);
+  await authorityTurn(b);
+  expect((await sample('reload-1')).readiness.map(row => row.value)).toEqual(['PASS','PASS','PASS']);
 });
 
 h4Test('H4 readiness: route 2 survives A reload and detects a live B losing readiness', async () => {

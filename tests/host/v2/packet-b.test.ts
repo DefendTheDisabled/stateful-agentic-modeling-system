@@ -13,7 +13,7 @@ import { getMigrationManifest } from '../../../src/core/migrations.js';
 import { enterUnavailable, getEmbeddingAvailability, resetEmbeddingHealthForTests } from '../../../src/core/embedding-health.js';
 import { backfillStateEntryEmbeddings } from '../../../src/lifecycle/state-entry-backfill.js';
 import { backfillFileEmbeddings, processFile } from '../../../src/files/indexer.js';
-import { closeCachedTargetDbs, openTargetDb } from '../../../src/core/federation.js';
+import { closeCachedTargetDbs, openFederation, openTargetDb } from '../../../src/core/federation.js';
 import { logMode3Retrievals } from '../../../src/plugin/tools.js';
 import { rateRetrieval } from '../../../src/read/feedback.js';
 import { parseStateUpdateAgents, SystemInstructionHandler } from '../../../src/plugin/system-instructions.js';
@@ -52,13 +52,14 @@ test('packet b absent models: setup status, startup backfill and file drains sta
   const report = await status(h);
   expect(report.embedding_service).toMatchObject({ available: false, detail: 'model_artifacts_missing', dimensions: 768 });
   expect(report.embedding_service.model_id).toBe(state.embeddingProvider!.modelId);
+  expect(report.embedding_service.missing_artifacts).toEqual(['config.json', 'model_fp16.onnx', 'tokenizer.json', 'tokenizer_config.json']);
   expect(report.session_pipeline).toMatchObject({ host: 'v2', indexing: 'inactive' });
   expect(report.session_pipeline).not.toHaveProperty('status');
   expect(JSON.stringify(report.session_pipeline)).not.toContain('v1-live');
   expect(report.session_index.indexing).toMatchObject({ active: false, existing_indexes: 'read-only' });
   expect(report.anomalies.join('\n')).not.toMatch(/Session-index last run unknown|Local embedding service unavailable/);
   expect(report.configuration.mode).toBe('read-only');
-  expect(report.configuration.sources.find((s: any) => s.layer === 'custom').missing_keys).toContain('backup_enabled');
+  expect(report.configuration.sources.every((s: any) => s.state === 'read' || !('missing_keys' in s))).toBe(true);
   const id = seed(state.db!, 1, { embedding_status: 'pending' });
   // The actual activation timer sees this pending row; the explicit drain covers the same provider too.
   await Bun.sleep(350);
@@ -88,7 +89,8 @@ test('packet b probe distinguishes missing files from directories, errors, compl
   mkdirSync(base);
   const probe = spyOn(production, 'expectedModelArtifacts').mockReturnValue({ base, files });
   try {
-    expect(configuredModelAbsence(CONFIG_DEFAULTS)?.localUnavailable?.detail).toBe('model_artifacts_missing');
+    expect(configuredModelAbsence(CONFIG_DEFAULTS)?.localUnavailable).toMatchObject({ detail: 'model_artifacts_missing',
+      missing_artifacts: ['model.onnx', 'tokenizer.json'] });
     mkdirSync(join(base, 'onnx/model.onnx'), { recursive: true });
     expect(configuredModelAbsence(CONFIG_DEFAULTS)).toBeUndefined();
     probe.mockReturnValue({ base, files: ['tokenizer.json'] });
@@ -97,6 +99,8 @@ test('packet b probe distinguishes missing files from directories, errors, compl
     probe.mockReturnValue({ base, files: ['tokenizer.json/child'] });
     expect(configuredModelAbsence(CONFIG_DEFAULTS)).toBeUndefined();
     expect(configuredModelAbsence({ ...CONFIG_DEFAULTS, embedding_broker_enabled: false })).toBeUndefined();
+    probe.mockReturnValue({ base, files: ['tokenizer.json', 'onnx/partial.onnx'] });
+    expect(configuredModelAbsence(CONFIG_DEFAULTS)?.localUnavailable?.missing_artifacts).toEqual(['partial.onnx']);
   } finally { probe.mockRestore(); }
   const a = production.expectedModelArtifacts('webgpu')!, b = production.expectedModelArtifacts('webgpu')!;
   expect(a.files).toContain('tokenizer.json'); expect(a.files).toContain('tokenizer_config.json');
@@ -146,6 +150,10 @@ test('packet b config virtual fill matches successful v1 create/backfill across 
         const before = tree(f.root), sources: ConfigSource[] = [];
         configs.push(resolveConfig(f.directory, env, { persist, sources }));
         if (!persist) expect(tree(f.root)).toEqual(before);
+        for (const source of sources) {
+          if (source.state !== 'read') expect(source).not.toHaveProperty('missing_keys');
+          else expect(source.missing_keys).toBeInstanceOf(Array);
+        }
         if (persist && layout !== 'none' && custom === undefined && layout !== 'same')
           expect(existsSync(join(env.OPENCODE_CONFIG_DIR!, 'sams.json'))).toBe(true);
       }
@@ -219,11 +227,61 @@ test('packet b setup refuses project/federation before any writable open, state 
     const db = stamped(path, [{ version: 999, name: 'newer' }]); db.close();
     if (target === 'federation') writeFileSync(join(f.directory, 'sams.json'), JSON.stringify({ federation_root: root }));
     const before = tree(f.root);
-    await expect(setup(fakeHost(f.directory), { environment: f.environment, embeddingProvider: null }))
-      .rejects.toThrow(newerRefusal);
+    const host = fakeHost(f.directory);
+    const cleanup = await setup(host, { environment: f.environment, embeddingProvider: null,
+      observe() { throw new Error('Refused setup reached the initializer'); } });
+    cleanups.push(cleanup);
+    expect(host.tools.size).toBe(0);
+    expect(host.registeredAgents.size).toBe(0); expect(host.registeredSkills.size).toBe(0);
+    expect(host.rpcEvents).toHaveLength(1);
+    expect(host.rpcEvents[0]).toMatchObject({ scope: 'local', selector: 'disabled:newer_database' });
+    const current = await host.rpcRoutes.get('sams')!.currentAvailability({});
+    expect(current.outages).toContainEqual(host.rpcEvents[0]);
     expect(tree(f.root)).toEqual(before);
     expect(existsSync(join(f.directory, '.gitignore'))).toBe(false);
   }
+});
+
+test('packet b federation shape admits 3.x and refuses unknown columns, indexes, triggers and views without writes', () => {
+  for (const mutation of ['', 'ALTER TABLE projects ADD COLUMN missing_since TEXT',
+    'CREATE INDEX idx_projects_active_path ON projects(path)', 'CREATE INDEX foreign_index ON registry_entries(title)',
+    'CREATE TRIGGER foreign_trigger AFTER INSERT ON projects BEGIN SELECT 1; END',
+    'CREATE VIEW foreign_view AS SELECT id FROM projects']) {
+    const f = fixture('packet-b-federation-shape'), db = openFederation(f.root);
+    if (mutation) db.exec(mutation);
+    db.close(); const path = join(f.root, '.sams/federation.db'), before = readFileSync(path);
+    if (mutation) expect(() => admitDatabase(path, true)).toThrow(newerRefusal);
+    else expect(() => admitDatabase(path, true)).not.toThrow();
+    // SQLite may create empty WAL/SHM coordination files for a closed WAL-mode
+    // database even on a read-only connection. The database bytes must not change.
+    expect(readFileSync(path)).toEqual(before);
+  }
+});
+
+test('packet b federation guard refuses an unstamped federation built by Build N own code, byte-identical', async () => {
+  const buildN = 'C:/ai-work/DTD/_agent-worktrees/state-model/state-model/field-build-n-final3/worktree/sams';
+  const head = Bun.spawnSync(['git', '-C', buildN, 'rev-parse', 'HEAD'], { stdout: 'pipe', stderr: 'pipe' });
+  expect(head.exitCode).toBe(0); expect(head.stdout.toString().trim()).toBe('2e87a360ba771a810855dbfacb15a0a427452b2a');
+  expect(Bun.spawnSync(['git', '-C', buildN, 'diff', '--quiet', 'HEAD', '--'], { stdout: 'pipe', stderr: 'pipe' }).exitCode).toBe(0);
+  const source = new URL(`file:///${buildN}/src/core/federation.ts`).href;
+  const newer = await import(source);
+  const f = fixture('packet-b-build-n-federation'), db: Database = newer.openFederation(f.root);
+  newer.registerProject(db, 'fixture-project', f.directory, 'fixture-project');
+  expect(db.query<any, []>("SELECT name FROM pragma_table_xinfo('projects') WHERE name='missing_since'").get()).toBeTruthy();
+  expect(db.query<any, []>('SELECT COUNT(*) AS n FROM schema_migrations').get().n).toBe(0);
+  db.close();
+  const path = join(f.root, '.sams/federation.db'), before = readFileSync(path);
+  expect(() => admitDatabase(path, true)).toThrow(newerRefusal);
+  expect(readFileSync(path)).toEqual(before);
+  writeFileSync(join(f.directory, 'sams.json'), JSON.stringify({ federation_root: f.root }));
+  const host = fakeHost(f.directory);
+  cleanups.push(await setup(host, { environment: f.environment, embeddingProvider: null,
+    observe() { throw new Error('Build N federation reached the initializer'); } }));
+  expect(host.tools.size).toBe(0);
+  expect(host.rpcEvents.map(event => event.selector)).toEqual(['disabled:newer_database']);
+  expect(existsSync(join(f.directory, '.state'))).toBe(false);
+  expect(existsSync(join(f.directory, '.gitignore'))).toBe(false);
+  expect(readFileSync(path)).toEqual(before);
 });
 
 test('packet b admission sees uncheckpointed WAL stamps and preserves existing DB/WAL bytes', () => {

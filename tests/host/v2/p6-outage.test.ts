@@ -51,8 +51,8 @@ function tui(directory: string, current: () => Promise<unknown> = async () => ({
 }
 
 test('P6-T1: closed five selectors preserve urgency, duration and factual v2 recovery', () => {
-  expect(Object.keys(TOASTS)).toEqual(Object.keys(V1));
-  expect(rpc.events.outage.schema.properties.selector.enum).toEqual(Object.keys(V1));
+  expect(Object.keys(TOASTS).filter(key => key !== 'disabled:newer_database')).toEqual(Object.keys(V1));
+  expect(rpc.events.outage.schema.properties.selector.enum).toEqual([...Object.keys(V1), 'disabled:newer_database']);
   expect(rpc.events.outage.schema.additionalProperties).toBe(false);
   expect(rpc.events.outage.schema.required).toContain('location');
   for (const selector of Object.keys(V1) as Array<keyof typeof V1>) {
@@ -65,6 +65,26 @@ test('P6-T1: closed five selectors preserve urgency, duration and factual v2 rec
   expect(TOASTS['escalated:replace_realm'].message).toContain('reopening this window is not enough');
   expect(TOASTS['entered:may_self_clear'].message).toContain('operation settles');
   expect(TOASTS['entered:broker_may_recover'].message).toContain('embedding service returns');
+});
+test('packet b refusal: one Location-only warning survives owner reload and late TUI synchronization', async () => {
+  const a = route('refused-a', 'project-a'), b = route('refused-b', 'project-b');
+  const ui = tui('project-a', async () => a.current()); ui.attach();
+  const peer = tui('project-b'); peer.attach();
+  a.refuseNewerDatabase(); a.refuseNewerDatabase();
+  expect(a.events).toHaveLength(1); expect(b.events).toEqual([]);
+  expect(a.events[0]).toMatchObject({ scope: 'local', selector: 'disabled:newer_database', location: { directory: 'project-a' } });
+  expect(a.events[0]).not.toHaveProperty('sessionID');
+  ui.emit(a.events[0]); peer.emit(a.events[0], { directory: 'project-a' }); await tick();
+  const expected = { title: 'SAMS: off for this project',
+    message: "This project's SAMS database was migrated by a newer SAMS version, so SAMS is off here and has changed nothing.",
+    variant: 'warning', duration: 16000 } as const;
+  expect(ui.toasts).toEqual([expected]); expect(peer.toasts).toEqual([]);
+  a.detach(); const replacement = route('refused-a-new', 'project-a'); replacement.refuseNewerDatabase();
+  expect(replacement.events[0].episode).toBe(a.events[0].episode);
+  ui.emit(replacement.events[0]); ui.reconnect(); await tick();
+  expect(ui.toasts).toHaveLength(1);
+  const late = tui('project-a', async () => replacement.current()); late.attach(); await tick();
+  expect(late.toasts).toEqual([expected]);
 });
 test('P6-T1: realm fans out once to each Location; repeat, escalation and clear follow health', () => {
   const a = route('a'), b = route('b');
