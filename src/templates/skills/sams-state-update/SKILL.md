@@ -286,7 +286,7 @@ session start for fewer than 30 subsequent active project days, though eligibili
 list's 150-entry head and the index's room still decide what is shown; it renews an
 active index endorsement made before it; it gives the latest useful time that orders
 which pinned entries are shortened first, with no 30-day limit; and it pairs the entry
-with other entries rated useful in the same session, for related-entry discovery.
+with other entries rated useful in the same session within 60 seconds, for related-entry discovery.
 Higher scores within that band have no further ranking effect; the score is stored and
 the response reports its rating zone.
 

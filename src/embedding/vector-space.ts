@@ -43,7 +43,7 @@ export const VECTOR_REASON_PHRASES: Readonly<Record<MeaningSkipReason, string>> 
   model_files_differ: 'stays off until re-made; not provided by this build',
   mode_conflict: 'close the windows running the other mode',
   binding_not_admitted: 'configuration',
-  query_embedding_missed: "this call's vector did not arrive",
+  query_embedding_missed: 'this call did not yield a usable vector',
 });
 
 // Incumbent webgpu/fp16 is grandfathered by production provenance, not a new
