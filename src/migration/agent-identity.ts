@@ -10,7 +10,7 @@
 import { Database } from 'bun:sqlite';
 import type { SQLQueryBindings } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from 'node:child_process';
 import {
   closeSync,
   copyFileSync,
@@ -3414,11 +3414,50 @@ function validateCp060GitExecutable(path: string): { path: string; sha256: strin
   return { path: actual, sha256: sha256ExactFile(actual) };
 }
 
+/** Internal regression support, not a package/CLI interface. CP-stm-110. */
+export function runCp060TimedProcess(
+  executable: string,
+  args: readonly string[],
+  options: SpawnSyncOptionsWithStringEncoding & { timeout: number },
+  verifyExecutable: (phase: 'before' | 'after') => void,
+  forTest: {
+    spawn?: (executable: string, args: readonly string[], options: SpawnSyncOptionsWithStringEncoding) => SpawnSyncReturns<string>;
+    now?: () => number;
+    platform?: NodeJS.Platform;
+  } = {},
+): SpawnSyncReturns<string> {
+  const spawn = forTest.spawn ?? ((command, argv, opts) => spawnSync(command, argv, opts));
+  const now = forTest.now ?? (() => performance.now());
+  const platform = forTest.platform ?? process.platform;
+  verifyExecutable('before');
+  const started = now();
+  for (let attempt = 0; ; attempt++) {
+    const remaining = Math.min(options.timeout, Math.ceil(options.timeout - (now() - started)));
+    if (remaining < 1) {
+      throw new AgentIdentityValidationError('CP-060 source authority Git command exceeded the bounded timeout');
+    }
+    if (attempt !== 0) {
+      console.warn('[CP-stm-110] Premature Git timeout; retrying once within the original command budget.');
+    }
+    const result = spawn(executable, args, { ...options, timeout: remaining });
+    verifyExecutable('after');
+    if (attempt !== 0 || platform !== 'win32'
+      || (result.error as NodeJS.ErrnoException | undefined)?.code !== 'ETIMEDOUT'
+      || now() - started >= options.timeout / 2) {
+      return result;
+    }
+    // Bun 1.3.14/Windows can expire a stale synchronous timer in milliseconds.
+    // Retry only once, with the original budget; report only an admitted retry.
+    verifyExecutable('before');
+  }
+}
+
 function runGitForCp060(
   gitExecutable: string,
   sourceRoot: string,
   args: readonly string[],
   timeoutMs: number,
+  verifyExecutable: (phase: 'before' | 'after') => void,
 ): string {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
@@ -3428,7 +3467,7 @@ function runGitForCp060(
   env.GIT_CONFIG_GLOBAL = process.platform === 'win32' ? 'NUL' : '/dev/null';
   env.GIT_TERMINAL_PROMPT = '0';
   env.GCM_INTERACTIVE = 'Never';
-  const result = spawnSync(gitExecutable, ['-C', sourceRoot, ...args], {
+  const result = runCp060TimedProcess(gitExecutable, ['-C', sourceRoot, ...args], {
     encoding: 'utf8',
     shell: false,
     windowsHide: true,
@@ -3436,7 +3475,7 @@ function runGitForCp060(
     timeout: timeoutMs,
     maxBuffer: 1024 * 1024,
     env,
-  });
+  }, verifyExecutable);
   if (result.error) {
     const code = (result.error as NodeJS.ErrnoException).code;
     if (code === 'ETIMEDOUT') {
@@ -3489,14 +3528,13 @@ export function captureRunnerSourceManifest(input: {
     throw new AgentIdentityValidationError('CP-060 Git executable differs from the approved pre-execution digest');
   }
   const runBoundGit = (args: readonly string[]): string => {
-    if (sha256ExactFile(git.path) !== git.sha256) {
-      throw new AgentIdentityValidationError('CP-060 Git executable changed before governed execution');
-    }
-    const output = runGitForCp060(git.path, sourceRoot, args, timeoutMs);
-    if (sha256ExactFile(git.path) !== git.sha256) {
-      throw new AgentIdentityValidationError('CP-060 Git executable changed during governed execution');
-    }
-    return output;
+    return runGitForCp060(git.path, sourceRoot, args, timeoutMs, phase => {
+      if (sha256ExactFile(git.path) !== git.sha256) {
+        throw new AgentIdentityValidationError(phase === 'before'
+          ? 'CP-060 Git executable changed before governed execution'
+          : 'CP-060 Git executable changed during governed execution');
+      }
+    });
   };
   const gitRevision = runBoundGit(['rev-parse', 'HEAD']);
   if (!/^[0-9a-f]{40}$/u.test(gitRevision)) {
