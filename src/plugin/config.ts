@@ -536,9 +536,15 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
  * @param projectPath - The project root directory
  * @returns Fully resolved SamsConfig with all fields populated
  */
+export interface ConfigSource {
+  layer: 'global' | 'custom' | 'project'; path: string;
+  state: 'absent' | 'unreadable' | 'read'; missing_keys: string[];
+}
+
 export function resolveConfig(
   projectPath: string,
   environment: NodeJS.ProcessEnv = process.env,
+  options: { persist?: boolean; sources?: ConfigSource[] } = {},
 ): SamsConfig {
   let config: SamsConfig = { ...CONFIG_DEFAULTS };
 
@@ -555,6 +561,23 @@ export function resolveConfig(
   const opencodeConfigDir = environment.OPENCODE_CONFIG_DIR;
   const autoCreateDir = opencodeConfigDir ?? globalConfigDir;
   const autoCreatePath = join(autoCreateDir, 'sams.json');
+
+  // Native hosts keep reviewed config read-only. Virtual create/backfill matches v1
+  // when its best-effort writes succeed; malformed files and project overrides stay raw.
+  if (options.persist === false) {
+    const layer = (name: ConfigSource['layer'], path: string, create: boolean, fill: boolean) => {
+      const raw = readJsonFile(path), present = existsSync(path);
+      options.sources?.push({ layer: name, path, state: raw ? 'read' : present ? 'unreadable' : 'absent',
+        missing_keys: Object.keys(CONFIG_DEFAULTS).filter(key => !raw || !(key in raw)) });
+      const overrides = raw ? (fill ? { ...DEFAULT_SAMS_JSON, ...raw } : raw)
+        : !present && create ? DEFAULT_SAMS_JSON : null;
+      if (overrides) config = applyOverrides(config, overrides);
+    };
+    layer('global', globalPath, !opencodeConfigDir, true);
+    if (opencodeConfigDir) layer('custom', autoCreatePath, true, true);
+    layer('project', join(projectPath, 'sams.json'), false, false);
+    return config;
+  }
 
   if (!globalOverrides && !opencodeConfigDir) {
     // No global config and no custom dir — auto-create at XDG location (CP-022.01)

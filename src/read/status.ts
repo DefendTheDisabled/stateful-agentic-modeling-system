@@ -1,6 +1,6 @@
 /** CP-stm-084: on-demand integrity/curation observations, with no repair or consumption. */
 import type { Database } from 'bun:sqlite';
-import type { EmbeddingProvider, StatusInput, ProjectStatusReport } from '../types.js';
+import type { EmbeddingProvider, StatusInput, ProjectStatusReport, StatusHostView } from '../types.js';
 import { ENTRY_TYPES } from '../types.js';
 import { MAINTENANCE_INTERVAL } from '../constants.js';
 import { startFitStatus } from '../injection/start-fit.js';
@@ -17,6 +17,7 @@ import {
 import { searchObservationProcessCounters } from '../plugin/search-observations.js';
 
 export interface StatusDeps {
+  statusHostView?: StatusHostView;
   readDb: Database;
   federationDb: Database | null;
   federationReadDb?: Database | null;
@@ -179,6 +180,7 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
   const name = value('project_name') ?? value('project_id') ?? registry?.name ?? 'local';
   const path = local ? deps.projectPath : registry!.path;
   const anomalies: string[] = [];
+  const native = local ? deps.statusHostView : undefined;
   if (registryError) anomalies.push(`Project registry observation unavailable: ${registryError}`);
   if (registry && registry.id !== uuid) anomalies.push(`Project identity mismatch: registry ${registry.id}, opened ${uuid ?? 'missing'}`);
   function counts(table: string, where = ''): Record<string, number> {
@@ -230,14 +232,17 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
       const skipMarkers = [
         ...(Array.isArray(result.tasks_run) ? result.tasks_run : []),
         ...(Array.isArray(result.tasks_skipped) ? result.tasks_skipped : []),
-      ].filter(task => sessionBackfillSkipMarkers.has(task));
+      ].filter(task => sessionBackfillSkipMarkers.has(task)
+        && !(native && task === 'session_indexing_backfill:skipped_no_session_db'));
       if (skipMarkers.length) anomalies.push(`Last maintenance run skipped or deferred session_indexing_backfill: ${[...new Set(skipMarkers)].join(', ')}`);
       if (result.budget_exceeded) anomalies.push('Last maintenance run exceeded its budget');
     } catch (error) { maintenance = { error: message(error) }; }
   }
   // Reuse the metadata snapshot already loaded above: no extra statement or query-cache slot.
   const lastRunRaw = value('session_index_last_run'), lastRun = sessionIndexLastRun(lastRunRaw);
-  if (lastRun === 'unknown') anomalies.push(`Session-index last run unknown: ${lastRunRaw === null ? 'no record' : 'unreadable record'}`);
+  if (lastRun === 'unknown') {
+    if (!native || lastRunRaw !== null) anomalies.push(`Session-index last run unknown: ${lastRunRaw === null ? 'no record' : 'unreadable record'}`);
+  }
   else {
     if (lastRun.outcome !== 'complete') anomalies.push(`Last session-index run outcome: ${lastRun.outcome}`);
     if (lastRun.drain.ran) {
@@ -265,7 +270,8 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
     state_entries: { by_embedding_status: stateCounts, complete_without_vector: missing, ...(vectorError ? { vector_error: vectorError } : {}),
       session_numbers_ahead: sessionNumbersAhead, ...(sessionNumbersError ? { session_numbers_error: sessionNumbersError } : {}) },
     maintenance, session_index: { session_embedding_cursor: value('session_embedding_cursor'),
-      session_reconciliation_cursor: value('session_reconciliation_cursor'), by_embedding_status: sessionCounts, last_run: lastRun },
+       session_reconciliation_cursor: value('session_reconciliation_cursor'), by_embedding_status: sessionCounts, last_run: lastRun,
+       ...(native ? { indexing: native.sessionIndexing } : {}) },
     notifications, curation: await getMaintenanceCandidates(db), anomalies,
     search: searchStatus(db, local, anomalies),
   };
@@ -273,14 +279,19 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
     if (!deps.embeddingProvider) report.embedding_service = 'unknown';
     else {
       const health = getEmbeddingAvailability();
-      report.embedding_service = health.available
+      const configured = deps.embeddingProvider.localUnavailable;
+      report.embedding_service = health.available && configured?.detail === 'model_artifacts_missing'
+        ? { available: false, ...configured, model_id: deps.embeddingProvider.modelId, dimensions: deps.embeddingProvider.dimensions }
+        : health.available
         ? deps.embeddingProvider.localUnavailable ? { available: false, reason: 'broker_composition_refused' } : { available: true }
         : { available: false, reason: health.reason, since: new Date(health.enteredAtMs).toISOString() };
-      if (!report.embedding_service.available) anomalies.push(`Local embedding service unavailable: ${report.embedding_service.reason}`);
+      if (!report.embedding_service.available && !(health.available && configured?.detail === 'model_artifacts_missing'))
+        anomalies.push(`Local embedding service unavailable: ${report.embedding_service.reason}`);
     }
-    report.session_pipeline = deps.sessionPipeline ? {
+    if (native) report.configuration = native.configuration;
+    report.session_pipeline = native?.sessionPipeline ?? (deps.sessionPipeline ? {
       ...deps.sessionPipeline, observation: 'Recorded process-local liveness latch, not current indexing health',
-    } : 'unknown';
+    } : 'unknown');
   }
   // CP-stm-088 r3 D1: the start-fit record from the project_meta rows read above, and the current assessment entries;
   // entry IDs in display form when the project has a name.

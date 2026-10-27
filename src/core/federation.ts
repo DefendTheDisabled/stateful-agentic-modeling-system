@@ -14,6 +14,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { applyFederationPragmas, applyConnectionPragmas, loadExtensions } from './database.js';
 import { runMigrations } from './migrations.js';
+import { admitRemoteDatabase } from './remote-admission.js';
 import { SAMSError, ValidationError } from '../errors.js';
 import type { ProjectRegistration, RegistryEntryType } from '../types.js';
 
@@ -525,6 +526,7 @@ export function closeCachedTargetDbs(): void {
  * Lazily cached — connections remain open for repeated cross-project writes.
  */
 export function openTargetDb(dbPath: string): Database {
+  admitRemoteDatabase(dbPath);
   const cached = targetDbCache.get(dbPath);
   if (cached) return cached;
 

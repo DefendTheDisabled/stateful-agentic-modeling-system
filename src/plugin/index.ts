@@ -268,7 +268,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // the search-result metadata the available visibility path there. Leaving a
   // false invariant here is what would let a later implementer assume coverage
   // the code does not provide (§11.3 item 40).
-  const resolvedConfig = resolveConfig(projectPath, environment);
+  const resolvedConfig = options?.host?.resolvedConfig ?? resolveConfig(projectPath, environment);
 
   // ─── Upgrade debug logger from config (OR with SAMS_DEBUG env var) ─
   // Must happen before ANY samsDebug calls to avoid losing early messages.

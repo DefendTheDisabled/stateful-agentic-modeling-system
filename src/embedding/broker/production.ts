@@ -142,6 +142,14 @@ import { installEmbeddingBrokerSlot, lookupEmbeddingBrokerSlot } from './realm-s
  * {@link modelClosureFor} rather than each holding a copy that would need to change together.
  */
 const TOKENIZER_CLOSURE = ['tokenizer.json', 'tokenizer_config.json'];
+
+/** Fresh closure view for a host's stat-only provisioning check; no model bytes are read. */
+export function expectedModelArtifacts(provider: ExecutionProvider): { base: string; files: string[] } | null {
+  if (process.platform !== 'win32') return null;
+  const binding = bindingForProvider(provider);
+  return binding ? { base: join(resolveModelsRoot(), ...EMBEDDING_MODEL_ID.split('/')),
+    files: [...modelClosureFor(binding), ...TOKENIZER_CLOSURE] } : null;
+}
 const QUERY_PREFIX = 'search_query: ';
 const DOCUMENT_PREFIX = 'search_document: ';
 const POOLING = 'mean';

@@ -8,6 +8,7 @@ import type { ClaimTable, ClaimTracker } from './settlement.js';
 import { embeddingClaimLease } from './settlement.js';
 
 export interface SamsHostCapabilities {
+  resolvedConfig?: SamsConfig;
   sessionRuntime?: (input: { db: Database; dbPath: string; projectPath: string }) => {
     db: Database | null; path: string | null; projectId: string | null;
     pipeline: SessionPipelineState; runner: SessionIndexRunner; unavailable?: string;
@@ -26,18 +27,20 @@ export interface SamsHostCapabilities {
   backupLifetime?: { run: OwnedRun; waitForClose: true };
 }
 
-/** P1 has no native session readers/indexer. Never run the v1 discovery or tripwire. */
+export const INDEXING_INACTIVE = 'Session indexing is not yet available on OpenCode v2; existing session indexes are read-only.';
+
+/** Native history readers are separate. Never run the v1 discovery, indexer or tripwire. */
 export function capabilities(activation: Activation, configureDebug: (config: SamsConfig) => void): SamsHostCapabilities {
   return {
     owner: activation.owner, abort: activation.abort, run: activation.run, schedule: activation.schedule.bind(activation), configureDebug,
     sessionRuntime: () => ({
       db: null, path: null, projectId: null,
-      // This internal legacy DTO is not exposed as v2 source health. P3 adds native status.
+      // Dormant legacy latch for shared internals; the typed native status view replaces it.
       pipeline: createLivenessState(),
       runner: { start: () => 'skipped_no_session_db', whenIdle: () => Promise.resolve() },
-      unavailable: 'SAMS v2 session source is not installed in P1; P3/P4 and P7 pending',
+      unavailable: INDEXING_INACTIVE,
     }),
-    installTemplates: () => {}, // Native registrations arrive in P5; never run the v1 installer.
+    installTemplates: () => {}, // Native registrations replace the v1 installer.
     readiness: {
       publish: (_root, route) => activation.publishReady(route),
       release: () => { activation.ready = false; },

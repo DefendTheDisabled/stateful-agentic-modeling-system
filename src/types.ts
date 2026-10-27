@@ -339,7 +339,8 @@ export type EmbeddingDevice = 'auto' | 'webgpu' | 'cuda' | 'dml' | 'cpu';
  */
 export interface EmbeddingProvider {
   /** CP-stm-079: local composition refusal; no realm mirror or health ownership. */
-  readonly localUnavailable?: { readonly reason: 'broker_composition_refused'; readonly detail: 'realm_composition_conflict' };
+  readonly localUnavailable?: { readonly reason: 'broker_composition_refused';
+    readonly detail: 'realm_composition_conflict' | 'model_artifacts_missing'; readonly explanation?: string };
   /** Embed document text for indexing (prefix: search_document:) */
   embedDocument(text: string): Promise<Float32Array | null>;
   /** Embed query text for retrieval (prefix: search_query:) */
@@ -1476,12 +1477,20 @@ export interface StateReplacementInfo {
   current_successor: string | null;
 }
 export interface StatusInput { projects?: string[] }
+/** Optional host projection; omitted by v1. No legacy liveness fields are implied. */
+export interface StatusHostView {
+  sessionPipeline: { host: 'v2'; indexing: 'inactive'; observation: string };
+  sessionIndexing: { active: false; existing_indexes: 'read-only'; observation: string };
+  configuration: { mode: 'read-only'; observation: string;
+    sources: Array<{ layer: string; path: string; state: string; missing_keys: string[] }> };
+}
 export interface ProjectStatusReport {
   identity: { name: string; uuid: string | null; path: string; registry_match: unknown };
   state_entries: { by_embedding_status: Record<string, number>; complete_without_vector: number | 'unknown'; vector_error?: string;
     session_numbers_ahead: number | 'unknown'; session_numbers_error?: string };
   maintenance: Record<string, unknown> | 'no record';
   session_index: {
+    indexing?: StatusHostView['sessionIndexing'];
     session_embedding_cursor: string | null; session_reconciliation_cursor: string | null; by_embedding_status: Record<string, number>;
     /** Recorded last-run health, not a claim about a run currently in progress. */
     last_run: 'unknown' | {
@@ -1496,7 +1505,9 @@ export interface ProjectStatusReport {
   };
   notifications: Record<string, unknown>;
   curation: CurationReport;
-  embedding_service?: 'unknown' | { available: boolean; reason?: string; since?: string };
+  embedding_service?: 'unknown' | { available: boolean; reason?: string; since?: string;
+    detail?: string; explanation?: string; model_id?: string; dimensions?: number };
+  configuration?: StatusHostView['configuration'];
   session_pipeline?: unknown;
   /** CP-stm-087: observed search ranking, word-match index and search/fetch observation state (unknown is not zero). */
   search?: Record<string, unknown>;

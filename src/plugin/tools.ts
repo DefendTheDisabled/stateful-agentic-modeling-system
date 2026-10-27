@@ -91,6 +91,8 @@ import { computeObservedRevision } from '../injection/revision.js';
 import { STORAGE_STRENGTH_CAP, SAMS_SQL_MAINTENANCE_PERMISSION, SEARCH_RANKING_FAMILY } from '../constants.js';
 import { rateRetrieval } from '../read/feedback.js';
 import { getStatus } from '../read/status.js';
+import type { StatusHostView } from '../types.js';
+import { admitRemoteDatabase } from '../core/remote-admission.js';
 import {
   VersionConflictError,
   EntrySupersededError,
@@ -131,6 +133,7 @@ export interface SessionOperations {
 
 /** Dependencies for creating OpenCode tool definitions */
 export interface ToolRegistrationDeps {
+  statusHostView?: StatusHostView;
   db: Database;
   readDb: Database;
   embeddingProvider: EmbeddingProvider | null;
@@ -572,6 +575,7 @@ function applyRemoteMode3Batch(
   sessionId: string,
   executionHooks?: Mode3ExecutionHooks,
 ): void {
+  admitRemoteDatabase(batch.dbPath);
   const remoteDb = new Database(batch.dbPath);
   try {
     remoteDb.exec('PRAGMA busy_timeout = 2000');

@@ -9,6 +9,7 @@ import { maintenanceAsk } from './permission.js';
 import { sessionOperations } from './session-tools.js';
 import { sessionDatabase } from './session-db.js';
 import { observationHost } from './observations.js';
+import type { StatusHostView } from '../../types.js';
 
 const unavailableReason = 'SAMS session history on OpenCode v2 is unavailable in P2; native session operations arrive in P4.';
 const unavailable = () => ({ unavailable: true as const, error: unavailableReason, reason: unavailableReason });
@@ -60,14 +61,14 @@ export async function adaptTools(context: Context, activation: Activation, defin
 }
 
 export async function registerTools(context: Context, activation: Activation, state: SAMSPluginState,
-  environment: NodeJS.ProcessEnv = process.env): Promise<void> {
+  environment: NodeJS.ProcessEnv = process.env, statusHostView?: StatusHostView): Promise<void> {
   const bulk = sessionDatabase(context.app.channel, environment);
   activation.own('session-bulk-reader', () => bulk.close());
   await adaptTools(context, activation, createOpenCodeTools({
     db: state.db!, readDb: state.readDb!, embeddingProvider: state.embeddingProvider,
     sessionManager: state.sessionManager, federationDb: state.federationDb, federationReadDb: state.federationReadDb,
     projectPath: state.projectPath, sessionDb: state.sessionDb, vecAvailable: state.vecAvailable,
-    resolvedConfig: state.resolvedConfig, sessionPipeline: state.sessionPipeline,
+    resolvedConfig: state.resolvedConfig, sessionPipeline: state.sessionPipeline, statusHostView,
     sessionOperations: sessionOperations(context, state, () => bulk.get()), observationHost: observationHost(() => bulk.get()),
   }));
 }

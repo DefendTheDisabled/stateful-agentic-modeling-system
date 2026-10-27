@@ -3,7 +3,11 @@ import type { EmbeddingProvider } from '../../types.js';
 import { initializePlugin, shutdownPlugin, type SAMSPluginState } from '../../plugin/index.js';
 import { closeCachedTargetDbs } from '../../core/federation.js';
 import { Activation } from './activation.js';
-import { capabilities } from './capabilities.js';
+import { capabilities, INDEXING_INACTIVE } from './capabilities.js';
+import { resolveConfig, type ConfigSource } from '../../plugin/config.js';
+import { admitStoredSchemas } from './admission.js';
+import { configuredModelAbsence } from './model-availability.js';
+import type { StatusHostView } from '../../types.js';
 import { resolvePaths } from './paths.js';
 import { debugSink } from './debug-sink.js';
 import { registerCotenancyProbe } from './cotenancy-probe.js';
@@ -35,14 +39,25 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     // cache close follows the module's ordinary scope; no realm reset is introduced here.
     host.releaseTargetCache = closeCachedTargetDbs;
     await registerOutage(context, activation);
+    const sources: ConfigSource[] = [];
+    host.resolvedConfig = resolveConfig(paths.project, paths.environment, { persist: false, sources });
+    admitStoredSchemas(paths.project, host.resolvedConfig, paths.environment);
+    const embeddingProvider = options.embeddingProvider === undefined
+      ? configuredModelAbsence(host.resolvedConfig) : options.embeddingProvider;
+    const statusHostView: StatusHostView = {
+      sessionPipeline: { host: 'v2', indexing: 'inactive', observation: INDEXING_INACTIVE },
+      sessionIndexing: { active: false, existing_indexes: 'read-only', observation: INDEXING_INACTIVE },
+      configuration: { mode: 'read-only', sources,
+        observation: 'SAMS reads sams.json on OpenCode v2 without writing it. Missing keys take defaults or higher-priority layers; invalid present values are not diagnosed here.' },
+    };
     const state = initializePlugin({ projectPath: paths.project, environment: paths.environment,
-      embeddingProvider: options.embeddingProvider, host,
+      embeddingProvider, host,
       acquireConfiguredRoster: () => acquireConfiguredRoster(context, 2000, activation.abort.signal) });
     activation.own(`runtime:${state.dbPath}`, () => shutdownPlugin(state));
     // Stop the live watcher before draining any handler that may be using its DB.
     activation.register(() => state.fileWatcher?.stop());
     registerCotenancyProbe(activation, state, paths.home);
-    await registerTools(context, activation, state, paths.environment);
+    await registerTools(context, activation, state, paths.environment, statusHostView);
     await registerShaping(context, activation, state);
     await registerCompaction(context, activation);
     const work = await registerWork(context, activation, state);
