@@ -13,6 +13,8 @@ import { registerWork } from './work.js';
 import { registerEvents } from './events.js';
 import { acquireConfiguredRoster } from './roster.js';
 import { registerDelegation } from './delegation.js';
+import { registerTemplates } from './templates.js';
+import { registerCompaction } from './compaction.js';
 
 export interface SetupOptions {
   environment?: NodeJS.ProcessEnv;
@@ -26,6 +28,7 @@ export async function setup(context: Context, options: SetupOptions = {}) {
   let sink = debugSink(paths.config, false);
   const activation = new Activation(`${paths.project}#${context.location.workspaceID ?? ''}`, (event, detail) => sink(event, detail));
   try {
+    await registerTemplates(context, activation);
     const host = capabilities(activation, config => { sink = debugSink(paths.config, config.debug || config.debug_verbose); });
     // P1-W2 observes actual cache sharing in both packet layouts. Until that observation,
     // cache close follows the module's ordinary scope; no realm reset is introduced here.
@@ -39,6 +42,7 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     registerCotenancyProbe(activation, state, paths.home);
     await registerTools(context, activation, state, paths.environment);
     await registerShaping(context, activation, state);
+    await registerCompaction(context, activation);
     const work = await registerWork(context, activation, state);
     const delegation = await registerDelegation(context, activation, state);
     registerEvents(context, activation, { ...work, manager: state.sessionManager, created: delegation.created });

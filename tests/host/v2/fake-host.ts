@@ -1,4 +1,4 @@
-import type { Context, Cleanup, ToolInfo, ToolContext, PermissionInput, ShapingKind, ShapingRequest, SessionInfo,
+import type { Context, Cleanup, ToolInfo, ToolContext, PermissionInput, ShapingKind, ShapingRequest, SessionInfo, AgentInfo, AgentEditor, SkillInfo, SkillEditor,
   SessionHooks, SessionPrompt, MessagesInput, ChangesInput, ChangesResult, EncodedSessionMessage, SyntheticInput, SyntheticItem, SessionEvent, StoredNotice, ToolAfter } from '@sams/opencode-v2';
 
 // Native IDs are unique across Locations, not per fakeHost invocation (P4 moves).
@@ -8,6 +8,7 @@ let nextID = 0;
 export function fakeHost(directory: string, canonical = directory) {
   let disposer: Cleanup | undefined;
   const tools = new Map<string, ToolInfo>();
+  const registeredAgents = new Map<string, AgentInfo>(), registeredSkills = new Map<string, SkillInfo>();
   const toolAfter: Array<(event: ToolAfter) => void | Promise<void>> = [];
   const assertions: PermissionInput[] = [];
   const permissionHooks: Array<(evaluation: { effect: 'allow' | 'ask' | 'deny' }) => void> = [];
@@ -50,9 +51,34 @@ export function fakeHost(directory: string, canonical = directory) {
     location: { directory, project: { id: 'fixture-project', directory: canonical, canonical } },
     app: { name: 'opencode', version: '8408fe5178', channel: 'test' },
     options: {}, generationCalls: 0, subscriptions: 0,
-    tools, assertions, hooks, sessions, messageRows, messageFailures, waiting, queuedPrompts: prompts, controlAhead,
+    tools, assertions, hooks, sessions, messageRows, messageFailures, waiting, queuedPrompts: prompts, controlAhead, registeredAgents, registeredSkills,
     agents: [] as Array<{ id: string }>, rosterCalls: 0, wakes: 0,
-    agent: { async list() { host.rosterCalls++; return { location: { directory }, data: host.agents }; } },
+    agent: {
+      async list() { host.rosterCalls++; return { location: { directory }, data: [...host.agents,
+        ...[...registeredAgents.values()].filter(agent => !host.agents.some(existing => existing.id === agent.id))] }; },
+      async transform(callback: (editor: AgentEditor) => void) {
+        const previous = new Map([...registeredAgents].map(([id, info]) => [id, structuredClone(info)]));
+        callback({ update(id, update) {
+          const current = registeredAgents.get(id) ?? { id, name: id, request: { settings: {}, headers: {}, body: {} },
+            mode: 'primary', hidden: false, permissions: [
+              { action: '*', resource: '*', effect: 'allow' },
+              { action: 'read', resource: '*.env', effect: 'ask' },
+              { action: 'read', resource: '*.env.*', effect: 'ask' },
+              { action: 'read', resource: '*.env.example', effect: 'allow' },
+            ] } satisfies AgentInfo;
+          update(current); registeredAgents.set(id, current);
+        } });
+        return { dispose: async () => { registeredAgents.clear(); for (const [id, info] of previous) registeredAgents.set(id, info); } };
+      },
+    },
+    skill: {
+      async transform(callback: (editor: SkillEditor) => void) {
+        const previous = new Map(registeredSkills);
+        callback({ add(skill) { registeredSkills.set(skill.id, skill); } });
+        return { dispose: async () => { registeredSkills.clear(); for (const [id, info] of previous) registeredSkills.set(id, info); } };
+      },
+      async list() { return { location: { directory }, data: [...registeredSkills.values()] }; },
+    },
     session: {
       changes: undefined as ((input: ChangesInput) => Promise<ChangesResult>) | undefined,
       async get({ sessionID }: { sessionID: string }): Promise<SessionInfo> {
