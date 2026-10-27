@@ -228,7 +228,9 @@ export function createHookHistory(session: Pick<Context['session'], 'messages' |
       const first = users.at(-ACTIVATION_KEYWORD_WINDOW) ?? users[0];
       const boundary = first ? messages.indexOf(first) : messages.length;
       return { deps: entry.deps, get minimalStartPresent() { return entry.minimalStartPresent; }, authoredUserIDs: entry.authoredUserIDs,
-        lookup: entry.lookup, latestAuthoredPrompt: prompts.at(-1) ?? null,
+        lookup: entry.lookup,
+        /** Test-only reference probe; production consumes recentMessages. */
+        get latestAuthoredPrompt() { return prompts.at(-1) ?? null; },
         get recentMessages() { return [...prompts.slice(-1).filter(message => messages.indexOf(message) < boundary), ...messages.slice(boundary)]
           .filter(message => entry.lookup(message.info.id) !== null); } };
     },

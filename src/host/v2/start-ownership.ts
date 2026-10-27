@@ -1,14 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Database } from 'bun:sqlite';
-import type { HistorySource } from './history.js';
-import { samsNotice } from './normalize.js';
 import { pendingStartKey } from './pending-start.js';
 
 const prefix = 'v2.start_owner:';
+const foreignPrefix = 'v2.start_foreign:';
 
-/** Seek distinct session prefixes, then seek the notice within each prefix. No
- * persistent index/backfill and no negative cache that could miss an UPDATE or
- * deletion. The uncommon cross-session path grows with sessions, not log rows. */
+/** Cold provenance lookup only; persist either verdict to avoid repeating O(S) work. */
 export const CROSS_SESSION_START = `WITH RECURSIVE owners(session_id) AS (
   SELECT MIN(session_id) FROM injection_log WHERE notice_key IS NOT NULL
   UNION ALL
@@ -23,16 +20,30 @@ SELECT 1 FROM owners WHERE session_id IS NOT NULL AND EXISTS (
 /** Project-local provenance, separate from CP060 store presence and pending delivery.
  * Empty/minimal selections have no injection_log entries. Retiring their pending
  * delivery must not erase the evidence that THIS project selected their key. */
-export function startOwnership(db: Database, projectPath: string) {
+export function startOwnership(db: Database, projectPath: string,
+  report: (kind: string, error: unknown) => void = (kind, error) => console.warn(kind, String(error))) {
   const project = createHash('sha256').update(projectPath).digest('hex');
+  const record = (key: string) => db.transaction(() => {
+    db.query('INSERT OR IGNORE INTO project_meta (key,value) VALUES (?,?)').run(prefix + key, projectPath);
+    db.query('DELETE FROM project_meta WHERE key = ?').run(foreignPrefix + key);
+  })();
   const owns = (sessionID: string, key: string): boolean => {
-    if (db.query('SELECT 1 FROM project_meta WHERE key = ?').get(prefix + key)) return true;
     if (db.query('SELECT 1 FROM injection_log WHERE session_id = ? AND notice_key = ? LIMIT 1').get(sessionID, key)) return true;
     const pending = db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get(pendingStartKey(sessionID));
     // Invalid pending state proves nothing. Let pendingStartStore's existing
     // validator retire it after this view succeeds; actual DB failures still throw.
     try { if (pending && JSON.parse(pending.value)?.key === key) return true; } catch { /* invalid pending proves nothing */ }
-    return !!db.query(CROSS_SESSION_START).get(key);
+    if (db.query('SELECT 1 FROM project_meta WHERE key = ?').get(prefix + key)) return true;
+    if (db.query('SELECT 1 FROM project_meta WHERE key = ?').get(foreignPrefix + key)) return false;
+    const owned = !!db.query(CROSS_SESSION_START).get(key);
+    try {
+      if (owned) record(key);
+      else db.query('INSERT OR IGNORE INTO project_meta (key,value) VALUES (?,?)').run(foreignPrefix + key, projectPath);
+    } catch (error) {
+      // Cache writes cannot turn a known scan answer into an unavailable hook.
+      try { report('start-ownership:cache', error); } catch { /* nonfatal observer */ }
+    }
+    return owned;
   };
   return {
     owns,
@@ -45,21 +56,6 @@ export function startOwnership(db: Database, projectPath: string) {
     },
     snapshot<T>(read: () => T): T { return db.transaction(read)(); },
     minimalKey: (epoch: string) => `minimal:${epoch}:${project}`,
-    record(key: string) {
-      db.query('INSERT OR IGNORE INTO project_meta (key,value) VALUES (?,?)').run(prefix + key, projectPath);
-    },
-    /** Full-refresh comparison helper; production uses owns/generation at query time. */
-    source(source: HistorySource): HistorySource {
-      return { status: source.status, async read(sessionID) {
-        const rows = await source.read(sessionID);
-        return rows.map(row => {
-          const marker = samsNotice(row);
-          if (!marker || marker.kind !== 'context' || owns(sessionID, marker.key)) return row;
-          // Only this activation's materialized recognition changes; stored bytes and the
-          // actual request remain untouched. A foreign start is not local selection proof.
-          return { ...row, metadata: { ...row.metadata, stored_notice: { ...marker, producer: 'sams-foreign-project' } } };
-        });
-      } };
-    },
+    record,
   };
 }

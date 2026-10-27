@@ -118,7 +118,9 @@ function materialize(store: Store, sessionID: string, revision: string, beforeID
     return { notices: projected, noticeKeys, carriers, compaction: compaction ? { ...compaction } : null, presence: { ...facts.presence } };
   }
   return { get viewGeneration() { return local.epoch(beforeID === undefined ? revision : JSON.stringify([revision, beforeID])); }, lookup, readHistory,
-    get recentMessages() { return recentMessages(); }, get latestAuthoredPrompt() { return recentPrompts[0] ? lookup(recentPrompts[0].message.id) : null; },
+    get recentMessages() { return recentMessages(); },
+    /** Test-only reference probe; production consumes recentMessages, not this getter. */
+    get latestAuthoredPrompt() { return recentPrompts[0] ? lookup(recentPrompts[0].message.id) : null; },
     authoredUserIDs: { has: (id: string) => find(id)?.message.type === 'user' },
     get minimalStartPresent() { return local.query().minimal; } };
 }
@@ -184,7 +186,9 @@ export function createChangesAdapter(source: ChangesSource, startFacts?: Message
           catch (error) { return { status: 'unavailable', reason: sourceFailure(error) }; }
         }, ...(startFacts ? { startFacts } : {}),
       };
-      return { deps, lookup: data?.lookup ?? (() => null), latestAuthoredPrompt: data?.latestAuthoredPrompt ?? null,
+      return { deps, lookup: data?.lookup ?? (() => null),
+        /** Test-only reference probe; keep lazy so production does not evaluate it. */
+        get latestAuthoredPrompt() { return data?.latestAuthoredPrompt ?? null; },
         get recentMessages() { return data?.recentMessages ?? []; }, authoredUserIDs: data?.authoredUserIDs ?? { has: () => false },
         get minimalStartPresent() { return data?.minimalStartPresent ?? false; } };
     },
