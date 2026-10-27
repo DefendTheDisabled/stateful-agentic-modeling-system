@@ -3447,7 +3447,7 @@ export function runCp060TimedProcess(
       return result;
     }
     // Bun 1.3.14/Windows can expire a stale synchronous timer in milliseconds.
-    // Retry only once, with the original budget; report only an admitted retry.
+    // Retry only once, using the remaining budget; report only an admitted retry.
     verifyExecutable('before');
   }
 }
