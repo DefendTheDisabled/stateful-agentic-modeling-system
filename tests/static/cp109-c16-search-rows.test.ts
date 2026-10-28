@@ -9,7 +9,7 @@ import { resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 
 const manager = readFileSync(resolve(import.meta.dir, '../..', 'src/templates/agent/state-manager.md'), 'utf8');
-const CLAUSE = 'For a check that state already holds or lacks something, set `max_results` to 15: a needed entry can rank just past the tenth row.';
+const CLAUSE = 'For an existence or absence check, request at least 15 rows (`max_results`): a needed entry can rank just past the tenth row.';
 
 describe('CP-stm-109 C16: search rows for existence checks', () => {
   test('the sams_search row carries the clause', () => {

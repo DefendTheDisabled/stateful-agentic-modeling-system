@@ -41,3 +41,12 @@ describe('CP-stm-109 C5: one subject test, stated at each home', () => {
     expect(bullet).not.toContain('closure or retirement record that ends');
   });
 });
+
+describe("CP-stm-109 C5 (review S2): the directors' guide holds no second subject test", () => {
+  const guide = readFileSync(resolve(import.meta.dir, '../..', 'src/templates/skills/sams-state-update/SKILL.md'), 'utf8');
+  test('it says ratings follow the continuing question and work, and leaves the test to state-manager', () => {
+    expect(guide).toContain('**Ratings follow the subject.** Ratings carry at their original times while the successor continues the question and work the old entry informed. Describe any intended change of subject in your request; state-manager applies its subject-continuity test when it writes.');
+    expect(guide).not.toContain('A corrected or reversed claim about the same topic is the same subject.');
+    expect(guide).not.toContain('state-manager then declares `different_subject`');
+  });
+});

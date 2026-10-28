@@ -24,6 +24,7 @@ describe('CP-stm-109 C11: standing-limit upkeep stays in the prompt; only the on
     expect(manager).toContain('load `/state-migration` and follow its One-time convention pass');
     expect(manager).not.toContain('In the one-time pass return drafted entries unwritten');
     expect(skill('state-migration')).toContain('- **One-time convention pass.**');
+    expect(skill('state-migration')).toContain('When loaded solely for the One-time convention pass, follow that subsection; the migration transfer and preflight procedures do not apply.');
     expect(skill('state-migration')).toContain('**Write that checked set with `skip_audn: true`**');
     expect(skill('state-migration')).toContain("returns the drafted limit entries unwritten; the requester arranges another agent's source check of each");
   });

@@ -6,6 +6,8 @@ description: "Ingest existing state files, bootstrap from session history, or re
 # SAMS State Migration — Operational Protocol
 Edited by: Partner-Opus 2026-10-27T20:29-05:00 — CP-stm-109 text candidate; history and reasons are in Git.
 
+When loaded solely for the One-time convention pass, follow that subsection; the migration transfer and preflight procedures do not apply.
+
 ## Purpose
 
 You (state-manager) load this skill when migrating existing state files into SAMS, bootstrapping a project from session history, or reconciling after a fallback episode. This skill provides segmentation rules, classification heuristics, temporal policy, verification gates, and session-based bootstrap procedure.
