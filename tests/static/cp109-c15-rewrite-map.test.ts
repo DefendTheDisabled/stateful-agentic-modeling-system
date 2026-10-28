@@ -24,6 +24,9 @@ describe('CP-stm-109 C15: the rewrite map', () => {
     expect(manager).toContain("or your check of the old text's conditions (next paragraph) finds one the successor lost unintentionally, `sams_update` that successor, in the same request, to carry, cite or restore it: that completes the supersession or merge");
     expect(manager).not.toContain('`dropped` list');
   });
+  test('a standing condition is not settled by its current case (M6, R022-r3)', () => {
+    expect(manager).toContain('A condition that applies to each case of a step, such as field tests before each merge, still applies to the cases to come when the current case meets it or a newer condition is added: keep it unless the request or the current state ends it.');
+  });
   test('it sits under item 7, before item 8, away from the subject paragraph', () => {
     const map = manager.indexOf('When a write rewrites or condenses most of an entry');
     expect(map).toBeGreaterThan(manager.indexOf('7. **Qualifications in the body.**'));
