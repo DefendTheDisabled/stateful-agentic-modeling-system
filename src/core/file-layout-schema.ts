@@ -2,10 +2,12 @@
 import type { Database } from 'bun:sqlite';
 import { FILE_INDEX_LAYOUT_VERSION } from '../constants.js';
 
-export const FILE_LAYOUT_MIGRATION_VERSION = 21;
+// Registry (ISC 12723): 19 after genuine 18 (CP-106); CP-108 takes 20 after 19. Literals, not schema.ts's
+// constants: schema.ts imports this module. tests/files/cp111-source-state.test.ts asserts they agree.
+export const FILE_LAYOUT_MIGRATION_VERSION = 19;
 export const FILE_LAYOUT_MIGRATION_NAME = 'cp111_file_layout_scope';
-export const FILE_LAYOUT_PREDECESSOR_VERSION = 20;
-export const FILE_LAYOUT_PREDECESSOR_NAME = 'cp108_vector_space_switch';
+export const FILE_LAYOUT_PREDECESSOR_VERSION = 18;
+export const FILE_LAYOUT_PREDECESSOR_NAME = 'cp106_vector_provenance';
 export const FILE_SOURCE_STATE_KEY = 'file_index_source_state';
 
 export const FILE_MANIFEST_LAYOUT_COLUMNS = [
@@ -99,7 +101,7 @@ function stamp(db: Database, version: number): { name: string } | null {
   finally { statement.finalize(); }
 }
 
-/** Preflight after MAX skipped a slot; pending20 is allowed until21 actually executes. */
+/** Preflight after MAX skipped a slot; a pending predecessor is allowed until 19 actually executes. */
 export function fileLayoutSlotConflict(db: Database): string | null {
   const own = stamp(db, FILE_LAYOUT_MIGRATION_VERSION);
   if (own && own.name !== FILE_LAYOUT_MIGRATION_NAME) return `CP111_MIGRATION_SLOT_CONFLICT: expected ${FILE_LAYOUT_MIGRATION_VERSION} '${FILE_LAYOUT_MIGRATION_NAME}', found '${own.name}'; use the owning build or a compatible backup; do not edit migration stamps`;
@@ -115,7 +117,7 @@ export function fileLayoutSlotConflict(db: Database): string | null {
   return null;
 }
 
-/** Called under the migration/repair lock, before applying21. Never invents a predecessor. */
+/** Called under the migration/repair lock, before applying 19. Never invents a predecessor. */
 export function fileLayoutPredecessorConflict(db: Database): string | null {
   const predecessor = stamp(db, FILE_LAYOUT_PREDECESSOR_VERSION);
   return predecessor?.name === FILE_LAYOUT_PREDECESSOR_NAME ? null

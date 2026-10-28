@@ -2,8 +2,9 @@
  * CP-stm-111 adapter unit (CP §8.1, §6.1, §11 gate 6): what file_search tells an agent and how its rows are delivered.
  * Author: Assistant-Sonnet 2026-10-28T03:36-05:00
  *
- * Three groups, none needing a migrated database (the migrated fixture is unavailable on this branch until CP-108's
- * migration 20 exists; these tests build tools over an empty in-memory database or use no database at all):
+ * Three groups, none needing a migrated database (written when CP-111 was numbered 21 after CP-108's 20; since the
+ * ISC 12723 renumber to 19 a migrated fixture is available, but these tests still build tools over an empty in-memory
+ * database or use no database at all):
  *   1. the native tool and the MCP bridge publish one description, one path-pattern text, one heading text and the
  *      DDL's categories, and a drifted copy is detected;
  *   2. the facts those texts claim are true of the real mechanisms they describe (SQLite GLOB, the label bound, the

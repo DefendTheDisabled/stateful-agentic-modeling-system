@@ -1,8 +1,10 @@
 import { describe, test, expect } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { applySchema } from '../../src/core/schema.js';
-import { runMigrations } from '../../src/core/migrations.js';
-import { applyFileLayoutSchema, missingFileLayoutGuards, fileLayoutPredecessorConflict } from '../../src/core/file-layout-schema.js';
+import { runMigrations, getMigrationManifest } from '../../src/core/migrations.js';
+import { VECTOR_PROVENANCE_MIGRATION_VERSION, VECTOR_PROVENANCE_MIGRATION_NAME } from '../../src/core/schema.js';
+import { applyFileLayoutSchema, missingFileLayoutGuards, fileLayoutPredecessorConflict, FILE_LAYOUT_MIGRATION_VERSION,
+  FILE_LAYOUT_PREDECESSOR_VERSION, FILE_LAYOUT_PREDECESSOR_NAME } from '../../src/core/file-layout-schema.js';
 import { FileScope } from '../../src/files/scope.js';
 import { attachFileProducer, publishFileSourceScan, publishFileSourceReady, fileSourceState, fileProducerMatches,
   resetFileSourceReadiness, initialiseFileSourceReadiness } from '../../src/files/source-state.js';
@@ -16,12 +18,22 @@ function manifest(db: Database, scope = 1, error: string | null = null): number 
   return Number(r.lastInsertRowid);
 }
 
-describe('CP111 structural source state (no migration20 fiction)', () => {
-  test('fresh migration2 tolerates additive source columns, then refuses missing genuine20', () => {
+describe('CP111 structural source state (migration 19 after genuine 18)', () => {
+  test('registry: 19 cp111 binds the immediately preceding manifest slot, CP-106 18', () => {
+    expect(FILE_LAYOUT_MIGRATION_VERSION).toBe(19);
+    expect(FILE_LAYOUT_PREDECESSOR_VERSION).toBe(VECTOR_PROVENANCE_MIGRATION_VERSION);
+    expect(FILE_LAYOUT_PREDECESSOR_NAME).toBe(VECTOR_PROVENANCE_MIGRATION_NAME);
+    const manifest = getMigrationManifest(), at = manifest.findIndex(m => m.version === FILE_LAYOUT_MIGRATION_VERSION);
+    expect(manifest[at]).toEqual({ version: 19, name: 'cp111_file_layout_scope' });
+    expect(manifest[at - 1]).toEqual({ version: FILE_LAYOUT_PREDECESSOR_VERSION, name: FILE_LAYOUT_PREDECESSOR_NAME });
+  });
+  test('fresh migration2 tolerates additive source columns and the run reaches genuine 19 after 18', () => {
     const db = new Database(':memory:'); try {
       const run = runMigrations(db);
-      expect(run.applied).toContain(2); expect(run.applied).toContain(18);
-      expect(run.success).toBeFalse(); expect(run.error).toContain('CP111_PREDECESSOR');
+      expect(run.success).toBeTrue(); expect(run.applied).toContain(2); expect(run.applied).toContain(18);
+      expect(run.applied.at(-1)).toBe(19);
+      expect(db.query<{ name: string }, []>('SELECT name FROM schema_migrations WHERE version=19').get()!.name)
+        .toBe('cp111_file_layout_scope');
       expect(db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM schema_migrations WHERE version>=20').get()!.n).toBe(0);
     } finally { db.close(); }
   });
@@ -29,9 +41,21 @@ describe('CP111 structural source state (no migration20 fiction)', () => {
     const db = fixture();
     try {
       applyFileLayoutSchema(db); expect(missingFileLayoutGuards(db)).toEqual([]);
-      expect(fileLayoutPredecessorConflict(db)).toContain('20');
+      expect(fileLayoutPredecessorConflict(db)).toContain("18 'cp106_vector_provenance'");
       expect(db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM schema_migrations').get()!.n).toBe(0);
     } finally { db.close(); }
+  });
+  test('a foreign stamp at 18 refuses 19; a stamp above 19 without 19 refuses before any migration', () => {
+    const foreign = new Database(':memory:'); const skipped = new Database(':memory:');
+    try {
+      expect(runMigrations(foreign).success).toBeTrue();
+      foreign.exec("DELETE FROM schema_migrations WHERE version>=18; INSERT INTO schema_migrations(version,name) VALUES (18,'other_18')");
+      expect(fileLayoutPredecessorConflict(foreign)).toContain('CP111_PREDECESSOR_MISSING_OR_FOREIGN');
+      expect(runMigrations(skipped).success).toBeTrue();
+      skipped.exec("DELETE FROM schema_migrations WHERE version=19; INSERT INTO schema_migrations(version,name) VALUES (20,'cp108_vector_space_switch')");
+      const refused = runMigrations(skipped);
+      expect(refused.success).toBeFalse(); expect(refused.error).toContain('CP111_MIGRATION_STAMP_MISSING');
+    } finally { foreign.close(); skipped.close(); }
   });
   test('same-policy windows join; ordinary attachments do not renew generations', () => {
     const db = fixture(); try {
