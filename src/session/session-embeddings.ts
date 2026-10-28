@@ -1429,7 +1429,8 @@ export async function processSessionBatch(options: {
         const { vectors: batchEmbeddings, attributions, refused, serviceFailure } =
           await embedDrainBatch(embeddingProvider, texts);
 
-        if (serviceFailure && !refused.some(Boolean)) {
+        // A service failure after item-by-item vectors or refusals writes those, then stops (below).
+        if (serviceFailure && !refused.some(Boolean) && batchEmbeddings.every(vector => vector === null)) {
           // Service condition — release the claims, stop processing more chunks (CP-106 recovery)
           releaseRemainingClaims(samsDb, rowsWithContent, 0);
           break;
@@ -1443,7 +1444,7 @@ export async function processSessionBatch(options: {
         totalEmbedded += written.embedded;
         // Refused non-null vectors go back to pending too. Reclaiming them in this
         // loop without progress would spin forever (the provider need not return null).
-        if (!written.ok || written.embedded === 0) break;
+        if (!written.ok || written.embedded === 0 || serviceFailure) break;
       }
 
       embedded = totalEmbedded;
@@ -1978,7 +1979,8 @@ async function _embedPendingChunksInner(
   }
   slicer?.resume();
 
-  if (serviceFailure && !refused.some(Boolean)) {
+  // A service failure after item-by-item vectors or refusals writes those, then stops later chunks (below).
+  if (serviceFailure && !refused.some(Boolean) && embeddings.every(vector => vector === null)) {
     // Service condition — release the claims for auto-retry (CP-106 recovery)
     const stranded = releaseRemainingClaims(samsDb, rowsWithContent, 0);
     samsDebug.warn('session-embeddings', 'Batch embedding failed — rows reset to pending', {
@@ -1997,8 +1999,9 @@ async function _embedPendingChunksInner(
     writeFailed: !written.ok && !written.busy,
     busy: written.busy,
     stranded: written.stranded + noContentStranded,
-    // No vector at all (refused, or failed item by item too): later real-time chunks wait, as before.
-    ...(embeddings.every(vector => vector === null) ? { allNull: true } : {}),
+    // No vector at all (refused, or failed item by item too), or the service failed during the retries:
+    // later real-time chunks wait, as before.
+    ...(serviceFailure || embeddings.every(vector => vector === null) ? { allNull: true } : {}),
   };
 }
 

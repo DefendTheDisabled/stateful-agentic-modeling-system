@@ -26,7 +26,11 @@ export interface DrainEmbeddings {
   readonly attributions: readonly (EmbeddingAttribution | null)[];
   /** Per item: refused before inference, so the row is marked unembeddable; else null. */
   readonly refused: readonly (InputRefusal | null)[];
-  /** No vector, for a service condition: release every unrefused claim (CP-106 recovery). */
+  /**
+   * The service failed during this call, at once or during item-by-item retries. With no vector and no refusal
+   * the drain releases every claim (CP-106 recovery); otherwise it writes what was produced and refused, returns
+   * the rest to pending, and starts no further batch in this pass.
+   */
   readonly serviceFailure: boolean;
 }
 
@@ -53,15 +57,15 @@ export async function embedDrainBatch(provider: EmbeddingProvider, texts: readon
   if (batch.failureClass === 'service') return result(true);
   if (admitted.length === 1 || options.signal?.aborted) return result();
 
-  let embedded = 0;
+  let embedded = 0, serviceFailed = false;
   for (const at of admitted) {
     if (options.signal?.aborted) break;
     const one = await embedDocumentBatchAttributed(provider, [texts[at]!]);
     if (one.vectors[0]) { vectors[at] = one.vectors[0]; attributions[at] = one.attributions?.[0] ?? null; embedded++; }
-    else if (one.failureClass === 'service') break; // the service went away: the rest wait for recovery
+    else if (one.failureClass === 'service') { serviceFailed = true; break; } // the rest wait for CP-106 recovery
   }
   samsDebug.warn('embedding', 'drain batch failed without a vector; retried item by item', {
-    items: admitted.length, embedded,
+    items: admitted.length, embedded, serviceFailed,
   });
-  return result();
+  return result(serviceFailed);
 }

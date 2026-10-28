@@ -17,7 +17,7 @@ import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { backfillFileEmbeddings, processFile } from '../../src/files/indexer.js';
 import { FileScope } from '../../src/files/scope.js';
 import { attachFileProducer, publishFileSourceReady, publishFileSourceScan } from '../../src/files/source-state.js';
-import { DEFAULT_FILE_AUTHORITY_PATTERNS, DEFAULT_FILE_CATEGORY_SUFFIXES } from '../../src/constants.js';
+import { DEFAULT_FILE_AUTHORITY_PATTERNS, DEFAULT_FILE_CATEGORY_SUFFIXES, EMBEDDING_MAX_BATCH_SIZE } from '../../src/constants.js';
 import { backfillStateEntryEmbeddings } from '../../src/lifecycle/state-entry-backfill.js';
 import { embedPendingChunks } from '../../src/session/session-embeddings.js';
 import { documentTokenBudget, useDocumentTokenBudgetRoot } from '../../src/embedding/token-budget.js';
@@ -44,6 +44,8 @@ class NomicLike extends WriterProvider {
   flakyOnce = new Set<string>();
   /** The service is down: every call answers no vector with class `service`. */
   serviceDown = false;
+  /** The service goes down after answering this many one-item calls with a vector. */
+  downAfterSingles = Infinity;
   override async embedDocumentBatchAttributed(texts: string[]) {
     this.batchCalls.push([...texts]);
     const budget = documentTokenBudget(this)!;
@@ -51,6 +53,7 @@ class NomicLike extends WriterProvider {
     const failed = this.serviceDown || flaky || texts.some(text => budget.count(text) > budget.limit)
       || texts.some(text => this.flakyOnce.has(text));
     const failureClass: EmbeddingFailureClass = this.serviceDown ? 'service' : 'model';
+    if (!failed && texts.length === 1 && --this.downAfterSingles <= 0) this.serviceDown = true;
     return failed
       ? { vectors: texts.map(() => null), bindings: texts.map(() => null), attributions: texts.map(() => null), failureClass }
       : { vectors: texts.map(() => unit()), bindings: texts.map(() => GPU_ATTR.binding), attributions: texts.map(() => GPU_ATTR) };
@@ -157,6 +160,60 @@ describe('CP-111 v0.5.1: failures without a confirmed over-limit keep CP-106 rec
     expect(await backfillStateEntryEmbeddings(db, provider, 8)).toBe(0);
     expect(provider.batchCalls).toHaveLength(1);
     expect(ids.map(id => status(db, 'vec_state_entries', id))).toEqual(['pending', 'pending']);
+  });
+
+  test('a service failure during the item-by-item retries keeps what was produced, returns the rest, marks nothing', async () => {
+    const ids = ['alpha entry', 'bravo entry', 'charlie entry'].map(text => seedState(db, text).id);
+    const provider = new NomicLike();
+    provider.flakyOnce.add('charlie entry'); // the batch fails as a model failure
+    provider.downAfterSingles = 1; // then the service goes away after the first item answered alone
+    expect(await backfillStateEntryEmbeddings(db, provider, 8)).toBe(1);
+    expect(provider.batchCalls.map(call => call.length)).toEqual([3, 1, 1]);
+    expect(ids.map(id => status(db, 'vec_state_entries', id)).sort()).toEqual(['complete', 'pending', 'pending']);
+    expect(unembeddableCounts(db, 'vec_state_entries')).toEqual({ input_too_long: 0 });
+  });
+
+  test('real-time sessions: a service failure during the retries stops the drain; the later chunk is never sent', async () => {
+    const n = EMBEDDING_MAX_BATCH_SIZE + 1;
+    const ids = Array.from({ length: n }, (_, i) => seedSession(db, `session words ${i}`, i));
+    const provider = new NomicLike();
+    provider.flakyOnce.add('session words 5');
+    provider.downAfterSingles = 1;
+    expect(await embedPendingChunks(db, provider, n, undefined, { rowIds: ids })).toBe(1);
+    // One batch, one produced item, one service failure; before the fix a fourth call sent the last chunk.
+    expect(provider.batchCalls.map(call => call.length)).toEqual([EMBEDDING_MAX_BATCH_SIZE, 1, 1]);
+    expect(provider.batchCalls.flat()).not.toContain(`session words ${n - 1}`);
+    expect(ids.filter(id => status(db, 'vec_session_messages', id) === 'complete')).toHaveLength(1);
+    expect(status(db, 'vec_session_messages', ids[n - 1]!)).toBe('pending');
+  });
+});
+
+describe('CP-111 v0.5.1: the refusal record is disclosed truthfully', () => {
+  const MARK = { reason: 'input_too_long', tokens: 3000, limit: 2048, recorded_at: '2026-10-28T00:00:00.000Z' };
+  const setRecord = (value: string) => db.query(`INSERT INTO project_meta(key,value) VALUES ('embedding_unembeddable',?)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(value);
+
+  test('a malformed record reads as unknown and cannot break a drain; the next mark keeps only well-formed marks', async () => {
+    for (const value of ['[]', 'not json', '{"vec_state_entries":"broken"}', JSON.stringify({ constructor: { 1: MARK } }),
+      JSON.stringify({ vec_state_entries: { 1: MARK, '01': MARK } })]) {
+      setRecord(value);
+      expect([value, unembeddableCounts(db, 'vec_state_entries')]).toEqual([value, 'unknown']);
+    }
+    // `constructor` is inherited, not a family: the drain's mark write must not take it to SQL.
+    setRecord(JSON.stringify({ constructor: { 1: MARK } }));
+    const dense = seedState(db, KOREAN).id, plain = seedState(db, 'plain entry').id;
+    expect(await backfillStateEntryEmbeddings(db, new NomicLike(), 8)).toBe(1);
+    expect([status(db, 'vec_state_entries', dense), status(db, 'vec_state_entries', plain)]).toEqual(['failed', 'complete']);
+    expect(unembeddableCounts(db, 'vec_state_entries')).toEqual({ input_too_long: 1 });
+  });
+
+  test('a superseded refused entry stays failed but leaves the current count, as it leaves the failed count', async () => {
+    const dense = seedState(db, KOREAN).id;
+    await backfillStateEntryEmbeddings(db, new NomicLike(), 8);
+    expect(unembeddableCounts(db, 'vec_state_entries')).toEqual({ input_too_long: 1 });
+    db.query("UPDATE state_entries SET invalid_at=datetime('now') WHERE id=?").run(dense);
+    expect(status(db, 'vec_state_entries', dense)).toBe('failed');
+    expect(unembeddableCounts(db, 'vec_state_entries')).toEqual({ input_too_long: 0 });
   });
 });
 

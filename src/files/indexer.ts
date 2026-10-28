@@ -363,7 +363,8 @@ export async function backfillFileEmbeddings(
   // Disposal owns the connection now. Intentionally defer claims to the next startup reset.
   if (options.signal?.aborted) return 0;
 
-  if (serviceFailure && !refused.some(Boolean)) {
+  // A service failure after item-by-item vectors or refusals writes those below; the rest return to pending.
+  if (serviceFailure && !refused.some(Boolean) && embeddings.every(vector => vector === null)) {
     // Service condition (timeout, unavailable, circuit breaker): CP-106 recovery —
     // reset to 'pending' so next cycle auto-retries.
     db.transaction(() => {

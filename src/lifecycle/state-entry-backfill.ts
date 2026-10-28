@@ -134,7 +134,8 @@ export async function backfillStateEntryEmbeddings(
   // for the next startup reset; even a best-effort release would be a late database access.
   if (options.signal?.aborted) return 0;
 
-  if (serviceFailure && !refused.some(Boolean)) {
+  // A service failure after item-by-item vectors or refusals writes those below; the rest return to pending.
+  if (serviceFailure && !refused.some(Boolean) && embeddings.every(vector => vector === null)) {
     // Service condition (timeout, unavailable, circuit breaker): CP-106 recovery —
     // reset to 'pending' so next cycle auto-retries.
     // CP-stm-080 Part C (audit C-1): only a claim still 'in_progress'. A foreground writer may
