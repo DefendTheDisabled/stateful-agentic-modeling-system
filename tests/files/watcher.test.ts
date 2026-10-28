@@ -8,6 +8,9 @@ import { mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { applySchema } from '../../src/core/schema.js';
 import { FileWatcher } from '../../src/files/watcher.js';
+import { FileScope } from '../../src/files/scope.js';
+import { processFile } from '../../src/files/indexer.js';
+import { attachFileProducer, publishFileSourceScan, publishFileSourceReady } from '../../src/files/source-state.js';
 import {
   DEFAULT_FILE_INCLUDE_PATTERNS,
   DEFAULT_FILE_EXCLUDE_PATTERNS,
@@ -174,6 +177,35 @@ describe('processQuietFiles', () => {
 
 // ─── CP-049 C-05: watcher embed-drain + pending-count pump ───
 
+// CP-stm-111: the producer that seeds a source and the watcher under test share one policy (its fingerprint
+// decides which window may write), so both take this scope.
+const watcherScope = new FileScope({
+  file_include_patterns: DEFAULT_FILE_INCLUDE_PATTERNS,
+  file_exclude_patterns: DEFAULT_FILE_EXCLUDE_PATTERNS,
+  file_index_code_extensions: [],
+  file_category_suffixes: DEFAULT_FILE_CATEGORY_SUFFIXES,
+  file_authority_patterns: DEFAULT_FILE_AUTHORITY_PATTERNS,
+});
+
+/**
+ * CP-stm-111: the embed drain (backfillFileEmbeddings) claims only chunks of a READY source: manifest certified
+ * at the current layout and scope generation, valid spans. A standalone FileWatcher never publishes readiness
+ * (startup owns it), so a drain test starts from the steady state startup leaves: build it from real files the
+ * way startup does (attach a producer, index through the real processFile, publish the scan, then readiness).
+ * Chunks stay 'pending' (processFile never embeds); a chunk's text is its file's text when the file has no
+ * headings. Nothing here writes a layout, a migration stamp or a readiness receipt by SQL.
+ */
+function indexReadySource(files: Record<string, string> = {}): void {
+  const producer = attachFileProducer(db, watcherScope, { startup: true });
+  for (const [path, text] of Object.entries(files)) {
+    writeFileSync(join(testDir, path), text);
+    expect(processFile(db, testDir, path, DEFAULT_FILE_CATEGORY_SUFFIXES, DEFAULT_FILE_AUTHORITY_PATTERNS, [], null,
+      { scope: watcherScope, producer }).outcome).toBe('indexed');
+  }
+  publishFileSourceScan(db, producer, { unresolved: [], excluded_files_observed: {}, pruned_dirs: {} });
+  expect(publishFileSourceReady(db, producer)).toBe(true);
+}
+
 function createEmbeddingWatcher(provider: MockEmbeddingProvider, vecAvailable: boolean, debounceMs = 0): FileWatcher {
   return new FileWatcher({
     db,
@@ -186,12 +218,14 @@ function createEmbeddingWatcher(provider: MockEmbeddingProvider, vecAvailable: b
     categorySuffixes: DEFAULT_FILE_CATEGORY_SUFFIXES,
     authorityPatterns: DEFAULT_FILE_AUTHORITY_PATTERNS,
     vecAvailable,
+    scope: watcherScope,
   });
 }
 
 describe('CP-049 C-05 — watcher embed-drain + pending-count pump', () => {
   test('drain after a batch embeds pending chunks to complete with vec rows', async () => {
     db.exec('CREATE TABLE vec_project_files (rowid INTEGER PRIMARY KEY, chunk_embedding BLOB)');
+    indexReadySource(); // steady state: startup has finished; the watcher indexes the edit below into a ready source
     const provider = new MockEmbeddingProvider();
     const watcher = createEmbeddingWatcher(provider, true, 0);
     writeFileSync(join(testDir, 'embed.md'), '# Heading\nSearchable content for embedding.');
@@ -214,15 +248,14 @@ describe('CP-049 C-05 — watcher embed-drain + pending-count pump', () => {
     const provider = new MockEmbeddingProvider();
     const watcher = createEmbeddingWatcher(provider, true, 0);
     // Simulate leftovers from a prior capped drain — NO dirty files queued.
-    db.exec(`INSERT INTO project_file_manifest (id, file_path, file_hash, file_mtime, file_size) VALUES (1,'left.md','h',1,1)`);
-    db.exec(`INSERT INTO project_files (id, file_id, section_key, section_hash, chunk_index, chunk_content, embedding_status) VALUES (1,1,'a','ha',0,'leftover chunk','pending')`);
+    indexReadySource({ 'left.md': 'leftover chunk' });
     expect(watcher.pendingCount).toBe(0); // no dirty files queued
 
     watcher.processQuietFiles(); // toProcess=0, but pendingFileEmbeddings()>0 → drain fires
     await new Promise(r => setTimeout(r, 200));
 
-    const status = db.prepare('SELECT embedding_status FROM project_files WHERE id=1').get() as { embedding_status: string };
-    expect(status.embedding_status).toBe('complete'); // leftover drained on a quiet tick
+    const status = db.prepare('SELECT embedding_status FROM project_files').all();
+    expect(status).toEqual([{ embedding_status: 'complete' }]); // the one leftover chunk drained on a quiet tick
     watcher.stop();
   });
 
@@ -263,9 +296,7 @@ describe('CP-049 C-05 — watcher embed-drain + pending-count pump', () => {
     db.exec('CREATE TABLE vec_project_files (rowid INTEGER PRIMARY KEY, chunk_embedding BLOB)');
     const provider = new MockEmbeddingProvider();
     const watcher = createEmbeddingWatcher(provider, true, 0);
-    db.exec(`INSERT INTO project_file_manifest (id, file_path, file_hash, file_mtime, file_size) VALUES (1,'r.md','h',1,1)`);
-    const ins = db.prepare(`INSERT INTO project_files (id, file_id, section_key, section_hash, chunk_index, chunk_content, embedding_status) VALUES (?,1,?,?,0,?,'pending')`);
-    for (let i = 1; i <= 3; i++) ins.run(i, 'k' + i, 'h' + i, 'chunk ' + i);
+    indexReadySource({ 'r1.md': 'chunk 1', 'r2.md': 'chunk 2', 'r3.md': 'chunk 3' });
 
     // Two synchronous triggers — guard + atomic claim must prevent double-embed.
     watcher.processQuietFiles();
@@ -301,9 +332,9 @@ describe('CP-049 C-05 — watcher embed-drain + pending-count pump', () => {
       categorySuffixes: DEFAULT_FILE_CATEGORY_SUFFIXES,
       authorityPatterns: DEFAULT_FILE_AUTHORITY_PATTERNS,
       vecAvailable: true,
+      scope: watcherScope,
     });
-    db.exec(`INSERT INTO project_file_manifest (id, file_path, file_hash, file_mtime, file_size) VALUES (1,'fail.md','h',1,1)`);
-    db.exec(`INSERT INTO project_files (id, file_id, section_key, section_hash, chunk_index, chunk_content, embedding_status) VALUES (1,1,'a','ha',0,'c','pending')`);
+    indexReadySource({ 'fail.md': 'c' });
 
     // Each quiet tick triggers a drain that fails; the streak increments and the pump backs off.
     for (let i = 0; i < 6; i++) {

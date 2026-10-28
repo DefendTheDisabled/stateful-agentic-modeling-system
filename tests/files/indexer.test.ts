@@ -8,6 +8,8 @@ import { mkdirSync, writeFileSync, rmSync, existsSync, unlinkSync } from 'node:f
 import { join } from 'node:path';
 import { applySchema } from '../../src/core/schema.js';
 import { processFile, backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../../src/files/indexer.js';
+import { FileScope } from '../../src/files/scope.js';
+import { attachFileProducer, publishFileSourceScan, publishFileSourceReady } from '../../src/files/source-state.js';
 import { DEFAULT_FILE_CATEGORY_SUFFIXES, DEFAULT_FILE_AUTHORITY_PATTERNS } from '../../src/constants.js';
 import type { EmbeddingProvider } from '../../src/types.js';
 import { ProvenanceMockEmbeddingProvider as MockEmbeddingProvider } from '../fixtures/cp106-writer-fixture.js';
@@ -37,6 +39,24 @@ afterEach(() => {
     rmSync(testDir, { recursive: true, force: true });
   }
 });
+
+/**
+ * CP-stm-111: backfillFileEmbeddings claims only chunks of a READY source: manifest certified at the current
+ * layout and scope generation, valid spans. Build that state the way startup does, from real files: attach a
+ * producer, index through the real processFile, publish the scan, then readiness. Chunks stay 'pending'
+ * (processFile never embeds). A chunk's text is its file's text when the file has no headings.
+ * Nothing here writes a layout, a migration stamp or a readiness receipt by SQL.
+ */
+function indexReadySource(files: Record<string, string>): void {
+  const scope = new FileScope({ file_category_suffixes: catSuffix, file_authority_patterns: authPat, file_index_code_extensions: [] });
+  const producer = attachFileProducer(db, scope, { startup: true });
+  for (const [path, text] of Object.entries(files)) {
+    writeFileSync(join(testDir, path), text);
+    expect(processFile(db, testDir, path, catSuffix, authPat, [], null, { scope, producer }).outcome).toBe('indexed');
+  }
+  publishFileSourceScan(db, producer, { unresolved: [], excluded_files_observed: {}, pruned_dirs: {} });
+  expect(publishFileSourceReady(db, producer)).toBe(true);
+}
 
 // ─── processFile ──────────────────────────────────────────────
 
@@ -187,18 +207,8 @@ describe('backfillFileEmbeddings', () => {
 
   test('claims shortest chunks first within a backfill batch', async () => {
     db.exec('CREATE TABLE vec_project_files (rowid INTEGER PRIMARY KEY, chunk_embedding BLOB)');
-    db.exec(`
-      INSERT INTO project_file_manifest (id, file_path, file_hash, file_mtime, file_size)
-      VALUES (1, 'claim-order.md', 'hash', 1, 1)
-    `);
-    db.exec(`
-      INSERT INTO project_files
-        (id, file_id, section_key, section_hash, chunk_index, chunk_content, embedding_status)
-      VALUES
-        (1, 1, 'a', 'hash-a', 0, 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', 'pending'),
-        (2, 1, 'b', 'hash-b', 0, 'tiny', 'pending'),
-        (3, 1, 'c', 'hash-c', 0, 'medium text', 'pending')
-    `);
+    // The longest chunk is indexed first (lowest id), so claiming in id order would take it ahead of the two shorter ones.
+    indexReadySource({ 'a.md': 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', 'b.md': 'tiny', 'c.md': 'medium text' });
 
     const mockProvider = new MockEmbeddingProvider();
 
@@ -225,9 +235,7 @@ describe('cleanupFileEmbeddingOrphans', () => {
 describe('CP-049 C-05 — backfillFileEmbeddings concurrent claim is idempotent', () => {
   test('two concurrent backfill calls embed each pending chunk exactly once', async () => {
     db.exec('CREATE TABLE vec_project_files (rowid INTEGER PRIMARY KEY, chunk_embedding BLOB)');
-    db.exec(`INSERT INTO project_file_manifest (id, file_path, file_hash, file_mtime, file_size) VALUES (1,'c.md','h',1,1)`);
-    const ins = db.prepare(`INSERT INTO project_files (id, file_id, section_key, section_hash, chunk_index, chunk_content, embedding_status) VALUES (?,1,?,?,0,?,'pending')`);
-    for (let i = 1; i <= 4; i++) ins.run(i, 'k' + i, 'h' + i, 'chunk ' + i);
+    indexReadySource({ 'c1.md': 'chunk 1', 'c2.md': 'chunk 2', 'c3.md': 'chunk 3', 'c4.md': 'chunk 4' });
 
     const provider = new MockEmbeddingProvider();
     const [a, b] = await Promise.all([
@@ -262,28 +270,33 @@ describe('CP-049 C-06 — cleanupFileEmbeddingOrphans removes orphaned vec rows'
     expect((db.prepare('SELECT COUNT(*) AS c FROM vec_project_files WHERE rowid=10').get() as any).c).toBe(1); // live kept
   });
 
-  test('drains edit-generated orphans (section removed → project_files row deleted → vec orphan)', () => {
+  // CP-stm-111: processFile's family ops delete a removed chunk's vec row (and provenance rows) in the same
+  // transaction as the chunk row, so an edit no longer generates an orphan for the sweep to drain.
+  test('edit-generated orphans never persist (section removed → project_files row and its vec row deleted together)', () => {
     db.exec('CREATE TABLE vec_project_files (rowid INTEGER PRIMARY KEY, chunk_embedding BLOB)');
     writeFileSync(join(testDir, 'edit.md'), '# Keep\nContent\n\n# Drop\nTemp');
     processFile(db, testDir, 'edit.md', catSuffix, authPat, [], null);
+    const chunks = db.prepare('SELECT id, chunk_content FROM project_files ORDER BY id').all() as Array<{ id: number; chunk_content: string }>;
+    const keepId = chunks.find(c => c.chunk_content.startsWith('# Keep'))!.id;
+    const dropId = chunks.find(c => c.chunk_content.startsWith('# Drop'))!.id;
+    expect(chunks).toHaveLength(2);
     // Simulate embeddings for every current chunk.
-    for (const c of db.prepare('SELECT id FROM project_files').all() as Array<{ id: number }>) {
+    for (const c of chunks) {
       db.prepare('INSERT INTO vec_project_files (rowid, chunk_embedding) VALUES (?, ?)').run(c.id, emb);
     }
-    // Edit: drop the "Drop" section → its project_files row is deleted → vec row orphaned.
-    writeFileSync(join(testDir, 'edit.md'), '# Keep\nContent');
-    processFile(db, testDir, 'edit.md', catSuffix, authPat, [], null);
+    // Edit: drop the "Drop" section. The kept section keeps its exact text (spans partition the whole file,
+    // so its blank-line tail stays), hence its row and vector are reused; only the dropped row goes.
+    writeFileSync(join(testDir, 'edit.md'), '# Keep\nContent\n\n');
+    expect(processFile(db, testDir, 'edit.md', catSuffix, authPat, [], null)).toMatchObject({ outcome: 'indexed', reused: 1, deleted: 1 });
 
-    const liveIds = (db.prepare('SELECT id FROM project_files').all() as Array<{ id: number }>).map(r => r.id);
-    const vecBefore = (db.prepare('SELECT COUNT(*) AS c FROM vec_project_files').get() as any).c;
-    expect(vecBefore).toBeGreaterThan(liveIds.length); // at least one orphan now exists
-
-    const removed = cleanupFileEmbeddingOrphans(db);
-    expect(removed).toBeGreaterThanOrEqual(1);
-    // Every remaining vec row maps to a live project_files row.
-    for (const r of db.prepare('SELECT rowid FROM vec_project_files').all() as Array<{ rowid: number }>) {
-      expect(liveIds).toContain(r.rowid);
-    }
+    const vecRowids = () => (db.prepare('SELECT rowid FROM vec_project_files ORDER BY rowid').all() as Array<{ rowid: number }>).map(r => r.rowid);
+    expect(db.prepare('SELECT id FROM project_files ORDER BY id').all()).toEqual([{ id: keepId }]);
+    // The obsolete vector is ALREADY gone and the live one is untouched ...
+    expect(vecRowids()).toEqual([keepId]);
+    expect(vecRowids()).not.toContain(dropId);
+    // ... so the sweep finds nothing to remove and leaves the live vector alone.
+    expect(cleanupFileEmbeddingOrphans(db)).toBe(0);
+    expect(vecRowids()).toEqual([keepId]);
   });
 
   test('safe when there are no orphans (returns 0)', () => {
