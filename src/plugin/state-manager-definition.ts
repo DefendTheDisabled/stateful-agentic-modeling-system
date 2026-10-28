@@ -6,24 +6,31 @@ type AgentDefinition = Record<string, any>;
 const owns = (x: object, k: string) => Object.prototype.hasOwnProperty.call(x, k);
 const record = (x: unknown): x is AgentDefinition => !!x && typeof x === 'object' && !Array.isArray(x);
 
-function parsed(text: string): { data: AgentDefinition; content: string } {
-  if (!/^---\r?\n/.test(text)) throw new Error('state_manager_frontmatter_missing');
-  const p = matter(text);
-  if (!record(p.data)) throw new Error('state_manager_frontmatter_invalid');
+/** Only content-free codes cross the parser boundary; YAML exception messages can contain source text. */
+export class StateManagerDefinitionError extends Error {
+  constructor(readonly code: string) { super(code); this.name = 'StateManagerDefinitionError'; }
+}
+
+function parsed(text: string, input: 'bundle' | 'deployed'): { data: AgentDefinition; content: string } {
+  if (!/^---\r?\n/.test(text)) throw new StateManagerDefinitionError('state_manager_frontmatter_missing');
+  let p: ReturnType<typeof matter>;
+  try { p = matter(text, {}); } // No gray-matter cache: it caches before parsing, including failed parses.
+  catch { throw new StateManagerDefinitionError(`state_manager_${input}_yaml_invalid`); }
+  if (!record(p.data)) throw new StateManagerDefinitionError('state_manager_frontmatter_invalid');
   return { data: structuredClone(p.data), content: p.content.trim() };
 }
 
 function validateSelection(x: AgentDefinition): void {
   if (x.model !== undefined && (typeof x.model !== 'string' || !/^[^/\s]+\/.+$/.test(x.model))) {
-    throw new Error('state_manager_model_invalid');
+    throw new StateManagerDefinitionError('state_manager_model_invalid');
   }
   if (x.variant !== undefined && (typeof x.variant !== 'string' || !x.variant.trim())) {
-    throw new Error('state_manager_variant_invalid');
+    throw new StateManagerDefinitionError('state_manager_variant_invalid');
   }
-  if (x.disable !== undefined && typeof x.disable !== 'boolean') throw new Error('state_manager_disable_invalid');
+  if (x.disable !== undefined && typeof x.disable !== 'boolean') throw new StateManagerDefinitionError('state_manager_disable_invalid');
   if (x.model_profiles !== undefined) {
     if (!Array.isArray(x.model_profiles) || !x.model_profiles.length || x.model_profiles.length > 32) {
-      throw new Error('state_manager_profiles_invalid');
+      throw new StateManagerDefinitionError('state_manager_profiles_invalid');
     }
     const aliases = new Set();
     for (const p of x.model_profiles) {
@@ -32,7 +39,7 @@ function validateSelection(x: AgentDefinition): void {
           || aliases.has(p.alias) || typeof p.model !== 'string' || p.model !== p.model.trim()
           || !/^[^/]+\/.+$/.test(p.model) || typeof p.variant !== 'string'
           || !p.variant || p.variant !== p.variant.trim() || p.variant === 'default') {
-        throw new Error('state_manager_profile_invalid');
+        throw new StateManagerDefinitionError('state_manager_profile_invalid');
       }
       aliases.add(p.alias);
     }
@@ -53,6 +60,7 @@ function selection(base: AgentDefinition, user: AgentDefinition): AgentDefinitio
     if (owns(user, 'variant')) next.variant = user.variant;
     else if (user.model !== base.model) delete next.variant;
   } else if (user.variant !== undefined) {
+    if (next.model_profiles !== undefined) throw new StateManagerDefinitionError('state_manager_selection_conflict');
     next.variant = user.variant;
   }
   for (const k of ['disable', 'hidden', 'color', 'steps', 'task_budget']) {
@@ -64,7 +72,7 @@ function selection(base: AgentDefinition, user: AgentDefinition): AgentDefinitio
 export function permissionObject(value: unknown): AgentDefinition {
   if (typeof value === 'string' && ['allow', 'ask', 'deny'].includes(value)) return { '*': value };
   if (value === undefined) return {};
-  if (!record(value)) throw new Error('state_manager_permission_invalid');
+  if (!record(value)) throw new StateManagerDefinitionError('state_manager_permission_invalid');
   return { ...value };
 }
 
@@ -82,27 +90,36 @@ function renderControls(bundle: string, original: AgentDefinition, data: AgentDe
 }
 
 /**
- * Bundle owns prompt/description/mode/sampling/options; user owns selection, disable and UI/budget controls.
+ * Bundle owns prompt and declared frontmatter; user controls and undeclared effective fields survive.
  * Effective-config permission refinements survive; the caller applies SAMS's role grants afterwards.
  * `markdown` preserves only deployed-file controls, not project-scoped effective overrides.
  */
 export function resolveStateManagerDefinition(
   bundle: string, deployed?: string, effective?: AgentDefinition,
 ): { markdown: string; agent: AgentDefinition } {
-  const source = parsed(bundle);
+  const source = parsed(bundle, 'bundle');
   if (!source.content || typeof source.data.description !== 'string' || !source.data.description.trim()
-      || source.data.mode !== 'subagent') throw new Error('state_manager_bundle_invalid');
+      || source.data.mode !== 'subagent') throw new StateManagerDefinitionError('state_manager_bundle_invalid');
   validateSelection(source.data);
-  for (const k of ['temperature', 'top_p']) {
-    if (source.data[k] !== undefined && !Number.isFinite(source.data[k])) throw new Error('state_manager_sampling_invalid');
+  if (source.data.model_profiles !== undefined && (source.data.model !== undefined || source.data.variant !== undefined)) {
+    throw new StateManagerDefinitionError('state_manager_selection_conflict');
   }
-  const prior = deployed === undefined ? undefined : parsed(deployed);
-  const disk = prior ? selection(source.data, prior.data) : source.data;
+  for (const k of ['temperature', 'top_p']) {
+    if (source.data[k] !== undefined && !Number.isFinite(source.data[k])) throw new StateManagerDefinitionError('state_manager_sampling_invalid');
+  }
+  // No frontmatter means no controls to preserve (including an interrupted zero-byte disk write).
+  // A present but malformed block is different: refuse, rather than silently losing a disable/model setting.
+  const prior = deployed === undefined || !/^---\r?\n/.test(deployed) ? undefined : parsed(deployed, 'deployed');
+  const disk = prior ? selection({ ...prior.data, ...source.data }, prior.data) : source.data;
   // No-change bundle delivery stays byte-identical; custom controls get a deterministic YAML representation.
   const markdown = JSON.stringify(disk) === JSON.stringify(source.data)
     ? bundle : renderControls(bundle, source.data, disk);
-  const agent = effective ? selection(disk, effective) : { ...disk };
-  agent.permission = { ...permissionObject(source.data.permission), ...permissionObject(effective?.permission) };
+  const agent = effective ? selection({ ...effective, ...disk }, effective) : { ...disk };
+  // Preserve native Object.entries order: a late wildcard changes the host's findLast result.
+  agent.permission = permissionObject(effective?.permission);
+  for (const [key, value] of Object.entries(permissionObject(source.data.permission))) {
+    if (!owns(agent.permission, key)) agent.permission[key] = value;
+  }
   agent.prompt = source.content;
   delete agent.name;
   return { markdown, agent };

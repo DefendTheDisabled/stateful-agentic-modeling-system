@@ -1,11 +1,11 @@
-import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { describe, expect, spyOn, test } from 'bun:test';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { resolveStateManagerDefinition as resolve } from '../../src/plugin/state-manager-definition.js';
 import { createWriteToolConfigHook, STATE_MANAGER_DELIVERY_FAILURE } from '../../src/plugin/config-hook.js';
 import { SAMS_WRITE_TOOLS } from '../../src/constants.js';
-import { installTemplates } from '../../src/plugin/installer.js';
+import { installTemplates, syncFile } from '../../src/plugin/installer.js';
 import { resolveConfig } from '../../src/plugin/config.js';
 
 const bundle = '---\ndescription: New manager\nmode: subagent\nmodel: test/default\nvariant: high\ntemperature: 0.3\noptions:\n  source: bundle\npermission:\n  bash: allow\n---\n\nNEW-MARKER\n';
@@ -55,6 +55,29 @@ describe('CP-stm-112 pure definition resolution', () => {
   test('invalid user controls refuse rather than resetting to defaults', () => {
     expect(() => resolve(bundle, old('disable: invalid\n'))).toThrow();
     expect(() => resolve(bundle, undefined, { model_profiles: [] })).toThrow();
+  });
+  test('undeclared user options/top_p survive runtime and disk, while a declared option is bundle-owned', () => {
+    const withoutOptions = bundle.replace('options:\n  source: bundle\n', '');
+    const r = resolve(withoutOptions, old('options:\n  reasoningEffort: high\ntop_p: 0.8\n'), {
+      options: { reasoningEffort: 'high' }, top_p: 0.8,
+    });
+    expect(r.agent.options).toEqual({ reasoningEffort: 'high' });
+    expect(r.agent.top_p).toBe(0.8);
+    expect(resolve(withoutOptions, r.markdown).agent.options).toEqual({ reasoningEffort: 'high' });
+    expect(resolve(withoutOptions, r.markdown).agent.top_p).toBe(0.8);
+    expect(resolve(bundle, r.markdown, { options: { source: 'user' } }).agent.options).toEqual({ source: 'bundle' });
+  });
+  test.each(['allow', 'ask'])('host-ordered wildcard %s remains before the native specifics', action => {
+    const withPolicies = bundle.replace('  bash: allow', '  edit: allow\n  bash: allow\n  webfetch: deny');
+    const permission = { '*': action, edit: 'allow', bash: 'allow', webfetch: 'deny' };
+    const r = resolve(withPolicies, undefined, { permission });
+    expect(Object.entries(r.agent.permission)).toEqual(Object.entries(permission));
+    const matches = Object.entries(r.agent.permission).filter(([key]) => key === '*' || key === 'webfetch');
+    expect(matches.at(-1)).toEqual(['webfetch', 'deny']);
+  });
+  test('a variant-only override of profiles refuses before the host can construct an invalid Agent map', () => {
+    const prior = old('model_profiles:\n  - alias: one\n    model: test/one\n    variant: high\n');
+    expect(() => resolve(bundle, prior, { variant: 'low' })).toThrow('state_manager_selection_conflict');
   });
 });
 
@@ -108,9 +131,45 @@ describe('CP-stm-112 config hook delivery and failure', () => {
       expect(cfg.agent['clone-state-manager'].permission[t]).toBe('deny');
     }
   });
+  test('malformed disabled YAML still refuses after the installer has already parsed and rejected it', async () => {
+    const w = world();
+    const path = join(w.config, 'agent/state-manager.md');
+    const invalid = old('disable: true\nmodel: test/custom\nmode: subagent\ndescription: CP112_PRIVATE_CANARY\n');
+    writeFileSync(path, invalid);
+    expect(() => syncFile(bundle, path, true)).toThrow('state_manager_deployed_yaml_invalid');
+    const cfg: any = { agent: {} }; // Host skipped this malformed file: disabling is not present in effective config.
+    const hook = createWriteToolConfigHook({ configDir: w.config, templatesDir: w.templates });
+    const log = spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await hook(cfg);
+      expect(hook.failureCode).toBe('state_manager_deployed_yaml_invalid');
+      expect(hook.failure).toBe(STATE_MANAGER_DELIVERY_FAILURE);
+      expect(cfg.agent['state-manager'].disable).toBe(true);
+      for (const tool of SAMS_WRITE_TOOLS) expect(cfg.agent['state-manager'].permission[tool]).toBe('deny');
+      expect(log.mock.calls.flat().join(' ')).toContain('state_manager_deployed_yaml_invalid');
+      expect(log.mock.calls.flat().join(' ')).not.toContain('CP112_PRIVATE_CANARY');
+    } finally { log.mockRestore(); }
+  });
+  test('an invalid earlier-plugin permission cannot make the denial catch throw or preserve a stale privileged agent', async () => {
+    const w = world();
+    const cfg: any = { agent: { aaa: { permission: 5 }, broken: null, 'state-manager': { prompt: 'OLD', permission: { '*': 'allow' } }, 'clone-state-manager': { permission: { '*': 'allow' } } } };
+    const hook = createWriteToolConfigHook({ configDir: w.config, templatesDir: w.templates });
+    await hook(cfg);
+    expect(hook.failureCode).toBe('state_manager_permission_invalid');
+    expect(cfg.agent['state-manager'].disable).toBe(true);
+    expect(cfg.agent.broken.disable).toBe(true);
+    for (const tool of SAMS_WRITE_TOOLS) expect(cfg.agent['clone-state-manager'].permission[tool]).toBe('deny');
+  });
+  test.each(['', 'body without frontmatter'])('a managed file with no controls repairs: %s', text => {
+    const w = world();
+    const path = join(w.config, 'agent/state-manager.md');
+    writeFileSync(path, text);
+    expect(syncFile(bundle, path, true)).toBe('updated');
+    expect(readFileSync(path, 'utf8')).toBe(bundle);
+  });
   test('failure notification never blocks bootstrap, even when a client request never settles', async () => {
     const w = world();
-    const hook = createWriteToolConfigHook({ templatesDir: join(w.root, 'absent'), onFailure: () => new Promise(() => {}) });
+    const hook = createWriteToolConfigHook({ configDir: w.config, templatesDir: join(w.root, 'absent'), onFailure: () => new Promise(() => {}) });
     const cfg: any = {};
     const settled = await Promise.race([hook(cfg).then(() => true), Bun.sleep(100).then(() => false)]);
     expect(settled).toBe(true);

@@ -13,6 +13,9 @@
  */
 
 import { describe, test, expect } from 'bun:test';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { SAMS_WRITE_TOOLS, SAMS_SQL_MAINTENANCE_PERMISSION } from '../../src/constants.js';
 import {
   applyWriteToolRestrictions,
@@ -429,7 +432,7 @@ describe('Permission chain integration', () => {
   });
 
   test('actual config hook preserves explicit maintenance override semantics while hooks are disabled', async () => {
-    const hook = createWriteToolConfigHook();
+    const hook = createWriteToolConfigHook({ configDir: join(mkdtempSync(join(tmpdir(), 'cp112-hook-policy-')), 'config') });
     const cfg: any = {
       hook_enabled: false,
       permission: { [SAMS_SQL_MAINTENANCE_PERMISSION]: 'deny' },
