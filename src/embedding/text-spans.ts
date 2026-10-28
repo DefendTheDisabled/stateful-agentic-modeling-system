@@ -20,7 +20,8 @@
  *
  * CP-stm-111 port. Source: sams 0b6eff948bedc9c4814d9c85429dc560a284e8d8, src/embedding/text-spans.ts,
  * blob 5dc71dcbb4518cbf555c44501ce83c4712ffd930. Apart from this "Pure:" line, this note and the import
- * below, the file is that blob verbatim: every function body is byte-identical.
+ * below, the file is that blob verbatim: every function body is byte-identical, except splitBalancedSpans'
+ * termination bound (state-model:1781), which leaves every input that terminated before unchanged.
  */
 
 // The span bound IS the embedding input bound: the broker wire limit (protocol.ts MAX_TEXT_CHARS, 2,048
@@ -149,13 +150,20 @@ export function boundaryClasses(text: string): Uint8Array {
  * If a window holds no admissible position, k grows by one and placement restarts. Whitespace-only
  * pieces are kept. Same tiling contract and oracle as splitTextSpans. Reference:
  * Artifacts_Agents/evidence/cp101/census/harness/chunker-balanced.ts.
+ *
+ * Termination (state-model:1781): no tiling has more pieces than units, so k stops at L. Every input
+ * that terminated before is placed at some k <= L and its spans are unchanged. At tiny bounds a surrogate
+ * pair can defeat every window (e.g. 'a' + an emoji at limit 2), and the loop used to grow k forever;
+ * such input now takes the greedy hard cuts, which tile within any integer bound of at least 2 units (bounds
+ * are integers, as the placement loop above already assumes). Below 2 a surrogate pair fits no piece, so
+ * that case is refused rather than looped on.
  */
 export function splitBalancedSpans(content: string, limit: number = CHUNK_MAX_UNITS): TextSpan[] {
   const length = content.length;
   if (length === 0) return [];
   if (length <= limit) return [{ index: 0, start: 0, end: length }];
   const classes = boundaryClasses(content);
-  for (let k = Math.ceil(length / limit); ; k++) {
+  for (let k = Math.ceil(length / limit); k <= length; k++) {
     const cuts: number[] = [];
     let prev = 0, placed = true;
     const delta = Math.floor((0.125 * length) / k);
@@ -181,6 +189,8 @@ export function splitBalancedSpans(content: string, limit: number = CHUNK_MAX_UN
     const bounds = [0, ...cuts, length];
     return bounds.slice(1).map((end, index) => ({ index, start: bounds[index], end }));
   }
+  if (!(limit >= 2)) throw new RangeError(`balanced chunker: a bound of ${limit} cannot hold a surrogate pair`);
+  return hardCuts(content, 0, length, limit).map((span, index) => ({ index, start: span.start, end: span.end }));
 }
 
 /**

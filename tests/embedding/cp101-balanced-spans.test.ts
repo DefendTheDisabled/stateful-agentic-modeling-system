@@ -49,6 +49,30 @@ describe('CP-stm-101 balanced chunker', () => {
     expect(checkSpans(text, spans)).toBeNull();
   });
 
+  test('tiny bounds terminate (state-model:1781): no window admits a cut, so bounded hard cuts tile', () => {
+    // Each of these looped forever before: a surrogate pair defeated every window and k grew without end.
+    for (const [text, limit] of [['a\u{1F600}', 2], ['ab\u{1F600}cd\u{1F600}e', 3], ['ab\u{1F600}cd\u{1F600}e', 4]] as const) {
+      expect([text, limit, checkSpans(text, splitBalancedSpans(text, limit), limit)]).toEqual([text, limit, null]);
+    }
+    expect(splitBalancedSpans('a\u{1F600}', 2).map(p => p.end - p.start)).toEqual([1, 2]);
+    // Below 2 units a pair fits no piece: refused, not looped on; without a pair, bound 1 still balances.
+    expect(() => splitBalancedSpans('a\u{1F600}', 1)).toThrow(RangeError);
+    expect(splitBalancedSpans('abc', 1).map(p => p.end - p.start)).toEqual([1, 1, 1]);
+  });
+
+  test('random short texts at bounds 2-6 terminate and tile', () => {
+    let seed = 1781;
+    const rnd = () => { seed = (seed * 1103515245 + 12345) >>> 0; return seed / 2 ** 32; };
+    const alphabet = ['a', ' ', '\n', '. ', '\u{1F600}', '\u{1F600}\u{1F600}'];
+    for (let n = 0; n < 2000; n++) {
+      let s = '';
+      const target = 3 + Math.floor(rnd() * 40);
+      while (s.length < target) s += alphabet[Math.floor(rnd() * alphabet.length)];
+      const limit = 2 + Math.floor(rnd() * 5);
+      expect(checkSpans(s, splitBalancedSpans(s, limit), limit)).toBeNull();
+    }
+  });
+
   test('random texts tile exactly, never exceed the bound and use at least ceil(L/2048) pieces', () => {
     let seed = 1012101;
     const rnd = () => { seed = (seed * 1103515245 + 12345) >>> 0; return seed / 2 ** 32; };
