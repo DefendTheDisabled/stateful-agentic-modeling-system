@@ -59,6 +59,7 @@ import {
 } from '../core/embedding-health.js';
 import type { FileWatcher } from '../files/watcher.js';
 import { runFileIndexStartup } from '../files/startup.js';
+import { retainFileSearchObservations } from './file-search-retention.js';
 import type { ConfiguredRoster, EmbeddingProvider, SessionContext } from '../types.js';
 import type { LocalBrokerNotice } from '../embedding/broker/provider.js';
 import { ENTRY_TYPES } from '../types.js';
@@ -846,10 +847,13 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       onPendingEmbeddings: () => getEmbeddingRecovery(db)?.resume('startup'),
       // Set on state asynchronously (mutable reference — CP-022.13)
       setWatcher: (watcher) => { state.fileWatcher = watcher; },
-    }).then(outcome => {
+    }).then(async outcome => {
       if (!backgroundAbort.signal.aborted && outcome === 'completed') {
         void getEmbeddingRecovery(db)?.resume('startup');
       }
+      // CP-stm-113: after file startup, off the plugin-init path; yield before bounded retention writes.
+      await new Promise(resolve => setTimeout(resolve, 0));
+      await retainFileSearchObservations(db, resolvedConfig, backgroundAbort.signal);
     });
   }, 0);
   // ─── Assemble state ────────────────────────────

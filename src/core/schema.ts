@@ -6,6 +6,7 @@
  */
 
 import { Database } from 'bun:sqlite';
+import { applyFileSearchObservationSchema, fileObservationSlotConflict } from './file-search-observation-schema.js';
 import {
   ENTRY_TYPES,
   type SchemaStatus,
@@ -1097,6 +1098,7 @@ export function applySchema(db: Database): void {
   applyHistoryWriteIdSchema(db);
   // CP111: same additive source columns/guards as migration 19; no source reads or model work.
   applyFileLayoutSchema(db);
+  applyFileSearchObservationSchema(db);
 }
 
 /** CP111: one file-keyword trigger body on fresh, migrated and reconstructed sources. */
@@ -1310,7 +1312,9 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
     const conflict = vectorProvenanceSlotConflict(db);
     if (conflict) return { ...empty(), outcome: 'refused', error: conflict };
     const layoutConflict = fileLayoutSlotConflict(db);
-    return layoutConflict ? { ...empty(), outcome: 'refused', error: layoutConflict } : null;
+    if (layoutConflict) return { ...empty(), outcome: 'refused', error: layoutConflict };
+    const fileObservationConflict = fileObservationSlotConflict(db);
+    return fileObservationConflict ? { ...empty(), outcome: 'refused', error: fileObservationConflict } : null;
   };
 
   const layoutNeedsRepair = (names: Set<string>): boolean => names.has('project_file_manifest') && names.has('project_files')

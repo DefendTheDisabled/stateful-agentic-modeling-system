@@ -36,6 +36,8 @@ import {
   SESSION_SEARCH_MAX_RESULTS,
   READ_OUTPUT_MAX_BYTES_DEFAULT,
   READ_FULL_TEXT_MAX_BYTES_DEFAULT,
+  FILE_SEARCH_OBSERVATION_ACTIVE_DAYS,
+  FILE_SEARCH_OBSERVATION_MIN_ROWS,
   DEFAULT_EMBEDDING_DEVICE,
   BACKUP_SESSION_INTERVAL,
   BACKUP_MAX_AGE_DAYS,
@@ -123,6 +125,10 @@ export interface SamsConfig {
   sams_search_max_results: number;
   /** Max results for file_search (default: 8) */
   file_search_max_results: number;
+  /** CP-stm-113: keep this many project-active UTC dates of file-call observations (minimum 1). */
+  file_search_observation_active_days: number;
+  /** CP-stm-113: always keep at least this many newest file-call rows (minimum 1). */
+  file_search_observation_min_rows: number;
   /** CP-stm-099: most UTF-8 bytes one native call of a SAMS read tool returns (default 49152; keep below OpenCode's tool_output.max_bytes) */
   read_output_max_bytes: number;
   /** CP-stm-099: sams_search shows entries of at most this many bytes whole, when the page has room (default 16384) */
@@ -218,6 +224,8 @@ const CONFIG_DEFAULTS: SamsConfig = {
   state_update_agents: ['state-manager'],
   sams_search_max_results: 10,
   file_search_max_results: 8,
+  file_search_observation_active_days: FILE_SEARCH_OBSERVATION_ACTIVE_DAYS,
+  file_search_observation_min_rows: FILE_SEARCH_OBSERVATION_MIN_ROWS,
   read_output_max_bytes: READ_OUTPUT_MAX_BYTES_DEFAULT,
   read_full_text_max_bytes: READ_FULL_TEXT_MAX_BYTES_DEFAULT,
   repair_offers: true,
@@ -574,6 +582,10 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     state_update_agents: mergeAgentList(config.state_update_agents, overrides.state_update_agents),
     sams_search_max_results: mergeNumber(config.sams_search_max_results, overrides.sams_search_max_results, 1, 100),
     file_search_max_results: mergeNumber(config.file_search_max_results, overrides.file_search_max_results, 1, 100),
+    file_search_observation_active_days: Math.floor(mergeNumber(config.file_search_observation_active_days,
+      overrides.file_search_observation_active_days, 1, Number.MAX_SAFE_INTEGER)),
+    file_search_observation_min_rows: Math.floor(mergeNumber(config.file_search_observation_min_rows,
+      overrides.file_search_observation_min_rows, 1, Number.MAX_SAFE_INTEGER)),
     read_output_max_bytes: Math.floor(mergeNumber(config.read_output_max_bytes, overrides.read_output_max_bytes, 8192, 1048576)),
     read_full_text_max_bytes: Math.floor(mergeNumber(config.read_full_text_max_bytes, overrides.read_full_text_max_bytes, 0, 1048576)),
     repair_offers: mergeBoolean(config.repair_offers, overrides.repair_offers),

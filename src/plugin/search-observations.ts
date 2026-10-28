@@ -9,13 +9,16 @@
  * counted. Observations record what was produced or requested — never use, cause or a semantic role.
  */
 import type { Database } from 'bun:sqlite';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { samsDebug } from '../core/debug.js';
 import { tryBeginImmediate } from '../core/short-busy.js';
 import { SEARCH_OBSERVATION_PAYLOAD_VERSION } from '../core/search-observation-schema.js';
+import { FILE_SEARCH_OBSERVATION_PAYLOAD_VERSION } from '../core/file-search-observation-schema.js';
+import type { FileSearchOutput } from '../types.js';
 
 /** Process-local, content-free counters known to THIS process only (sams_status reports them as such). */
 export const searchObservationProcessCounters = { appended: 0, lost: 0, last_loss_code: null as string | null, degraded_reads: 0 };
+export const fileSearchObservationProcessCounters = { appended: 0, lost: 0, last_loss_code: null as string | null };
 
 export interface RootEvidence {
   method: 'host_parent_walk';
@@ -322,15 +325,78 @@ export function recordFetchObservation(site: ObservationSite, input: {
  * serialization, payload, append) runs inside this boundary. A failure anywhere is a counted, content-free loss
  * (`prepare:<code>`); nothing is thrown back to the tool and no partial or fabricated event is written.
  */
-export function observeNonfatally(record: () => boolean): boolean {
+export function observeNonfatally(record: () => boolean,
+  counters: { lost: number; last_loss_code: string | null } = searchObservationProcessCounters): boolean {
   try { return record(); }
   catch (error) {
-    searchObservationProcessCounters.lost++;
+    counters.lost++;
     let code = 'unknown';
     try { code = observationErrorCode(error); } catch { /* code stays unknown */ }
-    searchObservationProcessCounters.last_loss_code = `prepare:${code}`;
+    counters.last_loss_code = `prepare:${code}`;
     return false;
   }
+}
+
+/** CP-stm-113: same caller-connection/zero-wait transaction as A2, with strictly separate counters and population. */
+export function appendFileSearchObservation(db: Database, sessionDb: Database | null, record: Omit<ObservationRecord, 'kind'>): boolean {
+  let inTransaction = false;
+  try {
+    const { root, evidence } = resolveRootSession(sessionDb, record.executorSessionId);
+    const payload = JSON.stringify(record.payload), bytes = Buffer.byteLength(payload, 'utf8');
+    if (db.inTransaction) throw Object.assign(new Error(), { code: 'in_transaction' });
+    if (!tryBeginImmediate(db, 0)) throw Object.assign(new Error(), { code: 'SQLITE_BUSY' });
+    inTransaction = true;
+    db.query(`INSERT INTO file_search_observations(observation_id,owner_project_uuid,executor_session_id,
+      executor_message_id,observed_agent_id,host_call_id,root_session_id,root_evidence_json,started_at_ms,
+      produced_at_ms,payload_version,payload_json,stored_payload_bytes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      record.observationId ?? randomUUID(), record.ownerProjectUuid, record.executorSessionId, record.executorMessageId,
+      record.observedAgentId, record.hostCallId ?? null, root, JSON.stringify(evidence), record.startedAtMs,
+      record.producedAtMs, FILE_SEARCH_OBSERVATION_PAYLOAD_VERSION, payload, bytes);
+    if (db.query(`UPDATE file_search_observation_meta SET events=events+1,payload_bytes=payload_bytes+? WHERE id=1`).run(bytes).changes !== 1) {
+      throw Object.assign(new Error(), { code: 'meta_missing' });
+    }
+    db.exec("UPDATE project_meta SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT),modified_at=datetime('now') WHERE key='backup_change_counter'");
+    db.exec('COMMIT'); inTransaction = false;
+    fileSearchObservationProcessCounters.appended++;
+    return true;
+  } catch (error) {
+    if (inTransaction) { try { db.exec('ROLLBACK'); } catch { /* counted below */ } }
+    fileSearchObservationProcessCounters.lost++;
+    fileSearchObservationProcessCounters.last_loss_code = observationErrorCode(error);
+    return false;
+  }
+}
+
+/** Hash original chunks, not the presenter's smaller location rows. Hashes use UTF-8; lengths are UTF-16 units. */
+export function recordFileSearchObservation(site: ObservationSite, input: {
+  args: unknown; effectiveMaxResults: number; result: FileSearchOutput | null;
+  presentation: { locations: number[]; residual: boolean; budget: number } | null;
+  regime: Record<string, unknown>; text: string | (() => string); errorCode: string | null; startedAtMs: number;
+}): boolean {
+  return observeNonfatally(() => {
+    const result = input.result;
+    const hash = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
+    const page = input.errorCode === null ? (result?.results ?? []).map((row, index) => ({
+      rank: index + 1, project_id: row.project_id, file_path: row.file_path, line_start: row.line_start, line_end: row.line_end,
+      source_start_utf16: row.source_start_utf16 ?? null, source_end_utf16: row.source_end_utf16 ?? null,
+      section_heading_sha256: row.section_heading === null ? null : hash(row.section_heading),
+      section_heading_units: row.section_heading?.length ?? 0,
+      chunk_sha256: hash(row.chunk_content), chunk_units: row.chunk_content.length, score: row.score, match_type: row.match_type,
+      shown: input.presentation?.locations.includes(index) ? 'location' : 'whole',
+    })) : [];
+    const payload = { surface: site.surface, request: originalRequest(input.args), effective: { max_results: input.effectiveMaxResults },
+      sources: result?.sources ?? { mode: 'local' }, meaning_skipped: result?.meaning_skipped ?? null,
+      semantic_unavailable: result?.semantic_unavailable ?? null, file_index: result?.file_index ?? null, page,
+      total_matches: result?.total_matches ?? null, truncated: result?.truncated ?? null,
+      presentation: input.errorCode === null ? input.presentation : null, regime: input.regime,
+      produced: producedTextFacts(typeof input.text === 'function' ? input.text() : input.text, site.surface), error_code: input.errorCode };
+    if (!site.db) {
+      fileSearchObservationProcessCounters.lost++; fileSearchObservationProcessCounters.last_loss_code = 'no_connection'; return false;
+    }
+    return appendFileSearchObservation(site.db, site.sessionDb, { ownerProjectUuid: site.ownerProjectUuid,
+      executorSessionId: site.executorSessionId, executorMessageId: site.executorMessageId, observedAgentId: site.observedAgentId,
+      hostCallId: site.hostCallId, startedAtMs: input.startedAtMs, producedAtMs: Date.now(), payload });
+  }, fileSearchObservationProcessCounters);
 }
 
 /** A stable, content-free error code for an observation (never a message or stack). */

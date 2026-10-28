@@ -53,6 +53,8 @@ import { referenceTableDefinition, storedTableDefinition } from './table-definit
 import { legacySpaceForBinding, registerVectorSpace } from '../embedding/vector-space.js';
 import { forgetWriteIdColumn } from '../write/history.js';
 import { initialiseFileSourceReadiness } from '../files/source-state.js';
+import { applyFileSearchObservationSchema, fileObservationSlotConflict, fileObservationPredecessorConflict,
+  FILE_SEARCH_OBSERVATION_MIGRATION_VERSION, FILE_SEARCH_OBSERVATION_MIGRATION_NAME } from './file-search-observation-schema.js';
 
 export { FILE_LAYOUT_MIGRATION_VERSION, FILE_LAYOUT_MIGRATION_NAME };
 
@@ -876,6 +878,15 @@ const MIGRATIONS: Migration[] = [
       initialiseFileSourceReadiness(db);
     },
   },
+  {
+    version: FILE_SEARCH_OBSERVATION_MIGRATION_VERSION,
+    name: FILE_SEARCH_OBSERVATION_MIGRATION_NAME,
+    apply: (db: Database) => {
+      const conflict = fileObservationPredecessorConflict(db);
+      if (conflict) throw new Error(conflict);
+      applyFileSearchObservationSchema(db);
+    },
+  },
 ];
 
 /**
@@ -1136,6 +1147,8 @@ export function runMigrations(db: Database): MigrationResult {
   if (provenanceConflict) return { applied, current_version: startVersion, success: false, error: provenanceConflict };
   const fileLayoutConflict = fileLayoutSlotConflict(db);
   if (fileLayoutConflict) return { applied, current_version: startVersion, success: false, error: fileLayoutConflict };
+  const fileObservationConflict = fileObservationSlotConflict(db);
+  if (fileObservationConflict) return { applied, current_version: startVersion, success: false, error: fileObservationConflict };
 
   for (const migration of pendingMigrations) {
     let inTransaction = false;
@@ -1150,6 +1163,8 @@ export function runMigrations(db: Database): MigrationResult {
       inTransaction = true;
 
       // C-05 rules 1–4: re-read the FULL stamp row (version AND name) under the write lock.
+      const fileConflict = fileObservationSlotConflict(db);
+      if (fileConflict) throw new Error(fileConflict);
       const stamp = db.query<{ version: number; name: string }, [number]>(
         'SELECT version, name FROM schema_migrations WHERE version = ?'
       ).get(migration.version);
