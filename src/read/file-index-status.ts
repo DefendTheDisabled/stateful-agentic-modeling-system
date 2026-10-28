@@ -1,0 +1,55 @@
+/** CP111 source health is not vector coverage. Metadata-only, bounded examples, no crawl. */
+import type { Database } from 'bun:sqlite';
+import { fileSourceState } from '../files/source-state.js';
+import { fileRows } from '../files/db.js';
+import { FileScope, type FileScopeConfig } from '../files/scope.js';
+
+export function fileIndexStatus(db: Database, ownConfig?: Partial<FileScopeConfig>): Record<string, unknown> {
+  const state = fileSourceState(db);
+  const examples: { path: string; kind: string; code: string }[] = [];
+  try {
+    for (const row of fileRows<{ file_path: string; error_message: string | null }>(db,
+      "SELECT file_path,error_message FROM project_file_manifest WHERE index_status='error' ORDER BY file_path LIMIT 10")) {
+      let kind = 'unclassified', code = 'unclassified';
+      try { const error = JSON.parse(row.error_message ?? ''); if (error.v === 1) {
+        kind = ['decode', 'access', 'integrity'].includes(error.kind) ? error.kind : 'unclassified';
+        code = typeof error.code === 'string' && /^[A-Za-z0-9_:-]{1,80}$/.test(error.code) ? error.code : 'unclassified';
+      } } catch { /* legacy messages are never copied into status */ }
+      examples.push({ path: row.file_path, kind, code });
+    }
+  } catch { /* schema/source counts below already disclose unavailable data */ }
+  let effective: Partial<FileScopeConfig> | null = ownConfig?.file_include_patterns ? ownConfig : null;
+  if (!effective) {
+    try {
+      const snapshot = fileRows<{ key: string; value: string }>(db, `SELECT key,value FROM effective_config_snapshot
+        WHERE key IN ('file_include_patterns','file_exclude_patterns','file_scope_exclude_patterns','file_scope_allow_patterns',
+          'file_index_code_extensions','file_category_suffixes','file_authority_patterns')`);
+      if (snapshot.length) effective = Object.fromEntries(snapshot.map(row => [row.key, JSON.parse(row.value)]));
+    } catch { effective = null; }
+  }
+  const policy = effective ? new FileScope(effective) : null;
+  return {
+    layout_version: state.layout_version, layout_generation: state.layout_generation, scope_generation: state.scope_generation,
+    policy_fingerprint: state.policy_fingerprint || 'unknown', phase: state.state,
+    first_reconciled: state.first_reconciled, sampled_at: state.sampled_at, last_reconciled_at: state.reconciled_at,
+    scope: policy ? { hard: policy.config.file_exclude_patterns, soft: policy.config.file_scope_exclude_patterns,
+      allow: policy.config.file_scope_allow_patterns, include: policy.config.file_include_patterns,
+      code_extensions: policy.config.file_index_code_extensions } : 'unknown',
+    ...(ownConfig?.file_include_patterns && state.policy_fingerprint ? {
+      this_window_policy: policy!.fingerprint === state.policy_fingerprint ? 'current'
+        : 'older_or_different; reopen this window to resume file production' } : {}),
+    selected_files_known: state.selected_files, indexed_files: state.indexed_files, blank_files: state.blank_files,
+    pending_source_files: state.pending_files, exception_files: state.exception_files, current_chunks: state.current_chunks,
+    legacy_or_unconverted_files: state.legacy_files, invalid_or_legacy_spans: state.invalid_spans,
+    oversized_chunks: state.invalid_spans === 0 ? 0 : 'unknown (legacy UTF-16 sizes are not read on a status call)',
+    decode_lossy_files: state.decode_lossy_files, unresolved_scopes: state.unresolved_scopes,
+    unresolved_scope_examples: state.unresolved_scope_samples,
+    excluded_files_observed: state.excluded_files_observed,
+    pruned_dirs: { counts: state.pruned_dirs, contents: 'not enumerated' }, removed_from_index: state.removed_from_index,
+    exception_bound: state.exception_bound, exception_bound_ok: state.exception_bound_ok,
+    ...(state.exception_bound_ok ? {} : { switch_deferral: 'Restore source access or deliberately exclude the affected scope; unknown sizes and unclassified failures cannot pass the automatic-switch bound.' }),
+    examples, vector_cleanup_pending: state.vector_cleanup_pending,
+    vector_progress: 'See vector_provenance for per-space file coverage; source readiness does not establish inference completion.',
+    ...(state.reason ? { reason: state.reason } : {}),
+  };
+}

@@ -20,9 +20,11 @@ import { samsDebug } from '../core/debug.js';
 import { EMBEDDING_BATCH_SIZE } from '../constants.js';
 import type { EmbeddingProvider } from '../types.js';
 import { onSingleFlightRelease, tryAcquireSingleFlight } from '../core/single-flight-registry.js';
-import { scanFilesystem, deleteFromManifest } from './manifest.js';
 import { FileWatcher } from './watcher.js';
-import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from './indexer.js';
+import { backfillFileEmbeddings, cleanupFileSourceFamilies, type FileSourceFamilyOps } from './indexer.js';
+import { FileScope } from './scope.js';
+import { planFileSourceReconciliation } from './reconcile.js';
+import { publishFileSourceReady } from './source-state.js';
 
 export type FileIndexYieldPoint = 'after_scan' | 'after_watcher_start' | 'after_flush';
 
@@ -34,6 +36,8 @@ export interface FileIndexStartupConfig {
   file_category_suffixes: Record<string, string>;
   file_authority_patterns: Record<string, string[]>;
   file_index_code_extensions: string[];
+  file_scope_exclude_patterns?: string[];
+  file_scope_allow_patterns?: string[];
 }
 
 export interface FileIndexStartupDeps {
@@ -55,6 +59,7 @@ export interface FileIndexStartupDeps {
   backfillDelayMs?: number;
   /** CP-stm-106: plugin recovery owns continuation when supplied; no parallel startup drain. */
   onPendingEmbeddings?: () => void | Promise<unknown>;
+  familyOps?: FileSourceFamilyOps;
 }
 
 const defaultYield = (): Promise<void> => new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -84,13 +89,11 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps): Promise<F
   let completed = false;
   try {
     // Run initial filesystem scan to populate manifest
-    const scanResult = scanFilesystem(
-      db, projectPath, config.file_include_patterns, config.file_exclude_patterns, config.file_index_code_extensions,
-    );
+    const scope = new FileScope(config);
+    const plan = await planFileSourceReconciliation(db, projectPath, scope, { signal, familyOps: deps.familyOps });
+    if (plan.root_failed) throw new Error('CP111_ROOT_ENUMERATION_FAILED');
     samsDebug.info('files', 'Initial file scan complete', {
-      newFiles: scanResult.newFiles.length,
-      changedFiles: scanResult.changedFiles.length,
-      deletedFiles: scanResult.deletedFiles.length,
+      sourceWork: plan.paths.length, selectedFilesKnown: plan.selected_files, unresolvedScopes: plan.unresolved.length,
     });
 
     await yieldTurn('after_scan');
@@ -111,20 +114,17 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps): Promise<F
       authorityPatterns: config.file_authority_patterns,
       vecAvailable: deps.vecAvailable,           // CP-049 C-05 — gate the embed drain
       signal,
+      scope,
+      familyOps: deps.familyOps,
+      onSourceSettled: () => {
+        if (signal.aborted) return;
+        cleanupFileSourceFamilies(db, deps.familyOps);
+        publishFileSourceReady(db, plan.producer);
+      },
     });
 
     // Remove deleted files from manifest (stale rows from offline deletions)
-    for (const f of scanResult.deletedFiles) {
-      deleteFromManifest(db, f);
-    }
-
-    // Queue dirty/new files for indexing
-    for (const f of scanResult.newFiles) {
-      watcher.queueFile(f);
-    }
-    for (const f of scanResult.changedFiles) {
-      watcher.queueFile(f);
-    }
+    for (const f of plan.paths) watcher.queueFile(f);
 
     // Start watching for future changes, and publish the watcher (CP-022.13)
     watcher.start();
@@ -136,7 +136,7 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps): Promise<F
     // Process the startup scan batch immediately so project_files chunks exist
     // before the deferred embedding backfill starts. Ongoing filesystem changes
     // still use the normal watcher debounce/interval pipeline.
-    const initialFlushCount = watcher.flushPendingFiles();
+    const initialFlushCount = await watcher.flushPendingFilesAsync();
     if (initialFlushCount > 0) {
       samsDebug.info('files', 'Initial file indexing flush complete', {
         processedFiles: initialFlushCount,
@@ -150,10 +150,11 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps): Promise<F
     // (purged above), section re-chunks/removals from edited files, and re-chunks from
     // the startup flushPendingFiles() itself all orphan virtual vec_project_files rows
     // (no FK cascade). Unconditional: one cheap SELECT…NOT IN, returns 0 when clean.
-    const removedOrphans = cleanupFileEmbeddingOrphans(db);
-    if (removedOrphans > 0) {
-      samsDebug.info('files', 'Startup vec0 orphan drain', { removed: removedOrphans });
+    const cleanup = cleanupFileSourceFamilies(db, deps.familyOps);
+    if (cleanup.removed > 0) {
+      samsDebug.info('files', 'Startup vec0 orphan drain', { removed: cleanup.removed });
     }
+    if (watcher.pendingCount === 0 && !watcher.policyMismatch) publishFileSourceReady(db, plan.producer);
 
     completed = true;
 

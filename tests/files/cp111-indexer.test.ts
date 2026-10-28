@@ -26,9 +26,11 @@ describe('CP111 real producer atomic source partition', () => {
       expect(before.map(r => r.chunk_content).join('')).toBe(text);
       expect(before.every(r => r.chunk_content.length <= 2048)).toBeTrue();
       x.db.exec("UPDATE project_files SET embedding_status='complete'");
+      const revision = x.db.query<{ source_revision: number }, []>('SELECT source_revision FROM project_file_manifest').get()!.source_revision;
       utimesSync(join(x.root, 'a.md'), new Date(), new Date(Date.now() + 3000));
       expect(x.process().outcome).toBe('unchanged');
       expect(x.rows().map(r => [r.id, r.embedding_status])).toEqual(before.map(r => [r.id, 'complete']));
+      expect(x.db.query<{ source_revision: number }, []>('SELECT source_revision FROM project_file_manifest').get()!.source_revision).toBe(revision);
     } finally { x.db.close(); }
   });
   test('append keeps pre-tail inputs/IDs; no retained body assignment or unnecessary heading FTS update', () => {
@@ -52,7 +54,7 @@ describe('CP111 real producer atomic source partition', () => {
   });
   test('failure rolls back partition/hash; content-free error remains alongside last good data', () => {
     const x = setup(); try {
-      x.put('# A\nold\n'); x.process(); const before = x.rows();
+      x.put('# A\nold\n'); expect(x.process().outcome).toBe('indexed'); const before = x.rows(); expect(before.length).toBeGreaterThan(0);
       const hash = x.db.query<{ file_hash: string }, []>('SELECT file_hash FROM project_file_manifest').get()!.file_hash;
       x.db.exec("CREATE TRIGGER injected BEFORE INSERT ON project_files WHEN new.chunk_content LIKE '%new%' BEGIN SELECT RAISE(ABORT,'injected'); END");
       x.put('# A\nnew\n'); expect(x.process().outcome).toBe('error');

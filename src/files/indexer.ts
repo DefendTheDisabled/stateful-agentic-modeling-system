@@ -27,7 +27,8 @@ import { decodeFileSource, FileSourceDecodeError } from './source-text.js';
 import { FileScope, type FileScopeConfig } from './scope.js';
 import { fileRow, fileRows, fileRun } from './db.js';
 import { FILE_INDEX_LAYOUT_VERSION } from '../constants.js';
-import { attachFileProducer, assertFileProducer, FileSourceStateError, markFileVectorCleanup, failFileSourceRun, type FileProducerToken } from './source-state.js';
+import { attachFileProducer, assertFileProducer, FileSourceStateError, markFileVectorCleanup, failFileSourceRun, fileSourceState, type FileProducerToken } from './source-state.js';
+import { FILE_VALID_SPAN_SQL } from '../core/file-layout-schema.js';
 import { embedDocumentBatchAttributed } from '../write/embedding.js';
 import { canStoreInto, storeVector } from '../embedding/vector-space.js';
 import { EMBEDDING_BATCH_SIZE, EMBEDDING_MAX_BATCH_SIZE } from '../constants.js';
@@ -211,8 +212,15 @@ export function processFile(
       assertFileProducer(db, token);
       if (!sameSnapshot(captured, snapshot(db, relPath))) return result('retry');
       if (certified && captured!.file_hash === hash && captured!.decode_lossy === Number(decoded.decodeLossy)) {
-        fileRun(db, `UPDATE project_file_manifest SET file_mtime=?,file_size=?,index_status='indexed',error_message=NULL,
-          source_revision=source_revision+1 WHERE id=? AND source_revision=?`, after.mtimeMs / 1000, after.size, captured!.id, captured!.source_revision);
+        if (captured!.index_status === 'indexed' && captured!.error_message === null) {
+          // Stat is a cache, not a new source publication. The preimage fence above
+          // still refuses a newer result without inventing revision churn on touch.
+          fileRun(db, 'UPDATE project_file_manifest SET file_mtime=?,file_size=? WHERE id=? AND source_revision=?',
+            after.mtimeMs / 1000, after.size, captured!.id, captured!.source_revision);
+        } else {
+          fileRun(db, `UPDATE project_file_manifest SET file_mtime=?,file_size=?,index_status='indexed',error_message=NULL,
+            source_revision=source_revision+1 WHERE id=? AND source_revision=?`, after.mtimeMs / 1000, after.size, captured!.id, captured!.source_revision);
+        }
         return result('unchanged');
       }
       const id = captured?.id ?? Number(fileRun(db, `INSERT INTO project_file_manifest
@@ -317,6 +325,8 @@ export async function backfillFileEmbeddings(
   options: { signal?: AbortSignal } = {},
 ): Promise<number> {
   if (options.signal?.aborted) return 0;
+  const source = fileSourceState(db);
+  if (source.state !== 'ready' || !source.schema_available) return 0;
   const batchSize = Math.min(maxBatch, EMBEDDING_MAX_BATCH_SIZE);
   const admission = canStoreInto(db, 'vec_project_files', embeddingProvider.embeddingMode ?? 'gpu');
   if (!admission.allowed) {
@@ -330,12 +340,13 @@ export async function backfillFileEmbeddings(
     UPDATE project_files SET embedding_status = 'in_progress'
     WHERE id IN (
       SELECT id FROM project_files
-      WHERE embedding_status = 'pending'
+      WHERE embedding_status = 'pending' AND ${FILE_VALID_SPAN_SQL}
+        AND file_id IN (SELECT id FROM project_file_manifest WHERE layout_version=${FILE_INDEX_LAYOUT_VERSION} AND scope_generation=?)
       ORDER BY length(chunk_content) ASC, id ASC
       LIMIT ?
     )
     RETURNING id, chunk_content
-  `).all(batchSize) as Array<{ id: number; chunk_content: string }>;
+  `).all(source.scope_generation, batchSize) as Array<{ id: number; chunk_content: string }>;
 
   if (claimed.length === 0) return 0;
 

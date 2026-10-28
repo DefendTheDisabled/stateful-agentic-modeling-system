@@ -1,6 +1,7 @@
 import { describe, test, expect } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { applySchema } from '../../src/core/schema.js';
+import { runMigrations } from '../../src/core/migrations.js';
 import { applyFileLayoutSchema, missingFileLayoutGuards, fileLayoutPredecessorConflict } from '../../src/core/file-layout-schema.js';
 import { FileScope } from '../../src/files/scope.js';
 import { attachFileProducer, publishFileSourceScan, publishFileSourceReady, fileSourceState, fileProducerMatches,
@@ -16,6 +17,14 @@ function manifest(db: Database, scope = 1, error: string | null = null): number 
 }
 
 describe('CP111 structural source state (no migration20 fiction)', () => {
+  test('fresh migration2 tolerates additive source columns, then refuses missing genuine20', () => {
+    const db = new Database(':memory:'); try {
+      const run = runMigrations(db);
+      expect(run.applied).toContain(2); expect(run.applied).toContain(18);
+      expect(run.success).toBeFalse(); expect(run.error).toContain('CP111_PREDECESSOR');
+      expect(db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM schema_migrations WHERE version>=20').get()!.n).toBe(0);
+    } finally { db.close(); }
+  });
   test('DDL additive/idempotent and explicit predecessor refusal', () => {
     const db = fixture();
     try {

@@ -254,7 +254,12 @@ const MIGRATIONS: Migration[] = [
             last_indexed_at TEXT    NOT NULL DEFAULT (datetime('now')),
             UNIQUE(file_id, section_key, chunk_index)
           ) STRICT;
-          INSERT INTO project_files_new SELECT * FROM project_files;
+          -- Fresh/current restore DDL can already have later additive file columns.
+          -- Migration2 owns these historical columns only;21 reinstalls its source contract.
+          INSERT INTO project_files_new(id,file_id,section_key,section_hash,chunk_index,chunk_content,
+            line_start,line_end,section_heading,embedding_status,last_indexed_at)
+          SELECT id,file_id,section_key,section_hash,chunk_index,chunk_content,
+            line_start,line_end,section_heading,embedding_status,last_indexed_at FROM project_files;
           DROP TABLE project_files;
           ALTER TABLE project_files_new RENAME TO project_files;
         `);

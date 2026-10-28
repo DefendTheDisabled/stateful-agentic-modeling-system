@@ -22,6 +22,8 @@ import {
 import { searchObservationProcessCounters } from '../plugin/search-observations.js';
 import { projectConsole, fitBody, clip, CONSOLE_MAX_DAYS, CONSOLE_FULL_PROJECTS, CONSOLE_PROJECT_MAX_BYTES } from '../console/console.js';
 import { gpuStatus, gpuStatusSetupAction, vectorStatus } from './embedding-status.js';
+import { fileIndexStatus } from './file-index-status.js';
+import type { FileScopeConfig } from '../files/scope.js';
 
 export interface StatusDeps {
   readDb: Database;
@@ -35,7 +37,7 @@ export interface StatusDeps {
   /** CP-stm-104: the host's stored sessions, read by the console's SAMS check funnel; absent → funnel unknown. */
   sessionDb?: Database | null;
   /** CP-stm-104: the console honours the resolved read-output budget and reports the repair_offers switch. */
-  resolvedConfig?: { read_output_max_bytes?: number; repair_offers?: boolean };
+  resolvedConfig?: { read_output_max_bytes?: number; repair_offers?: boolean } & Partial<FileScopeConfig>;
 }
 export type { StatusInput, ProjectStatusReport } from '../types.js';
 
@@ -436,6 +438,7 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
     notifications, curation: await getMaintenanceCandidates(db), anomalies,
     search: searchStatus(db, local, anomalies),
   };
+  Object.assign(report, { file_index: fileIndexStatus(db, local ? deps.resolvedConfig : undefined) });
   report.vector_provenance = vectorStatus(db, deps.embeddingProvider,
     new Map(rows.map(row => [row.key, row.value])), db.filename || `${path}/.state/sams.db`, anomalies);
   if (local) {

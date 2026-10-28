@@ -1,7 +1,7 @@
 /** CP-stm-111: structural source readiness, not a per-event queue or a vector lifecycle. */
 import type { Database } from 'bun:sqlite';
 import { FILE_INDEX_LAYOUT_VERSION } from '../constants.js';
-import { FILE_SOURCE_STATE_KEY, FILE_LAYOUT_MIGRATION_VERSION, fileLayoutColumnsPresent, FILE_VALID_SPAN_SQL } from '../core/file-layout-schema.js';
+import { FILE_SOURCE_STATE_KEY, FILE_LAYOUT_MIGRATION_VERSION, fileLayoutColumnsPresent, missingFileLayoutGuards, FILE_VALID_SPAN_SQL } from '../core/file-layout-schema.js';
 import { fileRow, fileRun } from './db.js';
 import type { FileScope } from './scope.js';
 
@@ -24,6 +24,7 @@ export interface FileSourceReceipt extends FileProducerToken {
   pruned_dirs: Record<string, number>;
   removed_from_index: { manifests: number; chunks: number };
   vector_cleanup_pending: boolean;
+  selected_files_observed: number | null;
   reason?: string;
 }
 export interface FileSourceState extends FileSourceReceipt {
@@ -48,6 +49,7 @@ const emptyReceipt = (): FileSourceReceipt => ({
   unresolved_scopes: 0, unresolved_scope_samples: [], excluded_files_observed: {}, pruned_dirs: {},
   removed_from_index: { manifests: 0, chunks: 0 },
   vector_cleanup_pending: false,
+  selected_files_observed: null,
 });
 
 export class FileSourceStateError extends Error {
@@ -123,6 +125,7 @@ export function attachFileProducer(db: Database, scope: FileScope, options: { st
       state: 'reconciling', reason: changedPolicy ? 'policy_or_layout' : 'source_repair', sampled_at: null,
       unresolved_scopes: 0, unresolved_scope_samples: [], excluded_files_observed: {}, pruned_dirs: {},
       removed_from_index: { manifests: 0, chunks: 0 } };
+    next.selected_files_observed = null;
     saveReceipt(db, next);
     return { layout_version: next.layout_version, layout_generation: next.layout_generation,
       scope_generation: next.scope_generation, policy_fingerprint: next.policy_fingerprint };
@@ -135,13 +138,15 @@ export function publishFileSourceScan(db: Database, token: FileProducerToken, sc
   excluded_files_observed: Record<string, number>;
   pruned_dirs: Record<string, number>;
   removed_from_index?: { manifests: number; chunks: number };
+  selected_files?: number;
 }): boolean {
   return db.transaction(() => {
     const previous = readFileSourceReceipt(db);
     if (!sameToken(previous, token)) return false;
     saveReceipt(db, { ...previous!, sampled_at: new Date().toISOString(), unresolved_scopes: scan.unresolved.length,
       unresolved_scope_samples: scan.unresolved.slice(0, 10), excluded_files_observed: scan.excluded_files_observed,
-      pruned_dirs: scan.pruned_dirs, removed_from_index: scan.removed_from_index ?? previous!.removed_from_index });
+      pruned_dirs: scan.pruned_dirs, removed_from_index: scan.removed_from_index ?? previous!.removed_from_index,
+      selected_files_observed: scan.selected_files ?? previous!.selected_files_observed });
     return true;
   })();
 }
@@ -163,8 +168,9 @@ export function fileSourceState(db: Database): FileSourceState {
     pending_files: null, exception_files: null, unclassified_errors: null, current_chunks: null, legacy_files: null,
     invalid_spans: null, decode_lossy_files: null, exception_bound: null, exception_bound_ok: false, schema_available: false };
   if (corrupt || !fileLayoutColumnsPresent(db)) return unavailable;
+  if (missingFileLayoutGuards(db).length) return { ...unavailable, state: 'error', reason: 'source_guards_unavailable' };
   const counts = fileRow<{ selected: number; indexed: number; blank: number; pending: number; errors: number;
-    unclassified: number; repair: number; legacy: number; lossy: number }>(db, `WITH m AS (
+    unclassified: number; repair: number; legacy: number; lossy: number; settled: number }>(db, `WITH m AS (
       SELECT *, CASE WHEN index_status='error' AND json_valid(error_message)
         THEN json_extract(error_message,'$.v')=1 AND json_extract(error_message,'$.policy')=?
           AND json_extract(error_message,'$.kind') IN ('decode','access')
@@ -178,19 +184,21 @@ export function fileSourceState(db: Database): FileSourceState {
       COALESCE(SUM(index_status='error' AND NOT COALESCE(known_error,0)),0) AS unclassified,
       COALESCE(SUM((layout_version<>? OR scope_generation<>?) AND NOT COALESCE(known_error,0)),0) AS repair,
       COALESCE(SUM(layout_version<>?),0) AS legacy,
-      COALESCE(SUM(layout_version=? AND scope_generation=? AND decode_lossy=1),0) AS lossy FROM m`,
+      COALESCE(SUM(layout_version=? AND scope_generation=? AND decode_lossy=1),0) AS lossy,
+      COALESCE(SUM(scope_generation=? AND (layout_version=? OR COALESCE(known_error,0))),0) AS settled FROM m`,
     receipt.policy_fingerprint, receipt.scope_generation,
     FILE_INDEX_LAYOUT_VERSION, receipt.scope_generation, FILE_INDEX_LAYOUT_VERSION, receipt.scope_generation,
     receipt.scope_generation, receipt.scope_generation, FILE_INDEX_LAYOUT_VERSION, receipt.scope_generation,
-    FILE_INDEX_LAYOUT_VERSION, FILE_INDEX_LAYOUT_VERSION, receipt.scope_generation)!;
+    FILE_INDEX_LAYOUT_VERSION, FILE_INDEX_LAYOUT_VERSION, receipt.scope_generation, receipt.scope_generation, FILE_INDEX_LAYOUT_VERSION)!;
   const chunks = fileRow<{ current: number; invalid: number }>(db, `SELECT
     COALESCE(SUM(m.layout_version=? AND m.scope_generation=? AND ${FILE_VALID_SPAN_SQL}),0) AS current,
     COALESCE(SUM(CASE WHEN ${FILE_VALID_SPAN_SQL} THEN 0 ELSE 1 END),0) AS invalid
     FROM project_files f JOIN project_file_manifest m ON m.id=f.file_id`, FILE_INDEX_LAYOUT_VERSION, receipt.scope_generation)!;
   const exceptionBound = Math.max(1, Math.min(10, Math.ceil(counts.selected / 1000)));
   const state = receipt.state === 'ready' && receipt.first_reconciled && counts.repair > 0 ? 'pending' : receipt.state;
-  return { ...receipt, state, selected_files: counts.selected, indexed_files: counts.indexed, blank_files: counts.blank,
-    pending_files: counts.pending, exception_files: counts.errors, unclassified_errors: counts.unclassified,
+  const knownSelected = state === 'reconciling' ? Math.max(counts.selected, receipt.selected_files_observed ?? 0) : counts.selected;
+  return { ...receipt, state, selected_files: knownSelected, indexed_files: counts.indexed, blank_files: counts.blank,
+    pending_files: Math.max(counts.pending, state === 'reconciling' ? knownSelected - counts.settled : 0), exception_files: counts.errors, unclassified_errors: counts.unclassified,
     current_chunks: chunks.current, legacy_files: counts.legacy, invalid_spans: chunks.invalid,
     decode_lossy_files: counts.lossy, exception_bound: exceptionBound,
     exception_bound_ok: state === 'ready' && receipt.unresolved_scopes === 0 && counts.unclassified === 0 && counts.errors <= exceptionBound,
@@ -202,6 +210,7 @@ export function publishFileSourceReady(db: Database, token: FileProducerToken): 
   return db.transaction(() => {
     const previous = readFileSourceReceipt(db);
     if (!sameToken(previous, token)) return false;
+    if (previous!.state === 'error') return false;
     if (previous!.sampled_at === null) return false;
     const view = fileSourceState(db);
     if (!view.schema_available || view.pending_files! > 0) return false;

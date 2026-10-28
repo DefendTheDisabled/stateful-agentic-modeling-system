@@ -113,8 +113,8 @@ export class FileScope {
   }
 
   /** Regular/no-child-link/root-contained target; metadata only. Missing/error is the caller's work state. */
-  inspect(projectRoot: string, value: string): FilePathDecision {
-    const decision = this.classify(value);
+  inspect(projectRoot: string, value: string, directory = false): FilePathDecision {
+    const decision = this.classify(value, directory);
     if (!decision.selected) return decision;
     const { path } = decision;
     const no = (reason: FileExclusionReason): FilePathDecision => ({ selected: false, path, reason });
@@ -126,7 +126,7 @@ export class FileScope {
       const stat = lstatSync(at);
       if (stat.isSymbolicLink()) return no('link');
       if (i < parts.length - 1 && !stat.isDirectory()) return no('non_regular');
-      if (i === parts.length - 1 && !stat.isFile()) return no('non_regular');
+      if (i === parts.length - 1 && !(directory ? stat.isDirectory() : stat.isFile())) return no('non_regular');
     }
     const real = realpathSync.native(at);
     if (!within(root, real)) return no('outside_root');
