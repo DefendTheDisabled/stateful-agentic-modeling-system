@@ -32,6 +32,7 @@ describe('CP-stm-112 pure definition resolution', () => {
     expect(resolve(bundle, old('model: test/custom\n')).agent.variant).toBeUndefined();
     expect(resolve(bundle, old('model: test/default\n')).agent.variant).toBe('high');
     expect(resolve(bundle, undefined, { model: 'test/custom' }).agent.variant).toBeUndefined();
+    expect(resolve(bundle, old('model: test/prior\nvariant: low\n'), { model: 'test/different' }).agent.variant).toBeUndefined();
   });
   test('effective user selectors beat managed-file selectors without leaking into disk', () => {
     const r = resolve(bundle, old('model: test/disk\nvariant: disk\n'), { model: 'test/project', variant: 'project', disable: true });
@@ -66,6 +67,21 @@ describe('CP-stm-112 pure definition resolution', () => {
     expect(resolve(withoutOptions, r.markdown).agent.options).toEqual({ reasoningEffort: 'high' });
     expect(resolve(withoutOptions, r.markdown).agent.top_p).toBe(0.8);
     expect(resolve(bundle, r.markdown, { options: { source: 'user' } }).agent.options).toEqual({ source: 'bundle' });
+  });
+  test('native-winning undeclared values beat disk without resetting disk selectors or disabling', () => {
+    const withoutOptions = bundle.replace('options:\n  source: bundle\n', '');
+    const r = resolve(withoutOptions, old('model: test/disk\nvariant: low\ndisable: true\noptions:\n  reasoningEffort: low\ntop_p: 0.5\n'), {
+      options: { reasoningEffort: 'high', extra: 1 }, top_p: 0.9, temperature: 0.8,
+    });
+    expect(r.agent).toMatchObject({ model: 'test/disk', variant: 'low', disable: true, options: { reasoningEffort: 'high', extra: 1 }, top_p: 0.9, temperature: 0.3 });
+    expect(r.markdown).toContain('reasoningEffort: low');
+    expect(r.markdown).toContain('top_p: 0.5');
+  });
+  test('UTF-8 BOM is not missing frontmatter, and a BOM bundle retains its bytes', () => {
+    const r = resolve('\uFEFF' + bundle, '\uFEFF' + old('model: test/custom\nvariant: low\ndisable: true\n'));
+    expect(r.agent).toMatchObject({ model: 'test/custom', variant: 'low', disable: true, prompt: 'NEW-MARKER' });
+    expect(r.markdown.startsWith('\uFEFF---')).toBe(true);
+    expect(resolve('\uFEFF' + bundle, r.markdown).markdown).toBe(r.markdown);
   });
   test.each(['allow', 'ask'])('host-ordered wildcard %s remains before the native specifics', action => {
     const withPolicies = bundle.replace('  bash: allow', '  edit: allow\n  bash: allow\n  webfetch: deny');
@@ -149,6 +165,23 @@ describe('CP-stm-112 config hook delivery and failure', () => {
       expect(log.mock.calls.flat().join(' ')).toContain('state_manager_deployed_yaml_invalid');
       expect(log.mock.calls.flat().join(' ')).not.toContain('CP112_PRIVATE_CANARY');
     } finally { log.mockRestore(); }
+  });
+  test('installer and later hook preserve BOM-file disabling even without an effective agent key', async () => {
+    const w = world();
+    const path = join(w.config, 'agent/state-manager.md');
+    writeFileSync(path, '\uFEFF' + old('model: test/custom\nvariant: low\ndisable: true\n'));
+    expect(syncFile(bundle, path, true)).toBe('updated');
+    expect(readFileSync(path, 'utf8')).toContain('disable: true');
+    expect(syncFile(bundle, path, true)).toBe('skipped');
+    const cfg: any = { agent: {} };
+    const hook = createWriteToolConfigHook({ configDir: w.config, templatesDir: w.templates });
+    await hook(cfg);
+    expect(hook.failure).toBeNull();
+    expect(cfg.agent['state-manager']).toMatchObject({ model: 'test/custom', variant: 'low', disable: true });
+    for (const tool of SAMS_WRITE_TOOLS) {
+      expect(cfg.permission[tool]).toBe('deny');
+      expect(cfg.agent['state-manager'].permission[tool]).not.toBe('allow');
+    }
   });
   test('an invalid earlier-plugin permission cannot make the denial catch throw or preserve a stale privileged agent', async () => {
     const w = world();

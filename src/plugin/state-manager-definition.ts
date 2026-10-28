@@ -5,6 +5,9 @@ export type StateManagerDefinitionMode = 'bundled' | 'external';
 type AgentDefinition = Record<string, any>;
 const owns = (x: object, k: string) => Object.prototype.hasOwnProperty.call(x, k);
 const record = (x: unknown): x is AgentDefinition => !!x && typeof x === 'object' && !Array.isArray(x);
+const otherUserControls = ['disable', 'hidden', 'color', 'steps', 'task_budget'];
+const userControls = new Set(['model', 'variant', 'model_profiles', ...otherUserControls]);
+const withoutBom = (text: string) => text.replace(/^\uFEFF/u, '');
 
 /** Only content-free codes cross the parser boundary; YAML exception messages can contain source text. */
 export class StateManagerDefinitionError extends Error {
@@ -12,6 +15,7 @@ export class StateManagerDefinitionError extends Error {
 }
 
 function parsed(text: string, input: 'bundle' | 'deployed'): { data: AgentDefinition; content: string } {
+  text = withoutBom(text);
   if (!/^---\r?\n/.test(text)) throw new StateManagerDefinitionError('state_manager_frontmatter_missing');
   let p: ReturnType<typeof matter>;
   try { p = matter(text, {}); } // No gray-matter cache: it caches before parsing, including failed parses.
@@ -63,7 +67,7 @@ function selection(base: AgentDefinition, user: AgentDefinition): AgentDefinitio
     if (next.model_profiles !== undefined) throw new StateManagerDefinitionError('state_manager_selection_conflict');
     next.variant = user.variant;
   }
-  for (const k of ['disable', 'hidden', 'color', 'steps', 'task_budget']) {
+  for (const k of otherUserControls) {
     if (owns(user, k)) next[k] = structuredClone(user[k]);
   }
   return next;
@@ -77,7 +81,8 @@ export function permissionObject(value: unknown): AgentDefinition {
 }
 
 function renderControls(bundle: string, original: AgentDefinition, data: AgentDefinition): string {
-  const match = bundle.match(/^(---\r?\n)([\s\S]*?)(\r?\n---[\s\S]*)$/)!;
+  const bom = bundle.startsWith('\uFEFF') ? '\uFEFF' : '';
+  const match = withoutBom(bundle).match(/^(---\r?\n)([\s\S]*?)(\r?\n---[\s\S]*)$/)!;
   const newline = match[1].endsWith('\r\n') ? '\r\n' : '\n';
   let yaml = match[2] + newline;
   for (const k of new Set([...Object.keys(original), ...Object.keys(data)])) {
@@ -86,7 +91,7 @@ function renderControls(bundle: string, original: AgentDefinition, data: AgentDe
     const replacement = data[k] === undefined ? '' : (matter.stringify('', { [k]: data[k] }).match(/^---\n([\s\S]*?)\n---/u)![1] + '\n').replace(/\n/g, newline);
     yaml = line.test(yaml) ? yaml.replace(line, () => replacement) : yaml + replacement;
   }
-  return match[1] + yaml.replace(/\r?\n$/, '') + match[3];
+  return bom + match[1] + yaml.replace(/\r?\n$/, '') + match[3];
 }
 
 /**
@@ -109,12 +114,17 @@ export function resolveStateManagerDefinition(
   }
   // No frontmatter means no controls to preserve (including an interrupted zero-byte disk write).
   // A present but malformed block is different: refuse, rather than silently losing a disable/model setting.
-  const prior = deployed === undefined || !/^---\r?\n/.test(deployed) ? undefined : parsed(deployed, 'deployed');
+  const prior = deployed === undefined || !/^---\r?\n/.test(withoutBom(deployed)) ? undefined : parsed(deployed, 'deployed');
   const disk = prior ? selection({ ...prior.data, ...source.data }, prior.data) : source.data;
   // No-change bundle delivery stays byte-identical; custom controls get a deterministic YAML representation.
   const markdown = JSON.stringify(disk) === JSON.stringify(source.data)
     ? bundle : renderControls(bundle, source.data, disk);
-  const agent = effective ? selection({ ...effective, ...disk }, effective) : { ...disk };
+  const runtime = { ...disk };
+  for (const [key, value] of Object.entries(effective ?? {})) {
+    // Native winners override undeclared fields; selection tuples must retain their pre-override base.
+    if (!owns(source.data, key) && !userControls.has(key)) runtime[key] = structuredClone(value);
+  }
+  const agent = effective ? selection(runtime, effective) : runtime;
   // Preserve native Object.entries order: a late wildcard changes the host's findLast result.
   agent.permission = permissionObject(effective?.permission);
   for (const [key, value] of Object.entries(permissionObject(source.data.permission))) {
