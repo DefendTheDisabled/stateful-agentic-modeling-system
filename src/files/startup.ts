@@ -24,11 +24,13 @@ import { FileWatcher } from './watcher.js';
 import { backfillFileEmbeddings, cleanupFileSourceFamilies, type FileSourceFamilyOps } from './indexer.js';
 import { FileScope } from './scope.js';
 import { planFileSourceReconciliation } from './reconcile.js';
-import { publishFileSourceReady } from './source-state.js';
+import { publishFileSourceReady, readFileSourceReceipt } from './source-state.js';
+import { fileWrite } from './db.js';
+import { isSqliteBusy } from '../core/short-busy.js';
 
 export type FileIndexYieldPoint = 'after_scan' | 'after_watcher_start' | 'after_flush';
 
-export type FileIndexStartupOutcome = 'completed' | 'held_elsewhere' | 'disposed' | 'failed';
+export type FileIndexStartupOutcome = 'completed' | 'held_elsewhere' | 'disposed' | 'failed' | 'deferred_busy';
 
 export interface FileIndexStartupConfig {
   file_include_patterns: string[];
@@ -65,7 +67,7 @@ export interface FileIndexStartupDeps {
 const defaultYield = (): Promise<void> => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 /** Run the file-index startup work once for this instance (or arrange a takeover). Never throws. */
-export async function runFileIndexStartup(deps: FileIndexStartupDeps): Promise<FileIndexStartupOutcome> {
+export async function runFileIndexStartup(deps: FileIndexStartupDeps, busyAttempt = 0): Promise<FileIndexStartupOutcome> {
   const { db, projectPath, config, signal } = deps;
   if (signal.aborted) return 'disposed';
 
@@ -87,6 +89,7 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps): Promise<F
   const yieldTurn = deps.yieldTurn ?? defaultYield;
   let watcher: FileWatcher | null = null;
   let completed = false;
+  let initialising = true;
   try {
     // Run initial filesystem scan to populate manifest
     const scope = new FileScope(config);
@@ -117,9 +120,14 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps): Promise<F
       scope,
       familyOps: deps.familyOps,
       onSourceSettled: () => {
-        if (signal.aborted) return;
-        cleanupFileSourceFamilies(db, deps.familyOps);
-        publishFileSourceReady(db, plan.producer);
+        if (signal.aborted || initialising) return;
+        try {
+          const receipt = readFileSourceReceipt(db);
+          if (receipt?.state === 'reconciling') fileWrite(db, () => {
+            if (publishFileSourceReady(db, plan.producer)) cleanupFileSourceFamilies(db, deps.familyOps);
+          });
+          else if (receipt?.vector_cleanup_pending) cleanupFileSourceFamilies(db, deps.familyOps);
+        } catch (error) { if (!isSqliteBusy(error)) throw error; } // a later tick retries publication
       },
     });
 
@@ -150,11 +158,15 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps): Promise<F
     // (purged above), section re-chunks/removals from edited files, and re-chunks from
     // the startup flushPendingFiles() itself all orphan virtual vec_project_files rows
     // (no FK cascade). Unconditional: one cheap SELECT…NOT IN, returns 0 when clean.
-    const cleanup = cleanupFileSourceFamilies(db, deps.familyOps);
+    const cleanup = fileWrite(db, () => {
+      const result = cleanupFileSourceFamilies(db, deps.familyOps);
+      if (!watcher!.policyMismatch) publishFileSourceReady(db, plan.producer);
+      return result;
+    });
     if (cleanup.removed > 0) {
       samsDebug.info('files', 'Startup vec0 orphan drain', { removed: cleanup.removed });
     }
-    if (watcher.pendingCount === 0 && !watcher.policyMismatch) publishFileSourceReady(db, plan.producer);
+    initialising = false;
 
     completed = true;
 
@@ -172,6 +184,10 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps): Promise<F
     }
     return 'completed';
   } catch (err) {
+    if (isSqliteBusy(err) && busyAttempt < 3 && !signal.aborted) {
+      setTimeout(() => { if (!signal.aborted) void runFileIndexStartup(deps, busyAttempt + 1); }, 250 * 2 ** busyAttempt);
+      return 'deferred_busy';
+    }
     samsDebug.warn('plugin', 'File indexing init failed (non-fatal)', {
       error: err instanceof Error ? err.message : String(err),
     });

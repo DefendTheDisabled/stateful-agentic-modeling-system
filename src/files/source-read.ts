@@ -15,7 +15,7 @@ export interface FileReadManifest {
 }
 
 export function fileSourceReadContext(db: Database, config?: Partial<FileScopeConfig>) {
-  const state = fileSourceState(db), columns = fileLayoutColumnsPresent(db), scope = new FileScope(config);
+  const state = fileSourceState(db, { verifySpans: false }), columns = fileLayoutColumnsPresent(db), scope = new FileScope(config);
   // Bun SQLite has no JavaScript UDF API. Inspect metadata first, then one JSON
   // parameter rejects unsafe parents BEFORE projecting bodies. No cardinality-sized
   // bind list, temporary table or write to the (possibly foreign read-only) DB.
@@ -28,8 +28,10 @@ export function fileSourceReadContext(db: Database, config?: Partial<FileScopeCo
   const legacySql = !state.first_reconciled ? (columns ? 'm.layout_version=0' : '1') : '0';
   const manifestSql = `SELECT m.id FROM project_file_manifest m WHERE m.id NOT IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
     AND ((${currentSql}) OR (${legacySql}))`;
-  const spanSql = !columns ? '1' : `((${FILE_VALID_SPAN_SQL}) OR file_id IN
-    (SELECT m.id FROM project_file_manifest m WHERE ${legacySql}))`;
+  // The producer's complete-partition certificate is invalidated by EVERY source
+  // mutation; missing/changed guards disable current reads. Re-reading trailing
+  // span columns for every eligible row adds no warrant and loses covering scans.
+  const spanSql = '1';
   const qualification: FileIndexQualification = { phase: !columns ? 'legacy_layout' : state.state,
     ...(!state.first_reconciled ? { legacy_layout: true as const } : {}),
     ...(state.state !== 'ready' || state.exception_files !== 0 || state.unresolved_scopes > 0

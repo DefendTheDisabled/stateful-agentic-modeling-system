@@ -12,7 +12,7 @@ export function fileIndexStatus(db: Database, ownConfig?: Partial<FileScopeConfi
       "SELECT file_path,error_message FROM project_file_manifest WHERE index_status='error' ORDER BY file_path LIMIT 10")) {
       let kind = 'unclassified', code = 'unclassified';
       try { const error = JSON.parse(row.error_message ?? ''); if (error.v === 1) {
-        kind = ['decode', 'access', 'integrity'].includes(error.kind) ? error.kind : 'unclassified';
+        kind = ['decode', 'access', 'processing', 'integrity'].includes(error.kind) ? error.kind : 'unclassified';
         code = typeof error.code === 'string' && /^[A-Za-z0-9_:-]{1,80}$/.test(error.code) ? error.code : 'unclassified';
       } } catch { /* legacy messages are never copied into status */ }
       examples.push({ path: row.file_path, kind, code });
@@ -47,7 +47,10 @@ export function fileIndexStatus(db: Database, ownConfig?: Partial<FileScopeConfi
     excluded_files_observed: state.excluded_files_observed,
     pruned_dirs: { counts: state.pruned_dirs, contents: 'not enumerated' }, removed_from_index: state.removed_from_index,
     exception_bound: state.exception_bound, exception_bound_ok: state.exception_bound_ok,
-    ...(state.exception_bound_ok ? {} : { switch_deferral: 'Restore source access or deliberately exclude the affected scope; unknown sizes and unclassified failures cannot pass the automatic-switch bound.' }),
+    ...(state.unresolved_scopes > 0 ? { switch_deferral: 'Restore source access or deliberately exclude the unresolved scope; its unknown size cannot pass the automatic-switch bound.' }
+      : (state.unclassified_errors ?? 0) > 0 ? { switch_deferral: 'Unclassified source failures need inspection or a successful retry before an automatic switch.' }
+      : state.exception_files !== null && state.exception_bound !== null && state.exception_files > state.exception_bound
+        ? { switch_deferral: 'Source exceptions exceed the automatic-switch bound; restore access or deliberately exclude affected sources after inspecting the examples.' } : {}),
     examples, vector_cleanup_pending: state.vector_cleanup_pending,
     vector_progress: 'See vector_provenance for per-space file coverage; source readiness does not establish inference completion.',
     ...(state.reason ? { reason: state.reason } : {}),

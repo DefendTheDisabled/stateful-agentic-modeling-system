@@ -22,6 +22,7 @@ import { extname, join, posix } from 'node:path';
 import { Database } from 'bun:sqlite';
 import type { DirtyFileEntry, EmbeddingProvider } from '../types.js';
 import { samsDebug } from '../core/debug.js';
+import { isSqliteBusy } from '../core/short-busy.js';
 import {
   FILE_INDEX_DEBOUNCE_MS,
   FILE_WATCHER_CHECK_INTERVAL_MS,
@@ -29,7 +30,7 @@ import {
   FILE_WATCHER_EMBED_DRAIN_MAX_FAILURES,
 } from '../constants.js';
 import { listDirectoryCandidates } from './manifest.js';
-import { processFile, backfillFileEmbeddings, removeIndexedFile, type FileSourceFamilyOps } from './indexer.js';
+import { processFile, backfillFileEmbeddings, removeIndexedFile, type FileSourceFamilyOps, type FileManifestSnapshot } from './indexer.js';
 import { FileScope } from './scope.js';
 import { readFileSourceReceipt, attachFileProducer } from './source-state.js';
 
@@ -185,7 +186,7 @@ export class FileWatcher {
 
   /** Check dirty files and process those past their quiet period */
   processQuietFiles(): void {
-    if (this.stopped || this.processing || this.stalePolicy) return;
+    if (this.stopped || this.stalePolicy) return;
     if (this.policyMismatch) { this.stalePolicy = true; return; }
     const now = Date.now();
     const toProcess: string[] = [];
@@ -196,7 +197,7 @@ export class FileWatcher {
       }
     }
 
-    void this.processPathsAsync(toProcess).then(() => this.pumpEmbeddings(toProcess.length));
+    if (!this.processing) void this.processPathsAsync(toProcess).then(() => this.pumpEmbeddings(toProcess.length));
     this.reconcileQuietDirectories(now);
 
   }
@@ -237,7 +238,7 @@ export class FileWatcher {
     return toProcess.length;
   }
 
-  private processPaths(paths: string[]): void {
+  private processPaths(paths: string[], notify = true): void {
     for (const path of paths) {
       if (this.stopped || this.stalePolicy) return;
       const queued = this.dirtyFiles.get(path);
@@ -267,17 +268,18 @@ export class FileWatcher {
       } catch (err) {
         samsDebug.warn('watcher', `File indexing error for ${path}`, { error: err instanceof Error ? err.message : String(err) });
         // Never overwrite the producer's versioned error/certificate with an unfenced status write.
+        if (isSqliteBusy(err)) { queued.lastChangeAt = Date.now(); continue; }
         if (this.dirtyFiles.get(path) === queued) this.dirtyFiles.delete(path);
       }
     }
-    if (!this.stopped && this.dirtyFiles.size === 0 && !this.stalePolicy) this.onSourceSettled?.();
+    if (notify && !this.stopped && !this.stalePolicy) this.onSourceSettled?.();
   }
 
   private async processPathsAsync(paths: string[]): Promise<void> {
     if (this.processing || this.stopped) return;
     this.processing = true;
-    try { for (const path of paths) { if (this.stopped) return; this.processPaths([path]); await new Promise(resolve => setTimeout(resolve, 0)); } }
-    finally { this.processing = false; }
+    try { for (const path of paths) { if (this.stopped) return; this.processPaths([path], false); await new Promise(resolve => setTimeout(resolve, 0)); } }
+    finally { this.processing = false; if (!this.stopped && !this.stalePolicy) this.onSourceSettled?.(); }
   }
 
   /** Actual startup uses bounded turns; the old synchronous helper remains for programmatic compatibility. */
@@ -408,7 +410,11 @@ export class FileWatcher {
       if (performance.now() - started >= RENAME_RECONCILE_BUDGET_MS) { deferred++; continue; }
       this.dirtyDirs.delete(dir);
       const t0 = performance.now();
-      this.reconcileDirectory(dir);
+      try { this.reconcileDirectory(dir); }
+      catch (error) {
+        if (isSqliteBusy(error)) this.dirtyDirs.set(dir, now);
+        else { samsDebug.warn('watcher', 'Directory source reconciliation deferred', { code: 'source_reconcile_error' }); this.dirtyDirs.set(dir, now); }
+      }
       maxDirectoryMs = Math.max(maxDirectoryMs, performance.now() - t0);
       directories++;
     }
@@ -445,18 +451,19 @@ export class FileWatcher {
     }
     // Manifest rows directly inside `dir`: a '/'-free remainder after the 'dir/' prefix.
     const inDir = dir === ''
-      ? this.db.prepare("SELECT file_path FROM project_file_manifest WHERE instr(file_path, '/') = 0")
-      : this.db.prepare('SELECT file_path FROM project_file_manifest WHERE file_path >= ? AND file_path < ?');
-    let rows: { file_path: string }[];
+      ? this.db.prepare("SELECT * FROM project_file_manifest WHERE instr(file_path, '/') = 0")
+      : this.db.prepare('SELECT * FROM project_file_manifest WHERE file_path >= ? AND file_path < ?');
+    let rows: (FileManifestSnapshot & { file_path: string })[];
     try {
-      rows = (dir === '' ? inDir.all() : inDir.all(dir + '/', dir + '0')) as { file_path: string }[];
+      rows = (dir === '' ? inDir.all() : inDir.all(dir + '/', dir + '0')) as typeof rows;
     } finally {
       inDir.finalize();
     }
-    for (const { file_path: relPath } of rows) {
+    for (const expected of rows) {
+      const relPath = expected.file_path;
       if (dir !== '' && relPath.slice(dir.length + 1).includes('/')) continue;
       if (present.has(relPath) || existsSync(join(this.projectPath, relPath))) continue;
-        removeIndexedFile(this.db, relPath, attachFileProducer(this.db, this.scope), this.familyOps);
+      removeIndexedFile(this.db, relPath, attachFileProducer(this.db, this.scope), this.familyOps, expected);
     }
   }
 }

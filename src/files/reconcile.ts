@@ -3,7 +3,7 @@ import type { Database } from 'bun:sqlite';
 import { readdirSync, statSync, type Dirent } from 'node:fs';
 import { join } from 'node:path';
 import { FileScope } from './scope.js';
-import { fileRows, fileRow, fileRun } from './db.js';
+import { fileRows, fileRow, fileRun, fileWrite } from './db.js';
 import { assignFileCategory, assignWriteAuthority, inferParserType } from './manifest.js';
 import { processFile, removeIndexedFile, type FileManifestSnapshot, type FileSourceFamilyOps, type ProcessFileResult } from './indexer.js';
 import { attachFileProducer, assertFileProducer, fileSourceState, failFileSourceRun, publishFileSourceScan, type FileProducerToken } from './source-state.js';
@@ -28,7 +28,7 @@ export interface FileSourcePlan {
 export async function planFileSourceReconciliation(db: Database, projectPath: string, scope: FileScope,
   options: { signal?: AbortSignal; familyOps?: FileSourceFamilyOps; yieldTurn?: () => Promise<void>;
     readDirectory?: (path: string) => Dirent[] } = {}): Promise<FileSourcePlan> {
-  const before = fileSourceState(db);
+  const before = fileSourceState(db, { verifySpans: false });
   const producer = attachFileProducer(db, scope, { startup: true,
     repair: before.first_reconciled && before.state === 'pending' });
   const plan: FileSourcePlan = { scope, producer, paths: [], selected_files: 0, unresolved: [], root_failed: false,
@@ -81,7 +81,7 @@ export async function planFileSourceReconciliation(db: Database, projectPath: st
       plan.removed_from_index.manifests++; plan.removed_from_index.chunks += removed;
     } else {
       if (unknown) selected.add(old.file_path); // known manifests, not a count of unknown descendants
-      db.transaction(() => {
+      fileWrite(db, () => {
         assertFileProducer(db, producer);
         const current = fileRow<FileManifestSnapshot>(db, 'SELECT * FROM project_file_manifest WHERE id=?', old.id);
         if (!current || current.source_revision !== old.source_revision) return;
@@ -99,17 +99,18 @@ export async function planFileSourceReconciliation(db: Database, projectPath: st
           parser, category, authority, producer.scope_generation, revision,
           current.parser_type === parser ? current.layout_version : 0, unknown ? 'error' : current.index_status,
           error, old.id, current.source_revision);
-      })();
+      });
     }
     if (++units % 64 === 0) { await yieldTurn(); stopped(); }
   }
   for (const path of [...selected].sort()) {
+    if (++units % 64 === 0) { await yieldTurn(); stopped(); }
     stopped(); if (unresolvedFile(path)) continue;
     const current = fileRow<FileManifestSnapshot>(db, 'SELECT * FROM project_file_manifest WHERE file_path=?', path);
     let terminal = false;
     if (current?.index_status === 'error' && current.error_message) {
       try { const error = JSON.parse(current.error_message);
-        terminal = error.v === 1 && error.kind === 'decode' && error.policy === scope.fingerprint
+        terminal = error.v === 1 && ['decode','processing'].includes(error.kind) && error.policy === scope.fingerprint
           && error.revision === current.source_revision && Array.isArray(error.stat);
         if (terminal) {
           const stat = statSync(join(projectPath, path));

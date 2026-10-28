@@ -2,7 +2,7 @@
 import type { Database } from 'bun:sqlite';
 import { FILE_INDEX_LAYOUT_VERSION } from '../constants.js';
 import { FILE_SOURCE_STATE_KEY, FILE_LAYOUT_MIGRATION_VERSION, fileLayoutColumnsPresent, missingFileLayoutGuards, FILE_VALID_SPAN_SQL } from '../core/file-layout-schema.js';
-import { fileRow, fileRun } from './db.js';
+import { fileRow, fileRun, fileWrite } from './db.js';
 import type { FileScope } from './scope.js';
 
 export type FileSourcePhase = 'pending' | 'reconciling' | 'ready' | 'error';
@@ -104,7 +104,7 @@ export function assertFileProducer(db: Database, token: FileProducerToken): void
  */
 export function attachFileProducer(db: Database, scope: FileScope, options: { startup?: boolean; repair?: boolean } = {}): FileProducerToken {
   if (!fileLayoutColumnsPresent(db)) throw new FileSourceStateError('source_schema_unavailable');
-  return db.transaction(() => {
+  return fileWrite(db, () => {
     const previous = readFileSourceReceipt(db);
     if (!previous && fileRow(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'")) {
       const stamped = fileRow(db, 'SELECT 1 FROM schema_migrations WHERE version=?', FILE_LAYOUT_MIGRATION_VERSION);
@@ -129,7 +129,7 @@ export function attachFileProducer(db: Database, scope: FileScope, options: { st
     saveReceipt(db, next);
     return { layout_version: next.layout_version, layout_generation: next.layout_generation,
       scope_generation: next.scope_generation, policy_fingerprint: next.policy_fingerprint };
-  })();
+  });
 }
 
 /** Scan summary only; the full path worklist stays in the producer, not in project_meta. */
@@ -140,7 +140,7 @@ export function publishFileSourceScan(db: Database, token: FileProducerToken, sc
   removed_from_index?: { manifests: number; chunks: number };
   selected_files?: number;
 }): boolean {
-  return db.transaction(() => {
+  return fileWrite(db, () => {
     const previous = readFileSourceReceipt(db);
     if (!sameToken(previous, token)) return false;
     saveReceipt(db, { ...previous!, sampled_at: new Date().toISOString(), unresolved_scopes: scan.unresolved.length,
@@ -148,11 +148,11 @@ export function publishFileSourceScan(db: Database, token: FileProducerToken, sc
       pruned_dirs: scan.pruned_dirs, removed_from_index: scan.removed_from_index ?? previous!.removed_from_index,
       selected_files_observed: scan.selected_files ?? previous!.selected_files_observed });
     return true;
-  })();
+  });
 }
 
 /** Read-only in CP108 check/commit. No scan, migration, revision or readiness mutation. */
-export function fileSourceState(db: Database): FileSourceState {
+export function fileSourceState(db: Database, options: { verifySpans?: boolean } = {}): FileSourceState {
   let receipt: FileSourceReceipt;
   let corrupt = false;
   try {
@@ -170,10 +170,10 @@ export function fileSourceState(db: Database): FileSourceState {
   if (corrupt || !fileLayoutColumnsPresent(db)) return unavailable;
   if (missingFileLayoutGuards(db).length) return { ...unavailable, state: 'error', reason: 'source_guards_unavailable' };
   const counts = fileRow<{ selected: number; indexed: number; blank: number; pending: number; errors: number;
-    unclassified: number; repair: number; legacy: number; lossy: number; settled: number }>(db, `WITH m AS (
+    unclassified: number; repair: number; legacy: number; lossy: number; settled: number; chunks: number }>(db, `WITH m AS (
       SELECT *, CASE WHEN index_status='error' AND json_valid(error_message)
         THEN json_extract(error_message,'$.v')=1 AND json_extract(error_message,'$.policy')=?
-          AND json_extract(error_message,'$.kind') IN ('decode','access')
+          AND json_extract(error_message,'$.kind') IN ('decode','access','processing')
           AND json_extract(error_message,'$.revision')=source_revision ELSE 0 END AS known_error
       FROM project_file_manifest)
     SELECT COALESCE(SUM(scope_generation=?),0) AS selected,
@@ -185,12 +185,14 @@ export function fileSourceState(db: Database): FileSourceState {
       COALESCE(SUM((layout_version<>? OR scope_generation<>?) AND NOT COALESCE(known_error,0)),0) AS repair,
       COALESCE(SUM(layout_version<>?),0) AS legacy,
       COALESCE(SUM(layout_version=? AND scope_generation=? AND decode_lossy=1),0) AS lossy,
-      COALESCE(SUM(scope_generation=? AND (layout_version=? OR COALESCE(known_error,0))),0) AS settled FROM m`,
+      COALESCE(SUM(scope_generation=? AND (layout_version=? OR COALESCE(known_error,0))),0) AS settled,
+      COALESCE(SUM(CASE WHEN layout_version=? AND scope_generation=? THEN chunk_count ELSE 0 END),0) AS chunks FROM m`,
     receipt.policy_fingerprint, receipt.scope_generation,
     FILE_INDEX_LAYOUT_VERSION, receipt.scope_generation, FILE_INDEX_LAYOUT_VERSION, receipt.scope_generation,
     receipt.scope_generation, receipt.scope_generation, FILE_INDEX_LAYOUT_VERSION, receipt.scope_generation,
-    FILE_INDEX_LAYOUT_VERSION, FILE_INDEX_LAYOUT_VERSION, receipt.scope_generation, receipt.scope_generation, FILE_INDEX_LAYOUT_VERSION)!;
-  const chunks = fileRow<{ current: number; invalid: number }>(db, `SELECT
+    FILE_INDEX_LAYOUT_VERSION, FILE_INDEX_LAYOUT_VERSION, receipt.scope_generation, receipt.scope_generation, FILE_INDEX_LAYOUT_VERSION,
+    FILE_INDEX_LAYOUT_VERSION, receipt.scope_generation)!;
+  const chunks = options.verifySpans === false ? { current: counts.chunks, invalid: null } : fileRow<{ current: number; invalid: number }>(db, `SELECT
     COALESCE(SUM(m.layout_version=? AND m.scope_generation=? AND ${FILE_VALID_SPAN_SQL}),0) AS current,
     COALESCE(SUM(CASE WHEN ${FILE_VALID_SPAN_SQL} THEN 0 ELSE 1 END),0) AS invalid
     FROM project_files f JOIN project_file_manifest m ON m.id=f.file_id`, FILE_INDEX_LAYOUT_VERSION, receipt.scope_generation)!;
@@ -207,11 +209,13 @@ export function fileSourceState(db: Database): FileSourceState {
 
 /** Complete only this generation; known source gaps are disclosed, not confused with vector coverage. */
 export function publishFileSourceReady(db: Database, token: FileProducerToken): boolean {
-  return db.transaction(() => {
+  return fileWrite(db, () => {
     const previous = readFileSourceReceipt(db);
     if (!sameToken(previous, token)) return false;
     if (previous!.state === 'error') return false;
     if (previous!.sampled_at === null) return false;
+    const cheap = fileSourceState(db, { verifySpans: false });
+    if (!cheap.schema_available || cheap.pending_files! > 0) return false;
     const view = fileSourceState(db);
     if (!view.schema_available || view.pending_files! > 0) return false;
     // Invalid rows belonging to a recorded exception remain physically retained,
@@ -219,7 +223,7 @@ export function publishFileSourceReady(db: Database, token: FileProducerToken): 
     const work = fileRow<{ n: number }>(db, `SELECT COUNT(*) AS n FROM project_file_manifest WHERE
       (layout_version<>? OR scope_generation<>?) AND NOT COALESCE((CASE WHEN index_status='error' AND json_valid(error_message)
         THEN json_extract(error_message,'$.v')=1 AND json_extract(error_message,'$.policy')=?
-        AND json_extract(error_message,'$.kind') IN ('decode','access')
+        AND json_extract(error_message,'$.kind') IN ('decode','access','processing')
         AND json_extract(error_message,'$.revision')=source_revision ELSE 0 END),0)`,
     FILE_INDEX_LAYOUT_VERSION, token.scope_generation, token.policy_fingerprint)?.n ?? 0;
     if (work > 0) return false;
@@ -227,26 +231,30 @@ export function publishFileSourceReady(db: Database, token: FileProducerToken): 
     saveReceipt(db, { ...previous!, state: noUsableSource ? 'error' : 'ready', first_reconciled: true,
       reconciled_at: new Date().toISOString(), reason: noUsableSource ? 'no_valid_nonblank_source' : undefined });
     return !noUsableSource;
-  })();
+  });
 }
 
 /** Restore/derived repair clears readiness, preserving first-reconciliation history and counters. */
 export function resetFileSourceReadiness(db: Database, reason: string): void {
+  fileWrite(db, () => {
   const previous = readFileSourceReceipt(db);
   if (previous) saveReceipt(db, { ...previous, state: 'pending', reason });
+  });
 }
 
 export function failFileSourceRun(db: Database, token: FileProducerToken, reason: string): boolean {
-  return db.transaction(() => {
+  return fileWrite(db, () => {
     const previous = readFileSourceReceipt(db);
     if (!sameToken(previous, token)) return false;
     saveReceipt(db, { ...previous!, state: 'error', reason });
     return true;
-  })();
+  });
 }
 
 /** A source-cleanup diagnostic, not a second per-space work queue. CP108 owns eligibility. */
 export function markFileVectorCleanup(db: Database, pending: boolean): void {
-  const receipt = readFileSourceReceipt(db);
-  if (receipt && receipt.vector_cleanup_pending !== pending) saveReceipt(db, { ...receipt, vector_cleanup_pending: pending });
+  // One atomic field update cannot restore a stale window's policy/generation.
+  fileRun(db, `UPDATE project_meta SET value=json_set(value,'$.vector_cleanup_pending',json(?)),modified_at=datetime('now')
+    WHERE key=? AND json_valid(value) AND COALESCE(json_extract(value,'$.vector_cleanup_pending'),0)<>?`,
+  JSON.stringify(pending), FILE_SOURCE_STATE_KEY, Number(pending));
 }

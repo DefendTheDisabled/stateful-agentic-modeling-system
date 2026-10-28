@@ -1,14 +1,10 @@
 /**
  * Incremental Re-Indexing Engine (§3.22)
  *
- * When a file's file_hash changes:
- * 1. Parse file into sections → compute section_key + section_hash for each
- * 2. Compare against stored section_key/section_hash
- * 3. Unchanged sections → skip (no work)
- * 4. Changed sections → delete old chunks, re-chunk, insert new chunks
- * 5. New sections → chunk and insert
- * 6. Orphaned sections (in DB but not in parsed file) → delete
- * 7. Update manifest: file_hash, file_mtime, chunk_count, index_status
+ * Guard/read/decode outside the write lock, then atomically publish an exact
+ * source partition and its byte hash. Equal-text inputs retain IDs and vectors;
+ * only unmatched inputs are deleted/inserted. Position-only work does not assign
+ * body text or reset embedding status. The commit checks its observed preimage.
  *
  * ⚠ FTS5 sync is IMMEDIATE via SQLite triggers (INSERT/DELETE on project_files)
  * ⚠ vec0 embedding is BACKGROUND — chunks inserted with embedding_status='pending'
@@ -25,7 +21,8 @@ import { getChunker } from './chunkers.js';
 import { checkSpans } from '../embedding/text-spans.js';
 import { decodeFileSource, FileSourceDecodeError } from './source-text.js';
 import { FileScope, type FileScopeConfig } from './scope.js';
-import { fileRow, fileRows, fileRun } from './db.js';
+import { fileRow, fileRows, fileRun, fileWrite } from './db.js';
+import { isSqliteBusy } from '../core/short-busy.js';
 import { FILE_INDEX_LAYOUT_VERSION } from '../constants.js';
 import { attachFileProducer, assertFileProducer, FileSourceStateError, markFileVectorCleanup, failFileSourceRun, fileSourceState, type FileProducerToken } from './source-state.js';
 import { FILE_VALID_SPAN_SQL } from '../core/file-layout-schema.js';
@@ -131,7 +128,7 @@ function sameSnapshot(a: FileManifestSnapshot | null, b: FileManifestSnapshot | 
 /** Deletion is scoped and atomic, including the registered file families; source files are never removed. */
 export function removeIndexedFile(db: Database, path: string, token?: FileProducerToken, ops: FileSourceFamilyOps = legacyFileFamilies,
   expected?: FileManifestSnapshot | null): number {
-  return db.transaction(() => {
+  return fileWrite(db, () => {
     if (token) assertFileProducer(db, token);
     if (expected !== undefined && !sameSnapshot(expected, snapshot(db, path))) return 0;
     const old = fileRow<{ id: number }>(db, 'SELECT id FROM project_file_manifest WHERE file_path=?', path);
@@ -140,7 +137,7 @@ export function removeIndexedFile(db: Database, path: string, token?: FileProduc
     const clean = ops.remove(db, ids); if (clean.pending) markFileVectorCleanup(db, true);
     fileRun(db, 'DELETE FROM project_file_manifest WHERE id=?', old.id);
     return ids.length;
-  })();
+  });
 }
 
 // ─── Core Processing ──────────────────────────────────────────
@@ -164,7 +161,7 @@ export function processFile(
     file_authority_patterns: authorityPatterns, file_index_code_extensions: codeExtensions });
   let token: FileProducerToken;
   try { token = options.producer ?? attachFileProducer(db, scope); }
-  catch (error) { if (error instanceof FileSourceStateError && error.code === 'stale_file_producer') return result('stale_policy'); throw error; }
+  catch (error) { if (isSqliteBusy(error)) return result('retry'); if (error instanceof FileSourceStateError && error.code === 'stale_file_producer') return result('stale_policy'); throw error; }
   const decision = scope.classify(relPath), families = options.familyOps ?? legacyFileFamilies;
   if (!decision.selected) return result('excluded', 0, 0, removeIndexedFile(db, relPath, token, families));
   relPath = decision.path;
@@ -173,6 +170,7 @@ export function processFile(
   const category = assignFileCategory(relPath, categorySuffixes), authority = assignWriteAuthority(relPath, authorityPatterns);
   const absPath = join(projectPath, relPath);
   let observed: { mtimeMs: number; size: number } | undefined, hash: string | undefined;
+  let committing = false;
   try {
     const physical = scope.inspect(projectPath, relPath);
     if (!physical.selected) return result('excluded', 0, 0, removeIndexedFile(db, relPath, token, families));
@@ -208,7 +206,8 @@ export function processFile(
         start: chunk.source_start_utf16!, end: chunk.source_end_utf16! }))) !== null) throw new Error('CP111_SPAN_CONTRACT');
     }
     options.beforeCommit?.();
-    return db.transaction(() => {
+    committing = true;
+    return fileWrite(db, () => {
       assertFileProducer(db, token);
       if (!sameSnapshot(captured, snapshot(db, relPath))) return result('retry');
       if (certified && captured!.file_hash === hash && captured!.decode_lossy === Number(decoded.decodeLossy)) {
@@ -281,15 +280,17 @@ export function processFile(
       // matched manifest); RETURNING establishes this row's CAS, not that proxy.
       if (!publication) throw new Error('CP111_SOURCE_CAS');
       return result('indexed', inserted, used.size, removed.length);
-    })();
+    });
   } catch (error) {
+    if (isSqliteBusy(error) || (error instanceof Error && error.message === 'CP111_SOURCE_CAS')) return result('retry');
     options.onError?.(error);
     if (error instanceof FileSourceStateError) return result('stale_policy');
     const code = error instanceof FileSourceDecodeError ? error.code : String((error as { code?: string }).code ?? 'processing_error');
     if (code === 'ENOENT' || code === 'ENOTDIR') return result('deleted', 0, 0, removeIndexedFile(db, relPath, token, families, captured));
     const kind = error instanceof FileSourceDecodeError ? 'decode'
-      : ['EACCES', 'EPERM', 'EBUSY', 'ETXTBSY', 'EIO', 'EMFILE', 'ENFILE', 'ENAMETOOLONG'].includes(code) ? 'access' : 'integrity';
-    db.transaction(() => {
+      : ['EACCES', 'EPERM', 'EBUSY', 'ETXTBSY', 'EIO', 'EMFILE', 'ENFILE', 'ENAMETOOLONG'].includes(code) ? 'access'
+      : committing ? 'integrity' : 'processing';
+    try { fileWrite(db, () => {
       assertFileProducer(db, token); if (!sameSnapshot(captured, snapshot(db, relPath))) return;
       const revision = (captured?.source_revision ?? 0) + 1;
       const failure = JSON.stringify({ v: 1, kind, code,
@@ -301,7 +302,7 @@ export function processFile(
       else fileRun(db, `INSERT INTO project_file_manifest(file_path,file_hash,file_mtime,file_size,parser_type,file_category,
         write_authority,index_status,error_message,source_revision,scope_generation) VALUES(?,'',0,0,?,?,?,'error',?,?,?)`,
         relPath, parser, category, authority, failure, revision, token.scope_generation);
-    })();
+    }); } catch (publicationError) { if (isSqliteBusy(publicationError)) return result('retry'); throw publicationError; }
     if (kind === 'integrity') failFileSourceRun(db, token, 'source_write_or_schema_error');
     return result('error');
   }
@@ -325,7 +326,7 @@ export async function backfillFileEmbeddings(
   options: { signal?: AbortSignal } = {},
 ): Promise<number> {
   if (options.signal?.aborted) return 0;
-  const source = fileSourceState(db);
+  const source = fileSourceState(db, { verifySpans: false });
   if (source.state !== 'ready' || !source.schema_available) return 0;
   const batchSize = Math.min(maxBatch, EMBEDDING_MAX_BATCH_SIZE);
   const admission = canStoreInto(db, 'vec_project_files', embeddingProvider.embeddingMode ?? 'gpu');
