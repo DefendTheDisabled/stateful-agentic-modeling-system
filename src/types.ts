@@ -2026,11 +2026,17 @@ export interface FileManifestEntry {
 
 /** A parsed section before chunking — output from parseSections() */
 export interface FileSection {
-  sectionKey: string;        // Stable identifier (heading text, declaration name, '__paragraph_N')
-  sectionHeading: string;    // Human-readable heading
-  content: string;           // Raw section content
+  sectionKey: string;        // Tagged key kind:SHA-256(full label):occurrence (CP-stm-111 3.1); hand-built legacy fixtures may hold a literal
+  sectionHeading: string;    // Bounded label: at most 512 UTF-16 units, surrogate-safe
+  content: string;           // Exact slice [sourceStartUtf16, sourceEndUtf16) of the decoded source text
   lineStart: number;
   lineEnd: number;
+  /** Half-open interval into the decoded text, in UTF-16 units. Parser output always carries it; hand-built legacy fixtures may omit it. */
+  sourceStartUtf16?: number;
+  sourceEndUtf16?: number;
+  /** Length in UTF-16 units of the full label before bounding, and whether sectionHeading is a truncation of it. */
+  labelFullLength?: number;
+  labelTruncated?: boolean;
 }
 
 /** A file chunk — one row in project_files (§3.22) */
@@ -2100,13 +2106,16 @@ export interface DirtyFileEntry {
 /** FileChunker interface — implemented per parser type */
 export interface FileChunker {
   parserType: ParserType;
-  /** Parse file content into stable sections */
-  parseSections(content: string): FileSection[];
-  /** Chunk a section into embedding-sized pieces */
-  chunkSection(section: FileSection, targetTokens?: number): Array<{
+  /** Parse decoded file text into exact, adjacent source sections; filename (optional) supplies the basename label fallback */
+  parseSections(content: string, filename?: string): FileSection[];
+  /** Split a section into exact, adjacent pieces of at most 2,048 UTF-16 units (the embedding input bound) */
+  chunkSection(section: FileSection): Array<{
     chunkContent: string;
     lineStart: number;
     lineEnd: number;
     chunkIndex: number;
+    /** Absolute half-open interval into the decoded text; present when the section carries sourceStartUtf16. */
+    sourceStartUtf16?: number;
+    sourceEndUtf16?: number;
   }>;
 }

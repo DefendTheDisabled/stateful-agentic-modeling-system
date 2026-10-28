@@ -12,12 +12,15 @@ import { DEFAULT_FILE_CATEGORY_SUFFIXES, DEFAULT_FILE_AUTHORITY_PATTERNS } from 
 import type { EmbeddingProvider } from '../../src/types.js';
 import { ProvenanceMockEmbeddingProvider as MockEmbeddingProvider } from '../fixtures/cp106-writer-fixture.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
+import { buildSectionKey } from '../../src/files/chunkers.js';
 
 let db: Database;
 let testDir: string;
 
 const catSuffix = DEFAULT_FILE_CATEGORY_SUFFIXES;
 const authPat = DEFAULT_FILE_AUTHORITY_PATTERNS;
+// CP-stm-111 3.1: a section key is the tagged hash of the full heading line ('# Gamma'), not the bare heading text.
+const headingKey = (headingLine: string) => buildSectionKey('heading', headingLine, 1);
 
 beforeEach(() => {
   db = new Database(':memory:');
@@ -49,8 +52,8 @@ describe('processFile', () => {
 
     const chunks = db.prepare('SELECT * FROM project_files WHERE file_id = ?').all(manifest.id) as any[];
     expect(chunks.length).toBeGreaterThanOrEqual(2);
-    expect(chunks.some((c: any) => c.section_key === 'Section A')).toBe(true);
-    expect(chunks.some((c: any) => c.section_key === 'Section B')).toBe(true);
+    expect(chunks.some((c: any) => c.section_key === headingKey('# Section A'))).toBe(true);
+    expect(chunks.some((c: any) => c.section_key === headingKey('# Section B'))).toBe(true);
   });
 
   test('FTS5 populated via triggers', () => {
@@ -70,16 +73,16 @@ describe('processFile', () => {
 
     const manifest = db.prepare('SELECT id FROM project_file_manifest WHERE file_path = ?').get('incr.md') as any;
     const chunksBefore = db.prepare('SELECT * FROM project_files WHERE file_id = ?').all(manifest.id) as any[];
-    const stableChunkBefore = chunksBefore.find((c: any) => c.section_key === 'Stable');
-    const dynamicChunkBefore = chunksBefore.find((c: any) => c.section_key === 'Dynamic');
+    const stableChunkBefore = chunksBefore.find((c: any) => c.section_key === headingKey('# Stable'));
+    const dynamicChunkBefore = chunksBefore.find((c: any) => c.section_key === headingKey('# Dynamic'));
 
     // Change only the Dynamic section
     writeFileSync(join(testDir, 'incr.md'), '# Stable\nUnchanged\n\n# Dynamic\nVersion 2');
     processFile(db, testDir, 'incr.md', catSuffix, authPat, [], null);
 
     const chunksAfter = db.prepare('SELECT * FROM project_files WHERE file_id = ?').all(manifest.id) as any[];
-    const stableChunkAfter = chunksAfter.find((c: any) => c.section_key === 'Stable');
-    const dynamicChunkAfter = chunksAfter.find((c: any) => c.section_key === 'Dynamic');
+    const stableChunkAfter = chunksAfter.find((c: any) => c.section_key === headingKey('# Stable'));
+    const dynamicChunkAfter = chunksAfter.find((c: any) => c.section_key === headingKey('# Dynamic'));
 
     // Stable section should keep the same hash (and same row id)
     expect(stableChunkAfter!.section_hash).toBe(stableChunkBefore!.section_hash);
@@ -106,23 +109,24 @@ describe('processFile', () => {
 
     const manifest = db.prepare('SELECT id FROM project_file_manifest WHERE file_path = ?').get('stable.md') as any;
     const gammaHashBefore = (db.prepare(
-      "SELECT section_hash FROM project_files WHERE file_id = ? AND section_key = 'Gamma'"
-    ).get(manifest.id) as any)?.section_hash;
+      "SELECT section_hash FROM project_files WHERE file_id = ? AND section_key = ?"
+    ).get(manifest.id, headingKey('# Gamma')) as any)?.section_hash;
+    expect(gammaHashBefore).toBeTruthy(); // guards the comparison below against passing on two undefineds
 
     // Insert a new section between Alpha and Gamma
     writeFileSync(join(testDir, 'stable.md'), '# Alpha\nContent A\n\n# Beta\nContent B\n\n# Gamma\nContent C');
     processFile(db, testDir, 'stable.md', catSuffix, authPat, [], null);
 
     const gammaHashAfter = (db.prepare(
-      "SELECT section_hash FROM project_files WHERE file_id = ? AND section_key = 'Gamma'"
-    ).get(manifest.id) as any)?.section_hash;
+      "SELECT section_hash FROM project_files WHERE file_id = ? AND section_key = ?"
+    ).get(manifest.id, headingKey('# Gamma')) as any)?.section_hash;
 
     // Gamma should be unchanged (stable section_key)
     expect(gammaHashAfter).toBe(gammaHashBefore);
     // Beta should now exist
     const betaChunk = db.prepare(
-      "SELECT * FROM project_files WHERE file_id = ? AND section_key = 'Beta'"
-    ).get(manifest.id);
+      "SELECT * FROM project_files WHERE file_id = ? AND section_key = ?"
+    ).get(manifest.id, headingKey('# Beta'));
     expect(betaChunk).toBeTruthy();
   });
 
@@ -132,16 +136,16 @@ describe('processFile', () => {
 
     const manifest = db.prepare('SELECT id FROM project_file_manifest WHERE file_path = ?').get('orphan.md') as any;
     expect(db.prepare(
-      "SELECT COUNT(*) as cnt FROM project_files WHERE file_id = ? AND section_key = 'Remove'"
-    ).get(manifest.id)).toEqual({ cnt: 1 });
+      "SELECT COUNT(*) as cnt FROM project_files WHERE file_id = ? AND section_key = ?"
+    ).get(manifest.id, headingKey('# Remove'))).toEqual({ cnt: 1 });
 
     // Remove the section
     writeFileSync(join(testDir, 'orphan.md'), '# Keep\nContent');
     processFile(db, testDir, 'orphan.md', catSuffix, authPat, [], null);
 
     expect(db.prepare(
-      "SELECT COUNT(*) as cnt FROM project_files WHERE file_id = ? AND section_key = 'Remove'"
-    ).get(manifest.id)).toEqual({ cnt: 0 });
+      "SELECT COUNT(*) as cnt FROM project_files WHERE file_id = ? AND section_key = ?"
+    ).get(manifest.id, headingKey('# Remove'))).toEqual({ cnt: 0 });
   });
 
   test('all chunks have embedding_status = pending', () => {
