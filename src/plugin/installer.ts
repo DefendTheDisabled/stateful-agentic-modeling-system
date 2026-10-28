@@ -20,6 +20,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { samsDebug } from '../core/debug.js';
 import { hostXdgDir } from './config.js';
+import { resolveStateManagerDefinition, type StateManagerDefinitionMode } from './state-manager-definition.js';
 
 // ─── Types ──────────────────────────────────────────────────
 
@@ -147,12 +148,6 @@ export function removeFrontmatterField(content: string, field: string): string {
 }
 
 /**
- * Fields to preserve from existing agent files across template overwrites: the user's model
- * selection, `model:` and `variant:` together (CP-stm-092 P5).
- */
-const PRESERVED_FRONTMATTER_FIELDS = ['model', 'variant'];
-
-/**
  * Compare a package template against a deployed file and sync if needed.
  * For agent files: preserves user-configured YAML frontmatter fields (model selection)
  * across template overwrites.
@@ -180,23 +175,8 @@ export function syncFile(sourceContent: string, targetPath: string, isAgentFile:
   }
 
   // Different → overwrite, but preserve user settings in agent files
-  let contentToWrite = sourceContent;
-  if (isAgentFile) {
-    for (const field of PRESERVED_FRONTMATTER_FIELDS) {
-      const existingValue = extractFrontmatterField(existingContent, field);
-      if (existingValue) {
-        contentToWrite = replaceFrontmatterField(contentToWrite, field, existingValue);
-      }
-    }
-    // A variant belongs to its model: a user who changed the model and has no variant line gets
-    // none, not the template's variant for the template's model (CP-stm-092 P5, 6.2 D6).
-    const existingModel = extractFrontmatterField(existingContent, 'model');
-    if (existingModel !== null
-        && existingModel !== extractFrontmatterField(sourceContent, 'model')
-        && extractFrontmatterField(existingContent, 'variant') === null) {
-      contentToWrite = removeFrontmatterField(contentToWrite, 'variant');
-    }
-  }
+  const contentToWrite = isAgentFile
+    ? resolveStateManagerDefinition(sourceContent, existingContent).markdown : sourceContent;
 
   // A preserved user model can make the deployed bytes intentionally differ
   // from the package template. Compare after preservation so repeated startup
@@ -222,12 +202,15 @@ export function syncFile(sourceContent: string, targetPath: string, isAgentFile:
 export function installTemplates(
   configDir?: string,
   templatesDir?: string,
+  stateManagerDefinition: StateManagerDefinitionMode = 'bundled',
 ): InstallResult[] {
   const openCodeConfigDir = configDir ?? resolveOpenCodeConfigDir();
   const srcTemplatesDir = templatesDir ?? getTemplatesDir();
   const results: InstallResult[] = [];
 
   for (const mapping of TEMPLATE_MANIFEST) {
+    // External canonical definitions are intentionally not managed on disk or projected at runtime.
+    if (mapping.source === 'agent/state-manager.md' && stateManagerDefinition === 'external') continue;
     const sourcePath = join(srcTemplatesDir, mapping.source);
     const targetPath = join(openCodeConfigDir, mapping.target);
 

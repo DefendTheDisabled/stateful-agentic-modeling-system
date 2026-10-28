@@ -399,8 +399,9 @@ describe('Permission chain integration', () => {
     expect(smDisabled.size).toBe(0);
   });
 
-  test('actual config hook enforces CP-039 for enabled/disabled × manager present/absent', async () => {
-    const hook = createWriteToolConfigHook();
+  test('external-definition config hook enforces CP-039 for enabled/disabled × manager present/absent', async () => {
+    // CP-stm-112 bundled mode now creates the absent canonical agent; external keeps this legacy no-create path.
+    const hook = createWriteToolConfigHook({ definitionMode: 'external' });
 
     for (const hookEnabled of [true, false]) {
       for (const managerPresent of [true, false]) {
