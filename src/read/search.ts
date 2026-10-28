@@ -57,6 +57,8 @@ import {
   B2C_PROFILE, gatherCompleteEvidence, evidenceRanks, evidenceTie, scoreExperiment, withSearchReadSnapshot, documentTokens,
 } from './search-experiment.js';
 import type { SearchGatheringTrace } from './search-experiment.js';
+import { scoreFusionCall, type FusionCallScore, type FusionProfile, type FusionRowInput, type FusionTestVectors } from './search-fusion.js';
+import type { CallNulls } from './search-meaning.js';
 import { coverage as coverageOf, queryTerms } from './search-coverage.js';
 import type { Idf } from './search-coverage.js';
 import { indexedCoverage, uncachedCoverage } from './search-coverage-postings.js';
@@ -185,6 +187,12 @@ export interface SearchTuning {
   family?: SearchRankingFamily;
   /** CP-stm-087 private gate seam: B2c computes coverage by exact tokenization even when the store is usable. */
   forceCoverageUncached?: boolean;
+  /**
+   * CP-stm-105 round 2 private test seam (never a tool, bridge, config or index export): rank this b2c call by the
+   * fused rule (search-fusion.ts). `vectors` injects test-space unit vectors in place of the home's lead vectors, with
+   * pieces; absent, the call's own lead cosines are used and no pieces are read. Absent `fusion`: unchanged B2c.
+   */
+  fusion?: { profile: FusionProfile; vectors?: FusionTestVectors };
 }
 /**
  * CP-stm-087 test-only seam: the pre-existing R0-pipeline contract suites (CP-080/081/082/083) pin 'r0f' as the default
@@ -196,6 +204,12 @@ export function __testOnlySetDefaultSearchFamily(family: SearchRankingFamily | n
 
 /** CP-stm-087: the family a call runs (see SearchTuning.family). */
 export function resolveSearchFamily(tuning: Partial<SearchTuning> | undefined): SearchRankingFamily {
+  const family = resolveSearchFamilyInner(tuning);
+  // CP-stm-105 round 2: the fused test seam exists only on b2c; never silently ignore it on another family.
+  if (tuning?.fusion !== undefined && family !== 'b2c') throw new Error('CP105r2: the fused test seam runs only on the b2c family');
+  return family;
+}
+function resolveSearchFamilyInner(tuning: Partial<SearchTuning> | undefined): SearchRankingFamily {
   if (tuning?.family !== undefined) {
     if (tuning.family !== 'b2c' && tuning.family !== 'l1' && tuning.family !== 'r0f') throw new Error(`CP087: unknown family ${String(tuning.family)}`);
     if (tuning.family !== 'r0f' && (tuning.cc !== undefined || tuning.importanceCredit === true || tuning.candidateSource === 'importance')) {
@@ -277,6 +291,8 @@ export interface SearchTraceCandidate {
     match_score: number;
     preference_product: number;
   };
+  /** CP-stm-105 round 2 fused test seam only: the row's fused inputs (absent without the seam). */
+  fusion?: { z: number | null; cos_eff: number | null; source: string; piece_index: number | null; piece_count: number; word: number; content_changed: boolean };
 }
 
 export interface SearchTrace {
@@ -294,6 +310,8 @@ export interface SearchTrace {
   candidates: SearchTraceCandidate[];
   /** CP087 B2c / its L1 fallback only; absent from R0. */
   gathering?: SearchGatheringTrace;
+  /** CP-stm-105 round 2 fused test seam only: the call's profile, injected space and nulls. */
+  fusion?: { profile: string; rule: string; space: string | null; nulls: CallNulls; fallback: boolean; pieces_lead_only_content_changed: number };
 }
 
 /** Row shape for entry lookup */
@@ -1195,23 +1213,46 @@ async function b2Search(
       const coverageRanks = traced || profile.ordering === 'rrf'
         ? evidenceRanks(applied, new Map([...covered.coverage].filter(([, value]) => value > 0)), true, profile.ordering === 'rrf')
         : null;
+      // CP-stm-105 round 2 fused test seam: one fused pass over the call's whole eligible population (the nulls' population).
+      // A replayed row whose content changed after the bound reads its lead alone (CP-101 3.6's replay rule).
+      const fusion = tuning?.fusion;
+      let fusedInputs: FusionRowInput[] | null = null, fused: FusionCallScore | null = null, contentChangedLeadOnly = 0;
+      if (fusion) {
+        const leads = fusion.vectors ? fusion.vectors.leadCosines(stored) : null;
+        const pieces = fusion.vectors ? fusion.vectors.pieceCosines(stored) : null;
+        fusedInputs = stored.map((row, index) => {
+          const entry = applied[index]!;
+          let pieceCosines = pieces?.get(row.id) ?? null;
+          if (pieceCosines && replay?.contentChanged.has(row.entry_id)) { pieceCosines = null; contentChangedLeadOnly++; }
+          return { coverage: covered.coverage.get(row.id) ?? null,
+            leadCosine: leads ? (leads.get(row.id) ?? null) : (evidence.cosines.get(row.id) ?? null), pieceCosines,
+            product: (TYPE_BOOSTS[entry.type as keyof typeof TYPE_BOOSTS] ?? 1) * effectiveConfidence(entry.confidence)
+              * statusMultiplier(entry.epistemic_status as EpistemicStatus),
+            keyword: evidence.physicalWord.has(row.id), trigger: hasTriggerMatch(entry.triggers, query) };
+        });
+        fused = scoreFusionCall(fusion.profile, fusedInputs);
+        if (fusion.vectors) progress.meaning = stored.length ? 'complete' : 'empty_population';
+      }
       type Candidate = ReturnType<typeof candidate>;
       const all: Candidate[] = [];
       for (let index = 0; index < stored.length; index++) {
-        const row = stored[index]!, entry = applied[index]!, cosine = evidence.cosines.get(row.id) ?? null;
+        const row = stored[index]!, entry = applied[index]!;
+        const cosine = fusedInputs ? fusedInputs[index]!.leadCosine : evidence.cosines.get(row.id) ?? null;
         const keyword = evidence.physicalWord.has(row.id), trigger = hasTriggerMatch(entry.triggers, query);
-        const admitted = (cosine !== null && cosine >= RELEVANCE_GATEKEEPER_THRESHOLD) || keyword || trigger;
-        if (admitted || traced) all.push(candidate(row, entry, cosine, keyword, trigger, admitted));
+        const admitted = fused ? fused.rows[index]!.admitted : (cosine !== null && cosine >= RELEVANCE_GATEKEEPER_THRESHOLD) || keyword || trigger;
+        if (admitted || traced) all.push(candidate(row, entry, cosine, keyword, trigger, admitted, index));
       }
-      function candidate(row: EntryRow, entry: EntryRow, cosine: number | null, keyword: boolean, trigger: boolean, admitted: boolean) {
+      function candidate(row: EntryRow, entry: EntryRow, cosine: number | null, keyword: boolean, trigger: boolean, admitted: boolean, index: number) {
         const ftsRank = evidence.ftsRanks.get(row.id) ?? null, vecRank = evidence.vecRanks.get(row.id) ?? null;
         const coveredValue = covered.coverage.get(row.id) ?? null;
         const wordRank = profile.wordSignal === 'coverage' ? coverageRanks?.get(row.id) ?? null : ftsRank;
         const effConf = effectiveConfidence(entry.confidence), statusMult = statusMultiplier(entry.epistemic_status as EpistemicStatus);
         const typeBoost = TYPE_BOOSTS[entry.type as keyof typeof TYPE_BOOSTS] ?? 1;
-        const score = scoreExperiment(profile, { wordRank, vecRank, rawBm25: evidence.bm25.get(row.id) ?? null, cosine, coverage: coveredValue },
+        const base = scoreExperiment(profile, { wordRank, vecRank, rawBm25: evidence.bm25.get(row.id) ?? null, cosine, coverage: coveredValue },
           { typeBoost, effectiveConfidence: effConf, statusMultiplier: statusMult });
-        return { row, entry, cosine, keyword, trigger, ftsRank, vecRank, wordRank, covered: coveredValue, score, effConf, statusMult, typeBoost, admitted };
+        const f = fused?.rows[index];
+        const score = f ? { ...base, final: f.final, cc: undefined } : base;
+        return { row, entry, cosine, keyword, trigger, ftsRank, vecRank, wordRank, covered: coveredValue, score, effConf, statusMult, typeBoost, admitted, index };
       }
       const scored = all.filter(value => value.admitted).sort((a, b) => b.score.final - a.score.final || evidenceTie(a.row, b.row));
       const top = scored.slice(offset, offset + maxResults); // CP-stm-099: the page; only it is hydrated
@@ -1272,8 +1313,12 @@ async function b2Search(
       countReplayContentChanges(replay, stored.map(row => row.entry_id));
       const trace: SearchTrace = { max_results: maxResults, list_depth: 0, as_of: replay?.requestedAsOf ?? null,
         reconstruction: replay?.trace ?? null, semantic_arm_operational: queryEmbedding !== null && evidence.cosines.size > 0,
-        excluded_invalid_vector_count: input.include_archived ? 0 : null, gathering: { ...progress }, candidates: all.map(value => {
-          const { row, entry, cosine, keyword, trigger, ftsRank, vecRank, wordRank, covered: coveredValue, score, effConf, statusMult, typeBoost, admitted } = value;
+        excluded_invalid_vector_count: input.include_archived ? 0 : null, gathering: { ...progress },
+        ...(fused && fusion ? { fusion: { profile: fusion.profile.id, rule: fusion.profile.rule ?? 'fused', space: fusion.vectors?.space ?? null,
+          nulls: fused.nulls, fallback: fused.fallback, pieces_lead_only_content_changed: contentChangedLeadOnly } } : {}),
+        candidates: all.map(value => {
+          const { row, entry, cosine, keyword, trigger, ftsRank, vecRank, wordRank, covered: coveredValue, score, effConf, statusMult, typeBoost, admitted, index } = value;
+          const f = fused?.rows[index];
           return { entry_id: row.entry_id, raw_bm25: evidence.bm25.get(row.id) ?? null,
             importance_score: null, estimated_tokens: row.estimated_tokens, type: entry.type as EntryType,
             epistemic_status: entry.epistemic_status as EpistemicStatus, confidence: entry.confidence,
@@ -1290,6 +1335,8 @@ async function b2Search(
               word_signal: profile.wordSignal, word_rank: wordRank, coverage: coveredValue, coverage_rank: coverageRanks?.get(row.id) ?? null,
               word_credit: score.word_credit, meaning_credit: score.meaning_credit, match_score: score.match_score, preference_product: score.preference_product },
             ...(score.cc ? { cc: admitted ? score.cc : null } : {}),
+            ...(f ? { fusion: { z: f.meaningZ, cos_eff: f.cosEff, source: f.meaning.source, piece_index: f.meaning.pieceIndex,
+              piece_count: f.meaning.pieceCount, word: f.word, content_changed: !!replay?.contentChanged.has(row.entry_id) } } : {}),
           };
         }) };
       return { output, trace, delivery: resultDelivery, observation };

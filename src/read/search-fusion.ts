@@ -20,6 +20,11 @@ import { callNulls, rowMeaning, Z_CLAMP, type CallNulls, type PieceAggregation, 
 
 export interface FusionProfile {
   readonly id: string;
+  /**
+   * 'fused' (default): the fused score. 'b2c-map': every call scored by B2c's map with this profile's map constants on
+   * the lead cosine, admission on the lead (R0 in another space, e.g. R0-8B, and C9's baseline on the same evidence).
+   */
+  readonly rule?: 'fused' | 'b2c-map';
   readonly aggregation: PieceAggregation;
   readonly word: 'linear' | 'hinge' | 'convex';
   /** Hinge knee (hinge only). */
@@ -41,6 +46,8 @@ export const NOMIC_B2C_MAP = Object.freeze({ low: 0.4, high: 0.8, admission: 0.5
 
 export function validateFusionProfile(p: FusionProfile): FusionProfile {
   const fin = (x: number) => Number.isFinite(x);
+  if (p.rule !== undefined && p.rule !== 'fused' && p.rule !== 'b2c-map') throw new Error(`CP105r2: unknown rule ${String(p.rule)}`);
+  if (p.rule === 'b2c-map' && p.aggregation !== 'lead') throw new Error('CP105r2: the b2c-map rule reads the lead only');
   if (p.aggregation !== 'lead' && p.aggregation !== 'hp' && p.aggregation !== 'cm') throw new Error(`CP105r2: unknown aggregation ${String(p.aggregation)}`);
   if (p.word !== 'linear' && p.word !== 'hinge' && p.word !== 'convex') throw new Error(`CP105r2: unknown word form ${String(p.word)}`);
   if (p.word === 'hinge' && !(fin(p.c0) && p.c0 >= 0 && p.c0 < 1)) throw new Error('CP105r2: hinge c0 must be in [0, 1)');
@@ -85,9 +92,23 @@ export interface FusionRowScore {
 
 export interface FusionCallScore {
   nulls: CallNulls;
-  /** True when the call had no lead null and was scored by the B2c map (disclosed). */
+  /** True when the call was scored by the B2c map: no lead null and no reference (disclosed), or the b2c-map rule. */
   fallback: boolean;
   rows: FusionRowScore[];
+}
+
+/**
+ * CP-stm-105 round 2 test seam only (never production): unit vectors injected from a delivered manifest, standing in for
+ * CP-108's active-family read and pieces bulk read (pieces-family contract v1, section 5). The query vector is bound
+ * when the adapter is built for one call.
+ */
+export interface FusionTestVectors {
+  /** A label for traces (space ID and manifest hash). */
+  readonly space: string;
+  /** Lead cosines of the listed rows; rows without an injected lead vector are absent. */
+  leadCosines(rows: readonly { id: number }[]): Map<number, number>;
+  /** Current piece cosines of the listed rows, in piece-index order; rows without a current set are absent. */
+  pieceCosines(rows: readonly { id: number }[]): Map<number, ArrayLike<number>>;
 }
 
 /** B2c's mapped score with the profile's map constants (equal to scoreExperiment's coverage profile at nomic's map). */
@@ -103,7 +124,7 @@ export function b2cMapped(map: FusionProfile['map'], cosine: number | null, cove
  */
 export function scoreFusionCall(profile: FusionProfile, rows: readonly FusionRowInput[]): FusionCallScore {
   const nulls = callNulls(rows, profile.aggregation, profile.referenceNull);
-  if (nulls.lead === 'none') {
+  if (nulls.lead === 'none' || profile.rule === 'b2c-map') {
     return {
       nulls, fallback: true,
       rows: rows.map(r => {
