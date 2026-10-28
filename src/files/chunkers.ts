@@ -25,7 +25,7 @@
  *   (labelFullLength, labelTruncated) stays in the section body. sectionKey is "kind:SHA-256(full label):n",
  *   n counting same-kind same-label sections in the file, so a megabyte heading costs one short key.
  *
- * ⚠ Code chunkers use regex heuristics, not AST — covers 95%+ of standard code. Declarations are metadata and
+ * ⚠ Code chunkers use regex heuristics, not an AST. Declarations are metadata and
  *   never a reason to discard text.
  * ⚠ The chunk bound is the embedding input bound (protocol.ts MAX_TEXT_CHARS, via text-spans.ts); this module
  *   has no second literal for it.
@@ -109,7 +109,7 @@ function forEachLine(text: string, visit: (start: number, end: number) => void):
  * CP-stm-111 3.2 — the edit-stable file split. Greedy `splitTextSpans`; then, whenever it returns two or more
  * pieces, ONLY the final two are replaced by `splitBalancedSpans` of their exact combined suffix (at most twice
  * the bound), offsets translated back and indices renumbered. This always applies, with no size threshold, and
- * never reaches earlier pieces: an append or an edit near the end leaves every piece before the old final pair
+ * never directly rebalances earlier pieces: an append leaves the prefix before the old final pair
  * where it was, which a whole-interval balanced layout does not. Every span is non-empty, at most the bound
  * (2,048 UTF-16 units), tiles `text` exactly and never ends between the halves of a surrogate pair.
  */
@@ -300,7 +300,7 @@ export class MarkdownChunker implements FileChunker {
  * Matches: export function, async function, class, interface, type, enum, const/let/var
  * Section label = declaration name. Pre-declaration code → preamble.
  *
- * ⚠ Regex covers 95%+ of real TypeScript files
+ * ⚠ Regex declaration metadata is heuristic, not a measured completeness guarantee
  * ⚠ JS/TS/TSX/JSX all use this chunker (§3.22 extension→parser table)
  */
 export class TypeScriptChunker implements FileChunker {

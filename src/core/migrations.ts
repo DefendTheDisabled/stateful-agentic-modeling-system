@@ -38,7 +38,12 @@ import {
   assertProvenanceTriggers,
   vectorProvenanceSlotConflict,
   vectorProvenancePredecessorConflict,
+  installFileKeywordTriggers,
 } from './schema.js';
+import {
+  FILE_LAYOUT_MIGRATION_VERSION, FILE_LAYOUT_MIGRATION_NAME,
+  applyFileLayoutSchema, fileLayoutSlotConflict, fileLayoutPredecessorConflict,
+} from './file-layout-schema.js';
 import { setPageSize, loadExtensions } from './database.js';
 import { samsDebug } from './debug.js';
 import { SEARCH_RANKING_FAMILY } from '../constants.js';
@@ -47,6 +52,9 @@ import { installSearchCoverage } from './search-coverage-schema.js';
 import { referenceTableDefinition, storedTableDefinition } from './table-definition.js';
 import { legacySpaceForBinding, registerVectorSpace } from '../embedding/vector-space.js';
 import { forgetWriteIdColumn } from '../write/history.js';
+import { initialiseFileSourceReadiness } from '../files/source-state.js';
+
+export { FILE_LAYOUT_MIGRATION_VERSION, FILE_LAYOUT_MIGRATION_NAME };
 
 interface Migration {
   version: number;
@@ -852,6 +860,17 @@ const MIGRATIONS: Migration[] = [
     name: VECTOR_PROVENANCE_MIGRATION_NAME,
     apply: applyVectorProvenanceMigration,
   },
+  {
+    version: FILE_LAYOUT_MIGRATION_VERSION,
+    name: FILE_LAYOUT_MIGRATION_NAME,
+    apply: (db: Database) => {
+      const predecessor = fileLayoutPredecessorConflict(db);
+      if (predecessor) throw new Error(predecessor);
+      applyFileLayoutSchema(db);
+      installFileKeywordTriggers(db);
+      initialiseFileSourceReadiness(db);
+    },
+  },
 ];
 
 /**
@@ -1110,6 +1129,8 @@ export function runMigrations(db: Database): MigrationResult {
   // own identity and all required predecessors before the first migration transaction.
   const provenanceConflict = vectorProvenanceSlotConflict(db);
   if (provenanceConflict) return { applied, current_version: startVersion, success: false, error: provenanceConflict };
+  const fileLayoutConflict = fileLayoutSlotConflict(db);
+  if (fileLayoutConflict) return { applied, current_version: startVersion, success: false, error: fileLayoutConflict };
 
   for (const migration of pendingMigrations) {
     let inTransaction = false;

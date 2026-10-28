@@ -16,6 +16,11 @@ import { samsDebug } from './debug.js';
 import { SEARCH_RANKING_FAMILY } from '../constants.js';
 import { VECTOR_SOURCES, vectorFamilies, vectorFamilySourcesPresent } from '../embedding/vector-family.js';
 import { COVERAGE_LOG_DDL, installCoverageLogTriggers } from '../embedding/vector-coverage.js';
+import {
+  applyFileLayoutSchema, fileLayoutColumnsPresent, missingFileLayoutGuards, fileLayoutSlotConflict,
+  FILE_LAYOUT_MIGRATION_VERSION, FILE_LAYOUT_MIGRATION_NAME,
+} from './file-layout-schema.js';
+import { resetFileSourceReadiness } from '../files/source-state.js';
 export { VECTOR_SOURCES } from '../embedding/vector-family.js';
 
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
@@ -427,7 +432,7 @@ const PROJECT_FILE_MANIFEST_DDL = `CREATE TABLE IF NOT EXISTS project_file_manif
 ) STRICT;`;
 
 const PROJECT_FILES_DDL = `CREATE TABLE IF NOT EXISTS project_files (
-    id              INTEGER PRIMARY KEY,
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
     file_id         INTEGER NOT NULL REFERENCES project_file_manifest(id) ON DELETE CASCADE,
     section_key     TEXT    NOT NULL,
     section_hash    TEXT    NOT NULL,
@@ -1090,6 +1095,13 @@ export function applySchema(db: Database): void {
   applyInjectionLogCarrierSchema(db);
   // CP-stm-104: the same function migration 17 calls.
   applyHistoryWriteIdSchema(db);
+  // CP111: same additive source columns/guards as migration21; no source reads or model work.
+  applyFileLayoutSchema(db);
+}
+
+/** CP111: one file-keyword trigger body on fresh, migrated and reconstructed sources. */
+export function installFileKeywordTriggers(db: Database): void {
+  db.exec(PROJECT_FILES_FTS_TRIGGERS_DDL);
 }
 
 /** The session index's vector table (vec0; rowids match `session_message_embeddings.id`). */
@@ -1160,6 +1172,7 @@ export const INDEX_TABLES_RECREATED_KEY = 'index_tables_recreated';
  * never reused. The re-created metadata tables take it rather than CORE_DDL's plain key.
  */
 function withAutoincrementKey(ddl: string, table: string): string {
+  if (ddl.includes('id              INTEGER PRIMARY KEY AUTOINCREMENT,')) return ddl;
   const plain = 'id              INTEGER PRIMARY KEY,';
   if (!ddl.includes(plain)) throw new Error(`CP-stm-086 B1: the ${table} DDL lost its plain key line`);
   return ddl.replace(plain, 'id              INTEGER PRIMARY KEY AUTOINCREMENT,');
@@ -1295,15 +1308,21 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
       return { ...empty(), outcome: 'refused', error: sessionScopeSlotConflictMessage(stamp) };
     }
     const conflict = vectorProvenanceSlotConflict(db);
-    return conflict ? { ...empty(), outcome: 'refused', error: conflict } : null;
+    if (conflict) return { ...empty(), outcome: 'refused', error: conflict };
+    const layoutConflict = fileLayoutSlotConflict(db);
+    return layoutConflict ? { ...empty(), outcome: 'refused', error: layoutConflict } : null;
   };
+
+  const layoutNeedsRepair = (names: Set<string>): boolean => names.has('project_file_manifest') && names.has('project_files')
+    && migrationSlotStamp(db, FILE_LAYOUT_MIGRATION_VERSION)?.name === FILE_LAYOUT_MIGRATION_NAME
+    && (!fileLayoutColumnsPresent(db) || missingFileLayoutGuards(db).length > 0);
 
   try {
     const seen = present();
     if (!seen.has('schema_migrations')) return { ...result, outcome: 'fresh' };
     const refused = foreignStamp();
     if (refused) return refused;
-    if (!INDEX_UNITS.some(unit => incomplete(seen, unit)) && !catalogMissing(seen)) return result;
+    if (!INDEX_UNITS.some(unit => incomplete(seen, unit)) && !catalogMissing(seen) && !layoutNeedsRepair(seen)) return result;
     options.beforeLock?.();
     db.exec('BEGIN IMMEDIATE');
   } catch (err) {
@@ -1319,7 +1338,8 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
     const names = present();
     const pending = INDEX_UNITS.filter(unit => incomplete(names, unit));
     const restoreCatalog = catalogMissing(names);
-    if (pending.length === 0 && !restoreCatalog) {
+    const repairFileLayout = layoutNeedsRepair(names);
+    if (pending.length === 0 && !restoreCatalog && !repairFileLayout) {
       db.exec('ROLLBACK');
       return { ...result, outcome: 'raced' };
     }
@@ -1350,6 +1370,10 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
         db.prepare('DELETE FROM vector_provenance WHERE vec_table = ?').run(unit.vecTable);
       }
       db.exec(unit.ddl);
+      if (unit.name === 'file') {
+        applyFileLayoutSchema(db);
+        resetFileSourceReadiness(db, 'file_index_tables_recreated');
+      }
       installProvenanceTriggers(db);
       result.created.push(...unit.tables);
       if (unit.name === 'session') {
@@ -1357,6 +1381,14 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
         db.prepare(`DELETE FROM project_meta WHERE key IN (${placeholders})`).run(...SESSION_INDEX_PROGRESS_KEYS);
         result.sessionIndexReset = true;
       }
+    }
+    if (repairFileLayout && !pending.some(unit => unit.name === 'file')) {
+      // Old restore/writer left the tables but lost their derived layout contract.
+      // Keep source rows physically, withhold certificates until source repair.
+      applyFileLayoutSchema(db);
+      db.exec('UPDATE project_file_manifest SET layout_version=0 WHERE layout_version<>0');
+      installFileKeywordTriggers(db);
+      resetFileSourceReadiness(db, 'file_layout_schema_repaired');
     }
     db.prepare(`INSERT INTO project_meta (key, value, modified_at) VALUES (?, ?, datetime('now'))
       ON CONFLICT(key) DO UPDATE SET value = excluded.value, modified_at = excluded.modified_at`).run(
