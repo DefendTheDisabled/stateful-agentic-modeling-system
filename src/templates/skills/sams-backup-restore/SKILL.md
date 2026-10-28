@@ -4,7 +4,7 @@ description: "SAMS backup status, recovery procedures, and restores. Load when a
 ---
 
 # SAMS Backup & Recovery
-Edited by: Assistant-Sonnet 2026-10-28T13:30-05:00 — CP-stm-113: In Backup row for the file-search observation tables; earlier history is in Git.
+Edited by: Assistant-Sonnet 2026-10-28T14:10-05:00 — CP-stm-113: pending-backup sentence covers file_search recording and retention; earlier history is in Git.
 
 ## Purpose
 
@@ -53,7 +53,7 @@ WHERE key IN (
 | `backup_started_at` | `{"job_id","started_at"}` of the last launched job; removed when that job succeeds or finds nothing to copy, kept if it failed or was interrupted, ignored once 30 minutes old |
 | `backup_attempt_at` | Time of the last launch; a new job waits until it is 30 minutes old unless a backup has succeeded since |
 
-**Changes pending backup**: If `backup_change_counter > last_backup_change_counter`, backup-relevant changes, including search/fetch observations without a state edit, have not reached a recorded backup. Normal due/rotation rules still apply, not one backup per search.
+**Changes pending backup**: If `backup_change_counter > last_backup_change_counter`, backup-relevant changes, including search/fetch observations, `file_search` call records and file-search retention rollups, even without a state edit, have not reached a recorded backup. Normal due/rotation rules still apply, not one backup per search.
 
 **Last launch without a new backup**: `backup_attempt_at` later than `last_backup_at` means the last job is still running, failed, was interrupted, or found nothing to copy. A job that found nothing to copy removes its `backup_started_at`; one still present long after launch points to a failure or interruption — check the SAMS debug log.
 
