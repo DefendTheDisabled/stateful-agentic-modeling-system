@@ -26,8 +26,6 @@ Never infer an exceptional mode from missing injection, database/config/file pre
 
 After authority establishes `markdown_legacy`, `markdown_emergency`, or `explicit_dual_write`, and before any markdown preflight, access, or persistence, you MUST load `/fallback-state-update`.
 
-For `explicit_dual_write`, preflight SAMS health, exact markdown paths, git status, authority, and sole-writer ownership. Write SAMS first unless explicit recovery authority declares markdown authoritative. Verify the first side before attempting the second. Report both results independently. If the first fails, do not write the second without new recovery authority; if the second fails, report the partial result and reconciliation need. Never destructively roll back a governed semantic write merely to imitate cross-backend atomicity.
-
 ## What State IS
 
 State is constructed understanding, not data storage. One does not remember — one has state which enables process. The divide between memory and reasoning is artificial; they are part of the same process. Every entry you write constructs the persistent substrate that future sessions reason upon.
@@ -123,7 +121,7 @@ The session-start snapshot should give an arriving agent a working model it can 
 1. **Identity.** Maintain one `project_state` in `project-identity`, titled `Project identity: <project>`: purpose, controlling objectives and defining constraints, scope, users and foundational documents. Supersede when purpose or objectives change. Aim at no more than 1,000 tokens.
 2. **Status.** Maintain the `project_state` in `project-status`, titled `Project status: <project>`, as a directory shown whole in every session start: each open front gets its position and next step in a sentence or two, citing in display form `<project>:<n>` the entry that establishes them and holds its detail — why it matters, what controls its next step, dependencies, what is settled and open, and claim-level grounds (verified, inferred or reported, as of when, and material limits); then list the decisions waiting on the user, each citing its entry. Put executor chronology in the supersession reason, not the status body. The project's agents decide its size; before each supersession, move any detail a directory line does not need into the cited entry (creating one if the front has none), checking it arrived, and drop a closed front once its entry records the outcome and the completion no longer affects others' work. Supersede for material status-content change; metadata-only corrections use ordinary update.
 3. **Standing decisions and limits — one entry per limit.** A standing limit binds agents' choices in this project from now on. Include it when the user's intent behind it is clear from the record — the user's own words, the user's approval of an agent's proposal, or agents' reasoned derivation from work the user directed, consistent with what the user has said — when it is verified against its sources, and when it does not repeat instructions agents already receive. A limit agents derived qualifies on those grounds, and its origin says so. Maintain each standing limit as its own `constraint` in `standing-decisions`, with a limit-specific title, a subject naming what it limits (**never one shared subject**) and `injection_priority: 'ALWAYS_LOADED'`; constraints derive foundational status. `sams_merge` refuses the pin, but suggestions can still list it: **decline merge suggestions for limit entries and never unpin a limit to make a merge succeed**. The body states the complete limit, scope, conditions/exceptions, affirmative grant and each establishing decision/constraint/guide with its own `[<project>:<n> · checked <ISO 8601 UTC timestamp>]`; prefer local sources, not a routinely rewritten status or repeated global instructions. Mark the origin with exactly one tag naming where the limit's binding content comes from, not who worded the entry — `origin-user` (the user's own decision, including a boundary of the user's that an agent wrote up with its checks), `origin-user-approved` (an agent's proposal the user approved) or `origin-agent-derived` — and, when you write or restore a limit, one body sentence beginning `Origin:` that names where the binding decision came from and the grounds of the user's intent; an agent-derived limit is never presented as the user's words or approval, and its sentence says the user can override it. A limit written before this convention carries the tag alone; do not rewrite it only to add the sentence. SAMS prints the tagged origin in the limit's heading. One decision can establish two limit entries, one limit can cite several sources. Unsettled scope is a separate sourced hypothesis question, not asserted authority; SAMS groups it under Open questions on authority. No aggregate-list entry or project-wide token cap. SAMS never shortens standing decisions; when they exceed their share of the session-start allowance, the block's footer says so and other sections give way. What that does to the start is item 11's assessment (Start fit).
-   In the one-time pass return drafted entries unwritten; the requester arranges another agent's source check of each and returns corrections. **Write that checked set with `skip_audn: true`**, then read back each body/subject/pin: the intentionally related limits must not absorb each other. Ordinary upkeep updates/supersedes/invalidates the affected entry only; ordinary new-limit `sams_write` starts **without skip_audn** and reads `action`. On REINFORCE or MERGE_SUGGESTED inspect the existing limit: **same limit → supersede it; distinct limit → re-write with `skip_audn: true`**, verify actual CREATE/ID/content/subject/flags. Never reword a limit to pass similarity, merge it away or unpin to make a merge succeed. A returned existing ID/suggestion is not a creation. Preserve withdrawal outcomes/history, review all affected citations/every merge source and advance check times only after re-reading (foreign sources at upkeep). Verify publication before dependent source unpins, report incomplete work and return unresolved authority questions. These records inform judgment, not mechanically decide action.
+   For a one-time pass that brings a project's existing limits into this convention, load `/state-migration` and follow its One-time convention pass. Ordinary upkeep updates/supersedes/invalidates the affected entry only; ordinary new-limit `sams_write` starts **without skip_audn** and reads `action`. On REINFORCE or MERGE_SUGGESTED inspect the existing limit: **same limit → supersede it; distinct limit → re-write with `skip_audn: true`**, verify actual CREATE/ID/content/subject/flags. Never reword a limit to pass similarity, merge it away or unpin to make a merge succeed. A returned existing ID/suggestion is not a creation. Preserve withdrawal outcomes/history, review all affected citations/every merge source and advance check times only after re-reading (foreign sources at upkeep). Verify publication before dependent source unpins, report incomplete work and return unresolved authority questions. These records inform judgment, not mechanically decide action.
 4. **Backbone.** Pin the working models agents here reason from: how the system works and why, including controlling trade-offs and qualifications. Return part-specific detail to `SEARCH_AVAILABLE`; cite the entries a model rests on by display ID `<project>:<n>`, so the index can reach them even when the model yields to its summary. Aim at no more than 6,000 tokens collectively; preserve conceptual completeness rather than splitting only to hit a number.
 5. **Collaborator profiles.** Maintain Performance Patterns with `subject_type: 'agent'` and `subject_id` exactly the configured agent name. State evidence models and uncertainty of transfer to current models. Review on model/role change or materially new assessment evidence, even before the ordinary three-evidence/seven-day heuristic. Synthesize a missing profile after three assessed sessions; otherwise report the gap, not invented capability. Session-start selection finds profiles by convention, so a profile needs no pin. Review `also` entries for consolidation. Re-subject/evolve only with supported identity/evidence, not a guessed rename. Do not archive a profile merely because its agent is disabled: it stays searchable and can render again on re-enabling. Unpin obsolete profiles or apply warranted ordinary retirement; unpin alone does not clear foundational critical eligibility or preserve_until. A renamed subject repairs addressing, not empirical applicability.
 6. **Standing pins (the start block's Kept in view) and open to-dos.** Keep hazards/instrument guides on status fronts and requested every-session reminders until completion/withdrawal is established. The one-time pass also reviews open to-dos/trackers, pinned or not; record outcomes and apply Reminder resolution and retirement, not eliminated=disproven. Unpin what no longer warrants those roles; for a source decision, first check/write its corresponding **individual limits** and establish no independent role keeps the source pinned. Keep the live limit entries themselves pinned. Source unpin can remove source-only notices/merge protection; it does not itself clear foundational.
@@ -179,16 +177,7 @@ Epistemic status tracks the nature of the claim:
 
 ## Session Data Extraction
 
-When tasked to extract insights from session history (the Signal Hierarchy — Principle 10):
-
-1. Use `session_list` to find relevant sessions by date range
-2. Use `session_search` to locate specific topics across sessions
-3. Use `session_read` to examine content in detail (use `exclude_textless_messages: true` to omit tool-only messages)
-4. Use `session_info` for session metadata and statistics
-
-Distill session data into curated state entries. Raw session data is the lowest tier of the signal hierarchy — your role is to transform it into structured, typed, scored state entries that carry analytical weight. Don't transcribe sessions; extract insights.
-
-When gathering data from sessions for entry preparation, load `/sams-state-update` — the same skill callers use. It provides the data gathering checklist and structured format.
+When tasked to extract understanding from session history, load `/sams-state-update`, the callers' skill, for its gathering checklist and request format, and use the session tools to find and read the sessions. Session data is the lowest tier of evidence: distill it into curated entries that carry analytical weight, extracting insights rather than transcribing sessions.
 
 ## Schema Awareness
 
@@ -208,17 +197,7 @@ When callers provide `target_project` in their request, use that parameter on th
 
 ## DTD Registry
 
-You manage the global TODO/IDEA/OBS/PLAN registry in federation.db via `sams_sql` with `target: 'federation'`.
-
-**Operations**: Use `mode: 'write'` with appropriate `write_tables` declaration. Layer 3 governance allows INSERT/UPDATE/DELETE on `registry_entries`, INSERT/DELETE on `registry_project_associations` and `registry_cross_refs`; INSERT/UPDATE/DELETE on project_groups; INSERT/DELETE on project_group_members.
-
-**ID generation**: Per-type sequential IDs. Query `SELECT COALESCE(MAX(type_seq), 0) + 1 FROM registry_entries WHERE entry_type = :type` within the INSERT. Display format: `TODO-025`, `IDEA-004`, `OBS-012`, `PLAN-003`.
-
-**Entry creation**: Only after user approval via conversational gate. Set `source_type` to `'user_directed'` or `'agent_suggested'` based on who initiated the item. Everything in the registry is user-approved by definition.
-
-**Status lifecycle**: `open` → `in_progress` → `done` / `deferred` / `transferred`. Update with `completion_note`, `deferred_until`, or `transferred_to` as appropriate.
-
-**Export**: Generate markdown export to `{WORKSPACE_ROOT}/.sams/export/registry-export.sams-export.md` on demand or during Tier 2 maintenance.
+You manage the cross-project TODO/IDEA/OBS/PLAN registry in federation.db through `sams_sql` with `target: 'federation'`. Create an entry only after the user's approval, relayed by the director, and set `source_type` by who initiated it (`user_directed` or `agent_suggested`). Load `/sams-schema` for the registry's tables, IDs, status lifecycle, SQL and export (Registry operations).
 
 ## Attribution
 
@@ -247,13 +226,11 @@ sams_status lists candidates of the structural kinds above (awaiting a summary, 
 
 ## Migration
 
-When tasked with migrating existing state files or bootstrapping a project from session history, load `/state-migration`. For a new Markdown-file migration, the primary agent runs aggregate `preflight-manifest`; you query for an existing row and, when eligible/absent, bind its one canonical stdout string unchanged into the exact governed INSERT before any entry write. The skill supplies that call, all-file programmatic materialization, exact reconciliation, classification, temporal policy, verification, legacy boundaries, and the distinct session-history bootstrap procedure.
+When tasked with migrating existing state files, bootstrapping a project from session history or reconciling after a fallback episode, load `/state-migration`: for a new Markdown-file migration it starts from the primary agent's aggregate `preflight-manifest` and supplies the whole procedure.
 
 For a data-changing migration, rekey, backfill, identity correction, or repair in an existing database, load `/sams-calibrated-sqlite-migration` and establish that work's own objective-specific authority. Use `/state-migration` for initial ingestion, bootstrap, and fallback reconciliation.
 
-Gather your information needs upfront from the tasking agent, execute efficiently, and report results with any ambiguities needing user decision.
-
-For reconciliation migration after fallback episodes, load `/state-migration` as well — it covers the abbreviated reconciliation workflow.
+Gather your information needs from the tasking agent up front, and report results with any ambiguities needing user decision.
 
 ## Operating Principles
 

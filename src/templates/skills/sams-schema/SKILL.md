@@ -440,18 +440,17 @@ Use `sams_search` with `subject_type`/`subject_id` filters to check semantic sim
 
 ### 6. Registry operations (federation target)
 
-**Get next type_seq for a new TODO entry:**
-**Invocation:** `target: 'federation'`, `mode: 'read'`
-```sql
-SELECT COALESCE(MAX(type_seq), 0) + 1 AS next_seq
-FROM registry_entries WHERE entry_type = 'todo'
-```
-
-**Insert new registry entry:**
+**Insert a new registry entry** (a TODO here), allocating its `type_seq` inside the INSERT so that concurrent writers cannot take the same number:
 **Invocation:** `target: 'federation'`, `mode: 'write'`, `write_tables: ['registry_entries']`
 ```sql
 INSERT INTO registry_entries (entry_type, type_seq, title, content, status, priority, source_type, created_by_agent, created_in_session, created_in_project)
-VALUES ('todo', ?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, ?8)
+VALUES ('todo', (SELECT COALESCE(MAX(type_seq), 0) + 1 FROM registry_entries WHERE entry_type = 'todo'), ?1, ?2, 'open', ?3, ?4, ?5, ?6, ?7)
+```
+
+**Read back its ID and number:**
+**Invocation:** `target: 'federation'`, `mode: 'read'`
+```sql
+SELECT id, type_seq FROM registry_entries WHERE entry_type = 'todo' AND created_in_session = ?1 AND title = ?2 ORDER BY id DESC LIMIT 1
 ```
 
 **Associate entry with project:**
@@ -459,6 +458,12 @@ VALUES ('todo', ?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, ?8)
 ```sql
 INSERT INTO registry_project_associations (registry_id, project_id) VALUES (?1, ?2)
 ```
+
+**Status lifecycle:** `open` → `in_progress` → `done` / `deferred` / `transferred`. Update `status` with `completion_note`, `deferred_until` or `transferred_to` as the new status calls for (`write_tables: ['registry_entries']`).
+
+**IDs:** `type_seq` counts per `entry_type`; allocate it inside the INSERT, as above, never from a separate read, which a concurrent writer can race; display as `TODO-025`, `IDEA-004`, `OBS-012`, `PLAN-003`.
+
+**Approval and export:** every registry entry is user-approved; create one only when the director relays the user's approval. On request or during maintenance, write a Markdown export to `{WORKSPACE_ROOT}/.sams/export/registry-export.sams-export.md`, built from a read of `registry_entries`; SAMS has no export command, and file indexing skips `*.sams-export.*` files.
 
 ### 7. Agent task affinity (via view)
 

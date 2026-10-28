@@ -35,13 +35,15 @@ describe('CP-061 canonical state-management transition contract', () => {
     }
     expect(manager).toContain('natural-language task vocabulary');
     expect(manager).toMatch(/never infer an exceptional mode/iu);
-    expect(manager).toContain('SAMS first unless explicit recovery authority declares markdown authoritative');
-    expect(manager).toContain('Report both results independently');
-    expect(manager).toContain('Never destructively roll back a governed semantic write');
+    // CP-stm-109 C11: the explicit_dual_write order contract lives in /fallback-state-update, which the mandate below loads first.
+    expect(read(paths.fallback)).toContain('SAMS first unless explicit recovery authority declares markdown authoritative');
+    expect(read(paths.fallback)).toContain('Report both results independently');
+    expect(read(paths.fallback)).toContain('Never destructively roll back a governed semantic write');
     const fallbackMandate = 'After authority establishes `markdown_legacy`, `markdown_emergency`, or `explicit_dual_write`, and before any markdown preflight, access, or persistence, you MUST load `/fallback-state-update`.';
     expect(manager).toContain(fallbackMandate);
     expect(manager.indexOf(fallbackMandate)).toBeGreaterThan(manager.indexOf('Use exactly this natural-language task vocabulary'));
-    expect(manager.indexOf(fallbackMandate)).toBeLessThan(manager.indexOf('For `explicit_dual_write`, preflight SAMS health'));
+    expect(manager).not.toContain('For `explicit_dual_write`, preflight SAMS health');
+    expect(read(paths.fallback)).toContain('For `explicit_dual_write`, preflight SAMS health');
 
     const renderedManagerLayers = `${read(paths.base)}\n${read(paths.stateUpdateLayer)}`;
     expect(renderedManagerLayers).toContain('If you are not state-manager');
