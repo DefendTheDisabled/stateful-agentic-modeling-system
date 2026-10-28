@@ -150,4 +150,13 @@ describe('CP105r2 fused score', () => {
     expect(b.meaningZ!).toBeLessThan(0);
     expect(b.final).toBe(wordEvidence(base, 0.6));
   });
+  test('pooled nulls: the call\'s own record supplied explicitly changes nothing; a union record re-standardizes', () => {
+    const a = population(300, 29, i => (i % 4 === 0 ? 3 : 0)), b = population(200, 31, i => (i % 5 === 0 ? 2 : 0)).map(r => ({ ...r, leadCosine: r.leadCosine! + 0.1 }));
+    const own = scoreFusionCall(base, a), same = scoreFusionCall(base, a, callNulls(a, 'hp', null));
+    same.rows.forEach((s, i) => expect(s.final).toBe(own.rows[i].final));
+    const pooled = callNulls([...a, ...b], 'hp', null), viaPool = scoreFusionCall(base, a, pooled);
+    expect(viaPool.nulls).toBe(pooled);
+    expect(viaPool.nulls.mu_lead).toBeGreaterThan(own.nulls.mu_lead); // b's higher cosines raise the pooled location
+    expect(viaPool.rows.some((s, i) => s.final !== own.rows[i].final)).toBe(true);
+  });
 });

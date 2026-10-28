@@ -119,11 +119,13 @@ export function b2cMapped(map: FusionProfile['map'], cosine: number | null, cove
 }
 
 /**
- * Scores one call. `rows` is the call's eligible population (every row the gather scored); the nulls come from it.
- * Rows not admitted get final = -Infinity. The caller orders admitted rows by final, then B2c's evidence tie.
+ * Scores one call. `rows` is the call's eligible population (every row the gather scored); the nulls come from it,
+ * unless `pooled` supplies a request-level record (a cross-project request's nulls over the union of its projects'
+ * eligible rows, computed by `callNulls` over that union). Rows not admitted get final = -Infinity. The caller orders
+ * admitted rows by final, then B2c's evidence tie.
  */
-export function scoreFusionCall(profile: FusionProfile, rows: readonly FusionRowInput[]): FusionCallScore {
-  const nulls = callNulls(rows, profile.aggregation, profile.referenceNull);
+export function scoreFusionCall(profile: FusionProfile, rows: readonly FusionRowInput[], pooled?: CallNulls): FusionCallScore {
+  const nulls = pooled ?? callNulls(rows, profile.aggregation, profile.referenceNull);
   if (nulls.lead === 'none' || profile.rule === 'b2c-map') {
     return {
       nulls, fallback: true,
