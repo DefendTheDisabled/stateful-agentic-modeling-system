@@ -126,11 +126,8 @@ describe('CP-060 post-success active-skill cleanup', () => {
       // change 4: identity is sourced from the session/delegation record, never from prose;
       // agent_role is admitted against the bounded vocabulary or written NULL.
       expect(content).not.toContain('otherwise derive agent_id, agent_role, task_type, quality_rating, and notes from the narrative content');
-      expect(content).toContain('source `agent_id` from the session and delegation record (`session_info`, `delegation_events.callee_agent_id`)');
-      expect(content).toContain('set `agent_role` to a framework-established role when the vocabulary in `/sams-schema` admits it and NULL otherwise');
-      expect(content).toContain('`task_type`, `task_description`, `quality_rating`, `notes`');
-      expect(content).toContain("Where an agent's identity cannot be established, write the narrative entry and the rows you can, and report the gap.");
-      expect(content).toContain('surface the discrepancy for resolution and insert that row once the identity is resolved');
+      // CP-stm-109 C3: the row procedure moved to /sams-schema pattern 9, which this trigger calls; its rules are pinned there below.
+      expect(content).toContain('load `/sams-schema` and record a `session_agents` row for each agent assessed as its pattern 9 describes');
 
       // change 5: the compatibility sentence goes; the storage-normalisation sentence is the
       // single home of that fact and is what lets changes 23's ten schemas omit it.
@@ -157,6 +154,12 @@ describe('CP-060 post-success active-skill cleanup', () => {
       expect(content).toContain('migration_manifest_conflict');
       expect(content).toContain('signed 64-bit bigint');
       expect(content).toContain('invalid_sql_param');
+      // CP-060 change 4 (moved here by CP-stm-109 C3): identity comes from the session/delegation record; agent_role from the bounded vocabulary or NULL.
+      expect(content).toContain('source `agent_id` from the session and delegation record (`session_info`, `delegation_events.callee_agent_id`)');
+      expect(content).toContain('set `agent_role` to a framework-established role when the vocabulary in the `session_agents` table above admits it and NULL otherwise');
+      expect(content).toContain('`task_type`, `task_description`, `quality_rating`, `notes`');
+      expect(content).toContain("Where an agent's identity cannot be established, write the narrative entry and the rows you can, and report the gap.");
+      expect(content).toContain('surface the discrepancy for resolution and insert that row once the identity is resolved');
     }
   });
 
