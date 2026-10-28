@@ -18,7 +18,11 @@ describe('CP-stm-109 C15: the rewrite map', () => {
   });
   test('each is settled in the same write, with dropping-for-the-request a first-class outcome, and reported', () => {
     expect(manager).toContain('Then, in the same write, settle each one: kept, in the same or other words; changed, with the reason; moved to an entry you have read that states it, cited; or dropped, with the reason, such as a removal the request asks for or a supplied text makes.');
-    expect(manager).toContain('Keep the list as a working check, and report the changed, moved and dropped items with their reasons or destinations. A narrow change needs no list, even when sent as a complete text.');
+    expect(manager).toContain('Keep the list as a working check, and report the changed, moved and dropped items to the director with their reasons or destinations. A narrow change needs no list, even when sent as a complete text.');
+  });
+  test("item 7's same-request completion covers a loss the writer's own check finds, with no receipt", () => {
+    expect(manager).toContain("or your check of the old text's conditions (next paragraph) finds one the successor lost unintentionally, `sams_update` that successor, in the same request, to carry, cite or restore it: that completes the supersession or merge");
+    expect(manager).not.toContain('`dropped` list');
   });
   test('it sits under item 7, before item 8, away from the subject paragraph', () => {
     const map = manager.indexOf('When a write rewrites or condenses most of an entry');

@@ -48,9 +48,7 @@ describe('T-B13 sams_supersede', () => {
     // The default output is unchanged from 06dbba6 (exact-key consumers such as the CP-060 verifier pin it).
     expect(Object.keys(omitted).sort()).toEqual(['compact_summary_status', 'new_entry_id', 'old_entry_id', 'old_entry_invalidated_at', 'successor_metadata', ...('warnings' in omitted ? ['warnings'] : []),
       // CP-stm-106 G2 (Principal's ruling): an optional pending-embedding note, placed before any CP-096 receipt.
-      ...('embedding' in omitted ? ['embedding'] : []),
-      // CP-stm-109 C9: the tool's optional dropped-text receipt; core supersedeEntry output (CP-060's verifier) never has it.
-      ...('dropped' in omitted ? ['dropped'] : [])].sort());
+      ...('embedding' in omitted ? ['embedding'] : [])].sort());
     expect(metadata(omitted.new_entry_id)).not.toHaveProperty('subject_continuity');
   });
 

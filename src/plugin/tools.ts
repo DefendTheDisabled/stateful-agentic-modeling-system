@@ -72,7 +72,6 @@ import type {
   FileSearchParams,
 } from '../types.js';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
-import { droppedAfter, droppedBefore, withDropped } from '../write/dropped.js';  // CP-stm-109 C9
 import { parseMigrationSource } from '../write/migration-source.js';
 import { hybridSearch, searchOffset, type DeliveredEntryState, type EntryPresentationFacts, type SearchCallObservation } from '../read/search.js';
 import { presentSearchPage, type SearchPage } from './search-page.js';
@@ -837,7 +836,6 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     execute: async (args, ctx) => {
       try {
         const sessionContext = resolveSessionContext(deps, ctx);
-        const before = droppedBefore(deps.db, [(args as any).entry_id], (args as any).target_project);  // CP-stm-109 C9
         const result = await updateEntry(
           deps.db,
           args as unknown as UpdateInput,
@@ -845,7 +843,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           sessionContext,
           deps.federationDb,
         );
-        return JSON.stringify(before ? withDropped(result, droppedAfter(deps.db, before, result.entry_id)) : result);
+        return JSON.stringify(result);
       } catch (e: unknown) {
         // CP-022.11: Only catch business errors; let unexpected errors propagate
         if (isBusinessError(e)) {
@@ -889,7 +887,6 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       try {
         const sessionContext = resolveSessionContext(deps, ctx);
         const { projectUuid } = readProjectMeta(deps.db);
-        const before = droppedBefore(deps.db, [(args as any).entry_id], (args as any).target_project);  // CP-stm-109 C9
         const result = await supersedeEntry(
           deps.db,
           args as unknown as SupersedeInput,
@@ -898,7 +895,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           deps.federationDb,
           projectUuid,
         );
-        return JSON.stringify(before ? withDropped(result, droppedAfter(deps.db, before, result.new_entry_id)) : result);
+        return JSON.stringify(result);
       } catch (e: unknown) {
         // CP-022.11: Only catch business errors; let unexpected errors propagate
         if (isBusinessError(e)) {
@@ -931,14 +928,13 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     execute: async (args, ctx) => {
       try {
         const sessionContext = resolveSessionContext(deps, ctx);
-        const before = droppedBefore(deps.db, (args as any).source_entry_ids ?? []);  // CP-stm-109 C9
         const result = await mergeEntries(
           deps.db,
           args as unknown as MergeInput,
           deps.embeddingProvider,
           sessionContext,
         );
-        return JSON.stringify(before ? withDropped(result, droppedAfter(deps.db, before, result.new_entry_id)) : result);
+        return JSON.stringify(result);
       } catch (e: unknown) {
         // CP-022.11: Only catch business errors; let unexpected errors propagate
         if (isBusinessError(e)) {
