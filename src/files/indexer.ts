@@ -26,7 +26,7 @@ import { isSqliteBusy } from '../core/short-busy.js';
 import { FILE_INDEX_LAYOUT_VERSION } from '../constants.js';
 import { attachFileProducer, assertFileProducer, FileSourceStateError, markFileVectorCleanup, failFileSourceRun, fileSourceState, type FileProducerToken } from './source-state.js';
 import { FILE_VALID_SPAN_SQL } from '../core/file-layout-schema.js';
-import { embedDocumentBatchAttributed } from '../write/embedding.js';
+import { embedDrainBatch, markUnembeddable } from '../embedding/drain-batch.js';
 import { canStoreInto, storeVector } from '../embedding/vector-space.js';
 import { EMBEDDING_BATCH_SIZE, EMBEDDING_MAX_BATCH_SIZE } from '../constants.js';
 import { samsDebug } from '../core/debug.js';
@@ -357,16 +357,14 @@ export async function backfillFileEmbeddings(
   const texts = claimed.map(row => row.chunk_content);
   // Per-item producing attribution is index-aligned with vectors, including when a batch
   // spans calls. Never replace it with mutable provider state observed after the await.
-  const { vectors: embeddings, attributions } = await embedDocumentBatchAttributed(embeddingProvider, texts);
+  // CP-stm-111 v0.5.1: over-long inputs refused before inference; a model failure is retried item by item.
+  const { vectors: embeddings, attributions, refused, serviceFailure } =
+    await embedDrainBatch(embeddingProvider, texts, { signal: options.signal });
   // Disposal owns the connection now. Intentionally defer claims to the next startup reset.
   if (options.signal?.aborted) return 0;
 
-  // Detect batch-level failure vs per-item failure.
-  // Pipeline either succeeds for all or fails for all — allFailed means transient error.
-  const allFailed = embeddings.every(e => e === null);
-
-  if (allFailed) {
-    // Transient batch failure (timeout, pipeline unavailable, circuit breaker) —
+  if (serviceFailure && !refused.some(Boolean)) {
+    // Service condition (timeout, unavailable, circuit breaker): CP-106 recovery —
     // reset to 'pending' so next cycle auto-retries.
     db.transaction(() => {
       for (const row of claimed) {
@@ -404,11 +402,13 @@ export async function backfillFileEmbeddings(
         else if (stored.reason !== 'source_changed' && stored.reason !== 'row_gone') {
           db.prepare("UPDATE project_files SET embedding_status = 'pending' WHERE id = ?").run(row.id);
         }
+      } else if (refused[i]) {
+        // Refused before inference: unembeddable until its text changes; still found by words.
+        db.prepare("UPDATE project_files SET embedding_status = 'failed' WHERE id = ?").run(row.id);
+        markUnembeddable(db, 'vec_project_files', row.id, refused[i]!);
       } else {
-        // Per-item failure — provider-confirmed null (deterministic); mark as failed.
-        db.prepare(
-          "UPDATE project_files SET embedding_status = 'failed' WHERE id = ?"
-        ).run(row.id);
+        // No vector and no confirmed cause (CP-106 recovery): back to the pool, never marked.
+        db.prepare("UPDATE project_files SET embedding_status = 'pending' WHERE id = ?").run(row.id);
       }
     }
   });

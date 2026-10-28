@@ -348,7 +348,7 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
     expect(/\bprocessSessionBatch\(|\breconcileMissingSessionMessages\(/.test(text)).toBe(false);
   });
 
-  test('all SIXTEEN direct provider calls (the thirteen plus the CP-106 vector job) are present, in BOTH of their call forms', () => {
+  test('all EIGHTEEN direct provider calls (the thirteen, the CP-106 vector job and the CP-111 drain helper) are present, in BOTH of their call forms', () => {
     // §7.2c: "The current tree contains thirteen direct provider-call coordinates across ten
     // modules." Measured here rather than trusted, and the measurement exposed something a
     // careless assertion would have hidden: the thirteen are written in TWO syntactic forms.
@@ -377,6 +377,7 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
     // unchanged in place and count, and the three new sites are named here rather than tolerated.
     const METHODS = new Set(['embedQuery', 'embedDocument', 'embedDocumentBatch']);
     const FREE_HELPERS = new Set([
+      'embedDrainBatch',
       'embedDocumentBatch',
       'embedDocumentAttributed',
       'embedDocumentBatchAttributed',
@@ -414,6 +415,10 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
       'write/tools.ts': 3,
       'lifecycle/state-entry-backfill.ts': 1,
       'lifecycle/vector-currency.ts': 3,
+      // CP-stm-111 v0.5.1: the four batch drains (files 1, sessions 2, entries 1) call the free helper
+      // `embedDrainBatch(provider, .)`, counted in place above; it reaches the provider twice — the batch and
+      // the item-by-item retry — with the handle its caller passed, so no class decision moves there.
+      'embedding/drain-batch.ts': 2,
     };
 
     let total = 0;
@@ -422,8 +427,8 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
       expect({ module, measured }).toEqual({ module, measured: count });
       total += measured;
     }
-    expect(total).toBe(16);
-    expect(Object.keys(expected)).toHaveLength(11);
+    expect(total).toBe(18);
+    expect(Object.keys(expected)).toHaveLength(12);
   });
 
   test('CALIBRATION - the call counter sees both forms and no mention of either', () => {

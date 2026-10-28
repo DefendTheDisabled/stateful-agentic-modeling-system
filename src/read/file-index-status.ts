@@ -3,6 +3,7 @@ import type { Database } from 'bun:sqlite';
 import { fileSourceState } from '../files/source-state.js';
 import { fileRows } from '../files/db.js';
 import { FileScope, type FileScopeConfig } from '../files/scope.js';
+import { unembeddableCounts } from '../embedding/unembeddable.js';
 
 export function fileIndexStatus(db: Database, ownConfig?: Partial<FileScopeConfig>): Record<string, unknown> {
   const state = fileSourceState(db);
@@ -53,6 +54,8 @@ export function fileIndexStatus(db: Database, ownConfig?: Partial<FileScopeConfi
         ? { switch_deferral: 'Source exceptions exceed the automatic-switch bound; restore access or deliberately exclude affected sources after inspecting the examples.' } : {}),
     examples, vector_cleanup_pending: state.vector_cleanup_pending,
     vector_progress: 'See vector_provenance for per-space file coverage; source readiness does not establish inference completion.',
+    // CP-stm-111 v0.5.1: pieces the model cannot read (refused before inference); still found by words.
+    unembeddable_chunks: unembeddableCounts(db, 'vec_project_files'),
     ...(state.reason ? { reason: state.reason } : {}),
   };
 }

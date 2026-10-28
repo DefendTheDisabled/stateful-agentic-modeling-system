@@ -23,6 +23,7 @@ import { searchObservationProcessCounters } from '../plugin/search-observations.
 import { projectConsole, fitBody, clip, CONSOLE_MAX_DAYS, CONSOLE_FULL_PROJECTS, CONSOLE_PROJECT_MAX_BYTES } from '../console/console.js';
 import { gpuStatus, gpuStatusSetupAction, vectorStatus } from './embedding-status.js';
 import { fileIndexStatus } from './file-index-status.js';
+import { unembeddableCounts } from '../embedding/unembeddable.js';
 import type { FileScopeConfig } from '../files/scope.js';
 
 export interface StatusDeps {
@@ -351,8 +352,15 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
       WHERE embedding_status = 'complete' AND ${STATE_ENTRY_MISSING_VECTOR_SQL}`).get()!.count;
     if (missing > 0) anomalies.push(`${missing} current entries marked complete lack a stored vector`);
   } catch (error) { missing = 'unknown'; vectorError = message(error); anomalies.push(`Vector table unreadable: ${vectorError}`); }
-  if (stateCounts.failed) anomalies.push(`${stateCounts.failed} current state-entry embeddings failed`);
-  if (sessionCounts.failed) anomalies.push(`${sessionCounts.failed} session-message embeddings failed`);
+  // CP-stm-111 v0.5.1: name the refused share of `failed`; those rows are found by words only.
+  const refusedNote = (table: string) => {
+    const counts = unembeddableCounts(db, table);
+    if (counts === 'unknown') return ' (refusal record unreadable: how many were refused as input_too_long is unknown)';
+    return counts.input_too_long
+      ? ` (${counts.input_too_long} refused as input_too_long: text too dense for the model; found by words only)` : '';
+  };
+  if (stateCounts.failed) anomalies.push(`${stateCounts.failed} current state-entry embeddings failed${refusedNote('vec_state_entries')}`);
+  if (sessionCounts.failed) anomalies.push(`${sessionCounts.failed} session-message embeddings failed${refusedNote('vec_session_messages')}`);
   const current = readSessionCounter(db);
   let sessionNumbersAhead: number | 'unknown' = 'unknown';
   let sessionNumbersError: string | undefined;

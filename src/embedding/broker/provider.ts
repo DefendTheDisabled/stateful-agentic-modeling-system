@@ -86,7 +86,7 @@ import {
 import type { BindingId, ComparedCore } from './execution-profile.js';
 import type { BrokerStartupDetail } from './custody-backend.js';
 import { MAX_BATCH_ITEMS, type ServiceClass } from './protocol.js';
-import type { EmbeddingAttribution, QueryEmbeddingMiss } from '../../types.js';
+import type { EmbeddingAttribution, EmbeddingFailureClass, QueryEmbeddingMiss } from '../../types.js';
 
 /* ------------------------------------------------------------------------- */
 /* The interface, declared structurally                                       */
@@ -143,6 +143,8 @@ export interface AttributedVector {
   readonly binding: BindingId | null;
   readonly attribution?: EmbeddingAttribution | null;
   readonly miss?: QueryEmbeddingMiss;
+  /** CP-stm-111 v0.5.1, document calls: set only when no vector came back. */
+  readonly failureClass?: EmbeddingFailureClass;
 }
 
 /**
@@ -164,6 +166,17 @@ export interface AttributedVectors {
   readonly vectors: readonly (Float32Array | null)[];
   readonly bindings: readonly (BindingId | null)[];
   readonly attributions?: readonly (EmbeddingAttribution | null)[];
+  /** CP-stm-111 v0.5.1: set only when every vector is null. */
+  readonly failureClass?: EmbeddingFailureClass;
+}
+
+/**
+ * CP-stm-111 v0.5.1: only `model_unavailable` (a live, ready worker's model produced no vector) can be caused by
+ * one input. No answered request (absent, starting, refused connection) and every other §4.6 reason is a
+ * service condition, which CP-106's recovery owns.
+ */
+function failureClassOf(attribution: CallAttribution): EmbeddingFailureClass {
+  return attribution.failure === 'model_unavailable' ? 'model' : 'service';
 }
 
 /** Pair each vector with the binding its wire request was issued under. See {@link AttributedVector}. */
@@ -335,7 +348,7 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
     const vector = result[0] ?? null;
     return { vector, binding: vector === null ? null : attribution.binding,
       attribution: vector === null ? null : attribution.attribution,
-      ...(vector === null ? { miss: attribution.miss ?? 'refused' } : {}) };
+      ...(vector === null ? { miss: attribution.miss ?? 'refused', failureClass: failureClassOf(attribution) } : {}) };
   }
 
   async embedDocumentBatch(texts: string[]): Promise<(Float32Array | null)[]> {
@@ -384,7 +397,8 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
     // Parity-critical: see the module note. A one-item batch is the scalar path.
     if (texts.length === 1) {
       const one = await this.embedOne(texts[0]!, call);
-      return { vectors: [one.vector], bindings: [one.binding], attributions: [one.attribution ?? null] };
+      return { vectors: [one.vector], bindings: [one.binding], attributions: [one.attribution ?? null],
+        ...(one.failureClass ? { failureClass: one.failureClass } : {}) };
     }
 
     if (texts.length <= MAX_BATCH_ITEMS) {
@@ -396,7 +410,8 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
       }, call, attribution);
       this.settled(embedded);
       return { vectors: embedded, bindings: attribute(embedded, attribution),
-        attributions: embedded.map(vector => vector === null ? null : attribution.attribution) };
+        attributions: embedded.map(vector => vector === null ? null : attribution.attribution),
+        ...(embedded.every(vector => vector === null) ? { failureClass: failureClassOf(attribution) } : {}) };
     }
 
     // §4.5 bounds one `document_batch` request at 1-128 items, so an over-length caller batch
@@ -602,8 +617,8 @@ export function createRetryableBrokerProviders(options: {
     async embedDocumentBatchAttributed(texts: string[]): Promise<AttributedVectors> {
       if (texts.length === 0) return { vectors: [], bindings: [] };
       const target = await this.target();
-      const value = target ? await target.embedDocumentBatchAttributed(texts)
-        : { vectors: texts.map(() => null), bindings: texts.map(() => null) };
+      const value: AttributedVectors = target ? await target.embedDocumentBatchAttributed(texts)
+        : { vectors: texts.map(() => null), bindings: texts.map(() => null), failureClass: 'service' };
       settled(value.vectors);
       return value;
     }

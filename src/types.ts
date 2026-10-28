@@ -462,11 +462,20 @@ export interface ReportedEmbedding {
   readonly attribution?: EmbeddingAttribution | null;
 }
 
+/**
+ * CP-stm-111 v0.5.1: why a call produced no vector, when the provider can tell. `model`: a live, ready model
+ * produced none (broker `model_unavailable`), which one input can cause. `service`: the service was absent,
+ * starting, full, timed out, failed or refused the request: CP-106's recovery owns it. Absent: not classified.
+ */
+export type EmbeddingFailureClass = 'model' | 'service';
+
 /** A batch as the provider reports it — `bindings` is expected to match `vectors` in length. */
 export interface ReportedEmbeddings {
   readonly vectors: readonly (Float32Array | null)[];
   readonly bindings: readonly (string | null)[];
   readonly attributions?: readonly (EmbeddingAttribution | null)[];
+  /** Set only when every vector is null. */
+  readonly failureClass?: EmbeddingFailureClass;
 }
 
 /**
@@ -489,6 +498,8 @@ export interface AttributedEmbeddings {
   readonly vectors: readonly (Float32Array | null)[];
   readonly bindings: readonly (ExecutionBinding | null)[];
   readonly attributions?: readonly (EmbeddingAttribution | null)[];
+  /** See {@link ReportedEmbeddings.failureClass}. */
+  readonly failureClass?: EmbeddingFailureClass;
 }
 
 // ─── Scoring Interfaces (§6.2, §7.4) ─────────────────────────

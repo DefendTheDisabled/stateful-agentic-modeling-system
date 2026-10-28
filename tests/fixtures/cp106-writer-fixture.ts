@@ -9,6 +9,13 @@ import { storeVector, type VectorTable } from '../../src/embedding/vector-space.
 import { certifyTestSessions } from '../session/session-test-helpers.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { createTestDb } from './test-helpers.js';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createIsolatedTestDir } from './isolation-paths.js';
+import { processFile } from '../../src/files/indexer.js';
+import { FileScope } from '../../src/files/scope.js';
+import { attachFileProducer, publishFileSourceReady, publishFileSourceScan } from '../../src/files/source-state.js';
+import { DEFAULT_FILE_AUTHORITY_PATTERNS, DEFAULT_FILE_CATEGORY_SUFFIXES } from '../../src/constants.js';
 
 /** Bare-CORE legacy fixtures must opt into the trigger contract before promising meaning. */
 export function createWriterTestDb() {
@@ -119,6 +126,24 @@ export function seedFile(db: Database, text = 'file writer fixture'): number {
     (file_path,file_hash,file_mtime,file_size) VALUES ('writer.txt','synthetic',0,20) RETURNING id`).get()!.id;
   return db.query<{ id: number }, [number, string]>(`INSERT INTO project_files
     (file_id,section_key,section_hash,chunk_index,chunk_content) VALUES (?,'section','synthetic',0,?) RETURNING id`).get(file, text)!.id;
+}
+/**
+ * One pending file chunk of a READY CP-111 source, made by the real producer: the file drain claims only such
+ * chunks (`fileSourceState().state === 'ready'`). {@link seedFile}'s SQL-written row is never claimed by it.
+ */
+export function seedReadyFile(db: Database, text = 'file writer fixture'): number {
+  const dir = createIsolatedTestDir('cp106-ready-file-');
+  const scope = new FileScope({ file_category_suffixes: DEFAULT_FILE_CATEGORY_SUFFIXES,
+    file_authority_patterns: DEFAULT_FILE_AUTHORITY_PATTERNS, file_index_code_extensions: [] });
+  const producer = attachFileProducer(db, scope, { startup: true });
+  writeFileSync(join(dir, 'writer.md'), text);
+  const indexed = processFile(db, dir, 'writer.md', DEFAULT_FILE_CATEGORY_SUFFIXES, DEFAULT_FILE_AUTHORITY_PATTERNS, [], null,
+    { scope, producer });
+  if (indexed.outcome !== 'indexed') throw new Error(`fixture file not indexed: ${indexed.outcome}`);
+  publishFileSourceScan(db, producer, { unresolved: [], excluded_files_observed: {}, pruned_dirs: {} });
+  if (!publishFileSourceReady(db, producer)) throw new Error('fixture file source not ready');
+  return db.query<{ id: number }, []>(`SELECT f.id FROM project_files f JOIN project_file_manifest m ON m.id=f.file_id
+    WHERE m.file_path='writer.md'`).get()!.id;
 }
 export function seedSession(db: Database, text = 'session writer fixture', message = 0, session = 'ses_cp106'): number {
   const id = db.query<{ id: number }, [string, number, string]>(`INSERT INTO session_message_embeddings
