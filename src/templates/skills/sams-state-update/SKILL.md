@@ -102,6 +102,8 @@ Each entry type demands a specific reasoning discipline. For high-stakes types (
 
 Across types, retain the grounds, conditions and scope needed to understand and revise the claim. Make clear whether it records an obligation, a recommendation or a finding, and whose authority or evidence supports it. Where a material condition is uncertain, preserve that uncertainty and how it could be resolved. Cite entries as `<project>:<n>` and code as repository path and line, so the citation is found when the cited entry changes. State an item's current lifecycle state — designed, approved, in field, merged — only in the entry that records it and cite that entry elsewhere, or date the statement.
 
+When you write out an entry's full text, State-Manager starts from it and keeps its claims, but curates it as it would any entry: it may correct an error, fit the text to existing state and its own rules, or improve it. It reports each change and any claim it left out, with reasons. Read that report, and tell it what to restore or reverse if a change was wrong.
+
 | Type | Reasoning Focus | Content Must Include |
 |------|----------------|---------------------|
 | `working_model` | Abductive — inference to best explanation | Assertion → evidence → alternatives → falsification criteria → projection |
