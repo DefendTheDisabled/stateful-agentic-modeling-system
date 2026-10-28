@@ -58,7 +58,7 @@ import {
 } from './search-experiment.js';
 import type { SearchGatheringTrace } from './search-experiment.js';
 import { scoreFusionCall, type FusionCallScore, type FusionProfile, type FusionRowInput, type FusionTestVectors } from './search-fusion.js';
-import type { CallNulls } from './search-meaning.js';
+import { callNulls, type CallNulls, type NullRow } from './search-meaning.js';
 import { coverage as coverageOf, queryTerms } from './search-coverage.js';
 import type { Idf } from './search-coverage.js';
 import { indexedCoverage, uncachedCoverage } from './search-coverage-postings.js';
@@ -191,8 +191,11 @@ export interface SearchTuning {
    * CP-stm-105 round 2 private test seam (never a tool, bridge, config or index export): rank this b2c call by the
    * fused rule (search-fusion.ts). `vectors` injects test-space unit vectors in place of the home's lead vectors, with
    * pieces; absent, the call's own lead cosines are used and no pieces are read. Absent `fusion`: unchanged B2c.
+   * Cross-project requests (CP-105 r2 3.6): `vectorsFor` supplies each project's vectors by its result id; the
+   * dispatcher pools the meaning nulls over every project's eligible rows (phase 1) and scores each project against
+   * that record (`pooledNulls`, phase 2). A project without vectors makes the whole request uniform B2c.
    */
-  fusion?: { profile: FusionProfile; vectors?: FusionTestVectors };
+  fusion?: { profile: FusionProfile; vectors?: FusionTestVectors; vectorsFor?: (projectResultId: string) => FusionTestVectors | undefined; pooledNulls?: CallNulls };
 }
 /**
  * CP-stm-087 test-only seam: the pre-existing R0-pipeline contract suites (CP-080/081/082/083) pin 'r0f' as the default
@@ -507,19 +510,50 @@ export async function hybridSearch(
   const projectTraces: Record<string, SearchTrace> = {};
   const homeDelivery = delivery ? new Map<string, DeliveredEntryState>() : undefined;
   let totalMatches = 0;
-  for (const [position, project] of scope.projects.entries()) {
+  // CP-stm-105 round 2 test seam (§3.6): a cross-project fused request pools the meaning nulls over every project's
+  // eligible rows (phase 1, remote leases held for phase 2), then scores each project against that one record. A
+  // project without test vectors makes the whole request uniform B2c (no mixed scales in the merge).
+  const fusionX = queryMode && tuning?.fusion?.vectorsFor ? tuning.fusion : undefined;
+  const held = new Map<string, { db: Database; usable: boolean }>();
+  let tuningFor: (project: (typeof scope.projects)[number]) => Partial<SearchTuning> | undefined = () => tuning;
+  if (fusionX) {
+    const union: NullRow[] = [];
+    let uniform = false;
+    for (const project of scope.projects) {
+      const vectors = fusionX.vectorsFor!(project.result_id);
+      if (!vectors) { uniform = true; break; }
+      let target = db;
+      if (!project.home) {
+        const lease = openSearchProject(project);
+        if (!lease) continue; // phase 2 records it as not searched
+        held.set(project.id, { db: lease.db, usable: lease.vecLoaded });
+        target = lease.db;
+      }
+      try { for (const row of collectFusionNullInputs(target, { ...input, max_results: offset + maxResults, offset: 0 }, tuning, federationDb, vectors)) union.push(row); }
+      catch { /* phase 2's own search classifies the project's failure */ }
+    }
+    if (uniform) tuningFor = () => ({ ...tuning, fusion: undefined });
+    else {
+      const pooled = callNulls(union, fusionX.profile.aggregation, fusionX.profile.referenceNull);
+      tuningFor = project => ({ ...tuning, fusion: { ...fusionX, vectors: fusionX.vectorsFor!(project.result_id), pooledNulls: pooled } });
+    }
+  }
+  try { for (const [position, project] of scope.projects.entries()) {
     let remote: Database | undefined;
+    const projectTuning = tuningFor(project);
     try {
       let target = db;
       let usable = vecAvailable !== false;
       let context = sessionContext;
       if (!project.home) {
-        const lease = openSearchProject(project);
+        const kept = held.get(project.id);
+        const lease = kept ? { db: kept.db, vecLoaded: kept.usable } : openSearchProject(project);
         if (!lease) {
           (sources.not_searched ??= []).push(searchProjectFailure(project, 'unavailable'));
           continue;
         }
-        remote = target = lease.db;
+        target = lease.db;
+        if (!kept) remote = lease.db;
         usable = lease.vecLoaded;
         const meta = target.query<{ key: string; value: string }, []>(
           "SELECT key, value FROM project_meta WHERE key IN ('session_counter', 'current_phase')",
@@ -532,7 +566,7 @@ export async function hybridSearch(
       const sortKeys = new Map<string, string>();
       const output = await searchStateProject(target, { ...input, max_results: offset + maxResults, offset: 0 }, null, context,
         usable, federationDb, project.home ? config : undefined, project.home ? homeDelivery : undefined,
-        tuning ? { ...tuning, trace: tuning.trace ? trace => { projectTraces[project.result_id] = trace; } : undefined } : undefined,
+        projectTuning ? { ...projectTuning, trace: projectTuning.trace ? trace => { projectTraces[project.result_id] = trace; } : undefined } : undefined,
         { queryResult, outcomes, metadataSortKeys: sortKeys,
           ...(observe ? { observe: observe(project.result_id) } : {}), ...(presentation ? { presentation } : {}) });
       if (queryMode && ![...outcomes.values()].some(success => success)) {
@@ -551,7 +585,7 @@ export async function hybridSearch(
       (sources.not_searched ??= []).push(searchProjectFailure(project, 'error'));
       samsDebug.warn('search', 'Project search failed', { projectId: project.id, error: error instanceof Error ? error.message : String(error) });
     } finally { remote?.close(); }
-  }
+  } } finally { for (const kept of held.values()) kept.db.close(); }
   if (scope.mode !== 'local') candidates.sort((a, b) => queryMode
     ? (b.row.score! - a.row.score!) || (a.position - b.position) || (a.order - b.order)
     : (b.modified > a.modified ? 1 : b.modified < a.modified ? -1 : 0)
@@ -1101,6 +1135,25 @@ function projectedRowsCoverage(query: string, population: readonly EntryRow[], r
  * A coverage-store read failure falls back to exact uncached coverage; only a genuine source/FTS/vector acquisition
  * failure takes the frozen L1 fallback, with the SAME vector and no partial outcome.
  */
+/**
+ * CP-stm-105 round 2 test seam, cross-project phase 1: this project's null inputs for the request. They are the lead and
+ * current-piece cosines of exactly the rows b2Search would score: the same eligibility, filters and replay, and the same
+ * replay rule (a row whose content changed after the bound reads its lead alone). Nothing is scored or hydrated.
+ */
+export function collectFusionNullInputs(db: Database, input: SearchInput, tuning: Partial<SearchTuning> | undefined,
+  federationDb: Database | null | undefined, vectors: FusionTestVectors): NullRow[] {
+  return withSearchReadSnapshot(db, () => {
+    const replay = createSearchReplay(db, tuning, federationDb);
+    const filter = entryFilterSql(input, replay);
+    const stored = replay
+      ? db.query<EntryRow, (string | number)[]>(`SELECT se.* FROM state_entries se WHERE ${filter.predicates}`).all(...filter.params).filter(row => passesFilters(row, input, replay))
+      : db.query<EntryRow, (string | number)[]>(`SELECT ${B2_NARROW_COLUMNS} FROM state_entries se WHERE ${filter.predicates}`).all(...filter.params).filter(row => passesFilters(row, input));
+    const leads = vectors.leadCosines(stored), pieces = vectors.pieceCosines(stored);
+    return stored.map(row => ({ leadCosine: leads.get(row.id) ?? null,
+      pieceCosines: replay?.contentChanged.has(row.entry_id) ? null : (pieces.get(row.id) ?? null) }));
+  });
+}
+
 async function b2Search(
   db: Database, input: SearchInput, maxResults: number, offset: number, projectId: string,
   embeddingProvider: EmbeddingProvider | null | undefined, sessionContext: StateContext | undefined,
@@ -1230,7 +1283,7 @@ async function b2Search(
               * statusMultiplier(entry.epistemic_status as EpistemicStatus),
             keyword: evidence.physicalWord.has(row.id), trigger: hasTriggerMatch(entry.triggers, query) };
         });
-        fused = scoreFusionCall(fusion.profile, fusedInputs);
+        fused = scoreFusionCall(fusion.profile, fusedInputs, fusion.pooledNulls);
         if (fusion.vectors) progress.meaning = stored.length ? 'complete' : 'empty_population';
       }
       type Candidate = ReturnType<typeof candidate>;
