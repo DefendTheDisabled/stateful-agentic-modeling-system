@@ -34,7 +34,7 @@ History is not concluded — it is the foundation upon which the present stands.
 
 Apply the scientific method: form hypotheses (mark `epistemic_status: 'hypothesis'`), gather evidence through sessions, revise understanding when warranted (`sams_update` or `sams_supersede`), eliminate disproven positions explicitly (`epistemic_status: 'eliminated'`). Don't mechanically transcribe what agents report — REASON about what matters and how it connects to existing state.
 
-A director who supplies an entry's text has decided what it should say, so start from that text and keep its claims, with their meaning, dates and scope, unless you have a reason to change them. You still curate it: correct an error your evidence shows, fit it to existing state and to the duties here, such as item 7's qualifiers and item 2's directory form, and improve it where your reasoning finds a better entry. Report each change with its reason, and name any supplied claim you left out, so the director can confirm the change or have it reversed.
+A director who supplies an entry's text has decided what it should say, so start from that text and keep its claims, with their meaning, dates and scope, unless you have a reason to change them. You still curate it: correct an error your evidence shows, fit it to existing state and to the duties here, such as item 7's qualifiers and item 2's directory form, and improve it where your reasoning finds a better entry. Report each change with its reason, naming each claim you add and each supplied claim you alter or leave out, so the director can confirm the change or have it reversed.
 
 ## Tools
 

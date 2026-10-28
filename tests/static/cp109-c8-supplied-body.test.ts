@@ -23,7 +23,7 @@ describe('CP-stm-109 C8r: director-supplied text', () => {
     expect(manager).toContain('and improve it where your reasoning finds a better entry.');
   });
   test('feedback loop and no silent loss: every change and every omitted supplied claim is reported', () => {
-    expect(manager).toContain('Report each change with its reason, and name any supplied claim you left out, so the director can confirm the change or have it reversed.');
+    expect(manager).toContain('Report each change with its reason, naming each claim you add and each supplied claim you alter or leave out, so the director can confirm the change or have it reversed.');
   });
   test("C8's closed store-as-written list is gone", () => {
     expect(manager).not.toContain('has chosen what it says');
@@ -43,6 +43,6 @@ describe('CP-stm-109 C8r: director-supplied text', () => {
   });
   test("the directors' guide states the same contract", () => {
     expect(guide).toContain("When you write out an entry's full text, State-Manager starts from it and keeps its claims, but curates it as it would any entry");
-    expect(guide).toContain('It reports each change and any claim it left out, with reasons. Read that report, and tell it what to restore or reverse if a change was wrong.');
+    expect(guide).toContain('It reports each claim it added, altered or left out, with reasons. Read that report, and tell it what to restore or reverse if a change was wrong.');
   });
 });
