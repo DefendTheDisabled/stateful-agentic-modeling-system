@@ -78,6 +78,7 @@ import { presentSearchPage, type SearchPage } from './search-page.js';
 import {
   READ_FROM_CONTINUE_WITH, READ_HINT_CONTINUE_WITH, READ_HINT_NEXT_OFFSET,
   SUMMARY_USE_SITES,
+  FILE_SEARCH_DESCRIPTION, FILE_SEARCH_PATH_PATTERN_DESCRIPTION, FILE_SEARCH_SECTION_HEADING_DESCRIPTION,
 } from './read-output-text.js';
 import {
   READ_HOW_ENTRIES, READ_HOW_MESSAGES, clipTitle, describeItems, fitToolOutput, itemRanges, overlapOf, readFullTextThreshold, readOutputBudget,
@@ -1316,12 +1317,12 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.file_search = {
-    description: 'Search project file contents (FTS5 keyword + optional vec0 semantic). Returns matching file chunks with file path, section heading, line range, and write authority. project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Every project is searched the same way and results are merged by score. Searches that ask for other projects return sources: each project searched, how, and its root directory when known (file paths are relative to it), and any that could not be searched or were searched only in part. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant files beyond the top results.',
+    description: FILE_SEARCH_DESCRIPTION,
     args: {
       query: z.string().describe('Search query (natural language or keywords)'),
       file_category: z.string().optional().describe('Filter by file category'),
-      file_path_pattern: z.string().optional().describe('Glob pattern for file path filter'),
-      section_heading: z.string().optional().describe('Filter by section heading (substring match)'),
+      file_path_pattern: z.string().optional().describe(FILE_SEARCH_PATH_PATTERN_DESCRIPTION),
+      section_heading: z.string().optional().describe(FILE_SEARCH_SECTION_HEADING_DESCRIPTION),
       cross_project: z.boolean().optional().describe('Search every active federated project, this one included, unless project_ids or project_group selects projects.'),
       project_ids: z.array(z.string()).optional().describe('Search exactly these projects (names or UUIDs); this project only if named. An empty list searches this project only; ignored when cross_project is false.'),
       project_group: z.string().optional().describe('Search this group\'s member projects; this project only if a member. Used only when project_ids is not given.'),

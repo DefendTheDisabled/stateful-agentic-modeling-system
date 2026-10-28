@@ -1,6 +1,7 @@
 /**
  * CP-stm-099: the single home of every model-visible string the read-tool output changes add (CP Appendix A.5-A.9).
  * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-24T02:02-05:00
+ * Edited by: Assistant-Sonnet 2026-10-28T03:29-05:00 — CP-stm-111 §8.1: the file_search description and parameter texts, and the exact-offset location cue.
  *
  * Wording changes here are contained: callers import these names and add no agent-facing text of their own. What is
  * NOT here, and where it is:
@@ -105,11 +106,45 @@ export function sessionSearchPageText(offset: number, delivered: number, next: n
     + (offset > 0 ? READ_PAGE_SHIFT_CLAUSE : '');
 }
 
-// --- file_search (Part E) -------------------------------------------------------------------------------------------
+// --- file_search (Part E; CP-stm-111 §8.1) --------------------------------------------------------------------------
 
-/** `full_text` cue of a `file_search` location row, with the row's own line numbers when it has them. */
-export function fileLocationCue(lineStart: number | null, lineEnd: number | null): string {
+/** The cross-project paragraph of the `file_search` description: CP-stm-083's text, unchanged by CP-stm-111. */
+const FILE_SEARCH_CROSS_PROJECT_TEXT =
+  'project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Every project is searched the same way and results are merged by score. Searches that ask for other projects return sources: each project searched, how, and its root directory when known (file paths are relative to it), and any that could not be searched or were searched only in part. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant files beyond the top results.';
+
+/** The `file_search` description, defined once for the native tool and the MCP bridge; SPEC §5.9 quotes the same value. */
+export const FILE_SEARCH_DESCRIPTION =
+  "Search indexed project-file contents within each project's configured scope (FTS5 keyword + optional vec0 semantic). "
+  + 'Returns matching file chunks with file path, section heading, line range, write authority, and UTF-16 source offsets for rebuilt indexes. '
+  + 'Legacy indexes and source changes are qualified in the result. '
+  + FILE_SEARCH_CROSS_PROJECT_TEXT;
+
+/** `file_path_pattern` description of the native tool and the MCP bridge: the filter is applied as SQLite GLOB (files/search.ts), not as the Bun.Glob grammar of the index settings. */
+export const FILE_SEARCH_PATH_PATTERN_DESCRIPTION = 'SQLite GLOB path filter (case-sensitive; * crosses /; *.md matches root and nested files).';
+
+/** `section_heading` description of the native tool and the MCP bridge. */
+export const FILE_SEARCH_SECTION_HEADING_DESCRIPTION = 'Substring of the indexed heading label (rebuilt indexes: at most 512 UTF-16 units).';
+
+/**
+ * Whether a row's source offsets can be cited as an exact span: two safe integers with 0 <= start < end. Anything else
+ * (null on a legacy row, a missing member, a malformed value) counts as no offsets.
+ */
+export function validSourceOffsets(start: unknown, end: unknown): boolean {
+  return typeof start === 'number' && typeof end === 'number'
+    && Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && end > start;
+}
+
+/**
+ * `full_text` cue of a `file_search` location row. With valid source offsets it names the lines and the offsets that
+ * locate the span; otherwise it keeps the legacy cue: the row's own line numbers marked approximate, or none.
+ */
+export function fileLocationCue(
+  lineStart: number | null, lineEnd: number | null, sourceStart?: number | null, sourceEnd?: number | null,
+): string {
   if (lineStart === null || lineEnd === null) return 'not shown: too long for this page; read the file and search it for your query words';
+  if (validSourceOffsets(sourceStart, sourceEnd)) {
+    return `not shown: too long for this page; read the file at lines ${lineStart}-${lineEnd}; source_start_utf16/source_end_utf16 locate the indexed span (end exclusive) when one line holds several chunks`;
+  }
   return `not shown: too long for this page; read the file near lines ${lineStart}-${lineEnd} (approximate); search that range for your query words`;
 }
 
