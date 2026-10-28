@@ -263,14 +263,14 @@ describe('CP-049 C-05 — watcher embed-drain + pending-count pump', () => {
     db.exec('CREATE TABLE vec_project_files (rowid INTEGER PRIMARY KEY, chunk_embedding BLOB)');
     const provider = new MockEmbeddingProvider();
     const watcher = createEmbeddingWatcher(provider, false, 0); // vec NOT available
-    db.exec(`INSERT INTO project_file_manifest (id, file_path, file_hash, file_mtime, file_size) VALUES (1,'x.md','h',1,1)`);
-    db.exec(`INSERT INTO project_files (id, file_id, section_key, section_hash, chunk_index, chunk_content, embedding_status) VALUES (1,1,'a','ha',0,'c','pending')`);
+    // A READY source with a pending chunk: an unready source would refuse the claim on its own and hide this gate.
+    indexReadySource({ 'x.md': 'c' });
 
     watcher.processQuietFiles();
     await new Promise(r => setTimeout(r, 150));
 
-    const status = db.prepare('SELECT embedding_status FROM project_files WHERE id=1').get() as { embedding_status: string };
-    expect(status.embedding_status).toBe('pending'); // not drained
+    const status = db.prepare('SELECT embedding_status FROM project_files').all();
+    expect(status).toEqual([{ embedding_status: 'pending' }]); // not drained
     expect(provider.embedDocumentBatchCalls.length).toBe(0);
     watcher.stop();
   });
@@ -279,6 +279,7 @@ describe('CP-049 C-05 — watcher embed-drain + pending-count pump', () => {
     db.exec('CREATE TABLE vec_project_files (rowid INTEGER PRIMARY KEY, chunk_embedding BLOB)');
     const provider = new MockEmbeddingProvider();
     const watcher = createEmbeddingWatcher(provider, true, 30000);
+    indexReadySource(); // a READY source: a drain after the flush WOULD embed its chunk (an unready one would hide that)
     writeFileSync(join(testDir, 'flush.md'), '# H\nContent');
     watcher.queueFile('flush.md');
 
@@ -364,14 +365,14 @@ describe('CP-049 C-05 — watcher embed-drain + pending-count pump', () => {
     db.exec('CREATE TABLE vec_project_files (rowid INTEGER PRIMARY KEY, chunk_embedding BLOB)');
     const provider = new MockEmbeddingProvider();
     const watcher = createEmbeddingWatcher(provider, true, 0);
-    db.exec(`INSERT INTO project_file_manifest (id, file_path, file_hash, file_mtime, file_size) VALUES (1,'s.md','h',1,1)`);
-    db.exec(`INSERT INTO project_files (id, file_id, section_key, section_hash, chunk_index, chunk_content, embedding_status) VALUES (1,1,'a','ha',0,'c','pending')`);
+    // A READY source with a pending chunk: only the stop() guard keeps a post-stop tick from embedding it.
+    indexReadySource({ 's.md': 'c' });
 
     watcher.stop(); // sets stopped = true
     expect(() => watcher.processQuietFiles()).not.toThrow(); // post-stop tick is inert (no COUNT, no drain)
     await new Promise(r => setTimeout(r, 40));
 
     expect(provider.embedDocumentBatchCalls.length).toBe(0); // no drain ran
-    expect((db.prepare("SELECT embedding_status FROM project_files WHERE id=1").get() as { embedding_status: string }).embedding_status).toBe('pending');
+    expect(db.prepare('SELECT embedding_status FROM project_files').all()).toEqual([{ embedding_status: 'pending' }]);
   });
 });

@@ -183,12 +183,13 @@ describe('processFile', () => {
 
 describe('backfillFileEmbeddings', () => {
   test('processes pending chunks with embedding provider', async () => {
-    writeFileSync(join(testDir, 'emb.md'), '# Test\nContent for embedding');
-    processFile(db, testDir, 'emb.md', catSuffix, authPat, [], null);
+    // A READY source, so the claim really happens: an unready source returns 0 before reaching the provider.
+    indexReadySource({ 'emb.md': '# Test\nContent for embedding' });
 
     // Since vec_project_files may not exist in test env, verify the function handles gracefully
+    let providerCalls = 0;
     const mockProvider: EmbeddingProvider = {
-      embedDocument: async () => null, // Simulate failed embedding
+      embedDocument: async () => { providerCalls++; return null; }, // Simulate failed embedding
       embedQuery: async () => null,
       dimensions: 768,
       modelId: 'test-model',
@@ -197,6 +198,7 @@ describe('backfillFileEmbeddings', () => {
     const embedded = await backfillFileEmbeddings(db, mockProvider, 10);
     // Even with null embeddings, function should complete
     expect(embedded).toBe(0);
+    expect(providerCalls).toBeGreaterThan(0); // the chunks were claimed and sent to the provider, not skipped
 
     // CP-025: When ALL embeddings fail (transient batch failure), rows are reset
     // to 'pending' for auto-retry — NOT marked 'failed'. This is the key retry
