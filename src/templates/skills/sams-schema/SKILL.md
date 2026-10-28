@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Assistant-Sonnet 2026-10-28T12:42-05:00 — CP-stm-111: file-index manifest/chunk reference and project_meta key; earlier history is in Git.
+Edited by: Assistant-Sonnet 2026-10-28T13:17-05:00 — CP-stm-113: file-search observation schema reference and query pattern; earlier history is in Git.
 
 ## Purpose
 
@@ -219,6 +219,55 @@ This build does not record transitions automatically; older builds may still add
 Rows of `validation_findings` whose `finding_id` begins `cp104:` belong to the Search Console loop: read them freely, but record and resolve them only with `sams_finding`, which fixes their severity so no confidence trigger fires.
 
 Search observations: search_observations/search_observation_meta are unique historical search/fetch facts, retained indefinitely with review at 1 GB. search_fetch_routes joins possible recorded main listings in a known root; it proves neither use nor cause. search_cov_state includes retained disable intent; other search_cov_* tables are regenerable word coverage. Search/status never repair them. At project onboarding the owning Principal checks sams_status; needs-build follows /sams-backup-restore's authorized maintenance procedure. This reference grants no write/purge/repair authority; DDL/lifecycle is SPEC §§3.11/3.15 and Appendix A.
+
+### `file_search_observations` — File-Search Call Observations (CP-stm-113)
+
+`file_search_observations` records produced file-search calls separately from the state-search/fetch population in `search_observations`. It keeps the original request, source outcomes, ranked file locations, hashes/UTF-16 lengths (not returned chunk or heading text), presentation/output facts, error code and regime. The regime carries the package version, the ranking family and, for each searched project, its file-vector-space declarations/legacy decisions and file-layout receipt (layout version, layout and scope generations, policy fingerprint), sampled after output; it is not proof of use or an exact replay snapshot. Native session/message/agent/call IDs are recorded when available; bridge message/agent/call IDs remain NULL. Root identity requires the same evidenced parent chain as `search_observations`.
+
+`file_search_observation_meta` counts retained rows/logical payload bytes and cumulative `rows_removed`. Startup retention keeps, by default, the union of the latest 180 project-active UTC dates and newest 500 rows; `file_search_observation_days` permanently rolls up removed calls by UTC date, surface and regime. The limits are the `sams.json` keys `file_search_observation_active_days` and `file_search_observation_min_rows`; raising a limit cannot restore deleted rows. Read these tables through `sams_sql` read mode; this reference grants no manual purge, repair or installation authority. `search_observations` retention, counters, console and `search_fetch_routes` are unchanged.
+
+DDL reference (from the canonical source):
+
+```sql
+CREATE TABLE IF NOT EXISTS file_search_observations (
+  event_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  observation_id TEXT NOT NULL UNIQUE,
+  owner_project_uuid TEXT NOT NULL,
+  executor_session_id TEXT,
+  executor_message_id TEXT,
+  observed_agent_id TEXT,
+  host_call_id TEXT,
+  root_session_id TEXT,
+  root_evidence_json TEXT NOT NULL CHECK (json_valid(root_evidence_json)),
+  started_at_ms INTEGER NOT NULL,
+  produced_at_ms INTEGER,
+  payload_version INTEGER NOT NULL,
+  payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
+  stored_payload_bytes INTEGER NOT NULL CHECK (stored_payload_bytes >= 0)
+) STRICT;
+CREATE INDEX IF NOT EXISTS file_search_observations_root_seq ON file_search_observations(root_session_id, event_seq);
+CREATE INDEX IF NOT EXISTS file_search_observations_started ON file_search_observations(started_at_ms);
+CREATE TABLE IF NOT EXISTS file_search_observation_meta (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  events INTEGER NOT NULL DEFAULT 0 CHECK (events >= 0),
+  payload_bytes INTEGER NOT NULL DEFAULT 0 CHECK (payload_bytes >= 0),
+  payload_version INTEGER NOT NULL,
+  rows_removed INTEGER NOT NULL DEFAULT 0 CHECK (rows_removed >= 0)
+) STRICT;
+CREATE TABLE IF NOT EXISTS file_search_observation_days (
+  day TEXT NOT NULL,
+  surface TEXT NOT NULL,
+  regime_json TEXT NOT NULL CHECK (json_valid(regime_json)),
+  calls INTEGER NOT NULL CHECK (calls >= 0),
+  empty_pages INTEGER NOT NULL CHECK (empty_pages >= 0),
+  errors INTEGER NOT NULL CHECK (errors >= 0),
+  location_pages INTEGER NOT NULL CHECK (location_pages >= 0),
+  cross_project_calls INTEGER NOT NULL CHECK (cross_project_calls >= 0),
+  PRIMARY KEY (day, surface, regime_json)
+) STRICT;
+```
+
+The migration/fresh-schema installer inserts the meta singleton with zero counts and payload version 1. Each raw event's own `payload_version` is authoritative. Rollups count errors separately from successful empty pages; `location_pages` means at least one location-form row. `cross_project_calls` means a non-local scope mode (`named` or `all`), not proof that remote results appeared.
 
 ### FTS5 Virtual Tables
 
@@ -555,6 +604,23 @@ Update by id.
 ```sql
 UPDATE session_agents SET quality_rating = ?1, notes = ?2 WHERE id = ?3
 ```
+
+### 12. Recent produced file searches (CP-stm-113)
+
+**Invocation:** `target: 'project'`, `mode: 'read'`
+```sql
+SELECT event_seq, started_at_ms, executor_session_id,
+       json_extract(payload_json, '$.surface') AS surface,
+       json_extract(payload_json, '$.request.values.query') AS query,
+       json_array_length(payload_json, '$.page') AS page_rows,
+       json_extract(payload_json, '$.error_code') AS error_code,
+       json_extract(payload_json, '$.regime') AS regime
+FROM file_search_observations
+ORDER BY event_seq DESC
+LIMIT 20
+```
+
+This reads produced/attempted calls, not consumption or usefulness. Compare like regimes; the rows are not a combined state-search/file-search population. Retention means an absent raw row can have been removed; historical usage counts remain in the daily rollups.
 
 ---
 
