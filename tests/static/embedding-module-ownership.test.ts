@@ -526,8 +526,11 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // declared by named constant from file-layout-schema.ts, its apply re-checking predecessor 18; runMigrations'
     // slot/predecessor guard (fileLayoutSlotConflict) before any pending migration; migration 2's copy names its
     // historical columns so a restored current table with 19's additive columns still copies. Previous pin 9cf8f1a0..
+    // Re-pinned by CP-stm-113: migration 20 cp113_file_search_observations (ISC 12818), CREATE-only
+    // via file-search-observation-schema.ts after genuine 19, with the pre-lock/under-lock slot/name
+    // guard. CP-062's own no-DDL claim below is unchanged. Previous pin 9ad3b33b..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('9ad3b33b4df44611dacdf9d61a904a6df09ab6bd1f306aa164c6e78d32174717');
+      .toBe('8c6893865b36444c522342b42aeb50d255711a3986f57856d6661578a576f266');
     // NOTE ON WHAT THIS REGEX CAN AND CANNOT SEE — recorded because the arm's title is now
     // narrower than it sounds. `/version:\s*(\d+)/` matches NUMERIC LITERALS only. Both
     // CP-068 and CP-063 declare their slots as named constants (`version:
@@ -592,8 +595,12 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // re-applies the layout and withholds file-source readiness when it re-creates or finds a stripped file layout.
     // schema.ts declares no new table; 19's additive columns, two indexes and four cp111_* guard triggers are
     // declared in file-layout-schema.ts under CP-111's authority. Previous pin 52dc052b..
+    // Re-pinned by CP-stm-113: applySchema consumes the shared file-observation DDL (three STRICT
+    // tables and two indexes declared in file-search-observation-schema.ts), and ensureIndexTables
+    // refuses a foreign/skipped slot 20 or its missing predecessor before reconstruction and under
+    // its existing lock. No CP-062 mechanism changed. Previous pin 15280910..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('15280910b212c5bfee0ad9d1fe59d3eec8e48117cfab8830e56277653fc8f6fe');
+      .toBe('aaf3820489ffc82618445f0e331797b9857a00df5376cb016094db77740f7930');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {
