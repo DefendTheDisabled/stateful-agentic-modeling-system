@@ -16,6 +16,8 @@ export const SAMS_WRITE_TOOLS = [
   'sams_sql',
   'sams_rate_retrieval',
   'sams_finding',
+  // CP-stm-109 C2: the read-only citer lookup, state-manager's alone like sams_finding (cascade review is its duty).
+  'sams_citers',
 ] as const;
 
 /** Permission key for the sams_sql maintenance sub-mode (§5.1, CP-052 redesign, DD-2b; CP-stm-098).

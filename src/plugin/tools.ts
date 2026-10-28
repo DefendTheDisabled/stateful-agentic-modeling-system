@@ -95,6 +95,7 @@ import { computeObservedRevision } from '../injection/revision.js';
 import { SAMS_SQL_MAINTENANCE_PERMISSION, SEARCH_RANKING_FAMILY, SESSION_SEARCH_MAX_RESULTS } from '../constants.js';
 import { rateRetrieval } from '../read/feedback.js';
 import { executeFinding, type FindingArgs } from '../repair/findings.js';
+import { CITERS_ARGS, CITERS_DESCRIPTION, CITERS_MAX_PHRASES, CITERS_MAX_TARGETS, CITERS_MIN_PHRASE_CHARS, findCiters, type CitersInput } from '../read/citers.js';
 import { FINDING_ARGS, FINDING_DESCRIPTION, STATUS_CONSOLE_DAYS, STATUS_CONSOLE_SENTENCE } from './finding-text.js';
 import { getStatus, getConsole } from '../read/status.js';
 import { listOwnershipSource, type FederationRuntime } from './federation-selection.js';
@@ -1125,6 +1126,35 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       } catch (e: unknown) {
         if (isBusinessError(e)) return JSON.stringify(serializeBusinessError(e));
         throw e;
+      }
+    },
+  };
+
+  // CP-stm-109 C2: state-manager's citer lookup for Cascade review; read-only, state-manager's alone through SAMS_WRITE_TOOLS.
+  tools.sams_citers = {
+    description: CITERS_DESCRIPTION,
+    args: {
+      entry_ids: z.array(z.string()).min(1).max(CITERS_MAX_TARGETS).describe(CITERS_ARGS.entry_ids),
+      phrases: z.array(z.string().min(CITERS_MIN_PHRASE_CHARS)).max(CITERS_MAX_PHRASES).optional().describe(CITERS_ARGS.phrases),
+      output_cursor: z.string().optional().describe(READ_FROM_CONTINUE_WITH),
+    },
+    execute: async args => {
+      try {
+        const { output_cursor: outputCursor, ...callArgs } = args;
+        const result = findCiters(deps.db, callArgs as unknown as CitersInput);
+        // CP-stm-099 Part 0: one entry per line, delivered in parts when over the read budget.
+        const lined = formatLinedOutput(result, ['entries']);
+        const ranges = itemRanges(lined, 1);
+        const fit = fitToolOutput(lined, {
+          budget: readOutputBudget(deps.resolvedConfig), args: callArgs, outputCursor, how: READ_HOW_ENTRIES,
+          describe: ranges.length === result.entries.length
+            ? describeItems(ranges, i => ({ entry_id: result.entries[i].entry_id, refers: result.entries[i].refers }), 'entries')
+            : undefined,
+        });
+        return fit.text;
+      } catch (e: unknown) {
+        if (isBusinessError(e)) return JSON.stringify(serializeBusinessError(e));
+        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
       }
     },
   };
