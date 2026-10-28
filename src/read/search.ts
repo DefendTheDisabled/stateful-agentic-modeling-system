@@ -57,7 +57,7 @@ import {
   B2C_PROFILE, gatherCompleteEvidence, evidenceRanks, evidenceTie, scoreExperiment, withSearchReadSnapshot, documentTokens,
 } from './search-experiment.js';
 import type { SearchGatheringTrace } from './search-experiment.js';
-import { scoreFusionCall, type FusionCallScore, type FusionProfile, type FusionRowInput, type FusionTestVectors } from './search-fusion.js';
+import { scoreFusionCall, selectLane, type FusionCallScore, type FusionProfile, type FusionRowInput, type FusionTestVectors, type LaneConfig } from './search-fusion.js';
 import { callNulls, type CallNulls, type NullRow } from './search-meaning.js';
 import { coverage as coverageOf, queryTerms } from './search-coverage.js';
 import type { Idf } from './search-coverage.js';
@@ -195,7 +195,13 @@ export interface SearchTuning {
    * dispatcher pools the meaning nulls over every project's eligible rows (phase 1) and scores each project against
    * that record (`pooledNulls`, phase 2). A project without vectors makes the whole request uniform B2c.
    */
-  fusion?: { profile: FusionProfile; vectors?: FusionTestVectors; vectorsFor?: (projectResultId: string) => FusionTestVectors | undefined; pooledNulls?: CallNulls };
+  fusion?: { profile: FusionProfile; vectors?: FusionTestVectors; vectorsFor?: (projectResultId: string) => FusionTestVectors | undefined; pooledNulls?: CallNulls;
+    /**
+     * CP-stm-114 test seam: the late-passage lane (search-fusion.ts selectLane), reported in the trace only. Single-project
+     * selection; a cross-project request pools the lane's HP nulls (`lanePooledNulls`) and each project reports its own
+     * lane candidates. The merged cross-project lane is not built here.
+     */
+    lane?: LaneConfig; lanePooledNulls?: CallNulls };
 }
 /**
  * CP-stm-087 test-only seam: the pre-existing R0-pipeline contract suites (CP-080/081/082/083) pin 'r0f' as the default
@@ -315,6 +321,9 @@ export interface SearchTrace {
   gathering?: SearchGatheringTrace;
   /** CP-stm-105 round 2 fused test seam only: the call's profile, injected space and nulls. */
   fusion?: { profile: string; rule: string; space: string | null; nulls: CallNulls; fallback: boolean; pieces_lead_only_content_changed: number };
+  /** CP-stm-114 lane test seam only: rows after the page that matched in a later passage (never page positions). */
+  lane?: { profile: string; s: number; theta: number | null; shown: boolean; max_coverage: number; nulls: CallNulls | null;
+    rows: { entry_id: string; lane_rank: number; final: number; z: number | null; cos_eff: number | null; piece_index: number | null; piece_count: number }[] };
 }
 
 /** Row shape for entry lookup */
@@ -535,7 +544,9 @@ export async function hybridSearch(
     if (uniform) tuningFor = () => ({ ...tuning, fusion: undefined });
     else {
       const pooled = callNulls(union, fusionX.profile.aggregation, fusionX.profile.referenceNull);
-      tuningFor = project => ({ ...tuning, fusion: { ...fusionX, vectors: fusionX.vectorsFor!(project.result_id), pooledNulls: pooled } });
+      const lanePooled = fusionX.lane ? callNulls(union, 'hp', fusionX.lane.profile.referenceNull) : undefined;
+      tuningFor = project => ({ ...tuning, fusion: { ...fusionX, vectors: fusionX.vectorsFor!(project.result_id), pooledNulls: pooled,
+        ...(lanePooled ? { lanePooledNulls: lanePooled } : {}) } });
     }
   }
   try { for (const [position, project] of scope.projects.entries()) {
@@ -1309,6 +1320,11 @@ async function b2Search(
       }
       const scored = all.filter(value => value.admitted).sort((a, b) => b.score.final - a.score.final || evidenceTie(a.row, b.row));
       const top = scored.slice(offset, offset + maxResults); // CP-stm-099: the page; only it is hydrated
+      // CP-stm-114 lane test seam: after this page; never a page row and never a row of an earlier page.
+      const lane = fusion?.lane && fusedInputs && fused
+        ? selectLane(fusion.lane, fusedInputs, fused.rows.map(r => r.admitted), new Set(scored.slice(0, offset + maxResults).map(v => v.index)),
+          (a, b) => evidenceTie(stored[a]!, stored[b]!), fusion.lanePooledNulls)
+        : null;
       // Page hydration by physical id, emitted in ranked order (narrow rows carry no body).
       const bodies = new Map<number, { title: string | null; content: string }>();
       if (replay) for (const { row } of top) bodies.set(row.id, { title: row.title, content: row.content });
@@ -1369,6 +1385,11 @@ async function b2Search(
         excluded_invalid_vector_count: input.include_archived ? 0 : null, gathering: { ...progress },
         ...(fused && fusion ? { fusion: { profile: fusion.profile.id, rule: fusion.profile.rule ?? 'fused', space: fusion.vectors?.space ?? null,
           nulls: fused.nulls, fallback: fused.fallback, pieces_lead_only_content_changed: contentChangedLeadOnly } } : {}),
+        ...(lane && fusion?.lane ? { lane: { profile: fusion.lane.profile.id, s: fusion.lane.s, theta: fusion.lane.theta, shown: lane.shown,
+          max_coverage: lane.maxCoverage, nulls: lane.scores?.nulls ?? null,
+          rows: lane.rows.map((i, k) => { const r = lane.scores!.rows[i]!;
+            return { entry_id: stored[i]!.entry_id, lane_rank: k + 1, final: r.final, z: r.meaningZ, cos_eff: r.cosEff,
+              piece_index: r.meaning.pieceIndex, piece_count: r.meaning.pieceCount }; }) } } : {}),
         candidates: all.map(value => {
           const { row, entry, cosine, keyword, trigger, ftsRank, vecRank, wordRank, covered: coveredValue, score, effConf, statusMult, typeBoost, admitted, index } = value;
           const f = fused?.rows[index];

@@ -149,3 +149,60 @@ export function scoreFusionCall(profile: FusionProfile, rows: readonly FusionRow
     }),
   };
 }
+
+/**
+ * CP-stm-114 test seam (never production until adopted): the late-passage lane, design section 3.2.
+ * Up to `s` rows, after the page, that are not on this or an earlier page, whose HP meaning winner is a later piece
+ * ('rest'), and whose meaning in lead units (cos_eff) reaches the space's admission constant. A row admitted only by a
+ * keyword or trigger hit is not a lane row: the lane's label says the entry matched in a later passage. Ordered by the
+ * lane profile's fused score (C-H: HP pieces with the hinge, at the page rule's lambda or a fixed lambda), then the
+ * caller's tie order. Conditional variant: shown only when the best word coverage among the page rule's admitted rows
+ * is below `theta` (theta 1: no admitted row reaches full coverage). Coverage of 1 is computed as a sum divided by
+ * itself, so it is exactly 1; the comparison keeps a 1e-9 margin all the same.
+ */
+export interface LaneConfig {
+  readonly profile: FusionProfile;
+  readonly s: number;
+  /** null: always-on. */
+  readonly theta: number | null;
+}
+
+export interface LaneSelection {
+  shown: boolean;
+  /** Best raw word coverage among the page rule's admitted rows (0 when none). */
+  maxCoverage: number;
+  /** Indices into the call's rows, in lane order. */
+  rows: number[];
+  /** The lane profile's scores over the call's rows (null when not shown). */
+  scores: FusionCallScore | null;
+}
+
+export function validateLaneConfig(c: LaneConfig): LaneConfig {
+  validateFusionProfile(c.profile);
+  if (c.profile.rule === 'b2c-map' || c.profile.aggregation !== 'hp') throw new Error('CP114: the lane orders by an HP fused profile');
+  if (c.s !== 1 && c.s !== 2) throw new Error('CP114: lane s must be 1 or 2');
+  if (c.theta !== null && !(Number.isFinite(c.theta) && c.theta > 0 && c.theta <= 1)) throw new Error('CP114: lane theta must be null or in (0, 1]');
+  return c;
+}
+
+export function selectLane(config: LaneConfig, rows: readonly FusionRowInput[], pageAdmitted: ArrayLike<boolean>,
+  excluded: ReadonlySet<number>, tie: (a: number, b: number) => number, pooled?: CallNulls): LaneSelection {
+  validateLaneConfig(config);
+  let maxCoverage = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const c = rows[i]!.coverage;
+    if (pageAdmitted[i] && c !== null && Number.isFinite(c) && c > maxCoverage) maxCoverage = c;
+  }
+  const shown = config.theta === null || maxCoverage < config.theta - 1e-9;
+  if (!shown) return { shown, maxCoverage, rows: [], scores: null };
+  const scores = scoreFusionCall(config.profile, rows, pooled);
+  if (scores.fallback) return { shown, maxCoverage, rows: [], scores };
+  const eligible: number[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    if (excluded.has(i)) continue;
+    const r = scores.rows[i]!;
+    if (r.meaning.source === 'rest' && r.cosEff !== null && r.cosEff >= config.profile.map.admission) eligible.push(i);
+  }
+  eligible.sort((a, b) => scores.rows[b]!.final - scores.rows[a]!.final || tie(a, b));
+  return { shown, maxCoverage, rows: eligible.slice(0, config.s), scores };
+}
