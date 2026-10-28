@@ -31,14 +31,15 @@ export interface DocumentTokenBudget {
 }
 
 const budgets = new Map<string, DocumentTokenBudget | null>();
+let injectedModelsRoot: string | null = null;
 
 /**
  * The budget for a provider's documents, or null when none applies (another model) or the tokenizer
  * cannot be read. Null never refuses anything: the drain's single-item retry still keeps it moving.
  * Loaded once per model root and process (about 0.7 MB of JSON).
  */
-export function documentTokenBudget(provider: { readonly modelId: string }, modelsRoot = resolveModelsRoot()):
-  DocumentTokenBudget | null {
+export function documentTokenBudget(provider: { readonly modelId: string },
+  modelsRoot = injectedModelsRoot ?? resolveModelsRoot()): DocumentTokenBudget | null {
   if (provider.modelId !== EMBEDDING_MODEL_ID) return null;
   const root = join(modelsRoot, ...EMBEDDING_MODEL_ID.split('/'));
   if (budgets.has(root)) return budgets.get(root)!;
@@ -58,5 +59,11 @@ export function documentTokenBudget(provider: { readonly modelId: string }, mode
   return budget;
 }
 
-/** Test seam: forget loaded budgets. */
-export function resetDocumentTokenBudgets(): void { budgets.clear(); }
+/**
+ * Test seam (CP-061 T-30: tests inject paths rather than mutate protected environment values): the models
+ * root the drains' budget reads, or null for `resolveModelsRoot()`. Forgets loaded budgets either way.
+ */
+export function useDocumentTokenBudgetRoot(modelsRoot: string | null): void {
+  injectedModelsRoot = modelsRoot;
+  budgets.clear();
+}

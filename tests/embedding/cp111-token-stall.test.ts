@@ -20,7 +20,7 @@ import { attachFileProducer, publishFileSourceReady, publishFileSourceScan } fro
 import { DEFAULT_FILE_AUTHORITY_PATTERNS, DEFAULT_FILE_CATEGORY_SUFFIXES } from '../../src/constants.js';
 import { backfillStateEntryEmbeddings } from '../../src/lifecycle/state-entry-backfill.js';
 import { embedPendingChunks } from '../../src/session/session-embeddings.js';
-import { documentTokenBudget, resetDocumentTokenBudgets } from '../../src/embedding/token-budget.js';
+import { documentTokenBudget, useDocumentTokenBudgetRoot } from '../../src/embedding/token-budget.js';
 import { unembeddableCounts } from '../../src/embedding/unembeddable.js';
 import { fileIndexStatus } from '../../src/read/file-index-status.js';
 import type { EmbeddingFailureClass } from '../../src/types.js';
@@ -28,6 +28,8 @@ import { BrokerEmbeddingProvider } from '../../src/embedding/broker/provider.js'
 import type { BrokerClient, CallAttribution } from '../../src/embedding/broker/client.js';
 
 const FIXTURE_CACHE = resolve(import.meta.dir, '../fixtures/token-budget');
+/** Injected, never set through XDG_CACHE_HOME (CP-061 T-30: tests use DI, not protected environment values). */
+const FIXTURE_MODELS = join(FIXTURE_CACHE, 'sams', 'models');
 const cjk = (n: number) => Array.from({ length: n }, (_, i) => String.fromCharCode(0x4e00 + (i % 3000))).join('');
 /** 2,043 UTF-16 units, 2,049 tokens: one over. */
 const DENSE = cjk(2043);
@@ -55,19 +57,16 @@ class NomicLike extends WriterProvider {
   }
 }
 
-let db: Database, dir: string, savedCache: string | undefined;
+let db: Database, dir: string;
 beforeEach(() => {
-  savedCache = process.env.XDG_CACHE_HOME;
-  process.env.XDG_CACHE_HOME = FIXTURE_CACHE;
-  resetDocumentTokenBudgets();
+  useDocumentTokenBudgetRoot(FIXTURE_MODELS);
   db = writerDb();
   dir = createIsolatedTestDir('cp111-token-stall-');
 });
 afterEach(() => {
   db.close();
   if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
-  if (savedCache === undefined) delete process.env.XDG_CACHE_HOME; else process.env.XDG_CACHE_HOME = savedCache;
-  resetDocumentTokenBudgets();
+  useDocumentTokenBudgetRoot(null);
 });
 
 /** A READY CP-111 source built through the real producer; every file is one span (no headings, ≤2,048 units). */
@@ -203,7 +202,7 @@ describe('CP-111 v0.5.1: entries and sessions refuse the same way', () => {
 
   test('another model is not budgeted here; an unreadable tokenizer refuses nothing', () => {
     expect(documentTokenBudget({ modelId: 'Qwen/Qwen3-Embedding-8B' })).toBeNull();
-    process.env.XDG_CACHE_HOME = join(FIXTURE_CACHE, 'absent'); resetDocumentTokenBudgets();
+    useDocumentTokenBudgetRoot(join(FIXTURE_CACHE, 'absent'));
     expect(documentTokenBudget({ modelId: 'nomic-ai/nomic-embed-text-v1.5' })).toBeNull();
   });
 });
