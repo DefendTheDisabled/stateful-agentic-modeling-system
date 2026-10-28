@@ -10,6 +10,12 @@ import { attachFileProducer, assertFileProducer, fileSourceState, failFileSource
 import { FILE_INDEX_LAYOUT_VERSION } from '../constants.js';
 
 const turn = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+/**
+ * CP-111 §11 item 6 (session 2 decision, 2026-10-28): the legacy-manifest loop also yields once this much time has
+ * passed since its last yield. One legacy removal on a database with vectors measured up to 0.3 s, and 64 of
+ * them between count-based yields held the event loop for 1.41 s on state-model's first open.
+ */
+const LEGACY_LOOP_YIELD_BUDGET_MS = 100;
 const errno = (error: unknown) => String((error as { code?: string }).code ?? 'enumeration_error');
 const beneath = (path: string, prefix: string) => prefix === '' || path === prefix || path.startsWith(`${prefix}/`);
 export interface FileSourcePlan {
@@ -27,7 +33,7 @@ export interface FileSourcePlan {
 /** Walk only metadata. All payload reads occur later through processFile's common guard. */
 export async function planFileSourceReconciliation(db: Database, projectPath: string, scope: FileScope,
   options: { signal?: AbortSignal; familyOps?: FileSourceFamilyOps; yieldTurn?: () => Promise<void>;
-    readDirectory?: (path: string) => Dirent[] } = {}): Promise<FileSourcePlan> {
+    readDirectory?: (path: string) => Dirent[]; /** Test seam: the legacy loop's clock. */ now?: () => number } = {}): Promise<FileSourcePlan> {
   const before = fileSourceState(db, { verifySpans: false });
   const producer = attachFileProducer(db, scope, { startup: true,
     repair: before.first_reconciled && before.state === 'pending' });
@@ -67,6 +73,8 @@ export async function planFileSourceReconciliation(db: Database, projectPath: st
   }
   const existing = fileRows<FileManifestSnapshot & { file_path: string }>(db, 'SELECT * FROM project_file_manifest ORDER BY file_path');
   const unresolvedFile = (path: string) => plan.unresolved.some(scope => beneath(path, scope.path));
+  const now = options.now ?? (() => performance.now());
+  let lastYield = now();
   for (const old of existing) {
     stopped(); const eligible = scope.classify(old.file_path);
     let unknown = unresolvedFile(old.file_path);
@@ -105,7 +113,7 @@ export async function planFileSourceReconciliation(db: Database, projectPath: st
           error, old.id, current.source_revision);
       });
     }
-    if (++units % 64 === 0) { await yieldTurn(); stopped(); }
+    if (++units % 64 === 0 || now() - lastYield >= LEGACY_LOOP_YIELD_BUDGET_MS) { await yieldTurn(); stopped(); lastYield = now(); }
   }
   for (const path of [...selected].sort()) {
     if (++units % 64 === 0) { await yieldTurn(); stopped(); }

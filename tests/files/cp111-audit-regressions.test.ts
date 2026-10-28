@@ -1,6 +1,6 @@
 import { test, expect, spyOn } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { applySchema } from '../../src/core/schema.js';
@@ -76,6 +76,23 @@ test('SH6: final selected-file planning yields, even without an existing manifes
     let yields = 0; await planFileSourceReconciliation(x.db, x.root, x.scope, { yieldTurn: async () => { yields++; } });
     expect(yields).toBeGreaterThan(0);
   } finally { x.db.close(); }
+});
+test('§11 item 6: the legacy-manifest loop yields on elapsed time, not only every 64 files', async () => {
+  // Ten legacy manifests whose files are gone: ten removals, far fewer than the 64-file count yield.
+  for (const slow of [true, false]) {
+    const x = fixture(); try {
+      for (let i = 0; i < 10; i++) { writeFileSync(join(x.root, `${i}.md`), 'text'); x.run(`${i}.md`); }
+      for (let i = 0; i < 10; i++) rmSync(join(x.root, `${i}.md`));
+      // A removal that takes 150 ms of the loop's clock (a large legacy file on a database with vectors), or none.
+      let clock = 0;
+      const familyOps: FileSourceFamilyOps = { remove() { if (slow) clock += 150; return { removed: 0, pending: false }; }, cleanup() { return { removed: 0, pending: false }; } };
+      let yields = 0;
+      const plan = await planFileSourceReconciliation(x.db, x.root, x.scope, { familyOps, now: () => clock, yieldTurn: async () => { yields++; } });
+      expect(plan.removed_from_index.manifests).toBe(10);
+      // Slow removals: a yield after each one (each passes the 100 ms budget). Fast ones (the confusable control): none.
+      expect([slow, yields]).toEqual([slow, slow ? 10 : 0]);
+    } finally { x.db.close(); }
+  }
 });
 test('SH7/8: cleanup diagnostic changes one JSON field, and normal pending has no access remedy', () => {
   const x = fixture(); try {
