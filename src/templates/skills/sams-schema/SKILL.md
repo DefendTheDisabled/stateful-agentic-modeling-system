@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-10-26T22:05-05:00 — Build N prompt finalisation: Rating Effects completed for carried and disputed ratings; session-scope sentence and ownership-count example corrected; earlier history is in Git.
+Edited by: Partner-Opus 2026-10-27T20:14-05:00 — CP-stm-109 text candidate; history and reasons are in Git.
 
 ## Purpose
 
@@ -610,9 +610,9 @@ sams_merge refuses sources with a future preserve_until or that are always-loade
 
 | Constant | Value | Purpose |
 |----------|-------|---------|
-| `ACTIVATION_THRESHOLD` | 0.65 | Minimum effective_activation |
+| `ACTIVATION_THRESHOLD` | 0.45 | Minimum effective_activation |
 | `ACTIVATION_KEYWORD_WINDOW` | 5 | Recent user messages for stimulus |
-| `NOVELTY_GATE_THRESHOLD` | 0.85 | Cosine threshold for redundancy suppression |
+| `NOVELTY_GATE_THRESHOLD` | 0.90 | Cosine threshold for redundancy suppression |
 
 ### Rating Effects
 

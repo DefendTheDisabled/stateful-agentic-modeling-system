@@ -296,10 +296,10 @@ describe('CP-stm-085 Stage 2: one session-start model curation method, called by
     expect(prose(skill)).not.toMatch(/\bB(?:7|16)\b/u);
     expect(prose(schema)).not.toMatch(/Stage[- ]?[12]\b|CP-084/u);
     expect(prose(text(join(STAGING_ROOT, 'installation.md')))).not.toMatch(/Stage[- ]?[12]\b/u);
-    expect(manager).toContain(
-      'Leave existing profile pins until the session-start selection that finds profiles by convention is deployed; afterwards convention selection needs no pin.',
-    );
-    expect(manager).toContain('Once that selection is deployed, unpin obsolete profiles or apply warranted ordinary retirement;');
+    // CP-stm-109 C1: convention selection ships in every build carrying this text, so item 5 states the deployed case only.
+    expect(manager).toContain('Session-start selection finds profiles by convention, so a profile needs no pin.');
+    expect(manager).toContain('Unpin obsolete profiles or apply warranted ordinary retirement;');
+    expect(manager).not.toContain('Leave existing profile pins until the session-start selection');
     expect(manager).toContain(
       'entry age, recent-change events and the meaningful-change test for critical notices on an entry a session was never told about do not treat it as change.',
     );
