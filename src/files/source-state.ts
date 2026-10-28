@@ -104,6 +104,11 @@ export function assertFileProducer(db: Database, token: FileProducerToken): void
  */
 export function attachFileProducer(db: Database, scope: FileScope, options: { startup?: boolean; repair?: boolean } = {}): FileProducerToken {
   if (!fileLayoutColumnsPresent(db)) throw new FileSourceStateError('source_schema_unavailable');
+  const attached = readFileSourceReceipt(db);
+  if (attached && attached.policy_fingerprint === scope.fingerprint && !options.repair
+    && ['ready', 'reconciling'].includes(attached.state)) return {
+      layout_version: attached.layout_version, layout_generation: attached.layout_generation,
+      scope_generation: attached.scope_generation, policy_fingerprint: attached.policy_fingerprint };
   return fileWrite(db, () => {
     const previous = readFileSourceReceipt(db);
     if (!previous && fileRow(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'")) {
@@ -216,7 +221,11 @@ export function publishFileSourceReady(db: Database, token: FileProducerToken): 
     if (previous!.sampled_at === null) return false;
     const cheap = fileSourceState(db, { verifySpans: false });
     if (!cheap.schema_available || cheap.pending_files! > 0) return false;
-    const view = fileSourceState(db);
+    // Exact source guards + the atomic producer certificate establish row validity.
+    // A publication needs a current manifest snapshot, not a full body-table scan
+    // while holding SQLite's write lock. Full span counts remain the default
+    // read-only check/status interface for the composed switch.
+    const view = cheap;
     if (!view.schema_available || view.pending_files! > 0) return false;
     // Invalid rows belonging to a recorded exception remain physically retained,
     // but no unconverted work may be called complete.

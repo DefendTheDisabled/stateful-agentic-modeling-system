@@ -197,7 +197,8 @@ export class FileWatcher {
       }
     }
 
-    if (!this.processing) void this.processPathsAsync(toProcess).then(() => this.pumpEmbeddings(toProcess.length));
+    if (!this.processing) void this.processPathsAsync(toProcess).then(() => this.pumpEmbeddings(toProcess.length))
+      .catch(error => samsDebug.warn('watcher', 'Background source batch deferred', { code: isSqliteBusy(error) ? 'SQLITE_BUSY' : 'source_batch_error' }));
     this.reconcileQuietDirectories(now);
 
   }

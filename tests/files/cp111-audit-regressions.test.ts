@@ -1,4 +1,4 @@
-import { test, expect } from 'bun:test';
+import { test, expect, spyOn } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -82,5 +82,17 @@ test('SH7/8: cleanup diagnostic changes one JSON field, and normal pending has n
     const before = readFileSourceReceipt(x.db)!; markFileVectorCleanup(x.db, true); const after = readFileSourceReceipt(x.db)!;
     expect(after.policy_fingerprint).toBe(before.policy_fingerprint); expect(after.layout_generation).toBe(before.layout_generation);
     expect(after.vector_cleanup_pending).toBeTrue(); expect(fileIndexStatus(x.db).switch_deferral).toBeUndefined();
+  } finally { x.db.close(); }
+});
+test('R1: unchanged startup takes no per-manifest or attach write locks', async () => {
+  const x = fixture(); try {
+    for (const name of ['a.md', 'b.md', 'c.md']) { writeFileSync(join(x.root, name), 'text'); x.run(name); }
+    publishFileSourceScan(x.db, x.token, { unresolved: [], excluded_files_observed: {}, pruned_dirs: {}, selected_files: 3 });
+    expect(publishFileSourceReady(x.db, x.token)).toBeTrue();
+    const spy = spyOn(x.db, 'transaction');
+    try {
+      const plan = await planFileSourceReconciliation(x.db, x.root, x.scope);
+      expect(plan.paths).toEqual([]); expect(spy).toHaveBeenCalledTimes(1); // scan receipt only
+    } finally { spy.mockRestore(); }
   } finally { x.db.close(); }
 });

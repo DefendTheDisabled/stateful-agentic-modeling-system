@@ -24,8 +24,7 @@ import { FileWatcher } from './watcher.js';
 import { backfillFileEmbeddings, cleanupFileSourceFamilies, type FileSourceFamilyOps } from './indexer.js';
 import { FileScope } from './scope.js';
 import { planFileSourceReconciliation } from './reconcile.js';
-import { publishFileSourceReady, readFileSourceReceipt } from './source-state.js';
-import { fileWrite } from './db.js';
+import { publishFileSourceReady, readFileSourceReceipt, fileSourceState } from './source-state.js';
 import { isSqliteBusy } from '../core/short-busy.js';
 
 export type FileIndexYieldPoint = 'after_scan' | 'after_watcher_start' | 'after_flush';
@@ -123,9 +122,10 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps, busyAttemp
         if (signal.aborted || initialising) return;
         try {
           const receipt = readFileSourceReceipt(db);
-          if (receipt?.state === 'reconciling') fileWrite(db, () => {
-            if (publishFileSourceReady(db, plan.producer)) cleanupFileSourceFamilies(db, deps.familyOps);
-          });
+          if (receipt?.state === 'reconciling' && fileSourceState(db, { verifySpans: false }).pending_files === 0) {
+            cleanupFileSourceFamilies(db, deps.familyOps);
+            publishFileSourceReady(db, plan.producer);
+          }
           else if (receipt?.vector_cleanup_pending) cleanupFileSourceFamilies(db, deps.familyOps);
         } catch (error) { if (!isSqliteBusy(error)) throw error; } // a later tick retries publication
       },
@@ -158,11 +158,8 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps, busyAttemp
     // (purged above), section re-chunks/removals from edited files, and re-chunks from
     // the startup flushPendingFiles() itself all orphan virtual vec_project_files rows
     // (no FK cascade). Unconditional: one cheap SELECT…NOT IN, returns 0 when clean.
-    const cleanup = fileWrite(db, () => {
-      const result = cleanupFileSourceFamilies(db, deps.familyOps);
-      if (!watcher!.policyMismatch) publishFileSourceReady(db, plan.producer);
-      return result;
-    });
+    const cleanup = cleanupFileSourceFamilies(db, deps.familyOps);
+    if (!watcher.policyMismatch && readFileSourceReceipt(db)?.state === 'reconciling') publishFileSourceReady(db, plan.producer);
     if (cleanup.removed > 0) {
       samsDebug.info('files', 'Startup vec0 orphan drain', { removed: cleanup.removed });
     }
@@ -184,8 +181,15 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps, busyAttemp
     }
     return 'completed';
   } catch (err) {
-    if (isSqliteBusy(err) && busyAttempt < 3 && !signal.aborted) {
-      setTimeout(() => { if (!signal.aborted) void runFileIndexStartup(deps, busyAttempt + 1); }, 250 * 2 ** busyAttempt);
+    if (isSqliteBusy(err) && !signal.aborted) {
+      // This is conditional retry of unfinished startup, not a periodic rescan
+      // after success. Persistent contention must not leave this window unwatched.
+      const cancel = () => clearTimeout(timer);
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', cancel);
+        if (!signal.aborted) void runFileIndexStartup(deps, busyAttempt + 1);
+      }, busyAttempt < 3 ? 250 * 2 ** busyAttempt : 30_000);
+      signal.addEventListener('abort', cancel, { once: true });
       return 'deferred_busy';
     }
     samsDebug.warn('plugin', 'File indexing init failed (non-fatal)', {

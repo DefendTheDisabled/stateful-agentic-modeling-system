@@ -81,13 +81,17 @@ export async function planFileSourceReconciliation(db: Database, projectPath: st
       plan.removed_from_index.manifests++; plan.removed_from_index.chunks += removed;
     } else {
       if (unknown) selected.add(old.file_path); // known manifests, not a count of unknown descendants
-      fileWrite(db, () => {
+      const parser = inferParserType(old.file_path, scope.config.file_index_code_extensions);
+      const category = assignFileCategory(old.file_path, scope.config.file_category_suffixes);
+      const authority = assignWriteAuthority(old.file_path, scope.config.file_authority_patterns);
+      const needsRestamp = unknown || old.scope_generation !== producer.scope_generation || old.parser_type !== parser
+        || old.file_category !== category || old.write_authority !== authority;
+      // Routine starts must not compete for the write lock once per unchanged file.
+      // A needed write still rechecks its captured revision under IMMEDIATE.
+      if (needsRestamp) fileWrite(db, () => {
         assertFileProducer(db, producer);
         const current = fileRow<FileManifestSnapshot>(db, 'SELECT * FROM project_file_manifest WHERE id=?', old.id);
         if (!current || current.source_revision !== old.source_revision) return;
-        const parser = inferParserType(old.file_path, scope.config.file_index_code_extensions);
-        const category = assignFileCategory(old.file_path, scope.config.file_category_suffixes);
-        const authority = assignWriteAuthority(old.file_path, scope.config.file_authority_patterns);
         const changed = current.scope_generation !== producer.scope_generation || current.parser_type !== parser
           || current.file_category !== category || current.write_authority !== authority;
         if (!changed && !unknown) return;
