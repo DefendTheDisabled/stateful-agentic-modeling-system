@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-10-26T22:05-05:00 — Build N prompt finalisation: Rating Effects completed for carried and disputed ratings; session-scope sentence and ownership-count example corrected; earlier history is in Git.
+Edited by: Assistant-Sonnet 2026-10-28T12:24-05:00 — CP-stm-111: file-index manifest/chunk reference and source-rebuild note; earlier history is in Git.
 
 ## Purpose
 
@@ -140,22 +140,31 @@ Key-value mirror of the complete resolved `SamsConfig`, regenerated (full-replac
 | Column | Notes |
 |--------|-------|
 | `file_path` | UNIQUE, relative to project root |
-| `file_hash` | SHA-256 content hash |
+| `file_hash` | SHA-256 of raw source bytes for the last committed partition; an uncommitted new/error manifest is not certified by this field |
 | `parser_type` | `markdown`, `typescript`, `python`, `plaintext` |
 | `file_category` | `project_file`, `todo_registry`, `roadmap`, `spec`, `config` |
 | `write_authority` | `user_authored` (agents CANNOT edit), `project` (normal), `sams_export` (SAMS-generated) |
-| `index_status` | `pending`, `indexed`, `dirty`, `error` |
+| `index_status` | `pending`, `indexed`, `dirty`, `error`; producer work state, not by itself validity of the last committed partition |
+| `layout_version` | 0 = uncertified/legacy; 2 = CP-stm-111 bounded exact-source layout |
+| `scope_generation` | Selection and category/authority certification under the current source receipt |
+| `source_revision` | Commit-time compare-and-set revision; no per-filesystem-event registration write |
+| `decode_lossy` | 0/1; whether invalid UTF-8 was replaced in the committed decoded text |
+| `error_message` | Existing nullable field; CP-stm-111 errors carry versioned kind/code/source-fingerprint JSON, never raw source text; old plain messages are unclassified |
+
+`project_meta.file_index_source_state` is derived structural reconciliation state, not config or a manual-rescan switch. Its layout generation changes for structural layout/policy/restore/downgrade reconciliation, not ordinary edits. Read `sams_status.file_index` for source exceptions and selection/layout separately from vector progress; its `vector_progress` field only points to `vector_provenance` for per-space file coverage. A valid last-committed partition can remain searchable during pending/error work; a qualified legacy view is allowed only before the first reconciliation. These facts add no raw-write or repair authority.
 
 ### `project_files` — File Chunks
 
 | Column | Notes |
 |--------|-------|
-| `file_id` | FK → project_file_manifest(id), CASCADE delete |
-| `section_key` | Stable section identifier (heading text, declaration name, `__paragraph_N`) |
-| `section_hash` | SHA-256 of full section (for incremental re-indexing) |
-| `chunk_content` | Chunk text for FTS5 and display |
-| `line_start` / `line_end` | Source file positions |
-| `embedding_status` | `pending`, `complete`, `failed` |
+| `file_id` | FK → project_file_manifest(id), CASCADE delete; stable file identity within this project database |
+| `section_key` | Tagged kind/full-label-hash/occurrence key; not vector identity |
+| `section_hash` | SHA-256 of the exact semantic section |
+| `chunk_content` | Exact decoded source slice for FTS5, embedding and display; at most 2,048 UTF-16 units in layout 2 |
+| `section_heading` | Bounded label, at most 512 UTF-16 units in layout 2; full heading text remains in source slices |
+| `source_start_utf16` / `source_end_utf16` | Half-open decoded-source offsets, excluding the encoding BOM; legacy rows have null offsets |
+| `line_start` / `line_end` | 1-based lines of that indexed source version, not proof the current file is unchanged |
+| `embedding_status` | `pending`, `in_progress`, `complete`, `failed`; per-space file vector coverage is in `vector_provenance`, not here |
 
 ### `session_message_embeddings` — Session Messages for Search
 

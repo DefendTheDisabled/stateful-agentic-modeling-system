@@ -4,7 +4,7 @@ description: "SAMS backup status, recovery procedures, and restores. Load when a
 ---
 
 # SAMS Backup & Recovery
-Edited by: Partner-Opus 2026-10-24T19:21-05:00 — Build N composition: CP-stm-086 B1 (after a restore, startup re-creates the session- and file-index tables before the migrations and rebuilds both indexes; an older backup with retained vector tables needs a window with sqlite-vec to start (B-F03)); CP-stm-092 P1 (the restore refuses while a window holds the database in WAL mode; -wal, -shm and -journal belong to the database; one rename; a sidecar after it fails the restore; close every window and start none); CP-stm-094 C and E (federation backups and restores use the one selected workspace (--federation-root); misplaced-backup inventory before relocation; the session ownership catalog is kept in backups).
+Edited by: Assistant-Sonnet 2026-10-28T12:24-05:00 — CP-stm-111: file-index manifest/chunk reference and source-rebuild note; earlier history is in Git.
 
 ## Purpose
 
@@ -16,7 +16,7 @@ On-demand reference for inspecting SAMS backup state and guiding users through d
 
 SAMS creates automated rotating full-snapshot backups of **irreplaceable SAMS-unique data** only:
 - State entries, metadata, scores, lineage, retrieval feedback, co-activation pairs
-- Session and file indexes are **excluded** — they are rebuilt from OpenCode's database and the project files. On the first start after a restore, SAMS re-creates their tables and rebuilds both in the background (CP-stm-086 B1)
+- Session and file source indexes are **excluded** and rebuild from OpenCode's database and the project files (CP-stm-086 B1). File source readiness resets after derived-table recreation; a previous first-reconciliation flag remains history, not permission to admit old-writer rows. CP-stm-111 re-establishes current scope/layout and reports source exceptions separately. File vector backfill runs only while the source is `ready`; pending source work and vector coverage are different progress measures. A ready-with-exceptions source is not complete source coverage. Inspect `sams_status.file_index` for the distinction.
 
 Backup files are **Brotli compressed** (`.db.br` extension) for efficient storage. A typical 24MB uncompressed backup compresses to ~1.3MB (95% reduction). Stored at `{project_root}/.state/backups/`.
 
