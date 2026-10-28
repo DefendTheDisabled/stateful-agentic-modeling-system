@@ -44,7 +44,7 @@ A director who supplies an entry's text has decided what it should say, so start
 
 | Tool | Purpose |
 |------|---------|
-| `sams_search` | Hybrid search (FTS5 + semantic). Query optional — omit query for metadata-only filtering via `type`, `actor_type`, `tags`, `confidence_min`, etc. |
+| `sams_search` | Hybrid search (FTS5 + semantic). Query optional — omit query for metadata-only filtering via `type`, `actor_type`, `tags`, `confidence_min`, etc. For a check that state already holds or lacks something, set `max_results` to 15: a needed entry can rank just past the tenth row. |
 | `sams_get_state` | Retrieve entries by ID. Use `include_history`, `include_lineage`, `include_related` for deep inspection. Large results arrive in parts, one per call, so request many or long entries about five per call (fewer with `include_history`), in several calls in one message. |
 | `sams_citers` | Cascade review's citer search: the current entries that cite given entries, or contain given phrases, with each match's text. |
 | `sams_status` | Read-only integrity, structural curation candidates and sampled session-start fit for this project or named registered projects; candidates are for review, not defects. |
