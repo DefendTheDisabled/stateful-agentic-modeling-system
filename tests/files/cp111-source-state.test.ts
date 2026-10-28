@@ -31,10 +31,10 @@ describe('CP111 structural source state (migration 19 after genuine 18)', () => 
     const db = new Database(':memory:'); try {
       const run = runMigrations(db);
       expect(run.success).toBeTrue(); expect(run.applied).toContain(2); expect(run.applied).toContain(18);
-      expect(run.applied.at(-1)).toBe(19);
+      expect(run.applied.indexOf(19)).toBeGreaterThan(run.applied.indexOf(18));
       expect(db.query<{ name: string }, []>('SELECT name FROM schema_migrations WHERE version=19').get()!.name)
         .toBe('cp111_file_layout_scope');
-      expect(db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM schema_migrations WHERE version>=20').get()!.n).toBe(0);
+      // CP113 now follows this migration; CP111's ordering/identity invariant does not forbid later slots.
     } finally { db.close(); }
   });
   test('DDL additive/idempotent and explicit predecessor refusal', () => {
@@ -52,7 +52,7 @@ describe('CP111 structural source state (migration 19 after genuine 18)', () => 
       foreign.exec("DELETE FROM schema_migrations WHERE version>=18; INSERT INTO schema_migrations(version,name) VALUES (18,'other_18')");
       expect(fileLayoutPredecessorConflict(foreign)).toContain('CP111_PREDECESSOR_MISSING_OR_FOREIGN');
       expect(runMigrations(skipped).success).toBeTrue();
-      skipped.exec("DELETE FROM schema_migrations WHERE version=19; INSERT INTO schema_migrations(version,name) VALUES (20,'cp108_vector_space_switch')");
+      skipped.exec("DELETE FROM schema_migrations WHERE version>=19; INSERT INTO schema_migrations(version,name) VALUES (20,'foreign_later_build')");
       const refused = runMigrations(skipped);
       expect(refused.success).toBeFalse(); expect(refused.error).toContain('CP111_MIGRATION_STAMP_MISSING');
     } finally { foreign.close(); skipped.close(); }

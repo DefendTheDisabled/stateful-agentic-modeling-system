@@ -4,7 +4,9 @@ import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createTestDb, seedProjectMeta } from '../fixtures/test-helpers.js';
+import { seedProjectMeta } from '../fixtures/test-helpers.js';
+import { initializeProjectDatabase } from '../../src/core/migrations.js';
+import { applyConnectionPragmas } from '../../src/core/database.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { createOpenCodeTools } from '../../src/plugin/tools.js';
 import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
@@ -29,7 +31,10 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) { try { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* supervisor retries owned roots */ } }
 });
 function fixture() {
-  const { db } = createTestDb(); open.push(db);
+  const db = new Database(':memory:'); open.push(db);
+  applyConnectionPragmas(db);
+  const { migrationResult } = initializeProjectDatabase(db);
+  expect(migrationResult.success).toBe(true);
   seedProjectMeta(db, 'cp113');
   db.query("INSERT INTO project_meta(key,value) VALUES('project_uuid',?)").run(UUID);
   initialiseFileSourceReadiness(db);
@@ -109,7 +114,7 @@ describe('CP113 wrappers', () => {
     const { db } = fixture(), raw = output(true);
     raw.sources = { mode: 'all', searched: [{ project: 'cp113', project_id: UUID, search: 'keyword', meaning: { status: 'skipped', reason: 'checking' } }],
       not_searched: [{ given: 'missing', reason: 'unavailable' }] };
-    raw.meaning_skipped = { reason: 'query_embedding_missed', detail: 'not_attempted' as never };
+    raw.meaning_skipped = { reason: 'query_embedding_missed' };
     observations.recordFileSearchObservation({ db, sessionDb: null, ownerProjectUuid: UUID, executorSessionId: null,
       executorMessageId: null, observedAgentId: null, surface: 'native' }, { args: { query: 'claim', cross_project: true },
       effectiveMaxResults: 8, result: raw, text: 'presented', errorCode: null, startedAtMs: Date.now(),
@@ -233,7 +238,11 @@ describe('CP113 retention', () => {
   });
 
   test('simple append timing on caller connection (diagnostic only; not a host-isolated latency gate)', () => {
-    const { db } = fixture();
+    const dir = createIsolatedTestDir('cp113-append'); dirs.push(dir);
+    const db = new Database(join(dir, 'sams.db')); open.push(db);
+    applyConnectionPragmas(db);
+    expect(initializeProjectDatabase(db).migrationResult.success).toBe(true);
+    seedProjectMeta(db, 'cp113-append');
     const record = { ownerProjectUuid: UUID, executorSessionId: null, executorMessageId: null, observedAgentId: null,
       startedAtMs: Date.now(), producedAtMs: Date.now(), payload: { surface: 'native', regime: {}, page: [], query: 'x'.repeat(2000) } };
     for (let i = 0; i < 20; i++) observations.appendFileSearchObservation(db, null, record);
@@ -243,7 +252,41 @@ describe('CP113 retention', () => {
       samples.push(performance.now() - t);
     }
     samples.sort((a, b) => a - b);
-    console.info('CP113 append timing (in-memory, shared host)', JSON.stringify({ n: samples.length,
+    console.info('CP113 append timing (file-backed WAL/NORMAL, shared host)', JSON.stringify({ n: samples.length,
       mean_ms: samples.reduce((a, b) => a + b, 0) / samples.length, p50_ms: samples[100], p95_ms: samples[190] }));
+  });
+
+  test('multiple batches preserve the newest-row floor and exact rollup/meta counts', async () => {
+    const { db } = fixture(); activeDays(db, 181, start); addCalls(db, 1705, start);
+    expect(await retainFileSearchObservations(db, undefined, undefined, now)).toBe(1205);
+    expect(events(db)).toHaveLength(500);
+    expect(db.query('SELECT SUM(calls) AS n FROM file_search_observation_days').get()).toEqual({ n: 1205 });
+    expect(db.query<any, []>('SELECT events,rows_removed FROM file_search_observation_meta').get()).toEqual({ events: 500, rows_removed: 1205 });
+  });
+
+  test('active-day cutoff retains age 179 and permits age 180, independent of calendar gaps', async () => {
+    const { db } = fixture(); activeDays(db, 180, start); addCalls(db, 501, start);
+    expect(await retainFileSearchObservations(db, undefined, undefined, now)).toBe(0);
+    db.query('INSERT INTO sessions(id,started_at) VALUES(?,?)').run('last', new Date(now).toISOString());
+    expect(await retainFileSearchObservations(db, undefined, undefined, now)).toBe(1);
+    expect(events(db)).toHaveLength(500);
+  });
+
+  test('busy caller connection loses one append without waiting or changing the configured timeout', () => {
+    const dir = createIsolatedTestDir('cp113-busy'); dirs.push(dir);
+    const db = new Database(join(dir, 'sams.db')); open.push(db); applyConnectionPragmas(db);
+    expect(initializeProjectDatabase(db).migrationResult.success).toBe(true);
+    seedProjectMeta(db, 'cp113-busy');
+    const holder = new Database(db.filename); open.push(holder); holder.exec('BEGIN IMMEDIATE');
+    const lost = observations.fileSearchObservationProcessCounters.lost, before = performance.now();
+    try {
+      expect(observations.appendFileSearchObservation(db, null, { ownerProjectUuid: UUID, executorSessionId: null,
+        executorMessageId: null, observedAgentId: null, startedAtMs: now, producedAtMs: now, payload: {} })).toBe(false);
+      expect(performance.now() - before).toBeLessThan(2000);
+      expect(observations.fileSearchObservationProcessCounters.lost).toBe(lost + 1);
+      expect(observations.fileSearchObservationProcessCounters.last_loss_code).toBe('SQLITE_BUSY');
+      expect(db.query('PRAGMA busy_timeout').get()).toEqual({ timeout: 5000 });
+      expect(events(db)).toHaveLength(0);
+    } finally { holder.exec('ROLLBACK'); }
   });
 });
