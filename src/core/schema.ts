@@ -1095,7 +1095,7 @@ export function applySchema(db: Database): void {
   applyInjectionLogCarrierSchema(db);
   // CP-stm-104: the same function migration 17 calls.
   applyHistoryWriteIdSchema(db);
-  // CP111: same additive source columns/guards as migration21; no source reads or model work.
+  // CP111: same additive source columns/guards as migration 19; no source reads or model work.
   applyFileLayoutSchema(db);
 }
 

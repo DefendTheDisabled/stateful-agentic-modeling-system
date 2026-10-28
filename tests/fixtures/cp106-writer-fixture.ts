@@ -132,18 +132,29 @@ export function seedFile(db: Database, text = 'file writer fixture'): number {
  * chunks (`fileSourceState().state === 'ready'`). {@link seedFile}'s SQL-written row is never claimed by it.
  */
 export function seedReadyFile(db: Database, text = 'file writer fixture'): number {
+  return seedReadyFiles(db, [text])[0]!;
+}
+/**
+ * One pending chunk per text, each its own file of one READY source, in order. Rows written by SQL beside them
+ * would not do: CP-111's source guards withhold readiness on any write outside the producer.
+ */
+export function seedReadyFiles(db: Database, texts: readonly string[]): number[] {
   const dir = createIsolatedTestDir('cp106-ready-file-');
   const scope = new FileScope({ file_category_suffixes: DEFAULT_FILE_CATEGORY_SUFFIXES,
     file_authority_patterns: DEFAULT_FILE_AUTHORITY_PATTERNS, file_index_code_extensions: [] });
   const producer = attachFileProducer(db, scope, { startup: true });
-  writeFileSync(join(dir, 'writer.md'), text);
-  const indexed = processFile(db, dir, 'writer.md', DEFAULT_FILE_CATEGORY_SUFFIXES, DEFAULT_FILE_AUTHORITY_PATTERNS, [], null,
-    { scope, producer });
-  if (indexed.outcome !== 'indexed') throw new Error(`fixture file not indexed: ${indexed.outcome}`);
+  const paths = texts.map((text, i) => {
+    const path = i === 0 ? 'writer.md' : `writer-${i}.md`;
+    writeFileSync(join(dir, path), text);
+    const indexed = processFile(db, dir, path, DEFAULT_FILE_CATEGORY_SUFFIXES, DEFAULT_FILE_AUTHORITY_PATTERNS, [], null,
+      { scope, producer });
+    if (indexed.outcome !== 'indexed') throw new Error(`fixture file not indexed: ${indexed.outcome}`);
+    return path;
+  });
   publishFileSourceScan(db, producer, { unresolved: [], excluded_files_observed: {}, pruned_dirs: {} });
   if (!publishFileSourceReady(db, producer)) throw new Error('fixture file source not ready');
-  return db.query<{ id: number }, []>(`SELECT f.id FROM project_files f JOIN project_file_manifest m ON m.id=f.file_id
-    WHERE m.file_path='writer.md'`).get()!.id;
+  return paths.map(path => db.query<{ id: number }, [string]>(`SELECT f.id FROM project_files f
+    JOIN project_file_manifest m ON m.id=f.file_id WHERE m.file_path=?`).get(path)!.id);
 }
 export function seedSession(db: Database, text = 'session writer fixture', message = 0, session = 'ses_cp106'): number {
   const id = db.query<{ id: number }, [string, number, string]>(`INSERT INTO session_message_embeddings

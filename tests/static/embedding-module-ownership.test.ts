@@ -522,8 +522,12 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // Re-pinned by CP-stm-106 G1 (U7 Full, sub-class static): migration 18 `cp106_vector_provenance` (CP-106 §2.4.2),
     // declared by named constant from schema.ts like 16-17, and runMigrations' slot/predecessor guard
     // (vectorProvenanceSlotConflict) before any pending migration. Previous pin 0a2c29ed..
+    // Re-pinned by CP-stm-111 (branch Full, 2026-10-28): migration 19 `cp111_file_layout_scope` (ISC 12723 registry),
+    // declared by named constant from file-layout-schema.ts, its apply re-checking predecessor 18; runMigrations'
+    // slot/predecessor guard (fileLayoutSlotConflict) before any pending migration; migration 2's copy names its
+    // historical columns so a restored current table with 19's additive columns still copies. Previous pin 9cf8f1a0..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('9cf8f1a0de3ef57d47326ae1b90aa6014318bfd9f269a0f396a21e7850bc19d5');
+      .toBe('9ad3b33b4df44611dacdf9d61a904a6df09ab6bd1f306aa164c6e78d32174717');
     // NOTE ON WHAT THIS REGEX CAN AND CANNOT SEE — recorded because the arm's title is now
     // narrower than it sounds. `/version:\s*(\d+)/` matches NUMERIC LITERALS only. Both
     // CP-068 and CP-063 declare their slots as named constants (`version:
@@ -582,8 +586,14 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // migration 18's DDL (COVERAGE_LOG_DDL, interpolated from vector-coverage.ts) and installProvenanceTriggers also
     // installs its 21 vcl_* triggers. Their definitions live in vector-coverage.ts, outside this pin; the stored table
     // and triggers are pinned at run time by tests/read/cp106-coverage-memo.test.ts 'V-21 companion'. Previous pin d64df8a6..
+    // Re-pinned by CP-stm-111 (branch Full, 2026-10-28): CORE_DDL's project_files takes the AUTOINCREMENT key itself;
+    // applySchema applies migration 19's additive file-layout columns and guards (applyFileLayoutSchema, defined in
+    // file-layout-schema.ts) and installFileKeywordTriggers; B1 refuses a foreign slot-19 stamp like 16-18, and
+    // re-applies the layout and withholds file-source readiness when it re-creates or finds a stripped file layout.
+    // schema.ts declares no new table; 19's additive columns, two indexes and four cp111_* guard triggers are
+    // declared in file-layout-schema.ts under CP-111's authority. Previous pin 52dc052b..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('52dc052b68f5d4c822c05fcdb932cbb87a209ba4adff542ff23fe97817533a62');
+      .toBe('15280910b212c5bfee0ad9d1fe59d3eec8e48117cfab8830e56277653fc8f6fe');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {
