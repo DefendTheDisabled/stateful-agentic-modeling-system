@@ -26,6 +26,15 @@ describe('CP-stm-115 L0: provenance comments stay in the files and are not sent'
     expect(stripLeadingComment('## A\n<!-- not leading -->\n')).toBe('## A\n<!-- not leading -->\n');
     expect(stripLeadingComment('<!-- unterminated\n## A')).toBe('<!-- unterminated\n## A');
     expect(stripLeadingComment('text <!-- inline -->\n')).toBe('text <!-- inline -->\n');
+    // Audit A1: the comment ends at its first terminator; text after it on the same line, and a later
+    // comment, are never removed.
+    expect(stripLeadingComment('<!-- h --># MUST_KEEP\n<!-- later -->\n# Tail')).toBe('<!-- h --># MUST_KEEP\n<!-- later -->\n# Tail');
+    expect(stripLeadingComment('<!-- h -->  \t\n# A')).toBe('# A');
+    // Conservative edges stay unchanged: BOM, leading whitespace, empty input, a comment with no line break.
+    expect(stripLeadingComment('\uFEFF<!-- h -->\n# A')).toBe('\uFEFF<!-- h -->\n# A');
+    expect(stripLeadingComment(' <!-- h -->\n# A')).toBe(' <!-- h -->\n# A');
+    expect(stripLeadingComment('')).toBe('');
+    expect(stripLeadingComment('<!-- h -->')).toBe('<!-- h -->');
   });
 
   test('each layer file still opens with its comment; the loaded text does not', () => {

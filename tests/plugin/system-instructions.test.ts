@@ -251,6 +251,15 @@ describe('determineAgentLayers', () => {
       expect(result).toEqual({ excluded: false, base: true, stateUpdate: false, setupPrompt: false, onboarding: false });
     });
 
+    test('name variants are excluded where an ordinary agent does get stateUpdate (audit A2)', () => {
+      // Under "all" an ordinary agent receives the layer, so only state-manager handling can explain false.
+      const config: StateUpdateAgentsConfig = { kind: 'all' };
+      expect(determineAgentLayers('ordinary-agent', config, defaultExcluded)).toMatchObject({ excluded: false, stateUpdate: true });
+      for (const name of ['state_manager', 'State-Manager', 'STATE_MANAGER']) {
+        expect(determineAgentLayers(name, config, defaultExcluded)).toMatchObject({ excluded: false, base: true, stateUpdate: false });
+      }
+    });
+
     test('state-manager gets neither stateUpdate nor the setup prompt with unconfigured', () => {
       const config: StateUpdateAgentsConfig = { kind: 'unconfigured' };
       const result = determineAgentLayers('state-manager', config, defaultExcluded);

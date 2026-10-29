@@ -35,12 +35,16 @@ const promptCache = new Map<string, string>();
 /**
  * CP-stm-115: a prompt file may begin with an HTML comment holding its provenance
  * (`<!-- Edited by: … -->`). The comment stays in the file for Git and ACF provenance;
- * models are not sent it. Only a comment that opens the file is removed, with the line
- * break that ends it; every other byte is returned unchanged.
+ * models are not sent it. Only a comment that opens the file and ends its own line is
+ * removed, with that line break; otherwise the text is returned unchanged. The comment
+ * ends at its first `-->` (audit A1: a pattern search could run on to a later comment).
  */
 export function stripLeadingComment(text: string): string {
-  const match = /^<!--[\s\S]*?-->[ \t]*\r?\n/.exec(text);
-  return match ? text.slice(match[0].length) : text;
+  if (!text.startsWith('<!--')) return text;
+  const end = text.indexOf('-->', 4);
+  if (end < 0) return text;
+  const lineEnd = /^[ \t]*\r?\n/.exec(text.slice(end + 3));
+  return lineEnd ? text.slice(end + 3 + lineEnd[0].length) : text;
 }
 
 /**
