@@ -62,6 +62,7 @@ import {
   owlEntryModel, owlExactGroup, owlExactNeedle, owlEntryIdOrder, owlIdf, owlLaneSize, owlLaneSpan, owlNulls, owlQueryTerms, owlScoreCall,
   owlWindowSpan, OwlWindowCache, validateOwlParams, type OwlCallResult, type OwlEntryModel, type OwlEntryText, type OwlParams, type OwlRowInput,
 } from './search-owl.js';
+import { OWL_CORPUS, OwlCorpusCall, owlCorpusEnsure } from './search-owl-corpus.js';
 import { callNulls, type CallNulls, type NullRow } from './search-meaning.js';
 import { coverage as coverageOf, queryTerms } from './search-coverage.js';
 import type { Idf } from './search-coverage.js';
@@ -575,6 +576,7 @@ export async function hybridSearch(
   const fusionX = queryMode && tuning?.fusion?.vectorsFor ? tuning.fusion : undefined;
   const held = new Map<string, { db: Database; usable: boolean }>();
   let tuningFor: (project: (typeof scope.projects)[number]) => Partial<SearchTuning> | undefined = () => tuning;
+  let xt = OWL_PROFILE.on ? performance.now() : 0;
   if (fusionX) {
     const union: NullRow[] = [];
     let uniform = false;
@@ -605,6 +607,7 @@ export async function hybridSearch(
   const owlX = queryMode && tuning?.owl?.vectorsFor ? tuning.owl : undefined;
   const owlParts = new Map<string, OwlSinkOut>();
   let owlExactMode: 'exact' | 'ordinary' | undefined;
+  if (OWL_PROFILE.on) xt = owlLap('x.fusion_p1', xt);
   if (owlX) {
     const union: NullRow[] = [];
     let n = 0, matches = 0;
@@ -620,7 +623,7 @@ export async function hybridSearch(
       }
       try {
         const p1 = collectOwlPhase1(target, { ...input, max_results: offset + maxResults, offset: 0 }, tuning, federationDb,
-          uniform ? undefined : owlX.vectorsFor!(project.result_id));
+          uniform ? undefined : owlX.vectorsFor!(project.result_id), project.home ? (sessionContext?.project_id ?? 'local') : project.id);
         for (const row of p1.rows) union.push(row);
         n += p1.n; matches += p1.exactMatches;
       } catch { /* phase 2's own search classifies the project's failure */ }
@@ -631,6 +634,7 @@ export async function hybridSearch(
     tuningFor = project => ({ ...tuning, owl: { ...owlX, vectorsFor: undefined, vectors: uniform ? undefined : owlX.vectorsFor!(project.result_id),
       meaning: uniform ? false : owlX.meaning, pooled, sink: (out: OwlSinkOut) => { owlParts.set(project.result_id, out); } } });
   }
+  if (OWL_PROFILE.on) xt = owlLap('x.owl_p1', xt);
   try { for (const [position, project] of scope.projects.entries()) {
     let remote: Database | undefined;
     const projectTuning = tuningFor(project);
@@ -679,6 +683,7 @@ export async function hybridSearch(
       samsDebug.warn('search', 'Project search failed', { projectId: project.id, error: error instanceof Error ? error.message : String(error) });
     } finally { remote?.close(); }
   } } finally { for (const kept of held.values()) kept.db.close(); }
+  if (OWL_PROFILE.on) xt = owlLap('x.p2', xt);
   if (owlX && owlExactMode === 'exact') candidates.sort((a, b) => (b.row.score! - a.row.score!) || owlEntryIdOrder(a.row.entry_id, b.row.entry_id));
   else if (scope.mode !== 'local') candidates.sort((a, b) => queryMode
     ? (b.row.score! - a.row.score!) || (a.position - b.position) || (a.order - b.order)
@@ -700,6 +705,7 @@ export async function hybridSearch(
       lane: pool.slice(0, s), lane_size: s, N: first.N, nulls: first.nulls,
       counts: { projects: Object.fromEntries([...owlParts].map(([id, part]) => [id, part.counts])), lane_pool: pool.length } });
   }
+  if (OWL_PROFILE.on) owlLap('x.merge', xt);
   if (delivery && homeDelivery) for (const row of results) {
     const state = homeDelivery.get(row.entry_id);
     if (state) delivery.set(row.entry_id, state);
@@ -1263,6 +1269,16 @@ export function collectFusionNullInputs(db: Database, input: SearchInput, tuning
 }
 
 // ---------- CP-stm-114 OWL test seam helpers ----------
+/**
+ * CP-114 build-stage component profiler (test seam only; off unless a harness sets `on`): milliseconds accumulated per
+ * named component across calls. It never changes a computation; when off, each mark is one boolean test.
+ */
+export const OWL_PROFILE: { on: boolean; ms: Record<string, number> } = { on: false, ms: {} };
+function owlLap(name: string, since: number): number {
+  const t = performance.now();
+  OWL_PROFILE.ms[name] = (OWL_PROFILE.ms[name] ?? 0) + (t - since);
+  return t;
+}
 /** The process's window cache (3.10): keyed by database identity, entry_id, version and header hash. */
 export const OWL_CACHE = new OwlWindowCache();
 const owlDbKeys = new WeakMap<Database, string>();
@@ -1320,22 +1336,30 @@ function owlTextsById(db: Database, ids: readonly number[]): { id: number; text:
  * the pooled N, and its exact-route match count when the query is covered (eligibility, filters and replay as phase 2).
  */
 export function collectOwlPhase1(db: Database, input: SearchInput, tuning: Partial<SearchTuning> | undefined,
-  federationDb: Database | null | undefined, vectors: FusionTestVectors | undefined): { rows: NullRow[]; n: number; exactMatches: number } {
+  federationDb: Database | null | undefined, vectors: FusionTestVectors | undefined, projectId = 'local'): { rows: NullRow[]; n: number; exactMatches: number } {
+  if (tuning?.owl) owlCorpusEnsure(db);
   return withSearchReadSnapshot(db, () => {
+    let pt = OWL_PROFILE.on ? performance.now() : 0;
     const replay = createSearchReplay(db, tuning, federationDb);
     const filter = entryFilterSql(input, replay);
     const stored = replay
       ? db.query<EntryRow, (string | number)[]>(`SELECT se.* FROM state_entries se WHERE ${filter.predicates}`).all(...filter.params).filter(row => passesFilters(row, input, replay))
       : db.query<EntryRow, (string | number)[]>(`SELECT ${B2_NARROW_COLUMNS} FROM state_entries se WHERE ${filter.predicates}`).all(...filter.params).filter(row => passesFilters(row, input));
+    if (OWL_PROFILE.on) pt = owlLap('p1.select', pt);
     const leads = vectors?.leadCosines(stored), pieces = vectors?.pieceCosines(stored);
     const rows = stored.map(row => ({ leadCosine: leads?.get(row.id) ?? null,
       pieceCosines: replay?.contentChanged.has(row.entry_id) ? null : (pieces?.get(row.id) ?? null) }));
+    if (OWL_PROFILE.on) pt = owlLap('p1.vec', pt);
     const needle = tuning?.owl?.params.switches.exactRoute && input.query ? owlExactNeedle(input.query) : null;
     let exactMatches = 0;
     if (needle) {
-      const applied = stored.map(row => projectedEntry(row, replay));
-      for (const t of owlTextsFor(db, stored, applied)) if (owlExactGroup(needle.re, t.text) > 0) exactMatches++;
+      // R2b: non-replay texts come from the corpus cache (same texts as owlTextsFor; phase 2 gives the same fallback name)
+      const texts = !replay && OWL_CORPUS.mode !== 'off'
+        ? new OwlCorpusCall(db, owlDbKey(db), (text, version) => owlModel(owlDbKey(db), owlProjectName(db, projectId), text, version)).rows(stored)
+        : owlTextsFor(db, stored, stored.map(row => projectedEntry(row, replay)));
+      for (const t of texts) if (owlExactGroup(needle.re, t.text, needle.quick) > 0) exactMatches++;
     }
+    if (OWL_PROFILE.on) owlLap('p1.exact', pt);
     return { rows, n: stored.length, exactMatches };
   });
 }
@@ -1389,8 +1413,10 @@ async function b2Search(
 
   type Evaluated = { output: SearchOutput; trace?: SearchTrace; delivery: Map<string, DeliveredEntryState>; observation: SearchTargetObservation };
   let evaluated: Evaluated;
+  if (tuning?.owl) owlCorpusEnsure(db); // CP-114 R2b: before the read snapshot (TEMP objects only)
   try {
     evaluated = withSearchReadSnapshot(db, (): Evaluated => {
+      let pt = OWL_PROFILE.on ? performance.now() : 0;
       if (queryEmbedding) {
         const verdict = searchMeaningVerdict(db, 'vec_state_entries', queryResult.space, queryEmbedding.length, vecAvailable);
         if (verdict.meaning_skipped) queryResult.meaning_skipped = verdict.meaning_skipped;
@@ -1444,8 +1470,11 @@ async function b2Search(
           }
         };
       }
+      if (OWL_PROFILE.on) pt = owlLap('b2c.select', pt);
       const evidence = gatherCompleteEvidence(db, applied, filter, sanitized, queryEmbedding, profile, progress, queryResult.space);
+      if (OWL_PROFILE.on) pt = owlLap('b2c.evidence', pt);
       const { result: covered, store } = coverageFor();
+      if (OWL_PROFILE.on) pt = owlLap('b2c.coverage', pt);
       progress.idf_population = covered.idfPopulation;
       // Principal's v0.5.2 ruling: coverage is its OWN signal, including non-FTS rows and rows
       // subsequently rejected by admission. Coverage NEVER supplies an admission leg.
@@ -1475,28 +1504,39 @@ async function b2Search(
         fused = scoreFusionCall(fusion.profile, fusedInputs, fusion.pooledNulls);
         if (fusion.vectors) progress.meaning = stored.length ? 'complete' : 'empty_population';
       }
+      if (OWL_PROFILE.on) pt = owlLap('b2c.fusion', pt);
       // CP-stm-114 OWL test seam: windows, page score, exact route and holder lane over the call's eligible population.
       const owl = tuning?.owl;
       let owlRes: OwlCallResult | null = null, owlInputs: OwlRowInput[] | null = null, owlMeaning = false, owlPopN = 0, owlTerms: string[] = [];
       const owlAdmitted = owl ? new Uint8Array(stored.length) : null;
       if (owl) {
         const project = owlProjectName(db, projectId), dbKey = owlDbKey(db);
-        const texts = owlTextsFor(db, stored, applied);
-        const models = texts.map(t => owlModel(dbKey, project, t.text, t.version));
-        let popModels: OwlEntryModel[];
-        if ((owl.params.idfScope ?? 'population') === 'eligible') popModels = models;
-        else if (owlPopRows) popModels = owlPopRows.map(r => owlModel(dbKey, project, owlTextOf(r, r, r.title, r.compact_summary ?? null, r.content), (r as unknown as { version: number }).version));
-        else {
-          const byId = new Map<number, OwlEntryModel>(stored.map((r, i) => [r.id, models[i]!]));
-          for (const t of owlTextsById(db, owlPopIds!.filter(id => !byId.has(id)))) byId.set(t.id, owlModel(dbKey, project, t.text, t.version));
-          popModels = owlPopIds!.map(id => { const m = byId.get(id); if (!m) throw new Error(`CP114 OWL: population row ${id} unreadable`); return m; });
-        }
-        owlPopN = popModels.length;
+        // CP-114 R2b: outside replay the corpus cache supplies texts, models and the population's frequencies (computation only)
+        const corpus = !replay && OWL_CORPUS.mode !== 'off' ? new OwlCorpusCall(db, dbKey, (text, version) => owlModel(dbKey, project, text, version)) : null;
+        let texts: { text: OwlEntryText }[], models: OwlEntryModel[];
+        if (corpus) { const got = corpus.rows(stored); texts = got; models = got.map(r => r.model); }
+        else { const read = owlTextsFor(db, stored, applied); texts = read; models = read.map(t => owlModel(dbKey, project, t.text, t.version)); }
+        if (OWL_PROFILE.on) pt = owlLap('owl.texts', pt);
         owlTerms = owlQueryTerms(query, owl.params.switches.idTokens);
-        const idf = owlIdf(owlTerms, popModels);
+        let idf: Idf;
+        if ((owl.params.idfScope ?? 'population') === 'eligible') { idf = owlIdf(owlTerms, models); owlPopN = models.length; }
+        else if (corpus) { idf = corpus.idf(owlTerms, owlPopIds!); owlPopN = owlPopIds!.length; }
+        else {
+          let popModels: OwlEntryModel[];
+          if (owlPopRows) popModels = owlPopRows.map(r => owlModel(dbKey, project, owlTextOf(r, r, r.title, r.compact_summary ?? null, r.content), (r as unknown as { version: number }).version));
+          else {
+            const byId = new Map<number, OwlEntryModel>(stored.map((r, i) => [r.id, models[i]!]));
+            for (const t of owlTextsById(db, owlPopIds!.filter(id => !byId.has(id)))) byId.set(t.id, owlModel(dbKey, project, t.text, t.version));
+            popModels = owlPopIds!.map(id => { const m = byId.get(id); if (!m) throw new Error(`CP114 OWL: population row ${id} unreadable`); return m; });
+          }
+          idf = owlIdf(owlTerms, popModels); owlPopN = popModels.length;
+        }
+        if (OWL_PROFILE.on) pt = owlLap('owl.idf', pt);
         owlMeaning = owl.meaning ?? (owl.vectors ? true : queryEmbedding !== null);
         const leads = owlMeaning ? (owl.vectors ? owl.vectors.leadCosines(stored) : evidence.cosines) : null;
+        if (OWL_PROFILE.on) pt = owlLap('owl.vec_lead', pt);
         const pieces = owlMeaning && owl.vectors ? owl.vectors.pieceCosines(stored) : null;
+        if (OWL_PROFILE.on) pt = owlLap('owl.vec_pieces', pt);
         owlInputs = stored.map((row, index) => {
           const entry = applied[index]!;
           let pc = pieces?.get(row.id) ?? null;
@@ -1506,10 +1546,13 @@ async function b2Search(
             keyword: evidence.physicalWord.has(row.id), trigger: hasTriggerMatch(entry.triggers, query) };
         });
         const cross = !!owl.pooled;
+        if (OWL_PROFILE.on) pt = owlLap('owl.inputs', pt);
         owlRes = owlScoreCall({ params: owl.params, query, rows: owlInputs, idf, nulls: owl.pooled?.nulls, N: owl.pooled?.N, meaning: owlMeaning,
-          exactMode: owl.pooled?.exactMode, pageEnd: cross ? 0 : offset + maxResults, laneSize: cross ? 0 : owlLaneSize(maxResults), tie: evidenceTie });
+          exactMode: owl.pooled?.exactMode, pageEnd: cross ? 0 : offset + maxResults, laneSize: cross ? 0 : owlLaneSize(maxResults), tie: evidenceTie,
+          ...(OWL_PROFILE.on ? { lap: (name: string) => { pt = owlLap(`owl.${name}`, pt); } } : {}) });
         for (const i of owlRes.order) owlAdmitted![i] = 1;
         if (owl.vectors) progress.meaning = stored.length ? 'complete' : 'empty_population';
+        if (OWL_PROFILE.on) pt = owlLap('owl.score.tail', pt);
       }
       type Candidate = ReturnType<typeof candidate>;
       const all: Candidate[] = [];
@@ -1521,6 +1564,7 @@ async function b2Search(
           : fused ? fused.rows[index]!.admitted : (cosine !== null && cosine >= RELEVANCE_GATEKEEPER_THRESHOLD) || keyword || trigger;
         if (admitted || traced) all.push(candidate(row, entry, cosine, keyword, trigger, admitted, index));
       }
+      if (OWL_PROFILE.on) pt = owlLap('b2c.candidates', pt);
       function candidate(row: EntryRow, entry: EntryRow, cosine: number | null, keyword: boolean, trigger: boolean, admitted: boolean, index: number) {
         const ftsRank = evidence.ftsRanks.get(row.id) ?? null, vecRank = evidence.vecRanks.get(row.id) ?? null;
         const coveredValue = covered.coverage.get(row.id) ?? null;
@@ -1543,6 +1587,7 @@ async function b2Search(
         ? selectLane(fusion.lane, fusedInputs, fused.rows.map(r => r.admitted), new Set(scored.slice(0, offset + maxResults).map(v => v.index)),
           (a, b) => evidenceTie(stored[a]!, stored[b]!), fusion.lanePooledNulls)
         : null;
+      if (OWL_PROFILE.on) pt = owlLap('b2c.order', pt);
       // CP-stm-114 OWL outputs: page windows (3.6) and lane rows (single project: the lane; cross-project: all holders).
       let owlOut: OwlSinkOut | null = null;
       if (owl && owlRes && owlInputs) {
@@ -1561,6 +1606,7 @@ async function b2Search(
           counts: { ...R.counts, replay_lead_only: contentChangedLeadOnly, idf_population: owlPopN } };
         owl.sink?.(owlOut);
       }
+      if (OWL_PROFILE.on) pt = owlLap('owl.out', pt);
       // Page hydration by physical id, emitted in ranked order (narrow rows carry no body).
       const bodies = new Map<number, { title: string | null; content: string }>();
       if (replay) for (const { row } of top) bodies.set(row.id, { title: row.title, content: row.content });
@@ -1601,6 +1647,7 @@ async function b2Search(
         // A1: the stored row's labels, appended after every other key.
         return withResultLabels(result, row.epistemic_status, row.invalid_at, row.injection_priority);
       });
+      if (OWL_PROFILE.on) pt = owlLap('b2c.page', pt);
       progress.complete = progress.meaning === 'complete' || progress.meaning === 'empty_population' || progress.meaning === 'no_vectors';
       if (!progress.complete) progress.degraded_reason = `meaning: ${progress.meaning}`;
       const output: SearchOutput = { results, total_matches: scored.length, ...queryLossFields(queryResult) };

@@ -225,9 +225,53 @@ export function owlIdf(terms: readonly string[], population: readonly OwlEntryMo
 export type OwlWindowKind = 'head' | 'single' | 'pair' | 'whole';
 export interface OwlCoverage { cov: number; kind: OwlWindowKind; /** starting piece (single/pair); -1 for head/whole */ piece: number }
 
+// R2b computation-only revision (Partner-Opus ses_e7a594437ffeiC1kFZoLCdRpBF 2026-10-29): owlCoverage visits only the query
+// terms present in the entry's whole set. Header, head and every piece are subsets of `whole`, so an absent term adds nothing
+// to any window; the present terms are summed in the same ascending index order, so every sum, comparison and result is the
+// one the full loop gives. Reused scratch (JX: present-term indices; PM: piece masks) replaces per-row allocation.
+let JX = new Int32Array(64), PM = new Int32Array(64);
+/** Present-term count left by the last owlCoverage call (-1: not computed); read by owlScoreRow for header admission. */
+let JN = -1;
+const J_MAX = 30;
+
 /** Max window coverage and the window that supplied it (3.1). */
 export function owlCoverage(m: OwlEntryModel, terms: readonly string[], w: Float64Array, den: number, sw: OwlSwitches): OwlCoverage {
+  JN = -1;
   if (den <= 0) return { cov: 0, kind: sw.windows ? 'head' : 'whole', piece: -1 };
+  const nT = terms.length;
+  if (!sw.windows) return owlCoverageFull(m, terms, w, den, sw);
+  if (JX.length < nT) JX = new Int32Array(nT);
+  let nJ = 0;
+  for (let i = 0; i < nT; i++) if (m.whole.has(terms[i]!)) JX[nJ++] = i;
+  if (nJ > J_MAX) return owlCoverageFull(m, terms, w, den, sw);
+  JN = nJ;
+  if (nJ === 0) return { cov: 0 / den, kind: 'head', piece: -1 };
+  let hMask = 0, num = 0;
+  for (let j = 0; j < nJ; j++) {
+    const i = JX[j]!, t = terms[i]!, inH = m.header.has(t);
+    if (inH) hMask |= 1 << j;
+    if (inH || m.head.has(t)) num += w[i]!;
+  }
+  let cov = num / den, kind: OwlWindowKind = 'head', piece = -1;
+  const n = m.pieces.length;
+  if (!m.long || n < 2) return { cov, kind, piece };
+  if (PM.length < n) PM = new Int32Array(n);
+  for (let k = 0; k < n; k++) {
+    const p = m.pieces[k]!;
+    let mk = 0;
+    for (let j = 0; j < nJ; j++) if (p.has(terms[JX[j]!]!)) mk |= 1 << j;
+    PM[k] = mk;
+  }
+  const sumOf = (mask: number) => { let s = 0; for (let j = 0; j < nJ; j++) if ((mask >>> j) & 1) s += w[JX[j]!]!; return s; };
+  for (let k = 0; k < n; k++) {
+    if (k >= 1) { const c = sumOf(hMask | PM[k]!) / den; if (c > cov) { cov = c; kind = 'single'; piece = k; } }
+    if (sw.pairWindows && k <= n - 2) { const c = sumOf(hMask | PM[k]! | PM[k + 1]!) / den; if (c > cov) { cov = c; kind = 'pair'; piece = k; } }
+  }
+  return { cov, kind, piece };
+}
+
+/** The full loop (the 94b39ce3 algorithm), kept for whole-entry coverage and for queries with more than J_MAX present terms. */
+function owlCoverageFull(m: OwlEntryModel, terms: readonly string[], w: Float64Array, den: number, sw: OwlSwitches): OwlCoverage {
   const nT = terms.length;
   if (!sw.windows) {
     let num = 0;
@@ -269,22 +313,27 @@ const BOUNDARY_BEFORE = '(?<![A-Za-z0-9])', BOUNDARY_AFTER = '(?![A-Za-z0-9])';
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** The exact route's needle, when the whole query is covered by syntax; otherwise null. */
-export function owlExactNeedle(query: string): { kind: 'cp' | 'literal'; re: RegExp } | null {
+export function owlExactNeedle(query: string): { kind: 'cp' | 'literal'; re: RegExp; quick: RegExp } | null {
   const q = query.trim();
-  if (/^CP-(?:[a-z]{2,5}-)?\d{2,4}$/i.test(q)) return { kind: 'cp', re: new RegExp(`${BOUNDARY_BEFORE}${escapeRe(q)}${BOUNDARY_AFTER}`, 'i') };
+  if (/^CP-(?:[a-z]{2,5}-)?\d{2,4}$/i.test(q)) return { kind: 'cp', re: new RegExp(`${BOUNDARY_BEFORE}${escapeRe(q)}${BOUNDARY_AFTER}`, 'i'), quick: new RegExp(escapeRe(q), 'i') };
   const m = /^"([^"]+)"$/.exec(q);
   if (m) {
     const words = m[1]!.trim().split(/\s+/).filter(Boolean);
     if (!words.length) return null;
-    return { kind: 'literal', re: new RegExp(`${BOUNDARY_BEFORE}${words.map(escapeRe).join('\\s+')}${BOUNDARY_AFTER}`, 'i') };
+    const core = words.map(escapeRe).join('\\s+');
+    return { kind: 'literal', re: new RegExp(`${BOUNDARY_BEFORE}${core}${BOUNDARY_AFTER}`, 'i'), quick: new RegExp(core, 'i') };
   }
   return null;
 }
 
-/** 1: matched in title, subject or summary; 2: matched only in the body; 0: no match. */
-export function owlExactGroup(re: RegExp, e: OwlEntryText): 0 | 1 | 2 {
-  for (const f of [e.title, e.subject, e.summary]) if (f && re.test(f)) return 1;
-  return e.content && re.test(e.content) ? 2 : 0;
+/**
+ * 1: matched in title, subject or summary; 2: matched only in the body; 0: no match. `quick` (R2b, computation only) is the
+ * needle without its zero-width boundary assertions: every match of `re` contains a match of `quick` at the same place, so a
+ * field `quick` rejects cannot match `re`; the boundary-checked `re` still decides every field `quick` accepts.
+ */
+export function owlExactGroup(re: RegExp, e: OwlEntryText, quick?: RegExp): 0 | 1 | 2 {
+  for (const f of [e.title, e.subject, e.summary]) if (f && (!quick || quick.test(f)) && re.test(f)) return 1;
+  return e.content && (!quick || quick.test(e.content)) && re.test(e.content) ? 2 : 0;
 }
 
 /** Stable entry ID order: the ID's prefix as text, then its numeric suffix. */
@@ -371,7 +420,11 @@ export function owlScoreRow(params: OwlParams, st: OwlCallState, r: OwlRowInput)
   const { lnpi, P } = owlPrior(r.product, st.zStarN);
   const viaLead = lead !== null && lead >= params.t;
   let viaHeader = false;
-  if (params.switches.headerAdmission) for (const t of st.terms) if (r.model.summarySubject.has(t)) { viaHeader = true; break; }
+  // summarySubject is a subset of the header, itself a subset of `whole`: when owlCoverage left the present terms, only they can match.
+  if (params.switches.headerAdmission) {
+    if (JN >= 0) { for (let j = 0; j < JN; j++) if (r.model.summarySubject.has(st.terms[JX[j]!]!)) { viaHeader = true; break; } }
+    else for (const t of st.terms) if (r.model.summarySubject.has(t)) { viaHeader = true; break; }
+  }
   const admitted = viaLead || r.keyword || r.trigger || viaHeader;
   return { admitted, viaLead, viaKeyword: r.keyword, viaTrigger: r.trigger, viaHeader, covMax: c.cov, kind: c.kind, piece: c.piece,
     W, zRaw, z0, lnpi, P, S: W + params.lambda * (z0 + params.wP * P) };
@@ -438,6 +491,8 @@ export interface OwlCallInput {
   /** lane size s; 0 = report candidates only (cross-project merge) */
   laneSize: number;
   tie: OwlTie;
+  /** Build-stage profiler mark (test seam): called with a component name as each step ends; the caller owns the clock. */
+  lap?: (name: string) => void;
 }
 
 export interface OwlCallResult {
@@ -460,8 +515,10 @@ export interface OwlCallResult {
 export function owlScoreCall(x: OwlCallInput): OwlCallResult {
   const p = x.params;
   const nulls = x.nulls ?? owlNulls(x.rows.map(r => ({ leadCosine: r.lead, pieceCosines: r.pieces })), p.reference);
+  x.lap?.('score.nulls');
   const st = owlState(p, x.query, x.idf, nulls, x.N ?? x.rows.length, x.meaning);
   const scores = x.rows.map(r => owlScoreRow(p, st, r));
+  x.lap?.('score.rows');
   const counts = { lane_lacking_current_set: 0, lane_span_mismatch: 0, pi_nonpositive: 0, window_wins: { head: 0, single: 0, pair: 0, whole: 0 } as Record<OwlWindowKind, number>,
     admitted: 0, admitted_header_only: 0, lead_missing: 0 };
   scores.forEach((s, i) => {
@@ -473,10 +530,11 @@ export function owlScoreCall(x: OwlCallInput): OwlCallResult {
   const needle = p.switches.exactRoute ? owlExactNeedle(x.query) : null;
   let groups: Uint8Array | null = null, exact: OwlCallResult['exact'] = 'none';
   if (needle) {
-    groups = Uint8Array.from(x.rows, r => owlExactGroup(needle.re, r.text));
+    groups = Uint8Array.from(x.rows, r => owlExactGroup(needle.re, r.text, needle.quick));
     const any = groups.some(g => g > 0);
     exact = (x.exactMode ?? (any ? 'exact' : 'ordinary')) === 'exact' ? 'exact' : 'fallthrough';
   }
+  x.lap?.('score.exact');
   const tieOf = (i: number) => ({ modified_at: x.rows[i]!.modifiedAt, entry_id: x.rows[i]!.text.entry_id });
   let order: number[];
   if (exact === 'exact') {
@@ -488,6 +546,7 @@ export function owlScoreCall(x: OwlCallInput): OwlCallResult {
     for (let i = 0; i < x.rows.length; i++) if (scores[i]!.admitted) order.push(i);
     order.sort((a, b) => scores[b]!.S - scores[a]!.S || x.tie(tieOf(a), tieOf(b)));
   }
+  x.lap?.('score.order');
   let laneCandidates: OwlLaneCandidate[] = [];
   if (exact !== 'exact') {
     const lc = owlLaneCandidates(p, st, x.rows, scores, new Set(order.slice(0, x.pageEnd)));
@@ -495,6 +554,7 @@ export function owlScoreCall(x: OwlCallInput): OwlCallResult {
     laneCandidates.sort((a, b) => b.Lambda - a.Lambda || x.tie(tieOf(a.index), tieOf(b.index)));
     counts.lane_lacking_current_set = lc.lackingCurrentSet; counts.lane_span_mismatch = lc.spanMismatch;
   }
+  x.lap?.('score.lane');
   return { state: st, scores, exact, groups, order, shown, laneCandidates, lane: laneCandidates.slice(0, x.laneSize), counts };
 }
 
