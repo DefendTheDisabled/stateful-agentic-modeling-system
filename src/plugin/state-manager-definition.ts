@@ -1,4 +1,4 @@
-/** CP-stm-112 prototype: pure resolution shared by disk delivery and host-config projection. */
+/** CP-stm-112: pure resolution shared by disk delivery and host-config projection. */
 import matter from 'gray-matter';
 
 export type StateManagerDefinitionMode = 'bundled' | 'external';
@@ -7,6 +7,15 @@ const owns = (x: object, k: string) => Object.prototype.hasOwnProperty.call(x, k
 const record = (x: unknown): x is AgentDefinition => !!x && typeof x === 'object' && !Array.isArray(x);
 const otherUserControls = ['disable', 'hidden', 'color', 'steps', 'task_budget'];
 const userControls = new Set(['model', 'variant', 'model_profiles', ...otherUserControls]);
+/**
+ * Top-level fields an earlier bundle declared and the current bundle does not. SAMS owned them, and the
+ * pre-CP-112 installer reset them to the bundle's value on every start, so a deployed value is the old
+ * managed default, not a user setting. Ownership survives the removal: the current definition's absence is
+ * delivered to disk and runtime, as a declared value would be. CP-stm-109 removed `temperature: 0.3`.
+ * A deliberate value for the canonical agent needs `state_manager_definition: "external"`.
+ * Add a field here when a bundle stops declaring it; a field the bundle declares again is owned anyway.
+ */
+export const RETIRED_BUNDLE_FIELDS: readonly string[] = ['temperature'];
 const withoutBom = (text: string) => text.replace(/^\uFEFF/u, '');
 
 /** Only content-free codes cross the parser boundary; YAML exception messages can contain source text. */
@@ -115,14 +124,16 @@ export function resolveStateManagerDefinition(
   // No frontmatter means no controls to preserve (including an interrupted zero-byte disk write).
   // A present but malformed block is different: refuse, rather than silently losing a disable/model setting.
   const prior = deployed === undefined || !/^---\r?\n/.test(withoutBom(deployed)) ? undefined : parsed(deployed, 'deployed');
-  const disk = prior ? selection({ ...prior.data, ...source.data }, prior.data) : source.data;
+  const bundleOwns = (key: string) => owns(source.data, key) || RETIRED_BUNDLE_FIELDS.includes(key);
+  const kept = prior ? Object.fromEntries(Object.entries(prior.data).filter(([key]) => !RETIRED_BUNDLE_FIELDS.includes(key))) : {};
+  const disk = prior ? selection({ ...kept, ...source.data }, prior.data) : source.data;
   // No-change bundle delivery stays byte-identical; custom controls get a deterministic YAML representation.
   const markdown = JSON.stringify(disk) === JSON.stringify(source.data)
     ? bundle : renderControls(bundle, source.data, disk);
   const runtime = { ...disk };
   for (const [key, value] of Object.entries(effective ?? {})) {
     // Native winners override undeclared fields; selection tuples must retain their pre-override base.
-    if (!owns(source.data, key) && !userControls.has(key)) runtime[key] = structuredClone(value);
+    if (!bundleOwns(key) && !userControls.has(key)) runtime[key] = structuredClone(value);
   }
   const agent = effective ? selection(runtime, effective) : runtime;
   // Preserve native Object.entries order: a late wildcard changes the host's findLast result.

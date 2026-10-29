@@ -77,6 +77,36 @@ describe('CP-stm-112 pure definition resolution', () => {
     expect(r.markdown).toContain('reasoningEffort: low');
     expect(r.markdown).toContain('top_p: 0.5');
   });
+  test('a field the bundle stopped declaring stays bundle-owned: its removal reaches disk and runtime', () => {
+    // CP-stm-109 removed `temperature: 0.3`. The pre-CP-112 installer reset it on every start, so the
+    // deployed value is the old managed default. Undeclared-and-never-declared top_p is the confusable
+    // control: same position in the file and the effective object, opposite outcome.
+    const retired = bundle.replace('temperature: 0.3\n', '');
+    const deployed = old('model: test/disk\nvariant: low\ntemperature: 0.3\ntop_p: 0.5\n');
+    const r = resolve(retired, deployed, { prompt: 'OLD-MARKER', model: 'test/disk', variant: 'low', temperature: 0.3, top_p: 0.5 });
+    expect(r.agent.temperature).toBeUndefined();
+    expect(r.agent.top_p).toBe(0.5);
+    expect(r.agent).toMatchObject({ prompt: 'NEW-MARKER', model: 'test/disk', variant: 'low' });
+    expect(r.markdown).not.toMatch(/^temperature:/m);
+    expect(r.markdown).toContain('top_p: 0.5');
+    expect(resolve(retired, r.markdown).markdown).toBe(r.markdown);
+    // A project-level value is no exception while the definition is bundled: the bundle's absence wins,
+    // as its declared 0.3 used to win over a project 0.9.
+    expect(resolve(retired, deployed, { temperature: 0.9 }).agent.temperature).toBeUndefined();
+    // A bundle that declares the field again owns its value as before.
+    expect(resolve(bundle, deployed, { temperature: 0.9 }).agent.temperature).toBe(0.3);
+  });
+  test('the shipped bundle: a pre-CP-109 deployed file loses temperature and keeps its selection', () => {
+    const shipped = readFileSync(join(import.meta.dir, '../../src/templates/agent/state-manager.md'), 'utf8');
+    expect(shipped).not.toMatch(/^temperature:/m);
+    const prior = shipped.replace(/^(variant: .*\r?\n)/m, '$1temperature: 0.3\n').replace(/^model: .*$/m, 'model: test/custom');
+    expect(prior).toMatch(/^temperature: 0\.3\r?$/m);
+    const r = resolve(shipped, prior, { temperature: 0.3, model: 'test/custom', variant: 'xhigh' });
+    expect(r.agent.temperature).toBeUndefined();
+    expect(r.agent.model).toBe('test/custom');
+    expect(r.markdown).not.toMatch(/^temperature:/m);
+    expect(r.markdown).toMatch(/^model: test\/custom\r?$/m);
+  });
   test('UTF-8 BOM is not missing frontmatter, and a BOM bundle retains its bytes', () => {
     const r = resolve('\uFEFF' + bundle, '\uFEFF' + old('model: test/custom\nvariant: low\ndisable: true\n'));
     expect(r.agent).toMatchObject({ model: 'test/custom', variant: 'low', disable: true, prompt: 'NEW-MARKER' });

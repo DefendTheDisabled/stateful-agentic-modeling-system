@@ -1,6 +1,8 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { installTemplates } from '../../src/plugin/installer.js';
 import { describe, expect, test } from 'bun:test';
 
 const ROOT = resolve(import.meta.dir, '../..');
@@ -2454,20 +2456,32 @@ describe('CP-061 canonical-to-staging synchronization contract', () => {
       const deployedPath = resolve(DEPLOYED_ROOT, parseQualifiedRef(asset!.deployed).path);
       const canonical = read(canonicalPath);
       const staging = read(stagingPath);
-      const deployed = read(deployedPath);
       expect(staging).toBe(canonical);
       if (asset!.id === 'state-manager') {
-        // The model line is asserted separately from the body because a deployed copy MAY
-        // diverge: PRESERVED_FRONTMATTER_FIELDS keeps a user's local model choice across
-        // installs. Preservation itself is covered in tests/plugin/installer.test.ts with a
-        // synthetic value; these assertions record the shipped recommended default.
+        // CP-stm-112: a deployed manager may differ from the bundle only by the user controls and
+        // undeclared fields the shared resolver preserves. An owned installer fixture checks that;
+        // an ambient deployed copy cannot. These lines record the shipped recommended default.
         expect(canonical.split('\n').filter(line => line.startsWith('model:'))).toEqual(['model: openai/gpt-6.1-sol']);
         expect(staging.split('\n').filter(line => line.startsWith('model:'))).toEqual(['model: openai/gpt-6.1-sol']);
-        expect(deployed.split('\n').filter(line => line.startsWith('model:'))).toEqual(['model: openai/gpt-6.1-sol']);
-        expect(withoutModel(deployed)).toBe(withoutModel(canonical));
+        const owned = mkdtempSync(resolve(tmpdir(), 'cp112-traceability-'));
+        try {
+          mkdirSync(resolve(owned, 'agent'), { recursive: true });
+          const prior = readFileSync(canonicalPath, 'utf8')
+            .replace('You are state-manager', 'You were state-manager')
+            .replace(/^model: .*$/mu, 'model: test/custom')
+            .replace(/^(mode: subagent\r?\n)/mu, '$1disable: true\ntop_p: 0.5\ntemperature: 0.3\n');
+          writeFileSync(resolve(owned, 'agent/state-manager.md'), prior);
+          installTemplates(owned, resolve(ROOT, 'src/templates'));
+          const installed = read(resolve(owned, 'agent/state-manager.md')).split('\n');
+          const preserved = /^(model|disable|top_p):/u;
+          expect(installed.filter(line => !preserved.test(line))).toEqual(withoutModel(canonical).split('\n'));
+          for (const line of ['model: test/custom', 'disable: true', 'top_p: 0.5']) expect(installed).toContain(line);
+        } finally {
+          rmSync(owned, { recursive: true, force: true });
+        }
         expect(canonical).toContain('before any markdown preflight, access, or persistence, you MUST load `/fallback-state-update`');
       } else {
-        expect(deployed).toBe(canonical);
+        expect(read(deployedPath)).toBe(canonical);
       }
     }
 
