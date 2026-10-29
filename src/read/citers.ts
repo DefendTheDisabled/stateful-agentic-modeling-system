@@ -72,9 +72,10 @@ export function shapeMatcher(forms: Pick<OwnProjectForms, 'name' | 'uuid'>): Sha
 
 const OTHER_PREFIX = /[A-Za-z0-9_.-]:$/;
 const OTHER_LIST = /(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+:\d+(?:(?:\/|, ?):?\d+)*(?:\/|, ?):?$/;
-/** Text before an occurrence that the rules read (the calibration reference reads the same window). A list member
- *  whose list's own-project prefix lies further back than this is not listed (CP-stm-109 audit F1; pinned in
- *  tests/read/cp109-citers.test.ts). */
+/** Text before an occurrence that the rules read (the calibration reference reads the same window). List rules see
+ *  only these characters immediately before each number: if a list's project prefix is not wholly inside them, a member
+ *  may be missed or reported only through a fallback shape such as `slash` (CP-stm-109 audit F1; the comma case is
+ *  pinned in tests/read/cp109-citers.test.ts; CITERS_LIMITS does not yet say so). */
 const PRE_WINDOW = 2000;
 
 /** The shape of the occurrence `text.slice(start, end)` (a whole digit run), or null when it is not listed. */
