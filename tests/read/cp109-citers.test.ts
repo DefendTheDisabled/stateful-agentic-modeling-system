@@ -169,6 +169,11 @@ describe('CP-109 C2 findCiters', () => {
 });
 
 describe('CP-109 C2 description text', () => {
+  test('limits states the 2,000-character list window the boundary test pins (audit F1)', () => {
+    expect(CITERS_LIMITS).toContain('List matching reads only the 2,000 characters before each number: in a list longer than that, a member may be missed or reported only as `may_cite`.');
+    expect(CITERS_LIMITS.indexOf('List matching')).toBeLessThan(CITERS_LIMITS.indexOf('Not found:'));
+  });
+
   test('says what each class means and what to do with may_cite', () => {
     expect(CITERS_DESCRIPTION).toContain('Cascade review');
     expect(CITERS_DESCRIPTION).toContain('`may_cite` is only the number in an older shape');

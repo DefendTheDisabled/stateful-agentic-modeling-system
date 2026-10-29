@@ -48,7 +48,7 @@ export const CITERS_ARGS = {
 } as const;
 
 export const CITERS_LIMITS =
-  "This project's current entries only, in the shapes `refers` names. Not found: citations in other projects, a number written alone or inside a hex token of 7 or more characters (as in a commit hash), and restatements worded differently from the phrases.";
+  "This project's current entries only, in the shapes `refers` names. List matching reads only the 2,000 characters before each number: in a list longer than that, a member may be missed or reported only as `may_cite`. Not found: citations in other projects, a number written alone or inside a hex token of 7 or more characters (as in a commit hash), and restatements worded differently from the phrases.";
 
 // --- Shapes ----------------------------------------------------------------------------------------------------------
 
@@ -75,7 +75,7 @@ const OTHER_LIST = /(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+:\d+(?:(?:\/|, ?):?\d+)*(?
 /** Text before an occurrence that the rules read (the calibration reference reads the same window). List rules see
  *  only these characters immediately before each number: if a list's project prefix is not wholly inside them, a member
  *  may be missed or reported only through a fallback shape such as `slash` (CP-stm-109 audit F1; the comma case is
- *  pinned in tests/read/cp109-citers.test.ts; CITERS_LIMITS does not yet say so). */
+ *  pinned in tests/read/cp109-citers.test.ts; CITERS_LIMITS states it). */
 const PRE_WINDOW = 2000;
 
 /** The shape of the occurrence `text.slice(start, end)` (a whole digit run), or null when it is not listed. */
