@@ -13,7 +13,8 @@ import { join } from 'node:path';
 import { applySchema } from '../../src/core/schema.js';
 import { collectOwlPhase1, searchStateProject } from '../../src/read/search.js';
 import { OWL_CORPUS, owlCorpusReset, type OwlCorpusMode } from '../../src/read/search-owl-corpus.js';
-import { owlEntryModel, OWL_ALL_ON, validateOwlParams } from '../../src/read/search-owl.js';
+import { owlEntryModel, OWL_ALL_ON, owlIdf, owlOccurrence, owlQueryTerms, owlScoreCall, validateOwlParams, type OwlPresence } from '../../src/read/search-owl.js';
+import { evidenceTie } from '../../src/read/search-experiment.js';
 import { supersedeEntry, updateEntry, writeEntry } from '../../src/write/tools.js';
 import type { SessionContext, SupersedeInput, UpdateInput, WriteInput } from '../../src/types.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
@@ -165,6 +166,33 @@ for (const other of [false, true]) describe(`CP114 R2b corpus cache: writes by $
   });
   test('exact route: a CP identifier written into an entry is found by the exact route', async () => {
     await scenario(w => update(w, ids[19]!, { content: 'This entry records CP-owl-777 and its outcome.' }), { other, query: 'CP-owl-777' });
+  });
+});
+
+describe('CP114 R2b presence: the scorer from precomputed presence equals the probing scorer', () => {
+  test('random rows (short, long, and more than 28 pieces) and random queries, every switch set: identical results', () => {
+    let s = 1142401; const rnd = () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; };
+    const vocab = Array.from({ length: 60 }, (_, i) => `w${i}`), pick = () => vocab[Math.floor(rnd() * vocab.length)]!;
+    const para = (n: number) => Array.from({ length: n }, () => Array.from({ length: 12 }, pick).join(' ')).join('. ');
+    const texts = Array.from({ length: 80 }, (_, i) => ({ entry_id: `p:${i + 1}`, title: `t ${pick()} ${pick()}`, summary: rnd() < 0.5 ? `s ${pick()}` : null,
+      subject: rnd() < 0.3 ? pick() : null, section: 'sec', tags: null, triggers: null,
+      content: i % 10 === 0 ? para(2400) : i % 3 === 0 ? para(60) : para(4) }));
+    const models = texts.map(t => owlEntryModel(t, 'p'));
+    expect(models.some(m => m.pieces.length > 28)).toBe(true);
+    const rows = texts.map((t, i) => ({ text: t, model: models[i]!, modifiedAt: '2026-10-01 00:00:00', lead: 0.25 + 0.3 * rnd(),
+      pieces: models[i]!.long ? Array.from({ length: models[i]!.spans.length }, () => 0.25 + 0.3 * rnd()) : null, product: 0.5 + rnd(), keyword: rnd() < 0.3, trigger: false }));
+    const switchSets = [OWL_ALL_ON, { ...OWL_ALL_ON, pairWindows: false }, { ...OWL_ALL_ON, windows: false }, { ...OWL_ALL_ON, headerAdmission: false }, { ...OWL_ALL_ON, idTokens: false }];
+    for (let q = 0; q < 40; q++) {
+      const query = Array.from({ length: 1 + Math.floor(rnd() * (q % 8 === 0 ? 34 : 9)) }, pick).join(' ') + (q % 5 === 0 ? ' p:7' : '');
+      for (const sw of switchSets) {
+        const params = { ...PARAMS, switches: sw }, terms = owlQueryTerms(query, sw.idTokens), idf = owlIdf(terms, models);
+        const start = new Int32Array(rows.length + 1), tj: number[] = [], to: number[] = [];
+        rows.forEach((r, i) => { terms.forEach((t, j) => { if (r.model.whole.has(t)) { tj.push(j); to.push(owlOccurrence(r.model, t)); } }); start[i + 1] = tj.length; });
+        const presence: OwlPresence = { start, term: Int32Array.from(tj), occ: Int32Array.from(to) };
+        const base = { params, query, rows, idf, meaning: true, pageEnd: 10, laneSize: 2, tie: evidenceTie as any };
+        expect(JSON.stringify(owlScoreCall({ ...base, presence }))).toBe(JSON.stringify(owlScoreCall(base)));
+      }
+    }
   });
 });
 

@@ -283,6 +283,56 @@ export function owlCoverage(m: OwlEntryModel, terms: readonly string[], w: Float
   return { cov: CV, kind: CK, piece: CP };
 }
 
+// ---------- R2b: precomputed term presence (computation only) ----------
+// Scoring a call probes each row's token Sets for every query term; on a cold CPU cache those scattered probes dominate. A caller
+// holding a term index may instead pass, per row, the query terms present in its `whole` set (ascending term index) with an
+// occurrence mask computed from the same model's Sets by owlOccurrence. Coverage and header admission then read the masks: the
+// same memberships, the same present terms in the same order, so every sum and result is the probing path's.
+/** Occurrence bits: header, head, summary/subject, then piece k at bit OWL_OCC_PIECE + k for k < OWL_OCC_MAX_PIECES. */
+export const OWL_OCC_HEADER = 1, OWL_OCC_HEAD = 2, OWL_OCC_SUMSUBJ = 4, OWL_OCC_PIECE = 3, OWL_OCC_MAX_PIECES = 28;
+/** Where token t occurs in the model (t is in `whole`); piece bits only when the model has at most OWL_OCC_MAX_PIECES pieces. */
+export function owlOccurrence(m: OwlEntryModel, t: string): number {
+  let o = (m.header.has(t) ? OWL_OCC_HEADER : 0) | (m.head.has(t) ? OWL_OCC_HEAD : 0) | (m.summarySubject.has(t) ? OWL_OCC_SUMSUBJ : 0);
+  if (m.pieces.length <= OWL_OCC_MAX_PIECES) for (let k = 0; k < m.pieces.length; k++) if (m.pieces[k]!.has(t)) o |= 1 << (OWL_OCC_PIECE + k);
+  return o;
+}
+/** Per call row i (CSR): entries start[i]..start[i+1]-1 give the present term indices (ascending) and their occurrence masks. */
+export interface OwlPresence { start: Int32Array; term: Int32Array; occ: Int32Array }
+/** coverInto from presence; returns false (nothing set) when the probing path must be used instead. */
+function coverFromPresence(m: OwlEntryModel, w: Float64Array, den: number, sw: OwlSwitches, pr: OwlPresence, i: number): boolean {
+  if (den <= 0 || !sw.windows) return false;
+  const a = pr.start[i]!, nJ = pr.start[i + 1]! - a;
+  if (nJ > J_MAX) return false;
+  JN = nJ;
+  if (JX.length < nJ) JX = new Int32Array(Math.max(64, nJ));
+  if (nJ === 0) { CV = 0 / den; CK = 'head'; CP = -1; return true; }
+  let hMask = 0, num = 0;
+  for (let j = 0; j < nJ; j++) {
+    const o = pr.occ[a + j]!, ti = pr.term[a + j]!;
+    JX[j] = ti;
+    if (o & OWL_OCC_HEADER) hMask |= 1 << j;
+    if (o & (OWL_OCC_HEADER | OWL_OCC_HEAD)) num += w[ti]!;
+  }
+  let cov = num / den, kind: OwlWindowKind = 'head', piece = -1;
+  const n = m.pieces.length;
+  if (m.long && n >= 2) {
+    if (PM.length < n) PM = new Int32Array(n);
+    if (n <= OWL_OCC_MAX_PIECES) {
+      for (let k = 0; k < n; k++) { const bit = 1 << (OWL_OCC_PIECE + k); let mk = 0; for (let j = 0; j < nJ; j++) if (pr.occ[a + j]! & bit) mk |= 1 << j; PM[k] = mk; }
+    } else {
+      for (let k = 0; k < n; k++) { const p = m.pieces[k]!; let mk = 0; for (let j = 0; j < nJ; j++) if (p.has(TERMS![JX[j]!]!)) mk |= 1 << j; PM[k] = mk; }
+    }
+    for (let k = 0; k < n; k++) {
+      if (k >= 1) { const c = sumMask(hMask | PM[k]!, nJ, w) / den; if (c > cov) { cov = c; kind = 'single'; piece = k; } }
+      if (sw.pairWindows && k <= n - 2) { const c = sumMask(hMask | PM[k]! | PM[k + 1]!, nJ, w) / den; if (c > cov) { cov = c; kind = 'pair'; piece = k; } }
+    }
+  }
+  CV = cov; CK = kind; CP = piece;
+  return true;
+}
+/** The call's terms, for the >OWL_OCC_MAX_PIECES fallback inside coverFromPresence (set by owlScoreCall). */
+let TERMS: readonly string[] | null = null;
+
 /** The full loop (the 94b39ce3 algorithm), kept for whole-entry coverage and for queries with more than J_MAX present terms. */
 function owlCoverageFull(m: OwlEntryModel, terms: readonly string[], w: Float64Array, den: number, sw: OwlSwitches): OwlCoverage {
   const nT = terms.length;
@@ -427,6 +477,17 @@ export function owlPrior(product: number, zStarN: number): { lnpi: number | null
 export function owlScoreRow(params: OwlParams, st: OwlCallState, r: OwlRowInput): OwlRowScore {
   // R2b: coverInto leaves its result in CV/CK/CP (no result object) and the present terms in JX/JN; owlPrior is inlined, same arithmetic.
   coverInto(r.model, st.terms, st.weights, st.den, params.switches);
+  let viaHeader = false;
+  // summarySubject is a subset of the header, itself a subset of `whole`: when owlCoverage left the present terms, only they can match.
+  if (params.switches.headerAdmission) {
+    if (JN >= 0) { for (let j = 0; j < JN; j++) if (r.model.summarySubject.has(st.terms[JX[j]!]!)) { viaHeader = true; break; } }
+    else for (const t of st.terms) if (r.model.summarySubject.has(t)) { viaHeader = true; break; }
+  }
+  return rowScore(params, st, r, viaHeader);
+}
+
+/** The row's score from the coverage left in CV/CK/CP and its header-admission flag. */
+function rowScore(params: OwlParams, st: OwlCallState, r: OwlRowInput, viaHeader: boolean): OwlRowScore {
   const covMax = CV, kind = CK, piece = CP;
   const W = Math.max(0, covMax - params.c0) / (1 - params.c0);
   const lead = st.meaning && r.lead !== null && Number.isFinite(r.lead) ? r.lead : null;
@@ -436,15 +497,17 @@ export function owlScoreRow(params: OwlParams, st: OwlCallState, r: OwlRowInput)
   if (!(r.product > 0) || !Number.isFinite(r.product)) { lnpi = null; P = -0.3; }
   else { lnpi = Math.log(r.product); P = Math.max(-0.3, Math.min(0.1, lnpi / st.zStarN)); }
   const viaLead = lead !== null && lead >= params.t;
-  let viaHeader = false;
-  // summarySubject is a subset of the header, itself a subset of `whole`: when owlCoverage left the present terms, only they can match.
-  if (params.switches.headerAdmission) {
-    if (JN >= 0) { for (let j = 0; j < JN; j++) if (r.model.summarySubject.has(st.terms[JX[j]!]!)) { viaHeader = true; break; } }
-    else for (const t of st.terms) if (r.model.summarySubject.has(t)) { viaHeader = true; break; }
-  }
   const admitted = viaLead || r.keyword || r.trigger || viaHeader;
   return { admitted, viaLead, viaKeyword: r.keyword, viaTrigger: r.trigger, viaHeader, covMax, kind, piece,
     W, zRaw, z0, lnpi, P, S: W + params.lambda * (z0 + params.wP * P) };
+}
+
+/** owlScoreRow from precomputed presence; the probing path whenever coverFromPresence declines. */
+function scoreRowWith(params: OwlParams, st: OwlCallState, r: OwlRowInput, pr: OwlPresence, i: number): OwlRowScore {
+  if (!coverFromPresence(r.model, st.weights, st.den, params.switches, pr, i)) return owlScoreRow(params, st, r);
+  let viaHeader = false;
+  if (params.switches.headerAdmission) for (let e = pr.start[i]!; e < pr.start[i + 1]!; e++) if (pr.occ[e]! & OWL_OCC_SUMSUBJ) { viaHeader = true; break; }
+  return rowScore(params, st, r, viaHeader);
 }
 
 // ---------- holder lane (3.4) ----------
@@ -510,6 +573,8 @@ export interface OwlCallInput {
   tie: OwlTie;
   /** Build-stage profiler mark (test seam): called with a component name as each step ends; the caller owns the clock. */
   lap?: (name: string) => void;
+  /** R2b: the rows' present query terms with occurrence masks (owlOccurrence), aligned with `rows`; absent: probe the models. */
+  presence?: OwlPresence;
 }
 
 export interface OwlCallResult {
@@ -534,7 +599,9 @@ export function owlScoreCall(x: OwlCallInput): OwlCallResult {
   const nulls = x.nulls ?? owlNulls(x.rows.map(r => ({ leadCosine: r.lead, pieceCosines: r.pieces })), p.reference);
   x.lap?.('score.nulls');
   const st = owlState(p, x.query, x.idf, nulls, x.N ?? x.rows.length, x.meaning);
-  const scores = x.rows.map(r => owlScoreRow(p, st, r));
+  let scores: OwlRowScore[];
+  if (x.presence) { const pr = x.presence; TERMS = st.terms; try { scores = x.rows.map((r, i) => scoreRowWith(p, st, r, pr, i)); } finally { TERMS = null; } }
+  else scores = x.rows.map(r => owlScoreRow(p, st, r));
   x.lap?.('score.rows');
   const counts = { lane_lacking_current_set: 0, lane_span_mismatch: 0, pi_nonpositive: 0, window_wins: { head: 0, single: 0, pair: 0, whole: 0 } as Record<OwlWindowKind, number>,
     admitted: 0, admitted_header_only: 0, lead_missing: 0 };

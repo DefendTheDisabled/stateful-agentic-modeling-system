@@ -27,7 +27,7 @@
  */
 import type { Database } from 'bun:sqlite';
 import type { Idf } from './search-coverage.js';
-import type { OwlEntryModel, OwlEntryText } from './search-owl.js';
+import { owlOccurrence, type OwlEntryModel, type OwlEntryText, type OwlPresence } from './search-owl.js';
 
 export type OwlCorpusMode = 'token' | 'validate' | 'off' | 'stale-control';
 /**
@@ -44,12 +44,19 @@ export function owlCorpusReset(): void {
   for (const k of Object.keys(OWL_CORPUS.stats) as (keyof typeof OWL_CORPUS.stats)[]) OWL_CORPUS.stats[k] = 0;
 }
 
+/** A cached row as a call sees it (content empty; slot: its place in the file's term index). */
+export interface OwlCorpusRow { readonly text: OwlEntryText; readonly model: OwlEntryModel; readonly slot: number }
 /** The narrow columns a call already holds for its rows (B2_NARROW_COLUMNS). */
 export interface OwlNarrowRow { id: number; entry_id: string; subject_id: string | null; section: string | null; tags: string | null; triggers: string | null }
 /** A cached row: its header text (content left empty: every consumer of raw content reads it fresh, as 94b39ce3 did), its window model, the project name the model was built under, and the epoch that last confirmed it. */
-interface RowState { readonly id: number; readonly version: number; readonly project: string; readonly text: OwlEntryText; readonly model: OwlEntryModel; stamp: number }
+interface RowState { readonly id: number; readonly version: number; readonly project: string; readonly text: OwlEntryText; readonly model: OwlEntryModel; stamp: number; slot: number }
 interface PopState { ids: number[]; states: RowState[]; df: Map<string, number>; stamp: number }
-interface FileState { rows: Map<number, RowState>; pop: PopState | null; epoch: number }
+/**
+ * Term index over the file's row states (for owlScoreCall's presence): per token, the slots of the row states whose whole holds
+ * it, with owlOccurrence's mask. A replaced row state's slot goes dead (never mapped again); dead slots are compacted away.
+ */
+interface TermIndex { post: Map<string, { s: number[]; o: number[] }>; slots: number; dead: number; map: Int32Array }
+interface FileState { rows: Map<number, RowState>; pop: PopState | null; epoch: number; idx: TermIndex }
 const FILES = new Map<string, FileState>();
 /** Retention bound (audit S1): at this many cached rows across all files the whole cache is dropped (as OWL_CACHE clears at its limit). */
 const ROW_LIMIT = 40000;
@@ -110,7 +117,7 @@ export class OwlCorpusCall {
   constructor(private readonly db: Database, key: string, private readonly project: string, private readonly modelOf: (text: OwlEntryText, version: number) => OwlEntryModel) {
     if (ROWS > ROW_LIMIT) { FILES.clear(); ROWS = 0; }
     let file = FILES.get(key);
-    if (!file) { file = { rows: new Map(), pop: null, epoch: 0 }; FILES.set(key, file); }
+    if (!file) { file = { rows: new Map(), pop: null, epoch: 0, idx: newIndex() }; FILES.set(key, file); }
     this.file = file;
     const token = readToken(db), conn = CONNS.get(db);
     this.trusted = this.stale ? file.epoch > 0 : token !== null && !!conn && conn.key === key && conn.token === token && conn.epoch === file.epoch;
@@ -122,8 +129,8 @@ export class OwlCorpusCall {
     this.epoch = file.epoch;
   }
 
-  /** Texts and models for the call's rows (aligned with `rows`); header fields are the rows' own (non-replay: applied = stored). */
-  rows(rows: readonly OwlNarrowRow[]): { text: OwlEntryText; model: OwlEntryModel }[] {
+  /** Texts (content empty) and models for the call's rows (aligned with `rows`); header fields are the rows' own (non-replay: applied = stored). */
+  rows(rows: readonly OwlNarrowRow[]): OwlCorpusRow[] {
     const out = new Array<RowState>(rows.length), need: number[] = [];
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i]!, st = this.file.rows.get(r.id);
@@ -147,6 +154,24 @@ export class OwlCorpusCall {
       rebuild.forEach((x, k) => { out[x.i] = built[k]!; });
     }
     return out;
+  }
+
+  /** owlScoreCall's presence for rows returned by rows() in this call: each row's present query terms (ascending) with owlOccurrence masks. */
+  presence(rows: readonly OwlCorpusRow[], terms: readonly string[]): OwlPresence {
+    let ix = this.file.idx;
+    if (ix.dead > Math.max(2000, ix.slots - ix.dead)) { ix = newIndex(); for (const st of this.file.rows.values()) indexRow(ix, st); this.file.idx = ix; }
+    if (ix.map.length < ix.slots) ix.map = new Int32Array(Math.max(ix.slots, 2 * ix.map.length, 1024));
+    const map = ix.map; map.fill(-1, 0, ix.slots);
+    for (let i = 0; i < rows.length; i++) map[rows[i]!.slot] = i;
+    const n = rows.length, start = new Int32Array(n + 1), posts = terms.map(t => ix.post.get(t));
+    for (const p of posts) if (p) for (const s of p.s) { const ci = map[s]!; if (ci >= 0) start[ci + 1]!++; }
+    for (let i = 0; i < n; i++) start[i + 1]! += start[i]!;
+    const term = new Int32Array(start[n]!), occ = new Int32Array(start[n]!), pos = start.slice(0, n);
+    for (let j = 0; j < posts.length; j++) {
+      const p = posts[j]; if (!p) continue;
+      for (let e = 0; e < p.s.length; e++) { const ci = map[p.s[e]!]!; if (ci >= 0) { const q = pos[ci]!++; term[q] = j; occ[q] = p.o[e]!; } }
+    }
+    return { start, term, occ };
   }
 
   /** IDF over the population P (its ids from the call's population query), as owlIdf over P's models, from the cached frequencies. */
@@ -211,11 +236,22 @@ export class OwlCorpusCall {
       const text: OwlEntryText = { entry_id: h.entry_id, title: h.title, summary: h.compact_summary, subject: h.subject_id, section: h.section, tags: h.tags,
         triggers: h.triggers, content: content.get(h.id) ?? '' };
       const model = this.modelOf(text, h.version);
-      const st: RowState = { id: h.id, version: h.version, project: this.project, text: { ...text, content: '' }, model, stamp: this.epoch };
-      if (!this.file.rows.has(h.id)) ROWS++;
+      const st: RowState = { id: h.id, version: h.version, project: this.project, text: { ...text, content: '' }, model, stamp: this.epoch, slot: -1 };
+      if (!this.file.rows.has(h.id)) ROWS++; else this.file.idx.dead++;
+      indexRow(this.file.idx, st);
       this.file.rows.set(h.id, st);
       return st;
     });
+  }
+}
+
+function newIndex(): TermIndex { return { post: new Map(), slots: 0, dead: 0, map: new Int32Array(0) }; }
+function indexRow(idx: TermIndex, st: RowState): void {
+  st.slot = idx.slots++;
+  for (const t of st.model.whole) {
+    let p = idx.post.get(t);
+    if (!p) { p = { s: [], o: [] }; idx.post.set(t, p); }
+    p.s.push(st.slot); p.o.push(owlOccurrence(st.model, t));
   }
 }
 

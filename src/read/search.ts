@@ -62,7 +62,7 @@ import {
   owlEntryModel, owlExactGroup, owlExactNeedle, owlEntryIdOrder, owlIdf, owlLaneSize, owlLaneSpan, owlNulls, owlQueryTerms, owlScoreCall,
   owlWindowSpan, OwlWindowCache, validateOwlParams, type OwlCallResult, type OwlEntryModel, type OwlEntryText, type OwlParams, type OwlRowInput,
 } from './search-owl.js';
-import { OWL_CORPUS, OwlCorpusCall, owlCorpusEnsure, owlCorpusUsable } from './search-owl-corpus.js';
+import { OWL_CORPUS, OwlCorpusCall, owlCorpusEnsure, owlCorpusUsable, type OwlCorpusRow } from './search-owl-corpus.js';
 import { callNulls, type CallNulls, type NullRow } from './search-meaning.js';
 import { coverage as coverageOf, queryTerms } from './search-coverage.js';
 import type { Idf } from './search-coverage.js';
@@ -1517,6 +1517,7 @@ async function b2Search(
       const owl = tuning?.owl;
       let owlRes: OwlCallResult | null = null, owlInputs: OwlRowInput[] | null = null, owlMeaning = false, owlPopN = 0, owlTerms: string[] = [];
       let owlLaneContent = false; // R2b: the rows' texts carry no content; lane text is read fresh for the lane rows
+      let owlCorpusRows: OwlCorpusRow[] | null = null; // R2b: the corpus rows, for the scorer's term presence
       const owlAdmitted = owl ? new Uint8Array(stored.length) : null;
       if (owl) {
         const project = owlProjectName(db, projectId), dbKey = owlDbKey(db);
@@ -1525,7 +1526,7 @@ async function b2Search(
         let texts: { text: OwlEntryText }[], models: OwlEntryModel[];
         if (corpus) {
           // The cache keeps no raw content: an exact-route query reads every row's content now, as 94b39ce3 did; lane text is read below.
-          const got = corpus.rows(stored); models = got.map(r => r.model);
+          const got = corpus.rows(stored); models = got.map(r => r.model); owlCorpusRows = got;
           if (owl.params.switches.exactRoute && owlExactNeedle(query)) {
             const body = owlContents(db, stored.map(r => r.id));
             texts = got.map((r, i) => ({ text: { ...r.text, content: body.get(stored[i]!.id) ?? '' } }));
@@ -1563,8 +1564,11 @@ async function b2Search(
         });
         const cross = !!owl.pooled;
         if (OWL_PROFILE.on) pt = owlLap('owl.inputs', pt);
+        const presence = corpus && owlCorpusRows ? corpus.presence(owlCorpusRows, owlTerms) : undefined;
+        if (OWL_PROFILE.on) pt = owlLap('owl.presence', pt);
         owlRes = owlScoreCall({ params: owl.params, query, rows: owlInputs, idf, nulls: owl.pooled?.nulls, N: owl.pooled?.N, meaning: owlMeaning,
           exactMode: owl.pooled?.exactMode, pageEnd: cross ? 0 : offset + maxResults, laneSize: cross ? 0 : owlLaneSize(maxResults), tie: evidenceTie,
+          ...(presence ? { presence } : {}),
           ...(OWL_PROFILE.on ? { lap: (name: string) => { pt = owlLap(`owl.${name}`, pt); } } : {}) });
         for (const i of owlRes.order) owlAdmitted![i] = 1;
         if (owl.vectors) progress.meaning = stored.length ? 'complete' : 'empty_population';
