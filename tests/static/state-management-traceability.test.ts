@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { installTemplates } from '../../src/plugin/installer.js';
+import { STATE_MANAGER_DELIVERY_FAILURE } from '../../src/plugin/config-hook.js';
 import { describe, expect, test } from 'bun:test';
 
 const ROOT = resolve(import.meta.dir, '../..');
@@ -2561,6 +2562,10 @@ describe('CP-061 canonical-to-staging synchronization contract', () => {
     expect(installation).toContain('CP-039 write-tool restrictions apply whether `hook_enabled` is `true` or `false`');
     expect(installation).toContain('CP-061 Milestone 2 hard-removed State-Updater from both OpenCode discovery paths');
     expect(installation).toContain('Do not recreate the retired agent or its permissions');
+    // CP-stm-112: operators learn the same-window registration, the opt-out and the exact failure notice.
+    expect(installation).toContain('**Same-window state-manager registration (CP-stm-112).**');
+    expect(installation).toContain('`state_manager_definition: "external"`');
+    expect(installation).toContain(STATE_MANAGER_DELIVERY_FAILURE);
 
     expect(initialMigration).toContain('State Transition Hold');
     expect(initialMigration).toContain('PASS — adopted validation succeeds');
