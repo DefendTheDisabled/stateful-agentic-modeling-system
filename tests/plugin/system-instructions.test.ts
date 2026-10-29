@@ -665,32 +665,31 @@ describe('buildInstructions', () => {
     expect(composed).not.toContain("'ARCHIVE'");
   };
 
-  // CP-stm-115 B1/M2: the passage moved from Base to the State-update layer, the layer of the agents
-  // that talk to the user and task state-manager, and it asks for "an every-session reminder"; how
-  // that is stored (todo, ALWAYS_LOADED, foundational) moved to state-manager's own item 6.
+  // CP-stm-115 B1/M2: the passage stays in Base, so every caller (including a Base-only one, CP-stm-074
+  // §4.4) keeps the request; it asks for "an every-session reminder", and how that is stored (todo,
+  // ALWAYS_LOADED, foundational) is state-manager's own item 6.
   const STORAGE_RECIPE =
     "Record a requested every-session reminder as a `todo` with `injection_priority: 'ALWAYS_LOADED'` and `foundational: true`.";
 
-  test('C6a: a configured caller receives the reminder passage from the State-update layer', () => {
+  test('C6a: a configured caller receives the reminder passage once, from Base', () => {
     const composed = buildInstructions('Principal-Opus', { kind: 'primary' }, defaultExcluded);
     expect(composed).toContain('# SAMS State-Update Layer');
     expectReminderPassage(composed);
-    expect(composed!.indexOf(REMINDER_REQUEST)).toBeGreaterThan(composed!.indexOf('# SAMS State-Update Layer'));
+    expect(occurrences(composed!, REMINDER_REQUEST)).toBe(1);
+    expect(composed!.indexOf(REMINDER_REQUEST)).toBeLessThan(composed!.indexOf('# SAMS State-Update Layer'));
     expect(composed).toContain('task state-manager to record it as an every-session reminder');
     expect(composed).not.toContain("`injection_priority: 'ALWAYS_LOADED'`");
   });
 
-  test('C6a: a base-only agent no longer carries the passage (CP-stm-115 B1)', () => {
+  test('C6a: a base-only agent still carries the request, without storage fields (CP-stm-115 review R2)', () => {
     // Associate-Gemini under "primary" gets Base and NOT the state-update layer.
     const composed = buildInstructions('Associate-Gemini', { kind: 'primary' }, defaultExcluded);
     expect(composed).not.toContain('# SAMS State-Update Layer');
-    expect(composed).not.toContain(REMINDER_REQUEST);
-    expect(composed).not.toContain('### Persistent Reminders & TODOs');
+    expectReminderPassage(composed);
+    expect(composed).not.toContain("`injection_priority: 'ALWAYS_LOADED'`");
   });
 
-  test('C6a: state-manager holds the storage recipe and retirement method in its role file, not in its injected layers', () => {
-    const composed = buildInstructions('state-manager', { kind: 'all' }, defaultExcluded);
-    expect(composed).not.toContain(REMINDER_REQUEST);
+  test('C6a: state-manager holds the storage recipe and retirement method in its role file', () => {
     expect(occurrences(ROLE_TEMPLATE, STORAGE_RECIPE)).toBe(1);
     expect(ROLE_TEMPLATE).toContain(RETIREMENT_HEADING);
     expect(ROLE_TEMPLATE).toContain(TWO_FLAG_METHOD);
@@ -723,7 +722,7 @@ describe('buildInstructions', () => {
   // These assert the emitted instruction text and branch selection only; recipient
   // execution is observed separately after deployment (CP-stm-075 §7.3(b)).
   const ROLE_GUARD =
-    'Every instruction below to task state-manager applies only to non-state-manager agents. State-manager executes the corresponding governed operation directly and never self-tasks.';
+    'Only state-manager writes SAMS state. Instructions below to task it apply to other agents; state-manager executes the corresponding operations directly and never self-tasks.';
   const COMPLEX_QUERY_ESCALATION =
     'For complex database queries (aggregates, joins, lineage traversal, telemetry analysis), task **state-manager** — it reasons about state evolution and has schema expertise via `sams_sql`.';
   const RETRIEVAL_TRIGGERS =

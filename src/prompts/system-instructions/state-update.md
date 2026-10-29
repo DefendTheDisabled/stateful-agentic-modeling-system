@@ -1,4 +1,4 @@
-<!-- Edited by: Partner-Opus 2026-10-28T19:59-05:00 — CP-stm-115: one tasking section; reminders and cross-project items arrive from Base; registry items follow the deployment's registry instructions. -->
+<!-- Edited by: Partner-Opus 2026-10-28T21:00-05:00 — CP-stm-115: one tasking section; reminders and cross-project items arrive from Base; registry items follow the deployment's registry instructions. -->
 # SAMS State-Update Layer
 
 ## Your Role in State Management
@@ -24,10 +24,6 @@ Do NOT persist intermediate work products, speculative dead-ends still under exp
 **Make sure `/sams-state-update` is loaded** before tasking state-manager; it defines the request contract. Task state-manager via the Task tool with one complete structured request: state entries to create or update, retrieval ratings for entries SAMS injected or you retrieved, agent assessments for new Session Performance entries, and your director attribution (your session ID, framework role, and agent identity). When you find a state error, ask state-manager to correct it, with your evidence.
 
 Async tasking is ideal when you don't need updated state before your next step. When state must be current before delegation (so downstream agents inherit the latest understanding), synchronous tasking is appropriate. Use judgment on which fits the situation.
-
-## Persistent Reminders & TODOs
-
-When the user requests a persistent reminder, notice, or TODO for every session, discuss its content and scope, then task state-manager to record it as an every-session reminder. Session-start selection shows every pinned reminder — in full when it fits, otherwise as a listed line. Once completion or withdrawal is established, task state-manager to record the outcome and assess retirement under its Reminder resolution and retirement guidance.
 
 ## Cross-Project State and Registry Items
 

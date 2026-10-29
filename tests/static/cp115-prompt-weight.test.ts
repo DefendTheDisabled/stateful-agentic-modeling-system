@@ -46,13 +46,15 @@ describe('CP-stm-115 L0: provenance comments stay in the files and are not sent'
 });
 
 describe('CP-stm-115 B/U: director duties live in the State-update layer', () => {
-  test('Base no longer carries the reminder, cross-project or restated write-rule text', () => {
-    for (const gone of ['### Persistent Reminders & TODOs', '### Cross-Project State & Registry', 'federation database',
-      'If you are not state-manager, do not write state entries directly']) {
+  test('Base keeps the writer rule in its guard and the reminder request without storage fields', () => {
+    for (const gone of ['### Cross-Project State & Registry', 'federation database',
+      'If you are not state-manager, do not write state entries directly', "`injection_priority: 'ALWAYS_LOADED'`"]) {
       expect(BASE_FILE).not.toContain(gone);
     }
-    // The role guard and the State Retrieval escalation still name state-manager for Base-only agents.
-    expect(BASE_FILE).toContain('Every instruction below to task state-manager applies only to non-state-manager agents.');
+    // Review R1: the guard states the writer rule for Base-only agents. Review R2: the reminder request stays.
+    expect(count(BASE_FILE, 'Only state-manager writes SAMS state. Instructions below to task it apply to other agents; state-manager executes the corresponding operations directly and never self-tasks.')).toBe(1);
+    expect(count(BASE_FILE, '### Persistent Reminders & TODOs')).toBe(1);
+    expect(BASE_FILE).toContain('task state-manager to record it as an every-session reminder');
     expect(BASE_FILE).toContain('task **state-manager**');
   });
 
@@ -64,7 +66,7 @@ describe('CP-stm-115 B/U: director duties live in the State-update layer', () =>
     expect(count(UPD_FILE, '## Tasking State-Manager')).toBe(1);
     expect(UPD_FILE).toContain('**Make sure `/sams-state-update` is loaded** before tasking state-manager');
     expect(UPD_FILE).toContain('Async tasking is ideal');
-    expect(UPD_FILE).toContain('task state-manager to record it as an every-session reminder');
+    expect(UPD_FILE).not.toContain('Persistent Reminders');
     expect(UPD_FILE).toContain('Where your other instructions name a registry for such items, record it there; otherwise ask state-manager to register the approved item in SAMS\'s cross-project registry.');
     expect(UPD_FILE).toContain('needs the user\'s approval');
   });
@@ -124,7 +126,11 @@ describe('CP-stm-115 M and C12: state-manager text', () => {
   test('registry naming and the Schema Awareness bullets', () => {
     expect(SM).toContain('## Cross-Project Registry');
     expect(SM).not.toContain('DTD Registry');
-    expect(SM).toContain('goes to the Cross-Project Registry below');
+    // Review R3: the federation route serves only requests that name SAMS's registry.
+    expect(SM).toContain("goes to the Cross-Project Registry below only when the director asks for SAMS's cross-project registry");
+    expect(SM).toContain("Register an item here only when the director asks for SAMS's cross-project registry; return a request that does not say which registry to the director.");
+    expect(SSU).toContain("a cross-project item goes to the registry your deployment's instructions name, otherwise to SAMS's cross-project registry through state-manager");
+    expect(SSU).not.toContain('see Cross-Project State and Registry Items');
     expect(SM).toContain('- **Telemetry corrections**');
     expect(SM).toContain('`/state-migration` owns the insert-once `migration_manifest` path');
     expect(SM).not.toContain('transport aggregate-preflight stdout unchanged');

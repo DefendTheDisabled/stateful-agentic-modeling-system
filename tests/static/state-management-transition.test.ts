@@ -49,13 +49,14 @@ describe('CP-061 canonical state-management transition contract', () => {
     // The role guard opens Base and covers every caller instruction after it; the layer says the
     // caller does not write directly, and the guard says state-manager executes and never self-tasks.
     const renderedCallerLayers = `${read(paths.base)}\n${read(paths.stateUpdateLayer)}`;
-    expect(read(paths.base)).toContain('State-manager executes the corresponding governed operation directly and never self-tasks.');
+    expect(read(paths.base)).toContain('state-manager executes the corresponding operations directly and never self-tasks.');
     expect(read(paths.stateUpdateLayer)).toContain('they do not write to SAMS directly. State-manager is the normal manager/executor and executes governed writes itself.');
     expect(renderedCallerLayers).not.toContain('If you are state-manager, execute the governed operations directly');
     // CP-stm-075 C02: the role guard is single-homed in Base, which the composer places
     // before the State-update layer, so every State-update instruction still follows it.
-    expect(renderedCallerLayers.match(/Every instruction below to task state-manager applies only to non-state-manager agents/gu)).toHaveLength(1);
-    expect(read(paths.base)).toContain('Every instruction below to task state-manager applies only to non-state-manager agents');
+    // CP-stm-115 review R1: the guard also states the writer rule, so Base-only agents keep it.
+    expect(renderedCallerLayers.match(/Only state-manager writes SAMS state\. Instructions below to task it apply to other agents/gu)).toHaveLength(1);
+    expect(read(paths.base)).toContain('Only state-manager writes SAMS state. Instructions below to task it apply to other agents');
     expect(renderedCallerLayers).not.toContain('Do not write state entries directly — task state-manager');
   });
 

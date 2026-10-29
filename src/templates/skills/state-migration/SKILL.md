@@ -4,7 +4,7 @@ description: "Ingest existing state files, bootstrap from session history, or re
 ---
 
 # SAMS State Migration — Operational Protocol
-Edited by: Partner-Opus 2026-10-28T19:59-05:00 — CP-stm-115: the one-time convention pass receives its timing and notice clauses from /sams-state-update; history and reasons are in Git.
+Edited by: Partner-Opus 2026-10-28T21:00-05:00 — CP-stm-115: the one-time convention pass receives its timing and notice clauses from /sams-state-update; history and reasons are in Git.
 
 When loaded solely for the One-time convention pass, follow that subsection; the migration transfer and preflight procedures do not apply.
 

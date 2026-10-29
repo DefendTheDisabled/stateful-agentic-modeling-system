@@ -4,7 +4,7 @@ description: "Recognize and synthesize state-worthy understanding for persistenc
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Partner-Opus 2026-10-28T19:59-05:00 — CP-stm-115: state-manager mechanics leave the directors' skill; registry routing follows the deployment; earlier history is in Git.
+Edited by: Partner-Opus 2026-10-28T21:00-05:00 — CP-stm-115: state-manager mechanics leave the directors' skill; registry routing follows the deployment; earlier history is in Git.
 
 ## Purpose
 
@@ -102,7 +102,7 @@ When you write out an entry's full text, State-Manager starts from it and keeps 
 | `agent_state` | Compiled performance patterns | Agent → task types → strengths/limitations → delegation guidance |
 | `guide` | Pattern recognition — reusable schema | When this applies → approach → failure modes → variations |
 | `project_state` | Narrative synthesis | Phase outcomes → what changed → what it means |
-| `todo` | Minimal | Action item with context and dependencies; for a cross-project item, see Cross-Project State and Registry Items in your SAMS instructions |
+| `todo` | Minimal | Action item with context and dependencies; a cross-project item goes to the registry your deployment's instructions name, otherwise to SAMS's cross-project registry through state-manager |
 
 Metadata vocabulary: `epistemic_status` — `asserted` (default), `hypothesis`, `verified`, `disputed`, `eliminated`; `superseded` is applied by supersession. `subject_type` — `agent`, `tool`, `subsystem`, `concept`, `external_system`.
 

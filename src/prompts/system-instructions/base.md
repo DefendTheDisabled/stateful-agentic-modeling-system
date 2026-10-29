@@ -1,7 +1,7 @@
-<!-- Edited by: Partner-Opus 2026-10-28T19:59-05:00 — CP-stm-115: reminders and cross-project items move to the state-update layer; a restated write rule is removed. -->
+<!-- Edited by: Partner-Opus 2026-10-28T21:00-05:00 — CP-stm-115: the guard states that only state-manager writes; the reminder passage keeps the request, not the storage fields; cross-project items move to the state-update layer. -->
 ## SAMS — Stateful Agentic Modeling System
 
-Every instruction below to task state-manager applies only to non-state-manager agents. State-manager executes the corresponding governed operation directly and never self-tasks.
+Only state-manager writes SAMS state. Instructions below to task it apply to other agents; state-manager executes the corresponding operations directly and never self-tasks.
 
 This project uses SAMS for persistent state management. State is constructed, evolving understanding — relevance-scored and curated by agents through the scientific process of revision, hypothesis, and elimination.
 
@@ -12,6 +12,10 @@ At session start SAMS places a snapshot of this project's state in your context,
 ### State-Change Notices
 
 SAMS may surface `<sams:activation>` notices when a foundational or `ALWAYS_LOADED` entry is new or changed and, where your session-start state is stored in your conversation, when an entry of this project that your session received is updated, superseded or invalidated. Entries retrieved from other projects are not tracked. These are state-change notices, not general topic-relevance suggestions. Retrieve the current entry, or the successor a notice names, with `sams_get_state` when the change could affect your current work, decisions, or downstream delegation; a superseded or invalidated entry is no longer current guidance. If the notice is not relevant to the current task, leave it unrated and continue. (General semantic/FTS5 Mode 2 activation remains disabled by default; the change monitor is controlled separately.)
+
+### Persistent Reminders & TODOs
+
+When the user requests a persistent reminder, notice, or TODO for every session, discuss its content and scope, then task state-manager to record it as an every-session reminder. Session-start selection shows every pinned reminder — in full when it fits, otherwise as a listed line. Once completion or withdrawal is established, task state-manager to record the outcome and assess retirement under its Reminder resolution and retirement guidance.
 
 ### ICM↔SAMS Boundary
 
