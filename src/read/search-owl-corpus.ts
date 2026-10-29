@@ -2,17 +2,27 @@
  * CP-stm-114 R2b (test build only; the compiled search default is unchanged): OWL's in-process corpus cache. A
  * computation-only revision: every page, lane and rendered output equals the uncached path's (mode 'off', the 94b39ce3 code).
  * Author: Partner-Opus (CP-114 build stage, ses_e7a594437ffeiC1kFZoLCdRpBF) 2026-10-29T05:10-05:00
- * Edited by: Partner-Opus 2026-10-29T06:28-05:00 - re-audit R1 (case-insensitive shadow check), R2 (TEMP schema version in the
- * token), R3 (cold-reference models after a project rename), S2 (presence bounded by the call's rows)
+ * Edited by: Partner-Opus 2026-10-29T06:57-05:00 - third audit: reserved helpers guarded (A1); the equivalence contract stated with
+ * its three conditions; R3's project-model heuristic withdrawn (A2-A4 are the inherited rename defect, outside the contract)
  *
  * What is cached, per database file (owlDbKey): each row's header text and window model (with the project name it was built
  * under), and the IDF population's document frequency for every term (kept by deltas as rows join, leave or change). A row's
- * model is the window cache's (CP 3.10, keyed by entry_id, version and header fields): models take content as fixed by version
- * exactly as 3.10 already does. Raw content is NOT kept: every consumer that read it at 94b39ce3 (exact-route matching, lane
- * text) reads it fresh in the call's snapshot. Retention is bounded softly: when more than ROW_LIMIT rows are cached, the next
- * call drops the whole cache first (one call may exceed it; a population above it refills every call). Equivalence target: the
- * page a cold 94b39ce3 process returns for the same database state and handle. The only warm-state input of the reference that
- * could differ is the window cache's project-less key after a project rename; projectModel gives the cold model there (re-audit R3).
+ * model is the window cache's (CP 3.10, keyed by entry_id, version and header fields). Raw content is NOT kept: every consumer
+ * that read it at 94b39ce3 (exact-route matching, lane text) reads it fresh in the call's snapshot. Retention is bounded softly:
+ * when more than ROW_LIMIT rows are cached, the next call drops the whole cache first (one call may exceed it; a population
+ * above it refills every call).
+ *
+ * Equivalence contract: every call returns exactly what 94b39ce3 returns (page, lane, trace, rendered output) in every history
+ * where
+ *  (a) an entry's content is fixed by its version (CP 3.10's existing premise, which 94b39ce3's window cache already relies on);
+ *  (b) no other code writes or pre-creates the reserved TEMP objects named sams_owl114_* (DML on the counter is refused by guard
+ *      triggers; dropping a guard or trigger is TEMP DDL and changes the token; objects found before this module creates them
+ *      make the connection tokenless, validated every call);
+ *  (c) a database's project identity (project_meta project_id/project_name) does not change while this process has it open.
+ *      SAMS sets it once (INSERT OR IGNORE at plugin init) and has no path that changes it. Under (a) and (c) a warm 94b39ce3 and
+ *      a cold one agree. Outside (c), 94b39ce3 itself keeps the old name per handle (owlProjectNames) and serves window-cache
+ *      models built for it until eviction, so its output depends on handle age and eviction history and no cache revision can be
+ *      identical to it there; implementation must key models by project and resolve the name per call on every route.
  *
  * Which calls may use it (search.ts): outside replay, outside a caller's open transaction (state seen inside one could be rolled
  * back after being recorded: audit M1), and when no TEMP table or view shadows state_entries (owlCorpusUsable: audit M2).
@@ -23,8 +33,9 @@
  *    same connection. token = PRAGMA data_version (moves when ANY other connection commits) | a TEMP-trigger counter on
  *    main.state_entries (moves with this connection's own row inserts, updates and deletes, and rolls back with them) |
  *    PRAGMA schema_version (moves on any DDL) | PRAGMA temp.schema_version (moves on any TEMP DDL, so a helper trigger dropped
- *    and recreated between calls cannot reproduce the token: re-audit R2). The three TEMP triggers must all be present, or there
- *    is no token. Rows and the population stamped with the current epoch are then used without reading them. A TEMP table or
+ *    and recreated between calls cannot reproduce the token: re-audit R2). The counter can only increase (guard triggers refuse
+ *    any other insert, update or delete: third audit A1), so an equal token means no own write since. All six TEMP triggers
+ *    must be present and created by this module on this connection, or there is no token. Rows and the population stamped with the current epoch are then used without reading them. A TEMP table or
  *    view named state_entries in any letter case disables the cache for the call (re-audit R1).
  *  - Validated (no token, a changed token, or another connection opened a later epoch): a new epoch opens; the rows the call
  *    needs are re-read narrowly (version, title, compact_summary; the population's other rows also entry_id and header
@@ -34,7 +45,7 @@
  */
 import type { Database } from 'bun:sqlite';
 import type { Idf } from './search-coverage.js';
-import { owlEntryModel, owlOccurrence, owlOwnIdTokens, type OwlEntryModel, type OwlEntryText, type OwlPresence } from './search-owl.js';
+import { owlOccurrence, type OwlEntryModel, type OwlEntryText, type OwlPresence } from './search-owl.js';
 
 export type OwlCorpusMode = 'token' | 'validate' | 'off' | 'stale-control';
 /**
@@ -46,7 +57,7 @@ export const OWL_CORPUS = {
   mode: 'token' as OwlCorpusMode,
   /** Test seam: presence strategy ('auto' chooses per call; both strategies give identical arrays). */
   presence: 'auto' as 'auto' | 'postings' | 'rows',
-  stats: { trusted: 0, validated: 0, headRows: 0, contentRows: 0, dfBuilds: 0, dfDeltas: 0, tokenless: 0, narrowMismatch: 0, projectRebuilds: 0, presenceRows: 0 },
+  stats: { trusted: 0, validated: 0, headRows: 0, contentRows: 0, dfBuilds: 0, dfDeltas: 0, tokenless: 0, narrowMismatch: 0, presenceRows: 0 },
 };
 export function owlCorpusReset(): void {
   FILES.clear(); ROWS = 0;
@@ -76,25 +87,36 @@ const CONNS = new WeakMap<Database, { token: string; epoch: number; key: string 
 const ENSURED = new WeakMap<Database, boolean>();
 
 const GEN = 'sams_owl114_gen', TRIGGERS = ['sams_owl114_ins', 'sams_owl114_upd', 'sams_owl114_del'] as const;
-/** Before the call's read snapshot: create this connection's TEMP counter and triggers once (token mode only). */
+const GUARDS = ['sams_owl114_gen_ins', 'sams_owl114_gen_upd', 'sams_owl114_gen_del'] as const;
+/**
+ * Before the call's read snapshot: create this connection's TEMP counter, its watch triggers and its guards, once (token mode
+ * only). Reserved objects already present on a connection this module has not set up were not created by it (contract (b)):
+ * that connection is never trusted. A connection whose objects later go missing stays untrusted (validated every call).
+ */
 export function owlCorpusEnsure(db: Database): void {
-  if (OWL_CORPUS.mode !== 'token' || ENSURED.get(db)) return;
+  if (OWL_CORPUS.mode !== 'token' || ENSURED.has(db)) return;
   try {
-    db.exec(`CREATE TEMP TABLE IF NOT EXISTS ${GEN} (g INTEGER NOT NULL);
-      INSERT INTO ${GEN} (g) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM ${GEN});
-      CREATE TEMP TRIGGER IF NOT EXISTS ${TRIGGERS[0]} AFTER INSERT ON main.state_entries BEGIN UPDATE ${GEN} SET g = g + 1; END;
-      CREATE TEMP TRIGGER IF NOT EXISTS ${TRIGGERS[1]} AFTER UPDATE ON main.state_entries BEGIN UPDATE ${GEN} SET g = g + 1; END;
-      CREATE TEMP TRIGGER IF NOT EXISTS ${TRIGGERS[2]} AFTER DELETE ON main.state_entries BEGIN UPDATE ${GEN} SET g = g + 1; END;`);
+    const found = db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM temp.sqlite_master WHERE name LIKE 'sams\\_owl114\\_%' ESCAPE '\\'").get()!.n;
+    if (found > 0) { ENSURED.set(db, false); return; }
+    db.exec(`CREATE TEMP TABLE ${GEN} (g INTEGER NOT NULL);
+      INSERT INTO ${GEN} (g) VALUES (0);
+      CREATE TEMP TRIGGER ${GUARDS[0]} BEFORE INSERT ON ${GEN} BEGIN SELECT RAISE(ABORT, 'reserved: ${GEN}'); END;
+      CREATE TEMP TRIGGER ${GUARDS[1]} BEFORE UPDATE ON ${GEN} WHEN NEW.g IS NOT OLD.g + 1 BEGIN SELECT RAISE(ABORT, 'reserved: ${GEN}'); END;
+      CREATE TEMP TRIGGER ${GUARDS[2]} BEFORE DELETE ON ${GEN} BEGIN SELECT RAISE(ABORT, 'reserved: ${GEN}'); END;
+      CREATE TEMP TRIGGER ${TRIGGERS[0]} AFTER INSERT ON main.state_entries BEGIN UPDATE ${GEN} SET g = g + 1; END;
+      CREATE TEMP TRIGGER ${TRIGGERS[1]} AFTER UPDATE ON main.state_entries BEGIN UPDATE ${GEN} SET g = g + 1; END;
+      CREATE TEMP TRIGGER ${TRIGGERS[2]} AFTER DELETE ON main.state_entries BEGIN UPDATE ${GEN} SET g = g + 1; END;`);
     ENSURED.set(db, true);
   } catch { ENSURED.set(db, false); }
 }
 function readToken(db: Database): string | null {
-  if (OWL_CORPUS.mode !== 'token') return null;
+  if (OWL_CORPUS.mode !== 'token' || ENSURED.get(db) !== true) return null;
   try {
     const present = (db.query<{ n: number }, []>(
-      `SELECT COUNT(*) AS n FROM temp.sqlite_master WHERE type = 'trigger' AND tbl_name = 'state_entries' AND name IN ('${TRIGGERS.join("', '")}')`).get())?.n;
+      `SELECT COUNT(*) AS n FROM temp.sqlite_master WHERE type = 'trigger' AND ((tbl_name = 'state_entries' AND name IN ('${TRIGGERS.join("', '")}'))
+        OR (tbl_name = '${GEN}' AND name IN ('${GUARDS.join("', '")}')))`).get())?.n;
     const gen = db.query<{ g: number }, []>(`SELECT g FROM temp.${GEN}`).get();
-    if (present !== TRIGGERS.length || !gen) { ENSURED.set(db, false); return null; }
+    if (present !== TRIGGERS.length + GUARDS.length || !gen) { ENSURED.set(db, false); return null; }
     const dv = db.query<{ data_version: number }, []>('PRAGMA data_version').get()!.data_version;
     const sv = db.query<{ schema_version: number }, []>('PRAGMA schema_version').get()!.schema_version;
     // Re-audit R2: the TEMP schema's own version moves on any TEMP DDL, so a helper trigger dropped and recreated between calls
@@ -266,7 +288,7 @@ export class OwlCorpusCall {
       if (!content.has(h.id)) throw new Error(`CP114 OWL: row ${h.id} unreadable`);
       const text: OwlEntryText = { entry_id: h.entry_id, title: h.title, summary: h.compact_summary, subject: h.subject_id, section: h.section, tags: h.tags,
         triggers: h.triggers, content: content.get(h.id) ?? '' };
-      const model = projectModel(this.modelOf(text, h.version), text, this.project);
+      const model = this.modelOf(text, h.version);
       const st: RowState = { id: h.id, version: h.version, project: this.project, text: { ...text, content: '' }, model, stamp: this.epoch, slot: -1 };
       if (!this.file.rows.has(h.id)) ROWS++; else this.file.idx.dead++;
       indexRow(this.file.idx, st);
@@ -277,17 +299,6 @@ export class OwlCorpusCall {
 }
 
 function newIndex(): TermIndex { return { post: new Map(), slots: 0, dead: 0, map: new Int32Array(0), mark: new Int32Array(0), gen: 0 }; }
-/**
- * Re-audit R3: the model a call uses is the one a cold 94b39ce3 process would build for this handle's project name. The window
- * cache's key omits the project (inherited), so after a project rename it can return a model whose own-ID tokens name the old
- * project until that key is evicted; when it does, the row's model is rebuilt for the current name (not stored in the window cache,
- * whose behaviour stays the reference's). Entries without a numeric own ID have no project-dependent tokens.
- */
-function projectModel(m: OwlEntryModel, text: OwlEntryText, project: string): OwlEntryModel {
-  const own = owlOwnIdTokens(project, text.entry_id);
-  if (own.length && !m.header.has(own[0]!)) { OWL_CORPUS.stats.projectRebuilds++; return owlEntryModel(text, project); }
-  return m;
-}
 function indexRow(idx: TermIndex, st: RowState): void {
   st.slot = idx.slots++;
   for (const t of st.model.whole) {

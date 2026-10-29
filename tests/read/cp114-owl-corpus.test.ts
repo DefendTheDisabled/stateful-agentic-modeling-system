@@ -11,7 +11,7 @@ import { Database } from 'bun:sqlite';
 import { mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { applySchema } from '../../src/core/schema.js';
-import { collectOwlPhase1, OWL_CACHE, searchStateProject } from '../../src/read/search.js';
+import { collectOwlPhase1, searchStateProject } from '../../src/read/search.js';
 import { OWL_CORPUS, owlCorpusReset, type OwlCorpusMode } from '../../src/read/search-owl-corpus.js';
 import { owlEntryModel, OWL_ALL_ON, owlIdf, owlOccurrence, owlQueryTerms, owlScoreCall, validateOwlParams, type OwlPresence } from '../../src/read/search-owl.js';
 import { evidenceTie } from '../../src/read/search-experiment.js';
@@ -256,7 +256,7 @@ describe('CP114 R2b corpus cache: audit regressions (M1-M3, content without a ve
   });
 });
 
-describe('CP114 R2b corpus cache: re-audit regressions (R1-R3)', () => {
+describe('CP114 R2b corpus cache: re-audit and third-audit regressions (R1, R2, A1)', () => {
   test('R1: a TEMP table or view named STATE_ENTRIES or State_Entries shadows state_entries: the page equals the uncached path', async () => {
     for (const spelling of ['STATE_ENTRIES', 'State_Entries']) for (const kind of ['table', 'view'] as const) {
       fresh(); const db = open(); owlCorpusReset();
@@ -281,22 +281,45 @@ describe('CP114 R2b corpus cache: re-audit regressions (R1-R3)', () => {
     expect(await run(db, 'token', 'CP-stm-777')).toBe(off);
     db.close();
   });
-  test('R3: after a project rename seen by a new handle, the page equals a cold uncached process, before and after window-cache eviction', async () => {
-    fresh(); let db = open(); owlCorpusReset(); (OWL_CACHE as any).map.clear();
-    const id = await create(db, 'memo', 'placeholder'), n = id.slice(id.lastIndexOf(':') + 1);
-    db.query('UPDATE state_entries SET content = ?, version = version + 1 WHERE entry_id = ?').run(`owlr gamma opening ${n}. ` + 'routine filler '.repeat(500) + `\n\nowlr:${n} gamma`, id);
-    const q = `"owlr:${n} gamma"`;
-    await run(db, 'off', q); await run(db, 'token', q); db.close(); // the window cache now holds models built for the old project name
-    db = open(); db.query("UPDATE project_meta SET value = 'owlr' WHERE key = 'project_id'").run();
-    const tok = await run(db, 'token', q);
-    const warmOff = await run(db, 'off', q); // the reference while its window cache still holds the old project's model
-    (OWL_CACHE as any).map.clear();
-    const cold = await run(db, 'off', q);
-    expect(warmOff).not.toBe(cold); // the scenario reaches the inherited project-less key (discriminates)
-    expect(tok).toBe(cold);
-    expect(OWL_CORPUS.stats.projectRebuilds).toBeGreaterThan(0);
-    (OWL_CACHE as any).map.clear();
-    expect(await run(db, 'token', q)).toBe(cold);
+  test('A1: the counter only increases: a reset after an own write is refused (as are insert and delete), and the page follows the write', async () => {
+    fresh(); const db = open(); owlCorpusReset();
+    const before = await run(db, 'off', 'CP-stm-777'); await run(db, 'token', 'CP-stm-777');
+    const g0 = db.query<{ g: number }, []>('SELECT g FROM temp.sams_owl114_gen').get()!.g;
+    db.query("UPDATE main.state_entries SET title = 'CP-stm-777' WHERE entry_id = ?").run(ids[1]!);
+    expect(() => db.exec(`UPDATE temp.sams_owl114_gen SET g = ${g0}`)).toThrow();
+    expect(() => db.exec('DELETE FROM temp.sams_owl114_gen')).toThrow();
+    expect(() => db.exec('INSERT INTO temp.sams_owl114_gen (g) VALUES (0)')).toThrow();
+    expect(db.query<{ g: number }, []>('SELECT g FROM temp.sams_owl114_gen').get()!.g).toBeGreaterThan(g0);
+    const off = await run(db, 'off', 'CP-stm-777');
+    expect(off).not.toBe(before);
+    expect(await run(db, 'token', 'CP-stm-777')).toBe(off);
+    db.close();
+  });
+  test('A1: a guard dropped, the write, the counter reset, the guard recreated, all between calls: the token changes and the page follows', async () => {
+    fresh(); const db = open(); owlCorpusReset();
+    const before = await run(db, 'off', 'CP-stm-777'); await run(db, 'token', 'CP-stm-777');
+    const g0 = db.query<{ g: number }, []>('SELECT g FROM temp.sams_owl114_gen').get()!.g;
+    db.exec('DROP TRIGGER temp.sams_owl114_gen_upd');
+    db.query("UPDATE main.state_entries SET title = 'CP-stm-777' WHERE entry_id = ?").run(ids[1]!);
+    db.exec(`UPDATE temp.sams_owl114_gen SET g = ${g0}`);
+    db.exec("CREATE TEMP TRIGGER sams_owl114_gen_upd BEFORE UPDATE ON sams_owl114_gen WHEN NEW.g IS NOT OLD.g + 1 BEGIN SELECT RAISE(ABORT, 'reserved: sams_owl114_gen'); END;");
+    const off = await run(db, 'off', 'CP-stm-777');
+    expect(off).not.toBe(before);
+    expect(await run(db, 'token', 'CP-stm-777')).toBe(off);
+    db.close();
+  });
+  test('A1: reserved objects created by other code before this module: the connection is never trusted, and the page follows a write', async () => {
+    fresh(); const db = open(); owlCorpusReset();
+    db.exec('CREATE TEMP TABLE sams_owl114_gen (g INTEGER NOT NULL); INSERT INTO sams_owl114_gen (g) VALUES (0);');
+    const before = await run(db, 'off', 'CP-stm-777');
+    expect(await run(db, 'token', 'CP-stm-777')).toBe(before);
+    expect(await run(db, 'token', 'CP-stm-777')).toBe(before);
+    db.query("UPDATE main.state_entries SET title = 'CP-stm-777' WHERE entry_id = ?").run(ids[1]!);
+    const off = await run(db, 'off', 'CP-stm-777');
+    expect(off).not.toBe(before);
+    expect(await run(db, 'token', 'CP-stm-777')).toBe(off);
+    expect(OWL_CORPUS.stats.trusted).toBe(0);
+    expect(OWL_CORPUS.stats.tokenless).toBeGreaterThan(0);
     db.close();
   });
 });
