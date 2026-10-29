@@ -40,6 +40,8 @@ describe('CP114 OWL identifier tokens', () => {
   });
   test('bare integers are not IDs; no partial-word matches', () => {
     expect(owlJoinedTokens('entry 1628 in 2026')).toEqual([]);
+    // R-7 (owner): short B-labels are not build numbers
+    expect(owlJoinedTokens('B2 and b3 and B123')).toEqual([]);
     expect(owlJoinedTokens('XCP-114 cpu-114 CP-114a')).toEqual([]);
     expect(owlQueryTerms('1628 decisions', true)).toEqual(queryTerms('1628 decisions'));
   });

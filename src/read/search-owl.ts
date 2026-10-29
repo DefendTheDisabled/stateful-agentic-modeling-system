@@ -104,8 +104,10 @@ const ID_PATTERNS: readonly { re: RegExp; emit: (m: RegExpExecArray) => string[]
     emit: m => { const n = stripZeros(m[2]!); return m[1] ? [`id#${m[1]}#${n}`, `id#${n}`] : [`id#${n}`]; } },
   // versioned name v?\d+(?:\.\d+)+ -> ver#<digits and dots>
   { re: /(?<![a-z0-9.])v?(\d+(?:\.\d+)+)(?![a-z0-9]|\.\d)/g, emit: m => [`ver#${m[1]}`] },
-  // the table's own example b11811 -> ver#b11811 (a build number; not covered by the written pattern; reading R-7)
-  { re: /(?<![a-z0-9])b(\d+)(?![a-z0-9])/g, emit: m => [`ver#b${m[1]}`] },
+  // the table's own example b11811 -> ver#b11811 (a build number; not covered by the written pattern; reading R-7).
+  // Owner's R-7 decision (2026-10-29, before any OWL result): build numbers only, b + at least four digits, so that
+  // short labels such as B2 or B3 (sets, stages) are not read as versions.
+  { re: /(?<![a-z0-9])b(\d{4,})(?![a-z0-9])/g, emit: m => [`ver#b${m[1]}`] },
   // code identifier [a-z][a-z0-9]*(?:_[a-z0-9]+)+ -> the whole snake_case string
   { re: /(?<![a-z0-9_])[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?![a-z0-9_])/g, emit: m => [m[0]] },
 ];
