@@ -2,12 +2,17 @@
  * CP-stm-114 R2b (test build only; the compiled search default is unchanged): OWL's in-process corpus cache. A
  * computation-only revision: every page, lane and rendered output equals the uncached path's (mode 'off', the 94b39ce3 code).
  * Author: Partner-Opus (CP-114 build stage, ses_e7a594437ffeiC1kFZoLCdRpBF) 2026-10-29T05:10-05:00
+ * Edited by: Partner-Opus 2026-10-29T06:28-05:00 - re-audit R1 (case-insensitive shadow check), R2 (TEMP schema version in the
+ * token), R3 (cold-reference models after a project rename), S2 (presence bounded by the call's rows)
  *
  * What is cached, per database file (owlDbKey): each row's header text and window model (with the project name it was built
  * under), and the IDF population's document frequency for every term (kept by deltas as rows join, leave or change). A row's
  * model is the window cache's (CP 3.10, keyed by entry_id, version and header fields): models take content as fixed by version
  * exactly as 3.10 already does. Raw content is NOT kept: every consumer that read it at 94b39ce3 (exact-route matching, lane
- * text) reads it fresh in the call's snapshot. Retention is bounded (ROW_LIMIT, whole-cache drop).
+ * text) reads it fresh in the call's snapshot. Retention is bounded softly: when more than ROW_LIMIT rows are cached, the next
+ * call drops the whole cache first (one call may exceed it; a population above it refills every call). Equivalence target: the
+ * page a cold 94b39ce3 process returns for the same database state and handle. The only warm-state input of the reference that
+ * could differ is the window cache's project-less key after a project rename; projectModel gives the cold model there (re-audit R3).
  *
  * Which calls may use it (search.ts): outside replay, outside a caller's open transaction (state seen inside one could be rolled
  * back after being recorded: audit M1), and when no TEMP table or view shadows state_entries (owlCorpusUsable: audit M2).
@@ -17,8 +22,10 @@
  *  - Trusted ('token' mode only): the connection's token is unchanged since the file's current epoch was opened through this
  *    same connection. token = PRAGMA data_version (moves when ANY other connection commits) | a TEMP-trigger counter on
  *    main.state_entries (moves with this connection's own row inserts, updates and deletes, and rolls back with them) |
- *    PRAGMA schema_version (moves on any DDL). The three TEMP triggers must all be present, or there is no token. Rows and
- *    the population stamped with the current epoch are then used without reading them.
+ *    PRAGMA schema_version (moves on any DDL) | PRAGMA temp.schema_version (moves on any TEMP DDL, so a helper trigger dropped
+ *    and recreated between calls cannot reproduce the token: re-audit R2). The three TEMP triggers must all be present, or there
+ *    is no token. Rows and the population stamped with the current epoch are then used without reading them. A TEMP table or
+ *    view named state_entries in any letter case disables the cache for the call (re-audit R1).
  *  - Validated (no token, a changed token, or another connection opened a later epoch): a new epoch opens; the rows the call
  *    needs are re-read narrowly (version, title, compact_summary; the population's other rows also entry_id and header
  *    fields) and compared with the cached row; only new or differing rows are read in full and rebuilt.
@@ -27,7 +34,7 @@
  */
 import type { Database } from 'bun:sqlite';
 import type { Idf } from './search-coverage.js';
-import { owlOccurrence, type OwlEntryModel, type OwlEntryText, type OwlPresence } from './search-owl.js';
+import { owlEntryModel, owlOccurrence, owlOwnIdTokens, type OwlEntryModel, type OwlEntryText, type OwlPresence } from './search-owl.js';
 
 export type OwlCorpusMode = 'token' | 'validate' | 'off' | 'stale-control';
 /**
@@ -37,7 +44,9 @@ export type OwlCorpusMode = 'token' | 'validate' | 'off' | 'stale-control';
  */
 export const OWL_CORPUS = {
   mode: 'token' as OwlCorpusMode,
-  stats: { trusted: 0, validated: 0, headRows: 0, contentRows: 0, dfBuilds: 0, dfDeltas: 0, tokenless: 0, narrowMismatch: 0 },
+  /** Test seam: presence strategy ('auto' chooses per call; both strategies give identical arrays). */
+  presence: 'auto' as 'auto' | 'postings' | 'rows',
+  stats: { trusted: 0, validated: 0, headRows: 0, contentRows: 0, dfBuilds: 0, dfDeltas: 0, tokenless: 0, narrowMismatch: 0, projectRebuilds: 0, presenceRows: 0 },
 };
 export function owlCorpusReset(): void {
   FILES.clear(); ROWS = 0;
@@ -55,7 +64,7 @@ interface PopState { ids: number[]; states: RowState[]; df: Map<string, number>;
  * Term index over the file's row states (for owlScoreCall's presence): per token, the slots of the row states whose whole holds
  * it, with owlOccurrence's mask. A replaced row state's slot goes dead (never mapped again); dead slots are compacted away.
  */
-interface TermIndex { post: Map<string, { s: number[]; o: number[] }>; slots: number; dead: number; map: Int32Array }
+interface TermIndex { post: Map<string, { s: number[]; o: number[] }>; slots: number; dead: number; map: Int32Array; mark: Int32Array; gen: number }
 interface FileState { rows: Map<number, RowState>; pop: PopState | null; epoch: number; idx: TermIndex }
 const FILES = new Map<string, FileState>();
 /** Retention bound (audit S1): at this many cached rows across all files the whole cache is dropped (as OWL_CACHE clears at its limit). */
@@ -88,7 +97,10 @@ function readToken(db: Database): string | null {
     if (present !== TRIGGERS.length || !gen) { ENSURED.set(db, false); return null; }
     const dv = db.query<{ data_version: number }, []>('PRAGMA data_version').get()!.data_version;
     const sv = db.query<{ schema_version: number }, []>('PRAGMA schema_version').get()!.schema_version;
-    return `${dv}|${gen.g}|${sv}`;
+    // Re-audit R2: the TEMP schema's own version moves on any TEMP DDL, so a helper trigger dropped and recreated between calls
+    // (with writes it never saw in between) cannot reproduce the remembered token; current presence alone does not prove coverage.
+    const tv = db.query<{ schema_version: number }, []>('PRAGMA temp.schema_version').get()!.schema_version;
+    return `${dv}|${gen.g}|${sv}|${tv}`;
   } catch { ENSURED.set(db, false); return null; }
 }
 
@@ -99,7 +111,8 @@ function readToken(db: Database): string | null {
  */
 export function owlCorpusUsable(db: Database): boolean {
   if (OWL_CORPUS.mode === 'off') return false;
-  try { return db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM temp.sqlite_master WHERE name = 'state_entries' AND type IN ('table', 'view')").get()!.n === 0; }
+  // Re-audit R1: SQLite resolves identifiers case-insensitively, so STATE_ENTRIES or State_Entries shadows as well
+  try { return db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM temp.sqlite_master WHERE name = 'state_entries' COLLATE NOCASE AND type IN ('table', 'view')").get()!.n === 0; }
   catch { return false; }
 }
 
@@ -156,20 +169,38 @@ export class OwlCorpusCall {
     return out;
   }
 
-  /** owlScoreCall's presence for rows returned by rows() in this call: each row's present query terms (ascending) with owlOccurrence masks. */
-  presence(rows: readonly OwlCorpusRow[], terms: readonly string[]): OwlPresence {
+  /**
+   * owlScoreCall's presence for rows returned by rows() in this call: each row's present query terms (ascending term index) with
+   * owlOccurrence masks. Two strategies give the same arrays (the index stores owlOccurrence for every token of a row's whole):
+   * walking the query terms' postings, or probing each row's whole for each term. 'auto' takes the rows strategy when its probes
+   * (weighted 8x a posting step) are fewer than the postings, so the work is bounded by the call's rows, not the cached population
+   * (re-audit S2). Marking the rows is per row (a call stamp), not a sweep of every slot. `strategy` is a test seam.
+   */
+  presence(rows: readonly OwlCorpusRow[], terms: readonly string[], strategy: 'auto' | 'postings' | 'rows' = OWL_CORPUS.presence): OwlPresence {
     let ix = this.file.idx;
     if (ix.dead > Math.max(2000, ix.slots - ix.dead)) { ix = newIndex(); for (const st of this.file.rows.values()) indexRow(ix, st); this.file.idx = ix; }
-    if (ix.map.length < ix.slots) ix.map = new Int32Array(Math.max(ix.slots, 2 * ix.map.length, 1024));
-    const map = ix.map; map.fill(-1, 0, ix.slots);
-    for (let i = 0; i < rows.length; i++) map[rows[i]!.slot] = i;
     const n = rows.length, start = new Int32Array(n + 1), posts = terms.map(t => ix.post.get(t));
-    for (const p of posts) if (p) for (const s of p.s) { const ci = map[s]!; if (ci >= 0) start[ci + 1]!++; }
+    let total = 0; for (const p of posts) if (p) total += p.s.length;
+    if (strategy === 'rows' || (strategy === 'auto' && 8 * n * terms.length < total)) {
+      OWL_CORPUS.stats.presenceRows++;
+      const tj: number[] = [], oc: number[] = [];
+      for (let i = 0; i < n; i++) {
+        const m = rows[i]!.model;
+        for (let j = 0; j < terms.length; j++) { const t = terms[j]!; if (m.whole.has(t)) { tj.push(j); oc.push(owlOccurrence(m, t)); } }
+        start[i + 1] = tj.length;
+      }
+      return { start, term: Int32Array.from(tj), occ: Int32Array.from(oc) };
+    }
+    if (ix.map.length < ix.slots) { const cap = Math.max(ix.slots, 2 * ix.map.length, 1024); ix.map = new Int32Array(cap); ix.mark = new Int32Array(cap); ix.gen = 0; }
+    if (++ix.gen > 0x3fffffff) { ix.mark.fill(0); ix.gen = 1; }
+    const g = ix.gen, map = ix.map, mark = ix.mark;
+    for (let i = 0; i < n; i++) { const s = rows[i]!.slot; mark[s] = g; map[s] = i; }
+    for (const p of posts) if (p) for (const s of p.s) if (mark[s] === g) start[map[s]! + 1]!++;
     for (let i = 0; i < n; i++) start[i + 1]! += start[i]!;
     const term = new Int32Array(start[n]!), occ = new Int32Array(start[n]!), pos = start.slice(0, n);
     for (let j = 0; j < posts.length; j++) {
       const p = posts[j]; if (!p) continue;
-      for (let e = 0; e < p.s.length; e++) { const ci = map[p.s[e]!]!; if (ci >= 0) { const q = pos[ci]!++; term[q] = j; occ[q] = p.o[e]!; } }
+      for (let e = 0; e < p.s.length; e++) { const s = p.s[e]!; if (mark[s] === g) { const q = pos[map[s]!]!++; term[q] = j; occ[q] = p.o[e]!; } }
     }
     return { start, term, occ };
   }
@@ -235,7 +266,7 @@ export class OwlCorpusCall {
       if (!content.has(h.id)) throw new Error(`CP114 OWL: row ${h.id} unreadable`);
       const text: OwlEntryText = { entry_id: h.entry_id, title: h.title, summary: h.compact_summary, subject: h.subject_id, section: h.section, tags: h.tags,
         triggers: h.triggers, content: content.get(h.id) ?? '' };
-      const model = this.modelOf(text, h.version);
+      const model = projectModel(this.modelOf(text, h.version), text, this.project);
       const st: RowState = { id: h.id, version: h.version, project: this.project, text: { ...text, content: '' }, model, stamp: this.epoch, slot: -1 };
       if (!this.file.rows.has(h.id)) ROWS++; else this.file.idx.dead++;
       indexRow(this.file.idx, st);
@@ -245,7 +276,18 @@ export class OwlCorpusCall {
   }
 }
 
-function newIndex(): TermIndex { return { post: new Map(), slots: 0, dead: 0, map: new Int32Array(0) }; }
+function newIndex(): TermIndex { return { post: new Map(), slots: 0, dead: 0, map: new Int32Array(0), mark: new Int32Array(0), gen: 0 }; }
+/**
+ * Re-audit R3: the model a call uses is the one a cold 94b39ce3 process would build for this handle's project name. The window
+ * cache's key omits the project (inherited), so after a project rename it can return a model whose own-ID tokens name the old
+ * project until that key is evicted; when it does, the row's model is rebuilt for the current name (not stored in the window cache,
+ * whose behaviour stays the reference's). Entries without a numeric own ID have no project-dependent tokens.
+ */
+function projectModel(m: OwlEntryModel, text: OwlEntryText, project: string): OwlEntryModel {
+  const own = owlOwnIdTokens(project, text.entry_id);
+  if (own.length && !m.header.has(own[0]!)) { OWL_CORPUS.stats.projectRebuilds++; return owlEntryModel(text, project); }
+  return m;
+}
 function indexRow(idx: TermIndex, st: RowState): void {
   st.slot = idx.slots++;
   for (const t of st.model.whole) {

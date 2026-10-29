@@ -11,7 +11,7 @@ import { Database } from 'bun:sqlite';
 import { mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { applySchema } from '../../src/core/schema.js';
-import { collectOwlPhase1, searchStateProject } from '../../src/read/search.js';
+import { collectOwlPhase1, OWL_CACHE, searchStateProject } from '../../src/read/search.js';
 import { OWL_CORPUS, owlCorpusReset, type OwlCorpusMode } from '../../src/read/search-owl-corpus.js';
 import { owlEntryModel, OWL_ALL_ON, owlIdf, owlOccurrence, owlQueryTerms, owlScoreCall, validateOwlParams, type OwlPresence } from '../../src/read/search-owl.js';
 import { evidenceTie } from '../../src/read/search-experiment.js';
@@ -256,6 +256,51 @@ describe('CP114 R2b corpus cache: audit regressions (M1-M3, content without a ve
   });
 });
 
+describe('CP114 R2b corpus cache: re-audit regressions (R1-R3)', () => {
+  test('R1: a TEMP table or view named STATE_ENTRIES or State_Entries shadows state_entries: the page equals the uncached path', async () => {
+    for (const spelling of ['STATE_ENTRIES', 'State_Entries']) for (const kind of ['table', 'view'] as const) {
+      fresh(); const db = open(); owlCorpusReset();
+      const before = await run(db, 'off', 'CP-stm-777'); await run(db, 'token', 'CP-stm-777');
+      if (kind === 'table') { db.exec(`CREATE TEMP TABLE ${spelling} AS SELECT * FROM main.state_entries`); db.query(`UPDATE temp.${spelling} SET title = 'CP-stm-777' WHERE entry_id = ?`).run(ids[1]!); }
+      else { db.exec('CREATE TEMP TABLE shadow_rows AS SELECT * FROM main.state_entries'); db.exec(`CREATE TEMP VIEW ${spelling} AS SELECT * FROM temp.shadow_rows`); db.query("UPDATE temp.shadow_rows SET title = 'CP-stm-777' WHERE entry_id = ?").run(ids[1]!); }
+      const off = await run(db, 'off', 'CP-stm-777');
+      expect(off).not.toBe(before); // the shadow really changes what the search reads
+      expect(await run(db, 'token', 'CP-stm-777')).toBe(off);
+      expect(await run(db, 'validate', 'CP-stm-777')).toBe(off);
+      db.close();
+    }
+  });
+  test('R2: a helper trigger dropped, a write it never saw, the trigger recreated identically, all between calls: the page equals the uncached path', async () => {
+    fresh(); const db = open(); owlCorpusReset();
+    const before = await run(db, 'off', 'CP-stm-777'); await run(db, 'token', 'CP-stm-777');
+    db.exec('DROP TRIGGER temp.sams_owl114_upd');
+    db.query("UPDATE main.state_entries SET title = 'CP-stm-777' WHERE entry_id = ?").run(ids[1]!);
+    db.exec('CREATE TEMP TRIGGER sams_owl114_upd AFTER UPDATE ON main.state_entries BEGIN UPDATE sams_owl114_gen SET g = g + 1; END;');
+    const off = await run(db, 'off', 'CP-stm-777');
+    expect(off).not.toBe(before);
+    expect(await run(db, 'token', 'CP-stm-777')).toBe(off);
+    db.close();
+  });
+  test('R3: after a project rename seen by a new handle, the page equals a cold uncached process, before and after window-cache eviction', async () => {
+    fresh(); let db = open(); owlCorpusReset(); (OWL_CACHE as any).map.clear();
+    const id = await create(db, 'memo', 'placeholder'), n = id.slice(id.lastIndexOf(':') + 1);
+    db.query('UPDATE state_entries SET content = ?, version = version + 1 WHERE entry_id = ?').run(`owlr gamma opening ${n}. ` + 'routine filler '.repeat(500) + `\n\nowlr:${n} gamma`, id);
+    const q = `"owlr:${n} gamma"`;
+    await run(db, 'off', q); await run(db, 'token', q); db.close(); // the window cache now holds models built for the old project name
+    db = open(); db.query("UPDATE project_meta SET value = 'owlr' WHERE key = 'project_id'").run();
+    const tok = await run(db, 'token', q);
+    const warmOff = await run(db, 'off', q); // the reference while its window cache still holds the old project's model
+    (OWL_CACHE as any).map.clear();
+    const cold = await run(db, 'off', q);
+    expect(warmOff).not.toBe(cold); // the scenario reaches the inherited project-less key (discriminates)
+    expect(tok).toBe(cold);
+    expect(OWL_CORPUS.stats.projectRebuilds).toBeGreaterThan(0);
+    (OWL_CACHE as any).map.clear();
+    expect(await run(db, 'token', q)).toBe(cold);
+    db.close();
+  });
+});
+
 describe('CP114 R2b corpus cache: transactions and connections', () => {
   test('a rolled-back own write leaves the cache valid and the page unchanged', async () => {
     fresh(); const db = open(); owlCorpusReset();
@@ -271,6 +316,17 @@ describe('CP114 R2b corpus cache: transactions and connections', () => {
       for (const db of [a, b, a]) expect(await run(db, 'token', Q)).toBe(await run(db, 'off', Q));
     }
     a.close(); b.close();
+  });
+  test('presence strategies (postings, rows, auto) give the uncached page for filtered, archived and exact calls', async () => {
+    fresh(); const db = open(); owlCorpusReset();
+    const calls: [string, Record<string, unknown>][] = [[Q, {}], [Q, { type: 'decision' }], [Q, { include_archived: true }], ['routine filler gantry', { type: 'decision' }], ['CP-stm-777 quillon', {}]];
+    db.query("UPDATE state_entries SET content = content || ' CP-stm-777' WHERE entry_id = ?").run(ids[5]!);
+    for (const [q, extra] of calls) {
+      const off = await run(db, 'off', q, extra);
+      for (const s of ['postings', 'rows', 'auto'] as const) { OWL_CORPUS.presence = s; try { expect(await run(db, 'token', q, extra)).toBe(off); } finally { OWL_CORPUS.presence = 'auto'; } }
+    }
+    expect(OWL_CORPUS.stats.presenceRows).toBeGreaterThan(0);
+    db.close();
   });
   test('the TEMP counter is per connection and nothing persistent is created', () => {
     const db = open();
