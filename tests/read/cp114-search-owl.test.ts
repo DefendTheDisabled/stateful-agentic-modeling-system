@@ -121,6 +121,32 @@ describe('CP114 OWL exact route', () => {
     expect(owlScoreCall({ params: owlAblate(P, 'no-exact-route'), query: 'CP-114', rows, idf: owlIdf(owlQueryTerms('CP-114', true), rows.map(x => x.model)),
       meaning: false, pageEnd: 10, laneSize: 2, tie: evidenceTie }).exact).toBe('none');
   });
+  // R-3 check (i), session 3's R1 answer: the exact route keeps body matches after header matches, ordered by W, then ID.
+  test('body matches are kept after the header group, by W, then entry ID ascending', () => {
+    const out = call(rows, 'CP-114');
+    expect(out.order.slice(2).sort()).toEqual([0, 1]);
+    const W = (i: number) => out.scores[i]!.W, id = (i: number) => Number(rows[i]!.text.entry_id.split(':')[1]);
+    for (const [a, b] of [[out.order[0]!, out.order[1]!], [out.order[2]!, out.order[3]!]]) expect(W(a) > W(b) || (W(a) === W(b) && id(a) < id(b))).toBe(true);
+    expect([...out.order].map(i => out.groups![i])).toEqual([1, 1, 2, 2]);
+  });
+  // R-3 check (ii): a covered query with no exact match takes the whole ordinary path (page and lane), so an identifier or
+  // literal that is described but never written verbatim is still found.
+  test('zero exact matches: the ordinary page and lane, identical to the route switched off; a described target is found', () => {
+    const r = lcg(11);
+    const pool = Array.from({ length: 20 }, (_, i) => row(text(200 + i, { title: `note ${i}`, content: filler(r, 40) })));
+    for (const [query, describer] of [
+      ['CP-999', row(text(30, { title: 'Proposal 999', content: `The CP series proposal numbered 999 changes the page rule. ${filler(r, 30)}` }), { keyword: true })],
+      ['"late passage lane"', row(text(31, { title: 'Holder lane', content: `A lane for passages that come late in long entries. ${filler(r, 30)}` }), { keyword: true })],
+    ] as const) {
+      const rs = [...pool, describer];
+      const on = call(rs, query), off = call(rs, query, { params: owlAblate(P, 'no-exact-route') });
+      expect(on.exact).toBe('fallthrough');
+      expect(off.exact).toBe('none');
+      expect(on.order).toEqual(off.order);
+      expect(on.lane.map(c => c.index)).toEqual(off.lane.map(c => c.index));
+      expect(on.order).toContain(rs.length - 1);
+    }
+  });
 });
 
 describe('CP114 OWL prior, nulls and windows', () => {
