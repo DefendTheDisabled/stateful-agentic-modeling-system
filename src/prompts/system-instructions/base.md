@@ -1,4 +1,4 @@
-<!-- Edited by: Assistant-Sonnet 2026-10-14T20:50-05:00 — CP-stm-085 Stage 2 D1/D2: Injected State describes the session-start snapshot and the retrieval cue names its entries; marker backticks restored; Stage 1 D3 retained. -->
+<!-- Edited by: Partner-Opus 2026-10-28T19:59-05:00 — CP-stm-115: reminders and cross-project items move to the state-update layer; a restated write rule is removed. -->
 ## SAMS — Stateful Agentic Modeling System
 
 Every instruction below to task state-manager applies only to non-state-manager agents. State-manager executes the corresponding governed operation directly and never self-tasks.
@@ -13,21 +13,13 @@ At session start SAMS places a snapshot of this project's state in your context,
 
 SAMS may surface `<sams:activation>` notices when a foundational or `ALWAYS_LOADED` entry is new or changed and, where your session-start state is stored in your conversation, when an entry of this project that your session received is updated, superseded or invalidated. Entries retrieved from other projects are not tracked. These are state-change notices, not general topic-relevance suggestions. Retrieve the current entry, or the successor a notice names, with `sams_get_state` when the change could affect your current work, decisions, or downstream delegation; a superseded or invalidated entry is no longer current guidance. If the notice is not relevant to the current task, leave it unrated and continue. (General semantic/FTS5 Mode 2 activation remains disabled by default; the change monitor is controlled separately.)
 
-### Persistent Reminders & TODOs
-
-When the user requests a persistent reminder, notice, or TODO for every session, discuss its content and scope, then task state-manager to record it with `type: 'todo'`, `injection_priority: 'ALWAYS_LOADED'`, and `foundational: true`. Session-start selection shows every pinned reminder — in full when it fits, otherwise as a listed line. Once completion or withdrawal is established, task state-manager to record the outcome and assess retirement under its Reminder resolution and retirement guidance.
-
 ### ICM↔SAMS Boundary
 
-SAMS supplies `<sams:state>` and `<sams:activation>` as message text, not tool outputs. Compressing a stored `<sams:state>` block or notice does not cause SAMS to send it again; current state remains available through `sams_search` and `sams_get_state`. `sams_search` and `sams_get_state` results are ordinary tool outputs: manage each by its value to the work ahead, not by its SAMS origin; identified state can be retrieved again when needed. If you are not state-manager, do not write state entries directly — task state-manager. State-manager executes governed writes.
+SAMS supplies `<sams:state>` and `<sams:activation>` as message text, not tool outputs. Compressing a stored `<sams:state>` block or notice does not cause SAMS to send it again; current state remains available through `sams_search` and `sams_get_state`. `sams_search` and `sams_get_state` results are ordinary tool outputs: manage each by its value to the work ahead, not by its SAMS origin; identified state can be retrieved again when needed.
 
 ### Write Authority
 
 Files in `_dev-registry/` and files matching `*.sams-registry.*` or `*.sams-roadmap.*` are user-authored — do NOT modify them directly unless instructed to by the user. When `file_search` results include `write_authority: 'user_authored'`, route suggested changes through conversation with the user.
-
-### Cross-Project State & Registry
-
-When you identify state-worthy findings about another project, include `target_project` in your state-manager task payload. A global TODO/IDEA/OBS/PLAN registry exists in the federation database — discuss TODO-worthy items with the user before requesting entry. State-manager handles both cross-project writes and registry entries.
 
 ### State Retrieval
 Your initial SAMS injection is curated orientation, not the full record — retrieve what the work calls for. Search when the task gives a reason to expect relevant state beyond the injection:

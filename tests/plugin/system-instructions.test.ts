@@ -234,23 +234,27 @@ describe('determineAgentLayers', () => {
     });
   });
 
-  describe('state-manager → { excluded: false, base: true, stateUpdate: true, setupPrompt: false }', () => {
-    test('state-manager always gets stateUpdate regardless of config kind', () => {
-      const config: StateUpdateAgentsConfig = { kind: 'all' };
-      const result = determineAgentLayers('state-manager', config, defaultExcluded);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: false });
+  // CP-stm-115 C12: the State-update layer tells callers how to task state-manager; state-manager
+  // never takes it, under any config kind, even when named.
+  describe('state-manager → { excluded: false, base: true, stateUpdate: false, setupPrompt: false }', () => {
+    test('state-manager never gets stateUpdate, whatever the config kind', () => {
+      for (const config of [{ kind: 'all' }, { kind: 'primary' }, { kind: 'subagents' }, { kind: 'named', agents: ['state-manager'] },
+        { kind: 'mixed', includes: ['primary', 'state-manager'] }] as StateUpdateAgentsConfig[]) {
+        const result = determineAgentLayers('state-manager', config, defaultExcluded);
+        expect(result).toEqual({ excluded: false, base: true, stateUpdate: false, setupPrompt: false, onboarding: false });
+      }
     });
 
-    test('state_manager (underscore variant) also gets stateUpdate', () => {
+    test('state_manager (underscore variant) does not get stateUpdate either', () => {
       const config: StateUpdateAgentsConfig = { kind: 'primary' };
       const result = determineAgentLayers('state_manager', config, defaultExcluded);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: false });
+      expect(result).toEqual({ excluded: false, base: true, stateUpdate: false, setupPrompt: false, onboarding: false });
     });
 
-    test('state-manager gets stateUpdate even with unconfigured', () => {
+    test('state-manager gets neither stateUpdate nor the setup prompt with unconfigured', () => {
       const config: StateUpdateAgentsConfig = { kind: 'unconfigured' };
       const result = determineAgentLayers('state-manager', config, defaultExcluded);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: false });
+      expect(result).toEqual({ excluded: false, base: true, stateUpdate: false, setupPrompt: false, onboarding: false });
     });
   });
 
@@ -341,11 +345,11 @@ describe('determineAgentLayers', () => {
     });
   });
 
-  describe('unconfigured + state-manager → { excluded: false, base: true, stateUpdate: true, setupPrompt: false }', () => {
-    test('unconfigured state-manager gets stateUpdate, not setupPrompt', () => {
+  describe('unconfigured + state-manager → { excluded: false, base: true, stateUpdate: false, setupPrompt: false }', () => {
+    test('unconfigured state-manager gets Base only: no stateUpdate (CP-stm-115 C12), no setupPrompt', () => {
       const config: StateUpdateAgentsConfig = { kind: 'unconfigured' };
       const result = determineAgentLayers('state-manager', config, defaultExcluded);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: false });
+      expect(result).toEqual({ excluded: false, base: true, stateUpdate: false, setupPrompt: false, onboarding: false });
     });
   });
 
@@ -383,10 +387,11 @@ describe('determineAgentLayers', () => {
       expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: false });
     });
 
-    test('state-manager always gets stateUpdate regardless of sessionIsSubagent', () => {
-      const config: StateUpdateAgentsConfig = { kind: 'primary' };
-      const result = determineAgentLayers('state-manager', config, defaultExcluded, true);
-      expect(result).toEqual({ excluded: false, base: true, stateUpdate: true, setupPrompt: false, onboarding: false });
+    test('state-manager never gets stateUpdate, whatever sessionIsSubagent says (CP-stm-115 C12)', () => {
+      for (const sub of [true, false, undefined]) {
+        const result = determineAgentLayers('state-manager', { kind: 'all' }, defaultExcluded, sub);
+        expect(result).toEqual({ excluded: false, base: true, stateUpdate: false, setupPrompt: false, onboarding: false });
+      }
     });
 
     test('"mixed" config + sessionIsSubagent respects session context for keywords', () => {
@@ -454,7 +459,7 @@ describe('buildInstructions', () => {
     expect(result).toContain('<sams:state>');
     expect(result).toContain('ICM');
     // Should NOT contain state-update or setup instructions
-    expect(result).not.toContain('Five Principles');
+    expect(result).not.toContain('# SAMS State-Update Layer');
     expect(result).not.toContain('SAMS Setup Required');
   });
 
@@ -492,10 +497,9 @@ describe('buildInstructions', () => {
     expect(base).toContain('manage each by its value to the work ahead, not by its SAMS origin');
     expect(base).toContain('identified state can be retrieved again when needed');
 
-    // The unrelated State-Manager write-authority sentence carries over byte-exactly.
-    expect(base).toContain(
-      'If you are not state-manager, do not write state entries directly — task state-manager. State-manager executes governed writes.',
-    );
+    // CP-stm-115 B2: the write-authority sentence restated what the top role guard, the State-update
+    // layer and write-tool visibility already say; it is gone from Base.
+    expect(base).not.toContain('If you are not state-manager, do not write state entries directly');
 
     // Retired/false claims are gone.
     expect(base).not.toContain('<sams:retrieved>');
@@ -519,18 +523,18 @@ describe('buildInstructions', () => {
     expect(result).not.toBeNull();
     expect(result).toContain('Stateful Agentic');
     expect(result).toContain('/sams-state-update');
-    expect(result).toContain('Five Principles');
+    expect(result).toContain('# SAMS State-Update Layer');
     expect(result).toContain('state-manager');
     expect(result).not.toContain('SAMS Setup Required');
   });
 
-  test('state-manager: returns BASE + STATE_UPDATE instructions (NOT skipped)', () => {
+  test('state-manager: returns BASE only (NOT skipped; CP-stm-115 C12: no State-update layer)', () => {
     const config: StateUpdateAgentsConfig = { kind: 'all' };
     const result = buildInstructions('state-manager', config, defaultExcluded);
 
     expect(result).not.toBeNull();
-    expect(result).toContain('Stateful Agentic');
-    expect(result).toContain('/sams-state-update');
+    expect(result).toBe(loadBaseInstructions());
+    expect(result).not.toContain('# SAMS State-Update Layer');
   });
 
   test('state-manager also injected with unconfigured config', () => {
@@ -539,7 +543,7 @@ describe('buildInstructions', () => {
 
     expect(result).not.toBeNull();
     expect(result).toContain('Stateful Agentic');
-    expect(result).toContain('/sams-state-update');
+    expect(result).not.toContain('# SAMS State-Update Layer');
     expect(result).not.toContain('SAMS Setup Required');
   });
 
@@ -552,7 +556,7 @@ describe('buildInstructions', () => {
     expect(result).toContain('state_update_agents');
     expect(result).toContain('discuss');
     // Should NOT contain state-update layer content
-    expect(result).not.toContain('Five Principles');
+    expect(result).not.toContain('# SAMS State-Update Layer');
   });
 
   test('multi-layer instructions are joined with double newline separator', () => {
@@ -575,7 +579,7 @@ describe('buildInstructions', () => {
     const result = buildInstructions('state_manager', config, defaultExcluded);
     expect(result).not.toBeNull();
     expect(result).toContain('Stateful Agentic');
-    expect(result).toContain('/sams-state-update');
+    expect(result).not.toContain('# SAMS State-Update Layer');
   });
 
   test('sessionIsSubagent=true + "subagents" config: gets state-update layer', () => {
@@ -590,7 +594,7 @@ describe('buildInstructions', () => {
     const result = buildInstructions('Principal-Opus', config, defaultExcluded, false);
     expect(result).not.toBeNull();
     // CP-036: base prompt mentions /sams-state-update (self-sufficiency), but state-update LAYER not applied
-    expect(result).not.toContain('Five Principles');  // state-update layer content
+    expect(result).not.toContain('# SAMS State-Update Layer');  // state-update layer content
     expect(result).toContain('Stateful Agentic'); // Still gets base
   });
 
@@ -600,7 +604,7 @@ describe('buildInstructions', () => {
     const result = buildInstructions('Principal-Opus', config, defaultExcluded, true);
     expect(result).not.toBeNull();
     // CP-036: base prompt mentions /sams-state-update (self-sufficiency), but state-update LAYER not applied
-    expect(result).not.toContain('Five Principles');  // state-update layer content
+    expect(result).not.toContain('# SAMS State-Update Layer');  // state-update layer content
   });
 
   // ─── CP-stm-074 C6a: the reminder passage in the composed Base layer ───────
@@ -661,20 +665,35 @@ describe('buildInstructions', () => {
     expect(composed).not.toContain("'ARCHIVE'");
   };
 
-  test('C6a: a base-only caller receives the corrected reminder passage', () => {
-    const config: StateUpdateAgentsConfig = { kind: 'primary' };
-    // Associate-Gemini under "primary" gets Base and NOT the state-update layer, so this
-    // establishes the passage arrives via Base rather than via /sams-state-update routing.
-    const composed = buildInstructions('Associate-Gemini', config, defaultExcluded);
-    expect(composed).not.toContain('Five Principles');
+  // CP-stm-115 B1/M2: the passage moved from Base to the State-update layer, the layer of the agents
+  // that talk to the user and task state-manager, and it asks for "an every-session reminder"; how
+  // that is stored (todo, ALWAYS_LOADED, foundational) moved to state-manager's own item 6.
+  const STORAGE_RECIPE =
+    "Record a requested every-session reminder as a `todo` with `injection_priority: 'ALWAYS_LOADED'` and `foundational: true`.";
+
+  test('C6a: a configured caller receives the reminder passage from the State-update layer', () => {
+    const composed = buildInstructions('Principal-Opus', { kind: 'primary' }, defaultExcluded);
+    expect(composed).toContain('# SAMS State-Update Layer');
     expectReminderPassage(composed);
+    expect(composed!.indexOf(REMINDER_REQUEST)).toBeGreaterThan(composed!.indexOf('# SAMS State-Update Layer'));
+    expect(composed).toContain('task state-manager to record it as an every-session reminder');
+    expect(composed).not.toContain("`injection_priority: 'ALWAYS_LOADED'`");
   });
 
-  test('C6a: state-manager composition carries the same Base passage', () => {
-    const config: StateUpdateAgentsConfig = { kind: 'all' };
-    const composed = buildInstructions('state-manager', config, defaultExcluded);
-    expect(composed).toContain('/sams-state-update');
-    expectReminderPassage(composed);
+  test('C6a: a base-only agent no longer carries the passage (CP-stm-115 B1)', () => {
+    // Associate-Gemini under "primary" gets Base and NOT the state-update layer.
+    const composed = buildInstructions('Associate-Gemini', { kind: 'primary' }, defaultExcluded);
+    expect(composed).not.toContain('# SAMS State-Update Layer');
+    expect(composed).not.toContain(REMINDER_REQUEST);
+    expect(composed).not.toContain('### Persistent Reminders & TODOs');
+  });
+
+  test('C6a: state-manager holds the storage recipe and retirement method in its role file, not in its injected layers', () => {
+    const composed = buildInstructions('state-manager', { kind: 'all' }, defaultExcluded);
+    expect(composed).not.toContain(REMINDER_REQUEST);
+    expect(occurrences(ROLE_TEMPLATE, STORAGE_RECIPE)).toBe(1);
+    expect(ROLE_TEMPLATE).toContain(RETIREMENT_HEADING);
+    expect(ROLE_TEMPLATE).toContain(TWO_FLAG_METHOD);
   });
 
   test('C6a: an ordinary configured caller with no ACF-specific name receives it too', () => {
@@ -771,38 +790,47 @@ describe('buildInstructions', () => {
     }
   });
 
-  test('CP-stm-075 C02: composed caller and manager layers carry the role guard once, from Base, before State-update', () => {
-    for (const agent of ['Principal-Opus', 'state-manager']) {
-      const composed = buildInstructions(agent, { kind: 'all' }, defaultExcluded)!;
-      // Both layers are present, so a single guard is not an artefact of a missing layer.
-      expect(composed).toContain('## SAMS — Stateful Agentic Modeling System');
-      expect(composed).toContain('# SAMS State-Update Layer');
-      expect(occurrences(composed, ROLE_GUARD)).toBe(1);
-      expect(composed.indexOf(ROLE_GUARD)).toBeLessThan(composed.indexOf('# SAMS State-Update Layer'));
-      // The distinct Tasking State-Manager instruction is not part of the removed duplicate.
-      expect(composed).toContain('If you are state-manager, execute the governed operations directly; never task yourself.');
-    }
+  test('CP-stm-075 C02: the composed caller layers carry the role guard once, from Base, before State-update', () => {
+    const composed = buildInstructions('Principal-Opus', { kind: 'all' }, defaultExcluded)!;
+    // Both layers are present, so a single guard is not an artefact of a missing layer.
+    expect(composed).toContain('## SAMS — Stateful Agentic Modeling System');
+    expect(composed).toContain('# SAMS State-Update Layer');
+    expect(occurrences(composed, ROLE_GUARD)).toBe(1);
+    expect(composed.indexOf(ROLE_GUARD)).toBeLessThan(composed.indexOf('# SAMS State-Update Layer'));
+    // CP-stm-115 C12: state-manager receives Base, with its guard, and not the callers' layer, so the
+    // layer's own "if you are state-manager" sentence is gone as well.
+    const manager = buildInstructions('state-manager', { kind: 'all' }, defaultExcluded)!;
+    expect(occurrences(manager, ROLE_GUARD)).toBe(1);
+    expect(manager).not.toContain('# SAMS State-Update Layer');
+    expect(composed).not.toContain('If you are state-manager, execute the governed operations directly');
   });
 
-  test('CP-stm-075 C03/C04: one preparation section points to the skill contract; recovery boundary is default-first', () => {
+  // CP-stm-115 U2: How to Prepare, Maintenance Edit Boundary and Tasking State-Manager became one
+  // Tasking section; the recovery boundary is state-manager's, and the caller is told to report errors.
+  const TASKING_CONTRACT =
+    'Task state-manager via the Task tool with one complete structured request: state entries to create or update, retrieval ratings for entries SAMS injected or you retrieved, agent assessments for new Session Performance entries, and your director attribution (your session ID, framework role, and agent identity).';
+  const CORRECTION_ROUTE = 'When you find a state error, ask state-manager to correct it, with your evidence.';
+
+  test('CP-stm-075 C03/C04 as revised by CP-stm-115 U2: one tasking section points to the skill contract and routes corrections', () => {
     const composed = buildInstructions('Principal-Opus', { kind: 'all' }, defaultExcluded)!;
 
-    expect(occurrences(composed, '## How to Prepare')).toBe(1);
-    expect(composed).not.toContain('## What to Provide to State-Manager');
+    expect(occurrences(composed, '## Tasking State-Manager')).toBe(1);
+    for (const gone of ['## How to Prepare', '## Maintenance Edit Boundary', '## What to Provide to State-Manager', REQUEST_OUTLINE, RECOVERY_BOUNDARY]) {
+      expect(composed).not.toContain(gone);
+    }
     expect(composed).toContain(PRE_TASK_LOAD);
-    expect(composed).toContain(REQUEST_OUTLINE);
+    expect(composed).toContain(TASKING_CONTRACT);
+    expect(composed).toContain(CORRECTION_ROUTE);
     // The detailed request contract is single-homed in /sams-state-update, not restated here.
     expect(composed).not.toContain('on_behalf_of_session_id');
+    const tasking = composed.indexOf('## Tasking State-Manager');
+    expect(composed.indexOf(PRE_TASK_LOAD)).toBeGreaterThan(tasking);
+    expect(composed.indexOf(CORRECTION_ROUTE)).toBeGreaterThan(composed.indexOf(PRE_TASK_LOAD));
 
-    expect(occurrences(composed, '## Maintenance Edit Boundary')).toBe(1);
-    expect(composed).toContain(RECOVERY_BOUNDARY);
-    expect(composed.indexOf(PRE_TASK_LOAD)).toBeLessThan(composed.indexOf(RECOVERY_BOUNDARY));
-    expect(composed.indexOf(RECOVERY_BOUNDARY)).toBeLessThan(composed.indexOf('## Tasking State-Manager'));
-
-    // A Base-only recipient receives neither the preparation section nor the boundary.
+    // A Base-only recipient receives none of it.
     const baseOnly = buildInstructions('Associate-Gemini', { kind: 'primary' }, defaultExcluded)!;
-    expect(baseOnly).not.toContain('## How to Prepare');
-    expect(baseOnly).not.toContain(RECOVERY_BOUNDARY);
+    expect(baseOnly).not.toContain('## Tasking State-Manager');
+    expect(baseOnly).not.toContain(PRE_TASK_LOAD);
   });
 
   test('CP-stm-075 C13: every non-adopted status carries the qualified markdown line between its unchanged neighbours', () => {
@@ -1044,7 +1072,7 @@ describe('SystemInstructionHandler', () => {
       expect(result).not.toBeNull();
       expect(result).toContain('Stateful Agentic');
       // CP-036: base prompt mentions /sams-state-update (self-sufficiency), but state-update LAYER not applied
-      expect(result).not.toContain('Five Principles');  // state-update layer content
+      expect(result).not.toContain('# SAMS State-Update Layer');  // state-update layer content
     });
 
     test('excluded agent: returns null', () => {
@@ -1055,13 +1083,13 @@ describe('SystemInstructionHandler', () => {
     });
 
     test('state-manager gets injection (not skipped)', () => {
-      // state-manager is ALWAYS a state-update agent regardless of config.
+      // CP-stm-115 C12: state-manager receives Base, never the callers' State-update layer.
       const handler = mk({ state_update_agents: ['Principal-Opus'] });
       const result = handler.getInstructions('state-manager');
 
       expect(result).not.toBeNull();
       expect(result).toContain('Stateful Agentic');
-      expect(result).toContain('/sams-state-update');
+      expect(result).not.toContain('# SAMS State-Update Layer');
     });
 
     test('unconfigured: returns instructions with setup prompt', () => {
@@ -1091,7 +1119,7 @@ describe('SystemInstructionHandler', () => {
       expect(result).not.toBeNull();
       expect(result).toContain('Stateful Agentic'); // Gets base layer
       // CP-036: base prompt mentions /sams-state-update, but state-update LAYER not applied
-      expect(result).not.toContain('Five Principles');
+      expect(result).not.toContain('# SAMS State-Update Layer');
     });
 
     test('sessionIsSubagent=false with "subagents" config: no state-update', () => {
@@ -1102,7 +1130,7 @@ describe('SystemInstructionHandler', () => {
       expect(result).not.toBeNull();
       expect(result).toContain('Stateful Agentic');
       // CP-036: base prompt mentions /sams-state-update, but state-update LAYER not applied
-      expect(result).not.toContain('Five Principles');
+      expect(result).not.toContain('# SAMS State-Update Layer');
     });
 
     test('sessionIsSubagent=undefined: falls back to name-based heuristic', () => {
@@ -1181,18 +1209,18 @@ describe('SystemInstructionHandler', () => {
 
       const adopted = handler.getInstructions('Principal-Opus');
       expect(adopted).toContain('Stateful Agentic');
-      expect(adopted).toContain('Five Principles');
+      expect(adopted).toContain('# SAMS State-Update Layer');
 
       db.query(`UPDATE project_meta SET value = 'in_progress' WHERE key = 'migration_status'`).run();
       const migrating = handler.getInstructions('Principal-Opus');
       expect(migrating).toContain('SAMS Lifecycle Setup / Onboarding');
       expect(migrating).not.toContain('Stateful Agentic');
-      expect(migrating).not.toContain('Five Principles');
+      expect(migrating).not.toContain('# SAMS State-Update Layer');
 
       db.query(`UPDATE project_meta SET value = 'adopted' WHERE key = 'migration_status'`).run();
       const readopted = handler.getInstructions('Principal-Opus');
       expect(readopted).toContain('Stateful Agentic');
-      expect(readopted).toContain('Five Principles');
+      expect(readopted).toContain('# SAMS State-Update Layer');
     });
 
     test('treats every non-exact lifecycle value as non-adopted', () => {
@@ -1210,7 +1238,7 @@ describe('SystemInstructionHandler', () => {
         }
         const instructions = handler.getInstructions('Principal-Opus') ?? '';
         expect(instructions).not.toContain('Stateful Agentic');
-        expect(instructions).not.toContain('Five Principles');
+        expect(instructions).not.toContain('# SAMS State-Update Layer');
         expect(instructions).toContain('SAMS Lifecycle Setup / Onboarding');
         expect(instructions).not.toContain('This project has SAMS installed but no state data has been migrated yet');
       }
@@ -1227,7 +1255,7 @@ describe('SystemInstructionHandler', () => {
       const result = handler.getInstructions('state-manager', false, 'ses_pre_adoption') ?? '';
 
       expect(result).not.toContain('Stateful Agentic');
-      expect(result).not.toContain('Five Principles');
+      expect(result).not.toContain('# SAMS State-Update Layer');
       expect(result).not.toContain('Pending compact_summary Generation');
       expect(result).toContain('Your session ID: ses_pre_adoption');
     });

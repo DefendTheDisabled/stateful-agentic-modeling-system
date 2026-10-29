@@ -33,11 +33,22 @@ const PROMPTS_DIR = __dirname; // This file lives in sams/src/prompts/
 const promptCache = new Map<string, string>();
 
 /**
+ * CP-stm-115: a prompt file may begin with an HTML comment holding its provenance
+ * (`<!-- Edited by: … -->`). The comment stays in the file for Git and ACF provenance;
+ * models are not sent it. Only a comment that opens the file is removed, with the line
+ * break that ends it; every other byte is returned unchanged.
+ */
+export function stripLeadingComment(text: string): string {
+  const match = /^<!--[\s\S]*?-->[ \t]*\r?\n/.exec(text);
+  return match ? text.slice(match[0].length) : text;
+}
+
+/**
  * Load a prompt file from the prompts directory.
  * Caches the result — prompt files are static and don't change at runtime.
  *
  * @param relativePath - Path relative to the prompts directory (e.g., 'system-instructions/base.md')
- * @returns The prompt text content
+ * @returns The prompt text, without a leading provenance comment
  * @throws If the file does not exist or cannot be read
  */
 export function loadPrompt(relativePath: string): string {
@@ -45,7 +56,7 @@ export function loadPrompt(relativePath: string): string {
   if (cached !== undefined) return cached;
 
   const fullPath = join(PROMPTS_DIR, relativePath);
-  const content = readFileSync(fullPath, 'utf-8');
+  const content = stripLeadingComment(readFileSync(fullPath, 'utf-8'));
   promptCache.set(relativePath, content);
   return content;
 }

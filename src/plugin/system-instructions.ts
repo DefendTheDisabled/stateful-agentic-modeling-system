@@ -8,10 +8,11 @@
  *
  * Injection is layered (additive):
  *   Base layer: All non-excluded agents get context awareness + read tool descriptions
- *   State-update layer: Configured agents (+ state-manager) get data gathering directives
+ *   State-update layer: Configured caller agents get data gathering directives
  *
  * ⚠ Excluded agents (sams_excluded_agents config) get NO injection and NO tools
- * ⚠ State-manager receives BOTH layers through injection AND its agent config file
+ * ⚠ State-manager receives the Base layer through injection and its own instructions through
+ *   its agent config file; the callers' State-update layer is not sent to it (CP-stm-115 C12)
  * ⚠ Instruction text is placeholder — refined during deployment config phase
  */
 
@@ -215,7 +216,8 @@ function isSubagent(agentName: string, sessionIsSubagent?: boolean): boolean {
 
 /**
  * Determine if an agent is a state-update agent per the configuration.
- * State-manager is ALWAYS implicitly a state-update agent.
+ * State-manager never is: the State-update layer tells callers how to task it, and its
+ * own agent file carries everything it needs from that layer (CP-stm-115 C12).
  * sessionIsSubagent is passed through from session.parentID context when available.
  */
 function isStateUpdateAgent(
@@ -223,8 +225,8 @@ function isStateUpdateAgent(
   config: StateUpdateAgentsConfig,
   sessionIsSubagent?: boolean,
 ): boolean {
-  // State-manager is always a state-update agent
-  if (isStateManager(agentName)) return true;
+  // State-manager executes state requests; it does not take the callers' layer, even when named.
+  if (isStateManager(agentName)) return false;
 
   switch (config.kind) {
     case 'all':
@@ -244,7 +246,6 @@ function isStateUpdateAgent(
         return item.toLowerCase() === agentName.toLowerCase();
       });
     case 'unconfigured':
-      // State-manager still returns true (handled above), others return false
       return false;
   }
 }
@@ -254,7 +255,7 @@ function isStateUpdateAgent(
  * Per SPEC §2.6:
  * - Excluded agents (sams_excluded_agents): no injection, no tools
  * - Exact adopted agents: Base layer (context awareness, read tools)
- * - State-update agents (state_update_agents + state-manager): Base + State-update layer
+ * - State-update agents (state_update_agents; never state-manager): Base + State-update layer
  * - Unconfigured + not excluded: Base + setup prompt
  * - Every non-exact lifecycle value: lifecycle-safe setup/onboarding only
  */

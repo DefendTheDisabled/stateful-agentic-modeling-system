@@ -80,7 +80,7 @@ describe('CP-stm-079 T-B5 — captured bytes, live lifecycle sample', () => {
   test('T-B5: withdrawal and a failed status read leave bytes stable; a new session gets the live text', () => {
     const h = handler();
     const first = h.getInstructions('real-primary', false, 'one');
-    expect(first).toContain('Five Principles');
+    expect(first).toContain('# SAMS State-Update Layer');
     status('opted_out');
     expect(h.getInstructions('real-primary', false, 'one')).toBe(first);
     expect(h.getMigrationStatus()).toBe('opted_out');
@@ -101,7 +101,7 @@ describe('CP-stm-079 T-B5 — captured bytes, live lifecycle sample', () => {
     expect(readMigrationStatus(facade)).toBeNull();
     statusFailure = false;
     const known = h.getInstructions('real-primary', false, 'one');
-    expect(known).toContain('Five Principles'); expect(known).not.toBe(failed);
+    expect(known).toContain('# SAMS State-Update Layer'); expect(known).not.toBe(failed);
     expect(snapshots(h).size).toBe(1);
     status(null);
     expect(readMigrationStatusResult(facade)).toEqual({ ok: true, value: null });
@@ -143,9 +143,9 @@ describe('CP-stm-079 T-B5 — captured bytes, live lifecycle sample', () => {
   test('T-B5c: unknown role is not captured; known role later captures, even with a confusable name', () => {
     const h = handler();
     const unknown = h.getInstructions('principal-confusable', undefined, 'role');
-    expect(unknown).toContain('Five Principles'); expect(snapshots(h).size).toBe(0);
+    expect(unknown).toContain('# SAMS State-Update Layer'); expect(snapshots(h).size).toBe(0);
     const known = h.getInstructions('principal-confusable', true, 'role');
-    expect(known).not.toContain('Five Principles'); expect(known).not.toBe(unknown);
+    expect(known).not.toContain('# SAMS State-Update Layer'); expect(known).not.toBe(unknown);
     status('opted_out');
     expect(h.getInstructions('principal-confusable', true, 'role')).toBe(known);
   });
@@ -158,7 +158,7 @@ describe('CP-stm-079 T-B5 — captured bytes, live lifecycle sample', () => {
     expect(resolveSystemInstructions(s, 'child-placeholder')).toBeNull();
     expect(snapshots(h).size).toBe(0);
     userAgent('root-placeholder', 'real-primary');
-    expect(resolveSystemInstructions(s, 'root-placeholder')).toContain('Five Principles');
+    expect(resolveSystemInstructions(s, 'root-placeholder')).toContain('# SAMS State-Update Layer');
     expect(snapshots(h).get('root-placeholder')?.agentName).toBe('real-primary');
   });
   test('T-B5d: sessions are separate; switch and switch-back each rebuild; excluded null is never captured', () => {
@@ -277,12 +277,12 @@ describe('CP-stm-079 T-B3 — authoritative cold parent, unknown is never root',
     const warmManager = new SessionManager();
     warmManager.addToSessionTree('parent', 'child', 'principal-confusable', 'test');
     const warm = resolveSystemInstructions(state(handler(), warmManager), 'child');
-    expect(cold).toBe(warm); expect(cold).not.toContain('Five Principles');
+    expect(cold).toBe(warm); expect(cold).not.toContain('# SAMS State-Update Layer');
   });
   test('persisted OpenCode root is primary even when its name does not say principal', () => {
     session('root', null, 'ordinary-agent');
     expect(getSessionParentStatus(oc, 'root')).toBe('root');
-    expect(resolveSystemInstructions(state(handler()), 'root')).toContain('Five Principles');
+    expect(resolveSystemInstructions(state(handler()), 'root')).toContain('# SAMS State-Update Layer');
   });
   test('parent read failure keeps heuristic and does not freeze it; unknown plus a positive mirror stays child', () => {
     session('unknown', 'parent', 'principal-confusable');
@@ -291,19 +291,19 @@ describe('CP-stm-079 T-B3 — authoritative cold parent, unknown is never root',
     parentFailure = true;
     const h = handler(); const s = state(h);
     const guess = resolveSystemInstructions(s, 'unknown');
-    expect(guess).toContain('Five Principles'); expect(snapshots(h).size).toBe(0);
+    expect(guess).toContain('# SAMS State-Update Layer'); expect(snapshots(h).size).toBe(0);
     parentFailure = false;
-    expect(resolveSystemInstructions(s, 'unknown')).not.toContain('Five Principles'); expect(snapshots(h).size).toBe(1);
+    expect(resolveSystemInstructions(s, 'unknown')).not.toContain('# SAMS State-Update Layer'); expect(snapshots(h).size).toBe(1);
     parentFailure = true;
     const mirror = new SessionManager(); mirror.getOrCreateSession(db, 'unknown', '/cp079/project');
     db.query('UPDATE sessions SET parent_session_id = ? WHERE id = ?').run('parent', 'unknown');
-    expect(resolveSystemInstructions(state(handler(), mirror), 'unknown')).not.toContain('Five Principles');
+    expect(resolveSystemInstructions(state(handler(), mirror), 'unknown')).not.toContain('# SAMS State-Update Layer');
   });
 });
 
 test('CP-stm-079 T-B6: rendered base and state-update text no longer address the runtime', () => {
   const text = handler().getInstructions('real-primary', false, 'rendered') ?? '';
-  expect(text).toContain('Stateful Agentic'); expect(text).toContain('Five Principles');
+  expect(text).toContain('Stateful Agentic'); expect(text).toContain('# SAMS State-Update Layer');
   expect(text).not.toContain('Emit this normal');
   const readded = `${text}\nEmit this normal SAMS layer only when runtime has dynamically verified exact adoption.`;
   expect(readded.includes('Emit this normal')).toBe(true); // calibrated opposite result
