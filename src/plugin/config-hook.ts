@@ -21,7 +21,9 @@ import { join } from 'node:path';
 import { getTemplatesDir, resolveOpenCodeConfigDir } from './installer.js';
 import { permissionObject, resolveStateManagerDefinition, StateManagerDefinitionError, type StateManagerDefinitionMode } from './state-manager-definition.js';
 
-export const STATE_MANAGER_DELIVERY_FAILURE = 'SAMS could not load its state-manager definition. SAMS write tools are disabled for this project in this OpenCode process. Repair the installation or configuration, then restart OpenCode; attaching a new window to the same running process is not enough. Read tools still follow their normal permissions.';
+// Every SAMS_WRITE_TOOLS member is denied on failure, and since CP-stm-109 that role list includes the
+// read-only sams_citers; the notice names the role's other tools so "read tools" does not overclaim.
+export const STATE_MANAGER_DELIVERY_FAILURE = "SAMS could not load its state-manager definition. SAMS write tools and state-manager's other SAMS tools are disabled for this project in this OpenCode process. Repair the installation or configuration, then restart OpenCode; attaching a new window to the same running process is not enough. Other SAMS read tools still follow their normal permissions.";
 
 /** Last-rule denials also replace stale per-agent allows/wildcards if projection fails. */
 export function denyWriteTools(cfg: any): boolean {

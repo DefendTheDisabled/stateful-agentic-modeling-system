@@ -78,9 +78,9 @@ describe('CP-stm-112 pure definition resolution', () => {
     expect(r.markdown).toContain('top_p: 0.5');
   });
   test('a field the bundle stopped declaring stays bundle-owned: its removal reaches disk and runtime', () => {
-    // CP-stm-109 removed `temperature: 0.3`. The pre-CP-112 installer reset it on every start, so the
-    // deployed value is the old managed default. Undeclared-and-never-declared top_p is the confusable
-    // control: same position in the file and the effective object, opposite outcome.
+    // CP-stm-109 removed `temperature: 0.3`. The pre-CP-112 installer rewrote it onto disk at every start,
+    // so a deployed value is normally that old managed default. Undeclared-and-never-declared top_p is the
+    // confusable control: same position in the file and the effective object, opposite outcome.
     const retired = bundle.replace('temperature: 0.3\n', '');
     const deployed = old('model: test/disk\nvariant: low\ntemperature: 0.3\ntop_p: 0.5\n');
     const r = resolve(retired, deployed, { prompt: 'OLD-MARKER', model: 'test/disk', variant: 'low', temperature: 0.3, top_p: 0.5 });
@@ -90,8 +90,9 @@ describe('CP-stm-112 pure definition resolution', () => {
     expect(r.markdown).not.toMatch(/^temperature:/m);
     expect(r.markdown).toContain('top_p: 0.5');
     expect(resolve(retired, r.markdown).markdown).toBe(r.markdown);
-    // A project-level value is no exception while the definition is bundled: the bundle's absence wins,
-    // as its declared 0.3 used to win over a project 0.9.
+    // A project-level value is no exception while the definition is bundled: the bundle's absence wins, as
+    // under this CP's ownership rule its declared 0.3 wins over a project 0.9 (line below). This deliberately
+    // drops an effective custom value the pre-CP-112 runtime would have used; external mode keeps it.
     expect(resolve(retired, deployed, { temperature: 0.9 }).agent.temperature).toBeUndefined();
     // A bundle that declares the field again owns its value as before.
     expect(resolve(bundle, deployed, { temperature: 0.9 }).agent.temperature).toBe(0.3);

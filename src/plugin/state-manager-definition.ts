@@ -8,11 +8,14 @@ const record = (x: unknown): x is AgentDefinition => !!x && typeof x === 'object
 const otherUserControls = ['disable', 'hidden', 'color', 'steps', 'task_budget'];
 const userControls = new Set(['model', 'variant', 'model_profiles', ...otherUserControls]);
 /**
- * Top-level fields an earlier bundle declared and the current bundle does not. SAMS owned them, and the
- * pre-CP-112 installer reset them to the bundle's value on every start, so a deployed value is the old
- * managed default, not a user setting. Ownership survives the removal: the current definition's absence is
- * delivered to disk and runtime, as a declared value would be. CP-stm-109 removed `temperature: 0.3`.
- * A deliberate value for the canonical agent needs `state_manager_definition: "external"`.
+ * Top-level fields an earlier bundle declared and the current bundle does not. While declared, the bundle
+ * owns such a field over deployed and effective values (CP-stm-112 §2.1); that ownership survives the
+ * removal, so the definition's absence reaches disk and runtime as a declared value would. Otherwise the old
+ * managed default, which the pre-CP-112 installer rewrote onto disk at every start, would become an
+ * apparently user-owned undeclared field indefinitely. This is an ownership choice, not lossless
+ * preservation: it also drops an effective custom value, such as a winning project definition's
+ * temperature, that the pre-CP-112 runtime would have used. A deliberate value for the canonical agent
+ * needs `state_manager_definition: "external"`. CP-stm-109 removed `temperature: 0.3`.
  * Add a field here when a bundle stops declaring it; a field the bundle declares again is owned anyway.
  */
 export const RETIRED_BUNDLE_FIELDS: readonly string[] = ['temperature'];
