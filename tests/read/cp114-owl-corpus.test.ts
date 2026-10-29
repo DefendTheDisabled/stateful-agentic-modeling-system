@@ -11,7 +11,7 @@ import { Database } from 'bun:sqlite';
 import { mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { applySchema } from '../../src/core/schema.js';
-import { searchStateProject } from '../../src/read/search.js';
+import { collectOwlPhase1, searchStateProject } from '../../src/read/search.js';
 import { OWL_CORPUS, owlCorpusReset, type OwlCorpusMode } from '../../src/read/search-owl-corpus.js';
 import { owlEntryModel, OWL_ALL_ON, validateOwlParams } from '../../src/read/search-owl.js';
 import { supersedeEntry, updateEntry, writeEntry } from '../../src/write/tools.js';
@@ -146,7 +146,7 @@ for (const other of [false, true]) describe(`CP114 R2b corpus cache: writes by $
     await scenario(w => { w.query("UPDATE state_entries SET compact_summary = 'quillon gantry calibration summary' WHERE entry_id = ?").run(ids[13]!); }, { other });
   });
   test('tags/triggers/section/subject change WITHOUT a version bump (raw write)', async () => {
-    await scenario(w => { w.query("UPDATE state_entries SET tags = '[\"quillon\",\"gantry\"]', section = 'calibration', subject_id = 'quillon-gantry' WHERE entry_id = ?").run(ids[17]!); }, { other });
+    await scenario(w => { w.query("UPDATE state_entries SET tags = '[\"quillon\",\"gantry\"]', triggers = '[\"harbour\"]', section = 'calibration', subject_id = 'quillon-gantry' WHERE entry_id = ?").run(ids[17]!); }, { other });
   });
   test('supersede: the old entry leaves the default population, its successor arrives', async () => {
     await scenario(async w => { await supersedeEntry(w, { entry_id: ids[5]!, new_content: 'Quillon gantry calibration superseding text.', reason: 'cp114 test' } as SupersedeInput, null, WRITER); }, { other });
@@ -165,6 +165,66 @@ for (const other of [false, true]) describe(`CP114 R2b corpus cache: writes by $
   });
   test('exact route: a CP identifier written into an entry is found by the exact route', async () => {
     await scenario(w => update(w, ids[19]!, { content: 'This entry records CP-owl-777 and its outcome.' }), { other, query: 'CP-owl-777' });
+  });
+});
+
+describe('CP114 R2b corpus cache: audit regressions (M1-M3, content without a version bump)', () => {
+  test('M1: a search inside a caller transaction, then ROLLBACK, then an equal-count own write: the page still equals the uncached path', async () => {
+    fresh(); const db = open(); owlCorpusReset();
+    await run(db, 'token', 'CP-stm-777');
+    db.exec('BEGIN'); db.query("UPDATE state_entries SET title = 'CP-stm-777' WHERE entry_id = ?").run(ids[1]!);
+    expect(await run(db, 'token', 'CP-stm-777')).toBe(await run(db, 'off', 'CP-stm-777'));
+    db.exec('ROLLBACK');
+    db.query("UPDATE state_entries SET title = 'changed second' WHERE entry_id = ?").run(ids[2]!);
+    expect(await run(db, 'token', 'CP-stm-777')).toBe(await run(db, 'off', 'CP-stm-777'));
+    expect(await run(db, 'token', Q)).toBe(await run(db, 'off', Q));
+    db.close();
+  });
+  test('M1: the same with SAVEPOINT / ROLLBACK TO inside an outer transaction', async () => {
+    fresh(); const db = open(); owlCorpusReset();
+    await run(db, 'token', 'CP-stm-777');
+    db.exec('BEGIN'); db.exec('SAVEPOINT s'); db.query("UPDATE state_entries SET title = 'CP-stm-777' WHERE entry_id = ?").run(ids[1]!);
+    expect(await run(db, 'token', 'CP-stm-777')).toBe(await run(db, 'off', 'CP-stm-777'));
+    db.exec('ROLLBACK TO s'); db.exec('RELEASE s');
+    db.query("UPDATE state_entries SET title = 'changed second' WHERE entry_id = ?").run(ids[2]!);
+    expect(await run(db, 'token', 'CP-stm-777')).toBe(await run(db, 'off', 'CP-stm-777'));
+    db.exec('COMMIT');
+    expect(await run(db, 'token', 'CP-stm-777')).toBe(await run(db, 'off', 'CP-stm-777'));
+    db.close();
+  });
+  test('M2: a TEMP table shadowing state_entries, then updated: the page equals the uncached path', async () => {
+    fresh(); const db = open(); owlCorpusReset();
+    await run(db, 'token', 'CP-stm-777');
+    db.exec('CREATE TEMP TABLE state_entries AS SELECT * FROM main.state_entries');
+    db.query("UPDATE temp.state_entries SET title = 'CP-stm-777' WHERE entry_id = ?").run(ids[1]!);
+    const off = await run(db, 'off', 'CP-stm-777');
+    expect(await run(db, 'token', 'CP-stm-777')).toBe(off);
+    expect(await run(db, 'validate', 'CP-stm-777')).toBe(off);
+    db.close();
+  });
+  test('M3: cross-project phase 1 resolves no project name; an identity change between the phases gives the uncached result', async () => {
+    // The audit's scenario: a long entry whose own qualified ID appears only at its end; under the renamed project the head's header
+    // supplies the qualified ID token, under a name memoised before the rename only the last window does.
+    const seq = async (mode: OwlCorpusMode) => {
+      fresh(); const db = open(); owlCorpusReset();
+      const id = await create(db, 'memo', 'placeholder'), n = id.slice(id.lastIndexOf(':') + 1);
+      db.query('UPDATE state_entries SET content = ?, version = version + 1 WHERE entry_id = ?').run(`owlb gamma opening ${n}. ` + 'routine filler '.repeat(500) + `\n\nowlb:${n} gamma`, id);
+      const q = `"owlb:${n} gamma"`;
+      OWL_CORPUS.mode = mode;
+      collectOwlPhase1(db, { query: q, max_results: 10 } as any, { family: 'b2c', owl: { params: PARAMS } } as any, null, undefined);
+      db.query("UPDATE project_meta SET value = 'owlb' WHERE key = 'project_id'").run();
+      const out = await run(db, mode, q); db.close(); return out;
+    };
+    expect(await seq('token')).toBe(await seq('off'));
+  });
+  test('NOTE: raw content written WITHOUT a version bump: exact-route matching and lane text read content fresh, as 94b39ce3 did', async () => {
+    for (const other of [false, true]) {
+      fresh(); const r = open(), w = other ? open() : r; owlCorpusReset();
+      for (const q of ['CP-stm-777', Q]) await run(r, 'token', q);
+      w.query("UPDATE state_entries SET content = content || ' CP-stm-777' WHERE entry_id = ?").run(ids[4]!);
+      for (const q of ['CP-stm-777', Q]) { const off = await run(r, 'off', q); expect(await run(r, 'token', q)).toBe(off); expect(await run(r, 'validate', q)).toBe(off); }
+      if (w !== r) w.close(); r.close();
+    }
   });
 });
 

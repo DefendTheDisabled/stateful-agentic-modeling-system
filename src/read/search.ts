@@ -62,7 +62,7 @@ import {
   owlEntryModel, owlExactGroup, owlExactNeedle, owlEntryIdOrder, owlIdf, owlLaneSize, owlLaneSpan, owlNulls, owlQueryTerms, owlScoreCall,
   owlWindowSpan, OwlWindowCache, validateOwlParams, type OwlCallResult, type OwlEntryModel, type OwlEntryText, type OwlParams, type OwlRowInput,
 } from './search-owl.js';
-import { OWL_CORPUS, OwlCorpusCall, owlCorpusEnsure } from './search-owl-corpus.js';
+import { OWL_CORPUS, OwlCorpusCall, owlCorpusEnsure, owlCorpusUsable } from './search-owl-corpus.js';
 import { callNulls, type CallNulls, type NullRow } from './search-meaning.js';
 import { coverage as coverageOf, queryTerms } from './search-coverage.js';
 import type { Idf } from './search-coverage.js';
@@ -623,7 +623,7 @@ export async function hybridSearch(
       }
       try {
         const p1 = collectOwlPhase1(target, { ...input, max_results: offset + maxResults, offset: 0 }, tuning, federationDb,
-          uniform ? undefined : owlX.vectorsFor!(project.result_id), project.home ? (sessionContext?.project_id ?? 'local') : project.id);
+          uniform ? undefined : owlX.vectorsFor!(project.result_id));
         for (const row of p1.rows) union.push(row);
         n += p1.n; matches += p1.exactMatches;
       } catch { /* phase 2's own search classifies the project's failure */ }
@@ -1323,6 +1323,14 @@ function owlTextsFor(db: Database, stored: readonly EntryRow[], applied: readonl
     return { text: owlTextOf(row, applied[i]!, b.title, b.compact_summary, b.content), version: b.version };
   });
 }
+/** R2b: current raw content by row id (the cache keeps none), in the call's snapshot; content is as owlTextOf stores it. */
+function owlContents(db: Database, ids: readonly number[]): Map<number, string> {
+  const out = new Map<number, string>();
+  if (!ids.length) return out;
+  for (const r of db.query<{ id: number; content: string }, [string]>('SELECT id, content FROM state_entries WHERE id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))')
+    .all(JSON.stringify(ids))) out.set(r.id, r.content ?? '');
+  return out;
+}
 function owlTextsById(db: Database, ids: readonly number[]): { id: number; text: OwlEntryText; version: number }[] {
   if (!ids.length) return [];
   return db.query<EntryRow & { version: number }, [string]>(
@@ -1336,8 +1344,7 @@ function owlTextsById(db: Database, ids: readonly number[]): { id: number; text:
  * the pooled N, and its exact-route match count when the query is covered (eligibility, filters and replay as phase 2).
  */
 export function collectOwlPhase1(db: Database, input: SearchInput, tuning: Partial<SearchTuning> | undefined,
-  federationDb: Database | null | undefined, vectors: FusionTestVectors | undefined, projectId = 'local'): { rows: NullRow[]; n: number; exactMatches: number } {
-  if (tuning?.owl) owlCorpusEnsure(db);
+  federationDb: Database | null | undefined, vectors: FusionTestVectors | undefined): { rows: NullRow[]; n: number; exactMatches: number } {
   return withSearchReadSnapshot(db, () => {
     let pt = OWL_PROFILE.on ? performance.now() : 0;
     const replay = createSearchReplay(db, tuning, federationDb);
@@ -1353,11 +1360,9 @@ export function collectOwlPhase1(db: Database, input: SearchInput, tuning: Parti
     const needle = tuning?.owl?.params.switches.exactRoute && input.query ? owlExactNeedle(input.query) : null;
     let exactMatches = 0;
     if (needle) {
-      // R2b: non-replay texts come from the corpus cache (same texts as owlTextsFor; phase 2 gives the same fallback name)
-      const texts = !replay && OWL_CORPUS.mode !== 'off'
-        ? new OwlCorpusCall(db, owlDbKey(db), (text, version) => owlModel(owlDbKey(db), owlProjectName(db, projectId), text, version)).rows(stored)
-        : owlTextsFor(db, stored, stored.map(row => projectedEntry(row, replay)));
-      for (const t of texts) if (owlExactGroup(needle.re, t.text, needle.quick) > 0) exactMatches++;
+      // texts read as at 94b39ce3 (audit M3: phase 1 builds no window model and resolves no project name)
+      const applied = stored.map(row => projectedEntry(row, replay));
+      for (const t of owlTextsFor(db, stored, applied)) if (owlExactGroup(needle.re, t.text, needle.quick) > 0) exactMatches++;
     }
     if (OWL_PROFILE.on) owlLap('p1.exact', pt);
     return { rows, n: stored.length, exactMatches };
@@ -1413,7 +1418,10 @@ async function b2Search(
 
   type Evaluated = { output: SearchOutput; trace?: SearchTrace; delivery: Map<string, DeliveredEntryState>; observation: SearchTargetObservation };
   let evaluated: Evaluated;
-  if (tuning?.owl) owlCorpusEnsure(db); // CP-114 R2b: before the read snapshot (TEMP objects only)
+  // CP-114 R2b: the corpus cache serves only calls outside a caller's open transaction (audit M1: state seen inside a transaction
+  // could be rolled back after the cache recorded it); its TEMP objects are created before the read snapshot.
+  const owlCorpusOk = !!tuning?.owl && OWL_CORPUS.mode !== 'off' && !db.inTransaction;
+  if (owlCorpusOk) owlCorpusEnsure(db);
   try {
     evaluated = withSearchReadSnapshot(db, (): Evaluated => {
       let pt = OWL_PROFILE.on ? performance.now() : 0;
@@ -1508,13 +1516,21 @@ async function b2Search(
       // CP-stm-114 OWL test seam: windows, page score, exact route and holder lane over the call's eligible population.
       const owl = tuning?.owl;
       let owlRes: OwlCallResult | null = null, owlInputs: OwlRowInput[] | null = null, owlMeaning = false, owlPopN = 0, owlTerms: string[] = [];
+      let owlLaneContent = false; // R2b: the rows' texts carry no content; lane text is read fresh for the lane rows
       const owlAdmitted = owl ? new Uint8Array(stored.length) : null;
       if (owl) {
         const project = owlProjectName(db, projectId), dbKey = owlDbKey(db);
         // CP-114 R2b: outside replay the corpus cache supplies texts, models and the population's frequencies (computation only)
-        const corpus = !replay && OWL_CORPUS.mode !== 'off' ? new OwlCorpusCall(db, dbKey, (text, version) => owlModel(dbKey, project, text, version)) : null;
+        const corpus = owlCorpusOk && !replay && owlCorpusUsable(db) ? new OwlCorpusCall(db, dbKey, project, (text, version) => owlModel(dbKey, project, text, version)) : null;
         let texts: { text: OwlEntryText }[], models: OwlEntryModel[];
-        if (corpus) { const got = corpus.rows(stored); texts = got; models = got.map(r => r.model); }
+        if (corpus) {
+          // The cache keeps no raw content: an exact-route query reads every row's content now, as 94b39ce3 did; lane text is read below.
+          const got = corpus.rows(stored); models = got.map(r => r.model);
+          if (owl.params.switches.exactRoute && owlExactNeedle(query)) {
+            const body = owlContents(db, stored.map(r => r.id));
+            texts = got.map((r, i) => ({ text: { ...r.text, content: body.get(stored[i]!.id) ?? '' } }));
+          } else { texts = got; owlLaneContent = true; }
+        }
         else { const read = owlTextsFor(db, stored, applied); texts = read; models = read.map(t => owlModel(dbKey, project, t.text, t.version)); }
         if (OWL_PROFILE.on) pt = owlLap('owl.texts', pt);
         owlTerms = owlQueryTerms(query, owl.params.switches.idTokens);
@@ -1592,10 +1608,13 @@ async function b2Search(
       let owlOut: OwlSinkOut | null = null;
       if (owl && owlRes && owlInputs) {
         const R = owlRes, I = owlInputs;
-        const laneRows = (owl.pooled ? R.laneCandidates : R.lane).map(c => {
+        const laneSource = owl.pooled ? R.laneCandidates : R.lane;
+        const laneBody = owlLaneContent ? owlContents(db, laneSource.map(c => stored[c.index]!.id)) : null;
+        const laneRows = laneSource.map(c => {
           const t = I[c.index]!.text, span = owlLaneSpan(I[c.index]!.model, c);
+          const content = laneBody ? laneBody.get(stored[c.index]!.id) ?? '' : t.content;
           return { entry_id: t.entry_id, project_id: projectId, title: t.title, summary: t.summary, modified_at: I[c.index]!.modifiedAt,
-            start: span.start, end: span.end, text: t.content.slice(span.start, span.end), lambda: c.Lambda, z_tilde: c.zTilde, z_r: c.zR, z_l: c.zL,
+            start: span.start, end: span.end, text: content.slice(span.start, span.end), lambda: c.Lambda, z_tilde: c.zTilde, z_r: c.zR, z_l: c.zL,
             cos_eff: c.cosEff, best_piece: c.best, pieces: c.n };
         });
         const pageWindows = R.order.slice(0, offset + maxResults).flatMap(i => {

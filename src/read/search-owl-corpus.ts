@@ -3,9 +3,15 @@
  * computation-only revision: every page, lane and rendered output equals the uncached path's (mode 'off', the 94b39ce3 code).
  * Author: Partner-Opus (CP-114 build stage, ses_e7a594437ffeiC1kFZoLCdRpBF) 2026-10-29T05:10-05:00
  *
- * What is cached, per database file (owlDbKey): each row's OWL text and window model, and the IDF population's document
- * frequency for every term (kept by deltas as rows join, leave or change). A row's model is the window cache's (CP 3.10):
- * keyed by entry_id, version and header fields, so content is taken as fixed by version exactly as 3.10 already takes it.
+ * What is cached, per database file (owlDbKey): each row's header text and window model (with the project name it was built
+ * under), and the IDF population's document frequency for every term (kept by deltas as rows join, leave or change). A row's
+ * model is the window cache's (CP 3.10, keyed by entry_id, version and header fields): models take content as fixed by version
+ * exactly as 3.10 already does. Raw content is NOT kept: every consumer that read it at 94b39ce3 (exact-route matching, lane
+ * text) reads it fresh in the call's snapshot. Retention is bounded (ROW_LIMIT, whole-cache drop).
+ *
+ * Which calls may use it (search.ts): outside replay, outside a caller's open transaction (state seen inside one could be rolled
+ * back after being recorded: audit M1), and when no TEMP table or view shadows state_entries (owlCorpusUsable: audit M2).
+ * Cross-project phase 1 does not use it (it builds no models and resolves no project name, as at 94b39ce3: audit M3).
  *
  * Freshness. Each call is either trusted or validated.
  *  - Trusted ('token' mode only): the connection's token is unchanged since the file's current epoch was opened through this
@@ -34,16 +40,20 @@ export const OWL_CORPUS = {
   stats: { trusted: 0, validated: 0, headRows: 0, contentRows: 0, dfBuilds: 0, dfDeltas: 0, tokenless: 0, narrowMismatch: 0 },
 };
 export function owlCorpusReset(): void {
-  FILES.clear();
+  FILES.clear(); ROWS = 0;
   for (const k of Object.keys(OWL_CORPUS.stats) as (keyof typeof OWL_CORPUS.stats)[]) OWL_CORPUS.stats[k] = 0;
 }
 
 /** The narrow columns a call already holds for its rows (B2_NARROW_COLUMNS). */
 export interface OwlNarrowRow { id: number; entry_id: string; subject_id: string | null; section: string | null; tags: string | null; triggers: string | null }
-interface RowState { readonly id: number; readonly version: number; readonly text: OwlEntryText; readonly model: OwlEntryModel; stamp: number }
+/** A cached row: its header text (content left empty: every consumer of raw content reads it fresh, as 94b39ce3 did), its window model, the project name the model was built under, and the epoch that last confirmed it. */
+interface RowState { readonly id: number; readonly version: number; readonly project: string; readonly text: OwlEntryText; readonly model: OwlEntryModel; stamp: number }
 interface PopState { ids: number[]; states: RowState[]; df: Map<string, number>; stamp: number }
 interface FileState { rows: Map<number, RowState>; pop: PopState | null; epoch: number }
 const FILES = new Map<string, FileState>();
+/** Retention bound (audit S1): at this many cached rows across all files the whole cache is dropped (as OWL_CACHE clears at its limit). */
+const ROW_LIMIT = 40000;
+let ROWS = 0;
 /** Epochs are process-wide and only increase, so no connection's remembered epoch can equal a later file state's by accident (a reset included). */
 let EPOCH = 0;
 const CONNS = new WeakMap<Database, { token: string; epoch: number; key: string }>();
@@ -75,6 +85,17 @@ function readToken(db: Database): string | null {
   } catch { ENSURED.set(db, false); return null; }
 }
 
+/**
+ * Whether this call may use the cache at all, read inside its snapshot (audit M2): a TEMP table or view named state_entries would
+ * shadow the main table for the call's unqualified reads, while the token watches main.state_entries; such a call takes the
+ * uncached path. (Calls inside a caller's open transaction are excluded by the caller before the snapshot: audit M1.)
+ */
+export function owlCorpusUsable(db: Database): boolean {
+  if (OWL_CORPUS.mode === 'off') return false;
+  try { return db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM temp.sqlite_master WHERE name = 'state_entries' AND type IN ('table', 'view')").get()!.n === 0; }
+  catch { return false; }
+}
+
 const sameNarrow = (st: RowState, r: OwlNarrowRow) => st.text.entry_id === r.entry_id && st.text.subject === r.subject_id
   && st.text.section === r.section && st.text.tags === r.tags && st.text.triggers === r.triggers;
 type Head = { id: number; version: number; title: string | null; compact_summary: string | null };
@@ -86,7 +107,8 @@ export class OwlCorpusCall {
   private readonly epoch: number;
   readonly trusted: boolean;
   private readonly stale = OWL_CORPUS.mode === 'stale-control';
-  constructor(private readonly db: Database, key: string, private readonly modelOf: (text: OwlEntryText, version: number) => OwlEntryModel) {
+  constructor(private readonly db: Database, key: string, private readonly project: string, private readonly modelOf: (text: OwlEntryText, version: number) => OwlEntryModel) {
+    if (ROWS > ROW_LIMIT) { FILES.clear(); ROWS = 0; }
     let file = FILES.get(key);
     if (!file) { file = { rows: new Map(), pop: null, epoch: 0 }; FILES.set(key, file); }
     this.file = file;
@@ -105,7 +127,7 @@ export class OwlCorpusCall {
     const out = new Array<RowState>(rows.length), need: number[] = [];
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i]!, st = this.file.rows.get(r.id);
-      if (st && (this.stale || st.stamp === this.epoch)) { if (this.stale || sameNarrow(st, r)) { out[i] = st; continue; } OWL_CORPUS.stats.narrowMismatch++; }
+      if (st && (this.stale || st.stamp === this.epoch)) { if (this.stale || (sameNarrow(st, r) && st.project === this.project)) { out[i] = st; continue; } OWL_CORPUS.stats.narrowMismatch++; }
       need.push(i);
     }
     if (need.length) {
@@ -118,7 +140,7 @@ export class OwlCorpusCall {
         const r = rows[i]!, h = heads.get(r.id);
         if (!h) throw new Error(`CP114 OWL: row ${r.id} unreadable`);
         const st = this.file.rows.get(r.id);
-        if (st && st.version === h.version && st.text.title === h.title && st.text.summary === h.compact_summary && sameNarrow(st, r)) { st.stamp = this.epoch; out[i] = st; }
+        if (st && st.version === h.version && st.text.title === h.title && st.text.summary === h.compact_summary && sameNarrow(st, r) && st.project === this.project) { st.stamp = this.epoch; out[i] = st; }
         else rebuild.push({ i, h: { ...h, entry_id: r.entry_id, subject_id: r.subject_id, section: r.section, tags: r.tags, triggers: r.triggers } });
       }
       const built = this.build(rebuild.map(x => x.h));
@@ -140,7 +162,7 @@ export class OwlCorpusCall {
     const states = new Array<RowState>(popIds.length), need: number[] = [];
     for (let k = 0; k < popIds.length; k++) {
       const st = this.file.rows.get(popIds[k]!);
-      if (st && st.stamp === this.epoch) states[k] = st; else need.push(k);
+      if (st && st.stamp === this.epoch && st.project === this.project) states[k] = st; else need.push(k);
     }
     if (need.length) {
       const heads = new Map<number, FullHead>();
@@ -152,7 +174,7 @@ export class OwlCorpusCall {
         const id = popIds[k]!, h = heads.get(id);
         if (!h) throw new Error(`CP114 OWL: population row ${id} unreadable`);
         const st = this.file.rows.get(id);
-        if (st && st.version === h.version && st.text.title === h.title && st.text.summary === h.compact_summary && sameNarrow(st, h)) { st.stamp = this.epoch; states[k] = st; }
+        if (st && st.version === h.version && st.text.title === h.title && st.text.summary === h.compact_summary && sameNarrow(st, h) && st.project === this.project) { st.stamp = this.epoch; states[k] = st; }
         else rebuild.push({ k, h });
       }
       const built = this.build(rebuild.map(x => x.h));
@@ -188,7 +210,9 @@ export class OwlCorpusCall {
       if (!content.has(h.id)) throw new Error(`CP114 OWL: row ${h.id} unreadable`);
       const text: OwlEntryText = { entry_id: h.entry_id, title: h.title, summary: h.compact_summary, subject: h.subject_id, section: h.section, tags: h.tags,
         triggers: h.triggers, content: content.get(h.id) ?? '' };
-      const st: RowState = { id: h.id, version: h.version, text, model: this.modelOf(text, h.version), stamp: this.epoch };
+      const model = this.modelOf(text, h.version);
+      const st: RowState = { id: h.id, version: h.version, project: this.project, text: { ...text, content: '' }, model, stamp: this.epoch };
+      if (!this.file.rows.has(h.id)) ROWS++;
       this.file.rows.set(h.id, st);
       return st;
     });

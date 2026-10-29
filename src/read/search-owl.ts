@@ -234,18 +234,25 @@ let JX = new Int32Array(64), PM = new Int32Array(64);
 let JN = -1;
 const J_MAX = 30;
 
-/** Max window coverage and the window that supplied it (3.1). */
-export function owlCoverage(m: OwlEntryModel, terms: readonly string[], w: Float64Array, den: number, sw: OwlSwitches): OwlCoverage {
+/** The last coverInto result (no per-row result object). */
+let CV = 0, CK: OwlWindowKind = 'head', CP = -1;
+/** Sum of the weights of the present terms whose bits are set, in ascending original index order. */
+function sumMask(mask: number, nJ: number, w: Float64Array): number {
+  let s = 0;
+  for (let j = 0; j < nJ; j++) if ((mask >>> j) & 1) s += w[JX[j]!]!;
+  return s;
+}
+function coverInto(m: OwlEntryModel, terms: readonly string[], w: Float64Array, den: number, sw: OwlSwitches): void {
   JN = -1;
-  if (den <= 0) return { cov: 0, kind: sw.windows ? 'head' : 'whole', piece: -1 };
+  if (den <= 0) { CV = 0; CK = sw.windows ? 'head' : 'whole'; CP = -1; return; }
   const nT = terms.length;
-  if (!sw.windows) return owlCoverageFull(m, terms, w, den, sw);
+  if (!sw.windows) { const c = owlCoverageFull(m, terms, w, den, sw); CV = c.cov; CK = c.kind; CP = c.piece; return; }
   if (JX.length < nT) JX = new Int32Array(nT);
   let nJ = 0;
   for (let i = 0; i < nT; i++) if (m.whole.has(terms[i]!)) JX[nJ++] = i;
-  if (nJ > J_MAX) return owlCoverageFull(m, terms, w, den, sw);
+  if (nJ > J_MAX) { const c = owlCoverageFull(m, terms, w, den, sw); CV = c.cov; CK = c.kind; CP = c.piece; return; }
   JN = nJ;
-  if (nJ === 0) return { cov: 0 / den, kind: 'head', piece: -1 };
+  if (nJ === 0) { CV = 0 / den; CK = 'head'; CP = -1; return; }
   let hMask = 0, num = 0;
   for (let j = 0; j < nJ; j++) {
     const i = JX[j]!, t = terms[i]!, inH = m.header.has(t);
@@ -254,20 +261,26 @@ export function owlCoverage(m: OwlEntryModel, terms: readonly string[], w: Float
   }
   let cov = num / den, kind: OwlWindowKind = 'head', piece = -1;
   const n = m.pieces.length;
-  if (!m.long || n < 2) return { cov, kind, piece };
-  if (PM.length < n) PM = new Int32Array(n);
-  for (let k = 0; k < n; k++) {
-    const p = m.pieces[k]!;
-    let mk = 0;
-    for (let j = 0; j < nJ; j++) if (p.has(terms[JX[j]!]!)) mk |= 1 << j;
-    PM[k] = mk;
+  if (m.long && n >= 2) {
+    if (PM.length < n) PM = new Int32Array(n);
+    for (let k = 0; k < n; k++) {
+      const p = m.pieces[k]!;
+      let mk = 0;
+      for (let j = 0; j < nJ; j++) if (p.has(terms[JX[j]!]!)) mk |= 1 << j;
+      PM[k] = mk;
+    }
+    for (let k = 0; k < n; k++) {
+      if (k >= 1) { const c = sumMask(hMask | PM[k]!, nJ, w) / den; if (c > cov) { cov = c; kind = 'single'; piece = k; } }
+      if (sw.pairWindows && k <= n - 2) { const c = sumMask(hMask | PM[k]! | PM[k + 1]!, nJ, w) / den; if (c > cov) { cov = c; kind = 'pair'; piece = k; } }
+    }
   }
-  const sumOf = (mask: number) => { let s = 0; for (let j = 0; j < nJ; j++) if ((mask >>> j) & 1) s += w[JX[j]!]!; return s; };
-  for (let k = 0; k < n; k++) {
-    if (k >= 1) { const c = sumOf(hMask | PM[k]!) / den; if (c > cov) { cov = c; kind = 'single'; piece = k; } }
-    if (sw.pairWindows && k <= n - 2) { const c = sumOf(hMask | PM[k]! | PM[k + 1]!) / den; if (c > cov) { cov = c; kind = 'pair'; piece = k; } }
-  }
-  return { cov, kind, piece };
+  CV = cov; CK = kind; CP = piece;
+}
+
+/** Max window coverage and the window that supplied it (3.1). */
+export function owlCoverage(m: OwlEntryModel, terms: readonly string[], w: Float64Array, den: number, sw: OwlSwitches): OwlCoverage {
+  coverInto(m, terms, w, den, sw);
+  return { cov: CV, kind: CK, piece: CP };
 }
 
 /** The full loop (the 94b39ce3 algorithm), kept for whole-entry coverage and for queries with more than J_MAX present terms. */
@@ -412,12 +425,16 @@ export function owlPrior(product: number, zStarN: number): { lnpi: number | null
 }
 
 export function owlScoreRow(params: OwlParams, st: OwlCallState, r: OwlRowInput): OwlRowScore {
-  const c = owlCoverage(r.model, st.terms, st.weights, st.den, params.switches);
-  const W = Math.max(0, c.cov - params.c0) / (1 - params.c0);
+  // R2b: coverInto leaves its result in CV/CK/CP (no result object) and the present terms in JX/JN; owlPrior is inlined, same arithmetic.
+  coverInto(r.model, st.terms, st.weights, st.den, params.switches);
+  const covMax = CV, kind = CK, piece = CP;
+  const W = Math.max(0, covMax - params.c0) / (1 - params.c0);
   const lead = st.meaning && r.lead !== null && Number.isFinite(r.lead) ? r.lead : null;
   const zRaw = lead === null ? null : (lead - st.muL) / st.sigmaL;
   const z0 = zRaw === null ? 0 : Math.min(Z_CLAMP, Math.max(0, zRaw));
-  const { lnpi, P } = owlPrior(r.product, st.zStarN);
+  let lnpi: number | null, P: number;
+  if (!(r.product > 0) || !Number.isFinite(r.product)) { lnpi = null; P = -0.3; }
+  else { lnpi = Math.log(r.product); P = Math.max(-0.3, Math.min(0.1, lnpi / st.zStarN)); }
   const viaLead = lead !== null && lead >= params.t;
   let viaHeader = false;
   // summarySubject is a subset of the header, itself a subset of `whole`: when owlCoverage left the present terms, only they can match.
@@ -426,7 +443,7 @@ export function owlScoreRow(params: OwlParams, st: OwlCallState, r: OwlRowInput)
     else for (const t of st.terms) if (r.model.summarySubject.has(t)) { viaHeader = true; break; }
   }
   const admitted = viaLead || r.keyword || r.trigger || viaHeader;
-  return { admitted, viaLead, viaKeyword: r.keyword, viaTrigger: r.trigger, viaHeader, covMax: c.cov, kind: c.kind, piece: c.piece,
+  return { admitted, viaLead, viaKeyword: r.keyword, viaTrigger: r.trigger, viaHeader, covMax, kind, piece,
     W, zRaw, z0, lnpi, P, S: W + params.lambda * (z0 + params.wP * P) };
 }
 
