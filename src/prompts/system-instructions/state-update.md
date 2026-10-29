@@ -31,4 +31,4 @@ When the user requests a persistent reminder, notice, or TODO for every session,
 
 ## Cross-Project State and Registry Items
 
-When you identify state-worthy findings about another project, include `target_project` in your state-manager request. A cross-project TODO, IDEA, OBSERVATION or PLAN item needs the user's approval. Where your other instructions name a registry for such items, record it there; otherwise include the approved item in your state-manager request.
+When you identify state-worthy findings about another project, include `target_project` in your state-manager request. A cross-project TODO, IDEA, OBSERVATION or PLAN item needs the user's approval. Where your other instructions name a registry for such items, record it there; otherwise ask state-manager to register the approved item in SAMS's cross-project registry.

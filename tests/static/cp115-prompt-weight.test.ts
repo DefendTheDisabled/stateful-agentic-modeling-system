@@ -65,7 +65,7 @@ describe('CP-stm-115 B/U: director duties live in the State-update layer', () =>
     expect(UPD_FILE).toContain('**Make sure `/sams-state-update` is loaded** before tasking state-manager');
     expect(UPD_FILE).toContain('Async tasking is ideal');
     expect(UPD_FILE).toContain('task state-manager to record it as an every-session reminder');
-    expect(UPD_FILE).toContain('Where your other instructions name a registry for such items, record it there; otherwise include the approved item in your state-manager request.');
+    expect(UPD_FILE).toContain('Where your other instructions name a registry for such items, record it there; otherwise ask state-manager to register the approved item in SAMS\'s cross-project registry.');
     expect(UPD_FILE).toContain('needs the user\'s approval');
   });
 });
