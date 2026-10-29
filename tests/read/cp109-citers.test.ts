@@ -224,4 +224,54 @@ describe('CP-109 C2 tool registration', () => {
     expect(header.output_part.continue_with.entry_ids).toEqual([`${name}:900`]);
     expect(typeof header.output_part.continue_with.output_cursor).toBe('string');
   });
+
+  test('execute enforces the declared bounds, not only the schema (audit F2)', async () => {
+    const db = state!.db!;
+    const { name, canonical } = ownProjectForms(db);
+    const insert = db.query(`INSERT INTO state_entries (entry_id, type, title, content, actor_type) VALUES (?, 'observation', ?, ?, 'agent')`);
+    insert.run(`${canonical}:900`, 'Target', 'The target.');
+    insert.run(`${canonical}:901`, 'Citer', `Relies on ${name}:900.`);
+    const tools = createOpenCodeTools(deps() as never);
+    const run = async (args: unknown) => JSON.parse(String(await tools.sams_citers.execute(args as never, {} as never)));
+    const ids = (n: number) => Array.from({ length: n }, () => `${name}:900`);
+    // Confusable positives at each bound: the same handler answers them normally.
+    expect((await run({ entry_ids: ids(20) })).counts.cites).toBe(1);
+    expect((await run({ entry_ids: ids(1), phrases: ['aaaa', 'bbbb', 'cccc', 'dddd', 'eeee'] })).counts.cites).toBe(1);
+    for (const [args, field] of [
+      [{ entry_ids: ids(21) }, 'entry_ids'],
+      [{ entry_ids: [] }, 'entry_ids'],
+      [{ entry_ids: `${name}:900` }, 'entry_ids'],
+      [{ entry_ids: ids(1), phrases: ['aaaa', 'bbbb', 'cccc', 'dddd', 'eeee', 'ffff'] }, 'phrases'],
+      [{ entry_ids: ids(1), phrases: ['abc'] }, 'phrases'],
+    ] as const) {
+      const out = await run(args);
+      expect(out.code).toBe('VALIDATION');
+      expect(out.field).toBe(field);
+      expect(out.entries).toBeUndefined();
+    }
+  });
+});
+
+describe('CP-109 C2 audit boundaries', () => {
+  let db: Database;
+  beforeEach(() => { db = makeDb(); add(db, TARGET, 'The target entry.'); });
+  afterEach(() => db.close());
+
+  test('a list member is listed while its own prefix is within the 2,000-character window, not beyond (F1)', () => {
+    // pre = 'opencode-pr:' (12) + k members of 6 characters ('3000, '): k = 331 -> 1,998 characters, k = 332 -> 2,004.
+    const list = (k: number) => Array.from({ length: k }, (_, i) => String(3000 + i)).join(', ');
+    add(db, 5001, `${NAME}:${list(331)}, ${TARGET} end`);
+    add(db, 5002, `${NAME}:${list(332)}, ${TARGET} end`);
+    const result = findCiters(db, { entry_ids: [`${NAME}:${TARGET}`] });
+    expect(classOf(result, 5001)).toBe('may_cite');
+    expect(result.entries.find(e => e.entry_id === `${NAME}:5001`)!.matches[0].form).toBe('list');
+    expect(classOf(result, 5002)).toBe('none');
+  });
+
+  test('findCiters itself refuses arguments past the declared bounds (F2)', () => {
+    const ids = (n: number) => Array.from({ length: n }, () => `${NAME}:${TARGET}`);
+    expect(() => findCiters(db, { entry_ids: ids(20) })).not.toThrow();
+    expect(() => findCiters(db, { entry_ids: ids(21) })).toThrow(/entry_ids/);
+    expect(() => findCiters(db, { entry_ids: ids(1), phrases: ['aaaa', 'bbbb', 'cccc', 'dddd', 'eeee', 'ffff'] })).toThrow(/phrases/);
+  });
 });

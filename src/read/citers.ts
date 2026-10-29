@@ -26,6 +26,7 @@
 import type { Database } from 'bun:sqlite';
 import { ownProjectForms, resolveOwnNumbers, type OwnAddressRow, type OwnProjectForms } from '../core/citations.js';
 import { findReplacements } from '../core/replacement.js';
+import { ValidationError } from '../errors.js';
 import { ENTRY_TYPES } from '../types.js';
 
 export const CITERS_MAX_TARGETS = 20;
@@ -71,7 +72,9 @@ export function shapeMatcher(forms: Pick<OwnProjectForms, 'name' | 'uuid'>): Sha
 
 const OTHER_PREFIX = /[A-Za-z0-9_.-]:$/;
 const OTHER_LIST = /(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+:\d+(?:(?:\/|, ?):?\d+)*(?:\/|, ?):?$/;
-/** Text before an occurrence that the rules read (the calibration reference reads the same window). */
+/** Text before an occurrence that the rules read (the calibration reference reads the same window). A list member
+ *  whose list's own-project prefix lies further back than this is not listed (CP-stm-109 audit F1; pinned in
+ *  tests/read/cp109-citers.test.ts). */
 const PRE_WINDOW = 2000;
 
 /** The shape of the occurrence `text.slice(start, end)` (a whole digit run), or null when it is not listed. */
@@ -153,8 +156,23 @@ function around(text: string, start: number, end: number): string {
 
 const REFERS_ORDER = { cites: 0, may_cite: 1, restates: 2 } as const;
 
+/** The declared argument bounds, enforced here as well as in the tool schema: a host need not validate tool
+ *  arguments against the schema, and the bounds limit the scan's work (CP-stm-109 audit F2). */
+function checkCitersInput(input: CitersInput): void {
+  const ids: unknown = input?.entry_ids;
+  if (!Array.isArray(ids) || ids.length < 1 || ids.length > CITERS_MAX_TARGETS || !ids.every(id => typeof id === 'string')) {
+    throw new ValidationError(`give 1 to ${CITERS_MAX_TARGETS} entry IDs, each a string`, 'entry_ids');
+  }
+  const phrases: unknown = input.phrases;
+  if (phrases !== undefined && (!Array.isArray(phrases) || phrases.length > CITERS_MAX_PHRASES
+    || !phrases.every(p => typeof p === 'string' && p.length >= CITERS_MIN_PHRASE_CHARS))) {
+    throw new ValidationError(`give at most ${CITERS_MAX_PHRASES} phrases, each at least ${CITERS_MIN_PHRASE_CHARS} characters`, 'phrases');
+  }
+}
+
 /** The citers of `input.entry_ids` in `db` (this project's database), and restatements of `input.phrases`. */
 export function findCiters(db: Database, input: CitersInput): CitersResult {
+  checkCitersInput(input);
   const forms = ownProjectForms(db);
   const display = (stored: string): string => (forms.name ? `${forms.name}:${stored.slice(stored.lastIndexOf(':') + 1)}` : stored);
   const prefixes = forms.prefixes.map(p => p.toLowerCase());
