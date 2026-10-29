@@ -202,12 +202,14 @@ export function owlEntryModel(e: OwlEntryText, project: string): OwlEntryModel {
 /** In-process window cache, keyed by (database identity, entry_id, version, header hash) (3.10). */
 export class OwlWindowCache {
   private readonly map = new Map<string, OwlEntryModel>();
-  hits = 0; misses = 0;
+  hits = 0; misses = 0; clears = 0;
+  /** Bounded: at `limit` entries the cache is cleared (test build; stale keys from edited entries never accumulate). */
+  constructor(readonly limit = 40000) {}
   static key(db: string, e: Omit<OwlEntryText, 'content'>, version: number): string {
     return `${db}|${e.entry_id}|${version}|${JSON.stringify([e.title, e.summary, e.subject, e.section, e.tags, e.triggers])}`;
   }
   get(key: string): OwlEntryModel | undefined { const m = this.map.get(key); if (m) this.hits++; return m; }
-  set(key: string, model: OwlEntryModel): void { this.misses++; this.map.set(key, model); }
+  set(key: string, model: OwlEntryModel): void { this.misses++; if (this.map.size >= this.limit) { this.map.clear(); this.clears++; } this.map.set(key, model); }
   get size(): number { return this.map.size; }
 }
 

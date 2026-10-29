@@ -1267,9 +1267,10 @@ export function collectFusionNullInputs(db: Database, input: SearchInput, tuning
 export const OWL_CACHE = new OwlWindowCache();
 const owlDbKeys = new WeakMap<Database, string>();
 let owlDbCounter = 0;
+/** Database identity: the database file (every handle on one file shares its windows); an unnamed database, its handle. */
 function owlDbKey(db: Database): string {
   let k = owlDbKeys.get(db);
-  if (!k) { k = `${++owlDbCounter}:${db.filename}`; owlDbKeys.set(db, k); }
+  if (!k) { k = db.filename && db.filename !== ':memory:' ? `file:${db.filename}` : `handle:${++owlDbCounter}`; owlDbKeys.set(db, k); }
   return k;
 }
 const owlProjectNames = new WeakMap<Database, string>();
