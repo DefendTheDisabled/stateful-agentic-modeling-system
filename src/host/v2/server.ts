@@ -17,12 +17,13 @@ import { registerWork } from './work.js';
 import { registerEvents } from './events.js';
 import { acquireConfiguredRoster } from './roster.js';
 import { registerDelegation } from './delegation.js';
-import { registerTemplates } from './templates.js';
+import { registerTemplates, validateStateManagerOverrides } from './templates.js';
 import { registerCompaction } from './compaction.js';
 import { registerOutage } from './outage.js';
 import { SAMSError } from '../../errors.js';
 import { projectRootsPolicy, containedFederationRoot } from './project-roots.js';
 import { bindDatabaseAdmission } from '../../core/remote-admission.js';
+import type { PluginOptionName } from './rpc.js';
 
 export interface SetupOptions {
   environment?: NodeJS.ProcessEnv;
@@ -43,15 +44,28 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     const outage = await registerOutage(context, activation);
     const pluginOptions = context.options ?? {};
     const roots = projectRootsPolicy(pluginOptions);
-    if (roots.invalid || !roots.allows(paths.project)) {
-      outage.disable(roots.invalid ? 'disabled:invalid_project_roots' : 'disabled:outside_project_roots');
+    const invalidOptions: PluginOptionName[] = roots.invalid ? ['projectRoots'] : [];
+    let federationRoot: string | false = false;
+    if (roots.contained || Object.hasOwn(pluginOptions, 'federationRoot')) {
+      try {
+        federationRoot = containedFederationRoot(pluginOptions);
+        if (roots.contained && !roots.invalid && federationRoot !== false && !roots.allows(federationRoot)) invalidOptions.push('federationRoot');
+      } catch { invalidOptions.push('federationRoot'); }
+    }
+    try { validateStateManagerOverrides(pluginOptions.stateManager); } catch { invalidOptions.push('stateManager'); }
+    if (invalidOptions.length) {
+      outage.disable('disabled:invalid_options', invalidOptions.sort());
+      return activation.cleanup;
+    }
+    if (!roots.allows(paths.project)) {
+      outage.disable('disabled:outside_project_roots');
       return activation.cleanup;
     }
     const sources: ConfigSource[] = [];
     const ignoredKeys: string[] = [];
     host.resolvedConfig = resolveConfig(paths.project, paths.environment, { persist: false, sources,
       homeOnlyPaths: roots.contained, ignoredKeys });
-    if (roots.contained) host.resolvedConfig.federation_root = containedFederationRoot(pluginOptions);
+    if (roots.contained) host.resolvedConfig.federation_root = federationRoot;
     try { admitStoredSchemas(paths.project, host.resolvedConfig, paths.environment, roots.contained ? roots.admit : undefined); }
     catch (error) {
       if (!(error instanceof SAMSError)) throw error;
@@ -62,6 +76,7 @@ export async function setup(context: Context, options: SetupOptions = {}) {
       // No initializer, provider, tools, work handlers or project writes run.
       return activation.cleanup;
     }
+    outage.admit();
     await registerTemplates(context, activation, pluginOptions.stateManager);
     const embeddingProvider = options.embeddingProvider === undefined
       ? configuredModelAbsence(host.resolvedConfig) : options.embeddingProvider;

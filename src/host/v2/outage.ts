@@ -4,11 +4,11 @@ import { FROZEN_TOAST_PAYLOADS, getEmbeddingAvailability, registerToastAdapter,
   type FrozenToastPayload, type ToastAdapter } from '../../core/embedding-health.js';
 import { embeddingRecoveryClass } from '../../types.js';
 import type { Activation } from './activation.js';
-import { rpc, type Availability, type Outage, type OutageSelector } from './rpc.js';
+import { rpc, type Availability, type Outage, type OutageSelector, type PluginOptionName } from './rpc.js';
 
 export const OUTAGE_ROUTER = Symbol.for('dtd.sams.v2.outage-router.v1');
 type Emit = (event: Outage) => Promise<void>;
-interface Route { location: LocationRef; emit: Emit; local: Map<string, Outage> }
+interface Route { location: LocationRef; emit: Emit; local: Map<string, Outage>; shared: boolean; refused: boolean }
 interface Router {
   version: 1; id: string; serial: number; routes: Map<string, Route>;
   payloads: WeakMap<object, OutageSelector>; adapter: ToastAdapter;
@@ -41,31 +41,40 @@ function send(route: Route, event: Outage): void {
   try { void Promise.resolve(route.emit(Object.freeze(event))).catch(() => {}); }
   catch { /* Notification failure must not enter containment or block a peer. */ }
 }
-export function attachOutageRoute(owner: string, location: LocationRef, emit: Emit) {
+export function attachOutageRoute(owner: string, location: LocationRef, emit: Emit, shared = true) {
   const router = outageRouter();
   for (const [selector, payload] of Object.entries(FROZEN_TOAST_PAYLOADS)) {
     router.payloads.set(payload, selector as OutageSelector);
   }
   const route: Route = { location: Object.freeze({ directory: location.directory,
-    ...(location.workspaceID === undefined ? {} : { workspaceID: location.workspaceID }) }), emit, local: new Map() };
+    ...(location.workspaceID === undefined ? {} : { workspaceID: location.workspaceID }) }), shared, refused: false,
+    // Gate the route's emitter too: an adapter installed by an older packet graph
+    // still calls this owned function, so it cannot bypass a refused route.
+    emit: async event => { if (event.scope === 'realm' && !route.shared) return; await emit(event); }, local: new Map() };
   if (router.routes.has(owner)) throw new Error('SAMS v2 outage owner already attached');
   router.routes.set(owner, route);
   registerToastAdapter(router.adapter); // Step 1, before initializePlugin/provider construction.
   return {
     detach() { if (router.routes.get(owner) === route) router.routes.delete(owner); },
+    admit() { if (router.routes.get(owner) === route && !route.refused) route.shared = true; },
     current(): Availability {
       const health = getEmbeddingAvailability();
       const outages: Outage[] = [];
-      if (!health.available) outages.push(Object.freeze({ location: route.location, scope: 'realm',
+      if (route.shared && !health.available) outages.push(Object.freeze({ location: route.location, scope: 'realm',
         episode: `${router.id}:${health.episodeEpoch}`, selector: `entered:${embeddingRecoveryClass(health.reason)}` as OutageSelector }));
-      return { location: route.location, realmID: router.id, outages: [...outages, ...route.local.values()] };
+      return { location: route.location, realmID: router.id, realmEnabled: route.shared, outages: [...outages, ...route.local.values()] };
     },
-    disable(selector: Extract<OutageSelector, `disabled:${string}`>): void {
-      if (router.routes.get(owner) !== route || route.local.get('')?.selector === selector) return;
+    disable(selector: Extract<OutageSelector, `disabled:${string}`>, invalidOptions?: readonly PluginOptionName[]): void {
+      if (router.routes.get(owner) !== route) return;
+      route.shared = false; route.refused = true;
+      const prior = route.local.get('');
+      if (prior?.selector === selector && JSON.stringify(prior.invalidOptions) === JSON.stringify(invalidOptions)) return;
       const event: Outage = Object.freeze({ location: route.location, scope: 'local',
         // Stable across an owner reload: one warning per selected Location, also
         // discoverable by late clients through currentAvailability.
-        episode: `${router.id}:disabled:${JSON.stringify(route.location)}`, selector });
+        episode: `${router.id}:disabled:${JSON.stringify(route.location)}`, selector,
+        ...(invalidOptions ? { invalidOptions: Object.freeze([...invalidOptions]) } : {}) });
+      route.local.clear();
       route.local.set('', event);
       send(route, event);
     },
@@ -73,7 +82,7 @@ export function attachOutageRoute(owner: string, location: LocationRef, emit: Em
     /** Owner-only adapter for project-local producers (Build N wires its local
      * broker notice here at merge). No realm health write or peer fan-out. */
     local(payload: FrozenToastPayload, sessionID?: string): void {
-      if (router.routes.get(owner) !== route) return;
+      if (router.routes.get(owner) !== route || route.refused) return;
       const selector = router.payloads.get(payload);
       if (!selector) return;
       const key = sessionID ?? '';
@@ -99,7 +108,7 @@ export async function registerOutage(context: Context, activation: Activation) {
   const dispose = () => disposal ??= registration.dispose();
   activation.own('outage-rpc', dispose);
   activation.register(() => { void dispose().catch(() => {}); });
-  route = attachOutageRoute(activation.owner, context.location, event => registration.events.emit('outage', event));
+  route = attachOutageRoute(activation.owner, context.location, event => registration.events.emit('outage', event), false);
   activation.register(() => route!.detach());
   return route;
 }

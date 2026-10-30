@@ -1,4 +1,4 @@
-import { rpc, TOASTS, sameLocation, type Availability, type Outage } from './rpc.js';
+import { rpc, TOASTS, PLUGIN_OPTION_NAMES, outageToast, sameLocation, type Availability, type Outage, type Toast } from './rpc.js';
 import type { LocationRef } from '@sams/opencode-v2';
 
 /** Consumed public subset at Core 8408: plugin/tui/context.ts and client/promise/rpc.ts. */
@@ -14,7 +14,7 @@ export interface TuiContext {
   };
   readonly storage: { memory<T extends object>(key: string, options: { initial: T }):
     readonly [T, (mutation: (draft: T) => void) => void] };
-  readonly ui: { toast: { show(options: (typeof TOASTS)[keyof typeof TOASTS]): void };
+  readonly ui: { toast: { show(options: Toast): void };
     router: { current(): { type: string; sessionID?: string } } };
 }
 function isOutage(value: unknown): value is Outage {
@@ -22,7 +22,9 @@ function isOutage(value: unknown): value is Outage {
   const v = value as Outage;
   return typeof v.location?.directory === 'string' && (v.location.workspaceID === undefined || typeof v.location.workspaceID === 'string')
     && (v.scope === 'realm' || v.scope === 'local') && typeof v.episode === 'string'
-    && Object.hasOwn(TOASTS, v.selector) && (v.sessionID === undefined || typeof v.sessionID === 'string');
+    && Object.hasOwn(TOASTS, v.selector) && (v.sessionID === undefined || typeof v.sessionID === 'string')
+    && (v.selector !== 'disabled:invalid_options' || Array.isArray(v.invalidOptions) && v.invalidOptions.length > 0
+      && v.invalidOptions.every(name => PLUGIN_OPTION_NAMES.includes(name)) && new Set(v.invalidOptions).size === v.invalidOptions.length);
 }
 /** Setup never waits on RPC: first paint must not depend on a network roundtrip. */
 export function setupTui(context: TuiContext): () => void {
@@ -32,7 +34,7 @@ export function setupTui(context: TuiContext): () => void {
   const revisions = new Map<string, number>();
   let request = 0;
   const key = (event: Outage) => JSON.stringify([event.location.directory, event.location.workspaceID ?? '', event.scope, event.sessionID ?? '']);
-  const stamp = (event: Outage) => `${event.episode}:${event.selector.split(':')[1]}:${event.selector.startsWith('cleared:')}`;
+  const stamp = (event: Outage) => `${event.episode}:${event.selector.split(':')[1]}:${event.selector.startsWith('cleared:')}:${event.invalidOptions?.join(',') ?? ''}`;
   const accepts = (event: Outage) => sameLocation(context.location, event.location)
     && (event.sessionID === undefined || context.ui.router.current().sessionID === event.sessionID);
   const show = (event: Outage) => {
@@ -41,7 +43,7 @@ export function setupTui(context: TuiContext): () => void {
     // transition was 'escalated'. It is the same condition, not a repeat toast.
     const prior = memory.shown[key(event)];
     if (prior && stamp(prior) === stamp(event)) return;
-    context.ui.toast.show(TOASTS[event.selector]);
+    context.ui.toast.show(outageToast(event));
     update(draft => { draft.shown[key(event)] = event; });
   };
   // The host emitter survives transport replacement; rpc.events.on is a single
@@ -63,6 +65,8 @@ export function setupTui(context: TuiContext): () => void {
       if (!current.outages.every(isOutage)) return;
       const unchanged = (event: Outage) => versions.get(key(event)) === revisions.get(key(event));
       for (const event of current.outages) if (unchanged(event)) show(event);
+      // A refusal is not evidence that a previously shown realm fault recovered.
+      if (current.realmEnabled === false || current.outages.some(event => event.selector.startsWith('disabled:'))) return;
       // Close only broker statements this window actually showed. No historical
       // recovery replay. A new realm's healthy default is NOT observed broker
       // recovery; local producers need their own continuity identity at merge.

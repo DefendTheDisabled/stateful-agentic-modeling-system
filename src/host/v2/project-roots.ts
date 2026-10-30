@@ -24,10 +24,10 @@ function canonical(path: string): string {
 export function projectRootsPolicy(options: Record<string, unknown> = {}) {
   const contained = Object.hasOwn(options, 'projectRoots');
   const values = options.projectRoots;
-  const invalid = contained && (!Array.isArray(values) || !values.every(absolute));
+  let invalid = contained && (!Array.isArray(values) || !values.every(absolute));
   let roots: string[] = [];
   if (contained && !invalid) {
-    try { roots = (values as string[]).map(canonical); } catch { /* unverifiable roots admit nothing */ }
+    try { roots = (values as string[]).map(canonical); } catch { invalid = true; }
   }
   const allows = (path: string): boolean => {
     if (!contained) return true; // normal default: no probe and no new restriction
