@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { FROZEN_TOAST_PAYLOADS as V1, enterUnavailable, clearUnavailable, resetEmbeddingHealthForTests,
   type FrozenToastPayload } from '../../../src/core/embedding-health.js';
 import { attachOutageRoute, outageRouter, OUTAGE_ROUTER, registerOutage } from '../../../src/host/v2/outage.js';
-import { rpc, TOASTS, type Outage, type Availability } from '../../../src/host/v2/rpc.js';
+import { rpc, TOASTS, outageToast, type Outage, type Availability, type Toast } from '../../../src/host/v2/rpc.js';
 import { setupTui, type TuiContext } from '../../../src/host/v2/tui.js';
 import { Activation } from '../../../src/host/v2/activation.js';
 import { setup } from '../../../src/host/v2/server.js';
@@ -28,7 +28,7 @@ function tui(directory: string, current: () => Promise<unknown> = async () => ({
   const rpcSubscribers = new Set<(event: { data: unknown; location?: { directory: string } }) => void>();
   const connected = new Set<() => void>();
   const updated = new Set<() => void>();
-  const toasts: Array<(typeof TOASTS)[keyof typeof TOASTS]> = [];
+  const toasts: Toast[] = [];
   const state = { shown: {} as Record<string, Outage> };
   let calls = 0;
   const context: TuiContext = { location: { directory }, client: { rpc: definition => {
@@ -52,7 +52,7 @@ function tui(directory: string, current: () => Promise<unknown> = async () => ({
 
 test('P6-T1: closed five selectors preserve urgency, duration and factual v2 recovery', () => {
   expect(Object.keys(TOASTS).filter(key => !key.startsWith('disabled:'))).toEqual(Object.keys(V1));
-  expect(rpc.events.outage.schema.properties.selector.enum).toEqual([...Object.keys(V1), 'disabled:newer_database', 'disabled:outside_project_roots', 'disabled:invalid_project_roots']);
+  expect(rpc.events.outage.schema.properties.selector.enum).toEqual([...Object.keys(V1), 'disabled:newer_database', 'disabled:outside_project_roots', 'disabled:invalid_options']);
   expect(rpc.events.outage.schema.additionalProperties).toBe(false);
   expect(rpc.events.outage.schema.required).toContain('location');
   for (const selector of Object.keys(V1) as Array<keyof typeof V1>) {
@@ -86,19 +86,68 @@ test('packet b refusal: one Location-only warning survives owner reload and late
   const late = tui('project-a', async () => replacement.current()); late.attach(); await tick();
   expect(late.toasts).toEqual([expected]);
 });
-for (const selector of ['disabled:outside_project_roots', 'disabled:invalid_project_roots'] as const)
+for (const selector of ['disabled:outside_project_roots', 'disabled:invalid_options'] as const)
 test(`packet c refusal carrier: ${selector} is local, once-only and available to late clients`, async () => {
   const a = route('root-a', 'root-a'), b = route('root-b', 'root-b');
   const ui = tui('root-a', async () => a.current()); ui.attach();
   const peer = tui('root-b'); peer.attach();
-  a.disable(selector); a.disable(selector);
+  const names = selector === 'disabled:invalid_options' ? ['projectRoots'] as const : undefined;
+  a.disable(selector, names); a.disable(selector, names);
   expect(a.events).toHaveLength(1); expect(b.events).toEqual([]);
   expect(a.events[0]).toMatchObject({ location: { directory: 'root-a' }, scope: 'local', selector });
   ui.emit(a.events[0]); peer.emit(a.events[0], { directory: 'root-a' }); await tick();
-  expect(ui.toasts).toEqual([TOASTS[selector]]); expect(peer.toasts).toEqual([]);
-  a.detach(); const replacement = route('root-a-next', 'root-a'); replacement.disable(selector);
+  expect(ui.toasts).toEqual([outageToast(a.events[0])]); expect(peer.toasts).toEqual([]);
+  a.detach(); const replacement = route('root-a-next', 'root-a'); replacement.disable(selector, names);
   ui.emit(replacement.events[0]); ui.reconnect(); await tick(); expect(ui.toasts).toHaveLength(1);
-  const late = tui('root-a', async () => replacement.current()); late.attach(); await tick(); expect(late.toasts).toEqual([TOASTS[selector]]);
+  const late = tui('root-a', async () => replacement.current()); late.attach(); await tick(); expect(late.toasts).toEqual([outageToast(a.events[0])]);
+});
+for (const selector of ['disabled:outside_project_roots', 'disabled:invalid_options', 'disabled:newer_database'] as const)
+test(`S3 refused route skips live realm events and current snapshots: ${selector}`, async () => {
+  const off = route('off', 'off'), on = route('on', 'on');
+  off.disable(selector, selector === 'disabled:invalid_options' ? ['stateManager'] : undefined);
+  const ui = tui('off', async () => off.current()); ui.attach(); await tick();
+  enterUnavailable('broker_unavailable', 7, 9);
+  expect(off.events.map(event => event.selector)).toEqual([selector]);
+  expect(on.events.map(event => event.selector)).toEqual(['entered:broker_may_recover']);
+  expect(off.current().outages).toEqual([off.events[0]]);
+  off.local(V1['entered:may_self_clear']);
+  clearUnavailable(7, 9); ui.reconnect(); await tick();
+  expect(off.events.map(event => event.selector)).toEqual([selector]);
+  expect(on.events.map(event => event.selector)).toEqual(['entered:broker_may_recover', 'cleared:broker_may_recover']);
+  expect(ui.toasts).toEqual([outageToast(off.events[0])]);
+});
+test('S3 a refusal snapshot does not manufacture recovery for an earlier admitted realm toast', async () => {
+  const a = route('switch'), ui = tui('switch', async () => a.current()); ui.attach(); await tick();
+  enterUnavailable('broker_unavailable', 2, 8); ui.emit(a.events[0]);
+  a.refuseNewerDatabase(); ui.emit(a.events[1]); ui.reconnect(); await tick();
+  expect(ui.toasts).toEqual([TOASTS['entered:broker_may_recover'], TOASTS['disabled:newer_database']]);
+});
+test('S3 a pending admission snapshot is not evidence of realm recovery either', async () => {
+  let current: Availability = { location: { directory: 'pending' }, realmID: 'same', outages: [
+    { location: { directory: 'pending' }, scope: 'realm', episode: 'same:1', selector: 'entered:broker_may_recover' }] };
+  const ui = tui('pending', async () => current); ui.attach(); await tick();
+  current = { location: { directory: 'pending' }, realmID: 'same', realmEnabled: false, outages: [] };
+  ui.reconnect(); await tick(); expect(ui.toasts).toEqual([TOASTS['entered:broker_may_recover']]);
+});
+test('S3 setup route stays off shared events until admission is explicit', async () => {
+  const h = fakeHost('pending'), activation = new Activation('pending');
+  cleanups.push(activation.cleanup);
+  const r = await registerOutage(h, activation);
+  enterUnavailable('broker_unavailable', 3, 4);
+  expect(h.rpcEvents).toEqual([]); expect(r.current().outages).toEqual([]);
+  r.admit(); expect(r.current().outages[0].selector).toBe('entered:broker_may_recover');
+  r.refuseNewerDatabase(); expect(r.current().outages.map(event => event.selector)).toEqual(['disabled:newer_database']);
+});
+test('C1 invalid-option names are rendered, validated and updated without replaying identical warnings', async () => {
+  const a = route('options'), ui = tui('options', async () => a.current()); ui.attach(); await tick();
+  a.disable('disabled:invalid_options', ['federationRoot']); ui.emit(a.events.at(-1)!);
+  expect(ui.toasts[0]).toEqual({ title: 'SAMS: off (configuration error)', variant: 'warning', duration: 16000,
+    message: "SAMS's plugin options in this OpenCode home are invalid (federationRoot), so SAMS is off everywhere in this OpenCode home and has changed nothing." });
+  ui.emit({ ...a.events[0], invalidOptions: ['arbitrary text'] });
+  ui.emit({ ...a.events[0], invalidOptions: undefined }); expect(ui.toasts).toHaveLength(1);
+  a.disable('disabled:invalid_options', ['stateManager']); ui.emit(a.events.at(-1)!);
+  ui.reconnect(); await tick(); expect(ui.toasts).toHaveLength(2);
+  expect(ui.toasts[1].message).toContain('(stateManager)');
 });
 test('P6-T1: realm fans out once to each Location; repeat, escalation and clear follow health', () => {
   const a = route('a'), b = route('b');

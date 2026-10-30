@@ -7,7 +7,7 @@ import type { Activation } from './activation.js';
 import { ValidationError } from '../../errors.js';
 
 export interface StateManagerOverrides { model?: string; variant?: string; permissions?: PermissionRule[] }
-function applyHomeOverrides(agent: ReturnType<typeof migrateAgentTemplate>, raw: unknown): void {
+export function validateStateManagerOverrides(raw: unknown): StateManagerOverrides | undefined {
   if (raw === undefined) return;
   const value = raw as StateManagerOverrides;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)
@@ -18,6 +18,11 @@ function applyHomeOverrides(agent: ReturnType<typeof migrateAgentTemplate>, raw:
       || typeof rule.action !== 'string' || typeof rule.resource !== 'string' || !['allow', 'deny', 'ask'].includes(rule.effect)))) {
     throw new ValidationError('SAMS stateManager accepts only model, variant and native permissions overrides.', 'stateManager');
   }
+  return value;
+}
+function applyHomeOverrides(agent: ReturnType<typeof migrateAgentTemplate>, raw: unknown): void {
+  const value = validateStateManagerOverrides(raw);
+  if (!value) return;
   if (value.model !== undefined) {
     const slash = value.model.indexOf('/');
     agent.model = { providerID: value.model.slice(0, slash), model: value.model.slice(slash + 1) };

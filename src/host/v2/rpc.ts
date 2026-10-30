@@ -44,29 +44,39 @@ export const TOASTS = Object.freeze({
     message: 'SAMS is not enabled for this folder in this OpenCode home, so it is off here and has changed nothing.',
     variant: 'info', duration: 8000,
   } as const),
-  'disabled:invalid_project_roots': Object.freeze({
+  'disabled:invalid_options': Object.freeze({
     title: 'SAMS: off (configuration error)',
-    message: "SAMS's projectRoots setting is not a list of absolute folders, so SAMS is off everywhere in this OpenCode home and has changed nothing.",
+    message: "SAMS's plugin options in this OpenCode home are invalid (<option names>), so SAMS is off everywhere in this OpenCode home and has changed nothing.",
     variant: 'warning', duration: 16000,
   } as const),
 });
 export type OutageSelector = keyof typeof TOASTS;
+export const PLUGIN_OPTION_NAMES = ['projectRoots', 'federationRoot', 'stateManager'] as const;
+export type PluginOptionName = (typeof PLUGIN_OPTION_NAMES)[number];
+export interface Toast { readonly title: string; readonly message: string; readonly variant: 'info' | 'warning'; readonly duration: number }
 export interface Outage {
   readonly location: LocationRef;
   readonly scope: 'realm' | 'local';
   readonly sessionID?: string;
   readonly episode: string;
   readonly selector: OutageSelector;
+  readonly invalidOptions?: readonly PluginOptionName[];
 }
-export interface Availability { readonly location: LocationRef; readonly realmID: string; readonly outages: readonly Outage[] }
+export function outageToast(event: Outage): Toast {
+  const toast = TOASTS[event.selector];
+  return event.selector === 'disabled:invalid_options'
+    ? { ...toast, message: toast.message.replace('<option names>', event.invalidOptions!.join(', ')) } : toast;
+}
+export interface Availability { readonly location: LocationRef; readonly realmID: string; readonly realmEnabled?: boolean; readonly outages: readonly Outage[] }
 const location = { type: 'object', properties: { directory: { type: 'string' }, workspaceID: { type: 'string' } },
   required: ['directory'], additionalProperties: false } as const;
 const outage = { type: 'object', properties: { location, scope: { enum: ['realm', 'local'] },
-  sessionID: { type: 'string' }, episode: { type: 'string' }, selector: { enum: Object.keys(TOASTS) } },
+  sessionID: { type: 'string' }, episode: { type: 'string' }, selector: { enum: Object.keys(TOASTS) },
+  invalidOptions: { type: 'array', items: { enum: PLUGIN_OPTION_NAMES }, minItems: 1, uniqueItems: true } },
   required: ['location', 'scope', 'episode', 'selector'], additionalProperties: false } as const;
 export const rpc = { id: 'sams', methods: { currentAvailability: {
   input: { type: 'object', properties: {}, additionalProperties: false },
-  output: { type: 'object', properties: { location, realmID: { type: 'string' }, outages: { type: 'array', items: outage } },
+  output: { type: 'object', properties: { location, realmID: { type: 'string' }, realmEnabled: { type: 'boolean' }, outages: { type: 'array', items: outage } },
     required: ['location', 'realmID', 'outages'], additionalProperties: false },
 } }, events: { outage: { schema: outage } } } as const;
 export default rpc;
