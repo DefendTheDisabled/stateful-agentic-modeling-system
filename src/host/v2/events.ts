@@ -45,10 +45,10 @@ export function registerEvents(context: Context, activation: Activation, effects
       case 'session.forked': await effects.forked?.(accepted); break;
       case 'session.moved': await effects.moved?.(data.sessionID); break;
       case 'session.instructions.refreshed':
+        if (!Number.isFinite(accepted.created)) break;
         effects.history.noteRefresh(data.sessionID, accepted.created);
         effects.history.markStale(data.sessionID);
-        await effects.refresh(data.sessionID);
-        break;
+        await effects.refresh(data.sessionID); break;
       case 'session.deleted':
         effects.history.markStale(data.sessionID);
         effects.manager.markHistoryRemoval(data.sessionID);
