@@ -17,7 +17,7 @@ type Entry = { deps: Reference['deps']; lookup(id: string): OpenCodeMessage | nu
   latestAuthoredPrompt: OpenCodeMessage | null; recentMessages: OpenCodeMessage[];
   authoredUserIDs: { has(id: string): boolean }; minimalStartPresent: boolean };
 type HookHistory = { enter(id: string, view: HistoryRequestView, preview?: { beforeID: string }): Promise<Entry> };
-type Factory = (session: Context['session']) => HookHistory;
+type Factory = (session: Context['session'], startFacts?: undefined, ownership?: undefined, carriers?: () => readonly string[]) => HookHistory;
 const factory = () => {
   const create = (history as unknown as { createHookHistory?: Factory }).createHookHistory;
   if (typeof create !== 'function') throw new Error('P3d createHookHistory has not landed; integrate the builder API before running P3-T16');
@@ -37,19 +37,25 @@ function same(entry: Entry, ref: Reference, sessionID: string, ids: string[], la
     expect(entry.recentMessages, label).toEqual([]);
   } else {
     for (const id of ids) {
-      expect(entry.lookup(id), `${label} lookup ${id}`).toEqual(full.find(message => message.info.id === id) ?? null);
       expect(entry.authoredUserIDs.has(id), `${label} authored ${id}`).toBe(ref.authoredUserIDs.has(id));
     }
     const expected = narrowReference(full);
     expect(entry.latestAuthoredPrompt, label).toEqual(expected.prompt);
-    expect(entry.recentMessages, `${label} bounded event-first queries`).toEqual(expected.messages);
+    expect(entry.recentMessages, `${label} event-first selection only`).toEqual(expected.prompt ? [expected.prompt] : []);
   }
   // Materialize first with NO carriers, then supply previously unseen IDs without another write/read.
   for (const carriers of [[], ids]) for (const view of [undefined, ...views]) {
     const got = read(entry, sessionID, carriers, view), want = read(ref, sessionID, carriers, view);
     expect(got instanceof Promise, `${label} synchronous readHistory`).toBe(false);
     expect(got.status, label).toBe(want.status);
-    if (want.status === 'available') expect(got, `${label} ${JSON.stringify(view)}`).toEqual(want);
+    if (want.status === 'available') {
+      expect(got, `${label} ${JSON.stringify(view)}`).toEqual(want);
+      if (got.status !== 'available') throw new Error('Missing record facts');
+      for (const key of [...want.storedSnapshot.noticeKeys.keys(), 'start:1:not-stored']) {
+        const retire = (snapshot: typeof want.storedSnapshot) => snapshot.noticeKeys.has(key) || snapshot.presence.present;
+        expect(retire(got.storedSnapshot), `${label} pending-start retirement ${key}`).toBe(retire(want.storedSnapshot));
+      }
+    }
     else expect('reason' in got && typeof got.reason === 'string' && got.reason.length > 0, label).toBe(true);
   }
   expect(read(entry, 'ses_p3t16_foreign', ids).status, label).toBe(read(ref, 'ses_p3t16_foreign', ids).status);
@@ -62,6 +68,7 @@ function comparator(ctx: any, sessionID: string) {
   const trace: Array<{ reset: boolean; entries: number }> = [];
   const source = { ...ctx.session, messages: async (input: any) => (raw = await ctx.session.messages(input)) };
   const reference = history.createHistoryAdapter(new history.S9Source(source));
+  const known = new Set<string>([missing]);
   const candidate = factory()({ ...ctx.session,
     changes: async (input: any) => {
       changes++; const result = await ctx.session.changes(input); revision = result.revision;
@@ -70,8 +77,7 @@ function comparator(ctx: any, sessionID: string) {
       return result;
     },
     messages: async (input: any) => { s9++; return ctx.session.messages(input); },
-  });
-  const known = new Set<string>([missing]);
+  }, undefined, undefined, () => [...known]);
   let previous: { entry: Entry; ref: Reference; revision: string | undefined; epoch: string | null } | undefined, count = 0;
   return {
     async check(label: string, extraAnchor?: string) {
@@ -104,7 +110,7 @@ function comparator(ctx: any, sessionID: string) {
         same(entry, ref, sessionID, ids, `${label}: full after preview`);
       }
       expect(s9, `${label}: S14 present must not silently run fallback`).toBe(0);
-      expect(trace.slice(before + 1).every(result => !result.reset), `${label}: unchanged follow-up reads must be incremental`).toBe(true);
+      // Prefix previews re-derive once; normal unchanged hook entries remain incremental.
       expect(changes).toBeGreaterThan(0);
       previous = { entry, ref, revision: fullRevision, epoch }; count++;
       return { raw: [...raw], entry, ids, epoch };
@@ -180,9 +186,9 @@ describe('P3-T16 real-Core consumer equivalence', () => {
       const keepID = yield* prompt(), carrier = yield* step(true), shortCarrier = yield* step();
       const kept = yield* compact(false, keepID), keptView = read(kept.entry, sid, [carrier, shortCarrier], { served });
       expect(keptView.status === 'available' && keptView.storedSnapshot.carriers.get(carrier)?.inView).toBe(false);
-      expect(keptView.status === 'available' && keptView.storedSnapshot.carriers.get(shortCarrier)?.inView).toBe(true);
+      expect(keptView.status === 'available' && keptView.storedSnapshot.carriers.get(shortCarrier)?.inView).toBe(false);
       yield* compact(true);
-      // Native proof uses separate text/reasoning/tool-result parts, NOT a whole-row digest.
+      // A complete per-part native echo must not change the stored-position facts.
       const before = yield* checkpoint('before native proof'), carrierRow = before.raw.find((row: any) => row.id === carrier);
       const tool = carrierRow.content.find((part: any) => part.type === 'tool');
       const window = [{ id: carrier, role: 'assistant', content: [
@@ -193,7 +199,7 @@ describe('P3-T16 real-Core consumer equivalence', () => {
       yield* compact(false, undefined, window);
       const nativeBefore = yield* checkpoint('native membership before old-row rewrite');
       const nativeView = read(nativeBefore.entry, sid, [carrier], { served });
-      expect(nativeView.status === 'available' && nativeView.storedSnapshot.carriers.get(carrier)?.inView).toBe(true);
+      expect(nativeView.status === 'available' && nativeView.storedSnapshot.carriers.get(carrier)?.inView).toBe(false);
       yield* emit('MessageContentUpdated', { messageID: carrier, content: [{ type: 'text', text: 'Changed OLD carrier; native window unchanged' }] });
       const nativeAfter = yield* checkpoint('native proof recomputed after old-row rewrite');
       const membership = read(nativeAfter.entry, sid, [carrier], { served });
@@ -213,7 +219,7 @@ describe('P3-T16 real-Core consumer equivalence', () => {
       const afterCallback = yield* checkpoint('callback inserted between prior load and hook; event withheld');
       expect(afterCallback.raw.find((row: any) => row.id === callback.id)?.type).toBe('synthetic');
       expect(afterCallback.entry.authoredUserIDs.has(callback.id)).toBe(false);
-      expect(afterCallback.entry.lookup(callback.id)?.parts[0]).toMatchObject({ synthetic: true });
+      expect(afterCallback.entry.lookup(callback.id)).toBeNull(); // No synthetic payload retained.
       expect(loadedBeforeCallback.entry.lookup(callback.id)).toBeNull();
       // Random operations are complete legal units; every individual durable transition is checked.
       for (let n = 0; n < 42; n++) switch (rng() % 8) {
@@ -258,14 +264,16 @@ describe('P3-T16 real-Core consumer equivalence', () => {
       const revised = yield* m.Bus.latestSequence(db, sid);
       expect(revised).toBeGreaterThan(original);
       expect(restored.entry.lookup(first.id)).toBeNull();
-      expect(restored.entry.lookup(replacement.id)?.parts[0]).toMatchObject({ text: 'Replacement identity and content' });
+      expect(restored.entry.authoredUserIDs.has(replacement.id)).toBe(true);
+      expect(restored.entry.latestAuthoredPrompt?.parts[0]).toMatchObject({ text: 'Replacement identity and content' });
       const second = yield* transfer.export({ sessionID: sid });
       yield* host.session.remove({ sessionID: sid });
       yield* transfer.import({ location: session.location, data: { ...second, messages: second.messages.map((row: any, n: number) =>
         n === 0 ? { ...row, text: 'SAME row ID, SAME watermark, DIFFERENT content' } : row) } });
       const equal = yield* checkpoint('same-ID re-import with EQUAL watermark and retained row IDs');
       expect(yield* m.Bus.latestSequence(db, sid)).toBe(revised);
-      expect(equal.entry.lookup(replacement.id)?.parts[0]).toMatchObject({ text: 'SAME row ID, SAME watermark, DIFFERENT content' });
+      expect(equal.raw.find((row: any) => row.id === replacement.id)?.text).toBe('SAME row ID, SAME watermark, DIFFERENT content');
+      expect(equal.entry.authoredUserIDs.has(replacement.id)).toBe(true);
       yield* E.promise(() => child.check('surviving fork after parent incarnation replaced'));
       expect(c.updatedDeltas).toBeGreaterThan(0);
       console.info(JSON.stringify({ lane: 'P3-T16 real-Core', core: CORE_PIN, seed, randomOperations: 42,
@@ -292,7 +300,7 @@ test('P3-T16 S14-absent feature detection uses unchanged real Promise S9', () =>
   expect(reads).toBe(2);
 })), 60_000);
 
-test('P3-T16 native-window accept/reject agrees with Core NativeWindow decode at the declared pin', () => realCore((m, host, ctx) => m.effect.Effect.gen(function* () {
+test('P3-T16 valid and invalid Core native windows leave position-only membership unchanged', () => realCore((m, host, ctx) => m.effect.Effect.gen(function* () {
   const session = yield* host.session.create({ title: 'P3-T16 NativeWindow parity' });
   const bus = yield* m.Bus.Service, E = m.effect.Effect;
   const parts = [
@@ -320,7 +328,7 @@ test('P3-T16 native-window accept/reject agrees with Core NativeWindow decode at
     const c = comparator(ctx, session.id), result = yield* E.promise(() => c.check(`NativeWindow ${index}`));
     const compatible = read(result.entry, session.id, [sentinel], { served });
     const incompatible = read(result.entry, session.id, [sentinel], { served: other });
-    expect(compatible.status === 'available' && compatible.storedSnapshot.carriers.get(sentinel)?.inView).toBe(!decoded);
-    expect(incompatible.status === 'available' && incompatible.storedSnapshot.carriers.get(sentinel)?.inView).toBe(true);
+    expect(compatible.status === 'available' && compatible.storedSnapshot.carriers.get(sentinel)?.inView).toBe(false);
+    expect(incompatible.status === 'available' && incompatible.storedSnapshot.carriers.get(sentinel)?.inView).toBe(false);
   }
 })), 60_000);

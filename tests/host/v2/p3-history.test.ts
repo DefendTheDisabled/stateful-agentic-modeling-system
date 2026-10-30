@@ -32,28 +32,28 @@ describe('P3-T5 history', () => {
     });
   }
 
-  test('kept text locates keepID; intact carriers are held, not merely the ordinal range', () => {
+  test('completed compaction cuts off kept carriers regardless of keepID', () => {
     const rows = [start(), user('msg_kept_user'), tool('msg_short_tool', 'Complete tool answer for the request'),
       compact('msg_compact', 'completed', { metadata: { keepID: 'msg_kept_user' } })];
     const result = view(rows, ['msg_short_tool']);
     expect(result.noticeKeys.get('start:1000:first')!.inView).toBe(false);
-    expect(result.carriers.get('msg_short_tool')!.inView).toBe(true);
+    expect(result.carriers.get('msg_short_tool')!.inView).toBe(false);
     expect(result.presence.present).toBe(false); // kept earlier start is NOT a post-compaction start
     const restored = view([...rows, start('msg_new_start', 'start:2000:next')], []);
     expect(restored.presence.present).toBe(true);
   });
 
-  test('a kept tool whose distinctive content is beyond 1250 code points loses whole-entry held credit', () => {
+  test('kept-tool length and Unicode cannot change the position-only cutoff', () => {
     const text = 'x'.repeat(1250) + ' DISTINCTIVE-LATE-ENTRY-CONTENT';
     const rows = [user('msg_keep'), tool('msg_long', text), compact('msg_compact', 'completed', { metadata: { keepID: 'msg_keep' } })];
     const result = view(rows, ['msg_long']);
     expect(result.carriers.get('msg_long')).toEqual({ inView: false });
     expect(materializeHistory(rows).readHistory(['msg_long'], { storeOnly: true }).carriers.has('msg_long')).toBe(true);
-    // The cutoff is in code points, not UTF-16 units; exactly 1250 astral characters survive intact.
-    expect(view([user('msg_keep'), tool('msg_unicode', '😀'.repeat(1250)), rows[2]], ['msg_unicode']).carriers.get('msg_unicode')!.inView).toBe(true);
+    // Neither a long payload nor an intact Unicode payload restores a pre-compaction carrier.
+    expect(view([user('msg_keep'), tool('msg_unicode', '😀'.repeat(1250)), rows[2]], ['msg_unicode']).carriers.get('msg_unicode')!.inView).toBe(false);
   });
 
-  test('provider-native checkpoint is replayed only for a compatible SERVED model, not selected model', async () => {
+  test('served-model compatibility does not change position-only membership', async () => {
     const rows = [start(), assistant('msg_before'), compact('msg_native', 'completed', { model: served,
       native: { messages: [{ role: 'user', content: [{ type: 'text', text: 'provider-owned replacement' }] }] } })];
     const { host, sid, adapter } = fixture(rows);
@@ -66,20 +66,20 @@ describe('P3-T5 history', () => {
     const expanded = await adapter.enter(sid, { served: incompatible });
     const other = expanded.deps.readHistory!(sid, ['msg_before']);
     if (other.status !== 'available') throw new Error('fixture unavailable');
-    expect(other.storedSnapshot.carriers.get('msg_before')!.inView).toBe(true);
+    expect(other.storedSnapshot.carriers.get('msg_before')!.inView).toBe(false);
     expect(other.storedSnapshot.presence.present).toBe(false); // obligation is model-independent
   });
 
-  test('unreadable native window re-expands rather than claiming a universal cutoff', () => {
+  test('malformed native windows do not change the stored-position cutoff', () => {
     const rows = [assistant('msg_before'), compact('msg_bad', 'completed', { model: served, native: { messages: [{ role: 'assistant', content: 'not-parts' }] } })];
-    expect(view(rows, ['msg_before']).carriers.get('msg_before')!.inView).toBe(true);
+    expect(view(rows, ['msg_before']).carriers.get('msg_before')!.inView).toBe(false);
   });
 
-  test('native echoed IDs need intact content, not ID-only carrier credit', () => {
+  test('native echoes cannot restore pre-compaction carriers', () => {
     const original = assistant('msg_answer');
     const native = (text: string) => compact('msg_native', 'completed', { model: served,
       native: { messages: [{ id: 'msg_answer', role: 'assistant', content: [{ type: 'text', text }] }] } });
-    expect(view([original, native('Complete assistant response')], ['msg_answer']).carriers.get('msg_answer')!.inView).toBe(true);
+    expect(view([original, native('Complete assistant response')], ['msg_answer']).carriers.get('msg_answer')!.inView).toBe(false);
     expect(view([original, native('shortened')], ['msg_answer']).carriers.get('msg_answer')!.inView).toBe(false);
   });
 
@@ -118,7 +118,7 @@ describe('P3-T5 history', () => {
       Object.assign(deps, completed.deps);
       expect(read(context)).toMatchObject({ present: false });
       expect(context.noticeHistory).toBeNull();
-      // Same epoch, different served model still MUST recompute membership (not an epoch-only view cache).
+      // Membership is now model-independent within the same coherent stored snapshot.
       const nativeRows = [start(), assistant('msg_carrier'), compact('msg_native', 'completed', { model: served,
         native: { messages: [{ role: 'user', content: [{ type: 'text', text: 'replacement' }] }] } }), start('msg_after', 'start:2000:new')];
       setRows(nativeRows);
@@ -128,7 +128,7 @@ describe('P3-T5 history', () => {
       expect(a.deps.presenceEpoch!(sid)).toBe(token); // valid only within this exact snapshot
       if (av.status !== 'available' || bv.status !== 'available') throw new Error('fixture unavailable');
       expect(av.storedSnapshot.carriers.get('msg_carrier')!.inView).toBe(false);
-      expect(bv.storedSnapshot.carriers.get('msg_carrier')!.inView).toBe(true);
+      expect(bv.storedSnapshot.carriers.get('msg_carrier')!.inView).toBe(false);
     } finally { db.close(); }
   });
 

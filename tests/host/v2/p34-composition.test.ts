@@ -103,7 +103,7 @@ for (const changes of [true, false]) test(`P34 ${changes ? 'S14' : 'S9'} same Co
     expect(read(second).presence.present).toBe(true);
     expect(read(first).presence.present).toBe(true); // recognition is query-time, even on an older immutable raw view
     expect(second.lookup(row.id)).not.toBeNull();
-    expect(second.recentMessages.some(message => message.info.id === row.id)).toBe(true);
+    expect(read(second).noticeKeys.has(key)).toBe(true); // Recognition does not require retaining the notice body.
     expect(second.deps.presenceEpoch!('ses_root')).not.toBe(before);
     f.db.query('DELETE FROM project_meta WHERE key=?').run('v2.start_owner:' + key);
     expect(read(second).presence.present).toBe(false);
