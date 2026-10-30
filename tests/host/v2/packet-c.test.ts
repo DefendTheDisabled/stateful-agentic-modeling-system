@@ -1,6 +1,6 @@
 import { afterEach, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setup } from '../../../src/host/v2/server.js';
 import * as admission from '../../../src/host/v2/admission.js';
@@ -10,7 +10,7 @@ import type { SamsConfig } from '../../../src/plugin/config.js';
 import type { PermissionRule } from '@sams/opencode-v2';
 import { projectRootsPolicy } from '../../../src/host/v2/project-roots.js';
 import { migrateAgentTemplate } from '../../../src/host/v2/templates.js';
-import { TOASTS } from '../../../src/host/v2/rpc.js';
+import { TOASTS, outageToast } from '../../../src/host/v2/rpc.js';
 import { bindDatabaseAdmission, setRemoteDatabaseAdmission } from '../../../src/core/remote-admission.js';
 import { closeCachedTargetDbs, openFederation, openTargetDb, registerProject } from '../../../src/core/federation.js';
 import { rateRetrieval } from '../../../src/read/feedback.js';
@@ -103,7 +103,8 @@ for (const value of [null, 'all', {}, ['relative'], [''], [1]]) test(`packet c m
   const f = home('packet-c-invalid'), { h, state } = await start(f, f.directory, { projectRoots: value });
   expect(state).toBeUndefined(); expect(h.tools.size).toBe(0); expect(h.registeredAgents.size).toBe(0);
   expect(existsSync(join(f.directory, '.state'))).toBe(false);
-  expect(h.rpcEvents.map(event => event.selector)).toEqual(['disabled:invalid_project_roots']);
+  expect(h.rpcEvents.map(event => event.selector)).toEqual(['disabled:invalid_options']);
+  expect(h.rpcEvents[0].invalidOptions).toEqual(['projectRoots']);
   expect(TOASTS[h.rpcEvents[0].selector]).toMatchObject({ variant: 'warning', duration: 16000 });
 });
 test('packet c empty roots are a valid off-everywhere choice with the info carrier', async () => {
@@ -183,9 +184,40 @@ for (const [overrides, message] of [
 ] as const) test(`packet c invalid companion option refuses before project writes: ${message}`, async () => {
   const f = home('packet-c-companion'), h = fakeHost(f.directory);
   h.options = { projectRoots: [f.directory], ...overrides };
-  await expect(setup(h, { environment: f.environment, embeddingProvider: null })).rejects.toThrow(message);
+  cleanups.push(await setup(h, { environment: f.environment, embeddingProvider: null }));
+  const names = 'federationRoot' in overrides ? ['federationRoot'] : ['stateManager'];
+  expect(h.rpcEvents[0]).toMatchObject({ selector: 'disabled:invalid_options', invalidOptions: names });
+  expect(outageToast(h.rpcEvents[0]).message).toContain(`invalid (${names.join(', ')})`);
   expect(h.tools.size).toBe(0); expect(h.registeredAgents.size).toBe(0);
   expect(existsSync(join(f.directory, '.state'))).toBe(false); expect(existsSync(join(f.directory, '.gitignore'))).toBe(false);
+});
+
+test('C1 an unresolvable project root is a configuration warning, not an outside-folder info', async () => {
+  const f = home('v2fix-unresolvable'), original = realpathSync.native;
+  const probe = spyOn(realpathSync, 'native').mockImplementation(() => { throw Object.assign(new Error('Owned EACCES fixture'), { code: 'EACCES' }); });
+  try {
+    const { h, state } = await start(f, f.directory, { projectRoots: [f.directory] });
+    expect(state).toBeUndefined(); expect(h.tools.size).toBe(0);
+    expect(h.rpcEvents[0]).toMatchObject({ selector: 'disabled:invalid_options', invalidOptions: ['projectRoots'] });
+    expect(outageToast(h.rpcEvents[0]).variant).toBe('warning');
+    expect(existsSync(join(f.directory, '.state'))).toBe(false);
+  } finally { probe.mockRestore(); expect(realpathSync.native).toBe(original); }
+});
+test('C1 all invalid companion names are signposted before an outside-folder decision or config read', async () => {
+  const f = home('v2fix-options'), resolve = spyOn(configModule, 'resolveConfig');
+  try {
+    const { h } = await start(f, f.directory, { projectRoots: [], federationRoot: 'relative', stateManager: { system: 'invalid override' } });
+    expect(resolve).not.toHaveBeenCalled(); expect(h.hooks.size).toBe(0);
+    expect(h.rpcEvents[0]).toMatchObject({ selector: 'disabled:invalid_options', invalidOptions: ['federationRoot', 'stateManager'] });
+    expect(outageToast(h.rpcEvents[0]).message).toContain('(federationRoot, stateManager)');
+    expect(existsSync(join(f.directory, '.state'))).toBe(false);
+  } finally { resolve.mockRestore(); }
+});
+test('C1 an absolute federationRoot outside allowed roots is invalid before storage work', async () => {
+  const f = home('v2fix-federation-outside'), { h, state } = await start(f, f.directory,
+    { projectRoots: [f.directory], federationRoot: join(f.root, 'outside') });
+  expect(state).toBeUndefined(); expect(h.rpcEvents[0]).toMatchObject({ selector: 'disabled:invalid_options', invalidOptions: ['federationRoot'] });
+  expect(existsSync(join(f.directory, '.state'))).toBe(false);
 });
 
 test('packet c caller-bound remote reads and writes cannot escape, including cached targets', async () => {
