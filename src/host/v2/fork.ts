@@ -86,7 +86,7 @@ export function forkSettlement(context: Context, activation: Activation, state: 
   }
 
   /** Native S11: awaited after the copy commits, in the child's Location. Never throws into Core. */
-  async function eager(event: SessionFork, enter: (sessionID: string) => Promise<{ deps: HistoryDeps }>): Promise<void> {
+  async function eager(event: SessionFork, enter: (sessionID: string, carrierIDs: readonly string[]) => Promise<{ deps: HistoryDeps }>): Promise<void> {
     const rows = Array.isArray(event?.rows) ? event.rows : null;
     const valid = rows?.every(pair => Array.isArray(pair) && pair.length === 2
       && typeof pair[0] === 'string' && pair[0] && typeof pair[1] === 'string' && pair[1]);
@@ -100,7 +100,9 @@ export function forkSettlement(context: Context, activation: Activation, state: 
       record('fork-invalid', { sessionID: event.sessionID, reason: 'S11 does not match Session.Info.fork' });
       return;
     }
-    await settle(session, async () => (await enter(event.sessionID)).deps, 'S11', Object.fromEntries(rows!));
+    const parentCarriers = new Set(readRecordedCarriers(state.db!, event.parentID).carrierIds);
+    const carriers = rows!.filter(([id]) => parentCarriers.has(id)).map(([, id]) => id);
+    await settle(session, async () => (await enter(event.sessionID, carriers)).deps, 'S11', Object.fromEntries(rows!));
   }
 
   return { settle, eager, settled };
