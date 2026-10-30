@@ -3,7 +3,9 @@ import type { Database } from 'bun:sqlite';
 import type { SessionOperations } from '../../plugin/tools.js';
 import type { SAMSPluginState } from '../../plugin/index.js';
 import type { SessionReadParams, SessionMessage, SessionListParams } from '../../types.js';
-import { resolveProjectFilter, buildProjectNameMap, sessionSearchWithProject } from '../../session/session-access.js';
+import { resolveProjectFilter, buildProjectNameMap, buildSessionListScope, sessionSearchWithProject, type SessionListScope } from '../../session/session-access.js';
+import { ProjectLabeler, directoryCandidateSql } from '../../session/session-directory.js';
+import { federationTenureExpected } from '../../plugin/federation-selection.js';
 import { toSqliteUtcBound } from '../../utils/date-bounds.js';
 import { refused, record } from './normalize.js';
 import { S9Source } from './history.js';
@@ -75,33 +77,51 @@ const publicRows = `m.type IN ('user', 'assistant', 'synthetic', 'compaction')
     AND (CASE WHEN json_type(m.data, '$.providerContext') = 'object'
       THEN json_type(m.data, '$.providerContext.messages') ELSE json_type(m.data, '$.native.messages') END) IS NULL))`;
 
-export function listSessions(db: Database, params: SessionListParams, projectID: string | null, names: Map<string, string>) {
+export function listSessions(db: Database, params: SessionListParams, scope: SessionListScope | null, names: Map<string, string>,
+  options: { projectName?: string; labeler?: ProjectLabeler | null } = {}) {
   const conditions: string[] = [], values: (string | number)[] = [];
-  if (projectID !== null) { conditions.push('s.project_id = ?1'); values.push(projectID); }
+  if (scope) values.push(JSON.stringify(scope.ownIds), JSON.stringify(scope.ownership.candidateDirectoryValues()));
   if (params.from_date) { conditions.push("datetime(a.first_ts / 1000, 'unixepoch') >= ?"); values.push(toSqliteUtcBound(params.from_date, 'lower', 'from_date')); }
   if (params.to_date) { conditions.push("datetime(a.last_ts / 1000, 'unixepoch') <= ?"); values.push(toSqliteUtcBound(params.to_date, 'upper', 'to_date')); }
   if (params.origin === 'direct') conditions.push('s.parent_id IS NULL');
   if (params.origin === 'delegated') conditions.push('s.parent_id IS NOT NULL');
   const limit = params.limit ?? 50;
   if (!Number.isInteger(limit) || limit < 0) throw new Error('limit must be a nonnegative integer');
-  values.push(limit);
-  // One aggregate statement: no per-session S9 or N+1 agent query. all() settles the
-  // statement before any async caller can yield; no iterator/snapshot escapes.
-  const rows = db.query<{ session_id: string; title: string; parent_id: string | null; project_id: string; agent: string | null;
-    message_count: number; first_date: string; last_date: string; agents_json: string }, (string | number)[]>(`
-    WITH a AS (SELECT m.session_id, COUNT(*) FILTER (WHERE ${publicRows}) AS message_count,
+  if (limit === 0) return [];
+  if (!scope) values.push(limit);
+  // One aggregate statement: no per-session S9 or N+1 agent query. Finalize before
+  // any async caller can yield, including an early scoped break; no iterator escapes.
+  type ListRow = { session_id: string; title: string; parent_id: string | null; project_id: string; agent: string | null;
+    directory: string; session_created: number; message_count: number; first_date: string; last_date: string; agents_json: string };
+  const statement = db.prepare<ListRow, (string | number)[]>(`
+    WITH selected AS (SELECT * FROM session_v2 s ${scope ? `WHERE s.id IN (SELECT value FROM json_each(?))
+      OR ${directoryCandidateSql('s.directory', scope.ownership.platform)} IN (SELECT value FROM json_each(?))` : ''}),
+    a AS (SELECT m.session_id, COUNT(*) FILTER (WHERE ${publicRows}) AS message_count,
       MIN(CASE WHEN ${publicRows} THEN m.time_created END) first_ts, MAX(CASE WHEN ${publicRows} THEN m.time_created END) last_ts,
       json_group_array(DISTINCT CASE WHEN m.type = 'compaction' THEN 'compaction' ELSE json_extract(m.data, '$.agent') END)
         FILTER (WHERE m.type = 'compaction' AND ${publicRows} OR m.type IN ('assistant','agent-switched') AND json_extract(m.data, '$.agent') IS NOT NULL) agents_json
-      FROM session_message m ${projectID === null ? '' : 'JOIN session_v2 selected ON selected.id = m.session_id AND selected.project_id = ?1'} GROUP BY m.session_id)
-    SELECT s.id session_id, COALESCE(s.title, '') title, s.parent_id, s.project_id, s.agent,
+      FROM session_message m JOIN selected ON selected.id = m.session_id GROUP BY m.session_id)
+    SELECT s.id session_id, COALESCE(s.title, '') title, s.parent_id, s.project_id, s.agent, s.directory, s.time_created session_created,
       COALESCE(a.message_count, 0) message_count, COALESCE(datetime(a.first_ts / 1000, 'unixepoch'), '') first_date,
       COALESCE(datetime(a.last_ts / 1000, 'unixepoch'), '') last_date, COALESCE(a.agents_json, '[]') agents_json
-    FROM session_v2 s LEFT JOIN a ON a.session_id = s.id
+    FROM selected s LEFT JOIN a ON a.session_id = s.id
     ${conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''}
-    ORDER BY a.last_ts DESC, s.id DESC LIMIT ?`).all(...values);
-  return rows.map(({ parent_id, project_id, agents_json, agent, ...row }) => ({ ...row,
-    agents: [...new Set([...(JSON.parse(agents_json) as string[]), ...(agent ? [agent] : [])])], project_name: names.get(project_id) ?? '',
+    ORDER BY a.last_ts DESC, s.id DESC ${scope ? '' : 'LIMIT ?'}`);
+  let rows: ListRow[] = [];
+  try {
+    if (!scope) rows = statement.all(...values);
+    else {
+      const own = new Set(scope.ownIds);
+      for (const row of statement.iterate(...values)) {
+        if (!own.has(row.session_id) && scope.ownership.attribute(row.directory, row.session_created).kind !== 'own') continue;
+        rows.push(row);
+        if (rows.length >= limit) break;
+      }
+    }
+  } finally { statement.finalize(); }
+  return rows.map(({ parent_id, project_id, agents_json, agent, directory, session_created, ...row }) => ({ ...row,
+    agents: [...new Set([...(JSON.parse(agents_json) as string[]), ...(agent ? [agent] : [])])],
+    project_name: options.projectName ?? (options.labeler ? options.labeler.label(directory, session_created)?.name ?? '' : names.get(project_id) ?? ''),
     origin: parent_id === null ? 'direct' : 'delegated', ...(parent_id === null ? {} : { parent_id }) }));
 }
 
@@ -115,15 +135,18 @@ export function sessionOperations(context: Context, state: SAMSPluginState, getD
   const guarded = async (work: () => object | Promise<object>) => { try { return await work(); } catch (error) { return unavailable(error); } };
   return {
     list: params => guarded(() => {
-      const db = getDatabase(), current = { ...meta(), projectPath: context.location.project.canonical };
-      const scope = resolveProjectFilter(params.project, current, state.federationReadDb ?? state.federationDb, db);
+      const db = getDatabase(), current = { ...meta(), projectPath: context.location.directory };
+      const federation = state.federationReadDb ?? state.federationDb;
+      const resolved = resolveProjectFilter(params.project, current, federation, null);
+      if ('error' in resolved) throw new Error(resolved.error);
+      if (resolved.scope === 'all') return listSessions(db, params, null, buildProjectNameMap(federation, db),
+        { labeler: federation ? new ProjectLabeler(federation) : null });
+      const scope = buildSessionListScope(resolved, db, state.readDb!, federation, {
+        current: state.sessionOwnership,
+        tenureExpected: () => state.federation ? federationTenureExpected(state.federation) : federation !== null,
+      });
       if ('error' in scope) throw new Error(scope.error);
-      const names = buildProjectNameMap(state.federationReadDb ?? state.federationDb, db);
-      if (scope.scope !== 'all') {
-        if (!scope.opencodeProjectId) throw new Error(`OpenCode project unavailable for ${scope.projectPath}`);
-        names.set(scope.opencodeProjectId, scope.projectName);
-      }
-      return listSessions(db, params, scope.scope === 'all' ? null : scope.opencodeProjectId, names);
+      return listSessions(db, params, scope, new Map(), { projectName: resolved.projectName });
     }),
     read: params => guarded(async () => readProjection(await source.read(params.session_id), params)),
     info: params => guarded(async () => {

@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { getMigrationManifest } from '../../core/migrations.js';
-import { FEDERATION_DDL } from '../../core/federation.js';
+import { FEDERATION_DDL, ensureFederationProjectsShape } from '../../core/federation.js';
 import { discoverWorkspaceRoot } from '../../plugin/index.js';
 import { setRemoteDatabaseAdmission } from '../../core/remote-admission.js';
 import { SAMSError } from '../../errors.js';
@@ -28,6 +28,8 @@ function admitFederationShape(db: Database): void {
     const model = new Database(':memory:');
     try {
       model.exec(FEDERATION_DDL);
+      // CP-094 installs the active-path index after the base DDL; derive that real closure too.
+      ensureFederationProjectsShape(model);
       federationShape = new Map(objects(model).map(row => [row.name,
         { ...row, columns: new Set(row.type === 'table' ? columns(model, row.name) : []) }]));
     } finally { model.close(); }

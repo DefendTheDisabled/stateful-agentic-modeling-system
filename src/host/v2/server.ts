@@ -23,6 +23,7 @@ import { registerOutage } from './outage.js';
 import { SAMSError } from '../../errors.js';
 import { projectRootsPolicy, containedFederationRoot } from './project-roots.js';
 import { bindDatabaseAdmission } from '../../core/remote-admission.js';
+import { FROZEN_TOAST_PAYLOADS } from '../../core/embedding-health.js';
 
 export interface SetupOptions {
   environment?: NodeJS.ProcessEnv;
@@ -75,6 +76,8 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     };
     const state = initializePlugin({ projectPath: paths.project, environment: paths.environment,
       embeddingProvider, host,
+      onLocalBrokerNotice: kind => outage.local(FROZEN_TOAST_PAYLOADS[kind === 'unavailable'
+        ? 'entered:broker_may_recover' : 'cleared:broker_may_recover']),
       acquireConfiguredRoster: () => acquireConfiguredRoster(context, 2000, activation.abort.signal) });
     activation.own(`runtime:${state.dbPath}`, () => shutdownPlugin(state));
     if (roots.contained) for (const db of [state.db, state.readDb, state.internalDb, state.federationDb, state.federationReadDb]) {

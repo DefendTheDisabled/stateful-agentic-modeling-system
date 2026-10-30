@@ -560,7 +560,7 @@ export class SystemInstructionHandler {
       if (this.repairOffers && sessionId) {
         try {
           const offer = offerFor(this.db, sessionId);
-          if (offer) instructions += '\n\n' + offer.notice;
+          if (offer) facts += '\n\n' + offer.notice;
         } catch (err) {
           samsDebug.warn('system-instructions', 'Repair offer skipped (non-fatal)', {
             error: err instanceof Error ? err.message : String(err),

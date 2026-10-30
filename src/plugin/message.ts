@@ -309,7 +309,8 @@ export class MessageHandler {
   /** CP-stm-086 D8: the most recent backup launch (observability and tests; never awaited). */
   private lastBackupLaunch: BackupLaunch | null = null;
   /** CP-stm-094 A8: the federation fault event is reported at most once per instance, on confirmed insertion. */
-  private federationFaultReported = false;
+  private federationFault = { reported: false, inFlight: false };
+  private historyBound = false;
 
   constructor(deps: MessageHandlerDeps) {
     this.deps = deps;
@@ -321,7 +322,10 @@ export class MessageHandler {
 
   /** CP107: bind one immutable history entry without replacing another invocation's deps. */
   forHistory(history: Pick<MessageHandlerDeps, 'readHistory' | 'historyAvailable' | 'presenceEpoch' | 'startFacts' | 'onRuntimeReady'>): MessageHandler {
-    return new MessageHandler({ ...this.deps, ...history });
+    const handler = new MessageHandler({ ...this.deps, ...history });
+    handler.federationFault = this.federationFault;
+    handler.historyBound = true;
+    return handler;
   }
 
   /**
@@ -1133,25 +1137,28 @@ export class MessageHandler {
     context: SessionContext,
     host: NoticeHostTransform | null,
   ): Promise<void> {
-    if (this.federationFaultReported || !this.deps.federationFault) return;
+    if (this.federationFault.reported || (this.historyBound && this.federationFault.inFlight) || !this.deps.federationFault) return;
     try {
       if (this.deps.sessionManager.isSubagentSession(context.session_id, this.deps.db)) return;
       const fault = this.deps.federationFault();
       if (!fault) return;
+      if (this.historyBound) this.federationFault.inFlight = true;
       if (host && host.requestOnly === 'refuse') {
         if (!host.store) return;
         const result = await host.store({ producer: SAMS_NOTICE_PRODUCER, key: fault.key, text: fault.text, kind: 'event' });
-        if (result === 'refused') return;
+        if (result === 'refused' || (this.historyBound && result === 'pending')) return;
       } else {
         output.messages.push(this.createInjectionMessage(fault.text, context.session_id));
       }
-      this.federationFaultReported = true;
+      this.federationFault.reported = true;
       samsDebug.info('message', 'Federation fault event reported', { sessionId: context.session_id, key: fault.key });
     } catch (err) {
       samsDebug.warn('message', 'Federation fault event not delivered (stays pending)', {
         sessionId: context.session_id,
         error: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      if (this.historyBound) this.federationFault.inFlight = false;
     }
   }
 

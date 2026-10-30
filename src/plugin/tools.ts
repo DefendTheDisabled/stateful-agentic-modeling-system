@@ -1440,15 +1440,13 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     },
     execute: async (args) => {
       try {
-        if (deps.sessionOperations) return JSON.stringify(annotateStale(deps.sessionPipeline,
-          await deps.sessionOperations.read(args as unknown as SessionReadParams)));
-        if (!deps.sessionDb) {
+        if (!deps.sessionOperations && !deps.sessionDb) {
           return JSON.stringify({ error: 'Session database not found' });
         }
         // CP-stm-099 Part C: the same message window is read on every part; output_* select the part.
         const { output_cursor: outputCursor, ...callArgs } = args as Record<string, unknown>;
-        const result = sessionRead(
-          deps.sessionDb,
+        const result = deps.sessionOperations ? await deps.sessionOperations.read(callArgs as unknown as SessionReadParams) : sessionRead(
+          deps.sessionDb!,
           callArgs as unknown as SessionReadParams,
         );
         return sessionReadOutput(annotateStale(deps.sessionPipeline, result), callArgs, outputCursor, readOutputBudget(deps.resolvedConfig));
@@ -1474,14 +1472,22 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           const params = args as unknown as SessionSearchParams;
           const results = await deps.sessionOperations.search(params);
           const hits = Array.isArray(results) ? results : 'results' in results ? results.results : undefined;
-          if (params.session_id && Array.isArray(hits) && hits.length === 0) {
-            const notice = await deps.sessionOperations.homeHint(params.session_id)
+          let notice: string | undefined;
+          if (params.session_id && Array.isArray(hits) && hits.length === 0 && sessionSearchOffset(params) === 0) {
+            notice = await deps.sessionOperations.homeHint(params.session_id)
               ?? `No indexed content found for session ${params.session_id}. The session may exist but its content has not been indexed yet.`;
-            return JSON.stringify(annotateStale(deps.sessionPipeline, withSemanticUnavailable({
-              ...(Array.isArray(results) ? { results: [] } : results), notice,
-            }, deps.embeddingProvider)));
           }
-          return JSON.stringify(annotateStale(deps.sessionPipeline, withSemanticUnavailable(results, deps.embeddingProvider)));
+          if (!Array.isArray(hits)) return JSON.stringify(annotateStale(deps.sessionPipeline, results));
+          return presentSessionSearch(hits, { ...(Array.isArray(results) ? {} : results), ...(notice ? { notice } : {}) }, {
+            offset: sessionSearchOffset(params),
+            limit: params.limit ?? deps.resolvedConfig?.session_search_max_results ?? SESSION_SEARCH_MAX_RESULTS,
+            budget: readOutputBudget(deps.resolvedConfig),
+            finish: value => {
+              const annotated = withSemanticUnavailable(value, deps.embeddingProvider);
+              const outer = annotateStale(deps.sessionPipeline, annotated);
+              return outer === annotated ? formatLinedOutput(outer, ['results']) : formatLinedOutput(outer, ['data', 'results']);
+            },
+          }).text;
         }
         if (!deps.sessionDb) {
           return JSON.stringify({ error: 'Session database not found' });

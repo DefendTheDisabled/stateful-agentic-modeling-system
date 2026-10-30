@@ -50,6 +50,7 @@ import { readScopeProgress } from './session-classification.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
 import { eligibleCutSql } from '../embedding/vector-space.js';
 import { searchMeaningVerdict } from '../core/search-scope.js';
+import { admitDatabaseFrom, admitRemoteDatabase } from '../core/remote-admission.js';
 
 // ─── Module-level cached connection ────────────────────────────
 
@@ -415,6 +416,8 @@ export function buildSessionListScope(
   }
   try {
     if (resolved.scope === 'current') return { ownership, ownIds: readOwnSessionIds(localSamsDb) };
+    admitDatabaseFrom(federationDb, resolved.samsDbPath);
+    admitRemoteDatabase(resolved.samsDbPath);
     if (!existsSync(resolved.samsDbPath)) return { error: `Target sams.db not found: ${resolved.projectName}` };
     const target = new Database(resolved.samsDbPath, { readonly: true });
     try {
@@ -1281,6 +1284,8 @@ export async function sessionSearchWithProject(
   }
 
   // single scope — open target project's sams.db (read-only, FTS5-only)
+  admitDatabaseFrom(federationDb, resolved.samsDbPath);
+  admitRemoteDatabase(resolved.samsDbPath);
   if (!existsSync(resolved.samsDbPath)) {
     samsDebug.warn('session-access', `Target sams.db not found at ${resolved.samsDbPath}`);
     throw new Error(`Target sams.db not found: ${resolved.projectName}`);
@@ -1385,11 +1390,17 @@ async function sessionSearchFanOut(
     if (project.id === currentUuid) continue;
 
     const dbPath = join(project.path, project.db_relative);
+    try {
+      admitDatabaseFrom(federationDb, dbPath);
+      admitRemoteDatabase(dbPath);
+    } catch (err) {
+      partial_failures.push({ project: project.name, error: err instanceof Error ? err.message : String(err) });
+      continue;
+    }
     if (!existsSync(dbPath)) {
       partial_failures.push({ project: project.name, error: `Project database not found: ${dbPath}` });
       continue;
     }
-
     try {
       const remoteDb = new Database(dbPath, { readonly: true });
       try {

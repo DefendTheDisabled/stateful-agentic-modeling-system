@@ -37,7 +37,7 @@ export function capabilities(activation: Activation, configureDebug: (config: Sa
       db: null, path: null, projectId: null,
       // Dormant legacy latch for shared internals; the typed native status view replaces it.
       pipeline: createLivenessState(),
-      runner: { start: () => 'skipped_no_session_db', whenIdle: () => Promise.resolve() },
+      runner: { start: () => 'skipped_no_session_db', whenIdle: () => Promise.resolve(), resumePending: () => Promise.resolve(0) },
       unavailable: INDEXING_INACTIVE,
     }),
     installTemplates: () => {}, // Native registrations replace the v1 installer.

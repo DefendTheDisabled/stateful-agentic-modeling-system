@@ -21,7 +21,7 @@ export const pendingObservationHost: ObservationHost = {
   outputLimits: () => ({ status: 'unknown', reason: 'SAMS output limits are unknown: no native observation host was supplied.' }),
 };
 
-/** One generic adapter; existing definitions own all fourteen schemas and handlers. */
+/** One generic adapter; existing definitions own every schema and handler. */
 export async function adaptTools(context: Context, activation: Activation, definitions: Record<string, ToolDefinition>): Promise<void> {
   const registration = await context.tool.transform(editor => {
     for (const [name, definition] of Object.entries(definitions)) {
@@ -67,6 +67,7 @@ export async function registerTools(context: Context, activation: Activation, st
   await adaptTools(context, activation, createOpenCodeTools({
     db: state.db!, readDb: state.readDb!, embeddingProvider: state.embeddingProvider,
     sessionManager: state.sessionManager, federationDb: state.federationDb, federationReadDb: state.federationReadDb,
+    federation: state.federation,
     projectPath: state.projectPath, sessionDb: state.sessionDb, vecAvailable: state.vecAvailable,
     resolvedConfig: state.resolvedConfig, sessionPipeline: state.sessionPipeline, statusHostView,
     sessionOperations: sessionOperations(context, state, () => bulk.get()), observationHost: observationHost(() => bulk.get()),

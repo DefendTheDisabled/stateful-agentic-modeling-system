@@ -19,6 +19,11 @@ export const TOASTS = Object.freeze({
     message: 'The separate embedding service is not returning results. Semantic embeddings are unavailable; keyword/FTS retrieval remains available. This may clear when the embedding service returns.',
     variant: 'warning', duration: 16000,
   } as const),
+  'entered:operator_change': Object.freeze({
+    title: 'SAMS: semantic embeddings unavailable',
+    message: 'SAMS could not start its separate embedding service in this OpenCode process, so semantic search is unavailable. Keyword/FTS retrieval remains available. Restarting alone will not change this: it needs a change of platform support, installation or configuration; sams_status shows the cause. Where SAMS supports it, "embedding_broker_enabled": false in sams.json runs the model inside each newly opened OpenCode window instead, without the service\'s crash isolation.',
+    variant: 'warning', duration: 16000,
+  } as const),
   'escalated:replace_realm': Object.freeze({
     title: 'SAMS: embedding fault is now terminal',
     message: 'The embedding fault in the shared OpenCode service is now terminal and will not clear on its own. Restart the shared service to recover; reopening this window is not enough. Keyword/FTS retrieval remains available.',
