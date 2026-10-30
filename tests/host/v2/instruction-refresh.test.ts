@@ -189,6 +189,24 @@ test('CP116 wholly missed event is the intended negative, not a hook-recovery cl
   expect(f.starts()).toHaveLength(1); expect(body(f)).toContain('Original authentication rule.'); expect(body(f)).not.toContain(LINE);
 }));
 
+test('CP116 non-finite event times set no floor and do no refresh work', async () => {
+  const host = fakeHost('/cp116-event-time'); host.sessions.set('ses', { id: 'ses' });
+  const activation = new Activation('cp116-event-time');
+  let floor: number | undefined, selections = 0;
+  const seen: string[] = [];
+  const events = registerEvents(host, activation, { manager: new SessionManager(), history: {
+    noteRefresh(_id, created) { floor = created; seen.push('note'); },
+    markStale() { seen.push('stale'); },
+  }, created() {}, async refresh() { selections++; } });
+  const event = { type: 'session.instructions.refreshed', data: { sessionID: 'ses' }, location: host.location };
+  try {
+    for (const created of [NaN, Infinity, -Infinity, undefined, '123']) await events.handle({ ...event, created });
+    expect(floor).toBeUndefined(); expect(selections).toBe(0); expect(seen).toEqual([]);
+    await events.handle({ ...event, created: 123 }); // Same route, valid-time positive control.
+    expect(floor).toBe(123); expect(selections).toBe(1); expect(seen).toEqual(['note', 'stale']);
+  } finally { await activation.cleanup(); await events.done; }
+});
+
 test('CP116 parent refresh is local; child refresh works; fork inherits text but no floor', () => world(true, async (f, tick) => {
   f.add('ses_child', 'state-manager', 'ses_root');
   await f.admit(); await f.admit('ses_child'); await f.prepare(); await f.prepare('ses_child');
