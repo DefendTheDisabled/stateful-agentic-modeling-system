@@ -152,6 +152,7 @@ declare module '@sams/opencode-v2' {
   }
   export type SessionEvent =
     | EventEnvelope<'session.deleted', { sessionID: string }>
+    | EventEnvelope<'session.instructions.refreshed', { sessionID: string }>
     | EventEnvelope<'session.moved', { sessionID: string; location: LocationRef; projectID: string; subpath?: string }>
     | EventEnvelope<'session.created', { sessionID: string; projectID: string; location: LocationRef; slug: string; version: string; parentID?: string; agent?: string; model?: ModelRef; [key: string]: unknown }>
     | EventEnvelope<'session.compaction.ended', { sessionID: string; reason: 'auto' | 'manual'; text: string; model?: ModelRef; native?: Record<string, unknown>; [key: string]: unknown }>
@@ -176,7 +177,7 @@ declare module '@sams/opencode-v2' {
       messages?: (input: MessagesInput) => Promise<ReadonlyArray<EncodedSessionMessage>>;
       /** Opaque revisions are session/life/server scoped; reset is applied before reuse. */
       changes?: (input: ChangesInput) => Promise<ChangesResult>;
-      rebaselineInstructions?: (input: { sessionID: string }) => Promise<void>;
+      refreshInstructions?: (input: { sessionID: string }) => Promise<{ status: 'refreshed'; retired: number } | { status: 'unchanged' }>;
       synthetic: (input: SyntheticInput) => Promise<SyntheticItem>;
       hook: <Name extends keyof SessionHooks>(name: Name, callback: (event: SessionHooks[Name]) => void | Promise<void>,
         options?: SessionHooks[Name] extends { readonly model: unknown } ? { readonly providerID?: string } : never) => Promise<Registration>;

@@ -4,10 +4,10 @@ import type { Activation } from './activation.js';
 import { ownsSession } from './identity.js';
 import { record } from './normalize.js';
 
-const handled = new Set(['session.created', 'session.compaction.ended', 'session.revert.committed', 'session.forked', 'session.deleted', 'session.moved']);
+const handled = new Set(['session.created', 'session.compaction.ended', 'session.revert.committed', 'session.forked', 'session.deleted', 'session.moved', 'session.instructions.refreshed']);
 
 export interface EventEffects {
-  history: { markStale(sessionID: string): void; forget?(sessionID: string): void };
+  history: { markStale(sessionID: string): void; forget?(sessionID: string): void; noteRefresh(sessionID: string, created: number): void };
   manager: SessionManager;
   created(event: Extract<SessionEvent, { type: 'session.created' }>): void | Promise<void>;
   refresh(sessionID: string): Promise<void>;
@@ -44,6 +44,11 @@ export function registerEvents(context: Context, activation: Activation, effects
       case 'session.created': await effects.created(accepted); break;
       case 'session.forked': await effects.forked?.(accepted); break;
       case 'session.moved': await effects.moved?.(data.sessionID); break;
+      case 'session.instructions.refreshed':
+        effects.history.noteRefresh(data.sessionID, accepted.created);
+        effects.history.markStale(data.sessionID);
+        await effects.refresh(data.sessionID);
+        break;
       case 'session.deleted':
         effects.history.markStale(data.sessionID);
         effects.manager.markHistoryRemoval(data.sessionID);

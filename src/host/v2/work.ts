@@ -74,9 +74,14 @@ export async function registerWork(context: Context, activation: Activation, sta
     try { activation.record('work-failed', { owner: activation.owner, kind, error: String(error) }); } catch { /* nonfatal */ }
   };
   const ownership = startOwnership(state.db!, state.projectPath, report);
-  const history = createHookHistory(context.session, (id, agent) =>
-    state.systemInstructionHandler?.getSessionStartFacts(agent ?? 'unknown', id) ?? '', ownership,
-    id => readRecordedCarriers(state.db!, id).carrierIds);
+  // The activation owns refresh floors, not the replaceable/reverted history records.
+  const refreshFloors = new Map<string, number>();
+  const floor = (id: string) => refreshFloors.get(id);
+  const history = { ...createHookHistory(context.session, (id, agent) =>
+    (state.systemInstructionHandler?.getSessionStartFacts(agent ?? 'unknown', id) ?? '')
+      + (floor(id) === undefined ? '' : '\n\nThis is the current SAMS snapshot; it supersedes any earlier SAMS snapshot in this conversation.'), ownership,
+    id => readRecordedCarriers(state.db!, id).carrierIds, floor),
+    noteRefresh(id: string, created: number) { refreshFloors.set(id, Math.max(created, floor(id) ?? -Infinity)); } };
   const minimal = new Map<string, NoticeStoreInput>();
   const pendingForkFacts = new Map<string, NoticeStoreInput>();
   const stagedAdmissions = new Map<string, string>();
@@ -342,6 +347,7 @@ export async function registerWork(context: Context, activation: Activation, sta
     // Prior owned work (cached context or this project's pending record) still proves cleanup scope.
     knownSession: (sessionID: string) => state.sessionManager.getSession(sessionID) !== undefined || pendingStarts.has(sessionID),
     removed: (sessionID: string) => {
+      refreshFloors.delete(sessionID);
       history.forget(sessionID);
       pendingStarts.remove(sessionID);
       minimal.delete(sessionID); pendingForkFacts.delete(sessionID); stagedAdmissions.delete(sessionID);

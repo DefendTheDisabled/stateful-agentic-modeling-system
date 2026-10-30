@@ -76,10 +76,10 @@ function scan(previous: HistoryRecord | undefined, result: ChangesResult, carrie
   return next;
 }
 
-function project(record: HistoryRecord, sessionID: string, revision: string, ownership?: StartRecognition) {
+function project(record: HistoryRecord, sessionID: string, revision: string, ownership?: StartRecognition, floor?: number) {
   const notices = [...record.notices.values()].sort((a, b) => a.seq - b.seq);
   const cutoff = record.compaction?.seq ?? -Infinity;
-  const local = startView(notices, sessionID, notice => notice.seq > cutoff, record.compaction?.id ?? 'none', ownership);
+  const local = startView(notices, sessionID, notice => notice.seq > cutoff, record.compaction?.id ?? 'none', ownership, floor);
   const prompt = (): OpenCodeMessage | null => record.prompt ? {
     info: { id: record.prompt.id, sessionID, role: 'user' }, parts: [{ type: 'text', text: record.prompt.text }],
   } : null;
@@ -113,7 +113,7 @@ function project(record: HistoryRecord, sessionID: string, revision: string, own
 }
 
 export function createChangesAdapter(source: ChangesSource, startFacts?: MessageHandlerDeps['startFacts'], ownership?: StartRecognition,
-  recordedCarriers: (sessionID: string) => readonly string[] = () => []) {
+  recordedCarriers: (sessionID: string) => readonly string[] = () => [], refreshFloor?: (sessionID: string) => number | undefined) {
   type Saved = { revision: string; record: HistoryRecord };
   const generations = new Map<string, number>(), records = new Map<string, Saved>();
   const forgotten = new Map<string, number>(), flights = new Map<string, Promise<unknown>>();
@@ -144,11 +144,11 @@ export function createChangesAdapter(source: ChangesSource, startFacts?: Message
         const next = { revision: result.revision, record };
         // Deleted/reverted sessions cannot be resurrected by a read already in flight.
         if (retention === (forgotten.get(sessionID) ?? 0)) records.set(sessionID, next);
-        if (!preview) return project(record, sessionID, result.revision, ownership);
+        if (!preview) return project(record, sessionID, result.revision, ownership, refreshFloor?.(sessionID));
         const boundary = result.entries.findIndex(entry => entry.message.id === preview.beforeID);
         if (boundary < 0) throw new PreviewMissing('staged revert boundary is absent from S14');
         const prefix = scan(undefined, { ...result, reset: true, entries: result.entries.slice(0, boundary) }, carrierIDs);
-        return project(prefix, sessionID, JSON.stringify([result.revision, preview.beforeID]), ownership);
+        return project(prefix, sessionID, JSON.stringify([result.revision, preview.beforeID]), ownership, refreshFloor?.(sessionID));
       });
       flights.set(sessionID, pending);
       try { data = await pending; }

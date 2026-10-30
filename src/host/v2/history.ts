@@ -40,7 +40,7 @@ export class S9Source implements HistorySource {
 const position = (row: EncodedSessionMessage): HistoryPosition => ({ id: row.id, timeCreated: row.time.created });
 
 /** Snapshot data is owned by this hook invocation, never replaced underneath another await. */
-export function materializeHistory(rows: readonly EncodedSessionMessage[], sessionID = '', ownership?: StartRecognition) {
+export function materializeHistory(rows: readonly EncodedSessionMessage[], sessionID = '', ownership?: StartRecognition, floor?: number) {
   // Principal V5-1: every view gets a fresh token, even when every row ID/time stays unchanged.
   // No semantic digest/witness is needed or trusted when the entire source is refreshed anyway.
   const viewGeneration = randomUUID();
@@ -56,7 +56,7 @@ export function materializeHistory(rows: readonly EncodedSessionMessage[], sessi
     const marker = samsNotice(row);
     return marker ? [{ ...position(row), ...marker, index }] : [];
   });
-  const local = startView(notices, sessionID, notice => notice.index > completed, compaction?.id ?? 'none', ownership);
+  const local = startView(notices, sessionID, notice => notice.index > completed, compaction?.id ?? 'none', ownership, floor);
 
   function readHistory(carrierIds: readonly string[] = [], view: HistoryRequestView = { storeOnly: true }): HistoryView {
     // V1 parity: stored position, not a reconstruction of the model's per-part served view.
@@ -90,7 +90,8 @@ export type HistoryDeps = Pick<MessageHandlerDeps, 'readHistory' | 'historyAvail
  * crossing entries. Retain presenceEpoch too: it carries that guarantee for a long-lived handler
  * composition (including a future shared-instance-state fix), independently of the cloning strategy.
  */
-export function createHistoryAdapter(source: HistorySource, startFacts?: MessageHandlerDeps['startFacts'], ownership?: StartRecognition) {
+export function createHistoryAdapter(source: HistorySource, startFacts?: MessageHandlerDeps['startFacts'], ownership?: StartRecognition,
+  refreshFloor?: (sessionID: string) => number | undefined) {
   const generations = new Map<string, number>();
   return {
     status: source.status,
@@ -105,7 +106,7 @@ export function createHistoryAdapter(source: HistorySource, startFacts?: Message
         // Staged revert is committed AFTER prompt hooks. Preview the exact retained prefix
         // in S9's authoritative ascending order; missing is unknown, never an empty prefix.
         if (boundary < 0) failure = 'staged revert boundary is absent from S9';
-        else data = materializeHistory(preview ? rows.slice(0, boundary) : rows, sessionID, ownership);
+        else data = materializeHistory(preview ? rows.slice(0, boundary) : rows, sessionID, ownership, refreshFloor?.(sessionID));
       }
       catch (error) {
         failure = sourceFailure(error);
@@ -135,9 +136,9 @@ export function createHistoryAdapter(source: HistorySource, startFacts?: Message
 
 /** The S14 swap is the entire adapter, not a source hidden behind full-refresh materialization. */
 export function createHookHistory(session: Pick<Context['session'], 'messages' | 'changes'>, startFacts?: MessageHandlerDeps['startFacts'], ownership?: StartRecognition,
-  recordedCarriers: (sessionID: string) => readonly string[] = () => []) {
-  if (typeof session.changes === 'function') return createChangesAdapter(new ChangesSource(session), startFacts, ownership, recordedCarriers);
-  const full = createHistoryAdapter(new S9Source(session), startFacts, ownership);
+  recordedCarriers: (sessionID: string) => readonly string[] = () => [], refreshFloor?: (sessionID: string) => number | undefined) {
+  if (typeof session.changes === 'function') return createChangesAdapter(new ChangesSource(session), startFacts, ownership, recordedCarriers, refreshFloor);
+  const full = createHistoryAdapter(new S9Source(session), startFacts, ownership, refreshFloor);
   return { status: full.status, markStale: full.markStale, forget: full.markStale,
     async enter(sessionID: string, view: HistoryRequestView, preview?: { beforeID: string }, _suppliedCarriers: readonly string[] = []) {
       const entry = await full.enter(sessionID, view, preview), messages = entry.rawMessages;
