@@ -332,20 +332,50 @@ export interface StateEntry {
  */
 export type EmbeddingDevice = 'auto' | 'webgpu' | 'cuda' | 'dml' | 'cpu';
 
+export type EmbeddingMode = 'gpu' | 'cpu_only';
+/** Captured from the producing connection/result, never sampled after a call. */
+export interface EmbeddingAttribution {
+  readonly binding: string;
+  readonly modelArtifactManifest: string;
+  readonly tokenizerArtifactManifest: string;
+}
+export type QueryEmbeddingMiss = 'service_starting' | 'timeout' | 'queue_full' | 'refused';
+
 /**
  * Pluggable embedding interface separating document from query embedding.
  * Implementations MUST prepend task prefixes (e.g., search_document:/search_query:).
  * All methods are async — model inference returns Promise (HM-01-007).
  */
 export interface EmbeddingProvider {
-  /** CP-stm-079: local composition refusal; no realm mirror or health ownership. */
-  readonly localUnavailable?: { readonly reason: 'broker_composition_refused';
-    readonly detail: 'realm_composition_conflict' | 'model_artifacts_missing'; readonly explanation?: string;
-    readonly missing_artifacts?: readonly string[] };
+  readonly embeddingMode?: EmbeddingMode;
+  readonly embeddingModeSource?: string;
+  readonly embeddingModeAnomaly?: string;
+  readonly embeddingModeConflict?: boolean;
+  /** Metadata of a real successful result, or unknown; a read never starts work. */
+  readonly lastProducedAttribution?: EmbeddingAttribution | null;
+  readonly brokerRuntimeDirectory?: string;
+  /** Broker-owned registration, cleared only by a real successful vector. */
+  registerGpuRecoveryEpisode?(): void;
+  /** Provider-local composition unavailability; no realm mirror or health ownership. */
+  readonly localUnavailable?:
+    | { readonly reason: 'broker_composition_refused'; readonly detail: 'realm_composition_conflict' }
+    | { readonly reason: 'broker_composition_refused'; readonly detail: 'model_artifacts_missing';
+        readonly explanation: string; readonly missing_artifacts: readonly string[] }
+    | { readonly reason: 'broker_unavailable' };
+  /**
+   * CP-stm-092 P7: this provider's broker could not be built in this process, for a cause that
+   * only a platform, installation or configuration change ends. Set at construction, so status
+   * and search report it before the first embed.
+   */
+  readonly startRefusal?: { readonly reason: 'broker_cannot_start'; readonly cause: EmbeddingStartRefusalCause };
+  /** Current recheckable Linux startup observation, never a static startRefusal. */
+  readonly startup_detail?: EmbeddingStartupDetail;
+  readonly setup_action?: string;
   /** Embed document text for indexing (prefix: search_document:) */
   embedDocument(text: string): Promise<Float32Array | null>;
   /** Embed query text for retrieval (prefix: search_query:) */
   embedQuery(text: string): Promise<Float32Array | null>;
+  embedQueryAttributed?(text: string): Promise<ReportedEmbedding & { readonly miss?: QueryEmbeddingMiss }>;
   /** Output vector dimensions (768 for nomic-embed-text-v1.5) */
   readonly dimensions: number;
   /** Model identifier for project_meta */
@@ -428,14 +458,17 @@ export function isExecutionBinding(value: unknown): value is ExecutionBinding {
  * The narrowing happens once, at `embedDocumentAttributed` in `write/embedding.ts`.
  */
 export interface ReportedEmbedding {
+  readonly miss?: QueryEmbeddingMiss;
   readonly vector: Float32Array | null;
   readonly binding: string | null;
+  readonly attribution?: EmbeddingAttribution | null;
 }
 
 /** A batch as the provider reports it — `bindings` is expected to match `vectors` in length. */
 export interface ReportedEmbeddings {
   readonly vectors: readonly (Float32Array | null)[];
   readonly bindings: readonly (string | null)[];
+  readonly attributions?: readonly (EmbeddingAttribution | null)[];
 }
 
 /**
@@ -447,14 +480,17 @@ export interface ReportedEmbeddings {
  * the vector reads as `unknown` rather than as a claim the project cannot support.
  */
 export interface AttributedEmbedding {
+  readonly miss?: QueryEmbeddingMiss;
   readonly vector: Float32Array | null;
   readonly binding: ExecutionBinding | null;
+  readonly attribution?: EmbeddingAttribution | null;
 }
 
 /** A batch's vectors with each one's tabled binding — always the same length as `vectors`. */
 export interface AttributedEmbeddings {
   readonly vectors: readonly (Float32Array | null)[];
   readonly bindings: readonly (ExecutionBinding | null)[];
+  readonly attributions?: readonly (EmbeddingAttribution | null)[];
 }
 
 // ─── Scoring Interfaces (§6.2, §7.4) ─────────────────────────
@@ -682,7 +718,7 @@ export interface SnapshotEvent extends ListedInjectionEntry {
 export type StartIndexHead = 'match' | 'cited' | 'revised' | 'rated useful';
 
 export interface IndexLease {
-  state: 'unendorsed' | 'active' | 'lapsed' | 'ended';
+  state: 'unendorsed' | 'active' | 'lapsed';
   tag_at: string | null;
   renewed_at: string | null;
 }
@@ -692,6 +728,8 @@ export interface StartIndexEntry extends ListedInjectionEntry {
   fused_score: number;
   revision_at: string | null;
   rated_useful_at: string | null;
+  /** CP-stm-102 C-4: the deciding rated-useful rating was carried from a replaced version. */
+  rated_useful_carried?: boolean;
   lease: IndexLease;
   reserved: boolean;
 }
@@ -719,7 +757,35 @@ export interface HeldSectionAccount {
   next_restore: number;
 }
 
+/** CP-stm-100 §3.1: what a cited own-project ID is at selection. */
+export type CitedCurrencyState = 'current' | 'record' | 'superseded' | 'merged' | 'replaced' | 'retired' | 'ruled_out' | 'not_found';
+
+export interface CitedCurrency {
+  state: CitedCurrencyState;
+  /** Stored entry ID of the current successor (superseded or merged only). */
+  current_successor: string | null;
+}
+
+/**
+ * CP-stm-100 A-start: the selection's resolution of every own-project entry number that held text can cite, keyed by
+ * the number as written (`1397`). `checked: false` means resolution failed: no cue lines, and the footer says so.
+ */
+export interface SnapshotCurrency {
+  checked: boolean;
+  uuid: string | null;
+  states: Record<string, CitedCurrency>;
+}
+
+/** CP-stm-100 Part B: the rendered named-entry block (lines after its heading), or none. */
+export interface SnapshotTaskBlock {
+  lines: string[];
+}
+
 export interface SessionStartSnapshot {
+  /** CP-stm-100 Part B: present only when the block has lines. */
+  task?: SnapshotTaskBlock;
+  /** CP-stm-100 A-start: present on every new composition; absent on plans built before CP-100. */
+  currency?: SnapshotCurrency;
   project: string[];
   limits: Array<{ entry_id: string; open_question: boolean; source_checks: string[]; origin: LimitOrigin | null }>;
   backbone: SnapshotRepresentation[];
@@ -801,6 +867,8 @@ export interface InjectionMetadata {
   cold_start_scenario?: 'C' | null;
   /** CP-stm-085: evaluation of a usable query vector is distinct from head admission. */
   match_list_enabled?: boolean;
+  /** CP-stm-106: frozen, non-live notice after an actually failed/refused start match attempt. */
+  embedding_notice?: string;
   held_model_token_budget?: number;
   held_model_tokens?: number;
   held_model_overage?: number;
@@ -824,6 +892,20 @@ export interface InjectionMetadata {
   index_active_curated_count?: number;
   index_reserved_count?: number;
   index_unserved_curated_count?: number;
+  /** CP-stm-100 §3.2 (H-stale): marked citations after the §3.1 exclusions, distinct marked IDs, occurrences by state. */
+  held_cited_not_current?: { citations: number; entries: number; by_state: Partial<Record<CitedCurrencyState, number>>; checked: boolean };
+  /** CP-stm-104 3.6: held units' redirect triples [unit, field, cited] from the same render, deduplicated and sorted (stored IDs). */
+  held_stale_pointers?: Array<[string, 'content' | 'summary', string]>;
+  /** CP-stm-100 §3.2: the status entry's stored content in UTF-16 code units ÷ 4, rounded up; absent without a status. */
+  status_tokens?: number;
+  /** CP-stm-100 Part B: the named-entry block's outcome, named-ID count and characters charged to the index allotment. */
+  task_state?: 'none' | 'disabled' | 'no_room' | 'empty' | 'rendered';
+  task_named_count?: number;
+  task_block_chars?: number;
+  /** CP-stm-102 C-3: the dialogue index could not be read, so mention renewals were not observed. */
+  carry_mentions_unobserved?: true;
+  /** CP-stm-102 C-3: reserved (curated) lines whose deciding rated-useful rating is carried. */
+  carried_reserved?: number;
 }
 
 // ─── Tool Input/Output Interfaces (§4.1, §5.1) ──────────────
@@ -851,6 +933,8 @@ export interface SearchInput {
   include_archived?: boolean;
   since?: string;
   max_results?: number;
+  /** CP-stm-099: list position of the page's first result (0-based; default 0). Ignored by an entry-ID lookup. */
+  offset?: number;
   cross_project?: boolean;
   project_group?: string;
   include_scoring?: boolean;
@@ -933,7 +1017,6 @@ export interface ScoringBreakdown {
   status_multiplier: number;
   type_boost: number;
   phase_boost: number | null;
-  negative_feedback_count: number;
   content_gate: number | null;
   project_multiplier: number;
   final_score: number;
@@ -990,11 +1073,18 @@ export type EmbeddingBrokerReason =
  * singleton is an initialization outcome, not a runtime condition.
  *
  * CP-063 B3 adds `broker_unavailable`; Rev 51 D-7 adds
- * `broker_composition_refused`. The latter is distinct because the factory's
- * refused provider has no success path in this process: telling an agent that
- * it may recover when the separate service returns would be false. It therefore
- * uses the existing `replace_realm` recovery class without adding instruction
- * text or a toast payload.
+ * `broker_composition_refused`. Since CP-stm-092 P7 the latter names only the
+ * local realm conflict (a second, incompatible initialization in one process,
+ * `LocalUnavailableEmbeddingProvider`), whose truthful ending is replacing the
+ * process with consistent versions; it keeps the `replace_realm` class and adds
+ * no toast.
+ *
+ * CP-stm-092 P7 adds `broker_cannot_start`: the factory could not build the
+ * broker in this process at all ({@link EmbeddingStartRefusalCause}). Restarting
+ * with the same platform, installation and configuration changes nothing, so
+ * neither "replace the process" nor "when the service returns" is true; it has
+ * its own `operator_change` class. The cause is reported in `sams_status`, not
+ * as separate reasons, because every cause ends the same way.
  *
  * `broker_unavailable` means: the model owner is a **separate process** (the
  * CP-063 broker) that is not currently returning vectors to this realm. It is
@@ -1019,7 +1109,41 @@ export type EmbeddingUnavailableReason =
   | 'terminal_device_loss'
   | 'ownership_stall'
   | 'broker_unavailable'
-  | 'broker_composition_refused';
+  | 'broker_composition_refused'
+  | 'broker_cannot_start';
+
+/**
+ * CP-stm-092 P7: why the broker could not be built in this process. Single-homed here so
+ * `types.ts` keeps its no-`embedding/` dependency direction; the broker's
+ * `BrokerCompositionRefusal` (`embedding/broker/production.ts`) is an alias of it.
+ *
+ * - `unsupported_platform`: no broker for this platform in this SAMS release.
+ * - `unsupported_architecture`: `process.arch` is neither `x64` nor `arm64`.
+ * - `untabled_provider`: `embedding_broker_execution_provider` has no unique tabled binding.
+ * - `model_artifacts_absent`: the model files are not in the cache; nothing in broker mode
+ *   downloads them.
+ * - `dependency_manifest_unreadable`: the installed model packages' manifests were unreadable.
+ */
+export type EmbeddingStartRefusalCause =
+  | 'gpu_unsupported_platform'
+  | 'unsupported_platform'
+  | 'unsupported_architecture'
+  | 'untabled_provider'
+  | 'model_artifacts_absent'
+  | 'dependency_manifest_unreadable'
+  | 'linux_kernel_capability_unavailable'
+  | 'linux_worker_sandbox_unavailable'
+  | 'linux_runtime_directory_unavailable'
+  | 'linux_provider_unqualified'
+  | 'linux_interpreter_unavailable';
+
+export interface EmbeddingStartupDetail {
+  readonly cause: 'linux_kernel_capability_unavailable' | 'linux_worker_sandbox_unavailable'
+    | 'linux_runtime_directory_unavailable' | 'linux_interpreter_unavailable';
+  readonly retryable: boolean;
+  readonly source: 'this_provider';
+  readonly setup_action: string;
+}
 
 /**
  * Closed recovery class (§6.12). Reasons collapse to classes because the only
@@ -1033,11 +1157,16 @@ export type EmbeddingUnavailableReason =
  * false cause clause into a broker outage. D-7's composition-refusal reason
  * reuses `replace_realm` because replacing this host process is its truthful
  * ending condition.
+ *
+ * `operator_change` is CP-stm-092 P7's fourth class: a broker that cannot be
+ * built ends only with a change of platform support, installation or
+ * configuration. Restarting alone does not end it.
  */
 export type EmbeddingRecoveryClass =
   | 'replace_realm'
   | 'may_self_clear'
-  | 'broker_may_recover';
+  | 'broker_may_recover'
+  | 'operator_change';
 
 /**
  * Total recovery-class selector (§6.12), **exhaustive by switch** (CP-063
@@ -1066,6 +1195,7 @@ export function embeddingRecoveryClass(
     case 'ownership_stall': return 'may_self_clear';
     case 'broker_unavailable': return 'broker_may_recover';
     case 'broker_composition_refused': return 'replace_realm';
+    case 'broker_cannot_start': return 'operator_change';
     default: {
       const exhaustive: never = reason;
       void exhaustive;
@@ -1085,7 +1215,8 @@ export type EmbeddingAvailabilityCondition =
       /**
        * The episode key `clearUnavailable` matches on. Present for every
        * non-terminal reason — `ownership_stall`, CP-063 B3's
-       * `broker_unavailable`, and `broker_composition_refused` — and `null` for
+       * `broker_unavailable`, `broker_composition_refused` and CP-stm-092's
+       * `broker_cannot_start` — and `null` for
        * `terminal_device_loss`, which is absorbing and is never cleared.
        */
       readonly token: number | null;
@@ -1106,6 +1237,9 @@ export type EmbeddingAvailabilityCondition =
  * Carries no time value of any kind (§6.13).
  */
 export interface SemanticUnavailableInfo {
+  readonly gpu?: { state: 'recovering' | 'needs_attention' };
+  readonly startup_detail?: EmbeddingStartupDetail;
+  readonly setup_action?: string;
   reason: EmbeddingUnavailableReason;
   scope: 'local_project';
 }
@@ -1117,6 +1251,16 @@ export interface SearchNotSearched {
   reason: 'unresolved' | 'unavailable' | 'error' | 'no_federation';
 }
 
+/** CP-stm-106: table refusals are not realm outages or failed search lists. No clocks or payloads. */
+export type MeaningSkipReason = import('./embedding/vector-space.js').MeaningSkipReason;
+export type QueryEmbeddingMissDetail = QueryEmbeddingMiss;
+export interface MeaningSkipped {
+  reason: MeaningSkipReason;
+  scope?: 'entries' | 'files' | 'sessions';
+  partial?: true;
+  detail?: QueryEmbeddingMissDetail;
+}
+
 export interface SearchIgnored {
   given: string;
   reason: 'cross_project_false' | 'project_ids_given';
@@ -1125,7 +1269,8 @@ export interface SearchIgnored {
 /** CP-stm-083: scope and list outcomes, not result completeness or an absence check. */
 export interface SearchSources<K extends string, L extends string> {
   mode: 'named' | 'all' | 'local';
-  searched: Array<{ project: string; project_id: string; search: K; failed?: L[]; root?: string }>;
+  searched: Array<{ project: string; project_id: string; search: K; failed?: L[]; root?: string;
+    meaning?: { status: 'skipped' | 'partial'; reason: MeaningSkipReason } }>;
   not_searched?: SearchNotSearched[];
   ignored?: SearchIgnored[];
 }
@@ -1134,6 +1279,7 @@ export type FileSearchSources = SearchSources<'hybrid' | 'keyword', 'keyword' | 
 
 /** sams_search output; every project's query-mode rows support scoring breakdowns. */
 export interface SearchOutput {
+  meaning_skipped?: MeaningSkipped;
   sources?: StateSearchSources;
   results: SearchResult[];
   total_matches: number;
@@ -1209,8 +1355,33 @@ export interface WriteInput {
   source_entry_id?: string;
 }
 
+/** CP-stm-106: only a saved entry without a stored vector carries this note. */
+export interface WriteEmbeddingNote {
+  status: 'pending';
+  reason: 'gpu_recovering' | 'gpu_needs_attention' | 'space_mismatch' | 'model_files_differ'
+    | 'mode_conflict' | 'binding_not_admitted' | 'query_embedding_missed' | 'invalid_vector' | 'vector_write_failed' | 'embedding_unavailable';
+  note: string;
+  detail?: 'unknown_binding' | 'binding_not_admitted' | 'invalid_vector' | 'vector_write_failed'
+    | QueryEmbeddingMiss;
+}
+export interface WriteDuplicateCheckNote {
+  route: 'hash_and_words';
+  note: 'exact text and shared words only; a reworded duplicate would not be caught';
+}
+/** The document production call's actual miss, only when AUDN needed meaning. */
+export interface WriteMeaningSkipped {
+  reason: 'query_embedding_missed';
+  detail: QueryEmbeddingMiss;
+}
+export interface WriteEmbeddingNotes {
+  embedding?: WriteEmbeddingNote;
+  duplicate_check?: WriteDuplicateCheckNote;
+  meaning_skipped?: WriteMeaningSkipped;
+  semantic_unavailable?: SemanticUnavailableInfo;
+}
+
 /** sams_write output (§4.1) */
-export interface WriteOutput {
+export interface WriteOutput extends WriteEmbeddingNotes {
   entry_id: string;
   action: 'CREATE' | 'REINFORCE' | 'MERGE_SUGGESTED';
   similar_entry: SimilarEntry | null;
@@ -1237,6 +1408,12 @@ export interface SimilarEntry {
   version: number;
 }
 
+/** CP-stm-096: one exact edit of an entry's content, matched against the text of the version the caller read. */
+export type ContentEditOp = 'replace' | 'insert_after' | 'insert_before' | 'append';
+export interface ContentEdit { op: ContentEditOp; old_text?: string; new_text?: string; anchor?: string; text?: string }
+/** CP-stm-096 P9: lengths are UTF-16 code units (JavaScript string length). */
+export interface ContentEditReceipt { applied: number; chars_before: number; chars_after: number; line_endings_normalized?: true }
+
 /** sams_update input (§4.1) */
 export interface UpdateInput {
   entry_id: string;
@@ -1244,6 +1421,8 @@ export interface UpdateInput {
   valid_at?: string;
   type?: EntryType;
   content?: string;
+  /** CP-stm-096: edits to the stored content at `version`, instead of the complete text in `content`. */
+  content_edits?: ContentEdit[];
   title?: string;
   section?: string;
   tags?: string[];
@@ -1267,18 +1446,25 @@ export interface UpdateInput {
 }
 
 /** sams_update output (§4.1) */
-export interface UpdateOutput {
+export interface UpdateOutput extends Pick<WriteEmbeddingNotes, 'embedding'> {
   entry_id: string;
   version: number;
   fields_changed: string[];
   history_id: number;
   warnings?: string[];
+  /** CP-stm-096 P9: present only when content_edits changed the stored body. */
+  content_edits?: ContentEditReceipt;
 }
 
 /** sams_supersede input (§4.1) */
 export interface SupersedeInput {
   entry_id: string;
-  new_content: string;
+  /** Exactly one of new_content and content_edits is given (CP-stm-096 P3). */
+  new_content?: string;
+  /** CP-stm-096 P6: the old entry's version as read. Required with content_edits; optional otherwise. */
+  version?: number;
+  /** CP-stm-096: the successor's content, built by editing the old entry's content at `version`. */
+  content_edits?: ContentEdit[];
   reason: string;
   tags?: string[];
   triggers?: string[];
@@ -1300,10 +1486,12 @@ export interface SupersedeInput {
   on_behalf_of_actor_id?: string;
   /** Target project ID for cross-project writes (§8.5, CP-017) */
   target_project?: string;
+  /** CP-stm-090 B-D: true only when the successor answers a different topic or question; its predecessors' ratings then stop counting for it. */
+  different_subject?: boolean;
 }
 
 /** sams_supersede output (§4.1) */
-export interface SupersedeOutput {
+export interface SupersedeOutput extends Pick<WriteEmbeddingNotes, 'embedding'> {
   new_entry_id: string;
   old_entry_id: string;
   old_entry_invalidated_at: string;
@@ -1325,7 +1513,11 @@ export interface SupersedeOutput {
   };
   /** Whether the new entry needs an agent-generated summary (CP-026). */
   compact_summary_status: CompactSummaryStatus;
+  /** CP-stm-090 B-D: present only when different_subject was supplied; false when it was true, so the old entry's ratings do not count for the successor. */
+  subject_continues?: boolean;
   warnings?: string[];
+  /** CP-stm-096 P9: present whenever content_edits built the successor. */
+  content_edits?: ContentEditReceipt;
 }
 
 export interface SuccessorField<T> {
@@ -1350,10 +1542,12 @@ export interface MergeInput {
   on_behalf_of_session_id?: string;
   on_behalf_of_actor_type?: FrameworkRole;
   on_behalf_of_actor_id?: string;
+  /** CP-stm-090 B-D: true only when the merged entry answers a different topic or question than its sources. */
+  different_subject?: boolean;
 }
 
 /** sams_merge output (§4.1) */
-export interface MergeOutput {
+export interface MergeOutput extends Pick<WriteEmbeddingNotes, 'embedding'> {
   new_entry_id: string;
   source_entries_invalidated: string[];
   merge_generation: number;
@@ -1361,6 +1555,8 @@ export interface MergeOutput {
   warning?: { type: string; details: string; low_pairs?: { entry_a: string; entry_b: string; similarity: number }[] };
   /** Whether the merged entry needs an agent-generated summary (CP-026). */
   compact_summary_status: CompactSummaryStatus;
+  /** CP-stm-090 B-D: present only when different_subject was supplied; false when it was true, so the sources' ratings do not count for the merged entry. */
+  subject_continues?: boolean;
   warnings?: string[];
 }
 
@@ -1419,19 +1615,12 @@ export interface RateRetrievalInput {
   on_behalf_of_actor_id?: string;
 }
 
-/** sams_rate_retrieval output (§5.1) */
+/** sams_rate_retrieval output (§5.1). CP-stm-090 P4: no legacy counter before/after fields; nothing computes them. */
 export interface RateRetrievalOutput {
   entry_id: string;
   useful_score: number;
+  /** 'high_utility' ≥ 0.7, 'moderate_utility' ≥ 0.4, 'marginal_utility' ≥ 0.1, 'low_utility' below. */
   rating_zone: string;
-  storage_strength_before: number;
-  storage_strength_after: number;
-  access_utility_sum_before: number;
-  access_utility_sum_after: number;
-  twu_before: number;
-  twu_after: number;
-  twem_before: number;
-  twem_after: number;
   reason_logged: boolean;
   feedback_id: number;
 }
@@ -1477,7 +1666,6 @@ export interface StateReplacementInfo {
   superseded_via: 'supersede' | 'merge' | null;
   current_successor: string | null;
 }
-export interface StatusInput { projects?: string[] }
 /** Optional host projection; omitted by v1. No legacy liveness fields are implied. */
 export interface StatusHostView {
   sessionPipeline: { host: 'v2'; indexing: 'inactive'; observation: string };
@@ -1486,6 +1674,34 @@ export interface StatusHostView {
     sources: Array<{ layer: string; path: string; state: string; missing_keys?: string[] }>;
     ignored_keys?: string[]; ignored?: string };
 }
+export interface StatusInput {
+  projects?: string[];
+  /** CP-stm-104: with a value (1-42), sams_status returns the Search Console for that many days instead. */
+  console_days?: number;
+}
+/** A recorded session-index run summary as `sams_status` projects it (CP-stm-086). */
+export type SessionIndexRunHealth = 'unknown' | {
+  trigger: 'startup' | 'maintenance' | 'on_demand' | 'unknown'; steps: 'full' | 'cleanup_only' | 'pending_only' | 'unknown';
+  /** Normalized UTC timestamp, or the literal 'unknown'. */
+  finished_at: string; outcome: 'complete' | 'error' | 'deferred_busy';
+  drain: { ran: true; write_failed: boolean; claims_stranded: number }
+    | { ran: false; write_failed: 'not run'; claims_stranded: 'not run' };
+  /** Normal partial-run scope, not an anomaly or a reconstruction of an earlier full run. */
+  observation?: string;
+};
+/** CP-stm-094 E: the session-history scope reported by sams_status (counts only, no store addresses). */
+export type SessionScopeStatus =
+  | { catalog: 'missing' | 'incompatible' }
+  | { catalog: 'unknown'; error: string }
+  | {
+    catalog: 'present';
+    own_sessions: number;
+    withheld_sessions: number;
+    source_absent_legacy_sessions: number;
+    unclassified_sessions: number;
+    progress: Record<string, unknown> | 'no record' | 'unknown';
+  };
+
 export interface ProjectStatusReport {
   identity: { name: string; uuid: string | null; path: string; registry_match: unknown };
   state_entries: { by_embedding_status: Record<string, number>; complete_without_vector: number | 'unknown'; vector_error?: string;
@@ -1493,24 +1709,52 @@ export interface ProjectStatusReport {
   maintenance: Record<string, unknown> | 'no record';
   session_index: {
     indexing?: StatusHostView['sessionIndexing'];
-    session_embedding_cursor: string | null; session_reconciliation_cursor: string | null; by_embedding_status: Record<string, number>;
-    /** Recorded last-run health, not a claim about a run currently in progress. */
-    last_run: 'unknown' | {
-      trigger: 'startup' | 'maintenance' | 'on_demand' | 'unknown'; steps: 'full' | 'cleanup_only' | 'unknown';
-      /** Normalized UTC timestamp, or the literal 'unknown'. */
-      finished_at: string; outcome: 'complete' | 'error' | 'deferred_busy';
-      drain: { ran: true; write_failed: boolean; claims_stranded: number }
-        | { ran: false; write_failed: 'not run'; claims_stranded: 'not run' };
-      /** Normal partial-run scope, not an anomaly or a reconstruction of an earlier full run. */
-      observation?: string;
-    };
+    session_embedding_cursor: string | null; by_embedding_status: Record<string, number>;
+    /** Recorded health of the last run of any kind, not a claim about a run currently in progress. */
+    last_run: SessionIndexRunHealth;
+    /**
+     * CP-stm-086 B3: the last FULL run's own health (`project_meta.session_index_last_full_run`,
+     * written only by full runs), so a later cleanup-only run cannot hide its failure.
+     */
+    last_full_run: SessionIndexRunHealth;
+    /** CP-stm-094 E: own/withheld/source-absent/unclassified session counts and classification progress. */
+    scope?: SessionScopeStatus;
+  };
+  /**
+   * CP-stm-086 B1: the last time startup re-created (or deferred) the regenerable index tables
+   * after a restore, from `project_meta.index_tables_recreated`: an event record, not proof the
+   * rebuild finished. `session_rebuild` is `in_progress` until a full run completes after it.
+   */
+  index_tables_recreated: 'none' | 'unknown' | {
+    at: string; created: string[]; deferred: string[]; session_index_reset: boolean;
+    session_rebuild: 'in_progress' | 'completed' | 'not_reset';
   };
   notifications: Record<string, unknown>;
   curation: CurationReport;
-  embedding_service?: 'unknown' | { available: boolean; reason?: string; since?: string;
-    detail?: string; explanation?: string; model_id?: string; dimensions?: number };
+  /**
+   * CP-stm-092 P7 adds `source` (whose fact this is), `detail` (this provider's start-refusal
+   * cause) and `detail_unknown` (a realm `broker_cannot_start` entered by another provider, whose
+   * cause this provider cannot know). All three are additive.
+   */
+  embedding_service?: 'unknown' | {
+    available: boolean; reason?: string; since?: string;
+    explanation?: string; model_id?: string; dimensions?: number; missing_artifacts?: readonly string[];
+    source?: 'this_provider' | 'realm'; detail?: string; detail_unknown?: string;
+    startup_detail?: EmbeddingStartupDetail; setup_action?: string;
+    /** CP-stm-106: computer policy and observed service are different facts. */
+    mode?: EmbeddingMode; mode_source?: string; mode_anomaly?: string; mode_conflict?: true;
+    gpu?: Record<string, unknown>;
+  };
+  /** CP-stm-106: project data, compared with this process's actually observed space, if any. */
+  vector_provenance?: Record<string, unknown>;
   configuration?: StatusHostView['configuration'];
   session_pipeline?: unknown;
+  /**
+   * CP-stm-094 A (local project only): the selected federation (`selected`, `disabled`,
+   * `unconfigured` or `unavailable`) and this project's registration binding/refresh facts, or
+   * 'unknown' when no live record was supplied. Bounded descriptors only, never handles.
+   */
+  federation?: 'unknown' | Record<string, unknown>;
   /** CP-stm-087: observed search ranking, word-match index and search/fetch observation state (unknown is not zero). */
   search?: Record<string, unknown>;
   anomalies: string[];
@@ -1525,6 +1769,8 @@ export interface CurationReport {
   identical_content: CandidateClassReport<{ content_hash: string; member_count: number; entry_ids: string[] }>;
   fragment_cluster: CandidateClassReport<{ subject_type: string; subject_id: string | null; member_count: number; avg_tokens: number; entry_ids: string[] }>;
   high_merge_generation: CandidateClassReport<{ entry_id: string; title: string | null; merge_generation: number }>;
+  /** CP-stm-102 C-7: entries session start would list as rated useful only through carried ratings, with no recorded renewal. */
+  carried_unrenewed?: ({ count: number; items: Array<{ entry_id: string; title: string | null; carried_rating_at: string }>; mentions_unobserved?: true }) | { error: string };
   /** CP-stm-088 r3 D1: session-start fit, from the project's start_fit record and its latest assessment entry. */
   start_fit?: StartFitStatusReport;
 }
@@ -1573,6 +1819,8 @@ export interface ProjectRegistration {
   entry_count: number;
   last_accessed: string | null;
   active: boolean;
+  /** CP-stm-094 D: first observed unavailability in the current absence episode (UTC), or null. */
+  missing_since: string | null;
 }
 
 // ─── Schema Status ──────────────────────────────────────────
@@ -1668,6 +1916,8 @@ export interface SessionSearchParams {
   limit?: number;
   /** Project filter: name, path, UUID, or 'all'. Defaults to current project. (CP-037) */
   project?: string;
+  /** CP-stm-099 Part D: list position of the page's first result (0-based; default 0). */
+  offset?: number;
 }
 
 /** Single result from session_search */
@@ -1680,7 +1930,11 @@ export interface SessionSearchResult {
    *  NOT an OpenCode message UUID. */
   message_index: number;
   role: string;
+  /** CP-stm-099 Part D: the passage of the matched chunk that shows the query's words (marks `… ` / ` …` where it is cut),
+   *  or, when neither retained chunk shows one, the chunk's stored preview. */
   content_excerpt: string;
+  /** CP-stm-099 Part D: the section label (heading) of the passage in content_excerpt, when it has one. */
+  excerpt_heading?: string;
   score: number;
   match_type: 'keyword' | 'semantic' | 'both';
   /** Project name for cross-project disambiguation (CP-037) */
@@ -1823,6 +2077,7 @@ export interface FileSearchResult {
 
 /** file_search output (§5.9) */
 export interface FileSearchOutput {
+  meaning_skipped?: MeaningSkipped;
   sources?: FileSearchSources;
   results: FileSearchResult[];
   total_matches: number;

@@ -28,6 +28,8 @@
  */
 
 import { describe, expect, test } from 'bun:test';
+import { testInterpreterProof } from '../fixtures/broker-interpreter-fixture.js';
+const INTERPRETER_PROOF = await testInterpreterProof();
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -116,7 +118,7 @@ function makeGateRig(options: {
     executionProfile: () => PROFILE,
     runtimeFacts: () => ({ nativeInferenceBuild: { resolution: 'manifest_resolved' } }),
     executionProvider: () => provider,
-    blockGpuProfile: () => { provider = 'cpu'; },
+    blockGpuProfile: () => { /* CP106: a start fence, never a provider change */ },
     ensureStarted: async () => {
       starts.push(provider);
       if (options.startAlwaysFails === true) throw new Error('start failed');
@@ -177,7 +179,7 @@ describe('CP-063 §4.11.6 — the B2 switch', () => {
     expect(initialGenerations().gpuPosture).toBe('allowed');
   });
 
-  test('CONTROL — a prior `gpu_context_lost` still latches the posture back to blocked', () => {
+  test('CP106: a prior gpu_context_lost preserves allowed posture; its schedule is separate', () => {
     const config: FailureBoundConfig = { threshold: 5, windowMs: 600_000, cooldownMs: 300_000 };
     // Start from the NEW initial value, so this arm shows the latch still bites after the
     // switch rather than merely preserving an already-blocked record.
@@ -191,7 +193,7 @@ describe('CP-063 §4.11.6 — the B2 switch', () => {
       config,
     );
     expect(lost.priorClass).toBe('gpu_context_lost');
-    expect(lost.record.gpuPosture, 'device loss must still block').toBe('blocked');
+    expect(lost.record.gpuPosture, 'device loss must never select CPU').toBe('allowed');
     // …and without counting a failure, which is the consequence §4.11.5 assigns that class.
     expect(lost.record.failureCount).toBe(0);
 
@@ -220,7 +222,7 @@ describe('CP-063 §4.10 — the GPU replacement gate', () => {
     expect(rig.supervisor.durableExitClass(), 'one death records nothing durable').toBeNull();
   });
 
-  test('the SECOND GPU death in the window latches the posture and starts CPU', async () => {
+  test('CP106: the SECOND GPU death is terminal; it starts neither CPU nor another GPU', async () => {
     const rig = makeGateRig({ provider: 'webgpu' });
 
     rig.fire();
@@ -231,8 +233,8 @@ describe('CP-063 §4.10 — the GPU replacement gate', () => {
     rig.fire();
     await settle();
 
-    expect(rig.events).toContain('gpu_posture_latched');
-    expect(rig.starts, 'the second replacement must be CPU').toEqual(['webgpu', 'cpu']);
+    expect(rig.events).toContain('gpu_service_failed');
+    expect(rig.starts, 'no cross-class replacement').toEqual(['webgpu']);
     expect(
       rig.supervisor.durableExitClass(),
       'the latch must reach the next elector through the exit marker',
@@ -241,19 +243,19 @@ describe('CP-063 §4.10 — the GPU replacement gate', () => {
     // And it stays latched: a third death does not return to the GPU.
     rig.fire();
     await settle();
-    expect(rig.starts).toEqual(['webgpu', 'cpu', 'cpu']);
+    expect(rig.starts).toEqual(['webgpu']);
   });
 
-  test('a GPU death under a posture ALREADY blocked replaces on CPU with no retry', async () => {
+  test('CP106: historical blocked posture is ignored; a first GPU death still gets its GPU episode', async () => {
     // Reachable only via §4.11.6's explicit `userAuthorizedGpu`, which permits the START.
     const rig = makeGateRig({ provider: 'webgpu', gpuPostureAtStart: 'blocked' });
     rig.fire();
     await settle();
 
-    expect(rig.events).toContain('gpu_replacement_refused');
-    expect(rig.events, 'no retry is consumed on this arm').not.toContain('gpu_replacement_retried');
+    expect(rig.events).not.toContain('gpu_replacement_refused');
+    expect(rig.events).toContain('gpu_replacement_retried');
     expect(rig.events).not.toContain('gpu_posture_latched');
-    expect(rig.starts).toEqual(['cpu']);
+    expect(rig.starts).toEqual(['webgpu']);
     // Nothing durable: the record already says `blocked`.
     expect(rig.supervisor.durableExitClass()).toBeNull();
   });
@@ -276,7 +278,7 @@ describe('CP-063 §4.10 — the GPU replacement gate', () => {
     expect(rig.supervisor.durableExitClass()).toBeNull();
   });
 
-  test('CONTROL — inside the window, the same two deaths DO latch', async () => {
+  test('CP106: exactly AT the window, the second death is a service failure', async () => {
     // The confusable negative for the arm above. Identical except the clock does not move, so
     // it discriminates "the window expired" from "the count never increments."
     const rig = makeGateRig({ provider: 'webgpu', gpuRetryWindowMs: 10_000 });
@@ -286,8 +288,8 @@ describe('CP-063 §4.10 — the GPU replacement gate', () => {
     rig.fire();
     await settle();
 
-    expect(rig.starts).toEqual(['webgpu', 'cpu']);
-    expect(rig.events).toContain('gpu_posture_latched');
+    expect(rig.starts).toEqual(['webgpu']);
+    expect(rig.events).toContain('gpu_service_failed');
   });
 
   test('CONTROL — a CPU worker death never reaches the gate', async () => {
@@ -328,9 +330,8 @@ describe('CP-063 §4.10 — the GPU replacement gate', () => {
       .toBe(WORKER_REPLACEMENT_BOUND);
     expect(rig.events).toContain('worker_unavailable');
 
-    // Precedence: `failure_bound_reached` outranks the posture latch, because it carries the
-    // cooldown. Stated as a residual in `durableExitClass`.
-    expect(rig.supervisor.durableExitClass()).toBe('failure_bound_reached');
+    // GPU failures use the scheduled class; CPU-only retains failure_bound_reached.
+    expect(rig.supervisor.durableExitClass()).toBe('gpu_context_lost');
   });
 
   test('the allowance constant is what the gate actually spends', () => {
@@ -411,7 +412,7 @@ async function runKillPath(script: {
 }): Promise<{ events: Array<{ event: WorkerHostDiagnostic; detail?: string }>; readings: number }> {
   const layout = getCurrentIsolationLayout();
   const dir = join(layout.temp, `gpu-posture-liveness-${script.unanswerableReadings}-${script.thenValue}`);
-  mkdirSync(join(dir, 'run'), { recursive: true });
+  mkdirSync(join(dir, 'run'), { recursive: true, mode: 0o700 });
   const entry = join(dir, 'worker.mjs');
   await Bun.write(entry, '// never executed by this rig\n');
 
@@ -421,6 +422,7 @@ async function runKillPath(script: {
   const host = new BrokerWorkerHost(
     {
       workerEntry: entry,
+      interpreterProof: INTERPRETER_PROOF,
       workingDirectory: join(dir, 'run'),
       cacheRoot: join(dir, 'cache'),
       executionProvider: 'cpu',
@@ -501,14 +503,14 @@ describe('CP-063 §4.11.3 — `unanswerable` liveness is retried, not taken as s
  * blocked posture - could only be reached by spawning a real supervisor, and was asserted
  * nowhere.
  */
-describe('CP-063 4.10 - a blocked posture falls back to CPU rather than refusing', () => {
-  test('blocked + GPU requested starts the CPU binding, and reports the fallback', () => {
+describe('CP106 — historical posture never changes the requested device class', () => {
+  test('blocked + GPU requested remains GPU with no fallback diagnostic', () => {
     const r = resolveStartBinding('webgpu', 'blocked', undefined);
-    expect(r.provider).toBe('cpu');
+    expect(r.provider).toBe('webgpu');
     // The flag is what `runSupervisor` turns into the content-free `gpu_fallback_cpu`
     // diagnostic. Without it the fallback would be silent, and an operator reading the record
     // could not tell a CPU start that was ASKED for from one that was fallen back to.
-    expect(r.fellBackToCpu).toBe(true);
+    expect(r.fellBackToCpu).toBe(false);
   });
 
   test('blocked + userAuthorizedGpu keeps GPU - 4.11.6 explicit user action still overrides', () => {
@@ -520,7 +522,7 @@ describe('CP-063 4.10 - a blocked posture falls back to CPU rather than refusing
     // blocked posture BOTH elect and BOTH spawn - so no election-level outcome separates them.
     // Authorization no longer decides whether a supervisor starts; it decides which binding it
     // runs, and that is only visible here.
-    expect(resolveStartBinding('webgpu', 'blocked', undefined).provider).not.toBe(r.provider);
+    expect(resolveStartBinding('webgpu', 'blocked', undefined).provider).toBe(r.provider);
   });
 
   test('CONTROL: blocked + CPU requested is unchanged, and is not reported as a fallback', () => {
@@ -552,7 +554,7 @@ describe('CP-063 4.10 - a blocked posture falls back to CPU rather than refusing
       resolveStartBinding('cpu', 'blocked', undefined),
       resolveStartBinding('webgpu', 'allowed', undefined),
     ];
-    expect(combos.filter((c) => c.fellBackToCpu).length).toBe(1);
+    expect(combos.filter((c) => c.fellBackToCpu).length).toBe(0);
     expect(combos.every((c) => c.provider === 'cpu' || c.provider === 'webgpu')).toBe(true);
   });
 });

@@ -25,7 +25,7 @@ import {
   indexSessionPart,
 } from '../../src/session/session-embeddings.js';
 import { createTestDb, createMigratedSchemaTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
-import { recordVectorAttribution } from '../../src/core/schema.js';
+import { plantLegacyProvenance, provenanceCount } from '../fixtures/cp106-vectors.js';
 import { EMBEDDING_DIMENSIONS } from '../../src/constants.js';
 import {
   createOpenCodeTestDb,
@@ -35,6 +35,7 @@ import {
   PROJECT_IDS,
   JAN_16_14PM,
   MIN,
+  testOwnership,
 } from './session-test-helpers.js';
 
 const SRC_FILE = join(fileURLToPath(new URL('../..', import.meta.url)), 'src', 'session', 'session-embeddings.ts');
@@ -266,7 +267,7 @@ describe('CP-stm-086 D2 — index-only positions equal the historical positions'
     let fetched = 1;
     while (fetched > 0) {
       fetched = (await processSessionBatch({
-        sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN, batchSize: 50,
+        sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, ownership: testOwnership(), batchSize: 50,
       })).fetched;
     }
     const ref = referencePositions(sessionDb);
@@ -278,7 +279,7 @@ describe('CP-stm-086 D2 — index-only positions equal the historical positions'
   test('real-time range-count positions equal the reference, in any event order', async () => {
     const order = [...POSITION_MESSAGES].reverse();
     for (const m of order) {
-      await indexSessionPart({
+      await indexSessionPart({ ownership: testOwnership(), 
         samsDb, sessionDb, embeddingProvider: null, vecAvailable: false,
         part: {
           id: `part_${m.id}`, sessionID: POS_SESSION, messageID: m.id, type: 'text',
@@ -327,13 +328,13 @@ describe('CP-stm-086 D3 — the batch path stores trimmed text', () => {
   });
 
   test('batch then real time on the same message: one text form, no churn', async () => {
-    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN });
+    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, ownership: testOwnership() });
     const before = samsDb.query<{ id: number; content: string }, [string, number]>(
       'SELECT e.id, f.content FROM session_message_embeddings e JOIN session_content_fts f ON f.rowid = e.id WHERE e.session_id = ? AND e.message_index = ?'
     ).get(SESSION_IDS.S2, 3)!;
     expect(before.content).toBe('padded whitespace text for CP086');
 
-    const changed = await indexSessionPart({
+    const changed = await indexSessionPart({ ownership: testOwnership(), 
       samsDb, sessionDb, embeddingProvider: null, vecAvailable: false,
       part: { id: 'part_ws', sessionID: SESSION_IDS.S2, messageID: 'msg_ws', type: 'text', text: 'trigger' },
     });
@@ -399,7 +400,9 @@ for (const schema of SCHEMAS) {
         samsDb.prepare('INSERT INTO vec_session_messages (rowid, content_embedding) VALUES (?, ?)')
           .run(rowid, new Float32Array(EMBEDDING_DIMENSIONS));
       }
-      recordVectorAttribution(samsDb, 'vec_session_messages', rowid, 'cpu/q8', 'batch');
+      // CP-stm-106 §2.4.2/§2.8 (G1): the occupant's usable-vector record is now its provenance;
+      // CP-106 code never writes (or clears) vector_attribution, which the one-time job empties.
+      plantLegacyProvenance(samsDb, 'vec_session_messages', rowid);
     }
 
     function expectCleanRow(rowid: number, sessionId: string, messageIndex: number, text: string): void {
@@ -410,7 +413,7 @@ for (const schema of SCHEMAS) {
       if (vecAvailable) {
         expect(samsDb.query('SELECT rowid FROM vec_session_messages WHERE rowid = ?').get(rowid)).toBeNull();
       }
-      expect(samsDb.query("SELECT 1 FROM vector_attribution WHERE vec_table = 'vec_session_messages' AND vec_rowid = ?").get(rowid)).toBeNull();
+      expect(provenanceCount(samsDb, 'vec_session_messages', rowid)).toBe(0);
     }
 
     test('schema form is what this block claims', () => {
@@ -420,7 +423,7 @@ for (const schema of SCHEMAS) {
     test('real time: an occupant at the next row id is replaced', async () => {
       const nextId = nextEmbeddingId();
       plantOccupant(nextId);
-      await indexSessionPart({
+      await indexSessionPart({ ownership: testOwnership(), 
         samsDb, sessionDb, embeddingProvider: null, vecAvailable,
         part: { id: 'part_005', sessionID: SESSION_IDS.S2, messageID: 'msg_005', type: 'text', text: 'trigger' },
       });
@@ -435,7 +438,7 @@ for (const schema of SCHEMAS) {
     test('batch: an occupant at the next row id is replaced', async () => {
       const nextId = nextEmbeddingId();
       plantOccupant(nextId);
-      await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable, projectId: PROJECT_IDS.MAIN, batchSize: 1 });
+      await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable, ownership: testOwnership(), batchSize: 1 });
       const row = samsDb.query<{ id: number; session_id: string; message_index: number }, []>(
         'SELECT id, session_id, message_index FROM session_message_embeddings ORDER BY id LIMIT 1'
       ).get()!;
@@ -445,14 +448,14 @@ for (const schema of SCHEMAS) {
 
     test('a deleted row leaves its FTS row behind; the next message never shows its text', async () => {
       // The April 2026 cleanup shape: embeddings rows deleted, FTS rows left.
-      await indexSessionPart({
+      await indexSessionPart({ ownership: testOwnership(), 
         samsDb, sessionDb, embeddingProvider: null, vecAvailable,
         part: { id: 'part_005', sessionID: SESSION_IDS.S2, messageID: 'msg_005', type: 'text', text: 'trigger' },
       });
       const oldId = samsDb.query<{ id: number }, []>('SELECT id FROM session_message_embeddings').get()!.id;
       samsDb.prepare('DELETE FROM session_message_embeddings WHERE id = ?').run(oldId);
 
-      await indexSessionPart({
+      await indexSessionPart({ ownership: testOwnership(), 
         samsDb, sessionDb, embeddingProvider: null, vecAvailable,
         part: { id: 'part_007', sessionID: SESSION_IDS.S2, messageID: 'msg_007', type: 'text', text: 'trigger' },
       });

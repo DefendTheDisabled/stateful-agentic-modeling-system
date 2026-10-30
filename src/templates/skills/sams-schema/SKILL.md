@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-10-16T20:44-05:00 — CP-stm-088 r3: `project_meta` optional key `start_fit` (the session-start fit record).
+Edited by: Partner-Opus 2026-10-26T22:05-05:00 — Build N prompt finalisation: Rating Effects completed for carried and disputed ratings; session-scope sentence and ownership-count example corrected; earlier history is in Git.
 
 ## Purpose
 
@@ -38,10 +38,10 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 | `tags` | TEXT | JSON array (participates in FTS5 search, 3.0× weight) |
 | `triggers` | TEXT | JSON array (activation phrases, 4.0× weight) |
 | `phase_context` | — | Phase matching uses `tags` and `section` against `project_meta.current_phase` |
-| `storage_strength` | REAL | How well-established (cap 5.0) |
-| `retrieval_strength` | REAL | Current accessibility (floor 0.05) |
-| `access_utility_sum` | REAL | Cumulative utility-weighted access score |
-| `negative_feedback_count` | INTEGER | Explicit low-score ratings |
+| `storage_strength` | REAL | Legacy (cap 5.0): this build stops updating it automatically; older builds and `sams_sql` maintenance edits may still change it. Read by the internal `r0f` comparator and diagnostics |
+| `retrieval_strength` | REAL | Legacy constant (inserted 1.0, not updated); a computed retrieval strength exists only in the `r0f` comparator |
+| `access_utility_sum` | REAL | Legacy: this build stops updating it automatically; older builds may still change it |
+| `negative_feedback_count` | INTEGER | Legacy count of ratings below 0.1: this build neither updates it nor uses it in scoring; older builds may still increment it. Ratings have no negative category |
 | `content_hash` | TEXT | SHA-256 for AUDN fast-path dedup |
 | `merge_generation` | INTEGER | Incremented each merge pass (warning at ≥3) |
 | `preserve_until` | TEXT | ISO 8601 — excluded from merge until then |
@@ -57,8 +57,8 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 | Column | Notes |
 |--------|-------|
 | `state_entry_id` | FK → state_entries(id) |
-| `field_changed` | Which field was modified |
-| `old_value` / `new_value` | Before/after values |
+| `field_changed` | Which field was modified. From CP-stm-091 every write records every state field it changes, including the summary and metadata a content edit rewrites and the priority, confidence, status and validity fields set when an entry is superseded or merged. Bookkeeping columns (vectors, embedding status, hashes, token estimates, version, modified_at, counters) are not recorded except by `sams_sql` maintenance edits. Older builds, including windows still running them, can write incomplete history; completeness is per writing build, not the time a config is repointed. |
+| `old_value` / `new_value` | Before/after values as text; NULL is the text `null`, except that maintenance edits record an old NULL as SQL NULL, and a literal `null` in a nullable text field cannot be told from NULL. An entry's first `content` row, with old value NULL, records its creation. All rows of one write share one `created_at`. |
 | `change_reason` | Why the change was made |
 | `actor_type` / `actor_id` / `session_id` | Attribution |
 | `sequence_number` | Per-entry ordering. UNIQUE(state_entry_id, sequence_number) |
@@ -159,7 +159,27 @@ Key-value mirror of the complete resolved `SamsConfig`, regenerated (full-replac
 
 ### `session_message_embeddings` — Session Messages for Search
 
-Metadata for session message chunks. Joins to OpenCode session DB via `session_id` + `message_index`. Companion tables: `vec_session_messages` (vec0), `session_content_fts` (FTS5); both use this table's `id` as their rowid, so join them by `rowid = id`. `session_id` and `message_id` are UNINDEXED in `session_content_fts`: filtering it on them scans the whole FTS table on every query. Indexing progress is in `project_meta`: `session_embedding_cursor` (time) with `session_embedding_cursor_id` (`{"t","id"}`) is the batch cursor, and `session_index_last_run` is the last background run's JSON summary (CP-stm-086). To test whether a row has a vector, read `vec_session_messages_rowids` (sqlite-vec 0.1.9's shadow table, one row per stored vector) by `rowid`: a point lookup on `vec_session_messages` itself reads about 1.5 MB per id.
+Metadata for session message chunks. Joins to OpenCode session DB via `session_id` + `message_index`. Companion tables: `vec_session_messages` (vec0), `session_content_fts` (FTS5); both use this table's `id` as their rowid, so join them by `rowid = id`. `session_id` and `message_id` are UNINDEXED in `session_content_fts`: filtering it on them scans the whole FTS table on every query. Indexing progress is in `project_meta`: `session_embedding_cursor` (time) with `session_embedding_cursor_id` (`{"t","id"}`) is the batch cursor, `session_index_last_run` is the last background run's JSON summary, and `session_index_last_full_run` the last FULL run's (written only by full runs, in the same statement, so a later cleanup-only run cannot replace it; CP-stm-086 B3). `index_tables_recreated` records a startup re-creation of the index tables after a restore (B1); `sams_status` reports all three. Orphan index rows — `session_content_fts` rows, `vec_session_messages` vectors or their `vector_attribution` rows whose id has no `session_message_embeddings` row — are removed once per project by the SAMS script `scripts/cleanup-session-index-orphans.ts --database <absolute sams.db path> [--apply]` (CP-stm-086 B5), run out of process, not through `sams_sql`: report-only by default; `--apply` deletes in transactions of at most 64 rows with a 50 ms busy wait (open windows may stay open), re-tests each row inside its transaction and refuses without sqlite-vec. Run it after a backup, report-only, `--apply`, report-only, under `/sams-calibrated-sqlite-migration`. It removes the measured historical stock; it does not make orphans impossible: when sqlite-vec is unavailable, replacing changed text still leaves the old vector without metadata (on AUTOINCREMENT databases a stray row, not a wrong binding). If a later census shows orphans again, run it again. To test whether a row has a vector, read `vec_session_messages_rowids` (sqlite-vec 0.1.9's shadow table, one row per stored vector) by `rowid`: a point lookup on `vec_session_messages` itself reads about 1.5 MB per id.
+
+### `session_index_directories` — Session Ownership and Source (CP-stm-094 E)
+
+| Column | Notes |
+|--------|-------|
+| `session_id` | PK; one row per indexed session |
+| `directory_key` | Nonnull = this project ADMITTED the session as its own (the certificate): a versioned key of the session's directory (`w1:` Windows, case folded; `p1:` POSIX). NULL = classified but withheld (another directory, another claimant's tenure, unresolved evidence) |
+| `source_key` | The session store (OpenCode database file) whose text the index holds; required when `directory_key` is set. NULL with NULL `directory_key` = untagged legacy, absent from this window's store |
+
+No row = indexed but not yet classified. Session search uses only certified sessions; current/named `session_list` also admits sessions by directory and recorded tenure. Repository id (`session.project_id`) never decides scope. Absence cleanup deletes only rows whose `source_key` is the cleaning store's address. Progress: `project_meta.session_scope_classification` (JSON; `state` `pending|complete|source_unreadable|source_unknown`). Unique data: kept in backups. Untagged legacy rows absent from every contributing store are removed once by `scripts/session-scope-legacy.ts --database <abs sams.db> --store <abs opencode.db> [--store ...] [--apply]`, out of process, under `/sams-calibrated-sqlite-migration`. Never edit certificates through `sams_sql`.
+
+```sql
+-- Own / withheld / source-absent legacy / unclassified counts
+SELECT
+  (SELECT COUNT(*) FROM session_index_directories WHERE directory_key IS NOT NULL) AS own,
+  (SELECT COUNT(*) FROM session_index_directories WHERE directory_key IS NULL AND source_key IS NOT NULL) AS withheld,
+  (SELECT COUNT(*) FROM session_index_directories WHERE directory_key IS NULL AND source_key IS NULL) AS source_absent_legacy,
+  (SELECT COUNT(DISTINCT e.session_id) FROM session_message_embeddings e
+     WHERE NOT EXISTS (SELECT 1 FROM session_index_directories d WHERE d.session_id = e.session_id)) AS unclassified;
+```
 
 ### `coactivation_pairs` — Co-Access Tracking
 
@@ -176,6 +196,8 @@ Metadata for session message chunks. Joins to OpenCode session DB via `session_i
 | `from_entry_id` / `to_entry_id` | Sequential access pair. Composite PK |
 | `count` | Times this transition occurred |
 
+This build does not record transitions automatically; older builds may still add rows. Existing rows are kept for governed diagnostics and research.
+
 ### Other Tables
 
 - `state_nodes` — Graph nodes (Phase 2)
@@ -184,6 +206,8 @@ Metadata for session message chunks. Joins to OpenCode session DB via `session_i
 - `sessions` — Session reference data
 - `validation_findings` — Structured incident tracking
 - `schema_migrations` — Migration tracking
+
+Rows of `validation_findings` whose `finding_id` begins `cp104:` belong to the Search Console loop: read them freely, but record and resolve them only with `sams_finding`, which fixes their severity so no confidence trigger fires.
 
 Search observations: search_observations/search_observation_meta are unique historical search/fetch facts, retained indefinitely with review at 1 GB. search_fetch_routes joins possible recorded main listings in a known root; it proves neither use nor cause. search_cov_state includes retained disable intent; other search_cov_* tables are regenerable word coverage. Search/status never repair them. At project onboarding the owning Principal checks sams_status; needs-build follows /sams-backup-restore's authorized maintenance procedure. This reference grants no write/purge/repair authority; DDL/lifecycle is SPEC §§3.11/3.15 and Appendix A.
 
@@ -220,7 +244,7 @@ Search observations: search_observations/search_observation_meta are unique hist
 
 ### Other Federation Tables
 
-- `projects` — Project registry (path, git remote, entry counts)
+- `projects` — Project registry (path, git remote, entry counts). `active = 1` rows are current path claims, unique per stored path (`idx_projects_active_path`); inactive rows keep their address and links without holding the path. `missing_since` is the first observed unavailability of the current absence episode (UTC; compare with `julianday`). Only unlinked inactive rows are pruned, after 30 days from that clock; routes select `active = 1`.
 - `project_groups` / `project_group_members` — Configurable grouping
 - `registry_project_associations` — Multi-project association for registry entries
 - `registry_cross_refs` — Cross-references between registry entries (`related`, `depends_on`, `blocks`, `spawned_from`, `supersedes`)
@@ -292,7 +316,7 @@ INSERT INTO project_meta (key, value) VALUES (?, ?)
 
 Use `target:'project'`, `mode:'write'`, exact `write_tables:['project_meta']`, a nonblank `reason`, and exact two-element params `['migration_manifest', canonicalJson]`. `canonicalJson` must be the unchanged string emitted by `/state-migration` aggregate `preflight-manifest`; it is a string, at most 1 MiB, and passes the shared closed `MigrationManifestV1` parser/canonicalizer. Do not parse or reserialize it. Alternate SQL casing/spacing, literal keys/JSON, comments, conflict clauses, named/numbered placeholders, extra columns/params/tables, upserts, subqueries, multi-row values, `RETURNING`, federation routing, and noncanonical JSON are not authorized.
 
-The insert runs under `BEGIN IMMEDIATE` only while exact `migration_status` is `not_started` or `in_progress`. Absent → insert plus same-transaction `tool_write_log`; byte-identical canonical retry → typed no-op (`row_count:0`, no new audit); malformed/different existing row → `migration_manifest_conflict`; audit failure rolls back the row. Adopted/opted-out/missing/malformed/other lifecycle values cannot create it through ordinary mode. Read it with ordinary `mode:'read'`; correction of a genuinely wrong row remains human-approved maintenance, not a second ordinary write path.
+The insert runs under `BEGIN IMMEDIATE` only while exact `migration_status` is `not_started` or `in_progress`. Absent → insert plus same-transaction `tool_write_log`; byte-identical canonical retry → typed no-op (`row_count:0`, no new audit); malformed/different existing row → `migration_manifest_conflict`; audit failure rolls back the row. Adopted/opted-out/missing/malformed/other lifecycle values cannot create it through ordinary mode. Read it with ordinary `mode:'read'`; correction of a genuinely wrong row remains maintenance, not a second ordinary write path.
 
 #### Closed ordinary `project_meta` UPDATE grammar
 
@@ -306,7 +330,7 @@ Keywords are case-insensitive and whitespace may vary. Identifiers are unquoted;
 
 ### Maintenance Mode (`sams_sql` `mode:'maintenance'`)
 
-`sams_sql` `mode:'maintenance'` is the state-manager-only privileged path for human-attended recovery/correction — folded into `sams_sql` (no separate tool, no config flag). `sams_sql` itself stays `allow`, so ordinary read/write never prompt; the handler raises `ctx.ask` for the maintenance branch only, under the distinct permission key `sams_sql:maintenance`, which the config hook forces to `ask` (unless the user set an explicit `deny`/`allow`). Approval uses a **session-scoped** pattern (`sams_sql:maintenance:${sessionID}`), so a TUI "Always allow" covers only the calling session; another session re-prompts. It requires `reason`, `write_tables`, and a single `INSERT`/`UPDATE`/`DELETE`; default `max_rows` is 1 (logical rows) and the hard cap is 50. Headless permission prompts are auto-rejected, so this is not an autonomous repair path.
+`sams_sql` `mode:'maintenance'` is the state-manager-only privileged path for recovery/correction — folded into `sams_sql` (no separate tool, no config flag). `sams_sql` itself stays `allow`, so ordinary read/write never prompt; the handler raises `ctx.ask` for the maintenance branch only, under the distinct permission key `sams_sql:maintenance`. SAMS sets no rule for that key, so the user's permission rules and the host default decide: with OpenCode's default and no user rule, maintenance runs without a prompt, including in headless runs. A user `ask` (for the key, or a broader rule such as `*`) restores per-operation approval, scoped by the pattern `sams_sql:maintenance:${sessionID}` so a TUI "Always allow" covers only the calling session; a user `deny` disables maintenance. It requires `reason`, `write_tables`, and a single `INSERT`/`UPDATE`/`DELETE`; default `max_rows` is 1 (logical rows) and the hard cap is 50.
 
 Use governed tools first:
 
@@ -557,7 +581,7 @@ sams_merge refuses sources with a future preserve_until or that are always-loade
 | Constant | Value | Purpose |
 |----------|-------|---------|
 | `DEFAULT_MAX_INJECTION_TOKENS` | 25000 | Advisory held-model/recent-changes default |
-| `INDEX_TOKEN_BUDGET` | 8000 | Separate firm whole-index-section default; resolved 0 turns the index off |
+| `INDEX_TOKEN_BUDGET` | 8000 | Separate firm default for the session-start task block and the ranked index; resolved 0 turns both off |
 | `TIER_1_BUDGET_RATIO` | 0.25 | Legacy public helper value; not used by session-start selection |
 | `PHASE_RESERVED_RATIO` | 0.40 | Legacy fill-helper value; not used by session-start selection |
 | `SUBJECT_DAMPENING_FACTOR` | 0.7 | Legacy fill-helper value; not used by session-start selection |
@@ -590,11 +614,11 @@ sams_merge refuses sources with a future preserve_until or that are always-loade
 | `ACTIVATION_KEYWORD_WINDOW` | 5 | Recent user messages for stimulus |
 | `NOVELTY_GATE_THRESHOLD` | 0.85 | Cosine threshold for redundancy suppression |
 
-### Utility Feedback Effects
+### Rating Effects
 
-| useful_score | storage_strength change |
-|-------------|------------------------|
-| ≥ 0.7 | +0.1 |
-| ≥ 0.4 | +0.05 |
-| ≥ 0.1 | utility credit only |
-| < 0.1 | dampening path, negative_feedback_count++ |
+| useful_score | Effect |
+|-------------|--------|
+| ≥ 0.4 | `retrieval_feedback` row; for the rated entry itself, counts for the session-start rated-useful list (fewer than 30 active project days), endorsement renewal and pin order; co-activation pairing with entries rated useful in the same session within 60 seconds (version-keyed) |
+| < 0.4 | `retrieval_feedback` row only |
+
+An entry that replaced others through `sams_supersede` or `sams_merge` also counts the ratings of 0.4 or above of every entry it replaced, directly or through earlier replacements, at their original times; a write that declared `different_subject: true` (stored as `metadata.subject_continuity = 'different'`) stops this carry at that write. These carried ratings count only for the rated-useful list, not endorsement renewal or pin order, and each only while it is fewer than 30 active project days old and fewer than 15 have passed since the later of the rating's time and the entry's latest renewal: a rating of 0.4 or above on the entry itself, a later-created entry citing it, or an indexed session-text mention after the entry was written. A fetch is not a renewal. While an entry is `disputed`, none of its ratings, own or carried, count at session start; the rows remain. This build updates no `state_entries` column when a rating is recorded; older builds still do.

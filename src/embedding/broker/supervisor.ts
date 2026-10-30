@@ -68,8 +68,9 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { appendGpuIncident, makeGpuIncident, type GpuIncidentExit, type GpuIncidentStep } from './gpu-incidents.js';
 
-import type { ChannelAdapter, RestrictedEndpoint } from './adapter.js';
+import type { BrokerChannelAdapter, BrokerRestrictedEndpoint } from './adapter.js';
 import {
   BUSY_REFUSAL_DRAIN_MS,
   CROSS_GENERATION_FAILURE_WINDOW_MS,
@@ -99,7 +100,7 @@ import {
   admissionDeadlineMs,
   chunkItemsFor,
 } from './constants.js';
-import type { CustodyBackend, SingletonScope, TreeAddress } from './custody-backend.js';
+import type { BrokerCustodyBackend, SingletonScope, TreeAddress } from './custody-backend.js';
 import {
   claimDiagnostics,
   workerExitClassOf,
@@ -123,10 +124,11 @@ import {
   removeGenerationPairIfMatches,
   tokenBytes,
   writeSupervisorExit,
+  machineBootEpochMs,
 } from './failure-record.js';
 import type { AclVerifier, ExitClass, GpuPosture } from './failure-record.js';
 import { FramingError, encodeResponseFrame, writeFrame } from './framing.js';
-import { safeWorkingDirectoryFor } from './launch.js';
+import { safeWorkingDirectoryFor, interpreterProofMatches, type InterpreterProof } from './launch.js';
 import {
   BrokerQueue,
   type SettledParent,
@@ -280,6 +282,8 @@ export interface WorkerHost {
  * that never arrived, which is §13.5.2's *a check that never ran is not a negative result*.
  */
 export type SupervisorDiagnostic =
+  | 'gpu_service_failed'
+  | 'gpu_recovery_wait'
   | 'frame_observed'
   | 'handshake_failed'
   | 'connection_admitted'
@@ -523,7 +527,8 @@ export interface SupervisorConfig {
 }
 
 export interface SupervisorDependencies {
-  readonly channel: ChannelAdapter;
+  readonly gpuIncident?: (exitClass: GpuIncidentExit, step: GpuIncidentStep) => void;
+  readonly channel: BrokerChannelAdapter;
   readonly worker: WorkerHost;
   readonly nowMs: () => number;
   readonly diagnostic?: DiagnosticSink;
@@ -552,7 +557,7 @@ export interface SupervisorDependencies {
 }
 
 export type StartOutcome =
-  | { readonly ok: true; readonly endpoint: string; readonly facts: RestrictedEndpoint['facts'] }
+  | { readonly ok: true; readonly endpoint: string; readonly facts: BrokerRestrictedEndpoint['facts'] }
   /**
    * §9.1 item 9(c)'s **live** supervisor-side fail-closed path. `reason` is local only; a
    * peer never learns it, because on this path there is no endpoint for a peer to reach.
@@ -658,7 +663,7 @@ export class Supervisor {
   private readonly deps: SupervisorDependencies;
   private readonly queue: BrokerQueue;
 
-  private endpointHandle: RestrictedEndpoint | null = null;
+  private endpointHandle: BrokerRestrictedEndpoint | null = null;
 
   /**
    * The generation's `T`. Held for the supervisor's lifetime, and that is correct rather
@@ -726,7 +731,9 @@ export class Supervisor {
    * supervisor keeps serving, on CPU. §4.10's remedy for repeated GPU death is a changed
    * provider, not an outage.
    */
-  private gpuPostureLatched = false;
+  private serviceFailed = false;
+  private gpuLoadAttempts = 0;
+  private pendingGpuExit: GpuIncidentExit = 'crash';
 
   /**
    * §4.10 / §4.11.6 — why this supervisor is not serving, when that outlives the window above.
@@ -1380,7 +1387,7 @@ export class Supervisor {
 
   /** §5: at most one dispatch is in flight to the worker at a time. */
   private async pump(): Promise<void> {
-    if (this.dispatching || this.draining) return;
+    if (this.dispatching || this.draining || this.serviceFailed) return;
     this.dispatching = true;
     try {
       for (;;) {
@@ -1458,7 +1465,7 @@ export class Supervisor {
 
     if (result === 'custody_deadline') {
       this.emit('worker_custody_deadline', null);
-      await this.declareWorkerDead();
+        await this.declareWorkerDead('custody_deadline');
       return 'custody_deadline';
     }
     return result;
@@ -1490,8 +1497,9 @@ export class Supervisor {
    * supervisors. Publishing it after the kill would leave a window in which health still said
    * `ready` about a worker already being terminated.
    */
-  private async declareWorkerDead(): Promise<void> {
-    if (this.reaping) return;
+  private async declareWorkerDead(exitClass: GpuIncidentExit = 'crash'): Promise<void> {
+    if (this.reaping || this.serviceFailed) return;
+    this.pendingGpuExit = exitClass;
     this.reaping = true;
     try {
       await this.reapAndReplace();
@@ -1521,6 +1529,7 @@ export class Supervisor {
     // able to see a supervisor that needs external repair: a `ready` or `starting` peer is
     // one §4.11.4 forbids repairing.
     if (!death.deathVerified) {
+      this.noteGpuFailure('unverified', 'service_failed');
       this.publishUnavailable('worker_death_unverified');
       return;
     }
@@ -1557,7 +1566,12 @@ export class Supervisor {
    * {@link WORKER_REPLACEMENT_BOUND} — three GPU starts where §4.10 allows one.
    */
   private async startReplacement(): Promise<void> {
-    this.decideReplacementPosture();
+    if (this.serviceFailed) return;
+    if (!this.decideReplacementPosture()) {
+      this.noteGpuFailure(this.pendingGpuExit, 'service_failed');
+      return;
+    }
+    this.noteGpuFailure(this.pendingGpuExit, 'retried');
 
     // §4.10's bound, counted here as **attempts**. Until pass 17 this method made exactly one
     // attempt and mapped *every* failure to `failure_bound_reached` — so a single transient
@@ -1569,9 +1583,10 @@ export class Supervisor {
     const bound = this.config.replacementBound ?? WORKER_REPLACEMENT_BOUND;
 
     for (let attempt = 1; attempt <= bound; attempt += 1) {
+      if (this.serviceFailed) return;
       this.emit('worker_replacement_started', null);
       try {
-        await this.deps.worker.ensureStarted();
+        await this.ensureWorkerStarted();
         // Work admitted while the replacement was starting has been sitting in the queue.
         void this.pump();
         return;
@@ -1584,13 +1599,17 @@ export class Supervisor {
         // always throws — the alternative, trusting a classified throw, is an unbounded retry
         // the moment a host does not classify.
         this.emit('worker_start_failed', null);
+        const loadsExhausted = this.isGpu() && this.gpuLoadAttempts >= bound + 1;
+        this.noteGpuFailure('start_failed', attempt === bound || loadsExhausted ? 'service_failed' : 'retried');
+        if (loadsExhausted) break;
       }
     }
 
     // §4.10, repeated worker failure: *"the supervisor stops replacing, publishes the
     // unavailable condition, and exits."* Reached only with the bound exhausted, which is
     // exactly what §4.11.5's `failure_bound_reached` record asserts to the next elector.
-    this.publishUnavailable('failure_bound_reached');
+    if (this.isGpu()) this.failGpuService();
+    else this.publishUnavailable('failure_bound_reached');
   }
 
   /**
@@ -1628,15 +1647,13 @@ export class Supervisor {
    * divergence cannot license anything §4.10 withholds. It is recorded in the evidence rather
    * than left for a reader to discover from the code.
    */
-  private decideReplacementPosture(): void {
+  private decideReplacementPosture(): boolean {
     // The host's live intent, not this supervisor's config: after a latch they differ, and the
     // host is the thing that will actually launch. One reading, from the one owner.
-    if (this.deps.worker.executionProvider() !== 'webgpu') return;
-
-    if ((this.config.gpuPostureAtStart ?? 'blocked') === 'blocked') {
-      this.deps.worker.blockGpuProfile();
-      this.emit('gpu_replacement_refused', null);
-      return;
+    if (!this.isGpu()) return true;
+    if (this.gpuLoadAttempts >= (this.config.replacementBound ?? WORKER_REPLACEMENT_BOUND) + 1) {
+      this.failGpuService();
+      return false;
     }
 
     // Windowed, never cumulative-forever — the same discipline, and the same window, that
@@ -1651,13 +1668,48 @@ export class Supervisor {
     this.gpuDeathsInWindow += 1;
 
     if (this.gpuDeathsInWindow > GPU_REPLACEMENT_RETRY_ALLOWANCE) {
-      this.gpuPostureLatched = true;
-      this.deps.worker.blockGpuProfile();
-      this.emit('gpu_posture_latched', null);
-      return;
+      this.failGpuService();
+      return false;
     }
 
     this.emit('gpu_replacement_retried', null);
+    return true;
+  }
+
+  private isGpu(): boolean { return this.deps.worker.executionProvider() !== 'cpu'; }
+  private noteGpuFailure(exitClass: GpuIncidentExit, step: GpuIncidentStep): void {
+    if (this.isGpu()) this.deps.gpuIncident?.(exitClass, step);
+  }
+  private failGpuService(): void {
+    if (this.serviceFailed) return;
+    this.serviceFailed = true; // before any entrant or observer can start another worker
+    this.deps.worker.blockGpuProfile(); // host's lazy dispatch start is fenced too
+    this.terminalExitClass = 'gpu_context_lost';
+    this.publishUnavailable('gpu_posture');
+    this.emit('gpu_service_failed', null);
+    this.terminalResolve?.();
+    this.terminalResolve = null;
+  }
+  private async ensureWorkerStarted(): Promise<void> {
+    if (this.serviceFailed) throw new Error('GPU service failed');
+    if (this.isGpu()) {
+      const limit = (this.config.replacementBound ?? WORKER_REPLACEMENT_BOUND) + 1;
+      if (this.gpuLoadAttempts >= limit) throw new Error('GPU load bound reached');
+      this.gpuLoadAttempts++;
+    }
+    await this.deps.worker.ensureStarted();
+  }
+  /** Initial start remains ONE attempt. GPU failure then uses ordinary marker teardown. */
+  async startInitialWorker(): Promise<void> {
+    if (this.serviceFailed) throw new Error('GPU service failed');
+    try { await this.ensureWorkerStarted(); }
+    catch (error) {
+      if (this.isGpu()) {
+        this.noteGpuFailure('start_failed', 'service_failed');
+        this.failGpuService();
+      }
+      throw error;
+    }
   }
 
   /**
@@ -1727,8 +1779,7 @@ export class Supervisor {
    * behaviour rather than a new hazard, and §4.10's three-attempt bound still applies there.
    */
   durableExitClass(): ExitClass | null {
-    if (this.terminalExitClass !== null) return this.terminalExitClass;
-    return this.gpuPostureLatched ? 'gpu_context_lost' : null;
+    return this.serviceFailed ? 'gpu_context_lost' : this.terminalExitClass;
   }
 
   /** Resolves once {@link terminalCondition} is set. Never rejects; may never resolve. */
@@ -2130,10 +2181,9 @@ export function resolveStartBinding(
 ): { readonly provider: ExecutionProvider; readonly fellBackToCpu: boolean } {
   // §4.10: *"A second device loss in that window records blocked GPU posture and starts CPU/q8
   // instead."* Instead is a mechanism; the retired refusal was not.
-  const fellBackToCpu = requested === 'webgpu'
-    && posture === 'blocked'
-    && userAuthorizedGpu !== true;
-  return { provider: fellBackToCpu ? 'cpu' : requested, fellBackToCpu };
+  // Posture is a legacy record field, not a device selector. The elector owns
+  // the scheduled wait; neither failures nor old blocked records select CPU.
+  return { provider: requested, fellBackToCpu: false };
 }
 
 export function buildSupervisorArgv(args: SupervisorArguments): string[] {
@@ -2153,8 +2203,10 @@ export function buildSupervisorArgv(args: SupervisorArguments): string[] {
  * `supervisor.ts` importable on a host where that `dlopen` would throw.
  */
 export interface SupervisorPlatform {
-  readonly custody: CustodyBackend;
-  readonly channel: ChannelAdapter;
+  readonly custody: BrokerCustodyBackend;
+  readonly channel: BrokerChannelAdapter;
+  /** The entry's actual executing-script receipt; no supervisor-child probe is permitted. */
+  readonly interpreterProof: InterpreterProof;
   /**
    * §4.9 / §4.11.5's teardown lock. **Required, not optional, and that is the fix.**
    *
@@ -2470,6 +2522,9 @@ export async function runSupervisor(
   options: RunSupervisorOptions = {},
 ): Promise<number> {
   const nowMs = options.nowMs ?? Date.now;
+  if (!interpreterProofMatches(platform.interpreterProof, process.execPath, undefined, args.buildIdentity)) {
+    return EXIT_SUPERVISOR_START_REFUSED;
+  }
 
   // §4.11.1a: a host that cannot form the two-level topology fails closed rather than
   // degrading to partial custody, and it must fail BEFORE an endpoint exists for a client
@@ -2477,6 +2532,10 @@ export async function runSupervisor(
   // discoverable, unrepairable, and holding a model process nothing owns.
   const support = await platform.custody.probeSupport();
   if (!support.ok) return EXIT_SUPERVISOR_START_REFUSED;
+  if (platform.custody.platform === 'linux'
+    && (args.executionProvider !== 'cpu' || !platform.custody.ownsSupervisor(args.endpoint))) {
+    return EXIT_SUPERVISOR_START_REFUSED;
+  }
 
   // The token hex is read here for the TEARDOWN compare-and-remove only; the raw bytes are
   // `Supervisor`'s business and are zeroed there. Reading the record twice is correct rather
@@ -2489,7 +2548,9 @@ export async function runSupervisor(
   // §4.11.1a: the outer tree this supervisor lives in, for the host's membership readback.
   // An explicit option — including `null` — is the documented seam; production derives.
   let outerTree: TreeAddress | null;
-  if (options.outerTree !== undefined) {
+  if (platform.custody.platform === 'linux') {
+    outerTree = null; // exact admitted-owner proof, never a fabricated Job Object address
+  } else if (options.outerTree !== undefined) {
     outerTree = options.outerTree;
   } else {
     const derived = await platform.custody.deriveTreeAddress(args.runtimeDirectory);
@@ -2533,6 +2594,7 @@ export async function runSupervisor(
   // fall back from and no default to disagree with it.
   const requestedProvider: ExecutionProvider = args.executionProvider;
   const generationsRead = readGenerations(args.runtimeDirectory, options.verifyAcl);
+  if (generationsRead.status === 'malformed') return EXIT_SUPERVISOR_START_REFUSED;
   const posture: GpuPosture = generationsRead.status === 'ok'
     ? generationsRead.record.gpuPosture
     : generationsRead.status === 'absent'
@@ -2545,7 +2607,7 @@ export async function runSupervisor(
   // **One variable, for the reason the host-construction comment below states.** `provider` is
   // what was gated AND what is launched; deriving the host's provider separately would let the
   // two disagree in the one direction that matters.
-  const { provider, fellBackToCpu: gpuFallbackToCpu } = resolveStartBinding(
+  const { provider } = resolveStartBinding(
     requestedProvider,
     posture,
     options.userAuthorizedGpu,
@@ -2571,6 +2633,7 @@ export async function runSupervisor(
   // §7.2c's debounced counterpart, assigned at the same point and for the same reason: the
   // supervisor's `connectionsChanged` dependency is read during its own construction.
   let flushDiagnosticsOnCounts: () => void = () => { /* not composed yet */ };
+  let retiredWriter = false;
 
   /**
    * The events worth an fsync at the moment they happen, rather than at the next lifecycle
@@ -2638,7 +2701,7 @@ export async function runSupervisor(
   const TRANSITION_FOR_SUPERVISOR_EVENT: ReadonlyMap<SupervisorDiagnostic, GenerationTransitionReason> = new Map([
     ['worker_custody_deadline', 'custody_deadline'],
     ['gpu_replacement_retried', 'replaced_gpu_retry'],
-    ['gpu_posture_latched', 'replaced_cpu_latch'],
+    ['gpu_service_failed', 'gpu_service_failed'],
   ]);
 
   /**
@@ -2666,6 +2729,7 @@ export async function runSupervisor(
    * offering the elector a way to write one.
    */
   const noteTransition = (reason: GenerationTransitionReason, exitClass?: WorkerExitClass): void => {
+    if (retiredWriter) return;
     writer?.noteTransition({
       generation: writer.snapshot().supervisorGeneration,
       atMs: nowMs(),
@@ -2680,6 +2744,7 @@ export async function runSupervisor(
   // them would change what those arms establish.
   const noteSupervisor: DiagnosticSink = (event, connectionId) => {
     options.diagnostic?.(event, connectionId);
+    if (retiredWriter) return;
     if (!RING_EXCLUDED_SUPERVISOR.has(event)) writer?.note('supervisor', event);
     // Before the flush below, so an event that is both a transition and a flush trigger —
     // `worker_custody_deadline` is both — writes a record that already carries it. After it,
@@ -2691,6 +2756,7 @@ export async function runSupervisor(
   };
   const noteWorker: WorkerHostDiagnosticSink = (event, detail) => {
     options.workerDiagnostic?.(event, detail);
+    if (retiredWriter) return;
     // **`detail` is deliberately dropped here.** It is an open string; `diagnostics.ts`
     // records only closed-vocabulary members, and the facts these details carried
     // (`bytes=`, `requested=`, `bound=`) are first-class fields on the record instead.
@@ -2711,6 +2777,7 @@ export async function runSupervisor(
       // makes "what was gated" and "what was launched" the same fact by construction.
       executionProvider: provider,
       environment: options.workerEnvironment,
+      interpreterProof: platform.interpreterProof,
       readyDeadlineMs: options.readyDeadlineMs,
       replacementBound: options.replacementBound,
     },
@@ -2722,6 +2789,19 @@ export async function runSupervisor(
       diagnostic: noteWorker,
     },
   );
+
+  const recordedGpuWorkers = new Set<string>();
+  const recordGpuFailure = (exitClass: GpuIncidentExit, step: GpuIncidentStep): void => {
+    if (!writer || retiredWriter) return;
+    const facts = host.gpuFailureFacts();
+    if (!facts || (facts.workerGeneration !== null && recordedGpuWorkers.has(facts.workerGeneration))) return;
+    if (facts.workerGeneration !== null) recordedGpuWorkers.add(facts.workerGeneration);
+    appendGpuIncident(args.runtimeDirectory, makeGpuIncident(facts, {
+      at: nowMs(), bootEpochMs: machineBootEpochMs(nowMs()),
+      generationsOpened: writer.snapshot().supervisorGeneration,
+      exitClass: exitClass === 'crash' && facts.exitCode === EXIT_TERMINAL_GUARD ? 'terminal_guard' : exitClass, step,
+    }));
+  };
 
   const supervisor = new Supervisor(
     {
@@ -2758,6 +2838,7 @@ export async function runSupervisor(
       // during the constructor call that produces the `supervisor` the debouncer's write reads
       // back from, so a direct reference would be a use-before-assignment.
       connectionsChanged: () => { flushDiagnosticsOnCounts(); },
+      gpuIncident: recordGpuFailure,
     },
   );
 
@@ -2772,7 +2853,7 @@ export async function runSupervisor(
   currentWorkerExitClass = (): WorkerExitClass => workerExitClassOf(host.lastExitCode(), WORKER_EXIT_CODES);
 
   const writeDiagnosticsRecord = (): void => {
-    if (writer === null) return;
+    if (writer === null || retiredWriter) return;
     const stderr = host.lastStderrCounters();
     writer.observe({
       workerBinding: host.lastReadyBinding(),
@@ -2836,11 +2917,10 @@ export async function runSupervisor(
   // refuse-and-drain branch here any more; see `gpuFallbackToCpu` above for why. The note is
   // emitted before the flush below so it reaches `R/diagnostics` immediately rather than
   // waiting for the next lifecycle event.
-  if (gpuFallbackToCpu) noteSupervisor('gpu_fallback_cpu', null);
   flushDiagnostics();
 
   try {
-    await host.ensureStarted();
+    await supervisor.startInitialWorker();
   } catch {
     // A first generation that cannot reach READY exits **without a marker**: 4.11.5's
     // write-ahead has already counted this generation as opened, and a clean marker here
@@ -2848,9 +2928,13 @@ export async function runSupervisor(
     // `failureCount` untouched and letting the next client elect straight into the same
     // failure. That is precisely 4.11.5's *"indefinite crash -> exit -> restart loop
     // invisible to each individual supervisor."*
-    await supervisor.stop();
-    await host.stop();
-    return EXIT_SUPERVISOR_START_REFUSED;
+    if (provider === 'cpu') {
+      await supervisor.stop();
+      await host.stop();
+      return EXIT_SUPERVISOR_START_REFUSED;
+    }
+    // GPU: serviceFailed fences every start; proceed to the ordinary lease-held
+    // teardown so gpu_context_lost is durably classified instead of markerless.
   }
 
   // §4.10's *"and exits"* reaches this wait through the existing stop seam rather than a
@@ -2949,6 +3033,26 @@ export async function runSupervisor(
   // 2. Release the model allocation. This is §4.9's actual purpose, and it is not a custody
   //    event — a clean worker stop is not a terminated tree.
   await host.stop();
+  // A known fp16 orderly-exit panic is still useful evidence, but an ordered
+  // retirement is NOT a GPU service-failure marker or an availability episode.
+  const retiring = host.gpuFailureFacts();
+  if (retiring?.phase === 'retiring' && retiring.exitCode !== null && retiring.exitCode !== EXIT_WORKER_CLEAN) {
+    recordGpuFailure('crash', 'service_failed');
+  }
+  if (platform.custody.platform === 'linux') {
+    // The ownership certificate is independent of the marker/pair and must be
+    // durable before either. Once retired, only this final diagnostic/marker
+    // sequence under the lease is allowed; asynchronous old callbacks are fenced.
+    if (!platform.custody.retire()) {
+      await lease.release();
+      return EXIT_SUPERVISOR_START_REFUSED;
+    }
+    const ending = supervisor.durableExitClass() ?? 'idle';
+    noteTransition(ending === 'gpu_context_lost' ? 'gpu_service_failed'
+      : ending === 'failure_bound_reached' ? 'failure_bound' : 'idle_retirement');
+    flushDiagnostics();
+    retiredWriter = true;
+  }
   // 3. The marker BEFORE the pair removal. If this process dies between the two, the next
   //    elector reads `idle`, treats the generation as cleanly closed, and clears the stale
   //    pair unconditionally (§4.11.5) — harmless. Reversing the order would leave a window
@@ -2980,7 +3084,8 @@ export async function runSupervisor(
   // `replaced_cpu_latch` when it happened, and that supervisor went on serving, so its END is
   // an ordinary idle retirement and reporting it as the latch would lose that it retired
   // cleanly afterwards.
-  noteTransition(durableClass === 'failure_bound_reached' ? 'failure_bound' : 'idle_retirement');
+  noteTransition(durableClass === 'gpu_context_lost' ? 'gpu_service_failed'
+    : durableClass === 'failure_bound_reached' ? 'failure_bound' : 'idle_retirement');
   // The last flush. `host.stop()` above has already fired `worker_exited`/`worker_stderr`, so
   // this adds the settled counters, the final availability reason and the transition just
   // recorded rather than repeating them — and it is the only flush that runs on the ORDINARY
@@ -3147,4 +3252,3 @@ export async function waitForIdle(
  *
  * Recorded for Rev 38 as a CP-versus-code disagreement rather than resolved silently.
  */
-

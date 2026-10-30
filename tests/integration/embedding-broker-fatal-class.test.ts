@@ -47,10 +47,11 @@ import {
   markFatal,
   type FatalClass,
 } from '../../src/embedding/broker/constants.js';
-import { encodeRequestFrame } from '../../src/embedding/broker/framing.js';
+import { FrameReader, encodeRequestFrame, encodeResponseFrame } from '../../src/embedding/broker/framing.js';
 import { PROTOCOL_VERSION, WORKER_RELEASE_KIND } from '../../src/embedding/broker/protocol.js';
 import { WORKER_PROFILE_FLAG } from '../../src/embedding/broker/execution-profile.js';
-import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
+import { WORKER_MODELS_ROOT_FLAG } from '../../src/embedding/broker/constants.js';
+import { buildCurrentIsolatedChildEnvironment, getCurrentIsolationLayout } from '../isolation/harness.js';
 import {
   foreignShapedError,
   forgedMarkerError,
@@ -265,6 +266,7 @@ interface SpawnCapture {
   readonly exitCode: number;
   readonly stderr: string;
   readonly stdoutBytes: number;
+  readonly stdoutFrames: readonly string[];
 }
 
 /**
@@ -283,7 +285,8 @@ async function spawnWorkerWithFrames(
   frames: readonly Uint8Array[],
   timeoutMs = 30_000,
 ): Promise<SpawnCapture> {
-  const child = Bun.spawn([process.execPath, WORKER_ENTRY, ...scriptArgs], {
+  const child = Bun.spawn([process.execPath, WORKER_ENTRY, ...scriptArgs,
+    WORKER_MODELS_ROOT_FLAG, getCurrentIsolationLayout().xdgCacheHome], {
     cwd: PACKAGE_ROOT,
     env: buildCurrentIsolatedChildEnvironment({ SAMS_DEBUG: '' }),
     stdin: 'pipe',
@@ -293,6 +296,8 @@ async function spawnWorkerWithFrames(
 
   let stderrText = '';
   let stdoutBytes = 0;
+  const stdoutReader = new FrameReader('response');
+  const stdoutFrames: string[] = [];
   const drain = async (
     stream: ReadableStream<Uint8Array>,
     onChunk: (c: Uint8Array) => void,
@@ -305,8 +310,18 @@ async function spawnWorkerWithFrames(
     }
   };
   const decoder = new TextDecoder();
-  const drainOut = drain(child.stdout, (c) => { stdoutBytes += c.byteLength; });
+  const drainOut = drain(child.stdout, (c) => {
+    stdoutBytes += c.byteLength;
+    stdoutReader.push(c);
+    for (const frame of stdoutReader.drain()) {
+      expect(frame.payload?.byteLength ?? 0).toBe(0);
+      stdoutFrames.push(frame.json);
+    }
+  });
   const drainErr = drain(child.stderr, (c) => { stderrText += decoder.decode(c, { stream: true }); });
+  // Observe early drain failures immediately; Promise.all below still rethrows.
+  void drainOut.catch(() => undefined);
+  void drainErr.catch(() => undefined);
 
   for (const f of frames) {
     child.stdin.write(f);
@@ -322,7 +337,7 @@ async function spawnWorkerWithFrames(
     throw new Error(`worker did not exit within ${timeoutMs} ms; stderr=${stderrText.slice(-2000) || '(empty)'}`);
   }
   await Promise.all([drainOut, drainErr]);
-  return { exitCode, stderr: stderrText, stdoutBytes };
+  return { exitCode, stderr: stderrText, stdoutBytes, stdoutFrames };
 }
 
 const VALID_GENERATION = 'a'.repeat(32);
@@ -352,11 +367,14 @@ describe('CP-063 §13.5.1 — the real worker refuses a bad release frame withou
     // a key the peer chose, and the pre-change line wrote it to stderr verbatim — before any
     // handshake, from a process that has not authenticated its supervisor.
     expect(r.exitCode).toBe(EXIT_WORKER_PROTOCOL);
-    expect(r.stderr).toContain('worker: first frame is not the release gate');
+    expect(r.stderr).toContain(process.platform === 'linux'
+      ? 'worker: first frame is not the identity-bound release gate'
+      : 'worker: first frame is not the release gate');
     expect(r.stderr).not.toContain(SENTINEL);
     expect(rawErrorHits(r.stderr)).toEqual([]);
-    // It refuses before the gate opens, so no governed import ran and no frame was written.
-    expect(r.stdoutBytes).toBe(0);
+    // CP-093 §3.5: Linux emits exactly its private guard ACK before reading GO,
+    // never READY/model output. Windows still writes zero bytes before release.
+    await assertOnlyPreludeOutput(r);
   }, 60_000);
 
   test('CONTROL: the stderr line is INVARIANT to the offending key', async () => {
@@ -408,9 +426,19 @@ describe('CP-063 §13.5.1 — the real worker refuses a bad release frame withou
     expect(rawErrorHits(r.stderr)).toEqual([]);
     // `FramingError` sets `name`, so a serialized one would have read `FramingError: ...`.
     expect(r.stderr).not.toContain('FramingError');
-    expect(r.stdoutBytes).toBe(0);
+    await assertOnlyPreludeOutput(r);
   }, 60_000);
 });
+
+async function assertOnlyPreludeOutput(r: SpawnCapture): Promise<void> {
+  if (process.platform !== 'linux') { expect(r.stdoutBytes).toBe(0); return; }
+  const { parseLinuxGuard } = await import('../../src/embedding/broker/linux-bootstrap.js');
+  expect(r.stdoutFrames).toHaveLength(1);
+  const guard = parseLinuxGuard(r.stdoutFrames[0]!);
+  expect(guard?.type).toBe('guarded');
+  expect(r.stdoutBytes).toBe(encodeResponseFrame(r.stdoutFrames[0]!).byteLength);
+  expect(r.stdoutFrames.some(frame => JSON.parse(frame).status === 'ready')).toBe(false);
+}
 
 /* ========================================================================= */
 /* 4. The real supervisor entrypoint — its argv does not reach stderr         */
@@ -500,12 +528,18 @@ describe('CP-063 §13.5.1 — no stderr writer in the two entrypoints serialises
       'supervisor-main.ts', readFileSync(join(BROKER_SRC, 'supervisor-main.ts'), 'utf8'));
 
     expect({ worker: worker.length, supervisor: supervisor.length })
-      .toEqual({ worker: 3, supervisor: 2 });
+      .toEqual({ worker: 4, supervisor: 2 });
 
-    // `die`'s composer, the argv refusal deliberately left in place (see below), and the
-    // entrypoint catch.
+    // `die`'s composer, CP-stm-106's GPU load-phase line, the argv refusal deliberately left in
+    // place (see below), and the entrypoint catch.
+    //
+    // CP-stm-106 G1 audit of the fourth writer (§2.7 "Finding why GPU workers fail"): its only
+    // interpolation is `phase`, typed `'loading' | 'warmup'` (embedding-core.ts onPhase), emitted
+    // only for a non-CPU request and wrapped so it cannot fail a load. It carries no exception
+    // text; the predicate below still checks it.
     expect(worker.map((w) => w.argText)).toEqual([
       '`worker: ${message}\\n`',
+      '`worker: gpu_phase=${phase}\\n`',
       '`worker: ${parsed.reason}\\n`',
       "fatalLine('worker', e)",
     ]);

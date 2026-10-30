@@ -17,10 +17,13 @@ import type {
   EmbeddingProvider,
   SessionContext,
   InjectionPriority,
-  ExecutionBinding,
+  AttributedEmbedding,
+  WriteEmbeddingNote,
+  ContentEditReceipt,
 } from '../types.js';
 import { assertActiveEntryType } from '../types.js';
-import { recordVectorAttribution, deleteVectorAttribution } from '../core/schema.js';
+import { applyContentEdits } from './content-edits.js';
+import { storeVector, getEligibleVectors } from '../embedding/vector-space.js';
 import { embedDocumentAttributed } from './embedding.js';
 import {
   MERGE_COHERENCE_THRESHOLD,
@@ -38,14 +41,25 @@ import {
 } from '../errors.js';
 import { cosineSimilarity } from '../utils/math.js';
 import { normalizeForHashing } from '../injection/anti-feedback.js';
-import { processWritePipeline, computeSHA256, deriveInjectionPriority, validateCompactSummary, compactSummaryRejectionReason, rederiveTier, markVectorWriteFailedPending, chooseCompactSummary, generateCompactSummary } from './pipeline.js';
+import { processWritePipeline, computeSHA256, deriveInjectionPriority, validateCompactSummary, compactSummaryRejectionReason, rederiveTier, pendingEmbeddingNote, chooseCompactSummary, generateCompactSummary } from './pipeline.js';
 import { parseMigrationSource } from './migration-source.js';
-import { resolveTargetProject, openTargetDb, createCrossProjectNotification } from '../core/federation.js';
+import {
+  resolveTargetProject, openTargetDb, createCrossProjectNotification, ownFederationBinding, type OwnBindingFact,
+} from '../core/federation.js';
+
+/** CP-stm-094 A6: a refused optional cross-project notification, reported beside the committed write. */
+function notificationRefusedWarning(fact: OwnBindingFact): string {
+  return 'Cross-project notification not sent (FEDERATION_REGISTRATION_REQUIRED): this window has not confirmed an active federation'
+    + ` registration for this project at this path (${fact === 'unknown' ? 'registration unreadable' : 'no active registration'}).`
+    + ' The entry change itself is committed.';
+}
 import { samsDebug } from '../core/debug.js';
 import { maintainWrittenCoverage, lexicalTextChanged } from './search-coverage-maintenance.js';
 import { requireEntryId } from '../read/tools.js';
 import { findReplacement } from '../core/replacement.js';
 import { readSessionCounter } from '../core/session-clock.js';
+import { readJournalImage, journalTimestamp, journalImageChanges, stampWriteId, RETIREMENT_FIELD_ORDER, type JournalImage } from './history.js';
+
 
 // ─── Row types ────────────────────────────────────────────────
 
@@ -78,8 +92,13 @@ interface EntryRow {
   metadata: string | null;
 }
 
-interface HistorySeqRow {
-  max_seq: number;
+// ─── CP-stm-096 content edits: shared write-path pieces ──────
+
+/** P11: edits whose result equals the stored text. */
+const CONTENT_EDITS_UNCHANGED_WARNING = 'content_edits left the text unchanged';
+/** P10: the audit row records that edits were used; empty for writes without edits. */
+function contentEditsAuditSuffix(receipt: ContentEditReceipt | undefined): string {
+  return receipt ? ` (${receipt.applied} content edits)` : '';
 }
 
 // ─── sams_write ─────────────────────────────────────────────
@@ -155,6 +174,12 @@ export async function writeEntry(
 
   // Auto-notification for cross-project writes
   if (targetProjectId && federationDb && currentProjectId && result.action === 'CREATE') {
+    // CP-stm-094 A6: the sender ID is an own-ID reference. Without a confirmed own registration
+    // the optional notification is refused; the committed write stands and says so.
+    const binding = crossProjectRouting!.isForeignProject ? ownFederationBinding(federationDb) : { allowed: true as const };
+    if (!binding.allowed) {
+      return { ...result, warnings: [...(result.warnings ?? []), notificationRefusedWarning(binding.fact)] };
+    }
     try {
       if (crossProjectRouting!.isForeignProject) createCrossProjectNotification(
         federationDb,
@@ -217,6 +242,10 @@ export async function updateEntry(
   if (input.version === undefined || input.version === null) {
     throw new ValidationError('version is required for optimistic locking', 'version');
   }
+  // CP-stm-096 P3: exactly one text form per call; a form is given when its argument is not undefined.
+  if (input.content_edits !== undefined && input.content !== undefined) {
+    throw new ValidationError('give either content or content_edits, not both', 'content_edits');
+  }
 
   input = { ...input, entry_id: requireEntryId(db, input.entry_id, 'entry_id', input.target_project) };
   // Look up entry
@@ -246,6 +275,18 @@ export async function updateEntry(
     throw new VersionConflictError(input.entry_id, input.version, entry.version);
   }
 
+  const warnings: string[] = [];
+  // CP-stm-096 C3/P4: splice the edits into the text read at the checked version. The in-transaction guard below
+  // refuses the write if that version is no longer current, so the committed predecessor is the text spliced.
+  // Everything after this point reads input.content, exactly as for the same complete text sent whole.
+  let editReceipt: ContentEditReceipt | undefined;
+  if (input.content_edits !== undefined) {
+    const spliced = applyContentEdits(entry.content, input.content_edits, { entryId: input.entry_id, version: entry.version });
+    input = { ...input, content: spliced.text };
+    editReceipt = spliced.receipt;
+    if (spliced.text === entry.content) warnings.push(CONTENT_EDITS_UNCHANGED_WARNING);
+  }
+
   const typeChanged = input.type !== undefined && input.type !== entry.type;
   const sectionChanged = input.section !== undefined && input.section !== entry.section;
   const newType = input.type ?? entry.type;
@@ -257,10 +298,8 @@ export async function updateEntry(
 
   // Determine what fields are being changed
   const fieldsChanged: string[] = [];
-  const warnings: string[] = [];
   const setClauses: string[] = [];
   const params: any[] = [];
-  const historyNewValues: Record<string, any> = {};
 
   // Helper to track field changes
   function trackChange(fieldName: string, newValue: any, oldValue: any, sqlCol?: string) {
@@ -268,7 +307,6 @@ export async function updateEntry(
       fieldsChanged.push(fieldName);
       setClauses.push(`${sqlCol ?? fieldName} = ?`);
       params.push(newValue);
-      historyNewValues[fieldName] = newValue;
     }
   }
 
@@ -283,7 +321,6 @@ export async function updateEntry(
       fieldsChanged.push('tags');
       setClauses.push('tags = ?');
       params.push(newTags);
-      historyNewValues.tags = newTags;
     }
   }
   if (input.triggers !== undefined) {
@@ -292,7 +329,6 @@ export async function updateEntry(
       fieldsChanged.push('triggers');
       setClauses.push('triggers = ?');
       params.push(newTriggers);
-      historyNewValues.triggers = newTriggers;
     }
   }
   trackChange('subject_type', input.subject_type, entry.subject_type);
@@ -323,19 +359,19 @@ export async function updateEntry(
   if (fieldsChanged.length === 0 && input.compact_summary === undefined) {
     // Nothing to change — return current state
     // Note: compact_summary-only updates (CP-026 Phase 2) bypass this guard
+    // CP-stm-096: only edits can have pushed a warning by now, so calls without edits keep CP-060's pinned key set.
     return {
       entry_id: input.entry_id,
       version: entry.version,
       fields_changed: [],
       history_id: 0,
+      ...(warnings.length ? { warnings } : {}),
     };
   }
 
   // If content changed: re-hash, re-embed, handle compact_summary (CP-026)
   let newContentHash: string | null = null;
-  let newEmbedding: Float32Array | null = null;
-  // CP-063 §13.1a (I): carried beside the vector from the one call that produced it.
-  let newEmbeddingBinding: ExecutionBinding | null = null;
+  let produced: AttributedEmbedding = { vector: null, binding: null, attribution: null };
 
   const contentChanged = input.content !== undefined && input.content !== entry.content;
   if (contentChanged) {
@@ -350,9 +386,7 @@ export async function updateEntry(
 
     // Re-embed BEFORE transaction (HM-02-001)
     if (embeddingProvider) {
-      const attributed = await embedDocumentAttributed(embeddingProvider, input.content!);
-      newEmbedding = attributed.vector;
-      newEmbeddingBinding = attributed.binding;
+      produced = await embedDocumentAttributed(embeddingProvider, input.content!);
     }
   }
 
@@ -443,6 +477,9 @@ export async function updateEntry(
     const ftsOld = db.query<{ id: number; title: string | null; content: string; section: string | null; tags: string | null; triggers: string | null }, [number]>(
       `SELECT id, title, content, section, tags, triggers FROM state_entries WHERE id = ?`
     ).get(entry.id)!;
+    // CP-stm-091 C2: the old values come from this read inside the transaction, not from the pre-check read
+    // made before the embedding wait (a REINFORCE can change confidence without bumping version).
+    const before = readJournalImage(db, entry.id)!;
 
     // Temporarily disable FTS5 update trigger to avoid SQLITE_CORRUPT_VTAB
     // (bun:sqlite has known issues with FTS5 content-sync triggers on UPDATE)
@@ -498,94 +535,46 @@ export async function updateEntry(
     ).get(entry.id);
     const newVersion = updatedRow?.version ?? entry.version + 1;
 
-    // Get next sequence number for history
-    const seqRow = db.query<HistorySeqRow, [number]>(
-      `SELECT COALESCE(MAX(sequence_number), 0) as max_seq FROM state_history WHERE state_entry_id = ?`
-    ).get(entry.id);
-    let nextSeq = (seqRow?.max_seq ?? 0) + 1;
-
-    // INSERT state_history records for each changed field
-    // For compact_summary: log the validated/stored value, not raw input (CP-026 edge case — truncation)
-    let historyId = 0;
-    for (const field of fieldsChanged) {
-      const oldVal = (entry as any)[field];
-      // Use the actual stored value for compact_summary (may differ from input due to validation/truncation)
-      const newVal = field === 'compact_summary'
-        ? params[setClauses.findIndex(c => c.startsWith('compact_summary ='))]
-        : Object.prototype.hasOwnProperty.call(historyNewValues, field)
-          ? historyNewValues[field]
-          : (input as any)[field];
-      const result = db.query<{ id: number }, any[]>(
-        `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, old_value, new_value, change_reason, actor_type, actor_id, session_id)
-         VALUES (?, 'WRITE', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
-      ).get(
-        entry.id, nextSeq++, field,
-        typeof oldVal === 'object' ? JSON.stringify(oldVal) : String(oldVal ?? ''),
-        typeof newVal === 'object' ? JSON.stringify(newVal) : String(newVal ?? ''),
-        input.reason ?? null,
-        actorType, actorId, sessionId
-      );
-      if (result && historyId === 0) historyId = result.id;
-    }
+    // CP-stm-091 C2: journal every journaled field whose stored value changed: the requested fields in request
+    // order, then the summary and metadata a content edit rewrites. One timestamp for the whole write.
+    const after = readJournalImage(db, entry.id)!;
+    const at = journalTimestamp(db);
+    const historyIds = journalImageChanges(db, {
+      stateEntryId: entry.id, before, after, at,
+      reason: input.reason ?? null,
+      actorType, actorId, sessionId,
+      order: fieldsChanged,
+    });
+    const historyId = historyIds[0] ?? 0;
+    // fields_changed reports actual stored differences (DP5): the requested fields whose values changed, then
+    // compact_summary whenever the stored summary changed. metadata is journaled but never reported.
+    const differs = (field: string) => before[field as keyof JournalImage] !== after[field as keyof JournalImage];
+    const reportedFields = fieldsChanged.filter(differs);
+    if (!reportedFields.includes('compact_summary') && differs('compact_summary')) reportedFields.push('compact_summary');
 
     // INSERT write_audit_log
     db.run(
       `INSERT INTO write_audit_log (action, target_state_entry_id, decision_reason, actor_type, actor_id, session_id, processing_tier)
        VALUES ('UPDATE', ?, ?, ?, ?, ?, 'rule_based')`,
-      [entry.id, `Updated fields: ${fieldsChanged.join(', ')}`, actorType, actorId, sessionId]
+      [entry.id, `Updated fields: ${reportedFields.join(', ')}${contentEditsAuditSuffix(editReceipt)}`, actorType, actorId, sessionId]
     );
 
-    // Update vec_state_entries and embedding_status if content changed
+    let embeddingNote: WriteEmbeddingNote | undefined;
+    // The primary update, history and FTS are outside the vector store's savepoint.
     if (contentChanged) {
-      // CP-stm-080 Part C: 'complete' is recorded only once the vector INSERT has actually
-      // succeeded. A caught vector-write failure (vec0 unavailable, or the INSERT rejected
-      // after the DELETE already removed the old vector) takes the same retry path as a failed
-      // re-embedding below — pending, attribution dropped, warned — never a false 'complete'.
-      // Attribution is NOT a vector-write signal: recordVectorAttribution never throws.
-      let vectorWritten = false;
-      let vectorWriteError: string | null = null;
-      if (newEmbedding) {
-        try {
-          // Delete old, insert new
-          db.run(`DELETE FROM vec_state_entries WHERE rowid = ?`, [entry.id]);
-          db.run(`INSERT INTO vec_state_entries (rowid, content_embedding) VALUES (?, ?)`, [entry.id, newEmbedding]);
-          vectorWritten = true;
-          // CP-063 §13.1a (I): scalar path. INSERT OR REPLACE on the composite key, so this
-          // rowid's previous attribution is overwritten rather than inherited.
-          recordVectorAttribution(db, 'vec_state_entries', entry.id, newEmbeddingBinding, 'scalar');
-        } catch (err) {
-          // vec0 may not be available, or vec0 rejected the INSERT
-          vectorWriteError = err instanceof Error ? err.message : String(err);
-        }
-      }
-      if (vectorWritten) {
-        // The unknown-binding case needs its own removal: the vector was REPLACED but nothing
-        // was written above, so a row surviving from the previous vector would now describe a
-        // vector that no longer exists — and be read as if it described this one.
-        if (newEmbeddingBinding === null) {
-          deleteVectorAttribution(db, 'vec_state_entries', entry.id);
-        }
-        db.run("UPDATE state_entries SET embedding_status = 'complete' WHERE id = ?", [entry.id]);
-      } else {
-        // Re-embedding or the vector write failed — remove stale vec entry to avoid mismatched search results
-        try {
-          db.run(`DELETE FROM vec_state_entries WHERE rowid = ?`, [entry.id]);
-        } catch {
-          // vec0 may not be available
-        }
-        // CP-063 §13.1a (I): the vector is gone, so its attribution goes with it. Left behind,
-        // it would be inherited by whatever vector the backfill later writes at this rowid.
-        deleteVectorAttribution(db, 'vec_state_entries', entry.id);
+      const stored = produced.vector ? storeVector(db, {
+        table: 'vec_state_entries', rowid: entry.id, sourceText: input.content!, vector: produced.vector,
+        attribution: produced.attribution, path: 'scalar', replace: true,
+        mode: embeddingProvider?.embeddingMode ?? 'gpu', dimensions: embeddingProvider?.dimensions,
+        modelId: embeddingProvider?.modelId,
+      }) : undefined;
+      if (!stored || (!stored.stored && stored.reason !== 'source_changed' && stored.reason !== 'row_gone')) {
+        // Content already invalidated provenance. A missing vec0 extension may prevent the
+        // physical deletion; the pending row still cannot contribute a stale meaning signal.
+        try { db.run('DELETE FROM vec_state_entries WHERE rowid = ?', [entry.id]); } catch { /* best effort */ }
         db.run("UPDATE state_entries SET embedding_status = 'pending' WHERE id = ?", [entry.id]);
-        if (newEmbedding) {
-          samsDebug.warn('write', 'Vector write failed — entry queued for backfill', {
-            entryId: input.entry_id,
-            error: vectorWriteError,
-          });
-        } else {
-          samsDebug.warn('write', 'Re-embedding failed — entry queued for backfill', { entryId: input.entry_id });
-        }
       }
+      embeddingNote = pendingEmbeddingNote(db, embeddingProvider, stored, produced);
     }
 
     // CP-stm-087 S04: only when THIS update's persisted five-field text actually changed (never because the row
@@ -597,7 +586,7 @@ export async function updateEntry(
 
     db.exec('COMMIT');
 
-    samsDebug.info('write', 'sams_update executed', { entryId: input.entry_id, version: newVersion, fieldsChanged });
+    samsDebug.info('write', 'sams_update executed', { entryId: input.entry_id, version: newVersion, fieldsChanged: reportedFields });
 
     // Cross-project notification parity (CP-028.11)
     if (targetProjectId && federationDb) {
@@ -608,7 +597,12 @@ export async function updateEntry(
           `SELECT value FROM project_meta WHERE key = 'project_uuid'`
         ).get();
         currentProjectId = currentProjectRow?.value;
-        if (currentProjectId && targetProjectId !== currentProjectId) {
+        const binding = currentProjectId && targetProjectId !== currentProjectId
+          ? ownFederationBinding(federationDb) : { allowed: true as const };
+        if (!binding.allowed) {
+          // CP-stm-094 A6: refused optional notification; the committed update stands.
+          warnings.push(notificationRefusedWarning(binding.fact));
+        } else if (currentProjectId && targetProjectId !== currentProjectId) {
           createCrossProjectNotification(
             federationDb,
             currentProjectId,
@@ -633,9 +627,14 @@ export async function updateEntry(
     return {
       entry_id: input.entry_id,
       version: newVersion,
-      fields_changed: fieldsChanged,
+      fields_changed: reportedFields,
       history_id: historyId,
       warnings: warnings.length > 0 ? warnings : undefined,
+      // CP-stm-106 G2 (Principal's ruling): the pending-embedding note precedes the edit receipt, so CP-096's
+      // receipt stays the LAST key of the output.
+      ...(embeddingNote ? { embedding: embeddingNote } : {}),
+      // CP-stm-096 P9: the receipt only when edits changed the stored body.
+      ...(editReceipt && contentChanged ? { content_edits: editReceipt } : {}),
     };
   } catch (err) {
     db.exec('ROLLBACK');
@@ -664,6 +663,13 @@ function decodeSupersedeArray(value: string | null, field: 'tags' | 'triggers'):
  * @param federationDb Optional federation DB for cross-project resolution
  * @param currentProjectId Current project ID for provenance metadata
  */
+/** CP-stm-090 B-D (Q17): `different_subject`, when supplied, must be a boolean; checked before any read or write. */
+function requireSubjectFlag(value: unknown): void {
+  if (value !== undefined && typeof value !== 'boolean') {
+    throw new ValidationError('different_subject must be true or false when supplied', 'different_subject');
+  }
+}
+
 export async function supersedeEntry(
   db: Database,
   input: SupersedeInput,
@@ -672,6 +678,7 @@ export async function supersedeEntry(
   federationDb?: Database | null,
   currentProjectId?: string,
 ): Promise<SupersedeOutput> {
+  requireSubjectFlag((input as { different_subject?: unknown }).different_subject);
   let targetProjectId: string | undefined;
   // Cross-project resolution (§8.5, CP-017)
   if (input.target_project) {
@@ -688,8 +695,17 @@ export async function supersedeEntry(
   const isForeignProject = targetProjectId !== undefined && targetProjectId !== currentProjectId;
   // Validate required fields
   if (!input.entry_id) throw new ValidationError('entry_id is required', 'entry_id');
-  if (!input.new_content || input.new_content.trim().length === 0) {
+  // CP-stm-096 P3: exactly one text form; a form is given when its argument is not undefined (an empty
+  // new_content beside content_edits is still two forms).
+  if (input.new_content !== undefined && input.content_edits !== undefined) {
+    throw new ValidationError('give either new_content or content_edits, not both', 'content_edits');
+  }
+  if (input.content_edits === undefined && (!input.new_content || input.new_content.trim().length === 0)) {
     throw new ValidationError('new_content is required and must be non-empty', 'new_content');
+  }
+  // CP-stm-096 P6: an edit's meaning depends on the text it was composed against.
+  if (input.content_edits !== undefined && input.version === undefined) {
+    throw new ValidationError('content_edits needs version: the version of the entry you read', 'version');
   }
   if (!input.reason) throw new ValidationError('reason is required', 'reason');
 
@@ -715,11 +731,28 @@ export async function supersedeEntry(
     throw new EntrySupersededError(oldEntry.entry_id, replacement?.entry_id ?? null, replacement?.via ?? null);
   }
 
+  // CP-stm-096 P6: with `version`, the supersede is refused if the entry changed since the caller read it.
+  if (input.version !== undefined && oldEntry.version !== input.version) {
+    throw new VersionConflictError(input.entry_id, input.version, oldEntry.version);
+  }
+  // CP-stm-096 C4/P4: the successor's text, given whole or spliced from the text read at the checked version.
+  const contentWarnings: string[] = [];
+  let editReceipt: ContentEditReceipt | undefined;
+  let newContent: string;
+  if (input.content_edits !== undefined) {
+    const spliced = applyContentEdits(oldEntry.content, input.content_edits, { entryId: input.entry_id, version: oldEntry.version });
+    newContent = spliced.text;
+    editReceipt = spliced.receipt;
+    if (spliced.text === oldEntry.content) contentWarnings.push(CONTENT_EDITS_UNCHANGED_WARNING);
+  } else {
+    newContent = input.new_content!;
+  }
+
   // Inherit fields from old entry
   const newType = input.type ?? oldEntry.type;
   assertActiveEntryType(newType);
   const section = input.section ?? oldEntry.section;
-  const title = input.title ?? oldEntry.title ?? deriveTitle(input.new_content);
+  const title = input.title ?? oldEntry.title ?? deriveTitle(newContent);
   const tags = input.tags !== undefined ? JSON.stringify(input.tags) : oldEntry.tags;
   const triggers = input.triggers !== undefined ? JSON.stringify(input.triggers) : oldEntry.triggers;
   // These selected values also feed the result. Validate now, not after COMMIT/notification.
@@ -752,35 +785,37 @@ export async function supersedeEntry(
   const sourceSessionIndex = sessionContext?.session_index ?? null;
 
   // Compute new content hash and embedding BEFORE transaction (HM-02-001)
-  const normalized = normalizeForHashing(input.new_content);
+  const normalized = normalizeForHashing(newContent);
   const contentHash = await computeSHA256(normalized);
-  const estimatedTokens = Math.ceil(input.new_content.length / 4);
+  const estimatedTokens = Math.ceil(newContent.length / 4);
 
   // CP-026: Re-evaluate passthrough threshold for new content
-  const summary = chooseCompactSummary(input.new_content, input.compact_summary);
+  const summary = chooseCompactSummary(newContent, input.compact_summary);
   const compactSummary = summary.summary;
   const summarySource = summary.source;
 
-  let newEmbedding: Float32Array | null = null;
-  // CP-063 §13.1a (I): carried beside the vector from the one call that produced it.
-  let newEmbeddingBinding: ExecutionBinding | null = null;
+  let produced: AttributedEmbedding = { vector: null, binding: null, attribution: null };
   if (embeddingProvider) {
-    const attributed = await embedDocumentAttributed(embeddingProvider, input.new_content);
-    newEmbedding = attributed.vector;
-    newEmbeddingBinding = attributed.binding;
+    produced = await embedDocumentAttributed(embeddingProvider, newContent);
   }
 
   const now = new Date().toISOString().replace(/\.\d{3}Z$/, '');
 
   let newEntryId: string;
+  let embeddingNote: WriteEmbeddingNote | undefined;
   db.exec('BEGIN IMMEDIATE');
   try {
     const sessionIndex = isForeignProject ? readSessionCounter(db) : sourceSessionIndex;
+    // CP-stm-091 C3: the retired entry's journaled fields, read inside the transaction before and after its retirement.
+    const oldBefore = readJournalImage(db, oldEntry.id);
     // (1) Update old entry: invalidate, archive, supersede, halve confidence
     // CP-stm-089 G1: only while it is still current. A concurrent call that retired it first is refused here, before
     // the successor insert, so the rollback leaves no successor, counter, history, audit, lineage or coverage change.
     // RETURNING counts only this statement's rows; bun:sqlite's `changes` also counts trigger-made writes.
-    const invalidated = db.query<{ id: number }, [number, number]>(
+    // CP-stm-096 P6: with `version`, only while the entry is still at that version. The guard binds the text (a
+    // REINFORCE's confidence change does not bump the version and is not detected).
+    const versionGuard = input.version !== undefined ? ' AND version = ?' : '';
+    const invalidated = db.query<{ id: number }, number[]>(
       `UPDATE state_entries
        SET invalid_at = datetime('now'),
            expired_at = datetime('now'),
@@ -788,13 +823,21 @@ export async function supersedeEntry(
            epistemic_status = 'superseded',
            confidence = confidence * ?,
            confidence_source = 'bayesian'
-       WHERE id = ? AND invalid_at IS NULL
+       WHERE id = ? AND invalid_at IS NULL${versionGuard}
        RETURNING id`
-    ).all(CONFIDENCE_CONTRADICTION_FACTOR, oldEntry.id);
+    ).all(...[CONFIDENCE_CONTRADICTION_FACTOR, oldEntry.id, ...(input.version !== undefined ? [input.version] : [])]);
     if (invalidated.length !== 1) {
-      const replacement = findReplacement(db, oldEntry.id).immediate;
-      throw new EntrySupersededError(oldEntry.entry_id, replacement?.entry_id ?? null, replacement?.via ?? null);
+      // Currency first: a retired entry is ENTRY_SUPERSEDED; a current entry at another version is VERSION_CONFLICT.
+      const current = db.query<{ invalid_at: string | null; version: number }, [number]>(
+        `SELECT invalid_at, version FROM state_entries WHERE id = ?`
+      ).get(oldEntry.id);
+      if (!current || current.invalid_at !== null || input.version === undefined) {
+        const replacement = findReplacement(db, oldEntry.id).immediate;
+        throw new EntrySupersededError(oldEntry.entry_id, replacement?.entry_id ?? null, replacement?.via ?? null);
+      }
+      throw new VersionConflictError(input.entry_id, input.version, current.version);
     }
+    const oldAfter = readJournalImage(db, oldEntry.id)!;
 
     // (2) Generate new entry_id
     const seqRow = db.query<{ value: string }, []>(
@@ -818,6 +861,8 @@ export async function supersedeEntry(
       compact_summary_source: summarySource,
       supersession_source: input.entry_id,
     };
+    // CP-stm-090 B-D: the successor answers a different topic or question; its predecessors' ratings stop here.
+    if (input.different_subject === true) metadata.subject_continuity = 'different';
     // Resolved routing alone supplies provenance, including an explicit self-target.
     if (targetProjectId !== undefined) {
       if (currentProjectId) metadata.source_project_id = currentProjectId;
@@ -827,7 +872,7 @@ export async function supersedeEntry(
     }
 
     // Determine embedding_status for the new entry
-    const newEmbeddingStatus = newEmbedding ? 'complete' : 'pending';
+    const newEmbeddingStatus = 'pending';
 
     // (2) Insert new entry with supersedes_id
     const insertResult = db.query<{ id: number }, any[]>(
@@ -855,7 +900,7 @@ export async function supersedeEntry(
         ?, ?, ?
       ) RETURNING id`
     ).get(
-      newEntryId, newType, section, title, input.new_content, compactSummary, estimatedTokens,
+      newEntryId, newType, section, title, newContent, compactSummary, estimatedTokens,
       validAt, executorSessionId, sessionId,
       actorType, actorId, subjectType, subjectId,
       epistemicStatus, tier.foundational, confidence, confidenceSource,
@@ -874,22 +919,23 @@ export async function supersedeEntry(
       [newId, oldEntry.id, sessionId]
     );
 
-    // (4) Record state_history for old entry (supersession)
-    const oldSeqRow = db.query<HistorySeqRow, [number]>(
-      `SELECT COALESCE(MAX(sequence_number), 0) as max_seq FROM state_history WHERE state_entry_id = ?`
-    ).get(oldEntry.id);
-    db.run(
-      `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, old_value, new_value, change_reason, actor_type, actor_id, session_id)
-       VALUES (?, 'WRITE', ?, 'epistemic_status', ?, 'superseded', ?, ?, ?, ?)`,
-      [oldEntry.id, (oldSeqRow?.max_seq ?? 0) + 1, oldEntry.epistemic_status, input.reason, actorType, actorId, sessionId]
-    );
+    // (4) Record state_history for the old entry: every field its retirement changed (CP-stm-091 C3). One
+    // timestamp, taken after the successor INSERT, binds these rows and the successor's creation row.
+    const at = journalTimestamp(db);
+    journalImageChanges(db, {
+      stateEntryId: oldEntry.id, before: oldBefore!, after: oldAfter, at,
+      reason: field => field === 'epistemic_status' ? input.reason : `superseded by ${newEntryId}`,
+      actorType, actorId, sessionId,
+      order: RETIREMENT_FIELD_ORDER,
+    });
 
-    // Record state_history for new entry
-    db.run(
-      `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, new_value, actor_type, actor_id, session_id)
-       VALUES (?, 'WRITE', 1, 'content', ?, ?, ?, ?)`,
-      [newId, input.new_content, actorType, actorId, sessionId]
+    // Record state_history for new entry; CP-stm-104: the creation row is its own write.
+    const creationRow = db.run(
+      `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, new_value, actor_type, actor_id, session_id, created_at)
+       VALUES (?, 'WRITE', 1, 'content', ?, ?, ?, ?, ?)`,
+      [newId, newContent, actorType, actorId, sessionId, at]
     );
+    stampWriteId(db, [creationRow.lastInsertRowid]);
 
     // (4) Audit log entries for both operations
     db.run(
@@ -900,22 +946,18 @@ export async function supersedeEntry(
     db.run(
       `INSERT INTO write_audit_log (action, target_state_entry_id, decision_reason, actor_type, actor_id, session_id, processing_tier)
        VALUES ('CREATE', ?, ?, ?, ?, ?, 'rule_based')`,
-      [newId, `Supersession replacement for ${input.entry_id}`, actorType, actorId, sessionId]
+      [newId, `Supersession replacement for ${input.entry_id}${contentEditsAuditSuffix(editReceipt)}`, actorType, actorId, sessionId]
     );
 
-    // Insert embedding for new entry if available
-    if (newEmbedding) {
-      try {
-        db.run(`INSERT INTO vec_state_entries (rowid, content_embedding) VALUES (?, ?)`, [newId, newEmbedding]);
-        // CP-063 §13.1a (I): scalar path. `newId` is a freshly allocated entry id, so there is
-        // no prior attribution at this rowid to displace.
-        recordVectorAttribution(db, 'vec_state_entries', newId, newEmbeddingBinding, 'scalar');
-      } catch (err) {
-        // vec0 not available, or vec0 rejected the INSERT. CP-stm-080 Part C: the row was
-        // inserted claiming 'complete', but it has no vector — queue it for backfill instead.
-        markVectorWriteFailedPending(db, newId, newEntryId, err);
-      }
+    const stored = produced.vector ? storeVector(db, {
+      table: 'vec_state_entries', rowid: newId, sourceText: newContent, vector: produced.vector,
+      attribution: produced.attribution, path: 'scalar', mode: embeddingProvider?.embeddingMode ?? 'gpu',
+      dimensions: embeddingProvider?.dimensions, modelId: embeddingProvider?.modelId,
+    }) : undefined;
+    if (stored && !stored.stored && stored.reason !== 'source_changed' && stored.reason !== 'row_gone') {
+      db.run("UPDATE state_entries SET embedding_status='pending' WHERE id=?", [newId]);
     }
+    embeddingNote = pendingEmbeddingNote(db, embeddingProvider, stored, produced);
 
     // CP-stm-087 S08: the successor row joins the word-coverage store (the predecessor's validity change needs no posting work).
     maintainWrittenCoverage(db, [newId]);
@@ -933,7 +975,13 @@ export async function supersedeEntry(
   samsDebug.info('write', 'sams_supersede executed', { oldEntryId: input.entry_id, newEntryId, reason: input.reason?.substring(0, 80) });
 
   // Cross-project notification parity (CP-028.11)
-  if (targetProjectId && federationDb && currentProjectId) {
+  // CP-stm-094 A6: refused (no confirmed own registration) → warning; the replacement stands.
+  let notificationWarning: string | null = null;
+  if (targetProjectId && federationDb && currentProjectId && isForeignProject) {
+    const binding = ownFederationBinding(federationDb);
+    if (!binding.allowed) notificationWarning = notificationRefusedWarning(binding.fact);
+  }
+  if (targetProjectId && federationDb && currentProjectId && !notificationWarning) {
     try {
       if (isForeignProject) createCrossProjectNotification(
         federationDb,
@@ -980,7 +1028,16 @@ export async function supersedeEntry(
       preserve_until: { value: preserveUntil, source: input.preserve_until !== undefined ? 'explicit' : 'inherited' },
     },
     compact_summary_status: summary.status,
-    warnings: summary.warnings,
+    // CP-stm-090 B-D: reported only when the caller supplied the declaration, so the default output keeps its shape.
+    ...(input.different_subject === undefined ? {} : { subject_continues: input.different_subject !== true }),
+    // CP-stm-096: the unchanged-text warning joins the summary warnings; CP-stm-094 A: so does a refused
+    // optional notification. Undefined when all are empty.
+    warnings: contentWarnings.length + (summary.warnings?.length ?? 0) + (notificationWarning ? 1 : 0) > 0
+      ? [...contentWarnings, ...(summary.warnings ?? []), ...(notificationWarning ? [notificationWarning] : [])]
+      : undefined,
+    // CP-stm-106 G2 (Principal's ruling): the pending-embedding note precedes CP-096's receipt, which stays last.
+    ...(embeddingNote ? { embedding: embeddingNote } : {}),
+    ...(editReceipt ? { content_edits: editReceipt } : {}),
   };
 }
 
@@ -1003,6 +1060,7 @@ export async function mergeEntries(
   embeddingProvider: EmbeddingProvider | null,
   sessionContext?: SessionContext,
 ): Promise<MergeOutput> {
+  requireSubjectFlag((input as { different_subject?: unknown }).different_subject);
   // Validate required fields
   if (!input.content || input.content.trim().length === 0) {
     throw new ValidationError('content is required and must be non-empty', 'content');
@@ -1065,31 +1123,16 @@ export async function mergeEntries(
   const lowPairs: { entry_a: string; entry_b: string; similarity: number }[] = [];
 
   // Get embeddings for all source entries
-  const sourceEmbeddings: Map<number, Float32Array> = new Map();
-  let hasAllEmbeddings = true;
-  for (const entry of sourceEntries) {
-    try {
-      const embRow = db.query<{ content_embedding: any }, [number]>(
-        `SELECT content_embedding FROM vec_state_entries WHERE rowid = ?`
-      ).get(entry.id);
-      if (embRow?.content_embedding) {
-        const emb = embRow.content_embedding instanceof Uint8Array
-          ? new Float32Array(embRow.content_embedding.buffer)
-          : embRow.content_embedding instanceof Float32Array
-            ? embRow.content_embedding
-            : null;
-        if (emb) {
-          sourceEmbeddings.set(entry.id, emb);
-        } else {
-          hasAllEmbeddings = false;
-        }
-      } else {
-        hasAllEmbeddings = false;
-      }
-    } catch {
-      hasAllEmbeddings = false;
-    }
-  }
+  let fetchedEmbeddings = new Map<number, Float32Array>();
+  try { fetchedEmbeddings = getEligibleVectors(db, 'vec_state_entries', sourceEntries.map(entry => entry.id),
+    undefined, embeddingProvider?.embeddingMode ?? 'gpu'); }
+  catch { /* optional coherence evidence; do not turn its read failure into a blocked merge */ }
+  // Preserve caller order in low_pairs; the batched physical SELECT returns rowid order.
+  const sourceEmbeddings = new Map(sourceEntries.flatMap(entry => {
+    const vector = fetchedEmbeddings.get(entry.id);
+    return vector ? [[entry.id, vector] as const] : [];
+  }));
+  const hasAllEmbeddings = sourceEntries.every(entry => sourceEmbeddings.has(entry.id));
 
   if (sourceEmbeddings.size >= 2) {
     // Check pairwise cosine similarity
@@ -1177,13 +1220,9 @@ export async function mergeEntries(
   const compactSummary = summary.summary;
   const summarySource = summary.source;
 
-  let newEmbedding: Float32Array | null = null;
-  // CP-063 §13.1a (I): carried beside the vector from the one call that produced it.
-  let newEmbeddingBinding: ExecutionBinding | null = null;
+  let produced: AttributedEmbedding = { vector: null, binding: null, attribution: null };
   if (embeddingProvider) {
-    const attributed = await embedDocumentAttributed(embeddingProvider, input.content);
-    newEmbedding = attributed.vector;
-    newEmbeddingBinding = attributed.binding;
+    produced = await embedDocumentAttributed(embeddingProvider, input.content);
   }
 
   // Build metadata
@@ -1192,10 +1231,12 @@ export async function mergeEntries(
     merge_sources: sourceEntries.map(entry => entry.entry_id),
     merge_generation: mergeGeneration,
   };
+  // CP-stm-090 B-D: the merged entry answers a different topic or question; the sources' ratings stop here.
+  if (input.different_subject === true) metadata.subject_continuity = 'different';
   if (!hasAllEmbeddings) metadata.coherence_check = 'skipped_no_embeddings';
 
   // Determine embedding_status for the merged entry
-  const mergedEmbeddingStatus = newEmbedding ? 'complete' : 'pending';
+  const mergedEmbeddingStatus = 'pending';
 
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -1264,8 +1305,11 @@ export async function mergeEntries(
     // (2) Invalidate source entries and (3) create lineage records
     const lineageIds: number[] = [];
     const invalidatedEntries: string[] = [];
+    // CP-stm-091 C3: each source's journaled fields before and after its retirement, journaled after the loop.
+    const retiredImages: Array<{ id: number; before: JournalImage; after: JournalImage }> = [];
 
     for (const source of sourceEntries) {
+      const sourceBefore = readJournalImage(db, source.id);
       // Invalidate source
       // CP-stm-089 G2: only while the source is still current; a source retired by a concurrent call refuses the merge.
       const invalidated = db.query<{ id: number }, [number]>(
@@ -1280,6 +1324,7 @@ export async function mergeEntries(
       if (invalidated.length !== 1) {
         throw new ValidationError(`Entry already invalidated: ${source.entry_id}`, 'source_entry_ids');
       }
+      retiredImages.push({ id: source.id, before: sourceBefore!, after: readJournalImage(db, source.id)! });
       invalidatedEntries.push(source.entry_id);
 
       // Create lineage record
@@ -1304,26 +1349,34 @@ export async function mergeEntries(
       [newId, `Merged from ${sourceEntries.map(entry => entry.entry_id).join(', ')}`, actorType, actorId, sessionId]
     );
 
-    // State history for new entry
-    db.run(
-      `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, new_value, actor_type, actor_id, session_id)
-       VALUES (?, 'WRITE', 1, 'content', ?, ?, ?, ?)`,
-      [newId, input.content, actorType, actorId, sessionId]
-    );
-
-    // Insert embedding for new entry if available
-    if (newEmbedding) {
-      try {
-        db.run(`INSERT INTO vec_state_entries (rowid, content_embedding) VALUES (?, ?)`, [newId, newEmbedding]);
-        // CP-063 §13.1a (I): scalar path. `newId` is a freshly allocated entry id, so there is
-        // no prior attribution at this rowid to displace.
-        recordVectorAttribution(db, 'vec_state_entries', newId, newEmbeddingBinding, 'scalar');
-      } catch (err) {
-        // vec0 not available, or vec0 rejected the INSERT. CP-stm-080 Part C: the row was
-        // inserted claiming 'complete', but it has no vector — queue it for backfill instead.
-        markVectorWriteFailedPending(db, newId, newEntryId, err);
-      }
+    // State history: every field each source's retirement changed (CP-stm-091 C3), then the merged entry's
+    // creation row, all with one timestamp taken after the merged INSERT and every source retirement.
+    const at = journalTimestamp(db);
+    for (const retired of retiredImages) {
+      journalImageChanges(db, {
+        stateEntryId: retired.id, before: retired.before, after: retired.after, at,
+        reason: `merged into ${newEntryId}`,
+        actorType, actorId, sessionId,
+        order: RETIREMENT_FIELD_ORDER,
+      });
     }
+    const creationRow = db.run(
+      `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, new_value, actor_type, actor_id, session_id, created_at)
+       VALUES (?, 'WRITE', 1, 'content', ?, ?, ?, ?, ?)`,
+      [newId, input.content, actorType, actorId, sessionId, at]
+    );
+    // CP-stm-104: the creation row is its own write.
+    stampWriteId(db, [creationRow.lastInsertRowid]);
+
+    const stored = produced.vector ? storeVector(db, {
+      table: 'vec_state_entries', rowid: newId, sourceText: input.content, vector: produced.vector,
+      attribution: produced.attribution, path: 'scalar', mode: embeddingProvider?.embeddingMode ?? 'gpu',
+      dimensions: embeddingProvider?.dimensions, modelId: embeddingProvider?.modelId,
+    }) : undefined;
+    if (stored && !stored.stored && stored.reason !== 'source_changed' && stored.reason !== 'row_gone') {
+      db.run("UPDATE state_entries SET embedding_status='pending' WHERE id=?", [newId]);
+    }
+    const embeddingNote = pendingEmbeddingNote(db, embeddingProvider, stored, produced);
 
     // CP-stm-087 S09: the merged result row joins the word-coverage store (sources' validity changes need no posting work).
     maintainWrittenCoverage(db, [newId]);
@@ -1341,7 +1394,9 @@ export async function mergeEntries(
       merge_generation: mergeGeneration,
       lineage_ids: lineageIds,
       compact_summary_status: summary.status,
+      ...(input.different_subject === undefined ? {} : { subject_continues: input.different_subject !== true }),
       warnings: summary.warnings,
+      ...(embeddingNote ? { embedding: embeddingNote } : {}),
     };
 
     // Attach warning if applicable

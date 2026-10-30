@@ -8,7 +8,7 @@ import { computeContentHash } from '../../src/injection/anti-feedback.js';
 import { getContext } from '../../src/injection/pipeline.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { confirmNoticeRows } from '../../src/injection/held-state.js';
-import { readSnapshotData, readRatings, readActiveDays } from '../../src/injection/snapshot-data.js';
+import { readSnapshotData, readRatings, readCarriedRatings, readActiveDays } from '../../src/injection/snapshot-data.js';
 import { evaluateIndexLease } from '../../src/injection/start-index.js';
 
 let db: Database;
@@ -155,6 +155,11 @@ describe('CP085 endorsement producer and consumer separation', () => {
     expect(evaluateIndexLease(row(parent.entry_id).tags, ratings.get(row(parent.entry_id).id) ?? [], days, at).state).toBe('active');
     expect(ratings.has(row(successor.new_entry_id).id)).toBe(false);
     expect(evaluateIndexLease(row(successor.new_entry_id).tags, [], days, at).state).toBe('lapsed');
+    // CP-stm-102 D-5: the composer's carried view does hand the successor its parent's rating (as a carried event), and the
+    // reservation still reads the successor's own ratings only, so it stays lapsed.
+    const carriedView = readCarriedRatings(db, readSnapshotData(db, new Date(at).toISOString()), days).get(row(successor.new_entry_id).id) ?? [];
+    expect(carriedView).toEqual([{ at: Date.parse('2026-10-07T11:00:00Z'), score: 0.8, carried: true }]);
+    expect(evaluateIndexLease(row(successor.new_entry_id).tags, carriedView, days, at).state).toBe('lapsed');
     const renewed = await updateEntry(db, { entry_id: successor.new_entry_id, version: row(successor.new_entry_id).version,
       tags: ['keep', 'startindex-20261008T1101Z'] }, null);
     expect(renewed.fields_changed).toContain('tags');

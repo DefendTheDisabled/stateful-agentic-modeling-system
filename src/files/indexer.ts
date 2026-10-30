@@ -20,10 +20,10 @@ import { Database } from 'bun:sqlite';
 import { readFileSync, statSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { EmbeddingProvider, ParserType } from '../types.js';
-import { computeFileHash, upsertManifest, deleteFromManifest } from './manifest.js';
+import { computeFileHash, upsertManifest, deleteFromManifest, isDatabaseNamedTarget } from './manifest.js';
 import { getChunker } from './chunkers.js';
 import { embedDocumentBatchAttributed } from '../write/embedding.js';
-import { recordVectorAttribution, deleteVectorAttribution } from '../core/schema.js';
+import { canStoreInto, storeVector } from '../embedding/vector-space.js';
 import { EMBEDDING_BATCH_SIZE, EMBEDDING_MAX_BATCH_SIZE } from '../constants.js';
 import { samsDebug } from '../core/debug.js';
 
@@ -67,6 +67,13 @@ export function processFile(
 
   // Handle deleted files
   if (!existsSync(absPath)) {
+    deleteFromManifest(db, relPath);
+    return;
+  }
+
+  // Never read a database-named file or a symlink to one (CP-stm-092 P2): on POSIX the read
+  // would release this process's SQLite locks on a live database.
+  if (isDatabaseNamedTarget(absPath)) {
     deleteFromManifest(db, relPath);
     return;
   }
@@ -201,10 +208,15 @@ export async function backfillFileEmbeddings(
   db: Database,
   embeddingProvider: EmbeddingProvider,
   maxBatch: number = EMBEDDING_BATCH_SIZE,
-  lifetime?: import('../host/v2/settlement.js').EmbeddingLifetime,
+  options: { signal?: AbortSignal; claim?: import('../host/v2/settlement.js').ClaimTracker } = {},
 ): Promise<number> {
-  if (lifetime?.signal?.aborted) return 0;
+  if (options.signal?.aborted) return 0;
   const batchSize = Math.min(maxBatch, EMBEDDING_MAX_BATCH_SIZE);
+  const admission = canStoreInto(db, 'vec_project_files', embeddingProvider.embeddingMode ?? 'gpu');
+  if (!admission.allowed) {
+    samsDebug.info('files', 'File embedding backfill not claimed', { reason: admission.reason });
+    return 0;
+  }
 
   // Claim rows atomically — prevents concurrent workers from picking the same rows.
   // Uses UPDATE...RETURNING to select and claim in one statement.
@@ -220,20 +232,21 @@ export async function backfillFileEmbeddings(
   `).all(batchSize) as Array<{ id: number; chunk_content: string }>;
 
   if (claimed.length === 0) return 0;
-  const releaseClaim = lifetime?.claim?.(db.filename, 'project_files', claimed.map(row => row.id));
+  const releaseClaim = options.claim?.(db.filename, 'project_files', claimed.map(row => row.id));
   try {
 
   samsDebug.info('files', 'Embedding backfill batch starting', { claimedCount: claimed.length });
 
   // Batch embed all texts in single GPU dispatch
   const texts = claimed.map(row => row.chunk_content);
-  // CP-063 §13.1a (I): per-ITEM bindings, not one for the call. A batch is partitioned by
-  // MAX_BATCH_ITEMS and a GPU→CPU latch can land between partitions, so a single binding for
-  // the whole drain would have to misattribute one side of it.
-  const { vectors: embeddings, bindings } = await embedDocumentBatchAttributed(embeddingProvider, texts);
-  if (lifetime?.signal?.aborted) {
-    // Release this operation's claims at settlement, without publishing cancelled vectors.
-    for (const row of claimed) db.prepare(
+  // Per-item producing attribution is index-aligned with vectors, including when a batch
+  // spans calls. Never replace it with mutable provider state observed after the await.
+  const { vectors: embeddings, attributions } = await embedDocumentBatchAttributed(embeddingProvider, texts);
+  // Disposal owns the connection now. Intentionally defer claims to the next startup reset.
+  if (options.signal?.aborted) {
+    // Only a host-owned claim guarantees the handle survives until this settlement edge.
+    // v1 retains Build N's no-late-access path after its synchronous shutdown.
+    if (options.claim) for (const row of claimed) db.prepare(
       "UPDATE project_files SET embedding_status = 'pending' WHERE id = ? AND embedding_status = 'in_progress' AND chunk_content = ?"
     ).run(row.id, row.chunk_content);
     return 0;
@@ -249,8 +262,8 @@ export async function backfillFileEmbeddings(
     db.transaction(() => {
       for (const row of claimed) {
         db.prepare(
-          "UPDATE project_files SET embedding_status = 'pending' WHERE id = ?"
-        ).run(row.id);
+          "UPDATE project_files SET embedding_status = 'pending' WHERE id = ? AND embedding_status = 'in_progress' AND chunk_content = ?"
+        ).run(row.id, row.chunk_content);
       }
     })();
     samsDebug.warn('files', 'Batch embedding failed — rows reset to pending for retry', {
@@ -266,18 +279,22 @@ export async function backfillFileEmbeddings(
     for (let i = 0; i < claimed.length; i++) {
       const row = claimed[i];
       const embedding = embeddings[i];
+      const current = db.query<{ chunk_content: string; embedding_status: string }, [number]>(
+        'SELECT chunk_content, embedding_status FROM project_files WHERE id = ?',
+      ).get(row.id);
+      if (!current || current.embedding_status !== 'in_progress' || current.chunk_content !== row.chunk_content) continue;
 
       if (embedding) {
-        db.prepare(
-          'INSERT OR REPLACE INTO vec_project_files(rowid, chunk_embedding) VALUES (?, ?)'
-        ).run(row.id, new Float32Array(embedding));  // Copy: batch output shares ArrayBuffer
-        // CP-063 §13.1a (I): batch path, with THIS item's binding — `bindings` is index-aligned
-        // with `embeddings` by contract in embedDocumentBatchAttributed.
-        recordVectorAttribution(db, 'vec_project_files', row.id, bindings[i], 'batch');
-        db.prepare(
-          "UPDATE project_files SET embedding_status = 'complete' WHERE id = ?"
-        ).run(row.id);
-        embedded++;
+        const stored = storeVector(db, {
+          table: 'vec_project_files', rowid: row.id, sourceText: row.chunk_content,
+          vector: new Float32Array(embedding), attribution: attributions?.[i], path: 'batch', replace: true,
+          mode: embeddingProvider.embeddingMode ?? 'gpu', dimensions: embeddingProvider.dimensions,
+          modelId: embeddingProvider.modelId,
+        });
+        if (stored.stored) embedded++;
+        else if (stored.reason !== 'source_changed' && stored.reason !== 'row_gone') {
+          db.prepare("UPDATE project_files SET embedding_status = 'pending' WHERE id = ?").run(row.id);
+        }
       } else {
         // Per-item failure — provider-confirmed null (deterministic); mark as failed.
         db.prepare(
@@ -295,8 +312,8 @@ export async function backfillFileEmbeddings(
     for (const row of claimed) {
       try {
         db.prepare(
-          "UPDATE project_files SET embedding_status = 'pending' WHERE id = ?"
-        ).run(row.id);
+          "UPDATE project_files SET embedding_status = 'pending' WHERE id = ? AND embedding_status = 'in_progress' AND chunk_content = ?"
+        ).run(row.id, row.chunk_content);
       } catch { /* best effort */ }
     }
     samsDebug.warn('files', 'Batch write transaction failed — rows reset to pending', {
@@ -325,10 +342,7 @@ export function cleanupFileEmbeddingOrphans(db: Database): number {
 
     for (const o of orphans) {
       db.prepare('DELETE FROM vec_project_files WHERE rowid = ?').run(o.rid);
-      // CP-063 §13.1a (I): the attribution goes with the vector it describes. A row left here
-      // would be inherited by whatever vector a later re-index writes at this same rowid —
-      // a false claim, which is worse than the honest `unknown` that absence means.
-      deleteVectorAttribution(db, 'vec_project_files', o.rid);
+      db.query("DELETE FROM vector_provenance WHERE vec_table = 'vec_project_files' AND vec_rowid = ?").run(o.rid);
     }
     return orphans.length;
   } catch {

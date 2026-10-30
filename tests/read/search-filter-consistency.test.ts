@@ -9,7 +9,8 @@ import { openFederation, registerProject } from '../../src/core/federation.js';
 import { hybridSearch } from '../../src/read/search.js';
 import type { SearchTrace } from '../../src/read/search.js';
 import type { SearchInput, SearchOutput } from '../../src/types.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+// CP-stm-106 G1 (§2.4.3-§2.4.4): vectors are compared only with produced provenance in the query's space.
+import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { pinR0FamilyForThisFile } from '../fixtures/cp087-family.js';
@@ -50,6 +51,7 @@ function add(db: Database, entryId: string, patch: Record<string, string | numbe
   expect(row).not.toBeNull();
   if (cosine !== undefined) {
     db.query('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(row!.id, unit(cosine));
+    attestTestVectors(db, 'vec_state_entries', [row!.id]);
     expect(db.query('SELECT rowid FROM vec_state_entries WHERE rowid = ?').get(row!.id)).toEqual({ rowid: row!.id });
   }
   return row!.id;

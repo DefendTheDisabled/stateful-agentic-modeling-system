@@ -17,7 +17,7 @@ import { Database } from 'bun:sqlite';
 import type { EmbeddingProvider } from '../types.js';
 import { ENTRY_TYPES, isActiveEntryType } from '../types.js';
 import { embedDocumentBatchAttributed } from '../write/embedding.js';
-import { recordVectorAttribution, deleteVectorAttribution } from '../core/schema.js';
+import { canStoreInto, storeVector } from '../embedding/vector-space.js';
 import { EMBEDDING_BATCH_SIZE, EMBEDDING_MAX_BATCH_SIZE } from '../constants.js';
 import { samsDebug } from '../core/debug.js';
 
@@ -84,11 +84,15 @@ export async function backfillStateEntryEmbeddings(
   db: Database,
   embeddingProvider: EmbeddingProvider,
   maxBatch: number = EMBEDDING_BATCH_SIZE,
-  signal?: AbortSignal,
-  claim?: import('../host/v2/settlement.js').ClaimTracker,
+  options: { signal?: AbortSignal; claim?: import('../host/v2/settlement.js').ClaimTracker } = {},
 ): Promise<number> {
-  if (signal?.aborted) return 0;
+  if (options.signal?.aborted) return 0;
   const batchSize = Math.min(maxBatch, EMBEDDING_MAX_BATCH_SIZE);
+  const admission = canStoreInto(db, 'vec_state_entries', embeddingProvider.embeddingMode ?? 'gpu');
+  if (!admission.allowed) {
+    samsDebug.info('lifecycle', 'State entry embedding backfill not claimed', { reason: admission.reason });
+    return 0;
+  }
 
   // Claim rows atomically — prevents concurrent workers from picking the same rows.
   // Uses UPDATE...RETURNING to select and claim in one statement.
@@ -115,21 +119,21 @@ export async function backfillStateEntryEmbeddings(
   const activeClaims = claimed.filter(row => isActiveEntryType(row.type));
 
   if (activeClaims.length === 0) return 0;
-  const releaseClaim = claim?.(db.filename, 'state_entries', activeClaims.map(row => row.id));
+  const releaseClaim = options.claim?.(db.filename, 'state_entries', activeClaims.map(row => row.id));
   try {
 
   samsDebug.info('lifecycle', 'State entry embedding backfill batch starting', { claimedCount: activeClaims.length });
 
   // Batch embed all texts in single GPU dispatch
   const texts = activeClaims.map(row => row.content);
-  // CP-063 §13.1a (I): per-ITEM bindings, not one for the call. A batch is partitioned by
-  // MAX_BATCH_ITEMS and a GPU→CPU latch can land between partitions, so a single binding for
-  // the whole drain would have to misattribute one side of it.
-  const { vectors: embeddings, bindings } = await embedDocumentBatchAttributed(embeddingProvider, texts);
-  if (signal?.aborted) {
-    // The operation still owns its handle until this settlement edge. Release only claims;
-    // cancelled work must not publish vectors or begin another batch.
-    for (const row of activeClaims) db.prepare(
+  // Per-item producing attribution is index-aligned with vectors, including when a batch
+  // spans calls. Never replace it with mutable provider state observed after the await.
+  const { vectors: embeddings, attributions } = await embedDocumentBatchAttributed(embeddingProvider, texts);
+  // Synchronous shutdown may already have closed this connection. Leave claims in_progress
+  // for the next startup reset; even a best-effort release would be a late database access.
+  if (options.signal?.aborted) {
+    // v2 retains its owned handle through settlement; v1 must not touch a closed handle.
+    if (options.claim) for (const row of activeClaims) db.prepare(
       "UPDATE state_entries SET embedding_status = 'pending' WHERE id = ? AND embedding_status = 'in_progress' AND content = ?"
     ).run(row.id, row.content);
     return 0;
@@ -149,8 +153,8 @@ export async function backfillStateEntryEmbeddings(
         db.prepare(
           `UPDATE state_entries SET embedding_status = 'pending'
            WHERE id = ? AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
-             AND embedding_status = 'in_progress'`
-        ).run(row.id);
+              AND embedding_status = 'in_progress' AND content = ? AND invalid_at IS NULL`
+        ).run(row.id, row.content);
       }
     })();
     samsDebug.warn('lifecycle', 'State entry batch embedding failed — rows reset to pending for retry', {
@@ -184,26 +188,16 @@ export async function backfillStateEntryEmbeddings(
       if (current.invalid_at !== null) continue;
 
       if (embedding) {
-        const status = db.prepare(
-          `UPDATE state_entries SET embedding_status = 'complete'
-           WHERE id = ? AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`
-        ).run(row.id);
-        if (status.changes !== 1) continue;
-        // CP-stm-080 Part C (R1): vec0 (sqlite-vec 0.1.9) rejects INSERT OR REPLACE on an
-        // existing rowid, so a pending row that still holds a stale vector used to abort this
-        // whole transaction on every retry. Delete it first; if any later write in the batch
-        // fails, the transaction rollback restores it.
-        db.prepare('DELETE FROM vec_state_entries WHERE rowid = ?').run(row.id);
-        db.prepare(
-          'INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)'
-        ).run(row.id, new Float32Array(embedding));  // Copy: batch output shares ArrayBuffer
-        // CP-063 §13.1a (I): batch path, with THIS item's binding — `bindings` is index-aligned
-        // with `embeddings` by contract in embedDocumentBatchAttributed.
-        recordVectorAttribution(db, 'vec_state_entries', row.id, bindings[i], 'batch');
-        // An unknown binding writes no attribution, so a row left by the replaced vector would
-        // now describe a vector that no longer exists.
-        if (bindings[i] === null) deleteVectorAttribution(db, 'vec_state_entries', row.id);
-        embedded++;
+        const stored = storeVector(db, {
+          table: 'vec_state_entries', rowid: row.id, sourceText: row.content,
+          vector: new Float32Array(embedding), attribution: attributions?.[i], path: 'batch', replace: true,
+          mode: embeddingProvider.embeddingMode ?? 'gpu', dimensions: embeddingProvider.dimensions,
+          modelId: embeddingProvider.modelId,
+        });
+        if (stored.stored) embedded++;
+        else if (stored.reason !== 'source_changed' && stored.reason !== 'row_gone') {
+          db.prepare("UPDATE state_entries SET embedding_status = 'pending' WHERE id = ?").run(row.id);
+        }
       } else {
         // Per-item failure — provider-confirmed null (deterministic); mark as failed.
         db.prepare(
@@ -226,8 +220,8 @@ export async function backfillStateEntryEmbeddings(
         db.prepare(
           `UPDATE state_entries SET embedding_status = 'pending'
            WHERE id = ? AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
-             AND embedding_status = 'in_progress'`
-        ).run(row.id);
+              AND embedding_status = 'in_progress' AND content = ? AND invalid_at IS NULL`
+        ).run(row.id, row.content);
       } catch { /* best effort */ }
     }
     samsDebug.warn('lifecycle', 'State entry batch write transaction failed — rows reset to pending', {

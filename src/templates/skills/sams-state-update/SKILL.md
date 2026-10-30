@@ -4,7 +4,7 @@ description: "Recognize and synthesize state-worthy understanding for persistenc
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Partner-Opus 2026-10-17T20:03-05:00 — CP-stm-089: state-manager reviews the citers of an entry it changes; director-side scope, acting on reported stale citers, the pinned-state audit request, canonical citations and the lifecycle-state rule.
+Edited by: Partner-Opus 2026-10-26T22:05-05:00 — Build N prompt finalisation: the status paragraph follows the directory form; a repeated maintenance sentence removed; earlier history is in Git.
 
 ## Purpose
 
@@ -68,7 +68,7 @@ Choose the right SAMS operation based on how new understanding relates to existi
 
 ### Maintenance Mode Is Not State Evolution
 
-State-manager's `sams_sql` `mode:'maintenance'` is a human-attended recovery/correction path, not an alternative state-writing path — and **only state-manager runs it** (it alone has `sams_sql`). As a directing or state-update agent you do **not** execute maintenance yourself: when you detect a state error (wrong provenance, a stuck/corrupt field, a bad app-table row), **surface it to the user and task state-manager to correct it**. State-manager makes the edit and must supply a `reason`; its `ctx.ask` shows the user that `reason` and the target entry/table to review and approve or reject. (State-manager may also catch and correct an error directly. If it cannot justify the edit with a clear `reason` — or the user rejects — it surfaces the issue back to you to relay to the user, who decides, after which state-manager is re-tasked.) Ordinary state evolution always uses the governed tools below.
+State-manager's `sams_sql` `mode:'maintenance'` is a recovery/correction path, not an alternative state-writing path — and **only state-manager runs it** (it alone has `sams_sql`). As a directing or state-update agent you do **not** execute maintenance yourself: when you detect a state error (wrong provenance, a stuck/corrupt field, a bad app-table row), **task state-manager to correct it**, with your evidence. By default state-manager makes the edit without a per-operation approval prompt, records its `reason` in the audit, and reports the edit with its audit id. (State-manager may also catch and correct an error directly. If it cannot justify the edit with a clear `reason`, or the correction would cross a user decision, it returns the issue to you; bring it to the user, who decides.) Ordinary state evolution always uses the governed tools below.
 
 | Need | Correct Path |
 |------|--------------|
@@ -77,9 +77,9 @@ State-manager's `sams_sql` `mode:'maintenance'` is a human-attended recovery/cor
 | Conceptual replacement, contradiction, or working-model content evolution | `sams_supersede` |
 | Type change coupled to reconceptualized content | `sams_supersede` with successor `type` |
 | Multi-entry synthesis/defragmentation | `sams_merge` |
-| Recovery/correction of safe non-content fields or recoverable app-table rows (request via state-manager, user present) | `sams_sql` `mode:'maintenance'` |
+| Recovery/correction of safe non-content fields or recoverable app-table rows (request via state-manager) | `sams_sql` `mode:'maintenance'` |
 
-Maintenance mode is always available to state-manager (no config flag), state-manager-only, and per-op human-approved via `ctx.ask` (requires a `reason`; auto-rejected in unattended/headless runs). **What it corrects (Class B — the recovery surface)**: safe non-content `state_entries` fields — provenance (`director_session_id`, actor), scoring, and lifecycle/classification except `type` (`epistemic_status`, `confidence`, `foundational`, `subject`, `valid_at`/`invalid_at`, …) — plus recoverable app-table rows (`session_agents`, `validation_findings`, `delegation_events`, `retrieval_feedback`, `coactivation_pairs`, `sessions`, `injection_log`, `state_lineage`, `project_meta`, …). **What it does not touch is not a dead end**: Class A content/title/tags/derived/`metadata`, and raw `type` edits — correct an entry's *meaning* or reclassification via `sams_update`/`sams_supersede` (they keep FTS/embeddings in sync and re-derive type-sensitive fields; raw SQL would silently break invariants). Raw `type` maintenance attempts redirect with `type_reclassify_redirect`. Class C audit/history/identity/schema/FTS-vec internals are immutable by design (recover those from backup/git). Treat any maintenance edit as exceptional recovery context and preserve the reason/audit id in your session synthesis when it matters.
+**What maintenance mode corrects (Class B — the recovery surface)**: safe non-content `state_entries` fields — provenance (`director_session_id`, actor), scoring, and lifecycle/classification except `type` (`epistemic_status`, `confidence`, `foundational`, `subject`, `valid_at`/`invalid_at`, …) — plus recoverable app-table rows (`session_agents`, `validation_findings`, `delegation_events`, `retrieval_feedback`, `coactivation_pairs`, `sessions`, `injection_log`, `state_lineage`, `project_meta`, …). **What it does not touch is not a dead end**: Class A content/title/tags/derived/`metadata`, and raw `type` edits — correct an entry's *meaning* or reclassification via `sams_update`/`sams_supersede` (they keep FTS/embeddings in sync and re-derive type-sensitive fields; raw SQL would silently break invariants). Raw `type` maintenance attempts redirect with `type_reclassify_redirect`. Class C audit/history/identity/schema/FTS-vec internals are immutable by design (recover those from backup/git). Treat any maintenance edit as exceptional recovery context and preserve the reason/audit id in your session synthesis when it matters.
 
 **The assimilation/accommodation boundary**: When evidence arrives, ask: does the existing model's core thesis survive? If yes, assimilate (`sams_update`). If the thesis itself is broken, accommodate (`sams_supersede`). Supersession preserves the old entry as historical record with `invalid_at` set.
 
@@ -119,13 +119,15 @@ Metadata vocabulary: `epistemic_status` — `asserted` (default), `hypothesis`, 
 
 The session-start snapshot activates purpose/fronts/limits/backbone/collaborators and a ranked index. Include affected grounds/IDs in the ordinary request; State-Manager's **Session-start model curation** defines upkeep, included unless narrowed. Each limit is a separate pinned constraint with a subject naming what it limits, never one shared subject. A limit can come from the user's own decision, the user's approval of an agent's proposal, or agents' derivation from work the user directed where the user's intent is clear: bring an agent-derived limit with its grounds and origin rather than leaving it out for want of a direct statement from the user. For the one-time pass arrange another agent's source check of drafted unwritten entries, return corrections, then the checked set is written with **skip_audn:true**. Ordinary new-limit writes first use AUDN/read action; absorbed/suggested same limit is superseded, distinct limit is re-written with **skip_audn:true** under that method. Never reword to pass similarity, merge limits or unpin to merge. Supply actual write dispositions, not assumed creation. Run the pass when few sessions are active where practical; tell the director to expect bounded critical notices/recent changes from the pass, not fetch every limit. Ordinary upkeep is direct; whole-project passes remain separately scoped.
 
-The status connects open fronts: why each matters, what controls its next step, dependencies, what is settled or open, consequential completions and decisions waiting on the user, with the verified baseline and governing IDs. Preserve whether a claim is verified, inferred or reported, as of when and with what material limits; executor chronology belongs in the supersession reason. The status is not an architecture deep-dive, but explaining a front's controlling dependency belongs in it.
+The status is a directory shown whole in every session start: each open front's position and next step in a sentence or two, citing the entry that holds its detail — why it matters, what controls its next step, dependencies, what is settled or open, and each claim's grounds (verified, inferred or reported, as of when, with material limits) — then the decisions waiting on the user, each with its entry. Send a front's detail for its entry rather than its status line; executor chronology belongs in the supersession reason.
 
 **Status metadata**: Use `/sams-schema`'s **Generic project-status convention** for exact defaults and subject handling. `type: 'project_state'`, `section: 'project-status'`, title `Project status: <project-name>`, normally `foundational: true` and `injection_priority: 'ALWAYS_LOADED'`. Preserve an existing valid subject pair unless correcting a diagnosed defect. Use `verified` only for claims checked against authoritative sources; otherwise retain the supported status and qualifications. A legacy `working_model` status is not selected by this convention; any correction is a separate governed evolution, not automatic migration or normalization.
 
 Supersede for material status-content change, not every metric change; use ordinary update for metadata-only correction. Include affected standing-decision citations when their sources are superseded, merged or change status, with checked time advanced only after confirming each line. Unsettled scope goes to the director/user, not into a rule. Use display IDs `<project>:<n>` for the entries the status and backbone rest on; the index reads those citations from stored content even when a model yields to a summary.
 
-Include index feedback in the ordinary request: lines that informed work, needed further entries warranting endorsement, and misleading/stale entries needing correction. **Index-line contribution uses `retrieval_mode: 'context'`**; later retrieval has its own mode. Ratings reflect contribution, not exposure/lease/rank retention; failed pulls stay unrated, <0.1 for wrong/misleading. Ask for a current UTC-minute `startindex-YYYYMMDDTHHMMZ` only for further entries, not those already in the held model in full or summary. State-manager applies Index curation, checks AUDN creation results and verifies the surviving entry/tag: REINFORCE may discard the submitted tag. Useful ratings renew active leases only; ending wins ties, late ratings cannot revive, same-day re-endorsement uses later tag time. Modified-time/`since` listings can surface a tag renewal without content change; do not infer a recent-change event from that. No map/sweep or keep-alive rating.
+Include index feedback in the ordinary request: lines that informed work, needed further entries warranting endorsement, and misleading/stale entries needing correction. **Index-line contribution uses `retrieval_mode: 'context'`**; later retrieval has its own mode. Ratings reflect contribution, not exposure/lease/rank retention; failed pulls and lines that simply did not help stay unrated. A score below 0.1 is for an entry you used that misled or was wrong; it carries no penalty, so give its `reason` and name the entry for correction as well. Ask for a current UTC-minute `startindex-YYYYMMDDTHHMMZ` only for further entries, not those already in the held model in full or summary. State-manager applies Index curation, checks AUDN creation results and verifies the surviving entry/tag: REINFORCE may discard the submitted tag. Useful ratings renew active leases; lower scores do nothing, late ratings cannot revive a lapse, removing the tag withdraws an endorsement, and same-day re-endorsement uses later tag time. Modified-time/`since` listings can surface a tag renewal without content change; do not infer a recent-change event from that. No map/sweep or keep-alive rating.
+
+**Ratings follow the subject.** A supersession or merge carries the replaced entries' ratings to the successor at their original times, so a subject's usefulness wears down with age instead of resetting at each revision. A corrected or reversed claim about the same topic is the same subject. When a supersession or merge you request replaces an entry with one that answers a different topic or question, say so; state-manager then declares `different_subject`, and nothing carries across that write.
 
 **Start fit.** When state-manager's report proposes a different session-start allowance for a project, bring the proposal and its evidence to the user: the allowance is the user's decision. When the report says a Start fit notice went unassessed because the request was narrowed, read-only or urgent, deciding whether to ask for the assessment is yours.
 
@@ -272,23 +274,40 @@ approach. Entries not rated naturally deprioritize through decay.
    retrieve or materially use, by its actual contribution; a notice you only
    observed, or a retrieval that did not help, receives no rating.
 
-| Score | When to use | Ranking Effect |
-|-------|-------------|----------------|
-| 0.7–1.0 | Directly informed decisions or analysis | Strongly boosts entry ranking |
-| 0.4–0.69 | Provided useful background context | Moderately boosts ranking |
-| 0.1–0.39 | Marginally useful in a concrete way — not mere recognition | Updates TWU/TWEM only; no RS refresh, storage-strength boost, or co-activation |
+| Score | When to use | Effect |
+|-------|-------------|--------|
+| 0.7–1.0 | Directly informed decisions or analysis | Counts as rated useful (below) |
+| 0.4–0.69 | Provided useful background context | Counts as rated useful, the same as 0.7–1.0 |
+| 0.1–0.39 | Marginally useful in a concrete way — not mere recognition | Recorded only |
+| below 0.1 | You used it and it misled, or was wrong, in this use — not merely unhelpful | Recorded only; no penalty, and it does not correct the entry. Give a `reason`, and ask for the entry's correction |
+
+A rating of 0.4 or more counts as rated useful. It lists the entry as rated useful at
+session start for fewer than 30 subsequent active project days, though eligibility, the
+list's 150-entry head and the index's room still decide what is shown; it renews an
+active index endorsement made before it; it gives the latest useful time that orders
+which pinned entries are shortened first, with no 30-day limit; and it pairs the entry
+with other entries rated useful in the same session within 60 seconds, for related-entry discovery.
+Higher scores within that band have no further ranking effect; the score is stored and
+the response reports its rating zone.
 
 For **deliberate pulls** (Mode 3), reserve ratings for entries that changed the work
 (≥0.7 typical); don't apply the 0.4–0.69 "background" band to a pull that only gave
-background — that weak signal pollutes the TWU/RS/co-activation evidence.
+background — that would count the entry as rated useful, and pair it in related-entry
+discovery, on weak evidence.
 
 Skip entries you merely recognize but cannot connect to a concrete contribution.
-Entries left unrated receive no new utility credit; existing utility evidence decays
-over time — use ratings for genuine contribution, not mere visibility. Reserve
-`useful_score < 0.1` (dampening) for entries that were actively wrong or misleading;
-ordinary failed pulls simply stay unrated.
+Entries left unrated receive no new evidence, and a rating counts in the rated-useful
+list only for a limited time — use ratings for genuine contribution, not mere
+visibility. A rating measures usefulness; it is not how SAMS corrects state. Reserve
+`useful_score < 0.1` for entries you used that were wrong or misleading, and ask for
+them to be corrected (updated, superseded or marked disputed); a low score alone does
+not correct the entry. Failed pulls, and entries that simply did not help, stay unrated.
 
-Per rating: `entry_id`, `useful_score` (0.0–1.0), `retrieval_mode` (one of: `context`, `activation`, `search`, `direct_get`). Optional: `reason` (recommended for scores below 0.3).
+Per rating: `entry_id`, `useful_score` (0.0–1.0), `retrieval_mode` (one of: `context`, `activation`, `search`, `direct_get`). Optional: `reason` (recommended for scores below 0.3; give it whenever the score is below 0.1, since state-manager's check of the entry starts from it).
+
+For an entry found on a `sams_search` page, add to the `reason` that page's `search_ref` and who used the entry — you, or the subagent whose use you relay (its session ID and agent) — so the rating can be traced to the search that supplied it. Leave them out when you do not have them; the rating stands either way.
+
+**SAMS check lines.** Forward `stale` and `unfindable` lines — your own and those your subagents returned, tagged as your SAMS check instructions say — verbatim under `SAMS check reports:`. Send a `misled` line as a rating request, not as a report line: below 0.1, the line from `misled:` on as its `reason`, the agent that wrote it as who used it, and `retrieval_mode` from its `via` (start → `context`, notice → `activation`, search → `search`, fetch → `direct_get`). When state-manager reports an item as routed, act on it if it is your front, pass it to the front's owner, or leave it on the console's routed list.
 
 ---
 

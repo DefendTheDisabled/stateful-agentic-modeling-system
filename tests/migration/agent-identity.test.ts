@@ -289,6 +289,7 @@ async function createCohortFixture(): Promise<CohortFixture> {
   const projects = PROJECT_NAMES.map((name, index) => createProjectFixture(root, name, index));
 
   const federationRoot = join(root, 'federation-root');
+  mkdirSync(federationRoot, { recursive: true }); // CP-stm-094 A: the opener never creates the workspace itself
   const federationDb = openFederation(federationRoot);
   const federationPath = join(federationRoot, '.sams', 'federation.db');
   try {

@@ -21,6 +21,8 @@ import {
   STATE_ENTRY_MISSING_VECTOR_SQL,
 } from './state-entry-backfill.js';
 import { pruneInactiveProjects } from '../core/federation.js';
+import { readSnapshotData, readActiveDays, readCarriedRatings, readCarryUse, carriedRatingWithinLife, subsequentActiveDays, isCurrentStartRow, newestCreated } from '../injection/snapshot-data.js';
+import { ratingCarryEnabled } from '../constants.js';
 import {
   MAINTENANCE_INTERVAL,
   MAINTENANCE_BUDGET_MS,
@@ -29,11 +31,16 @@ import {
   FRAGMENT_AVG_TOKEN_THRESHOLD,
   OVERSIZED_ENTRY_TOKENS,
   LONG_BY_DESIGN_SECTIONS,
-  MARGINAL_THRESHOLD,
 } from '../constants.js';
-import { getDecayConfig } from '../plugin/config.js';
 import type { SamsConfig } from '../plugin/config.js';
 import type { SessionPipelineStatus } from '../plugin/liveness.js';
+import { auditVectorCurrency } from './vector-currency.js';
+import { vectorFamilies, vectorFamily, vectorFamilySourcesPresent } from '../embedding/vector-family.js';
+import { vectorProvenanceAvailable } from '../embedding/vector-space.js';
+import { missingProvenanceTriggers, vectorProvenanceSlotConflict, VECTOR_PROVENANCE_MIGRATION_NAME,
+  VECTOR_PROVENANCE_MIGRATION_VERSION } from '../core/schema.js';
+import { localOffsetTime } from '../embedding/visibility.js';
+import { resumeEmbeddingDrains } from './embedding-recovery.js';
 
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
@@ -64,11 +71,14 @@ export interface MaintenanceOptions {
   vecAvailable?: boolean;
   /** Federation database for orphaned project cleanup (CP-028.06) */
   federationDb?: Database | null;
-  /** OpenCode project ID for session scoping (CP-040) */
-  opencodeProjectId?: string | null;
+  /**
+   * CP-stm-094 E (replacing CP-040's OpenCode project id): the session ownership scope is
+   * resolved - a supported start directory and a known session store. Fail-closed when false.
+   */
+  sessionScopeReady?: boolean;
   /** Session manager for stale session closure (CP-044) */
   sessionOrphanCloser?: SessionOrphanCloser | null;
-  /** CP-050: in-memory resolved config — decay authority for passive decay (local path) */
+  /** CP-050: in-memory resolved config. Accepted for compatibility; since CP-stm-090 removed passive decay, no task reads it. */
   config?: SamsConfig;
   /**
    * S3: V1/V2 session-pipeline status snapshot. When 'v2-suspected', the session-indexing
@@ -81,6 +91,12 @@ export interface MaintenanceOptions {
    * class-agnostic (CP-063 §7.2c). Absent → Task 5 reports `skipped_no_run_starter`.
    */
   startSessionIndexRun?: SessionIndexRunStarter | null;
+  /**
+   * CP-stm-094 A7: retry a lock-deferred federation registration refresh, at most once per pass
+   * and nonblocking (the plugin binds it; it restores the connection's busy wait itself).
+   * Returns a short outcome tag for `tasks_run`.
+   */
+  federationRefresh?: (() => string) | null;
 }
 
 // ─── Row types ────────────────────────────────────────────────
@@ -129,8 +145,12 @@ export function shouldRunMaintenance(sessionIndex: number): boolean {
  * 4. Embedding backfill — queue entries missing embeddings
  * 5. Session indexing backfill — queue pending session messages for FTS5 + vec0 indexing (§5.8)
  * 6. Session orphan cleanup — delete embeddings for sessions no longer in OpenCode DB (§5.8)
- * 7. Spacing average recalculation — update avg_session_gap for recently accessed entries
- * 8. Federation project pruning — deactivate projects inactive >30 days (CP-028.06)
+ * 6a. Stale session closure (CP-044)
+ * 6b. File embedding backfill
+ * 6c. File embedding orphan cleanup
+ * 9. Federation project pruning — deactivate projects inactive >30 days (CP-028.06)
+ * Tasks 7 (spacing recalculation) and 8 (passive TWU/TWEM decay) were removed by CP-stm-090 B-L1;
+ * task 9 keeps its number so run records stay comparable.
  *
  * Performance: Budget is MAINTENANCE_BUDGET_MS (200ms). If exceeded, skip remaining
  * tasks and log. Budget tracking uses performance.now() for precision.
@@ -274,17 +294,16 @@ export async function runProgrammaticMaintenance(
         }
 
         if (stateQueueEmpty) {
-          // CP-040: Fail-closed — skip session indexing without project ID
-          const opcProjectId = options?.opencodeProjectId;
-          if (!opcProjectId) {
-            tasksRun.push('session_indexing_backfill:skipped_no_project_id');
+          // CP-stm-094 E (replacing CP-040's project id): fail closed without a session scope
+          if (!options?.sessionScopeReady) {
+            tasksRun.push('session_indexing_backfill:skipped_no_session_scope');
           } else if (!options?.startSessionIndexRun) {
             tasksRun.push('session_indexing_backfill:skipped_no_run_starter');
           } else {
             // CP-stm-086 D7: start the session-index background run (or find it running)
             // and return. Nothing here awaits session work: the batch catch-up and its
             // embedding drain run sliced in the background on the background provider the
-            // starter was bound to. Reconciliation is not called (D16).
+            // starter was bound to. CP-059 reconciliation is retired (CP-stm-086 B4).
             const started = options.startSessionIndexRun('maintenance');
             tasksRun.push(`session_indexing_backfill:${started}`);
             sessionRunStarted = started === 'background_started';
@@ -317,8 +336,8 @@ export async function runProgrammaticMaintenance(
         // and record the starter's answer (`background_running` while a run is in flight).
         if (sessionRunStarted) {
           tasksRun.push('session_orphan_cleanup:in_session_index_run');
-        } else if (!options?.opencodeProjectId) {
-          tasksRun.push('session_orphan_cleanup:skipped_no_project_id');
+        } else if (!options?.sessionScopeReady) {
+          tasksRun.push('session_orphan_cleanup:skipped_no_session_scope');
         } else if (!options?.startSessionIndexRun) {
           tasksRun.push('session_orphan_cleanup:skipped_no_run_starter');
         } else {
@@ -391,124 +410,22 @@ export async function runProgrammaticMaintenance(
     tasksSkipped.push('file_embedding_orphan_cleanup');
   }
 
-  // ─── Task 7: Spacing recalculation ────────────────────────
-  if (!checkBudget()) {
-    try {
-      // Check if spacing recalculation is needed via project_meta flag
-      const flagRow = db.query<{ value: string }, [string]>(
-        `SELECT value FROM project_meta WHERE key = ?`
-      ).get('spacing_recalc_needed');
+  // CP-stm-090 B-L1: former Task 7 (spacing recalculation, gated on a flag no code sets) and Task 8 (passive
+  // TWU/TWEM decay) were removed; nothing that selects or orders what agents see reads those columns.
 
-      if (flagRow?.value === 'true') {
-        // CP-031.02: Recalculate avg_session_gap (session-index spacing) for entries
-        // with recent access. This is what the scoring CTE actually reads.
-        // Uses exponential moving average pattern matching feedback.ts.
-        db.run(`
-          UPDATE state_entries
-          SET avg_session_gap = (
-            SELECT AVG(session_gap)
-            FROM (
-              SELECT
-                ABS(s2.session_index - s1.session_index) AS session_gap
-              FROM retrieval_feedback rf1
-              JOIN sessions s1 ON rf1.session_id = s1.id
-              JOIN retrieval_feedback rf2
-                ON rf2.state_entry_id = rf1.state_entry_id
-                AND rf2.id = (
-                  SELECT MIN(rf3.id)
-                  FROM retrieval_feedback rf3
-                  WHERE rf3.state_entry_id = rf1.state_entry_id
-                    AND rf3.id > rf1.id
-                    AND rf3.useful_score >= ${MARGINAL_THRESHOLD}
-                )
-              JOIN sessions s2 ON rf2.session_id = s2.id
-              WHERE rf1.state_entry_id = state_entries.id
-                AND rf1.useful_score >= ${MARGINAL_THRESHOLD}
-                AND s1.session_index IS NOT NULL
-                AND s2.session_index IS NOT NULL
-            )
-          )
-          WHERE invalid_at IS NULL
-            AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
-            AND access_count > 1
-            AND last_accessed_at IS NOT NULL
-            AND julianday('now') - julianday(last_accessed_at) < 30
-        `);
-
-        // CP-031.02: Also recalculate avg_useful_spacing_days (calendar-day spacing)
-        // using the original calendar-day computation.
-        db.run(`
-          UPDATE state_entries
-          SET avg_useful_spacing_days = (
-            SELECT AVG(gap_days)
-            FROM (
-              SELECT
-                julianday(rf2.created_at) - julianday(rf1.created_at) AS gap_days
-              FROM retrieval_feedback rf1
-              JOIN retrieval_feedback rf2
-                ON rf2.state_entry_id = rf1.state_entry_id
-                AND rf2.id = (
-                  SELECT MIN(rf3.id)
-                  FROM retrieval_feedback rf3
-                  WHERE rf3.state_entry_id = rf1.state_entry_id
-                    AND rf3.id > rf1.id
-                )
-              WHERE rf1.state_entry_id = state_entries.id
-                AND rf1.useful_score >= ${MARGINAL_THRESHOLD}
-                AND rf2.useful_score >= ${MARGINAL_THRESHOLD}
-            )
-          )
-          WHERE invalid_at IS NULL
-            AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
-            AND access_count > 1
-            AND last_accessed_at IS NOT NULL
-            AND julianday('now') - julianday(last_accessed_at) < 30
-        `);
-
-        // Clear the flag
-        db.run(
-          `UPDATE project_meta SET value = 'false', modified_at = datetime('now') WHERE key = 'spacing_recalc_needed'`
-        );
-        tasksRun.push('spacing_recalculation');
-      } else {
-        tasksRun.push('spacing_recalculation:skipped_not_needed');
+  // ─── Task 8b: Lazy federation registration refresh (CP-stm-094 A7) ─
+  // At most once per pass and nonblocking: a lock-deferred refresh never adds a foreground wait.
+  if (options?.federationRefresh) {
+    if (!checkBudget()) {
+      try {
+        tasksRun.push(`federation_registration_refresh:${options.federationRefresh()}`);
+      } catch {
+        tasksRun.push('federation_registration_refresh:error');
       }
-    } catch {
-      tasksRun.push('spacing_recalculation:error');
+    } else {
+      budgetExceeded = true;
+      tasksSkipped.push('federation_registration_refresh');
     }
-  } else {
-    budgetExceeded = true;
-    tasksSkipped.push('spacing_recalculation');
-  }
-
-  // ─── Task 8: Passive TWU/TWEM decay (CP-042, §7.6) ────────
-  // Decay TWU/TWEM for entries not rated in PASSIVE_DECAY_INTERVAL sessions.
-  // Keeps stored values approximately current for cheap query-time computation.
-  if (!checkBudget()) {
-    try {
-      // CP-050: passive decay uses the threaded in-memory config (DD-L3); absent config
-      // (legacy/test) falls back to snapshot → legacy project_meta → constants.
-      const decayConfig = getDecayConfig(db, options?.config);
-      const result = db.run(`
-        UPDATE state_entries
-        SET twu  = CASE WHEN twu  * EXP(-?1 * (?4 - last_twu_session_index)) < 0.001 THEN 0.0
-                        ELSE twu  * EXP(-?1 * (?4 - last_twu_session_index)) END,
-            twem = CASE WHEN twem * EXP(-?2 * (?4 - last_twu_session_index)) < 0.001 THEN 0.0
-                        ELSE twem * EXP(-?2 * (?4 - last_twu_session_index)) END,
-            last_twu_session_index = ?4
-        WHERE invalid_at IS NULL
-          AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
-          AND last_twu_session_index IS NOT NULL
-          AND last_twu_session_index < ?4 - ?3
-          AND (twu > 0.001 OR twem > 0.001)
-      `, [decayConfig.utility_decay_rate, decayConfig.stability_decay_rate, decayConfig.passive_decay_interval, sessionIndex]);
-      tasksRun.push(`passive_decay:${result.changes}`);
-    } catch {
-      tasksRun.push('passive_decay:error');
-    }
-  } else {
-    budgetExceeded = true;
-    tasksSkipped.push('passive_decay');
   }
 
   // ─── Task 9: Federation project pruning (CP-028.06) ────────
@@ -529,6 +446,14 @@ export async function runProgrammaticMaintenance(
     budgetExceeded = true;
     tasksSkipped.push('federation_project_pruning');
   }
+
+  // CP-stm-106: maintenance is an opportunity to revisit parked work. The bound local
+  // coordinator owns ordered background drains; do not await it inside this turn's budget
+  // or duplicate its file/session/job work in a foreground maintenance task.
+  try {
+    const continuation = resumeEmbeddingDrains(db, 'maintenance');
+    if (continuation) void continuation.catch(() => { /* coordinator records its own deferred outcome */ });
+  } catch { tasksRun.push('embedding_drain_resumption:error'); }
 
   // ─── Finalize ─────────────────────────────────────────────
   const durationMs = performance.now() - startTime;
@@ -587,6 +512,35 @@ export async function getMaintenanceCandidates(db: Database): Promise<CurationRe
     longByDesign = db.query<{ count: number }, []>(`SELECT COUNT(*) AS count FROM state_entries
       WHERE ${current} AND estimated_tokens > ${OVERSIZED_ENTRY_TOKENS} AND section IN (${longByDesignSections})`).get()!.count;
   } catch (error) { longByDesign = { error: error instanceof Error ? error.message : String(error) }; }
+  // CP-stm-102 C-7 (5.2): entries the rated-useful list would show now only through carried ratings, with no renewal.
+  let carriedUnrenewed: CurationReport['carried_unrenewed'];
+  try {
+    if (!ratingCarryEnabled()) carriedUnrenewed = { count: 0, items: [] };
+    else {
+      const data = readSnapshotData(db, new Date().toISOString());
+      const days = readActiveDays(db, data.selectedMs);
+      const all = readCarriedRatings(db, data);
+      const A = (x: number) => subsequentActiveDays(days, x, data.selectedMs);
+      const rowById = new Map(data.rows.map(row => [row.id, row]));
+      const candidates: number[] = [];
+      for (const [id, list] of all) {
+        const row = rowById.get(id);
+        if (!row || !isCurrentStartRow(row) || row.epistemic_status === 'disputed') continue;
+        if (list.some(e => !e.carried && e.score >= 0.4 && A(e.at) < 30)) continue;
+        if (list.some(e => e.carried && e.score >= 0.4 && carriedRatingWithinLife(e, -Infinity, days, data.selectedMs))) candidates.push(id);
+      }
+      const out: { mentionsUnobserved?: boolean } = {};
+      const use = candidates.length ? readCarryUse(db, data, candidates, out) : new Map<number, number>();
+      const listed = candidates.filter(id => !use.has(id)).map(id => {
+        const latest = Math.max(...all.get(id)!.filter(e => e.carried && e.score >= 0.4 && carriedRatingWithinLife(e, -Infinity, days, data.selectedMs)).map(e => e.at));
+        return { id, latest };
+      }).sort((a, b) => b.latest - a.latest || rowById.get(b.id)!.foundational - rowById.get(a.id)!.foundational ||
+        newestCreated(rowById.get(a.id)!, rowById.get(b.id)!));
+      carriedUnrenewed = { count: listed.length, items: listed.slice(0, 10).map(({ id, latest }) => ({
+        entry_id: rowById.get(id)!.entry_id, title: rowById.get(id)!.title, carried_rating_at: new Date(latest).toISOString() })),
+        ...(out.mentionsUnobserved ? { mentions_unobserved: true as const } : {}) };
+    }
+  } catch (error) { carriedUnrenewed = { error: error instanceof Error ? error.message : String(error) }; }
   return {
     awaiting_summary: report(`SELECT entry_id, title, estimated_tokens FROM state_entries WHERE ${PENDING_SUMMARY_WHERE}`,
       'estimated_tokens DESC, entry_id ASC', [...ENTRY_TYPES]),
@@ -610,5 +564,44 @@ export async function getMaintenanceCandidates(db: Database): Promise<CurationRe
           WHERE ${current} AND subject_type = ? AND subject_id IS ? ORDER BY created_at ASC, entry_id ASC LIMIT 5`)
           .all(row.subject_type, row.subject_id).map(member => member.entry_id),
       })),
+    carried_unrenewed: carriedUnrenewed,
   };
+}
+
+/** CP-stm-106: explicit on-demand derived-data audit; no migrations, embedding or body/history/FTS edits. */
+export async function auditProjectVectorCurrency(db: Database, options: {
+  repair?: boolean; tables?: readonly string[]; signal?: AbortSignal;
+} = {}) {
+  const repair = options.repair === true;
+  const result = { schema: 'sams.vector-audit/1', mode: repair ? 'repair' : 'check',
+    observed_at: localOffsetTime(Date.now()), interrupted: false,
+    tables: {} as Record<string, Awaited<ReturnType<typeof auditVectorCurrency>>>,
+    skipped: {} as Record<string, string>,
+    boundary: 'Derived provenance, physical vectors and embedding status only; no embedding, re-spacing, primary content/history/FTS edits or GPU restart.' };
+  const stamp = db.query<{ name: string }, [number]>('SELECT name FROM schema_migrations WHERE version=?')
+    .get(VECTOR_PROVENANCE_MIGRATION_VERSION);
+  const conflict = vectorProvenanceSlotConflict(db);
+  if (!stamp || stamp.name !== VECTOR_PROVENANCE_MIGRATION_NAME || conflict || !vectorProvenanceAvailable(db)) {
+    throw new Error(`Vector audit refused: ${conflict ?? 'not_migrated; open this project with the compatible SAMS build first'}`);
+  }
+  const families = [...new Set(options.tables ?? vectorFamilies().map(family => family.id))];
+  for (const id of families) if (!vectorFamily(id)) throw new Error(`Vector audit refused: unregistered family ${id}`);
+  const missing = missingProvenanceTriggers(db).filter(trigger => families.includes(trigger.table));
+  if (repair && missing.length) throw new Error('Vector audit repair refused: provenance triggers are missing or changed; open the project with the compatible SAMS build to reinstall them before repair');
+  const wasQueryOnly = db.query<{ query_only: number }, []>('PRAGMA query_only').get()?.query_only === 1;
+  if (!repair && !wasQueryOnly) db.exec('PRAGMA query_only=ON');
+  try {
+    for (const id of families) {
+      if (options.signal?.aborted) { result.interrupted = true; break; }
+      const family = vectorFamily(id)!;
+      if (!vectorFamilySourcesPresent(db, family)) { result.skipped[id] = 'source_tables_missing'; continue; }
+      const auditOptions = { repair, signal: options.signal };
+      result.tables[id] = await auditVectorCurrency(db, id, auditOptions);
+      if (options.signal?.aborted || result.tables[id]!.interrupted) { result.interrupted = true; break; }
+    }
+    // Receipt contains counts only. A check never writes a receipt or clears a checking flag.
+    if (repair && !result.interrupted) db.query(`INSERT INTO project_meta(key,value) VALUES ('vector_audit_last_result',?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value,modified_at=datetime('now')`).run(JSON.stringify(result));
+    return result;
+  } finally { if (!repair && !wasQueryOnly) db.exec('PRAGMA query_only=OFF'); }
 }

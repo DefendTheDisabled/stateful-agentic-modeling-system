@@ -7,10 +7,19 @@ import type { Database } from 'bun:sqlite';
 import type { ConfiguredRoster, CrossProjectNotification, EmbeddingProvider, InjectionState, HeldSection,
   SessionStartSnapshot, SnapshotRepresentation, SnapshotProfile, InjectionMetadata } from '../types.js';
 import { readSnapshotData, isCurrentStartRow, isSessionPerformance, isProfile, newestCreated,
-  latestEventOrder, navigation, fullEntry, recentEvents, checkedCitationCues, readRatings,
+  latestEventOrder, navigation, fullEntry, recentEvents, checkedCitationCues, readRatings, readCarriedRatings, suspendDisputed,
   readActiveDays, readAgentActivity, limitOrigin, type SnapshotRow } from './snapshot-data.js';
-import { validQueryVector, readStartIndexEvidence, rankStartIndex, fitStartIndex } from './start-index.js';
-import { measureStateBlock, heldSectionLength, HELD_SECTIONS } from './formatting.js';
+import { ratingCarryEnabled } from '../constants.js';
+import { validQueryVector, readStartIndexEvidence, rankStartIndex, fitStartIndex, startIndexCapacity, curatedPrefix,
+  selectTaskBlock, type TaskBlock } from './start-index.js';
+import { measureStateBlock, heldSectionLength, heldCitations, citedNumbers, HELD_SECTIONS } from './formatting.js';
+import { findReplacement, findReplacements } from '../core/replacement.js';
+import { ownProjectForms, resolveOwnNumbers } from '../core/citations.js';
+import type { CitedCurrency, SnapshotCurrency } from '../types.js';
+import { queryVector, type QueryVectorResult } from '../embedding/query.js';
+import { startEmbeddingNotice, semanticUnavailableFor } from '../embedding/visibility.js';
+import { recordQueryEmbeddingMiss } from '../core/embedding-operational-log.js';
+import type { VectorSpace } from '../embedding/vector-space.js';
 
 export interface SnapshotSelectionInput {
   projectId: string; projectName: string; selectedAt: string; sessionBoundary: string | null;
@@ -91,6 +100,48 @@ export function allotHeldSections(
 /** Which entries are shortened to summary lines, and how many recent-change lines are kept. */
 interface Choice { backbone: Set<string>; profiles: Set<string>; pins: Set<string>; recent: number }
 
+/**
+ * CP-stm-100 §3.1: the currency at selection of every own-project number the held candidates' text can cite (a
+ * superset of what any representation renders), from one batched resolution; a failure leaves nothing marked.
+ */
+export function resolveHeldCurrency(
+  db: Database, data: ReturnType<typeof readSnapshotData>, texts: Iterable<string | null | undefined>,
+  projectName: string, uuid: string | null,
+): SnapshotCurrency {
+  try {
+    const numbers = new Set<string>();
+    for (const text of texts) if (text) for (const number of citedNumbers(text, projectName, uuid)) numbers.add(number);
+    const list = [...numbers];
+    // Each number resolves as resolveEntryIds resolves its canonical address, in one query (resolveOwnNumbers); the
+    // snapshot's own row (every active-type row, keyed by stored ID) then carries its replacement memo.
+    const forms = ownProjectForms(db);
+    const resolved = resolveOwnNumbers(db, { ...forms, name: forms.name || projectName, canonical: forms.canonical || projectName }, list);
+    const rows = list.map(number => { const hit = resolved.get(number); return hit ? data.byId.get(hit.entry_id) : undefined; });
+    // One pass over the replacement chains: old versions of one long chain share its walk (findReplacements).
+    const pending = rows.filter((row): row is SnapshotRow => !!row && row.invalid_at !== null && !data.evidence.get(row.id)!.replacement);
+    const routes = pending.length ? findReplacements(db, pending.map(row => row.id)) : new Map();
+    for (const row of pending) data.evidence.get(row.id)!.replacement = routes.get(row.id)!;
+    const states: Record<string, CitedCurrency> = {};
+    list.forEach((number, i) => {
+      const row = rows[i];
+      if (!row) { states[number] = { state: 'not_found', current_successor: null }; return; }
+      if (row.invalid_at === null) {
+        states[number] = { state: row.epistemic_status === 'eliminated' ? 'ruled_out' : row.injection_priority === 'ARCHIVE' ? 'record' : 'current',
+          current_successor: null };
+        return;
+      }
+      const evidence = data.evidence.get(row.id)!;
+      const route = evidence.replacement ??= findReplacement(db, row.id);
+      states[number] = !route.immediate ? { state: 'retired', current_successor: null }
+        : !route.current ? { state: 'replaced', current_successor: null }
+        : { state: route.immediate.via === 'merge' ? 'merged' : 'superseded', current_successor: route.current };
+    });
+    return { checked: true, uuid, states };
+  } catch {
+    return { checked: false, uuid, states: {} };
+  }
+}
+
 export async function composeSessionStart(db: Database, input: SnapshotSelectionInput): Promise<InjectionState> {
   const data = readSnapshotData(db, input.selectedAt);
   const current = data.rows.filter(isCurrentStartRow);
@@ -132,16 +183,47 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
     .sort((a, b) => typePosition(a) - typePosition(b) || latestEventOrder(data, a, b));
   for (const row of pins) reserved.add(row.entry_id);
   const recent = recentEvents(db, data, profileVisible);
+  // CP-stm-100: the project's UUID form is cited too; one resolution serves every representation the planner tries.
+  let uuid: string | null = null;
+  try { uuid = db.query<{ value: string }, []>("SELECT value FROM project_meta WHERE key = 'project_uuid'").get()?.value ?? null; }
+  catch { uuid = null; }
+  const heldCandidates = [...project, ...limits, ...backbone, ...pins, ...[...profileGroups.values()].map(group => group[0])];
+  const currency = resolveHeldCurrency(db, data, [
+    ...heldCandidates.flatMap(row => [row.title, row.content, row.compact_summary]),
+    ...recent.events.flatMap(event => [event.title, event.compact_summary, event.current_replacement?.title, event.current_replacement?.compact_summary]),
+  ], input.projectName, uuid);
+  const statusTokens = status ? Math.ceil(status.content.length / 4) : undefined;
   const universe = eligible.filter(row => !reserved.has(row.entry_id));
   let query: Float32Array | null = null;
+  let querySpace: VectorSpace | null = null;
+  let queryAttempt: QueryVectorResult | null = null;
   if (input.indexBudget > 0 && universe.length && input.prompt?.trim() && input.provider) {
-    try { query = validQueryVector(await input.provider.embedQuery(input.prompt)); }
-    catch { /* Embedding failure disables only the match head. */ }
+    const known = semanticUnavailableFor(input.provider), started = Date.now();
+    try {
+      queryAttempt = await queryVector(input.provider, input.prompt, 'start');
+      query = validQueryVector(queryAttempt.vector); querySpace = queryAttempt.space;
+    }
+    catch {
+      queryAttempt = { vector: null, space: null, ...(known ? { semantic_unavailable: known }
+        : { meaning_skipped: { reason: 'query_embedding_missed' as const, detail: 'refused' as const } }) };
+      if (!known) recordQueryEmbeddingMiss('start', 'refused', Math.max(0, Date.now() - started));
+    }
   }
-  const ratings = input.indexBudget > 0 || pins.length ? readRatings(db, data.selectedMs) : new Map();
+  // CP-stm-090 B-C2 as calibrated by CP-stm-102 C-3: carried ratings feed the rated-useful list only, within their life;
+  // leases and pin order read own ratings; a current disputed entry has none counted.
   const days = input.indexBudget > 0 ? readActiveDays(db, data.selectedMs) : [];
+  const carryOut: { mentionsUnobserved?: boolean } = {};
+  const ratings = input.indexBudget > 0 || pins.length
+    ? suspendDisputed(input.indexBudget > 0 && ratingCarryEnabled() ? readCarriedRatings(db, data, days, carryOut)
+      : readRatings(db, data.selectedMs), data.rows) : new Map();
   const owners = [...project, ...limits, ...backbone, ...pins];
-  const indexEvidence = readStartIndexEvidence(db, data, universe, owners, input.projectName, query, ratings, days);
+  const indexEvidence = readStartIndexEvidence(db, data, universe, owners, input.projectName, query, ratings, days, querySpace);
+  const startFailure = queryAttempt?.meaning_skipped ?? queryAttempt?.semantic_unavailable ?? indexEvidence.meaning_skipped;
+  const coverage = indexEvidence.meaningCoverage;
+  const partialCoverage = coverage && coverage.total > 0 && (coverage.total - coverage.covered) / coverage.total >= 0.1;
+  const embeddingNotice = !queryAttempt ? undefined : indexEvidence.queryEvaluated
+    ? partialCoverage ? startEmbeddingNotice(input.selectedAt, input.provider ?? null, coverage) : undefined
+    : startFailure ? startEmbeddingNotice(input.selectedAt, input.provider ?? null, startFailure) : undefined;
 
   // r2: shortening orders, least important first.
   const latest = (row: SnapshotRow) => data.evidence.get(row.id)?.latest ?? -Infinity;
@@ -150,7 +232,8 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
   const backboneOrder = [...backbone].sort((a, b) => (backboneCited.get(a.entry_id) ?? 0) - (backboneCited.get(b.entry_id) ?? 0) ||
     latest(a) - latest(b) || a.entry_id.localeCompare(b.entry_id)).map(row => row.entry_id);
   const usefulAt = (row: SnapshotRow) => Math.max(-Infinity,
-    ...(ratings.get(row.id) ?? []).filter((rating: { score: number }) => rating.score >= 0.4).map((rating: { at: number }) => rating.at));
+    ...(ratings.get(row.id) ?? []).filter((rating: { score: number; carried?: true }) => rating.score >= 0.4 && !rating.carried)
+      .map((rating: { at: number }) => rating.at));
   const pinKey = (row: SnapshotRow) => Math.max(latest(row), usefulAt(row));
   const pinOrder = [...pins].sort((a, b) => pinKey(a) - pinKey(b) || typePosition(b) - typePosition(a) ||
     a.entry_id.localeCompare(b.entry_id)).map(row => row.entry_id);
@@ -200,13 +283,35 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
     const { pool, represented: base, ranked } = withIndex ? indexFor(choice.recent)
       : { pool: [] as SnapshotRow[], represented: new Set<string>(), ranked: { entries: [], matchEnabled: false } };
     const represented = new Set(base);
-    const fitted = withIndex ? fitStartIndex(ranked.entries, pool.length, input.indexBudget, input.projectName, input.selectedAt) : noIndex;
+    const fullRows = [...project, ...limits, ...backbone.filter(row => !choice.backbone.has(row.entry_id)),
+      ...profileNames.filter(name => !choice.profiles.has(name)).map(name => profileGroups.get(name)![0]),
+      ...pins.filter(row => !choice.pins.has(row.entry_id))];
+    const held = [...new Map(fullRows.map(row => [row.entry_id, row])).values()].map(row => cachedFull(row));
+    // CP-stm-100 §4.2: curated prefix first (unchanged), then the task block, then the fused fill of what is left.
+    let task: TaskBlock = { state: 'none', lines: [], chars: 0, rendered: [], named: 0 };
+    if (withIndex) {
+      const capacity = startIndexCapacity(pool.length, input.indexBudget);
+      const prefix = input.indexBudget === 0 ? [] : curatedPrefix(ranked.entries, capacity, input.projectName, input.selectedAt).entries;
+      const summaryShown = new Set([...backbone.filter(row => choice.backbone.has(row.entry_id)),
+        ...profileNames.filter(name => choice.profiles.has(name)).map(name => profileGroups.get(name)![0]),
+        ...pins.filter(row => choice.pins.has(row.entry_id))].map(row => row.entry_id));
+      const recentShown = new Set(shownRecent.flatMap(event => [event.entry_id, ...(event.current_replacement ? [event.current_replacement.entry_id] : [])]));
+      task = selectTaskBlock({ db, data, project: input.projectName, uuid, opening: input.prompt, budget: input.indexBudget, capacity,
+        poolIds: new Set(pool.map(row => row.entry_id)), heldFull: new Set(held.map(entry => entry.entry_id)), summaryShown, recentShown,
+        curated: new Set(prefix.map(entry => entry.entry_id)) });
+    }
+    const poolIds = new Set(pool.map(row => row.entry_id));
+    const blockPool = new Set(task.rendered.filter(id => poolIds.has(id)));
+    const fitted = withIndex ? fitStartIndex(ranked.entries, pool.length, input.indexBudget, input.projectName, input.selectedAt,
+      task.state === 'rendered' ? { chars: task.chars, ids: blockPool } : undefined) : noIndex;
     const profiles: SnapshotProfile[] = profileNames.map(name => {
       const group = profileGroups.get(name)!;
       return { name, models: rosterModels.get(name) ?? [], representation: choice.profiles.has(name) ? summary(group[0]) : full(group[0]),
         also: group.slice(1).map(row => navigation(row, data)) };
     });
     const plan: SessionStartSnapshot = {
+      ...(task.state === 'rendered' ? { task: { lines: task.lines } } : {}),
+      currency,
       project: project.map(row => row.entry_id),
       limits: limits.map(row => ({ entry_id: row.entry_id, open_question: row.epistemic_status === 'hypothesis',
         source_checks: cues.get(row.entry_id) ?? [], origin: limitOrigin(row.tags) })),
@@ -217,11 +322,8 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
       recent: shownRecent, changed_last_seven_days: recent.sevenDayCount,
       index: fitted.entries, index_state: fitted.state,
     };
-    const fullRows = [...project, ...limits, ...backbone.filter(row => !choice.backbone.has(row.entry_id)),
-      ...profileNames.filter(name => !choice.profiles.has(name)).map(name => profileGroups.get(name)![0]),
-      ...pins.filter(row => !choice.pins.has(row.entry_id))];
-    const held = [...new Map(fullRows.map(row => [row.entry_id, row])).values()].map(row => cachedFull(row));
     for (const entry of fitted.entries) represented.add(entry.entry_id);
+    for (const id of task.rendered) represented.add(id);
     const metadata: InjectionMetadata = {
       project_id: input.projectId, project_name: input.projectName, selected_at: input.selectedAt,
       status_entry_id: status?.entry_id ?? null, selection_max_tokens: input.modelBudget,
@@ -230,9 +332,10 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
       session_boundary: input.sessionBoundary,
       cold_start: held.length === 0 && backbone.length === 0 && pins.length === 0 && profiles.length === 0 &&
         withoutProfiles.length === 0 && evidenceCount === 0 && shownRecent.length === 0 && fitted.entries.length === 0 &&
-        input.notifications.length === 0,
+        input.notifications.length === 0 && task.state !== 'rendered',
       scoring_mode: indexEvidence.queryEvaluated ? 'query_aware' : 'base', cold_start_scenario: null,
       match_list_enabled: ranked.matchEnabled,
+      ...(embeddingNotice ? { embedding_notice: embeddingNotice } : {}),
       held_model_token_budget: input.modelBudget, index_token_budget: input.indexBudget,
       yielded_sections: [
         ...(choice.pins.size ? ['standing pins'] : []),
@@ -245,6 +348,11 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
       index_pool_count: pool.length, index_candidate_count: ranked.entries.length,
       index_omitted_count: fitted.omitted, index_active_curated_count: fitted.activeCurated,
       index_reserved_count: fitted.reserved, index_unserved_curated_count: fitted.unserved,
+      ...(statusTokens !== undefined ? { status_tokens: statusTokens } : {}),
+      ...(withIndex ? { task_state: task.state, task_named_count: task.named, task_block_chars: task.state === 'rendered' ? task.chars : 0 } : {}),
+      ...(carryOut.mentionsUnobserved ? { carry_mentions_unobserved: true as const } : {}),
+      ...(input.indexBudget > 0 && ratingCarryEnabled()
+        ? { carried_reserved: fitted.entries.slice(0, fitted.reserved).filter(entry => entry.rated_useful_carried).length } : {}),
     };
     return { tier_1_content: held, tier_2_content: [], listed_pins: [],
       delta_summary: null, available_state_index: [], top_tags: '', notifications: input.notifications, metadata,
@@ -348,7 +456,12 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
     state.metadata.held_model_overage = Math.max(0, measured.modelTokens - input.modelBudget);
     // CP-stm-088 r3: about what everything except the index would take with nothing shortened (start-fit record).
     state.metadata.held_model_full_tokens = (measured.modelTokens * 4 - sum(used) + sum(need)) / 4;
+    // CP-stm-100: index_tokens is the navigation count (task block + index, §4.2); H-stale goes to metadata (§3.2).
     state.metadata.index_tokens = measured.indexTokens;
+    // CP-stm-104 3.6: the same render supplies the held units' redirect triples for the start sample.
+    const held = heldCitations(state);
+    state.metadata.held_cited_not_current = held.stats;
+    state.metadata.held_stale_pointers = held.redirects;
     chosen = state;
     const fixedNow = measured.modelTokens * 4 - sum(used);
     // The footer grows with what it reports; plan again with the larger fixed text if that pushed the block over.

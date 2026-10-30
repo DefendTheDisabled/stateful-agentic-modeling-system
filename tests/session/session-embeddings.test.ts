@@ -11,12 +11,11 @@ import {
   generateContentPreview,
   processSessionBatch,
   indexSessionPart,
-  reconcileMissingSessionMessages,
   cleanupOrphanedEmbeddings,
 } from '../../src/session/session-embeddings.js';
 import { sessionSearch } from '../../src/session/session-access.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { ProvenanceMockEmbeddingProvider as MockEmbeddingProvider } from '../fixtures/cp106-writer-fixture.js';
 import {
   SESSION_EMBED_CHUNK_SIZE,
   SESSION_EMBED_CHUNK_OVERLAP,
@@ -33,7 +32,11 @@ import {
   JAN_17_09AM,
   JAN_18_11AM,
   MIN,
+  testOwnership,
+  PROJECT_DIRS,
+  TEST_SOURCE_KEY,
 } from './session-test-helpers.js';
+import { directoryKey } from '../../src/session/session-directory.js';
 
 function setPartData(db: Database, partId: string, data: Record<string, unknown>): void {
   db.prepare('UPDATE part SET data = ? WHERE id = ?').run(JSON.stringify(data), partId);
@@ -285,7 +288,7 @@ describe('processSessionBatch', () => {
   });
 
   test('processes user and assistant messages', async () => {
-    const result = await processSessionBatch({
+    const result = await processSessionBatch({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -296,7 +299,7 @@ describe('processSessionBatch', () => {
   });
 
   test('populates session_message_embeddings table', async () => {
-    await processSessionBatch({
+    await processSessionBatch({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -310,7 +313,7 @@ describe('processSessionBatch', () => {
   });
 
   test('populates session_content_fts table', async () => {
-    await processSessionBatch({
+    await processSessionBatch({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -327,7 +330,7 @@ describe('processSessionBatch', () => {
   });
 
   test('stores correct session_id and role in embeddings', async () => {
-    await processSessionBatch({
+    await processSessionBatch({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -354,7 +357,7 @@ describe('processSessionBatch', () => {
   });
 
   test('excludes system messages', async () => {
-    await processSessionBatch({
+    await processSessionBatch({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -369,7 +372,7 @@ describe('processSessionBatch', () => {
   });
 
   test('respects batch size', async () => {
-    const result = await processSessionBatch({
+    const result = await processSessionBatch({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -384,7 +387,7 @@ describe('processSessionBatch', () => {
   test('processes messages in oldest-first order for monotonic cursor advancement', async () => {
     // ⚠ Changed from newest-first to oldest-first (audit fix: GPT HIGH #4)
     // Process with small batch to see which messages are picked first
-    await processSessionBatch({
+    await processSessionBatch({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -405,7 +408,7 @@ describe('processSessionBatch', () => {
       "SELECT value FROM project_meta WHERE key = ?"
     ).get('session_embedding_cursor');
 
-    await processSessionBatch({
+    await processSessionBatch({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -422,7 +425,7 @@ describe('processSessionBatch', () => {
 
   test('second batch call with same data is idempotent (INSERT OR IGNORE)', async () => {
     // Process all messages
-    const first = await processSessionBatch({
+    const first = await processSessionBatch({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -434,7 +437,7 @@ describe('processSessionBatch', () => {
     ).get()!.cnt;
 
     // Process again — cursor updated, so no new messages to process
-    const second = await processSessionBatch({
+    const second = await processSessionBatch({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -450,7 +453,7 @@ describe('processSessionBatch', () => {
   });
 
   test('generates content_preview for each chunk', async () => {
-    await processSessionBatch({
+    await processSessionBatch({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -465,7 +468,7 @@ describe('processSessionBatch', () => {
   });
 
   test('generates content_hash for each chunk', async () => {
-    await processSessionBatch({
+    await processSessionBatch({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -478,8 +481,8 @@ describe('processSessionBatch', () => {
     expect(nullHashes!.cnt).toBe(0);
   });
 
-  test('embedding_status is "skipped" when no embedding provider', async () => {
-    await processSessionBatch({
+  test('CP106: unavailable embedding provider leaves saved chunks pending for a later drain', async () => {
+    await processSessionBatch({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -490,11 +493,11 @@ describe('processSessionBatch', () => {
       'SELECT embedding_status, COUNT(*) AS cnt FROM session_message_embeddings GROUP BY embedding_status'
     ).all();
     expect(statuses.length).toBe(1);
-    expect(statuses[0].embedding_status).toBe('skipped');
+    expect(statuses[0].embedding_status).toBe('pending');
   });
 
   test('FTS5 content is searchable after indexing', async () => {
-    await processSessionBatch({
+    await processSessionBatch({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -515,7 +518,7 @@ describe('processSessionBatch', () => {
     }
 
     const provider = new MockEmbeddingProvider();
-    const result = await processSessionBatch({
+    const result = await processSessionBatch({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: provider,
@@ -530,7 +533,7 @@ describe('processSessionBatch', () => {
   });
 
   test('embeds all user and assistant messages (no minimum length filter)', async () => {
-    await processSessionBatch({
+    await processSessionBatch({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -551,9 +554,9 @@ describe('processSessionBatch', () => {
   });
 });
 
-// ─── CP-059: Role-aware real-time indexing + reconciliation ─────
+// ─── CP-059: Role-aware real-time indexing (reconciliation retired, CP-stm-086 B4) ─────
 
-describe('CP-059: realtime user indexing and reconciliation', () => {
+describe('CP-059: realtime user indexing', () => {
   let sessionDb: Database;
   let samsDb: Database;
   let vecAvailable: boolean;
@@ -577,7 +580,7 @@ describe('CP-059: realtime user indexing and reconciliation', () => {
   });
 
   test('indexSessionPart event predicate skips non-text and empty text payloads', async () => {
-    const nonText = await indexSessionPart({
+    const nonText = await indexSessionPart({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -590,7 +593,7 @@ describe('CP-059: realtime user indexing and reconciliation', () => {
         text: 'This text should not be indexed from a non-text event.',
       },
     });
-    const emptyText = await indexSessionPart({
+    const emptyText = await indexSessionPart({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -610,7 +613,7 @@ describe('CP-059: realtime user indexing and reconciliation', () => {
   });
 
   test('indexSessionPart indexes user text without time.end', async () => {
-    const indexed = await indexSessionPart({
+    const indexed = await indexSessionPart({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -634,7 +637,7 @@ describe('CP-059: realtime user indexing and reconciliation', () => {
   });
 
   test('indexSessionPart skips assistant text without time.end and indexes completed assistant text', async () => {
-    const skipped = await indexSessionPart({
+    const skipped = await indexSessionPart({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -655,7 +658,7 @@ describe('CP-059: realtime user indexing and reconciliation', () => {
       text: 'Here is how to implement JWT authentication. First, install the jsonwebtoken package.',
       time: { end: JAN_15_10AM + 5 * MIN + 1 },
     });
-    const indexed = await indexSessionPart({
+    const indexed = await indexSessionPart({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -685,7 +688,7 @@ describe('CP-059: realtime user indexing and reconciliation', () => {
       text: 'CP059 user multi part beta',
     });
 
-    await indexSessionPart({
+    await indexSessionPart({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -708,7 +711,7 @@ describe('CP-059: realtime user indexing and reconciliation', () => {
       text: 'CP059 assistant incomplete text should not index',
     });
 
-    await indexSessionPart({
+    await indexSessionPart({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -743,7 +746,7 @@ describe('CP-059: realtime user indexing and reconciliation', () => {
       text: 'DB source of truth beta',
     });
 
-    await indexSessionPart({
+    await indexSessionPart({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -769,238 +772,8 @@ describe('CP-059: realtime user indexing and reconciliation', () => {
     expect(indexedText).not.toContain('EVENT PAYLOAD SHOULD NOT BE INDEXED');
   });
 
-  test('reconciliation repairs user message skipped behind cursor', async () => {
-    samsDb.prepare(
-      "INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('session_embedding_cursor', ?, datetime('now'))"
-    ).run(String(JAN_15_10AM + 30 * MIN));
-
-    const repaired = await reconcileMissingSessionMessages({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      projectId: PROJECT_IDS.MAIN,
-      batchSize: 1,
-    });
-
-    expect(repaired.scanned).toBeGreaterThan(0);
-    expect(repaired.indexed).toBe(1);
-    expect(ftsContents(samsDb, SESSION_IDS.S1, 0).join('\n')).toContain('JWT tokens');
-  });
-
-  test('reconciliation treats batchSize as repair budget and scans past already-indexed candidates', async () => {
-    await indexSessionPart({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      part: { id: 'part_001', sessionID: SESSION_IDS.S1, messageID: 'msg_001', type: 'text', text: 'trigger' },
-    });
-
-    const repaired = await reconcileMissingSessionMessages({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      projectId: PROJECT_IDS.MAIN,
-      batchSize: 1,
-      scanLimit: 20,
-    });
-
-    expect(repaired.scanned).toBeGreaterThan(1);
-    expect(repaired.indexed).toBe(1);
-    expect(countEmbeddings(samsDb, SESSION_IDS.S1)).toBeGreaterThan(1);
-  });
-
-  test('non-targeted reconciliation cursor resumes across runs and resets after exhausting candidates', async () => {
-    samsDb.prepare(
-      "INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('session_embedding_cursor', '777', datetime('now'))"
-    ).run();
-
-    const sessionId = 'ses_cp059_cursor_progress';
-    const baseTime = JAN_17_09AM + 120 * MIN;
-    insertSession(sessionDb, sessionId, PROJECT_IDS.OTHER, 'CP059 cursor progress', baseTime);
-
-    const oldCount = 4;
-    for (let i = 0; i < oldCount; i++) {
-      insertMessage(sessionDb, `msg_cp059_cursor_old_${i}`, sessionId, 'user', baseTime + i * MIN);
-      insertPart(sessionDb, `part_cp059_cursor_old_${i}`, `msg_cp059_cursor_old_${i}`, sessionId, baseTime + i * MIN, {
-        type: 'text',
-        text: `CP059 cursor old indexed ${i}`,
-      });
-      await indexSessionPart({
-        sessionDb,
-        samsDb,
-        embeddingProvider: null,
-        vecAvailable: false,
-        part: {
-          id: `part_cp059_cursor_old_${i}`,
-          sessionID: sessionId,
-          messageID: `msg_cp059_cursor_old_${i}`,
-          type: 'text',
-          text: 'trigger',
-        },
-      });
-    }
-
-    insertMessage(sessionDb, 'msg_cp059_cursor_later_missing', sessionId, 'user', baseTime + oldCount * MIN);
-    insertPart(sessionDb, 'part_cp059_cursor_later_missing', 'msg_cp059_cursor_later_missing', sessionId, baseTime + oldCount * MIN, {
-      type: 'text',
-      text: 'CP059 cursor later missing should repair on resumed scan',
-    });
-
-    const first = await reconcileMissingSessionMessages({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      projectId: PROJECT_IDS.OTHER,
-      batchSize: 1,
-      scanLimit: 3,
-    });
-
-    expect(first.scanned).toBe(3);
-    expect(first.indexed).toBe(0);
-    expect(ftsContents(samsDb, sessionId, oldCount).length).toBe(0);
-    const cursorAfterFirst = samsDb.query<{ value: string }, [string]>(
-      'SELECT value FROM project_meta WHERE key = ?'
-    ).get('session_reconciliation_cursor');
-    expect(cursorAfterFirst).toBeTruthy();
-    expect(cursorAfterFirst!.value).toContain('msg_cp059_cursor_old_2');
-
-    const second = await reconcileMissingSessionMessages({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      projectId: PROJECT_IDS.OTHER,
-      batchSize: 1,
-      scanLimit: 3,
-    });
-
-    expect(second.scanned).toBe(2);
-    expect(second.indexed).toBe(1);
-    expect(ftsContents(samsDb, sessionId, oldCount).join('\n')).toContain('resumed scan');
-    expect(samsDb.query<{ value: string }, [string]>(
-      'SELECT value FROM project_meta WHERE key = ?'
-    ).get('session_reconciliation_cursor')).toBeNull();
-    expect(samsDb.query<{ value: string }, [string]>(
-      'SELECT value FROM project_meta WHERE key = ?'
-    ).get('session_embedding_cursor')!.value).toBe('777');
-  });
-
-  test('targeted reconciliation ignores and preserves the global reconciliation cursor', async () => {
-    const sentinelCursor = JSON.stringify({ time_created: JAN_17_09AM, message_id: 'msg_cursor_sentinel' });
-    samsDb.prepare(
-      "INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('session_reconciliation_cursor', ?, datetime('now'))"
-    ).run(sentinelCursor);
-
-    const repaired = await reconcileMissingSessionMessages({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      projectId: PROJECT_IDS.MAIN,
-      sessionId: SESSION_IDS.S1,
-      batchSize: 1,
-      scanLimit: 2,
-    });
-
-    expect(repaired.indexed).toBe(1);
-    expect(samsDb.query<{ value: string }, [string]>(
-      'SELECT value FROM project_meta WHERE key = ?'
-    ).get('session_reconciliation_cursor')!.value).toBe(sentinelCursor);
-  });
-
-  test('reconciliation repairs CP-040 textless-fetched-message cursor skip', async () => {
-    await processSessionBatch({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      batchSize: 4,
-      projectId: PROJECT_IDS.MAIN,
-    });
-
-    expect(ftsContents(samsDb, SESSION_IDS.S1, 3).length).toBe(0);
-    insertPart(sessionDb, 'part_004_late_text', 'msg_004', SESSION_IDS.S1, JAN_15_10AM + 15 * MIN + 1, {
-      type: 'text',
-      text: 'Late text after cursor skip for CP059 repair',
-      time: { end: JAN_15_10AM + 15 * MIN + 2 },
-    });
-
-    const repaired = await reconcileMissingSessionMessages({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      projectId: PROJECT_IDS.MAIN,
-      batchSize: 10,
-    });
-
-    expect(repaired.indexed).toBeGreaterThan(0);
-    expect(ftsContents(samsDb, SESSION_IDS.S1, 3).join('\n')).toContain('Late text after cursor skip');
-  });
-
-  test('reconciliation fails closed on missing/empty projectId and verifies targeted session ownership', async () => {
-    const omitted = await reconcileMissingSessionMessages({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false });
-    const explicitNull = await reconcileMissingSessionMessages({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: null });
-    const empty = await reconcileMissingSessionMessages({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: '   ' });
-    expect(omitted.indexed).toBe(0);
-    expect(explicitNull.indexed).toBe(0);
-    expect(empty.indexed).toBe(0);
-
-    insertSession(sessionDb, 'ses_cp059_other', PROJECT_IDS.OTHER, 'Other CP059', JAN_17_09AM + 60 * MIN);
-    insertMessage(sessionDb, 'msg_cp059_other', 'ses_cp059_other', 'user', JAN_17_09AM + 60 * MIN);
-    insertPart(sessionDb, 'part_cp059_other', 'msg_cp059_other', 'ses_cp059_other', JAN_17_09AM + 60 * MIN, {
-      type: 'text',
-      text: 'Other project CP059 should not index',
-    });
-    const wrongProjectTarget = await reconcileMissingSessionMessages({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      projectId: PROJECT_IDS.MAIN,
-      sessionId: 'ses_cp059_other',
-    });
-    expect(wrongProjectTarget.indexed).toBe(0);
-    expect(countEmbeddings(samsDb, 'ses_cp059_other')).toBe(0);
-  });
-
-  test('same-timestamp messages resolve deterministic message_index via id tie-breaker', async () => {
-    const sessionId = 'ses_cp059_same_time';
-    const sameTime = JAN_17_09AM + 90 * MIN;
-    insertSession(sessionDb, sessionId, PROJECT_IDS.MAIN, 'Same time ordering', sameTime);
-    insertMessage(sessionDb, 'msg_cp059_b', sessionId, 'user', sameTime);
-    insertMessage(sessionDb, 'msg_cp059_a', sessionId, 'user', sameTime);
-    insertPart(sessionDb, 'part_cp059_b', 'msg_cp059_b', sessionId, sameTime, { type: 'text', text: 'same timestamp B' });
-    insertPart(sessionDb, 'part_cp059_a', 'msg_cp059_a', sessionId, sameTime, { type: 'text', text: 'same timestamp A' });
-
-    await indexSessionPart({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      part: { id: 'part_cp059_b', sessionID: sessionId, messageID: 'msg_cp059_b', type: 'text', text: 'trigger' },
-    });
-    expect(ftsContents(samsDb, sessionId, 1).join('\n')).toContain('same timestamp B');
-
-    const repaired = await reconcileMissingSessionMessages({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      projectId: PROJECT_IDS.MAIN,
-      sessionId,
-      batchSize: 10,
-    });
-    expect(repaired.indexed).toBeGreaterThan(0);
-    expect(ftsContents(samsDb, sessionId, 0).join('\n')).toContain('same timestamp A');
-  });
-
   test('replace path preserves FTS/metadata parity and removes stale chunks', async () => {
-    await indexSessionPart({
+    await indexSessionPart({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -1015,7 +788,7 @@ describe('CP-059: realtime user indexing and reconciliation', () => {
     ).run(9999, SESSION_IDS.S1, 0, 99, 'stale orphan FTS content for CP059');
 
     setPartData(sessionDb, 'part_001', { type: 'text', text: 'CP059 changed replacement content' });
-    await indexSessionPart({
+    await indexSessionPart({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -1054,14 +827,14 @@ describe('CP-059: realtime user indexing and reconciliation', () => {
     ).get()!.cnt);
   });
 
-  test('real-time, batch, reconciliation, and session_search remain idempotent on identical content', async () => {
+  test('real-time, batch, and session_search remain idempotent on identical content', async () => {
     insertMessage(sessionDb, 'msg_cp059_unique_search', SESSION_IDS.S2, 'user', JAN_16_14PM + 30 * MIN);
     insertPart(sessionDb, 'part_cp059_unique_search', 'msg_cp059_unique_search', SESSION_IDS.S2, JAN_16_14PM + 30 * MIN, {
       type: 'text',
       text: 'SAMS USER INDEX CP059 UNIQUE PHRASE',
     });
 
-    await indexSessionPart({
+    await indexSessionPart({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -1070,8 +843,7 @@ describe('CP-059: realtime user indexing and reconciliation', () => {
     });
     const countAfterRealtime = countEmbeddings(samsDb);
 
-    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN });
-    await reconcileMissingSessionMessages({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, projectId: PROJECT_IDS.MAIN, batchSize: 50 });
+    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, ownership: testOwnership() });
 
     const rowsForMessage = samsDb.query<{ cnt: number }, [string, number]>(
       'SELECT COUNT(*) AS cnt FROM session_message_embeddings WHERE session_id = ? AND message_index = ?'
@@ -1093,7 +865,7 @@ describe('CP-059: realtime user indexing and reconciliation', () => {
       samsDb,
       embeddingProvider: null,
       vecAvailable: false,
-      projectId: PROJECT_IDS.MAIN,
+      ownership: testOwnership(),
     });
 
     const assistantText = ftsContents(samsDb, SESSION_IDS.S1, 1).join('\n');
@@ -1169,7 +941,7 @@ describe('stored notices are not indexed (CP-stm-078 §4.9)', () => {
 
   test('batch: a notice is skipped, later positions keep the notice in the count, an unmarked synthetic message is indexed', async () => {
     insertSyntheticUser(sessionDb, 'msg_synth', SESSION_IDS.S2, JAN_16_14PM + 12 * MIN, SYNTH_TEXT);
-    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false });
+    await processSessionBatch({ ownership: testOwnership(), sessionDb, samsDb, embeddingProvider: null, vecAvailable: false });
 
     expect(ftsHits('zebracrossing')).toBe(0);
     expect(previewAt(SESSION_IDS.S2, 2)).toBeNull();
@@ -1182,7 +954,7 @@ describe('stored notices are not indexed (CP-stm-078 §4.9)', () => {
     const lastTime = JAN_18_11AM + 30 * MIN;
     insertNotice(sessionDb, 'msg_notice_sams', SESSION_IDS.S4, lastTime,
       { producer: 'sams', key: 'start:1:a', kind: 'context' }, '<sams:state>block</sams:state>');
-    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false });
+    await processSessionBatch({ ownership: testOwnership(), sessionDb, samsDb, embeddingProvider: null, vecAvailable: false });
 
     const cursor = samsDb.query<{ value: string }, [string]>(
       'SELECT value FROM project_meta WHERE key = ?'
@@ -1192,7 +964,7 @@ describe('stored notices are not indexed (CP-stm-078 §4.9)', () => {
   });
 
   test('real-time: a notice part event indexes nothing; the same event for an unmarked synthetic message indexes it', async () => {
-    const skipped = await indexSessionPart({
+    const skipped = await indexSessionPart({ ownership: testOwnership(), 
       sessionDb, samsDb, embeddingProvider: null, vecAvailable: false,
       part: { id: 'part_msg_notice_icm', sessionID: SESSION_IDS.S2, messageID: 'msg_notice_icm', type: 'text', text: NOTICE_TEXT },
     });
@@ -1200,27 +972,11 @@ describe('stored notices are not indexed (CP-stm-078 §4.9)', () => {
     expect(countEmbeddings(samsDb, SESSION_IDS.S2)).toBe(0);
 
     insertSyntheticUser(sessionDb, 'msg_synth_rt', SESSION_IDS.S2, JAN_16_14PM + 12 * MIN, SYNTH_TEXT);
-    const indexed = await indexSessionPart({
+    const indexed = await indexSessionPart({ ownership: testOwnership(), 
       sessionDb, samsDb, embeddingProvider: null, vecAvailable: false,
       part: { id: 'part_msg_synth_rt', sessionID: SESSION_IDS.S2, messageID: 'msg_synth_rt', type: 'text', text: SYNTH_TEXT },
     });
     expect(indexed).toBeGreaterThan(0);
-    expect(previewAt(SESSION_IDS.S2, 4)).toContain('quillfeather');
-  });
-
-  test('reconciliation: a notice is never a candidate; the messages around it keep their positions', async () => {
-    insertSyntheticUser(sessionDb, 'msg_synth_rc', SESSION_IDS.S2, JAN_16_14PM + 12 * MIN, SYNTH_TEXT);
-    const result = await reconcileMissingSessionMessages({
-      sessionDb, samsDb, embeddingProvider: null, vecAvailable: false,
-      projectId: PROJECT_IDS.MAIN, sessionId: SESSION_IDS.S2, batchSize: 50,
-    });
-
-    // Candidates: 005, 007 and the synthetic message. 006's seeded assistant part has no
-    // time.end, so it is not a candidate; the notice would make this 4 if it were one.
-    expect(result.scanned).toBe(3);
-    expect(ftsHits('zebracrossing')).toBe(0);
-    expect(previewAt(SESSION_IDS.S2, 2)).toBeNull();
-    expect(previewAt(SESSION_IDS.S2, 3)).toContain('That fixed it');
     expect(previewAt(SESSION_IDS.S2, 4)).toContain('quillfeather');
   });
 });
@@ -1248,7 +1004,7 @@ describe('cleanupOrphanedEmbeddings', () => {
 
   test('retains embeddings when source sessions still exist', async () => {
     // First, index all sessions
-    await processSessionBatch({
+    await processSessionBatch({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -1261,7 +1017,7 @@ describe('cleanupOrphanedEmbeddings', () => {
     expect(beforeCount).toBeGreaterThan(0);
 
     // Cleanup — all sessions still exist in OpenCode DB
-    const result = cleanupOrphanedEmbeddings(sessionDb, samsDb, false);
+    const result = cleanupOrphanedEmbeddings(sessionDb, samsDb, false, TEST_SOURCE_KEY);
     expect(result.deletedRows).toBe(0);
     expect(result.deletedSessions).toEqual([]);
 
@@ -1274,7 +1030,7 @@ describe('cleanupOrphanedEmbeddings', () => {
 
   test('deletes embeddings for sessions removed from OpenCode', async () => {
     // Index all sessions
-    await processSessionBatch({
+    await processSessionBatch({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -1288,7 +1044,7 @@ describe('cleanupOrphanedEmbeddings', () => {
     sessionDb.exec(`DELETE FROM session WHERE id = '${SESSION_IDS.S2}'`);
     sessionDb.exec('PRAGMA foreign_keys = ON');
 
-    const result = cleanupOrphanedEmbeddings(sessionDb, samsDb, false);
+    const result = cleanupOrphanedEmbeddings(sessionDb, samsDb, false, TEST_SOURCE_KEY);
     expect(result.deletedRows).toBeGreaterThan(0);
     expect(result.deletedSessions).toContain(SESSION_IDS.S2);
     expect(result.deletedSessions.length).toBe(1);
@@ -1307,7 +1063,7 @@ describe('cleanupOrphanedEmbeddings', () => {
   });
 
   test('deletes from FTS table for orphaned sessions', async () => {
-    await processSessionBatch({
+    await processSessionBatch({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -1327,7 +1083,7 @@ describe('cleanupOrphanedEmbeddings', () => {
     sessionDb.exec(`DELETE FROM session WHERE id = '${SESSION_IDS.S2}'`);
     sessionDb.exec('PRAGMA foreign_keys = ON');
 
-    cleanupOrphanedEmbeddings(sessionDb, samsDb, false);
+    cleanupOrphanedEmbeddings(sessionDb, samsDb, false, TEST_SOURCE_KEY);
 
     // FTS rows for S2 should be gone
     const ftsAfter = samsDb.query<{ cnt: number }, [string]>(
@@ -1337,7 +1093,7 @@ describe('cleanupOrphanedEmbeddings', () => {
   });
 
   test('returns correct count of deleted rows', async () => {
-    await processSessionBatch({
+    await processSessionBatch({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -1356,13 +1112,13 @@ describe('cleanupOrphanedEmbeddings', () => {
     sessionDb.exec(`DELETE FROM session WHERE id = '${SESSION_IDS.S2}'`);
     sessionDb.exec('PRAGMA foreign_keys = ON');
 
-    const result = cleanupOrphanedEmbeddings(sessionDb, samsDb, false);
+    const result = cleanupOrphanedEmbeddings(sessionDb, samsDb, false, TEST_SOURCE_KEY);
     expect(result.deletedRows).toBe(s2EmbCount);
   });
 
   test('handles empty embeddings table gracefully', () => {
     // No data indexed — should not throw
-    const result = cleanupOrphanedEmbeddings(sessionDb, samsDb, false);
+    const result = cleanupOrphanedEmbeddings(sessionDb, samsDb, false, TEST_SOURCE_KEY);
     expect(result.deletedRows).toBe(0);
     expect(result.deletedSessions).toEqual([]);
   });
@@ -1371,7 +1127,7 @@ describe('cleanupOrphanedEmbeddings', () => {
     if (!vecAvailable) return;
 
     const provider = new MockEmbeddingProvider();
-    await processSessionBatch({
+    await processSessionBatch({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: provider,
@@ -1391,14 +1147,14 @@ describe('cleanupOrphanedEmbeddings', () => {
     sessionDb.exec(`DELETE FROM session WHERE id = '${SESSION_IDS.S2}'`);
     sessionDb.exec('PRAGMA foreign_keys = ON');
 
-    const result = cleanupOrphanedEmbeddings(sessionDb, samsDb, true);
+    const result = cleanupOrphanedEmbeddings(sessionDb, samsDb, true, TEST_SOURCE_KEY);
     expect(result.deletedRows).toBeGreaterThan(0);
     expect(result.deletedSessions).toContain(SESSION_IDS.S2);
     expect(countVecRows(samsDb, s2Rowids)).toBe(0);
   });
 
   test('handles multiple orphaned sessions at once', async () => {
-    await processSessionBatch({
+    await processSessionBatch({ ownership: testOwnership(), 
       sessionDb,
       samsDb,
       embeddingProvider: null,
@@ -1414,7 +1170,7 @@ describe('cleanupOrphanedEmbeddings', () => {
     }
     sessionDb.exec('PRAGMA foreign_keys = ON');
 
-    const result = cleanupOrphanedEmbeddings(sessionDb, samsDb, false);
+    const result = cleanupOrphanedEmbeddings(sessionDb, samsDb, false, TEST_SOURCE_KEY);
     expect(result.deletedSessions.sort()).toEqual([SESSION_IDS.S1, SESSION_IDS.S3].sort());
     expect(result.deletedRows).toBeGreaterThan(0);
 
@@ -1427,33 +1183,44 @@ describe('cleanupOrphanedEmbeddings', () => {
   });
 });
 
-// ─── CP-040: Project Scoping Tests ─────────────────────────────
+// ─── CP-040 → CP-stm-094 E: directory admission and source-scoped cleanup ───
 
-describe('CP-040: processSessionBatch with projectId', () => {
+function addOtherDirectorySession(sessionDb: Database, text: string): void {
+  sessionDb.prepare(
+    'INSERT INTO session (id, project_id, parent_id, title, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?)'
+  ).run('ses_other_001', PROJECT_IDS.OTHER, null, 'Other project session', JAN_17_09AM + 30 * MIN, JAN_17_09AM + 40 * MIN);
+  sessionDb.prepare(
+    'INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)'
+  ).run('msg_other_001', 'ses_other_001', JAN_17_09AM + 30 * MIN, JAN_17_09AM + 30 * MIN,
+    JSON.stringify({ role: 'user' }));
+  sessionDb.prepare(
+    'INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)'
+  ).run('part_other_001', 'msg_other_001', 'ses_other_001', JAN_17_09AM + 30 * MIN, JAN_17_09AM + 30 * MIN,
+    JSON.stringify({ type: 'text', text }));
+}
+
+function indexedSessionIds(samsDb: Database): string[] {
+  return samsDb.query<{ session_id: string }, []>(
+    'SELECT DISTINCT session_id FROM session_message_embeddings'
+  ).all().map(r => r.session_id);
+}
+
+function catalog(samsDb: Database): Map<string, { directory_key: string | null; source_key: string | null }> {
+  return new Map(samsDb.query<{ session_id: string; directory_key: string | null; source_key: string | null }, []>(
+    'SELECT session_id, directory_key, source_key FROM session_index_directories'
+  ).all().map(r => [r.session_id, { directory_key: r.directory_key, source_key: r.source_key }]));
+}
+
+describe('CP-stm-094 E: processSessionBatch admits by directory, not repository ID', () => {
   let sessionDb: Database;
   let samsDb: Database;
-  let vecAvailable: boolean;
 
   beforeEach(() => {
     sessionDb = createOpenCodeTestDb();
     seedOpenCodeData(sessionDb);
-
-    // Add a session belonging to OTHER project for cross-project testing
-    sessionDb.prepare(
-      'INSERT INTO session (id, project_id, parent_id, title, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?)'
-    ).run('ses_other_001', PROJECT_IDS.OTHER, null, 'Other project session', JAN_17_09AM + 30 * MIN, JAN_17_09AM + 40 * MIN);
-    sessionDb.prepare(
-      'INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)'
-    ).run('msg_other_001', 'ses_other_001', JAN_17_09AM + 30 * MIN, JAN_17_09AM + 30 * MIN,
-      JSON.stringify({ role: 'user' }));
-    sessionDb.prepare(
-      'INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)'
-    ).run('part_other_001', 'msg_other_001', 'ses_other_001', JAN_17_09AM + 30 * MIN, JAN_17_09AM + 30 * MIN,
-      JSON.stringify({ type: 'text', text: 'This message belongs to the other project and should be excluded.' }));
-
+    addOtherDirectorySession(sessionDb, 'This message belongs to the other project and should be excluded.');
     const sams = createTestDb();
     samsDb = sams.db;
-    vecAvailable = sams.vecAvailable;
     seedProjectMeta(samsDb);
     ensureSessionFTS(samsDb);
   });
@@ -1463,146 +1230,88 @@ describe('CP-040: processSessionBatch with projectId', () => {
     cleanupDb(samsDb);
   });
 
-  test('with projectId filters to only that project\'s sessions', async () => {
+  test('indexes only sessions recorded in the current directory', async () => {
     const result = await processSessionBatch({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      projectId: PROJECT_IDS.MAIN,
+      sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, ownership: testOwnership(),
     });
-
     expect(result.processed).toBeGreaterThan(0);
-
-    // Only MAIN project sessions should be indexed
-    const sessions = samsDb.query<{ session_id: string }, []>(
-      'SELECT DISTINCT session_id FROM session_message_embeddings'
-    ).all();
-    const sessionIds = sessions.map(r => r.session_id);
-    expect(sessionIds).toContain(SESSION_IDS.S1);
-    expect(sessionIds).toContain(SESSION_IDS.S2);
-    expect(sessionIds).toContain(SESSION_IDS.S3);
-    expect(sessionIds).not.toContain('ses_other_001');
+    const ids = indexedSessionIds(samsDb);
+    expect(ids).toContain(SESSION_IDS.S1);
+    expect(ids).toContain(SESSION_IDS.S2);
+    expect(ids).toContain(SESSION_IDS.S3);
+    expect(ids).not.toContain('ses_other_001');
   });
 
-  test('without projectId indexes all projects (regression baseline)', async () => {
+  test('the text write certifies own sessions with directory and producing source', async () => {
+    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, ownership: testOwnership() });
+    const rows = catalog(samsDb);
+    const mainKey = directoryKey(PROJECT_DIRS.MAIN);
+    for (const id of [SESSION_IDS.S1, SESSION_IDS.S2, SESSION_IDS.S3, SESSION_IDS.S4]) {
+      expect(rows.get(id)).toEqual({ directory_key: mainKey, source_key: TEST_SOURCE_KEY });
+    }
+    expect(rows.has('ses_other_001')).toBe(false);
+  });
+
+  test('the other directory admits only its own session; repository ID is not scope', async () => {
+    // Same repository ID as MAIN, recorded in OTHER's directory: OTHER owns it, MAIN does not.
+    sessionDb.exec(`UPDATE session SET directory = '${PROJECT_DIRS.OTHER.replace(/'/g, "''")}' WHERE id = '${SESSION_IDS.S2}'`);
+    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, ownership: testOwnership(PROJECT_DIRS.OTHER) });
+    expect(indexedSessionIds(samsDb).sort()).toEqual(['ses_other_001', SESSION_IDS.S2].sort());
+  });
+
+  test('missing ownership refuses: there is no unscoped indexing mode', async () => {
+    const result = await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false });
+    expect(result.processed).toBe(0);
+    expect(result.fetched).toBe(0);
+    expect(indexedSessionIds(samsDb)).toEqual([]);
+  });
+
+  test('explicit null ownership refuses (defense-in-depth)', async () => {
+    const result = await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, ownership: null });
+    expect(result.processed).toBe(0);
+    expect(result.fetched).toBe(0);
+  });
+
+  test('a near-prefix sibling directory matches nothing', async () => {
     const result = await processSessionBatch({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      // No projectId — should index everything
+      sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, ownership: testOwnership(`${PROJECT_DIRS.MAIN}x`),
     });
-
-    expect(result.processed).toBeGreaterThan(0);
-
-    const sessions = samsDb.query<{ session_id: string }, []>(
-      'SELECT DISTINCT session_id FROM session_message_embeddings'
-    ).all();
-    const sessionIds = sessions.map(r => r.session_id);
-    // Without scoping, OTHER project session should also be indexed
-    expect(sessionIds).toContain('ses_other_001');
+    expect(result.fetched).toBe(0);
+    expect(result.processed).toBe(0);
   });
 
   test('returns fetched count in result', async () => {
-    const result = await processSessionBatch({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      projectId: PROJECT_IDS.MAIN,
-    });
-
+    const result = await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, ownership: testOwnership() });
     expect(result.fetched).toBeGreaterThan(0);
-    // fetched >= processed (some messages may have no text parts)
     expect(result.fetched).toBeGreaterThanOrEqual(result.processed);
   });
 
-  test('fetched is 0 when no messages match project', async () => {
-    const result = await processSessionBatch({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      projectId: 'nonexistent_project_id',
-    });
-
-    expect(result.fetched).toBe(0);
-    expect(result.processed).toBe(0);
-  });
-
-  test('rejects explicit null projectId (defense-in-depth)', async () => {
-    const result = await processSessionBatch({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      projectId: null,
-    });
-
-    expect(result.processed).toBe(0);
-    expect(result.fetched).toBe(0);
-  });
-
   test('cursor advances past textless messages', async () => {
-    // msg_004 is an assistant message with no text parts (tool-only).
-    // The cursor should advance past it so subsequent batches don't re-fetch it.
-    // Process with batchSize: 4 to get the first 4 user/assistant messages of S1
     const result1 = await processSessionBatch({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      batchSize: 4,
-      projectId: PROJECT_IDS.MAIN,
+      sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, batchSize: 4, ownership: testOwnership(),
     });
-
-    // Result should show fetched >= 4 (including textless messages)
     expect(result1.fetched).toBeGreaterThanOrEqual(4);
-
-    // Second batch should NOT re-fetch the same messages
     const result2 = await processSessionBatch({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      batchSize: 4,
-      projectId: PROJECT_IDS.MAIN,
+      sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, batchSize: 4, ownership: testOwnership(),
     });
-
-    // Second batch should have fetched new messages (from remaining sessions)
-    // If cursor stalled, it would re-fetch the same messages and processed would stay 0
-    // Total across both batches should cover all 11 text-bearing messages
-    const totalProcessed = result1.processed + result2.processed;
-    expect(totalProcessed).toBeGreaterThan(result1.processed); // second batch processed something
+    expect(result1.processed + result2.processed).toBeGreaterThan(result1.processed);
   });
 });
 
-describe('CP-040: cleanupOrphanedEmbeddings with projectId', () => {
+describe('CP-stm-094 E5: cleanupOrphanedEmbeddings removes only the producer\'s gone sessions', () => {
   let sessionDb: Database;
   let samsDb: Database;
+  const otherSource = process.platform === 'win32' ? 'w1:d:/elsewhere/opencode-v2.db' : 'p1:/elsewhere/opencode-v2.db';
 
-  beforeEach(() => {
+  beforeEach(async () => {
     sessionDb = createOpenCodeTestDb();
     seedOpenCodeData(sessionDb);
-
-    // Add OTHER project session
-    sessionDb.prepare(
-      'INSERT INTO session (id, project_id, parent_id, title, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?)'
-    ).run('ses_other_001', PROJECT_IDS.OTHER, null, 'Other project session', JAN_17_09AM + 30 * MIN, JAN_17_09AM + 40 * MIN);
-    sessionDb.prepare(
-      'INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)'
-    ).run('msg_other_001', 'ses_other_001', JAN_17_09AM + 30 * MIN, JAN_17_09AM + 30 * MIN,
-      JSON.stringify({ role: 'user' }));
-    sessionDb.prepare(
-      'INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)'
-    ).run('part_other_001', 'msg_other_001', 'ses_other_001', JAN_17_09AM + 30 * MIN, JAN_17_09AM + 30 * MIN,
-      JSON.stringify({ type: 'text', text: 'Other project content for cross-project contamination test.' }));
-
+    addOtherDirectorySession(sessionDb, 'Other project content for the cleanup tests.');
     const sams = createTestDb();
     samsDb = sams.db;
     seedProjectMeta(samsDb);
     ensureSessionFTS(samsDb);
+    await processSessionBatch({ sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, ownership: testOwnership() });
   });
 
   afterEach(() => {
@@ -1610,110 +1319,52 @@ describe('CP-040: cleanupOrphanedEmbeddings with projectId', () => {
     cleanupDb(samsDb);
   });
 
-  test('without projectId only cleans deleted sessions (backward-compatible)', async () => {
-    // Index everything (no project scoping — simulates contaminated state)
-    await processSessionBatch({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-    });
-
-    // All sessions including OTHER should be indexed
-    const beforeSessions = samsDb.query<{ session_id: string }, []>(
-      'SELECT DISTINCT session_id FROM session_message_embeddings'
-    ).all().map(r => r.session_id);
-    expect(beforeSessions).toContain('ses_other_001');
-
-    // Cleanup without projectId — should NOT remove cross-project sessions (they still exist)
-    const result = cleanupOrphanedEmbeddings(sessionDb, samsDb, false);
-    expect(result.deletedRows).toBe(0);
-
-    // OTHER project session should still be indexed
-    const afterSessions = samsDb.query<{ session_id: string }, []>(
-      'SELECT DISTINCT session_id FROM session_message_embeddings'
-    ).all().map(r => r.session_id);
-    expect(afterSessions).toContain('ses_other_001');
-  });
-
-  test('with projectId cleans cross-project contamination', async () => {
-    // Index everything (no project scoping — simulates contaminated state)
-    await processSessionBatch({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-    });
-
-    // Verify contamination exists
-    const beforeOtherCount = samsDb.query<{ cnt: number }, [string]>(
-      'SELECT COUNT(*) as cnt FROM session_message_embeddings WHERE session_id = ?'
-    ).get('ses_other_001')!.cnt;
-    expect(beforeOtherCount).toBeGreaterThan(0);
-
-    // Cleanup WITH projectId — should remove OTHER project sessions
-    const result = cleanupOrphanedEmbeddings(sessionDb, samsDb, false, PROJECT_IDS.MAIN);
-    expect(result.deletedRows).toBeGreaterThan(0);
-    expect(result.deletedSessions).toContain('ses_other_001');
-
-    // OTHER project embeddings should be gone
-    const afterOtherCount = samsDb.query<{ cnt: number }, [string]>(
-      'SELECT COUNT(*) as cnt FROM session_message_embeddings WHERE session_id = ?'
-    ).get('ses_other_001')!.cnt;
-    expect(afterOtherCount).toBe(0);
-
-    // MAIN project embeddings should be untouched
-    const mainCount = samsDb.query<{ cnt: number }, [string]>(
-      'SELECT COUNT(*) as cnt FROM session_message_embeddings WHERE session_id = ?'
-    ).get(SESSION_IDS.S1)!.cnt;
-    expect(mainCount).toBeGreaterThan(0);
-  });
-
-  test('with projectId also cleans deleted sessions', async () => {
-    // Index only MAIN project
-    await processSessionBatch({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-      projectId: PROJECT_IDS.MAIN,
-    });
-
-    // Delete S2 from OpenCode
+  function deleteHostSession(id: string): void {
     sessionDb.exec('PRAGMA foreign_keys = OFF');
-    sessionDb.exec(`DELETE FROM part WHERE session_id = '${SESSION_IDS.S2}'`);
-    sessionDb.exec(`DELETE FROM message WHERE session_id = '${SESSION_IDS.S2}'`);
-    sessionDb.exec(`DELETE FROM session WHERE id = '${SESSION_IDS.S2}'`);
+    sessionDb.exec(`DELETE FROM part WHERE session_id = '${id}'`);
+    sessionDb.exec(`DELETE FROM message WHERE session_id = '${id}'`);
+    sessionDb.exec(`DELETE FROM session WHERE id = '${id}'`);
     sessionDb.exec('PRAGMA foreign_keys = ON');
+  }
 
-    // Cleanup with projectId — should find both types of orphans
-    const result = cleanupOrphanedEmbeddings(sessionDb, samsDb, false, PROJECT_IDS.MAIN);
-    expect(result.deletedSessions).toContain(SESSION_IDS.S2);
+  test('an own session deleted from its producing store is removed with its FTS rows and record', () => {
+    deleteHostSession(SESSION_IDS.S2);
+    const result = cleanupOrphanedEmbeddings(sessionDb, samsDb, false, TEST_SOURCE_KEY);
+    expect(result.deletedSessions).toEqual([SESSION_IDS.S2]);
     expect(result.deletedRows).toBeGreaterThan(0);
+    expect(indexedSessionIds(samsDb)).not.toContain(SESSION_IDS.S2);
+    expect(samsDb.query<{ n: number }, [string]>('SELECT COUNT(*) AS n FROM session_content_fts WHERE session_id = ?').get(SESSION_IDS.S2)!.n).toBe(0);
+    expect(catalog(samsDb).has(SESSION_IDS.S2)).toBe(false);
+    expect(indexedSessionIds(samsDb)).toContain(SESSION_IDS.S1);
   });
 
-  test('also cleans FTS rows for cross-project sessions', async () => {
-    // Index everything (contaminated)
-    await processSessionBatch({
-      sessionDb,
-      samsDb,
-      embeddingProvider: null,
-      vecAvailable: false,
-    });
+  test('no directory-mismatch purge: a session whose directory changed stays indexed', () => {
+    sessionDb.exec(`UPDATE session SET directory = '${PROJECT_DIRS.OTHER.replace(/'/g, "''")}' WHERE id = '${SESSION_IDS.S1}'`);
+    const result = cleanupOrphanedEmbeddings(sessionDb, samsDb, false, TEST_SOURCE_KEY);
+    expect(result.deletedRows).toBe(0);
+    expect(indexedSessionIds(samsDb)).toContain(SESSION_IDS.S1);
+  });
 
-    // Verify FTS contamination exists
-    const ftsBefore = samsDb.query<{ cnt: number }, [string]>(
-      'SELECT COUNT(*) as cnt FROM session_content_fts WHERE session_id = ?'
-    ).get('ses_other_001')!.cnt;
-    expect(ftsBefore).toBeGreaterThan(0);
+  test('another producer\'s absent session survives this store\'s cleanup', () => {
+    samsDb.prepare('UPDATE session_index_directories SET source_key = ? WHERE session_id = ?').run(otherSource, SESSION_IDS.S2);
+    deleteHostSession(SESSION_IDS.S2);
+    expect(cleanupOrphanedEmbeddings(sessionDb, samsDb, false, TEST_SOURCE_KEY).deletedRows).toBe(0);
+    expect(indexedSessionIds(samsDb)).toContain(SESSION_IDS.S2);
+    // The producer that owns the tag may remove it once its own store lacks the session.
+    const byOwner = cleanupOrphanedEmbeddings(sessionDb, samsDb, false, otherSource);
+    expect(byOwner.deletedSessions).toEqual([SESSION_IDS.S2]);
+  });
 
-    // Cleanup with projectId
-    cleanupOrphanedEmbeddings(sessionDb, samsDb, false, PROJECT_IDS.MAIN);
+  test('untagged legacy rows are not erased by absence inference', () => {
+    samsDb.prepare('DELETE FROM session_index_directories WHERE session_id = ?').run(SESSION_IDS.S3);
+    deleteHostSession(SESSION_IDS.S3);
+    expect(cleanupOrphanedEmbeddings(sessionDb, samsDb, false, TEST_SOURCE_KEY).deletedRows).toBe(0);
+    expect(indexedSessionIds(samsDb)).toContain(SESSION_IDS.S3);
+  });
 
-    // FTS rows for OTHER should be gone
-    const ftsAfter = samsDb.query<{ cnt: number }, [string]>(
-      'SELECT COUNT(*) as cnt FROM session_content_fts WHERE session_id = ?'
-    ).get('ses_other_001')!.cnt;
-    expect(ftsAfter).toBe(0);
+  test('without a known source nothing is deleted', () => {
+    deleteHostSession(SESSION_IDS.S2);
+    expect(cleanupOrphanedEmbeddings(sessionDb, samsDb, false).deletedRows).toBe(0);
+    expect(indexedSessionIds(samsDb)).toContain(SESSION_IDS.S2);
   });
 });

@@ -17,8 +17,6 @@ import {
   SPACING_NORMALIZATION,
   SPACING_CLAMP,
   RS_FLOOR,
-  NEGATIVE_DAMPENING_THRESHOLDS,
-  NEGATIVE_DAMPENING_FACTORS,
 } from '../constants.js';
 
 /**
@@ -112,32 +110,4 @@ export function computeHybridDecay(
   return W_SESSION * estimatedSessions + calendarComponent;
 }
 
-/**
- * Apply negative feedback dampening to a score (§7.4).
- *
- * Thresholds: [3, 7] — NEGATIVE_DAMPENING_THRESHOLDS
- * Factors: [0.80, 0.70, 0.60] — NEGATIVE_DAMPENING_FACTORS
- *
- * negativeFeedbackCount < 3 → factor = 0.80
- * 3 <= count < 7 → factor = 0.70
- * count >= 7 → factor = 0.60
- *
- * Returns: score × factor
- */
-export function applyNegativeDampening(
-  score: number,
-  negativeFeedbackCount: number,
-): number {
-  if (negativeFeedbackCount <= 0) return score;
-
-  let factor: number;
-  if (negativeFeedbackCount < NEGATIVE_DAMPENING_THRESHOLDS[0]) {
-    factor = NEGATIVE_DAMPENING_FACTORS[0]; // 0.80
-  } else if (negativeFeedbackCount < NEGATIVE_DAMPENING_THRESHOLDS[1]) {
-    factor = NEGATIVE_DAMPENING_FACTORS[1]; // 0.70
-  } else {
-    factor = NEGATIVE_DAMPENING_FACTORS[2]; // 0.60
-  }
-
-  return score * factor;
-}
+// CP-stm-090 B-N2: applyNegativeDampening was removed; ratings have no negative category (state-model:1337).

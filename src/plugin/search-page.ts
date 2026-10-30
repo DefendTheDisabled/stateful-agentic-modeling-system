@@ -1,0 +1,246 @@
+/**
+ * CP-stm-099 Part A: the `sams_search` results page within the output budget (CP §4.1–4.3).
+ * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-23T23:32-05:00
+ *
+ * Every row the search returns appears on the page, in the search's order. An entry of at most
+ * `read_full_text_max_bytes` is shown whole (every caller, every surface: one threshold); a longer one as its summary
+ * plus passages that show the query's words, with its size and a cue that `sams_get_state` returns it whole. The final
+ * page — line 1 and every row, laid out by `formatSearchOutputText` — is measured against `read_output_max_bytes` and
+ * the host's 2,000 lines; while over, the lowest-ranked full row that would be smaller as passages is shortened, then
+ * the lowest-ranked row not yet a summary becomes one, then the last row moves to the next page. Ranking, admission and
+ * `total_matches` are the read layer's and are not changed here. Reference presenter: the CP's
+ * `evidence/cp099/v02-replay/harness/replay099d.ts`.
+ */
+import type { EntryPresentationFacts } from '../read/search.js';
+import type { SearchOutput, SearchResult } from '../types.js';
+import {
+  PASSAGE_LABEL_BYTES, READ_OUTPUT_MAX_LINES, SEARCH_EXCERPT_BYTES, SEARCH_PASSAGE_ROW_BYTES, SEARCH_PASSAGE_WINDOW_BYTES, SEARCH_PASSAGES_PER_ROW,
+} from '../constants.js';
+import { selectPassages, type ShownPassage } from './passages.js';
+import { composeReadNote, type ReadNoteClauses, utf8Length } from './read-output.js';
+import {
+  READ_EXTRACT_SUMMARY_SOURCE, READ_NOTE_SEARCH, READ_PAGE_EXACT_ID, READ_PARTIAL_ROW_CUE, searchPageText,
+} from './read-output-text.js';
+import { formatSearchOutputText } from './search-output.js';
+import type { SearchPresentationFacts } from './search-observations.js';
+
+export type SearchRowForm = 'full' | 'passages' | 'summary';
+
+export interface SearchPageOptions {
+  query: string;
+  /** The route the search took; an entry-ID lookup ignores paging and prefers the whole entry. */
+  route: string | null;
+  /** The requested list offset (already normalised); the effective offset is 0 on the entry-ID route. */
+  offset: number;
+  facts: ReadonlyMap<string, EntryPresentationFacts>;
+  /** read_output_max_bytes */
+  budget: number;
+  /** read_full_text_max_bytes */
+  fullMax: number;
+  /** `<caller-home project UUID>/<observation UUID>`; absent when no observation ID could be drawn. */
+  searchRef?: string;
+  /**
+   * Further clauses of the composed line-1 `note` (CP-100, CP-101), computed from the rows a candidate page delivers.
+   * Called once per candidate page with a deep-frozen copy of its rows, so it cannot change a row, the order or the
+   * byte facts; the clauses it returns are measured with that page, and the page returned carries exactly the head
+   * that was measured (audit confirmation F6). The partial-row clause is the presenter's own and is not taken from here.
+   */
+  noteClauses?: (deliveredRows: readonly Readonly<Record<string, unknown>>[]) => ReadNoteClauses;
+}
+
+export interface SearchPage {
+  /** The object returned to the caller (format with formatSearchOutputText for the native tool). */
+  value: Record<string, unknown>;
+  /** The raw rows whose entries appear on the page, full content, in page order (deferred rows excluded). */
+  returnedRows: SearchResult[];
+  /** What the page displayed, for the A2 observation. */
+  facts: SearchPresentationFacts;
+  effectiveOffset: number;
+}
+
+const PASSAGE_OPTIONS = {
+  window: SEARCH_PASSAGE_WINDOW_BYTES, maxPassages: SEARCH_PASSAGES_PER_ROW, totalBytes: SEARCH_PASSAGE_ROW_BYTES, labelBytes: PASSAGE_LABEL_BYTES,
+};
+
+/** The opening of a text, at most `maxBytes` UTF-8 bytes, cut at a code-point boundary. */
+export function openingExcerpt(text: string, maxBytes: number): string {
+  let end = 0;
+  let bytes = 0;
+  while (end < text.length) {
+    const cp = text.codePointAt(end)!;
+    const units = cp > 0xffff ? 2 : 1;
+    const cb = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+    if (bytes + cb > maxBytes) break;
+    bytes += cb;
+    end += units;
+  }
+  return text.slice(0, end);
+}
+
+/** A deep-frozen value: the note-clause seam receives rows it cannot change (F6). */
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const inner of Object.values(value as Record<string, unknown>)) deepFreeze(inner);
+  }
+  return value;
+}
+
+/** The page string (CP §4.3). */
+export const searchPageLine = searchPageText; // wording: read-output-text.ts
+
+/** One row in a given form: the read layer's keys in order without `highlight`, the body last (D-4, D-28). */
+function rowInForm(row: SearchResult, form: SearchRowForm, facts: EntryPresentationFacts | undefined, passages: () => { parts: ShownPassage[]; otherMatches: number }): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const source = row as unknown as Record<string, unknown>;
+  for (const key of Object.keys(source)) {
+    if (key === 'highlight' || key === 'content') continue;
+    out[key] = source[key];
+  }
+  // CP-stm-100 C-R2: `cited_not_current` (or `cited_currency_unverified`) immediately before the body block.
+  if (facts?.cited) Object.assign(out, facts.cited);
+  const content = typeof row.content === 'string' ? row.content : '';
+  if (form === 'full') {
+    out.content = row.content;
+    return out;
+  }
+  out.shown = form;
+  out.content_bytes = utf8Length(content);
+  out.full_text = READ_PARTIAL_ROW_CUE;
+  const summary = facts?.compact_summary;
+  if (typeof summary === 'string' && summary !== '') {
+    out.summary = summary;
+    if (facts?.summary_source === 'extractive') out.summary_source = READ_EXTRACT_SUMMARY_SOURCE;
+  } else {
+    out.opening = openingExcerpt(content, SEARCH_EXCERPT_BYTES);
+  }
+  if (form === 'passages') {
+    const selected = passages();
+    out.passages = selected.parts;
+    out.other_matches = selected.otherMatches;
+  }
+  return out;
+}
+
+/**
+ * Present one search page (CP §4.1–4.3). `raw` is the read layer's output (with `semantic_unavailable` when added);
+ * its rows are already the requested page. Never reorders, adds or removes a matching row except by deferring the
+ * last rows of an over-budget page to the next one.
+ */
+export function presentSearchPage(raw: SearchOutput & Record<string, unknown>, options: SearchPageOptions): SearchPage {
+  const exact = options.route === 'exact_id';
+  const effectiveOffset = exact ? 0 : options.offset;
+  const rows = raw.results;
+  const total = typeof raw.total_matches === 'number' ? raw.total_matches : rows.length;
+  const order: 'best first' | 'newest first' = options.query.trim() ? 'best first' : 'newest first';
+  let n = rows.length;
+  const forms: SearchRowForm[] = rows.map((row) => {
+    if (exact) return 'full';
+    return utf8Length(typeof row.content === 'string' ? row.content : '') <= options.fullMax ? 'full' : 'passages';
+  });
+
+  const passageCache = new Map<number, { parts: ShownPassage[]; otherMatches: number }>();
+  const passagesOf = (i: number) => {
+    let hit = passageCache.get(i);
+    if (!hit) {
+      const sel = selectPassages(typeof rows[i].content === 'string' ? rows[i].content : '', options.query, PASSAGE_OPTIONS);
+      hit = { parts: sel.parts, otherMatches: sel.otherMatches };
+      passageCache.set(i, hit);
+    }
+    return hit;
+  };
+  const rowCache = new Map<string, Record<string, unknown>>();
+  const rowAt = (i: number, form: SearchRowForm = forms[i]) => {
+    const key = `${i}:${form}`;
+    let hit = rowCache.get(key);
+    if (!hit) {
+      hit = rowInForm(rows[i], form, options.facts.get(rows[i].entry_id), () => passagesOf(i));
+      rowCache.set(key, hit);
+    }
+    return hit;
+  };
+  const byteCache = new Map<string, number>();
+  const rowBytes = (i: number, form: SearchRowForm = forms[i]): number => {
+    const key = `${i}:${form}`;
+    let hit = byteCache.get(key);
+    if (hit === undefined) { hit = utf8Length(JSON.stringify(rowAt(i, form))); byteCache.set(key, hit); }
+    return hit;
+  };
+
+  // One head per candidate page (its row count and forms): measured by fits(), returned by build() unchanged, and the
+  // note-clause seam called once for it (F6).
+  const headCache = new Map<string, Record<string, unknown>>();
+  const headOf = (): Record<string, unknown> => {
+    const pageKey = `${n}|${forms.slice(0, n).join(',')}`;
+    const cached = headCache.get(pageKey);
+    if (cached) return cached;
+    const next = !exact && (effectiveOffset + n < total || n < rows.length) ? effectiveOffset + n : null;
+    const head: Record<string, unknown> = {};
+    for (const key of Object.keys(raw)) if (key !== 'results') head[key] = raw[key];
+    const partial = forms.slice(0, n).some((f) => f !== 'full');
+    const extra = options.noteClauses
+      ? options.noteClauses(deepFreeze(forms.slice(0, n).map((_, i) => structuredClone(rowAt(i)))))
+      : {};
+    const note = composeReadNote({ ...extra, partial_rows: partial ? READ_NOTE_SEARCH : undefined });
+    const built: Record<string, unknown> = {
+      ...head,
+      page: exact ? READ_PAGE_EXACT_ID : searchPageLine(effectiveOffset, n, total, next, order),
+      next_offset: next,
+      ...(options.searchRef ? { search_ref: options.searchRef } : {}),
+      ...(note !== undefined ? { note } : {}),
+    };
+    headCache.set(pageKey, built);
+    return built;
+  };
+  const build = (): Record<string, unknown> => ({ ...headOf(), results: forms.slice(0, n).map((_, i) => rowAt(i)) });
+  /**
+   * Whether formatSearchOutputText(build()) fits, computed exactly without formatting the rows again: line 1, the array
+   * opener, one row per line with a comma on all but the last, and the two closing lines, joined by newlines (G-A5).
+   */
+  const fits = (): boolean => {
+    let bytes = utf8Length(formatSearchOutputText({ ...headOf(), results: [] }));
+    for (let i = 0; i < n; i++) bytes += rowBytes(i) + 2;
+    if (n > 0) bytes -= 1;
+    return bytes <= options.budget && n + 4 <= READ_OUTPUT_MAX_LINES;
+  };
+
+  let shortened = 0;
+  let reduced = 0;
+  let deferred = 0;
+  while (!fits()) {
+    // 1. the lowest-ranked full row whose passage form is strictly smaller
+    let k = -1;
+    for (let i = n - 1; i >= 0; i--) {
+      if (forms[i] === 'full' && typeof rows[i].content === 'string' && rows[i].content !== '' && rowBytes(i, 'passages') < rowBytes(i, 'full')) { k = i; break; }
+    }
+    if (k >= 0) { forms[k] = 'passages'; shortened++; continue; }
+    // 2. the lowest-ranked row not yet a summary
+    let j = -1;
+    for (let i = n - 1; i >= 0; i--) if (forms[i] !== 'summary') { j = i; break; }
+    if (j >= 0) { forms[j] = 'summary'; reduced++; continue; }
+    // 3. the last row moves to the next page, while more than one remains
+    if (n > 1) { n--; deferred++; continue; }
+    break; // accepted residual: one summary row still over the budget (D-14)
+  }
+  const value = build();
+
+  const delivered = (value.results as Record<string, unknown>[]);
+  return {
+    value,
+    returnedRows: rows.slice(0, n),
+    effectiveOffset,
+    facts: {
+      rows: delivered.map((_row, i) => ({
+        shown: forms[i],
+        content_bytes: utf8Length(typeof rows[i].content === 'string' ? rows[i].content : ''),
+        displayed_bytes: rowBytes(i),
+      })),
+      next_offset: value.next_offset as number | null,
+      read_output_max_bytes: options.budget,
+      read_full_text_max_bytes: options.fullMax,
+      shortened_to_passages: shortened,
+      reduced_to_summary: reduced,
+      deferred_to_next_page: deferred,
+    },
+  };
+}

@@ -57,7 +57,7 @@ describe('A - a due first turn hands maintenance Task 5/6 the session-index run 
         db, sessionManager: new SessionManager(), projectPath: '/cp086/wiring', embeddingProvider: null,
         resolvedConfig: CONFIG_DEFAULTS, vecAvailable: true,
         backupConfig: { ...getDefaultBackupConfig(), enabled: false }, sessionDb,
-        opencodeProjectId: 'cp086-opencode-project', startSessionIndexRun: starter,
+        sessionScopeReady: true, startSessionIndexRun: starter,
       });
       await handler.handleTransform({}, { messages: [userMessage(agent, `cp086-wiring-${agent}`)] });
       const row = db.prepare("SELECT value FROM project_meta WHERE key = 'last_maintenance_result'").get() as { value: string } | null;

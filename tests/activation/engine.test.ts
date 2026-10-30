@@ -154,7 +154,9 @@ async function editEntry(
     null,
     makeSessionContext({ session_id: 'writer-session' }),
   );
-  expect(result.fields_changed).toEqual(Object.keys(fields));
+  // CP-stm-091 DP5: a content edit also reports the summary it rewrote; any other edit reports exactly its fields.
+  const reported = 'content' in fields ? result.fields_changed.filter(field => field !== 'compact_summary') : result.fields_changed;
+  expect(reported).toEqual(Object.keys(fields));
   // The edit moved modified_at: a tag or title edit is the confusable twin of a content edit only if it did.
   const after = db.query<{ modified_at: string }, [string]>(
     'SELECT modified_at FROM state_entries WHERE entry_id = ?',

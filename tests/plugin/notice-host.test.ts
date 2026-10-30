@@ -489,17 +489,20 @@ function gatedEmbedding(): {
   });
   let gate: Promise<void> | null = null;
   let waiting = 0;
+  const held = async () => {
+    if (gate) {
+      waiting += 1;
+      try { await gate; } finally { waiting -= 1; }
+    }
+  };
+  // CP-stm-106 G1 (§2.4.4, embedding/query.ts): question vectors are requested only through
+  // embedQueryAttributed, never the unattributed embedQuery, so the hold sits on that call.
   const provider = {
     dimensions: 768,
     modelId: 'gated-test',
     embedDocument: async () => null,
-    embedQuery: async () => {
-      if (gate) {
-        waiting += 1;
-        try { await gate; } finally { waiting -= 1; }
-      }
-      return null;
-    },
+    embedQuery: async () => { await held(); return null; },
+    embedQueryAttributed: async () => { await held(); return { vector: null, binding: null, attribution: null }; },
   } as unknown as NonNullable<MessageHandlerDeps['embeddingProvider']>;
   return {
     provider,
@@ -2364,5 +2367,99 @@ describe("CP-stm-089 §8 test 12 - an old build's saved cue line survives replay
     const fresh = oc.notices('ses_new_b', 'context')[0].text;
     expect(fresh).toMatch(/Source check: [^\n]*40 — source became disputed after its check time/);
     expect(fresh).not.toContain('source changed after its check time');
+  });
+});
+
+describe('CP-stm-094 A8 - federation fault event: once per instance, adopted ordinary primary only', () => {
+  const FAULT_TEXT = [
+    'SAMS federation connection is unavailable in this window.',
+    'Workspace: C:/old/workspace',
+    'Selected by: environment variable SAMS_WORKSPACE_ROOT',
+    'Reason: Workspace directory does not exist',
+    'Local project state remains available. No other federation was selected.',
+    'Correct the setting or restore/mount an accessible workspace directory, then restart this window.',
+  ].join('\n');
+  const current = (fault: { text: string | null }, calls?: { n: number }) => () => {
+    if (calls) calls.n += 1;
+    return fault.text ? { key: 'federation:test-instance:root', text: fault.text } : null;
+  };
+  const faultEvents = (sid: string) => eventNotices(sid).filter(t => t.includes('federation connection is unavailable'));
+
+  test('notice host: stored once as an event notice with the recovery line; later preparations add nothing', async () => {
+    const handler = makeHandler(sessionManager, { federationFault: current({ text: FAULT_TEXT }) });
+    await startedSession('ses_fed_once', handler);
+    expect(faultEvents('ses_fed_once')).toHaveLength(1);
+    expect(faultEvents('ses_fed_once')[0]).toContain('Correct the setting or restore/mount');
+    await prepare(handler, 'ses_fed_once');
+    await startedSession('ses_fed_second', handler);
+    expect(faultEvents('ses_fed_once')).toHaveLength(1);
+    expect(faultEvents('ses_fed_second')).toHaveLength(0);
+    // A new initialized instance reports again.
+    await startedSession('ses_fed_new_instance', makeHandler(new SessionManager(), { federationFault: current({ text: FAULT_TEXT }) }));
+    expect(faultEvents('ses_fed_new_instance')).toHaveLength(1);
+  });
+
+  test('a refused store is not reported and stays pending for the next opportunity', async () => {
+    const handler = makeHandler(sessionManager, { federationFault: current({ text: FAULT_TEXT }) });
+    oc.createSession('ses_fed_refused');
+    await admit(handler, 'ses_fed_refused', 'Review the authentication design and its deadline');
+    oc.storeMode = 'refuse';
+    await prepare(handler, 'ses_fed_refused');
+    expect(faultEvents('ses_fed_refused')).toHaveLength(0);
+    oc.storeMode = 'store';
+    await prepare(handler, 'ses_fed_refused');
+    await prepare(handler, 'ses_fed_refused');
+    expect(faultEvents('ses_fed_refused')).toHaveLength(1);
+  });
+
+  test('a condition that recovered before delivery is never reported; a later current one is', async () => {
+    const fault = { text: null as string | null };
+    const handler = makeHandler(sessionManager, { federationFault: current(fault) });
+    await startedSession('ses_fed_recovered', handler);
+    expect(faultEvents('ses_fed_recovered')).toHaveLength(0);
+    fault.text = FAULT_TEXT;
+    await prepare(handler, 'ses_fed_recovered');
+    expect(faultEvents('ses_fed_recovered')).toHaveLength(1);
+  });
+
+  test('subagent, excluded agent, non-adopted lifecycle and compaction preparations deliver nothing', async () => {
+    const calls = { n: 0 };
+    const handler = makeHandler(sessionManager, { federationFault: current({ text: FAULT_TEXT }, calls) });
+    // Subagent: a child session of a primary.
+    sessionManager.addToSessionTree('ses_fed_parent', 'ses_fed_child', 'worker', 'p/m');
+    await startedSession('ses_fed_child', handler);
+    expect(faultEvents('ses_fed_child')).toHaveLength(0);
+    // Excluded agent.
+    oc.createSession('ses_fed_excluded');
+    await admit(handler, 'ses_fed_excluded', 'Fresh review please', { agent: 'associate-fresh' });
+    await prepare(handler, 'ses_fed_excluded');
+    expect(faultEvents('ses_fed_excluded')).toHaveLength(0);
+    // Compaction-purpose preparation after a stored start.
+    oc.createSession('ses_fed_compact');
+    await admit(handler, 'ses_fed_compact', 'Review the authentication design and its deadline');
+    await prepare(handler, 'ses_fed_compact', { purpose: 'compaction' });
+    expect(faultEvents('ses_fed_compact')).toHaveLength(0);
+    // Non-adopted lifecycle: status/tool only; the fault is not even computed.
+    db.prepare("UPDATE project_meta SET value = 'not_started' WHERE key = 'migration_status'").run();
+    const before = calls.n;
+    oc.createSession('ses_fed_nonadopted');
+    oc.user('ses_fed_nonadopted', 'hello');
+    await prepare(handler, 'ses_fed_nonadopted');
+    await prepareOlderHost(handler, 'ses_fed_nonadopted');
+    expect(faultEvents('ses_fed_nonadopted')).toHaveLength(0);
+    expect(calls.n).toBe(before);
+  });
+
+  test('older host: added to the request once (first call), never again from the same instance', async () => {
+    const handler = makeHandler(sessionManager, { federationFault: current({ text: FAULT_TEXT }) });
+    oc.createSession('ses_fed_older');
+    oc.user('ses_fed_older', 'Review the authentication design');
+    const first = await prepareOlderHost(handler, 'ses_fed_older');
+    const texts = (output: TransformOutput) => output.messages.flatMap(m => m.parts).map(p => String((p as { text?: string }).text ?? ''));
+    expect(texts(first.output).filter(t => t.includes('federation connection is unavailable'))).toHaveLength(1);
+    oc.assistant('ses_fed_older', 'Working.');
+    oc.user('ses_fed_older', 'Continue');
+    const second = await prepareOlderHost(handler, 'ses_fed_older');
+    expect(texts(second.output).some(t => t.includes('federation connection is unavailable'))).toBe(false);
   });
 });

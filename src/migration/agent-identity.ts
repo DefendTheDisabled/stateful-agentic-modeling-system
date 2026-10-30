@@ -31,7 +31,8 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import matter from 'gray-matter';
 import { z } from 'zod';
-import { COMPACT_SUMMARY_PASSTHROUGH_TOKENS } from '../constants.js';
+import { COMPACT_SUMMARY_PASSTHROUGH_TOKENS, CONFIDENCE_CONTRADICTION_FACTOR } from '../constants.js';
+import { RETIREMENT_FIELD_ORDER, encodeHistoryValue } from '../write/history.js';
 import { computeContentHash } from '../injection/anti-feedback.js';
 import {
   closeExactSnapshotConnection,
@@ -1941,10 +1942,14 @@ export async function verifyStructuredProject(
 // Phase 2C/3 semantic authority and read-only verification contracts
 // ---------------------------------------------------------------------------
 
-export const AGENT_IDENTITY_SEMANTIC_PLAN_FORMAT_VERSION = 2;
-export const AGENT_IDENTITY_SEMANTIC_EXECUTION_INPUT_FORMAT_VERSION = 2;
-export const AGENT_IDENTITY_SEMANTIC_RESULTS_FORMAT_VERSION = 2;
-export const AGENT_IDENTITY_RUNNER_SOURCE_FORMAT_VERSION = 5;
+// CP-stm-091 C7: contract v3 binds the predecessor's full retirement preimage (confidence_source, expired_at) and
+// computes the supersede history it predicts from that preimage. October's v2 artifacts are verified only at their
+// recorded runner revision (historicalCp060Contract); this build neither passes nor fails them.
+export const AGENT_IDENTITY_SEMANTIC_PLAN_FORMAT_VERSION = 3;
+export const AGENT_IDENTITY_SEMANTIC_EXECUTION_INPUT_FORMAT_VERSION = 3;
+export const AGENT_IDENTITY_SEMANTIC_RESULTS_FORMAT_VERSION = 3;
+// CP-stm-091: v6 adds src/write/history.ts, the journaling step the bound write cores now call.
+export const AGENT_IDENTITY_RUNNER_SOURCE_FORMAT_VERSION = 6;
 export const AGENT_IDENTITY_FROZEN_MARKDOWN_FORMAT_VERSION = 2;
 export const AGENT_IDENTITY_VERIFY_FORMAT_VERSION = 3;
 export const AGENT_IDENTITY_REHEARSAL_REPORT_FORMAT_VERSION = 3;
@@ -1990,11 +1995,13 @@ const semanticEntryExpectationSchema = z.object({
   content_hash: hashSchema,
   normalized_content_hash: hashSchema,
   invalid_at: z.string().nullable(),
+  expired_at: z.string().nullable(),
   epistemic_status: z.string().min(1),
   subject_type: z.string().nullable(),
   subject_id: z.string().nullable(),
   tags: z.array(z.string()),
   confidence: z.number().min(0).max(1),
+  confidence_source: z.enum(['explicit', 'inferred', 'derived', 'bayesian']),
   injection_priority: z.enum(['ALWAYS_LOADED', 'SEARCH_AVAILABLE', 'ARCHIVE']),
   foundational: z.boolean(),
   metadata_json: z.string().nullable(),
@@ -2068,7 +2075,8 @@ const semanticSupersedeActionSchema = z.object({
     metadata_json: z.string().nullable(),
   }).strict(),
   recovery: z.literal('REUSE_SUCCESSOR_NEVER_RESUPERSEDE'),
-  history_min_rows: z.literal(3),
+  // CP-stm-091 C7: the bound retirement rows (2–6) plus the successor's creation row and the follow-up's tags row.
+  history_min_rows: z.number().int().min(4).max(8),
   audit_min_rows: z.literal(3),
 }).strict();
 
@@ -2151,6 +2159,70 @@ export type SemanticEntryExpectation = z.infer<typeof semanticEntryExpectationSc
 export type SemanticEntryTemplate = z.infer<typeof semanticEntryTemplateSchema>;
 export type SemanticAction = z.infer<typeof SemanticActionSchema>;
 export type SemanticPlan = z.infer<typeof SemanticPlanSchema>;
+
+export type Cp060RetirementField = (typeof RETIREMENT_FIELD_ORDER)[number];
+
+/**
+ * CP-stm-091 C7.4: the fields supersedeEntry's retirement changes on a predecessor bound by this preimage, in
+ * journal order. invalid_at and expired_at are always bound NULL; the rest change unless already at the retired value.
+ */
+export function cp060SupersedeRetirementFields(before: SemanticEntryExpectation): Cp060RetirementField[] {
+  return RETIREMENT_FIELD_ORDER.filter(field => {
+    if (field === 'epistemic_status') return before.epistemic_status !== 'superseded';
+    if (field === 'injection_priority') return before.injection_priority !== 'ARCHIVE';
+    if (field === 'confidence') return before.confidence !== before.confidence * CONFIDENCE_CONTRADICTION_FACTOR;
+    if (field === 'confidence_source') return before.confidence_source !== 'bayesian';
+    return true;
+  });
+}
+
+export interface Cp060HistoricalContract {
+  kind: 'historical_cp060_contract';
+  semantic_plan_format_version: number;
+  current_format_version: number;
+  recorded_git_revision: string | null;
+  message: string;
+}
+
+/** A typed stop for a pre-v3 CP-060 run: neither PASS nor FAIL, and no verify artifact. */
+export class Cp060HistoricalContractError extends AgentIdentityValidationError {
+  readonly contract: Cp060HistoricalContract;
+  constructor(contract: Cp060HistoricalContract) {
+    super(contract.message);
+    this.name = 'Cp060HistoricalContractError';
+    this.contract = contract;
+  }
+}
+
+/**
+ * CP-stm-091 C7.6: read the semantic plan's format_version before strict parsing. A run prepared under an older
+ * contract is verifiable only with SAMS at the git_revision its runner-source.json recorded; this build reports that
+ * instead of a historical failure. Returns null for the current contract or for bytes the strict parse must judge.
+ */
+export function historicalCp060Contract(semanticPlanBytes: Uint8Array, runnerSourceBytes: Uint8Array | null): Cp060HistoricalContract | null {
+  let version: unknown;
+  try {
+    version = (JSON.parse(new TextDecoder().decode(semanticPlanBytes)) as { format_version?: unknown })?.format_version;
+  } catch {
+    return null;
+  }
+  if (typeof version !== 'number' || !Number.isInteger(version) || version >= AGENT_IDENTITY_SEMANTIC_PLAN_FORMAT_VERSION) return null;
+  let revision: string | null = null;
+  if (runnerSourceBytes) {
+    try {
+      const recorded = (JSON.parse(new TextDecoder().decode(runnerSourceBytes)) as { git_revision?: unknown })?.git_revision;
+      if (typeof recorded === 'string' && /^[0-9a-f]{40}$/u.test(recorded)) revision = recorded;
+    } catch { /* an unreadable runner source leaves the revision unknown */ }
+  }
+  return {
+    kind: 'historical_cp060_contract',
+    semantic_plan_format_version: version,
+    current_format_version: AGENT_IDENTITY_SEMANTIC_PLAN_FORMAT_VERSION,
+    recorded_git_revision: revision,
+    message: `historical CP-060 contract: this run's semantic plan is format v${version}; this build implements v${AGENT_IDENTITY_SEMANTIC_PLAN_FORMAT_VERSION}. `
+      + `Verify it with SAMS at its recorded runner revision ${revision ?? '(unrecorded)'}; no PASS or FAIL is reported here.`,
+  };
+}
 
 const semanticTerminalOutcomeSchema = z.enum([
   'COMPLETED',
@@ -2387,6 +2459,7 @@ export const CP060_RUNNER_SOURCE_FILES = [
   'src/write/tools.ts',
   'src/write/pipeline.ts',
   'src/write/audn.ts',
+  'src/write/history.ts',
   'src/core/schema.ts',
   'src/constants.ts',
   'src/types.ts',
@@ -2468,6 +2541,7 @@ const supersedeCoreInputSchema = z.object({
   epistemic_status: z.literal('verified'),
   subject_type: z.literal('agent'),
   subject_id: z.literal(AGENT_IDENTITY_TARGET),
+  foundational: z.literal(true),
   on_behalf_of_session_id: z.string().min(1),
   on_behalf_of_actor_type: z.literal(CP060_DIRECTOR_ACTOR_TYPE),
   on_behalf_of_actor_id: z.literal(CP060_DIRECTOR_ACTOR_ID),
@@ -3045,6 +3119,14 @@ function validateSemanticPlanSemantics(plan: SemanticPlan): void {
         !action.follow_up.foundational
       ) {
         throw new AgentIdentityValidationError(`${action.action_id} SUPERSEDE lacks explicit Partner-Opus Tier-1 metadata`);
+      }
+      // CP-stm-091 C7.3/C7.4: validated before any core write. A current predecessor with a non-NULL expired_at is
+      // refused (none exists today), and the declared history count must equal the one the bound preimage predicts.
+      if (action.expected_before.expired_at !== null) {
+        throw new AgentIdentityValidationError(`${action.action_id} SUPERSEDE predecessor has a non-NULL expired_at; contract v3 requires NULL`);
+      }
+      if (action.history_min_rows !== cp060SupersedeRetirementFields(action.expected_before).length + 2) {
+        throw new AgentIdentityValidationError(`${action.action_id} SUPERSEDE history_min_rows differs from its bound retirement rows plus creation and follow-up`);
       }
       const watermark = `last_synthesized_at:${action.follow_up.last_synthesized_at}`;
       const expectedTags = expectedProfileFollowUpTags(action.inherited_tags, action.follow_up.last_synthesized_at);
@@ -3724,7 +3806,8 @@ function coreAttribution(plan: SemanticPlan): Omit<SemanticPlan['director_attrib
   };
 }
 
-function compileCoreCalls(plan: SemanticPlan, action: SemanticAction): CompiledCoreCall[] {
+/** Exported for the CP-stm-091 contract tests, which run its real SUPERSEDE field sets (cp091-cp060-contract.test.ts). */
+export function compileCoreCalls(plan: SemanticPlan, action: SemanticAction): CompiledCoreCall[] {
   const attribution = coreAttribution(plan);
   if (action.disposition === 'UPDATE') {
     return [{
@@ -3760,6 +3843,9 @@ function compileCoreCalls(plan: SemanticPlan, action: SemanticAction): CompiledC
         epistemic_status: 'verified',
         subject_type: 'agent',
         subject_id: AGENT_IDENTITY_TARGET,
+        // CP-stm-091 (audit I3): the successor is created foundational, as approved, whatever the predecessor's flag;
+        // the follow-up then changes only its tags, so the history footprint is n + 2 for every admitted predecessor.
+        foundational: true,
         ...attribution,
       },
     }, {
@@ -3810,7 +3896,7 @@ function stableEffectsForAction(action: SemanticAction): z.infer<typeof compiled
     fts_logical_change: true, new_vec_rows: 0,
   };
   if (action.disposition === 'SUPERSEDE') return {
-    state_entries_delta: 1, state_history_delta: 3, write_audit_log_delta: 3,
+    state_entries_delta: 1, state_history_delta: cp060SupersedeRetirementFields(action.expected_before).length + 2, write_audit_log_delta: 3,
     state_lineage_delta: 1, entry_sequence_delta: 1, backup_change_counter_delta: 2,
     fts_logical_change: true, new_vec_rows: 0,
   };
@@ -4066,11 +4152,13 @@ export function readCp060SemanticEntry(db: Database, entryId: string): SemanticE
     content: string;
     content_hash: string | null;
     invalid_at: string | null;
+    expired_at: string | null;
     epistemic_status: string;
     subject_type: string | null;
     subject_id: string | null;
     tags: string | null;
     confidence: number;
+    confidence_source: 'explicit' | 'inferred' | 'derived' | 'bayesian';
     injection_priority: 'ALWAYS_LOADED' | 'SEARCH_AVAILABLE' | 'ARCHIVE';
     foundational: number;
     metadata: string | null;
@@ -4081,8 +4169,8 @@ export function readCp060SemanticEntry(db: Database, entryId: string): SemanticE
     director_session_id: string | null;
   }>(db,
     `SELECT se.entry_id, se.version, se.type, se.section, se.title, se.content,
-            se.content_hash, se.invalid_at, se.epistemic_status, se.subject_type,
-            se.subject_id, se.tags, se.confidence, se.injection_priority,
+            se.content_hash, se.invalid_at, se.expired_at, se.epistemic_status, se.subject_type,
+            se.subject_id, se.tags, se.confidence, se.confidence_source, se.injection_priority,
              se.foundational, se.metadata, predecessor.entry_id AS supersedes_entry_id,
              se.actor_type, se.actor_id, se.executor_session_id, se.director_session_id
        FROM state_entries se
@@ -4104,11 +4192,13 @@ export function readCp060SemanticEntry(db: Database, entryId: string): SemanticE
     })(),
     normalized_content_hash: normalizedHash,
     invalid_at: row.invalid_at,
+    expired_at: row.expired_at,
     epistemic_status: row.epistemic_status,
     subject_type: row.subject_type,
     subject_id: row.subject_id,
     tags: parseJsonArray(row.tags, `${entryId}.tags`),
     confidence: row.confidence,
+    confidence_source: row.confidence_source,
     injection_priority: row.injection_priority,
     foundational: row.foundational === 1,
     metadata_json: row.metadata,
@@ -4542,6 +4632,40 @@ function validateUpdateEvidenceFootprint(
     sameEvidenceFootprint(readAuditFootprint(db, result.audit_ids), audit);
 }
 
+/**
+ * CP-stm-091 C7.5: the predecessor's retirement rows, predicted from the bound preimage. Old values are the preimage
+ * in the history codec; new values are superseded, the predecessor's recorded invalid_at/expired_at (their timestamps
+ * are validated separately), ARCHIVE, the halved confidence and bayesian. Status carries the action's reason; the
+ * other rows name the successor. Exported for its contract tests (tests/migration/cp091-cp060-contract.test.ts).
+ */
+export function cp060SupersedeRetirementHistory(
+  db: Database,
+  action: Extract<SemanticAction, { disposition: 'SUPERSEDE' }>,
+  successorEntryId: string,
+  authority: Pick<SemanticHistoryFootprintRow, 'actor_type' | 'actor_id' | 'session_id'>,
+): SemanticHistoryFootprintRow[] {
+  const before = action.expected_before;
+  const recorded = queryGet<{ invalid_at: string | null; expired_at: string | null }>(db,
+    'SELECT invalid_at, expired_at FROM state_entries WHERE entry_id = ?', before.entry_id);
+  const newValue: Record<Cp060RetirementField, string> = {
+    epistemic_status: 'superseded',
+    invalid_at: encodeHistoryValue(recorded?.invalid_at ?? null),
+    expired_at: encodeHistoryValue(recorded?.expired_at ?? null),
+    injection_priority: 'ARCHIVE',
+    confidence: encodeHistoryValue(before.confidence * CONFIDENCE_CONTRADICTION_FACTOR),
+    confidence_source: 'bayesian',
+  };
+  return cp060SupersedeRetirementFields(before).map(field => ({
+    entry_id: before.entry_id,
+    action: 'WRITE',
+    field_changed: field,
+    old_value: encodeHistoryValue(before[field]),
+    new_value: newValue[field],
+    change_reason: field === 'epistemic_status' ? action.reason : `superseded by ${successorEntryId}`,
+    ...authority,
+  }));
+}
+
 function validateSupersedeEvidenceFootprint(
   db: Database,
   action: Extract<SemanticAction, { disposition: 'SUPERSEDE' }>,
@@ -4550,15 +4674,7 @@ function validateSupersedeEvidenceFootprint(
 ): boolean {
   const authority = evidenceAuthority(plan);
   const history: SemanticHistoryFootprintRow[] = [
-    {
-      entry_id: action.expected_before.entry_id,
-      action: 'WRITE',
-      field_changed: 'epistemic_status',
-      old_value: action.expected_before.epistemic_status,
-      new_value: 'superseded',
-      change_reason: action.reason,
-      ...authority,
-    },
+    ...cp060SupersedeRetirementHistory(db, action, result.successor_entry_id, authority),
     {
       entry_id: result.successor_entry_id,
       action: 'WRITE',
@@ -4613,15 +4729,7 @@ function validateSupersedeBaseEvidenceFootprint(
 ): boolean {
   const authority = evidenceAuthority(plan);
   const history: SemanticHistoryFootprintRow[] = [
-    {
-      entry_id: action.expected_before.entry_id,
-      action: 'WRITE',
-      field_changed: 'epistemic_status',
-      old_value: action.expected_before.epistemic_status,
-      new_value: 'superseded',
-      change_reason: action.reason,
-      ...authority,
-    },
+    ...cp060SupersedeRetirementHistory(db, action, result.successor_entry_id, authority),
     {
       entry_id: result.successor_entry_id,
       action: 'WRITE',
@@ -4838,7 +4946,9 @@ function validateCompleteEvidenceRows(
     for (const row of rows) {
       validateCreatedAt(row.created_at, 'history');
       const expectedKeys = ['id','state_entry_id','action','sequence_number','field_changed','old_value','new_value','change_reason','actor_type','actor_id','session_id','created_at'];
-      if (JSON.stringify(Object.keys(row).sort(compareText)) !== JSON.stringify(expectedKeys.sort(compareText))) {
+      // CP-stm-104 migration 17 adds the nullable write_id; a database with or without it has a known column set.
+      const keys = Object.keys(row).filter(key => key !== 'write_id');
+      if (JSON.stringify(keys.sort(compareText)) !== JSON.stringify(expectedKeys.sort(compareText))) {
         violations.push(`${action.action_id}: history evidence schema/column set mismatch`);
       }
       const key = Number(row.state_entry_id);
@@ -4982,7 +5092,9 @@ export function verifyCp060ActionLiveEffect(input: {
       ? validateSupersedeEvidenceFootprint(db, action, result, plan)
       : validateSupersedeBaseEvidenceFootprint(db, action, result, plan);
     if (!evidenceValid) violations.push(`${action.action_id}: SUPERSEDE evidence mismatch`);
-    const expectedHistory = expectedState === 'COMPLETE' ? 3 : 2;
+    // CP-stm-091 C7.4: n bound retirement rows, plus the successor's creation row, plus the follow-up's tags row.
+    const retirementRows = cp060SupersedeRetirementFields(action.expected_before).length;
+    const expectedHistory = expectedState === 'COMPLETE' ? retirementRows + 2 : retirementRows + 1;
     const expectedAudit = expectedState === 'COMPLETE' ? 3 : 2;
     if (result.history_ids.length !== expectedHistory || result.audit_ids.length !== expectedAudit) {
       violations.push(`${action.action_id}: SUPERSEDE evidence cardinality mismatch`);
@@ -4992,7 +5104,7 @@ export function verifyCp060ActionLiveEffect(input: {
     }
   } else if (action.disposition === 'BOOTSTRAP' && result.disposition === 'BOOTSTRAP') {
     const live = readCp060SemanticEntry(db, action.candidate_key);
-    const expected = { ...action.approved_entry, entry_id: action.candidate_key, invalid_at: null };
+    const expected = { ...action.approved_entry, entry_id: action.candidate_key, invalid_at: null, expired_at: null, confidence_source: 'explicit' };
     if (!sameCanonicalJson(live, expected) || !sameCanonicalJson(result.after, expected)) {
       violations.push(`${action.action_id}: BOOTSTRAP exact state mismatch`);
     }
@@ -5039,9 +5151,11 @@ function predecessorMatchesApprovedTransition(
   return live.invalid_at !== null && JSON.stringify({
     ...live,
     invalid_at: before.invalid_at,
+    expired_at: before.expired_at,
     epistemic_status: before.epistemic_status,
-    injection_priority: before.injection_priority,
     confidence: before.confidence,
+    confidence_source: before.confidence_source,
+    injection_priority: before.injection_priority,
   }) === JSON.stringify(before) &&
     live.epistemic_status === approved.epistemic_status &&
     live.injection_priority === approved.injection_priority &&
@@ -5065,6 +5179,9 @@ function successorCoreMatchesApproved(
     live.subject_type === approved.subject_type &&
     live.subject_id === approved.subject_id &&
     live.confidence === approved.confidence &&
+    // CP-stm-091 C7.1: the successor's two newly bound fields have their specified creation values.
+    live.confidence_source === 'explicit' &&
+    live.expired_at === null &&
     live.actor_type === approved.actor_type &&
     live.actor_id === approved.actor_id &&
     live.executor_session_id === null &&
@@ -5072,7 +5189,8 @@ function successorCoreMatchesApproved(
     live.director_session_id === approved.director_session_id;
 }
 
-function successorMatchesRecoverableBase(
+/** Exported for the CP-stm-091 contract tests (cp091-cp060-contract.test.ts). */
+export function successorMatchesRecoverableBase(
   live: SemanticEntryExpectation,
   action: Extract<SemanticAction, { disposition: 'SUPERSEDE' }>,
 ): boolean {
@@ -5547,10 +5665,9 @@ export function verifySemanticDatabase(input: {
           const expectedMetadata = {
             type: { value: 'agent_state', source: 'explicit' },
             injection_priority: { value: 'ALWAYS_LOADED', source: 'explicit' },
-            foundational: {
-              value: action.expected_before.foundational,
-              source: action.expected_before.foundational ? 'preserved' : 're-derived',
-            },
+            // CP-stm-091 (audit I3): the compiled SUPERSEDE call supplies foundational: true, so the successor's
+            // flag is explicit whatever the predecessor's was.
+            foundational: { value: true, source: 'explicit' },
             preserve_until: { value: predecessor?.preserve_until ?? null, source: 'inherited' },
           };
           if (!sameCanonicalJson(call.output.successor_metadata, expectedMetadata)) {

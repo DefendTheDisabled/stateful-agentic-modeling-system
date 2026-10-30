@@ -10,7 +10,7 @@ import { applySchema } from '../../src/core/schema.js';
 import { processFile, backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../../src/files/indexer.js';
 import { DEFAULT_FILE_CATEGORY_SUFFIXES, DEFAULT_FILE_AUTHORITY_PATTERNS } from '../../src/constants.js';
 import type { EmbeddingProvider } from '../../src/types.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { ProvenanceMockEmbeddingProvider as MockEmbeddingProvider } from '../fixtures/cp106-writer-fixture.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
 let db: Database;

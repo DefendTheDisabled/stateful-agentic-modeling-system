@@ -62,34 +62,9 @@ const REQUIRED_MODEL_FILES = [
   join('onnx', 'model_quantized.onnx'),
 ] as const;
 
-/**
- * Locates a populated model cache by walking upward from the package root.
- *
- * This is discovery, not a harness change: `SAFE_INHERITED_ENV_KEYS` has no
- * passthrough and `XDG_CACHE_HOME` is protected, so an operator variable cannot
- * reach an isolated test process, and adding one would mean editing a §10.5
- * non-edit file. Reading read-only reference data outside the run root is
- * already the norm for every test in this suite (`node_modules` sits there
- * too); what must stay inside the root is everything the run WRITES, and the
- * staged copy below guarantees that.
- *
- * Returns null when no populated cache exists, in which case the model-loading
- * proofs skip with a recorded reason rather than silently pulling ~131 MB.
- */
-function locateSourceModelCache(): string | null {
-  let dir = PACKAGE_ROOT;
-  for (let hop = 0; hop < 10; hop += 1) {
-    const candidate = join(dir, 'test-home', 'cache', 'sams', 'models');
-    const probe = join(candidate, ...MODEL_ID.split('/'), 'onnx', 'model_quantized.onnx');
-    if (existsSync(probe)) return candidate;
-    const parent = dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return null;
-}
-
-const SOURCE_MODEL_CACHE = locateSourceModelCache();
+/** Only an explicit marked public copy; no ancestor or ordinary-user cache discovery. */
+import { locatePublicTestModelCache } from '../fixtures/public-model-cache.js';
+const SOURCE_MODEL_CACHE = locatePublicTestModelCache();
 const MODEL_CACHE_AVAILABLE = SOURCE_MODEL_CACHE !== null;
 
 /**
@@ -234,8 +209,14 @@ const CENSUS_EVENT_IDS: ReadonlyArray<readonly [string, string]> = [
  *   - G-01 / G-02 are guard sites needing a live WebGPU context or an elapsed
  *     watchdog deadline; they are exercised by the guard unit suite.
  */
+//
+// CP-stm-106 G1: P-01 and P-05 leave the covered set by design. CP-106 makes every device chain one
+// device for its mode (embedding/mode.ts embeddingDeviceChain: GPU ['webgpu'], CPU-only ['cpu'];
+// §2.2, §2.8 "Removes ... the CPU tail of GPU device chains"). P-01's emitter (the `cuda` arm's
+// Windows notice) was deleted with the switch; P-05 ("trying next") remains in source but needs a
+// next device, which no chain has any more. The census fallback child still reaches P-06.
 const EXPECTED_COVERED_ROWS: readonly string[] = [
-  'P-01', 'P-02', 'P-03', 'P-04/07/14', 'P-05', 'P-06', 'P-08', 'P-09',
+  'P-02', 'P-03', 'P-04/07/14', 'P-06', 'P-08', 'P-09',
   'P-10', 'P-12', 'P-13', 'P-15', 'P-16', 'P-17', 'P-18', 'P-19', 'P-20', 'P-22',
 ];
 

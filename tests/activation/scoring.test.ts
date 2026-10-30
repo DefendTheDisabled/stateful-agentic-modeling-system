@@ -11,6 +11,7 @@
  */
 
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
+import { attestTestVectors } from '../fixtures/cp106-vectors.js';
 import { Database } from 'bun:sqlite';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import {
@@ -364,6 +365,7 @@ describe('applyGates', () => {
     vector[0] = 1;
     db.prepare('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(ids.get('novel-active')!, vector);
     db.prepare('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(ids.get('novel-retired-context')!, vector);
+    attestTestVectors(db, 'vec_state_entries');
     db.prepare(`
       INSERT INTO injection_log (session_id, state_entry_id, content_hash, injection_type, still_in_context)
       VALUES (?, ?, '', 'initial', 1)
@@ -392,6 +394,7 @@ describe('applyGates', () => {
     const vector = new Float32Array(768);
     vector[0] = 1;
     db.prepare('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(ids.get('novel-active-context')!, vector);
+    attestTestVectors(db, 'vec_state_entries');
     db.prepare(`
       INSERT INTO injection_log (session_id, state_entry_id, content_hash, injection_type, still_in_context)
       VALUES (?, ?, '', 'initial', 1)

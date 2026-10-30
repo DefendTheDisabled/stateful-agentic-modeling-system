@@ -11,31 +11,45 @@
  * Options:
  *   --project <path>     Project root directory (default: cwd)
  *   --federation         Restore federation.db instead of project sams.db
+ *   --federation-root <existing-workspace>
+ *                        Required with --federation for list, verify and restore: the one
+ *                        workspace whose .sams/federation.db and .sams/backups are used
+ *                        (CP-stm-094 C; no walk, no fallback to --project, cwd or config)
  *   --backup <filename>  Backup file to restore (in .state/backups/ or .sams/backups/)
  *   --list               List available backups with metadata
  *   --verify <filename>  Verify backup integrity without restoring
  *   --no-safety-copy     Skip creating pre-restore safety copy (not recommended)
+ *   --confirm-closed     I have closed every OpenCode window that uses this database
+ *                        (needed only for a database not in WAL mode)
  *   --help               Show this help
+ *
+ * The steps that touch the live database are in restore-steps.ts (CP-stm-092 P1).
  */
 
 import { Database } from 'bun:sqlite';
 import {
-  existsSync, readdirSync, statSync, copyFileSync, renameSync, unlinkSync,
+  existsSync, readdirSync, statSync, unlinkSync,
   readFileSync, writeFileSync,
 } from 'node:fs';
-import { join, resolve, basename } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as zlib from 'node:zlib';
+import { prepareRestore, publishRestore } from './restore-steps.js';
 
 // ─── Argument Parsing ───────────────────────────────────────
 
 interface Args {
   projectPath: string;
+  /** CP-stm-094 C: whether --project was given (incompatible with --federation). */
+  projectGiven: boolean;
   federation: boolean;
+  /** CP-stm-094 C: the explicit federation workspace (raw argument), or null. */
+  federationRoot: string | null;
   backupFilename: string | null;
   list: boolean;
   verifyFilename: string | null;
   noSafetyCopy: boolean;
+  confirmClosed: boolean;
   help: boolean;
 }
 
@@ -43,11 +57,14 @@ function parseArgs(): Args {
   const args = process.argv.slice(2);
   const result: Args = {
     projectPath: process.cwd(),
+    projectGiven: false,
     federation: false,
+    federationRoot: null,
     backupFilename: null,
     list: false,
     verifyFilename: null,
     noSafetyCopy: false,
+    confirmClosed: false,
     help: false,
   };
 
@@ -55,9 +72,13 @@ function parseArgs(): Args {
     switch (args[i]) {
       case '--project':
         result.projectPath = resolve(args[++i] ?? '.');
+        result.projectGiven = true;
         break;
       case '--federation':
         result.federation = true;
+        break;
+      case '--federation-root':
+        result.federationRoot = args[++i] ?? '';
         break;
       case '--backup':
         result.backupFilename = args[++i] ?? null;
@@ -70,6 +91,9 @@ function parseArgs(): Args {
         break;
       case '--no-safety-copy':
         result.noSafetyCopy = true;
+        break;
+      case '--confirm-closed':
+        result.confirmClosed = true;
         break;
       case '--help':
       case '-h':
@@ -93,54 +117,81 @@ Usage: bun run sams/scripts/restore-backup.ts [options]
 Options:
   --project <path>     Project root directory (default: cwd)
   --federation         Restore federation.db instead of project sams.db
+  --federation-root <existing-workspace>
+                       Required with --federation for --list, --verify and --backup: the one
+                       workspace whose .sams/federation.db is the target and whose
+                       .sams/backups holds the backups. No walk; no fallback to --project,
+                       the current directory, installation config or another marker.
   --backup <filename>  Backup file to restore (in .state/backups/ or .sams/backups/)
   --list               List available backups with metadata
   --verify <filename>  Verify backup integrity without restoring
   --no-safety-copy     Skip creating pre-restore safety copy (not recommended)
+  --confirm-closed     I have closed every OpenCode window that uses this database.
+                       Needed only for a database not in WAL mode (SAMS always uses
+                       WAL), where the script cannot see a window left open but idle.
   --help               Show this help
+
+Before restoring, close every OpenCode window that uses the database, and start none
+until the restore finishes. For --federation that is every window in every project
+of the workspace.
 
 Examples:
   bun run sams/scripts/restore-backup.ts --list
   bun run sams/scripts/restore-backup.ts --backup sams-backup-000142-20260418.db.br
   bun run sams/scripts/restore-backup.ts --verify sams-backup-000142-20260418.db.br
-  bun run sams/scripts/restore-backup.ts --federation --backup federation-backup-20260418.db.br
-  bun run sams/scripts/restore-backup.ts --federation --list
+  bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --backup federation-backup-20260418.db.br
+  bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --list
+  bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --verify federation-backup-20260418.db.br
+
+Federation restore replaces an EXISTING federation database only; close every OpenCode
+window that uses that workspace first.
 `);
 }
 
 // ─── Path Resolution ────────────────────────────────────────
 
-function resolveBackupDir(projectPath: string, federation: boolean): string {
-  if (federation) {
-    // Walk up from project to find .sams/ directory
-    let current = projectPath;
-    while (true) {
-      const samsDir = join(current, '.sams');
-      if (existsSync(samsDir)) {
-        return join(samsDir, 'backups');
-      }
-      const parent = resolve(current, '..');
-      if (parent === current) break;
-      current = parent;
-    }
-    // Fallback: try directly
-    return join(projectPath, '.sams', 'backups');
+/** CP-stm-094 C: the one federation endpoint named by --federation-root, resolved once. */
+interface FederationEndpoint {
+  root: string;
+  dbPath: string;
+  backupDir: string;
+}
+
+function fail(message: string): never {
+  console.error(message);
+  process.exit(1);
+}
+
+/**
+ * Resolve the explicit federation endpoint, or exit before any target access. Rejects
+ * incompatible flags; the root must be an existing directory. Nothing is created here.
+ */
+function resolveFederationEndpoint(args: Args): FederationEndpoint {
+  if (args.projectGiven) {
+    fail('--project cannot be combined with --federation: name the workspace with --federation-root <existing-workspace>.');
   }
+  if (!args.federationRoot) {
+    fail('--federation requires --federation-root <existing-workspace> for --list, --verify and --backup; no workspace is inferred from the current directory, --project or configuration.');
+  }
+  const root = resolve(args.federationRoot);
+  let isDirectory = false;
+  try { isDirectory = statSync(root).isDirectory(); } catch { /* reported below */ }
+  if (!isDirectory) fail(`Federation workspace not found or not a directory: ${root}`);
+  return { root, dbPath: join(root, '.sams', 'federation.db'), backupDir: join(root, '.sams', 'backups') };
+}
+
+/** A federation backup must be a plain file name inside the endpoint's backup folder. */
+function assertBackupFileName(name: string, backupDir: string): void {
+  if (!name || name !== basename(name) || /[\\/]/.test(name) || name === '.' || name === '..') {
+    fail(`Backup must be a file name inside ${backupDir}, not a path: ${name}`);
+  }
+}
+
+function resolveBackupDir(projectPath: string): string {
   return join(projectPath, '.state', 'backups');
 }
 
-function resolveDbPath(projectPath: string, federation: boolean): string {
-  if (federation) {
-    let current = projectPath;
-    while (true) {
-      const fedDb = join(current, '.sams', 'federation.db');
-      if (existsSync(fedDb)) return fedDb;
-      const parent = resolve(current, '..');
-      if (parent === current) break;
-      current = parent;
-    }
-    return join(projectPath, '.sams', 'federation.db');
-  }
+function resolveDbPath(projectPath: string): string {
   return join(projectPath, '.state', 'sams.db');
 }
 
@@ -282,7 +333,7 @@ function restoreBackup(
   dbPath: string,
   backupDir: string,
   filename: string,
-  noSafetyCopy: boolean,
+  options: { noSafetyCopy: boolean; confirmClosed: boolean; federation: boolean },
 ): boolean {
   const backupPath = join(backupDir, filename);
 
@@ -337,133 +388,13 @@ function restoreBackup(
       return false;
     }
 
-    // 3. Check for active connections
-    if (existsSync(dbPath)) {
-      console.log('Step 2: Checking for active connections...');
-      try {
-        // Attempt exclusive lock
-        const testDb = new Database(dbPath);
-        try {
-          testDb.exec('BEGIN EXCLUSIVE');
-          testDb.exec('ROLLBACK');
-          console.log('  ✓ No active connections detected');
-        } finally {
-          testDb.close();
-        }
-      } catch (err) {
-        console.error('  ✗ Database is locked — close all OpenCode sessions before restoring.');
-        return false;
-      }
-
-      // Warn about WAL file
-      const walPath = `${dbPath}-wal`;
-      if (existsSync(walPath)) {
-        const walStat = statSync(walPath);
-        if (walStat.size > 0) {
-          console.warn('  ⚠ WAL file exists — may indicate recent activity or unclean shutdown.');
-        }
-      }
-    }
-
-    // 4. Create pre-restore safety copy
-    if (!noSafetyCopy && existsSync(dbPath)) {
-      console.log('Step 3: Creating pre-restore safety copy...');
-      try {
-        const ts = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
-        const safetyFilename = `sams-pre-restore-${ts}.db`;
-        const safetyPath = join(backupDir, safetyFilename);
-
-        // Try VACUUM INTO first (WAL-safe compacted copy)
-        try {
-          const srcDb = new Database(dbPath);
-          try {
-            // CP-027 audit F6: Load sqlite-vec for vec0-enabled DBs
-            try {
-              const sqliteVec = require('sqlite-vec');
-              srcDb.loadExtension(sqliteVec.getLoadablePath());
-            } catch { /* vec0 may not be in use */ }
-            const escapedPath = safetyPath.replace(/'/g, "''");
-            srcDb.exec(`VACUUM INTO '${escapedPath}'`);
-            console.log(`  ✓ Safety copy created: ${safetyFilename}`);
-          } finally {
-            srcDb.close();
-          }
-        } catch (vacErr) {
-          // CP-027 Rev 5: Fall back to raw file copy if VACUUM INTO fails (e.g., corrupt DB)
-          console.warn(`  ⚠ VACUUM INTO failed (DB may be corrupt): ${(vacErr as Error).message}`);
-          console.warn('  Falling back to raw file copy for safety...');
-          copyFileSync(dbPath, safetyPath);
-          // Also copy WAL/SHM if present
-          for (const suffix of ['-wal', '-shm']) {
-            const walSrc = `${dbPath}${suffix}`;
-            if (existsSync(walSrc)) {
-              copyFileSync(walSrc, `${safetyPath}${suffix}`);
-            }
-          }
-          console.log(`  ✓ Safety copy created (raw copy): ${safetyFilename}`);
-        }
-      } catch (err) {
-        console.error(`  ⚠ Safety copy failed: ${(err as Error).message}`);
-        console.error('  Use --no-safety-copy to skip (not recommended)');
-        return false;
-      }
-    } else if (noSafetyCopy) {
-      console.log('Step 3: Skipping safety copy (--no-safety-copy)');
-    }
-
-    // 5. Atomic replacement: copy decompressed source → .tmp → rename
-    console.log('Step 4: Restoring database...');
-    const tmpPath = `${dbPath}.restore-tmp`;
-    try {
-      // Copy source (decompressed .db, not original .db.br) to temp location
-      copyFileSync(sourcePath, tmpPath);
-
-      // CP-027 audit F5: Platform-safe replacement (Windows can't rename over existing files)
-      if (existsSync(dbPath)) {
-        unlinkSync(dbPath);
-      }
-      // Rename temp to final
-      renameSync(tmpPath, dbPath);
-      console.log('  ✓ Database restored');
-    } catch (err) {
-      console.error(`  ✗ Restore failed: ${(err as Error).message}`);
-      try { unlinkSync(tmpPath); } catch { /* ignore */ }
-      return false;
-    }
-
-    // 6. Remove stale WAL/SHM files
-    console.log('Step 5: Cleaning up WAL/SHM files...');
-    for (const suffix of ['-wal', '-shm']) {
-      const walPath = `${dbPath}${suffix}`;
-      if (existsSync(walPath)) {
-        try {
-          unlinkSync(walPath);
-          console.log(`  ✓ Removed ${basename(walPath)}`);
-        } catch (err) {
-          console.warn(`  ⚠ Could not remove ${basename(walPath)}: ${(err as Error).message}`);
-        }
-      }
-    }
-
-    // 7. Verify restored DB
-    console.log('Step 6: Verifying restored database...');
-    try {
-      const db = new Database(dbPath, { readonly: true });
-      try {
-        const check = db.query<{ integrity_check: string }, []>('PRAGMA integrity_check').get();
-        if (check?.integrity_check === 'ok') {
-          console.log('  ✓ Restored database integrity verified');
-        } else {
-          console.error(`  ✗ Restored database integrity FAILED: ${check?.integrity_check}`);
-          return false;
-        }
-      } finally {
-        db.close();
-      }
-    } catch (err) {
-      console.error(`  ✗ Cannot verify restored database: ${(err as Error).message}`);
-      return false;
-    }
+    // 3-7. Gate, safety copy, fold and sidecar disposal, one rename, sidecar and integrity checks
+    // (CP-stm-092 P1; restore-steps.ts).
+    const prepared = prepareRestore({
+      dbPath, sourcePath, backupDir, federation: options.federation,
+      noSafetyCopy: options.noSafetyCopy, confirmClosed: options.confirmClosed,
+    });
+    if (prepared === null || !publishRestore(prepared)) return false;
 
     // 8. Success
     console.log('\n✓ Restore complete!');
@@ -492,8 +423,27 @@ if (args.help) {
   process.exit(0);
 }
 
-const backupDir = resolveBackupDir(args.projectPath, args.federation);
-const dbPath = resolveDbPath(args.projectPath, args.federation);
+if (args.federationRoot !== null && !args.federation) {
+  fail('--federation-root is only valid with --federation.');
+}
+
+// CP-stm-094 C: one resolution, before any target access. A federation operation uses only the
+// explicit endpoint; project operations keep their existing routing.
+let backupDir: string;
+let dbPath: string;
+if (args.federation) {
+  const endpoint = resolveFederationEndpoint(args);
+  backupDir = endpoint.backupDir;
+  dbPath = endpoint.dbPath;
+  console.log(`Federation target: ${dbPath}`);
+  console.log(`Backup folder: ${backupDir}`);
+  for (const name of [args.backupFilename, args.verifyFilename]) {
+    if (name !== null) assertBackupFileName(name, backupDir);
+  }
+} else {
+  backupDir = resolveBackupDir(args.projectPath);
+  dbPath = resolveDbPath(args.projectPath);
+}
 
 if (args.list) {
   listBackups(backupDir, args.federation);
@@ -506,7 +456,9 @@ if (args.verifyFilename) {
 }
 
 if (args.backupFilename) {
-  const ok = restoreBackup(dbPath, backupDir, args.backupFilename, args.noSafetyCopy);
+  const ok = restoreBackup(dbPath, backupDir, args.backupFilename, {
+    noSafetyCopy: args.noSafetyCopy, confirmClosed: args.confirmClosed, federation: args.federation,
+  });
   process.exit(ok ? 0 : 1);
 }
 

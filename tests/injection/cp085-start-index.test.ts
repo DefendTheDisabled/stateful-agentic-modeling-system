@@ -6,7 +6,7 @@ import { evaluateIndexLease, fitStartIndex, rankStartIndex, readStartIndexEviden
 import { readSnapshotData, readRatings, readActiveDays, subsequentActiveDays } from '../../src/injection/snapshot-data.js';
 import { formatStartIndexLine, formatStartIndexSection, formatStateBlock, startIndexOverhead, START_INDEX_LEGEND, formatStartIndexOmission } from '../../src/injection/formatting.js';
 import { getContext } from '../../src/injection/pipeline.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 
 const T = '2026-10-14T12:00:00.000Z';
@@ -72,15 +72,43 @@ describe('CP085 B4/L1-L4 — explicit useful ratings and chronological lease clo
     expect(evaluateIndexLease(tag, [{ at: ms('2026-10-08T10:01Z'), score: 1 }], days, ms('2026-10-08T12:00Z')).state).toBe('lapsed');
   });
 
-  test('ending wins equal-time groups in either insertion order; marginal and later positives do not revive', () => {
-    const at = ms('2026-10-03T12:00Z'); const negative = { at, score: 0.09 }; const positive = { at, score: 1 };
-    for (const ratings of [[negative, positive], [positive, negative]]) {
-      expect(evaluateIndexLease('["startindex-20261001T1000Z"]', ratings, [], ms(T)).state).toBe('ended');
+  // CP-stm-090 B-N3 (T-B8): a rating below 0.1 no longer ends a reservation; it is ordinary usefulness data, so it
+  // neither renews nor ends. An equal-time useful rating still renews at that instant; marginal scores do nothing.
+  test('a low rating neither ends nor renews; an equal-time useful rating renews in either insertion order', () => {
+    const at = ms('2026-10-03T12:00Z'); const low = { at, score: 0.09 }; const positive = { at, score: 1 };
+    for (const ratings of [[low, positive], [positive, low]]) {
+      expect(evaluateIndexLease('["startindex-20261001T1000Z"]', ratings, [], ms(T)))
+        .toMatchObject({ state: 'active', renewed_at: '2026-10-03T12:00:00.000Z' });
     }
-    const lease = evaluateIndexLease('["startindex-20261001T1000Z"]', [negative, { at: at + 1000, score: 1 }], [], ms(T));
-    expect(lease.state).toBe('ended'); expect(lease.renewed_at).toBe('2026-10-01T10:00:00.000Z');
-    for (const score of [0.1, 0.399]) expect(evaluateIndexLease('["startindex-20261001T1000Z"]', [{ at, score }], [], ms(T)))
+    // A low rating alone leaves the reservation active and unrenewed; a later useful rating still renews it.
+    expect(evaluateIndexLease('["startindex-20261001T1000Z"]', [low], [], ms(T)))
       .toMatchObject({ state: 'active', renewed_at: '2026-10-01T10:00:00.000Z' });
+    const lease = evaluateIndexLease('["startindex-20261001T1000Z"]', [low, { at: at + 1000, score: 1 }], [], ms(T));
+    expect(lease.state).toBe('active'); expect(lease.renewed_at).toBe('2026-10-03T12:00:01.000Z');
+    for (const score of [0, 0.0999, 0.1, 0.399]) expect(evaluateIndexLease('["startindex-20261001T1000Z"]', [{ at, score }], [], ms(T)))
+      .toMatchObject({ state: 'active', renewed_at: '2026-10-01T10:00:00.000Z' });
+  });
+
+  test('T-B8 confusable negatives: lapse, withdrawal and no revival are unchanged by removing the low-rating end', () => {
+    starts(2, 8); const days = readActiveDays(db, ms('2026-10-08T12:00Z')); const tag = '["startindex-20261001T1000Z"]';
+    // No useful rating and seven subsequent active days: lapsed, whether or not a low rating came in between.
+    for (const ratings of [[], [{ at: ms('2026-10-05T12:00Z'), score: 0.05 }]]) {
+      expect(evaluateIndexLease(tag, ratings, days, ms('2026-10-08T12:00Z')).state).toBe('lapsed');
+    }
+    // A useful rating after the lapse does not revive it.
+    expect(evaluateIndexLease(tag, [{ at: ms('2026-10-08T10:01Z'), score: 0.9 }], days, ms('2026-10-08T12:00Z')).state).toBe('lapsed');
+    // Removing the tag withdraws the endorsement.
+    expect(evaluateIndexLease('[]', [{ at: ms('2026-10-03T12:00Z'), score: 0.05 }], days, ms('2026-10-08T12:00Z')).state).toBe('unendorsed');
+  });
+
+  test('T-B8 through the ranker: a stored low rating after the tag leaves the entry reserved', () => {
+    const tagged = seed(1, { tags: '["startindex-20261001T1000Z"]' }); seed(2);
+    rating(tagged, '2026-10-05 12:00:00', 0.05);
+    const ranked = rank();
+    expect(ranked.find(entry => entry.entry_id === 'p:1')!.lease).toMatchObject({ state: 'active', renewed_at: '2026-10-01T10:00:00.000Z' });
+    const fitted = fitStartIndex(ranked, 2, 8000, 'p', T);
+    expect(fitted.entries.find(entry => entry.entry_id === 'p:1')!.reserved).toBe(true);
+    expect(fitted).toMatchObject({ activeCurated: 1, reserved: 1, unserved: 0 });
   });
 
   test('latest valid minute tag ignores future/malformed values and resets only its own feedback epoch', () => {
@@ -89,7 +117,10 @@ describe('CP085 B4/L1-L4 — explicit useful ratings and chronological lease clo
       42, { tag: 'startindex-20261014T1100Z' }, 'startindex-20261014T1200Z']);
     expect(evaluateIndexLease(tags, [{ at: ms('2026-10-14T11:59Z'), score: 0 }], [], ms(T)))
       .toMatchObject({ state: 'active', tag_at: T });
-    expect(evaluateIndexLease(tags, [{ at: ms(T), score: 0 }], [], ms(T)).state).toBe('ended');
+    // CP-stm-090 B-N3: a post-tag low rating at the tag instant is counted (not ignored as pre-tag) but has no effect.
+    expect(evaluateIndexLease(tags, [{ at: ms(T), score: 0 }, { at: ms(T), score: 0.4 }], [], ms(T)))
+      .toMatchObject({ state: 'active', tag_at: T, renewed_at: T });
+    expect(evaluateIndexLease(tags, [{ at: ms(T), score: 0 }], [], ms(T))).toMatchObject({ state: 'active', tag_at: T });
     expect(evaluateIndexLease('not json', [], [], ms(T)).state).toBe('unendorsed');
     expect(evaluateIndexLease('{"tag":"startindex-20261014T1100Z"}', [], [], ms(T)).state).toBe('unendorsed');
     expect(evaluateIndexLease('["startindex-20240229T1200Z"]', [], [], ms(T)).state).toBe('active');
@@ -284,6 +315,7 @@ describe('CP085 B4/B8/L5 — ordinal head union and exact whole-section fitting'
     const q = padded([1]);
     db.prepare('INSERT INTO vec_state_entries(rowid,content_embedding) VALUES (?,?)').run(target, padded([13, 15, 2, 1, 1]));
     db.prepare('INSERT INTO vec_state_entries(rowid,content_embedding) VALUES (?,?)').run(weak, padded([1, 2]));
+    attestTestVectors(db, 'vec_state_entries');
     let calls = 0; const provider = new MockEmbeddingProvider();
     provider.embedQuery = async () => { calls++; return q; };
     const select = () => getContext(db, { user_prompt: 'task', max_tokens: 100000 }, provider, undefined, undefined,
@@ -291,8 +323,10 @@ describe('CP085 B4/B8/L5 — ordinal head union and exact whole-section fitting'
     const exact = await select(); expect(calls).toBe(1); expect(exact.metadata.match_list_enabled).toBe(true);
     expect(exact.snapshot!.index.find(entry => entry.entry_id === 'p:101')!.heads.match).toBe(2);
     db.prepare('UPDATE vec_state_entries SET content_embedding=? WHERE rowid=?').run(padded([13, 15, 2, 1, 2]), target);
+    attestTestVectors(db, 'vec_state_entries', [target]);
     const below = await select(); expect(below.metadata.match_list_enabled).toBe(false); expect(below.metadata.scoring_mode).toBe('query_aware');
     db.prepare('INSERT INTO vec_state_entries(rowid,content_embedding) VALUES (?,?)').run(1, q);
+    attestTestVectors(db, 'vec_state_entries', [1]);
     expect((await select()).metadata.match_list_enabled).toBe(false); // The perfect vector belongs to a shown recent row.
     provider.embedQuery = async () => { throw new Error('provider failed'); };
     const failed = await select(); expect(failed.metadata.scoring_mode).toBe('base');

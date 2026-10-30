@@ -13,6 +13,15 @@ import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import {
+  loadBaseInstructions,
+  loadStateUpdateInstructions,
+  loadSetupInstructions,
+  loadSamsCheckInstructions,
+  loadOnboardingInstructions,
+} from '../../src/prompts/loader.js';
 import {
   parseStateUpdateAgents,
   parseExcludedAgents,
@@ -707,7 +716,7 @@ describe('buildInstructions', () => {
   const REQUEST_OUTLINE =
     'Your request includes state entries to create/update, retrieval ratings for entries SAMS injected or you retrieved, agent assessments for new Session Performance entries, and your director attribution (your session ID, framework role, and agent identity) — concurrent parts of the same workflow.';
   const RECOVERY_BOUNDARY =
-    "Ordinary state evolution goes through state-manager's governed write tools. Surface state errors you detect and request correction when warranted; state-manager's `sams_sql` maintenance mode is for genuine recovery/correction only, with the user present. `/sams-state-update` supplies the boundary.";
+    "Ordinary state evolution goes through state-manager's governed write tools. Surface state errors you detect and request correction when warranted; state-manager's `sams_sql` maintenance mode is for genuine recovery/correction only. `/sams-state-update` supplies the boundary.";
   const QUALIFIED_MARKDOWN_LINE =
     '- Do not create markdown state without established `markdown_legacy`, `markdown_emergency`, or caller-explicit `explicit_dual_write` authority; infer neither legacy authority from file presence nor freshness from file absence.';
 
@@ -1335,4 +1344,151 @@ describe('SystemInstructionHandler — CP-050 config authority', () => {
     const unlisted = handler.getInstructions('unlisted-subagent', true) ?? '';
     expect(partner.length).toBeGreaterThan(unlisted.length);
   });
+});
+
+// ─── CP-stm-094 G-B: the delivered installation setup reaches initial not_started ─────
+
+describe('CP-stm-094 G-B - installation setup reaches the initial pre-adoption path', () => {
+  const excluded = new Set(['associate-fresh', 'fresh']);
+  const UNCONFIGURED: StateUpdateAgentsConfig = { kind: 'unconfigured' };
+  const CONFIGURED: StateUpdateAgentsConfig = { kind: 'primary' };
+  const SETUP = loadSetupInstructions();
+  const BASE = loadBaseInstructions();
+  const STATE_UPDATE = loadStateUpdateInstructions();
+  const SAMS_CHECK = loadSamsCheckInstructions();
+  const LIFECYCLE_HEADING = '## SAMS Lifecycle Setup / Onboarding';
+  const FEDERATION_HEADING = '### Federation — an installation choice';
+  // The whole existing setup, not only the new paragraph: agent choice, model choice, restart.
+  const WHOLE_SETUP = [
+    '## SAMS Setup Required',
+    'Subagents return setup needs to their caller; the primary director handles installation choices.',
+    FEDERATION_HEADING,
+    '### `state_update_agents` — Who helps gather state data?',
+    '### State-Manager Model Selection',
+    '### After Setup — Restart Required',
+    'This setup prompt appears only until `state_update_agents` is configured.',
+  ];
+
+  test('initial unconfigured not_started gets the whole existing setup, then lifecycle withholding, and no payload layers', () => {
+    expect(determineAgentLayersRaw('Principal-Opus', UNCONFIGURED, excluded, false, 'not_started'))
+      .toEqual({ excluded: false, base: false, stateUpdate: false, setupPrompt: true, onboarding: true });
+    const text = buildInstructionsRaw('Principal-Opus', UNCONFIGURED, excluded, false, 'not_started')!;
+    expect(text.startsWith(SETUP)).toBe(true);
+    for (const part of WHOLE_SETUP) expect(text).toContain(part);
+    // Installation and restart precede the adoption diagnosis (restart-before-adoption order).
+    expect(text.indexOf('### After Setup — Restart Required')).toBeLessThan(text.indexOf(LIFECYCLE_HEADING));
+    expect(text).toContain('Adoption has not started.');
+    expect(text).toContain('Normal SAMS state instructions and payloads are withheld because migration_status is "not_started"');
+    expect(text).not.toContain(BASE);
+    expect(text).not.toContain(STATE_UPDATE);
+    // Consent, deferral and isolation are distinct actions; no implicit write.
+    expect(text).toContain('obtain consent before writing');
+    expect(text).toContain('If the user defers, leave the key unset and do not repeat the question in this conversation');
+    expect(text).toContain('set `federation_root: null` for isolation');
+    expect(text).toContain('A selected marker/config/environment or explicit isolation needs no question.');
+    expect(text).toContain('An unavailable explicit selection needs correction or remounting, not another group chosen silently.');
+  });
+
+  test('a subagent session receives the same text, whose first instruction returns setup needs to its caller', () => {
+    const child = buildInstructionsRaw('Associate-Gemini', UNCONFIGURED, excluded, true, 'not_started')!;
+    expect(child).toBe(buildInstructionsRaw('Principal-Opus', UNCONFIGURED, excluded, false, 'not_started')!);
+    expect(child).toContain('Subagents return setup needs to their caller');
+  });
+
+  test('configured not_started, state-manager and excluded agents receive no new setup question', () => {
+    const configured = buildInstructionsRaw('Principal-Opus', CONFIGURED, excluded, false, 'not_started')!;
+    expect(configured).not.toContain('SAMS Setup Required');
+    expect(configured).not.toContain(FEDERATION_HEADING);
+    expect(configured.startsWith(LIFECYCLE_HEADING)).toBe(true);
+    const all = buildInstructionsRaw('Principal-Opus', { kind: 'all' }, excluded, false, 'not_started')!;
+    expect(all).toBe(configured); // any configured installation: lifecycle-only, identical text
+    const sm = buildInstructionsRaw('state-manager', UNCONFIGURED, excluded, true, 'not_started')!;
+    expect(sm).not.toContain('SAMS Setup Required');
+    expect(sm.startsWith(LIFECYCLE_HEADING)).toBe(true);
+    expect(buildInstructionsRaw('Associate-Fresh', UNCONFIGURED, excluded, true, 'not_started')).toBeNull();
+  });
+
+  test('every other non-adopted status keeps lifecycle-only diagnosis even when unconfigured', () => {
+    for (const status of ['in_progress', 'opted_out', 'verified', 'malformed', '', null, undefined, 'Not_Started', ' not_started']) {
+      expect(determineAgentLayersRaw('Principal-Opus', UNCONFIGURED, excluded, false, status))
+        .toEqual({ excluded: false, base: false, stateUpdate: false, setupPrompt: false, onboarding: true });
+      const text = buildInstructionsRaw('Principal-Opus', UNCONFIGURED, excluded, false, status)!;
+      expect(text).not.toContain('SAMS Setup Required');
+      expect(text.startsWith(LIFECYCLE_HEADING)).toBe(true);
+    }
+  });
+
+  test('adopted behaviour: unconfigured keeps base + setup; configured text is exactly base + state-update (CP-stm-104: SAMS check after base)', () => {
+    // CP-stm-104 §9.1 adds the SAMS check block after the Base layer for every non-excluded agent except state-manager.
+    expect(buildInstructionsRaw('Principal-Opus', UNCONFIGURED, excluded, false, 'adopted')).toBe([BASE, SAMS_CHECK, SETUP].join('\n\n'));
+    const configured = buildInstructionsRaw('Principal-Opus', CONFIGURED, excluded, false, 'adopted')!;
+    expect(configured).toBe([BASE, SAMS_CHECK, STATE_UPDATE].join('\n\n'));
+    expect(configured).not.toContain(FEDERATION_HEADING);
+    expect(buildInstructionsRaw('Associate-Gemini', CONFIGURED, excluded, true, 'adopted')).toBe([BASE, SAMS_CHECK].join('\n\n'));
+    expect(buildInstructionsRaw('state-manager', CONFIGURED, excluded, true, 'adopted')).not.toContain(SAMS_CHECK);
+  });
+
+  test('the real SystemInstructionHandler delivers the setup on a fresh not_started project with default (unconfigured) settings', () => {
+    const { db } = createTestDb();
+    try {
+      seedProjectMeta(db);
+      db.query(`INSERT OR REPLACE INTO project_meta (key, value) VALUES ('migration_status', 'not_started')`).run();
+      const handler = new SystemInstructionHandler(db, { ...CONFIG_DEFAULTS });
+      const text = handler.getInstructions('Principal-Opus', false, 'ses_cp094_gb') ?? '';
+      expect(text.startsWith(SETUP)).toBe(true);
+      expect(text).toContain(LIFECYCLE_HEADING);
+      expect(text.endsWith('Your session ID: ses_cp094_gb')).toBe(true);
+      // Completing installation settings suppresses the layer for every later project/session.
+      const done = new SystemInstructionHandler(db, { ...CONFIG_DEFAULTS, state_update_agents: ['primary'] });
+      expect(done.getInstructions('Principal-Opus', false, 'ses_cp094_gb2') ?? '').not.toContain('SAMS Setup Required');
+    } finally {
+      cleanupDb(db);
+    }
+  });
+
+  test('the onboarding prompt points to the setup paragraph instead of restating a federation method', () => {
+    const onboarding = loadOnboardingInstructions();
+    expect(onboarding).toContain('During initial `not_started` setup with unconfigured installation settings, use the federation paragraph in SAMS Setup Required.');
+    expect(onboarding).not.toContain('ask the user to approve the proposed workspace root');
+  });
+
+  // Forced prompt-load failure in a child process: the minimal fallback keeps the distinctions.
+  // The same probe without the preload is the positive control (real setup.md text).
+  function probe(preload: boolean): Record<string, string | null> {
+    const moduleUrl = pathToFileURL(join(import.meta.dir, '..', '..', 'src', 'plugin', 'system-instructions.ts')).href;
+    const script = `import(${JSON.stringify(moduleUrl)}).then(m => { const ex = new Set(['associate-fresh']);` +
+      ` const b = (cfg, status) => m.buildInstructions('Principal-Opus', cfg, ex, false, status);` +
+      ` console.log('CP094_PROBE ' + JSON.stringify({ initial: b({ kind: 'unconfigured' }, 'not_started'),` +
+      ` configured: b({ kind: 'primary' }, 'not_started'), inProgress: b({ kind: 'unconfigured' }, 'in_progress'),` +
+      ` adopted: b({ kind: 'unconfigured' }, 'adopted') })); });`;
+    const args = preload
+      ? ['--preload', join(import.meta.dir, '..', 'fixtures', 'cp094-prompt-load-failure.preload.ts'), '-e', script]
+      : ['-e', script];
+    const run = spawnSync(process.execPath, args, { cwd: join(import.meta.dir, '..', '..'), encoding: 'utf8', timeout: 60_000 });
+    const line = (run.stdout ?? '').split(/\r?\n/).find(l => l.startsWith('CP094_PROBE '));
+    if (!line) throw new Error(`probe produced no result (status ${run.status}): ${run.stderr}`);
+    return JSON.parse(line.slice('CP094_PROBE '.length));
+  }
+
+  test('prompt-load failure: the fallback setup keeps consent/skip/repair/subagent/non-adoption distinctions on the same gate', () => {
+    const real = probe(false);
+    expect(real.initial).toContain('## SAMS Setup Required');
+    expect(real.initial).not.toContain('[SAMS Setup]');
+
+    const fallback = probe(true);
+    expect(fallback.initial).not.toContain('## SAMS Setup Required');
+    expect(fallback.initial).toContain('[SAMS Setup] state_update_agents is not configured.');
+    for (const phrase of [
+      'offers one consent-based federation choice with this installation setup',
+      'if sams_status reports an unconfigured federation',
+      'Valid selections or isolation need no question',
+      'unavailable selections need repair, not silent fallback',
+      'Subagents return setup needs to their caller',
+      'Configuration and restart do not establish project adoption',
+    ]) expect(fallback.initial).toContain(phrase);
+    expect(fallback.initial).toContain(LIFECYCLE_HEADING);
+    expect(fallback.configured).not.toContain('[SAMS Setup]');
+    expect(fallback.inProgress).not.toContain('[SAMS Setup]');
+    expect(fallback.adopted).toContain('[SAMS Setup]');
+  }, 120_000);
 });

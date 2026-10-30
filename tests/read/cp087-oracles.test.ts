@@ -38,7 +38,7 @@ describe('CP-087 independent oracles', () => {
   test('numeric: final = (0.5*clip((cos-0.4)/0.4) + 0.5*coverage) * sqrt(type boost * confidence * status), for boundary cosines', () => {
     for (const cosine of [-0.2, 0.4, 0.6, 0.8, 1.1, null]) {
       const actual = scoreExperiment(B2C_PROFILE, { wordRank: 1, vecRank: 2, rawBm25: -2, cosine, coverage: 0.25 },
-        { typeBoost: 1.2, negativeFeedbackCount: 0, effectiveConfidence: 0.8, statusMultiplier: 0.6 });
+        { typeBoost: 1.2, effectiveConfidence: 0.8, statusMultiplier: 0.6 });
       const similarity = cosine === null ? 0 : Math.min(1, Math.max(0, (cosine - 0.4) / 0.4));
       expect(actual.final).toBe((0.5 * similarity + 0.5 * 0.25) * Math.sqrt(1.2 * 0.8 * 0.6));
     }

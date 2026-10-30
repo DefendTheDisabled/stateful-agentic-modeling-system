@@ -2,8 +2,150 @@
 import type {
   InjectionState, InjectionEntry, ListedInjectionEntry, DeltaDetail, AvailableStateEntry,
   SnapshotRepresentation, StartIndexEntry, LimitOrigin, SnapshotEvent, HeldSection,
+  CitedCurrencyState, SnapshotCurrency,
 } from '../types.js';
 import { isActiveEntryType } from '../types.js';
+import { ownCitationPattern } from '../core/citations.js';
+
+// ─── CP-stm-100: model-visible start strings (CP Appendix A.1–A.2) ─────────────────────────────────────────────────
+
+/** Prefix of a held unit's currency cue (§3.1); the footer's scope line calls the cue by these words. */
+export const CURRENCY_CUE_PREFIX = 'Cited here, no longer current: ';
+/** What follows a cue item's arrow when there is no current successor to name (§3.1). */
+export const CURRENCY_STATE_WORDS: Readonly<Record<'replaced' | 'retired' | 'ruled_out' | 'not_found', string>> = {
+  replaced: 'replaced; current successor not found', retired: 'retired; no successor recorded',
+  ruled_out: 'ruled out', not_found: 'no such entry',
+};
+/** Footer (§3.2, prompt-craft B2): the checked scope, printed whenever the check ran. */
+export const CURRENCY_SCOPE_LINE = "'Cited here, no longer current' lines check only this project's IDs in held entries and recent changes.";
+export const CURRENCY_FAILED_LINE = 'Cited entry IDs: currency not checked (lookup failed).';
+/** Footer (§3.2, prompt-craft B3): the status size, with no aim (state-model:1491 v3). */
+export const statusSizeLine = (tokens: number): string => `Project status: ${tokens.toLocaleString('en-US')} tokens.`;
+/** Part B (§4.1, prompt-craft B4/B5): heading, opening-sentence phrase, pointers and line words. */
+export const TASK_HEADING = "This project's entries named in this session's opening message";
+export const TASK_PHRASE = "entries named in this session's opening message";
+export const TASK_WHERE = {
+  full: 'in full below', summary: 'as a summary line below', recent: 'in Recent changes below',
+  index: 'in the index below', block: 'above',
+} as const;
+export const TASK_NOT_FOUND = 'no entry with this ID in this project';
+export const TASK_UNCHECKED = 'currency not checked';
+export const TASK_NO_SUCCESSOR = 'retired; no successor recorded';
+export const TASK_NOT_ESTABLISHED = 'replaced; current successor not found';
+export const taskMoreLine = (count: number): string => `(${count} more named IDs not listed.)`;
+/** The block's section text: its separator, heading and lines (the opening sentence names it first). */
+export function formatTaskSection(lines: readonly string[] | undefined): string {
+  return lines?.length ? `\n\n## ${TASK_HEADING}\n${lines.join('\n')}` : '';
+}
+
+/** Occurrence counts a render accumulates for the start's metadata (H-stale, §3.2). */
+export interface CitationStats {
+  citations: number; ids: Set<string>; by_state: Partial<Record<CitedCurrencyState, number>>;
+  /**
+   * CP-stm-104 §3.6: when present, the (unit, field, cited) triples of held units' redirects are appended here —
+   * citations of a superseded, merged, replaced or retired entry that is not the unit's own predecessor or merged into
+   * it. Recent changes lines are not units and add none. Stored entry IDs (`<uuid>:<n>`); may repeat across renders.
+   */
+  redirects?: Array<StalePointerPair>;
+}
+
+/** CP-stm-104: one held unit's citation of a replaced entry: [unit entry ID, field, cited entry ID]. */
+export type StalePointerPair = [string, 'content' | 'summary', string];
+
+/** CP-stm-104 §3.4: the cited-entry states a stale-pointer pair records (CP-100's redirect states with a state class). */
+export const STALE_POINTER_STATES: ReadonlySet<CitedCurrencyState> = new Set(['superseded', 'merged', 'replaced', 'retired']);
+
+const citationPatterns = new Map<string, RegExp>();
+function citationPattern(project: string, uuid: string | null): RegExp {
+  const key = `${project}\u0000${uuid ?? ''}`;
+  let pattern = citationPatterns.get(key);
+  if (!pattern) { pattern = ownCitationPattern(project, uuid); citationPatterns.set(key, pattern); }
+  pattern.lastIndex = 0;
+  return pattern;
+}
+
+/** The cited numbers in a text, in order (used for the exclusions a unit's own lines supply). */
+export function citedNumbers(text: string, project: string, uuid: string | null): string[] {
+  return [...text.matchAll(citationPattern(project, uuid))].map(match => match[1]);
+}
+
+/**
+ * CP-stm-100 §3.1: one held unit's cue line from its covered text, or null. `unit` is the unit's own entry number
+ * (null on a Recent changes line), `skip` the numbers its own `Source check:` lines or event arrow already name.
+ * Redirects come first, in first-citation order; the unit's own predecessors are gathered last.
+ */
+export function currencyCue(
+  text: string, unit: string | null, skip: ReadonlySet<string>, recent: boolean,
+  currency: SnapshotCurrency, project: string, stats?: CitationStats, redirectNumbers?: string[],
+): string | null {
+  if (!currency.checked) return null;
+  const redirects: string[] = [], earlier: string[] = [], mergedIn: string[] = [];
+  const seen = new Set<string>();
+  for (const match of text.matchAll(citationPattern(project, currency.uuid))) {
+    const number = match[1];
+    if (number === unit || skip.has(number)) continue;
+    const resolved = currency.states[number];
+    if (!resolved || resolved.state === 'current' || resolved.state === 'record') continue;
+    if (stats) {
+      stats.citations++; stats.ids.add(number);
+      stats.by_state[resolved.state] = (stats.by_state[resolved.state] ?? 0) + 1;
+    }
+    if (seen.has(number)) continue;
+    seen.add(number);
+    const id = `${project}:${number}`;
+    const successor = resolved.current_successor;
+    const successorNumber = successor?.split(':').at(-1) ?? null;
+    if (!recent && unit !== null && successorNumber === unit && resolved.state === 'superseded') earlier.push(id);
+    else if (!recent && unit !== null && successorNumber === unit && resolved.state === 'merged') mergedIn.push(id);
+    else {
+      redirects.push(`${id} → ${(resolved.state === 'superseded' || resolved.state === 'merged') && successor
+        ? displayEntryId(successor, project) : CURRENCY_STATE_WORDS[resolved.state as keyof typeof CURRENCY_STATE_WORDS]}`);
+      // CP-stm-104: a held unit's redirect with a state class, for the start sample's stale_pointers.
+      if (redirectNumbers && !recent && unit !== null && STALE_POINTER_STATES.has(resolved.state)) redirectNumbers.push(number);
+    }
+  }
+  const tail: string[] = [];
+  if (earlier.length) tail.push(`${earlier.length > 1 ? 'earlier versions' : 'earlier version'} of this entry: ${earlier.join(', ')}`);
+  if (mergedIn.length) tail.push(`merged into this entry: ${mergedIn.join(', ')}`);
+  if (!redirects.length && !tail.length) return null;
+  return redirects.length ? `${CURRENCY_CUE_PREFIX}${[...redirects, ...tail].join('; ')}.` : `Cited here, ${tail.join('; ')}.`;
+}
+
+const entryNumber = (entryId: string): string => entryId.split(':').at(-1)!;
+
+/**
+ * A unit's cue and counts depend only on its covered text and exclusions, which are fixed per unit and form within one
+ * selection; the planner renders each section many times, so results are kept per selection's currency object.
+ */
+const cueCache = new WeakMap<SnapshotCurrency, Map<string, { cue: string | null; stats: CitationStats; redirects: string[] }>>();
+/** CP-stm-104: which unit a cue belongs to, for its redirect triples; `field` decides which stored field cited each number. */
+interface CueUnit { id: string; field: (number: string) => 'content' | 'summary' }
+function unitCue(
+  key: string, text: () => string, unit: string | null, skip: ReadonlySet<string>, recent: boolean,
+  currency: SnapshotCurrency, project: string, stats?: CitationStats, owner?: CueUnit,
+): string | null {
+  let cache = cueCache.get(currency);
+  if (!cache) { cache = new Map(); cueCache.set(currency, cache); }
+  let hit = cache.get(key);
+  if (!hit) {
+    const own: CitationStats = { citations: 0, ids: new Set(), by_state: {} };
+    const redirects: string[] = [];
+    hit = { cue: currencyCue(text(), unit, skip, recent, currency, project, own, redirects), stats: own, redirects };
+    cache.set(key, hit);
+  }
+  if (stats) {
+    stats.citations += hit.stats.citations;
+    for (const id of hit.stats.ids) stats.ids.add(id);
+    for (const [state, count] of Object.entries(hit.stats.by_state) as Array<[CitedCurrencyState, number]>) {
+      stats.by_state[state] = (stats.by_state[state] ?? 0) + count;
+    }
+    if (stats.redirects && owner) {
+      const prefix = owner.id.slice(0, owner.id.lastIndexOf(':') + 1);
+      for (const number of hit.redirects) stats.redirects.push([owner.id, owner.field(number), `${prefix}${number}`]);
+    }
+  }
+  return hit.cue;
+}
 
 export function displayEntryId(entryId: string, projectName: string): string {
   if (!projectName) return entryId;
@@ -76,6 +218,19 @@ interface FullEntryOptions {
   after?: string[];
 }
 
+/** The `Summary:` line a full entry shows outside its body (an unsettled entry's agent summary), or null. */
+function generatedSummaryLine(entry: InjectionEntry): string | null {
+  return (entry.epistemic_status === 'disputed' || entry.epistemic_status === 'hypothesis') &&
+    entry.compact_summary_source === 'agent_generated' && entry.compact_summary
+    ? `Summary: ${oneLine(entry.compact_summary)}` : null;
+}
+
+/** CP-stm-100 §3.1: a full entry's covered text — its body as rendered and any generated `Summary:` line. */
+function fullEntryCoveredText(entry: InjectionEntry): string {
+  const generated = generatedSummaryLine(entry);
+  return entry.content.replaceAll('</entry', '<\\/entry') + (generated ? `\n${generated}` : '');
+}
+
 function formatFullEntry(entry: InjectionEntry, projectName: string, options: FullEntryOptions = {}): string {
   const displayId = displayEntryId(entry.entry_id, projectName);
   // r2 (F12): an unsettled limit reads as the open question it is, matching its group label.
@@ -84,9 +239,8 @@ function formatFullEntry(entry: InjectionEntry, projectName: string, options: Fu
   const heading = `### ${displayId} · ${oneLine(entry.title ?? 'Untitled')}` + (options.limit
     ? `${options.limit.origin ? ` · ${ORIGIN_LABELS[options.limit.origin]}` : ''}${limitQualifiers}`
     : ` · ${entry.type} · ${ageLabel(entry.staleness_days)}${qualifiers(entry)}`);
-  const summary = (entry.epistemic_status === 'disputed' || entry.epistemic_status === 'hypothesis') &&
-    entry.compact_summary_source === 'agent_generated' && entry.compact_summary
-    ? `\nSummary: ${oneLine(entry.compact_summary)}` : '';
+  const generated = generatedSummaryLine(entry);
+  const summary = generated ? `\n${generated}` : '';
   const update = entry.injection_reason === 'reintroduction_delta' ? '\n[Updated since last injection]' : '';
   const lines = (values: string[] | undefined) => (values ?? []).map(line => `\n${line}`).join('');
   return `${heading}${lines(options.before)}${summary}${update}${lines(options.after)}\n${containEntryBody(entry.content, displayId)}`;
@@ -104,7 +258,7 @@ export function formatStartIndexLine(entry: StartIndexEntry, projectName: string
   const reasons = entry.reserved ? ['curated'] : [
     ...(entry.heads.match ? ['match'] : []), ...(entry.heads.cited ? ['cited'] : []),
     ...(entry.heads.revised ? [`revised ${age(entry.revision_at)}`] : []),
-    ...(entry.heads['rated useful'] ? [`rated useful ${age(entry.rated_useful_at)}`] : []),
+    ...(entry.heads['rated useful'] ? [`${entry.rated_useful_carried ? 'earlier version ' : ''}rated useful ${age(entry.rated_useful_at)}`] : []),
   ];
   return `${formatListedEntry(entry, projectName)} (${reasons.join(', ')})`;
 }
@@ -266,28 +420,62 @@ export const HELD_SECTIONS: readonly HeldSection[] = ['project', 'limits', 'back
 /** r2 (F20): the backbone has an order a reader cannot otherwise see. */
 const BACKBONE_ORDER = 'Most recently changed first.';
 
-interface SectionBuilder { key: HeldSection | 'index' | 'notifications'; phrase: string; text: () => string }
+interface SectionBuilder { key: HeldSection | 'task' | 'index' | 'notifications'; phrase: string; text: () => string }
 
-/** Each section in block order, built on demand: its exact rendered text with its leading separator, or empty. */
-function snapshotSectionBuilders(state: InjectionState): SectionBuilder[] {
+/**
+ * Each section in block order, built on demand: its exact rendered text with its leading separator, or empty.
+ * CP-stm-100: held units carry their currency cue; `stats`, when given, accumulates the marked occurrences.
+ */
+function snapshotSectionBuilders(state: InjectionState, stats?: CitationStats): SectionBuilder[] {
   const plan = state.snapshot!;
   const meta = state.metadata;
   const project = meta.project_name;
   const full = new Map(fullEntries(state).map(entry => [entry.entry_id, entry]));
-  const representation = (item: SnapshotRepresentation, before: string[] = []): string => item.kind === 'summary'
-    ? [formatListedEntry(item.entry, project), ...before].join('\n')
-    : formatFullEntry(full.get(item.entry_id)!, project, { before });
+  const currency = plan.currency;
+  const cue = (key: string, text: () => string, unit: string | null, skip: ReadonlySet<string> = new Set(), recent = false, owner?: CueUnit): string | null =>
+    currency ? unitCue(key, text, unit, skip, recent, currency, project, stats, owner) : null;
+  // CP-stm-104: a full unit's citation sits in its content unless only its generated Summary line carries it.
+  // A full unit's covered text is its content plus, for an unsettled entry only, a generated Summary line; so without
+  // that line every citation is in the content, and the content is scanned at most once per unit otherwise (G-PERF).
+  const fullOwner = (entry: InjectionEntry): CueUnit => {
+    let inContent: Set<string> | null = null;
+    const summaryLine = generatedSummaryLine(entry) !== null;
+    return { id: entry.entry_id,
+      field: number => !summaryLine || (inContent ??= new Set(currency ? citedNumbers(entry.content, project, currency.uuid) : [])).has(number)
+        ? 'content' : 'summary' };
+  };
+  const fullCue = (entry: InjectionEntry): string[] => {
+    const line = cue(`full:${entry.entry_id}`, () => fullEntryCoveredText(entry), entryNumber(entry.entry_id), undefined, false, fullOwner(entry));
+    return line ? [line] : [];
+  };
+  const representation = (item: SnapshotRepresentation, before: string[] = []): string => {
+    if (item.kind === 'summary') {
+      const line = formatListedEntry(item.entry, project);
+      const marked = cue(`summary:${line}`, () => line, entryNumber(item.entry.entry_id), undefined, false,
+        { id: item.entry.entry_id, field: () => 'summary' });
+      return [line, ...before, ...(marked ? [`  ${marked}`] : [])].join('\n');
+    }
+    const entry = full.get(item.entry_id)!;
+    return formatFullEntry(entry, project, { before, after: fullCue(entry) });
+  };
   const section = (heading: string, parts: string[]): string => parts.length ? `\n\n## ${heading}\n${parts.join('\n\n')}` : '';
   const missing = meta.missing_model_sections ?? [];
-  const projectPhrase = !missing.includes('identity') && !missing.includes('status') ? 'its identity and status'
+  const ownPhrase = !missing.includes('identity') && !missing.includes('status') ? 'its identity and status'
     : !missing.includes('identity') ? 'its identity' : 'its status';
+  // CP-stm-100 C1: after the task block, "its identity" would read as the task's.
+  const projectPhrase = plan.task?.lines.length ? ownPhrase.replace(/^its /, "the project's ") : ownPhrase;
   const limits = (): string => {
     const parts: string[] = [];
     if (plan.limits.length) parts.push(LIMIT_FRAMING);
     let openQuestions = false;
     for (const limit of plan.limits) {
       if (limit.open_question && !openQuestions) { parts.push('**Open questions on authority**'); openQuestions = true; }
-      parts.push(formatFullEntry(full.get(limit.entry_id)!, project, { limit: { origin: limit.origin }, after: limit.source_checks }));
+      const entry = full.get(limit.entry_id)!;
+      // A limit's own Source check lines already state their sources' replacements (§3.1 exclusion).
+      const skip = new Set(limit.source_checks.flatMap(line => currency ? citedNumbers(line, project, currency.uuid) : []));
+      const marked = cue(`limit:${entry.entry_id}:${[...skip].join(',')}`, () => fullEntryCoveredText(entry), entryNumber(entry.entry_id), skip, false, fullOwner(entry));
+      parts.push(formatFullEntry(entry, project, { limit: { origin: limit.origin },
+        after: [...limit.source_checks, ...(marked ? [marked] : [])] }));
     }
     return section('Standing decisions and limits', parts);
   };
@@ -317,14 +505,24 @@ function snapshotSectionBuilders(state: InjectionState): SectionBuilder[] {
         .map(item => item.kind === 'full' ? item.entry_id : item.entry.entry_id)]);
     const lines = [
       ...(plan.recent.some(event => event.event_count > 1) ? [RECENT_COUNT_LEGEND] : []),
-      ...plan.recent.map(event => formatRecentEvent(event, project, shown)),
+      ...plan.recent.map(event => {
+        const line = formatRecentEvent(event, project, shown);
+        // CP-stm-100 §3.1: a Recent changes line names two entries, so its cue never says "this entry".
+        const skip = new Set([entryNumber(event.entry_id), ...(event.current_replacement ? [entryNumber(event.current_replacement.entry_id)] : [])]);
+        const marked = cue(`recent:${line}`, () => line, null, skip, true);
+        return marked ? `${line}\n  ${marked}` : line;
+      }),
       // r2 (F21): what the lines are, then the wider count, so the two figures do not read as one.
       `(These are the ${plan.recent.length} most recently changed entries, back to ${plan.recent.at(-1)!.event_at.split('T')[0]}; ${plan.changed_last_seven_days} entries changed in the last 7 days.)`,
     ];
     return section('Recent changes', [lines.join('\n')]);
   };
   return [
-    { key: 'project', phrase: projectPhrase, text: () => section('The project', plan.project.map(id => formatFullEntry(full.get(id)!, project))) },
+    { key: 'task', phrase: TASK_PHRASE, text: () => formatTaskSection(plan.task?.lines) },
+    { key: 'project', phrase: projectPhrase, text: () => section('The project', plan.project.map(id => {
+      const entry = full.get(id)!;
+      return formatFullEntry(entry, project, { after: fullCue(entry) });
+    })) },
     { key: 'limits', phrase: 'standing decisions and limits', text: limits },
     { key: 'backbone', phrase: 'how it works', text: () => section('How the project works',
       plan.backbone.length ? [BACKBONE_ORDER, ...plan.backbone.map(item => representation(item))] : []) },
@@ -344,6 +542,35 @@ export function heldSectionLength(state: InjectionState, key: HeldSection): numb
   return snapshotSectionBuilders(state).find(part => part.key === key)!.text().length;
 }
 
+/** CP-stm-100 §3.2: the marked occurrences in the held sections as this plan renders them (H-stale metadata). */
+export function heldCitationStats(state: InjectionState): NonNullable<InjectionState['metadata']['held_cited_not_current']> {
+  return heldCitations(state).stats;
+}
+
+/**
+ * CP-stm-100 §3.2 with CP-stm-104 §3.6: the H-stale counts and, from the same single render of the held sections, the
+ * held units' redirect triples — deduplicated, sorted by unit then cited number. Counts are unchanged by the triples.
+ */
+export function heldCitations(state: InjectionState): {
+  stats: NonNullable<InjectionState['metadata']['held_cited_not_current']>; redirects: StalePointerPair[];
+} {
+  const stats: CitationStats = { citations: 0, ids: new Set(), by_state: {}, redirects: [] };
+  for (const part of snapshotSectionBuilders(state, stats)) if ((HELD_SECTIONS as readonly string[]).includes(part.key)) part.text();
+  return {
+    stats: { citations: stats.citations, entries: stats.ids.size, by_state: stats.by_state, checked: state.snapshot?.currency?.checked ?? false },
+    redirects: sortStalePointers(stats.redirects!),
+  };
+}
+
+const trailingNumber = (id: string): number => Number(id.slice(id.lastIndexOf(':') + 1));
+/** CP-stm-104: one entry per (unit, field, cited); sorted by unit number, then cited number, then field. */
+export function sortStalePointers(pairs: readonly StalePointerPair[]): StalePointerPair[] {
+  const seen = new Map<string, StalePointerPair>();
+  for (const pair of pairs) seen.set(pair.join('\u0000'), pair);
+  return [...seen.values()].sort((a, b) => trailingNumber(a[0]) - trailingNumber(b[0]) || a[0].localeCompare(b[0])
+    || trailingNumber(a[2]) - trailingNumber(b[2]) || a[2].localeCompare(b[2]) || a[1].localeCompare(b[1]));
+}
+
 const SHORTENED_LABELS: Record<'backbone' | 'collaborators' | 'pins', [string, string]> = {
   backbone: ['how the project works', 'least cited first'],
   collaborators: ['collaborator profiles', 'least recently active in this project first'],
@@ -354,12 +581,20 @@ function renderSnapshotBody(state: InjectionState, wholeTokens: number, modelTok
   const plan = state.snapshot!;
   const meta = state.metadata;
   const sections = snapshotSectionBuilders(state).map(part => ({ ...part, text: part.text() }));
-  const body = snapshotOpening(sections.filter(part => part.text).map(part => part.phrase)) + sections.map(part => part.text).join('');
-  const indexTokens = sections.find(part => part.key === 'index')!.text.length / 4;
+  const body = snapshotOpening(sections.filter(part => part.text).map(part => part.phrase))
+    + (meta.embedding_notice ? `\n\n${meta.embedding_notice}` : '') + sections.map(part => part.text).join('');
+  // CP-stm-100 §4.2: one navigation count, the task block and the index together, charged to the firm allotment.
+  const taskText = sections.find(part => part.key === 'task')!.text;
+  const indexTokens = (taskText.length + sections.find(part => part.key === 'index')!.text.length) / 4;
   const missing = meta.missing_model_sections ?? [];
   // r2 (F5, F23): the first line marks the end and names both budgets by what they cover.
-  const footer = [`*End of SAMS snapshot: ${wholeTokens.toFixed(2)} rendered tokens (characters ÷ 4). Everything except the index: ${modelTokens.toFixed(2)} of ${meta.held_model_token_budget} (advisory; any overage is stated below). Index: ${indexTokens.toFixed(2)} of ${meta.index_token_budget} (firm).*`];
+  const footer = [taskText
+    ? `*End of SAMS snapshot: ${wholeTokens.toFixed(2)} rendered tokens (characters ÷ 4). Everything except the task block and the index: ${modelTokens.toFixed(2)} of ${meta.held_model_token_budget} (advisory; any overage is stated below). Task block and index: ${indexTokens.toFixed(2)} of ${meta.index_token_budget} (firm).*`
+    : `*End of SAMS snapshot: ${wholeTokens.toFixed(2)} rendered tokens (characters ÷ 4). Everything except the index: ${modelTokens.toFixed(2)} of ${meta.held_model_token_budget} (advisory; any overage is stated below). Index: ${indexTokens.toFixed(2)} of ${meta.index_token_budget} (firm).*`];
   if (modelTokens > (meta.held_model_token_budget ?? 0)) footer.push(`Over the advisory allowance by ${(modelTokens - meta.held_model_token_budget!).toFixed(2)} rendered tokens.`);
+  // CP-stm-100 §3.2: after the overage line when present, so the first line's "stated below" keeps its referent next.
+  if (plan.currency) footer.push(plan.currency.checked ? CURRENCY_SCOPE_LINE : CURRENCY_FAILED_LINE);
+  if (meta.status_tokens !== undefined) footer.push(statusSizeLine(meta.status_tokens));
   const accounts = meta.held_sections ?? [];
   // r2: the curation signal for state-manager; standing decisions never shorten, so their growth crowds the rest.
   const limits = accounts.find(account => account.section === 'limits');
@@ -401,8 +636,8 @@ export function measureStateBlock(state: InjectionState): { body: string; block:
     const body = state.snapshot ? renderSnapshotBody(state, tokens, modelTokens) : renderBody(state, tokens);
     const block = wrapBody(state, body);
     const measured = block.length / 4;
-    const indexTokens = state.snapshot ? formatStartIndexSection(state.snapshot.index,
-      state.metadata.index_omitted_count ?? 0, state.metadata.project_name, state.metadata.selected_at!).length / 4 : 0;
+    const indexTokens = state.snapshot ? (formatTaskSection(state.snapshot.task?.lines).length + formatStartIndexSection(state.snapshot.index,
+      state.metadata.index_omitted_count ?? 0, state.metadata.project_name, state.metadata.selected_at!).length) / 4 : 0;
     const nextModel = measured - indexTokens;
     if (measured === tokens && nextModel === modelTokens) return { body, block, modelTokens, indexTokens };
     tokens = measured;

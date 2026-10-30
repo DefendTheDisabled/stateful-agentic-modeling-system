@@ -250,7 +250,7 @@ async function runPositive(): Promise<ChildResult> {
  */
 async function runGuarded(): Promise<ChildResult> {
   const { NomicEmbeddingProvider } = await import('../../src/write/embedding-core.js');
-  const provider = new NomicEmbeddingProvider('cpu');
+  const provider = new NomicEmbeddingProvider('cpu', undefined, 'cpu_only');
 
   // Warm up through the public path so a concrete pipeline exists and the
   // guard has bound the module identities.
@@ -316,7 +316,7 @@ async function runCensus(): Promise<ChildResult> {
   // "site 18" omission was an ordering consequence, not a missing scenario.
   // Every scenario that must reach `pipe` therefore runs before the loop that
   // opens the breaker, and the breaker-opening loop runs last.
-  const provider = new NomicEmbeddingProvider('cpu');
+  const provider = new NomicEmbeddingProvider('cpu', undefined, 'cpu_only');
   const warm = await provider.embedDocument('warmup text');
 
   const pipeline = (provider as unknown as { pipeline: unknown }).pipeline;
@@ -374,7 +374,7 @@ async function runCensus(): Promise<ChildResult> {
   (provider as unknown as { pipeline: unknown }).pipeline = realPipeline;
 
   // Provider B — a fresh breaker budget for the two remaining reachable sites.
-  const providerB = new NomicEmbeddingProvider('cpu');
+  const providerB = new NomicEmbeddingProvider('cpu', undefined, 'cpu_only');
   const warmB = await providerB.embedDocument('warmup text');
   const pipelineB = (providerB as unknown as { pipeline: unknown }).pipeline;
 
@@ -475,7 +475,7 @@ async function runCensusFallback(): Promise<ChildResult> {
   const { NomicEmbeddingProvider } = await import('../../src/write/embedding-core.js');
 
   // First provider binds logging ownership against the real staged cache.
-  const bound = new NomicEmbeddingProvider('cpu');
+  const bound = new NomicEmbeddingProvider('cpu', undefined, 'cpu_only');
   const boundResult = await bound.embedDocument('binding warmup');
 
   // Ownership is now bound, so this assignment survives into the next
@@ -535,7 +535,7 @@ async function runHeartbeat(): Promise<ChildResult> {
   let dimensions = -1;
   try {
     const { NomicEmbeddingProvider } = await import('../../src/write/embedding-core.js');
-    const provider = new NomicEmbeddingProvider('cpu');
+    const provider = new NomicEmbeddingProvider('cpu', undefined, 'cpu_only');
 
     // Construction + warmup happen inside the first public call.
     const warm = await provider.embedDocument('heartbeat warmup');
@@ -628,7 +628,7 @@ async function runCensusSetupFailure(): Promise<ChildResult> {
   };
 
   const { NomicEmbeddingProvider } = await import('../../src/write/embedding-core.js');
-  const provider = new NomicEmbeddingProvider('cpu');
+  const provider = new NomicEmbeddingProvider('cpu', undefined, 'cpu_only');
   const result = await provider.embedDocument(`${SENTINELS.inputText}`);
 
   samsDebug.warn = originalWarn;
@@ -690,7 +690,7 @@ async function runCensusWarmupFailure(): Promise<ChildResult> {
   try {
     const { NomicEmbeddingProvider } = await import('../../src/write/embedding-core.js');
     const { getEmbeddingRealmGuard } = await import('../../src/write/embedding-process-guard.js');
-    const provider = new NomicEmbeddingProvider('cpu');
+    const provider = new NomicEmbeddingProvider('cpu', undefined, 'cpu_only');
     result = await provider.embedDocument(`${SENTINELS.inputText}`);
     generations = getEmbeddingRealmGuard().describeGenerations() as unknown[];
   } finally {
@@ -751,7 +751,7 @@ async function runCensusFactoryPreflight(): Promise<ChildResult> {
   });
 
   const { NomicEmbeddingProvider } = await import('../../src/write/embedding-core.js');
-  const provider = new NomicEmbeddingProvider('cpu');
+  const provider = new NomicEmbeddingProvider('cpu', undefined, 'cpu_only');
   const result = await provider.embedDocument(`${SENTINELS.inputText}`);
 
   return {

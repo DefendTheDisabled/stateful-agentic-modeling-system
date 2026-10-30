@@ -29,7 +29,7 @@ import { fileURLToPath } from 'node:url';
 
 import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
-import { composeProductionBroker } from '../../src/embedding/broker/production.js';
+import { composeProductionBroker, type BrokerCompositionRefusal } from '../../src/embedding/broker/production.js';
 import {
   bindingForProvider,
   modelClosureFor,
@@ -39,15 +39,18 @@ import {
   createEmbeddingProvider,
   InProcessEmbeddingProvider,
   UnavailableEmbeddingProvider,
+  refusedEmbeddingProviderPair,
 } from '../../src/write/embedding.js';
 import { AvailabilitySeam, type AvailabilityUpdate } from '../../src/embedding/broker/availability.js';
 import { resolveConfig } from '../../src/plugin/config.js';
 import {
+  FROZEN_TOAST_PAYLOADS,
   getEmbeddingAvailability,
   getSemanticUnavailableInfo,
+  registerToastAdapter,
   resetEmbeddingHealthForTests,
 } from '../../src/core/embedding-health.js';
-import { embeddingRecoveryClass } from '../../src/types.js';
+import { embeddingRecoveryClass, type EmbeddingStartRefusalCause } from '../../src/types.js';
 
 const PACKAGE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const WORKER_SOURCE = readFileSync(
@@ -97,11 +100,15 @@ describe('CP-063 Phase D — the client restates the worker profile facts exactl
   });
 
   test('the prefixes, pooling and normalize are identical in worker.ts and production.ts', () => {
+    // CP106 single-homes task prefixes rather than comparing two inline copies.
+    for (const source of [WORKER_SOURCE, PRODUCTION_SOURCE]) {
+      expect(source).toContain("from '../text-preparation.js'");
+      expect(source).toMatch(/queryPrefix: QUERY_PREFIX/u);
+      expect(source).toMatch(/documentPrefix: DOCUMENT_PREFIX/u);
+    }
     // `worker.ts` writes these inline in its `buildComparedCore({...})` call; `production.ts`
     // hoists them to named constants. Two shapes, one contract.
     const pairs: ReadonlyArray<readonly [string, RegExp, RegExp]> = [
-      ['queryPrefix', /queryPrefix: '([^']*)'/u, /const QUERY_PREFIX = '([^']*)'/u],
-      ['documentPrefix', /documentPrefix: '([^']*)'/u, /const DOCUMENT_PREFIX = '([^']*)'/u],
       ['pooling', /pooling: '([^']*)'/u, /const POOLING = '([^']*)'/u],
     ];
 
@@ -255,7 +262,7 @@ describe('CP-063 Phase D — composeProductionBroker is total', () => {
     // fresh installation, and the path that must fall back rather than fail.
     withEmptyModelCache((modelsRoot) => {
       const result = composeProductionBroker({
-        executionProvider: 'cpu', idleShutdownMs: 300_000, modelsRoot,
+        executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 300_000, modelsRoot,
       });
 
       expect(result.ok).toBe(false);
@@ -282,10 +289,10 @@ describe('CP-063 Phase D — composeProductionBroker is total', () => {
     // process environment changes between them, so an implementation reading the environment
     // must answer the same for both.
     const absent = withEmptyModelCache((modelsRoot) => composeProductionBroker({
-      executionProvider: 'cpu', idleShutdownMs: 300_000, modelsRoot,
+      executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 300_000, modelsRoot,
     }));
     const present = withFabricatedModelCache((modelsRoot) => composeProductionBroker({
-      executionProvider: 'cpu', idleShutdownMs: 300_000, modelsRoot,
+      executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 300_000, modelsRoot,
     }));
 
     expect(absent.ok).toBe(false);
@@ -298,7 +305,8 @@ describe('CP-063 Phase D — composeProductionBroker is total', () => {
     //
     // Written as a value comparison rather than `expect(present.ok).toBe(true)` so a failure
     // names the refusal that actually occurred instead of reporting `false`.
-    expect(present.ok ? 'composed' : 'reason' in present ? present.reason : present.conflict).toBe('composed');
+    expect(present.ok ? 'composed' : 'reason' in present ? present.reason
+      : 'conflict' in present ? present.conflict : present.startupDetail.cause).toBe('composed');
   });
 });
 
@@ -308,6 +316,7 @@ describe('CP-063 Phase D — composeProductionBroker is total', () => {
 
 describe('CP-063 §14.2 — the flag selects the broker or the rollback provider', () => {
   const SELECTION = {
+    embedding_mode: 'cpu_only',
     embedding_device: 'cpu',
     embedding_broker_execution_provider: 'cpu',
     // Required by the selection type since the seventh flag landed. These arms assert which
@@ -350,6 +359,10 @@ describe('CP-063 §14.2 — the flag selects the broker or the rollback provider
       const pair = withEmptyModelCache((modelsRoot) =>
         createEmbeddingProvider({ ...SELECTION, embedding_broker_enabled: true }, { modelsRoot }));
       expect(pair.foreground).toBeInstanceOf(UnavailableEmbeddingProvider);
+      // CP-093 §3.1 admits Linux CPU; missing artifacts are therefore the real
+      // structural cause on both supported hosts, before any native qualification.
+      const expectedCause = ['win32', 'linux'].includes(process.platform) ? 'model_artifacts_absent' : 'unsupported_platform';
+      expect(pair.foreground.startRefusal).toEqual({ reason: 'broker_cannot_start', cause: expectedCause });
       expect(getEmbeddingAvailability()).toEqual({ available: true });
 
       expect(await pair.foreground.embedQuery('force the refused provider path')).toBeNull();
@@ -357,17 +370,61 @@ describe('CP-063 §14.2 — the flag selects the broker or the rollback provider
       const condition = getEmbeddingAvailability();
       expect(condition.available).toBe(false);
       if (condition.available) throw new Error('composition refusal was not made visible');
-      expect(condition.reason).toBe('broker_composition_refused');
+      expect(condition.reason).toBe('broker_cannot_start');
       expect(getSemanticUnavailableInfo()).toEqual({
-        reason: 'broker_composition_refused',
+        reason: 'broker_cannot_start',
         scope: 'local_project',
       });
 
+      // Neither "replace the process" nor "when the service returns": an operator change.
       const recovery = embeddingRecoveryClass(condition.reason);
-      expect(recovery).toBe('replace_realm');
+      expect(recovery).toBe('operator_change');
     } finally {
       resetEmbeddingHealthForTests();
     }
+  });
+
+  test('CP-stm-092 P7: an untabled provider setting is refused as broker_cannot_start, never substituted', () => {
+    const pair = withEmptyModelCache((modelsRoot) => createEmbeddingProvider({
+      ...SELECTION,
+      embedding_broker_enabled: true,
+      // Not a member of the two-valued vocabulary, so it has no tabled binding.
+      embedding_broker_execution_provider: 'cuda' as unknown as typeof SELECTION.embedding_broker_execution_provider,
+    }, { modelsRoot }));
+    expect(pair.foreground).toBeInstanceOf(UnavailableEmbeddingProvider);
+    expect(pair.foreground).not.toBeInstanceOf(InProcessEmbeddingProvider);
+    expect(pair.foreground.startRefusal).toEqual({
+      reason: 'broker_cannot_start',
+      cause: ['win32', 'linux'].includes(process.platform) ? 'untabled_provider' : 'unsupported_platform',
+    });
+  });
+
+  test.skipIf(process.platform !== 'linux')('CP-093: known WebGPU pin refuses locally before profile/realm lookup; untabled values stay distinct', async () => {
+    resetEmbeddingHealthForTests();
+    const toasts: unknown[] = [];
+    registerToastAdapter(payload => { toasts.push(payload); });
+    try {
+      withEmptyModelCache(modelsRoot => {
+        // Even with no artifacts, known WebGPU must take the policy refusal,
+        // whereas CPU reaches model qualification and an unknown value the vocabulary check.
+        expect(composeProductionBroker({ executionProvider: 'webgpu', idleShutdownMs: 300_000, realmShared: true, modelsRoot }))
+          .toEqual({ ok: false, reason: 'gpu_unsupported_platform' });
+        expect(composeProductionBroker({ executionProvider: 'cuda' as ExecutionProvider, idleShutdownMs: 300_000, modelsRoot }))
+          .toEqual({ ok: false, reason: 'untabled_provider' });
+        expect(composeProductionBroker({ executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 300_000, modelsRoot }))
+          .toEqual({ ok: false, reason: 'model_artifacts_absent' });
+      });
+      const pair = withEmptyModelCache(modelsRoot => createEmbeddingProvider({
+        ...SELECTION, embedding_mode: 'gpu', embedding_broker_enabled: true, embedding_broker_execution_provider: 'webgpu',
+      }, { modelsRoot }));
+      expect(pair.foreground.startRefusal?.cause).toBe('gpu_unsupported_platform');
+      expect(await pair.foreground.embedQuery('local refused project')).toBeNull();
+      // The provider carries its own P7 facts, but does not enter a realm outage
+      // or notify another project. No model/inference is started by this arm.
+      expect(getEmbeddingAvailability()).toEqual({ available: true });
+      expect(getSemanticUnavailableInfo()).toBeUndefined();
+      expect(toasts).toEqual([]);
+    } finally { resetEmbeddingHealthForTests(); }
   });
 
   test('the two configs reach DIFFERENT providers — the flag is genuinely read', () => {
@@ -380,6 +437,56 @@ describe('CP-063 §14.2 — the flag selects the broker or the rollback provider
 
     expect(disabled.foreground).toBeInstanceOf(InProcessEmbeddingProvider);
     expect(enabled.foreground).toBeInstanceOf(UnavailableEmbeddingProvider);
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/* 3a — CP-stm-092 P7 (G7): every refusal row through the factory's branch      */
+/* ------------------------------------------------------------------------- */
+
+describe('CP-stm-092 P7 — every broker composition refusal is broker_cannot_start / operator_change', () => {
+  const CAUSES = [
+    'unsupported_platform',
+    'unsupported_architecture',
+    'untabled_provider',
+    'model_artifacts_absent',
+    'dependency_manifest_unreadable',
+  ] as const satisfies readonly EmbeddingStartRefusalCause[];
+
+  for (const cause of CAUSES) {
+    test(`${cause}: typed cause at construction, one operator_change toast on entry, no in-process provider`, async () => {
+      resetEmbeddingHealthForTests();
+      const toasts: unknown[] = [];
+      registerToastAdapter((payload) => { toasts.push(payload); });
+      try {
+        const pair = refusedEmbeddingProviderPair(cause);
+        expect(pair.foreground).toBe(pair.background);
+        expect(pair.foreground).toBeInstanceOf(UnavailableEmbeddingProvider);
+        expect(pair.foreground).not.toBeInstanceOf(InProcessEmbeddingProvider);
+        expect(pair.foreground.startRefusal).toEqual({ reason: 'broker_cannot_start', cause });
+        // Known before the first embed; the realm condition itself is entered by the first failure.
+        expect(getEmbeddingAvailability()).toEqual({ available: true });
+        expect(toasts).toEqual([]);
+
+        expect(await pair.foreground.embedQuery('a')).toBeNull();
+        expect(await pair.background.embedDocumentBatch!(['b', 'c'])).toEqual([null, null]);
+        const condition = getEmbeddingAvailability();
+        expect(condition.available === false && condition.reason).toBe('broker_cannot_start');
+        expect(embeddingRecoveryClass('broker_cannot_start')).toBe('operator_change');
+        // One toast for the episode, by identity, and it is the operator_change payload.
+        expect(toasts).toHaveLength(1);
+        expect(toasts[0]).toBe(FROZEN_TOAST_PAYLOADS['entered:operator_change']);
+      } finally {
+        resetEmbeddingHealthForTests();
+      }
+    });
+  }
+
+  test('the cause vocabulary is the composition refusal vocabulary (alias, not a copy)', () => {
+    // A compile-time equality: each direction must be assignable.
+    const asCause: EmbeddingStartRefusalCause = 'model_artifacts_absent' as BrokerCompositionRefusal;
+    const asRefusal: BrokerCompositionRefusal = 'unsupported_platform' as EmbeddingStartRefusalCause;
+    expect([asCause, asRefusal]).toEqual(['model_artifacts_absent', 'unsupported_platform']);
   });
 });
 
@@ -451,16 +558,17 @@ describe('CP-063 DD-09 — the degraded provider makes the condition VISIBLE', (
 /* ------------------------------------------------------------------------- */
 
 /** Resolve config against an isolated global + project pair, touching no ambient env. */
-function resolveIsolated(projectOverrides: Record<string, unknown> | null): ReturnType<typeof resolveConfig> {
+function resolveIsolated(projectOverrides: Record<string, unknown> | null, platform = 'win32'): ReturnType<typeof resolveConfig> {
   const root = createIsolatedTestDir('broker-config-');
   const configHome = join(root, 'config');
   const projectPath = join(root, 'project');
   mkdirSync(join(configHome, 'opencode'), { recursive: true });
   mkdirSync(projectPath, { recursive: true });
   if (projectOverrides !== null) {
-    writeFileSync(join(projectPath, 'sams.json'), JSON.stringify(projectOverrides), 'utf-8');
+    // CPU-only is now a computer-layer setting, not a project override.
+    writeFileSync(join(configHome, 'opencode', 'sams.json'), JSON.stringify(projectOverrides), 'utf-8');
   }
-  return resolveConfig(projectPath, { XDG_CONFIG_HOME: configHome } as NodeJS.ProcessEnv);
+  return resolveConfig(projectPath, { XDG_CONFIG_HOME: configHome } as NodeJS.ProcessEnv, platform);
 }
 
 describe('CP-063 Phase D — the broker config keys', () => {

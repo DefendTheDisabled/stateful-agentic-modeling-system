@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { backfillStateEntryEmbeddings } from '../../src/lifecycle/state-entry-backfill.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { ProvenanceMockEmbeddingProvider as MockEmbeddingProvider } from '../fixtures/cp106-writer-fixture.js';
 import type { EmbeddingProvider } from '../../src/types.js';
 import { cleanupDb, createTestDb, seedProjectMeta } from '../fixtures/test-helpers.js';
 

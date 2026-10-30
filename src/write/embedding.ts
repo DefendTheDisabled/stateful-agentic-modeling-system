@@ -28,7 +28,9 @@ import type {
   EmbeddingDevice,
   AttributedEmbedding,
   AttributedEmbeddings,
+  EmbeddingStartRefusalCause,
   ExecutionBinding,
+  EmbeddingAttribution, EmbeddingMode, QueryEmbeddingMiss, ReportedEmbedding,
 } from '../types.js';
 import { isExecutionBinding, EXECUTION_BINDINGS } from '../types.js';
 import { EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_ID, DEFAULT_EMBEDDING_DEVICE } from '../constants.js';
@@ -39,11 +41,13 @@ import { samsDebug } from '../core/debug.js';
 // package, no FFI at load time, no realm guard), never the model itself.
 import { composeProductionBroker, type ProductionBrokerOptions } from '../embedding/broker/production.js';
 import type { ExecutionProvider } from '../embedding/broker/execution-profile.js';
+import { createRetryableBrokerProviders, type LocalBrokerNotice } from '../embedding/broker/provider.js';
 // DD-09's degradation machinery. Reused rather than reimplemented: the episode semantics
 // (first failure enters CP-062's condition, later ones absorbed) are subtle enough that a
 // parallel implementation would be a second thing to keep correct.
 import { AvailabilitySeam, BrokerRealmMirror, CORE_REALM_HOOKS } from '../embedding/broker/availability.js';
 import { getEmbeddingRealmGuard } from './embedding-process-guard.js';
+import { buildHasGpuEmbedding, cpuOnlySetupAction, type EmbeddingModeKey } from '../embedding/mode.js';
 
 // Re-export the interface from types
 export type { EmbeddingProvider };
@@ -208,9 +212,20 @@ export async function embedDocumentAttributed(
 ): Promise<AttributedEmbedding> {
   if (provider.embedDocumentAttributed) {
     const attributed = await provider.embedDocumentAttributed(text);
-    return narrowOne(attributed.vector, attributed.binding);
+    return { ...narrowOne(attributed.vector, attributed.binding, attributed.attribution),
+      ...(attributed.miss ? { miss: attributed.miss } : {}) };
   }
-  return { vector: await provider.embedDocument(text), binding: null };
+  return { vector: await provider.embedDocument(text), binding: null, attribution: null };
+}
+
+export async function embedQueryAttributed(provider: EmbeddingProvider, text: string): Promise<AttributedEmbedding & { readonly miss?: QueryEmbeddingMiss }> {
+  if (provider.embedQueryAttributed) {
+    const value = await provider.embedQueryAttributed(text);
+    return { ...narrowOne(value.vector, value.binding, value.attribution),
+      ...(value.miss ? { miss: value.miss } : {}) };
+  }
+  const vector = await provider.embedQuery(text);
+  return { vector, binding: null, attribution: null, ...(vector === null ? { miss: 'refused' as const } : {}) };
 }
 
 /**
@@ -228,7 +243,7 @@ export async function embedDocumentBatchAttributed(
   provider: EmbeddingProvider,
   texts: string[],
 ): Promise<AttributedEmbeddings> {
-  if (texts.length === 0) return { vectors: [], bindings: [] };
+  if (texts.length === 0) return { vectors: [], bindings: [], attributions: [] };
 
   if (provider.embedDocumentBatchAttributed) {
     const attributed = await provider.embedDocumentBatchAttributed(texts);
@@ -237,6 +252,8 @@ export async function embedDocumentBatchAttributed(
       return {
         vectors,
         bindings: vectors.map((v, i) => narrowOne(v, attributed.bindings[i]).binding),
+        attributions: vectors.map((v, i) => attributed.attributions?.length === vectors.length
+          ? narrowOne(v, attributed.bindings[i], attributed.attributions[i]).attribution ?? null : null),
       };
     }
     samsDebug.warn('embedding', 'attributed batch length mismatch — attribution discarded', {
@@ -244,25 +261,28 @@ export async function embedDocumentBatchAttributed(
       vectors: vectors.length,
       bindings: attributed.bindings.length,
     });
-    return { vectors, bindings: vectors.map(() => null) };
+    return { vectors, bindings: vectors.map(() => null), attributions: vectors.map(() => null) };
   }
 
   const vectors = await embedDocumentBatch(provider, texts);
-  return { vectors, bindings: vectors.map(() => null) };
+  return { vectors, bindings: vectors.map(() => null), attributions: vectors.map(() => null) };
 }
 
 /** One vector's attribution, with the tabled-vocabulary narrowing applied. */
-function narrowOne(vector: Float32Array | null, binding: unknown): AttributedEmbedding {
-  if (vector === null) return { vector: null, binding: null };
-  if (binding === null || binding === undefined) return { vector, binding: null };
-  if (isExecutionBinding(binding)) return { vector, binding };
+function narrowOne(vector: Float32Array | null, binding: unknown, attribution?: EmbeddingAttribution | null): AttributedEmbedding {
+  if (vector === null) return { vector: null, binding: null, attribution: null };
+  if (binding === null || binding === undefined) return { vector, binding: null, attribution: null };
+  if (isExecutionBinding(binding)) return { vector, binding,
+    attribution: attribution?.binding === binding && typeof attribution.modelArtifactManifest === 'string'
+      && attribution.modelArtifactManifest.length > 0 && typeof attribution.tokenizerArtifactManifest === 'string'
+      && attribution.tokenizerArtifactManifest.length > 0 ? attribution : null };
   // A binding outside PROFILE_BINDINGS is a provenance claim SAMS never characterized. It is
   // dropped rather than stored, and warned about with the label withheld — the vocabulary is
   // closed, so an unexpected value is a defect to investigate, not content to log.
   samsDebug.warn('embedding', 'untabled execution binding reported — vector left unattributed', {
     tabled: EXECUTION_BINDINGS.length,
   });
-  return { vector, binding: null };
+  return { vector, binding: null, attribution: null };
 }
 
 /**
@@ -300,13 +320,21 @@ function narrowOne(vector: Float32Array | null, binding: unknown): AttributedEmb
 export class InProcessEmbeddingProvider implements EmbeddingProvider {
   readonly dimensions = EMBEDDING_DIMENSIONS;
   readonly modelId = EMBEDDING_MODEL_ID;
+  readonly embeddingMode: EmbeddingMode;
+  readonly embeddingModeSource: string;
+  readonly embeddingModeAnomaly?: string;
 
   private readonly device: EmbeddingDevice;
   private inner: EmbeddingProvider | null = null;
   private loading: Promise<EmbeddingProvider | null> | null = null;
+  get lastProducedAttribution(): EmbeddingAttribution | null { return this.inner?.lastProducedAttribution ?? null; }
 
-  constructor(device: EmbeddingDevice = DEFAULT_EMBEDDING_DEVICE) {
+  constructor(device: EmbeddingDevice = DEFAULT_EMBEDDING_DEVICE,
+    mode: EmbeddingMode = 'gpu', source = 'default', anomaly?: string) {
     this.device = device;
+    this.embeddingMode = mode;
+    this.embeddingModeSource = source;
+    this.embeddingModeAnomaly = anomaly;
     getEmbeddingRealmGuard().configure();
   }
 
@@ -329,7 +357,7 @@ export class InProcessEmbeddingProvider implements EmbeddingProvider {
     // interpolated specifier, because no static pass can resolve one.
     this.loading = import('./embedding-core.js')
       .then((core) => {
-        this.inner = new core.NomicEmbeddingProvider(this.device);
+        this.inner = new core.NomicEmbeddingProvider(this.device, undefined, this.embeddingMode);
         return this.inner;
       })
       .catch(() => null)
@@ -353,43 +381,21 @@ export class InProcessEmbeddingProvider implements EmbeddingProvider {
     return embedDocumentBatch(inner, texts);
   }
 
-  /**
-   * The binding this provider is currently serving, or null when it is not one SAMS tabled.
-   *
-   * The core fixes the dtype from the device by one rule — `device === 'cpu' ? 'q8' : 'fp16'`
-   * (`write/embedding-core.ts`) — so the device determines the binding. Of the resulting
-   * labels only `cpu/q8` and `webgpu/fp16` are in `PROFILE_BINDINGS`; `dml/fp16` and
-   * `cuda/fp16` are reachable through the core's fallback chain and are **not** tabled.
-   *
-   * **A DML or CUDA vector is therefore recorded as unknown, and that is deliberate.** The
-   * value is known to this process but its corpus semantics were never measured, so storing it
-   * would assert provenance under a vocabulary that does not cover it. Losing a true fact is
-   * the lesser error against recording an uncharacterized one.
-   *
-   * **Limitation, stated rather than glossed:** this reads the provider's active device at the
-   * moment the call returns. It is not the per-call wire fact the broker's attributed calls
-   * carry — the core selects its device once at init, so within a process the reading is
-   * stable, but it is an inference from provider state rather than a property of the request.
-   * This path is §14.2's explicit rollback mode; the production field build does not use it.
-   */
-  private currentBinding(): ExecutionBinding | null {
-    const device = this.activeDevice;
-    if (device === 'cpu') return 'cpu/q8';
-    if (device === 'webgpu') return 'webgpu/fp16';
-    return null;
+  async embedDocumentAttributed(text: string): Promise<AttributedEmbedding> {
+    const inner = await this.load();
+    return inner ? embedDocumentAttributed(inner, text) : { vector: null, binding: null, attribution: null };
   }
 
-  async embedDocumentAttributed(text: string): Promise<AttributedEmbedding> {
-    const vector = await this.embedDocument(text);
-    // Read AFTER the awaited call: `activeDevice` is null until the core's first successful
-    // acquisition, so sampling before the call would report unknown for the very first vector.
-    return { vector, binding: vector === null ? null : this.currentBinding() };
+  async embedQueryAttributed(text: string): Promise<ReportedEmbedding & { readonly miss?: QueryEmbeddingMiss }> {
+    const inner = await this.load();
+    return inner ? embedQueryAttributed(inner, text)
+      : { vector: null, binding: null, attribution: null, miss: 'refused' };
   }
 
   async embedDocumentBatchAttributed(texts: string[]): Promise<AttributedEmbeddings> {
-    const vectors = await this.embedDocumentBatch(texts);
-    const binding = this.currentBinding();
-    return { vectors, bindings: vectors.map((v) => (v === null ? null : binding)) };
+    const inner = await this.load();
+    return inner ? embedDocumentBatchAttributed(inner, texts)
+      : { vectors: texts.map(() => null), bindings: texts.map(() => null), attributions: texts.map(() => null) };
   }
 }
 
@@ -415,7 +421,8 @@ export class InProcessEmbeddingProvider implements EmbeddingProvider {
  * Returning nulls silently would leave CP-062's readers reporting a healthy semantic path while
  * nothing could embed. Each caller-visible failure therefore emits exactly one typed event on
  * the seam (§9.1 item 20), and a {@link BrokerRealmMirror} over that seam enters CP-062's live
- * condition once as `broker_composition_refused` and absorbs the rest.
+ * condition once as `broker_cannot_start` (CP-stm-092 P7) and absorbs the rest. The typed cause
+ * is on the provider itself from construction ({@link UnavailableEmbeddingProvider.startRefusal}).
  *
  * This reuses the broker's own proven machinery rather than a parallel path, which matters
  * because the episode semantics are subtle: first failure enters, later failures are absorbed,
@@ -433,11 +440,20 @@ export class UnavailableEmbeddingProvider implements EmbeddingProvider {
   /** Fixed facts about the model, answerable without one — as the broker façade answers them. */
   readonly dimensions = EMBEDDING_DIMENSIONS;
   readonly modelId = EMBEDDING_MODEL_ID;
+  readonly setup_action?: string;
+  /**
+   * CP-stm-092 P7: the refusal's typed cause, known at construction, so `sams_status` and search
+   * metadata report it before any embed has entered the realm condition. Absent when a caller
+   * constructs the provider without a cause.
+   */
+  readonly startRefusal?: { readonly reason: 'broker_cannot_start'; readonly cause: EmbeddingStartRefusalCause };
 
   private readonly seam: AvailabilitySeam;
 
-  constructor(seam: AvailabilitySeam) {
+  constructor(seam: AvailabilitySeam, cause?: EmbeddingStartRefusalCause, modeKey?: EmbeddingModeKey, modeFile?: string) {
     this.seam = seam;
+    if (cause !== undefined) this.startRefusal = Object.freeze({ reason: 'broker_cannot_start', cause } as const);
+    if (cause === 'gpu_unsupported_platform' || cause === 'linux_provider_unqualified') this.setup_action = cpuOnlySetupAction(modeKey, modeFile);
   }
 
   /**
@@ -491,6 +507,13 @@ export class LocalUnavailableEmbeddingProvider implements EmbeddingProvider {
  * two-valued rather than five.
  */
 export interface EmbeddingProviderSelection {
+  readonly embedding_mode?: EmbeddingMode;
+  readonly embedding_mode_source?: string;
+  readonly embedding_mode_anomaly?: string;
+  /** CP-stm-106 G1 M3: the computer key controlling the mode (from resolveEmbeddingMode), named by the CPU-only setup action. */
+  readonly embedding_mode_key?: EmbeddingModeKey;
+  /** CP-stm-106 G1 M3-L: the computer configuration file whose layer set the mode, named by the setup action. */
+  readonly embedding_mode_config_file?: string;
   readonly embedding_device: EmbeddingDevice;
   readonly embedding_broker_enabled: boolean;
   readonly embedding_broker_execution_provider: ExecutionProvider;
@@ -545,10 +568,48 @@ export interface EmbeddingProviderSelection {
  * Typed as a `Pick` of {@link ProductionBrokerOptions} rather than a fresh interface, so the
  * field cannot drift from the option it is spread into.
  */
+/**
+ * The factory's refusal branch (CP-stm-092 P7), for every non-conflict composition refusal.
+ *
+ * Exported so each of the five causes can be driven through the exact code the factory runs;
+ * only `model_artifacts_absent`, `untabled_provider` and (off Windows) `unsupported_platform`
+ * can be forced through `createEmbeddingProvider` itself.
+ *
+ * DD-09: degrade, never substitute the local model. One seam and one mirror are shared by both
+ * members, for the reason `createBrokerProviders` shares them: availability is a property of the
+ * broker, not of the class that observed it, and two mirrors would each open an episode for one
+ * outage. The mirror enters `broker_cannot_start` (class `operator_change`) on the first failed
+ * embed; the cause is on the provider from construction.
+ */
+export function refusedEmbeddingProviderPair(cause: EmbeddingStartRefusalCause): EmbeddingProviderPair {
+  // The cause is recorded so the two no-vector states — refused composition and a broker that is
+  // simply down — stay distinguishable in diagnosis rather than only in outcome.
+  samsDebug.info('embedding', `broker cannot start (${cause}) - degrading, NOT falling back to in-process`, {
+    reason: cause,
+  });
+  const seam = new AvailabilitySeam();
+  new BrokerRealmMirror(seam, CORE_REALM_HOOKS, 'broker_cannot_start');
+  const degraded = new UnavailableEmbeddingProvider(seam, cause);
+  return { foreground: degraded, background: degraded };
+}
+
 export function createEmbeddingProvider(
   config: EmbeddingProviderSelection,
   overrides?: Pick<ProductionBrokerOptions, 'modelsRoot'>,
+  onLocalNotice?: LocalBrokerNotice,
 ): EmbeddingProviderPair {
+  const mode = config.embedding_mode ?? 'gpu';
+  const source = config.embedding_mode_source ?? 'default';
+  const anomaly = config.embedding_mode_anomaly;
+  const describe = (pair: EmbeddingProviderPair): EmbeddingProviderPair => {
+    for (const provider of new Set([pair.foreground, pair.background])) {
+      if (provider.embeddingMode === undefined) Object.defineProperties(provider, {
+        embeddingMode: { value: mode, enumerable: true }, embeddingModeSource: { value: source, enumerable: true },
+        embeddingModeAnomaly: { value: anomaly, enumerable: true },
+      });
+    }
+    return pair;
+  };
   if (!config.embedding_broker_enabled) {
     // §14.2's rollback, reached ONLY here — by an explicit operator choice in sams.json.
     //
@@ -557,13 +618,22 @@ export function createEmbeddingProvider(
     // circuit breaker and a second pipeline — a different object graph than SAMS had before
     // CP-063, which is exactly what a rollback must not be.
     samsDebug.info('embedding', 'broker disabled by config — in-process rollback (§14.2)');
-    const inProcess = new InProcessEmbeddingProvider(config.embedding_device ?? DEFAULT_EMBEDDING_DEVICE);
+    // CP-stm-106 G1 M2: the in-process transport runs in the computer's mode (config derives its device from the
+    // mode). Where this build has no GPU binding on this platform (embedding/mode.ts), it cannot honour GPU mode:
+    // refuse it visibly with the broker's named reason rather than try an unqualified device.
+    if (mode === 'gpu' && !buildHasGpuEmbedding(process.platform)) {
+      const local = new UnavailableEmbeddingProvider(new AvailabilitySeam(), 'gpu_unsupported_platform', config.embedding_mode_key,
+        config.embedding_mode_config_file);
+      return describe({ foreground: local, background: local });
+    }
+    const inProcess = new InProcessEmbeddingProvider(config.embedding_device ?? DEFAULT_EMBEDDING_DEVICE, mode, source, anomaly);
     return { foreground: inProcess, background: inProcess };
   }
 
   const result = composeProductionBroker({
     realmShared: overrides === undefined,
     executionProvider: config.embedding_broker_execution_provider,
+    embeddingMode: mode, embeddingModeSource: source, embeddingModeAnomaly: anomaly,
     idleShutdownMs: config.embedding_broker_idle_shutdown_ms,
     // Spread rather than named field-by-field: `overrides` is a `Pick` of the very type being
     // built, so every member it can hold is one this call may legally carry, and `undefined`
@@ -572,26 +642,30 @@ export function createEmbeddingProvider(
   });
 
   if (!result.ok) {
+    if ('startupDetail' in result) {
+      const deferred = createRetryableBrokerProviders({ modelId: EMBEDDING_MODEL_ID, dimensions: EMBEDDING_DIMENSIONS,
+        embeddingMode: mode, embeddingModeSource: source, embeddingModeAnomaly: anomaly,
+        initialDetail: result.startupDetail, onLocalNotice, compose: () => {
+          const retried = result.retry();
+          if (retried.ok) return { kind: 'ready', providers: retried.composition.providers };
+          if ('startupDetail' in retried) return { kind: 'retry', detail: retried.startupDetail };
+          return { kind: 'conflict' };
+        } });
+      return deferred;
+    }
     if ('conflict' in result) {
       samsDebug.info('embedding', 'local broker composition conflict — realm client retained', {
         reason: result.conflict, diagnostic: result.diagnostic,
       });
       const local = new LocalUnavailableEmbeddingProvider();
-      return { foreground: local, background: local };
+      return describe({ foreground: local, background: local });
     }
-    // DD-09: degrade, never substitute the local model. The reason is recorded so the two
-    // no-vector states — refused composition and a broker that is simply down — stay
-    // distinguishable in diagnosis rather than only in outcome.
-    samsDebug.info('embedding', 'broker unavailable — degrading, NOT falling back to in-process', {
-      reason: result.reason,
-    });
-    // One seam and one mirror shared by both members, for the reason `createBrokerProviders`
-    // shares them: availability is a property of the broker, not of the class that observed it.
-    // Two mirrors would each open an episode for one outage.
-    const seam = new AvailabilitySeam();
-    new BrokerRealmMirror(seam, CORE_REALM_HOOKS, 'broker_composition_refused');
-    const degraded = new UnavailableEmbeddingProvider(seam);
-    return { foreground: degraded, background: degraded };
+    if (result.reason === 'linux_provider_unqualified' || result.reason === 'gpu_unsupported_platform') {
+      const local = new UnavailableEmbeddingProvider(new AvailabilitySeam(), result.reason, config.embedding_mode_key,
+        config.embedding_mode_config_file);
+      return describe({ foreground: local, background: local }); // NO realm mirror/toast for this local policy refusal
+    }
+    return describe(refusedEmbeddingProviderPair(result.reason));
   }
 
   return {

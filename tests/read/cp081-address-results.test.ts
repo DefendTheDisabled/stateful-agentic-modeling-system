@@ -39,7 +39,8 @@ import { openFederation, registerProject } from '../../src/core/federation.js';
 import { hybridSearch } from '../../src/read/search.js';
 import type { DeliveredEntryState, SearchTuning } from '../../src/read/search.js';
 import { mergeEntries, supersedeEntry, writeEntry } from '../../src/write/tools.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+// CP-stm-106 G1 (§2.4.3-§2.4.4): vectors are compared only with produced provenance in the query's space.
+import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 import type {
   MergeInput, SearchInput, SearchOutput, SessionContext, SupersedeInput, WriteInput,
 } from '../../src/types.js';

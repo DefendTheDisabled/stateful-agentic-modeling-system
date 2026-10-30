@@ -15,7 +15,8 @@ import { describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import { hybridSearch, resolveCcProfile } from '../../src/read/search.js';
 import type { SearchTuning } from '../../src/read/search.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+// CP-stm-106 G1 (§2.4.3-§2.4.4): vectors are compared only with produced provenance in the query's space.
+import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 import { writeEntry } from '../../src/write/tools.js';
 import type { SearchInput, SessionContext, WriteInput } from '../../src/types.js';
 import { createTestDb } from '../fixtures/test-helpers.js';

@@ -333,6 +333,8 @@ export interface WorkerExitCodes {
  * `parent_exit` is recorded by the elector as `unknown` today, which is truthful.
  */
 export const GENERATION_TRANSITION_REASONS = [
+  'gpu_service_failed',
+  'gpu_recovery_wait',
   /** A successor was issued. The one entry every generation's record begins with. */
   'elected',
   /** §4.9: no accepted dispatch for the idle window; the supervisor retired cleanly. */
@@ -479,6 +481,8 @@ export function appendTransition(
  * `tsc --noEmit` failure, not a silent gap in the record.
  */
 export const DIAGNOSTICS_EVENTS = [
+  'gpu_service_failed',
+  'gpu_recovery_wait',
   // SupervisorDiagnostic
   'frame_observed',
   'handshake_failed',

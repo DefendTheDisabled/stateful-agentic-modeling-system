@@ -139,6 +139,7 @@ describe('CP-063 freeze row 5 — the restated vocabularies cannot drift', () =>
     // line. That is why `diagnostics.ts` may restate the list instead of importing it and
     // closing a module cycle through `supervisor.ts`.
     const coverage: Record<SupervisorDiagnostic | WorkerHostDiagnostic, true> = {
+      gpu_service_failed: true, gpu_recovery_wait: true,
       frame_observed: true, handshake_failed: true, connection_admitted: true,
       duplicate_connection_refused: true, pre_handshake_cap_refused: true,
       handshake_deadline_closed: true, endpoint_published: true, endpoint_refused: true,

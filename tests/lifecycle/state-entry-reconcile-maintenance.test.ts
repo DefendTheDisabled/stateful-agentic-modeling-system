@@ -13,10 +13,12 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { runProgrammaticMaintenance } from '../../src/lifecycle/maintenance.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+// CP-stm-106 G1 (§2.4.3): a stored vector needs full attribution (binding + manifests) admitted for the mode;
+// the unattributed MockEmbeddingProvider's vectors stay pending. Same deterministic vectors, attributed.
+import { ProvenanceMockEmbeddingProvider as MockEmbeddingProvider } from '../fixtures/cp106-writer-fixture.js';
 import { applySchema } from '../../src/core/schema.js';
 import { cleanupDb, createTestDb, seedProjectMeta } from '../fixtures/test-helpers.js';
-import { createOpenCodeTestDb, PROJECT_IDS, seedOpenCodeData } from '../session/session-test-helpers.js';
+import { createOpenCodeTestDb, PROJECT_IDS, seedOpenCodeData, testOwnership } from '../session/session-test-helpers.js';
 import { createSessionIndexRunner } from '../../src/session/session-index-run.js';
 import { createOwnerToken } from '../../src/core/single-flight-registry.js';
 
@@ -244,7 +246,7 @@ describe('CP-stm-080 Part C — maintenance Task 4 reconciles false-complete row
         samsDb: db,
         sessionDb,
         dbPath: `memory-reconcile-${crypto.randomUUID()}`,
-        projectId: PROJECT_IDS.MAIN,
+        ownership: testOwnership(),
         vecAvailable: true,
         embeddingProvider: new MockEmbeddingProvider(),
         owner: createOwnerToken('reconcile-maintenance-test'),
@@ -253,7 +255,7 @@ describe('CP-stm-080 Part C — maintenance Task 4 reconciles false-complete row
       const result = await runProgrammaticMaintenance(db, 20, {
         embeddingProvider: new MockEmbeddingProvider(),
         sessionDb,
-        opencodeProjectId: PROJECT_IDS.MAIN,
+        sessionScopeReady: true,
         vecAvailable: true,
         budgetMs: 10_000,
         startSessionIndexRun: runner.start,

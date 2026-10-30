@@ -9,8 +9,78 @@
  */
 
 import { Database } from 'bun:sqlite';
+import {
+  bindSessionSource,
+  certifySession,
+  directoryKey,
+  SessionOwnership,
+} from '../../src/session/session-directory.js';
 
 // ─── OpenCode DB Schema ────────────────────────────────────────
+
+/**
+ * CP-stm-094 E: session ownership is the session's absolute directory, not its repository ID.
+ * Test projects therefore need platform-absolute directories (a drive path on Windows).
+ */
+export const PROJECT_DIRS = process.platform === 'win32'
+  ? { MAIN: 'C:\\test\\project\\main', OTHER: 'C:\\test\\project\\other' } as const
+  : { MAIN: '/test/project/main', OTHER: '/test/project/other' } as const;
+
+/** The synthetic session-store path test OpenCode databases are bound to (the producer tag). */
+export const TEST_SOURCE_PATH = process.platform === 'win32'
+  ? 'C:\\test\\opencode\\opencode.db'
+  : '/test/opencode/opencode.db';
+export const TEST_SOURCE_KEY = directoryKey(TEST_SOURCE_PATH)!;
+
+/**
+ * Fixture default, documented: OpenCode always records a session's directory. A test session
+ * inserted without one takes its test project's directory, so tests written against repository
+ * IDs keep their meaning (MAIN sessions live in MAIN's directory). Tests about directory scope
+ * set `directory` explicitly; unknown project IDs keep the empty (unsupported) directory.
+ */
+function directoryDefaultTrigger(): string {
+  const quote = (value: string) => `'${value.replace(/'/g, "''")}'`;
+  return `
+CREATE TRIGGER session_directory_fixture_default AFTER INSERT ON session
+WHEN NEW.directory = ''
+BEGIN
+  UPDATE session SET directory = CASE NEW.project_id
+    WHEN 'proj_test' THEN ${quote(PROJECT_DIRS.MAIN)}
+    WHEN 'proj_other' THEN ${quote(PROJECT_DIRS.OTHER)}
+    ELSE '' END
+  WHERE id = NEW.id;
+END;
+`;
+}
+
+/** The ownership a test project at `projectPath` would build: current directory, test source. */
+export function testOwnership(
+  projectPath: string = PROJECT_DIRS.MAIN,
+  options?: { sourceKey?: string | null; projectUuid?: string | null; federation?: Database | null },
+): SessionOwnership {
+  return new SessionOwnership({
+    projectPath,
+    sourceKey: options?.sourceKey === undefined ? TEST_SOURCE_KEY : options.sourceKey,
+    projectUuid: () => options?.projectUuid ?? null,
+    federation: () => options?.federation ?? null,
+  });
+}
+
+/**
+ * Certify sessions as this test database's own (for tests that seed index rows directly rather
+ * than through the indexer). Defaults to every session that has index rows.
+ */
+export function certifyTestSessions(
+  samsDb: Database,
+  sessionIds?: readonly string[],
+  directory: string = PROJECT_DIRS.MAIN,
+): void {
+  const key = directoryKey(directory)!;
+  const ids = sessionIds ?? samsDb.query<{ session_id: string }, []>(
+    'SELECT DISTINCT session_id FROM session_message_embeddings',
+  ).all().map(r => r.session_id);
+  for (const id of ids) certifySession(samsDb, id, key, TEST_SOURCE_KEY);
+}
 
 const OPENCODE_SCHEMA = `
 CREATE TABLE project (
@@ -73,11 +143,11 @@ export const PROJECT_IDS = {
   OTHER: 'proj_other',
 } as const;
 
-/** Project worktree paths for resolveOpenCodeProjectId tests */
-export const PROJECT_PATHS = {
-  MAIN: '/test/project/main',
-  OTHER: '/test/project/other',
-} as const;
+/**
+ * Project worktree paths (resolveOpenCodeProjectId, federation fixtures). CP-stm-094 E: the same
+ * platform-absolute directories sessions are recorded in, as OpenCode records them.
+ */
+export const PROJECT_PATHS = PROJECT_DIRS;
 
 /** Canonical session IDs */
 export const SESSION_IDS = {
@@ -101,6 +171,8 @@ export function createOpenCodeTestDb(): Database {
   const db = new Database(':memory:');
   db.exec('PRAGMA foreign_keys = ON');
   db.exec(OPENCODE_SCHEMA);
+  db.exec(directoryDefaultTrigger());
+  bindSessionSource(db, TEST_SOURCE_PATH);
   return db;
 }
 

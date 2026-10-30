@@ -468,9 +468,11 @@ describe('CP-062 §6.12/§6.14 — the recovery class and the frozen toast table
     expect(embeddingRecoveryClass('ownership_stall')).toBe('may_self_clear');
     expect(embeddingRecoveryClass('broker_unavailable')).toBe('broker_may_recover');
     expect(embeddingRecoveryClass('broker_composition_refused')).toBe('replace_realm');
+    // CP-stm-092 P7: a broker that cannot be built ends only with an operator change.
+    expect(embeddingRecoveryClass('broker_cannot_start')).toBe('operator_change');
   });
 
-  test('exactly five toast payloads exist with distinct outage/recovery host fields', () => {
+  test('exactly six toast payloads exist with distinct outage/recovery host fields', () => {
     // CP-063 B3 adds `entered:broker_may_recover`. There is deliberately no
     // `escalated:broker_may_recover`: escalation only ever runs TOWARD terminal, so a
     // broker outage can escalate to `escalated:replace_realm` but never the reverse.
@@ -479,6 +481,7 @@ describe('CP-062 §6.12/§6.14 — the recovery class and the frozen toast table
       'cleared:broker_may_recover',
       'entered:broker_may_recover',
       'entered:may_self_clear',
+      'entered:operator_change',
       'entered:replace_realm',
       'escalated:replace_realm',
     ]);
@@ -571,6 +574,17 @@ describe('CP-062 §7.4 — operational log mapping, multiplicity and retention (
       brokerReason: 'refused_profile',
     });
     expect(logRecords()[0]!.broker_reason).toBe('refused_profile');
+
+    // CP-stm-092 P7: the refused-composition reason is broker-owned too.
+    clearLog();
+    recordAvailabilityTransition({
+      transition: 'entered',
+      reason: 'broker_cannot_start',
+      episodeEpoch: 1,
+      brokerReason: 'unreachable',
+    });
+    expect(logRecords()[0]!.reason).toBe('broker_cannot_start');
+    expect(logRecords()[0]!.broker_reason).toBe('unreachable');
 
     for (const reason of ['terminal_device_loss', 'ownership_stall'] as const) {
       clearLog();

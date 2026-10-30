@@ -11,10 +11,14 @@
  * ⚠ vec0 embedding is background (queued, not blocking)
  * ⚠ Each subsequent file edit RESETS the timer — retriggerable debounce
  * ⚠ Watcher is supplementary — startup scan + maintenance reconciliation are correctness anchors
+ * ⚠ Non-Windows (CP-stm-092 P3): Bun reports an atomic save (write temp, rename over the file) only
+ *   by the temporary name, and a plain rename can miss the new name. A 'rename' event therefore also
+ *   marks its parent directory; each tick reconciles quiet directories against the manifest within
+ *   RENAME_RECONCILE_BUDGET_MS. Windows reports atomic-save targets and is unchanged.
  */
 
-import { watch, type FSWatcher } from 'node:fs';
-import { extname } from 'node:path';
+import { existsSync, statSync, watch, type FSWatcher } from 'node:fs';
+import { extname, join, posix } from 'node:path';
 import { Database } from 'bun:sqlite';
 import type { DirtyFileEntry, EmbeddingProvider } from '../types.js';
 import { samsDebug } from '../core/debug.js';
@@ -24,15 +28,33 @@ import {
   FILE_WATCHER_EMBED_DRAIN_MAX_BATCHES,
   FILE_WATCHER_EMBED_DRAIN_MAX_FAILURES,
 } from '../constants.js';
-import { matchesAny } from './manifest.js';
+import { deleteFromManifest, isSqliteDatabaseName, listDirectoryCandidates, matchesAny } from './manifest.js';
 import { processFile, backfillFileEmbeddings } from './indexer.js';
 import type { OwnedRun } from '../host/v2/activation.js';
+
+/** Per-tick time budget for starting directory reconciles (CP-stm-092 P3); a started directory completes. */
+export const RENAME_RECONCILE_BUDGET_MS = 25;
+
+/** What the last tick's directory reconciles did (test observability). */
+export interface ReconcileTickStats {
+  directories: number;
+  elapsedMs: number;
+  maxDirectoryMs: number;
+  deferred: number;
+}
 
 export class FileWatcher {
   private watcher: FSWatcher | null = null;
   private dirtyFiles: Map<string, DirtyFileEntry> = new Map();
+  /** CP-stm-092 P3: project-relative directories marked by a 'rename' event, with its time. */
+  private dirtyDirs: Map<string, number> = new Map();
+  private reconcileStats: ReconcileTickStats = { directories: 0, elapsedMs: 0, maxDirectoryMs: 0, deferred: 0 };
+  private readonly renameReconcile: boolean;
   private checkInterval: ReturnType<typeof setInterval> | null = null;
   private draining = false;   // CP-049 C-05 — re-entrancy guard for the embed drain
+  private drainRun: Promise<number> | null = null;
+  private readonly abort = new AbortController();
+  private detachAbort: (() => void) | null = null;
   private drainFailureStreak = 0;  // CP-049 Phase 5 — consecutive zero-progress drain cycles (backoff breaker)
   private stopped = false;    // CP-049 Phase 5 — set in stop(); suppresses post-shutdown drains
   private readonly db: Database;
@@ -61,6 +83,10 @@ export class FileWatcher {
     vecAvailable?: boolean;   // CP-049 C-05 — trailing optional (default false); shared createWatcher() helper needs no change
     runOwned?: OwnedRun;
     embeddingLifetime?: import('../host/v2/settlement.js').EmbeddingLifetime;
+    /** CP-stm-092 P3: reconcile the parent directory of 'rename' events. Default: every platform but Windows. */
+    renameReconcile?: boolean;
+    /** Plugin disposal stops both watcher ticks and any in-flight embedding result sink. */
+    signal?: AbortSignal;
   }) {
     this.db = opts.db;
     this.projectPath = opts.projectPath;
@@ -74,15 +100,23 @@ export class FileWatcher {
     this.vecAvailable = opts.vecAvailable ?? false;
     this.runOwned = opts.runOwned;
     this.embeddingLifetime = opts.embeddingLifetime;
+    this.renameReconcile = opts.renameReconcile ?? process.platform !== 'win32';
+    if (opts.signal?.aborted) this.stop();
+    else if (opts.signal) {
+      const stop = () => this.stop();
+      opts.signal.addEventListener('abort', stop, { once: true });
+      this.detachAbort = () => opts.signal?.removeEventListener('abort', stop);
+    }
   }
 
   /** Start watching the project directory */
   start(): void {
+    if (this.stopped) return;
     try {
       this.watcher = watch(this.projectPath, { recursive: true },
-        (_eventType, filename) => {
+        (eventType, filename) => {
           if (!filename) return;
-          this.handleEvent(filename);
+          this.handleEvent(filename, eventType);
         });
 
       // Periodic check: process files past their quiet period
@@ -99,6 +133,8 @@ export class FileWatcher {
   /** Stop the watcher and clear timers */
   stop(): void {
     this.stopped = true;   // CP-049 Phase 5 — block any in-flight/future drain from touching the DB
+    this.abort.abort();
+    this.detachAbort?.(); this.detachAbort = null;
     if (this.watcher) {
       this.watcher.close();
       this.watcher = null;
@@ -112,15 +148,22 @@ export class FileWatcher {
       if (entry.timerHandle) clearTimeout(entry.timerHandle);
     }
     this.dirtyFiles.clear();
+    this.dirtyDirs.clear();
   }
 
   /** Handle a filesystem event — mark file dirty, reset timer */
-  private handleEvent(filename: string): void {
+  private handleEvent(filename: string, eventType?: string): void {
+    if (this.stopped) return;
     const relPath = filename.replace(/\\/g, '/');
 
-    // Filter: exclude patterns, sams-export
+    // CP-stm-092 P3: the reported name may be an atomic save's temporary file, which the filters
+    // below drop; the directory reconcile finds the saved file. Per-file handling is unchanged.
+    if (this.renameReconcile && eventType === 'rename') this.markDirectoryDirty(relPath);
+
+    // Filter: exclude patterns, sams-export, database-named files (CP-stm-092 P2)
     if (matchesAny(relPath, this.excludePatterns)) return;
     if (relPath.includes('.sams-export')) return;
+    if (isSqliteDatabaseName(relPath)) return;
 
     // Filter: include patterns or code extensions
     const ext = extname(relPath).toLowerCase();
@@ -142,6 +185,7 @@ export class FileWatcher {
 
   /** Check dirty files and process those past their quiet period */
   processQuietFiles(): void {
+    if (this.stopped) return;
     const now = Date.now();
     const toProcess: string[] = [];
 
@@ -152,6 +196,7 @@ export class FileWatcher {
     }
 
     this.processPaths(toProcess);
+    this.reconcileQuietDirectories(now);
 
     // CP-049 C-05 (DD-6) + Phase 5: embed freshly-indexed content. Gate the WHOLE block on
     // embedding availability (Fix 2) so FTS5-only mode / shutdown does no COUNT and no drain.
@@ -172,6 +217,7 @@ export class FileWatcher {
 
   /** Manually queue a file for processing (used by startup scan) */
   queueFile(relPath: string): void {
+    if (this.stopped) return;
     this.dirtyFiles.set(relPath, {
       filePath: relPath,
       lastChangeAt: 0,  // Immediately processable
@@ -181,6 +227,7 @@ export class FileWatcher {
 
   /** Process all currently queued files immediately (startup scan bypass). */
   flushPendingFiles(): number {
+    if (this.stopped) return 0;
     const toProcess = Array.from(this.dirtyFiles.keys());
     this.processPaths(toProcess);
     return toProcess.length;
@@ -227,17 +274,31 @@ export class FileWatcher {
    * FILE_WATCHER_EMBED_DRAIN_MAX_FAILURES, so a failing provider cannot spin the 5s pump
    * in a perpetual claim→fail→reset→warn loop.
    */
-  private async drainPendingEmbeddings(): Promise<void> {
-    if (this.draining || this.stopped) return;
+  /** Recovery/maintenance re-opens the existing breaker, not a second file-index pump. */
+  resumePendingEmbeddings(): Promise<number> {
+    if (this.stopped) return Promise.resolve(0);
+    this.drainFailureStreak = 0;
+    return this.drainPendingEmbeddings();
+  }
+
+  private drainPendingEmbeddings(): Promise<number> {
+    if (this.drainRun) return this.drainRun;
+    if (this.stopped) return Promise.resolve(0);
     const provider = this.embeddingProvider;
-    if (!provider || !this.vecAvailable) return;
+    if (!provider || !this.vecAvailable) return Promise.resolve(0);
     this.draining = true;
+    const active = Promise.resolve().then(async () => {
+    let total = 0;
     try {
       const MAX_DRAIN_BATCHES = FILE_WATCHER_EMBED_DRAIN_MAX_BATCHES;
       let progressed = false;
       for (let i = 0; i < MAX_DRAIN_BATCHES; i++) {
         if (this.stopped) break;
-        const embedded = await backfillFileEmbeddings(this.db, provider, undefined, this.embeddingLifetime);
+        const embedded = await backfillFileEmbeddings(this.db, provider, undefined, {
+          signal: this.abort.signal, ...(this.embeddingLifetime?.claim ? { claim: this.embeddingLifetime.claim } : {}),
+        });
+        if (this.stopped) break;
+        total += embedded;
         if (embedded > 0) {
           progressed = true;
           await new Promise(r => setTimeout(r, 50)); // yield between GPU batches
@@ -262,10 +323,102 @@ export class FileWatcher {
     } finally {
       this.draining = false;
     }
+    return total;
+    }).finally(() => { if (this.drainRun === active) this.drainRun = null; });
+    this.drainRun = active;
+    return active;
   }
 
   /** Get count of files waiting for processing */
   get pendingCount(): number {
     return this.dirtyFiles.size;
+  }
+
+  /** CP-stm-092 P3: directories waiting for a reconcile. */
+  get pendingDirectoryCount(): number {
+    return this.dirtyDirs.size;
+  }
+
+  /** CP-stm-092 P3: what the last tick's directory reconciles did. */
+  get lastReconcileTick(): ReconcileTickStats {
+    return { ...this.reconcileStats };
+  }
+
+  /** Mark the parent directory of a 'rename' event, unless that directory is excluded. */
+  private markDirectoryDirty(relPath: string): void {
+    const slash = relPath.lastIndexOf('/');
+    let parent = slash < 0 ? '' : posix.normalize(relPath.slice(0, slash));
+    if (parent === '.') parent = '';
+    if (parent === '..' || parent.startsWith('../') || parent.startsWith('/')) return;
+    if (matchesAny(parent + '/', this.excludePatterns)) return;
+    this.dirtyDirs.set(parent, Date.now());
+  }
+
+  /**
+   * Reconcile directories quiet for debounceMs. Reconciles start only while less than
+   * RENAME_RECONCILE_BUDGET_MS has been spent on them in this tick; the rest keep their entry for
+   * the next tick. A started directory always completes.
+   */
+  private reconcileQuietDirectories(now: number): void {
+    if (this.dirtyDirs.size === 0) return;
+    const started = performance.now();
+    let directories = 0;
+    let deferred = 0;
+    let maxDirectoryMs = 0;
+    for (const [dir, lastChangeAt] of this.dirtyDirs) {
+      if (now - lastChangeAt < this.debounceMs) continue;
+      if (performance.now() - started >= RENAME_RECONCILE_BUDGET_MS) { deferred++; continue; }
+      this.dirtyDirs.delete(dir);
+      const t0 = performance.now();
+      this.reconcileDirectory(dir);
+      maxDirectoryMs = Math.max(maxDirectoryMs, performance.now() - t0);
+      directories++;
+    }
+    this.reconcileStats = { directories, elapsedMs: performance.now() - started, maxDirectoryMs, deferred };
+  }
+
+  /**
+   * Read one directory non-recursively with the scan's filters; queue files that are new or whose
+   * mtime/size differ from the manifest, and drop manifest rows of files in it that are gone.
+   * An I/O error skips the directory.
+   */
+  private reconcileDirectory(dir: string): void {
+    let candidates: string[];
+    try {
+      candidates = listDirectoryCandidates(this.projectPath, dir, this.includePatterns,
+        this.excludePatterns, this.codeExtensions);
+    } catch {
+      return;
+    }
+    const present = new Set(candidates);
+    // Both statements are finalized here, error paths included: an unfinalized bun:sqlite
+    // statement keeps its native resources (and, on Windows, the database file) until GC.
+    const rowFor = this.db.prepare('SELECT file_mtime, file_size FROM project_file_manifest WHERE file_path = ?');
+    try {
+      for (const relPath of candidates) {
+        let stat: { mtimeMs: number; size: number };
+        try { stat = statSync(join(this.projectPath, relPath)); } catch { continue; }
+        const row = rowFor.get(relPath) as { file_mtime: number; file_size: number } | null;
+        if (row && row.file_mtime === stat.mtimeMs / 1000 && row.file_size === stat.size) continue;
+        if (!this.dirtyFiles.has(relPath)) this.queueFile(relPath);
+      }
+    } finally {
+      rowFor.finalize();
+    }
+    // Manifest rows directly inside `dir`: a '/'-free remainder after the 'dir/' prefix.
+    const inDir = dir === ''
+      ? this.db.prepare("SELECT file_path FROM project_file_manifest WHERE instr(file_path, '/') = 0")
+      : this.db.prepare('SELECT file_path FROM project_file_manifest WHERE file_path >= ? AND file_path < ?');
+    let rows: { file_path: string }[];
+    try {
+      rows = (dir === '' ? inDir.all() : inDir.all(dir + '/', dir + '0')) as { file_path: string }[];
+    } finally {
+      inDir.finalize();
+    }
+    for (const { file_path: relPath } of rows) {
+      if (dir !== '' && relPath.slice(dir.length + 1).includes('/')) continue;
+      if (present.has(relPath) || existsSync(join(this.projectPath, relPath))) continue;
+      deleteFromManifest(this.db, relPath);
+    }
   }
 }

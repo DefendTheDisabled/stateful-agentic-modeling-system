@@ -24,29 +24,42 @@ import type {
 // state-write handlers validate explicit `type` values at runtime before casting into core.
 import { assertActiveEntryType } from '../types.js';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
-import { hybridSearch, type SearchCallObservation } from '../read/search.js';
-import { SEARCH_RANKING_FAMILY } from '../constants.js';
+import { randomUUID } from 'node:crypto';
+import { hybridSearch, searchOffset, type EntryPresentationFacts, type SearchCallObservation } from '../read/search.js';
+import { presentSearchPage, type SearchPage } from './search-page.js';
+import { presentFileSearchPage } from './file-search-page.js';
+import { readFullTextThreshold, readOutputBudget } from './read-output.js';
+import { presentSessionSearch } from './session-search-page.js';
+import { SEARCH_RANKING_FAMILY, SESSION_SEARCH_MAX_RESULTS } from '../constants.js';
 import {
   recordSearchObservation, recordFetchObservation, readObservationWatermark, observationErrorCode, observeNonfatally, type ObservationSite,
 } from './search-observations.js';
 import { getState, executeSamsSQL } from '../read/tools.js';
+import { citedCurrencyNoteClauses } from '../read/cited-currency.js';
+import { withSemanticUnavailable, meaningCue } from '../embedding/visibility.js';
 import { rateRetrieval } from '../read/feedback.js';
 import { logMode3Retrievals, CREATION_SUMMARY_DESCRIPTION, UPDATE_SUMMARY_DESCRIPTION, ENTRY_ID_DESCRIPTION,
   SUPERSEDE_DESCRIPTION, WRITE_DESCRIPTION, SKIP_AUDN_DESCRIPTION, SQL_PROJECT_DESCRIPTION,
   UPDATE_VALID_AT_DESCRIPTION, SUCCESSOR_VALID_AT_DESCRIPTION, GET_STATE_CORE_DESCRIPTION,
-  SEARCH_RANKING_DESCRIPTION, SEARCH_LABEL_DESCRIPTION } from './tools.js';
-import { recordTransitionsForGetState } from '../tracking/transitions.js';
+  SEARCH_RANKING_DESCRIPTION, SEARCH_LABEL_DESCRIPTION,
+  CONTENT_DESCRIPTION, NEW_CONTENT_DESCRIPTION, UPDATE_CONTENT_EDITS_DESCRIPTION, SUPERSEDE_CONTENT_EDITS_DESCRIPTION,
+  SUPERSEDE_VERSION_DESCRIPTION, EDIT_OP_DESCRIPTION, EDIT_OLD_TEXT_DESCRIPTION, EDIT_NEW_TEXT_DESCRIPTION,
+  EDIT_ANCHOR_DESCRIPTION, EDIT_TEXT_DESCRIPTION, SUPERSEDE_DIFFERENT_SUBJECT_DESCRIPTION,
+  MERGE_DIFFERENT_SUBJECT_DESCRIPTION } from './tools.js';
 import { getContext } from '../injection/pipeline.js';
 import { executeFileSearchAsync } from '../files/search.js';
 import {
   resolveProjectFilter,
-  buildProjectNameMap,
+  buildSessionListScope,
   sessionList,
   sessionRead,
   sessionSearch,
   sessionSearchWithProject,
+  sessionSearchOffset,
   sessionInfo,
 } from '../session/session-access.js';
+import { ProjectLabeler, type SessionOwnership } from '../session/session-directory.js';
+import { listOwnershipSource, type FederationRuntime } from './federation-selection.js';
 import type {
   SessionListParams,
   SessionReadParams,
@@ -94,9 +107,25 @@ export interface MCPBridgeDeps {
    * in sams/src today. annotateStale() is a no-op when omitted.
    */
   sessionPipeline?: SessionPipelineState | null;
+  /**
+   * CP-stm-094 E4 (audit M-E4), forward-consistency like the two above: the running project's
+   * session-ownership object and live federation facts, so a future caller's `session_list`
+   * takes the indexer's tenure decision instead of re-inferring it from handle presence.
+   */
+  sessionOwnership?: SessionOwnership | null;
+  federation?: FederationRuntime;
 }
 
 // ─── Tool Registration ──────────────────────────────────────
+
+/**
+ * CP-stm-096 §5.7: one content edit, equal in meaning to the native CONTENT_EDIT_ITEM. No additionalProperties
+ * keyword: JSON Schema's default already permits extra keys, which core names.
+ */
+const CONTENT_EDIT_ITEM_SCHEMA = { type: 'object', required: ['op'], properties: {
+  op: { type: 'string', enum: ['replace', 'insert_after', 'insert_before', 'append'], description: EDIT_OP_DESCRIPTION },
+  old_text: { type: 'string', description: EDIT_OLD_TEXT_DESCRIPTION }, new_text: { type: 'string', description: EDIT_NEW_TEXT_DESCRIPTION },
+  anchor: { type: 'string', description: EDIT_ANCHOR_DESCRIPTION }, text: { type: 'string', description: EDIT_TEXT_DESCRIPTION } } };
 
 /**
  * Create the transport-neutral SAMS tool-definition set.
@@ -175,7 +204,8 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           version: { type: 'number', description: 'Current version for optimistic lock.' },
           valid_at: { type: 'string', description: UPDATE_VALID_AT_DESCRIPTION },
           type: { type: 'string', enum: ['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'todo', 'observation', 'guide'], description: 'New entry type; re-derives injection priority/foundational unless deliberately pinned.' },
-          content: { type: 'string', description: 'New content.' },
+          content: { type: 'string', description: CONTENT_DESCRIPTION },
+          content_edits: { type: 'array', items: CONTENT_EDIT_ITEM_SCHEMA, description: UPDATE_CONTENT_EDITS_DESCRIPTION },
           title: { type: 'string', description: 'New title.' },
           section: { type: 'string', description: 'New section.' },
           tags: { type: 'array', items: { type: 'string' }, description: 'New tags.' },
@@ -211,7 +241,9 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         type: 'object',
         properties: {
           entry_id: { type: 'string', description: ENTRY_ID_DESCRIPTION },
-          new_content: { type: 'string', description: 'Replacement content.' },
+          new_content: { type: 'string', description: NEW_CONTENT_DESCRIPTION },
+          content_edits: { type: 'array', items: CONTENT_EDIT_ITEM_SCHEMA, description: SUPERSEDE_CONTENT_EDITS_DESCRIPTION },
+          version: { type: 'number', description: SUPERSEDE_VERSION_DESCRIPTION },
           compact_summary: { type: 'string', description: CREATION_SUMMARY_DESCRIPTION },
           tags: { type: 'array', items: { type: 'string' }, description: "Successor tags; replaces the inherited set. Omit to keep the old entry's tags." },
           triggers: { type: 'array', items: { type: 'string' }, description: "Successor trigger phrases (words that bring the entry up in activation); replaces the inherited set. Omit to keep the old entry's." },
@@ -232,8 +264,9 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           on_behalf_of_actor_type: { type: 'string', description: 'Optional. Framework role of the directing actor, e.g. principal, partner, associate, assistant, build, plan.' },
           on_behalf_of_actor_id: { type: 'string', description: 'Delegation: original actor ID.' },
           target_project: { type: 'string', description: 'Cross-project target.' },
+          different_subject: { type: 'boolean', description: SUPERSEDE_DIFFERENT_SUBJECT_DESCRIPTION },
         },
-        required: ['entry_id', 'new_content', 'reason'],
+        required: ['entry_id', 'reason'],
       },
       handler: async (params) => {
         // CP-070 B-02: validate an EXPLICIT successor type when present; core independently
@@ -253,6 +286,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           tags: { type: 'array', items: { type: 'string' }, description: "Merged entry tags; replaces the default union of the sources' tags." },
           triggers: { type: 'array', items: { type: 'string' }, description: "Merged entry trigger phrases; replaces the default union of the sources' triggers." },
           source_entry_ids: { type: 'array', items: { type: 'string' }, minItems: 2, description: "IDs of this project's entries to merge (project-name:number or project-uuid:number)." },
+          different_subject: { type: 'boolean', description: MERGE_DIFFERENT_SUBJECT_DESCRIPTION },
           title: { type: 'string', description: 'Merged entry title.' },
           type: { type: 'string', enum: ['project_state', 'working_model', 'decision', 'constraint', 'agent_state', 'todo', 'observation', 'guide'], description: 'Entry type for merged entry.' },
           section: { type: 'string', description: 'Section path.' },
@@ -287,6 +321,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           include_archived: { type: 'boolean', default: false },
           since: { type: 'string', description: 'ISO 8601 — only entries modified at or after this time; no offset means UTC.' },
           max_results: { type: 'integer', default: 10, description: 'Maximum results (default from sams.json sams_search_max_results; 10 if unset).' },
+          offset: { type: 'integer', default: 0 },
           cross_project: { type: 'boolean', default: false, description: 'Search every active federated project, this one included, unless project_ids or project_group selects projects.' },
           project_group: { type: 'string', description: 'Search this group\'s member projects; this project only if a member. Used only when project_ids is not given.' },
           project_ids: { type: 'array', items: { type: 'string' }, description: 'Search exactly these projects (names or UUIDs); this project only if named. An empty list searches this project only; ignored when cross_project is false.' },
@@ -317,29 +352,44 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           project_uuid: uuidRow?.value ?? undefined,
         };
         // CP-stm-087 A2: the bridge records the same observation as the native tool, with its own surface.
+        // CP-stm-099: the observation ID is drawn first and returned as the page's search_ref.
         const startedAtMs = Date.now();
+        const observationId = randomUUID();
         const observation: SearchCallObservation = { family: SEARCH_RANKING_FAMILY, route: null, targets: [] };
         let result: Awaited<ReturnType<typeof hybridSearch>> | null = null;
+        let page: SearchPage | null = null;
         try {
+          const facts = new Map<string, EntryPresentationFacts>();
           result = await hybridSearch(db, params as unknown as SearchInput, embeddingProvider, searchContext, vecAvailable, federationDb,
-            resolvedConfig, undefined, undefined, observation);
+            resolvedConfig, undefined, undefined, observation, facts);
+          // CP-stm-099 §4.4: presentation is inside the search-error path; the same threshold as native calls.
+          const annotated = withSemanticUnavailable(result, embeddingProvider);
+          page = presentSearchPage(annotated as typeof result & Record<string, unknown>, {
+            query: typeof params.query === 'string' ? params.query : '', route: observation.route,
+            offset: searchOffset(params as unknown as SearchInput), facts,
+            budget: readOutputBudget(resolvedConfig), fullMax: readFullTextThreshold(resolvedConfig),
+            searchRef: `${uuidRow?.value ?? projectRow?.value ?? 'local'}/${observationId}`,
+            noteClauses: rows => ({ ...citedCurrencyNoteClauses(rows), meaning_cue: meaningCue(annotated) }),
+          });
         } catch (error) {
           recordBridgeSearch(error);
           throw error;
         }
-        // CP-030.03: Testing Effect for MCP bridge — log Mode 3 retrievals
-        if (result.results && sessionContext?.session_id) {
-          logMode3Retrievals(db, result.results, sessionContext.session_id, federationDb);
+        // CP-030.03: Testing Effect for MCP bridge — log Mode 3 retrievals (the rows the page shows)
+        if (page.returnedRows.length && sessionContext?.session_id) {
+          logMode3Retrievals(db, page.returnedRows, sessionContext.session_id, federationDb);
         }
         recordBridgeSearch(null);
-        return result;
+        return page.value;
         function recordBridgeSearch(error: unknown): void {
           // A2 never changes the handler's outcome: the site, the output-size serialization and the payload are all
           // computed inside the nonfatal boundary (gate (g) M1-b); a failure is a counted loss, never a throw.
           observeNonfatally(() => recordSearchObservation(bridgeObservationSite(), {
             args: params, effectiveMaxResults: null, family: observation.family, route: observation.route, targets: observation.targets,
-            results: result?.results ?? null, totalMatches: result?.total_matches ?? null,
-            text: () => (result ? JSON.stringify(result) : ''), errorCode: error === null ? null : observationErrorCode(error), startedAtMs,
+            results: error === null && page ? page.returnedRows : result?.results ?? null, totalMatches: result?.total_matches ?? null,
+            text: () => (error === null && page ? JSON.stringify(page.value) : ''), errorCode: error === null ? null : observationErrorCode(error), startedAtMs,
+            effectiveOffset: page?.effectiveOffset ?? (observation.route === 'exact_id' ? 0 : searchOffset(params as unknown as SearchInput)),
+            presentation: error === null ? page?.facts ?? null : null, observationId,
           }));
         }
       },
@@ -373,16 +423,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         if (result.entries && sessionContext?.session_id) {
           const successful = result.entries.filter(entry => !Object.prototype.hasOwnProperty.call(entry, 'error'));
           logMode3Retrievals(db, successful, sessionContext.session_id, federationDb);
-          // CP-044: Record transitions in request order (agent-directed access only)
-          // CP-070 B-04f: federationDb is threaded so the scaffold route validates cached
-          // predecessor and current endpoints exactly, same as the deployed route.
-          recordTransitionsForGetState(
-            db,
-            sessionContext.session_id,
-            (params as any).entry_ids ?? [],
-            successful,
-            federationDb,
-          );
+          // CP-stm-090 A-W2: transitions between fetched entries are no longer recorded.
         }
         // Gate (g) M1-b: the output-size serialization runs inside the nonfatal boundary, as a thunk.
         observeNonfatally(() => recordFetchObservation(bridgeObservationSite(), { args: params, entries: result.entries, watermark,
@@ -475,8 +516,10 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         ).get('project_id');
         const pid = projectRow?.value ?? projectId ?? 'local';
         const uuidRow = db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get('project_uuid');
-        return await executeFileSearchAsync(db, params as any, embeddingProvider,
+        const result = await executeFileSearchAsync(db, params as any, embeddingProvider,
           { project_id: pid, project_uuid: uuidRow?.value, ...(projectPath === undefined ? {} : { root: projectPath }) }, federationDb, resolvedConfig);
+        // CP-stm-099 Part E (§8): the same row forms as the native tool.
+        return presentFileSearchPage(withSemanticUnavailable(result, embeddingProvider) as typeof result & Record<string, unknown>, { budget: readOutputBudget(resolvedConfig) }).value;
       },
     },
 
@@ -520,15 +563,16 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         }
 
         if (resolved.scope === 'all') {
-          const projectNameMap = buildProjectNameMap(federationDb ?? null, sessionDb);
-          return annotateStale(deps.sessionPipeline, sessionList(sessionDb, listParams, null, { projectNameMap }));
+          // CP-stm-094 E4: labels from each session's own directory and recorded tenure.
+          const labeler = federationDb ? new ProjectLabeler(federationDb) : null;
+          return annotateStale(deps.sessionPipeline, sessionList(sessionDb, listParams, null, { labeler }));
         }
 
-        if (resolved.opencodeProjectId === null) {
-          return { error: `Could not resolve project '${resolved.projectName}' in OpenCode database.` };
-        }
+        // CP-stm-094 E4: directory (tenure-checked) union own-certified ids; never unscoped.
+        const scope = buildSessionListScope(resolved, sessionDb, db, federationDb ?? null, listOwnershipSource(deps));
+        if ('error' in scope) return { error: scope.error };
 
-        return annotateStale(deps.sessionPipeline, sessionList(sessionDb, listParams, resolved.opencodeProjectId, { projectName: resolved.projectName }));
+        return annotateStale(deps.sessionPipeline, sessionList(sessionDb, listParams, scope, { projectName: resolved.projectName }));
       },
     },
     {
@@ -564,6 +608,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           session_id: { type: 'string', description: 'Search within specific session only.' },
           limit: { type: 'number', description: 'Maximum results (default from sams.json session_search_max_results; 20 if unset).' },
           project: { type: 'string', description: "Project filter: name, path, UUID, or 'all'. Routes to that project's session indexes." },
+          offset: { type: 'integer', default: 0 },
         },
         required: ['query'],
       },
@@ -590,7 +635,17 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           return { error: resolved.error };
         }
 
-        return annotateStale(deps.sessionPipeline, await sessionSearchWithProject(sessionDb, db, embeddingProvider, searchParams, resolved, federationDb ?? null, resolvedConfig));
+        const found = await sessionSearchWithProject(sessionDb, db, embeddingProvider, searchParams, resolved, federationDb ?? null, resolvedConfig);
+        // CP-stm-099 Part D: the same object as the native tool (page members, excerpt note), returned as an object.
+        const page = presentSessionSearch(found, {}, {
+          offset: sessionSearchOffset(searchParams),
+          limit: searchParams.limit ?? resolvedConfig?.session_search_max_results ?? SESSION_SEARCH_MAX_RESULTS,
+          budget: readOutputBudget(resolvedConfig),
+          finish: (value) => JSON.stringify(annotateStale(deps.sessionPipeline, withSemanticUnavailable(value, embeddingProvider))),
+        });
+        // Return exactly the annotated object whose bytes were fitted, not the unannotated
+        // intermediate value (which would omit this call's meaning note/GPU condition).
+        return JSON.parse(page.text);
       },
     },
     {

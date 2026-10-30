@@ -64,10 +64,13 @@ export interface ObservationRecord {
   executorSessionId: string | null;
   executorMessageId: string | null;
   observedAgentId: string | null;
-  hostCallId?: string;
   startedAtMs: number;
   producedAtMs: number | null;
   payload: Record<string, unknown>;
+  /** CP-stm-099: the event's ID when the caller drew it before building its output (returned as `search_ref`). */
+  observationId?: string;
+  /** CP-stm-099: the host's tool-call ID, when the host supplies one. */
+  hostCallId?: string | null;
 }
 
 /** Produced-output facts measured on the actual text returned to the host (after annotation and formatting). */
@@ -123,10 +126,9 @@ export function appendSearchObservation(db: Database, sessionDb: Database | null
     db.query(`INSERT INTO search_observations (observation_id, kind, owner_project_uuid, executor_session_id, executor_message_id,
         observed_agent_id, observed_agent_role, host_call_id, root_session_id, root_evidence_json, started_at_ms, produced_at_ms,
         payload_version, payload_json, stored_payload_bytes)
-      VALUES (?, ?, ?, ?, ?, ?, NULL, ${record.hostCallId === undefined ? 'NULL' : '?'}, ?, ?, ?, ?, ?, ?, ?)`).run(
-      randomUUID(), record.kind, record.ownerProjectUuid, record.executorSessionId, record.executorMessageId, record.observedAgentId,
-      ...(record.hostCallId === undefined ? [] : [record.hostCallId]),
-      root, JSON.stringify(evidence), record.startedAtMs, record.producedAtMs, SEARCH_OBSERVATION_PAYLOAD_VERSION, payloadJson, bytes);
+      VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      record.observationId ?? randomUUID(), record.kind, record.ownerProjectUuid, record.executorSessionId, record.executorMessageId, record.observedAgentId,
+      record.hostCallId ?? null, root, JSON.stringify(evidence), record.startedAtMs, record.producedAtMs, SEARCH_OBSERVATION_PAYLOAD_VERSION, payloadJson, bytes);
     const counted = db.query(`UPDATE search_observation_meta SET events = events + 1,
         searches = searches + (? = 'search'), fetches = fetches + (? = 'fetch'), payload_bytes = payload_bytes + ? WHERE id = 1`)
       .run(record.kind, record.kind, bytes).changes;
@@ -161,9 +163,10 @@ export interface ObservationSite extends ObservationHost {
   executorSessionId: string | null;
   executorMessageId: string | null;
   observedAgentId: string | null;
-  hostCallId?: string;
   /** 'native' | 'mcp_bridge': which wrapper produced the output (its truncation threshold differs). */
   surface: 'native' | 'mcp_bridge';
+  /** CP-stm-099: the host's tool-call ID (native `ctx.callID`, read structurally); null when absent. */
+  hostCallId?: string | null;
 }
 
 interface ObservedResultRow { entry_id: string; project_id: string; class?: string; overlays?: string[] }
@@ -177,21 +180,45 @@ interface TargetObservationLike {
   };
 }
 
+/**
+ * CP-stm-099 (payload v2): what one presented search page displayed, prepared by the presenter. `rows` follow the
+ * page's delivered rows by position (deferred rows are absent).
+ */
+export interface SearchPresentationFacts {
+  rows: ReadonlyArray<{ shown: 'full' | 'passages' | 'summary'; content_bytes: number; displayed_bytes: number }>;
+  next_offset: number | null;
+  read_output_max_bytes: number;
+  read_full_text_max_bytes: number;
+  shortened_to_passages: number;
+  reduced_to_summary: number;
+  deferred_to_next_page: number;
+}
+
 /** Record one accepted logical sams_search (any route, including zero, exact, metadata, fallback and error). */
 export function recordSearchObservation(site: ObservationSite, input: {
   args: unknown; effectiveMaxResults: number | null; family: string; route: string | null;
   targets: readonly TargetObservationLike[]; results: readonly ObservedResultRow[] | null; totalMatches: number | null;
   text: string | (() => string); errorCode: string | null; startedAtMs: number;
+  /** CP-stm-099: the effective offset (0 on a route that ignores paging); ranks are absolute (offset + position). */
+  effectiveOffset?: number;
+  /** CP-stm-099: the presented page's display facts; absent on error responses. */
+  presentation?: SearchPresentationFacts | null;
+  /** CP-stm-099: the observation ID already returned to the caller as `search_ref`. */
+  observationId?: string;
 }): boolean {
   return observeNonfatally(() => {
   const text = typeof input.text === 'function' ? input.text() : input.text;
+  const offset = input.effectiveOffset ?? 0;
+  const presented = input.errorCode === null ? input.presentation ?? null : null;
   const page = (input.results ?? []).map((row, index) => {
     const target = input.targets.find(t => t.project_id === row.project_id)?.observation ?? null;
     const own = target?.page.find(p => p.entry_id === row.entry_id) ?? null;
-    return { canonical_id: row.entry_id, target: row.project_id, rank: index + 1,
+    const shown = presented?.rows[index];
+    return { canonical_id: row.entry_id, target: row.project_id, rank: offset + index + 1,
       target_rank: own?.rank ?? null, final_score: own?.final_score ?? null, cosine: own?.cosine ?? null, coverage: own?.coverage ?? null,
       word_rank: own?.word_rank ?? null, meaning_rank: own?.meaning_rank ?? null, physical_word: own?.physical_word ?? null,
-      physical_vector: own?.physical_vector ?? null, trigger: own?.trigger ?? null, class: row.class ?? null, overlays: row.overlays ?? null };
+      physical_vector: own?.physical_vector ?? null, trigger: own?.trigger ?? null, class: row.class ?? null, overlays: row.overlays ?? null,
+      ...(shown ? { shown: shown.shown, content_bytes: shown.content_bytes, displayed_bytes: shown.displayed_bytes } : {}) };
   });
   // Degraded read: a B2c target that could not use the word-match index (or fell back to L1).
   for (const t of input.targets) {
@@ -203,20 +230,26 @@ export function recordSearchObservation(site: ObservationSite, input: {
   const payload = {
     surface: site.surface,
     request: originalRequest(input.args),
-    effective: { max_results: input.effectiveMaxResults },
+    effective: { max_results: input.effectiveMaxResults, offset },
     family: input.family, route: input.route,
     targets: input.targets.map(t => ({ project_id: t.project_id, ...(t.observation ? { ...t.observation, page: undefined } : { observation: null }) })),
     // An error response listed nothing to the caller: its computed page is kept as undelivered evidence, outside `page`,
     // so search_fetch_routes never joins a fetch to a listing the caller did not receive (gate (g) M1-a, same rule).
     page: input.errorCode === null ? page : [], ...(input.errorCode === null ? {} : { undelivered_page: page }),
     total_matches: input.totalMatches,
+    ...(presented ? {
+      next_offset: presented.next_offset,
+      presentation: { read_output_max_bytes: presented.read_output_max_bytes, read_full_text_max_bytes: presented.read_full_text_max_bytes,
+        shortened_to_passages: presented.shortened_to_passages, reduced_to_summary: presented.reduced_to_summary,
+        deferred_to_next_page: presented.deferred_to_next_page },
+    } : {}),
     produced: producedTextFacts(text, site.surface, site.outputLimits),
     error_code: input.errorCode,
   };
   if (!site.db) { searchObservationProcessCounters.lost++; searchObservationProcessCounters.last_loss_code = 'no_connection'; return false; }
   return appendSearchObservation(site.db, site.sessionDb, { kind: 'search', ownerProjectUuid: site.ownerProjectUuid,
     executorSessionId: site.executorSessionId, executorMessageId: site.executorMessageId, observedAgentId: site.observedAgentId,
-    hostCallId: site.hostCallId, startedAtMs: input.startedAtMs, producedAtMs: Date.now(), payload }, site.ancestry);
+    startedAtMs: input.startedAtMs, producedAtMs: Date.now(), payload, observationId: input.observationId, hostCallId: site.hostCallId ?? null }, site.ancestry);
   });
 }
 
@@ -226,6 +259,19 @@ const CANONICAL_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 export function recordFetchObservation(site: ObservationSite, input: {
   args: unknown; entries: readonly Record<string, unknown>[] | null; watermark: number | null;
   text: string | (() => string); errorCode: string | null; startedAtMs: number;
+  /**
+   * CP-stm-099 (payload v2): which bytes of the lined result this call returned (`part` null when it returned the
+   * whole result unchanged) and, per position of `entries`, how that entry's line overlaps them.
+   */
+  delivery?: {
+    part: {
+      start: number; end: number; total: number; restarted: boolean;
+      /** The decoded `output_cursor` the call came with; null when absent or not recognised. */
+      cursor_offset: number | null; cursor_fingerprint: string | null;
+      next_fingerprint: string | null;
+    } | null;
+    inPart: ReadonlyArray<'whole' | 'begins' | 'continues' | 'ends' | 'not_in_part'>;
+  } | null;
 }): boolean {
   return observeNonfatally(() => {
   const ids = (input.args as { entry_ids?: unknown } | null)?.entry_ids;
@@ -251,24 +297,38 @@ export function recordFetchObservation(site: ObservationSite, input: {
   const visible: true | 'unknown' = fetchStatus === 'all_returned' && outputVisible ? true : 'unknown';
   // Attempted identities stay evidenced even when nothing was returned: an aligned internal read still resolves them.
   const aligned = entries !== null && entries.length === requestedIds.length;
+  // CP-stm-099: an entry's place in this call's returned bytes. 'whole' when the result was returned unchanged; null
+  // when the response failed (a failed response returned no entries, so none is attributed).
+  const inPartAt = (index: number): string | null => {
+    if (responseFailed || !aligned) return null;
+    if (!input.delivery || input.delivery.part === null) return 'whole';
+    return input.delivery.inPart[index] ?? null;
+  };
   const requested = requestedIds.map((id, index) => {
     const entry = aligned ? entries[index] : null;
     const failed = failedEntry(entry);
     const returnedId = !failed && typeof entry!.entry_id === 'string' ? entry!.entry_id as string : null;
+    const inPart = inPartAt(index);
     return {
       requested: id,
       canonical_id: returnedId ?? (CANONICAL_ID.test(id) ? id : null),
       project: !failed && typeof entry!.project_id === 'string' ? entry!.project_id : null,
       outcome: !positional ? 'unknown' : failed ? 'error' : 'returned',
-      returned_visible: visible,
+      in_part: inPart,
+      // Visible only when the existing guards hold AND the entry is whole in this call's text (CP-stm-099 §5.4).
+      returned_visible: visible === true && inPart === 'whole' ? true : 'unknown',
     };
   });
+  const part = input.delivery?.part ?? null;
   const payload = { surface: site.surface, request: originalRequest(input.args), watermark_event_seq: input.watermark,
-    fetch_status: fetchStatus, requested, produced, error_code: input.errorCode };
+    fetch_status: fetchStatus, requested, produced, error_code: input.errorCode,
+    output_part: part === null || responseFailed ? null
+      : { start: part.start, end: part.end, total: part.total, restarted: part.restarted, cursor_offset: part.cursor_offset,
+        cursor_fingerprint: part.cursor_fingerprint, next_fingerprint: part.next_fingerprint } };
   if (!site.db) { searchObservationProcessCounters.lost++; searchObservationProcessCounters.last_loss_code = 'no_connection'; return false; }
   return appendSearchObservation(site.db, site.sessionDb, { kind: 'fetch', ownerProjectUuid: site.ownerProjectUuid,
     executorSessionId: site.executorSessionId, executorMessageId: site.executorMessageId, observedAgentId: site.observedAgentId,
-    hostCallId: site.hostCallId, startedAtMs: input.startedAtMs, producedAtMs: Date.now(), payload }, site.ancestry);
+    startedAtMs: input.startedAtMs, producedAtMs: Date.now(), payload, hostCallId: site.hostCallId ?? null }, site.ancestry);
   });
 }
 

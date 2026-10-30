@@ -9,8 +9,8 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../../src/write/tools.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
-import { createTestDb, seedProjectMeta } from '../fixtures/test-helpers.js';
+import { ProvenanceMockEmbeddingProvider as MockEmbeddingProvider, createWriterTestDb as createTestDb } from '../fixtures/cp106-writer-fixture.js';
+import { seedProjectMeta } from '../fixtures/test-helpers.js';
 import { formatInjection } from '../../src/injection/formatting.js';
 import { parseMigrationSource } from '../../src/write/migration-source.js';
 import { applySchema } from '../../src/core/schema.js';
@@ -811,6 +811,8 @@ describe('mergeEntries', () => {
         subject_type: 'concept',
         subject_id: 'case-main',
       }, provider);
+      expect(result.action).toBe('CREATE');
+      expect(result.embedding).toBeUndefined();
       sourceIds.push(result.entry_id);
     }
 

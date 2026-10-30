@@ -159,6 +159,10 @@ ORDER BY base_score DESC, sc.modified_at DESC, sc.entry_id ASC`;
  * Build the scoring CTE for the SEARCH path.
  * Computes importance_score = raw_base_score × phase_boost.
  * NO confidence, status, or content_gate — those are applied post-RRF (§5.2 step 6).
+ *
+ * CP-stm-090 P5: read only by the unreachable 'r0f' comparator family. Its inputs (storage_strength,
+ * TWU/TWEM, the retrieval-strength anchors and spacing averages) are frozen legacy values that this
+ * build no longer updates, so on live data it no longer reproduces historical CP-081 R0+F.
  */
 export function buildSearchCTE(params: CTEParams, validityPredicate?: string, stateSource?: string): string {
   // CP-stm-081: internal replay only; callers supply a fixed fragment with named bindings.

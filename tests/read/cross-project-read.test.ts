@@ -25,9 +25,9 @@ import { SqlSecurityError } from '../../src/errors.js';
 import type { SessionContext, SearchInput } from '../../src/types.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { createTestDb } from '../fixtures/test-helpers.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+// CP-stm-106 G1 (§2.4.3-§2.4.4): vectors are compared only with produced provenance in the query's space.
+import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 import { RELEVANCE_GATEKEEPER_THRESHOLD } from '../../src/constants.js';
-import { SEARCH_RANKING_FAMILY } from '../../src/constants.js';
 import { pinR0FamilyForThisFile } from '../fixtures/cp087-family.js';
 // CP-stm-087: R0-pipeline contract suite; B2c is covered by the cp087-* suites and gate (a).
 pinR0FamilyForThisFile();
@@ -443,11 +443,12 @@ describe('CP-029.06: sams_rate_retrieval cross-project', () => {
 
     expect(result.rating_zone).toBe('high_utility');
 
-    // Verify the update happened in the remote DB
+    // CP-stm-090 B-N1: the rating is a remote feedback row; the remote entry's storage_strength is unchanged
     const afterSS = remoteDb.query<{ storage_strength: number }, [string]>(
       'SELECT storage_strength FROM state_entries WHERE entry_id = ?'
     ).get(`${REMOTE_PROJECT_ID}:10`)!.storage_strength;
-    expect(afterSS).toBeGreaterThan(beforeSS);
+    expect(afterSS).toBe(beforeSS);
+    expect(remoteDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM retrieval_feedback').get()!.c).toBe(1);
   });
 
   test('rating remote entry with name prefix', () => {
@@ -495,7 +496,7 @@ describe('CP-029.06: sams_rate_retrieval cross-project', () => {
     ).get(`${LOCAL_PROJECT_ID}:12`)!.storage_strength).toBe(localBefore);
     expect(remoteDb.query<{ storage_strength: number }, [string]>(
       'SELECT storage_strength FROM state_entries WHERE entry_id = ?',
-    ).get(`${REMOTE_PROJECT_ID}:12`)!.storage_strength).toBeGreaterThan(remoteBefore);
+    ).get(`${REMOTE_PROJECT_ID}:12`)!.storage_strength).toBe(remoteBefore); // CP-stm-090: no counter changes
     expect(localDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM retrieval_feedback').get()!.c).toBe(0);
     expect(remoteDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM retrieval_feedback').get()!.c).toBe(1);
   });
@@ -543,14 +544,13 @@ describe('CP-029.06: sams_rate_retrieval cross-project', () => {
   });
 });
 
-// ─── CP-050 (F9 / audit H-03): remote rating uses the REMOTE DB's decay, not local config ──
+// ─── CP-stm-090 B-N1/T-B16: a remote rating routes to the REMOTE DB and changes no entry column ──
 //
-// The single legitimate DB-sourced config path. A local rateRetrieval on a remote entry must
-// decay TWU/TWEM using the REMOTE project's effective_config_snapshot (or legacy project_meta),
-// NOT the local caller's resolvedConfig — and must write retrieval_feedback in the REMOTE DB.
+// CP-050 made a remote rating decay TWU/TWEM with the remote project's configuration. CP-stm-090 retires
+// those writes: the routed rating writes one retrieval_feedback row in the REMOTE DB, none locally, and
+// leaves the remote entry's legacy counters unchanged whatever either side's decay configuration says.
 
-describe('CP-050: remote rating decays with remote DB config (not local)', () => {
-  // session_index 25; entry last_twu_session_index 15 → deltaS = 10.
+describe('CP-stm-090: a remote rating writes its feedback row remotely and no counter anywhere', () => {
   const mockSession: SessionContext = {
     session_id: 'test-session', project_path: '/test',
     session_index: 25, session_injected: true,
@@ -561,19 +561,22 @@ describe('CP-050: remote rating decays with remote DB config (not local)', () =>
     last_critical_check_at: null, message_count: 0,
   };
 
-  // Seed a remote entry with prior TWU and a session index 10 sessions back.
   function seedRemoteEntryWithTwu(entryId: string): void {
     seedEntry(remoteDb, entryId, { content: 'Remote entry with prior utility' });
     remoteDb.prepare(
       'UPDATE state_entries SET twu = 10.0, twem = 10.0, last_twu_session_index = 15 WHERE entry_id = ?',
     ).run(entryId);
   }
+  const counters = (entryId: string) => remoteDb.query<Record<string, unknown>, [string]>(
+    `SELECT twu, twem, last_twu_session_index, storage_strength, access_count, access_utility_sum,
+            negative_feedback_count, last_useful_accessed_session_index FROM state_entries WHERE entry_id = ?`,
+  ).get(entryId)!;
 
-  test('uses REMOTE effective_config_snapshot decay (0.19), not local config (0.04)', () => {
+  test('a name-prefixed routed rating lands in the REMOTE DB only; remote counters unchanged despite divergent configs', () => {
     const entryId = `${REMOTE_PROJECT_ID}:50`;
     seedRemoteEntryWithTwu(entryId);
-    // Remote snapshot diverges sharply from local config.
     writeEffectiveConfigSnapshot(remoteDb, { ...CONFIG_DEFAULTS, utility_decay_rate: 0.19, stability_decay_rate: 0.18 });
+    const before = counters(entryId);
 
     const result = rateRetrieval(
       localDb,
@@ -583,50 +586,29 @@ describe('CP-050: remote rating decays with remote DB config (not local)', () =>
       { ...CONFIG_DEFAULTS, utility_decay_rate: 0.04, stability_decay_rate: 0.02 }, // LOCAL config (divergent)
     );
 
-    // decayedTwu = 10 * exp(-0.19 * 10) ≈ 1.496 → twu_after ≈ 1.496 + 0.8 = 2.296 (REMOTE decay).
-    // If local 0.04 were wrongly used: 10 * exp(-0.4) + 0.8 ≈ 7.50. Assert remote math.
-    expect(result.twu_after).toBeCloseTo(2.296, 1);
-    expect(result.twu_after).toBeLessThan(4); // rules out the local-decay value (~7.5)
-
-    // retrieval_feedback lands in the REMOTE DB, not local.
-    const remoteFb = remoteDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM retrieval_feedback').get();
-    expect(remoteFb!.c).toBe(1);
-    const localFb = localDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM retrieval_feedback').get();
-    expect(localFb!.c).toBe(0);
-
-    // And the TWU update persisted in the REMOTE entry.
-    const remoteTwu = remoteDb.query<{ twu: number }, [string]>(
-      'SELECT twu FROM state_entries WHERE entry_id = ?',
-    ).get(entryId)!.twu;
-    expect(remoteTwu).toBeCloseTo(2.296, 1);
+    expect(result.rating_zone).toBe('high_utility');
+    expect(remoteDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM retrieval_feedback').get()!.c).toBe(1);
+    expect(localDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM retrieval_feedback').get()!.c).toBe(0);
+    expect(counters(entryId)).toEqual(before);
   });
 
-  test('falls back to REMOTE legacy project_meta decay (0.15) when snapshot absent', () => {
+  test('a low routed rating is recorded remotely as low_utility, with no negative count', () => {
     const entryId = `${REMOTE_PROJECT_ID}:51`;
     seedRemoteEntryWithTwu(entryId);
-    // No snapshot rows; legacy project_meta supplies the remote decay (pre-CP-050 remote DB).
-    remoteDb.prepare(
-      "INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('utility_decay_rate', '0.15', datetime('now'))",
-    ).run();
-
-    const result = rateRetrieval(
-      localDb,
-      { entry_id: entryId, useful_score: 0.8, retrieval_mode: 'search' },
-      mockSession,
-      fedDb,
-      { ...CONFIG_DEFAULTS, utility_decay_rate: 0.04 },
-    );
-
-    // decayedTwu = 10 * exp(-0.15 * 10) ≈ 2.231 → twu_after ≈ 3.031 (REMOTE legacy decay).
-    expect(result.twu_after).toBeCloseTo(3.031, 1);
-    expect(result.twu_after).toBeLessThan(4); // not the local-decay value (~7.5)
+    const before = counters(entryId);
+    const result = rateRetrieval(localDb, { entry_id: entryId, useful_score: 0.05, retrieval_mode: 'search', reason: 'misled' },
+      mockSession, fedDb, CONFIG_DEFAULTS);
+    expect(result.rating_zone).toBe('low_utility');
+    expect(counters(entryId)).toEqual(before);
+    expect(remoteDb.query<{ s: number; r: string }, []>('SELECT useful_score AS s, feedback_reason AS r FROM retrieval_feedback').get())
+      .toEqual({ s: 0.05, r: 'misled' });
   });
 });
 
 // ─── CP-029.07: logMode3Retrievals cross-project routing ─────
 
 describe('CP-029.07: logMode3Retrievals cross-project routing', () => {
-  test('updates access_count on remote entries', () => {
+  test('routes the injection_log row to the remote home and leaves its access_count unchanged (CP-stm-090 A-W1)', () => {
     seedEntry(remoteDb, `${REMOTE_PROJECT_ID}:20`, { content: 'Remote accessed entry' });
 
     const before = remoteDb.query<{ access_count: number }, [string]>(
@@ -641,7 +623,9 @@ describe('CP-029.07: logMode3Retrievals cross-project routing', () => {
       'SELECT access_count FROM state_entries WHERE entry_id = ?'
     ).get(`${REMOTE_PROJECT_ID}:20`)!.access_count;
 
-    expect(after).toBe(before + 1);
+    expect(after).toBe(before);
+    expect(remoteDb.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM injection_log WHERE session_id = 'test-session-001'").get()!.c).toBe(1);
+    expect(localDb.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM injection_log WHERE session_id = 'test-session-001'").get()!.c).toBe(0);
   });
 
   test('handles mix of local and remote entries', () => {
@@ -653,16 +637,15 @@ describe('CP-029.07: logMode3Retrievals cross-project routing', () => {
       { entry_id: `${REMOTE_PROJECT_ID}:30`, content: 'Remote content' },
     ], 'test-session-002', fedDb);
 
-    // Both should have been updated
-    const localAccess = localDb.query<{ access_count: number }, [string]>(
+    // Each home records its own delivery; neither entry's access_count moves (CP-stm-090 A-W1).
+    expect(localDb.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM injection_log WHERE session_id = 'test-session-002'").get()!.c).toBe(1);
+    expect(remoteDb.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM injection_log WHERE session_id = 'test-session-002'").get()!.c).toBe(1);
+    expect(localDb.query<{ access_count: number }, [string]>(
       'SELECT access_count FROM state_entries WHERE entry_id = ?'
-    ).get(`${LOCAL_PROJECT_ID}:30`)!.access_count;
-    const remoteAccess = remoteDb.query<{ access_count: number }, [string]>(
+    ).get(`${LOCAL_PROJECT_ID}:30`)!.access_count).toBe(0);
+    expect(remoteDb.query<{ access_count: number }, [string]>(
       'SELECT access_count FROM state_entries WHERE entry_id = ?'
-    ).get(`${REMOTE_PROJECT_ID}:30`)!.access_count;
-
-    expect(localAccess).toBe(1);
-    expect(remoteAccess).toBe(1);
+    ).get(`${REMOTE_PROJECT_ID}:30`)!.access_count).toBe(0);
   });
 
   test('local + remote claim for the same canonical endpoint rejects the whole Mode-3 call', () => {
@@ -777,20 +760,20 @@ describe('CP-stm-078: retrieval carriers are local; remote homes keep their colu
       { entry_id: `${REMOTE_PROJECT_ID}:41`, content: 'Remote half' },
     ], 'mixed-carrier-session', fedDb, undefined, 'msg_assistant_2');
 
-    // The remote batch committed with today's columns: one row, access counted.
+    // The remote batch committed with today's columns: one row; no access counted (CP-stm-090 A-W1).
     expect(remoteDb.query<{ injection_type: string; content_hash: string; still_in_context: number }, [string]>(
       'SELECT injection_type, content_hash, still_in_context FROM injection_log WHERE session_id = ?',
     ).all('mixed-carrier-session')).toEqual([
       { injection_type: 'mode3_retrieval', content_hash: computeContentHash('Remote half'), still_in_context: 1 },
     ]);
-    expect(accessCount(remoteDb, `${REMOTE_PROJECT_ID}:41`)).toBe(1);
+    expect(accessCount(remoteDb, `${REMOTE_PROJECT_ID}:41`)).toBe(0);
     // A retrieval does not migrate another project's database.
     expect(columnsOf(remoteDb)).not.toContain('carrier_message_id');
 
     // The local half recorded its carrier.
     const local = localDb.query<CarrierRow, [string]>(CARRIER_SELECT).all('mixed-carrier-session');
     expect(local.map((r) => [r.carrier_message_id, r.carrier_saved])).toEqual([['msg_assistant_2', 1]]);
-    expect(accessCount(localDb, `${LOCAL_PROJECT_ID}:41`)).toBe(1);
+    expect(accessCount(localDb, `${LOCAL_PROJECT_ID}:41`)).toBe(0); // CP-stm-090 A-W1: logged, not counted
   });
 
   test('a migrated remote home gets no carrier either: other projects are not monitored', () => {
@@ -1193,7 +1176,7 @@ describe('CP-070: federated rating and Mode-3 leave rejected remotes untouched',
     expect(result.rating_zone).toBe('high_utility');
     const after = remoteSnapshot();
     expect(after.feedback).toBe(before.feedback + 1);
-    expect(after.storage_strength).toBeGreaterThan(before.storage_strength);
+    expect(after.storage_strength).toBe(before.storage_strength); // CP-stm-090 B-N1
   });
 
   test('Mode-3: an inactive remote target leaves the remote completely untouched', () => {
@@ -1242,8 +1225,9 @@ describe('CP-070: federated rating and Mode-3 leave rejected remotes untouched',
 
     expect(localDb.query<{ access_count: number }, [string]>(
       'SELECT access_count FROM state_entries WHERE entry_id = ?',
-    ).get(`${LOCAL_PROJECT_ID}:71`)!.access_count).toBe(1);
-    expect(remoteSnapshot().access_count).toBe(1);
+    ).get(`${LOCAL_PROJECT_ID}:71`)!.access_count).toBe(0); // CP-stm-090 A-W1: logs only
+    expect(remoteSnapshot().access_count).toBe(0);
+    expect(localDb.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM injection_log WHERE session_id = 'cp070-mode3-ok'").get()!.c).toBe(1);
   });
 
   test('Mode-3: a target retired after writable remote open fails before any batch effect', () => {
@@ -1420,6 +1404,7 @@ describe('CP-stm-080 Phase 1: local meaning results beside remote keyword result
       seedEntry(db, entryId, { title, content, confidence });
       const rowid = db.query<{ id: number }, [string]>('SELECT id FROM state_entries WHERE entry_id = ?').get(entryId)!.id;
       db.prepare('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(rowid, unitVector(cosine));
+      attestTestVectors(db, 'vec_state_entries', [rowid]);
     };
     expect(COSINE.mid).toBeGreaterThanOrEqual(RELEVANCE_GATEKEEPER_THRESHOLD);
     expect(COSINE.low).toBeLessThan(RELEVANCE_GATEKEEPER_THRESHOLD);
@@ -1497,7 +1482,12 @@ describe('CP-stm-080 Phase 1: local meaning results beside remote keyword result
         { query: QUERY, cross_project: true, max_results: 2 },
         { ...TOOL_CONTEXT, directory: localDir, worktree: localDir } as any,
       ));
-      expect(Object.keys(out).filter(key => key !== 'semantic_unavailable').sort()).toEqual(['results', 'sources', 'total_matches']);
+      // CP-stm-099: page members join every search page; rows and counts are unchanged.
+      // CP-stm-106 G1 (§2.4.4, §2.3.3): this remote fixture has no vector table, so its meaning arm is skipped and
+      // disclosed (sources.searched[].meaning plus the composed page note); the rows and counts are unchanged.
+      expect(Object.keys(out).filter(key => key !== 'semantic_unavailable' && key !== 'note').sort()).toEqual(['next_offset', 'page', 'results', 'search_ref', 'sources', 'total_matches']);
+      expect(out.sources.searched.find((s: { project_id: string }) => s.project_id === REMOTE_PROJECT_ID)).toMatchObject({ search: 'keyword', meaning: { status: 'skipped' } });
+      expect(out.note).toContain('remote-project: meaning skipped');
       for (const row of out.results) expect(Object.keys(row)).not.toContain('scoring_breakdown');
       const returnedRemote = out.results.find((row: { project_id: string }) => row.project_id === REMOTE_PROJECT_ID).entry_id as string;
       expect(out.results.map((row: { entry_id: string }) => row.entry_id)).toEqual([LOCAL.high, returnedRemote]);
@@ -1514,15 +1504,15 @@ describe('CP-stm-080 Phase 1: local meaning results beside remote keyword result
         entry_id: LOCAL.high, injection_type: 'mode3_retrieval', carrier_message_id: TOOL_CONTEXT.messageID,
         observed_revision: computeObservedRevision(HIGH_CONTENT, 'verified', null), carrier_saved: 1,
       }]);
-      expect(effect(fx.db, LOCAL.high).access_count).toBe(1);
-      expect(effect(fx.db, LOCAL.high).storage_strength).toBeCloseTo(SEARCH_RANKING_FAMILY === 'r0f' ? 1.1 : 1, 10); // CP-stm-087 L2
+      // CP-stm-090 A-W1: the delivery is logged; no family bumps access_count or storage_strength.
+      expect(effect(fx.db, LOCAL.high)).toEqual({ access_count: 0, storage_strength: 1 });
       for (const id of [LOCAL.mid, LOCAL.low]) expect(effect(fx.db, id)).toEqual({ access_count: 0, storage_strength: 1 });
       expect(ledger(remoteDb)).toEqual([{
         entry_id: returnedRemote, injection_type: 'mode3_retrieval', carrier_message_id: null,
         observed_revision: null, carrier_saved: null,
       }]);
-      expect(effect(remoteDb, returnedRemote).access_count).toBe(1);
-      expect(effect(remoteDb, returnedRemote).storage_strength).toBeCloseTo(SEARCH_RANKING_FAMILY === 'r0f' ? 1.1 : 1, 10); // CP-stm-087 L2
+      // CP-stm-090 A-W1: the remote delivery is logged (ledger above); its counters do not move.
+      expect(effect(remoteDb, returnedRemote)).toEqual({ access_count: 0, storage_strength: 1 });
       for (const id of [cutRemote, ...REMOTE.fillers]) expect(effect(remoteDb, id)).toEqual({ access_count: 0, storage_strength: 1 });
     } finally { fx.db.close(); }
   });

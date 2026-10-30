@@ -604,7 +604,8 @@ describe('CP-stm-086 D8 - runStartupBackup launches and awaits nothing', () => {
     setMeta(p.db, 'last_backup_at', new Date().toISOString());
     setMeta(p.db, 'last_backup_change_counter', '1');
     setMeta(p.db, 'primary_session_counter', '7');
-    const { handler, sessionManager, workers, last } = handlerFor(p, { federationDb: fed });
+    // CP-stm-094 C: the selected handle and root are supplied as one endpoint, not re-walked.
+    const { handler, sessionManager, workers, last } = handlerFor(p, { federationDb: fed, federationEndpoint: { root: workspace, dbPath: fed.filename } });
 
     const ctx = sessionManager.getOrCreateSession(p.db, 'ses_cp086_resumed', p.root).context;
     ctx.isResumed = true;
@@ -615,6 +616,37 @@ describe('CP-stm-086 D8 - runStartupBackup launches and awaits nothing', () => {
     expect(meta(p.db, 'primary_session_counter')).toBe('7');
     // No project marker was claimed for a federation-only job.
     expect(readBackupMarker(p.db)).toBeNull();
+  });
+
+  test('CP-stm-094 C: the endpoint is posted unchanged under a nearer marker or out of tree; no endpoint, no federation part', () => {
+    const workspace = tempRoot('endpoint');
+    const fed = openFederation(workspace);
+    open.push(fed);
+    fed.query("INSERT INTO user_preferences (key, value) VALUES ('federation_backup_change_counter', '1') ON CONFLICT(key) DO UPDATE SET value = excluded.value").run();
+    const endpoint = { root: workspace, dbPath: fed.filename };
+    // Below a nearer bare marker (the removed walk chose it), and a project outside the workspace.
+    mkdirSync(join(workspace, 'nested', '.sams'), { recursive: true });
+    const layouts = [makeProject(join(workspace, 'nested', 'proj')), makeProject(join(tempRoot('outside'), 'proj'))];
+    for (const p of layouts) {
+      setMeta(p.db, 'last_backup_at', new Date().toISOString());
+      setMeta(p.db, 'last_backup_change_counter', '1');
+      const { handler, sessionManager, workers, last } = handlerFor(p, { federationDb: fed, federationEndpoint: endpoint });
+      const ctx = sessionManager.getOrCreateSession(p.db, `ses_cp094_${workers.length}_${p.root.length}`, p.root).context;
+      ctx.isResumed = true;
+      (handler as any).runStartupBackup(ctx);
+      expect(last()?.parts).toEqual({ project: 'not_requested', federation: 'launched' });
+      expect(workers[0].posted[0].federation).toEqual(endpoint);
+      __resetSingleFlightRegistryForTests();
+    }
+    // Without an endpoint there is no federation part, even with a handle and a marker above.
+    const p = makeProject(join(workspace, 'nested', 'proj2'));
+    setMeta(p.db, 'last_backup_at', new Date().toISOString());
+    setMeta(p.db, 'last_backup_change_counter', '1');
+    const { handler, sessionManager, workers } = handlerFor(p, { federationDb: fed });
+    const ctx = sessionManager.getOrCreateSession(p.db, 'ses_cp094_none', p.root).context;
+    ctx.isResumed = true;
+    (handler as any).runStartupBackup(ctx);
+    expect(workers).toHaveLength(0);
   });
 });
 

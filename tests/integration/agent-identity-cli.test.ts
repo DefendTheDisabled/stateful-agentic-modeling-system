@@ -3,7 +3,7 @@
  * Every database and path is disposable and created under a unique system-temp root.
  */
 
-import { afterAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { afterAll, afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import {
   copyFileSync,
@@ -57,6 +57,7 @@ import {
   parseSnapshotsManifest,
   parseDocumentaryContractManifest,
   parseFrozenMarkdownBaseline,
+  parseRehearsalReport,
   parseStructuredPlan,
   readCp060AttemptEvidenceDirectory,
   preflightSemanticPlanDatabases,
@@ -132,6 +133,8 @@ type InternalTestCliModule = Omit<
 };
 
 const TEST_PARENT = mkdtempSync(join(tmpdir(), 'sams-cp060-suite-'));
+/** CP-stm-106 G1 load-safe budget for the real committed-source CLI test (43 s nominal, 82.5 s seen at 86-93% host CPU). */
+const REAL_COMMITTED_SOURCE_CLI_BUDGET_MS = 180_000;
 const GIT_EXECUTABLE = realpathSync(Bun.which('git') ?? (() => { throw new Error('Git executable not found'); })());
 const TEST_APPROVED_BUN_EXECUTABLE_PATH = String.raw`C:\Users\Sean\AppData\Roaming\npm\node_modules\bun\bin\bun.exe`;
 const TEST_APPROVED_BUN_EXECUTABLE_SHA256 = '648b29d72198fabde1300863f9ea0511f186d3a7996db12aa5a33ecddb3a9b0d' as const;
@@ -275,7 +278,42 @@ function removeAgentIdentityFixtureRoots(): void {
   rmSync(TEST_PARENT, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
 
-afterAll(removeAgentIdentityFixtureRoots);
+/**
+ * CP-stm-106 G1 (ISC 11750): a test that Bun has timed out keeps running in the background, and here that
+ * continuation reached this file's cleanup and the next files (database and fixture opens on removed roots, EBUSY
+ * cleanup, then the account-boundary freeze). A guarded test body checks at its await points and stops once its
+ * budget has passed or its test has ended; the hooks below then wait (bounded) for the stopped body to finish its
+ * current step before the next test or this file's cleanup runs. The checks change no assertion.
+ */
+interface ContinuationGuard { check(step: string): void }
+const activeContinuationBodies = new Set<{ stop(): void; settled: Promise<void> }>();
+/** Below the file's 60 s hook timeout; one CLI step under heavy load takes a few seconds. */
+const CONTINUATION_SETTLE_LIMIT_MS = 45_000;
+function runGuarded(label: string, budgetMs: number, body: (guard: ContinuationGuard) => Promise<void>): Promise<void> {
+  const startedAt = performance.now();
+  let stopped = false;
+  const guard: ContinuationGuard = {
+    check(step) {
+      if (stopped || performance.now() - startedAt > budgetMs) {
+        stopped = true;
+        throw new Error(`${label}: continuation stopped at '${step}' after its ${budgetMs} ms budget or its test's end`);
+      }
+    },
+  };
+  const run = body(guard);
+  const entry = { stop(): void { stopped = true; }, settled: run.then(() => undefined, () => undefined) };
+  activeContinuationBodies.add(entry);
+  void entry.settled.then(() => activeContinuationBodies.delete(entry));
+  return run;
+}
+async function stopContinuationBodies(): Promise<void> {
+  const entries = [...activeContinuationBodies];
+  for (const entry of entries) entry.stop();
+  if (entries.length === 0) return;
+  await Promise.race([Promise.all(entries.map(entry => entry.settled)), Bun.sleep(CONTINUATION_SETTLE_LIMIT_MS)]);
+}
+afterEach(stopContinuationBodies);
+afterAll(async () => { await stopContinuationBodies(); removeAgentIdentityFixtureRoots(); });
 
 function stampSchemaVersion(db: Database, version = 10): void {
   for (let current = 1; current <= version; current++) {
@@ -301,6 +339,7 @@ function insertStateEntry(input: {
   directorSessionId?: string | null;
   storedContentHash?: string;
   normalizedContentHash?: string;
+  confidenceSource?: 'explicit' | 'inferred';
 }): SemanticEntryExpectation {
   const normalizedHash = input.normalizedContentHash ?? computeContentHash(input.content);
   const storedHash = input.storedContentHash ?? normalizedHash;
@@ -310,9 +349,9 @@ function insertStateEntry(input: {
        executor_session_id, director_session_id, actor_type, actor_id,
        epistemic_status, foundational, confidence,
         injection_priority, subject_type, subject_id, tags, metadata,
-        supersedes_id, embedding_status
+        supersedes_id, embedding_status, confidence_source
        ) VALUES (?, 'agent_state', ?, ?, ?, ?, ?, ?, 'agent', ?,
-        'verified', ?, 0.8, ?, ?, ?, ?, ?, ?, 'pending')`,
+        'verified', ?, 0.8, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
   ).run(
     input.entryId,
     input.section,
@@ -329,6 +368,7 @@ function insertStateEntry(input: {
     JSON.stringify(input.tags ?? [AGENT_IDENTITY_SOURCE]),
     input.metadataJson ?? '{}',
     input.supersedesId ?? null,
+    input.confidenceSource ?? 'inferred',
   );
   return {
     entry_id: input.entryId,
@@ -340,11 +380,13 @@ function insertStateEntry(input: {
     content_hash: storedHash,
     normalized_content_hash: normalizedHash,
     invalid_at: null,
+    expired_at: null,
     epistemic_status: 'verified',
     subject_type: input.subjectType === undefined ? 'agent' : input.subjectType,
     subject_id: input.subjectId === undefined ? AGENT_IDENTITY_SOURCE : input.subjectId,
     tags: input.tags ?? [AGENT_IDENTITY_SOURCE],
     confidence: 0.8,
+    confidence_source: input.confidenceSource ?? 'inferred',
     injection_priority: input.priority ?? 'SEARCH_AVAILABLE',
     foundational: input.foundational ?? false,
     metadata_json: input.metadataJson ?? '{}',
@@ -629,7 +671,8 @@ function buildSemanticPlan(projects: ProjectFixture[], options: FixtureOptions =
           metadata_json: metadataJson,
         },
         recovery: 'REUSE_SUCCESSOR_NEVER_RESUPERSEDE',
-        history_min_rows: 3,
+        // CP-stm-091 C7.4: verified, ALWAYS_LOADED, 0.8, inferred predecessor: six retirement rows + creation + follow-up.
+        history_min_rows: 8,
         audit_min_rows: 3,
       });
     }
@@ -736,7 +779,7 @@ function buildSemanticPlan(projects: ProjectFixture[], options: FixtureOptions =
   });
 
   return {
-    format_version: 2,
+    format_version: 3,
     migration_id: AGENT_IDENTITY_MIGRATION_ID,
     source_agent_id: AGENT_IDENTITY_SOURCE,
     target_agent_id: AGENT_IDENTITY_TARGET,
@@ -787,6 +830,7 @@ async function createFixture(options: FixtureOptions = {}): Promise<CliFixture> 
   roots.push(root);
   const projects = PROJECT_NAMES.map((name, index) => createProject(root, name, index, options));
   const federationRoot = join(root, 'federation-root');
+  mkdirSync(federationRoot, { recursive: true }); // CP-stm-094 A: the opener never creates the workspace itself
   const federation = openFederation(federationRoot);
   const federationPath = join(federationRoot, '.sams', 'federation.db');
   try {
@@ -1007,6 +1051,77 @@ async function createCleanCommittedRuntime(
   return { root: runtimeRoot, cli, productionConsole, migration, production, write };
 }
 
+/**
+ * CP-stm-091 audit I1: the contract-v2 build whose CP-060 code prepares a genuine v2 run for the historical-contract
+ * tests. 06dbba6 is canonical SAMS master before CP-stm-090/091; its CP-060 migration and CLI sources are identical to
+ * the U1 base 14a59be that CP-stm-091 builds on.
+ */
+const CP060_CONTRACT_V2_COMMIT = '06dbba6a460750277bffb3a305eb76f455e30efd';
+
+/**
+ * Replace a clean runtime's src/ with the exact committed blobs of `commit`, read through one `git cat-file --batch`
+ * process. No checkout, index or working tree of this repository is touched.
+ */
+function materializeCommitSource(runtimeRoot: string, commit: string): void {
+  const repo = resolve(import.meta.dir, '..', '..');
+  const git = (args: string[], stdin?: Uint8Array): Uint8Array => {
+    const result = Bun.spawnSync({
+      cmd: [GIT_EXECUTABLE, '-C', repo, ...args], stdin: stdin ?? 'ignore', stdout: 'pipe', stderr: 'pipe',
+      env: buildCurrentIsolatedChildEnvironment({}),
+    });
+    if (result.exitCode !== 0) throw new Error(`git ${args[0]} failed: ${new TextDecoder().decode(result.stderr)}`);
+    return result.stdout;
+  };
+  const names = new TextDecoder().decode(git(['ls-tree', '-r', '-z', '--name-only', commit, '--', 'src'])).split('\0').filter(Boolean);
+  if (names.length === 0) throw new Error(`${commit} has no src tree`);
+  const out = git(['cat-file', '--batch'], new TextEncoder().encode(names.map(name => `${commit}:${name}\n`).join('')));
+  rmSync(join(runtimeRoot, 'src'), { recursive: true, force: true });
+  let offset = 0;
+  for (const name of names) {
+    const newline = out.indexOf(10, offset);
+    const [, kind, size] = new TextDecoder().decode(out.subarray(offset, newline)).split(' ');
+    if (kind !== 'blob') throw new Error(`unexpected git object for ${name}: ${kind}`);
+    const start = newline + 1;
+    const end = start + Number(size);
+    const path = join(runtimeRoot, ...name.split('/'));
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, out.subarray(start, end));
+    offset = end + 1;
+  }
+  if (offset !== out.length) throw new Error('git cat-file output length mismatch');
+}
+
+/** The 24 keys of a contract-v3 semantic entry expectation (semanticEntryExpectationSchema), listed independently. */
+const CONTRACT_V3_EXPECTATION_KEYS = [
+  'entry_id', 'version', 'type', 'section', 'title', 'content', 'content_hash', 'normalized_content_hash', 'invalid_at',
+  'expired_at', 'epistemic_status', 'subject_type', 'subject_id', 'tags', 'confidence', 'confidence_source',
+  'injection_priority', 'foundational', 'metadata_json', 'supersedes_entry_id', 'actor_type', 'actor_id',
+  'executor_session_id', 'director_session_id',
+].sort().join(',');
+
+/**
+ * The approved semantic plan as contract v2 authored it: format 2, expectations without the two v3 fields, and the
+ * v2 SUPERSEDE history_min_rows of 3. The contract-v2 build's own finalizeSemanticPlan then validates it strictly.
+ */
+function contractV2SemanticPlan(plan: SemanticPlan): unknown {
+  let stripped = 0;
+  const strip = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(strip);
+    if (value === null || typeof value !== 'object') return value;
+    const entries = Object.entries(value as Record<string, unknown>);
+    const expectation = entries.map(([key]) => key).sort().join(',') === CONTRACT_V3_EXPECTATION_KEYS;
+    if (expectation) stripped += 1;
+    return Object.fromEntries(entries
+      .filter(([key]) => !(expectation && (key === 'expired_at' || key === 'confidence_source')))
+      .map(([key, child]) => [key, strip(child)]));
+  };
+  const v2 = strip(plan) as { format_version: number; actions: Array<Record<string, unknown>> };
+  if (stripped === 0) throw new Error('no semantic entry expectation found to convert');
+  v2.format_version = 2;
+  for (const action of v2.actions) if (action.disposition === 'SUPERSEDE') action.history_min_rows = 3;
+  return v2;
+}
+
 function writePreparedReviewForRuntime(
   fixture: CliFixture,
   runtime: Awaited<ReturnType<typeof createCleanCommittedRuntime>>,
@@ -1120,9 +1235,10 @@ function installCp060UpdateFailureProbe(runtimeRoot: string): void {
   const end = source.indexOf('// ─── sams_supersede', start);
   if (start < 0 || end < 0) throw new Error('updateEntry source boundaries not found');
   let update = source.slice(start, end);
-  const bodyMarker = '): Promise<UpdateOutput> {\n';
-  const commitMarker = "    db.exec('COMMIT');\n";
-  if (!update.includes(bodyMarker) || !update.includes(commitMarker)) throw new Error('updateEntry probe markers not found');
+  // The markers match either line ending: write/tools.ts keeps mixed CRLF/LF line endings (CP-stm-091 audit I4).
+  const bodyMarker = /\): Promise<UpdateOutput> \{\r?\n/u.exec(update)?.[0];
+  const commitMarker = /    db\.exec\('COMMIT'\);\r?\n/u.exec(update)?.[0];
+  if (!bodyMarker || !commitMarker) throw new Error('updateEntry probe markers not found');
   update = update.replace(bodyMarker, `${bodyMarker}  const cp060FollowUpProbe = input.tags !== undefined && input.subject_id === undefined;\n  if (cp060FollowUpProbe && process.env.CP060_TEST_UPDATE_FAILURE === 'before') {\n    throw new Error('cp060-test-before-commit');\n  }\n`);
   update = update.replace(commitMarker, `${commitMarker}    if (cp060FollowUpProbe && process.env.CP060_TEST_UPDATE_FAILURE === 'after') {\n      throw new Error('cp060-test-after-commit');\n    }\n`);
   writeFileSync(toolsPath, `${source.slice(0, start)}${update}${source.slice(end)}`);
@@ -1262,17 +1378,28 @@ function supersedeEvidenceRows(
   action: Extract<SemanticAction, { disposition: 'SUPERSEDE' }>,
   successorEntryId: string,
 ): { historyIds: number[]; auditIds: number[] } {
+  // CP-stm-091: the governed core journals every field its retirement changes, in this order.
+  const before = action.expected_before;
+  const retired = db.query<{ invalid_at: string; expired_at: string }, [string]>(
+    'SELECT invalid_at, expired_at FROM state_entries WHERE entry_id = ?',
+  ).get(before.entry_id)!;
+  const retirement: Array<[string, string, string]> = [];
+  if (before.epistemic_status !== 'superseded') retirement.push(['epistemic_status', before.epistemic_status, 'superseded']);
+  retirement.push(['invalid_at', 'null', retired.invalid_at], ['expired_at', 'null', retired.expired_at]);
+  if (before.injection_priority !== 'ARCHIVE') retirement.push(['injection_priority', before.injection_priority, 'ARCHIVE']);
+  if (before.confidence !== 0) retirement.push(['confidence', String(before.confidence), String(action.approved_predecessor_after.confidence)]);
+  if (before.confidence_source !== 'bayesian') retirement.push(['confidence_source', before.confidence_source, 'bayesian']);
   return {
     historyIds: [
-      insertHistoryEvidence({
+      ...retirement.map(([field, oldValue, newValue], index) => insertHistoryEvidence({
         db,
-        entryId: action.expected_before.entry_id,
-        sequence: 1,
-        field: 'epistemic_status',
-        oldValue: action.expected_before.epistemic_status,
-        newValue: 'superseded',
-        reason: action.reason,
-      }),
+        entryId: before.entry_id,
+        sequence: index + 1,
+        field,
+        oldValue,
+        newValue,
+        reason: field === 'epistemic_status' ? action.reason : `superseded by ${successorEntryId}`,
+      })),
       insertHistoryEvidence({
         db,
         entryId: successorEntryId,
@@ -1417,8 +1544,8 @@ function applySemanticFixture(fixture: CliFixture): SemanticResults {
         ).get(action.expected_before.entry_id)!.id);
         db.query(
           `UPDATE state_entries
-              SET invalid_at = '2026-07-11T18:00:00Z', epistemic_status = 'superseded',
-                  injection_priority = 'ARCHIVE', confidence = 0.4
+              SET invalid_at = '2026-07-11T18:00:00Z', expired_at = '2026-07-11T18:00:00Z', epistemic_status = 'superseded',
+                  injection_priority = 'ARCHIVE', confidence = 0.4, confidence_source = 'bayesian'
             WHERE id = ?`,
         ).run(predecessorId);
         const successorId = action.expected_successor_entry_id;
@@ -1436,6 +1563,7 @@ function applySemanticFixture(fixture: CliFixture): SemanticResults {
           actorId: action.approved_successor.actor_id,
           executorSessionId: null,
           directorSessionId: action.approved_successor.director_session_id,
+          confidenceSource: 'explicit',
         });
         db.query('UPDATE state_entries SET title = ?, version = ? WHERE entry_id = ?')
           .run(action.approved_successor.title, action.approved_successor.version, successorId);
@@ -1456,9 +1584,11 @@ function applySemanticFixture(fixture: CliFixture): SemanticResults {
         const predecessorAfter: SemanticEntryExpectation = {
           ...action.expected_before,
           invalid_at: '2026-07-11T18:00:00Z',
+          expired_at: '2026-07-11T18:00:00Z',
           epistemic_status: 'superseded',
           injection_priority: 'ARCHIVE',
           confidence: action.approved_predecessor_after.confidence,
+          confidence_source: 'bayesian',
         };
         results.push({
           ...resultBase(action),
@@ -1494,6 +1624,7 @@ function applySemanticFixture(fixture: CliFixture): SemanticResults {
           actorId: action.approved_entry.actor_id,
           executorSessionId: null,
           directorSessionId: action.approved_entry.director_session_id,
+          confidenceSource: 'explicit',
         });
         db.query(
           `UPDATE state_entries
@@ -1557,7 +1688,7 @@ function applySemanticFixture(fixture: CliFixture): SemanticResults {
         call.output.successor_metadata = {
           type: { value: 'agent_state', source: 'explicit' },
           injection_priority: { value: 'ALWAYS_LOADED', source: 'explicit' },
-          foundational: { value: result.before!.foundational, source: result.before!.foundational ? 'preserved' : 're-derived' },
+          foundational: { value: true, source: 'explicit' }, // CP-stm-091 audit I3: compiled SUPERSEDE supplies foundational: true
           preserve_until: { value: null, source: 'inherited' },
         };
       } else if (call.symbol === 'writeEntry' && result.disposition === 'BOOTSTRAP') {
@@ -1656,7 +1787,7 @@ function applySemanticFixture(fixture: CliFixture): SemanticResults {
   mkdirSync(attemptDirectory, { recursive: true });
   for (const attempt of attempts) {
     const artifact = SemanticAttemptEvidenceArtifactSchema.parse({
-      format_version: 2,
+      format_version: 3,
       migration_id: AGENT_IDENTITY_MIGRATION_ID,
       executor_kind: 'cp060-deterministic-migration-runner',
       ...attempt,
@@ -1665,7 +1796,7 @@ function applySemanticFixture(fixture: CliFixture): SemanticResults {
   }
   const persisted = readCp060AttemptEvidenceDirectory({ directory: attemptDirectory });
   return {
-    format_version: 2,
+    format_version: 3,
     migration_id: AGENT_IDENTITY_MIGRATION_ID,
     executor_kind: 'cp060-deterministic-migration-runner',
     run_id: runId,
@@ -2005,7 +2136,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     expect(proposedJson).not.toContain('approved_by');
     expect(proposedJson).not.toContain('approved_at');
     expect(proposedJson).toContain('requires_external_digest_approval');
-    expect(first.plan.format_version).toBe(2);
+    expect(first.plan.format_version).toBe(3);
     expect(first.plan.director_attribution).toEqual(EXPECTED_DIRECTOR_ATTRIBUTION);
     expect(first.plan.actions).toHaveLength(32);
     const updates = first.plan.actions.filter(
@@ -2130,7 +2261,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     const runtime = await createCleanCommittedRuntime(fixture, installLegacyStoredHashNormalizationProbe);
     const artifact = finalizeLegacyStoredHashFixture(fixture, runtime);
     expect(runtime.migration.parseSemanticPlan(artifact.bytes).sha256).toBe(artifact.sha256);
-    expect(artifact.plan.format_version).toBe(2);
+    expect(artifact.plan.format_version).toBe(3);
     expect(artifact.plan.actions).toHaveLength(32);
     const updates = artifact.plan.actions.filter(
       (action): action is Extract<SemanticAction, { disposition: 'UPDATE' }> => action.disposition === 'UPDATE',
@@ -2245,7 +2376,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     expect(readFileSync(join(fixture.runDir, CP060_PRODUCTION_ARTIFACT_PATHS.externalAuthoritySidecar), 'utf8'))
       .toBe(`${external.sha256}\n`);
     const preparedRunner = parseRunnerSourceManifest(readFileSync(join(fixture.runDir, 'runner-source.json')));
-    expect(preparedRunner.value.format_version).toBe(5);
+    expect(preparedRunner.value.format_version).toBe(6);
     expect(preparedRunner.value.external_authority_sha256).toBe(external.sha256);
     const preparedPlan = parseStructuredPlan(readFileSync(join(fixture.runDir, 'plan.json')));
     expect(preparedPlan.value.runner_source_sha256).toBe(preparedRunner.sha256);
@@ -2326,7 +2457,8 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
     })).rejects.toThrow('Markdown');
     expect(existsSync(markdown.runDir)).toBe(false);
-  }, 20_000);
+    // CP-stm-106 G1: load hardening (state-model:1463 item 3): 8-10 s in the control Full, over 20 s at ~90% host CPU.
+  }, 60_000);
 
   test('apply/verify/rollback require plan-bound PASS rehearsal and preserve Fresh', async () => {
     const fixture = await createFixture();
@@ -2386,7 +2518,8 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       'apply', '--plan', join(rehearsal.runDir, 'plan.json'),
       '--approve-plan-sha256', rehearsalPlanSha, '--stage', 'structured', '--project', 'state-model', '--live', '--fixture-test-only',
     ]))).rejects.toThrow('rehearsal PASS report');
-  }, 20_000);
+    // CP-stm-106 G1: load hardening (state-model:1463 item 3): 8-10 s in the control Full, over 20 s at ~90% host CPU.
+  }, 60_000);
 
   test('read-only semantic verifier detects live/result/hash/lineage/follow-up mismatches', async () => {
     const fixture = await createFixture();
@@ -2554,7 +2687,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
             SET version = 1, tags = ?
           WHERE entry_id = ?`,
       ).run(JSON.stringify(supersedeAction.inherited_tags), supersedeResult.successor_entry_id);
-      recoveryDb.query('DELETE FROM state_history WHERE id = ?').run(supersedeResult.history_ids[2]!);
+      recoveryDb.query('DELETE FROM state_history WHERE id = ?').run(supersedeResult.history_ids.at(-1)!); // the follow-up tags row (CP-stm-091: last of n + 2)
       recoveryDb.query('DELETE FROM write_audit_log WHERE id = ?').run(supersedeResult.audit_ids[2]!);
       incompleteHistoryMax = Number(recoveryDb.query<{ value: number }, []>(
         'SELECT COALESCE(MAX(id), 0) AS value FROM state_history',
@@ -2585,7 +2718,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
             terminal_outcome: 'SUPERSEDED_METADATA_INCOMPLETE',
             follow_up_complete: false,
             successor_after: incompleteSuccessor,
-            history_ids: result.history_ids.slice(0, 2),
+            history_ids: result.history_ids.slice(0, -1),
             audit_ids: result.audit_ids.slice(0, 2),
           }
         : result),
@@ -2656,7 +2789,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
           ...result,
           terminal_outcome: 'RECOVERED_COMMIT' as const,
           follow_up_complete: true,
-          history_ids: [...result.history_ids.slice(0, 2), recoveredHistoryId],
+          history_ids: [...result.history_ids.slice(0, -1), recoveredHistoryId],
           audit_ids: [...result.audit_ids.slice(0, 2), recoveredAuditId],
         }
       : result);
@@ -2683,7 +2816,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     };
     const recoveredAttempt = recovered.attempts.find(attempt => attempt.action_id === supersedeResult.action_id)!;
     const recoveredArtifact = SemanticAttemptEvidenceArtifactSchema.parse({
-      format_version: 2,
+      format_version: 3,
       migration_id: AGENT_IDENTITY_MIGRATION_ID,
       executor_kind: 'cp060-deterministic-migration-runner',
       ...recoveredAttempt,
@@ -2754,7 +2887,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
 
     const db = new Database(action.db_path, { readwrite: true });
     try {
-      db.query('DELETE FROM state_history WHERE id = ?').run(result.history_ids[2]!);
+      db.query('DELETE FROM state_history WHERE id = ?').run(result.history_ids.at(-1)!); // the follow-up tags row
       db.query('DELETE FROM write_audit_log WHERE id = ?').run(result.audit_ids[2]!);
       db.query('UPDATE state_entries SET version = 1, tags = ? WHERE entry_id = ?')
         .run(JSON.stringify(action.inherited_tags), result.successor_entry_id);
@@ -3450,7 +3583,8 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       expect(afterInspection.ftsObjects).toEqual(beforeInspection.ftsObjects);
       expect(afterInspection.vecObjects).toEqual(beforeInspection.vecObjects);
       expect(afterInspection.rowCounts.state_entries - beforeInspection.rowCounts.state_entries).toBe(2);
-      expect(afterInspection.rowCounts.state_history - beforeInspection.rowCounts.state_history).toBe(7);
+      // CP-stm-091: the supersede journals all six retirement fields of the verified/ALWAYS_LOADED/0.8/inferred predecessor.
+      expect(afterInspection.rowCounts.state_history - beforeInspection.rowCounts.state_history).toBe(12);
       expect(afterInspection.rowCounts.write_audit_log - beforeInspection.rowCounts.write_audit_log).toBe(5);
       expect(afterInspection.rowCounts.state_lineage - beforeInspection.rowCounts.state_lineage).toBe(1);
       expect(afterInspection.rowCounts.sessions).toBe(beforeInspection.rowCounts.sessions);
@@ -3480,7 +3614,8 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
         [updateAction.expected_before.entry_id, 'tags'],
         [updateAction.expected_before.entry_id, 'subject_type'],
         [updateAction.expected_before.entry_id, 'subject_id'],
-        [supersedeAction.expected_before.entry_id, 'epistemic_status'],
+        ...(['epistemic_status', 'invalid_at', 'expired_at', 'injection_priority', 'confidence', 'confidence_source']
+          .map(field => [supersedeAction.expected_before.entry_id, field])),
         [superseded.new_entry_id, 'content'],
         [superseded.new_entry_id, 'tags'],
         [bootstrapped.entry_id, 'content'],
@@ -3781,15 +3916,155 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     }
   });
 
-  test('real committed-source CLI executes semantic packet in total order and source-integrated Full passes', async () => {
+  test('CP-stm-091 C7.3 precondition: a SUPERSEDE with a non-NULL expired_at or a wrong history count is refused at plan validation', async () => {
     const fixture = await createFixture();
+    const supersedeIndex = fixture.semanticPlan.actions.findIndex(action => action.disposition === 'SUPERSEDE');
+    expect(supersedeIndex).toBeGreaterThanOrEqual(0);
+    expect(() => finalizeSemanticPlan(structuredClone(fixture.semanticPlan))).not.toThrow();
+
+    const expired = structuredClone(fixture.semanticPlan);
+    const expiredAction = expired.actions[supersedeIndex] as Extract<SemanticAction, { disposition: 'SUPERSEDE' }>;
+    expiredAction.expected_before = { ...expiredAction.expected_before, expired_at: '2026-10-01 00:00:00' };
+    expect(() => finalizeSemanticPlan(expired)).toThrow('non-NULL expired_at');
+
+    const miscounted = structuredClone(fixture.semanticPlan);
+    const miscountedAction = miscounted.actions[supersedeIndex] as Extract<SemanticAction, { disposition: 'SUPERSEDE' }>;
+    miscountedAction.history_min_rows -= 1;
+    expect(() => finalizeSemanticPlan(miscounted)).toThrow('history_min_rows differs');
+  });
+
+  test('CP-stm-091 C7.6/T-C6 confusable negative: a current (v3) run is not classified historical', async () => {
+    const fixture = await createFixture();
+    const planSha = await prepareFixture(fixture);
+    // It proceeds to verification, which fails here because nothing was applied.
+    const error = await runAgentIdentityCli(parseAgentIdentityCliArgs([
+      'verify', '--plan', join(fixture.runDir, 'plan.json'), '--approve-plan-sha256', planSha,
+      '--stage', 'full', '--semantic-plan', fixture.semanticPlanPath, '--approve-semantic-plan-sha256', fixture.semanticPlanSha256,
+    ])).then(() => null, (caught: unknown) => caught);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).not.toMatch(/historical CP-060 contract/u);
+    expect(existsSync(join(fixture.runDir, 'verify', 'verify-full.json'))).toBe(false);
+  });
+
+  test('CP-stm-091 C7.6/T-C6 (audit I1): a complete v2 run prepared by the contract-v2 build is HISTORICAL_CONTRACT, and its bindings are still checked', async () => {
+    const fixture = await createFixture();
+    // CP-stm-104: the contract-v2 build (06dbba6) predates migration 17's state_history.write_id and checks the exact
+    // history column set, so its run is prepared on databases in the schema that build knew.
+    for (const project of fixture.projects) {
+      const db = new Database(project.dbPath, { readwrite: true });
+      try {
+        if (db.query<{ name: string }, []>('PRAGMA table_info(state_history)').all().some(c => c.name === 'write_id')) {
+          db.exec('ALTER TABLE state_history DROP COLUMN write_id');
+        }
+      } finally { db.close(); }
+    }
+    const v2Runtime = await createCleanCommittedRuntime(fixture, root => materializeCommitSource(root, CP060_CONTRACT_V2_COMMIT));
+    const v2Migration = v2Runtime.migration as unknown as {
+      AGENT_IDENTITY_SEMANTIC_PLAN_FORMAT_VERSION: number;
+      finalizeSemanticPlan(plan: unknown): { bytes: Uint8Array; markdownBytes: Uint8Array; sha256: string };
+      parseRehearsalReport(bytes: Uint8Array): unknown;
+    };
+    expect(v2Migration.AGENT_IDENTITY_SEMANTIC_PLAN_FORMAT_VERSION).toBe(2);
+    const v2Plan = v2Migration.finalizeSemanticPlan(contractV2SemanticPlan(fixture.semanticPlan));
+    writeFileSync(fixture.semanticPlanPath, v2Plan.bytes);
+    writeFileSync(join(fixture.root, 'approved-semantic-plan.md'), v2Plan.markdownBytes);
+    fixture.semanticPlanSha256 = v2Plan.sha256;
+    const prepared = await v2Runtime.cli.runAgentIdentityCli(prepareArgs(fixture), {
+      allowCandidateSourceForPrepare: true,
+      documentaryDeployedConfigRootForPrepare: fixture.deployedConfigRoot,
+      externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
+    });
+    expect(prepared.status).toBe('PASS');
+    const planSha = String((prepared.details as { plan_sha256: string }).plan_sha256);
+    const planPath = join(fixture.runDir, 'plan.json');
+    const runFile = (name: string) => join(fixture.runDir, ...name.split('/'));
+    const runJson = (name: string) => JSON.parse(readFileSync(runFile(name), 'utf8')) as { format_version: number; git_revision?: string };
+
+    // Every contract-versioned artifact is v2, and the rehearsal report's nested snapshots are the old shape: the
+    // contract-v2 parser accepts the report and the current parser rejects exactly the two v3 fields.
+    expect(runJson('semantic-plan.json').format_version).toBe(2);
+    expect(runJson('semantic-execution-input.json').format_version).toBe(2);
+    const runner = runJson('runner-source.json');
+    expect(runner.format_version).toBe(5);
+    expect(runner.git_revision).toMatch(/^[0-9a-f]{40}$/u);
+    const reportBytes = readFileSync(runFile('rehearsal/rehearsal-report.json'));
+    expect(() => v2Migration.parseRehearsalReport(reportBytes)).not.toThrow();
+    expect(() => parseRehearsalReport(reportBytes)).toThrow(/expired_at|confidence_source/u);
+
+    const historicalStop = /historical CP-060 contract/u;
+    const verifyDir = join(fixture.runDir, 'verify');
+    const listing = () => existsSync(verifyDir) ? readdirSync(verifyDir).sort() : [];
+    const listingBefore = listing();
+    const verifyArgs = (stage: 'full' | 'semantic', approvedPlanSha = planSha) => parseAgentIdentityCliArgs([
+      'verify', '--plan', planPath, '--approve-plan-sha256', approvedPlanSha,
+      '--stage', stage, '--semantic-plan', fixture.semanticPlanPath, '--approve-semantic-plan-sha256', fixture.semanticPlanSha256,
+    ]);
+    for (const stage of ['full', 'semantic'] as const) {
+      const result = await runAgentIdentityCli(verifyArgs(stage));
+      expect(result.status).toBe('HISTORICAL_CONTRACT');
+      expect(result.details).toMatchObject({
+        kind: 'historical_cp060_contract', semantic_plan_format_version: 2, current_format_version: 3,
+        recorded_git_revision: runner.git_revision,
+      });
+    }
+    expect(listing()).toEqual(listingBefore);
+    await expect(runAgentIdentityCli(parseAgentIdentityCliArgs([
+      'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
+      '--stage', 'structured', '--project', PROJECT_NAMES[0], '--live', '--fixture-test-only',
+    ]))).rejects.toThrow(historicalStop);
+    await expect(runAgentIdentityCli(parseAgentIdentityCliArgs([
+      'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
+      '--stage', 'semantic', '--semantic-plan', fixture.semanticPlanPath,
+      '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live', '--fixture-test-only',
+    ]))).rejects.toThrow(historicalStop);
+    await expect(runAgentIdentityCli(parseAgentIdentityCliArgs([
+      'rollback', '--plan', planPath, '--approve-plan-sha256', planSha,
+      '--project', PROJECT_NAMES[0], '--live', '--fixture-test-only',
+    ]))).rejects.toThrow(historicalStop);
+    await expect(executeCp060SemanticMigration({
+      runDir: fixture.runDir, approvedStructuredPlanSha256: planSha, approvedSemanticPlanSha256: fixture.semanticPlanSha256,
+    })).rejects.toThrow(historicalStop);
+
+    // Binding negatives: the stop is reached only after the bytes it classifies are bound to the approved digests.
+    const failsBeforeTheStop = async (attempt: Promise<unknown>, message: RegExp) => {
+      const error = await attempt.then(() => null, (caught: unknown) => caught);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toMatch(message);
+      expect((error as Error).message).not.toMatch(historicalStop);
+    };
+    await failsBeforeTheStop(runAgentIdentityCli(verifyArgs('full', '0'.repeat(64))), /plan bytes do not match the approved digest/u);
+    for (const [name, message] of [
+      ['rehearsal/rehearsal-report.json', /rehearsal PASS report does not bind/u],
+      ['semantic-plan.json', /run semantic plan differs from final plan binding/u],
+      ['semantic-execution-input.json', /run semantic packet differs from final plan binding/u],
+      ['runner-source.json', /run runner source differs from final plan binding/u],
+    ] as const) {
+      const original = readFileSync(runFile(name));
+      writeFileSync(runFile(name), Buffer.concat([original, Buffer.from(' ')]));
+      try {
+        await failsBeforeTheStop(runAgentIdentityCli(verifyArgs('full')), message);
+      } finally {
+        writeFileSync(runFile(name), original);
+      }
+    }
+    await failsBeforeTheStop(executeCp060SemanticMigration({
+      runDir: fixture.runDir, approvedStructuredPlanSha256: planSha, approvedSemanticPlanSha256: '0'.repeat(64),
+    }), /approved semantic plan bytes digest mismatch/u);
+    expect((await runAgentIdentityCli(verifyArgs('full'))).status).toBe('HISTORICAL_CONTRACT');
+  }, 180_000);
+
+  test('real committed-source CLI executes semantic packet in total order and source-integrated Full passes', () => runGuarded('real committed-source CLI', REAL_COMMITTED_SOURCE_CLI_BUDGET_MS, async guard => {
+    const fixture = await createFixture();
+    guard.check('fixture');
     authorizeBootstrapDecision(fixture);
     writeDocumentContractFixture(fixture);
     const runtime = await createCleanCommittedRuntime(fixture);
+    guard.check('runtime');
     const prepared = await runtime.cli.runAgentIdentityCli(prepareArgs(fixture), {
       documentaryDeployedConfigRootForPrepare: fixture.deployedConfigRoot,
       externalAuthorityForTest: TEST_EXTERNAL_AUTHORITY,
     });
+    guard.check('prepare');
     expect(prepared.status).toBe('PASS');
     const planSha = String((prepared.details as { plan_sha256: string }).plan_sha256);
     const planPath = join(fixture.runDir, 'plan.json');
@@ -3798,12 +4073,14 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
         'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
         '--stage', 'structured', '--project', project, '--live', '--fixture-test-only',
       ]));
+      guard.check(`apply structured ${project}`);
     }
     const applied = await runtime.cli.runAgentIdentityCli(runtime.cli.parseAgentIdentityCliArgs([
       'apply', '--plan', planPath, '--approve-plan-sha256', planSha,
       '--stage', 'semantic', '--semantic-plan', fixture.semanticPlanPath,
       '--approve-semantic-plan-sha256', fixture.semanticPlanSha256, '--live', '--fixture-test-only',
     ]));
+    guard.check('apply semantic');
     const semantic = applied.details as SemanticResults;
     expect(semantic.director_attribution).toEqual(EXPECTED_DIRECTOR_ATTRIBUTION);
     const runtimeVerifyAuthority = {
@@ -3885,6 +4162,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       '--stage', 'full', '--semantic-plan', fixture.semanticPlanPath,
       '--approve-semantic-plan-sha256', fixture.semanticPlanSha256,
     ]));
+    guard.check('verify full');
     expect(full.status).toBe('PASS');
     expect(existsSync(join(fixture.runDir, 'verify', 'verify-full.json'))).toBe(true);
     const fullArtifact = JSON.parse(readFileSync(join(fixture.runDir, 'verify', 'verify-full.json'), 'utf8')) as { format_version: number; status: string; checks: Record<string, boolean> };
@@ -3932,6 +4210,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
         ...fullInput,
         semanticResultsBytes: runtime.migration.serializeDeterministicJson(forgedResults),
       })).rejects.toThrow();
+      guard.check('forged results');
     }
     {
       const forgedPacket = JSON.parse(readFileSync(join(fixture.runDir, 'semantic-execution-input.json'), 'utf8')) as {
@@ -3942,9 +4221,13 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
         ...fullInput,
         semanticExecutionInputBytes: runtime.migration.serializeDeterministicJson(forgedPacket),
       })).rejects.toThrow();
+      guard.check('forged packet');
     }
+    // Each mutation block opens the project database before this call: stop before and after every verification.
     const rejectsFull = async (): Promise<void> => {
+      guard.check('before a mutation verification');
       await expect(runtime.migration.verifyCp060Full(fullInput)).rejects.toThrow();
+      guard.check('after a mutation verification');
     };
 
     {
@@ -4021,7 +4304,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       for (const name of readdirSync(attemptDirectory)) rmSync(join(attemptDirectory, name));
       for (const attempt of attempts) {
         const artifact = {
-          format_version: 2 as const,
+          format_version: 3 as const,
           migration_id: AGENT_IDENTITY_MIGRATION_ID,
           executor_kind: 'cp060-deterministic-migration-runner' as const,
           ...attempt,
@@ -4247,7 +4530,11 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
       restore.query("DELETE FROM project_meta WHERE key='ambient_extra_key'").run();
       restore.close();
     }
-  }, 60_000);
+    // CP-stm-106 G1: load hardening (state-model:1463 item 3). Nominal 43 s (control Full) against a 60 s limit;
+    // 82.5 s passing at 86-93% host CPU. A timeout here leaves the in-process CLI work running into later files
+    // (observed: broker/static failures and a 10-minute Full stall after it). The assertions are unchanged; the
+    // continuation guard above stops that work at its next await point if the budget is ever exceeded.
+  }), REAL_COMMITTED_SOURCE_CLI_BUDGET_MS);
 
   test('legacy stored-hash authority survives execution, recovery, strict verification, and Full without repair', async () => {
     const fixture = await createFixture({ legacyStoredHash: true });
@@ -4841,7 +5128,8 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     })).toThrow('must be a single-link fixture file');
     rmSync(hardLink);
     expect(planSha).toMatch(/^[0-9a-f]{64}$/u);
-  }, 20_000);
+    // CP-stm-106 G1: load hardening (state-model:1463 item 3): 8-10 s in the control Full, over 20 s at ~90% host CPU.
+  }, 60_000);
 
   test('Git authority is absolute/exact, pre-exec pinned, bounded, and prepare failures preserve immutable evidence', async () => {
     const digest = 'd'.repeat(64);

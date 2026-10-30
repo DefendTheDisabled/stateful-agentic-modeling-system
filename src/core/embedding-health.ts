@@ -77,6 +77,9 @@ import {
 } from '../types.js';
 import { recordAvailabilityTransition } from './embedding-operational-log.js';
 import { types as utilTypes } from 'node:util';
+import type { EmbeddingMode } from '../types.js';
+import type { loadGpuRecoverySnapshot } from '../embedding/broker/failure-record.js';
+import { GPU_RECOVERY_PUMP_FLOOR_MS, GPU_RECOVERY_PUMP_JITTER_MS } from '../embedding/broker/constants.js';
 
 /**
  * Rev 33 / V-25 - the closed carrier observation.
@@ -110,6 +113,7 @@ const VALID_UNAVAILABLE_REASONS = [
   'ownership_stall',
   'broker_unavailable',
   'broker_composition_refused',
+  'broker_cannot_start',
 ] as const satisfies readonly EmbeddingUnavailableReason[];
 
 type RuntimeUnavailableReason = (typeof VALID_UNAVAILABLE_REASONS)[number];
@@ -137,11 +141,12 @@ export type ToastSelector =
   | 'entered:replace_realm'
   | 'entered:may_self_clear'
   | 'entered:broker_may_recover'
+  | 'entered:operator_change'
   | 'escalated:replace_realm'
   | 'cleared:broker_may_recover';
 
 /**
- * The five frozen toast payloads (§6.14). No identifier is retained. The four
+ * The six frozen toast payloads (§6.14). No identifier is retained. The five
  * outage/escalation payloads last 16 seconds; the recovery payload lasts 8.
  * Asserted byte-identical by V-23.
  *
@@ -175,6 +180,21 @@ export const FROZEN_TOAST_PAYLOADS = Object.freeze({
     variant: 'warning',
     duration: 16000,
   } as const),
+  /**
+   * CP-stm-092 P7. The broker could not be built in this process at all
+   * (`broker_cannot_start`): unsupported platform or architecture, a provider
+   * setting with no tabled binding, model files absent, or unreadable
+   * dependency manifests. Cause-neutral, because the text must be true for all
+   * five; `sams_status` carries the cause. `replace_realm`'s "recovery is
+   * replacement of that process" would be false here: a restart with the same
+   * platform, installation and configuration changes nothing.
+   */
+  'entered:operator_change': Object.freeze({
+    title: 'SAMS: semantic embeddings unavailable',
+    message: 'SAMS could not start its separate embedding service in this OpenCode process, so semantic search is unavailable. Keyword/FTS retrieval remains available. Restarting alone will not change this: it needs a change of platform support, installation or configuration; sams_status shows the cause. Where SAMS supports it, "embedding_broker_enabled": false in sams.json runs the model inside each newly opened OpenCode window instead, without the service\'s crash isolation.',
+    variant: 'warning',
+    duration: 16000,
+  } as const),
   'escalated:replace_realm': Object.freeze({
     title: 'SAMS: embedding fault is now terminal',
     message: 'The stalled embedding operation previously reported in an affected OpenCode process for this project has been classified as a terminal fault. It will no longer clear on its own; recovery is replacement of that process. Keyword/FTS retrieval remains available.',
@@ -190,7 +210,7 @@ export const FROZEN_TOAST_PAYLOADS = Object.freeze({
 });
 
 /**
- * AUDIT FINDING MF-12 — the payload type is the UNION OF THE FIVE CONSTANTS,
+ * AUDIT FINDING MF-12 — the payload type is the UNION OF THE FROZEN CONSTANTS,
  * not a structural shape.
  *
  * This was previously an interface declaring `title: string; message: string`,
@@ -199,7 +219,7 @@ export const FROZEN_TOAST_PAYLOADS = Object.freeze({
  * carrying arbitrary strings, so the closed-adapter property §6.14 freezes was
  * declared but not implemented (§16.1 criterion 41).
  *
- * Derived from the constants so the five literal payloads are the only
+ * Derived from the constants so the frozen literal payloads are the only
  * inhabitants: arbitrary text no longer typechecks. The runtime membership
  * check below closes the same hole for untyped callers.
  */
@@ -208,7 +228,7 @@ export type FrozenToastPayload = (typeof FROZEN_TOAST_PAYLOADS)[ToastSelector];
 export type ToastAdapter = (payload: FrozenToastPayload) => void;
 
 /**
- * Runtime membership: the value must BE one of the five frozen constants, by
+ * Runtime membership: the value must BE one of the frozen constants, by
  * identity. Types alone cannot protect a boundary that untyped callers reach,
  * and §6.14 makes the adapter closed rather than merely well-typed.
  */
@@ -671,6 +691,8 @@ export function enterUnavailable(
   // The claim was taken above; dispatch happens here, before returning.
   dispatchToast(env, selector);
 
+  notifyAvailabilityObservers();
+
   return { transition, episodeEpoch, toastClaimed: true };
 }
 
@@ -720,6 +742,8 @@ export function clearUnavailable(token: number, generation: number): boolean {
     dispatchToast(env, 'cleared:broker_may_recover');
   }
 
+  notifyAvailabilityObservers();
+
   return true;
 }
 
@@ -763,4 +787,138 @@ export function getSemanticUnavailableInfo(): { reason: EmbeddingUnavailableReas
 export function resetEmbeddingHealthForTests(): void {
   if (process.env.SAMS_TEST_PROCESS !== '1') return;
   realm[HEALTH_SYMBOL] = createEnvelope();
+}
+
+// Observers do not change the frozen health carrier or its six notification payloads.
+const availabilityObservers = new Set<() => void>();
+export function onEmbeddingAvailabilityChange(observer: () => void): () => void {
+  availabilityObservers.add(observer);
+  return () => { availabilityObservers.delete(observer); };
+}
+function notifyAvailabilityObservers(): void {
+  for (const observer of availabilityObservers) queueMicrotask(() => {
+    if (!availabilityObservers.has(observer)) return;
+    try { observer(); } catch { /* an observer cannot break an accepted health transition */ }
+  });
+}
+
+type RecoverySchedule = Pick<ReturnType<typeof loadGpuRecoverySnapshot>,
+  'record' | 'pendingFailure' | 'needsReconciliation' | 'earliestRetryAtMs' | 'recordsUnusable' | 'state'>;
+export interface GpuRecoveryPumpOptions {
+  mode: EmbeddingMode;
+  readSchedule: () => RecoverySchedule;
+  eligibleWork: () => number;
+  resumeEmbeddingDrains: () => Promise<unknown>;
+  /** The provider's mirror owns this registration's token and clears it on a real vector. */
+  registerIncident: () => void;
+  available?: () => boolean;
+  now?: () => number;
+  random?: () => number;
+  setTimer?: (callback: () => void, delay: number) => unknown;
+  clearTimer?: (timer: unknown) => void;
+  subscribe?: (callback: () => void) => () => void;
+}
+
+/** One per window. Timers initiate ordinary work; only the elector may count/write a failure. */
+export class GpuRecoveryPump {
+  private timer: unknown = null;
+  private dueAt = 0;
+  private disposed = false;
+  private started = false;
+  private running: Promise<void> | null = null;
+  private registeredKey: string | null = null;
+  private readonly unsubscribe: () => void;
+  constructor(private readonly options: GpuRecoveryPumpOptions) {
+    this.unsubscribe = (options.subscribe ?? onEmbeddingAvailabilityChange)(() => this.refresh());
+  }
+  start(): void { if (!this.disposed) { this.started = true; this.refresh(); } }
+  private now(): number { return (this.options.now ?? Date.now)(); }
+  private available(): boolean { return (this.options.available ?? (() => getEmbeddingAvailability().available))(); }
+  private hasWork(): boolean {
+    // Shutdown/custody gates belong to the caller. A failed count must not escape a timer finally.
+    try { return this.options.eligibleWork() > 0; } catch { return false; }
+  }
+  private cancelTimer(): void {
+    if (this.timer !== null) {
+      (this.options.clearTimer ?? (timer => clearTimeout(timer as ReturnType<typeof setTimeout>)))(this.timer);
+      this.timer = null;
+    }
+    this.dueAt = 0;
+  }
+  private arm(at: number): void {
+    if (this.timer !== null && this.dueAt <= at) return;
+    this.cancelTimer(); this.dueAt = at;
+    const set = this.options.setTimer ?? ((callback, delay) => {
+      const timer = setTimeout(callback, delay); timer.unref?.(); return timer;
+    });
+    this.timer = set(() => {
+      this.timer = null; this.dueAt = 0;
+      if (this.disposed) return;
+      const active = this.fire().catch(() => { /* failed work is retried, never an unhandled timer rejection */ }).finally(() => {
+        if (this.running === active) this.running = null;
+        // Clear running BEFORE refresh, or the no-outside-event retry silently stops here.
+        if (!this.disposed) this.refresh(this.now() + GPU_RECOVERY_PUMP_FLOOR_MS);
+      });
+      this.running = active;
+    }, Math.max(0, at - this.now()));
+  }
+  /** Called after an outage, pending work change, startup or successful-vector transition. */
+  refresh(minimumAt = 0): void {
+    if (!this.started || this.disposed || this.options.mode !== 'gpu') { this.cancelTimer(); return; }
+    let schedule: RecoverySchedule;
+    try { schedule = this.options.readSchedule(); } catch {
+      // An unreadable record never becomes permission to elect. Re-read later without a model load.
+      this.cancelTimer();
+      if (!this.available() && this.hasWork()) this.arm(this.now() + GPU_RECOVERY_PUMP_FLOOR_MS);
+      return;
+    }
+    if (schedule.recordsUnusable) {
+      this.cancelTimer();
+      if (this.hasWork()) this.arm(Math.max(minimumAt, this.now() + GPU_RECOVERY_PUMP_FLOOR_MS));
+      return;
+    }
+    const record = schedule.record;
+    const pending = schedule.pendingFailure;
+    const sameBootIncident = schedule.state === 'recovering' || schedule.state === 'needs_attention';
+    const incident = sameBootIncident || schedule.needsReconciliation;
+    const key = pending ? `pending:${pending.generation}:${pending.markedAtMs}`
+      : record ? `${record.incidentStartedAtMs}:${record.countedGeneration}` : null;
+    // Even a window without pending work must know an incident at start. No independent health flag.
+    // A pre-boot marker needs reconciliation now, not a newly invented historical outage.
+    if (sameBootIncident && key !== null && key !== this.registeredKey) {
+      try { this.options.registerIncident(); this.registeredKey = key; }
+      catch {
+        // A provider adapter failure is not an accepted availability episode. Retry registration
+        // later, without escaping a timer's finally or authorizing an embedding attempt now.
+        this.cancelTimer();
+        if (this.hasWork()) this.arm(Math.max(minimumAt, this.now() + GPU_RECOVERY_PUMP_FLOOR_MS));
+        return;
+      }
+    }
+    if (!this.hasWork() || this.available() && !schedule.needsReconciliation) { this.cancelTimer(); return; }
+    if (this.running) return;
+    if (!incident) {
+      // A failure notification can precede the marker's atomic replace, or its record can
+      // be invalid/absent. A later ordinary call lets the elector reconcile it under lock.
+      this.arm(Math.max(minimumAt, this.now() + GPU_RECOVERY_PUMP_FLOOR_MS));
+      return;
+    }
+    const jitter = Math.floor(Math.max(0, Math.min(1, (this.options.random ?? Math.random)())) * GPU_RECOVERY_PUMP_JITTER_MS);
+    this.arm(Math.max(this.now(), minimumAt, schedule.earliestRetryAtMs) + jitter);
+  }
+  private async fire(): Promise<void> {
+    if (this.disposed || !this.hasWork()) return;
+    let schedule: RecoverySchedule;
+    try { schedule = this.options.readSchedule(); } catch { return; }
+    if (schedule.recordsUnusable || this.available() && !schedule.needsReconciliation
+      || this.now() < schedule.earliestRetryAtMs) {
+      // Do not let a stale timer bypass another window's newly advanced deadline.
+      return;
+    }
+    await this.options.resumeEmbeddingDrains();
+  }
+  get armed(): boolean { return this.timer !== null; }
+  get nextFireAtMs(): number | null { return this.timer === null ? null : this.dueAt; }
+  async whenIdle(): Promise<void> { if (this.running) await this.running; }
+  dispose(): void { this.disposed = true; this.cancelTimer(); this.unsubscribe(); }
 }

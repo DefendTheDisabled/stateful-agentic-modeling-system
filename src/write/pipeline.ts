@@ -10,13 +10,15 @@
  */
 
 import { Database } from 'bun:sqlite';
-import type { WriteInput, WriteOutput, EmbeddingProvider, SessionContext, EntryType, InjectionPriority, ExecutionBinding } from '../types.js';
+import type { WriteInput, WriteOutput, EmbeddingProvider, SessionContext, EntryType, InjectionPriority, AttributedEmbedding, WriteEmbeddingNote, SemanticUnavailableInfo } from '../types.js';
 import { ENTRY_TYPES, assertActiveEntryType } from '../types.js';
-import { recordVectorAttribution } from '../core/schema.js';
+import { storeVector, spaceFromAttribution, meaningUsable, VECTOR_REASON_PHRASES, type StoreResult } from '../embedding/vector-space.js';
+import { getSemanticUnavailableInfo } from '../core/embedding-health.js';
+import { loadGpuRecoverySnapshot } from '../embedding/broker/failure-record.js';
+import { recordQueryEmbeddingMiss } from '../core/embedding-operational-log.js';
 import { embedDocumentAttributed } from './embedding.js';
 import {
   DEFAULT_CONFIDENCE,
-  STORAGE_STRENGTH_CAP,
   CONFIDENCE_REINFORCE_RATE,
   COMPACT_SUMMARY_PASSTHROUGH_TOKENS,
   COMPACT_SUMMARY_MAX_CHARS,
@@ -30,6 +32,7 @@ import { porterStem } from '../utils/porter.js';
 import { samsDebug } from '../core/debug.js';
 import { readSessionCounter } from '../core/session-clock.js';
 import { maintainWrittenCoverage } from './search-coverage-maintenance.js';
+import { readJournalImage, journalTimestamp, journalImageChanges, stampWriteId } from './history.js';
 
 interface WritePipelineOptions {
   /** System-generated only after writeEntry has resolved a genuine target route. */
@@ -39,14 +42,17 @@ interface WritePipelineOptions {
     sourceSessionIndex: number | null;
     isForeignProject: boolean;
   };
+  /**
+   * CP-stm-091 C11: library migrations only; no tool or bridge passes it. The entry and its creation
+   * history row carry this actor category from the creating transaction (bootstrap's 'system').
+   */
+  actorType?: 'system';
 }
 
 /**
- * CP-stm-080 Part C: withdraw the 'complete' status a NEW entry was inserted with when its
- * vector INSERT then failed (vec0 unavailable on this connection, or vec0 rejected the row).
- * The entry has no vector, so it is queued for the ordinary backfill — the same retry path a
- * failed embedding takes. Call from the INSERT's catch, inside the writer's open transaction;
- * `embedding_status` is in no trigger's column list, so this changes nothing else.
+ * Legacy writer compatibility: withdraw a false complete status after a vector INSERT
+ * failed. CP106 writers instead insert pending and use storeVector. A status write also
+ * invalidates provenance, including when an older writer calls this helper.
  */
 export function markVectorWriteFailedPending(db: Database, id: number, entryId: string, err: unknown): void {
   db.run(`UPDATE state_entries SET embedding_status = 'pending' WHERE id = ?`, [id]);
@@ -54,6 +60,69 @@ export function markVectorWriteFailedPending(db: Database, id: number, entryId: 
     entryId,
     error: err instanceof Error ? err.message : String(err),
   });
+}
+
+/** This describes a saved pending row, never an AUDN non-write or a later owner's row. */
+export function pendingEmbeddingNote(
+  db: Database,
+  provider: EmbeddingProvider | null,
+  result?: StoreResult,
+  produced?: AttributedEmbedding,
+): WriteEmbeddingNote | undefined {
+  if (result?.stored || (result && (result.reason === 'source_changed' || result.reason === 'row_gone'))) return undefined;
+  // CP-stm-106 G1 R-2: a caller that supplies no producer asked for no vector (CP-060's semantic executor,
+  // provider-less migrations). Its row stays pending for the drains exactly as before CP-106, and its result keeps
+  // the pre-CP-106 key set that CP-060's post-execution verifier pins. The 2.3.1 note reports why a REQUESTED
+  // vector was not stored (outage, refusal, unavailable producer); with no producer there is nothing to report.
+  if (!provider) return undefined;
+  try { return buildPendingEmbeddingNote(db, provider, result, produced); }
+  catch {
+    // Optional diagnostics cannot turn an embedding refusal into a failed primary write.
+    return { status: 'pending', reason: 'embedding_unavailable',
+      note: 'no vector was stored; the saved entry remains queued; embedding diagnostics are unavailable; no rewrite needed' };
+  }
+}
+
+function buildPendingEmbeddingNote(
+  db: Database, provider: EmbeddingProvider | null, result?: Exclude<StoreResult, { stored: true }>, produced?: AttributedEmbedding,
+): WriteEmbeddingNote {
+  if (provider?.embeddingModeConflict) return {
+    status: 'pending', reason: 'mode_conflict',
+    note: "no vector was stored; close the windows running the other embedding mode, then retry embedding; the saved entry needs no rewrite",
+  };
+  if (result && result.reason === 'space_mismatch') {
+    const space = spaceFromAttribution(produced?.attribution, provider?.dimensions, provider?.modelId);
+    const reason = meaningUsable(db, 'vec_state_entries', space).reason === 'model_files_differ'
+      ? 'model_files_differ' : 'space_mismatch';
+    return { status: 'pending', reason,
+      note: `the vector waits until this project's vectors can be re-made in this computer's space; ${VECTOR_REASON_PHRASES[reason]}; the user decides configuration or re-making` };
+  }
+  if (result && (result.reason === 'unknown_binding' || result.reason === 'binding_not_admitted')) return {
+    status: 'pending', reason: 'binding_not_admitted', detail: result.reason,
+    note: 'the vector waits for configuration that supplies attribution on a binding admitted for this mode; operator: correct the configuration',
+  };
+  const unavailable = getSemanticUnavailableInfo();
+  if ((provider?.embeddingMode ?? 'gpu') === 'gpu' && provider?.brokerRuntimeDirectory) {
+    const recovery = loadGpuRecoverySnapshot(provider.brokerRuntimeDirectory);
+    if (recovery.state === 'recovering' || recovery.state === 'needs_attention') return {
+      status: 'pending', reason: recovery.state === 'needs_attention' ? 'gpu_needs_attention' : 'gpu_recovering',
+      note: 'the vector is made automatically when the GPU returns; no retry or rewrite needed; '
+        + (recovery.state === 'needs_attention' ? 'lead agent: see setup action in sams_status' : 'retries by itself'),
+    };
+  }
+  if (produced?.miss) return {
+    status: 'pending', reason: 'query_embedding_missed', detail: produced.miss,
+    note: `${VECTOR_REASON_PHRASES.query_embedding_missed}; the saved entry is queued for automatic embedding; no retry or rewrite needed`,
+  };
+  return {
+    status: 'pending', reason: result && !result.stored && result.reason === 'invalid_vector' ? 'invalid_vector'
+      : result && !result.stored && result.reason === 'vector_write_failed' ? 'vector_write_failed' : 'embedding_unavailable',
+    ...(result && !result.stored && (result.reason === 'invalid_vector' || result.reason === 'vector_write_failed')
+      ? { detail: result.reason } : {}),
+    note: unavailable?.reason === 'terminal_device_loss' || unavailable?.reason === 'ownership_stall'
+      ? 'no vector was stored; the saved entry remains queued; operator: replace the affected process to resume embedding; no rewrite needed'
+      : 'no vector was stored; the saved entry is queued for automatic embedding; no retry or rewrite needed',
+  };
 }
 
 
@@ -127,7 +196,7 @@ export async function processWritePipeline(
   // Actor attribution: on_behalf_of_* → logical attribution (§4.1)
   // The supplied framework role is never stored as a role: every role vocabulary,
   // ACF or otherwise, normalizes to actor category 'agent' (Decision 45, HM-01-010).
-  const actorType = 'agent';
+  const actorType = options?.actorType ?? 'agent';
   const actorId = input.on_behalf_of_actor_id ?? sessionContext?.agent_name ?? 'unknown';
   const directorSessionId = input.on_behalf_of_session_id ?? sessionContext?.session_id ?? null;
   const executorSessionId = sessionContext?.session_id ?? null;
@@ -169,31 +238,46 @@ export async function processWritePipeline(
   }
 
   // ─── Step 9: Generate embedding (BEFORE transaction!) ─────────
-  let embedding: Float32Array | null = null;
-  // CP-063 §13.1a (I): the binding travels WITH the vector from the one call that produced
-  // it. Sampling the provider afterwards would report the CURRENT connection, which a GPU→CPU
-  // latch can have moved since — that is precisely the attribution error the design forbids.
-  let embeddingBinding: ExecutionBinding | null = null;
+  const knownUnavailability = (): SemanticUnavailableInfo | undefined => getSemanticUnavailableInfo()
+    ?? (embeddingProvider?.startRefusal ? { reason: 'broker_cannot_start', scope: 'local_project' }
+      : embeddingProvider?.localUnavailable ? { reason: embeddingProvider.localUnavailable.reason, scope: 'local_project' }
+        : embeddingProvider?.startup_detail ? { reason: 'broker_unavailable', scope: 'local_project' } : undefined);
+  const meaningUnavailableAtCallStart = knownUnavailability();
+  const embeddingCallStarted = performance.now();
+  // Attribution and any miss belong to this document call, never a later connection.
+  let produced: AttributedEmbedding = { vector: null, binding: null, attribution: null };
   if (embeddingProvider) {
-    const attributed = await embedDocumentAttributed(embeddingProvider, input.content);
-    embedding = attributed.vector;
-    embeddingBinding = attributed.binding;
+    produced = await embedDocumentAttributed(embeddingProvider, input.content);
   }
+  const embedding = produced.vector;
 
   // ─── Step 10: AUDN similarity check (§4.3) ───────────────────
   const audnDecision = checkAUDN(db, input.content, contentHash, embedding, {
     skipAudn: input.skip_audn,
     type: input.type,
     section,
+    vectorSpace: spaceFromAttribution(produced.attribution, embeddingProvider?.dimensions, embeddingProvider?.modelId),
+    mode: embeddingProvider?.embeddingMode ?? 'gpu',
   });
+  const semanticUnavailable = knownUnavailability() ?? meaningUnavailableAtCallStart;
+  const duplicateNotes = {
+    ...(audnDecision.duplicate_check ? { duplicate_check: audnDecision.duplicate_check } : {}),
+    ...(audnDecision.duplicate_check && semanticUnavailable ? { semantic_unavailable: semanticUnavailable } : {}),
+    ...(audnDecision.duplicate_check && produced.miss && !meaningUnavailableAtCallStart ? {
+      meaning_skipped: { reason: 'query_embedding_missed' as const, detail: produced.miss },
+    } : {}),
+  };
+  if (audnDecision.duplicate_check && produced.miss && !meaningUnavailableAtCallStart) {
+    recordQueryEmbeddingMiss('audn', produced.miss, performance.now() - embeddingCallStarted);
+  }
 
   // ─── Step 11: Handle AUDN decision ───────────────────────────
   if (audnDecision.action === 'REINFORCE') {
     samsDebug.info('write', 'Write pipeline result', { action: 'REINFORCE', entryId: audnDecision.matchedEntryEntryId, type: input.type, title: (title ?? '').substring(0, 60) });
-    return reinforceEntry(db, audnDecision.matchedEntryId!, audnDecision.matchedEntryEntryId!,
+    return { ...reinforceEntry(db, audnDecision.matchedEntryId!, audnDecision.matchedEntryEntryId!,
       audnDecision.matchedEntryTitle, audnDecision.matchedEntryVersion!,
       audnDecision.similarity ?? 1.0, audnDecision.reason,
-      actorType, actorId, directorSessionId, sessionContext);
+      actorType, actorId, directorSessionId, sessionContext), ...duplicateNotes };
   }
 
   if (audnDecision.action === 'MERGE_SUGGESTED') {
@@ -207,6 +291,7 @@ export async function processWritePipeline(
     return {
       entry_id: '', // No entry created
       action: 'MERGE_SUGGESTED',
+      ...duplicateNotes,
       similar_entries: audnDecision.similar_entries,
       similar_entry: {
         entry_id: audnDecision.matchedEntryEntryId!,
@@ -219,7 +304,7 @@ export async function processWritePipeline(
 
   // ─── Step 12-14: CREATE new entry in transaction ──────────────
   // Determine embedding_status for the new entry
-  const embeddingStatus = embedding ? 'complete' : 'pending';
+  const embeddingStatus = 'pending';
 
   // Build metadata JSON
   const metadata: Record<string, any> = {
@@ -341,12 +426,14 @@ export async function processWritePipeline(
     }
     const newId = idRow.id;
 
-    // INSERT state_history record (action='WRITE')
-    db.run(
-      `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, new_value, actor_type, actor_id, session_id)
-       VALUES (?, 'WRITE', 1, 'content', ?, ?, ?, ?)`,
-      [newId, input.content, actorType, actorId, directorSessionId]
+    // INSERT state_history record (action='WRITE'); CP-stm-091 C1: its time is read after the INSERT.
+    const creationRow = db.run(
+      `INSERT INTO state_history (state_entry_id, action, sequence_number, field_changed, new_value, actor_type, actor_id, session_id, created_at)
+       VALUES (?, 'WRITE', 1, 'content', ?, ?, ?, ?, ?)`,
+      [newId, input.content, actorType, actorId, directorSessionId, journalTimestamp(db)]
     );
+    // CP-stm-104: the creation row is its own write.
+    stampWriteId(db, [creationRow.lastInsertRowid]);
 
     if (sourceId !== null) {
       db.run(
@@ -361,23 +448,18 @@ export async function processWritePipeline(
       null, 'New entry created via sams_write pipeline',
       actorType, actorId, directorSessionId);
 
-    // INSERT embedding into vec_state_entries (if available)
-    if (embedding) {
-      try {
-        db.run(
-          `INSERT INTO vec_state_entries (rowid, content_embedding) VALUES (?, ?)`,
-          [newId, embedding]
-        );
-        // CP-063 §13.1a (I): scalar path. Inside the same try as the vector insert, so a
-        // database without vec0 records no attribution either — attribution describes a
-        // vector, and there is no vector here to describe.
-        recordVectorAttribution(db, 'vec_state_entries', newId, embeddingBinding, 'scalar');
-      } catch (err) {
-        // vec0 may not be available, or vec0 rejected the INSERT — proceed without a vector,
-        // but not claiming one (CP-stm-080 Part C).
-        markVectorWriteFailedPending(db, newId, entryId, err);
-      }
+    const stored = embedding ? storeVector(db, {
+      table: 'vec_state_entries', rowid: newId, sourceText: input.content, vector: embedding,
+      attribution: produced.attribution, path: 'scalar', mode: embeddingProvider?.embeddingMode ?? 'gpu',
+      dimensions: embeddingProvider?.dimensions, modelId: embeddingProvider?.modelId,
+    }) : undefined;
+    if (stored && !stored.stored && stored.reason !== 'source_changed' && stored.reason !== 'row_gone') {
+      db.run("UPDATE state_entries SET embedding_status='pending' WHERE id=?", [newId]);
     }
+    // New rows already are pending. A caller's complete write after this store would
+    // trigger-delete its freshly installed provenance.
+    const embeddingNote = pendingEmbeddingNote(db, embeddingProvider, stored,
+      meaningUnavailableAtCallStart ? { ...produced, miss: undefined } : produced);
 
     // CP-stm-087 S02: this statement's own new row joins the word-coverage store (savepoint-isolated;
     // the source row and its pending marker commit even if this derived step fails).
@@ -396,6 +478,8 @@ export async function processWritePipeline(
       similar_entry: null,
       compact_summary_status: summary.status,
       warnings: summary.warnings,
+      ...(embeddingNote ? { embedding: embeddingNote } : {}),
+      ...duplicateNotes,
     };
   } catch (err) {
     db.exec('ROLLBACK');
@@ -404,7 +488,7 @@ export async function processWritePipeline(
 }
 
 /**
- * Handle REINFORCE: update existing entry's counters (§4.2 Step 11).
+ * Handle REINFORCE: update existing entry's times_derived and confidence (§4.2 Step 11).
  */
 function reinforceEntry(
   db: Database,
@@ -421,20 +505,26 @@ function reinforceEntry(
 ): WriteOutput {
   db.exec('BEGIN IMMEDIATE');
   try {
-    // Update existing entry: times_derived +1, storage_strength +0.1 (cap 5.0),
-    // access_count +1, last_accessed_at = now
-    // Also apply confidence REINFORCE: new = old + (1-old) × 0.15
+    // Update existing entry: times_derived +1 and confidence REINFORCE: new = old + (1-old) × 0.15
+    // (confidence is a live search input). CP-stm-090 A-W1/B-L1: storage_strength, access_count and
+    // last_accessed_at are no longer changed.
+    // CP-stm-091 C4: confidence and confidence_source changes are journaled (times_derived is a counter, not journaled).
+    const before = readJournalImage(db, matchedId);
     db.run(
       `UPDATE state_entries
        SET times_derived = times_derived + 1,
-           storage_strength = MIN(storage_strength + 0.1, ?),
-           access_count = access_count + 1,
-           last_accessed_at = datetime('now'),
            confidence = confidence + (1.0 - confidence) * ?,
            confidence_source = 'bayesian'
        WHERE id = ?`,
-      [STORAGE_STRENGTH_CAP, CONFIDENCE_REINFORCE_RATE, matchedId]
+      [CONFIDENCE_REINFORCE_RATE, matchedId]
     );
+    const after = readJournalImage(db, matchedId);
+    if (before && after) {
+      journalImageChanges(db, {
+        stateEntryId: matchedId, before, after, at: journalTimestamp(db),
+        reason, actorType, actorId, sessionId,
+      });
+    }
 
     // Log REINFORCE in write_audit_log
     logAudit(db, 'REINFORCE', matchedId, null, null,

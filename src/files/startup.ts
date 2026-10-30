@@ -58,6 +58,8 @@ export interface FileIndexStartupDeps {
   runOwned?: OwnedRun;
   embeddingLifetime?: import('../host/v2/settlement.js').EmbeddingLifetime;
   schedule?: (kind: string, delay: number, work: () => void | Promise<unknown>) => unknown;
+  /** CP-stm-106: plugin recovery owns continuation when supplied; no parallel startup drain. */
+  onPendingEmbeddings?: () => void | Promise<unknown>;
 }
 
 const defaultYield = (): Promise<void> => new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -125,6 +127,7 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps): Promise<F
       vecAvailable: deps.vecAvailable,           // CP-049 C-05 — gate the embed drain
       runOwned: deps.runOwned,
       embeddingLifetime: deps.embeddingLifetime,
+      signal,
     });
 
     // Remove deleted files from manifest (stale rows from offline deletions)
@@ -178,8 +181,18 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps): Promise<F
       const lifetime = owned ? deps.embeddingLifetime : undefined;
       const schedule = deps.schedule ?? ((_kind: string, delay: number, work: () => void | Promise<unknown>) =>
         setTimeout(() => { void work(); }, delay));
-      schedule('file-backfill', deps.backfillDelayMs ?? 500,
-        () => runStartupFileBackfill(db, backfillEmbed, signal, owned, lifetime));
+      schedule('file-backfill', deps.backfillDelayMs ?? 500, () => {
+        if (signal.aborted) return;
+        if (deps.onPendingEmbeddings) {
+          const task = Promise.resolve(deps.onPendingEmbeddings()).catch(error => {
+            if (!signal.aborted) samsDebug.warn('files', 'Pending embedding continuation failed', { error: String(error) });
+          });
+          if (owned) return task;
+        } else {
+          const task = runStartupFileBackfill(db, backfillEmbed, signal, owned, lifetime);
+          if (owned) return task;
+        }
+      });
     }
     return 'completed';
   } catch (err) {
@@ -215,7 +228,7 @@ async function runStartupFileBackfill(db: Database, embed: EmbeddingProvider, si
     // Process in batches until no more pending or cap reached
     while (batchCount < MAX_BATCHES) {
       if (signal.aborted) return;
-      const embedded = await backfillFileEmbeddings(db, embed, BATCH_SIZE, lifetime);
+      const embedded = await backfillFileEmbeddings(db, embed, BATCH_SIZE, { signal, ...(lifetime?.claim ? { claim: lifetime.claim } : {}) });
       if (signal.aborted) return;
 
       if (embedded === 0) {

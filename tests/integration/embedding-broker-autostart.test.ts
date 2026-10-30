@@ -39,7 +39,7 @@
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { createServer, connect, type Server, type Socket } from 'node:net';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -116,7 +116,8 @@ afterAll(async () => {
 
 function freshDir(name: string): string {
   const dir = join(root, name);
-  mkdirSync(dir, { recursive: true });
+  // CP-stm-093 §3.2: fake generations still use the real private-record writer.
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   return dir;
 }
 
@@ -270,6 +271,7 @@ function rig(
     autoStart?: boolean;
     beforeConnect?: (attempt: number) => void;
     repair?: (trigger: DiscoveryResult) => Promise<RepairOutcome>;
+    connectErrorCode?: 'EAGAIN' | 'EWOULDBLOCK' | 'ENOSYS' | 'ECONNREFUSED' | 'ENOENT';
   } = {},
 ): Rig {
   const events: AvailabilityUpdate[] = [];
@@ -281,11 +283,17 @@ function rig(
   let connects = 0;
 
   const client = new BrokerClient(
-    { runtimeDirectory: dir, expectedProfile: PROFILE, handshakeTimeoutMs: 2_000 },
+    { runtimeDirectory: dir, expectedProfile: PROFILE, embeddingMode: 'cpu_only', handshakeTimeoutMs: 2_000 },
     {
       connect: (endpoint) => new Promise((resolve, reject) => {
         connects += 1;
         options.beforeConnect?.(connects);
+        if (options.connectErrorCode) {
+          reject(Object.assign(new Error('test-only typed connect refusal'), {
+            code: options.connectErrorCode, syscall: 'connect', errno: ({ EAGAIN: -11, EWOULDBLOCK: -11, ENOSYS: -38, ECONNREFUSED: -111, ENOENT: -2 })[options.connectErrorCode],
+          }));
+          return;
+        }
         const socket = connect(endpoint);
         openSockets.push(socket);
         socket.once('connect', () => { resolve(socket as never); });
@@ -595,9 +603,9 @@ describe('CP-063 §4.3 — composition element (e): the client elects', () => {
   /**
    * §4.11.5 fails closed, so a corrupt record is not a cold start and must not elect.
    *
-   * A torn pair — one record present, the other absent — reaches discovery as `malformed`,
-   * which `shouldAutoStart` deliberately excludes. Electing here would paper over exactly the
-   * state §4.11.5 wrote its fail-closed rule for.
+   * Malformed content remains excluded. CP-stm-093 adds a Linux-only route for
+   * one valid/one absent record, through the existing lease-held model-owner
+   * re-probe and counter validation. Windows keeps its original torn-pair refusal.
    */
   /**
    * **The gap a surviving mutation found.** Widening `shouldAutoStart` to include
@@ -762,18 +770,41 @@ describe('CP-063 §4.3 — composition element (e): the client elects', () => {
     expect(r.connects()).toBe(1);
   });
 
-  test('records_unusable does not trigger an election', async () => {
-    const dir = freshDir('torn-pair');
-    // Endpoint without token: §4.3's half-rotated state.
-    writeEndpoint(dir, freshEndpointName(dir));
+  for (const shape of ['token-only', 'endpoint-only'] as const) test(`structurally torn ${shape} enters guarded election on Linux only`, async () => {
+    const dir = freshDir(`torn-${shape}`);
+    if (shape === 'token-only') writeToken(dir, generateToken());
+    else writeEndpoint(dir, freshEndpointName(dir));
+    const r = rig(dir, async () => ({ status: 'blocked', reason: 'liveness_unanswerable' }));
+    expect(await r.client.embed(QUERY)).toEqual([null]);
+    expect(r.elections.length).toBe(process.platform === 'linux' ? 1 : 0);
+    expect(r.events.map(e => e.reason)).toEqual([process.platform === 'linux' ? 'unavailable' : 'unreachable']);
+    expect(r.connects()).toBe(0);
+  });
 
-    const r = rig(dir, async () => ({ status: 'started', endpoint: 'unused' }));
-
-    const out = await r.client.embed(QUERY);
-
-    expect(out).toEqual([null]);
+  for (const malformed of ['token', 'endpoint', 'both'] as const) test(`malformed ${malformed} content never enters auto-election`, async () => {
+    const dir = freshDir(`malformed-${malformed}`);
+    if (malformed !== 'endpoint') writeFileSync(join(dir, TOKEN_FILE), '{"schema":"wrong"}', { mode: 0o600 });
+    if (malformed !== 'token') writeFileSync(join(dir, ENDPOINT_FILE), '{"schema":"wrong"}', { mode: 0o600 });
+    const r = rig(dir, async () => ({ status: 'started', endpoint: 'must-not-start' }));
+    expect(await r.client.embed(QUERY)).toEqual([null]);
     expect(r.elections).toEqual([]);
-    expect(r.events.map((e) => e.reason)).toEqual(['unreachable']);
+    expect(r.events.map(e => e.reason)).toEqual(['unreachable']);
+  });
+
+  for (const code of ['EAGAIN', 'EWOULDBLOCK', 'ENOSYS', 'ECONNREFUSED', 'ENOENT'] as const) test(`typed connect ${code} preserves Linux backlog non-observation versus repairable refusal`, async () => {
+    const dir = freshDir(`typed-connect-${code}`);
+    publishGeneration(dir);
+    const r = rig(dir, async () => ({ status: 'started', endpoint: 'must-not-elect' }),
+      { startWaitMs: 60, startPollMs: 10 }, { connectErrorCode: code,
+        repair: async () => ({ status: 'not_repaired', reason: 'test-observed-refusal' }) });
+    expect(await r.client.embed(QUERY)).toEqual([null]);
+    expect(r.connects()).toBeGreaterThan(0);
+    expect(r.elections).toEqual([]);
+    const backlog = process.platform === 'linux' && (code === 'EAGAIN' || code === 'EWOULDBLOCK' || code === 'ENOSYS');
+    expect(r.repairs.length).toBe(backlog ? 0 : 1);
+    if (!backlog) expect(r.repairs[0].status).toBe('endpoint_unreachable');
+    if (process.platform === 'linux' && code === 'ENOSYS') expect(r.client.startup_detail).toMatchObject({
+      cause: 'linux_kernel_capability_unavailable', retryable: true, source: 'this_provider' });
   });
 });
 

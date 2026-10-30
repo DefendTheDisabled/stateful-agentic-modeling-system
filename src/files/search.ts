@@ -5,12 +5,15 @@
  * Shared queries are connection-owned so closing a per-call remote lease finalizes them.
  */
 import { Database } from 'bun:sqlite';
-import type { FileSearchParams, FileSearchOutput, FileSearchResult, EmbeddingProvider, FileCategory, WriteAuthority } from '../types.js';
+import type { FileSearchParams, FileSearchOutput, FileSearchResult, EmbeddingProvider, FileCategory, WriteAuthority, MeaningSkipped } from '../types.js';
 import { FILE_SEARCH_MAX_RESULTS, FILE_SEARCH_RRF_K, FILE_SEARCH_VEC_K, FILE_FTS5_WEIGHTS, OVERFETCH_MULTIPLIER, VEC0_MAX_K } from '../constants.js';
 import type { SamsConfig } from '../plugin/config.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
 import { samsDebug } from '../core/debug.js';
-import { resolveSearchScope, searchScopeMode, searchSources, searchProjectFailure, openSearchProject, searchVectorTableUsable } from '../core/search-scope.js';
+import { resolveSearchScope, searchScopeMode, searchSources, searchProjectFailure, openSearchProject, searchMeaningVerdict } from '../core/search-scope.js';
+import { withSearchReadSnapshot } from '../read/search-experiment.js';
+import { eligibleCutSql, type VectorSpace } from '../embedding/vector-space.js';
+import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
 import type { SearchHomeContext, SearchProject, SearchScope, SearchListOutcomes } from '../core/search-scope.js';
 export type { SearchHomeContext } from '../core/search-scope.js';
 
@@ -58,11 +61,13 @@ function homeContext(home: SearchHomeContext | string): SearchHomeContext {
 }
 
 /** One producer coordinate for both async scope paths; the caller's frozen provider class is passed unchanged. */
-function embedFileQuery(embeddingProvider: EmbeddingProvider, query: string): Promise<Float32Array | null> {
-  return embeddingProvider.embedQuery(query);
+function embedFileQuery(embeddingProvider: EmbeddingProvider, query: string): Promise<QueryVectorResult> {
+  return queryVector(embeddingProvider, query, 'file_search');
 }
 
 export interface FileProjectSearchOptions {
+  querySpace?: VectorSpace | null;
+  vecLoaded?: boolean;
   outcomes?: SearchListOutcomes<FileList>;
   /** Async dispatch already ran the same filter check before query inference. */
   filterAlreadyChecked?: boolean;
@@ -71,6 +76,12 @@ export interface FileProjectSearchOptions {
 /** Acceptance seam: one supplied database, optional precomputed vector, no inference or dispatch. */
 export function searchFileProject(
   db: Database, params: FileSearchParams, projectId: string, queryEmbedding: Float32Array | null = null,
+  config?: SamsConfig, options?: FileProjectSearchOptions,
+): FileSearchOutput {
+  return withSearchReadSnapshot(db, () => searchFileProjectSnapshot(db, params, projectId, queryEmbedding, config, options));
+}
+function searchFileProjectSnapshot(
+  db: Database, params: FileSearchParams, projectId: string, queryEmbedding: Float32Array | null,
   config?: SamsConfig, options?: FileProjectSearchOptions,
 ): FileSearchOutput {
   const sanitizedQuery = sanitizeFTS5Query(params.query);
@@ -103,31 +114,40 @@ export function searchFileProject(
     options.outcomes.set('keyword', false);
   }
   let vecResults: VecRow[] = [];
+  let meaningSkipped: MeaningSkipped | undefined;
+  if (queryEmbedding) {
+    const verdict = searchMeaningVerdict(db, 'vec_project_files', options?.querySpace ?? null, queryEmbedding.length, options?.vecLoaded);
+    meaningSkipped = verdict.meaning_skipped;
+    if (!verdict.usable) queryEmbedding = null;
+  }
   if (queryEmbedding) {
     try {
       const budget = manifestFilter ? overfetch : overfetch * 2;
       const k = Math.min(budget, VEC0_MAX_K);
       if (k < budget) samsDebug.warn('files', 'vec0 KNN budget clamped to sqlite-vec limit', { budget, k });
+      const eligible = eligibleCutSql(db, 'vec_project_files', options?.querySpace,
+        `SELECT pf.id FROM project_files pf${manifestFilter ? ` WHERE pf.file_id IN (${manifestFilter.sql})` : ''}`,
+        manifestFilter?.params);
       if (manifestFilter) {
         // Filtered physical k = min(3N,4096), always a rowid subquery (CP-stm-080 C10/DD17).
         vecResults = db.query(`
           WITH nearest AS MATERIALIZED (
             SELECT rowid AS id, distance FROM vec_project_files
             WHERE chunk_embedding MATCH ?
-              AND rowid IN (SELECT pf.id FROM project_files pf WHERE pf.file_id IN (${manifestFilter.sql}))
+              AND rowid IN (${eligible.sql})
               AND k = ?
           )
           SELECT n.id, n.distance, pf.file_id, pf.chunk_content, pf.section_heading, pf.line_start, pf.line_end
           FROM nearest n JOIN project_files pf ON pf.id = n.id ORDER BY n.distance
-        `).all(queryEmbedding, ...manifestFilter.params, k) as VecRow[];
+        `).all(queryEmbedding, ...eligible.params as any[], k) as VecRow[];
       } else {
         // Unfiltered physical k = min(6N,4096), joined then sliced to 3N, exactly as before.
         const rawVec = db.query(`
           SELECT vpf.rowid AS id, vpf.distance, pf.file_id, pf.chunk_content, pf.section_heading,
                  pf.line_start, pf.line_end
           FROM vec_project_files vpf JOIN project_files pf ON pf.id = vpf.rowid
-          WHERE vpf.chunk_embedding MATCH ? AND k = ? ORDER BY vpf.distance
-        `).all(queryEmbedding, k) as VecRow[];
+          WHERE vpf.chunk_embedding MATCH ? AND vpf.rowid IN (${eligible.sql}) AND k = ? ORDER BY vpf.distance
+        `).all(queryEmbedding, ...eligible.params as any[], k) as VecRow[];
         vecResults = rawVec.slice(0, overfetch);
       }
       options?.outcomes?.set('meaning', true);
@@ -159,7 +179,8 @@ export function searchFileProject(
       file_category: manifest.file_category, write_authority: manifest.write_authority, score: scoreData.score,
       match_type: scoreData.ftsRank && scoreData.vecRank ? 'hybrid' : scoreData.vecRank ? 'semantic' : 'keyword' });
   }
-  return { results, total_matches: totalMatches, truncated: totalMatches > maxResults };
+  return { results, total_matches: totalMatches, truncated: totalMatches > maxResults,
+    ...(meaningSkipped ? { meaning_skipped: meaningSkipped } : {}) };
 }
 
 interface PreparedProject { project: SearchProject; db: Database; vecLoaded: boolean; remote: boolean; matches: boolean }
@@ -180,7 +201,7 @@ function prepareProjects(db: Database, params: FileSearchParams, scope: SearchSc
   return targets;
 }
 function finishFileSearch(
-  targets: PreparedProject[], scope: SearchScope, params: FileSearchParams, queryEmbedding: Float32Array | null,
+  targets: PreparedProject[], scope: SearchScope, params: FileSearchParams, queryResult: QueryVectorResult,
   config?: SamsConfig,
 ): FileSearchOutput {
   const sources = searchSources<'hybrid' | 'keyword', FileList>(scope);
@@ -191,11 +212,9 @@ function finishFileSearch(
     const { project } = target;
     try {
       const outcomes: SearchListOutcomes<FileList> = new Map();
-      const vector = target.matches && queryEmbedding
-        && searchVectorTableUsable(target.db, 'vec_project_files', queryEmbedding.length, target.vecLoaded) ? queryEmbedding : null;
       const output = target.matches
-        ? searchFileProject(target.db, { ...params, max_results: maxResults }, project.result_id, vector,
-          undefined, { outcomes, filterAlreadyChecked: true })
+        ? searchFileProject(target.db, { ...params, max_results: maxResults }, project.result_id, queryResult.vector,
+          undefined, { outcomes, filterAlreadyChecked: true, querySpace: queryResult.space, vecLoaded: target.vecLoaded })
         : { results: [], total_matches: 0, truncated: false };
       if (target.matches && ![...outcomes.values()].some(success => success)) {
         (sources.not_searched ??= []).push(searchProjectFailure(project, 'error')); continue;
@@ -203,6 +222,9 @@ function finishFileSearch(
       const failed = [...outcomes].filter(([, success]) => !success).map(([list]) => list);
       sources.searched.push({ project: project.name, project_id: project.result_id,
         search: outcomes.has('meaning') ? 'hybrid' : 'keyword',
+        ...(output.meaning_skipped || queryResult.meaning_skipped ? { meaning: {
+          status: output.meaning_skipped?.partial ? 'partial' as const : 'skipped' as const,
+          reason: (output.meaning_skipped ?? queryResult.meaning_skipped)!.reason } } : {}),
         ...(failed.length ? { failed } : {}), ...(project.root === undefined ? {} : { root: project.root }) });
       totalMatches += output.total_matches;
       output.results.forEach((row, order) => candidates.push({ row, position, order }));
@@ -211,7 +233,8 @@ function finishFileSearch(
     }
   }
   candidates.sort((a, b) => (b.row.score - a.row.score) || (a.position - b.position) || (a.order - b.order));
-  return { sources, results: candidates.slice(0, maxResults).map(candidate => candidate.row), total_matches: totalMatches, truncated: totalMatches > maxResults };
+  return { sources, results: candidates.slice(0, maxResults).map(candidate => candidate.row), total_matches: totalMatches,
+    truncated: totalMatches > maxResults, ...queryLossFields(queryResult) };
 }
 
 /** Synchronous entry stays keyword-only, even if a provider is passed. */
@@ -224,7 +247,7 @@ export function executeFileSearch(
   const scope = resolveSearchScope(db, params, context, federationDb);
   if (!sanitizeFTS5Query(params.query)) return { sources: searchSources<'hybrid' | 'keyword', FileList>(scope), results: [], total_matches: 0, truncated: false };
   const targets = prepareProjects(db, params, scope);
-  try { return finishFileSearch(targets, scope, params, null, config); }
+  try { return finishFileSearch(targets, scope, params, { vector: null, space: null }, config); }
   finally { for (const target of targets) if (target.remote) target.db.close(); }
 }
 
@@ -237,15 +260,16 @@ export async function executeFileSearchAsync(
   if (!searchScopeMode(params).report) {
     if (!embeddingProvider) return searchFileProject(db, params, context.project_id, null, config);
     if (!sanitizeFTS5Query(params.query) || !hasMatchingManifest(db, manifestFilterSql(params))) return { results: [], total_matches: 0, truncated: false };
-    const vector = await embedFileQuery(embeddingProvider, params.query);
-    return searchFileProject(db, params, context.project_id, vector, config, { filterAlreadyChecked: true });
+    const result = await embedFileQuery(embeddingProvider, params.query);
+    return { ...searchFileProject(db, params, context.project_id, result.vector, config,
+      { filterAlreadyChecked: true, querySpace: result.space }), ...queryLossFields(result) };
   }
   const scope = resolveSearchScope(db, params, context, federationDb);
   if (!sanitizeFTS5Query(params.query)) return { sources: searchSources<'hybrid' | 'keyword', FileList>(scope), results: [], total_matches: 0, truncated: false };
   const targets = prepareProjects(db, params, scope);
   try {
     // Inference exceptions remain call-level errors, outside every list/project catch.
-    const vector = embeddingProvider && targets.some(target => target.matches) ? await embedFileQuery(embeddingProvider, params.query) : null;
-    return finishFileSearch(targets, scope, params, vector, config);
+    const result = embeddingProvider && targets.some(target => target.matches) ? await embedFileQuery(embeddingProvider, params.query) : { vector: null, space: null };
+    return finishFileSearch(targets, scope, params, result, config);
   } finally { for (const target of targets) if (target.remote) target.db.close(); }
 }

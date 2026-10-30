@@ -18,6 +18,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { samsDebug } from '../core/debug.js';
 import { join, dirname, resolve } from 'node:path';
+import { homedir } from 'node:os';
 import { Database } from 'bun:sqlite';
 import type { ActivationMode, EmbeddingDevice } from '../types.js';
 import {
@@ -31,6 +32,8 @@ import {
   DEFAULT_FILE_INDEX_CODE_EXTENSIONS,
   ACTIVATION_NOTIFICATION_TOKEN_BUDGET,
   SESSION_SEARCH_MAX_RESULTS,
+  READ_OUTPUT_MAX_BYTES_DEFAULT,
+  READ_FULL_TEXT_MAX_BYTES_DEFAULT,
   DEFAULT_EMBEDDING_DEVICE,
   BACKUP_SESSION_INTERVAL,
   BACKUP_MAX_AGE_DAYS,
@@ -50,11 +53,20 @@ import {
 // a pure function over two string literals — `execution-profile.ts` imports only node
 // builtins, so config resolution acquires no model code, no FFI and no broker runtime.
 import { parseExecutionProvider, type ExecutionProvider } from '../embedding/broker/execution-profile.js';
+import { resolveEmbeddingMode, platformDefaultEmbeddingMode, type EmbeddingModeResolution } from '../embedding/mode.js';
 
 // ─── SamsConfig Interface ────────────────────────────────────
 
 /** Resolved SAMS configuration (§2.4). All fields have defaults. */
 export interface SamsConfig {
+  /** Runtime-only, resolved once from computer layers; not user config keys. */
+  readonly embedding_mode?: EmbeddingModeResolution['mode'];
+  readonly embedding_mode_source?: EmbeddingModeResolution['source'];
+  readonly embedding_mode_anomaly?: string;
+  /** CP-stm-106 G1 M3: the computer key that controls the mode here, named by the CPU-only setup action. */
+  readonly embedding_mode_key?: EmbeddingModeResolution['key'];
+  /** CP-stm-106 G1 M3-L: the computer configuration file whose layer set the mode (custom when it won, else global). */
+  readonly embedding_mode_config_file?: string;
   /** Enable debug logging (default: false). Also enabled by SAMS_DEBUG env var. */
   debug: boolean;
   /** Enable verbose (DEBUG-level) logging (default: false). Also enabled by SAMS_DEBUG=verbose. */
@@ -95,9 +107,15 @@ export interface SamsConfig {
   sams_search_max_results: number;
   /** Max results for file_search (default: 8) */
   file_search_max_results: number;
+  /** CP-stm-099: most UTF-8 bytes one native call of a SAMS read tool returns (default 49152; keep below OpenCode's tool_output.max_bytes) */
+  read_output_max_bytes: number;
+  /** CP-stm-099: sams_search shows entries of at most this many bytes whole, when the page has room (default 16384) */
+  read_full_text_max_bytes: number;
+  /** CP-stm-104: offer state-manager one "Item to check" after its request (default true). An emergency off for the one CP-104 part that writes what no caller asked for; false removes only the notice. */
+  repair_offers: boolean;
   /** Max results for session_search (default: 20) */
   session_search_max_results: number;
-  /** Embedding inference device (default: 'auto' → WebGPU → DML/CUDA by platform → CPU) */
+  /** In-process device preference; CPU-only requires an explicit computer-layer CPU key. */
   embedding_device: EmbeddingDevice;
   /**
    * CP-063: run embedding compute in the out-of-process broker (default: true).
@@ -108,7 +126,9 @@ export interface SamsConfig {
    */
   embedding_broker_enabled: boolean;
   /**
-   * CP-063: the binding the broker expects and starts a supervisor for (default: 'webgpu').
+   * CP-stm-106 (G1 option 3): an absent key takes this build's platform default, GPU-only where the
+   * build has a GPU binding and CPU-only where it has none (embedding/mode.ts GPU_EMBEDDING_PLATFORMS).
+   * Otherwise the mode is an explicit global/custom choice, never a project override or failure fallback.
    *
    * `cpu | webgpu` only — the two tabled `PROFILE_BINDINGS`. An unrecognised value falls back
    * to the current value rather than being accepted, because a client that declares an
@@ -138,6 +158,7 @@ export interface SamsConfig {
   backup_max_count: number;
   /** CP-027: Custom backup directory path (null = default .state/backups/) */
   backup_path: string | null;
+  /** CP-stm-090 Q11: the five decay keys below stay accepted so existing sams.json files still load. They affect only the unreachable r0f comparator's query-time decay; no rating or maintenance path reads them (passive_decay_interval is inert). */
   /** CP-042: Utility decay rate λ_u — half-life ≈ 17 sessions (§7.4) */
   utility_decay_rate: number;
   /** CP-042: Stability decay rate λ_s — half-life ≈ 35 sessions (§7.4) */
@@ -148,6 +169,13 @@ export interface SamsConfig {
   utility_prior_strength: number;
   /** CP-042: Sessions between passive decay maintenance updates (§7.6) */
   passive_decay_interval: number;
+}
+
+/** Resolve once, below all config layers, from this build's platform capability (embedding/mode.ts):
+ * GPU-only where the build has a GPU binding, the CPU-only single space where it has none (CP-stm-106 G1
+ * option 3). Unsupported platforms are still refused by composition, never given Linux custody. */
+export function defaultEmbeddingBrokerExecutionProvider(platform: string = process.platform): ExecutionProvider {
+  return platformDefaultEmbeddingMode(platform) === 'cpu_only' ? 'cpu' : DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER;
 }
 
 // ─── Defaults ────────────────────────────────────────────────
@@ -172,10 +200,13 @@ const CONFIG_DEFAULTS: SamsConfig = {
   state_update_agents: ['state-manager'],
   sams_search_max_results: 10,
   file_search_max_results: 8,
+  read_output_max_bytes: READ_OUTPUT_MAX_BYTES_DEFAULT,
+  read_full_text_max_bytes: READ_FULL_TEXT_MAX_BYTES_DEFAULT,
+  repair_offers: true,
   session_search_max_results: SESSION_SEARCH_MAX_RESULTS,
   embedding_device: DEFAULT_EMBEDDING_DEVICE,
   embedding_broker_enabled: DEFAULT_EMBEDDING_BROKER_ENABLED,
-  embedding_broker_execution_provider: DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER,
+  embedding_broker_execution_provider: defaultEmbeddingBrokerExecutionProvider(),
   embedding_broker_idle_shutdown_ms: DEFAULT_EMBEDDING_BROKER_IDLE_SHUTDOWN_MS,
   federation_root: undefined,
   backup_enabled: true,
@@ -236,7 +267,7 @@ const DEFAULT_SAMS_JSON = {
   // These deliberately do NOT join CONFIG_PROJECT_META_KEYS, which CP-050 froze at
   // twenty historical keys and a test pins at that count.
   embedding_broker_enabled: true,
-  embedding_broker_execution_provider: 'webgpu',
+  // Provider omitted: resolve per OS, preserve any present/historical pin.
   embedding_broker_idle_shutdown_ms: 300_000,
   // Backup settings (CP-027)
   backup_enabled: true,
@@ -502,6 +533,9 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     state_update_agents: mergeAgentList(config.state_update_agents, overrides.state_update_agents),
     sams_search_max_results: mergeNumber(config.sams_search_max_results, overrides.sams_search_max_results, 1, 100),
     file_search_max_results: mergeNumber(config.file_search_max_results, overrides.file_search_max_results, 1, 100),
+    read_output_max_bytes: Math.floor(mergeNumber(config.read_output_max_bytes, overrides.read_output_max_bytes, 8192, 1048576)),
+    read_full_text_max_bytes: Math.floor(mergeNumber(config.read_full_text_max_bytes, overrides.read_full_text_max_bytes, 0, 1048576)),
+    repair_offers: mergeBoolean(config.repair_offers, overrides.repair_offers),
     session_search_max_results: mergeNumber(config.session_search_max_results, overrides.session_search_max_results, 1, 100),
     embedding_device: mergeEmbeddingDevice(config.embedding_device, overrides.embedding_device),
     // CP-063: broker selection and its binding
@@ -531,6 +565,22 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
 }
 
 /**
+ * The host's XDG base directory (CP-stm-092 P6). OpenCode resolves these with xdg-basedir:
+ * `XDG_CONFIG_HOME || <home>/.config` and `XDG_DATA_HOME || <home>/.local/share`, on every
+ * platform; `||`, so an empty variable counts as unset. SAMS follows the same rule so that it
+ * installs its agent and skills where the host reads them and finds the host's session database.
+ */
+export function hostXdgDir(
+  kind: 'config' | 'data',
+  environment: NodeJS.ProcessEnv = process.env,
+  home: string = homedir(),
+): string {
+  return kind === 'config'
+    ? (environment.XDG_CONFIG_HOME || join(home, '.config'))
+    : (environment.XDG_DATA_HOME || join(home, '.local', 'share'));
+}
+
+/**
  * Resolve SAMS configuration by merging: defaults → global sams.json → project sams.json.
  *
  * @param projectPath - The project root directory
@@ -545,18 +595,53 @@ export interface ConfigSource {
 export const HOME_PATH_CONFIG_KEYS = ['federation_root', 'backup_path', 'file_include_patterns',
   'file_exclude_patterns', 'file_authority_patterns'] as const satisfies readonly (keyof SamsConfig)[];
 
+export interface ConfigResolveOptions {
+  persist?: boolean; sources?: ConfigSource[]; homeOnlyPaths?: boolean; ignoredKeys?: string[];
+}
+
 export function resolveConfig(
   projectPath: string,
   environment: NodeJS.ProcessEnv = process.env,
-  options: { persist?: boolean; sources?: ConfigSource[]; homeOnlyPaths?: boolean; ignoredKeys?: string[] } = {},
+  platformOrOptions: string | ConfigResolveOptions = process.platform,
 ): SamsConfig {
-  let config: SamsConfig = { ...CONFIG_DEFAULTS };
+  return typeof platformOrOptions === 'string'
+    ? resolveConfigDetailed(projectPath, environment, platformOrOptions).config
+    : resolveConfigDetailed(projectPath, environment, process.platform, platformOrOptions).config;
+}
 
-  // 1. Global config: {XDG_CONFIG_HOME}/opencode/sams.json
-  const xdgConfigHome = environment.XDG_CONFIG_HOME
-    || (process.platform === 'win32'
-      ? (environment.APPDATA ?? join(environment.HOME ?? '', 'AppData', 'Roaming'))
-      : join(environment.HOME ?? '', '.config'));
+/** CP-stm-094 A: the config layer whose accepted `federation_root` value won the merge. */
+export interface FederationRootProvenance {
+  layer: 'installation' | 'custom' | 'project';
+  file: string;
+}
+
+/**
+ * CP-stm-094 A: {@link resolveConfig}'s single merge pass plus the provenance of its
+ * `federation_root`. Provenance is carried beside the config, never as a fabricated config key,
+ * so effective-config snapshots and the public return are unchanged.
+ */
+export function resolveConfigDetailed(
+  projectPath: string,
+  environment: NodeJS.ProcessEnv = process.env,
+  platform: string = process.platform,
+  options: ConfigResolveOptions = {},
+): { config: SamsConfig; federationRootSource: FederationRootProvenance | null } {
+  let federationRootSource: FederationRootProvenance | null = null;
+  // Mirrors mergeFederationRoot: only null/false or a nonempty string replaces the base value.
+  const noteFederationRoot = (overrides: Record<string, unknown>, layer: FederationRootProvenance['layer'], file: string) => {
+    const value = overrides.federation_root;
+    if (value === null || value === false || (typeof value === 'string' && value.length > 0)) {
+      federationRootSource = { layer, file };
+    }
+  };
+  let config: SamsConfig = { ...CONFIG_DEFAULTS,
+    embedding_broker_execution_provider: defaultEmbeddingBrokerExecutionProvider(platform) };
+  let customLayer: Record<string, unknown> | null = null;
+  let customPath: string | null = null;
+  let projectOverrides: Record<string, unknown> | null = null;
+
+  // 1. Global config: {XDG_CONFIG_HOME || <home>/.config}/opencode/sams.json, as the host resolves it
+  const xdgConfigHome = hostXdgDir('config', environment);
   const globalConfigDir = join(xdgConfigHome, 'opencode');
   const globalPath = join(globalConfigDir, 'sams.json');
   let globalOverrides = readJsonFile(globalPath);
@@ -583,14 +668,19 @@ export function resolveConfig(
             && !options.ignoredKeys?.includes(key)) options.ignoredKeys?.push(key);
           delete (effective as Record<string, unknown>)[key];
         }
-        config = applyOverrides(config, effective);
-      }
-    };
-    layer('global', globalPath, !opencodeConfigDir, true);
-    if (opencodeConfigDir) layer('custom', autoCreatePath, true, true);
-    layer('project', join(projectPath, 'sams.json'), false, false);
-    return config;
-  }
+         config = applyOverrides(config, effective);
+         noteFederationRoot(effective, name === 'global' ? 'installation' : name, path);
+         return effective;
+       }
+       return null;
+     };
+    globalOverrides = layer('global', globalPath, !opencodeConfigDir, true);
+    if (opencodeConfigDir) {
+      customPath = autoCreatePath;
+      customLayer = layer('custom', autoCreatePath, true, true);
+    }
+    projectOverrides = layer('project', join(projectPath, 'sams.json'), false, false);
+  } else {
 
   if (!globalOverrides && !opencodeConfigDir) {
     // No global config and no custom dir — auto-create at XDG location (CP-022.01)
@@ -608,11 +698,12 @@ export function resolveConfig(
   }
   if (globalOverrides) {
     config = applyOverrides(config, globalOverrides);
+    noteFederationRoot(globalOverrides, 'installation', globalPath);
   }
 
   // 2. CP-022.14: OPENCODE_CONFIG_DIR/sams.json (overrides global, below project)
   if (opencodeConfigDir) {
-    const customPath = join(opencodeConfigDir, 'sams.json');
+    customPath = join(opencodeConfigDir, 'sams.json');
     let customOverrides = readJsonFile(customPath);
     if (!customOverrides && !existsSync(customPath)) {
       // Auto-create only if file truly doesn't exist (same protection as global path)
@@ -624,18 +715,33 @@ export function resolveConfig(
       customOverrides = readJsonFile(customPath);
     }
     if (customOverrides) {
+      customLayer = customOverrides;
       config = applyOverrides(config, customOverrides);
+      noteFederationRoot(customOverrides, 'custom', customPath);
     }
   }
 
   // 3. Project config: {projectPath}/sams.json (highest priority)
   const projectJsonPath = join(projectPath, 'sams.json');
-  const projectOverrides = readJsonFile(projectJsonPath);
+  projectOverrides = readJsonFile(projectJsonPath);
   if (projectOverrides) {
     config = applyOverrides(config, projectOverrides);
+    noteFederationRoot(projectOverrides, 'project', projectJsonPath);
+  }
   }
 
-  return config;
+  const mode = resolveEmbeddingMode({ global: globalOverrides, custom: customLayer,
+    project: projectOverrides, brokerEnabled: config.embedding_broker_enabled, platform });
+  // The merged project's CPU key must not leak back into provider selection.
+  config = { ...config, embedding_mode: mode.mode, embedding_mode_source: mode.source,
+    embedding_mode_anomaly: mode.anomaly, embedding_mode_key: mode.key,
+    embedding_mode_config_file: mode.source === 'custom' && customPath ? customPath : globalPath,
+    embedding_broker_execution_provider: config.embedding_broker_enabled
+      ? mode.mode === 'cpu_only' ? 'cpu' : 'webgpu' : config.embedding_broker_execution_provider,
+    embedding_device: config.embedding_broker_enabled ? config.embedding_device
+      : mode.mode === 'cpu_only' ? 'cpu' : 'webgpu' };
+
+  return { config, federationRootSource };
 }
 
 /**

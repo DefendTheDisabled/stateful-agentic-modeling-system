@@ -20,12 +20,14 @@ import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { samsDebug } from './debug.js';
 
-export type SingleFlightKind = 'session-index-run' | 'backup' | 'federation-backup' | 'file-index';
+export type SingleFlightKind = 'session-index-run' | 'backup' | 'federation-backup' | 'file-index' | 'embedding-drains';
 
 interface RegistryEntry {
   readonly owner: string;
   readonly leaseId: string;
   readonly since: number;
+  /** What the holder declared it is doing (for 'session-index-run', its steps), when it declared it. */
+  readonly detail?: string;
 }
 
 interface RegistryState {
@@ -98,13 +100,16 @@ function notifyReleased(registry: RegistryState, key: string): void {
   }
 }
 
-/** Register `kind` on `path` for `owner`, or return null when another entry holds it. */
-export function tryAcquireSingleFlight(kind: SingleFlightKind, path: string, owner: string): SingleFlightLease | null {
+/**
+ * Register `kind` on `path` for `owner`, or return null when another entry holds it. `detail` lets a contender
+ * see what the holder is doing (CP-stm-106 G1 M1); it never changes who may acquire.
+ */
+export function tryAcquireSingleFlight(kind: SingleFlightKind, path: string, owner: string, detail?: string): SingleFlightLease | null {
   const registry = state();
   const key = keyOf(kind, path);
   if (registry.entries.has(key)) return null;
   const leaseId = randomUUID();
-  registry.entries.set(key, { owner, leaseId, since: Date.now() });
+  registry.entries.set(key, { owner, leaseId, since: Date.now(), ...(detail === undefined ? {} : { detail }) });
   return {
     key,
     owner,
@@ -124,6 +129,15 @@ export function tryAcquireSingleFlight(kind: SingleFlightKind, path: string, own
 /** The owner currently holding `kind` on `path`, or null. */
 export function singleFlightHolder(kind: SingleFlightKind, path: string): string | null {
   return state().entries.get(keyOf(kind, path))?.owner ?? null;
+}
+
+/**
+ * The holder's declared detail, or null when `kind` on `path` is unheld. `undefined` means held by an entry
+ * that declared none (for example a separately loaded older module copy): callers must not read it as any value.
+ */
+export function singleFlightDetail(kind: SingleFlightKind, path: string): string | undefined | null {
+  const entry = state().entries.get(keyOf(kind, path));
+  return entry ? entry.detail : null;
 }
 
 /** Release every entry `owner` holds (plugin disposal). Returns the released keys. */

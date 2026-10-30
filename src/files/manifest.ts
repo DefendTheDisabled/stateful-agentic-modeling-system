@@ -15,7 +15,7 @@
  */
 
 import { Database } from 'bun:sqlite';
-import { readdirSync, statSync, readFileSync, existsSync } from 'node:fs';
+import { readdirSync, statSync, readFileSync, existsSync, realpathSync } from 'node:fs';
 import { join, relative, extname } from 'node:path';
 import type {
   FileCategory, WriteAuthority, ParserType,
@@ -51,6 +51,33 @@ export function matchesGlob(filePath: string, pattern: string): boolean {
 /** Check if path matches any of the patterns */
 export function matchesAny(filePath: string, patterns: string[]): boolean {
   return patterns.some(p => matchesGlob(filePath, p));
+}
+
+// ─── Live Database Exclusion (CP-stm-092 P2) ──────────────────
+
+const SQLITE_DATABASE_NAME = /\.(?:db|sqlite|sqlite3|db3)$|-(?:wal|shm|journal)$/i;
+
+/**
+ * True when the basename of `path` names a SQLite database (`.db`, `.sqlite`, `.sqlite3`, `.db3`)
+ * or one of its sidecars (`-wal`, `-shm`, `-journal`). Path only; no I/O.
+ *
+ * The file indexer never opens such a file. On POSIX, opening and closing a live database by
+ * ordinary file I/O releases the SQLite locks every connection in this process holds on it, and
+ * saved state can then be lost (CP-stm-092 A-02). This sits in code, so no include pattern can
+ * override it. It covers a database-shaped requested name or symlink-resolved name, not a
+ * hardlink, a bind-mount alias or a live database under another name (CP-stm-092 6.2 D3).
+ */
+export function isSqliteDatabaseName(path: string): boolean {
+  const name = path.split(/[\\/]/).pop() ?? path;
+  return SQLITE_DATABASE_NAME.test(name);
+}
+
+/**
+ * True when the indexer must not read `absPath`: its requested path, or its resolved real path
+ * (a symlink to a database), is database-named. Uses the path and realpath only, never opening it.
+ */
+export function isDatabaseNamedTarget(absPath: string): boolean {
+  return isSqliteDatabaseName(absPath) || isSqliteDatabaseName(realpathSync.native(absPath));
 }
 
 // ─── Category Assignment (§3.22) ──────────────────────────────
@@ -180,7 +207,12 @@ export function scanFilesystem(
       continue;
     }
 
-    // Slow-path: compute hash to confirm change
+    // Slow-path: compute hash to confirm change. Never read a database-named target
+    // (CP-stm-092 P2); dropping it from the on-disk set lets step 4 purge its manifest row.
+    if (isDatabaseNamedTarget(absPath)) {
+      filesOnDisk.delete(relPath);
+      continue;
+    }
     const content = readFileSync(absPath);
     const hash = computeFileHash(content);
     if (hash === existing.file_hash) {
@@ -230,20 +262,55 @@ function walkDirectory(
       walkDirectory(baseDir, fullPath, includePatterns, excludePatterns,
         codeExtensions, result);
     } else if (entry.isFile()) {
-      // Skip excluded files
-      if (matchesAny(relPath, excludePatterns)) continue;
-      // Skip .sams-export files (never ingest)
-      if (name.includes('.sams-export')) continue;
-
-      // Check include patterns
-      const ext = extname(name).toLowerCase();
-      const isCodeExt = codeExtensions.includes(ext);
-      const isIncluded = matchesAny(relPath, includePatterns) || isCodeExt;
-      if (isIncluded) {
+      if (isIndexCandidateFile(relPath, name, includePatterns, excludePatterns, codeExtensions)) {
         result.add(relPath);
       }
     }
   }
+}
+
+/** The scan's filter for a regular file: exclusions, .sams-export, database names, then inclusion. */
+function isIndexCandidateFile(
+  relPath: string,
+  name: string,
+  includePatterns: string[],
+  excludePatterns: string[],
+  codeExtensions: string[],
+): boolean {
+  // Skip excluded files
+  if (matchesAny(relPath, excludePatterns)) return false;
+  // Skip .sams-export files (never ingest)
+  if (name.includes('.sams-export')) return false;
+  // Skip database-named files before the include check (CP-stm-092 P2)
+  if (isSqliteDatabaseName(name)) return false;
+
+  // Check include patterns
+  const ext = extname(name).toLowerCase();
+  const isCodeExt = codeExtensions.includes(ext);
+  return matchesAny(relPath, includePatterns) || isCodeExt;
+}
+
+/**
+ * The index candidates directly inside one project directory (non-recursive), with the startup
+ * scan's filters (CP-stm-092 P3). `relDir` is project-relative with '/' separators; '' is the
+ * project root. Throws if the directory cannot be read; the caller skips it.
+ */
+export function listDirectoryCandidates(
+  projectPath: string,
+  relDir: string,
+  includePatterns: string[],
+  excludePatterns: string[],
+  codeExtensions: string[],
+): string[] {
+  const entries = readdirSync(relDir === '' ? projectPath : join(projectPath, relDir), { withFileTypes: true });
+  const candidates: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const name = String(entry.name);
+    const relPath = relDir === '' ? name : `${relDir}/${name}`;
+    if (isIndexCandidateFile(relPath, name, includePatterns, excludePatterns, codeExtensions)) candidates.push(relPath);
+  }
+  return candidates;
 }
 
 /**

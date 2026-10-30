@@ -8,7 +8,13 @@ import { normalizeForHashing } from '../../src/injection/anti-feedback.js';
 import { recordVectorAttribution } from '../../src/core/schema.js';
 import { writeMigrationEntry } from '../../src/migration/migrator.js';
 import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
-import { fixture, seed, body, snapshot, tools, ctx, UUID, longContent, vector, vectorFor, provider } from '../fixtures/cp084.js';
+import { fixture, seed, body, snapshot, tools, ctx, UUID, longContent, vector, provider, attributedProvider, attestedVectorFor } from '../fixtures/cp084.js';
+import { TEST_VECTOR_SPACE, provenanceCount } from '../fixtures/cp106-vectors.js';
+// CP-stm-106 G1: the AUDN cosine arm and the content-change sink need attributed vectors in one space
+// (§2.4.3-2.4.4); fixtures attest their planted vectors and pass that space, so each test keeps its arm.
+const vectorFor = attestedVectorFor;
+const SPACE = { vectorSpace: TEST_VECTOR_SPACE } as const;
+const provenanceRows = (db: Database) => JSON.stringify(db.query('SELECT vec_table,vec_rowid,space_id,execution_binding,input_sha256,basis FROM vector_provenance').all());
 let db: Database;
 beforeEach(() => { const f = fixture(); db = f.db; expect(f.vecAvailable).toBe(true); });
 afterEach(() => db.close());
@@ -72,8 +78,10 @@ test('[CHANGE T-B3] valid_at-only edit records old/new history and leaves conten
   recordVectorAttribution(db, 'vec_state_entries', body(db, id).id, 'cpu/q8', 'scalar');
   const vectorBefore = JSON.stringify(db.query('SELECT * FROM vec_state_entries').all());
   const attribution = JSON.stringify(db.query('SELECT * FROM vector_attribution').all());
+  const provenance = provenanceRows(db); expect(provenanceCount(db, 'vec_state_entries')).toBe(1);
   const before = body(db, id);
   const result = await updateEntry(db, { entry_id: id, version: 1, valid_at: '2026-02-01' }, null);
+  expect(provenanceRows(db)).toBe(provenance); // CP-stm-106 G1: a metadata edit keeps the vector eligible
   expect(result.fields_changed).toEqual(['valid_at']);
   const history = db.query<any, []>("SELECT old_value,new_value FROM state_history WHERE field_changed='valid_at'").get();
   expect(history).toEqual({ old_value: '2026-01-01', new_value: '2026-02-01' });
@@ -100,8 +108,10 @@ test('[PRESERVE T-B4] unexpected write failure propagates instead of becoming a 
 test('[CHANGE T-B5] identical content plus metadata preserves vector bytes, status and attribution', async () => {
   const id = seed(db, 1, { embedding_status: 'complete' }); vectorFor(db, id); recordVectorAttribution(db, 'vec_state_entries', body(db, id).id, 'cpu/q8', 'scalar');
   const v = JSON.stringify(db.query('SELECT * FROM vec_state_entries').all()), a = JSON.stringify(db.query('SELECT * FROM vector_attribution').all());
+  const p = provenanceRows(db); expect(provenanceCount(db, 'vec_state_entries')).toBe(1);
   await updateEntry(db, { entry_id: id, version: 1, content: longContent, title: 'Quartznewe', tags: ['Newtagx'] }, null);
   expect(body(db, id).embedding_status).toBe('complete'); expect(JSON.stringify(db.query('SELECT * FROM vec_state_entries').all())).toBe(v); expect(JSON.stringify(db.query('SELECT * FROM vector_attribution').all())).toBe(a);
+  expect(provenanceRows(db)).toBe(p); // CP-stm-106 G1: identical content keeps the vector eligible
 });
 test('[PRESERVE T-B5] metadata-only changes update FTS terms even without a content change', async () => {
   const id = seed(db, 1, { title: 'Quartzold', tags: '["Oldtagx"]' });
@@ -111,11 +121,14 @@ test('[PRESERVE T-B5] metadata-only changes update FTS terms even without a cont
 });
 test('[PRESERVE T-B5] actual content change replaces the vector and failed embedding removes stale attribution', async () => {
   const id = seed(db, 1, { embedding_status: 'complete' }); vectorFor(db, id);
-  await updateEntry(db, { entry_id: id, version: 1, content: 'Genuinely changed content' }, provider(vector(0)));
+  await updateEntry(db, { entry_id: id, version: 1, content: 'Genuinely changed content' }, attributedProvider(vector(0)));
   const v = db.query<any, []>('SELECT content_embedding FROM vec_state_entries').get().content_embedding;
   expect(new Float32Array(v.buffer, v.byteOffset, v.byteLength / 4)[0]).toBe(0);
+  expect(body(db, id).embedding_status).toBe('complete');
+  expect(db.query<any, []>('SELECT basis, input_sha256 IS NOT NULL AS hashed FROM vector_provenance').all()).toEqual([{ basis: 'produced', hashed: 1 }]);
   await updateEntry(db, { entry_id: id, version: body(db, id).version, content: 'Changed again' }, null);
   expect(body(db, id).embedding_status).toBe('pending'); expect(db.query('SELECT * FROM vec_state_entries').all()).toHaveLength(0);
+  expect(provenanceCount(db, 'vec_state_entries')).toBe(0);
 });
 
 async function createVia(kind: string, compact_summary?: string, content = longContent): Promise<{ id: string; result: any }> {
@@ -181,7 +194,7 @@ test('[CHANGE T-F1] MCP accepts creation compact_summary without acquiring wrapp
 
 for (const cosine of [0.8,0.95]) test(`[CHANGE T-B6] cosine ${cosine} suggests deterministic summarized candidates, never similarity reinforcement`, () => {
   for (let n=1;n<=4;n++) { const id=seed(db,n,{ modified_at:`2026-01-0${n}` }); vectorFor(db,id,vector(cosine)); }
-  const decision=checkAUDN(db,longContent,'nonmatching',vector(),{type:'observation',section:'Observations'});
+  const decision=checkAUDN(db,longContent,'nonmatching',vector(),{type:'observation',section:'Observations',...SPACE});
   expect(decision).toHaveProperty('similar_entries');
   expect(decision.action).toBe('MERGE_SUGGESTED'); expect(decision.similar_entries!.map(row=>row.entry_id)).toEqual([`${UUID}:4`,`${UUID}:3`,`${UUID}:2`]);
   expect(decision.similar_entries!.every(row=>row.arm==='cosine'&&row.compact_summary==='The previous faithful summary.'&&row.section==='Observations')).toBe(true);
@@ -191,7 +204,7 @@ for (const atBoundary of [true, false]) test(`[PRESERVE G5 S-5] cosine ${atBound
   // Integer components give dot 3 / norm 4 = exactly .75, without vector(.75)'s rounding.
   const id = seed(db, 1);
   vectorFor(db, id, atBoundary ? exactVector(3, 2, 1, 1, 1) : exactVector(37, 33, 6, 2, 1, 1));
-  const decision = checkAUDN(db, longContent, 'nonmatching', exactVector(1), { type: 'observation', section: 'Observations' });
+  const decision = checkAUDN(db, longContent, 'nonmatching', exactVector(1), { type: 'observation', section: 'Observations', ...SPACE });
   expect(decision.action).toBe(atBoundary ? 'MERGE_SUGGESTED' : 'CREATE');
   if (atBoundary) {
     expect(decision.similarity).toBe(0.75);
@@ -210,8 +223,8 @@ for (const arm of ['cosine','jaccard']) test(`[CHANGE T-B6] Session Performance 
     const id=seed(db,n,{type,section,content:terms.slice(0,97).join(' ')}); vectorFor(db,id,vector(0.99));
   }
   const emb=arm==='cosine'?vector():null;
-  expect(checkAUDN(db,content,'missing',emb,{type:'agent_state',section:'Session Performance'}).action).toBe('CREATE');
-  for (const scope of [{type:'agent_state',section:'Performance Patterns'},{type:'observation',section:'Session Performance'}]) expect(checkAUDN(db,content,'missing',emb,scope).action).toBe('MERGE_SUGGESTED');
+  expect(checkAUDN(db,content,'missing',emb,{type:'agent_state',section:'Session Performance',...SPACE}).action).toBe('CREATE');
+  for (const scope of [{type:'agent_state',section:'Performance Patterns'},{type:'observation',section:'Session Performance'}]) expect(checkAUDN(db,content,'missing',emb,{...scope,...SPACE}).action).toBe('MERGE_SUGGESTED');
 });
 test('[PRESERVE T-B6] normalized hash (including date-only difference) reinforces before any similarity exemption', async () => {
   for (const type of ['agent_state','observation'] as const) {
@@ -223,7 +236,7 @@ test('[PRESERVE T-B6] normalized hash (including date-only difference) reinforce
 });
 test('[CHANGE T-B6] suggestion keeps legacy field equality, logs only NO_OP and changes no state/history/lineage/counters', async () => {
   const id=seed(db,1); vectorFor(db,id,vector(0.95)); const before=body(db,id);
-  const result=await writeEntry(db,{type:'observation',section:'Observations',content:longContent+'Different evidence.',compact_summary:'Not stored.'},provider());
+  const result=await writeEntry(db,{type:'observation',section:'Observations',content:longContent+'Different evidence.',compact_summary:'Not stored.'},attributedProvider());
   expect(result.action).toBe('MERGE_SUGGESTED'); const top=result.similar_entries![0];
   expect(result.similar_entry).toEqual({entry_id:top.entry_id,title:top.title,similarity:top.similarity,version:top.version});
   expect(body(db,id)).toEqual(before); expect(db.query('SELECT * FROM state_entries').all()).toHaveLength(1);
@@ -232,18 +245,18 @@ test('[CHANGE T-B6] suggestion keeps legacy field equality, logs only NO_OP and 
 });
 test('[PRESERVE T-B6] below-threshold, wrong type/section, invalidated and retired candidates cannot suggest', () => {
   for (const [n,fields] of [[1,{type:'guide'}],[2,{section:'Other'}],[3,{invalid_at:'2026-01-01'}],[4,{type:'context_consolidated'}],[5,{}]] as const) { const id=seed(db,n,fields); vectorFor(db,id,vector(n===5?0.3:0.99)); }
-  expect(checkAUDN(db,'distinct content','missing',vector(),{type:'observation',section:'Observations'}).action).toBe('CREATE');
+  expect(checkAUDN(db,'distinct content','missing',vector(),{type:'observation',section:'Observations',...SPACE}).action).toBe('CREATE');
 });
 test('[CHANGE T-B6] null-section and fewer-than-three suggestions retain the actual scope', () => {
   const id=seed(db,1,{section:null}); vectorFor(db,id,vector(0.95));
-  const result=checkAUDN(db,'distinct content','missing',vector(),{type:'observation',section:null});
+  const result=checkAUDN(db,'distinct content','missing',vector(),{type:'observation',section:null,...SPACE});
   expect(result.similar_entries).toHaveLength(1); expect(result.similar_entries![0].section).toBeNull();
 });
 test('[CHANGE T-B6] migrator declines a suggestion visibly; Session Performance creates and hash retry returns its ID', async () => {
   const classification:any={type:'observation',suggestedSection:'Observations',suggestedTags:[],confidence:0.9};
   const segment:any={headingHierarchy:['Heading'],content:longContent+'Extra',filePath:'C:/fixture/state.md',lineRange:[1,5]};
   const id=seed(db,1); vectorFor(db,id,vector(0.95));
-  await expect(writeMigrationEntry(db,segment,classification,UUID,provider())).rejects.toThrow(`MERGE_SUGGESTED; top candidate ${id}`);
+  await expect(writeMigrationEntry(db,segment,classification,UUID,attributedProvider())).rejects.toThrow(`MERGE_SUGGESTED; top candidate ${id}`);
   const fresh=await writeMigrationEntry(db,segment,{...classification,type:'agent_state',suggestedSection:'Session Performance'},UUID,provider());
   expect(fresh).not.toBe(''); expect(await writeMigrationEntry(db,segment,{...classification,type:'agent_state',suggestedSection:'Session Performance'},UUID,provider())).toBe(fresh);
 });

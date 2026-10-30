@@ -142,7 +142,7 @@ interface WireServer {
  */
 async function startWireServer(name: string): Promise<WireServer> {
   const dir = join(root, name);
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   const token = generateToken();
   writeToken(dir, token);
   const endpoint = freshEndpointName(dir);
@@ -262,7 +262,7 @@ function makeClient(
 ): { client: BrokerClient; connects: () => number } {
   let connects = 0;
   const client = new BrokerClient(
-    { runtimeDirectory: dir, expectedProfile: expected, handshakeTimeoutMs: 2_000 },
+    { runtimeDirectory: dir, expectedProfile: expected, embeddingMode: expected.executionProvider === 'cpu' ? 'cpu_only' : 'gpu', handshakeTimeoutMs: 2_000 },
     {
       connect: (endpoint) => {
         connects += 1;
@@ -1054,7 +1054,7 @@ describe('CP-063 §4.6 — recoverRequestId returns the original id, or nothing'
     recover: (text: string) => string | null,
   ): Promise<{ settled: boolean; answeredWith: string | null; trueId: string | null }> {
     const dir = join(root, name);
-    mkdirSync(dir, { recursive: true });
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
     const token = generateToken();
     writeToken(dir, token);
     const endpoint = freshEndpointName(dir);

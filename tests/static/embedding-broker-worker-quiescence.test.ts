@@ -75,6 +75,19 @@ import { GATED_WORKER_SOURCE, UNGATED_WORKER_SOURCE } from '../fixtures/broker-g
 const PACKAGE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const BROKER = join(PACKAGE_ROOT, 'src', 'embedding', 'broker');
 const WORKER = join(BROKER, 'worker.ts');
+const LINUX_BOOTSTRAP = join(BROKER, 'linux-bootstrap.ts');
+const LINUX_NATIVE_ASSET = join(BROKER, 'linux-native.c');
+const LINUX_BINDING = join(BROKER, 'ffi-linux.ts');
+
+/** CP-stm-093: the only worker-callable native wrappers. A kernel syscall helper
+ * exists privately inside C, never as a JS-callable dispatch function. */
+const LINUX_NATIVE_SYMBOLS = [
+  'sams_fd_cloexec', 'sams_fd_flags', 'sams_fd_close', 'sams_lock_try', 'sams_lock_release',
+  'sams_filesystem_type', 'sams_pidfd_open', 'sams_pidfd_exited', 'sams_pidfd_kill',
+  'sams_parent_pid', 'sams_parent_death_signal', 'sams_arm_parent_death',
+  'sams_core_hard_available', 'sams_core_is_one', 'sams_establish_core_one',
+  'sams_no_new_privileges', 'sams_set_no_new_privileges', 'sams_seccomp_capability', 'sams_install_worker_filter',
+].sort();
 
 /** POSIX-style, package-relative. No absolute path ever reaches an assertion message. */
 function rel(absolute: string): string {
@@ -170,6 +183,53 @@ function parseSource(absolutePath: string, code: string): Parsed {
     findings.push({ file: rel(absolutePath), line: lineOf(node), kind, detail });
   };
 
+  // One literal cc source/table, not an exception for arbitrary FFI in a file.
+  const nativeSpecifier = (node: ts.Node, specifier: string): void => {
+    if (specifier !== 'bun:ffi') return;
+    if (absolutePath !== LINUX_BINDING || !ts.isImportDeclaration(node)
+      || !node.importClause?.namedBindings || !ts.isNamedImports(node.importClause.namedBindings)
+      || node.importClause.name || node.importClause.namedBindings.elements.length !== 1
+      || node.importClause.namedBindings.elements[0].getText(file) !== 'cc') {
+      record(node, 'import', 'unqualified worker native import');
+    }
+  };
+  if (absolutePath === LINUX_BINDING) {
+    const calls: ts.CallExpression[] = [];
+    const collect = (node: ts.Node): void => {
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'cc') calls.push(node);
+      ts.forEachChild(node, collect);
+    };
+    collect(file);
+    const call = calls[0], options = call?.arguments[0];
+    const bindingUses = (node: ts.Node): void => {
+      if (ts.isIdentifier(node) && node.text === 'cc') {
+        const parent = node.parent;
+        const importBinding = ts.isImportSpecifier(parent) && parent.name === node;
+        const soleDirectCall = parent === call && ts.isCallExpression(parent) && parent.expression === node;
+        const propertyName = (ts.isPropertyAccessExpression(parent) || ts.isPropertyAssignment(parent)) && parent.name === node;
+        if (!importBinding && !soleDirectCall && !propertyName) record(node, 'import', 'Linux compiler binding escapes its sole direct call');
+      }
+      ts.forEachChild(node, bindingUses);
+    };
+    bindingUses(file);
+    const property = (o: ts.ObjectLiteralExpression, name: string): ts.Expression | undefined => {
+      const found = o.properties.find(p => ts.isPropertyAssignment(p) && p.name.getText(file) === name);
+      return found && ts.isPropertyAssignment(found) ? found.initializer : undefined;
+    };
+    const symbols = options && ts.isObjectLiteralExpression(options) ? property(options, 'symbols') : undefined;
+    const names = symbols && ts.isObjectLiteralExpression(symbols)
+      ? symbols.properties.map(p => p.name?.getText(file) ?? '<computed>').sort() : [];
+    const sourceImport = file.statements.find(statement => ts.isImportDeclaration(statement)
+      && ts.isStringLiteralLike(statement.moduleSpecifier) && statement.moduleSpecifier.text === './linux-native.c');
+    if (calls.length !== 1 || !options || !ts.isObjectLiteralExpression(options)
+      || options.properties.length !== 3 || !options.properties.some(p => ts.isShorthandPropertyAssignment(p) && p.name.text === 'source')
+      || property(options, 'flags')?.getText(file) !== "['-nostdlib']"
+      || JSON.stringify(names) !== JSON.stringify(LINUX_NATIVE_SYMBOLS)
+      || !sourceImport || !ts.isImportDeclaration(sourceImport) || sourceImport.importClause?.name?.text !== 'source') {
+      record(file, 'import', 'Linux worker native boundary is not the closed fixed source/symbol table');
+    }
+  }
+
   /**
    * Local names this file binds from `child_process`, in every binding form:
    * `import cp from`, `import * as cp from`, `import { spawn } from`,
@@ -220,6 +280,7 @@ function parseSource(absolutePath: string, code: string): Parsed {
   const visit = (node: ts.Node): void => {
     if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) {
       specifiers.push(node.moduleSpecifier);
+      if (ts.isStringLiteralLike(node.moduleSpecifier)) nativeSpecifier(node, node.moduleSpecifier.text);
       if (ts.isStringLiteralLike(node.moduleSpecifier)
         && PROCESS_MODULES.has(node.moduleSpecifier.text)) {
         record(node, 'import', node.moduleSpecifier.text);
@@ -232,6 +293,7 @@ function parseSource(absolutePath: string, code: string): Parsed {
       if ((isDynamicImport || isRequire) && node.arguments.length > 0) {
         const arg = node.arguments[0]!;
         specifiers.push(arg);
+        if (ts.isStringLiteralLike(arg)) nativeSpecifier(node, arg.text);
         if (ts.isStringLiteralLike(arg) && PROCESS_MODULES.has(arg.text)) {
           record(node, 'import', arg.text);
         }
@@ -291,6 +353,11 @@ export function scanClosure(roots: readonly string[], read: SourceReader = readF
     if (files.has(current)) continue;
     files.add(current);
 
+    // The sole native asset is not TypeScript and must not get a meaningless TS
+    // parser pass. Its closed binding is checked above; C ABI/filter correctness
+    // has actual Linux controls plus source audit, not a pretend JS AST proof.
+    if (current === LINUX_NATIVE_ASSET) continue;
+
     const parsed = parseSource(current, read(current));
     findings.push(...parsed.findings);
 
@@ -306,6 +373,9 @@ export function scanClosure(roots: readonly string[], read: SourceReader = readF
       if (!specifier.startsWith('.')) { packages.add(specifier); continue; }
 
       const target = resolve(dirname(current), specifier).replace(/\.js$/u, '.ts');
+      if (target.endsWith('.c') && target !== LINUX_NATIVE_ASSET) {
+        unresolvable.push(`${rel(current)}: unqualified native asset ${specifier}`); continue;
+      }
       if (!existsSync(target)) { unresolvable.push(`${rel(current)}: unresolved ${specifier}`); continue; }
       queue.push(target);
     }
@@ -553,6 +623,38 @@ describe('CP-063 §4.11.1a — the worker creates no process', () => {
     ));
     expect(preGate.findings.map((f) => f.detail)).toContain('spawnSync()');
     expect(preGate.findings.some((f) => f.file === 'src/embedding/broker/worker-transport.ts')).toBe(true);
+  });
+});
+
+describe('CP-stm-093 B — the Linux worker prelude has a closed native capability', () => {
+  test('actual bootstrap closure is process-free, reaches exactly the fixed native source and binding', () => {
+    const scan = scanClosure([LINUX_BOOTSTRAP]);
+    expect(scan.unresolvable).toEqual([]);
+    expect(scan.findings).toEqual([]);
+    expect(scan.files).toContain('src/embedding/broker/ffi-linux.ts');
+    expect(scan.files).toContain('src/embedding/broker/linux-native.c');
+    expect(scan.files).not.toContain('src/embedding/broker/adapter-linux.ts');
+  });
+  test('native fork declaration, Bun spawn, process import and hidden Linux import each fail the same closure walk', () => {
+    const seed = (target: string, source: (old: string) => string): SourceReader => path =>
+      path === join(BROKER, target) ? source(readFromDisk(path)) : readFromDisk(path);
+    const fork = scanClosure([LINUX_BOOTSTRAP], seed('ffi-linux.ts', text => text.replace('symbols: {',
+      "symbols: { fork: { args: [], returns: 'int' },")));
+    expect(fork.findings.some(f => f.detail.includes('closed fixed'))).toBe(true);
+    const generic = scanClosure([LINUX_BOOTSTRAP], seed('ffi-linux.ts', text =>
+      "import { dlopen } from 'bun:ffi';\n" + text));
+    expect(generic.findings.some(f => f.detail === 'unqualified worker native import')).toBe(true);
+    for (const extra of ['const compileNative = cc; compileNative(otherOptions);',
+      'cc.call(null, otherOptions);', 'cc.apply(null, [otherOptions]);', 'export { cc };']) {
+      const alias = scanClosure([LINUX_BOOTSTRAP], seed('ffi-linux.ts', text => `${text}\n${extra}\n`));
+      expect(alias.findings.some(f => f.detail === 'Linux compiler binding escapes its sole direct call'), extra).toBe(true);
+    }
+    const spawn = scanClosure([LINUX_BOOTSTRAP], seed('linux-ownership.ts', text => 'Bun.spawn(["x"]);\n' + text));
+    expect(spawn.findings.some(f => f.detail === 'Bun.spawn()')).toBe(true);
+    const process = scanClosure([LINUX_BOOTSTRAP], seed('linux-bootstrap.ts', text => "import 'node:child_process';\n" + text));
+    expect(process.findings.some(f => f.detail === 'node:child_process')).toBe(true);
+    const hidden = scanClosure([LINUX_BOOTSTRAP], seed('linux-bootstrap.ts', text => "await import('./adapter-linux.js');\n" + text));
+    expect(hidden.findings.some(f => f.file === 'src/embedding/broker/adapter-linux.ts' && f.detail === 'Bun.spawn()')).toBe(true);
   });
 });
 

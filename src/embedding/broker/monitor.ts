@@ -149,7 +149,7 @@ import { HANDSHAKE_DEADLINE_MS, TREE_TERMINATION_EXIT_CODE } from './constants.j
 // The custody **interface** module, never a binding module (§7.2a). This keeps `monitor.ts`
 // platform-neutral: `adapter.ts`'s `selectCustodyBackend()` is what refuses an unsupported
 // platform, and nothing here acquires an FFI import.
-import type { CustodyBackend } from './custody-backend.js';
+import type { BrokerCustodyBackend, LinuxModelOwnerProof } from './custody-backend.js';
 import type { DiscoveryFailure, ProbeFn } from './discovery.js';
 import { withGenerationPair } from './discovery.js';
 import type { AclVerifier } from './failure-record.js';
@@ -180,6 +180,8 @@ import type { HealthObject } from './protocol.js';
  * `openTreeByAddress` → `terminate`), and **never a binding module directly** (§7.2a).
  */
 export interface MonitorTreeOps {
+  /** Linux only: exact last-owner proof, not a boolean assertion of death. */
+  modelOwnerProof?(): LinuxModelOwnerProof | null;
   /**
    * §4.11.3 step 1: *"verify whether the supervisor process and its tree are alive."*
    *
@@ -239,7 +241,7 @@ export interface MonitorTreeOps {
  * successful open is disposed before returning — including on the failure paths.
  */
 export function createCustodyTreeOps(
-  backend: CustodyBackend,
+  backend: BrokerCustodyBackend,
   /**
    * Bound on verified death, forwarded to `terminate`. Omitted keeps the backend's
    * {@link TREE_DEATH_VERIFICATION_MS} default.
@@ -253,6 +255,21 @@ export function createCustodyTreeOps(
    */
   deathVerificationMs?: number,
 ): MonitorTreeOps {
+  if (backend.platform === 'linux') {
+    return {
+      async treeLiveness(runtimeDirectory) {
+        if (runtimeDirectory !== backend.runtimeDirectory) return 'unavailable';
+        const live = backend.modelOwnerLiveness();
+        return live === 'unknown' ? 'unavailable' : live;
+      },
+      async terminateTree(runtimeDirectory) {
+        if (runtimeDirectory !== backend.runtimeDirectory) return { terminated: false, deathVerified: false };
+        const safe = await backend.repair(deathVerificationMs);
+        return { terminated: safe, deathVerified: safe };
+      },
+      modelOwnerProof: () => backend.modelOwnerProof(),
+    };
+  }
   return {
     async treeLiveness(runtimeDirectory: string): Promise<'alive' | 'dead' | 'unavailable'> {
       const address = await backend.deriveTreeAddress(runtimeDirectory);
@@ -443,12 +460,26 @@ export type MonitorOutcome =
       readonly reason: 'death_unverified' | 'liveness_unavailable';
       readonly detail?: string;
     }
-  /** The full sequence ran. `terminated` is false when the tree was already dead. */
+  /** An elected successor was handed off. `terminated` is false for an already-dead tree. */
   | {
       readonly status: 'repaired';
       readonly terminated: boolean;
-      readonly successor: ElectionOutcome;
+      readonly successor: Extract<ElectionOutcome, { status: 'elected' }>;
+    }
+  /** Repair reached the tree, but election did not start a successor (CP-stm-093 A1). */
+  | {
+      readonly status: 'successor_not_started';
+      readonly terminated: boolean;
+      readonly successor: Exclude<ElectionOutcome, { status: 'elected' }>;
     };
+
+/** Total classification, including defensive non-elected members unreachable under a held lease. */
+export function repairSuccessorOutcome(terminated: boolean, successor: ElectionOutcome):
+  Extract<MonitorOutcome, { status: 'repaired' | 'successor_not_started' }> {
+  return successor.status === 'elected'
+    ? { status: 'repaired', terminated, successor }
+    : { status: 'successor_not_started', terminated, successor };
+}
 
 /**
  * Did this outcome reach §4.11.3's destructive branch?
@@ -461,7 +492,8 @@ export type MonitorOutcome =
  * observation is on the far side — that {@link MonitorTreeOps} was actually called.
  */
 export function enteredRepair(outcome: MonitorOutcome): boolean {
-  return outcome.status === 'repaired' || outcome.status === 'repair_incomplete';
+  return outcome.status === 'repaired' || outcome.status === 'repair_incomplete'
+    || outcome.status === 'successor_not_started';
 }
 
 /* ------------------------------------------------------------------------- */
@@ -528,7 +560,8 @@ export type MonitorStep =
   | 'repair_liveness_unanswerable'
   | 'repair_tree_terminated'
   | 'repair_death_unverified'
-  | 'repair_successor_elected';
+  | 'repair_successor_elected'
+  | 'repair_successor_not_started';
 
 /** §4.11.3's bounded gap between the two consecutive under-lock proof probes. */
 export const M3_REPROBE_GAP_MS = 250;
@@ -1030,12 +1063,14 @@ export async function monitor(
           : { userAuthorizedGpu: request.userAuthorizedGpu }),
         lockWaitMs: request.lockWaitMs,
         heldLock: handle,
+        ...(deps.tree.modelOwnerProof ? { modelOwnerProof: deps.tree.modelOwnerProof() ?? undefined } : {}),
       },
       deps.election,
     );
 
-    note('repair_successor_elected');
-    return { status: 'repaired', terminated, successor };
+    const outcome = repairSuccessorOutcome(terminated, successor);
+    note(outcome.status === 'repaired' ? 'repair_successor_elected' : 'repair_successor_not_started');
+    return outcome;
   } finally {
     // The monitor owns the lease for the whole sequence and releases it exactly once —
     // `elect` was handed it and deliberately does not release what it did not acquire.

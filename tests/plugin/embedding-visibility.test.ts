@@ -52,6 +52,7 @@ import { getEmbeddingRealmGuard } from '../../src/write/embedding-process-guard.
 // B-01: `initializePlugin`/`shutdownPlugin` for the real-initialization arms.
 import {
   createToastAdapter,
+  createLocalBrokerNotice,
   getPluginState,
   shutdownPlugin,
   type SAMSPluginState,
@@ -75,6 +76,24 @@ function config(overrides: Partial<SamsConfig> = {}): SamsConfig {
 
 beforeEach(() => {
   resetEmbeddingHealthForTests();
+});
+
+test('CP-stm-093 3872: real local notice route reaches only its own client with exact frozen selectors', () => {
+  const a: unknown[] = [], b: unknown[] = [];
+  const ownClient = { tui: { showToast: (request: unknown) => { a.push(request); } } };
+  const otherClient = { tui: { showToast: (request: unknown) => { b.push(request); } } };
+  registerToastAdapter(createToastAdapter(otherClient)!); // most recently registered realm adapter is B
+  const local = createLocalBrokerNotice(ownClient)!;
+  local('unavailable'); local('restored');
+  expect(a).toEqual([{ body: FROZEN_TOAST_PAYLOADS['entered:broker_may_recover'] },
+    { body: FROZEN_TOAST_PAYLOADS['cleared:broker_may_recover'] }]);
+  expect((a[0] as any).body).toBe(FROZEN_TOAST_PAYLOADS['entered:broker_may_recover']);
+  expect((a[1] as any).body).toBe(FROZEN_TOAST_PAYLOADS['cleared:broker_may_recover']);
+  expect(b).toEqual([]); expect(getEmbeddingAvailability()).toEqual({ available: true });
+  expect(createLocalBrokerNotice({})).toBeUndefined();
+  const source=codeOnly('src/plugin/index.ts');
+  expect(source).toContain('onLocalBrokerNotice: createLocalBrokerNotice(input.client)');
+  expect(source).toContain('createEmbeddingProvider(resolvedConfig, undefined, options?.onLocalBrokerNotice)');
 });
 
 // ─── T-B1 — the system prompt does not follow embedding health ──────────────
@@ -148,6 +167,7 @@ describe('CP-stm-079 C-B1 — the system prompt does not follow embedding health
     'ownership_stall',
     'broker_unavailable',
     'broker_composition_refused',
+    'broker_cannot_start',
   ];
 
   type Move = readonly [step: string, apply: () => void];
@@ -288,7 +308,10 @@ describe('CP-stm-079 C-B1 — the system prompt does not follow embedding health
     try {
       const real = new SystemInstructionHandler(db, config());
       const planted = new LiveWarningHandler(db, config());
-      for (const reason of ALL_REASONS) {
+      // The removed C-09 texts exist only for the three pre-CP-stm-092 recovery classes, so the
+      // planted append can only be re-added for reasons in those classes; the healthy-prompt arm
+      // above still covers every reason, `broker_cannot_start` included.
+      for (const reason of ALL_REASONS.filter(r => embeddingRecoveryClass(r) !== 'operator_change')) {
         for (const viewer of VIEWERS) {
           for (const sessionId of [undefined, 'ses_b1'] as const) {
             const key = `${reason}/${viewer.label}/${sessionId ?? 'no session id'}`;
@@ -587,7 +610,7 @@ describe('CP-062 §10.9 / V-19 — hook_enabled: false is a stated scope boundar
     // ANCHOR for an ordering property, not the property itself. What is asserted is still
     // CP-062's frozen order — health validation precedes provider construction — and the
     // non-vacuity guard below still fails closed if the anchor stops matching.
-    const providerAt = source.indexOf('createEmbeddingProvider(resolvedConfig)');
+    const providerAt = source.indexOf('createEmbeddingProvider(resolvedConfig,');
     // Frozen order: health validation precedes provider construction.
     expect(validateAt).toBeGreaterThan(0);
     expect(providerAt).toBeGreaterThan(validateAt);
@@ -610,20 +633,17 @@ describe('CP-062 §10.9 / V-19 — hook_enabled: false is a stated scope boundar
     expect(initAt).toBeGreaterThan(registerAt);
   });
 
-  test('step 19: the stale CUDA-first auto chain is corrected in both comments', () => {
-    // The chain is WebGPU-first and platform-dependent (getDeviceChain):
-    // win32 webgpu->dml->cpu, linux webgpu->cuda->cpu, macOS webgpu->cpu.
-    // Both comments previously claimed CUDA -> DML -> CPU.
+  test('step 19: comments name GPU default and explicit computer-layer CPU-only, never a CPU fallback', () => {
+    // CP-stm-106 intentionally supersedes the old WebGPU-to-CPU auto chain.
     for (const path of ['src/plugin/index.ts', 'src/plugin/config.ts']) {
       const source = readFileSync(join(PACKAGE_ROOT, path), 'utf8');
       expect(source.includes('(CUDA \u2192 DML \u2192 CPU)')).toBe(false);
       expect(source.includes("'auto' \u2192 CUDA")).toBe(false);
     }
-    // And the corrected text names WebGPU first.
     expect(readFileSync(join(PACKAGE_ROOT, 'src/plugin/config.ts'), 'utf8'))
-      .toContain('WebGPU \u2192 DML/CUDA by platform \u2192 CPU');
+      .toContain('CPU-only requires an explicit computer-layer CPU key');
     expect(readFileSync(join(PACKAGE_ROOT, 'src/plugin/index.ts'), 'utf8'))
-      .toContain('WebGPU-first');
+      .toContain('GPU by default, CPU-only by explicit global config');
   });
 
   test('no test or document claims instruction coverage under hook_enabled: false', () => {
@@ -816,15 +836,22 @@ describe('CP-062 §12.10 V-23 — frozen toast text is byte-exact', () => {
       variant: 'info',
       duration: 8000,
     },
+    // CP-stm-092 P7 §4 step 5, verbatim.
+    'entered:operator_change': {
+      title: 'SAMS: semantic embeddings unavailable',
+      message: 'SAMS could not start its separate embedding service in this OpenCode process, so semantic search is unavailable. Keyword/FTS retrieval remains available. Restarting alone will not change this: it needs a change of platform support, installation or configuration; sams_status shows the cause. Where SAMS supports it, "embedding_broker_enabled": false in sams.json runs the model inside each newly opened OpenCode window instead, without the service\'s crash isolation.',
+      variant: 'warning',
+      duration: 16000,
+    },
   };
 
-  test('all five toast payloads are byte-identical to the CP literals', () => {
+  test('all six toast payloads are byte-identical to the CP literals', () => {
     const selectors = [
       'entered:replace_realm', 'entered:may_self_clear',
       'entered:broker_may_recover', 'escalated:replace_realm',
-      'cleared:broker_may_recover',
+      'cleared:broker_may_recover', 'entered:operator_change',
     ] as const;
-    expect(Object.keys(FROZEN_TOAST_PAYLOADS)).toHaveLength(5);
+    expect(Object.keys(FROZEN_TOAST_PAYLOADS)).toHaveLength(6);
     for (const selector of selectors) {
       const shipped = FROZEN_TOAST_PAYLOADS[selector];
       const cp = CP_TOAST_PAYLOADS[selector]!;
@@ -845,7 +872,7 @@ describe('CP-062 §12.10 V-23 — frozen toast text is byte-exact', () => {
     for (const selector of [
       'entered:replace_realm', 'entered:may_self_clear',
       'entered:broker_may_recover', 'escalated:replace_realm',
-      'cleared:broker_may_recover',
+      'cleared:broker_may_recover', 'entered:operator_change',
     ] as const) {
       expect(FROZEN_TOAST_PAYLOADS[selector]).toBeDefined();
     }
@@ -876,10 +903,20 @@ describe('CP-062 §12.10 V-23 — frozen toast text is byte-exact', () => {
     const escalated = FROZEN_TOAST_PAYLOADS['escalated:replace_realm'].message;
     expect(escalated).toContain('It will no longer clear on its own; recovery is replacement of that process');
     expect(escalated).not.toContain('may clear on its own');
+
+    // CP-stm-092 P7: a broker that cannot be built is ended by an operator change, not by a
+    // restart and not by the service returning.
+    const operator = FROZEN_TOAST_PAYLOADS['entered:operator_change'].message;
+    expect(operator).toContain('Restarting alone will not change this');
+    expect(operator).toContain('platform support, installation or configuration');
+    expect(operator).toContain('sams_status shows the cause');
+    expect(operator).not.toContain('replacement of that process');
+    expect(operator).not.toContain('may clear on its own');
+    expect(operator).not.toContain('has not settled');
   });
 
-  test('all five toast payloads are byte-identical and frozen', () => {
-    expect(Object.keys(FROZEN_TOAST_PAYLOADS)).toHaveLength(5);
+  test('all six toast payloads are byte-identical and frozen', () => {
+    expect(Object.keys(FROZEN_TOAST_PAYLOADS)).toHaveLength(6);
     expect(Object.isFrozen(FROZEN_TOAST_PAYLOADS)).toBe(true);
     for (const [selector, payload] of Object.entries(FROZEN_TOAST_PAYLOADS)) {
       expect(Object.isFrozen(payload)).toBe(true);
@@ -976,19 +1013,20 @@ describe('CP-062 audit finding MF-12 - the real toast adapter rejects non-frozen
     expect(calls.length).toBe(0);
   });
 
-  test('all five frozen payloads dispatch, and nothing else does', () => {
+  test('all six frozen payloads dispatch, and nothing else does', () => {
     const { calls, client } = harness();
     const adapter = adapterFor(client);
 
     for (const selector of Object.keys(FROZEN_TOAST_PAYLOADS) as Array<keyof typeof FROZEN_TOAST_PAYLOADS>) {
       adapter(FROZEN_TOAST_PAYLOADS[selector]);
     }
-    expect(calls.length).toBe(5);
+    expect(calls.length).toBe(6);
 
     // A structural COPY of a frozen payload is still rejected — identity, not shape, is what
-    // the closed adapter checks, and B3's added payload does not weaken that.
+    // the closed adapter checks, and B3's (and CP-stm-092 P7's) added payload does not weaken that.
     adapter({ ...FROZEN_TOAST_PAYLOADS['escalated:replace_realm'] } as never);
-    expect(calls.length).toBe(5);
+    adapter({ ...FROZEN_TOAST_PAYLOADS['entered:operator_change'] } as never);
+    expect(calls.length).toBe(6);
   });
 
   test('R-05 with no client, NOTHING is registered on the health module', () => {

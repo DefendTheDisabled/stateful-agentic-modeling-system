@@ -64,6 +64,7 @@ import type { ExecutionProvider } from '../../src/embedding/broker/execution-pro
 import { AvailabilitySeam } from '../../src/embedding/broker/availability.js';
 import { EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_ID } from '../../src/constants.js';
 import { cleanupDb, createTestDb, seedProjectMeta } from '../fixtures/test-helpers.js';
+import { TEST_VECTOR_ATTRIBUTION } from '../fixtures/cp106-vectors.js';
 import {
   SPY_DIMENSIONS,
   createProviderSpy,
@@ -169,7 +170,11 @@ function providerEdges(absolute: string): ProviderEdge[] {
       for (const arg of node.arguments ?? []) {
         if (ts.isObjectLiteralExpression(arg)) {
           for (const prop of arg.properties) {
-            if (ts.isPropertyAssignment(prop) && prop.name.getText(source) === 'embeddingProvider') {
+            // CP-stm-106 G1: the embedding recovery runtime takes its handle as `provider:`; that key
+            // counts only when its value is an embedding-provider expression, so no other
+            // `provider` option can enter the census.
+            if (ts.isPropertyAssignment(prop) && (prop.name.getText(source) === 'embeddingProvider'
+              || (prop.name.getText(source) === 'provider' && /[Ee]mbed/.test(prop.initializer.getText(source))))) {
               record(node, prop.initializer.getText(source));
             } else if (ts.isShorthandPropertyAssignment(prop) && prop.name.text === 'embeddingProvider') {
               record(node, 'embeddingProvider');
@@ -261,9 +266,12 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
     // CP-stm-086 D15: the file watcher and the startup file backfill moved into
     // files/startup.ts; plugin/index.ts hands that module ONE provider (the edge below), and
     // files/startup.ts forwards it class-agnostically (asserted in its own test).
+    // CP-stm-106 G1 (§2.3 resumeEmbeddingDrains): the startup state drain moved from this file into
+    // the embedding recovery runtime, which plugin/index.ts constructs with ONE handle; the runtime
+    // forwards it class-agnostically (asserted in its own test below).
     for (const callee of [
       'createSessionIndexRunner',
-      'backfillStateEntryEmbeddings',
+      'createEmbeddingRecoveryRuntime',
       'runFileIndexStartup',
     ]) {
       const found = byCallee.get(callee) ?? [];
@@ -299,6 +307,18 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
     expect(/backgroundEmbeddingProvider|embeddingProviders\.|foreground/i.test(text.replace(/\/\/.*$|\/\*[\s\S]*?\*\//gm, ''))).toBe(false);
   });
 
+  test('embedding-recovery-runtime.ts - the state drain and the vector job forward the handle the runtime was given (CP-stm-106 G1)', () => {
+    // CP-stm-106 added this module between plugin/index.ts (BACKGROUND, asserted above) and the state
+    // drain and one-time vector job. Like maintenance.ts it must name no class.
+    const file = join(SRC_ROOT, 'lifecycle', 'embedding-recovery-runtime.ts');
+    const text = readFileSync(file, 'utf8');
+    const code = text.replace(/\/\/.*$|\/\*[\s\S]*?\*\//gm, '');
+    expect(/backgroundEmbeddingProvider|embeddingProviders\.|foreground/i.test(code)).toBe(false);
+    expect(code).toContain('const { db, provider } = options;');
+    expect(code).toMatch(/backfillStateEntryEmbeddings\(db, provider,/);
+    expect(code).toMatch(/runVectorCurrencyJob\(db, provider,/);
+  });
+
   test('message.ts - the every-20th-session maintenance turn is driven by the FOREGROUND handle', () => {
     // §7.2c: "the blocking maintenance drain foreground". The handle travels
     // plugin/index.ts (foreground const) → MessageHandler deps → runProgrammaticMaintenance.
@@ -328,7 +348,7 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
     expect(/\bprocessSessionBatch\(|\breconcileMissingSessionMessages\(/.test(text)).toBe(false);
   });
 
-  test('all THIRTEEN direct provider calls are present, in BOTH of their call forms', () => {
+  test('all SIXTEEN direct provider calls (the thirteen plus the CP-106 vector job) are present, in BOTH of their call forms', () => {
     // §7.2c: "The current tree contains thirteen direct provider-call coordinates across ten
     // modules." Measured here rather than trusted, and the measurement exposed something a
     // careless assertion would have hidden: the thirteen are written in TWO syntactic forms.
@@ -347,11 +367,20 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
     // untouched. The census therefore still measures THIRTEEN across TEN modules — the totals
     // below are unchanged, and this counter is widened to follow the rename rather than
     // relaxed to tolerate it.
+    //
+    // CP-stm-106 G1: the five query sites now call the free helper `queryVector(provider, ...)`
+    // (embedding/query.ts, the only query path, which reaches the provider through
+    // embedQueryAttributed), so the counter follows that rename too. CP-106 also adds a producer
+    // module, `lifecycle/vector-currency.ts` (the one-time vector job's refresh, batch re-embed and
+    // admission probe, §2.5), whose handle is BACKGROUND through the recovery runtime (asserted in
+    // part (a)). The census is therefore SIXTEEN across ELEVEN modules: the original thirteen are
+    // unchanged in place and count, and the three new sites are named here rather than tolerated.
     const METHODS = new Set(['embedQuery', 'embedDocument', 'embedDocumentBatch']);
     const FREE_HELPERS = new Set([
       'embedDocumentBatch',
       'embedDocumentAttributed',
       'embedDocumentBatchAttributed',
+      'queryVector',
     ]);
     const countCalls = (absolute: string): number => {
       const source = parseFile(absolute);
@@ -384,6 +413,7 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
       'write/pipeline.ts': 1,
       'write/tools.ts': 3,
       'lifecycle/state-entry-backfill.ts': 1,
+      'lifecycle/vector-currency.ts': 3,
     };
 
     let total = 0;
@@ -392,8 +422,8 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
       expect({ module, measured }).toEqual({ module, measured: count });
       total += measured;
     }
-    expect(total).toBe(13);
-    expect(Object.keys(expected)).toHaveLength(10);
+    expect(total).toBe(16);
+    expect(Object.keys(expected)).toHaveLength(11);
   });
 
   test('CALIBRATION - the call counter sees both forms and no mention of either', () => {
@@ -513,6 +543,27 @@ afterEach(() => {
   cleanupDb(db);
 });
 
+/**
+ * CP-stm-106 G1 (§2.4.3): a stored vector needs an attributed, normalised producer in this build's
+ * admitted space. The spy itself stays a host-free broker fixture; this test-local wrapper adds the
+ * attributed batch method, which records through the spy's own `embedDocumentBatch`, so the call log
+ * every routing assertion reads is unchanged.
+ */
+function attributedSpy<T extends ReturnType<typeof createProviderSpy>>(spy: T): T {
+  const unitOf = (v: Float32Array): Float32Array => {
+    const norm = Math.hypot(...v);
+    return v.map(x => x / norm);
+  };
+  return Object.assign(spy, {
+    modelId: EMBEDDING_MODEL_ID, embeddingMode: 'gpu' as const,
+    async embedDocumentBatchAttributed(texts: string[]) {
+      const vectors = (await spy.embedDocumentBatch(texts)).map(v => (v ? unitOf(v) : null));
+      return { vectors, bindings: vectors.map(v => (v ? TEST_VECTOR_ATTRIBUTION.binding : null)),
+        attributions: vectors.map(v => (v ? TEST_VECTOR_ATTRIBUTION : null)) };
+    },
+  });
+}
+
 describe('CP-063 7.2c(b) - real producers drive the handle they were given', () => {
   test('the spy restatement has not drifted from src/constants.ts', () => {
     // `broker-spy.ts` restates the vector width rather than importing it, so that no host
@@ -533,6 +584,7 @@ describe('CP-063 7.2c(b) - real producers drive the handle they were given', () 
   test('POSITIVE - the state-entry drain calls the handle it was passed, and only that one', async () => {
     insertPendingEntry('census-active', 'active census content');
     const pair = createSpyPair();
+    attributedSpy(pair.foreground); attributedSpy(pair.background); // CP-stm-106 G1: storable vectors
 
     const embedded = await backfillStateEntryEmbeddings(db, pair.background, 16);
 
@@ -562,7 +614,7 @@ describe('CP-063 7.2c(b) - real producers drive the handle they were given', () 
     // §4.5 is the normative home: a one-item call takes the scalar `document` path. The drain
     // hands the façade exactly one text; this pins the composition the façade then routes.
     insertPendingEntry('census-single', 'exactly one pending text');
-    const spy = createProviderSpy('solo');
+    const spy = attributedSpy(createProviderSpy('solo')); // CP-stm-106 G1: storable vectors
 
     expect(await backfillStateEntryEmbeddings(db, spy, 16)).toBe(1);
 

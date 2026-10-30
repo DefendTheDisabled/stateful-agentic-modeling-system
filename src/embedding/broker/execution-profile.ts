@@ -186,6 +186,21 @@ export const PROFILE_BINDINGS: ReadonlyArray<{
   { executionProvider: 'webgpu', dtype: 'fp16', batchCompositionDependent: true },
 ];
 
+/** CP106 accepted verification plan row 12: incumbent admission is grandfathered from
+ * production provenance. The larger scalar/reference/batch measurement transfers to
+ * Gate 1 before any NEW binding admission; it is not claimed complete for this binding. */
+export const BINDING_ADMISSIONS = [
+  { binding: 'webgpu/fp16', mode: 'gpu', label: 'nomic-embed-text-v1.5/fp16/tp1',
+    basis: 'report80: 24 entries/12 queries vs CPU fp32 .99996/.99993; 169 stored >=.99994; one adapter/driver',
+    qualification: 'grandfathered by production provenance; new-binding measurement at Gate 1; other-vendor/driver coverage pending' },
+  { binding: 'cpu/q8', mode: 'cpu_only', label: 'nomic-embed-text-v1.5/q8/tp1',
+    basis: 'separate q8 space; incumbent deterministic scalar/batch paths',
+    qualification: 'G-PARITY-BATCH self-consistency pending; fp16-tuned thresholds uncalibrated' },
+] as const;
+export function admittedBindings(mode: 'gpu' | 'cpu_only' = 'gpu'): readonly BindingId[] {
+  return BINDING_ADMISSIONS.filter(row => row.mode === mode).map(row => row.binding);
+}
+
 /**
  * The model artifact closure each binding actually loads — **binding-dependent, and it has to
  * be** (B1).
@@ -483,6 +498,7 @@ function bindingIndependentCore(core: ComparedCore): string {
 
 /** Why a served profile is not one this client may follow onto. */
 export type ProfileFollowRefusal =
+  | 'mode_mismatch'
   /** The two sides do not agree on what the fields *mean*. Checked first, for that reason. */
   | 'profile_version'
   /**
@@ -575,7 +591,14 @@ export type ProfileFollowVerdict =
  * @param served the peer's published `executionProfile`, already key-exact by
  *   `parseHealthObject`
  */
-export function profileFollowVerdict(expected: ComparedCore, served: ComparedCore): ProfileFollowVerdict {
+export function profileFollowVerdict(expected: ComparedCore, served: ComparedCore,
+  mode: 'gpu' | 'cpu_only' = 'gpu'): ProfileFollowVerdict {
+  // Before equality: an identically CPU-configured client with NO resolved mode
+  // still defaults GPU, never infers CPU-only from a peer or an expected profile.
+  if ((served.executionProvider === 'cpu') !== (mode === 'cpu_only')
+    || (expected.executionProvider === 'cpu') !== (mode === 'cpu_only')) {
+    return { status: 'refused', reason: 'mode_mismatch' };
+  }
   if (comparedCoresEqual(expected, served)) return { status: 'identical' };
 
   // 1. Versions first: they are what makes the other seventeen fields comparable at all.
@@ -817,12 +840,14 @@ function loadedSharedObjects(): string[] | null {
 }
 
 /** The one mapped path whose basename matches, or `null` unless there is exactly one. */
-function uniqueMappedPath(objects: readonly string[], basename: string): string | null {
-  const lowered = basename.toLowerCase();
+function uniqueMappedPath(objects: readonly string[], basename: string, platform: string): string | null {
+  const fold = (value: string): string => platform === 'linux' ? value : value.toLowerCase();
+  const wanted = fold(basename);
+  const separators = platform === 'win32' ? ['\\', '/'] : ['/'];
   // The loader can list one module more than once; distinct PATHS are what constitute
   // ambiguity, so de-duplicate before counting. (Measured: the binding appears twice.)
   const hits = [...new Set(
-    objects.filter((o) => o.toLowerCase().endsWith(`${sep}${lowered}`) || o.toLowerCase().endsWith(`/${lowered}`)),
+    objects.filter(o => separators.some(separator => fold(o).endsWith(`${separator}${wanted}`))),
   )];
   return hits.length === 1 ? hits[0]! : null;
 }
@@ -846,10 +871,10 @@ function uniqueMappedPath(objects: readonly string[], basename: string): string 
  * root is what makes the two observations commensurable by construction: both now name the
  * artifact the same way, so equality means agreement rather than coincidence of formatting.
  */
-function ortPackageRelative(absolute: string): string | null {
-  const normalized = absolute.split(sep).join(posix.sep);
+function ortPackageRelative(absolute: string, platform: string): string | null {
+  const normalized = platform === 'win32' ? absolute.split('\\').join(posix.sep) : absolute;
   const marker = 'node_modules/onnxruntime-node/';
-  const at = normalized.toLowerCase().lastIndexOf(marker);
+  const at = (platform === 'linux' ? normalized : normalized.toLowerCase()).lastIndexOf(marker);
   if (at < 0) return null;
   const rel = normalized.slice(at + marker.length);
   return rel.length === 0 ? null : rel;
@@ -886,35 +911,46 @@ function fileBytes(path: string): number | null {
  *
  * @param manifest the manifest observation to cross-check against
  */
+export interface LoadedNativeView {
+  readonly platform?: string;
+  readonly arch?: string;
+  readonly sharedObjects?: readonly string[] | null;
+  readonly fileBytes?: (path: string) => number | null;
+}
+
 export function resolveLoadedNativeInferenceBuild(
   manifest: NativeInferenceBuild,
+  view: LoadedNativeView = {},
 ): NativeInferenceBuild {
   const unavailable: NativeInferenceBuild = {
     resolution: 'not_applicable', reason: 'loader_view_unavailable',
   };
 
-  const objects = loadedSharedObjects();
+  const platform = view.platform ?? process.platform;
+  const bytesOf = view.fileBytes ?? fileBytes;
+  const objects = view.sharedObjects === undefined ? loadedSharedObjects() : view.sharedObjects;
   if (objects === null) return unavailable;
 
-  const bindingAbs = uniqueMappedPath(objects, 'onnxruntime_binding.node');
+  const bindingAbs = uniqueMappedPath(objects, 'onnxruntime_binding.node', platform);
   if (bindingAbs === null) return unavailable;
 
   // The platform's native runtime library, alongside the binding.
-  const libraryName = process.platform === 'win32' ? 'onnxruntime.dll'
-    : process.platform === 'darwin' ? 'libonnxruntime.dylib' : 'libonnxruntime.so';
-  const libraryAbs = uniqueMappedPath(objects, libraryName);
+  const libraryName = platform === 'win32' ? 'onnxruntime.dll'
+    : platform === 'darwin' ? 'libonnxruntime.dylib'
+    : platform === 'linux' ? 'libonnxruntime.so.1' : 'libonnxruntime.so';
+  const libraryAbs = uniqueMappedPath(objects, libraryName, platform);
   if (libraryAbs === null) return unavailable;
 
-  const artifactRelativePath = ortPackageRelative(bindingAbs);
-  const runtimeLibraryRelativePath = ortPackageRelative(libraryAbs);
+  const artifactRelativePath = ortPackageRelative(bindingAbs, platform);
+  const runtimeLibraryRelativePath = ortPackageRelative(libraryAbs, platform);
   if (artifactRelativePath === null || runtimeLibraryRelativePath === null) return unavailable;
 
-  const artifactBytes = fileBytes(bindingAbs);
-  const runtimeLibraryBytes = fileBytes(libraryAbs);
+  const artifactBytes = bytesOf(bindingAbs);
+  const runtimeLibraryBytes = bytesOf(libraryAbs);
   if (artifactBytes === null || runtimeLibraryBytes === null) return unavailable;
 
-  const os = osNameFor();
-  const arch = archNameFor();
+  const os = osNameFor(platform);
+  const arch = archNameFor(view.arch ?? process.arch);
   if (os === null || arch === null) return unavailable;
 
   // The ABI and version come from the manifest observation, which is the only place they are
@@ -969,7 +1005,8 @@ export function resolveLoadedNativeInferenceBuild(
  */
 export interface WorkerRuntimeFacts {
   readonly nativeInferenceBuild: NativeInferenceBuild;
-  /** The process-visible `NUMBER_OF_PROCESSORS`, as a positive integer. */
+  /** OS-selected positive observation: Windows NUMBER_OF_PROCESSORS; Linux
+   * os.cpus().length. Neither asserts affinity or the actual ORT thread count. */
   readonly hostLogicalProcessors: number;
 }
 
@@ -1006,6 +1043,14 @@ export function readHostLogicalProcessors(
   if (typeof raw !== 'string' || !/^[0-9]+$/.test(raw)) return null;
   const parsed = Number(raw);
   return isPositiveInteger(parsed) ? parsed : null;
+}
+
+/** Read the fact this OS defines, never a cross-OS fallback. */
+export function readHostLogicalProcessorsFor(os: OsName,
+  environment: Readonly<Record<string, string | undefined>>, enumerateLogicalCpus: () => number): number | null {
+  if (os !== 'linux') return readHostLogicalProcessors(environment);
+  try { const count = enumerateLogicalCpus(); return isPositiveInteger(count) ? count : null; }
+  catch { return null; }
 }
 
 /** Read a dependency version from a package manifest without resolving the package. */

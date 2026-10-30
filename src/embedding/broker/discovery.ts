@@ -152,8 +152,8 @@ export function resolveRuntimeDirectory(
  * two instances that spell `LOCALAPPDATA` with different casing must reach the same object,
  * or they fork the singleton while both believing they hold it.
  */
-export function runtimeDirectoryIdentity(runtimeDirectory: string): string {
-  return createHash('sha256').update(runtimeDirectory.toLowerCase(), 'utf8').digest('hex').slice(0, 32);
+export function runtimeDirectoryIdentity(runtimeDirectory: string, platform: NodeJS.Platform = process.platform): string {
+  return createHash('sha256').update(platform === 'win32' ? runtimeDirectory.toLowerCase() : runtimeDirectory, 'utf8').digest('hex').slice(0, 32);
 }
 
 /* ------------------------------------------------------------------------- */

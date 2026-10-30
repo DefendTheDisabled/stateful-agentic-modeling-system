@@ -5,7 +5,8 @@ import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpe
 import { hybridSearch } from '../../src/read/search.js';
 import type { SearchTuning, SearchTrace } from '../../src/read/search.js';
 import { supersedeEntry, mergeEntries, updateEntry, writeEntry } from '../../src/write/tools.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+// CP-stm-106 G1 (§2.4.3-§2.4.4): vectors are compared only with produced provenance in the query's space.
+import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 import { TYPE_BOOSTS } from '../../src/constants.js';
 import { effectiveConfidence } from '../../src/utils/scoring-helpers.js';
 import type { SearchInput } from '../../src/types.js';
@@ -37,6 +38,7 @@ function seed(content: string, options: { status?: string; confidence?: number; 
     options.subject_type ?? null, options.subject_id ?? null)!.id;
   if (options.vector !== undefined) {
     db.query('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(id, vector(options.vector));
+    attestTestVectors(db, 'vec_state_entries', [id]);
     expect(db.query('SELECT rowid FROM vec_state_entries WHERE rowid = ?').get(id)).toEqual({ rowid: id });
   }
   return entryId;
@@ -68,7 +70,8 @@ describe('CP-stm-081 settings and copied-data trace', () => {
     expect(trace.candidates[0].importance_score!).toBeCloseTo(first.candidates[0].importance_score!, 10);
     expect(first).toMatchObject({ max_results: 10, list_depth: 30, as_of: null, reconstruction: null });
     expect(candidate(id)).toMatchObject({ type: 'decision', epistemic_status: 'verified', modified_at: '1999-01-01 00:00:00',
-      source: ['keyword', 'vector', 'importance'], negative_feedback_count: 0 });
+      source: ['keyword', 'vector', 'importance'] });
+    expect(candidate(id)).not.toHaveProperty('negative_feedback_count'); // CP-stm-090 B-N2
     expect(candidate(id).raw_bm25).not.toBeNull(); expect(candidate(id).importance_score).not.toBeNull();
     await search('nebula', { kFts: 1 });
     expect(await search('nebula')).toEqual(defaults);
@@ -176,6 +179,13 @@ describe('CP-stm-081 settings and copied-data trace', () => {
 });
 
 describe('CP-stm-081 supported asOf projection and pre-filter uncertainty', () => {
+  // CP-stm-091: merges and supersedes now journal every retirement field, so rules 2 and 4 apply only to rows an older
+  // build retired. These fixtures model such rows by deleting the real writer's CP-stm-091 retirement rows (the suite's
+  // established method: remove real marks, never invent journal values). Journaled retirements: cp091-history T15.
+  const legacyShape = (...entryIds: string[]) => {
+    for (const entryId of entryIds) db.query(`DELETE FROM state_history WHERE state_entry_id = (SELECT id FROM state_entries WHERE entry_id = ?)
+      AND (change_reason LIKE 'merged into %' OR change_reason LIKE 'superseded by %')`).run(entryId);
+  };
   test('rule 1 restores later supersession on keyword, vector and importance arms before filters', async () => {
     const id = seed('nebula', { vector: 0.9 });
     const later = await supersedeEntry(db, { entry_id: id, new_content: 'other', reason: 'fixture' }, null);
@@ -234,13 +244,15 @@ describe('CP-stm-081 supported asOf projection and pre-filter uncertainty', () =
     await supersedeEntry(db, { entry_id: id, new_content: 'other', reason: 'fixture' }, null);
     await search('nebula', { asOf: AS_OF }, { confidence_min: 0.85, epistemic_status: ['verified'] });
     expect(candidate(id).epistemic_status).toBe('verified'); expect(candidate(id).confidence_multiplier).toBe(effectiveConfidence(0.9));
-    expect(trace.reconstruction!.rule3_history_changes).toBe(3);
+    // CP-stm-091: the supersede's own confidence row (0.6 -> 0.3) is reversed exactly too: 2 update + 2 supersede rows.
+    expect(trace.reconstruction!.rule3_history_changes).toBe(4);
   });
 
   test('rule 2 former merged hypothesis remains reconstruction-limited after a hypothesis filter hides it', async () => {
     const old = seed('nebula', { status: 'hypothesis', confidence: 0.8 });
     const peer = seed('nebula peer'); const surviving = seed('nebula surviving', { status: 'hypothesis' });
     await mergeEntries(db, { source_entry_ids: [old, peer], content: 'merged result' }, null);
+    legacyShape(old, peer);
     const out = await search('nebula', { asOf: AS_OF }, { epistemic_status: ['hypothesis'] });
     expect(out.results.map(r => r.entry_id)).toEqual([surviving]);
     expect(trace.candidates.some(c => c.entry_id === old)).toBe(false);
@@ -256,6 +268,7 @@ describe('CP-stm-081 supported asOf projection and pre-filter uncertainty', () =
     // Deliberately remove a real writer's mark to model incomplete provenance. No invented
     // history values or manually inserted journal rows are used anywhere in these fixtures.
     db.query("DELETE FROM state_history WHERE state_entry_id = (SELECT id FROM state_entries WHERE entry_id = ?) AND field_changed = 'epistemic_status'").run(id);
+    legacyShape(id); // CP-stm-091: an older writer recorded no other retirement field either
     const out = await search('nebula', { asOf: AS_OF }, { confidence_min: 0.85, epistemic_status: ['verified'] });
     expect(out.results.map(r => r.entry_id)).toEqual([surviving]);
     expect(trace.reconstruction!.rule_counts.rule4).toBe(1); expect(trace.reconstruction!.rule_counts.rule1).toBe(0);
@@ -268,6 +281,7 @@ describe('CP-stm-081 supported asOf projection and pre-filter uncertainty', () =
       const old = seed('aubergine', { status: 'hypothesis', vector: cos });
       const peer = seed('botanical'); seed('nebula surviving', { status: 'hypothesis' });
       await mergeEntries(db, { source_entry_ids: [old, peer], content: 'merged result' }, null);
+      legacyShape(old, peer);
       const out = await search('nebula', { asOf: AS_OF }, { epistemic_status: ['hypothesis'] });
       expect(out.results).toHaveLength(1); expect(trace.candidates.some(c => c.entry_id === old)).toBe(false);
       expect(trace.reconstruction!.reconstruction_limited).toBe(expected);
@@ -279,6 +293,7 @@ describe('CP-stm-081 supported asOf projection and pre-filter uncertainty', () =
     const old = seed('aubergine', { status: 'hypothesis', triggers: ['the'] });
     const peer = seed('botanical'); seed('nebula surviving', { status: 'hypothesis' });
     await mergeEntries(db, { source_entry_ids: [old, peer], content: 'merged result' }, null);
+    legacyShape(old, peer);
     await search('nebula the', { asOf: AS_OF }, { epistemic_status: ['hypothesis'] });
     expect(trace.candidates.some(c => c.entry_id === old)).toBe(false);
     expect(trace.reconstruction!.reconstruction_limited_entry_ids).toContain(old);
@@ -368,6 +383,7 @@ describe('CP-stm-081 supported asOf projection and pre-filter uncertainty', () =
     const old = seed('aubergine', { status: 'hypothesis', prefix: uuid }); const peer = seed('botanical', { prefix: uuid });
     seed('nebula survivor', { status: 'hypothesis', prefix: uuid });
     await mergeEntries(db, { source_entry_ids: [old, peer], content: 'merged result' }, null);
+    legacyShape(old, peer);
     const base = await search('nebula', { asOf: AS_OF }, { epistemic_status: ['hypothesis'] });
     expect(trace.reconstruction!.reconstruction_limited).toBe(false);
     for (const address of ['cp081:1', 'cp081-name:1', old]) {
@@ -415,6 +431,7 @@ describe('CP-stm-081 supported asOf projection and pre-filter uncertainty', () =
     const old = seed('nebula', { status: 'hypothesis' }); const peer = seed('botanical');
     await updateEntry(db, { entry_id: old, version: 1, epistemic_status: 'asserted' }, null);
     await mergeEntries(db, { source_entry_ids: [old, peer], content: 'merged result' }, null);
+    legacyShape(old, peer);
     const out = await search('nebula', { asOf: AS_OF }, { epistemic_status: ['hypothesis'] });
     expect(out.results.map(r => r.entry_id)).toEqual([old]);
     expect(candidate(old).epistemic_status).toBe('hypothesis');

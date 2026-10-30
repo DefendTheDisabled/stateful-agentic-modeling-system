@@ -56,13 +56,12 @@ import type { RequestKind, ServiceClass } from './protocol.js';
 /* ------------------------------------------------------------------------- */
 
 /**
- * Resolve the model cache exactly as `write/embedding-core.ts` does.
+ * Resolve the host's canonical model root, using the in-process provider's legacy formula.
  *
  * This is a deliberate mirror, including the `||` (not `??`), so an empty `XDG_CACHE_HOME`
- * falls through on both sides. A divergence here would make the worker digest a different
- * closure than the provider loads — which A1 would surface as a *parity* failure when it is
- * really an attribution error, and the A3-before-A1 ordering exists precisely to keep those
- * distinguishable.
+ * falls through on both sides. CP-stm-097 A passes the resulting actual root explicitly to
+ * the worker's loader AND digest reader. The worker must not call this derivation against
+ * its child XDG_CACHE_HOME, which already contains sams/models.
  *
  * ## Why it lives HERE rather than in `worker.ts`, where it was written
  *
@@ -78,8 +77,8 @@ import type { RequestKind, ServiceClass } from './protocol.js';
  *
  * `constants.ts` is the home that costs nothing: `worker.ts` already imports this module, and
  * this module is already in the client's closure through `client.ts`. The move therefore adds
- * **no** edge to either population. `worker.ts` re-exports it so its existing importers —
- * notably `tests/fixtures/embedding-broker/client-process.ts` — keep resolving it there.
+ * **no** edge to either population. `worker.ts` retains a compatibility re-export; the
+ * client-process fixture now takes its root explicitly rather than deriving it again.
  *
  * `node:os`/`node:path` are the only new specifiers, and both are builtins that every purity
  * predicate in this codebase skips explicitly.
@@ -91,6 +90,9 @@ export function resolveModelsRoot(): string {
       : join(homedir(), '.cache'));
   return join(cacheBase, 'sams', 'models');
 }
+
+/** Private worker argv; cacheRoot is a model root, not an XDG cache base (CP-stm-097 A). */
+export const WORKER_MODELS_ROOT_FLAG = '--models-root';
 
 /**
  * The process exit code carrying the broker-private **`terminal_guard`** exit class.
@@ -553,7 +555,8 @@ export function foregroundBudgetMs(
 
 /**
  * The budget a **`background`** request carries: its own compute, with **no queueing
- * allowance and none needed**.
+ * allowance**. CP-stm-106 U6 adds a 15 s batch floor for compute spikes under load;
+ * scalar and foreground budgets retain their existing formulas.
  *
  * ## The finding
  *
@@ -564,7 +567,7 @@ export function foregroundBudgetMs(
  *
  * ## The remedy: this number is a COMPUTE budget, and only compute is charged to it
  *
- * `remainingBudgetMs` on the wire is unchanged in value and changed in meaning: the supervisor
+ * B5 kept `remainingBudgetMs` unchanged in value and changed its meaning: the supervisor
  * holds a background parent in the queue without consuming it (`queue.ts`'s class-dependent
  * expiry), and charges only the parent's own dispatch time against it. §4.5's pre-dispatch
  * staleness drop applies to the **foreground class only** — foreground staleness is what
@@ -587,17 +590,20 @@ export function backgroundBudgetMs(
   itemCount: number,
   binding: string,
 ): number {
-  return baseBudgetMs(kind, itemCount, binding);
+  const base = baseBudgetMs(kind, itemCount, binding);
+  // CP-stm-106 U6: comparison/refresh batches tolerate load spikes without changing
+  // foreground query/write deadlines, batch composition or fail-closed retry semantics.
+  return kind === 'document_batch' ? Math.max(15_000, base) : base;
 }
 
 /**
  * The largest `remainingBudgetMs` **this implementation** can put on the wire, over every
- * kind, class and legal item count on the one measured binding.
+ * kind, class and legal item count on every measured binding.
  *
- * `foreground` dominates `background` for every kind because it adds a positive term, and
- * `document_batch` at {@link EMBEDDING_MAX_BATCH_SIZE} dominates the scalars, so per binding
- * the maximum is one expression rather than a search. It is written as the explicit maximum
- * anyway, so the shape holds without re-reasoning.
+ * `foreground` dominates background scalars because it adds a positive term. Background
+ * `document_batch` has a separate 15 s floor that can exceed foreground on a fast binding,
+ * so both classes' batch budgets are included at {@link EMBEDDING_MAX_BATCH_SIZE}, where
+ * their monotone formulas reach the largest legal item-count budget.
  *
  * ## Now a maximum over EVERY measured binding — B1
  *
@@ -627,6 +633,7 @@ export const LARGEST_CLIENT_WIRE_BUDGET_MS = Math.max(
     foregroundBudgetMs('query', 1, binding),
     foregroundBudgetMs('document', 1, binding),
     foregroundBudgetMs('document_batch', EMBEDDING_MAX_BATCH_SIZE, binding),
+    backgroundBudgetMs('document_batch', EMBEDDING_MAX_BATCH_SIZE, binding),
   ]),
 );
 
@@ -1078,6 +1085,20 @@ export const WORKER_REPLACEMENT_BOUND = 3;
  * which provider those attempts use. Both apply, and the total GPU exposure is the smaller.
  */
 export const GPU_REPLACEMENT_RETRY_ALLOWANCE = 1;
+
+/** CP-stm-106: bound repeated model loads without permanently disabling GPU. */
+export const GPU_RECOVERY_DELAYS_MS = [30_000, 120_000, 600_000] as const;
+/** A new incident requires actual successful service, not elapsed idle time. */
+export const GPU_RECOVERY_STABLE_MS = 900_000;
+/** Uptime-derived boot epochs have sampling/clock noise, not exact equality. */
+export const GPU_RECOVERY_BOOT_TOLERANCE_MS = 120_000;
+export const GPU_RECOVERY_ATTENTION_AFTER = 4;
+/** De-synchronise windows; keep refused drains from spinning. */
+export const GPU_RECOVERY_PUMP_JITTER_MS = 5_000;
+export const GPU_RECOVERY_PUMP_FLOOR_MS = 60_000;
+/** At most current+one rotated log; stderr is never a retained transcript. */
+export const GPU_INCIDENT_LOG_ROTATE_BYTES = 262_144;
+export const GPU_INCIDENT_CLASSIFIER_CARRY_BYTES = 256;
 
 /**
  * PROVISIONAL (§4.9, §4.11.5). How long a **retiring** supervisor waits for the election lease
