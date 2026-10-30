@@ -68,19 +68,3 @@ export function serializeToolContent(content: unknown): string {
     return `[Attached ${item.mime}${item.name === undefined ? '' : `: ${item.name}`}]`;
   }).join('\n');
 }
-
-/** Kept-text serialization can shorten a whole carrier; it must then lose whole-entry credit. */
-export function keptCarrierIntact(row: EncodedSessionMessage): boolean {
-  if (refused(row)) return false;
-  if (row.type === 'synthetic' || row.type === 'user') return true;
-  if (row.type !== 'assistant') return false;
-  let content = false;
-  for (const item of row.content) {
-    if (item.type === 'reasoning') continue;
-    if (item.type === 'text') { content ||= item.text.length > 0; continue; }
-    if (item.state.status !== 'completed') return false;
-    content = true;
-    if (Array.from(serializeToolContent(item.state.content)).length > 1_250) return false;
-  }
-  return content;
-}

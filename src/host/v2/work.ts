@@ -11,6 +11,7 @@ import { forkSettlement, forkCopy } from './fork.js';
 import { pendingStartStore } from './pending-start.js';
 import { parseStartSelectionMs } from '../../session/stored-history.js';
 import { startOwnership } from './start-ownership.js';
+import { readRecordedCarriers } from '../../injection/held-state.js';
 
 /** Internal DTO only: host identity survives summaries without inventing authored text. */
 const identityCarrier = (sessionID: string, agent: string): OpenCodeMessage => ({
@@ -74,7 +75,8 @@ export async function registerWork(context: Context, activation: Activation, sta
   };
   const ownership = startOwnership(state.db!, state.projectPath, report);
   const history = createHookHistory(context.session, (id, agent) =>
-    state.systemInstructionHandler?.getSessionStartFacts(agent ?? 'unknown', id) ?? '', ownership);
+    state.systemInstructionHandler?.getSessionStartFacts(agent ?? 'unknown', id) ?? '', ownership,
+    id => readRecordedCarriers(state.db!, id).carrierIds);
   const minimal = new Map<string, NoticeStoreInput>();
   const pendingForkFacts = new Map<string, NoticeStoreInput>();
   const stagedAdmissions = new Map<string, string>();
@@ -331,7 +333,7 @@ export async function registerWork(context: Context, activation: Activation, sta
     try {
       if (!activation.admitting) return;
       await activation.run('work:fork', () => forks.eager(event,
-        sessionID => history.enter(sessionID, { storeOnly: true })), [], event.sessionID);
+        (sessionID, carrierIDs) => history.enter(sessionID, { storeOnly: true }, undefined, carrierIDs)), [], event.sessionID);
     } catch (error) { report('fork', error); }
   });
   activation.register(() => { void forkRegistration.dispose().catch(error => report('fork:dispose', error)); });

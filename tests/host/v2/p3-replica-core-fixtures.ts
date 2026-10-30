@@ -1,11 +1,11 @@
 /** CP107 P3d real-Core lane. Author: Associate-GPT. No server, provider or production home. */
-// Edited by: Partner-GPT 2026-10-29T21:21-05:00 — BN qualifies the owned current-Core pin; supervisor strips private overrides.
+// Edited by: Partner-GPT 2026-10-29T23:44:51-05:00 — compose qualifies owned Core657; keep hist's formatter and isolated native-hook graph.
 import { expect } from 'bun:test';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { assertPathInsideIsolationRoot, getCurrentIsolationRoot } from '../../isolation/harness.js';
 
-export const CORE_PIN = process.env.CP107_P3A_CORE_PIN ?? '66cb57a5c8a206d8f25fef27b45e2afc9da733a4';
+export const CORE_PIN = process.env.CP107_P3A_CORE_PIN ?? '657ee6c2bf3d4e3b540252e96884d18c5c46ced5';
 export const served = { providerID: 'fixture', id: 'served' };
 export const other = { providerID: 'fixture', id: 'other' };
 export const tokens = { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } };
@@ -21,7 +21,7 @@ async function loadCore() {
   process.env.OPENCODE_TEST_HOME = process.env.HOME;
   expect(['1.3.14', '1.4.2']).toContain(Bun.version); // The commissioned focused matrix uses both stable runtimes.
   if (!/^[0-9a-f]{40}$/.test(CORE_PIN)) throw new Error('An explicit full Core qualification pin is required');
-  const host = process.env.CP107_P3A_HOST_ROOT ?? 'C:/ai-work/DTD/_agent-worktrees/opencode-pr/opencode_main/cp107-bn/worktree';
+  const host = process.env.CP107_P3A_HOST_ROOT ?? 'C:/ai-work/DTD/_agent-worktrees/opencode-pr/opencode_main/cp107-compose/worktree';
   const pin = Bun.spawnSync(['git', '-C', host, 'rev-parse', 'HEAD'], { env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' }, stdout: 'pipe', stderr: 'pipe' });
   expect(pin.exitCode).toBe(0); expect(pin.stdout.toString().trim()).toBe(CORE_PIN);
   const status = Bun.spawnSync(['git', '-C', host, 'diff', '--name-only', 'HEAD', '--', 'packages/core', 'packages/plugin',
@@ -38,7 +38,7 @@ async function loadCore() {
     SessionHistory: '@opencode/core/session/history', Global: '@opencode/util/global', Location: '@opencode/core/location',
     Config: '@opencode/core/config', Npm: '@opencode/util/npm', Mcp: '@opencode/core/mcp/index', Generate: '@opencode/core/generate',
     SessionExecution: '@opencode/core/session/execution', AppNodeBuilder: '@opencode/core/effect/app-node-builder',
-    LayerNode: '@opencode/util/effect/layer-node',
+    LayerNode: '@opencode/util/effect/layer-node', PluginHooks: '@opencode/core/plugin/hooks', Instance: '@opencode/core/instance/service',
   };
   const m: Record<string, any> = {};
   await Promise.all(Object.entries(names).map(async ([key, name]) => {
@@ -46,13 +46,14 @@ async function loadCore() {
   }));
   const location = await import(pathToFileURL(join(host, 'packages/core/test/fixture/location.ts')).href);
   const mcp = await import(pathToFileURL(join(host, 'packages/core/test/fixture/mcp.ts')).href);
-  return { ...m, root, tempLocationLayer: location.tempLocationLayer, emptyMcpLayer: mcp.emptyMcpLayer } as Record<string, any>;
+  const { toLLMMessages } = await import(pathToFileURL(join(host, 'packages/core/src/session/runner/to-llm-message.ts')).href);
+  return { ...m, root, toLLMMessages, tempLocationLayer: location.tempLocationLayer, emptyMcpLayer: mcp.emptyMcpLayer } as Record<string, any>;
 }
 export type Core = Awaited<ReturnType<typeof loadCore>>;
 let loaded: Promise<Core> | undefined;
 
 /** Same fixture replacements as Core test/plugin/fixture.ts, with Transfer added to the SAME graph/DB. */
-export async function realCore(body: (m: Core, host: any, ctx: any) => any) {
+export async function realCore(body: (m: Core, host: any, ctx: any) => any, options: { localInstance?: boolean } = {}) {
   const m = await (loaded ??= loadCore()), { Effect: E, Layer } = m.effect;
   const npm = Layer.succeed(m.Npm.Service, m.Npm.Service.of({
     add: (name: string) => E.succeed({ directory: '', name }), resolve: (name: string) => E.succeed({ directory: '', name }),
@@ -67,6 +68,9 @@ export async function realCore(body: (m: Core, host: any, ctx: any) => any) {
     m.Location.node.replace(m.tempLocationLayer), m.Npm.node.replace(npm), m.Config.node.replace(m.Config.testLayer()),
     m.Mcp.node.replace(m.emptyMcpLayer), m.Generate.node.replace(Layer.succeed(m.Generate.Service, { text: () => E.succeed('') })),
     m.SessionExecution.node.replace(m.SessionExecution.noopLayer),
+    // Native-hook lane stays in this already-isolated Location graph. A production
+    // Location boot would replace its fixture services and start provider discovery.
+    ...(options.localInstance ? [m.Instance.node.replace(Layer.succeed(m.Instance.Service, { provide: () => (effect: any) => effect }))] : []),
   ]);
   const network: string[] = [];
   const refuse = Object.assign((input: string | URL | Request) => {

@@ -7,7 +7,7 @@ import { record } from './normalize.js';
 const handled = new Set(['session.created', 'session.compaction.ended', 'session.revert.committed', 'session.forked', 'session.deleted', 'session.moved']);
 
 export interface EventEffects {
-  history: { markStale(sessionID: string): void };
+  history: { markStale(sessionID: string): void; forget?(sessionID: string): void };
   manager: SessionManager;
   created(event: Extract<SessionEvent, { type: 'session.created' }>): void | Promise<void>;
   refresh(sessionID: string): Promise<void>;
@@ -51,6 +51,8 @@ export function registerEvents(context: Context, activation: Activation, effects
         break;
       case 'session.compaction.ended':
       case 'session.revert.committed':
+        // Revert re-derives even if a Core reply accidentally reuses a revision.
+        if (accepted.type === 'session.revert.committed') effects.history.forget?.(data.sessionID);
         effects.history.markStale(data.sessionID);
         if (accepted.type === 'session.compaction.ended') effects.manager.markCompactionCompleted(data.sessionID);
         else effects.manager.markHistoryRemoval(data.sessionID);

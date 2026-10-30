@@ -11,7 +11,8 @@ function world(rows: Row[] = [start(), user('msg_user')]) {
   host.sessions.set(sid, { id: sid }); host.enableChanges();
   const set = (rows: Row[]) => host.messageRows.set(sid, rows.map((message, i) => ({ seq: i * 7 + 1, message })));
   set(rows);
-  return { host, sid, set, adapter: createHookHistory(host.session), reference: createHistoryAdapter(new S9Source(host.session)) };
+  return { host, sid, set, adapter: createHookHistory(host.session, undefined, undefined,
+    () => (host.messageRows.get(sid) ?? []).map(row => row.message.id)), reference: createHistoryAdapter(new S9Source(host.session)) };
 }
 
 test('P3-T16 reset, update, late carriers, served model and preview queries equal full S9', async () => {
@@ -24,19 +25,19 @@ test('P3-T16 reset, update, late carriers, served model and preview queries equa
         .toEqual(full.deps.readHistory!(f.sid, ['msg_carrier', 'msg_missing', 'msg_user'], view));
     }
     for (const row of f.host.messageRows.get(f.sid)!) {
-      expect(entry.lookup(row.message.id)).toEqual(full.snapshotMessages?.find(message => message.info.id === row.message.id) ?? null);
       expect(entry.authoredUserIDs.has(row.message.id)).toBe(full.authoredUserIDs.has(row.message.id));
     }
     const expected = narrowReference(full.snapshotMessages ?? []);
     expect(entry.latestAuthoredPrompt).toEqual(expected.prompt);
-    expect(entry.recentMessages).toEqual(expected.messages);
+    expect(entry.recentMessages).toEqual(expected.prompt ? [expected.prompt] : []);
     expect(entry.minimalStartPresent).toBe(full.minimalStartPresent);
     return entry;
   };
   const old = await check();
   f.set([start(), user('msg_user'), tool('msg_carrier', 'replacement answer'), compact()]);
   const changed = await check();
-  expect(old.lookup('msg_carrier')).not.toEqual(changed.lookup('msg_carrier'));
+  expect(old.lookup('msg_carrier')).toBeNull(); // Payloads are not retained, including on old invocations.
+  expect(changed.lookup('msg_carrier')).toBeNull();
   expect(old.deps.readHistory!(f.sid, []).status).toBe('available');
   const again = await check();
   expect(again.deps.presenceEpoch!(f.sid)).toBe(changed.deps.presenceEpoch!(f.sid));
@@ -59,7 +60,7 @@ test('P3-T16 every delta uses exactly the last successfully applied opaque curso
   expect(new Set(revisions).size).toBe(3);
 });
 
-test('P3-T16 native proofs are per part, recomputed for old updated carriers and late-supplied IDs', async () => {
+test('P3-T16 position-only membership ignores native echoes and old-carrier content rewrites', async () => {
   const read = tool('msg_carrier', 'intact answer'), u = user('msg_user');
   const native = compact('msg_native', 'completed', { model: served, native: { messages: [
     { id: u.id, role: 'user', content: [{ type: 'text', text: (u as { text: string }).text }] },
@@ -69,13 +70,13 @@ test('P3-T16 native proofs are per part, recomputed for old updated carriers and
   const f = world([u, read, native]);
   const initial = await f.adapter.enter(f.sid, { served });
   expect(initial.deps.readHistory!(f.sid, []).status).toBe('available');
-  // Carrier arrives AFTER materialization; native checkpoint has no message-row ID on its tool result.
-  expect(initial.deps.readHistory!(f.sid, [read.id])).toMatchObject({ storedSnapshot: { carriers: new Map([[read.id, { inView: true }]]) } });
+  // The query arrives AFTER materialization; only its recorded position matters.
+  expect(initial.deps.readHistory!(f.sid, [read.id])).toMatchObject({ storedSnapshot: { carriers: new Map([[read.id, { inView: false }]]) } });
   f.set([u, tool(read.id, 'changed answer'), native]);
   const changed = await f.adapter.enter(f.sid, { served });
   expect(changed.deps.readHistory!(f.sid, [read.id])).toEqual((await f.reference.enter(f.sid, { served })).deps.readHistory!(f.sid, [read.id]));
   expect(changed.deps.readHistory!(f.sid, [read.id])).toMatchObject({ storedSnapshot: { carriers: new Map([[read.id, { inView: false }]]) } });
-  expect(initial.deps.readHistory!(f.sid, [read.id])).toMatchObject({ storedSnapshot: { carriers: new Map([[read.id, { inView: true }]]) } });
+  expect(initial.deps.readHistory!(f.sid, [read.id])).toMatchObject({ storedSnapshot: { carriers: new Map([[read.id, { inView: false }]]) } });
 });
 
 test('P3-T15 invalidation while changes awaits, overlapping enters and original seq update order', async () => {
@@ -98,7 +99,7 @@ test('P3-T15 invalidation while changes awaits, overlapping enters and original 
   expect(a.deps.readHistory!(f.sid, []).status).toBe('stale');
   expect(b.deps.readHistory!(f.sid, []).status).toBe('available');
   expect(peak).toBe(1); expect(calls).toBe(2);
-  expect(a.lookup('msg_callback')).toBeNull(); expect(b.lookup('msg_callback')).not.toBeNull();
+  expect(a.lookup('msg_callback')).toBeNull(); expect(b.lookup('msg_callback')).toBeNull();
 });
 
 test('P3-T16 a failed apply publishes neither partial rows nor its cursor; reset precedes equality reuse', async () => {
@@ -156,7 +157,7 @@ test('P3-T16 first delta without baseline retries once; a refused full baseline 
   }
 });
 
-test('P3-T15 eviction bounds whole-row retention to eight sessions; forget cannot resurrect an in-flight replica', async () => {
+test('P3-T15 small records do not evict at eight sessions; forget cannot resurrect an in-flight record', async () => {
   const f = world(), original = f.host.session.changes!, afters: Array<{ id: string; after?: string }> = [];
   f.host.session.changes = async input => { afters.push({ id: input.sessionID, after: input.after }); return original(input); };
   const old = await f.adapter.enter(f.sid, { served });
@@ -165,8 +166,8 @@ test('P3-T15 eviction bounds whole-row retention to eight sessions; forget canno
     f.host.messageRows.set(sid, [{ seq: 1, message: user(`msg_lru_${n}`) }]);
     await f.adapter.enter(sid, { served });
   }
-  await f.adapter.enter(f.sid, { served }); expect(afters.at(-1)!.after).toBeUndefined();
-  expect(old.lookup('msg_user')).not.toBeNull(); // eviction does not revoke an invocation's immutable root
+  await f.adapter.enter(f.sid, { served }); expect(afters.at(-1)!.after).toBeString();
+  expect(old.lookup('msg_user')).not.toBeNull(); // unrelated sessions do not revoke an invocation's record
   const entered = deferred(), release = deferred();
   f.host.session.changes = async input => { afters.push({ id: input.sessionID, after: input.after }); const result = await original(input); entered.resolve(); await release.promise; return result; };
   const pending = f.adapter.enter(f.sid, { served }); await entered.promise;
@@ -176,7 +177,7 @@ test('P3-T15 eviction bounds whole-row retention to eight sessions; forget canno
   await f.adapter.enter(f.sid, { served }); expect(afters.at(-1)!.after).toBeUndefined();
 });
 
-test('P3-T16 empty prompts and unmarked Task returns preserve the selection prompt and recent turn content', async () => {
+test('P3-T16 empty prompts and unmarked Task returns preserve event-first selection without retaining turns', async () => {
   const written = user('msg_written', 'The real earlier instruction'), rows = [written,
     ...Array.from({ length: 7 }, (_, n) => user(`msg_empty_${n}`, '')),
     ...Array.from({ length: 7 }, (_, n) => ({ id: `msg_task_${n}`, type: 'synthetic', text: `Task result ${n}`, time: { created: n } } as Row))];
@@ -185,23 +186,20 @@ test('P3-T16 empty prompts and unmarked Task returns preserve the selection prom
   expect(entry.recentMessages.length).toBeLessThan(rows.length);
   const reader = MessageHandler.prototype; // these pure text-query methods do not use constructor dependencies
   expect(reader.extractLatestUserPrompt(entry.recentMessages)).toBe(reader.extractLatestUserPrompt(full.snapshotMessages!));
-  // turnIndex is relative to the supplied window and has no consumers (source footprint); contents/order are preserved.
-  const contents = (messages: typeof entry.recentMessages) => reader.getRecentTurns(messages).map(({ turnIndex: _index, ...turn }) => turn);
-  expect(contents(entry.recentMessages)).toEqual(contents(full.snapshotMessages!));
+  expect(entry.recentMessages).toEqual([entry.latestAuthoredPrompt!]); // Event-first does not form change notices.
 });
 
-test('P3-T16 output DTO mutation and a missing preview cannot corrupt or misreport the reused replica', async () => {
+test('P3-T16 output DTO mutation and a missing preview cannot corrupt or misreport the reused record', async () => {
   const f = world([start(), user('msg_user'), tool('msg_tool', 'read result')]);
   const entry = await f.adapter.enter(f.sid, { served }), read = entry.deps.readHistory!(f.sid, []);
   if (read.status !== 'available') throw new Error('Expected available');
   read.storedSnapshot.presence.present = false;
-  const dto = entry.lookup('msg_tool')!;
-  expect(dto.parts[0].type).toBe('tool');
-  const part = dto.parts[0] as unknown as { state: { input: { filePath: string } } };
-  part.state.input.filePath = 'mutated by caller';
+  const dto = entry.latestAuthoredPrompt!;
+  (dto.parts[0] as { text: string }).text = 'mutated by caller';
   const again = await f.adapter.enter(f.sid, { served });
   expect(again.deps.readHistory!(f.sid, [])).toMatchObject({ storedSnapshot: { presence: { present: true } } });
-  expect(again.lookup('msg_tool')).not.toEqual(dto);
+  expect(again.latestAuthoredPrompt).not.toEqual(dto);
+  expect(again.lookup('msg_tool')).toBeNull();
   await f.adapter.enter(f.sid, { served }, { beforeID: 'msg_missing' });
   expect(f.adapter.status.read(f.sid).s9.status).toBe('available');
 });
