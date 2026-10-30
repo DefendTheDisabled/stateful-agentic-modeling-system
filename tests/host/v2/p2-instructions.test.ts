@@ -1,4 +1,4 @@
-/** CP-stm-107 P2b1: v1 byte preservation and the shared, frozen instruction split. */
+/** CP-stm-107 BN: v1 byte preservation against the independently owned final3 control. */
 import { afterEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
@@ -7,22 +7,15 @@ import {
   type InstructionCase,
 } from './p2-instructions-fixtures.js';
 
-// Captured BEFORE the product edit from clean 0298238 with the receipt script.
-// These are not derived from the split or the prompt loader under test.
-const V1_BASE = { sha256: 'ac92bff538fcf99cc5d417b5ad5d551de5beb878dca1ea26ac04746ae6bf199d', bytes: 8892 };
-const V1_MANAGER = [
-  V1_BASE,
-  { sha256: '16ad4780e94ddb1df24c97f6f4a0bed3a4e7dc78ae56ec3449cc93ee602ee7bc', bytes: 9430 },
-  { sha256: 'acfdeca00579cf4660889e2181437f336ae0050c007b178c4bed1a7bf8e246c4', bytes: 9545 },
-  { sha256: 'c19c68c5fc42867c39f5b70a9716c306befb0e5058dbbad131ed9838eeb9c290', bytes: 10083 },
-];
-const V1_OTHER = {
-  primary: V1_BASE,
-  subagent: { sha256: '83baffd6eb77649ac3390f477639d36d16d5e462bf0769e47a44adbf6696279f', bytes: 4849 },
-  excluded: null,
-  'onboarding-manager': { sha256: '4b8eb038c5748c3c20841d268301f86b05b1bec43b49c2e6f11cd0538863cd9a', bytes: 829 },
-  setup: { sha256: '33bb0f30b8da18cffbb6e9eef906280d6eac4eca268174e3d77ae3764dfcff74', bytes: 9581 },
-};
+// final3 revised the prompt bodies. Never re-pin to a hash obtained from the candidate:
+// run the original unsplit getter from an exact, clean, independently installed final3.
+const buildN = 'C:/ai-work/DTD/_agent-worktrees/state-model/sams/cp107-bn/control';
+const pin = Bun.spawnSync(['git', '-C', buildN, 'rev-parse', 'HEAD'], { stdout: 'pipe', stderr: 'pipe' });
+if (pin.exitCode !== 0 || pin.stdout.toString().trim() !== '2e87a360ba771a810855dbfacb15a0a427452b2a'
+  || Bun.spawnSync(['git', '-C', buildN, 'diff', '--quiet', 'HEAD', '--'], { stdout: 'pipe', stderr: 'pipe' }).exitCode !== 0)
+  throw new Error('BN instruction oracle requires the exact clean final3 control');
+const { SystemInstructionHandler: BuildNInstructions } = await import(`file:///${buildN}/src/plugin/system-instructions.ts`);
+const { CONFIG_DEFAULTS: BUILD_N_DEFAULTS } = await import(`file:///${buildN}/src/plugin/config.ts`);
 
 // Independent literals protect the fact wording, delimiters, and block order.
 const PENDING = '\n\n## Pending compact_summary Generation\n\n'
@@ -45,15 +38,17 @@ function setup(fixture: InstructionCase = instructionCases[0], pending = false, 
 }
 afterEach(() => { for (const db of open.splice(0)) db.close(); });
 
-describe('P2-T9 v1 frozen-byte oracle', () => {
+describe('P2-T9 v1 final3 frozen-control byte oracle', () => {
   for (const fixture of instructionCases) for (const pending of [false, true]) for (const fit of [false, true]) {
     test(`${fixture.name}/pending=${pending}/fit=${fit}`, () => {
-      const { handler } = setup(fixture, pending, fit);
+      const { db, handler } = setup(fixture, pending, fit);
       const combined = handler.getInstructions(fixture.agent, fixture.subagent, SESSION_ID);
-      const expected = fixture.name === 'manager' ? V1_MANAGER[Number(pending) * 2 + Number(fit)] : V1_OTHER[fixture.name];
-      expect(combined === null ? null : {
-        sha256: createHash('sha256').update(combined).digest('hex'), bytes: Buffer.byteLength(combined),
-      }).toEqual(expected);
+      const expected = new BuildNInstructions(db, { ...BUILD_N_DEFAULTS, state_update_agents: [...fixture.agents] })
+        .getInstructions(fixture.agent, fixture.subagent, SESSION_ID);
+      console.log('BN_INSTRUCTION_ORACLE', JSON.stringify({ case: fixture.name, pending, fit,
+        sha256: expected === null ? null : createHash('sha256').update(expected).digest('hex'),
+        bytes: expected === null ? 0 : Buffer.byteLength(expected) }));
+      expect(combined).toBe(expected);
 
       // Exercise a cold split path, not just the combined getter's cached result.
       const split = setup(fixture, pending, fit).handler;

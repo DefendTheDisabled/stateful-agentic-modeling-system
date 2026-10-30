@@ -100,7 +100,8 @@ test('packet b probe distinguishes missing files from directories, errors, compl
     expect(configuredModelAbsence(CONFIG_DEFAULTS)).toBeUndefined();
     expect(configuredModelAbsence({ ...CONFIG_DEFAULTS, embedding_broker_enabled: false })).toBeUndefined();
     probe.mockReturnValue({ base, files: ['tokenizer.json', 'onnx/partial.onnx'] });
-    expect(configuredModelAbsence(CONFIG_DEFAULTS)?.localUnavailable?.missing_artifacts).toEqual(['partial.onnx']);
+    const absent = configuredModelAbsence(CONFIG_DEFAULTS)?.localUnavailable;
+    expect(absent && 'missing_artifacts' in absent ? absent.missing_artifacts : undefined).toEqual(['partial.onnx']);
   } finally { probe.mockRestore(); }
   const a = production.expectedModelArtifacts('webgpu')!, b = production.expectedModelArtifacts('webgpu')!;
   expect(a.files).toContain('tokenizer.json'); expect(a.files).toContain('tokenizer_config.json');
@@ -148,7 +149,8 @@ test('packet b config virtual fill matches successful v1 create/backfill across 
         if (global !== undefined) writeFileSync(join(xdg, 'opencode/sams.json'), global);
         if (layout !== 'none' && custom !== undefined) writeFileSync(join(env.OPENCODE_CONFIG_DIR!, 'sams.json'), custom);
         const before = tree(f.root), sources: ConfigSource[] = [];
-        configs.push(resolveConfig(f.directory, env, { persist, sources }));
+        const config = resolveConfig(f.directory, env, { persist, sources });
+        configs.push({ ...config, embedding_mode_config_file: config.embedding_mode_config_file?.replace(f.root, '<fixture>') });
         if (!persist) expect(tree(f.root)).toEqual(before);
         for (const source of sources) {
           if (source.state !== 'read') expect(source).not.toHaveProperty('missing_keys');
@@ -197,17 +199,18 @@ function stamped(path: string, rows: readonly { version: number; name: string }[
   mkdirSync(dirname(path), { recursive: true });
   const db = new Database(path, { create: true });
   if (wal) db.exec('PRAGMA journal_mode=WAL');
-  db.exec('CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT)');
-  for (const row of rows) db.run('INSERT INTO schema_migrations VALUES (?,?)', [row.version, row.name]);
+  db.exec("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT, applied_at TEXT DEFAULT (datetime('now')))");
+  for (const row of rows) db.run('INSERT INTO schema_migrations(version,name) VALUES (?,?)', [row.version, row.name]);
   return db;
 }
 test('packet b schema admission accepts known/subset/unstamped and refuses newer, foreign-slot and federation stamps', () => {
   const f = fixture('packet-b-stamps'), known = getMigrationManifest();
+  expect(known.map(row => row.version)).toEqual(Array.from({ length: 18 }, (_, i) => i + 1));
   for (const rows of [known, known.slice(0, 2), []]) {
     const path = join(f.root, crypto.randomUUID() + '.db'), db = stamped(path, rows); db.close();
     expect(() => admitDatabase(path)).not.toThrow();
   }
-  for (const [rows, federation] of [[[{ version: 999, name: 'future' }], false],
+  for (const [rows, federation] of [[[{ version: 19, name: 'future' }], false], [[{ version: 999, name: 'future' }], false],
     [[{ version: known[0].version, name: 'foreign' }], false], [known.slice(0, 1), true]] as const) {
     const path = join(f.root, crypto.randomUUID() + '.db'), db = stamped(path, rows); db.close();
     const before = tree(dirname(path));
@@ -243,8 +246,8 @@ test('packet b setup refuses project/federation before any writable open, state 
 });
 
 test('packet b federation shape admits 3.x and refuses unknown columns, indexes, triggers and views without writes', () => {
-  for (const mutation of ['', 'ALTER TABLE projects ADD COLUMN missing_since TEXT',
-    'CREATE INDEX idx_projects_active_path ON projects(path)', 'CREATE INDEX foreign_index ON registry_entries(title)',
+  for (const mutation of ['', 'ALTER TABLE projects ADD COLUMN future_column TEXT',
+    'DROP INDEX idx_projects_active_path; CREATE INDEX idx_projects_active_path ON projects(path)', 'CREATE INDEX foreign_index ON registry_entries(title)',
     'CREATE TRIGGER foreign_trigger AFTER INSERT ON projects BEGIN SELECT 1; END',
     'CREATE VIEW foreign_view AS SELECT id FROM projects']) {
     const f = fixture('packet-b-federation-shape'), db = openFederation(f.root);
@@ -258,8 +261,8 @@ test('packet b federation shape admits 3.x and refuses unknown columns, indexes,
   }
 });
 
-test('packet b federation guard refuses an unstamped federation built by Build N own code, byte-identical', async () => {
-  const buildN = 'C:/ai-work/DTD/_agent-worktrees/state-model/state-model/field-build-n-final3/worktree/sams';
+test('BN federation guard admits genuine final3 federation from the owned control, byte-identical at admission', async () => {
+  const buildN = 'C:/ai-work/DTD/_agent-worktrees/state-model/sams/cp107-bn/control';
   const head = Bun.spawnSync(['git', '-C', buildN, 'rev-parse', 'HEAD'], { stdout: 'pipe', stderr: 'pipe' });
   expect(head.exitCode).toBe(0); expect(head.stdout.toString().trim()).toBe('2e87a360ba771a810855dbfacb15a0a427452b2a');
   expect(Bun.spawnSync(['git', '-C', buildN, 'diff', '--quiet', 'HEAD', '--'], { stdout: 'pipe', stderr: 'pipe' }).exitCode).toBe(0);
@@ -271,23 +274,21 @@ test('packet b federation guard refuses an unstamped federation built by Build N
   expect(db.query<any, []>('SELECT COUNT(*) AS n FROM schema_migrations').get().n).toBe(0);
   db.close();
   const path = join(f.root, '.sams/federation.db'), before = readFileSync(path);
-  expect(() => admitDatabase(path, true)).toThrow(newerRefusal);
+  expect(() => admitDatabase(path, true)).not.toThrow();
   expect(readFileSync(path)).toEqual(before);
   writeFileSync(join(f.directory, 'sams.json'), JSON.stringify({ federation_root: f.root }));
   const host = fakeHost(f.directory);
-  cleanups.push(await setup(host, { environment: f.environment, embeddingProvider: null,
-    observe() { throw new Error('Build N federation reached the initializer'); } }));
-  expect(host.tools.size).toBe(0);
-  expect(host.rpcEvents.map(event => event.selector)).toEqual(['disabled:newer_database']);
-  expect(existsSync(join(f.directory, '.state'))).toBe(false);
-  expect(existsSync(join(f.directory, '.gitignore'))).toBe(false);
-  expect(readFileSync(path)).toEqual(before);
+  cleanups.push(await setup(host, { environment: f.environment, embeddingProvider: null }));
+  expect(host.tools.has('sams_finding')).toBe(true);
+  expect(host.rpcEvents.map(event => event.selector)).not.toContain('disabled:newer_database');
+  expect(existsSync(join(f.directory, '.state'))).toBe(true);
+  expect(existsSync(join(f.directory, '.gitignore'))).toBe(true);
 });
 
 test('packet b admission sees uncheckpointed WAL stamps and preserves existing DB/WAL bytes', () => {
   const f = fixture('packet-b-wal'), path = join(f.root, 'wal.db'), db = stamped(path, [], true);
   try {
-    db.run('INSERT INTO schema_migrations VALUES (999, ?)', ['newer-in-wal']);
+    db.run('INSERT INTO schema_migrations(version,name) VALUES (999, ?)', ['newer-in-wal']);
     const main = readFileSync(path), wal = readFileSync(path + '-wal');
     expect(() => admitDatabase(path)).toThrow(newerRefusal);
     expect(readFileSync(path)).toEqual(main); expect(readFileSync(path + '-wal')).toEqual(wal);
@@ -321,7 +322,8 @@ test('packet b routed rating and Mode3 batch refuse newer targets while local lo
   logMode3Retrievals(db, [{ entry_id: localId, content: 'local' }, { entry_id: remoteId, content: 'remote' }],
     'cp084-session', fed.fed, { afterRemoteWritableOpen() { remoteOpened = true; } });
   expect(remoteOpened).toBe(false); expect(body(remote.db, remoteId).access_count).toBe(before);
-  expect(body(db, localId).access_count).toBeGreaterThan(0); expect(readFileSync(remote.dbPath)).toEqual(main);
+  expect(db.query("SELECT count(*) AS n FROM injection_log WHERE session_id='cp084-session'").get()).toEqual({ n: 1 });
+  expect(readFileSync(remote.dbPath)).toEqual(main);
   remote.db.run('DELETE FROM schema_migrations');
   expect(() => rateRetrieval(db, { entry_id: remoteId, useful_score: 0.8, retrieval_mode: 'direct_get' }, null, fed.fed)).not.toThrow();
 });

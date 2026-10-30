@@ -68,7 +68,7 @@ test('P1-T4: physical tool/permission/event/backfill effects cancel before DB cl
   });
   const { provider, entered, gate } = gatedProvider(p.activation.abort.signal);
   cleanups.push(() => gate.resolve());
-  run('backfill-await', () => backfillStateEntryEmbeddings(p.db, provider, 1, p.activation.abort.signal, p.host.claim));
+  run('backfill-await', () => backfillStateEntryEmbeddings(p.db, provider, 1, { signal: p.activation.abort.signal, claim: p.host.claim }));
   await Promise.all([entered.promise, handlerEntered.promise]);
   expect(consent.pending.size).toBe(1);
   let rowsBeforeClose = -1;

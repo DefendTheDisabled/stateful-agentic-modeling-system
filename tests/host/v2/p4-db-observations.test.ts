@@ -7,7 +7,7 @@ import { Worker } from 'node:worker_threads';
 import { resolveDatabasePath } from '../../../src/host/v2/db-path.js';
 import { sessionDatabase, probeSessionDatabase } from '../../../src/host/v2/session-db.js';
 import { ancestry, observationHost } from '../../../src/host/v2/observations.js';
-import { v2Database, seedSession, seedMessage } from './fixtures/v2-db.js';
+import { v2Database, seedSession, seedMessage, listScope } from './fixtures/v2-db.js';
 import { listSessions } from '../../../src/host/v2/session-tools.js';
 
 test('P4-T4 exact native filename rule and valid-schema confusable decoys', () => {
@@ -69,7 +69,7 @@ test('P4-T5 read-only aggregate and ancestry settle under concurrent WAL writes;
   try {
     let reads=0;
     for (let i=0;i<40;i++) {
-      listSessions(reader.get(),{},'p',new Map());
+      listSessions(reader.get(),{},listScope(),new Map());
       expect(ancestry(reader.get(),'root').root).toBe('root');
       // A simultaneous truncate checkpoint completes only when our SELECTs have released.
       expect(reader.get().inTransaction).toBe(false);

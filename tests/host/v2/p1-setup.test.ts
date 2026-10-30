@@ -58,9 +58,11 @@ test('P1-T2: health validation failure unwinds every acquired handle', () => {
   });
   const symbol = Symbol.for(EMBEDDING_HEALTH_SYMBOL_KEY);
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, symbol);
+  const activation = new Activation(f.directory);
   Object.defineProperty(globalThis, symbol, { value: { incompatible: true }, configurable: true, writable: true });
   try {
-    expect(() => initializePlugin({ projectPath: f.directory, environment: f.environment, embeddingProvider: null })).toThrow();
+    expect(() => initializePlugin({ projectPath: f.directory, environment: f.environment, embeddingProvider: null,
+      host: capabilities(activation, () => {}) })).toThrow();
     expect(acquired).toHaveLength(3);
     for (const db of acquired) expect(() => db.query('SELECT 1').get()).toThrow();
   } finally {
@@ -70,7 +72,7 @@ test('P1-T2: health validation failure unwinds every acquired handle', () => {
   }
 });
 
-test('P1-T2: late metadata failure has a real armed timer; setup unwinds before rethrow [control: remove-unwind]', async () => {
+test('P1-T2: late metadata failure cancels an already-acquired host timer before rethrow [control: remove-unwind]', async () => {
   const f = fixture('cp107-metadata-unwind');
   let activation!: Activation;
   let db!: import('bun:sqlite').Database;
@@ -82,6 +84,9 @@ test('P1-T2: late metadata failure has a real armed timer; setup unwinds before 
     const unavailable = host.sessionRuntime!;
     host.sessionRuntime = input => {
       db = input.db;
+      // CP-106's recovery timer is acquired after metadata now. Exercise the same owner
+      // with a real timer acquired at an earlier optional host seam, not a fake natural order.
+      a.schedule('metadata-unwind-probe', 1000, () => { throw new Error('cancelled timer fired'); });
       db.exec("CREATE TRIGGER cp107_fail_meta BEFORE INSERT ON project_meta BEGIN SELECT RAISE(ABORT, 'cp107 metadata failure'); END");
       return unavailable(input);
     };

@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import ts from 'typescript';
 
 const root = resolve(import.meta.dir, '../../..');
+const BUILD_N = '2e87a360ba771a810855dbfacb15a0a427452b2a';
 export const protectedFiles = ['src/plugin-entry.ts', 'src/opencode-plugin.d.ts', 'src/plugin/config-hook.ts',
   'src/plugin/configured-roster.ts', 'src/plugin/liveness.ts', 'src/plugin/installer.ts', 'src/plugin/signal-registry.ts',
   'src/session/stored-history.ts', 'src/session/notice-marker.ts', 'src/session/session-access.ts',
@@ -58,10 +59,35 @@ function samsPluginSpan(source: string) {
   if (!fn || !ts.isFunctionDeclaration(fn) || !fn.body) throw new Error('samsPlugin function/hook-object span absent');
   return source.slice(fn.getStart(ast), fn.getEnd()); // no newline normalization
 }
-test('P1-2: unchanged-by-rule Git diff and exact samsPlugin function/hook bytes [control: protected-span-edit]', () => {
-  const files = git(['diff', '--exit-code', 'a9867a6', '--', ...protectedFiles]);
+/** The only admitted protected-file delta is the default-no-op caller/schema gate before remote opens. */
+function withoutAdmission(source: string): string {
+  const ast = ts.createSourceFile('session-access.ts', source, ts.ScriptTarget.Latest, true);
+  const names = new Set(['admitDatabaseFrom', 'admitRemoteDatabase']);
+  const call = (node: ts.Statement) => ts.isExpressionStatement(node) && ts.isCallExpression(node.expression)
+    && ts.isIdentifier(node.expression.expression) && names.has(node.expression.expression.text);
+  const transformed = ts.transform(ast, [context => {
+    const visit: ts.Visitor = node => {
+      if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)
+        && node.moduleSpecifier.text === '../core/remote-admission.js'
+        && node.importClause?.namedBindings && ts.isNamedImports(node.importClause.namedBindings)
+        && node.importClause.namedBindings.elements.every(item => names.has(item.name.text))) return undefined;
+      if (ts.isStatement(node) && call(node)) return undefined;
+      if (ts.isTryStatement(node) && node.tryBlock.statements.length === 2 && node.tryBlock.statements.every(call)) return undefined;
+      return ts.visitEachChild(node, visit, context);
+    };
+    return file => ts.visitNode(file, visit) as ts.SourceFile;
+  }]);
+  try { return ts.createPrinter({ removeComments: true }).printFile(transformed.transformed[0]); }
+  finally { transformed.dispose(); }
+}
+
+test('P1-2 BN: thirteen protected paths raw-equal final3; session access adds only no-op gates; exact samsPlugin bytes', () => {
+  const files = git(['diff', '--exit-code', BUILD_N, '--', ...protectedFiles.filter(file => file !== 'src/session/session-access.ts')]);
   expect(files.exitCode).toBe(0); expect(files.stdout).toBe('');
-  const baseline = git(['show', 'a9867a6:src/plugin/index.ts']);
+  const access = git(['show', `${BUILD_N}:src/session/session-access.ts`]);
+  expect(access.exitCode).toBe(0);
+  expect(withoutAdmission(readFileSync(join(root, 'src/session/session-access.ts'), 'utf8'))).toBe(withoutAdmission(access.stdout));
+  const baseline = git(['show', `${BUILD_N}:src/plugin/index.ts`]);
   expect(baseline.exitCode).toBe(0);
   const before = samsPluginSpan(baseline.stdout);
   const current = samsPluginSpan(readFileSync(join(root, 'src/plugin/index.ts'), 'utf8'));
@@ -69,11 +95,19 @@ test('P1-2: unchanged-by-rule Git diff and exact samsPlugin function/hook bytes 
   expect(samsPluginSpan(baseline.stdout.replace('export async function samsPlugin(input:', 'export async function samsPlugin(changed:'))).not.toBe(before);
 });
 
+test('BN protected-session comparator removes only actual admission calls, not confusable or unrelated effects', () => {
+  const source = 'export function value() { return 107; }';
+  expect(withoutAdmission('admitDatabaseFrom(source, path);\n' + source)).toBe(withoutAdmission(source));
+  expect(withoutAdmission('admitDatabaseFr0m(source, path);\n' + source)).not.toBe(withoutAdmission(source));
+  expect(withoutAdmission(source.replace('107', '108'))).not.toBe(withoutAdmission(source));
+  expect(withoutAdmission('try { admitDatabaseFrom(source,path); unrelated(); } catch {}\n' + source)).not.toBe(withoutAdmission(source));
+});
+
 test('packet b preservation: embedding-health bytes and v1 createToastAdapter span stay exact', () => {
-  const health = git(['show', 'a9867a6:src/core/embedding-health.ts']);
+  const health = git(['show', `${BUILD_N}:src/core/embedding-health.ts`]);
   expect(health.exitCode).toBe(0);
   expect(readFileSync(join(root, 'src/core/embedding-health.ts'))).toEqual(Buffer.from(health.stdout));
-  const before = git(['show', 'a9867a6:src/plugin/index.ts']);
+  const before = git(['show', `${BUILD_N}:src/plugin/index.ts`]);
   const span = (text: string) => {
     const ast = ts.createSourceFile('index.ts', text, ts.ScriptTarget.Latest, true);
     const fn = ast.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'createToastAdapter');

@@ -8,7 +8,7 @@ import { registerTools } from '../../../src/host/v2/tools.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { v2Database, seedSession, seedMessage } from './fixtures/v2-db.js';
+import { v2Database, seedSession, seedMessage, listScope } from './fixtures/v2-db.js';
 
 const model = { providerID: 'fixture', id: 'served' };
 const row = (type: string, id: string, extra: object = {}) => ({ id: `msg_${id}`, type, time: { created: 1000 }, ...extra }) as EncodedSessionMessage;
@@ -85,7 +85,7 @@ test('P4-T2 latest COMPLETED todowrite; all-completed nonempty, clear, failure, 
   expect(() => todoStatus([first], { ...info, revert: { messageID: 'msg_missing' } })).toThrow('boundary unavailable');
 });
 
-test('P4-T1 SQL aggregate keeps master repository scope, both subprojects, parent origin, UTC bounds and latest-message order', async () => {
+test('BN S2/P4-T1 aggregate uses exact directory plus own certificates, parent origin, UTC bounds and latest-message order', async () => {
   const db = v2Database();
   try {
     seedSession(db,'ses_a'); seedSession(db,'ses_b',{ directory: 'C:/repository/sub-b', parent: 'ses_a' });
@@ -93,17 +93,19 @@ test('P4-T1 SQL aggregate keeps master repository scope, both subprojects, paren
     for (const [i, message] of conversation().entries()) seedMessage(db,'ses_a',i+1,message.type,message,message.id);
     seedMessage(db,'ses_b',99,'user',{text:'Newest'});
     const names = new Map([['p','test']]);
-    expect(()=>listSessions(db,{},'p',names)).not.toThrow();
-    expect(listSessions(db,{},'p',names).map(row => row.session_id)).toEqual(['ses_b','ses_a']);
-    expect(listSessions(db,{},'p',names)[1].message_count).toBe(publicProjection(conversation()).length);
-    expect(listSessions(db,{ origin:'delegated' },'p',names)[0]).toMatchObject({ session_id:'ses_b', parent_id:'ses_a', origin:'delegated' });
-    expect(listSessions(db,{ from_date:'1970-01-01T00:01:00Z' },'p',names).map(row => row.session_id)).toEqual(['ses_b']);
+    expect(()=>listSessions(db,{},listScope(),names)).not.toThrow();
+    expect(listSessions(db,{},listScope(),names).map(row => row.session_id)).toEqual(['ses_a']);
+    const moved = listScope('C:/repository/sub-a', ['ses_b']);
+    expect(listSessions(db,{},moved,names).map(row => row.session_id)).toEqual(['ses_b','ses_a']);
+    expect(listSessions(db,{},moved,names)[1].message_count).toBe(publicProjection(conversation()).length);
+    expect(listSessions(db,{ origin:'delegated' },moved,names)[0]).toMatchObject({ session_id:'ses_b', parent_id:'ses_a', origin:'delegated' });
+    expect(listSessions(db,{ from_date:'1970-01-01T00:01:00Z' },moved,names).map(row => row.session_id)).toEqual(['ses_b']);
     // Selected-project aggregation must not parse unrelated projects' full payloads.
     db.query("INSERT INTO session_message VALUES ('msg_bad_foreign','ses_foreign','assistant',100,100000,100000,'not json')").run();
-    expect(()=>listSessions(db,{},'p',names)).not.toThrow();
+    expect(()=>listSessions(db,{},listScope(),names)).not.toThrow();
     expect(()=>listSessions(db,{},null,names)).toThrow(); // all-scope really visits it
     db.exec('DROP TABLE session_message');
-    expect(() => listSessions(db,{},'p',names)).toThrow();
+    expect(() => listSessions(db,{},listScope(),names)).toThrow();
   } finally { db.close(); }
 });
 

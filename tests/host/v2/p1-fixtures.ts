@@ -6,6 +6,7 @@ import { Activation } from '../../../src/host/v2/activation.js';
 import { capabilities } from '../../../src/host/v2/capabilities.js';
 import { initializePlugin, shutdownPlugin } from '../../../src/plugin/index.js';
 import { MockEmbeddingProvider } from '../../../src/write/embedding.js';
+import { AttributedMockEmbeddingProvider } from '../../fixtures/cp106-vectors.js';
 
 export function fixture(label: string, debug = false) {
   const root = createIsolatedTestDir(label);
@@ -38,7 +39,7 @@ export function deferred<T = void>() {
 export function gatedProvider(signal?: AbortSignal) {
   const entered = deferred();
   const gate = deferred();
-  const provider = new MockEmbeddingProvider();
+  const provider = new AttributedMockEmbeddingProvider();
   const embed = provider.embedDocumentBatch.bind(provider);
   provider.embedDocumentBatch = async texts => {
     entered.resolve();

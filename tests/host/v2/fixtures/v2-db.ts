@@ -1,4 +1,8 @@
 import { Database } from 'bun:sqlite';
+import { SessionOwnership } from '../../../../src/session/session-directory.js';
+
+export const listScope = (projectPath = 'C:/repository/sub-a', ownIds: string[] = []) => ({ ownIds,
+  ownership: new SessionOwnership({ projectPath, sourceKey: null, tenureExpected: () => false }) });
 
 /** Vendored relevant CREATE TABLE statements, schema.gen.ts:102–118,160–170,184–224,
  * OpenCode 8408fe5178787b83a9abb0d1d26c4c2acea2f482. Not a renamed v1 fixture. */

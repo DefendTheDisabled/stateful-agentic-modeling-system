@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { materializeHistory, normalizeMessages, served } from './p3-fixtures.js';
 
 test('P3-T13 Core-upgraded old/current encodings give identical read and view facts; confusable negative differs', async () => {
-  const host = process.env.CP107_P3A_HOST_ROOT ?? 'C:/ai-work/DTD/_agent-worktrees/opencode-pr/opencode_main/cp107-p4/worktree';
+  const host = process.env.CP107_P3A_HOST_ROOT ?? 'C:/ai-work/DTD/_agent-worktrees/opencode-pr/opencode_main/cp107-bn/worktree';
   const from = join(host, 'packages/core/test/plugin');
   const load = (name: string) => import(pathToFileURL(Bun.resolveSync(name, from)).href);
   const [{ Schema }, { SessionHistory }, { SessionMessage }] = await Promise.all([

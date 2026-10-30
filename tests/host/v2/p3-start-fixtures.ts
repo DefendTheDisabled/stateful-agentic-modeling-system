@@ -21,7 +21,8 @@ export const text = (messages: readonly unknown[]) => messages.flatMap(value => 
   return message.content?.flatMap(part => part.type === 'text' ? [part.text ?? ''] : []) ?? [];
 }).join('\n');
 
-export async function startWorld(policy: NoticePolicy = 'allow', options: { status?: string; workspaceID?: string; directory?: string; changes?: boolean } = {}) {
+export async function startWorld(policy: NoticePolicy = 'allow', options: { status?: string; workspaceID?: string; directory?: string; changes?: boolean;
+  federationFault?: MessageHandlerDeps['federationFault']; repairOffers?: boolean } = {}) {
   const { db } = createTestDb(); seedProjectMeta(db);
   if (options.status) db.query("UPDATE project_meta SET value=? WHERE key='migration_status'").run(options.status);
   db.query(`INSERT INTO state_entries(entry_id,type,title,content,actor_type,injection_priority,content_hash,created_at,modified_at)
@@ -32,12 +33,13 @@ export async function startWorld(policy: NoticePolicy = 'allow', options: { stat
   if (options.workspaceID) Object.assign(host.location, { workspaceID: options.workspaceID });
   host.agents = [{ id: 'ordinary-agent' }, { id: 'state-manager' }, { id: 'associate-fresh' }];
   const activation = new Activation('p3b-fixture');
-  const manager = new SessionManager(), config = { ...CONFIG_DEFAULTS, state_update_agents: ['primary'], backup_enabled: false };
+  const manager = new SessionManager(), config = { ...CONFIG_DEFAULTS, state_update_agents: ['primary'], backup_enabled: false,
+    repair_offers: options.repairOffers ?? CONFIG_DEFAULTS.repair_offers };
   const instructions = new SystemInstructionHandler(db, config), hostCaps = capabilities(activation, () => {});
   let roster: MessageHandlerDeps['acquireConfiguredRoster'];
   let handler = new MessageHandler({ db, projectPath: host.location.directory, sessionManager: manager, embeddingProvider: null,
     resolvedConfig: config, onRuntimeReady: () => hostCaps.readiness!.publish(host.location.directory, 'admission'),
-    acquireConfiguredRoster: () => roster?.() ?? Promise.resolve({ status: 'unknown' }) });
+    acquireConfiguredRoster: () => roster?.() ?? Promise.resolve({ status: 'unknown' }), federationFault: options.federationFault });
   const state = { db, projectPath: host.location.directory, resolvedConfig: config, sessionManager: manager,
     messageHandler: handler, systemInstructionHandler: instructions, host: hostCaps } as unknown as SAMSPluginState;
   const work = await registerWork(host, activation, state, { policy });

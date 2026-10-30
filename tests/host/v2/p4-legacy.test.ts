@@ -5,11 +5,11 @@ import { pathToFileURL } from 'node:url';
 import { sessionRead } from '../../../src/session/session-access.js';
 import { publicProjection, listSessions } from '../../../src/host/v2/session-tools.js';
 import { samsNotice } from '../../../src/host/v2/normalize.js';
-import { v2Database, seedMessage, seedSession } from './fixtures/v2-db.js';
+import { v2Database, seedMessage, seedSession, listScope } from './fixtures/v2-db.js';
 import { startWorld, text } from './p3-start-fixtures.js';
 import { HOST_BUILTIN_IDS } from '../../../src/host/v2/roster.js';
 
-const core='C:/ai-work/DTD/_agent-worktrees/opencode-pr/opencode_main/cp107-p4/worktree';
+const core=process.env.CP107_P3A_HOST_ROOT ?? 'C:/ai-work/DTD/_agent-worktrees/opencode-pr/opencode_main/cp107-bn/worktree';
 const load=(name:string)=>import(pathToFileURL(Bun.resolveSync(name,join(core,'packages/core/test/plugin'))).href);
 const id=(n:number)=>`msg_${(0x0198a1000000+n).toString(16).padStart(12,'0')}KqZpLm3VxN2tRb`;
 const model={providerID:'fixture',id:'fake'};
@@ -62,7 +62,7 @@ test('P4-T3 previous-v2 actual old encodings upgrade at S9; bulk aggregate keeps
     expect(rows[0].native).toEqual({step:1});expect(rows[0].content[1].native).toEqual({signature:'text'});
     expect(rows[1].metadata.recent).toBe('kept text');expect(rows[2].native.messages).toEqual([]);
     expect(publicProjection(rows).map(r=>r.content)).toEqual(['Old answer','Old summary']);
-    expect(listSessions(db,{},'p',new Map())[0].message_count).toBe(publicProjection(rows).length);
+    expect(listSessions(db,{},listScope(),new Map())[0].message_count).toBe(publicProjection(rows).length);
     const fresh=[...rows,{id:id(53),type:'compaction',status:'running',reason:'auto',summary:'',time:{created:4}},
       {id:id(54),type:'compaction',status:'failed',reason:'auto',error:{type:'unknown',message:'failed'},time:{created:5}}];
     expect(publicProjection(fresh).length).toBe(2);

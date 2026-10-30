@@ -667,9 +667,14 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // 'CP-stm-094 A8' exercises the boundary. The file stays uniformly CRLF. Previous pin 8ab7d301…
     // CP-stm-094 E then replaces the repository-ID readiness dependency (`opencodeProjectId`) with
     // `sessionScopeReady` passed to maintenance; no part, hook or payload. Previous pin 515d3392….
+    // CP-stm-107 BN: reviewed final3 + optional P1/P3 seams and the instance-shared F2 holder.
+    // Only history-bound clones coordinate in-flight delivery and keep inbox-pending fault text
+    // unacknowledged. v1's CP-094 fault part and all default paths stay as at 2e87a36.
+    // Targeted Opus audit, raw CRLF check and BN hook controls cover the composed intent;
+    // no new Group-B hook, provider or payload. Previous final3 pin 085a4dcf… .
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('085a4dcf6c80b378e544ef6aac0241e54f90bde44778b2976d7042feacea3a40');
+      .toBe('4112839da44891a26053498d35b8775c18726be68f475b70c82c6794308b550d');
   });
 
   test('the registered hook set is frozen - none added', () => {

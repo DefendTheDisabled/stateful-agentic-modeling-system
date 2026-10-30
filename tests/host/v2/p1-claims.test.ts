@@ -33,7 +33,7 @@ for (const table of ['state_entries', 'project_files'] as const) {
     const { provider, entered, gate } = gatedProvider();
     cleanups.push(() => gate.resolve());
     const running = predecessor.activation.run(table, () => table === 'state_entries'
-      ? backfillStateEntryEmbeddings(predecessor.db, provider, 1, predecessor.activation.abort.signal, predecessor.host.claim)
+      ? backfillStateEntryEmbeddings(predecessor.db, provider, 1, { signal: predecessor.activation.abort.signal, claim: predecessor.host.claim })
       : backfillFileEmbeddings(predecessor.db, provider, 1, { signal: predecessor.activation.abort.signal, claim: predecessor.host.claim }));
     await entered.promise;
     expect(predecessor.activation.admitting).toBe(true); // Cleanup has NOT run.
@@ -66,7 +66,7 @@ test('P1-T4b: physical claim, successor reset, usable residual DB, real release 
   cleanups.push(() => gate.resolve());
   let settled = false;
   const work = p.activation.run('uncooperative-embedding', () => backfillStateEntryEmbeddings(p.db, provider, 1,
-    p.activation.abort.signal, p.host.claim), [embeddingClaimLease(p.state.dbPath, 'state_entries')]);
+    { signal: p.activation.abort.signal, claim: p.host.claim }), [embeddingClaimLease(p.state.dbPath, 'state_entries')]);
   void work.then(() => { settled = true; });
   await entered.promise;
   const acquired: string[] = [];

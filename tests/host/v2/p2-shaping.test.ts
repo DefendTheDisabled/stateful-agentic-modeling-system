@@ -53,6 +53,7 @@ function signature(event: { system: SystemPart[]; tools: Record<string, unknown>
 
 test('P2-T4: all hooks filter actual request identities against the current configured roster', async () => {
   const w = await shapedWorld();
+  expect(SAMS_WRITE_TOOLS).toContain('sams_finding');
   for (const kind of kinds) {
     for (const agent of ['ordinary-agent', 'associate-fresh', 'unknown', 'primary', 'unconfigured-state-manager']) {
       expect(writes((await w.request(kind, agent)).tools)).toEqual([]);
