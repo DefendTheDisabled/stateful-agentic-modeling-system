@@ -1,11 +1,11 @@
 /** CP107 P3d real-Core lane. Author: Associate-GPT. No server, provider or production home. */
-// Edited by: Partner-GPT 2026-10-29T23:44:51-05:00 — compose qualifies owned Core657; keep hist's formatter and isolated native-hook graph.
+// Edited by: Partner-GPT 2026-10-30T15:05-05:00 — CP116 binds the owned Core760 checkout; property facts and isolated graph unchanged.
 import { expect } from 'bun:test';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { assertPathInsideIsolationRoot, getCurrentIsolationRoot } from '../../isolation/harness.js';
 
-export const CORE_PIN = process.env.CP107_P3A_CORE_PIN ?? '657ee6c2bf3d4e3b540252e96884d18c5c46ced5';
+export const CORE_PIN = process.env.CP107_P3A_CORE_PIN ?? '760f78d94d14f3cb916d51232728625c26d8c1d5';
 export const served = { providerID: 'fixture', id: 'served' };
 export const other = { providerID: 'fixture', id: 'other' };
 export const tokens = { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } };
@@ -21,7 +21,7 @@ async function loadCore() {
   process.env.OPENCODE_TEST_HOME = process.env.HOME;
   expect(['1.3.14', '1.4.2']).toContain(Bun.version); // The commissioned focused matrix uses both stable runtimes.
   if (!/^[0-9a-f]{40}$/.test(CORE_PIN)) throw new Error('An explicit full Core qualification pin is required');
-  const host = process.env.CP107_P3A_HOST_ROOT ?? 'C:/ai-work/DTD/_agent-worktrees/opencode-pr/opencode_main/cp107-compose/worktree';
+  const host = process.env.CP107_P3A_HOST_ROOT ?? 'C:/ai-work/DTD/_agent-worktrees/opencode-pr/opencode_main/cp116/worktree';
   const pin = Bun.spawnSync(['git', '-C', host, 'rev-parse', 'HEAD'], { env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' }, stdout: 'pipe', stderr: 'pipe' });
   expect(pin.exitCode).toBe(0); expect(pin.stdout.toString().trim()).toBe(CORE_PIN);
   const status = Bun.spawnSync(['git', '-C', host, 'diff', '--name-only', 'HEAD', '--', 'packages/core', 'packages/plugin',

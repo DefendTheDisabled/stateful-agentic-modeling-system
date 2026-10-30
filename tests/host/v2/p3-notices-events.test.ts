@@ -175,7 +175,7 @@ test('activation-owned subscription does not serialize invalidations behind a wa
   const refreshing = deferred(), finish = deferred(), second = deferred();
   const seen: string[] = [];
   const events = registerEvents(host, activation, { manager,
-    history: { markStale(id) { seen.push(id); if (seen.length === 2) second.resolve(); } }, created() {},
+    history: { noteRefresh() {}, markStale(id) { seen.push(id); if (seen.length === 2) second.resolve(); } }, created() {},
     async refresh() { refreshing.resolve(); await finish.promise; } });
   const event = (type: string) => ({ id: 'evt_local', type, data: { sessionID: 'ses_local' }, created: Date.now(),
     location: host.location, durable: { aggregateID: 'ses_local', seq: 1, version: 1 } });
