@@ -1,4 +1,4 @@
-/** CP-stm-108 C14a: the state-vector accessor, contract v1.2 (§2, §2.11): exact-space reads, roles, complete piece sets
+/** CP-stm-108 C14a: the state-vector accessor, contract v1.3 (§2, §2.7, §2.11): exact-space reads, roles, complete piece sets
  * only, SHA refusal, superseded rows, metadata-only stateSpaces, the empty-row availability probe and the cache cost. */
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
@@ -8,7 +8,9 @@ import { loadExtensions } from '../../src/core/database.js';
 import { observeStateVectors, readStateVectors, resetStateVectorCache, stateSpaces } from '../../src/embedding/state-vectors.js';
 import { drainSpaceFamilies } from '../../src/lifecycle/space-migration.js';
 import { splitBalancedSpans } from '../../src/embedding/text-spans.js';
-import { addEntry, arrange, fake8b, longText, migratedDb, Q, resolverFor, set8b, sha } from '../fixtures/cp108-families.js';
+import { storePieceSet } from '../../src/lifecycle/space-migration.js';
+import { QWEN3_8B_ATTRIBUTION, storeVector } from '../../src/embedding/vector-space.js';
+import { addEntry, arrange, fake8b, fakeVector, longText, migratedDb, Q, QWEN_MODEL_ID, resolverFor, set8b, sha } from '../fixtures/cp108-families.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
 const opened: Database[] = [];
@@ -186,4 +188,40 @@ test('cache validation: a write committed by another connection is seen; a rolle
   b.exec(`UPDATE state_entries SET content='committed' WHERE id=${ids.short}`);
   expect(read(a).lead).toBeNull();
   expect(read(a).contentSha256).toBe(sha('committed'));
+});
+
+test('v1.3: returned arrays are immutable by identity: a re-embedding from another connection serves new arrays; earlier arrays keep their bytes', async () => {
+  const dir = createIsolatedTestDir('cp108-sv13'); dirs.push(dir);
+  const path = join(dir, 'sams.db');
+  const a = fresh(path);
+  const ids = await filled(a);
+  const b = new Database(path); opened.push(b);
+  expect(loadExtensions(b).vecLoaded).toBe(true);
+  const get = (db: Database, id: number) => { const r = readStateVectors(db, Q, [{ id }]); if (!r.ok) throw new Error(r.reason); return r.get(id)!; };
+  const bytes = (v: Float32Array) => Buffer.from(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+  const oldLead = get(a, ids.short).lead!, oldPieces = get(a, ids.long).pieces!, untouched = get(a, ids.old).lead!;
+  const leadBefore = Buffer.from(bytes(oldLead)), piecesBefore = Buffer.from(bytes(oldPieces.vectors));
+  // Negative control through the same path: nothing changed, so the same arrays are served.
+  expect(get(a, ids.short).lead).toBe(oldLead);
+  expect(get(a, ids.long).pieces!.vectors).toBe(oldPieces.vectors);
+  // Same-content re-embedding by connection b: new bytes for the lead and the piece set, content unchanged.
+  const shortText = content(b, ids.short), longContent = content(b, ids.long);
+  const relead = fakeVector(`re-embedded ${shortText}`);
+  const spans = splitBalancedSpans(longContent, 2048);
+  b.transaction(() => {
+    expect(storeVector(b, { table: lead, rowid: ids.short, sourceText: shortText, vector: relead, attribution: QWEN3_8B_ATTRIBUTION,
+      path: 'scalar', replace: true, mode: 'gpu', dimensions: 1024, modelId: QWEN_MODEL_ID }).stored).toBe(true);
+    expect(storePieceSet(b, set8b('state'), ids.long, longContent, spans.map((_, i) => fakeVector(`re-embedded piece ${i}`)),
+      spans.map(() => QWEN3_8B_ATTRIBUTION))).toEqual({ stored: true });
+  })();
+  const nowLead = get(a, ids.short).lead!, nowPieces = get(a, ids.long).pieces!;
+  expect(nowLead).not.toBe(oldLead);
+  expect(bytes(nowLead).equals(bytes(relead))).toBe(true);
+  expect(nowPieces.vectors).not.toBe(oldPieces.vectors);
+  expect(bytes(nowPieces.vectors).equals(piecesBefore)).toBe(false);
+  // The arrays returned before the change keep their bytes.
+  expect(bytes(oldLead).equals(leadBefore)).toBe(true);
+  expect(bytes(oldPieces.vectors).equals(piecesBefore)).toBe(true);
+  // A row nobody changed keeps its identity.
+  expect(get(a, ids.old).lead).toBe(untouched);
 });

@@ -1,8 +1,14 @@
 /**
  * CP-stm-108 C14a: raw state-entry lead and piece vectors per vector space, for OWL production (CP-114) and the start
- * lane. Contract: Artifacts_Agents/relay-files/2026-10-31T13-45_report_cp108-state-vector-accessor-contract.md (v1.1).
+ * lane. Contract: Artifacts_Agents/relay-files/2026-10-31T13-45_report_cp108-state-vector-accessor-contract.md (v1.3).
  * Pure read: no provider, broker or tool imports. Callers compute their own cosines; arrays are read-only views into a
  * shared cache and must not be mutated.
+ *
+ * Immutable by identity (v1.3 §2.7): every lead vector and every piece set's vectors and spans own a separate buffer,
+ * and nothing here ever writes into an array after creating it. A row whose stored bytes change (a same-content
+ * re-embedding included: its provenance or piece-set row is rewritten, which the coverage log records) is re-read into
+ * new arrays and the cache entry replaced, so arrays returned earlier keep their bytes; an unchanged row keeps serving
+ * the same array, so callers may key derived values (OWL's Float64 norms) on identity plus offset.
  *
  * Cost (contract §2.9). A process-wide cache holds, per (database, lead table, space), every eligible lead vector, every
  * complete piece set and each such row's content SHA-256 and UTF-16 length. Each call validates it in the caller's
