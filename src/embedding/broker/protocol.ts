@@ -135,9 +135,11 @@ export type FailureReason =
   | 'queue_full'
   | 'timeout'
   | 'worker_failed'
-  | 'model_unavailable';
+  | 'model_unavailable'
+  | 'input_refused';
 
-export const FAILURE_REASONS: readonly FailureReason[] = [
+/** Incumbent v2 reasons. input_refused is admitted separately, only in profile v3. */
+export const FAILURE_REASONS: readonly Exclude<FailureReason, 'input_refused'>[] = [
   'unavailable', 'profile_mismatch', 'invalid_request', 'queue_full', 'timeout',
   'worker_failed', 'model_unavailable',
 ] as const;
@@ -499,7 +501,9 @@ export function isWorkerGeneration(value: unknown): value is string | null {
   return value === null || (typeof value === 'string' && /^[0-9a-f]{32}$/.test(value));
 }
 
-export function parseResponseHeader(json: string): ParseResult<ResponseHeader> {
+export function parseResponseHeader(json: string, dimensionsExpected = VECTOR_DIMENSIONS,
+  profileVersion: ComparedCore['profileVersion'] = '2'): ParseResult<ResponseHeader> {
+  if (dimensionsExpected !== (profileVersion === '3' ? 1024 : VECTOR_DIMENSIONS)) return reject('profile dimensions');
   const obj = parseStrictObject(json);
   if (!obj.ok) return obj;
   const o = obj.value;
@@ -515,24 +519,26 @@ export function parseResponseHeader(json: string): ParseResult<ResponseHeader> {
     if (typeof itemCount !== 'number' || !Number.isInteger(itemCount) || itemCount < 0 || itemCount > MAX_ITEM_COUNT) {
       return reject('itemCount');
     }
-    if (dimensions !== VECTOR_DIMENSIONS) return reject('dimensions');
+    if (typeof dimensions !== 'number' || dimensions !== dimensionsExpected) return reject('dimensions');
     return { ok: true, value: { protocolVersion: PROTOCOL_VERSION, requestId: o.requestId, workerGeneration: o.workerGeneration, status: 'ok', itemCount, dimensions } };
   }
 
   if (o.status === 'error') {
     const keyError = exactKeys(o, FAILURE_HEADER_KEYS);
     if (keyError !== null) return reject(keyError);
-    if (typeof o.reason !== 'string' || !FAILURE_REASONS.includes(o.reason as FailureReason)) return reject('reason');
+    if (typeof o.reason !== 'string' || !(FAILURE_REASONS.some(reason => reason === o.reason)
+      || profileVersion === '3' && o.reason === 'input_refused')) return reject('reason');
     return { ok: true, value: { protocolVersion: PROTOCOL_VERSION, requestId: o.requestId, workerGeneration: o.workerGeneration, status: 'error', reason: o.reason as FailureReason } };
   }
 
   return reject('status');
 }
 
-export function encodeSuccessHeader(requestId: string, workerGeneration: string | null, itemCount: number): string {
+export function encodeSuccessHeader(requestId: string, workerGeneration: string | null, itemCount: number,
+  dimensions = VECTOR_DIMENSIONS): string {
   const header: SuccessHeader = {
     protocolVersion: PROTOCOL_VERSION, requestId, workerGeneration, status: 'ok',
-    itemCount, dimensions: VECTOR_DIMENSIONS,
+    itemCount, dimensions,
   };
   return JSON.stringify(header);
 }
@@ -1005,12 +1011,12 @@ export const HOST_IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)
  * is also byte-for-byte the convention the step-1 oracle used to produce its base64
  * (`Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength)`), so A1 compares like with like.
  */
-export function encodeVectorPayload(vectors: readonly Float32Array[]): Uint8Array {
+export function encodeVectorPayload(vectors: readonly Float32Array[], dimensions = VECTOR_DIMENSIONS): Uint8Array {
   if (!HOST_IS_LITTLE_ENDIAN) throw new Error('big-endian host: §4.6 fixes little-endian Float32');
-  const out = new Uint8Array(vectors.length * VECTOR_DIMENSIONS * FLOAT32_BYTES);
+  const out = new Uint8Array(vectors.length * dimensions * FLOAT32_BYTES);
   let offset = 0;
   for (const v of vectors) {
-    if (v.length !== VECTOR_DIMENSIONS) throw new Error(`vector length ${v.length} != ${VECTOR_DIMENSIONS}`);
+    if (v.length !== dimensions) throw new Error(`vector length ${v.length} != ${dimensions}`);
     out.set(new Uint8Array(v.buffer, v.byteOffset, v.byteLength), offset);
     offset += v.byteLength;
   }
@@ -1029,7 +1035,7 @@ export function encodeVectorPayload(vectors: readonly Float32Array[]): Uint8Arra
 export function decodeVectorPayload(bytes: Uint8Array, itemCount: number, dimensions: number): ParseResult<Float32Array[]> {
   if (!HOST_IS_LITTLE_ENDIAN) return reject('big-endian host');
   if (!Number.isInteger(itemCount) || itemCount < 0 || itemCount > MAX_ITEM_COUNT) return reject('itemCount');
-  if (dimensions !== VECTOR_DIMENSIONS) return reject('dimensions');
+  if (dimensions !== VECTOR_DIMENSIONS && dimensions !== 1024) return reject('dimensions');
 
   const expected = itemCount * dimensions * FLOAT32_BYTES;
   if (bytes.byteLength !== expected) return reject(`payload ${bytes.byteLength} != expected ${expected}`);

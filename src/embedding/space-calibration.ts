@@ -91,27 +91,4 @@ export function calibrationForSpace(spaceId: string, queryPreparationId: string)
   return records.get(key(spaceId, queryPreparationId)) ?? null;
 }
 
-export interface BindingCost {
-  readonly binding: string;
-  readonly perItemMs: number;
-  readonly unitItems: number;
-  readonly establishmentPatienceMs: number;
-  readonly idleRetirementMs: number;
-  readonly serverShape: { readonly parallel: number; readonly context: number; readonly batch: number; readonly microbatch: number } | null;
-  readonly provisional: boolean;
-  readonly provenance: string;
-}
-const costs: readonly BindingCost[] = Object.freeze([
-  Object.freeze({ binding: 'webgpu/fp16', perItemMs: 38, unitItems: 32, establishmentPatienceMs: 3540,
-    idleRetirementMs: 300_000, serverShape: null, provisional: false,
-    provenance: 'CP-063 B1 b1gpu-20260905-013744; cold-start p95 2832 ms × 1.25; constants/client at fa720c9f' }),
-  Object.freeze({ binding: 'cpu/q8', perItemMs: 300, unitItems: 32, establishmentPatienceMs: 3540,
-    idleRetirementMs: 300_000, serverShape: null, provisional: false,
-    provenance: 'CP-063 B5 b5-cpu-20260904-070724; existing shared establishment patience; constants/client at fa720c9f' }),
-  Object.freeze({ binding: 'llamacpp-cuda/q8_0', perItemMs: 325, unitItems: 1, establishmentPatienceMs: 8000,
-    idleRetirementMs: 1_800_000, serverShape: Object.freeze({ parallel: 1, context: 4096, batch: 2048, microbatch: 2048 }),
-    provisional: true,
-    provenance: 'CP-108 §1.3 native HTTP longest document only; U/per-item cost await G-F3B, patience awaits G-COLD; '
-      + '8000 ms is the cap, NOT a measurement; 30-minute retirement is Sean D4, not provisional' }),
-]);
-export function bindingCostFor(binding: string): BindingCost | null { return costs.find(cost => cost.binding === binding) ?? null; }
+export { bindingCostFor, type BindingCost } from './binding-cost.js';

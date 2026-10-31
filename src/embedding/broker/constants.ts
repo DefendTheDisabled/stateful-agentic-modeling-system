@@ -37,6 +37,7 @@
 
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { BINDING_COSTS, bindingCostFor } from '../binding-cost.js';
 
 import {
   EMBEDDING_QUERY_TIMEOUT_MS,
@@ -329,16 +330,8 @@ export interface ProfileBatchCost {
  * and a value import for a two-field lookup would enlarge that population. The label
  * agreement is asserted by an arm instead.
  */
-export const PROFILE_BATCH_COST: ReadonlyMap<string, ProfileBatchCost> = new Map([
-  ['cpu/q8', {
-    perItemMs: 300,
-    provenance: 'B5 run b5-cpu-20260904-070724; median of 3 at 2048 chars, max over N (298.9)',
-  }],
-  ['webgpu/fp16', {
-    perItemMs: 38,
-    provenance: 'B1 run b1gpu-20260905-013744; median of 3 at 2048 chars, max over N (38.00 at N=1)',
-  }],
-]);
+export const PROFILE_BATCH_COST: ReadonlyMap<string, ProfileBatchCost> = new Map(
+  BINDING_COSTS.map(cost => [cost.binding, { perItemMs: cost.perItemMs, provenance: cost.provenance }]));
 
 /** The fixed part: dispatch, framing and queueing, plus the incumbent's scalar floor. The
  *  measurement puts per-request overhead near 18 ms (N=1 at 64 chars costs 24.7 ms against a
@@ -502,7 +495,7 @@ export function chunkWorstMs(binding: string): number {
   if (cost === undefined) {
     throw new RangeError(`no measured per-item cost for execution profile binding ${binding}`);
   }
-  return Math.ceil(cost.perItemMs * QUEUE_CHUNK_ITEMS * BATCH_TIMEOUT_MARGIN);
+  return Math.ceil(cost.perItemMs * chunkItemsFor(binding, 'background') * BATCH_TIMEOUT_MARGIN);
 }
 
 /** §4.7's three caller rules, before any class-dependent term. Scalars are the incumbent's
@@ -780,8 +773,13 @@ export const QUEUE_FOREGROUND_RUN_BEFORE_BACKGROUND = 8;
  * foreground batches, with no observed foreground query stuck behind one. **Queued for
  * Rev 35: §5 and §5.1 should say the same thing.**
  */
-export function chunkItemsFor(_serviceClass: 'foreground' | 'background'): number {
-  return QUEUE_CHUNK_ITEMS;
+export function chunkItemsFor(serviceClass: 'foreground' | 'background'): number;
+export function chunkItemsFor(binding: string, serviceClass: 'foreground' | 'background'): number;
+export function chunkItemsFor(bindingOrClass: string, serviceClass?: 'foreground' | 'background'): number {
+  if (serviceClass === undefined) return QUEUE_CHUNK_ITEMS; // existing nomic callers, unchanged
+  const cost = bindingCostFor(bindingOrClass);
+  if (!cost) throw new RangeError('no chunk size for execution binding');
+  return cost.unitItems;
 }
 
 /** PROVISIONAL (§4.9). Supervisor idle timeout before it exits and releases the model. */
