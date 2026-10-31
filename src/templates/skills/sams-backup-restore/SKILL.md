@@ -4,7 +4,7 @@ description: "SAMS backup status, recovery procedures, and restores. Load when a
 ---
 
 # SAMS Backup & Recovery
-Edited by: Assistant-Sonnet 2026-10-28T12:42-05:00 — CP-stm-111: source-rebuild and restore notes; earlier history is in Git.
+Edited by: Assistant-Sonnet 2026-10-28T14:10-05:00 — CP-stm-113: pending-backup sentence covers file_search recording and retention; earlier history is in Git.
 
 ## Purpose
 
@@ -53,7 +53,7 @@ WHERE key IN (
 | `backup_started_at` | `{"job_id","started_at"}` of the last launched job; removed when that job succeeds or finds nothing to copy, kept if it failed or was interrupted, ignored once 30 minutes old |
 | `backup_attempt_at` | Time of the last launch; a new job waits until it is 30 minutes old unless a backup has succeeded since |
 
-**Changes pending backup**: If `backup_change_counter > last_backup_change_counter`, backup-relevant changes, including search/fetch observations without a state edit, have not reached a recorded backup. Normal due/rotation rules still apply, not one backup per search.
+**Changes pending backup**: If `backup_change_counter > last_backup_change_counter`, backup-relevant changes, including search/fetch observations, `file_search` call records and file-search retention rollups, even without a state edit, have not reached a recorded backup. Normal due/rotation rules still apply, not one backup per search.
 
 **Last launch without a new backup**: `backup_attempt_at` later than `last_backup_at` means the last job is still running, failed, was interrupted, or found nothing to copy. A job that found nothing to copy removes its `backup_started_at`; one still present long after launch points to a failure or interruption — check the SAMS debug log.
 
@@ -109,6 +109,7 @@ Pattern: `sams-backup-{SESSION_INDEX}-{YYYYMMDD}.db.br`
 | `state_history` | |
 | `session_index_directories` (session ownership and source; CP-stm-094 E) | |
 | `search_observations` + `search_observation_meta`; `search_cov_state` disable intent and the word-match hooks | `search_cov_term`/`search_cov_posting` contents (generated word coverage; the copy marks every entry pending in `search_cov_dirty`) |
+| `file_search_observations` + `file_search_observation_meta` + `file_search_observation_days` (CP-stm-113 file-search call facts, counters and retention rollups; kept as recorded, like the `search_observations` set above) | |
 
 **After restore**: State entry keyword search (FTS5) works immediately. Word coverage stays exact but slower (uncached) until rebuilt. The owning Principal uses the approved release's external `bun --no-env-file run scripts/apply-migrations.ts` with the required database/project/version/UUID guards: `--build-search-coverage`, then `--verify-search-coverage` (READY), confirming with sams_status. A backup older than the word-match index gains it only through a writable migration (run the guarded migration first); a stamped partial or incompatible index needs separately approved `--reinstall-search-coverage`. These steps grant no authority: data-only permission does not cover reinstall, and retained disabled intent needs separately authorized `--reactivate-search-coverage`. Preserve unique observations; startup and tools never full-build or reinstall. Session and file search recover as re-indexing progresses; restored own sessions continue under the kept ownership catalog, including history from before a project move. State semantic recovery follows the backfill scope below. Completion time depends on corpus size and provider availability.
 
