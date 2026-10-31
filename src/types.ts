@@ -1287,7 +1287,13 @@ export type StateSearchSources = SearchSources<'hybrid' | 'keyword' | 'metadata'
 export type FileSearchSources = SearchSources<'hybrid' | 'keyword', 'keyword' | 'meaning'>;
 
 /** sams_search output; every project's query-mode rows support scoring breakdowns. */
+export interface SpaceMetadataUnavailable {
+  project_id: string;
+  reason: MeaningSkipReason | 'unavailable' | 'error';
+}
 export interface SearchOutput {
+  /** The request used the legacy regime because this home's role/qualification could not be read. */
+  space_metadata_unavailable?: readonly SpaceMetadataUnavailable[];
   meaning_skipped?: MeaningSkipped;
   sources?: StateSearchSources;
   results: SearchResult[];

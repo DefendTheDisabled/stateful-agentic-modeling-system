@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import { compactOwlModel, OwlTermPool } from '../../src/read/search-owl-model.js';
 import { owlEntryModel, owlIdf, owlQueryTerms, owlScoreCall, type OwlEntryText } from '../../src/read/search-owl.js';
-import { OWL_PRODUCTION_8B, owlUnitQuery } from '../../src/read/search-owl-production.js';
+import { classifyStateSearch, OWL_PRODUCTION_8B, owlUnitQuery, type StateSearchHomeStatus } from '../../src/read/search-owl-production.js';
+import type { StateSpaceStatus } from '../../src/embedding/state-vectors.js';
 import { evidenceTie } from '../../src/read/search-experiment.js';
 import { splitBalancedSpans } from '../../src/embedding/text-spans.js';
 import { splitBalancedSpans as frozenSpans } from '../../src/read/search-owl-spans.js';
@@ -55,5 +56,64 @@ describe('CP114 production compact models', () => {
     expect(Array.from(actual)).toEqual(expected);
     expect(Array.from(new Float32Array(actual))).not.toEqual(expected);
     expect(() => owlUnitQuery(new Float32Array(3))).toThrow('CP114_QUERY_VECTOR_INVALID');
+  });
+  test('owl-words uses W only, deterministic evidence ties, and no holder lane', () => {
+    const entries = [
+      { entry_id: 'unit:1', modifiedAt: '2026-10-30 12:00:00' },
+      { entry_id: 'unit:2', modifiedAt: '2026-10-31 12:00:00' },
+      { entry_id: 'unit:10', modifiedAt: '2026-10-31 12:00:00' },
+    ];
+    const query = 'quillon gantry';
+    const rows = entries.map((entry, i) => {
+      const text = { ...texts[0]!, entry_id: entry.entry_id, content: query };
+      return { text, model: owlEntryModel(text, 'unit'), modifiedAt: entry.modifiedAt,
+        lead: null, pieces: null, product: 10 ** (-i * 3), keyword: true, trigger: false };
+    });
+    const result = owlScoreCall({ params: OWL_PRODUCTION_8B, query, meaning: false,
+      idf: owlIdf(owlQueryTerms(query, true), rows.map(row => row.model)), rows, pageEnd: 3, laneSize: 1, tie: evidenceTie });
+    expect(result.scores.map(score => score.S)).toEqual([1, 1, 1]);
+    expect(result.order.map(i => rows[i]!.text.entry_id)).toEqual(['unit:10', 'unit:2', 'unit:1']);
+    expect(result.lane).toEqual([]);
+  });
+});
+
+describe('CP114 request regime: metadata and availability are independent', () => {
+  const eight: StateSpaceStatus = { spaceId: 'eight@qualified', label: 'Qwen3-Embedding-8B/q8_0/tq1', dims: 1024,
+    role: 'active', qualified: true, hasPieces: true, leadPending: 0, longWithoutPieces: 0 };
+  const nomic: StateSpaceStatus = { spaceId: 'nomic@retained', label: 'nomic-embed-text-v1.5/fp16/tp1', dims: 768,
+    role: 'retained', qualified: true, hasPieces: false, leadPending: 0, longWithoutPieces: 0 };
+  const home = (id = 'one', spaces: readonly StateSpaceStatus[] = [eight, nomic], available = true): StateSearchHomeStatus => ({
+    projectId: id, metadata: { ok: true, spaces }, availability: available ? { available: true } : { available: false, reason: 'checking' },
+  });
+  test('branch 1: qualified same-space 8B, stored availability and successful query', () => {
+    expect(classifyStateSearch([home(), home('two')], { owl: true, nomic: false })).toEqual({ regime: 'owl', owlSpaceId: eight.spaceId });
+    // Catching-up individual rows do not change family qualification or suppress the whole call.
+    expect(classifyStateSearch([home('one', [{ ...eight, leadPending: 15, longWithoutPieces: 8 }, nomic])],
+      { owl: true, nomic: false }).regime).toBe('owl');
+  });
+  test('branch 2: an 8B integrity refusal or failed worker/query keeps scope but reroutes to maintained nomic', () => {
+    expect(classifyStateSearch([home(), home('two', undefined, false)], { owl: true, nomic: true }))
+      .toEqual({ regime: 'b2c-nomic', owlSpaceId: eight.spaceId });
+    expect(classifyStateSearch([home()], { owl: false, nomic: true }).regime).toBe('b2c-nomic');
+  });
+  test('branch 3: qualified 8B scope without any usable nomic route runs frozen words-only OWL', () => {
+    expect(classifyStateSearch([home()], { owl: false, nomic: false })).toEqual({ regime: 'owl-words', owlSpaceId: eight.spaceId });
+    // A global nomic query cannot restore a purged family in a participating home.
+    expect(classifyStateSearch([home(), home('two', [eight], false)], { owl: false, nomic: true }).regime).toBe('owl-words');
+  });
+  test('branch 4: mixed, unqualified or retained-8B homes use production nomic', () => {
+    for (const spaces of [[{ ...nomic, role: 'active' as const }], [{ ...eight, qualified: false }, nomic],
+      [{ ...eight, role: 'retained' as const }, nomic], [{ ...eight, spaceId: 'different@qualified' }, nomic]]) {
+      expect(classifyStateSearch([home(), home('two', spaces)], { owl: true, nomic: true })).toEqual({ regime: 'b2c-nomic' });
+    }
+  });
+  test('branch 5: non-8B scope without nomic query uses production words-only', () => {
+    expect(classifyStateSearch([home('one', [nomic])], { owl: false, nomic: false })).toEqual({ regime: 'b2c-words' });
+  });
+  test('unreadable role metadata is non-8B and its reason survives both production branches', () => {
+    const unreadable: StateSearchHomeStatus = { projectId: 'broken', metadata: { ok: false, reason: 'not_migrated' },
+      availability: { available: true } };
+    for (const available of [false, true]) expect(classifyStateSearch([home(), unreadable], { owl: true, nomic: available }))
+      .toEqual({ regime: available ? 'b2c-nomic' : 'b2c-words', metadataUnavailable: [{ project_id: 'broken', reason: 'not_migrated' }] });
   });
 });

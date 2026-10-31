@@ -580,11 +580,11 @@ export async function hybridSearch(
   let plan: StateSearchPlan | undefined;
   if (queryMode && family === 'b2c' && tuning?.family === undefined && !tuning?.owl && !tuning?.fusion && testOnlyDefaultFamily === null) {
     const homes = scope.projects.map(project => {
-      if (project.home) return { db, meaning: vecAvailable !== false };
+      if (project.home) return { db, projectId: project.result_id, meaning: vecAvailable !== false };
       const lease = openSearchProject(project);
-      if (!lease) return { db, meaning: false, unavailable: true };
+      if (!lease) return { db, projectId: project.result_id, meaning: false, unavailable: true };
       held.set(project.id, { db: lease.db, usable: lease.vecLoaded });
-      return { db: lease.db, meaning: lease.vecLoaded };
+      return { db: lease.db, projectId: project.result_id, meaning: lease.vecLoaded };
     });
     plan = await prepareStateSearch(homes, embeddingProvider, input.query!);
     if (page) page.regime = plan.regime;
@@ -751,7 +751,8 @@ export async function hybridSearch(
     tuning.trace({ ...aggregate, project_traces: projectTraces,
       ...(Object.keys(remoteDiagnostics).length ? { remote_reconstruction: remoteDiagnostics } : {}) });
   }
-  return { sources, results, total_matches: totalMatches, ...queryLossFields(queryResult) };
+  return { sources, results, total_matches: totalMatches, ...queryLossFields(queryResult),
+    ...(plan?.metadataUnavailable ? { space_metadata_unavailable: plan.metadataUnavailable } : {}) };
   } finally { for (const kept of held.values()) kept.db.close(); }
 }
 
@@ -1431,7 +1432,7 @@ async function b2Search(
   const query = input.query!, sanitized = sanitizeFTS5Query(query);
   const plan = options?.plan ?? (!suppliedInitially && tuning?.family === undefined && tuning?.owl === undefined
     && tuning?.fusion === undefined && testOnlyDefaultFamily === null
-    ? await prepareStateSearch([{ db, meaning: vecAvailable !== false }], embeddingProvider, query) : undefined);
+    ? await prepareStateSearch([{ db, projectId, meaning: vecAvailable !== false }], embeddingProvider, query) : undefined);
   if (plan) {
     options = { ...options, queryResult: plan.query };
     if (options.page) options.page.regime = plan.regime;
@@ -1458,7 +1459,7 @@ async function b2Search(
     });
   }
 
-  if (vecAvailable === false) progress.meaning = 'disabled';
+  if (vecAvailable === false && !tuning?.owl?.production) progress.meaning = 'disabled';
   else if (!embeddingProvider && !supplied) progress.meaning = 'no_provider';
   else {
     attempted = true;
@@ -1747,7 +1748,8 @@ async function b2Search(
       if (OWL_PROFILE.on) pt = owlLap('b2c.page', pt);
       progress.complete = progress.meaning === 'complete' || progress.meaning === 'empty_population' || progress.meaning === 'no_vectors';
       if (!progress.complete) progress.degraded_reason = `meaning: ${progress.meaning}`;
-      const output: SearchOutput = { results, total_matches: scored.length, ...queryLossFields(queryResult) };
+      const output: SearchOutput = { results, total_matches: scored.length, ...queryLossFields(queryResult),
+        ...(plan?.metadataUnavailable ? { space_metadata_unavailable: plan.metadataUnavailable } : {}) };
       const observation: SearchTargetObservation = {
         family: productionOwl ? 'owl' : 'b2c', ...(plan ? { regime: productionOwl && !owlMeaning ? 'owl-words' as const : plan.regime } : {}),
         path: replay ? 'replay' : covered.path, fallback: null, coverage_store: productionOwl ? 'owl-corpus' : store,
