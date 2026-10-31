@@ -80,16 +80,21 @@ export function bindingDescription(binding: string): (typeof VECTOR_BINDINGS)[ke
   return Object.hasOwn(VECTOR_BINDINGS, binding) ? VECTOR_BINDINGS[binding as keyof typeof VECTOR_BINDINGS] : null;
 }
 
-export function labelFor(binding: string): string | null {
+export function labelFor(binding: string, legacyModelId?: string): string | null {
   const description = bindingDescription(binding);
   if (!description) return null;
-  const name = 'modelName' in description ? description.modelName : description.modelId.split('/').at(-1);
+  // ONNX callers historically supplied either the full model ID or its short name.
+  // Keep that naming contract; it is not an admission rule for the new engine.
+  const name = description.engine === 'onnx'
+    ? (legacyModelId ?? description.modelId).split('/').at(-1) : description.modelName;
   return `${name}/${description.precision}/${description.textPreparation}`;
 }
 
 /** A recorded binding is not numerical evidence: unknown/foreign bindings never match Q. */
 export function bindingMatchesSpace(binding: string, space: Pick<VectorSpace, 'label' | 'modelId'>): boolean {
-  return bindingDescription(binding)?.modelId === space.modelId && labelFor(binding) === space.label;
+  const description = bindingDescription(binding);
+  return !!description && (description.engine === 'onnx' || description.modelId === space.modelId)
+    && labelFor(binding, space.modelId) === space.label;
 }
 
 /** Attribution is per result, never a later observation of a mutable connection. */
@@ -102,16 +107,16 @@ export function spaceFromAttribution(
     || typeof attribution.modelArtifactManifest !== 'string' || !attribution.modelArtifactManifest
     || typeof attribution.tokenizerArtifactManifest !== 'string' || !attribution.tokenizerArtifactManifest) return null;
   const description = bindingDescription(attribution.binding);
-  const label = labelFor(attribution.binding);
+  const label = labelFor(attribution.binding, modelId);
   if (!description || !label || (dimensions !== undefined && dimensions !== description.dimensions)
-    || (modelId !== undefined && modelId !== description.modelId)) return null;
+    || (description.engine !== 'onnx' && modelId !== undefined && modelId !== description.modelId)) return null;
   if ('modelManifest' in description && (attribution.modelArtifactManifest !== description.modelManifest
     || attribution.tokenizerArtifactManifest !== description.tokenizerManifest)) return null;
   const digest = createHash('sha256').update(JSON.stringify([
     attribution.modelArtifactManifest, attribution.tokenizerArtifactManifest, description.dimensions, description.textPreparation,
   ])).digest('hex').slice(0, 16);
   return {
-    kind: 'produced', spaceId: `${label}@${digest}`, label, modelId: description.modelId,
+    kind: 'produced', spaceId: `${label}@${digest}`, label, modelId: modelId ?? description.modelId,
     weightsFile: description.weights, modelManifest: attribution.modelArtifactManifest,
     tokenizerManifest: attribution.tokenizerArtifactManifest, dimensions: description.dimensions, textPreparation: description.textPreparation,
   };
@@ -315,8 +320,9 @@ export function eligibleRowidsSql(
   const id = typeof querySpace === 'string' ? querySpace : querySpace?.spaceId ?? tableActiveSpace(db, table);
   const query = typeof querySpace === 'object' && querySpace ? querySpace : db.query<SpaceRow, [string]>(
     'SELECT * FROM vector_spaces WHERE space_id=?').get(id!);
+  const modelId = query && 'modelId' in query ? query.modelId : query?.model_id;
   const label = query?.label;
-  const bindings = Object.keys(VECTOR_BINDINGS).filter(binding => labelFor(binding) === label
+  const bindings = Object.keys(VECTOR_BINDINGS).filter(binding => labelFor(binding, modelId ?? undefined) === label
     && (!family.allowedBindings || family.allowedBindings.includes(binding)));
   const storage = family.storage;
   const physical = storage.binding ? ` JOIN ${storage.table} v ON v.${storage.rowid}=p.vec_rowid` : '';
