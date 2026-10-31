@@ -35,8 +35,12 @@ import { readFullTextThreshold, readOutputBudget } from './read-output.js';
 import { presentSessionSearch } from './session-search-page.js';
 import { SEARCH_RANKING_FAMILY, SESSION_SEARCH_MAX_RESULTS } from '../constants.js';
 import {
-  recordSearchObservation, recordFetchObservation, readObservationWatermark, observationErrorCode, observeNonfatally, type ObservationSite,
+  recordSearchObservation, recordFetchObservation, recordFileSearchObservation, fileSearchObservationProcessCounters,
+  readObservationWatermark, observationErrorCode, observeNonfatally, type ObservationSite,
 } from './search-observations.js';
+import { fileSearchRegime } from './file-search-regime.js';
+import { FILE_SEARCH_MAX_RESULTS } from '../constants.js';
+import type { FileSearchOutput, FileSearchParams } from '../types.js';
 import { getState, executeSamsSQL } from '../read/tools.js';
 import { citedCurrencyNoteClauses } from '../read/cited-currency.js';
 import { withSemanticUnavailable, meaningCue } from '../embedding/visibility.js';
@@ -514,6 +518,17 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         required: ['query'],
       },
       handler: async (params) => {
+        const startedAtMs = Date.now();
+        let observed: FileSearchOutput | null = null;
+        let presentation: Parameters<typeof recordFileSearchObservation>[1]['presentation'] = null;
+        const record = (text: string | (() => string), errorCode: string | null) => observeNonfatally(() => {
+          const site = bridgeObservationSite();
+          return recordFileSearchObservation(site, { args: params,
+            effectiveMaxResults: (params as unknown as FileSearchParams).max_results ?? resolvedConfig?.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS,
+            result: observed, presentation, text, errorCode, startedAtMs,
+            regime: fileSearchRegime(db, federationDb, site.ownerProjectUuid, observed) });
+        }, fileSearchObservationProcessCounters);
+        try {
         const projectRow = db.query<{ value: string }, [string]>(
           'SELECT value FROM project_meta WHERE key = ?'
         ).get('project_id');
@@ -522,7 +537,17 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         const result = await executeFileSearchAsync(db, params as any, embeddingProvider,
           { project_id: pid, project_uuid: uuidRow?.value, ...(projectPath === undefined ? {} : { root: projectPath }) }, federationDb, resolvedConfig);
         // CP-stm-099 Part E (§8): the same row forms as the native tool.
-        return presentFileSearchPage(withSemanticUnavailable(result, embeddingProvider) as typeof result & Record<string, unknown>, { budget: readOutputBudget(resolvedConfig) }).value;
+        const annotated = withSemanticUnavailable(result, embeddingProvider) as typeof result & Record<string, unknown>;
+        observed = annotated;
+        const budget = readOutputBudget(resolvedConfig);
+        const page = presentFileSearchPage(annotated, { budget });
+        presentation = { locations: page.locations, residual: page.residual, budget };
+        record(() => JSON.stringify(page.value), null);
+        return page.value;
+        } catch (error) {
+          record('', observationErrorCode(error));
+          throw error;
+        }
       },
     },
 

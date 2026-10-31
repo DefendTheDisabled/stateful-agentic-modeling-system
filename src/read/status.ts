@@ -20,6 +20,10 @@ import {
   SEARCH_COVERAGE_FORMAT, SEARCH_COVERAGE_TOKENIZER, SEARCH_COVERAGE_TABLES, SEARCH_COVERAGE_TRIGGERS,
 } from '../core/search-coverage-schema.js';
 import { searchObservationProcessCounters } from '../plugin/search-observations.js';
+import { fileSearchObservationProcessCounters } from '../plugin/search-observations.js';
+import { fileSearchObservationAge, fileSearchRetentionLimits } from '../plugin/file-search-retention.js';
+import { FILE_SEARCH_OBSERVATION_REVIEW_BYTES } from '../constants.js';
+import type { SamsConfig } from '../plugin/config.js';
 import { projectConsole, fitBody, clip, CONSOLE_MAX_DAYS, CONSOLE_FULL_PROJECTS, CONSOLE_PROJECT_MAX_BYTES } from '../console/console.js';
 import { gpuStatus, gpuStatusSetupAction, vectorStatus } from './embedding-status.js';
 import { fileIndexStatus } from './file-index-status.js';
@@ -38,7 +42,8 @@ export interface StatusDeps {
   /** CP-stm-104: the host's stored sessions, read by the console's SAMS check funnel; absent → funnel unknown. */
   sessionDb?: Database | null;
   /** CP-stm-104: the console honours the resolved read-output budget and reports the repair_offers switch. */
-  resolvedConfig?: { read_output_max_bytes?: number; repair_offers?: boolean } & Partial<FileScopeConfig>;
+  resolvedConfig?: { read_output_max_bytes?: number; repair_offers?: boolean } & Partial<FileScopeConfig>
+    & Partial<Pick<SamsConfig, 'file_search_observation_active_days' | 'file_search_observation_min_rows'>>;
 }
 export type { StatusInput, ProjectStatusReport } from '../types.js';
 
@@ -172,6 +177,25 @@ function searchStatus(db: Database, local: boolean, anomalies: string[]): Record
     ...(local ? { this_process: { ...searchObservationProcessCounters,
       observation: 'Known to this process since it started; other windows are not counted.' } } : {}),
   };
+}
+
+/** Independent population, review point and process counters; never added to A2 or its console. */
+function fileObservationStatus(db: Database, local: boolean, deps: StatusDeps): Record<string, unknown> {
+  let retained: Record<string, unknown> | 'unknown' = 'unknown';
+  const stmt = db.prepare(`SELECT events AS rows,payload_bytes,rows_removed,
+    (SELECT MIN(started_at_ms) FROM file_search_observations) AS oldest FROM file_search_observation_meta WHERE id=1`);
+  try {
+    const row = stmt.get() as { rows: number; payload_bytes: number; rows_removed: number; oldest: number | null } | null;
+    if (row) {
+      let age: number | null | 'unknown';
+      try { age = fileSearchObservationAge(db, row.oldest); } catch { age = 'unknown'; }
+      retained = { rows: row.rows, payload_bytes: row.payload_bytes, rows_removed: row.rows_removed,
+        oldest_row_active_days: age, rows_per_active_day: row.rows === 0 ? 0 : typeof age === 'number' ? row.rows / (age + 1) : 'unknown',
+        review_bytes: FILE_SEARCH_OBSERVATION_REVIEW_BYTES, review_reached: row.payload_bytes >= FILE_SEARCH_OBSERVATION_REVIEW_BYTES };
+    }
+  } finally { stmt.finalize(); }
+  return { retained, ...(local ? { limits: fileSearchRetentionLimits(deps.resolvedConfig), this_process: { ...fileSearchObservationProcessCounters } } : {}),
+    observation: 'Logical payload bytes only. Active days are UTC dates with a SAMS session; rows/day spans the oldest retained row through now. Process counts cover only this process. Raising a retention limit does not restore deleted rows.' };
 }
 
 /** coverageStoreCondition's checks through prepared/finalized statements (see searchStatus). */
@@ -447,6 +471,8 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
     search: searchStatus(db, local, anomalies),
   };
   Object.assign(report, { file_index: fileIndexStatus(db, local ? deps.resolvedConfig : undefined) });
+  try { Object.assign(report, { file_search_observations: fileObservationStatus(db, local, deps) }); }
+  catch { Object.assign(report, { file_search_observations: { retained: 'unknown', ...(local ? { this_process: { ...fileSearchObservationProcessCounters } } : {}) } }); }
   report.vector_provenance = vectorStatus(db, deps.embeddingProvider,
     new Map(rows.map(row => [row.key, row.value])), db.filename || `${path}/.state/sams.db`, anomalies);
   if (local) {

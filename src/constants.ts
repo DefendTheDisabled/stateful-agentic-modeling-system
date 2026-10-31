@@ -802,6 +802,11 @@ export const DEFAULT_FILE_INDEX_CODE_EXTENSIONS: string[] = [];
 
 /** CP-stm-111: model-free file recipe, separate from state-entry chunker versions. */
 export const FILE_INDEX_LAYOUT_VERSION = 2;
+
+/** CP-stm-113: independent file-observation retention; active days are UTC dates with a SAMS session. */
+export const FILE_SEARCH_OBSERVATION_ACTIVE_DAYS = 180;
+export const FILE_SEARCH_OBSERVATION_MIN_ROWS = 500;
+export const FILE_SEARCH_OBSERVATION_REVIEW_BYTES = 1_000_000_000;
 export const FILE_INDEX_RECIPE = 'utf8-utf16bom-lossy-v1/sections-greedy-tail2-v1/label512-v1';
 
 /** Reversible retrieval scope, not deletion/retention or Gitignore policy. */

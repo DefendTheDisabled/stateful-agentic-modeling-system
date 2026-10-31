@@ -70,6 +70,7 @@ import type {
   SessionSearchParams,
   SessionInfoParams,
   FileSearchParams,
+  FileSearchOutput,
 } from '../types.js';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
 import { parseMigrationSource } from '../write/migration-source.js';
@@ -87,8 +88,11 @@ import { formatLinedArray, formatLinedOutput } from './search-output.js';
 import { presentSessionSearch } from './session-search-page.js';
 import { presentFileSearchPage } from './file-search-page.js';
 import {
-  recordSearchObservation, recordFetchObservation, readObservationWatermark, observationErrorCode, observeNonfatally, type ObservationSite,
+  recordSearchObservation, recordFetchObservation, recordFileSearchObservation, fileSearchObservationProcessCounters,
+  readObservationWatermark, observationErrorCode, observeNonfatally, type ObservationSite,
 } from './search-observations.js';
+import { fileSearchRegime } from './file-search-regime.js';
+import { FILE_SEARCH_MAX_RESULTS } from '../constants.js';
 import { getState, executeSamsSQL, executeMaintenanceSQL, resolveActiveStateEndpoint, serializeSqlParamsForAudit } from '../read/tools.js';
 import { citedCurrencyNoteClauses } from '../read/cited-currency.js';
 import { computeContentHash } from '../injection/anti-feedback.js';
@@ -1328,7 +1332,12 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       project_group: z.string().optional().describe('Search this group\'s member projects; this project only if a member. Used only when project_ids is not given.'),
       max_results: z.number().optional().describe('Maximum results (default from sams.json file_search_max_results; 8 if unset)'),
     },
-    execute: async (args) => {
+    execute: async (args, ctx) => {
+      const startedAtMs = Date.now();
+      let observed: FileSearchOutput | null = null;
+      let presentation: Parameters<typeof recordFileSearchObservation>[1]['presentation'] = null;
+      let errorCode: string | null = null;
+      let text: string;
       try {
         const { projectId, projectUuid } = readProjectMeta(deps.db);
         const result = await executeFileSearchAsync(
@@ -1341,11 +1350,24 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         );
         // CP-stm-099 Part E (§8): an oversized chunk is shown by its location, so it cannot hide the rows below it.
         const annotated = withSemanticUnavailable(result, deps.embeddingProvider) as typeof result & Record<string, unknown>;
-        return formatSearchOutputText(presentFileSearchPage(annotated, { budget: readOutputBudget(deps.resolvedConfig) }).value);
+        observed = annotated;
+        const budget = readOutputBudget(deps.resolvedConfig);
+        const page = presentFileSearchPage(annotated, { budget });
+        presentation = { locations: page.locations, residual: page.residual, budget };
+        text = formatSearchOutputText(page.value);
       } catch (e: unknown) {
         samsDebug.warn('tools', 'file_search failed', { error: e instanceof Error ? e.message : String(e) });
-        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+        errorCode = observationErrorCode(e);
+        text = JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
       }
+      observeNonfatally(() => {
+        const site = observationSite(deps, ctx, 'native');
+        return recordFileSearchObservation(site, { args,
+          effectiveMaxResults: (args as unknown as FileSearchParams).max_results ?? deps.resolvedConfig.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS,
+          result: observed, presentation, text, errorCode, startedAtMs,
+          regime: fileSearchRegime(deps.db, deps.federationDb, site.ownerProjectUuid, observed) });
+      }, fileSearchObservationProcessCounters);
+      return text;
     },
   };
 
