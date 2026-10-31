@@ -13,6 +13,7 @@ import { queryTerms } from '../../src/read/search-coverage';
 import { cmZ } from '../../src/read/search-meaning';
 import { evidenceTie } from '../../src/read/search-experiment';
 import { presentSearchPage } from '../../src/plugin/search-page';
+import { formatSearchOutputText } from '../../src/plugin/search-output';
 import type { SearchResult } from '../../src/types';
 
 const P: OwlParams = { lambda: 0.135, c0: 0.15, wP: 1, sigmaFloor: null, t: 0.38, reference: { mu: 0.36, sigma: 0.0575 }, switches: OWL_ALL_ON };
@@ -246,7 +247,10 @@ describe('CP114 OWL delivery rendering', () => {
     highlight: '', project_id: 'proj', confidence: 0.9, epistemic_status: 'asserted', staleness_days: 0 } as unknown as SearchResult);
   const rows = Array.from({ length: 10 }, (_, i) => result(i, filler(r, 300)));
   const lane = [{ entry_id: 'u-1:50', title: 'lane one', summary: 's', start: 0, end: 40, text: 'x'.repeat(40) },
-    { entry_id: 'u-1:51', title: 'lane two', summary: null, start: 0, end: 8000, text: 'y'.repeat(8000) }];
+    { entry_id: 'u-1:51', title: 'lane two', summary: null, start: 0, end: 8000, text: 'y'.repeat(8000) }].map((l, i) => ({
+      ...l, project_id: 'proj', parent: { row: { ...result(50 + i, l.text), title: l.title },
+        facts: { compact_summary: l.summary, summary_source: null }, state: { epistemic_status: 'asserted', invalid_at: null } },
+    }));
   const opts = (budget: number) => ({ query: 'w1', route: 'ranked', offset: 0, facts: new Map(), budget, fullMax: 16384 });
   test('the default page is unchanged without the seam; lane rows follow the page when they fit', () => {
     const plain = presentSearchPage({ results: rows, total_matches: 10 }, opts(49152));
@@ -257,9 +261,10 @@ describe('CP114 OWL delivery rendering', () => {
   });
   test('page rows are never shortened for the lane; a lane row that does not fit is omitted and counted', () => {
     const plain = presentSearchPage({ results: rows, total_matches: 10 }, opts(30000));
-    const size = JSON.stringify(plain.value).length;
-    const tight = presentSearchPage({ results: rows, total_matches: 10 }, { ...opts(size + 400), owl: { lane, laneLabel: 'L' } });
-    expect((tight.value.results as unknown[]).slice(0, 10)).toEqual(presentSearchPage({ results: rows, total_matches: 10 }, opts(size + 400)).value.results as unknown[]);
+    const one = presentSearchPage({ results: rows, total_matches: 10 }, { ...opts(49152), owl: { lane: lane.slice(0, 1), laneLabel: 'L' } });
+    const budget = new TextEncoder().encode(formatSearchOutputText(one.value)).length;
+    const tight = presentSearchPage({ results: rows, total_matches: 10 }, { ...opts(budget), owl: { lane, laneLabel: 'L' } });
+    expect((tight.value.results as unknown[]).slice(0, 10)).toEqual(presentSearchPage({ results: rows, total_matches: 10 }, opts(budget)).value.results as unknown[]);
     expect(tight.owl).toEqual({ lane_shown: 1, lane_omitted: 1 });
     const ids = (tight.value.results as { entry_id: string }[]).map(x => x.entry_id);
     expect(ids).toContain('u-1:50');

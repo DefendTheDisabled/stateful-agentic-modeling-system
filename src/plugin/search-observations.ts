@@ -11,6 +11,8 @@
 import type { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { samsDebug } from '../core/debug.js';
+import type { OwlSinkOut } from '../read/search.js';
+import type { SearchOutput } from '../types.js';
 import { tryBeginImmediate } from '../core/short-busy.js';
 import { SEARCH_OBSERVATION_PAYLOAD_VERSION } from '../core/search-observation-schema.js';
 import { FILE_SEARCH_OBSERVATION_PAYLOAD_VERSION } from '../core/file-search-observation-schema.js';
@@ -164,7 +166,9 @@ interface TargetObservationLike {
     family: string; path: string; fallback: string | null; coverage_store: string | null; tokenized_rows: number | null;
     pending_rows: number | null; tokenize_ms: number | null; total_matches: number;
     page: Array<{ entry_id: string; rank: number; final_score: number; cosine: number | null; coverage: number | null; word_rank: number | null;
-      meaning_rank: number | null; physical_word: boolean | null; physical_vector: boolean | null; trigger: boolean }>;
+      meaning_rank: number | null; physical_word: boolean | null; physical_vector: boolean | null; trigger: boolean;
+      /** CP-stm-114: the window that supplied the row's word score (OWL regimes only). */
+      owl_window?: { kind: string; piece: number } }>;
   };
 }
 
@@ -182,6 +186,57 @@ export interface SearchPresentationFacts {
   deferred_to_next_page: number;
 }
 
+/**
+ * CP-stm-114 (payload v3): what the OWL regime delivered beside the ranked rows, read from the rendered output rather
+ * than from what the ranker selected. Holder-lane rows are recorded only here, with their own lane positions and spans,
+ * never in `page`: `search_fetch_routes` reads `page` alone, so a holder is not indexed as a ranked position and a later
+ * fetch of it implies no rank. (The view cannot carry a lane without DDL; `$.owl.lane.rows` holds the exposure.)
+ */
+export interface SearchOwlDelivery {
+  /** The ranker's exact-route outcome for the call; 'none' = the query is not a covered literal, so the ordinary path ran. */
+  exact: 'exact' | 'fallthrough' | 'none';
+  lane: {
+    /** Rows the lane may hold, the rows the ranker selected, and how many of those the rendered output holds. */
+    size: number; selected: number; delivered: number; omitted: number;
+    /** In the ranker's lane order; `lane_rank` is that position (1-based), `span` the matched piece's UTF-16 range. */
+    rows: Array<{ lane: true; canonical_id: string; target: string; lane_rank: number; span: [number, number]; delivered: boolean;
+      score: number; cos_eff: number; piece: number; pieces: number }>;
+  };
+  /** Per delivered ranked row, by position: the passage the page showed from an OWL window, else null. */
+  pagePassages: ReadonlyArray<{ span: [number, number]; partial: boolean } | null>;
+}
+
+const isSpan = (value: unknown): value is [number, number] =>
+  Array.isArray(value) && value.length === 2 && typeof value[0] === 'number' && typeof value[1] === 'number';
+
+/**
+ * The OWL delivery facts of one call, from successful homes' sink and the presented rows (`page.value.results`):
+ * lane rows are the rendered rows carrying `lane`, matched to the selected rows by project, entry ID and the whole span
+ * (CP-stm-114 3.6's counting rule); every other rendered row is a ranked row, in page order. Null without a sink.
+ */
+export function owlDeliveryOf(sink: OwlSinkOut | null | undefined, rendered: readonly unknown[]): SearchOwlDelivery | null {
+  if (!sink) return null;
+  const shownLane = new Map<string, [number, number]>();
+  const pagePassages: Array<{ span: [number, number]; partial: boolean } | null> = [];
+  for (const item of rendered) {
+    if (item === null || typeof item !== 'object') continue;
+    const row = item as Record<string, unknown>;
+    if (typeof row.lane === 'string') {
+      if (typeof row.entry_id === 'string' && isSpan(row.span)) shownLane.set(`${typeof row.project_id === 'string' ? row.project_id : ''}|${row.entry_id}`, row.span);
+      continue;
+    }
+    pagePassages.push(isSpan(row.passage_span) ? { span: [row.passage_span[0], row.passage_span[1]], partial: row.passage_partial === true } : null);
+  }
+  const rows = sink.lane.map((l, index) => {
+    const seen = shownLane.get(`${l.project_id}|${l.entry_id}`);
+    return { lane: true as const, canonical_id: l.entry_id, target: l.project_id, lane_rank: index + 1, span: [l.start, l.end] as [number, number],
+      delivered: seen !== undefined && seen[0] === l.start && seen[1] === l.end,
+      score: l.lambda, cos_eff: l.cos_eff, piece: l.best_piece, pieces: l.pieces };
+  });
+  const delivered = rows.filter(row => row.delivered).length;
+  return { exact: sink.exact, lane: { size: sink.lane_size, selected: rows.length, delivered, omitted: rows.length - delivered, rows }, pagePassages };
+}
+
 /** Record one accepted logical sams_search (any route, including zero, exact, metadata, fallback and error). */
 export function recordSearchObservation(site: ObservationSite, input: {
   args: unknown; effectiveMaxResults: number | null; family: string; route: string | null;
@@ -193,20 +248,35 @@ export function recordSearchObservation(site: ObservationSite, input: {
   presentation?: SearchPresentationFacts | null;
   /** CP-stm-099: the observation ID already returned to the caller as `search_ref`. */
   observationId?: string;
+  /**
+   * CP-stm-114 (payload v3): the regime the search selected for the call (a target that fell back to L1 says so in its own
+   * record). Absent or null when the search never reached the ranker: the metadata, entry-ID and inactive-type routes.
+   */
+  regime?: string | null;
+  /** An unreadable home's role/qualification metadata caused the disclosed non-8B default. */
+  spaceMetadataUnavailable?: SearchOutput['space_metadata_unavailable'];
+  /** CP-stm-114 (payload v3): the OWL delivery facts (`owlDeliveryOf`); absent on error responses and outside the OWL regimes. */
+  owl?: SearchOwlDelivery | null;
 }): boolean {
   return observeNonfatally(() => {
   const text = typeof input.text === 'function' ? input.text() : input.text;
   const offset = input.effectiveOffset ?? 0;
   const presented = input.errorCode === null ? input.presentation ?? null : null;
+  const owl = input.errorCode === null ? input.owl ?? null : null;
+  // Passage facts are positional: they apply only when they cover exactly the ranked rows recorded below.
+  const passages = owl && owl.pagePassages.length === (input.results ?? []).length ? owl.pagePassages : null;
   const page = (input.results ?? []).map((row, index) => {
     const target = input.targets.find(t => t.project_id === row.project_id)?.observation ?? null;
     const own = target?.page.find(p => p.entry_id === row.entry_id) ?? null;
     const shown = presented?.rows[index];
+    const passage = passages?.[index] ?? null;
     return { canonical_id: row.entry_id, target: row.project_id, rank: offset + index + 1,
       target_rank: own?.rank ?? null, final_score: own?.final_score ?? null, cosine: own?.cosine ?? null, coverage: own?.coverage ?? null,
       word_rank: own?.word_rank ?? null, meaning_rank: own?.meaning_rank ?? null, physical_word: own?.physical_word ?? null,
       physical_vector: own?.physical_vector ?? null, trigger: own?.trigger ?? null, class: row.class ?? null, overlays: row.overlays ?? null,
-      ...(shown ? { shown: shown.shown, content_bytes: shown.content_bytes, displayed_bytes: shown.displayed_bytes } : {}) };
+      ...(shown ? { shown: shown.shown, content_bytes: shown.content_bytes, displayed_bytes: shown.displayed_bytes } : {}),
+      ...(own?.owl_window ? { owl_window: own.owl_window } : {}),
+      ...(passage ? { passage_span: passage.span, ...(passage.partial ? { passage_partial: true } : {}) } : {}) };
   });
   // Degraded read: a B2c target that could not use the word-match index (or fell back to L1).
   for (const t of input.targets) {
@@ -220,9 +290,12 @@ export function recordSearchObservation(site: ObservationSite, input: {
     request: originalRequest(input.args),
     effective: { max_results: input.effectiveMaxResults, offset },
     family: input.family, route: input.route,
+    ...(input.regime ? { regime: input.regime } : {}),
+    ...(input.spaceMetadataUnavailable?.length ? { space_metadata_unavailable: input.spaceMetadataUnavailable } : {}),
     targets: input.targets.map(t => ({ project_id: t.project_id, ...(t.observation ? { ...t.observation, page: undefined } : { observation: null }) })),
     // An error response listed nothing to the caller: its computed page is kept as undelivered evidence, outside `page`,
     // so search_fetch_routes never joins a fetch to a listing the caller did not receive (gate (g) M1-a, same rule).
+    // The same rule keeps holder-lane rows out of `page` and in `owl.lane.rows` (CP-stm-114; SearchOwlDelivery).
     page: input.errorCode === null ? page : [], ...(input.errorCode === null ? {} : { undelivered_page: page }),
     total_matches: input.totalMatches,
     ...(presented ? {
@@ -231,6 +304,7 @@ export function recordSearchObservation(site: ObservationSite, input: {
         shortened_to_passages: presented.shortened_to_passages, reduced_to_summary: presented.reduced_to_summary,
         deferred_to_next_page: presented.deferred_to_next_page },
     } : {}),
+    ...(owl ? { owl: { exact: owl.exact, lane: owl.lane } } : {}),
     produced: producedTextFacts(text, site.surface),
     error_code: input.errorCode,
   };

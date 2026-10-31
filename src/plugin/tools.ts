@@ -74,8 +74,8 @@ import type {
 } from '../types.js';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
 import { parseMigrationSource } from '../write/migration-source.js';
-import { hybridSearch, searchOffset, type DeliveredEntryState, type EntryPresentationFacts, type SearchCallObservation } from '../read/search.js';
-import { presentSearchPage, type SearchPage } from './search-page.js';
+import { hybridSearch, searchOffset, type DeliveredEntryState, type EntryPresentationFacts, type OwlSinkOut, type SearchCallObservation, type StateSearchPage } from '../read/search.js';
+import { owlRenderingOf, presentSearchPage, type SearchPage } from './search-page.js';
 import {
   READ_FROM_CONTINUE_WITH, READ_HINT_CONTINUE_WITH, READ_HINT_NEXT_OFFSET,
   SUMMARY_USE_SITES,
@@ -89,7 +89,7 @@ import { presentSessionSearch } from './session-search-page.js';
 import { presentFileSearchPage } from './file-search-page.js';
 import {
   recordSearchObservation, recordFetchObservation, recordFileSearchObservation, fileSearchObservationProcessCounters,
-  readObservationWatermark, observationErrorCode, observeNonfatally, type ObservationSite,
+  readObservationWatermark, observationErrorCode, observeNonfatally, owlDeliveryOf, type ObservationSite,
 } from './search-observations.js';
 import { fileSearchRegime } from './file-search-regime.js';
 import { FILE_SEARCH_MAX_RESULTS } from '../constants.js';
@@ -221,9 +221,15 @@ function readProjectMeta(db: Database): { projectId: string; projectUuid: string
 /**
  * CP-stm-087 Appendix A: the model-visible ranking span follows the compiled family (B2c wording only when B2c ships;
  * L1/R0 keep the RRF wording), and the A1 label sentence is always appended to both search descriptions.
+ *
+ * CP-stm-114: the B2c wording states the OWL regime's ranking, which has no preference term (wP = 0), and the two
+ * behaviors that exist only there — holder-lane rows (the presenter's `lane`-keyed rows, outside the ranked list) and the
+ * whole-query literal route (search-owl.ts `owlExactNeedle`: one CP identifier or one double-quoted phrase; no match
+ * falls through to the ordinary path). The preference-weighted earlier ranking is the legacy regime's (`b2c-nomic`,
+ * `b2c-words`), so its mention is conditional; each claim is scoped to the regime that implements it.
  */
 export const SEARCH_RANKING_DESCRIPTION = SEARCH_RANKING_FAMILY === 'b2c'
-  ? 'word, meaning and declared-trigger matches, ranked by meaning similarity, weighted query-term coverage and entry type, confidence and status.'
+  ? 'word, meaning and declared-trigger matches, ranked by how fully the query\'s words occur together in one passage and by meaning similarity of the entry\'s opening. A `lane` row can follow the ranked rows for a long entry whose best meaning match is in a later passage; it has no rank and is not counted in total_matches or paging. A query that is only one CP identifier (CP-stm-114) or one double-quoted phrase returns just the entries containing it, or is ranked as above when none does. Where a searched project is on an earlier embedding model or the current model is unavailable, the earlier ranking can apply instead: it also weighs entry type, confidence and status, and has no lane rows or literal routing.'
   : 'hybrid FTS5+vector search with RRF fusion ranking.';
 export const SEARCH_LABEL_DESCRIPTION = ' class is current, record (ARCHIVE priority), ruled_out or retired; overlays lists disputed and/or status_inconsistent when superseded status and invalid_at disagree. Labels describe the entry, not its relevance or rank.';
 
@@ -1210,6 +1216,10 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       const observation: SearchCallObservation = { family: SEARCH_RANKING_FAMILY, route: null, targets: [] };
       let observed: Awaited<ReturnType<typeof hybridSearch>> | null = null;
       let page: SearchPage | null = null;
+      // CP-stm-114: the ranker's delivery container (selected regime, OWL window spans, holder lane) — rendered by the
+      // presenter, recorded by A2; `owlSink` is its OWL part when it describes the rows this call returned.
+      const stateSearchPage: StateSearchPage = {};
+      let owlSink: OwlSinkOut | undefined;
       let text: string;
       let errorCode: string | null = null;
       try {
@@ -1237,9 +1247,12 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           undefined,
           observation,
           presentationFacts,
+          stateSearchPage,
         );
         observed = result;
+        owlSink = stateSearchPage.owl;
         // CP-stm-099 §4.4: the presented page (every row, within the output budget). Mode 3 logs the raw rows it shows.
+        // CP-stm-114: `facts` is the whole presentation map (cited currency included); the OWL rendering adds window spans and lane rows.
         const annotated = withSemanticUnavailable(result, deps.embeddingProvider);
         page = presentSearchPage(annotated as typeof result & Record<string, unknown>, {
           query: typeof (args as { query?: unknown }).query === 'string' ? (args as { query: string }).query : '',
@@ -1247,6 +1260,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           budget: readOutputBudget(deps.resolvedConfig), fullMax: readFullTextThreshold(deps.resolvedConfig),
           searchRef: `${projectUuid}/${observationId}`,
           noteClauses: rows => ({ ...citedCurrencyNoteClauses(rows), meaning_cue: meaningCue(annotated) }),
+          owl: owlRenderingOf(owlSink, stateSearchPage.laneParents),
         });
         // The map holds local reads only, keyed by entry ID: apply it only to results read from
         // this project (local results carry the search context's project_id; remote ones their
@@ -1260,6 +1274,11 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
             ...(local ? delivery.get(r.entry_id) ?? {} : {}),
           };
         });
+        for (const parent of page.returnedLaneParents ?? []) {
+          const r = parent.row, local = r.project_id === searchContext.project_id;
+          returned.push({ entry_id: r.entry_id, content: r.content, home: local ? 'local' : 'remote',
+            ...(local ? parent.state : {}) });
+        }
         logMode3Retrievals(deps.db, returned, ctx.sessionID, deps.federationDb, undefined, ctx.messageID);  // CP-029.07; CP-stm-078 carrier
         text = formatSearchOutputText(page.value);
       } catch (e: unknown) {
@@ -1274,6 +1293,9 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         totalMatches: observed?.total_matches ?? null, text, errorCode, startedAtMs,
         effectiveOffset: page?.effectiveOffset ?? (observation.route === 'exact_id' ? 0 : searchOffset(args as unknown as SearchInput)),
         presentation: errorCode === null ? page?.facts ?? null : null, observationId,
+        regime: observation.regime ?? null,
+        spaceMetadataUnavailable: observed?.space_metadata_unavailable,
+        owl: page && errorCode === null ? owlDeliveryOf(owlSink, Array.isArray(page.value.results) ? page.value.results : []) : null,
       }));
       return text;
     },

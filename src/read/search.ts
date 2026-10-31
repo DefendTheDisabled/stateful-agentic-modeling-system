@@ -524,7 +524,7 @@ export async function hybridSearch(
   if (observation) { observation.family = family; observation.route = null; observation.targets = []; delete observation.regime; }
   // These are per-call output containers, not cursors. A reused holder must not
   // carry an earlier OWL lane/regime into an address, metadata or legacy call.
-  if (page) { delete page.owl; delete page.regime; }
+  if (page) { delete page.owl; delete page.regime; delete page.laneParents; }
   if (input.cross_project !== false && (input.project_ids?.length || input.project_group)) input = { ...input, cross_project: true };
   if (input.tags?.length) input = { ...input, tags: [...new Set(input.tags)] };
   if (input.since) input = { ...input, since: toSqliteUtcBound(input.since, 'lower', 'since') };
@@ -641,9 +641,10 @@ export async function hybridSearch(
   // scores each project against them; the lane is chosen from the merged candidates not on the merged page. A project
   // without test vectors makes the whole request score without meaning (the uniform fallback).
   const owlX: OwlTuning | undefined = plan?.owl ? { params: OWL_PRODUCTION_8B, production: plan.owl,
-    meaning: plan.regime === 'owl', sink: out => { if (page) page.owl = out; } }
+    meaning: plan.regime === 'owl' }
     : queryMode && tuning?.owl?.vectorsFor ? tuning.owl : undefined;
   const owlParts = new Map<string, OwlSinkOut>();
+  const laneParents = new Map<string, ReadonlyMap<string, OwlLaneParent>>();
   let owlExactMode: 'exact' | 'ordinary' | undefined;
   if (OWL_PROFILE.on) xt = owlLap('x.fusion_p1', xt);
   if (owlX) {
@@ -700,12 +701,16 @@ export async function hybridSearch(
       }
       const outcomes: SearchListOutcomes<StateList> = new Map();
       const sortKeys = new Map<string, string>();
+      const projectPage: StateSearchPage | undefined = page ? {} : undefined;
       const output = await searchStateProject(target, { ...input, max_results: offset + maxResults, offset: 0 }, null, context,
         usable, federationDb, project.home ? config : undefined, project.home ? homeDelivery : undefined,
         projectTuning ? { ...projectTuning, trace: projectTuning.trace ? trace => { projectTraces[project.result_id] = trace; } : undefined } : undefined,
         { queryResult, outcomes, metadataSortKeys: sortKeys, ...(plan ? { plan } : {}),
-          ...(observe ? { observe: observe(project.result_id) } : {}), ...(presentation ? { presentation } : {}) });
+          ...(observe ? { observe: observe(project.result_id) } : {}), ...(presentation ? { presentation } : {}),
+          ...(projectPage ? { page: projectPage } : {}) });
+      if (projectPage?.laneParents?.has(project.result_id)) laneParents.set(project.result_id, projectPage.laneParents.get(project.result_id)!);
       if (queryMode && ![...outcomes.values()].some(success => success)) {
+        owlParts.delete(project.result_id); laneParents.delete(project.result_id);
         (sources.not_searched ??= []).push(searchProjectFailure(project, 'error'));
         continue;
       }
@@ -718,6 +723,7 @@ export async function hybridSearch(
       totalMatches += output.total_matches;
       output.results.forEach((row, order) => candidates.push({ row, position, order, modified: sortKeys.get(row.entry_id) ?? '' }));
     } catch (error) {
+      owlParts.delete(project.result_id); laneParents.delete(project.result_id);
       (sources.not_searched ??= []).push(searchProjectFailure(project, 'error'));
       samsDebug.warn('search', 'Project search failed', { projectId: project.id, error: error instanceof Error ? error.message : String(error) });
     } finally { remote?.close(); }
@@ -739,10 +745,22 @@ export async function hybridSearch(
     const windows = new Map<string, OwlSinkOut['page_windows'][number]>();
     for (const part of owlParts.values()) for (const w of part.page_windows) windows.set(`${w.project_id}|${w.entry_id}`, w);
     const first = [...owlParts.values()][0]!, s = owlLaneSize(maxResults);
-    owlX.sink?.({ exact: owlExactMode === 'exact' ? 'exact' : owlExactMode === 'ordinary' ? 'fallthrough' : 'none',
+    const mergedOwl: OwlSinkOut = { exact: owlExactMode === 'exact' ? 'exact' : owlExactMode === 'ordinary' ? 'fallthrough' : 'none',
       page_windows: candidates.slice(0, offset + maxResults).flatMap(c => { const w = windows.get(`${c.row.project_id}|${c.row.entry_id}`); return w ? [w] : []; }),
       lane: pool.slice(0, s), lane_size: s, N: first.N, nulls: first.nulls,
-      counts: { projects: Object.fromEntries([...owlParts].map(([id, part]) => [id, part.counts])), lane_pool: pool.length } });
+      counts: { projects: Object.fromEntries([...owlParts].map(([id, part]) => [id, part.counts])), lane_pool: pool.length } };
+    if (page) {
+      page.owl = mergedOwl;
+      const selected = new Map<string, Map<string, OwlLaneParent>>();
+      for (const row of mergedOwl.lane) {
+        const parent = laneParents.get(row.project_id)?.get(row.entry_id);
+        if (!parent) throw new Error(`CP114 lane parent missing: ${row.project_id}/${row.entry_id}`);
+        let home = selected.get(row.project_id); if (!home) { home = new Map(); selected.set(row.project_id, home); }
+        home.set(row.entry_id, parent);
+      }
+      page.laneParents = selected;
+    }
+    owlX.sink?.(mergedOwl);
   }
   if (OWL_PROFILE.on) owlLap('x.merge', xt);
   if (delivery && homeDelivery) for (const row of results) {
@@ -783,7 +801,14 @@ export interface StateProjectSearchOptions {
 }
 
 /** Production delivery alongside ranked results, not a tool/config tuning surface. */
-export interface StateSearchPage { owl?: OwlSinkOut; regime?: StateSearchRegime }
+export interface OwlLaneParent {
+  /** Full stored content and lifecycle from the same home read snapshot, never just the matched passage. */
+  row: SearchResult;
+  facts: EntryPresentationFacts;
+  state: DeliveredEntryState;
+}
+export type OwlLaneParents = ReadonlyMap<string, ReadonlyMap<string, OwlLaneParent>>;
+export interface StateSearchPage { owl?: OwlSinkOut; regime?: StateSearchRegime; laneParents?: OwlLaneParents }
 
 /** One supplied database/context, no address lookup and no federation dispatch. Acceptance seam. */
 export async function searchStateProject(
@@ -798,6 +823,7 @@ export async function searchStateProject(
   tuning?: Partial<SearchTuning>, // CP-stm-080: call-local, internal only
   options?: StateProjectSearchOptions,
 ): Promise<SearchOutput> {
+  if (options?.page) { delete options.page.owl; delete options.page.regime; delete options.page.laneParents; }
   // CP-stm-081 Stage 2: a CC profile is validated before any I/O, embedding, trace or delivery; a malformed or contradictory one throws here.
   const cc = resolveCcProfile(tuning);
   // CP-stm-087: the family runs per target. L1 is R0's pipeline without the importance list or its credit.
@@ -1447,7 +1473,7 @@ async function b2Search(
     options = { ...options, queryResult: plan.query };
     if (options.page) options.page.regime = plan.regime;
     if (plan.owl && !tuning?.owl) tuning = { ...tuning, owl: { params: OWL_PRODUCTION_8B, production: plan.owl,
-      meaning: plan.regime === 'owl', sink: out => { if (options?.page) options.page.owl = out; } } };
+      meaning: plan.regime === 'owl' } };
   }
   const supplied = suppliedInitially || !!plan;
   let queryResult: QueryVectorResult = options?.queryResult ? { ...options.queryResult } : { vector: options?.queryEmbedding ?? null, space: options?.querySpace ?? null };
@@ -1465,11 +1491,12 @@ async function b2Search(
     const observe = options?.observe;
     const legacyRegime: StateSearchRegime = queryEmbedding && queryResult.space?.label.startsWith('nomic-embed-text-v1.5/')
       ? 'b2c-nomic' : 'b2c-words';
-    if (options?.page) { delete options.page.owl; options.page.regime = legacyRegime; }
+    if (options?.page) { delete options.page.owl; delete options.page.laneParents; }
     const out = await searchStateProject(db, input, embeddingProvider, sessionContext, vecAvailable, federationDb, config, delivery, legacy, {
       ...options, ...(supplied || attempted ? { queryResult: { ...queryResult, vector: queryEmbedding } } : {}),
       ...(observe ? { observe: (o: SearchTargetObservation | null) => observe(o ? { ...o, ...(plan ? { regime: legacyRegime } : {}), fallback: reason } : o) } : {}),
     });
+    if (options?.page) options.page.regime = legacyRegime;
     return plan?.metadataUnavailable ? { ...out, space_metadata_unavailable: plan.metadataUnavailable } : out;
   }
 
@@ -1488,7 +1515,8 @@ async function b2Search(
     }
   }
 
-  type Evaluated = { output: SearchOutput; trace?: SearchTrace; delivery: Map<string, DeliveredEntryState>; observation: SearchTargetObservation };
+  type Evaluated = { output: SearchOutput; trace?: SearchTrace; delivery: Map<string, DeliveredEntryState>; observation: SearchTargetObservation;
+    owl?: OwlSinkOut; laneParents?: ReadonlyMap<string, OwlLaneParent> };
   let evaluated: Evaluated;
   // CP-114 R2b: the corpus cache serves only calls outside a caller's open transaction (audit M1: state seen inside a transaction
   // could be rolled back after the cache recorded it); its TEMP objects are created before the read snapshot.
@@ -1700,6 +1728,7 @@ async function b2Search(
       if (OWL_PROFILE.on) pt = owlLap('b2c.order', pt);
       // CP-stm-114 OWL outputs: page windows (3.6) and lane rows (single project: the lane; cross-project: all holders).
       let owlOut: OwlSinkOut | null = null;
+      let parentRows: Map<string, OwlLaneParent> | undefined;
       if (owl && owlRes && owlInputs) {
         const R = owlRes, I = owlInputs;
         const laneSource = owl.pooled ? R.laneCandidates : R.lane;
@@ -1718,7 +1747,27 @@ async function b2Search(
         owlOut = { exact: R.exact, page_windows: pageWindows, lane: laneRows, lane_size: owl.pooled ? 0 : owlLaneSize(maxResults), N: R.state.N, nulls: R.state.nulls,
           counts: { ...R.counts, replay_lead_only: contentChangedLeadOnly, idf_population: owlPopN,
             ...(productionOwl ? { span_refused: owlSpanRefused } : {}) } };
-        owl.sink?.(owlOut);
+        if (options?.page && laneSource.length) {
+          // A federated winner is among this home's first depth+s holders: at most depth
+          // can be excluded by the merged ranked prefix. Keep no other full parent bodies/facts.
+          // The dispatcher asks each home for depth=offset+page at offset 0; using ceil(depth/5)
+          // is an upper bound on the final lane width, including later pages.
+          const capture = laneSource.slice(0, owl.pooled ? offset + maxResults + owlLaneSize(maxResults) : laneSource.length);
+          const facts = new Map<string, EntryPresentationFacts>();
+          if (replay) for (const c of capture) { const row = stored[c.index]!; facts.set(row.entry_id, presentationFactsOf(row.compact_summary, row.metadata)); }
+          else readPresentationFacts(db, capture.map(c => stored[c.index]!.entry_id), facts);
+          const bodyOf = (c: (typeof capture)[number]) => laneBody ? laneBody.get(stored[c.index]!.id) ?? '' : I[c.index]!.text.content;
+          addCitedCurrencyFacts(db, capture.map(c => ({ entry_id: stored[c.index]!.entry_id, content: bodyOf(c) })), facts, replay, pageMemo);
+          parentRows = new Map(capture.map(c => {
+            const row = stored[c.index]!, text = I[c.index]!.text;
+            const parent = withResultLabels({ entry_id: row.entry_id, type: row.type as EntryType, section: row.section,
+              title: text.title, content: bodyOf(c), score: c.Lambda, project_id: projectId, confidence: row.confidence,
+              ...resultLifecycle(db, row.entry_id, row.epistemic_status, row.invalid_at, row.id, pageMemo?.successor),
+              staleness_days: computeStaleness(row.modified_at) }, row.epistemic_status, row.invalid_at, row.injection_priority);
+            return [row.entry_id, { row: parent, facts: facts.get(row.entry_id) ?? presentationFactsOf(null, null),
+              state: { epistemic_status: row.epistemic_status, invalid_at: row.invalid_at } }];
+          }));
+        }
       }
       if (OWL_PROFILE.on) pt = owlLap('owl.out', pt);
       // Page hydration by physical id, emitted in ranked order (narrow rows carry no body).
@@ -1782,7 +1831,8 @@ async function b2Search(
           physical_word: value.keyword, physical_vector: evidence.physicalVectors ? evidence.physicalVectors.has(value.row.id) : null,
           trigger: value.trigger, ...(productionOwl && owlRes ? { owl_window: { kind: owlRes.scores[value.index]!.kind, piece: owlRes.scores[value.index]!.piece } } : {}) })),
       };
-      if (!tuning?.trace) return { output, delivery: resultDelivery, observation };
+      if (!tuning?.trace) return { output, delivery: resultDelivery, observation,
+        ...(owlOut ? { owl: owlOut, laneParents: parentRows } : {}) };
       const order = new Map(scored.map((value, index) => [value.row.id, index + 1]));
       countReplayContentChanges(replay, stored.map(row => row.entry_id));
       const trace: SearchTrace = { max_results: maxResults, list_depth: 0, as_of: replay?.requestedAsOf ?? null,
@@ -1825,7 +1875,8 @@ async function b2Search(
                 exact_group: owlRes!.groups ? owlRes!.groups[index]! : null } }; })() : {}),
           };
         }) };
-      return { output, trace, delivery: resultDelivery, observation };
+      return { output, trace, delivery: resultDelivery, observation,
+        ...(owlOut ? { owl: owlOut, laneParents: parentRows } : {}) };
     });
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
@@ -1841,6 +1892,15 @@ async function b2Search(
   if (queryEmbedding !== null) options?.outcomes?.set('meaning', true);
   options?.outcomes?.set('trigger', true);
   options?.observe?.(evaluated.observation);
+  // Publish no OWL part from a failed pass. In particular a per-home L1 fallback
+  // cannot leave candidates beside healthy homes' OWL parts in the federation merge.
+  if (evaluated.owl) {
+    if (options?.page) {
+      options.page.owl = evaluated.owl;
+      options.page.laneParents = new Map([[projectId, evaluated.laneParents ?? new Map()]]);
+    }
+    tuning?.owl?.sink?.(evaluated.owl);
+  }
   return evaluated.output;
 }
 

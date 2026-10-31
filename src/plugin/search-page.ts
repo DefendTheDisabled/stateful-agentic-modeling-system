@@ -11,7 +11,8 @@
  * `total_matches` are the read layer's and are not changed here. Reference presenter: the CP's
  * `evidence/cp099/v02-replay/harness/replay099d.ts`.
  */
-import type { EntryPresentationFacts } from '../read/search.js';
+import type { EntryPresentationFacts, OwlLaneParent, OwlLaneParents, OwlSinkOut } from '../read/search.js';
+import { OWL_LANE_LABEL } from '../read/search-owl.js';
 import type { SearchOutput, SearchResult } from '../types.js';
 import {
   PASSAGE_LABEL_BYTES, READ_OUTPUT_MAX_LINES, SEARCH_EXCERPT_BYTES, SEARCH_PASSAGE_ROW_BYTES, SEARCH_PASSAGE_WINDOW_BYTES, SEARCH_PASSAGES_PER_ROW,
@@ -46,20 +47,40 @@ export interface SearchPageOptions {
    * that was measured (audit confirmation F6). The partial-row clause is the presenter's own and is not taken from here.
    */
   noteClauses?: (deliveredRows: readonly Readonly<Record<string, unknown>>[]) => ReadNoteClauses;
-  /** CP-stm-114 OWL test seam only (absent: the page is byte-unchanged). */
+  /**
+   * CP-stm-114 OWL delivery: the ranker's window spans and holder-lane rows for this call (`owlRenderingOf`; the native
+   * tool and the bridge both supply it). Absent: the page is byte-unchanged.
+   */
   owl?: OwlPageRendering;
 }
 
 /**
- * CP-stm-114 3.6 (test build): a passages-form page row whose winning window is not the head shows that window's span
+ * CP-stm-114 3.6: a passages-form page row whose winning window is not the head shows that window's span
  * (a preview that cannot carry the whole span says so and keeps the fetch cue); lane rows follow the page, each shown
  * only when its ID, label and whole span fit the budget left after the page (page rows are never shortened for it).
- * The row wording is provisional (ruling 2c: /prompt-craft before adoption).
+ * The lane label is the ranker's provenance wording, `OWL_LANE_LABEL`.
  */
 export interface OwlPageRendering {
   passages?: ReadonlyMap<string, { start: number; end: number }>;
-  lane?: readonly { entry_id: string; project_id?: string; title: string | null; summary: string | null; start: number; end: number; text: string }[];
+  lane?: readonly { entry_id: string; project_id: string; title: string | null; summary: string | null; start: number; end: number; text: string; parent: OwlLaneParent }[];
   laneLabel: string;
+}
+
+/**
+ * The core publishes only successful homes' OWL parts. Each selected holder has its full stored
+ * parent/facts from that home's read snapshot; the presenter, not the selector, decides delivery.
+ */
+export function owlRenderingOf(sink: OwlSinkOut | null | undefined, parents: OwlLaneParents | undefined): OwlPageRendering | undefined {
+  if (!sink) return undefined;
+  return {
+    passages: new Map(sink.page_windows.map(w => [w.entry_id, { start: w.start, end: w.end }])),
+    lane: sink.lane.map(l => {
+      const parent = parents?.get(l.project_id)?.get(l.entry_id);
+      if (!parent) throw new Error(`CP114 lane parent missing: ${l.project_id}/${l.entry_id}`);
+      return { entry_id: l.entry_id, project_id: l.project_id, title: l.title, summary: l.summary, start: l.start, end: l.end, text: l.text, parent };
+    }),
+    laneLabel: OWL_LANE_LABEL,
+  };
 }
 
 export interface SearchPage {
@@ -67,6 +88,8 @@ export interface SearchPage {
   value: Record<string, unknown>;
   /** The raw rows whose entries appear on the page, full content, in page order (deferred rows excluded). */
   returnedRows: SearchResult[];
+  /** Only holders actually delivered; never included in ranked rows, counts or positions. */
+  returnedLaneParents?: readonly OwlLaneParent[];
   /** What the page displayed, for the A2 observation. */
   facts: SearchPresentationFacts;
   effectiveOffset: number;
@@ -107,11 +130,15 @@ export const searchPageLine = searchPageText; // wording: read-output-text.ts
 
 /** One row in a given form: the read layer's keys in order without `highlight`, the body last (D-4, D-28). */
 function rowInForm(row: SearchResult, form: SearchRowForm, facts: EntryPresentationFacts | undefined, passages: () => { parts: ShownPassage[]; otherMatches: number },
-  owlSpan?: { start: number; end: number }): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
+  owlSpan?: { start: number; end: number }, lane?: { label: string; start: number; end: number }): Record<string, unknown> {
+  // One partial-entry formatter owns lifecycle/advisory/citation facts and fetch cues.
+  // The lane keeps its original provenance keys and whole-span body, not a second text copy.
+  const out: Record<string, unknown> = lane
+    ? { lane: lane.label, entry_id: row.entry_id, project_id: row.project_id, title: row.title } : {};
   const source = row as unknown as Record<string, unknown>;
   for (const key of Object.keys(source)) {
     if (key === 'highlight' || key === 'content') continue;
+    if (lane && (key === 'score' || key === 'scoring_breakdown' || key in out)) continue;
     out[key] = source[key];
   }
   // CP-stm-100 C-R2: `cited_not_current` (or `cited_currency_unverified`) immediately before the body block.
@@ -131,7 +158,10 @@ function rowInForm(row: SearchResult, form: SearchRowForm, facts: EntryPresentat
   } else {
     out.opening = openingExcerpt(content, SEARCH_EXCERPT_BYTES);
   }
-  if (form === 'passages' && owlSpan) {
+  if (form === 'passages' && lane) {
+    out.span = [lane.start, lane.end];
+    out.passage = content.slice(lane.start, lane.end);
+  } else if (form === 'passages' && owlSpan) {
     // CP-stm-114 3.6: the winning window's span; a preview that cannot carry it whole says so (the fetch cue stays).
     const text = content.slice(owlSpan.start, owlSpan.end), partial = utf8Length(text) > SEARCH_PASSAGE_ROW_BYTES;
     out.passages = [{ text: partial ? `${openingExcerpt(text, SEARCH_PASSAGE_ROW_BYTES - 3)}…` : text }];
@@ -250,14 +280,17 @@ export function presentSearchPage(raw: SearchOutput & Record<string, unknown>, o
   const delivered = (value.results as Record<string, unknown>[]);
   // CP-stm-114 3.6: lane rows after the page, each only when its ID, label and whole span fit the remaining budget.
   let owlFacts: SearchPage['owl'];
+  const returnedLaneParents: OwlLaneParent[] = [];
   if (options.owl) {
     const shownLane: Record<string, unknown>[] = [];
     let omitted = 0;
     for (const l of options.owl.lane ?? []) {
-      const row: Record<string, unknown> = { lane: options.owl.laneLabel, entry_id: l.entry_id, ...(l.project_id !== undefined ? { project_id: l.project_id } : {}),
-        title: l.title, ...(l.summary ? { summary: l.summary } : {}), span: [l.start, l.end], passage: l.text };
+      const row = rowInForm(l.parent.row, 'passages', l.parent.facts, () => ({ parts: [], otherMatches: 0 }),
+        undefined, { label: options.owl.laneLabel, start: l.start, end: l.end });
       const trial = { ...value, results: [...delivered, ...shownLane, row] };
-      if (utf8Length(formatSearchOutputText(trial)) <= options.budget && n + shownLane.length + 1 + 4 <= READ_OUTPUT_MAX_LINES) shownLane.push(row);
+      if (utf8Length(formatSearchOutputText(trial)) <= options.budget && n + shownLane.length + 1 + 4 <= READ_OUTPUT_MAX_LINES) {
+        shownLane.push(row); returnedLaneParents.push(l.parent);
+      }
       else omitted++;
     }
     if (shownLane.length) value = { ...value, results: [...delivered, ...shownLane] };
@@ -266,6 +299,7 @@ export function presentSearchPage(raw: SearchOutput & Record<string, unknown>, o
   return {
     value,
     ...(owlFacts ? { owl: owlFacts } : {}),
+    ...(returnedLaneParents.length ? { returnedLaneParents } : {}),
     returnedRows: rows.slice(0, n),
     effectiveOffset,
     facts: {
