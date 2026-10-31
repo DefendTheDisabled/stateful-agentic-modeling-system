@@ -44,11 +44,13 @@ export const RESPONSE_HEADER_MAX_BYTES = 8_192;
 
 export const MAX_ITEM_COUNT = 128;
 export const VECTOR_DIMENSIONS = 768;
+/** Transport ceiling; the profile-specific parser still requires its exact stored width. */
+export const MAX_VECTOR_DIMENSIONS = 1024;
 export const FLOAT32_BYTES = 4;
 
-/** `4 + 8,192 + 128 × 768 × 4` = 401,412. */
+/** Shared v2/v3 transport ceiling: `4 + 8,192 + 128 × 1,024 × 4` = 532,484. */
 export const RESPONSE_FRAME_MAX_BYTES =
-  4 + RESPONSE_HEADER_MAX_BYTES + MAX_ITEM_COUNT * VECTOR_DIMENSIONS * FLOAT32_BYTES;
+  4 + RESPONSE_HEADER_MAX_BYTES + MAX_ITEM_COUNT * MAX_VECTOR_DIMENSIONS * FLOAT32_BYTES;
 
 /** `4 + 8,192` = 8,196. */
 export const FAILURE_FRAME_MAX_BYTES = 4 + RESPONSE_HEADER_MAX_BYTES;
@@ -304,7 +306,7 @@ function derivePayloadLength(header: PayloadDerivableHeader): number {
   if (typeof itemCount !== 'number' || !Number.isInteger(itemCount) || itemCount < 0 || itemCount > MAX_ITEM_COUNT) {
     throw new FramingError('payload_bounds', `itemCount ${String(itemCount)}`);
   }
-  if (typeof dimensions !== 'number' || !Number.isInteger(dimensions) || dimensions <= 0 || dimensions > VECTOR_DIMENSIONS) {
+  if (typeof dimensions !== 'number' || !Number.isInteger(dimensions) || dimensions <= 0 || dimensions > MAX_VECTOR_DIMENSIONS) {
     throw new FramingError('payload_bounds', `dimensions ${String(dimensions)}`);
   }
   return itemCount * dimensions * FLOAT32_BYTES;

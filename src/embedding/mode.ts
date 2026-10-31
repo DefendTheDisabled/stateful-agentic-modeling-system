@@ -1,6 +1,4 @@
 import type { EmbeddingDevice, EmbeddingMode } from '../types.js';
-import { samsDebug } from '../core/debug.js';
-import { admittedBindings, labelFor, NOMIC_GPU_SPACE_LABEL, type VectorSpace } from './vector-space.js';
 
 export type EmbeddingModeSource = 'default' | 'global' | 'custom';
 /** The computer-level key that sets the mode in a given configuration; 'cpu' on it selects CPU-only (CP-stm-106 G1 M2/M3). */
@@ -92,50 +90,4 @@ export function cpuOnlySetupAction(key: EmbeddingModeKey = 'embedding_broker_exe
 /** GPU mode has one GPU device and no cross-class fallback (including rollback). */
 export function embeddingDeviceChain(mode: EmbeddingMode = 'gpu', _device?: EmbeddingDevice): string[] {
   return mode === 'cpu_only' ? ['cpu'] : ['webgpu'];
-}
-
-/** A label nominates a binding; a full ID constrains its exact verified manifests. */
-export const DEFAULT_EMBEDDING_GPU_SPACE = NOMIC_GPU_SPACE_LABEL;
-export interface EmbeddingSpaceSelection { readonly gpuSpace: string; readonly retiredSpaces: string[] }
-const fullSpaceId = /^[^\s@]+\/[^/\s@]+\/[^/\s@]+@[0-9a-f]{16}$/;
-export function isFullSpaceId(value: unknown): value is string { return typeof value === 'string' && fullSpaceId.test(value); }
-
-/** Computer layers only. Invalid explicit selection warns and uses the shipped default (owner ACK, ISC 13800).
- * No project, GPU probe, health event or fallback supplies a selection or finalises a move.
- */
-export function resolveEmbeddingSpaceSelection(layers: {
-  readonly global?: Readonly<Record<string, unknown>> | null;
-  readonly custom?: Readonly<Record<string, unknown>> | null;
-}): EmbeddingSpaceSelection {
-  let gpuSpace = DEFAULT_EMBEDDING_GPU_SPACE;
-  let retiredSpaces: string[] = [];
-  const labels = admittedBindings('gpu').map(binding => labelFor(binding)!);
-  for (const layer of [layers.global, layers.custom]) {
-    if (!layer) continue;
-    if (Object.hasOwn(layer, 'embedding_gpu_space')) {
-      const selection = layer.embedding_gpu_space;
-      const label = typeof selection === 'string' ? selection.split('@')[0] : null;
-      if (typeof selection === 'string' && labels.includes(label!)
-        && (selection === label || isFullSpaceId(selection))) gpuSpace = selection;
-      else {
-        samsDebug.warn('config', 'Invalid embedding_gpu_space — using the default');
-        gpuSpace = DEFAULT_EMBEDDING_GPU_SPACE;
-      }
-    }
-    if (Object.hasOwn(layer, 'embedding_retired_spaces')) {
-      if (Array.isArray(layer.embedding_retired_spaces)) {
-        retiredSpaces = [...new Set(layer.embedding_retired_spaces.filter(item => {
-          if (isFullSpaceId(item)) return true;
-          samsDebug.warn('config', 'Invalid embedding_retired_spaces item — exact full space ID required; item ignored');
-          return false;
-        }))] as string[];
-      } else samsDebug.warn('config', 'Invalid embedding_retired_spaces — keeping the prior computer value');
-    }
-  }
-  return { gpuSpace, retiredSpaces };
-}
-
-/** A mismatched full ID is a refusal, not permission to fall back to the nominated label's space. */
-export function gpuSpaceSelectionMatches(selection: string, produced: VectorSpace): boolean {
-  return selection === produced.label || selection === produced.spaceId;
 }

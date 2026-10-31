@@ -27,7 +27,7 @@ import { recordVectorSpaceChange, type VectorSpaceChangeAction, type VectorSpace
 import { REQUIRED_FILE_LAYOUT_VERSION } from '../core/file-layout-schema.js';
 import { createLegacyVecTable, INDEX_TABLES_RECREATED_KEY } from '../core/schema.js';
 import { embedDrainBatch } from '../embedding/drain-batch.js';
-import { gpuSpaceSelectionMatches, type EmbeddingSpaceSelection } from '../embedding/mode.js';
+import { gpuSpaceSelectionMatches, type EmbeddingSpaceSelection } from '../embedding/space-selection.js';
 import { calibrationForSpace } from '../embedding/space-calibration.js';
 import {
   consumerFamilies, consumerRowsSql, createSpaceFamilySet, dropSpaceFamilySet, installSpaceFamilyTriggers,

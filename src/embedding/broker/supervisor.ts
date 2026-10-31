@@ -183,6 +183,7 @@ export type WorkerDispatchOutcome =
   | { readonly status: 'ok'; readonly vectors: readonly Float32Array[]; readonly generation: string | null }
   /** §4.6: a live worker whose provider produced no vector without becoming terminal. */
   | { readonly status: 'model_unavailable'; readonly generation: string | null }
+  | { readonly status: 'input_refused'; readonly generation: string | null }
   /** The worker died or errored during dispatch (§4.10). */
   | { readonly status: 'worker_failed'; readonly detail?: string; readonly generation: string | null };
 
@@ -1420,7 +1421,7 @@ export class Supervisor {
         // value through `SettledParent.reason` would record a false cause in the queue's own
         // accounting AND require casting a value outside that union — which typechecks only
         // because the cast silences it. The wire reason is therefore carried separately.
-        const wireReason: FailureReason = outcome.status === 'model_unavailable'
+        const wireReason: FailureReason = outcome.status === 'input_refused' ? 'input_refused' : outcome.status === 'model_unavailable'
           ? 'model_unavailable'
           : 'worker_failed';
         const settled = this.queue.chunkFailed(dispatch.parentId, 'worker_failed');
@@ -1817,8 +1818,10 @@ export class Supervisor {
 
     await this.send(
       connection,
-      encodeSuccessHeader(parent.requestId, producingGeneration, vectors.length),
-      encodeVectorPayload(vectors),
+      // The producing vectors were width-checked at the worker boundary. Do not
+      // re-read a live worker profile here: that generation can have retired already.
+      encodeSuccessHeader(parent.requestId, producingGeneration, vectors.length, vectors[0]!.length),
+      encodeVectorPayload(vectors, vectors[0]!.length),
     );
     connection.parents.delete(parentId);
     this.queue.release(parentId);

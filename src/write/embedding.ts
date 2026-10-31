@@ -213,7 +213,8 @@ export async function embedDocumentAttributed(
   if (provider.embedDocumentAttributed) {
     const attributed = await provider.embedDocumentAttributed(text);
     return { ...narrowOne(attributed.vector, attributed.binding, attributed.attribution),
-      ...(attributed.miss ? { miss: attributed.miss } : {}) };
+      ...(attributed.miss ? { miss: attributed.miss } : {}),
+      ...(attributed.vector === null && attributed.failureClass ? { failureClass: attributed.failureClass } : {}) };
   }
   return { vector: await provider.embedDocument(text), binding: null, attribution: null };
 }

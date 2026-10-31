@@ -130,6 +130,7 @@ import {
   bindingForProvider,
   formatProfileBinding,
   isPositiveInteger,
+  isLlamaComparedCore,
   profileBindingsEqual,
   type ComparedCore,
   type ExecutionProvider,
@@ -226,6 +227,8 @@ function parseWorkerReadyFacts(header: Record<string, unknown>): WorkerReadyFact
   // frame are different facts about the worker, and a check that cannot tell them apart
   // reports the wrong one whenever the second occurs.
   const core = header.executionProfile as Record<string, unknown>;
+  if (core.profileVersion !== '2' && core.profileVersion !== '3') return null;
+  if (core.profileVersion === '3' && !isLlamaComparedCore(core)) return null;
   if (typeof core.executionProvider !== 'string' || typeof core.dtype !== 'string') return null;
 
   // §7.2b: *"strict validation and publication of post-load `hostLogicalProcessors`"*. Strict
@@ -1458,7 +1461,8 @@ export class BrokerWorkerHost implements WorkerHost {
       return;
     }
 
-    const parsed = parseResponseHeader(frame.json);
+    const parsed = parseResponseHeader(frame.json, generation.profile?.dimensions ?? 768,
+      generation.profile?.profileVersion ?? '2');
     if (!parsed.ok) { this.onWorkerGone('worker emitted an invalid response header'); return; }
 
     // §4.6's echo, actually checked. The worker stamps every response — successes and
@@ -1481,7 +1485,9 @@ export class BrokerWorkerHost implements WorkerHost {
     if (parsed.value.status === 'error') {
       // §4.6 draws the distinction the queue does not: `model_unavailable` is a *live, ready*
       // worker whose provider produced no vector — not a death, and not `unavailable`.
-      waiter.resolve(parsed.value.reason === 'model_unavailable'
+      waiter.resolve(parsed.value.reason === 'input_refused'
+        ? { status: 'input_refused', generation: generation.id }
+        : parsed.value.reason === 'model_unavailable'
         ? { status: 'model_unavailable', generation: generation.id }
         : { status: 'worker_failed', detail: parsed.value.reason, generation: generation.id });
       return;
