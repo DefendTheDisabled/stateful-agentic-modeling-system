@@ -34,7 +34,7 @@ export async function queryVector(
   let detail: QueryEmbeddingMissDetail = 'refused';
   try {
     if (result) {
-      detail = result.miss && ['service_starting', 'timeout', 'queue_full', 'refused'].includes(result.miss)
+      detail = result.miss && ['service_starting', 'timeout', 'queue_full', 'refused', 'input_too_long'].includes(result.miss)
         ? result.miss : 'refused';
       const attribution = result.attribution;
       const mode = provider.embeddingMode ?? 'gpu';

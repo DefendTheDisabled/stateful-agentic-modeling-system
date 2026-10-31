@@ -230,7 +230,7 @@ export function flushQueryEmbeddingMisses(kind?: QueryEmbeddingKind): void {
 export function recordQueryEmbeddingMiss(kind: QueryEmbeddingKind, detail: QueryEmbeddingMissDetail, waitedMs: number): void {
   try {
     if (!['sams_search', 'file_search', 'session_search', 'start', 'audn', 'activation'].includes(kind)
-      || !['service_starting', 'timeout', 'queue_full', 'refused'].includes(detail)) return;
+      || !['service_starting', 'timeout', 'queue_full', 'refused', 'input_too_long'].includes(detail)) return;
     const now = seams.now();
     if (queryMisses.has(kind) && now - queryMisses.get(kind)!.started >= 60_000) flushQueryEmbeddingMisses(kind);
     let batch = queryMisses.get(kind);
