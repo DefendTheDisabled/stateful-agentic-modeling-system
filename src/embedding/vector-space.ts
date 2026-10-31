@@ -216,24 +216,31 @@ export function triggersInstalled(db: Database, definitions: readonly { name: st
 /** CP-stm-108 family integrity gate (§2.5.1, P23): read-only, a few metadata reads, evaluated before any vector of a
  * non-nomic family is read, cut or compared. 'checking' when (a) one of its triggers is missing or differs from its
  * definition, (b) a source-table rebuild newer than the family and not yet cleared names one of its tables, or (c) its
- * vector_checking flag is set. Nomic's legacy families keep CP-106's own checking flag (c) only. */
+ * vector_checking flag is set. Families without integrityGate (nomic's legacy families, CP-106's compiled families) keep
+ * CP-106's own checking flag (c) only. */
 export function familyIntegrityGate(db: Database, table: VectorTable): 'checking' | null {
   const family = vectorFamily(table);
   if (!family) return null;
   if (vectorTableChecking(db, table)) return 'checking';
-  if (table in VECTOR_SOURCES_IDS) return null;
+  if (!family.integrityGate) return null;
   if (!triggersInstalled(db, family.invalidation)) return 'checking';
+  return familyRebuildPending(db, table) ? 'checking' : null;
+}
+/** Gate condition (b), also the owning window's cue to clear the family (§2.5.1): an index_tables_recreated event not
+ * yet marked seen names one of the family's tables and is not older than the family's declaration. Legacy families
+ * are CP-106's (its own vector_reentry_rebuild_seen marker). */
+export function familyRebuildPending(db: Database, table: VectorTable): boolean {
+  const family = vectorFamily(table);
+  if (!family?.integrityGate) return false;
   const event = db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key=?').get(INDEX_TABLES_RECREATED)?.value;
-  if (event && event !== db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key=?').get(FAMILY_REBUILD_SEEN_KEY)?.value) {
-    let parsed: { at?: unknown; created?: unknown; dropped?: unknown; vector_tables_recreated?: unknown } | null = null;
-    try { parsed = JSON.parse(event); } catch { /* not a recorded rebuild */ }
-    const names = [parsed?.created, parsed?.dropped, parsed?.vector_tables_recreated].flatMap(list => Array.isArray(list) ? list : []);
-    const declared = db.query<{ declared_at: string | null }, [string]>('SELECT declared_at FROM vector_table_spaces WHERE vec_table=?').get(table)?.declared_at;
-    const newer = typeof parsed?.at !== 'string' || !declared
-      || !!db.query<{ later: number }, [string, string]>('SELECT julianday(?) >= julianday(?) AS later').get(parsed.at, declared)?.later;
-    if (newer && family.sourceTables.some(name => names.includes(name))) return 'checking';
-  }
-  return null;
+  if (!event || event === db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key=?').get(FAMILY_REBUILD_SEEN_KEY)?.value) return false;
+  let parsed: { at?: unknown; created?: unknown; dropped?: unknown; vector_tables_recreated?: unknown } | null = null;
+  try { parsed = JSON.parse(event); } catch { /* not a recorded rebuild */ }
+  const names = [parsed?.created, parsed?.dropped, parsed?.vector_tables_recreated].flatMap(list => Array.isArray(list) ? list : []);
+  const declared = db.query<{ declared_at: string | null }, [string]>('SELECT declared_at FROM vector_table_spaces WHERE vec_table=?').get(table)?.declared_at;
+  const newer = typeof parsed?.at !== 'string' || !declared
+    || !!db.query<{ later: number }, [string, string]>('SELECT julianday(?) >= julianday(?) AS later').get(parsed.at, declared)?.later;
+  return newer && family.sourceTables.some(name => names.includes(name));
 }
 const VECTOR_SOURCES_IDS = Object.freeze({ vec_state_entries: 1, vec_project_files: 1, vec_session_messages: 1 });
 
@@ -241,6 +248,10 @@ export function canStoreInto(db: Database, table: VectorTable, mode: VectorMode 
   { allowed: true } | { allowed: false; reason: MeaningSkipReason } {
   const family = vectorFamily(table);
   if (!family || !vectorProvenanceAvailable(db) || !vectorFamilySourcesPresent(db, family)) return { allowed: false, reason: 'not_migrated' };
+  // CP-stm-108 §12.6: a nomic family no consumer names any longer (purged after migration 21) takes no stores, so purge
+  // stops its drains. Before 21, or while named, unchanged.
+  if (table in VECTOR_SOURCES_IDS && db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vector_consumers'").get()
+    && !db.query('SELECT 1 FROM vector_consumers WHERE ? IN (active_table, target_table, retained_table)').get(table)) return { allowed: false, reason: 'not_migrated' };
   const bindings = admittedFamilyBindings(table, mode);
   if (!bindings.length) return { allowed: false, reason: 'binding_not_admitted' };
   const record = db.query<TableSpaceRow, [string]>(
@@ -321,7 +332,8 @@ export function storeVector(db: Database, input: StoreVectorInput): StoreResult 
 export function eligibleSpaces(db: Database, table: VectorTable, querySpace?: VectorSpace | string | null,
   mode?: VectorMode): string[] {
   if (!vectorFamily(table) || !vectorProvenanceAvailable(db)) return [];
-  if (vectorTableChecking(db, table)) return [];
+  // CP-stm-108 P23: the family integrity gate (for nomic's legacy families exactly CP-106's checking flag).
+  if (familyIntegrityGate(db, table)) return [];
   const id = typeof querySpace === 'string' ? querySpace : querySpace?.spaceId ?? tableActiveSpace(db, table);
   if (!id) return [];
   const label = typeof querySpace === 'object' && querySpace ? querySpace.label
@@ -489,7 +501,7 @@ export function meaningUsable(db: Database, table: VectorTable, querySpace: Vect
   const family = vectorFamily(table);
   if (!family || !vectorProvenanceAvailable(db)) return refused('not_migrated');
   if (!querySpace) return refused('binding_not_admitted');
-  if (vectorTableChecking(db, table)) return refused('checking');
+  if (familyIntegrityGate(db, table)) return refused('checking');
   const declaration = db.query<TableSpaceRow, [string]>(
     'SELECT space_id,legacy_label FROM vector_table_spaces WHERE vec_table=?',
   ).get(table);

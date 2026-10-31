@@ -71,6 +71,12 @@ function currentRowidsSql(consumer: VectorConsumer): string {
     case 'sessions': return `SELECT id AS rowid FROM session_message_embeddings WHERE session_id IN (${ADMITTED_SESSIONS_SQL})`;
   }
 }
+/** The source rows a consumer's family must hold vectors for (the switch's coverage population): every row of an active
+ * entry type for a per-space state family (§12.3); nomic's legacy state family keeps today's drain population, current
+ * rows only. Files and sessions are the same for both. */
+export function consumerRowsSql(consumer: VectorConsumer, legacy: boolean): string {
+  return consumer === 'state' && legacy ? `${currentRowidsSql('state')} AND invalid_at IS NULL` : currentRowidsSql(consumer);
+}
 /** Scalar subqueries (a primary-key probe), not EXISTS: see vector-family.ts's legacy predicate note. */
 function currentPredicateSql(consumer: VectorConsumer, x: string): string {
   switch (consumer) {
@@ -160,6 +166,7 @@ function familyFor(set: SpaceFamilySet, invalidation: VectorFamily['invalidation
     },
     deleteVector(db, rowid) { db.query(`DELETE FROM ${lead} WHERE rowid=?`).run(rowid); },
     invalidation,
+    integrityGate: true,
   };
 }
 

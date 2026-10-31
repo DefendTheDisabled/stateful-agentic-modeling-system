@@ -16,7 +16,9 @@ import { loadGpuRecoverySnapshot } from '../embedding/broker/failure-record.js';
 import { auditVectorCurrency, runVectorCurrencyJob } from './vector-currency.js';
 import { backfillStateEntryEmbeddings, reconcileStateEntryEmbeddingStatus } from './state-entry-backfill.js';
 import { createEmbeddingDrainResumer, RESUME_NO_PROGRESS_LIMIT, type EmbeddingDrainResult } from './embedding-drains.js';
-import { defaultSpaceProviderResolver, drainSpaceFamilies, spaceFamilyWork } from './space-migration.js';
+import { defaultSpaceProviderResolver, drainSpaceFamilies, spaceFamilyWork, type SpaceProviderResolver } from './space-migration.js';
+import { clearRebuiltSpaceFamilies, createSpaceSwitchSupervisor, sweepPieceSets, type SpaceSwitchEnvironment } from './space-switch.js';
+import { spaceFamilySetForTable } from '../embedding/space-families.js';
 import { bindEmbeddingRecovery, embeddingDrainWork, emptyEmbeddingWork, readParkedEmbeddingWork,
   writeParkedEmbeddingWork, type EmbeddingRecoveryRuntime, type EmbeddingResumeTrigger } from './embedding-recovery.js';
 
@@ -56,6 +58,8 @@ export function prepareVectorRecoveryStartup(db: Database): void {
       db.query(`INSERT INTO project_meta(key,value) VALUES ('vector_reentry_rebuild_seen',?)
         ON CONFLICT(key) DO UPDATE SET value=excluded.value,modified_at=datetime('now')`).run(rebuild);
     }
+    // CP-stm-108 §2.5.1: the owning window clears per-space families whose source table was rebuilt (all roles).
+    clearRebuiltSpaceFamilies(db);
     if (affected.size) db.query("DELETE FROM project_meta WHERE key='vector_job_completed_at'").run();
     for (const table of affected) {
       db.query(`INSERT INTO project_meta(key,value) VALUES (?,'true')
@@ -77,6 +81,10 @@ export interface EmbeddingRecoveryOptions {
   sessionRunner: SessionIndexRunner;
   /** Clock-only seam: inference, schedule loading, eligibility and mirror stay real. */
   pumpClock?: Pick<GpuRecoveryPumpOptions, 'now' | 'random' | 'setTimer' | 'clearTimer'>;
+  /** CP-stm-108: reconciliation, checks and commit run before and after each drain run. Absent: no switch work. */
+  spaceSwitch?: SpaceSwitchEnvironment;
+  /** Test seam: stream A's per-space providers. */
+  spaceResolver?: SpaceProviderResolver;
 }
 export interface StartedEmbeddingRecovery extends EmbeddingRecoveryRuntime { start(): void }
 const emptyResult = (interrupted = false): EmbeddingDrainResult => ({ progress: 0, passes: 0, parked: 0, interrupted });
@@ -96,7 +104,9 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
   const work = () => live() && options.vecAvailable ? embeddingDrainWork(db, provider) : emptyEmbeddingWork();
   // CP-stm-108 §12.2: non-nomic families, counted only while their realm serves (providerForSpace). Nomic's parked
   // record and its recovery pump keep counting nomic's own work.
-  const resolver = defaultSpaceProviderResolver(provider);
+  const resolver = options.spaceResolver ?? defaultSpaceProviderResolver(provider);
+  const switcher = options.spaceSwitch && options.vecAvailable ? createSpaceSwitchSupervisor(db, options.spaceSwitch, resolver) : null;
+  const advanceSwitch = async () => { if (switcher && live()) { try { await switcher.advance(signal); } catch (error) { logError(error); } } };
   const familyWork = () => live() && options.vecAvailable ? spaceFamilyWork(db, resolver) : 0;
   const available = () => getEmbeddingAvailability().available;
   const logError = (error: unknown) => samsDebug.warn('embedding-recovery', 'Embedding continuation deferred', {
@@ -116,6 +126,9 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
       if (!live()) return;
       if (db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key=?')
         .get(`vector_checking:${table}`)?.value !== 'true') continue;
+      // CP-stm-108: a withheld state family's piece sets are checked against current content before its leads.
+      const set = spaceFamilySetForTable(table);
+      if (set?.pieces && set.lead === table) sweepPieceSets(db, set);
       await auditVectorCurrency(db, table, { signal });
       if (!live()) return;
     }
@@ -205,7 +218,10 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
           }
           await auditCheckingTables();
           if (!live()) return emptyResult(true);
+          await advanceSwitch(); // reconcile at every open and resume: purge, retarget, park
           const result = await resumer.resume();
+          if (!live()) return { ...result, interrupted: true };
+          await advanceSwitch(); // a target whose coverage completed is checked and committed
           if (!live()) return { ...result, interrupted: true };
           // An empty fresh project still owes the one-time audit/completion, without model load.
           if (result.passes === 0 && provider && options.vecAvailable) await job();

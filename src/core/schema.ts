@@ -1120,6 +1120,15 @@ const VEC_PROJECT_FILES_DDL = `CREATE VIRTUAL TABLE IF NOT EXISTS vec_project_fi
           chunk_embedding float[768]
       );`;
 
+/** CP-stm-108: re-create one of nomic's legacy vector tables, empty (a nomic target re-made after its purge). Needs
+ * sqlite-vec on the connection; the caller owns the transaction. */
+export function createLegacyVecTable(db: Database, table: 'vec_state_entries' | 'vec_project_files' | 'vec_session_messages'): void {
+  db.exec(table === 'vec_project_files' ? VEC_PROJECT_FILES_DDL : table === 'vec_session_messages' ? VEC_SESSION_MESSAGES_DDL
+    : `CREATE VIRTUAL TABLE IF NOT EXISTS vec_state_entries USING vec0(
+          content_embedding float[768]
+      );`);
+}
+
 /**
  * Apply vec0 virtual table DDL — MUST be called only after loadExtensions() succeeds.
  * Wrapped in try/catch per HM-01-003.
@@ -1147,7 +1156,14 @@ export function applyVecSchema(db: Database): void {
     const missing = [...(named ?? [])].filter(table => !isLegacyConsumerTable(table))
       .map(table => spaceFamilySetForTable(table)).filter(set => set !== null)
       .filter(set => !db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(set.lead));
-    if (missing.length) db.transaction(() => { for (const set of missing) createSpaceFamilySet(db, set); })();
+    // An active family re-created empty (a restore) is catching up: searches disclose the refill (§2.5.5).
+    if (missing.length) db.transaction(() => {
+      for (const set of missing) {
+        createSpaceFamilySet(db, set);
+        db.query(`UPDATE vector_consumers SET catching_up_since=COALESCE(catching_up_since, datetime('now'))
+          WHERE active_table=?`).run(set.lead);
+      }
+    })();
   } catch (err) {
     samsDebug.warn('schema', 'vec0 DDL failed — vector search unavailable', {
       error: err instanceof Error ? err.message : String(err),

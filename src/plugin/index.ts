@@ -82,6 +82,7 @@ import { bindSessionSource, SessionOwnership } from '../session/session-director
 import type { SessionIndexRunner } from '../session/index.js';
 import { createOwnerToken, releaseSingleFlightOwner } from '../core/single-flight-registry.js';
 import { createEmbeddingRecoveryRuntime, prepareVectorRecoveryStartup } from '../lifecycle/embedding-recovery-runtime.js';
+import { defaultCanServe } from '../lifecycle/space-switch.js';
 import { getEmbeddingRecovery } from '../lifecycle/embedding-recovery.js';
 import { flushQueryEmbeddingMisses } from '../core/embedding-operational-log.js';
 import { createLivenessState, probeSessionPipeline } from './liveness.js';
@@ -898,6 +899,9 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     db, aliases: [readDb, internalDb], dbPath, owner: instanceOwner,
     provider: backgroundEmbeddingProvider, vecAvailable: dbVecLoaded,
     signal: backgroundAbort.signal, watcher: () => state.fileWatcher, sessionRunner: recoverySessionRunner,
+    // CP-stm-108: the computer's space selection; servability is stream A's (S6), nomic-only until it is composed.
+    spaceSwitch: { selection: { gpuSpace: resolvedConfig.embedding_gpu_space, retiredSpaces: resolvedConfig.embedding_retired_spaces },
+      mode: resolvedConfig.embedding_mode ?? 'gpu', canServe: defaultCanServe, vecLoaded: dbVecLoaded },
   });
   embeddingRecovery.start();
   samsDebug.info('plugin', 'Init complete', {

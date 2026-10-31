@@ -54,6 +54,9 @@ export interface VectorFamily {
   markPending(db: Database, rowid: number): void;
   deleteVector(db: Database, rowid: number): void;
   invalidation: readonly VectorInvalidation[];
+  /** CP-stm-108 P23: readers withhold the family while any invalidation trigger is missing or a source rebuild is
+   * uncleared (vector-space.ts familyIntegrityGate). Unset: CP-106's checking flag only. */
+  integrityGate?: true;
 }
 
 const families = new Map<string, Readonly<VectorFamily>>();

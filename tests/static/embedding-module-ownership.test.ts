@@ -609,8 +609,11 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // foreign/skipped slot 21 or its missing predecessor; applyVecSchema and verifySchema become consumer-aware (a
     // purged legacy table is not re-created; named per-space families, declared in space-families.ts, are). No
     // CP-062 mechanism changed. Previous pin aaf38204..
+    // Re-pinned by CP-stm-108 stream B checkpoint 2: createLegacyVecTable (nomic's legacy table re-made as a target
+    // after its purge) and applyVecSchema marking a re-created active per-space family catching up (a restore). No
+    // CP-062 mechanism changed. Previous pin d53f06f1..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('d53f06f1ff8057b3a791576ac4955781b84f72027f519bd464b4989b9064533b');
+      .toBe('60a865b4913a0f9c7be654c47df535f5ac3f630b0aac77656534a49bd2020cff');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {
