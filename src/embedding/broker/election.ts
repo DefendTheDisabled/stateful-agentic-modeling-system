@@ -492,6 +492,8 @@ export type SpawnSupervisorFn = (params: {
  * configuration it has no opinion about.
  */
 export interface SupervisorSpawnConfig {
+  readonly llamaUnitItems?: 1 | 2 | 4 | 8;
+  readonly artifactReceiptPath?: string;
   /** Absolute path of `supervisor-main.ts`, the process entry (§7.2a composition (a)). */
   readonly supervisorEntry: string;
   /** Absolute path of `worker.ts`, which the supervisor's `WorkerHost` will spawn. */
@@ -573,6 +575,8 @@ export function createSupervisorSpawn(
         buildIdentity: config.buildIdentity,
         executionProvider,
         idleShutdownMs: config.idleShutdownMs,
+        ...(config.llamaUnitItems === undefined ? {} : { llamaUnitItems: config.llamaUnitItems }),
+        ...(config.artifactReceiptPath === undefined ? {} : { artifactReceiptPath: config.artifactReceiptPath }),
       }),
       workingDirectory: workingDirectory.path,
       cacheRoot: config.cacheRoot,

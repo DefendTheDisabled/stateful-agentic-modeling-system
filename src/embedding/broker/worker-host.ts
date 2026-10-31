@@ -340,6 +340,8 @@ export type WorkerHostDiagnosticSink = (event: WorkerHostDiagnostic, detail?: st
 /* ------------------------------------------------------------------------- */
 
 export interface WorkerHostConfig {
+  readonly llamaUnitItems?: 1 | 2 | 4 | 8;
+  readonly artifactReceiptPath?: string;
   /** Absolute path of `worker.ts`. Named rather than derived so a fixture can point at the
    *  same entry the production supervisor uses without this module resolving paths. */
   readonly workerEntry: string;
@@ -1067,7 +1069,9 @@ export class BrokerWorkerHost implements WorkerHost {
       // argv and never touches the interpreter's flags or the supervisor's contract. The
       // environment remains the original six keys plus fixed Bun mode, with no profile.
       scriptArgs: [WORKER_PROFILE_FLAG, formatProfileBinding(requested),
-        WORKER_MODELS_ROOT_FLAG, this.config.cacheRoot],
+        WORKER_MODELS_ROOT_FLAG, this.config.cacheRoot,
+        ...(provider === 'llamacpp-cuda' ? ['--unit-items', String(this.config.llamaUnitItems ?? 1),
+          ...(this.config.artifactReceiptPath === undefined ? [] : ['--artifacts-receipt', this.config.artifactReceiptPath])] : [])],
     });
     if (!spec.ok) throw new Error(`worker launch spec: ${spec.reason}`);
 
