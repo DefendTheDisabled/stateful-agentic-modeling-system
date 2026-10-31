@@ -4,7 +4,7 @@ description: "SAMS backup status, recovery procedures, and restores. Load when a
 ---
 
 # SAMS Backup & Recovery
-Edited by: Partner-Opus 2026-10-24T19:21-05:00 — Build N composition: CP-stm-086 B1 (after a restore, startup re-creates the session- and file-index tables before the migrations and rebuilds both indexes; an older backup with retained vector tables needs a window with sqlite-vec to start (B-F03)); CP-stm-092 P1 (the restore refuses while a window holds the database in WAL mode; -wal, -shm and -journal belong to the database; one rename; a sidecar after it fails the restore; close every window and start none); CP-stm-094 C and E (federation backups and restores use the one selected workspace (--federation-root); misplaced-backup inventory before relocation; the session ownership catalog is kept in backups).
+Edited by: Assistant-Sonnet 2026-10-28T12:42-05:00 — CP-stm-111: source-rebuild and restore notes; earlier history is in Git.
 
 ## Purpose
 
@@ -16,7 +16,7 @@ On-demand reference for inspecting SAMS backup state and guiding users through d
 
 SAMS creates automated rotating full-snapshot backups of **irreplaceable SAMS-unique data** only:
 - State entries, metadata, scores, lineage, retrieval feedback, co-activation pairs
-- Session and file indexes are **excluded** — they are rebuilt from OpenCode's database and the project files. On the first start after a restore, SAMS re-creates their tables and rebuilds both in the background (CP-stm-086 B1)
+- Session and file source indexes are **excluded** and rebuild from OpenCode's database and the project files (CP-stm-086 B1). File source readiness resets after derived-table recreation; a previous first-reconciliation flag remains history, not permission to admit old-writer rows. CP-stm-111 re-establishes current scope/layout and reports source exceptions separately. File vector backfill runs only while the source is `ready`; pending source work and vector coverage are different progress measures. A ready-with-exceptions source is not complete source coverage. Inspect `sams_status.file_index` for the distinction.
 
 Backup files are **Brotli compressed** (`.db.br` extension) for efficient storage. A typical 24MB uncompressed backup compresses to ~1.3MB (95% reduction). Stored at `{project_root}/.state/backups/`.
 
@@ -166,7 +166,7 @@ bun run sams/scripts/restore-backup.ts --backup sams-backup-000142-20260418.db.b
 
 Install compatible or fixed code before opening the restored older database. On next SAMS startup:
 - Built-in versioned schema migrations may then run normally at startup if the backup is from an older version
-- Before the migrations, startup finds the session- and file-index tables missing (the backup drops them), re-creates them in one transaction and resets the session cursor (CP-stm-086 B1); this also lets an older backup migrate. If the backup kept a vector table (sqlite-vec failed while it was made), that table is replaced empty in the same transaction. A window without sqlite-vec leaves such an index alone; the first window with it does the work. An older backup (migration stamps 1-2) that kept its vector tables cannot finish its migrations in such a window either: startup stops with a message to start SAMS where sqlite-vec loads, and that window rebuilds the tables and completes the migrations (code audit B-F03). The background session run then re-indexes all session history, off the reply path, and the file scan re-indexes every project file. Session and file search return more as the rebuild proceeds; nothing waits for it, and a large history takes a while.
+- Before the migrations, startup finds the session- and file-index tables missing (the backup drops them), re-creates them in one transaction and resets the session cursor (CP-stm-086 B1); this also lets an older backup migrate. If the backup kept a vector table (sqlite-vec failed while it was made), that table is replaced empty in the same transaction. A window without sqlite-vec leaves such an index alone; the first window with it does the work. An older backup (migration stamps 1-2) that kept its vector tables cannot finish its migrations in such a window either: startup stops with a message to start SAMS where sqlite-vec loads, and that window rebuilds the tables and completes the migrations (code audit B-F03). The background session run then re-indexes all session history, off the reply path, and file reconciliation re-indexes the selected scope only; file vector backfill runs only while the source is `ready`. Session and file search return more as the rebuild proceeds; nothing waits for it, and a large history takes a while.
 - `sams_status` shows `index_tables_recreated` (when, which tables were created or deferred) and anomalies while an index waits for sqlite-vec or the session index is still rebuilding from all history.
 - Embedding backfill regenerates vec0 vectors for current entries of active types. After normal vector-table cleanup, invalidated entries retain state/keyword data but do not regain vectors automatically.
 - SAMS's graceful degradation (§3.9) ensures all tools work during re-indexing
