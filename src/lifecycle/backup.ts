@@ -40,7 +40,7 @@ import {
 } from '../constants.js';
 import { tryBeginImmediate } from '../core/short-busy.js';
 import { resetSearchCoverageForCopy } from '../core/search-coverage-schema.js';
-import { normalizeBackupSpaceFamilies } from './space-switch.js';
+import { markLegacySourcesPending, normalizeBackupSpaceFamilies } from './space-switch.js';
 
 // ─── Types ──────────────────────────────────────────────────
 
@@ -592,8 +592,9 @@ export async function performBackup(
         && !!backupDb.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vec_state_entries'").get();
       // Dropped/absent state vectors cannot justify completion. Retained vectors keep the
       // copy's statuses/provenance; restore's ordinary currency checks still fence bad rows.
-      if (!stateVectorRetained) backupDb.exec(`UPDATE state_entries SET embedding_status = 'pending'
-        WHERE embedding_status != 'pending'`);
+      // CP-stm-108: the same flip, with any per-space state family whose drop failed (retained above with its
+      // provenance) shielded from its pending trigger, which would otherwise delete that provenance.
+      if (!stateVectorRetained) backupDb.transaction(() => markLegacySourcesPending(backupDb, 'state'))();
 
       // CP-stm-087 BD6: the word-match index is regenerable. A complete compatible store keeps its tables, hooks and
       // intent, loses its postings and marks every row pending, atomically; a partial/incompatible store is left as it

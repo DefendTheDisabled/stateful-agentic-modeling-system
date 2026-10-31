@@ -28,6 +28,7 @@ import { attachFileProducer, assertFileProducer, FileSourceStateError, markFileV
 import { FILE_VALID_SPAN_SQL } from '../core/file-layout-schema.js';
 import { embedDrainBatch, markUnembeddable } from '../embedding/drain-batch.js';
 import { canStoreInto, storeVector } from '../embedding/vector-space.js';
+import { removeSpaceFamilyVectors, spaceFamilyOrphans } from '../embedding/space-families.js';
 import { EMBEDDING_BATCH_SIZE, EMBEDDING_MAX_BATCH_SIZE } from '../constants.js';
 import { samsDebug } from '../core/debug.js';
 
@@ -113,7 +114,31 @@ const legacyFileFamilies: FileSourceFamilyOps = {
   },
 };
 
-export function cleanupFileSourceFamilies(db: Database, ops: FileSourceFamilyOps = legacyFileFamilies): FileFamilyCleanup {
+/**
+ * CP-stm-108: the registered families at composition. A removed chunk's vectors leave nomic's family as before and every
+ * per-space files family present here (active, target, parked or retained) with it; cleanup sweeps both for orphans.
+ */
+const registeredFileFamilies: FileSourceFamilyOps = {
+  remove(db, ids) {
+    const legacy = legacyFileFamilies.remove(db, ids);
+    const spaces = removeSpaceFamilyVectors(db, 'files', ids);
+    return { removed: legacy.removed + spaces.removed, pending: legacy.pending || spaces.pending };
+  },
+  cleanup(db) {
+    const legacy = legacyFileFamilies.cleanup(db);
+    let removed = legacy.removed, pending = legacy.pending;
+    try {
+      for (const ids of spaceFamilyOrphans(db, 'files', 'SELECT id FROM project_files').values()) {
+        const swept = removeSpaceFamilyVectors(db, 'files', ids); removed += swept.removed; pending ||= swept.pending;
+      }
+    } catch (error) {
+      if (!/no such module|no such table|vtable constructor/i.test(String(error))) throw error;
+      pending = true;
+    }
+    return { removed, pending };
+  },
+};
+export function cleanupFileSourceFamilies(db: Database, ops: FileSourceFamilyOps = registeredFileFamilies): FileFamilyCleanup {
   const cleaned = ops.cleanup(db); markFileVectorCleanup(db, cleaned.pending); return cleaned;
 }
 
@@ -126,7 +151,7 @@ function sameSnapshot(a: FileManifestSnapshot | null, b: FileManifestSnapshot | 
 }
 
 /** Deletion is scoped and atomic, including the registered file families; source files are never removed. */
-export function removeIndexedFile(db: Database, path: string, token?: FileProducerToken, ops: FileSourceFamilyOps = legacyFileFamilies,
+export function removeIndexedFile(db: Database, path: string, token?: FileProducerToken, ops: FileSourceFamilyOps = registeredFileFamilies,
   expected?: FileManifestSnapshot | null): number {
   return fileWrite(db, () => {
     if (token) assertFileProducer(db, token);
@@ -162,7 +187,7 @@ export function processFile(
   let token: FileProducerToken;
   try { token = options.producer ?? attachFileProducer(db, scope); }
   catch (error) { if (isSqliteBusy(error)) return result('retry'); if (error instanceof FileSourceStateError && error.code === 'stale_file_producer') return result('stale_policy'); throw error; }
-  const decision = scope.classify(relPath), families = options.familyOps ?? legacyFileFamilies;
+  const decision = scope.classify(relPath), families = options.familyOps ?? registeredFileFamilies;
   if (!decision.selected) return result('excluded', 0, 0, removeIndexedFile(db, relPath, token, families));
   relPath = decision.path;
   const captured = snapshot(db, relPath);
