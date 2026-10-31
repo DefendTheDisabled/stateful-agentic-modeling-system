@@ -11,7 +11,7 @@ export type VectorTable = string;
 export type VectorMode = 'gpu' | 'cpu_only';
 export type MeaningSkipReason = 'gpu_recovering' | 'gpu_needs_attention' | 'checking' | 'not_migrated'
   | 'legacy_refused' | 'space_mismatch' | 'model_files_differ' | 'mode_conflict'
-  | 'binding_not_admitted' | 'query_embedding_missed';
+  | 'binding_not_admitted' | 'query_embedding_missed' | 'space_not_kept';
 export interface VectorAttribution {
   readonly binding: string;
   readonly modelArtifactManifest: string;
@@ -44,6 +44,8 @@ export const VECTOR_REASON_PHRASES: Readonly<Record<MeaningSkipReason, string>> 
   mode_conflict: 'close the windows running the other mode',
   binding_not_admitted: 'configuration',
   query_embedding_missed: 'this call did not yield a usable vector',
+  // CP-stm-108 §12.7: one query space per request; this project no longer keeps that space's vectors.
+  space_not_kept: 'this project no longer keeps vectors in the model this search used; searched by words here',
 });
 
 // Incumbent webgpu/fp16 is grandfathered by production provenance, not a new

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { loadExtensions } from './database.js';
 import type { SearchSources, SearchNotSearched, SearchIgnored, MeaningSkipped } from '../types.js';
 import { meaningUsable, type VectorSpace, type VectorTable } from '../embedding/vector-space.js';
+import { consumerOfTable } from '../embedding/space-families.js';
 
 export interface SearchScopeInput {
   cross_project?: boolean;
@@ -184,7 +185,7 @@ export function searchVectorTableUsable(
     db.query('SELECT vec_version()').get();
     const row = db.query<{ sql: string }, [string, string]>('SELECT sql FROM sqlite_master WHERE type = ? AND name = ?')
       .get('table', table);
-    const column = table === 'vec_project_files' ? 'chunk_embedding' : 'content_embedding';
+    const column = consumerOfTable(table) === 'files' ? 'chunk_embedding' : 'content_embedding'; // CP-108 families included
     const size = row?.sql.match(new RegExp(`${column}\\s+float\\s*\\[\\s*(\\d+)\\s*\\]`, 'i'))?.[1];
     return Number(size) === dimensions;
   } catch { return false; }
@@ -193,7 +194,8 @@ export function searchVectorTableUsable(
 /** Caller owns the same read snapshot for this verdict and all ensuing comparisons. Never cached. */
 export function searchMeaningVerdict(db: Database, table: VectorTable, space: VectorSpace | null,
   dimensions: number, vecLoaded = true): { usable: boolean; meaning_skipped?: MeaningSkipped } {
-  const scope = table === 'vec_state_entries' ? 'entries' : table === 'vec_project_files' ? 'files' : 'sessions';
+  const consumer = consumerOfTable(table); // CP-108: a space family reports its consumer's scope
+  const scope = consumer === 'state' ? 'entries' : consumer === 'files' ? 'files' : 'sessions';
   const verdict = meaningUsable(db, table, space);
   if (!verdict.usable && verdict.reason) return { usable: false, meaning_skipped: {
     reason: verdict.reason, scope, ...(verdict.partial ? { partial: true } : {}) } };
