@@ -106,6 +106,13 @@ export function vectorFamilySourcesPresent(db: Database, family: Readonly<Vector
   return family.sourceTables.every(table => !!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table));
 }
 
+/** CP-stm-108: the compiled families that apply to this database. Nomic's legacy families always (status and audit
+ * report them even when absent, as before); a per-space family only while its tables exist, so an unswitched project's
+ * status and audit output are unchanged. */
+export function familiesInDatabase(db: Database): readonly Readonly<VectorFamily>[] {
+  return vectorFamilies().filter(family => Object.hasOwn(VECTOR_SOURCES, family.id) || vectorFamilySourcesPresent(db, family));
+}
+
 /** Ordinary BLOBs can observe physical mutations, including INSERT with a reused rowid.
  * Combine these with the producer's source/parent/generation invalidation definitions.
  */

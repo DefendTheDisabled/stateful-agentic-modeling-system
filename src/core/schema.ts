@@ -22,6 +22,9 @@ import {
   FILE_LAYOUT_MIGRATION_VERSION, FILE_LAYOUT_MIGRATION_NAME,
 } from './file-layout-schema.js';
 import { resetFileSourceReadiness } from '../files/source-state.js';
+import { applyVectorSwitchSchema, vectorSwitchSlotConflict } from './vector-switch-schema.js';
+// CP-stm-108: importing the module registers the compiled per-space families before any trigger definition is read.
+import { createSpaceFamilySet, isLegacyConsumerTable, namedConsumerTables, spaceFamilySetForTable } from '../embedding/space-families.js';
 export { VECTOR_SOURCES } from '../embedding/vector-family.js';
 
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
@@ -1099,6 +1102,8 @@ export function applySchema(db: Database): void {
   // CP111: same additive source columns/guards as migration 19; no source reads or model work.
   applyFileLayoutSchema(db);
   applyFileSearchObservationSchema(db);
+  // CP-stm-108: the same function migration 21 calls (seeded on the legacy tables, no pin).
+  applyVectorSwitchSchema(db);
 }
 
 /** CP111: one file-keyword trigger body on fresh, migrated and reconstructed sources. */
@@ -1121,19 +1126,28 @@ const VEC_PROJECT_FILES_DDL = `CREATE VIRTUAL TABLE IF NOT EXISTS vec_project_fi
  */
 export function applyVecSchema(db: Database): void {
   try {
+    // CP-stm-108: consumer-aware. Before migration 21 (no vector_consumers) every legacy table is created as before.
+    // After it, a legacy table is created only while a consumer names it, so a purged nomic family is not re-created,
+    // and a named per-space family missing here is re-created at its own width (empty, with its triggers).
+    const named = namedConsumerTables(db);
+    const legacy = (table: string) => named === null || named.has(table);
     db.exec(`
-      CREATE VIRTUAL TABLE IF NOT EXISTS vec_state_entries USING vec0(
+      ${legacy('vec_state_entries') ? `CREATE VIRTUAL TABLE IF NOT EXISTS vec_state_entries USING vec0(
           content_embedding float[768]
-      );
+      );` : ''}
 
       CREATE VIRTUAL TABLE IF NOT EXISTS vec_state_nodes USING vec0(
           content_embedding float[768]
       );
 
-      ${VEC_PROJECT_FILES_DDL}
+      ${legacy('vec_project_files') ? VEC_PROJECT_FILES_DDL : ''}
 
-      ${VEC_SESSION_MESSAGES_DDL}
+      ${legacy('vec_session_messages') ? VEC_SESSION_MESSAGES_DDL : ''}
     `);
+    const missing = [...(named ?? [])].filter(table => !isLegacyConsumerTable(table))
+      .map(table => spaceFamilySetForTable(table)).filter(set => set !== null)
+      .filter(set => !db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(set.lead));
+    if (missing.length) db.transaction(() => { for (const set of missing) createSpaceFamilySet(db, set); })();
   } catch (err) {
     samsDebug.warn('schema', 'vec0 DDL failed — vector search unavailable', {
       error: err instanceof Error ? err.message : String(err),
@@ -1314,7 +1328,9 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
     const layoutConflict = fileLayoutSlotConflict(db);
     if (layoutConflict) return { ...empty(), outcome: 'refused', error: layoutConflict };
     const fileObservationConflict = fileObservationSlotConflict(db);
-    return fileObservationConflict ? { ...empty(), outcome: 'refused', error: fileObservationConflict } : null;
+    if (fileObservationConflict) return { ...empty(), outcome: 'refused', error: fileObservationConflict };
+    const vectorSwitchConflict = vectorSwitchSlotConflict(db);
+    return vectorSwitchConflict ? { ...empty(), outcome: 'refused', error: vectorSwitchConflict } : null;
   };
 
   const layoutNeedsRepair = (names: Set<string>): boolean => names.has('project_file_manifest') && names.has('project_files')
@@ -1571,6 +1587,7 @@ const EXPECTED_TABLES = [
   'schema_migrations', 'tool_write_log', 'session_message_embeddings',
   'vector_attribution', 'session_index_directories',
   'vector_spaces', 'vector_table_spaces', 'vector_legacy_provisional', 'vector_legacy_verdicts', 'vector_provenance',
+  'vector_consumers', 'vector_family_work',
 ];
 
 const EXPECTED_FTS_TABLES = [
@@ -1636,7 +1653,14 @@ export function verifySchema(db: Database): SchemaStatus {
   const tables_present = EXPECTED_TABLES.filter(t => allNames.has(t));
   const tables_missing = EXPECTED_TABLES.filter(t => !allNames.has(t));
   const fts_tables_present = EXPECTED_FTS_TABLES.filter(t => allNames.has(t));
-  const vec_tables_present = EXPECTED_VEC_TABLES.filter(t => allNames.has(t));
+  // CP-stm-108: consumer-aware. After migration 21 the expected vector tables are vec_state_nodes plus every family a
+  // consumer names (a purged legacy table is not expected); the per-space families are listed with their pieces table.
+  const named = namedConsumerTables(db);
+  const expectedVec = named === null ? EXPECTED_VEC_TABLES : ['vec_state_nodes', ...[...named].flatMap(table => {
+    const set = spaceFamilySetForTable(table);
+    return set ? [set.lead, ...(set.pieces ? [set.pieces] : [])] : [table];
+  })];
+  const vec_tables_present = expectedVec.filter(t => allNames.has(t));
   const triggers_present = EXPECTED_TRIGGERS.filter(t => triggerNames.has(t));
   const views_present = EXPECTED_VIEWS.filter(t => viewNames.has(t));
 

@@ -41,6 +41,15 @@ function transaction<T>(db: Database, run: () => T): T {
 }
 
 interface ProducedRow { pid: number; vec_rowid: number; input_sha256: string; space_id: string }
+/** CP-stm-108: a produced fingerprint is of its own space's prepared text (tp1 for nomic, tq1 for the 8B), as
+ * storeVector recorded it; nomic's tp1 default would call every 8B vector stale. An unknown preparation cannot be
+ * verified, so it never matches. */
+function producedFingerprint(db: Database, spaceId: string, text: string): string | null {
+  const preparation = db.query<{ text_preparation: string | null }, [string]>(
+    'SELECT text_preparation FROM vector_spaces WHERE space_id=?').get(spaceId)?.text_preparation;
+  if (!preparation) return null;
+  try { return inputFingerprint(text, { textPreparation: preparation }); } catch { return null; }
+}
 export interface CurrencyAuditResult {
   assessed: number;
   /** Produced preimage findings, including ones a newer producer owns before repair. */
@@ -85,7 +94,7 @@ export async function auditVectorCurrency(db: Database, table: VectorTable,
       cursor = row.pid; result.assessed++;
       const current = vectorSourceRow(db, table, row.vec_rowid);
       const stale = !current || current.current === false || current.status !== 'complete' || row.space_id !== tableActiveSpace(db, table)
-        || row.input_sha256 !== inputFingerprint(current.text);
+        || row.input_sha256 !== producedFingerprint(db, row.space_id, current.text);
       if (!stale) continue;
       result.findings++;
       if (options.repair === false) continue;
@@ -94,7 +103,7 @@ export async function auditVectorCurrency(db: Database, table: VectorTable,
       transaction(db, () => {
         const after = vectorSourceRow(db, table, row.vec_rowid);
         if (after && after.current !== false && after.status === 'complete' && row.space_id === tableActiveSpace(db, table)
-          && row.input_sha256 === inputFingerprint(after.text)) return;
+          && row.input_sha256 === producedFingerprint(db, row.space_id, after.text)) return;
         const removed = db.query(`DELETE FROM vector_provenance
           WHERE pid=? AND input_sha256=? AND vec_table=? AND basis='produced'`).run(row.pid, row.input_sha256, table);
         if (!removed.changes) return; // A-to-B-to-A/new PID: a newer producer owns the row.

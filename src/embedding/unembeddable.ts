@@ -3,8 +3,9 @@ import type { Database } from 'bun:sqlite';
 import { VECTOR_SOURCES } from './vector-family.js';
 import { ENTRY_TYPES } from '../types.js';
 
-/** CP-108 §2.2.5's reason, for nomic's limit. */
-export interface InputRefusal { readonly reason: 'input_too_long'; readonly tokens: number; readonly limit: number }
+/** CP-108 §2.2.5's reason. tokens: the host's own count (nomic's budget); absent when a worker refused the input itself
+ * (the 8B's tokenize preflight, §12.5 S8), which reports no count: none is invented. Stored nomic marks keep it. */
+export interface InputRefusal { readonly reason: 'input_too_long'; readonly tokens?: number; readonly limit: number }
 
 /**
  * Per-row reason for rows a drain marked `failed` because they are unembeddable. Kept in project_meta beside

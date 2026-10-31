@@ -47,7 +47,7 @@ function migrated() {
 test('upgrade installs idempotently; blocked DDL rolls back and re-entry succeeds without changing A2', () => {
   const db = migrated();
   try {
-    db.exec(`DELETE FROM schema_migrations WHERE version=20;
+    db.exec(`DELETE FROM schema_migrations WHERE version IN (20,21); -- CP-108: 21 follows 20; reset to a database at 19
       DROP TABLE file_search_observations; DROP TABLE file_search_observation_meta; DROP TABLE file_search_observation_days;
       CREATE VIEW file_search_observations AS SELECT 1 AS event_seq,NULL AS root_session_id`);
     const a2 = db.query("SELECT sql FROM sqlite_master WHERE name LIKE 'search_observation%' ORDER BY name").all();
@@ -63,7 +63,7 @@ test('upgrade installs idempotently; blocked DDL rolls back and re-entry succeed
 
 test('foreign slot, skipped own slot and absent genuine predecessor refuse before reconstruction', () => {
   for (const change of ["UPDATE schema_migrations SET name='cp_foreign' WHERE version=20",
-    "DELETE FROM schema_migrations WHERE version=20; INSERT INTO schema_migrations(version,name) VALUES(21,'later')",
+    "DELETE FROM schema_migrations WHERE version IN (20,21); INSERT INTO schema_migrations(version,name) VALUES(22,'later')",
     'DELETE FROM schema_migrations WHERE version=19']) {
     const db = migrated();
     try {

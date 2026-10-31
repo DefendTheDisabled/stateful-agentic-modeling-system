@@ -16,6 +16,7 @@ import { loadGpuRecoverySnapshot } from '../embedding/broker/failure-record.js';
 import { auditVectorCurrency, runVectorCurrencyJob } from './vector-currency.js';
 import { backfillStateEntryEmbeddings, reconcileStateEntryEmbeddingStatus } from './state-entry-backfill.js';
 import { createEmbeddingDrainResumer, RESUME_NO_PROGRESS_LIMIT, type EmbeddingDrainResult } from './embedding-drains.js';
+import { defaultSpaceProviderResolver, drainSpaceFamilies, spaceFamilyWork } from './space-migration.js';
 import { bindEmbeddingRecovery, embeddingDrainWork, emptyEmbeddingWork, readParkedEmbeddingWork,
   writeParkedEmbeddingWork, type EmbeddingRecoveryRuntime, type EmbeddingResumeTrigger } from './embedding-recovery.js';
 
@@ -93,6 +94,10 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
   let parked = options.signal.aborted ? emptyEmbeddingWork() : readParkedEmbeddingWork(db);
   const live = () => !disposed && !signal.aborted && !options.signal.aborted;
   const work = () => live() && options.vecAvailable ? embeddingDrainWork(db, provider) : emptyEmbeddingWork();
+  // CP-stm-108 §12.2: non-nomic families, counted only while their realm serves (providerForSpace). Nomic's parked
+  // record and its recovery pump keep counting nomic's own work.
+  const resolver = defaultSpaceProviderResolver(provider);
+  const familyWork = () => live() && options.vecAvailable ? spaceFamilyWork(db, resolver) : 0;
   const available = () => getEmbeddingAvailability().available;
   const logError = (error: unknown) => samsDebug.warn('embedding-recovery', 'Embedding continuation deferred', {
     error: error instanceof Error ? error.message : String(error),
@@ -135,8 +140,10 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
     return result.refreshed + result.checkedCohorts;
   }
   const resumer = createEmbeddingDrainResumer({
-    signal, available, eligibleWork: () => work().total,
+    signal, available, eligibleWork: () => work().total + familyWork(),
     state: states,
+    families: async () => live() && provider && options.vecAvailable
+      ? (await drainSpaceFamilies(db, provider, { owner: options.owner, signal, resolver })).embedded : 0,
     files: async () => live() ? await (options.watcher()?.resumePendingEmbeddings() ?? Promise.resolve(0)) : 0,
     sessions: async () => live() ? await options.sessionRunner.resumePending() : 0,
     job, yieldTurn, onError: logError,

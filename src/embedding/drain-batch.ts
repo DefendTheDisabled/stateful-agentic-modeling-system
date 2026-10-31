@@ -34,6 +34,18 @@ export interface DrainEmbeddings {
   readonly serviceFailure: boolean;
 }
 
+/** CP-stm-108 §12.5 S8 (ISC 13836): a worker that refuses an over-long input itself reports the failure class
+ * `input_too_long` (no availability event). Isolated to one item, that item is refused with the worker's limit and no
+ * token count; a multi-item call carrying it is retried item by item like any non-service failure. */
+export const WORKER_REFUSAL_CLASS = 'input_too_long';
+/** The worker-side limit by model (tokens, specials included): the 8B's tokenize preflight (CP §2.2.5). */
+export const WORKER_REFUSAL_LIMITS: Readonly<Record<string, number>> = Object.freeze({ 'Qwen/Qwen3-Embedding-8B-GGUF': 4095 });
+function workerRefusal(provider: EmbeddingProvider, failureClass: string | undefined): InputRefusal | null {
+  if (failureClass !== WORKER_REFUSAL_CLASS) return null;
+  const limit = WORKER_REFUSAL_LIMITS[provider.modelId];
+  return limit ? { reason: 'input_too_long', limit } : null;
+}
+
 export async function embedDrainBatch(provider: EmbeddingProvider, texts: readonly string[],
   options: { signal?: AbortSignal } = {}): Promise<DrainEmbeddings> {
   const budget = documentTokenBudget(provider);
@@ -55,7 +67,12 @@ export async function embedDrainBatch(provider: EmbeddingProvider, texts: readon
   admitted.forEach((at, j) => { vectors[at] = batch.vectors[j] ?? null; attributions[at] = batch.attributions?.[j] ?? null; });
   if (batch.vectors.some(vector => vector !== null)) return result();
   if (batch.failureClass === 'service') return result(true);
-  if (admitted.length === 1 || options.signal?.aborted) return result();
+  if (admitted.length === 1) {
+    const refusal = workerRefusal(provider, batch.failureClass);
+    if (refusal) refused[admitted[0]!] = refusal;
+    return result();
+  }
+  if (options.signal?.aborted) return result();
 
   let embedded = 0, serviceFailed = false;
   for (const at of admitted) {
@@ -63,6 +80,7 @@ export async function embedDrainBatch(provider: EmbeddingProvider, texts: readon
     const one = await embedDocumentBatchAttributed(provider, [texts[at]!]);
     if (one.vectors[0]) { vectors[at] = one.vectors[0]; attributions[at] = one.attributions?.[0] ?? null; embedded++; }
     else if (one.failureClass === 'service') { serviceFailed = true; break; } // the rest wait for CP-106 recovery
+    else refused[at] = workerRefusal(provider, one.failureClass);
   }
   samsDebug.warn('embedding', 'drain batch failed without a vector; retried item by item', {
     items: admitted.length, embedded, serviceFailed,

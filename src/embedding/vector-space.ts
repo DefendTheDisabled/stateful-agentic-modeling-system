@@ -187,6 +187,56 @@ export function vectorTableChecking(db: Database, table: VectorTable): boolean {
     .get(`vector_checking:${table}`)?.value === 'true';
 }
 
+/** CP-stm-108 §2.5.1: one marker for every non-nomic family; the owning window's clear-or-audit records it. */
+export const FAMILY_REBUILD_SEEN_KEY = 'vector_reentry_rebuild_seen_all';
+const INDEX_TABLES_RECREATED = 'index_tables_recreated';
+const triggerCache = new WeakMap<Database, { schema: number; stored: Map<string, string> }>();
+const normalizedTrigger = (sql: string) => sql.replace(/\bIF\s+NOT\s+EXISTS\s+/i, '').replace(/;\s*$/, '').replace(/\s+/g, ' ').trim();
+/** Stored trigger definitions, re-read only when the schema changes (PRAGMA schema_version: one read per call). */
+function storedTriggers(db: Database): Map<string, string> {
+  const schema = db.query<{ schema_version: number }, []>('PRAGMA schema_version').get()!.schema_version;
+  const cached = triggerCache.get(db);
+  if (cached && cached.schema === schema) return cached.stored;
+  const stored = new Map(db.query<{ name: string; sql: string }, []>("SELECT name, sql FROM sqlite_master WHERE type='trigger'")
+    .all().map(row => [row.name, normalizedTrigger(row.sql)]));
+  triggerCache.set(db, { schema, stored });
+  return stored;
+}
+/** Every named trigger exists (definitions not compared). */
+export function triggerNamesPresent(db: Database, names: readonly string[]): boolean {
+  const stored = storedTriggers(db);
+  return names.every(name => stored.has(name));
+}
+/** Every named trigger exists exactly as defined. */
+export function triggersInstalled(db: Database, definitions: readonly { name: string; sql: string }[]): boolean {
+  const stored = storedTriggers(db);
+  return definitions.every(t => stored.get(t.name) === normalizedTrigger(t.sql));
+}
+
+/** CP-stm-108 family integrity gate (§2.5.1, P23): read-only, a few metadata reads, evaluated before any vector of a
+ * non-nomic family is read, cut or compared. 'checking' when (a) one of its triggers is missing or differs from its
+ * definition, (b) a source-table rebuild newer than the family and not yet cleared names one of its tables, or (c) its
+ * vector_checking flag is set. Nomic's legacy families keep CP-106's own checking flag (c) only. */
+export function familyIntegrityGate(db: Database, table: VectorTable): 'checking' | null {
+  const family = vectorFamily(table);
+  if (!family) return null;
+  if (vectorTableChecking(db, table)) return 'checking';
+  if (table in VECTOR_SOURCES_IDS) return null;
+  if (!triggersInstalled(db, family.invalidation)) return 'checking';
+  const event = db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key=?').get(INDEX_TABLES_RECREATED)?.value;
+  if (event && event !== db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key=?').get(FAMILY_REBUILD_SEEN_KEY)?.value) {
+    let parsed: { at?: unknown; created?: unknown; dropped?: unknown; vector_tables_recreated?: unknown } | null = null;
+    try { parsed = JSON.parse(event); } catch { /* not a recorded rebuild */ }
+    const names = [parsed?.created, parsed?.dropped, parsed?.vector_tables_recreated].flatMap(list => Array.isArray(list) ? list : []);
+    const declared = db.query<{ declared_at: string | null }, [string]>('SELECT declared_at FROM vector_table_spaces WHERE vec_table=?').get(table)?.declared_at;
+    const newer = typeof parsed?.at !== 'string' || !declared
+      || !!db.query<{ later: number }, [string, string]>('SELECT julianday(?) >= julianday(?) AS later').get(parsed.at, declared)?.later;
+    if (newer && family.sourceTables.some(name => names.includes(name))) return 'checking';
+  }
+  return null;
+}
+const VECTOR_SOURCES_IDS = Object.freeze({ vec_state_entries: 1, vec_project_files: 1, vec_session_messages: 1 });
+
 export function canStoreInto(db: Database, table: VectorTable, mode: VectorMode = 'gpu'):
   { allowed: true } | { allowed: false; reason: MeaningSkipReason } {
   const family = vectorFamily(table);

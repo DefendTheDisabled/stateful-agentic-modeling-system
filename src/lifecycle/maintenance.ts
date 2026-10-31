@@ -35,7 +35,7 @@ import {
 import type { SamsConfig } from '../plugin/config.js';
 import type { SessionPipelineStatus } from '../plugin/liveness.js';
 import { auditVectorCurrency } from './vector-currency.js';
-import { vectorFamilies, vectorFamily, vectorFamilySourcesPresent } from '../embedding/vector-family.js';
+import { familiesInDatabase, vectorFamily, vectorFamilySourcesPresent } from '../embedding/vector-family.js';
 import { vectorProvenanceAvailable } from '../embedding/vector-space.js';
 import { missingProvenanceTriggers, vectorProvenanceSlotConflict, VECTOR_PROVENANCE_MIGRATION_NAME,
   VECTOR_PROVENANCE_MIGRATION_VERSION } from '../core/schema.js';
@@ -584,7 +584,8 @@ export async function auditProjectVectorCurrency(db: Database, options: {
   if (!stamp || stamp.name !== VECTOR_PROVENANCE_MIGRATION_NAME || conflict || !vectorProvenanceAvailable(db)) {
     throw new Error(`Vector audit refused: ${conflict ?? 'not_migrated; open this project with the compatible SAMS build first'}`);
   }
-  const families = [...new Set(options.tables ?? vectorFamilies().map(family => family.id))];
+  // CP-stm-108: per-space families are audited only where they exist (an unswitched project's audit is unchanged).
+  const families = [...new Set(options.tables ?? familiesInDatabase(db).map(family => family.id))];
   for (const id of families) if (!vectorFamily(id)) throw new Error(`Vector audit refused: unregistered family ${id}`);
   const missing = missingProvenanceTriggers(db).filter(trigger => families.includes(trigger.table));
   if (repair && missing.length) throw new Error('Vector audit repair refused: provenance triggers are missing or changed; open the project with the compatible SAMS build to reinstall them before repair');
