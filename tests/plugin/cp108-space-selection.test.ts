@@ -2,7 +2,7 @@ import { describe, expect, spyOn, test } from 'bun:test';
 import { join } from 'node:path';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolveConfig } from '../../src/plugin/config.js';
-import { DEFAULT_EMBEDDING_GPU_SPACE, gpuSpaceSelectionMatches, resolveEmbeddingSpaceSelection } from '../../src/embedding/mode.js';
+import { DEFAULT_EMBEDDING_GPU_SPACE, gpuSpaceSelectionMatches, resolveEmbeddingSpaceSelection } from '../../src/embedding/space-selection.js';
 import { QWEN3_8B_SPACE } from '../../src/embedding/vector-space.js';
 import { samsDebug } from '../../src/core/debug.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';

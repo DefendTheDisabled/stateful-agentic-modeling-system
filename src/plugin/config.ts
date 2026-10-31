@@ -57,8 +57,8 @@ import {
 // a pure function over two string literals — `execution-profile.ts` imports only node
 // builtins, so config resolution acquires no model code, no FFI and no broker runtime.
 import { parseExecutionProvider, type ExecutionProvider } from '../embedding/broker/execution-profile.js';
-import { resolveEmbeddingMode, platformDefaultEmbeddingMode, resolveEmbeddingSpaceSelection,
-  DEFAULT_EMBEDDING_GPU_SPACE, type EmbeddingModeResolution } from '../embedding/mode.js';
+import { resolveEmbeddingMode, platformDefaultEmbeddingMode, type EmbeddingModeResolution } from '../embedding/mode.js';
+import { resolveEmbeddingSpaceSelection, DEFAULT_EMBEDDING_GPU_SPACE } from '../embedding/space-selection.js';
 
 // ─── SamsConfig Interface ────────────────────────────────────
 
