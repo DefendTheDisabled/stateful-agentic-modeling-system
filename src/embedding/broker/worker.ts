@@ -125,9 +125,9 @@ import {
   resolveNativeInferenceBuild,
   archNameFor,
   osNameFor,
-  type ComparedCore,
+  type OnnxComparedCore as ComparedCore,
   type ProfileBinding,
-  type WorkerRuntimeFacts,
+  type OnnxWorkerRuntimeFacts as WorkerRuntimeFacts,
 } from './execution-profile.js';
 import { reserveStdoutForProtocol, type ReservedStdout } from './worker-transport.js';
 // Neither of the two below reaches `write/embedding.ts`: the guard imports constants, debug,
@@ -361,6 +361,9 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
     // arms named above assert on, and it stays exactly as it was. The mark only decides
     // which of `FATAL_CLASSES` the entrypoint's stderr line names (§13.5.1).
     throw markFatal(new Error('worker requires a tabled profile binding; none was supplied'), 'bad_argument');
+  }
+  if (requested.executionProvider === 'llamacpp-cuda') {
+    throw markFatal(new Error('engine binding requires worker-llama'), 'bad_argument');
   }
   if (process.platform === 'linux' && requested.executionProvider !== 'cpu') {
     throw markFatal(new Error('linux_provider_unqualified'), 'bad_argument');

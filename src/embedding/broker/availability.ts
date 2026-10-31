@@ -74,7 +74,7 @@ import type { FailureReason } from './protocol.js';
  * they are decided client-side before or instead of a response.
  */
 export type AvailabilityReason =
-  | FailureReason
+  | Exclude<FailureReason, 'input_refused'>
   /** Discovery or connect found nothing serving, or the peer could not be proven (§4.3). */
   | 'unreachable'
   /**
