@@ -296,7 +296,17 @@ describe('CP-stm-080 Part B: file_search vector eligibility (C10) and k limit (C
 
   const headings = (output: FileSearchOutput) => output.results.map(row => row.section_heading);
 
-  /** Records each vector query's SQL and its non-embedding bindings (the last one is k). */
+  /**
+   * CP-stm-111 hard-name guard: the first source binding of every file read query is ONE JSON array of the manifest
+   * ids whose path fails the hard-name policy ('[]' when none). It is a single binding at any manifest cardinality;
+   * the filter values and then k follow it.
+   */
+  const NO_HARD_NAME_REJECTS = '[]';
+
+  /** An empty page that was actually searched: CP-stm-111 adds the file_index qualification, and this block's SQL-written manifests are legacy-layout rows. */
+  const searchedEmptyPage = () => ({ results: [], total_matches: 0, truncated: false, file_index: expect.objectContaining({ legacy_layout: true }) });
+
+  /** Records each vector query's SQL and its non-embedding bindings: the hard-name guard, the filter values, then k (last). */
   function spyVectorQueries() {
     const original = vdb.prepare.bind(vdb);
     const calls: { sql: string; args: unknown[] }[] = [];
@@ -340,7 +350,7 @@ describe('CP-stm-080 Part B: file_search vector eligibility (C10) and k limit (C
       expect(vectors.calls).toHaveLength(1);
       expect(vectors.calls[0].sql).toContain('SELECT pf.id FROM project_files pf WHERE pf.file_id IN (SELECT m.id');
       expect(vectors.calls[0].sql).toContain('vector_provenance');
-      expect(vectors.calls[0].args).toEqual(['inside/*', 6]); // filter value, then k = overfetch, no ×2 cushion
+      expect(vectors.calls[0].args).toEqual([NO_HARD_NAME_REJECTS, 'inside/*', 6]); // guard, filter value, then k = overfetch, no ×2 cushion
     } finally { vectors.restore(); }
   });
 
@@ -355,7 +365,7 @@ describe('CP-stm-080 Part B: file_search vector eligibility (C10) and k limit (C
       expect(unscoped.results.map(row => row.match_type)).toEqual(['semantic', 'semantic']);
       expect(vectors.calls).toHaveLength(1);
       expect(vectors.calls[0].sql).toContain('vector_provenance');
-      expect(vectors.calls[0].args).toEqual([12]); // 6 × max_results, as before
+      expect(vectors.calls[0].args).toEqual([NO_HARD_NAME_REJECTS, 12]); // guard, then 6 × max_results, as before
     } finally { vectors.restore(); }
   });
 
@@ -365,7 +375,7 @@ describe('CP-stm-080 Part B: file_search vector eligibility (C10) and k limit (C
     const vectors = spyVectorQueries();
     try {
       const out = await search({ max_results: 2 });
-      expect(vectors.calls.at(-1)!.args).toEqual([12]);
+      expect(vectors.calls.at(-1)!.args).toEqual([NO_HARD_NAME_REJECTS, 12]);
       expect(headings(out)).toEqual(['slice-near-0', 'slice-near-1']);
       expect(out.results.every(row => row.match_type === 'semantic')).toBe(true);
       expect(out.total_matches).toBe(6); // Removing rawVec.slice(0, overfetch) makes this 12.
@@ -416,12 +426,12 @@ describe('CP-stm-080 Part B: file_search vector eligibility (C10) and k limit (C
       const fts = calls.filter(call => call.sql.includes('project_files_fts MATCH'));
       expect(fts).toHaveLength(2);
       for (const call of fts) {
-        expect(call.args).toEqual(['unshared OR vocabulary', 'spec', 'bulk/*', 6]);
+        expect(call.args).toEqual(['unshared OR vocabulary', NO_HARD_NAME_REJECTS, 'spec', 'bulk/*', 6]);
         expect(call.sql).toContain('SELECT m.id FROM project_file_manifest m WHERE');
       }
       const vector = calls.filter(call => call.sql.includes('chunk_embedding MATCH'));
       expect(vector).toHaveLength(1);
-      expect(vector[0].args.slice(4)).toEqual(['spec', 'bulk/*', 6]); // after vector, table, spaces, binding labels
+      expect(vector[0].args.slice(4)).toEqual([NO_HARD_NAME_REJECTS, 'spec', 'bulk/*', 6]); // after vector, table, spaces, binding labels
       expect(vector[0].sql).toContain('WITH nearest AS MATERIALIZED (');
       expect(vector[0].sql).toContain('SELECT pf.id FROM project_files pf WHERE pf.file_id IN (SELECT m.id');
       expect(vector[0].sql).toContain('vector_provenance');
@@ -437,7 +447,7 @@ describe('CP-stm-080 Part B: file_search vector eligibility (C10) and k limit (C
       expect(provider.embedQueryCalls).toEqual([]);
       expect(vectors.calls).toEqual([]);
       const empty = await search({ file_category: 'spec', file_path_pattern: 'empty/*', max_results: 2 });
-      expect(empty).toEqual({ results: [], total_matches: 0, truncated: false });
+      expect(empty).toEqual(searchedEmptyPage()); // unlike the early return above, a searched page carries the file_index qualification
       expect(provider.embedQueryCalls).toEqual([QUERY]);
       expect(vectors.calls).toHaveLength(1);
     } finally { vectors.restore(); }
@@ -474,7 +484,7 @@ describe('CP-stm-080 Part B: file_search vector eligibility (C10) and k limit (C
       expect(vectors.calls).toHaveLength(1);
       expect(vectors.calls[0].sql).toContain('SELECT pf.id FROM project_files pf WHERE pf.file_id IN (SELECT m.id');
       expect(vectors.calls[0].sql).toContain('vector_provenance');
-      expect(vectors.calls[0].args).toEqual(['inside/only.md', 6]);
+      expect(vectors.calls[0].args).toEqual([NO_HARD_NAME_REJECTS, 'inside/only.md', 6]);
     } finally { vectors.restore(); }
   });
 
@@ -485,7 +495,7 @@ describe('CP-stm-080 Part B: file_search vector eligibility (C10) and k limit (C
     const warn = spyOn(samsDebug, 'warn');
     try {
       const scoped = await search({ file_path_pattern: 'inside/*', max_results: 2 });
-      expect(scoped).toEqual({ results: [], total_matches: 0, truncated: false });
+      expect(scoped).toEqual(searchedEmptyPage());
       expect(vectors.calls).toHaveLength(1); // not an early return
       expect(fileWarnings(warn)).toEqual([]);
     } finally { vectors.restore(); warn.mockRestore(); }
@@ -501,23 +511,23 @@ describe('CP-stm-080 Part B: file_search vector eligibility (C10) and k limit (C
     const warn = spyOn(samsDebug, 'warn');
     try {
       const below = await search({ max_results: 682 });
-      expect(vectors.calls.at(-1)!.args).toEqual([4092]);
+      expect(vectors.calls.at(-1)!.args).toEqual([NO_HARD_NAME_REJECTS, 4092]);
       expect(headings(below)).toEqual(['small-target', 'small-other']);
       expect(fileWarnings(warn)).toEqual([]);
 
       const above = await search({ max_results: 683 });
-      expect(vectors.calls.at(-1)!.args).toEqual([4096]); // 6 × 683 = 4098, clamped
+      expect(vectors.calls.at(-1)!.args).toEqual([NO_HARD_NAME_REJECTS, 4096]); // 6 × 683 = 4098, clamped
       expect(headings(above)).toEqual(['small-target', 'small-other']);
       expect(above.results.map(row => row.match_type)).toEqual(['semantic', 'semantic']);
       expect(fileWarnings(warn)).toEqual([['files', 'vec0 KNN budget clamped to sqlite-vec limit', { budget: 4098, k: 4096 }]]);
 
       const scopedBelow = await search({ file_path_pattern: 'docs/*', max_results: 1365 });
-      expect(vectors.calls.at(-1)!.args).toEqual(['docs/*', 4095]);
+      expect(vectors.calls.at(-1)!.args).toEqual([NO_HARD_NAME_REJECTS, 'docs/*', 4095]);
       expect(headings(scopedBelow)).toEqual(['small-target', 'small-other']);
       expect(fileWarnings(warn)).toHaveLength(1);
 
       const scopedAbove = await search({ file_path_pattern: 'docs/*', max_results: 1366 });
-      expect(vectors.calls.at(-1)!.args).toEqual(['docs/*', 4096]); // 3 × 1366 = 4098, clamped
+      expect(vectors.calls.at(-1)!.args).toEqual([NO_HARD_NAME_REJECTS, 'docs/*', 4096]); // 3 × 1366 = 4098, clamped
       expect(headings(scopedAbove)).toEqual(['small-target', 'small-other']);
       expect(fileWarnings(warn)).toEqual([
         ['files', 'vec0 KNN budget clamped to sqlite-vec limit', { budget: 4098, k: 4096 }],

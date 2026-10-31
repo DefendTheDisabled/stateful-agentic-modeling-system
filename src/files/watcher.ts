@@ -22,14 +22,17 @@ import { extname, join, posix } from 'node:path';
 import { Database } from 'bun:sqlite';
 import type { DirtyFileEntry, EmbeddingProvider } from '../types.js';
 import { samsDebug } from '../core/debug.js';
+import { isSqliteBusy } from '../core/short-busy.js';
 import {
   FILE_INDEX_DEBOUNCE_MS,
   FILE_WATCHER_CHECK_INTERVAL_MS,
   FILE_WATCHER_EMBED_DRAIN_MAX_BATCHES,
   FILE_WATCHER_EMBED_DRAIN_MAX_FAILURES,
 } from '../constants.js';
-import { deleteFromManifest, isSqliteDatabaseName, listDirectoryCandidates, matchesAny } from './manifest.js';
-import { processFile, backfillFileEmbeddings } from './indexer.js';
+import { listDirectoryCandidates } from './manifest.js';
+import { processFile, backfillFileEmbeddings, removeIndexedFile, type FileSourceFamilyOps, type FileManifestSnapshot } from './indexer.js';
+import { FileScope } from './scope.js';
+import { readFileSourceReceipt, attachFileProducer } from './source-state.js';
 
 /** Per-tick time budget for starting directory reconciles (CP-stm-092 P3); a started directory completes. */
 export const RENAME_RECONCILE_BUDGET_MS = 25;
@@ -66,6 +69,11 @@ export class FileWatcher {
   private readonly categorySuffixes: Record<string, string>;
   private readonly authorityPatterns: Record<string, string[]>;
   private readonly vecAvailable: boolean;   // CP-049 C-05 — gate the embed drain (vec0 availability)
+  private readonly scope: FileScope;
+  private readonly familyOps?: FileSourceFamilyOps;
+  private readonly onSourceSettled?: () => void;
+  private processing = false;
+  private stalePolicy = false;
 
   constructor(opts: {
     db: Database;
@@ -82,6 +90,9 @@ export class FileWatcher {
     renameReconcile?: boolean;
     /** Plugin disposal stops both watcher ticks and any in-flight embedding result sink. */
     signal?: AbortSignal;
+    scope?: FileScope;
+    familyOps?: FileSourceFamilyOps;
+    onSourceSettled?: () => void;
   }) {
     this.db = opts.db;
     this.projectPath = opts.projectPath;
@@ -93,6 +104,10 @@ export class FileWatcher {
     this.categorySuffixes = opts.categorySuffixes;
     this.authorityPatterns = opts.authorityPatterns;
     this.vecAvailable = opts.vecAvailable ?? false;
+    this.scope = opts.scope ?? new FileScope({ file_include_patterns: opts.includePatterns, file_exclude_patterns: opts.excludePatterns,
+      file_index_code_extensions: opts.codeExtensions, file_category_suffixes: opts.categorySuffixes, file_authority_patterns: opts.authorityPatterns });
+    this.familyOps = opts.familyOps;
+    this.onSourceSettled = opts.onSourceSettled;
     this.renameReconcile = opts.renameReconcile ?? process.platform !== 'win32';
     if (opts.signal?.aborted) this.stop();
     else if (opts.signal) {
@@ -154,14 +169,7 @@ export class FileWatcher {
     if (this.renameReconcile && eventType === 'rename') this.markDirectoryDirty(relPath);
 
     // Filter: exclude patterns, sams-export, database-named files (CP-stm-092 P2)
-    if (matchesAny(relPath, this.excludePatterns)) return;
-    if (relPath.includes('.sams-export')) return;
-    if (isSqliteDatabaseName(relPath)) return;
-
-    // Filter: include patterns or code extensions
-    const ext = extname(relPath).toLowerCase();
-    const isCodeExt = this.codeExtensions.includes(ext);
-    if (!matchesAny(relPath, this.includePatterns) && !isCodeExt) return;
+    if (!this.scope.classify(relPath).selected) return;
 
     // Upsert dirty entry — reset timer
     const existing = this.dirtyFiles.get(relPath);
@@ -178,7 +186,8 @@ export class FileWatcher {
 
   /** Check dirty files and process those past their quiet period */
   processQuietFiles(): void {
-    if (this.stopped) return;
+    if (this.stopped || this.stalePolicy) return;
+    if (this.policyMismatch) { this.stalePolicy = true; return; }
     const now = Date.now();
     const toProcess: string[] = [];
 
@@ -188,20 +197,25 @@ export class FileWatcher {
       }
     }
 
-    this.processPaths(toProcess);
+    if (!this.processing) void this.processPathsAsync(toProcess).then(() => this.pumpEmbeddings(toProcess.length))
+      .catch(error => samsDebug.warn('watcher', 'Background source batch deferred', { code: isSqliteBusy(error) ? 'SQLITE_BUSY' : 'source_batch_error' }));
     this.reconcileQuietDirectories(now);
+
+  }
+
+  private pumpEmbeddings(processed: number): void {
 
     // CP-049 C-05 (DD-6) + Phase 5: embed freshly-indexed content. Gate the WHOLE block on
     // embedding availability (Fix 2) so FTS5-only mode / shutdown does no COUNT and no drain.
     if (this.embeddingProvider && this.vecAvailable && !this.stopped) {
       // A real edit deserves a fresh attempt — clear any prior failure backoff (Fix 1).
-      if (toProcess.length > 0) this.drainFailureStreak = 0;
+      if (processed > 0) this.drainFailureStreak = 0;
       // Pending-count pump: keep draining leftovers on quiet ticks while work remains, BUT
       // stop auto-triggering once the failure streak hits the breaker — backed-off chunks
       // recover via the next real edit, maintenance Task 6b, or restart (mirrors the startup
       // backfill's give-up-and-recover-later breaker; the 5s tick cadence is its cooldown).
       if (this.drainFailureStreak < FILE_WATCHER_EMBED_DRAIN_MAX_FAILURES
-          && (toProcess.length > 0 || this.pendingFileEmbeddings() > 0)) {
+          && (processed > 0 || this.pendingFileEmbeddings() > 0)) {
         void this.drainPendingEmbeddings(); // fire-and-forget; re-entrancy guarded
       }
     }
@@ -225,23 +239,60 @@ export class FileWatcher {
     return toProcess.length;
   }
 
-  private processPaths(paths: string[]): void {
+  private processPaths(paths: string[], notify = true): void {
     for (const path of paths) {
-      this.dirtyFiles.delete(path);
+      if (this.stopped || this.stalePolicy) return;
+      const queued = this.dirtyFiles.get(path);
+      if (!queued) continue;
       try {
-        processFile(this.db, this.projectPath, path,
+        const output = processFile(this.db, this.projectPath, path,
           this.categorySuffixes, this.authorityPatterns,
-          this.codeExtensions, this.embeddingProvider);
+          this.codeExtensions, this.embeddingProvider, { scope: this.scope, familyOps: this.familyOps });
+        if (output.outcome === 'stale_policy') { this.stalePolicy = true; return; }
+        if (output.outcome === 'retry') { queued.lastChangeAt = Date.now(); continue; }
+        if (output.outcome === 'error') {
+          const failure = this.db.prepare('SELECT error_message FROM project_file_manifest WHERE file_path=?');
+          let transient = false;
+          try { const row = failure.get(path) as { error_message: string | null } | null;
+            try { const error = JSON.parse(row?.error_message ?? ''); transient = error.kind === 'access'
+              && ['EBUSY', 'ETXTBSY', 'EIO', 'EMFILE', 'ENFILE'].includes(error.code); } catch { /* not a transient source error */ }
+          } finally { failure.finalize(); }
+          const retry = queued as typeof queued & { sourceFailures?: number };
+          if (transient && (retry.sourceFailures ?? 0) < 3 && this.dirtyFiles.get(path) === queued) {
+            retry.sourceFailures = (retry.sourceFailures ?? 0) + 1;
+            queued.lastChangeAt = Date.now() - this.debounceMs + Math.min(5000, 1000 * 2 ** retry.sourceFailures);
+            continue;
+          }
+        }
+        // Object identity is the local event token, even when two events have one clock tick.
+        if (this.dirtyFiles.get(path) === queued) this.dirtyFiles.delete(path);
       } catch (err) {
         samsDebug.warn('watcher', `File indexing error for ${path}`, { error: err instanceof Error ? err.message : String(err) });
-        // Mark error in manifest
-        this.db.prepare(
-          `UPDATE project_file_manifest
-           SET index_status = 'error', error_message = ?
-           WHERE file_path = ?`
-        ).run(String(err), path);
+        // Never overwrite the producer's versioned error/certificate with an unfenced status write.
+        if (isSqliteBusy(err)) { queued.lastChangeAt = Date.now(); continue; }
+        if (this.dirtyFiles.get(path) === queued) this.dirtyFiles.delete(path);
       }
     }
+    if (notify && !this.stopped && !this.stalePolicy) this.onSourceSettled?.();
+  }
+
+  private async processPathsAsync(paths: string[]): Promise<void> {
+    if (this.processing || this.stopped) return;
+    this.processing = true;
+    try { for (const path of paths) { if (this.stopped) return; this.processPaths([path], false); await new Promise(resolve => setTimeout(resolve, 0)); } }
+    finally { this.processing = false; if (!this.stopped && !this.stalePolicy) this.onSourceSettled?.(); }
+  }
+
+  /** Actual startup uses bounded turns; the old synchronous helper remains for programmatic compatibility. */
+  async flushPendingFilesAsync(): Promise<number> {
+    if (this.stopped) return 0;
+    const paths = [...this.dirtyFiles.keys()]; await this.processPathsAsync(paths); return paths.length;
+  }
+
+  get policyMismatch(): boolean {
+    if (this.stalePolicy) return true;
+    try { const receipt = readFileSourceReceipt(this.db); return !!receipt && receipt.policy_fingerprint !== this.scope.fingerprint; }
+    catch { return true; }
   }
 
   /** Count chunks awaiting embedding (CP-049 C-05, DD-6). Uses idx_files_embedding_status. */
@@ -340,7 +391,7 @@ export class FileWatcher {
     let parent = slash < 0 ? '' : posix.normalize(relPath.slice(0, slash));
     if (parent === '.') parent = '';
     if (parent === '..' || parent.startsWith('../') || parent.startsWith('/')) return;
-    if (matchesAny(parent + '/', this.excludePatterns)) return;
+    if (parent !== '' && !this.scope.classify(parent, true).selected) return;
     this.dirtyDirs.set(parent, Date.now());
   }
 
@@ -360,7 +411,11 @@ export class FileWatcher {
       if (performance.now() - started >= RENAME_RECONCILE_BUDGET_MS) { deferred++; continue; }
       this.dirtyDirs.delete(dir);
       const t0 = performance.now();
-      this.reconcileDirectory(dir);
+      try { this.reconcileDirectory(dir); }
+      catch (error) {
+        if (isSqliteBusy(error)) this.dirtyDirs.set(dir, now);
+        else { samsDebug.warn('watcher', 'Directory source reconciliation deferred', { code: 'source_reconcile_error' }); this.dirtyDirs.set(dir, now); }
+      }
       maxDirectoryMs = Math.max(maxDirectoryMs, performance.now() - t0);
       directories++;
     }
@@ -376,7 +431,7 @@ export class FileWatcher {
     let candidates: string[];
     try {
       candidates = listDirectoryCandidates(this.projectPath, dir, this.includePatterns,
-        this.excludePatterns, this.codeExtensions);
+        this.excludePatterns, this.codeExtensions, this.scope);
     } catch {
       return;
     }
@@ -397,18 +452,19 @@ export class FileWatcher {
     }
     // Manifest rows directly inside `dir`: a '/'-free remainder after the 'dir/' prefix.
     const inDir = dir === ''
-      ? this.db.prepare("SELECT file_path FROM project_file_manifest WHERE instr(file_path, '/') = 0")
-      : this.db.prepare('SELECT file_path FROM project_file_manifest WHERE file_path >= ? AND file_path < ?');
-    let rows: { file_path: string }[];
+      ? this.db.prepare("SELECT * FROM project_file_manifest WHERE instr(file_path, '/') = 0")
+      : this.db.prepare('SELECT * FROM project_file_manifest WHERE file_path >= ? AND file_path < ?');
+    let rows: (FileManifestSnapshot & { file_path: string })[];
     try {
-      rows = (dir === '' ? inDir.all() : inDir.all(dir + '/', dir + '0')) as { file_path: string }[];
+      rows = (dir === '' ? inDir.all() : inDir.all(dir + '/', dir + '0')) as typeof rows;
     } finally {
       inDir.finalize();
     }
-    for (const { file_path: relPath } of rows) {
+    for (const expected of rows) {
+      const relPath = expected.file_path;
       if (dir !== '' && relPath.slice(dir.length + 1).includes('/')) continue;
       if (present.has(relPath) || existsSync(join(this.projectPath, relPath))) continue;
-      deleteFromManifest(this.db, relPath);
+      removeIndexedFile(this.db, relPath, attachFileProducer(this.db, this.scope), this.familyOps, expected);
     }
   }
 }

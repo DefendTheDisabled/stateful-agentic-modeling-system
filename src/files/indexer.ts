@@ -1,14 +1,10 @@
 /**
  * Incremental Re-Indexing Engine (§3.22)
  *
- * When a file's file_hash changes:
- * 1. Parse file into sections → compute section_key + section_hash for each
- * 2. Compare against stored section_key/section_hash
- * 3. Unchanged sections → skip (no work)
- * 4. Changed sections → delete old chunks, re-chunk, insert new chunks
- * 5. New sections → chunk and insert
- * 6. Orphaned sections (in DB but not in parsed file) → delete
- * 7. Update manifest: file_hash, file_mtime, chunk_count, index_status
+ * Guard/read/decode outside the write lock, then atomically publish an exact
+ * source partition and its byte hash. Equal-text inputs retain IDs and vectors;
+ * only unmatched inputs are deleted/inserted. Position-only work does not assign
+ * body text or reset embedding status. The commit checks its observed preimage.
  *
  * ⚠ FTS5 sync is IMMEDIATE via SQLite triggers (INSERT/DELETE on project_files)
  * ⚠ vec0 embedding is BACKGROUND — chunks inserted with embedding_status='pending'
@@ -17,12 +13,20 @@
  */
 
 import { Database } from 'bun:sqlite';
-import { readFileSync, statSync, existsSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { EmbeddingProvider, ParserType } from '../types.js';
-import { computeFileHash, upsertManifest, deleteFromManifest, isDatabaseNamedTarget } from './manifest.js';
+import { computeFileHash, assignFileCategory, assignWriteAuthority, inferParserType } from './manifest.js';
 import { getChunker } from './chunkers.js';
-import { embedDocumentBatchAttributed } from '../write/embedding.js';
+import { checkSpans } from '../embedding/text-spans.js';
+import { decodeFileSource, FileSourceDecodeError } from './source-text.js';
+import { FileScope, type FileScopeConfig } from './scope.js';
+import { fileRow, fileRows, fileRun, fileWrite } from './db.js';
+import { isSqliteBusy } from '../core/short-busy.js';
+import { FILE_INDEX_LAYOUT_VERSION } from '../constants.js';
+import { attachFileProducer, assertFileProducer, FileSourceStateError, markFileVectorCleanup, failFileSourceRun, fileSourceState, type FileProducerToken } from './source-state.js';
+import { FILE_VALID_SPAN_SQL } from '../core/file-layout-schema.js';
+import { embedDrainBatch, markUnembeddable } from '../embedding/drain-batch.js';
 import { canStoreInto, storeVector } from '../embedding/vector-space.js';
 import { EMBEDDING_BATCH_SIZE, EMBEDDING_MAX_BATCH_SIZE } from '../constants.js';
 import { samsDebug } from '../core/debug.js';
@@ -37,15 +41,103 @@ function computeSectionHash(content: string): string {
 
 // ─── Row types ────────────────────────────────────────────────
 
-interface StoredSection {
-  section_key: string;
-  section_hash: string;
-}
-
-interface ManifestRow {
+export interface FileManifestSnapshot {
   id: number;
   file_hash: string;
+  file_mtime: number;
+  file_size: number;
   parser_type: ParserType;
+  file_category: string;
+  write_authority: string;
+  layout_version: number;
+  scope_generation: number;
+  source_revision: number;
+  decode_lossy: number;
+  index_status: string;
+  error_message: string | null;
+}
+
+interface StoredFileChunk {
+  id: number; section_key: string; section_hash: string; chunk_index: number; chunk_content: string;
+  line_start: number | null; line_end: number | null; section_heading: string | null;
+  source_start_utf16: number | null; source_end_utf16: number | null;
+}
+interface DesiredFileChunk extends Omit<StoredFileChunk, 'id'> {}
+export interface FileFamilyCleanup { removed: number; pending: boolean }
+/** CP108 supplies the registered active/target/retained implementation at composition. */
+export interface FileSourceFamilyOps {
+  remove(db: Database, ids: readonly number[]): FileFamilyCleanup;
+  cleanup(db: Database): FileFamilyCleanup;
+}
+export interface ProcessFileOptions {
+  scope?: FileScope;
+  producer?: FileProducerToken;
+  familyOps?: FileSourceFamilyOps;
+  /** Deterministic CAS/rollback test seam; runs after observation, before the transaction. */
+  beforeCommit?: () => void;
+  readBytes?: (path: string) => Buffer;
+  /** Test/diagnostic seam; consumers must not persist raw source in error messages. */
+  onError?: (error: unknown) => void;
+}
+export type ProcessFileOutcome = 'indexed' | 'unchanged' | 'deleted' | 'excluded' | 'retry' | 'error' | 'stale_policy';
+export interface ProcessFileResult { outcome: ProcessFileOutcome; inserted: number; reused: number; deleted: number }
+const result = (outcome: ProcessFileOutcome, inserted = 0, reused = 0, deleted = 0): ProcessFileResult => ({ outcome, inserted, reused, deleted });
+
+function tableExists(db: Database, name: string): boolean {
+  return fileRow(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", name) !== null;
+}
+const legacyFileFamilies: FileSourceFamilyOps = {
+  remove(db, ids) {
+    let removed = 0, pending = false;
+    const physical = tableExists(db, 'vec_project_files');
+    for (const id of ids) {
+      if (physical) {
+        try { removed += fileRun(db, 'DELETE FROM vec_project_files WHERE rowid=?', id).changes; }
+        catch (error) { if (!/no such module|no such table|vtable constructor/i.test(String(error))) throw error; pending = true; }
+      }
+      for (const table of ['vector_provenance', 'vector_attribution']) if (tableExists(db, table)) {
+        fileRun(db, `DELETE FROM ${table} WHERE vec_table='vec_project_files' AND vec_rowid=?`, id);
+      }
+    }
+    return { removed, pending };
+  },
+  cleanup(db) {
+    if (!tableExists(db, 'vec_project_files')) return { removed: 0, pending: false };
+    try {
+      const ids = fileRows<{ id: number }>(db, 'SELECT rowid AS id FROM vec_project_files WHERE rowid NOT IN (SELECT id FROM project_files)').map(row => row.id);
+      return this.remove(db, ids);
+    } catch (error) {
+      if (/no such module|no such table|vtable constructor/i.test(String(error))) return { removed: 0, pending: true };
+      throw error;
+    }
+  },
+};
+
+export function cleanupFileSourceFamilies(db: Database, ops: FileSourceFamilyOps = legacyFileFamilies): FileFamilyCleanup {
+  const cleaned = ops.cleanup(db); markFileVectorCleanup(db, cleaned.pending); return cleaned;
+}
+
+function snapshot(db: Database, path: string): FileManifestSnapshot | null {
+  return fileRow(db, 'SELECT * FROM project_file_manifest WHERE file_path=?', path);
+}
+function sameSnapshot(a: FileManifestSnapshot | null, b: FileManifestSnapshot | null): boolean {
+  return a === null ? b === null : b !== null && a.id === b.id && a.source_revision === b.source_revision
+    && a.file_hash === b.file_hash && a.layout_version === b.layout_version;
+}
+
+/** Deletion is scoped and atomic, including the registered file families; source files are never removed. */
+export function removeIndexedFile(db: Database, path: string, token?: FileProducerToken, ops: FileSourceFamilyOps = legacyFileFamilies,
+  expected?: FileManifestSnapshot | null): number {
+  return fileWrite(db, () => {
+    if (token) assertFileProducer(db, token);
+    if (expected !== undefined && !sameSnapshot(expected, snapshot(db, path))) return 0;
+    const old = fileRow<{ id: number }>(db, 'SELECT id FROM project_file_manifest WHERE file_path=?', path);
+    if (!old) return 0;
+    const ids = fileRows<{ id: number }>(db, 'SELECT id FROM project_files WHERE file_id=?', old.id).map(row => row.id);
+    const clean = ops.remove(db, ids); if (clean.pending) markFileVectorCleanup(db, true);
+    fileRun(db, 'DELETE FROM project_file_manifest WHERE id=?', old.id);
+    return ids.length;
+  });
 }
 
 // ─── Core Processing ──────────────────────────────────────────
@@ -62,135 +154,158 @@ export function processFile(
   authorityPatterns: Record<string, string[]>,
   codeExtensions: string[],
   embeddingProvider: EmbeddingProvider | null,
-): void {
+  options: ProcessFileOptions = {},
+): ProcessFileResult {
+  void embeddingProvider; // CPU source production never dispatches inference inline.
+  const scope = options.scope ?? new FileScope({ file_category_suffixes: categorySuffixes,
+    file_authority_patterns: authorityPatterns, file_index_code_extensions: codeExtensions });
+  let token: FileProducerToken;
+  try { token = options.producer ?? attachFileProducer(db, scope); }
+  catch (error) { if (isSqliteBusy(error)) return result('retry'); if (error instanceof FileSourceStateError && error.code === 'stale_file_producer') return result('stale_policy'); throw error; }
+  const decision = scope.classify(relPath), families = options.familyOps ?? legacyFileFamilies;
+  if (!decision.selected) return result('excluded', 0, 0, removeIndexedFile(db, relPath, token, families));
+  relPath = decision.path;
+  const captured = snapshot(db, relPath);
+  const parser = inferParserType(relPath, codeExtensions);
+  const category = assignFileCategory(relPath, categorySuffixes), authority = assignWriteAuthority(relPath, authorityPatterns);
   const absPath = join(projectPath, relPath);
-
-  // Handle deleted files
-  if (!existsSync(absPath)) {
-    deleteFromManifest(db, relPath);
-    return;
-  }
-
-  // Never read a database-named file or a symlink to one (CP-stm-092 P2): on POSIX the read
-  // would release this process's SQLite locks on a live database.
-  if (isDatabaseNamedTarget(absPath)) {
-    deleteFromManifest(db, relPath);
-    return;
-  }
-
-  const stat = statSync(absPath);
-  const content = readFileSync(absPath, 'utf-8');
-
-  // Upsert manifest (computes hash, assigns category/authority/parser)
-  const manifestId = upsertManifest(db, relPath, content, stat,
-    categorySuffixes, authorityPatterns, codeExtensions);
-
-  // Get current manifest row
-  const manifest = db.prepare(
-    'SELECT id, file_hash, parser_type FROM project_file_manifest WHERE id = ?'
-  ).get(manifestId) as ManifestRow;
-
-  // Get the chunker for this file type
-  const chunker = getChunker(manifest.parser_type);
-
-  // Parse into sections
-  const parsedSections = chunker.parseSections(content);
-  const parsedSectionMap = new Map<string, {
-    hash: string; content: string; lineStart: number;
-    lineEnd: number; heading: string;
-  }>();
-
-  for (const section of parsedSections) {
-    const sHash = computeSectionHash(section.content);
-    parsedSectionMap.set(section.sectionKey, {
-      hash: sHash,
-      content: section.content,
-      lineStart: section.lineStart,
-      lineEnd: section.lineEnd,
-      heading: section.sectionHeading,
-    });
-  }
-
-  // Get stored sections
-  const storedSections = db.prepare(
-    'SELECT DISTINCT section_key, section_hash FROM project_files WHERE file_id = ?'
-  ).all(manifestId) as StoredSection[];
-  const storedMap = new Map<string, string>();
-  for (const s of storedSections) {
-    storedMap.set(s.section_key, s.section_hash);
-  }
-
-  // Begin transaction for atomic section updates
-  const transaction = db.transaction(() => {
-    let totalChunks = 0;
-
-    // Process each parsed section
-    for (const [sectionKey, parsed] of parsedSectionMap) {
-      const storedHash = storedMap.get(sectionKey);
-
-      if (storedHash === parsed.hash) {
-        // Section unchanged — skip re-chunking
-        // But count existing chunks for manifest update
-        const countRow = db.prepare(
-          'SELECT COUNT(*) as cnt FROM project_files WHERE file_id = ? AND section_key = ?'
-        ).get(manifestId, sectionKey) as { cnt: number };
-        totalChunks += countRow.cnt;
-        continue;
+  let observed: { mtimeMs: number; size: number } | undefined, hash: string | undefined;
+  let committing = false;
+  try {
+    const physical = scope.inspect(projectPath, relPath);
+    if (!physical.selected) return result('excluded', 0, 0, removeIndexedFile(db, relPath, token, families));
+    const before = statSync(absPath); observed = before;
+    const certified = captured?.layout_version === FILE_INDEX_LAYOUT_VERSION && captured.scope_generation === token.scope_generation
+      && captured.parser_type === parser && captured.file_category === category && captured.write_authority === authority;
+    if (certified && captured!.index_status === 'indexed' && captured!.file_mtime === before.mtimeMs / 1000 && captured!.file_size === before.size) return result('unchanged');
+    const bytes = (options.readBytes ?? readFileSync)(absPath);
+    const after = statSync(absPath);
+    const stillSafe = scope.inspect(projectPath, relPath);
+    if (!stillSafe.selected || before.size !== after.size || before.mtimeMs !== after.mtimeMs
+      || before.ctimeMs !== after.ctimeMs || before.ino !== after.ino || before.dev !== after.dev) return result('retry');
+    hash = computeFileHash(bytes);
+    const decoded = decodeFileSource(bytes);
+    const chunks: DesiredFileChunk[] = [];
+    if (!(certified && captured!.file_hash === hash && captured!.decode_lossy === Number(decoded.decodeLossy))) {
+      const chunker = getChunker(parser);
+      for (const section of chunker.parseSections(decoded.text, relPath)) {
+        const sectionHash = computeSectionHash(section.content);
+        for (const chunk of chunker.chunkSection(section)) chunks.push({ section_key: section.sectionKey,
+          section_hash: sectionHash, chunk_index: chunk.chunkIndex, chunk_content: chunk.chunkContent,
+          line_start: chunk.lineStart, line_end: chunk.lineEnd, section_heading: section.sectionHeading,
+          source_start_utf16: chunk.sourceStartUtf16!, source_end_utf16: chunk.sourceEndUtf16! });
       }
-
-      // Section changed or new — delete old chunks, insert new
-      db.prepare(
-        'DELETE FROM project_files WHERE file_id = ? AND section_key = ?'
-      ).run(manifestId, sectionKey);
-
-      // Chunk the section
-      const section = {
-        sectionKey,
-        sectionHeading: parsed.heading,
-        content: parsed.content,
-        lineStart: parsed.lineStart,
-        lineEnd: parsed.lineEnd,
-      };
-      const chunks = chunker.chunkSection(section);
-
-      // Insert new chunks
-      const insertStmt = db.prepare(`
-        INSERT INTO project_files
-          (file_id, section_key, section_hash, chunk_index,
-           chunk_content, line_start, line_end, section_heading,
-           embedding_status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')
-      `);
-
+      let end = 0;
       for (const chunk of chunks) {
-        insertStmt.run(
-          manifestId, sectionKey, parsed.hash, chunk.chunkIndex,
-          chunk.chunkContent, chunk.lineStart, chunk.lineEnd,
-          parsed.heading,
-        );
-        totalChunks++;
+        if (chunk.source_start_utf16 !== end || chunk.source_end_utf16 === null || chunk.source_end_utf16 <= end
+          || chunk.source_end_utf16 - end > 2048 || chunk.chunk_content !== decoded.text.slice(end, chunk.source_end_utf16)) throw new Error('CP111_SPAN_CONTRACT');
+        end = chunk.source_end_utf16;
       }
+      if (/\S/.test(decoded.text) && end !== decoded.text.length) throw new Error('CP111_SPAN_CONTRACT');
+      if (/\S/.test(decoded.text) && checkSpans(decoded.text, chunks.map((chunk, index) => ({ index,
+        start: chunk.source_start_utf16!, end: chunk.source_end_utf16! }))) !== null) throw new Error('CP111_SPAN_CONTRACT');
     }
-
-    // Delete orphaned sections (in DB but not in parsed file)
-    for (const [storedKey] of storedMap) {
-      if (!parsedSectionMap.has(storedKey)) {
-        db.prepare(
-          'DELETE FROM project_files WHERE file_id = ? AND section_key = ?'
-        ).run(manifestId, storedKey);
+    options.beforeCommit?.();
+    committing = true;
+    return fileWrite(db, () => {
+      assertFileProducer(db, token);
+      if (!sameSnapshot(captured, snapshot(db, relPath))) return result('retry');
+      if (certified && captured!.file_hash === hash && captured!.decode_lossy === Number(decoded.decodeLossy)) {
+        if (captured!.index_status === 'indexed' && captured!.error_message === null) {
+          // Stat is a cache, not a new source publication. The preimage fence above
+          // still refuses a newer result without inventing revision churn on touch.
+          fileRun(db, 'UPDATE project_file_manifest SET file_mtime=?,file_size=? WHERE id=? AND source_revision=?',
+            after.mtimeMs / 1000, after.size, captured!.id, captured!.source_revision);
+        } else {
+          fileRun(db, `UPDATE project_file_manifest SET file_mtime=?,file_size=?,index_status='indexed',error_message=NULL,
+            source_revision=source_revision+1 WHERE id=? AND source_revision=?`, after.mtimeMs / 1000, after.size, captured!.id, captured!.source_revision);
+        }
+        return result('unchanged');
       }
-    }
-
-    // Update manifest
-    db.prepare(`
-      UPDATE project_file_manifest
-      SET chunk_count = ?, index_status = 'indexed',
-          last_indexed_at = datetime('now'), error_message = NULL
-      WHERE id = ?
-    `).run(totalChunks, manifestId);
-  });
-
-  transaction();
+      const id = captured?.id ?? Number(fileRun(db, `INSERT INTO project_file_manifest
+        (file_path,file_hash,file_mtime,file_size,parser_type,file_category,write_authority) VALUES(?,'',0,0,?,?,?)`, relPath, parser, category, authority).lastInsertRowid);
+      const old = fileRows<StoredFileChunk>(db, 'SELECT * FROM project_files WHERE file_id=? ORDER BY id', id);
+      const used = new Set<number>(), exact = new Map<string, Map<string, { rows: StoredFileChunk[]; next: number }>>();
+      const preferred = new Map<string, StoredFileChunk>();
+      const key = (chunk: Pick<StoredFileChunk, 'section_key' | 'chunk_index' | 'chunk_content'>) => JSON.stringify([chunk.section_key, chunk.chunk_index, computeSectionHash(chunk.chunk_content)]);
+      for (const item of old) {
+        const digest = computeSectionHash(item.chunk_content); let texts = exact.get(digest);
+        if (!texts) exact.set(digest, texts = new Map());
+        let bucket = texts.get(item.chunk_content); if (!bucket) texts.set(item.chunk_content, bucket = { rows: [], next: 0 });
+        bucket.rows.push(item); preferred.set(key(item), item);
+      }
+      const matched = chunks.map(chunk => {
+        let item = preferred.get(key(chunk));
+        if (!item || used.has(item.id) || item.chunk_content !== chunk.chunk_content) {
+          const bucket = exact.get(computeSectionHash(chunk.chunk_content))?.get(chunk.chunk_content);
+          while (bucket && bucket.next < bucket.rows.length && used.has(bucket.rows[bucket.next]!.id)) bucket.next++;
+          item = bucket?.rows[bucket.next++];
+        }
+        if (item) used.add(item.id);
+        return item;
+      });
+      const removed = old.filter(item => !used.has(item.id));
+      const clean = families.remove(db, removed.map(item => item.id)); if (clean.pending) markFileVectorCleanup(db, true);
+      for (const item of removed) fileRun(db, 'DELETE FROM project_files WHERE id=?', item.id);
+      let temporary = old.reduce((min, item) => Math.min(min, item.chunk_index), 0) - 1;
+      for (let i = 0; i < matched.length; i++) {
+        const item = matched[i], desired = chunks[i]!;
+        if (item && (item.section_key !== desired.section_key || item.chunk_index !== desired.chunk_index)) {
+          fileRun(db, 'UPDATE project_files SET chunk_index=? WHERE id=?', temporary--, item.id);
+          item.chunk_index = temporary + 1;
+        }
+      }
+      const fields = ['section_key', 'section_hash', 'chunk_index', 'line_start', 'line_end', 'section_heading', 'source_start_utf16', 'source_end_utf16'] as const;
+      let inserted = 0;
+      for (let i = 0; i < chunks.length; i++) {
+        const desired = chunks[i]!, item = matched[i];
+        if (!item) {
+          fileRun(db, `INSERT INTO project_files(file_id,section_key,section_hash,chunk_index,chunk_content,line_start,line_end,
+            section_heading,source_start_utf16,source_end_utf16,embedding_status) VALUES(?,?,?,?,?,?,?,?,?,?,'pending')`,
+          id, desired.section_key, desired.section_hash, desired.chunk_index, desired.chunk_content,
+          desired.line_start, desired.line_end, desired.section_heading, desired.source_start_utf16, desired.source_end_utf16);
+          inserted++;
+        } else {
+          const changed = fields.filter(field => item[field] !== desired[field]);
+          if (changed.length) fileRun(db, `UPDATE project_files SET ${changed.map(field => `${field}=?`).join(',')} WHERE id=?`,
+            ...changed.map(field => desired[field]), item.id);
+        }
+      }
+      const publication = fileRow<{ id: number }>(db, `UPDATE project_file_manifest SET file_hash=?,file_mtime=?,file_size=?,parser_type=?,
+        file_category=?,write_authority=?,chunk_count=?,layout_version=?,scope_generation=?,decode_lossy=?,
+        source_revision=source_revision+1,index_status='indexed',last_indexed_at=datetime('now'),error_message=NULL
+        WHERE id=? AND source_revision=? RETURNING id`, hash!, after.mtimeMs / 1000, after.size, parser, category, authority, chunks.length,
+        FILE_INDEX_LAYOUT_VERSION, token.scope_generation, Number(decoded.decodeLossy), id, captured?.source_revision ?? 0);
+      // Bun's run().changes includes trigger-side writes here (observed 5 for one
+      // matched manifest); RETURNING establishes this row's CAS, not that proxy.
+      if (!publication) throw new Error('CP111_SOURCE_CAS');
+      return result('indexed', inserted, used.size, removed.length);
+    });
+  } catch (error) {
+    if (isSqliteBusy(error) || (error instanceof Error && error.message === 'CP111_SOURCE_CAS')) return result('retry');
+    options.onError?.(error);
+    if (error instanceof FileSourceStateError) return result('stale_policy');
+    const code = error instanceof FileSourceDecodeError ? error.code : String((error as { code?: string }).code ?? 'processing_error');
+    if (code === 'ENOENT' || code === 'ENOTDIR') return result('deleted', 0, 0, removeIndexedFile(db, relPath, token, families, captured));
+    const kind = error instanceof FileSourceDecodeError ? 'decode'
+      : ['EACCES', 'EPERM', 'EBUSY', 'ETXTBSY', 'EIO', 'EMFILE', 'ENFILE', 'ENAMETOOLONG'].includes(code) ? 'access'
+      : committing ? 'integrity' : 'processing';
+    try { fileWrite(db, () => {
+      assertFileProducer(db, token); if (!sameSnapshot(captured, snapshot(db, relPath))) return;
+      const revision = (captured?.source_revision ?? 0) + 1;
+      const failure = JSON.stringify({ v: 1, kind, code,
+        policy: token.policy_fingerprint, revision, stat: observed ? [observed.mtimeMs, observed.size] : null, hash: hash ?? null });
+      if (captured) fileRun(db, `UPDATE project_file_manifest SET index_status='error',error_message=?,source_revision=?,
+        file_category=?,write_authority=?,scope_generation=?,parser_type=?,layout_version=? WHERE id=? AND source_revision=?`,
+        failure, revision, category, authority, token.scope_generation, parser,
+        captured.parser_type === parser ? captured.layout_version : 0, captured.id, captured.source_revision);
+      else fileRun(db, `INSERT INTO project_file_manifest(file_path,file_hash,file_mtime,file_size,parser_type,file_category,
+        write_authority,index_status,error_message,source_revision,scope_generation) VALUES(?,'',0,0,?,?,?,'error',?,?,?)`,
+        relPath, parser, category, authority, failure, revision, token.scope_generation);
+    }); } catch (publicationError) { if (isSqliteBusy(publicationError)) return result('retry'); throw publicationError; }
+    if (kind === 'integrity') failFileSourceRun(db, token, 'source_write_or_schema_error');
+    return result('error');
+  }
 }
 
 /**
@@ -211,6 +326,8 @@ export async function backfillFileEmbeddings(
   options: { signal?: AbortSignal } = {},
 ): Promise<number> {
   if (options.signal?.aborted) return 0;
+  const source = fileSourceState(db, { verifySpans: false });
+  if (source.state !== 'ready' || !source.schema_available) return 0;
   const batchSize = Math.min(maxBatch, EMBEDDING_MAX_BATCH_SIZE);
   const admission = canStoreInto(db, 'vec_project_files', embeddingProvider.embeddingMode ?? 'gpu');
   if (!admission.allowed) {
@@ -224,12 +341,13 @@ export async function backfillFileEmbeddings(
     UPDATE project_files SET embedding_status = 'in_progress'
     WHERE id IN (
       SELECT id FROM project_files
-      WHERE embedding_status = 'pending'
+      WHERE embedding_status = 'pending' AND ${FILE_VALID_SPAN_SQL}
+        AND file_id IN (SELECT id FROM project_file_manifest WHERE layout_version=${FILE_INDEX_LAYOUT_VERSION} AND scope_generation=?)
       ORDER BY length(chunk_content) ASC, id ASC
       LIMIT ?
     )
     RETURNING id, chunk_content
-  `).all(batchSize) as Array<{ id: number; chunk_content: string }>;
+  `).all(source.scope_generation, batchSize) as Array<{ id: number; chunk_content: string }>;
 
   if (claimed.length === 0) return 0;
 
@@ -239,16 +357,15 @@ export async function backfillFileEmbeddings(
   const texts = claimed.map(row => row.chunk_content);
   // Per-item producing attribution is index-aligned with vectors, including when a batch
   // spans calls. Never replace it with mutable provider state observed after the await.
-  const { vectors: embeddings, attributions } = await embedDocumentBatchAttributed(embeddingProvider, texts);
+  // CP-stm-111 v0.5.1: over-long inputs refused before inference; a model failure is retried item by item.
+  const { vectors: embeddings, attributions, refused, serviceFailure } =
+    await embedDrainBatch(embeddingProvider, texts, { signal: options.signal });
   // Disposal owns the connection now. Intentionally defer claims to the next startup reset.
   if (options.signal?.aborted) return 0;
 
-  // Detect batch-level failure vs per-item failure.
-  // Pipeline either succeeds for all or fails for all — allFailed means transient error.
-  const allFailed = embeddings.every(e => e === null);
-
-  if (allFailed) {
-    // Transient batch failure (timeout, pipeline unavailable, circuit breaker) —
+  // A service failure after item-by-item vectors or refusals writes those below; the rest return to pending.
+  if (serviceFailure && !refused.some(Boolean) && embeddings.every(vector => vector === null)) {
+    // Service condition (timeout, unavailable, circuit breaker): CP-106 recovery —
     // reset to 'pending' so next cycle auto-retries.
     db.transaction(() => {
       for (const row of claimed) {
@@ -286,11 +403,13 @@ export async function backfillFileEmbeddings(
         else if (stored.reason !== 'source_changed' && stored.reason !== 'row_gone') {
           db.prepare("UPDATE project_files SET embedding_status = 'pending' WHERE id = ?").run(row.id);
         }
+      } else if (refused[i]) {
+        // Refused before inference: unembeddable until its text changes; still found by words.
+        db.prepare("UPDATE project_files SET embedding_status = 'failed' WHERE id = ?").run(row.id);
+        markUnembeddable(db, 'vec_project_files', row.id, refused[i]!);
       } else {
-        // Per-item failure — provider-confirmed null (deterministic); mark as failed.
-        db.prepare(
-          "UPDATE project_files SET embedding_status = 'failed' WHERE id = ?"
-        ).run(row.id);
+        // No vector and no confirmed cause (CP-106 recovery): back to the pool, never marked.
+        db.prepare("UPDATE project_files SET embedding_status = 'pending' WHERE id = ?").run(row.id);
       }
     }
   });

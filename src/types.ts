@@ -462,11 +462,20 @@ export interface ReportedEmbedding {
   readonly attribution?: EmbeddingAttribution | null;
 }
 
+/**
+ * CP-stm-111 v0.5.1: why a call produced no vector, when the provider can tell. `model`: a live, ready model
+ * produced none (broker `model_unavailable`), which one input can cause. `service`: the service was absent,
+ * starting, full, timed out, failed or refused the request: CP-106's recovery owns it. Absent: not classified.
+ */
+export type EmbeddingFailureClass = 'model' | 'service';
+
 /** A batch as the provider reports it — `bindings` is expected to match `vectors` in length. */
 export interface ReportedEmbeddings {
   readonly vectors: readonly (Float32Array | null)[];
   readonly bindings: readonly (string | null)[];
   readonly attributions?: readonly (EmbeddingAttribution | null)[];
+  /** Set only when every vector is null. */
+  readonly failureClass?: EmbeddingFailureClass;
 }
 
 /**
@@ -489,6 +498,8 @@ export interface AttributedEmbeddings {
   readonly vectors: readonly (Float32Array | null)[];
   readonly bindings: readonly (ExecutionBinding | null)[];
   readonly attributions?: readonly (EmbeddingAttribution | null)[];
+  /** See {@link ReportedEmbeddings.failureClass}. */
+  readonly failureClass?: EmbeddingFailureClass;
 }
 
 // ─── Scoring Interfaces (§6.2, §7.4) ─────────────────────────
@@ -2026,11 +2037,17 @@ export interface FileManifestEntry {
 
 /** A parsed section before chunking — output from parseSections() */
 export interface FileSection {
-  sectionKey: string;        // Stable identifier (heading text, declaration name, '__paragraph_N')
-  sectionHeading: string;    // Human-readable heading
-  content: string;           // Raw section content
+  sectionKey: string;        // Tagged key kind:SHA-256(full label):occurrence (CP-stm-111 3.1); hand-built legacy fixtures may hold a literal
+  sectionHeading: string;    // Bounded label: at most 512 UTF-16 units, surrogate-safe
+  content: string;           // Exact slice [sourceStartUtf16, sourceEndUtf16) of the decoded source text
   lineStart: number;
   lineEnd: number;
+  /** Half-open interval into the decoded text, in UTF-16 units. Parser output always carries it; hand-built legacy fixtures may omit it. */
+  sourceStartUtf16?: number;
+  sourceEndUtf16?: number;
+  /** Length in UTF-16 units of the full label before bounding, and whether sectionHeading is a truncation of it. */
+  labelFullLength?: number;
+  labelTruncated?: boolean;
 }
 
 /** A file chunk — one row in project_files (§3.22) */
@@ -2048,6 +2065,16 @@ export interface FileChunk {
   last_indexed_at: string;
 }
 
+/**
+ * CP-stm-111 §6.1: why a returned file_search row may differ from the file as it is now. A row carries `index_state`
+ * only when one applies; the file-search read path decides which, this type only names the closed set.
+ */
+export type FileSearchIndexState = 'source_changed' | 'source_error' | 'source_unverified';
+
+export const FILE_SEARCH_INDEX_STATES: readonly FileSearchIndexState[] = [
+  'source_changed', 'source_error', 'source_unverified',
+] as const;
+
 /** file_search result item (§5.9) */
 export interface FileSearchResult {
   project_id: string;
@@ -2055,17 +2082,55 @@ export interface FileSearchResult {
   section_heading: string | null;
   line_start: number | null;
   line_end: number | null;
+  /**
+   * CP-stm-111 §3.3: the half-open interval [start, end) of chunk_content in the decoded source text, in UTF-16 units.
+   * Both set on a rebuilt-layout row, both null on a legacy row; optional so constructions that predate them stay valid.
+   * Several chunks on one long line share a line range and differ here.
+   */
+  source_start_utf16?: number | null;
+  source_end_utf16?: number | null;
   chunk_content: string;
   file_category: FileCategory;
   write_authority: WriteAuthority;
   score: number;
   match_type: 'keyword' | 'semantic' | 'hybrid';
+  /** CP-stm-111 §6.1: present only when the partition this row came from may no longer match the file on disk. */
+  index_state?: FileSearchIndexState;
+  /** CP-stm-111 §3.1: present (true) only when the file's bytes were not valid UTF-8 and were indexed with replacement characters. */
+  decode_lossy?: true;
+  /** CP-stm-111 §6.1: present (true) only on a row from the legacy layout: scope rules not applied, line range approximate, meaning may cover only a long chunk's first 2,048 units. */
+  legacy_layout?: true;
+}
+
+/** CP-stm-111 §5.2/§6.1: the phase of the file index a file_search ran against; `legacy_layout` is an index not yet rebuilt. */
+export type FileIndexPhase = 'pending' | 'reconciling' | 'ready' | 'error' | 'legacy_layout';
+
+/**
+ * CP-stm-111 §6.1: the `file_index` member of a file_search output, how complete the file index was when the search
+ * ran. The file-search read path fills it and owns its shape, so it may add members; the presenters relay it unchanged.
+ */
+export interface FileIndexQualification {
+  phase: FileIndexPhase;
+  /** True when the index is on the legacy layout; its rows carry `legacy_layout` too. */
+  legacy_layout?: true;
+  /** True when selected files are not all covered yet. */
+  incomplete_source?: true;
+  /** Selected files with a recorded source exception; null when not known. */
+  exception_files: number | null;
+  /** Folders that could not be enumerated: files under them are neither indexed nor known to be absent. */
+  unresolved_scopes: number;
+  /** The producer's own text about this qualification. */
+  note?: string;
+  /** Members the producer adds later. */
+  [member: string]: unknown;
 }
 
 /** file_search output (§5.9) */
 export interface FileSearchOutput {
   meaning_skipped?: MeaningSkipped;
   sources?: FileSearchSources;
+  /** CP-stm-111 §6.1: how complete the file index was for this search (legacy layout, rebuild phase, uncovered files). */
+  file_index?: FileIndexQualification;
   results: FileSearchResult[];
   total_matches: number;
   truncated: boolean;
@@ -2100,13 +2165,16 @@ export interface DirtyFileEntry {
 /** FileChunker interface — implemented per parser type */
 export interface FileChunker {
   parserType: ParserType;
-  /** Parse file content into stable sections */
-  parseSections(content: string): FileSection[];
-  /** Chunk a section into embedding-sized pieces */
-  chunkSection(section: FileSection, targetTokens?: number): Array<{
+  /** Parse decoded file text into exact, adjacent source sections; filename (optional) supplies the basename label fallback */
+  parseSections(content: string, filename?: string): FileSection[];
+  /** Split a section into exact, adjacent pieces of at most 2,048 UTF-16 units (the embedding input bound) */
+  chunkSection(section: FileSection): Array<{
     chunkContent: string;
     lineStart: number;
     lineEnd: number;
     chunkIndex: number;
+    /** Absolute half-open interval into the decoded text; present when the section carries sourceStartUtf16. */
+    sourceStartUtf16?: number;
+    sourceEndUtf16?: number;
   }>;
 }

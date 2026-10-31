@@ -627,6 +627,8 @@ export interface CallAttribution {
   binding: BindingId | null;
   attribution: EmbeddingAttribution | null;
   miss?: QueryEmbeddingMiss;
+  /** CP-stm-111 v0.5.1: the §4.6 reason of a written request that failed; unset if none was answered. */
+  failure?: FailureReason | 'unreachable';
 }
 
 export function newCallAttribution(): CallAttribution { return { binding: null, attribution: null }; }
@@ -1173,6 +1175,7 @@ export class BrokerClient {
     this.emitOnce(call, arrival.kind === 'error' ? arrival.reason : 'unreachable');
     if (attribution) attribution.miss = arrival.kind === 'error' && arrival.reason === 'timeout' ? 'timeout'
       : arrival.kind === 'error' && arrival.reason === 'queue_full' ? 'queue_full' : 'refused';
+    if (attribution) attribution.failure = arrival.kind === 'error' ? arrival.reason : 'unreachable';
     return allNull();
   }
 

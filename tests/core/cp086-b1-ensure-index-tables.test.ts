@@ -179,7 +179,8 @@ describe('CP-stm-086 B1 — ensureIndexTables', () => {
     applySchema(fresh);
     installProvenanceTriggers(fresh);
     const autoincrement = ['session_message_embeddings', 'project_files'];
-    const normalized = indexObjects(db).map(o => autoincrement.includes(o.name) && o.type === 'table'
+    // CP-stm-111 gave CORE_DDL's project_files the AUTOINCREMENT key itself; only the session table differs from fresh.
+    const normalized = indexObjects(db).map(o => o.name === 'session_message_embeddings' && o.type === 'table'
       ? { ...o, sql: o.sql!.replace('INTEGER PRIMARY KEY AUTOINCREMENT,', 'INTEGER PRIMARY KEY,') } : o);
     expect(normalized).toEqual(indexObjects(fresh));
     fresh.close();

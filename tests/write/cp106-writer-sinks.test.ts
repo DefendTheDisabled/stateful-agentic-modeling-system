@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
-import { GPU_ATTR, CPU_ATTR, WriterProvider, writerDb, seedState, seedFile, seedSession,
+import { GPU_ATTR, CPU_ATTR, WriterProvider, writerDb, seedState, seedFile, seedReadyFile, seedReadyFiles, seedSession,
   status, provenance, rawVector, plant, refuseProvenance, unit } from '../fixtures/cp106-writer-fixture.js';
 import { storeVector, getEligibleVector, inputFingerprint, spaceFromAttribution, type VectorTable } from '../../src/embedding/vector-space.js';
 import { createSliceController } from '../../src/session/background-slice.js';
@@ -50,7 +50,8 @@ async function scalar(sink: ScalarSink, db: Database, provider: WriterProvider) 
 const drainSinks = [
   { name: 'state drain', table: 'vec_state_entries' as const, seed: (db: Database, text: string) => seedState(db, text).id,
     run: (db: Database, p: WriterProvider) => backfillStateEntryEmbeddings(db, p, 16) },
-  { name: 'file drain', table: 'vec_project_files' as const, seed: seedFile,
+  // CP-stm-111: the file drain claims only chunks of a READY source; a SQL-seeded row is never claimed.
+  { name: 'file drain', table: 'vec_project_files' as const, seed: seedReadyFile,
     run: (db: Database, p: WriterProvider) => backfillFileEmbeddings(db, p, 16) },
   { name: 'shared session sink', table: 'vec_session_messages' as const, seed: seedSession,
     run: (db: Database, p: WriterProvider) => embedPendingChunks(db, p, 16) },
@@ -152,11 +153,9 @@ describe('G-STORE: all three batch sinks', () => {
     });
     test(`${sink.name}: a post-INSERT refusal rolls back only that vector and preserves a successful sibling`, async () => {
       const db = fresh(), p = new WriterProvider();
-      const bad = sink.seed(db, 'bad row');
-      const good = sink.table === 'vec_project_files'
-        ? db.query<{ id: number }, []>(`INSERT INTO project_files (file_id,section_key,section_hash,chunk_index,chunk_content)
-            SELECT file_id,'two','h',1,'good row' FROM project_files LIMIT 1 RETURNING id`).get()!.id
-        : sink.table === 'vec_session_messages' ? seedSession(db, 'good row', 1) : seedState(db, 'good row').id;
+      // CP-stm-111: both file chunks come from one READY source; a SQL-written sibling would withhold its readiness.
+      const [bad, good] = sink.table === 'vec_project_files' ? seedReadyFiles(db, ['bad row', 'good row'])
+        : [sink.seed(db, 'bad row'), sink.table === 'vec_session_messages' ? seedSession(db, 'good row', 1) : seedState(db, 'good row').id];
       refuseProvenance(db, sink.table, bad);
       expect(await sink.run(db, p)).toBe(1);
       expect(status(db, sink.table, bad)).toBe('pending');
@@ -294,11 +293,10 @@ test('U3 M2: batched merge resolves eligibility once and preserves caller-ordere
 test('state/file stale or retired claims do not overwrite a newer writer; unaffected sibling still gets provenance', async () => {
   for (const sink of drainSinks.slice(0, 2)) {
     for (const gone of [false, true]) {
-      const db = fresh(), bad = sink.seed(db, 'old text'), p = new WriterProvider();
-      const good = sink.table === 'vec_project_files'
-        ? db.query<{ id: number }, []>(`INSERT INTO project_files (file_id,section_key,section_hash,chunk_index,chunk_content)
-            SELECT file_id,'other','h',1,'good text' FROM project_files LIMIT 1 RETURNING id`).get()!.id
-        : seedState(db, 'good text').id;
+      const db = fresh(), p = new WriterProvider();
+      // CP-stm-111: both file chunks come from one READY source; a SQL-written sibling would withhold its readiness.
+      const [bad, good] = sink.table === 'vec_project_files' ? seedReadyFiles(db, ['old text', 'good text'])
+        : [sink.seed(db, 'old text'), seedState(db, 'good text').id];
       p.beforeReturn = () => {
         if (sink.table === 'vec_state_entries') {
           if (gone) db.query("UPDATE state_entries SET invalid_at=datetime('now') WHERE id=?").run(bad);

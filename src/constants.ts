@@ -800,6 +800,23 @@ export const DEFAULT_FILE_EXCLUDE_PATTERNS = [
 /** Default code file extensions — empty by default, code is opt-in (§3.22) */
 export const DEFAULT_FILE_INDEX_CODE_EXTENSIONS: string[] = [];
 
+/** CP-stm-111: model-free file recipe, separate from state-entry chunker versions. */
+export const FILE_INDEX_LAYOUT_VERSION = 2;
+export const FILE_INDEX_RECIPE = 'utf8-utf16bom-lossy-v1/sections-greedy-tail2-v1/label512-v1';
+
+/** Reversible retrieval scope, not deletion/retention or Gitignore policy. */
+export const DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS = [
+  '**/raw/**', '**/logs/**', '**/run-output/**', '**/captures/**',
+  '**/screenshots/**', '**/tmp/**', '**/temp/**', '**/.cache/**',
+  '**/dist/**', '**/build/**', '**/coverage/**', '**/tui-captures/**',
+  '**/{stdout,stderr,test-output,suite-output,run-output}.txt',
+  '**/{stdout,stderr,test-output,suite-output,run-output}[-_.]*.txt',
+  '**/*[-_.]{stdout,stderr,test-output,suite-output,run-output}.txt',
+  '**/*[-_.]{stdout,stderr,test-output,suite-output,run-output}[-_.]*.txt',
+  '**/{evidence,oc-migrations}/**/runs/**/*.txt',
+];
+export const DEFAULT_FILE_SCOPE_ALLOW_PATTERNS: string[] = [];
+
 /** Default file category suffix mappings (§2.4, §3.22).
  *  ⚠ Maps suffixes to PREDEFINED categories only — does NOT create new ones.
  *  ⚠ The 5 file_category values are fixed by DDL CHECK constraint (Decision 70). */

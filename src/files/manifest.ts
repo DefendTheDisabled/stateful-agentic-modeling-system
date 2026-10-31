@@ -27,6 +27,7 @@ import {
   DEFAULT_FILE_AUTHORITY_PATTERNS,
   EXTENSION_PARSER_MAP,
 } from '../constants.js';
+import { FileScope } from './scope.js';
 
 // ─── Hashing ──────────────────────────────────────────────────
 
@@ -175,8 +176,10 @@ export function scanFilesystem(
 
   // 1. Collect all candidate files from filesystem
   const filesOnDisk = new Set<string>();
+  const scope = new FileScope({ file_include_patterns: includePatterns, file_exclude_patterns: excludePatterns,
+    file_index_code_extensions: codeExtensions });
   walkDirectory(projectPath, projectPath, includePatterns, excludePatterns,
-    codeExtensions, filesOnDisk);
+    codeExtensions, filesOnDisk, scope);
 
   // 2. Compare against manifest
   const manifestRows = db.prepare(
@@ -209,7 +212,7 @@ export function scanFilesystem(
 
     // Slow-path: compute hash to confirm change. Never read a database-named target
     // (CP-stm-092 P2); dropping it from the on-disk set lets step 4 purge its manifest row.
-    if (isDatabaseNamedTarget(absPath)) {
+    if (!scope.inspect(projectPath, relPath).selected) {
       filesOnDisk.delete(relPath);
       continue;
     }
@@ -244,6 +247,7 @@ function walkDirectory(
   excludePatterns: string[],
   codeExtensions: string[],
   result: Set<string>,
+  scope: FileScope,
 ): void {
   let dirEntries: any[];
   try {
@@ -258,11 +262,11 @@ function walkDirectory(
 
     if (entry.isDirectory()) {
       // Skip excluded directories
-      if (matchesAny(relPath + '/', excludePatterns)) continue;
+      if (!scope.classify(relPath, true).selected) continue;
       walkDirectory(baseDir, fullPath, includePatterns, excludePatterns,
-        codeExtensions, result);
+        codeExtensions, result, scope);
     } else if (entry.isFile()) {
-      if (isIndexCandidateFile(relPath, name, includePatterns, excludePatterns, codeExtensions)) {
+      if (scope.classify(relPath).selected) {
         result.add(relPath);
       }
     }
@@ -301,14 +305,16 @@ export function listDirectoryCandidates(
   includePatterns: string[],
   excludePatterns: string[],
   codeExtensions: string[],
+  scope = new FileScope({ file_include_patterns: includePatterns, file_exclude_patterns: excludePatterns, file_index_code_extensions: codeExtensions }),
 ): string[] {
+  if (relDir !== '' && !scope.inspect(projectPath, relDir, true).selected) return [];
   const entries = readdirSync(relDir === '' ? projectPath : join(projectPath, relDir), { withFileTypes: true });
   const candidates: string[] = [];
   for (const entry of entries) {
     if (!entry.isFile()) continue;
     const name = String(entry.name);
     const relPath = relDir === '' ? name : `${relDir}/${name}`;
-    if (isIndexCandidateFile(relPath, name, includePatterns, excludePatterns, codeExtensions)) candidates.push(relPath);
+    if (scope.classify(relPath).selected) candidates.push(relPath);
   }
   return candidates;
 }

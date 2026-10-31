@@ -833,6 +833,8 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
         // File config resolved from sams.json (§2.4)
         file_include_patterns: resolvedConfig.file_include_patterns,
         file_exclude_patterns: resolvedConfig.file_exclude_patterns,
+        file_scope_exclude_patterns: resolvedConfig.file_scope_exclude_patterns,
+        file_scope_allow_patterns: resolvedConfig.file_scope_allow_patterns,
         file_category_suffixes: resolvedConfig.file_category_suffixes,
         file_authority_patterns: resolvedConfig.file_authority_patterns,
         file_index_code_extensions: resolvedConfig.file_index_code_extensions,

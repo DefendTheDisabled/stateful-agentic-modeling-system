@@ -67,7 +67,8 @@ function sourceSnapshot(db: Database): string {
 describe('CP-stm-106 G-MIG and G-TRIG', () => {
   test('whole fresh manifest installs all five tables and nine definition-bound triggers', () => {
     const db = fresh();
-    expect(getMigrationManifest().at(-1)).toEqual({ version: slot, name: 'cp106_vector_provenance' });
+    // CP-111 composes 19 after this slot (ISC 12723); the slot's own identity is what this gate binds.
+    expect(getMigrationManifest().find(m => m.version === slot)).toEqual({ version: slot, name: 'cp106_vector_provenance' });
     expect(tables.every(table => has(db, table))).toBe(true);
     const triggers = db.query<{ name: string; sql: string }, []>("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND name LIKE 'vp_%'").all();
     expect(triggers).toHaveLength(9);

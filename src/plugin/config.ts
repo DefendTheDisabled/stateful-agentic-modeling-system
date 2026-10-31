@@ -27,6 +27,8 @@ import {
   DEFAULT_CRITICAL_MONITOR_ENABLED,
   DEFAULT_FILE_INCLUDE_PATTERNS,
   DEFAULT_FILE_EXCLUDE_PATTERNS,
+  DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS,
+  DEFAULT_FILE_SCOPE_ALLOW_PATTERNS,
   DEFAULT_FILE_CATEGORY_SUFFIXES,
   DEFAULT_FILE_AUTHORITY_PATTERNS,
   DEFAULT_FILE_INDEX_CODE_EXTENSIONS,
@@ -91,8 +93,22 @@ export interface SamsConfig {
   activation_notification_budget: number;
   /** File include patterns (default: ['**\/*.md', '**\/*.txt']) */
   file_include_patterns: string[];
-  /** File exclude patterns */
+  /** File exclude patterns: hard exclusions. Every layer's list is added to the built-in set, never removed from it. */
   file_exclude_patterns: string[];
+  /**
+   * CP-stm-111 §2.3: soft retrieval-scope exclusions, tested after file_include_patterns and file_index_code_extensions.
+   * Every layer's list is added to the built-in DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS (defaults, then global, custom, project;
+   * duplicates dropped); a layer cannot remove an entry. They do not delete source files and never override the hard
+   * exclusions above; file_scope_allow_patterns opts matching paths back in.
+   */
+  file_scope_exclude_patterns: string[];
+  /**
+   * CP-stm-111 §2.3: exceptions to file_scope_exclude_patterns only. A layer that supplies an array replaces the list it
+   * inherits, an empty array included (that is how a later layer clears allows an earlier layer set). `['**']` disables
+   * every soft exclusion. An allow pattern neither selects a file that file_include_patterns/file_index_code_extensions
+   * do not, nor bypasses file_exclude_patterns or the secret and database name refusals.
+   */
+  file_scope_allow_patterns: string[];
   /** File category suffix mappings */
   file_category_suffixes: Record<string, string>;
   /** File authority patterns */
@@ -193,6 +209,8 @@ const CONFIG_DEFAULTS: SamsConfig = {
   activation_notification_budget: ACTIVATION_NOTIFICATION_TOKEN_BUDGET,
   file_include_patterns: [...DEFAULT_FILE_INCLUDE_PATTERNS],
   file_exclude_patterns: [...DEFAULT_FILE_EXCLUDE_PATTERNS],
+  file_scope_exclude_patterns: [...DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS],
+  file_scope_allow_patterns: [...DEFAULT_FILE_SCOPE_ALLOW_PATTERNS],
   file_category_suffixes: { ...DEFAULT_FILE_CATEGORY_SUFFIXES },
   file_authority_patterns: { ...DEFAULT_FILE_AUTHORITY_PATTERNS },
   file_index_code_extensions: [...DEFAULT_FILE_INDEX_CODE_EXTENSIONS],
@@ -261,6 +279,11 @@ const DEFAULT_SAMS_JSON = {
   // A non-empty array fully REPLACES the default set.
   sams_excluded_agents: [] as string[],
   injection_max_tokens: 25000,
+  // CP-stm-111: file_scope_exclude_patterns and file_scope_allow_patterns are deliberately not listed.
+  // backfillConfigDefaults writes missing keys into the global file and the OPENCODE_CONFIG_DIR file, and an
+  // allow list REPLACES what an earlier layer set (mergeAllowPatterns, `[]` included): a backfilled `[]` in the
+  // later file would clear allows the earlier one holds. A listed copy of the soft defaults could not be retired
+  // by a later code change, because the exclude set is a union.
   // CP-063: embedding broker. Listed here — not only in CONFIG_DEFAULTS — so
   // backfillConfigDefaults surfaces them in EXISTING sams.json files, exactly as
   // CP-027's backup keys were: a knob nobody can see is a knob nobody can turn.
@@ -362,12 +385,14 @@ function mergeStringArray(base: string[], override: unknown): string[] {
 }
 
 /**
- * Additive merge for the exclude safety-set (CP-049, DD-1).
- * Unlike mergeStringArray (REPLACE), this UNIONS the override onto the base so
- * built-in DEFAULT_FILE_EXCLUDE_PATTERNS always apply. Because applyOverrides is
- * called per layer (defaults → global → custom → project) with the accumulated
- * config as base, a union here accumulates exclusions across all layers.
+ * Additive merge for the exclude safety-set (CP-049, DD-1) and, since CP-stm-111 §2.3, the soft
+ * file_scope_exclude_patterns set.
+ * Unlike mergeStringArray (REPLACE), this UNIONS the override onto the base, so the built-in
+ * defaults (DEFAULT_FILE_EXCLUDE_PATTERNS, DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS) stay in the resolved
+ * list. Because applyOverrides is called per layer (defaults → global → custom → project) with the
+ * accumulated config as base, a union here accumulates exclusions across all layers.
  * De-duplicates; preserves order (defaults first, then added patterns).
+ * An empty or non-array override leaves the base unchanged.
  */
 function mergeExcludePatterns(base: string[], override: unknown): string[] {
   if (Array.isArray(override)) {
@@ -375,6 +400,20 @@ function mergeExcludePatterns(base: string[], override: unknown): string[] {
     if (filtered.length > 0) return [...new Set([...base, ...filtered])];
   }
   return base;
+}
+
+/**
+ * REPLACE merge for file_scope_allow_patterns (CP-stm-111 §2.3).
+ * Unlike mergeStringArray, an explicit empty array replaces the base: it is how a later layer clears allow
+ * patterns an earlier layer set. A value that is not an array, or a non-empty array without a single string
+ * member, is malformed and keeps the base, as every other merger here does. Non-string members of an
+ * otherwise valid array are dropped. Order is preserved.
+ */
+function mergeAllowPatterns(base: string[], override: unknown): string[] {
+  if (!Array.isArray(override)) return base;
+  if (override.length === 0) return [];
+  const strings = override.filter((v): v is string => typeof v === 'string');
+  return strings.length > 0 ? strings : base;
 }
 
 /**
@@ -526,6 +565,8 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     activation_notification_budget: mergeNumber(config.activation_notification_budget, overrides.activation_notification_budget, 100, 5000),
     file_include_patterns: mergeStringArray(config.file_include_patterns, overrides.file_include_patterns),
     file_exclude_patterns: mergeExcludePatterns(config.file_exclude_patterns, overrides.file_exclude_patterns),
+    file_scope_exclude_patterns: mergeExcludePatterns(config.file_scope_exclude_patterns, overrides.file_scope_exclude_patterns),
+    file_scope_allow_patterns: mergeAllowPatterns(config.file_scope_allow_patterns, overrides.file_scope_allow_patterns),
     file_category_suffixes: mergeStringRecord(config.file_category_suffixes, overrides.file_category_suffixes),
     file_authority_patterns: mergeStringArrayRecord(config.file_authority_patterns, overrides.file_authority_patterns),
     file_index_code_extensions: mergeStringArray(config.file_index_code_extensions, overrides.file_index_code_extensions),

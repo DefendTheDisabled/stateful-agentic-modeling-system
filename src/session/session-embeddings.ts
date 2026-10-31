@@ -29,7 +29,7 @@ import {
   EMBEDDING_BATCH_SIZE,
   EMBEDDING_MAX_BATCH_SIZE,
 } from '../constants.js';
-import { embedDocumentBatchAttributed } from '../write/embedding.js';
+import { embedDrainBatch, markUnembeddable, type InputRefusal } from '../embedding/drain-batch.js';
 import { canStoreInto, storeVector, type VectorAttribution, type VectorMode } from '../embedding/vector-space.js';
 import { samsDebug } from '../core/debug.js';
 import {
@@ -1425,13 +1425,13 @@ export async function processSessionBatch(options: {
         const texts = rowsWithContent.map(r => r.content);
         // Keep each vector's producing attribution across calls/reconnects, never the
         // provider's mutable current connection sampled after the await.
-        const { vectors: batchEmbeddings, attributions } =
-          await embedDocumentBatchAttributed(embeddingProvider, texts);
+        // CP-stm-111 v0.5.1: over-long inputs refused before inference; a model failure is retried item by item.
+        const { vectors: batchEmbeddings, attributions, refused, serviceFailure } =
+          await embedDrainBatch(embeddingProvider, texts);
 
-        const allFailed = batchEmbeddings.every(e => e === null);
-
-        if (allFailed) {
-          // Transient failure — release the claims, stop processing more chunks
+        // A service failure after item-by-item vectors or refusals writes those, then stops (below).
+        if (serviceFailure && !refused.some(Boolean) && batchEmbeddings.every(vector => vector === null)) {
+          // Service condition — release the claims, stop processing more chunks (CP-106 recovery)
           releaseRemainingClaims(samsDb, rowsWithContent, 0);
           break;
         }
@@ -1439,12 +1439,12 @@ export async function processSessionBatch(options: {
         // CP-stm-086 D10 + recheck N3: content-bound writes, committed and yielded in slices.
         const written = await writeSessionVectorResults(
           samsDb, rowsWithContent, batchEmbeddings, attributions, slicer, undefined,
-          embeddingProvider.embeddingMode ?? 'gpu', embeddingProvider.dimensions, embeddingProvider.modelId,
+          embeddingProvider.embeddingMode ?? 'gpu', embeddingProvider.dimensions, embeddingProvider.modelId, refused,
         );
         totalEmbedded += written.embedded;
         // Refused non-null vectors go back to pending too. Reclaiming them in this
         // loop without progress would spin forever (the provider need not return null).
-        if (!written.ok || written.embedded === 0) break;
+        if (!written.ok || written.embedded === 0 || serviceFailure) break;
       }
 
       embedded = totalEmbedded;
@@ -1968,7 +1968,9 @@ async function _embedPendingChunksInner(
   // provider's mutable current connection sampled after the await.
   // GPT audit: the await frees the thread - it is neither slice work nor rested for.
   slicer?.pause();
-  const { vectors: embeddings, attributions } = await embedDocumentBatchAttributed(embeddingProvider, texts);
+  // CP-stm-111 v0.5.1: over-long inputs refused before inference; a model failure is retried item by item.
+  const { vectors: embeddings, attributions, refused, serviceFailure } =
+    await embedDrainBatch(embeddingProvider, texts, { signal: slicer?.signal });
   if (slicer?.signal?.aborted) {
     // GPT audit (2): disposed while the call was out. Nothing below runs - no result write, no
     // completed summary or best-effort release against the now-closed DB. Claims deliberately
@@ -1977,10 +1979,9 @@ async function _embedPendingChunksInner(
   }
   slicer?.resume();
 
-  const allFailed = embeddings.every(e => e === null);
-
-  if (allFailed) {
-    // Transient failure — release the claims for auto-retry
+  // A service failure after item-by-item vectors or refusals writes those, then stops later chunks (below).
+  if (serviceFailure && !refused.some(Boolean) && embeddings.every(vector => vector === null)) {
+    // Service condition — release the claims for auto-retry (CP-106 recovery)
     const stranded = releaseRemainingClaims(samsDb, rowsWithContent, 0);
     samsDebug.warn('session-embeddings', 'Batch embedding failed — rows reset to pending', {
       count: rowsWithContent.length, stranded,
@@ -1991,13 +1992,16 @@ async function _embedPendingChunksInner(
   // CP-stm-086 D10 + recheck N3: content-bound writes, committed and yielded in slices.
   const written = await writeSessionVectorResults(
     samsDb, rowsWithContent, embeddings, attributions, slicer ?? createSliceController(), backoff,
-    embeddingProvider.embeddingMode ?? 'gpu', embeddingProvider.dimensions, embeddingProvider.modelId,
+    embeddingProvider.embeddingMode ?? 'gpu', embeddingProvider.dimensions, embeddingProvider.modelId, refused,
   );
   return {
     embedded: written.embedded,
     writeFailed: !written.ok && !written.busy,
     busy: written.busy,
     stranded: written.stranded + noContentStranded,
+    // No vector at all (refused, or failed item by item too), or the service failed during the retries:
+    // later real-time chunks wait, as before.
+    ...(serviceFailure || embeddings.every(vector => vector === null) ? { allNull: true } : {}),
   };
 }
 
@@ -2093,8 +2097,10 @@ function releaseStrandedClaims(samsDb: Database): 'none' | 'released' | 'busy' |
 
 export interface SessionVectorWriteResult {
   embedded: number;
-  /** Provider-confirmed per-item failures marked `failed`. */
+  /** Rows refused before inference (`input_too_long`), marked `failed` and unembeddable (CP-stm-111 v0.5.1). */
   failed: number;
+  /** Rows with no vector and no confirmed cause, released to `pending` (CP-106 recovery), never marked. */
+  retried: number;
   /** Results discarded because the row is gone or its text changed since the claim. */
   stale: number;
   /** False when a write transaction failed; the remaining claims were released. */
@@ -2122,7 +2128,8 @@ const DRAIN_WRITE_BUSY_MAX_TOTAL_MS = 10_000;
  *   Status is not required: a claim another window reset is still a valid result.
  *   If the row exists with different text, its claim is released so the current text is
  *   embedded later; a vanished row gets nothing.
- * - **per-item null:** `failed`, only while still our `in_progress` claim.
+ * - **per-item null:** refused before inference (`input_too_long`) → `failed` and marked unembeddable, only
+ *   while still our `in_progress` claim; otherwise released to `pending` (CP-stm-111 v0.5.1).
  *
  * A failed transaction rolls back and releases its own rows and every not-yet-written row.
  */
@@ -2136,8 +2143,9 @@ async function writeSessionVectorResults(
   mode: VectorMode = 'gpu',
   dimensions?: number,
   modelId?: string,
+  refused?: ReadonlyArray<InputRefusal | null>,
 ): Promise<SessionVectorWriteResult> {
-  const result: SessionVectorWriteResult = { embedded: 0, failed: 0, stale: 0, ok: true, stranded: 0 };
+  const result: SessionVectorWriteResult = { embedded: 0, failed: 0, retried: 0, stale: 0, ok: true, stranded: 0 };
   if (slicer.signal?.aborted) {
     // Disposed while the embedding call was out: write nothing to a closing database.
     slicer.throwIfAborted();
@@ -2148,7 +2156,7 @@ async function writeSessionVectorResults(
     slicer.throwIfAborted();
     const txStart = next;
     // Counted into `result` only once the transaction commits.
-    const tx = { embedded: 0, failed: 0, stale: 0 };
+    const tx = { embedded: 0, failed: 0, retried: 0, stale: 0 };
     // Audit S2: a short wait for the lock; when busy, sleep (the thread stays free) and retry,
     // keeping the computed vectors. Past the back-off, give the claims back.
     let began: boolean;
@@ -2226,10 +2234,15 @@ async function writeSessionVectorResults(
             releaseSessionEmbeddingClaim(samsDb, row.id);
             tx.stale++;
           }
+        } else if (!refused?.[next]) {
+          // CP-stm-111 v0.5.1: no vector and no confirmed cause — back to `pending` (CP-106 recovery), only
+          // while still our own in_progress claim; never marked, so a GPU fault cannot drop the row.
+          releaseSessionEmbeddingClaim(samsDb, row.id);
+          tx.retried++;
         } else {
-          // Per-item failure (provider-confirmed null). GPT recheck A1: the same D10
+          // Refused before inference (input_too_long). GPT recheck A1: the same D10
           // predicates as a success — the row still exists and still holds the text that
-          // failed — so a changed row is re-queued, never marked failed for text it no
+          // was refused — so a changed row is re-queued, never marked failed for text it no
           // longer has; and only our own in_progress claim is touched.
           const fts = samsDb.query<{ content: string }, [number]>(`SELECT content FROM session_content_fts WHERE rowid = ?`).get(row.id);
           if (fts && fts.content === row.content) {
@@ -2237,7 +2250,7 @@ async function writeSessionVectorResults(
               `UPDATE session_message_embeddings SET embedding_status = 'failed' WHERE id = ? AND embedding_status = 'in_progress'`
             ).run(row.id).changes > 0;
             // Not ours any more (another window completed or re-queued it): left as it is.
-            if (marked) tx.failed++;
+            if (marked) { markUnembeddable(samsDb, 'vec_session_messages', row.id, refused[next]!); tx.failed++; }
             else tx.stale++;
           } else {
             releaseSessionEmbeddingClaim(samsDb, row.id);
@@ -2249,6 +2262,7 @@ async function writeSessionVectorResults(
       samsDb.exec('COMMIT');
       result.embedded += tx.embedded;
       result.failed += tx.failed;
+      result.retried += tx.retried;
       result.stale += tx.stale;
     } catch (txErr) {
       try { samsDb.exec('ROLLBACK'); } catch { /* already rolled back */ }

@@ -6,6 +6,7 @@ import { ENTRY_TYPES } from '../types.js';
 import { canStoreInto, meaningUsable, vectorProvenanceAvailable, vectorFamilyPopulation } from '../embedding/vector-space.js';
 import { vectorFamilies, vectorFamilySourcesPresent, vectorFamilyStatusCounts } from '../embedding/vector-family.js';
 import { getEmbeddingRecovery } from '../lifecycle/embedding-recovery.js';
+import { unembeddableCounts } from '../embedding/unembeddable.js';
 import { vectorCurrencyJobWork, VECTOR_JOB_CHECKPOINT_PREFIX, VECTOR_JOB_CHECK_SPACE } from '../lifecycle/vector-currency.js';
 import { localOffsetTime, providerRecoveryView, providerVectorSpace } from '../embedding/visibility.js';
 import { readGpuIncidents, summarizeGpuIncidents } from '../embedding/broker/gpu-incidents.js';
@@ -120,6 +121,8 @@ function vectorStatusSnapshot(db: Database, provider: EmbeddingProvider | null, 
         eligible_vectors: !observed ? 'not_yet_observed' : !population ? 'unknown' : usable?.usable ? population.eligible : 0,
         ineligible_vectors: !observed ? 'not_yet_observed' : !population ? 'unknown' : usable?.usable ? population.ineligible : population.total,
         complete_without_provenance: completeWithoutProvenance, by_embedding_status: statuses ?? 'unknown',
+        // CP-stm-111 v0.5.1: of the `failed` rows, those refused before inference; found by words only.
+        unembeddable: unembeddableCounts(db, family),
         parked: typeof parked[label] === 'number' ? parked[label] : 'unknown', checking: isChecking,
         can_store: storing?.allowed ?? 'unknown', can_compare: usable?.usable ?? 'not_yet_observed',
         ...(usable?.reason ? { reason: usable.reason } : !storing?.allowed && storing ? { reason: storing.reason } : {}),

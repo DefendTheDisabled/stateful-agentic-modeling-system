@@ -15,14 +15,16 @@ import { withSearchReadSnapshot } from '../read/search-experiment.js';
 import { eligibleCutSql, type VectorSpace } from '../embedding/vector-space.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
 import type { SearchHomeContext, SearchProject, SearchScope, SearchListOutcomes } from '../core/search-scope.js';
+import { fileSourceReadContext, fileReadFlags, type FileReadManifest } from './source-read.js';
 export type { SearchHomeContext } from '../core/search-scope.js';
 
 interface FTS5Row {
   id: number; file_id: number; chunk_content: string; section_heading: string | null;
   line_start: number | null; line_end: number | null; rank: number;
+  source_start_utf16?: number | null; source_end_utf16?: number | null;
 }
 interface VecRow extends Omit<FTS5Row, 'rank'> { distance: number }
-interface ManifestJoinRow { file_path: string; file_category: FileCategory; write_authority: WriteAuthority }
+interface ManifestJoinRow extends FileReadManifest { file_category: FileCategory; write_authority: WriteAuthority }
 interface ManifestFilterSql { sql: string; params: string[] }
 type FileList = 'keyword' | 'meaning';
 
@@ -71,6 +73,7 @@ export interface FileProjectSearchOptions {
   outcomes?: SearchListOutcomes<FileList>;
   /** Async dispatch already ran the same filter check before query inference. */
   filterAlreadyChecked?: boolean;
+  sourceRoot?: string;
 }
 
 /** Acceptance seam: one supplied database, optional precomputed vector, no inference or dispatch. */
@@ -88,6 +91,8 @@ function searchFileProjectSnapshot(
   if (!sanitizedQuery) return { results: [], total_matches: 0, truncated: false };
   const maxResults = params.max_results ?? config?.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS;
   const overfetch = maxResults * OVERFETCH_MULTIPLIER;
+  const source = fileSourceReadContext(db, config);
+  const offsets = source.columns ? 'pf.source_start_utf16,pf.source_end_utf16' : 'NULL AS source_start_utf16,NULL AS source_end_utf16';
   const manifestFilter = manifestFilterSql(params);
   if (!options?.filterAlreadyChecked && !hasMatchingManifest(db, manifestFilter)) {
     // A healthy excluded manifest is searched-empty, not a failed project.
@@ -99,15 +104,16 @@ function searchFileProjectSnapshot(
     // Prepare and execution are inside the same per-list catch. A keyword failure cannot skip meaning.
     const fts5SQL = `
       SELECT pf.id, pf.file_id, pf.chunk_content, pf.section_heading,
-             pf.line_start, pf.line_end,
+              pf.line_start, pf.line_end, ${offsets},
              bm25(project_files_fts, ${FILE_FTS5_WEIGHTS.chunk_content}, ${FILE_FTS5_WEIGHTS.section_heading}) AS rank
       FROM project_files_fts
       JOIN project_files pf ON pf.id = project_files_fts.rowid
       WHERE project_files_fts MATCH ?
+        AND pf.file_id IN (${source.manifestSql}) AND ${source.spanSql}
         ${manifestFilter ? `AND pf.file_id IN (${manifestFilter.sql})` : ''}
       ORDER BY rank LIMIT ?
     `;
-    fts5Results = db.query(fts5SQL).all(sanitizedQuery, ...(manifestFilter?.params ?? []), overfetch) as FTS5Row[];
+    fts5Results = db.query(fts5SQL).all(sanitizedQuery, ...source.params, ...(manifestFilter?.params ?? []), overfetch) as FTS5Row[];
     options?.outcomes?.set('keyword', true);
   } catch (error) {
     if (!options?.outcomes) throw error; // Plain local failure behavior is unchanged.
@@ -126,8 +132,8 @@ function searchFileProjectSnapshot(
       const k = Math.min(budget, VEC0_MAX_K);
       if (k < budget) samsDebug.warn('files', 'vec0 KNN budget clamped to sqlite-vec limit', { budget, k });
       const eligible = eligibleCutSql(db, 'vec_project_files', options?.querySpace,
-        `SELECT pf.id FROM project_files pf${manifestFilter ? ` WHERE pf.file_id IN (${manifestFilter.sql})` : ''}`,
-        manifestFilter?.params);
+        `SELECT pf.id FROM project_files pf WHERE pf.file_id IN (${source.manifestSql}) AND ${source.spanSql}${manifestFilter ? ` AND pf.file_id IN (${manifestFilter.sql})` : ''}`,
+        [...source.params, ...(manifestFilter?.params ?? [])]);
       if (manifestFilter) {
         // Filtered physical k = min(3N,4096), always a rowid subquery (CP-stm-080 C10/DD17).
         vecResults = db.query(`
@@ -137,14 +143,14 @@ function searchFileProjectSnapshot(
               AND rowid IN (${eligible.sql})
               AND k = ?
           )
-          SELECT n.id, n.distance, pf.file_id, pf.chunk_content, pf.section_heading, pf.line_start, pf.line_end
+          SELECT n.id, n.distance, pf.file_id, pf.chunk_content, pf.section_heading, pf.line_start, pf.line_end, ${offsets}
           FROM nearest n JOIN project_files pf ON pf.id = n.id ORDER BY n.distance
         `).all(queryEmbedding, ...eligible.params as any[], k) as VecRow[];
       } else {
         // Unfiltered physical k = min(6N,4096), joined then sliced to 3N, exactly as before.
         const rawVec = db.query(`
           SELECT vpf.rowid AS id, vpf.distance, pf.file_id, pf.chunk_content, pf.section_heading,
-                 pf.line_start, pf.line_end
+                 pf.line_start, pf.line_end, ${offsets}
           FROM vec_project_files vpf JOIN project_files pf ON pf.id = vpf.rowid
           WHERE vpf.chunk_embedding MATCH ? AND vpf.rowid IN (${eligible.sql}) AND k = ? ORDER BY vpf.distance
         `).all(queryEmbedding, ...eligible.params as any[], k) as VecRow[];
@@ -170,17 +176,21 @@ function searchFileProjectSnapshot(
     const chunk = chunks.get(id);
     if (!chunk) continue;
     const manifest = db.query(`
-      SELECT pfm.file_path, pfm.file_category, pfm.write_authority
+      SELECT pfm.file_path, pfm.file_category, pfm.write_authority,pfm.file_mtime,pfm.file_size,pfm.index_status
+        ${source.columns ? ',pfm.layout_version,pfm.scope_generation,pfm.decode_lossy' : ''}
       FROM project_file_manifest pfm JOIN project_files pf ON pf.file_id = pfm.id WHERE pf.id = ?
     `).get(id) as ManifestJoinRow | null;
     if (!manifest) continue;
-    results.push({ project_id: projectId, file_path: manifest.file_path, section_heading: chunk.section_heading,
+    results.push(Object.assign({ project_id: projectId, file_path: manifest.file_path, section_heading: chunk.section_heading,
       line_start: chunk.line_start, line_end: chunk.line_end, chunk_content: chunk.chunk_content,
       file_category: manifest.file_category, write_authority: manifest.write_authority, score: scoreData.score,
-      match_type: scoreData.ftsRank && scoreData.vecRank ? 'hybrid' : scoreData.vecRank ? 'semantic' : 'keyword' });
+      match_type: scoreData.ftsRank && scoreData.vecRank ? 'hybrid' as const : scoreData.vecRank ? 'semantic' as const : 'keyword' as const },
+      { source_start_utf16: source.current(manifest) ? chunk.source_start_utf16 ?? null : null,
+        source_end_utf16: source.current(manifest) ? chunk.source_end_utf16 ?? null : null,
+        ...(!source.current(manifest) ? { legacy_layout: true as const } : {}), ...fileReadFlags(manifest, options?.sourceRoot) }));
   }
-  return { results, total_matches: totalMatches, truncated: totalMatches > maxResults,
-    ...(meaningSkipped ? { meaning_skipped: meaningSkipped } : {}) };
+  return Object.assign({ results, total_matches: totalMatches, truncated: totalMatches > maxResults,
+    ...(meaningSkipped ? { meaning_skipped: meaningSkipped } : {}) }, { file_index: source.qualification });
 }
 
 interface PreparedProject { project: SearchProject; db: Database; vecLoaded: boolean; remote: boolean; matches: boolean }
@@ -214,18 +224,19 @@ function finishFileSearch(
       const outcomes: SearchListOutcomes<FileList> = new Map();
       const output = target.matches
         ? searchFileProject(target.db, { ...params, max_results: maxResults }, project.result_id, queryResult.vector,
-          undefined, { outcomes, filterAlreadyChecked: true, querySpace: queryResult.space, vecLoaded: target.vecLoaded })
+          undefined, { outcomes, filterAlreadyChecked: true, querySpace: queryResult.space, vecLoaded: target.vecLoaded, sourceRoot: project.root })
         : { results: [], total_matches: 0, truncated: false };
       if (target.matches && ![...outcomes.values()].some(success => success)) {
         (sources.not_searched ??= []).push(searchProjectFailure(project, 'error')); continue;
       }
       const failed = [...outcomes].filter(([, success]) => !success).map(([list]) => list);
-      sources.searched.push({ project: project.name, project_id: project.result_id,
-        search: outcomes.has('meaning') ? 'hybrid' : 'keyword',
+      sources.searched.push(Object.assign({ project: project.name, project_id: project.result_id,
+        search: outcomes.has('meaning') ? 'hybrid' as const : 'keyword' as const,
         ...(output.meaning_skipped || queryResult.meaning_skipped ? { meaning: {
           status: output.meaning_skipped?.partial ? 'partial' as const : 'skipped' as const,
           reason: (output.meaning_skipped ?? queryResult.meaning_skipped)!.reason } } : {}),
-        ...(failed.length ? { failed } : {}), ...(project.root === undefined ? {} : { root: project.root }) });
+        ...(failed.length ? { failed } : {}), ...(project.root === undefined ? {} : { root: project.root }) },
+        'file_index' in output ? { file_index: output.file_index } : {}));
       totalMatches += output.total_matches;
       output.results.forEach((row, order) => candidates.push({ row, position, order }));
     } catch (error) {
@@ -243,7 +254,7 @@ export function executeFileSearch(
   home: SearchHomeContext | string, federationDb?: Database | null, config?: SamsConfig,
 ): FileSearchOutput {
   const context = homeContext(home);
-  if (!searchScopeMode(params).report) return searchFileProject(db, params, context.project_id, null, config);
+  if (!searchScopeMode(params).report) return searchFileProject(db, params, context.project_id, null, config, { sourceRoot: context.root });
   const scope = resolveSearchScope(db, params, context, federationDb);
   if (!sanitizeFTS5Query(params.query)) return { sources: searchSources<'hybrid' | 'keyword', FileList>(scope), results: [], total_matches: 0, truncated: false };
   const targets = prepareProjects(db, params, scope);
@@ -258,11 +269,11 @@ export async function executeFileSearchAsync(
 ): Promise<FileSearchOutput> {
   const context = homeContext(home);
   if (!searchScopeMode(params).report) {
-    if (!embeddingProvider) return searchFileProject(db, params, context.project_id, null, config);
+    if (!embeddingProvider) return searchFileProject(db, params, context.project_id, null, config, { sourceRoot: context.root });
     if (!sanitizeFTS5Query(params.query) || !hasMatchingManifest(db, manifestFilterSql(params))) return { results: [], total_matches: 0, truncated: false };
     const result = await embedFileQuery(embeddingProvider, params.query);
     return { ...searchFileProject(db, params, context.project_id, result.vector, config,
-      { filterAlreadyChecked: true, querySpace: result.space }), ...queryLossFields(result) };
+      { filterAlreadyChecked: true, querySpace: result.space, sourceRoot: context.root }), ...queryLossFields(result) };
   }
   const scope = resolveSearchScope(db, params, context, federationDb);
   if (!sanitizeFTS5Query(params.query)) return { sources: searchSources<'hybrid' | 'keyword', FileList>(scope), results: [], total_matches: 0, truncated: false };

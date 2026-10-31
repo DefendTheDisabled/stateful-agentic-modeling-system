@@ -1,0 +1,137 @@
+/** CP-stm-111: one model-free path policy for scanning, direct processing and watchers. */
+import { createHash } from 'node:crypto';
+import { lstatSync, realpathSync } from 'node:fs';
+import { extname, isAbsolute, join, posix, relative, resolve } from 'node:path';
+import {
+  DEFAULT_FILE_INCLUDE_PATTERNS, DEFAULT_FILE_EXCLUDE_PATTERNS,
+  DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS, DEFAULT_FILE_SCOPE_ALLOW_PATTERNS,
+  DEFAULT_FILE_CATEGORY_SUFFIXES, DEFAULT_FILE_AUTHORITY_PATTERNS,
+  FILE_INDEX_LAYOUT_VERSION, FILE_INDEX_RECIPE,
+} from '../constants.js';
+
+export interface FileScopeConfig {
+  file_include_patterns: string[];
+  file_exclude_patterns: string[];
+  file_scope_exclude_patterns?: string[];
+  file_scope_allow_patterns?: string[];
+  file_index_code_extensions: string[];
+  file_category_suffixes: Record<string, string>;
+  file_authority_patterns: Record<string, string[]>;
+}
+
+export type FileExclusionReason = 'unsafe_path' | 'secret_name' | 'database_name' | 'hard_exclusion'
+  | 'format' | 'soft_scope' | 'link' | 'outside_root' | 'non_regular';
+export type FilePathDecision = { selected: true; path: string } | { selected: false; path: string; reason: FileExclusionReason };
+
+const union = (...sets: readonly string[][]) => [...new Set(sets.flat())];
+export const fileGlobMatches = (path: string, patterns: readonly string[]): boolean => patterns.some(pattern => new Bun.Glob(pattern).match(path));
+export const fileDatabaseName = (path: string): boolean => /\.(?:db|sqlite|sqlite3|db3)$|-(?:wal|shm|journal)$/i.test(path.split('/').at(-1) ?? path);
+export const fileSecretName = (path: string): boolean => path.split('/').some(part => /^\.env(?:\..*)?$|\.env$/i.test(part));
+
+/** Relative lexical coordinate only. Never turns an escaping name into an allowed one. */
+export function normaliseFilePath(value: string): string | null {
+  const slash = value.replaceAll('\\', '/');
+  if (!slash || slash.includes('\0') || isAbsolute(value) || /^[A-Za-z]:/.test(slash) || slash.startsWith('/')) return null;
+  const normal = posix.normalize(slash);
+  return normal === '..' || normal.startsWith('../') || normal === '.' ? null : normal;
+}
+
+const within = (root: string, target: string): boolean => {
+  const rel = relative(root, target);
+  return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('../') && !rel.startsWith('..\\');
+};
+
+export class FileScope {
+  readonly config: Required<FileScopeConfig>;
+  readonly fingerprint: string;
+  private readonly compiled: Record<'include' | 'hard' | 'soft' | 'allow', Bun.Glob[]>;
+
+  constructor(config: Partial<FileScopeConfig> = {}) {
+    this.config = {
+      file_include_patterns: [...(config.file_include_patterns ?? DEFAULT_FILE_INCLUDE_PATTERNS)],
+      file_exclude_patterns: union(DEFAULT_FILE_EXCLUDE_PATTERNS, config.file_exclude_patterns ?? []),
+      file_scope_exclude_patterns: union(DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS, config.file_scope_exclude_patterns ?? []),
+      file_scope_allow_patterns: [...(config.file_scope_allow_patterns ?? DEFAULT_FILE_SCOPE_ALLOW_PATTERNS)],
+      file_index_code_extensions: [...(config.file_index_code_extensions ?? [])],
+      file_category_suffixes: { ...(config.file_category_suffixes ?? DEFAULT_FILE_CATEGORY_SUFFIXES) },
+      file_authority_patterns: Object.fromEntries(Object.entries(config.file_authority_patterns ?? DEFAULT_FILE_AUTHORITY_PATTERNS)
+        .map(([key, values]) => [key, [...values]])),
+    };
+    for (const values of Object.values(this.config.file_authority_patterns)) Object.freeze(values);
+    Object.freeze(this.config.file_category_suffixes);
+    Object.freeze(this.config.file_authority_patterns);
+    for (const value of Object.values(this.config)) if (Array.isArray(value)) Object.freeze(value);
+    Object.freeze(this.config);
+    this.compiled = {
+      include: this.config.file_include_patterns.map(pattern => new Bun.Glob(pattern)),
+      hard: this.config.file_exclude_patterns.map(pattern => new Bun.Glob(pattern)),
+      soft: this.config.file_scope_exclude_patterns.map(pattern => new Bun.Glob(pattern)),
+      allow: this.config.file_scope_allow_patterns.map(pattern => new Bun.Glob(pattern)),
+    };
+    // Sets have no priority; ordered maps DO (the first category/authority match wins).
+    const sets = ['file_include_patterns', 'file_exclude_patterns', 'file_scope_exclude_patterns',
+      'file_scope_allow_patterns', 'file_index_code_extensions'] as const;
+    this.fingerprint = createHash('sha256').update(JSON.stringify({
+      layout: FILE_INDEX_LAYOUT_VERSION, recipe: FILE_INDEX_RECIPE,
+      sets: sets.map(key => [key, [...new Set(this.config[key])].sort()]),
+      category: Object.entries(this.config.file_category_suffixes),
+      authority: Object.entries(this.config.file_authority_patterns).map(([key, patterns]) => [key, [...new Set(patterns)].sort()]),
+    })).digest('hex');
+  }
+
+  private matches(path: string, kind: keyof FileScope['compiled']): boolean {
+    return this.compiled[kind].some(pattern => pattern.match(path));
+  }
+
+  /** Names/selection only; no filesystem or content reads. */
+  classify(value: string, directory = false): FilePathDecision {
+    const path = normaliseFilePath(value);
+    const no = (reason: FileExclusionReason): FilePathDecision => ({ selected: false, path: path ?? value, reason });
+    if (!path) return no('unsafe_path');
+    if (fileSecretName(path)) return no('secret_name');
+    if (!directory && fileDatabaseName(path)) return no('database_name');
+    if (path.split('/').some(part => part.includes('.sams-export'))
+      || this.matches(directory ? `${path}/` : path, 'hard')) return no('hard_exclusion');
+    if (directory) {
+      // Any allow may name a descendant: conservative traversal is cheap and cannot hide it.
+      if (this.config.file_scope_allow_patterns.length === 0
+        && this.matches(`${path}/`, 'soft')) return no('soft_scope');
+      return { selected: true, path };
+    }
+    if (!this.matches(path, 'include')
+      && !this.config.file_index_code_extensions.includes(extname(path).toLowerCase())) return no('format');
+    if (this.matches(path, 'soft') && !this.matches(path, 'allow')) return no('soft_scope');
+    return { selected: true, path };
+  }
+
+  /** Hard names only, for legacy indexed payloads before any row body is loaded. */
+  hardNameAllowed(value: string): boolean {
+    const path = normaliseFilePath(value);
+    return path !== null && !fileSecretName(path) && !fileDatabaseName(path)
+      && !path.split('/').some(part => part.includes('.sams-export'))
+      && !this.matches(path, 'hard');
+  }
+
+  /** Regular/no-child-link/root-contained target; metadata only. Missing/error is the caller's work state. */
+  inspect(projectRoot: string, value: string, directory = false): FilePathDecision {
+    const decision = this.classify(value, directory);
+    if (!decision.selected) return decision;
+    const { path } = decision;
+    const no = (reason: FileExclusionReason): FilePathDecision => ({ selected: false, path, reason });
+    const root = realpathSync.native(resolve(projectRoot));
+    let at = resolve(projectRoot);
+    const parts = path.split('/');
+    for (let i = 0; i < parts.length; i++) {
+      at = join(at, parts[i]!);
+      const stat = lstatSync(at);
+      if (stat.isSymbolicLink()) return no('link');
+      if (i < parts.length - 1 && !stat.isDirectory()) return no('non_regular');
+      if (i === parts.length - 1 && !(directory ? stat.isDirectory() : stat.isFile())) return no('non_regular');
+    }
+    const real = realpathSync.native(at);
+    if (!within(root, real)) return no('outside_root');
+    if (fileDatabaseName(real.replaceAll('\\', '/'))) return no('database_name');
+    if (fileSecretName(relative(root, real).replaceAll('\\', '/'))) return no('secret_name');
+    return decision;
+  }
+}

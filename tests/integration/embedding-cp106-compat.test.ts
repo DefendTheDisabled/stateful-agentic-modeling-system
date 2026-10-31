@@ -79,7 +79,8 @@ test('U1 ca56 real open/runner/B1 reads genuine 17 and migrated 18 without reset
     db.query('INSERT INTO vec_state_entries(rowid,content_embedding) VALUES(1,?)').run(vector);
     db.close(); db = oldDatabase.openDatabase(path);
     expect(oldMigrations.initializeProjectDatabase(db).migrationResult).toMatchObject({ success: true, applied: [], current_version: 17 });
-    expect(initializeProjectDatabase(db).migrationResult).toMatchObject({ success: true, applied: [18], current_version: 18 });
+    // CP-stm-111's 19 (cp111_file_layout_scope) follows 18 on the same open.
+    expect(initializeProjectDatabase(db).migrationResult).toMatchObject({ success: true, applied: [18, 19], current_version: 19 });
     expect(loadExtensions(db).vecLoaded).toBe(true); applyVecSchema(db);
     const attribution = { binding: 'webgpu/fp16', modelArtifactManifest: 'u1-model', tokenizerArtifactManifest: 'u1-tokenizer' };
     expect(storeVector(db, { table: 'vec_state_entries', rowid: 1, sourceText: 'rollback input', vector, attribution, path: 'scalar', replace: true }).stored).toBe(true);
@@ -89,7 +90,8 @@ test('U1 ca56 real open/runner/B1 reads genuine 17 and migrated 18 without reset
     db.close(); db = oldDatabase.openDatabase(path); expect(oldDatabase.loadExtensions(db).vecLoaded).toBe(true);
     // Match ca56 plugin/index.ts:353-374: B1 precedes the migration runner.
     expect(oldSchema.ensureIndexTables(db, { vecLoaded: true }).outcome).toBe('present');
-    expect(oldMigrations.initializeProjectDatabase(db).migrationResult).toMatchObject({ success: true, applied: [], current_version: 18 });
+    // CP-stm-111: the database now stands at 19; the rollback runner reads it as current and applies nothing.
+    expect(oldMigrations.initializeProjectDatabase(db).migrationResult).toMatchObject({ success: true, applied: [], current_version: 19 });
     expect(snapshot()).toBe(before);
     expect(new Float32Array(db.query<any, []>('SELECT content_embedding FROM vec_state_entries WHERE rowid=1').get().content_embedding.buffer)[0]).toBe(1);
     expect(getEligibleVector(db, 'vec_state_entries', 1, spaceFromAttribution(attribution))).toEqual(vector);

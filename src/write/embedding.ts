@@ -254,6 +254,8 @@ export async function embedDocumentBatchAttributed(
         bindings: vectors.map((v, i) => narrowOne(v, attributed.bindings[i]).binding),
         attributions: vectors.map((v, i) => attributed.attributions?.length === vectors.length
           ? narrowOne(v, attributed.bindings[i], attributed.attributions[i]).attribution ?? null : null),
+        // CP-stm-111 v0.5.1: the drains' single-item retry reads this; it is meaningful only when all are null.
+        ...(attributed.failureClass && vectors.every(v => v === null) ? { failureClass: attributed.failureClass } : {}),
       };
     }
     samsDebug.warn('embedding', 'attributed batch length mismatch — attribution discarded', {
@@ -395,7 +397,8 @@ export class InProcessEmbeddingProvider implements EmbeddingProvider {
   async embedDocumentBatchAttributed(texts: string[]): Promise<AttributedEmbeddings> {
     const inner = await this.load();
     return inner ? embedDocumentBatchAttributed(inner, texts)
-      : { vectors: texts.map(() => null), bindings: texts.map(() => null), attributions: texts.map(() => null) };
+      : { vectors: texts.map(() => null), bindings: texts.map(() => null), attributions: texts.map(() => null),
+        failureClass: 'service' };
   }
 }
 

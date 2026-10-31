@@ -13,6 +13,7 @@ import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { initializeProjectDatabase, runMigrations } from '../../src/core/migrations.js';
 import { applyVecSchema, installProvenanceTriggers, VECTOR_PROVENANCE_MIGRATION_VERSION } from '../../src/core/schema.js';
+import { FILE_LAYOUT_MIGRATION_VERSION } from '../../src/core/file-layout-schema.js';
 import { loadExtensions } from '../../src/core/database.js';
 import { prepareVectorRecoveryStartup } from '../../src/lifecycle/embedding-recovery-runtime.js';
 import { spaceFromAttribution, storeVector, meaningUsable, eligibleRowidsSql, eligibleCutSql, getEligibleVectors, POINT_FETCH_LIMIT,
@@ -717,10 +718,12 @@ describe('CP-106 V-21 companion: the stored coverage-log schema is pinned (fresh
     }
     a.exec('DROP TABLE vector_coverage_log');
     a.query('DELETE FROM schema_migrations WHERE version = ?').run(VECTOR_PROVENANCE_MIGRATION_VERSION);
+    // CP-stm-111: a database without 18 has no 19 either (19 refuses a missing predecessor); it re-applies after 18.
+    a.query('DELETE FROM schema_migrations WHERE version = ?').run(FILE_LAYOUT_MIGRATION_VERSION);
     expect(shape(a)).toEqual({ tables: [], triggers: 0 });
     const run = runMigrations(a);
     expect(run.success).toBe(true);
-    expect(run.applied).toEqual([VECTOR_PROVENANCE_MIGRATION_VERSION]);
+    expect(run.applied).toEqual([VECTOR_PROVENANCE_MIGRATION_VERSION, FILE_LAYOUT_MIGRATION_VERSION]);
     expect(shape(a)).toEqual({ tables: ['vector_coverage_log'], triggers: 21 });
     expect(digest(a)).toBe(COVERAGE_SCHEMA_SHA256);
   });

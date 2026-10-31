@@ -23,11 +23,14 @@ import type {
 // CP-070 B-02: published JSON Schema does NOT validate a direct handler call, so the four
 // state-write handlers validate explicit `type` values at runtime before casting into core.
 import { assertActiveEntryType } from '../types.js';
+// CP-stm-111 §8.1: the file_category enum is the DDL's five categories, taken from the one typed list.
+import { FILE_CATEGORIES } from '../types.js';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
 import { randomUUID } from 'node:crypto';
 import { hybridSearch, searchOffset, type EntryPresentationFacts, type SearchCallObservation } from '../read/search.js';
 import { presentSearchPage, type SearchPage } from './search-page.js';
 import { presentFileSearchPage } from './file-search-page.js';
+import { FILE_SEARCH_DESCRIPTION, FILE_SEARCH_PATH_PATTERN_DESCRIPTION, FILE_SEARCH_SECTION_HEADING_DESCRIPTION } from './read-output-text.js';
 import { readFullTextThreshold, readOutputBudget } from './read-output.js';
 import { presentSessionSearch } from './session-search-page.js';
 import { SEARCH_RANKING_FAMILY, SESSION_SEARCH_MAX_RESULTS } from '../constants.js';
@@ -495,14 +498,14 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     },
     {
       name: 'file_search',
-      description: 'Search project file contents (FTS5 keyword + optional vec0 semantic). Returns matching file chunks with file path, section heading, line range, and write authority. project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Every project is searched the same way and results are merged by score. Searches that ask for other projects return sources: each project searched, how, and its root directory when known (file paths are relative to it), and any that could not be searched or were searched only in part. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant files beyond the top results.',
+      description: FILE_SEARCH_DESCRIPTION,
       inputSchema: {
         type: 'object',
         properties: {
           query: { type: 'string', description: 'Search query (natural language or keywords).' },
-          file_category: { type: 'string', enum: ['project_file', 'config', 'todo_registry', 'roadmap', 'sams_export'], description: 'Filter by file category.' },
-          file_path_pattern: { type: 'string', description: 'Glob pattern to filter by file path.' },
-          section_heading: { type: 'string', description: 'Filter by section heading (substring match).' },
+          file_category: { type: 'string', enum: [...FILE_CATEGORIES], description: 'Filter by file category.' },
+          file_path_pattern: { type: 'string', description: FILE_SEARCH_PATH_PATTERN_DESCRIPTION },
+          section_heading: { type: 'string', description: FILE_SEARCH_SECTION_HEADING_DESCRIPTION },
           cross_project: { type: 'boolean', description: 'Search every active federated project, this one included, unless project_ids or project_group selects projects.' },
           project_ids: { type: 'array', items: { type: 'string' }, description: 'Search exactly these projects (names or UUIDs); this project only if named. An empty list searches this project only; ignored when cross_project is false.' },
           project_group: { type: 'string', description: 'Search this group\'s member projects; this project only if a member. Used only when project_ids is not given.' },
