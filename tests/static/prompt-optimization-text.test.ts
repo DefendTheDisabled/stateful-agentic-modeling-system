@@ -150,10 +150,14 @@ describe('CP-stm-075 retained calls and homes', () => {
     expect(stateUpdate).toContain(
       '**Make sure `/sams-state-update` is loaded** before tasking state-manager; it defines the request contract.',
     );
-    expect(stateUpdate).toContain('provide the complete structured request from `/sams-state-update`');
-    // C04: the boundary the layer now delegates is still stated where it points.
-    expect(stateUpdate).toContain('`/sams-state-update` supplies the boundary.');
-    expect(skill).toContain('### Maintenance Mode Is Not State Evolution');
+    // CP-stm-115 U2: one tasking section states the request and the correction route.
+    expect(stateUpdate).toContain('Task state-manager via the Task tool with one complete structured request');
+    expect(stateUpdate).toContain('When you find a state error, ask state-manager to correct it, with your evidence.');
+    // C04 as revised by CP-stm-115 S1: the caller skill keeps the correction route; the maintenance
+    // boundary itself is state-manager's.
+    expect(skill).toContain('### Corrections');
+    expect(skill).not.toContain('### Maintenance Mode Is Not State Evolution');
+    expect(manager).toContain('### Tool Selection: State Edits vs Maintenance');
     // C03: the relocated contract keeps its attribution keys, director rule and assessments.
     for (const field of ['on_behalf_of_session_id', 'on_behalf_of_actor_type', 'on_behalf_of_actor_id']) {
       expect(skill).toContain(field);

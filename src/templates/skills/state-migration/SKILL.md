@@ -4,7 +4,7 @@ description: "Ingest existing state files, bootstrap from session history, or re
 ---
 
 # SAMS State Migration — Operational Protocol
-Edited by: Partner-Opus 2026-10-27T20:29-05:00 — CP-stm-109 text candidate; history and reasons are in Git.
+Edited by: Partner-Opus 2026-10-28T21:00-05:00 — CP-stm-115: the one-time convention pass receives its timing and notice clauses from /sams-state-update; history and reasons are in Git.
 
 When loaded solely for the One-time convention pass, follow that subsection; the migration transfer and preflight procedures do not apply.
 
@@ -311,7 +311,7 @@ Migration creates verbatim entries — faithful transfer, not structural optimiz
 - **Monolith working-model sections** from markdown files often cover multiple topics in one heading section. Migration correctly transfers them as single entries. Post-migration, apply the Working-Model Curation workflow from `/sams-state-update` to decompose oversized entries at logical boundaries.
 - **Subject_id assignment** during migration uses the heading text or source section name. Post-migration curation may refine subject_ids to follow the subject-per-topic protocol (one subject per concept, tags for grouping).
 - **Post-migration model selection** is separate from faithful transfer. Apply State-Manager's Session-start model curation to convention coverage, backbone and standing pins; decompose only at warranted conceptual boundaries, not to satisfy the former Tier-1 cap.
-- **One-time convention pass.** A pass that brings a project's existing standing decisions into Session-start model curation's one-entry-per-limit convention returns the drafted limit entries unwritten; the requester arranges another agent's source check of each and returns corrections. **Write that checked set with `skip_audn: true`**, then read back each body, subject and pin: the intentionally related limits must not absorb each other. Ordinary limit upkeep afterwards follows item 3 of Session-start model curation.
+- **One-time convention pass.** A pass that brings a project's existing standing decisions into Session-start model curation's one-entry-per-limit convention returns the drafted limit entries unwritten; the requester arranges another agent's source check of each and returns corrections. **Write that checked set with `skip_audn: true`**, then read back each body, subject and pin: the intentionally related limits must not absorb each other. Run the pass when few sessions are active where practical, and tell the director to expect a bounded run of critical notices and recent changes from it, which sessions need not answer by fetching every limit. Ordinary limit upkeep afterwards follows item 3 of Session-start model curation.
 - **Type assignment mistakes** found after migration should be corrected through governed reclassification (`sams_update(type: ..., reason: ...)` for label-only correction, `sams_supersede(type: ...)` for reconceptualized content), not maintenance SQL.
 
 This is NOT part of the migration itself. Migration is complete when the verification gate passes. Curation is a separate, subsequent step — and is ideal, but optional. SAMS's scoring and injection system handles imperfect structure gracefully.

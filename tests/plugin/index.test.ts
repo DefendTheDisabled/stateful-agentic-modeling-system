@@ -799,12 +799,12 @@ describe('CP-051 — production-order injection gating', () => {
     const a = build(['primary']);
     const realNameInstr = resolveSystemInstructions(a.state, primary);
     expect(realNameInstr).not.toBeNull();
-    expect(realNameInstr!).toContain('Five Principles'); // state-update layer marker
+    expect(realNameInstr!).toContain('# SAMS State-Update Layer'); // state-update layer marker
 
     // Same config, the literal 'primary' placeholder → no name-heuristic match → base only.
     const placeholderInstr = a.sih.getInstructions('primary', undefined, primary);
     expect(placeholderInstr).not.toBeNull();
-    expect(placeholderInstr!).not.toContain('Five Principles');
+    expect(placeholderInstr!).not.toContain('# SAMS State-Update Layer');
     expect(realNameInstr!.length).toBeGreaterThan(placeholderInstr!.length); // the delta
     cleanupDb(a.samsDb);
 
@@ -812,7 +812,7 @@ describe('CP-051 — production-order injection gating', () => {
     const b = build(['principal-opus']);
     const namedInstr = resolveSystemInstructions(b.state, primary);
     expect(namedInstr).not.toBeNull();
-    expect(namedInstr!).toContain('Five Principles');
+    expect(namedInstr!).toContain('# SAMS State-Update Layer');
     cleanupDb(b.samsDb);
 
     sessionDb.close();

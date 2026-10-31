@@ -4,7 +4,7 @@ description: "Recognize and synthesize state-worthy understanding for persistenc
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Partner-Opus 2026-10-26T22:05-05:00 — Build N prompt finalisation: the status paragraph follows the directory form; a repeated maintenance sentence removed; earlier history is in Git.
+Edited by: Partner-Opus 2026-10-28T21:00-05:00 — CP-stm-115: state-manager mechanics leave the directors' skill; registry routing follows the deployment; earlier history is in Git.
 
 ## Purpose
 
@@ -66,26 +66,15 @@ Choose the right SAMS operation based on how new understanding relates to existi
 | Multiple fragments on the same topic should be one entry? | `sams_merge` (model compilation) |
 | Hypothesis disproven? | `sams_update` — set `epistemic_status: 'eliminated'` |
 
-### Maintenance Mode Is Not State Evolution
-
-State-manager's `sams_sql` `mode:'maintenance'` is a recovery/correction path, not an alternative state-writing path — and **only state-manager runs it** (it alone has `sams_sql`). As a directing or state-update agent you do **not** execute maintenance yourself: when you detect a state error (wrong provenance, a stuck/corrupt field, a bad app-table row), **task state-manager to correct it**, with your evidence. By default state-manager makes the edit without a per-operation approval prompt, records its `reason` in the audit, and reports the edit with its audit id. (State-manager may also catch and correct an error directly. If it cannot justify the edit with a clear `reason`, or the correction would cross a user decision, it returns the issue to you; bring it to the user, who decides.) Ordinary state evolution always uses the governed tools below.
-
-| Need | Correct Path |
-|------|--------------|
-| Safe assimilation/content edit preserving the same entry | `sams_update` |
-| Label-only type correction where the entry's core thesis survives | `sams_update` with `type` and mandatory `reason` |
-| Conceptual replacement, contradiction, or working-model content evolution | `sams_supersede` |
-| Type change coupled to reconceptualized content | `sams_supersede` with successor `type` |
-| Multi-entry synthesis/defragmentation | `sams_merge` |
-| Recovery/correction of safe non-content fields or recoverable app-table rows (request via state-manager) | `sams_sql` `mode:'maintenance'` |
-
-**What maintenance mode corrects (Class B — the recovery surface)**: safe non-content `state_entries` fields — provenance (`director_session_id`, actor), scoring, and lifecycle/classification except `type` (`epistemic_status`, `confidence`, `foundational`, `subject`, `valid_at`/`invalid_at`, …) — plus recoverable app-table rows (`session_agents`, `validation_findings`, `delegation_events`, `retrieval_feedback`, `coactivation_pairs`, `sessions`, `injection_log`, `state_lineage`, `project_meta`, …). **What it does not touch is not a dead end**: Class A content/title/tags/derived/`metadata`, and raw `type` edits — correct an entry's *meaning* or reclassification via `sams_update`/`sams_supersede` (they keep FTS/embeddings in sync and re-derive type-sensitive fields; raw SQL would silently break invariants). Raw `type` maintenance attempts redirect with `type_reclassify_redirect`. Class C audit/history/identity/schema/FTS-vec internals are immutable by design (recover those from backup/git). Treat any maintenance edit as exceptional recovery context and preserve the reason/audit id in your session synthesis when it matters.
-
 **The assimilation/accommodation boundary**: When evidence arrives, ask: does the existing model's core thesis survive? If yes, assimilate (`sams_update`). If the thesis itself is broken, accommodate (`sams_supersede`). Supersession preserves the old entry as historical record with `invalid_at` set.
 
-**Type/section re-derivation**: Type changes always require a reason. Section changes and type changes may change default `injection_priority` and `foundational`; SAMS preserves deliberate pins but re-derives values that were merely inherited defaults. If you want a non-default tier, pass it explicitly.
+**Type or section changes**: give a reason for a type change. If the entry should keep or get a particular tier when its type or section changes, say so in your request.
 
 **Cascade review**: State-Manager reviews the entries that cite an entry it changes, completes supported corrections within the state-management mandate and reports what changed and what needs the director's judgment. Include known affected entries, especially ones that may not cite it, relevant evidence and any limits on the work when requesting foundational supersession (`foundational: true` or `constraint` type) or correction of a claim known to guide other entries. A change to a much-cited entry brings a longer review; to keep a request short, say so, and State-Manager reports the revisions it did not make. When State-Manager reports stale citers it left open, either direct those revisions in a follow-up request or accept the report. To have pinned entries checked against current state, with corrections not yet carried into the entries they correct, ask for a pinned-state audit — after a front closes, or when a pinned entry proves stale — and bound it (for example "the backbone only" or "report without edits").
+
+### Corrections
+
+When you find a state error — wrong provenance, a stuck or corrupt field, a bad telemetry row, or an entry whose meaning or type is wrong — task state-manager to correct it, with your evidence. It chooses how, and a recovery edit needs no approval from the user; it reports each edit with its reason and audit id, and returns to you a correction it cannot justify or that would cross a user decision: bring that to the user, who decides. Keep a reported recovery edit's reason and audit id in your synthesis when it matters.
 
 ### Integration Check
 
@@ -113,21 +102,21 @@ When you write out an entry's full text, State-Manager starts from it and keeps 
 | `agent_state` | Compiled performance patterns | Agent → task types → strengths/limitations → delegation guidance |
 | `guide` | Pattern recognition — reusable schema | When this applies → approach → failure modes → variations |
 | `project_state` | Narrative synthesis | Phase outcomes → what changed → what it means |
-| `todo` | Minimal | Action item with context and dependencies. Cross-project items → DTD Registry |
+| `todo` | Minimal | Action item with context and dependencies; a cross-project item goes to the registry your deployment's instructions name, otherwise to SAMS's cross-project registry through state-manager |
 
 Metadata vocabulary: `epistemic_status` — `asserted` (default), `hypothesis`, `verified`, `disputed`, `eliminated`; `superseded` is applied by supersession. `subject_type` — `agent`, `tool`, `subsystem`, `concept`, `external_system`.
 
 ### Session-start Model and Project Status
 
-The session-start snapshot activates purpose/fronts/limits/backbone/collaborators and a ranked index. Include affected grounds/IDs in the ordinary request; State-Manager's **Session-start model curation** defines upkeep, included unless narrowed. Each limit is a separate pinned constraint with a subject naming what it limits, never one shared subject. A limit can come from the user's own decision, the user's approval of an agent's proposal, or agents' derivation from work the user directed where the user's intent is clear: bring an agent-derived limit with its grounds and origin rather than leaving it out for want of a direct statement from the user. For the one-time pass arrange another agent's source check of drafted unwritten entries, return corrections, then the checked set is written with **skip_audn:true**. Ordinary new-limit writes first use AUDN/read action; absorbed/suggested same limit is superseded, distinct limit is re-written with **skip_audn:true** under that method. Never reword to pass similarity, merge limits or unpin to merge. Supply actual write dispositions, not assumed creation. Run the pass when few sessions are active where practical; tell the director to expect bounded critical notices/recent changes from the pass, not fetch every limit. Ordinary upkeep is direct; whole-project passes remain separately scoped.
+The session-start snapshot activates purpose/fronts/limits/backbone/collaborators and a ranked index. Include affected grounds/IDs in the ordinary request; State-Manager's **Session-start model curation** defines upkeep, included unless narrowed. Each limit is a separate pinned constraint with a subject naming what it limits, never one shared subject. A limit can come from the user's own decision, the user's approval of an agent's proposal, or agents' derivation from work the user directed where the user's intent is clear: bring an agent-derived limit with its grounds and origin rather than leaving it out for want of a direct statement from the user. A one-time pass that brings a project's existing limits into this convention is separately scoped; `/state-migration` holds its method.
 
 The status is a directory shown whole in every session start: each open front's position and next step in a sentence or two, citing the entry that holds its detail — why it matters, what controls its next step, dependencies, what is settled or open, and each claim's grounds (verified, inferred or reported, as of when, with material limits) — then the decisions waiting on the user, each with its entry. Send a front's detail for its entry rather than its status line; executor chronology belongs in the supersession reason.
 
-**Status metadata**: Use `/sams-schema`'s **Generic project-status convention** for exact defaults and subject handling. `type: 'project_state'`, `section: 'project-status'`, title `Project status: <project-name>`, normally `foundational: true` and `injection_priority: 'ALWAYS_LOADED'`. Preserve an existing valid subject pair unless correcting a diagnosed defect. Use `verified` only for claims checked against authoritative sources; otherwise retain the supported status and qualifications. A legacy `working_model` status is not selected by this convention; any correction is a separate governed evolution, not automatic migration or normalization.
+**Status metadata**: state-manager applies the status entry's metadata. Use `verified` only for claims checked against authoritative sources; otherwise retain the supported status and qualifications.
 
 Supersede for material status-content change, not every metric change; use ordinary update for metadata-only correction. Include affected standing-decision citations when their sources are superseded, merged or change status, with checked time advanced only after confirming each line. Unsettled scope goes to the director/user, not into a rule. Use display IDs `<project>:<n>` for the entries the status and backbone rest on; the index reads those citations from stored content even when a model yields to a summary.
 
-Include index feedback in the ordinary request: lines that informed work, needed further entries warranting endorsement, and misleading/stale entries needing correction. **Index-line contribution uses `retrieval_mode: 'context'`**; later retrieval has its own mode. Ratings reflect contribution, not exposure/lease/rank retention; failed pulls and lines that simply did not help stay unrated. A score below 0.1 is for an entry you used that misled or was wrong; it carries no penalty, so give its `reason` and name the entry for correction as well. Ask for a current UTC-minute `startindex-YYYYMMDDTHHMMZ` only for further entries, not those already in the held model in full or summary. State-manager applies Index curation, checks AUDN creation results and verifies the surviving entry/tag: REINFORCE may discard the submitted tag. Useful ratings renew active leases; lower scores do nothing, late ratings cannot revive a lapse, removing the tag withdraws an endorsement, and same-day re-endorsement uses later tag time. Modified-time/`since` listings can surface a tag renewal without content change; do not infer a recent-change event from that. No map/sweep or keep-alive rating.
+Include index feedback in the ordinary request: lines that informed work, needed further entries warranting endorsement, and misleading/stale entries needing correction. **Index-line contribution uses `retrieval_mode: 'context'`**; later retrieval has its own mode. Ratings reflect contribution, not exposure/lease/rank retention; failed pulls and lines that simply did not help stay unrated. A score below 0.1 is for an entry you used that misled or was wrong; it carries no penalty, so give its `reason` and name the entry for correction as well. Ask for a current UTC-minute `startindex-YYYYMMDDTHHMMZ` only for further entries, not those already in the held model in full or summary. Modified-time/`since` listings can surface a tag renewal without content change; do not infer a recent-change event from that. No index sweep or keep-alive rating.
 
 **Ratings follow the subject.** Ratings carry at their original times while the successor continues the question and work the old entry informed. Describe any intended change of subject in your request; state-manager applies its subject-continuity test when it writes.
 
@@ -143,9 +132,9 @@ Include index feedback in the ordinary request: lines that informed work, needed
 
 **Subject assignment**: `subject_id` is truthful aboutness — what the entry is actually about. Assign a specific topic (e.g., `"content-gate"`, `"injection-ranking"`). Related entries share `tags` and `section` for umbrella grouping. When multiple models compete on the same topic, they share the same `subject_id` because that's what they're about. Tag them additionally (e.g., `tags: ["competing-hypothesis", "case-theory"]`) for search discoverability. When observations accumulate on a subject without a working model, that signals a synthesis opportunity. `subject_id` has no scoring function — it serves search filtering, Mode 2 activation, cascade review, and future graph construction.
 
-**Backbone and detail**: Pin the working models agents here reason from — how the system works and why, including controlling trade-offs and qualifications. Part-specific detail remains `SEARCH_AVAILABLE`, reached through citations, the ranked index and search. Apply State-Manager's Session-start model curation guidance; preserve a coherent explanation rather than cutting it to the former Tier-1 cap.
+**Backbone and detail**: Pin the working models agents here reason from — how the system works and why, including controlling trade-offs and qualifications. Part-specific detail remains `SEARCH_AVAILABLE`, reached through citations, the ranked index and search. Apply State-Manager's Session-start model curation guidance; preserve a coherent explanation.
 
-**Content evolution**: Use `sams_supersede` for any content change to a working_model entry — not `sams_update`. The supersession chain IS the project's intellectual history; it shows how understanding evolved. Reserve `sams_update` for metadata-only changes (confidence, tags, epistemic_status, injection_priority, section, or label-only type correction). Section/type changes may re-derive default tier/foundational values; pass explicit `injection_priority` when preserving a deliberate tier split.
+**Content evolution**: Use `sams_supersede` for any content change to a working_model entry — not `sams_update`. The supersession chain IS the project's intellectual history; it shows how understanding evolved. Reserve `sams_update` for metadata-only changes (confidence, tags, epistemic_status, injection_priority, section, or label-only type correction).
 
 **No-accumulator rule**: Entries that grow by appending (decision lists, status logs, "and also X was decided") are a markdown anti-pattern in SAMS. Each discrete unit of understanding is its own entry. If you notice a working_model entry being extended with "Also: ..." or "Update: ...", that's a signal to create a new entry or supersede.
 
@@ -168,8 +157,6 @@ Don't passively accept the 0.80 default. Calibrate deliberately:
 
 `confidence` reflects evidence quality, not conviction. Set `foundational: true` for structurally critical entries — core models, project identity, architectural decisions.
 
-Session-start selection represents eligible pins; identity/status/profiles and **all current standing-limit constraints** are also found by convention even if a pin is wrong. Curation nevertheless keeps each live limit ALWAYS_LOADED for actual merge protection/critical eligibility. ARCHIVE excludes current-start content, not historical reads or retired events. Other entries may enter the ranked index; an endorsement reserves only head-qualified navigation room, not pin/merge protection. Apply Session-start model curation and Reminder resolution and retirement; retiring a surviving entry needs ARCHIVE and foundational:false to remove foundational-only critical eligibility.
-
 ### Model Compilation
 
 Guard against atomization. When fragments accumulate on a subject (>5 entries averaging <150 tokens), synthesize into a coherent `working_model` or `guide` using `sams_merge`. Compilation is model building, not summarization — produce a reusable cognitive schema. Check `merge_generation` — entries merged from already-merged entries risk false coherence.
@@ -191,7 +178,7 @@ attribution:
   on_behalf_of_actor_id: "<your agent designation>"
 ```
 
-`on_behalf_of_session_id` is the **director** id (the session on whose behalf the write is made). Source it from your SAMS-injected **`Your session ID`** (§2.6) — **never** a shell variable (e.g. `$ICM_SESSION_ID`), which may not expand. The **executor** session is recorded automatically.
+`on_behalf_of_session_id` is the **director** id (the session on whose behalf the write is made). Source it from your SAMS-injected **`Your session ID`** — **never** a shell variable (e.g. `$ICM_SESSION_ID`), which may not expand. The **executor** session is recorded automatically.
 
 State-manager cannot discover your identity at runtime. Without attribution, writes are attributed to state-manager's session — breaking provenance and decay tracking.
 
@@ -244,16 +231,6 @@ Principal assesses which sessions are worth tasking based on potential merit:
 
 **Diminishing returns**: Not every subagent session warrants state updates. The selection is a judgment call — task sessions where the PROCESS produced insights the PRODUCT doesn't fully capture.
 
-### Observations from First Execution
-
-These findings should inform agent behavior but may evolve with more data:
-
-- **Different orchestration methodologies produce different state-update value**: Correspondence orchestrators produce richer inter-agent interaction data. Deep-reasoning orchestrators produce richer methodology observations.
-- **The synthesis pause + SAMS search is the most effective deduplication mechanism**: Partners consistently reported that checking existing entries before writing prevented ~60% of proposed entries from being noise.
-- **Backend duplication is not a quality signal**: Agent contributions belong in governed SAMS state unless a caller explicitly authorizes an exceptional markdown mode.
-- **More retrieval ratings from more agents**: Multi-agent state updates collected ~6× more ratings than Principal-only. This calibrates the relevance engine significantly faster.
-- **Long-term value uncertain**: Whether subagent state entries remain useful as the relevance engine and agent-state guidance mature is an empirical question. Apply the protocol when merit warrants it, not as a mechanical requirement.
-
 ---
 
 ## Retrieval Ratings
@@ -283,14 +260,7 @@ approach. Entries not rated naturally deprioritize through decay.
 | 0.1–0.39 | Marginally useful in a concrete way — not mere recognition | Recorded only |
 | below 0.1 | You used it and it misled, or was wrong, in this use — not merely unhelpful | Recorded only; no penalty, and it does not correct the entry. Give a `reason`, and ask for the entry's correction |
 
-A rating of 0.4 or more counts as rated useful. It lists the entry as rated useful at
-session start for fewer than 30 subsequent active project days, though eligibility, the
-list's 150-entry head and the index's room still decide what is shown; it renews an
-active index endorsement made before it; it gives the latest useful time that orders
-which pinned entries are shortened first, with no 30-day limit; and it pairs the entry
-with other entries rated useful in the same session within 60 seconds, for related-entry discovery.
-Higher scores within that band have no further ranking effect; the score is stored and
-the response reports its rating zone.
+A rating of 0.4 or more counts as rated useful: for a limited time it helps the entry reach later sessions' starts and related-entry discovery. Higher scores within that band add nothing further.
 
 For **deliberate pulls** (Mode 3), reserve ratings for entries that changed the work
 (≥0.7 typical); don't apply the 0.4–0.69 "background" band to a pull that only gave
@@ -329,8 +299,6 @@ For each agent assessed in the session, include:
       quality_rating: "<ordinal: exceptional|excellent|high|good-high|good|medium-high|medium|low — or omit if not assessed>"
       notes: "<qualitative observations>"
 ```
-
-This is caller-side structured data. State-manager translates each `agent_assessments` item into a `sams_sql` INSERT using the pattern in `/sams-schema` (pattern 9). If you are state-manager executing autonomously (e.g., during session extraction), execute the INSERT directly via `sams_sql`.
 
 **Mapping from narrative to structured**: The same quality assessment in the Session Performance entry content maps directly to `session_agents` columns. Derive both outputs from the same assessment — don't duplicate effort.
 
