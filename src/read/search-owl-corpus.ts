@@ -148,6 +148,11 @@ export class OwlCorpusCall {
   private readonly file: FileState;
   private readonly epoch: number;
   readonly trusted: boolean;
+  /**
+   * CP-stm-114 I1: this connection's token as read inside the call's snapshot (null: none). The search page phase's memo
+   * (search-page-memo.ts) borrows it as its only freshness evidence; no token, no memo.
+   */
+  readonly token: string | null;
   private readonly stale = OWL_CORPUS.mode === 'stale-control';
   constructor(private readonly db: Database, key: string, private readonly project: string, private readonly modelOf: (text: OwlEntryText, version: number) => OwlEntryModel) {
     if (ROWS > ROW_LIMIT) { FILES.clear(); ROWS = 0; }
@@ -155,6 +160,7 @@ export class OwlCorpusCall {
     if (!file) { file = { rows: new Map(), pop: null, epoch: 0, idx: newIndex() }; FILES.set(key, file); }
     this.file = file;
     const token = readToken(db), conn = CONNS.get(db);
+    this.token = token;
     this.trusted = this.stale ? file.epoch > 0 : token !== null && !!conn && conn.key === key && conn.token === token && conn.epoch === file.epoch;
     if (!this.trusted) {
       file.epoch = ++EPOCH;

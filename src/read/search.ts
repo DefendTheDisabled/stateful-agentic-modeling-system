@@ -70,7 +70,9 @@ import { indexedCoverage, uncachedCoverage } from './search-coverage-postings.js
 import type { CoverageResult } from './search-coverage-postings.js';
 import { coverageStoreCondition } from '../core/search-coverage-schema.js';
 import { withResultLabels } from './search-labels.js';
-import { citedCurrencyFields, type CitedNotCurrentItem } from './cited-currency.js';
+import { citedCurrencyFields, type CitedMemo, type CitedNotCurrentItem } from './cited-currency.js';
+import { pageMemoFor, type PageMemo } from './search-page-memo.js';
+import type { SuccessorReads } from './search-successor.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
 import { eligibleCutSql, type VectorSpace } from '../embedding/vector-space.js';
 
@@ -485,15 +487,16 @@ function readPresentationFacts(db: Database, entryIds: readonly string[], facts:
 /**
  * CP-stm-100 C-R2: add each returned row's cited-currency fields to its presentation facts, resolved in the row's home
  * database (`db` is the pipeline's own). Not under an as-of replay: currency there would be today's, not the replayed
- * moment's. Rows with nothing to show get no `cited` member.
+ * moment's. Rows with nothing to show get no `cited` member. `memo` (CP-114 I1; OWL page phase only) serves state_entries
+ * facts the connection's token shows unchanged; absent, every read is live as before.
  */
 function addCitedCurrencyFacts(
   db: Database, rows: Iterable<{ entry_id: string; content: string | null | undefined }>,
-  facts: Map<string, EntryPresentationFacts> | undefined, replay: SearchReplay | undefined,
+  facts: Map<string, EntryPresentationFacts> | undefined, replay: SearchReplay | undefined, memo?: CitedMemo | null,
 ): void {
   if (!facts || replay) return;
   for (const row of rows) {
-    const cited = citedCurrencyFields(db, row.entry_id, row.content);
+    const cited = citedCurrencyFields(db, row.entry_id, row.content, memo);
     if (!cited.cited_not_current && !cited.cited_currency_unverified) continue;
     facts.set(row.entry_id, { ...(facts.get(row.entry_id) ?? { compact_summary: null, summary_source: null }), cited });
   }
@@ -1518,11 +1521,14 @@ async function b2Search(
       let owlRes: OwlCallResult | null = null, owlInputs: OwlRowInput[] | null = null, owlMeaning = false, owlPopN = 0, owlTerms: string[] = [];
       let owlLaneContent = false; // R2b: the rows' texts carry no content; lane text is read fresh for the lane rows
       let owlCorpusRows: OwlCorpusRow[] | null = null; // R2b: the corpus rows, for the scorer's term presence
+      let pageMemo: PageMemo | null = null; // CP-114 I1: the page phase's state_entries facts, while this connection's token shows them unchanged
       const owlAdmitted = owl ? new Uint8Array(stored.length) : null;
       if (owl) {
         const project = owlProjectName(db, projectId), dbKey = owlDbKey(db);
         // CP-114 R2b: outside replay the corpus cache supplies texts, models and the population's frequencies (computation only)
         const corpus = owlCorpusOk && !replay && owlCorpusUsable(db) ? new OwlCorpusCall(db, dbKey, project, (text, version) => owlModel(dbKey, project, text, version)) : null;
+        // CP-114 I1: the same trust (and no other) serves the page phase's successor walks and citation resolution (computation only)
+        pageMemo = corpus ? pageMemoFor(db, corpus.token) : null;
         let texts: { text: OwlEntryText }[], models: OwlEntryModel[];
         if (corpus) {
           // The cache keeps no raw content: an exact-route query reads every row's content now, as 94b39ce3 did; lane text is read below.
@@ -1646,7 +1652,7 @@ async function b2Search(
         if (replay) for (const { row } of top) options.presentation.set(row.entry_id, presentationFactsOf(row.compact_summary, row.metadata));
         else readPresentationFacts(db, top.map(({ row }) => row.entry_id), options.presentation);
         addCitedCurrencyFacts(db, top.map(({ row }) => ({ entry_id: row.entry_id, content: bodies.get(row.id)?.content })),
-          options.presentation, replay); // CP-stm-100 C-R2
+          options.presentation, replay, pageMemo); // CP-stm-100 C-R2
       }
       const resultDelivery = new Map<string, DeliveredEntryState>();
       const results: SearchResult[] = top.map(({ row, cosine, keyword, trigger, score, effConf, statusMult, typeBoost }) => {
@@ -1655,7 +1661,7 @@ async function b2Search(
         resultDelivery.set(row.entry_id, { epistemic_status: row.epistemic_status, invalid_at: row.invalid_at });
         const result: SearchResult = { entry_id: row.entry_id, type: row.type as EntryType, section: row.section, title: body.title,
           content: body.content, score: score.final, highlight: generateHighlight(body.content, query), project_id: projectId,
-          confidence: row.confidence, ...resultLifecycle(db, row.entry_id, row.epistemic_status, row.invalid_at, row.id),
+          confidence: row.confidence, ...resultLifecycle(db, row.entry_id, row.epistemic_status, row.invalid_at, row.id, pageMemo?.successor),
           staleness_days: computeStaleness(row.modified_at) };
         if (input.include_scoring) result.scoring_breakdown = {
           semantic_similarity: cosine, keyword_match: keyword, trigger_match: trigger,
@@ -1743,9 +1749,9 @@ async function b2Search(
   return evaluated.output;
 }
 
-/** C5's fields describe the stored row, not the hook's call-time scoring projection. */
+/** C5's fields describe the stored row, not the hook's call-time scoring projection. `reads` (CP-114 I1): see SuccessorReads. */
 function resultLifecycle(
-  db: Database, entryId: string, status: string, invalidAt: string | null, rowid?: number,
+  db: Database, entryId: string, status: string, invalidAt: string | null, rowid?: number, reads?: SuccessorReads,
 ): Pick<SearchResult, 'epistemic_status' | 'invalid_at' | 'superseded_by'> {
   const fields: Pick<SearchResult, 'epistemic_status' | 'invalid_at' | 'superseded_by'> = {
     epistemic_status: status as EpistemicStatus,
@@ -1756,7 +1762,7 @@ function resultLifecycle(
   // locked database) costs this one field, never the row, its status or its invalid_at.
   try {
     const id = rowid ?? db.query<{ id: number }, [string]>('SELECT id FROM state_entries WHERE entry_id = ?').get(entryId)?.id;
-    const successor = id === undefined ? null : findLatestSearchSuccessor(db, id);
+    const successor = id === undefined ? null : findLatestSearchSuccessor(db, id, reads);
     if (successor !== null) fields.superseded_by = successor;
   } catch {
     // superseded_by stays absent for this row.
