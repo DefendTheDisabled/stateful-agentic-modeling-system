@@ -161,6 +161,8 @@ export interface SAMSPluginState {
   fileWatcher: FileWatcher | null;
   /** Resolved SAMS configuration (§2.4) */
   resolvedConfig: SamsConfig;
+  /** Runtime coordinate shared by installer and config projection; never re-resolve after initialization. */
+  openCodeConfigDir?: string;
   /** S3: V1/V2 session-pipeline liveness tripwire signal (plugin/liveness.ts) */
   sessionPipeline: SessionPipelineState;
   /** Plugin initialized flag */
@@ -239,6 +241,7 @@ export interface InitializePluginOptions {
 export function initializePlugin(options?: InitializePluginOptions): SAMSPluginState {
   const projectPath = options?.projectPath ?? process.cwd();
   const environment = options?.environment ?? process.env;
+  const openCodeConfigDir = resolveOpenCodeConfigDir(environment);
 
   // ─── Configuration Resolution (§2.4) — BEFORE database init and logging ─
   // Hoisted so debug config is available before the first log call.
@@ -723,7 +726,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // Install/update SAMS template files (agents, skills, plugin) to OpenCode config dir.
   // Runs on every plugin load: compare-and-sync (missing → install, different → update, identical → skip).
   try {
-    const installResults = installTemplates(resolveOpenCodeConfigDir(environment));
+    const installResults = installTemplates(openCodeConfigDir, undefined, resolvedConfig.state_manager_definition);
     logInstallResults(installResults);
   } catch (err) {
     samsDebug.warn('plugin', 'Template installation failed (non-fatal)', {
@@ -883,6 +886,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     fileWatcher,
     resolvedConfig,
     sessionPipeline,
+    openCodeConfigDir,
     initialized: true,
     owner: instanceOwner,
     backgroundAbort,
@@ -1521,12 +1525,21 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
     sessionPipeline: state.sessionPipeline,  // S3: liveness annotation on session_* tools
   });
 
+  const stateManagerConfigHook = createWriteToolConfigHook({
+    definitionMode: state.resolvedConfig.state_manager_definition,
+    configDir: state.openCodeConfigDir,
+    onFailure: message => (input.client as any).tui?.showToast?.({ body: {
+      title: 'SAMS state-manager unavailable', message, variant: 'error', duration: 10000,
+    } }),
+  });
   return {
     tool: tools,
 
-    config: createWriteToolConfigHook(),
+    config: stateManagerConfigHook,
 
     'experimental.chat.system.transform': async (input: any, output: any) => {
+      // A real current blocker remains visible even with behavioral hooks switched off.
+      if (stateManagerConfigHook.failure) output.system.push(stateManagerConfigHook.failure);
       samsDebug.debug('plugin', 'system.transform hook fired', { sessionID: input?.sessionID });
       if (handleSystemTransform(state, input, output)) {
         samsDebug.info('plugin', 'System instructions pushed', {

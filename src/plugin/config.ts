@@ -77,6 +77,8 @@ export interface SamsConfig {
   debug_verbose: boolean;
   /** Master switch for SAMS hooks (default: true) */
   hook_enabled: boolean;
+  /** CP-stm-112: bundled canonical definition, or explicit user-owned external definition. */
+  state_manager_definition: 'bundled' | 'external';
   /** Activation detection mode (default: 'disabled' — Mode 2 hibernated, CP-047) */
   activation_mode: ActivationMode;
   /** CP-047 Rev 3: critical-entry monitor enable flag (default: true). Orthogonal to
@@ -206,6 +208,7 @@ const CONFIG_DEFAULTS: SamsConfig = {
   debug: false,
   debug_verbose: false,
   hook_enabled: true,
+  state_manager_definition: 'bundled',
   activation_mode: DEFAULT_ACTIVATION_MODE,
   critical_monitor_enabled: DEFAULT_CRITICAL_MONITOR_ENABLED,
   injection_max_tokens: DEFAULT_MAX_INJECTION_TOKENS,
@@ -564,6 +567,8 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     debug: mergeBoolean(config.debug, overrides.debug),
     debug_verbose: mergeBoolean(config.debug_verbose, overrides.debug_verbose),
     hook_enabled: mergeBoolean(config.hook_enabled, overrides.hook_enabled),
+    state_manager_definition: overrides.state_manager_definition === 'bundled' || overrides.state_manager_definition === 'external'
+      ? overrides.state_manager_definition : config.state_manager_definition,
     activation_mode: mergeActivationMode(config.activation_mode, overrides.activation_mode),
     critical_monitor_enabled: mergeBoolean(config.critical_monitor_enabled, overrides.critical_monitor_enabled),
     injection_max_tokens: mergeNumber(config.injection_max_tokens, overrides.injection_max_tokens, 1000, 200000),

@@ -16,6 +16,42 @@
 import { SAMS_WRITE_TOOLS } from '../constants.js';
 import { isStateManager } from './system-instructions.js';
 import { samsDebug } from '../core/debug.js';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { getTemplatesDir, resolveOpenCodeConfigDir } from './installer.js';
+import { permissionObject, resolveStateManagerDefinition, StateManagerDefinitionError, type StateManagerDefinitionMode } from './state-manager-definition.js';
+
+// Every SAMS_WRITE_TOOLS member is denied on failure, and since CP-stm-109 that role list includes the
+// read-only sams_citers; the notice names the role's other tools so "read tools" does not overclaim.
+export const STATE_MANAGER_DELIVERY_FAILURE = "SAMS could not load its state-manager definition. SAMS write tools and state-manager's other SAMS tools are disabled for this project in this OpenCode process. Repair the installation or configuration, then restart OpenCode; attaching a new window to the same running process is not enough. Other SAMS read tools still follow their normal permissions.";
+
+/** Last-rule denials also replace stale per-agent allows/wildcards if projection fails. */
+export function denyWriteTools(cfg: any): boolean {
+  let malformed = false;
+  const coerce = (value: unknown) => {
+    try { return permissionObject(value); }
+    catch { malformed = true; return { '*': 'deny' }; } // Invalid prior-plugin policy cannot leave stale allows.
+  };
+  cfg.permission = coerce(cfg.permission);
+  for (const tool of SAMS_WRITE_TOOLS) {
+    delete cfg.permission[tool];
+    cfg.permission[tool] = 'deny';
+  }
+  cfg.agent ??= {};
+  for (const [key, value] of Object.entries(cfg.agent) as [string, any][]) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      malformed = true;
+      cfg.agent[key] = { disable: true };
+      continue;
+    }
+    value.permission = coerce(value.permission);
+    for (const tool of SAMS_WRITE_TOOLS) {
+      delete value.permission[tool];
+      value.permission[tool] = 'deny';
+    }
+  }
+  return malformed;
+}
 
 /**
  * Find all agent keys in cfg.agent whose names match state-manager patterns.
@@ -39,7 +75,7 @@ export function applyWriteToolRestrictions(cfg: any): void {
   //    delete-then-assign ensures SAMS rules are last in iteration order,
   //    which matters because PermissionNext.fromConfig() preserves Object.entries()
   //    order and findLast() picks the last matching rule.
-  cfg.permission = cfg.permission ?? {};
+  cfg.permission = permissionObject(cfg.permission);
   for (const tool of SAMS_WRITE_TOOLS) {
     delete cfg.permission[tool];
     cfg.permission[tool] = 'deny';
@@ -50,9 +86,9 @@ export function applyWriteToolRestrictions(cfg: any): void {
   //    All agents (including state-manager) have write tools denied until the
   //    state-manager agent config exists (installed via template or opencode.json).
   cfg.agent = cfg.agent ?? {};
-  const smKeys = findStateManagerKeys(cfg.agent);
+  const smKeys = findStateManagerKeys(cfg.agent).filter(key => cfg.agent[key].disable !== true);
   for (const smKey of smKeys) {
-    const perm = cfg.agent[smKey].permission = cfg.agent[smKey].permission ?? {};
+    const perm = cfg.agent[smKey].permission = permissionObject(cfg.agent[smKey].permission);
     // All write tools (including sams_sql) → allow for state-manager.
     for (const tool of SAMS_WRITE_TOOLS) {
       delete perm[tool];
@@ -78,8 +114,51 @@ export function applyWriteToolRestrictions(cfg: any): void {
  * independent of `hook_enabled`: that flag disables behavioral hooks, never
  * write-tool authority.
  */
-export function createWriteToolConfigHook(): (cfg: any) => Promise<void> {
-  return async (cfg: any): Promise<void> => {
-    applyWriteToolRestrictions(cfg);
-  };
+export function createWriteToolConfigHook(options: {
+  definitionMode?: StateManagerDefinitionMode;
+  configDir?: string;
+  templatesDir?: string;
+  /** Test seam for projection failures; the production path uses the bundled pure resolver. */
+  resolve?: typeof resolveStateManagerDefinition;
+  onFailure?: (message: string) => unknown;
+} = {}): ((cfg: any) => Promise<void>) & { failure: string | null; failureCode: string | null } {
+  const hook = Object.assign(async (cfg: any): Promise<void> => {
+    let phase = 'permissions';
+    try {
+      // Host ignores thrown config-hook errors: install denials BEFORE any fallible projection.
+      if (denyWriteTools(cfg)) throw new StateManagerDefinitionError('state_manager_permission_invalid');
+      cfg.agent ??= {};
+      if (options.definitionMode !== 'external') {
+        phase = 'bundle_read';
+        const bundle = readFileSync(join(options.templatesDir ?? getTemplatesDir(), 'agent/state-manager.md'), 'utf8');
+        const target = join(options.configDir ?? resolveOpenCodeConfigDir(), 'agent/state-manager.md');
+        phase = 'deployed_read';
+        let deployed: string | undefined;
+        try { deployed = readFileSync(target, 'utf8'); }
+        catch (err: any) { if (err.code !== 'ENOENT') throw err; }
+        phase = 'projection';
+        cfg.agent['state-manager'] = (options.resolve ?? resolveStateManagerDefinition)(bundle, deployed, cfg.agent['state-manager']).agent;
+      }
+      applyWriteToolRestrictions(cfg);
+      hook.failure = null;
+      hook.failureCode = null;
+    } catch (err: any) {
+      // Never leave a stale canonical agent selectable after a failed bundled projection.
+      cfg.agent ??= {};
+      cfg.agent['state-manager'] = { disable: true };
+      denyWriteTools(cfg);
+      hook.failure = STATE_MANAGER_DELIVERY_FAILURE;
+      const code = err instanceof StateManagerDefinitionError ? err.code
+        : typeof err?.code === 'string' && /^E[A-Z0-9_]{2,24}$/.test(err.code)
+          ? `state_manager_${phase}_${err.code}` : `state_manager_${phase}_failed`;
+      hook.failureCode = code;
+      samsDebug.error('plugin', 'state_manager_definition_delivery_failed', { code });
+      console.error(`[SAMS code=${code}] ${STATE_MANAGER_DELIVERY_FAILURE}`); // debug-independent; no raw YAML text
+      try {
+        // A client request may itself await this instance's bootstrap. Never await it from a config hook.
+        void Promise.resolve(options.onFailure?.(hook.failure)).catch(() => {});
+      } catch { /* Denials and request-visible fault survive a toast failure. */ }
+    }
+  }, { failure: null as string | null, failureCode: null as string | null });
+  return hook;
 }
