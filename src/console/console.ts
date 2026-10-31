@@ -1,6 +1,7 @@
 /**
  * CP-stm-104 §3.2: the Search Console — a bounded, read-only report of SAMS's own health for reviewers and directors:
- * session-start currency and size (H-stale, H-size), search delivery (Q-empty, Q-hidden), stale fetches (F-stale) and
+ * session-start currency and size (H-stale, H-size), search delivery (Q-empty, Q-hidden, with holder-lane rows counted
+ * apart as `search.lane`, never as ranked rows), stale fetches (F-stale) and
  * the repair loop's queue health (items, outcomes and their verification; the SAMS check funnel; ownership pointers;
  * cost signals; opportunity; switches), with context figures and the review audit frame. Monitoring only: no figure
  * drives ranking or the offer. Missing sources report unknown, never zero.
@@ -14,7 +15,7 @@ import { citationRepointOnly, entryByNumber, parseNotes, readWrites, recordState
 import { buildQueue } from '../repair/queue.js';
 import { OWNERSHIP_CUE, citingSentences, entryNumber, type StateClass } from '../repair/keys.js';
 import { readFunnel } from './funnel.js';
-import { verifyRepair, type Verification } from './verify.js';
+import { laneRowsOf, verifyRepair, type Verification } from './verify.js';
 import { once } from './sql.js';
 
 export const CONSOLE_MAX_DAYS = 42;
@@ -79,6 +80,11 @@ function searchMetrics(rows: Observation[]) {
   const roleOf = (r: Observation) => (isSm(r.agent) ? 'state_manager' : r.agent ? 'working' : 'unknown');
   const qEmpty: Observation[] = [], zeroMatch: Observation[] = [], intentional: Observation[] = [], errors: Observation[] = [];
   let atRisk = 0, deferred = 0, deferredFollowed = 0, deferredPages = 0;
+  // CP-stm-114 (payload v3): Q-empty, zero-match and Q-hidden are defined on the rows the ranked list owes (CP-stm-104 §3.2:
+  // `total_matches` beyond the offset, `page`), so a holder-lane row, which is not owed, enters none of them. What the
+  // rendered output held of the lane is counted here apart, from the `delivered` flags; no figure gives a lane row a rank.
+  const lane = { owl_searches: 0, rows_selected: 0, rows_delivered: 0, searches_delivering: 0,
+    zero_match_searches_delivering: 0, q_empty_searches_delivering: 0, rows_at_risk: 0 };
   for (const r of v2) {
     const p = r.payload;
     if (p.error_code) { errors.push(r); continue; }
@@ -88,10 +94,15 @@ function searchMetrics(rows: Observation[]) {
     const produced = p.produced ?? {};
     const limit = produced.native_truncation;
     const crossed = !!limit && ((produced.utf8_bytes ?? 0) > limit.bytes || (produced.lines ?? 0) > limit.lines);
-    if (total === 0) zeroMatch.push(r);
+    const held = laneRowsOf(p), delivered = held.rows.filter(row => row.delivered).length;
+    if (held.owl) lane.owl_searches++;
+    lane.rows_selected += held.rows.length;
+    lane.rows_delivered += delivered;
+    if (delivered) lane.searches_delivering++;
+    if (total === 0) { zeroMatch.push(r); if (delivered) lane.zero_match_searches_delivering++; }
     else if (offset >= total) intentional.push(r);
-    else if (page.length === 0 || crossed) qEmpty.push(r);
-    if (crossed) atRisk += page.length;
+    else if (page.length === 0 || crossed) { qEmpty.push(r); if (delivered) lane.q_empty_searches_delivering++; }
+    if (crossed) { atRisk += page.length; lane.rows_at_risk += delivered; }
     const d = Number(p.presentation?.deferred_to_next_page ?? 0);
     if (d > 0) {
       deferred += d; deferredPages++;
@@ -110,6 +121,10 @@ function searchMetrics(rows: Observation[]) {
       v1: 'not computed in the console',
       examples: qEmpty.slice(-EXAMPLES).map(r => ({ query: String(r.payload?.request?.values?.query ?? '').slice(0, 120), total_matches: r.payload?.total_matches, agent: r.agent })) },
     q_hidden: { rows_at_risk: atRisk, deferred_rows: deferred, deferred_pages: deferredPages, deferred_pages_followed: deferredFollowed },
+    // CP-stm-114: holder-lane rows, in rows and searches of the v2+ native, non-error population above. `owl_searches` is the
+    // denominator (searches carrying OWL facts); a selected row the output omitted is in `rows_omitted`, not delivered.
+    lane: { ...lane, rows_omitted: lane.rows_selected - lane.rows_delivered,
+      unit: 'lane rows are unranked and are counted in none of q_empty, zero_match or q_hidden; searches_delivering counts searches that showed at least one' },
   };
 }
 
@@ -473,6 +488,7 @@ export function projectConsole(db: Database, deps: { sessionDb?: Database | null
       `H-stale: ${typeof starts.h_stale === 'object' && 'held_cited_not_current' in starts.h_stale ? JSON.stringify((starts.h_stale as any).held_cited_not_current?.citations ?? (starts.h_stale as any).held_cited_not_current) : 'no sample'} marked citations in the latest start; redirects ${typeof starts.h_stale === 'object' && 'redirects' in starts.h_stale ? (starts.h_stale as any).redirects : 'unknown'}`,
       `H-size: status ${starts.h_size.days[0]?.status_tokens ?? 'unknown'} tokens at the latest sample`,
       `Q-empty: ${search.q_empty.count} of ${search.v2_searches} v2 searches (${search.q_empty.roots} roots); Q-hidden at risk ${search.q_hidden.rows_at_risk} rows, deferred ${search.q_hidden.deferred_rows}`,
+      ...(search.lane.owl_searches ? [`Lane (unranked; in none of the figures above): ${search.lane.rows_delivered} rows delivered by ${search.lane.searches_delivering} of ${search.lane.owl_searches} OWL searches; selected but omitted ${search.lane.rows_omitted}`] : []),
       `F-stale: ${fetch.f_stale.requested_ids} requested IDs not current at fetch (${fetch.f_stale.roots} roots)`,
       `Queue: eligible ${queue.items.eligible}, routed ${queue.outcomes.routed}, stuck ${queue.outcomes.stuck}, offers ${queue.switches.suspended ? 'suspended' : queue.switches.repair_offers === false ? 'off' : queue.switches.repair_offers === true ? 'on' : 'unknown'}`,
       `SAMS check: written ${funnel.written ?? 'unknown'}, forwarded ${funnel.forwarded ?? 'unknown'}, recorded ${funnel.recorded} (${funnel.state})`,

@@ -247,19 +247,24 @@ describe('CP-114 sams_search description', () => {
       expect(d).not.toContain('ranked by meaning similarity, weighted query-term coverage and entry type, confidence and status.');
     }
     const sentences = SEARCH_RANKING_DESCRIPTION.split('. ');
+    expect(sentences).toHaveLength(3);
     const preference = sentences.filter(s => s.includes('entry type, confidence and status'));
     expect(preference).toHaveLength(1);
-    expect(preference[0]).toContain('earlier ranking can apply');
-    expect(preference[0]).toContain('earlier embedding model');
+    expect(preference[0]).toMatch(/^Otherwise the earlier ranking can apply: /); // the only place the preference product is named
     expect(sentences[0]).not.toMatch(/confidence|status|entry type/);
+    expect(sentences[1]).not.toMatch(/confidence|status|entry type/);
   });
 
   test('later-passage rows and literal routing are described by what the output and the router show, scoped to the regime that has them', () => {
-    expect(SEARCH_RANKING_DESCRIPTION).toContain('A `lane` row can follow the ranked rows');
-    expect(SEARCH_RANKING_DESCRIPTION).toContain('has no rank');
-    expect(SEARCH_RANKING_DESCRIPTION).toContain('not counted in total_matches or paging');
-    expect(SEARCH_RANKING_DESCRIPTION).toContain('only one CP identifier (CP-stm-114) or one double-quoted phrase returns just the entries containing it, or is ranked as above when none does');
-    expect(SEARCH_RANKING_DESCRIPTION).toContain('no lane rows or literal routing');
+    // the OWL window / lead distinction: words together in one passage; meaning of the opening
+    expect(SEARCH_RANKING_DESCRIPTION).toContain('query words found together in one passage and by meaning similarity of the entry\'s opening');
+    // the gate precedes the behaviors it governs
+    const gate = SEARCH_RANKING_DESCRIPTION.indexOf('With the current embedding model,');
+    expect(gate).toBeGreaterThan(0);
+    expect(SEARCH_RANKING_DESCRIPTION.indexOf('`lane`')).toBeGreaterThan(gate);
+    expect(SEARCH_RANKING_DESCRIPTION.indexOf('CP identifier')).toBeGreaterThan(gate);
+    expect(SEARCH_RANKING_DESCRIPTION).toContain('a long entry that matched in a later passage can follow the ranked rows as an unranked `lane` row');
+    expect(SEARCH_RANKING_DESCRIPTION).toContain('only one CP identifier or one double-quoted phrase returns only the entries containing it, else is ranked as above');
     // CP-109: the entry-ID route and the citing-entry limit are other sentences, untouched; the new literal route is not an entry-ID route
     expect(SEARCH_RANKING_DESCRIPTION).not.toContain('entry ID');
     for (const d of [native, bridge]) {

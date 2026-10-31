@@ -16,6 +16,20 @@ import { once } from './sql.js';
 export type Verification = 'valid' | 'delivered' | 'pending' | 'unverified' | 'not_computed';
 export const UNVERIFIED_AFTER_MS = 14 * 24 * 3600 * 1000;
 
+/**
+ * CP-stm-114 (A2 payload v3): the holder-lane rows one search record carries, each with the `delivered` flag read from
+ * the rendered output when the record was written. `owl` is false for a record with no OWL facts (every version-1 and
+ * -2 record, the legacy regimes, an error response). A lane row is not a ranked row: nothing here reads `page`, and no
+ * rank is assigned or inferred. A row the ranker selected and the output omitted is `delivered: false`.
+ */
+export function laneRowsOf(payload: unknown): { owl: boolean; rows: Array<{ canonical_id: string | null; delivered: boolean }> } {
+  const owl = (payload as { owl?: unknown } | null | undefined)?.owl;
+  if (!owl || typeof owl !== 'object') return { owl: false, rows: [] };
+  const rows = (owl as { lane?: { rows?: unknown } }).lane?.rows;
+  return { owl: true, rows: Array.isArray(rows)
+    ? rows.map((row: any) => ({ canonical_id: typeof row?.canonical_id === 'string' ? row.canonical_id : null, delivered: row?.delivered === true })) : [] };
+}
+
 const sqliteMs = (value: string): number => Date.parse(value.includes('T') ? value : `${value.replace(' ', 'T')}Z`);
 const decoded = (value: string | null | undefined): string | null => value === undefined ? null : value === 'null' ? null : value;
 
@@ -151,6 +165,9 @@ function fetchedWhole(ctx: VerifyContext, outcome: FindingOutcome, fixedAt: stri
 
 /**
  * Matching: a later working-agent v2 page presented the target within native limits while title/tags held the value.
+ * The page is what the output showed: a ranked row, or (payload v3) a holder-lane row the rendered output held
+ * (`delivered`, never merely selected). The status carries no rank and does not say which; a lane-only presentation is
+ * the same exposure of the entry, not evidence of where search ranked it.
  * Audit D3: a successor's creation row journals only content, so for a creation the repaired fields are those whose
  * value at creation (reconstructed from the later history) differs from the predecessor's; unknown → both.
  */
@@ -186,7 +203,9 @@ function verifyMatching(ctx: VerifyContext, entryPk: number, outcome: FindingOut
       const payload = JSON.parse(row.payload_json) as { page?: Array<{ canonical_id?: string }>; produced?: { utf8_bytes?: number; lines?: number; native_truncation?: { bytes: number; lines: number } | null } };
       const produced = payload.produced;
       const within = !!produced?.native_truncation && (produced.utf8_bytes ?? 0) <= produced.native_truncation.bytes && (produced.lines ?? 0) <= produced.native_truncation.lines;
-      if (within && (payload.page ?? []).some(p => typeof p.canonical_id === 'string' && ids.has(p.canonical_id))) return 'delivered';
+      const ranked = (payload.page ?? []).some(p => typeof p.canonical_id === 'string' && ids.has(p.canonical_id));
+      const lane = laneRowsOf(payload).rows.some(l => l.delivered && l.canonical_id !== null && ids.has(l.canonical_id));
+      if (within && (ranked || lane)) return 'delivered';
     } catch { /* unreadable payload: skip */ }
   }
   return null;
