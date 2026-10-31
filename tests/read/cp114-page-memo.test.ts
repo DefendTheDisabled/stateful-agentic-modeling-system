@@ -8,6 +8,7 @@
  * does not see; (3) the edge cases (transaction, reopened handle, TEMP shadow, counter-reset attempts, no token, capacity,
  * eviction); plus a differential check of the three read seams on random graphs.
  * Author: Assistant-Sonnet (ses_e6e2c20c5ffeMeGlRcnYSUXIHM) 2026-10-31T07:53-05:00
+ * Edited by: Assistant-Sonnet (ses_e6dc372b6ffeF3Y83tirtHXIS2) 2026-10-31T09:02-05:00 - audit S2: the replay test now has to succeed, show the replay route and show no memo use
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
@@ -432,15 +433,60 @@ describe('CP114 I1 page memo: edge cases', () => {
     db.close();
   });
 
-  test('replay (asOf): no memo for the call', async () => {
-    fresh(); const db = open(); resetAll();
-    await run(db, Q);
-    const v0 = PAGE_MEMO.stats.views;
-    const asOf = new Date(Date.now() + 60_000).toISOString();
-    const withReplay = await run(db, Q, {}, { tuning: { asOf } }).catch(e => `threw: ${(e as Error).message}`);
-    expect(PAGE_MEMO.stats.views).toBe(v0);
-    expect(typeof withReplay).toBe('string');
-    db.close();
+  /**
+   * Replay (asOf) gets no memo: search.ts builds no corpus call under replay, and the memo view is made only from a corpus call's token.
+   * Nothing below is caught, so a replay that THROWS fails these tests. A thrown error is not the only way to fail quietly, though:
+   * a fault inside the B2c evaluation is swallowed into the L1 fallback (a page, no exception, and no memo use either), so each test
+   * also needs the trace to show that the call ran the replay route AND the B2c/OWL page phase, where a memo view would be made.
+   * The bound lies after every fixture write, so the replay reads the stored state and the page it must deliver is known: the
+   * ordinary call's rows, sink and presentation facts, except the cited-currency facts, which replay suppresses (currency there
+   * would be today's, not the replayed). The measure of memo use is checked against an ordinary call (the same counters DO move there).
+   */
+  describe('replay (asOf)', () => {
+    const asOf = '2040-01-01T00:00:00.000Z';
+    async function traced(db: Database, tuning: Record<string, unknown>, o: RunOpts = {}) {
+      let trace: any = null;
+      const out = await run(db, Q, {}, { ...o, tuning: { ...tuning, trace: (t: unknown) => { trace = t; } } });
+      return { out, trace };
+    }
+    const replayed = (db: Database, o: RunOpts = {}) => traced(db, { asOf }, o);
+    const memoUse = (db: Database) => ({ ...PAGE_MEMO.stats, size: pageMemoSizeOf(db) });
+    function expectReplayRan(db: Database, r: { out: string; trace: any }) {
+      expect(r.trace).not.toBeNull();
+      expect(r.trace.as_of).toBe(asOf); // the bound it was asked for ...
+      expect(r.trace.reconstruction.entries_created_by_as_of).toBe(db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM state_entries').get()!.n); // ... reconstructed for every row
+      expect(r.trace.gathering).toMatchObject({ applied: 'exhaustive', complete: true, degraded_reason: null }); // B2c, not the L1 fallback
+      expect(r.trace.owl).toBeDefined(); // the OWL page phase ran
+      expect(parsed(r.out).delivered).toBeGreaterThan(30);
+      expect(citedOf(r.out, W.citer)).toBeUndefined(); // the citer is on the page with real citations, and replay delivers no currency for them
+      for (const id of W.chain.slice(0, 12)) expect(rowOf(r.out, id).superseded_by).toBe(W.head); // while its successor walks ran (live, under replay)
+    }
+
+    test('a cold connection: the replay succeeds on the replay route, and no memo view is made, read or filled', async () => {
+      fresh(); const db = open(); resetAll();
+      const r = await replayed(db);
+      expectReplayRan(db, r);
+      expect(memoUse(db)).toEqual({ views: 0, resets: 0, evictions: 0, hits: 0, misses: 0, size: 0 });
+      expect((await replayed(db, { memo: 'off' })).out).toBe(r.out); // the page is the unmemoised path's
+      db.close();
+    });
+
+    test('a warm connection: the replay reads nothing from the memo and adds nothing to it, and delivers the ordinary call\'s page', async () => {
+      fresh(); const db = open(); resetAll();
+      // an ordinary call fills this connection's memo, which shows what the measure and the trace look like when the memo IS used and the route is NOT replay
+      const ordinary = await traced(db, {});
+      expect(ordinary.trace.as_of).toBeNull(); expect(ordinary.trace.reconstruction).toBeNull();
+      expect(citedOf(ordinary.out, W.citer)).toEqual(baseCited());
+      const warm = memoUse(db);
+      expect(warm.views).toBe(1); expect(warm.misses).toBeGreaterThan(50); expect(warm.size).toBeGreaterThan(50);
+      const r = await replayed(db);
+      expectReplayRan(db, r);
+      expect(memoUse(db)).toEqual(warm); // no view, no hit, no miss, no fill, no reset, no eviction
+      const [o, p] = [parsed(ordinary.out), parsed(r.out)];
+      expect(p.rows).toEqual(o.rows); expect(p.sink).toEqual(o.sink); expect(p.total).toBe(o.total); expect(p.delivered).toBe(o.delivered);
+      expect(p.facts).toEqual(o.facts.map(([id, f]) => [id, (({ cited: _cited, ...rest }) => rest)(f)]));
+      db.close();
+    });
   });
 
   test('capacity per connection: over the limit the next call starts the memo again (counted), the page is unchanged, and a population above the limit refills every call', async () => {

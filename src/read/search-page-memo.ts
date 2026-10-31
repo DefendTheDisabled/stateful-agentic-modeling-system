@@ -2,6 +2,7 @@
  * CP-stm-114 I1 (redesign 1, F1; test build only, like the corpus cache whose trust it borrows): a per-connection memo of the
  * state_entries facts the search page phase reads again on every call. A computation-only revision: every page, lane and
  * rendered output equals the unmemoised path's (PAGE_MEMO.mode 'off'). Author: Assistant-Sonnet (ses_e6e2c20c5ffeMeGlRcnYSUXIHM) 2026-10-31T07:24-05:00
+ * Edited by: Assistant-Sonnet (ses_e6dc372b6ffeF3Y83tirtHXIS2) 2026-10-31T08:58-05:00 - audit S1: lifetime and limit comments corrected (comments only)
  *
  * Why: the page phase of an include_archived OWL call walks the supersession chain of each archived page row (two reads per hop,
  * about 60 hops per row on the Oct-27 state-model copy) and resolves each row's citations (address lookups and replacement
@@ -36,9 +37,15 @@
  * memo, the original code. Under 'stale-control' (NEGATIVE CONTROL ONLY) a connection's memo, once it has state, is trusted
  * whatever the token says; the freshness tests show it gives a different page after each write.
  *
- * Bound: entries are counted across the four maps. A connection whose memo holds more than limitPerDb entries starts again
- * at its next call (one call may exceed it); when all connections together hold more than limitTotal, the next call drops every
- * memo. A memo lives with its connection handle (a WeakMap), so a reopened handle starts empty and nothing outlives a closed one.
+ * Bound (SOFT limits on entry COUNTS, not on bytes, and per connection object, not per database file): entries are counted across
+ * the four maps, and an array value (a row's children, an entry's cited numbers) counts as one entry whatever its length; row
+ * metadata strings vary in size. A connection object whose memo holds more than limitPerDb (40,000) entries starts again at its next
+ * eligible call, and when all connection objects' memos together hold more than limitTotal (80,000) the next eligible call drops
+ * every memo. Both are checked at that call (pageMemoFor), never while a call fills the memo, so one call may exceed them.
+ * Lifetime: the memo belongs to the Database wrapper object (a WeakMap key), so a reopened handle is a new object and starts empty,
+ * and one object's memo is never served to another. There is no close hook: a closed wrapper that is still referenced keeps its
+ * entries (they are never served to a reopened handle) until a later eviction clears them or the wrapper and any view of it
+ * become unreachable, when the state is eligible for collection.
  */
 import type { Database, Statement } from 'bun:sqlite';
 import { ADDRESS_PRESENT_SQL, ownProjectForms, type AddressReads, type OwnAddressRow, type OwnProjectForms } from '../core/citations.js';
@@ -50,9 +57,12 @@ export type PageMemoMode = 'on' | 'off' | 'stale-control';
 export const PAGE_MEMO = {
   /** Test seam. 'on' (default); 'off': no memo, the original code; 'stale-control': NEGATIVE CONTROL ONLY, see the module comment. */
   mode: 'on' as PageMemoMode,
-  /** Entries one connection's memo may hold before it starts again. */
+  /**
+   * Soft limit in entries (not bytes; an array value is one entry), per connection OBJECT, not per database file (the name says Db;
+   * the key is the Database wrapper): over it, that object's memo starts again at its next eligible call, not while a call fills it.
+   */
   limitPerDb: 40_000,
-  /** Entries all connections' memos may hold together before every memo is dropped. */
+  /** Soft limit in entries over all connection objects' memos together: over it, the next eligible call drops every memo. */
   limitTotal: 80_000,
   stats: { views: 0, resets: 0, evictions: 0, hits: 0, misses: 0 },
 };
@@ -74,7 +84,9 @@ class MemoState {
   clear(): void { this.rows.clear(); this.kids.clear(); this.addr.clear(); this.nums.clear(); this.size = 0; }
 }
 
+/** One memo state per Database wrapper object, not per file. No close hook: the state is eligible for collection once the wrapper and any view of it are unreachable. */
 const STATES = new WeakMap<Database, MemoState>();
+/** Weak references to the states, for the aggregate count and the total eviction only; they keep nothing alive and dead ones are dropped at the next scan. */
 const LIVE = new Set<WeakRef<MemoState>>();
 
 /** Test seam: drop every memo and zero the counters (the mode and limits are the test's to set and restore). */
@@ -95,7 +107,7 @@ export function pageMemoCountsOf(db: Database): { rows: number; kids: number; ad
 /**
  * The memo view for one call, or null when there is none to use. `token` is the connection token the call's corpus call read
  * inside the call's snapshot (OwlCorpusCall.token); the memo is valid for the connection exactly while it equals the token the
- * memo's facts were read under.
+ * memo's facts were read under. The soft limits (module comment, Bound) are applied here, at the start of an eligible call.
  */
 export function pageMemoFor(db: Database, token: string | null): PageMemo | null {
   if (PAGE_MEMO.mode === 'off' || token === null) return null;
