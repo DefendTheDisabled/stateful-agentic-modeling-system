@@ -1,0 +1,114 @@
+/** CP-stm-114 production boundary: frozen profile, request-wide space choice, and raw-vector cosines.
+ * Regime order is session 3's ISC 13809, not a tuning policy. CP-108 owns family/query availability.
+ * Author: Partner-GPT 2026-10-31T14:39-05:00
+ */
+import type { Database } from 'bun:sqlite';
+import type { EmbeddingProvider } from '../types.js';
+import { queryVector, type QueryVectorResult } from '../embedding/query.js';
+import { providerForSpace } from '../embedding/space-query.js';
+import { readStateVectors, stateSpaces, type StateSpaceStatus, type StateVectorRequestRow } from '../embedding/state-vectors.js';
+import type { MeaningSkipReason } from '../embedding/vector-space.js';
+import { OWL_ALL_ON, type OwlEntryModel, type OwlParams } from './search-owl.js';
+import { withSearchReadSnapshot } from './search-experiment.js';
+
+export const OWL_8B_LABEL = 'Qwen3-Embedding-8B/q8_0/tq1';
+export const OWL_PRODUCTION_8B: OwlParams = Object.freeze({ lambda: 0.135, c0: 0.15, wP: 0, sigmaFloor: null,
+  t: 0.3824114946927753, reference: Object.freeze({ mu: 0.36434217479078, sigma: 0.0575440949583295 }),
+  switches: OWL_ALL_ON, idfScope: 'population' });
+export type StateSearchRegime = 'owl' | 'owl-words' | 'b2c-nomic' | 'b2c-words';
+export interface OwlProductionInput { readonly spaceId: string; readonly query: Float64Array | null }
+export interface StateSearchPlan { readonly regime: StateSearchRegime; readonly query: QueryVectorResult; readonly owl?: OwlProductionInput }
+export interface StateSearchHome { readonly db: Database; readonly meaning: boolean; readonly unavailable?: boolean }
+
+/** Old unopened homes still use the existing nomic reader; a newer stamp never grants an 8B family. */
+function spacesOf(db: Database): { legacy: boolean; spaces: readonly StateSpaceStatus[] } {
+  return withSearchReadSnapshot(db, () => {
+    let migrated = false;
+    try { migrated = !!db.query("SELECT 1 FROM schema_migrations WHERE version=21 AND name='cp108_vector_space_switch'").get(); }
+    catch { /* Pre-migration databases retain their existing reader. */ }
+    if (!migrated) return { legacy: true, spaces: [] };
+    const read = stateSpaces(db);
+    return { legacy: false, spaces: Array.isArray(read) ? read : [] };
+  });
+}
+
+export async function prepareStateSearch(homes: readonly StateSearchHome[], provider: EmbeddingProvider | null | undefined,
+  text: string): Promise<StateSearchPlan> {
+  const states = homes.map(home => home.unavailable ? { legacy: false, spaces: [] } : spacesOf(home.db));
+  const active = states.map(s => s.spaces.find(x => x.role === 'active' && x.qualified && x.label === OWL_8B_LABEL));
+  const owlSpace = active[0]?.spaceId;
+  const owlScope = homes.length > 0 && !!owlSpace && active.every(x => x?.spaceId === owlSpace);
+  const empty: QueryVectorResult = { vector: null, space: null };
+  const embed = async (spaceId: string | undefined): Promise<QueryVectorResult> => {
+    if (!provider || !homes.some(h => h.meaning)) return empty;
+    const selected = spaceId ? providerForSpace(provider, spaceId) : { provider };
+    if (!selected.provider) return { vector: null, space: null, meaning_skipped: { reason: selected.reason } };
+    const result = await queryVector(selected.provider, text, 'sams_search');
+    if (result.vector && spaceId && result.space?.spaceId !== spaceId) {
+      return { vector: null, space: null, meaning_skipped: { reason: 'space_mismatch' } };
+    }
+    return result;
+  };
+  let missed = empty;
+  if (owlScope && homes.every(h => h.meaning)) {
+    // Await the provider's bounded G-COLD path; do not create a second timeout or call cold start an outage.
+    missed = await embed(owlSpace);
+    if (missed.vector) return { regime: 'owl', query: missed, owl: { spaceId: owlSpace!, query: owlUnitQuery(missed.vector) } };
+  }
+  const isNomic = (s: StateSpaceStatus) => s.label.startsWith('nomic-embed-text-v1.5/');
+  const nomicMaintained = states.every(s => s.legacy || s.spaces.some(isNomic));
+  if (!owlScope || nomicMaintained) {
+    const nomic = states.flatMap(s => s.spaces).find(isNomic)?.spaceId;
+    const result = await embed(nomic);
+    if (result.vector) return { regime: 'b2c-nomic', query: result };
+    if (!owlScope) return { regime: 'b2c-words', query: result };
+    missed = result.meaning_skipped || result.semantic_unavailable ? result : missed;
+  }
+  return { regime: 'owl-words', query: missed, owl: { spaceId: owlSpace!, query: null } };
+}
+
+/** Same Float32 -> Float64 normalization as the frozen owl-lib unitVec, without re-rounding. */
+export function owlUnitQuery(vector: Float32Array): Float64Array {
+  let square = 0; for (const x of vector) square += x * x;
+  const norm = Math.sqrt(square);
+  if (!(norm > 0) || !Number.isFinite(norm)) throw new Error('CP114_QUERY_VECTOR_INVALID');
+  return Float64Array.from(vector, x => x / norm);
+}
+const NORMS = new WeakMap<Float32Array, Map<number, number>>();
+function cosine(vector: Float32Array, offset: number, query: Float64Array): number | null {
+  let norms = NORMS.get(vector); if (!norms) { norms = new Map(); NORMS.set(vector, norms); }
+  let norm = norms.get(offset);
+  if (norm === undefined) {
+    let square = 0; for (let j = 0; j < query.length; j++) { const x = vector[offset + j]!; square += x * x; }
+    norm = Math.sqrt(square); norms.set(offset, norm);
+  }
+  if (!(norm > 0) || !Number.isFinite(norm)) return null;
+  let sum = 0; for (let j = 0; j < query.length; j++) sum += query[j]! * (vector[offset + j]! / norm);
+  return Number.isFinite(sum) ? sum : null;
+}
+
+export interface OwlCosines { leads: Map<number, number>; pieces: Map<number, Float64Array>; reason?: MeaningSkipReason; spanRefused: number }
+/** Caller owns the snapshot and supplies the current raw-content SHA from its corpus/model read. */
+export function productionOwlCosines(db: Database, input: OwlProductionInput,
+  rows: readonly (StateVectorRequestRow & { readonly model: OwlEntryModel })[]): OwlCosines {
+  const out: OwlCosines = { leads: new Map(), pieces: new Map(), spanRefused: 0 };
+  if (!input.query) return out;
+  const read = readStateVectors(db, input.spaceId, rows);
+  if (!read.ok) return { ...out, reason: read.reason };
+  if (read.spaceId !== input.spaceId || read.dims !== input.query.length) return { ...out, reason: 'space_mismatch' };
+  for (const row of rows) {
+    const value = read.get(row.id);
+    if (!value) continue;
+    if (value.lead) { const c = cosine(value.lead, 0, input.query); if (c !== null) out.leads.set(row.id, c); }
+    const p = value.pieces;
+    if (!p) continue;
+    if (p.n !== row.model.spans.length || p.vectors.length !== p.n * read.dims || p.spans.length !== 2 * p.n
+      || row.model.spans.some((span, k) => span.start !== p.spans[2 * k] || span.end !== p.spans[2 * k + 1])) {
+      out.spanRefused++; continue;
+    }
+    const values = new Float64Array(p.n); let good = true;
+    for (let k = 0; k < p.n; k++) { const c = cosine(p.vectors, k * read.dims, input.query); if (c === null) { good = false; break; } values[k] = c; }
+    if (good) out.pieces.set(row.id, values);
+  }
+  return out;
+}

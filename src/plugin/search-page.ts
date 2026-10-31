@@ -46,6 +46,20 @@ export interface SearchPageOptions {
    * that was measured (audit confirmation F6). The partial-row clause is the presenter's own and is not taken from here.
    */
   noteClauses?: (deliveredRows: readonly Readonly<Record<string, unknown>>[]) => ReadNoteClauses;
+  /** CP-stm-114 OWL test seam only (absent: the page is byte-unchanged). */
+  owl?: OwlPageRendering;
+}
+
+/**
+ * CP-stm-114 3.6 (test build): a passages-form page row whose winning window is not the head shows that window's span
+ * (a preview that cannot carry the whole span says so and keeps the fetch cue); lane rows follow the page, each shown
+ * only when its ID, label and whole span fit the budget left after the page (page rows are never shortened for it).
+ * The row wording is provisional (ruling 2c: /prompt-craft before adoption).
+ */
+export interface OwlPageRendering {
+  passages?: ReadonlyMap<string, { start: number; end: number }>;
+  lane?: readonly { entry_id: string; project_id?: string; title: string | null; summary: string | null; start: number; end: number; text: string }[];
+  laneLabel: string;
 }
 
 export interface SearchPage {
@@ -56,6 +70,8 @@ export interface SearchPage {
   /** What the page displayed, for the A2 observation. */
   facts: SearchPresentationFacts;
   effectiveOffset: number;
+  /** CP-stm-114 OWL test seam only: lane rows shown after the page and omitted for want of room. */
+  owl?: { lane_shown: number; lane_omitted: number };
 }
 
 const PASSAGE_OPTIONS = {
@@ -90,7 +106,8 @@ function deepFreeze<T>(value: T): T {
 export const searchPageLine = searchPageText; // wording: read-output-text.ts
 
 /** One row in a given form: the read layer's keys in order without `highlight`, the body last (D-4, D-28). */
-function rowInForm(row: SearchResult, form: SearchRowForm, facts: EntryPresentationFacts | undefined, passages: () => { parts: ShownPassage[]; otherMatches: number }): Record<string, unknown> {
+function rowInForm(row: SearchResult, form: SearchRowForm, facts: EntryPresentationFacts | undefined, passages: () => { parts: ShownPassage[]; otherMatches: number },
+  owlSpan?: { start: number; end: number }): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   const source = row as unknown as Record<string, unknown>;
   for (const key of Object.keys(source)) {
@@ -114,7 +131,13 @@ function rowInForm(row: SearchResult, form: SearchRowForm, facts: EntryPresentat
   } else {
     out.opening = openingExcerpt(content, SEARCH_EXCERPT_BYTES);
   }
-  if (form === 'passages') {
+  if (form === 'passages' && owlSpan) {
+    // CP-stm-114 3.6: the winning window's span; a preview that cannot carry it whole says so (the fetch cue stays).
+    const text = content.slice(owlSpan.start, owlSpan.end), partial = utf8Length(text) > SEARCH_PASSAGE_ROW_BYTES;
+    out.passages = [{ text: partial ? `${openingExcerpt(text, SEARCH_PASSAGE_ROW_BYTES - 3)}…` : text }];
+    out.passage_span = [owlSpan.start, owlSpan.end];
+    if (partial) out.passage_partial = true;
+  } else if (form === 'passages') {
     const selected = passages();
     out.passages = selected.parts;
     out.other_matches = selected.otherMatches;
@@ -154,7 +177,7 @@ export function presentSearchPage(raw: SearchOutput & Record<string, unknown>, o
     const key = `${i}:${form}`;
     let hit = rowCache.get(key);
     if (!hit) {
-      hit = rowInForm(rows[i], form, options.facts.get(rows[i].entry_id), () => passagesOf(i));
+      hit = rowInForm(rows[i], form, options.facts.get(rows[i].entry_id), () => passagesOf(i), options.owl?.passages?.get(rows[i].entry_id));
       rowCache.set(key, hit);
     }
     return hit;
@@ -222,11 +245,27 @@ export function presentSearchPage(raw: SearchOutput & Record<string, unknown>, o
     if (n > 1) { n--; deferred++; continue; }
     break; // accepted residual: one summary row still over the budget (D-14)
   }
-  const value = build();
+  let value = build();
 
   const delivered = (value.results as Record<string, unknown>[]);
+  // CP-stm-114 3.6: lane rows after the page, each only when its ID, label and whole span fit the remaining budget.
+  let owlFacts: SearchPage['owl'];
+  if (options.owl) {
+    const shownLane: Record<string, unknown>[] = [];
+    let omitted = 0;
+    for (const l of options.owl.lane ?? []) {
+      const row: Record<string, unknown> = { lane: options.owl.laneLabel, entry_id: l.entry_id, ...(l.project_id !== undefined ? { project_id: l.project_id } : {}),
+        title: l.title, ...(l.summary ? { summary: l.summary } : {}), span: [l.start, l.end], passage: l.text };
+      const trial = { ...value, results: [...delivered, ...shownLane, row] };
+      if (utf8Length(formatSearchOutputText(trial)) <= options.budget && n + shownLane.length + 1 + 4 <= READ_OUTPUT_MAX_LINES) shownLane.push(row);
+      else omitted++;
+    }
+    if (shownLane.length) value = { ...value, results: [...delivered, ...shownLane] };
+    owlFacts = { lane_shown: shownLane.length, lane_omitted: omitted };
+  }
   return {
     value,
+    ...(owlFacts ? { owl: owlFacts } : {}),
     returnedRows: rows.slice(0, n),
     effectiveOffset,
     facts: {
