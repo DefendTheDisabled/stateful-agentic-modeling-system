@@ -90,8 +90,8 @@ const expectedInventory: Array<[Target, Mode, string, string | null, boolean]> =
   ['project', 'read', 'SELECT', null, true],
   ['project', 'read', 'SELECT', null, false],
   ['project', 'read', 'SELECT', null, false],
-  ['federation', 'read', 'SELECT', null, false],
-  ['federation', 'write', 'INSERT', 'registry_entries', true],
+  ['federation', 'write', 'INSERT', 'registry_entries', true], // CP-stm-109 C11: type_seq allocated inside the INSERT,
+  ['federation', 'read', 'SELECT', null, true], // then the new row read back by session and title
   ['federation', 'write', 'INSERT', 'registry_project_associations', true],
   ['project', 'read', 'SELECT', null, true],
   ['project', 'read', 'SELECT', null, true],
@@ -146,8 +146,8 @@ describe('sams-schema Useful Query Patterns executable corpus', () => {
     expect(examples.filter(example => example.mode === 'read')).toHaveLength(11);
     expect(examples.filter(example => example.mode === 'write')).toHaveLength(7);
     expect(examples.filter(example => example.mode === 'maintenance')).toHaveLength(0);
-    expect(examples.filter(example => example.hasPlaceholders)).toHaveLength(14);
-    expect(examples.filter(example => !example.hasPlaceholders && example.mode === 'read')).toHaveLength(4);
+    expect(examples.filter(example => example.hasPlaceholders)).toHaveLength(15);
+    expect(examples.filter(example => !example.hasPlaceholders && example.mode === 'read')).toHaveLength(3);
 
     for (const example of examples) {
       expect(stripSingleQuotedStringsForSemicolonCheck(example.sql)).not.toContain(';');
@@ -167,7 +167,7 @@ describe('sams-schema Useful Query Patterns executable corpus', () => {
 
   test('prepares every placeholder example byte-exact against its disposable schema', () => {
     const examples = parseUsefulQueryExamples().filter(example => example.hasPlaceholders);
-    expect(examples).toHaveLength(14);
+    expect(examples).toHaveLength(15);
     for (const example of examples) {
       const targetDb = example.target === 'federation' ? federationDb : projectDb;
       expect(() => {
@@ -179,7 +179,7 @@ describe('sams-schema Useful Query Patterns executable corpus', () => {
 
   test('executes all self-contained reads through executeSamsSQL without transport normalization', () => {
     const examples = parseUsefulQueryExamples().filter(example => !example.hasPlaceholders);
-    expect(examples).toHaveLength(4);
+    expect(examples).toHaveLength(3);
     for (const example of examples) {
       expect(example.mode).toBe('read');
       const result = executeSamsSQL(projectDb, projectDb, {

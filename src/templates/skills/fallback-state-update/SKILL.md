@@ -4,7 +4,7 @@ description: "State-manager: markdown-state protocols for confirmed `markdown_le
 ---
 
 # Fallback State Update — Markdown State Protocols
-Edited by: Partner-Opus 2026-09-23T09:39-05:00 — CP-stm-075: prompt optimization and correctness repairs.
+Edited by: Partner-Opus 2026-10-27T20:29-05:00 — CP-stm-109 text candidate; history and reasons are in Git.
 
 ## Purpose
 
@@ -14,7 +14,7 @@ Markdown-state mechanics for state-manager after the authority in Assessing Your
 
 ## Assessing Your Situation
 
-Activate this skill only with confirmed `markdown_legacy`, `markdown_emergency`, or caller-explicit `explicit_dual_write` authority. Missing SAMS injection alone is not fallback authority. Database/config/file presence also does not choose a backend. For `explicit_dual_write`, preserve the declared primary authority, exact paths, ordered sides, and independent partial-result reporting from state-manager's mode contract.
+Activate this skill only with confirmed `markdown_legacy`, `markdown_emergency`, or caller-explicit `explicit_dual_write` authority. Missing SAMS injection alone is not fallback authority. Database/config/file presence also does not choose a backend. For `explicit_dual_write`, preflight SAMS health, exact markdown paths, git status, authority, and sole-writer ownership. Write SAMS first unless explicit recovery authority declares markdown authoritative. Verify the first side before attempting the second. Report both results independently. If the first fails, do not write the second without new recovery authority; if the second fails, report the partial result and reconciliation need. Never destructively roll back a governed semantic write merely to imitate cross-backend atomicity.
 
 State-manager is the sole markdown-state writer. Other agents identify state-worthy understanding and task state-manager with the exact mode, sources, authority, and approved paths. If authority, source freshness, or conflict disposition is ambiguous, ask rather than guess.
 

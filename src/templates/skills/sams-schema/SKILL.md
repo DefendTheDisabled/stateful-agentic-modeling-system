@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Assistant-Sonnet 2026-10-28T13:17-05:00 — CP-stm-113: file-search observation schema reference and query pattern; earlier history is in Git.
+Edited by: Partner-Opus 2026-10-30T19:42-05:00 — Build N+1 composition: CP-stm-109 text with the CP-stm-111/113 schema references; history and reasons are in Git.
 
 ## Purpose
 
@@ -498,18 +498,17 @@ Use `sams_search` with `subject_type`/`subject_id` filters to check semantic sim
 
 ### 6. Registry operations (federation target)
 
-**Get next type_seq for a new TODO entry:**
-**Invocation:** `target: 'federation'`, `mode: 'read'`
-```sql
-SELECT COALESCE(MAX(type_seq), 0) + 1 AS next_seq
-FROM registry_entries WHERE entry_type = 'todo'
-```
-
-**Insert new registry entry:**
+**Insert a new registry entry** (a TODO here), allocating its `type_seq` inside the INSERT so that concurrent writers cannot take the same number:
 **Invocation:** `target: 'federation'`, `mode: 'write'`, `write_tables: ['registry_entries']`
 ```sql
 INSERT INTO registry_entries (entry_type, type_seq, title, content, status, priority, source_type, created_by_agent, created_in_session, created_in_project)
-VALUES ('todo', ?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, ?8)
+VALUES ('todo', (SELECT COALESCE(MAX(type_seq), 0) + 1 FROM registry_entries WHERE entry_type = 'todo'), ?1, ?2, 'open', ?3, ?4, ?5, ?6, ?7)
+```
+
+**Read back its ID and number:**
+**Invocation:** `target: 'federation'`, `mode: 'read'`
+```sql
+SELECT id, type_seq FROM registry_entries WHERE entry_type = 'todo' AND created_in_session = ?1 AND title = ?2 ORDER BY id DESC LIMIT 1
 ```
 
 **Associate entry with project:**
@@ -517,6 +516,12 @@ VALUES ('todo', ?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, ?8)
 ```sql
 INSERT INTO registry_project_associations (registry_id, project_id) VALUES (?1, ?2)
 ```
+
+**Status lifecycle:** `open` → `in_progress` → `done` / `deferred` / `transferred`. Update `status` with `completion_note`, `deferred_until` or `transferred_to` as the new status calls for (`write_tables: ['registry_entries']`).
+
+**IDs:** `type_seq` counts per `entry_type`; allocate it inside the INSERT, as above, never from a separate read, which a concurrent writer can race; display as `TODO-025`, `IDEA-004`, `OBS-012`, `PLAN-003`.
+
+**Approval and export:** every registry entry is user-approved; create one only when the director relays the user's approval. On request or during maintenance, write a Markdown export to `{WORKSPACE_ROOT}/.sams/export/registry-export.sams-export.md`, built from a read of `registry_entries`; SAMS has no export command, and file indexing skips `*.sams-export.*` files.
 
 ### 7. Agent task affinity (via view)
 
@@ -555,6 +560,8 @@ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
 ```
 
 Accompanies Session Performance narrative entries per SPEC §9.4.6. One row per agent per task type per session. `quality_rating` uses the ordinal scale: `exceptional`, `excellent`, `high`, `good-high`, `good`, `medium-high`, `medium`, `low`, or NULL if not assessed.
+
+**Filling the row.** Use the caller's `agent_assessments` data when provided. Where it is absent, source `agent_id` from the session and delegation record (`session_info`, `delegation_events.callee_agent_id`), set `agent_role` to a framework-established role when the vocabulary in the `session_agents` table above admits it and NULL otherwise, and synthesize the descriptive fields — `task_type`, `task_description`, `quality_rating`, `notes` — from the narrative content. Where an agent's identity cannot be established, write the narrative entry and the rows you can, and report the gap. Where a supplied identity plainly conflicts with delegation evidence already in front of you, surface the discrepancy for resolution and insert that row once the identity is resolved. Run the dedup check below before each INSERT.
 
 **Dedup check** (separate `mode: 'read'` call — SELECT is NOT allowed in write mode):
 **Invocation:** `target: 'project'`, `mode: 'read'`
@@ -685,15 +692,10 @@ sams_merge refuses sources with a future preserve_until or that are always-loade
 
 | Constant | Value | Purpose |
 |----------|-------|---------|
-| `ACTIVATION_THRESHOLD` | 0.65 | Minimum effective_activation |
+| `ACTIVATION_THRESHOLD` | 0.45 | Minimum effective_activation |
 | `ACTIVATION_KEYWORD_WINDOW` | 5 | Recent user messages for stimulus |
-| `NOVELTY_GATE_THRESHOLD` | 0.85 | Cosine threshold for redundancy suppression |
+| `NOVELTY_GATE_THRESHOLD` | 0.90 | Cosine threshold for redundancy suppression |
 
 ### Rating Effects
 
-| useful_score | Effect |
-|-------------|--------|
-| ≥ 0.4 | `retrieval_feedback` row; for the rated entry itself, counts for the session-start rated-useful list (fewer than 30 active project days), endorsement renewal and pin order; co-activation pairing with entries rated useful in the same session within 60 seconds (version-keyed) |
-| < 0.4 | `retrieval_feedback` row only |
-
-An entry that replaced others through `sams_supersede` or `sams_merge` also counts the ratings of 0.4 or above of every entry it replaced, directly or through earlier replacements, at their original times; a write that declared `different_subject: true` (stored as `metadata.subject_continuity = 'different'`) stops this carry at that write. These carried ratings count only for the rated-useful list, not endorsement renewal or pin order, and each only while it is fewer than 30 active project days old and fewer than 15 have passed since the later of the rating's time and the entry's latest renewal: a rating of 0.4 or above on the entry itself, a later-created entry citing it, or an indexed session-text mention after the entry was written. A fetch is not a renewal. While an entry is `disputed`, none of its ratings, own or carried, count at session start; the rows remain. This build updates no `state_entries` column when a rating is recorded; older builds still do.
+The `sams_rate_retrieval` tool description states what a rating does, including how an entry that replaced others counts their ratings.

@@ -52,7 +52,7 @@ import { logMode3Retrievals, CREATION_SUMMARY_DESCRIPTION, UPDATE_SUMMARY_DESCRI
   CONTENT_DESCRIPTION, NEW_CONTENT_DESCRIPTION, UPDATE_CONTENT_EDITS_DESCRIPTION, SUPERSEDE_CONTENT_EDITS_DESCRIPTION,
   SUPERSEDE_VERSION_DESCRIPTION, EDIT_OP_DESCRIPTION, EDIT_OLD_TEXT_DESCRIPTION, EDIT_NEW_TEXT_DESCRIPTION,
   EDIT_ANCHOR_DESCRIPTION, EDIT_TEXT_DESCRIPTION, SUPERSEDE_DIFFERENT_SUBJECT_DESCRIPTION,
-  MERGE_DIFFERENT_SUBJECT_DESCRIPTION } from './tools.js';
+  MERGE_DIFFERENT_SUBJECT_DESCRIPTION, RATE_DESCRIPTION } from './tools.js';
 import { getContext } from '../injection/pipeline.js';
 import { executeFileSearchAsync } from '../files/search.js';
 import {
@@ -482,7 +482,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     },
     {
       name: 'sams_rate_retrieval',
-      description: 'Rate the usefulness of a retrieved state entry (state-manager only)',
+      description: RATE_DESCRIPTION,
       inputSchema: {
         type: 'object',
         properties: {

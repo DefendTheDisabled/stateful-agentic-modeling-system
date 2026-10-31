@@ -286,6 +286,11 @@ const RETIRED_MODEL_ALLOWANCES = [
     'nested:tests/read/cp084-status-sql.test.ts',
   ),
   ...allowance(
+    'CP-stm-109 C2a citer-lookup negative control: a retired-type row is never returned as a citer',
+    /a retired-type citer/u,
+    'nested:tests/read/cp109-citers.test.ts',
+  ),
+  ...allowance(
     'current retirement source probe and synthetic detector control',
     /ALLOWANCES|CENSUS_RULES|positiveByRule|safeLookalikes|pattern:|literalPattern|source probe|synthetic|classification|purpose|anchor|allowance\s*\(|expect\s*\(|not\.toContain/iu,
     SELF_REF,
@@ -614,6 +619,11 @@ const DIRECT_SOURCE_MAP: Readonly<Record<string, DirectClassification>> = {
   'src/plugin/tools.ts': {
     classification: 'guarded', purpose: 'whole-call Mode-3 preflight and active target revalidation',
     anchors: ['isActiveEntryType'], // CP-stm-090 A-W2: recordTransitionsForGetState retired
+  },
+  'src/read/citers.ts': {
+    classification: 'guarded',
+    purpose: 'CP-stm-109 citer lookup: only current entries of active types are candidate citers; targets resolve through the CP-stm-100 matcher',
+    anchors: ['ENTRY_TYPES', 'WHERE invalid_at IS NULL AND type IN ('],
   },
   'src/read/feedback.ts': {
     classification: 'guarded', purpose: 'local/federated retrieval rating validation before side effects',

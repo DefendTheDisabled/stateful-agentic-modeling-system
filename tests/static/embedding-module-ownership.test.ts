@@ -460,6 +460,8 @@ const FROZEN_TOOL_NAMES = [
   'session_list', 'session_read', 'session_search', 'session_info',
   // CP-stm-104 adds the state-manager-only Search Console record tool, under its own authority.
   'sams_finding',
+  // CP-stm-109 C2 adds the state-manager-only read-only citer lookup, under its own authority.
+  'sams_citers',
 ] as const;
 
 /**

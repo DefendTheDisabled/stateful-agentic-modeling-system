@@ -100,6 +100,7 @@ import { computeObservedRevision } from '../injection/revision.js';
 import { SAMS_SQL_MAINTENANCE_PERMISSION, SEARCH_RANKING_FAMILY, SESSION_SEARCH_MAX_RESULTS } from '../constants.js';
 import { rateRetrieval } from '../read/feedback.js';
 import { executeFinding, type FindingArgs } from '../repair/findings.js';
+import { CITERS_ARGS, CITERS_DESCRIPTION, CITERS_MAX_PHRASES, CITERS_MAX_TARGETS, CITERS_MIN_PHRASE_CHARS, findCiters, type CitersInput } from '../read/citers.js';
 import { FINDING_ARGS, FINDING_DESCRIPTION, STATUS_CONSOLE_DAYS, STATUS_CONSOLE_SENTENCE } from './finding-text.js';
 import { getStatus, getConsole } from '../read/status.js';
 import { listOwnershipSource, type FederationRuntime } from './federation-selection.js';
@@ -713,8 +714,10 @@ export const SKIP_AUDN_DESCRIPTION = 'Create the entry without any duplicate che
 export const SQL_PROJECT_DESCRIPTION = "Read mode only, with target:'project': a registered project's name or UUID; omit for this project. SAMS opens that database read-only with the vector extension loaded. Writes and maintenance cannot use project.";
 export const UPDATE_VALID_AT_DESCRIPTION = 'When this entry\'s state became true (ISO 8601; no offset means UTC); replaces the stored value. Omit to leave it unchanged.';
 export const SUCCESSOR_VALID_AT_DESCRIPTION = 'When the successor\'s state became true (ISO 8601; no offset means UTC). Omit to record no start time: an unset valid_at has no lower bound in point-in-time queries; it does not mean "now". The old entry\'s valid_at is not copied.';
-export const SUPERSEDE_DIFFERENT_SUBJECT_DESCRIPTION = "Set true only when the successor answers a different topic or question than the entry it replaces: it keeps no more than a minor part of what that entry was about, or it is a closure or retirement record that ends it. The old entry's ratings then stop counting for the successor. The subject is the continuing topic or question, not the claim made about it and not subject_id: omit this for corrections, refutations, narrowing, broadening and consolidation, for the summary successor of a decomposition, and whenever you are unsure. Written once; it cannot be changed afterwards.";
-export const MERGE_DIFFERENT_SUBJECT_DESCRIPTION = "Set true only when the merged entry answers a different topic or question than the entries it merges; a merge is for entries about one subject, so this is rare. The sources' ratings then stop counting for the merged entry. The subject is the continuing topic or question, not the claim made about it and not subject_id; omit this whenever you are unsure. Written once; it cannot be changed afterwards.";
+export const SUPERSEDE_DIFFERENT_SUBJECT_DESCRIPTION = "Set true when the successor answers a different question than the entry it replaces, so that an agent that found that entry useful would not find the successor useful for the same question or work. The old entry's ratings then stop counting for the successor. The subject is the question an entry answers, not the claim made about it and not subject_id: omit this for corrections, refutations, narrowing, broadening and consolidation that continue the old entry's question, for a closure or retirement record about the same subject, for the summary successor of a decomposition, and whenever you are unsure. Written once; it cannot be changed afterwards.";
+export const MERGE_DIFFERENT_SUBJECT_DESCRIPTION = "Set true when the merged entry answers a different question than the entries it merges, so that an agent that found them useful would not find it useful for the same question or work. The sources' ratings then stop counting for the merged entry. The subject is the question an entry answers, not the claim made about it and not subject_id; omit this whenever you are unsure. Written once; it cannot be changed afterwards.";
+// CP-stm-109 C2: what a rating does, single-homed here (it was /sams-schema Rating Effects); the bridge publishes it too.
+export const RATE_DESCRIPTION = "Record how useful an entry was in one use (state-manager only). Every rating is stored as a `retrieval_feedback` row. A score of 0.4 or above also counts, for the rated entry itself, for the session-start rated-useful list (fewer than 30 active project days), endorsement renewal and pin order, and pairs the entry for co-activation with entries rated useful in the same session within 60 seconds (version-keyed); a lower score is the row only. An entry that replaced others through `sams_supersede` or `sams_merge` also counts the ratings of 0.4 or above of every entry it replaced, directly or through earlier replacements, at their original times; a write that declared `different_subject: true` (stored as `metadata.subject_continuity = 'different'`) stops this carry at that write. These carried ratings count only for the rated-useful list, not endorsement renewal or pin order, and each only while it is fewer than 30 active project days old and fewer than 15 have passed since the later of the rating's time and the entry's latest renewal: a rating of 0.4 or above on the entry itself, a later-created entry citing it, or an indexed session-text mention after the entry was written. A fetch is not a renewal. While an entry is `disputed`, none of its ratings, own or carried, count at session start; the rows remain. This build updates no `state_entries` column when a rating is recorded; older builds still do.";
 export const GET_STATE_CORE_DESCRIPTION = "Get full entries by ID (project-name:number or project-uuid:number; other projects' entries are read through federation). Each requested ID returns the entry or an error saying why not. For an entry that is no longer current, superseded_by names its immediate replacement when available, and superseded_via says whether by supersession or merge. current_successor names a current entry only if following replacements reaches one. A null pointer means that lookup did not establish its target; it does not prove that no replacement was recorded or that the original entry still holds. Retrieve a named entry and inspect its validity before treating it as current. SAMS-generated times are UTC; times you supplied are returned as supplied.";
 // CP-stm-096 §5.6: content_edits on sams_update and sams_supersede. The bridge (mcp-bridge.ts) publishes the same strings.
 export const CONTENT_DESCRIPTION = "The entry's complete new text. To change only part of it, give content_edits instead.";
@@ -1063,7 +1066,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.sams_rate_retrieval = {
-    description: 'Rate the usefulness of a retrieved state entry (state-manager only)',
+    description: RATE_DESCRIPTION,
     args: {
       entry_id: z.string().describe('Entry ID to rate'),
       useful_score: z.number().describe('Usefulness score (0.0-1.0)'),
@@ -1130,6 +1133,35 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       } catch (e: unknown) {
         if (isBusinessError(e)) return JSON.stringify(serializeBusinessError(e));
         throw e;
+      }
+    },
+  };
+
+  // CP-stm-109 C2: state-manager's citer lookup for Cascade review; read-only, state-manager's alone through SAMS_WRITE_TOOLS.
+  tools.sams_citers = {
+    description: CITERS_DESCRIPTION,
+    args: {
+      entry_ids: z.array(z.string()).min(1).max(CITERS_MAX_TARGETS).describe(CITERS_ARGS.entry_ids),
+      phrases: z.array(z.string().min(CITERS_MIN_PHRASE_CHARS)).max(CITERS_MAX_PHRASES).optional().describe(CITERS_ARGS.phrases),
+      output_cursor: z.string().optional().describe(READ_FROM_CONTINUE_WITH),
+    },
+    execute: async args => {
+      try {
+        const { output_cursor: outputCursor, ...callArgs } = args;
+        const result = findCiters(deps.db, callArgs as unknown as CitersInput);
+        // CP-stm-099 Part 0: one entry per line, delivered in parts when over the read budget.
+        const lined = formatLinedOutput(result, ['entries']);
+        const ranges = itemRanges(lined, 1);
+        const fit = fitToolOutput(lined, {
+          budget: readOutputBudget(deps.resolvedConfig), args: callArgs, outputCursor, how: READ_HOW_ENTRIES,
+          describe: ranges.length === result.entries.length
+            ? describeItems(ranges, i => ({ entry_id: result.entries[i].entry_id, refers: result.entries[i].refers }), 'entries')
+            : undefined,
+        });
+        return fit.text;
+      } catch (e: unknown) {
+        if (isBusinessError(e)) return JSON.stringify(serializeBusinessError(e));
+        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
       }
     },
   };
