@@ -225,11 +225,12 @@ function readProjectMeta(db: Database): { projectId: string; projectUuid: string
  * CP-stm-114: the B2c wording states the OWL regime's ranking, which has no preference term (wP = 0), and the two
  * behaviors that exist only there — holder-lane rows (the presenter's `lane`-keyed rows, outside the ranked list) and the
  * whole-query literal route (search-owl.ts `owlExactNeedle`: one CP identifier or one double-quoted phrase; no match
- * falls through to the ordinary path). The preference-weighted earlier ranking is the legacy regime's (`b2c-nomic`,
- * `b2c-words`), so its mention is conditional; each claim is scoped to the regime that implements it.
+ * falls through to the ordinary path). The earlier ranking (`b2c-nomic`, `b2c-words`: whole-entry weighted coverage,
+ * lead-vector similarity and the type / confidence / status preference product) is stated as the conditional
+ * alternative in the original sentence's own words; each claim is scoped to the regime that implements it.
  */
 export const SEARCH_RANKING_DESCRIPTION = SEARCH_RANKING_FAMILY === 'b2c'
-  ? 'word, meaning and declared-trigger matches, ranked by how fully the query\'s words occur together in one passage and by meaning similarity of the entry\'s opening. A `lane` row can follow the ranked rows for a long entry whose best meaning match is in a later passage; it has no rank and is not counted in total_matches or paging. A query that is only one CP identifier (CP-stm-114) or one double-quoted phrase returns just the entries containing it, or is ranked as above when none does. Where a searched project is on an earlier embedding model or the current model is unavailable, the earlier ranking can apply instead: it also weighs entry type, confidence and status, and has no lane rows or literal routing.'
+  ? 'word, meaning and declared-trigger matches, ranked by query words found together in one passage and by meaning similarity of the entry\'s opening. With the current embedding model, a long entry that matched in a later passage can follow the ranked rows as an unranked `lane` row, and a query that is only one CP identifier or one double-quoted phrase returns only the entries containing it, else is ranked as above. Otherwise the earlier ranking can apply: meaning similarity, weighted query-term coverage and entry type, confidence and status.'
   : 'hybrid FTS5+vector search with RRF fusion ranking.';
 export const SEARCH_LABEL_DESCRIPTION = ' class is current, record (ARCHIVE priority), ruled_out or retired; overlays lists disputed and/or status_inconsistent when superseded status and invalid_at disagree. Labels describe the entry, not its relevance or rank.';
 
