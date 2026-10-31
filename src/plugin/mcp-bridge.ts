@@ -27,8 +27,8 @@ import { assertActiveEntryType } from '../types.js';
 import { FILE_CATEGORIES } from '../types.js';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
 import { randomUUID } from 'node:crypto';
-import { hybridSearch, searchOffset, type EntryPresentationFacts, type SearchCallObservation } from '../read/search.js';
-import { presentSearchPage, type SearchPage } from './search-page.js';
+import { hybridSearch, searchOffset, type EntryPresentationFacts, type OwlSinkOut, type SearchCallObservation, type StateSearchPage } from '../read/search.js';
+import { owlRenderingOf, presentSearchPage, usableOwlSink, type SearchPage } from './search-page.js';
 import { presentFileSearchPage } from './file-search-page.js';
 import { FILE_SEARCH_DESCRIPTION, FILE_SEARCH_PATH_PATTERN_DESCRIPTION, FILE_SEARCH_SECTION_HEADING_DESCRIPTION } from './read-output-text.js';
 import { readFullTextThreshold, readOutputBudget } from './read-output.js';
@@ -36,7 +36,7 @@ import { presentSessionSearch } from './session-search-page.js';
 import { SEARCH_RANKING_FAMILY, SESSION_SEARCH_MAX_RESULTS } from '../constants.js';
 import {
   recordSearchObservation, recordFetchObservation, recordFileSearchObservation, fileSearchObservationProcessCounters,
-  readObservationWatermark, observationErrorCode, observeNonfatally, type ObservationSite,
+  readObservationWatermark, observationErrorCode, observeNonfatally, owlDeliveryOf, type ObservationSite,
 } from './search-observations.js';
 import { fileSearchRegime } from './file-search-regime.js';
 import { FILE_SEARCH_MAX_RESULTS } from '../constants.js';
@@ -365,10 +365,14 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         const observation: SearchCallObservation = { family: SEARCH_RANKING_FAMILY, route: null, targets: [] };
         let result: Awaited<ReturnType<typeof hybridSearch>> | null = null;
         let page: SearchPage | null = null;
+        // CP-stm-114: the same delivery container the native tool supplies, so both surfaces present and record one page.
+        const stateSearchPage: StateSearchPage = {};
+        let owlSink: OwlSinkOut | undefined;
         try {
           const facts = new Map<string, EntryPresentationFacts>();
           result = await hybridSearch(db, params as unknown as SearchInput, embeddingProvider, searchContext, vecAvailable, federationDb,
-            resolvedConfig, undefined, undefined, observation, facts);
+            resolvedConfig, undefined, undefined, observation, facts, stateSearchPage);
+          owlSink = usableOwlSink(stateSearchPage, observation.targets);
           // CP-stm-099 §4.4: presentation is inside the search-error path; the same threshold as native calls.
           const annotated = withSemanticUnavailable(result, embeddingProvider);
           page = presentSearchPage(annotated as typeof result & Record<string, unknown>, {
@@ -377,6 +381,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
             budget: readOutputBudget(resolvedConfig), fullMax: readFullTextThreshold(resolvedConfig),
             searchRef: `${uuidRow?.value ?? projectRow?.value ?? 'local'}/${observationId}`,
             noteClauses: rows => ({ ...citedCurrencyNoteClauses(rows), meaning_cue: meaningCue(annotated) }),
+            owl: owlRenderingOf(owlSink),
           });
         } catch (error) {
           recordBridgeSearch(error);
@@ -397,6 +402,8 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
             text: () => (error === null && page ? JSON.stringify(page.value) : ''), errorCode: error === null ? null : observationErrorCode(error), startedAtMs,
             effectiveOffset: page?.effectiveOffset ?? (observation.route === 'exact_id' ? 0 : searchOffset(params as unknown as SearchInput)),
             presentation: error === null ? page?.facts ?? null : null, observationId,
+            regime: observation.regime ?? null,
+            owl: error === null && page ? owlDeliveryOf(owlSink, Array.isArray(page.value.results) ? page.value.results : []) : null,
           }));
         }
       },

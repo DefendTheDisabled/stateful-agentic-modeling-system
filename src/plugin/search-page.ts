@@ -11,7 +11,8 @@
  * `total_matches` are the read layer's and are not changed here. Reference presenter: the CP's
  * `evidence/cp099/v02-replay/harness/replay099d.ts`.
  */
-import type { EntryPresentationFacts } from '../read/search.js';
+import type { EntryPresentationFacts, OwlSinkOut, StateSearchPage } from '../read/search.js';
+import { OWL_LANE_LABEL } from '../read/search-owl.js';
 import type { SearchOutput, SearchResult } from '../types.js';
 import {
   PASSAGE_LABEL_BYTES, READ_OUTPUT_MAX_LINES, SEARCH_EXCERPT_BYTES, SEARCH_PASSAGE_ROW_BYTES, SEARCH_PASSAGE_WINDOW_BYTES, SEARCH_PASSAGES_PER_ROW,
@@ -46,20 +47,52 @@ export interface SearchPageOptions {
    * that was measured (audit confirmation F6). The partial-row clause is the presenter's own and is not taken from here.
    */
   noteClauses?: (deliveredRows: readonly Readonly<Record<string, unknown>>[]) => ReadNoteClauses;
-  /** CP-stm-114 OWL test seam only (absent: the page is byte-unchanged). */
+  /**
+   * CP-stm-114 OWL delivery: the ranker's window spans and holder-lane rows for this call (`owlRenderingOf`; the native
+   * tool and the bridge both supply it). Absent: the page is byte-unchanged.
+   */
   owl?: OwlPageRendering;
 }
 
 /**
- * CP-stm-114 3.6 (test build): a passages-form page row whose winning window is not the head shows that window's span
+ * CP-stm-114 3.6: a passages-form page row whose winning window is not the head shows that window's span
  * (a preview that cannot carry the whole span says so and keeps the fetch cue); lane rows follow the page, each shown
  * only when its ID, label and whole span fit the budget left after the page (page rows are never shortened for it).
- * The row wording is provisional (ruling 2c: /prompt-craft before adoption).
+ * The lane label is the ranker's provenance wording, `OWL_LANE_LABEL`.
  */
 export interface OwlPageRendering {
   passages?: ReadonlyMap<string, { start: number; end: number }>;
   lane?: readonly { entry_id: string; project_id?: string; title: string | null; summary: string | null; start: number; end: number; text: string }[];
   laneLabel: string;
+}
+
+/**
+ * CP-stm-114 delivery: the OWL part of a call's delivery container (`StateSearchPage`), or undefined when it cannot
+ * describe the ranked rows the call returned. A target that fell back to L1 (`fallback` set) returned legacy rows, and
+ * an OWL pass that ran before its failure may have left window and lane facts in the container; they are neither
+ * rendered nor recorded.
+ */
+export function usableOwlSink(
+  container: StateSearchPage | null | undefined,
+  targets: ReadonlyArray<{ observation: { fallback: string | null } | null }>,
+): OwlSinkOut | undefined {
+  const sink = container?.owl;
+  if (!sink) return undefined;
+  return targets.some(target => target.observation?.fallback != null) ? undefined : sink;
+}
+
+/**
+ * The presenter's OWL options from a usable sink: the winning-window spans by entry ID and the holder-lane rows, in the
+ * shape of the frozen harness's `windowsOf` / `laneOf` (owl-lib). Presentation facts are not part of it: the caller
+ * supplies the whole, unstripped facts map.
+ */
+export function owlRenderingOf(sink: OwlSinkOut | null | undefined): OwlPageRendering | undefined {
+  if (!sink) return undefined;
+  return {
+    passages: new Map(sink.page_windows.map(w => [w.entry_id, { start: w.start, end: w.end }])),
+    lane: sink.lane.map(l => ({ entry_id: l.entry_id, project_id: l.project_id, title: l.title, summary: l.summary, start: l.start, end: l.end, text: l.text })),
+    laneLabel: OWL_LANE_LABEL,
+  };
 }
 
 export interface SearchPage {

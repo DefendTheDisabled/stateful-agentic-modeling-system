@@ -39,8 +39,10 @@ describe('CP-087 family seam stays private', () => {
   test('Appendix A model-visible text: the B2 opening only for b2c, the A1 tail always, verbatim', async () => {
     const { SEARCH_RANKING_DESCRIPTION, SEARCH_LABEL_DESCRIPTION } = await import('../../src/plugin/tools.js');
     const { SEARCH_RANKING_FAMILY } = await import('../../src/constants.js');
+    // CP-stm-114 re-pin: the b2c sentence now states the OWL regime's ranking, the `lane` rows and the literal route, and keeps
+    // the preference-weighted ranking only as the earlier regime's (the unconditional preference wording is retired).
     expect(SEARCH_RANKING_DESCRIPTION).toBe(SEARCH_RANKING_FAMILY === 'b2c'
-      ? 'word, meaning and declared-trigger matches, ranked by meaning similarity, weighted query-term coverage and entry type, confidence and status.'
+      ? 'word, meaning and declared-trigger matches, ranked by how fully the query\'s words occur together in one passage and by meaning similarity of the entry\'s opening. A `lane` row can follow the ranked rows for a long entry whose best meaning match is in a later passage; it has no rank and is not counted in total_matches or paging. A query that is only one CP identifier (CP-stm-114) or one double-quoted phrase returns just the entries containing it, or is ranked as above when none does. Where a searched project is on an earlier embedding model or the current model is unavailable, the earlier ranking can apply instead: it also weighs entry type, confidence and status, and has no lane rows or literal routing.'
       : 'hybrid FTS5+vector search with RRF fusion ranking.');
     expect(SEARCH_LABEL_DESCRIPTION).toBe(' class is current, record (ARCHIVE priority), ruled_out or retired; overlays lists disputed and/or status_inconsistent when superseded status and invalid_at disagree. Labels describe the entry, not its relevance or rank.');
   });
