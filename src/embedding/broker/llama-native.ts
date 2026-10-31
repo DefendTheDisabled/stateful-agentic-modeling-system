@@ -9,13 +9,19 @@ import { join, resolve } from 'node:path';
 import { LLAMA_CPP_BUILD, QWEN3_8B_GGUF, verifyModelArtifacts } from '../../core/model-artifacts.js';
 import { QWEN3_8B_CALIBRATION } from '../space-calibration.js';
 import { type LlamaComparedCore, type LlamaUnitItems } from './llama-profile.js';
-import { GpuStderrClassifier, type GpuIncidentCause } from './gpu-incidents.js';
+import { GpuStderrClassifier, type GpuIncidentCause, type LlamaFailureKind, type LlamaSetupCause } from './gpu-incidents.js';
 
-export type LlamaFailureKind = 'model_setup_refused' | 'insufficient_gpu_memory' | 'gpu_incident' | 'port_unavailable';
-export type LlamaSetupCause = 'platform' | 'artifact' | 'missing_flag' | 'device' | 'settings' | 'offload' | 'sentinel' | 'tokenizer';
+export type { LlamaFailureKind, LlamaSetupCause } from './gpu-incidents.js';
 export class LlamaFailure extends Error {
-  constructor(readonly kind: LlamaFailureKind, readonly cause: LlamaSetupCause | GpuIncidentCause = 'none') {
+  constructor(readonly kind: LlamaFailureKind, readonly cause: LlamaSetupCause | GpuIncidentCause = 'none',
+    /** Capacity refusals only (2.14 reports both figures). */
+    readonly capacity: { readonly totalMiB: number; readonly needMiB: number } | null = null) {
     super(kind); this.name = 'LlamaFailure';
+  }
+  /** The closed stderr line the worker host classifies; no other text crosses. */
+  stderrLine(): string {
+    const tail = this.capacity ? ` total_mib=${this.capacity.totalMiB} need_mib=${this.capacity.needMiB}` : '';
+    return `worker: llama_failure=${this.kind} cause=${this.cause}${tail}\n`;
   }
 }
 
@@ -189,7 +195,8 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
     if (!hasLlamaFlags(await probe('--help'))) throw new LlamaFailure('model_setup_refused', 'missing_flag');
     const totalMiB = cuda0TotalMiB(await probe('--list-devices'));
     if (totalMiB === null) throw new LlamaFailure('model_setup_refused', 'device');
-    if (totalMiB < requiredLlamaTotalMiB(profile.unitItems)) throw new LlamaFailure('insufficient_gpu_memory');
+    const needMiB = requiredLlamaTotalMiB(profile.unitItems);
+    if (totalMiB < needMiB) throw new LlamaFailure('insufficient_gpu_memory', 'none', { totalMiB, needMiB });
     const sentinels = QWEN3_8B_CALIBRATION.sentinels;
     if (sentinels.length !== 8 || sentinels.filter(s => s.kind === 'query').length !== 4
       || sentinels.some(s => s.vector.length !== 1024)) throw new LlamaFailure('model_setup_refused', 'sentinel');

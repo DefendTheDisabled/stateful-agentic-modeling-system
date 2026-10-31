@@ -9,7 +9,7 @@
  */
 import { join } from 'node:path';
 import { samsDebug } from '../../core/debug.js';
-import { modelArtifactReceiptPath, verifyModelArtifacts } from '../../core/model-artifacts.js';
+import { LLAMA_CPP_BUILD, QWEN3_8B_GGUF, modelArtifactReceiptPath, verifyModelArtifacts } from '../../core/model-artifacts.js';
 import { bindingCostFor } from '../binding-cost.js';
 import { setSpaceUnservable, spaceAvailabilityHooks } from '../space-health.js';
 import type { VectorSpace } from '../vector-space.js';
@@ -25,6 +25,7 @@ import { productionConnect, type BrokerComposition } from './production.js';
 import { createBrokerProviders } from './provider.js';
 import { PROTOCOL_VERSION } from './protocol.js';
 import { installSpaceBrokerSlot, lookupSpaceBrokerSlot } from './realm-slot.js';
+import { readSpaceRefusal, refusalBinds, type SpaceRefusalRecord } from './space-refusal.js';
 
 export const LLAMA_BINDING = 'llamacpp-cuda/q8_0' as const;
 
@@ -57,6 +58,25 @@ export interface SpaceBrokerOptions {
   readonly runtimeRoot?: string;
 }
 
+function spaceModelFiles(modelsRoot: string, receiptPath: string): readonly string[] {
+  return [join(modelsRoot, QWEN3_8B_GGUF.path), join(modelsRoot, LLAMA_CPP_BUILD.directory, 'llama-server.exe'), receiptPath];
+}
+/**
+ * The realm's setup or capacity refusal that binds this process (2.2.5), or null. Read-only; the
+ * same reading establishment makes, offered so a declared outage that was really a refusal is
+ * reported as the refusal without another attempt.
+ */
+export function bindingSpaceRefusal(space: Pick<VectorSpace, 'spaceId'>, options: SpaceBrokerOptions): SpaceRefusalRecord | null {
+  const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
+  const receiptPath = options.artifactReceiptPath ?? modelArtifactReceiptPath(modelsRoot);
+  const runtimeDirectory = spaceRuntimeDirectory(options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch().path, space);
+  return refusalBinds(readSpaceRefusal(runtimeDirectory), spaceModelFiles(modelsRoot, receiptPath));
+}
+/** Apply a binding refusal to the space's health cell. */
+export function markSpaceRefused(spaceId: string, refused: SpaceRefusalRecord): void {
+  setSpaceUnservable(spaceId, refused.kind, { cause: refused.cause, totalMiB: refused.totalMiB, needMiB: refused.needMiB });
+}
+
 export type SpaceBrokerResult =
   | { readonly ok: true; readonly composition: BrokerComposition; readonly unitItems: LlamaUnitItems }
   | { readonly ok: false; readonly reason: 'space_unavailable_here' | 'binding_not_admitted' | 'realm_composition_conflict' };
@@ -82,6 +102,7 @@ export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptio
   }
 
   const receiptPath = options.artifactReceiptPath ?? modelArtifactReceiptPath(modelsRoot);
+  const modelFiles = spaceModelFiles(modelsRoot, receiptPath);
   const autoStart: AutoStartConfig = {
     supervisorEntry: join(import.meta.dir, 'supervisor-main.ts'),
     // Worker entry by binding (C7): the engine worker, not the ONNX worker.
@@ -111,10 +132,15 @@ export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptio
     // Host supply check (2.2.3): size, time and receipt; never a synchronous 8 GB hash at composition.
     // A differing file is a setup refusal: not an outage, not retried on CP-106's schedule.
     beforeEstablish: async () => {
+      // A refusal this realm's worker reported during this process's life (2.2.5): not retried
+      // until a model file changes, the plugin restarts or the user acts. Read before the
+      // artifact check so a capacity refusal is not re-probed on every call.
+      const refused = refusalBinds(readSpaceRefusal(runtimeDirectory), modelFiles);
+      if (refused !== null) { markSpaceRefused(space.spaceId, refused); return false; }
       const verified = await verifyModelArtifacts(modelsRoot, { receiptPath });
       if (verified.ok) return true;
       samsDebug.info('embedding-broker', 'space artifacts refused', { space: space.label, reason: verified.reason });
-      setSpaceUnservable(space.spaceId, 'model_setup_refused');
+      setSpaceUnservable(space.spaceId, 'model_setup_refused', { cause: 'artifact', totalMiB: null, needMiB: null });
       return false;
     },
     connect: productionConnect, nowMs: () => Date.now(), availability, pid: process.pid, autoStart,

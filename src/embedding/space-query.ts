@@ -12,8 +12,8 @@ import type { EmbeddingProvider } from '../types.js';
 import type { MeaningSkipReason } from './vector-space.js';
 import { labelFor, NOMIC_GPU_SPACE_LABEL, QWEN3_8B_SPACE } from './vector-space.js';
 import { spaceHealth, tagSpaceProvider } from './space-health.js';
-import { composeSpaceBroker, spaceRuntimeDirectory, type SpaceBrokerOptions } from './broker/space-broker.js';
-import { loadGpuRecoverySnapshot } from './broker/failure-record.js';
+import { bindingSpaceRefusal, composeSpaceBroker, markSpaceRefused, spaceRuntimeDirectory, type SpaceBrokerOptions } from './broker/space-broker.js';
+import { loadGpuRecoverySnapshot, machineBootEpochMs } from './broker/failure-record.js';
 import { resolveRuntimeDirectoryWithBranch } from './broker/discovery.js';
 
 export type SpaceProviderResult =
@@ -43,7 +43,8 @@ function recoveryGate(options: SpaceBrokerOptions, now: number):
   { readonly due: true } | { readonly due: false; readonly reason: 'gpu_recovering' | 'gpu_needs_attention' } {
   try {
     const dir = spaceRuntimeDirectory(options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch().path, QWEN3_8B_SPACE);
-    const snapshot = loadGpuRecoverySnapshot(dir, { nowMs: now });
+    // The boot epoch is the machine's, read from the real clock; `now` is only the evaluation time.
+    const snapshot = loadGpuRecoverySnapshot(dir, { nowMs: now, bootEpochMs: machineBootEpochMs() });
     if (snapshot.recordsUnusable) return { due: false, reason: 'gpu_recovering' };
     if (now >= snapshot.earliestRetryAtMs) return { due: true };
     return { due: false, reason: snapshot.state === 'needs_attention' ? 'gpu_needs_attention' : 'gpu_recovering' };
@@ -68,6 +69,9 @@ export function spaceProviders(provider: EmbeddingProvider, spaceId: string, now
   if (health.state === 'unservable') return { foreground: null, background: null, reason: health.reason ?? 'space_unavailable_here' };
   let attempt = false;
   if (health.state === 'outage') {
+    // A realm that refused setup or capacity exits like an outage; its record says which (2.2.5).
+    const refused = bindingSpaceRefusal(QWEN3_8B_SPACE, options);
+    if (refused !== null) { markSpaceRefused(spaceId, refused); return { foreground: null, background: null, reason: refused.kind }; }
     const gate = recoveryGate(options, now);
     if (!gate.due) return { foreground: null, background: null, reason: gate.reason };
     attempt = true;
