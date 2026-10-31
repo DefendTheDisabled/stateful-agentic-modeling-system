@@ -424,10 +424,10 @@ export interface EmbeddingProvider {
  * This module is host-pure by contract (`tests/static/embedding-host-purity.test.ts`), which
  * is why the vocabulary is repeated here rather than imported from the broker package.
  */
-export type ExecutionBinding = 'cpu/q8' | 'webgpu/fp16';
+export type ExecutionBinding = 'cpu/q8' | 'webgpu/fp16' | 'llamacpp-cuda/q8_0';
 
 /** Runtime form of {@link ExecutionBinding}, for validation and for the schema pin. */
-export const EXECUTION_BINDINGS: readonly ExecutionBinding[] = Object.freeze(['cpu/q8', 'webgpu/fp16']);
+export const EXECUTION_BINDINGS: readonly ExecutionBinding[] = Object.freeze(['cpu/q8', 'webgpu/fp16', 'llamacpp-cuda/q8_0']);
 
 /**
  * Which inference path produced a durable vector.
@@ -482,9 +482,8 @@ export interface ReportedEmbeddings {
  * A vector and the tabled binding that produced it — what a DURABLE WRITER consumes.
  *
  * `binding` is `null` when the binding is not known to the writer: the vector itself is null,
- * or the provider does not report bindings, or it reported one outside
- * {@link EXECUTION_BINDINGS}. All three mean the same thing downstream — **record nothing**, so
- * the vector reads as `unknown` rather than as a claim the project cannot support.
+ * or the provider does not report bindings. A provider reporting a non-null binding outside
+ * {@link EXECUTION_BINDINGS} has its vector discarded and the defect counted by the narrowing boundary.
  */
 export interface AttributedEmbedding {
   readonly miss?: QueryEmbeddingMiss;

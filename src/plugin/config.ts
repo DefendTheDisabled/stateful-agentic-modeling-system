@@ -57,7 +57,8 @@ import {
 // a pure function over two string literals — `execution-profile.ts` imports only node
 // builtins, so config resolution acquires no model code, no FFI and no broker runtime.
 import { parseExecutionProvider, type ExecutionProvider } from '../embedding/broker/execution-profile.js';
-import { resolveEmbeddingMode, platformDefaultEmbeddingMode, type EmbeddingModeResolution } from '../embedding/mode.js';
+import { resolveEmbeddingMode, platformDefaultEmbeddingMode, resolveEmbeddingSpaceSelection,
+  DEFAULT_EMBEDDING_GPU_SPACE, type EmbeddingModeResolution } from '../embedding/mode.js';
 
 // ─── SamsConfig Interface ────────────────────────────────────
 
@@ -141,6 +142,10 @@ export interface SamsConfig {
   session_search_max_results: number;
   /** In-process device preference; CPU-only requires an explicit computer-layer CPU key. */
   embedding_device: EmbeddingDevice;
+  /** CP-108: label nomination or exact full ID, from global/custom layers only. Default remains nomic during rollout. */
+  embedding_gpu_space: string;
+  /** CP-108: Sean-finalised move-off spaces on this computer. Exact full IDs only; labels are never expanded. */
+  embedding_retired_spaces: string[];
   /**
    * CP-063: run embedding compute in the out-of-process broker (default: true).
    *
@@ -234,6 +239,8 @@ const CONFIG_DEFAULTS: SamsConfig = {
   repair_offers: true,
   session_search_max_results: SESSION_SEARCH_MAX_RESULTS,
   embedding_device: DEFAULT_EMBEDDING_DEVICE,
+  embedding_gpu_space: DEFAULT_EMBEDDING_GPU_SPACE,
+  embedding_retired_spaces: [],
   embedding_broker_enabled: DEFAULT_EMBEDDING_BROKER_ENABLED,
   embedding_broker_execution_provider: defaultEmbeddingBrokerExecutionProvider(),
   embedding_broker_idle_shutdown_ms: DEFAULT_EMBEDDING_BROKER_IDLE_SHUTDOWN_MS,
@@ -596,6 +603,9 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     repair_offers: mergeBoolean(config.repair_offers, overrides.repair_offers),
     session_search_max_results: mergeNumber(config.session_search_max_results, overrides.session_search_max_results, 1, 100),
     embedding_device: mergeEmbeddingDevice(config.embedding_device, overrides.embedding_device),
+    // Computer-only values are resolved from their original layers below, never merged from a project.
+    embedding_gpu_space: config.embedding_gpu_space,
+    embedding_retired_spaces: config.embedding_retired_spaces,
     // CP-063: broker selection and its binding
     embedding_broker_enabled: mergeBoolean(config.embedding_broker_enabled, overrides.embedding_broker_enabled),
     embedding_broker_execution_provider: mergeExecutionProvider(
@@ -741,8 +751,10 @@ export function resolveConfigDetailed(
 
   const mode = resolveEmbeddingMode({ global: globalOverrides, custom: customLayer,
     project: projectOverrides, brokerEnabled: config.embedding_broker_enabled, platform });
+  const spaces = resolveEmbeddingSpaceSelection({ global: globalOverrides, custom: customLayer });
   // The merged project's CPU key must not leak back into provider selection.
-  config = { ...config, embedding_mode: mode.mode, embedding_mode_source: mode.source,
+  config = { ...config, embedding_gpu_space: spaces.gpuSpace, embedding_retired_spaces: spaces.retiredSpaces,
+    embedding_mode: mode.mode, embedding_mode_source: mode.source,
     embedding_mode_anomaly: mode.anomaly, embedding_mode_key: mode.key,
     embedding_mode_config_file: mode.source === 'custom' && customPath ? customPath : globalPath,
     embedding_broker_execution_provider: config.embedding_broker_enabled

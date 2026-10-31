@@ -1,9 +1,9 @@
 /** CP-stm-106: one admission/store/read boundary for all produced vectors. No model imports. */
 import { createHash } from 'node:crypto';
 import type { Database, SQLQueryBindings } from 'bun:sqlite';
-import { EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_ID } from '../constants.js';
+import { QWEN3_8B_GGUF } from '../core/model-artifacts.js';
 import { physicalVectorRowidsSql, sourcedVectorRowidsSql, vectorFamily, vectorFamilySourcesPresent, type VectorSourceRow } from './vector-family.js';
-import { prepareDocumentInput, TEXT_PREPARATION_ID } from './text-preparation.js';
+import { prepareDocumentForSpace, TEXT_PREPARATION_ID } from './text-preparation.js';
 import { coverage, NO_ELIGIBLE_ROWIDS_SQL } from './vector-coverage.js';
 
 /** Family IDs are compiled registrations; a string alone grants no store/read permission. */
@@ -48,65 +48,91 @@ export const VECTOR_REASON_PHRASES: Readonly<Record<MeaningSkipReason, string>> 
 
 // Incumbent webgpu/fp16 is grandfathered by production provenance, not a new
 // G-PARITY-BATCH pass (accepted CP106 verification plan row 12; new bindings: Gate 1).
-const BINDINGS = Object.freeze({
-  'webgpu/fp16': { mode: 'gpu', precision: 'fp16', weights: 'model_fp16.onnx' },
-  'cpu/q8': { mode: 'cpu_only', precision: 'q8', weights: 'model_quantized.onnx' },
+/** Migration 18 is history: never derive these facts from the current model/default binding. */
+export const NOMIC_LEGACY_MODEL_ID = 'nomic-ai/nomic-embed-text-v1.5';
+export const NOMIC_LEGACY_DIMENSIONS = 768;
+export const NOMIC_LEGACY_TEXT_PREPARATION = 'tp1';
+const NOMIC_LEGACY_BINDINGS = Object.freeze({
+  'webgpu/fp16': { precision: 'fp16', weights: 'model_fp16.onnx' },
+  'cpu/q8': { precision: 'q8', weights: 'model_quantized.onnx' },
+} as const);
+
+export const VECTOR_BINDINGS = Object.freeze({
+  'webgpu/fp16': Object.freeze({ mode: 'gpu', precision: 'fp16', weights: 'model_fp16.onnx',
+    modelId: NOMIC_LEGACY_MODEL_ID, textPreparation: 'tp1', dimensions: 768, engine: 'onnx' }),
+  'cpu/q8': Object.freeze({ mode: 'cpu_only', precision: 'q8', weights: 'model_quantized.onnx',
+    modelId: NOMIC_LEGACY_MODEL_ID, textPreparation: 'tp1', dimensions: 768, engine: 'onnx' }),
+  'llamacpp-cuda/q8_0': Object.freeze({ mode: 'gpu', precision: 'q8_0', weights: 'Qwen3-Embedding-8B-Q8_0.gguf',
+    modelId: 'Qwen/Qwen3-Embedding-8B-GGUF', modelName: 'Qwen3-Embedding-8B',
+    textPreparation: 'tq1', dimensions: 1024, engine: 'llama.cpp',
+    modelManifest: QWEN3_8B_GGUF.sha256, tokenizerManifest: QWEN3_8B_GGUF.sha256 }),
 } as const);
 
 export function admittedBindings(mode: VectorMode): string[] {
-  return Object.entries(BINDINGS).filter(([, binding]) => binding.mode === mode).map(([id]) => id);
+  return Object.entries(VECTOR_BINDINGS).filter(([, binding]) => binding.mode === mode).map(([id]) => id);
 }
 export function admittedFamilyBindings(table: VectorTable, mode: VectorMode): string[] {
   const family = vectorFamily(table);
   return family ? admittedBindings(mode).filter(binding => !family.allowedBindings || family.allowedBindings.includes(binding)) : [];
 }
 
-function bindingDescription(binding: string): (typeof BINDINGS)[keyof typeof BINDINGS] | null {
-  return Object.hasOwn(BINDINGS, binding) ? BINDINGS[binding as keyof typeof BINDINGS] : null;
+export function bindingDescription(binding: string): (typeof VECTOR_BINDINGS)[keyof typeof VECTOR_BINDINGS] | null {
+  return Object.hasOwn(VECTOR_BINDINGS, binding) ? VECTOR_BINDINGS[binding as keyof typeof VECTOR_BINDINGS] : null;
 }
 
-function labelFor(binding: string, modelId: string): string | null {
+export function labelFor(binding: string): string | null {
   const description = bindingDescription(binding);
-  return description ? `${modelId.split('/').at(-1)}/${description.precision}/${TEXT_PREPARATION_ID}` : null;
+  if (!description) return null;
+  const name = 'modelName' in description ? description.modelName : description.modelId.split('/').at(-1);
+  return `${name}/${description.precision}/${description.textPreparation}`;
 }
 
 /** A recorded binding is not numerical evidence: unknown/foreign bindings never match Q. */
 export function bindingMatchesSpace(binding: string, space: Pick<VectorSpace, 'label' | 'modelId'>): boolean {
-  return labelFor(binding, space.modelId) === space.label;
+  return bindingDescription(binding)?.modelId === space.modelId && labelFor(binding) === space.label;
 }
 
 /** Attribution is per result, never a later observation of a mutable connection. */
 export function spaceFromAttribution(
   attribution: VectorAttribution | null | undefined,
-  dimensions = EMBEDDING_DIMENSIONS,
-  modelId = EMBEDDING_MODEL_ID,
+  dimensions?: number,
+  modelId?: string,
 ): VectorSpace | null {
   if (!attribution || typeof attribution.binding !== 'string'
     || typeof attribution.modelArtifactManifest !== 'string' || !attribution.modelArtifactManifest
-    || typeof attribution.tokenizerArtifactManifest !== 'string' || !attribution.tokenizerArtifactManifest
-    || !Number.isSafeInteger(dimensions) || dimensions < 1) return null;
+    || typeof attribution.tokenizerArtifactManifest !== 'string' || !attribution.tokenizerArtifactManifest) return null;
   const description = bindingDescription(attribution.binding);
-  const label = labelFor(attribution.binding, modelId);
-  if (!description || !label) return null;
+  const label = labelFor(attribution.binding);
+  if (!description || !label || (dimensions !== undefined && dimensions !== description.dimensions)
+    || (modelId !== undefined && modelId !== description.modelId)) return null;
+  if ('modelManifest' in description && (attribution.modelArtifactManifest !== description.modelManifest
+    || attribution.tokenizerArtifactManifest !== description.tokenizerManifest)) return null;
   const digest = createHash('sha256').update(JSON.stringify([
-    attribution.modelArtifactManifest, attribution.tokenizerArtifactManifest, dimensions, TEXT_PREPARATION_ID,
+    attribution.modelArtifactManifest, attribution.tokenizerArtifactManifest, description.dimensions, description.textPreparation,
   ])).digest('hex').slice(0, 16);
   return {
-    kind: 'produced', spaceId: `${label}@${digest}`, label, modelId,
+    kind: 'produced', spaceId: `${label}@${digest}`, label, modelId: description.modelId,
     weightsFile: description.weights, modelManifest: attribution.modelArtifactManifest,
-    tokenizerManifest: attribution.tokenizerArtifactManifest, dimensions, textPreparation: TEXT_PREPARATION_ID,
+    tokenizerManifest: attribution.tokenizerArtifactManifest, dimensions: description.dimensions, textPreparation: description.textPreparation,
   };
 }
 
 export function legacySpaceForBinding(binding: string): LegacyVectorSpace | null {
-  const description = bindingDescription(binding);
-  const label = labelFor(binding, EMBEDDING_MODEL_ID);
-  return !description || !label ? null : {
-    kind: 'legacy-known', spaceId: `${label}@legacy`, label, modelId: EMBEDDING_MODEL_ID,
+  const description = Object.hasOwn(NOMIC_LEGACY_BINDINGS, binding)
+    ? NOMIC_LEGACY_BINDINGS[binding as keyof typeof NOMIC_LEGACY_BINDINGS] : null;
+  if (!description) return null;
+  const label = `${NOMIC_LEGACY_MODEL_ID.split('/').at(-1)}/${description.precision}/${NOMIC_LEGACY_TEXT_PREPARATION}`;
+  return {
+    kind: 'legacy-known', spaceId: `${label}@legacy`, label, modelId: NOMIC_LEGACY_MODEL_ID,
     weightsFile: description.weights, modelManifest: null, tokenizerManifest: null,
-    dimensions: EMBEDDING_DIMENSIONS, textPreparation: TEXT_PREPARATION_ID,
+    dimensions: NOMIC_LEGACY_DIMENSIONS, textPreparation: NOMIC_LEGACY_TEXT_PREPARATION,
   };
 }
+
+export const QWEN3_8B_ATTRIBUTION: VectorAttribution = Object.freeze({ binding: 'llamacpp-cuda/q8_0',
+  modelArtifactManifest: QWEN3_8B_GGUF.sha256, tokenizerArtifactManifest: QWEN3_8B_GGUF.sha256 });
+export const QWEN3_8B_SPACE: VectorSpace = Object.freeze(spaceFromAttribution(QWEN3_8B_ATTRIBUTION)!);
+export const NOMIC_GPU_SPACE_LABEL = labelFor('webgpu/fp16')!;
 
 /** The identifier contains a shortened digest; existing metadata must still match in full. */
 export function registerVectorSpace(db: Database, space: VectorSpace | LegacyVectorSpace): void {
@@ -121,11 +147,12 @@ export function registerVectorSpace(db: Database, space: VectorSpace | LegacyVec
     || actual.text_preparation !== space.textPreparation) throw new Error('CP106_SPACE_ID_CONFLICT');
 }
 
-export function inputFingerprint(text: string): string {
-  return createHash('sha256').update(prepareDocumentInput(text), 'utf8').digest('hex');
+export function inputFingerprint(text: string, space: Pick<VectorSpace, 'textPreparation'> = { textPreparation: TEXT_PREPARATION_ID }): string {
+  return createHash('sha256').update(prepareDocumentForSpace(text, space.textPreparation), 'utf8').digest('hex');
 }
 
-export function validNormalizedVector(vector: Float32Array | null | undefined, dimensions = EMBEDDING_DIMENSIONS): vector is Float32Array {
+export function validNormalizedVector(vector: Float32Array | null | undefined,
+  dimensions: number = VECTOR_BINDINGS['webgpu/fp16'].dimensions): vector is Float32Array {
   if (!(vector instanceof Float32Array) || vector.length !== dimensions) return false;
   let squaredNorm = 0;
   for (const component of vector) {
@@ -173,7 +200,7 @@ export function canStoreInto(db: Database, table: VectorTable, mode: VectorMode 
     'SELECT * FROM vector_spaces WHERE space_id=?',
   ).get(record.space_id) : null;
   const label = active?.label ?? record?.legacy_label;
-  if (!label || bindings.some(binding => labelFor(binding, EMBEDDING_MODEL_ID) === label)) return { allowed: true };
+  if (!label || bindings.some(binding => labelFor(binding) === label)) return { allowed: true };
   return { allowed: false, reason: 'space_mismatch' };
 }
 
@@ -221,8 +248,8 @@ export function storeVector(db: Database, input: StoreVectorInput): StoreResult 
     const current = vectorSourceRow(db, table, rowid);
     if (!current || current.retired) return refuse('row_gone');
     if (current.current === false) return refuse('source_changed');
-    const prepared = prepareDocumentInput(current.text);
-    if (prepared !== prepareDocumentInput(input.sourceText)
+    const prepared = prepareDocumentForSpace(current.text, space.textPreparation);
+    if (prepared !== prepareDocumentForSpace(input.sourceText, space.textPreparation)
       || (input.expectedInput !== undefined && prepared !== input.expectedInput)) return refuse('source_changed');
     family.markComplete(db, rowid);
     family.writeVector(db, rowid, new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength), attribution.binding, !!input.replace);
@@ -231,7 +258,7 @@ export function storeVector(db: Database, input: StoreVectorInput): StoreResult 
     db.query(`INSERT INTO vector_provenance
       (vec_table,vec_rowid,space_id,execution_binding,embedding_path,input_sha256,basis)
       VALUES (?,?,?,?,?,?,'produced')`).run(table, rowid, space.spaceId, attribution.binding,
-      input.path, inputFingerprint(input.sourceText));
+      input.path, inputFingerprint(input.sourceText, space));
     db.exec('RELEASE store_vector'); opened = false;
     return { stored: true };
   } catch {
@@ -258,11 +285,11 @@ export function eligibleSpaces(db: Database, table: VectorTable, querySpace?: Ve
   if (declaration?.space_id && declaration.space_id !== id) return [];
   if (!declaration?.space_id && declaration?.legacy_label && declaration.legacy_label !== label) return [];
   const family = vectorFamily(table)!;
-  if (family.allowedBindings && !family.allowedBindings.some(binding => labelFor(binding, EMBEDDING_MODEL_ID) === label)) return [];
+  if (family.allowedBindings && !family.allowedBindings.some(binding => labelFor(binding) === label)) return [];
   // Explicit query spaces have passed their provider's mode guard. Stored-to-stored readers
   // have no query, so they must supply CPU-only mode explicitly rather than inherit a q8 table.
   if ((querySpace == null || mode !== undefined)
-    && !admittedBindings(mode ?? 'gpu').some(binding => labelFor(binding, EMBEDDING_MODEL_ID) === label)) return [];
+    && !admittedBindings(mode ?? 'gpu').some(binding => labelFor(binding) === label)) return [];
   const admitted = db.query<{ legacy_space_id: string }, [string, string, string]>(`
     SELECT v.legacy_space_id FROM vector_legacy_verdicts v JOIN vector_spaces s ON s.space_id=v.legacy_space_id
     WHERE v.vec_table=? AND v.space_id=? AND v.verdict='admitted'
@@ -288,9 +315,8 @@ export function eligibleRowidsSql(
   const id = typeof querySpace === 'string' ? querySpace : querySpace?.spaceId ?? tableActiveSpace(db, table);
   const query = typeof querySpace === 'object' && querySpace ? querySpace : db.query<SpaceRow, [string]>(
     'SELECT * FROM vector_spaces WHERE space_id=?').get(id!);
-  const modelId = 'modelId' in query! ? query.modelId : query?.model_id;
   const label = query?.label;
-  const bindings = Object.keys(BINDINGS).filter(binding => labelFor(binding, modelId ?? EMBEDDING_MODEL_ID) === label
+  const bindings = Object.keys(VECTOR_BINDINGS).filter(binding => labelFor(binding) === label
     && (!family.allowedBindings || family.allowedBindings.includes(binding)));
   const storage = family.storage;
   const physical = storage.binding ? ` JOIN ${storage.table} v ON v.${storage.rowid}=p.vec_rowid` : '';
