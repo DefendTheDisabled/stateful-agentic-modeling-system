@@ -48,7 +48,7 @@ import { buildSearchReplay, SEARCH_PROJECTED_FIELDS } from './search-replay.js';
 import type { SearchReplay, SearchReconstructionTrace } from './search-replay.js';
 import {
   resolveSearchScope, searchScopeMode, searchSources, openSearchProject,
-  searchProjectFailure, searchMeaningVerdict,
+  searchProjectFailure, searchMeaningVerdict, SearchLeaseDatabase,
 } from '../core/search-scope.js';
 import type { SearchListOutcomes } from '../core/search-scope.js';
 // CP-stm-087: compiled ranking family, B2c kernels, word-coverage store and A1 labels.
@@ -1875,7 +1875,7 @@ function exactIdSearch(
       const project = resolveRemoteProjects(federationDb, projectUuid, input, db, projectId)
         .find(row => row.id === endpoint.project_id);
       if (!project) return null;
-      remoteDb = new Database(join(project.path, project.db_relative), { readonly: true });
+      remoteDb = new SearchLeaseDatabase(join(project.path, project.db_relative), { readonly: true });
       remoteDb.exec('PRAGMA busy_timeout = 2000');
       home = remoteDb;
       homeId = project.id;
