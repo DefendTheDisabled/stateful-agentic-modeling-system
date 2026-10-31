@@ -91,6 +91,17 @@ describe('CP114 production cache identity and retention', () => {
     // cannot keep the old project: the production project key deliberately separates it.
     await scenario(w => { w.query("UPDATE project_meta SET value='renamed' WHERE key='project_id'").run(); }, { query: 'renamed:1', discriminating: false });
   });
+  test('logical project identity partitions corpus retention even when its name is unchanged', async () => {
+    fresh(); const db = open(); owlCorpusReset();
+    try {
+      const before = await run(db, 'token', Q);
+      expect(owlCorpusMemory().projects).toBe(1);
+      db.query("UPDATE project_meta SET value='c1140000-0000-4000-8000-0000000000c2' WHERE key='project_uuid'").run();
+      expect(await run(db, 'token', Q)).toBe(before);
+      expect(owlCorpusMemory().projects).toBe(2);
+      expect(await run(db, 'token', Q)).toBe(await run(db, 'off', Q));
+    } finally { db.close(); }
+  });
   test('byte-budget eviction releases the retained project, not the in-flight page', async () => {
     fresh(); const db = open(); owlCorpusReset();
     try {

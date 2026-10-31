@@ -162,8 +162,9 @@ export class OwlCorpusCall {
    */
   readonly token: string | null;
   private readonly stale = OWL_CORPUS.mode === 'stale-control';
-  constructor(private readonly db: Database, key: string, private readonly project: string, private readonly modelOf: (text: OwlEntryText, version: number) => OwlEntryModel) {
-    key = JSON.stringify([key, project]);
+  constructor(private readonly db: Database, key: string, private readonly project: string, private readonly modelOf: (text: OwlEntryText, version: number) => OwlEntryModel,
+    projectIdentity = project) {
+    key = JSON.stringify([key, projectIdentity, project]);
     trimFiles();
     let file = FILES.get(key);
     if (!file) file = { rows: new Map(), pop: null, epoch: 0, idx: newIndex(), pool: new OwlTermPool(), bytes: 0 };

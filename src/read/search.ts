@@ -521,7 +521,10 @@ export async function hybridSearch(
 ): Promise<SearchOutput> {
   const cc = resolveCcProfile(tuning); // The existing hook rejects invalid profiles before I/O.
   const family = resolveSearchFamily(tuning);
-  if (observation) { observation.family = family; observation.route = null; observation.targets = []; }
+  if (observation) { observation.family = family; observation.route = null; observation.targets = []; delete observation.regime; }
+  // These are per-call output containers, not cursors. A reused holder must not
+  // carry an earlier OWL lane/regime into an address, metadata or legacy call.
+  if (page) { delete page.owl; delete page.regime; }
   if (input.cross_project !== false && (input.project_ids?.length || input.project_group)) input = { ...input, cross_project: true };
   if (input.tags?.length) input = { ...input, tags: [...new Set(input.tags)] };
   if (input.since) input = { ...input, since: toSqliteUtcBound(input.since, 'lower', 'since') };
@@ -1333,12 +1336,13 @@ function owlDbKey(db: Database): string {
   if (!k) { k = db.filename && db.filename !== ':memory:' ? `file:${db.filename}` : `handle:${++owlDbCounter}`; owlDbKeys.set(db, k); }
   return k;
 }
-/** The home's project name for its entries' own ID tokens (project_meta project_id, then project_name). */
-function owlProjectName(db: Database, fallback: string): string {
+/** Resolve both logical identity and the own-ID token name on every route/call. */
+function owlProject(db: Database, fallback: string): { id: string; name: string } {
   try {
-    const rows = db.query<{ key: string; value: string }, []>("SELECT key, value FROM project_meta WHERE key IN ('project_id', 'project_name')").all();
-    return rows.find(r => r.key === 'project_id')?.value ?? rows.find(r => r.key === 'project_name')?.value ?? fallback;
-  } catch { return fallback; }
+    const rows = db.query<{ key: string; value: string }, []>("SELECT key, value FROM project_meta WHERE key IN ('project_uuid', 'project_id', 'project_name')").all();
+    const name = rows.find(r => r.key === 'project_id')?.value ?? rows.find(r => r.key === 'project_name')?.value ?? fallback;
+    return { id: rows.find(r => r.key === 'project_uuid')?.value ?? name, name };
+  } catch { return { id: fallback, name: fallback }; }
 }
 function owlTextOf(row: { entry_id: string }, header: Pick<EntryRow, 'subject_id' | 'section' | 'tags' | 'triggers'>, title: string | null, summary: string | null, content: string): OwlEntryText {
   return { entry_id: row.entry_id, title, summary, subject: header.subject_id, section: header.section, tags: header.tags, triggers: header.triggers, content: content ?? '' };
@@ -1397,9 +1401,9 @@ export function collectOwlPhase1(db: Database, input: SearchInput, tuning: Parti
     let leads = vectors?.leadCosines(stored), pieces = vectors?.pieceCosines(stored);
     if (production?.query) {
       const applied = stored.map(row => projectedEntry(row, replay));
-      const project = owlProjectName(db, 'local'), key = owlDbKey(db);
+      const identity = owlProject(db, 'local'), project = identity.name, key = owlDbKey(db);
       const corpus = cacheOk && !replay && owlCorpusUsable(db)
-        ? new OwlCorpusCall(db, key, project, (text, version) => owlModel(key, project, text, version)) : null;
+        ? new OwlCorpusCall(db, key, project, (text, version) => owlModel(key, project, text, version), identity.id) : null;
       active.corpus = corpus ?? undefined;
       const read = corpus ? corpus.rows(stored) : owlTextsFor(db, stored, applied).map(t => ({ ...t,
         contentSha256: createHash('sha256').update(t.text.content, 'utf8').digest('hex'), model: owlModel(key, project, t.text, t.version) }));
@@ -1459,10 +1463,14 @@ async function b2Search(
       ...(tuning?.trace ? { trace: (value: SearchTrace) => tuning.trace!({ ...value, gathering: { ...progress,
         applied: 'l1_fallback', complete: false, word: 'bounded', meaning: 'bounded', degraded_reason: reason } }) } : {}) };
     const observe = options?.observe;
-    return searchStateProject(db, input, embeddingProvider, sessionContext, vecAvailable, federationDb, config, delivery, legacy, {
+    const legacyRegime: StateSearchRegime = queryEmbedding && queryResult.space?.label.startsWith('nomic-embed-text-v1.5/')
+      ? 'b2c-nomic' : 'b2c-words';
+    if (options?.page) { delete options.page.owl; options.page.regime = legacyRegime; }
+    const out = await searchStateProject(db, input, embeddingProvider, sessionContext, vecAvailable, federationDb, config, delivery, legacy, {
       ...options, ...(supplied || attempted ? { queryResult: { ...queryResult, vector: queryEmbedding } } : {}),
-      ...(observe ? { observe: (o: SearchTargetObservation | null) => observe(o ? { ...o, fallback: reason } : o) } : {}),
+      ...(observe ? { observe: (o: SearchTargetObservation | null) => observe(o ? { ...o, ...(plan ? { regime: legacyRegime } : {}), fallback: reason } : o) } : {}),
     });
+    return plan?.metadataUnavailable ? { ...out, space_metadata_unavailable: plan.metadataUnavailable } : out;
   }
 
   if (vecAvailable === false && !tuning?.owl?.production) progress.meaning = 'disabled';
@@ -1590,9 +1598,9 @@ async function b2Search(
       let pageMemo: PageMemo | null = owlCorpusOk && !replay ? pageMemoFor(db, owlPageMemoToken(db)) : null;
       const owlAdmitted = owl ? new Uint8Array(stored.length) : null;
       if (owl) {
-        const project = owlProjectName(db, projectId), dbKey = owlDbKey(db);
+        const identity = owlProject(db, projectId), project = identity.name, dbKey = owlDbKey(db);
         // CP-114 R2b: outside replay the corpus cache supplies texts, models and the population's frequencies (computation only)
-        const corpus = owlCorpusOk && !replay && owlCorpusUsable(db) ? new OwlCorpusCall(db, dbKey, project, (text, version) => owlModel(dbKey, project, text, version)) : null;
+        const corpus = owlCorpusOk && !replay && owlCorpusUsable(db) ? new OwlCorpusCall(db, dbKey, project, (text, version) => owlModel(dbKey, project, text, version), identity.id) : null;
         activeCorpus.value = corpus ?? undefined;
         // The page memo was opened once above, with the same token and for every ranker.
         let texts: { text: OwlEntryText; contentSha256?: string }[], models: OwlEntryModel[];
