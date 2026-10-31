@@ -40,6 +40,7 @@ import { samsDebug } from '../core/debug.js';
 // lazy wrapper. It costs the host the broker CLIENT closure (pure by §9.1 item 21: no model
 // package, no FFI at load time, no realm guard), never the model itself.
 import { composeProductionBroker, type ProductionBrokerOptions } from '../embedding/broker/production.js';
+import { registerSpaceContext } from '../embedding/space-query.js';
 import type { ExecutionProvider } from '../embedding/broker/execution-profile.js';
 import { createRetryableBrokerProviders, type LocalBrokerNotice } from '../embedding/broker/provider.js';
 // DD-09's degradation machinery. Reused rather than reimplemented: the episode semantics
@@ -681,6 +682,12 @@ export function createEmbeddingProvider(
     return describe(refusedEmbeddingProviderPair(result.reason));
   }
 
+  // CP-stm-108 C10: this pair may reach another space's realm through providerForSpace, with the same
+  // computer mode, model root and sharing rule. Composition stays lazy; nothing starts here.
+  registerSpaceContext([result.composition.providers.foreground, result.composition.providers.background], {
+    embeddingMode: mode, realmShared: overrides === undefined,
+    ...(overrides?.modelsRoot === undefined ? {} : { modelsRoot: overrides.modelsRoot }),
+  });
   return {
     foreground: result.composition.providers.foreground,
     background: result.composition.providers.background,

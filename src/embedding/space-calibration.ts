@@ -3,6 +3,7 @@
  */
 import { NOMIC_LEGACY_MODEL_ID, QWEN3_8B_SPACE, spaceFromAttribution, type VectorSpace } from './vector-space.js';
 import { QI1_QUERY_INSTRUCTION, type QueryPreparationId } from './text-preparation.js';
+import { QWEN3_8B_SENTINELS, LLAMA_SENTINEL_SOURCE } from './broker/llama-sentinels.js';
 
 export interface CalibrationValue {
   readonly value: number;
@@ -23,8 +24,9 @@ export interface SpaceCalibration {
   readonly mergeCoherence: CalibrationValue;
   readonly mode2: { readonly novelty: CalibrationValue; readonly semantic: CalibrationValue; readonly activation: CalibrationValue;
     readonly calibrated: false; readonly defaultEnabled: false };
-  /** W2 adds the measured binding sentinels; an empty list never qualifies a worker's READY. */
+  /** An empty list never qualifies an engine worker's READY. */
   readonly sentinels: readonly { readonly kind: 'query' | 'document'; readonly text: string; readonly vector: readonly number[] }[];
+  readonly sentinelProvenance?: string;
 }
 function value(n: number, method: string, provenance: string): CalibrationValue {
   return Object.freeze({ value: n, method, provenance });
@@ -62,7 +64,8 @@ export const QWEN3_8B_CALIBRATION: SpaceCalibration = Object.freeze({
   mode2: Object.freeze({ novelty: value(0.823, 'distribution transfer only, uncalibrated', GCAL),
     semantic: value(0.192, 'distribution transfer only, uncalibrated', GCAL),
     activation: value(0.246, 'distribution transfer only, uncalibrated', GCAL), calibrated: false, defaultEnabled: false }),
-  sentinels: noSentinels,
+  sentinels: QWEN3_8B_SENTINELS,
+  sentinelProvenance: `PUBLIC synthetic reference packet SHA-256 ${LLAMA_SENTINEL_SOURCE}; frozen G-PAR helper e1c2f401e10f7ab58e9749568e157d3fd34f2176710ffe704104fb275b9ec80d; U1/4096, b11811 Q8_0; captured 2026-10-31`,
 });
 const key = (spaceId: string, queryPreparationId: string) => JSON.stringify([spaceId, queryPreparationId]);
 const records = new Map<string, SpaceCalibration>([[key(QWEN3_8B_SPACE.spaceId, 'qi1'), QWEN3_8B_CALIBRATION]]);

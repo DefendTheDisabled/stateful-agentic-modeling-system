@@ -1097,12 +1097,14 @@ export const L2_NORM_TOLERANCE = 1e-3;
  */
 export function vectorContractViolation(
   vectors: readonly Float32Array[],
-  profile: { readonly normalize: boolean },
+  profile: { readonly normalize: boolean; readonly dimensions?: number },
 ): string | null {
+  // CP-stm-108 C9: the width is the producing profile's stored dimension (nomic 768, the 8B 1,024).
+  const width = profile.dimensions ?? VECTOR_DIMENSIONS;
   for (let i = 0; i < vectors.length; i += 1) {
     const vector = vectors[i]!;
-    if (vector.length !== VECTOR_DIMENSIONS) {
-      return `vector ${i}: ${vector.length} components, expected ${VECTOR_DIMENSIONS}`;
+    if (vector.length !== width) {
+      return `vector ${i}: ${vector.length} components, expected ${width}`;
     }
 
     let sumOfSquares = 0;
