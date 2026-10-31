@@ -290,16 +290,18 @@ export interface SearchTargetObservation {
   family: SearchRankingFamily | 'owl';
   regime?: StateSearchRegime;
   /** 'indexed' | 'uncached' (B2c current coverage), 'replay' (B2c asOf), 'lists' (L1/R0 bounded lists). */
-  path: 'indexed' | 'uncached' | 'replay' | 'lists';
+  path: 'indexed' | 'uncached' | 'replay' | 'lists' | 'owl-corpus';
   fallback: string | null;
   coverage_store: string | null;
   tokenized_rows: number | null;
   pending_rows: number | null;
   tokenize_ms: number | null;
   total_matches: number;
+  owl?: { exact: 'exact' | 'fallthrough' | 'none'; space: string; meaning: boolean; span_refused: number };
   page: Array<{
     entry_id: string; rank: number; final_score: number; cosine: number | null; coverage: number | null;
     word_rank: number | null; meaning_rank: number | null; physical_word: boolean | null; physical_vector: boolean | null; trigger: boolean;
+    owl_window?: { kind: string; piece: number };
   }>;
 }
 export interface SearchTraceCandidate {
@@ -549,7 +551,11 @@ export async function hybridSearch(
     }
   }
   const observe = observation
-    ? (project: string) => (o: SearchTargetObservation | null) => { observation.targets.push({ project_id: project, observation: o }); }
+    ? (project: string) => (o: SearchTargetObservation | null) => {
+      observation.targets.push({ project_id: project, observation: o });
+      // Local dispatch has no preselected plan; federated dispatch keeps its call-wide selection.
+      if (o?.regime && observation.regime === undefined) { observation.regime = o.regime; observation.family = o.family; }
+    }
     : undefined;
   if (observation) observation.route = queryMode ? 'ranked' : 'metadata';
   // The plain local request preserves the home pipeline's embedding order and failure behavior.
@@ -1578,7 +1584,7 @@ async function b2Search(
       if (OWL_PROFILE.on) pt = owlLap('b2c.fusion', pt);
       // CP-stm-114 OWL test seam: windows, page score, exact route and holder lane over the call's eligible population.
       const owl = tuning?.owl;
-      let owlRes: OwlCallResult | null = null, owlInputs: OwlRowInput[] | null = null, owlMeaning = false, owlPopN = 0, owlTerms: string[] = [];
+      let owlRes: OwlCallResult | null = null, owlInputs: OwlRowInput[] | null = null, owlMeaning = false, owlPopN = 0, owlTerms: string[] = [], owlSpanRefused = 0;
       let owlLaneContent = false; // R2b: the rows' texts carry no content; lane text is read fresh for the lane rows
       let owlCorpusRows: OwlCorpusRow[] | null = null; // R2b: the corpus rows, for the scorer's term presence
       let pageMemo: PageMemo | null = owlCorpusOk && !replay ? pageMemoFor(db, owlPageMemoToken(db)) : null;
@@ -1619,6 +1625,7 @@ async function b2Search(
         const produced = owlMeaning && owl.production ? productionOwlCosines(db, owl.production, stored.map((r, i) => ({ id: r.id,
           contentSha256: texts[i]!.contentSha256 ?? createHash('sha256').update(texts[i]!.text.content, 'utf8').digest('hex'), model: models[i]! }))) : null;
         if (produced?.reason) { queryResult.meaning_skipped = { reason: produced.reason }; owlMeaning = false; }
+        owlSpanRefused = produced?.spanRefused ?? 0;
         const leads = owlMeaning ? produced?.leads ?? (owl.vectors ? owl.vectors.leadCosines(stored) : evidence.cosines) : null;
         if (OWL_PROFILE.on) pt = owlLap('owl.vec_lead', pt);
         const pieces = owlMeaning ? produced?.pieces ?? (owl.vectors ? owl.vectors.pieceCosines(stored) : null) : null;
@@ -1701,7 +1708,8 @@ async function b2Search(
           return span ? [{ entry_id: I[i]!.text.entry_id, project_id: projectId, kind: s.kind, piece: s.piece, start: span.start, end: span.end }] : [];
         });
         owlOut = { exact: R.exact, page_windows: pageWindows, lane: laneRows, lane_size: owl.pooled ? 0 : owlLaneSize(maxResults), N: R.state.N, nulls: R.state.nulls,
-          counts: { ...R.counts, replay_lead_only: contentChangedLeadOnly, idf_population: owlPopN } };
+          counts: { ...R.counts, replay_lead_only: contentChangedLeadOnly, idf_population: owlPopN,
+            ...(productionOwl ? { span_refused: owlSpanRefused } : {}) } };
         owl.sink?.(owlOut);
       }
       if (OWL_PROFILE.on) pt = owlLap('owl.out', pt);
@@ -1750,15 +1758,21 @@ async function b2Search(
       if (!progress.complete) progress.degraded_reason = `meaning: ${progress.meaning}`;
       const output: SearchOutput = { results, total_matches: scored.length, ...queryLossFields(queryResult),
         ...(plan?.metadataUnavailable ? { space_metadata_unavailable: plan.metadataUnavailable } : {}) };
+      const appliedRegime = plan ? productionOwl && !owlMeaning ? 'owl-words' as const : plan.regime : undefined;
+      if (options?.page && appliedRegime) options.page.regime = appliedRegime;
       const observation: SearchTargetObservation = {
-        family: productionOwl ? 'owl' : 'b2c', ...(plan ? { regime: productionOwl && !owlMeaning ? 'owl-words' as const : plan.regime } : {}),
-        path: replay ? 'replay' : covered.path, fallback: null, coverage_store: productionOwl ? 'owl-corpus' : store,
-        tokenized_rows: covered.tokenizedRows, pending_rows: covered.pendingRows, tokenize_ms: covered.tokenizeMs,
+        family: productionOwl ? 'owl' : 'b2c', ...(appliedRegime ? { regime: appliedRegime } : {}),
+        path: replay ? 'replay' : productionOwl && activeCorpus.value ? 'owl-corpus' : covered.path,
+        fallback: null, coverage_store: productionOwl ? activeCorpus.value ? 'owl-corpus' : 'owl-uncached' : store,
+        // The retired B2c coverage work did not run; do not report its placeholder zeroes as measurements.
+        tokenized_rows: productionOwl ? null : covered.tokenizedRows, pending_rows: productionOwl ? null : covered.pendingRows,
+        tokenize_ms: productionOwl ? null : covered.tokenizeMs,
         total_matches: scored.length,
+        ...(productionOwl && owlRes ? { owl: { exact: owlRes.exact, space: productionOwl.spaceId, meaning: owlMeaning, span_refused: owlSpanRefused } } : {}),
         page: top.map((value, index) => ({ entry_id: value.row.entry_id, rank: offset + index + 1, final_score: value.score.final,
-          cosine: value.cosine, coverage: value.covered, word_rank: value.ftsRank, meaning_rank: value.vecRank,
+          cosine: value.cosine, coverage: value.covered, word_rank: productionOwl ? null : value.ftsRank, meaning_rank: value.vecRank,
           physical_word: value.keyword, physical_vector: evidence.physicalVectors ? evidence.physicalVectors.has(value.row.id) : null,
-          trigger: value.trigger })),
+          trigger: value.trigger, ...(productionOwl && owlRes ? { owl_window: { kind: owlRes.scores[value.index]!.kind, piece: owlRes.scores[value.index]!.piece } } : {}) })),
       };
       if (!tuning?.trace) return { output, delivery: resultDelivery, observation };
       const order = new Map(scored.map((value, index) => [value.row.id, index + 1]));
@@ -1773,7 +1787,7 @@ async function b2Search(
           rows: lane.rows.map((i, k) => { const r = lane.scores!.rows[i]!;
             return { entry_id: stored[i]!.entry_id, lane_rank: k + 1, final: r.final, z: r.meaningZ, cos_eff: r.cosEff,
               piece_index: r.meaning.pieceIndex, piece_count: r.meaning.pieceCount }; }) } } : {}),
-        ...(owlRes && owlOut && owl ? { owl: { params: owl.params, space: owl.vectors?.space ?? null, meaning: owlMeaning, nulls: owlRes.state.nulls,
+        ...(owlRes && owlOut && owl ? { owl: { params: owl.params, space: owl.production?.spaceId ?? owl.vectors?.space ?? null, meaning: owlMeaning, nulls: owlRes.state.nulls,
           mu_l: owlRes.state.muL, sigma_l: owlRes.state.sigmaL, N: owlRes.state.N, z_star: owlRes.state.zStarN, terms: owlTerms, idf_population: owlPopN,
           exact: owlRes.exact, pooled: !!owl.pooled, lane: owlOut.lane, counts: owlOut.counts, cache: { hits: OWL_CACHE.hits, misses: OWL_CACHE.misses } } } : {}),
         candidates: all.map(value => {
