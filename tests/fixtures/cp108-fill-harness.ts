@@ -536,7 +536,7 @@ if (cmd === 'rehearse') {
   await runtime.whenIdle(); // the in-flight call returns and gives its claims back before the counts are read
 
   result.events = events; result.processTree = processTree; result.samples = samples; result.writes = writeLog;
-  writeFileSync(join(runRoot, `hashes-${label}.txt`), [...hashes.entries()].map(([k, n]) => ` ${n}`).join('\n') + '\n');
+  writeFileSync(join(runRoot, `hashes-${label}.txt`), [...hashes.entries()].map(([k, n]) => `${k} ${n}`).join('\n') + '\n');
   result.hashes = { distinct: hashes.size, embeddedMoreThanOnce: [...hashes.values()].filter(n => n > 1).length, calls, texts };
   result.after = Object.fromEntries(consumers.map(c => [c, counts(db, c)]));
   result.stale = Object.fromEntries(consumers.map(c => [c, staleProvenance(db, c)]));
