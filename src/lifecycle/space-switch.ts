@@ -93,9 +93,9 @@ function isLegacyNomicSpaceId(space: string): boolean {
 const sqlNow = (env: SpaceSwitchEnvironment) => (env.now?.() ?? new Date()).toISOString().replace('T', ' ').slice(0, 19);
 function projectDigest(db: Database): string { return createHash('sha256').update(db.filename || ':memory:', 'utf8').digest('hex').slice(0, 16); }
 function log(db: Database, consumer: VectorConsumer, action: VectorSpaceChangeAction, cause: VectorSpaceChangeCause,
-  from: string | null, to: string | null): void {
+  from: string | null, to: string | null, reason?: string): void {
   const generation = readVectorConsumer(db, consumer)?.generation ?? 0;
-  recordVectorSpaceChange({ project: projectDigest(db), consumer, action, cause, from, to, generation });
+  recordVectorSpaceChange({ project: projectDigest(db), consumer, action, cause, from, to, generation, ...(reason === undefined ? {} : { reason }) });
 }
 
 // ─── Spaces of families ───────────────────────────────────────────────────
@@ -536,7 +536,7 @@ export function pinSpace(db: Database, space: string, reason: string, env: Space
     if (!knownSpace(space)) return { consumer, ok: false, reason: 'unknown_space' };
     const swapped = db.transaction((): boolean => {
       db.query(`UPDATE vector_consumers SET pinned_space=?, pin_reason=?, pinned_at=? WHERE consumer=?`).run(space, reason.trim(), sqlNow(env), consumer);
-      log(db, consumer, 'pinned', 'command', null, space);
+      log(db, consumer, 'pinned', 'command', null, space, reason.trim());
       const row = readVectorConsumer(db, consumer)!;
       const families = consumerFamilies(db, consumer, row);
       const active = families.find(f => f.role === 'active')!, retained = families.find(f => f.role === 'retained');
@@ -560,7 +560,7 @@ function swapActiveRetained(db: Database, consumer: VectorConsumer, pin: string,
   // §12.2: the retained family was kept current, so normally nothing is pending; disclose any remaining gap.
   const back = consumerFamilies(db, consumer, readVectorConsumer(db, consumer)!).find(f => f.role === 'active')!;
   if (familyCounts(db, consumer, back).pending > 0) db.query('UPDATE vector_consumers SET catching_up_since=? WHERE consumer=?').run(now, consumer);
-  log(db, consumer, 'rolled_back', 'command', familySpace(db, active), familySpace(db, retained));
+  log(db, consumer, 'rolled_back', 'command', familySpace(db, active), familySpace(db, retained), reason.trim());
 }
 
 /** `space follow --reason`: clear the pin; the computer's selection applies again. */
@@ -570,7 +570,7 @@ export function followSelection(db: Database, reason: string, env: SpaceSwitchEn
     db.transaction(() => {
       const from = readVectorConsumer(db, consumer)!.pinned_space;
       db.query('UPDATE vector_consumers SET pinned_space=NULL, pin_reason=NULL, pinned_at=NULL WHERE consumer=?').run(consumer);
-      log(db, consumer, 'followed', 'command', from, null);
+      log(db, consumer, 'followed', 'command', from, null, reason.trim());
     }).immediate();
     return { consumer, ok: true, changed: ['followed', ...reconcileConsumer(db, consumer, env, 'command')] };
   });

@@ -385,16 +385,30 @@ export interface VectorSpaceChange {
   readonly to: string | null;
   /** vector_consumers.generation after the change. */
   readonly generation: number;
+  /** The command's --reason (pin, follow, rollback); absent for automatic changes. */
+  readonly reason?: string;
 }
 const SPACE_ID = /^[A-Za-z0-9._\-/]{1,96}(@[0-9a-f]{16}|@legacy)?$/u;
-/** One line per committed change; the operator's reason stays in vector_consumers (pin_reason), never here. Total. */
+/** One line per committed change. A command's `--reason` (pin, follow, rollback) is recorded in its line: S3 (12.5) made
+ * this log the record that 2.14's vector_consumer_events was, and follow keeps the reason nowhere else. Control
+ * characters are flattened and the reason is shortened, marked, to keep the line within the record limit. Total. */
 export function recordVectorSpaceChange(change: VectorSpaceChange): void {
   try {
     const opaque = (value: string | null) => value === null || SPACE_ID.test(value) ? value : null;
-    const json = JSON.stringify({ pid: process.pid, ts: seams.now(), event: 'vector_space_change',
+    const base = { pid: process.pid, ts: seams.now(), event: 'vector_space_change',
       project: /^[0-9a-f]{16}$/u.test(change.project) ? change.project : null, consumer: change.consumer,
       action: change.action, cause: change.cause, from: opaque(change.from), to: opaque(change.to),
-      generation: Number.isSafeInteger(change.generation) ? change.generation : null });
+      generation: Number.isSafeInteger(change.generation) ? change.generation : null };
+    let json = JSON.stringify(base);
+    if (change.reason !== undefined) {
+      const full = [...change.reason.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/gu, ' ').trim()];
+      let kept = full.length;
+      json = JSON.stringify({ ...base, reason: full.join('') });
+      while (Buffer.byteLength(json, 'utf8') > EMBEDDING_OPLOG_MAX_RECORD_BYTES && kept > 0) {
+        kept = Math.floor(kept * 0.8);
+        json = JSON.stringify({ ...base, reason: `${full.slice(0, kept).join('')}…`, reason_truncated: true });
+      }
+    }
     const bytes = Buffer.byteLength(json, 'utf8');
     if (bytes > EMBEDDING_OPLOG_MAX_RECORD_BYTES) return;
     const path = getEmbeddingOperationalLogPath();

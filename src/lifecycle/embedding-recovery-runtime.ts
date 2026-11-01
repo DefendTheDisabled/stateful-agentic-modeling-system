@@ -18,7 +18,7 @@ import { backfillStateEntryEmbeddings, reconcileStateEntryEmbeddingStatus } from
 import { createEmbeddingDrainResumer, RESUME_NO_PROGRESS_LIMIT, type EmbeddingDrainResult } from './embedding-drains.js';
 import { defaultSpaceProviderResolver, drainSpaceFamilies, spaceFamilyWork, type SpaceProviderResolver } from './space-migration.js';
 import { clearRebuiltSpaceFamilies, createSpaceSwitchSupervisor, sweepPieceSets, type SpaceSwitchEnvironment } from './space-switch.js';
-import { spaceFamilySetForTable } from '../embedding/space-families.js';
+import { spaceFamilySetForTable, VECTOR_CONSUMERS } from '../embedding/space-families.js';
 import { bindEmbeddingRecovery, embeddingDrainWork, emptyEmbeddingWork, readParkedEmbeddingWork,
   writeParkedEmbeddingWork, type EmbeddingRecoveryRuntime, type EmbeddingResumeTrigger } from './embedding-recovery.js';
 
@@ -155,8 +155,19 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
   const resumer = createEmbeddingDrainResumer({
     signal, available, eligibleWork: () => work().total + familyWork(),
     state: states,
-    families: async () => live() && provider && options.vecAvailable
-      ? (await drainSpaceFamilies(db, provider, { owner: options.owner, signal, resolver })).embedded : 0,
+    // CP-stm-108 §2.5.3/§2.5.4: one consumer at a time in the fill order, each followed by the check and commit, so a
+    // completed target switches without waiting for another consumer's fill (stream F G-REHEARSE, ISC 14143).
+    families: async () => {
+      if (!live() || !provider || !options.vecAvailable) return 0;
+      let embedded = 0;
+      for (const consumer of VECTOR_CONSUMERS) {
+        embedded += (await drainSpaceFamilies(db, provider, { owner: options.owner, signal, resolver, consumers: [consumer] })).embedded;
+        if (!live()) break;
+        await advanceSwitch();
+        if (!live()) break;
+      }
+      return embedded;
+    },
     files: async () => live() ? await (options.watcher()?.resumePendingEmbeddings() ?? Promise.resolve(0)) : 0,
     sessions: async () => live() ? await options.sessionRunner.resumePending() : 0,
     job, yieldTurn, onError: logError,

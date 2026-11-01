@@ -9,7 +9,9 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { defaultSpaceProviderResolver, drainSpaceFamilies } from '../../src/lifecycle/space-migration.js';
-import { canServeHere, createSpaceSwitchSupervisor, pinSpace, reconcileVectorConsumers, type SpaceSwitchEnvironment } from '../../src/lifecycle/space-switch.js';
+import { canServeHere, createSpaceSwitchSupervisor, followSelection, pinSpace, reconcileVectorConsumers, rollbackSpace, type SpaceSwitchEnvironment } from '../../src/lifecycle/space-switch.js';
+import { createEmbeddingRecoveryRuntime } from '../../src/lifecycle/embedding-recovery-runtime.js';
+import { seedReadyFiles, WriterProvider } from '../fixtures/cp106-writer-fixture.js';
 import { readVectorConsumer } from '../../src/embedding/space-families.js';
 import { __setEmbeddingOplogSeamsForTests } from '../../src/core/embedding-operational-log.js';
 import { addEntry, fake8b, longText, migratedDb, resolverFor } from '../fixtures/cp108-families.js';
@@ -118,5 +120,83 @@ describe('CP108 F: the switched line names what wanted the space', () => {
   });
   test('control: a switch the computer selection wanted logs cause selection', async () => {
     expect((await switchVia('selection')).map(l => l.cause)).toEqual(['selection']);
+  });
+});
+
+// ─── Command reasons in the operational log (owner item, stream C P6; 12.5 S3) ───────────────────────────────────
+describe('CP108 F: pin, follow and rollback record their --reason in the log line', () => {
+  let oplog: Record<string, unknown>[] = [];
+  beforeEach(() => {
+    oplog = [];
+    __setEmbeddingOplogSeamsForTests({ append: (_p, data) => { for (const l of data.split('\n').filter(Boolean)) oplog.push(JSON.parse(l)); },
+      ensureDir: () => {}, fileBytes: () => 0, rotate: () => {}, discard: () => {} });
+  });
+  afterEach(() => { __setEmbeddingOplogSeamsForTests(null); });
+  const e: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true };
+  test('each command\'s reason reads back from its own line; automatic lines carry none', async () => {
+    const db = migratedDb(); addEntry(db, 'alpha');
+    pinSpace(db, QWEN3_8B_SPACE.spaceId, '  pin reason P  ', e, ['state']);
+    const p = fake8b();
+    await drainSpaceFamilies(db, p, { owner: 't', resolver: resolverFor(p), consumers: ['state'] });
+    await createSpaceSwitchSupervisor(db, e, resolverFor(p)).advance();
+    rollbackSpace(db, 'rollback reason R', e, ['state']);
+    followSelection(db, 'follow reason F', e, ['state']);
+    db.close();
+    const by = (action: string) => oplog.filter(l => l.action === action);
+    expect(by('pinned').map(l => l.reason)).toEqual(['pin reason P']);
+    expect(by('rolled_back').map(l => l.reason)).toEqual(['rollback reason R']);
+    expect(by('followed').map(l => l.reason)).toEqual(['follow reason F']);
+    // Control: the automatic changes of the same sequence (target created, switched) record no reason.
+    expect(by('target_created').length + by('switched').length).toBeGreaterThan(1);
+    expect([...by('target_created'), ...by('switched')].some(l => 'reason' in l)).toBe(false);
+  });
+  test('a long or multi-line reason is flattened and shortened, marked, so the line is still written', () => {
+    const db = migratedDb();
+    pinSpace(db, QWEN3_8B_SPACE.spaceId, `line one\nline two\t${'x'.repeat(2000)}`, e, ['state']);
+    db.close();
+    const line = oplog.find(l => l.action === 'pinned')!;
+    expect(line).toBeDefined();
+    expect(String(line.reason)).toStartWith('line one line two x');
+    expect(String(line.reason)).not.toContain('\n');
+    expect(line.reason_truncated).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(line), 'utf8')).toBeLessThanOrEqual(512);
+  });
+});
+
+// ─── Per-consumer switching in the recovery runtime (owner decision on ISC 14143) ────────────────────────────────
+describe('CP108 F: a completed target switches without waiting for another consumer\'s fill', () => {
+  test('state switches in the same pass while the files target is still filling; files switches after', async () => {
+    __setEmbeddingOplogSeamsForTests({ append: () => {}, ensureDir: () => {}, fileBytes: () => 0, rotate: () => {}, discard: () => {} });
+    const dir = createIsolatedTestDir('cp108-per-consumer');
+    const path = join(dir, 'sams.db');
+    const db = migratedDb(path);
+    for (let i = 0; i < 3; i++) addEntry(db, `state row ${i}`);
+    seedReadyFiles(db, ['FILEMARK one: a file for the gated fill.', 'FILEMARK two: another file.']);
+    const e: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true };
+    pinSpace(db, QWEN3_8B_SPACE.spaceId, 'per-consumer test', e, ['state', 'files']);
+    // The files fill blocks until released, so the files target is still filling when state completes.
+    const eight = fake8b();
+    let gateHit = false, release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const inner = eight.embedDocumentBatchAttributed!.bind(eight);
+    eight.embedDocumentBatchAttributed = async (texts: string[]) => {
+      if (texts.some(t => t.includes('FILEMARK'))) { gateHit = true; await gate; }
+      return inner(texts);
+    };
+    const abort = new AbortController();
+    const runtime = createEmbeddingRecoveryRuntime({ db, dbPath: path, owner: 'cp108-f', provider: new WriterProvider(), vecAvailable: true,
+      signal: abort.signal, watcher: () => null, sessionRunner: { resumePending: async () => 0 } as never, spaceSwitch: e, spaceResolver: resolverFor(eight) });
+    const set = (c: 'state' | 'files') => readVectorConsumer(db, c)!;
+    try {
+      const run = runtime.resume('startup');
+      for (let i = 0; i < 200 && !gateHit; i++) await Bun.sleep(10);
+      expect(gateHit).toBe(true);
+      // While the files fill is blocked: state already switched; files (not complete) has not.
+      expect(set('state').active_space).toBe(QWEN3_8B_SPACE.spaceId);
+      expect(set('files').active_space).not.toBe(QWEN3_8B_SPACE.spaceId);
+      release();
+      await run;
+      expect(set('files').active_space).toBe(QWEN3_8B_SPACE.spaceId);
+    } finally { release(); runtime.dispose(); abort.abort(); db.close(); __setEmbeddingOplogSeamsForTests(null); }
   });
 });
