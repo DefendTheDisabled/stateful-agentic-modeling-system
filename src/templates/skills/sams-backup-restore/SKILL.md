@@ -4,7 +4,7 @@ description: "SAMS backup status, recovery procedures, and restores. Load when a
 ---
 
 # SAMS Backup & Recovery
-Edited by: Assistant-Sonnet 2026-10-28T14:10-05:00 — CP-stm-113: pending-backup sentence covers file_search recording and retention; earlier history is in Git.
+Edited by: Partner-Opus 2026-10-31T21:39-05:00 — CP-stm-108: per-space embedding families in backups and their refill after a restore; earlier history is in Git.
 
 ## Purpose
 

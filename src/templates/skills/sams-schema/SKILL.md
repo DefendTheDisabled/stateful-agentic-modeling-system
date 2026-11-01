@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-10-30T19:42-05:00 — Build N+1 composition: CP-stm-109 text with the CP-stm-111/113 schema references; history and reasons are in Git.
+Edited by: Partner-Opus 2026-10-31T21:39-05:00 — CP-stm-108: per-space embedding families, the active-table vector check and space-specific AUDN thresholds; history and reasons are in Git.
 
 ## Purpose
 
@@ -283,7 +283,7 @@ The migration/fresh-schema installer inserts the meta singleton with zero counts
 - `vec_session_messages` — 768d nomic embeddings for session messages
 - `vec_state_nodes` — 768d embeddings for graph nodes (Phase 2)
 
-Embedding spaces (CP-stm-108). Each consumer (`state`, `files`, `sessions`) has one row in `vector_consumers` naming the table it reads (`active_table`/`active_space`), a family being filled (`target_*`), the previous active family kept for rollback (`retained_*`), and any pin with its reason. NULL `active_space` means the legacy nomic table above. Another space's family is `<legacy table>__<first 8 hex of the space digest>`, with the same rowid and vector column as the legacy table: for Qwen3-Embedding-8B, 1024d `vec_state_entries__3fb765ed`, `vec_project_files__3fb765ed` and `vec_session_messages__3fb765ed`, plus `vec_state_pieces__3fb765ed` (one row per long entry: `entry_id`, `content_sha256`, `n` pieces, `spans`, `vectors`). Its state family also covers superseded and invalidated entries of active types. `embedding_status` describes only the nomic family; a per-space family's row is current while `vector_provenance` holds a row for it. Changed text removes that row, and so does setting `embedding_status='pending'`, which re-queues the row in every space. `vector_family_work` holds their fill claims, attempts and `retry_after`; a row with `state='unembeddable'` exceeded the model's input limit.
+Embedding spaces (CP-stm-108). Each consumer (`state`, `files`, `sessions`) has one row in `vector_consumers` naming the table it reads (`active_table`/`active_space`), a family being filled (`target_*`), the previous active family kept for rollback (`retained_*`), and any pin with its reason. NULL `active_space` means the legacy nomic table above. Another space's family is `<legacy table>__<first 8 hex of the space digest>`, with the same rowid and vector column as the legacy table: for Qwen3-Embedding-8B, 1024d `vec_state_entries__3fb765ed`, `vec_project_files__3fb765ed` and `vec_session_messages__3fb765ed`, plus `vec_state_pieces__3fb765ed` (one row per long entry; its columns include `entry_id`, `content_sha256`, `chunker_version`, `n` pieces, `spans`, `vectors` and `space_id`). Its state family also covers superseded and invalidated entries of active types. `embedding_status` describes only the nomic family; a per-space family's row is current while `vector_provenance` holds a row for it. Changed text removes that row, and so does setting `embedding_status='pending'`, which re-queues the row in every space. `vector_family_work` holds their fill claims, attempts and `retry_after`; a row with `state='unembeddable'` exceeded the model's input limit.
 
 ---
 
@@ -353,7 +353,7 @@ SELECT se.entry_id, se.version, se.embedding_status,
 FROM state_entries se WHERE se.entry_id = ?
 ```
 
-One row distinguishes 1 from 0; zero rows means the entry was not found by this predicate; an extension/table error leaves presence unknown. Presence alone does not establish freshness, dimension or attribution. This checks the nomic table. If `SELECT active_table FROM vector_consumers WHERE consumer='state'` names another table, search reads that one: replace `vec_state_entries` with it, and read currency from `vector_provenance` (`vec_table` = that table, `vec_rowid = se.id`), not `embedding_status`.
+One row distinguishes 1 from 0; zero rows means the entry was not found by this predicate; an extension/table error leaves presence unknown. Presence alone does not establish freshness, dimension or attribution. This checks the nomic table. If `SELECT active_table FROM vector_consumers WHERE consumer='state'` names another table, search reads that one: replace `vec_state_entries` with it, and read currency from `vector_provenance` (`vec_table` = that table, `vec_rowid = se.id`), not `embedding_status`. A long entry (over 2,048 UTF-16 units) is fully covered only while `vec_state_pieces__<space8>` also holds its row with `content_sha256` matching its text; a text change deletes that row.
 
 ### Write Mode — Project Target
 
