@@ -393,7 +393,7 @@ export const LIMIT_FRAMING = 'Standing decisions and the limits they set, each w
 /** CP-stm-118 §2.2: the framing when the section has a pointer group; a start without one keeps LIMIT_FRAMING exactly. */
 export const LIMIT_FRAMING_GROUPED = LIMIT_FRAMING.replace('listed oldest first.', 'listed oldest first within each group.');
 /** CP-stm-118 §2.2: the sub-heading and framing above the pointer lines. */
-export const LIMIT_POINTER_FRAMING = '**Limits on particular work** — one line each: the rule\'s heading and what engages it. A line is not the limit: its conditions, grants, who may change it and what its record proves are in the entry. Before you do anything a line names, or anything that would make one of its conditions true, read the entry with `sams_get_state`. When you delegate such work, name the limit\'s ID in the task, so the recipient\'s start shows it in full. Hooks aid recognition; they are not boundaries.';
+export const LIMIT_POINTER_FRAMING = '**Limits on particular work** — one line each: the rule\'s heading and what engages it. A line is not the limit: its conditions, grants, who may change it and what its record proves are in the entry. Before you do anything a line names, read the entry with `sams_get_state`. When you delegate such work, name the limit\'s ID in the task, so the recipient\'s start shows it in full. Hooks aid recognition; they are not boundaries.';
 
 /** CP-stm-118 §2.2: a limit on particular work as one line — ID, title, origin and qualifiers, then what engages it. */
 export function formatLimitPointer(entryId: string, pointer: NonNullable<SessionStartSnapshot['limits'][number]['pointer']>,
