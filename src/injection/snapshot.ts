@@ -14,6 +14,7 @@ import { validQueryVector, readStartIndexEvidence, rankStartIndex, fitStartIndex
   selectTaskBlock, namedOpeningEntries, type TaskBlock } from './start-index.js';
 import { measureStateBlock, heldSectionLength, heldCitations, citedNumbers, HELD_SECTIONS } from './formatting.js';
 import { findReplacement, findReplacements } from '../core/replacement.js';
+import { hasTriggerMatch } from '../read/search.js';
 import { ownProjectForms, resolveOwnNumbers } from '../core/citations.js';
 import type { CitedCurrency, SnapshotCurrency } from '../types.js';
 import { queryVector, type QueryVectorResult } from '../embedding/query.js';
@@ -192,7 +193,9 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
   const scopedLimits = limits.filter(row => row.epistemic_status !== 'hypothesis' && limitReach(row.tags) === 'scoped' &&
     triggerPhrases(row.triggers).length > 0);
   const named = scopedLimits.length ? namedOpeningEntries(db, data, input.prompt, input.projectName, uuid) : new Set<string>();
-  const promoted = new Set(scopedLimits.filter(row => named.has(row.entry_id)).map(row => row.entry_id));
+  // ... or one of its triggers, by search's own case-insensitive matcher (shared, not duplicated).
+  const promoted = new Set(scopedLimits.filter(row => named.has(row.entry_id) ||
+    (!!input.prompt && hasTriggerMatch(row.triggers, input.prompt))).map(row => row.entry_id));
   const pointerLimits = new Set(scopedLimits.filter(row => !promoted.has(row.entry_id)).map(row => row.entry_id));
   const fullLimits = limits.filter(row => !pointerLimits.has(row.entry_id));
   // Full limits oldest first (promoted ones included), then the pointer lines oldest first, then open questions.
