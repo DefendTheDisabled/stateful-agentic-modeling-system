@@ -1706,7 +1706,10 @@ export type SessionScopeStatus =
 
 export interface ProjectStatusReport {
   identity: { name: string; uuid: string | null; path: string; registry_match: unknown };
-  state_entries: { by_embedding_status: Record<string, number>; complete_without_vector: number | 'unknown'; vector_error?: string;
+  state_entries: { by_embedding_status: Record<string, number>;
+    /** CP-stm-108: 'not_applicable' once nomic's state family is purged; `embedding_status_of` names the family these
+     * nomic statuses describe when it is not the active one. */
+    complete_without_vector: number | 'unknown' | 'not_applicable'; embedding_status_of?: string; vector_error?: string;
     session_numbers_ahead: number | 'unknown'; session_numbers_error?: string };
   maintenance: Record<string, unknown> | 'no record';
   session_index: {
@@ -1744,6 +1747,8 @@ export interface ProjectStatusReport {
     /** CP-stm-106: computer policy and observed service are different facts. */
     mode?: EmbeddingMode; mode_source?: string; mode_anomaly?: string; mode_conflict?: true;
     gpu?: Record<string, unknown>;
+    /** CP-stm-108 C17: one line per embedding model in play, once a second model is (2.14). */
+    models?: string[];
   };
   /** CP-stm-106: project data, compared with this process's actually observed space, if any. */
   vector_provenance?: Record<string, unknown>;

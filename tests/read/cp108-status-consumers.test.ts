@@ -1,0 +1,285 @@
+/** CP-stm-108 C17 (2.14 as amended by §12): sams_status per consumer and per model. Fake providers and test databases
+ * only; no GPU. Each discriminating assertion is paired with a control on the same path that must give the opposite. */
+import { afterEach, beforeEach, expect, test } from 'bun:test';
+import type { Database } from 'bun:sqlite';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir, uptime } from 'node:os';
+import { __setEmbeddingOplogSeamsForTests } from '../../src/core/embedding-operational-log.js';
+import { resetEmbeddingHealthForTests } from '../../src/core/embedding-health.js';
+import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
+import { getStatus } from '../../src/read/status.js';
+import { consumerSpaceReport } from '../../src/read/embedding-status.js';
+import { installSpaceFamilyTriggers, readVectorConsumer, space8 } from '../../src/embedding/space-families.js';
+import { resetSpaceHealthForTests, setSpaceUnservable } from '../../src/embedding/space-health.js';
+import { NOMIC_GPU_SPACE_LABEL } from '../../src/embedding/vector-space.js';
+import { retryingRowsText } from '../../src/embedding/visibility.js';
+import { drainSpaceFamilies } from '../../src/lifecycle/space-migration.js';
+import {
+  createSpaceSwitchSupervisor, followSelection, pinSpace, reconcileVectorConsumers, rollbackSpace, type SpaceSwitchEnvironment,
+} from '../../src/lifecycle/space-switch.js';
+import { initialGenerations, writeGenerations } from '../../src/embedding/broker/failure-record.js';
+import type { EmbeddingProvider } from '../../src/types.js';
+import { addEntry, fake8b, longText, migratedDb, Q, resolverFor, set8b } from '../fixtures/cp108-families.js';
+
+const opened: Database[] = [];
+beforeEach(() => {
+  __setEmbeddingOplogSeamsForTests({ append: () => {}, ensureDir: () => {}, fileBytes: () => 0, rotate: () => {}, discard: () => {} });
+  resetEmbeddingHealthForTests(); resetSpaceHealthForTests();
+});
+afterEach(() => {
+  __setEmbeddingOplogSeamsForTests(null); resetEmbeddingHealthForTests(); resetSpaceHealthForTests();
+  for (const db of opened.splice(0)) { try { db.close(); } catch { /* closed */ } }
+});
+const fresh = () => { const db = migratedDb(); opened.push(db); return db; };
+const env = (over: Partial<SpaceSwitchEnvironment> = {}): SpaceSwitchEnvironment => ({
+  selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true, ...over });
+const STATE = ['state'] as const;
+const DEFAULT_CONFIG = { embedding_gpu_space: NOMIC_GPU_SPACE_LABEL, embedding_retired_spaces: [] as string[], embedding_mode: 'gpu' as const,
+  embedding_broker_enabled: true };
+function nomic(fields: Partial<EmbeddingProvider> = {}): EmbeddingProvider {
+  return { modelId: EMBEDDING_MODEL_ID, dimensions: 768, embeddingMode: 'gpu', embeddingModeSource: 'default',
+    async embedQuery() { throw new Error('status must not embed'); }, async embedDocument() { throw new Error('status must not embed'); },
+    ...fields } as EmbeddingProvider;
+}
+async function status(db: Database, options: { provider?: EmbeddingProvider | null; config?: Record<string, unknown> | null } = {}): Promise<any> {
+  const changes = db.query<{ n: number }, []>('SELECT total_changes() AS n').get()!.n;
+  const resolvedConfig = options.config === null ? undefined : { ...DEFAULT_CONFIG, ...options.config };
+  const result = await getStatus({ readDb: db, federationDb: null, projectPath: 'C:/cp108-status', embeddingProvider: options.provider ?? null,
+    ...(resolvedConfig ? { resolvedConfig } : {}) } as any, {});
+  expect(db.query<{ n: number }, []>('SELECT total_changes() AS n').get()!.n).toBe(changes); // status writes nothing
+  return result.projects[0];
+}
+/** Entries (one long) with the state consumer switched to the 8B by a pin, nomic retained; files and sessions on nomic. */
+async function switched() {
+  const db = fresh();
+  const ids = [addEntry(db, 'alpha entry'), addEntry(db, 'beta entry'), addEntry(db, longText('gamma')), addEntry(db, 'delta entry')];
+  const e = env();
+  expect(pinSpace(db, Q.spaceId, 'switch test', e, STATE)[0]).toMatchObject({ ok: true });
+  const provider = fake8b();
+  await drainSpaceFamilies(db, provider, { owner: 't', resolver: resolverFor(provider) });
+  expect((await createSpaceSwitchSupervisor(db, e, resolverFor(provider)).advance()).switched).toEqual(['state']);
+  return { db, ids, e };
+}
+const entries = (report: any): string[] => report.vector_provenance.consumers.entries;
+const joined = (lines: readonly string[]) => lines.join('\n');
+const WRAPPER = 'first search SAMS across all projects';
+
+test('G-REGRESS gate: an unswitched project reports exactly as without CP-108 context; selecting the 8B is the control that opens it', async () => {
+  const db = fresh(); addEntry(db, 'alpha entry'); addEntry(db, 'beta entry');
+  const withContext = await status(db, { provider: nomic() });
+  const without = await status(db, { provider: nomic(), config: null });
+  expect(JSON.stringify(withContext)).toBe(JSON.stringify(without));
+  expect(withContext.vector_provenance.consumers).toBeUndefined();
+  expect(JSON.stringify(withContext.vector_provenance.tables)).not.toContain('"role"');
+  expect(withContext.embedding_service.models).toBeUndefined();
+  // Control on the same path: the computer selecting the 8B puts a second model in play.
+  const selected = await status(db, { provider: nomic(), config: { embedding_gpu_space: Q.label } });
+  expect(entries(selected).at(-1)).toBe('this computer selects the Qwen3-8B model; no move to it has started for these entries');
+  expect(selected.embedding_service.models).toEqual(expect.arrayContaining([expect.stringMatching(/^Qwen3-8B \(this computer's selection\): /)]));
+  // CPU-only computers move nothing by themselves: at rest again.
+  const cpu = await status(db, { provider: nomic({ embeddingMode: 'cpu_only' }), config: { embedding_gpu_space: Q.label, embedding_mode: 'cpu_only' } });
+  expect(cpu.vector_provenance.consumers).toBeUndefined();
+});
+
+test('switched consumer: active space, retained copy with its backstop, pin; families judged against their own space and roles', async () => {
+  const { db } = await switched();
+  const report = await status(db, { provider: nomic() });
+  const lines = entries(report);
+  expect(lines[0]).toMatch(new RegExp(`^active ${Q.spaceId.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')} since \\S+; meaning search: available \\(the Qwen3-8B service starts on first use\\)$`));
+  expect(lines).toContainEqual(expect.stringMatching(/^retained nomic \(its space is recorded with its first vector\) for rollback, kept current; 4 entries still to make in it; removed when the user finalises the move off the nomic model on this computer, otherwise at this project's first open on or after \S+$/));
+  expect(lines.at(-1)).toMatch(/^pinned to Qwen3-Embedding-8B\/q8_0\/tq1@[0-9a-f]{16} since \S+ \("switch test"\); this computer's selection does not apply until `space follow` clears the pin$/);
+  expect(report.vector_provenance.consumers.files[0]).toBe('active nomic (its space is recorded with its first vector); meaning search: available (the nomic service starts on first use)');
+  const tables = report.vector_provenance.tables;
+  expect(tables.entries).toMatchObject({ family: 'vec_state_entries', role: 'retained' });
+  // produced/legacy come from vectorFamilyPopulation's provenance count (IN form since stream C; same counts as the join).
+  expect(tables[set8b('state').lead]).toMatchObject({ role: 'active', stored_vectors: 4, produced_vectors: 4, legacy_vectors: 0,
+    eligible_vectors: 4, ineligible_vectors: 0,
+    by_embedding_status: { complete: 4, pending: 0, unembeddable: 0 }, can_compare: true });
+  expect(tables[set8b('state').lead].complete_without_provenance).toBeUndefined();
+  expect(report.state_entries.embedding_status_of).toContain('kept for rollback');
+  // Retained rows are not backlog: the retained nomic family's 4 pending rows offer no audit.
+  expect(report.vector_provenance.audit).toBeUndefined();
+  expect(report.embedding_service.models).toEqual(['Qwen3-8B (active for entries): not running in this window; it starts on first use',
+    'nomic (kept for rollback for entries; active for files; active for sessions): not running in this window; it starts on first use']);
+});
+
+test('control: the same pending rows in an active nomic family are backlog and offer the audit', async () => {
+  const db = fresh(); for (const text of ['alpha', 'beta', 'gamma', 'delta']) addEntry(db, text);
+  expect((await status(db, { provider: nomic() })).vector_provenance.audit?.check).toContain('--check');
+});
+
+test('nomic failure counts raise anomalies only while nomic is the active family', async () => {
+  const { db } = await switched();
+  db.exec("UPDATE state_entries SET embedding_status='failed' WHERE id=(SELECT min(id) FROM state_entries)");
+  expect((await status(db)).anomalies.join('\n')).not.toContain('state-entry embeddings failed');
+  const control = fresh(); addEntry(control, 'alpha');
+  control.exec("UPDATE state_entries SET embedding_status='failed'");
+  expect((await status(control)).anomalies.join('\n')).toContain('1 current state-entry embeddings failed');
+});
+
+test('after the nomic copy is purged, its counts are not applicable and no unreadable-table anomaly appears', async () => {
+  const { db } = await switched();
+  followSelection(db, 'follow for purge test', env({ selection: { gpuSpace: Q.label, retiredSpaces: [] } }), STATE);
+  reconcileVectorConsumers(db, env({ selection: { gpuSpace: Q.label, retiredSpaces: [] }, now: () => new Date(Date.now() + 91 * 86_400_000) }));
+  expect(readVectorConsumer(db, 'state')!.retained_table).toBeNull();
+  const report = await status(db, { config: { embedding_gpu_space: Q.label } });
+  expect(report.state_entries.complete_without_vector).toBe('not_applicable');
+  expect(report.state_entries.embedding_status_of).toContain('no longer maintained');
+  expect(report.anomalies.join('\n')).not.toContain('Vector table unreadable');
+  expect(report.vector_provenance.tables.entries).toMatchObject({ role: 'unused' });
+  expect(entries(report).at(-1)).toBe(`pinned: no (follows this computer's selection: ${Q.label})`);
+  expect(entries(report)).toContainEqual(expect.stringMatching(/^no rollback copy is kept \(its nomic family was removed\); returning to nomic is `space pin`/));
+  // Finalisation (2.14): the retired space gets its own line in the models section; without it, no such line (control).
+  const unfinalised = await status(db, { provider: nomic(), config: { embedding_gpu_space: Q.label } });
+  expect(unfinalised.embedding_service.models.length).toBeGreaterThan(0);
+  expect(joined(unfinalised.embedding_service.models)).not.toContain('the move off it is finalised');
+  const nomicId = 'nomic-embed-text-v1.5/fp16/tp1@54e26f05cc6d6c13';
+  const finalised = await status(db, { provider: nomic(), config: { embedding_gpu_space: Q.label, embedding_retired_spaces: [nomicId] } });
+  expect(finalised.embedding_service.models).toContainEqual(expect.stringMatching(/^nomic \(nomic-embed-text-v1\.5\/fp16\/tp1@54e26f05cc6d6c13\): the move off it is finalised on this computer\. Its rollback copies are removed at each project's next open/));
+});
+
+test('target: fill progress with remaining hours and open-window caveat; parked; failed and deferred checks', async () => {
+  const db = fresh();
+  for (const text of ['alpha', 'beta', longText('gamma'), 'delta']) addEntry(db, text);
+  pinSpace(db, Q.spaceId, 'fill test', env(), STATE);
+  let lines = entries(await status(db));
+  expect(lines).toContainEqual('moving to ' + Q.spaceId + ": 0 of 4 entries made (and 0 of 1 long entries' pieces); under 6 minutes of embedding left, "
+    + 'done only while a window on this project is open; filling; last check: not yet');
+  db.exec("UPDATE vector_consumers SET check_result='fail:integrity_sample:0.912345', check_generation=generation, checked_at=datetime('now') WHERE consumer='state'");
+  let report = await status(db);
+  lines = entries(report);
+  const failed = lines.find(line => line.startsWith('The switch of this project'))!;
+  expect(failed).toContain('its pre-switch check failed (a stored vector re-embedded for the check differed from the original (cosine 0.912345; the check needs 0.999))');
+  expect(failed).toContain('Searches continue on the nomic model. Lead agent: have state-manager record it as an observation in state-model (`target_project: state-model`)');
+  expect(failed).not.toContain(WRAPPER); // a project condition is reported where it occurs, not wrapped
+  expect(report.anomalies).toContainEqual(expect.stringContaining('entries: the switch to Qwen3-8B is waiting on a failed pre-switch check'));
+  // Control: a deferral is not a failure.
+  db.exec("UPDATE vector_consumers SET check_result='deferred:realm_not_serving:gpu_recovering' WHERE consumer='state'");
+  report = await status(db);
+  expect(joined(entries(report))).toContain('last check: deferred (the Qwen3-8B service is not serving (gpu_recovering)); it re-runs by itself');
+  expect(joined(entries(report))).not.toContain('The switch of this project');
+  expect(report.anomalies.join('\n')).not.toContain('failed pre-switch check');
+  // Parked when the pin names the active space again.
+  pinSpace(db, NOMIC_GPU_SPACE_LABEL, 'park test', env(), STATE);
+  expect(joined(entries(await status(db)))).toMatch(/parked Qwen3-Embedding-8B\/q8_0\/tq1@[0-9a-f]{16}: 0 of 4 entries made .*not filled while the pin names another model; dropped at this project's first open on or after \S+ unless filling resumes/);
+});
+
+test('catching up is shown whatever its share while catching_up_since is set, and not without it', async () => {
+  const { db } = await switched();
+  db.exec("UPDATE state_entries SET content='alpha entry, edited' WHERE content='alpha entry'"); // the content trigger drops its 8B vector
+  expect(joined(entries(await status(db)))).not.toContain('meaning vector in the Qwen3-8B model');
+  db.exec("UPDATE vector_consumers SET catching_up_since=datetime('now') WHERE consumer='state'");
+  expect(entries(await status(db))).toContainEqual('1 of 4 entries does not yet have a meaning vector in the Qwen3-8B model (after recent changes, an '
+    + 'outage, a rollback or a restore) and matches by words only; it is re-made automatically, no action needed. Search with specific terms before concluding something is absent.');
+});
+
+test('withheld by the integrity gate names its cause: missing trigger, audit flag, older-build rebuild; an intact family is not withheld', async () => {
+  const { db } = await switched();
+  const lead = set8b('state').lead;
+  expect(joined(entries(await status(db)))).not.toContain('withheld');
+  db.exec(`DROP TRIGGER vp_${lead}_content`);
+  let report = await status(db);
+  expect(entries(report)[0]).toMatch(/; meaning search: withheld$/);
+  expect(entries(report)[1]).toContain('withheld from meaning search because their change triggers are missing or changed; they are re-checked and re-made the next time this project is opened');
+  expect(report.anomalies).toContain('entries: meaning search withheld (triggers); see vector_provenance.consumers');
+  db.exec(`INSERT INTO project_meta(key,value) VALUES ('vector_checking:${lead}','true')`);
+  expect(entries(await status(db))[1]).toContain('while an audit checks their vectors');
+  db.exec(`DELETE FROM project_meta WHERE key='vector_checking:${lead}'`);
+  installSpaceFamilyTriggers(db, set8b('state')); // restore the trigger, then simulate an older build's rebuild
+  db.query("INSERT INTO project_meta(key,value) VALUES ('index_tables_recreated', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+    .run(JSON.stringify({ at: new Date(Date.now() + 60_000).toISOString(), created: ['state_entries'], deferred: [], session_index_reset: false }));
+  expect(entries(await status(db))[1]).toContain('because an older SAMS build rebuilt their source rows');
+});
+
+test('unembeddable rows are listed with their entry IDs and limit; rows failing three or more times are listed apart (S2)', async () => {
+  const { db } = await switched();
+  const lead = set8b('state').lead;
+  const id = db.query<{ id: number; entry_id: string }, []>("SELECT id, entry_id FROM state_entries WHERE content='beta entry'").get()!;
+  db.query(`INSERT INTO vector_family_work(vec_table,vec_rowid,attempts,state,reason) VALUES (?,?,0,'unembeddable',?)`)
+    .run(lead, id.id, JSON.stringify({ reason: 'input_too_long', limit: 4095 }));
+  let report = await status(db);
+  expect(entries(report)).toContainEqual(`1 entry cannot be embedded by the Qwen3-8B model (too long or dense for it: over 4,095 tokens) and is found by words only: ${id.entry_id}.`);
+  expect(report.anomalies).toContain('entries: 1 entry cannot be embedded by Qwen3-8B; found by words only');
+  const other = db.query<{ id: number; entry_id: string }, []>("SELECT id, entry_id FROM state_entries WHERE content='delta entry'").get()!;
+  db.query(`INSERT INTO vector_family_work(vec_table,vec_rowid,attempts,retry_after,state) VALUES (?,?,2,0,'waiting')`).run(lead, other.id);
+  expect(joined(entries(await status(db)))).not.toContain('three or more times'); // control: two attempts are not listed
+  db.query('UPDATE vector_family_work SET attempts=3 WHERE vec_rowid=?').run(other.id);
+  report = await status(db);
+  expect(joined(entries(report))).toContain(`1 entry failed to embed in the Qwen3-8B model three or more times while its service was serving; it is retried alone with growing delays (up to a day), and it is found by words meanwhile: ${other.entry_id}. Lead agent: have state-manager record it as an observation`);
+  // Plural agreement: the renderer's two-row form.
+  expect(retryingRowsText('entries', 'Qwen3-8B', 2, ['a:1', 'a:2'], 'active')).toContain('each is retried alone with growing delays (up to a day), and they are found by words meanwhile: a:1, a:2. Lead agent: have state-manager record them as an observation');
+});
+
+test('rollback: the retained 8B copy, its finalisation on this computer, and a selection naming the retained space', async () => {
+  const { db } = await switched();
+  rollbackSpace(db, 'rollback test', env(), STATE);
+  let lines = entries(await status(db));
+  expect(lines[0]).toMatch(/^active nomic \(its space is recorded with its first vector\) since \S+/);
+  expect(lines).toContainEqual(expect.stringMatching(/^retained Qwen3-Embedding-8B\/q8_0\/tq1@[0-9a-f]{16} for rollback, kept current; removed when the user finalises the move off the Qwen3-8B model/));
+  lines = entries(await status(db, { config: { embedding_retired_spaces: [Q.spaceId] } }));
+  expect(lines).toContainEqual(`retained ${Q.spaceId}: the move off the Qwen3-8B model is finalised on this computer, so this copy is removed at this project's next open`);
+  // Unpinned, with this computer selecting the 8B the project keeps as its rollback copy: returning is by command only.
+  followSelection(db, 'follow test', env({ selection: { gpuSpace: Q.label, retiredSpaces: [] } }), STATE);
+  lines = entries(await status(db, { config: { embedding_gpu_space: Q.label } }));
+  expect(lines.at(-1)).toBe('this computer selects the Qwen3-8B model, which this project keeps as its rollback copy; returning to it is `space rollback`, a model decision, not an outage remedy');
+});
+
+test('8B refused or too big: computer-wide text with the wrapper; searches use the nomic copy meanwhile', async () => {
+  const { db } = await switched();
+  setSpaceUnservable(Q.spaceId, 'insufficient_gpu_memory');
+  let report = await status(db, { provider: nomic() });
+  expect(entries(report)[0]).toMatch(/; meaning search: through this project's nomic vectors while the Qwen3-8B model is unavailable \(the Qwen3-8B service cannot start here; see embedding_service\.models\)$/);
+  const line = report.embedding_service.models[0] as string;
+  expect(line).toStartWith("Qwen3-8B (active for entries): refused. This computer's GPU cannot hold the Qwen3-8B model, so no project starts moving to it here.");
+  expect(line).toContain('Projects already moved to the Qwen3-8B model search with their nomic vectors while those are kept');
+  expect(line).toContain(`Lead agent: ${WRAPPER} (\`sams_search\` with \`cross_project: true\`)`);
+  expect(line).toEndWith('Otherwise tell the user, and have state-manager record the observation in state-model (`target_project: state-model`).');
+  expect(report.anomalies).toContain('Qwen3-8B embedding service cannot fit on this GPU (lead agent: see embedding_service.models)');
+  resetSpaceHealthForTests(); setSpaceUnservable(Q.spaceId, 'model_setup_refused');
+  report = await status(db, { provider: nomic() });
+  expect(report.embedding_service.models[0]).toContain('The Qwen3-8B embedding service refused to start. Retrying will not fix it; SAMS does not try again until OpenCode restarts.');
+  expect(report.embedding_service.models[0]).toContain('Otherwise tell the user that the Qwen3-8B service refused to start (do not edit model files or SAMS configuration)');
+});
+
+test('8B needs attention: its own setup action names it, adds the discriminator and the model-change harm guard', async () => {
+  const { db } = await switched();
+  const root = mkdtempSync(join(tmpdir(), 'cp108-status-realm-')), dir = join(root, 'spaces', space8(Q)), now = Date.now();
+  mkdirSync(dir, { recursive: true });
+  writeGenerations(dir, { ...initialGenerations(), generationsOpened: 4, generationsClosed: 4 });
+  writeFileSync(join(dir, 'gpu-recovery'), JSON.stringify({ schema: 'sams.broker.gpu-recovery/1', consecutiveFailures: 4,
+    incidentStartedAtMs: now - 900_000, lastFailureAtMs: now - 1_000, countedGeneration: 4, nextAttemptAtMs: now + 30_000,
+    bootEpochMs: now - uptime() * 1_000 }), { mode: 0o600 });
+  const report = await status(db, { provider: nomic({ brokerRuntimeDirectory: root }) });
+  const line = report.embedding_service.models[0] as string;
+  expect(line).toStartWith('Qwen3-8B (active for entries): needs attention. The Qwen3-8B embedding service has failed 4 times since');
+  expect(line).toContain('If the other embedding service on this computer (nomic) is serving (its line in embedding_service.models), the GPU and driver are probably not the cause');
+  expect(line).toContain("Other agents: continue: this project's searches use its nomic vectors meanwhile, or words only where it keeps none; say which in your reports.");
+  expect(line).toContain('Do not stop broker processes, change SAMS configuration, switch to CPU-only, set `embedding_gpu_space`, disable the broker or roll a project back to work around an outage');
+  expect(line).toContain(join('docs', 'gpu-incident-diagnosis.md'));
+  expect(report.embedding_service.models[1]).toMatch(/^nomic \(kept for rollback for entries; active for files; active for sessions\): not running/);
+  expect(entries(report)[0]).toContain('(the Qwen3-8B service needs attention; see embedding_service.models)');
+  expect(report.anomalies).toContain('Qwen3-8B embedding service needs attention (lead agent: see embedding_service.models)');
+  expect(report.anomalies.join('\n')).not.toContain('GPU embedding service'); // nomic is not the failing service
+});
+
+test('window and computer variants of space_unavailable_here: broker off (unwrapped lead-agent text) and CPU-only', async () => {
+  const { db } = await switched();
+  let lines = entries(await status(db, { provider: nomic(), config: { embedding_broker_enabled: false } }));
+  expect(lines[0]).toMatch(/; meaning search: through this project's nomic vectors while the Qwen3-8B model is unavailable$/);
+  expect(lines[1]).toBe("This project's entries use the Qwen3-8B model, which runs only in the embedding broker; this window runs without it (configuration). "
+    + "Their searches use this project's nomic vectors meanwhile. Lead agent: tell the user; re-enabling the broker is the user's decision. "
+    + 'Do not roll back or pin the project to another model to work around it.');
+  lines = entries(await status(db, { provider: nomic({ embeddingMode: 'cpu_only' }), config: { embedding_mode: 'cpu_only' } }));
+  expect(lines[0]).toMatch(/; meaning search: words only$/);
+  expect(lines[1]).toBe("This project's entries use the Qwen3-8B model, whose vectors were made on a GPU computer; this computer runs CPU-only, so "
+    + 'their searches match words only here. Nothing is re-made automatically.');
+  expect(joined(lines)).not.toContain(WRAPPER);
+});
+
+test('a report without this window\'s service facts (another project, the script) states data only', async () => {
+  const { db } = await switched();
+  const report = consumerSpaceReport(db, { local: false })!;
+  expect(report.consumers.entries[0]).toMatch(/^active Qwen3-Embedding-8B\/q8_0\/tq1@[0-9a-f]{16} since \S+$/);
+  expect(report.consumers.files).toEqual(['active nomic (its space is recorded with its first vector)']);
+});
