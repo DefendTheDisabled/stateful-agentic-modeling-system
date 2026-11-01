@@ -111,7 +111,7 @@ test('switched consumer: active space, retained copy with its backstop, pin; fam
   const lines = entries(report);
   expect(lines[0]).toMatch(new RegExp(`^active ${Q.spaceId.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')} since \\S+; meaning search: available \\(the Qwen3-8B service starts on first use\\)$`));
   // C-b: sams_status does not count a retained family, so its line carries no count...
-  expect(lines).toContainEqual(expect.stringMatching(/^retained nomic \(its space is recorded with its first vector\) for rollback, kept current; removed when the user finalises the move off the nomic model on this computer, otherwise at this project's first open on or after \S+$/));
+  expect(lines).toContainEqual(expect.stringMatching(/^retained nomic \(its space is recorded with its first vector\) for rollback, kept current; removed when the user finalises the move off the nomic model on this computer, otherwise at this project's first open on or after \S+ \(later while another registered project still searches with nomic\)$/));
   // ...while `space status` (consumerSpaceReport, every family counted) shows the retained copy's 4 rows still to make.
   expect(consumerSpaceReport(db, { local: false })!.consumers.entries).toContainEqual(expect.stringMatching(/^retained nomic .* kept current; 4 entries still to make in it; removed when/));
   expect(lines.at(-1)).toMatch(/^pinned to Qwen3-Embedding-8B\/q8_0\/tq1@[0-9a-f]{16} since \S+ \("switch test"\); this computer's selection does not apply until `space follow` clears the pin$/);
