@@ -12,6 +12,7 @@ import { resetSpaceHealthForTests, setSpaceUnservable, spaceAvailabilityHooks, s
 import { providerForSpace, registerSpaceContext, spaceProviders, spaceServableHere } from '../../src/embedding/space-query.js';
 import { LLAMA_START_WAIT_MS, spaceBrokerPrecondition, spaceRuntimeDirectory } from '../../src/embedding/broker/space-broker.js';
 import { PROTOCOL_VERSION } from '../../src/embedding/broker/protocol.js';
+import { AvailabilitySeam, BrokerRealmMirror, CORE_REALM_HOOKS } from '../../src/embedding/broker/availability.js';
 import { buildLlamaComparedCore } from '../../src/embedding/broker/llama-profile.js';
 import { writeSpaceRefusal } from '../../src/embedding/broker/space-refusal.js';
 import { __resetEmbeddingBrokerSlotForTests, lookupSpaceBrokerSlot } from '../../src/embedding/broker/realm-slot.js';
@@ -64,6 +65,27 @@ describe('CP108 C10a: query-loss context is the provider\'s own space', () => {
     expect(spaceHealth(QWEN3_8B_SPACE.spaceId).state).toBe('outage');
     expect(hooks.clearUnavailable(3, 9)).toBe(true);
     expect(spaceHealth(QWEN3_8B_SPACE.spaceId).state).toBe('ready');
+  });
+  test('a served vector moves a cold 8B cell to ready through the broker mirror; a failure does not; nomic hooks have no produced step', () => {
+    const id = QWEN3_8B_SPACE.spaceId;
+    const seam = new AvailabilitySeam();
+    const mirror = new BrokerRealmMirror(seam, spaceAvailabilityHooks(id));
+    expect(spaceHealth(id).state).toBe('starting');
+    mirror.recordSuccess();
+    expect(spaceHealth(id).state).toBe('ready');
+    // Confusable negative: a second cold cell that only sees a failure enters outage, never ready.
+    mirror.detach(); resetSpaceHealthForTests();
+    const failing = new BrokerRealmMirror(seam, spaceAvailabilityHooks(id));
+    seam.emit('unavailable');
+    expect(spaceHealth(id).state).toBe('outage');
+    // Its success clears the keyed episode (ready); an unservable cell stays unservable on success.
+    failing.recordSuccess();
+    expect(spaceHealth(id).state).toBe('ready');
+    setSpaceUnservable(id, 'model_setup_refused');
+    failing.recordSuccess();
+    expect(spaceHealth(id).state).toBe('unservable');
+    failing.detach();
+    expect(CORE_REALM_HOOKS.produced).toBeUndefined();
   });
 });
 

@@ -70,6 +70,7 @@ export function spaceAvailabilityHooks(spaceId: string): RealmAvailabilityHooks 
       if (!c.episode || c.episode.token !== token || c.episode.generation !== generation) return false;
       c.episode = null; c.snapshot = { state: 'ready' }; notify(c); return true;
     },
+    produced() { markSpaceProduced(spaceId); },
   };
 }
 

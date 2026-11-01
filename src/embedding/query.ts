@@ -18,6 +18,23 @@ export interface QueryVectorContext {
   logMiss?: typeof recordQueryEmbeddingMiss;
 }
 
+/** CP-stm-108: an additional space's question patience for searches. Session 2 rules on 25,000 (ISC 14116 Q2): change here only. */
+export const SPACE_SEARCH_PATIENCE_MS = 8_000;
+/** CP-stm-108: an additional space's session-start patience (session 4's start latency policy, ISC 14128). */
+export const SPACE_START_PATIENCE_MS = 2_000;
+/**
+ * Per-kind foreground patience for an additional space's provider (owner ruling on ISC 14134).
+ * `undefined` = the client's configured patience, which in production is the binding's cost row
+ * (`establishmentPatienceMs`). Nomic providers never consult this table.
+ */
+export function spaceQueryPatienceMs(kind: QueryEmbeddingKind): number | undefined {
+  switch (kind) {
+    case 'start': return SPACE_START_PATIENCE_MS;
+    case 'sams_search': case 'file_search': case 'session_search': return SPACE_SEARCH_PATIENCE_MS;
+    default: return undefined;
+  }
+}
+
 /** Never falls back to the unattributed embedQuery method, including external/legacy providers. */
 export async function queryVector(
   provider: EmbeddingProvider, text: string, kind: QueryEmbeddingKind, context: QueryVectorContext = {},
@@ -33,7 +50,10 @@ export async function queryVector(
   const now = context.now ?? Date.now, started = now();
   // Keep the existing call-level inference-exception contract. A thrown call is not a words-only search;
   // provider refusals/abandonments are settled null results and carry their exact miss classification below.
-  const result = await provider.embedQueryAttributed?.(text);
+  // CP-stm-108: only a tagged additional-space provider gets a per-kind patience; a nomic call is unchanged (one argument).
+  const patience = ownSpace ? spaceQueryPatienceMs(kind) : undefined;
+  const result = patience === undefined ? await provider.embedQueryAttributed?.(text)
+    : await provider.embedQueryAttributed?.(text, { foregroundPatienceMs: patience });
   let detail: QueryEmbeddingMissDetail = 'refused';
   try {
     if (result) {
