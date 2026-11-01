@@ -136,7 +136,13 @@ describe('CP-108 W1 space/query calibration and binding costs', () => {
   test('costs keep nomic at 32/300 s and mark all unmeasured llama timing/unit choices provisional', () => {
     expect(bindingCostFor('webgpu/fp16')).toMatchObject({ perItemMs: 38, unitItems: 32, establishmentPatienceMs: 3540, idleRetirementMs: 300000, provisional: false });
     expect(bindingCostFor('cpu/q8')).toMatchObject({ perItemMs: 300, unitItems: 32, idleRetirementMs: 300000, provisional: false });
-    expect(bindingCostFor('llamacpp-cuda/q8_0')).toMatchObject({ provisional: true, idleRetirementMs: 1800000 });
+    expect(bindingCostFor('llamacpp-cuda/q8_0')).toMatchObject({ provisional: false, perItemMs: 325, idleRetirementMs: 1800000 });
+    // CP-108: the measured fill rate is a separate field (status estimates), never the deadline cost perItemMs.
+    expect(bindingCostFor('llamacpp-cuda/q8_0')).toMatchObject({ perItemMs: 325, unitItems: 1, establishmentPatienceMs: 8000,
+      fillRate: { msPerText: 149, textsPerSecond: 6.70 } });
+    expect(bindingCostFor('llamacpp-cuda/q8_0')!.fillRate!.provenance).toContain('8742e07c');
+    expect(bindingCostFor('webgpu/fp16')!.fillRate).toBeNull();
+    expect(bindingCostFor('cpu/q8')!.fillRate).toBeNull();
     expect(bindingCostFor('llamacpp-cuda/q5_k_m')).toBeNull();
     expect(labelFor('webgpu/fp16')).toBe('nomic-embed-text-v1.5/fp16/tp1');
   });

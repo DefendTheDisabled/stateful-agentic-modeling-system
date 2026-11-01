@@ -18,7 +18,7 @@ import { backfillStateEntryEmbeddings, reconcileStateEntryEmbeddingStatus } from
 import { createEmbeddingDrainResumer, RESUME_NO_PROGRESS_LIMIT, type EmbeddingDrainResult } from './embedding-drains.js';
 import { defaultSpaceProviderResolver, drainSpaceFamilies, spaceFamilyWork, type SpaceProviderResolver } from './space-migration.js';
 import { clearRebuiltSpaceFamilies, createSpaceSwitchSupervisor, sweepPieceSets, type SpaceSwitchEnvironment } from './space-switch.js';
-import { spaceFamilySetForTable } from '../embedding/space-families.js';
+import { spaceFamilySetForTable, VECTOR_CONSUMERS } from '../embedding/space-families.js';
 import { bindEmbeddingRecovery, embeddingDrainWork, emptyEmbeddingWork, readParkedEmbeddingWork,
   writeParkedEmbeddingWork, type EmbeddingRecoveryRuntime, type EmbeddingResumeTrigger } from './embedding-recovery.js';
 
@@ -85,7 +85,15 @@ export interface EmbeddingRecoveryOptions {
   spaceSwitch?: SpaceSwitchEnvironment;
   /** Test seam: stream A's per-space providers. */
   spaceResolver?: SpaceProviderResolver;
+  /** Test seam: target-fill calls per pass (default TARGET_FILL_CALLS_PER_PASS). */
+  targetCallsPerPass?: number;
 }
+/** CP-stm-108 (owner P1b): target-fill embedding calls per recovery pass, shared by the consumers' target fills in order.
+ * Measured on the real 8B (stream F G-REHEARSE), 64 calls of 32 texts took 4.5–4.8 min of state-model's piece-heavy
+ * state fill and 2.9–3.9 min of another project's files and sessions fills, so a read family's catch-up (a retained
+ * nomic row an edit changed, a new long entry's 8B pieces) waits at most about one such window behind a long target
+ * fill, at a pass boundary's overhead each window. */
+export const TARGET_FILL_CALLS_PER_PASS = 64;
 export interface StartedEmbeddingRecovery extends EmbeddingRecoveryRuntime { start(): void }
 const emptyResult = (interrupted = false): EmbeddingDrainResult => ({ progress: 0, passes: 0, parked: 0, interrupted });
 
@@ -155,8 +163,41 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
   const resumer = createEmbeddingDrainResumer({
     signal, available, eligibleWork: () => work().total + familyWork(),
     state: states,
-    families: async () => live() && provider && options.vecAvailable
-      ? (await drainSpaceFamilies(db, provider, { owner: options.owner, signal, resolver })).embedded : 0,
+    // CP-stm-108: the non-nomic families searches read (active, retained) catch up after nomic's drains and before any
+    // target fills. A consumer's error is logged and the next consumer still runs.
+    families: async () => {
+      if (!live() || !provider || !options.vecAvailable) return 0;
+      let embedded = 0, resolved = 0;
+      for (const consumer of VECTOR_CONSUMERS) {
+        try {
+          const out = await drainSpaceFamilies(db, provider, { owner: options.owner, signal, resolver, consumers: [consumer],
+            roles: ['active', 'retained'] });
+          embedded += out.embedded; resolved += out.refused;
+        } catch (error) { if (live()) logError(error); }
+        if (!live()) break;
+      }
+      return { embedded, resolved };
+    },
+    // CP-stm-108 §2.5.3/§2.5.4: target fills last, one consumer at a time in the fill order, each followed by the check
+    // and commit, so a completed target switches without waiting for another consumer's fill (ISC 14143). The pass's
+    // target calls share one budget: when it is spent the pass ends and the next starts at once, read families first, so
+    // a long fill (state-model's files, hours) no longer holds their catch-up until it completes (owner P1b).
+    targets: async () => {
+      if (!live() || !provider || !options.vecAvailable) return 0;
+      const budget = options.targetCallsPerPass ?? TARGET_FILL_CALLS_PER_PASS;
+      let embedded = 0, resolved = 0, calls = 0;
+      for (const consumer of VECTOR_CONSUMERS) {
+        try {
+          const out = await drainSpaceFamilies(db, provider, { owner: options.owner, signal, resolver, consumers: [consumer],
+            roles: ['target'], maxCalls: budget - calls });
+          embedded += out.embedded; resolved += out.refused; calls += out.calls;
+        } catch (error) { if (live()) logError(error); }
+        if (!live()) break;
+        await advanceSwitch();
+        if (!live() || calls >= budget) break;
+      }
+      return { embedded, resolved };
+    },
     files: async () => live() ? await (options.watcher()?.resumePendingEmbeddings() ?? Promise.resolve(0)) : 0,
     sessions: async () => live() ? await options.sessionRunner.resumePending() : 0,
     job, yieldTurn, onError: logError,

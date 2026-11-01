@@ -5,6 +5,7 @@
 import type { EmbeddingUnavailableReason, SemanticUnavailableInfo } from '../types.js';
 import type { UnavailableDetail } from '../core/embedding-health.js';
 import type { RealmAvailabilityHooks } from './broker/availability.js';
+import type { SpaceRefusal } from './broker/space-refusal.js';
 import type { MeaningSkipReason } from './vector-space.js';
 
 export interface SpaceHealthSnapshot {
@@ -13,6 +14,12 @@ export interface SpaceHealthSnapshot {
   readonly reason?: MeaningSkipReason;
   readonly unavailable?: EmbeddingUnavailableReason;
   readonly detail?: UnavailableDetail;
+  /** Unservable only: the refusal's closed cause and, for capacity, the compared figures (2.14 renders them). */
+  readonly refusal?: Pick<SpaceRefusal, 'cause' | 'totalMiB' | 'needMiB'>;
+  /** Unservable setup refusals only: diagnostic time, not a file-change clock. */
+  readonly refusedAtMs?: number;
+  /** Metadata captured at refusal; only a different observation lifts it. Capacity carries none. */
+  readonly refusedFilesFingerprint?: string;
 }
 interface Cell {
   snapshot: SpaceHealthSnapshot;
@@ -38,9 +45,21 @@ export function spaceHealth(spaceId: string): SpaceHealthSnapshot { return cell(
 export function subscribeSpaceHealth(spaceId: string, listener: () => void): () => void {
   const c = cell(spaceId); c.listeners.add(listener); return () => { c.listeners.delete(listener); };
 }
-/** Setup refusal or capacity: sticky for this plugin process (2.2.5: retried on file change, restart or user action). */
-export function setSpaceUnservable(spaceId: string, reason: MeaningSkipReason): void {
-  const c = cell(spaceId); c.episode = null; c.snapshot = { state: 'unservable', reason }; notify(c);
+/** A setup refusal with captured file metadata can lift on a changed observation (spaceGate), never on clock order.
+ * Without an observation, and always for capacity, it holds until a restart. */
+export function setSpaceUnservable(spaceId: string, reason: MeaningSkipReason,
+  refusal?: Pick<SpaceRefusal, 'cause' | 'totalMiB' | 'needMiB'>,
+  setup?: { readonly atMs: number; readonly filesFingerprint: string }): void {
+  const c = cell(spaceId); c.episode = null;
+  c.snapshot = { state: 'unservable', reason, ...(refusal ? { refusal } : {}),
+    ...(reason === 'model_setup_refused' && setup !== undefined
+      ? { refusedAtMs: setup.atMs, refusedFilesFingerprint: setup.filesFingerprint } : {}) };
+  notify(c);
+}
+/** A changed model file lifted a setup refusal: the next call composes and starts as on a cold start. */
+export function liftSpaceRefusal(spaceId: string): void {
+  const c = cell(spaceId);
+  if (c.snapshot.state === 'unservable') { c.snapshot = { state: 'starting' }; notify(c); }
 }
 /** A real vector from the space. Clears nothing an availability episode owns (its token does that). */
 export function markSpaceProduced(spaceId: string): void {
@@ -66,6 +85,7 @@ export function spaceAvailabilityHooks(spaceId: string): RealmAvailabilityHooks 
       if (!c.episode || c.episode.token !== token || c.episode.generation !== generation) return false;
       c.episode = null; c.snapshot = { state: 'ready' }; notify(c); return true;
     },
+    produced() { markSpaceProduced(spaceId); },
   };
 }
 

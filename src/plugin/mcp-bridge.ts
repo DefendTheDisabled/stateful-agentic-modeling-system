@@ -54,7 +54,7 @@ import { logMode3Retrievals, CREATION_SUMMARY_DESCRIPTION, UPDATE_SUMMARY_DESCRI
   EDIT_ANCHOR_DESCRIPTION, EDIT_TEXT_DESCRIPTION, SUPERSEDE_DIFFERENT_SUBJECT_DESCRIPTION,
   MERGE_DIFFERENT_SUBJECT_DESCRIPTION, RATE_DESCRIPTION } from './tools.js';
 import { getContext } from '../injection/pipeline.js';
-import { executeFileSearchAsync } from '../files/search.js';
+import { executeFileSearchAsync, type FileRequestSpace } from '../files/search.js';
 import {
   resolveProjectFilter,
   buildSessionListScope,
@@ -529,13 +529,14 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
       handler: async (params) => {
         const startedAtMs = Date.now();
         let observed: FileSearchOutput | null = null;
+        let requestSpace: FileRequestSpace | undefined; // CP-stm-108: the call's query space, for the regime
         let presentation: Parameters<typeof recordFileSearchObservation>[1]['presentation'] = null;
         const record = (text: string | (() => string), errorCode: string | null) => observeNonfatally(() => {
           const site = bridgeObservationSite();
           return recordFileSearchObservation(site, { args: params,
             effectiveMaxResults: (params as unknown as FileSearchParams).max_results ?? resolvedConfig?.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS,
             result: observed, presentation, text, errorCode, startedAtMs,
-            regime: fileSearchRegime(db, federationDb, site.ownerProjectUuid, observed) });
+            regime: fileSearchRegime(db, federationDb, site.ownerProjectUuid, observed, requestSpace) });
         }, fileSearchObservationProcessCounters);
         try {
         const projectRow = db.query<{ value: string }, [string]>(
@@ -544,7 +545,8 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         const pid = projectRow?.value ?? projectId ?? 'local';
         const uuidRow = db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get('project_uuid');
         const result = await executeFileSearchAsync(db, params as any, embeddingProvider,
-          { project_id: pid, project_uuid: uuidRow?.value, ...(projectPath === undefined ? {} : { root: projectPath }) }, federationDb, resolvedConfig);
+          { project_id: pid, project_uuid: uuidRow?.value, ...(projectPath === undefined ? {} : { root: projectPath }) }, federationDb, resolvedConfig,
+          undefined, request => { requestSpace = request; });
         // CP-stm-099 Part E (§8): the same row forms as the native tool.
         const annotated = withSemanticUnavailable(result, embeddingProvider) as typeof result & Record<string, unknown>;
         observed = annotated;

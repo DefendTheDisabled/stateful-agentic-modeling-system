@@ -13,6 +13,7 @@ import type { EmbeddingProvider } from '../types.js';
 import { LEGACY_CONSUMER_TABLES, type VectorConsumer } from '../core/vector-switch-schema.js';
 import { consumerFamilies, readVectorConsumer } from './space-families.js';
 import { providerForSpace } from './space-query.js';
+import { QWEN3_8B_CALIBRATION, type SpaceCalibration } from './space-calibration.js';
 import { QWEN3_8B_SPACE, type MeaningSkipReason } from './vector-space.js';
 
 /** Same shape as the drains' resolver (lifecycle/space-migration.ts); injectable for tests. */
@@ -36,6 +37,17 @@ export function consumerActiveIn8B(db: Database, consumer: VectorConsumer): bool
 /** §12.7: the 8B only when every home is active in it; an empty set never selects it. */
 export function requestSpaceFor(dbs: readonly Database[], consumer: VectorConsumer): RequestSpace {
   return dbs.length > 0 && dbs.every(db => consumerActiveIn8B(db, consumer)) ? 'qwen3-8b' : 'nomic';
+}
+
+/** A reader of one home with no request to agree on (start index, stored-to-stored checks): the consumer's active space. */
+export function activeReadSpace(db: Database, consumer: VectorConsumer): RequestSpace {
+  return consumerActiveIn8B(db, consumer) ? 'qwen3-8b' : 'nomic';
+}
+
+/** CP-stm-108 §2.7: the request space's calibration record for the 8B; null for nomic, whose readers keep today's
+ * constants exactly (nomic's record holds the same values, registered only for a verified space). */
+export function readerCalibration(space: RequestSpace): SpaceCalibration | null {
+  return space === 'qwen3-8b' ? QWEN3_8B_CALIBRATION : null;
 }
 
 /** Some home keeps a nomic family: falling back to a nomic query can still give meaning somewhere. */

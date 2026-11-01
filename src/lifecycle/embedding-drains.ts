@@ -1,13 +1,17 @@
 /** CP-stm-106: coalesce recovery work; never hold a transaction over an await. */
 export const RESUME_NO_PROGRESS_LIMIT = 5;
+/** Terminally settled work can advance scheduling without producing a vector. Keep the reported count separate. */
+export type EmbeddingDrainStepResult = number | { readonly embedded: number; readonly resolved: number };
 export interface EmbeddingDrainSteps {
   eligibleWork(): number;
   state(): Promise<number>;
-  /** CP-stm-108: every non-nomic family (state, then files, then sessions), after nomic's state step. */
-  families?(): Promise<number>;
+  /** CP-stm-108: the non-nomic families searches read (active, retained), after nomic's own drains. */
+  families?(): Promise<EmbeddingDrainStepResult>;
   files(): Promise<number>;
   sessions(): Promise<number>;
   job(): Promise<number>;
+  /** CP-stm-108: target fills, last: nothing reads a target until it switches, so every read family catches up first. */
+  targets?(): Promise<EmbeddingDrainStepResult>;
   signal: AbortSignal;
   /** One pass can initiate recovery while unavailable; only healthy work keeps looping. */
   available?: () => boolean;
@@ -29,10 +33,16 @@ export function createEmbeddingDrainResumer(steps: EmbeddingDrainSteps): {
     let noProgress = 0;
     if (!steps.signal.aborted) steps.onRevisit?.();
     while (!steps.signal.aborted && steps.eligibleWork() > 0) {
-      let progress = 0;
-      for (const step of [steps.state, steps.families ?? none, steps.files, steps.sessions, steps.job]) {
+      let progress = 0, resolved = 0;
+      // Read families first (nomic's state, files and sessions, then the other spaces' active and retained families and
+      // nomic's currency job), then target fills (CP-stm-108, owner decision after stream F's G-REHEARSE).
+      for (const step of [steps.state, steps.files, steps.sessions, steps.families ?? none, steps.job, steps.targets ?? none]) {
         if (steps.signal.aborted) break;
-        try { progress += await step(); }
+        try {
+          const out = await step();
+          if (typeof out === 'number') progress += out;
+          else { progress += out.embedded; resolved += out.resolved; }
+        }
         catch (error) { if (!steps.signal.aborted) steps.onError?.(error); }
         // Disposal may have closed the DB while inference was outstanding; no count/read after it.
         if (steps.signal.aborted) break;
@@ -40,9 +50,10 @@ export function createEmbeddingDrainResumer(steps: EmbeddingDrainSteps): {
       if (steps.signal.aborted) break;
       result.passes++; result.progress += progress;
       if (steps.available && !steps.available()) break; // the due pump owns the next attempt
-      noProgress = progress > 0 ? 0 : noProgress + 1;
+      const madeProgress = progress > 0 || resolved > 0;
+      noProgress = madeProgress ? 0 : noProgress + 1;
       if (noProgress >= RESUME_NO_PROGRESS_LIMIT) { result.parked = steps.eligibleWork(); steps.onParked?.(result.parked); break; }
-      if (progress === 0) await (steps.backoff ?? (() => new Promise<void>(resolve => setTimeout(resolve, 250))))();
+      if (!madeProgress) await (steps.backoff ?? (() => new Promise<void>(resolve => setTimeout(resolve, 250))))();
       else await (steps.yieldTurn ?? (() => new Promise<void>(resolve => setTimeout(resolve, 50))))();
     }
     result.interrupted = steps.signal.aborted;

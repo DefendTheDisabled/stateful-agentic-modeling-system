@@ -8,8 +8,8 @@
  *
  * Reconciliation (§2.5.2's table, first matching row) runs at every open, after every command and inside the commit. It
  * first purges a retained family, and drops a parked target, whose space is retired on this computer or whose 90-day
- * backstop has passed. Every structural action takes BEGIN IMMEDIATE and re-plans under the lock; an unchanged consumer
- * is only read.
+ * backstop has passed. Retained nomic's automatic backstop also needs a readable federation census with no nomic-active
+ * peer for that consumer. Every structural action takes BEGIN IMMEDIATE and re-plans under the lock; an unchanged consumer is only read.
  *
  * Checks run outside any lock at a recorded generation: coverage (leads and complete piece sets), unembeddable rows
  * (at most 10 and 0.1 % of current rows), a 32-vector integrity sample re-embedded one at a time (cosine ≥ 0.999), the
@@ -19,18 +19,21 @@
  *
  * Every change writes one operational-log line (S3); the operator's reason stays in vector_consumers.
  */
-import type { Database, SQLQueryBindings } from 'bun:sqlite';
+import { Database, type SQLQueryBindings } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
-import { ENTRY_TYPES } from '../types.js';
+import { join } from 'node:path';
+import { ENTRY_TYPES, type EmbeddingProvider } from '../types.js';
 import { samsDebug } from '../core/debug.js';
+import { getRegisteredProjects, openFederationReadonly } from '../core/federation.js';
 import { recordVectorSpaceChange, type VectorSpaceChangeAction, type VectorSpaceChangeCause } from '../core/embedding-operational-log.js';
 import { REQUIRED_FILE_LAYOUT_VERSION } from '../core/file-layout-schema.js';
 import { createLegacyVecTable, INDEX_TABLES_RECREATED_KEY } from '../core/schema.js';
 import { embedDrainBatch } from '../embedding/drain-batch.js';
+import { spaceServableHere } from '../embedding/space-query.js';
 import { gpuSpaceSelectionMatches, type EmbeddingSpaceSelection } from '../embedding/space-selection.js';
 import { calibrationForSpace } from '../embedding/space-calibration.js';
 import {
-  consumerFamilies, consumerRowsSql, createSpaceFamilySet, dropSpaceFamilySet, installSpaceFamilyTriggers,
+  consumerFamilies, consumerRowsSql, createSpaceFamilySet, currentPredicateSql, dropSpaceFamilySet, installSpaceFamilyTriggers,
   LEGACY_CONSUMER_TABLES, PIECE_THRESHOLD_UNITS, PIECES_CHUNKER_VERSION, readVectorConsumer, SPACE_FAMILY_SPACES,
   spaceFamilySet, spaceFamilySets, VECTOR_CONSUMERS, vectorConsumersAvailable,
   type ConsumerFamily, type SpaceFamilySet, type VectorConsumer, type VectorConsumerRow,
@@ -63,6 +66,11 @@ const tableExists = (db: Database, table: string) => !!db.query("SELECT 1 FROM s
 
 // ─── Environment ───────────────────────────────────────────────────────────
 
+export type BackstopFederation =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'configured'; readonly root: string }
+  | { readonly kind: 'unknown' };
+
 export interface SpaceSwitchEnvironment {
   /** embedding_gpu_space and embedding_retired_spaces, from computer configuration only (mode.ts). */
   readonly selection: EmbeddingSpaceSelection;
@@ -72,11 +80,21 @@ export interface SpaceSwitchEnvironment {
   readonly canServe: (space: string) => boolean;
   /** sqlite-vec is loaded on the connection: structural actions (create, drop, purge) need it. */
   readonly vecLoaded: boolean;
+  /** Explicit caller fact: none has no peers; configured roots must be readable before nomic expires;
+   * unknown (intent-only commands) permits no automatic backstop. Read only when due, once per project open. */
+  readonly backstopFederation: BackstopFederation;
   readonly now?: () => Date;
 }
-/** Until stream A supplies servability: nomic's legacy space can be re-made (its drains exist); no per-space family is
+/** Without stream A's broker context: nomic's legacy space can be re-made (its drains exist); no per-space family is
  * servable, so no fill starts toward one. */
 export function defaultCanServe(space: string): boolean { return LEGACY_NOMIC_LABELS.includes(space) || isLegacyNomicSpaceId(space); }
+/** Production servability for reconciliation (asked only before creating a target): nomic's legacy labels as before;
+ * any other space through stream A's spaceServableHere on this database's provider, which composes and starts nothing.
+ * A setup or capacity refusal becomes known only after this computer's first 8B start reports it (stream A, ISC 14068).
+ * No provider (no broker composition) leaves defaultCanServe's answer. */
+export function canServeHere(base: EmbeddingProvider | null): (space: string) => boolean {
+  return space => defaultCanServe(space) || (base !== null && spaceServableHere(base, space).servable);
+}
 function isLegacyNomicSpaceId(space: string): boolean {
   const label = space.split('@')[0] ?? '';
   return space.includes('@') && LEGACY_NOMIC_LABELS.includes(label);
@@ -85,9 +103,9 @@ function isLegacyNomicSpaceId(space: string): boolean {
 const sqlNow = (env: SpaceSwitchEnvironment) => (env.now?.() ?? new Date()).toISOString().replace('T', ' ').slice(0, 19);
 function projectDigest(db: Database): string { return createHash('sha256').update(db.filename || ':memory:', 'utf8').digest('hex').slice(0, 16); }
 function log(db: Database, consumer: VectorConsumer, action: VectorSpaceChangeAction, cause: VectorSpaceChangeCause,
-  from: string | null, to: string | null): void {
+  from: string | null, to: string | null, reason?: string): void {
   const generation = readVectorConsumer(db, consumer)?.generation ?? 0;
-  recordVectorSpaceChange({ project: projectDigest(db), consumer, action, cause, from, to, generation });
+  recordVectorSpaceChange({ project: projectDigest(db), consumer, action, cause, from, to, generation, ...(reason === undefined ? {} : { reason }) });
 }
 
 // ─── Spaces of families ───────────────────────────────────────────────────
@@ -121,7 +139,50 @@ function backstopPassed(at: string | null, env: SpaceSwitchEnvironment): boolean
   const then = Date.parse(`${at.replace(' ', 'T')}${/Z|[+-]\d\d:\d\d$/.test(at) ? '' : 'Z'}`);
   return Number.isFinite(then) && (env.now?.() ?? new Date()).getTime() - then >= RETENTION_BACKSTOP_DAYS * 86_400_000;
 }
-export function wantedSelection(row: VectorConsumerRow, env: SpaceSwitchEnvironment): string | null {
+
+// A blocked backstop is retried at the next open, not on every background recovery turn in this one.
+const backstopChecks = new WeakMap<SpaceSwitchEnvironment, WeakMap<Database, Map<VectorConsumer, string | null>>>();
+function readNomicBackstopBlocker(consumer: VectorConsumer, context: BackstopFederation): string | null {
+  if (context.kind === 'none') return null;
+  if (context.kind === 'unknown') return 'federation_context_unknown';
+  let fed: Database | undefined;
+  try {
+    fed = openFederationReadonly(context.root);
+    for (const project of getRegisteredProjects(fed).filter(project => project.active)) {
+      let peer: Database | undefined;
+      try {
+        peer = new Database(join(project.path, project.db_relative), { readonly: true });
+        peer.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=2000');
+        const row = readVectorConsumer(peer, consumer);
+        if (!row) return `project=${project.id}:unreadable`;
+        if (row.active_table === LEGACY_CONSUMER_TABLES[consumer]
+          || (row.active_space && isLegacyNomicSpaceId(row.active_space))) return `project=${project.id}:active_nomic`;
+        const set = spaceFamilySet(consumer, row.active_space ?? '');
+        if (!set || set.lead !== row.active_table) return `project=${project.id}:unreadable`;
+      } catch { return `project=${project.id}:unreadable`; }
+      finally { try { peer?.close(); } catch { /* read-only handle */ } }
+    }
+    return null;
+  } catch { return 'federation_unreadable'; }
+  finally { try { fed?.close(); } catch { /* read-only handle */ } }
+}
+function retainedBackstopAllowed(db: Database, consumer: VectorConsumer, env: SpaceSwitchEnvironment, retained: ConsumerFamily): boolean {
+  if (!retained.legacy && env.backstopFederation.kind !== 'unknown') return true;
+  let perDatabase = backstopChecks.get(env);
+  if (!perDatabase) { perDatabase = new WeakMap(); backstopChecks.set(env, perDatabase); }
+  let checks = perDatabase.get(db);
+  if (!checks) { checks = new Map(); perDatabase.set(db, checks); }
+  if (!checks.has(consumer)) {
+    const blocker = readNomicBackstopBlocker(consumer, env.backstopFederation);
+    checks.set(consumer, blocker);
+    if (blocker) {
+      const space = familySpace(db, retained);
+      log(db, consumer, 'retained_kept', 'backstop', space, space, blocker);
+    }
+  }
+  return checks.get(consumer) === null;
+}
+export function wantedSelection(row: VectorConsumerRow, env: Pick<SpaceSwitchEnvironment, 'selection' | 'mode'>): string | null {
   return row.pinned_space ?? (env.mode === 'gpu' ? env.selection.gpuSpace : null);
 }
 type NewTarget = { readonly set: SpaceFamilySet; readonly legacy: null } | { readonly set: null; readonly legacy: string };
@@ -149,10 +210,14 @@ function plan(db: Database, consumer: VectorConsumer, env: SpaceSwitchEnvironmen
   let target = families.find(f => f.role === 'target') ?? null;
   let retained = families.find(f => f.role === 'retained') ?? null;
   const actions: Action[] = [];
-  if (retained && env.vecLoaded && (retiredSpace(db, env, retained) || backstopPassed(row.retained_at, env))) {
-    actions.push({ kind: 'purge_retained', cause: retiredSpace(db, env, retained) ? 'retired' : 'backstop' }); retained = null;
+  if (retained && env.vecLoaded) {
+    const retired = retiredSpace(db, env, retained);
+    if (retired || (backstopPassed(row.retained_at, env) && retainedBackstopAllowed(db, consumer, env, retained))) {
+      actions.push({ kind: 'purge_retained', cause: retired ? 'retired' : 'backstop' }); retained = null;
+    }
   }
-  if (target?.parked && env.vecLoaded && (retiredSpace(db, env, target) || backstopPassed(row.parked_at, env))) {
+  if (target?.parked && env.vecLoaded && (retiredSpace(db, env, target)
+    || (env.backstopFederation.kind !== 'unknown' && backstopPassed(row.parked_at, env)))) {
     actions.push({ kind: 'drop_target', cause: retiredSpace(db, env, target) ? 'retired' : 'backstop' }); target = null;
   }
   const wanted = wantedSelection(row, env);
@@ -181,9 +246,9 @@ function dropFamily(db: Database, family: ConsumerFamily): void {
 }
 
 /** A re-made nomic family starts with every source row pending (and a backup copy whose nomic state vectors were
- * stripped marks its state rows pending). The per-space families' pending triggers would read that bulk status reset as
- * a text change and discard their current vectors, so they are suppressed for this one statement; DDL in a write
- * transaction is atomic, so no other connection sees them missing. Call inside a write transaction. */
+ * stripped marks its state rows pending). Sessions' per-space pending trigger would read that bulk reset as a text
+ * change, so it is suppressed for this one statement (state/files have no pending trigger). DDL in a write transaction
+ * is atomic, so no other connection sees triggers missing. Call inside a write transaction. */
 export function markLegacySourcesPending(db: Database, consumer: VectorConsumer): void {
   const sets = spaceFamilySets().filter(set => set.consumer === consumer && tableExists(db, set.lead));
   for (const set of sets) db.exec(`DROP TRIGGER IF EXISTS vp_${set.lead}_status`);
@@ -266,6 +331,9 @@ export interface FamilyCounts {
   /** Per-space state families: long rows with a complete current piece set, and without one. */
   readonly piecesComplete: number;
   readonly piecesPending: number;
+  /** Texts (embedding inputs) the pending piece sets hold: ceil(units / PIECE_THRESHOLD_UNITS) each, the balanced chunker's
+   * starting k (status's remaining-work estimate, CP 2.5.3; counted in the long-row loop above, no second scan). */
+  readonly piecesPendingTexts: number;
 }
 
 /** Exact counts in the caller's snapshot (the commit calls this under its write lock). O(rows): checks and status only. */
@@ -287,7 +355,7 @@ export function familyCounts(db: Database, consumer: VectorConsumer, family: Con
     FROM (SELECT (c.rowid IN (${eligible.sql}) AND c.rowid IN (${physical})) AS done,
       (c.rowid IN (${leadMarks})) AS lead_marked, (c.rowid IN (${anyMarks})) AS marked FROM (${population}) c)`)
     .get(...eligible.params as SQLQueryBindings[])!;
-  let piecesComplete = 0, piecesPending = 0;
+  let piecesComplete = 0, piecesPending = 0, piecesPendingTexts = 0;
   if (pieces && spaceId) {
     const havePieces = present && tableExists(db, pieces);
     for (const long of db.query<{ id: number; content: string; sha: string | null; v: number | null; sp: string | null; marked: number }, []>(`
@@ -298,11 +366,22 @@ export function familyCounts(db: Database, consumer: VectorConsumer, family: Con
       WHERE s.type IN (${ACTIVE_TYPES}) AND length(CAST(s.content AS BLOB)) > ${PIECE_THRESHOLD_UNITS}`).all()) {
       if (long.content.length <= PIECE_THRESHOLD_UNITS) continue;
       if (long.sha === sha256(long.content) && long.v === PIECES_CHUNKER_VERSION && long.sp === spaceId) piecesComplete++;
-      else if (!long.marked) piecesPending++;
+      else if (!long.marked) { piecesPending++; piecesPendingTexts += Math.ceil(long.content.length / PIECE_THRESHOLD_UNITS); }
     }
   }
   return { current: row.current, complete: row.complete, pending: row.current - row.complete - row.lead_marked + piecesPending,
-    unembeddable: row.marked, piecesComplete, piecesPending };
+    unembeddable: row.marked, piecesComplete, piecesPending, piecesPendingTexts };
+}
+
+/** familyCounts' `unembeddable` for a per-space family, read from the work table alone: its marked rows (lead or pieces)
+ * that are in the consumer's population, each checked by a primary-key probe. Cost scales with the marks, not the
+ * family, so status can show refusals where it does not count the family (spaceSwitchStatus's 'progress' counts).
+ * Nomic's legacy refusals are embedding_status 'failed', which status counts separately: 0 here. */
+export function familyUnembeddable(db: Database, consumer: VectorConsumer, family: Pick<ConsumerFamily, 'legacy' | 'set'>): number {
+  if (family.legacy || !family.set) return 0;
+  return db.query<{ n: number }, [string, string]>(`SELECT count(DISTINCT w.vec_rowid) AS n FROM vector_family_work w
+    WHERE w.vec_table IN (?,?) AND w.state='unembeddable' AND ${currentPredicateSql(consumer, 'w.vec_rowid')}`)
+    .get(family.set.lead, family.set.pieces ?? family.set.lead)!.n;
 }
 function withinBounds(counts: FamilyCounts): boolean {
   return counts.unembeddable <= CHECK_UNEMBEDDABLE_MAX && counts.unembeddable <= CHECK_UNEMBEDDABLE_SHARE * counts.current;
@@ -443,7 +522,7 @@ export function commitSwitch(db: Database, consumer: VectorConsumer, checked: { 
       active_table=target_table, active_space=?, active_since=?, target_table=NULL, target_space=NULL, parked_at=NULL,
       catching_up_since=NULL, generation=generation+1, check_result='pass', checked_at=datetime('now') WHERE consumer=?`)
       .run(now, target.legacy ? null : target.set!.space.spaceId, now, consumer);
-    log(db, consumer, 'switched', 'selection', from, to);
+    log(db, consumer, 'switched', row.pinned_space ? 'pin' : 'selection', from, to); // the wanted space came from the pin or the computer
     return { from, to };
   }).immediate();
   if (!outcome) return 'stale';
@@ -528,7 +607,7 @@ export function pinSpace(db: Database, space: string, reason: string, env: Space
     if (!knownSpace(space)) return { consumer, ok: false, reason: 'unknown_space' };
     const swapped = db.transaction((): boolean => {
       db.query(`UPDATE vector_consumers SET pinned_space=?, pin_reason=?, pinned_at=? WHERE consumer=?`).run(space, reason.trim(), sqlNow(env), consumer);
-      log(db, consumer, 'pinned', 'command', null, space);
+      log(db, consumer, 'pinned', 'command', null, space, reason.trim());
       const row = readVectorConsumer(db, consumer)!;
       const families = consumerFamilies(db, consumer, row);
       const active = families.find(f => f.role === 'active')!, retained = families.find(f => f.role === 'retained');
@@ -552,7 +631,7 @@ function swapActiveRetained(db: Database, consumer: VectorConsumer, pin: string,
   // §12.2: the retained family was kept current, so normally nothing is pending; disclose any remaining gap.
   const back = consumerFamilies(db, consumer, readVectorConsumer(db, consumer)!).find(f => f.role === 'active')!;
   if (familyCounts(db, consumer, back).pending > 0) db.query('UPDATE vector_consumers SET catching_up_since=? WHERE consumer=?').run(now, consumer);
-  log(db, consumer, 'rolled_back', 'command', familySpace(db, active), familySpace(db, retained));
+  log(db, consumer, 'rolled_back', 'command', familySpace(db, active), familySpace(db, retained), reason.trim());
 }
 
 /** `space follow --reason`: clear the pin; the computer's selection applies again. */
@@ -562,7 +641,7 @@ export function followSelection(db: Database, reason: string, env: SpaceSwitchEn
     db.transaction(() => {
       const from = readVectorConsumer(db, consumer)!.pinned_space;
       db.query('UPDATE vector_consumers SET pinned_space=NULL, pin_reason=NULL, pinned_at=NULL WHERE consumer=?').run(consumer);
-      log(db, consumer, 'followed', 'command', from, null);
+      log(db, consumer, 'followed', 'command', from, null, reason.trim());
     }).immediate();
     return { consumer, ok: true, changed: ['followed', ...reconcileConsumer(db, consumer, env, 'command')] };
   });
@@ -682,7 +761,7 @@ export interface FamilyStatusData {
   readonly legacy: boolean;
   readonly present: boolean;
   readonly parked: boolean;
-  /** null: unreadable here (for example the family's table is absent). */
+  /** null: unreadable here (for example the family's table is absent), or not counted ('progress' counts, below). */
   readonly counts: FamilyCounts | null;
   readonly rowsWithThreeOrMoreAttempts: number;
 }
@@ -709,8 +788,16 @@ const plusDays = (at: string | null) => {
   const then = Date.parse(`${at.replace(' ', 'T')}${/Z|[+-]\d\d:\d\d$/.test(at) ? '' : 'Z'}`);
   return Number.isFinite(then) ? new Date(then + RETENTION_BACKSTOP_DAYS * 86_400_000).toISOString() : null;
 };
+/** Which families spaceSwitchStatus counts (familyCounts is O(rows)). 'all' (default): every family, as the `space status`
+ * script reports. 'progress' (sams_status, read often): a target always, the active family only while it catches up, a
+ * retained family never; an uncounted family has `counts: null`. */
+export type SwitchStatusCounts = 'all' | 'progress';
+export function familyCounted(role: FamilyStatusData['role'], catchingUpSince: string | null, counts: SwitchStatusCounts = 'all'): boolean {
+  return counts === 'all' || role === 'target' || (role === 'active' && !!catchingUpSince);
+}
 /** Per-consumer switch data, read in one snapshot; null before migration 21. Read-only. */
-export function spaceSwitchStatus(db: Database, env?: Pick<SpaceSwitchEnvironment, 'selection' | 'mode'>): ConsumerSwitchStatus[] | null {
+export function spaceSwitchStatus(db: Database, env?: Pick<SpaceSwitchEnvironment, 'selection' | 'mode'>,
+  options: { readonly counts?: SwitchStatusCounts } = {}): ConsumerSwitchStatus[] | null {
   if (!vectorConsumersAvailable(db)) return null;
   return readSnapshot(db, () => VECTOR_CONSUMERS.flatMap(consumer => {
     const row = readVectorConsumer(db, consumer);
@@ -720,7 +807,8 @@ export function spaceSwitchStatus(db: Database, env?: Pick<SpaceSwitchEnvironmen
       if (!family) return null;
       const spaceId = familySpace(db, family);
       let counts: FamilyCounts | null = null;
-      try { counts = family.present ? familyCounts(db, consumer, family) : null; } catch { counts = null; }
+      const counted = familyCounted(family.role, row.catching_up_since, options.counts);
+      try { counts = family.present && counted ? familyCounts(db, consumer, family) : null; } catch { counts = null; }
       const tables = family.set?.pieces ? [family.table, family.set.pieces] : [family.table];
       const attempts = family.legacy ? 0 : db.query<{ n: number }, [string, string]>(`SELECT count(*) AS n FROM vector_family_work
         WHERE vec_table IN (?,?) AND attempts >= 3`).get(tables[0]!, tables[1] ?? tables[0]!)!.n;
@@ -728,7 +816,7 @@ export function spaceSwitchStatus(db: Database, env?: Pick<SpaceSwitchEnvironmen
         legacy: family.legacy, present: family.present, parked: family.parked, counts, rowsWithThreeOrMoreAttempts: attempts };
     };
     const active = families.find(f => f.role === 'active')!, target = families.find(f => f.role === 'target'), retained = families.find(f => f.role === 'retained');
-    const wanted = env ? wantedSelection(row, { ...env, canServe: () => false, vecLoaded: false }) : row.pinned_space;
+    const wanted = env ? wantedSelection(row, env) : row.pinned_space;
     const wantedRole = !wanted ? null : familyMatches(db, active, wanted) ? 'active' as const
       : retained && familyMatches(db, retained, wanted) ? 'retained' as const : target && familyMatches(db, target, wanted) ? 'target' as const : 'other' as const;
     const workTables = families.flatMap(f => f.set ? [f.set.lead, ...(f.set.pieces ? [f.set.pieces] : [])] : []);

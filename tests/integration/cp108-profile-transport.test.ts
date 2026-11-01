@@ -94,6 +94,6 @@ describe('CP108 v3 engine profile and variable-width transport', () => {
     expect(foregroundBudgetMs('query', 1, 'webgpu/fp16')).toBe(2_024);
     expect(LARGEST_CLIENT_WIRE_BUDGET_MS).toBe(74_000);
     expect(CONSERVATIVE_CLASSIFICATION_BOUND_MS).toBe(194_000);
-    expect(bindingCostFor('llamacpp-cuda/q8_0')!.provisional).toBe(true);
+    expect(bindingCostFor('llamacpp-cuda/q8_0')!.provisional).toBe(false);
   });
 });

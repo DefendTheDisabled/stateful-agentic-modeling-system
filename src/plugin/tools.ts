@@ -114,7 +114,7 @@ import {
   SqlExecutionError,
   ContentEditError,
 } from '../errors.js';
-import { executeFileSearchAsync } from '../files/search.js';
+import { executeFileSearchAsync, type FileRequestSpace } from '../files/search.js';
 import {
   resolveOpenCodeProjectId,
   resolveProjectFilter,
@@ -1390,6 +1390,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     execute: async (args, ctx) => {
       const startedAtMs = Date.now();
       let observed: FileSearchOutput | null = null;
+      let requestSpace: FileRequestSpace | undefined; // CP-stm-108: the call's query space, for the regime
       let presentation: Parameters<typeof recordFileSearchObservation>[1]['presentation'] = null;
       let errorCode: string | null = null;
       let text: string;
@@ -1402,6 +1403,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           { project_id: projectId, project_uuid: projectUuid, root: deps.projectPath },
           deps.federationDb,
           deps.resolvedConfig,  // CP-050 (1e): file_search_max_results authority
+          undefined, request => { requestSpace = request; },
         );
         // CP-stm-099 Part E (§8): an oversized chunk is shown by its location, so it cannot hide the rows below it.
         const annotated = withSemanticUnavailable(result, deps.embeddingProvider) as typeof result & Record<string, unknown>;
@@ -1420,7 +1422,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         return recordFileSearchObservation(site, { args,
           effectiveMaxResults: (args as unknown as FileSearchParams).max_results ?? deps.resolvedConfig.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS,
           result: observed, presentation, text, errorCode, startedAtMs,
-          regime: fileSearchRegime(deps.db, deps.federationDb, site.ownerProjectUuid, observed) });
+          regime: fileSearchRegime(deps.db, deps.federationDb, site.ownerProjectUuid, observed, requestSpace) });
       }, fileSearchObservationProcessCounters);
       return text;
     },

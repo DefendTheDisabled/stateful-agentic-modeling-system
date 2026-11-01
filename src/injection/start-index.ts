@@ -2,6 +2,7 @@
 import type { Database } from 'bun:sqlite';
 import type { IndexLease, StartIndexEntry, StartIndexHead, MeaningSkipped } from '../types.js';
 import { getEligibleVectors, type VectorSpace } from '../embedding/vector-space.js';
+import { consumerReadTable, readerCalibration, type RequestSpace } from '../embedding/space-readers.js';
 import { withSearchReadSnapshot } from '../read/search-experiment.js';
 import { searchMeaningVerdict } from '../core/search-scope.js';
 import { eventTimeMs } from '../core/entry-events.js';
@@ -79,27 +80,35 @@ export interface StartIndexEvidence {
   cited: Map<string, number>;
   ratings: Map<number, RatingEvidence[]>;
   days: ActiveDays;
+  /** CP-stm-108 B2: the match head's gate in a non-nomic active space; absent, START_INDEX_MATCH_GATE. */
+  matchGate?: number;
 }
 
 export function readStartIndexEvidence(
   db: Database, data: SnapshotData, universe: SnapshotRow[], owners: SnapshotRow[], project: string,
   query: Float32Array | null, ratings: Map<number, RatingEvidence[]>, days: ActiveDays,
   querySpace?: VectorSpace | null,
+  /** CP-stm-108 B2: the state consumer's active space when it is not nomic; absent, today's table and gate. */
+  space?: Exclude<RequestSpace, 'nomic'>,
 ): StartIndexEvidence {
   const cosines = new Map<number, number>();
   let meaningSkipped: MeaningSkipped | undefined;
   let meaningCoverage: StartIndexEvidence['meaningCoverage'];
   let queryEvaluated = query !== null;
+  const matchGate = space ? readerCalibration(space)?.startMatch.value : undefined;
   if (query) {
     try {
       withSearchReadSnapshot(db, () => {
-        const verdict = searchMeaningVerdict(db, 'vec_state_entries', querySpace ?? null, query.length);
+        // The active family's lead vectors, resolved inside this snapshot (identifiers from a compiled family set).
+        const table = space ? consumerReadTable(db, 'state', space)?.table : 'vec_state_entries';
+        if (!table) { meaningSkipped = { reason: 'space_not_kept', scope: 'entries' }; queryEvaluated = false; return; }
+        const verdict = searchMeaningVerdict(db, table, querySpace ?? null, query.length);
         meaningSkipped = verdict.meaning_skipped;
         queryEvaluated = verdict.usable;
         if (!verdict.usable) return;
         // Eligibility is resolved once in THIS snapshot, not re-read for every entry and never cached across starts.
         // The ranking universe excludes held entries, Session Performance and hidden profiles.
-        const vectors = getEligibleVectors(db, 'vec_state_entries', universe.map(row => row.id), querySpace);
+        const vectors = getEligibleVectors(db, table, universe.map(row => row.id), querySpace);
         let covered = 0;
         for (const row of universe) {
           try {
@@ -133,7 +142,7 @@ export function readStartIndexEvidence(
     for (const id of stored) cited.set(id, (cited.get(id) ?? 0) + 1);
   }
   return { queryEvaluated, cosines, cited, ratings, days, ...(meaningSkipped ? { meaning_skipped: meaningSkipped } : {}),
-    ...(meaningCoverage ? { meaningCoverage } : {}) };
+    ...(meaningCoverage ? { meaningCoverage } : {}), ...(matchGate !== undefined ? { matchGate } : {}) };
 }
 
 export function rankStartIndex(pool: SnapshotRow[], data: SnapshotData, evidence: StartIndexEvidence): {
@@ -153,7 +162,8 @@ export function rankStartIndex(pool: SnapshotRow[], data: SnapshotData, evidence
       }
     }
   }
-  const matchEnabled = pool.some(row => (evidence.cosines.get(row.id) ?? -Infinity) >= START_INDEX_MATCH_GATE);
+  const gate = evidence.matchGate ?? START_INDEX_MATCH_GATE; // CP-stm-108: the active space's record (8B 0.503)
+  const matchEnabled = pool.some(row => (evidence.cosines.get(row.id) ?? -Infinity) >= gate);
   const lists: Array<[StartIndexHead, SnapshotRow[], boolean]> = [
     ['match', matchEnabled ? pool.filter(row => evidence.cosines.has(row.id)).sort((a, b) =>
       evidence.cosines.get(b.id)! - evidence.cosines.get(a.id)! || ties(a, b)) : [], true],

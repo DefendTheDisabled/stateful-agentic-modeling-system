@@ -12,7 +12,8 @@ import { Database } from 'bun:sqlite';
 import { ENTRY_TYPES, assertActiveEntryType, isActiveEntryType } from '../types.js';
 import { cosineSimilarity } from '../utils/math.js';
 import type { SimilarEntrySuggestion, EntryType, WriteDuplicateCheckNote } from '../types.js';
-import { admittedBindings, getEligibleVectors, spaceFromAttribution, type VectorMode, type VectorSpace } from '../embedding/vector-space.js';
+import { admittedBindings, getEligibleVectors, QWEN3_8B_SPACE, spaceFromAttribution, type VectorMode, type VectorSpace } from '../embedding/vector-space.js';
+import { consumerReadTable, readerCalibration } from '../embedding/space-readers.js';
 import {
   AUDN_MERGE_THRESHOLD,
   AUDN_FTS5_MERGE_THRESHOLD,
@@ -162,12 +163,19 @@ function audnEmbeddingSimilarity(
     return createDecision('No existing entries in scope');
   }
 
-  // Try to get embeddings from vec_state_entries for each candidate
+  // CP-stm-108 B2: compare in the new entry's own space. An 8B document vector (the inline route of a home whose state
+  // consumer is active in the 8B) reads the home's 8B family at the 8B duplicate threshold; every other vector reads
+  // vec_state_entries at today's threshold, exactly as before.
+  const in8B = options?.vectorSpace?.spaceId === QWEN3_8B_SPACE.spaceId;
+  const family = in8B ? consumerReadTable(db, 'state', 'qwen3-8b') : { table: 'vec_state_entries' };
+  if (!family) return null; // this home keeps no 8B family (switched away meanwhile): words only, as for any unreadable set
+  const threshold = readerCalibration(in8B ? 'qwen3-8b' : 'nomic')?.duplicate.value ?? AUDN_MERGE_THRESHOLD;
+
   let bestSimilarity = -1;
   let compared = false;
   const matches: Array<{ row: CandidateRow; similarity: number }> = [];
   let vectors: Map<number, Float32Array>;
-  try { vectors = getEligibleVectors(db, 'vec_state_entries', candidates.map(candidate => candidate.id), options?.vectorSpace, options?.mode ?? 'gpu'); }
+  try { vectors = getEligibleVectors(db, family.table, candidates.map(candidate => candidate.id), options?.vectorSpace, options?.mode ?? 'gpu'); }
   catch { return null; } // Preserve the existing words-only fallback on a vector read failure.
 
   for (const candidate of candidates) {
@@ -179,7 +187,7 @@ function audnEmbeddingSimilarity(
     if (sim > bestSimilarity) {
       bestSimilarity = sim;
     }
-    if (sim >= AUDN_MERGE_THRESHOLD) matches.push({ row: candidate, similarity: sim });
+    if (sim >= threshold) matches.push({ row: candidate, similarity: sim });
   }
 
   if (!compared) {
@@ -187,9 +195,9 @@ function audnEmbeddingSimilarity(
     return null;
   }
 
-  if (matches.length) return suggestion(matches, 'cosine', AUDN_MERGE_THRESHOLD);
+  if (matches.length) return suggestion(matches, 'cosine', threshold);
 
-  return createDecision(`Best cosine similarity ${bestSimilarity.toFixed(4)} < ${AUDN_MERGE_THRESHOLD}`);
+  return createDecision(`Best cosine similarity ${bestSimilarity.toFixed(4)} < ${threshold}`);
 }
 
 /**

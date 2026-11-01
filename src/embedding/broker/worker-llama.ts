@@ -70,9 +70,7 @@ export async function runLlamaWorker(options: LlamaWorkerOptions): Promise<void>
   };
   const backgroundPump = () => { void pump().catch(error => {
     // The HTTP/native boundary kills the owned server before a compute failure reaches here.
-    const kind = error instanceof LlamaFailure ? error.kind : 'gpu_incident';
-    const cause = error instanceof LlamaFailure ? error.cause : 'none';
-    process.stderr.write(`worker: llama_failure=${kind} cause=${cause}\n`);
+    process.stderr.write((error instanceof LlamaFailure ? error : new LlamaFailure('gpu_incident')).stderrLine());
     failure = error;
     end();
   }); };
@@ -96,6 +94,9 @@ export async function runLlamaWorker(options: LlamaWorkerOptions): Promise<void>
     if (!await releaseFrame || closed) { if (failure) throw failure; return; }
     native = await startLlamaNative({ modelsRoot: options.modelsRoot, profile, receiptPath: options.receiptPath, scratchRoot: process.cwd() });
     if (closed) return;
+    if (native.counters().freeMemoryCheck === 'skipped') {
+      process.stderr.write('worker: llama_free_memory_check=skipped cause=missing_or_unparsable\n');
+    }
     await writeFrame(sink, encodeResponseFrame(JSON.stringify({ status: 'ready', executionProfile: profile,
       canonicalProfile: canonical, runtimeFacts: { hostLogicalProcessors: cpus().length,
         nativeInferenceBuild: { resolution: 'manifest_resolved', package: 'llama.cpp', build: profile.engineBuild,
@@ -115,7 +116,7 @@ if (import.meta.main) {
   if (!options) { process.stderr.write('worker: fatal: bad_argument\n'); process.exit(EXIT_WORKER_BAD_PROFILE); }
   void runLlamaWorker(options).then(() => process.exit(0)).catch(error => {
     if (error instanceof LlamaFailure) {
-      process.stderr.write(`worker: llama_failure=${error.kind} cause=${error.cause}\n`);
+      process.stderr.write(error.stderrLine());
       process.exit(EXIT_WORKER_FATAL);
     }
     process.stderr.write('worker: fatal: unknown\n'); process.exit(EXIT_WORKER_PROTOCOL);

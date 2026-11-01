@@ -47,6 +47,8 @@ interface WritePipelineOptions {
    * history row carry this actor category from the creating transaction (bootstrap's 'system').
    */
   actorType?: 'system';
+  /** CP-stm-108: test seam for the inline route's space provider (production: providerForSpace). */
+  spaceResolver?: Parameters<typeof inlineRoute>[3];
 }
 
 /**
@@ -247,19 +249,21 @@ export async function processWritePipeline(
   // Attribution and any miss belong to this document call, never a later connection.
   let produced: AttributedEmbedding = { vector: null, binding: null, attribution: null };
   // CP-stm-108: the state consumer's active family and its space's provider (today's path while nomic is active).
-  const stateRoute = inlineRoute(db, 'state', embeddingProvider ?? null);
+  const stateRoute = inlineRoute(db, 'state', embeddingProvider ?? null, options?.spaceResolver);
   if (embeddingProvider) {
     produced = await embedInline(stateRoute, input.content);
   }
   const embedding = produced.vector;
+  // CP-stm-108 B2: the space is the producing provider's (the route's; on the legacy route that is embeddingProvider).
+  const producer = stateRoute.provider ?? embeddingProvider;
 
   // ─── Step 10: AUDN similarity check (§4.3) ───────────────────
   const audnDecision = checkAUDN(db, input.content, contentHash, embedding, {
     skipAudn: input.skip_audn,
     type: input.type,
     section,
-    vectorSpace: spaceFromAttribution(produced.attribution, embeddingProvider?.dimensions, embeddingProvider?.modelId),
-    mode: embeddingProvider?.embeddingMode ?? 'gpu',
+    vectorSpace: spaceFromAttribution(produced.attribution, producer?.dimensions, producer?.modelId),
+    mode: producer?.embeddingMode ?? 'gpu',
   });
   const semanticUnavailable = knownUnavailability() ?? meaningUnavailableAtCallStart;
   const duplicateNotes = {

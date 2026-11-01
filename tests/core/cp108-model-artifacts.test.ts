@@ -1,7 +1,8 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
-import { readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { samsDebug } from '../../src/core/debug.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { LLAMA_CPP_FILES, QWEN3_8B_ARTIFACTS, QWEN3_8B_GGUF, prepareModelArtifacts, verifyModelArtifacts } from '../../src/core/model-artifacts.js';
 
@@ -49,5 +50,41 @@ describe('CP-108 artifact pins and preparation receipt', () => {
     expect(await verifyModelArtifacts(root, options)).toMatchObject({ ok: true, rehashed: 1 });
     writeFileSync(path, 'short');
     expect(await verifyModelArtifacts(root, options)).toEqual({ ok: false, reason: 'artifact_size', path: 'fixture.gguf' });
+  });
+  test('verified bytes remain usable when the receipt cannot be written; later checks fully rehash and warn once', async () => {
+    const { root, options, receiptPath } = fixture();
+    mkdirSync(receiptPath); // portable, deterministic rename refusal, including on Windows without a chmod fiction
+    const runtime = 'runtime bytes'; writeFileSync(join(root, 'runtime.bin'), runtime);
+    const blocked = { ...options, artifacts: [...options.artifacts,
+      { path: 'runtime.bin', bytes: Buffer.byteLength(runtime), sha256: createHash('sha256').update(runtime).digest('hex') }] };
+    const warn = spyOn(samsDebug, 'warn').mockImplementation(() => {});
+    try {
+      expect(await prepareModelArtifacts(root, blocked)).toMatchObject({ ok: true, receiptPersisted: false, rehashed: 2 });
+      for (let start = 0; start < 2; start++) {
+        expect(await verifyModelArtifacts(root, blocked)).toMatchObject({ ok: true, receiptPersisted: false, rehashed: 2 });
+      }
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith('model-artifacts', 'Verified artifacts have no new receipt; later starts will rehash', { reason: 'receipt_unwritable' });
+      expect(readdirSync(root).sort()).toEqual(['fixture.gguf', 'receipt.json', 'runtime.bin']); // no temporary or new persisted marker
+    } finally { warn.mockRestore(); }
+  });
+  test('control: an unwritable receipt cannot excuse a same-size hash mismatch', async () => {
+    const { root, path, options, receiptPath } = fixture();
+    mkdirSync(receiptPath);
+    writeFileSync(path, 'X'.repeat(options.artifacts[0].bytes));
+    const warn = spyOn(samsDebug, 'warn').mockImplementation(() => {});
+    try {
+      expect(await verifyModelArtifacts(root, options)).toEqual({ ok: false, reason: 'artifact_hash', path: 'fixture.gguf' });
+      expect(warn).not.toHaveBeenCalled(); // verification failed before receipt persistence was attempted
+    } finally { warn.mockRestore(); }
+  });
+  test('control: an absent artifact still refuses', async () => {
+    const { root, path, options } = fixture(); unlinkSync(path);
+    expect(await verifyModelArtifacts(root, options)).toEqual({ ok: false, reason: 'artifact_absent', path: 'fixture.gguf' });
+  });
+  test('control: relative-path escape is still refused before any artifact is read', async () => {
+    const { root, options } = fixture();
+    await expect(verifyModelArtifacts(root, { ...options, artifacts: [{ ...options.artifacts[0], path: '../escape.gguf' }] }))
+      .rejects.toThrow('CP108_INVALID_ARTIFACT_PATH');
   });
 });

@@ -6,6 +6,7 @@ import { Database } from 'bun:sqlite';
 import { existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { __setEmbeddingOplogSeamsForTests } from '../../src/core/embedding-operational-log.js';
+import { openFederation } from '../../src/core/federation.js';
 import { loadExtensions } from '../../src/core/database.js';
 import { initializeProjectDatabase } from '../../src/core/migrations.js';
 import { applyVecSchema, ensureIndexTables } from '../../src/core/schema.js';
@@ -44,6 +45,7 @@ afterEach(() => {
 });
 const fresh = (path = ':memory:') => { const db = migratedDb(path); opened.push(db); return db; };
 const env = (over: Partial<SpaceSwitchEnvironment> = {}): SpaceSwitchEnvironment => ({
+  backstopFederation: { kind: 'none' },
   selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true, ...over,
 });
 const STATE = ['state'] as const;
@@ -108,7 +110,9 @@ test('pin to the 8B: a target is created, filled, checked and committed; nomic b
   expect(r.active_since).not.toBeNull(); expect(r.retained_at).not.toBeNull();
   expect(oplog.map(line => line.action)).toEqual(['pinned', 'target_created', 'switched']);
   expect(oplog.every(line => line.event === 'vector_space_change' && line.consumer === 'state' && typeof line.project === 'string')).toBe(true);
-  expect(JSON.stringify(oplog)).not.toContain('switch test'); // the reason stays in the database
+  // The command's reason is in its own line only (12.5 S3 replaced 2.14's event record; owner ruling 2026-10-31).
+  expect(oplog.find(line => line.action === 'pinned')?.reason).toBe('switch test');
+  expect(oplog.filter(line => line.action !== 'pinned').some(line => 'reason' in line)).toBe(false);
   // Stable afterwards: nothing more to do.
   const writes = db.query<{ n: number }, []>('SELECT total_changes() AS n').get()!.n;
   expect(await createSpaceSwitchSupervisor(db, e, resolverFor(provider)).advance()).toEqual({ switched: [], checks: {} });
@@ -311,11 +315,15 @@ test('finalisation: a retained nomic family in a retired space is purged at the 
 
 test('backstop: a retained family 90 days old and a parked target 90 days old are purged at the next open; younger ones are kept', async () => {
   const { db, e } = await switched();
+  // The nomic backstop requires a readable registry with no nomic-active peer.
+  const federationRoot = createIsolatedTestDir('cp108-backstop-empty-'); dirs.push(federationRoot);
+  const fed = openFederation(federationRoot); opened.push(fed);
+  const guarded: SpaceSwitchEnvironment = { ...e, backstopFederation: { kind: 'configured', root: federationRoot } };
   db.exec("UPDATE vector_consumers SET retained_at=datetime('now','-89 days') WHERE consumer='state'");
-  reconcileVectorConsumers(db, e);
+  reconcileVectorConsumers(db, guarded);
   expect(row(db).retained_table).toBe('vec_state_entries');
   db.exec("UPDATE vector_consumers SET retained_at=datetime('now','-91 days') WHERE consumer='state'");
-  reconcileVectorConsumers(db, e);
+  reconcileVectorConsumers(db, guarded);
   expect(row(db).retained_table).toBeNull();
   // A parked target: files pinned forward then back to nomic.
   const other = fresh();
@@ -328,7 +336,7 @@ test('backstop: a retained family 90 days old and a parked target 90 days old ar
   expect(tableExists(other, set8b('files').lead)).toBe(false);
 });
 
-test('nomic re-made after its purge: a legacy target refills while the active 8B family keeps its vectors (trigger suppression, calibrated)', async () => {
+test('nomic re-made after its purge: a legacy target refills while the active 8B state family keeps its vectors', async () => {
   const db = fresh();
   for (let i = 0; i < 3; i++) addEntry(db, `remake ${i}`);
   await fillNomic(db);
@@ -350,7 +358,7 @@ test('nomic re-made after its purge: a legacy target refills while the active 8B
   expect(tableExists(db, 'vec_state_entries')).toBe(true);
   expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM state_entries WHERE embedding_status<>'pending'").get()!.n).toBe(0);
   expect(provCount(db, lead)).toBe(before8b);
-  // Calibration of the instrument: the same bulk reset WITHOUT suppression does discard the 8B's vectors.
+  // Control: state vectors also survive an ordinary nomic reset, but not an actual content edit.
   const control = fresh();
   addEntry(control, 'control row');
   arrange(control, 'state', 'active');
@@ -358,7 +366,9 @@ test('nomic re-made after its purge: a legacy target refills while the active 8B
   expect(provCount(control, lead)).toBe(1);
   control.exec("UPDATE state_entries SET embedding_status='failed'");
   control.exec("UPDATE state_entries SET embedding_status='pending'");
-  expect(provCount(control, lead)).toBe(0);
+  expect(provCount(control, lead)).toBe(1); // state nomic re-queues no longer need trigger suppression
+  control.exec("UPDATE state_entries SET content=content||' changed'");
+  expect(provCount(control, lead)).toBe(0); // actual text changes still invalidate
   // The nomic drains fill the re-made family; with nomic's calibration registered it is checked and committed.
   const nomic = await fillNomic(db);
   registerNomicCalibration(nomicSpace());

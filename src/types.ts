@@ -340,6 +340,12 @@ export interface EmbeddingAttribution {
   readonly tokenizerArtifactManifest: string;
 }
 export type QueryEmbeddingMiss = 'service_starting' | 'timeout' | 'queue_full' | 'refused' | 'input_too_long';
+/** CP-stm-108: per-call options of a query embedding (only an additional space's provider honours them). */
+export interface QueryCallOptions {
+  /** Foreground establishment patience for this call, replacing the client's configured value. */
+  readonly foregroundPatienceMs?: number;
+}
+
 
 /**
  * Pluggable embedding interface separating document from query embedding.
@@ -373,7 +379,8 @@ export interface EmbeddingProvider {
   embedDocument(text: string): Promise<Float32Array | null>;
   /** Embed query text for retrieval (prefix: search_query:) */
   embedQuery(text: string): Promise<Float32Array | null>;
-  embedQueryAttributed?(text: string): Promise<ReportedEmbedding & { readonly miss?: QueryEmbeddingMiss }>;
+  /** `options` (CP-stm-108): an additional space's per-kind foreground patience; nomic calls never pass it. */
+  embedQueryAttributed?(text: string, options?: QueryCallOptions): Promise<ReportedEmbedding & { readonly miss?: QueryEmbeddingMiss }>;
   /** Output vector dimensions (768 for nomic-embed-text-v1.5) */
   readonly dimensions: number;
   /** Model identifier for project_meta */
@@ -1712,7 +1719,10 @@ export type SessionScopeStatus =
 
 export interface ProjectStatusReport {
   identity: { name: string; uuid: string | null; path: string; registry_match: unknown };
-  state_entries: { by_embedding_status: Record<string, number>; complete_without_vector: number | 'unknown'; vector_error?: string;
+  state_entries: { by_embedding_status: Record<string, number>;
+    /** CP-stm-108: 'not_applicable' once nomic's state family is purged; `embedding_status_of` names the family these
+     * nomic statuses describe when it is not the active one. */
+    complete_without_vector: number | 'unknown' | 'not_applicable'; embedding_status_of?: string; vector_error?: string;
     session_numbers_ahead: number | 'unknown'; session_numbers_error?: string };
   maintenance: Record<string, unknown> | 'no record';
   session_index: {
@@ -1750,6 +1760,8 @@ export interface ProjectStatusReport {
     /** CP-stm-106: computer policy and observed service are different facts. */
     mode?: EmbeddingMode; mode_source?: string; mode_anomaly?: string; mode_conflict?: true;
     gpu?: Record<string, unknown>;
+    /** CP-stm-108 C17: one line per embedding model in play, once a second model is (2.14). */
+    models?: string[];
   };
   /** CP-stm-106: project data, compared with this process's actually observed space, if any. */
   vector_provenance?: Record<string, unknown>;

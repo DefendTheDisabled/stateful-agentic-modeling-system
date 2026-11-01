@@ -40,6 +40,7 @@ afterEach(() => {
 });
 const fresh = (path = ':memory:') => { const db = migratedDb(path); opened.push(db); return db; };
 const env = (over: Partial<SpaceSwitchEnvironment> = {}): SpaceSwitchEnvironment => ({
+  backstopFederation: { kind: 'none' },
   selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true, ...over,
 });
 const STATE = ['state'] as const;
@@ -106,10 +107,10 @@ test('G-RESTORE: restored onto a computer that cannot serve the 8B, the active f
   expect(readVectorConsumer(copy, 'state')!.catching_up_since).toBeNull();
 });
 
-test('G-RESTORE: a failed individual strip keeps that family\'s vectors and provenance in the copy; the state pending flip is shielded (calibrated)', async () => {
+test('G-RESTORE: a failed individual strip keeps 8B state provenance through either nomic pending route; a content edit still invalidates', async () => {
   for (const shielded of [true, false]) {
     const dir = createIsolatedTestDir('cp108-restore'); dirs.push(dir);
-    const { db } = await switched(dir);
+    const { db, ids } = await switched(dir);
     // backup.ts's order on its copy: nomic's tables dropped, then the per-space families, then the state flip.
     db.exec('DROP TABLE vec_state_entries'); db.query("DELETE FROM vector_provenance WHERE vec_table='vec_state_entries'").run();
     const held = db.query(`SELECT rowid FROM ${lead}`).iterate(); held.next(); // an open cursor makes the DROP fail
@@ -120,8 +121,10 @@ test('G-RESTORE: a failed individual strip keeps that family\'s vectors and prov
     if (shielded) db.transaction(() => markLegacySourcesPending(db, 'state'))();
     else db.exec("UPDATE state_entries SET embedding_status='pending' WHERE embedding_status != 'pending'"); // the unshielded flip
     expect(n(db, "SELECT count(*) AS n FROM state_entries WHERE embedding_status<>'pending'")).toBe(0);
-    expect(prov(db)).toBe(shielded ? 3 : 0);
-    if (shielded) expect(familyIntegrityGate(db, lead)).toBeNull(); // triggers re-installed exactly
+    expect(prov(db)).toBe(3); // ISC 14406: pending is a nomic-only signal for state, even without shielding
+    expect(familyIntegrityGate(db, lead)).toBeNull(); // existing triggers remain/re-install exactly
+    db.query('UPDATE state_entries SET content=? WHERE id=?').run('actual text edit after the pending reset', ids[0]!);
+    expect(prov(db)).toBe(2); // the content signal still invalidates the changed row
   }
 });
 

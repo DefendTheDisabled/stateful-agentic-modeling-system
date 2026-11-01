@@ -12,7 +12,8 @@ describe('CP108 llama boundary (model-free; not a native qualification)', () => 
   test('exact shipping launch and allow-listed environment, including both config lookups', () => {
     const p = buildLlamaComparedCore(2), argv = llamaServerArguments('C:/M/model.gguf', 'nonce', 12345, p);
     for (const [flag, value] of [['--parallel', '2'], ['--ctx-size', '8192'], ['--fit', 'off'], ['--device', 'CUDA0'],
-      ['--pooling', 'last'], ['--embd-normalize', '2'], ['--gpu-layers', '999'], ['--batch-size', '2048'], ['--ubatch-size', '2048']]) {
+      ['--pooling', 'last'], ['--embd-normalize', '2'], ['--gpu-layers', '999'], ['--batch-size', '2048'], ['--ubatch-size', '2048'],
+      ['--log-verbosity', '4']]) {
       expect(argv[argv.indexOf(flag!) + 1]).toBe(value!);
     }
     const env = llamaEnvironment('C:/owned/empty', 'generated-key', { SystemRoot: 'C:/Windows', PATH: 'untrusted',
@@ -27,9 +28,9 @@ describe('CP108 llama boundary (model-free; not a native qualification)', () => 
     expect(cuda0TotalMiB(line)).toBe(16310);
     expect(cuda0TotalMiB(line.replace('CUDA0', 'CUDA1'))).toBeNull();
     expect(cuda0TotalMiB('CUDA0: mock (not-a-number MiB, 1 MiB free)')).toBeNull();
-    expect(requiredLlamaTotalMiB(1)).toBe(8812 + 620 + 1024);
-    expect(requiredLlamaTotalMiB(2)).toBe(9388 + 620 + 1024);
-    expect(requiredLlamaTotalMiB(4)).toBe(10540 + 620 + 1024);
+    expect(requiredLlamaTotalMiB(1)).toBe(8812 + 1840 + 1024);
+    expect(requiredLlamaTotalMiB(2)).toBe(9388 + 1840 + 1024);
+    expect(requiredLlamaTotalMiB(4)).toBe(10540 + 1840 + 1024);
   });
   test('native vectors are indexed exactly and checked before MRL, then checked at stored width', () => {
     const v = Array(4096).fill(1 / 64);
