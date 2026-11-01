@@ -18,8 +18,8 @@ export interface QueryVectorContext {
   logMiss?: typeof recordQueryEmbeddingMiss;
 }
 
-/** CP-stm-108: an additional space's question patience for searches. Session 2 rules on 25,000 (ISC 14116 Q2): change here only. */
-export const SPACE_SEARCH_PATIENCE_MS = 8_000;
+/** CP-stm-108: an additional space's question patience for searches (session 2, ISC 14406). */
+export const SPACE_SEARCH_PATIENCE_MS = 25_000;
 /** CP-stm-108: an additional space's session-start patience (session 4's start latency policy, ISC 14128). */
 export const SPACE_START_PATIENCE_MS = 2_000;
 /**

@@ -1,6 +1,6 @@
 /**
  * CP-stm-108 per-kind foreground patience for an additional space (owner ruling on ISC 14134):
- * start 2,000 ms (session 4, ISC 14128); searches one constant (8,000 until session 2 rules);
+ * start 2,000 ms (session 4, ISC 14128); searches 25,000 ms (session 2, ISC 14406);
  * every other kind the client's configured value (the binding's cost row). Nomic calls unchanged.
  */
 import { afterAll, afterEach, describe, expect, test } from 'bun:test';
@@ -42,17 +42,17 @@ function recorder(kind: '8b' | 'nomic'): { provider: EmbeddingProvider; calls: u
 }
 
 describe('CP108 per-kind 8B patience table (queryVector)', () => {
-  test('the ruled values: start 2,000; searches one constant (8,000); others the cost row (8,000)', () => {
+  test('the ruled values: start 2,000; searches one constant (25,000); others the cost row (8,000)', () => {
     expect(SPACE_START_PATIENCE_MS).toBe(2_000);
-    expect(SPACE_SEARCH_PATIENCE_MS).toBe(8_000);
+    expect(SPACE_SEARCH_PATIENCE_MS).toBe(25_000);
     expect(bindingCostFor(LLAMA_BINDING)?.establishmentPatienceMs).toBe(8_000);
-    expect(KINDS.map(spaceQueryPatienceMs)).toEqual([8_000, 8_000, 8_000, 2_000, undefined, undefined]);
+    expect(KINDS.map(spaceQueryPatienceMs)).toEqual([25_000, 25_000, 25_000, 2_000, undefined, undefined]);
   });
   test('an 8B provider receives its kind\'s patience; audn and activation pass none (the client\'s cost-row value)', async () => {
     const { provider, calls } = recorder('8b');
     for (const kind of KINDS) await queryVector(provider, 'q', kind, NO_LOG);
     expect(calls).toEqual([
-      ['q', { foregroundPatienceMs: 8_000 }], ['q', { foregroundPatienceMs: 8_000 }], ['q', { foregroundPatienceMs: 8_000 }],
+      ['q', { foregroundPatienceMs: 25_000 }], ['q', { foregroundPatienceMs: 25_000 }], ['q', { foregroundPatienceMs: 25_000 }],
       ['q', { foregroundPatienceMs: 2_000 }], ['q'], ['q']]);
   });
   test('nomic is untouched: every kind calls with the text alone, even beside a tagged 8B provider', async () => {
