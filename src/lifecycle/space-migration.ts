@@ -207,11 +207,13 @@ function setCursor(db: Database, table: string, value: number): void {
 
 const CANDIDATES = 64;
 /** The next claimable rows after this connection's cursor for the family (wrapping once), with their work keys. An
- * explicit row list ignores the cursor. */
+ * explicit row list ignores the cursor. A candidate page can hold only rows the SQL prefilter admits but the exact check
+ * rejects (state rows over 2,048 UTF-8 bytes but not over 2,048 UTF-16 units, with a current lead; or a source no longer
+ * current): such a page is not the end of the work, so paging continues past it (scope-2 audit S2-01). */
 function nextItems(db: Database, family: MaintainedFamily, now: number, rowIds?: readonly number[]): Item[] {
   const { set } = family;
   const params = { $now: now, $expired: now - FAMILY_CLAIM_EXPIRY_MS, $after: 0, $ids: JSON.stringify(rowIds ?? []) };
-  const scan = (after: number): Item[] => {
+  const scan = (after: number): { items: Item[]; full: boolean; last: number } => {
     params.$after = after;
     const items: Item[] = [];
     if (set.consumer === 'state') {
@@ -236,7 +238,7 @@ function nextItems(db: Database, family: MaintainedFamily, now: number, rowIds?:
         items.push({ rowid: row.id, text: row.content, lead, spans: wantPieces ? splitBalancedSpans(row.content, PIECE_THRESHOLD_UNITS) : null,
           keys, attempts: 0 });
       }
-      return items;
+      return { items, full: rows.length === CANDIDATES, last: rows.at(-1)?.id ?? after };
     }
     const descriptor = vectorFamily(set.lead)!;
     const ids = db.query<{ id: number }, [typeof params]>(`SELECT c.rowid AS id FROM (${descriptor.currentRowidsSql}) c
@@ -250,12 +252,20 @@ function nextItems(db: Database, family: MaintainedFamily, now: number, rowIds?:
       items.push({ rowid: id, text: source.text, lead: true, spans: null,
         keys: [{ table: set.lead, rowid: id, sha: inputFingerprint(source.text, set.space) }], attempts: 0 });
     }
-    return items;
+    return { items, full: ids.length === CANDIDATES, last: ids.at(-1)?.id ?? after };
   };
-  if (rowIds) return scan(0);
+  /** Pages from `from` until a page yields work or no SQL candidates remain. */
+  const sweep = (from: number): Item[] => {
+    for (let after = from; ;) {
+      const page = scan(after);
+      if (page.items.length || !page.full) return page.items;
+      after = page.last; // a page of rejected candidates only: page on past it
+    }
+  };
+  if (rowIds) return sweep(0);
   const start = cursorOf(db, set.lead);
-  let items = scan(start);
-  if (!items.length && start > 0) { setCursor(db, set.lead, 0); items = scan(0); }
+  let items = sweep(start);
+  if (!items.length && start > 0) items = sweep(0);
   if (!items.length) setCursor(db, set.lead, 0);
   return items;
 }
@@ -380,63 +390,64 @@ export async function drainSpaceFamilies(db: Database, base: EmbeddingProvider |
   const clock = options.now ?? Date.now;
   const stopped = () => { if (options.signal?.aborted) result.interrupted = true; return result.interrupted; };
   const budget = () => options.maxCalls === undefined || result.calls < options.maxCalls;
-  for (const family of maintainedFamilies(db, options.consumers)
-    .filter(f => (!options.onlyActive || f.role === 'active') && (!options.roles || options.roles.includes(f.role)))) {
+  const wanted = (role: FamilyRole) => (!options.onlyActive || role === 'active') && (!options.roles || options.roles.includes(role));
+  for (const family of maintainedFamilies(db, options.consumers).filter(f => wanted(f.role))) {
     if (stopped()) return result;
     const served = resolver(family.set.space.spaceId);
     if (!served.provider) continue; // not serving here: no dispatch, no attempt
     const provider = served.provider;
     if (!canStoreInto(db, family.set.lead, provider.embeddingMode ?? 'gpu').allowed) continue;
     if (family.consumer === 'files' && !fileSourceReady(db)) continue;
+    /** Still this pass's work: the same table is still maintained here (present, not parked) in a role this drain takes.
+     * Another window or a command can park a target, or purge a family, while a call is in flight (scope-2 audit S2-02). */
+    const stillServed = () => maintainedFamilies(db, [family.consumer]).some(f => f.set.lead === family.set.lead && wanted(f.role));
     let serving = true;
-    while (serving && budget()) {
+    while (serving && budget() && stillServed()) {
       const now = clock();
       const items = nextItems(db, family, now, options.rowIds);
       if (!items.length) break;
       const claimId = randomUUID();
       const groups = calls(claim(db, items, claimId, options.owner, now));
-      /** An interrupted pass gives its outstanding claims back without an attempt, so another window or the next open
-       * resumes at once (a call in flight keeps what it produced, below). A hard kill or a closed connection cannot
-       * release: those claims expire after FAMILY_CLAIM_EXPIRY_MS and are reclaimed. */
-      const giveBack = (rest: readonly Item[][]) => {
-        try { db.transaction(() => { for (const group of rest) for (const item of group) release(db, item, claimId); })(); }
-        catch { /* the connection is closing: the claims expire */ }
-      };
+      // groups[g..] are this batch's claims not yet settled. However the pass stops serving the family (interrupted,
+      // over budget, parked or no longer maintained, the service failing, or any error after the claim, such as a store
+      // whose transaction fails on a lock), the finally below gives them back at once without an attempt, fenced by
+      // claim_id as stores are, so another window or the next pass can take them now rather than after expiry. A key a
+      // committed store settled no longer carries this claim, so giving back a settled group changes nothing. A hard
+      // kill or a closed connection cannot give back: those claims expire after FAMILY_CLAIM_EXPIRY_MS.
       let g = 0;
       try {
-      for (; g < groups.length; g++) {
-        if (stopped()) { giveBack(groups.slice(g)); return result; }
-        if (!budget()) { for (const rest of groups.slice(g)) for (const item of rest) release(db, item, claimId); break; }
-        const group = groups[g]!;
-        const embedded = await embedDrainBatch(provider, group.flatMap(texts), { signal: options.signal });
-        if (stopped()) {
-          // Keep what the call produced (a window closing gracefully loses no work); the rest goes back.
-          try {
-            const kept = storeCall(db, family.set, group, { vectors: embedded.vectors, attributions: embedded.attributions, refused: embedded.refused },
-              claimId, provider, clock(), true);
-            result.embedded += kept.embedded; result.refused += kept.refused;
-          } catch { /* the connection is closing: the claims expire */ }
-          giveBack(groups.slice(g + 1));
-          return result;
+        for (; g < groups.length; g++) {
+          if (stopped()) return result;
+          if (!budget() || !stillServed()) { serving = false; break; }
+          const group = groups[g]!;
+          const embedded = await embedDrainBatch(provider, group.flatMap(texts), { signal: options.signal });
+          if (stopped()) {
+            // Keep what the call produced (a window closing gracefully loses no work); the rest goes back.
+            try {
+              const kept = storeCall(db, family.set, group, { vectors: embedded.vectors, attributions: embedded.attributions, refused: embedded.refused },
+                claimId, provider, clock(), true);
+              result.embedded += kept.embedded; result.refused += kept.refused;
+            } catch { /* the connection is closing: the claims expire */ }
+            g++;
+            return result;
+          }
+          result.calls++;
+          const call: CallResult = { vectors: embedded.vectors, attributions: embedded.attributions, refused: embedded.refused };
+          if (call.vectors.some((vector, i) => !vector && !call.refused[i])) result.failedCalls++;
+          // An in-flight call's results store under the claim's fence even if the family was parked meanwhile.
+          const stored = storeCall(db, family.set, group, call, claimId, provider, clock());
+          result.embedded += stored.embedded; result.refused += stored.refused;
+          if (embedded.serviceFailure) {
+            // The realm stopped serving: its recovery owns the next attempt.
+            serving = false; g++;
+            break;
+          }
         }
-        result.calls++;
-        const call: CallResult = { vectors: embedded.vectors, attributions: embedded.attributions, refused: embedded.refused };
-        if (call.vectors.some((vector, i) => !vector && !call.refused[i])) result.failedCalls++;
-        const stored = storeCall(db, family.set, group, call, claimId, provider, clock());
-        result.embedded += stored.embedded; result.refused += stored.refused;
-        if (embedded.serviceFailure) {
-          // The realm stopped serving: its recovery owns the next attempt. Undispatched rows go back without an attempt.
-          serving = false;
-          db.transaction(() => { for (const rest of groups.slice(g + 1)) for (const item of rest) release(db, item, claimId); })();
-          break;
+      } finally {
+        if (g < groups.length) {
+          try { db.transaction(() => { for (const group of groups.slice(g)) for (const item of group) release(db, item, claimId); })(); }
+          catch { /* the connection is closing: the claims expire */ }
         }
-      }
-      } catch (error) {
-        // Any error after the claim (a store whose transaction fails on a lock, say) gives this pass's unsettled claims
-        // back at once, fenced by claim_id as stores are, instead of leaving them blocked until they expire. A key a
-        // committed store settled no longer carries this claim, so giving back a settled group changes nothing.
-        giveBack(groups.slice(g));
-        throw error;
       }
     }
   }

@@ -11,12 +11,12 @@ import { join } from 'node:path';
 import { defaultSpaceProviderResolver, drainSpaceFamilies, familyPendingCount, maintainedFamilies } from '../../src/lifecycle/space-migration.js';
 import { Database } from 'bun:sqlite';
 import { backfillFileEmbeddings } from '../../src/files/indexer.js';
-import { canServeHere, createSpaceSwitchSupervisor, followSelection, pinSpace, reconcileVectorConsumers, rollbackSpace, type SpaceSwitchEnvironment } from '../../src/lifecycle/space-switch.js';
+import { canServeHere, createSpaceSwitchSupervisor, followSelection, pinSpace, reconcileConsumer, reconcileVectorConsumers, rollbackSpace, type SpaceSwitchEnvironment } from '../../src/lifecycle/space-switch.js';
 import { createEmbeddingRecoveryRuntime } from '../../src/lifecycle/embedding-recovery-runtime.js';
 import { seedReadyFiles, seedSession, WriterProvider } from '../fixtures/cp106-writer-fixture.js';
 import { readVectorConsumer } from '../../src/embedding/space-families.js';
 import { __setEmbeddingOplogSeamsForTests } from '../../src/core/embedding-operational-log.js';
-import { addEntry, fake8b, longText, migratedDb, resolverFor } from '../fixtures/cp108-families.js';
+import { addEntry, arrange, fake8b, longText, migratedDb, resolverFor, set8b } from '../fixtures/cp108-families.js';
 import { providerForSpace, registerSpaceContext, spaceProviders } from '../../src/embedding/space-query.js';
 import { resetSpaceHealthForTests, setSpaceUnservable } from '../../src/embedding/space-health.js';
 import { __resetEmbeddingBrokerSlotForTests } from '../../src/embedding/broker/realm-slot.js';
@@ -315,5 +315,67 @@ describe('CP108 F: an error after the claim gives the pass\'s claims back at onc
     expect((await drainSpaceFamilies(db, p, { owner: 't', resolver: resolverFor(p), consumers: ['state'] })).embedded).toBe(5);
     expect(familyPendingCount(db, family)).toBe(0);
     db.close();
+  });
+});
+// ─── Scope-2 audit S2-01: a page of rejected piece candidates is not the end of the work ─────────────────────────
+describe('CP108 F S2-01: drains page past candidates the exact piece check rejects', () => {
+  for (const [label, unit, n] of [['multibyte (over 2,048 UTF-8 bytes, under 2,048 UTF-16 units)', '漢', 64],
+    ['multibyte, several rejected pages', '漢', 150], ['ASCII control', 'a', 64]] as const) {
+    test(`${label}: a later pending row is claimed and filled`, async () => {
+      const db = migratedDb();
+      try {
+        arrange(db, 'state', 'active');
+        for (let i = 0; i < n; i++) addEntry(db, `entry ${i} ${unit.repeat(1000)}`);
+        const provider = fake8b(), resolver = resolverFor(provider);
+        await drainSpaceFamilies(db, provider, { owner: 'probe', resolver });
+        const late = addEntry(db, 'late row with no vector');
+        const family = maintainedFamilies(db)[0]!;
+        expect(familyPendingCount(db, family)).toBe(1);
+        const out = await drainSpaceFamilies(db, provider, { owner: 'probe', resolver });
+        expect(out.embedded).toBe(1);
+        expect(db.query('SELECT 1 FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(set8b('state').lead, late)).not.toBeNull();
+        expect(familyPendingCount(db, family)).toBe(0);
+        // And a drain with nothing left returns without a call (the rejected pages are paged through, not looped on).
+        const calls = provider.calls.length;
+        expect((await drainSpaceFamilies(db, provider, { owner: 'probe', resolver })).embedded).toBe(0);
+        expect(provider.calls.length).toBe(calls);
+      } finally { db.close(); }
+    });
+  }
+});
+
+// ─── Scope-2 audit S2-02: a target parked during its fill stops at the in-flight call ────────────────────────────
+describe('CP108 F S2-02: a target parked by another window during a fill stops after the in-flight call', () => {
+  for (const park of [true, false]) test(park ? 'parked on the first call: one call stores, the rest is given back, no new batch' : 'control: not parked, all 96 rows fill in three calls', async () => {
+    const dir = createIsolatedTestDir('cp108-park-during-fill');
+    const path = join(dir, 'sams.db');
+    const db = migratedDb(path);
+    const other = migratedDb(path); // another window's connection
+    try {
+      arrange(db, 'state', 'target');
+      for (let i = 0; i < 96; i++) addEntry(db, `pending entry ${i}`);
+      const provider = fake8b();
+      const normal = provider.embedDocumentBatchAttributed!.bind(provider);
+      let first = true;
+      provider.embedDocumentBatchAttributed = async (texts: string[]) => {
+        if (first) {
+          first = false;
+          if (park) reconcileConsumer(other, 'state', { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu',
+            canServe: () => true, vecLoaded: true });
+        }
+        return normal(texts);
+      };
+      const result = await drainSpaceFamilies(db, provider, { owner: 'probe', resolver: resolverFor(provider) });
+      expect(!!readVectorConsumer(db, 'state')!.parked_at).toBe(park);
+      if (park) {
+        expect(provider.calls.length).toBe(1);
+        expect(result.embedded).toBe(32); // the in-flight call stores under its fence
+        // Nothing left claimed: the undispatched group and no second batch.
+        expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM vector_family_work WHERE state='claimed'").get()!.n).toBe(0);
+      } else {
+        expect(provider.calls.length).toBe(3);
+        expect(result.embedded).toBe(96);
+      }
+    } finally { other.close(); db.close(); }
   });
 });
