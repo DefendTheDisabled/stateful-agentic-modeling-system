@@ -9,9 +9,12 @@ import { queryVector } from '../../src/embedding/query.js';
 import { enterUnavailable, resetEmbeddingHealthForTests } from '../../src/core/embedding-health.js';
 import { resetSpaceHealthForTests, setSpaceUnservable, spaceAvailabilityHooks, spaceHealth, tagSpaceProvider }
   from '../../src/embedding/space-health.js';
-import { providerForSpace, registerSpaceContext, spaceProviders } from '../../src/embedding/space-query.js';
-import { spaceRuntimeDirectory } from '../../src/embedding/broker/space-broker.js';
-import { __resetEmbeddingBrokerSlotForTests } from '../../src/embedding/broker/realm-slot.js';
+import { providerForSpace, registerSpaceContext, spaceProviders, spaceServableHere } from '../../src/embedding/space-query.js';
+import { LLAMA_START_WAIT_MS, spaceBrokerPrecondition, spaceRuntimeDirectory } from '../../src/embedding/broker/space-broker.js';
+import { PROTOCOL_VERSION } from '../../src/embedding/broker/protocol.js';
+import { buildLlamaComparedCore } from '../../src/embedding/broker/llama-profile.js';
+import { writeSpaceRefusal } from '../../src/embedding/broker/space-refusal.js';
+import { __resetEmbeddingBrokerSlotForTests, lookupSpaceBrokerSlot } from '../../src/embedding/broker/realm-slot.js';
 import { advanceGpuRecovery, initialGenerations, machineBootEpochMs, writeGenerations, writeGpuRecovery }
   from '../../src/embedding/broker/failure-record.js';
 import { QWEN3_8B_ATTRIBUTION, QWEN3_8B_SPACE, NOMIC_GPU_SPACE_LABEL } from '../../src/embedding/vector-space.js';
@@ -109,5 +112,77 @@ describe('CP108 providerForSpace reasons (no process starts: composition is lazy
     const due = spaceProviders(t, QWEN3_8B_SPACE.spaceId, now + 30_001);
     expect(due.foreground).not.toBeNull();
     expect('attempt' in due && due.attempt).toBe('recovery');
+  });
+});
+
+describe('CP108 spaceServableHere: sticky conditions park, transient ones do not (stream B canServe)', () => {
+  const root = () => { const r = join(createIsolatedTestDir('cp108-servable'), 'R'); mkdirSync(r, { recursive: true }); return r; };
+  const tool = (mode: 'gpu' | 'cpu_only' = 'gpu') => ({ embeddingMode: mode, modelId: 'n', dimensions: 768 } as unknown as EmbeddingProvider);
+  const NOMIC = `${NOMIC_GPU_SPACE_LABEL}@0123456789abcdef`;
+  const served = { servable: true } as const;
+
+  test('nomic: servable in its own mode; the same label from a CPU-only provider is not', () => {
+    expect(spaceServableHere(tool(), NOMIC)).toEqual(served);
+    expect(spaceServableHere(tool('cpu_only'), NOMIC)).toEqual({ servable: false, reason: 'space_unavailable_here' });
+  });
+  test.skipIf(process.platform !== 'win32')('8B: servable with a GPU broker context; the same provider shape without one, or CPU-only, is not', () => {
+    const t = tool(); registerSpaceContext([t], { embeddingMode: 'gpu', runtimeRoot: root() });
+    expect(spaceServableHere(t, QWEN3_8B_SPACE.spaceId)).toEqual(served);
+    expect(spaceServableHere(tool(), QWEN3_8B_SPACE.spaceId)).toEqual({ servable: false, reason: 'space_unavailable_here' });
+    const cpu = tool('cpu_only'); registerSpaceContext([cpu], { embeddingMode: 'cpu_only', runtimeRoot: root() });
+    expect(spaceServableHere(cpu, QWEN3_8B_SPACE.spaceId)).toEqual({ servable: false, reason: 'space_unavailable_here' });
+  });
+  test.skipIf(process.platform !== 'win32')('the exact 8B ID is servable; a mismatched digest of the same label and an unadmitted U are not', () => {
+    const t = tool(); registerSpaceContext([t], { embeddingMode: 'gpu', runtimeRoot: root() });
+    expect(spaceServableHere(t, QWEN3_8B_SPACE.spaceId)).toEqual(served);
+    expect(spaceServableHere(t, 'Qwen3-Embedding-8B/q8_0/tq1@0000000000000000')).toEqual({ servable: false, reason: 'binding_not_admitted' });
+    const u3 = tool(); registerSpaceContext([u3], { embeddingMode: 'gpu', runtimeRoot: root(), unitItems: 3 as never });
+    expect(spaceServableHere(u3, QWEN3_8B_SPACE.spaceId)).toEqual({ servable: false, reason: 'binding_not_admitted' });
+  });
+  test.skipIf(process.platform !== 'win32')('servability composes nothing; providerForSpace composes the realm, idle-retiring after 30 minutes', () => {
+    const r = root(), t = tool(); registerSpaceContext([t], { embeddingMode: 'gpu', runtimeRoot: r, realmShared: true });
+    const lookup = () => lookupSpaceBrokerSlot(QWEN3_8B_SPACE.spaceId, PROTOCOL_VERSION, spaceRuntimeDirectory(r, QWEN3_8B_SPACE),
+      buildLlamaComparedCore(1));
+    expect(spaceServableHere(t, QWEN3_8B_SPACE.spaceId)).toEqual(served);
+    expect(lookup().kind).toBe('empty');
+    expect(providerForSpace(t, QWEN3_8B_SPACE.spaceId).provider).not.toBeNull();
+    const slot = lookup();
+    expect(slot.kind).toBe('compatible');
+    expect(slot.kind === 'compatible' && slot.slot.options.idleShutdownMs).toBe(1_800_000);
+    expect(LLAMA_START_WAIT_MS).toBe(180_000);
+  });
+  test('the static precondition refuses other platforms (the engine build is Windows x64 only)', () => {
+    expect(spaceBrokerPrecondition(QWEN3_8B_SPACE, { embeddingMode: 'gpu' }, { os: 'win32', arch: 'x64' })).toBeNull();
+    expect(spaceBrokerPrecondition(QWEN3_8B_SPACE, { embeddingMode: 'gpu' }, { os: 'linux', arch: 'x64' })).toBe('space_unavailable_here');
+    expect(spaceBrokerPrecondition(QWEN3_8B_SPACE, { embeddingMode: 'gpu' }, { os: 'win32', arch: 'arm64' })).toBe('space_unavailable_here');
+  });
+  test.skipIf(process.platform !== 'win32')('setup refusal and a card too small are unservable; the in-process cell says so', () => {
+    const t = tool(); registerSpaceContext([t], { embeddingMode: 'gpu', runtimeRoot: root() });
+    setSpaceUnservable(QWEN3_8B_SPACE.spaceId, 'model_setup_refused');
+    expect(spaceServableHere(t, QWEN3_8B_SPACE.spaceId)).toEqual({ servable: false, reason: 'model_setup_refused' });
+    resetSpaceHealthForTests();
+    setSpaceUnservable(QWEN3_8B_SPACE.spaceId, 'insufficient_gpu_memory');
+    expect(spaceServableHere(t, QWEN3_8B_SPACE.spaceId)).toEqual({ servable: false, reason: 'insufficient_gpu_memory' });
+  });
+  test.skipIf(process.platform !== 'win32')('a declared outage under CP-106 recovery stays servable while providerForSpace withholds the provider', () => {
+    const r = root(), t = tool(); registerSpaceContext([t], { embeddingMode: 'gpu', runtimeRoot: r, realmShared: true });
+    const dir = spaceRuntimeDirectory(r, QWEN3_8B_SPACE); mkdirSync(dir, { recursive: true });
+    const now = Date.now();
+    writeGenerations(dir, { ...initialGenerations(), generationsOpened: 4 });
+    // Four out-of-memory incidents, one per generation: the realm needs attention and its next attempt is minutes away.
+    let rec = null as Parameters<typeof advanceGpuRecovery>[0];
+    for (let k = 0; k < 4; k++) rec = advanceGpuRecovery(rec, now, machineBootEpochMs(now), { generationsOpened: k + 1 });
+    writeGpuRecovery(dir, rec!);
+    spaceAvailabilityHooks(QWEN3_8B_SPACE.spaceId).enterUnavailable('broker_unavailable', 1, 1);
+    expect(providerForSpace(t, QWEN3_8B_SPACE.spaceId)).toEqual({ provider: null, reason: 'gpu_needs_attention' });
+    expect(spaceServableHere(t, QWEN3_8B_SPACE.spaceId)).toEqual(served);
+  });
+  test.skipIf(process.platform !== 'win32')('a declared outage whose realm recorded a capacity refusal is unservable (confusable with the outage above)', () => {
+    const r = root(), t = tool(); registerSpaceContext([t], { embeddingMode: 'gpu', runtimeRoot: r, realmShared: true });
+    const dir = spaceRuntimeDirectory(r, QWEN3_8B_SPACE); mkdirSync(dir, { recursive: true });
+    spaceAvailabilityHooks(QWEN3_8B_SPACE.spaceId).enterUnavailable('broker_unavailable', 1, 1);
+    expect(spaceServableHere(t, QWEN3_8B_SPACE.spaceId)).toEqual(served);
+    writeSpaceRefusal(dir, { kind: 'insufficient_gpu_memory', cause: 'none', totalMiB: 12282, needMiB: 10456 }, Date.now());
+    expect(spaceServableHere(t, QWEN3_8B_SPACE.spaceId)).toEqual({ servable: false, reason: 'insufficient_gpu_memory' });
   });
 });

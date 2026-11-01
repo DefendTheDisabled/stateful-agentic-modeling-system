@@ -70,6 +70,7 @@
 import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { appendGpuIncident, makeGpuIncident, type GpuIncidentExit, type GpuIncidentStep } from './gpu-incidents.js';
+import { writeSpaceRefusal, type SpaceRefusal } from './space-refusal.js';
 
 import type { BrokerChannelAdapter, BrokerRestrictedEndpoint } from './adapter.js';
 import {
@@ -235,6 +236,11 @@ export interface WorkerHost {
    * durable record gates.
    */
   blockGpuProfile(): void;
+  /**
+   * CP-stm-108 2.2.5: the last start's setup or capacity refusal, or null. Optional because
+   * only the engine host can report one; an ONNX host's start failures stay CP-106 incidents.
+   */
+  setupRefusal?(): SpaceRefusal | null;
   dispatch(params: {
     readonly texts: readonly string[];
     readonly kind: RequestKind;
@@ -530,6 +536,8 @@ export interface SupervisorConfig {
 
 export interface SupervisorDependencies {
   readonly gpuIncident?: (exitClass: GpuIncidentExit, step: GpuIncidentStep) => void;
+  /** CP-stm-108 2.2.5: record a setup or capacity refusal BEFORE the unavailable condition is published. */
+  readonly setupRefused?: (refusal: SpaceRefusal) => void;
   readonly channel: BrokerChannelAdapter;
   readonly worker: WorkerHost;
   readonly nowMs: () => number;
@@ -588,7 +596,9 @@ export type StartRefusal =
 export type UnavailableCondition =
   | 'gpu_posture'
   | 'worker_death_unverified'
-  | 'failure_bound_reached';
+  | 'failure_bound_reached'
+  /** CP-stm-108 2.2.5: setup or capacity refusal; exit with a clean marker, no incident. */
+  | 'setup_refused';
 
 /* ------------------------------------------------------------------------- */
 /* Per-connection state                                                       */
@@ -1604,6 +1614,8 @@ export class Supervisor {
         // always throws — the alternative, trusting a classified throw, is an unbounded retry
         // the moment a host does not classify.
         this.emit('worker_start_failed', null);
+        // CP-stm-108 2.2.5: a setup or capacity refusal ends the loop without an incident.
+        if (this.refuseSetupIfReported()) return;
         const loadsExhausted = this.isGpu() && this.gpuLoadAttempts >= bound + 1;
         this.noteGpuFailure('start_failed', attempt === bound || loadsExhausted ? 'service_failed' : 'retried');
         if (loadsExhausted) break;
@@ -1695,8 +1707,29 @@ export class Supervisor {
     this.terminalResolve?.();
     this.terminalResolve = null;
   }
+  /**
+   * CP-stm-108 2.2.5: setup refusals (`model_setup_refused`) and capacity (`insufficient_gpu_memory`)
+   * are **not** GPU incidents. Record the refusal for this realm's clients, fence every later
+   * start, publish the unavailable condition and exit. No incident line, no `gpu_context_lost`
+   * marker, so CP-106's recovery count and schedule are untouched. True when the last start's
+   * failure was such a refusal.
+   */
+  private refuseSetupIfReported(): boolean {
+    const refusal = this.deps.worker.setupRefusal?.() ?? null;
+    if (refusal === null) return false;
+    if (this.setupRefused) return true;
+    this.setupRefused = true;
+    this.deps.worker.blockGpuProfile();
+    try { this.deps.setupRefused?.(refusal); } catch { /* the record is advisory; exiting still stops the loop */ }
+    this.publishUnavailable('setup_refused');
+    this.terminalResolve?.();
+    this.terminalResolve = null;
+    return true;
+  }
+  private setupRefused = false;
   private async ensureWorkerStarted(): Promise<void> {
     if (this.serviceFailed) throw new Error('GPU service failed');
+    if (this.setupRefused) throw new Error('setup refused');
     if (this.isGpu()) {
       const limit = (this.config.replacementBound ?? WORKER_REPLACEMENT_BOUND) + 1;
       if (this.gpuLoadAttempts >= limit) throw new Error('GPU load bound reached');
@@ -1709,6 +1742,7 @@ export class Supervisor {
     if (this.serviceFailed) throw new Error('GPU service failed');
     try { await this.ensureWorkerStarted(); }
     catch (error) {
+      if (this.refuseSetupIfReported()) throw error;
       if (this.isGpu()) {
         this.noteGpuFailure('start_failed', 'service_failed');
         this.failGpuService();
@@ -2860,6 +2894,9 @@ export async function runSupervisor(
       // back from, so a direct reference would be a use-before-assignment.
       connectionsChanged: () => { flushDiagnosticsOnCounts(); },
       gpuIncident: recordGpuFailure,
+      // CP-stm-108 2.2.5: written before the condition is published, so a client that sees the
+      // realm unavailable can already read why.
+      setupRefused: (refusal) => { writeSpaceRefusal(args.runtimeDirectory, refusal, nowMs()); },
     },
   );
 
