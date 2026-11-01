@@ -7,7 +7,9 @@
  *
  * Retry rule (2.2.5): only a model file change, a plugin restart or a user act retries. A
  * client honours the record only when it was written during the client's own process lifetime
- * and no model file has changed since, so a restart or a replaced file retries once.
+ * and, for a setup refusal, no watched model file (the 57 pinned files and the receipt) has
+ * changed since; so a restart or a replaced file retries once. A capacity refusal holds until a
+ * restart: the card's total memory cannot change within a process.
  */
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -61,11 +63,23 @@ export const PROCESS_STARTED_AT_MS = Math.floor(performance.timeOrigin);
  * Does the record bind a client in this process? Only a refusal written since this process
  * started, with no model file modified after it.
  */
+/**
+ * Whether any file changed after `sinceMs`: its modified time or its change time is later. The change time is what
+ * catches a copy that keeps the source's modified time (Explorer, robocopy /COPY:DAT): creating a file or setting its
+ * times sets it to now. A missing file is no signal; the artifact check refuses it. Stops at the first changed file.
+ */
+export function watchedFileChangedSince(files: readonly string[], sinceMs: number): boolean {
+  for (const file of files) {
+    try { const s = statSync(file); if (Math.max(s.mtimeMs, s.ctimeMs) > sinceMs) return true; } catch { /* missing */ }
+  }
+  return false;
+}
+
+/** The record that binds this process, or null. A setup refusal stops binding once a watched model file changes after
+ * it; a capacity refusal binds for the whole process (the card's total memory cannot change), so only a restart retries. */
 export function refusalBinds(record: SpaceRefusalRecord | null, modelFiles: readonly string[],
   processStartedAtMs: number = PROCESS_STARTED_AT_MS): SpaceRefusalRecord | null {
   if (record === null || record.atMs < processStartedAtMs) return null;
-  for (const file of modelFiles) {
-    try { if (statSync(file).mtimeMs > record.atMs) return null; } catch { /* a missing file is the artifact check's to refuse */ }
-  }
+  if (record.kind === 'model_setup_refused' && watchedFileChangedSince(modelFiles, record.atMs)) return null;
   return record;
 }

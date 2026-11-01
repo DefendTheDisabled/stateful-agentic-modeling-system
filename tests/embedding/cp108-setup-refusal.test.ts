@@ -2,18 +2,20 @@
  * Model-free. Each arm carries its confusable control through the same path with the opposite result.
  */
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, utimesSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { GpuStderrClassifier, appendGpuIncident, makeGpuIncident, parseGpuIncident, parseLlamaFailureLine, readGpuIncidents }
+import { mkdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { GpuStderrClassifier, appendGpuIncident, makeGpuIncident, parseGpuIncident, parseLlamaFailureLine, readGpuIncidents, summarizeGpuIncidents }
   from '../../src/embedding/broker/gpu-incidents.js';
 import { LlamaFailure } from '../../src/embedding/broker/llama-native.js';
 import { Supervisor, type WorkerHost, type SupervisorDiagnostic } from '../../src/embedding/broker/supervisor.js';
 import { SPACE_REFUSAL_FILE, readSpaceRefusal, refusalBinds, writeSpaceRefusal, type SpaceRefusal }
   from '../../src/embedding/broker/space-refusal.js';
-import { spaceRuntimeDirectory } from '../../src/embedding/broker/space-broker.js';
+import { bindingSpaceRefusal, spaceRuntimeDirectory } from '../../src/embedding/broker/space-broker.js';
+import { BrokerWorkerHost } from '../../src/embedding/broker/worker-host.js';
+import { QWEN3_8B_ARTIFACTS, modelArtifactReceiptPath } from '../../src/core/model-artifacts.js';
 import { __resetEmbeddingBrokerSlotForTests } from '../../src/embedding/broker/realm-slot.js';
-import { resetSpaceHealthForTests, spaceAvailabilityHooks, spaceHealth } from '../../src/embedding/space-health.js';
-import { providerForSpace, registerSpaceContext } from '../../src/embedding/space-query.js';
+import { resetSpaceHealthForTests, setSpaceUnservable, spaceAvailabilityHooks, spaceHealth } from '../../src/embedding/space-health.js';
+import { providerForSpace, registerSpaceContext, spaceServableHere } from '../../src/embedding/space-query.js';
 import { QWEN3_8B_SPACE } from '../../src/embedding/vector-space.js';
 import type { EmbeddingProvider } from '../../src/types.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
@@ -26,16 +28,17 @@ afterEach(() => { resetSpaceHealthForTests(); __resetEmbeddingBrokerSlotForTests
 
 describe('CP108 C19: the engine worker\'s closed failure line', () => {
   test('each kind classifies, split across feeds; the server cause reaches the incident cause', () => {
-    for (const failure of [new LlamaFailure('model_setup_refused', 'sentinel'), new LlamaFailure('insufficient_gpu_memory', 'none', { totalMiB: 12282, needMiB: 10456 }),
+    for (const failure of [new LlamaFailure('model_setup_refused', 'sentinel'), new LlamaFailure('insufficient_gpu_memory', 'none', { totalMiB: 11264, needMiB: 11676 }),
       new LlamaFailure('gpu_incident', 'gpu_out_of_memory'), new LlamaFailure('port_unavailable')]) {
       const line = failure.stderrLine(), c = new GpuStderrClassifier(), split = Math.floor(line.length / 2);
       c.feed(Buffer.from('llama worker noise\n' + line.slice(0, split))); c.feed(Buffer.from(line.slice(split)));
       expect(c.llamaFailure()?.kind).toBe(failure.kind); expect(c.llamaFailure()?.cause).toBe(failure.cause);
-      expect(c.snapshot().cause).toBe(failure.kind === 'gpu_incident' ? 'gpu_out_of_memory' : 'none');
+      // S1-02: a port exhaustion keeps CP-106's counted path but names itself in the incident cause.
+      expect(c.snapshot().cause).toBe(failure.kind === 'gpu_incident' ? 'gpu_out_of_memory' : failure.kind === 'port_unavailable' ? 'port_unavailable' : 'none');
       expect(c.retainedBytes).toBeLessThanOrEqual(256);
     }
-    expect(parseLlamaFailureLine(new LlamaFailure('insufficient_gpu_memory', 'none', { totalMiB: 12282, needMiB: 10456 }).stderrLine()))
-      .toEqual({ kind: 'insufficient_gpu_memory', cause: 'none', totalMiB: 12282, needMiB: 10456 });
+    expect(parseLlamaFailureLine(new LlamaFailure('insufficient_gpu_memory', 'none', { totalMiB: 11264, needMiB: 11676 }).stderrLine()))
+      .toEqual({ kind: 'insufficient_gpu_memory', cause: 'none', totalMiB: 11264, needMiB: 11676 });
   });
   test('confusables do not classify: unknown kind or cause, an unterminated line, the ONNX fatal line', () => {
     for (const text of ['worker: llama_failure=model_setup_refusedx cause=sentinel\n', 'worker: llama_failure=model_setup_refused cause=secret_path\n',
@@ -55,7 +58,8 @@ describe('CP108 C19: the engine worker\'s closed failure line', () => {
   });
 });
 
-const REFUSAL: SpaceRefusal = { kind: 'insufficient_gpu_memory', cause: 'none', totalMiB: 12282, needMiB: 10456 };
+const REFUSAL: SpaceRefusal = { kind: 'insufficient_gpu_memory', cause: 'none', totalMiB: 11264, needMiB: 11676 };
+const SETUP: SpaceRefusal = { kind: 'model_setup_refused', cause: 'sentinel', totalMiB: null, needMiB: null };
 function rig(refusal: SpaceRefusal | null) {
   let fire = () => {}, failNext = true;
   const order: string[] = [], starts: string[] = [], incidents: string[] = [], recorded: SpaceRefusal[] = [];
@@ -109,17 +113,34 @@ describe('CP108 2.2.5: the refusal record and its retry rule', () => {
     expect(readSpaceRefusal(dir)).toBeNull();
     expect(readSpaceRefusal(directory('absent'))).toBeNull();
   });
-  test('binds only within this process\'s life and while no model file changed after it', () => {
-    const dir = directory('binds'), model = join(dir, 'model.gguf'); writeFileSync(model, 'x');
-    const at = Date.now(); utimesSync(model, new Date(at - 60_000), new Date(at - 60_000));
-    writeSpaceRefusal(dir, REFUSAL, at);
-    const record = readSpaceRefusal(dir);
-    expect(refusalBinds(record, [model], at - 1)?.kind).toBe('insufficient_gpu_memory');
+  test('a setup refusal binds within this process\'s life while no watched file changed after it; a capacity refusal ignores file changes', async () => {
+    const dir = directory('binds'), model = join(dir, 'model.gguf'), dll = join(dir, 'ggml-cuda.dll');
+    const old = new Date(Date.now() - 60_000);
+    for (const f of [model, dll]) { writeFileSync(f, 'x'); utimesSync(f, old, old); }
+    await sleep();
+    const at = Date.now();
+    writeSpaceRefusal(dir, SETUP, at); const setup = readSpaceRefusal(dir);
+    expect(refusalBinds(setup, [model, dll], at - 1)?.kind).toBe('model_setup_refused');
     // A plugin restart after the refusal retries once.
-    expect(refusalBinds(record, [model], at + 1)).toBeNull();
-    // A replaced model file retries.
+    expect(refusalBinds(setup, [model, dll], at + 1)).toBeNull();
+    // A replaced model file with a later modified time retries.
     utimesSync(model, new Date(at + 5_000), new Date(at + 5_000));
-    expect(refusalBinds(record, [model], at - 1)).toBeNull();
+    expect(refusalBinds(setup, [model, dll], at - 1)).toBeNull();
+    utimesSync(model, old, old);
+    // A bundle file re-copied keeping its old modified time (Explorer, robocopy /COPY:DAT) retries by its change time.
+    const binds = (files: string[]) => refusalBinds(setup, files, at - 1);
+    expect(binds([dll])?.kind).toBe('model_setup_refused');   // untouched since the refusal
+    expect(binds([model])).toBeNull();                         // its times were set back, but its change time is later
+    const dir2 = directory('binds2'), kept = join(dir2, 'llama.dll'); writeFileSync(kept, 'x'); utimesSync(kept, old, old);
+    await sleep(); const at2 = Date.now(); writeSpaceRefusal(dir2, SETUP, at2); const setup2 = readSpaceRefusal(dir2);
+    expect(refusalBinds(setup2, [kept], at2 - 1)?.kind).toBe('model_setup_refused');   // ... control: untouched since
+    rmSync(kept); writeFileSync(kept, 'x'); utimesSync(kept, old, old);
+    expect(statSync(kept).mtimeMs).toBeLessThan(at2);
+    expect(refusalBinds(setup2, [kept], at2 - 1)).toBeNull();
+    // Capacity: the card's total cannot change within a process; a replaced file does not retry it, a restart does.
+    writeSpaceRefusal(dir2, REFUSAL, at2 + 10); const capacity = readSpaceRefusal(dir2);
+    expect(refusalBinds(capacity, [kept, model], at2 - 1)?.kind).toBe('insufficient_gpu_memory');
+    expect(refusalBinds(capacity, [kept, model], at2 + 11)).toBeNull();
   });
   test.skipIf(process.platform !== 'win32')('a declared 8B outage that was a refusal reports the refusal and stops attempts; control without a record admits the due attempt', () => {
     const tool = () => ({ embeddingMode: 'gpu', modelId: 'n', dimensions: 768 } as unknown as EmbeddingProvider);
@@ -133,6 +154,98 @@ describe('CP108 2.2.5: the refusal record and its retry rule', () => {
     writeSpaceRefusal(dir, REFUSAL, Date.now());
     expect(providerForSpace(t, QWEN3_8B_SPACE.spaceId)).toEqual({ provider: null, reason: 'insufficient_gpu_memory' });
     expect(spaceHealth(QWEN3_8B_SPACE.spaceId)).toEqual({ state: 'unservable', reason: 'insufficient_gpu_memory',
-      refusal: { cause: 'none', totalMiB: 12282, needMiB: 10456 } });
+      refusal: { cause: 'none', totalMiB: 11264, needMiB: 11676 } });
+  });
+});
+
+const tool = () => ({ embeddingMode: 'gpu', modelId: 'n', dimensions: 768 } as unknown as EmbeddingProvider);
+/** A synthetic models root with every watched file (the 57 pinned artifacts and the receipt), times an hour old. */
+async function watchedRoot(name: string) {
+  const base = directory(name), modelsRoot = join(base, 'models'), runtimeRoot = join(base, 'R');
+  const files = [...QWEN3_8B_ARTIFACTS.map(a => join(modelsRoot, a.path)), modelArtifactReceiptPath(modelsRoot)];
+  const old = new Date(Date.now() - 3_600_000);
+  for (const f of files) { mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, 'synthetic'); utimesSync(f, old, old); }
+  await sleep();
+  const t = tool(), options = { embeddingMode: 'gpu' as const, runtimeRoot, modelsRoot, realmShared: true };
+  registerSpaceContext([t], options);
+  const dir = spaceRuntimeDirectory(runtimeRoot, QWEN3_8B_SPACE); mkdirSync(dir, { recursive: true });
+  /** Re-copy a file keeping its old modified time, as Explorer or robocopy /COPY:DAT does. */
+  const recopy = (file: string) => { rmSync(file); writeFileSync(file, 'synthetic'); utimesSync(file, old, old); };
+  return { t, options, dir, files, recopy };
+}
+const ID = QWEN3_8B_SPACE.spaceId;
+
+describe('CP108 S1-01: a latched setup refusal is retried after a watched file changes, without a restart', () => {
+  test.skipIf(process.platform !== 'win32')('latched cell -> a bundle file re-copied -> the next call is admitted; unchanged files keep refusing; a fresh refusal latches again', async () => {
+    const w = await watchedRoot('lift');
+    expect(providerForSpace(w.t, ID).provider).not.toBeNull();            // cold control: lazy composition is admitted
+    const at = Date.now(); writeSpaceRefusal(w.dir, SETUP, at);
+    spaceAvailabilityHooks(ID).enterUnavailable('broker_unavailable', 1, 1);
+    expect(providerForSpace(w.t, ID)).toEqual({ provider: null, reason: 'model_setup_refused' });
+    expect(spaceHealth(ID)).toMatchObject({ state: 'unservable', reason: 'model_setup_refused', refusedAtMs: at });
+    // Unchanged files: every call refuses; nothing composes anew or starts.
+    for (let i = 0; i < 3; i++) expect(providerForSpace(w.t, ID)).toEqual({ provider: null, reason: 'model_setup_refused' });
+    expect(spaceServableHere(w.t, ID)).toEqual({ servable: false, reason: 'model_setup_refused' });
+    // The user re-copies the bundle: one DLL, its modified time still an hour old.
+    await sleep();
+    const dll = w.files.find(f => f.toLowerCase().endsWith('.dll'))!; w.recopy(dll);
+    expect(statSync(dll).mtimeMs).toBeLessThan(at);
+    const admitted = providerForSpace(w.t, ID);
+    expect(admitted.provider).not.toBeNull(); expect(spaceHealth(ID).state).toBe('starting');
+    expect(spaceServableHere(w.t, ID)).toEqual({ servable: true });
+    expect(bindingSpaceRefusal(QWEN3_8B_SPACE, w.options)).toBeNull();   // establishment's own record check agrees
+    // The retry fails the same way: its new record latches again, and unchanged files keep it.
+    await sleep(); const at2 = Date.now(); writeSpaceRefusal(w.dir, SETUP, at2);
+    spaceAvailabilityHooks(ID).enterUnavailable('broker_unavailable', 2, 2);
+    for (let i = 0; i < 3; i++) expect(providerForSpace(w.t, ID)).toEqual({ provider: null, reason: 'model_setup_refused' });
+    expect(spaceHealth(ID)).toMatchObject({ state: 'unservable', refusedAtMs: at2 });
+  });
+  test.skipIf(process.platform !== 'win32')('the GGUF and the receipt are watched too; the host artifact refusal (no record) lifts the same way', async () => {
+    const w = await watchedRoot('lift-artifact');
+    for (const pick of [(f: string) => f.toLowerCase().endsWith('.gguf'), (f: string) => f === w.files.at(-1)]) {
+      const at = Date.now(); setSpaceUnservable(ID, 'model_setup_refused', { cause: 'artifact', totalMiB: null, needMiB: null }, at);
+      expect(providerForSpace(w.t, ID)).toEqual({ provider: null, reason: 'model_setup_refused' });
+      await sleep(); w.recopy(w.files.find(pick)!);
+      expect(providerForSpace(w.t, ID).provider).not.toBeNull();
+    }
+  });
+  test.skipIf(process.platform !== 'win32')('control: a capacity refusal holds for the process even when model files change; a setup refusal without a time is not lifted', async () => {
+    const w = await watchedRoot('capacity');
+    const at = Date.now(); writeSpaceRefusal(w.dir, REFUSAL, at);
+    spaceAvailabilityHooks(ID).enterUnavailable('broker_unavailable', 1, 1);
+    expect(providerForSpace(w.t, ID)).toEqual({ provider: null, reason: 'insufficient_gpu_memory' });
+    await sleep(); for (const f of w.files) w.recopy(f);
+    expect(providerForSpace(w.t, ID)).toEqual({ provider: null, reason: 'insufficient_gpu_memory' });
+    expect(spaceServableHere(w.t, ID)).toEqual({ servable: false, reason: 'insufficient_gpu_memory' });
+    expect(bindingSpaceRefusal(QWEN3_8B_SPACE, w.options)?.kind).toBe('insufficient_gpu_memory');
+    setSpaceUnservable(ID, 'model_setup_refused', { cause: 'sentinel', totalMiB: null, needMiB: null });
+    await sleep(); w.recopy(w.files[0]!);
+    expect(providerForSpace(w.t, ID)).toEqual({ provider: null, reason: 'model_setup_refused' });
+  });
+});
+
+describe('CP108 S1-02: a port exhaustion stays on CP-106\'s counted path and names itself in the incident', () => {
+  test('host facts carry port_unavailable into the incident log; setup refusal is not taken; OOM control keeps its cause', () => {
+    const dir = directory('port-incident'), at = Date.now();
+    const facts = (failure: LlamaFailure) => {
+      const classifier = new GpuStderrClassifier(); classifier.feed(Buffer.from(failure.stderrLine()));
+      const receiver = { effectiveProvider: 'llamacpp-cuda', lastIncident: { workerGeneration: 'c'.repeat(32), retiring: false,
+        readyAtMs: null, requestsServed: 0, inFlight: null, exitCode: 73, stderr: { classifier } } };
+      return { facts: BrokerWorkerHost.prototype.gpuFailureFacts.call(receiver as never)!,
+        refusal: BrokerWorkerHost.prototype.setupRefusal.call(receiver as never) };
+    };
+    const port = facts(new LlamaFailure('port_unavailable')), oom = facts(new LlamaFailure('gpu_incident', 'gpu_out_of_memory'));
+    expect(port.refusal).toBeNull(); expect(port.facts.cause).toBe('port_unavailable');
+    expect(oom.refusal).toBeNull(); expect(oom.facts.cause).toBe('gpu_out_of_memory');
+    for (const f of [port.facts, oom.facts]) {
+      expect(appendGpuIncident(dir, makeGpuIncident(f, { at, bootEpochMs: at - 1_000, generationsOpened: 1, exitClass: 'start_failed', step: 'service_failed' }))).toBe(true);
+    }
+    expect(readGpuIncidents(dir).incidents.map(i => i.cause)).toEqual(['port_unavailable', 'gpu_out_of_memory']);
+    expect(summarizeGpuIncidents(dir).lastFailure?.cause).toBe('gpu_out_of_memory');
+  });
+  test('the supervisor counts it as CP-106 does (owner decision: no separate path)', async () => {
+    const r = rig(null);
+    await expect(r.supervisor.startInitialWorker()).rejects.toThrow();
+    expect(r.incidents).toEqual(['start_failed/service_failed']); expect(r.supervisor.durableExitClass()).toBe('gpu_context_lost');
   });
 });

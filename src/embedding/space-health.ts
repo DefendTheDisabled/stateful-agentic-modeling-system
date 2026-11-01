@@ -16,6 +16,9 @@ export interface SpaceHealthSnapshot {
   readonly detail?: UnavailableDetail;
   /** Unservable only: the refusal's closed cause and, for capacity, the compared figures (2.14 renders them). */
   readonly refusal?: Pick<SpaceRefusal, 'cause' | 'totalMiB' | 'needMiB'>;
+  /** Unservable setup refusals only: when the refusal was recorded. A watched model file changed after it lifts the
+   * refusal for this process (2.2.5); capacity refusals carry none and hold until a restart. */
+  readonly refusedAtMs?: number;
 }
 interface Cell {
   snapshot: SpaceHealthSnapshot;
@@ -41,10 +44,19 @@ export function spaceHealth(spaceId: string): SpaceHealthSnapshot { return cell(
 export function subscribeSpaceHealth(spaceId: string, listener: () => void): () => void {
   const c = cell(spaceId); c.listeners.add(listener); return () => { c.listeners.delete(listener); };
 }
-/** Setup refusal or capacity: sticky for this plugin process (2.2.5: retried on file change, restart or user action). */
+/** Setup refusal or capacity (2.2.5). A setup refusal given `refusedAtMs` is lifted when a watched model file changes
+ * after it (spaceGate); otherwise, and always for capacity, it holds for this plugin process until a restart. */
 export function setSpaceUnservable(spaceId: string, reason: MeaningSkipReason,
-  refusal?: Pick<SpaceRefusal, 'cause' | 'totalMiB' | 'needMiB'>): void {
-  const c = cell(spaceId); c.episode = null; c.snapshot = { state: 'unservable', reason, ...(refusal ? { refusal } : {}) }; notify(c);
+  refusal?: Pick<SpaceRefusal, 'cause' | 'totalMiB' | 'needMiB'>, refusedAtMs?: number): void {
+  const c = cell(spaceId); c.episode = null;
+  c.snapshot = { state: 'unservable', reason, ...(refusal ? { refusal } : {}),
+    ...(reason === 'model_setup_refused' && refusedAtMs !== undefined ? { refusedAtMs } : {}) };
+  notify(c);
+}
+/** A changed model file lifted a setup refusal: the next call composes and starts as on a cold start. */
+export function liftSpaceRefusal(spaceId: string): void {
+  const c = cell(spaceId);
+  if (c.snapshot.state === 'unservable') { c.snapshot = { state: 'starting' }; notify(c); }
 }
 /** A real vector from the space. Clears nothing an availability episode owns (its token does that). */
 export function markSpaceProduced(spaceId: string): void {
