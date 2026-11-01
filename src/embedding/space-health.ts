@@ -16,9 +16,10 @@ export interface SpaceHealthSnapshot {
   readonly detail?: UnavailableDetail;
   /** Unservable only: the refusal's closed cause and, for capacity, the compared figures (2.14 renders them). */
   readonly refusal?: Pick<SpaceRefusal, 'cause' | 'totalMiB' | 'needMiB'>;
-  /** Unservable setup refusals only: when the refusal was recorded. A watched model file changed after it lifts the
-   * refusal for this process (2.2.5); capacity refusals carry none and hold until a restart. */
+  /** Unservable setup refusals only: diagnostic time, not a file-change clock. */
   readonly refusedAtMs?: number;
+  /** Metadata captured at refusal; only a different observation lifts it. Capacity carries none. */
+  readonly refusedFilesFingerprint?: string;
 }
 interface Cell {
   snapshot: SpaceHealthSnapshot;
@@ -44,13 +45,15 @@ export function spaceHealth(spaceId: string): SpaceHealthSnapshot { return cell(
 export function subscribeSpaceHealth(spaceId: string, listener: () => void): () => void {
   const c = cell(spaceId); c.listeners.add(listener); return () => { c.listeners.delete(listener); };
 }
-/** Setup refusal or capacity (2.2.5). A setup refusal given `refusedAtMs` is lifted when a watched model file changes
- * after it (spaceGate); otherwise, and always for capacity, it holds for this plugin process until a restart. */
+/** A setup refusal with captured file metadata can lift on a changed observation (spaceGate), never on clock order.
+ * Without an observation, and always for capacity, it holds until a restart. */
 export function setSpaceUnservable(spaceId: string, reason: MeaningSkipReason,
-  refusal?: Pick<SpaceRefusal, 'cause' | 'totalMiB' | 'needMiB'>, refusedAtMs?: number): void {
+  refusal?: Pick<SpaceRefusal, 'cause' | 'totalMiB' | 'needMiB'>,
+  setup?: { readonly atMs: number; readonly filesFingerprint: string }): void {
   const c = cell(spaceId); c.episode = null;
   c.snapshot = { state: 'unservable', reason, ...(refusal ? { refusal } : {}),
-    ...(reason === 'model_setup_refused' && refusedAtMs !== undefined ? { refusedAtMs } : {}) };
+    ...(reason === 'model_setup_refused' && setup !== undefined
+      ? { refusedAtMs: setup.atMs, refusedFilesFingerprint: setup.filesFingerprint } : {}) };
   notify(c);
 }
 /** A changed model file lifted a setup refusal: the next call composes and starts as on a cold start. */
