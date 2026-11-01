@@ -200,6 +200,39 @@ export function consumerOfTable(table: string): VectorConsumer | null {
   for (const consumer of VECTOR_CONSUMERS) if (LEGACY_CONSUMER_TABLES[consumer] === table) return consumer;
   return spaceFamilySetForTable(table)?.consumer ?? null;
 }
+/** The consumer's per-space lead tables physically present here, whatever their role (active, target, parked, retained). */
+export function presentSpaceFamilyLeads(db: Database, consumer: VectorConsumer): string[] {
+  return sets.filter(set => set.consumer === consumer && tableExists(db, set.lead)).map(set => set.lead);
+}
+const VEC_MODULE_MISSING = /no such module|no such table|vtable constructor/i;
+/**
+ * A deleted source row's vectors leave every per-space family of its consumer with it: the physical vector, its
+ * provenance and its claim, as the legacy deletion paths already do for nomic (files/indexer.ts, session
+ * deleteSessionIndexRow). The delete triggers remove provenance and claims on their own; the physical vec0 row needs
+ * this, or it stays as an orphan that is never eligible but costs disk and scans. Returns the vectors removed and
+ * whether a physical deletion had to wait for a connection with sqlite-vec.
+ */
+export function removeSpaceFamilyVectors(db: Database, consumer: VectorConsumer, ids: readonly number[]): { removed: number; pending: boolean } {
+  let removed = 0, pending = false;
+  if (!ids.length) return { removed, pending };
+  for (const lead of presentSpaceFamilyLeads(db, consumer)) {
+    for (const id of ids) {
+      try { removed += db.query(`DELETE FROM ${lead} WHERE rowid=?`).run(id).changes; }
+      catch (error) { if (!VEC_MODULE_MISSING.test(String(error))) throw error; pending = true; }
+      db.query('DELETE FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').run(lead, id);
+      db.query('DELETE FROM vector_family_work WHERE vec_table=? AND vec_rowid=?').run(lead, id);
+    }
+  }
+  return { removed, pending };
+}
+/** Physical vectors in the consumer's per-space families whose source row no longer exists (CP-111's file cleanup). */
+export function spaceFamilyOrphans(db: Database, consumer: VectorConsumer, sourceIds: string): Map<string, number[]> {
+  const out = new Map<string, number[]>();
+  for (const lead of presentSpaceFamilyLeads(db, consumer)) {
+    out.set(lead, db.query<{ id: number }, []>(`SELECT rowid AS id FROM ${lead} WHERE rowid NOT IN (${sourceIds})`).all().map(row => row.id));
+  }
+  return out;
+}
 
 /** DDL for the set's physical tables. vec0 needs sqlite-vec on the connection. */
 export function spaceFamilySetDdl(set: SpaceFamilySet): string[] {

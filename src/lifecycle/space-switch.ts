@@ -180,10 +180,11 @@ function dropFamily(db: Database, family: ConsumerFamily): void {
   if (tableExists(db, 'vector_attribution')) db.query('DELETE FROM vector_attribution WHERE vec_table=?').run(family.table);
 }
 
-/** A re-made nomic family starts with every source row pending. The per-space families' pending triggers would read
- * that bulk status reset as a text change and discard their current vectors, so they are suppressed for this one
- * statement; DDL in a write transaction is atomic, so no other connection sees them missing. */
-function markLegacySourcesPending(db: Database, consumer: VectorConsumer): void {
+/** A re-made nomic family starts with every source row pending (and a backup copy whose nomic state vectors were
+ * stripped marks its state rows pending). The per-space families' pending triggers would read that bulk status reset as
+ * a text change and discard their current vectors, so they are suppressed for this one statement; DDL in a write
+ * transaction is atomic, so no other connection sees them missing. Call inside a write transaction. */
+export function markLegacySourcesPending(db: Database, consumer: VectorConsumer): void {
   const sets = spaceFamilySets().filter(set => set.consumer === consumer && tableExists(db, set.lead));
   for (const set of sets) db.exec(`DROP TRIGGER IF EXISTS vp_${set.lead}_status`);
   db.exec(`UPDATE ${LEGACY_SOURCE[consumer]} SET embedding_status='pending' WHERE embedding_status<>'pending'`);
