@@ -36,6 +36,11 @@ function contexts(): WeakMap<object, SpaceBrokerOptions> {
 export function registerSpaceContext(providers: readonly object[], options: SpaceBrokerOptions): void {
   for (const provider of providers) contexts().set(provider, options);
 }
+const UNSHARED = Symbol.for('dtd.sams.embedding-space-unshared-compositions');
+function unsharedCompositions(): WeakMap<SpaceBrokerOptions, Extract<ReturnType<typeof composeSpaceBroker>, { ok: true }>> {
+  if (!realm[UNSHARED]) realm[UNSHARED] = new WeakMap();
+  return realm[UNSHARED] as WeakMap<SpaceBrokerOptions, Extract<ReturnType<typeof composeSpaceBroker>, { ok: true }>>;
+}
 
 const NOMIC_CPU_LABEL = labelFor('cpu/q8')!;
 
@@ -116,7 +121,12 @@ export function spaceProviders(provider: EmbeddingProvider, spaceId: string, now
     if (!gate.due) return { foreground: null, background: null, reason: gate.reason };
     attempt = true;
   }
-  const composed = composeSpaceBroker(QWEN3_8B_SPACE, options);
+  // An unshared context (tests, explicit overrides) composes ONCE: a second client in this process would meet the
+  // supervisor's one-connection-per-plugin-process rule (§5, honest-duplicate refusal) and get all-null results.
+  // Shared contexts (production) already reuse the realm slot.
+  const composed = options.realmShared ? composeSpaceBroker(QWEN3_8B_SPACE, options)
+    : unsharedCompositions().get(options) ?? composeSpaceBroker(QWEN3_8B_SPACE, options);
+  if (composed.ok && !options.realmShared) unsharedCompositions().set(options, composed);
   if (!composed.ok) {
     return { foreground: null, background: null,
       reason: composed.reason === 'realm_composition_conflict' ? 'space_unavailable_here' : composed.reason };

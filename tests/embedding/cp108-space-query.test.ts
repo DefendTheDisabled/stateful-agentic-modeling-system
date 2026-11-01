@@ -173,6 +173,21 @@ describe('CP108 spaceServableHere: sticky conditions park, transient ones do not
     expect(slot.kind === 'compatible' && slot.slot.options.idleShutdownMs).toBe(1_800_000);
     expect(LLAMA_START_WAIT_MS).toBe(180_000);
   });
+  test.skipIf(process.platform !== 'win32')('an unshared context composes once (one client per process, as the supervisor admits); a new context composes anew', () => {
+    // Two clients in one process would meet the supervisor's one-connection-per-plugin-process rule
+    // (§5, honest-duplicate refusal): the second's calls end all-null. Shared contexts reuse the realm slot.
+    const r = root(), t = tool(); registerSpaceContext([t], { embeddingMode: 'gpu', runtimeRoot: r, realmShared: false });
+    const first = spaceProviders(t, QWEN3_8B_SPACE.spaceId), second = spaceProviders(t, QWEN3_8B_SPACE.spaceId);
+    expect(first.foreground).not.toBeNull();
+    expect(second.foreground).toBe(first.foreground); expect(second.background).toBe(first.background);
+    expect(providerForSpace(t, QWEN3_8B_SPACE.spaceId).provider).toBe(first.foreground);
+    // No slot was installed for the unshared context.
+    expect(lookupSpaceBrokerSlot(QWEN3_8B_SPACE.spaceId, PROTOCOL_VERSION, spaceRuntimeDirectory(r, QWEN3_8B_SPACE),
+      buildLlamaComparedCore(1)).kind).toBe('empty');
+    // Confusable: a separately registered context is a separate composition.
+    const t2 = tool(); registerSpaceContext([t2], { embeddingMode: 'gpu', runtimeRoot: r, realmShared: false });
+    expect(spaceProviders(t2, QWEN3_8B_SPACE.spaceId).foreground).not.toBe(first.foreground);
+  });
   test('the static precondition refuses other platforms (the engine build is Windows x64 only)', () => {
     expect(spaceBrokerPrecondition(QWEN3_8B_SPACE, { embeddingMode: 'gpu' }, { os: 'win32', arch: 'x64' })).toBeNull();
     expect(spaceBrokerPrecondition(QWEN3_8B_SPACE, { embeddingMode: 'gpu' }, { os: 'linux', arch: 'x64' })).toBe('space_unavailable_here');
