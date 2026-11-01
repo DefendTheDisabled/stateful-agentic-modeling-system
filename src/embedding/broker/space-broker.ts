@@ -67,6 +67,10 @@ export interface SpaceBrokerOptions {
   readonly idleShutdownMs?: number;
   /** Test seam: the realm root R. Production derives it exactly as nomic does. */
   readonly runtimeRoot?: string;
+  /** Test seams (§8.11 native arms): identity-registering supervisor and fault-injecting worker entries.
+   * Production uses supervisor-main.ts and worker-llama.ts. */
+  readonly supervisorEntry?: string;
+  readonly workerEntry?: string;
 }
 
 function spaceModelFiles(modelsRoot: string, receiptPath: string): readonly string[] {
@@ -125,9 +129,9 @@ export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptio
   const receiptPath = options.artifactReceiptPath ?? modelArtifactReceiptPath(modelsRoot);
   const modelFiles = spaceModelFiles(modelsRoot, receiptPath);
   const autoStart: AutoStartConfig = {
-    supervisorEntry: join(import.meta.dir, 'supervisor-main.ts'),
+    supervisorEntry: options.supervisorEntry ?? join(import.meta.dir, 'supervisor-main.ts'),
     // Worker entry by binding (C7): the engine worker, not the ONNX worker.
-    workerEntry: join(import.meta.dir, 'worker-llama.ts'),
+    workerEntry: options.workerEntry ?? join(import.meta.dir, 'worker-llama.ts'),
     cacheRoot: modelsRoot,
     buildIdentity: `sams-${profile.model}-${profile.engineBuild}-root1`,
     executionProvider: 'llamacpp-cuda',

@@ -2846,8 +2846,12 @@ export async function runSupervisor(
   );
 
   const recordedGpuWorkers = new Set<string>();
+  // CP-stm-108 2.2.5: a setup or capacity refusal is not a GPU incident. Once this supervisor has
+  // recorded one it is terminal, and its refused worker's non-clean exit must not be logged at
+  // retirement as a crash (native offload arm, 2026-10-31).
+  let setupRefusalRecorded = false;
   const recordGpuFailure = (exitClass: GpuIncidentExit, step: GpuIncidentStep): void => {
-    if (!writer || retiredWriter) return;
+    if (!writer || retiredWriter || setupRefusalRecorded) return;
     const facts = host.gpuFailureFacts();
     if (!facts || (facts.workerGeneration !== null && recordedGpuWorkers.has(facts.workerGeneration))) return;
     if (facts.workerGeneration !== null) recordedGpuWorkers.add(facts.workerGeneration);
@@ -2896,7 +2900,7 @@ export async function runSupervisor(
       gpuIncident: recordGpuFailure,
       // CP-stm-108 2.2.5: written before the condition is published, so a client that sees the
       // realm unavailable can already read why.
-      setupRefused: (refusal) => { writeSpaceRefusal(args.runtimeDirectory, refusal, nowMs()); },
+      setupRefused: (refusal) => { setupRefusalRecorded = true; writeSpaceRefusal(args.runtimeDirectory, refusal, nowMs()); },
     },
   );
 

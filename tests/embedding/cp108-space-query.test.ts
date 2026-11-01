@@ -4,13 +4,13 @@
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { queryVector } from '../../src/embedding/query.js';
 import { enterUnavailable, resetEmbeddingHealthForTests } from '../../src/core/embedding-health.js';
 import { resetSpaceHealthForTests, setSpaceUnservable, spaceAvailabilityHooks, spaceHealth, tagSpaceProvider }
   from '../../src/embedding/space-health.js';
 import { providerForSpace, registerSpaceContext, spaceProviders, spaceServableHere } from '../../src/embedding/space-query.js';
-import { LLAMA_START_WAIT_MS, spaceBrokerPrecondition, spaceRuntimeDirectory } from '../../src/embedding/broker/space-broker.js';
+import { composeSpaceBroker, LLAMA_START_WAIT_MS, spaceBrokerPrecondition, spaceRuntimeDirectory } from '../../src/embedding/broker/space-broker.js';
 import { PROTOCOL_VERSION } from '../../src/embedding/broker/protocol.js';
 import { AvailabilitySeam, BrokerRealmMirror, CORE_REALM_HOOKS } from '../../src/embedding/broker/availability.js';
 import { buildLlamaComparedCore } from '../../src/embedding/broker/llama-profile.js';
@@ -187,6 +187,18 @@ describe('CP108 spaceServableHere: sticky conditions park, transient ones do not
     // Confusable: a separately registered context is a separate composition.
     const t2 = tool(); registerSpaceContext([t2], { embeddingMode: 'gpu', runtimeRoot: r, realmShared: false });
     expect(spaceProviders(t2, QWEN3_8B_SPACE.spaceId).foreground).not.toBe(first.foreground);
+  });
+  test.skipIf(process.platform !== 'win32')('production entries are supervisor-main.ts and worker-llama.ts; the native-arm seams replace them only when given', () => {
+    const r = root();
+    const entries = (options: Parameters<typeof composeSpaceBroker>[1]) => {
+      const composed = composeSpaceBroker(QWEN3_8B_SPACE, options);
+      if (!composed.ok) throw new Error(composed.reason);
+      const autoStart = (composed.composition.client as unknown as { deps: { autoStart: { supervisorEntry: string; workerEntry: string } } }).deps.autoStart;
+      return [basename(autoStart.supervisorEntry), basename(autoStart.workerEntry)];
+    };
+    expect(entries({ embeddingMode: 'gpu', runtimeRoot: r })).toEqual(['supervisor-main.ts', 'worker-llama.ts']);
+    expect(entries({ embeddingMode: 'gpu', runtimeRoot: r, supervisorEntry: join(r, 'arms-supervisor.ts'), workerEntry: join(r, 'fault-worker.ts') }))
+      .toEqual(['arms-supervisor.ts', 'fault-worker.ts']);
   });
   test('the static precondition refuses other platforms (the engine build is Windows x64 only)', () => {
     expect(spaceBrokerPrecondition(QWEN3_8B_SPACE, { embeddingMode: 'gpu' }, { os: 'win32', arch: 'x64' })).toBeNull();
