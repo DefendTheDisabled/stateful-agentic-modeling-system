@@ -364,7 +364,12 @@ function storeCall(db: Database, set: SpaceFamilySet, items: readonly Item[], ca
           () => storePieceSet(db, set, item.rowid, item.text, pieceVectors, attributions.slice(offset), mode));
       }
     }
-  })();
+    // BEGIN IMMEDIATE (owner P2): the store takes the write lock before its first read (the fence check), waiting under
+    // busy_timeout for another writer. In the deferred form the first write after that read could not wait: SQLite
+    // failed it at once with SQLITE_BUSY while another window held the write lock, or SQLITE_BUSY_SNAPSHOT once another
+    // commit had landed since the read. The transaction holds only this store: the provider call has already returned,
+    // and nothing in it awaits.
+  }).immediate();
   return { embedded, refused };
 }
 

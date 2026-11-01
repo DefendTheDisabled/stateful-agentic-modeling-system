@@ -6,11 +6,12 @@
  * resolver returns it (as the earlier providerForSpace wiring did).
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { defaultSpaceProviderResolver, drainSpaceFamilies, familyPendingCount, maintainedFamilies } from '../../src/lifecycle/space-migration.js';
 import { Database } from 'bun:sqlite';
 import { backfillFileEmbeddings } from '../../src/files/indexer.js';
+import { backfillStateEntryEmbeddings } from '../../src/lifecycle/state-entry-backfill.js';
 import { canServeHere, createSpaceSwitchSupervisor, followSelection, pinSpace, reconcileConsumer, reconcileVectorConsumers, rollbackSpace, type SpaceSwitchEnvironment } from '../../src/lifecycle/space-switch.js';
 import { createEmbeddingRecoveryRuntime } from '../../src/lifecycle/embedding-recovery-runtime.js';
 import { seedReadyFiles, seedSession, WriterProvider } from '../fixtures/cp106-writer-fixture.js';
@@ -268,53 +269,251 @@ describe('CP108 F: every family searches read catches up before any target fills
 });
 
 // ─── Claims given back at once after an error (owner pass 2, issue 2) ────────────────────────────────────────────
+/** A proxy over `db` that runs `onFenceRead` once, inside the store transaction, right after the store's first read
+ * (its fence check, `SELECT attempts FROM vector_family_work`) and before its first write. */
+function atStoreFenceRead(db: Database, onFenceRead: () => void) {
+  let fired = false;
+  const proxy = new Proxy(db, { get(target, prop) {
+    if (prop === 'query') return (sql: string) => {
+      const stmt = target.query(sql);
+      if (fired || !sql.trimStart().startsWith('SELECT attempts FROM vector_family_work')) return stmt;
+      return new Proxy(stmt, { get(s, p) {
+        if (p === 'get') return (...args: unknown[]) => {
+          const row = (s.get as (...a: unknown[]) => unknown)(...args);
+          if (!fired) { fired = true; onFenceRead(); }
+          return row;
+        };
+        const v = Reflect.get(s, p); return typeof v === 'function' ? v.bind(s) : v;
+      } });
+    };
+    const v = Reflect.get(target, prop); return typeof v === 'function' ? v.bind(target) : v;
+  } }) as Database;
+  return { proxy, fired: () => fired };
+}
+const env0 = (): SpaceSwitchEnvironment => ({ selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true });
+const claimedRows = (db: Database) => db.query<{ n: number }, []>(`SELECT count(*) AS n FROM vector_family_work WHERE state='claimed'`).get()!.n;
+
 describe('CP108 F: an error after the claim gives the pass\'s claims back at once', () => {
-  /** A store transaction that fails as a second writer's commit makes it fail: the injected connection commits between
-   * the store's first read (its fence check) and its first write, so SQLite refuses the stale snapshot's write. */
-  function withSnapshotConflict(db: Database, path: string) {
-    const other = new Database(path); other.exec('PRAGMA busy_timeout = 0');
-    let fired = false;
-    const proxy = new Proxy(db, { get(target, prop) {
-      if (prop === 'query') return (sql: string) => {
-        const stmt = target.query(sql);
-        if (fired || !sql.trimStart().startsWith('SELECT attempts FROM vector_family_work')) return stmt;
-        return new Proxy(stmt, { get(s, p) {
-          if (p === 'get') return (...args: unknown[]) => {
-            const row = (s.get as (...a: unknown[]) => unknown)(...args);
-            if (!fired) { fired = true; other.query(`INSERT OR REPLACE INTO project_meta(key,value) VALUES('cp108-poke','1')`).run(); }
-            return row;
-          };
-          const v = Reflect.get(s, p); return typeof v === 'function' ? v.bind(s) : v;
-        } });
-      };
-      const v = Reflect.get(target, prop); return typeof v === 'function' ? v.bind(target) : v;
-    } }) as Database;
-    return { proxy, close: () => other.close(), fired: () => fired };
-  }
-  test('a store that fails on a second writer\'s commit: claims back immediately, claimable, and the next drain completes', async () => {
+  test('a store that fails after its claim: claims back immediately, claimable, and the next drain completes', async () => {
     const dir = createIsolatedTestDir('cp108-claims');
     const path = join(dir, 'sams.db');
     const db = migratedDb(path);
     for (let i = 0; i < 5; i++) addEntry(db, `claim row ${i}`);
-    const env: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true };
-    pinSpace(db, QWEN3_8B_SPACE.spaceId, 'claims', env, ['state']);
+    pinSpace(db, QWEN3_8B_SPACE.spaceId, 'claims', env0(), ['state']);
     const family = maintainedFamilies(db, ['state']).find(f => f.role === 'target')!;
     const p = fake8b();
-    const conflict = withSnapshotConflict(db, path);
-    const claimed = () => db.query<{ n: number }, []>(`SELECT count(*) AS n FROM vector_family_work WHERE state='claimed'`).get()!.n;
+    // Any error inside the store after the claim (P2 removed the lock-conflict class this test first used).
+    const failing = atStoreFenceRead(db, () => { throw Object.assign(new Error('injected store failure'), { code: 'CP108_INJECTED' }); });
+    const claimed = () => claimedRows(db);
     let error: unknown = null;
-    try { await drainSpaceFamilies(conflict.proxy, p, { owner: 't', resolver: resolverFor(p), consumers: ['state'] }); }
+    try { await drainSpaceFamilies(failing.proxy, p, { owner: 't', resolver: resolverFor(p), consumers: ['state'] }); }
     catch (e) { error = e; }
-    conflict.close();
-    expect(conflict.fired()).toBe(true);
+    expect(failing.fired()).toBe(true);
     expect(error).not.toBeNull();
-    expect(String((error as { code?: string }).code)).toBe('SQLITE_BUSY_SNAPSHOT');
+    expect(String((error as { code?: string }).code)).toBe('CP108_INJECTED');
     // Given back at once: nothing left claimed, every row claimable now (not after the 10-minute expiry).
     expect(claimed()).toBe(0);
     expect(familyPendingCount(db, family)).toBe(5);
     expect((await drainSpaceFamilies(db, p, { owner: 't', resolver: resolverFor(p), consumers: ['state'] })).embedded).toBe(5);
     expect(familyPendingCount(db, family)).toBe(0);
     db.close();
+  });
+});
+// ─── Owner P2: storeCall's transaction is BEGIN IMMEDIATE ────────────────────────────────────────────────────────
+/** The lines a child process prints, consumed in order: `next` returns the first unconsumed line that matches. */
+function lineReader(stream: ReadableStream<Uint8Array>) {
+  const reader = stream.getReader(), decoder = new TextDecoder();
+  const seen: string[] = []; let buffer = '', cursor = 0;
+  return { seen, async next(...want: string[]): Promise<string> {
+    for (;;) {
+      while (cursor < seen.length) { const line = seen[cursor++]!; if (want.includes(line)) return line; }
+      const { value, done } = await reader.read();
+      if (done) throw new Error(`child ended before ${want.join('/')}: ${seen.join(' | ')}`);
+      buffer += decoder.decode(value, { stream: true });
+      for (let n = buffer.indexOf('\n'); n >= 0; n = buffer.indexOf('\n')) { seen.push(buffer.slice(0, n).trim()); buffer = buffer.slice(n + 1); }
+    }
+  } };
+}
+/** Another process that takes the write lock on 'lock' (busy_timeout 0: it prints 'busy' rather than waiting), holds it
+ * `holdMs` with one write, then commits. */
+function lockHolder(dir: string, path: string, holdMs: number) {
+  const script = join(dir, 'lock-holder.ts');
+  writeFileSync(script, `import { Database } from 'bun:sqlite';
+const db = new Database(process.argv[2]); db.exec('PRAGMA busy_timeout = 0');
+for await (const line of console) {
+  if (line.trim() === 'lock') {
+    try { db.exec('BEGIN IMMEDIATE'); } catch { console.log('busy'); continue; }
+    db.query("INSERT OR REPLACE INTO project_meta(key,value) VALUES('cp108-holder', ?)").run(String(Date.now()));
+    console.log('locked'); await Bun.sleep(${holdMs}); db.exec('COMMIT'); console.log('committed');
+  } else if (line.trim() === 'exit') break;
+}
+db.close();
+`);
+  const child = Bun.spawn([process.execPath, script, path], { stdin: 'pipe', stdout: 'pipe', stderr: 'ignore' });
+  const lines = lineReader(child.stdout as ReadableStream<Uint8Array>);
+  return {
+    /** 'locked' or 'busy' for this request. */
+    async lock(): Promise<string> { child.stdin.write('lock\n'); child.stdin.flush(); return lines.next('locked', 'busy'); },
+    async committed(): Promise<void> { await lines.next('committed'); },
+    async exit() { try { child.stdin.write('exit\n'); child.stdin.flush(); child.stdin.end(); } catch { /* gone */ } await child.exited; },
+  };
+}
+describe('CP108 F P2: a store takes the write lock before its fence read', () => {
+  test('the reproduction\'s interleave: a writer arriving between the fence read and the writes is held off; the store completes', async () => {
+    const dir = createIsolatedTestDir('cp108-p2-interleave');
+    const path = join(dir, 'sams.db');
+    const db = migratedDb(path);
+    const other = new Database(path); other.exec('PRAGMA busy_timeout = 0'); // one thread: it cannot wait, so it reports
+    try {
+      for (let i = 0; i < 5; i++) addEntry(db, `store row ${i}`);
+      pinSpace(db, QWEN3_8B_SPACE.spaceId, 'p2 interleave', env0(), ['state']);
+      const family = maintainedFamilies(db, ['state']).find(f => f.role === 'target')!;
+      let poke: string | null = null;
+      const conflict = atStoreFenceRead(db, () => {
+        try { other.query(`INSERT OR REPLACE INTO project_meta(key,value) VALUES('cp108-poke','1')`).run(); poke = 'committed'; }
+        catch (e) { poke = String((e as { code?: string }).code); }
+      });
+      const p = fake8b();
+      const out = await drainSpaceFamilies(conflict.proxy, p, { owner: 't', resolver: resolverFor(p), consumers: ['state'] });
+      expect(conflict.fired()).toBe(true);
+      // The store already holds the write lock: the other writer must wait for it (here, with no busy wait, refused).
+      expect(poke as string | null).toBe('SQLITE_BUSY');
+      expect(out.embedded).toBe(5);
+      expect(claimedRows(db)).toBe(0);
+      expect(familyPendingCount(db, family)).toBe(0);
+      // Once the store has committed, the other writer's write goes through.
+      other.query(`INSERT OR REPLACE INTO project_meta(key,value) VALUES('cp108-poke','2')`).run();
+      expect(db.query<{ value: string }, []>(`SELECT value FROM project_meta WHERE key='cp108-poke'`).get()?.value).toBe('2');
+    } finally { other.close(); db.close(); }
+  });
+  test('a store that begins while another process holds the write lock waits for its commit, then completes', async () => {
+    const dir = createIsolatedTestDir('cp108-p2-wait');
+    const path = join(dir, 'sams.db');
+    const db = migratedDb(path);
+    db.exec('PRAGMA busy_timeout = 5000'); // the plugin connection's setting (BUSY_TIMEOUT)
+    const holdMs = 600;
+    const holder = lockHolder(dir, path, holdMs);
+    try {
+      for (let i = 0; i < 5; i++) addEntry(db, `waiting store row ${i}`);
+      pinSpace(db, QWEN3_8B_SPACE.spaceId, 'p2 wait', env0(), ['state']);
+      const family = maintainedFamilies(db, ['state']).find(f => f.role === 'target')!;
+      const p = fake8b();
+      const inner = p.embedDocumentBatchAttributed!.bind(p);
+      let during: string | null = null, lockedAt = 0;
+      p.embedDocumentBatchAttributed = async (texts: string[]) => {
+        // While the provider call is in flight the drain holds no lock: the other process takes the write lock at once
+        // (with busy_timeout 0 it would print 'busy' otherwise), and still holds it when the call returns.
+        if (!during) { during = await holder.lock(); lockedAt = performance.now(); }
+        return inner(texts);
+      };
+      const out = await drainSpaceFamilies(db, p, { owner: 't', resolver: resolverFor(p), consumers: ['state'] });
+      const waited = performance.now() - lockedAt;
+      expect(during as string | null).toBe('locked');
+      expect(out.embedded).toBe(5);
+      expect(waited).toBeGreaterThanOrEqual(holdMs - 150); // the store waited for the other commit
+      expect(waited).toBeLessThan(5000);
+      await holder.committed();
+      expect(claimedRows(db)).toBe(0);
+      expect(familyPendingCount(db, family)).toBe(0);
+    } finally { await holder.exit(); db.close(); }
+  });
+  test('control: in both interleaves a deferred transaction (the old store form) fails instead of waiting', async () => {
+    const dir = createIsolatedTestDir('cp108-p2-control');
+    const path = join(dir, 'sams.db');
+    const db = migratedDb(path);
+    db.exec('PRAGMA busy_timeout = 5000');
+    const other = new Database(path); other.exec('PRAGMA busy_timeout = 0');
+    const holder = lockHolder(dir, path, 600);
+    const fenceThenWrite = (between: () => void) => {
+      db.query(`SELECT value FROM project_meta WHERE key='project_id'`).get(); // the fence read starts the snapshot
+      between();
+      db.query(`INSERT OR REPLACE INTO project_meta(key,value) VALUES('cp108-store','1')`).run();
+    };
+    const code = (fn: () => void) => { try { fn(); return 'ok'; } catch (e) { return String((e as { code?: string }).code); } };
+    try {
+      // Interleave 1 (the reproduction): another connection commits between the read and the write.
+      expect(code(() => db.transaction(() => fenceThenWrite(() =>
+        other.query(`INSERT OR REPLACE INTO project_meta(key,value) VALUES('cp108-poke','1')`).run()))())).toBe('SQLITE_BUSY_SNAPSHOT');
+      // Interleave 2: another process holds the write lock when the write comes; the deferred form does not wait for it.
+      expect(await holder.lock()).toBe('locked');
+      const s = performance.now();
+      const deferred = code(() => db.transaction(() => fenceThenWrite(() => {}))());
+      const deferredMs = performance.now() - s;
+      expect(deferred).toBe('SQLITE_BUSY');
+      expect(deferredMs).toBeLessThan(300);
+      await holder.committed();
+      // The same write in the IMMEDIATE form, against the same holder, waits and succeeds.
+      expect(await holder.lock()).toBe('locked');
+      const t = performance.now();
+      expect(code(() => db.transaction(() => fenceThenWrite(() => {})).immediate())).toBe('ok');
+      expect(performance.now() - t).toBeGreaterThanOrEqual(450);
+      await holder.committed();
+    } finally { await holder.exit(); other.close(); db.close(); }
+  });
+});
+
+// ─── Owner P1b: a long target fill hands back to the read families' catch-up every pass ─────────────────────────
+describe('CP108 F P1b: target fills spend a per-pass call budget, then the next pass catches read families up first', () => {
+  for (const budgeted of [true, false]) test(budgeted
+    ? 'a retained nomic row edited mid-fill, and a new long entry\'s 8B pieces, complete before the files target finishes'
+    : 'control: with no budget the same rows wait until the files target has finished', async () => {
+    __setEmbeddingOplogSeamsForTests({ append: () => {}, ensureDir: () => {}, fileBytes: () => 0, rotate: () => {}, discard: () => {} });
+    const dir = createIsolatedTestDir('cp108-p1b');
+    const path = join(dir, 'sams.db');
+    const db = migratedDb(path);
+    const env = env0();
+    const eight = fake8b();
+    const nomic = new WriterProvider();
+    try {
+      // State on the 8B, switched through the production path; nomic kept current beside it as the retained family.
+      const edited = addEntry(db, 'NOMICMARK a state row before its edit');
+      for (let i = 0; i < 2; i++) addEntry(db, `state row ${i}`);
+      while (await backfillStateEntryEmbeddings(db, nomic, 32)) { /* nomic current */ }
+      pinSpace(db, QWEN3_8B_SPACE.spaceId, 'state on the 8B', env, ['state']);
+      await drainSpaceFamilies(db, eight, { owner: 't', resolver: resolverFor(eight), consumers: ['state'] });
+      expect((await createSpaceSwitchSupervisor(db, env, resolverFor(eight)).advance()).switched).toContain('state');
+      expect(readVectorConsumer(db, 'state')!.retained_table).toBe('vec_state_entries');
+      // Files: nomic current, and a pinned 8B target ten calls long.
+      seedReadyFiles(db, Array.from({ length: 320 }, (_, i) => `FILEMARK ${i}: a file in the long target fill.`));
+      while (await backfillFileEmbeddings(db, nomic)) { /* nomic current */ }
+      pinSpace(db, QWEN3_8B_SPACE.spaceId, 'files to the 8B', env, ['files']);
+      // At the first files target call: an edit changes the state row (its nomic and 8B vectors are now stale, as an
+      // edit leaves them), and a new long entry arrives (8B pieces are never inline).
+      let fileCalls = 0;
+      const at: { nomicEdit?: number; eightEdit?: number; eightPieces?: number } = {};
+      const inner = eight.embedDocumentBatchAttributed!.bind(eight);
+      let fillTexts = 0;
+      eight.embedDocumentBatchAttributed = async (texts: string[]) => {
+        // A fill call (32 rows here), not the switch check's one-text integrity-sample calls after the fill.
+        if (texts.length > 1 && texts.every(t => t.includes('FILEMARK'))) {
+          fillTexts += texts.length;
+          if (++fileCalls === 1) {
+            db.query(`UPDATE state_entries SET content='NOMICMARK the state row after its edit', embedding_status='pending' WHERE id=?`).run(edited);
+            addEntry(db, longText('PIECEMARK', 5000));
+          }
+        } else {
+          if (texts.some(t => t.includes('NOMICMARK the state row after'))) at.eightEdit ??= fileCalls;
+          if (texts.filter(t => t.includes('PIECEMARK')).length > 1) at.eightPieces ??= fileCalls;
+        }
+        return inner(texts);
+      };
+      nomic.beforeReturn = texts => { if (texts.some(t => t.includes('NOMICMARK the state row after'))) at.nomicEdit ??= fileCalls; };
+      const abort = new AbortController();
+      const runtime = createEmbeddingRecoveryRuntime({ db, dbPath: path, owner: 'cp108-f', provider: nomic, vecAvailable: true,
+        signal: abort.signal, sessionRunner: { resumePending: async () => 0 } as never, spaceSwitch: env, spaceResolver: resolverFor(eight),
+        targetCallsPerPass: budgeted ? 2 : Number.POSITIVE_INFINITY,
+        watcher: () => ({ resumePendingEmbeddings: async () => {
+          let total = 0;
+          for (let i = 0; i < 20; i++) { const n = await backfillFileEmbeddings(db, nomic, undefined, { signal: abort.signal }); total += n; if (!n) break; }
+          return total;
+        } }) as never });
+      try { await runtime.resume('startup'); } finally { runtime.dispose(); abort.abort(); }
+      expect({ fileCalls, fillTexts }).toEqual({ fileCalls: 10, fillTexts: 320 });
+      expect(readVectorConsumer(db, 'files')!.active_space).toBe(QWEN3_8B_SPACE.spaceId);
+      // Files target calls already made when each read-family row was embedded: two (the next pass), or all ten.
+      const expected = budgeted ? 2 : 10;
+      expect(at).toEqual({ nomicEdit: expected, eightEdit: expected, eightPieces: expected });
+    } finally { db.close(); __setEmbeddingOplogSeamsForTests(null); }
   });
 });
 // ─── Scope-2 audit S2-01: a page of rejected piece candidates is not the end of the work ─────────────────────────
