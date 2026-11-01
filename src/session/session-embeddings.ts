@@ -32,6 +32,8 @@ import {
 import { embedDrainBatch, markUnembeddable, type InputRefusal } from '../embedding/drain-batch.js';
 import { canStoreInto, storeVector, type VectorAttribution, type VectorMode } from '../embedding/vector-space.js';
 import { samsDebug } from '../core/debug.js';
+import { inlineRoute, nudgeDrains } from '../write/embedding-route.js';
+import { drainSpaceFamilies } from '../lifecycle/space-migration.js';
 import {
   admitSession,
   deleteCatalogRow,
@@ -1373,6 +1375,13 @@ export async function processSessionBatch(options: {
     // Step 6: Generate embeddings outside transaction (async, potentially slow)
     // ⚠ Embedding MUST be done outside transaction to avoid holding write lock (HM-02-001 pattern)
     // CP-025: Batched embedding — claims rows per-chunk to limit crash blast radius
+    // CP-stm-108: a non-nomic active family is embedded through its own space; nomic's drain catches nomic up.
+    if (embeddingProvider && vecAvailable && !inlineRoute(samsDb, 'sessions', null).legacy) {
+      const drained = await drainSpaceFamilies(samsDb, embeddingProvider, { owner: `session-index:${process.pid}`,
+        consumers: ['sessions'], onlyActive: true, maxCalls: Math.ceil((batchSize * 5) / 32) });
+      nudgeDrains(samsDb);
+      return { processed, embedded: drained.embedded, ftsIndexed, fetched };
+    }
     if (embeddingProvider && vecAvailable) {
       const admission = canStoreInto(samsDb, 'vec_session_messages', embeddingProvider.embeddingMode ?? 'gpu');
       if (!admission.allowed) {
@@ -1585,7 +1594,15 @@ export async function indexSessionPart(options: {
     // the drain waits for the mutex if another drain holds it, then claims this message's own
     // rows while they are pending (including rows an earlier, failed drain of this message
     // left pending), re-checking the hook's gate after the wait.
-    if (embeddingProvider && vecAvailable && indexed.embeddedQueued) {
+    if (embeddingProvider && vecAvailable && indexed.embeddedQueued && !inlineRoute(samsDb, 'sessions', null).legacy) {
+      // CP-stm-108: this message's own rows into the non-nomic active family only; nomic's drain catches nomic up.
+      drainSpaceFamilies(samsDb, embeddingProvider, { owner: `session-index:${process.pid}`, consumers: ['sessions'],
+        onlyActive: true, rowIds: indexed.rowIds }).then(() => nudgeDrains(samsDb)).catch((err) => {
+        samsDebug.warn('session-embeddings', 'Async space-family embedding failed (non-fatal)', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    } else if (embeddingProvider && vecAvailable && indexed.embeddedQueued) {
       // Don't await — fire and forget
       embedPendingChunks(samsDb, embeddingProvider, indexed.rowIds.length, undefined, {
         rowIds: indexed.rowIds,

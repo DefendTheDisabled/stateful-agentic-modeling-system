@@ -168,7 +168,7 @@ describe('CP-063 freeze row 5 — the restated vocabularies cannot drift', () =>
   });
 
   test('DIAGNOSTICS_AVAILABILITY_REASONS covers §4.6\u2019s seven wire reasons exhaustively', () => {
-    const coverage: Record<FailureReason, true> = {
+    const coverage: Record<Exclude<FailureReason, 'input_refused'>, true> = {
       unavailable: true, profile_mismatch: true, invalid_request: true, queue_full: true,
       timeout: true, worker_failed: true, model_unavailable: true,
     };

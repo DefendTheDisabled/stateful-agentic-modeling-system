@@ -723,11 +723,13 @@ describe('CP-106 V-21 companion: the stored coverage-log schema is pinned (fresh
     a.query('DELETE FROM schema_migrations WHERE version = ?').run(FILE_LAYOUT_MIGRATION_VERSION);
     // CP-stm-113 likewise needs genuine 19: this pre-18 fixture cannot already be stamped 20.
     a.query('DELETE FROM schema_migrations WHERE version = ?').run(FILE_SEARCH_OBSERVATION_MIGRATION_VERSION);
+    // CP-stm-108: and genuine 20 before 21.
+    a.query('DELETE FROM schema_migrations WHERE version = ?').run(21);
     expect(shape(a)).toEqual({ tables: [], triggers: 0 });
     const run = runMigrations(a);
     expect(run.success).toBe(true);
     expect(run.applied).toEqual([VECTOR_PROVENANCE_MIGRATION_VERSION, FILE_LAYOUT_MIGRATION_VERSION,
-      FILE_SEARCH_OBSERVATION_MIGRATION_VERSION]);
+      FILE_SEARCH_OBSERVATION_MIGRATION_VERSION, 21]);
     expect(shape(a)).toEqual({ tables: ['vector_coverage_log'], triggers: 21 });
     expect(digest(a)).toBe(COVERAGE_SCHEMA_SHA256);
   });

@@ -83,7 +83,7 @@ import {
 } from './constants.js';
 import { discover, type DiscoveryResult, type ProbeOutcome } from './discovery.js';
 import {
-  PROFILE_BINDINGS,
+  ALL_PROFILE_BINDINGS,
   formatProfileBinding,
   profileFollowVerdict,
   type BindingId,
@@ -759,7 +759,7 @@ interface LiveConnection {
  * here, in the one module that already holds both.
  */
 export function unmeasuredTabledBindings(
-  bindings: ReadonlyArray<ProfileBinding> = PROFILE_BINDINGS,
+  bindings: ReadonlyArray<ProfileBinding> = ALL_PROFILE_BINDINGS,
   measured: ReadonlyMap<string, unknown> = PROFILE_BATCH_COST,
 ): BindingId[] {
   return bindings
@@ -1172,7 +1172,9 @@ export class BrokerClient {
       return this.embedAttempt(request, call, attribution, false);
     }
 
-    this.emitOnce(call, arrival.kind === 'error' ? arrival.reason : 'unreachable');
+    // Input refusal is a call-local property, never evidence of an unavailable realm.
+    const failure = arrival.kind === 'error' ? arrival.reason : 'unreachable';
+    if (failure !== 'input_refused') this.emitOnce(call, failure);
     if (attribution) attribution.miss = arrival.kind === 'error' && arrival.reason === 'timeout' ? 'timeout'
       : arrival.kind === 'error' && arrival.reason === 'queue_full' ? 'queue_full' : 'refused';
     if (attribution) attribution.failure = arrival.kind === 'error' ? arrival.reason : 'unreachable';
@@ -2418,7 +2420,7 @@ export class BrokerClient {
   /* ----------------------------------------------------------------------- */
 
   private onResponse(connection: LiveConnection, json: string, payload?: Uint8Array): void {
-    const parsed = parseResponseHeader(json);
+    const parsed = parseResponseHeader(json, connection.servedProfile.dimensions, connection.servedProfile.profileVersion);
     if (!parsed.ok) { this.drop(connection, 'lost'); return; }
     const header = parsed.value;
 

@@ -531,8 +531,11 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // Re-pinned by CP-stm-113: migration 20 cp113_file_search_observations (ISC 12818), CREATE-only
     // via file-search-observation-schema.ts after genuine 19, with the pre-lock/under-lock slot/name
     // guard. CP-062's own no-DDL claim below is unchanged. Previous pin 9ad3b33b..
+    // Re-pinned by CP-stm-108 stream B: migration 21 cp108_vector_space_switch (ISC 12818 registry), schema and seed
+    // only via vector-switch-schema.ts after genuine 20, with the pre-lock/under-lock slot/name guard
+    // (vectorSwitchSlotConflict). CP-062's own no-DDL claim below is unchanged. Previous pin 8c689386..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('8c6893865b36444c522342b42aeb50d255711a3986f57856d6661578a576f266');
+      .toBe('c1b53053a20bbe54c8a1d07e83b7facb347c74f293cf7b0eaf0233a171c167a5');
     // NOTE ON WHAT THIS REGEX CAN AND CANNOT SEE — recorded because the arm's title is now
     // narrower than it sounds. `/version:\s*(\d+)/` matches NUMERIC LITERALS only. Both
     // CP-068 and CP-063 declare their slots as named constants (`version:
@@ -601,8 +604,16 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // tables and two indexes declared in file-search-observation-schema.ts), and ensureIndexTables
     // refuses a foreign/skipped slot 20 or its missing predecessor before reconstruction and under
     // its existing lock. No CP-062 mechanism changed. Previous pin 15280910..
+    // Re-pinned by CP-stm-108 stream B: applySchema consumes migration 21's shared DDL (vector_consumers and
+    // vector_family_work, declared in vector-switch-schema.ts, in EXPECTED_TABLES); ensureIndexTables refuses a
+    // foreign/skipped slot 21 or its missing predecessor; applyVecSchema and verifySchema become consumer-aware (a
+    // purged legacy table is not re-created; named per-space families, declared in space-families.ts, are). No
+    // CP-062 mechanism changed. Previous pin aaf38204..
+    // Re-pinned by CP-stm-108 stream B checkpoint 2: createLegacyVecTable (nomic's legacy table re-made as a target
+    // after its purge) and applyVecSchema marking a re-created active per-space family catching up (a restore). No
+    // CP-062 mechanism changed. Previous pin d53f06f1..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('aaf3820489ffc82618445f0e331797b9857a00df5376cb016094db77740f7930');
+      .toBe('60a865b4913a0f9c7be654c47df535f5ac3f630b0aac77656534a49bd2020cff');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {

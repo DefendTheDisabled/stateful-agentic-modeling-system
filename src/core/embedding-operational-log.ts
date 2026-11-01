@@ -230,7 +230,7 @@ export function flushQueryEmbeddingMisses(kind?: QueryEmbeddingKind): void {
 export function recordQueryEmbeddingMiss(kind: QueryEmbeddingKind, detail: QueryEmbeddingMissDetail, waitedMs: number): void {
   try {
     if (!['sams_search', 'file_search', 'session_search', 'start', 'audn', 'activation'].includes(kind)
-      || !['service_starting', 'timeout', 'queue_full', 'refused'].includes(detail)) return;
+      || !['service_starting', 'timeout', 'queue_full', 'refused', 'input_too_long'].includes(detail)) return;
     const now = seams.now();
     if (queryMisses.has(kind) && now - queryMisses.get(kind)!.started >= 60_000) flushQueryEmbeddingMisses(kind);
     let batch = queryMisses.get(kind);
@@ -365,4 +365,44 @@ export function recordAvailabilityTransition(
     // throw into containment, the guard, or a caller.
     return null;
   }
+}
+
+// ─── CP-stm-108 §12.5 S3: one line per vector-family change ─────────────────
+
+export type VectorSpaceChangeAction =
+  | 'target_created' | 'target_parked' | 'target_resumed' | 'target_dropped'
+  | 'switched' | 'retained_purged' | 'pinned' | 'followed' | 'rolled_back' | 'families_cleared';
+export type VectorSpaceChangeCause =
+  | 'selection' | 'pin' | 'command' | 'retired' | 'backstop' | 'superseded' | 'rebuild' | 'restore';
+export interface VectorSpaceChange {
+  /** Opaque digest of the project database path (vector_consumers is per project; this log is per computer). */
+  readonly project: string;
+  readonly consumer: 'state' | 'files' | 'sessions';
+  readonly action: VectorSpaceChangeAction;
+  readonly cause: VectorSpaceChangeCause;
+  /** Full space IDs (opaque identifiers) or a space label; null when the role was empty. */
+  readonly from: string | null;
+  readonly to: string | null;
+  /** vector_consumers.generation after the change. */
+  readonly generation: number;
+}
+const SPACE_ID = /^[A-Za-z0-9._\-/]{1,96}(@[0-9a-f]{16}|@legacy)?$/u;
+/** One line per committed change; the operator's reason stays in vector_consumers (pin_reason), never here. Total. */
+export function recordVectorSpaceChange(change: VectorSpaceChange): void {
+  try {
+    const opaque = (value: string | null) => value === null || SPACE_ID.test(value) ? value : null;
+    const json = JSON.stringify({ pid: process.pid, ts: seams.now(), event: 'vector_space_change',
+      project: /^[0-9a-f]{16}$/u.test(change.project) ? change.project : null, consumer: change.consumer,
+      action: change.action, cause: change.cause, from: opaque(change.from), to: opaque(change.to),
+      generation: Number.isSafeInteger(change.generation) ? change.generation : null });
+    const bytes = Buffer.byteLength(json, 'utf8');
+    if (bytes > EMBEDDING_OPLOG_MAX_RECORD_BYTES) return;
+    const path = getEmbeddingOperationalLogPath();
+    seams.ensureDir(SAMS_LOG_ROOT);
+    if (seams.fileBytes(path) + bytes + 1 > EMBEDDING_OPLOG_MAX_BYTES) {
+      try { seams.discard(rotatedPath()); } catch { /* best effort */ }
+      seams.rotate(path, rotatedPath());
+    }
+    seams.append(path, `${json}\n`);
+  } catch { /* total, like recordAvailabilityTransition */ }
 }

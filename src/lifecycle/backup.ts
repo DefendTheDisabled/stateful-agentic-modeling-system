@@ -40,6 +40,7 @@ import {
 } from '../constants.js';
 import { tryBeginImmediate } from '../core/short-busy.js';
 import { resetSearchCoverageForCopy } from '../core/search-coverage-schema.js';
+import { normalizeBackupSpaceFamilies } from './space-switch.js';
 
 // ─── Types ──────────────────────────────────────────────────
 
@@ -572,6 +573,10 @@ export async function performBackup(
           });
         }
       }
+
+      // CP-stm-108 C16: every per-space family from its descriptor, and the copy's vector_consumers per the restore
+      // rules (retention ends; a target's fill restarts; an active family is re-created empty at open).
+      normalizeBackupSpaceFamilies(backupDb, { vecLoaded: vectorModuleLoaded, removed: droppedVectors });
 
       // Drop the session- and file-index tables: regenerable from OpenCode's database and the
       // project files. A restored copy lacks them until startup's ensureIndexTables (schema.ts,

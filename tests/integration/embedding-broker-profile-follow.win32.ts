@@ -182,14 +182,14 @@ describe('CP106 — profile follow and same-class integrity', () => {
   });
 
   test('a profileVersion mismatch is refused, and is asked BEFORE anything else', () => {
-    const v3: ComparedCore = { ...Q8, profileVersion: '3' as ComparedCore['profileVersion'] };
+    const v3 = { ...Q8, profileVersion: '3' } as unknown as ComparedCore; // intentionally malformed peer
     expect(profileFollowVerdict(Q8, v3)).toEqual({ status: 'refused', reason: 'profile_version' });
 
     // **Ordering discrimination.** This core violates `profile_version` AND `same_binding_core`
     // at once. Reporting the version is what says the check ran in the specified order — an
     // implementation that asked "did the binding change?" first would answer
     // `same_binding_core` here and compare seventeen fields across two vocabularies.
-    const v3SameBinding: ComparedCore = { ...FP16, profileVersion: '3' as ComparedCore['profileVersion'] };
+    const v3SameBinding = { ...FP16, profileVersion: '3' } as unknown as ComparedCore;
     expect(profileFollowVerdict(FP16, v3SameBinding)).toEqual({
       status: 'refused', reason: 'profile_version',
     });
@@ -754,7 +754,7 @@ describe('CP-063 B5 (c) — refusals, driven through a real handshake', () => {
 
   test('a profileVersion mismatch is refused, and for the right reason', async () => {
     const rig = await makeFollowRig('version', { provider: 'cpu', initialProfile: Q8 });
-    rig.publish({ ...Q8, profileVersion: '3' as ComparedCore['profileVersion'] });
+    rig.publish({ ...Q8, profileVersion: '3' } as unknown as ComparedCore); // deliberately malformed peer
 
     const seam = new AvailabilitySeam();
     const events = collect(seam);

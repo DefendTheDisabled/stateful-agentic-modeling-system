@@ -3,6 +3,8 @@ export const RESUME_NO_PROGRESS_LIMIT = 5;
 export interface EmbeddingDrainSteps {
   eligibleWork(): number;
   state(): Promise<number>;
+  /** CP-stm-108: every non-nomic family (state, then files, then sessions), after nomic's state step. */
+  families?(): Promise<number>;
   files(): Promise<number>;
   sessions(): Promise<number>;
   job(): Promise<number>;
@@ -16,6 +18,7 @@ export interface EmbeddingDrainSteps {
   onError?: (error: unknown) => void;
   yieldTurn?: () => Promise<void>;
 }
+const none = async () => 0;
 export interface EmbeddingDrainResult { progress: number; passes: number; parked: number; interrupted: boolean }
 export function createEmbeddingDrainResumer(steps: EmbeddingDrainSteps): {
   resume(): Promise<EmbeddingDrainResult>; whenIdle(): Promise<void>;
@@ -27,7 +30,7 @@ export function createEmbeddingDrainResumer(steps: EmbeddingDrainSteps): {
     if (!steps.signal.aborted) steps.onRevisit?.();
     while (!steps.signal.aborted && steps.eligibleWork() > 0) {
       let progress = 0;
-      for (const step of [steps.state, steps.files, steps.sessions, steps.job]) {
+      for (const step of [steps.state, steps.families ?? none, steps.files, steps.sessions, steps.job]) {
         if (steps.signal.aborted) break;
         try { progress += await step(); }
         catch (error) { if (!steps.signal.aborted) steps.onError?.(error); }

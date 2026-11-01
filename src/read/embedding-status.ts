@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import type { EmbeddingProvider } from '../types.js';
 import { ENTRY_TYPES } from '../types.js';
 import { canStoreInto, meaningUsable, vectorProvenanceAvailable, vectorFamilyPopulation } from '../embedding/vector-space.js';
-import { vectorFamilies, vectorFamilySourcesPresent, vectorFamilyStatusCounts } from '../embedding/vector-family.js';
+import { familiesInDatabase, vectorFamilies, vectorFamilySourcesPresent, vectorFamilyStatusCounts } from '../embedding/vector-family.js';
 import { getEmbeddingRecovery } from '../lifecycle/embedding-recovery.js';
 import { unembeddableCounts } from '../embedding/unembeddable.js';
 import { vectorCurrencyJobWork, VECTOR_JOB_CHECKPOINT_PREFIX, VECTOR_JOB_CHECK_SPACE } from '../lifecycle/vector-currency.js';
@@ -88,7 +88,8 @@ function vectorStatusSnapshot(db: Database, provider: EmbeddingProvider | null, 
       for (const [name, n] of Object.entries(value)) if (Number.isSafeInteger(n) && (n as number) >= 0) parked[name] = n;
     }
   } catch { /* unreadable is reported below, not inferred as no work */ }
-  for (const descriptor of vectorFamilies()) {
+  // CP-stm-108: per-space families appear only where they exist (an unswitched project's status is unchanged).
+  for (const descriptor of familiesInDatabase(reader)) {
     const family = descriptor.id;
     const label = names[family] ?? family;
     try {
