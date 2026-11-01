@@ -15,12 +15,11 @@
  * canServe is injected for the 8B until stream A's servability function lands (delegation item 1).
  * Author: Associate-Opus (CP-108 stream F, ses_e6b8d49bfffeS4rZX9DpabU8ns) 2026-10-31 */
 import { Database } from 'bun:sqlite';
-import { appendFileSync, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { loadExtensions, openDatabase } from '../../src/core/database.js';
 import { applyVecSchema, ensureIndexTables } from '../../src/core/schema.js';
 import { initializeProjectDatabase } from '../../src/core/migrations.js';
-import { __setEmbeddingOplogSeamsForTests } from '../../src/core/embedding-operational-log.js';
 import { prepareVectorRecoveryStartup } from '../../src/lifecycle/embedding-recovery-runtime.js';
 import { defaultSpaceProviderResolver, drainSpaceFamilies, type SpaceProviderResolver } from '../../src/lifecycle/space-migration.js';
 import {
@@ -49,12 +48,13 @@ const iso = () => new Date().toISOString();
 const result: Record<string, unknown> = { cmd, startedAt: iso(), pid: process.pid };
 // Isolation guard: the runner sets XDG_STATE_HOME under the run root; refuse to run against the live environment.
 if (!process.env.CP108_FILL_ISOLATED) throw new Error('CP108_FILL_NOT_ISOLATED: run through cp108-fill-run.ts');
-const oplog: unknown[] = [];
-__setEmbeddingOplogSeamsForTests({ append: (_p: string, data: string) => { for (const l of data.split('\n').filter(Boolean)) oplog.push(JSON.parse(l)); },
-  ensureDir: () => {}, fileBytes: () => 0, rotate: () => {}, discard: () => {} });
+// The embedding operational log goes to the isolated XDG config the runner set; emit() copies its lines in.
+const oplogPath = join(process.env.XDG_CONFIG_HOME ?? '', 'opencode', 'logs', 'sams', 'embedding-operational.log');
+const oplogStart = fileBytes(oplogPath) ?? 0;
 
 function emit(out: string): void {
-  result.finishedAt = iso(); result.elapsedMs = ms(); result.oplog = oplog;
+  result.finishedAt = iso(); result.elapsedMs = ms();
+  try { result.oplog = readFileSync(oplogPath, 'utf8').slice(oplogStart).split('\n').filter(Boolean).map(l => JSON.parse(l)); } catch { result.oplog = []; }
   writeFileSync(out, JSON.stringify(result, (_k, v) => v instanceof Map ? Object.fromEntries(v) : v, 1) + '\n');
 }
 function fileBytes(p: string): number | null { try { return statSync(p).size; } catch { return null; } }
