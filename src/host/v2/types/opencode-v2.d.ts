@@ -1,4 +1,4 @@
-/** Type-only public subset: OpenCode 8408fe5178787b83a9abb0d1d26c4c2acea2f482.
+/** Type-only public subset: OpenCode ff09510cec3345871ce016790c2eb920f79f435b.
  * P3d+P4: optional S14 and CP075 context fields plus native tools/roster surfaces.
  * No runtime host import. Opaque nested payloads below are deliberately not decoded here. */
 declare module '@sams/opencode-v2' {
@@ -118,7 +118,7 @@ declare module '@sams/opencode-v2' {
     readonly notices?: { readonly requestOnly: 'allow' | 'refuse'; readonly source: 'user' | 'plugin' | 'default' };
     readonly declare?: (ids: ReadonlyArray<string>) => void;
     readonly agent: string; tools: Record<string, unknown>;
-    readonly compaction?: { readonly auto: boolean; readonly buffer?: number; readonly ceiling?: number };
+    readonly compaction?: { readonly auto: boolean; readonly buffer?: number | string; readonly ceiling?: number };
     readonly assistantMessageID?: string; readonly apiModelID?: string;
   }
   export interface SessionCompactionSummary {

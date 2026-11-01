@@ -69,7 +69,6 @@ export function requestMessages(input: readonly unknown[], sessionID: string, ag
 
 export async function registerWork(context: Context, activation: Activation, state: SAMSPluginState,
   options: { policy?: NoticePolicy } = {}) {
-  const policy = options.policy ?? 'allow'; // no production policy input until K2
   const report = (kind: string, error: unknown) => {
     try { activation.record('work-failed', { owner: activation.owner, kind, error: String(error) }); } catch { /* nonfatal */ }
   };
@@ -216,6 +215,7 @@ export async function registerWork(context: Context, activation: Activation, sta
     } finally { noteStale(entry, event.sessionID, completion); }
   };
   const prepare = async (sessionID: string, event?: SessionContext, completion?: Completion) => {
+    const policy = options.policy ?? event?.notices?.requestOnly ?? 'allow';
     let entry: Entry | undefined;
     try {
     const identity = event ? { session: await context.session.get({ sessionID }), agent: event.agent }
