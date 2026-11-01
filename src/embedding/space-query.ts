@@ -12,7 +12,8 @@ import type { EmbeddingProvider } from '../types.js';
 import type { MeaningSkipReason } from './vector-space.js';
 import { labelFor, NOMIC_GPU_SPACE_LABEL, QWEN3_8B_SPACE } from './vector-space.js';
 import { spaceHealth, tagSpaceProvider } from './space-health.js';
-import { bindingSpaceRefusal, composeSpaceBroker, markSpaceRefused, spaceRuntimeDirectory, type SpaceBrokerOptions } from './broker/space-broker.js';
+import { bindingSpaceRefusal, composeSpaceBroker, markSpaceRefused, spaceBrokerPrecondition, spaceRuntimeDirectory,
+  type SpaceBrokerOptions } from './broker/space-broker.js';
 import { loadGpuRecoverySnapshot, machineBootEpochMs } from './broker/failure-record.js';
 import { resolveRuntimeDirectoryWithBranch } from './broker/discovery.js';
 
@@ -53,25 +54,64 @@ function recoveryGate(options: SpaceBrokerOptions, now: number):
   }
 }
 
-/** Both classes for one space: foreground for questions, background for stream B's drains. */
-export function spaceProviders(provider: EmbeddingProvider, spaceId: string, now = Date.now()): SpacePairResult {
+/**
+ * The facts that decide whether this computer serves a space at all, shared by spaceProviders and
+ * spaceServableHere. Process-free: it never composes a broker, starts a supervisor or worker, or reads the model.
+ * Cost: a WeakMap lookup and the in-process health cell; only during a declared 8B outage, one read of the realm's
+ * small refusal record plus three stats (bindingSpaceRefusal).
+ */
+type SpaceGate =
+  | { readonly kind: 'nomic' }
+  | { readonly kind: 'refused'; readonly reason: MeaningSkipReason }
+  | { readonly kind: 'served'; readonly options: SpaceBrokerOptions; readonly outage: boolean };
+function spaceGate(provider: EmbeddingProvider, spaceId: string): SpaceGate {
   const label = spaceId.split('@')[0];
   const mode = provider.embeddingMode ?? 'gpu';
   if (label === NOMIC_GPU_SPACE_LABEL || label === NOMIC_CPU_LABEL) {
     // The tool-layer provider is nomic's composition in this computer's mode; its results carry their own attribution.
-    if ((label === NOMIC_GPU_SPACE_LABEL) !== (mode === 'gpu')) return { foreground: null, background: null, reason: 'space_unavailable_here' };
-    return { foreground: provider, background: provider };
+    if ((label === NOMIC_GPU_SPACE_LABEL) !== (mode === 'gpu')) return { kind: 'refused', reason: 'space_unavailable_here' };
+    return { kind: 'nomic' };
   }
-  if (spaceId !== QWEN3_8B_SPACE.spaceId) return { foreground: null, background: null, reason: 'binding_not_admitted' };
+  if (spaceId !== QWEN3_8B_SPACE.spaceId) return { kind: 'refused', reason: 'binding_not_admitted' };
   const options = contexts().get(provider);
-  if (!options || mode !== 'gpu') return { foreground: null, background: null, reason: 'space_unavailable_here' };
+  if (!options || mode !== 'gpu') return { kind: 'refused', reason: 'space_unavailable_here' };
+  const precondition = spaceBrokerPrecondition(QWEN3_8B_SPACE, options);
+  if (precondition !== null) return { kind: 'refused', reason: precondition };
   const health = spaceHealth(spaceId);
-  if (health.state === 'unservable') return { foreground: null, background: null, reason: health.reason ?? 'space_unavailable_here' };
-  let attempt = false;
+  if (health.state === 'unservable') return { kind: 'refused', reason: health.reason ?? 'space_unavailable_here' };
   if (health.state === 'outage') {
     // A realm that refused setup or capacity exits like an outage; its record says which (2.2.5).
     const refused = bindingSpaceRefusal(QWEN3_8B_SPACE, options);
-    if (refused !== null) { markSpaceRefused(spaceId, refused); return { foreground: null, background: null, reason: refused.kind }; }
+    if (refused !== null) { markSpaceRefused(spaceId, refused); return { kind: 'refused', reason: refused.kind }; }
+    return { kind: 'served', options, outage: true };
+  }
+  return { kind: 'served', options, outage: false };
+}
+
+/**
+ * Can this computer serve `spaceId` at all? For stream B's reconciliation (SpaceSwitchEnvironment.canServe):
+ * a project pinned to a space this computer cannot serve parks; one it serves fills, pausing on per-space health.
+ * Sticky conditions are unservable: space_unavailable_here (no broker context, broker disabled, CPU-only, other
+ * platform), binding_not_admitted, model_setup_refused, insufficient_gpu_memory (the card's total is too small).
+ * Transient ones are servable: a declared outage, gpu_recovering, gpu_needs_attention, and a load that failed for
+ * want of free memory (CP-106's out-of-memory incident, 12 S6). Same facts as providerForSpace; never starts a
+ * worker or loads the model. A setup or capacity refusal becomes known when this computer's first 8B start
+ * reports it; until then the space reads servable, and the first fill's start is what discovers it.
+ */
+export function spaceServableHere(base: EmbeddingProvider, spaceId: string):
+  { readonly servable: true } | { readonly servable: false; readonly reason: MeaningSkipReason } {
+  const gate = spaceGate(base, spaceId);
+  return gate.kind === 'refused' ? { servable: false, reason: gate.reason } : { servable: true };
+}
+
+/** Both classes for one space: foreground for questions, background for stream B's drains. */
+export function spaceProviders(provider: EmbeddingProvider, spaceId: string, now = Date.now()): SpacePairResult {
+  const gated = spaceGate(provider, spaceId);
+  if (gated.kind === 'refused') return { foreground: null, background: null, reason: gated.reason };
+  if (gated.kind === 'nomic') return { foreground: provider, background: provider };
+  const { options } = gated;
+  let attempt = false;
+  if (gated.outage) {
     const gate = recoveryGate(options, now);
     if (!gate.due) return { foreground: null, background: null, reason: gate.reason };
     attempt = true;

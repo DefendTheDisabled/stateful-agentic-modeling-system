@@ -17,7 +17,7 @@ import { AvailabilitySeam } from './availability.js';
 import { BrokerClient, type AutoStartConfig } from './client.js';
 import {
   CROSS_GENERATION_FAILURE_COOLDOWN_MS, CROSS_GENERATION_FAILURE_THRESHOLD, CROSS_GENERATION_FAILURE_WINDOW_MS,
-  HANDSHAKE_DEADLINE_MS, STARTING_SUPERVISOR_WAIT_MS, SUPERVISOR_TEARDOWN_LOCK_WAIT_MS, resolveModelsRoot,
+  HANDSHAKE_DEADLINE_MS, SUPERVISOR_TEARDOWN_LOCK_WAIT_MS, resolveModelsRoot,
 } from './constants.js';
 import { resolveRuntimeDirectoryWithBranch } from './discovery.js';
 import { buildLlamaComparedCore, isLlamaUnitItems, type LlamaUnitItems } from './llama-profile.js';
@@ -28,6 +28,17 @@ import { installSpaceBrokerSlot, lookupSpaceBrokerSlot } from './realm-slot.js';
 import { readSpaceRefusal, refusalBinds, type SpaceRefusalRecord } from './space-refusal.js';
 
 export const LLAMA_BINDING = 'llamacpp-cuda/q8_0' as const;
+
+/**
+ * How long an establishing client waits for this realm's supervisor while it answers health `starting`, i.e.
+ * while the 8B worker loads. Nomic's STARTING_SUPERVISOR_WAIT_MS (10 s) is shorter than the 8B's measured
+ * cold start (G-COLD), and a client whose wait expires refuses the call, which the realm mirror records as an
+ * outage: every first use after an idle retirement would then read as an outage, contrary to 12.7 (cold start
+ * is not an outage). So the wait is the worker's own READY deadline (worker-host `readyDeadlineMs` default and
+ * llama-native's startup loop, both 180 s): a supervisor stays `starting` no longer than that, a refusing one
+ * answers `draining` and is not waited on, and a question is still bounded by its foreground patience.
+ */
+export const LLAMA_START_WAIT_MS = 180_000;
 
 /** Same recipe as stream B's family names (`space-families.ts` space8): the first 8 hex of the space digest. */
 export function spaceRealmKey(space: Pick<VectorSpace, 'spaceId'>): string {
@@ -82,14 +93,24 @@ export type SpaceBrokerResult =
   | { readonly ok: false; readonly reason: 'space_unavailable_here' | 'binding_not_admitted' | 'realm_composition_conflict' };
 
 /** Only the 8B space has an engine binding in this build. */
-export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptions): SpaceBrokerResult {
-  if (space.label !== 'Qwen3-Embedding-8B/q8_0/tq1') return { ok: false, reason: 'binding_not_admitted' };
+/** The composition's static refusals, process-free (shared with spaceServableHere): binding, mode, platform, U. */
+export function spaceBrokerPrecondition(space: VectorSpace, options: SpaceBrokerOptions,
+  platform: { readonly os: string; readonly arch: string } = { os: process.platform, arch: process.arch }):
+  'binding_not_admitted' | 'space_unavailable_here' | null {
+  if (space.label !== 'Qwen3-Embedding-8B/q8_0/tq1') return 'binding_not_admitted';
   // No CPU path (2.2.5): CPU-only computers keep their own nomic space.
-  if ((options.embeddingMode ?? 'gpu') !== 'gpu') return { ok: false, reason: 'space_unavailable_here' };
-  if (process.platform !== 'win32' || process.arch !== 'x64') return { ok: false, reason: 'space_unavailable_here' };
+  if ((options.embeddingMode ?? 'gpu') !== 'gpu') return 'space_unavailable_here';
+  // The pinned engine build is Windows x64 CUDA only.
+  if (platform.os !== 'win32' || platform.arch !== 'x64') return 'space_unavailable_here';
+  if (!isLlamaUnitItems(options.unitItems ?? bindingCostFor(LLAMA_BINDING)!.unitItems)) return 'binding_not_admitted';
+  return null;
+}
+
+export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptions): SpaceBrokerResult {
+  const refused = spaceBrokerPrecondition(space, options);
+  if (refused !== null) return { ok: false, reason: refused };
   const cost = bindingCostFor(LLAMA_BINDING)!;
-  const unitItems = options.unitItems ?? cost.unitItems;
-  if (!isLlamaUnitItems(unitItems)) return { ok: false, reason: 'binding_not_admitted' };
+  const unitItems = (options.unitItems ?? cost.unitItems) as LlamaUnitItems;
   const profile = buildLlamaComparedCore(unitItems);
   const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
   const runtimeDirectory = spaceRuntimeDirectory(options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch().path, space);
@@ -115,7 +136,7 @@ export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptio
     llamaUnitItems: unitItems,
     ...(options.artifactReceiptPath === undefined ? {} : { artifactReceiptPath: options.artifactReceiptPath }),
     lockWaitMs: SUPERVISOR_TEARDOWN_LOCK_WAIT_MS,
-    startWaitMs: STARTING_SUPERVISOR_WAIT_MS,
+    startWaitMs: LLAMA_START_WAIT_MS,
     failureBound: {
       threshold: CROSS_GENERATION_FAILURE_THRESHOLD,
       windowMs: CROSS_GENERATION_FAILURE_WINDOW_MS,
