@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream, type BigIntStats } from 'node:fs';
 import { readFile, stat, writeFile, rename, unlink } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
+import { samsDebug } from './debug.js';
 
 export interface ModelArtifact { readonly path: string; readonly bytes: number; readonly sha256: string }
 export const LLAMA_CPP_BUILD = Object.freeze({ tag: 'b11811', commit: 'dfeea520058802ef3528d7a262d3fc4a91268cf9',
@@ -86,8 +87,11 @@ export const QWEN3_8B_ARTIFACTS: readonly ModelArtifact[] = Object.freeze([QWEN3
 
 interface ArtifactStamp extends ModelArtifact { readonly mtimeNs: string }
 export interface ModelArtifactReceipt { readonly version: 1; readonly files: readonly ArtifactStamp[] }
-export type ArtifactVerification = { readonly ok: true; readonly receipt: ModelArtifactReceipt; readonly rehashed: number }
-  | { readonly ok: false; readonly reason: 'artifact_absent' | 'artifact_size' | 'artifact_hash' | 'artifact_changed' | 'receipt_unwritable'; readonly path: string };
+export type ArtifactVerification = {
+  readonly ok: true; readonly receipt: ModelArtifactReceipt; readonly rehashed: number;
+  /** A matching receipt is on disk (newly written or reused). False does not invalidate verified artifact bytes. */
+  readonly receiptPersisted: boolean;
+} | { readonly ok: false; readonly reason: 'artifact_absent' | 'artifact_size' | 'artifact_hash' | 'artifact_changed'; readonly path: string };
 export interface ArtifactVerificationOptions {
   /** Compiled manifests only. Injection supports small deterministic fixtures without hashing an 8 GB model. */
   readonly artifacts?: readonly ModelArtifact[];
@@ -96,6 +100,8 @@ export interface ArtifactVerificationOptions {
 export function modelArtifactReceiptPath(root: string): string {
   return join(root, dirname(QWEN3_8B_GGUF.path), 'sams-artifact-receipt.json');
 }
+/** Diagnostic deduplication only; this never caches artifact validity or avoids a hash. */
+const warnedReceiptWrites = new Set<string>();
 function artifactPath(root: string, relative: string): string {
   if (isAbsolute(relative) || relative.split(/[\\/]/).some(part => part === '..' || part === '')) {
     throw new Error('CP108_INVALID_ARTIFACT_PATH');
@@ -155,8 +161,12 @@ async function checkModelArtifacts(root: string, options: ArtifactVerificationOp
       await rename(temporary, receiptPath);
     } catch {
       await unlink(temporary).catch(() => {});
-      return { ok: false, reason: 'receipt_unwritable', path: receiptPath };
+      if (!warnedReceiptWrites.has(receiptPath)) {
+        warnedReceiptWrites.add(receiptPath);
+        samsDebug.warn('model-artifacts', 'Verified artifacts have no new receipt; later starts will rehash', { reason: 'receipt_unwritable' });
+      }
+      return { ok: true, receipt, rehashed, receiptPersisted: false };
     }
   }
-  return { ok: true, receipt, rehashed };
+  return { ok: true, receipt, rehashed, receiptPersisted: true };
 }
