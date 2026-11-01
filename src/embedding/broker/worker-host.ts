@@ -154,6 +154,7 @@ import {
 import type { WorkerDispatchOutcome, WorkerHost } from './supervisor.js';
 import { FramedChannel, type ReadableByteSource } from './worker-transport.js';
 import { GpuStderrClassifier, inFlightSummary, type GpuWorkerFailureFacts, type GpuInFlight } from './gpu-incidents.js';
+import type { SpaceRefusal } from './space-refusal.js';
 
 /* ------------------------------------------------------------------------- */
 /* The worker's READY frame, structurally rather than by import               */
@@ -761,11 +762,25 @@ export class BrokerWorkerHost implements WorkerHost {
     const g = this.lastIncident;
     if (this.effectiveProvider === 'cpu' || g === null) return null;
     const classified = g.stderr?.classifier.snapshot();
-    return { workerGeneration: g.workerGeneration, binding: 'webgpu/fp16',
+    return { workerGeneration: g.workerGeneration,
+      binding: this.effectiveProvider === 'llamacpp-cuda' ? 'llamacpp-cuda/q8_0' : 'webgpu/fp16',
       phase: g.retiring ? 'retiring' : g.readyAtMs === null ? g.stderr?.classifier.startupPhase() ?? 'loading'
         : g.inFlight ? 'serving' : 'idle',
       readyAtMs: g.readyAtMs, requestsServed: g.requestsServed, inFlight: g.inFlight,
       exitCode: g.exitCode, fatalClass: classified?.fatalClass ?? 'unknown', cause: classified?.cause ?? 'none' };
+  }
+
+  /**
+   * CP-stm-108 2.2.5: the engine worker's pre-READY setup or capacity refusal, from its closed
+   * stderr line, or null. Any other start failure (an incident, a port, a timeout) is null here
+   * and keeps CP-106's path.
+   */
+  setupRefusal(): SpaceRefusal | null {
+    const g = this.lastIncident;
+    if (this.effectiveProvider !== 'llamacpp-cuda' || g === null || g.readyAtMs !== null) return null;
+    const fact = g.stderr?.classifier.llamaFailure() ?? null;
+    if (fact === null || (fact.kind !== 'model_setup_refused' && fact.kind !== 'insufficient_gpu_memory')) return null;
+    return { kind: fact.kind, cause: fact.cause, totalMiB: fact.totalMiB, needMiB: fact.needMiB };
   }
 
   private readonly waiters = new Map<string, Waiter>();
@@ -1318,6 +1333,10 @@ export class BrokerWorkerHost implements WorkerHost {
       await killChild('worker_start_unwound', `start failed before READY: ${(error as Error).message}`);
       await custody.dispose();
       this.generationState = null;
+      // CP-stm-108: the exit can win the race with the worker's last stderr chunk, which carries
+      // its closed failure line. Bounded (STDERR_SETTLE_BOUND_MS), and the child is already dead.
+      // Engine workers only: ONNX start failures keep their existing timing.
+      if (this.effectiveProvider === 'llamacpp-cuda') await generation.stderr.settled();
       throw error;
     }
   }
