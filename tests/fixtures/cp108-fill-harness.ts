@@ -351,7 +351,9 @@ function textProgress(db: Database, consumer: VectorConsumer, pieceCounts: Map<n
   const row = readVectorConsumer(db, consumer); if (!row) return null;
   const f = consumerFamilies(db, consumer, row).find(x => x.set?.space.spaceId === Q.spaceId && x.present);
   if (!f) return null;
+  const cs = performance.now();
   const c = familyCounts(db, consumer, f);
+  const countMs = Math.round((performance.now() - cs) * 10) / 10;
   let texts = c.current, done = c.complete;
   if (consumer === 'state' && pieceCounts && f.set?.pieces) {
     const totalPieces = [...pieceCounts.values()].reduce((a, n) => a + n, 0);
@@ -359,7 +361,7 @@ function textProgress(db: Database, consumer: VectorConsumer, pieceCounts: Map<n
     texts += totalPieces; done += donePieces;
   }
   return { role: f.role, items: { total: c.current + (consumer === 'state' ? c.piecesComplete + c.piecesPending : 0), pending: c.pending },
-    texts: { total: texts, done }, unembeddable: c.unembeddable };
+    texts: { total: texts, done }, unembeddable: c.unembeddable, countMs };
 }
 async function descendants(rootPid: number): Promise<{ pid: number; ppid: number; name: string; cmd: string }[]> {
   const ps = Bun.spawn(['powershell', '-NoProfile', '-Command',
@@ -421,7 +423,7 @@ if (cmd === 'rehearse') {
         const got = r.vectors.filter(Boolean).length;
         calls++; texts += got;
         r.vectors.forEach((vec, i) => { if (vec) { const k = new Bun.CryptoHasher('sha256').update(batch[i]!).digest('hex').slice(0, 24); hashes.set(k, (hashes.get(k) ?? 0) + 1); } });
-        appendFileSync(textsLog, JSON.stringify({ at, n: batch.length, ms: Math.round(performance.now() - s), got, failureClass: r.failureClass ?? null }) + '\n');
+        appendFileSync(textsLog, JSON.stringify({ at, n: batch.length, units2048: batch.reduce((a, t) => a + Math.min(t.length, 2048), 0), ms: Math.round(performance.now() - s), got, failureClass: r.failureClass ?? null }) + '\n');
         return r;
       };
     } }) as EmbeddingProvider;
@@ -524,6 +526,7 @@ if (cmd === 'rehearse') {
     await runtime.resume('maintenance');
   }
   result.switchedAt = switchedAt; result.runMs = ms() - runStart;
+  { const s = performance.now(); await createSpaceSwitchSupervisor(db, env, resolver).advance(); result.steadyAdvanceMs = Math.round((performance.now() - s) * 10) / 10; }
   await writer;
   for (let i = 0; i < writesAfter; i++) { await ordinaryWrite('after'); await Bun.sleep(1000); }
   sampling = false; await sampler; await kills;
