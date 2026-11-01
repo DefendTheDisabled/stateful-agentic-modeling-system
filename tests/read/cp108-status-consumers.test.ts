@@ -38,6 +38,7 @@ afterEach(() => {
 });
 const fresh = () => { const db = migratedDb(); opened.push(db); return db; };
 const env = (over: Partial<SpaceSwitchEnvironment> = {}): SpaceSwitchEnvironment => ({
+  backstopFederation: { kind: 'none' },
   selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true, ...over });
 const STATE = ['state'] as const;
 const DEFAULT_CONFIG = { embedding_gpu_space: NOMIC_GPU_SPACE_LABEL, embedding_retired_spaces: [] as string[], embedding_mode: 'gpu' as const,
@@ -331,7 +332,7 @@ test('a refusal written by the 8B realm during a declared outage is read through
   spaceAvailabilityHooks(Q.spaceId).enterUnavailable('broker_unavailable', 1, 1);
   let report = await status(db, { provider });
   expect(report.embedding_service.models[0]).toMatch(/^Qwen3-8B \(active for entries\): down since /);
-  writeSpaceRefusal(dir, { kind: 'insufficient_gpu_memory', cause: 'gpu_out_of_memory', totalMiB: 8192, needMiB: 10996 }, Date.now());
+  writeSpaceRefusal(dir, { kind: 'insufficient_gpu_memory', cause: 'gpu_out_of_memory', totalMiB: 8192, needMiB: 10996 }, Date.now(), []);
   report = await status(db, { provider });
   expect(report.embedding_service.models[0]).toContain("refused. This computer's GPU (8,192 MiB) cannot hold the Qwen3-8B model (it needs about 10,996 MiB");
 });

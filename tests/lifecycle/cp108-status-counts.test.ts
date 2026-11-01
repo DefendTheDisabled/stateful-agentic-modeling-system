@@ -22,7 +22,7 @@ afterEach(() => {
   for (const db of opened.splice(0)) { try { db.close(); } catch { /* closed */ } }
 });
 const fresh = () => { const db = migratedDb(); opened.push(db); return db; };
-const env = (): SpaceSwitchEnvironment => ({ selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu',
+const env = (): SpaceSwitchEnvironment => ({ backstopFederation: { kind: 'none' }, selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu',
   canServe: () => true, vecLoaded: true });
 const STATE = ['state'] as const;
 const REFUSED = JSON.stringify({ reason: 'input_too_long' });

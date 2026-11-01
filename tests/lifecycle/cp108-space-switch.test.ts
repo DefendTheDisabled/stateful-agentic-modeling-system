@@ -45,6 +45,7 @@ afterEach(() => {
 });
 const fresh = (path = ':memory:') => { const db = migratedDb(path); opened.push(db); return db; };
 const env = (over: Partial<SpaceSwitchEnvironment> = {}): SpaceSwitchEnvironment => ({
+  backstopFederation: { kind: 'none' },
   selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true, ...over,
 });
 const STATE = ['state'] as const;
@@ -317,7 +318,7 @@ test('backstop: a retained family 90 days old and a parked target 90 days old ar
   // The nomic backstop requires a readable registry with no nomic-active peer.
   const federationRoot = createIsolatedTestDir('cp108-backstop-empty-'); dirs.push(federationRoot);
   const fed = openFederation(federationRoot); opened.push(fed);
-  const guarded = { ...e, federationRoot };
+  const guarded: SpaceSwitchEnvironment = { ...e, backstopFederation: { kind: 'configured', root: federationRoot } };
   db.exec("UPDATE vector_consumers SET retained_at=datetime('now','-89 days') WHERE consumer='state'");
   reconcileVectorConsumers(db, guarded);
   expect(row(db).retained_table).toBe('vec_state_entries');

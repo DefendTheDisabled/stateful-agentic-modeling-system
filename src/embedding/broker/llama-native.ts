@@ -60,8 +60,8 @@ export function llamaEnvironment(configRoot: string, key: string, source: NodeJS
   return { ...env, PROGRAMDATA: configRoot, APPDATA: configRoot, LLAMA_API_KEY: key };
 }
 function cuda0MemoryMiB(text: string): { total: number; free: number } | null {
-  // --list-devices has no prefix; common_params_print_info uses common_param at launch verbosity 4.
-  const match = /^\s*(?:common_params?(?:_print_info)?:\s*)?(?:-\s*)?CUDA0\s*:\s*[^\r\n]*?\((\d+) MiB,\s*(\d+) MiB free\)/m.exec(text);
+  // --list-devices is bare; startup common_param messages follow the logger's timestamp/level/component.
+  const match = /(?:\bcommon_params?(?:_print_info)?:|^)[ \t]*(?:-[ \t]*)?CUDA0[ \t]*:[^\r\n]*?\((\d+) MiB,[ \t]*(\d+) MiB free\)/m.exec(text);
   if (!match) return null;
   const total = Number(match[1]), free = Number(match[2]);
   return Number.isSafeInteger(total) && total > 0 && Number.isSafeInteger(free) && free >= 0 && free <= total ? { total, free } : null;

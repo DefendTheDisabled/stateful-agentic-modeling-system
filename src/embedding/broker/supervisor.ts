@@ -70,7 +70,7 @@
 import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { appendGpuIncident, makeGpuIncident, type GpuIncidentExit, type GpuIncidentStep } from './gpu-incidents.js';
-import { writeSpaceRefusal, type SpaceRefusal } from './space-refusal.js';
+import { spaceModelFiles, writeSpaceRefusal, type SpaceRefusal } from './space-refusal.js';
 
 import type { BrokerChannelAdapter, BrokerRestrictedEndpoint } from './adapter.js';
 import {
@@ -2900,7 +2900,10 @@ export async function runSupervisor(
       gpuIncident: recordGpuFailure,
       // CP-stm-108 2.2.5: written before the condition is published, so a client that sees the
       // realm unavailable can already read why.
-      setupRefused: (refusal) => { setupRefusalRecorded = true; writeSpaceRefusal(args.runtimeDirectory, refusal, nowMs()); },
+      setupRefused: (refusal) => {
+        setupRefusalRecorded = true;
+        writeSpaceRefusal(args.runtimeDirectory, refusal, nowMs(), spaceModelFiles(args.cacheRoot, args.artifactReceiptPath));
+      },
     },
   );
 

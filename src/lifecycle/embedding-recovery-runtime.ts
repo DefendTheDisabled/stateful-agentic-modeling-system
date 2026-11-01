@@ -167,15 +167,16 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
     // target fills. A consumer's error is logged and the next consumer still runs.
     families: async () => {
       if (!live() || !provider || !options.vecAvailable) return 0;
-      let embedded = 0;
+      let embedded = 0, resolved = 0;
       for (const consumer of VECTOR_CONSUMERS) {
         try {
-          embedded += (await drainSpaceFamilies(db, provider, { owner: options.owner, signal, resolver, consumers: [consumer],
-            roles: ['active', 'retained'] })).embedded;
+          const out = await drainSpaceFamilies(db, provider, { owner: options.owner, signal, resolver, consumers: [consumer],
+            roles: ['active', 'retained'] });
+          embedded += out.embedded; resolved += out.refused;
         } catch (error) { if (live()) logError(error); }
         if (!live()) break;
       }
-      return embedded;
+      return { embedded, resolved };
     },
     // CP-stm-108 §2.5.3/§2.5.4: target fills last, one consumer at a time in the fill order, each followed by the check
     // and commit, so a completed target switches without waiting for another consumer's fill (ISC 14143). The pass's
@@ -184,18 +185,18 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
     targets: async () => {
       if (!live() || !provider || !options.vecAvailable) return 0;
       const budget = options.targetCallsPerPass ?? TARGET_FILL_CALLS_PER_PASS;
-      let embedded = 0, calls = 0;
+      let embedded = 0, resolved = 0, calls = 0;
       for (const consumer of VECTOR_CONSUMERS) {
         try {
           const out = await drainSpaceFamilies(db, provider, { owner: options.owner, signal, resolver, consumers: [consumer],
             roles: ['target'], maxCalls: budget - calls });
-          embedded += out.embedded; calls += out.calls;
+          embedded += out.embedded; resolved += out.refused; calls += out.calls;
         } catch (error) { if (live()) logError(error); }
         if (!live()) break;
         await advanceSwitch();
         if (!live() || calls >= budget) break;
       }
-      return embedded;
+      return { embedded, resolved };
     },
     files: async () => live() ? await (options.watcher()?.resumePendingEmbeddings() ?? Promise.resolve(0)) : 0,
     sessions: async () => live() ? await options.sessionRunner.resumePending() : 0,

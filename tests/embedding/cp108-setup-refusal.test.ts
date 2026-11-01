@@ -8,7 +8,7 @@ import { GpuStderrClassifier, appendGpuIncident, makeGpuIncident, parseGpuIncide
   from '../../src/embedding/broker/gpu-incidents.js';
 import { LlamaFailure } from '../../src/embedding/broker/llama-native.js';
 import { Supervisor, type WorkerHost, type SupervisorDiagnostic } from '../../src/embedding/broker/supervisor.js';
-import { SPACE_REFUSAL_FILE, readSpaceRefusal, refusalBinds, writeSpaceRefusal, type SpaceRefusal }
+import { SPACE_REFUSAL_FILE, readSpaceRefusal, refusalBinds, watchedFilesFingerprint, writeSpaceRefusal, type SpaceRefusal }
   from '../../src/embedding/broker/space-refusal.js';
 import { bindingSpaceRefusal, spaceRuntimeDirectory } from '../../src/embedding/broker/space-broker.js';
 import { BrokerWorkerHost } from '../../src/embedding/broker/worker-host.js';
@@ -107,19 +107,29 @@ describe('CP108 2.2.5: the supervisor keeps refusals off CP-106\'s incident path
 describe('CP108 2.2.5: the refusal record and its retry rule', () => {
   test('round trip; malformed or foreign records read as no refusal', () => {
     const dir = directory('record'), at = Date.now();
-    writeSpaceRefusal(dir, REFUSAL, at);
-    expect(readSpaceRefusal(dir)).toEqual({ schema: 'sams.broker.space-refusal/1', ...REFUSAL, atMs: at });
-    writeFileSync(join(dir, SPACE_REFUSAL_FILE), JSON.stringify({ schema: 'sams.broker.space-refusal/1', ...REFUSAL, cause: 'C:\\path', atMs: at }));
+    writeSpaceRefusal(dir, REFUSAL, at, []);
+    expect(readSpaceRefusal(dir)).toEqual({ schema: 'sams.broker.space-refusal/2', ...REFUSAL, atMs: at, filesFingerprint: null });
+    writeFileSync(join(dir, SPACE_REFUSAL_FILE), JSON.stringify({ schema: 'sams.broker.space-refusal/2', ...REFUSAL, cause: 'C:\\path', atMs: at, filesFingerprint: null }));
+    expect(readSpaceRefusal(dir)).toBeNull();
+    writeSpaceRefusal(dir, SETUP, at, []);
+    const setup = readSpaceRefusal(dir)!;
+    expect(setup.filesFingerprint).toMatch(/^[0-9a-f]{64}$/);
+    for (const filesFingerprint of [null, '', 'a'.repeat(63)]) {
+      writeFileSync(join(dir, SPACE_REFUSAL_FILE), JSON.stringify({ ...setup, filesFingerprint }));
+      expect(readSpaceRefusal(dir)).toBeNull();
+    }
+    // An old record has no captured observation; it cannot supply the new retry predicate.
+    writeFileSync(join(dir, SPACE_REFUSAL_FILE), JSON.stringify({ schema: 'sams.broker.space-refusal/1', ...SETUP, atMs: at }));
     expect(readSpaceRefusal(dir)).toBeNull();
     expect(readSpaceRefusal(directory('absent'))).toBeNull();
   });
-  test('a setup refusal binds within this process\'s life while no watched file changed after it; a capacity refusal ignores file changes', async () => {
+  test('a setup refusal binds while its captured metadata matches; a capacity refusal ignores file changes', async () => {
     const dir = directory('binds'), model = join(dir, 'model.gguf'), dll = join(dir, 'ggml-cuda.dll');
     const old = new Date(Date.now() - 60_000);
     for (const f of [model, dll]) { writeFileSync(f, 'x'); utimesSync(f, old, old); }
     await sleep();
     const at = Date.now();
-    writeSpaceRefusal(dir, SETUP, at); const setup = readSpaceRefusal(dir);
+    writeSpaceRefusal(dir, SETUP, at, [model, dll]); const setup = readSpaceRefusal(dir);
     expect(refusalBinds(setup, [model, dll], at - 1)?.kind).toBe('model_setup_refused');
     // A plugin restart after the refusal retries once.
     expect(refusalBinds(setup, [model, dll], at + 1)).toBeNull();
@@ -128,17 +138,15 @@ describe('CP108 2.2.5: the refusal record and its retry rule', () => {
     expect(refusalBinds(setup, [model, dll], at - 1)).toBeNull();
     utimesSync(model, old, old);
     // A bundle file re-copied keeping its old modified time (Explorer, robocopy /COPY:DAT) retries by its change time.
-    const binds = (files: string[]) => refusalBinds(setup, files, at - 1);
-    expect(binds([dll])?.kind).toBe('model_setup_refused');   // untouched since the refusal
-    expect(binds([model])).toBeNull();                         // its times were set back, but its change time is later
+    expect(refusalBinds(setup, [model, dll], at - 1)).toBeNull(); // mtime restored, but the captured change time differs
     const dir2 = directory('binds2'), kept = join(dir2, 'llama.dll'); writeFileSync(kept, 'x'); utimesSync(kept, old, old);
-    await sleep(); const at2 = Date.now(); writeSpaceRefusal(dir2, SETUP, at2); const setup2 = readSpaceRefusal(dir2);
+    await sleep(); const at2 = Date.now(); writeSpaceRefusal(dir2, SETUP, at2, [kept]); const setup2 = readSpaceRefusal(dir2);
     expect(refusalBinds(setup2, [kept], at2 - 1)?.kind).toBe('model_setup_refused');   // ... control: untouched since
     rmSync(kept); writeFileSync(kept, 'x'); utimesSync(kept, old, old);
     expect(statSync(kept).mtimeMs).toBeLessThan(at2);
     expect(refusalBinds(setup2, [kept], at2 - 1)).toBeNull();
     // Capacity: the card's total cannot change within a process; a replaced file does not retry it, a restart does.
-    writeSpaceRefusal(dir2, REFUSAL, at2 + 10); const capacity = readSpaceRefusal(dir2);
+    writeSpaceRefusal(dir2, REFUSAL, at2 + 10, []); const capacity = readSpaceRefusal(dir2);
     expect(refusalBinds(capacity, [kept, model], at2 - 1)?.kind).toBe('insufficient_gpu_memory');
     expect(refusalBinds(capacity, [kept, model], at2 + 11)).toBeNull();
   });
@@ -151,7 +159,7 @@ describe('CP108 2.2.5: the refusal record and its retry rule', () => {
     // Control first: no record, no CP-106 schedule -> due -> the call is admitted as the attempt.
     const due = providerForSpace(t, QWEN3_8B_SPACE.spaceId);
     expect(due.provider).not.toBeNull(); expect('attempt' in due && due.attempt).toBe('recovery');
-    writeSpaceRefusal(dir, REFUSAL, Date.now());
+    writeSpaceRefusal(dir, REFUSAL, Date.now(), []);
     expect(providerForSpace(t, QWEN3_8B_SPACE.spaceId)).toEqual({ provider: null, reason: 'insufficient_gpu_memory' });
     expect(spaceHealth(QWEN3_8B_SPACE.spaceId)).toEqual({ state: 'unservable', reason: 'insufficient_gpu_memory',
       refusal: { cause: 'none', totalMiB: 11264, needMiB: 11676 } });
@@ -179,7 +187,7 @@ describe('CP108 S1-01: a latched setup refusal is retried after a watched file c
   test.skipIf(process.platform !== 'win32')('latched cell -> a bundle file re-copied -> the next call is admitted; unchanged files keep refusing; a fresh refusal latches again', async () => {
     const w = await watchedRoot('lift');
     expect(providerForSpace(w.t, ID).provider).not.toBeNull();            // cold control: lazy composition is admitted
-    const at = Date.now(); writeSpaceRefusal(w.dir, SETUP, at);
+    const at = Date.now(); writeSpaceRefusal(w.dir, SETUP, at, w.files);
     spaceAvailabilityHooks(ID).enterUnavailable('broker_unavailable', 1, 1);
     expect(providerForSpace(w.t, ID)).toEqual({ provider: null, reason: 'model_setup_refused' });
     expect(spaceHealth(ID)).toMatchObject({ state: 'unservable', reason: 'model_setup_refused', refusedAtMs: at });
@@ -195,7 +203,7 @@ describe('CP108 S1-01: a latched setup refusal is retried after a watched file c
     expect(spaceServableHere(w.t, ID)).toEqual({ servable: true });
     expect(bindingSpaceRefusal(QWEN3_8B_SPACE, w.options)).toBeNull();   // establishment's own record check agrees
     // The retry fails the same way: its new record latches again, and unchanged files keep it.
-    await sleep(); const at2 = Date.now(); writeSpaceRefusal(w.dir, SETUP, at2);
+    await sleep(); const at2 = Date.now(); writeSpaceRefusal(w.dir, SETUP, at2, w.files);
     spaceAvailabilityHooks(ID).enterUnavailable('broker_unavailable', 2, 2);
     for (let i = 0; i < 3; i++) expect(providerForSpace(w.t, ID)).toEqual({ provider: null, reason: 'model_setup_refused' });
     expect(spaceHealth(ID)).toMatchObject({ state: 'unservable', refusedAtMs: at2 });
@@ -203,15 +211,16 @@ describe('CP108 S1-01: a latched setup refusal is retried after a watched file c
   test.skipIf(process.platform !== 'win32')('the GGUF and the receipt are watched too; the host artifact refusal (no record) lifts the same way', async () => {
     const w = await watchedRoot('lift-artifact');
     for (const pick of [(f: string) => f.toLowerCase().endsWith('.gguf'), (f: string) => f === w.files.at(-1)]) {
-      const at = Date.now(); setSpaceUnservable(ID, 'model_setup_refused', { cause: 'artifact', totalMiB: null, needMiB: null }, at);
+      const at = Date.now(); setSpaceUnservable(ID, 'model_setup_refused', { cause: 'artifact', totalMiB: null, needMiB: null },
+        { atMs: at, filesFingerprint: watchedFilesFingerprint(w.files) });
       expect(providerForSpace(w.t, ID)).toEqual({ provider: null, reason: 'model_setup_refused' });
       await sleep(); w.recopy(w.files.find(pick)!);
       expect(providerForSpace(w.t, ID).provider).not.toBeNull();
     }
   });
-  test.skipIf(process.platform !== 'win32')('control: a capacity refusal holds for the process even when model files change; a setup refusal without a time is not lifted', async () => {
+  test.skipIf(process.platform !== 'win32')('control: capacity stays sticky after file changes; setup without a captured observation is not lifted', async () => {
     const w = await watchedRoot('capacity');
-    const at = Date.now(); writeSpaceRefusal(w.dir, REFUSAL, at);
+    const at = Date.now(); writeSpaceRefusal(w.dir, REFUSAL, at, []);
     spaceAvailabilityHooks(ID).enterUnavailable('broker_unavailable', 1, 1);
     expect(providerForSpace(w.t, ID)).toEqual({ provider: null, reason: 'insufficient_gpu_memory' });
     await sleep(); for (const f of w.files) w.recopy(f);

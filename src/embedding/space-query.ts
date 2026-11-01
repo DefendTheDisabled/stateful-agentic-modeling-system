@@ -64,7 +64,7 @@ function recoveryGate(options: SpaceBrokerOptions, now: number):
  * spaceServableHere. Process-free: it never composes a broker, starts a supervisor or worker, or reads the model.
  * Cost: a WeakMap lookup and the in-process health cell; only during a declared 8B outage, one read of the realm's
  * small refusal record plus up to 58 stats (bindingSpaceRefusal); only while a setup refusal holds, up to 58 stats
- * (the 57 pinned files and the receipt; it stops at the first changed one). No timer.
+ * (the 57 pinned files and the receipt, compared with their metadata captured at refusal). No timer.
  */
 type SpaceGate =
   | { readonly kind: 'nomic' }
@@ -85,11 +85,11 @@ function spaceGate(provider: EmbeddingProvider, spaceId: string): SpaceGate {
   if (precondition !== null) return { kind: 'refused', reason: precondition };
   const health = spaceHealth(spaceId);
   if (health.state === 'unservable') {
-    // 2.2.5: a setup refusal is retried once a watched file changed after it (a replaced or newly copied file);
+    // 2.2.5: a setup refusal is retried once watched metadata differs from its refusal-time observation;
     // the call that sees the change starts that retry. A capacity refusal holds for the process: the card's total
     // memory cannot change while it runs, so only a restart retries it.
-    const lifted = health.reason === 'model_setup_refused' && health.refusedAtMs !== undefined
-      && setupRefusalLifted(options, health.refusedAtMs);
+    const lifted = health.reason === 'model_setup_refused' && health.refusedFilesFingerprint !== undefined
+      && setupRefusalLifted(options, health.refusedFilesFingerprint);
     if (!lifted) return { kind: 'refused', reason: health.reason ?? 'space_unavailable_here' };
     liftSpaceRefusal(spaceId);
   }
