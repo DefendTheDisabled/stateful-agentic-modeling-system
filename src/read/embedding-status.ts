@@ -632,7 +632,8 @@ function renderConsumers(db: Database, ctx: SpaceStatusContext, statuses: readon
       lines.push(retired
         ? `retained ${spaceText(r)}: the move off the ${model} model is finalised on this computer, so this copy is removed at this project's next open`
         : `retained ${spaceText(r)} for rollback, kept current${left}; removed when the user finalises the move off the ${model} model on `
-          + `this computer, otherwise at this project's first open on or after ${s.retainedUntil ? localOffsetTime(s.retainedUntil) : 'its 90-day backstop'}`);
+          + `this computer, otherwise at this project's first open on or after ${s.retainedUntil ? localOffsetTime(s.retainedUntil) : 'its 90-day backstop'}`
+          + (r.legacy ? ' (later while another registered project still searches with nomic)' : ''));
     } else if (!active.legacy && !s.target) { // with a target, the return is already under way (its line above)
       lines.push('no rollback copy is kept (its nomic family was removed); returning to nomic is `space pin`, which makes its vectors again '
         + '(minutes for entries, hours for files and sessions): a model decision, not an outage remedy');
