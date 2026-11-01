@@ -108,7 +108,9 @@ test('pin to the 8B: a target is created, filled, checked and committed; nomic b
   expect(r.active_since).not.toBeNull(); expect(r.retained_at).not.toBeNull();
   expect(oplog.map(line => line.action)).toEqual(['pinned', 'target_created', 'switched']);
   expect(oplog.every(line => line.event === 'vector_space_change' && line.consumer === 'state' && typeof line.project === 'string')).toBe(true);
-  expect(JSON.stringify(oplog)).not.toContain('switch test'); // the reason stays in the database
+  // The command's reason is in its own line only (12.5 S3 replaced 2.14's event record; owner ruling 2026-10-31).
+  expect(oplog.find(line => line.action === 'pinned')?.reason).toBe('switch test');
+  expect(oplog.filter(line => line.action !== 'pinned').some(line => 'reason' in line)).toBe(false);
   // Stable afterwards: nothing more to do.
   const writes = db.query<{ n: number }, []>('SELECT total_changes() AS n').get()!.n;
   expect(await createSpaceSwitchSupervisor(db, e, resolverFor(provider)).advance()).toEqual({ switched: [], checks: {} });

@@ -11,9 +11,9 @@
  * Failures (S2): any failed call while the realm is serving adds one attempt to each row of that call and backs the row
  * off (30 s × 2^(attempts − 1), at most 24 h); a row with two or more attempts is dispatched alone; a store or a text
  * change resets it. Only an input refusal (input_too_long) makes a row unembeddable. A realm that is not serving
- * (providerForSpace returns no provider) gets no dispatch and no attempt.
+ * (stream A returns no provider for the space) gets no dispatch and no attempt.
  *
- * Embedding goes through stream A's providerForSpace and CP-111's embedDrainBatch (refusal and item isolation), storing
+ * Embedding goes through stream A's background provider for the space (spaceProviders) and CP-111's embedDrainBatch (refusal and item isolation), storing
  * through CP-106's storeVector. No transaction is held over an await.
  */
 import type { Database } from 'bun:sqlite';
@@ -23,7 +23,7 @@ import { ENTRY_TYPES } from '../types.js';
 import { samsDebug } from '../core/debug.js';
 import { REQUIRED_FILE_LAYOUT_VERSION } from '../core/file-layout-schema.js';
 import { embedDrainBatch, type InputRefusal } from '../embedding/drain-batch.js';
-import { providerForSpace } from '../embedding/space-query.js';
+import { spaceProviders } from '../embedding/space-query.js';
 import {
   consumerFamilies, PIECE_THRESHOLD_UNITS, PIECES_CHUNKER_VERSION, VECTOR_CONSUMERS,
   type FamilyRole, type SpaceFamilySet, type VectorConsumer,
@@ -47,11 +47,16 @@ const ACTIVE_TYPES = ENTRY_TYPES.map(type => `'${type}'`).join(',');
 
 export type SpaceProviderResolver = (spaceId: string) =>
   { readonly provider: EmbeddingProvider } | { readonly provider: null; readonly reason: MeaningSkipReason };
-/** Stream A's per-space provider; until its implementation is composed the stub's throw reads as not serving. */
+/** Stream A's per-space providers for this database's background work: the family drain and the pre-switch integrity
+ * sample use the space's BACKGROUND provider (ISC 14014); the foreground provider serves questions (F3b). For nomic
+ * both classes are the tool-layer provider itself, so nomic's path is unchanged. A throw reads as not serving. */
 export function defaultSpaceProviderResolver(base: EmbeddingProvider | null): SpaceProviderResolver {
   return spaceId => {
     if (!base) return { provider: null, reason: 'binding_not_admitted' };
-    try { return providerForSpace(base, spaceId); } catch { return { provider: null, reason: 'binding_not_admitted' }; }
+    try {
+      const pair = spaceProviders(base, spaceId);
+      return pair.background ? { provider: pair.background } : { provider: null, reason: pair.reason };
+    } catch { return { provider: null, reason: 'binding_not_admitted' }; }
   };
 }
 
