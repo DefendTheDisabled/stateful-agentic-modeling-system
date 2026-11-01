@@ -106,8 +106,10 @@ export async function prepareStateSearch(homes: readonly StateSearchHome[], prov
   }
   const nomicMaintained = states.every(state => state.metadata.ok && state.metadata.spaces.some(isNomic));
   if (!owlSpace || nomicMaintained) {
-    const nomic = states.flatMap(state => state.metadata.ok ? state.metadata.spaces : []).find(isNomic)?.spaceId;
-    const result = await embed(nomic, true);
+    // The tool-layer provider is this computer's nomic composition (CP-108 space-query.ts).
+    // A home's different artifact/binding cannot choose its query identity: legacy per-home
+    // provenance decides which homes may use the resulting vector. Only OWL binds a full space.
+    const result = await embed(undefined, true);
     if (result.vector || !owlSpace) return complete(classifyStateSearch(states, { owl: false, nomic: !!result.vector }), result);
     missed = result.meaning_skipped || result.semantic_unavailable ? result : missed;
   }
