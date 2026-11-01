@@ -12,8 +12,9 @@ export type VectorMode = 'gpu' | 'cpu_only';
 export type MeaningSkipReason = 'gpu_recovering' | 'gpu_needs_attention' | 'checking' | 'not_migrated'
   | 'legacy_refused' | 'space_mismatch' | 'model_files_differ' | 'mode_conflict'
   | 'binding_not_admitted' | 'query_embedding_missed'
-  // CP-stm-108 (2.14 names; C18 owns their rendered wording): why this computer cannot serve a space.
-  | 'space_unavailable_here' | 'model_setup_refused' | 'insufficient_gpu_memory';
+  // CP-stm-108 (2.14 names; C18 owns their rendered wording): why this computer cannot serve a space,
+  // and (§12.7) a home that no longer keeps the request's space.
+  | 'space_unavailable_here' | 'model_setup_refused' | 'insufficient_gpu_memory' | 'space_not_kept';
 export interface VectorAttribution {
   readonly binding: string;
   readonly modelArtifactManifest: string;
@@ -49,6 +50,8 @@ export const VECTOR_REASON_PHRASES: Readonly<Record<MeaningSkipReason, string>> 
   space_unavailable_here: 'this computer or window cannot serve that model; words only here',
   model_setup_refused: 'the model service refused to start; retrying will not fix it',
   insufficient_gpu_memory: 'this computer cannot hold that model; words only here',
+  // CP-stm-108 §12.7: one query space per request; this project no longer keeps that space's vectors.
+  space_not_kept: 'this project no longer keeps vectors in the model this search used; searched by words here',
 });
 
 // Incumbent webgpu/fp16 is grandfathered by production provenance, not a new
