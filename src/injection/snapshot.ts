@@ -19,12 +19,15 @@ import type { CitedCurrency, SnapshotCurrency } from '../types.js';
 import { queryVector, type QueryVectorResult } from '../embedding/query.js';
 import { startEmbeddingNotice, semanticUnavailableFor } from '../embedding/visibility.js';
 import { recordQueryEmbeddingMiss } from '../core/embedding-operational-log.js';
-import type { VectorSpace } from '../embedding/vector-space.js';
+import { QWEN3_8B_SPACE, type VectorSpace } from '../embedding/vector-space.js';
+import { activeReadSpace, defaultReaderSpaceResolver, type ReaderSpaceResolver } from '../embedding/space-readers.js';
 
 export interface SnapshotSelectionInput {
   projectId: string; projectName: string; selectedAt: string; sessionBoundary: string | null;
   modelBudget: number; indexBudget: number; notifications: CrossProjectNotification[];
   roster: ConfiguredRoster; prompt?: string; provider?: EmbeddingProvider;
+  /** CP-stm-108: test seam for the active space's query provider (production: providerForSpace on `provider`). */
+  spaceResolver?: ReaderSpaceResolver;
 }
 
 /**
@@ -197,10 +200,18 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
   let query: Float32Array | null = null;
   let querySpace: VectorSpace | null = null;
   let queryAttempt: QueryVectorResult | null = null;
+  // CP-stm-108 B2: own project only, so the request space is the state consumer's active space. The 8B embeds the
+  // opening through its own realm (stream A's foreground patience); a miss or outage leaves no match lane, disclosed as
+  // today's (CP 2.7); there is no nomic retry at start. Nomic: today's call exactly.
+  const startSpace = activeReadSpace(db, 'state');
   if (input.indexBudget > 0 && universe.length && input.prompt?.trim() && input.provider) {
     const known = semanticUnavailableFor(input.provider), started = Date.now();
     try {
-      queryAttempt = await queryVector(input.provider, input.prompt, 'start');
+      if (startSpace === 'qwen3-8b') {
+        const served = (input.spaceResolver ?? defaultReaderSpaceResolver(input.provider))(QWEN3_8B_SPACE.spaceId);
+        queryAttempt = served.provider ? await queryVector(served.provider, input.prompt, 'start')
+          : { vector: null, space: null, meaning_skipped: { reason: served.reason } };
+      } else queryAttempt = await queryVector(input.provider, input.prompt, 'start');
       query = validQueryVector(queryAttempt.vector); querySpace = queryAttempt.space;
     }
     catch {
@@ -217,7 +228,8 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
     ? suspendDisputed(input.indexBudget > 0 && ratingCarryEnabled() ? readCarriedRatings(db, data, days, carryOut)
       : readRatings(db, data.selectedMs), data.rows) : new Map();
   const owners = [...project, ...limits, ...backbone, ...pins];
-  const indexEvidence = readStartIndexEvidence(db, data, universe, owners, input.projectName, query, ratings, days, querySpace);
+  const indexEvidence = readStartIndexEvidence(db, data, universe, owners, input.projectName, query, ratings, days, querySpace,
+    startSpace === 'nomic' ? undefined : startSpace);
   const startFailure = queryAttempt?.meaning_skipped ?? queryAttempt?.semantic_unavailable ?? indexEvidence.meaning_skipped;
   const coverage = indexEvidence.meaningCoverage;
   const partialCoverage = coverage && coverage.total > 0 && (coverage.total - coverage.covered) / coverage.total >= 0.1;
