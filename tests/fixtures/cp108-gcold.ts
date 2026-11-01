@@ -17,6 +17,7 @@ const outDir = args.get('--out'), M = args.get('--models-root'), receipt = args.
 if (!outDir || !M || !receipt || !devvec || ![outDir, M, receipt, devvec].every(isAbsolute)) throw new Error('CP108_GCOLD_ARGS');
 const runs = Number(args.get('--runs') ?? '10'), idleMs = args.get('--idle-ms') ?? '5000', unit = args.get('--unit') ?? '1';
 const killWarm = args.get('--kill-warm') === '1', only = args.get('--only'), patience = args.get('--patience') ?? '120000';
+const kind = args.get('--kind') ?? 'sams_search'; // per-kind 8B patience: 'audn' lets --patience time a whole start in one call
 const R = join(outDir, 'R');
 mkdirSync(R, { recursive: true });
 const runner = join(import.meta.dir, 'cp108-gcold-run.ts');
@@ -73,7 +74,7 @@ async function run(label: string, models: string, receiptPath: string, kill: boo
   const d0 = diskReadBytes();
   const out = join(outDir!, `${label}.json`);
   const p = Bun.spawn(['bun', runner, '--out', out, '--runtime-root', R, '--models-root', models, '--receipt', receiptPath,
-    '--devvec', devvec!, '--idle-ms', idleMs, '--unit', unit, '--patience-ms', patience, ...(kill ? ['--kill-worker', '1'] : [])], { stdout: 'ignore', stderr: 'pipe' });
+    '--devvec', devvec!, '--idle-ms', idleMs, '--unit', unit, '--patience-ms', patience, '--kind', kind, ...(kill ? ['--kill-worker', '1'] : [])], { stdout: 'ignore', stderr: 'pipe' });
   const code = await p.exited;
   const diskBytes = diskReadBytes() - d0;
   let r: Record<string, any> = {};

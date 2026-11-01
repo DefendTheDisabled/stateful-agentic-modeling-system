@@ -698,13 +698,13 @@ describe('CP-063 7.2c - the factory pair collapses on every branch a test can re
     expect(pair.foreground.constructor.name).toBe('UnavailableEmbeddingProvider');
     expect(pair.foreground).toBe(pair.background);
 
-    // The degraded provider still answers the "fixed facts about the model, answerable without
-    // one - as the broker façade answers them." This is deliberate and load-bearing: the vec
-    // width and the corpus's model identity must not change because the broker is down. An
-    // earlier draft of this arm asserted the OPPOSITE (that `modelId` would not name the
-    // model) and was wrong about the contract, not about the code.
-    expect(pair.foreground.dimensions).toBe(EMBEDDING_DIMENSIONS);
-    expect(pair.foreground.modelId).toBe(EMBEDDING_MODEL_ID);
+    // CP-stm-108 W1 (310ea6e2; an accepted behaviour change, CP-108 owner's commission): with
+    // several vector spaces, a provider that serves no model must not advertise nomic's identity
+    // or width, so a refused composition reports modelId 'unavailable' and dimensions 0. This
+    // replaces CP-063's earlier contract (the broker façade's fixed nomic facts), which this arm
+    // asserted before the switch.
+    expect(pair.foreground.dimensions).toBe(0);
+    expect(pair.foreground.modelId).toBe('unavailable');
   });
 
   test('REFUSED - DD-09 degrade is all-null, never a substituted local model', async () => {

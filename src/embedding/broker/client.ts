@@ -569,6 +569,8 @@ export interface EmbedRequest {
   readonly kind: RequestKind;
   readonly texts: readonly string[];
   readonly serviceClass: ServiceClass;
+  /** CP-stm-108: this foreground call's establishment patience (per query kind); absent = the configured value. */
+  readonly foregroundPatienceMs?: number;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1044,7 +1046,7 @@ export class BrokerClient {
       return allNull();
     }
 
-    const connection = await this.ensureConnected(call, request.serviceClass, attribution);
+    const connection = await this.ensureConnected(call, request.serviceClass, attribution, request.foregroundPatienceMs);
     if (connection === null) {
       if (attribution && !attribution.miss) attribution.miss = 'refused';
       return allNull();
@@ -1212,12 +1214,14 @@ export class BrokerClient {
     call: CallEvents,
     serviceClass: ServiceClass,
     attribution?: CallAttribution,
+    patienceMs?: number,
   ): Promise<LiveConnection | null> {
     // The foreground deadline begins at method entry, before even the ready
     // connection check. We install no timer when that check succeeds, but any
     // synchronous setup cost before the wait is still charged to this caller.
+    // CP-stm-108: a per-call patience (an additional space's query kind) replaces the configured one.
     const foregroundDeadline = serviceClass === 'foreground'
-      ? this.deps.nowMs() + (this.config.foregroundEstablishmentPatienceMs ?? FOREGROUND_ESTABLISHMENT_PATIENCE_MS)
+      ? this.deps.nowMs() + (patienceMs ?? this.config.foregroundEstablishmentPatienceMs ?? FOREGROUND_ESTABLISHMENT_PATIENCE_MS)
       : null;
 
     for (;;) {

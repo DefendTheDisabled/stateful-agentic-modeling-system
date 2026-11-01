@@ -77,8 +77,9 @@ function currentRowidsSql(consumer: VectorConsumer): string {
 export function consumerRowsSql(consumer: VectorConsumer, legacy: boolean): string {
   return consumer === 'state' && legacy ? `${currentRowidsSql('state')} AND invalid_at IS NULL` : currentRowidsSql(consumer);
 }
-/** Scalar subqueries (a primary-key probe), not EXISTS: see vector-family.ts's legacy predicate note. */
-function currentPredicateSql(consumer: VectorConsumer, x: string): string {
+/** Scalar subqueries (a primary-key probe), not EXISTS: see vector-family.ts's legacy predicate note. Per-row form of
+ * currentRowidsSql (the per-space population); exported for space-switch.ts's familyUnembeddable. */
+export function currentPredicateSql(consumer: VectorConsumer, x: string): string {
   switch (consumer) {
     case 'state': return `(SELECT cur.type FROM state_entries cur WHERE cur.id=${x}) IN (${ACTIVE_TYPES})`;
     case 'files': return `(SELECT 1 FROM project_files cur JOIN project_file_manifest m ON m.id=cur.file_id WHERE cur.id=${x}
