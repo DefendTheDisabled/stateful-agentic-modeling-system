@@ -150,7 +150,10 @@ test('nomic failure counts raise anomalies only while nomic is the active family
 test('after the nomic copy is purged, its counts are not applicable and no unreadable-table anomaly appears', async () => {
   const { db } = await switched();
   followSelection(db, 'follow for purge test', env({ selection: { gpuSpace: Q.label, retiredSpaces: [] } }), STATE);
-  reconcileVectorConsumers(db, env({ selection: { gpuSpace: Q.label, retiredSpaces: [] }, now: () => new Date(Date.now() + 91 * 86_400_000) }));
+  // This test inspects an already-purged family. Explicit retirement does not require the backstop's peer census.
+  const retiredNomic = 'nomic-embed-text-v1.5/fp16/tp1@54e26f05cc6d6c13';
+  db.query("UPDATE vector_consumers SET retained_space=? WHERE consumer='state'").run(retiredNomic);
+  reconcileVectorConsumers(db, env({ selection: { gpuSpace: Q.label, retiredSpaces: [retiredNomic] } }));
   expect(readVectorConsumer(db, 'state')!.retained_table).toBeNull();
   const report = await status(db, { config: { embedding_gpu_space: Q.label } });
   expect(report.state_entries.complete_without_vector).toBe('not_applicable');

@@ -371,7 +371,7 @@ export function recordAvailabilityTransition(
 
 export type VectorSpaceChangeAction =
   | 'target_created' | 'target_parked' | 'target_resumed' | 'target_dropped'
-  | 'switched' | 'retained_purged' | 'pinned' | 'followed' | 'rolled_back' | 'families_cleared';
+  | 'switched' | 'retained_purged' | 'retained_kept' | 'pinned' | 'followed' | 'rolled_back' | 'families_cleared';
 export type VectorSpaceChangeCause =
   | 'selection' | 'pin' | 'command' | 'retired' | 'backstop' | 'superseded' | 'rebuild' | 'restore';
 export interface VectorSpaceChange {
@@ -385,11 +385,11 @@ export interface VectorSpaceChange {
   readonly to: string | null;
   /** vector_consumers.generation after the change. */
   readonly generation: number;
-  /** The command's --reason (pin, follow, rollback); absent for automatic changes. */
+  /** The command's --reason, or the registered-project/registry cause of a blocked nomic backstop. */
   readonly reason?: string;
 }
 const SPACE_ID = /^[A-Za-z0-9._\-/]{1,96}(@[0-9a-f]{16}|@legacy)?$/u;
-/** One line per committed change. A command's `--reason` (pin, follow, rollback) is recorded in its line: S3 (12.5) made
+/** One line per committed change or blocked nomic backstop. A command's `--reason` (pin, follow, rollback) is recorded in its line: S3 (12.5) made
  * this log the record that 2.14's vector_consumer_events was, and follow keeps the reason nowhere else. Control
  * characters are flattened and the reason is shortened, marked, to keep the line within the record limit. Total. */
 export function recordVectorSpaceChange(change: VectorSpaceChange): void {

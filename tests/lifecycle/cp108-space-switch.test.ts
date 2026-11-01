@@ -6,6 +6,7 @@ import { Database } from 'bun:sqlite';
 import { existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { __setEmbeddingOplogSeamsForTests } from '../../src/core/embedding-operational-log.js';
+import { openFederation } from '../../src/core/federation.js';
 import { loadExtensions } from '../../src/core/database.js';
 import { initializeProjectDatabase } from '../../src/core/migrations.js';
 import { applyVecSchema, ensureIndexTables } from '../../src/core/schema.js';
@@ -313,11 +314,15 @@ test('finalisation: a retained nomic family in a retired space is purged at the 
 
 test('backstop: a retained family 90 days old and a parked target 90 days old are purged at the next open; younger ones are kept', async () => {
   const { db, e } = await switched();
+  // The nomic backstop requires a readable registry with no nomic-active peer.
+  const federationRoot = createIsolatedTestDir('cp108-backstop-empty-'); dirs.push(federationRoot);
+  const fed = openFederation(federationRoot); opened.push(fed);
+  const guarded = { ...e, federationRoot };
   db.exec("UPDATE vector_consumers SET retained_at=datetime('now','-89 days') WHERE consumer='state'");
-  reconcileVectorConsumers(db, e);
+  reconcileVectorConsumers(db, guarded);
   expect(row(db).retained_table).toBe('vec_state_entries');
   db.exec("UPDATE vector_consumers SET retained_at=datetime('now','-91 days') WHERE consumer='state'");
-  reconcileVectorConsumers(db, e);
+  reconcileVectorConsumers(db, guarded);
   expect(row(db).retained_table).toBeNull();
   // A parked target: files pinned forward then back to nomic.
   const other = fresh();
