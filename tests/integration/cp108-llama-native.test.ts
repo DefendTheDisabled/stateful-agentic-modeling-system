@@ -12,7 +12,8 @@ describe('CP108 llama boundary (model-free; not a native qualification)', () => 
   test('exact shipping launch and allow-listed environment, including both config lookups', () => {
     const p = buildLlamaComparedCore(2), argv = llamaServerArguments('C:/M/model.gguf', 'nonce', 12345, p);
     for (const [flag, value] of [['--parallel', '2'], ['--ctx-size', '8192'], ['--fit', 'off'], ['--device', 'CUDA0'],
-      ['--pooling', 'last'], ['--embd-normalize', '2'], ['--gpu-layers', '999'], ['--batch-size', '2048'], ['--ubatch-size', '2048']]) {
+      ['--pooling', 'last'], ['--embd-normalize', '2'], ['--gpu-layers', '999'], ['--batch-size', '2048'], ['--ubatch-size', '2048'],
+      ['--log-verbosity', '4']]) {
       expect(argv[argv.indexOf(flag!) + 1]).toBe(value!);
     }
     const env = llamaEnvironment('C:/owned/empty', 'generated-key', { SystemRoot: 'C:/Windows', PATH: 'untrusted',
