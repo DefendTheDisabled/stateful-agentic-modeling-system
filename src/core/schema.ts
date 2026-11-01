@@ -26,6 +26,7 @@ import { applyVectorSwitchSchema, vectorSwitchSlotConflict } from './vector-swit
 // CP-stm-108: importing the module registers the compiled per-space families before any trigger definition is read.
 import { createSpaceFamilySet, isLegacyConsumerTable, namedConsumerTables, removeObsoleteSpaceFamilyStatusTriggers,
   spaceFamilySetForTable } from '../embedding/space-families.js';
+import { FAMILY_REBUILD_SEEN_KEY } from '../embedding/vector-space.js';
 export { VECTOR_SOURCES } from '../embedding/vector-family.js';
 
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
@@ -1429,17 +1430,37 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
       installFileKeywordTriggers(db);
       resetFileSourceReadiness(db, 'file_layout_schema_repaired');
     }
+    const event = {
+      at: (options.now?.() ?? new Date()).toISOString(),
+      created: result.created,
+      deferred: result.deferred,
+      dropped: result.dropped,
+      vector_tables_recreated: result.vectorTablesRecreated,
+      session_index_reset: result.sessionIndexReset,
+    };
+    if (repairFileLayout && pending.length === 0) {
+      // A layout-only repair has not rebuilt either source. Do not replace an older build's unseen rebuild signal
+      // with its empty table lists or move that rebuild past a later family declaration. A real new source rebuild
+      // still writes its own event/time; this merge is only for the later layout/catalog repair.
+      const prior = db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key=?').get(INDEX_TABLES_RECREATED_KEY)?.value;
+      const seen = db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key=?').get(FAMILY_REBUILD_SEEN_KEY)?.value;
+      if (prior && prior !== seen) {
+        try {
+          const old = JSON.parse(prior);
+          if (old && typeof old.at === 'string' && Number.isFinite(Date.parse(old.at))) {
+            if (Date.parse(old.at) < Date.parse(event.at)) event.at = old.at;
+            for (const key of ['created', 'deferred', 'dropped', 'vector_tables_recreated'] as const) {
+              event[key] = [...new Set([...(Array.isArray(old[key]) ? old[key].filter((name: unknown) => typeof name === 'string') : []), ...event[key]])];
+            }
+            event.session_index_reset ||= old.session_index_reset === true;
+          }
+        } catch { /* malformed prior records cannot prevent the actual layout repair */ }
+      }
+    }
     db.prepare(`INSERT INTO project_meta (key, value, modified_at) VALUES (?, ?, datetime('now'))
       ON CONFLICT(key) DO UPDATE SET value = excluded.value, modified_at = excluded.modified_at`).run(
       INDEX_TABLES_RECREATED_KEY,
-      JSON.stringify({
-        at: (options.now?.() ?? new Date()).toISOString(),
-        created: result.created,
-        deferred: result.deferred,
-        dropped: result.dropped,
-        vector_tables_recreated: result.vectorTablesRecreated,
-        session_index_reset: result.sessionIndexReset,
-      }),
+      JSON.stringify(event),
     );
     db.exec('COMMIT');
     return { ...result, outcome: result.created.length > 0 ? 'recreated' : 'deferred' };
