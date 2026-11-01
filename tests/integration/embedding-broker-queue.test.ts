@@ -177,8 +177,9 @@ describe('CP-063 §4.7 / §5.2 — the B5-measured batch timeout and the derived
     for (const [binding, cost] of PROFILE_BATCH_COST) {
       expect(cost.perItemMs).toBeGreaterThan(0);
       if (binding === 'llamacpp-cuda/q8_0') {
-        // CP108's native-HTTP estimate is NOT a measured broker cost. G-F3B still owes it.
-        expect(cost.provenance).toContain('await G-F3B');
+        // CP108's native-HTTP estimate is NOT a measured broker cost: G-F3B selected U=1, and its Arm C
+        // (longest inputs) still owes the worst-input per-item cost this deadline basis needs.
+        expect(cost.provenance).toContain('provisional until G-F3B Arm C');
         continue;
       }
       // A stage label, a run identifier, and how the number was reduced from the samples.
