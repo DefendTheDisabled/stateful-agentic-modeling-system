@@ -188,6 +188,9 @@ export interface FamilyDrainOptions {
   readonly consumers?: readonly VectorConsumer[];
   /** Inline producers: the consumer's active family only (§2.5.3). */
   readonly onlyActive?: boolean;
+  /** Only families in these roles. The recovery runtime catches up the families searches read (active, retained)
+   * before it fills targets, which nothing reads until they switch. */
+  readonly roles?: readonly FamilyRole[];
   /** Restrict to these source rows (an inline producer's own new rows). */
   readonly rowIds?: readonly number[];
   /** Upper bound on embedding calls this drain run makes (default: until no claimable row remains). */
@@ -377,7 +380,8 @@ export async function drainSpaceFamilies(db: Database, base: EmbeddingProvider |
   const clock = options.now ?? Date.now;
   const stopped = () => { if (options.signal?.aborted) result.interrupted = true; return result.interrupted; };
   const budget = () => options.maxCalls === undefined || result.calls < options.maxCalls;
-  for (const family of maintainedFamilies(db, options.consumers).filter(f => !options.onlyActive || f.role === 'active')) {
+  for (const family of maintainedFamilies(db, options.consumers)
+    .filter(f => (!options.onlyActive || f.role === 'active') && (!options.roles || options.roles.includes(f.role)))) {
     if (stopped()) return result;
     const served = resolver(family.set.space.spaceId);
     if (!served.provider) continue; // not serving here: no dispatch, no attempt
@@ -398,7 +402,9 @@ export async function drainSpaceFamilies(db: Database, base: EmbeddingProvider |
         try { db.transaction(() => { for (const group of rest) for (const item of group) release(db, item, claimId); })(); }
         catch { /* the connection is closing: the claims expire */ }
       };
-      for (let g = 0; g < groups.length; g++) {
+      let g = 0;
+      try {
+      for (; g < groups.length; g++) {
         if (stopped()) { giveBack(groups.slice(g)); return result; }
         if (!budget()) { for (const rest of groups.slice(g)) for (const item of rest) release(db, item, claimId); break; }
         const group = groups[g]!;
@@ -424,6 +430,13 @@ export async function drainSpaceFamilies(db: Database, base: EmbeddingProvider |
           db.transaction(() => { for (const rest of groups.slice(g + 1)) for (const item of rest) release(db, item, claimId); })();
           break;
         }
+      }
+      } catch (error) {
+        // Any error after the claim (a store whose transaction fails on a lock, say) gives this pass's unsettled claims
+        // back at once, fenced by claim_id as stores are, instead of leaving them blocked until they expire. A key a
+        // committed store settled no longer carries this claim, so giving back a settled group changes nothing.
+        giveBack(groups.slice(g));
+        throw error;
       }
     }
   }

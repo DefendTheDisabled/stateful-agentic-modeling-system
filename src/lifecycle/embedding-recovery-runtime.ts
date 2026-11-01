@@ -155,13 +155,30 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
   const resumer = createEmbeddingDrainResumer({
     signal, available, eligibleWork: () => work().total + familyWork(),
     state: states,
-    // CP-stm-108 §2.5.3/§2.5.4: one consumer at a time in the fill order, each followed by the check and commit, so a
-    // completed target switches without waiting for another consumer's fill (stream F G-REHEARSE, ISC 14143).
+    // CP-stm-108: the non-nomic families searches read (active, retained) catch up after nomic's drains and before any
+    // target fills. A consumer's error is logged and the next consumer still runs.
     families: async () => {
       if (!live() || !provider || !options.vecAvailable) return 0;
       let embedded = 0;
       for (const consumer of VECTOR_CONSUMERS) {
-        embedded += (await drainSpaceFamilies(db, provider, { owner: options.owner, signal, resolver, consumers: [consumer] })).embedded;
+        try {
+          embedded += (await drainSpaceFamilies(db, provider, { owner: options.owner, signal, resolver, consumers: [consumer],
+            roles: ['active', 'retained'] })).embedded;
+        } catch (error) { if (live()) logError(error); }
+        if (!live()) break;
+      }
+      return embedded;
+    },
+    // CP-stm-108 §2.5.3/§2.5.4: target fills last, one consumer at a time in the fill order, each followed by the check
+    // and commit, so a completed target switches without waiting for another consumer's fill (ISC 14143).
+    targets: async () => {
+      if (!live() || !provider || !options.vecAvailable) return 0;
+      let embedded = 0;
+      for (const consumer of VECTOR_CONSUMERS) {
+        try {
+          embedded += (await drainSpaceFamilies(db, provider, { owner: options.owner, signal, resolver, consumers: [consumer],
+            roles: ['target'] })).embedded;
+        } catch (error) { if (live()) logError(error); }
         if (!live()) break;
         await advanceSwitch();
         if (!live()) break;

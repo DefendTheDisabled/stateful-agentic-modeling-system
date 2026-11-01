@@ -3,11 +3,13 @@ export const RESUME_NO_PROGRESS_LIMIT = 5;
 export interface EmbeddingDrainSteps {
   eligibleWork(): number;
   state(): Promise<number>;
-  /** CP-stm-108: every non-nomic family (state, then files, then sessions), after nomic's state step. */
+  /** CP-stm-108: the non-nomic families searches read (active, retained), after nomic's own drains. */
   families?(): Promise<number>;
   files(): Promise<number>;
   sessions(): Promise<number>;
   job(): Promise<number>;
+  /** CP-stm-108: target fills, last: nothing reads a target until it switches, so every read family catches up first. */
+  targets?(): Promise<number>;
   signal: AbortSignal;
   /** One pass can initiate recovery while unavailable; only healthy work keeps looping. */
   available?: () => boolean;
@@ -30,7 +32,9 @@ export function createEmbeddingDrainResumer(steps: EmbeddingDrainSteps): {
     if (!steps.signal.aborted) steps.onRevisit?.();
     while (!steps.signal.aborted && steps.eligibleWork() > 0) {
       let progress = 0;
-      for (const step of [steps.state, steps.families ?? none, steps.files, steps.sessions, steps.job]) {
+      // Read families first (nomic's state, files and sessions, then the other spaces' active and retained families and
+      // nomic's currency job), then target fills (CP-stm-108, owner decision after stream F's G-REHEARSE).
+      for (const step of [steps.state, steps.files, steps.sessions, steps.families ?? none, steps.job, steps.targets ?? none]) {
         if (steps.signal.aborted) break;
         try { progress += await step(); }
         catch (error) { if (!steps.signal.aborted) steps.onError?.(error); }

@@ -8,10 +8,12 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { defaultSpaceProviderResolver, drainSpaceFamilies } from '../../src/lifecycle/space-migration.js';
+import { defaultSpaceProviderResolver, drainSpaceFamilies, familyPendingCount, maintainedFamilies } from '../../src/lifecycle/space-migration.js';
+import { Database } from 'bun:sqlite';
+import { backfillFileEmbeddings } from '../../src/files/indexer.js';
 import { canServeHere, createSpaceSwitchSupervisor, followSelection, pinSpace, reconcileVectorConsumers, rollbackSpace, type SpaceSwitchEnvironment } from '../../src/lifecycle/space-switch.js';
 import { createEmbeddingRecoveryRuntime } from '../../src/lifecycle/embedding-recovery-runtime.js';
-import { seedReadyFiles, WriterProvider } from '../fixtures/cp106-writer-fixture.js';
+import { seedReadyFiles, seedSession, WriterProvider } from '../fixtures/cp106-writer-fixture.js';
 import { readVectorConsumer } from '../../src/embedding/space-families.js';
 import { __setEmbeddingOplogSeamsForTests } from '../../src/core/embedding-operational-log.js';
 import { addEntry, fake8b, longText, migratedDb, resolverFor } from '../fixtures/cp108-families.js';
@@ -198,5 +200,120 @@ describe('CP108 F: a completed target switches without waiting for another consu
       await run;
       expect(set('files').active_space).toBe(QWEN3_8B_SPACE.spaceId);
     } finally { release(); runtime.dispose(); abort.abort(); db.close(); __setEmbeddingOplogSeamsForTests(null); }
+  });
+});
+
+// ─── Read families catch up before target fills (owner pass 2, issue 1) ──────────────────────────────────────────
+describe('CP108 F: every family searches read catches up before any target fills', () => {
+  test('nomic file rows and the 8B sessions active family are current before the first 8B files target call', async () => {
+    __setEmbeddingOplogSeamsForTests({ append: () => {}, ensureDir: () => {}, fileBytes: () => 0, rotate: () => {}, discard: () => {} });
+    const dir = createIsolatedTestDir('cp108-read-first');
+    const path = join(dir, 'sams.db');
+    const db = migratedDb(path);
+    const env: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true };
+    const eight = fake8b();
+    // Sessions already on the 8B (switched through the production path), with one row it has not embedded yet.
+    seedSession(db, 'SESSIONMARK first session row', 0);
+    pinSpace(db, QWEN3_8B_SPACE.spaceId, 'sessions on the 8B', env, ['sessions']);
+    await drainSpaceFamilies(db, eight, { owner: 't', resolver: resolverFor(eight), consumers: ['sessions'] });
+    expect((await createSpaceSwitchSupervisor(db, env, resolverFor(eight)).advance()).switched).toContain('sessions');
+    const late = seedSession(db, 'SESSIONMARK late session row', 1);
+    const sessionsTable = readVectorConsumer(db, 'sessions')!.active_table!;
+    // Files: nomic rows pending, and a pinned 8B target.
+    seedReadyFiles(db, ['FILEMARK one: a file.', 'FILEMARK two: another file.']);
+    pinSpace(db, QWEN3_8B_SPACE.spaceId, 'files to the 8B', env, ['files']);
+    expect(readVectorConsumer(db, 'files')!.target_table).not.toBeNull();
+    const nomicPending = () => db.query<{ n: number }, []>(`SELECT count(*) AS n FROM project_files WHERE embedding_status<>'complete'`).get()!.n;
+    expect(nomicPending()).toBe(2);
+    const order: string[] = [];
+    const seen: { atFirstFileTarget: { nomicPending: number; lateSession: boolean } | null } = { atFirstFileTarget: null };
+    const inner = eight.embedDocumentBatchAttributed!.bind(eight);
+    eight.embedDocumentBatchAttributed = async (texts: string[]) => {
+      if (texts.some(t => t.includes('FILEMARK'))) {
+        order.push('8b-files');
+        seen.atFirstFileTarget ??= { nomicPending: nomicPending(),
+          lateSession: !!db.query(`SELECT 1 FROM vector_provenance WHERE vec_table=? AND vec_rowid=?`).get(sessionsTable, late) };
+      } else if (texts.some(t => t.includes('SESSIONMARK'))) order.push('8b-sessions');
+      return inner(texts);
+    };
+    const nomic = new WriterProvider();
+    nomic.beforeReturn = texts => { if (texts.some(t => t.includes('FILEMARK'))) order.push('nomic-files'); };
+    const abort = new AbortController();
+    const runtime = createEmbeddingRecoveryRuntime({ db, dbPath: path, owner: 'cp108-f', provider: nomic, vecAvailable: true,
+      signal: abort.signal, sessionRunner: { resumePending: async () => 0 } as never, spaceSwitch: env, spaceResolver: resolverFor(eight),
+      watcher: () => ({ resumePendingEmbeddings: async () => {
+        let total = 0;
+        for (let i = 0; i < 20; i++) { const n = await backfillFileEmbeddings(db, nomic, undefined, { signal: abort.signal }); total += n; if (!n) break; }
+        return total;
+      } }) as never });
+    try {
+      await runtime.resume('startup');
+      expect(order).toContain('8b-files');
+      expect(seen.atFirstFileTarget).toEqual({ nomicPending: 0, lateSession: true });
+      expect(order.indexOf('nomic-files')).toBeLessThan(order.indexOf('8b-files'));
+      expect(order.lastIndexOf('8b-sessions')).toBeLessThan(order.indexOf('8b-files'));
+      expect(readVectorConsumer(db, 'files')!.active_space).toBe(QWEN3_8B_SPACE.spaceId);
+    } finally { runtime.dispose(); abort.abort(); db.close(); __setEmbeddingOplogSeamsForTests(null); }
+  });
+  test('roles: a drain limited to read roles leaves the target alone; one limited to target fills only it', async () => {
+    const db = migratedDb(); addEntry(db, 'alpha'); addEntry(db, 'beta');
+    const env: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true };
+    pinSpace(db, QWEN3_8B_SPACE.spaceId, 'roles', env, ['state']);
+    const p = fake8b();
+    expect((await drainSpaceFamilies(db, p, { owner: 't', resolver: resolverFor(p), roles: ['active', 'retained'] })).embedded).toBe(0);
+    expect(p.calls.length).toBe(0);
+    expect((await drainSpaceFamilies(db, p, { owner: 't', resolver: resolverFor(p), roles: ['target'] })).embedded).toBe(2);
+    db.close();
+  });
+});
+
+// ─── Claims given back at once after an error (owner pass 2, issue 2) ────────────────────────────────────────────
+describe('CP108 F: an error after the claim gives the pass\'s claims back at once', () => {
+  /** A store transaction that fails as a second writer's commit makes it fail: the injected connection commits between
+   * the store's first read (its fence check) and its first write, so SQLite refuses the stale snapshot's write. */
+  function withSnapshotConflict(db: Database, path: string) {
+    const other = new Database(path); other.exec('PRAGMA busy_timeout = 0');
+    let fired = false;
+    const proxy = new Proxy(db, { get(target, prop) {
+      if (prop === 'query') return (sql: string) => {
+        const stmt = target.query(sql);
+        if (fired || !sql.trimStart().startsWith('SELECT attempts FROM vector_family_work')) return stmt;
+        return new Proxy(stmt, { get(s, p) {
+          if (p === 'get') return (...args: unknown[]) => {
+            const row = (s.get as (...a: unknown[]) => unknown)(...args);
+            if (!fired) { fired = true; other.query(`INSERT OR REPLACE INTO project_meta(key,value) VALUES('cp108-poke','1')`).run(); }
+            return row;
+          };
+          const v = Reflect.get(s, p); return typeof v === 'function' ? v.bind(s) : v;
+        } });
+      };
+      const v = Reflect.get(target, prop); return typeof v === 'function' ? v.bind(target) : v;
+    } }) as Database;
+    return { proxy, close: () => other.close(), fired: () => fired };
+  }
+  test('a store that fails on a second writer\'s commit: claims back immediately, claimable, and the next drain completes', async () => {
+    const dir = createIsolatedTestDir('cp108-claims');
+    const path = join(dir, 'sams.db');
+    const db = migratedDb(path);
+    for (let i = 0; i < 5; i++) addEntry(db, `claim row ${i}`);
+    const env: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true };
+    pinSpace(db, QWEN3_8B_SPACE.spaceId, 'claims', env, ['state']);
+    const family = maintainedFamilies(db, ['state']).find(f => f.role === 'target')!;
+    const p = fake8b();
+    const conflict = withSnapshotConflict(db, path);
+    const claimed = () => db.query<{ n: number }, []>(`SELECT count(*) AS n FROM vector_family_work WHERE state='claimed'`).get()!.n;
+    let error: unknown = null;
+    try { await drainSpaceFamilies(conflict.proxy, p, { owner: 't', resolver: resolverFor(p), consumers: ['state'] }); }
+    catch (e) { error = e; }
+    conflict.close();
+    expect(conflict.fired()).toBe(true);
+    expect(error).not.toBeNull();
+    expect(String((error as { code?: string }).code)).toBe('SQLITE_BUSY_SNAPSHOT');
+    // Given back at once: nothing left claimed, every row claimable now (not after the 10-minute expiry).
+    expect(claimed()).toBe(0);
+    expect(familyPendingCount(db, family)).toBe(5);
+    expect((await drainSpaceFamilies(db, p, { owner: 't', resolver: resolverFor(p), consumers: ['state'] })).embedded).toBe(5);
+    expect(familyPendingCount(db, family)).toBe(0);
+    db.close();
   });
 });
