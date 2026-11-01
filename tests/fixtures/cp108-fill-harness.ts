@@ -520,7 +520,9 @@ if (cmd === 'rehearse') {
       const row = readVectorConsumer(db, c);
       if (row?.active_space === Q.spaceId && switchedAt[c] === undefined) switchedAt[c] = ms();
     }
-    const left = pinConsumers.filter(c => switchedAt[c] === undefined);
+    // Wait for every consumer this run pinned, or (on a resume) every consumer the database pins to the 8B.
+    const waitFor = pinConsumers.length ? pinConsumers : consumers.filter(c => readVectorConsumer(db, c)?.pinned_space === Q.spaceId);
+    const left = waitFor.filter(c => switchedAt[c] === undefined);
     if (!left.length) break;
     events.push({ at: ms(), what: 'resume', left, status: runtime.status?.() ?? null });
     await runtime.resume('maintenance');
@@ -531,8 +533,10 @@ if (cmd === 'rehearse') {
   for (let i = 0; i < writesAfter; i++) { await ordinaryWrite('after'); await Bun.sleep(1000); }
   sampling = false; await sampler; await kills;
   runtime.dispose?.(); abort.abort();
+  await runtime.whenIdle(); // the in-flight call returns and gives its claims back before the counts are read
 
   result.events = events; result.processTree = processTree; result.samples = samples; result.writes = writeLog;
+  writeFileSync(join(runRoot, `hashes-${label}.txt`), [...hashes.entries()].map(([k, n]) => ` ${n}`).join('\n') + '\n');
   result.hashes = { distinct: hashes.size, embeddedMoreThanOnce: [...hashes.values()].filter(n => n > 1).length, calls, texts };
   result.after = Object.fromEntries(consumers.map(c => [c, counts(db, c)]));
   result.stale = Object.fromEntries(consumers.map(c => [c, staleProvenance(db, c)]));
