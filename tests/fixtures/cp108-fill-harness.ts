@@ -373,6 +373,97 @@ if (cmd === 'advance-cost') {
   process.exit(0);
 }
 
+// ─── pass-cost: what one pass boundary costs while a target fill runs under the per-pass budget (owner P1b; no model) ─
+// The production recovery runtime with deterministic stand-in providers (nomic: one unit vector; 8B: fake8b), so the
+// time between one pass's last target call and the next pass's first is the runtime's own work: eligibility counts, the
+// read families' empty catch-ups, nomic's currency job, the advances and the next claim. Vectors written are stand-ins:
+// the copy is scratch. Components are then timed one by one on the same copy.
+if (cmd === 'pass-cost') {
+  const dbPath = need('--db'), out = need('--out');
+  const pin = (args.get('--pin') ?? 'files,sessions').split(',') as VectorConsumer[];
+  const passes = Number(args.get('--passes') ?? '6');
+  const { WriterProvider } = await import('./cp106-writer-fixture.js');
+  const { fake8b, resolverFor } = await import('./cp108-families.js');
+  const { TARGET_FILL_CALLS_PER_PASS } = await import('../../src/lifecycle/embedding-recovery-runtime.js');
+  const { embeddingDrainWork } = await import('../../src/lifecycle/embedding-recovery.js');
+  const { spaceFamilyWork } = await import('../../src/lifecycle/space-migration.js');
+  const { backfillStateEntryEmbeddings } = await import('../../src/lifecycle/state-entry-backfill.js');
+  const { runVectorCurrencyJob } = await import('../../src/lifecycle/vector-currency.js');
+  const { EMBEDDING_BATCH_SIZE } = await import('../../src/constants.js');
+  const { db } = openAsPlugin(dbPath);
+  const env: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true };
+  result.budget = TARGET_FILL_CALLS_PER_PASS;
+  result.consumersBefore = Object.fromEntries(VECTOR_CONSUMERS.map(c => { const r = readVectorConsumer(db, c); return [c, r && { active: r.active_space, target: r.target_space, pinned: r.pinned_space }]; }));
+  result.pin = pinSpace(db, Q.spaceId, 'CP-108 stream F pass-cost on a scratch copy', env, pin);
+  const nomic = new WriterProvider();
+  // The stand-in reports the copy's declared nomic space (its recorded manifests), so its vectors store as nomic's would.
+  const declared = db.query<{ id: string; m: string | null; t: string | null }, []>(`SELECT s.space_id AS id, s.model_manifest AS m,
+    s.tokenizer_manifest AS t FROM vector_table_spaces d JOIN vector_spaces s ON s.space_id=d.space_id WHERE d.vec_table='vec_project_files'`).get();
+  if (declared?.m && declared.t) nomic.attribution = { binding: 'webgpu/fp16', modelArtifactManifest: declared.m, tokenizerArtifactManifest: declared.t };
+  result.nomicStandIn = { declaredSpace: declared?.id ?? null, manifestsMatched: !!(declared?.m && declared.t) };
+  const eight = fake8b();
+  const calls: { at: number; end: number; n: number; space: '8b' | 'nomic' }[] = [];
+  const timed = (p: EmbeddingProvider, space: '8b' | 'nomic') => {
+    const inner = p.embedDocumentBatchAttributed!.bind(p);
+    p.embedDocumentBatchAttributed = async (texts: string[]) => {
+      const at = performance.now(); const r = await inner(texts); calls.push({ at, end: performance.now(), n: texts.length, space }); return r;
+    };
+  };
+  // Nomic current first (CP-111's re-cut rows, any pending state), with the stand-in: the measured passes are the
+  // steady state of a long target fill, with nothing for the read families to embed.
+  { const s = performance.now(); let files = 0, state = 0, n: number;
+    while ((n = await backfillFileEmbeddings(db, nomic))) files += n;
+    while ((n = await backfillStateEntryEmbeddings(db, nomic, EMBEDDING_BATCH_SIZE))) state += n;
+    result.nomicPreCatchUp = { files, state, ms: Math.round(performance.now() - s) }; }
+  timed(eight, '8b'); timed(nomic, 'nomic');
+  const resolver = resolverFor(eight);
+  const abort = new AbortController();
+  const nomicFiles = { resumePendingEmbeddings: async () => { let total = 0;
+    for (let i = 0; i < 200 && !abort.signal.aborted; i++) { const n = await backfillFileEmbeddings(db, nomic, undefined, { signal: abort.signal }); total += n; if (!n) break; }
+    return total; } };
+  const sessionRunner = { start: () => ({ started: false }), resumePending: () => Promise.resolve(0), whenIdle: () => Promise.resolve() } as unknown as SessionIndexRunner;
+  const runtime = createEmbeddingRecoveryRuntime({ db, dbPath, owner: `cp108-pass-cost:${process.pid}`, provider: nomic, vecAvailable: true,
+    signal: abort.signal, watcher: () => nomicFiles as unknown as FileWatcher, sessionRunner, spaceSwitch: env, spaceResolver: resolver });
+  const fill = () => calls.filter(c => c.space === '8b' && c.n > 1);
+  const run = runtime.resume('startup');
+  const started = ms();
+  while (fill().length < TARGET_FILL_CALLS_PER_PASS * (passes + 1) && ms() - started < 3_600_000) await Bun.sleep(250);
+  runtime.dispose(); abort.abort();
+  await run.catch(() => undefined);
+  const f = fill();
+  const nomicCalls = calls.filter(c => c.space === 'nomic');
+  result.catchUp = { nomicCalls: nomicCalls.length, nomicTexts: nomicCalls.reduce((a, c) => a + c.n, 0),
+    firstFillAt: f[0] ? Math.round(f[0].at - calls[0]!.at) : null };
+  // Boundaries: between call k*B (last of a pass) and k*B+1 (first of the next); inside a pass, consecutive gaps.
+  const B = TARGET_FILL_CALLS_PER_PASS;
+  const boundary: number[] = [], inside: number[] = [], passMs: number[] = [];
+  for (let i = 1; i < f.length; i++) (i % B === 0 ? boundary : inside).push(Math.round((f[i]!.at - f[i - 1]!.end) * 10) / 10);
+  for (let k = 0; (k + 1) * B <= f.length; k++) passMs.push(Math.round(f[(k + 1) * B - 1]!.end - f[k * B]!.at));
+  const med = (xs: number[]) => { const s = [...xs].sort((a, b) => a - b); return s.length ? s[Math.floor((s.length - 1) / 2)]! : null; };
+  const otherCallsInBoundary = boundary.map((_, j) => { const a = f[(j + 1) * B - 1]!.end, b = f[(j + 1) * B]!.at; return calls.filter(c => c.at > a && c.at < b).length; });
+  result.passes = { fillCalls: f.length, boundaryGapMs: boundary, insideGapMedianMs: med(inside), insideGapMaxMs: inside.length ? Math.max(...inside) : null,
+    otherCallsInBoundary, fakePassWallMs: passMs };
+  // Components, timed on the same copy with the read families current (nothing to embed) and the targets still filling.
+  const time = async (fn: () => unknown, n = 3) => { const t: number[] = []; for (let i = 0; i < n; i++) { const s = performance.now(); await fn(); t.push(Math.round((performance.now() - s) * 10) / 10); } return t; };
+  const before = calls.length;
+  const supervisor = createSpaceSwitchSupervisor(db, env, resolver);
+  result.components = {
+    advanceMs: await time(() => supervisor.advance()),
+    eligibleNomicWorkMs: await time(() => embeddingDrainWork(db, nomic)),
+    eligibleFamilyWorkMs: await time(() => spaceFamilyWork(db, resolver)),
+    stateCatchUpMs: await time(() => backfillStateEntryEmbeddings(db, nomic, EMBEDDING_BATCH_SIZE)),
+    filesCatchUpMs: await time(() => backfillFileEmbeddings(db, nomic)),
+    familiesCatchUpMs: await time(() => drainSpaceFamilies(db, eight, { owner: 'pass-cost', resolver, roles: ['active', 'retained'] })),
+    currencyJobMs: await time(() => runVectorCurrencyJob(db, nomic)),
+    stateTargetDrainMs: await time(() => drainSpaceFamilies(db, eight, { owner: 'pass-cost', resolver, consumers: ['state'], roles: ['target'] })),
+  };
+  result.componentsMadeCalls = calls.length - before;
+  result.after = Object.fromEntries(VECTOR_CONSUMERS.map(c => [c, counts(db, c)]));
+  db.close();
+  emit(out);
+  process.exit(0);
+}
+
 // ─── rehearse: the production recovery runtime with a real nomic broker and the real 8B (G-REHEARSE real arms) ──
 /** Session source rows of admitted sessions: ids and content hashes per parent (state-model:1193 check). */
 function sessionSourceDigest(db: Database) {
