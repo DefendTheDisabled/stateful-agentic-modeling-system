@@ -74,10 +74,11 @@ import { withResultLabels } from './search-labels.js';
 import { citedCurrencyFields, type CitedMemo, type CitedNotCurrentItem } from './cited-currency.js';
 import { pageMemoFor, type PageMemo } from './search-page-memo.js';
 import type { SuccessorReads } from './search-successor.js';
-import { OWL_PRODUCTION_8B, owlMeaningVerdict, prepareStateSearch, productionOwlCosines, stateSearchRegimeReason,
+import { OWL_PRODUCTION_8B, OwlCosineReuse, owlMeaningVerdict, prepareStateSearch, productionOwlCosines, stateSearchRegimeReason,
   type OwlProductionInput, type StateSearchPlan, type StateSearchRegime, type StateSearchRegimeReason } from './search-owl-production.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
 import { eligibleCutSql, type VectorSpace } from '../embedding/vector-space.js';
+import { readStateVectors } from '../embedding/state-vectors.js';
 
 
 /** Row shape from FTS5 BM25 query */
@@ -243,6 +244,8 @@ export interface OwlTuning {
   params: OwlParams;
   /** Production uses CP-108's SHA-checked raw-vector reader, never FusionTestVectors. */
   production?: OwlProductionInput;
+  /** Explicit per-invocation numerical reuse for the production dispatcher's two snapshots; never retained across calls. */
+  cosineReuse?: OwlCosineReuse;
   vectors?: FusionTestVectors;
   vectorsFor?: (projectResultId: string) => FusionTestVectors | undefined;
   meaning?: boolean;
@@ -645,7 +648,7 @@ export async function hybridSearch(
   // scores each project against them; the lane is chosen from the merged candidates not on the merged page. A project
   // without test vectors makes the whole request score without meaning (the uniform fallback).
   const owlX: OwlTuning | undefined = plan?.owl ? { params: OWL_PRODUCTION_8B, production: plan.owl,
-    meaning: plan.regime === 'owl' }
+    meaning: plan.regime === 'owl', ...(plan.owl.query ? { cosineReuse: new OwlCosineReuse() } : {}) }
     : queryMode && tuning?.owl?.vectorsFor ? tuning.owl : undefined;
   const owlParts = new Map<string, OwlSinkOut>();
   const laneParents = new Map<string, ReadonlyMap<string, OwlLaneParent>>();
@@ -1430,15 +1433,17 @@ export function collectOwlPhase1(db: Database, input: SearchInput, tuning: Parti
     if (OWL_PROFILE.on) pt = owlLap('p1.select', pt);
     let leads = vectors?.leadCosines(stored), pieces = vectors?.pieceCosines(stored);
     if (production?.query) {
+      const vectorsRead = readStateVectors(db, production.spaceId, stored.map(row => ({ id: row.id })));
+      const witnesses = vectorsRead.ok && vectorsRead.spaceId === production.spaceId && vectorsRead.dims === production.query.length ? vectorsRead : undefined;
       const applied = stored.map(row => projectedEntry(row, replay));
       const identity = owlProject(db, 'local'), project = identity.name, key = owlDbKey(db);
       const corpus = cacheOk && !replay && owlCorpusUsable(db)
         ? new OwlCorpusCall(db, key, project, (text, version) => owlModel(key, project, text, version), identity.id) : null;
       active.corpus = corpus ?? undefined;
-      const read = corpus ? corpus.rows(stored) : owlTextsFor(db, stored, applied).map(t => ({ ...t,
+      const read = corpus ? corpus.rows(stored, witnesses) : owlTextsFor(db, stored, applied).map(t => ({ ...t,
         contentSha256: createHash('sha256').update(t.text.content, 'utf8').digest('hex'), model: owlModel(key, project, t.text, t.version) }));
       const produced = productionOwlCosines(db, production, stored.map((row, i) => ({ id: row.id,
-        contentSha256: read[i]!.contentSha256, model: read[i]!.model })));
+        contentSha256: read[i]!.contentSha256, model: read[i]!.model })), vectorsRead, tuning?.owl?.cosineReuse);
       if (produced.reason) throw new Error(`CP114_VECTOR_READ:${produced.reason}`);
       leads = produced.leads; pieces = produced.pieces;
     }
@@ -1641,6 +1646,10 @@ async function b2Search(
       let pageMemo: PageMemo | null = owlCorpusOk && !replay ? pageMemoFor(db, owlPageMemoToken(db)) : null;
       const owlAdmitted = owl ? new Uint8Array(stored.length) : null;
       if (owl) {
+        owlMeaning = owlMeaningUsable && (owl.meaning ?? (owl.vectors ? true : queryEmbedding !== null));
+        const vectorsRead = owlMeaning && owl.production?.query
+          ? readStateVectors(db, owl.production.spaceId, stored.map(row => ({ id: row.id }))) : undefined;
+        const witnesses = vectorsRead?.ok && vectorsRead.spaceId === owl.production!.spaceId && vectorsRead.dims === owl.production!.query!.length ? vectorsRead : undefined;
         const identity = owlProject(db, projectId), project = identity.name, dbKey = owlDbKey(db);
         // CP-114 R2b: outside replay the corpus cache supplies texts, models and the population's frequencies (computation only)
         const corpus = owlCorpusOk && !replay && owlCorpusUsable(db) ? new OwlCorpusCall(db, dbKey, project, (text, version) => owlModel(dbKey, project, text, version), identity.id) : null;
@@ -1649,7 +1658,7 @@ async function b2Search(
         let texts: { text: OwlEntryText; contentSha256?: string }[], models: OwlEntryModel[];
         if (corpus) {
           // The cache keeps no raw content: an exact-route query reads every row's content now, as 94b39ce3 did; lane text is read below.
-          const got = corpus.rows(stored); models = got.map(r => r.model); owlCorpusRows = got;
+          const got = corpus.rows(stored, witnesses); models = got.map(r => r.model); owlCorpusRows = got;
           if (owl.params.switches.exactRoute && owlExactNeedle(query)) {
             const body = owlContents(db, stored.map(r => r.id));
             texts = got.map((r, i) => ({ text: { ...r.text, content: body.get(stored[i]!.id) ?? '' }, contentSha256: r.contentSha256 }));
@@ -1672,9 +1681,8 @@ async function b2Search(
           idf = owlIdf(owlTerms, popModels); owlPopN = popModels.length;
         }
         if (OWL_PROFILE.on) pt = owlLap('owl.idf', pt);
-        owlMeaning = owlMeaningUsable && (owl.meaning ?? (owl.vectors ? true : queryEmbedding !== null));
         const produced = owlMeaning && owl.production ? productionOwlCosines(db, owl.production, stored.map((r, i) => ({ id: r.id,
-          contentSha256: texts[i]!.contentSha256 ?? createHash('sha256').update(texts[i]!.text.content, 'utf8').digest('hex'), model: models[i]! }))) : null;
+          contentSha256: texts[i]!.contentSha256 ?? createHash('sha256').update(texts[i]!.text.content, 'utf8').digest('hex'), model: models[i]! })), vectorsRead, owl.cosineReuse) : null;
         if (produced?.reason) { queryResult.meaning_skipped = { reason: produced.reason }; owlMeaning = false; }
         owlSpanRefused = produced?.spanRefused ?? 0;
         const leads = owlMeaning ? produced?.leads ?? (owl.vectors ? owl.vectors.leadCosines(stored) : evidence.cosines) : null;

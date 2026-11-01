@@ -6,7 +6,7 @@ import type { Database } from 'bun:sqlite';
 import type { EmbeddingProvider, MeaningSkipped, SemanticUnavailableInfo, SpaceMetadataUnavailable } from '../types.js';
 import { queryVector, type QueryVectorResult } from '../embedding/query.js';
 import { providerForSpace } from '../embedding/space-query.js';
-import { readStateVectors, stateSpaces, type StateSpaceStatus, type StateVectorRequestRow } from '../embedding/state-vectors.js';
+import { readStateVectors, stateSpaces, type StateSpaceStatus, type StateVectorRead, type StateVectorRequestRow } from '../embedding/state-vectors.js';
 import { meaningUsable, type MeaningSkipReason, type VectorSpace } from '../embedding/vector-space.js';
 import { consumerReadTable } from '../embedding/space-readers.js';
 import { OWL_ALL_ON, type OwlEntryModel, type OwlParams } from './search-owl.js';
@@ -171,27 +171,58 @@ function cosine(vector: Float32Array, offset: number, query: Float64Array): numb
 }
 
 export interface OwlCosines { leads: Map<number, number>; pieces: Map<number, Float64Array>; reason?: MeaningSkipReason; spanRefused: number }
-/** Caller owns the snapshot and supplies the current raw-content SHA from its corpus/model read. */
+interface RowCosines {
+  readonly model: OwlEntryModel; readonly sha: string;
+  readonly lead: Float32Array | null; readonly vectors: Float32Array | null; readonly spans: Uint32Array | null; readonly n: number;
+  readonly leadCosine: number | null; readonly pieceCosines: Float64Array | null;
+}
+interface CosineSnapshot {
+  readonly query: Float64Array; readonly spaceId: string; readonly dims: number; readonly rows: Map<number, RowCosines>;
+}
+/** Explicitly owned by ONE invocation spanning multiple snapshots. Never attach this to a retained production input. */
+export class OwlCosineReuse { readonly byDatabase = new Map<Database, CosineSnapshot>(); }
+
+/** Caller owns the snapshot and supplies its raw-content SHA and, optionally, that snapshot's IDs-only accessor read.
+ * Only numerical results survive between phases; every phase must freshly validate the accessor, model and arrays. */
 export function productionOwlCosines(db: Database, input: OwlProductionInput,
-  rows: readonly (StateVectorRequestRow & { readonly model: OwlEntryModel })[]): OwlCosines {
+  rows: readonly (StateVectorRequestRow & { readonly model: OwlEntryModel })[], prepared?: StateVectorRead, reuse?: OwlCosineReuse): OwlCosines {
   const out: OwlCosines = { leads: new Map(), pieces: new Map(), spanRefused: 0 };
+  const previous = reuse?.byDatabase.get(db);
+  // Failure, missing rows or an intervening query/space must not resurrect an earlier phase's values.
+  reuse?.byDatabase.delete(db);
   if (!input.query) return out;
-  const read = readStateVectors(db, input.spaceId, rows);
+  const read = prepared ?? readStateVectors(db, input.spaceId, rows);
   if (!read.ok) return { ...out, reason: read.reason };
   if (read.spaceId !== input.spaceId || read.dims !== input.query.length) return { ...out, reason: 'space_mismatch' };
+  const old = previous?.query === input.query && previous.spaceId === read.spaceId && previous.dims === read.dims ? previous.rows : undefined;
+  const next = reuse ? new Map<number, RowCosines>() : undefined;
   for (const row of rows) {
     const value = read.get(row.id);
-    if (!value) continue;
-    if (value.lead) { const c = cosine(value.lead, 0, input.query); if (c !== null) out.leads.set(row.id, c); }
+    // IDs-only access deliberately omits the accessor's caller-SHA check. Restore it here for BOTH arms,
+    // including a prepared read: a current vector must never score a different corpus/model body.
+    if (!value || value.contentSha256 !== row.contentSha256) continue;
     const p = value.pieces;
-    if (!p) continue;
-    if (p.n !== row.model.spans.length || p.vectors.length !== p.n * read.dims || p.spans.length !== 2 * p.n
-      || row.model.spans.some((span, k) => span.start !== p.spans[2 * k] || span.end !== p.spans[2 * k + 1])) {
-      out.spanRefused++; continue;
+    const spansOk = !p || (p.n === row.model.spans.length && p.vectors.length === p.n * read.dims && p.spans.length === 2 * p.n
+      && !row.model.spans.some((span, k) => span.start !== p.spans[2 * k] || span.end !== p.spans[2 * k + 1]));
+    const hit = old?.get(row.id);
+    if (spansOk && hit && hit.model === row.model && hit.sha === value.contentSha256 && hit.lead === value.lead
+      && hit.vectors === (p?.vectors ?? null) && hit.spans === (p?.spans ?? null) && hit.n === (p?.n ?? 0)) {
+      if (hit.leadCosine !== null) out.leads.set(row.id, hit.leadCosine);
+      if (hit.pieceCosines) out.pieces.set(row.id, hit.pieceCosines);
+      next?.set(row.id, hit); continue;
     }
-    const values = new Float64Array(p.n); let good = true;
-    for (let k = 0; k < p.n; k++) { const c = cosine(p.vectors, k * read.dims, input.query); if (c === null) { good = false; break; } values[k] = c; }
-    if (good) out.pieces.set(row.id, values);
+    const leadCosine = value.lead ? cosine(value.lead, 0, input.query) : null;
+    if (leadCosine !== null) out.leads.set(row.id, leadCosine);
+    if (!spansOk) { out.spanRefused++; continue; }
+    let values: Float64Array | null = null;
+    if (p) {
+      values = new Float64Array(p.n);
+      for (let k = 0; k < p.n; k++) { const c = cosine(p.vectors, k * read.dims, input.query); if (c === null) { values = null; break; } values[k] = c; }
+      if (values) out.pieces.set(row.id, values);
+    }
+    if ((!value.lead || leadCosine !== null) && (!p || values)) next?.set(row.id, { model: row.model, sha: value.contentSha256,
+      lead: value.lead, vectors: p?.vectors ?? null, spans: p?.spans ?? null, n: p?.n ?? 0, leadCosine, pieceCosines: values });
   }
+  if (next) reuse!.byDatabase.set(db, { query: input.query, spaceId: read.spaceId, dims: read.dims, rows: next });
   return out;
 }

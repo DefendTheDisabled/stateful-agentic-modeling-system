@@ -24,6 +24,7 @@ import { createHash } from 'node:crypto';
 import type { Idf } from './search-coverage.js';
 import { owlOccurrence, type OwlEntryModel, type OwlEntryText, type OwlPresence } from './search-owl.js';
 import { compactOwlModel, OwlTermPool } from './search-owl-model.js';
+import type { StateVectorRead } from '../embedding/state-vectors.js';
 
 export type OwlCorpusMode = 'token' | 'validate' | 'off' | 'stale-control';
 /**
@@ -35,7 +36,7 @@ export const OWL_CORPUS = {
   mode: 'token' as OwlCorpusMode,
   /** Test seam: presence strategy ('auto' chooses per call; both strategies give identical arrays). */
   presence: 'auto' as 'auto' | 'postings' | 'rows',
-  stats: { trusted: 0, validated: 0, headRows: 0, contentRows: 0, dfBuilds: 0, dfDeltas: 0, tokenless: 0, narrowMismatch: 0, presenceRows: 0 },
+  stats: { trusted: 0, validated: 0, headRows: 0, contentRows: 0, dfBuilds: 0, dfDeltas: 0, tokenless: 0, narrowMismatch: 0, presenceRows: 0, bodyHashes: 0, witnessed: 0 },
 };
 export function owlCorpusReset(): void {
   FILES.clear();
@@ -148,7 +149,8 @@ export function owlCorpusUsable(db: Database): boolean {
 
 const sameNarrow = (st: RowState, r: OwlNarrowRow) => st.text.entry_id === r.entry_id && st.text.subject === r.subject_id
   && st.text.section === r.section && st.text.tags === r.tags && st.text.triggers === r.triggers;
-type Head = { id: number; version: number; title: string | null; compact_summary: string | null; content: string };
+type Header = { id: number; version: number; title: string | null; compact_summary: string | null };
+type Head = Header & { content: string };
 type FullHead = Head & OwlNarrowRow;
 
 /** One OWL call's view of the cache, opened inside its read snapshot after the first table read. */
@@ -182,12 +184,33 @@ export class OwlCorpusCall {
   }
 
   /** Texts (content empty) and models for the call's rows (aligned with `rows`); header fields are the rows' own (non-replay: applied = stored). */
-  rows(rows: readonly OwlNarrowRow[]): OwlCorpusRow[] {
-    const out = new Array<RowState>(rows.length), need: number[] = [];
+  rows(rows: readonly OwlNarrowRow[], witnesses?: StateVectorRead): OwlCorpusRow[] {
+    const out = new Array<RowState>(rows.length);
+    let need: number[] = [];
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i]!, st = this.file.rows.get(r.id);
       if (st && (this.stale || st.stamp === this.epoch)) { if (this.stale || (sameNarrow(st, r) && st.project === this.project)) { out[i] = st; continue; } OWL_CORPUS.stats.narrowMismatch++; }
       need.push(i);
+    }
+    // A reopened connection cannot borrow another handle's token. Its snapshot-validated per-row accessor
+    // SHA can, however, certify unchanged content while these headers are still read live. Tokenless/helper-
+    // excluded calls keep the original raw path; a refusal is not a witness or a page-memo token.
+    if (need.length && this.token !== null && witnesses?.ok) {
+      const heads = new Map<number, Header>();
+      for (const h of this.db.query<Header, [string]>('SELECT id, version, title, compact_summary FROM state_entries WHERE id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))')
+        .all(JSON.stringify(need.map(i => rows[i]!.id)))) heads.set(h.id, h);
+      OWL_CORPUS.stats.headRows += need.length;
+      const raw: number[] = [];
+      for (const i of need) {
+        const r = rows[i]!, h = heads.get(r.id), st = this.file.rows.get(r.id);
+        if (!h) throw new Error(`CP114 OWL: row ${r.id} unreadable`);
+        const witness = witnesses.get(r.id)?.contentSha256;
+        if (st && witness && /^[a-f0-9]{64}$/.test(witness) && st.contentSha256 === witness && st.version === h.version
+          && st.text.title === h.title && st.text.summary === h.compact_summary && sameNarrow(st, r) && st.project === this.project) {
+          st.stamp = this.epoch; out[i] = st; OWL_CORPUS.stats.witnessed++;
+        } else raw.push(i);
+      }
+      need = raw;
     }
     if (need.length) {
       const heads = new Map<number, Head>();
@@ -316,7 +339,7 @@ export class OwlCorpusCall {
   finish(): void { trimFiles(); }
 }
 
-const sha = (content: string): string => createHash('sha256').update(content, 'utf8').digest('hex');
+const sha = (content: string): string => { OWL_CORPUS.stats.bodyHashes++; return createHash('sha256').update(content, 'utf8').digest('hex'); };
 function newIndex(): TermIndex { return { post: new Map(), slots: 0, dead: 0, map: new Int32Array(0), mark: new Int32Array(0), gen: 0, bytes: 0 }; }
 function indexRow(idx: TermIndex, st: RowState): void {
   st.slot = idx.slots++;
