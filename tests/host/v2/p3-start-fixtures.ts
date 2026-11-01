@@ -21,7 +21,7 @@ export const text = (messages: readonly unknown[]) => messages.flatMap(value => 
   return message.content?.flatMap(part => part.type === 'text' ? [part.text ?? ''] : []) ?? [];
 }).join('\n');
 
-export async function startWorld(policy: NoticePolicy = 'allow', options: { status?: string; workspaceID?: string; directory?: string; changes?: boolean;
+export async function startWorld(policy?: NoticePolicy, options: { status?: string; workspaceID?: string; directory?: string; changes?: boolean;
   federationFault?: MessageHandlerDeps['federationFault']; repairOffers?: boolean } = {}) {
   const { db } = createTestDb(); seedProjectMeta(db);
   if (options.status) db.query("UPDATE project_meta SET value=? WHERE key='migration_status'").run(options.status);
@@ -91,11 +91,12 @@ export async function startWorld(policy: NoticePolicy = 'allow', options: { stat
       return [{ id: row.id, role: 'assistant', content }, ...results];
     });
   };
-  const prepare = async (sid = 'ses_root', promote = true, tail: unknown = []) => {
+  const prepare = async (sid = 'ses_root', promote = true, tail: unknown = [], notices?: SessionContext['notices']) => {
     if (promote) host.promoteSynthetics(sid);
     const session = host.sessions.get(sid)!;
     const event: SessionContext = { sessionID: sid, agent: session.agent ?? host.agents[0].id, model: MODEL,
-      messages: projected(sid), system: [], tools: {}, options: {}, ...(tail === undefined ? {} : { tail: tail as unknown[] }) };
+      messages: projected(sid), system: [], tools: {}, options: {}, ...(tail === undefined ? {} : { tail: tail as unknown[] }),
+      ...(notices ? { notices } : {}) };
     await host.dispatch('context', event);
     return event;
   };
@@ -118,8 +119,8 @@ export async function startWorld(policy: NoticePolicy = 'allow', options: { stat
   return { db, host, activation, manager, instructions, state, work, events, add, admit, prepare, projected, compact, event, starts, close,
     logs: (sid = 'ses_root') => db.query<{ notice_key: string; still_in_context: number; carrier_saved: number }, [string]>(
       'SELECT notice_key,still_in_context,carrier_saved FROM injection_log WHERE session_id=?').all(sid),
-    edit: () => db.query('UPDATE state_entries SET content=?,content_hash=?,version=version+1 WHERE entry_id=?')
-      .run('Changed authentication rule.', computeContentHash('Changed authentication rule.'), 'test-project:1'),
+    edit: (content = 'Changed authentication rule.') => db.query('UPDATE state_entries SET content=?,content_hash=?,version=version+1 WHERE entry_id=?')
+      .run(content, computeContentHash(content), 'test-project:1'),
     roster: (reader: NonNullable<typeof roster>) => { roster = reader; },
     reboot: () => { handler = new MessageHandler({ db, projectPath: host.location.directory, sessionManager: new SessionManager(),
       embeddingProvider: null, resolvedConfig: config }); state.messageHandler = handler; },

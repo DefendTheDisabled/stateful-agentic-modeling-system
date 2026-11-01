@@ -6,6 +6,37 @@ import { registerEvents } from '../../../src/host/v2/events.js';
 import { fakeHost } from './fake-host.js';
 import { requestMessages } from '../../../src/host/v2/work.js';
 
+test('K2 native policy is read for each context event; refusal stores without a tail and absent policy allows', async () => {
+  const f = await startWorld(); // No fixture policy override: exercise the production event input.
+  try {
+    await f.admit(); await f.prepare(); f.edit('Changed for the refusing model.');
+    const before = f.projected('ses_root');
+    const refused = await f.prepare('ses_root', true, [], { requestOnly: 'refuse', source: 'user' });
+    expect(refused.messages).toEqual(before); // No undeclared edit for Core's refusal barrier to undo.
+    expect(refused.tail).toEqual([]);
+    expect(f.host.waiting.get('ses_root')).toHaveLength(1);
+    expect(f.host.waiting.get('ses_root')![0].payload.metadata).toMatchObject({
+      stored_notice: { producer: 'sams', kind: 'event' },
+    });
+    const delivered = await f.prepare('ses_root', true, [], { requestOnly: 'refuse', source: 'user' });
+    expect(text(delivered.messages)).toContain('sams:activation');
+    expect(delivered.tail).toEqual([]);
+    expect(f.host.waiting.get('ses_root')).toEqual([]);
+
+    f.edit('Changed for the allowing model.');
+    const allowed = await f.prepare('ses_root', true, [], { requestOnly: 'allow', source: 'plugin' });
+    expect(text(allowed.tail!)).toContain('sams:activation');
+    expect(f.host.waiting.get('ses_root')).toEqual([]);
+
+    f.edit('Changed for a stock host without the policy field.');
+    const stock = await f.prepare();
+    expect(stock).not.toHaveProperty('notices');
+    expect(text(stock.tail!)).toContain('sams:activation');
+    expect(f.host.waiting.get('ses_root')).toEqual([]);
+    expect(f.host.wakes).toBe(0);
+  } finally { await f.close(); }
+});
+
 for (const policy of ['allow', 'refuse'] as const) test(`P3-T4/T12 ${policy}: changes use their own carrier; idle notices never wake`, async () => {
   const f = await startWorld(policy);
   try {
