@@ -106,6 +106,7 @@ Pattern: `sams-backup-{SESSION_INDEX}-{YYYYMMDD}.db.br`
 | `injection_log` | `project_files` + `project_files_fts` |
 | `delegation_events` | `vec_project_files` |
 | `state_edges` | `vec_session_messages` |
+| `vector_consumers` (each consumer's embedding space, pin and retention; CP-stm-108) | Every other embedding space's family (`vec_*__<space8>`, `vec_state_pieces__<space8>`) and its fill claims |
 | `state_history` | |
 | `session_index_directories` (session ownership and source; CP-stm-094 E) | |
 | `search_observations` + `search_observation_meta`; `search_cov_state` disable intent and the word-match hooks | `search_cov_term`/`search_cov_posting` contents (generated word coverage; the copy marks every entry pending in `search_cov_dirty`) |
@@ -170,6 +171,7 @@ Install compatible or fixed code before opening the restored older database. On 
 - Before the migrations, startup finds the session- and file-index tables missing (the backup drops them), re-creates them in one transaction and resets the session cursor (CP-stm-086 B1); this also lets an older backup migrate. If the backup kept a vector table (sqlite-vec failed while it was made), that table is replaced empty in the same transaction. A window without sqlite-vec leaves such an index alone; the first window with it does the work. An older backup (migration stamps 1-2) that kept its vector tables cannot finish its migrations in such a window either: startup stops with a message to start SAMS where sqlite-vec loads, and that window rebuilds the tables and completes the migrations (code audit B-F03). The background session run then re-indexes all session history, off the reply path, and file reconciliation re-indexes the selected scope only; file vector backfill runs only while the source is `ready`. Session and file search return more as the rebuild proceeds; nothing waits for it, and a large history takes a while.
 - `sams_status` shows `index_tables_recreated` (when, which tables were created or deferred) and anomalies while an index waits for sqlite-vec or the session index is still rebuilding from all history.
 - Embedding backfill regenerates vec0 vectors for current entries of active types. After normal vector-table cleanup, invalidated entries retain state/keyword data but do not regain vectors automatically.
+- A project switched to another embedding space (CP-stm-108): the backup drops that space's families too. On restore the consumer stays in the space it was active in; its family is re-created empty at the next open and refills in the background, including superseded and invalidated entries, and `sams_status` shows it catching up. Retention of the earlier space ends, so `scripts/vector-space.ts rollback` has nothing to return to, and a family that was still filling starts again.
 - SAMS's graceful degradation (§3.9) ensures all tools work during re-indexing
 - Word coverage follows the authorized external maintenance procedure above, not automatic startup repair. Until ready, sams_status reports pending work and search stays exact uncached. Disabled intent is preserved.
 
