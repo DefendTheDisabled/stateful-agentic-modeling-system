@@ -81,8 +81,13 @@ const runtimeRoot = args.get('--runtime-root');
 if (!runtimeRoot || !isAbsolute(runtimeRoot)) throw new Error('CP108_F3B_ARGS');
 mkdirSync(runtimeRoot, { recursive: true });
 const toolLayer = { embeddingMode: 'gpu', modelId: 'nomic-stand-in', dimensions: 768 } as unknown as EmbeddingProvider;
+// --chunk-timeline 1: the arms fixtures (no faults) record each worker->server request's path, status and time,
+// giving per-chunk server time under the flood. Descriptor at the runtime root, as the fixtures expect.
+const timeline = args.get('--chunk-timeline') === '1';
+if (timeline) writeFileSync(join(runtimeRoot, 'cp108-arms.json'), JSON.stringify({ owner: `f3b-${process.pid}`, runRoot: runtimeRoot }));
 registerSpaceContext([toolLayer], { embeddingMode: 'gpu', realmShared: true, modelsRoot, artifactReceiptPath: receipt,
-  runtimeRoot, unitItems: unit, idleShutdownMs: 45_000, establishmentPatienceMs: 120_000 });
+  runtimeRoot, unitItems: unit, idleShutdownMs: 45_000, establishmentPatienceMs: 120_000,
+  ...(timeline ? { supervisorEntry: join(import.meta.dir, 'cp108-arms-supervisor.ts'), workerEntry: join(import.meta.dir, 'cp108-fault-llama-worker.ts') } : {}) });
 const pair = spaceProviders(toolLayer, QWEN3_8B_SPACE.spaceId);
 if (pair.foreground === null) { result.refused = pair.reason; save(); process.exit(2); }
 const fg = pair.foreground, bg = pair.background as unknown as { embedDocumentBatchAttributed(t: string[]): Promise<{ vectors: (Float32Array | null)[] }> };

@@ -9,7 +9,7 @@
  */
 import { join } from 'node:path';
 import { samsDebug } from '../../core/debug.js';
-import { LLAMA_CPP_BUILD, QWEN3_8B_GGUF, modelArtifactReceiptPath, verifyModelArtifacts } from '../../core/model-artifacts.js';
+import { QWEN3_8B_ARTIFACTS, modelArtifactReceiptPath, verifyModelArtifacts } from '../../core/model-artifacts.js';
 import { bindingCostFor } from '../binding-cost.js';
 import { setSpaceUnservable, spaceAvailabilityHooks } from '../space-health.js';
 import type { VectorSpace } from '../vector-space.js';
@@ -25,7 +25,7 @@ import { productionConnect, type BrokerComposition } from './production.js';
 import { createBrokerProviders } from './provider.js';
 import { PROTOCOL_VERSION } from './protocol.js';
 import { installSpaceBrokerSlot, lookupSpaceBrokerSlot } from './realm-slot.js';
-import { readSpaceRefusal, refusalBinds, type SpaceRefusalRecord } from './space-refusal.js';
+import { readSpaceRefusal, refusalBinds, watchedFileChangedSince, type SpaceRefusalRecord } from './space-refusal.js';
 
 export const LLAMA_BINDING = 'llamacpp-cuda/q8_0' as const;
 
@@ -67,10 +67,21 @@ export interface SpaceBrokerOptions {
   readonly idleShutdownMs?: number;
   /** Test seam: the realm root R. Production derives it exactly as nomic does. */
   readonly runtimeRoot?: string;
+  /** Test seams (§8.11 native arms): identity-registering supervisor and fault-injecting worker entries.
+   * Production uses supervisor-main.ts and worker-llama.ts. */
+  readonly supervisorEntry?: string;
+  readonly workerEntry?: string;
 }
 
+/** Every file a setup refusal binds to (2.2.5): the GGUF, the 56 pinned llama.cpp bundle files and the receipt. */
 function spaceModelFiles(modelsRoot: string, receiptPath: string): readonly string[] {
-  return [join(modelsRoot, QWEN3_8B_GGUF.path), join(modelsRoot, LLAMA_CPP_BUILD.directory, 'llama-server.exe'), receiptPath];
+  return [...QWEN3_8B_ARTIFACTS.map(artifact => join(modelsRoot, artifact.path)), receiptPath];
+}
+/** Whether a watched model file changed after a setup refusal recorded at `sinceMs`: up to 58 stats, stopping at the
+ * first changed file. Read-only. */
+export function setupRefusalLifted(options: SpaceBrokerOptions, sinceMs: number): boolean {
+  const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
+  return watchedFileChangedSince(spaceModelFiles(modelsRoot, options.artifactReceiptPath ?? modelArtifactReceiptPath(modelsRoot)), sinceMs);
 }
 /**
  * The realm's setup or capacity refusal that binds this process (2.2.5), or null. Read-only; the
@@ -85,7 +96,7 @@ export function bindingSpaceRefusal(space: Pick<VectorSpace, 'spaceId'>, options
 }
 /** Apply a binding refusal to the space's health cell. */
 export function markSpaceRefused(spaceId: string, refused: SpaceRefusalRecord): void {
-  setSpaceUnservable(spaceId, refused.kind, { cause: refused.cause, totalMiB: refused.totalMiB, needMiB: refused.needMiB });
+  setSpaceUnservable(spaceId, refused.kind, { cause: refused.cause, totalMiB: refused.totalMiB, needMiB: refused.needMiB }, refused.atMs);
 }
 
 export type SpaceBrokerResult =
@@ -125,9 +136,9 @@ export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptio
   const receiptPath = options.artifactReceiptPath ?? modelArtifactReceiptPath(modelsRoot);
   const modelFiles = spaceModelFiles(modelsRoot, receiptPath);
   const autoStart: AutoStartConfig = {
-    supervisorEntry: join(import.meta.dir, 'supervisor-main.ts'),
+    supervisorEntry: options.supervisorEntry ?? join(import.meta.dir, 'supervisor-main.ts'),
     // Worker entry by binding (C7): the engine worker, not the ONNX worker.
-    workerEntry: join(import.meta.dir, 'worker-llama.ts'),
+    workerEntry: options.workerEntry ?? join(import.meta.dir, 'worker-llama.ts'),
     cacheRoot: modelsRoot,
     buildIdentity: `sams-${profile.model}-${profile.engineBuild}-root1`,
     executionProvider: 'llamacpp-cuda',
@@ -161,7 +172,8 @@ export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptio
       const verified = await verifyModelArtifacts(modelsRoot, { receiptPath });
       if (verified.ok) return true;
       samsDebug.info('embedding-broker', 'space artifacts refused', { space: space.label, reason: verified.reason });
-      setSpaceUnservable(space.spaceId, 'model_setup_refused', { cause: 'artifact', totalMiB: null, needMiB: null });
+      // Stamped after the check, so a receipt the check itself rewrote does not read as a later change.
+      setSpaceUnservable(space.spaceId, 'model_setup_refused', { cause: 'artifact', totalMiB: null, needMiB: null }, Date.now());
       return false;
     },
     connect: productionConnect, nowMs: () => Date.now(), availability, pid: process.pid, autoStart,
