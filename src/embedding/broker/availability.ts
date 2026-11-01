@@ -181,6 +181,8 @@ export interface RealmAvailabilityHooks {
     detail?: UnavailableDetail,
   ): EnterUnavailableResult;
   clearUnavailable(token: number, generation: number): boolean;
+  /** CP-stm-108 C10a: a settled real vector, episode or not (an additional space's `starting` -> `ready`). Nomic's hooks omit it. */
+  produced?(): void;
 }
 
 /** The real CP-062 realm condition. */
@@ -269,6 +271,7 @@ export class BrokerRealmMirror {
    * `broker_may_recover` condition; this mirror only presents the keyed evidence.
    */
   recordSuccess(): void {
+    this.hooks.produced?.();
     const token = this.episode;
     if (token === null) return;
     if (this.hooks.clearUnavailable(token, this.generation)) this.episode = null;

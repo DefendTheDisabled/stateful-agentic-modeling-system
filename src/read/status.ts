@@ -25,7 +25,7 @@ import { fileSearchObservationAge, fileSearchRetentionLimits } from '../plugin/f
 import { FILE_SEARCH_OBSERVATION_REVIEW_BYTES } from '../constants.js';
 import type { SamsConfig } from '../plugin/config.js';
 import { projectConsole, fitBody, clip, CONSOLE_MAX_DAYS, CONSOLE_FULL_PROJECTS, CONSOLE_PROJECT_MAX_BYTES } from '../console/console.js';
-import { gpuStatus, gpuStatusSetupAction, vectorStatus } from './embedding-status.js';
+import { gpuStatus, gpuStatusSetupAction, legacyFamilyRole, spaceModelLines, vectorStatus, type SpaceStatusContext } from './embedding-status.js';
 import { fileIndexStatus } from './file-index-status.js';
 import { unembeddableCounts } from '../embedding/unembeddable.js';
 import type { FileScopeConfig } from '../files/scope.js';
@@ -43,7 +43,21 @@ export interface StatusDeps {
   sessionDb?: Database | null;
   /** CP-stm-104: the console honours the resolved read-output budget and reports the repair_offers switch. */
   resolvedConfig?: { read_output_max_bytes?: number; repair_offers?: boolean } & Partial<FileScopeConfig>
-    & Partial<Pick<SamsConfig, 'file_search_observation_active_days' | 'file_search_observation_min_rows'>>;
+    & Partial<Pick<SamsConfig, 'file_search_observation_active_days' | 'file_search_observation_min_rows'>>
+    // CP-stm-108 C17: this computer's space selection and mode, and this window's transport.
+    & Partial<Pick<SamsConfig, 'embedding_gpu_space' | 'embedding_retired_spaces' | 'embedding_mode' | 'embedding_broker_enabled'>>;
+}
+
+/** CP-stm-108: what the per-consumer report needs from the resolved configuration; service facts for the local project only. */
+function spaceStatusContext(deps: StatusDeps, local: boolean): SpaceStatusContext {
+  const config = deps.resolvedConfig;
+  return {
+    ...(typeof config?.embedding_gpu_space === 'string'
+      ? { selection: { gpuSpace: config.embedding_gpu_space, retiredSpaces: config.embedding_retired_spaces ?? [] } } : {}),
+    ...(config?.embedding_mode ? { mode: config.embedding_mode } : {}),
+    ...(typeof config?.embedding_broker_enabled === 'boolean' ? { brokerEnabled: config.embedding_broker_enabled } : {}),
+    provider: local ? deps.embeddingProvider : null, local,
+  };
 }
 export type { StatusInput, ProjectStatusReport } from '../types.js';
 
@@ -369,12 +383,16 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
   let sessionCounts: Record<string, number> = {};
   try { sessionCounts = counts('session_message_embeddings'); }
   catch (error) { anomalies.push(`Session index unreadable: ${message(error)}`); }
-  let missing: number | 'unknown';
+  // CP-stm-108: these embedding_status counts are nomic's family. Once another family is active they describe a
+  // rollback copy (or, after its purge, nothing maintained), so they no longer raise anomalies about this project's search.
+  const stateLegacy = legacyFamilyRole(db, 'state'), sessionLegacy = legacyFamilyRole(db, 'sessions');
+  let missing: number | 'unknown' | 'not_applicable';
   let vectorError: string | undefined;
-  try {
+  if (stateLegacy === 'unused') missing = 'not_applicable';
+  else try {
     missing = db.query<{ count: number }, []>(`SELECT COUNT(*) AS count FROM state_entries
       WHERE embedding_status = 'complete' AND ${STATE_ENTRY_MISSING_VECTOR_SQL}`).get()!.count;
-    if (missing > 0) anomalies.push(`${missing} current entries marked complete lack a stored vector`);
+    if (missing > 0 && stateLegacy === 'active') anomalies.push(`${missing} current entries marked complete lack a stored vector`);
   } catch (error) { missing = 'unknown'; vectorError = message(error); anomalies.push(`Vector table unreadable: ${vectorError}`); }
   // CP-stm-111 v0.5.1: name the refused share of `failed`; those rows are found by words only.
   const refusedNote = (table: string) => {
@@ -383,8 +401,8 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
     return counts.input_too_long
       ? ` (${counts.input_too_long} refused as input_too_long: text too dense for the model; found by words only)` : '';
   };
-  if (stateCounts.failed) anomalies.push(`${stateCounts.failed} current state-entry embeddings failed${refusedNote('vec_state_entries')}`);
-  if (sessionCounts.failed) anomalies.push(`${sessionCounts.failed} session-message embeddings failed${refusedNote('vec_session_messages')}`);
+  if (stateCounts.failed && stateLegacy === 'active') anomalies.push(`${stateCounts.failed} current state-entry embeddings failed${refusedNote('vec_state_entries')}`);
+  if (sessionCounts.failed && sessionLegacy === 'active') anomalies.push(`${sessionCounts.failed} session-message embeddings failed${refusedNote('vec_session_messages')}`);
   const current = readSessionCounter(db);
   let sessionNumbersAhead: number | 'unknown' = 'unknown';
   let sessionNumbersError: string | undefined;
@@ -461,7 +479,11 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
     identity: { name, uuid, path, registry_match: registry ? {
       uuid: registry.id === uuid, name: registry.name === name, path: registry.path === path, opened_uuid: uuid,
     } : 'unavailable' },
-    state_entries: { by_embedding_status: stateCounts, complete_without_vector: missing, ...(vectorError ? { vector_error: vectorError } : {}),
+    state_entries: { by_embedding_status: stateCounts, complete_without_vector: missing,
+      ...(stateLegacy === 'active' ? {} : { embedding_status_of: stateLegacy === 'unused'
+        ? "nomic's family, removed here when the move off nomic was finalised; these statuses are no longer maintained"
+        : `nomic's family, ${stateLegacy === 'retained' ? 'kept for rollback' : 'being made again'}; the active family is in vector_provenance.consumers` }),
+      ...(vectorError ? { vector_error: vectorError } : {}),
       session_numbers_ahead: sessionNumbersAhead, ...(sessionNumbersError ? { session_numbers_error: sessionNumbersError } : {}) },
     maintenance, session_index: { session_embedding_cursor: value('session_embedding_cursor'),
       by_embedding_status: sessionCounts, last_run: lastRun,
@@ -473,8 +495,11 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
   Object.assign(report, { file_index: fileIndexStatus(db, local ? deps.resolvedConfig : undefined) });
   try { Object.assign(report, { file_search_observations: fileObservationStatus(db, local, deps) }); }
   catch { Object.assign(report, { file_search_observations: { retained: 'unknown', ...(local ? { this_process: { ...fileSearchObservationProcessCounters } } : {}) } }); }
+  const spaces = spaceStatusContext(deps, local);
   report.vector_provenance = vectorStatus(db, deps.embeddingProvider,
-    new Map(rows.map(row => [row.key, row.value])), db.filename || `${path}/.state/sams.db`, anomalies);
+    new Map(rows.map(row => [row.key, row.value])), db.filename || `${path}/.state/sams.db`, anomalies, spaces);
+  // CP-stm-108 C17: present only once a second space is in play; an unswitched project's report is unchanged.
+  const inPlay = 'consumers' in report.vector_provenance;
   if (local) {
     if (!deps.embeddingProvider) report.embedding_service = 'unknown';
     else {
@@ -498,7 +523,10 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
       if (startup) report.embedding_service.startup_detail = startup;
       const action = deps.embeddingProvider.setup_action ?? startup?.setup_action;
       if (action) report.embedding_service.setup_action = action;
-      const gpu = gpuStatus(deps.embeddingProvider, anomalies);
+      const gpu = gpuStatus(deps.embeddingProvider, anomalies, inPlay ? 'nomic' : undefined);
+      // CP-stm-108 2.14: one line per model once a second model is in play, with that model's own setup action.
+      const models = inPlay ? spaceModelLines(db, spaces, anomalies) : null;
+      if (models) report.embedding_service.models = models;
       report.embedding_service.mode = deps.embeddingProvider.embeddingMode ?? 'gpu';
       report.embedding_service.mode_source = deps.embeddingProvider.embeddingModeSource ?? 'default';
       report.embedding_service.gpu = gpu;
@@ -517,7 +545,7 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
         // changes realm health. The needs-attention anomaly still needs its action.
         report.embedding_service.setup_action = !health.available && health.reason === 'terminal_device_loss'
           ? 'Replace the affected OpenCode process; this in-process fault does not recover automatically.'
-          : gpuStatusSetupAction(gpu);
+          : gpuStatusSetupAction(gpu, models ? { model: 'nomic', other: 'Qwen3-8B' } : {});
       }
       if (!report.embedding_service.available) anomalies.push(`Local embedding service unavailable: ${report.embedding_service.reason}`);
     }

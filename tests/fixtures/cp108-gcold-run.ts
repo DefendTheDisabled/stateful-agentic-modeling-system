@@ -15,6 +15,7 @@ import { queryVector } from '../../src/embedding/query.js';
 import { spaceHealth } from '../../src/embedding/space-health.js';
 import { cosine } from '../../src/embedding/broker/llama-native.js';
 import type { EmbeddingProvider } from '../../src/types.js';
+import type { QueryEmbeddingKind } from '../../src/core/embedding-operational-log.js';
 
 const t0 = performance.now();
 const wall0 = Date.now();
@@ -31,6 +32,9 @@ const patienceMs = patienceArg === 'cost' ? null : Number(patienceArg);
 const idleMs = Number(args.get('--idle-ms') ?? '5000');
 const unit = Number(args.get('--unit') ?? '1') as 1 | 2 | 4;
 const killWorker = args.get('--kill-worker') === '1';
+// The query kind. Since the per-kind 8B patience table (query.ts), a search or start call carries its own
+// patience and --patience-ms no longer reaches it: time a whole start in one call with --kind audn (no table entry).
+const kind = (args.get('--kind') ?? 'sams_search') as QueryEmbeddingKind;
 const QI = 50;
 const text = (JSON.parse(readFileSync(join(devvec, 'extract', 'queries.jsonl'), 'utf8').split('\n')[QI]!) as { query: string }).query;
 const refBytes = readFileSync(join(devvec, 'delivery', 'queries-1024.f32'));
@@ -56,7 +60,7 @@ async function untilVector(deadlineMs: number): Promise<{ attempts: Attempt[]; v
       await Bun.sleep(250); continue;
     }
     const s = performance.now();
-    const r = await queryVector(chosen.provider, text, 'sams_search', NO_LOG);
+    const r = await queryVector(chosen.provider, text, kind, NO_LOG);
     attempts.push({ atMs: at, callMs: Math.round(performance.now() - s), provider: 'ok', attempt: chosen.attempt ?? null,
       vector: !!r.vector, skipped: r.meaning_skipped ? `${r.meaning_skipped.reason}${r.meaning_skipped.detail ? `/${JSON.stringify(r.meaning_skipped.detail)}` : ''}` : null, unavailable: r.semantic_unavailable?.reason ?? null,
       health: spaceHealth(QWEN3_8B_SPACE.spaceId).state, cosine: r.vector ? cosine(r.vector, ref) : null });

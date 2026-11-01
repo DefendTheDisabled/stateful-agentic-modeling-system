@@ -14,7 +14,9 @@ export type MeaningSkipReason = 'gpu_recovering' | 'gpu_needs_attention' | 'chec
   | 'binding_not_admitted' | 'query_embedding_missed'
   // CP-stm-108 (2.14 names; C18 owns their rendered wording): why this computer cannot serve a space,
   // and (§12.7) a home that no longer keeps the request's space.
-  | 'space_unavailable_here' | 'model_setup_refused' | 'insufficient_gpu_memory' | 'space_not_kept';
+  | 'space_unavailable_here' | 'model_setup_refused' | 'insufficient_gpu_memory' | 'space_not_kept'
+  // CP-stm-108 C18 (2.14): a reader of a family with catching_up_since set reports it as partial coverage.
+  | 'catching_up';
 export interface VectorAttribution {
   readonly binding: string;
   readonly modelArtifactManifest: string;
@@ -36,22 +38,25 @@ export interface LegacyVectorSpace extends Omit<VectorSpace, 'kind' | 'modelMani
   readonly modelManifest: null;
   readonly tokenizerManifest: null;
 }
+/** Short clauses for page notes ("searched by words only (reason; phrase)"). The full texts, with any lead-agent
+ * instruction, render in sams_status (CP-stm-108 C18; visibility.ts). */
 export const VECTOR_REASON_PHRASES: Readonly<Record<MeaningSkipReason, string>> = Object.freeze({
   gpu_recovering: 'retries by itself',
-  gpu_needs_attention: 'lead agent: see setup action',
+  gpu_needs_attention: 'lead agent: see the setup action in sams_status',
   checking: 'no action needed',
   not_migrated: 'words only until this project is next opened',
   legacy_refused: 'older vectors searched by words until re-made',
-  space_mismatch: 'stays off until re-made; not provided by this build',
-  model_files_differ: 'stays off until re-made; not provided by this build',
+  space_mismatch: "stays off here: these vectors were made with a different model or setting from this computer's; searched by words",
+  model_files_differ: "stays off here: this computer's model files differ from those these vectors were made with; searched by words",
   mode_conflict: 'close the windows running the other mode',
   binding_not_admitted: 'configuration',
   query_embedding_missed: 'this call did not yield a usable vector',
-  space_unavailable_here: 'this computer or window cannot serve that model; words only here',
-  model_setup_refused: 'the model service refused to start; retrying will not fix it',
-  insufficient_gpu_memory: 'this computer cannot hold that model; words only here',
+  space_unavailable_here: 'this computer or window cannot run the model these vectors use; sams_status gives the cause',
+  model_setup_refused: 'the model service refused to start, and retrying will not fix it; lead agent: see sams_status',
+  insufficient_gpu_memory: "this computer's GPU cannot hold that model; lead agent: see sams_status",
   // CP-stm-108 §12.7: one query space per request; this project no longer keeps that space's vectors.
-  space_not_kept: 'this project no longer keeps vectors in the model this search used; searched by words here',
+  space_not_kept: 'this project has moved to another model and keeps no vectors in the one this multi-project search used; searched by words here (search this project alone for meaning search)',
+  catching_up: 'some rows have no meaning vector in this model yet and match by words only; they are re-made automatically, no action needed',
 });
 
 // Incumbent webgpu/fp16 is grandfathered by production provenance, not a new
@@ -501,8 +506,10 @@ export function vectorFamilyPopulation(db: Database, table: VectorTable, querySp
     // Eligibility already requires a current source row; do not repeat the orphan lookup.
     const eligible = db.query<{ n: number }, SQLQueryBindings[]>(`SELECT count(*) AS n FROM (${physicalVectorRowidsSql(table)})
       WHERE rowid IN (${ids.sql})`).get(...ids.params as SQLQueryBindings[])!.n;
+    // IN, not a join: provenance is unique per (vec_table, vec_rowid), so the counts are the same, but a join lets the
+    // planner drive from provenance into one vec0 lookup per row (CP-stm-108: ~3 s per 3,000 per-space rows; IN ~4 ms).
     const byBasis = new Map(db.query<{ basis: string; n: number }, [string]>(`SELECT p.basis,count(*) AS n
-      FROM (${physical}) v JOIN vector_provenance p ON p.vec_table=? AND p.vec_rowid=v.rowid GROUP BY p.basis`).all(table)
+      FROM vector_provenance p WHERE p.vec_table=? AND p.vec_rowid IN (${physical}) GROUP BY p.basis`).all(table)
       .map(row => [row.basis, row.n]));
     return { total, eligible, produced: byBasis.get('produced') ?? 0, legacy: byBasis.get('legacy') ?? 0, ineligible: total - eligible };
   } catch { return null; }

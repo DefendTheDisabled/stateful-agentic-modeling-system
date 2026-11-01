@@ -48,8 +48,10 @@ import {
 } from './session-directory.js';
 import { readScopeProgress } from './session-classification.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
-import { eligibleCutSql } from '../embedding/vector-space.js';
+import { eligibleCutSql, QWEN3_8B_SPACE } from '../embedding/vector-space.js';
 import { searchMeaningVerdict } from '../core/search-scope.js';
+import { anyNomicFamily, consumerReadTable, defaultReaderSpaceResolver, requestSpaceFor,
+  type ReaderSpaceResolver, type RequestSpace } from '../embedding/space-readers.js';
 
 // ─── Module-level cached connection ────────────────────────────
 
@@ -909,6 +911,26 @@ export interface SessionSearchScopeOptions {
   allOwnVariant?: SessionScopeVariant;
   /** Diagnostics: which arm ran and whether all-own was proved. */
   onScope?: (info: { variant: SessionScopeVariant; allOwn: boolean; proofMs: number }) => void;
+  /** CP-stm-108: test seam for the 8B query provider (production: providerForSpace on the call's provider). */
+  spaceResolver?: ReaderSpaceResolver;
+}
+
+/**
+ * CP-stm-108 §12.7, one query space per request (session 3, ISC 14066). Only the home searched with a provider has a
+ * meaning arm (other homes are keyword-only), so it alone decides: the 8B when its sessions consumer is active in it and
+ * the 8B query vector arrives; otherwise nomic, read from the active or retained legacy family. Unswitched homes take
+ * today's single nomic call. With no nomic family left, the 8B loss is the call's result.
+ */
+async function embedSessionRequest(
+  samsDb: Database, embeddingProvider: EmbeddingProvider, query: string, resolver?: ReaderSpaceResolver,
+): Promise<{ result: QueryVectorResult; space: RequestSpace }> {
+  if (requestSpaceFor([samsDb], 'sessions') === 'qwen3-8b') {
+    const served = (resolver ?? defaultReaderSpaceResolver(embeddingProvider))(QWEN3_8B_SPACE.spaceId);
+    const result: QueryVectorResult = served.provider ? await queryVector(served.provider, query, 'session_search')
+      : { vector: null, space: null, meaning_skipped: { reason: served.reason } };
+    if (result.vector || !anyNomicFamily([samsDb], 'sessions')) return { result, space: 'qwen3-8b' };
+  }
+  return { result: await queryVector(embeddingProvider, query, 'session_search'), space: 'nomic' };
 }
 
 /** E4 transient wrapper condition: a recorded readable-source classification pass with pending sessions. */
@@ -975,14 +997,23 @@ export async function sessionSearchDetailed(
 
   try {
     // The query embedding is computed BEFORE the read snapshot: no proof is reused across an await.
-    const queryResult: QueryVectorResult = embeddingProvider ? await queryVector(embeddingProvider, params.query, 'session_search') : { vector: null, space: null };
+    const request = embeddingProvider ? await embedSessionRequest(samsDb, embeddingProvider, params.query, options?.spaceResolver) : null;
+    const queryResult: QueryVectorResult = request?.result ?? { vector: null, space: null };
     let queryEmbedding = queryResult.vector;
 
     const ownSnapshot = !samsDb.inTransaction;
     if (ownSnapshot) samsDb.exec('BEGIN');
     try {
+      // CP-stm-108: the request space's family, resolved inside this snapshot. Identifiers come from the legacy constant
+      // or a compiled family set, never from input; an unswitched home reads vec_session_messages exactly as before.
+      const family = request ? consumerReadTable(samsDb, 'sessions', request.space) : null;
+      if (queryEmbedding && !family) {
+        queryResult.meaning_skipped = { reason: 'space_not_kept', scope: 'sessions' };
+        queryEmbedding = null;
+      }
+      const vecTable = family?.table ?? 'vec_session_messages', vecColumn = family?.column ?? 'content_embedding';
       if (queryEmbedding) {
-        const verdict = searchMeaningVerdict(samsDb, 'vec_session_messages', queryResult.space, queryEmbedding.length);
+        const verdict = searchMeaningVerdict(samsDb, vecTable, queryResult.space, queryEmbedding.length);
         if (verdict.meaning_skipped) queryResult.meaning_skipped = verdict.meaning_skipped;
         if (!verdict.usable) queryEmbedding = null;
       }
@@ -1090,11 +1121,11 @@ export async function sessionSearchDetailed(
           // applies a one-element literal rowid IN (?) after the cut (DD17). CP-stm-094 E4: the
           // own-scope subquery uses the same form.
           const vectorScope = eligible ?? `SELECT id FROM session_message_embeddings${params.session_id ? ' WHERE session_id = ?' : ''}`;
-          const admitted = eligibleCutSql(samsDb, 'vec_session_messages', queryResult.space,
+          const admitted = eligibleCutSql(samsDb, vecTable, queryResult.space,
             vectorScope, params.session_id ? [params.session_id] : []);
           const vecRows = samsDb.query<VecHitRow, any[]>(`
-            SELECT rowid, distance FROM vec_session_messages
-            WHERE content_embedding MATCH ? AND rowid IN (${admitted.sql}) AND k = ?
+            SELECT rowid, distance FROM ${vecTable}
+            WHERE ${vecColumn} MATCH ? AND rowid IN (${admitted.sql}) AND k = ?
             ORDER BY distance`).all(queryEmbedding, ...admitted.params, k);
 
           // Look up metadata for each vec hit to get session_id + message_index

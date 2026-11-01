@@ -69,17 +69,28 @@ function embedFileQuery(embeddingProvider: EmbeddingProvider, query: string): Pr
   return queryVector(embeddingProvider, query, 'file_search');
 }
 
+/** CP-stm-108 / CP-stm-113 A2: a request's query space and, when the 8B was tried and not used, why (the existing
+ * categorical codes). Reported to the caller's optional callback, so the search result itself is unchanged. */
+export interface FileRequestSpace {
+  readonly space: RequestSpace;
+  readonly fallback?: { readonly to: 'nomic' | 'words'; readonly reason: string; readonly detail?: string };
+}
+
 /** CP-stm-108 §12.7, one query space per request: the 8B only when every home's files consumer is active in
  * it and its query vector arrives within the provider's wait; otherwise nomic for every home. Unswitched
  * homes take today's single nomic call. With no nomic family left anywhere, the 8B loss is the call's result. */
 async function embedFileRequest(
   dbs: readonly Database[], embeddingProvider: EmbeddingProvider, query: string, resolver?: ReaderSpaceResolver,
-): Promise<{ result: QueryVectorResult; space: RequestSpace }> {
+): Promise<{ result: QueryVectorResult } & FileRequestSpace> {
   if (requestSpaceFor(dbs, 'files') === 'qwen3-8b') {
     const served = (resolver ?? defaultReaderSpaceResolver(embeddingProvider))(QWEN3_8B_SPACE.spaceId);
     const result: QueryVectorResult = served.provider ? await embedFileQuery(served.provider, query)
       : { vector: null, space: null, meaning_skipped: { reason: served.reason } };
-    if (result.vector || !anyNomicFamily(dbs, 'files')) return { result, space: 'qwen3-8b' };
+    if (result.vector) return { result, space: 'qwen3-8b' };
+    const missed = { reason: result.meaning_skipped?.reason ?? result.semantic_unavailable?.reason ?? 'unknown',
+      ...(result.meaning_skipped?.detail ? { detail: result.meaning_skipped.detail } : {}) };
+    if (!anyNomicFamily(dbs, 'files')) return { result, space: 'qwen3-8b', fallback: { to: 'words', ...missed } };
+    return { result: await embedFileQuery(embeddingProvider, query), space: 'nomic', fallback: { to: 'nomic', ...missed } };
   }
   return { result: await embedFileQuery(embeddingProvider, query), space: 'nomic' };
 }
@@ -294,15 +305,16 @@ export function executeFileSearch(
 export async function executeFileSearchAsync(
   db: Database, params: FileSearchParams, embeddingProvider: EmbeddingProvider | null,
   home: SearchHomeContext | string, federationDb?: Database | null, config?: SamsConfig,
-  spaceResolver?: ReaderSpaceResolver,
+  spaceResolver?: ReaderSpaceResolver, onRequestSpace?: (request: FileRequestSpace) => void,
 ): Promise<FileSearchOutput> {
   const context = homeContext(home);
   if (!searchScopeMode(params).report) {
     if (!embeddingProvider) return searchFileProject(db, params, context.project_id, null, config, { sourceRoot: context.root });
     if (!sanitizeFTS5Query(params.query) || !hasMatchingManifest(db, manifestFilterSql(params))) return { results: [], total_matches: 0, truncated: false };
-    const { result, space } = await embedFileRequest([db], embeddingProvider, params.query, spaceResolver);
+    const { result, ...request } = await embedFileRequest([db], embeddingProvider, params.query, spaceResolver);
+    onRequestSpace?.(request);
     return { ...searchFileProject(db, params, context.project_id, result.vector, config,
-      { filterAlreadyChecked: true, querySpace: result.space, sourceRoot: context.root, requestSpace: space }), ...queryLossFields(result) };
+      { filterAlreadyChecked: true, querySpace: result.space, sourceRoot: context.root, requestSpace: request.space }), ...queryLossFields(result) };
   }
   const scope = resolveSearchScope(db, params, context, federationDb);
   if (!sanitizeFTS5Query(params.query)) return { sources: searchSources<'hybrid' | 'keyword', FileList>(scope), results: [], total_matches: 0, truncated: false };
@@ -312,6 +324,7 @@ export async function executeFileSearchAsync(
     const request = embeddingProvider && targets.some(target => target.matches)
       // Only homes whose filters match are searched, so only they decide the request's space.
       ? await embedFileRequest(targets.filter(target => target.matches).map(target => target.db), embeddingProvider, params.query, spaceResolver) : null;
+    if (request) { const { result: _result, ...space } = request; onRequestSpace?.(space); }
     return finishFileSearch(targets, scope, params, request?.result ?? { vector: null, space: null }, config, request?.space);
   } finally { for (const target of targets) if (target.remote) target.db.close(); }
 }
