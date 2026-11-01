@@ -612,8 +612,12 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // Re-pinned by CP-stm-108 stream B checkpoint 2: createLegacyVecTable (nomic's legacy table re-made as a target
     // after its purge) and applyVecSchema marking a re-created active per-space family catching up (a restore). No
     // CP-062 mechanism changed. Previous pin d53f06f1..
+    // Re-pinned to the whole schema.ts at CP-stm-108 b8b5955c after reviewing 663a7c02..b8b5955c:
+    // 6cffced5 removes obsolete 8B state/file pending-status triggers at provenance install and vec startup
+    // (the session trigger stays); c85ad25e merges an unseen rebuild record across a layout-only repair in
+    // ensureIndexTables. No other schema-file or literal DDL change. Previous pin 60a865b4..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('60a865b4913a0f9c7be654c47df535f5ac3f630b0aac77656534a49bd2020cff');
+      .toBe('dd31e4c3e28f64b7d3e5a3ba4bcfcf66a8ac8bf7329762424b7d87976841a746');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {
