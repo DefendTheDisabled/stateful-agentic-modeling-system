@@ -7,7 +7,7 @@ import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { buildSearchCTE, buildInjectionCTE } from '../../src/scoring/cte.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
-import { hybridSearch } from '../../src/read/search.js';
+import { hybridSearch, type SearchTuning } from '../../src/read/search.js';
 import type { CTEParams } from '../../src/types.js';
 const source = resolve(import.meta.dir, '../../src');
 const text = (p: string) => readFileSync(resolve(source, p), 'utf8').replace(/\r\n/g, '\n');
@@ -77,17 +77,25 @@ test('CP-stm-083 static: full native/bridge state/file descriptions and input su
 });
 
 test('CP-stm-081 static: no replay queries or predicates run with no hook or an explicitly unset asOf', async () => {
-  const { db } = createTestDb(); seedProjectMeta(db);
-  db.query(`INSERT INTO state_entries(entry_id, type, content, actor_type) VALUES ('local:1', 'observation', 'nebula', 'agent')`).run();
-  const original = db.query.bind(db);
-  const calls: string[] = [];
-  // The query interposer preserves the exact generated strings, rather than normalizing SQL.
-  db.query = ((sql: string) => { calls.push(sql); return original(sql); }) as typeof db.query;
-  try {
-    await hybridSearch(db, { query: 'nebula' });
-    const defaultSql = [...calls]; calls.length = 0;
-    await hybridSearch(db, { query: 'nebula' }, undefined, undefined, undefined, undefined, undefined, undefined, { asOf: undefined });
-    expect(calls).toEqual(defaultSql);
+  async function capture(tuning?: Partial<SearchTuning>) {
+    const { db } = createTestDb(); seedProjectMeta(db);
+    db.query(`INSERT INTO state_entries(entry_id, type, content, actor_type) VALUES ('local:1', 'observation', 'nebula', 'agent')`).run();
+    const original = db.query.bind(db);
+    const calls: string[] = [];
+    // Preserve every exact SQL string, including the legitimate first-use TEMP-helper inventory.
+    db.query = ((sql: string) => { calls.push(sql); return original(sql); }) as typeof db.query;
+    try {
+      const out = await hybridSearch(db, { query: 'nebula' }, undefined, undefined, undefined, undefined, undefined, undefined, tuning);
+      return { calls, out };
+    } finally { db.query = original as typeof db.query; cleanupDb(db); }
+  }
+  // Separate identically seeded handles: both cases exercise cold SQL, not cold versus already-ensured helpers.
+  const omitted = await capture(), unset = await capture({ asOf: undefined });
+  expect(unset.calls).toEqual(omitted.calls);
+  expect(unset.out).toEqual(omitted.out);
+  expect(omitted.out.results.map(row => row.entry_id)).toEqual(['local:1']);
+  expect(omitted.out.total_matches).toBe(1);
+  for (const { calls } of [omitted, unset]) {
     expect(calls.some(sql => sql.includes('$search_as_of') || sql.includes('state_history'))).toBe(false);
-  } finally { db.query = original as typeof db.query; cleanupDb(db); }
+  }
 });

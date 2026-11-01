@@ -1470,16 +1470,8 @@ async function b2Search(
     eligible_vectors: null, idf_population: null, word: 'not_run', meaning: 'not_run', degraded_reason: null };
   const suppliedInitially = !!options && ('queryEmbedding' in options || 'queryResult' in options);
   const query = input.query!, sanitized = sanitizeFTS5Query(query);
-  const plan = options?.plan ?? (!suppliedInitially && tuning?.family === undefined && tuning?.owl === undefined
-    && tuning?.fusion === undefined && testOnlyDefaultFamily === null
-    ? await prepareStateSearch([{ db, projectId, meaning: vecAvailable !== false }], embeddingProvider, query) : undefined);
-  if (plan) {
-    options = { ...options, queryResult: plan.query };
-    if (options.page) options.page.regime = plan.regime;
-    if (plan.owl && !tuning?.owl) tuning = { ...tuning, owl: { params: OWL_PRODUCTION_8B, production: plan.owl,
-      meaning: plan.regime === 'owl' } };
-  }
-  const supplied = suppliedInitially || !!plan;
+  let plan = options?.plan;
+  let supplied = suppliedInitially || !!plan;
   let queryResult: QueryVectorResult = options?.queryResult ? { ...options.queryResult } : { vector: options?.queryEmbedding ?? null, space: options?.querySpace ?? null };
   let queryEmbedding: Float32Array | null = null;
   let attempted = false;
@@ -1489,8 +1481,9 @@ async function b2Search(
     // exhaustive evidence or outcome survives. Once embedding was attempted, its settled value (null after a throw)
     // is passed on and the original provider is not called again.
     options?.outcomes?.clear();
+    const trace = tuning?.trace;
     const legacy: Partial<SearchTuning> = { asOf: tuning?.asOf, expectedEntryIds: tuning?.expectedEntryIds, family: 'l1',
-      ...(tuning?.trace ? { trace: (value: SearchTrace) => tuning.trace!({ ...value, gathering: { ...progress,
+      ...(trace ? { trace: (value: SearchTrace) => trace({ ...value, gathering: { ...progress,
         applied: 'l1_fallback', complete: false, word: 'bounded', meaning: 'bounded', degraded_reason: reason } }) } : {}) };
     const observe = options?.observe;
     const legacyRegime: StateSearchRegime = queryEmbedding && queryResult.space?.label.startsWith('nomic-embed-text-v1.5/')
@@ -1505,19 +1498,34 @@ async function b2Search(
     return plan?.metadataUnavailable ? { ...out, space_metadata_unavailable: plan.metadataUnavailable } : out;
   }
 
-  if (vecAvailable === false && !tuning?.owl?.production) progress.meaning = 'disabled';
-  else if (!embeddingProvider && !supplied) progress.meaning = 'no_provider';
-  else {
-    attempted = true;
-    try {
+  try {
+    if (!plan && !suppliedInitially && tuning?.family === undefined && tuning?.owl === undefined
+      && tuning?.fusion === undefined && testOnlyDefaultFamily === null) {
+      // Planning may call either provider. Keep raw local throws in the existing L1 boundary,
+      // with an attempted null query so fallback never retries the failed provider.
+      attempted = true;
+      plan = await prepareStateSearch([{ db, projectId, meaning: vecAvailable !== false }], embeddingProvider, query);
+    }
+    if (plan) {
+      options = { ...options, queryResult: plan.query };
+      if (options.page) options.page.regime = plan.regime;
+      if (plan.owl && !tuning?.owl) tuning = { ...tuning, owl: { params: OWL_PRODUCTION_8B, production: plan.owl,
+        meaning: plan.regime === 'owl' } };
+    }
+    supplied = suppliedInitially || !!plan;
+    queryResult = options?.queryResult ? { ...options.queryResult } : { vector: options?.queryEmbedding ?? null, space: options?.querySpace ?? null };
+    if (vecAvailable === false && !tuning?.owl?.production) progress.meaning = 'disabled';
+    else if (!embeddingProvider && !supplied) progress.meaning = 'no_provider';
+    else {
+      attempted = true;
       if (!supplied) queryResult = await embedStateQuery(embeddingProvider!, query); // before the read snapshot
       queryEmbedding = queryResult.vector;
       progress.meaning = queryEmbedding === null ? 'embedding_unavailable' : 'not_run';
-    } catch (error) {
-      const reason = `embedding: ${error instanceof Error ? error.message : String(error)}`;
-      samsDebug.warn('search', 'CP087 exhaustive gather failed; using L1', { reason });
-      return l1(reason);
     }
+  } catch (error) {
+    const reason = `embedding: ${error instanceof Error ? error.message : String(error)}`;
+    samsDebug.warn('search', 'CP087 exhaustive gather failed; using L1', { reason });
+    return l1(reason);
   }
 
   type Evaluated = { output: SearchOutput; trace?: SearchTrace; delivery: Map<string, DeliveredEntryState>; observation: SearchTargetObservation;
