@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import type { EmbeddingProvider } from '../types.js';
 import { ENTRY_TYPES } from '../types.js';
 import {
-  canStoreInto, familyIntegrityGate, familyRebuildPending, labelFor, meaningUsable, QWEN3_8B_SPACE, VECTOR_REASON_PHRASES,
+  canStoreInto, familyIntegrityGate, familyRebuildPending, labelFor, meaningUsable, QWEN3_8B_ATTRIBUTION, QWEN3_8B_SPACE, VECTOR_REASON_PHRASES,
   vectorProvenanceAvailable, vectorFamilyPopulation, vectorTableChecking, type VectorSpace,
 } from '../embedding/vector-space.js';
 import { familiesInDatabase, vectorFamilies, vectorFamilySourcesPresent, vectorFamilyStatusCounts } from '../embedding/vector-family.js';
@@ -26,13 +26,14 @@ import { INDEX_TABLES_RECREATED_KEY } from '../core/schema.js';
 import { bindingCostFor } from '../embedding/binding-cost.js';
 import type { EmbeddingSpaceSelection } from '../embedding/space-selection.js';
 import {
-  consumerFamilies, LEGACY_CONSUMER_TABLES, readVectorConsumer, space8, spaceFamilySetForTable, VECTOR_CONSUMERS,
+  consumerFamilies, LEGACY_CONSUMER_TABLES, PIECE_THRESHOLD_UNITS, PIECES_CHUNKER_VERSION, readVectorConsumer, space8, spaceFamilySetForTable, VECTOR_CONSUMERS,
   vectorConsumersAvailable, type VectorConsumer,
 } from '../embedding/space-families.js';
 import { spaceHealth } from '../embedding/space-health.js';
+import { spaceServableHere } from '../embedding/space-query.js';
 import {
   CHECK_SAMPLE_COSINE, CHECK_UNEMBEDDABLE_MAX, CHECK_UNEMBEDDABLE_SHARE, spaceSwitchStatus,
-  type ConsumerSwitchStatus, type FamilyStatusData,
+  type ConsumerSwitchStatus, type FamilyCounts, type FamilyStatusData,
 } from '../lifecycle/space-switch.js';
 import { fileSourceState } from '../files/source-state.js';
 import { REQUIRED_FILE_LAYOUT_VERSION } from '../core/file-layout-schema.js';
@@ -391,7 +392,8 @@ const spaceText = (family: FamilyStatusData) => family.spaceId ?? 'nomic (its sp
 type Service =
   | { readonly kind: 'serving' | 'not_started' }
   | { readonly kind: 'recovering' | 'needs_attention'; readonly gpu: Record<string, unknown> }
-  | { readonly kind: 'refused'; readonly reason: 'model_setup_refused' | 'insufficient_gpu_memory' | string }
+  | { readonly kind: 'refused'; readonly reason: 'model_setup_refused' | 'insufficient_gpu_memory' | string;
+      readonly refusal?: { readonly cause: string; readonly totalMiB: number | null; readonly needMiB: number | null } }
   | { readonly kind: 'unavailable_here'; readonly variant: UnavailableHere }
   | { readonly kind: 'other_mode' }
   | { readonly kind: 'unknown' };
@@ -417,8 +419,17 @@ function serviceFor(space: string | null, ctx: SpaceStatusContext, scratch: stri
   if (mode !== 'gpu') return { kind: 'unavailable_here', variant: 'cpu_only' };
   if (process.platform !== 'win32' || process.arch !== 'x64') return { kind: 'unavailable_here', variant: 'platform' };
   if (ctx.brokerEnabled === false) return { kind: 'unavailable_here', variant: 'broker_disabled' };
+  // Stream A's servability verdict (the facts providerForSpace uses; composes and starts nothing). During a declared
+  // outage it reads the realm's refusal record, so a setup or capacity refusal shows here with its cause and figures.
+  const servable = spaceServableHere(provider, QWEN3_8B_SPACE.spaceId);
   const health = spaceHealth(QWEN3_8B_SPACE.spaceId);
-  if (health.state === 'unservable') return { kind: 'refused', reason: health.reason ?? 'model_setup_refused' };
+  if (!servable.servable) {
+    if (servable.reason === 'model_setup_refused' || servable.reason === 'insufficient_gpu_memory') {
+      return { kind: 'refused', reason: servable.reason, ...(health.refusal ? { refusal: health.refusal } : {}) };
+    }
+    // Mode and platform were ruled out above, so the remaining space_unavailable_here is this window's provider.
+    return { kind: 'unavailable_here', variant: servable.reason === 'space_unavailable_here' ? 'window' : 'platform' };
+  }
   const dir = eightRealmDirectory(provider);
   let snapshot: RecoverySnapshot | null = null;
   try { snapshot = dir ? loadGpuRecoverySnapshot(dir) : null; } catch { snapshot = null; }
@@ -482,11 +493,43 @@ function checkCause(result: string, consumer: ConsumerName, model: string): stri
   if (kind === 'space_undeclared') return 'its space is not yet recorded';
   return result;
 }
-function hoursLeft(family: FamilyStatusData, pending: number): string {
-  const binding = family.legacy ? 'webgpu/fp16' : 'llamacpp-cuda/q8_0';
-  const perItemMs = bindingCostFor(binding)?.perItemMs ?? 0;
-  const hours = pending * perItemMs / 3_600_000;
-  return hours < 0.1 ? 'under 6 minutes' : `about ${hours < 10 ? hours.toFixed(1) : Math.round(hours)} hours`;
+/**
+ * CP 2.5.3's remaining work, counted in TEXTS (each embedding input), not rows: a long state row's piece set is
+ * ceil(units / 2048) texts (the balanced chunker's starting k, which it keeps unless no cut fits a window; 1,200 of 1,200
+ * synthetic rows agreed, evidence/cp108/impl/status). Stream F measured that a row-based estimate missed by -60% at
+ * half-way and a text-based one by -4.4%. Time comes only from a measured rate (a non-provisional binding cost); without
+ * one the text says so rather than guess. One read of pending long rows' lengths, only while a target has pieces to make.
+ */
+const figure = (n: number) => n.toLocaleString('en-US');
+function remainingWork(db: Database, s: ConsumerSwitchStatus, family: FamilyStatusData, counts: FamilyCounts, ctx: SpaceStatusContext): string {
+  const set = spaceFamilySetForTable(family.table);
+  let pieceTexts = 0;
+  if (s.consumer === 'state' && set?.pieces && counts.piecesPending > 0) {
+    const havePieces = !!once<{ name: string }>(db, "SELECT name FROM sqlite_master WHERE type='table' AND name=?", set.pieces);
+    pieceTexts = once<{ n: number }>(db, `SELECT coalesce(sum((length(s.content) + ${PIECE_THRESHOLD_UNITS - 1}) / ${PIECE_THRESHOLD_UNITS}),0) AS n
+      FROM state_entries s ${havePieces ? `LEFT JOIN ${set.pieces} x ON x.entry_id=s.id` : ''}
+      WHERE s.type IN (${activeTypes}) AND length(CAST(s.content AS BLOB)) > ${PIECE_THRESHOLD_UNITS} AND length(s.content) > ${PIECE_THRESHOLD_UNITS}
+        ${havePieces ? `AND (x.entry_id IS NULL OR x.chunker_version IS NOT ${PIECES_CHUNKER_VERSION} OR x.space_id IS NOT ?)` : ''}
+        AND NOT EXISTS (SELECT 1 FROM vector_family_work w WHERE w.vec_table='${set.pieces}' AND w.vec_rowid=s.id AND w.state='unembeddable')`,
+      ...(havePieces ? [set.space.spaceId] : []))?.n ?? 0;
+  }
+  const texts = counts.pending - counts.piecesPending + pieceTexts;
+  const textsLeft = `${figure(texts)} ${texts === 1 ? 'text' : 'texts'} left to embed${pieceTexts ? ` (${figure(pieceTexts)} of them pieces of long entries)` : ''}`;
+  const cost = bindingCostFor(bindingOf(family, ctx));
+  const model = modelName(family.spaceId);
+  if (!cost || cost.provisional) {
+    return `${textsLeft}; no time is estimated, because no embedding rate has been measured for the ${model} model yet; filled only while a window on this project is open`;
+  }
+  const hours = texts * cost.perItemMs / 3_600_000;
+  const time = hours < 0.1 ? 'under 6 minutes' : `about ${hours < 10 ? hours.toFixed(1) : Math.round(hours)} hours`;
+  return `${textsLeft}, ${time} of embedding at the ${model} model's measured ${figure(cost.perItemMs)} ms per text, done only while a window on this project is open`;
+}
+/** The binding whose cost record times a family's texts: its space's label (nomic by this computer's mode when unrecorded). */
+function bindingOf(family: FamilyStatusData, ctx: SpaceStatusContext): string {
+  const label = (family.spaceId ?? '').split('@')[0];
+  if (label === QWEN3_8B_SPACE.label) return QWEN3_8B_ATTRIBUTION.binding;
+  if (label === NOMIC_LABELS[1] || (!label && modeOf(ctx) === 'cpu_only')) return 'cpu/q8';
+  return 'webgpu/fp16';
 }
 
 export interface ConsumerSpaceReport {
@@ -550,7 +593,7 @@ function renderConsumers(db: Database, ctx: SpaceStatusContext, statuses: readon
         ? `retained ${spaceText(r)}: the move off the ${model} model is finalised on this computer, so this copy is removed at this project's next open`
         : `retained ${spaceText(r)} for rollback, kept current${left}; removed when the user finalises the move off the ${model} model on `
           + `this computer, otherwise at this project's first open on or after ${s.retainedUntil ? localOffsetTime(s.retainedUntil) : 'its 90-day backstop'}`);
-    } else if (!active.legacy) {
+    } else if (!active.legacy && !s.target) { // with a target, the return is already under way (its line above)
       lines.push('no rollback copy is kept (its nomic family was removed); returning to nomic is `space pin`, which makes its vectors again '
         + '(minutes for entries, hours for files and sessions): a model decision, not an outage remedy');
     }
@@ -621,7 +664,7 @@ function targetLines(db: Database, s: ConsumerSwitchStatus, ctx: SpaceStatusCont
     const ready = source.schema_available && source.state === 'ready' && source.layout_version === REQUIRED_FILE_LAYOUT_VERSION && source.exception_bound_ok;
     phase = ready ? 'filling' : `waiting for the file layout to be re-cut (CP-111: ${source.state}${source.exception_bound_ok ? '' : ', more failed files than its bound'})`;
   } else phase = c && c.pending === 0 ? 'filled; its pre-switch check runs next' : 'filling';
-  const left = c && c.pending > 0 ? `; ${hoursLeft(t, c.pending)} of embedding left, done only while a window on this project is open` : '';
+  const left = c && c.pending > 0 ? `; ${remainingWork(db, s, t, c, ctx)}` : '';
   const check = s.lastCheck;
   const checkText = !check ? 'not yet' : check.result === 'pass' ? 'passed'
     : check.result.startsWith('fail:') ? `failed (${checkCause(check.result, name, model)})`
@@ -647,8 +690,10 @@ function selectionLines(s: ConsumerSwitchStatus, ctx: SpaceStatusContext): strin
     lines.push(`this computer selects the ${modelName(selected)} model, which this project keeps as its rollback copy; returning to it is `
       + '`space rollback`, a model decision, not an outage remedy');
   } else if (s.wantedRole === 'other') {
-    const health = !isNomic(selected) && selected.split('@')[0] === QWEN3_8B_SPACE.label ? spaceHealth(QWEN3_8B_SPACE.spaceId) : null;
-    const why = health?.state === 'unservable' ? ` (it cannot serve it: ${VECTOR_REASON_PHRASES[health.reason ?? 'model_setup_refused']})` : '';
+    // Why it has not started, when this window knows (stream A's verdict; the script's data-only report has no window).
+    const eight = !isNomic(selected) && selected.split('@')[0] === QWEN3_8B_SPACE.label;
+    const verdict = eight && ctx.local && ctx.provider ? spaceServableHere(ctx.provider, QWEN3_8B_SPACE.spaceId) : null;
+    const why = verdict && !verdict.servable ? `; it cannot run here (${verdict.reason}; see embedding_service.models)` : '';
     lines.push(`this computer selects the ${modelName(selected)} model; no move to it has started for these ${CONSUMER_NAMES[s.consumer]}${why}`);
   }
   return lines;
@@ -696,11 +741,14 @@ export function spaceModelLines(db: Database, ctx: SpaceStatusContext, anomalies
       }
       case 'refused': {
         if (service.reason === 'nomic_unavailable') { lines.push(`${who}: unavailable in this window (see embedding_service.reason)`); break; }
-        lines.push(`${who}: refused. ${service.reason === 'insufficient_gpu_memory' ? insufficientGpuMemoryText(model) : modelSetupRefusedText(model)}`);
+        const r = service.refusal;
+        lines.push(`${who}: refused. ${service.reason === 'insufficient_gpu_memory'
+          ? insufficientGpuMemoryText(model, r?.totalMiB ?? undefined, r?.needMiB ?? undefined) : modelSetupRefusedText(model, r?.cause)}`);
         anomalies.push(`${model} embedding service ${service.reason === 'insufficient_gpu_memory' ? 'cannot fit on this GPU' : 'refused to start'} (lead agent: see embedding_service.models)`);
         break;
       }
-      case 'unavailable_here': lines.push(`${who}: unavailable in this ${service.variant === 'broker_disabled' ? 'window (the embedding broker is off)' : service.variant === 'cpu_only' ? 'computer (CPU-only)' : 'computer'}`); break;
+      case 'unavailable_here': lines.push(`${who}: unavailable in this ${service.variant === 'broker_disabled' ? 'window (the embedding broker is off)'
+        : service.variant === 'window' ? "window (its embedding service was not set up to run it)" : service.variant === 'cpu_only' ? 'computer (CPU-only)' : 'computer'}`); break;
       case 'other_mode': lines.push(`${who}: CPU-only space; this computer runs in GPU mode`); break;
       case 'unknown': lines.push(`${who}: unknown`); break;
     }

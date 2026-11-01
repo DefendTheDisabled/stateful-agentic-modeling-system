@@ -156,11 +156,11 @@ export const MODEL_SETUP_CAUSES: Readonly<Record<string, string>> = Object.freez
   device: "this computer's GPU could not be read", missing_flag: 'this build lacks a required option',
   platform: "this computer's platform cannot run it",
 });
-/** model_setup_refused (2.2.5): sticky for this OpenCode process (space-health.ts). */
+/** model_setup_refused (2.2.5): binds this OpenCode process until a model file changes (broker/space-refusal.ts). */
 export function modelSetupRefusedText(model: string, cause?: string): string {
   const why = cause ? MODEL_SETUP_CAUSES[cause] : undefined;
-  return `The ${model} embedding service refused to start${why ? `: ${why}` : ''}. Retrying will not fix it; SAMS does not try `
-    + `again until OpenCode restarts. ${movedProjects(model)} `
+  return `The ${model} embedding service refused to start${why ? `: ${why}` : ''}. Retrying will not fix it; SAMS tries `
+    + `again only after OpenCode restarts or a model file is replaced. ${movedProjects(model)} `
     + computerWideAction(`tell the user ${why ? 'this cause' : `that the ${model} service refused to start`} (do not edit model files or SAMS configuration)`);
 }
 /** insufficient_gpu_memory (§12.5 S6): total memory below the binding's need; no free-memory class. */
@@ -173,7 +173,9 @@ export function insufficientGpuMemoryText(model: string, totalMiB?: number, need
 
 /** space_unavailable_here's variants (2.14): window and project conditions, so not wrapped. `fallback`: this project keeps
  * a nomic family this computer can read, which its searches use instead (§12.7). */
-export type UnavailableHere = 'broker_disabled' | 'cpu_only' | 'platform';
+// 'window': this window's provider carries no 8B broker context although broker, mode and platform allow one
+// (spaceServableHere's space_unavailable_here with none of the other causes).
+export type UnavailableHere = 'broker_disabled' | 'cpu_only' | 'platform' | 'window';
 export function spaceUnavailableText(variant: UnavailableHere, model: string, consumers: readonly ConsumerName[], fallback: boolean): string {
   const who = `This project's ${listWords(consumers)}`;
   const meanwhile = fallback ? "Their searches use this project's nomic vectors meanwhile." : 'Their searches match words only here.';
@@ -187,6 +189,9 @@ export function spaceUnavailableText(variant: UnavailableHere, model: string, co
         + 'searches match words only here. Nothing is re-made automatically.';
     case 'platform':
       return `${who} use the ${model} model, which this computer cannot run. ${meanwhile}`;
+    case 'window':
+      return `${who} use the ${model} model, which this window's embedding service was not set up to run; other windows on this `
+        + `computer may run it. ${meanwhile} Lead agent: tell the user. Do not roll back or pin the project to another model to work around it.`;
   }
 }
 

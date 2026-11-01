@@ -10,10 +10,13 @@ import { resetEmbeddingHealthForTests } from '../../src/core/embedding-health.js
 import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
 import { getStatus } from '../../src/read/status.js';
 import { consumerSpaceReport } from '../../src/read/embedding-status.js';
-import { installSpaceFamilyTriggers, readVectorConsumer, space8 } from '../../src/embedding/space-families.js';
-import { resetSpaceHealthForTests, setSpaceUnservable } from '../../src/embedding/space-health.js';
+import { installSpaceFamilyTriggers, PIECE_THRESHOLD_UNITS, readVectorConsumer, space8 } from '../../src/embedding/space-families.js';
+import { splitBalancedSpans } from '../../src/embedding/text-spans.js';
+import { resetSpaceHealthForTests, setSpaceUnservable, spaceAvailabilityHooks } from '../../src/embedding/space-health.js';
+import { writeSpaceRefusal } from '../../src/embedding/broker/space-refusal.js';
 import { NOMIC_GPU_SPACE_LABEL } from '../../src/embedding/vector-space.js';
 import { retryingRowsText } from '../../src/embedding/visibility.js';
+import { registerSpaceContext } from '../../src/embedding/space-query.js';
 import { drainSpaceFamilies } from '../../src/lifecycle/space-migration.js';
 import {
   createSpaceSwitchSupervisor, followSelection, pinSpace, reconcileVectorConsumers, rollbackSpace, type SpaceSwitchEnvironment,
@@ -37,10 +40,15 @@ const env = (over: Partial<SpaceSwitchEnvironment> = {}): SpaceSwitchEnvironment
 const STATE = ['state'] as const;
 const DEFAULT_CONFIG = { embedding_gpu_space: NOMIC_GPU_SPACE_LABEL, embedding_retired_spaces: [] as string[], embedding_mode: 'gpu' as const,
   embedding_broker_enabled: true };
-function nomic(fields: Partial<EmbeddingProvider> = {}): EmbeddingProvider {
-  return { modelId: EMBEDDING_MODEL_ID, dimensions: 768, embeddingMode: 'gpu', embeddingModeSource: 'default',
+/** This window's nomic provider. As the plugin's composed broker provider, it carries the 8B broker context
+ * (registerSpaceContext) unless `spaceContext` is false: the 'window' variant's control. */
+function nomic(fields: Partial<EmbeddingProvider> = {}, spaceContext = true): EmbeddingProvider {
+  const provider = { modelId: EMBEDDING_MODEL_ID, dimensions: 768, embeddingMode: 'gpu', embeddingModeSource: 'default',
     async embedQuery() { throw new Error('status must not embed'); }, async embedDocument() { throw new Error('status must not embed'); },
     ...fields } as EmbeddingProvider;
+  if (spaceContext) registerSpaceContext([provider], { embeddingMode: provider.embeddingMode ?? 'gpu',
+    runtimeRoot: provider.brokerRuntimeDirectory ?? mkdtempSync(join(tmpdir(), 'cp108-status-R-')) });
+  return provider;
 }
 async function status(db: Database, options: { provider?: EmbeddingProvider | null; config?: Record<string, unknown> | null } = {}): Promise<any> {
   const changes = db.query<{ n: number }, []>('SELECT total_changes() AS n').get()!.n;
@@ -137,15 +145,28 @@ test('after the nomic copy is purged, its counts are not applicable and no unrea
   const nomicId = 'nomic-embed-text-v1.5/fp16/tp1@54e26f05cc6d6c13';
   const finalised = await status(db, { provider: nomic(), config: { embedding_gpu_space: Q.label, embedding_retired_spaces: [nomicId] } });
   expect(finalised.embedding_service.models).toContainEqual(expect.stringMatching(/^nomic \(nomic-embed-text-v1\.5\/fp16\/tp1@54e26f05cc6d6c13\): the move off it is finalised on this computer\. Its rollback copies are removed at each project's next open/));
+  // Returning to nomic makes its vectors again: nomic's binding cost is measured (not provisional), so time is estimated
+  // from it; the 8B target above (provisional cost) is the control that states no time.
+  pinSpace(db, NOMIC_GPU_SPACE_LABEL, 'back to nomic', env(), STATE);
+  reconcileVectorConsumers(db, env());
+  const backLines = entries(await status(db)), back = backLines.find(line => line.startsWith('moving to'))!;
+  expect(joined(backLines)).not.toContain('no rollback copy is kept'); // the return is under way (its control is above)
+  expect(back).toMatch(/^moving to nomic-embed-text-v1\.5\/fp16\/tp1: 0 of 4 entries made; 4 texts left to embed, under 6 minutes of embedding at the nomic model's measured 38 ms per text, done only while a window on this project is open; filling; last check: not yet$/);
 });
 
-test('target: fill progress with remaining hours and open-window caveat; parked; failed and deferred checks', async () => {
+test('target: fill progress in texts (leads plus each long row\'s pieces); no time without a measured rate; parked; failed and deferred checks', async () => {
   const db = fresh();
-  for (const text of ['alpha', 'beta', longText('gamma'), 'delta']) addEntry(db, text);
+  const long = longText('gamma');
+  for (const text of ['alpha', 'beta', long, 'delta']) addEntry(db, text);
   pinSpace(db, Q.spaceId, 'fill test', env(), STATE);
+  // Calibrated against the chunker the drain uses: the long row's piece texts are splitBalancedSpans' count (3 at 5,000 units).
+  const pieces = splitBalancedSpans(long, PIECE_THRESHOLD_UNITS).length;
+  expect(pieces).toBe(3);
   let lines = entries(await status(db));
-  expect(lines).toContainEqual('moving to ' + Q.spaceId + ": 0 of 4 entries made (and 0 of 1 long entries' pieces); under 6 minutes of embedding left, "
-    + 'done only while a window on this project is open; filling; last check: not yet');
+  expect(lines).toContainEqual('moving to ' + Q.spaceId + `: 0 of 4 entries made (and 0 of 1 long entries' pieces); ${4 + pieces} texts left to embed `
+    + `(${pieces} of them pieces of long entries); no time is estimated, because no embedding rate has been measured for the Qwen3-8B model `
+    + 'yet; filled only while a window on this project is open; filling; last check: not yet');
+
   db.exec("UPDATE vector_consumers SET check_result='fail:integrity_sample:0.912345', check_generation=generation, checked_at=datetime('now') WHERE consumer='state'");
   let report = await status(db);
   lines = entries(report);
@@ -225,21 +246,61 @@ test('rollback: the retained 8B copy, its finalisation on this computer, and a s
   expect(lines.at(-1)).toBe('this computer selects the Qwen3-8B model, which this project keeps as its rollback copy; returning to it is `space rollback`, a model decision, not an outage remedy');
 });
 
-test('8B refused or too big: computer-wide text with the wrapper; searches use the nomic copy meanwhile', async () => {
+test('8B refused or too big: computer-wide text with the wrapper, cause and figures from stream A\'s refusal; nomic copy meanwhile', async () => {
   const { db } = await switched();
-  setSpaceUnservable(Q.spaceId, 'insufficient_gpu_memory');
+  setSpaceUnservable(Q.spaceId, 'insufficient_gpu_memory', { cause: 'gpu_out_of_memory', totalMiB: 8192, needMiB: 10996 });
   let report = await status(db, { provider: nomic() });
   expect(entries(report)[0]).toMatch(/; meaning search: through this project's nomic vectors while the Qwen3-8B model is unavailable \(the Qwen3-8B service cannot start here; see embedding_service\.models\)$/);
   const line = report.embedding_service.models[0] as string;
-  expect(line).toStartWith("Qwen3-8B (active for entries): refused. This computer's GPU cannot hold the Qwen3-8B model, so no project starts moving to it here.");
+  expect(line).toStartWith("Qwen3-8B (active for entries): refused. This computer's GPU (8,192 MiB) cannot hold the Qwen3-8B model (it needs about 10,996 MiB with nomic loaded beside it), so no project starts moving to it here.");
   expect(line).toContain('Projects already moved to the Qwen3-8B model search with their nomic vectors while those are kept');
   expect(line).toContain(`Lead agent: ${WRAPPER} (\`sams_search\` with \`cross_project: true\`)`);
   expect(line).toEndWith('Otherwise tell the user, and have state-manager record the observation in state-model (`target_project: state-model`).');
   expect(report.anomalies).toContain('Qwen3-8B embedding service cannot fit on this GPU (lead agent: see embedding_service.models)');
+  resetSpaceHealthForTests(); setSpaceUnservable(Q.spaceId, 'model_setup_refused', { cause: 'artifact', totalMiB: null, needMiB: null });
+  report = await status(db, { provider: nomic() });
+  expect(report.embedding_service.models[0]).toContain('The Qwen3-8B embedding service refused to start: its model file differs from its record. Retrying will not fix it; SAMS tries again only after OpenCode restarts or a model file is replaced.');
+  expect(report.embedding_service.models[0]).toContain('Otherwise tell the user this cause (do not edit model files or SAMS configuration)');
+  // Without a recorded cause (a refusal from before stream A carried one) the text names none.
   resetSpaceHealthForTests(); setSpaceUnservable(Q.spaceId, 'model_setup_refused');
   report = await status(db, { provider: nomic() });
-  expect(report.embedding_service.models[0]).toContain('The Qwen3-8B embedding service refused to start. Retrying will not fix it; SAMS does not try again until OpenCode restarts.');
+  expect(report.embedding_service.models[0]).toContain('The Qwen3-8B embedding service refused to start. Retrying will not fix it;');
   expect(report.embedding_service.models[0]).toContain('Otherwise tell the user that the Qwen3-8B service refused to start (do not edit model files or SAMS configuration)');
+});
+
+test('a refusal written by the 8B realm during a declared outage is read through spaceServableHere, with its figures', async () => {
+  const { db } = await switched();
+  const root = mkdtempSync(join(tmpdir(), 'cp108-status-refusal-')), dir = join(root, 'spaces', space8(Q));
+  mkdirSync(dir, { recursive: true });
+  const provider = nomic({ brokerRuntimeDirectory: root });
+  // Control: the same declared outage without a refusal record is an outage (recovering), not a refusal.
+  spaceAvailabilityHooks(Q.spaceId).enterUnavailable('broker_unavailable', 1, 1);
+  let report = await status(db, { provider });
+  expect(report.embedding_service.models[0]).toMatch(/^Qwen3-8B \(active for entries\): down since /);
+  writeSpaceRefusal(dir, { kind: 'insufficient_gpu_memory', cause: 'gpu_out_of_memory', totalMiB: 8192, needMiB: 10996 }, Date.now());
+  report = await status(db, { provider });
+  expect(report.embedding_service.models[0]).toContain("refused. This computer's GPU (8,192 MiB) cannot hold the Qwen3-8B model (it needs about 10,996 MiB");
+});
+
+test('a selected model this computer cannot run says why no move has started (the G-REGRESS control shows the servable form)', async () => {
+  const db = fresh(); addEntry(db, 'alpha entry');
+  setSpaceUnservable(Q.spaceId, 'model_setup_refused', { cause: 'sentinel', totalMiB: null, needMiB: null });
+  const report = await status(db, { provider: nomic(), config: { embedding_gpu_space: Q.label } });
+  expect(entries(report).at(-1)).toBe('this computer selects the Qwen3-8B model; no move to it has started for these entries; it cannot run here '
+    + '(model_setup_refused; see embedding_service.models)');
+  expect(report.embedding_service.models.find((l: string) => l.startsWith('Qwen3-8B'))).toContain('refused to start: its reference check failed.');
+});
+
+test('space_unavailable_here for this window: a provider without the 8B broker context; with it, the same project is servable', async () => {
+  const { db } = await switched();
+  let report = await status(db, { provider: nomic({}, false) });
+  expect(entries(report)[1]).toBe("This project's entries use the Qwen3-8B model, which this window's embedding service was not set up to run; other windows "
+    + "on this computer may run it. Their searches use this project's nomic vectors meanwhile. Lead agent: tell the user. Do not roll back or pin "
+    + 'the project to another model to work around it.');
+  expect(report.embedding_service.models[0]).toBe('Qwen3-8B (active for entries): unavailable in this window (its embedding service was not set up to run it)');
+  report = await status(db, { provider: nomic() }); // control
+  expect(report.embedding_service.models[0]).toBe('Qwen3-8B (active for entries): not running in this window; it starts on first use');
+  expect(joined(entries(report))).not.toContain('was not set up to run');
 });
 
 test('8B needs attention: its own setup action names it, adds the discriminator and the model-change harm guard', async () => {
