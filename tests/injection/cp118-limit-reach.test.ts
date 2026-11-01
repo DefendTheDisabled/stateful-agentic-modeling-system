@@ -167,14 +167,22 @@ describe('CP-stm-118 session-start display', () => {
     expect(forms(state).find(([id]) => id === 'p:4')![1]).toBe('full');
   });
 
-  test('a pointer reached through a named retired ID shows where it is, not "in full below"', async () => {
+  test('naming a superseded limit promotes its current successor (session 4 review, ISC 14108)', async () => {
     seedMixed();
     seedLimit(db, 20, { created: '2026-07-01 00:00:00', tags: SCOPED, triggers: ['old phrase'] });
     supersedeEntry(db, 20, 5);
-    const block = formatStateBlock(await selectStart(db, { prompt: 'what did p:20 say?' }));
-    const line = block.split('\n').find(text => text.startsWith('- p:20 · '))!;
-    expect(line).toContain('superseded by p:5');
-    expect(line).not.toContain('in full below');
+    const state = await selectStart(db, { prompt: 'what did p:20 say?' });
+    expect(forms(state).find(([id]) => id === 'p:5')![1]).toBe('full');
+    expect(state.snapshot!.limits.find(limit => limit.entry_id === 'p:5')!.promoted).toBe(true);
+    expect(forms(state).find(([id]) => id === 'p:4')![1]).toBe('pointer');
+    const block = formatStateBlock(state);
+    expect(block.split('\n').find(text => text.startsWith('- p:20 · '))).toBe('- p:20 · superseded by p:5 · Limit 20 rule — p:5 is in full below');
+    // A chain: p:21 superseded by p:20, itself superseded by p:5, promotes the endpoint p:5 only.
+    seedLimit(db, 21, { created: '2026-06-01 00:00:00', tags: SCOPED, triggers: ['older phrase'] });
+    db.prepare("UPDATE state_entries SET invalid_at = '2026-10-02 00:00:00', epistemic_status = 'superseded' WHERE entry_id = 'p:21'").run();
+    db.prepare("UPDATE state_entries SET supersedes_id = (SELECT id FROM state_entries WHERE entry_id = 'p:21') WHERE entry_id = 'p:20'").run();
+    const chained = await selectStart(db, { prompt: 'p:21' });
+    expect(chained.snapshot!.limits.filter(limit => limit.promoted).map(limit => limit.entry_id)).toEqual(['p:5']);
   });
 
   test('footer: absent with no pointer or promoted limit; singular and plural forms', async () => {
@@ -197,8 +205,24 @@ describe('CP-stm-118 session-start display', () => {
     const state = await selectStart(db, { prompt: 'hi', index: 0 });
     expect(state.tier_1_content).toEqual([]);
     expect(state.metadata.cold_start).toBe(false);
-    expect(hasInjectionSections(state)).toBe(true);
     expect(formatStateBlock(state)).toContain('- p:4 · Limit 4 rule · user decision — engages: production cleanup run');
+    // Through composition the missing identity/status already mark sections present, so hasInjectionSections is tested
+    // directly (audit round 1, C1): the same plan with and without its pointer limit, every other signal cleared.
+    const bare = { ...state, notifications: [], metadata: { ...state.metadata, missing_model_sections: [] },
+      snapshot: { ...state.snapshot!, recent: [], index: [] } };
+    expect(bare.snapshot.limits.map(limit => !!limit.pointer)).toEqual([true]);
+    expect(hasInjectionSections(bare)).toBe(true);
+    expect(hasInjectionSections({ ...bare, snapshot: { ...bare.snapshot, limits: [] } })).toBe(false);
+  });
+
+  test('cold_start counts a pointer limit even when nothing else, not even a recent change, is shown (N3)', async () => {
+    // Created after the selection instant (clock skew): current, but with no event, so Recent changes stays empty.
+    seedLimit(db, 4, { tags: SCOPED, triggers: ['production cleanup run'], created: '2026-10-20 00:00:00' });
+    const state = await selectStart(db, { prompt: 'hi', index: 0 });
+    expect(state.tier_1_content).toEqual([]);
+    expect(state.snapshot!.recent).toEqual([]);
+    expect(state.snapshot!.limits.map(limit => !!limit.pointer)).toEqual([true]);
+    expect(state.metadata.cold_start).toBe(false);
   });
 
   test('a recent change to a pointer limit says "(shown above)" rather than summarising it', async () => {

@@ -282,15 +282,28 @@ export function namedOpeningNumbers(opening: string | undefined, project: string
 
 /**
  * CP-stm-118 §2.2: the stored IDs of the entries the opening names, as the task block resolves them (its first
- * TASK_NAMED_CAP numbers, each the entry itself, not a successor); empty when resolution fails.
+ * TASK_NAMED_CAP numbers), each with its current successor when it has been superseded or merged (session 4's review,
+ * ISC 14108: an opening that cites an old limit ID promotes the limit now in force). Empty when resolution fails; a
+ * failed successor lookup leaves that entry alone.
  */
-export function namedOpeningEntries(db: Database, opening: string | undefined, project: string, uuid: string | null): Set<string> {
+export function namedOpeningEntries(db: Database, data: SnapshotData, opening: string | undefined, project: string,
+  uuid: string | null): Set<string> {
   const numbers = namedOpeningNumbers(opening, project, uuid).slice(0, TASK_NAMED_CAP);
-  if (!numbers.length) return new Set();
-  try {
-    return new Set(resolveEntryIds(db, numbers.map(n => uuid ? `${uuid}:${n}` : `${project}:${n}`))
-      .flatMap(address => 'stored_id' in address ? [address.stored_id] : []));
-  } catch { return new Set(); }
+  const named = new Set<string>();
+  if (!numbers.length) return named;
+  let resolved: ReturnType<typeof resolveEntryIds>;
+  try { resolved = resolveEntryIds(db, numbers.map(n => uuid ? `${uuid}:${n}` : `${project}:${n}`)); } catch { return named; }
+  for (const address of resolved) {
+    if (!('stored_id' in address)) continue;
+    named.add(address.stored_id);
+    const row = data.byId.get(address.stored_id);
+    if (!row || row.invalid_at === null) continue;
+    try {
+      const route = data.evidence.get(row.id)!.replacement ??= findReplacement(db, row.id);
+      if (route.current) named.add(route.current);
+    } catch { /* the named entry stays; its successor is not promoted */ }
+  }
+  return named;
 }
 
 export function selectTaskBlock(input: TaskBlockInput): TaskBlock {

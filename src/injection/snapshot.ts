@@ -191,7 +191,7 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
   // names it. Pointers stay reserved (out of the index pool and endorsement) but are not held: no body, no delivery row.
   const scopedLimits = limits.filter(row => row.epistemic_status !== 'hypothesis' && limitReach(row.tags) === 'scoped' &&
     triggerPhrases(row.triggers).length > 0);
-  const named = scopedLimits.length ? namedOpeningEntries(db, input.prompt, input.projectName, uuid) : new Set<string>();
+  const named = scopedLimits.length ? namedOpeningEntries(db, data, input.prompt, input.projectName, uuid) : new Set<string>();
   const promoted = new Set(scopedLimits.filter(row => named.has(row.entry_id)).map(row => row.entry_id));
   const pointerLimits = new Set(scopedLimits.filter(row => !promoted.has(row.entry_id)).map(row => row.entry_id));
   const fullLimits = limits.filter(row => !pointerLimits.has(row.entry_id));
