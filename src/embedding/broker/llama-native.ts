@@ -25,11 +25,16 @@ export class LlamaFailure extends Error {
   }
 }
 
-/** G-PAR added-memory measurements, not whole-device peaks. G-F3B must confirm the selected row.
- * S6 counts the retained nomic resident even when it is currently idle. No free-memory policy is added here.
+/** G-PAR added-memory measurements, not whole-device peaks. G-F3B confirmed the selected row (U=1: about 8,842
+ * steady, 8,882 peak, against 8,812). S6 counts the retained nomic resident even when it is currently idle.
+ * No free-memory policy is added here.
  */
 export const LLAMA_ADDED_MIB: Readonly<Record<LlamaUnitItems, number>> = Object.freeze({ 1: 8812, 2: 9388, 4: 10540, 8: 12365 });
-export const NOMIC_RESIDENT_MIB = 620;
+/** Nomic's memory while it fills (owner ruling, 2026-10-31): G-F3B cross-realm arm Y, U=1, RTX 5060 Ti. Nomic held
+ * about 1,010 MiB answering questions, then stepped to about 1,500 and about 1,830 during its own catch-up fill, holding
+ * the last for the run's final 40 s; peak 1,840. Was 620 (idle resident). Evidence:
+ * Artifacts_Agents/evidence/cp108/impl/g-f3b/CP-stm-108-G-F3B-evidence.md (cross-realm memory), raw/mem-cross-U1.txt. */
+export const NOMIC_RESIDENT_MIB = 1840;
 export const LLAMA_TOTAL_MARGIN_MIB = 1024;
 export const requiredLlamaTotalMiB = (u: LlamaUnitItems): number => LLAMA_ADDED_MIB[u] + NOMIC_RESIDENT_MIB + LLAMA_TOTAL_MARGIN_MIB;
 

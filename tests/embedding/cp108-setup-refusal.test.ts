@@ -26,7 +26,7 @@ afterEach(() => { resetSpaceHealthForTests(); __resetEmbeddingBrokerSlotForTests
 
 describe('CP108 C19: the engine worker\'s closed failure line', () => {
   test('each kind classifies, split across feeds; the server cause reaches the incident cause', () => {
-    for (const failure of [new LlamaFailure('model_setup_refused', 'sentinel'), new LlamaFailure('insufficient_gpu_memory', 'none', { totalMiB: 12282, needMiB: 10456 }),
+    for (const failure of [new LlamaFailure('model_setup_refused', 'sentinel'), new LlamaFailure('insufficient_gpu_memory', 'none', { totalMiB: 11264, needMiB: 11676 }),
       new LlamaFailure('gpu_incident', 'gpu_out_of_memory'), new LlamaFailure('port_unavailable')]) {
       const line = failure.stderrLine(), c = new GpuStderrClassifier(), split = Math.floor(line.length / 2);
       c.feed(Buffer.from('llama worker noise\n' + line.slice(0, split))); c.feed(Buffer.from(line.slice(split)));
@@ -34,8 +34,8 @@ describe('CP108 C19: the engine worker\'s closed failure line', () => {
       expect(c.snapshot().cause).toBe(failure.kind === 'gpu_incident' ? 'gpu_out_of_memory' : 'none');
       expect(c.retainedBytes).toBeLessThanOrEqual(256);
     }
-    expect(parseLlamaFailureLine(new LlamaFailure('insufficient_gpu_memory', 'none', { totalMiB: 12282, needMiB: 10456 }).stderrLine()))
-      .toEqual({ kind: 'insufficient_gpu_memory', cause: 'none', totalMiB: 12282, needMiB: 10456 });
+    expect(parseLlamaFailureLine(new LlamaFailure('insufficient_gpu_memory', 'none', { totalMiB: 11264, needMiB: 11676 }).stderrLine()))
+      .toEqual({ kind: 'insufficient_gpu_memory', cause: 'none', totalMiB: 11264, needMiB: 11676 });
   });
   test('confusables do not classify: unknown kind or cause, an unterminated line, the ONNX fatal line', () => {
     for (const text of ['worker: llama_failure=model_setup_refusedx cause=sentinel\n', 'worker: llama_failure=model_setup_refused cause=secret_path\n',
@@ -55,7 +55,7 @@ describe('CP108 C19: the engine worker\'s closed failure line', () => {
   });
 });
 
-const REFUSAL: SpaceRefusal = { kind: 'insufficient_gpu_memory', cause: 'none', totalMiB: 12282, needMiB: 10456 };
+const REFUSAL: SpaceRefusal = { kind: 'insufficient_gpu_memory', cause: 'none', totalMiB: 11264, needMiB: 11676 };
 function rig(refusal: SpaceRefusal | null) {
   let fire = () => {}, failNext = true;
   const order: string[] = [], starts: string[] = [], incidents: string[] = [], recorded: SpaceRefusal[] = [];
@@ -133,6 +133,6 @@ describe('CP108 2.2.5: the refusal record and its retry rule', () => {
     writeSpaceRefusal(dir, REFUSAL, Date.now());
     expect(providerForSpace(t, QWEN3_8B_SPACE.spaceId)).toEqual({ provider: null, reason: 'insufficient_gpu_memory' });
     expect(spaceHealth(QWEN3_8B_SPACE.spaceId)).toEqual({ state: 'unservable', reason: 'insufficient_gpu_memory',
-      refusal: { cause: 'none', totalMiB: 12282, needMiB: 10456 } });
+      refusal: { cause: 'none', totalMiB: 11264, needMiB: 11676 } });
   });
 });

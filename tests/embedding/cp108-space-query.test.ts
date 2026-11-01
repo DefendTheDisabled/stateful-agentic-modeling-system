@@ -204,7 +204,7 @@ describe('CP108 spaceServableHere: sticky conditions park, transient ones do not
     const dir = spaceRuntimeDirectory(r, QWEN3_8B_SPACE); mkdirSync(dir, { recursive: true });
     spaceAvailabilityHooks(QWEN3_8B_SPACE.spaceId).enterUnavailable('broker_unavailable', 1, 1);
     expect(spaceServableHere(t, QWEN3_8B_SPACE.spaceId)).toEqual(served);
-    writeSpaceRefusal(dir, { kind: 'insufficient_gpu_memory', cause: 'none', totalMiB: 12282, needMiB: 10456 }, Date.now());
+    writeSpaceRefusal(dir, { kind: 'insufficient_gpu_memory', cause: 'none', totalMiB: 11264, needMiB: 11676 }, Date.now());
     expect(spaceServableHere(t, QWEN3_8B_SPACE.spaceId)).toEqual({ servable: false, reason: 'insufficient_gpu_memory' });
   });
 });
