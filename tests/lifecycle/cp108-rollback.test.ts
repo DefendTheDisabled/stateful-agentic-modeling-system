@@ -199,7 +199,7 @@ test('purged nomic families: the new build\'s nomic drains claim nothing for sta
   expect(nomic.batchCalls.length + nomic.documentCalls.length).toBeGreaterThan(0); // calibration: the same provider did embed before
 });
 
-test('[evidence for ISC 13901] each open\'s reset of nomic-failed state rows to pending deletes their 8B lead and piece set through the state pending trigger', async () => {
+test('[ISC 14406 regression for ISC 13901] resetting nomic-failed state rows to pending keeps their 8B lead and pieces; editing content still invalidates', async () => {
   const db = fresh();
   const entryId = await create(db, longText('nomic refused this'));
   const id = rowidOf(db, entryId);
@@ -215,5 +215,8 @@ test('[evidence for ISC 13901] each open\'s reset of nomic-failed state rows to 
   db.prepare(`UPDATE state_entries SET embedding_status = 'pending'
        WHERE embedding_status IN ('in_progress', 'failed')
          AND type IN (${ENTRY_TYPES.map(type => `'${type}'`).join(', ')})`).run();
-  expect(has8b()).toEqual([false, false]); // as built; with the state pending trigger dropped this would stay [true, true]
+  expect(has8b()).toEqual([true, true]);
+  // Control: the actual text-change signal remains in force after dropping the unrelated nomic-pending signal.
+  db.query("UPDATE state_entries SET content=content || ' edited' WHERE id=?").run(id);
+  expect(has8b()).toEqual([false, false]);
 });

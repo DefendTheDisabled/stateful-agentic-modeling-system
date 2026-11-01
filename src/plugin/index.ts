@@ -901,7 +901,8 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     signal: backgroundAbort.signal, watcher: () => state.fileWatcher, sessionRunner: recoverySessionRunner,
     // CP-stm-108: the computer's space selection; servability is stream A's (S6), nomic-only until it is composed.
     spaceSwitch: { selection: { gpuSpace: resolvedConfig.embedding_gpu_space, retiredSpaces: resolvedConfig.embedding_retired_spaces },
-      mode: resolvedConfig.embedding_mode ?? 'gpu', canServe: canServeHere(backgroundEmbeddingProvider), vecLoaded: dbVecLoaded },
+      mode: resolvedConfig.embedding_mode ?? 'gpu', canServe: canServeHere(backgroundEmbeddingProvider), vecLoaded: dbVecLoaded,
+      federationRoot: workspaceRoot },
   });
   embeddingRecovery.start();
   samsDebug.info('plugin', 'Init complete', {

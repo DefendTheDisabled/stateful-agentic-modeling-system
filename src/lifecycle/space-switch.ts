@@ -8,8 +8,8 @@
  *
  * Reconciliation (§2.5.2's table, first matching row) runs at every open, after every command and inside the commit. It
  * first purges a retained family, and drops a parked target, whose space is retired on this computer or whose 90-day
- * backstop has passed. Every structural action takes BEGIN IMMEDIATE and re-plans under the lock; an unchanged consumer
- * is only read.
+ * backstop has passed. Retained nomic's automatic backstop also needs a readable federation census with no nomic-active
+ * peer for that consumer. Every structural action takes BEGIN IMMEDIATE and re-plans under the lock; an unchanged consumer is only read.
  *
  * Checks run outside any lock at a recorded generation: coverage (leads and complete piece sets), unembeddable rows
  * (at most 10 and 0.1 % of current rows), a 32-vector integrity sample re-embedded one at a time (cosine ≥ 0.999), the
@@ -19,10 +19,12 @@
  *
  * Every change writes one operational-log line (S3); the operator's reason stays in vector_consumers.
  */
-import type { Database, SQLQueryBindings } from 'bun:sqlite';
+import { Database, type SQLQueryBindings } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
+import { join } from 'node:path';
 import { ENTRY_TYPES, type EmbeddingProvider } from '../types.js';
 import { samsDebug } from '../core/debug.js';
+import { getRegisteredProjects, openFederationReadonly } from '../core/federation.js';
 import { recordVectorSpaceChange, type VectorSpaceChangeAction, type VectorSpaceChangeCause } from '../core/embedding-operational-log.js';
 import { REQUIRED_FILE_LAYOUT_VERSION } from '../core/file-layout-schema.js';
 import { createLegacyVecTable, INDEX_TABLES_RECREATED_KEY } from '../core/schema.js';
@@ -73,6 +75,9 @@ export interface SpaceSwitchEnvironment {
   readonly canServe: (space: string) => boolean;
   /** sqlite-vec is loaded on the connection: structural actions (create, drop, purge) need it. */
   readonly vecLoaded: boolean;
+  /** The already-selected federation root. Unknown/unreadable means keep retained nomic at its automatic backstop.
+   * No registry read occurs until that backstop is due. An environment represents one project open. */
+  readonly federationRoot?: string | null;
   readonly now?: () => Date;
 }
 /** Without stream A's broker context: nomic's legacy space can be re-made (its drains exist); no per-space family is
@@ -129,6 +134,47 @@ function backstopPassed(at: string | null, env: SpaceSwitchEnvironment): boolean
   const then = Date.parse(`${at.replace(' ', 'T')}${/Z|[+-]\d\d:\d\d$/.test(at) ? '' : 'Z'}`);
   return Number.isFinite(then) && (env.now?.() ?? new Date()).getTime() - then >= RETENTION_BACKSTOP_DAYS * 86_400_000;
 }
+
+// A blocked backstop is retried at the next open, not on every background recovery turn in this one.
+const backstopChecks = new WeakMap<SpaceSwitchEnvironment, WeakMap<Database, Map<VectorConsumer, string | null>>>();
+function readNomicBackstopBlocker(consumer: VectorConsumer, root: string | null | undefined): string | null {
+  if (!root) return 'federation_unreadable';
+  let fed: Database | undefined;
+  try {
+    fed = openFederationReadonly(root);
+    for (const project of getRegisteredProjects(fed).filter(project => project.active)) {
+      let peer: Database | undefined;
+      try {
+        peer = new Database(join(project.path, project.db_relative), { readonly: true });
+        peer.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=2000');
+        const row = readVectorConsumer(peer, consumer);
+        if (!row) return `project=${project.id}:unreadable`;
+        if (row.active_table === LEGACY_CONSUMER_TABLES[consumer]
+          || (row.active_space && isLegacyNomicSpaceId(row.active_space))) return `project=${project.id}:active_nomic`;
+        const set = spaceFamilySet(consumer, row.active_space ?? '');
+        if (!set || set.lead !== row.active_table) return `project=${project.id}:unreadable`;
+      } catch { return `project=${project.id}:unreadable`; }
+      finally { try { peer?.close(); } catch { /* read-only handle */ } }
+    }
+    return null;
+  } catch { return 'federation_unreadable'; }
+  finally { try { fed?.close(); } catch { /* read-only handle */ } }
+}
+function nomicBackstopAllowed(db: Database, consumer: VectorConsumer, env: SpaceSwitchEnvironment, retained: ConsumerFamily): boolean {
+  let perDatabase = backstopChecks.get(env);
+  if (!perDatabase) { perDatabase = new WeakMap(); backstopChecks.set(env, perDatabase); }
+  let checks = perDatabase.get(db);
+  if (!checks) { checks = new Map(); perDatabase.set(db, checks); }
+  if (!checks.has(consumer)) {
+    const blocker = readNomicBackstopBlocker(consumer, env.federationRoot);
+    checks.set(consumer, blocker);
+    if (blocker) {
+      const space = familySpace(db, retained);
+      log(db, consumer, 'retained_kept', 'backstop', space, space, blocker);
+    }
+  }
+  return checks.get(consumer) === null;
+}
 export function wantedSelection(row: VectorConsumerRow, env: SpaceSwitchEnvironment): string | null {
   return row.pinned_space ?? (env.mode === 'gpu' ? env.selection.gpuSpace : null);
 }
@@ -157,8 +203,12 @@ function plan(db: Database, consumer: VectorConsumer, env: SpaceSwitchEnvironmen
   let target = families.find(f => f.role === 'target') ?? null;
   let retained = families.find(f => f.role === 'retained') ?? null;
   const actions: Action[] = [];
-  if (retained && env.vecLoaded && (retiredSpace(db, env, retained) || backstopPassed(row.retained_at, env))) {
-    actions.push({ kind: 'purge_retained', cause: retiredSpace(db, env, retained) ? 'retired' : 'backstop' }); retained = null;
+  if (retained && env.vecLoaded) {
+    const retired = retiredSpace(db, env, retained);
+    if (retired || (backstopPassed(row.retained_at, env)
+      && (!retained.legacy || nomicBackstopAllowed(db, consumer, env, retained)))) {
+      actions.push({ kind: 'purge_retained', cause: retired ? 'retired' : 'backstop' }); retained = null;
+    }
   }
   if (target?.parked && env.vecLoaded && (retiredSpace(db, env, target) || backstopPassed(row.parked_at, env))) {
     actions.push({ kind: 'drop_target', cause: retiredSpace(db, env, target) ? 'retired' : 'backstop' }); target = null;
@@ -189,9 +239,9 @@ function dropFamily(db: Database, family: ConsumerFamily): void {
 }
 
 /** A re-made nomic family starts with every source row pending (and a backup copy whose nomic state vectors were
- * stripped marks its state rows pending). The per-space families' pending triggers would read that bulk status reset as
- * a text change and discard their current vectors, so they are suppressed for this one statement; DDL in a write
- * transaction is atomic, so no other connection sees them missing. Call inside a write transaction. */
+ * stripped marks its state rows pending). Sessions' per-space pending trigger would read that bulk reset as a text
+ * change, so it is suppressed for this one statement (state/files have no pending trigger). DDL in a write transaction
+ * is atomic, so no other connection sees triggers missing. Call inside a write transaction. */
 export function markLegacySourcesPending(db: Database, consumer: VectorConsumer): void {
   const sets = spaceFamilySets().filter(set => set.consumer === consumer && tableExists(db, set.lead));
   for (const set of sets) db.exec(`DROP TRIGGER IF EXISTS vp_${set.lead}_status`);

@@ -94,6 +94,9 @@ export async function runLlamaWorker(options: LlamaWorkerOptions): Promise<void>
     if (!await releaseFrame || closed) { if (failure) throw failure; return; }
     native = await startLlamaNative({ modelsRoot: options.modelsRoot, profile, receiptPath: options.receiptPath, scratchRoot: process.cwd() });
     if (closed) return;
+    if (native.counters().freeMemoryCheck === 'skipped') {
+      process.stderr.write('worker: llama_free_memory_check=skipped cause=missing_or_unparsable\n');
+    }
     await writeFrame(sink, encodeResponseFrame(JSON.stringify({ status: 'ready', executionProfile: profile,
       canonicalProfile: canonical, runtimeFacts: { hostLogicalProcessors: cpus().length,
         nativeInferenceBuild: { resolution: 'manifest_resolved', package: 'llama.cpp', build: profile.engineBuild,

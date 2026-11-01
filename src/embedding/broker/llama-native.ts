@@ -27,7 +27,7 @@ export class LlamaFailure extends Error {
 
 /** G-PAR added-memory measurements, not whole-device peaks. G-F3B confirmed the selected row (U=1: about 8,842
  * steady, 8,882 peak, against 8,812). S6 counts the retained nomic resident even when it is currently idle.
- * No free-memory policy is added here.
+ * Startup free-memory admission compares only the model's own added allocation, not the retained nomic or margin.
  */
 export const LLAMA_ADDED_MIB: Readonly<Record<LlamaUnitItems, number>> = Object.freeze({ 1: 8812, 2: 9388, 4: 10540, 8: 12365 });
 /** Nomic's memory while it fills (owner ruling, 2026-10-31): G-F3B cross-realm arm Y, U=1, RTX 5060 Ti. Nomic held
@@ -59,9 +59,15 @@ export function llamaEnvironment(configRoot: string, key: string, source: NodeJS
   }
   return { ...env, PROGRAMDATA: configRoot, APPDATA: configRoot, LLAMA_API_KEY: key };
 }
+function cuda0MemoryMiB(text: string): { total: number; free: number } | null {
+  // --list-devices has no prefix; common_params_print_info uses common_param at launch verbosity 4.
+  const match = /^\s*(?:common_params?(?:_print_info)?:\s*)?(?:-\s*)?CUDA0\s*:\s*[^\r\n]*?\((\d+) MiB,\s*(\d+) MiB free\)/m.exec(text);
+  if (!match) return null;
+  const total = Number(match[1]), free = Number(match[2]);
+  return Number.isSafeInteger(total) && total > 0 && Number.isSafeInteger(free) && free >= 0 && free <= total ? { total, free } : null;
+}
 export function cuda0TotalMiB(text: string): number | null {
-  const match = /^\s*(?:-\s*)?CUDA0\s*:\s*[^\r\n]*?\((\d+) MiB,\s*\d+ MiB free\)/m.exec(text);
-  return match && Number.isSafeInteger(Number(match[1])) && Number(match[1]) > 0 ? Number(match[1]) : null;
+  return cuda0MemoryMiB(text)?.total ?? null;
 }
 
 /** Native L2 output is checked BEFORE truncation. Re-normalisation is MRL, not repair of a bad native vector. */
@@ -103,11 +109,14 @@ export function cosine(a: ArrayLike<number>, b: ArrayLike<number>): number {
 }
 
 /** Only structured startup facts survive; native error text has a fixed-size classifier carry. */
-class ServerOutput {
+export class ServerOutput {
   readonly classifier = new GpuStderrClassifier();
   bytes = 0; lines = 0; totalMiB: number | null = null; fullOffload = false; selectedCuda0 = false; portCollision = false;
+  freeMiB: number | null = null;
+  freeMemoryCheck: 'pending' | 'passed' | 'skipped' = 'pending';
   private startup = true;
   private carry = '';
+  constructor(private readonly unitItems: LlamaUnitItems = 1) {}
   feed(bytes: Uint8Array): void {
     this.bytes += bytes.byteLength;
     for (const byte of bytes) if (byte === 10) this.lines++;
@@ -117,6 +126,14 @@ class ServerOutput {
     for (let offset = 0; offset < bytes.length; offset += 1024) {
       const text = this.carry + Buffer.from(bytes.subarray(offset, offset + 1024)).toString('latin1');
       this.totalMiB ??= cuda0TotalMiB(text);
+      if (this.freeMemoryCheck === 'pending') {
+        const memory = cuda0MemoryMiB(text);
+        if (memory) {
+          this.freeMiB = memory.free;
+          if (memory.free < LLAMA_ADDED_MIB[this.unitItems]) throw new LlamaFailure('gpu_incident', 'gpu_out_of_memory');
+          this.freeMemoryCheck = 'passed';
+        }
+      }
       if (/using device CUDA0\b/.test(text)) this.selectedCuda0 = true;
       for (const m of text.matchAll(/offloaded\s+(\d+)\/(\d+)\s+layers to GPU/g)) {
         if (Number(m[1]) !== Number(m[2]) || Number(m[1]) === 0) throw new LlamaFailure('model_setup_refused', 'offload');
@@ -126,7 +143,10 @@ class ServerOutput {
       this.carry = text.slice(-512);
     }
   }
-  ready(): void { this.startup = false; this.carry = ''; }
+  ready(): void {
+    if (this.freeMemoryCheck === 'pending') this.freeMemoryCheck = 'skipped';
+    this.startup = false; this.carry = '';
+  }
 }
 
 type NativeChild = ReturnType<typeof launchLlamaProcess>;
@@ -158,7 +178,8 @@ export interface LlamaNativeOptions { readonly modelsRoot: string; readonly prof
 export interface LlamaNative {
   embed(kind: 'query' | 'document' | 'document_batch', texts: readonly string[], budgetMs: number): Promise<readonly Float32Array[] | 'input_refused'>;
   close(): Promise<void>;
-  counters(): { readonly bytes: number; readonly lines: number; readonly totalMiB: number | null };
+  counters(): { readonly bytes: number; readonly lines: number; readonly totalMiB: number | null;
+    readonly freeMiB: number | null; readonly freeMemoryCheck: 'passed' | 'skipped' };
 }
 
 /** Must be called only AFTER the worker's release. Native timeouts kill the owned server before rejection;
@@ -175,7 +196,7 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
   const key = randomBytes(32).toString('hex'), env = llamaEnvironment(configRoot, key);
   let child: NativeChild | null = null;
   let drains: Promise<unknown>[] = [];
-  let output = new ServerOutput();
+  let output = new ServerOutput(profile.unitItems);
   const close = async (): Promise<void> => {
     if (child) await stopOwned(child);
     await Promise.allSettled(drains);
@@ -207,11 +228,17 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
       || sentinels.some(s => s.vector.length !== 1024)) throw new LlamaFailure('model_setup_refused', 'sentinel');
 
     for (let attempt = 0; attempt < 5; attempt++) {
-      output = new ServerOutput();
+      output = new ServerOutput(profile.unitItems);
       const port = await freshPort(), alias = `sams-${randomBytes(16).toString('hex')}`;
       child = launchLlamaProcess(exe, llamaServerArguments(model, alias, port, profile), cwd, env);
-      let streamFailed = false;
-      const consume = (bytes: Uint8Array) => { try { output.feed(bytes); } catch { streamFailed = true; void stopOwned(child!); } };
+      let streamFailure: LlamaFailure | null = null;
+      const consume = (bytes: Uint8Array) => {
+        try { output.feed(bytes); }
+        catch (error) {
+          streamFailure ??= error instanceof LlamaFailure ? error : new LlamaFailure('gpu_incident');
+          void stopOwned(child!);
+        }
+      };
       drains = [drain(child.stdout, consume), drain(child.stderr, consume)];
       // Each request uses one wall-clock bound covering headers AND body. No error body is surfaced.
       const request = async (path: string, body: unknown, deadline: number, auth = key): Promise<{ status: number; value: unknown }> => {
@@ -250,15 +277,15 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
         return vectors;
       };
       const startupEnd = Date.now() + 180_000;
-      while (Date.now() < startupEnd && child.exitCode === null && !streamFailed) {
+      while (Date.now() < startupEnd && child.exitCode === null && !streamFailure) {
         try { if ((await request('/health', undefined, Math.min(startupEnd, Date.now() + 1000), '')).status === 200) break; }
         catch { /* health can start before the model; no inference was sent */ }
         await Bun.sleep(50);
       }
-      if (child.exitCode !== null || streamFailed || Date.now() >= startupEnd) {
+      if (child.exitCode !== null || streamFailure || Date.now() >= startupEnd) {
         await stopOwned(child); await Promise.allSettled(drains);
+        if (streamFailure) throw streamFailure;
         if (output.portCollision) continue;
-        if (streamFailed) throw new LlamaFailure('model_setup_refused', 'offload');
         throw new LlamaFailure('gpu_incident', output.classifier.snapshot().cause);
       }
       if (!output.fullOffload || !output.selectedCuda0) throw new LlamaFailure('model_setup_refused', 'offload');
@@ -285,7 +312,8 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
             throw error instanceof LlamaFailure ? error : new LlamaFailure('gpu_incident', output.classifier.snapshot().cause);
           }
         }, close,
-        counters: () => ({ bytes: output.bytes, lines: output.lines, totalMiB: output.totalMiB }),
+        counters: () => ({ bytes: output.bytes, lines: output.lines, totalMiB: output.totalMiB, freeMiB: output.freeMiB,
+          freeMemoryCheck: output.freeMemoryCheck === 'passed' ? 'passed' : 'skipped' }),
       };
     }
     throw new LlamaFailure('port_unavailable');

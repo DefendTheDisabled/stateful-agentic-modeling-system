@@ -9,9 +9,9 @@
  * Currency of a new family never depends on nomic's embedding_status (§2.5.1): a lead vector is current while its
  * produced provenance exists, and every trigger that sees a text change deletes that provenance (and the entry's piece
  * set and work row) in the writer's own transaction, for every writer, older builds included. The state families
- * cover every row of an active entry type, superseded and invalidated rows included (§12.3). Each family also has the
- * pending-status trigger of §2.5.1 (fires on every update that sets embedding_status = 'pending', pending to pending
- * included), the conservative signal for text changes no content trigger can see (Build N's session repair).
+ * cover every row of an active entry type, superseded and invalidated rows included (§12.3). Only sessions also have a
+ * pending-status trigger (pending to pending included): their text lives in FTS, beyond ordinary content triggers.
+ * State/files use their content triggers, so nomic re-queues do not discard independently current 8B vectors.
  *
  * A family is "present" (CP-106's vectorFamilySourcesPresent) only while its physical table exists: the vec0 table is
  * listed among its source tables. So an unswitched project installs none of these triggers and does no new work.
@@ -100,12 +100,14 @@ function triggerSql(consumer: VectorConsumer, lead: string, pieces: string | nul
     { name: `vp_${lead}_content`, sourceTable: table, sql: `CREATE TRIGGER vp_${lead}_content AFTER UPDATE OF ${text} ON ${table}
       WHEN OLD.${text} IS NOT NEW.${text}
       BEGIN ${prov('NEW')} ${set('NEW')} ${work('NEW')} ${log('NEW')} END` },
-    { name: `vp_${lead}_status`, sourceTable: table, sql: `CREATE TRIGGER vp_${lead}_status AFTER UPDATE OF embedding_status ON ${table}
-      WHEN NEW.embedding_status = 'pending'
-      BEGIN ${prov('NEW')} ${set('NEW')} ${work('NEW', " AND state='unembeddable'")} END` },
     { name: `vp_${lead}_delete`, sourceTable: table, sql: `CREATE TRIGGER vp_${lead}_delete AFTER DELETE ON ${table}
       BEGIN ${prov('OLD')} ${set('OLD')} ${work('OLD')} ${log('OLD')} END` },
   ];
+  if (consumer === 'sessions') out.push(
+    { name: `vp_${lead}_status`, sourceTable: table, sql: `CREATE TRIGGER vp_${lead}_status AFTER UPDATE OF embedding_status ON ${table}
+      WHEN NEW.embedding_status = 'pending'
+      BEGIN ${prov('NEW')} ${work('NEW', " AND state='unembeddable'")} END` },
+  );
   if (consumer === 'state' && pieces) {
     out.push(
       { name: `vp_${lead}_insert`, sourceTable: table, sql: `CREATE TRIGGER vp_${lead}_insert AFTER INSERT ON ${table}
@@ -258,9 +260,20 @@ export function spaceFamilySetDdl(set: SpaceFamilySet): string[] {
 
 /** Install (or repair) exactly this set's trigger definitions. Caller owns the transaction. */
 export function installSpaceFamilyTriggers(db: Database, set: SpaceFamilySet): void {
+  removeObsoleteSpaceFamilyStatusTriggers(db, [set]);
   for (const trigger of vectorFamily(set.lead)!.invalidation) {
     db.exec(`DROP TRIGGER IF EXISTS ${trigger.name}`);
     db.exec(trigger.sql);
+  }
+}
+
+/** ISC 14406: older families may still have the state/files pending trigger. Removing that conservative signal is not
+ * a currency defect and must not set vector_checking. Also called at vec startup, even when no trigger is missing. */
+export function removeObsoleteSpaceFamilyStatusTriggers(db: Database, candidates: readonly SpaceFamilySet[] = sets): void {
+  for (const set of candidates) {
+    if (set.consumer === 'sessions') continue;
+    const name = `vp_${set.lead}_status`;
+    if (db.query("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?").get(name)) db.exec(`DROP TRIGGER ${name}`);
   }
 }
 

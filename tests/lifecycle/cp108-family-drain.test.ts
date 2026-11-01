@@ -75,7 +75,7 @@ test('a parked target is not filled; a realm that is not serving gets no dispatc
   expect((await drain(db, provider)).embedded).toBe(1);
 });
 
-test('triggers: a text change, a pending status and a delete remove the 8B vector, piece set and claims for every writer', async () => {
+test('triggers: text changes and deletes invalidate state 8B rows; nomic pending leaves them intact', async () => {
   const db = fresh();
   const a = addEntry(db, longText('a')), b = addEntry(db, longText('b')), c = addEntry(db, 'c');
   arrange(db, 'state', 'active');
@@ -84,11 +84,11 @@ test('triggers: a text change, a pending status and a delete remove the 8B vecto
   db.query(`INSERT INTO vector_family_work(vec_table,vec_rowid,attempts,retry_after,state) VALUES (?,?,1,0,'waiting')`).run(lead, a);
   db.exec(`UPDATE state_entries SET content=content||' edited' WHERE id=${a}`);
   expect([hasLead(db, a), hasPieces(db, a), work(db, a)]).toEqual([false, false, null]);
-  // Pending (pending to pending included) withdraws vectors but keeps a waiting row's attempts; it clears an unembeddable mark.
+  // Nomic pending (pending to pending included) does not invalidate the independently current 8B family.
   db.query(`INSERT INTO vector_family_work(vec_table,vec_rowid,attempts,retry_after,state) VALUES (?,?,2,0,'waiting')`).run(lead, b);
   db.query(`INSERT INTO vector_family_work(vec_table,vec_rowid,attempts,state,reason) VALUES (?,?,0,'unembeddable','x')`).run(pieces, b);
   db.exec(`UPDATE state_entries SET embedding_status='pending' WHERE id=${b}`);
-  expect([hasLead(db, b), hasPieces(db, b), work(db, b)?.attempts, work(db, b, pieces)]).toEqual([false, false, 2, null]);
+  expect([hasLead(db, b), hasPieces(db, b), work(db, b)?.attempts, work(db, b, pieces)?.state]).toEqual([true, true, 2, 'unembeddable']);
   db.exec(`UPDATE state_entries SET embedding_status='in_progress' WHERE id=${c}; UPDATE state_entries SET embedding_status='complete' WHERE id=${c}`);
   expect(hasLead(db, c)).toBe(true); // only 'pending' fires
   db.exec(`DELETE FROM state_entries WHERE id=${c}`);
