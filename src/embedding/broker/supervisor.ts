@@ -68,6 +68,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { isAbsolute } from 'node:path';
 import { appendGpuIncident, makeGpuIncident, type GpuIncidentExit, type GpuIncidentStep } from './gpu-incidents.js';
 
 import type { BrokerChannelAdapter, BrokerRestrictedEndpoint } from './adapter.js';
@@ -781,7 +782,10 @@ export class Supervisor {
       perConnectionCap: config.perConnectionCap ?? QUEUE_PER_CONNECTION_CAP,
       foregroundRunBeforeBackground:
         config.foregroundRunBeforeBackground ?? QUEUE_FOREGROUND_RUN_BEFORE_BACKGROUND,
-      chunkItemsFor: config.chunkItems ?? chunkItemsFor,
+      chunkItemsFor: config.chunkItems ?? (serviceClass => {
+        const profile = deps.worker.executionProfile();
+        return profile?.profileVersion === '3' ? profile.unitItems : chunkItemsFor(serviceClass);
+      }),
     });
 
     // §4.10's crash row. Registered in the constructor rather than in `start()` because a
@@ -2029,6 +2033,8 @@ export class Supervisor {
  * environment"* is likewise untouched — both are configuration, not request content.
  */
 export interface SupervisorArguments {
+  readonly llamaUnitItems?: 1 | 2 | 4 | 8;
+  readonly artifactReceiptPath?: string;
   readonly runtimeDirectory: string;
   readonly endpoint: string;
   /** Absolute path of `worker.ts` — the entry the {@link BrokerWorkerHost} spawns. */
@@ -2089,6 +2095,7 @@ const SUPERVISOR_FLAGS = [
 export function parseSupervisorArguments(argv: readonly string[]): SupervisorArgumentsResult {
   const seen = new Map<string, string>();
   const known = new Set<string>(SUPERVISOR_FLAGS.map(([flag]) => flag));
+  known.add('--llama-unit-items'); known.add('--artifacts-receipt');
 
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i]!;
@@ -2123,6 +2130,10 @@ export function parseSupervisorArguments(argv: readonly string[]): SupervisorArg
   // put caller-chosen bytes on stderr, which is the leak class C4 closed at the fatal sites.
   const provider = parseExecutionProvider(out.executionProvider!);
   if (provider === null) return { ok: false, reason: '--execution-provider is not a tabled provider' };
+  const unit = seen.get('--llama-unit-items'), artifactReceiptPath = seen.get('--artifacts-receipt');
+  if ((unit !== undefined || artifactReceiptPath !== undefined) && provider !== 'llamacpp-cuda') return { ok: false, reason: 'engine-only arguments' };
+  if (unit !== undefined && !['1', '2', '4', '8'].includes(unit)) return { ok: false, reason: '--llama-unit-items is not admitted' };
+  if (artifactReceiptPath !== undefined && (!isAbsolute(artifactReceiptPath) || artifactReceiptPath.includes('\0'))) return { ok: false, reason: '--artifacts-receipt requires an absolute path' };
 
   // `--idle-shutdown-ms` is the second, and it is checked HERE rather than trusted from the
   // elector, for the reason the provider is: this parser is the boundary that owns the command
@@ -2154,7 +2165,10 @@ export function parseSupervisorArguments(argv: readonly string[]): SupervisorArg
 
   return {
     ok: true,
-    value: { ...out, executionProvider: provider, idleShutdownMs: idle } as unknown as SupervisorArguments,
+    value: { ...out, executionProvider: provider, idleShutdownMs: idle,
+      ...(unit === undefined ? {} : { llamaUnitItems: Number(unit) }),
+      ...(artifactReceiptPath === undefined ? {} : { artifactReceiptPath }),
+    } as unknown as SupervisorArguments,
   };
 }
 
@@ -2194,7 +2208,9 @@ export function buildSupervisorArgv(args: SupervisorArguments): string[] {
   // an argv array must be strings. The conversion is here rather than at the call sites so the
   // renderer stays the single place that knows how each field crosses onto a command line —
   // `parseSupervisorArguments` is the single place that knows how it crosses back.
-  return SUPERVISOR_FLAGS.flatMap(([flag, key]) => [flag, String(args[key])]);
+  return [...SUPERVISOR_FLAGS.flatMap(([flag, key]) => [flag, String(args[key])]),
+    ...(args.llamaUnitItems === undefined ? [] : ['--llama-unit-items', String(args.llamaUnitItems)]),
+    ...(args.artifactReceiptPath === undefined ? [] : ['--artifacts-receipt', args.artifactReceiptPath])];
 }
 
 /**
@@ -2772,6 +2788,8 @@ export async function runSupervisor(
       workerEntry: args.workerEntry,
       workingDirectory: safeWorkingDirectoryFor(args.runtimeDirectory),
       cacheRoot: args.cacheRoot,
+      llamaUnitItems: args.llamaUnitItems,
+      artifactReceiptPath: args.artifactReceiptPath,
       // **`provider`, not `options.executionProvider` — the SAME value the posture gate just
       // read.** Re-deriving `options.executionProvider ?? 'cpu'` here would be two readings of
       // one decision, and §4.11.6's whole purpose is that a GPU worker is not started while

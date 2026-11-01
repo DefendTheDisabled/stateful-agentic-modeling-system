@@ -33,6 +33,7 @@ import { embedDrainBatch, markUnembeddable, type InputRefusal } from '../embeddi
 import { canStoreInto, storeVector, type VectorAttribution, type VectorMode } from '../embedding/vector-space.js';
 import { samsDebug } from '../core/debug.js';
 import { inlineRoute, nudgeDrains } from '../write/embedding-route.js';
+import { removeSpaceFamilyVectors } from '../embedding/space-families.js';
 import { drainSpaceFamilies } from '../lifecycle/space-migration.js';
 import {
   admitSession,
@@ -730,6 +731,7 @@ function deleteVecRow(samsDb: Database, rowid: number, vecAvailable: boolean): v
   // Attribution lives in an ORDINARY table, so this is reachable with the extension absent —
   // which is exactly the case where the early return below would otherwise strand it.
   samsDb.query("DELETE FROM vector_provenance WHERE vec_table = 'vec_session_messages' AND vec_rowid = ?").run(rowid);
+  removeSpaceFamilyVectors(samsDb, 'sessions', [rowid]); // CP-stm-108: every per-space sessions family present
   if (!vecAvailable) return;
   samsDb.query<void, [number]>(SESSION_INDEX_SQL.vecDeleteById).run(rowid);
 }
@@ -2435,6 +2437,8 @@ export function deleteSessionIndexRow(samsDb: Database, id: number, vecAvailable
   // CP-063 §13.1a (I): attribution follows the vector, unconditionally - the row id is about
   // to be released and may be reused by later indexing.
   samsDb.query("DELETE FROM vector_provenance WHERE vec_table = 'vec_session_messages' AND vec_rowid = ?").run(id);
+  // CP-stm-108: the same for every per-space sessions family present (any role).
+  removeSpaceFamilyVectors(samsDb, 'sessions', [id]);
   try {
     samsDb.query<void, [number]>(`DELETE FROM session_content_fts WHERE rowid = ?`).run(id);
   } catch {

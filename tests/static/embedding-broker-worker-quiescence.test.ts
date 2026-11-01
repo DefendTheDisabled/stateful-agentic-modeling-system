@@ -75,9 +75,59 @@ import { GATED_WORKER_SOURCE, UNGATED_WORKER_SOURCE } from '../fixtures/broker-g
 const PACKAGE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const BROKER = join(PACKAGE_ROOT, 'src', 'embedding', 'broker');
 const WORKER = join(BROKER, 'worker.ts');
+const LLAMA_WORKER = join(BROKER, 'worker-llama.ts');
+const LLAMA_NATIVE = join(BROKER, 'llama-native.ts');
 const LINUX_BOOTSTRAP = join(BROKER, 'linux-bootstrap.ts');
 const LINUX_NATIVE_ASSET = join(BROKER, 'linux-native.c');
 const LINUX_BINDING = join(BROKER, 'ffi-linux.ts');
+
+/** CP108's deliberately narrow call-graph contract. The native closure has one private launch
+ * function; all its callers are inside startLlamaNative, whose sole worker call is dominated
+ * by the awaited release/refusal branch. This checks our ordinary authored call forms, not
+ * arbitrary reflective/obfuscated JavaScript. The seeded early-call control uses the SAME path.
+ */
+function llamaLaunchAfterRelease(workerCode: string, nativeCode: string): boolean {
+  const worker = ts.createSourceFile('worker-llama.ts', workerCode, ts.ScriptTarget.Latest, true);
+  const native = ts.createSourceFile('llama-native.ts', nativeCode, ts.ScriptTarget.Latest, true);
+  const collect = <T extends ts.Node>(root: ts.Node, predicate: (node: ts.Node) => node is T): T[] => {
+    const out: T[] = []; const visit = (n: ts.Node) => { if (predicate(n)) out.push(n); ts.forEachChild(n, visit); }; visit(root); return out;
+  };
+  const functionsAbove = (node: ts.Node): ts.Node[] => {
+    const out: ts.Node[] = []; for (let p: ts.Node | undefined = node.parent; p; p = p.parent) if (ts.isFunctionLike(p)) out.push(p); return out;
+  };
+  const namedFunction = (node: ts.Node | undefined, name: string) => node !== undefined && ts.isFunctionDeclaration(node) && node.name?.text === name;
+  const launches = collect(native, ts.isCallExpression).filter(call => ts.isPropertyAccessExpression(call.expression)
+    && call.expression.expression.getText(native) === 'Bun' && ['spawn', 'spawnSync'].includes(call.expression.name.text));
+  if (launches.length !== 1 || !namedFunction(functionsAbove(launches[0]!)[0]!, 'launchLlamaProcess')) return false;
+  const nativeUses = collect(native, ts.isIdentifier).filter(id => id.text === 'launchLlamaProcess');
+  for (const use of nativeUses) {
+    const p = use.parent;
+    if (ts.isFunctionDeclaration(p) && p.name === use) {
+      if (p.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword)) return false;
+      continue;
+    }
+    if (ts.isTypeQueryNode(p)) continue;
+    if (!ts.isCallExpression(p) || p.expression !== use || !functionsAbove(p).some(fn => namedFunction(fn, 'startLlamaNative'))) return false;
+  }
+  const calls = collect(worker, ts.isCallExpression).filter(call => ts.isIdentifier(call.expression) && call.expression.text === 'startLlamaNative');
+  if (calls.length !== 1 || !namedFunction(functionsAbove(calls[0]!)[0]!, 'runLlamaWorker')) return false;
+  for (const use of collect(worker, ts.isIdentifier).filter(id => id.text === 'startLlamaNative')) {
+    if (ts.isImportSpecifier(use.parent)) continue;
+    if (!ts.isCallExpression(use.parent) || use.parent.expression !== use) return false;
+  }
+  let statement: ts.Node = calls[0]!;
+  while (statement.parent && !ts.isBlock(statement.parent)) statement = statement.parent;
+  if (!ts.isExpressionStatement(statement) || !ts.isBlock(statement.parent) || !ts.isTryStatement(statement.parent.parent)) return false;
+  const statements = statement.parent.statements, index = statements.indexOf(statement);
+  const gate = statements[index - 1];
+  if (!gate || !ts.isIfStatement(gate) || !ts.isBlock(gate.thenStatement)
+    || !ts.isReturnStatement(gate.thenStatement.statements.at(-1)!)) return false;
+  const c = gate.expression;
+  return ts.isBinaryExpression(c) && c.operatorToken.kind === ts.SyntaxKind.BarBarToken
+    && ts.isPrefixUnaryExpression(c.left) && c.left.operator === ts.SyntaxKind.ExclamationToken
+    && ts.isAwaitExpression(c.left.operand) && ts.isIdentifier(c.left.operand.expression) && c.left.operand.expression.text === 'releaseFrame'
+    && ts.isIdentifier(c.right) && c.right.text === 'closed';
+}
 
 /** CP-stm-093: the only worker-callable native wrappers. A kernel syscall helper
  * exists privately inside C, never as a JS-callable dispatch function. */
@@ -463,6 +513,33 @@ export function gateOrdering(code: string, label = 'gate-fixture.mjs'): GateOrde
 /* ------------------------------------------------------------------------- */
 /* Calibration — before any verdict from this instrument is believed          */
 /* ------------------------------------------------------------------------- */
+
+describe('CP108 llama release gate — one launch function, reached only after go', () => {
+  test('whole closure has exactly the one native launch site and the real gate dominates it', () => {
+    const scan = scanClosure([LLAMA_WORKER]);
+    expect(scan.unresolvable).toEqual([]);
+    expect(scan.findings).toHaveLength(1);
+    expect(scan.findings[0]!.file).toBe(rel(LLAMA_NATIVE));
+    expect(llamaLaunchAfterRelease(readFromDisk(LLAMA_WORKER), readFromDisk(LLAMA_NATIVE))).toBe(true);
+  });
+  test('confusable control moves the SAME native start before go and fails the SAME check', () => {
+    const worker = readFromDisk(LLAMA_WORKER), native = readFromDisk(LLAMA_NATIVE);
+    const launch = '    native = await startLlamaNative({ modelsRoot: options.modelsRoot, profile, receiptPath: options.receiptPath, scratchRoot: process.cwd() });\n';
+    const gate = '    if (!await releaseFrame || closed) { if (failure) throw failure; return; }\n';
+    expect(worker.includes(launch)).toBe(true); expect(worker.includes(gate)).toBe(true);
+    const early = worker.replace(launch, '').replace(gate, launch + gate);
+    expect(llamaLaunchAfterRelease(worker, native)).toBe(true);
+    expect(llamaLaunchAfterRelease(early, native)).toBe(false);
+  });
+  test('a second creation site or an escaped launch function also fails', () => {
+    const worker = readFromDisk(LLAMA_WORKER), native = readFromDisk(LLAMA_NATIVE);
+    const added = native + '\nBun.spawn(["early-process"]);\n';
+    const scan = scanClosure([LLAMA_WORKER], path => path === LLAMA_NATIVE ? added : readFromDisk(path));
+    expect(scan.findings).toHaveLength(2);
+    expect(llamaLaunchAfterRelease(worker, added)).toBe(false);
+    expect(llamaLaunchAfterRelease(worker, native.replace('function launchLlamaProcess(', 'export function launchLlamaProcess('))).toBe(false);
+  });
+});
 
 describe('CP-063 §4.11.1a — the quiescence instrument discriminates', () => {
   test('a real call is found; prose naming the same API is NOT', () => {

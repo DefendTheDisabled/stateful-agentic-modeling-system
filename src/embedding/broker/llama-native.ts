@@ -1,0 +1,281 @@
+/** CP-stm-108: the llama-server boundary. Imported only by the released llama worker.
+ * No native process, model read, socket or filesystem operation occurs at module load.
+ * Server output is consumed here; callers receive closed classifications and counters, never raw output.
+ */
+import { randomBytes } from 'node:crypto';
+import { createServer } from 'node:net';
+import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { LLAMA_CPP_BUILD, QWEN3_8B_GGUF, verifyModelArtifacts } from '../../core/model-artifacts.js';
+import { QWEN3_8B_CALIBRATION } from '../space-calibration.js';
+import { type LlamaComparedCore, type LlamaUnitItems } from './llama-profile.js';
+import { GpuStderrClassifier, type GpuIncidentCause } from './gpu-incidents.js';
+
+export type LlamaFailureKind = 'model_setup_refused' | 'insufficient_gpu_memory' | 'gpu_incident' | 'port_unavailable';
+export type LlamaSetupCause = 'platform' | 'artifact' | 'missing_flag' | 'device' | 'settings' | 'offload' | 'sentinel' | 'tokenizer';
+export class LlamaFailure extends Error {
+  constructor(readonly kind: LlamaFailureKind, readonly cause: LlamaSetupCause | GpuIncidentCause = 'none') {
+    super(kind); this.name = 'LlamaFailure';
+  }
+}
+
+/** G-PAR added-memory measurements, not whole-device peaks. G-F3B must confirm the selected row.
+ * S6 counts the retained nomic resident even when it is currently idle. No free-memory policy is added here.
+ */
+export const LLAMA_ADDED_MIB: Readonly<Record<LlamaUnitItems, number>> = Object.freeze({ 1: 8812, 2: 9388, 4: 10540, 8: 12365 });
+export const NOMIC_RESIDENT_MIB = 620;
+export const LLAMA_TOTAL_MARGIN_MIB = 1024;
+export const requiredLlamaTotalMiB = (u: LlamaUnitItems): number => LLAMA_ADDED_MIB[u] + NOMIC_RESIDENT_MIB + LLAMA_TOTAL_MARGIN_MIB;
+
+export const LLAMA_REQUIRED_FLAGS = Object.freeze(['--model', '--alias', '--host', '--port', '--embeddings', '--pooling',
+  '--embd-normalize', '--device', '--gpu-layers', '--fit', '--parallel', '--ctx-size', '--batch-size', '--ubatch-size',
+  '--no-webui', '--no-slots', '--threads', '--threads-http', '--log-verbosity', '--split-mode', '--api-key']);
+export function hasLlamaFlags(help: string): boolean {
+  return LLAMA_REQUIRED_FLAGS.every(flag => new RegExp(`(?<![\\w-])${flag}(?=[\\s,=])`).test(help));
+}
+export function llamaServerArguments(model: string, alias: string, port: number, p: LlamaComparedCore): string[] {
+  return ['--model', model, '--alias', alias, '--host', '127.0.0.1', '--port', String(port), '--embeddings',
+    '--pooling', 'last', '--embd-normalize', '2', '--device', 'CUDA0', '--gpu-layers', '999', '--fit', 'off',
+    '--parallel', String(p.unitItems), '--ctx-size', String(p.unitItems * p.slotContext),
+    '--batch-size', String(p.batchSize), '--ubatch-size', String(p.microBatchSize), '--no-webui', '--no-slots',
+    '--threads', '4', '--threads-http', '2', '--log-verbosity', '4', '--split-mode', 'none'];
+}
+/** Pinned common.cpp reads PROGRAMDATA and APPDATA for config.ini BEFORE CLI/env parsing, even --help. */
+export function llamaEnvironment(configRoot: string, key: string, source: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const name of ['SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'NUMBER_OF_PROCESSORS']) {
+    if (source[name] !== undefined) env[name] = source[name]!;
+  }
+  return { ...env, PROGRAMDATA: configRoot, APPDATA: configRoot, LLAMA_API_KEY: key };
+}
+export function cuda0TotalMiB(text: string): number | null {
+  const match = /^\s*(?:-\s*)?CUDA0\s*:\s*[^\r\n]*?\((\d+) MiB,\s*\d+ MiB free\)/m.exec(text);
+  return match && Number.isSafeInteger(Number(match[1])) && Number(match[1]) > 0 ? Number(match[1]) : null;
+}
+
+/** Native L2 output is checked BEFORE truncation. Re-normalisation is MRL, not repair of a bad native vector. */
+export function storedLlamaVectors(value: unknown, count: number): Float32Array[] | null {
+  const data = (value as { data?: unknown } | null)?.data;
+  if (!Array.isArray(data) || data.length !== count) return null;
+  const ordered: Float32Array[] = new Array(count);
+  for (const row of data) {
+    if (!row || !Number.isInteger(row.index) || row.index < 0 || row.index >= count || ordered[row.index]) return null;
+    const v = row.embedding;
+    if (!Array.isArray(v) || v.length !== 4096 || !v.every((x: unknown) => typeof x === 'number' && Number.isFinite(x))) return null;
+    let native2 = 0, stored2 = 0;
+    for (let i = 0; i < v.length; i++) { native2 += v[i] * v[i]; if (i < 1024) stored2 += v[i] * v[i]; }
+    if (Math.abs(Math.sqrt(native2) - 1) > 1e-4 || !Number.isFinite(stored2) || stored2 <= 0) return null;
+    const out = Float32Array.from(v.slice(0, 1024), x => x / Math.sqrt(stored2));
+    let norm2 = 0; for (const x of out) norm2 += x * x;
+    if (Math.abs(Math.sqrt(norm2) - 1) > 1e-3) return null;
+    ordered[row.index] = out;
+  }
+  return ordered;
+}
+export function tokenCount(value: unknown): number | null {
+  const tokens = (value as { tokens?: unknown } | null)?.tokens;
+  return Array.isArray(tokens) && tokens.length > 0 && tokens.every(Number.isSafeInteger) && tokens.at(-1) === 151643 ? tokens.length : null;
+}
+export function llamaPropsMatch(value: unknown, model: string, profile: LlamaComparedCore): boolean {
+  const v = value as Record<string, any> | null;
+  if (!v || typeof v.model_path !== 'string' || resolve(v.model_path).toLowerCase() !== resolve(model).toLowerCase()
+    || v.total_slots !== profile.unitItems || v.default_generation_settings?.n_ctx !== profile.slotContext
+    || typeof v.build_info !== 'string' || !/^b11811-dfeea520/.test(v.build_info)) return false;
+  // These are the two endpoint switches exposed by this pinned build. Missing is not false.
+  return v.ui === false && v.endpoint_slots === false && v.endpoint_metrics === false;
+}
+export function cosine(a: ArrayLike<number>, b: ArrayLike<number>): number {
+  if (a.length !== b.length) return -1;
+  let dot = 0, aa = 0, bb = 0;
+  for (let i = 0; i < a.length; i++) { dot += a[i]! * b[i]!; aa += a[i]! * a[i]!; bb += b[i]! * b[i]!; }
+  return aa > 0 && bb > 0 ? dot / Math.sqrt(aa * bb) : -1;
+}
+
+/** Only structured startup facts survive; native error text has a fixed-size classifier carry. */
+class ServerOutput {
+  readonly classifier = new GpuStderrClassifier();
+  bytes = 0; lines = 0; totalMiB: number | null = null; fullOffload = false; selectedCuda0 = false; portCollision = false;
+  private startup = true;
+  private carry = '';
+  feed(bytes: Uint8Array): void {
+    this.bytes += bytes.byteLength;
+    for (const byte of bytes) if (byte === 10) this.lines++;
+    this.classifier.feed(bytes);
+    if (!this.startup) return;
+    // Bound even a stream without a newline. We keep no startup log or exception text.
+    for (let offset = 0; offset < bytes.length; offset += 1024) {
+      const text = this.carry + Buffer.from(bytes.subarray(offset, offset + 1024)).toString('latin1');
+      this.totalMiB ??= cuda0TotalMiB(text);
+      if (/using device CUDA0\b/.test(text)) this.selectedCuda0 = true;
+      for (const m of text.matchAll(/offloaded\s+(\d+)\/(\d+)\s+layers to GPU/g)) {
+        if (Number(m[1]) !== Number(m[2]) || Number(m[1]) === 0) throw new LlamaFailure('model_setup_refused', 'offload');
+        this.fullOffload = true;
+      }
+      this.portCollision ||= /failed to bind|address already in use/i.test(text);
+      this.carry = text.slice(-512);
+    }
+  }
+  ready(): void { this.startup = false; this.carry = ''; }
+}
+
+type NativeChild = ReturnType<typeof launchLlamaProcess>;
+/** The ONLY process-creation site in the llama worker closure. Its callers run after the release frame. */
+function launchLlamaProcess(exe: string, args: readonly string[], cwd: string, env: Record<string, string>) {
+  return Bun.spawn([exe, ...args], { cwd, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', windowsHide: true });
+}
+async function stopOwned(child: NativeChild): Promise<void> {
+  if (child.exitCode === null) { try { child.kill(); } catch { /* owned handle already exited */ } }
+  await child.exited;
+}
+async function drain(stream: ReadableStream<Uint8Array>, onBytes: (bytes: Uint8Array) => void): Promise<void> {
+  for await (const bytes of stream) onBytes(bytes);
+}
+async function freshPort(): Promise<number> {
+  return new Promise((resolvePort, reject) => {
+    const socket = createServer();
+    socket.once('error', reject);
+    socket.listen(0, '127.0.0.1', () => {
+      const address = socket.address();
+      if (!address || typeof address === 'string') { socket.close(); reject(new LlamaFailure('port_unavailable')); return; }
+      socket.close(error => error ? reject(error) : resolvePort(address.port));
+    });
+  });
+}
+
+/** scratchRoot: the worker's own safe working directory (R/<safe subdir>); the broker gives no ambient temp root. */
+export interface LlamaNativeOptions { readonly modelsRoot: string; readonly profile: LlamaComparedCore; readonly receiptPath?: string; readonly scratchRoot: string }
+export interface LlamaNative {
+  embed(kind: 'query' | 'document' | 'document_batch', texts: readonly string[], budgetMs: number): Promise<readonly Float32Array[] | 'input_refused'>;
+  close(): Promise<void>;
+  counters(): { readonly bytes: number; readonly lines: number; readonly totalMiB: number | null };
+}
+
+/** Must be called only AFTER the worker's release. Native timeouts kill the owned server before rejection;
+ * a closed HTTP connection is never treated as cancellation of GPU work.
+ */
+export async function startLlamaNative(options: LlamaNativeOptions): Promise<LlamaNative> {
+  if (process.platform !== 'win32' || process.arch !== 'x64') throw new LlamaFailure('model_setup_refused', 'platform');
+  const verified = await verifyModelArtifacts(options.modelsRoot, { receiptPath: options.receiptPath });
+  if (!verified.ok) throw new LlamaFailure('model_setup_refused', 'artifact');
+  const profile = options.profile, cwd = join(options.modelsRoot, LLAMA_CPP_BUILD.directory), exe = join(cwd, 'llama-server.exe');
+  const model = join(options.modelsRoot, QWEN3_8B_GGUF.path);
+  const configRoot = await mkdtemp(join(options.scratchRoot, 'llama-config-'));
+  await mkdir(join(configRoot, 'llama.cpp'));
+  const key = randomBytes(32).toString('hex'), env = llamaEnvironment(configRoot, key);
+  let child: NativeChild | null = null;
+  let drains: Promise<unknown>[] = [];
+  let output = new ServerOutput();
+  const close = async (): Promise<void> => {
+    if (child) await stopOwned(child);
+    await Promise.allSettled(drains);
+    await rm(configRoot, { recursive: true, force: true });
+  };
+  const probe = async (flag: string): Promise<string> => {
+    const p = launchLlamaProcess(exe, [flag], cwd, env);
+    let text = '', overflow = false;
+    const consume = (bytes: Uint8Array) => {
+      if (text.length + bytes.byteLength > 1_048_576) { overflow = true; return; }
+      text += Buffer.from(bytes).toString('utf8');
+    };
+    const reads = [drain(p.stdout, consume), drain(p.stderr, consume)];
+    const timer = setTimeout(() => { try { p.kill(); } catch { /* owned process gone */ } }, 30_000);
+    try {
+      const code = await p.exited; await Promise.all(reads);
+      if (code !== 0 || overflow) throw new LlamaFailure('model_setup_refused', 'device');
+      return text;
+    } finally { clearTimeout(timer); await stopOwned(p); }
+  };
+  try {
+    if (!hasLlamaFlags(await probe('--help'))) throw new LlamaFailure('model_setup_refused', 'missing_flag');
+    const totalMiB = cuda0TotalMiB(await probe('--list-devices'));
+    if (totalMiB === null) throw new LlamaFailure('model_setup_refused', 'device');
+    if (totalMiB < requiredLlamaTotalMiB(profile.unitItems)) throw new LlamaFailure('insufficient_gpu_memory');
+    const sentinels = QWEN3_8B_CALIBRATION.sentinels;
+    if (sentinels.length !== 8 || sentinels.filter(s => s.kind === 'query').length !== 4
+      || sentinels.some(s => s.vector.length !== 1024)) throw new LlamaFailure('model_setup_refused', 'sentinel');
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      output = new ServerOutput();
+      const port = await freshPort(), alias = `sams-${randomBytes(16).toString('hex')}`;
+      child = launchLlamaProcess(exe, llamaServerArguments(model, alias, port, profile), cwd, env);
+      let streamFailed = false;
+      const consume = (bytes: Uint8Array) => { try { output.feed(bytes); } catch { streamFailed = true; void stopOwned(child!); } };
+      drains = [drain(child.stdout, consume), drain(child.stderr, consume)];
+      // Each request uses one wall-clock bound covering headers AND body. No error body is surfaced.
+      const request = async (path: string, body: unknown, deadline: number, auth = key): Promise<{ status: number; value: unknown }> => {
+        const remaining = Math.max(1, deadline - Date.now());
+        const res = await fetch(`http://127.0.0.1:${port}${path}`, { method: body === undefined ? 'GET' : 'POST',
+          headers: { 'Content-Type': 'application/json', ...(auth ? { Authorization: `Bearer ${auth}` } : {}) },
+          body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(remaining) });
+        const reader = res.body?.getReader(), parts: Uint8Array[] = [];
+        let size = 0;
+        if (reader) {
+          try {
+            while (true) {
+              const next = await reader.read(); if (next.done) break;
+              size += next.value.byteLength;
+              if (size > 8 * 1024 * 1024 || Date.now() > deadline) throw new Error('LLAMA_RESPONSE_REFUSED');
+              parts.push(next.value);
+            }
+          } finally { reader.releaseLock(); }
+        }
+        if (Date.now() > deadline) throw new Error('LLAMA_RESPONSE_REFUSED');
+        let value: unknown = null; try { value = JSON.parse(Buffer.concat(parts).toString('utf8')); } catch { /* no raw response */ }
+        return { status: res.status, value };
+      };
+      const inference = async (kind: 'query' | 'document' | 'document_batch', texts: readonly string[], budgetMs: number) => {
+        const deadline = Date.now() + Math.min(60_000, Math.max(1, budgetMs));
+        const wire = kind === 'query' ? texts.map(text => profile.queryPrefix + text) : texts;
+        for (const text of wire) {
+          const tokens = await request('/tokenize', { content: text, add_special: true }, deadline);
+          const n = tokenCount(tokens.value);
+          if (tokens.status !== 200 || n === null) throw new LlamaFailure('model_setup_refused', 'tokenizer');
+          if (n > 4095) return 'input_refused' as const;
+        }
+        const response = await request('/v1/embeddings', { input: wire, encoding_format: 'float' }, deadline);
+        const vectors = response.status === 200 ? storedLlamaVectors(response.value, texts.length) : null;
+        if (!vectors) throw new LlamaFailure('gpu_incident', output.classifier.snapshot().cause);
+        return vectors;
+      };
+      const startupEnd = Date.now() + 180_000;
+      while (Date.now() < startupEnd && child.exitCode === null && !streamFailed) {
+        try { if ((await request('/health', undefined, Math.min(startupEnd, Date.now() + 1000), '')).status === 200) break; }
+        catch { /* health can start before the model; no inference was sent */ }
+        await Bun.sleep(50);
+      }
+      if (child.exitCode !== null || streamFailed || Date.now() >= startupEnd) {
+        await stopOwned(child); await Promise.allSettled(drains);
+        if (output.portCollision) continue;
+        if (streamFailed) throw new LlamaFailure('model_setup_refused', 'offload');
+        throw new LlamaFailure('gpu_incident', output.classifier.snapshot().cause);
+      }
+      if (!output.fullOffload || !output.selectedCuda0) throw new LlamaFailure('model_setup_refused', 'offload');
+      const authDeadline = Date.now() + 5000;
+      if ((await request('/v1/models', undefined, authDeadline, '')).status !== 401
+        || (await request('/v1/models', undefined, authDeadline, 'wrong')).status !== 401) throw new LlamaFailure('model_setup_refused', 'settings');
+      const models = await request('/v1/models', undefined, authDeadline);
+      const rows = (models.value as { data?: { id?: string }[] } | null)?.data;
+      if (models.status !== 200 || rows?.length !== 1 || rows[0]?.id !== alias) throw new LlamaFailure('model_setup_refused', 'settings');
+      const props = await request('/props', undefined, Date.now() + 5000);
+      if (props.status !== 200 || !llamaPropsMatch(props.value, model, profile)) throw new LlamaFailure('model_setup_refused', 'settings');
+      for (const sentinel of sentinels) {
+        const result = await inference(sentinel.kind, [sentinel.text], 60_000);
+        const similarity = result === 'input_refused' ? -1 : cosine(result[0]!, sentinel.vector);
+        if (!Number.isFinite(similarity) || similarity < 0.999) throw new LlamaFailure('model_setup_refused', 'sentinel');
+      }
+      output.ready();
+      return {
+        async embed(kind, texts, budgetMs) {
+          try { return await inference(kind, texts, budgetMs); }
+          catch (error) {
+            // Never hand admission back while a failed/timed-out HTTP request might still compute.
+            await stopOwned(child!);
+            throw error instanceof LlamaFailure ? error : new LlamaFailure('gpu_incident', output.classifier.snapshot().cause);
+          }
+        }, close,
+        counters: () => ({ bytes: output.bytes, lines: output.lines, totalMiB: output.totalMiB }),
+      };
+    }
+    throw new LlamaFailure('port_unavailable');
+  } catch (error) { await close(); throw error instanceof LlamaFailure ? error : new LlamaFailure('gpu_incident', output.classifier.snapshot().cause); }
+}

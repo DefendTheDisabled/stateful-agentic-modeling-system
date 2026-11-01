@@ -385,6 +385,8 @@ type SupervisorSpawnConfigLike = {
   readonly idleShutdownMs: number;
   readonly interpreterPath?: string;
   readonly interpreterProof: import('./launch.js').InterpreterProof;
+  readonly llamaUnitItems?: 1 | 2 | 4 | 8;
+  readonly artifactReceiptPath?: string;
 };
 
 /**
@@ -404,6 +406,8 @@ function supervisorSpawnConfig(config: AutoStartConfig, proof: import('./launch.
     idleShutdownMs: config.idleShutdownMs ?? SUPERVISOR_IDLE_SHUTDOWN_MS,
     interpreterPath: proof.path,
     interpreterProof: proof,
+    ...(config.llamaUnitItems === undefined ? {} : { llamaUnitItems: config.llamaUnitItems }),
+    ...(config.artifactReceiptPath === undefined ? {} : { artifactReceiptPath: config.artifactReceiptPath }),
   };
 }
 
@@ -431,6 +435,9 @@ export function mapElectionOutcome(outcome: ElectionOutcomeLike): AutoStartOutco
  * (`monitor.ts`'s repair path elects under its own lock, and must not race this one).
  */
 export interface AutoStartConfig {
+  /** CP108 engine shape and explicit receipt seam; absent on the unchanged ONNX launch. */
+  readonly llamaUnitItems?: 1 | 2 | 4 | 8;
+  readonly artifactReceiptPath?: string;
   /** Absolute path of `supervisor-main.ts` (§7.2a composition (a)). */
   readonly supervisorEntry: string;
   /** Absolute path of `worker.ts`, which the supervisor's `WorkerHost` spawns. */
@@ -504,6 +511,8 @@ export const CLIENT_REPAIR_DEATH_VERIFICATION_MS = 5_000;
 export const DEFAULT_START_POLL_MS = 50;
 
 export interface BrokerClientDependencies {
+  /** Model-free host supply check before any discovery/election. Included in establishment patience. */
+  readonly beforeEstablish?: () => Promise<boolean>;
   /** Injected so the handshake is provable without a live pipe, and so §9.1 item 9(d) can
    *  point the client at a fake squatting server. */
   readonly connect: (endpoint: string) => Promise<Socketish>;
@@ -1397,6 +1406,8 @@ export class BrokerClient {
       }
       return { status: 'refused', reason: attempt.reason ?? fallback };
     };
+
+    if (this.deps.beforeEstablish && !await this.deps.beforeEstablish()) return refused('unavailable');
 
     let result = await this.discoverOnce(attempt);
 

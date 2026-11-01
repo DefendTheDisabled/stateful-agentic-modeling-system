@@ -1,0 +1,133 @@
+/**
+ * CP-stm-108 C10: one broker realm per additional vector space. Nomic keeps the existing
+ * composition (`production.ts`) and runtime directory R; every other space is a realm at
+ * `R/spaces/<space8>`, elected and supervised by the same code, with its own health cell.
+ *
+ * Composition is cheap and process-free: no supervisor, worker, server or model read happens until
+ * the first embed. The host's artifact check (size, modification time and receipt; a full re-hash
+ * only when those differ) runs before discovery, inside establishment, never at composition.
+ */
+import { join } from 'node:path';
+import { samsDebug } from '../../core/debug.js';
+import { modelArtifactReceiptPath, verifyModelArtifacts } from '../../core/model-artifacts.js';
+import { bindingCostFor } from '../binding-cost.js';
+import { setSpaceUnservable, spaceAvailabilityHooks } from '../space-health.js';
+import type { VectorSpace } from '../vector-space.js';
+import { AvailabilitySeam } from './availability.js';
+import { BrokerClient, type AutoStartConfig } from './client.js';
+import {
+  CROSS_GENERATION_FAILURE_COOLDOWN_MS, CROSS_GENERATION_FAILURE_THRESHOLD, CROSS_GENERATION_FAILURE_WINDOW_MS,
+  HANDSHAKE_DEADLINE_MS, STARTING_SUPERVISOR_WAIT_MS, SUPERVISOR_TEARDOWN_LOCK_WAIT_MS, resolveModelsRoot,
+} from './constants.js';
+import { resolveRuntimeDirectoryWithBranch } from './discovery.js';
+import { buildLlamaComparedCore, isLlamaUnitItems, type LlamaUnitItems } from './llama-profile.js';
+import { productionConnect, type BrokerComposition } from './production.js';
+import { createBrokerProviders } from './provider.js';
+import { PROTOCOL_VERSION } from './protocol.js';
+import { installSpaceBrokerSlot, lookupSpaceBrokerSlot } from './realm-slot.js';
+
+export const LLAMA_BINDING = 'llamacpp-cuda/q8_0' as const;
+
+/** Same recipe as stream B's family names (`space-families.ts` space8): the first 8 hex of the space digest. */
+export function spaceRealmKey(space: Pick<VectorSpace, 'spaceId'>): string {
+  const digest = space.spaceId.split('@')[1] ?? '';
+  if (!/^[0-9a-f]{16}$/.test(digest)) throw new Error('CP108_INVALID_SPACE_REALM');
+  return digest.slice(0, 8);
+}
+export function spaceRuntimeDirectory(root: string, space: Pick<VectorSpace, 'spaceId'>): string {
+  return join(root, 'spaces', spaceRealmKey(space));
+}
+
+export interface SpaceBrokerOptions {
+  readonly embeddingMode?: 'gpu' | 'cpu_only';
+  /** Share across projects in this JavaScript realm. Absent/false keeps standalone (test) compositions. */
+  readonly realmShared?: boolean;
+  readonly userAuthorizedGpu?: boolean;
+  /** CP-097 canonical root M, as nomic's composition resolves it. */
+  readonly modelsRoot?: string;
+  /** Test seam: an owned receipt beside an immutable model root. Threaded host -> supervisor -> worker. */
+  readonly artifactReceiptPath?: string;
+  /** Test seam (G-F3B): the server shape. Production uses the binding cost record. */
+  readonly unitItems?: LlamaUnitItems;
+  /** Test seam (G-COLD): establishment patience. Production uses the binding cost record (capped at 8 s). */
+  readonly establishmentPatienceMs?: number;
+  /** Test seam: idle retirement. Production uses the binding cost record (30 minutes, D4). */
+  readonly idleShutdownMs?: number;
+  /** Test seam: the realm root R. Production derives it exactly as nomic does. */
+  readonly runtimeRoot?: string;
+}
+
+export type SpaceBrokerResult =
+  | { readonly ok: true; readonly composition: BrokerComposition; readonly unitItems: LlamaUnitItems }
+  | { readonly ok: false; readonly reason: 'space_unavailable_here' | 'binding_not_admitted' | 'realm_composition_conflict' };
+
+/** Only the 8B space has an engine binding in this build. */
+export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptions): SpaceBrokerResult {
+  if (space.label !== 'Qwen3-Embedding-8B/q8_0/tq1') return { ok: false, reason: 'binding_not_admitted' };
+  // No CPU path (2.2.5): CPU-only computers keep their own nomic space.
+  if ((options.embeddingMode ?? 'gpu') !== 'gpu') return { ok: false, reason: 'space_unavailable_here' };
+  if (process.platform !== 'win32' || process.arch !== 'x64') return { ok: false, reason: 'space_unavailable_here' };
+  const cost = bindingCostFor(LLAMA_BINDING)!;
+  const unitItems = options.unitItems ?? cost.unitItems;
+  if (!isLlamaUnitItems(unitItems)) return { ok: false, reason: 'binding_not_admitted' };
+  const profile = buildLlamaComparedCore(unitItems);
+  const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
+  const runtimeDirectory = spaceRuntimeDirectory(options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch().path, space);
+  const idleShutdownMs = options.idleShutdownMs ?? cost.idleRetirementMs;
+
+  if (options.realmShared) {
+    const slot = lookupSpaceBrokerSlot(space.spaceId, PROTOCOL_VERSION, runtimeDirectory, profile);
+    if (slot.kind === 'conflict') return { ok: false, reason: 'realm_composition_conflict' };
+    if (slot.kind === 'compatible') return { ok: true, composition: slot.slot.composition, unitItems };
+  }
+
+  const receiptPath = options.artifactReceiptPath ?? modelArtifactReceiptPath(modelsRoot);
+  const autoStart: AutoStartConfig = {
+    supervisorEntry: join(import.meta.dir, 'supervisor-main.ts'),
+    // Worker entry by binding (C7): the engine worker, not the ONNX worker.
+    workerEntry: join(import.meta.dir, 'worker-llama.ts'),
+    cacheRoot: modelsRoot,
+    buildIdentity: `sams-${profile.model}-${profile.engineBuild}-root1`,
+    executionProvider: 'llamacpp-cuda',
+    idleShutdownMs,
+    ...(options.userAuthorizedGpu === undefined ? {} : { userAuthorizedGpu: options.userAuthorizedGpu }),
+    llamaUnitItems: unitItems,
+    ...(options.artifactReceiptPath === undefined ? {} : { artifactReceiptPath: options.artifactReceiptPath }),
+    lockWaitMs: SUPERVISOR_TEARDOWN_LOCK_WAIT_MS,
+    startWaitMs: STARTING_SUPERVISOR_WAIT_MS,
+    failureBound: {
+      threshold: CROSS_GENERATION_FAILURE_THRESHOLD,
+      windowMs: CROSS_GENERATION_FAILURE_WINDOW_MS,
+      cooldownMs: CROSS_GENERATION_FAILURE_COOLDOWN_MS,
+    },
+  };
+
+  const availability = new AvailabilitySeam();
+  const client = new BrokerClient({
+    runtimeDirectory, expectedProfile: profile, embeddingMode: 'gpu',
+    foregroundEstablishmentPatienceMs: options.establishmentPatienceMs ?? cost.establishmentPatienceMs,
+    handshakeTimeoutMs: HANDSHAKE_DEADLINE_MS,
+  }, {
+    // Host supply check (2.2.3): size, time and receipt; never a synchronous 8 GB hash at composition.
+    // A differing file is a setup refusal: not an outage, not retried on CP-106's schedule.
+    beforeEstablish: async () => {
+      const verified = await verifyModelArtifacts(modelsRoot, { receiptPath });
+      if (verified.ok) return true;
+      samsDebug.info('embedding-broker', 'space artifacts refused', { space: space.label, reason: verified.reason });
+      setSpaceUnservable(space.spaceId, 'model_setup_refused');
+      return false;
+    },
+    connect: productionConnect, nowMs: () => Date.now(), availability, pid: process.pid, autoStart,
+  });
+  const composition: BrokerComposition = {
+    providers: createBrokerProviders(client, availability, spaceAvailabilityHooks(space.spaceId)),
+    client, runtimeDirectory, binding: LLAMA_BINDING,
+  };
+  if (options.realmShared) {
+    installSpaceBrokerSlot(space.spaceId, {
+      schema: 1, protocolVersion: PROTOCOL_VERSION, runtimeDirectory, expectedProfile: profile,
+      options: { idleShutdownMs, userAuthorizedGpu: options.userAuthorizedGpu }, composition,
+    });
+  }
+  return { ok: true, composition, unitItems };
+}

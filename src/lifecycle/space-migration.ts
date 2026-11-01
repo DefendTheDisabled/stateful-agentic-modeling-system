@@ -304,7 +304,7 @@ interface CallResult { vectors: readonly (Float32Array | null)[]; attributions: 
 
 /** Fenced write of one call's results, in one transaction. A key is written only while it still carries this claim. */
 function storeCall(db: Database, set: SpaceFamilySet, items: readonly Item[], call: CallResult, claimId: string,
-  provider: EmbeddingProvider, now: number): { embedded: number; refused: number } {
+  provider: EmbeddingProvider, now: number, interrupted = false): { embedded: number; refused: number } {
   const held = db.query<{ attempts: number }, [string, number, string]>(`SELECT attempts FROM vector_family_work
     WHERE vec_table=? AND vec_rowid=? AND claim_id=? AND state='claimed'`);
   const done = db.query<void, [string, number, string]>(`DELETE FROM vector_family_work WHERE vec_table=? AND vec_rowid=? AND claim_id=?`);
@@ -320,7 +320,8 @@ function storeCall(db: Database, set: SpaceFamilySet, items: readonly Item[], ca
     const claimRow = held.get(key.table, key.rowid, claimId);
     if (!claimRow) return; // stale claimant: a text change or a newer claim took the row
     if (refusal) { refuse.run(refusalReason(refusal), key.table, key.rowid, claimId); refused++; return; }
-    if (!vectorsOk) { failed(key, claimRow.attempts); return; }
+    // An interrupted call's missing vectors may be the interruption's: give those keys back without an attempt.
+    if (!vectorsOk) { if (interrupted) release(db, { keys: [key] } as Item, claimId); else failed(key, claimRow.attempts); return; }
     const stored = store();
     if (stored.stored) { embedded++; done.run(key.table, key.rowid, claimId); return; }
     if (stored.reason === 'source_changed' || stored.reason === 'row_gone') { done.run(key.table, key.rowid, claimId); return; }
@@ -385,12 +386,28 @@ export async function drainSpaceFamilies(db: Database, base: EmbeddingProvider |
       if (!items.length) break;
       const claimId = randomUUID();
       const groups = calls(claim(db, items, claimId, options.owner, now));
+      /** An interrupted pass gives its outstanding claims back without an attempt, so another window or the next open
+       * resumes at once (a call in flight keeps what it produced, below). A hard kill or a closed connection cannot
+       * release: those claims expire after FAMILY_CLAIM_EXPIRY_MS and are reclaimed. */
+      const giveBack = (rest: readonly Item[][]) => {
+        try { db.transaction(() => { for (const group of rest) for (const item of group) release(db, item, claimId); })(); }
+        catch { /* the connection is closing: the claims expire */ }
+      };
       for (let g = 0; g < groups.length; g++) {
-        if (stopped()) return result; // unwritten claims expire and are reclaimed
+        if (stopped()) { giveBack(groups.slice(g)); return result; }
         if (!budget()) { for (const rest of groups.slice(g)) for (const item of rest) release(db, item, claimId); break; }
         const group = groups[g]!;
         const embedded = await embedDrainBatch(provider, group.flatMap(texts), { signal: options.signal });
-        if (stopped()) return result;
+        if (stopped()) {
+          // Keep what the call produced (a window closing gracefully loses no work); the rest goes back.
+          try {
+            const kept = storeCall(db, family.set, group, { vectors: embedded.vectors, attributions: embedded.attributions, refused: embedded.refused },
+              claimId, provider, clock(), true);
+            result.embedded += kept.embedded; result.refused += kept.refused;
+          } catch { /* the connection is closing: the claims expire */ }
+          giveBack(groups.slice(g + 1));
+          return result;
+        }
         result.calls++;
         const call: CallResult = { vectors: embedded.vectors, attributions: embedded.attributions, refused: embedded.refused };
         if (call.vectors.some((vector, i) => !vector && !call.refused[i])) result.failedCalls++;

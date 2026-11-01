@@ -3,6 +3,7 @@ import type { EmbeddingProvider, MeaningSkipped, QueryEmbeddingMissDetail, Seman
 import { getSemanticUnavailableInfo } from '../core/embedding-health.js';
 import { recordQueryEmbeddingMiss, type QueryEmbeddingKind } from '../core/embedding-operational-log.js';
 import { admittedBindings, spaceFromAttribution, type VectorSpace } from './vector-space.js';
+import { spaceOfProvider, spaceUnavailableInfo } from './space-health.js';
 
 export interface QueryVectorResult {
   vector: Float32Array | null;
@@ -21,7 +22,9 @@ export interface QueryVectorContext {
 export async function queryVector(
   provider: EmbeddingProvider, text: string, kind: QueryEmbeddingKind, context: QueryVectorContext = {},
 ): Promise<QueryVectorResult> {
-  const realmAtStart = (context.availability ?? getSemanticUnavailableInfo)(); // BEFORE inference, never inferred after it
+  // CP-stm-108 C10a: a non-nomic space's provider reads its own realm, never nomic's (and nomic never reads it).
+  const ownSpace = spaceOfProvider(provider);
+  const realmAtStart = (context.availability ?? (ownSpace ? () => spaceUnavailableInfo(ownSpace) : getSemanticUnavailableInfo))(); // BEFORE inference, never inferred after it
   // The existing tool wrapper treats these provider-local refusals as known unavailability too.
   const unavailable = realmAtStart ?? (provider.startRefusal
     ? { reason: 'broker_cannot_start' as const, scope: 'local_project' as const }
