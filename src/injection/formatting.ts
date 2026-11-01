@@ -2,7 +2,7 @@
 import type {
   InjectionState, InjectionEntry, ListedInjectionEntry, DeltaDetail, AvailableStateEntry,
   SnapshotRepresentation, StartIndexEntry, LimitOrigin, SnapshotEvent, HeldSection,
-  CitedCurrencyState, SnapshotCurrency,
+  CitedCurrencyState, SnapshotCurrency, SessionStartSnapshot,
 } from '../types.js';
 import { isActiveEntryType } from '../types.js';
 import { ownCitationPattern } from '../core/citations.js';
@@ -171,7 +171,8 @@ function fullEntries(state: InjectionState): InjectionEntry[] {
 export function hasInjectionSections(state: InjectionState): boolean {
   if (state.snapshot) {
     const plan = state.snapshot;
-    return fullEntries(state).length > 0 || plan.backbone.length > 0 || plan.pins.length > 0 ||
+    // CP-stm-118 (N3): a pointer limit is a section entry with no full body.
+    return fullEntries(state).length > 0 || plan.limits.length > 0 || plan.backbone.length > 0 || plan.pins.length > 0 ||
       plan.profiles.length > 0 || plan.without_profiles.length > 0 || plan.session_performance_count > 0 ||
       plan.recent.length > 0 || plan.index.length > 0 || state.notifications.length > 0 ||
       (state.metadata.missing_model_sections?.length ?? 0) > 0;
@@ -231,13 +232,18 @@ function fullEntryCoveredText(entry: InjectionEntry): string {
   return entry.content.replaceAll('</entry', '<\\/entry') + (generated ? `\n${generated}` : '');
 }
 
-function formatFullEntry(entry: InjectionEntry, projectName: string, options: FullEntryOptions = {}): string {
-  const displayId = displayEntryId(entry.entry_id, projectName);
+/** A limit heading's tail after its title (CP-stm-088 C5): origin label, then qualifiers; no type or age. */
+function limitHeadingTail(entry: Pick<InjectionEntry, 'confidence' | 'epistemic_status'>, origin: LimitOrigin | null): string {
   // r2 (F12): an unsettled limit reads as the open question it is, matching its group label.
   const limitQualifiers = entry.epistemic_status === 'hypothesis'
     ? ` · open question${entry.confidence !== 0.8 ? ` · confidence ${entry.confidence}` : ''}` : qualifiers(entry);
+  return `${origin ? ` · ${ORIGIN_LABELS[origin]}` : ''}${limitQualifiers}`;
+}
+
+function formatFullEntry(entry: InjectionEntry, projectName: string, options: FullEntryOptions = {}): string {
+  const displayId = displayEntryId(entry.entry_id, projectName);
   const heading = `### ${displayId} · ${oneLine(entry.title ?? 'Untitled')}` + (options.limit
-    ? `${options.limit.origin ? ` · ${ORIGIN_LABELS[options.limit.origin]}` : ''}${limitQualifiers}`
+    ? limitHeadingTail(entry, options.limit.origin)
     : ` · ${entry.type} · ${ageLabel(entry.staleness_days)}${qualifiers(entry)}`);
   const generated = generatedSummaryLine(entry);
   const summary = generated ? `\n${generated}` : '';
@@ -384,6 +390,23 @@ function snapshotOpening(present: string[]): string {
 
 /** CP-stm-088 B1: names the three origins and the labels B2 prints for them; r2 (F8) states the order. */
 export const LIMIT_FRAMING = 'Standing decisions and the limits they set, each with its scope and source, listed oldest first. Each comes from a decision the user made (user decision), an agent\'s proposal the user approved (user-approved), or agents\' derivation from work the user directed, where the user\'s intent is clear (agent-derived); the heading names the origin where one is recorded. They inform your judgment: weigh them with your instructions, and when they conflict, raise it with whoever directed you.';
+/** CP-stm-118 §2.2: the framing when the section has a pointer group; a start without one keeps LIMIT_FRAMING exactly. */
+export const LIMIT_FRAMING_GROUPED = LIMIT_FRAMING.replace('listed oldest first.', 'listed oldest first within each group.');
+/** CP-stm-118 §2.2: the sub-heading and framing above the pointer lines. */
+export const LIMIT_POINTER_FRAMING = '**Limits on particular work** — one line each: the rule\'s heading and what engages it. A line is not the limit: its conditions, grants, who may change it and what its record proves are in the entry. Before you do anything a line names, or anything that would make one of its conditions true, read the entry with `sams_get_state`. When you delegate such work, name the limit\'s ID in the task, so the recipient\'s start shows it in full. Hooks aid recognition; they are not boundaries.';
+
+/** CP-stm-118 §2.2: a limit on particular work as one line — ID, title, origin and qualifiers, then what engages it. */
+export function formatLimitPointer(entryId: string, pointer: NonNullable<SessionStartSnapshot['limits'][number]['pointer']>,
+  origin: LimitOrigin | null, projectName: string): string {
+  return `- ${displayEntryId(entryId, projectName)} · ${oneLine(pointer.title ?? 'Untitled')}${limitHeadingTail(pointer, origin)}` +
+    ` — engages: ${pointer.triggers.join(', ')}`;
+}
+
+/** CP-stm-118 §2.2: the footer line, printed only when a start has a pointer or a promoted limit. */
+export function limitFormsLine(pointers: number, promoted: number): string {
+  return `Limits on particular work: ${pointers} as ${pointers === 1 ? 'a pointer line' : 'pointer lines'}, ${promoted} in full ` +
+    `because the opening message names ${promoted === 1 ? 'it' : 'them'}.`;
+}
 
 /** CP-stm-088 C2: defines the change count, shown only when some line carries one. */
 export const RECENT_COUNT_LEGEND = '×N: N recorded changes to the line\'s first entry (creation, content or status revisions, retirement); a retired entry\'s line names its retirement, otherwise its latest change.';
@@ -466,9 +489,19 @@ function snapshotSectionBuilders(state: InjectionState, stats?: CitationStats): 
   const projectPhrase = plan.task?.lines.length ? ownPhrase.replace(/^its /, "the project's ") : ownPhrase;
   const limits = (): string => {
     const parts: string[] = [];
-    if (plan.limits.length) parts.push(LIMIT_FRAMING);
+    // CP-stm-118: pointer lines form one group, after the full limits and before open questions (plan order).
+    const pointers = plan.limits.filter(limit => limit.pointer);
+    if (plan.limits.length) parts.push(pointers.length ? LIMIT_FRAMING_GROUPED : LIMIT_FRAMING);
     let openQuestions = false;
+    let pointerGroup = false;
     for (const limit of plan.limits) {
+      if (limit.pointer) {
+        if (!pointerGroup) {
+          parts.push([LIMIT_POINTER_FRAMING, ...pointers.map(item => formatLimitPointer(item.entry_id, item.pointer!, item.origin, project))].join('\n'));
+          pointerGroup = true;
+        }
+        continue;
+      }
       if (limit.open_question && !openQuestions) { parts.push('**Open questions on authority**'); openQuestions = true; }
       const entry = full.get(limit.entry_id)!;
       // A limit's own Source check lines already state their sources' replacements (§3.1 exclusion).
@@ -601,6 +634,10 @@ function renderSnapshotBody(state: InjectionState, wholeTokens: number, modelTok
   if ((meta.standing_decisions_over_share ?? 0) > 0 && limits) {
     footer.push(`Standing decisions take ${roundedTokens(limits.used)} rendered tokens, more than their minimum share of ${roundedTokens(limits.minimum)} (${Math.round(limits.share * 100)}% of the room planned for sections after the block's opening, footer and notifications); they are never shortened, so other sections give way when the allowance is full.`);
   }
+  // CP-stm-118: only when the start has a pointer or promoted limit, so other starts stay as they were.
+  const pointerCount = plan.limits.filter(limit => limit.pointer).length;
+  const promotedCount = plan.limits.filter(limit => limit.promoted).length;
+  if (pointerCount || promotedCount) footer.push(limitFormsLine(pointerCount, promotedCount));
   const shortened = accounts.filter(account => account.shortened > 0 && account.section in SHORTENED_LABELS).map(account => {
     const [label, order] = SHORTENED_LABELS[account.section as keyof typeof SHORTENED_LABELS];
     return `${label}: ${account.shortened} of ${account.entries} as summary lines, ${order}`;

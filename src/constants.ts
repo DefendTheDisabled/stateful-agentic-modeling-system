@@ -675,6 +675,16 @@ export const LONG_BY_DESIGN_SECTIONS = [
   'project-identity', 'project-status', 'standing-decisions',
 ] as const;
 
+/**
+ * CP-stm-118: a standing limit's reach tags. A limit holding exactly one of them, and that one scoped, applies to
+ * particular work; every other limit, including one with neither or both, applies to all work and shows in full.
+ */
+export const LIMIT_REACH_ALL_TAG = 'limit-reach-all';
+export const LIMIT_REACH_SCOPED_TAG = 'limit-reach-scoped';
+
+/** CP-stm-118 §2.3: an all-reach or untagged limit above this many tokens is listed for a tidy (provisional review aid). */
+export const LONG_LIMIT_TOKENS = 600;
+
 /** Fragment entry count threshold (§7.6.2) */
 export const FRAGMENT_ENTRY_COUNT_THRESHOLD = 5;
 

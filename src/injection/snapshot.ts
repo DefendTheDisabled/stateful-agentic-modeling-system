@@ -8,10 +8,10 @@ import type { ConfiguredRoster, CrossProjectNotification, EmbeddingProvider, Inj
   SessionStartSnapshot, SnapshotRepresentation, SnapshotProfile, InjectionMetadata } from '../types.js';
 import { readSnapshotData, isCurrentStartRow, isSessionPerformance, isProfile, newestCreated,
   latestEventOrder, navigation, fullEntry, recentEvents, checkedCitationCues, readRatings, readCarriedRatings, suspendDisputed,
-  readActiveDays, readAgentActivity, limitOrigin, type SnapshotRow } from './snapshot-data.js';
+  readActiveDays, readAgentActivity, limitOrigin, limitReach, triggerPhrases, type SnapshotRow } from './snapshot-data.js';
 import { ratingCarryEnabled } from '../constants.js';
 import { validQueryVector, readStartIndexEvidence, rankStartIndex, fitStartIndex, startIndexCapacity, curatedPrefix,
-  selectTaskBlock, type TaskBlock } from './start-index.js';
+  selectTaskBlock, namedOpeningEntries, type TaskBlock } from './start-index.js';
 import { measureStateBlock, heldSectionLength, heldCitations, citedNumbers, HELD_SECTIONS } from './formatting.js';
 import { findReplacement, findReplacements } from '../core/replacement.js';
 import { ownProjectForms, resolveOwnNumbers } from '../core/citations.js';
@@ -187,6 +187,17 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
   let uuid: string | null = null;
   try { uuid = db.query<{ value: string }, []>("SELECT value FROM project_meta WHERE key = 'project_uuid'").get()?.value ?? null; }
   catch { uuid = null; }
+  // CP-stm-118 §2.2: a scoped limit with trigger phrases is represented by a pointer line unless the opening message
+  // names it. Pointers stay reserved (out of the index pool and endorsement) but are not held: no body, no delivery row.
+  const scopedLimits = limits.filter(row => row.epistemic_status !== 'hypothesis' && limitReach(row.tags) === 'scoped' &&
+    triggerPhrases(row.triggers).length > 0);
+  const named = scopedLimits.length ? namedOpeningEntries(db, input.prompt, input.projectName, uuid) : new Set<string>();
+  const promoted = new Set(scopedLimits.filter(row => named.has(row.entry_id)).map(row => row.entry_id));
+  const pointerLimits = new Set(scopedLimits.filter(row => !promoted.has(row.entry_id)).map(row => row.entry_id));
+  const fullLimits = limits.filter(row => !pointerLimits.has(row.entry_id));
+  // Full limits oldest first (promoted ones included), then the pointer lines oldest first, then open questions.
+  const limitOrder = [...fullLimits.filter(row => row.epistemic_status !== 'hypothesis'),
+    ...limits.filter(row => pointerLimits.has(row.entry_id)), ...fullLimits.filter(row => row.epistemic_status === 'hypothesis')];
   const heldCandidates = [...project, ...limits, ...backbone, ...pins, ...[...profileGroups.values()].map(group => group[0])];
   const currency = resolveHeldCurrency(db, data, [
     ...heldCandidates.flatMap(row => [row.title, row.content, row.compact_summary]),
@@ -283,7 +294,7 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
     const { pool, represented: base, ranked } = withIndex ? indexFor(choice.recent)
       : { pool: [] as SnapshotRow[], represented: new Set<string>(), ranked: { entries: [], matchEnabled: false } };
     const represented = new Set(base);
-    const fullRows = [...project, ...limits, ...backbone.filter(row => !choice.backbone.has(row.entry_id)),
+    const fullRows = [...project, ...fullLimits, ...backbone.filter(row => !choice.backbone.has(row.entry_id)),
       ...profileNames.filter(name => !choice.profiles.has(name)).map(name => profileGroups.get(name)![0]),
       ...pins.filter(row => !choice.pins.has(row.entry_id))];
     const held = [...new Map(fullRows.map(row => [row.entry_id, row])).values()].map(row => cachedFull(row));
@@ -294,7 +305,7 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
       const prefix = input.indexBudget === 0 ? [] : curatedPrefix(ranked.entries, capacity, input.projectName, input.selectedAt).entries;
       const summaryShown = new Set([...backbone.filter(row => choice.backbone.has(row.entry_id)),
         ...profileNames.filter(name => choice.profiles.has(name)).map(name => profileGroups.get(name)![0]),
-        ...pins.filter(row => choice.pins.has(row.entry_id))].map(row => row.entry_id));
+        ...pins.filter(row => choice.pins.has(row.entry_id))].map(row => row.entry_id).concat([...pointerLimits]));
       const recentShown = new Set(shownRecent.flatMap(event => [event.entry_id, ...(event.current_replacement ? [event.current_replacement.entry_id] : [])]));
       task = selectTaskBlock({ db, data, project: input.projectName, uuid, opening: input.prompt, budget: input.indexBudget, capacity,
         poolIds: new Set(pool.map(row => row.entry_id)), heldFull: new Set(held.map(entry => entry.entry_id)), summaryShown, recentShown,
@@ -313,8 +324,11 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
       ...(task.state === 'rendered' ? { task: { lines: task.lines } } : {}),
       currency,
       project: project.map(row => row.entry_id),
-      limits: limits.map(row => ({ entry_id: row.entry_id, open_question: row.epistemic_status === 'hypothesis',
-        source_checks: cues.get(row.entry_id) ?? [], origin: limitOrigin(row.tags) })),
+      limits: limitOrder.map(row => pointerLimits.has(row.entry_id)
+        ? { entry_id: row.entry_id, open_question: false, source_checks: [], origin: limitOrigin(row.tags),
+          pointer: { title: row.title, triggers: triggerPhrases(row.triggers), confidence: row.confidence, epistemic_status: row.epistemic_status } }
+        : { entry_id: row.entry_id, open_question: row.epistemic_status === 'hypothesis',
+          source_checks: cues.get(row.entry_id) ?? [], origin: limitOrigin(row.tags), ...(promoted.has(row.entry_id) ? { promoted: true as const } : {}) }),
       backbone: backbone.map(row => choice.backbone.has(row.entry_id) ? summary(row) : full(row)),
       roster_status: input.roster.status, profiles, without_profiles: withoutProfiles,
       session_performance_count: evidenceCount,
@@ -330,7 +344,7 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
       tokens_used: 0, tokens_remaining: input.modelBudget,
       tier_1_entries: held.length, tier_2_entries: 0, entries_available: fitted.omitted,
       session_boundary: input.sessionBoundary,
-      cold_start: held.length === 0 && backbone.length === 0 && pins.length === 0 && profiles.length === 0 &&
+      cold_start: held.length === 0 && limits.length === 0 && backbone.length === 0 && pins.length === 0 && profiles.length === 0 &&
         withoutProfiles.length === 0 && evidenceCount === 0 && shownRecent.length === 0 && fitted.entries.length === 0 &&
         input.notifications.length === 0 && task.state !== 'rendered',
       scoring_mode: indexEvidence.queryEvaluated ? 'query_aware' : 'base', cold_start_scenario: null,
@@ -343,6 +357,8 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
         ...(choice.backbone.size ? ['backbone working models'] : []),
       ],
       held_sections: accounts, standing_decisions_over_share: overShare,
+      ...(pointerLimits.size ? { limit_pointer_count: pointerLimits.size } : {}),
+      ...(promoted.size ? { limit_promoted_count: promoted.size } : {}),
       missing_model_sections: missing, current_entries_by_type: typeCounts,
       represented_entry_ids: [...represented], held_entry_ids: held.map(entry => entry.entry_id),
       index_pool_count: pool.length, index_candidate_count: ranked.entries.length,
