@@ -330,7 +330,7 @@ test('backstop: a retained family 90 days old and a parked target 90 days old ar
   expect(tableExists(other, set8b('files').lead)).toBe(false);
 });
 
-test('nomic re-made after its purge: a legacy target refills while the active 8B family keeps its vectors (trigger suppression, calibrated)', async () => {
+test('nomic re-made after its purge: a legacy target refills while the active 8B state family keeps its vectors', async () => {
   const db = fresh();
   for (let i = 0; i < 3; i++) addEntry(db, `remake ${i}`);
   await fillNomic(db);
@@ -352,7 +352,7 @@ test('nomic re-made after its purge: a legacy target refills while the active 8B
   expect(tableExists(db, 'vec_state_entries')).toBe(true);
   expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM state_entries WHERE embedding_status<>'pending'").get()!.n).toBe(0);
   expect(provCount(db, lead)).toBe(before8b);
-  // Calibration of the instrument: the same bulk reset WITHOUT suppression does discard the 8B's vectors.
+  // Control: state vectors also survive an ordinary nomic reset, but not an actual content edit.
   const control = fresh();
   addEntry(control, 'control row');
   arrange(control, 'state', 'active');
@@ -360,7 +360,9 @@ test('nomic re-made after its purge: a legacy target refills while the active 8B
   expect(provCount(control, lead)).toBe(1);
   control.exec("UPDATE state_entries SET embedding_status='failed'");
   control.exec("UPDATE state_entries SET embedding_status='pending'");
-  expect(provCount(control, lead)).toBe(0);
+  expect(provCount(control, lead)).toBe(1); // state nomic re-queues no longer need trigger suppression
+  control.exec("UPDATE state_entries SET content=content||' changed'");
+  expect(provCount(control, lead)).toBe(0); // actual text changes still invalidate
   // The nomic drains fill the re-made family; with nomic's calibration registered it is checked and committed.
   const nomic = await fillNomic(db);
   registerNomicCalibration(nomicSpace());

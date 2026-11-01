@@ -189,9 +189,9 @@ function dropFamily(db: Database, family: ConsumerFamily): void {
 }
 
 /** A re-made nomic family starts with every source row pending (and a backup copy whose nomic state vectors were
- * stripped marks its state rows pending). The per-space families' pending triggers would read that bulk status reset as
- * a text change and discard their current vectors, so they are suppressed for this one statement; DDL in a write
- * transaction is atomic, so no other connection sees them missing. Call inside a write transaction. */
+ * stripped marks its state rows pending). Sessions' per-space pending trigger would read that bulk reset as a text
+ * change, so it is suppressed for this one statement (state/files have no pending trigger). DDL in a write transaction
+ * is atomic, so no other connection sees triggers missing. Call inside a write transaction. */
 export function markLegacySourcesPending(db: Database, consumer: VectorConsumer): void {
   const sets = spaceFamilySets().filter(set => set.consumer === consumer && tableExists(db, set.lead));
   for (const set of sets) db.exec(`DROP TRIGGER IF EXISTS vp_${set.lead}_status`);
