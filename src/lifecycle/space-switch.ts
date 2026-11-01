@@ -21,12 +21,13 @@
  */
 import type { Database, SQLQueryBindings } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
-import { ENTRY_TYPES } from '../types.js';
+import { ENTRY_TYPES, type EmbeddingProvider } from '../types.js';
 import { samsDebug } from '../core/debug.js';
 import { recordVectorSpaceChange, type VectorSpaceChangeAction, type VectorSpaceChangeCause } from '../core/embedding-operational-log.js';
 import { REQUIRED_FILE_LAYOUT_VERSION } from '../core/file-layout-schema.js';
 import { createLegacyVecTable, INDEX_TABLES_RECREATED_KEY } from '../core/schema.js';
 import { embedDrainBatch } from '../embedding/drain-batch.js';
+import { spaceServableHere } from '../embedding/space-query.js';
 import { gpuSpaceSelectionMatches, type EmbeddingSpaceSelection } from '../embedding/space-selection.js';
 import { calibrationForSpace } from '../embedding/space-calibration.js';
 import {
@@ -74,9 +75,16 @@ export interface SpaceSwitchEnvironment {
   readonly vecLoaded: boolean;
   readonly now?: () => Date;
 }
-/** Until stream A supplies servability: nomic's legacy space can be re-made (its drains exist); no per-space family is
+/** Without stream A's broker context: nomic's legacy space can be re-made (its drains exist); no per-space family is
  * servable, so no fill starts toward one. */
 export function defaultCanServe(space: string): boolean { return LEGACY_NOMIC_LABELS.includes(space) || isLegacyNomicSpaceId(space); }
+/** Production servability for reconciliation (asked only before creating a target): nomic's legacy labels as before;
+ * any other space through stream A's spaceServableHere on this database's provider, which composes and starts nothing.
+ * A setup or capacity refusal becomes known only after this computer's first 8B start reports it (stream A, ISC 14068).
+ * No provider (no broker composition) leaves defaultCanServe's answer. */
+export function canServeHere(base: EmbeddingProvider | null): (space: string) => boolean {
+  return space => defaultCanServe(space) || (base !== null && spaceServableHere(base, space).servable);
+}
 function isLegacyNomicSpaceId(space: string): boolean {
   const label = space.split('@')[0] ?? '';
   return space.includes('@') && LEGACY_NOMIC_LABELS.includes(label);
@@ -443,7 +451,7 @@ export function commitSwitch(db: Database, consumer: VectorConsumer, checked: { 
       active_table=target_table, active_space=?, active_since=?, target_table=NULL, target_space=NULL, parked_at=NULL,
       catching_up_since=NULL, generation=generation+1, check_result='pass', checked_at=datetime('now') WHERE consumer=?`)
       .run(now, target.legacy ? null : target.set!.space.spaceId, now, consumer);
-    log(db, consumer, 'switched', 'selection', from, to);
+    log(db, consumer, 'switched', row.pinned_space ? 'pin' : 'selection', from, to); // the wanted space came from the pin or the computer
     return { from, to };
   }).immediate();
   if (!outcome) return 'stale';
