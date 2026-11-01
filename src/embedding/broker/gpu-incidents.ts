@@ -9,6 +9,31 @@ export const GPU_INCIDENT_FILE = 'gpu-incidents.jsonl';
 export const GPU_INCIDENT_CAUSES = ['gpu_out_of_memory', 'device_removed', 'device_hung',
   'driver_timeout', 'adapter_unavailable', 'other_gpu_runtime', 'none'] as const;
 export type GpuIncidentCause = typeof GPU_INCIDENT_CAUSES[number];
+/** CP-stm-108 C19: incidents are binding-typed; the engine binding joins CP-106's. */
+export const GPU_INCIDENT_BINDINGS = ['webgpu/fp16', 'llamacpp-cuda/q8_0'] as const;
+export type GpuIncidentBinding = typeof GPU_INCIDENT_BINDINGS[number];
+/** CP-stm-108 2.2.5: the engine worker's closed failure line, `worker: llama_failure=<kind> cause=<cause>`. */
+export const LLAMA_FAILURE_KINDS = ['model_setup_refused', 'insufficient_gpu_memory', 'gpu_incident', 'port_unavailable'] as const;
+export type LlamaFailureKind = typeof LLAMA_FAILURE_KINDS[number];
+export const LLAMA_SETUP_CAUSES = ['platform', 'artifact', 'missing_flag', 'device', 'settings', 'offload', 'sentinel', 'tokenizer'] as const;
+export type LlamaSetupCause = typeof LLAMA_SETUP_CAUSES[number];
+export interface LlamaFailureFact {
+  readonly kind: LlamaFailureKind;
+  readonly cause: LlamaSetupCause | GpuIncidentCause;
+  /** Capacity refusals only: the device total and the need it was compared with, in MiB. */
+  readonly totalMiB: number | null;
+  readonly needMiB: number | null;
+}
+const LLAMA_FAILURE_LINE = /worker: llama_failure=([a-z_]+) cause=([a-z_]+)(?: total_mib=(\d{1,7}) need_mib=(\d{1,7}))?\n/;
+export function parseLlamaFailureLine(text: string): LlamaFailureFact | null {
+  const m = LLAMA_FAILURE_LINE.exec(text);
+  if (!m) return null;
+  const kind = m[1] as LlamaFailureKind, cause = m[2] as LlamaSetupCause | GpuIncidentCause;
+  if (!LLAMA_FAILURE_KINDS.includes(kind)) return null;
+  if (!(LLAMA_SETUP_CAUSES as readonly string[]).includes(cause) && !(GPU_INCIDENT_CAUSES as readonly string[]).includes(cause)) return null;
+  const capacity = kind === 'insufficient_gpu_memory' && m[3] !== undefined;
+  return { kind, cause, totalMiB: capacity ? Number(m[3]) : null, needMiB: capacity ? Number(m[4]) : null };
+}
 export type GpuIncidentPhase = 'loading' | 'warmup' | 'serving' | 'idle' | 'retiring';
 export type GpuIncidentExit = 'terminal_guard' | 'crash' | 'custody_deadline' | 'start_failed' | 'unverified';
 export type GpuIncidentStep = 'retried' | 'service_failed';
@@ -16,7 +41,7 @@ export type GpuInFlight = { readonly kind: 'query' | 'document' | 'document_batc
   readonly items: number; readonly longest: '0' | '1-512' | '513-1024' | '1025-2048' };
 export interface GpuWorkerFailureFacts {
   readonly workerGeneration: string | null;
-  readonly binding: 'webgpu/fp16';
+  readonly binding: GpuIncidentBinding;
   readonly phase: GpuIncidentPhase;
   readonly readyAtMs: number | null;
   readonly requestsServed: number;
@@ -30,7 +55,7 @@ export interface GpuIncident {
   readonly bootEpochMs: number;
   readonly workerGeneration: string | null;
   readonly generationsOpened: number;
-  readonly binding: 'webgpu/fp16';
+  readonly binding: GpuIncidentBinding;
   readonly phase: GpuIncidentPhase;
   readonly sinceReady: '<1m' | '1-15m' | '15-60m' | '>60m';
   readonly servedStable: boolean;
@@ -59,6 +84,7 @@ export class GpuStderrClassifier {
   private classified: GpuIncidentCause = 'none';
   private fatal: FatalClass = 'unknown';
   private phase: 'loading' | 'warmup' = 'loading';
+  private llama: LlamaFailureFact | null = null;
   feed(bytes: Uint8Array): void {
     for (let offset = 0; offset < bytes.length; offset += 1024) {
       const part = bytes.subarray(offset, offset + 1024);
@@ -76,12 +102,22 @@ export class GpuStderrClassifier {
         if (candidate !== 'unknown' && text.includes(`worker: fatal: ${candidate}`)) this.fatal = candidate;
       }
       if (text.includes('worker: gpu_phase=warmup')) this.phase = 'warmup';
+      // The engine worker consumes llama-server's own output and reports only this closed line,
+      // so its incident cause arrives here already classified (C19), never as server text.
+      if (this.llama === null) {
+        this.llama = parseLlamaFailureLine(text);
+        const cause = this.llama?.kind === 'gpu_incident' ? this.llama.cause : 'none';
+        if ((GPU_INCIDENT_CAUSES as readonly string[]).includes(cause) && cause !== 'none'
+          && (this.classified === 'none' || this.classified === 'other_gpu_runtime')) this.classified = cause as GpuIncidentCause;
+      }
       this.carry = window.slice(-GPU_INCIDENT_CLASSIFIER_CARRY_BYTES);
     }
   }
   snapshot(): { readonly cause: GpuIncidentCause; readonly fatalClass: FatalClass } {
     return { cause: this.classified, fatalClass: this.fatal };
   }
+  /** CP-stm-108: the engine worker's closed failure line, if one was seen. */
+  llamaFailure(): LlamaFailureFact | null { return this.llama; }
   get retainedBytes(): number { return this.carry.length; }
   startupPhase(): 'loading' | 'warmup' { return this.phase; }
 }
@@ -120,7 +156,7 @@ export function parseGpuIncident(value: unknown): GpuIncident | null {
     || !Number.isFinite(o.at) || o.at < 0 || !Number.isFinite(o.bootEpochMs) || o.bootEpochMs < 0
     || !Number.isSafeInteger(o.generationsOpened) || o.generationsOpened < 1
     || !(o.workerGeneration === null || /^[a-f0-9]{32}$/.test(o.workerGeneration))
-    || o.binding !== 'webgpu/fp16' || !['loading', 'warmup', 'serving', 'idle', 'retiring'].includes(o.phase)
+    || !GPU_INCIDENT_BINDINGS.includes(o.binding) || !['loading', 'warmup', 'serving', 'idle', 'retiring'].includes(o.phase)
     || !['<1m', '1-15m', '15-60m', '>60m'].includes(o.sinceReady) || typeof o.servedStable !== 'boolean'
     || !['0', '1-10', '11-100', '>100'].includes(o.requestsServed)
     || !['terminal_guard', 'crash', 'custody_deadline', 'start_failed', 'unverified'].includes(o.exitClass)
