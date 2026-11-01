@@ -63,6 +63,11 @@ export const QWEN3_8B_CALIBRATION: SpaceCalibration = Object.freeze({
   mergeCoherence: value(0.552, 'lower-tail supersession-pair distribution transfer; session 5 reviews', GCAL),
   mode2: Object.freeze({ novelty: value(0.823, 'distribution transfer only, uncalibrated', GCAL),
     semantic: value(0.192, 'distribution transfer only, uncalibrated', GCAL),
+    // activation is NOT APPLICABLE (annotation, CP-108 stream R for the owner): Mode 2's 0.45 (ACTIVATION_THRESHOLD) gates
+    // the combined score w_trigger x trigger + w_keyword x keyword + w_semantic x cosine + subject bonus (activation/
+    // scoring.ts scoreActivation, lines 161-193, and applyGates' threshold gate, line 250), not a cosine; a percentile
+    // transfer of 0.45 over lead cosines is a category mismatch, and in trigger mode (w_semantic 0) no space affects it.
+    // Novelty and semantic are cosines and stand as recorded. Mode 2 itself stays on nomic until finalisation (option b).
     activation: value(0.246, 'distribution transfer only, uncalibrated', GCAL), calibrated: false, defaultEnabled: false }),
   sentinels: QWEN3_8B_SENTINELS,
   sentinelProvenance: `PUBLIC synthetic reference packet SHA-256 ${LLAMA_SENTINEL_SOURCE}; frozen G-PAR helper e1c2f401e10f7ab58e9749568e157d3fd34f2176710ffe704104fb275b9ec80d; U1/4096, b11811 Q8_0; captured 2026-10-31`,
