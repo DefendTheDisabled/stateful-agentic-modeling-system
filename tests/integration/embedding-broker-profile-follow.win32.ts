@@ -56,6 +56,7 @@ import {
   MODEL_CLOSURE_FOR_BINDING,
   PROFILE_BINDINGS,
   buildComparedCore,
+  buildLlamaComparedCore,
   comparedCoresEqual,
   formatProfileBinding,
   isValidProviderDtype,
@@ -182,8 +183,8 @@ describe('CP106 — profile follow and same-class integrity', () => {
   });
 
   test('a profileVersion mismatch is refused, and is asked BEFORE anything else', () => {
-    const v3 = { ...Q8, profileVersion: '3' } as unknown as ComparedCore; // intentionally malformed peer
-    expect(profileFollowVerdict(Q8, v3)).toEqual({ status: 'refused', reason: 'profile_version' });
+    const v3 = buildLlamaComparedCore();
+    expect(profileFollowVerdict(FP16, v3)).toEqual({ status: 'refused', reason: 'profile_version' });
 
     // **Ordering discrimination.** This core violates `profile_version` AND `same_binding_core`
     // at once. Reporting the version is what says the check ran in the specified order — an
@@ -753,13 +754,16 @@ describe('CP-063 B5 (c) — refusals, driven through a real handshake', () => {
   });
 
   test('a profileVersion mismatch is refused, and for the right reason', async () => {
-    const rig = await makeFollowRig('version', { provider: 'cpu', initialProfile: Q8 });
-    rig.publish({ ...Q8, profileVersion: '3' } as unknown as ComparedCore); // deliberately malformed peer
+    const rig = await makeFollowRig('version', { provider: 'webgpu', initialProfile: FP16 });
+    // CP-stm-108 §2.2.4 validates the version-specific shape before profile follow. Relabelling ONNX
+    // as v3 now tests malformed health (CP-079's proof_failed path), not a profile-version refusal.
+    // Both real profiles are GPU-class, so mode_mismatch cannot hide the version gate either.
+    rig.publish(buildLlamaComparedCore());
 
     const seam = new AvailabilitySeam();
     const events = collect(seam);
     const diagnostics: ClientDiagnostic[] = [];
-    const { client } = makeTeedClient(rig.dir, seam, Q8, diagnostics);
+    const { client, tee } = makeTeedClient(rig.dir, seam, FP16, diagnostics);
 
     const vectors = await client.embed({
       kind: 'document', texts: ['payload'], serviceClass: 'foreground',
@@ -769,6 +773,7 @@ describe('CP-063 B5 (c) — refusals, driven through a real handshake', () => {
     expect(events.map((e) => e.reason)).toEqual(['refused_profile']);
     expect(client.lastProfileRefusal()).toBe('profile_version');
     expect(client.servedProfile()).toBeNull();
+    expect(tee.requests).toEqual([]);
     expect(diagnostics).toEqual([]);
 
     await client.close();
