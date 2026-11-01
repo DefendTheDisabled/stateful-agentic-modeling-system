@@ -8,14 +8,14 @@ import type { EmbeddingProvider } from '../types.js';
 import { ENTRY_TYPES } from '../types.js';
 import {
   canStoreInto, familyIntegrityGate, familyRebuildPending, labelFor, meaningUsable, QWEN3_8B_ATTRIBUTION, QWEN3_8B_SPACE, VECTOR_REASON_PHRASES,
-  vectorProvenanceAvailable, vectorFamilyPopulation, vectorTableChecking, type VectorSpace,
+  vectorProvenanceAvailable, vectorFamilyPopulation, vectorTableChecking, type MeaningSkipReason, type VectorSpace,
 } from '../embedding/vector-space.js';
 import { familiesInDatabase, vectorFamilies, vectorFamilySourcesPresent, vectorFamilyStatusCounts } from '../embedding/vector-family.js';
 import { getEmbeddingRecovery } from '../lifecycle/embedding-recovery.js';
 import { unembeddableCounts } from '../embedding/unembeddable.js';
 import { vectorCurrencyJobWork, VECTOR_JOB_CHECKPOINT_PREFIX, VECTOR_JOB_CHECK_SPACE } from '../lifecycle/vector-currency.js';
 import {
-  CONSUMER_NAMES, catchingUpText, checkFailedText, insufficientGpuMemoryText, listWords, localOffsetTime, modelName,
+  CONSUMER_NAMES, catchingUpText, checkFailedText, computerWideAction, insufficientGpuMemoryText, listWords, localOffsetTime, modelName,
   modelSetupRefusedText, providerRecoveryView, providerVectorSpace, retryingRowsText, rowNoun, spaceUnavailableText,
   unembeddableText, withheldText, type ConsumerName, type UnavailableHere, type WithheldCause,
 } from '../embedding/visibility.js';
@@ -23,16 +23,16 @@ import { readGpuIncidents, summarizeGpuIncidents } from '../embedding/broker/gpu
 import { loadGpuRecoverySnapshot } from '../embedding/broker/failure-record.js';
 import { getEmbeddingAvailability } from '../core/embedding-health.js';
 import { INDEX_TABLES_RECREATED_KEY } from '../core/schema.js';
-import { bindingCostFor } from '../embedding/binding-cost.js';
+import { bindingCostFor, type BindingCost } from '../embedding/binding-cost.js';
 import type { EmbeddingSpaceSelection } from '../embedding/space-selection.js';
 import {
-  consumerFamilies, LEGACY_CONSUMER_TABLES, PIECE_THRESHOLD_UNITS, PIECES_CHUNKER_VERSION, readVectorConsumer, space8, spaceFamilySetForTable, VECTOR_CONSUMERS,
+  consumerFamilies, currentPredicateSql, LEGACY_CONSUMER_TABLES, readVectorConsumer, space8, spaceFamilySetForTable, VECTOR_CONSUMERS,
   vectorConsumersAvailable, type VectorConsumer,
 } from '../embedding/space-families.js';
 import { spaceHealth } from '../embedding/space-health.js';
 import { spaceServableHere } from '../embedding/space-query.js';
 import {
-  CHECK_SAMPLE_COSINE, CHECK_UNEMBEDDABLE_MAX, CHECK_UNEMBEDDABLE_SHARE, spaceSwitchStatus,
+  CHECK_SAMPLE_COSINE, CHECK_UNEMBEDDABLE_MAX, CHECK_UNEMBEDDABLE_SHARE, familyCounted, familyUnembeddable, spaceSwitchStatus,
   type ConsumerSwitchStatus, type FamilyCounts, type FamilyStatusData,
 } from '../lifecycle/space-switch.js';
 import { fileSourceState } from '../files/source-state.js';
@@ -112,9 +112,11 @@ function vectorStatusSnapshot(db: Database, provider: EmbeddingProvider | null, 
   // families feed pending and audit (retained rows are rollback copies; target rows are fill progress, not backlog).
   // At rest every family is active and nothing below differs from CP-106's per-table report.
   const atRest = vectorSpacesAtRest(reader, { ...spaces, provider });
-  const switched = atRest ? null : spaceSwitchStatus(reader, spaceEnvironment({ ...spaces, provider }));
+  // 'progress' counts (C-b): a target always, the active family only while it catches up, a retained family never, so
+  // a switched project's steady-state status scans no family; `space status` counts every family.
+  const switched = atRest ? null : spaceSwitchStatus(reader, spaceEnvironment({ ...spaces, provider }), { counts: 'progress' });
   const roles = switched ? familyRoles(switched) : null;
-  const roleOf = (table: string): FamilyStatusData['role'] | 'unused' => roles ? roles.get(table)?.role ?? 'unused' : 'active';
+  const roleOf = (table: string): FamilyStatusData['role'] | 'unused' => roles ? roles.get(table)?.data.role ?? 'unused' : 'active';
   let parked: Record<string, unknown> = {};
   try {
     const value: unknown = JSON.parse(meta.get('embedding_drains_parked') ?? '{}');
@@ -143,23 +145,43 @@ function vectorStatusSnapshot(db: Database, provider: EmbeddingProvider | null, 
       const declaration = once<{ space_id: string | null; label: string | null; dimensions: number | null; legacy_label: string | null }>(db, `
         SELECT t.space_id,s.label,s.dimensions,t.legacy_label FROM vector_table_spaces t
         LEFT JOIN vector_spaces s ON s.space_id=t.space_id WHERE t.vec_table=?`, family);
+      const isChecking = meta.get(`vector_checking:${family}`) === 'true';
+      const storing = mode ? canStoreInto(reader, family, mode) : null;
+      if (own) {
+        // CP-stm-108 C-a: a per-space family reuses the switch status's counts and is judged by its integrity gate and
+        // declaration; it is not re-scanned here. Uncounted ('progress', C-b) is not unreadable: `space status` counts it.
+        const entry = roles?.get(family) ?? null;
+        const counts = entry?.data.counts ?? null;
+        const counted = !!entry && familyCounted(entry.data.role, entry.status.catchingUpSince, 'progress');
+        const gate = familyGate(reader, family, own, declaration);
+        if (role === 'active') { pending += counts?.pending ?? 0; checking ||= isChecking; }
+        tables[label] = { family, role, active_space: declaration?.space_id ? { id: declaration.space_id,
+          label: declaration.label, dimensions: declaration.dimensions } : null, legacy_label: declaration?.legacy_label ?? null,
+          coverage: counts ? { current: counts.current, complete: counts.complete, pending: counts.pending } : counted ? 'unknown' : 'not_counted',
+          unembeddable_rows: entry ? unembeddableOf(reader, entry.status.consumer, entry.data) : 'unknown',
+          parked: typeof parked[label] === 'number' ? parked[label] : 'unknown', checking: isChecking,
+          can_store: storing?.allowed ?? 'unknown', can_compare: gate.usable,
+          ...(gate.reason ? { reason: gate.reason } : !storing?.allowed && storing ? { reason: storing.reason } : {}),
+          verdicts: all<{ cohort: string; verdict: string }>(db, `SELECT legacy_space_id AS cohort,verdict FROM vector_legacy_verdicts
+            WHERE vec_table=? AND space_id=? ORDER BY legacy_space_id`, family, own.spaceId),
+          ...(counted ? {} : { observation: 'Coverage is counted here for a target, and for the active family while it catches up; `space status` counts every family.' }) };
+        if (role !== 'active') continue;
+        if (isChecking) anomalies.push(`${label} provenance triggers were reinstalled; meaning resumes after the currency check (no action needed)`);
+        if (gate.reason === 'model_files_differ') anomalies.push(`${label}: meaning search ${VECTOR_REASON_PHRASES.model_files_differ}`);
+        continue;
+      }
+      // Nomic's legacy families: CP-106's per-table report, unchanged.
       const population = vectorFamilyPopulation(reader, family, judge, mode ?? undefined);
-      // State drain claims only current active types. Other families define their own semantic statuses. A per-space
-      // family's counts come from the switch status already read (no second scan); its status is provenance-derived.
-      const switchCounts = own ? roles?.get(family)?.counts ?? null : null;
-      const statuses = own ? switchCounts && { complete: switchCounts.complete, pending: switchCounts.pending, unembeddable: switchCounts.unembeddable }
-        : family === 'vec_state_entries' ? Object.fromEntries(all<{ embedding_status: string; n: number }>(db, `
+      // State drain claims only current active types. Other families define their own semantic statuses.
+      const statuses = family === 'vec_state_entries' ? Object.fromEntries(all<{ embedding_status: string; n: number }>(db, `
         SELECT embedding_status,count(*) AS n FROM state_entries WHERE invalid_at IS NULL AND type IN (${activeTypes})
         GROUP BY embedding_status`).map(row => [row.embedding_status, row.n])) : vectorFamilyStatusCounts(reader, family);
       if (role === 'active') pending += statuses?.pending ?? 0;
-      // Produced provenance is what makes a per-space row complete, so it cannot lack provenance: not counted.
-      const completeWithoutProvenance = own ? null : count(db, `SELECT count(*) AS n FROM (${descriptor.sourceRowidsSql}) s
+      const completeWithoutProvenance = count(db, `SELECT count(*) AS n FROM (${descriptor.sourceRowidsSql}) s
         LEFT JOIN vector_provenance p ON p.vec_table=? AND p.vec_rowid=s.rowid WHERE s.status='complete' AND p.pid IS NULL`, family);
-      if (role === 'active') withoutProvenance += completeWithoutProvenance ?? 0;
-      const isChecking = meta.get(`vector_checking:${family}`) === 'true';
+      if (role === 'active') withoutProvenance += completeWithoutProvenance;
       if (role === 'active') checking ||= isChecking;
       const usable = judge ? meaningUsable(reader, family, judge) : null;
-      const storing = mode ? canStoreInto(reader, family, mode) : null;
       const verdicts = judge ? all<{ cohort: string; verdict: string }>(db, `
         SELECT legacy_space_id AS cohort,verdict FROM vector_legacy_verdicts WHERE vec_table=? AND space_id=?
         ORDER BY legacy_space_id`, family, judge.spaceId) : 'not_yet_observed';
@@ -169,18 +191,19 @@ function vectorStatusSnapshot(db: Database, provider: EmbeddingProvider | null, 
         produced_vectors: population?.produced ?? 'unknown',
         eligible_vectors: !judge ? 'not_yet_observed' : !population ? 'unknown' : usable?.usable ? population.eligible : 0,
         ineligible_vectors: !judge ? 'not_yet_observed' : !population ? 'unknown' : usable?.usable ? population.ineligible : population.total,
-        ...(completeWithoutProvenance === null ? {} : { complete_without_provenance: completeWithoutProvenance }),
+        complete_without_provenance: completeWithoutProvenance,
         by_embedding_status: statuses ?? 'unknown',
-        // CP-stm-111 v0.5.1: of the `failed` rows, those refused before inference; found by words only. A per-space
-        // family's refusals are its unembeddable count above.
-        ...(own ? {} : { unembeddable: unembeddableCounts(db, family) }),
+        // CP-stm-111 v0.5.1: of the `failed` rows, those refused before inference; found by words only.
+        unembeddable: unembeddableCounts(db, family),
         parked: typeof parked[label] === 'number' ? parked[label] : 'unknown', checking: isChecking,
         can_store: storing?.allowed ?? 'unknown', can_compare: usable?.usable ?? 'not_yet_observed',
         ...(usable?.reason ? { reason: usable.reason } : !storing?.allowed && storing ? { reason: storing.reason } : {}),
         verdicts };
       if (role !== 'active') continue; // a retained or target family's condition does not affect this project's searches
       if (isChecking) anomalies.push(`${label} provenance triggers were reinstalled; meaning resumes after the currency check (no action needed)`);
-      if (usable?.reason === 'model_files_differ') anomalies.push(`${label}: meaning search ${VECTOR_REASON_PHRASES.model_files_differ}`);
+      // CP-106's anomaly text, kept so an unswitched project's status stays byte-identical (G-REGRESS); a per-space family's
+      // anomaly above uses C18's phrase. Aligning this one is an owner decision, not made here.
+      if (usable?.reason === 'model_files_differ') anomalies.push(`${label}: this computer's model files differ from this project's vector space (stays off until re-made; not provided by this build)`);
       if (usable?.reason === 'legacy_refused') anomalies.push(`${label}: older vectors searched by words until re-made`);
     } catch {
       tables[label] = { family, state: 'unknown', observation: 'Vector/source data unreadable; counts and eligibility are unknown, not zero.' };
@@ -304,32 +327,33 @@ export function gpuIncidentDiagnosisPath(): string {
   return fileURLToPath(new URL('../../docs/gpu-incident-diagnosis.md', import.meta.url));
 }
 /** Status-only form may carry recorded incident times; search uses a separate time-free action.
- * CP-stm-108 2.14: with a model named (a second model is in play here), the text names it and resolves the procedure's
- * path at run time; `other` (the other embedding service on this computer) adds the discriminator and the model-change
- * items of the harm guard; `othersNote` replaces the other agents' words-only note when the project's searches use another
- * family meanwhile. With no model named (nomic only, at rest), the text is CP-106's, byte for byte. */
+ * CP-stm-108 2.14, in every form: the procedure's path resolved at run time and 2.14's harm guard (for an unswitched
+ * project this is the one deliberate change to its status, and it shows only under a GPU incident). With a model named (a
+ * second model is in play here) the text names it and, the incident being computer-wide, wraps the lead agent's
+ * instruction in computerWideAction; `other` (the other embedding service on this computer) adds the discriminator and the
+ * rollback item of the harm guard; `othersNote` replaces the other agents' words-only note when the project's searches use
+ * another family meanwhile. With no model named (nomic only, at rest), the lead agent's instruction is CP-106's. */
 export function gpuStatusSetupAction(gpu: Record<string, unknown>,
   models: { readonly model?: string; readonly other?: string; readonly othersNote?: string } = {}): string {
-  if (models.model === undefined) return atRestSetupAction(gpu);
   const { model, other } = models;
-  const harm = listWords(['stop broker processes', 'change SAMS configuration', 'switch to CPU-only',
-    ...(other ? ['set `embedding_gpu_space`'] : []), 'disable the broker', ...(other ? ['roll a project back'] : [])], 'or');
-  return `The ${model} embedding service has failed ${gpu.consecutive_failures ?? 'an unknown number of'} times since ${gpu.since ?? 'the recorded incident'}; `
+  const start = `${gpu.since ?? 'see incident log'}`;
+  const find = 'find the cause read-only: compare the failure times listed here with the Windows System log, following '
+    + `${gpuIncidentDiagnosisPath()}, then tell the user the likely cause once`;
+  const lead = model === undefined
+    ? `Lead agent: first search SAMS for an observation of this incident (start time ${start}); if one exists, it has been `
+      + `reported, so add only a changed cause. Otherwise ${find} and have state-manager record the observation.`
+    : computerWideAction(find, `this incident on this computer (start time ${start})`);
+  const harm = listWords(['stop broker processes', 'change SAMS configuration', 'switch to CPU-only', 'set `embedding_gpu_space`',
+    'disable the broker', ...(other ? ['roll a project back'] : [])], 'or');
+  return `${model === undefined ? 'GPU embedding' : `The ${model} embedding service`} has failed `
+    + `${gpu.consecutive_failures ?? 'an unknown number of'} times since ${gpu.since ?? 'the recorded incident'}; `
     + `last cause: ${gpu.last_failure_cause ?? 'not retained'}. SAMS keeps retrying every 10 minutes while work waits, and at once after a reboot; `
-    + `nothing is lost meanwhile. Lead agent: first search SAMS for an observation of this incident (start time ${gpu.since ?? 'see incident log'}); `
-    + 'if one exists, it has been reported, so add only a changed cause. Otherwise find the cause read-only: compare the failure times listed '
-    + `here with the Windows System log, following ${gpuIncidentDiagnosisPath()}, then tell the user the likely cause once and have `
-    + 'state-manager record the observation.'
+    + `nothing is lost meanwhile. ${lead}`
     + (other ? ` If the other embedding service on this computer (${other}) is serving (its line in embedding_service.models), the GPU `
       + "and driver are probably not the cause; start from this service's last cause." : '')
     + ` A reboot or driver change is the user's to do. Other agents: ${models.othersNote ?? 'continue, and note words-only search in your reports'}. `
     + `Do not ${harm} to work around an outage: it recovers by itself, and each of these is the user's decision. CPU-only mode is not `
     + 'a remedy for a failing GPU: it puts this computer in a different vector space, so this project\'s GPU-made vectors cannot be used here.';
-}
-
-/** CP-106's setup action, unchanged: an unswitched project's status stays byte-identical (CP-stm-108 G-REGRESS). */
-function atRestSetupAction(gpu: Record<string, unknown>): string {
-  return `GPU embedding has failed ${gpu.consecutive_failures ?? 'an unknown number of'} times since ${gpu.since ?? 'the recorded incident'}; last cause: ${gpu.last_failure_cause ?? 'not retained'}. SAMS keeps retrying every 10 minutes while work waits, and at once after a reboot; nothing is lost meanwhile. Lead agent: first search SAMS for an observation of this incident (start time ${gpu.since ?? 'see incident log'}); if one exists, it has been reported, so add only a changed cause. Otherwise find the cause read-only: compare the failure times listed here with the Windows System log, following sams/docs/gpu-incident-diagnosis.md, then tell the user the likely cause once and have state-manager record the observation. A reboot or driver change is the user's to do. Other agents: continue, and note words-only search in your reports. Do not stop broker processes or change SAMS configuration. CPU-only mode is not a remedy for a failing GPU: entries with GPU-space vectors are searched by words only in CPU-only mode.`;
 }
 
 // ─── CP-stm-108 C17: per-consumer families and per-model services ─────────────
@@ -374,15 +398,30 @@ export function legacyFamilyRole(db: Database, consumer: VectorConsumer): 'activ
 function spaceEnvironment(ctx: SpaceStatusContext) {
   return ctx.selection ? { selection: ctx.selection, mode: modeOf(ctx) } : undefined;
 }
-function familyRoles(statuses: readonly ConsumerSwitchStatus[]): Map<string, FamilyStatusData> {
-  const roles = new Map<string, FamilyStatusData>();
-  for (const status of statuses) for (const family of [status.active, status.target, status.retained]) {
-    if (!family) continue;
-    roles.set(family.table, family);
-    const pieces = spaceFamilySetForTable(family.table)?.pieces;
-    if (pieces) roles.set(pieces, family);
+function familyRoles(statuses: readonly ConsumerSwitchStatus[]): Map<string, { readonly data: FamilyStatusData; readonly status: ConsumerSwitchStatus }> {
+  const roles = new Map<string, { data: FamilyStatusData; status: ConsumerSwitchStatus }>();
+  for (const status of statuses) for (const data of [status.active, status.target, status.retained]) {
+    if (!data) continue;
+    roles.set(data.table, { data, status });
+    const pieces = spaceFamilySetForTable(data.table)?.pieces;
+    if (pieces) roles.set(pieces, { data, status });
   }
   return roles;
+}
+/** A per-space family's refusals: from its counts where status counted it, else from the work table alone (cheap). */
+function unembeddableOf(db: Database, consumer: VectorConsumer, data: FamilyStatusData): number {
+  return data.counts?.unembeddable ?? familyUnembeddable(db, consumer, { legacy: data.legacy, set: spaceFamilySetForTable(data.table) });
+}
+/** C-a: a per-space family's comparability from its integrity gate and declaration (meaningUsable's checks without its
+ * population count; the consumer lines report coverage). */
+function familyGate(db: Database, table: string, own: VectorSpace,
+  declaration: { space_id: string | null; label: string | null; legacy_label: string | null } | null): { usable: boolean; reason?: MeaningSkipReason } {
+  if (familyIntegrityGate(db, table)) return { usable: false, reason: 'checking' };
+  if (declaration?.space_id && declaration.space_id !== own.spaceId) {
+    return { usable: false, reason: declaration.label === own.label ? 'model_files_differ' : 'space_mismatch' };
+  }
+  if (!declaration?.space_id && declaration?.legacy_label && declaration.legacy_label !== own.label) return { usable: false, reason: 'space_mismatch' };
+  return { usable: true };
 }
 
 const sqlTime = (at: string) => localOffsetTime(/(?:Z|[+-]\d\d:\d\d)$/.test(at) ? at : `${at.replace(' ', 'T')}Z`);
@@ -464,11 +503,13 @@ function rowLabels(db: Database, consumer: VectorConsumer, rowids: readonly numb
   return out;
 }
 const LISTED_ROWS = 20;
-function unembeddableRows(db: Database, family: FamilyStatusData): { ids: number[]; limit?: number } {
+function unembeddableRows(db: Database, consumer: VectorConsumer, family: FamilyStatusData): { ids: number[]; limit?: number } {
   const set = spaceFamilySetForTable(family.table);
   if (!set) return { ids: [] };
-  const rows = all<{ rowid: number; reason: string | null }>(db, `SELECT DISTINCT vec_rowid AS rowid, reason FROM vector_family_work
-    WHERE vec_table IN (?,?) AND state='unembeddable' ORDER BY vec_rowid LIMIT ${LISTED_ROWS}`, set.lead, set.pieces ?? set.lead);
+  // The rows familyUnembeddable counts: marks on rows in the consumer's population.
+  const rows = all<{ rowid: number; reason: string | null }>(db, `SELECT w.vec_rowid AS rowid, max(w.reason) AS reason FROM vector_family_work w
+    WHERE w.vec_table IN (?,?) AND w.state='unembeddable' AND ${currentPredicateSql(consumer, 'w.vec_rowid')}
+    GROUP BY w.vec_rowid ORDER BY w.vec_rowid LIMIT ${LISTED_ROWS}`, set.lead, set.pieces ?? set.lead);
   let limit: number | undefined;
   for (const row of rows) {
     try { const parsed = JSON.parse(row.reason ?? 'null'); if (Number.isSafeInteger(parsed?.limit)) limit = parsed.limit; } catch { /* reason unreadable */ }
@@ -497,32 +538,30 @@ function checkCause(result: string, consumer: ConsumerName, model: string): stri
  * CP 2.5.3's remaining work, counted in TEXTS (each embedding input), not rows: a long state row's piece set is
  * ceil(units / 2048) texts (the balanced chunker's starting k, which it keeps unless no cut fits a window; 1,200 of 1,200
  * synthetic rows agreed, evidence/cp108/impl/status). Stream F measured that a row-based estimate missed by -60% at
- * half-way and a text-based one by -4.4%. Time comes only from a measured rate (a non-provisional binding cost); without
- * one the text says so rather than guess. One read of pending long rows' lengths, only while a target has pieces to make.
+ * half-way and a text-based one by -4.4%. The piece texts are familyCounts' piecesPendingTexts (its long-row loop; no
+ * second read). Time comes only from the binding's measured fill rate (BindingCost.fillRate; never perItemMs, which is the
+ * worst-input cost batch deadlines are built from); without one the text says so rather than guess.
  */
 const figure = (n: number) => n.toLocaleString('en-US');
-function remainingWork(db: Database, s: ConsumerSwitchStatus, family: FamilyStatusData, counts: FamilyCounts, ctx: SpaceStatusContext): string {
-  const set = spaceFamilySetForTable(family.table);
-  let pieceTexts = 0;
-  if (s.consumer === 'state' && set?.pieces && counts.piecesPending > 0) {
-    const havePieces = !!once<{ name: string }>(db, "SELECT name FROM sqlite_master WHERE type='table' AND name=?", set.pieces);
-    pieceTexts = once<{ n: number }>(db, `SELECT coalesce(sum((length(s.content) + ${PIECE_THRESHOLD_UNITS - 1}) / ${PIECE_THRESHOLD_UNITS}),0) AS n
-      FROM state_entries s ${havePieces ? `LEFT JOIN ${set.pieces} x ON x.entry_id=s.id` : ''}
-      WHERE s.type IN (${activeTypes}) AND length(CAST(s.content AS BLOB)) > ${PIECE_THRESHOLD_UNITS} AND length(s.content) > ${PIECE_THRESHOLD_UNITS}
-        ${havePieces ? `AND (x.entry_id IS NULL OR x.chunker_version IS NOT ${PIECES_CHUNKER_VERSION} OR x.space_id IS NOT ?)` : ''}
-        AND NOT EXISTS (SELECT 1 FROM vector_family_work w WHERE w.vec_table='${set.pieces}' AND w.vec_rowid=s.id AND w.state='unembeddable')`,
-      ...(havePieces ? [set.space.spaceId] : []))?.n ?? 0;
-  }
+/** Stream A's measured fill rate for a binding (BindingCost.fillRate, ISC 14185), or null where none has been measured. */
+export function fillRateFor(binding: string): NonNullable<BindingCost['fillRate']> | null {
+  const rate = bindingCostFor(binding)?.fillRate ?? null;
+  return rate && Number.isFinite(rate.msPerText) && rate.msPerText > 0 ? rate : null;
+}
+function remainingWork(family: FamilyStatusData, counts: FamilyCounts, ctx: SpaceStatusContext): string {
+  const pieceTexts = counts.piecesPendingTexts;
   const texts = counts.pending - counts.piecesPending + pieceTexts;
   const textsLeft = `${figure(texts)} ${texts === 1 ? 'text' : 'texts'} left to embed${pieceTexts ? ` (${figure(pieceTexts)} of them pieces of long entries)` : ''}`;
-  const cost = bindingCostFor(bindingOf(family, ctx));
+  const rate = fillRateFor(bindingOf(family, ctx));
   const model = modelName(family.spaceId);
-  if (!cost || cost.provisional) {
-    return `${textsLeft}; no time is estimated, because no embedding rate has been measured for the ${model} model yet; filled only while a window on this project is open`;
+  if (!rate) {
+    return `${textsLeft}; no time is estimated, because no fill rate has been measured for the ${model} model yet; it fills only while a window on this project is open`;
   }
-  const hours = texts * cost.perItemMs / 3_600_000;
+  const hours = texts * rate.msPerText / 3_600_000;
   const time = hours < 0.1 ? 'under 6 minutes' : `about ${hours < 10 ? hours.toFixed(1) : Math.round(hours)} hours`;
-  return `${textsLeft}, ${time} of embedding at the ${model} model's measured ${figure(cost.perItemMs)} ms per text, done only while a window on this project is open`;
+  // The rate was measured on one computer (fillRate's provenance); the text says so rather than imply it is this one's.
+  return `${textsLeft}: ${time}, counting only time a window on this project is open (at the ${model} model's fill rate measured `
+    + `on one computer, ${figure(rate.msPerText)} ms per text)`;
 }
 /** The binding whose cost record times a family's texts: its space's label (nomic by this computer's mode when unrecorded). */
 function bindingOf(family: FamilyStatusData, ctx: SpaceStatusContext): string {
@@ -576,11 +615,12 @@ function renderConsumers(db: Database, ctx: SpaceStatusContext, statuses: readon
       if (leads > 0) lines.push(catchingUpText(name, leads, counts.current, activeModel));
       if (counts.piecesPending > 0) lines.push(`${counts.piecesPending} long ${rowNoun(name, counts.piecesPending)} still lack their whole-entry pieces in the ${activeModel} model; they are made automatically, no action needed.`);
     }
-    // 3. Rows the active family cannot embed, and rows that keep failing (S2).
-    if (!active.legacy && counts && counts.unembeddable > 0) {
-      const listed = unembeddableRows(db, active), labels = rowLabels(db, s.consumer, listed.ids);
-      lines.push(unembeddableText(name, activeModel, counts.unembeddable, listed.ids.map(id => labels.get(id)!), listed.limit));
-      anomalies.push(`${name}: ${counts.unembeddable} ${rowNoun(name, counts.unembeddable)} cannot be embedded by ${activeModel}; found by words only`);
+    // 3. Rows the active family cannot embed (counted or not, from the work table), and rows that keep failing (S2).
+    const refused = active.legacy ? 0 : unembeddableOf(db, s.consumer, active);
+    if (refused > 0) {
+      const listed = unembeddableRows(db, s.consumer, active), labels = rowLabels(db, s.consumer, listed.ids);
+      lines.push(unembeddableText(name, activeModel, refused, listed.ids.map(id => labels.get(id)!), listed.limit));
+      anomalies.push(`${name}: ${refused} ${rowNoun(name, refused)} cannot be embedded by ${activeModel}; found by words only`);
     }
     // 4. The target being filled, or parked.
     if (s.target) lines.push(...targetLines(db, s, ctx, anomalies));
@@ -650,7 +690,8 @@ function withheldCause(db: Database, family: FamilyStatusData): { cause: Withhel
 function targetLines(db: Database, s: ConsumerSwitchStatus, ctx: SpaceStatusContext, anomalies: string[]): string[] {
   const t = s.target!, name = CONSUMER_NAMES[s.consumer], model = modelName(t.spaceId), c = t.counts;
   const lines: string[] = [];
-  const pieces = c && (c.piecesComplete + c.piecesPending) > 0 ? ` (and ${c.piecesComplete} of ${c.piecesComplete + c.piecesPending} long entries' pieces)` : '';
+  const longRows = c ? c.piecesComplete + c.piecesPending : 0;
+  const pieces = longRows > 0 ? ` (and ${c!.piecesComplete} of ${longRows} long ${longRows === 1 ? "entry's" : "entries'"} pieces)` : '';
   const progress = c ? `${c.complete} of ${c.current} ${rowNoun(name, c.current)} made${pieces}${c.unembeddable ? `; ${c.unembeddable} cannot be embedded (searched by words)` : ''}`
     : 'progress unreadable here';
   if (t.parked) {
@@ -664,7 +705,7 @@ function targetLines(db: Database, s: ConsumerSwitchStatus, ctx: SpaceStatusCont
     const ready = source.schema_available && source.state === 'ready' && source.layout_version === REQUIRED_FILE_LAYOUT_VERSION && source.exception_bound_ok;
     phase = ready ? 'filling' : `waiting for the file layout to be re-cut (CP-111: ${source.state}${source.exception_bound_ok ? '' : ', more failed files than its bound'})`;
   } else phase = c && c.pending === 0 ? 'filled; its pre-switch check runs next' : 'filling';
-  const left = c && c.pending > 0 ? `; ${remainingWork(db, s, t, c, ctx)}` : '';
+  const left = c && c.pending > 0 ? `; ${remainingWork(t, c, ctx)}` : '';
   const check = s.lastCheck;
   const checkText = !check ? 'not yet' : check.result === 'pass' ? 'passed'
     : check.result.startsWith('fail:') ? `failed (${checkCause(check.result, name, model)})`

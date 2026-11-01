@@ -83,21 +83,35 @@ test('model names: a full ID or label reduces to its model; a legacy family with
   expect(modelName(null)).toBe('nomic');
 });
 
-test('GPU setup action: CP-106 text at rest; named model and absolute path once a model is named; discriminator only with another', () => {
+test('GPU setup action: absolute path and 2.14 harm guard in every form; at rest CP-106 opening and instruction; named forms wrapped, discriminator only with another', () => {
   const gpu = { consecutive_failures: 4, since: '2026-11-01T09:00:00-05:00', last_failure_cause: 'device_lost' };
   const path = gpuIncidentDiagnosisPath();
   expect(isAbsolute(path) && existsSync(path)).toBe(true);
-  // At rest (no model named): CP-106's text, so an unswitched project's status is byte-identical (G-REGRESS proves it whole).
+  const guard = 'Do not stop broker processes, change SAMS configuration, switch to CPU-only, set `embedding_gpu_space` or disable the broker '
+    + "to work around an outage: it recovers by itself, and each of these is the user's decision. CPU-only mode is not a remedy for a "
+    + "failing GPU: it puts this computer in a different vector space, so this project's GPU-made vectors cannot be used here.";
+  // At rest (no model named; P2, the one deliberate change to an unswitched project's status): CP-106's opening and
+  // lead-agent instruction, with the run-time absolute path and 2.14's harm guard.
   const atRest = gpuStatusSetupAction(gpu);
-  expect(atRest).toStartWith('GPU embedding has failed 4 times since 2026-11-01T09:00:00-05:00; last cause: device_lost.');
-  expect(atRest).toContain('following sams/docs/gpu-incident-diagnosis.md, then tell the user');
-  expect(atRest).toEndWith('Do not stop broker processes or change SAMS configuration. CPU-only mode is not a remedy for a failing GPU: entries with GPU-space vectors are searched by words only in CPU-only mode.');
+  expect(atRest).toBe('GPU embedding has failed 4 times since 2026-11-01T09:00:00-05:00; last cause: device_lost. SAMS keeps retrying every '
+    + '10 minutes while work waits, and at once after a reboot; nothing is lost meanwhile. Lead agent: first search SAMS for an observation '
+    + 'of this incident (start time 2026-11-01T09:00:00-05:00); if one exists, it has been reported, so add only a changed cause. Otherwise '
+    + `find the cause read-only: compare the failure times listed here with the Windows System log, following ${path}, then tell the user `
+    + "the likely cause once and have state-manager record the observation. A reboot or driver change is the user's to do. Other agents: "
+    + `continue, and note words-only search in your reports. ${guard}`);
+  expect(atRest).not.toContain('sams/docs/gpu-incident-diagnosis.md');
+  expect(atRest).not.toContain('first search SAMS across all projects');
+  // Named (a second model in play): a computer-wide incident, so the instruction is wrapped (P5) and recorded in state-model.
   const alone = gpuStatusSetupAction(gpu, { model: 'nomic' });
   expect(alone).toStartWith('The nomic embedding service has failed 4 times since 2026-11-01T09:00:00-05:00; last cause: device_lost.');
-  expect(alone).toContain(`following ${path}, then tell the user`);
-  expect(alone).toContain('Do not stop broker processes, change SAMS configuration, switch to CPU-only or disable the broker to work around an outage');
-  for (const absent of ['the other embedding service', 'embedding_gpu_space', 'roll a project back']) expect(alone).not.toContain(absent);
+  expect(alone).toContain(`${WRAPPER} for an observation of this incident on this computer (start time 2026-11-01T09:00:00-05:00); `
+    + 'if one exists, it has been reported, so add only a changed cause. Otherwise find the cause read-only: compare the failure times '
+    + `listed here with the Windows System log, following ${path}, then tell the user the likely cause once, and have state-manager `
+    + 'record the observation in state-model (`target_project: state-model`).');
+  expect(alone).toEndWith(guard);
+  for (const absent of ['the other embedding service', 'roll a project back']) expect(alone).not.toContain(absent);
   const paired = gpuStatusSetupAction(gpu, { model: 'Qwen3-8B', other: 'nomic' });
+  expect(paired).toContain(WRAPPER);
   expect(paired).toContain('If the other embedding service on this computer (nomic) is serving');
   expect(paired).toContain('set `embedding_gpu_space`, disable the broker or roll a project back to work around an outage');
   expect(paired).toContain('CPU-only mode is not a remedy for a failing GPU: it puts this computer in a different vector space');

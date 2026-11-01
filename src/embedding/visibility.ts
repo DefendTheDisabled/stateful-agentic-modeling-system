@@ -136,10 +136,11 @@ export function listWords(items: readonly string[], conjunction = 'and'): string
 }
 const count = (n: number) => n.toLocaleString('en-US');
 
-/** The wrapper of every computer-wide condition (2.14): one report per computer, recorded where SAMS is developed. */
-export function computerWideAction(instruction: string): string {
-  return 'Lead agent: first search SAMS across all projects (`sams_search` with `cross_project: true`) for an observation of this '
-    + 'condition on this computer; if one exists, it has been reported, so add only a changed cause. Otherwise '
+/** The wrapper of every computer-wide condition (2.14): one report per computer, recorded where SAMS is developed.
+ * `subject` names what to search for (a GPU incident adds its start time). */
+export function computerWideAction(instruction: string, subject = 'this condition on this computer'): string {
+  return `Lead agent: first search SAMS across all projects (\`sams_search\` with \`cross_project: true\`) for an observation of ${subject}; `
+    + 'if one exists, it has been reported, so add only a changed cause. Otherwise '
     + `${instruction}, and have state-manager record the observation in state-model (\`target_project: state-model\`).`;
 }
 /** §12.7: while a project keeps its nomic family (until the move off nomic is finalised), its searches use it whenever

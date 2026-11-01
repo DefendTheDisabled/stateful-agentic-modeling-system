@@ -30,7 +30,7 @@ import { embedDrainBatch } from '../embedding/drain-batch.js';
 import { gpuSpaceSelectionMatches, type EmbeddingSpaceSelection } from '../embedding/space-selection.js';
 import { calibrationForSpace } from '../embedding/space-calibration.js';
 import {
-  consumerFamilies, consumerRowsSql, createSpaceFamilySet, dropSpaceFamilySet, installSpaceFamilyTriggers,
+  consumerFamilies, consumerRowsSql, createSpaceFamilySet, currentPredicateSql, dropSpaceFamilySet, installSpaceFamilyTriggers,
   LEGACY_CONSUMER_TABLES, PIECE_THRESHOLD_UNITS, PIECES_CHUNKER_VERSION, readVectorConsumer, SPACE_FAMILY_SPACES,
   spaceFamilySet, spaceFamilySets, VECTOR_CONSUMERS, vectorConsumersAvailable,
   type ConsumerFamily, type SpaceFamilySet, type VectorConsumer, type VectorConsumerRow,
@@ -266,6 +266,9 @@ export interface FamilyCounts {
   /** Per-space state families: long rows with a complete current piece set, and without one. */
   readonly piecesComplete: number;
   readonly piecesPending: number;
+  /** Texts (embedding inputs) the pending piece sets hold: ceil(units / PIECE_THRESHOLD_UNITS) each, the balanced chunker's
+   * starting k (status's remaining-work estimate, CP 2.5.3; counted in the long-row loop above, no second scan). */
+  readonly piecesPendingTexts: number;
 }
 
 /** Exact counts in the caller's snapshot (the commit calls this under its write lock). O(rows): checks and status only. */
@@ -287,7 +290,7 @@ export function familyCounts(db: Database, consumer: VectorConsumer, family: Con
     FROM (SELECT (c.rowid IN (${eligible.sql}) AND c.rowid IN (${physical})) AS done,
       (c.rowid IN (${leadMarks})) AS lead_marked, (c.rowid IN (${anyMarks})) AS marked FROM (${population}) c)`)
     .get(...eligible.params as SQLQueryBindings[])!;
-  let piecesComplete = 0, piecesPending = 0;
+  let piecesComplete = 0, piecesPending = 0, piecesPendingTexts = 0;
   if (pieces && spaceId) {
     const havePieces = present && tableExists(db, pieces);
     for (const long of db.query<{ id: number; content: string; sha: string | null; v: number | null; sp: string | null; marked: number }, []>(`
@@ -298,11 +301,22 @@ export function familyCounts(db: Database, consumer: VectorConsumer, family: Con
       WHERE s.type IN (${ACTIVE_TYPES}) AND length(CAST(s.content AS BLOB)) > ${PIECE_THRESHOLD_UNITS}`).all()) {
       if (long.content.length <= PIECE_THRESHOLD_UNITS) continue;
       if (long.sha === sha256(long.content) && long.v === PIECES_CHUNKER_VERSION && long.sp === spaceId) piecesComplete++;
-      else if (!long.marked) piecesPending++;
+      else if (!long.marked) { piecesPending++; piecesPendingTexts += Math.ceil(long.content.length / PIECE_THRESHOLD_UNITS); }
     }
   }
   return { current: row.current, complete: row.complete, pending: row.current - row.complete - row.lead_marked + piecesPending,
-    unembeddable: row.marked, piecesComplete, piecesPending };
+    unembeddable: row.marked, piecesComplete, piecesPending, piecesPendingTexts };
+}
+
+/** familyCounts' `unembeddable` for a per-space family, read from the work table alone: its marked rows (lead or pieces)
+ * that are in the consumer's population, each checked by a primary-key probe. Cost scales with the marks, not the
+ * family, so status can show refusals where it does not count the family (spaceSwitchStatus's 'progress' counts).
+ * Nomic's legacy refusals are embedding_status 'failed', which status counts separately: 0 here. */
+export function familyUnembeddable(db: Database, consumer: VectorConsumer, family: Pick<ConsumerFamily, 'legacy' | 'set'>): number {
+  if (family.legacy || !family.set) return 0;
+  return db.query<{ n: number }, [string, string]>(`SELECT count(DISTINCT w.vec_rowid) AS n FROM vector_family_work w
+    WHERE w.vec_table IN (?,?) AND w.state='unembeddable' AND ${currentPredicateSql(consumer, 'w.vec_rowid')}`)
+    .get(family.set.lead, family.set.pieces ?? family.set.lead)!.n;
 }
 function withinBounds(counts: FamilyCounts): boolean {
   return counts.unembeddable <= CHECK_UNEMBEDDABLE_MAX && counts.unembeddable <= CHECK_UNEMBEDDABLE_SHARE * counts.current;
@@ -682,7 +696,7 @@ export interface FamilyStatusData {
   readonly legacy: boolean;
   readonly present: boolean;
   readonly parked: boolean;
-  /** null: unreadable here (for example the family's table is absent). */
+  /** null: unreadable here (for example the family's table is absent), or not counted ('progress' counts, below). */
   readonly counts: FamilyCounts | null;
   readonly rowsWithThreeOrMoreAttempts: number;
 }
@@ -709,8 +723,16 @@ const plusDays = (at: string | null) => {
   const then = Date.parse(`${at.replace(' ', 'T')}${/Z|[+-]\d\d:\d\d$/.test(at) ? '' : 'Z'}`);
   return Number.isFinite(then) ? new Date(then + RETENTION_BACKSTOP_DAYS * 86_400_000).toISOString() : null;
 };
+/** Which families spaceSwitchStatus counts (familyCounts is O(rows)). 'all' (default): every family, as the `space status`
+ * script reports. 'progress' (sams_status, read often): a target always, the active family only while it catches up, a
+ * retained family never; an uncounted family has `counts: null`. */
+export type SwitchStatusCounts = 'all' | 'progress';
+export function familyCounted(role: FamilyStatusData['role'], catchingUpSince: string | null, counts: SwitchStatusCounts = 'all'): boolean {
+  return counts === 'all' || role === 'target' || (role === 'active' && !!catchingUpSince);
+}
 /** Per-consumer switch data, read in one snapshot; null before migration 21. Read-only. */
-export function spaceSwitchStatus(db: Database, env?: Pick<SpaceSwitchEnvironment, 'selection' | 'mode'>): ConsumerSwitchStatus[] | null {
+export function spaceSwitchStatus(db: Database, env?: Pick<SpaceSwitchEnvironment, 'selection' | 'mode'>,
+  options: { readonly counts?: SwitchStatusCounts } = {}): ConsumerSwitchStatus[] | null {
   if (!vectorConsumersAvailable(db)) return null;
   return readSnapshot(db, () => VECTOR_CONSUMERS.flatMap(consumer => {
     const row = readVectorConsumer(db, consumer);
@@ -720,7 +742,8 @@ export function spaceSwitchStatus(db: Database, env?: Pick<SpaceSwitchEnvironmen
       if (!family) return null;
       const spaceId = familySpace(db, family);
       let counts: FamilyCounts | null = null;
-      try { counts = family.present ? familyCounts(db, consumer, family) : null; } catch { counts = null; }
+      const counted = familyCounted(family.role, row.catching_up_since, options.counts);
+      try { counts = family.present && counted ? familyCounts(db, consumer, family) : null; } catch { counts = null; }
       const tables = family.set?.pieces ? [family.table, family.set.pieces] : [family.table];
       const attempts = family.legacy ? 0 : db.query<{ n: number }, [string, string]>(`SELECT count(*) AS n FROM vector_family_work
         WHERE vec_table IN (?,?) AND attempts >= 3`).get(tables[0]!, tables[1] ?? tables[0]!)!.n;
