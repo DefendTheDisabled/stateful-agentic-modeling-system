@@ -348,7 +348,7 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
     expect(/\bprocessSessionBatch\(|\breconcileMissingSessionMessages\(/.test(text)).toBe(false);
   });
 
-  test('all EIGHTEEN direct provider calls (the thirteen, the CP-106 vector job and the CP-111 drain helper) are present, in BOTH of their call forms', () => {
+  test('all TWENTY-THREE producer/helper calls (including CP-108 space routes) are present, in BOTH of their call forms', () => {
     // §7.2c: "The current tree contains thirteen direct provider-call coordinates across ten
     // modules." Measured here rather than trusted, and the measurement exposed something a
     // careless assertion would have hidden: the thirteen are written in TWO syntactic forms.
@@ -375,12 +375,16 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
     // admission probe, §2.5), whose handle is BACKGROUND through the recovery runtime (asserted in
     // part (a)). The census is therefore SIXTEEN across ELEVEN modules: the original thirteen are
     // unchanged in place and count, and the three new sites are named here rather than tolerated.
+    // CP-stm-108: two extra query sites (start/session); the four scalar writes now call embedInline,
+    // whose attributed-provider call is counted in embedding-route.ts. The generic family drain and
+    // pre-switch integrity sample each add one embedDrainBatch site: TWENTY-THREE across FIFTEEN modules.
     const METHODS = new Set(['embedQuery', 'embedDocument', 'embedDocumentBatch']);
     const FREE_HELPERS = new Set([
       'embedDrainBatch',
       'embedDocumentBatch',
       'embedDocumentAttributed',
       'embedDocumentBatchAttributed',
+      'embedInline',
       'queryVector',
     ]);
     const countCalls = (absolute: string): number => {
@@ -406,15 +410,21 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
       'files/search.ts': 1,
       'files/indexer.ts': 1,
       // CP-stm-085 moved Mode 1's one prompt embedQuery from getContext (pipeline.ts) into
-      // composeSessionStart (snapshot.ts), the index's match head; count and form are unchanged.
-      'injection/snapshot.ts': 1,
+      // composeSessionStart (snapshot.ts), the index's match head. CP-stm-108 adds mutually exclusive
+      // 8B and nomic queryVector branches: TWO source call sites, still at most one query per start.
+      'injection/snapshot.ts': 2,
       'read/search.ts': 1,
-      'session/session-access.ts': 1,
+      // CP-stm-108 §12.7: embedSessionRequest adds an 8B query site plus the existing nomic site;
+      // an 8B miss may use the retained nomic family, so both sites belong in this source census.
+      'session/session-access.ts': 2,
       'session/session-embeddings.ts': 2,
       'write/pipeline.ts': 1,
       'write/tools.ts': 3,
+      'write/embedding-route.ts': 1,
       'lifecycle/state-entry-backfill.ts': 1,
       'lifecycle/vector-currency.ts': 3,
+      'lifecycle/space-migration.ts': 1,
+      'lifecycle/space-switch.ts': 1,
       // CP-stm-111 v0.5.1: the four batch drains (files 1, sessions 2, entries 1) call the free helper
       // `embedDrainBatch(provider, .)`, counted in place above; it reaches the provider twice — the batch and
       // the item-by-item retry — with the handle its caller passed, so no class decision moves there.
@@ -427,8 +437,8 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
       expect({ module, measured }).toEqual({ module, measured: count });
       total += measured;
     }
-    expect(total).toBe(18);
-    expect(Object.keys(expected)).toHaveLength(12);
+    expect(total).toBe(23);
+    expect(Object.keys(expected)).toHaveLength(15);
   });
 
   test('CALIBRATION - the call counter sees both forms and no mention of either', () => {
@@ -440,6 +450,7 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
         'embedDocumentBatch',
         'embedDocumentAttributed',
         'embedDocumentBatchAttributed',
+        'embedInline',
       ]);
       let n = 0;
       const visit = (node: ts.Node): void => {
@@ -461,10 +472,12 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
     // calibration exists to prevent.
     expect(count('const a = await embedDocumentAttributed(provider, text);')).toBe(1);
     expect(count('const b = await embedDocumentBatchAttributed(provider, texts);')).toBe(1);
+    expect(count('const c = await embedInline(route, text);')).toBe(1);
     // An import and a comment are not calls - the real drains import the helper they call, so
     // a text-based counter would report 2 for this line pair and inflate the census by four.
     expect(count("import { embedDocumentBatch } from '../write/embedding.js';")).toBe(0);
     expect(count("import { embedDocumentAttributed } from '../write/embedding.js';")).toBe(0);
+    expect(count("import { embedInline } from '../write/embedding-route.js';")).toBe(0);
     expect(count('// batch embed via embedDocumentBatch for throughput')).toBe(0);
     // And the two forms are counted once each, never twice.
     expect(count('await provider.embedDocumentBatch(t); await embedDocumentBatch(p, t);')).toBe(2);
