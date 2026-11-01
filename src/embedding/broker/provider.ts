@@ -86,7 +86,7 @@ import {
 import type { BindingId, ComparedCore } from './execution-profile.js';
 import type { BrokerStartupDetail } from './custody-backend.js';
 import { MAX_BATCH_ITEMS, type ServiceClass } from './protocol.js';
-import type { EmbeddingAttribution, EmbeddingFailureClass, QueryEmbeddingMiss } from '../../types.js';
+import type { EmbeddingAttribution, EmbeddingFailureClass, QueryCallOptions, QueryEmbeddingMiss } from '../../types.js';
 
 /* ------------------------------------------------------------------------- */
 /* The interface, declared structurally                                       */
@@ -304,12 +304,13 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
     return (await this.embedQueryAttributed(text)).vector;
   }
 
-  async embedQueryAttributed(text: string): Promise<AttributedVector> {
+  async embedQueryAttributed(text: string, options?: QueryCallOptions): Promise<AttributedVector> {
     const attribution = newCallAttribution();
     const result = await this.client.embed({
       kind: 'query',
       texts: [text],
       serviceClass: this.serviceClass,
+      ...(options?.foregroundPatienceMs !== undefined ? { foregroundPatienceMs: options.foregroundPatienceMs } : {}),
     }, newCallEvents(), attribution);
     this.settled(result);
     const vector = result[0] ?? null;
@@ -519,7 +520,7 @@ export interface BrokerProviderFacade extends BrokerProviderSurface {
   readonly embeddingModeConflict?: boolean;
   readonly lastProducedAttribution?: EmbeddingAttribution | null;
   registerGpuRecoveryEpisode?(): void;
-  embedQueryAttributed(text: string): Promise<AttributedVector>;
+  embedQueryAttributed(text: string, options?: QueryCallOptions): Promise<AttributedVector>;
   readonly serviceClass: ServiceClass;
   readonly startup_detail?: BrokerStartupDetail;
   readonly localUnavailable?:

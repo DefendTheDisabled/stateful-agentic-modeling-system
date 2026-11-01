@@ -340,6 +340,12 @@ export interface EmbeddingAttribution {
   readonly tokenizerArtifactManifest: string;
 }
 export type QueryEmbeddingMiss = 'service_starting' | 'timeout' | 'queue_full' | 'refused' | 'input_too_long';
+/** CP-stm-108: per-call options of a query embedding (only an additional space's provider honours them). */
+export interface QueryCallOptions {
+  /** Foreground establishment patience for this call, replacing the client's configured value. */
+  readonly foregroundPatienceMs?: number;
+}
+
 
 /**
  * Pluggable embedding interface separating document from query embedding.
@@ -373,7 +379,8 @@ export interface EmbeddingProvider {
   embedDocument(text: string): Promise<Float32Array | null>;
   /** Embed query text for retrieval (prefix: search_query:) */
   embedQuery(text: string): Promise<Float32Array | null>;
-  embedQueryAttributed?(text: string): Promise<ReportedEmbedding & { readonly miss?: QueryEmbeddingMiss }>;
+  /** `options` (CP-stm-108): an additional space's per-kind foreground patience; nomic calls never pass it. */
+  embedQueryAttributed?(text: string, options?: QueryCallOptions): Promise<ReportedEmbedding & { readonly miss?: QueryEmbeddingMiss }>;
   /** Output vector dimensions (768 for nomic-embed-text-v1.5) */
   readonly dimensions: number;
   /** Model identifier for project_meta */
