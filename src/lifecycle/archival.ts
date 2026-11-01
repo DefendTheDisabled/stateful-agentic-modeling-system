@@ -11,6 +11,7 @@ import { Database } from 'bun:sqlite';
 import { cosineSimilarity } from '../utils/math.js';
 import { ENTRY_TYPES, assertActiveEntryType, isActiveEntryType } from '../types.js';
 import { getEligibleVectors, type VectorMode } from '../embedding/vector-space.js';
+import { activeReadSpace, consumerReadTable, readerCalibration } from '../embedding/space-readers.js';
 import {
   MERGE_COHERENCE_THRESHOLD,
   DEMOTION_TIMEOUT_DAYS,
@@ -126,10 +127,14 @@ export async function checkFalseCoherence(
     };
   }
 
-  // Get embeddings for all entries
+  // Get embeddings for all entries. CP-stm-108 B2: from the state consumer's active family, at its space's coherence
+  // threshold (nomic: today's table and constant).
+  const space = activeReadSpace(db, 'state');
+  const family = space === 'nomic' ? { table: 'vec_state_entries' } : consumerReadTable(db, 'state', space);
+  const threshold = readerCalibration(space)?.mergeCoherence.value ?? MERGE_COHERENCE_THRESHOLD;
   const embeddings: Map<string, Float32Array> = new Map();
   let vectors = new Map<number, Float32Array>();
-  try { vectors = getEligibleVectors(db, 'vec_state_entries', entries.map(entry => entry.id), undefined, mode); }
+  try { if (family) vectors = getEligibleVectors(db, family.table, entries.map(entry => entry.id), undefined, mode); }
   catch { /* preserve the optional coherence reader's degenerate fallback */ }
   for (const entry of entries) {
     const embedding = vectors.get(entry.id);
@@ -164,7 +169,7 @@ export async function checkFalseCoherence(
     }
   }
 
-  const lowPairs = pairs.filter(p => p.similarity < MERGE_COHERENCE_THRESHOLD);
+  const lowPairs = pairs.filter(p => p.similarity < threshold);
   const minSim = pairs.length > 0
     ? Math.min(...pairs.map(p => p.similarity))
     : 1.0;

@@ -24,6 +24,7 @@ import type {
 import { assertActiveEntryType } from '../types.js';
 import { applyContentEdits } from './content-edits.js';
 import { storeVector, getEligibleVectors } from '../embedding/vector-space.js';
+import { activeReadSpace, consumerReadTable, readerCalibration } from '../embedding/space-readers.js';
 import { embedInline, inlineRoute, storeStateInline } from './embedding-route.js';
 import {
   MERGE_COHERENCE_THRESHOLD,
@@ -1116,9 +1117,13 @@ export async function mergeEntries(
   let warning: MergeOutput['warning'] = undefined;
   const lowPairs: { entry_a: string; entry_b: string; similarity: number }[] = [];
 
-  // Get embeddings for all source entries
+  // Get embeddings for all source entries. CP-stm-108 B2: from the state consumer's active family, at its space's
+  // coherence threshold (nomic: today's table and constant).
+  const coherenceSpace = activeReadSpace(db, 'state');
+  const coherenceFamily = coherenceSpace === 'nomic' ? { table: 'vec_state_entries' } : consumerReadTable(db, 'state', coherenceSpace);
+  const coherenceThreshold = readerCalibration(coherenceSpace)?.mergeCoherence.value ?? MERGE_COHERENCE_THRESHOLD;
   let fetchedEmbeddings = new Map<number, Float32Array>();
-  try { fetchedEmbeddings = getEligibleVectors(db, 'vec_state_entries', sourceEntries.map(entry => entry.id),
+  try { if (coherenceFamily) fetchedEmbeddings = getEligibleVectors(db, coherenceFamily.table, sourceEntries.map(entry => entry.id),
     undefined, embeddingProvider?.embeddingMode ?? 'gpu'); }
   catch { /* optional coherence evidence; do not turn its read failure into a blocked merge */ }
   // Preserve caller order in low_pairs; the batched physical SELECT returns rowid order.
@@ -1134,7 +1139,7 @@ export async function mergeEntries(
     for (let i = 0; i < entries.length; i++) {
       for (let j = i + 1; j < entries.length; j++) {
         const sim = cosineSimilarity(entries[i][1], entries[j][1]);
-        if (sim < MERGE_COHERENCE_THRESHOLD) {
+        if (sim < coherenceThreshold) {
           const entryA = sourceEntries.find(e => e.id === entries[i][0])!;
           const entryB = sourceEntries.find(e => e.id === entries[j][0])!;
           lowPairs.push({
@@ -1148,7 +1153,7 @@ export async function mergeEntries(
     if (lowPairs.length > 0) {
       warning = {
         type: 'LOW_SOURCE_COHERENCE',
-        details: `${lowPairs.length} pair(s) below coherence threshold ${MERGE_COHERENCE_THRESHOLD}`,
+        details: `${lowPairs.length} pair(s) below coherence threshold ${coherenceThreshold}`,
         low_pairs: lowPairs,
       };
     }
