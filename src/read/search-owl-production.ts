@@ -3,11 +3,12 @@
  * Author: Partner-GPT 2026-10-31T14:39-05:00
  */
 import type { Database } from 'bun:sqlite';
-import type { EmbeddingProvider, SpaceMetadataUnavailable } from '../types.js';
+import type { EmbeddingProvider, MeaningSkipped, SemanticUnavailableInfo, SpaceMetadataUnavailable } from '../types.js';
 import { queryVector, type QueryVectorResult } from '../embedding/query.js';
 import { providerForSpace } from '../embedding/space-query.js';
 import { readStateVectors, stateSpaces, type StateSpaceStatus, type StateVectorRequestRow } from '../embedding/state-vectors.js';
-import type { MeaningSkipReason } from '../embedding/vector-space.js';
+import { meaningUsable, type MeaningSkipReason, type VectorSpace } from '../embedding/vector-space.js';
+import { consumerReadTable } from '../embedding/space-readers.js';
 import { OWL_ALL_ON, type OwlEntryModel, type OwlParams } from './search-owl.js';
 import { withSearchReadSnapshot } from './search-experiment.js';
 
@@ -22,6 +23,27 @@ export interface StateSearchPlan {
   readonly query: QueryVectorResult;
   readonly owl?: OwlProductionInput;
   readonly metadataUnavailable?: readonly SpaceMetadataUnavailable[];
+  /** Why this call did not take healthy 8B OWL; retained even when nomic serves the fallback. */
+  readonly regimeReason?: StateSearchRegimeReason;
+}
+export interface StateSearchRegimeReason {
+  readonly reason: MeaningSkipped['reason'] | SemanticUnavailableInfo['reason'];
+  readonly detail?: MeaningSkipped['detail'];
+}
+export function stateSearchRegimeReason(result: Pick<QueryVectorResult, 'meaning_skipped' | 'semantic_unavailable'>): StateSearchRegimeReason | undefined {
+  const failure = result.meaning_skipped ?? result.semantic_unavailable;
+  return failure ? { reason: failure.reason, ...('detail' in failure && failure.detail ? { detail: failure.detail } : {}) } : undefined;
+}
+
+/** The same provenance/ten-percent rule as B2c, on the selected 8B lead family, in the caller's snapshot. */
+export function owlMeaningVerdict(db: Database, space: VectorSpace | null): { usable: boolean; meaning_skipped?: MeaningSkipped } {
+  try {
+    const family = consumerReadTable(db, 'state', 'qwen3-8b');
+    if (!family) return { usable: false, meaning_skipped: { reason: 'space_mismatch', scope: 'entries' } };
+    const verdict = meaningUsable(db, family.table, space);
+    return { usable: verdict.usable, ...(verdict.reason ? { meaning_skipped: { reason: verdict.reason, scope: 'entries',
+      ...(verdict.partial ? { partial: true as const } : {}) } } : {}) };
+  } catch { return { usable: false, meaning_skipped: { reason: 'checking', scope: 'entries' } }; }
 }
 export interface StateSearchHome {
   readonly db: Database;
@@ -84,7 +106,8 @@ export async function prepareStateSearch(homes: readonly StateSearchHome[], prov
   const owlSpace = initial.owlSpaceId;
   const empty: QueryVectorResult = { vector: null, space: null };
   const embed = async (spaceId: string | undefined, nomic: boolean): Promise<QueryVectorResult> => {
-    if (!provider || (nomic && !homes.some(home => home.meaning))) return empty;
+    if (!provider) return spaceId ? { ...empty, meaning_skipped: { reason: 'space_unavailable_here' } } : empty;
+    if (nomic && !homes.some(home => home.meaning)) return empty;
     const selected = spaceId ? providerForSpace(provider, spaceId) : { provider };
     if (!selected.provider) return { vector: null, space: null, meaning_skipped: { reason: selected.reason } };
     const result = await queryVector(selected.provider, text, 'sams_search');
@@ -93,7 +116,8 @@ export async function prepareStateSearch(homes: readonly StateSearchHome[], prov
     }
     return result;
   };
-  const complete = (decision: StateSearchDecision, query: QueryVectorResult): StateSearchPlan => ({ regime: decision.regime, query,
+  const complete = (decision: StateSearchDecision, query: QueryVectorResult, failure: QueryVectorResult = query): StateSearchPlan => ({ regime: decision.regime, query,
+    ...(stateSearchRegimeReason(failure) ? { regimeReason: stateSearchRegimeReason(failure) } : {}),
     ...(decision.metadataUnavailable ? { metadataUnavailable: decision.metadataUnavailable } : {}),
     ...(decision.owlSpaceId && decision.regime.startsWith('owl') ? { owl: { spaceId: decision.owlSpaceId,
       query: decision.regime === 'owl' && query.vector ? owlUnitQuery(query.vector) : null } } : {}) });
@@ -102,7 +126,15 @@ export async function prepareStateSearch(homes: readonly StateSearchHome[], prov
   if (owlSpace && states.every(state => state.availability.available)) {
     // Await the provider's bounded G-COLD path; do not create a second timeout or call cold start an outage.
     missed = await embed(owlSpace, false);
-    if (missed.vector) return complete(classifyStateSearch(states, { owl: true, nomic: false }), missed);
+    if (missed.vector) {
+      const decision = classifyStateSearch(states, { owl: true, nomic: false });
+      // An entirely ineligible family is words-only for this call, not a healthy 8B call with zero matches.
+      // Partial coverage remains OWL and is reported again inside each home's ranking snapshot below.
+      const unavailable = homes.map(home => withSearchReadSnapshot(home.db, () => owlMeaningVerdict(home.db, missed.space)))
+        .find(verdict => !verdict.usable);
+      if (unavailable) return complete({ ...decision, regime: 'owl-words' }, { ...empty, meaning_skipped: unavailable.meaning_skipped });
+      return complete(decision, missed);
+    }
   }
   const nomicMaintained = states.every(state => state.metadata.ok && state.metadata.spaces.some(isNomic));
   if (!owlSpace || nomicMaintained) {
@@ -110,8 +142,10 @@ export async function prepareStateSearch(homes: readonly StateSearchHome[], prov
     // A home's different artifact/binding cannot choose its query identity: legacy per-home
     // provenance decides which homes may use the resulting vector. Only OWL binds a full space.
     const result = await embed(undefined, true);
-    if (result.vector || !owlSpace) return complete(classifyStateSearch(states, { owl: false, nomic: !!result.vector }), result);
-    missed = result.meaning_skipped || result.semantic_unavailable ? result : missed;
+    if (result.vector || !owlSpace) return complete(classifyStateSearch(states, { owl: false, nomic: !!result.vector }), result,
+      owlSpace ? missed : result);
+    // Keep the first 8B outage classification when nomic also misses; the last attempted model must not erase it.
+    if (!stateSearchRegimeReason(missed)) missed = result;
   }
   return complete(initial, missed);
 }

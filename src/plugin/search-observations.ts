@@ -253,6 +253,8 @@ export function recordSearchObservation(site: ObservationSite, input: {
    * record). Absent or null when the search never reached the ranker: the metadata, entry-ID and inactive-type routes.
    */
   regime?: string | null;
+  /** Classified reason for the selected fallback; no query text, worker error text or timing is recorded. */
+  regimeReason?: { readonly reason: string; readonly detail?: string };
   /** An unreadable home's role/qualification metadata caused the disclosed non-8B default. */
   spaceMetadataUnavailable?: SearchOutput['space_metadata_unavailable'];
   /** CP-stm-114 (payload v3): the OWL delivery facts (`owlDeliveryOf`); absent on error responses and outside the OWL regimes. */
@@ -291,6 +293,7 @@ export function recordSearchObservation(site: ObservationSite, input: {
     effective: { max_results: input.effectiveMaxResults, offset },
     family: input.family, route: input.route,
     ...(input.regime ? { regime: input.regime } : {}),
+    ...(input.regimeReason ? { regime_reason: input.regimeReason } : {}),
     ...(input.spaceMetadataUnavailable?.length ? { space_metadata_unavailable: input.spaceMetadataUnavailable } : {}),
     targets: input.targets.map(t => ({ project_id: t.project_id, ...(t.observation ? { ...t.observation, page: undefined } : { observation: null }) })),
     // An error response listed nothing to the caller: its computed page is kept as undelivered evidence, outside `page`,

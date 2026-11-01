@@ -374,7 +374,8 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
             resolvedConfig, undefined, undefined, observation, facts, stateSearchPage);
           owlSink = stateSearchPage.owl;
           // CP-stm-099 §4.4: presentation is inside the search-error path; the same threshold as native calls.
-          const annotated = withSemanticUnavailable(result, embeddingProvider);
+          // OWL captures the selected 8B provider's call loss; the base provider describes nomic.
+          const annotated = stateSearchPage.regime?.startsWith('owl') ? result : withSemanticUnavailable(result, embeddingProvider);
           page = presentSearchPage(annotated as typeof result & Record<string, unknown>, {
             query: typeof params.query === 'string' ? params.query : '', route: observation.route,
             offset: searchOffset(params as unknown as SearchInput), facts,
@@ -404,6 +405,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
             effectiveOffset: page?.effectiveOffset ?? (observation.route === 'exact_id' ? 0 : searchOffset(params as unknown as SearchInput)),
             presentation: error === null ? page?.facts ?? null : null, observationId,
             regime: observation.regime ?? null,
+            regimeReason: observation.regime_reason,
             spaceMetadataUnavailable: result?.space_metadata_unavailable,
             owl: error === null && page ? owlDeliveryOf(owlSink, Array.isArray(page.value.results) ? page.value.results : []) : null,
           }));

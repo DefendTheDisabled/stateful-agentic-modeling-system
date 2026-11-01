@@ -74,7 +74,8 @@ import { withResultLabels } from './search-labels.js';
 import { citedCurrencyFields, type CitedMemo, type CitedNotCurrentItem } from './cited-currency.js';
 import { pageMemoFor, type PageMemo } from './search-page-memo.js';
 import type { SuccessorReads } from './search-successor.js';
-import { OWL_PRODUCTION_8B, prepareStateSearch, productionOwlCosines, type OwlProductionInput, type StateSearchPlan, type StateSearchRegime } from './search-owl-production.js';
+import { OWL_PRODUCTION_8B, owlMeaningVerdict, prepareStateSearch, productionOwlCosines, stateSearchRegimeReason,
+  type OwlProductionInput, type StateSearchPlan, type StateSearchRegime, type StateSearchRegimeReason } from './search-owl-production.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
 import { eligibleCutSql, type VectorSpace } from '../embedding/vector-space.js';
 
@@ -289,6 +290,7 @@ function resolveSearchFamilyInner(tuning: Partial<SearchTuning> | undefined): Se
 export interface SearchTargetObservation {
   family: SearchRankingFamily | 'owl';
   regime?: StateSearchRegime;
+  regime_reason?: StateSearchRegimeReason;
   /** 'indexed' | 'uncached' (B2c current coverage), 'replay' (B2c asOf), 'lists' (L1/R0 bounded lists). */
   path: 'indexed' | 'uncached' | 'replay' | 'lists' | 'owl-corpus';
   fallback: string | null;
@@ -445,6 +447,7 @@ function embedStateQuery(embeddingProvider: EmbeddingProvider, query: string): P
 export interface SearchCallObservation {
   family: SearchRankingFamily | 'owl';
   regime?: StateSearchRegime;
+  regime_reason?: StateSearchRegimeReason;
   route: 'inactive_type' | 'exact_id' | 'metadata' | 'no_word_query' | 'ranked' | null;
   targets: Array<{ project_id: string; observation: SearchTargetObservation | null }>;
 }
@@ -521,7 +524,7 @@ export async function hybridSearch(
 ): Promise<SearchOutput> {
   const cc = resolveCcProfile(tuning); // The existing hook rejects invalid profiles before I/O.
   const family = resolveSearchFamily(tuning);
-  if (observation) { observation.family = family; observation.route = null; observation.targets = []; delete observation.regime; }
+  if (observation) { observation.family = family; observation.route = null; observation.targets = []; delete observation.regime; delete observation.regime_reason; }
   // These are per-call output containers, not cursors. A reused holder must not
   // carry an earlier OWL lane/regime into an address, metadata or legacy call.
   if (page) { delete page.owl; delete page.regime; delete page.laneParents; }
@@ -558,6 +561,7 @@ export async function hybridSearch(
       observation.targets.push({ project_id: project, observation: o });
       // Local dispatch has no preselected plan; federated dispatch keeps its call-wide selection.
       if (o?.regime && observation.regime === undefined) { observation.regime = o.regime; observation.family = o.family; }
+      if (o?.regime_reason && observation.regime_reason === undefined) observation.regime_reason = o.regime_reason;
     }
     : undefined;
   if (observation) observation.route = queryMode ? 'ranked' : 'metadata';
@@ -597,7 +601,7 @@ export async function hybridSearch(
     });
     plan = await prepareStateSearch(homes, embeddingProvider, input.query!);
     if (page) page.regime = plan.regime;
-    if (observation) { observation.regime = plan.regime; if (plan.owl) observation.family = 'owl'; }
+    if (observation) { observation.regime = plan.regime; if (plan.regimeReason) observation.regime_reason = plan.regimeReason; if (plan.owl) observation.family = 'owl'; }
   }
   // Query inference is call-level, outside every project's failure catch.
   const queryResult = plan?.query ?? (queryMode && embeddingProvider
@@ -1494,7 +1498,8 @@ async function b2Search(
     if (options?.page) { delete options.page.owl; delete options.page.laneParents; }
     const out = await searchStateProject(db, input, embeddingProvider, sessionContext, vecAvailable, federationDb, config, delivery, legacy, {
       ...options, ...(supplied || attempted ? { queryResult: { ...queryResult, vector: queryEmbedding } } : {}),
-      ...(observe ? { observe: (o: SearchTargetObservation | null) => observe(o ? { ...o, ...(plan ? { regime: legacyRegime } : {}), fallback: reason } : o) } : {}),
+      ...(observe ? { observe: (o: SearchTargetObservation | null) => observe(o ? { ...o, ...(plan ? { regime: legacyRegime,
+        ...(plan.regimeReason ? { regime_reason: plan.regimeReason } : {}) } : {}), fallback: reason } : o) } : {}),
     });
     if (options?.page) options.page.regime = legacyRegime;
     return plan?.metadataUnavailable ? { ...out, space_metadata_unavailable: plan.metadataUnavailable } : out;
@@ -1526,10 +1531,12 @@ async function b2Search(
   try {
     evaluated = withSearchReadSnapshot(db, (): Evaluated => {
       let pt = OWL_PROFILE.on ? performance.now() : 0;
-      if (queryEmbedding && !tuning?.owl?.production) {
-        const verdict = searchMeaningVerdict(db, 'vec_state_entries', queryResult.space, queryEmbedding.length, vecAvailable);
+      let owlMeaningUsable = true;
+      if (queryEmbedding) {
+        const verdict = tuning?.owl?.production ? owlMeaningVerdict(db, queryResult.space)
+          : searchMeaningVerdict(db, 'vec_state_entries', queryResult.space, queryEmbedding.length, vecAvailable);
         if (verdict.meaning_skipped) queryResult.meaning_skipped = verdict.meaning_skipped;
-        if (!verdict.usable) queryEmbedding = null;
+        if (!verdict.usable) { queryEmbedding = null; owlMeaningUsable = false; }
       }
       // Replay construction, both populations, FTS, every native block, coverage and page hydration share THIS snapshot.
       const replay = createSearchReplay(db, tuning, federationDb);
@@ -1657,7 +1664,7 @@ async function b2Search(
           idf = owlIdf(owlTerms, popModels); owlPopN = popModels.length;
         }
         if (OWL_PROFILE.on) pt = owlLap('owl.idf', pt);
-        owlMeaning = owl.meaning ?? (owl.vectors ? true : queryEmbedding !== null);
+        owlMeaning = owlMeaningUsable && (owl.meaning ?? (owl.vectors ? true : queryEmbedding !== null));
         const produced = owlMeaning && owl.production ? productionOwlCosines(db, owl.production, stored.map((r, i) => ({ id: r.id,
           contentSha256: texts[i]!.contentSha256 ?? createHash('sha256').update(texts[i]!.text.content, 'utf8').digest('hex'), model: models[i]! }))) : null;
         if (produced?.reason) { queryResult.meaning_skipped = { reason: produced.reason }; owlMeaning = false; }
@@ -1819,6 +1826,8 @@ async function b2Search(
       if (options?.page && appliedRegime) options.page.regime = appliedRegime;
       const observation: SearchTargetObservation = {
         family: productionOwl ? 'owl' : 'b2c', ...(appliedRegime ? { regime: appliedRegime } : {}),
+        ...((plan?.regimeReason ?? stateSearchRegimeReason(queryResult)) ? {
+          regime_reason: plan?.regimeReason ?? stateSearchRegimeReason(queryResult) } : {}),
         path: replay ? 'replay' : productionOwl && activeCorpus.value ? 'owl-corpus' : covered.path,
         fallback: null, coverage_store: productionOwl ? activeCorpus.value ? 'owl-corpus' : 'owl-uncached' : store,
         // The retired B2c coverage work did not run; do not report its placeholder zeroes as measurements.

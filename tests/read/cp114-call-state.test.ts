@@ -8,7 +8,8 @@ describe('CP114 per-call output state', () => {
   for (const route of ['metadata', 'exact_id'] as const) test(`${route} cannot inherit a previous lane or regime`, async () => {
     const { db } = fixture();
     seed(db, 1);
-    const observation: SearchCallObservation = { family: 'owl', route: 'ranked', targets: [], regime: 'owl' };
+    const observation: SearchCallObservation = { family: 'owl', route: 'ranked', targets: [], regime: 'owl',
+      regime_reason: { reason: 'query_embedding_missed', detail: 'service_starting' } };
     const page: StateSearchPage = { regime: 'owl', owl: { lane: [{ entry_id: 'stale:1' }] } as any };
     try {
       await hybridSearch(db, route === 'metadata' ? {} : { query: `${UUID}:1` }, null,
@@ -17,6 +18,7 @@ describe('CP114 per-call output state', () => {
       expect(page).toEqual({});
       expect(observation.route).toBe(route);
       expect(observation.regime).toBeUndefined();
+      expect(observation.regime_reason).toBeUndefined();
     } finally { db.close(); }
   });
 

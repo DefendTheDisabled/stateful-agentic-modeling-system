@@ -13,6 +13,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import * as searchModule from '../../src/read/search.js';
+import * as visibility from '../../src/embedding/visibility.js';
 import type { OwlLaneParent, OwlLaneRowOut, OwlSinkOut } from '../../src/read/search.js';
 import { OWL_LANE_LABEL } from '../../src/read/search-owl.js';
 import { withResultLabels } from '../../src/read/search-labels.js';
@@ -58,6 +59,7 @@ function holderParent(l: OwlLaneRowOut): OwlLaneParent {
 
 interface Plan {
   regime: string;
+  regimeReason?: { reason: string; detail?: string };
   sink?: (out: Awaited<ReturnType<typeof realSearch>>) => OwlSinkOut;
   fallback?: string;
   throwAfter?: boolean;
@@ -89,6 +91,7 @@ function install(plan: Plan) {
     }
     if (observation) {
       observation.regime = plan.regime as never;
+      if (plan.regimeReason) observation.regime_reason = plan.regimeReason as never;
       const owl = plan.regime.startsWith('owl');
       if (owl) observation.family = 'owl';
       for (const target of observation.targets) {
@@ -157,6 +160,31 @@ describe('CP-114 delivery: the native tool and the bridge present one page', () 
     expect(page.results[0]).toMatchObject({ passage_span: [10, 80] });
     const [event] = searchEvents();
     expect(event!.payload).toMatchObject({ regime: 'owl-words', owl: { exact: 'none', lane: { size: 2, selected: 0, delivered: 0, omitted: 0, rows: [] } } });
+  });
+
+  test('A2 records the selected fallback and query miss reason on native and MCP without putting it in ranked rows', async () => {
+    const seeded = await seed();
+    const reason = { reason: 'query_embedding_missed', detail: 'service_starting' };
+    install(owlPlan(seeded, 0, { regime: 'owl-words', regimeReason: reason }));
+    const native = JSON.parse(await search(PASSAGES));
+    const bridge = await bridged(PASSAGES);
+    expect(searchEvents().map(event => [event.payload.regime, event.payload.regime_reason]))
+      .toEqual([['owl-words', reason], ['owl-words', reason]]);
+    for (const output of [native, bridge]) {
+      expect(output.regime_reason).toBeUndefined(); // call diagnostics are in A2, not a new tool-output field
+      expect((output.results as Array<Record<string, unknown>>).every(row => !('regime_reason' in row))).toBe(true);
+    }
+  });
+
+  test('served 8B wrappers do not consult the base nomic availability; legacy wrappers still do', async () => {
+    const seeded = await seed();
+    const annotation = spyOn(visibility, 'withSemanticUnavailable'); spies.push(annotation);
+    const plan = owlPlan(seeded); install(plan);
+    await search(PASSAGES); await bridged(PASSAGES);
+    expect(annotation).not.toHaveBeenCalled();
+    plan.regime = 'b2c-words'; plan.sink = undefined;
+    await search(PASSAGES); await bridged(PASSAGES);
+    expect(annotation).toHaveBeenCalledTimes(2); // confusable control through the same wrappers
   });
 
   test('legacy regimes: no OWL option; the page is the search\'s own, recorded with its regime and no OWL facts', async () => {

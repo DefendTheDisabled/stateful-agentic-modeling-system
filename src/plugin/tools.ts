@@ -1254,7 +1254,9 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         owlSink = stateSearchPage.owl;
         // CP-stm-099 §4.4: the presented page (every row, within the output budget). Mode 3 logs the raw rows it shows.
         // CP-stm-114: `facts` is the whole presentation map (cited currency included); the OWL rendering adds window spans and lane rows.
-        const annotated = withSemanticUnavailable(result, deps.embeddingProvider);
+        // An OWL call's query result already describes the selected 8B provider. The tool-layer
+        // provider is nomic and must not overwrite a healthy 8B result with nomic's realm outage.
+        const annotated = stateSearchPage.regime?.startsWith('owl') ? result : withSemanticUnavailable(result, deps.embeddingProvider);
         page = presentSearchPage(annotated as typeof result & Record<string, unknown>, {
           query: typeof (args as { query?: unknown }).query === 'string' ? (args as { query: string }).query : '',
           route: observation.route, offset: searchOffset(args as unknown as SearchInput), facts: presentationFacts,
@@ -1295,6 +1297,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         effectiveOffset: page?.effectiveOffset ?? (observation.route === 'exact_id' ? 0 : searchOffset(args as unknown as SearchInput)),
         presentation: errorCode === null ? page?.facts ?? null : null, observationId,
         regime: observation.regime ?? null,
+        regimeReason: observation.regime_reason,
         spaceMetadataUnavailable: observed?.space_metadata_unavailable,
         owl: page && errorCode === null ? owlDeliveryOf(owlSink, Array.isArray(page.value.results) ? page.value.results : []) : null,
       }));
