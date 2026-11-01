@@ -23,7 +23,7 @@ import { initializeProjectDatabase } from '../../src/core/migrations.js';
 import { prepareVectorRecoveryStartup } from '../../src/lifecycle/embedding-recovery-runtime.js';
 import { defaultSpaceProviderResolver, drainSpaceFamilies, type SpaceProviderResolver } from '../../src/lifecycle/space-migration.js';
 import {
-  canServeHere, createSpaceSwitchSupervisor, defaultCanServe, familyCounts, pinSpace, spaceSwitchStatus, type SpaceSwitchEnvironment,
+  canServeHere, createSpaceSwitchSupervisor, defaultCanServe, familyCounts, pinSpace, reconcileVectorConsumers, spaceSwitchStatus, type SpaceSwitchEnvironment,
 } from '../../src/lifecycle/space-switch.js';
 import { registerSpaceContext } from '../../src/embedding/space-query.js';
 import { spaceHealth } from '../../src/embedding/space-health.js';
@@ -335,6 +335,33 @@ function fileSourceSummary(db: Database) {
   const s = fileSourceState(db, { verifySpans: false });
   return { state: s.state, layout: s.layout_version, generation: s.layout_generation, boundOk: s.exception_bound_ok,
     currentChunks: s.current_chunks, pendingFiles: s.pending_files, exceptionFiles: s.exception_files };
+}
+
+// ─── advance-cost: what one supervisor advance costs while the named consumers' 8B targets fill (no model) ──────
+if (cmd === 'advance-cost') {
+  const dbPath = need('--db'), out = need('--out');
+  const pin = need('--pin').split(',') as VectorConsumer[];
+  const { db } = openAsPlugin(dbPath);
+  const env: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true };
+  result.pin = pinSpace(db, Q.spaceId, 'CP-108 stream F advance-cost on a scratch copy', env, pin);
+  const noProvider: SpaceProviderResolver = () => ({ provider: null, reason: 'binding_not_admitted' });
+  const supervisor = createSpaceSwitchSupervisor(db, env, noProvider);
+  const advances: number[] = [], reconciles: number[] = [];
+  for (let i = 0; i < 5; i++) {
+    let s = performance.now(); const adv = await supervisor.advance(); advances.push(Math.round((performance.now() - s) * 10) / 10);
+    s = performance.now(); reconcileVectorConsumers(db, env); reconciles.push(Math.round((performance.now() - s) * 10) / 10);
+    if (i === 0) result.firstAdvance = adv;
+  }
+  result.advanceMs = advances; result.reconcileMs = reconciles;
+  result.familyCountsMs = Object.fromEntries(pin.map(c => {
+    const row = readVectorConsumer(db, c)!; const f = consumerFamilies(db, c, row).find(x => x.role === 'target')!;
+    const t: number[] = []; let counts = null;
+    for (let i = 0; i < 3; i++) { const s = performance.now(); counts = familyCounts(db, c, f); t.push(Math.round((performance.now() - s) * 10) / 10); }
+    return [c, { ms: t, counts }];
+  }));
+  db.close();
+  emit(out);
+  process.exit(0);
 }
 
 // ─── rehearse: the production recovery runtime with a real nomic broker and the real 8B (G-REHEARSE real arms) ──
