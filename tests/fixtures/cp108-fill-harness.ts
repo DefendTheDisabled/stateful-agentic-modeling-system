@@ -217,7 +217,7 @@ if (cmd === 'fill') {
     return proxy;
   };
   const resolver: SpaceProviderResolver = id => { const r = production(id); return r.provider ? { provider: observe(r.provider) } : r; };
-  const env: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu',
+  const env: SpaceSwitchEnvironment = { backstopFederation: { kind: 'none' }, selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu',
     canServe: s => s === Q.spaceId || s === Q.label || defaultCanServe(s), vecLoaded: true };
 
   result.pin = pinSpace(db, Q.spaceId, 'CP-108 stream F real fill on a copy', env, consumers);
@@ -351,7 +351,8 @@ if (cmd === 'advance-cost') {
   const dbPath = need('--db'), out = need('--out');
   const pin = need('--pin').split(',') as VectorConsumer[];
   const { db } = openAsPlugin(dbPath);
-  const env: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true };
+  const env: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true,
+    backstopFederation: { kind: 'none' } };
   result.pin = pinSpace(db, Q.spaceId, 'CP-108 stream F advance-cost on a scratch copy', env, pin);
   const noProvider: SpaceProviderResolver = () => ({ provider: null, reason: 'binding_not_admitted' });
   const supervisor = createSpaceSwitchSupervisor(db, env, noProvider);
@@ -391,7 +392,8 @@ if (cmd === 'pass-cost') {
   const { runVectorCurrencyJob } = await import('../../src/lifecycle/vector-currency.js');
   const { EMBEDDING_BATCH_SIZE } = await import('../../src/constants.js');
   const { db } = openAsPlugin(dbPath);
-  const env: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true };
+  const env: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true,
+    backstopFederation: { kind: 'none' } };
   result.budget = TARGET_FILL_CALLS_PER_PASS;
   result.consumersBefore = Object.fromEntries(VECTOR_CONSUMERS.map(c => { const r = readVectorConsumer(db, c); return [c, r && { active: r.active_space, target: r.target_space, pinned: r.pinned_space }]; }));
   result.pin = pinSpace(db, Q.spaceId, 'CP-108 stream F pass-cost on a scratch copy', env, pin);
@@ -532,7 +534,7 @@ if (cmd === 'rehearse') {
     embedding_broker_idle_shutdown_ms: config.embedding_broker_idle_shutdown_ms }, { modelsRoot: nomicModels });
   registerSpaceContext([pair.foreground, pair.background], { embeddingMode: 'gpu', realmShared: true, modelsRoot, artifactReceiptPath: receipt,
     runtimeRoot: join(runRoot, 'R'), idleShutdownMs: idleMs });
-  const env: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu',
+  const env: SpaceSwitchEnvironment = { backstopFederation: { kind: 'none' }, selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu',
     canServe: canServeHere(pair.background), vecLoaded: true };
 
   // Observation: every background-class call (drains and the integrity sample), with a hash per text (two-window check).
@@ -693,7 +695,8 @@ if (cmd === 'smoke') {
   const { config } = fileConfig(project);
   if (args.get('--rollback') === '1') {
     // Control arm: the production rollback command makes the retained nomic families active again (pinned to nomic).
-    const env: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true };
+    const env: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true,
+      backstopFederation: { kind: 'none' } };
     result.rollback = rollbackSpace(db, 'CP-108 stream F smoke control: nomic active', env, [...VECTOR_CONSUMERS]);
   }
   result.consumers = Object.fromEntries(VECTOR_CONSUMERS.map(c => [c, readVectorConsumer(db, c)]));

@@ -87,7 +87,8 @@ describe('CP108 F1: canServeHere', () => {
     const t = tool(); registerSpaceContext([t], { embeddingMode: 'gpu', runtimeRoot: root(), realmShared: true });
     for (const [base, created] of [[t, true], [null, false]] as const) {
       const db = migratedDb(); addEntry(db, 'entry');
-      const e: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: canServeHere(base), vecLoaded: true };
+      const e: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: canServeHere(base), vecLoaded: true,
+        backstopFederation: { kind: 'none' } };
       const pin = pinSpace(db, QWEN3_8B_SPACE.spaceId, 'canServe test', e, ['state'])[0]!;
       if (!pin.ok) throw new Error(`pin refused: ${pin.reason}`);
       expect(pin.changed.includes('create_target')).toBe(created);
@@ -109,7 +110,7 @@ describe('CP108 F: the switched line names what wanted the space', () => {
   async function switchVia(how: 'pin' | 'selection') {
     const db = migratedDb(); addEntry(db, 'alpha'); addEntry(db, longText('beta'));
     const e: SpaceSwitchEnvironment = { selection: { gpuSpace: how === 'selection' ? QWEN3_8B_SPACE.spaceId : NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] },
-      mode: 'gpu', canServe: () => true, vecLoaded: true };
+      mode: 'gpu', canServe: () => true, vecLoaded: true, backstopFederation: { kind: 'none' } };
     if (how === 'pin') pinSpace(db, QWEN3_8B_SPACE.spaceId, 'cause test', e, ['state']); else reconcileVectorConsumers(db, e);
     const p = fake8b();
     await drainSpaceFamilies(db, p, { owner: 't', resolver: resolverFor(p), consumers: ['state'] });
@@ -135,7 +136,8 @@ describe('CP108 F: pin, follow and rollback record their --reason in the log lin
       ensureDir: () => {}, fileBytes: () => 0, rotate: () => {}, discard: () => {} });
   });
   afterEach(() => { __setEmbeddingOplogSeamsForTests(null); });
-  const e: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true };
+  const e: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true,
+    backstopFederation: { kind: 'none' } };
   test('each command\'s reason reads back from its own line; automatic lines carry none', async () => {
     const db = migratedDb(); addEntry(db, 'alpha');
     pinSpace(db, QWEN3_8B_SPACE.spaceId, '  pin reason P  ', e, ['state']);
@@ -175,7 +177,8 @@ describe('CP108 F: a completed target switches without waiting for another consu
     const db = migratedDb(path);
     for (let i = 0; i < 3; i++) addEntry(db, `state row ${i}`);
     seedReadyFiles(db, ['FILEMARK one: a file for the gated fill.', 'FILEMARK two: another file.']);
-    const e: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true };
+    const e: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true,
+      backstopFederation: { kind: 'none' } };
     pinSpace(db, QWEN3_8B_SPACE.spaceId, 'per-consumer test', e, ['state', 'files']);
     // The files fill blocks until released, so the files target is still filling when state completes.
     const eight = fake8b();
@@ -211,7 +214,8 @@ describe('CP108 F: every family searches read catches up before any target fills
     const dir = createIsolatedTestDir('cp108-read-first');
     const path = join(dir, 'sams.db');
     const db = migratedDb(path);
-    const env: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true };
+    const env: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true,
+      backstopFederation: { kind: 'none' } };
     const eight = fake8b();
     // Sessions already on the 8B (switched through the production path), with one row it has not embedded yet.
     seedSession(db, 'SESSIONMARK first session row', 0);
@@ -258,7 +262,8 @@ describe('CP108 F: every family searches read catches up before any target fills
   });
   test('roles: a drain limited to read roles leaves the target alone; one limited to target fills only it', async () => {
     const db = migratedDb(); addEntry(db, 'alpha'); addEntry(db, 'beta');
-    const env: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true };
+    const env: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true,
+      backstopFederation: { kind: 'none' } };
     pinSpace(db, QWEN3_8B_SPACE.spaceId, 'roles', env, ['state']);
     const p = fake8b();
     expect((await drainSpaceFamilies(db, p, { owner: 't', resolver: resolverFor(p), roles: ['active', 'retained'] })).embedded).toBe(0);
@@ -290,7 +295,8 @@ function atStoreFenceRead(db: Database, onFenceRead: () => void) {
   } }) as Database;
   return { proxy, fired: () => fired };
 }
-const env0 = (): SpaceSwitchEnvironment => ({ selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true });
+const env0 = (): SpaceSwitchEnvironment => ({ selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true,
+  backstopFederation: { kind: 'none' } });
 const claimedRows = (db: Database) => db.query<{ n: number }, []>(`SELECT count(*) AS n FROM vector_family_work WHERE state='claimed'`).get()!.n;
 
 describe('CP108 F: an error after the claim gives the pass\'s claims back at once', () => {
@@ -559,7 +565,7 @@ describe('CP108 F S2-02: a target parked by another window during a fill stops a
       provider.embedDocumentBatchAttributed = async (texts: string[]) => {
         if (first) {
           first = false;
-          if (park) reconcileConsumer(other, 'state', { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu',
+          if (park) reconcileConsumer(other, 'state', { backstopFederation: { kind: 'none' }, selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu',
             canServe: () => true, vecLoaded: true });
         }
         return normal(texts);

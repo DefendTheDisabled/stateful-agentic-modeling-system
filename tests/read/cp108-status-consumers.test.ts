@@ -38,6 +38,7 @@ afterEach(() => {
 });
 const fresh = () => { const db = migratedDb(); opened.push(db); return db; };
 const env = (over: Partial<SpaceSwitchEnvironment> = {}): SpaceSwitchEnvironment => ({
+  backstopFederation: { kind: 'none' },
   selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true, ...over });
 const STATE = ['state'] as const;
 const DEFAULT_CONFIG = { embedding_gpu_space: NOMIC_GPU_SPACE_LABEL, embedding_retired_spaces: [] as string[], embedding_mode: 'gpu' as const,

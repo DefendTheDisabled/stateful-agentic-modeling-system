@@ -902,7 +902,8 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     // CP-stm-108: the computer's space selection; servability is stream A's (S6), nomic-only until it is composed.
     spaceSwitch: { selection: { gpuSpace: resolvedConfig.embedding_gpu_space, retiredSpaces: resolvedConfig.embedding_retired_spaces },
       mode: resolvedConfig.embedding_mode ?? 'gpu', canServe: canServeHere(backgroundEmbeddingProvider), vecLoaded: dbVecLoaded,
-      federationRoot: workspaceRoot },
+      backstopFederation: federationSelection.kind === 'selected' || federationSelection.kind === 'unavailable'
+        ? { kind: 'configured', root: federationSelection.root } : { kind: 'none' } },
   });
   embeddingRecovery.start();
   samsDebug.info('plugin', 'Init complete', {

@@ -75,6 +75,7 @@ async function switched(inContext = true) {
   return db;
 }
 const env = (over: Partial<SpaceSwitchEnvironment> = {}): SpaceSwitchEnvironment => ({
+  backstopFederation: { kind: 'none' },
   selection: { gpuSpace: Q.spaceId, retiredSpaces: [TEST_VECTOR_SPACE.spaceId] }, mode: 'gpu', canServe: () => false, vecLoaded: true, ...over,
 });
 const tableExists = (db: Database, name: string) => !!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);

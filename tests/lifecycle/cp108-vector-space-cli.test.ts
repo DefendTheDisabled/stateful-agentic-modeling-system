@@ -14,7 +14,7 @@ import { createSpaceSwitchSupervisor, pinSpace, reconcileVectorConsumers, type S
 import {
   COMMAND_AUTHORITY, computerSpaceSettings, NOT_AN_OUTAGE_REMEDY, parseVectorSpaceArgs, runVectorSpaceCli,
 } from '../../scripts/vector-space.js';
-import { addEntry, fake8b, migratedDb, Q, resolverFor } from '../fixtures/cp108-families.js';
+import { addEntry, arrange, fake8b, migratedDb, Q, resolverFor } from '../fixtures/cp108-families.js';
 
 const opened: Database[] = [];
 beforeEach(() => __setEmbeddingOplogSeamsForTests({ append: () => {}, ensureDir: () => {}, fileBytes: () => 0, rotate: () => {}, discard: () => {} }));
@@ -38,7 +38,8 @@ function project(dir = root()) {
   return { db, path, dir };
 }
 const env = (over: Partial<SpaceSwitchEnvironment> = {}): SpaceSwitchEnvironment => ({
-  selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true, ...over });
+  selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true, vecLoaded: true,
+  backstopFederation: { kind: 'none' }, ...over });
 async function run(args: string[], environment: NodeJS.ProcessEnv = computer(null)) {
   const logs: string[] = [], errors: string[] = [];
   const log = spyOn(console, 'log').mockImplementation(value => { logs.push(String(value)); });
@@ -124,6 +125,31 @@ test('rollback swaps at once from the stored columns and pins; with nothing reta
   expect(result.out.consumers.entries[0]).toMatch(/^active nomic \(its space is recorded with its first vector\) since \S+$/);
   expect(readVectorConsumer(db, 'state')).toMatchObject({ active_table: 'vec_state_entries', retained_space: Q.spaceId,
     pin_reason: 'user: the 8B made a search worse' });
+});
+
+test('F2: the command has unknown federation context and performs no automatic retained-family backstop', async () => {
+  for (const role of ['active', 'retained'] as const) {
+    const { db, path } = project();
+    arrange(db, 'state', role);
+    db.exec("UPDATE vector_consumers SET retained_at='2000-01-01 00:00:00' WHERE consumer='state'");
+    const before = readVectorConsumer(db, 'state')!;
+    const result = await run(['--db', path, 'pin', before.active_space ?? NOMIC_GPU_SPACE_LABEL,
+      '--consumer', 'state', '--reason', 'intent only, not automatic expiry']);
+    expect(result.code).toBe(0);
+    expect(readVectorConsumer(db, 'state')!.retained_table).toBe(before.retained_table);
+    expect(result.out.results[0].changed).not.toContain('purge_retained');
+  }
+});
+
+test('F2: the command also keeps an expired parked target instead of running its backstop', async () => {
+  const { db, path } = project();
+  const target = arrange(db, 'state', 'parked');
+  db.exec("UPDATE vector_consumers SET parked_at='2000-01-01 00:00:00' WHERE consumer='state'");
+  const result = await run(['--db', path, 'pin', NOMIC_GPU_SPACE_LABEL,
+    '--consumer', 'state', '--reason', 'intent only, leave expiry to the plugin']);
+  expect(result.code).toBe(0);
+  expect(readVectorConsumer(db, 'state')!.target_table).toBe(target.lead);
+  expect(result.out.results[0].changed).not.toContain('drop_target');
 });
 
 test('status --all reads every active registered project read-only, so rarely opened projects that lag are visible', async () => {

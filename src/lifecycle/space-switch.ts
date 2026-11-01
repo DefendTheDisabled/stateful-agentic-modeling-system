@@ -66,6 +66,11 @@ const tableExists = (db: Database, table: string) => !!db.query("SELECT 1 FROM s
 
 // ─── Environment ───────────────────────────────────────────────────────────
 
+export type BackstopFederation =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'configured'; readonly root: string }
+  | { readonly kind: 'unknown' };
+
 export interface SpaceSwitchEnvironment {
   /** embedding_gpu_space and embedding_retired_spaces, from computer configuration only (mode.ts). */
   readonly selection: EmbeddingSpaceSelection;
@@ -75,9 +80,9 @@ export interface SpaceSwitchEnvironment {
   readonly canServe: (space: string) => boolean;
   /** sqlite-vec is loaded on the connection: structural actions (create, drop, purge) need it. */
   readonly vecLoaded: boolean;
-  /** The already-selected federation root. Unknown/unreadable means keep retained nomic at its automatic backstop.
-   * No registry read occurs until that backstop is due. An environment represents one project open. */
-  readonly federationRoot?: string | null;
+  /** Explicit caller fact: none has no peers; configured roots must be readable before nomic expires;
+   * unknown (intent-only commands) permits no automatic backstop. Read only when due, once per project open. */
+  readonly backstopFederation: BackstopFederation;
   readonly now?: () => Date;
 }
 /** Without stream A's broker context: nomic's legacy space can be re-made (its drains exist); no per-space family is
@@ -137,11 +142,12 @@ function backstopPassed(at: string | null, env: SpaceSwitchEnvironment): boolean
 
 // A blocked backstop is retried at the next open, not on every background recovery turn in this one.
 const backstopChecks = new WeakMap<SpaceSwitchEnvironment, WeakMap<Database, Map<VectorConsumer, string | null>>>();
-function readNomicBackstopBlocker(consumer: VectorConsumer, root: string | null | undefined): string | null {
-  if (!root) return 'federation_unreadable';
+function readNomicBackstopBlocker(consumer: VectorConsumer, context: BackstopFederation): string | null {
+  if (context.kind === 'none') return null;
+  if (context.kind === 'unknown') return 'federation_context_unknown';
   let fed: Database | undefined;
   try {
-    fed = openFederationReadonly(root);
+    fed = openFederationReadonly(context.root);
     for (const project of getRegisteredProjects(fed).filter(project => project.active)) {
       let peer: Database | undefined;
       try {
@@ -160,13 +166,14 @@ function readNomicBackstopBlocker(consumer: VectorConsumer, root: string | null 
   } catch { return 'federation_unreadable'; }
   finally { try { fed?.close(); } catch { /* read-only handle */ } }
 }
-function nomicBackstopAllowed(db: Database, consumer: VectorConsumer, env: SpaceSwitchEnvironment, retained: ConsumerFamily): boolean {
+function retainedBackstopAllowed(db: Database, consumer: VectorConsumer, env: SpaceSwitchEnvironment, retained: ConsumerFamily): boolean {
+  if (!retained.legacy && env.backstopFederation.kind !== 'unknown') return true;
   let perDatabase = backstopChecks.get(env);
   if (!perDatabase) { perDatabase = new WeakMap(); backstopChecks.set(env, perDatabase); }
   let checks = perDatabase.get(db);
   if (!checks) { checks = new Map(); perDatabase.set(db, checks); }
   if (!checks.has(consumer)) {
-    const blocker = readNomicBackstopBlocker(consumer, env.federationRoot);
+    const blocker = readNomicBackstopBlocker(consumer, env.backstopFederation);
     checks.set(consumer, blocker);
     if (blocker) {
       const space = familySpace(db, retained);
@@ -175,7 +182,7 @@ function nomicBackstopAllowed(db: Database, consumer: VectorConsumer, env: Space
   }
   return checks.get(consumer) === null;
 }
-export function wantedSelection(row: VectorConsumerRow, env: SpaceSwitchEnvironment): string | null {
+export function wantedSelection(row: VectorConsumerRow, env: Pick<SpaceSwitchEnvironment, 'selection' | 'mode'>): string | null {
   return row.pinned_space ?? (env.mode === 'gpu' ? env.selection.gpuSpace : null);
 }
 type NewTarget = { readonly set: SpaceFamilySet; readonly legacy: null } | { readonly set: null; readonly legacy: string };
@@ -205,12 +212,12 @@ function plan(db: Database, consumer: VectorConsumer, env: SpaceSwitchEnvironmen
   const actions: Action[] = [];
   if (retained && env.vecLoaded) {
     const retired = retiredSpace(db, env, retained);
-    if (retired || (backstopPassed(row.retained_at, env)
-      && (!retained.legacy || nomicBackstopAllowed(db, consumer, env, retained)))) {
+    if (retired || (backstopPassed(row.retained_at, env) && retainedBackstopAllowed(db, consumer, env, retained))) {
       actions.push({ kind: 'purge_retained', cause: retired ? 'retired' : 'backstop' }); retained = null;
     }
   }
-  if (target?.parked && env.vecLoaded && (retiredSpace(db, env, target) || backstopPassed(row.parked_at, env))) {
+  if (target?.parked && env.vecLoaded && (retiredSpace(db, env, target)
+    || (env.backstopFederation.kind !== 'unknown' && backstopPassed(row.parked_at, env)))) {
     actions.push({ kind: 'drop_target', cause: retiredSpace(db, env, target) ? 'retired' : 'backstop' }); target = null;
   }
   const wanted = wantedSelection(row, env);
@@ -809,7 +816,7 @@ export function spaceSwitchStatus(db: Database, env?: Pick<SpaceSwitchEnvironmen
         legacy: family.legacy, present: family.present, parked: family.parked, counts, rowsWithThreeOrMoreAttempts: attempts };
     };
     const active = families.find(f => f.role === 'active')!, target = families.find(f => f.role === 'target'), retained = families.find(f => f.role === 'retained');
-    const wanted = env ? wantedSelection(row, { ...env, canServe: () => false, vecLoaded: false }) : row.pinned_space;
+    const wanted = env ? wantedSelection(row, env) : row.pinned_space;
     const wantedRole = !wanted ? null : familyMatches(db, active, wanted) ? 'active' as const
       : retained && familyMatches(db, retained, wanted) ? 'retained' as const : target && familyMatches(db, target, wanted) ? 'target' as const : 'other' as const;
     const workTables = families.flatMap(f => f.set ? [f.set.lead, ...(f.set.pieces ? [f.set.pieces] : [])] : []);

@@ -153,7 +153,8 @@ export async function runVectorSpaceCli(args = process.argv.slice(2), environmen
     db = new Database(parsed.database!, { create: false, readwrite: true });
     db.exec('PRAGMA busy_timeout=2000');
     const vecLoaded = loadExtensions(db).vecLoaded;
-    const env: SpaceSwitchEnvironment = { selection: settings.selection, mode: settings.mode, canServe: () => false, vecLoaded };
+    const env: SpaceSwitchEnvironment = { selection: settings.selection, mode: settings.mode, canServe: () => false, vecLoaded,
+      backstopFederation: { kind: 'unknown' } };
     const consumers = parsed.consumers ?? VECTOR_CONSUMERS;
     const results: CommandResult[] = parsed.command === 'pin' ? pinSpace(db, parsed.space!, parsed.reason!, env, consumers)
       : parsed.command === 'follow' ? followSelection(db, parsed.reason!, env, consumers)

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import * as federation from '../../src/core/federation.js';
 import { __setEmbeddingOplogSeamsForTests } from '../../src/core/embedding-operational-log.js';
 import { readVectorConsumer } from '../../src/embedding/space-families.js';
-import { reconcileVectorConsumers } from '../../src/lifecycle/space-switch.js';
+import { reconcileVectorConsumers, type BackstopFederation, type SpaceSwitchEnvironment } from '../../src/lifecycle/space-switch.js';
 import { arrange, migratedDb, Q } from '../fixtures/cp108-families.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
@@ -38,11 +38,50 @@ function setup(peer8b = false) {
   if (peer8b) arrange(peer, 'state', 'active');
   local.exec("UPDATE vector_consumers SET retained_at='2026-01-01 00:00:00' WHERE consumer='state'");
   const env = () => ({ selection: { gpuSpace: Q.spaceId, retiredSpaces: [] as string[] },
-    mode: 'gpu' as const, canServe: () => false, vecLoaded: true, federationRoot: root,
+    mode: 'gpu' as const, canServe: () => false, vecLoaded: true, backstopFederation: { kind: 'configured' as const, root },
     now: () => new Date('2026-05-01T00:00:00Z') });
   return { local, peer, fed, root, env };
 }
 const retained = (db: Database) => readVectorConsumer(db, 'state')!.retained_table;
+const contextEnv = (backstopFederation: BackstopFederation): SpaceSwitchEnvironment => ({
+  selection: { gpuSpace: Q.spaceId, retiredSpaces: [] }, mode: 'gpu', canServe: () => false,
+  vecLoaded: true, backstopFederation, now: () => new Date('2026-05-01T00:00:00Z'),
+});
+
+test('F2: known no-federation mode expires retained nomic without a federation read', () => {
+  const { local } = setup();
+  const reads = spyOn(federation, 'openFederationReadonly');
+  try {
+    reconcileVectorConsumers(local, contextEnv({ kind: 'none' }));
+    expect(retained(local)).toBeNull();
+    expect(reads).not.toHaveBeenCalled();
+    expect(logs.filter(line => line.action === 'retained_purged')).toMatchObject([{ cause: 'backstop' }]);
+    expect(logs.filter(line => line.action === 'retained_kept')).toHaveLength(0);
+  } finally { reads.mockRestore(); }
+});
+
+test('F2: a configured but unreadable federation keeps nomic, not a single-project all-clear', () => {
+  const { local, root } = setup(true), missing = join(root, 'no-federation');
+  const reads = spyOn(federation, 'openFederationReadonly');
+  try {
+    reconcileVectorConsumers(local, contextEnv({ kind: 'configured', root: missing }));
+    expect(retained(local)).toBe('vec_state_entries');
+    expect(reads).toHaveBeenCalledWith(missing);
+    expect(logs.filter(line => line.action === 'retained_kept')).toMatchObject([{ reason: 'federation_unreadable' }]);
+  } finally { reads.mockRestore(); }
+});
+
+test('F2: unknown caller context keeps nomic and records that distinct cause once without a registry read', () => {
+  const { local } = setup(true), e = contextEnv({ kind: 'unknown' });
+  const reads = spyOn(federation, 'openFederationReadonly');
+  try {
+    reconcileVectorConsumers(local, e);
+    reconcileVectorConsumers(local, e);
+    expect(retained(local)).toBe('vec_state_entries');
+    expect(reads).not.toHaveBeenCalled();
+    expect(logs.filter(line => line.action === 'retained_kept')).toMatchObject([{ reason: 'federation_context_unknown' }]);
+  } finally { reads.mockRestore(); }
+});
 
 test('due + nomic-active registered peer keeps the family, logs its cause once, and rechecks on the next open', () => {
   const { local, peer, env } = setup(), e = env();
@@ -111,7 +150,7 @@ test('explicit retirement bypasses the backstop guard, even with a nomic-active 
 
 test('due + no readable selected federation keeps the retained family, not an inferred all-clear', () => {
   const { local, root, env } = setup(true);
-  reconcileVectorConsumers(local, { ...env(), federationRoot: join(root, 'no-federation') });
+  reconcileVectorConsumers(local, { ...env(), backstopFederation: { kind: 'configured', root: join(root, 'no-federation') } });
   expect(retained(local)).toBe('vec_state_entries');
   expect(logs.filter(line => line.action === 'retained_kept')).toMatchObject([{ reason: 'federation_unreadable' }]);
 });
