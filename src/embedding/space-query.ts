@@ -11,8 +11,8 @@
 import type { EmbeddingProvider } from '../types.js';
 import type { MeaningSkipReason } from './vector-space.js';
 import { labelFor, NOMIC_GPU_SPACE_LABEL, QWEN3_8B_SPACE } from './vector-space.js';
-import { spaceHealth, tagSpaceProvider } from './space-health.js';
-import { bindingSpaceRefusal, composeSpaceBroker, markSpaceRefused, spaceBrokerPrecondition, spaceRuntimeDirectory,
+import { liftSpaceRefusal, spaceHealth, tagSpaceProvider } from './space-health.js';
+import { bindingSpaceRefusal, composeSpaceBroker, markSpaceRefused, setupRefusalLifted, spaceBrokerPrecondition, spaceRuntimeDirectory,
   type SpaceBrokerOptions } from './broker/space-broker.js';
 import { loadGpuRecoverySnapshot, machineBootEpochMs } from './broker/failure-record.js';
 import { resolveRuntimeDirectoryWithBranch } from './broker/discovery.js';
@@ -63,7 +63,8 @@ function recoveryGate(options: SpaceBrokerOptions, now: number):
  * The facts that decide whether this computer serves a space at all, shared by spaceProviders and
  * spaceServableHere. Process-free: it never composes a broker, starts a supervisor or worker, or reads the model.
  * Cost: a WeakMap lookup and the in-process health cell; only during a declared 8B outage, one read of the realm's
- * small refusal record plus three stats (bindingSpaceRefusal).
+ * small refusal record plus up to 58 stats (bindingSpaceRefusal); only while a setup refusal holds, up to 58 stats
+ * (the 57 pinned files and the receipt; it stops at the first changed one). No timer.
  */
 type SpaceGate =
   | { readonly kind: 'nomic' }
@@ -83,7 +84,15 @@ function spaceGate(provider: EmbeddingProvider, spaceId: string): SpaceGate {
   const precondition = spaceBrokerPrecondition(QWEN3_8B_SPACE, options);
   if (precondition !== null) return { kind: 'refused', reason: precondition };
   const health = spaceHealth(spaceId);
-  if (health.state === 'unservable') return { kind: 'refused', reason: health.reason ?? 'space_unavailable_here' };
+  if (health.state === 'unservable') {
+    // 2.2.5: a setup refusal is retried once a watched file changed after it (a replaced or newly copied file);
+    // the call that sees the change starts that retry. A capacity refusal holds for the process: the card's total
+    // memory cannot change while it runs, so only a restart retries it.
+    const lifted = health.reason === 'model_setup_refused' && health.refusedAtMs !== undefined
+      && setupRefusalLifted(options, health.refusedAtMs);
+    if (!lifted) return { kind: 'refused', reason: health.reason ?? 'space_unavailable_here' };
+    liftSpaceRefusal(spaceId);
+  }
   if (health.state === 'outage') {
     // A realm that refused setup or capacity exits like an outage; its record says which (2.2.5).
     const refused = bindingSpaceRefusal(QWEN3_8B_SPACE, options);

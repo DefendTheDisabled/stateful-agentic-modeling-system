@@ -6,8 +6,11 @@ import { FATAL_CLASSES, GPU_INCIDENT_CLASSIFIER_CARRY_BYTES, GPU_INCIDENT_LOG_RO
   GPU_RECOVERY_STABLE_MS, type FatalClass } from './constants.js';
 
 export const GPU_INCIDENT_FILE = 'gpu-incidents.jsonl';
+/** `port_unavailable` (CP-stm-108 2.2.5, S1-02): the engine worker found no free loopback port in five fresh tries. It keeps
+ * CP-106's counted path by owner decision, and is named here so status and the incident log show it is not a GPU fault.
+ * Only the 8B realm's log can hold it. */
 export const GPU_INCIDENT_CAUSES = ['gpu_out_of_memory', 'device_removed', 'device_hung',
-  'driver_timeout', 'adapter_unavailable', 'other_gpu_runtime', 'none'] as const;
+  'driver_timeout', 'adapter_unavailable', 'other_gpu_runtime', 'none', 'port_unavailable'] as const;
 export type GpuIncidentCause = typeof GPU_INCIDENT_CAUSES[number];
 /** CP-stm-108 C19: incidents are binding-typed; the engine binding joins CP-106's. */
 export const GPU_INCIDENT_BINDINGS = ['webgpu/fp16', 'llamacpp-cuda/q8_0'] as const;
@@ -106,7 +109,7 @@ export class GpuStderrClassifier {
       // so its incident cause arrives here already classified (C19), never as server text.
       if (this.llama === null) {
         this.llama = parseLlamaFailureLine(text);
-        const cause = this.llama?.kind === 'gpu_incident' ? this.llama.cause : 'none';
+        const cause = this.llama?.kind === 'gpu_incident' ? this.llama.cause : this.llama?.kind === 'port_unavailable' ? 'port_unavailable' : 'none';
         if ((GPU_INCIDENT_CAUSES as readonly string[]).includes(cause) && cause !== 'none'
           && (this.classified === 'none' || this.classified === 'other_gpu_runtime')) this.classified = cause as GpuIncidentCause;
       }
