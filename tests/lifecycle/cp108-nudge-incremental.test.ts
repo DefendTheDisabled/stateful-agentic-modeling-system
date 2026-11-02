@@ -18,7 +18,7 @@ import { describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import { join } from 'node:path';
 import { createEmbeddingRecoveryRuntime } from '../../src/lifecycle/embedding-recovery-runtime.js';
-import { drainSpaceFamilies } from '../../src/lifecycle/space-migration.js';
+import { drainSpaceFamilies, type SpaceProviderResolver } from '../../src/lifecycle/space-migration.js';
 import { nudgeDrains } from '../../src/write/embedding-route.js';
 import { embedPendingChunks } from '../../src/session/session-embeddings.js';
 import { runVectorCurrencyJob, vectorCurrencyJobWork, VECTOR_JOB_CHECKPOINT_PREFIX } from '../../src/lifecycle/vector-currency.js';
@@ -26,7 +26,7 @@ import { legacySpaceForBinding, NOMIC_GPU_SPACE_LABEL, QWEN3_8B_SPACE } from '..
 import { createSpaceSwitchSupervisor, pinSpace, type SpaceSwitchEnvironment } from '../../src/lifecycle/space-switch.js';
 import { readVectorConsumer } from '../../src/embedding/space-families.js';
 import { __setEmbeddingOplogSeamsForTests } from '../../src/core/embedding-operational-log.js';
-import { GPU_ATTR, seedSession, unit, WriterProvider } from '../fixtures/cp106-writer-fixture.js';
+import { GPU_ATTR, seedReadyFiles, seedSession, unit, WriterProvider } from '../fixtures/cp106-writer-fixture.js';
 import { addEntry, arrange, fake8b, longText, migratedDb, resolverFor, set8b, type FakeProvider } from '../fixtures/cp108-families.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
@@ -425,5 +425,64 @@ describe('CP-086 owner C8 F1: a nudge examines only changed rows', () => {
       expect(targetCounts(late).length).toBeGreaterThan(0);
       expect(readVectorConsumer(db, 'state')!.active_table).toBe(stateTarget);
     } finally { runtime?.dispose(); abort.abort(); db.close(); __setEmbeddingOplogSeamsForTests(null); }
+  });
+
+  /** Sessions on the 8B (so messages nudge), the given consumers pinned to the 8B as targets and filled; nomic current;
+   * a runtime on the switch supervisor whose 8B realm serves while `serving()` holds. */
+  async function partial(label: string, targets: ('state' | 'files')[], serving: () => boolean) {
+    __setEmbeddingOplogSeamsForTests({ append: () => {}, ensureDir: () => {}, fileBytes: () => 0, rotate: () => {}, discard: () => {} });
+    const path = join(createIsolatedTestDir(`cp108-nudge-${label}`), 'sams.db');
+    const db = migratedDb(path);
+    const clock = { now: Date.now() };
+    const e: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true,
+      vecLoaded: true, backstopFederation: { kind: 'none' }, now: () => new Date(clock.now) };
+    const eight = fake8b(), abort = new AbortController();
+    const resolver: SpaceProviderResolver = space => resolverFor(serving() ? eight : null)(space);
+    for (let i = 0; i < 20; i++) seedSession(db, `session row ${i}`, i, `ses_hist_${i % 3}`);
+    for (let i = 0; i < 5; i++) addEntry(db, `state row ${i}`);
+    seedReadyFiles(db, ['FILEMARK one: a file for the files target.', 'FILEMARK two: another file.']);
+    pinSpace(db, QWEN3_8B_SPACE.spaceId, 'sessions on the 8B', e, ['sessions']);
+    await drainSpaceFamilies(db, eight, { owner: 'fill', resolver: resolverFor(eight), consumers: ['sessions'] });
+    expect((await createSpaceSwitchSupervisor(db, e, resolverFor(eight)).advance()).switched).toEqual(['sessions']);
+    pinSpace(db, QWEN3_8B_SPACE.spaceId, 'targets to the 8B', e, targets);
+    await drainSpaceFamilies(db, eight, { owner: 'fill', resolver: resolverFor(eight), consumers: targets });
+    for (const t of ['session_message_embeddings', 'state_entries', 'project_files']) db.query(`UPDATE ${t} SET embedding_status='complete' WHERE embedding_status='pending'`).run();
+    const rec = recorder(db);
+    const runtime = createEmbeddingRecoveryRuntime({ db, dbPath: path, owner: `cp108-nudge-${label}`, provider: new WriterProvider(), vecAvailable: true,
+      signal: abort.signal, watcher: () => null, sessionRunner: { resumePending: async () => 0 } as never, spaceSwitch: e, spaceResolver: resolver });
+    const p = { rec, idle: async () => { for (let i = 0; i < 3; i++) { await Bun.sleep(5); await runtime.whenIdle(); } } };
+    const close = () => { runtime.dispose(); abort.abort(); db.close(); __setEmbeddingOplogSeamsForTests(null); };
+    return { db, e, clock, eight, runtime, p, close };
+  }
+  const FAMILY_COUNTS = 'SELECT count(*) AS current, coalesce(sum(done),0) AS complete';
+  const familyCountReads = (sqls: string[]) => sqls.filter(sql => norm(sql).includes(FAMILY_COUNTS));
+
+  // C8 F1 audit follow-up (owner, F4 residual): a target deferred because the file source is not ready or the realm is not
+  // serving is not recounted by a nudge (familyCounts reads the whole population). Its ways out recount and advance: the
+  // file source ready again (here by the manifest alone, with no receipt change) and the realm serving again.
+  test('a deferred target is not recounted by a nudge; readiness and serving again recount it and it switches', async () => {
+    for (const arm of ['files', 'realm'] as const) {
+      let serving = true;
+      const consumer = arm === 'files' ? 'files' : 'state';
+      const f = await partial(`deferred-${arm}`, [consumer], () => serving);
+      try {
+        const target = readVectorConsumer(f.db, consumer)!.target_table!;
+        // Deferral: an unclassified manifest error (readiness without a receipt change), or the realm stopping.
+        const probe = f.db.query<{ id: number }, []>('SELECT min(id) AS id FROM project_file_manifest').get()!.id;
+        if (arm === 'files') f.db.query("UPDATE project_file_manifest SET index_status='error', error_message='c8f1 probe' WHERE id=?").run(probe);
+        else serving = false;
+        expect(familyCountReads(await during(f.p, () => { void f.runtime.resume('startup'); })).length).toBeGreaterThan(0); // calibration
+        expect(readVectorConsumer(f.db, consumer)!.check_result).toMatch(arm === 'files' ? /^deferred:file_source_/ : /^deferred:realm_not_serving/);
+        seedSession(f.db, `a live message while the ${consumer} target is deferred`, 20, 'ses_live');
+        expect(familyCountReads(await during(f.p, () => nudgeDrains(f.db)))).toEqual([]);
+        expect(familyCountReads(await during(f.p, () => nudgeDrains(f.db)))).toEqual([]);
+        expect(readVectorConsumer(f.db, consumer)!.target_table).toBe(target);
+        // The way out: the next nudge recounts, and the target switches.
+        if (arm === 'files') f.db.query("UPDATE project_file_manifest SET index_status='indexed', error_message=NULL WHERE id=?").run(probe);
+        else serving = true;
+        expect(familyCountReads(await during(f.p, () => nudgeDrains(f.db))).length).toBeGreaterThan(0);
+        expect(readVectorConsumer(f.db, consumer)!.active_table).toBe(target);
+      } finally { f.close(); }
+    }
   });
 });

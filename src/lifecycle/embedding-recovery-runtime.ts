@@ -116,8 +116,9 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
   // record and its recovery pump keep counting nomic's own work.
   const resolver = options.spaceResolver ?? defaultSpaceProviderResolver(provider);
   const switcher = options.spaceSwitch && options.vecAvailable ? createSpaceSwitchSupervisor(db, options.spaceSwitch, resolver) : null;
-  // A nudge-only run's advance (GPT audit F4): a target still filling or an active family still catching up is recounted
-  // only once its pending work could have changed (the supervisor's pendingDueAt), not on every message.
+  // A nudge-only run's advance (GPT audit F4): a target still filling or deferred, or an active family still catching up,
+  // is recounted only once that could have changed (the supervisor's PendingSince), not on every message. A run whose
+  // count turned full (signature changed, a family serving again) advances as a full run.
   const advanceSwitch = async () => { if (switcher && live()) {
     try { await switcher.advance(signal, { nudge: runTrigger === 'nudge' && !fullRun && served === requests }); } catch (error) { logError(error); }
   } };
