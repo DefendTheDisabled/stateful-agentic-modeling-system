@@ -262,9 +262,11 @@ describe('CP-stm-085 A2 / B7 — actual replacement routes in recorded recent ch
     // B7 renders every retirement from the shared replacement helper: kind, event count (creation + retirement), destination.
     // CP-stm-088 C1: a replacement row describes the current entry; the retired ID is only the arrow's origin, and a
     // current entry already shown above (here the pinned destinations) is not summarized again.
-    expect(body).toContain('superseded ×2 · test-project:2 → test-project:3 Title 3 (observation) — (shown above)');
-    expect(body).toContain('superseded ×2 · test-project:1 → test-project:3 Title 3 (observation) — (shown above)');
-    expect(body).toContain('merged ×2 · test-project:4 → test-project:5 Title 5 (observation) — (shown above)');
+    // CP-stm-117 C2: a chain converges on one line for its current endpoint, counting every member's events (1 and 2:
+    // creation + retirement each; 3: its creation) and the replaced entries; no arrow or predecessor ID is printed.
+    expect(body).toContain('· changed ×5 · test-project:3 Title 3 (observation) — (shown above) (replaces 2 entries)');
+    expect(body).toContain('· changed ×3 · test-project:5 Title 5 (observation) — (shown above) (replaces 1 entry)');
+    expect(body).not.toContain('test-project:2 → '); expect(body).not.toContain('test-project:1 → '); expect(body).not.toContain('test-project:4 → ');
     expect(body).not.toContain('test-project:1 Title 1'); expect(body).not.toContain('test-project:4 Title 4');
     expect(body).toContain('invalidated ×2 · test-project:6 Title 6 (observation)');
     expect(body).toContain('superseded ×2 · test-project:7 Title 7 (no current successor) (observation)');
@@ -272,8 +274,9 @@ describe('CP-stm-085 A2 / B7 — actual replacement routes in recorded recent ch
     expect(body).not.toContain('replaced by unknown');
     expect(body).not.toContain('fields changed:');
     const recent = state.snapshot!.recent;
-    expect(recent.find(e => e.entry_id === 'test-project:1')).toMatchObject({
-      event_kind: 'superseded', has_replacement_route: true, current_replacement: { entry_id: 'test-project:3' } });
+    expect(recent.find(e => e.entry_id === 'test-project:3')).toMatchObject({
+      event_kind: 'changed', event_count: 5, replaced_entries: 2, has_replacement_route: false, current_replacement: null });
+    expect(recent.some(e => e.entry_id === 'test-project:1' || e.entry_id === 'test-project:2' || e.entry_id === 'test-project:4')).toBe(false);
     expect(recent.find(e => e.entry_id === 'test-project:6')).toMatchObject({
       event_kind: 'invalidated', has_replacement_route: false, current_replacement: null });
     expect(recent.find(e => e.entry_id === 'test-project:7')).toMatchObject({

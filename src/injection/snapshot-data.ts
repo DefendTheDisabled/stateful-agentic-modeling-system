@@ -221,9 +221,35 @@ export function recentEvents(
       has_replacement_route: route?.immediate !== null && route?.immediate !== undefined,
     });
   }
-  // Suppress a creation already explained by retirement, never a later revision/status event.
-  const events = projected.filter(event => event.event_kind !== 'created' || !namedCreations.has(event.entry_id))
-    .sort((a, b) => b.at - a.at || a.entry_id.localeCompare(b.entry_id))
+  // CP-stm-117 C2: before the cap, every projected row of any age is grouped by its current endpoint (never by title,
+  // topic or subject). A group with a replaced source becomes one line describing the endpoint: its newest member's time,
+  // the members' lifetime recorded events summed (an eligible endpoint's own counted once; a retirement is never also a
+  // status revision) and how many replaced sources it counts. Grouping comes before successor-creation suppression, so
+  // an eligible endpoint's creation is counted in its group rather than suppressed away. A row with no current endpoint
+  // keeps its own key and its retirement wording; the seven-day count above is of source rows, unchanged.
+  const groups = new Map<string, Array<SnapshotEvent & { at: number }>>();
+  for (const event of projected) {
+    const key = event.current_replacement?.entry_id ?? event.entry_id;
+    const members = groups.get(key);
+    if (members) members.push(event); else groups.set(key, [event]);
+  }
+  const lines: Array<SnapshotEvent & { at: number }> = [];
+  for (const members of groups.values()) {
+    const replaced = members.filter(event => event.current_replacement !== null);
+    if (!replaced.length) {
+      // Only the row keyed by its own ID: its existing form. Suppress a creation already explained by retirement,
+      // never a later revision/status event.
+      for (const event of members) if (event.event_kind !== 'created' || !namedCreations.has(event.entry_id)) lines.push(event);
+      continue;
+    }
+    const at = Math.max(...members.map(event => event.at));
+    lines.push({
+      ...replaced[0].current_replacement!, at, event_at: isoInstant(at), event_kind: 'changed',
+      event_count: members.reduce((sum, event) => sum + event.event_count, 0), replaced_entries: replaced.length,
+      current_replacement: null, has_replacement_route: false,
+    });
+  }
+  const events = lines.sort((a, b) => b.at - a.at || a.entry_id.localeCompare(b.entry_id))
     .slice(0, 25).map(({ at: _at, ...event }) => event);
   return { events, sevenDayCount: changed.size };
 }

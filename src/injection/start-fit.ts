@@ -36,17 +36,30 @@ export const START_FIT_MAX_POINTERS = 32;
 export const START_FIT_ASSESSMENT = { subject_type: 'concept', subject_id: 'start-fit-assessment', section: 'start-fit' } as const;
 /** Current assessment entries read per check, newest first. */
 const ASSESSMENTS_READ = 20;
-const TAG = /^startfit-a(\d+)-b(\d+)-c(\d+)-p(\d+)$/;
+/** CP-stm-117 C4: an assessment tag, with the held size it assessed (`-h…`) or, written before sizes were recorded, without. */
+const TAG = /^startfit-a(\d+)-b(\d+)-c(\d+)-p(\d+)(?:-h(\d+))?$/;
+/**
+ * CP-stm-117 C4 (v0.4, from CP-stm-119 §2.7): an assessment covers a held size up to this factor of the size it assessed;
+ * a tag without a size, up to this factor of the allowance. An engineering constant, adjustable from field evidence.
+ */
+export const START_FIT_GROWTH = 1.2;
 
 export const START_FIT_SECTIONS = ['backbone', 'collaborators', 'pins'] as const;
 export type StartFitSection = typeof START_FIT_SECTIONS[number];
 export type StartFitCounts = Record<StartFitSection, number>;
 
-/** What an assessment covers: the held allowance and how many entries each model section showed as summaries. */
-export interface StartFitCondition { allowance: number; shortened: StartFitCounts }
+/**
+ * What an assessment covers: the held allowance, how many entries each model section showed as summaries and the held
+ * size in whole rendered tokens (CP-stm-117 C4; null for a tag written before sizes were recorded).
+ */
+export interface StartFitCondition { allowance: number; shortened: StartFitCounts; held: number | null }
+/** A sampled start's condition: its size is always known. */
+export type SampledCondition = StartFitCondition & { held: number };
 
 /** One observed start day: the latest recording composition on that UTC date that changed what the day says. */
-export interface StartFitSample extends StartFitCondition {
+export interface StartFitSample {
+  allowance: number;
+  shortened: StartFitCounts;
   /** UTC date, YYYY-MM-DD. */
   day: string;
   /** Selection instant, ISO 8601 UTC. */
@@ -93,21 +106,42 @@ const isMisfit = (day: Pick<StartFitSample, 'shortened'>) => START_FIT_SECTIONS.
 const counts = (pick: (key: StartFitSection) => number) =>
   Object.fromEntries(START_FIT_SECTIONS.map(key => [key, pick(key)])) as StartFitCounts;
 
-/** The tag naming a condition, e.g. `startfit-a25000-b4-c11-p12`: allowance, then backbone, collaborators, pins. */
+/**
+ * CP-stm-117 C4: a sample's condition. Its size H is the sample's stored `held_tokens` rounded to a whole token, derived
+ * on read (version-1 records already hold `held_tokens`; no second size field is stored, nothing is backfilled).
+ */
+export const sampleCondition = (sample: Pick<StartFitSample, 'allowance' | 'shortened' | 'held_tokens'>): SampledCondition => ({
+  allowance: sample.allowance, shortened: counts(key => sample.shortened[key]), held: Math.round(sample.held_tokens),
+});
+
+/**
+ * The tag naming a condition, e.g. `startfit-a25000-b4-c11-p12-h25990`: allowance, then backbone, collaborators, pins,
+ * then the held size (CP-stm-117 C4). A condition parsed from a tag without a size renders without `-h`.
+ */
 export const conditionTag = (condition: StartFitCondition) =>
-  `startfit-a${condition.allowance}-b${condition.shortened.backbone}-c${condition.shortened.collaborators}-p${condition.shortened.pins}`;
+  `startfit-a${condition.allowance}-b${condition.shortened.backbone}-c${condition.shortened.collaborators}-p${condition.shortened.pins}` +
+  (condition.held === null ? '' : `-h${condition.held}`);
 
 export function parseConditionTag(tag: unknown): StartFitCondition | null {
   const match = typeof tag === 'string' ? TAG.exec(tag) : null;
   if (!match) return null;
   const [allowance, backbone, collaborators, pins] = match.slice(1, 5).map(Number);
-  if (![allowance, backbone, collaborators, pins].every(Number.isSafeInteger)) return null;
-  return { allowance, shortened: { backbone, collaborators, pins } };
+  const held = match[5] === undefined ? null : Number(match[5]);
+  if (![allowance, backbone, collaborators, pins, held ?? 0].every(Number.isSafeInteger)) return null;
+  return { allowance, shortened: { backbone, collaborators, pins }, held };
 }
 
-/** An assessment of `assessed` covers `current`: same allowance, and no section has more entries shortened now. */
-export const covers = (assessed: StartFitCondition, current: StartFitCondition) =>
-  assessed.allowance === current.allowance && START_FIT_SECTIONS.every(key => assessed.shortened[key] >= current.shortened[key]);
+/** The largest whole held size an assessed size (or, for a tag without one, the allowance) covers; exact at the bound. */
+const growthLimit = (size: number) => Math.floor(START_FIT_GROWTH * size + 1e-6);
+
+/**
+ * An assessment of `assessed` covers `current`: same allowance, no section has more entries shortened now, and the held
+ * size has not grown past START_FIT_GROWTH times the assessed size (inclusive, so an assessment covers its own sample).
+ * A tag without a size covers while the held size is at most START_FIT_GROWTH times the allowance (CP-stm-117 C4 v0.4).
+ */
+export const covers = (assessed: StartFitCondition, current: SampledCondition) =>
+  assessed.allowance === current.allowance && START_FIT_SECTIONS.every(key => assessed.shortened[key] >= current.shortened[key])
+  && current.held <= growthLimit(assessed.held ?? assessed.allowance);
 
 /**
  * What one composed start says about fit, or null when it cannot say: an unknown roster (every profile renders, so
@@ -286,7 +320,7 @@ export function readStartFitAssessments(db: Database): StartFitAssessment[] {
 }
 
 /** The first current assessment whose recorded condition covers the latest sample's, or null. */
-export const coveringAssessment = (latest: StartFitCondition, assessments: StartFitAssessment[]) =>
+export const coveringAssessment = (latest: SampledCondition, assessments: StartFitAssessment[]) =>
   assessments.find(entry => entry.conditions.some(condition => covers(condition, latest))) ?? null;
 
 const SECTION_NAMES: Record<StartFitSection, string> = {
@@ -309,14 +343,14 @@ export function formatStartFitNotice(pattern: StartFitPattern): string | null {
     + `at an advisory held allowance of ${tokens(latest.allowance)} rendered tokens. `
     + `Latest sample (${latest.at.slice(0, 16)}Z): ${shortened} shown as summaries${over}; `
     + `everything except the index took ${tokens(latest.held_tokens)} rendered tokens and would take about ${tokens(latest.full_fit_tokens)} with nothing shortened. `
-    + `This condition is \`${conditionTag(latest)}\`. Assess it within this request as Session-start model curation, item 11, Start fit, describes.`;
+    + `This condition is \`${conditionTag(sampleCondition(latest))}\`. Assess it within this request as Session-start model curation, item 11, Start fit, describes.`;
 }
 
 /** B1's predicate, shared with D1: the pattern holds and no current assessment covers the latest sample. */
 export function startFitNoticeDue(record: StartFitRecord | null, read: () => StartFitAssessment[]): { pattern: StartFitPattern; due: boolean; covering: StartFitAssessment | null } {
   const pattern = startFitPattern(record);
   if (!pattern.holds || !pattern.latest) return { pattern, due: false, covering: null };
-  const covering = coveringAssessment(pattern.latest, read());
+  const covering = coveringAssessment(sampleCondition(pattern.latest), read());
   return { pattern, due: !covering, covering };
 }
 
@@ -335,11 +369,11 @@ export function startFitStatus(db: Database, raw: string | null | undefined, pro
     const pattern = startFitPattern(parsed.record);
     const latest = pattern.latest;
     // Coverage of the latest condition is reported whether or not the pattern holds; the notice needs both.
-    const covering = latest ? coveringAssessment(latest, assessments) : null;
+    const covering = latest ? coveringAssessment(sampleCondition(latest), assessments) : null;
     return {
       pattern_holds: pattern.holds, notice_due: pattern.holds && !covering,
       misfit_days: pattern.misfit_days, observed_days: pattern.observed_days,
-      condition: latest ? conditionTag(latest) : null,
+      condition: latest ? conditionTag(sampleCondition(latest)) : null,
       // CP-stm-104: the ordinary view leaves the sample's console fields out, so its output is unchanged.
       latest: latest ? (({ held_cited_not_current: _h, stale_pointers: _s, ...rest }) => ({ ...rest, ids: latest.ids.map(display) }))(latest) : null,
       days: parsed.record.days.map(day => ({ day: day.day, allowance: day.allowance, shortened: day.shortened })),

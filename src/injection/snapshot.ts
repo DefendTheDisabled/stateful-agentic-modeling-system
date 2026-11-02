@@ -11,7 +11,9 @@ import { readSnapshotData, isCurrentStartRow, isSessionPerformance, isProfile, n
   readActiveDays, readAgentActivity, limitOrigin, limitReach, triggerPhrases, type SnapshotRow } from './snapshot-data.js';
 import { ratingCarryEnabled } from '../constants.js';
 import { validQueryVector, readStartIndexEvidence, rankStartIndex, fitStartIndex, startIndexCapacity, curatedPrefix,
-  selectTaskBlock, namedOpeningEntries, type TaskBlock } from './start-index.js';
+  selectTaskBlock, namedOpeningEntries, readHopEvidence, hopCandidates, appendHop, type TaskBlock, type HopEvidence,
+  type FittedStartIndex } from './start-index.js';
+import { samsDebug } from '../core/debug.js';
 import { measureStateBlock, heldSectionLength, heldCitations, citedNumbers, HELD_SECTIONS } from './formatting.js';
 import { findReplacement, findReplacements } from '../core/replacement.js';
 import { hasTriggerMatch } from '../read/search.js';
@@ -302,6 +304,20 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
   // The planner assembles many candidates; a full entry's hashes are computed once per selection.
   const fullEntries = new Map<number, ReturnType<typeof fullEntry>>();
   const cachedFull = (row: SnapshotRow) => { let entry = fullEntries.get(row.id); if (!entry) { entry = fullEntry(row, data); fullEntries.set(row.id, entry); } return entry; };
+  // CP-stm-117 C1: the hop's citations and their currency are read once per selection, when a named block first has
+  // current endpoints; every representation then filters them (null: the read failed, and no start gets a hop).
+  let hopEvidence: HopEvidence | null | undefined;
+  const hopFor = (endpoints: string[]): HopEvidence | null => {
+    if (hopEvidence === undefined) {
+      try { hopEvidence = readHopEvidence(db, data, input.projectName, uuid, endpoints); }
+      catch (error) {
+        hopEvidence = null;
+        samsDebug.warn('injection', 'Cited-entry hop skipped; the named block is kept', {
+          error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    return hopEvidence;
+  };
 
   /** One candidate representation; with `withIndex` false the index is left empty (the planner measures sections only). */
   const assemble = (choice: Choice, withIndex: boolean, accounts?: InjectionMetadata['held_sections'], overShare = 0): InjectionState => {
@@ -314,7 +330,12 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
       ...pins.filter(row => !choice.pins.has(row.entry_id))];
     const held = [...new Map(fullRows.map(row => [row.entry_id, row])).values()].map(row => cachedFull(row));
     // CP-stm-100 §4.2: curated prefix first (unchanged), then the task block, then the fused fill of what is left.
-    let task: TaskBlock = { state: 'none', lines: [], chars: 0, rendered: [], named: 0 };
+    let task: TaskBlock = { state: 'none', lines: [], chars: 0, rendered: [], named: 0, endpoints: [] };
+    const poolIds = new Set(pool.map(row => row.entry_id));
+    const taken = (block: TaskBlock) => block.state === 'rendered'
+      ? { chars: block.chars, ids: new Set(block.rendered.filter(id => poolIds.has(id))) } : undefined;
+    // CP-stm-117 C1: the fill a start without the hop would get (TN), when the hop needed it and added no line.
+    let unhopped: FittedStartIndex | null = null;
     if (withIndex) {
       const capacity = startIndexCapacity(pool.length, input.indexBudget);
       const prefix = input.indexBudget === 0 ? [] : curatedPrefix(ranked.entries, capacity, input.projectName, input.selectedAt).entries;
@@ -322,14 +343,26 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
         ...profileNames.filter(name => choice.profiles.has(name)).map(name => profileGroups.get(name)![0]),
         ...pins.filter(row => choice.pins.has(row.entry_id))].map(row => row.entry_id).concat([...pointerLimits]));
       const recentShown = new Set(shownRecent.flatMap(event => [event.entry_id, ...(event.current_replacement ? [event.current_replacement.entry_id] : [])]));
+      const heldFull = new Set(held.map(entry => entry.entry_id));
+      const curated = new Set(prefix.map(entry => entry.entry_id));
       task = selectTaskBlock({ db, data, project: input.projectName, uuid, opening: input.prompt, budget: input.indexBudget, capacity,
-        poolIds: new Set(pool.map(row => row.entry_id)), heldFull: new Set(held.map(entry => entry.entry_id)), summaryShown, recentShown,
-        curated: new Set(prefix.map(entry => entry.entry_id)) });
+        poolIds, heldFull, summaryShown, recentShown, curated });
+      // CP-stm-117 C1: after the unchanged named block, entries cited by named entries this representation does not show
+      // in full, excluding everything the start without the hop (TN) already shows, its ambient index included.
+      const evidence = task.state === 'rendered' && task.endpoints.length ? hopFor(task.endpoints) : null;
+      if (evidence) {
+        const shown = new Set([...summaryShown, ...recentShown, ...curated, ...task.rendered]);
+        const candidates = hopCandidates(evidence, heldFull, poolIds, shown);
+        if (candidates.length) {
+          unhopped = fitStartIndex(ranked.entries, pool.length, input.indexBudget, input.projectName, input.selectedAt, taken(task));
+          const listed = new Set(unhopped.entries.map(entry => entry.entry_id));
+          const hopped = appendHop(task, candidates.filter(candidate => !listed.has(candidate.target)), data, input.projectName, capacity);
+          if (hopped !== task) { task = hopped; unhopped = null; }
+        }
+      }
     }
-    const poolIds = new Set(pool.map(row => row.entry_id));
-    const blockPool = new Set(task.rendered.filter(id => poolIds.has(id)));
-    const fitted = withIndex ? fitStartIndex(ranked.entries, pool.length, input.indexBudget, input.projectName, input.selectedAt,
-      task.state === 'rendered' ? { chars: task.chars, ids: blockPool } : undefined) : noIndex;
+    const fitted = withIndex ? unhopped ?? fitStartIndex(ranked.entries, pool.length, input.indexBudget, input.projectName,
+      input.selectedAt, taken(task)) : noIndex;
     const profiles: SnapshotProfile[] = profileNames.map(name => {
       const group = profileGroups.get(name)!;
       return { name, models: rosterModels.get(name) ?? [], representation: choice.profiles.has(name) ? summary(group[0]) : full(group[0]),

@@ -33,6 +33,11 @@ export const TASK_UNCHECKED = 'currency not checked';
 export const TASK_NO_SUCCESSOR = 'retired; no successor recorded';
 export const TASK_NOT_ESTABLISHED = 'replaced; current successor not found';
 export const taskMoreLine = (count: number): string => `(${count} more named IDs not listed.)`;
+/** CP-stm-117 C1: the one-line subheading above the cited-entry lines (66 characters; 67 charged with its newline). */
+export const TASK_HOP_HEADING = 'Entries the named entries cite, not shown elsewhere in this start.';
+/** CP-stm-117 C1: a cited-entry line — the ordinary listed form, then the current named entry whose content cites it. */
+export const taskHopLine = (entry: ListedInjectionEntry, seedId: string, project: string): string =>
+  `${formatListedEntry(entry, project)} (cited by ${displayEntryId(seedId, project)})`;
 /** The block's section text: its separator, heading and lines (the opening sentence names it first). */
 export function formatTaskSection(lines: readonly string[] | undefined): string {
   return lines?.length ? `\n\n## ${TASK_HEADING}\n${lines.join('\n')}` : '';
@@ -261,16 +266,17 @@ export function formatStartIndexLine(entry: StartIndexEntry, projectName: string
     if (!at) return 'age unavailable';
     return `${Math.floor(Date.parse(selectedAt) / 86400000) - Math.floor(Date.parse(at) / 86400000)}d ago`;
   };
+  // CP-stm-117 C3: the match head's own ordinal, not a bare label every member of an enabled lane would share.
   const reasons = entry.reserved ? ['curated'] : [
-    ...(entry.heads.match ? ['match'] : []), ...(entry.heads.cited ? ['cited'] : []),
+    ...(entry.heads.match ? [`opening #${entry.heads.match}`] : []), ...(entry.heads.cited ? ['cited'] : []),
     ...(entry.heads.revised ? [`revised ${age(entry.revision_at)}`] : []),
     ...(entry.heads['rated useful'] ? [`${entry.rated_useful_carried ? 'earlier version ' : ''}rated useful ${age(entry.rated_useful_at)}`] : []),
   ];
   return `${formatListedEntry(entry, projectName)} (${reasons.join(', ')})`;
 }
 
-/** CP-stm-088 C2: fixed legend inside the heading, so the fixed overhead charges it to the firm index. */
-export const START_INDEX_LEGEND = 'Each line ends with why it is listed: match (similar to this session\'s opening message), ' +
+/** CP-stm-088 C2: fixed legend inside the heading, so the fixed overhead charges it to the firm index (CP-stm-117 C3 wording). */
+export const START_INDEX_LEGEND = 'Each line ends with why it is listed: opening #N (meaning rank N for the opening among index-eligible entries; not a relevance check), ' +
   'cited (named by the project\'s identity or status, a standing decision, or an entry under How the project works or Kept in view), revised Nd ago ' +
   '(created, or changed in content or status, N days ago), rated useful Nd ago (an agent last rated it useful N days ago), curated (reserved by a curator ' +
   'for a limited time).';
@@ -408,15 +414,31 @@ export function limitFormsLine(pointers: number, promoted: number): string {
     `because the opening message names ${promoted === 1 ? 'it' : 'them'}.`;
 }
 
-/** CP-stm-088 C2: defines the change count, shown only when some line carries one. */
-export const RECENT_COUNT_LEGEND = '×N: N recorded changes to the line\'s first entry (creation, content or status revisions, retirement); a retired entry\'s line names its retirement, otherwise its latest change.';
+/** CP-stm-088 C2: defines the change count, shown only when some line carries one (CP-stm-117 C2 wording). */
+export const RECENT_COUNT_LEGEND = '×N counts lifetime recorded creation, content or status changes and retirements across the entries grouped into a line, not just the last 7 days. “replaces K entries” counts replaced source entries, not events; a line without a current successor still describes the retired entry.';
+
+/** CP-stm-117 C2: whether a line prints a ×N count (a grouped line always does). */
+export const recentLineCounted = (event: SnapshotEvent): boolean => event.event_kind === 'changed' || event.event_count > 1;
+
+/** CP-stm-117 §4.2: the footer under Recent changes. */
+export const recentFooter = (shown: number, back: string, changed: number): string =>
+  `(These ${shown} lines show the most recently changed entries, each entry once with any replaced versions counted, back to ${back}; ${changed} entries changed in the last 7 days.)`;
 
 /**
  * CP-stm-088 C1: a replacement row describes the current entry; the retired ID is only the arrow's origin.
  * A row whose described entry is already shown above, in full or with its summary, says so instead of
  * repeating the summary; `shown` is updated as rows render, so a repeated destination prints it once.
+ * CP-stm-117 C2: a grouped row (`changed`) describes its current endpoint once, with no arrow or predecessor IDs, the
+ * lifetime count of its members' recorded events and how many replaced entries it counts.
  */
 function formatRecentEvent(event: SnapshotEvent, project: string, shown: Set<string>): string {
+  if (event.event_kind === 'changed') {
+    const summary = shown.has(event.entry_id) ? '(shown above)' : summaryView(event);
+    shown.add(event.entry_id);
+    const k = event.replaced_entries ?? 0;
+    return `- ${event.event_at.split('T')[0]} · changed ×${event.event_count} · ${displayEntryId(event.entry_id, project)} ` +
+      `${oneLine(event.title ?? 'Untitled')} (${event.type})${qualifiers(event)} — ${summary} (replaces ${k} ${k === 1 ? 'entry' : 'entries'})`;
+  }
   const head = `- ${event.event_at.split('T')[0]} · ${event.event_kind}${event.event_count > 1 ? ` ×${event.event_count}` : ''} · `;
   const current = event.current_replacement;
   const described = current ?? event;
@@ -537,7 +559,7 @@ function snapshotSectionBuilders(state: InjectionState, stats?: CitationStats): 
       ...[...plan.backbone, ...plan.pins, ...plan.profiles.map(profile => profile.representation)]
         .map(item => item.kind === 'full' ? item.entry_id : item.entry.entry_id)]);
     const lines = [
-      ...(plan.recent.some(event => event.event_count > 1) ? [RECENT_COUNT_LEGEND] : []),
+      ...(plan.recent.some(recentLineCounted) ? [RECENT_COUNT_LEGEND] : []),
       ...plan.recent.map(event => {
         const line = formatRecentEvent(event, project, shown);
         // CP-stm-100 §3.1: a Recent changes line names two entries, so its cue never says "this entry".
@@ -546,7 +568,7 @@ function snapshotSectionBuilders(state: InjectionState, stats?: CitationStats): 
         return marked ? `${line}\n  ${marked}` : line;
       }),
       // r2 (F21): what the lines are, then the wider count, so the two figures do not read as one.
-      `(These are the ${plan.recent.length} most recently changed entries, back to ${plan.recent.at(-1)!.event_at.split('T')[0]}; ${plan.changed_last_seven_days} entries changed in the last 7 days.)`,
+      recentFooter(plan.recent.length, plan.recent.at(-1)!.event_at.split('T')[0], plan.changed_last_seven_days),
     ];
     return section('Recent changes', [lines.join('\n')]);
   };
