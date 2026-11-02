@@ -22,7 +22,10 @@ import { drainSpaceFamilies } from '../../src/lifecycle/space-migration.js';
 import { nudgeDrains } from '../../src/write/embedding-route.js';
 import { embedPendingChunks } from '../../src/session/session-embeddings.js';
 import { runVectorCurrencyJob, vectorCurrencyJobWork, VECTOR_JOB_CHECKPOINT_PREFIX } from '../../src/lifecycle/vector-currency.js';
-import { legacySpaceForBinding } from '../../src/embedding/vector-space.js';
+import { legacySpaceForBinding, NOMIC_GPU_SPACE_LABEL, QWEN3_8B_SPACE } from '../../src/embedding/vector-space.js';
+import { createSpaceSwitchSupervisor, pinSpace, type SpaceSwitchEnvironment } from '../../src/lifecycle/space-switch.js';
+import { readVectorConsumer } from '../../src/embedding/space-families.js';
+import { __setEmbeddingOplogSeamsForTests } from '../../src/core/embedding-operational-log.js';
 import { GPU_ATTR, seedSession, unit, WriterProvider } from '../fixtures/cp106-writer-fixture.js';
 import { addEntry, arrange, fake8b, longText, migratedDb, resolverFor, set8b, type FakeProvider } from '../fixtures/cp108-families.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
@@ -86,7 +89,7 @@ const status = (db: Database, table: 'session_message_embeddings' | 'state_entri
   db.query<{ s: string }, [number]>(`SELECT embedding_status AS s FROM ${table} WHERE id=?`).get(id)?.s;
 
 /** Run `act`, then whatever it nudged, to idle; the statements run meanwhile. */
-async function during(f: Awaited<ReturnType<typeof fixture>>, act: () => void | Promise<void>): Promise<string[]> {
+async function during(f: { rec: ReturnType<typeof recorder>; idle: () => Promise<void> }, act: () => void | Promise<void>): Promise<string[]> {
   f.rec.sqls = []; f.rec.on = true;
   await act();
   await f.idle();
@@ -368,5 +371,59 @@ describe('CP-086 owner C8 F1: a nudge examines only changed rows', () => {
       await during(f, () => { void f.runtime.resume('maintenance'); });
       expect(checkpoint()).not.toBe(parked); // the full run rechecked the changed cohort
     } finally { f.close(); }
+  });
+
+  // GPT audit F4: during a partial switch (sessions on the 8B, the state target filling), a target whose remaining row
+  // waits for a future retry is not recounted by a nudge (familyCounts reads the whole population); a non-nudge run
+  // recounts it, and once the retry falls due the nudge drains it, recounts and the commit switches state.
+  test('a partial switch: a nudge does not recount a target waiting on a retry; the due retry still advances it', async () => {
+    __setEmbeddingOplogSeamsForTests({ append: () => {}, ensureDir: () => {}, fileBytes: () => 0, rotate: () => {}, discard: () => {} });
+    const path = join(createIsolatedTestDir('cp108-nudge-partial'), 'sams.db');
+    const db = migratedDb(path);
+    // The supervisor's clock (env.now): the retry falls due when the test moves it, not by wall time under load.
+    let clock = Date.now();
+    const e: SpaceSwitchEnvironment = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu', canServe: () => true,
+      vecLoaded: true, backstopFederation: { kind: 'none' }, now: () => new Date(clock) };
+    const eight = fake8b(), abort = new AbortController();
+    const FAMILY_COUNTS = 'SELECT count(*) AS current, coalesce(sum(done),0) AS complete';
+    const targetCounts = (sqls: string[]) => sqls.filter(sql => norm(sql).includes(FAMILY_COUNTS));
+    let runtime: ReturnType<typeof createEmbeddingRecoveryRuntime> | null = null;
+    try {
+      for (let i = 0; i < 20; i++) seedSession(db, `session row ${i}`, i, `ses_hist_${i % 3}`);
+      for (let i = 0; i < 5; i++) addEntry(db, `state row ${i}`);
+      const waiting = addEntry(db, 'FAILME: the state row that waits for its retry');
+      pinSpace(db, QWEN3_8B_SPACE.spaceId, 'sessions on the 8B', e, ['sessions']);
+      await drainSpaceFamilies(db, eight, { owner: 'fill', resolver: resolverFor(eight), consumers: ['sessions'] });
+      expect((await createSpaceSwitchSupervisor(db, e, resolverFor(eight)).advance()).switched).toEqual(['sessions']);
+      pinSpace(db, QWEN3_8B_SPACE.spaceId, 'state to the 8B', e, ['state']);
+      eight.failText = t => t.includes('FAILME');
+      await drainSpaceFamilies(db, eight, { owner: 'fill', resolver: resolverFor(eight), consumers: ['state'] });
+      const stateTarget = readVectorConsumer(db, 'state')!.target_table!;
+      const due = Date.now() + 3_600_000;
+      db.query('UPDATE vector_family_work SET retry_after=? WHERE vec_table=? AND vec_rowid=?').run(due, stateTarget, waiting);
+      db.query("UPDATE session_message_embeddings SET embedding_status='complete' WHERE embedding_status='pending'").run(); // nomic current
+      db.query("UPDATE state_entries SET embedding_status='complete' WHERE embedding_status='pending'").run();
+      const rec = recorder(db);
+      const live = createEmbeddingRecoveryRuntime({ db, dbPath: path, owner: 'cp108-nudge-partial', provider: new WriterProvider(), vecAvailable: true,
+        signal: abort.signal, watcher: () => null, sessionRunner: { resumePending: async () => 0 } as never, spaceSwitch: e, spaceResolver: resolverFor(eight) });
+      runtime = live;
+      const p = { rec, idle: async () => { for (let i = 0; i < 3; i++) { await Bun.sleep(5); await live.whenIdle(); } } };
+      expect(targetCounts(await during(p, () => { void live.resume('startup'); })).length).toBeGreaterThan(0); // calibration
+      expect(readVectorConsumer(db, 'state')!.target_table).toBe(stateTarget); // still filling
+      const id = seedSession(db, 'a live message during the state fill', 20, 'ses_live');
+      const nudge = await during(p, () => nudgeDrains(db));
+      expect(has8b(db, LEAD(), id)).toBe(true); // the nudge drained the message
+      expect(targetCounts(nudge)).toEqual([]);
+      expect(nudge.filter(wholeFamily)).toEqual([]);
+      expect(targetCounts(await during(p, () => { void live.resume('maintenance'); })).length).toBeGreaterThan(0); // non-nudge recounts
+      // Positive control: the retry falls due (the clocks move past it: the supervisor's, and the drain's by moving the
+      // row's time back); a nudge drains it, recounts, and the commit switches state.
+      eight.failText = () => false;
+      clock = due + 1;
+      db.query('UPDATE vector_family_work SET retry_after=? WHERE vec_table=? AND vec_rowid=?').run(Date.now() - 1, stateTarget, waiting);
+      const late = await during(p, () => nudgeDrains(db));
+      expect(targetCounts(late).length).toBeGreaterThan(0);
+      expect(readVectorConsumer(db, 'state')!.active_table).toBe(stateTarget);
+    } finally { runtime?.dispose(); abort.abort(); db.close(); __setEmbeddingOplogSeamsForTests(null); }
   });
 });

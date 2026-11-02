@@ -116,13 +116,18 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
   // record and its recovery pump keep counting nomic's own work.
   const resolver = options.spaceResolver ?? defaultSpaceProviderResolver(provider);
   const switcher = options.spaceSwitch && options.vecAvailable ? createSpaceSwitchSupervisor(db, options.spaceSwitch, resolver) : null;
-  const advanceSwitch = async () => { if (switcher && live()) { try { await switcher.advance(signal); } catch (error) { logError(error); } } };
+  // A nudge-only run's advance (GPT audit F4): a target still filling or an active family still catching up is recounted
+  // only once its pending work could have changed (the supervisor's pendingDueAt), not on every message.
+  const advanceSwitch = async () => { if (switcher && live()) {
+    try { await switcher.advance(signal, { nudge: runTrigger === 'nudge' && !fullRun && served === requests }); } catch (error) { logError(error); }
+  } };
   // CP-086 owner C8, F1: a nudge-triggered run counts and drains only rows changed since the last full count; any other
   // trigger, a runtime that has not counted fully yet, or a mark that no longer holds makes the run count and sweep
   // fully, and a run that counted fully stays full. A full request that coalesces into a run after its last count is
   // owed to a follow-up run (requests counts them; served is the count a full count began at).
   const tracker = createFamilyWorkTracker(db, resolver);
   let requests = 1, served = 0, fullRun = false, counted = false;
+  let runTrigger: EmbeddingResumeTrigger = 'startup';
   const familyWork = () => {
     if (!live() || !options.vecAvailable) return 0;
     counted = true;
@@ -285,7 +290,7 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
       if (!live()) return Promise.resolve(emptyResult(true));
       if (trigger !== 'nudge') requests++;
       if (running) return running;
-      fullRun = false; counted = false;
+      fullRun = false; counted = false; runTrigger = trigger;
       const active = Promise.resolve().then(async () => {
         if (!live()) return emptyResult(true);
         // Existing process registry, one additional work kind. No cross-process job lease.
