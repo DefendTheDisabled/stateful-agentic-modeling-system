@@ -43,10 +43,17 @@ export function seed(db: Database, n: number, fields: Record<string, any> = {}):
 export function body(db: Database, entry_id: string): any {
   return db.query<any, [string]>('SELECT * FROM state_entries WHERE entry_id=?').get(entry_id);
 }
+/** Every table's rows, for "nothing was written" checks. A tool call, even a refused one, refreshes the session's
+ * activity heartbeat (sessions.last_activity_at) to the current second; that column is left out so the check does not
+ * fail when a call crosses a second boundary. Every other column, including the session's write counters, still counts. */
 export function snapshot(db: Database): string {
   const tables = db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all();
-  return JSON.stringify(tables.map(({ name }) => [name, db.query(`SELECT * FROM "${name}"`).all()
-    .map(row => JSON.stringify(row)).sort()]));
+  return JSON.stringify(tables.map(({ name }) => [name, db.query<Record<string, unknown>, []>(`SELECT * FROM "${name}"`).all()
+    .map(row => {
+      if (name !== 'sessions') return JSON.stringify(row);
+      const { last_activity_at: _heartbeat, ...rest } = row;
+      return JSON.stringify(rest);
+    }).sort()]));
 }
 export const ctx: any = { sessionID: 'cp084-session', messageID: 'cp084-carrier', agent: 'state-manager',
   directory: '', worktree: '', abort: new AbortController().signal, metadata() {}, async ask() {} };
