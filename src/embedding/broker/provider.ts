@@ -86,7 +86,7 @@ import {
 import type { BindingId, ComparedCore } from './execution-profile.js';
 import type { BrokerStartupDetail } from './custody-backend.js';
 import { MAX_BATCH_ITEMS, type ServiceClass } from './protocol.js';
-import type { EmbeddingAttribution, EmbeddingFailureClass, QueryEmbeddingMiss } from '../../types.js';
+import type { EmbeddingAttribution, EmbeddingFailureClass, QueryCallOptions, QueryEmbeddingMiss } from '../../types.js';
 
 /* ------------------------------------------------------------------------- */
 /* The interface, declared structurally                                       */
@@ -176,7 +176,13 @@ export interface AttributedVectors {
  * service condition, which CP-106's recovery owns.
  */
 function failureClassOf(attribution: CallAttribution): EmbeddingFailureClass {
+  if (attribution.failure === 'input_refused') return 'input_too_long';
   return attribution.failure === 'model_unavailable' ? 'model' : 'service';
+}
+
+function refusedInputs(items: number): AttributedVectors {
+  return { vectors: Array(items).fill(null), bindings: Array(items).fill(null),
+    attributions: Array(items).fill(null), failureClass: 'input_too_long' };
 }
 
 /** Pair each vector with the binding its wire request was issued under. See {@link AttributedVector}. */
@@ -298,18 +304,19 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
     return (await this.embedQueryAttributed(text)).vector;
   }
 
-  async embedQueryAttributed(text: string): Promise<AttributedVector> {
+  async embedQueryAttributed(text: string, options?: QueryCallOptions): Promise<AttributedVector> {
     const attribution = newCallAttribution();
     const result = await this.client.embed({
       kind: 'query',
       texts: [text],
       serviceClass: this.serviceClass,
+      ...(options?.foregroundPatienceMs !== undefined ? { foregroundPatienceMs: options.foregroundPatienceMs } : {}),
     }, newCallEvents(), attribution);
     this.settled(result);
     const vector = result[0] ?? null;
     return { vector, binding: vector === null ? null : attribution.binding,
       attribution: vector === null ? null : attribution.attribution,
-      ...(vector === null ? { miss: attribution.miss ?? 'refused' } : {}) };
+      ...(vector === null ? { miss: attribution.failure === 'input_refused' ? 'input_too_long' : attribution.miss ?? 'refused' } : {}) };
   }
 
   async embedDocument(text: string): Promise<Float32Array | null> {
@@ -337,14 +344,14 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
    * below reaches the scalar path for a trailing chunk of one, and that chunk is **not** its
    * own caller call — it is part of one `embedDocumentBatch`.
    */
-  private async embedOne(text: string, call: CallEvents): Promise<AttributedVector> {
+  private async embedOne(text: string, call: CallEvents, reportRecovery = true): Promise<AttributedVector> {
     const attribution = newCallAttribution();
     const result = await this.client.embed({
       kind: 'document',
       texts: [text],
       serviceClass: this.serviceClass,
     }, call, attribution);
-    this.settled(result);
+    if (reportRecovery) this.settled(result);
     const vector = result[0] ?? null;
     return { vector, binding: vector === null ? null : attribution.binding,
       attribution: vector === null ? null : attribution.attribution,
@@ -370,6 +377,7 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
     // written, and **no availability event is emitted**. Emitting one here would report the
     // broker unavailable on a call that succeeded vacuously.
     if (texts.length === 0) return { vectors: [], bindings: [], attributions: [] };
+    const engine = this.client.expectedProfile().profileVersion === '3';
 
     // **ONE event budget for the whole caller call (§9.1 item 20, F-9).**
     //
@@ -459,7 +467,8 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
       let bindings: readonly (BindingId | null)[];
       let attributions: readonly (EmbeddingAttribution | null)[];
       if (chunk.length === 1) {
-        const one = await this.embedOne(chunk[0]!, call);
+        const one = await this.embedOne(chunk[0]!, call, !engine);
+        if (one.failureClass === 'input_too_long') return refusedInputs(texts.length);
         embedded = [one.vector];
         bindings = [one.binding];
         attributions = [one.attribution ?? null];
@@ -470,6 +479,7 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
           texts: chunk,
           serviceClass: this.serviceClass,
         }, call, attribution);
+        if (attribution.failure === 'input_refused') return refusedInputs(texts.length);
         bindings = attribute(embedded, attribution);
         attributions = embedded.map(vector => vector === null ? null : attribution.attribution);
       }
@@ -482,11 +492,12 @@ export class BrokerEmbeddingProvider implements BrokerProviderSurface {
       // Recovery is recorded per chunk rather than once over `out`: a partitioned call can
       // span a broker recovering mid-flight, and the realm condition should end at the chunk
       // that actually produced a vector, not at the end of a long batch.
-      this.settled(embedded);
+      if (!engine) this.settled(embedded);
       out.push(...embedded);
       outBindings.push(...bindings);
       outAttributions.push(...attributions);
     }
+    if (engine) this.settled(out);
     return { vectors: out, bindings: outBindings, attributions: outAttributions };
   }
 }
@@ -509,7 +520,7 @@ export interface BrokerProviderFacade extends BrokerProviderSurface {
   readonly embeddingModeConflict?: boolean;
   readonly lastProducedAttribution?: EmbeddingAttribution | null;
   registerGpuRecoveryEpisode?(): void;
-  embedQueryAttributed(text: string): Promise<AttributedVector>;
+  embedQueryAttributed(text: string, options?: QueryCallOptions): Promise<AttributedVector>;
   readonly serviceClass: ServiceClass;
   readonly startup_detail?: BrokerStartupDetail;
   readonly localUnavailable?:

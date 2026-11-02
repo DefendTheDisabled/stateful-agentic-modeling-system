@@ -12,8 +12,10 @@ import { sanitizeFTS5Query } from '../utils/fts5.js';
 import { samsDebug } from '../core/debug.js';
 import { resolveSearchScope, searchScopeMode, searchSources, searchProjectFailure, openSearchProject, searchMeaningVerdict } from '../core/search-scope.js';
 import { withSearchReadSnapshot } from '../read/search-experiment.js';
-import { eligibleCutSql, type VectorSpace } from '../embedding/vector-space.js';
+import { eligibleCutSql, QWEN3_8B_SPACE, type VectorSpace } from '../embedding/vector-space.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
+import { anyNomicFamily, consumerReadTable, defaultReaderSpaceResolver, requestSpaceFor,
+  type ReaderSpaceResolver, type RequestSpace } from '../embedding/space-readers.js';
 import type { SearchHomeContext, SearchProject, SearchScope, SearchListOutcomes } from '../core/search-scope.js';
 import { fileSourceReadContext, fileReadFlags, type FileReadManifest } from './source-read.js';
 export type { SearchHomeContext } from '../core/search-scope.js';
@@ -67,6 +69,32 @@ function embedFileQuery(embeddingProvider: EmbeddingProvider, query: string): Pr
   return queryVector(embeddingProvider, query, 'file_search');
 }
 
+/** CP-stm-108 / CP-stm-113 A2: a request's query space and, when the 8B was tried and not used, why (the existing
+ * categorical codes). Reported to the caller's optional callback, so the search result itself is unchanged. */
+export interface FileRequestSpace {
+  readonly space: RequestSpace;
+  readonly fallback?: { readonly to: 'nomic' | 'words'; readonly reason: string; readonly detail?: string };
+}
+
+/** CP-stm-108 §12.7, one query space per request: the 8B only when every home's files consumer is active in
+ * it and its query vector arrives within the provider's wait; otherwise nomic for every home. Unswitched
+ * homes take today's single nomic call. With no nomic family left anywhere, the 8B loss is the call's result. */
+async function embedFileRequest(
+  dbs: readonly Database[], embeddingProvider: EmbeddingProvider, query: string, resolver?: ReaderSpaceResolver,
+): Promise<{ result: QueryVectorResult } & FileRequestSpace> {
+  if (requestSpaceFor(dbs, 'files') === 'qwen3-8b') {
+    const served = (resolver ?? defaultReaderSpaceResolver(embeddingProvider))(QWEN3_8B_SPACE.spaceId);
+    const result: QueryVectorResult = served.provider ? await embedFileQuery(served.provider, query)
+      : { vector: null, space: null, meaning_skipped: { reason: served.reason } };
+    if (result.vector) return { result, space: 'qwen3-8b' };
+    const missed = { reason: result.meaning_skipped?.reason ?? result.semantic_unavailable?.reason ?? 'unknown',
+      ...(result.meaning_skipped?.detail ? { detail: result.meaning_skipped.detail } : {}) };
+    if (!anyNomicFamily(dbs, 'files')) return { result, space: 'qwen3-8b', fallback: { to: 'words', ...missed } };
+    return { result: await embedFileQuery(embeddingProvider, query), space: 'nomic', fallback: { to: 'nomic', ...missed } };
+  }
+  return { result: await embedFileQuery(embeddingProvider, query), space: 'nomic' };
+}
+
 export interface FileProjectSearchOptions {
   querySpace?: VectorSpace | null;
   vecLoaded?: boolean;
@@ -74,6 +102,8 @@ export interface FileProjectSearchOptions {
   /** Async dispatch already ran the same filter check before query inference. */
   filterAlreadyChecked?: boolean;
   sourceRoot?: string;
+  /** CP-stm-108: the request's query space; the family is resolved inside the read snapshot. Absent: today's table. */
+  requestSpace?: RequestSpace;
 }
 
 /** Acceptance seam: one supplied database, optional precomputed vector, no inference or dispatch. */
@@ -121,8 +151,16 @@ function searchFileProjectSnapshot(
   }
   let vecResults: VecRow[] = [];
   let meaningSkipped: MeaningSkipped | undefined;
+  // Identifiers come from the legacy constant or a compiled family set, never from input.
+  const family = options?.requestSpace === undefined ? { table: 'vec_project_files', column: 'chunk_embedding' }
+    : consumerReadTable(db, 'files', options.requestSpace);
+  if (queryEmbedding && !family) {
+    meaningSkipped = { reason: 'space_not_kept', scope: 'files' };
+    queryEmbedding = null;
+  }
+  const vecTable = family?.table ?? 'vec_project_files', vecColumn = family?.column ?? 'chunk_embedding';
   if (queryEmbedding) {
-    const verdict = searchMeaningVerdict(db, 'vec_project_files', options?.querySpace ?? null, queryEmbedding.length, options?.vecLoaded);
+    const verdict = searchMeaningVerdict(db, vecTable, options?.querySpace ?? null, queryEmbedding.length, options?.vecLoaded);
     meaningSkipped = verdict.meaning_skipped;
     if (!verdict.usable) queryEmbedding = null;
   }
@@ -131,15 +169,15 @@ function searchFileProjectSnapshot(
       const budget = manifestFilter ? overfetch : overfetch * 2;
       const k = Math.min(budget, VEC0_MAX_K);
       if (k < budget) samsDebug.warn('files', 'vec0 KNN budget clamped to sqlite-vec limit', { budget, k });
-      const eligible = eligibleCutSql(db, 'vec_project_files', options?.querySpace,
+      const eligible = eligibleCutSql(db, vecTable, options?.querySpace,
         `SELECT pf.id FROM project_files pf WHERE pf.file_id IN (${source.manifestSql}) AND ${source.spanSql}${manifestFilter ? ` AND pf.file_id IN (${manifestFilter.sql})` : ''}`,
         [...source.params, ...(manifestFilter?.params ?? [])]);
       if (manifestFilter) {
         // Filtered physical k = min(3N,4096), always a rowid subquery (CP-stm-080 C10/DD17).
         vecResults = db.query(`
           WITH nearest AS MATERIALIZED (
-            SELECT rowid AS id, distance FROM vec_project_files
-            WHERE chunk_embedding MATCH ?
+            SELECT rowid AS id, distance FROM ${vecTable}
+            WHERE ${vecColumn} MATCH ?
               AND rowid IN (${eligible.sql})
               AND k = ?
           )
@@ -151,8 +189,8 @@ function searchFileProjectSnapshot(
         const rawVec = db.query(`
           SELECT vpf.rowid AS id, vpf.distance, pf.file_id, pf.chunk_content, pf.section_heading,
                  pf.line_start, pf.line_end, ${offsets}
-          FROM vec_project_files vpf JOIN project_files pf ON pf.id = vpf.rowid
-          WHERE vpf.chunk_embedding MATCH ? AND vpf.rowid IN (${eligible.sql}) AND k = ? ORDER BY vpf.distance
+          FROM ${vecTable} vpf JOIN project_files pf ON pf.id = vpf.rowid
+          WHERE vpf.${vecColumn} MATCH ? AND vpf.rowid IN (${eligible.sql}) AND k = ? ORDER BY vpf.distance
         `).all(queryEmbedding, ...eligible.params as any[], k) as VecRow[];
         vecResults = rawVec.slice(0, overfetch);
       }
@@ -212,7 +250,7 @@ function prepareProjects(db: Database, params: FileSearchParams, scope: SearchSc
 }
 function finishFileSearch(
   targets: PreparedProject[], scope: SearchScope, params: FileSearchParams, queryResult: QueryVectorResult,
-  config?: SamsConfig,
+  config?: SamsConfig, requestSpace?: RequestSpace,
 ): FileSearchOutput {
   const sources = searchSources<'hybrid' | 'keyword', FileList>(scope);
   const maxResults = params.max_results ?? config?.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS;
@@ -224,7 +262,8 @@ function finishFileSearch(
       const outcomes: SearchListOutcomes<FileList> = new Map();
       const output = target.matches
         ? searchFileProject(target.db, { ...params, max_results: maxResults }, project.result_id, queryResult.vector,
-          undefined, { outcomes, filterAlreadyChecked: true, querySpace: queryResult.space, vecLoaded: target.vecLoaded, sourceRoot: project.root })
+          undefined, { outcomes, filterAlreadyChecked: true, querySpace: queryResult.space, vecLoaded: target.vecLoaded, sourceRoot: project.root,
+            ...(requestSpace ? { requestSpace } : {}) })
         : { results: [], total_matches: 0, truncated: false };
       if (target.matches && ![...outcomes.values()].some(success => success)) {
         (sources.not_searched ??= []).push(searchProjectFailure(project, 'error')); continue;
@@ -266,21 +305,26 @@ export function executeFileSearch(
 export async function executeFileSearchAsync(
   db: Database, params: FileSearchParams, embeddingProvider: EmbeddingProvider | null,
   home: SearchHomeContext | string, federationDb?: Database | null, config?: SamsConfig,
+  spaceResolver?: ReaderSpaceResolver, onRequestSpace?: (request: FileRequestSpace) => void,
 ): Promise<FileSearchOutput> {
   const context = homeContext(home);
   if (!searchScopeMode(params).report) {
     if (!embeddingProvider) return searchFileProject(db, params, context.project_id, null, config, { sourceRoot: context.root });
     if (!sanitizeFTS5Query(params.query) || !hasMatchingManifest(db, manifestFilterSql(params))) return { results: [], total_matches: 0, truncated: false };
-    const result = await embedFileQuery(embeddingProvider, params.query);
+    const { result, ...request } = await embedFileRequest([db], embeddingProvider, params.query, spaceResolver);
+    onRequestSpace?.(request);
     return { ...searchFileProject(db, params, context.project_id, result.vector, config,
-      { filterAlreadyChecked: true, querySpace: result.space, sourceRoot: context.root }), ...queryLossFields(result) };
+      { filterAlreadyChecked: true, querySpace: result.space, sourceRoot: context.root, requestSpace: request.space }), ...queryLossFields(result) };
   }
   const scope = resolveSearchScope(db, params, context, federationDb);
   if (!sanitizeFTS5Query(params.query)) return { sources: searchSources<'hybrid' | 'keyword', FileList>(scope), results: [], total_matches: 0, truncated: false };
   const targets = prepareProjects(db, params, scope);
   try {
     // Inference exceptions remain call-level errors, outside every list/project catch.
-    const result = embeddingProvider && targets.some(target => target.matches) ? await embedFileQuery(embeddingProvider, params.query) : { vector: null, space: null };
-    return finishFileSearch(targets, scope, params, result, config);
+    const request = embeddingProvider && targets.some(target => target.matches)
+      // Only homes whose filters match are searched, so only they decide the request's space.
+      ? await embedFileRequest(targets.filter(target => target.matches).map(target => target.db), embeddingProvider, params.query, spaceResolver) : null;
+    if (request) { const { result: _result, ...space } = request; onRequestSpace?.(space); }
+    return finishFileSearch(targets, scope, params, request?.result ?? { vector: null, space: null }, config, request?.space);
   } finally { for (const target of targets) if (target.remote) target.db.close(); }
 }

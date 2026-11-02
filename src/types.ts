@@ -339,7 +339,13 @@ export interface EmbeddingAttribution {
   readonly modelArtifactManifest: string;
   readonly tokenizerArtifactManifest: string;
 }
-export type QueryEmbeddingMiss = 'service_starting' | 'timeout' | 'queue_full' | 'refused';
+export type QueryEmbeddingMiss = 'service_starting' | 'timeout' | 'queue_full' | 'refused' | 'input_too_long';
+/** CP-stm-108: per-call options of a query embedding (only an additional space's provider honours them). */
+export interface QueryCallOptions {
+  /** Foreground establishment patience for this call, replacing the client's configured value. */
+  readonly foregroundPatienceMs?: number;
+}
+
 
 /**
  * Pluggable embedding interface separating document from query embedding.
@@ -373,7 +379,8 @@ export interface EmbeddingProvider {
   embedDocument(text: string): Promise<Float32Array | null>;
   /** Embed query text for retrieval (prefix: search_query:) */
   embedQuery(text: string): Promise<Float32Array | null>;
-  embedQueryAttributed?(text: string): Promise<ReportedEmbedding & { readonly miss?: QueryEmbeddingMiss }>;
+  /** `options` (CP-stm-108): an additional space's per-kind foreground patience; nomic calls never pass it. */
+  embedQueryAttributed?(text: string, options?: QueryCallOptions): Promise<ReportedEmbedding & { readonly miss?: QueryEmbeddingMiss }>;
   /** Output vector dimensions (768 for nomic-embed-text-v1.5) */
   readonly dimensions: number;
   /** Model identifier for project_meta */
@@ -424,10 +431,10 @@ export interface EmbeddingProvider {
  * This module is host-pure by contract (`tests/static/embedding-host-purity.test.ts`), which
  * is why the vocabulary is repeated here rather than imported from the broker package.
  */
-export type ExecutionBinding = 'cpu/q8' | 'webgpu/fp16';
+export type ExecutionBinding = 'cpu/q8' | 'webgpu/fp16' | 'llamacpp-cuda/q8_0';
 
 /** Runtime form of {@link ExecutionBinding}, for validation and for the schema pin. */
-export const EXECUTION_BINDINGS: readonly ExecutionBinding[] = Object.freeze(['cpu/q8', 'webgpu/fp16']);
+export const EXECUTION_BINDINGS: readonly ExecutionBinding[] = Object.freeze(['cpu/q8', 'webgpu/fp16', 'llamacpp-cuda/q8_0']);
 
 /**
  * Which inference path produced a durable vector.
@@ -457,6 +464,7 @@ export function isExecutionBinding(value: unknown): value is ExecutionBinding {
  */
 export interface ReportedEmbedding {
   readonly miss?: QueryEmbeddingMiss;
+  readonly failureClass?: EmbeddingFailureClass;
   readonly vector: Float32Array | null;
   readonly binding: string | null;
   readonly attribution?: EmbeddingAttribution | null;
@@ -467,7 +475,7 @@ export interface ReportedEmbedding {
  * produced none (broker `model_unavailable`), which one input can cause. `service`: the service was absent,
  * starting, full, timed out, failed or refused the request: CP-106's recovery owns it. Absent: not classified.
  */
-export type EmbeddingFailureClass = 'model' | 'service';
+export type EmbeddingFailureClass = 'model' | 'service' | 'input_too_long';
 
 /** A batch as the provider reports it — `bindings` is expected to match `vectors` in length. */
 export interface ReportedEmbeddings {
@@ -482,12 +490,12 @@ export interface ReportedEmbeddings {
  * A vector and the tabled binding that produced it — what a DURABLE WRITER consumes.
  *
  * `binding` is `null` when the binding is not known to the writer: the vector itself is null,
- * or the provider does not report bindings, or it reported one outside
- * {@link EXECUTION_BINDINGS}. All three mean the same thing downstream — **record nothing**, so
- * the vector reads as `unknown` rather than as a claim the project cannot support.
+ * or the provider does not report bindings. A provider reporting a non-null binding outside
+ * {@link EXECUTION_BINDINGS} has its vector discarded and the defect counted by the narrowing boundary.
  */
 export interface AttributedEmbedding {
   readonly miss?: QueryEmbeddingMiss;
+  readonly failureClass?: EmbeddingFailureClass;
   readonly vector: Float32Array | null;
   readonly binding: ExecutionBinding | null;
   readonly attribution?: EmbeddingAttribution | null;
@@ -1705,7 +1713,10 @@ export type SessionScopeStatus =
 
 export interface ProjectStatusReport {
   identity: { name: string; uuid: string | null; path: string; registry_match: unknown };
-  state_entries: { by_embedding_status: Record<string, number>; complete_without_vector: number | 'unknown'; vector_error?: string;
+  state_entries: { by_embedding_status: Record<string, number>;
+    /** CP-stm-108: 'not_applicable' once nomic's state family is purged; `embedding_status_of` names the family these
+     * nomic statuses describe when it is not the active one. */
+    complete_without_vector: number | 'unknown' | 'not_applicable'; embedding_status_of?: string; vector_error?: string;
     session_numbers_ahead: number | 'unknown'; session_numbers_error?: string };
   maintenance: Record<string, unknown> | 'no record';
   session_index: {
@@ -1743,6 +1754,8 @@ export interface ProjectStatusReport {
     /** CP-stm-106: computer policy and observed service are different facts. */
     mode?: EmbeddingMode; mode_source?: string; mode_anomaly?: string; mode_conflict?: true;
     gpu?: Record<string, unknown>;
+    /** CP-stm-108 C17: one line per embedding model in play, once a second model is (2.14). */
+    models?: string[];
   };
   /** CP-stm-106: project data, compared with this process's actually observed space, if any. */
   vector_provenance?: Record<string, unknown>;

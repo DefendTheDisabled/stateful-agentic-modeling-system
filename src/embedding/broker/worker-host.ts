@@ -130,6 +130,7 @@ import {
   bindingForProvider,
   formatProfileBinding,
   isPositiveInteger,
+  isLlamaComparedCore,
   profileBindingsEqual,
   type ComparedCore,
   type ExecutionProvider,
@@ -153,6 +154,7 @@ import {
 import type { WorkerDispatchOutcome, WorkerHost } from './supervisor.js';
 import { FramedChannel, type ReadableByteSource } from './worker-transport.js';
 import { GpuStderrClassifier, inFlightSummary, type GpuWorkerFailureFacts, type GpuInFlight } from './gpu-incidents.js';
+import type { SpaceRefusal } from './space-refusal.js';
 
 /* ------------------------------------------------------------------------- */
 /* The worker's READY frame, structurally rather than by import               */
@@ -226,6 +228,8 @@ function parseWorkerReadyFacts(header: Record<string, unknown>): WorkerReadyFact
   // frame are different facts about the worker, and a check that cannot tell them apart
   // reports the wrong one whenever the second occurs.
   const core = header.executionProfile as Record<string, unknown>;
+  if (core.profileVersion !== '2' && core.profileVersion !== '3') return null;
+  if (core.profileVersion === '3' && !isLlamaComparedCore(core)) return null;
   if (typeof core.executionProvider !== 'string' || typeof core.dtype !== 'string') return null;
 
   // §7.2b: *"strict validation and publication of post-load `hostLogicalProcessors`"*. Strict
@@ -337,6 +341,8 @@ export type WorkerHostDiagnosticSink = (event: WorkerHostDiagnostic, detail?: st
 /* ------------------------------------------------------------------------- */
 
 export interface WorkerHostConfig {
+  readonly llamaUnitItems?: 1 | 2 | 4 | 8;
+  readonly artifactReceiptPath?: string;
   /** Absolute path of `worker.ts`. Named rather than derived so a fixture can point at the
    *  same entry the production supervisor uses without this module resolving paths. */
   readonly workerEntry: string;
@@ -756,11 +762,25 @@ export class BrokerWorkerHost implements WorkerHost {
     const g = this.lastIncident;
     if (this.effectiveProvider === 'cpu' || g === null) return null;
     const classified = g.stderr?.classifier.snapshot();
-    return { workerGeneration: g.workerGeneration, binding: 'webgpu/fp16',
+    return { workerGeneration: g.workerGeneration,
+      binding: this.effectiveProvider === 'llamacpp-cuda' ? 'llamacpp-cuda/q8_0' : 'webgpu/fp16',
       phase: g.retiring ? 'retiring' : g.readyAtMs === null ? g.stderr?.classifier.startupPhase() ?? 'loading'
         : g.inFlight ? 'serving' : 'idle',
       readyAtMs: g.readyAtMs, requestsServed: g.requestsServed, inFlight: g.inFlight,
       exitCode: g.exitCode, fatalClass: classified?.fatalClass ?? 'unknown', cause: classified?.cause ?? 'none' };
+  }
+
+  /**
+   * CP-stm-108 2.2.5: the engine worker's pre-READY setup or capacity refusal, from its closed
+   * stderr line, or null. Any other start failure (an incident, a port, a timeout) is null here
+   * and keeps CP-106's path.
+   */
+  setupRefusal(): SpaceRefusal | null {
+    const g = this.lastIncident;
+    if (this.effectiveProvider !== 'llamacpp-cuda' || g === null || g.readyAtMs !== null) return null;
+    const fact = g.stderr?.classifier.llamaFailure() ?? null;
+    if (fact === null || (fact.kind !== 'model_setup_refused' && fact.kind !== 'insufficient_gpu_memory')) return null;
+    return { kind: fact.kind, cause: fact.cause, totalMiB: fact.totalMiB, needMiB: fact.needMiB };
   }
 
   private readonly waiters = new Map<string, Waiter>();
@@ -1064,7 +1084,9 @@ export class BrokerWorkerHost implements WorkerHost {
       // argv and never touches the interpreter's flags or the supervisor's contract. The
       // environment remains the original six keys plus fixed Bun mode, with no profile.
       scriptArgs: [WORKER_PROFILE_FLAG, formatProfileBinding(requested),
-        WORKER_MODELS_ROOT_FLAG, this.config.cacheRoot],
+        WORKER_MODELS_ROOT_FLAG, this.config.cacheRoot,
+        ...(provider === 'llamacpp-cuda' ? ['--unit-items', String(this.config.llamaUnitItems ?? 1),
+          ...(this.config.artifactReceiptPath === undefined ? [] : ['--artifacts-receipt', this.config.artifactReceiptPath])] : [])],
     });
     if (!spec.ok) throw new Error(`worker launch spec: ${spec.reason}`);
 
@@ -1311,6 +1333,10 @@ export class BrokerWorkerHost implements WorkerHost {
       await killChild('worker_start_unwound', `start failed before READY: ${(error as Error).message}`);
       await custody.dispose();
       this.generationState = null;
+      // CP-stm-108: the exit can win the race with the worker's last stderr chunk, which carries
+      // its closed failure line. Bounded (STDERR_SETTLE_BOUND_MS), and the child is already dead.
+      // Engine workers only: ONNX start failures keep their existing timing.
+      if (this.effectiveProvider === 'llamacpp-cuda') await generation.stderr.settled();
       throw error;
     }
   }
@@ -1458,7 +1484,8 @@ export class BrokerWorkerHost implements WorkerHost {
       return;
     }
 
-    const parsed = parseResponseHeader(frame.json);
+    const parsed = parseResponseHeader(frame.json, generation.profile?.dimensions ?? 768,
+      generation.profile?.profileVersion ?? '2');
     if (!parsed.ok) { this.onWorkerGone('worker emitted an invalid response header'); return; }
 
     // §4.6's echo, actually checked. The worker stamps every response — successes and
@@ -1481,7 +1508,9 @@ export class BrokerWorkerHost implements WorkerHost {
     if (parsed.value.status === 'error') {
       // §4.6 draws the distinction the queue does not: `model_unavailable` is a *live, ready*
       // worker whose provider produced no vector — not a death, and not `unavailable`.
-      waiter.resolve(parsed.value.reason === 'model_unavailable'
+      waiter.resolve(parsed.value.reason === 'input_refused'
+        ? { status: 'input_refused', generation: generation.id }
+        : parsed.value.reason === 'model_unavailable'
         ? { status: 'model_unavailable', generation: generation.id }
         : { status: 'worker_failed', detail: parsed.value.reason, generation: generation.id });
       return;

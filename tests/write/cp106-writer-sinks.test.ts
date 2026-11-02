@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 import { GPU_ATTR, CPU_ATTR, WriterProvider, writerDb, seedState, seedFile, seedReadyFile, seedReadyFiles, seedSession,
   status, provenance, rawVector, plant, refuseProvenance, unit } from '../fixtures/cp106-writer-fixture.js';
-import { storeVector, getEligibleVector, inputFingerprint, spaceFromAttribution, type VectorTable } from '../../src/embedding/vector-space.js';
+import { storeVector, getEligibleVector, inputFingerprint, spaceFromAttribution, VECTOR_REASON_PHRASES, type VectorTable } from '../../src/embedding/vector-space.js';
 import { createSliceController } from '../../src/session/background-slice.js';
 import { resetEmbeddingHealthForTests, enterUnavailable } from '../../src/core/embedding-health.js';
 import { flushQueryEmbeddingMisses } from '../../src/core/embedding-operational-log.js';
@@ -122,7 +122,9 @@ test('scalar first stores respect a legacy label and distinguish changed model f
       expect(provenance(db, 'vec_state_entries', id)).toBeNull();
       expect(output.embedding?.reason).toBe(foreign === 'changed-files' ? 'model_files_differ' : 'space_mismatch');
       expect(output.embedding?.note).toContain("the vector waits until this project's vectors can be re-made in this computer's space");
-      expect(output.embedding?.note).toContain('not provided by this build');
+      // CP-stm-108 C18: the reason's phrase (its single home), without the old "not provided by this build" ending.
+      expect(output.embedding?.note).toContain(VECTOR_REASON_PHRASES[foreign === 'changed-files' ? 'model_files_differ' : 'space_mismatch']);
+      expect(output.embedding?.note).not.toContain('not provided by this build');
     }
   }
 });

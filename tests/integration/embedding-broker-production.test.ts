@@ -542,14 +542,14 @@ describe('CP-063 DD-09 — the degraded provider makes the condition VISIBLE', (
     expect(seen).toHaveLength(1);
   });
 
-  test('it answers dimensions/modelId without a model, as the façade does', () => {
+  test('CP-108 C1a: an unavailable provider reports no served model or width, without loading one', () => {
     const { seam } = collect();
     const provider = new UnavailableEmbeddingProvider(seam);
 
-    // Callers read these synchronously before any embedding; a degraded provider that answered
-    // 0 or threw would break call sites that size buffers from it.
-    expect(provider.dimensions).toBeGreaterThan(0);
-    expect(provider.modelId.length).toBeGreaterThan(0);
+    // No vector is ever returned, so no buffer is sized from a produced vector here. Advertising
+    // nomic would falsely assign this unavailable provider to a space after CP-108 adds another.
+    expect(provider.dimensions).toBe(0);
+    expect(provider.modelId).toBe('unavailable');
   });
 });
 

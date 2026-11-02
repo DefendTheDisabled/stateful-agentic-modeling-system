@@ -55,6 +55,8 @@ import { forgetWriteIdColumn } from '../write/history.js';
 import { initialiseFileSourceReadiness } from '../files/source-state.js';
 import { applyFileSearchObservationSchema, fileObservationSlotConflict, fileObservationPredecessorConflict,
   FILE_SEARCH_OBSERVATION_MIGRATION_VERSION, FILE_SEARCH_OBSERVATION_MIGRATION_NAME } from './file-search-observation-schema.js';
+import { applyVectorSwitchSchema, vectorSwitchPredecessorConflict, vectorSwitchSlotConflict,
+  VECTOR_SWITCH_MIGRATION_NAME, VECTOR_SWITCH_MIGRATION_VERSION } from './vector-switch-schema.js';
 
 export { FILE_LAYOUT_MIGRATION_VERSION, FILE_LAYOUT_MIGRATION_NAME };
 
@@ -887,6 +889,16 @@ const MIGRATIONS: Migration[] = [
       applyFileSearchObservationSchema(db);
     },
   },
+  {
+    // CP-stm-108: schema and seed only. No inference, model files or sqlite-vec; every legacy space identity unchanged.
+    version: VECTOR_SWITCH_MIGRATION_VERSION,
+    name: VECTOR_SWITCH_MIGRATION_NAME,
+    apply: (db: Database) => {
+      const conflict = vectorSwitchPredecessorConflict(db);
+      if (conflict) throw new Error(conflict);
+      applyVectorSwitchSchema(db);
+    },
+  },
 ];
 
 /**
@@ -1149,6 +1161,8 @@ export function runMigrations(db: Database): MigrationResult {
   if (fileLayoutConflict) return { applied, current_version: startVersion, success: false, error: fileLayoutConflict };
   const fileObservationConflict = fileObservationSlotConflict(db);
   if (fileObservationConflict) return { applied, current_version: startVersion, success: false, error: fileObservationConflict };
+  const vectorSwitchConflict = vectorSwitchSlotConflict(db);
+  if (vectorSwitchConflict) return { applied, current_version: startVersion, success: false, error: vectorSwitchConflict };
 
   for (const migration of pendingMigrations) {
     let inTransaction = false;
@@ -1165,6 +1179,8 @@ export function runMigrations(db: Database): MigrationResult {
       // C-05 rules 1–4: re-read the FULL stamp row (version AND name) under the write lock.
       const fileConflict = fileObservationSlotConflict(db);
       if (fileConflict) throw new Error(fileConflict);
+      const switchConflict = vectorSwitchSlotConflict(db);
+      if (switchConflict) throw new Error(switchConflict);
       const stamp = db.query<{ version: number; name: string }, [number]>(
         'SELECT version, name FROM schema_migrations WHERE version = ?'
       ).get(migration.version);

@@ -40,6 +40,7 @@ import { samsDebug } from '../core/debug.js';
 // lazy wrapper. It costs the host the broker CLIENT closure (pure by §9.1 item 21: no model
 // package, no FFI at load time, no realm guard), never the model itself.
 import { composeProductionBroker, type ProductionBrokerOptions } from '../embedding/broker/production.js';
+import { registerSpaceContext } from '../embedding/space-query.js';
 import type { ExecutionProvider } from '../embedding/broker/execution-profile.js';
 import { createRetryableBrokerProviders, type LocalBrokerNotice } from '../embedding/broker/provider.js';
 // DD-09's degradation machinery. Reused rather than reimplemented: the episode semantics
@@ -213,7 +214,8 @@ export async function embedDocumentAttributed(
   if (provider.embedDocumentAttributed) {
     const attributed = await provider.embedDocumentAttributed(text);
     return { ...narrowOne(attributed.vector, attributed.binding, attributed.attribution),
-      ...(attributed.miss ? { miss: attributed.miss } : {}) };
+      ...(attributed.miss ? { miss: attributed.miss } : {}),
+      ...(attributed.vector === null && attributed.failureClass ? { failureClass: attributed.failureClass } : {}) };
   }
   return { vector: await provider.embedDocument(text), binding: null, attribution: null };
 }
@@ -249,11 +251,12 @@ export async function embedDocumentBatchAttributed(
     const attributed = await provider.embedDocumentBatchAttributed(texts);
     const vectors = attributed.vectors;
     if (vectors.length === texts.length && attributed.bindings.length === vectors.length) {
+      const narrowed = vectors.map((v, i) => narrowOne(v, attributed.bindings[i],
+        attributed.attributions?.length === vectors.length ? attributed.attributions[i] : null));
       return {
-        vectors,
-        bindings: vectors.map((v, i) => narrowOne(v, attributed.bindings[i]).binding),
-        attributions: vectors.map((v, i) => attributed.attributions?.length === vectors.length
-          ? narrowOne(v, attributed.bindings[i], attributed.attributions[i]).attribution ?? null : null),
+        vectors: narrowed.map(v => v.vector),
+        bindings: narrowed.map(v => v.binding),
+        attributions: narrowed.map(v => v.attribution ?? null),
         // CP-stm-111 v0.5.1: the drains' single-item retry reads this; it is meaningful only when all are null.
         ...(attributed.failureClass && vectors.every(v => v === null) ? { failureClass: attributed.failureClass } : {}),
       };
@@ -270,6 +273,12 @@ export async function embedDocumentBatchAttributed(
   return { vectors, bindings: vectors.map(() => null), attributions: vectors.map(() => null) };
 }
 
+let unknownBindingVectors = 0;
+/** Content-free process diagnostic; one count per discarded vector, including batch items. */
+export function embeddingAttributionDiagnostics(): { readonly unknownBindingVectors: number } {
+  return { unknownBindingVectors };
+}
+
 /** One vector's attribution, with the tabled-vocabulary narrowing applied. */
 function narrowOne(vector: Float32Array | null, binding: unknown, attribution?: EmbeddingAttribution | null): AttributedEmbedding {
   if (vector === null) return { vector: null, binding: null, attribution: null };
@@ -278,13 +287,15 @@ function narrowOne(vector: Float32Array | null, binding: unknown, attribution?: 
     attribution: attribution?.binding === binding && typeof attribution.modelArtifactManifest === 'string'
       && attribution.modelArtifactManifest.length > 0 && typeof attribution.tokenizerArtifactManifest === 'string'
       && attribution.tokenizerArtifactManifest.length > 0 ? attribution : null };
-  // A binding outside PROFILE_BINDINGS is a provenance claim SAMS never characterized. It is
-  // dropped rather than stored, and warned about with the label withheld — the vocabulary is
+  // A binding outside the admission vocabulary is a provenance claim SAMS never characterized. The vector is
+  // discarded rather than returned unattributed, and warned about with the label withheld — the vocabulary is
   // closed, so an unexpected value is a defect to investigate, not content to log.
-  samsDebug.warn('embedding', 'untabled execution binding reported — vector left unattributed', {
+  unknownBindingVectors++;
+  samsDebug.warn('embedding', 'untabled execution binding reported — vector discarded', {
     tabled: EXECUTION_BINDINGS.length,
+    unknownBindingVectors,
   });
-  return { vector, binding: null, attribution: null };
+  return { vector: null, binding: null, attribution: null };
 }
 
 /**
@@ -440,9 +451,9 @@ export class InProcessEmbeddingProvider implements EmbeddingProvider {
  * vacuously.
  */
 export class UnavailableEmbeddingProvider implements EmbeddingProvider {
-  /** Fixed facts about the model, answerable without one — as the broker façade answers them. */
-  readonly dimensions = EMBEDDING_DIMENSIONS;
-  readonly modelId = EMBEDDING_MODEL_ID;
+  /** No model is served; never advertise nomic (or another space) as this provider's identity. */
+  readonly dimensions = 0;
+  readonly modelId = 'unavailable';
   readonly setup_action?: string;
   /**
    * CP-stm-092 P7: the refusal's typed cause, known at construction, so `sams_status` and search
@@ -487,8 +498,8 @@ export class UnavailableEmbeddingProvider implements EmbeddingProvider {
 
 /** A conflicting initialization owns no realm seam/mirror and cannot change another project's health. */
 export class LocalUnavailableEmbeddingProvider implements EmbeddingProvider {
-  readonly dimensions = EMBEDDING_DIMENSIONS;
-  readonly modelId = EMBEDDING_MODEL_ID;
+  readonly dimensions = 0;
+  readonly modelId = 'unavailable';
   readonly localUnavailable = { reason: 'broker_composition_refused', detail: 'realm_composition_conflict' } as const;
   async embedDocument(_text: string): Promise<null> { return null; }
   async embedQuery(_text: string): Promise<null> { return null; }
@@ -671,6 +682,12 @@ export function createEmbeddingProvider(
     return describe(refusedEmbeddingProviderPair(result.reason));
   }
 
+  // CP-stm-108 C10: this pair may reach another space's realm through providerForSpace, with the same
+  // computer mode, model root and sharing rule. Composition stays lazy; nothing starts here.
+  registerSpaceContext([result.composition.providers.foreground, result.composition.providers.background], {
+    embeddingMode: mode, realmShared: overrides === undefined,
+    ...(overrides?.modelsRoot === undefined ? {} : { modelsRoot: overrides.modelsRoot }),
+  });
   return {
     foreground: result.composition.providers.foreground,
     background: result.composition.providers.background,

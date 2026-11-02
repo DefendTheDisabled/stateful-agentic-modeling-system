@@ -54,6 +54,9 @@ export interface VectorFamily {
   markPending(db: Database, rowid: number): void;
   deleteVector(db: Database, rowid: number): void;
   invalidation: readonly VectorInvalidation[];
+  /** CP-stm-108 P23: readers withhold the family while any invalidation trigger is missing or a source rebuild is
+   * uncleared (vector-space.ts familyIntegrityGate). Unset: CP-106's checking flag only. */
+  integrityGate?: true;
 }
 
 const families = new Map<string, Readonly<VectorFamily>>();
@@ -104,6 +107,13 @@ export function vectorFamilyStatusCounts(db: Database, id: string): Readonly<Rec
 
 export function vectorFamilySourcesPresent(db: Database, family: Readonly<VectorFamily>): boolean {
   return family.sourceTables.every(table => !!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table));
+}
+
+/** CP-stm-108: the compiled families that apply to this database. Nomic's legacy families always (status and audit
+ * report them even when absent, as before); a per-space family only while its tables exist, so an unswitched project's
+ * status and audit output are unchanged. */
+export function familiesInDatabase(db: Database): readonly Readonly<VectorFamily>[] {
+  return vectorFamilies().filter(family => Object.hasOwn(VECTOR_SOURCES, family.id) || vectorFamilySourcesPresent(db, family));
 }
 
 /** Ordinary BLOBs can observe physical mutations, including INSERT with a reused rowid.

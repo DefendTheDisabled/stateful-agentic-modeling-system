@@ -176,6 +176,13 @@ describe('CP-063 §4.7 / §5.2 — the B5-measured batch timeout and the derived
     expect(PROFILE_BATCH_COST.size).toBeGreaterThanOrEqual(2);
     for (const [binding, cost] of PROFILE_BATCH_COST) {
       expect(cost.perItemMs).toBeGreaterThan(0);
+      if (binding === 'llamacpp-cuda/q8_0') {
+        // CP-stm-108 G-F3B Arm C measured longest-input broker costs. The retained 325 ms deadline
+        // basis is measured-sufficient (9a5e6460), not the earlier provisional native-HTTP estimate.
+        expect(cost.provenance).toContain('perItemMs 325: measured-sufficient, kept as the deadline basis '
+          + '(G-F3B Arm C, evidence/cp108/impl/g-f3b)');
+        continue;
+      }
       // A stage label, a run identifier, and how the number was reduced from the samples.
       expect(cost.provenance).toMatch(/^B\d run [a-z0-9-]+;/u);
       expect(cost.provenance).toContain('median of 3 at 2048 chars');

@@ -11,6 +11,8 @@ type ObservedProvider = EmbeddingProvider & {
 };
 export const GPU_ATTENTION_ACTION = 'Lead agent: follow the setup action in sams_status. Other agents: continue, and note words-only search in your reports. Do not kill brokers or switch to CPU as a remedy.';
 export const WORD_ONLY_CUE = 'Words-only searches can miss paraphrases. Try specific terms, titles or IDs, or search again after meaning search returns, before concluding something is absent.';
+/** CP-stm-108 C18: the query miss `input_too_long` (2.2.5, S8). */
+export const QUESTION_TOO_LONG = 'this question is too long or dense for meaning search; shorten it before concluding something is absent';
 
 export function providerVectorSpace(provider: EmbeddingProvider | null) {
   const value = provider as ObservedProvider | null;
@@ -70,8 +72,11 @@ export function meaningCue(result: unknown, provider: EmbeddingProvider | null =
   const clauses: string[] = [];
   if (value.meaning_skipped) {
     const skipped = value.meaning_skipped;
-    clauses.push(skipped.partial ? `Meaning matching covered only part of this project's vectors (${skipped.reason}: ${VECTOR_REASON_PHRASES[skipped.reason]}).`
-      : `${skipped.reason === 'query_embedding_missed' ? 'Meaning search was unavailable for this query only' : 'This project was searched by words only'} (${skipped.reason}${skipped.detail ? `: ${skipped.detail}` : ''}; ${VECTOR_REASON_PHRASES[skipped.reason]}).`);
+    // CP-stm-108 C18: a question the model refused for its length is the agent's to shorten, not a service fault.
+    const phrase = skipped.reason === 'query_embedding_missed' && skipped.detail === 'input_too_long'
+      ? QUESTION_TOO_LONG : VECTOR_REASON_PHRASES[skipped.reason];
+    clauses.push(skipped.partial ? `Meaning matching covered only part of this project's vectors (${skipped.reason}: ${phrase}).`
+      : `${skipped.reason === 'query_embedding_missed' ? 'Meaning search was unavailable for this query only' : 'This project was searched by words only'} (${skipped.reason}${skipped.detail ? `: ${skipped.detail}` : ''}; ${phrase}).`);
   } else if (value.semantic_unavailable) clauses.push('Meaning search is unavailable in this window; these results do not establish that paraphrases are absent.');
   for (const remote of value.sources?.searched ?? []) if (remote.meaning) {
     clauses.push(`${remote.project}: meaning ${remote.meaning.status} (${remote.meaning.reason}: ${VECTOR_REASON_PHRASES[remote.meaning.reason]}).`);
@@ -106,4 +111,133 @@ export function startEmbeddingNotice(selectedAt: string, provider: EmbeddingProv
     report = `Meaning matching at session start (${at}) was skipped (${reason}: ${phrase}). This start's similar-entries lane was unavailable; searches may match words only.`;
   }
   return `${report} This line does not update after session start; sams_status shows the current service state.`;
+}
+
+// ─── CP-stm-108 C18: the reason texts of 2.14, as amended by §12 ─────────────
+// Rules (2.14): name the model and the consumers affected; never call one model's failure "the GPU"; disclose every
+// words-only condition; never present a change of model as an outage remedy. Computer-wide conditions wrap their
+// lead-agent instruction in computerWideAction; window and project conditions state theirs where they occur.
+
+export type ConsumerName = 'entries' | 'files' | 'sessions';
+export const CONSUMER_NAMES: Readonly<Record<'state' | 'files' | 'sessions', ConsumerName>> =
+  Object.freeze({ state: 'entries', files: 'files', sessions: 'sessions' });
+const ROW_NOUNS: Readonly<Record<ConsumerName, readonly [string, string]>> = Object.freeze({
+  entries: ['entry', 'entries'], files: ['file chunk', 'file chunks'], sessions: ['session chunk', 'session chunks'] });
+export function rowNoun(consumer: ConsumerName, n: number): string { return ROW_NOUNS[consumer][n === 1 ? 0 : 1]; }
+/** The model agents see: a full space ID or label reduces to its model; a legacy family with no recorded space is nomic's. */
+export function modelName(space: string | null | undefined): string {
+  const label = (space ?? '').split('@')[0] ?? '';
+  if (!label || label.startsWith('nomic-embed-text')) return 'nomic';
+  if (label.startsWith('Qwen3-Embedding-8B')) return 'Qwen3-8B';
+  return label;
+}
+export function listWords(items: readonly string[], conjunction = 'and'): string {
+  return items.length <= 1 ? items[0] ?? '' : `${items.slice(0, -1).join(', ')} ${conjunction} ${items.at(-1)}`;
+}
+const count = (n: number) => n.toLocaleString('en-US');
+
+/** The wrapper of every computer-wide condition (2.14): one report per computer, recorded where SAMS is developed.
+ * `subject` names what to search for (a GPU incident adds its start time). */
+export function computerWideAction(instruction: string, subject = 'this condition on this computer'): string {
+  return `Lead agent: first search SAMS across all projects (\`sams_search\` with \`cross_project: true\`) for an observation of ${subject}; `
+    + 'if one exists, it has been reported, so add only a changed cause. Otherwise '
+    + `${instruction}, and have state-manager record the observation in state-model (\`target_project: state-model\`).`;
+}
+/** §12.7: while a project keeps its nomic family (until the move off nomic is finalised), its searches use it whenever
+ * the newer model cannot serve them; after finalisation they match words only. */
+function movedProjects(model: string): string {
+  return `Projects still on nomic are unaffected. Projects already moved to the ${model} model search with their nomic vectors `
+    + 'while those are kept (until the move off nomic is finalised on this computer), and by words only after that.';
+}
+
+/** Setup-refusal causes (llama-native.ts LlamaSetupCause) in the user's terms. */
+export const MODEL_SETUP_CAUSES: Readonly<Record<string, string>> = Object.freeze({
+  artifact: 'its model file differs from its record', sentinel: 'its reference check failed',
+  tokenizer: 'its tokenizer check failed', settings: 'its settings differ', offload: 'the model did not load wholly onto the GPU',
+  device: "this computer's GPU could not be read", missing_flag: 'this build lacks a required option',
+  platform: "this computer's platform cannot run it",
+});
+/** model_setup_refused (2.2.5): binds this OpenCode process until a model file changes (broker/space-refusal.ts). */
+export function modelSetupRefusedText(model: string, cause?: string): string {
+  const why = cause ? MODEL_SETUP_CAUSES[cause] : undefined;
+  return `The ${model} embedding service refused to start${why ? `: ${why}` : ''}. Retrying will not fix it; SAMS tries `
+    + `again only after OpenCode restarts or a model file is replaced. ${movedProjects(model)} `
+    + computerWideAction(`tell the user ${why ? 'this cause' : `that the ${model} service refused to start`} (do not edit model files or SAMS configuration)`);
+}
+/** insufficient_gpu_memory (§12.5 S6): total memory below the binding's need; no free-memory class. */
+export function insufficientGpuMemoryText(model: string, totalMiB?: number, needMiB?: number): string {
+  return `This computer's GPU${totalMiB ? ` (${count(totalMiB)} MiB)` : ''} cannot hold the ${model} model`
+    + `${needMiB ? ` (it needs about ${count(needMiB)} MiB with nomic loaded beside it)` : ''}, so no project starts moving to it here. `
+    + `${movedProjects(model)} Choosing nomic for this computer (\`embedding_gpu_space\` in global configuration) is the user's decision. `
+    + computerWideAction('tell the user');
+}
+
+/** space_unavailable_here's variants (2.14): window and project conditions, so not wrapped. `fallback`: this project keeps
+ * a nomic family this computer can read, which its searches use instead (§12.7). */
+// 'window': this window's provider carries no 8B broker context although broker, mode and platform allow one
+// (spaceServableHere's space_unavailable_here with none of the other causes).
+export type UnavailableHere = 'broker_disabled' | 'cpu_only' | 'platform' | 'window';
+export function spaceUnavailableText(variant: UnavailableHere, model: string, consumers: readonly ConsumerName[], fallback: boolean): string {
+  const who = `This project's ${listWords(consumers)}`;
+  const meanwhile = fallback ? "Their searches use this project's nomic vectors meanwhile." : 'Their searches match words only here.';
+  switch (variant) {
+    case 'broker_disabled':
+      return `${who} use the ${model} model, which runs only in the embedding broker; this window runs without it (configuration). `
+        + `${meanwhile} Lead agent: tell the user; re-enabling the broker is the user's decision. Do not roll back or pin the `
+        + 'project to another model to work around it.';
+    case 'cpu_only':
+      return `${who} use the ${model} model, whose vectors were made on a GPU computer; this computer runs CPU-only, so their `
+        + 'searches match words only here. Nothing is re-made automatically.';
+    case 'platform':
+      return `${who} use the ${model} model, which this computer cannot run. ${meanwhile}`;
+    case 'window':
+      return `${who} use the ${model} model, which this window's embedding service was not set up to run; other windows on this `
+        + `computer may run it. ${meanwhile} Lead agent: tell the user. Do not roll back or pin the project to another model to work around it.`;
+  }
+}
+
+/** catching_up (2.14): every words-only row of the active family, whatever its share, counted against current rows. */
+export function catchingUpText(consumer: ConsumerName, n: number, total: number, model: string): string {
+  const one = n === 1;
+  return `${count(n)} of ${count(total)} ${rowNoun(consumer, total)} ${one ? 'does' : 'do'} not yet have a meaning vector in the `
+    + `${model} model (after recent changes, an outage, a rollback or a restore) and ${one ? 'matches' : 'match'} by words only; `
+    + `${one ? 'it is' : 'they are'} re-made automatically, no action needed. Search with specific terms before concluding something is absent.`;
+}
+
+/** checking: the family integrity gate (2.5.1) or CP-106's audit flag withholds the family from every reader. */
+export type WithheldCause = 'rebuilt' | 'triggers' | 'audit' | 'table_missing';
+export function withheldText(consumer: ConsumerName, cause: WithheldCause, since?: string): string {
+  const tail = 'Searches of them match words only meanwhile; search with specific terms before concluding something is absent.';
+  if (cause === 'audit') return `This project's ${consumer} are withheld from meaning search while an audit checks their vectors `
+    + `(their change triggers were re-installed); meaning search resumes when it finishes, no action needed. ${tail}`;
+  const why = cause === 'rebuilt' ? `an older SAMS build rebuilt their source rows${since ? ` (${since})` : ''}`
+    : cause === 'triggers' ? 'their change triggers are missing or changed' : 'their vector table is missing';
+  return `This project's ${consumer} are withheld from meaning search because ${why}; they are re-checked and re-made the next `
+    + `time this project is opened with the current build (minutes for entries, hours for files and sessions). ${tail}`;
+}
+
+/** A failed pre-switch check (2.5.4; §12.5 S4): a project condition, reported where it occurs. */
+export function checkFailedText(consumer: ConsumerName, model: string, activeModel: string, cause: string, at?: string): string {
+  return `The switch of this project's ${consumer} to the ${model} model is waiting: its pre-switch check failed (${cause})`
+    + `${at ? ` at ${at}` : ''}. Searches continue on the ${activeModel} model. Lead agent: have state-manager record it as an `
+    + 'observation in state-model (`target_project: state-model`), where SAMS is developed, and tell the user; the check re-runs '
+    + "at this project's next open.";
+}
+
+/** input_too_long on a stored row (2.2.5, S8): the row is found by words only until its text changes. */
+export function unembeddableText(consumer: ConsumerName, model: string, n: number, ids: readonly string[], limit?: number): string {
+  return `${count(n)} ${rowNoun(consumer, n)} cannot be embedded by the ${model} model (too long or dense for it`
+    + `${limit ? `: over ${count(limit)} tokens` : ''}) and ${n === 1 ? 'is' : 'are'} found by words only`
+    + `${ids.length ? `: ${ids.join(', ')}${ids.length < n ? ', …' : ''}` : ''}.`;
+}
+
+/** §12.5 S2: rows that failed three or more times while their service was serving. Never marked unembeddable for it. */
+export function retryingRowsText(consumer: ConsumerName, model: string, n: number, ids: readonly string[], role: 'active' | 'target' | 'retained'): string {
+  const one = n === 1, them = one ? 'it' : 'them';
+  const effect = role === 'active' ? `${one ? 'it is' : 'they are'} found by words meanwhile` : role === 'target' ? `the switch waits for ${them}`
+    : `a rollback would find ${them} by words until ${one ? 'it is' : 'they are'} made`;
+  return `${count(n)} ${rowNoun(consumer, n)} failed to embed in the ${model} model three or more times while its service was `
+    + `serving; ${one ? 'it is' : 'each is'} retried alone with growing delays (up to a day), and ${effect}: ${ids.join(', ')}${ids.length < n ? ', …' : ''}. `
+    + `Lead agent: have state-manager record ${them} as an observation in state-model (\`target_project: state-model\`), where SAMS `
+    + `is developed; ${one ? 'it needs' : 'they need'} no other action.`;
 }

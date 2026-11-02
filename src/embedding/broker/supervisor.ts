@@ -68,7 +68,9 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { isAbsolute } from 'node:path';
 import { appendGpuIncident, makeGpuIncident, type GpuIncidentExit, type GpuIncidentStep } from './gpu-incidents.js';
+import { spaceModelFiles, writeSpaceRefusal, type SpaceRefusal } from './space-refusal.js';
 
 import type { BrokerChannelAdapter, BrokerRestrictedEndpoint } from './adapter.js';
 import {
@@ -183,6 +185,7 @@ export type WorkerDispatchOutcome =
   | { readonly status: 'ok'; readonly vectors: readonly Float32Array[]; readonly generation: string | null }
   /** §4.6: a live worker whose provider produced no vector without becoming terminal. */
   | { readonly status: 'model_unavailable'; readonly generation: string | null }
+  | { readonly status: 'input_refused'; readonly generation: string | null }
   /** The worker died or errored during dispatch (§4.10). */
   | { readonly status: 'worker_failed'; readonly detail?: string; readonly generation: string | null };
 
@@ -233,6 +236,11 @@ export interface WorkerHost {
    * durable record gates.
    */
   blockGpuProfile(): void;
+  /**
+   * CP-stm-108 2.2.5: the last start's setup or capacity refusal, or null. Optional because
+   * only the engine host can report one; an ONNX host's start failures stay CP-106 incidents.
+   */
+  setupRefusal?(): SpaceRefusal | null;
   dispatch(params: {
     readonly texts: readonly string[];
     readonly kind: RequestKind;
@@ -528,6 +536,8 @@ export interface SupervisorConfig {
 
 export interface SupervisorDependencies {
   readonly gpuIncident?: (exitClass: GpuIncidentExit, step: GpuIncidentStep) => void;
+  /** CP-stm-108 2.2.5: record a setup or capacity refusal BEFORE the unavailable condition is published. */
+  readonly setupRefused?: (refusal: SpaceRefusal) => void;
   readonly channel: BrokerChannelAdapter;
   readonly worker: WorkerHost;
   readonly nowMs: () => number;
@@ -586,7 +596,9 @@ export type StartRefusal =
 export type UnavailableCondition =
   | 'gpu_posture'
   | 'worker_death_unverified'
-  | 'failure_bound_reached';
+  | 'failure_bound_reached'
+  /** CP-stm-108 2.2.5: setup or capacity refusal; exit with a clean marker, no incident. */
+  | 'setup_refused';
 
 /* ------------------------------------------------------------------------- */
 /* Per-connection state                                                       */
@@ -780,7 +792,10 @@ export class Supervisor {
       perConnectionCap: config.perConnectionCap ?? QUEUE_PER_CONNECTION_CAP,
       foregroundRunBeforeBackground:
         config.foregroundRunBeforeBackground ?? QUEUE_FOREGROUND_RUN_BEFORE_BACKGROUND,
-      chunkItemsFor: config.chunkItems ?? chunkItemsFor,
+      chunkItemsFor: config.chunkItems ?? (serviceClass => {
+        const profile = deps.worker.executionProfile();
+        return profile?.profileVersion === '3' ? profile.unitItems : chunkItemsFor(serviceClass);
+      }),
     });
 
     // §4.10's crash row. Registered in the constructor rather than in `start()` because a
@@ -1420,7 +1435,7 @@ export class Supervisor {
         // value through `SettledParent.reason` would record a false cause in the queue's own
         // accounting AND require casting a value outside that union — which typechecks only
         // because the cast silences it. The wire reason is therefore carried separately.
-        const wireReason: FailureReason = outcome.status === 'model_unavailable'
+        const wireReason: FailureReason = outcome.status === 'input_refused' ? 'input_refused' : outcome.status === 'model_unavailable'
           ? 'model_unavailable'
           : 'worker_failed';
         const settled = this.queue.chunkFailed(dispatch.parentId, 'worker_failed');
@@ -1599,6 +1614,8 @@ export class Supervisor {
         // always throws — the alternative, trusting a classified throw, is an unbounded retry
         // the moment a host does not classify.
         this.emit('worker_start_failed', null);
+        // CP-stm-108 2.2.5: a setup or capacity refusal ends the loop without an incident.
+        if (this.refuseSetupIfReported()) return;
         const loadsExhausted = this.isGpu() && this.gpuLoadAttempts >= bound + 1;
         this.noteGpuFailure('start_failed', attempt === bound || loadsExhausted ? 'service_failed' : 'retried');
         if (loadsExhausted) break;
@@ -1690,8 +1707,29 @@ export class Supervisor {
     this.terminalResolve?.();
     this.terminalResolve = null;
   }
+  /**
+   * CP-stm-108 2.2.5: setup refusals (`model_setup_refused`) and capacity (`insufficient_gpu_memory`)
+   * are **not** GPU incidents. Record the refusal for this realm's clients, fence every later
+   * start, publish the unavailable condition and exit. No incident line, no `gpu_context_lost`
+   * marker, so CP-106's recovery count and schedule are untouched. True when the last start's
+   * failure was such a refusal.
+   */
+  private refuseSetupIfReported(): boolean {
+    const refusal = this.deps.worker.setupRefusal?.() ?? null;
+    if (refusal === null) return false;
+    if (this.setupRefused) return true;
+    this.setupRefused = true;
+    this.deps.worker.blockGpuProfile();
+    try { this.deps.setupRefused?.(refusal); } catch { /* the record is advisory; exiting still stops the loop */ }
+    this.publishUnavailable('setup_refused');
+    this.terminalResolve?.();
+    this.terminalResolve = null;
+    return true;
+  }
+  private setupRefused = false;
   private async ensureWorkerStarted(): Promise<void> {
     if (this.serviceFailed) throw new Error('GPU service failed');
+    if (this.setupRefused) throw new Error('setup refused');
     if (this.isGpu()) {
       const limit = (this.config.replacementBound ?? WORKER_REPLACEMENT_BOUND) + 1;
       if (this.gpuLoadAttempts >= limit) throw new Error('GPU load bound reached');
@@ -1704,6 +1742,7 @@ export class Supervisor {
     if (this.serviceFailed) throw new Error('GPU service failed');
     try { await this.ensureWorkerStarted(); }
     catch (error) {
+      if (this.refuseSetupIfReported()) throw error;
       if (this.isGpu()) {
         this.noteGpuFailure('start_failed', 'service_failed');
         this.failGpuService();
@@ -1817,8 +1856,10 @@ export class Supervisor {
 
     await this.send(
       connection,
-      encodeSuccessHeader(parent.requestId, producingGeneration, vectors.length),
-      encodeVectorPayload(vectors),
+      // The producing vectors were width-checked at the worker boundary. Do not
+      // re-read a live worker profile here: that generation can have retired already.
+      encodeSuccessHeader(parent.requestId, producingGeneration, vectors.length, vectors[0]!.length),
+      encodeVectorPayload(vectors, vectors[0]!.length),
     );
     connection.parents.delete(parentId);
     this.queue.release(parentId);
@@ -2026,6 +2067,8 @@ export class Supervisor {
  * environment"* is likewise untouched — both are configuration, not request content.
  */
 export interface SupervisorArguments {
+  readonly llamaUnitItems?: 1 | 2 | 4 | 8;
+  readonly artifactReceiptPath?: string;
   readonly runtimeDirectory: string;
   readonly endpoint: string;
   /** Absolute path of `worker.ts` — the entry the {@link BrokerWorkerHost} spawns. */
@@ -2086,6 +2129,7 @@ const SUPERVISOR_FLAGS = [
 export function parseSupervisorArguments(argv: readonly string[]): SupervisorArgumentsResult {
   const seen = new Map<string, string>();
   const known = new Set<string>(SUPERVISOR_FLAGS.map(([flag]) => flag));
+  known.add('--llama-unit-items'); known.add('--artifacts-receipt');
 
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i]!;
@@ -2120,6 +2164,10 @@ export function parseSupervisorArguments(argv: readonly string[]): SupervisorArg
   // put caller-chosen bytes on stderr, which is the leak class C4 closed at the fatal sites.
   const provider = parseExecutionProvider(out.executionProvider!);
   if (provider === null) return { ok: false, reason: '--execution-provider is not a tabled provider' };
+  const unit = seen.get('--llama-unit-items'), artifactReceiptPath = seen.get('--artifacts-receipt');
+  if ((unit !== undefined || artifactReceiptPath !== undefined) && provider !== 'llamacpp-cuda') return { ok: false, reason: 'engine-only arguments' };
+  if (unit !== undefined && !['1', '2', '4', '8'].includes(unit)) return { ok: false, reason: '--llama-unit-items is not admitted' };
+  if (artifactReceiptPath !== undefined && (!isAbsolute(artifactReceiptPath) || artifactReceiptPath.includes('\0'))) return { ok: false, reason: '--artifacts-receipt requires an absolute path' };
 
   // `--idle-shutdown-ms` is the second, and it is checked HERE rather than trusted from the
   // elector, for the reason the provider is: this parser is the boundary that owns the command
@@ -2151,7 +2199,10 @@ export function parseSupervisorArguments(argv: readonly string[]): SupervisorArg
 
   return {
     ok: true,
-    value: { ...out, executionProvider: provider, idleShutdownMs: idle } as unknown as SupervisorArguments,
+    value: { ...out, executionProvider: provider, idleShutdownMs: idle,
+      ...(unit === undefined ? {} : { llamaUnitItems: Number(unit) }),
+      ...(artifactReceiptPath === undefined ? {} : { artifactReceiptPath }),
+    } as unknown as SupervisorArguments,
   };
 }
 
@@ -2191,7 +2242,9 @@ export function buildSupervisorArgv(args: SupervisorArguments): string[] {
   // an argv array must be strings. The conversion is here rather than at the call sites so the
   // renderer stays the single place that knows how each field crosses onto a command line —
   // `parseSupervisorArguments` is the single place that knows how it crosses back.
-  return SUPERVISOR_FLAGS.flatMap(([flag, key]) => [flag, String(args[key])]);
+  return [...SUPERVISOR_FLAGS.flatMap(([flag, key]) => [flag, String(args[key])]),
+    ...(args.llamaUnitItems === undefined ? [] : ['--llama-unit-items', String(args.llamaUnitItems)]),
+    ...(args.artifactReceiptPath === undefined ? [] : ['--artifacts-receipt', args.artifactReceiptPath])];
 }
 
 /**
@@ -2769,6 +2822,8 @@ export async function runSupervisor(
       workerEntry: args.workerEntry,
       workingDirectory: safeWorkingDirectoryFor(args.runtimeDirectory),
       cacheRoot: args.cacheRoot,
+      llamaUnitItems: args.llamaUnitItems,
+      artifactReceiptPath: args.artifactReceiptPath,
       // **`provider`, not `options.executionProvider` — the SAME value the posture gate just
       // read.** Re-deriving `options.executionProvider ?? 'cpu'` here would be two readings of
       // one decision, and §4.11.6's whole purpose is that a GPU worker is not started while
@@ -2791,8 +2846,12 @@ export async function runSupervisor(
   );
 
   const recordedGpuWorkers = new Set<string>();
+  // CP-stm-108 2.2.5: a setup or capacity refusal is not a GPU incident. Once this supervisor has
+  // recorded one it is terminal, and its refused worker's non-clean exit must not be logged at
+  // retirement as a crash (native offload arm, 2026-10-31).
+  let setupRefusalRecorded = false;
   const recordGpuFailure = (exitClass: GpuIncidentExit, step: GpuIncidentStep): void => {
-    if (!writer || retiredWriter) return;
+    if (!writer || retiredWriter || setupRefusalRecorded) return;
     const facts = host.gpuFailureFacts();
     if (!facts || (facts.workerGeneration !== null && recordedGpuWorkers.has(facts.workerGeneration))) return;
     if (facts.workerGeneration !== null) recordedGpuWorkers.add(facts.workerGeneration);
@@ -2839,6 +2898,12 @@ export async function runSupervisor(
       // back from, so a direct reference would be a use-before-assignment.
       connectionsChanged: () => { flushDiagnosticsOnCounts(); },
       gpuIncident: recordGpuFailure,
+      // CP-stm-108 2.2.5: written before the condition is published, so a client that sees the
+      // realm unavailable can already read why.
+      setupRefused: (refusal) => {
+        setupRefusalRecorded = true;
+        writeSpaceRefusal(args.runtimeDirectory, refusal, nowMs(), spaceModelFiles(args.cacheRoot, args.artifactReceiptPath));
+      },
     },
   );
 

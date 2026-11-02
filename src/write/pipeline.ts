@@ -16,7 +16,7 @@ import { storeVector, spaceFromAttribution, meaningUsable, VECTOR_REASON_PHRASES
 import { getSemanticUnavailableInfo } from '../core/embedding-health.js';
 import { loadGpuRecoverySnapshot } from '../embedding/broker/failure-record.js';
 import { recordQueryEmbeddingMiss } from '../core/embedding-operational-log.js';
-import { embedDocumentAttributed } from './embedding.js';
+import { embedInline, inlineRoute, storeStateInline } from './embedding-route.js';
 import {
   DEFAULT_CONFIDENCE,
   CONFIDENCE_REINFORCE_RATE,
@@ -47,6 +47,8 @@ interface WritePipelineOptions {
    * history row carry this actor category from the creating transaction (bootstrap's 'system').
    */
   actorType?: 'system';
+  /** CP-stm-108: test seam for the inline route's space provider (production: providerForSpace). */
+  spaceResolver?: Parameters<typeof inlineRoute>[3];
 }
 
 /**
@@ -246,18 +248,22 @@ export async function processWritePipeline(
   const embeddingCallStarted = performance.now();
   // Attribution and any miss belong to this document call, never a later connection.
   let produced: AttributedEmbedding = { vector: null, binding: null, attribution: null };
+  // CP-stm-108: the state consumer's active family and its space's provider (today's path while nomic is active).
+  const stateRoute = inlineRoute(db, 'state', embeddingProvider ?? null, options?.spaceResolver);
   if (embeddingProvider) {
-    produced = await embedDocumentAttributed(embeddingProvider, input.content);
+    produced = await embedInline(stateRoute, input.content);
   }
   const embedding = produced.vector;
+  // CP-stm-108 B2: the space is the producing provider's (the route's; on the legacy route that is embeddingProvider).
+  const producer = stateRoute.provider ?? embeddingProvider;
 
   // ─── Step 10: AUDN similarity check (§4.3) ───────────────────
   const audnDecision = checkAUDN(db, input.content, contentHash, embedding, {
     skipAudn: input.skip_audn,
     type: input.type,
     section,
-    vectorSpace: spaceFromAttribution(produced.attribution, embeddingProvider?.dimensions, embeddingProvider?.modelId),
-    mode: embeddingProvider?.embeddingMode ?? 'gpu',
+    vectorSpace: spaceFromAttribution(produced.attribution, producer?.dimensions, producer?.modelId),
+    mode: producer?.embeddingMode ?? 'gpu',
   });
   const semanticUnavailable = knownUnavailability() ?? meaningUnavailableAtCallStart;
   const duplicateNotes = {
@@ -448,11 +454,7 @@ export async function processWritePipeline(
       null, 'New entry created via sams_write pipeline',
       actorType, actorId, directorSessionId);
 
-    const stored = embedding ? storeVector(db, {
-      table: 'vec_state_entries', rowid: newId, sourceText: input.content, vector: embedding,
-      attribution: produced.attribution, path: 'scalar', mode: embeddingProvider?.embeddingMode ?? 'gpu',
-      dimensions: embeddingProvider?.dimensions, modelId: embeddingProvider?.modelId,
-    }) : undefined;
+    const stored = storeStateInline(db, stateRoute, { rowid: newId, sourceText: input.content, produced, path: 'scalar' });
     if (stored && !stored.stored && stored.reason !== 'source_changed' && stored.reason !== 'row_gone') {
       db.run("UPDATE state_entries SET embedding_status='pending' WHERE id=?", [newId]);
     }

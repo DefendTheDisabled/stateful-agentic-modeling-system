@@ -32,6 +32,9 @@ import {
 import { embedDrainBatch, markUnembeddable, type InputRefusal } from '../embedding/drain-batch.js';
 import { canStoreInto, storeVector, type VectorAttribution, type VectorMode } from '../embedding/vector-space.js';
 import { samsDebug } from '../core/debug.js';
+import { inlineRoute, nudgeDrains } from '../write/embedding-route.js';
+import { removeSpaceFamilyVectors } from '../embedding/space-families.js';
+import { drainSpaceFamilies } from '../lifecycle/space-migration.js';
 import {
   admitSession,
   deleteCatalogRow,
@@ -728,6 +731,7 @@ function deleteVecRow(samsDb: Database, rowid: number, vecAvailable: boolean): v
   // Attribution lives in an ORDINARY table, so this is reachable with the extension absent —
   // which is exactly the case where the early return below would otherwise strand it.
   samsDb.query("DELETE FROM vector_provenance WHERE vec_table = 'vec_session_messages' AND vec_rowid = ?").run(rowid);
+  removeSpaceFamilyVectors(samsDb, 'sessions', [rowid]); // CP-stm-108: every per-space sessions family present
   if (!vecAvailable) return;
   samsDb.query<void, [number]>(SESSION_INDEX_SQL.vecDeleteById).run(rowid);
 }
@@ -1373,6 +1377,13 @@ export async function processSessionBatch(options: {
     // Step 6: Generate embeddings outside transaction (async, potentially slow)
     // ⚠ Embedding MUST be done outside transaction to avoid holding write lock (HM-02-001 pattern)
     // CP-025: Batched embedding — claims rows per-chunk to limit crash blast radius
+    // CP-stm-108: a non-nomic active family is embedded through its own space; nomic's drain catches nomic up.
+    if (embeddingProvider && vecAvailable && !inlineRoute(samsDb, 'sessions', null).legacy) {
+      const drained = await drainSpaceFamilies(samsDb, embeddingProvider, { owner: `session-index:${process.pid}`,
+        consumers: ['sessions'], onlyActive: true, maxCalls: Math.ceil((batchSize * 5) / 32) });
+      nudgeDrains(samsDb);
+      return { processed, embedded: drained.embedded, ftsIndexed, fetched };
+    }
     if (embeddingProvider && vecAvailable) {
       const admission = canStoreInto(samsDb, 'vec_session_messages', embeddingProvider.embeddingMode ?? 'gpu');
       if (!admission.allowed) {
@@ -1585,7 +1596,15 @@ export async function indexSessionPart(options: {
     // the drain waits for the mutex if another drain holds it, then claims this message's own
     // rows while they are pending (including rows an earlier, failed drain of this message
     // left pending), re-checking the hook's gate after the wait.
-    if (embeddingProvider && vecAvailable && indexed.embeddedQueued) {
+    if (embeddingProvider && vecAvailable && indexed.embeddedQueued && !inlineRoute(samsDb, 'sessions', null).legacy) {
+      // CP-stm-108: this message's own rows into the non-nomic active family only; nomic's drain catches nomic up.
+      drainSpaceFamilies(samsDb, embeddingProvider, { owner: `session-index:${process.pid}`, consumers: ['sessions'],
+        onlyActive: true, rowIds: indexed.rowIds }).then(() => nudgeDrains(samsDb)).catch((err) => {
+        samsDebug.warn('session-embeddings', 'Async space-family embedding failed (non-fatal)', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    } else if (embeddingProvider && vecAvailable && indexed.embeddedQueued) {
       // Don't await — fire and forget
       embedPendingChunks(samsDb, embeddingProvider, indexed.rowIds.length, undefined, {
         rowIds: indexed.rowIds,
@@ -2418,6 +2437,8 @@ export function deleteSessionIndexRow(samsDb: Database, id: number, vecAvailable
   // CP-063 §13.1a (I): attribution follows the vector, unconditionally - the row id is about
   // to be released and may be reused by later indexing.
   samsDb.query("DELETE FROM vector_provenance WHERE vec_table = 'vec_session_messages' AND vec_rowid = ?").run(id);
+  // CP-stm-108: the same for every per-space sessions family present (any role).
+  removeSpaceFamilyVectors(samsDb, 'sessions', [id]);
   try {
     samsDb.query<void, [number]>(`DELETE FROM session_content_fts WHERE rowid = ?`).run(id);
   } catch {

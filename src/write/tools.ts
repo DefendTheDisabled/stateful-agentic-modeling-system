@@ -24,7 +24,8 @@ import type {
 import { assertActiveEntryType } from '../types.js';
 import { applyContentEdits } from './content-edits.js';
 import { storeVector, getEligibleVectors } from '../embedding/vector-space.js';
-import { embedDocumentAttributed } from './embedding.js';
+import { activeReadSpace, consumerReadTable, readerCalibration } from '../embedding/space-readers.js';
+import { embedInline, inlineRoute, storeStateInline } from './embedding-route.js';
 import {
   MERGE_COHERENCE_THRESHOLD,
   CONFIDENCE_CONTRADICTION_FACTOR,
@@ -372,6 +373,8 @@ export async function updateEntry(
   // If content changed: re-hash, re-embed, handle compact_summary (CP-026)
   let newContentHash: string | null = null;
   let produced: AttributedEmbedding = { vector: null, binding: null, attribution: null };
+  // CP-stm-108: the state consumer's active family and its space's provider (today's path while nomic is active).
+  const stateRoute = inlineRoute(db, 'state', embeddingProvider ?? null);
 
   const contentChanged = input.content !== undefined && input.content !== entry.content;
   if (contentChanged) {
@@ -386,7 +389,7 @@ export async function updateEntry(
 
     // Re-embed BEFORE transaction (HM-02-001)
     if (embeddingProvider) {
-      produced = await embedDocumentAttributed(embeddingProvider, input.content!);
+      produced = await embedInline(stateRoute, input.content!);
     }
   }
 
@@ -562,12 +565,7 @@ export async function updateEntry(
     let embeddingNote: WriteEmbeddingNote | undefined;
     // The primary update, history and FTS are outside the vector store's savepoint.
     if (contentChanged) {
-      const stored = produced.vector ? storeVector(db, {
-        table: 'vec_state_entries', rowid: entry.id, sourceText: input.content!, vector: produced.vector,
-        attribution: produced.attribution, path: 'scalar', replace: true,
-        mode: embeddingProvider?.embeddingMode ?? 'gpu', dimensions: embeddingProvider?.dimensions,
-        modelId: embeddingProvider?.modelId,
-      }) : undefined;
+      const stored = storeStateInline(db, stateRoute, { rowid: entry.id, sourceText: input.content!, produced, path: 'scalar', replace: true });
       if (!stored || (!stored.stored && stored.reason !== 'source_changed' && stored.reason !== 'row_gone')) {
         // Content already invalidated provenance. A missing vec0 extension may prevent the
         // physical deletion; the pending row still cannot contribute a stale meaning signal.
@@ -795,8 +793,9 @@ export async function supersedeEntry(
   const summarySource = summary.source;
 
   let produced: AttributedEmbedding = { vector: null, binding: null, attribution: null };
+  const stateRoute = inlineRoute(db, 'state', embeddingProvider ?? null); // CP-stm-108
   if (embeddingProvider) {
-    produced = await embedDocumentAttributed(embeddingProvider, newContent);
+    produced = await embedInline(stateRoute, newContent);
   }
 
   const now = new Date().toISOString().replace(/\.\d{3}Z$/, '');
@@ -949,11 +948,7 @@ export async function supersedeEntry(
       [newId, `Supersession replacement for ${input.entry_id}${contentEditsAuditSuffix(editReceipt)}`, actorType, actorId, sessionId]
     );
 
-    const stored = produced.vector ? storeVector(db, {
-      table: 'vec_state_entries', rowid: newId, sourceText: newContent, vector: produced.vector,
-      attribution: produced.attribution, path: 'scalar', mode: embeddingProvider?.embeddingMode ?? 'gpu',
-      dimensions: embeddingProvider?.dimensions, modelId: embeddingProvider?.modelId,
-    }) : undefined;
+    const stored = storeStateInline(db, stateRoute, { rowid: newId, sourceText: newContent, produced, path: 'scalar' });
     if (stored && !stored.stored && stored.reason !== 'source_changed' && stored.reason !== 'row_gone') {
       db.run("UPDATE state_entries SET embedding_status='pending' WHERE id=?", [newId]);
     }
@@ -1122,9 +1117,13 @@ export async function mergeEntries(
   let warning: MergeOutput['warning'] = undefined;
   const lowPairs: { entry_a: string; entry_b: string; similarity: number }[] = [];
 
-  // Get embeddings for all source entries
+  // Get embeddings for all source entries. CP-stm-108 B2: from the state consumer's active family, at its space's
+  // coherence threshold (nomic: today's table and constant).
+  const coherenceSpace = activeReadSpace(db, 'state');
+  const coherenceFamily = coherenceSpace === 'nomic' ? { table: 'vec_state_entries' } : consumerReadTable(db, 'state', coherenceSpace);
+  const coherenceThreshold = readerCalibration(coherenceSpace)?.mergeCoherence.value ?? MERGE_COHERENCE_THRESHOLD;
   let fetchedEmbeddings = new Map<number, Float32Array>();
-  try { fetchedEmbeddings = getEligibleVectors(db, 'vec_state_entries', sourceEntries.map(entry => entry.id),
+  try { if (coherenceFamily) fetchedEmbeddings = getEligibleVectors(db, coherenceFamily.table, sourceEntries.map(entry => entry.id),
     undefined, embeddingProvider?.embeddingMode ?? 'gpu'); }
   catch { /* optional coherence evidence; do not turn its read failure into a blocked merge */ }
   // Preserve caller order in low_pairs; the batched physical SELECT returns rowid order.
@@ -1140,7 +1139,7 @@ export async function mergeEntries(
     for (let i = 0; i < entries.length; i++) {
       for (let j = i + 1; j < entries.length; j++) {
         const sim = cosineSimilarity(entries[i][1], entries[j][1]);
-        if (sim < MERGE_COHERENCE_THRESHOLD) {
+        if (sim < coherenceThreshold) {
           const entryA = sourceEntries.find(e => e.id === entries[i][0])!;
           const entryB = sourceEntries.find(e => e.id === entries[j][0])!;
           lowPairs.push({
@@ -1154,7 +1153,7 @@ export async function mergeEntries(
     if (lowPairs.length > 0) {
       warning = {
         type: 'LOW_SOURCE_COHERENCE',
-        details: `${lowPairs.length} pair(s) below coherence threshold ${MERGE_COHERENCE_THRESHOLD}`,
+        details: `${lowPairs.length} pair(s) below coherence threshold ${coherenceThreshold}`,
         low_pairs: lowPairs,
       };
     }
@@ -1221,8 +1220,9 @@ export async function mergeEntries(
   const summarySource = summary.source;
 
   let produced: AttributedEmbedding = { vector: null, binding: null, attribution: null };
+  const stateRoute = inlineRoute(db, 'state', embeddingProvider ?? null); // CP-stm-108
   if (embeddingProvider) {
-    produced = await embedDocumentAttributed(embeddingProvider, input.content);
+    produced = await embedInline(stateRoute, input.content);
   }
 
   // Build metadata
@@ -1368,11 +1368,7 @@ export async function mergeEntries(
     // CP-stm-104: the creation row is its own write.
     stampWriteId(db, [creationRow.lastInsertRowid]);
 
-    const stored = produced.vector ? storeVector(db, {
-      table: 'vec_state_entries', rowid: newId, sourceText: input.content, vector: produced.vector,
-      attribution: produced.attribution, path: 'scalar', mode: embeddingProvider?.embeddingMode ?? 'gpu',
-      dimensions: embeddingProvider?.dimensions, modelId: embeddingProvider?.modelId,
-    }) : undefined;
+    const stored = storeStateInline(db, stateRoute, { rowid: newId, sourceText: input.content, produced, path: 'scalar' });
     if (stored && !stored.stored && stored.reason !== 'source_changed' && stored.reason !== 'row_gone') {
       db.run("UPDATE state_entries SET embedding_status='pending' WHERE id=?", [newId]);
     }

@@ -1,9 +1,9 @@
 /** CP-stm-106: one admission/store/read boundary for all produced vectors. No model imports. */
 import { createHash } from 'node:crypto';
 import type { Database, SQLQueryBindings } from 'bun:sqlite';
-import { EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_ID } from '../constants.js';
+import { QWEN3_8B_GGUF } from '../core/model-artifacts.js';
 import { physicalVectorRowidsSql, sourcedVectorRowidsSql, vectorFamily, vectorFamilySourcesPresent, type VectorSourceRow } from './vector-family.js';
-import { prepareDocumentInput, TEXT_PREPARATION_ID } from './text-preparation.js';
+import { prepareDocumentForSpace, TEXT_PREPARATION_ID } from './text-preparation.js';
 import { coverage, NO_ELIGIBLE_ROWIDS_SQL } from './vector-coverage.js';
 
 /** Family IDs are compiled registrations; a string alone grants no store/read permission. */
@@ -11,7 +11,12 @@ export type VectorTable = string;
 export type VectorMode = 'gpu' | 'cpu_only';
 export type MeaningSkipReason = 'gpu_recovering' | 'gpu_needs_attention' | 'checking' | 'not_migrated'
   | 'legacy_refused' | 'space_mismatch' | 'model_files_differ' | 'mode_conflict'
-  | 'binding_not_admitted' | 'query_embedding_missed';
+  | 'binding_not_admitted' | 'query_embedding_missed'
+  // CP-stm-108 (2.14 names; C18 owns their rendered wording): why this computer cannot serve a space,
+  // and (§12.7) a home that no longer keeps the request's space.
+  | 'space_unavailable_here' | 'model_setup_refused' | 'insufficient_gpu_memory' | 'space_not_kept'
+  // CP-stm-108 C18 (2.14): a reader of a family with catching_up_since set reports it as partial coverage.
+  | 'catching_up';
 export interface VectorAttribution {
   readonly binding: string;
   readonly modelArtifactManifest: string;
@@ -33,80 +38,119 @@ export interface LegacyVectorSpace extends Omit<VectorSpace, 'kind' | 'modelMani
   readonly modelManifest: null;
   readonly tokenizerManifest: null;
 }
+/** Short clauses for page notes ("searched by words only (reason; phrase)"). The full texts, with any lead-agent
+ * instruction, render in sams_status (CP-stm-108 C18; visibility.ts). */
 export const VECTOR_REASON_PHRASES: Readonly<Record<MeaningSkipReason, string>> = Object.freeze({
   gpu_recovering: 'retries by itself',
-  gpu_needs_attention: 'lead agent: see setup action',
+  gpu_needs_attention: 'lead agent: see the setup action in sams_status',
   checking: 'no action needed',
   not_migrated: 'words only until this project is next opened',
   legacy_refused: 'older vectors searched by words until re-made',
-  space_mismatch: 'stays off until re-made; not provided by this build',
-  model_files_differ: 'stays off until re-made; not provided by this build',
+  space_mismatch: "stays off here: these vectors were made with a different model or setting from this computer's; searched by words",
+  model_files_differ: "stays off here: this computer's model files differ from those these vectors were made with; searched by words",
   mode_conflict: 'close the windows running the other mode',
   binding_not_admitted: 'configuration',
   query_embedding_missed: 'this call did not yield a usable vector',
+  space_unavailable_here: 'this computer or window cannot run the model these vectors use; sams_status gives the cause',
+  model_setup_refused: 'the model service refused to start, and retrying will not fix it; lead agent: see sams_status',
+  insufficient_gpu_memory: "this computer's GPU cannot hold that model; lead agent: see sams_status",
+  // CP-stm-108 §12.7: one query space per request; this project no longer keeps that space's vectors.
+  space_not_kept: 'this project has moved to another model and keeps no vectors in the one this multi-project search used; searched by words here (search this project alone for meaning search)',
+  catching_up: 'some rows have no meaning vector in this model yet and match by words only; they are re-made automatically, no action needed',
 });
 
 // Incumbent webgpu/fp16 is grandfathered by production provenance, not a new
 // G-PARITY-BATCH pass (accepted CP106 verification plan row 12; new bindings: Gate 1).
-const BINDINGS = Object.freeze({
-  'webgpu/fp16': { mode: 'gpu', precision: 'fp16', weights: 'model_fp16.onnx' },
-  'cpu/q8': { mode: 'cpu_only', precision: 'q8', weights: 'model_quantized.onnx' },
+/** Migration 18 is history: never derive these facts from the current model/default binding. */
+export const NOMIC_LEGACY_MODEL_ID = 'nomic-ai/nomic-embed-text-v1.5';
+export const NOMIC_LEGACY_DIMENSIONS = 768;
+export const NOMIC_LEGACY_TEXT_PREPARATION = 'tp1';
+const NOMIC_LEGACY_BINDINGS = Object.freeze({
+  'webgpu/fp16': { precision: 'fp16', weights: 'model_fp16.onnx' },
+  'cpu/q8': { precision: 'q8', weights: 'model_quantized.onnx' },
+} as const);
+
+export const VECTOR_BINDINGS = Object.freeze({
+  'webgpu/fp16': Object.freeze({ mode: 'gpu', precision: 'fp16', weights: 'model_fp16.onnx',
+    modelId: NOMIC_LEGACY_MODEL_ID, textPreparation: 'tp1', dimensions: 768, engine: 'onnx' }),
+  'cpu/q8': Object.freeze({ mode: 'cpu_only', precision: 'q8', weights: 'model_quantized.onnx',
+    modelId: NOMIC_LEGACY_MODEL_ID, textPreparation: 'tp1', dimensions: 768, engine: 'onnx' }),
+  'llamacpp-cuda/q8_0': Object.freeze({ mode: 'gpu', precision: 'q8_0', weights: 'Qwen3-Embedding-8B-Q8_0.gguf',
+    modelId: 'Qwen/Qwen3-Embedding-8B-GGUF', modelName: 'Qwen3-Embedding-8B',
+    textPreparation: 'tq1', dimensions: 1024, engine: 'llama.cpp',
+    modelManifest: QWEN3_8B_GGUF.sha256, tokenizerManifest: QWEN3_8B_GGUF.sha256 }),
 } as const);
 
 export function admittedBindings(mode: VectorMode): string[] {
-  return Object.entries(BINDINGS).filter(([, binding]) => binding.mode === mode).map(([id]) => id);
+  return Object.entries(VECTOR_BINDINGS).filter(([, binding]) => binding.mode === mode).map(([id]) => id);
 }
 export function admittedFamilyBindings(table: VectorTable, mode: VectorMode): string[] {
   const family = vectorFamily(table);
   return family ? admittedBindings(mode).filter(binding => !family.allowedBindings || family.allowedBindings.includes(binding)) : [];
 }
 
-function bindingDescription(binding: string): (typeof BINDINGS)[keyof typeof BINDINGS] | null {
-  return Object.hasOwn(BINDINGS, binding) ? BINDINGS[binding as keyof typeof BINDINGS] : null;
+export function bindingDescription(binding: string): (typeof VECTOR_BINDINGS)[keyof typeof VECTOR_BINDINGS] | null {
+  return Object.hasOwn(VECTOR_BINDINGS, binding) ? VECTOR_BINDINGS[binding as keyof typeof VECTOR_BINDINGS] : null;
 }
 
-function labelFor(binding: string, modelId: string): string | null {
+export function labelFor(binding: string, legacyModelId?: string): string | null {
   const description = bindingDescription(binding);
-  return description ? `${modelId.split('/').at(-1)}/${description.precision}/${TEXT_PREPARATION_ID}` : null;
+  if (!description) return null;
+  // ONNX callers historically supplied either the full model ID or its short name.
+  // Keep that naming contract; it is not an admission rule for the new engine.
+  const name = description.engine === 'onnx'
+    ? (legacyModelId ?? description.modelId).split('/').at(-1) : description.modelName;
+  return `${name}/${description.precision}/${description.textPreparation}`;
 }
 
 /** A recorded binding is not numerical evidence: unknown/foreign bindings never match Q. */
 export function bindingMatchesSpace(binding: string, space: Pick<VectorSpace, 'label' | 'modelId'>): boolean {
-  return labelFor(binding, space.modelId) === space.label;
+  const description = bindingDescription(binding);
+  return !!description && (description.engine === 'onnx' || description.modelId === space.modelId)
+    && labelFor(binding, space.modelId) === space.label;
 }
 
 /** Attribution is per result, never a later observation of a mutable connection. */
 export function spaceFromAttribution(
   attribution: VectorAttribution | null | undefined,
-  dimensions = EMBEDDING_DIMENSIONS,
-  modelId = EMBEDDING_MODEL_ID,
+  dimensions?: number,
+  modelId?: string,
 ): VectorSpace | null {
   if (!attribution || typeof attribution.binding !== 'string'
     || typeof attribution.modelArtifactManifest !== 'string' || !attribution.modelArtifactManifest
-    || typeof attribution.tokenizerArtifactManifest !== 'string' || !attribution.tokenizerArtifactManifest
-    || !Number.isSafeInteger(dimensions) || dimensions < 1) return null;
+    || typeof attribution.tokenizerArtifactManifest !== 'string' || !attribution.tokenizerArtifactManifest) return null;
   const description = bindingDescription(attribution.binding);
   const label = labelFor(attribution.binding, modelId);
-  if (!description || !label) return null;
+  if (!description || !label || (dimensions !== undefined && dimensions !== description.dimensions)
+    || (description.engine !== 'onnx' && modelId !== undefined && modelId !== description.modelId)) return null;
+  if ('modelManifest' in description && (attribution.modelArtifactManifest !== description.modelManifest
+    || attribution.tokenizerArtifactManifest !== description.tokenizerManifest)) return null;
   const digest = createHash('sha256').update(JSON.stringify([
-    attribution.modelArtifactManifest, attribution.tokenizerArtifactManifest, dimensions, TEXT_PREPARATION_ID,
+    attribution.modelArtifactManifest, attribution.tokenizerArtifactManifest, description.dimensions, description.textPreparation,
   ])).digest('hex').slice(0, 16);
   return {
-    kind: 'produced', spaceId: `${label}@${digest}`, label, modelId,
+    kind: 'produced', spaceId: `${label}@${digest}`, label, modelId: modelId ?? description.modelId,
     weightsFile: description.weights, modelManifest: attribution.modelArtifactManifest,
-    tokenizerManifest: attribution.tokenizerArtifactManifest, dimensions, textPreparation: TEXT_PREPARATION_ID,
+    tokenizerManifest: attribution.tokenizerArtifactManifest, dimensions: description.dimensions, textPreparation: description.textPreparation,
   };
 }
 
 export function legacySpaceForBinding(binding: string): LegacyVectorSpace | null {
-  const description = bindingDescription(binding);
-  const label = labelFor(binding, EMBEDDING_MODEL_ID);
-  return !description || !label ? null : {
-    kind: 'legacy-known', spaceId: `${label}@legacy`, label, modelId: EMBEDDING_MODEL_ID,
+  const description = Object.hasOwn(NOMIC_LEGACY_BINDINGS, binding)
+    ? NOMIC_LEGACY_BINDINGS[binding as keyof typeof NOMIC_LEGACY_BINDINGS] : null;
+  if (!description) return null;
+  const label = `${NOMIC_LEGACY_MODEL_ID.split('/').at(-1)}/${description.precision}/${NOMIC_LEGACY_TEXT_PREPARATION}`;
+  return {
+    kind: 'legacy-known', spaceId: `${label}@legacy`, label, modelId: NOMIC_LEGACY_MODEL_ID,
     weightsFile: description.weights, modelManifest: null, tokenizerManifest: null,
-    dimensions: EMBEDDING_DIMENSIONS, textPreparation: TEXT_PREPARATION_ID,
+    dimensions: NOMIC_LEGACY_DIMENSIONS, textPreparation: NOMIC_LEGACY_TEXT_PREPARATION,
   };
 }
+
+export const QWEN3_8B_ATTRIBUTION: VectorAttribution = Object.freeze({ binding: 'llamacpp-cuda/q8_0',
+  modelArtifactManifest: QWEN3_8B_GGUF.sha256, tokenizerArtifactManifest: QWEN3_8B_GGUF.sha256 });
+export const QWEN3_8B_SPACE: VectorSpace = Object.freeze(spaceFromAttribution(QWEN3_8B_ATTRIBUTION)!);
+export const NOMIC_GPU_SPACE_LABEL = labelFor('webgpu/fp16')!;
 
 /** The identifier contains a shortened digest; existing metadata must still match in full. */
 export function registerVectorSpace(db: Database, space: VectorSpace | LegacyVectorSpace): void {
@@ -121,11 +165,12 @@ export function registerVectorSpace(db: Database, space: VectorSpace | LegacyVec
     || actual.text_preparation !== space.textPreparation) throw new Error('CP106_SPACE_ID_CONFLICT');
 }
 
-export function inputFingerprint(text: string): string {
-  return createHash('sha256').update(prepareDocumentInput(text), 'utf8').digest('hex');
+export function inputFingerprint(text: string, space: Pick<VectorSpace, 'textPreparation'> = { textPreparation: TEXT_PREPARATION_ID }): string {
+  return createHash('sha256').update(prepareDocumentForSpace(text, space.textPreparation), 'utf8').digest('hex');
 }
 
-export function validNormalizedVector(vector: Float32Array | null | undefined, dimensions = EMBEDDING_DIMENSIONS): vector is Float32Array {
+export function validNormalizedVector(vector: Float32Array | null | undefined,
+  dimensions: number = VECTOR_BINDINGS['webgpu/fp16'].dimensions): vector is Float32Array {
   if (!(vector instanceof Float32Array) || vector.length !== dimensions) return false;
   let squaredNorm = 0;
   for (const component of vector) {
@@ -160,10 +205,71 @@ export function vectorTableChecking(db: Database, table: VectorTable): boolean {
     .get(`vector_checking:${table}`)?.value === 'true';
 }
 
+/** CP-stm-108 §2.5.1: one marker for every non-nomic family; the owning window's clear-or-audit records it. */
+export const FAMILY_REBUILD_SEEN_KEY = 'vector_reentry_rebuild_seen_all';
+const INDEX_TABLES_RECREATED = 'index_tables_recreated';
+const triggerCache = new WeakMap<Database, { schema: number; stored: Map<string, string> }>();
+const normalizedTrigger = (sql: string) => sql.replace(/\bIF\s+NOT\s+EXISTS\s+/i, '').replace(/;\s*$/, '').replace(/\s+/g, ' ').trim();
+/** Stored trigger definitions, re-read only when the schema changes (PRAGMA schema_version: one read per call). */
+function storedTriggers(db: Database): Map<string, string> {
+  const schema = db.query<{ schema_version: number }, []>('PRAGMA schema_version').get()!.schema_version;
+  const cached = triggerCache.get(db);
+  if (cached && cached.schema === schema) return cached.stored;
+  const stored = new Map(db.query<{ name: string; sql: string }, []>("SELECT name, sql FROM sqlite_master WHERE type='trigger'")
+    .all().map(row => [row.name, normalizedTrigger(row.sql)]));
+  triggerCache.set(db, { schema, stored });
+  return stored;
+}
+/** Every named trigger exists (definitions not compared). */
+export function triggerNamesPresent(db: Database, names: readonly string[]): boolean {
+  const stored = storedTriggers(db);
+  return names.every(name => stored.has(name));
+}
+/** Every named trigger exists exactly as defined. */
+export function triggersInstalled(db: Database, definitions: readonly { name: string; sql: string }[]): boolean {
+  const stored = storedTriggers(db);
+  return definitions.every(t => stored.get(t.name) === normalizedTrigger(t.sql));
+}
+
+/** CP-stm-108 family integrity gate (§2.5.1, P23): read-only, a few metadata reads, evaluated before any vector of a
+ * non-nomic family is read, cut or compared. 'checking' when (a) one of its triggers is missing or differs from its
+ * definition, (b) a source-table rebuild newer than the family and not yet cleared names one of its tables, or (c) its
+ * vector_checking flag is set. Families without integrityGate (nomic's legacy families, CP-106's compiled families) keep
+ * CP-106's own checking flag (c) only. */
+export function familyIntegrityGate(db: Database, table: VectorTable): 'checking' | null {
+  const family = vectorFamily(table);
+  if (!family) return null;
+  if (vectorTableChecking(db, table)) return 'checking';
+  if (!family.integrityGate) return null;
+  if (!triggersInstalled(db, family.invalidation)) return 'checking';
+  return familyRebuildPending(db, table) ? 'checking' : null;
+}
+/** Gate condition (b), also the owning window's cue to clear the family (§2.5.1): an index_tables_recreated event not
+ * yet marked seen names one of the family's tables and is not older than the family's declaration. Legacy families
+ * are CP-106's (its own vector_reentry_rebuild_seen marker). */
+export function familyRebuildPending(db: Database, table: VectorTable): boolean {
+  const family = vectorFamily(table);
+  if (!family?.integrityGate) return false;
+  const event = db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key=?').get(INDEX_TABLES_RECREATED)?.value;
+  if (!event || event === db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key=?').get(FAMILY_REBUILD_SEEN_KEY)?.value) return false;
+  let parsed: { at?: unknown; created?: unknown; dropped?: unknown; vector_tables_recreated?: unknown } | null = null;
+  try { parsed = JSON.parse(event); } catch { /* not a recorded rebuild */ }
+  const names = [parsed?.created, parsed?.dropped, parsed?.vector_tables_recreated].flatMap(list => Array.isArray(list) ? list : []);
+  const declared = db.query<{ declared_at: string | null }, [string]>('SELECT declared_at FROM vector_table_spaces WHERE vec_table=?').get(table)?.declared_at;
+  const newer = typeof parsed?.at !== 'string' || !declared
+    || !!db.query<{ later: number }, [string, string]>('SELECT julianday(?) >= julianday(?) AS later').get(parsed.at, declared)?.later;
+  return newer && family.sourceTables.some(name => names.includes(name));
+}
+const VECTOR_SOURCES_IDS = Object.freeze({ vec_state_entries: 1, vec_project_files: 1, vec_session_messages: 1 });
+
 export function canStoreInto(db: Database, table: VectorTable, mode: VectorMode = 'gpu'):
   { allowed: true } | { allowed: false; reason: MeaningSkipReason } {
   const family = vectorFamily(table);
   if (!family || !vectorProvenanceAvailable(db) || !vectorFamilySourcesPresent(db, family)) return { allowed: false, reason: 'not_migrated' };
+  // CP-stm-108 §12.6: a nomic family no consumer names any longer (purged after migration 21) takes no stores, so purge
+  // stops its drains. Before 21, or while named, unchanged.
+  if (table in VECTOR_SOURCES_IDS && db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vector_consumers'").get()
+    && !db.query('SELECT 1 FROM vector_consumers WHERE ? IN (active_table, target_table, retained_table)').get(table)) return { allowed: false, reason: 'not_migrated' };
   const bindings = admittedFamilyBindings(table, mode);
   if (!bindings.length) return { allowed: false, reason: 'binding_not_admitted' };
   const record = db.query<TableSpaceRow, [string]>(
@@ -173,7 +279,7 @@ export function canStoreInto(db: Database, table: VectorTable, mode: VectorMode 
     'SELECT * FROM vector_spaces WHERE space_id=?',
   ).get(record.space_id) : null;
   const label = active?.label ?? record?.legacy_label;
-  if (!label || bindings.some(binding => labelFor(binding, EMBEDDING_MODEL_ID) === label)) return { allowed: true };
+  if (!label || bindings.some(binding => labelFor(binding) === label)) return { allowed: true };
   return { allowed: false, reason: 'space_mismatch' };
 }
 
@@ -221,8 +327,8 @@ export function storeVector(db: Database, input: StoreVectorInput): StoreResult 
     const current = vectorSourceRow(db, table, rowid);
     if (!current || current.retired) return refuse('row_gone');
     if (current.current === false) return refuse('source_changed');
-    const prepared = prepareDocumentInput(current.text);
-    if (prepared !== prepareDocumentInput(input.sourceText)
+    const prepared = prepareDocumentForSpace(current.text, space.textPreparation);
+    if (prepared !== prepareDocumentForSpace(input.sourceText, space.textPreparation)
       || (input.expectedInput !== undefined && prepared !== input.expectedInput)) return refuse('source_changed');
     family.markComplete(db, rowid);
     family.writeVector(db, rowid, new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength), attribution.binding, !!input.replace);
@@ -231,7 +337,7 @@ export function storeVector(db: Database, input: StoreVectorInput): StoreResult 
     db.query(`INSERT INTO vector_provenance
       (vec_table,vec_rowid,space_id,execution_binding,embedding_path,input_sha256,basis)
       VALUES (?,?,?,?,?,?,'produced')`).run(table, rowid, space.spaceId, attribution.binding,
-      input.path, inputFingerprint(input.sourceText));
+      input.path, inputFingerprint(input.sourceText, space));
     db.exec('RELEASE store_vector'); opened = false;
     return { stored: true };
   } catch {
@@ -244,7 +350,8 @@ export function storeVector(db: Database, input: StoreVectorInput): StoreResult 
 export function eligibleSpaces(db: Database, table: VectorTable, querySpace?: VectorSpace | string | null,
   mode?: VectorMode): string[] {
   if (!vectorFamily(table) || !vectorProvenanceAvailable(db)) return [];
-  if (vectorTableChecking(db, table)) return [];
+  // CP-stm-108 P23: the family integrity gate (for nomic's legacy families exactly CP-106's checking flag).
+  if (familyIntegrityGate(db, table)) return [];
   const id = typeof querySpace === 'string' ? querySpace : querySpace?.spaceId ?? tableActiveSpace(db, table);
   if (!id) return [];
   const label = typeof querySpace === 'object' && querySpace ? querySpace.label
@@ -258,11 +365,11 @@ export function eligibleSpaces(db: Database, table: VectorTable, querySpace?: Ve
   if (declaration?.space_id && declaration.space_id !== id) return [];
   if (!declaration?.space_id && declaration?.legacy_label && declaration.legacy_label !== label) return [];
   const family = vectorFamily(table)!;
-  if (family.allowedBindings && !family.allowedBindings.some(binding => labelFor(binding, EMBEDDING_MODEL_ID) === label)) return [];
+  if (family.allowedBindings && !family.allowedBindings.some(binding => labelFor(binding) === label)) return [];
   // Explicit query spaces have passed their provider's mode guard. Stored-to-stored readers
   // have no query, so they must supply CPU-only mode explicitly rather than inherit a q8 table.
   if ((querySpace == null || mode !== undefined)
-    && !admittedBindings(mode ?? 'gpu').some(binding => labelFor(binding, EMBEDDING_MODEL_ID) === label)) return [];
+    && !admittedBindings(mode ?? 'gpu').some(binding => labelFor(binding) === label)) return [];
   const admitted = db.query<{ legacy_space_id: string }, [string, string, string]>(`
     SELECT v.legacy_space_id FROM vector_legacy_verdicts v JOIN vector_spaces s ON s.space_id=v.legacy_space_id
     WHERE v.vec_table=? AND v.space_id=? AND v.verdict='admitted'
@@ -288,9 +395,9 @@ export function eligibleRowidsSql(
   const id = typeof querySpace === 'string' ? querySpace : querySpace?.spaceId ?? tableActiveSpace(db, table);
   const query = typeof querySpace === 'object' && querySpace ? querySpace : db.query<SpaceRow, [string]>(
     'SELECT * FROM vector_spaces WHERE space_id=?').get(id!);
-  const modelId = 'modelId' in query! ? query.modelId : query?.model_id;
+  const modelId = query && 'modelId' in query ? query.modelId : query?.model_id;
   const label = query?.label;
-  const bindings = Object.keys(BINDINGS).filter(binding => labelFor(binding, modelId ?? EMBEDDING_MODEL_ID) === label
+  const bindings = Object.keys(VECTOR_BINDINGS).filter(binding => labelFor(binding, modelId ?? undefined) === label
     && (!family.allowedBindings || family.allowedBindings.includes(binding)));
   const storage = family.storage;
   const physical = storage.binding ? ` JOIN ${storage.table} v ON v.${storage.rowid}=p.vec_rowid` : '';
@@ -399,8 +506,10 @@ export function vectorFamilyPopulation(db: Database, table: VectorTable, querySp
     // Eligibility already requires a current source row; do not repeat the orphan lookup.
     const eligible = db.query<{ n: number }, SQLQueryBindings[]>(`SELECT count(*) AS n FROM (${physicalVectorRowidsSql(table)})
       WHERE rowid IN (${ids.sql})`).get(...ids.params as SQLQueryBindings[])!.n;
+    // IN, not a join: provenance is unique per (vec_table, vec_rowid), so the counts are the same, but a join lets the
+    // planner drive from provenance into one vec0 lookup per row (CP-stm-108: ~3 s per 3,000 per-space rows; IN ~4 ms).
     const byBasis = new Map(db.query<{ basis: string; n: number }, [string]>(`SELECT p.basis,count(*) AS n
-      FROM (${physical}) v JOIN vector_provenance p ON p.vec_table=? AND p.vec_rowid=v.rowid GROUP BY p.basis`).all(table)
+      FROM vector_provenance p WHERE p.vec_table=? AND p.vec_rowid IN (${physical}) GROUP BY p.basis`).all(table)
       .map(row => [row.basis, row.n]));
     return { total, eligible, produced: byBasis.get('produced') ?? 0, legacy: byBasis.get('legacy') ?? 0, ineligible: total - eligible };
   } catch { return null; }
@@ -413,7 +522,7 @@ export function meaningUsable(db: Database, table: VectorTable, querySpace: Vect
   const family = vectorFamily(table);
   if (!family || !vectorProvenanceAvailable(db)) return refused('not_migrated');
   if (!querySpace) return refused('binding_not_admitted');
-  if (vectorTableChecking(db, table)) return refused('checking');
+  if (familyIntegrityGate(db, table)) return refused('checking');
   const declaration = db.query<TableSpaceRow, [string]>(
     'SELECT space_id,legacy_label FROM vector_table_spaces WHERE vec_table=?',
   ).get(table);

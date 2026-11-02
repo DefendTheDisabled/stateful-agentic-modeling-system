@@ -83,7 +83,7 @@ import {
 } from './constants.js';
 import { discover, type DiscoveryResult, type ProbeOutcome } from './discovery.js';
 import {
-  PROFILE_BINDINGS,
+  ALL_PROFILE_BINDINGS,
   formatProfileBinding,
   profileFollowVerdict,
   type BindingId,
@@ -385,6 +385,8 @@ type SupervisorSpawnConfigLike = {
   readonly idleShutdownMs: number;
   readonly interpreterPath?: string;
   readonly interpreterProof: import('./launch.js').InterpreterProof;
+  readonly llamaUnitItems?: 1 | 2 | 4 | 8;
+  readonly artifactReceiptPath?: string;
 };
 
 /**
@@ -404,6 +406,8 @@ function supervisorSpawnConfig(config: AutoStartConfig, proof: import('./launch.
     idleShutdownMs: config.idleShutdownMs ?? SUPERVISOR_IDLE_SHUTDOWN_MS,
     interpreterPath: proof.path,
     interpreterProof: proof,
+    ...(config.llamaUnitItems === undefined ? {} : { llamaUnitItems: config.llamaUnitItems }),
+    ...(config.artifactReceiptPath === undefined ? {} : { artifactReceiptPath: config.artifactReceiptPath }),
   };
 }
 
@@ -431,6 +435,9 @@ export function mapElectionOutcome(outcome: ElectionOutcomeLike): AutoStartOutco
  * (`monitor.ts`'s repair path elects under its own lock, and must not race this one).
  */
 export interface AutoStartConfig {
+  /** CP108 engine shape and explicit receipt seam; absent on the unchanged ONNX launch. */
+  readonly llamaUnitItems?: 1 | 2 | 4 | 8;
+  readonly artifactReceiptPath?: string;
   /** Absolute path of `supervisor-main.ts` (§7.2a composition (a)). */
   readonly supervisorEntry: string;
   /** Absolute path of `worker.ts`, which the supervisor's `WorkerHost` spawns. */
@@ -504,6 +511,8 @@ export const CLIENT_REPAIR_DEATH_VERIFICATION_MS = 5_000;
 export const DEFAULT_START_POLL_MS = 50;
 
 export interface BrokerClientDependencies {
+  /** Model-free host supply check before any discovery/election. Included in establishment patience. */
+  readonly beforeEstablish?: () => Promise<boolean>;
   /** Injected so the handshake is provable without a live pipe, and so §9.1 item 9(d) can
    *  point the client at a fake squatting server. */
   readonly connect: (endpoint: string) => Promise<Socketish>;
@@ -560,6 +569,8 @@ export interface EmbedRequest {
   readonly kind: RequestKind;
   readonly texts: readonly string[];
   readonly serviceClass: ServiceClass;
+  /** CP-stm-108: this foreground call's establishment patience (per query kind); absent = the configured value. */
+  readonly foregroundPatienceMs?: number;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -759,7 +770,7 @@ interface LiveConnection {
  * here, in the one module that already holds both.
  */
 export function unmeasuredTabledBindings(
-  bindings: ReadonlyArray<ProfileBinding> = PROFILE_BINDINGS,
+  bindings: ReadonlyArray<ProfileBinding> = ALL_PROFILE_BINDINGS,
   measured: ReadonlyMap<string, unknown> = PROFILE_BATCH_COST,
 ): BindingId[] {
   return bindings
@@ -1035,7 +1046,7 @@ export class BrokerClient {
       return allNull();
     }
 
-    const connection = await this.ensureConnected(call, request.serviceClass, attribution);
+    const connection = await this.ensureConnected(call, request.serviceClass, attribution, request.foregroundPatienceMs);
     if (connection === null) {
       if (attribution && !attribution.miss) attribution.miss = 'refused';
       return allNull();
@@ -1172,7 +1183,9 @@ export class BrokerClient {
       return this.embedAttempt(request, call, attribution, false);
     }
 
-    this.emitOnce(call, arrival.kind === 'error' ? arrival.reason : 'unreachable');
+    // Input refusal is a call-local property, never evidence of an unavailable realm.
+    const failure = arrival.kind === 'error' ? arrival.reason : 'unreachable';
+    if (failure !== 'input_refused') this.emitOnce(call, failure);
     if (attribution) attribution.miss = arrival.kind === 'error' && arrival.reason === 'timeout' ? 'timeout'
       : arrival.kind === 'error' && arrival.reason === 'queue_full' ? 'queue_full' : 'refused';
     if (attribution) attribution.failure = arrival.kind === 'error' ? arrival.reason : 'unreachable';
@@ -1201,12 +1214,14 @@ export class BrokerClient {
     call: CallEvents,
     serviceClass: ServiceClass,
     attribution?: CallAttribution,
+    patienceMs?: number,
   ): Promise<LiveConnection | null> {
     // The foreground deadline begins at method entry, before even the ready
     // connection check. We install no timer when that check succeeds, but any
     // synchronous setup cost before the wait is still charged to this caller.
+    // CP-stm-108: a per-call patience (an additional space's query kind) replaces the configured one.
     const foregroundDeadline = serviceClass === 'foreground'
-      ? this.deps.nowMs() + (this.config.foregroundEstablishmentPatienceMs ?? FOREGROUND_ESTABLISHMENT_PATIENCE_MS)
+      ? this.deps.nowMs() + (patienceMs ?? this.config.foregroundEstablishmentPatienceMs ?? FOREGROUND_ESTABLISHMENT_PATIENCE_MS)
       : null;
 
     for (;;) {
@@ -1395,6 +1410,8 @@ export class BrokerClient {
       }
       return { status: 'refused', reason: attempt.reason ?? fallback };
     };
+
+    if (this.deps.beforeEstablish && !await this.deps.beforeEstablish()) return refused('unavailable');
 
     let result = await this.discoverOnce(attempt);
 
@@ -2418,7 +2435,7 @@ export class BrokerClient {
   /* ----------------------------------------------------------------------- */
 
   private onResponse(connection: LiveConnection, json: string, payload?: Uint8Array): void {
-    const parsed = parseResponseHeader(json);
+    const parsed = parseResponseHeader(json, connection.servedProfile.dimensions, connection.servedProfile.profileVersion);
     if (!parsed.ok) { this.drop(connection, 'lost'); return; }
     const header = parsed.value;
 
