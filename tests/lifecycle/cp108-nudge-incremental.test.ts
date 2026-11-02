@@ -20,6 +20,7 @@ import { join } from 'node:path';
 import { createEmbeddingRecoveryRuntime } from '../../src/lifecycle/embedding-recovery-runtime.js';
 import { drainSpaceFamilies } from '../../src/lifecycle/space-migration.js';
 import { nudgeDrains } from '../../src/write/embedding-route.js';
+import { embedPendingChunks } from '../../src/session/session-embeddings.js';
 import { seedSession, WriterProvider } from '../fixtures/cp106-writer-fixture.js';
 import { addEntry, arrange, fake8b, longText, migratedDb, resolverFor, set8b, type FakeProvider } from '../fixtures/cp108-families.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
@@ -56,7 +57,7 @@ const LEAD = () => set8b('sessions').lead;
 const has8b = (db: Database, table: string, id: number) => !!db.query('SELECT 1 FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(table, id);
 
 /** Sessions (and optionally state) on the 8B with `rows` current session rows; nomic caught up; a bound runtime. */
-async function fixture(rows: number, label: string, opts: { state?: boolean; eight?: FakeProvider } = {}) {
+async function fixture(rows: number, label: string, opts: { state?: boolean; eight?: FakeProvider; wrap?: (db: Database) => Database } = {}) {
   const path = join(createIsolatedTestDir(`cp108-nudge-${label}`), 'sams.db');
   const db = migratedDb(path);
   arrange(db, 'sessions', 'active');
@@ -71,7 +72,7 @@ async function fixture(rows: number, label: string, opts: { state?: boolean; eig
   db.query("UPDATE state_entries SET embedding_status='complete' WHERE embedding_status='pending'").run();
   const abort = new AbortController();
   const nomic = new WriterProvider();
-  const runtime = createEmbeddingRecoveryRuntime({ db, dbPath: path, owner: `cp108-nudge-${label}`, provider: nomic, vecAvailable: true,
+  const runtime = createEmbeddingRecoveryRuntime({ db: opts.wrap ? opts.wrap(db) : db, dbPath: path, owner: `cp108-nudge-${label}`, provider: nomic, vecAvailable: true,
     signal: abort.signal, watcher: () => ({ resumePendingEmbeddings: async () => { calls.watcher++; return 0; } }) as never,
     sessionRunner: { resumePending: async () => { calls.runner++; return nomicSessions(); } } as never, spaceResolver: resolverFor(eight) });
   const rec = recorder(db);
@@ -257,5 +258,43 @@ describe('CP-086 owner C8 F1: a nudge examines only changed rows', () => {
       });
       expect(sqls.filter(wholeFamily).length).toBeGreaterThan(0);
     } finally { f.close(); }
+  });
+
+  // GPT audit F1 (relay 2026-11-02T03-55): the nudge's nomic session drain carries the runtime's cancellation. A disposal
+  // while it is in inference, or while it waits for the drain mutex, makes no further database call (the runtime's
+  // connection is closed right after disposal). Live control: the same nudge, not disposed, completes the row.
+  test('disposal during a nudge\'s nomic drain (inference or mutex wait) reaches no database; the live control completes', async () => {
+    for (const mode of ['live', 'inference', 'mutex'] as const) {
+      let late = 0, guard = false;
+      const f = await fixture(20, `dispose-${mode}`, { wrap: db => new Proxy(db, { get(target, prop) {
+        const x = Reflect.get(target, prop, target);
+        if (typeof x !== 'function') return x;
+        return (...a: unknown[]) => { if (guard) { late++; throw new Error(`late DB call ${String(prop)}`); } return x.apply(target, a); };
+      } }) });
+      let entered!: () => void, release!: () => void;
+      const arrived = new Promise<void>(r => { entered = r; });
+      const gate = new Promise<void>(r => { release = r; });
+      const hold = (texts: string[]) => texts.some(t => t.includes('HOLD')) ? (entered(), gate) : undefined;
+      try {
+        await during(f, () => { void f.runtime.resume('startup'); });
+        let holder: Promise<number> | null = null;
+        if (mode === 'mutex') {
+          // Another drain holds the per-process mutex in its inference; the nudge's drain waits behind it.
+          const held = seedSession(f.db, 'HOLD the mutex', 20, 'ses_other');
+          const other = new WriterProvider(); other.beforeReturn = hold;
+          holder = embedPendingChunks(f.db, other, 1, undefined, { rowIds: [held] });
+        }
+        const id = seedSession(f.db, mode === 'mutex' ? 'the waiting message' : 'HOLD the nudge', 21, 'ses_dispose');
+        if (mode !== 'mutex') f.nomic.beforeReturn = hold;
+        const run = f.runtime.resume('nudge');
+        await Promise.race([arrived, Bun.sleep(5000).then(() => { throw new Error('inference not reached'); })]);
+        if (mode === 'mutex') await Bun.sleep(100); // the nudge reaches the mutex wait
+        if (mode !== 'live') { f.runtime.dispose(); guard = true; }
+        release(); await run; await holder;
+        expect(late).toBe(0);
+        if (mode === 'live') expect(status(f.db, 'session_message_embeddings', id)).toBe('complete');
+        else expect(status(f.db, 'session_message_embeddings', id)).not.toBe('complete');
+      } finally { release(); guard = false; f.close(); }
+    }
   });
 });

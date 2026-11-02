@@ -10,6 +10,7 @@ import { clearVectorFamilyProvenance, VECTOR_SOURCES } from '../embedding/vector
 import { installCoverageLogTriggers } from '../embedding/vector-coverage.js';
 import { canStoreInto, vectorProvenanceAvailable } from '../embedding/vector-space.js';
 import { embedPendingChunks } from '../session/session-embeddings.js';
+import { createSliceController } from '../session/background-slice.js';
 import { samsDebug } from '../core/debug.js';
 import { tryAcquireSingleFlight } from '../core/single-flight-registry.js';
 import { GpuRecoveryPump, getEmbeddingAvailability, onEmbeddingAvailabilityChange, type GpuRecoveryPumpOptions } from '../core/embedding-health.js';
@@ -240,7 +241,10 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
       if (!live()) return 0;
       if (fullRun) return await options.sessionRunner.resumePending();
       const rowIds = nomicNudge('sessions');
-      return rowIds.length && provider ? await embedPendingChunks(db, provider, rowIds.length, undefined, { rowIds: [...rowIds] }) : 0;
+      // The runtime's cancellation, as the runner's drain carries it: the slice controller stops the drain after a mutex
+      // wait and after inference, and the gate before each pass, so a disposal during either reaches no database.
+      return rowIds.length && provider ? await embedPendingChunks(db, provider, rowIds.length, createSliceController({ signal }),
+        { rowIds: [...rowIds], eligible: live }) : 0;
     },
     job: async () => fullRun ? await job() : 0,
     yieldTurn, onError: logError,
