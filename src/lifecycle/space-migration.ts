@@ -137,6 +137,20 @@ export function spaceFamilyWork(db: Database, resolver: SpaceProviderResolver): 
 // read with the mark, and a lost mark (pruned or replaced log), too many changes or a family that has started serving
 // again make the caller count fully. Full counts and sweeps stay at open, maintenance, recovery and the due pump.
 // The log is only read here: nothing prunes, rewrites or adds to it.
+//
+// The same read gives nomic's pending rows for the nudge (C8 F1 terms 1-2): the retained nomic families of the
+// producers that nudge (state, sessions), from the rows logged under their legacy ids (source inserts and every
+// embedding_status change, so a re-queue or a released claim is logged again) and still-pending rows of earlier nudges.
+//
+// Accepted gaps (C8 F1 term 3). Each changes what a family needs without any log entry, so it waits for the next full
+// count: a later window's open, maintenance, a nomic recovery or due-pump run, or a full session-index run that admits:
+// - a state entry whose type changes into an active type (type changes are not logged);
+// - a claim another window releases without an attempt (the fresh work row is deleted; the source row is unchanged);
+// - a withheld session certified by a real-time message: its older rows join the family (a catalog change only; the
+//   message's own rows are logged, and a full session-index run that admits requests a full resume itself);
+// - an 8B-unembeddable session row whose text changes while its nomic status is already pending (the content trigger
+//   deletes the work row, there is no provenance to delete and the status does not change); a real-time change of the
+//   message's own rows is covered by its own-row drain.
 
 /** More log entries than this since the mark: count fully (a bulk change; a full count is then the cheaper read). */
 export const NUDGE_LOG_LIMIT = 20_000;
@@ -201,7 +215,7 @@ function familyRows(db: Database, family: MaintainedFamily, ids: readonly number
       ${leadMissingSql(set.lead, 's.id')} AS need_lead, ${blockedSql(set.lead, 's.id')} AS lead_blocked, ${refusedSql(set.lead, 's.id')} AS lead_refused,
       NOT EXISTS (SELECT 1 FROM ${pieces} x WHERE x.entry_id=s.id) AS no_pieces, ${blockedSql(pieces, 's.id')} AS pieces_blocked,
       ${refusedSql(pieces, 's.id')} AS pieces_refused
-    FROM json_each($ids) j JOIN state_entries s ON s.id=j.value WHERE s.type IN (${ACTIVE_TYPES})`).all(params);
+    FROM state_entries s WHERE s.id IN (SELECT value FROM json_each($ids)) AND s.type IN (${ACTIVE_TYPES})`).all(params);
   for (const row of rows) {
     const lead = !!row.need_lead && !row.lead_refused;
     const piecesWanted = !!row.no_pieces && !row.pieces_refused && row.content !== null && longUnits(row.content);
@@ -212,6 +226,19 @@ function familyRows(db: Database, family: MaintainedFamily, ids: readonly number
   }
   return { count, claimable, needed };
 }
+/** Nomic's pending predicates (embeddingDrainWork's), for the given rows only: primary-key lookups. */
+function nomicPendingRows(db: Database, consumer: 'state' | 'sessions', ids: readonly number[]): number[] {
+  if (!ids.length) return [];
+  const sql = consumer === 'state'
+    ? `SELECT s.id FROM state_entries s WHERE s.id IN (SELECT value FROM json_each(?)) AND s.embedding_status='pending'
+        AND s.invalid_at IS NULL AND s.type IN (${ACTIVE_TYPES})`
+    : `SELECT e.id FROM session_message_embeddings e WHERE e.id IN (SELECT value FROM json_each(?)) AND e.embedding_status='pending'
+        AND EXISTS (SELECT 1 FROM session_index_directories d WHERE d.session_id=e.session_id AND d.directory_key IS NOT NULL)`;
+  return db.query<{ id: number }, [string]>(sql).all(JSON.stringify(ids)).map(row => row.id);
+}
+const NOMIC_NUDGE_CONSUMERS = ['state', 'sessions'] as const;
+export type NomicNudgeRows = Readonly<Record<(typeof NOMIC_NUDGE_CONSUMERS)[number], readonly number[]>>;
+
 /** Rows of the family's keys whose retry is due or whose claim expired: what a waiting row needs to be examined again. */
 function dueRows(db: Database, set: SpaceFamilySet, now: number): number[] {
   return db.query<{ id: number }, [string, string, number, number]>(`SELECT vec_rowid AS id FROM vector_family_work
@@ -229,6 +256,9 @@ export interface FamilyWorkTracker {
   /** The rows the last incremental count found claimable in `consumer`'s families of these roles; undefined after a full
    * count (the drain sweeps). */
   rows(consumer: VectorConsumer, roles: readonly FamilyRole[]): number[] | undefined;
+  /** Nomic's pending state and session rows the last incremental count found (the nudge's nomic work); undefined after
+   * a full count. */
+  nomic(): NomicNudgeRows | undefined;
 }
 export function createFamilyWorkTracker(db: Database, resolver: SpaceProviderResolver, clock: () => number = Date.now): FamilyWorkTracker {
   let mark: { position: LogPosition; signature: string } | null = null;
@@ -237,11 +267,13 @@ export function createFamilyWorkTracker(db: Database, resolver: SpaceProviderRes
   /** Lead → rows that still need work. */
   const tracked = new Map<string, Set<number>>();
   let last: { family: MaintainedFamily; claimable: number[] }[] | null = null;
+  /** Nomic's pending rows (state entries, session rows) at the last incremental count; tracked until not pending. */
+  let nomicRows: NomicNudgeRows | null = null;
   const warn = (error: unknown) => samsDebug.warn('space-migration', 'family work count unavailable', {
     error: error instanceof Error ? error.message : String(error) });
   return {
     full() {
-      mark = null; last = null; served.clear(); tracked.clear();
+      mark = null; last = null; nomicRows = null; served.clear(); tracked.clear();
       let total = 0;
       try {
         mark = { position: logPosition(db), signature: populationSignature(db) };
@@ -269,13 +301,18 @@ export function createFamilyWorkTracker(db: Database, resolver: SpaceProviderRes
           add(LEGACY_CONSUMER_TABLES[family.consumer], family); // the source rows' own log entries (vcl_* triggers)
         }
         const changed = new Map<string, Set<number>>();
+        const nomicChanged = { state: new Set<number>(nomicRows?.state ?? []), sessions: new Set<number>(nomicRows?.sessions ?? []) };
         for (const { t, r } of log.rows) {
           for (const family of byTable.get(t) ?? []) {
             let rows = changed.get(family.set.lead);
             if (!rows) changed.set(family.set.lead, rows = new Set());
             rows.add(r);
           }
+          for (const consumer of NOMIC_NUDGE_CONSUMERS) if (t === LEGACY_CONSUMER_TABLES[consumer]) nomicChanged[consumer].add(r);
         }
+        if (NOMIC_NUDGE_CONSUMERS.some(consumer => nomicChanged[consumer].size > NUDGE_ROW_LIMIT)) return null;
+        const nextNomic: NomicNudgeRows = { state: nomicPendingRows(db, 'state', [...nomicChanged.state]),
+          sessions: nomicPendingRows(db, 'sessions', [...nomicChanged.sessions]) };
         const counted: { family: MaintainedFamily; claimable: number[] }[] = [];
         const nextTracked = new Map<string, Set<number>>(), nextServed = new Map<string, boolean>();
         let total = 0;
@@ -301,6 +338,7 @@ export function createFamilyWorkTracker(db: Database, resolver: SpaceProviderRes
         served.clear(); for (const [lead, serving] of nextServed) served.set(lead, serving);
         tracked.clear(); for (const [lead, rows] of nextTracked) tracked.set(lead, rows);
         last = counted;
+        nomicRows = nextNomic;
         return total;
       } catch (error) { warn(error); return null; }
     },
@@ -310,6 +348,7 @@ export function createFamilyWorkTracker(db: Database, resolver: SpaceProviderRes
       for (const { family, claimable } of last) if (family.consumer === consumer && roles.includes(family.role)) for (const id of claimable) out.add(id);
       return [...out];
     },
+    nomic() { return last ? nomicRows ?? undefined : undefined; },
   };
 }
 

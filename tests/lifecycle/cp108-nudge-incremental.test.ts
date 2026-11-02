@@ -8,6 +8,11 @@
  * familyPendingCount and the drain's cursor sweep are such reads. Calibration: the startup run must show them (positive);
  * the own-row drain's row-listed form must not count as one (confusable negative). Against 30b6660e the nudge tests
  * fail: its nudge resumes as 'maintenance' and runs the full count and the wrap-around sweep.
+ *
+ * Part 2 (owner terms 1-2): a nudge's nomic work is the logged pending rows, drained by the existing forms (sessions by
+ * row id), and the nudge pass skips the files step and the currency job. A whole-table nomic read is one of
+ * embeddingDrainWork's counts, the watcher's or the pending-only drain's claim over every pending row, or the job's
+ * legacy-cohort query; the by-id claim (json_each) is the confusable negative. Non-nudge triggers keep both steps.
  * Author: Associate-Opus (CP-108 C8 F1, ses_e64abff4affehyTp0fbEKswo0F) 2026-11-02 */
 import { describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
@@ -22,6 +27,11 @@ import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 const POPULATION = 'FROM session_message_embeddings WHERE session_id IN (SELECT d.session_id FROM session_index_directories';
 const norm = (sql: string) => sql.replace(/\s+/g, ' ');
 const wholeFamily = (sql: string) => norm(sql).includes(POPULATION) && !sql.includes('json_each');
+const NOMIC_WHOLE = [/FROM project_files WHERE embedding_status ?= ?'pending'/, /FROM session_message_embeddings WHERE embedding_status ?= ?'pending' AND session_id IN/,
+  /SELECT DISTINCT p\.space_id FROM vector_provenance p/, /SELECT count\(\*\) AS n FROM state_entries WHERE embedding_status='pending'/];
+const nomicWhole = (sql: string) => NOMIC_WHOLE.some(re => re.test(norm(sql))) && !sql.includes('json_each');
+/** runVectorCurrencyJob's first read (retireResolvedCheckpoints): the job step ran. */
+const JOB_STEP = 'SELECT key,value FROM project_meta WHERE key GLOB ?';
 
 /** Records the SQL of every statement run on `db` while `on` (statements prepared through query/prepare). */
 function recorder(db: Database) {
@@ -55,17 +65,22 @@ async function fixture(rows: number, label: string, opts: { state?: boolean; eig
   const eight = opts.eight ?? fake8b();
   await drainSpaceFamilies(db, eight, { owner: 'fill', resolver: resolverFor(eight) });
   // Nomic's own session drain, as the runner's pending-only leg would do it: rows queued pending become complete.
+  const calls = { runner: 0, watcher: 0 };
   const nomicSessions = () => db.query("UPDATE session_message_embeddings SET embedding_status='complete' WHERE embedding_status='pending'").run().changes;
   nomicSessions();
   db.query("UPDATE state_entries SET embedding_status='complete' WHERE embedding_status='pending'").run();
   const abort = new AbortController();
-  const runtime = createEmbeddingRecoveryRuntime({ db, dbPath: path, owner: `cp108-nudge-${label}`, provider: new WriterProvider(), vecAvailable: true,
-    signal: abort.signal, watcher: () => null, sessionRunner: { resumePending: async () => nomicSessions() } as never, spaceResolver: resolverFor(eight) });
+  const nomic = new WriterProvider();
+  const runtime = createEmbeddingRecoveryRuntime({ db, dbPath: path, owner: `cp108-nudge-${label}`, provider: nomic, vecAvailable: true,
+    signal: abort.signal, watcher: () => ({ resumePendingEmbeddings: async () => { calls.watcher++; return 0; } }) as never,
+    sessionRunner: { resumePending: async () => { calls.runner++; return nomicSessions(); } } as never, spaceResolver: resolverFor(eight) });
   const rec = recorder(db);
   const idle = async () => { for (let i = 0; i < 3; i++) { await Bun.sleep(5); await runtime.whenIdle(); } };
   const close = () => { runtime.dispose(); abort.abort(); db.close(); };
-  return { db, eight, runtime, rec, idle, close };
+  return { db, eight, nomic, runtime, rec, idle, close, calls };
 }
+const status = (db: Database, table: 'session_message_embeddings' | 'state_entries', id: number) =>
+  db.query<{ s: string }, [number]>(`SELECT embedding_status AS s FROM ${table} WHERE id=?`).get(id)?.s;
 
 /** Run `act`, then whatever it nudged, to idle; the statements run meanwhile. */
 async function during(f: Awaited<ReturnType<typeof fixture>>, act: () => void | Promise<void>): Promise<string[]> {
@@ -101,9 +116,16 @@ describe('CP-086 owner C8 F1: a nudge examines only changed rows', () => {
         seedSession(f.db, 'warm-up message', n, 'ses_live');
         await during(f, () => nudgeDrains(f.db));
         const id = seedSession(f.db, 'the measured live message', n + 1, 'ses_live');
+        expect(status(f.db, 'session_message_embeddings', id)).toBe('pending');
+        const runner = f.calls.runner;
         const sqls = await during(f, () => nudgeDrains(f.db));
         expect(has8b(f.db, LEAD(), id)).toBe(true); // positive control: the incremental check found and drained it
+        // Nomic (retained) caught up by row id, not through the pending-only runner.
+        expect(status(f.db, 'session_message_embeddings', id)).toBe('complete');
+        expect(has8b(f.db, 'vec_session_messages', id)).toBe(true);
+        expect(f.calls.runner).toBe(runner);
         expect(sqls.filter(wholeFamily)).toEqual([]);
+        expect(sqls.filter(nomicWhole)).toEqual([]);
         counts.push(sqls.length);
       } finally { f.close(); }
     }
@@ -145,11 +167,14 @@ describe('CP-086 owner C8 F1: a nudge examines only changed rows', () => {
       await during(f, () => { void f.runtime.resume('startup'); });
       const state = set8b('state');
       const id = addEntry(f.db, longText('a long switched state write'));
-      f.db.query("UPDATE state_entries SET embedding_status='complete' WHERE id=?").run(id);
+      expect(status(f.db, 'state_entries', id)).toBe('pending'); // as storeStateInline leaves it for nomic
       const sqls = await during(f, () => nudgeDrains(f.db));
       expect(has8b(f.db, state.lead, id)).toBe(true);
       expect(f.db.query(`SELECT n FROM ${state.pieces} WHERE entry_id=?`).get(id)).not.toBeNull();
+      expect(status(f.db, 'state_entries', id)).toBe('complete'); // nomic re-made through the state backfill
+      expect(has8b(f.db, 'vec_state_entries', id)).toBe(true);
       expect(sqls.filter(wholeFamily)).toEqual([]);
+      expect(sqls.filter(nomicWhole)).toEqual([]);
       expect(sqls.filter(sql => norm(sql).includes('FROM state_entries s WHERE s.type IN') && !sql.includes('json_each'))).toEqual([]);
     } finally { f.close(); }
   });
@@ -183,6 +208,33 @@ describe('CP-086 owner C8 F1: a nudge examines only changed rows', () => {
       expect((await during(f, () => nudgeDrains(f.db))).filter(wholeFamily).length).toBeGreaterThan(0);
       f.db.query("UPDATE vector_consumers SET generation=generation+1 WHERE consumer='sessions'").run();
       expect((await during(f, () => nudgeDrains(f.db))).filter(wholeFamily).length).toBeGreaterThan(0);
+    } finally { f.close(); }
+  });
+
+  test('non-nudge triggers run the files step and the currency job; a nudge pass runs neither', async () => {
+    const f = await fixture(30, 'steps');
+    try {
+      seedSession(f.db, 'pending at open, so the startup run makes a pass', 31, 'ses_open');
+      const startup = await during(f, () => { void f.runtime.resume('startup'); });
+      expect(f.calls.watcher).toBeGreaterThan(0);
+      expect(startup).toContain(JOB_STEP);
+      expect(startup.filter(nomicWhole).length).toBeGreaterThan(0); // calibration: the full pass's nomic counts are seen
+      // A nudge with work (so the pass runs): neither step, no whole-table nomic read.
+      const before = f.calls.watcher;
+      seedSession(f.db, 'a message for the nudge pass', 30, 'ses_live');
+      const nudge = await during(f, () => nudgeDrains(f.db));
+      expect(f.calls.watcher).toBe(before);
+      expect(nudge).not.toContain(JOB_STEP);
+      expect(nudge.filter(nomicWhole)).toEqual([]);
+      // A nudge with nothing to do: no pass, and no job either.
+      const idle = await during(f, () => nudgeDrains(f.db));
+      expect(idle).not.toContain(JOB_STEP);
+      expect(idle.filter(nomicWhole)).toEqual([]);
+      // Maintenance (and recovery, due) still run both.
+      seedSession(f.db, 'pending at maintenance', 32, 'ses_maint');
+      const maintenance = await during(f, () => { void f.runtime.resume('maintenance'); });
+      expect(f.calls.watcher).toBeGreaterThan(before);
+      expect(maintenance).toContain(JOB_STEP);
     } finally { f.close(); }
   });
 
