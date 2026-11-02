@@ -133,9 +133,12 @@ export function spaceFamilyWork(db: Database, resolver: SpaceProviderResolver): 
 // re-queued; provenance stored or removed, including a text change's and a pending re-queue's removal; the state set's
 // text changes and piece sets). Rows found still needing work stay tracked until they are current; due retries and
 // expired claims come from vector_family_work. Population changes the log does not record (DDL such as a family created
-// or dropped or a source table rebuilt, a consumer's roles, the file source's readiness or scope) change the signature
-// read with the mark, and a lost mark (pruned or replaced log), too many changes or a family that has started serving
-// again make the caller count fully. Full counts and sweeps stay at open, maintenance, recovery and the due pump.
+// or dropped or a source table rebuilt, a consumer's roles, the file source's receipt: state, layout, scope) change the
+// signature read with the mark, and a lost mark (pruned or replaced log), too many changes or a family that has started
+// serving again make the caller count fully. File-source readiness the manifest decides alone (its exception bound or
+// repair count, no receipt change) is not in the signature: a full count that found the source not ready makes the next
+// count full once it is ready again, and file rows that change while it is not ready stay tracked. Full counts and
+// sweeps stay at open, maintenance, recovery and the due pump.
 // The log is only read here: nothing prunes, rewrites or adds to it.
 //
 // The same read gives nomic's pending rows for the nudge (C8 F1 terms 1-2): the retained nomic families of the
@@ -268,7 +271,8 @@ export interface FamilyWorkTracker {
   nomic(): NomicNudgeRows | undefined;
 }
 export function createFamilyWorkTracker(db: Database, resolver: SpaceProviderResolver, clock: () => number = Date.now): FamilyWorkTracker {
-  let mark: { position: LogPosition; signature: string } | null = null;
+  /** filesReady: the file source's readiness when the full count read the files family (null: no files family). */
+  let mark: { position: LogPosition; signature: string; filesReady: boolean | null } | null = null;
   /** Lead → served at the last count. A family serving again after a look that found it not serving counts fully. */
   const served = new Map<string, boolean>();
   /** Lead → rows that still need work. */
@@ -283,10 +287,12 @@ export function createFamilyWorkTracker(db: Database, resolver: SpaceProviderRes
       mark = null; last = null; nomicRows = null; served.clear(); tracked.clear();
       let total = 0;
       try {
-        mark = { position: logPosition(db), signature: populationSignature(db) };
+        const taken = { position: logPosition(db), signature: populationSignature(db), filesReady: null as boolean | null };
+        mark = taken;
         for (const family of maintainedFamilies(db)) {
           const serving = !!resolver(family.set.space.spaceId).provider;
           served.set(family.set.lead, serving);
+          if (family.consumer === 'files' && taken.filesReady === null) taken.filesReady = fileSourceReady(db);
           if (serving) total += familyPendingCount(db, family);
         }
       } catch (error) {
@@ -302,6 +308,8 @@ export function createFamilyWorkTracker(db: Database, resolver: SpaceProviderRes
       const now = clock();
       try {
         if (populationSignature(db) !== mark.signature) return null;
+        // The full count found the file source not ready and counted no file work; it may be ready without a signature change.
+        if (mark.filesReady === false && fileSourceReady(db)) return null;
         const log = logSince(db, mark.position);
         if (!log) return null;
         const families = maintainedFamilies(db);
@@ -337,9 +345,10 @@ export function createFamilyWorkTracker(db: Database, resolver: SpaceProviderRes
           if (!serving) continue;
           const rows = new Set<number>([...(tracked.get(lead) ?? []), ...(changed.get(lead) ?? []), ...dueRows(db, family.set, now)]);
           if (rows.size > NUDGE_ROW_LIMIT) return null;
-          // Files outside a ready source are not work (familyPendingCount's gate; its readiness changes the signature).
-          // Checked only when there are rows: the check reads the file manifest.
-          if (!rows.size || (family.consumer === 'files' && !fileSourceReady(db))) { counted.push({ family, claimable: [] }); continue; }
+          if (!rows.size) { counted.push({ family, claimable: [] }); continue; }
+          // Files outside a ready source are not work yet (familyPendingCount's gate). Readiness can return without a
+          // signature change, so the rows stay tracked until it does. Checked only when there are rows: it reads the manifest.
+          if (family.consumer === 'files' && !fileSourceReady(db)) { nextTracked.set(lead, rows); counted.push({ family, claimable: [] }); continue; }
           const found = familyRows(db, family, [...rows], now);
           if (found.needed.length) nextTracked.set(lead, new Set(found.needed));
           counted.push({ family, claimable: found.claimable });

@@ -17,6 +17,11 @@
 import { describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import { join } from 'node:path';
+import { writeFileSync } from 'node:fs';
+import { processFile } from '../../src/files/indexer.js';
+import { FileScope } from '../../src/files/scope.js';
+import { attachFileProducer } from '../../src/files/source-state.js';
+import { DEFAULT_FILE_AUTHORITY_PATTERNS, DEFAULT_FILE_CATEGORY_SUFFIXES } from '../../src/constants.js';
 import { createEmbeddingRecoveryRuntime } from '../../src/lifecycle/embedding-recovery-runtime.js';
 import { drainSpaceFamilies, type SpaceProviderResolver } from '../../src/lifecycle/space-migration.js';
 import { nudgeDrains } from '../../src/write/embedding-route.js';
@@ -516,6 +521,48 @@ describe('CP-086 owner C8 F1: a nudge examines only changed rows', () => {
       expect(familyCountReads(await during(f.p, () => nudgeDrains(f.db))).length).toBeGreaterThan(0);
       expect(has8b(f.db, lead, waiting)).toBe(true);
       expect(readVectorConsumer(f.db, 'state')!.catching_up_since).toBeNull();
+    } finally { f.close(); }
+  });
+
+  // Found with the follow-up: file-source readiness the manifest decides alone (an unclassified error here) changes no
+  // receipt, so it is not in the tracker's signature. A full count that found the source not ready counted no file work:
+  // once it is ready the next nudge counts fully (A). File rows logged while it is not ready stay tracked and drain once
+  // it is ready again (B), without a full count.
+  test('file rows the source was not ready for reach the nudge once it is ready again, with no receipt change', async () => {
+    const f = await partial('files-ready', ['files'], () => true);
+    try {
+      expect((await createSpaceSwitchSupervisor(f.db, f.e, resolverFor(f.eight)).advance()).switched).toEqual(['files']);
+      const lead = readVectorConsumer(f.db, 'files')!.active_table!;
+      const scope = new FileScope({ file_category_suffixes: DEFAULT_FILE_CATEGORY_SUFFIXES, file_authority_patterns: DEFAULT_FILE_AUTHORITY_PATTERNS,
+        file_index_code_extensions: [] });
+      const dir = createIsolatedTestDir('cp108-nudge-files-src');
+      const addFile = (name: string, text: string) => { // the real producer, joining the ready receipt (no receipt write)
+        writeFileSync(join(dir, name), text);
+        const producer = attachFileProducer(f.db, scope);
+        expect(processFile(f.db, dir, name, DEFAULT_FILE_CATEGORY_SUFFIXES, DEFAULT_FILE_AUTHORITY_PATTERNS, [], null, { scope, producer }).outcome).toBe('indexed');
+        f.db.query("UPDATE project_files SET embedding_status='complete' WHERE embedding_status='pending'").run(); // nomic current
+        return f.db.query<{ id: number }, [string]>('SELECT f.id FROM project_files f JOIN project_file_manifest m ON m.id=f.file_id WHERE m.file_path=?').get(name)!.id;
+      };
+      const probe = f.db.query<{ id: number }, []>('SELECT min(id) AS id FROM project_file_manifest').get()!.id;
+      const ready = (yes: boolean) => f.db.query(`UPDATE project_file_manifest SET index_status=?, error_message=? WHERE id=?`)
+        .run(yes ? 'indexed' : 'error', yes ? null : 'c8f1 probe', probe);
+      // A: the open's full count finds the source not ready; a file added then reaches the 8B after it is ready again.
+      ready(false);
+      const a = addFile('c8f1-a.md', 'FILE A: a file added while the source is not ready.');
+      await during(f.p, () => { void f.runtime.resume('startup'); });
+      expect(has8b(f.db, lead, a)).toBe(false);
+      ready(true);
+      await during(f.p, () => nudgeDrains(f.db));
+      expect(has8b(f.db, lead, a)).toBe(true);
+      // B: the mark was taken ready; a file added while the source is not ready stays tracked and drains once it is ready.
+      ready(false);
+      const b = addFile('c8f1-b.md', 'FILE B: a file added while the source is not ready again.');
+      await during(f.p, () => nudgeDrains(f.db));
+      expect(has8b(f.db, lead, b)).toBe(false);
+      ready(true);
+      const sqls = await during(f.p, () => nudgeDrains(f.db));
+      expect(has8b(f.db, lead, b)).toBe(true);
+      expect(sqls.filter(wholeFamily)).toEqual([]); // the tracked row, not a full count
     } finally { f.close(); }
   });
 });
