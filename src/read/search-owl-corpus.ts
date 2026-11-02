@@ -1,7 +1,7 @@
 /**
  * CP-stm-114: in-process OWL corpus, derived from frozen R2b. Scoring is unchanged.
  * Author: Partner-Opus 2026-10-29T05:10-05:00
- * Edited by: Partner-Opus 2026-11-01T20:45-06:00 — memory: typed-array rows/postings/frequencies, calibrated resident estimate, remote idle release.
+ * Edited by: Partner-Opus 2026-11-01T23:45-06:00 — memory: typed-array rows/postings/frequencies, resident estimate calibrated on five workloads (factor 1.6), remote idle release.
  *
  * Each database/project holds header text, one typed array per row model (search-owl-model.ts), a
  * compressed term index (CSR postings by term ID, folded from the rows) and population document
@@ -160,13 +160,14 @@ export function owlCorpusMemory(): { projects: number; estimatedBytes: number } 
   return { projects: FILES.size, estimatedBytes };
 }
 /**
- * Resident-memory estimate (memory F3). Typed arrays count their byteLength. Objects, strings and map entries count per-item
- * costs, and the total a resident factor (allocator and page slack), calibrated against the measured working-set and heap drop
- * when corpora are released (Artifacts_Agents/evidence/cp114/memory/, F3 calibration). Rows: EST.row per row (its state, text,
- * model, views, SHA string and map entry), EST.piece per piece (view and span), EST.char per header character; pool: EST.term
- * per interned term plus EST.char per character.
+ * Resident-memory estimate (memory F3). Typed arrays (row term data, the term pool, the postings index, frequencies) count
+ * their byteLength. Rows add per-item costs: EST.row per row (its state, text, model, views, SHA string and map entry),
+ * EST.piece per piece (view and span), EST.char per header character. The total takes a resident factor (allocator and page
+ * slack). Calibrated against the working set released when corpora are dropped, on five workloads at 60f8c2d1 (ordinary day x2,
+ * 3,000-call run, C9-like, all-rows build): 1.4 read 4-22% low on all five, so 1.6 centres them within about +/-10%
+ * (Artifacts_Agents/evidence/cp114/memory/, F3 calibration).
  */
-const EST = { row: 1130, piece: 130, char: 1, term: 100, resident: 1.4 };
+const EST = { row: 1130, piece: 130, char: 1, resident: 1.6 };
 function rowBytes(model: OwlCompactModel, headerChars: number): number {
   return model.data.byteLength + EST.row + EST.piece * model.pieces.length + EST.char * headerChars;
 }
