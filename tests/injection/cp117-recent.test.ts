@@ -2,7 +2,7 @@
  * CP-stm-117 C2 (§7 Recent): one recent-change line per current endpoint, with lifetime counts and replaced entries.
  * Author: Partner-Opus 2026-11-01T20:20-06:00 (CP-stm-117 implementation owner)
  */
-import { afterEach, beforeEach, describe, expect, setSystemTime, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import type { ConfiguredRoster, InjectionState, RecordedEventKind, SnapshotEvent } from '../../src/types.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
@@ -172,5 +172,28 @@ describe('CP-stm-117 C2 - one line per current endpoint', () => {
     seed(1, { created: '2026-10-01 00:00:00' }); seed(2, { created: '2026-10-02 00:00:00', priority: 'ALWAYS_LOADED' });
     supersede(1, 2, '2026-10-02 00:00:00');
     expect(line(formatStateBlock(await select()), 'state-model:2')).toBe('- 2026-10-02 · changed ×3 · state-model:2 Title 2 (observation) — (shown above) (replaces 1 entry)');
+  });
+
+  test('retired rows resolve in one findReplacements pass, each route identical to findReplacement and kept in the memo', async () => {
+    // A long chain plus a merge and a retirement with no successor: the batch must give every retired row the route the
+    // per-row resolver gives, and recentEvents must not fall back to per-row walks.
+    for (let n = 1; n <= 30; n++) seed(n, { created: '2026-09-01 00:00:00' });
+    for (let n = 1; n < 20; n++) supersede(n, n + 1, `2026-10-0${1 + (n % 9)} 00:00:00`);
+    merge([21, 22], 23, '2026-10-05 00:00:00');
+    retire(24, '2026-10-06 00:00:00');
+    const replacementModule = await import('../../src/core/replacement.js');
+    const { readSnapshotData, recentEvents } = await import('../../src/injection/snapshot-data.js');
+    const data = readSnapshotData(db, T);
+    const batch = spyOn(replacementModule, 'findReplacements');
+    const single = spyOn(replacementModule, 'findReplacement');
+    try {
+      const events = recentEvents(db, data, () => true).events;
+      expect(single).not.toHaveBeenCalled();
+      expect(batch).toHaveBeenCalledTimes(1);
+      expect(events.find(e => e.entry_id === `${P}:20`)?.replaced_entries).toBe(19);
+    } finally { batch.mockRestore(); single.mockRestore(); }
+    const retired = data.rows.filter((row: { invalid_at: string | null }) => row.invalid_at !== null);
+    expect(retired.length).toBe(22);
+    for (const row of retired) expect(data.evidence.get(row.id)!.replacement).toEqual(replacementModule.findReplacement(db, row.id));
   });
 });

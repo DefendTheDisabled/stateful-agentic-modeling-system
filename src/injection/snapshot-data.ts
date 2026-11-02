@@ -3,7 +3,7 @@ import type { Database } from 'bun:sqlite';
 import type { EntryType, EpistemicStatus, InjectionEntry, LimitOrigin, ListedInjectionEntry, SnapshotEvent } from '../types.js';
 import { ENTRY_TYPES, isActiveEntryType } from '../types.js';
 import { eventAgeDays, eventTimeMs } from '../core/entry-events.js';
-import { findReplacement, type Replacement } from '../core/replacement.js';
+import { findReplacement, findReplacements, type Replacement } from '../core/replacement.js';
 import { resolveEntryIds } from '../read/tools.js';
 import { computeContentHash } from './anti-feedback.js';
 import { computeObservedRevision } from './revision.js';
@@ -194,6 +194,19 @@ function replacement(db: Database, row: SnapshotRow, data: SnapshotData): Replac
 export function recentEvents(
   db: Database, data: SnapshotData, visibleProfile: (row: SnapshotRow) => boolean,
 ): { events: SnapshotEvent[]; sevenDayCount: number } {
+  // CP-stm-117 (5, reuse findReplacements): resolve every eligible retired row's replacement in one pass before the
+  // loop. Each result is identical to findReplacement's, but a chain's shared suffix is walked once rather than once per
+  // retired version (on a real project copy, about 7.6 s of per-row walks became about 0.3 s). The results fill the
+  // selection's memo, which the named block and the cited-entry hop also read.
+  const pending = data.rows.filter(row => {
+    if (row.invalid_at === null || data.evidence.get(row.id)!.replacement !== null) return false;
+    const retiredAt = eventTimeMs(row.invalid_at);
+    return retiredAt !== null && retiredAt <= data.selectedMs && !isSessionPerformance(row) && visibleProfile(row);
+  });
+  if (pending.length) {
+    const routes = findReplacements(db, pending.map(row => row.id));
+    for (const row of pending) data.evidence.get(row.id)!.replacement = routes.get(row.id)!;
+  }
   const projected: Array<SnapshotEvent & { at: number }> = [];
   const namedCreations = new Set<string>();
   const changed = new Set<string>();
