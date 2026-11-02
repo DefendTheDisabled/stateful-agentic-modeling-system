@@ -361,6 +361,15 @@ describe('CP-stm-085 Stage 2: one session-start model curation method, called by
         join(SAMS_ROOT, 'src', 'templates', 'skills', 'sams-state-update', 'references', 'working-model-curation.md'),
         join(STAGING_ROOT, 'skills', 'sams-state-update', 'references', 'working-model-curation.md'),
       ],
+      // CP-stm-119: the directors' skill (T3) and the new maintenance reference (T2) are mirrored byte for byte.
+      [
+        join(SAMS_ROOT, 'src', 'templates', 'skills', 'sams-state-update', 'SKILL.md'),
+        join(STAGING_ROOT, 'skills', 'sams-state-update', 'SKILL.md'),
+      ],
+      [
+        join(SAMS_ROOT, 'src', 'templates', 'skills', 'sams-state-update', 'references', 'maintenance.md'),
+        join(STAGING_ROOT, 'skills', 'sams-state-update', 'references', 'maintenance.md'),
+      ],
     ] as const;
     for (const [source, staging] of pairs) {
       expect(readFileSync(staging).equals(readFileSync(source)), staging).toBe(true);

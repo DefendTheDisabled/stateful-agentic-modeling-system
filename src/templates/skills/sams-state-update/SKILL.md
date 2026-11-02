@@ -4,7 +4,7 @@ description: "Recognize and synthesize state-worthy understanding for persistenc
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Partner-Opus 2026-10-28T21:00-05:00 — CP-stm-115: state-manager mechanics leave the directors' skill; registry routing follows the deployment; earlier history is in Git.
+Edited by: Partner-Opus 2026-11-01T20:09-06:00 — CP-stm-119 T3: Maintenance upkeep for directors (read the change lines, answer what state-manager raises, set a hold); Methodology A step 4 is upkeep, not an end-of-session review; earlier history is in Git.
 
 ## Purpose
 
@@ -122,6 +122,10 @@ Include index feedback in the ordinary request: lines that informed work, needed
 
 **Start fit.** When state-manager's report proposes a different session-start allowance for a project, bring the proposal and its evidence to the user: the allowance is the user's decision. When the report says a Start fit notice went unassessed because the request was narrowed, read-only or urgent, deciding whether to ask for the assessment is yours.
 
+### Maintenance upkeep
+
+State-manager manages state between requests: after your request it may also close finished to-dos, note waiting ones, tag limits or tidy what it noticed. Its report names each change to what an entry claims in one line and counts the routine ones. Read those lines — they are how you catch its mistakes — and ask it to reverse any change you judge wrong. When you need more, ask it, read its session, or check the entry's history in SAMS. Answer the questions it raises; it asks only where it lacks facts, direction or authority. If you are a subagent, pass them to your caller. Say when a request is urgent or should do only its own work. A dedicated session or whole-project pass it proposes needs your commission. If you find an upkeep change lost something it did not report, have it add a hold line to project status ("Maintenance upkeep on hold: …") and post it on ISC; upkeep stops in that project until the line's owner removes it.
+
 ### High-Stakes Profiles
 
 **`working_model`**: The core synthesis product. Structural protocol and content expectations follow.
@@ -205,7 +209,7 @@ Use when Principal has comprehensive session context and can establish a baselin
    - Methodology observations specific to the orchestration approach used
    - Retrieval utility ratings for SAMS entries consumed during the session
    - Insights that emerged from the process but weren't in the A2A return
-4. **State-manager → maintenance pass**: Review all entries for consistency, supersession, metadata quality.
+4. **Upkeep**: state-manager handles maintenance upkeep itself after its requests (Maintenance upkeep, above). Answer what it raises; a review of every entry is not an end-of-session step.
 
 **Why Principal-first**: Subagents evaluate their contributions against what Principal already captured. This prevents duplication at source (~60% of proposed subagent entries are deduplicated by this ordering). Subagents produce fewer, higher-quality entries because they target gaps rather than covering ground Principal already holds.
 
