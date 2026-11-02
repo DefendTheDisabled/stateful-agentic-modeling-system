@@ -8,7 +8,8 @@ import { installProvenanceTriggers, missingProvenanceTriggers, provenanceTrigger
   INDEX_TABLES_RECREATED_KEY, VECTOR_PROVENANCE_MIGRATION_VERSION } from '../core/schema.js';
 import { clearVectorFamilyProvenance, VECTOR_SOURCES } from '../embedding/vector-family.js';
 import { installCoverageLogTriggers } from '../embedding/vector-coverage.js';
-import { vectorProvenanceAvailable } from '../embedding/vector-space.js';
+import { canStoreInto, vectorProvenanceAvailable } from '../embedding/vector-space.js';
+import { embedPendingChunks } from '../session/session-embeddings.js';
 import { samsDebug } from '../core/debug.js';
 import { tryAcquireSingleFlight } from '../core/single-flight-registry.js';
 import { GpuRecoveryPump, getEmbeddingAvailability, onEmbeddingAvailabilityChange, type GpuRecoveryPumpOptions } from '../core/embedding-health.js';
@@ -16,7 +17,7 @@ import { loadGpuRecoverySnapshot } from '../embedding/broker/failure-record.js';
 import { auditVectorCurrency, runVectorCurrencyJob } from './vector-currency.js';
 import { backfillStateEntryEmbeddings, reconcileStateEntryEmbeddingStatus } from './state-entry-backfill.js';
 import { createEmbeddingDrainResumer, RESUME_NO_PROGRESS_LIMIT, type EmbeddingDrainResult } from './embedding-drains.js';
-import { defaultSpaceProviderResolver, drainSpaceFamilies, spaceFamilyWork, type SpaceProviderResolver } from './space-migration.js';
+import { createFamilyWorkTracker, defaultSpaceProviderResolver, drainSpaceFamilies, type SpaceProviderResolver } from './space-migration.js';
 import { clearRebuiltSpaceFamilies, createSpaceSwitchSupervisor, sweepPieceSets, type SpaceSwitchEnvironment } from './space-switch.js';
 import { spaceFamilySetForTable, VECTOR_CONSUMERS } from '../embedding/space-families.js';
 import { bindEmbeddingRecovery, embeddingDrainWork, emptyEmbeddingWork, readParkedEmbeddingWork,
@@ -115,7 +116,35 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
   const resolver = options.spaceResolver ?? defaultSpaceProviderResolver(provider);
   const switcher = options.spaceSwitch && options.vecAvailable ? createSpaceSwitchSupervisor(db, options.spaceSwitch, resolver) : null;
   const advanceSwitch = async () => { if (switcher && live()) { try { await switcher.advance(signal); } catch (error) { logError(error); } } };
-  const familyWork = () => live() && options.vecAvailable ? spaceFamilyWork(db, resolver) : 0;
+  // CP-086 owner C8, F1: a nudge-triggered run counts and drains only rows changed since the last full count; any other
+  // trigger, a runtime that has not counted fully yet, or a mark that no longer holds makes the run count and sweep
+  // fully, and a run that counted fully stays full. A full request that coalesces into a run after its last count is
+  // owed to a follow-up run (requests counts them; served is the count a full count began at).
+  const tracker = createFamilyWorkTracker(db, resolver);
+  let requests = 1, served = 0, fullRun = false, counted = false;
+  const familyWork = () => {
+    if (!live() || !options.vecAvailable) return 0;
+    counted = true;
+    if (!fullRun && served === requests) { const n = tracker.incremental(); if (n !== null) return n; }
+    fullRun = true; served = requests;
+    return tracker.full();
+  };
+  /** The rows a nudge-triggered pass drains for `consumer` (undefined: a full run sweeps). */
+  const familyRows = (consumer: (typeof VECTOR_CONSUMERS)[number], roles: readonly ('active' | 'target' | 'retained')[]) =>
+    fullRun ? undefined : tracker.rows(consumer, roles);
+  // C8 F1 terms 1-2: on a nudge, nomic's work is the pending rows the tracker found in the log (state entries a switched
+  // write re-queued, a message's session rows), counted by primary key with embeddingDrainWork's predicates and gates,
+  // not by embeddingDrainWork's whole-table counts. They drain through the existing forms: the state backfill (its
+  // pending claim; there is no by-id state form) and embedPendingChunks by row id (the legacy real-time session form).
+  const nomicNudge = (consumer: 'state' | 'sessions'): readonly number[] => {
+    const rows = tracker.nomic()?.[consumer] ?? [];
+    if (!rows.length || !provider || !live() || !options.vecAvailable) return [];
+    return canStoreInto(db, consumer === 'state' ? 'vec_state_entries' : 'vec_session_messages', provider.embeddingMode ?? 'gpu').allowed ? rows : [];
+  };
+  const eligibleWork = () => {
+    const families = familyWork(); // decides the run's mode first
+    return (fullRun ? work().total : nomicNudge('state').length + nomicNudge('sessions').length) + families;
+  };
   const available = () => getEmbeddingAvailability().available;
   const logError = (error: unknown) => samsDebug.warn('embedding-recovery', 'Embedding continuation deferred', {
     error: error instanceof Error ? error.message : String(error),
@@ -161,17 +190,19 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
     return result.refreshed + result.checkedCohorts;
   }
   const resumer = createEmbeddingDrainResumer({
-    signal, available, eligibleWork: () => work().total + familyWork(),
-    state: states,
+    signal, available, eligibleWork,
+    state: async () => fullRun || nomicNudge('state').length ? await states() : 0,
     // CP-stm-108: the non-nomic families searches read (active, retained) catch up after nomic's drains and before any
     // target fills. A consumer's error is logged and the next consumer still runs.
     families: async () => {
       if (!live() || !provider || !options.vecAvailable) return 0;
       let embedded = 0, resolved = 0;
       for (const consumer of VECTOR_CONSUMERS) {
+        const rowIds = familyRows(consumer, ['active', 'retained']);
+        if (rowIds && !rowIds.length) continue;
         try {
           const out = await drainSpaceFamilies(db, provider, { owner: options.owner, signal, resolver, consumers: [consumer],
-            roles: ['active', 'retained'] });
+            roles: ['active', 'retained'], ...(rowIds ? { rowIds } : {}) });
           embedded += out.embedded; resolved += out.refused;
         } catch (error) { if (live()) logError(error); }
         if (!live()) break;
@@ -187,10 +218,13 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
       const budget = options.targetCallsPerPass ?? TARGET_FILL_CALLS_PER_PASS;
       let embedded = 0, resolved = 0, calls = 0;
       for (const consumer of VECTOR_CONSUMERS) {
+        const rowIds = familyRows(consumer, ['target']);
         try {
-          const out = await drainSpaceFamilies(db, provider, { owner: options.owner, signal, resolver, consumers: [consumer],
-            roles: ['target'], maxCalls: budget - calls });
-          embedded += out.embedded; resolved += out.refused; calls += out.calls;
+          if (!rowIds || rowIds.length) {
+            const out = await drainSpaceFamilies(db, provider, { owner: options.owner, signal, resolver, consumers: [consumer],
+              roles: ['target'], maxCalls: budget - calls, ...(rowIds ? { rowIds } : {}) });
+            embedded += out.embedded; resolved += out.refused; calls += out.calls;
+          }
         } catch (error) { if (live()) logError(error); }
         if (!live()) break;
         await advanceSwitch();
@@ -198,9 +232,18 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
       }
       return { embedded, resolved };
     },
-    files: async () => live() ? await (options.watcher()?.resumePendingEmbeddings() ?? Promise.resolve(0)) : 0,
-    sessions: async () => live() ? await options.sessionRunner.resumePending() : 0,
-    job, yieldTurn, onError: logError,
+    // C8 F1 term 2: a nudge pass skips nomic's files step and the currency job. A session message or state write
+    // creates no nomic file work and no currency-job work; the file watcher's pump, open, recovery and maintenance
+    // still run both steps fully (any non-nudge trigger, and any run a full count upgraded).
+    files: async () => live() && fullRun ? await (options.watcher()?.resumePendingEmbeddings() ?? Promise.resolve(0)) : 0,
+    sessions: async () => {
+      if (!live()) return 0;
+      if (fullRun) return await options.sessionRunner.resumePending();
+      const rowIds = nomicNudge('sessions');
+      return rowIds.length && provider ? await embedPendingChunks(db, provider, rowIds.length, undefined, { rowIds: [...rowIds] }) : 0;
+    },
+    job: async () => fullRun ? await job() : 0,
+    yieldTurn, onError: logError,
     onRevisit: () => { if (live()) { parked = emptyEmbeddingWork(); recordParked(); } },
     onParked: () => { if (live()) { parked = work(); recordParked(); } },
   });
@@ -233,9 +276,11 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
       }, 200);
       timer.unref?.();
     },
-    resume(_trigger: EmbeddingResumeTrigger = 'maintenance') {
+    resume(trigger: EmbeddingResumeTrigger = 'maintenance') {
       if (!live()) return Promise.resolve(emptyResult(true));
+      if (trigger !== 'nudge') requests++;
       if (running) return running;
+      fullRun = false; counted = false;
       const active = Promise.resolve().then(async () => {
         if (!live()) return emptyResult(true);
         // Existing process registry, one additional work kind. No cross-process job lease.
@@ -264,8 +309,8 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
           if (!live()) return { ...result, interrupted: true };
           await advanceSwitch(); // a target whose coverage completed is checked and committed
           if (!live()) return { ...result, interrupted: true };
-          // An empty fresh project still owes the one-time audit/completion, without model load.
-          if (result.passes === 0 && provider && options.vecAvailable) await job();
+          // An empty fresh project still owes the one-time audit/completion, without model load (full runs only, term 2).
+          if (result.passes === 0 && fullRun && provider && options.vecAvailable) await job();
           if (!live()) return { ...result, interrupted: true };
           return result;
         } finally { lease.release(); }
@@ -275,6 +320,12 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
       }).finally(() => {
         if (running === active) running = null;
         refreshPump();
+        // A full request that arrived after this run's last count: run again (only a run that reached its counts, so a
+        // run that could not take the lease or failed earlier does not loop; the next resume of any kind serves it).
+        if (counted && served < requests && live()) {
+          const follow = setTimeout(() => { if (live()) void runtime.resume('maintenance').catch(logError); }, 0);
+          (follow as { unref?: () => void }).unref?.();
+        }
       });
       running = active;
       return active;

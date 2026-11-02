@@ -8,7 +8,9 @@ import type { EmbeddingDrainResult } from './embedding-drains.js';
 
 export const EMBEDDING_DRAINS_PARKED_KEY = 'embedding_drains_parked';
 const ACTIVE_TYPES = ENTRY_TYPES.map(type => `'${type}'`).join(',');
-export type EmbeddingResumeTrigger = 'startup' | 'maintenance' | 'recovery' | 'due';
+/** 'nudge': an inline producer's catch-up after a switched session message or state write (nudgeDrains). It counts and
+ * drains only rows changed since the last full count (CP-086 owner C8, F1); every other trigger counts and sweeps fully. */
+export type EmbeddingResumeTrigger = 'startup' | 'maintenance' | 'recovery' | 'due' | 'nudge';
 export interface EmbeddingWorkCounts { entries: number; files: number; sessions: number; job: number; total: number }
 export const emptyEmbeddingWork = (): EmbeddingWorkCounts => ({ entries: 0, files: 0, sessions: 0, job: 0, total: 0 });
 

@@ -70,8 +70,9 @@ export function storeStateInline(db: Database, route: InlineRoute, input: StateI
 }
 
 /** After the caller's commit (a macrotask later), let the bound recovery runtime catch up the other maintained families
- * and the entry's piece set. Coalesces with a running pass; no runtime bound (tests, read-only): nothing. */
+ * and the entry's piece set. Coalesces with a running pass; no runtime bound (tests, read-only): nothing. A nudge counts
+ * and drains only rows changed since the runtime's last full count, never whole families (CP-086 owner C8, F1). */
 export function nudgeDrains(db: Database): void {
-  const timer = setTimeout(() => { void resumeEmbeddingDrains(db, 'maintenance')?.catch(() => { /* the runtime logs */ }); }, 0);
+  const timer = setTimeout(() => { void resumeEmbeddingDrains(db, 'nudge')?.catch(() => { /* the runtime logs */ }); }, 0);
   (timer as { unref?: () => void }).unref?.();
 }
