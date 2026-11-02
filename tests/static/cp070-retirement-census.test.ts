@@ -728,7 +728,8 @@ const CP084_ACTIVE_CURRENT_PREDICATES: Readonly<Record<string, readonly SourcePr
     },
     {
       name: 'curation is the shared helper report',
-      pattern: /curation: await getMaintenanceCandidates\(db\)/u,
+      // CP-stm-119 C3: the call also passes the resolved maintenance_notice switch.
+      pattern: /curation: await getMaintenanceCandidates\(db[,)]/u,
     },
     {
       name: 'session-number count is current active-type and counts rows across all three coordinates',
@@ -843,7 +844,7 @@ const CP084_PREDICATE_MUTANTS: readonly PredicateMutant[] = [
   {
     path: 'src/read/status.ts',
     target: 'curation is the shared helper report',
-    from: 'curation: await getMaintenanceCandidates(db)',
+    from: 'curation: await getMaintenanceCandidates(db,',
     to: 'curation: {}',
   },
   {
