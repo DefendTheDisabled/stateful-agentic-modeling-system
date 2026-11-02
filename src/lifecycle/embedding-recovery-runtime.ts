@@ -10,6 +10,7 @@ import { clearVectorFamilyProvenance, VECTOR_SOURCES } from '../embedding/vector
 import { installCoverageLogTriggers } from '../embedding/vector-coverage.js';
 import { canStoreInto, vectorProvenanceAvailable } from '../embedding/vector-space.js';
 import { embedPendingChunks } from '../session/session-embeddings.js';
+import { createSliceController } from '../session/background-slice.js';
 import { samsDebug } from '../core/debug.js';
 import { tryAcquireSingleFlight } from '../core/single-flight-registry.js';
 import { GpuRecoveryPump, getEmbeddingAvailability, onEmbeddingAvailabilityChange, type GpuRecoveryPumpOptions } from '../core/embedding-health.js';
@@ -115,13 +116,19 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
   // record and its recovery pump keep counting nomic's own work.
   const resolver = options.spaceResolver ?? defaultSpaceProviderResolver(provider);
   const switcher = options.spaceSwitch && options.vecAvailable ? createSpaceSwitchSupervisor(db, options.spaceSwitch, resolver) : null;
-  const advanceSwitch = async () => { if (switcher && live()) { try { await switcher.advance(signal); } catch (error) { logError(error); } } };
+  // A nudge-only run's advance (GPT audit F4): a target still filling or deferred, or an active family still catching up,
+  // is recounted only once that could have changed (the supervisor's PendingSince), not on every message. A run whose
+  // count turned full (signature changed, a family serving again) advances as a full run.
+  const advanceSwitch = async () => { if (switcher && live()) {
+    try { await switcher.advance(signal, { nudge: runTrigger === 'nudge' && !fullRun && served === requests }); } catch (error) { logError(error); }
+  } };
   // CP-086 owner C8, F1: a nudge-triggered run counts and drains only rows changed since the last full count; any other
   // trigger, a runtime that has not counted fully yet, or a mark that no longer holds makes the run count and sweep
   // fully, and a run that counted fully stays full. A full request that coalesces into a run after its last count is
   // owed to a follow-up run (requests counts them; served is the count a full count began at).
   const tracker = createFamilyWorkTracker(db, resolver);
   let requests = 1, served = 0, fullRun = false, counted = false;
+  let runTrigger: EmbeddingResumeTrigger = 'startup';
   const familyWork = () => {
     if (!live() || !options.vecAvailable) return 0;
     counted = true;
@@ -233,14 +240,18 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
       return { embedded, resolved };
     },
     // C8 F1 term 2: a nudge pass skips nomic's files step and the currency job. A session message or state write
-    // creates no nomic file work and no currency-job work; the file watcher's pump, open, recovery and maintenance
-    // still run both steps fully (any non-nudge trigger, and any run a full count upgraded).
+    // creates no nomic file work. Its new vectors create no currency-job work; a replaced message can re-arm a parked
+    // legacy cohort, the fifth accepted gap in space-migration.ts's nudge section. The file watcher's pump, open,
+    // recovery and maintenance still run both steps fully (any non-nudge trigger, and any run a full count upgraded).
     files: async () => live() && fullRun ? await (options.watcher()?.resumePendingEmbeddings() ?? Promise.resolve(0)) : 0,
     sessions: async () => {
       if (!live()) return 0;
       if (fullRun) return await options.sessionRunner.resumePending();
       const rowIds = nomicNudge('sessions');
-      return rowIds.length && provider ? await embedPendingChunks(db, provider, rowIds.length, undefined, { rowIds: [...rowIds] }) : 0;
+      // The runtime's cancellation, as the runner's drain carries it: the slice controller stops the drain after a mutex
+      // wait and after inference, and the gate before each pass, so a disposal during either reaches no database.
+      return rowIds.length && provider ? await embedPendingChunks(db, provider, rowIds.length, createSliceController({ signal }),
+        { rowIds: [...rowIds], eligible: live }) : 0;
     },
     job: async () => fullRun ? await job() : 0,
     yieldTurn, onError: logError,
@@ -280,7 +291,7 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
       if (!live()) return Promise.resolve(emptyResult(true));
       if (trigger !== 'nudge') requests++;
       if (running) return running;
-      fullRun = false; counted = false;
+      fullRun = false; counted = false; runTrigger = trigger;
       const active = Promise.resolve().then(async () => {
         if (!live()) return emptyResult(true);
         // Existing process registry, one additional work kind. No cross-process job lease.

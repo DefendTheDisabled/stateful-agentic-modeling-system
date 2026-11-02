@@ -45,7 +45,7 @@ import {
   eligibleRowidsSql, FAMILY_REBUILD_SEEN_KEY, familyRebuildPending, getEligibleVectors, labelFor, tableActiveSpace,
 } from '../embedding/vector-space.js';
 import { fileSourceState } from '../files/source-state.js';
-import type { SpaceProviderResolver } from './space-migration.js';
+import { FAMILY_CLAIM_EXPIRY_MS, type SpaceProviderResolver } from './space-migration.js';
 
 export const RETENTION_BACKSTOP_DAYS = 90;
 export const CHECK_UNEMBEDDABLE_MAX = 10;
@@ -534,28 +534,66 @@ export function commitSwitch(db: Database, consumer: VectorConsumer, checked: { 
 
 export interface SpaceSwitchSupervisor {
   /** Reconcile every consumer, clear finished catch-up notes, then check and commit any target whose coverage is
-   * complete. Re-runs a failed check only on a generation change or once per open. */
-  advance(signal?: AbortSignal): Promise<{ switched: VectorConsumer[]; checks: Partial<Record<VectorConsumer, CheckOutcome>> }>;
+   * complete. Re-runs a failed check only on a generation change or once per open. `nudge`: the advance of a
+   * nudge-only recovery run, which recounts a family last found pending, or a target last deferred, only once that could
+   * have changed (pendingDueAt; PendingSince). */
+  advance(signal?: AbortSignal, options?: { nudge?: boolean }): Promise<{ switched: VectorConsumer[]; checks: Partial<Record<VectorConsumer, CheckOutcome>> }>;
+}
+/** A family last found pending (filling, catching up) or a target last deferred, at a generation. A deferred target's
+ * ways out (C8 F1 audit follow-up) reach a nudge-only advance as follows: the realm serving again and a file-source
+ * receipt change make the recovery run count fully (the tracker's served map and population signature), so its later
+ * advance is not nudge-only; readiness the manifest decides without a receipt change (the exception bound, the repair
+ * count) is read again here (`files`: one small read of the file manifest, not the family). */
+interface PendingSince { readonly generation: number; readonly dueAt: number; readonly files: boolean }
+/** CP-086 owner C8, F1 (GPT audit F4). When a whole-population count last found a family pending (a target filling, an
+ * active family catching up), the earliest time a nudge-only run could change that: a waiting retry or a claim in its work
+ * rows falling due, which the nudge's drain then takes. Infinity when nothing waits: the pending rows drain only in a full
+ * run, or in another window's, which checks and commits itself. Rows a nudge adds and drains are new work, not the rows
+ * the count found. Reads the family's work rows, not its population. */
+function pendingDueAt(db: Database, family: ConsumerFamily): number {
+  if (!family.set) return Infinity; // nomic's legacy family: its pending rows drain in full runs
+  const at = db.query<{ at: number | null }, [number, string, string]>(`SELECT min(CASE state WHEN 'waiting' THEN coalesce(retry_after,0)
+    ELSE coalesce(claimed_at,0) + ? END) AS at FROM vector_family_work WHERE vec_table IN (?,?) AND state IN ('waiting','claimed')`)
+    .get(FAMILY_CLAIM_EXPIRY_MS, family.set.lead, family.set.pieces ?? family.set.lead)?.at;
+  return at ?? Infinity;
 }
 export function createSpaceSwitchSupervisor(db: Database, env: SpaceSwitchEnvironment, resolver: SpaceProviderResolver): SpaceSwitchSupervisor {
   const checkedThisOpen = new Set<VectorConsumer>();
+  /** consumer:target / consumer:catch-up → the generation a count found it pending or deferred at, and its pendingDueAt. */
+  const pendingSince = new Map<string, PendingSince>();
   return {
-    async advance(signal) {
+    async advance(signal, options = {}) {
       const switched: VectorConsumer[] = [];
       const checks: Partial<Record<VectorConsumer, CheckOutcome>> = {};
       if (!vectorConsumersAvailable(db)) return { switched, checks };
       reconcileVectorConsumers(db, env);
+      // A nudge-only advance skips the recount while nothing it could change is due; a full or fill run's advance, a
+      // generation change, a due retry or claim and (deferred for the file source) readiness recount. The commit's own
+      // recount under BEGIN IMMEDIATE is unchanged.
+      const quiet = (key: string, generation: number) => {
+        const known = pendingSince.get(key);
+        if (!options.nudge || !known || known.generation !== generation || (env.now?.().getTime() ?? Date.now()) >= known.dueAt) return false;
+        return !known.files || !fileSourceReadyAt(db).ready;
+      };
+      const settle = (key: string, generation: number, pendingFamily: ConsumerFamily | null, files = false) => {
+        if (pendingFamily) pendingSince.set(key, { generation, dueAt: pendingDueAt(db, pendingFamily), files });
+        else pendingSince.delete(key);
+      };
       for (const consumer of VECTOR_CONSUMERS) {
         if (signal?.aborted) break;
         try {
-          clearFinishedCatchUp(db, consumer);
+          clearFinishedCatchUp(db, consumer, quiet, settle);
           const row = readVectorConsumer(db, consumer);
           if (!row?.target_table || row.parked_at) continue;
           const repeat = row.check_generation === row.generation && row.check_result?.startsWith('fail:') && checkedThisOpen.has(consumer);
           if (repeat) continue;
+          if (quiet(`${consumer}:target`, row.generation)) continue;
           const outcome = await checkTarget(db, consumer, resolver, { signal });
           if (!outcome) continue;
           checks[consumer] = outcome;
+          const waits = outcome.result === 'filling' || outcome.result === 'deferred';
+          settle(`${consumer}:target`, row.generation, waits ? consumerFamilies(db, consumer, row).find(f => f.role === 'target') ?? null : null,
+            outcome.result === 'deferred' && outcome.reason.startsWith('file_source_'));
           if (outcome.result === 'filling') continue;
           checkedThisOpen.add(consumer);
           recordCheck(db, consumer, outcome.result === 'pass' ? outcome.generation : row.generation, outcome,
@@ -570,12 +608,17 @@ export function createSpaceSwitchSupervisor(db: Database, env: SpaceSwitchEnviro
   };
 }
 
-/** catching_up_since clears when the active family has nothing pending (computed only while the note is set). */
-function clearFinishedCatchUp(db: Database, consumer: VectorConsumer): void {
+/** catching_up_since clears when the active family has nothing pending (computed only while the note is set, and on a
+ * nudge-only advance only once its pending work could have changed: the supervisor's quiet/settle). */
+function clearFinishedCatchUp(db: Database, consumer: VectorConsumer, quiet: (key: string, generation: number) => boolean,
+  settle: (key: string, generation: number, pendingFamily: ConsumerFamily | null) => void): void {
   const row = readVectorConsumer(db, consumer);
   if (!row?.catching_up_since) return;
+  const key = `${consumer}:catch-up`;
+  if (quiet(key, row.generation)) return;
   const active = consumerFamilies(db, consumer, row).find(f => f.role === 'active')!;
-  if (readSnapshot(db, () => familyCounts(db, consumer, active)).pending > 0) return;
+  if (readSnapshot(db, () => familyCounts(db, consumer, active)).pending > 0) { settle(key, row.generation, active); return; }
+  settle(key, row.generation, null);
   db.query('UPDATE vector_consumers SET catching_up_since=NULL WHERE consumer=? AND generation=? AND catching_up_since IS NOT NULL')
     .run(consumer, row.generation);
 }

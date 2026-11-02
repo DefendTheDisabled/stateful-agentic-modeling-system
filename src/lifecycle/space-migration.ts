@@ -133,24 +133,43 @@ export function spaceFamilyWork(db: Database, resolver: SpaceProviderResolver): 
 // re-queued; provenance stored or removed, including a text change's and a pending re-queue's removal; the state set's
 // text changes and piece sets). Rows found still needing work stay tracked until they are current; due retries and
 // expired claims come from vector_family_work. Population changes the log does not record (DDL such as a family created
-// or dropped or a source table rebuilt, a consumer's roles, the file source's readiness or scope) change the signature
-// read with the mark, and a lost mark (pruned or replaced log), too many changes or a family that has started serving
-// again make the caller count fully. Full counts and sweeps stay at open, maintenance, recovery and the due pump.
+// or dropped or a source table rebuilt, a consumer's roles, the file source's receipt: state, layout, scope) change the
+// signature read with the mark, and a lost mark (pruned or replaced log), too many changes or a family that has started
+// serving again make the caller count fully. File-source readiness the manifest decides alone (its exception bound or
+// repair count, no receipt change) is not in the signature: a full count that found the source not ready makes the next
+// count full once it is ready again, and file rows that change while it is not ready stay tracked. Full counts and
+// sweeps stay at open, maintenance, recovery and the due pump.
 // The log is only read here: nothing prunes, rewrites or adds to it.
 //
 // The same read gives nomic's pending rows for the nudge (C8 F1 terms 1-2): the retained nomic families of the
 // producers that nudge (state, sessions), from the rows logged under their legacy ids (source inserts and every
 // embedding_status change, so a re-queue or a released claim is logged again) and still-pending rows of earlier nudges.
 //
-// Accepted gaps (C8 F1 term 3). Each changes what a family needs without any log entry, so it waits for the next full
-// count: a later window's open, maintenance, a nomic recovery or due-pump run, or a full session-index run that admits:
+// Accepted gaps (C8 F1 term 3; the fifth after the GPT audit). The first four change what a family needs without any log
+// entry, the fifth is work for nomic's currency job, which nudge passes skip; each waits for the next full run: a later
+// window's open, maintenance, a nomic recovery or due-pump run, or a full session-index run that admits:
 // - a state entry whose type changes into an active type (type changes are not logged);
 // - a claim another window releases without an attempt (the fresh work row is deleted; the source row is unchanged);
 // - a withheld session certified by a real-time message: its older rows join the family (a catalog change only; the
 //   message's own rows are logged, and a full session-index run that admits requests a full resume itself);
 // - an 8B-unembeddable session row whose text changes while its nomic status is already pending (the content trigger
 //   deletes the work row, there is no provenance to delete and the status does not change); a real-time change of the
-//   message's own rows is covered by its own-row drain.
+//   message's own rows is covered by its own-row drain;
+// - currency-job work a replaced message re-arms (GPT audit F3): deleting a member of a legacy nomic cohort parked as
+//   veto_not_evaluable changes the cohort's membership, so the job would recheck it. The log entry carries no space or
+//   basis and the provenance row that did is gone, so a nudge cannot tell that removal from any other without the cohort
+//   scan the checkpoint's membership hash needs. Nudge passes skip the job, as an unswitched project's real-time path
+//   always has (it never resumes the job per message); the cohort stays withheld until a full run rechecks it. With
+//   sessions switched it is the retained (rollback) family, not the one searches read.
+
+/** `read` in one read snapshot: a savepoint opens a deferred read transaction, and a WAL reader keeps the snapshot of its
+ * first read until it ends. Inside a caller's transaction, that transaction's. */
+function readSnapshot(db: Database, read: () => void): void {
+  if (db.inTransaction) { read(); return; }
+  db.exec('SAVEPOINT nudge_full_count');
+  try { read(); db.exec('RELEASE nudge_full_count'); }
+  catch (error) { try { db.exec('ROLLBACK TO nudge_full_count; RELEASE nudge_full_count'); } catch { /* connection failure */ } throw error; }
+}
 
 /** More log entries than this since the mark: count fully (a bulk change; a full count is then the cheaper read). */
 export const NUDGE_LOG_LIMIT = 20_000;
@@ -261,7 +280,8 @@ export interface FamilyWorkTracker {
   nomic(): NomicNudgeRows | undefined;
 }
 export function createFamilyWorkTracker(db: Database, resolver: SpaceProviderResolver, clock: () => number = Date.now): FamilyWorkTracker {
-  let mark: { position: LogPosition; signature: string } | null = null;
+  /** filesReady: the file source's readiness when the full count read the files family (null: no files family). */
+  let mark: { position: LogPosition; signature: string; filesReady: boolean | null } | null = null;
   /** Lead → served at the last count. A family serving again after a look that found it not serving counts fully. */
   const served = new Map<string, boolean>();
   /** Lead → rows that still need work. */
@@ -276,13 +296,25 @@ export function createFamilyWorkTracker(db: Database, resolver: SpaceProviderRes
       mark = null; last = null; nomicRows = null; served.clear(); tracked.clear();
       let total = 0;
       try {
-        mark = { position: logPosition(db), signature: populationSignature(db) };
-        for (const family of maintainedFamilies(db)) {
-          const serving = !!resolver(family.set.space.spaceId).provider;
-          served.set(family.set.lead, serving);
-          if (serving) total += familyPendingCount(db, family);
-        }
-      } catch (error) { warn(error); }
+        // One read snapshot for the mark and the count (GPT re-audit R1): the readiness saved is the readiness the files
+        // count's gate read, though another connection changes the manifest between them. Writes committed after the
+        // snapshot are after the mark's log position, as before. Synchronous reads only; no await inside.
+        readSnapshot(db, () => {
+          const taken = { position: logPosition(db), signature: populationSignature(db), filesReady: null as boolean | null };
+          mark = taken;
+          for (const family of maintainedFamilies(db)) {
+            const serving = !!resolver(family.set.space.spaceId).provider;
+            served.set(family.set.lead, serving);
+            if (family.consumer === 'files' && taken.filesReady === null) taken.filesReady = fileSourceReady(db);
+            if (serving) total += familyPendingCount(db, family);
+          }
+        });
+      } catch (error) {
+        // An incomplete count is no baseline (GPT audit F2): rows it did not count have no log entry after the mark, so a
+        // mark kept here would let later nudges miss them. Without one the next count is full again.
+        mark = null; served.clear();
+        warn(error);
+      }
       return total;
     },
     incremental() {
@@ -290,6 +322,8 @@ export function createFamilyWorkTracker(db: Database, resolver: SpaceProviderRes
       const now = clock();
       try {
         if (populationSignature(db) !== mark.signature) return null;
+        // The full count found the file source not ready and counted no file work; it may be ready without a signature change.
+        if (mark.filesReady === false && fileSourceReady(db)) return null;
         const log = logSince(db, mark.position);
         if (!log) return null;
         const families = maintainedFamilies(db);
@@ -325,9 +359,10 @@ export function createFamilyWorkTracker(db: Database, resolver: SpaceProviderRes
           if (!serving) continue;
           const rows = new Set<number>([...(tracked.get(lead) ?? []), ...(changed.get(lead) ?? []), ...dueRows(db, family.set, now)]);
           if (rows.size > NUDGE_ROW_LIMIT) return null;
-          // Files outside a ready source are not work (familyPendingCount's gate; its readiness changes the signature).
-          // Checked only when there are rows: the check reads the file manifest.
-          if (!rows.size || (family.consumer === 'files' && !fileSourceReady(db))) { counted.push({ family, claimable: [] }); continue; }
+          if (!rows.size) { counted.push({ family, claimable: [] }); continue; }
+          // Files outside a ready source are not work yet (familyPendingCount's gate). Readiness can return without a
+          // signature change, so the rows stay tracked until it does. Checked only when there are rows: it reads the manifest.
+          if (family.consumer === 'files' && !fileSourceReady(db)) { nextTracked.set(lead, rows); counted.push({ family, claimable: [] }); continue; }
           const found = familyRows(db, family, [...rows], now);
           if (found.needed.length) nextTracked.set(lead, new Set(found.needed));
           counted.push({ family, claimable: found.claimable });
