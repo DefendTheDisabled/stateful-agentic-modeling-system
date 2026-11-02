@@ -251,6 +251,8 @@ export interface OwlTuning {
   meaning?: boolean;
   pooled?: { nulls: CallNulls; N: number; exactMode?: 'exact' | 'ordinary' };
   sink?: (out: OwlSinkOut) => void;
+  /** Corpus retention class only (never scoring): 'remote' for a cross-project lease, released after an idle interval. */
+  retention?: 'home' | 'remote';
 }
 /**
  * CP-stm-087 test-only seam: the pre-existing R0-pipeline contract suites (CP-080/081/082/083) pin 'r0f' as the default
@@ -669,7 +671,7 @@ export async function hybridSearch(
       }
       try {
         const p1 = collectOwlPhase1(target, { ...input, max_results: offset + maxResults, offset: 0 },
-          owlX.production ? { ...tuning, owl: owlX } : tuning, federationDb,
+          owlX.production ? { ...tuning, owl: { ...owlX, retention: project.home ? 'home' : 'remote' } } : tuning, federationDb,
           uniform || owlX.production ? undefined : owlX.vectorsFor!(project.result_id));
         for (const row of p1.rows) union.push(row);
         n += p1.n; matches += p1.exactMatches;
@@ -679,7 +681,8 @@ export async function hybridSearch(
     owlExactMode = needle ? (matches > 0 ? 'exact' : 'ordinary') : undefined;
     const pooled = { nulls: owlNulls(union, owlX.params.reference), N: n, ...(owlExactMode ? { exactMode: owlExactMode } : {}) };
     tuningFor = project => ({ ...tuning, owl: { ...owlX, vectorsFor: undefined, vectors: uniform || owlX.production ? undefined : owlX.vectorsFor!(project.result_id),
-      meaning: uniform ? false : owlX.meaning, pooled, sink: (out: OwlSinkOut) => { owlParts.set(project.result_id, out); } } });
+      meaning: uniform ? false : owlX.meaning, pooled, sink: (out: OwlSinkOut) => { owlParts.set(project.result_id, out); },
+      retention: project.home ? 'home' : 'remote' } });
   }
   if (OWL_PROFILE.on) xt = owlLap('x.owl_p1', xt);
   for (const [position, project] of scope.projects.entries()) {
@@ -1438,7 +1441,7 @@ export function collectOwlPhase1(db: Database, input: SearchInput, tuning: Parti
       const applied = stored.map(row => projectedEntry(row, replay));
       const identity = owlProject(db, 'local'), project = identity.name, key = owlDbKey(db);
       const corpus = cacheOk && !replay && owlCorpusUsable(db)
-        ? new OwlCorpusCall(db, key, project, (text, version) => owlModel(key, project, text, version), identity.id) : null;
+        ? new OwlCorpusCall(db, key, project, (text, version) => owlModel(key, project, text, version), identity.id, tuning?.owl?.retention ?? 'home') : null;
       active.corpus = corpus ?? undefined;
       const read = corpus ? corpus.rows(stored, witnesses) : owlTextsFor(db, stored, applied).map(t => ({ ...t,
         contentSha256: createHash('sha256').update(t.text.content, 'utf8').digest('hex'), model: owlModel(key, project, t.text, t.version) }));
@@ -1652,7 +1655,8 @@ async function b2Search(
         const witnesses = vectorsRead?.ok && vectorsRead.spaceId === owl.production!.spaceId && vectorsRead.dims === owl.production!.query!.length ? vectorsRead : undefined;
         const identity = owlProject(db, projectId), project = identity.name, dbKey = owlDbKey(db);
         // CP-114 R2b: outside replay the corpus cache supplies texts, models and the population's frequencies (computation only)
-        const corpus = owlCorpusOk && !replay && owlCorpusUsable(db) ? new OwlCorpusCall(db, dbKey, project, (text, version) => owlModel(dbKey, project, text, version), identity.id) : null;
+        const corpus = owlCorpusOk && !replay && owlCorpusUsable(db)
+          ? new OwlCorpusCall(db, dbKey, project, (text, version) => owlModel(dbKey, project, text, version), identity.id, owl.retention ?? 'home') : null;
         activeCorpus.value = corpus ?? undefined;
         // The page memo was opened once above, with the same token and for every ranker.
         let texts: { text: OwlEntryText; contentSha256?: string }[], models: OwlEntryModel[];

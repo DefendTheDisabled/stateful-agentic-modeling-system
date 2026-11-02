@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { compactOwlModel, OwlTermPool } from '../../src/read/search-owl-model.js';
-import { owlEntryModel, owlIdf, owlQueryTerms, owlScoreCall, type OwlEntryText } from '../../src/read/search-owl.js';
+import { owlEntryModel, owlIdf, owlOccurrence, owlQueryTerms, owlScoreCall, type OwlEntryText } from '../../src/read/search-owl.js';
 import { classifyStateSearch, OWL_PRODUCTION_8B, owlUnitQuery, type StateSearchHomeStatus } from '../../src/read/search-owl-production.js';
 import type { StateSpaceStatus } from '../../src/embedding/state-vectors.js';
 import { evidenceTie } from '../../src/read/search-experiment.js';
@@ -15,24 +15,42 @@ describe('CP114 production compact models', () => {
     { entry_id: 'unit:3', title: 'Many pieces', summary: 'harbour', subject: ':44', section: 'state', tags: null, triggers: null,
       content: Array.from({ length: 3400 }, (_, i) => `Paragraph ${i} calibration_${i % 5} harbour and ledger.\n\n`).join('') },
   ];
-  test('membership and iteration are the same, with integer-backed retained sets', () => {
+  // Memory F2a: iteration yields the same members in ascending term-ID order, not insertion order; no consumer depends on
+  // set order (tests/read/cp114-owl-term-order.test.ts). Membership, size and the stored occurrence masks are exact.
+  test('membership, size and occurrence are the same, with one integer array per retained row', () => {
     const pool = new OwlTermPool();
     for (const text of texts) {
       const plain = owlEntryModel(text, 'unit'), compact = compactOwlModel(plain, pool);
       const a = [plain.header, plain.summarySubject, plain.head, ...plain.pieces, plain.whole];
-      const b = [compact.model.header, compact.model.summarySubject, compact.model.head, ...compact.model.pieces, compact.model.whole];
-      expect(compact.model.spans).toEqual(plain.spans);
+      const b = [compact.header, compact.summarySubject, compact.head, ...compact.pieces, compact.whole];
+      expect(compact.spans).toEqual(plain.spans);
+      expect(compact.width).toBe(plain.whole.size);
       for (let k = 0; k < a.length; k++) {
         expect(b[k]).not.toBeInstanceOf(Set);
-        expect([...b[k]!]).toEqual([...a[k]!]);
+        expect(b[k]!.size).toBe(a[k]!.size);
+        const members = [...b[k]!];
+        expect(new Set(members)).toEqual(new Set(a[k]!));
+        expect(members.map(t => pool.id(t)!)).toEqual(members.map(t => pool.id(t)!).sort((x, y) => x - y));
         for (const term of [...plain.whole, 'absent_confusable']) expect(b[k]!.has(term)).toBe(a[k]!.has(term));
       }
+      for (const term of plain.whole) {
+        const at = compact.find(pool.id(term)!);
+        expect(at).toBeGreaterThanOrEqual(0);
+        expect(compact.data[compact.width + at]).toBe(owlOccurrence(plain, term));
+        expect(owlOccurrence(compact, term)).toBe(owlOccurrence(plain, term));
+      }
     }
-    expect(pool.bytes).toBeGreaterThan(0);
+    expect(texts.map(t => owlEntryModel(t, 'unit').pieces.length).some(n => n > 28)).toBe(true); // explicit piece ranges exercised
+    expect(pool.size).toBeGreaterThan(0);
+  });
+  test('interned terms are flat copies (equal strings; no shared parent needed)', () => {
+    const pool = new OwlTermPool(), parent = `PREFIX ${'x'.repeat(5000)} long_identifier_with_many_parts_${'\ud800'} tail`.toLowerCase();
+    for (const t of parent.split(' ')) expect(pool.term(pool.intern(t))).toBe(t);
+    expect(pool.chars).toBe(parent.split(' ').reduce((n, t) => n + t.length, 0));
   });
   test('frozen scores, ties, exact route and holder selections are bit-identical', () => {
     const pool = new OwlTermPool(), plain = texts.map(t => owlEntryModel(t, 'unit'));
-    const compact = plain.map(m => compactOwlModel(m, pool).model);
+    const compact = plain.map(m => compactOwlModel(m, pool));
     for (const query of ['quillon gantry', 'CP-stm-114', '"quillon gantry"', 'calibration_2 harbour ledger', 'unrelated term']) {
       const terms = owlQueryTerms(query, true);
       const run = (models: typeof plain) => owlScoreCall({ params: OWL_PRODUCTION_8B, query, meaning: true, idf: owlIdf(terms, models),

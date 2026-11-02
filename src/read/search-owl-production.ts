@@ -1,6 +1,7 @@
 /** CP-stm-114 production boundary: frozen profile, request-wide space choice, and raw-vector cosines.
  * Regime order is session 3's ISC 13809, not a tuning policy. CP-108 owns family/query availability.
  * Author: Partner-GPT 2026-10-31T14:39-05:00
+ * Edited by: Partner-Opus 2026-11-01T20:50-06:00 — memory F7: norms memoised without a Map per vector.
  */
 import type { Database } from 'bun:sqlite';
 import type { EmbeddingProvider, MeaningSkipped, SemanticUnavailableInfo, SpaceMetadataUnavailable } from '../types.js';
@@ -157,14 +158,23 @@ export function owlUnitQuery(vector: Float32Array): Float64Array {
   if (!(norm > 0) || !Number.isFinite(norm)) throw new Error('CP114_QUERY_VECTOR_INVALID');
   return Float64Array.from(vector, x => x / norm);
 }
-const NORMS = new WeakMap<Float32Array, Map<number, number>>();
+/**
+ * Memoised vector norms, per stored array: a number for a single vector, else a Float64Array by vector index (-1: not yet
+ * computed; a norm is never negative). The same doubles the earlier per-array Map held, without a Map per vector.
+ */
+const NORMS = new WeakMap<Float32Array, number | Float64Array>();
+function vectorNorm(vector: Float32Array, offset: number, dims: number): number {
+  const compute = () => { let square = 0; for (let j = 0; j < dims; j++) { const x = vector[offset + j]!; square += x * x; } return Math.sqrt(square); };
+  const k = offset / dims, n = vector.length / dims;
+  if (!Number.isInteger(k) || !Number.isInteger(n) || k >= n) return compute(); // not an aligned vector of this width: unmemoised
+  let held = NORMS.get(vector);
+  if (n === 1) { if (typeof held === 'number') return held; const norm = compute(); NORMS.set(vector, norm); return norm; }
+  if (!(held instanceof Float64Array) || held.length !== n) { held = new Float64Array(n).fill(-1); NORMS.set(vector, held); }
+  if (held[k]! >= 0 || Number.isNaN(held[k]!)) return held[k]!;
+  return (held[k] = compute());
+}
 function cosine(vector: Float32Array, offset: number, query: Float64Array): number | null {
-  let norms = NORMS.get(vector); if (!norms) { norms = new Map(); NORMS.set(vector, norms); }
-  let norm = norms.get(offset);
-  if (norm === undefined) {
-    let square = 0; for (let j = 0; j < query.length; j++) { const x = vector[offset + j]!; square += x * x; }
-    norm = Math.sqrt(square); norms.set(offset, norm);
-  }
+  const norm = vectorNorm(vector, offset, query.length);
   if (!(norm > 0) || !Number.isFinite(norm)) return null;
   let sum = 0; for (let j = 0; j < query.length; j++) sum += query[j]! * (vector[offset + j]! / norm);
   return Number.isFinite(sum) ? sum : null;
