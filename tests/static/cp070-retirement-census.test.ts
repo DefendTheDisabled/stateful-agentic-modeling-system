@@ -701,7 +701,8 @@ const CP084_ACTIVE_CURRENT_PREDICATES: Readonly<Record<string, readonly SourcePr
     },
     {
       name: 'supersede child must be an active type',
-      pattern: /children\.all\(row\.id\)\.find\(candidate => isActiveEntryType\(candidate\.type\)\)/u,
+      // CP-stm-114 I1 reads the children through ReplacementReads (reads.children); the active-type filter is unchanged.
+      pattern: /reads\.children\(row\.id\)\.find\(candidate => isActiveEntryType\(candidate\.type\)\)/u,
     },
     {
       name: 'merge edge needs an active-type product that witnesses this row',
@@ -1605,6 +1606,10 @@ describe('CP-070 B-11 executable retirement census', () => {
     // resolves only the opening's `<this project>:<n>` / `<uuid>:<n>` numbers at their canonical address, in this
     // database, and renders only rows the snapshot holds (active types). The cited lane now takes its pattern from the
     // shared ownCitationPattern (case-insensitive name, state-model:1517); its constructed address is unchanged.
+    // Build N+1 final composition adds two more local-only start-index consumers of the same kind: CP-stm-118's
+    // namedOpeningEntries (the opening's `<this project>:<n>` / `<uuid>:<n>` numbers, to show a scoped limit it names in
+    // full) and CP-stm-117's readHopEvidence (own-project citations in a named endpoint's raw content, kept only when the
+    // resolved row is a current start row or its current successor is).
     expect(productionFilesContaining(/\bresolveEntryIds\s*\(/u)).toEqual([
       'src/injection/snapshot-data.ts',
       'src/injection/start-index.ts',
@@ -1620,7 +1625,7 @@ describe('CP-070 B-11 executable retirement census', () => {
     ]));
     expect(counts).toEqual({
       'src/injection/snapshot-data.ts': 1,
-      'src/injection/start-index.ts': 2,
+      'src/injection/start-index.ts': 4,
       'src/read/tools.ts': 4,
     });
     expect(readText(join(SAMS_ROOT, 'src/injection/snapshot-data.ts')))
@@ -1673,8 +1678,10 @@ describe('CP-070 B-11 executable retirement census', () => {
     expect(root).toContain("export { startMCPBridge } from './plugin/mcp-bridge.js';");
     expect(root).not.toMatch(/export\s*\{[^}]*\bcreateMCPTools\b[^}]*\}/u);
 
+    // Build N+1 final composition: CP-stm-114's search-owl.ts names TYPE_BOOSTS in its preference comment (search-only).
     expect(productionFilesContaining(/\bTYPE_BOOSTS\b/u)).toEqual([
       'src/constants.ts',
+      'src/read/search-owl.ts',
       'src/read/search.ts',
     ]);
     const constants = readText(join(SAMS_ROOT, 'src/constants.ts'));
