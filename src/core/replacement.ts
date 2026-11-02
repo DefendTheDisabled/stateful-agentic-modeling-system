@@ -2,7 +2,7 @@
 import type { Database } from 'bun:sqlite';
 import { isActiveEntryType } from '../types.js';
 
-interface ReplacementRow {
+export interface ReplacementRow {
   id: number;
   entry_id: string;
   type: string;
@@ -13,6 +13,27 @@ interface ReplacementRow {
 export interface Replacement {
   immediate: { id: number; entry_id: string; via: 'supersede' | 'merge' } | null;
   current: string | null;
+}
+
+/**
+ * CP-stm-114 I1: the two state_entries reads a replacement walk makes: a row by id, and the rows that supersede a row, newest
+ * first. The default is the original SQL. A caller that can show state_entries unchanged since it last read a row may serve
+ * them from memory (read/search-page-memo.ts). The merge step's lineage read is not part of this seam: it stays a live read.
+ */
+export interface ReplacementReads {
+  lookup(id: number): ReplacementRow | null | undefined;
+  children(id: number): ReplacementRow[];
+}
+
+/** The statements behind ReplacementReads, exported so a memo's miss path runs the identical text. */
+export const REPLACEMENT_LOOKUP_SQL = 'SELECT id, entry_id, type, invalid_at, metadata FROM state_entries WHERE id = ?';
+export const REPLACEMENT_CHILDREN_SQL = 'SELECT id, entry_id, type, invalid_at, metadata FROM state_entries WHERE supersedes_id = ? ORDER BY id DESC';
+
+export function sqlReplacementReads(db: Database): ReplacementReads {
+  // The supplied handle may be a temporary foreign read; close owns these cached statements.
+  const lookup = db.query<ReplacementRow, [number]>(REPLACEMENT_LOOKUP_SQL);
+  const children = db.query<ReplacementRow, [number]>(REPLACEMENT_CHILDREN_SQL);
+  return { lookup: id => lookup.get(id), children: id => children.all(id) };
 }
 
 export function findReplacement(db: Database, rowId: number): Replacement {
@@ -39,16 +60,13 @@ export function findReplacements(
   db: Database, rowIds: readonly number[], options?: {
     shouldStop?: () => boolean;
     onStep?: (row: Readonly<ReplacementRow>, continues: boolean) => void;
+    /** CP-stm-114 I1: where the row and children reads come from (default: the SQL below, read now). */
+    reads?: ReplacementReads;
   },
 ): Map<number, Replacement> {
   const shouldStop = options?.shouldStop;
+  const reads = options?.reads ?? sqlReplacementReads(db);
   // The supplied handle may be a temporary foreign read; close owns these cached statements.
-  const lookup = db.query<ReplacementRow, [number]>(
-    'SELECT id, entry_id, type, invalid_at, metadata FROM state_entries WHERE id = ?',
-  );
-  const children = db.query<ReplacementRow, [number]>(
-    'SELECT id, entry_id, type, invalid_at, metadata FROM state_entries WHERE supersedes_id = ? ORDER BY id DESC',
-  );
   const merges = db.query<ReplacementRow, [number]>(`
     SELECT se.id, se.entry_id, se.type, se.invalid_at, se.metadata
     FROM state_lineage sl JOIN state_entries se ON se.id = sl.synthesized_state_entry_id
@@ -57,7 +75,7 @@ export function findReplacements(
   // Carry the row already read by the indexed replacement query. Re-reading it
   // would add a third lookup to merge steps without establishing a stronger snapshot.
   function next(row: ReplacementRow): { row: ReplacementRow; via: 'supersede' | 'merge' } | null {
-    const child = children.all(row.id).find(candidate => isActiveEntryType(candidate.type));
+    const child = reads.children(row.id).find(candidate => isActiveEntryType(candidate.type));
     if (child) return { row: child, via: 'supersede' };
     for (const candidate of merges.all(row.id)) {
       if (!isActiveEntryType(candidate.type)) continue;
@@ -76,7 +94,7 @@ export function findReplacements(
   for (const rowId of rowIds) {
     if (results.has(rowId)) continue;
     if (shouldStop?.()) return results;
-    const original = lookup.get(rowId);
+    const original = reads.lookup(rowId);
     if (!original || !isActiveEntryType(original.type)) { results.set(rowId, { immediate: null, current: null }); continue; }
     const first = next(original);
     const immediate = first ? { id: first.row.id, entry_id: first.row.entry_id, via: first.via } : null;

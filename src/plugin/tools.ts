@@ -74,8 +74,8 @@ import type {
 } from '../types.js';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
 import { parseMigrationSource } from '../write/migration-source.js';
-import { hybridSearch, searchOffset, type DeliveredEntryState, type EntryPresentationFacts, type SearchCallObservation } from '../read/search.js';
-import { presentSearchPage, type SearchPage } from './search-page.js';
+import { hybridSearch, searchOffset, type DeliveredEntryState, type EntryPresentationFacts, type OwlSinkOut, type SearchCallObservation, type StateSearchPage } from '../read/search.js';
+import { owlRenderingOf, presentSearchPage, type SearchPage } from './search-page.js';
 import {
   READ_FROM_CONTINUE_WITH, READ_HINT_CONTINUE_WITH, READ_HINT_NEXT_OFFSET,
   SUMMARY_USE_SITES,
@@ -89,7 +89,7 @@ import { presentSessionSearch } from './session-search-page.js';
 import { presentFileSearchPage } from './file-search-page.js';
 import {
   recordSearchObservation, recordFetchObservation, recordFileSearchObservation, fileSearchObservationProcessCounters,
-  readObservationWatermark, observationErrorCode, observeNonfatally, type ObservationSite,
+  readObservationWatermark, observationErrorCode, observeNonfatally, owlDeliveryOf, type ObservationSite,
 } from './search-observations.js';
 import { fileSearchRegime } from './file-search-regime.js';
 import { FILE_SEARCH_MAX_RESULTS } from '../constants.js';
@@ -221,9 +221,16 @@ function readProjectMeta(db: Database): { projectId: string; projectUuid: string
 /**
  * CP-stm-087 Appendix A: the model-visible ranking span follows the compiled family (B2c wording only when B2c ships;
  * L1/R0 keep the RRF wording), and the A1 label sentence is always appended to both search descriptions.
+ *
+ * CP-stm-114: the B2c wording states the OWL regime's ranking, which has no preference term (wP = 0), and the two
+ * behaviors that exist only there — holder-lane rows (the presenter's `lane`-keyed rows, outside the ranked list) and the
+ * whole-query literal route (search-owl.ts `owlExactNeedle`: one hyphenated CP identifier or one double-quoted phrase; no match
+ * falls through to the ordinary path). The earlier ranking (`b2c-nomic`, `b2c-words`: whole-entry weighted coverage,
+ * lead-vector similarity and the type / confidence / status preference product) is stated as the conditional
+ * alternative in the original sentence's own words; each claim is scoped to the regime that implements it.
  */
 export const SEARCH_RANKING_DESCRIPTION = SEARCH_RANKING_FAMILY === 'b2c'
-  ? 'word, meaning and declared-trigger matches, ranked by meaning similarity, weighted query-term coverage and entry type, confidence and status.'
+  ? 'word, meaning and declared-trigger matches, ranked by query words found together in one passage and by meaning similarity of the entry\'s opening. With the current embedding model, a long entry that matched in a later passage can follow the ranked rows as an unranked `lane` row, and a query that is only one hyphenated CP identifier or one double-quoted phrase returns only the entries containing it, else is ranked as above. Otherwise the earlier ranking can apply: meaning similarity, weighted query-term coverage and entry type, confidence and status.'
   : 'hybrid FTS5+vector search with RRF fusion ranking.';
 export const SEARCH_LABEL_DESCRIPTION = ' class is current, record (ARCHIVE priority), ruled_out or retired; overlays lists disputed and/or status_inconsistent when superseded status and invalid_at disagree. Labels describe the entry, not its relevance or rank.';
 
@@ -1181,7 +1188,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.sams_search = {
-    description: 'Search and filter state entries. With query: ' + SEARCH_RANKING_DESCRIPTION + ' A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone, including an invalidated entry without include_archived, when the ID resolves unambiguously in this project or in a project the cross-project parameters select and the entry matches the metadata filters; otherwise it is an ordinary search, so confirm the result is the entry you named (its entry_id may use the project\'s UUID). A successful ID lookup returns no entries that cite the ID; to search for them, query the ID with subject or claim terms from the named entry, but those ranked results may be incomplete. project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Every project searched is searched the same way as this one and ranked as it ranks its own entries, and results are merged by score; an entry-ID query for this project still returns that entry. Searches that ask for other projects return sources: each project searched and how, and any that could not be searched or were searched only in part; a successful entry-ID lookup returns without sources. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant entries beyond the top results. Without query: structured metadata filter returning entries by modified_at DESC. Each result carries epistemic_status; an invalidated result also carries invalid_at and, when its current replacement can be determined, superseded_by: the ID of that replacement (absent means none was determined).' + SEARCH_LABEL_DESCRIPTION,
+    description: 'Search and filter state entries. With query: ' + SEARCH_RANKING_DESCRIPTION + ' A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone, including an invalidated entry without include_archived, when the ID resolves unambiguously in this project or in a project the cross-project parameters select and the entry matches the metadata filters; otherwise it is an ordinary search, so confirm the result is the entry you named (its entry_id may use the project\'s UUID). A successful ID lookup returns no entries that cite the ID; to search for them, query the ID with subject or claim terms from the named entry, but those ranked results may be incomplete. project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Query ranking is selected for the whole request, and results are merged by score; an entry-ID query for this project still returns that entry. Searches that ask for other projects return sources: each project searched and how, and any that could not be searched or were searched only in part; a successful entry-ID lookup returns without sources. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant entries beyond the top results. Without query: structured metadata filter returning entries by modified_at DESC. Each result carries epistemic_status; an invalidated result also carries invalid_at and, when its current replacement can be determined, superseded_by: the ID of that replacement (absent means none was determined).' + SEARCH_LABEL_DESCRIPTION,
     args: {
       query: z.string().optional().describe('Search query (natural language or keywords)'),
       type: z.string().optional().describe('Filter by entry type'),
@@ -1210,6 +1217,10 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       const observation: SearchCallObservation = { family: SEARCH_RANKING_FAMILY, route: null, targets: [] };
       let observed: Awaited<ReturnType<typeof hybridSearch>> | null = null;
       let page: SearchPage | null = null;
+      // CP-stm-114: the ranker's delivery container (selected regime, OWL window spans, holder lane) — rendered by the
+      // presenter, recorded by A2; `owlSink` is its OWL part when it describes the rows this call returned.
+      const stateSearchPage: StateSearchPage = {};
+      let owlSink: OwlSinkOut | undefined;
       let text: string;
       let errorCode: string | null = null;
       try {
@@ -1237,16 +1248,22 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           undefined,
           observation,
           presentationFacts,
+          stateSearchPage,
         );
         observed = result;
+        owlSink = stateSearchPage.owl;
         // CP-stm-099 §4.4: the presented page (every row, within the output budget). Mode 3 logs the raw rows it shows.
-        const annotated = withSemanticUnavailable(result, deps.embeddingProvider);
+        // CP-stm-114: `facts` is the whole presentation map (cited currency included); the OWL rendering adds window spans and lane rows.
+        // An OWL call's query result already describes the selected 8B provider. The tool-layer
+        // provider is nomic and must not overwrite a healthy 8B result with nomic's realm outage.
+        const annotated = stateSearchPage.regime?.startsWith('owl') ? result : withSemanticUnavailable(result, deps.embeddingProvider);
         page = presentSearchPage(annotated as typeof result & Record<string, unknown>, {
           query: typeof (args as { query?: unknown }).query === 'string' ? (args as { query: string }).query : '',
           route: observation.route, offset: searchOffset(args as unknown as SearchInput), facts: presentationFacts,
           budget: readOutputBudget(deps.resolvedConfig), fullMax: readFullTextThreshold(deps.resolvedConfig),
           searchRef: `${projectUuid}/${observationId}`,
           noteClauses: rows => ({ ...citedCurrencyNoteClauses(rows), meaning_cue: meaningCue(annotated) }),
+          owl: owlRenderingOf(owlSink, stateSearchPage.laneParents),
         });
         // The map holds local reads only, keyed by entry ID: apply it only to results read from
         // this project (local results carry the search context's project_id; remote ones their
@@ -1260,6 +1277,11 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
             ...(local ? delivery.get(r.entry_id) ?? {} : {}),
           };
         });
+        for (const parent of page.returnedLaneParents ?? []) {
+          const r = parent.row, local = r.project_id === searchContext.project_id;
+          returned.push({ entry_id: r.entry_id, content: r.content, home: local ? 'local' : 'remote',
+            ...(local ? parent.state : {}) });
+        }
         logMode3Retrievals(deps.db, returned, ctx.sessionID, deps.federationDb, undefined, ctx.messageID);  // CP-029.07; CP-stm-078 carrier
         text = formatSearchOutputText(page.value);
       } catch (e: unknown) {
@@ -1274,6 +1296,10 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         totalMatches: observed?.total_matches ?? null, text, errorCode, startedAtMs,
         effectiveOffset: page?.effectiveOffset ?? (observation.route === 'exact_id' ? 0 : searchOffset(args as unknown as SearchInput)),
         presentation: errorCode === null ? page?.facts ?? null : null, observationId,
+        regime: observation.regime ?? null,
+        regimeReason: observation.regime_reason,
+        spaceMetadataUnavailable: observed?.space_metadata_unavailable,
+        owl: page && errorCode === null ? owlDeliveryOf(owlSink, Array.isArray(page.value.results) ? page.value.results : []) : null,
       }));
       return text;
     },

@@ -27,8 +27,8 @@ import { assertActiveEntryType } from '../types.js';
 import { FILE_CATEGORIES } from '../types.js';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
 import { randomUUID } from 'node:crypto';
-import { hybridSearch, searchOffset, type EntryPresentationFacts, type SearchCallObservation } from '../read/search.js';
-import { presentSearchPage, type SearchPage } from './search-page.js';
+import { hybridSearch, searchOffset, type EntryPresentationFacts, type OwlSinkOut, type SearchCallObservation, type StateSearchPage } from '../read/search.js';
+import { owlRenderingOf, presentSearchPage, type SearchPage } from './search-page.js';
 import { presentFileSearchPage } from './file-search-page.js';
 import { FILE_SEARCH_DESCRIPTION, FILE_SEARCH_PATH_PATTERN_DESCRIPTION, FILE_SEARCH_SECTION_HEADING_DESCRIPTION } from './read-output-text.js';
 import { readFullTextThreshold, readOutputBudget } from './read-output.js';
@@ -36,7 +36,7 @@ import { presentSessionSearch } from './session-search-page.js';
 import { SEARCH_RANKING_FAMILY, SESSION_SEARCH_MAX_RESULTS } from '../constants.js';
 import {
   recordSearchObservation, recordFetchObservation, recordFileSearchObservation, fileSearchObservationProcessCounters,
-  readObservationWatermark, observationErrorCode, observeNonfatally, type ObservationSite,
+  readObservationWatermark, observationErrorCode, observeNonfatally, owlDeliveryOf, type ObservationSite,
 } from './search-observations.js';
 import { fileSearchRegime } from './file-search-regime.js';
 import { FILE_SEARCH_MAX_RESULTS } from '../constants.js';
@@ -315,7 +315,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     },
     {
       name: 'sams_search',
-      description: 'Search and filter state entries. When query is provided: ' + SEARCH_RANKING_DESCRIPTION + ' A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone, including an invalidated entry without include_archived, when the ID resolves unambiguously in this project or in a project the cross-project parameters select and the entry matches the metadata filters; otherwise it is an ordinary search, so confirm the result is the entry you named (its entry_id may use the project\'s UUID). A successful ID lookup returns no entries that cite the ID; to search for them, query the ID with subject or claim terms from the named entry, but those ranked results may be incomplete. project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Every project searched is searched the same way as this one and ranked as it ranks its own entries, and results are merged by score; an entry-ID query for this project still returns that entry. Searches that ask for other projects return sources: each project searched and how, and any that could not be searched or were searched only in part; a successful entry-ID lookup returns without sources. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant entries beyond the top results. When query is omitted: structured metadata filter returning entries by modified_at DESC. Supports all metadata filters in both modes. Each result carries epistemic_status; an invalidated result also carries invalid_at and, when its current replacement can be determined, superseded_by: the ID of that replacement (absent means none was determined).' + SEARCH_LABEL_DESCRIPTION,
+      description: 'Search and filter state entries. When query is provided: ' + SEARCH_RANKING_DESCRIPTION + ' A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone, including an invalidated entry without include_archived, when the ID resolves unambiguously in this project or in a project the cross-project parameters select and the entry matches the metadata filters; otherwise it is an ordinary search, so confirm the result is the entry you named (its entry_id may use the project\'s UUID). A successful ID lookup returns no entries that cite the ID; to search for them, query the ID with subject or claim terms from the named entry, but those ranked results may be incomplete. project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Query ranking is selected for the whole request, and results are merged by score; an entry-ID query for this project still returns that entry. Searches that ask for other projects return sources: each project searched and how, and any that could not be searched or were searched only in part; a successful entry-ID lookup returns without sources. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant entries beyond the top results. When query is omitted: structured metadata filter returning entries by modified_at DESC. Supports all metadata filters in both modes. Each result carries epistemic_status; an invalidated result also carries invalid_at and, when its current replacement can be determined, superseded_by: the ID of that replacement (absent means none was determined).' + SEARCH_LABEL_DESCRIPTION,
       inputSchema: {
         type: 'object',
         properties: {
@@ -365,26 +365,33 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         const observation: SearchCallObservation = { family: SEARCH_RANKING_FAMILY, route: null, targets: [] };
         let result: Awaited<ReturnType<typeof hybridSearch>> | null = null;
         let page: SearchPage | null = null;
+        // CP-stm-114: the same delivery container the native tool supplies, so both surfaces present and record one page.
+        const stateSearchPage: StateSearchPage = {};
+        let owlSink: OwlSinkOut | undefined;
         try {
           const facts = new Map<string, EntryPresentationFacts>();
           result = await hybridSearch(db, params as unknown as SearchInput, embeddingProvider, searchContext, vecAvailable, federationDb,
-            resolvedConfig, undefined, undefined, observation, facts);
+            resolvedConfig, undefined, undefined, observation, facts, stateSearchPage);
+          owlSink = stateSearchPage.owl;
           // CP-stm-099 §4.4: presentation is inside the search-error path; the same threshold as native calls.
-          const annotated = withSemanticUnavailable(result, embeddingProvider);
+          // OWL captures the selected 8B provider's call loss; the base provider describes nomic.
+          const annotated = stateSearchPage.regime?.startsWith('owl') ? result : withSemanticUnavailable(result, embeddingProvider);
           page = presentSearchPage(annotated as typeof result & Record<string, unknown>, {
             query: typeof params.query === 'string' ? params.query : '', route: observation.route,
             offset: searchOffset(params as unknown as SearchInput), facts,
             budget: readOutputBudget(resolvedConfig), fullMax: readFullTextThreshold(resolvedConfig),
             searchRef: `${uuidRow?.value ?? projectRow?.value ?? 'local'}/${observationId}`,
             noteClauses: rows => ({ ...citedCurrencyNoteClauses(rows), meaning_cue: meaningCue(annotated) }),
+            owl: owlRenderingOf(owlSink, stateSearchPage.laneParents),
           });
         } catch (error) {
           recordBridgeSearch(error);
           throw error;
         }
         // CP-030.03: Testing Effect for MCP bridge — log Mode 3 retrievals (the rows the page shows)
-        if (page.returnedRows.length && sessionContext?.session_id) {
-          logMode3Retrievals(db, page.returnedRows, sessionContext.session_id, federationDb);
+        if ((page.returnedRows.length || page.returnedLaneParents?.length) && sessionContext?.session_id) {
+          logMode3Retrievals(db, [...page.returnedRows, ...(page.returnedLaneParents ?? []).map(parent => ({ ...parent.row, ...parent.state,
+            home: parent.row.project_id === searchContext.project_id ? 'local' as const : 'remote' as const }))], sessionContext.session_id, federationDb);
         }
         recordBridgeSearch(null);
         return page.value;
@@ -397,6 +404,10 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
             text: () => (error === null && page ? JSON.stringify(page.value) : ''), errorCode: error === null ? null : observationErrorCode(error), startedAtMs,
             effectiveOffset: page?.effectiveOffset ?? (observation.route === 'exact_id' ? 0 : searchOffset(params as unknown as SearchInput)),
             presentation: error === null ? page?.facts ?? null : null, observationId,
+            regime: observation.regime ?? null,
+            regimeReason: observation.regime_reason,
+            spaceMetadataUnavailable: result?.space_metadata_unavailable,
+            owl: error === null && page ? owlDeliveryOf(owlSink, Array.isArray(page.value.results) ? page.value.results : []) : null,
           }));
         }
       },

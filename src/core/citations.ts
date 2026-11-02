@@ -46,13 +46,31 @@ export interface OwnAddressRow {
 }
 
 /**
+ * CP-stm-114 I1: the one state_entries read resolveOwnNumbers makes: the rows physically present among a set of addresses,
+ * by stored entry ID. The default is the original SQL; a caller that can show state_entries unchanged since it last read an
+ * address may serve it from memory (read/search-page-memo.ts).
+ */
+export interface AddressReads {
+  present(addresses: readonly string[]): Map<string, OwnAddressRow>;
+}
+
+/** The statement behind AddressReads, exported so a memo's miss path runs the identical text. */
+export const ADDRESS_PRESENT_SQL = 'SELECT id, entry_id, type, invalid_at, epistemic_status, injection_priority FROM state_entries WHERE entry_id IN (SELECT value FROM json_each(?))';
+
+export function sqlAddressReads(db: Database): AddressReads {
+  return {
+    present: addresses => new Map(db.query<OwnAddressRow, [string]>(ADDRESS_PRESENT_SQL).all(JSON.stringify(addresses)).map(row => [row.entry_id, row])),
+  };
+}
+
+/**
  * Own-project entry numbers resolved in one query exactly as resolveEntryIds resolves each canonical address
  * `<canonical>:<n>`: that stored ID, then each of the project's prefixes in order; the first physically present row
  * decides, and a row of an inactive type is no entry (null), like the resolver's not_found. A number present under no
  * address is null. (A number beyond the safe integers, which the resolver calls malformed after its direct lookup, is
  * looked up only at its canonical address.)
  */
-export function resolveOwnNumbers(db: Database, forms: OwnProjectForms, numbers: readonly string[]): Map<string, OwnAddressRow | null> {
+export function resolveOwnNumbers(db: Database, forms: OwnProjectForms, numbers: readonly string[], reads?: AddressReads): Map<string, OwnAddressRow | null> {
   const order = (number: string): string[] => {
     const direct = `${forms.canonical}:${number}`;
     if (!Number.isSafeInteger(Number(number))) return [direct];
@@ -61,9 +79,7 @@ export function resolveOwnNumbers(db: Database, forms: OwnProjectForms, numbers:
   const result = new Map<string, OwnAddressRow | null>();
   if (!numbers.length || !forms.canonical) { for (const number of numbers) result.set(number, null); return result; }
   const addresses = [...new Set(numbers.flatMap(order))];
-  const present = new Map(db.query<OwnAddressRow, [string]>(
-    'SELECT id, entry_id, type, invalid_at, epistemic_status, injection_priority FROM state_entries WHERE entry_id IN (SELECT value FROM json_each(?))',
-  ).all(JSON.stringify(addresses)).map(row => [row.entry_id, row]));
+  const present = (reads ?? sqlAddressReads(db)).present(addresses);
   for (const number of numbers) {
     const row = order(number).map(address => present.get(address)).find(found => !!found);
     result.set(number, row && isActiveEntryType(row.type) ? row : null);
