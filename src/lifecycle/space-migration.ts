@@ -162,6 +162,15 @@ export function spaceFamilyWork(db: Database, resolver: SpaceProviderResolver): 
 //   always has (it never resumes the job per message); the cohort stays withheld until a full run rechecks it. With
 //   sessions switched it is the retained (rollback) family, not the one searches read.
 
+/** `read` in one read snapshot: a savepoint opens a deferred read transaction, and a WAL reader keeps the snapshot of its
+ * first read until it ends. Inside a caller's transaction, that transaction's. */
+function readSnapshot(db: Database, read: () => void): void {
+  if (db.inTransaction) { read(); return; }
+  db.exec('SAVEPOINT nudge_full_count');
+  try { read(); db.exec('RELEASE nudge_full_count'); }
+  catch (error) { try { db.exec('ROLLBACK TO nudge_full_count; RELEASE nudge_full_count'); } catch { /* connection failure */ } throw error; }
+}
+
 /** More log entries than this since the mark: count fully (a bulk change; a full count is then the cheaper read). */
 export const NUDGE_LOG_LIMIT = 20_000;
 /** More rows than this to examine for one family: count fully. */
@@ -287,14 +296,19 @@ export function createFamilyWorkTracker(db: Database, resolver: SpaceProviderRes
       mark = null; last = null; nomicRows = null; served.clear(); tracked.clear();
       let total = 0;
       try {
-        const taken = { position: logPosition(db), signature: populationSignature(db), filesReady: null as boolean | null };
-        mark = taken;
-        for (const family of maintainedFamilies(db)) {
-          const serving = !!resolver(family.set.space.spaceId).provider;
-          served.set(family.set.lead, serving);
-          if (family.consumer === 'files' && taken.filesReady === null) taken.filesReady = fileSourceReady(db);
-          if (serving) total += familyPendingCount(db, family);
-        }
+        // One read snapshot for the mark and the count (GPT re-audit R1): the readiness saved is the readiness the files
+        // count's gate read, though another connection changes the manifest between them. Writes committed after the
+        // snapshot are after the mark's log position, as before. Synchronous reads only; no await inside.
+        readSnapshot(db, () => {
+          const taken = { position: logPosition(db), signature: populationSignature(db), filesReady: null as boolean | null };
+          mark = taken;
+          for (const family of maintainedFamilies(db)) {
+            const serving = !!resolver(family.set.space.spaceId).provider;
+            served.set(family.set.lead, serving);
+            if (family.consumer === 'files' && taken.filesReady === null) taken.filesReady = fileSourceReady(db);
+            if (serving) total += familyPendingCount(db, family);
+          }
+        });
       } catch (error) {
         // An incomplete count is no baseline (GPT audit F2): rows it did not count have no log entry after the mark, so a
         // mark kept here would let later nudges miss them. Without one the next count is full again.

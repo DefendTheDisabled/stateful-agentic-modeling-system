@@ -15,15 +15,16 @@
  * legacy-cohort query; the by-id claim (json_each) is the confusable negative. Non-nudge triggers keep both steps.
  * Author: Associate-Opus (CP-108 C8 F1, ses_e64abff4affehyTp0fbEKswo0F) 2026-11-02 */
 import { describe, expect, test } from 'bun:test';
-import type { Database } from 'bun:sqlite';
+import { Database } from 'bun:sqlite';
+import { loadExtensions } from '../../src/core/database.js';
 import { join } from 'node:path';
 import { writeFileSync } from 'node:fs';
-import { processFile } from '../../src/files/indexer.js';
+import { backfillFileEmbeddings, processFile } from '../../src/files/indexer.js';
 import { FileScope } from '../../src/files/scope.js';
-import { attachFileProducer } from '../../src/files/source-state.js';
+import { attachFileProducer, fileSourceState, readFileSourceReceipt } from '../../src/files/source-state.js';
 import { DEFAULT_FILE_AUTHORITY_PATTERNS, DEFAULT_FILE_CATEGORY_SUFFIXES } from '../../src/constants.js';
 import { createEmbeddingRecoveryRuntime } from '../../src/lifecycle/embedding-recovery-runtime.js';
-import { drainSpaceFamilies, type SpaceProviderResolver } from '../../src/lifecycle/space-migration.js';
+import { createFamilyWorkTracker, drainSpaceFamilies, spaceFamilyWork, type SpaceProviderResolver } from '../../src/lifecycle/space-migration.js';
 import { nudgeDrains } from '../../src/write/embedding-route.js';
 import { embedPendingChunks } from '../../src/session/session-embeddings.js';
 import { runVectorCurrencyJob, vectorCurrencyJobWork, VECTOR_JOB_CHECKPOINT_PREFIX } from '../../src/lifecycle/vector-currency.js';
@@ -564,5 +565,55 @@ describe('CP-086 owner C8 F1: a nudge examines only changed rows', () => {
       expect(has8b(f.db, lead, b)).toBe(true);
       expect(sqls.filter(wholeFamily)).toEqual([]); // the tracked row, not a full count
     } finally { f.close(); }
+  });
+
+  // GPT re-audit R1 (its reproduction, adopted): a full count and the readiness its mark saves are one assessment. Another
+  // WAL connection makes the file source not ready between the mark's readiness read and the count's gate, then ready
+  // again, with no receipt, log or source-row change (true -> false -> true). The three rows that needed the 8B before the
+  // mark must be either counted (the full run drains them) or behind a saved not-ready, so the next nudge counts fully.
+  test('a full count and its saved readiness are one snapshot: a concurrent not-ready/ready flip hides no file work', async () => {
+    const path = join(createIsolatedTestDir('cp108-nudge-readiness-race'), 'sams.db');
+    const db = migratedDb(path), p = fake8b();
+    arrange(db, 'files', 'active');
+    seedReadyFiles(db, ['pending before the full mark', 'second file', 'third file']);
+    expect(await backfillFileEmbeddings(db, new WriterProvider())).toBe(3); // nomic current; only the 8B needs these rows
+    const keep = db.query<{ id: number }, []>('SELECT min(id) AS id FROM project_file_manifest').get()!.id;
+    const other = new Database(path);
+    expect(loadExtensions(other).vecLoaded).toBe(true);
+    const receipt = JSON.stringify(readFileSourceReceipt(db));
+    const policy = readFileSourceReceipt(db)!.policy_fingerprint;
+    let reads = 0;
+    // After the first manifest aggregate returns, the other connection commits two classified access errors, over the
+    // three-file source's exception bound of one.
+    const hooked = new Proxy(db, { get(target, prop) {
+      const x = Reflect.get(target, prop, target);
+      if (prop !== 'query' && prop !== 'prepare') return typeof x === 'function' ? x.bind(target) : x;
+      return (sql: string, ...rest: unknown[]) => {
+        const stmt = (x as (...a: unknown[]) => object).call(target, sql, ...rest);
+        if (!sql.trimStart().startsWith('WITH m AS (')) return stmt;
+        return new Proxy(stmt, { get(s, q) {
+          const m = Reflect.get(s, q, s);
+          if (q !== 'get') return typeof m === 'function' ? m.bind(s) : m;
+          return (...a: unknown[]) => {
+            const value = (m as (...b: unknown[]) => unknown).apply(s, a);
+            if (++reads === 1) other.query(`UPDATE project_file_manifest SET index_status='error', source_revision=source_revision+1,
+              error_message=json_object('v',1,'policy',?,'kind','access','revision',source_revision+1) WHERE id<>?`).run(policy, keep);
+            return value;
+          };
+        } });
+      };
+    } });
+    const tracker = createFamilyWorkTracker(hooked, resolverFor(p));
+    try {
+      const counted = tracker.full();
+      expect(reads).toBe(2); // the mark's readiness read, then the count's gate; the commit landed between them
+      expect(fileSourceState(db, { verifySpans: false })).toMatchObject({ exception_files: 2, unclassified_errors: 0, exception_bound_ok: false });
+      other.query("UPDATE project_file_manifest SET index_status='indexed', error_message=NULL, source_revision=source_revision+1 WHERE id<>?").run(keep);
+      expect(JSON.stringify(readFileSourceReceipt(db))).toBe(receipt); // no receipt change throughout
+      expect(spaceFamilyWork(db, resolverFor(p))).toBe(3);
+      const next = tracker.incremental();
+      expect(counted === 3 || next === null).toBe(true); // coherent: counted, or the next count is full
+      expect(counted).toBe(3); // one snapshot: the count did not see the other connection's commit
+    } finally { other.close(); db.close(); }
   });
 });
