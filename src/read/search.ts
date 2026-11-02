@@ -2586,7 +2586,7 @@ function passesFilters(entry: EntryRow, input: SearchInput, replay?: SearchRepla
  * trigger_match is a binary presence flag.
  * The triggers column is a JSON array of strings in state_entries.
  */
-function hasTriggerMatch(triggersJson: string | null, query: string): boolean {
+export function hasTriggerMatch(triggersJson: string | null, query: string): boolean {
   if (!triggersJson) return false;
   try {
     const triggers: string[] = JSON.parse(triggersJson);

@@ -21,7 +21,8 @@ import {
   STATE_ENTRY_MISSING_VECTOR_SQL,
 } from './state-entry-backfill.js';
 import { pruneInactiveProjects } from '../core/federation.js';
-import { readSnapshotData, readActiveDays, readCarriedRatings, readCarryUse, carriedRatingWithinLife, subsequentActiveDays, isCurrentStartRow, newestCreated } from '../injection/snapshot-data.js';
+import { readSnapshotData, readActiveDays, readCarriedRatings, readCarryUse, carriedRatingWithinLife, subsequentActiveDays, isCurrentStartRow, newestCreated,
+  limitReach, limitReachTag, triggerPhrases, type SnapshotRow } from '../injection/snapshot-data.js';
 import { ratingCarryEnabled } from '../constants.js';
 import {
   MAINTENANCE_INTERVAL,
@@ -31,6 +32,7 @@ import {
   FRAGMENT_AVG_TOKEN_THRESHOLD,
   OVERSIZED_ENTRY_TOKENS,
   LONG_BY_DESIGN_SECTIONS,
+  LONG_LIMIT_TOKENS,
 } from '../constants.js';
 import type { SamsConfig } from '../plugin/config.js';
 import type { SessionPipelineStatus } from '../plugin/liveness.js';
@@ -541,6 +543,26 @@ export async function getMaintenanceCandidates(db: Database): Promise<CurationRe
         ...(out.mentionsUnobserved ? { mentions_unobserved: true as const } : {}) };
     }
   } catch (error) { carriedUnrenewed = { error: error instanceof Error ? error.message : String(error) }; }
+  // CP-stm-118 §2.3: standing limits by the session start's own current-limit predicate and reach parser.
+  let longLimits: CurationReport['long_limits'];
+  let untaggedLimits: CurationReport['untagged_limits'];
+  let scopedWithoutTriggers: CurationReport['scoped_without_triggers'];
+  try {
+    const statement = db.prepare<{ entry_id: string; title: string | null; estimated_tokens: number | null; tags: string | null;
+      triggers: string | null; invalid_at: string | null; injection_priority: string; epistemic_status: SnapshotRow['epistemic_status'] }, []>(
+      `SELECT entry_id, title, estimated_tokens, tags, triggers, invalid_at, injection_priority, epistemic_status FROM state_entries
+       WHERE type = 'constraint' AND section = 'standing-decisions'`);
+    let rows;
+    try { rows = statement.all().filter(isCurrentStartRow); } finally { statement.finalize(); }
+    const long = rows.filter(row => limitReach(row.tags) === 'full' && (row.estimated_tokens ?? 0) > LONG_LIMIT_TOKENS)
+      .sort((a, b) => (b.estimated_tokens ?? 0) - (a.estimated_tokens ?? 0) || (a.entry_id < b.entry_id ? -1 : a.entry_id > b.entry_id ? 1 : 0));
+    longLimits = { count: long.length, items: long.slice(0, 10).map(row => ({ entry_id: row.entry_id, title: row.title, estimated_tokens: row.estimated_tokens })) };
+    untaggedLimits = rows.filter(row => limitReachTag(row.tags) === null).length;
+    scopedWithoutTriggers = rows.filter(row => limitReach(row.tags) === 'scoped' && triggerPhrases(row.triggers).length === 0).length;
+  } catch (error) {
+    const failed = { error: error instanceof Error ? error.message : String(error) };
+    longLimits = failed; untaggedLimits = failed; scopedWithoutTriggers = failed;
+  }
   return {
     awaiting_summary: report(`SELECT entry_id, title, estimated_tokens FROM state_entries WHERE ${PENDING_SUMMARY_WHERE}`,
       'estimated_tokens DESC, entry_id ASC', [...ENTRY_TYPES]),
@@ -565,6 +587,9 @@ export async function getMaintenanceCandidates(db: Database): Promise<CurationRe
           .all(row.subject_type, row.subject_id).map(member => member.entry_id),
       })),
     carried_unrenewed: carriedUnrenewed,
+    long_limits: longLimits,
+    untagged_limits: untaggedLimits,
+    scoped_without_triggers: scopedWithoutTriggers,
   };
 }
 
