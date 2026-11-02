@@ -23,7 +23,7 @@ import { nudgeDrains } from '../../src/write/embedding-route.js';
 import { embedPendingChunks } from '../../src/session/session-embeddings.js';
 import { runVectorCurrencyJob, vectorCurrencyJobWork, VECTOR_JOB_CHECKPOINT_PREFIX } from '../../src/lifecycle/vector-currency.js';
 import { legacySpaceForBinding, NOMIC_GPU_SPACE_LABEL, QWEN3_8B_SPACE } from '../../src/embedding/vector-space.js';
-import { createSpaceSwitchSupervisor, pinSpace, type SpaceSwitchEnvironment } from '../../src/lifecycle/space-switch.js';
+import { createSpaceSwitchSupervisor, pinSpace, rollbackSpace, type SpaceSwitchEnvironment } from '../../src/lifecycle/space-switch.js';
 import { readVectorConsumer } from '../../src/embedding/space-families.js';
 import { __setEmbeddingOplogSeamsForTests } from '../../src/core/embedding-operational-log.js';
 import { GPU_ATTR, seedReadyFiles, seedSession, unit, WriterProvider } from '../fixtures/cp106-writer-fixture.js';
@@ -484,5 +484,38 @@ describe('CP-086 owner C8 F1: a nudge examines only changed rows', () => {
         expect(readVectorConsumer(f.db, consumer)!.active_table).toBe(target);
       } finally { f.close(); }
     }
+  });
+
+  // C8 F1 audit follow-up (owner): the catch-up path on its own. An active family with catching_up_since set, at the same
+  // generation, is not recounted by an idle nudge; once its waiting retry falls due a nudge drains it, recounts, and the
+  // note clears.
+  test('an active family catching up is not recounted by an idle nudge; a due retry recounts it and clears the note', async () => {
+    const f = await partial('catch-up', ['state'], () => true);
+    try {
+      expect((await createSpaceSwitchSupervisor(f.db, f.e, resolverFor(f.eight)).advance()).switched).toEqual(['state']);
+      const lead = readVectorConsumer(f.db, 'state')!.active_table!;
+      const waiting = addEntry(f.db, 'FAILME: the state row the active 8B family waits on');
+      f.eight.failText = t => t.includes('FAILME');
+      await drainSpaceFamilies(f.db, f.eight, { owner: 'fill', resolver: resolverFor(f.eight), consumers: ['state'], roles: ['active'] });
+      expect(f.db.query('SELECT state FROM vector_family_work WHERE vec_table=? AND vec_rowid=?').get(lead, waiting)).toEqual({ state: 'waiting' });
+      // Rolled back and forward again (production commands): the 8B is active again with a row pending, so it catches up.
+      rollbackSpace(f.db, 'back to nomic', f.e, ['state']);
+      rollbackSpace(f.db, 'forward to the 8B', f.e, ['state']);
+      expect(readVectorConsumer(f.db, 'state')).toMatchObject({ active_table: lead, catching_up_since: expect.any(String) });
+      const due = Date.now() + 3_600_000;
+      f.db.query('UPDATE vector_family_work SET retry_after=? WHERE vec_table=? AND vec_rowid=?').run(due, lead, waiting);
+      f.db.query("UPDATE state_entries SET embedding_status='complete' WHERE embedding_status='pending'").run(); // nomic current
+      expect(familyCountReads(await during(f.p, () => { void f.runtime.resume('startup'); })).length).toBeGreaterThan(0); // calibration
+      expect(readVectorConsumer(f.db, 'state')!.catching_up_since).not.toBeNull();
+      expect(familyCountReads(await during(f.p, () => nudgeDrains(f.db)))).toEqual([]);
+      expect(familyCountReads(await during(f.p, () => nudgeDrains(f.db)))).toEqual([]);
+      // Positive control: the retry falls due (the supervisor's clock, and the row's time for the drain).
+      f.eight.failText = () => false;
+      f.clock.now = due + 1;
+      f.db.query('UPDATE vector_family_work SET retry_after=? WHERE vec_table=? AND vec_rowid=?').run(Date.now() - 1, lead, waiting);
+      expect(familyCountReads(await during(f.p, () => nudgeDrains(f.db))).length).toBeGreaterThan(0);
+      expect(has8b(f.db, lead, waiting)).toBe(true);
+      expect(readVectorConsumer(f.db, 'state')!.catching_up_since).toBeNull();
+    } finally { f.close(); }
   });
 });
