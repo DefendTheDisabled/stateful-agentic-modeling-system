@@ -172,7 +172,7 @@ function rowBytes(model: OwlCompactModel, headerChars: number): number {
 }
 function fileBytes(file: FileState): number {
   const ix = file.idx;
-  const raw = file.bytes + EST.term * file.pool.size + EST.char * file.pool.chars
+  const raw = file.bytes + file.pool.bytes
     + ix.off.byteLength + ix.slot.byteLength + ix.occ.byteLength + ix.map.byteLength + ix.mark.byteLength
     + (file.pop ? file.pop.df.byteLength + file.pop.ids.length * 16 : 0);
   return Math.round(raw * EST.resident);

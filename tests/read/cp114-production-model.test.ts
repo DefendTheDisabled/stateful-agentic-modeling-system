@@ -43,10 +43,16 @@ describe('CP114 production compact models', () => {
     expect(texts.map(t => owlEntryModel(t, 'unit').pieces.length).some(n => n > 28)).toBe(true); // explicit piece ranges exercised
     expect(pool.size).toBeGreaterThan(0);
   });
-  test('interned terms are flat copies (equal strings; no shared parent needed)', () => {
-    const pool = new OwlTermPool(), parent = `PREFIX ${'x'.repeat(5000)} long_identifier_with_many_parts_${'\ud800'} tail`.toLowerCase();
-    for (const t of parent.split(' ')) expect(pool.term(pool.intern(t))).toBe(t);
-    expect(pool.chars).toBe(parent.split(' ').reduce((n, t) => n + t.length, 0));
+  test('the typed term pool interns by exact UTF-16 code units: lone surrogates, long terms, growth and confusable neighbours', () => {
+    const pool = new OwlTermPool(), seen = new Map<string, number>();
+    const terms = [`${'x'.repeat(20000)}`, 'long_identifier_with_many_parts_\ud800', '\udc00\ud800', 'ab', 'ba', 'a\u0000b', 'é', 'e\u0301', '😀', '\ud83d',
+      ...Array.from({ length: 30000 }, (_, i) => `t${i.toString(36)}`)];
+    for (const t of terms) { const id = pool.intern(t); if (seen.has(t)) expect(id).toBe(seen.get(t)!); else seen.set(t, id); }
+    for (const t of terms) { expect(pool.id(t)).toBe(seen.get(t)!); expect(pool.term(seen.get(t)!)).toBe(t); expect(pool.intern(t)).toBe(seen.get(t)!); }
+    for (const absent of ['', 'a', 'abc', '\ud800', 'x'.repeat(19999), 'tzzzzz', 'E\u0301']) expect(pool.id(absent)).toBeUndefined();
+    expect(pool.size).toBe(seen.size);
+    expect(pool.chars).toBe([...seen.keys()].reduce((n, t) => n + t.length, 0));
+    expect(pool.bytes).toBeGreaterThan(2 * pool.chars);
   });
   test('frozen scores, ties, exact route and holder selections are bit-identical', () => {
     const pool = new OwlTermPool(), plain = texts.map(t => owlEntryModel(t, 'unit'));
