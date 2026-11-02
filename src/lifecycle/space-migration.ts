@@ -142,15 +142,22 @@ export function spaceFamilyWork(db: Database, resolver: SpaceProviderResolver): 
 // producers that nudge (state, sessions), from the rows logged under their legacy ids (source inserts and every
 // embedding_status change, so a re-queue or a released claim is logged again) and still-pending rows of earlier nudges.
 //
-// Accepted gaps (C8 F1 term 3). Each changes what a family needs without any log entry, so it waits for the next full
-// count: a later window's open, maintenance, a nomic recovery or due-pump run, or a full session-index run that admits:
+// Accepted gaps (C8 F1 term 3; the fifth after the GPT audit). The first four change what a family needs without any log
+// entry, the fifth is work for nomic's currency job, which nudge passes skip; each waits for the next full run: a later
+// window's open, maintenance, a nomic recovery or due-pump run, or a full session-index run that admits:
 // - a state entry whose type changes into an active type (type changes are not logged);
 // - a claim another window releases without an attempt (the fresh work row is deleted; the source row is unchanged);
 // - a withheld session certified by a real-time message: its older rows join the family (a catalog change only; the
 //   message's own rows are logged, and a full session-index run that admits requests a full resume itself);
 // - an 8B-unembeddable session row whose text changes while its nomic status is already pending (the content trigger
 //   deletes the work row, there is no provenance to delete and the status does not change); a real-time change of the
-//   message's own rows is covered by its own-row drain.
+//   message's own rows is covered by its own-row drain;
+// - currency-job work a replaced message re-arms (GPT audit F3): deleting a member of a legacy nomic cohort parked as
+//   veto_not_evaluable changes the cohort's membership, so the job would recheck it. The log entry carries no space or
+//   basis and the provenance row that did is gone, so a nudge cannot tell that removal from any other without the cohort
+//   scan the checkpoint's membership hash needs. Nudge passes skip the job, as an unswitched project's real-time path
+//   always has (it never resumes the job per message); the cohort stays withheld until a full run rechecks it. With
+//   sessions switched it is the retained (rollback) family, not the one searches read.
 
 /** More log entries than this since the mark: count fully (a bulk change; a full count is then the cheaper read). */
 export const NUDGE_LOG_LIMIT = 20_000;

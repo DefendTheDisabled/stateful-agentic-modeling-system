@@ -21,7 +21,9 @@ import { createEmbeddingRecoveryRuntime } from '../../src/lifecycle/embedding-re
 import { drainSpaceFamilies } from '../../src/lifecycle/space-migration.js';
 import { nudgeDrains } from '../../src/write/embedding-route.js';
 import { embedPendingChunks } from '../../src/session/session-embeddings.js';
-import { seedSession, WriterProvider } from '../fixtures/cp106-writer-fixture.js';
+import { runVectorCurrencyJob, vectorCurrencyJobWork, VECTOR_JOB_CHECKPOINT_PREFIX } from '../../src/lifecycle/vector-currency.js';
+import { legacySpaceForBinding } from '../../src/embedding/vector-space.js';
+import { GPU_ATTR, seedSession, unit, WriterProvider } from '../fixtures/cp106-writer-fixture.js';
 import { addEntry, arrange, fake8b, longText, migratedDb, resolverFor, set8b, type FakeProvider } from '../fixtures/cp108-families.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
@@ -328,6 +330,43 @@ describe('CP-086 owner C8 F1: a nudge examines only changed rows', () => {
       expect(sqls.filter(wholeFamily).length).toBeGreaterThan(0); // counted fully
       expect(has8b(f.db, LEAD(), id)).toBe(true);
       expect((await during(f, () => f.runtime.resume('nudge').then(() => undefined))).filter(wholeFamily)).toEqual([]);
+    } finally { f.close(); }
+  });
+
+  // GPT audit F3, decided as the fifth accepted gap (space-migration.ts): a replaced message can re-arm a parked legacy
+  // cohort; the nudge pass leaves that currency-job work, and the next full run rechecks the cohort. This pins the gap's
+  // bound, not a behaviour change: it passes before and after the decision.
+  test('a replaced message that re-arms a parked legacy cohort waits for the next full run, which rechecks it', async () => {
+    const f = await fixture(0, 'cohort');
+    const known = legacySpaceForBinding(GPU_ATTR.binding)!;
+    const key = `${VECTOR_JOB_CHECKPOINT_PREFIX}vec_session_messages:${known.spaceId}`;
+    const checkpoint = () => f.db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key=?').get(key)?.value;
+    try {
+      const ids: number[] = [];
+      for (let i = 0; i < 3; i++) {
+        const id = seedSession(f.db, `old cohort row ${i}`, i, 'ses_legacy'); ids.push(id);
+        f.db.query("UPDATE session_message_embeddings SET embedding_status='complete' WHERE id=?").run(id);
+        f.db.query('INSERT INTO vec_session_messages(rowid,content_embedding) VALUES (?,?)').run(id, new Uint8Array(unit().buffer));
+        f.db.query("INSERT INTO vector_provenance(vec_table,vec_rowid,space_id,execution_binding,basis) VALUES ('vec_session_messages',?,?,?,'legacy')")
+          .run(id, known.spaceId, GPU_ATTR.binding);
+      }
+      await drainSpaceFamilies(f.db, f.eight, { owner: 'fill', resolver: resolverFor(f.eight) });
+      f.db.exec('DELETE FROM session_content_fts'); // the cohort's text is gone: the job parks it as not evaluable
+      expect((await runVectorCurrencyJob(f.db, f.nomic, { yield: async () => {} })).checkpoints.length).toBe(1);
+      await during(f, () => { void f.runtime.resume('startup'); });
+      const parked = checkpoint();
+      expect(parked).toBeDefined();
+      // The message is replaced, as the real-time replacement branch does: old rows deleted, new rows inserted.
+      f.db.query('DELETE FROM session_message_embeddings WHERE id=?').run(ids[0]);
+      seedSession(f.db, 'replacement message text', 3, 'ses_legacy');
+      expect(vectorCurrencyJobWork(f.db).eligible).toBe(1);
+      const nudge = await during(f, () => f.runtime.resume('nudge').then(() => undefined));
+      expect(nudge).not.toContain(JOB_STEP);
+      expect(nudge.filter(nomicWhole)).toEqual([]);
+      expect(vectorCurrencyJobWork(f.db).eligible).toBe(1); // deferred, still withheld
+      expect(checkpoint()).toBe(parked);
+      await during(f, () => { void f.runtime.resume('maintenance'); });
+      expect(checkpoint()).not.toBe(parked); // the full run rechecked the changed cohort
     } finally { f.close(); }
   });
 });

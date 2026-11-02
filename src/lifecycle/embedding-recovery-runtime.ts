@@ -234,8 +234,9 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
       return { embedded, resolved };
     },
     // C8 F1 term 2: a nudge pass skips nomic's files step and the currency job. A session message or state write
-    // creates no nomic file work and no currency-job work; the file watcher's pump, open, recovery and maintenance
-    // still run both steps fully (any non-nudge trigger, and any run a full count upgraded).
+    // creates no nomic file work. Its new vectors create no currency-job work; a replaced message can re-arm a parked
+    // legacy cohort, the fifth accepted gap in space-migration.ts's nudge section. The file watcher's pump, open,
+    // recovery and maintenance still run both steps fully (any non-nudge trigger, and any run a full count upgraded).
     files: async () => live() && fullRun ? await (options.watcher()?.resumePendingEmbeddings() ?? Promise.resolve(0)) : 0,
     sessions: async () => {
       if (!live()) return 0;
