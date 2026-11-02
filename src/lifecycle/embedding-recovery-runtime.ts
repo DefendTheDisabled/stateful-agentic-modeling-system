@@ -16,7 +16,7 @@ import { loadGpuRecoverySnapshot } from '../embedding/broker/failure-record.js';
 import { auditVectorCurrency, runVectorCurrencyJob } from './vector-currency.js';
 import { backfillStateEntryEmbeddings, reconcileStateEntryEmbeddingStatus } from './state-entry-backfill.js';
 import { createEmbeddingDrainResumer, RESUME_NO_PROGRESS_LIMIT, type EmbeddingDrainResult } from './embedding-drains.js';
-import { defaultSpaceProviderResolver, drainSpaceFamilies, spaceFamilyWork, type SpaceProviderResolver } from './space-migration.js';
+import { createFamilyWorkTracker, defaultSpaceProviderResolver, drainSpaceFamilies, type SpaceProviderResolver } from './space-migration.js';
 import { clearRebuiltSpaceFamilies, createSpaceSwitchSupervisor, sweepPieceSets, type SpaceSwitchEnvironment } from './space-switch.js';
 import { spaceFamilySetForTable, VECTOR_CONSUMERS } from '../embedding/space-families.js';
 import { bindEmbeddingRecovery, embeddingDrainWork, emptyEmbeddingWork, readParkedEmbeddingWork,
@@ -115,7 +115,22 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
   const resolver = options.spaceResolver ?? defaultSpaceProviderResolver(provider);
   const switcher = options.spaceSwitch && options.vecAvailable ? createSpaceSwitchSupervisor(db, options.spaceSwitch, resolver) : null;
   const advanceSwitch = async () => { if (switcher && live()) { try { await switcher.advance(signal); } catch (error) { logError(error); } } };
-  const familyWork = () => live() && options.vecAvailable ? spaceFamilyWork(db, resolver) : 0;
+  // CP-086 owner C8, F1: a nudge-triggered run counts and drains only rows changed since the last full count; any other
+  // trigger, a runtime that has not counted fully yet, or a mark that no longer holds makes the run count and sweep
+  // fully, and a run that counted fully stays full. A full request that coalesces into a run after its last count is
+  // owed to a follow-up run (requests counts them; served is the count a full count began at).
+  const tracker = createFamilyWorkTracker(db, resolver);
+  let requests = 1, served = 0, fullRun = false, counted = false;
+  const familyWork = () => {
+    if (!live() || !options.vecAvailable) return 0;
+    counted = true;
+    if (!fullRun && served === requests) { const n = tracker.incremental(); if (n !== null) return n; }
+    fullRun = true; served = requests;
+    return tracker.full();
+  };
+  /** The rows a nudge-triggered pass drains for `consumer` (undefined: a full run sweeps). */
+  const familyRows = (consumer: (typeof VECTOR_CONSUMERS)[number], roles: readonly ('active' | 'target' | 'retained')[]) =>
+    fullRun ? undefined : tracker.rows(consumer, roles);
   const available = () => getEmbeddingAvailability().available;
   const logError = (error: unknown) => samsDebug.warn('embedding-recovery', 'Embedding continuation deferred', {
     error: error instanceof Error ? error.message : String(error),
@@ -169,9 +184,11 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
       if (!live() || !provider || !options.vecAvailable) return 0;
       let embedded = 0, resolved = 0;
       for (const consumer of VECTOR_CONSUMERS) {
+        const rowIds = familyRows(consumer, ['active', 'retained']);
+        if (rowIds && !rowIds.length) continue;
         try {
           const out = await drainSpaceFamilies(db, provider, { owner: options.owner, signal, resolver, consumers: [consumer],
-            roles: ['active', 'retained'] });
+            roles: ['active', 'retained'], ...(rowIds ? { rowIds } : {}) });
           embedded += out.embedded; resolved += out.refused;
         } catch (error) { if (live()) logError(error); }
         if (!live()) break;
@@ -187,10 +204,13 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
       const budget = options.targetCallsPerPass ?? TARGET_FILL_CALLS_PER_PASS;
       let embedded = 0, resolved = 0, calls = 0;
       for (const consumer of VECTOR_CONSUMERS) {
+        const rowIds = familyRows(consumer, ['target']);
         try {
-          const out = await drainSpaceFamilies(db, provider, { owner: options.owner, signal, resolver, consumers: [consumer],
-            roles: ['target'], maxCalls: budget - calls });
-          embedded += out.embedded; resolved += out.refused; calls += out.calls;
+          if (!rowIds || rowIds.length) {
+            const out = await drainSpaceFamilies(db, provider, { owner: options.owner, signal, resolver, consumers: [consumer],
+              roles: ['target'], maxCalls: budget - calls, ...(rowIds ? { rowIds } : {}) });
+            embedded += out.embedded; resolved += out.refused; calls += out.calls;
+          }
         } catch (error) { if (live()) logError(error); }
         if (!live()) break;
         await advanceSwitch();
@@ -233,9 +253,11 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
       }, 200);
       timer.unref?.();
     },
-    resume(_trigger: EmbeddingResumeTrigger = 'maintenance') {
+    resume(trigger: EmbeddingResumeTrigger = 'maintenance') {
       if (!live()) return Promise.resolve(emptyResult(true));
+      if (trigger !== 'nudge') requests++;
       if (running) return running;
+      fullRun = false; counted = false;
       const active = Promise.resolve().then(async () => {
         if (!live()) return emptyResult(true);
         // Existing process registry, one additional work kind. No cross-process job lease.
@@ -275,6 +297,12 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
       }).finally(() => {
         if (running === active) running = null;
         refreshPump();
+        // A full request that arrived after this run's last count: run again (only a run that reached its counts, so a
+        // run that could not take the lease or failed earlier does not loop; the next resume of any kind serves it).
+        if (counted && served < requests && live()) {
+          const follow = setTimeout(() => { if (live()) void runtime.resume('maintenance').catch(logError); }, 0);
+          (follow as { unref?: () => void }).unref?.();
+        }
       });
       running = active;
       return active;

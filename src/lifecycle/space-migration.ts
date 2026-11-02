@@ -21,11 +21,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { EmbeddingAttribution, EmbeddingProvider } from '../types.js';
 import { ENTRY_TYPES } from '../types.js';
 import { samsDebug } from '../core/debug.js';
-import { REQUIRED_FILE_LAYOUT_VERSION } from '../core/file-layout-schema.js';
+import { FILE_SOURCE_STATE_KEY, REQUIRED_FILE_LAYOUT_VERSION } from '../core/file-layout-schema.js';
 import { embedDrainBatch, type InputRefusal } from '../embedding/drain-batch.js';
 import { spaceProviders } from '../embedding/space-query.js';
 import {
-  consumerFamilies, PIECE_THRESHOLD_UNITS, PIECES_CHUNKER_VERSION, VECTOR_CONSUMERS,
+  consumerFamilies, currentPredicateSql, LEGACY_CONSUMER_TABLES, PIECE_THRESHOLD_UNITS, PIECES_CHUNKER_VERSION, VECTOR_CONSUMERS,
   type FamilyRole, type SpaceFamilySet, type VectorConsumer,
 } from '../embedding/space-families.js';
 import { splitBalancedSpans, type TextSpan } from '../embedding/text-spans.js';
@@ -123,6 +123,194 @@ export function spaceFamilyWork(db: Database, resolver: SpaceProviderResolver): 
     samsDebug.warn('space-migration', 'family work count unavailable', { error: error instanceof Error ? error.message : String(error) });
   }
   return total;
+}
+
+// ─── Nudge-triggered work (CP-086 owner C8, F1) ──────────────────────────────
+//
+// A nudge (every switched session message and state write) must not count or sweep whole families: a full count probes
+// every source row, so its cost grows with history. A nudge examines only rows that changed since a mark taken at the
+// last full count, read from vector_coverage_log, which every writer's triggers fill (source rows inserted, deleted or
+// re-queued; provenance stored or removed, including a text change's and a pending re-queue's removal; the state set's
+// text changes and piece sets). Rows found still needing work stay tracked until they are current; due retries and
+// expired claims come from vector_family_work. Population changes the log does not record (DDL such as a family created
+// or dropped or a source table rebuilt, a consumer's roles, the file source's readiness or scope) change the signature
+// read with the mark, and a lost mark (pruned or replaced log), too many changes or a family that has started serving
+// again make the caller count fully. Full counts and sweeps stay at open, maintenance, recovery and the due pump.
+// The log is only read here: nothing prunes, rewrites or adds to it.
+
+/** More log entries than this since the mark: count fully (a bulk change; a full count is then the cheaper read). */
+export const NUDGE_LOG_LIMIT = 20_000;
+/** More rows than this to examine for one family: count fully. */
+export const NUDGE_ROW_LIMIT = 4_096;
+
+interface LogPosition { readonly seq: number; readonly tag: number | null; readonly high: number | null }
+/** The newest log entry and the log's AUTOINCREMENT high-water mark, as the coverage memo reads them. */
+function logPosition(db: Database): LogPosition {
+  const row = db.query<{ seq: number; tag: number }, []>('SELECT seq, tag FROM vector_coverage_log ORDER BY seq DESC LIMIT 1').get();
+  const high = db.query<{ seq: number }, []>("SELECT seq FROM sqlite_sequence WHERE name='vector_coverage_log'").get()?.seq ?? null;
+  return row ? { seq: row.seq, tag: row.tag, high } : { seq: 0, tag: null, high };
+}
+/** Entries after `from`, with the position after them; null when `from` no longer holds (its entry pruned or replaced,
+ * or an empty log written since) or there are more than NUDGE_LOG_LIMIT. Primary-key reads of the new entries only. */
+function logSince(db: Database, from: LogPosition): { rows: { t: string; r: number }[]; next: LogPosition } | null {
+  if (from.seq > 0) {
+    if (db.query<{ tag: number }, [number]>('SELECT tag FROM vector_coverage_log WHERE seq=?').get(from.seq)?.tag !== from.tag) return null;
+  } else if (logPosition(db).high !== from.high) return null;
+  const rows = db.query<{ seq: number; tag: number; t: string; r: number }, [number, number]>(`SELECT seq, tag, vec_table AS t,
+    vec_rowid AS r FROM vector_coverage_log WHERE seq > ? ORDER BY seq LIMIT ?`).all(from.seq, NUDGE_LOG_LIMIT + 1);
+  if (rows.length > NUDGE_LOG_LIMIT) return null;
+  const last = rows.at(-1);
+  return { rows, next: last ? { seq: last.seq, tag: last.tag, high: null } : from };
+}
+/** What decides family populations and roles beyond the logged rows. Three small reads. */
+function populationSignature(db: Database): string {
+  const schema = db.query<{ schema_version: number }, []>('PRAGMA schema_version').get()?.schema_version ?? null;
+  const consumers = db.query<Record<string, unknown>, []>(`SELECT consumer, active_table, target_table, parked_at, retained_table,
+    generation FROM vector_consumers ORDER BY consumer`).values();
+  const files = db.query<Record<string, unknown>, [string]>(`SELECT json_extract(value,'$.state'), json_extract(value,'$.layout_version'),
+    json_extract(value,'$.layout_generation'), json_extract(value,'$.scope_generation') FROM project_meta WHERE key=?`).values(FILE_SOURCE_STATE_KEY);
+  return JSON.stringify([schema, consumers, files]);
+}
+
+const refusedSql = (table: string, row: string) => `EXISTS (SELECT 1 FROM vector_family_work w WHERE w.vec_table='${table}'
+  AND w.vec_rowid=${row} AND w.state='unembeddable')`;
+/** familyPendingCount's predicates for the given rows only: primary-key probes per row. `claimable` rows count now (as
+ * familyPendingCount counts them); `needed` rows still need work but wait (a later retry or another claimant's live
+ * claim) and stay tracked. Unembeddable keys need nothing further. */
+function familyRows(db: Database, family: MaintainedFamily, ids: readonly number[], now: number):
+  { count: number; claimable: number[]; needed: number[] } {
+  const { set } = family;
+  const params = { $now: now, $expired: now - FAMILY_CLAIM_EXPIRY_MS, $ids: JSON.stringify(ids) };
+  const claimable: number[] = [], needed: number[] = [];
+  let count = 0;
+  if (set.consumer !== 'state') {
+    const rows = db.query<{ id: number; blocked: number; refused: number }, [typeof params]>(`SELECT j.value AS id,
+      ${blockedSql(set.lead, 'j.value')} AS blocked, ${refusedSql(set.lead, 'j.value')} AS refused
+      FROM json_each($ids) j WHERE ${currentPredicateSql(set.consumer, 'j.value')} AND ${leadMissingSql(set.lead, 'j.value')}`).all(params);
+    for (const row of rows) {
+      if (row.refused) continue;
+      needed.push(row.id);
+      if (!row.blocked) { claimable.push(row.id); count++; }
+    }
+    return { count, claimable, needed };
+  }
+  const pieces = set.pieces!;
+  const rows = db.query<{ id: number; content: string | null; need_lead: number; lead_blocked: number; lead_refused: number;
+    no_pieces: number; pieces_blocked: number; pieces_refused: number }, [typeof params]>(`SELECT s.id,
+      CASE WHEN length(CAST(s.content AS BLOB)) > ${PIECE_THRESHOLD_UNITS} THEN s.content END AS content,
+      ${leadMissingSql(set.lead, 's.id')} AS need_lead, ${blockedSql(set.lead, 's.id')} AS lead_blocked, ${refusedSql(set.lead, 's.id')} AS lead_refused,
+      NOT EXISTS (SELECT 1 FROM ${pieces} x WHERE x.entry_id=s.id) AS no_pieces, ${blockedSql(pieces, 's.id')} AS pieces_blocked,
+      ${refusedSql(pieces, 's.id')} AS pieces_refused
+    FROM json_each($ids) j JOIN state_entries s ON s.id=j.value WHERE s.type IN (${ACTIVE_TYPES})`).all(params);
+  for (const row of rows) {
+    const lead = !!row.need_lead && !row.lead_refused;
+    const piecesWanted = !!row.no_pieces && !row.pieces_refused && row.content !== null && longUnits(row.content);
+    if (!lead && !piecesWanted) continue;
+    needed.push(row.id);
+    const n = (lead && !row.lead_blocked ? 1 : 0) + (piecesWanted && !row.pieces_blocked ? 1 : 0);
+    if (n) { claimable.push(row.id); count += n; }
+  }
+  return { count, claimable, needed };
+}
+/** Rows of the family's keys whose retry is due or whose claim expired: what a waiting row needs to be examined again. */
+function dueRows(db: Database, set: SpaceFamilySet, now: number): number[] {
+  return db.query<{ id: number }, [string, string, number, number]>(`SELECT vec_rowid AS id FROM vector_family_work
+    WHERE vec_table IN (?, ?) AND ((state='waiting' AND retry_after <= ?) OR (state='claimed' AND claimed_at <= ?))`)
+    .all(set.lead, set.pieces ?? set.lead, now, now - FAMILY_CLAIM_EXPIRY_MS).map(row => row.id);
+}
+
+export interface FamilyWorkTracker {
+  /** Exactly spaceFamilyWork's count, after taking the mark (log position and population signature) it starts from, so a
+   * change committed during the count is examined again by the next incremental count. */
+  full(): number;
+  /** The same count over the rows that may have changed since the mark: logged since it, still tracked from an earlier
+   * incremental count, or due a retry. null: no mark, or it no longer holds (see the section note); count fully. */
+  incremental(): number | null;
+  /** The rows the last incremental count found claimable in `consumer`'s families of these roles; undefined after a full
+   * count (the drain sweeps). */
+  rows(consumer: VectorConsumer, roles: readonly FamilyRole[]): number[] | undefined;
+}
+export function createFamilyWorkTracker(db: Database, resolver: SpaceProviderResolver, clock: () => number = Date.now): FamilyWorkTracker {
+  let mark: { position: LogPosition; signature: string } | null = null;
+  /** Lead → served at the last count. A family serving again after a look that found it not serving counts fully. */
+  const served = new Map<string, boolean>();
+  /** Lead → rows that still need work. */
+  const tracked = new Map<string, Set<number>>();
+  let last: { family: MaintainedFamily; claimable: number[] }[] | null = null;
+  const warn = (error: unknown) => samsDebug.warn('space-migration', 'family work count unavailable', {
+    error: error instanceof Error ? error.message : String(error) });
+  return {
+    full() {
+      mark = null; last = null; served.clear(); tracked.clear();
+      let total = 0;
+      try {
+        mark = { position: logPosition(db), signature: populationSignature(db) };
+        for (const family of maintainedFamilies(db)) {
+          const serving = !!resolver(family.set.space.spaceId).provider;
+          served.set(family.set.lead, serving);
+          if (serving) total += familyPendingCount(db, family);
+        }
+      } catch (error) { warn(error); }
+      return total;
+    },
+    incremental() {
+      if (!mark) return null;
+      const now = clock();
+      try {
+        if (populationSignature(db) !== mark.signature) return null;
+        const log = logSince(db, mark.position);
+        if (!log) return null;
+        const families = maintainedFamilies(db);
+        const byTable = new Map<string, MaintainedFamily[]>();
+        const add = (table: string, family: MaintainedFamily) => byTable.set(table, [...(byTable.get(table) ?? []), family]);
+        for (const family of families) {
+          add(family.set.lead, family);
+          if (family.set.pieces) add(family.set.pieces, family);
+          add(LEGACY_CONSUMER_TABLES[family.consumer], family); // the source rows' own log entries (vcl_* triggers)
+        }
+        const changed = new Map<string, Set<number>>();
+        for (const { t, r } of log.rows) {
+          for (const family of byTable.get(t) ?? []) {
+            let rows = changed.get(family.set.lead);
+            if (!rows) changed.set(family.set.lead, rows = new Set());
+            rows.add(r);
+          }
+        }
+        const counted: { family: MaintainedFamily; claimable: number[] }[] = [];
+        const nextTracked = new Map<string, Set<number>>(), nextServed = new Map<string, boolean>();
+        let total = 0;
+        for (const family of families) {
+          const lead = family.set.lead;
+          const serving = !!resolver(family.set.space.spaceId).provider;
+          if (serving && served.get(lead) !== true) return null; // serving again (or unknown to the mark): count fully
+          nextServed.set(lead, serving);
+          // Not serving: nothing to drain; the look records it, and serving again counts fully.
+          if (!serving) continue;
+          const rows = new Set<number>([...(tracked.get(lead) ?? []), ...(changed.get(lead) ?? []), ...dueRows(db, family.set, now)]);
+          if (rows.size > NUDGE_ROW_LIMIT) return null;
+          // Files outside a ready source are not work (familyPendingCount's gate; its readiness changes the signature).
+          // Checked only when there are rows: the check reads the file manifest.
+          if (!rows.size || (family.consumer === 'files' && !fileSourceReady(db))) { counted.push({ family, claimable: [] }); continue; }
+          const found = familyRows(db, family, [...rows], now);
+          if (found.needed.length) nextTracked.set(lead, new Set(found.needed));
+          counted.push({ family, claimable: found.claimable });
+          total += found.count;
+        }
+        // Only a complete count advances the mark: an early return above leaves everything for the full count.
+        mark.position = log.next;
+        served.clear(); for (const [lead, serving] of nextServed) served.set(lead, serving);
+        tracked.clear(); for (const [lead, rows] of nextTracked) tracked.set(lead, rows);
+        last = counted;
+        return total;
+      } catch (error) { warn(error); return null; }
+    },
+    rows(consumer, roles) {
+      if (!last) return undefined;
+      const out = new Set<number>();
+      for (const { family, claimable } of last) if (family.consumer === consumer && roles.includes(family.role)) for (const id of claimable) out.add(id);
+      return [...out];
+    },
+  };
 }
 
 // ─── Pieces ────────────────────────────────────────────────────────────────
