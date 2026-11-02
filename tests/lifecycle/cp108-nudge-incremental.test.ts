@@ -297,4 +297,37 @@ describe('CP-086 owner C8 F1: a nudge examines only changed rows', () => {
       } finally { release(); guard = false; f.close(); }
     }
   });
+
+  // GPT audit F2: a full count that throws takes no mark, so the pending rows it did not count are not hidden from later
+  // nudges. Injected: one read error in the open's session-family count. Control: the recovered count's mark is used.
+  test('a full count that fails leaves no mark: the next nudge counts fully and drains the existing pending row', async () => {
+    const COUNT = 'SELECT count(*) AS n FROM (SELECT id AS rowid FROM session_message_embeddings';
+    let fail = false;
+    const f = await fixture(20, 'failed-count', { wrap: db => new Proxy(db, { get(target, prop) {
+      const x = Reflect.get(target, prop, target);
+      if (prop !== 'query') return typeof x === 'function' ? x.bind(target) : x;
+      return (sql: string) => {
+        const stmt = target.query(sql);
+        if (!sql.startsWith(COUNT)) return stmt;
+        return new Proxy(stmt, { get(s, p) {
+          const m = Reflect.get(s, p, s);
+          if (p !== 'get') return typeof m === 'function' ? m.bind(s) : m;
+          return (...a: unknown[]) => { if (fail) { fail = false; throw new Error('injected one-shot SQLITE_BUSY'); } return m.apply(s, a); };
+        } });
+      };
+    } }) });
+    try {
+      // A row the 8B family lacks at open, nomic already current: only a full count finds it (no log entry after the mark).
+      const id = seedSession(f.db, 'present before the failed full count', 20, 'ses_old');
+      f.db.query("UPDATE session_message_embeddings SET embedding_status='complete' WHERE id=?").run(id);
+      fail = true;
+      await during(f, () => { void f.runtime.resume('startup'); });
+      expect(fail).toBe(false); // the error was injected
+      expect(has8b(f.db, LEAD(), id)).toBe(false);
+      const sqls = await during(f, () => f.runtime.resume('nudge').then(() => undefined));
+      expect(sqls.filter(wholeFamily).length).toBeGreaterThan(0); // counted fully
+      expect(has8b(f.db, LEAD(), id)).toBe(true);
+      expect((await during(f, () => f.runtime.resume('nudge').then(() => undefined))).filter(wholeFamily)).toEqual([]);
+    } finally { f.close(); }
+  });
 });

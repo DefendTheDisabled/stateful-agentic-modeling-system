@@ -282,7 +282,12 @@ export function createFamilyWorkTracker(db: Database, resolver: SpaceProviderRes
           served.set(family.set.lead, serving);
           if (serving) total += familyPendingCount(db, family);
         }
-      } catch (error) { warn(error); }
+      } catch (error) {
+        // An incomplete count is no baseline (GPT audit F2): rows it did not count have no log entry after the mark, so a
+        // mark kept here would let later nudges miss them. Without one the next count is full again.
+        mark = null; served.clear();
+        warn(error);
+      }
       return total;
     },
     incremental() {
