@@ -725,8 +725,14 @@ export type RecordedEventKind = 'created' | 'revised' | 'status changed' | 'supe
 
 export interface SnapshotEvent extends ListedInjectionEntry {
   event_at: string;
-  event_kind: RecordedEventKind;
+  /**
+   * CP-stm-117 C2: `'changed'` is snapshot-only — a line describing a current endpoint together with the entries it
+   * replaced. Recorded events (the producer's kinds) are unchanged.
+   */
+  event_kind: RecordedEventKind | 'changed';
   event_count: number;
+  /** CP-stm-117 C2: on a `'changed'` line only, how many replaced source entries it counts (K >= 1); not events. */
+  replaced_entries?: number;
   /** Current projection, not the destination's historical text at the event's time. */
   current_replacement: ListedInjectionEntry | null;
   has_replacement_route: boolean;
@@ -1825,7 +1831,7 @@ export type StartFitStatusReport = 'no record' | { unreadable: string } | { erro
   /** Misfit days among the kept days at the latest day's allowance. */
   misfit_days: number;
   observed_days: number;
-  /** The latest sample's condition tag, e.g. `startfit-a25000-b4-c11-p12`. */
+  /** The latest sample's condition tag, e.g. `startfit-a25000-b4-c11-p12-h25990` (held size last, CP-stm-117 C4). */
   condition: string | null;
   latest: {
     day: string; at: string; session: string; notice_key: string | null;

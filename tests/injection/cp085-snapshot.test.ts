@@ -228,8 +228,10 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
     expect(state.snapshot!.limits[0].source_checks).toEqual([
       'Source check: p:40 — source became disputed after its check time', 'Source check: p:41 — source superseded by p:141',
     ]);
-    expect(state.snapshot!.recent.find(event => event.entry_id === `${uuid}:41`)?.current_replacement?.entry_id).toBe(`${uuid}:141`);
-    expect(state.snapshot!.recent.some(event => event.entry_id === `${uuid}:141`)).toBe(false);
+    // CP-stm-117 C2: one line describes the current endpoint; the predecessor is counted, the successor's creation once.
+    expect(state.snapshot!.recent.filter(event => event.entry_id === `${uuid}:141`)).toEqual([expect.objectContaining({
+      event_kind: 'changed', event_count: 3, replaced_entries: 1, current_replacement: null })]);
+    expect(state.snapshot!.recent.some(event => event.entry_id === `${uuid}:41`)).toBe(false);
     expect(state.snapshot!.index.some(entry => entry.entry_id === `${uuid}:141`)).toBe(false);
     expect(state.snapshot!.index.find(entry => entry.entry_id === `${uuid}:70`)?.heads.cited).toBe(1);
     expect(state.tier_1_content[0].content).toBe(body);
@@ -325,8 +327,11 @@ describe('CP085 B5/B6/B7/B10/B14/B15 — proportions, events, charges and presen
     const current = seed(3); history(current, 'content', '2026-10-01 00:00:00', 1, null, 'initial');
     history(current, 'content', '2026-10-13 00:00:00', 2);
     const events = (await select()).snapshot!.recent;
-    expect(events.find(event => event.entry_id === 'p:1')).toMatchObject({ event_kind: 'superseded', event_at: '2026-10-05T00:00:00.000Z', event_count: 3 });
-    expect(events.some(event => event.entry_id === 'p:2')).toBe(false);
+    // CP-stm-117 C2: grouped on the current endpoint p:2: p:1's three events plus p:2's creation, once; the time is still p:1's
+    // retirement, not its backdated later revision.
+    expect(events.find(event => event.entry_id === 'p:2')).toMatchObject({ event_kind: 'changed', event_at: '2026-10-05T00:00:00.000Z', event_count: 4, replaced_entries: 1 });
+    expect(events.filter(event => event.entry_id === 'p:2')).toHaveLength(1);
+    expect(events.some(event => event.entry_id === 'p:1')).toBe(false);
     expect(events.find(event => event.entry_id === 'p:3')).toMatchObject({ event_kind: 'revised', event_count: 2 });
   });
 
@@ -355,7 +360,7 @@ describe('CP085 B5/B6/B7/B10/B14/B15 — proportions, events, charges and presen
     expect(full.snapshot!.changed_last_seven_days).toBe(40); expect(reduced.snapshot!.changed_last_seven_days).toBe(40);
     expect(full.metadata.index_pool_count).toBe(15); expect(reduced.metadata.index_pool_count).toBe(30);
     expect(reduced.snapshot!.index.some(entry => full.snapshot!.recent.slice(10).some(event => event.entry_id === entry.entry_id))).toBe(true);
-    expect(formatStateBlock(reduced)).toContain('(These are the 10 most recently changed entries, back to 2026-10-13; 40 entries changed in the last 7 days.)');
+    expect(formatStateBlock(reduced)).toContain('(These 10 lines show the most recently changed entries, each entry once with any replaced versions counted, back to 2026-10-13; 40 entries changed in the last 7 days.)');
   });
 
   test('firm index does not borrow core allowance; explicit0/5000/50000 and compatibility ratio/cap remain distinct', async () => {

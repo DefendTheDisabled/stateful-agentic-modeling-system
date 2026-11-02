@@ -99,8 +99,10 @@ describe('CP-stm-088 C1 - replacement rows describe the current entry once', () 
     seed(13, { priority: 'ALWAYS_LOADED', summary: 'Pinned summary', created: '2026-10-10 00:00:00' });
     seed(14, { title: 'Gone', summary: 'Gone summary', invalid: '2026-10-09 00:00:00' });
     const block = formatStateBlock(await select());
-    expect(block).toContain('· superseded ×2 · p:10 → p:11 New title (decision) · confidence 0.95 — New summary');
-    expect(block).toContain('· superseded ×2 · p:12 → p:11 New title (decision) · confidence 0.95 — (shown above)');
+    // CP-stm-117 C2: the converged chain is one line for p:11 (p:10 and p:12, creation + retirement each, and p:11's creation).
+    expect(block).toContain('· changed ×5 · p:11 New title (decision) · confidence 0.95 — New summary (replaces 2 entries)');
+    expect(block.split('p:11 New title').length - 1).toBe(1);
+    expect(block).not.toContain('p:10 → '); expect(block).not.toContain('p:12 → ');
     expect(block).toContain('· created · p:13 Title 13 (observation) — (shown above)');
     expect(block).toContain('· invalidated ×2 · p:14 Gone (observation) — summary when retired: Gone summary');
     for (const absent of ['Old title', 'Old summary', 'Older title', 'confidence 0.4', ' · superseded · ']) expect(block).not.toContain(absent);

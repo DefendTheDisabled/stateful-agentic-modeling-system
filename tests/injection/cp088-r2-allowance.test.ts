@@ -408,7 +408,7 @@ describe('CP-stm-088 r2 display fixes', () => {
     expect(block).toMatch(/· invalidated ×2 · p:5 Title 5 \(observation\) — summary when retired: Old claim\n/);
     expect(block).toContain('- x — a: p/m (variant max)');
     expect(block).toContain('Session Performance records (assessments of single sessions): 2;');
-    expect(block).toMatch(/\(These are the \d+ most recently changed entries, back to \d{4}-\d{2}-\d{2}; \d+ entries changed in the last 7 days\.\)/);
+    expect(block).toMatch(/\(These \d+ lines show the most recently changed entries, each entry once with any replaced versions counted, back to \d{4}-\d{2}-\d{2}; \d+ entries changed in the last 7 days\.\)/);
     expect(block).toContain('\nStatus is shown unless it is asserted or verified; confidence is shown unless it is 0.8.\n');
     const kinds = /Current entries by kind, not counting archived entries or Session Performance records: (.+)\.\n/.exec(block)![1];
     expect(kinds).not.toContain('agent_state'); // the only agent_state rows are Session Performance records

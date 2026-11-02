@@ -389,7 +389,8 @@ describe('getContext — with embeddings', () => {
     expect(result.metadata.match_list_enabled).toBe(true);
     expect(result.snapshot!.index.find(e => e.entry_id === 'test-entry-003')!.heads.match).toBe(1);
     expect(formatStateBlock(result)).toContain('- test-entry-003 · Opposing counsel tends to delay depositions · observation ·');
-    expect(formatStateBlock(result)).toMatch(/test-entry-003 [^\n]* \(match, revised \d+d ago\)/);
+    // CP-stm-117 C3: the reason is the match head's own ordinal.
+    expect(formatStateBlock(result)).toMatch(/test-entry-003 [^\n]* \(opening #1, revised \d+d ago\)/);
     // Similarity selects no full body and fills no Tier 2: the held model is unchanged.
     expect(result.tier_2_content).toEqual([]);
     expect(result.tier_1_content.map(e => e.entry_id)).toEqual(without.tier_1_content.map(e => e.entry_id));
@@ -497,7 +498,7 @@ describe('getContext — recent changes (B7 replaces the boundary delta)', () =>
     expect(events[0].entry_id).toBe('test-entry-008');   // created 2026-03-06T11:42
     expect(events.at(-1)!.entry_id).toBe('test-entry-004'); // created 2026-02-13T10:00
     expect(result.snapshot!.changed_last_seven_days).toBe(0);
-    expect(formatStateBlock(result)).toContain('(These are the 13 most recently changed entries, back to 2026-02-13; 0 entries changed in the last 7 days.)');
+    expect(formatStateBlock(result)).toContain('(These 13 lines show the most recently changed entries, each entry once with any replaced versions counted, back to 2026-02-13; 0 entries changed in the last 7 days.)');
   });
 
   test('no session_id: no boundary, no delivery rows, snapshot still composed', async () => {
