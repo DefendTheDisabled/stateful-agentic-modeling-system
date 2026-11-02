@@ -285,9 +285,40 @@ export interface TaskBlock {
  * currency and where it shows; full lines while the block is within 0.40 of the capacity, then compact lines, then one
  * count line whose room is reserved; the whole block within half the capacity. No match head (S-4 declined).
  */
+/** CP-stm-100's parse of the opening: distinct own-project entry numbers, in order of first mention (shared with CP-stm-118). */
+export function namedOpeningNumbers(opening: string | undefined, project: string, uuid: string | null): string[] {
+  return [...new Set([...(opening ?? '').matchAll(ownCitationPattern(project, uuid))].map(match => match[1]))];
+}
+
+/**
+ * CP-stm-118 §2.2: the stored IDs of the entries the opening names, as the task block resolves them (its first
+ * TASK_NAMED_CAP numbers), each with its current successor when it has been superseded or merged (session 4's review,
+ * ISC 14108: an opening that cites an old limit ID promotes the limit now in force). Empty when resolution fails; a
+ * failed successor lookup leaves that entry alone.
+ */
+export function namedOpeningEntries(db: Database, data: SnapshotData, opening: string | undefined, project: string,
+  uuid: string | null): Set<string> {
+  const numbers = namedOpeningNumbers(opening, project, uuid).slice(0, TASK_NAMED_CAP);
+  const named = new Set<string>();
+  if (!numbers.length) return named;
+  let resolved: ReturnType<typeof resolveEntryIds>;
+  try { resolved = resolveEntryIds(db, numbers.map(n => uuid ? `${uuid}:${n}` : `${project}:${n}`)); } catch { return named; }
+  for (const address of resolved) {
+    if (!('stored_id' in address)) continue;
+    named.add(address.stored_id);
+    const row = data.byId.get(address.stored_id);
+    if (!row || row.invalid_at === null) continue;
+    try {
+      const route = data.evidence.get(row.id)!.replacement ??= findReplacement(db, row.id);
+      if (route.current) named.add(route.current);
+    } catch { /* the named entry stays; its successor is not promoted */ }
+  }
+  return named;
+}
+
 export function selectTaskBlock(input: TaskBlockInput): TaskBlock {
   const { db, data, project, uuid } = input;
-  const numbers = [...new Set([...(input.opening ?? '').matchAll(ownCitationPattern(project, uuid))].map(match => match[1]))];
+  const numbers = namedOpeningNumbers(input.opening, project, uuid);
   const none = (state: TaskBlock['state']): TaskBlock => ({ state, lines: [], chars: 0, rendered: [], named: numbers.length });
   if (!numbers.length) return none('none');
   if (input.budget === 0) return none('disabled');

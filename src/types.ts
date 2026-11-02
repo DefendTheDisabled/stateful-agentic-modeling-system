@@ -804,7 +804,14 @@ export interface SessionStartSnapshot {
   /** CP-stm-100 A-start: present on every new composition; absent on plans built before CP-100. */
   currency?: SnapshotCurrency;
   project: string[];
-  limits: Array<{ entry_id: string; open_question: boolean; source_checks: string[]; origin: LimitOrigin | null }>;
+  /**
+   * In render order: full limits (oldest first, promoted ones included), then pointer limits, then open questions.
+   * CP-stm-118: `pointer` marks a limit represented by its pointer line (not held; its body is not shown); `promoted`
+   * marks a scoped limit shown in full because the opening message names it.
+   */
+  limits: Array<{ entry_id: string; open_question: boolean; source_checks: string[]; origin: LimitOrigin | null;
+    pointer?: { title: string | null; triggers: string[]; confidence: number; epistemic_status: EpistemicStatus };
+    promoted?: true }>;
   backbone: SnapshotRepresentation[];
   roster_status: ConfiguredRoster['status'];
   profiles: SnapshotProfile[];
@@ -889,8 +896,14 @@ export interface InjectionMetadata {
   held_model_token_budget?: number;
   held_model_tokens?: number;
   held_model_overage?: number;
-  /** CP-stm-088 r3: about what everything except the index would take with nothing shortened (rendered tokens). */
+  /**
+   * CP-stm-088 r3: about what everything except the index would take with nothing shortened (rendered tokens).
+   * CP-stm-118: each entry in its declared form — a pointer limit counts as its line, never its body.
+   */
   held_model_full_tokens?: number;
+  /** CP-stm-118: limits shown as pointer lines, and scoped limits shown in full because the opening names them; present when non-zero. */
+  limit_pointer_count?: number;
+  limit_promoted_count?: number;
   index_token_budget?: number;
   index_tokens?: number;
   /** Sections with at least one entry shortened to its summary line (legacy names kept for diagnostics). */
@@ -1784,6 +1797,14 @@ export interface CurationReport {
   carried_unrenewed?: ({ count: number; items: Array<{ entry_id: string; title: string | null; carried_rating_at: string }>; mentions_unobserved?: true }) | { error: string };
   /** CP-stm-088 r3 D1: session-start fit, from the project's start_fit record and its latest assessment entry. */
   start_fit?: StartFitStatusReport;
+  /**
+   * CP-stm-118 §2.3: current all-reach or untagged standing limits above LONG_LIMIT_TOKENS (tidy candidates, not
+   * decomposition candidates; LONG_BY_DESIGN still counts those above 2,000), the count of limits with no single reach
+   * tag, and the count tagged scoped with no trigger phrase (shown in full).
+   */
+  long_limits: CandidateClassReport<CurationEntry>;
+  untagged_limits: number | { error: string };
+  scoped_without_triggers: number | { error: string };
 }
 
 /**

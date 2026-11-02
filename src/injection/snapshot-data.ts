@@ -8,7 +8,7 @@ import { resolveEntryIds } from '../read/tools.js';
 import { computeContentHash } from './anti-feedback.js';
 import { computeObservedRevision } from './revision.js';
 import { displayEntryId } from './formatting.js';
-import { CARRIED_RATING_LIFE_ACTIVE_DAYS } from '../constants.js';
+import { CARRIED_RATING_LIFE_ACTIVE_DAYS, LIMIT_REACH_ALL_TAG, LIMIT_REACH_SCOPED_TAG } from '../constants.js';
 import { ownCitationPattern } from '../core/citations.js';
 
 export const DAY_MS = 86_400_000;
@@ -25,6 +25,8 @@ export interface SnapshotRow {
   metadata: string | null; confidence: number; epistemic_status: EpistemicStatus;
   foundational: number; injection_priority: string; subject_id: string | null;
   created_at: string; invalid_at: string | null; tags: string | null;
+  /** CP-stm-118: the declared trigger phrases (JSON array), as stored. */
+  triggers: string | null;
 }
 
 export interface SemanticEvent {
@@ -66,7 +68,32 @@ export function limitOrigin(tags: string | null): LimitOrigin | null {
   return found.size === 1 ? [...found][0] : null;
 }
 
-export function isCurrentStartRow(row: SnapshotRow): boolean {
+/**
+ * CP-stm-118: the reach tag a limit records — `all` or `scoped` when exactly one distinct exact reach tag is present;
+ * null with neither, both, or unreadable tags (an untagged limit).
+ */
+export function limitReachTag(tags: string | null): 'all' | 'scoped' | null {
+  let parsed: unknown;
+  try { parsed = JSON.parse(tags ?? '[]'); } catch { return null; }
+  if (!Array.isArray(parsed)) return null;
+  const all = parsed.includes(LIMIT_REACH_ALL_TAG), scoped = parsed.includes(LIMIT_REACH_SCOPED_TAG);
+  return all === scoped ? null : all ? 'all' : 'scoped';
+}
+
+/** CP-stm-118 §2.2: `scoped` only when the limit's one reach tag is scoped; every other case shows the limit in full. */
+export function limitReach(tags: string | null): 'scoped' | 'full' {
+  return limitReachTag(tags) === 'scoped' ? 'scoped' : 'full';
+}
+
+/** CP-stm-118: a limit's trigger phrases as a pointer line shows them: the non-blank strings, each on one line. */
+export function triggerPhrases(triggers: string | null | undefined): string[] {
+  let parsed: unknown;
+  try { parsed = JSON.parse(triggers ?? '[]'); } catch { return []; }
+  if (!Array.isArray(parsed)) return [];
+  return parsed.flatMap(phrase => typeof phrase === 'string' && phrase.trim() ? [phrase.replace(/\s+/g, ' ').trim()] : []);
+}
+
+export function isCurrentStartRow(row: Pick<SnapshotRow, 'invalid_at' | 'injection_priority' | 'epistemic_status'>): boolean {
   return row.invalid_at === null && row.injection_priority !== 'ARCHIVE' &&
     row.epistemic_status !== 'eliminated' && row.epistemic_status !== 'superseded';
 }
@@ -77,7 +104,7 @@ export function readSnapshotData(db: Database, selectedAt: string): SnapshotData
   const rows = snapshotRows<SnapshotRow>(db, `
     SELECT id, entry_id, type, section, title, content, compact_summary, metadata,
            confidence, epistemic_status, foundational, injection_priority, subject_id,
-           created_at, invalid_at, tags
+           created_at, invalid_at, tags, triggers
     FROM state_entries WHERE type IN (${ENTRY_TYPES.map(t => `'${t}'`).join(',')})
   `).filter(row => isActiveEntryType(row.type));
   const byId = new Map(rows.map(row => [row.entry_id, row]));
