@@ -2,7 +2,7 @@
  * CP-stm-114 I1 (redesign 1, F1; test build only, like the corpus cache whose trust it borrows): a per-connection memo of the
  * state_entries facts the search page phase reads again on every call. A computation-only revision: every page, lane and
  * rendered output equals the unmemoised path's (PAGE_MEMO.mode 'off'). Author: Assistant-Sonnet (ses_e6e2c20c5ffeMeGlRcnYSUXIHM) 2026-10-31T07:24-05:00
- * Edited by: Assistant-Sonnet (ses_e6dc372b6ffeF3Y83tirtHXIS2) 2026-10-31T08:58-05:00 - audit S1: lifetime and limit comments corrected (comments only)
+ * Edited by: Partner-GPT 2026-11-01T20:11-06:00 - audit F3: describe the shared B2c/OWL memo eligibility (comments only)
  *
  * Why: the page phase of an include_archived OWL call walks the supersession chain of each archived page row (two reads per hop,
  * about 60 hops per row on the Oct-27 state-model copy) and resolves each row's citations (address lookups and replacement
@@ -32,9 +32,9 @@
  * path guarantees (the body just hydrated), and a different length is refused as a cheap guard, not a proof. Contract (a)
  * (content fixed by version) is not needed: a content write moves the token whether or not it bumps the version.
  *
- * Which calls get a memo (search.ts): those with a corpus call that has a token, so not replay, not inside a caller's open
- * transaction, no TEMP shadow of state_entries, and a readable token (R0-m and the compiled default path never do). No token: no
- * memo, the original code. Under 'stale-control' (NEGATIVE CONTROL ONLY) a connection's memo, once it has state, is trusted
+ * Which calls get a memo (search.ts): eligible exhaustive page phases, for B2c as well as OWL, with a readable corpus-module
+ * token: not replay, not inside a caller's open transaction, and no TEMP shadow of state_entries. No token: no memo, the
+ * original code. Under 'stale-control' (NEGATIVE CONTROL ONLY) a connection's memo, once it has state, is trusted
  * whatever the token says; the freshness tests show it gives a different page after each write.
  *
  * Bound (SOFT limits on entry COUNTS, not on bytes, and per connection object, not per database file): entries are counted across

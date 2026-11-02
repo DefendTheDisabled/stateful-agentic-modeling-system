@@ -41,8 +41,9 @@ describe('CP-087 family seam stays private', () => {
     const { SEARCH_RANKING_FAMILY } = await import('../../src/constants.js');
     // CP-stm-114 re-pin: the b2c sentence now states the OWL regime's ranking, the `lane` rows and the literal route, and keeps
     // the preference-weighted ranking only as the earlier regime's (the unconditional preference wording is retired).
+    // F4/N1: the literal CP route requires a hyphen; all other description and label text stays pinned.
     expect(SEARCH_RANKING_DESCRIPTION).toBe(SEARCH_RANKING_FAMILY === 'b2c'
-      ? 'word, meaning and declared-trigger matches, ranked by query words found together in one passage and by meaning similarity of the entry\'s opening. With the current embedding model, a long entry that matched in a later passage can follow the ranked rows as an unranked `lane` row, and a query that is only one CP identifier or one double-quoted phrase returns only the entries containing it, else is ranked as above. Otherwise the earlier ranking can apply: meaning similarity, weighted query-term coverage and entry type, confidence and status.'
+      ? 'word, meaning and declared-trigger matches, ranked by query words found together in one passage and by meaning similarity of the entry\'s opening. With the current embedding model, a long entry that matched in a later passage can follow the ranked rows as an unranked `lane` row, and a query that is only one hyphenated CP identifier or one double-quoted phrase returns only the entries containing it, else is ranked as above. Otherwise the earlier ranking can apply: meaning similarity, weighted query-term coverage and entry type, confidence and status.'
       : 'hybrid FTS5+vector search with RRF fusion ranking.');
     expect(SEARCH_LABEL_DESCRIPTION).toBe(' class is current, record (ARCHIVE priority), ruled_out or retired; overlays lists disputed and/or status_inconsistent when superseded status and invalid_at disagree. Labels describe the entry, not its relevance or rank.');
   });

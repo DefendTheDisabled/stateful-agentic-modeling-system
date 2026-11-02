@@ -14,7 +14,7 @@
 import { describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import type { EntryPresentationFacts, OwlLaneParent, OwlLaneRowOut, OwlSinkOut } from '../../src/read/search.js';
-import { OWL_LANE_LABEL } from '../../src/read/search-owl.js';
+import { OWL_LANE_LABEL, owlExactNeedle } from '../../src/read/search-owl.js';
 import { citedCurrencyNoteClauses } from '../../src/read/cited-currency.js';
 import { owlRenderingOf, presentSearchPage, type SearchPageOptions } from '../../src/plugin/search-page.js';
 import { owlDeliveryOf } from '../../src/plugin/search-observations.js';
@@ -264,12 +264,25 @@ describe('CP-114 sams_search description', () => {
     expect(SEARCH_RANKING_DESCRIPTION.indexOf('`lane`')).toBeGreaterThan(gate);
     expect(SEARCH_RANKING_DESCRIPTION.indexOf('CP identifier')).toBeGreaterThan(gate);
     expect(SEARCH_RANKING_DESCRIPTION).toContain('a long entry that matched in a later passage can follow the ranked rows as an unranked `lane` row');
-    expect(SEARCH_RANKING_DESCRIPTION).toContain('only one CP identifier or one double-quoted phrase returns only the entries containing it, else is ranked as above');
+    expect(SEARCH_RANKING_DESCRIPTION).toContain('only one hyphenated CP identifier or one double-quoted phrase returns only the entries containing it, else is ranked as above');
     // CP-109: the entry-ID route and the citing-entry limit are other sentences, untouched; the new literal route is not an entry-ID route
     expect(SEARCH_RANKING_DESCRIPTION).not.toContain('entry ID');
     for (const d of [native, bridge]) {
       expect(d).toContain('A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone');
       expect(d).toContain('A successful ID lookup returns no entries that cite the ID');
+    }
+  });
+
+  test('literal CP wording distinguishes the router\'s hyphenated identifiers from bare CP tokens', () => {
+    expect(SEARCH_RANKING_DESCRIPTION).toContain('one hyphenated CP identifier');
+    for (const query of ['CP-114', 'CP-stm-114']) expect(owlExactNeedle(query)?.kind).toBe('cp');
+    for (const query of ['CP114', 'CP045', 'CP-stm-114 discussion']) expect(owlExactNeedle(query)).toBeNull();
+  });
+
+  test('both surfaces describe request-wide ranking rather than each home\'s local selection', () => {
+    for (const description of [native, bridge]) {
+      expect(description).toContain('Query ranking is selected for the whole request, and results are merged by score;');
+      expect(description).not.toContain('ranked as it ranks its own entries');
     }
   });
 });
