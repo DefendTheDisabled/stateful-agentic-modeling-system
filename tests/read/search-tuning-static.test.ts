@@ -58,8 +58,10 @@ test('CP-stm-083 static: full native/bridge state/file descriptions and input su
     .toEqual(['1d33de17b62372baa7188a1f088a708c63382e0cab45f5e0b55768031f51787d',
       // CP-stm-087 re-pin: the two sams_search descriptions now compose SEARCH_RANKING_DESCRIPTION/SEARCH_LABEL_DESCRIPTION
       // (Appendix A text, pinned verbatim in tests/static/cp087-family-seam.test.ts); file_search and SearchInput unchanged.
-      '4cf38785e6c15b367e5b84f5090eb62c70a997f949cfe56314500a38fee36f22',
-      '6bd19fb99cf9a304034e1969067ee90e488ebb7274d7a70aacea713cbb185e72',
+      // CP-stm-114 F4/N1: HEAD241 blocks plus only the reviewed request-wide ranking sentence reproduce these hashes;
+      // descriptor args/schemas, SearchInput/file_search and every other preservation pin are unchanged.
+      '0c9a052bad919990409976a6cee89a8f3c3575899e11040a3dfcd70ff0a001ae',
+      '5deab0a0f35653571e01c81d3b8165d921b40efa07c8e13b3301dbe882ea395b',
       // CP-stm-111 8.1 re-pin (branch Full, 2026-10-28): both file_search descriptors now take FILE_SEARCH_DESCRIPTION and
       // the path/heading descriptions from read-output-text.ts (text pinned verbatim in tests/plugin/cp111-adapters.test.ts),
       // and the bridge enum comes from FILE_CATEGORIES. Previous pins 096052cf.., 5377f42a..

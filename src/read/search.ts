@@ -592,6 +592,7 @@ export async function hybridSearch(
   // CP-stm-099 §3.5: each home returns its prefix to depth offset + page at offset 0; the merged order is sliced.
   const offset = searchOffset(input);
   const held = new Map<string, { db: Database; usable: boolean }>();
+  const planOpenFailures = new Map<string, 'unavailable' | 'error'>();
   try {
   // All remote handles opened for regime selection/phase 1 are held through phase 2 and
   // closed by the same lease's finalizer, including a query or phase-1 exception.
@@ -599,8 +600,17 @@ export async function hybridSearch(
   if (queryMode && family === 'b2c' && tuning?.family === undefined && !tuning?.owl && !tuning?.fusion && testOnlyDefaultFamily === null) {
     const homes = scope.projects.map(project => {
       if (project.home) return { db, projectId: project.result_id, meaning: vecAvailable !== false };
-      const lease = openSearchProject(project);
-      if (!lease) return { db, projectId: project.result_id, meaning: false, unavailable: true };
+      let lease: ReturnType<typeof openSearchProject> = null;
+      try { lease = openSearchProject(project); }
+      catch (error) {
+        planOpenFailures.set(project.id, 'error');
+        samsDebug.warn('search', 'Project search failed', { projectId: project.id, error: error instanceof Error ? error.message : String(error) });
+      }
+      if (!lease) {
+        if (!planOpenFailures.has(project.id)) planOpenFailures.set(project.id, 'unavailable');
+        // An unreadable home's metadata still participates in the request-wide regime decision.
+        return { db, projectId: project.result_id, meaning: false, unavailable: true };
+      }
       held.set(project.id, { db: lease.db, usable: lease.vecLoaded });
       return { db: lease.db, projectId: project.result_id, meaning: lease.vecLoaded };
     });
@@ -686,6 +696,11 @@ export async function hybridSearch(
   }
   if (OWL_PROFILE.on) xt = owlLap('x.owl_p1', xt);
   for (const [position, project] of scope.projects.entries()) {
+    const openFailure = planOpenFailures.get(project.id);
+    if (openFailure) {
+      (sources.not_searched ??= []).push(searchProjectFailure(project, openFailure));
+      continue; // Do not retry a failed plan-time open, even if the failure was transient.
+    }
     let remote: Database | undefined;
     const projectTuning = tuningFor(project);
     try {
@@ -1916,9 +1931,9 @@ async function b2Search(
   }
   if (evaluated.trace) tuning?.trace?.(evaluated.trace);
   if (delivery) for (const [id, state] of evaluated.delivery) delivery.set(id, state);
-  // CP-083 reported mode: what this project's B2c actually executed (healthy-empty is success, not failure).
+  // CP-083 reported mode: what this project's evaluated pass actually executed (healthy-empty is success, not failure).
   if (sanitized) options?.outcomes?.set('keyword', true);
-  if (queryEmbedding !== null) options?.outcomes?.set('meaning', true);
+  if (evaluated.observation.owl?.meaning ?? (queryEmbedding !== null)) options?.outcomes?.set('meaning', true);
   options?.outcomes?.set('trigger', true);
   options?.observe?.(evaluated.observation);
   // Publish no OWL part from a failed pass. In particular a per-home L1 fallback
