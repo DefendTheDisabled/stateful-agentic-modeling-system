@@ -1,6 +1,6 @@
 /** CP-stm-114: compact retained window models. No tokenization or scoring arithmetic changes.
  * Author: Partner-GPT 2026-10-31T14:39-05:00
- * Edited by: Partner-Opus 2026-11-01T20:45-06:00 — one typed array per row; occurrence-mask views; flat interned terms (memory F1/F2a/F2c).
+ * Edited by: Partner-Opus 2026-11-02T01:28-06:00 — one typed array per row; occurrence-mask views; flat interned terms (memory F1/F2a/F2c); comment fixes after the memory-delta audit (test pointer, scratch accounting).
  *
  * Terms are interned once per corpus into typed arrays (OwlTermPool), not retained as strings: a token split out of an
  * entry's lower-cased content could otherwise share, and so keep alive, that whole content string, and tens of thousands of
@@ -9,7 +9,7 @@
  * the same bits), then explicit sorted ID ranges for any set the masks cannot represent: the pieces of a model with more than
  * OWL_OCC_MAX_PIECES pieces, or a set that is not a subset of whole (never, by owlEntryModel's construction).
  * Membership and size equal the uncompacted Sets'. Iteration yields ascending term-ID order, not insertion order: no
- * consumer depends on set iteration order (tests/read/cp114-owl-term-order.test.ts shows it with order-sensitive sums).
+ * consumer depends on set iteration order (tests/read/cp114-owl-memory.test.ts, 'memory F2a', shows it with order-sensitive sums).
  */
 import { owlOccurrence, OWL_OCC_MAX_PIECES, OWL_OCC_PIECE, type OwlEntryModel, type OwlTerms } from './search-owl.js';
 
@@ -110,7 +110,9 @@ const OCC_SPAN = 2 ** 31; // occurrence masks are < 2^31 (highest bit OWL_OCC_PI
 const PACK_IDS = 2 ** 22; // id * 2^31 + occ stays an exact double below 2^53
 
 /** Build scratch, reused across rows: a corpus build allocates only each row's retained array, not per-row temporaries
- * interleaved with it (which fragment the allocator and keep pages resident). */
+ * interleaved with it (which fragment the allocator and keep pages resident). Process-wide and outside the corpus estimate
+ * and budgets: 16 bytes per slot, 64 KiB at the initial 4,096 slots, growing only for a row whose whole vocabulary exceeds
+ * the current size (largest measured on the three largest homes, archived rows included: 2,852 terms). */
 let IDS = new Uint32Array(4096), OCCS = new Uint32Array(4096), KEYS = new Float64Array(4096);
 const COUNT = new Int32Array(32);
 

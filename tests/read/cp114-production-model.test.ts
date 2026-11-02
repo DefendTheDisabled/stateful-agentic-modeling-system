@@ -16,7 +16,7 @@ describe('CP114 production compact models', () => {
       content: Array.from({ length: 3400 }, (_, i) => `Paragraph ${i} calibration_${i % 5} harbour and ledger.\n\n`).join('') },
   ];
   // Memory F2a: iteration yields the same members in ascending term-ID order, not insertion order; no consumer depends on
-  // set order (tests/read/cp114-owl-term-order.test.ts). Membership, size and the stored occurrence masks are exact.
+  // set order (tests/read/cp114-owl-memory.test.ts, 'memory F2a'). Membership, size and the stored occurrence masks are exact.
   test('membership, size and occurrence are the same, with one integer array per retained row', () => {
     const pool = new OwlTermPool();
     for (const text of texts) {
@@ -53,6 +53,43 @@ describe('CP114 production compact models', () => {
     expect(pool.size).toBe(seen.size);
     expect(pool.chars).toBe([...seen.keys()].reduce((n, t) => n + t.length, 0));
     expect(pool.bytes).toBeGreaterThan(2 * pool.chars);
+  });
+  test('a full-hash collision of equal length is told apart by its code units', () => {
+    // Same-length pairs with equal 32-bit FNV-1a hashes (the pool's hash), found offline. A pool that trusted hash + length
+    // without comparing units would give the second term the first one's ID.
+    const fnv = (s: string) => { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193); return h | 0; };
+    const pairs = [['kvsdatov', 'arohqhqj'], ['kdaxopsn', 'kfgjstox'], ['czitcren', 'ibyhklct']] as const;
+    const pool = new OwlTermPool();
+    for (const [a, b] of pairs) {
+      expect(fnv(a)).toBe(fnv(b)); expect(a.length).toBe(b.length); expect(a).not.toBe(b);
+      const ia = pool.intern(a);
+      expect(pool.id(b)).toBeUndefined();
+      const ib = pool.intern(b);
+      expect(ib).not.toBe(ia);
+      expect([pool.id(a), pool.id(b), pool.term(ia), pool.term(ib)]).toEqual([ia, ib, a, b]);
+    }
+    const plain = owlEntryModel({ entry_id: 'unit:9', title: 'kvsdatov', summary: null, subject: null, section: null, tags: null, triggers: null,
+      content: 'czitcren and other words' }, 'unit');
+    const compact = compactOwlModel(plain, pool);
+    for (const [a, b] of pairs) for (const t of [a, b]) {
+      expect(compact.whole.has(t)).toBe(plain.whole.has(t));
+      expect(compact.header.has(t)).toBe(plain.header.has(t));
+    }
+  });
+  test('a set that is not a subset of whole is kept as an explicit range, not read through the masks', () => {
+    // owlEntryModel never builds one; compactOwlModel must still represent it exactly (the explicit-range branch).
+    const plain = owlEntryModel(texts[0]!, 'unit'), pool = new OwlTermPool();
+    const extra = new Set([...plain.header, 'outside_whole_term']), piece = new Set([...plain.whole].slice(0, 2).concat('another_outsider'));
+    expect(plain.whole.has('outside_whole_term')).toBe(false);
+    const odd = { ...plain, header: extra, pieces: [piece, ...plain.pieces.slice(1)] };
+    const compact = compactOwlModel(odd, pool);
+    for (const [mine, theirs] of [[compact.header, extra], [compact.pieces[0]!, piece], [compact.whole, plain.whole], [compact.head, plain.head]] as const) {
+      expect(mine.size).toBe(theirs.size);
+      expect(new Set(mine)).toEqual(new Set(theirs));
+      for (const t of [...extra, ...piece, ...plain.whole, 'absent_confusable']) expect(mine.has(t)).toBe(theirs.has(t));
+    }
+    expect(compact.whole.has('outside_whole_term')).toBe(false);
+    for (const t of plain.whole) expect(owlOccurrence(compact, t)).toBe(owlOccurrence(odd, t));
   });
   test('frozen scores, ties, exact route and holder selections are bit-identical', () => {
     const pool = new OwlTermPool(), plain = texts.map(t => owlEntryModel(t, 'unit'));
