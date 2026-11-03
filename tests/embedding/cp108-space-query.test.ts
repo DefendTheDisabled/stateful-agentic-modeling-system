@@ -200,10 +200,12 @@ describe('CP108 spaceServableHere: sticky conditions park, transient ones do not
     expect(entries({ embeddingMode: 'gpu', runtimeRoot: r, supervisorEntry: join(r, 'arms-supervisor.ts'), workerEntry: join(r, 'fault-worker.ts') }))
       .toEqual(['arms-supervisor.ts', 'fault-worker.ts']);
   });
-  test('the static precondition refuses other platforms (the engine build is Windows x64 only)', () => {
+  test('the static precondition admits Windows/Linux x64 only (CP121 adds the Linux engine)', () => {
     expect(spaceBrokerPrecondition(QWEN3_8B_SPACE, { embeddingMode: 'gpu' }, { os: 'win32', arch: 'x64' })).toBeNull();
-    expect(spaceBrokerPrecondition(QWEN3_8B_SPACE, { embeddingMode: 'gpu' }, { os: 'linux', arch: 'x64' })).toBe('space_unavailable_here');
+    expect(spaceBrokerPrecondition(QWEN3_8B_SPACE, { embeddingMode: 'gpu' }, { os: 'linux', arch: 'x64' })).toBeNull();
     expect(spaceBrokerPrecondition(QWEN3_8B_SPACE, { embeddingMode: 'gpu' }, { os: 'win32', arch: 'arm64' })).toBe('space_unavailable_here');
+    expect(spaceBrokerPrecondition(QWEN3_8B_SPACE, { embeddingMode: 'gpu' }, { os: 'linux', arch: 'arm64' })).toBe('space_unavailable_here');
+    expect(spaceBrokerPrecondition(QWEN3_8B_SPACE, { embeddingMode: 'gpu' }, { os: 'darwin', arch: 'x64' })).toBe('space_unavailable_here');
   });
   test.skipIf(process.platform !== 'win32')('setup refusal and a card too small are unservable; the in-process cell says so', () => {
     const t = tool(); registerSpaceContext([t], { embeddingMode: 'gpu', runtimeRoot: root() });

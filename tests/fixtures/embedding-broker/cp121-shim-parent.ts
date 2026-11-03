@@ -12,7 +12,7 @@ const prepared = process.argv[3] === 'no-freeze' ? null : prepareLinuxWorker(LIN
 if (prepared && !prepared.ok) throw new Error('fixture_worker_guard_failed');
 const worker = readLinuxIdentity(process.pid, readLinuxScope())!;
 const spec = buildLlamaShimLaunchSpec({ workingDirectory: process.argv[2]!, cacheRoot: process.argv[2]!, interpreterProof: proof, worker,
-  workerGeneration: 'a'.repeat(32) });
+  workerGeneration: process.argv[4] ?? 'a'.repeat(32) });
 if (!spec.ok) throw new Error(spec.reason);
 if (process.argv[3]?.startsWith('shim-mutant-')) {
   const index = spec.spec.arguments.findIndex(value => value.endsWith('/llama-shim.ts'));

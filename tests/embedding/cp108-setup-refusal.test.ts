@@ -236,14 +236,17 @@ describe('CP108 S1-01: a latched setup refusal is retried after a watched file c
 describe('CP108 S1-02: a port exhaustion stays on CP-106\'s counted path and names itself in the incident', () => {
   test('host facts carry port_unavailable into the incident log; setup refusal is not taken; OOM control keeps its cause', () => {
     const dir = directory('port-incident'), at = Date.now();
-    const facts = (failure: LlamaFailure) => {
+    const facts = (failure: LlamaFailure, platform: 'win32' | 'linux' = 'win32') => {
       const classifier = new GpuStderrClassifier(); classifier.feed(Buffer.from(failure.stderrLine()));
-      const receiver = { effectiveProvider: 'llamacpp-cuda', lastIncident: { workerGeneration: 'c'.repeat(32), retiring: false,
+      const receiver = { effectiveProvider: 'llamacpp-cuda', deps: { custody: { platform } }, lastIncident: { workerGeneration: 'c'.repeat(32), retiring: false,
         readyAtMs: null, requestsServed: 0, inFlight: null, exitCode: 73, stderr: { classifier } } };
       return { facts: BrokerWorkerHost.prototype.gpuFailureFacts.call(receiver as never)!,
         refusal: BrokerWorkerHost.prototype.setupRefusal.call(receiver as never) };
     };
     const port = facts(new LlamaFailure('port_unavailable')), oom = facts(new LlamaFailure('gpu_incident', 'gpu_out_of_memory'));
+    expect(port.facts.binding).toBe('llamacpp-cuda/q8_0'); // Windows label preserved
+    const linux = facts(new LlamaFailure('port_unavailable'), 'linux');
+    expect(linux.facts.binding).toBe('llamacpp-cuda-linux/q8_0'); expect(linux.facts.cause).toBe('port_unavailable'); expect(linux.refusal).toBeNull();
     expect(port.refusal).toBeNull(); expect(port.facts.cause).toBe('port_unavailable');
     expect(oom.refusal).toBeNull(); expect(oom.facts.cause).toBe('gpu_out_of_memory');
     for (const f of [port.facts, oom.facts]) {
