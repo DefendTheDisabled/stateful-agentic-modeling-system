@@ -27,9 +27,11 @@ import type { Database } from 'bun:sqlite';
  * unchanged by version 3. A reader treats version >= 2 as the CP-stm-099 shape and reads the version-3 keys when present;
  * every version-2 key keeps its meaning.
  * 4 (CP-stm-120, JSON payload only; no DDL; additive): search events add `timing` { query_vector_ms, rank_ms, present_ms },
- * `presentation.displaced_for_lane` (OWL regimes: ranked rows stepped down to make room for lane rows), `form` ('span' |
- * 'excerpt') on delivered `owl.lane.rows`, and `owl_corpus` { state, rows_built, est_mib, evicted } on a target whose
- * ranking pass used OWL's retained corpus. Every version-3 key keeps its meaning; a version-3 reader reads version 4.
+ * `presentation.displaced_for_lane` (OWL regimes: ranked rows stepped down to make room for lane rows) and the same marker
+ * (`displaced_for_lane: true`) on each such `page` row, `form` ('span' | 'excerpt') on delivered `owl.lane.rows`, and
+ * `owl_corpus` { state ('cold' | 'rebuilt' | 'trusted' | 'revalidated'), new_handle, rows_built, est_mib, evicted } on a
+ * target whose ranking pass used OWL's retained corpus ({ state: 'uncached' } when retention is off). `timing` is null
+ * when ranking threw and absent when the caller did not measure. Every version-3 key keeps its meaning; a version-3 reader reads version 4.
  * From version 4 an OWL page may show a lane row's span as an excerpt and step down its lowest ranked rows for it.
  */
 export const SEARCH_OBSERVATION_PAYLOAD_VERSION = 4;
