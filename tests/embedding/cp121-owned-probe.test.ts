@@ -22,6 +22,12 @@ test('owned probe: empty stdin, concurrent stdout/stderr, exact successful exit'
 test('owned probe: nonzero is reported, rather than assumed success', async () => {
   expect((await run('process.exit(7)')).exitCode).toBe(7);
 });
+test('owned probe: stdout and stderr cannot synthesize one device line', async () => {
+  const result = await run('process.stdout.write("CUDA0: public (16384 MiB, "); process.stderr.write("10000 MiB free)\\n")');
+  expect(result.exitCode).toBe(0);
+  expect(result.text).toBe('CUDA0: public (16384 MiB, \n10000 MiB free)\n');
+  expect(result.text).not.toContain('CUDA0: public (16384 MiB, 10000 MiB free)');
+});
 test('owned probe: timeout and overflow terminate and reap, with bounded retained output', async () => {
   expect(await run('setInterval(()=>{}, 1000)', { timeoutMs: 50 })).toMatchObject({ timedOut: true });
   const result = await run('while(true) { process.stdout.write("x".repeat(8192)); process.stderr.write("y".repeat(8192)); }');

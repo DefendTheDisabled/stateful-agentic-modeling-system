@@ -30,15 +30,17 @@ export async function runOwnedProbe(executable: string, args: readonly string[],
   // Close the race between the initial check and listener installation.
   if (options.signal?.aborted) onAbort();
   const timer = setTimeout(() => { timedOut = true; kill(); }, options.timeoutMs);
-  const chunks: Buffer[] = [];
+  // Preserve stream boundaries: interleaved chunks can invent or split a CUDA0 line.
+  // The raw-child byte budget excludes the single separator added to rendered text.
+  const chunks: Buffer[][] = [[], []];
   let size = 0;
-  const drain = async (reader: ReadableStreamDefaultReader<Uint8Array>) => {
+  const drain = async (reader: ReadableStreamDefaultReader<Uint8Array>, stream: number) => {
     try {
       while (true) {
         const next = await reader.read(); if (next.done) break;
         const bytes = next.value;
         if (size + bytes.byteLength > options.maxOutputBytes) { overflow = true; kill(); continue; }
-        if (!overflow) { size += bytes.byteLength; chunks.push(Buffer.from(bytes)); }
+        if (!overflow) { size += bytes.byteLength; chunks[stream]!.push(Buffer.from(bytes)); }
       }
     } finally { reader.releaseLock(); }
   };
@@ -49,7 +51,8 @@ export async function runOwnedProbe(executable: string, args: readonly string[],
     const exitCode = await child.exited;
     const results = await drained;
     if (results.some(result => result.status === 'rejected')) throw new Error('OWNED_PROBE_STREAM_FAILED');
-    return { exitCode, text: Buffer.concat(chunks).toString('utf8'), overflow, timedOut, aborted };
+    const text = chunks.map(parts => Buffer.concat(parts).toString('utf8')).filter(Boolean).join('\n');
+    return { exitCode, text, overflow, timedOut, aborted };
   } finally {
     clearTimeout(timer);
     options.signal?.removeEventListener('abort', onAbort);

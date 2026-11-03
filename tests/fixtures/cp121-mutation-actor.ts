@@ -15,6 +15,7 @@ const mutations: Record<string, [string, string, string]> = {
   served_os_ignored: ['client.ts', "const servedBinding = served.executionProvider === 'llamacpp-cuda' && (served.os as string) === 'linux'\n      ? 'llamacpp-cuda-linux/q8_0' : formatProfileBinding(served);", 'const servedBinding = formatProfileBinding(served);'],
   overflow_ignored: ['owned-probe.ts', 'overflow = true; kill(); continue;', 'kill(); continue;'],
   stale_check: ['visibility.ts', 'check.atMs >= latestMeasurement && ', ''],
+  streams_joined: ['owned-probe.ts', ".filter(Boolean).join('\\n')", ".filter(Boolean).join('')"],
 };
 const change = mutations[mutation];
 let changed = false;
@@ -68,6 +69,10 @@ try {
 const probe = await runOwnedProbe(process.execPath, ['--no-env-file', '-e', 'console.log("x".repeat(1024))'],
   { cwd: root, env: { BUN_BE_BUN: '1' }, timeoutMs: 3000, maxOutputBytes: 16 });
 assert.equal(probe.overflow, true, 'overflow_ignored');
+const separated = await runOwnedProbe(process.execPath, ['--no-env-file', '-e',
+  'process.stdout.write("CUDA0: public (16384 MiB, "); process.stderr.write("10000 MiB free)\\n")'],
+  { cwd: root, env: { BUN_BE_BUN: '1' }, timeoutMs: 3000, maxOutputBytes: 1024 });
+assert.equal(separated.text, 'CUDA0: public (16384 MiB, \n10000 MiB free)\n', 'streams_joined');
 // The unmodified provider/client control is also run by cp121-binding-provenance.test.ts.
 if (change) assert(changed, 'mutation must actually be installed');
 console.log(JSON.stringify({ mutation, verdict: 'all invariants held' }));
