@@ -8,7 +8,9 @@ import { installProvenanceTriggers, missingProvenanceTriggers, provenanceTrigger
   INDEX_TABLES_RECREATED_KEY, VECTOR_PROVENANCE_MIGRATION_VERSION } from '../core/schema.js';
 import { clearVectorFamilyProvenance, VECTOR_SOURCES } from '../embedding/vector-family.js';
 import { installCoverageLogTriggers } from '../embedding/vector-coverage.js';
-import { canStoreInto, vectorProvenanceAvailable } from '../embedding/vector-space.js';
+import { canStoreInto, QWEN3_8B_SPACE, vectorProvenanceAvailable } from '../embedding/vector-space.js';
+import { spaceHealth, subscribeSpaceHealth } from '../embedding/space-health.js';
+import { spaceRecoveryRetryAt } from '../embedding/space-query.js';
 import { embedPendingChunks } from '../session/session-embeddings.js';
 import { createSliceController } from '../session/background-slice.js';
 import { samsDebug } from '../core/debug.js';
@@ -18,7 +20,8 @@ import { loadGpuRecoverySnapshot } from '../embedding/broker/failure-record.js';
 import { auditVectorCurrency, runVectorCurrencyJob } from './vector-currency.js';
 import { backfillStateEntryEmbeddings, reconcileStateEntryEmbeddingStatus } from './state-entry-backfill.js';
 import { createEmbeddingDrainResumer, RESUME_NO_PROGRESS_LIMIT, type EmbeddingDrainResult } from './embedding-drains.js';
-import { createFamilyWorkTracker, defaultSpaceProviderResolver, drainSpaceFamilies, type SpaceProviderResolver } from './space-migration.js';
+import { createFamilyWorkTracker, defaultSpaceProviderResolver, drainSpaceFamilies, maintainedFamilies, nextFamilyRetryAt,
+  type SpaceProviderResolver } from './space-migration.js';
 import { clearRebuiltSpaceFamilies, createSpaceSwitchSupervisor, sweepPieceSets, type SpaceSwitchEnvironment } from './space-switch.js';
 import { spaceFamilySetForTable, VECTOR_CONSUMERS } from '../embedding/space-families.js';
 import { bindEmbeddingRecovery, embeddingDrainWork, emptyEmbeddingWork, readParkedEmbeddingWork,
@@ -106,6 +109,10 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
   let disposed = false;
   let running: Promise<EmbeddingDrainResult> | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let retryTimer: unknown = null;
+  let retryThrough = -1;
+  let outageDemand = false;
+  let spaceBlocked = false;
   let pump: GpuRecoveryPump | null = null;
   let started = false;
   let reconciled = false;
@@ -114,7 +121,15 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
   const work = () => live() && options.vecAvailable ? embeddingDrainWork(db, provider) : emptyEmbeddingWork();
   // CP-stm-108 §12.2: non-nomic families, counted only while their realm serves (providerForSpace). Nomic's parked
   // record and its recovery pump keep counting nomic's own work.
-  const resolver = options.spaceResolver ?? defaultSpaceProviderResolver(provider);
+  const resolveSpace = options.spaceResolver ?? defaultSpaceProviderResolver(provider);
+  const resolver: SpaceProviderResolver = spaceId => {
+    const result = resolveSpace(spaceId);
+    if (spaceId === QWEN3_8B_SPACE.spaceId) {
+      outageDemand = !result.provider && (result.reason === 'gpu_recovering' || result.reason === 'gpu_needs_attention');
+      spaceBlocked = !result.provider && !outageDemand;
+    }
+    return result;
+  };
   const switcher = options.spaceSwitch && options.vecAvailable ? createSpaceSwitchSupervisor(db, options.spaceSwitch, resolver) : null;
   // A nudge-only run's advance (GPT audit F4): a target still filling or deferred, or an active family still catching up,
   // is recounted only once that could have changed (the supervisor's PendingSince), not on every message. A run whose
@@ -275,6 +290,38 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
     pump.start();
   }
 
+  const retryNow = () => (options.pumpClock?.now ?? Date.now)();
+  function cancelRetry(): void {
+    if (retryTimer === null) return;
+    (options.pumpClock?.clearTimer ?? (handle => clearTimeout(handle as ReturnType<typeof setTimeout>)))(retryTimer);
+    retryTimer = null;
+  }
+  /** One deadline for 8B row backoff and an 8B-only outage. No polling or new drain path. A due request that cannot
+   * admit an unchanged old row/deadline is tried once; a later real event or a new backoff deadline can try it again. */
+  function refreshRetry(): void {
+    cancelRetry();
+    if (!live() || running || !provider || !options.vecAvailable) return;
+    try {
+      const families = maintainedFamilies(db).filter(f => f.set.space.spaceId === QWEN3_8B_SPACE.spaceId);
+      if (!families.length || spaceBlocked || spaceHealth(QWEN3_8B_SPACE.spaceId).state === 'unservable') return;
+      const tables = families.flatMap(f => f.set.pieces ? [f.set.lead, f.set.pieces] : [f.set.lead]);
+      const rowAt = nextFamilyRetryAt(db, tables, retryThrough);
+      const outageAt = spaceRecoveryRetryAt(provider, QWEN3_8B_SPACE.spaceId, retryNow());
+      // An outage with unreadable records does not authorize row retries before its recovery gate admits them.
+      if (outageDemand && outageAt === null) return;
+      const at = rowAt === null ? (outageDemand ? outageAt : null) : Math.max(rowAt, outageAt ?? 0);
+      if (at === null || at <= retryThrough) return;
+      const set = options.pumpClock?.setTimer ?? ((cb: () => void, delay: number) => setTimeout(cb, delay));
+      retryTimer = set(() => {
+        retryTimer = null;
+        if (!live()) return;
+        retryThrough = retryNow();
+        void runtime.resume('due').catch(logError);
+      }, Math.max(0, at - retryNow()));
+      (retryTimer as { unref?: () => void }).unref?.();
+    } catch (error) { logError(error); }
+  }
+
   const runtime: StartedEmbeddingRecovery = {
     start() {
       if (started || !live()) return;
@@ -289,6 +336,7 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
     },
     resume(trigger: EmbeddingResumeTrigger = 'maintenance') {
       if (!live()) return Promise.resolve(emptyResult(true));
+      cancelRetry();
       if (trigger !== 'nudge') requests++;
       if (running) return running;
       fullRun = false; counted = false; runTrigger = trigger;
@@ -331,6 +379,7 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
       }).finally(() => {
         if (running === active) running = null;
         refreshPump();
+        refreshRetry();
         // A full request that arrived after this run's last count: run again (only a run that reached its counts, so a
         // run that could not take the lease or failed earlier does not loop; the next resume of any kind serves it).
         if (counted && served < requests && live()) {
@@ -350,8 +399,10 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
       disposed = true;
       abort.abort();
       if (timer !== null) { clearTimeout(timer); timer = null; }
+      cancelRetry();
       pump?.dispose();
       unsubscribe();
+      unsubscribeSpace();
       options.signal.removeEventListener('abort', onAbort);
       for (const unbind of unbinds) unbind();
     },
@@ -361,6 +412,11 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
     if (!live()) return;
     refreshPump();
     if (available()) void runtime.resume('recovery').catch(logError);
+  });
+  const unsubscribeSpace = subscribeSpaceHealth(QWEN3_8B_SPACE.spaceId, () => {
+    if (!live()) return;
+    if (spaceHealth(QWEN3_8B_SPACE.spaceId).state === 'ready' && outageDemand) void runtime.resume('recovery').catch(logError);
+    else refreshRetry();
   });
   const unbinds = [db, ...(options.aliases ?? [])].map(alias => bindEmbeddingRecovery(alias, runtime));
   const onAbort = () => runtime.dispose();

@@ -44,13 +44,16 @@ function unsharedCompositions(): WeakMap<SpaceBrokerOptions, Extract<ReturnType<
 
 const NOMIC_CPU_LABEL = labelFor('cpu/q8')!;
 
+function recoverySnapshot(options: SpaceBrokerOptions, now: number) {
+  const dir = spaceRuntimeDirectory(options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch().path, QWEN3_8B_SPACE);
+  return loadGpuRecoverySnapshot(dir, { nowMs: now, bootEpochMs: machineBootEpochMs() });
+}
 /** The realm's own CP-106 schedule. Read-only: it neither elects nor writes a record. */
 function recoveryGate(options: SpaceBrokerOptions, now: number):
   { readonly due: true } | { readonly due: false; readonly reason: 'gpu_recovering' | 'gpu_needs_attention' } {
   try {
-    const dir = spaceRuntimeDirectory(options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch().path, QWEN3_8B_SPACE);
     // The boot epoch is the machine's, read from the real clock; `now` is only the evaluation time.
-    const snapshot = loadGpuRecoverySnapshot(dir, { nowMs: now, bootEpochMs: machineBootEpochMs() });
+    const snapshot = recoverySnapshot(options, now);
     if (snapshot.recordsUnusable) return { due: false, reason: 'gpu_recovering' };
     if (now >= snapshot.earliestRetryAtMs) return { due: true };
     return { due: false, reason: snapshot.state === 'needs_attention' ? 'gpu_needs_attention' : 'gpu_recovering' };
@@ -116,6 +119,17 @@ export function spaceServableHere(base: EmbeddingProvider, spaceId: string):
   { readonly servable: true } | { readonly servable: false; readonly reason: MeaningSkipReason } {
   const gate = spaceGate(base, spaceId);
   return gate.kind === 'refused' ? { servable: false, reason: gate.reason } : { servable: true };
+}
+
+/** The opened project's continuation may wake ordinary due work at this deadline. No composition, election or probe;
+ * sticky refusals and unusable records supply no retry permission. The caller still uses spaceProviders at the wake. */
+export function spaceRecoveryRetryAt(base: EmbeddingProvider, spaceId: string, now = Date.now()): number | null {
+  try {
+    const gate = spaceGate(base, spaceId);
+    if (gate.kind !== 'served' || !gate.outage) return null;
+    const snapshot = recoverySnapshot(gate.options, now);
+    return snapshot.recordsUnusable ? null : snapshot.earliestRetryAtMs;
+  } catch { return null; }
 }
 
 /** Both classes for one space: foreground for questions, background for stream B's drains. */

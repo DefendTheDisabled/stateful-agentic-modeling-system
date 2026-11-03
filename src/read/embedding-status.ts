@@ -652,6 +652,15 @@ function renderConsumers(db: Database, ctx: SpaceStatusContext, statuses: readon
       lines.push(retryingRowsText(name, model, total, [...new Set(rowids)].map(id => labels.get(id)!), family.role));
       anomalies.push(`${name}: ${total} ${rowNoun(name, total)} failed to embed in ${model} three or more times; see vector_provenance.consumers`);
     }
+    // The first failure can strand a row too; this observation is independent of S2's three-attempt warning and of
+    // full source coverage counts. No extra line (or output field) when the family has no work rows.
+    for (const family of [s.active, s.target, s.retained]) {
+      const work = family?.retryWork;
+      if (!family || !work) continue;
+      lines.push(`retry work in ${family.spaceId ?? family.table} (${family.role}): ${work.waiting} waiting family-work rows; `
+        + `${work.overdue} overdue${work.oldestDueAt === null ? '' : `; oldest due ${new Date(work.oldestDueAt).toISOString()}`}`
+        + '; deadlines only, not proof that source and service gates admit these rows');
+    }
     // 7. Pin, or what this computer selects.
     lines.push(...selectionLines(s, ctx));
     consumers[name] = lines;
