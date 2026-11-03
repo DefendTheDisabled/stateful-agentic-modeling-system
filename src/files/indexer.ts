@@ -24,7 +24,7 @@ import { FileScope, type FileScopeConfig } from './scope.js';
 import { fileRow, fileRows, fileRun, fileWrite } from './db.js';
 import { isSqliteBusy } from '../core/short-busy.js';
 import { FILE_INDEX_LAYOUT_VERSION } from '../constants.js';
-import { attachFileProducer, assertFileProducer, FileSourceStateError, markFileVectorCleanup, failFileSourceRun, fileSourceState, type FileProducerToken } from './source-state.js';
+import { attachFileProducer, assertFileProducer, FileSourceStateError, markFileVectorCleanup, failFileSourceRun, fileSourceState, type FileProducerToken, type FileRemovalCounts } from './source-state.js';
 import { FILE_VALID_SPAN_SQL } from '../core/file-layout-schema.js';
 import { embedDrainBatch, markUnembeddable } from '../embedding/drain-batch.js';
 import { canStoreInto, storeVector } from '../embedding/vector-space.js';
@@ -153,15 +153,22 @@ function sameSnapshot(a: FileManifestSnapshot | null, b: FileManifestSnapshot | 
 /** Deletion is scoped and atomic, including the registered file families; source files are never removed. */
 export function removeIndexedFile(db: Database, path: string, token?: FileProducerToken, ops: FileSourceFamilyOps = registeredFileFamilies,
   expected?: FileManifestSnapshot | null): number {
+  return removeIndexedFileWithCounts(db, path, token, ops, expected).chunks;
+}
+
+/** Reconciliation needs to distinguish a removed blank file from a fenced/no-op removal (both have zero chunks). */
+export function removeIndexedFileWithCounts(db: Database, path: string, token?: FileProducerToken,
+  ops: FileSourceFamilyOps = registeredFileFamilies, expected?: FileManifestSnapshot | null): FileRemovalCounts {
   return fileWrite(db, () => {
     if (token) assertFileProducer(db, token);
-    if (expected !== undefined && !sameSnapshot(expected, snapshot(db, path))) return 0;
+    if (expected !== undefined && !sameSnapshot(expected, snapshot(db, path))) return { manifests: 0, chunks: 0 };
     const old = fileRow<{ id: number }>(db, 'SELECT id FROM project_file_manifest WHERE file_path=?', path);
-    if (!old) return 0;
+    if (!old) return { manifests: 0, chunks: 0 };
     const ids = fileRows<{ id: number }>(db, 'SELECT id FROM project_files WHERE file_id=?', old.id).map(row => row.id);
     const clean = ops.remove(db, ids); if (clean.pending) markFileVectorCleanup(db, true);
-    fileRun(db, 'DELETE FROM project_file_manifest WHERE id=?', old.id);
-    return ids.length;
+    // RETURNING counts the manifest itself, not Bun's changes total including cascades/FTS triggers.
+    const deleted = fileRow<{ id: number }>(db, 'DELETE FROM project_file_manifest WHERE id=? RETURNING id', old.id);
+    return { manifests: deleted ? 1 : 0, chunks: ids.length };
   });
 }
 
