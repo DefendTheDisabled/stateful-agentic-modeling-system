@@ -9,7 +9,8 @@ import { canonicalComparedCore } from './execution-profile.js';
 import { buildLlamaComparedCore, isLlamaUnitItems, type LlamaUnitItems } from './llama-profile.js';
 import { LlamaFailure, startLlamaNative, type LlamaNative } from './llama-native.js';
 import { parseWorkerRelease, parseEmbeddingRequestBytes, recoverRequestId, decodeUtf8Strict,
-  encodeFailureHeader, encodeSuccessHeader, encodeVectorPayload } from './protocol.js';
+  encodeFailureHeader, encodeSuccessHeader, encodeVectorPayload, encodeServerGuarded, parseServerGo, serverGoMatches,
+  type LinuxServerGoFrame, type LinuxServerGuardedFrame } from './protocol.js';
 import { EXIT_WORKER_BAD_PROFILE, EXIT_WORKER_FATAL, EXIT_WORKER_PROTOCOL } from './constants.js';
 import { prepareDocumentForSpace, QWEN_TEXT_PREPARATION_ID } from '../text-preparation.js';
 
@@ -33,6 +34,15 @@ export async function runLlamaWorker(options: LlamaWorkerOptions): Promise<void>
   const reserved = reserveStdoutForProtocol();
   const sink: ByteSink = { write: bytes => reserved.writeProtocol(bytes), once: (event, listener) => process.stdout.once(event, listener) };
   const reader = new FrameReader('request'), pending: Uint8Array[] = [];
+  // Linux-only irreversible prelude; never runs in a Windows process or host.
+  const linuxBootstrap = process.platform === 'linux' ? await import('./linux-bootstrap.js') : null;
+  const linuxPrepared = linuxBootstrap?.prepareLinuxWorker('linux-x64-llama-worker/1') ?? null;
+  if (linuxPrepared && !linuxPrepared.ok) {
+    if (linuxPrepared.refusal) await writeFrame(sink, encodeResponseFrame(JSON.stringify(linuxPrepared.refusal)));
+    throw new Error('linux_worker_sandbox_unavailable');
+  }
+  const interpreterProof = linuxBootstrap ? (await import('./launch.js')).executingInterpreterProof(import.meta.path, 'cp121-llama-worker') : null;
+  const linuxState: { release: import('./linux-bootstrap.js').LinuxWorkerRelease | null } = { release: null };
   const profile = buildLlamaComparedCore(options.unitItems), canonical = canonicalComparedCore(profile);
   let released = false, closed = false, pumping = false, generation: string | null = null;
   let failure: unknown = null;
@@ -40,7 +50,14 @@ export async function runLlamaWorker(options: LlamaWorkerOptions): Promise<void>
   let release!: (valid: boolean) => void, finish!: () => void;
   const releaseFrame = new Promise<boolean>(resolve => { release = resolve; });
   const finished = new Promise<void>(resolve => { finish = resolve; });
-  const end = () => { closed = true; release(false); finish(); };
+  let serverPermission: { readonly expected: LinuxServerGuardedFrame; readonly resolve: (go: LinuxServerGoFrame | null) => void } | null = null;
+  const end = () => { closed = true; release(false); serverPermission?.resolve(null); serverPermission = null; finish(); };
+  const serverGuarded = async (frame: LinuxServerGuardedFrame): Promise<LinuxServerGoFrame | null> => {
+    if (closed || !released || frame.workerGeneration !== generation || serverPermission) return null;
+    const answer = new Promise<LinuxServerGoFrame | null>(resolve => { serverPermission = { expected: frame, resolve }; });
+    try { await writeFrame(sink, encodeResponseFrame(encodeServerGuarded(frame))); return await answer; }
+    finally { serverPermission = null; }
+  };
   const fail = async (id: string, reason: Parameters<typeof encodeFailureHeader>[2]) => {
     await writeFrame(sink, encodeResponseFrame(encodeFailureHeader(id, generation, reason)));
   };
@@ -80,9 +97,26 @@ export async function runLlamaWorker(options: LlamaWorkerOptions): Promise<void>
       reader.push(bytes);
       for (const frame of reader.drain()) {
         if (!released) {
-          const text = decodeUtf8Strict(frame.jsonBytes), go = text.ok ? parseWorkerRelease(text.value) : null;
-          if (!go?.ok) throw new Error('LLAMA_WORKER_PROTOCOL');
-          released = true; generation = go.value.workerGeneration; release(true);
+          const text = decodeUtf8Strict(frame.jsonBytes);
+          if (!text.ok) throw new Error('LLAMA_WORKER_PROTOCOL');
+          if (linuxBootstrap) {
+            linuxState.release = linuxBootstrap.parseLinuxWorkerRelease(text.value);
+            if (!linuxState.release || !linuxPrepared?.ok || !linuxBootstrap.acceptLinuxWorkerRelease(linuxState.release, linuxPrepared)) {
+              throw new Error('LLAMA_WORKER_PROTOCOL');
+            }
+            generation = linuxState.release.workerGeneration;
+          } else {
+            const go = parseWorkerRelease(text.value);
+            if (!go.ok) throw new Error('LLAMA_WORKER_PROTOCOL');
+            generation = go.value.workerGeneration;
+          }
+          released = true; release(true);
+        } else if (linuxBootstrap) {
+          const text = decodeUtf8Strict(frame.jsonBytes), go = text.ok ? parseServerGo(text.value) : null;
+          if (go) {
+            // Delayed replies for a previous attempt/generation never authorize another child.
+            if (serverPermission && serverGoMatches(go, serverPermission.expected)) serverPermission.resolve(go);
+          } else pending.push(frame.jsonBytes);
         } else pending.push(frame.jsonBytes);
       }
       backgroundPump();
@@ -90,9 +124,17 @@ export async function runLlamaWorker(options: LlamaWorkerOptions): Promise<void>
   };
   process.stdin.on('data', data); process.stdin.on('end', end); process.stdin.on('close', end);
   try {
+    if (linuxPrepared?.ok) await writeFrame(sink, encodeResponseFrame(JSON.stringify(linuxPrepared.ack)));
     // THE RELEASE GATE. startLlamaNative owns the closure's only process-launch function.
     if (!await releaseFrame || closed) { if (failure) throw failure; return; }
-    native = await startLlamaNative({ modelsRoot: options.modelsRoot, profile, receiptPath: options.receiptPath, scratchRoot: process.cwd() });
+    const linuxRelease = linuxState.release;
+    if (linuxBootstrap && (!linuxPrepared?.ok || !linuxRelease || !linuxBootstrap.acceptLinuxWorkerRelease(linuxRelease, linuxPrepared))) {
+      throw new Error('linux_model_permission_changed');
+    }
+    native = await startLlamaNative({ modelsRoot: options.modelsRoot, profile, receiptPath: options.receiptPath, scratchRoot: process.cwd(),
+      ...(linuxRelease && linuxPrepared?.ok && interpreterProof ? { linux: { workerGeneration: linuxRelease.workerGeneration,
+        worker: linuxRelease.worker, scope: { bootId: linuxPrepared.ack.bootId, uid: linuxPrepared.ack.uid,
+          pidNamespace: linuxPrepared.ack.pidNamespace }, interpreterProof, serverGuarded } } : {}) });
     if (closed) return;
     if (native.counters().freeMemoryCheck === 'skipped') {
       process.stderr.write('worker: llama_free_memory_check=skipped cause=missing_or_unparsable\n');
@@ -108,6 +150,7 @@ export async function runLlamaWorker(options: LlamaWorkerOptions): Promise<void>
     closed = true;
     process.stdin.off('data', data); process.stdin.off('end', end); process.stdin.off('close', end); process.stdin.pause();
     await native?.close();
+    if (linuxPrepared?.ok) linuxPrepared.parent.close();
   }
 }
 

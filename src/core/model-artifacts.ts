@@ -85,16 +85,60 @@ export const LLAMA_CPP_FILES: readonly ModelArtifact[] = Object.freeze(LLAMA_FIL
   Object.freeze({ path: `${LLAMA_CPP_BUILD.directory}/${name}`, bytes, sha256 })));
 export const QWEN3_8B_ARTIFACTS: readonly ModelArtifact[] = Object.freeze([QWEN3_8B_GGUF, ...LLAMA_CPP_FILES]);
 
-/** CP-stm-121 contracts (b)/(e). Part A supplies the pinned Linux closure at integration. */
+export const LLAMA_CPP_BUILD_LINUX = Object.freeze({ ...LLAMA_CPP_BUILD,
+  directory: 'llama.cpp/b11811-ubuntu-cuda-13.4-x64' });
+/** CP-stm-121: provisional NEEDED closure plus dlopen backends, from CP-097's
+ * inspected b11811 archives. G1 must confirm with LD_DEBUG=libs. Symlink names
+ * pin their target bytes (stat/hash follow links); system libraries are not bundled. */
+const LINUX_FILES: readonly (readonly [string, number, string])[] = [
+  ['llama-server', 17888, 'ecb66325aaae6ab20eb798afe1a6d9fe594aa8b27cce14c6d81829e831baf364'],
+  ['libllama-server-impl.so', 7619880, '1bb2dddc044051929df0c5f35057cf5361f3cf38898075d56aaa3fe596adbce9'],
+  ['libllama-common.so', 6553376, '5e45eb06b23a9f487493fb58e9d6aa3dd1715f198fe2a3e82f996296598e1425'],
+  ['libllama-common.so.0', 6553376, '5e45eb06b23a9f487493fb58e9d6aa3dd1715f198fe2a3e82f996296598e1425'],
+  ['libllama-common.so.0.7.0', 6553376, '5e45eb06b23a9f487493fb58e9d6aa3dd1715f198fe2a3e82f996296598e1425'],
+  ['libllama.so', 5278872, '5d9eca90ec4da72851786fb5e8f903a68007276f4b0fb0dd8078f6a207d61bb9'],
+  ['libllama.so.0', 5278872, '5d9eca90ec4da72851786fb5e8f903a68007276f4b0fb0dd8078f6a207d61bb9'],
+  ['libllama.so.0.7.0', 5278872, '5d9eca90ec4da72851786fb5e8f903a68007276f4b0fb0dd8078f6a207d61bb9'],
+  ['libmtmd.so', 2102200, '003eebf45621392107239da50251d7ed0bf0d3a182b40d4fec8658eeabcf1435'],
+  ['libmtmd.so.0', 2102200, '003eebf45621392107239da50251d7ed0bf0d3a182b40d4fec8658eeabcf1435'],
+  ['libmtmd.so.0.7.0', 2102200, '003eebf45621392107239da50251d7ed0bf0d3a182b40d4fec8658eeabcf1435'],
+  ['libggml.so', 55960, '207cfc7c4b4b957a0e6f330cd2678290eae05508da23d8ed59b4b7fc0a828390'],
+  ['libggml.so.0', 55960, '207cfc7c4b4b957a0e6f330cd2678290eae05508da23d8ed59b4b7fc0a828390'],
+  ['libggml.so.0.27.0', 55960, '207cfc7c4b4b957a0e6f330cd2678290eae05508da23d8ed59b4b7fc0a828390'],
+  ['libggml-base.so', 926128, '4201de5067c9cce2f406315dcd7d7b2f2dfdf49106ab135c1cc7f95cef02db78'],
+  ['libggml-base.so.0', 926128, '4201de5067c9cce2f406315dcd7d7b2f2dfdf49106ab135c1cc7f95cef02db78'],
+  ['libggml-base.so.0.27.0', 926128, '4201de5067c9cce2f406315dcd7d7b2f2dfdf49106ab135c1cc7f95cef02db78'],
+  ['libggml-cpu-alderlake.so', 1406640, '6fe54be6c375063d65f458b3e4bc1cb653c9bbe95ba22ad986f2e8ffa6b8a064'],
+  ['libggml-cpu-cannonlake.so', 1580600, 'af907974abe4993b8918fecd6883d0fa116450ead37860624ff4167561218e42'],
+  ['libggml-cpu-cascadelake.so', 1592592, '251dd4aadd8f76470bc3cc1c27fb7e0267aeb0c45b8ee596c87512f168e219a7'],
+  ['libggml-cpu-cooperlake.so', 1592760, 'e254bf86167a03180b67b18f77a7d2c8475638d0e736d4ad88154c48479a8a01'],
+  ['libggml-cpu-haswell.so', 1406640, 'b41f94a60f6e831fb8af172c086cec72477ee763591cc432b598f1fd1c9e3565'],
+  ['libggml-cpu-icelake.so', 1592592, '2b34c1acd3b365b51a106b2388d20401b9395fb3b414f7c8ae48089422edb630'],
+  ['libggml-cpu-ivybridge.so', 1330016, 'a9022975ed9ee9f5d43ac139162b1e1f097436e6f4b3c671d3b6f3c3f430de9c'],
+  ['libggml-cpu-piledriver.so', 1325920, 'fc059aaa709184f85ad1f45fc0256c213cfd859986d0b760bd35a6985abd549c'],
+  ['libggml-cpu-sandybridge.so', 1324872, 'e59bf1e9b34842e96f58cf9f883f74fc6f89d2ef356df090a8561da3205ffec0'],
+  ['libggml-cpu-sapphirerapids.so', 1834480, '6f8f95448e1bf0ba2741dd6a44e4d6b2e74f165f63be1a747ac96689a7fe05cf'],
+  ['libggml-cpu-skylakex.so', 1580600, '7692a49f20d2c4eddfd70e239a29de017e049b3c748454e06cfa8270ccbf8a98'],
+  ['libggml-cpu-sse42.so', 993952, '2b583b2760e27c161e3537b7ede199cc9a9650d2a0eafd8b3e008b4ce12133f8'],
+  ['libggml-cpu-x64.so', 994032, '5848ee07e89380ddf4e06624f8101cce66d80e0092a4b314e9fb792659c148a5'],
+  ['libggml-cpu-zen4.so', 1592760, 'c81733d694cd0b67b3a3ac635763f9ea7331e141c6013881d627da271f4f7a8a'],
+  ['libggml-cuda.so', 164768616, '51fd5b11a717c9df2f45f4d6c643a97cefabe3d5e7f29ec47e2c56e9eb700a6a'],
+  ['libcublas.so.13', 57619096, 'c1f021ca3a67ee793b518bfe2e77b87ad4b4ed1a0e8362e5a11b4186ebe82ea3'],
+  ['libcublasLt.so.13', 544944760, '39c97a2e9497a71076356efec398eb9f946e81bce843e6979c82dfac61e64157'],
+  ['libcudart.so.13', 798496, 'a77eeb711d350a7791a45a07f37cd3b2ae61c71da4db1bf50cc8bd45d33b5b72'],
+];
+export const LLAMA_CPP_FILES_LINUX: readonly ModelArtifact[] = Object.freeze(LINUX_FILES.map(([name, bytes, sha256]) =>
+  Object.freeze({ path: `${LLAMA_CPP_BUILD_LINUX.directory}/${name}`, bytes, sha256 })));
+
+/** CP-stm-121 contracts (b)/(e). Windows artifacts/receipt bytes are unchanged. */
 export function llamaBuildFor(platform: string = process.platform): Readonly<{ tag: string; commit: string; directory: string }> {
-  return platform === 'linux' ? { ...LLAMA_CPP_BUILD, directory: 'llama.cpp/b11811-ubuntu-cuda-13.4-x64' } : LLAMA_CPP_BUILD;
+  return platform === 'linux' ? LLAMA_CPP_BUILD_LINUX : LLAMA_CPP_BUILD;
 }
 export function llamaServerExecutable(modelsRoot: string, platform: string = process.platform): string {
   return join(modelsRoot, llamaBuildFor(platform).directory, platform === 'linux' ? 'llama-server' : 'llama-server.exe');
 }
 export function llamaRuntimeArtifacts(platform: string = process.platform): readonly ModelArtifact[] {
-  // Empty is deliberately ineligible, never permission to execute unpinned Linux bytes.
-  return platform === 'linux' ? [] : LLAMA_CPP_FILES.filter(file => /\/(?:llama-server\.exe|.*\.dll)$/.test(file.path));
+  return platform === 'linux' ? LLAMA_CPP_FILES_LINUX : LLAMA_CPP_FILES.filter(file => /\/(?:llama-server\.exe|.*\.dll)$/.test(file.path));
 }
 
 interface ArtifactStamp extends ModelArtifact { readonly mtimeNs: string }

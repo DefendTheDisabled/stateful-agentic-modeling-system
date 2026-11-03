@@ -687,11 +687,14 @@ export function buildBrokerLaunchSpec(options: BuildLaunchOptions): LaunchSpecRe
 export function buildLlamaShimLaunchSpec(options: {
   readonly workingDirectory: string; readonly cacheRoot: string; readonly interpreterProof: InterpreterProof;
   readonly worker: { readonly pid: number; readonly startTicks: string };
+  readonly workerGeneration: string;
 }): LaunchSpecResult {
   if (process.platform !== 'linux' || process.arch !== 'x64') return { ok: false, reason: 'linux_native_abi_unqualified' };
+  if (!/^[0-9a-f]{32}$/.test(options.workerGeneration)) return { ok: false, reason: 'linux_worker_generation_unqualified' };
   return buildBrokerLaunchSpec({ ...options, interpreterPath: options.interpreterProof.path,
     scriptPath: fileURLToPath(new URL('./llama-shim.ts', import.meta.url)),
-    scriptArgs: ['--worker-pid', String(options.worker.pid), '--worker-start', options.worker.startTicks] });
+    scriptArgs: ['--worker-pid', String(options.worker.pid), '--worker-start', options.worker.startTicks,
+      '--worker-generation', options.workerGeneration] });
 }
 
 /** The runtime-directory subpath used as the fixed safe working directory. */

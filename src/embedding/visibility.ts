@@ -174,6 +174,7 @@ export function linuxGpuSetupAction(cause?: string): string {
 }
 /** model_setup_refused (2.2.5): binds this OpenCode process until a model file changes (broker/space-refusal.ts). */
 export function modelSetupRefusedText(model: string, cause?: string): string {
+  if (cause === 'binding_not_admitted') return 'This SAMS build has not yet admitted the Linux 8B binding. Meaning search with the 8B is unavailable on this computer until an update admits it; there is nothing to fix here.';
   const why = cause ? MODEL_SETUP_CAUSES[cause] : undefined;
   return `The ${model} embedding service refused to start${why ? `: ${why}` : ''}. Retrying will not fix it; SAMS tries `
     + `again only after OpenCode restarts or a model file is replaced. ${movedProjects(model)} `

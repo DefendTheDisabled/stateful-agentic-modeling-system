@@ -17,7 +17,7 @@ describe('CP108 llama boundary (model-free; not a native qualification)', () => 
       expect(argv[argv.indexOf(flag!) + 1]).toBe(value!);
     }
     const env = llamaEnvironment('C:/owned/empty', 'generated-key', { SystemRoot: 'C:/Windows', PATH: 'untrusted',
-      APPDATA: 'untrusted', PROGRAMDATA: 'untrusted', LLAMA_ARG_N_GPU_LAYERS: '0', CUDA_VISIBLE_DEVICES: '1', OTHER_SECRET: 'hidden' });
+      APPDATA: 'untrusted', PROGRAMDATA: 'untrusted', LLAMA_ARG_N_GPU_LAYERS: '0', CUDA_VISIBLE_DEVICES: '1', OTHER_SECRET: 'hidden' }, 'win32');
     expect(env).toEqual({ SystemRoot: 'C:/Windows', PROGRAMDATA: 'C:/owned/empty', APPDATA: 'C:/owned/empty', LLAMA_API_KEY: 'generated-key' });
     const help = LLAMA_REQUIRED_FLAGS.map(flag => `${flag} VALUE`).join('\n');
     expect(hasLlamaFlags(help)).toBe(true);

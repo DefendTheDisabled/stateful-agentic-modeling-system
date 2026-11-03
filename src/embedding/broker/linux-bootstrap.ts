@@ -4,6 +4,8 @@
  */
 import { readFileSync, readdirSync } from 'node:fs';
 import { linuxNative } from './ffi-linux.js';
+import { LINUX_SERVER_RELEASE_SCHEMA, parseServerGo, type LinuxServerGoFrame } from './protocol.js';
+export { LINUX_SERVER_RELEASE_SCHEMA } from './protocol.js';
 import {
   exactLinuxKeys, LINUX_GUARD_POLICY, LINUX_LLAMA_GUARD_POLICY, LINUX_SERVER_GUARD_POLICY, LinuxProcessReference,
   parseLinuxProcStat, readLinuxIdentity, readLinuxScope, sameLinuxIdentity, sameLinuxScope,
@@ -237,23 +239,9 @@ export function verifyLinuxServerGuard(ack: LinuxGuardAck, expected: {
     supervisor: expected.worker, policy: LINUX_SERVER_GUARD_POLICY });
 }
 
-export const LINUX_SERVER_RELEASE_SCHEMA = 'sams.broker.linux-server-release/1' as const;
-export interface LinuxServerRelease extends LinuxScope {
-  readonly schema: typeof LINUX_SERVER_RELEASE_SCHEMA;
-  readonly type: 'server_go';
-  readonly workerGeneration: string;
-  readonly server: LinuxProcessIdentity;
-  readonly worker: LinuxProcessIdentity;
-}
+export type LinuxServerRelease = LinuxServerGoFrame;
 export function parseLinuxServerRelease(text: string): LinuxServerRelease | null {
-  const x = json(text);
-  if (!x || !exactLinuxKeys(x, ['schema', 'type', 'workerGeneration', 'bootId', 'uid', 'pidNamespace', 'server', 'worker'])
-    || x.schema !== LINUX_SERVER_RELEASE_SCHEMA || x.type !== 'server_go'
-    || typeof x.workerGeneration !== 'string' || !/^[0-9a-f]{32}$/.test(x.workerGeneration)
-    || !validLinuxIdentity(x.server) || !validLinuxIdentity(x.worker)
-    || !validContext({ ...x, schema: LINUX_GUARD_SCHEMA, pid: (x.server as LinuxProcessIdentity)?.pid,
-      startTicks: (x.server as LinuxProcessIdentity)?.startTicks, parent: x.worker })) return null;
-  return x as unknown as LinuxServerRelease;
+  return parseServerGo(text);
 }
 export function acceptLinuxServerRelease(release: LinuxServerRelease, prepared: Extract<LinuxWorkerPrelude, { ok: true }>): boolean {
   if (!parseLinuxServerRelease(JSON.stringify(release)) || prepared.ack.guardPolicy !== LINUX_SERVER_GUARD_POLICY) return false;

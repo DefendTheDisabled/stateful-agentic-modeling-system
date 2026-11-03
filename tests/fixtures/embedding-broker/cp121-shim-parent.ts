@@ -1,15 +1,25 @@
 /** Model-free stand-in worker. Product shim/launch/filter, no test exec bypass. */
 import { writeSync } from 'node:fs';
+import { join } from 'node:path';
 import { prepareLinuxWorker } from '../../../src/embedding/broker/linux-bootstrap.js';
 import { LINUX_LLAMA_GUARD_POLICY, readLinuxIdentity, readLinuxScope } from '../../../src/embedding/broker/linux-ownership.js';
 import { buildLlamaShimLaunchSpec, executingInterpreterProof } from '../../../src/embedding/broker/launch.js';
 
 const proof = executingInterpreterProof(import.meta.path, 'cp121-test');
+const helper = process.argv[3] === 'prefilter-copy' ? Bun.spawn([process.execPath, '--no-env-file',
+  join(import.meta.dir, 'cp121-prefilter-copy.ts')], { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env: process.env }) : null;
 const prepared = process.argv[3] === 'no-freeze' ? null : prepareLinuxWorker(LINUX_LLAMA_GUARD_POLICY);
 if (prepared && !prepared.ok) throw new Error('fixture_worker_guard_failed');
 const worker = readLinuxIdentity(process.pid, readLinuxScope())!;
-const spec = buildLlamaShimLaunchSpec({ workingDirectory: process.argv[2]!, cacheRoot: process.argv[2]!, interpreterProof: proof, worker });
+const spec = buildLlamaShimLaunchSpec({ workingDirectory: process.argv[2]!, cacheRoot: process.argv[2]!, interpreterProof: proof, worker,
+  workerGeneration: 'a'.repeat(32) });
 if (!spec.ok) throw new Error(spec.reason);
+if (process.argv[3]?.startsWith('shim-mutant-')) {
+  const index = spec.spec.arguments.findIndex(value => value.endsWith('/llama-shim.ts'));
+  if (index < 0) throw new Error('shim_path_not_found');
+  (spec.spec.arguments as string[])[index] = join(import.meta.dir, 'cp121-mutant-shim.ts');
+  (spec.spec.arguments as string[]).push('--mutation', process.argv[3].slice('shim-mutant-'.length));
+}
 const child = Bun.spawn([spec.spec.interpreter, ...spec.spec.arguments], { cwd: spec.spec.workingDirectory,
   env: spec.spec.environment, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' });
 const reader = child.stdout.getReader(); let prefix = Buffer.alloc(0);
@@ -25,7 +35,14 @@ const output = (async () => {
   for (;;) { const next = await reader.read(); if (next.done) break; writeSync(1, next.value); }
 })();
 const errors = (async () => { for await (const bytes of child.stderr) writeSync(2, bytes); })();
-for await (const bytes of Bun.stdin.stream()) child.stdin.write(bytes);
+const packet: Uint8Array[] = [];
+for await (const bytes of Bun.stdin.stream()) { child.stdin.write(bytes); if (helper) packet.push(bytes); }
+if (helper) {
+  helper.stdin.write(JSON.stringify({ ack, packet: Buffer.concat(packet).toString('base64') })); await helper.stdin.end();
+  const out = await new Response(helper.stdout).text();
+  if (await helper.exited !== 0) throw new Error('prefilter_helper_failed');
+  writeSync(1, JSON.stringify({ helper: JSON.parse(out) }) + '\n');
+}
 await child.stdin.end();
 const code = await child.exited; await Promise.all([output, errors]);
 prepared?.ok && prepared.parent.close();

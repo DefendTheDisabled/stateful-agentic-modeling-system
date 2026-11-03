@@ -18,7 +18,7 @@ export type GpuIncidentBinding = typeof GPU_INCIDENT_BINDINGS[number];
 /** CP-stm-108 2.2.5: the engine worker's closed failure line, `worker: llama_failure=<kind> cause=<cause>`. */
 export const LLAMA_FAILURE_KINDS = ['model_setup_refused', 'insufficient_gpu_memory', 'gpu_incident', 'port_unavailable'] as const;
 export type LlamaFailureKind = typeof LLAMA_FAILURE_KINDS[number];
-export const LLAMA_SETUP_CAUSES = ['platform', 'artifact', 'missing_flag', 'device', 'settings', 'offload', 'sentinel', 'tokenizer', 'system_config', 'runtime_library'] as const;
+export const LLAMA_SETUP_CAUSES = ['platform', 'artifact', 'missing_flag', 'device', 'settings', 'offload', 'sentinel', 'tokenizer', 'system_config', 'runtime_library', 'binding_not_admitted'] as const;
 export type LlamaSetupCause = typeof LLAMA_SETUP_CAUSES[number];
 export interface LlamaFailureFact {
   readonly kind: LlamaFailureKind;
