@@ -306,6 +306,8 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
     cancelRetry();
     if (!live() || running || !provider || !options.vecAvailable) return;
     try {
+      // No pass is running here, and resume cancels the timer before taking claims: an expiry cannot wake this
+      // runtime's own live drain. It revisits claims left by another window or an interrupted earlier pass.
       const families = maintainedFamilies(db).filter(f => f.set.space.spaceId === QWEN3_8B_SPACE.spaceId);
       if (!families.length || spaceBlocked || spaceHealth(QWEN3_8B_SPACE.spaceId).state === 'unservable') return;
       const tables = families.flatMap(f => f.set.pieces ? [f.set.lead, f.set.pieces] : [f.set.lead]);

@@ -77,13 +77,14 @@ export function maintainedFamilies(db: Database, consumers: readonly VectorConsu
   return out;
 }
 
-/** Next waiting-row deadline, not a source-population count. The primary key bounds this read to the named tables.
+/** Next waiting retry or claim expiry, not a source-population count. The primary key bounds this read to the named tables.
  * `after` suppresses deadlines already served by this runtime's timed continuation, including gated/orphan rows. */
 export function nextFamilyRetryAt(db: Database, tables: readonly string[], after: number): number | null {
   if (!tables.length) return null;
-  return db.query<{ at: number | null }, [string, number]>(`SELECT min(retry_after) AS at FROM vector_family_work
-    WHERE vec_table IN (SELECT value FROM json_each(?)) AND state='waiting' AND retry_after > ?`)
-    .get(JSON.stringify(tables), after)?.at ?? null;
+  return db.query<{ at: number | null }, [number, string, number]>(`SELECT min(due_at) AS at FROM (
+      SELECT CASE state WHEN 'waiting' THEN retry_after WHEN 'claimed' THEN claimed_at + ? END AS due_at
+      FROM vector_family_work WHERE vec_table IN (SELECT value FROM json_each(?)) AND state IN ('waiting','claimed')
+    ) WHERE due_at > ?`).get(FAMILY_CLAIM_EXPIRY_MS, JSON.stringify(tables), after)?.at ?? null;
 }
 
 const blockedSql = (table: string, row: string) => `EXISTS (SELECT 1 FROM vector_family_work w WHERE w.vec_table='${table}'
