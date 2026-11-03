@@ -419,7 +419,10 @@ export async function runProgrammaticMaintenance(
   // Run only at ordinary maintenance, with vec0 and budget left; never on each CP-086 session-index run.
   if (options?.vecAvailable && presentSpaceFamilyLeads(db, 'sessions').length) {
     if (!checkBudget()) {
-      try { tasksRun.push(`session_family_orphan_cleanup:${cleanupSessionFamilyOrphans(db)}`); }
+      try {
+        const result = cleanupSessionFamilyOrphans(db);
+        tasksRun.push(`session_family_orphan_cleanup:${result.removed}:remaining=${result.remaining}`);
+      }
       catch { tasksRun.push('session_family_orphan_cleanup:error'); }
     } else {
       budgetExceeded = true;
@@ -510,21 +513,28 @@ export async function runProgrammaticMaintenance(
   };
 }
 
+const SESSION_FAMILY_ORPHAN_DELETE_LIMIT = 32;
 /** Only vectors with no metadata source row: an existing but withheld/unadmitted source is not an orphan. Read and
  * delete under one write lock, so another process cannot restore a source/vector between the census and its deletion.
+ * Keep the full census, but delete at most 32 across all families; later maintenance runs take the remainder.
  * Physical vector, provenance and work deletion commit together. Caller requires sqlite-vec and maintenance budget. */
-export function cleanupSessionFamilyOrphans(db: Database): number {
+export function cleanupSessionFamilyOrphans(db: Database): { removed: number; remaining: number } {
   return db.transaction(() => {
+    const orphans = spaceFamilyOrphans(db, 'sessions', 'SELECT id FROM session_message_embeddings');
+    let total = 0;
+    for (const ids of orphans.values()) total += ids.length;
     let removed = 0;
-    for (const [lead, ids] of spaceFamilyOrphans(db, 'sessions', 'SELECT id FROM session_message_embeddings')) {
+    for (const [lead, ids] of orphans) {
       for (const id of ids) {
+        if (removed === SESSION_FAMILY_ORPHAN_DELETE_LIMIT) break;
         db.query(`DELETE FROM ${lead} WHERE rowid=?`).run(id);
         removed++; // one censused physical row; sqlite-vec's changes also includes its shadow-table work
         db.query('DELETE FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').run(lead, id);
         db.query('DELETE FROM vector_family_work WHERE vec_table=? AND vec_rowid=?').run(lead, id);
       }
+      if (removed === SESSION_FAMILY_ORPHAN_DELETE_LIMIT) break;
     }
-    return removed;
+    return { removed, remaining: total - removed };
   }).immediate();
 }
 

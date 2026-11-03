@@ -658,7 +658,7 @@ function renderConsumers(db: Database, ctx: SpaceStatusContext, statuses: readon
       const work = family?.retryWork;
       if (!family || !work) continue;
       lines.push(`retry work in ${family.spaceId ?? family.table} (${family.role}): ${work.waiting} waiting family-work rows; `
-        + `${work.overdue} overdue${work.oldestDueAt === null ? '' : `; oldest due ${new Date(work.oldestDueAt).toISOString()}`}`
+        + `${work.overdue} overdue${work.oldestDueAt === null ? '' : `; oldest due ${localOffsetTime(work.oldestDueAt)}`}`
         + '; deadlines only, not proof that source and service gates admit these rows');
     }
     // 7. Pin, or what this computer selects.

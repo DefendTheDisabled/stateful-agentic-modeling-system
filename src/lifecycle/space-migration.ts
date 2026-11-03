@@ -77,13 +77,14 @@ export function maintainedFamilies(db: Database, consumers: readonly VectorConsu
   return out;
 }
 
-/** Next waiting-row deadline, not a source-population count. The primary key bounds this read to the named tables.
+/** Next waiting retry or claim expiry, not a source-population count. The primary key bounds this read to the named tables.
  * `after` suppresses deadlines already served by this runtime's timed continuation, including gated/orphan rows. */
 export function nextFamilyRetryAt(db: Database, tables: readonly string[], after: number): number | null {
   if (!tables.length) return null;
-  return db.query<{ at: number | null }, [string, number]>(`SELECT min(retry_after) AS at FROM vector_family_work
-    WHERE vec_table IN (SELECT value FROM json_each(?)) AND state='waiting' AND retry_after > ?`)
-    .get(JSON.stringify(tables), after)?.at ?? null;
+  return db.query<{ at: number | null }, [number, string, number]>(`SELECT min(due_at) AS at FROM (
+      SELECT CASE state WHEN 'waiting' THEN retry_after WHEN 'claimed' THEN claimed_at + ? END AS due_at
+      FROM vector_family_work WHERE vec_table IN (SELECT value FROM json_each(?)) AND state IN ('waiting','claimed')
+    ) WHERE due_at > ?`).get(FAMILY_CLAIM_EXPIRY_MS, JSON.stringify(tables), after)?.at ?? null;
 }
 
 const blockedSql = (table: string, row: string) => `EXISTS (SELECT 1 FROM vector_family_work w WHERE w.vec_table='${table}'
@@ -278,6 +279,8 @@ export interface FamilyWorkTracker {
   /** Exactly spaceFamilyWork's count, after taking the mark (log position and population signature) it starts from, so a
    * change committed during the count is examined again by the next incremental count. */
   full(): number;
+  /** The last full count completed without a caught error; not a claim that its snapshot is still current. */
+  hasFullCount(): boolean;
   /** The same count over the rows that may have changed since the mark: logged since it, still tracked from an earlier
    * incremental count, or due a retry. null: no mark, or it no longer holds (see the section note); count fully. */
   incremental(): number | null;
@@ -326,6 +329,7 @@ export function createFamilyWorkTracker(db: Database, resolver: SpaceProviderRes
       }
       return total;
     },
+    hasFullCount() { return mark !== null; },
     incremental() {
       if (!mark) return null;
       const now = clock();

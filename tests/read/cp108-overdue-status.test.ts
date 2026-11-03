@@ -5,17 +5,18 @@ import { runVectorSpaceCli } from '../../scripts/vector-space.js';
 import { consumerSpaceReport, vectorStatus } from '../../src/read/embedding-status.js';
 import { spaceSwitchStatus } from '../../src/lifecycle/space-switch.js';
 import { NOMIC_GPU_SPACE_LABEL } from '../../src/embedding/vector-space.js';
+import { localOffsetTime } from '../../src/embedding/visibility.js';
 import { arrange, migratedDb, Q } from '../fixtures/cp108-families.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
 const NOW = 1_793_700_000_000;
 const ctx = { selection: { gpuSpace: NOMIC_GPU_SPACE_LABEL, retiredSpaces: [] }, mode: 'gpu' as const, local: false };
 const seed = (db: ReturnType<typeof migratedDb>, table: string, id: number, state: 'waiting' | 'claimed' | 'unembeddable', at: number) => {
-  db.query(`INSERT INTO vector_family_work(vec_table,vec_rowid,state,retry_after,claimed_at,claim_id,reason)
-    VALUES (?,?,?,?,?,?,'fixture')`).run(table, id, state, at, at, 'claim');
+  db.query(`INSERT INTO vector_family_work(vec_table,vec_rowid,state,retry_after,claimed_at,claim_id,reason,attempts)
+    VALUES (?,?,?,?,?,?,'fixture',1)`).run(table, id, state, at, at, 'claim');
 };
 
-test('status counts attempts-1 overdue work per space, excluding future, exactly-due and claimed rows', () => {
+test('status counts attempts-1 due work per space, including exactly-due but not future or claimed rows', () => {
   const db = migratedDb(), date = spyOn(Date, 'now').mockReturnValue(NOW);
   try {
     const family = arrange(db, 'state', 'active');
@@ -26,20 +27,41 @@ test('status counts attempts-1 overdue work per space, excluding future, exactly
     seed(db, family.lead, 5, 'claimed', NOW - 120_000);
     seed(db, family.lead, 6, 'unembeddable', NOW - 120_000);
     const rows = spaceSwitchStatus(db)!;
-    expect(rows.find(s => s.consumer === 'state')!.active.retryWork).toEqual({ waiting: 4, overdue: 2, oldestDueAt: NOW - 60_000 });
+    expect(rows.find(s => s.consumer === 'state')!.active.retryWork).toEqual({ waiting: 4, overdue: 3, oldestDueAt: NOW - 60_000 });
     expect(rows.find(s => s.consumer === 'files')!.active.retryWork).toBeUndefined();
     const report = consumerSpaceReport(db, ctx)!;
     const line = report.consumers.entries.find(text => text.includes('waiting family-work rows'));
     expect(line).toContain(Q.spaceId);
-    expect(line).toContain('4 waiting family-work rows; 2 overdue');
-    expect(line).toContain(new Date(NOW - 60_000).toISOString());
+    expect(line).toContain('4 waiting family-work rows; 3 overdue');
+    expect(line).toContain(localOffsetTime(NOW - 60_000));
     // sams_status uses the same per-consumer rendering, even without full active coverage counts.
     const status = vectorStatus(db, null, new Map(), 'fixture.db', [], ctx) as any;
     expect(status.consumers.entries).toContain(line);
-    expect(db.query(`SELECT state, COUNT(*) AS n, SUM(state='waiting' AND retry_after < ?) AS overdue
+    expect(db.query(`SELECT state, COUNT(*) AS n, SUM(state='waiting' AND retry_after <= ?) AS overdue
       FROM vector_family_work GROUP BY state ORDER BY state`).all(NOW)).toEqual([
-      { state: 'claimed', n: 1, overdue: 0 }, { state: 'unembeddable', n: 1, overdue: 0 }, { state: 'waiting', n: 4, overdue: 2 },
+      { state: 'claimed', n: 1, overdue: 0 }, { state: 'unembeddable', n: 1, overdue: 0 }, { state: 'waiting', n: 4, overdue: 3 },
     ]);
+  } finally { date.mockRestore(); db.close(); }
+});
+
+for (const state of ['claimed', 'unembeddable'] as const) test(`${state}-only family renders no waiting-work field or line`, () => {
+  const db = migratedDb();
+  try {
+    const role = state === 'claimed' ? 'target' : 'active';
+    const family = arrange(db, 'state', role);
+    seed(db, family.lead, 1, state, NOW);
+    expect(spaceSwitchStatus(db)!.find(s => s.consumer === 'state')![role]!.retryWork).toBeUndefined();
+    const cli = consumerSpaceReport(db, ctx)!;
+    const status = vectorStatus(db, null, new Map(), 'fixture.db', [], ctx) as any;
+    for (const rendered of [cli, status]) expect(rendered.consumers.entries.join('\n')).not.toContain('waiting family-work rows');
+  } finally { db.close(); }
+});
+
+test('oldest due time uses the neighbouring status local-offset form', () => {
+  const db = migratedDb(), date = spyOn(Date, 'now').mockReturnValue(NOW);
+  try {
+    const family = arrange(db, 'state', 'active'); seed(db, family.lead, 1, 'waiting', NOW - 1_000);
+    expect(consumerSpaceReport(db, ctx)!.consumers.entries.join('\n')).toContain(`oldest due ${localOffsetTime(NOW - 1_000)}`);
   } finally { date.mockRestore(); db.close(); }
 });
 
