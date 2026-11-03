@@ -64,7 +64,7 @@ import {
   owlWindowSpan, OwlWindowCache, validateOwlParams, type OwlCallResult, type OwlEntryModel, type OwlEntryText, type OwlParams, type OwlRowInput,
 } from './search-owl.js';
 import {
-  OWL_CORPUS, OwlCorpusCall, owlCorpusEnsure, owlCorpusUsable, owlPageMemoToken, type OwlCorpusCallTelemetry, type OwlCorpusRow,
+  OWL_CORPUS, OwlCorpusCall, owlCorpusEnsure, owlCorpusUsable, owlPageMemoToken, type OwlCorpusCallTelemetry, type OwlCorpusRow, type OwlCorpusUncached,
 } from './search-owl-corpus.js';
 import { callNulls, type CallNulls, type NullRow } from './search-meaning.js';
 import { coverage as coverageOf, queryTerms } from './search-coverage.js';
@@ -307,8 +307,8 @@ export interface SearchTargetObservation {
   tokenize_ms: number | null;
   total_matches: number;
   owl?: { exact: 'exact' | 'fallthrough' | 'none'; space: string; meaning: boolean; span_refused: number };
-  /** CP-stm-120 M2 (payload v4): the ranking pass's retained-corpus use; absent when the pass used no corpus. */
-  owl_corpus?: OwlCorpusCallTelemetry;
+  /** CP-stm-120 M2 (payload v4): an OWL pass's retained-corpus use ({ state: 'uncached' } when it ranked without the corpus); absent for other families and fallbacks. */
+  owl_corpus?: OwlCorpusCallTelemetry | OwlCorpusUncached;
   page: Array<{
     entry_id: string; rank: number; final_score: number; cosine: number | null; coverage: number | null;
     word_rank: number | null; meaning_rank: number | null; physical_word: boolean | null; physical_vector: boolean | null; trigger: boolean;
@@ -1946,6 +1946,7 @@ async function b2Search(
   }
   // CP-stm-120 M2: the pass's corpus use, read after finish() (an L1 fallback reports none: it ranked without the corpus).
   if (activeCorpus.value && evaluated.observation.path === 'owl-corpus') evaluated.observation.owl_corpus = activeCorpus.value.telemetry();
+  else if (evaluated.observation.coverage_store === 'owl-uncached') evaluated.observation.owl_corpus = { state: 'uncached' };
   if (evaluated.trace) tuning?.trace?.(evaluated.trace);
   if (delivery) for (const [id, state] of evaluated.delivery) delivery.set(id, state);
   // CP-083 reported mode: what this project's evaluated pass actually executed (healthy-empty is success, not failure).
