@@ -202,7 +202,9 @@ export function defaultSelectionStatusText(snapshot: DefaultSelectionSnapshot, c
     case 'platform': return 'Default selection follows the platform.';
     case 'no_measurement': line = 'Linux default: processor mode with nomic; no CUDA0 measurement yet.'; break;
     case 'record_unreadable': line = `Linux default: GPU mode with Qwen3-8B; at this process start, unreadable detection record ${basis.path}. SAMS is not choosing processor mode on its own. Ask the user to set the computer mode explicitly, or delete this record to reset automatic selection, then reopen.`; break;
-    case 'gpu_unadmitted': line = "This computer's NVIDIA GPU can run the 8B, but this SAMS build has not yet admitted the Linux 8B binding; meaning search uses the processor until an update admits it."; break;
+    case 'gpu_unadmitted': line = basis.totalMiB !== undefined && basis.totalMiB >= basis.needMiB
+      ? "This computer's NVIDIA GPU can run the 8B, but this SAMS build has not yet admitted the Linux 8B binding; meaning search uses the processor until an update admits it."
+      : 'This SAMS build has not yet admitted the Linux 8B binding; meaning search uses the processor until an update admits it.'; break;
     case 'gpu_below_need': line = `Linux default: processor mode with nomic; CUDA0 has ${count(basis.totalMiB)} MiB, below the 8B need of ${count(basis.needMiB)} MiB (provisional), measured ${localOffsetTime(basis.measuredAtMs)}.`; break;
     case 'detected_gpu': line = `Linux default: GPU mode with Qwen3-8B; CUDA0 has ${count(basis.totalMiB)} MiB against a need of ${count(basis.needMiB)} MiB (provisional), measured ${localOffsetTime(basis.measuredAtMs)}.`; break;
   }

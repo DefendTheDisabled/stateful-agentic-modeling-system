@@ -1,13 +1,13 @@
 import { expect, test } from 'bun:test';
 import { join } from 'node:path';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
-test('CP121 F6: capable/unreadable stock records stay on processor; identical admitted candidate selects GPU; missing-gate mutant fails', async () => {
-  for (const [admission, mutation] of [['stock', 'control'], ['admitted', 'control'], ['stock', 'missing-gate']]) {
+test('CP121 F6: stock/candidate admission and capable/unknown texts discriminate missing-gate and false-capability mutants', async () => {
+  for (const [admission, mutation] of [['stock', 'control'], ['admitted', 'control'], ['stock', 'missing-gate'], ['stock', 'unknown-capable']]) {
     const c = Bun.spawn([process.execPath, '--no-env-file', join(import.meta.dir, '../fixtures/cp121-selection-admission-actor.ts'), admission!, mutation!],
       { env: buildCurrentIsolatedChildEnvironment({ BUN_BE_BUN: '1' }), stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
     const [out, err, code] = await Promise.all([new Response(c.stdout).text(), new Response(c.stderr).text(), c.exited]);
     if (mutation === 'control') expect(code, err).toBe(0);
-    else { expect(code, out).not.toBe(0); expect(err).toContain('unadmitted_tier_not_selected');
+    else { expect(code, out).not.toBe(0); expect(err).toContain(mutation === 'missing-gate' ? 'unadmitted_tier_not_selected' : 'unadmitted_text_matches_knowledge');
       expect(err).not.toMatch(/unique F6|SyntaxError|ResolveMessage|BuildMessage/); }
   }
 }, 10000);
