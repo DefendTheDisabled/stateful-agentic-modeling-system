@@ -238,6 +238,20 @@ describe('resolveSessionBoundary', () => {
     // Should get ses_test's last_activity_at (the only other session)
     expect(boundary).not.toBeNull();
   });
+
+  test('picks the latest activity across ISO-T and space forms, returned in space form (state-model:1968)', () => {
+    // A raw MAX ranks a same-UTC-date 'T' value above a later space-form one. Discriminates from 03:00 UTC.
+    db.exec(`DELETE FROM sessions WHERE id != 'ses_test'`);
+    const isoEarlier = new Date(Date.now() - 3 * 3_600_000).toISOString().slice(0, 19);
+    db.query(
+      `INSERT INTO sessions (id, started_at, last_activity_at, session_index)
+       VALUES ('ses_iso', datetime('now', '-4 hours'), ?, 30),
+              ('ses_space', datetime('now', '-2 hours'), datetime('now', '-1 hour'), 31)`
+    ).run(isoEarlier);
+    db.query(`UPDATE sessions SET last_activity_at = datetime('now', '-6 hours') WHERE id = 'ses_test'`).run();
+    const expected = db.query<{ v: string }, []>(`SELECT last_activity_at AS v FROM sessions WHERE id = 'ses_space'`).get()!.v;
+    expect(resolveSessionBoundary(db, 'ses_totally_missing')).toBe(expected);
+  });
 });
 
 describe('getContext — basic pipeline', () => {

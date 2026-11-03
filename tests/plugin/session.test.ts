@@ -574,6 +574,29 @@ describe('SessionManager', () => {
       const closed = manager.closeOrphanSessions(db);
       expect(closed).toBe(2);
     });
+
+    test('compares ISO-T and space-form activity as times, not text (state-model:1968)', () => {
+      // updateLastActivity/flushActivity store 'YYYY-MM-DDTHH:MM:SS'; datetime('now') stores a space.
+      // Raw text comparison never treated a same-UTC-date 'T' value as older than the space-form
+      // threshold. Discriminates whenever now - 5 h falls on today's UTC date (from 05:00 UTC).
+      const iso = (msAgo: number) => new Date(Date.now() - msAgo).toISOString().slice(0, 19);
+      const h = 3_600_000;
+      db.query(
+        `INSERT INTO sessions (id, started_at, last_activity_at, session_index)
+         VALUES ('ses_iso_old', datetime('now', '-6 hours'), ?, 1),
+                ('ses_iso_recent', datetime('now', '-2 hours'), ?, 2)`
+      ).run(iso(5 * h), iso(1 * h));
+
+      const closed = manager.closeOrphanSessions(db);
+      expect(closed).toBe(1);
+      const rows = db.query<{ id: string; ended_at: string | null }, []>(
+        `SELECT id, ended_at FROM sessions WHERE id IN ('ses_iso_old', 'ses_iso_recent') ORDER BY id`
+      ).all();
+      expect(rows).toEqual([
+        { id: 'ses_iso_old', ended_at: expect.any(String) },
+        { id: 'ses_iso_recent', ended_at: null },
+      ]);
+    });
   });
 
   // ─── Session Lookup ───────────────────────────────────
