@@ -2,8 +2,9 @@
  * CP-stm-114 production delivery, helper level (no database): what the native tool and the bridge hand to the presenter
  * and to A2 from the ranker's delivery container.
  *  - owlRenderingOf: the frozen window/lane selection plus the correct home's full parent and partial-entry facts.
- *  - presentSearchPage with the OWL option: lane rows follow the ranked rows, the ranked page is never shortened to buy
- *    the lane, a lane row is delivered only when its ID, label and whole span fit, a partial window preview keeps its
+ *  - presentSearchPage with the OWL option: lane rows follow the ranked rows, the ranked page is not shortened when that
+ *    cannot buy room (CP-stm-120's lane funding by the lowest rows: cp120-lane-funding.test.ts), a lane row is delivered
+ *    only when its ID, label and whole span fit, a partial window preview keeps its
  *    span, partial marker and fetch cue, the whole presentation-facts map (cited currency) is kept, and
  *    `space_metadata_unavailable` survives presentation.
  *  - owlDeliveryOf: selected vs delivered lane rows are read from the rendered output (project, ID and whole span).
@@ -95,29 +96,29 @@ describe('CP-114 presenter with the OWL option', () => {
     ]);
     const { results: _w, ...headWith } = withLane.value, { results: _b, ...headBase } = base.value;
     expect(headWith).toEqual(headBase); // the page line counts ranked rows only; the lane is outside total_matches and paging
-    expect(withLane.facts).toEqual(base.facts);
+    expect(withLane.facts).toEqual({ ...base.facts, displaced_for_lane: 0 }); // CP-stm-120: OWL pages report lane displacement
     expect(withLane.returnedRows).toEqual(base.returnedRows);
     expect(withLane.returnedLaneParents?.map(p => p.row.entry_id)).toEqual(['p:101', 'p:102']);
-    expect(withLane.owl).toEqual({ lane_shown: 2, lane_omitted: 0 });
+    expect(withLane.owl).toEqual({ lane_shown: 2, lane_omitted: 0, displaced_for_lane: 0 });
     expect(base.owl).toBeUndefined();
   });
 
-  test('no room for the lane: it is omitted and counted; the ranked page is not shortened to buy it', () => {
+  test('no room for the lane, even by stepping down the lowest rows (CP-stm-120): it is omitted and counted; the ranked page is unchanged', () => {
     const base = presentSearchPage(raw(ranked), options());
     const oneRow = presentSearchPage(raw(ranked), options({ owl: renderingOf(sink({ lane: [laneRow(1)] })) }));
     const rendering = renderingOf(sink({ lane: [laneRow(1), laneRow(2)] }));
     // the budget holds the ranked page plus exactly the first lane row
     const room = presentSearchPage(raw(ranked), options({ owl: rendering, budget: bytesOf(oneRow.value) }));
-    expect(room.owl).toEqual({ lane_shown: 1, lane_omitted: 1 });
+    expect(room.owl).toEqual({ lane_shown: 1, lane_omitted: 1, displaced_for_lane: 0 }); // these short rows cannot shrink
     expect(room.returnedLaneParents?.map(p => p.row.entry_id)).toEqual(['p:101']);
     expect((room.value.results as unknown[]).slice(0, 3)).toEqual(base.value.results as never);
     // the budget holds the ranked page and nothing more: every lane row is omitted and the value is the lane-free page
     const none = presentSearchPage(raw(ranked), options({ owl: rendering, budget: bytesOf(base.value) }));
-    expect(none.owl).toEqual({ lane_shown: 0, lane_omitted: 2 });
+    expect(none.owl).toEqual({ lane_shown: 0, lane_omitted: 2, displaced_for_lane: 0 });
     expect(none.value).toEqual(base.value);
     expect(none.returnedLaneParents).toBeUndefined();
     // the page facts record the budget they were measured against; every other fact is the lane-free page's
-    expect({ ...none.facts, read_output_max_bytes: 0 }).toEqual({ ...base.facts, read_output_max_bytes: 0 });
+    expect({ ...none.facts, read_output_max_bytes: 0 }).toEqual({ ...base.facts, read_output_max_bytes: 0, displaced_for_lane: 0 });
   });
 
   test('lane and ranked partial entries carry the same lifecycle/advisory/citation/fetch facts, with a whole uncut lane span', () => {

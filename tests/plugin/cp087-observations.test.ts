@@ -445,6 +445,9 @@ describe('CP-087 L2 and status', () => {
     expect(ready).toMatchObject({ ranking_family: 'b2c', word_match_index: { mode: 'ready', pending_rows: 0 },
       observations: { events: 1, searches: 1, fetches: 0, review_bytes: 1024 ** 3, review_reached: false } });
     expect(ready.this_process).toMatchObject({ appended: expect.any(Number) });
+    // CP-stm-120 M2: this process's OWL corpora (none retained by a B2c call), with the retention budgets
+    expect(ready.this_process.owl_corpus).toMatchObject({ budgets: { project_mib: 96, total_mib: 256 },
+      evictions: { over_project_budget: expect.any(Number), over_total_budget: expect.any(Number), remote_idle: expect.any(Number) } });
     db.exec("UPDATE state_entries SET content = content || ' edited'");
     const degraded = JSON.parse(await tools.sams_status.execute({} as never, ctx('ses_root', 'm3') as never)).projects[0].search;
     expect(degraded.word_match_index).toMatchObject({ mode: 'degraded', pending_rows: 3 });

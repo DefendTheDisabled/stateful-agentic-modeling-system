@@ -15,7 +15,8 @@ import type { EntryPresentationFacts, OwlLaneParent, OwlLaneParents, OwlSinkOut 
 import { OWL_LANE_LABEL } from '../read/search-owl.js';
 import type { SearchOutput, SearchResult } from '../types.js';
 import {
-  PASSAGE_LABEL_BYTES, READ_OUTPUT_MAX_LINES, SEARCH_EXCERPT_BYTES, SEARCH_PASSAGE_ROW_BYTES, SEARCH_PASSAGE_WINDOW_BYTES, SEARCH_PASSAGES_PER_ROW,
+  PASSAGE_LABEL_BYTES, READ_OUTPUT_MAX_LINES, SEARCH_EXCERPT_BYTES, SEARCH_LANE_EXCERPT_BYTES, SEARCH_PASSAGE_ROW_BYTES, SEARCH_PASSAGE_WINDOW_BYTES,
+  SEARCH_PASSAGES_PER_ROW,
 } from '../constants.js';
 import { selectPassages, type ShownPassage } from './passages.js';
 import { composeReadNote, type ReadNoteClauses, utf8Length } from './read-output.js';
@@ -93,8 +94,11 @@ export interface SearchPage {
   /** What the page displayed, for the A2 observation. */
   facts: SearchPresentationFacts;
   effectiveOffset: number;
-  /** CP-stm-114 OWL test seam only: lane rows shown after the page and omitted for want of room. */
-  owl?: { lane_shown: number; lane_omitted: number };
+  /**
+   * CP-stm-114 OWL test seam only: lane rows shown after the page and omitted for want of room; CP-stm-120 M1: ranked rows
+   * whose form the page stepped down to make room for lane rows.
+   */
+  owl?: { lane_shown: number; lane_omitted: number; displaced_for_lane: number };
 }
 
 const PASSAGE_OPTIONS = {
@@ -130,7 +134,7 @@ export const searchPageLine = searchPageText; // wording: read-output-text.ts
 
 /** One row in a given form: the read layer's keys in order without `highlight`, the body last (D-4, D-28). */
 function rowInForm(row: SearchResult, form: SearchRowForm, facts: EntryPresentationFacts | undefined, passages: () => { parts: ShownPassage[]; otherMatches: number },
-  owlSpan?: { start: number; end: number }, lane?: { label: string; start: number; end: number }): Record<string, unknown> {
+  owlSpan?: { start: number; end: number }, lane?: { label: string; start: number; end: number; excerpt?: boolean }): Record<string, unknown> {
   // One partial-entry formatter owns lifecycle/advisory/citation facts and fetch cues.
   // The lane keeps its original provenance keys and whole-span body, not a second text copy.
   const out: Record<string, unknown> = lane
@@ -160,7 +164,12 @@ function rowInForm(row: SearchResult, form: SearchRowForm, facts: EntryPresentat
   }
   if (form === 'passages' && lane) {
     out.span = [lane.start, lane.end];
-    out.passage = content.slice(lane.start, lane.end);
+    const text = content.slice(lane.start, lane.end);
+    // CP-stm-120 M1: a lane row the page makes room for shows its span's opening; the span and fetch cue stay whole.
+    if (lane.excerpt && utf8Length(text) > SEARCH_LANE_EXCERPT_BYTES) {
+      out.passage = `${openingExcerpt(text, SEARCH_LANE_EXCERPT_BYTES - 3)}…`;
+      out.passage_partial = true;
+    } else out.passage = text;
   } else if (form === 'passages' && owlSpan) {
     // CP-stm-114 3.6: the winning window's span; a preview that cannot carry it whole says so (the fetch cue stays).
     const text = content.slice(owlSpan.start, owlSpan.end), partial = utf8Length(text) > SEARCH_PASSAGE_ROW_BYTES;
@@ -223,16 +232,17 @@ export function presentSearchPage(raw: SearchOutput & Record<string, unknown>, o
   // One head per candidate page (its row count and forms): measured by fits(), returned by build() unchanged, and the
   // note-clause seam called once for it (F6).
   const headCache = new Map<string, Record<string, unknown>>();
-  const headOf = (): Record<string, unknown> => {
-    const pageKey = `${n}|${forms.slice(0, n).join(',')}`;
+  // CP-stm-120 M1: `of` is the candidate page's forms (the ranked fit's own by default; lane funding tries others).
+  const headOf = (of: readonly SearchRowForm[] = forms): Record<string, unknown> => {
+    const pageKey = `${n}|${of.slice(0, n).join(',')}`;
     const cached = headCache.get(pageKey);
     if (cached) return cached;
     const next = !exact && (effectiveOffset + n < total || n < rows.length) ? effectiveOffset + n : null;
     const head: Record<string, unknown> = {};
     for (const key of Object.keys(raw)) if (key !== 'results') head[key] = raw[key];
-    const partial = forms.slice(0, n).some((f) => f !== 'full');
+    const partial = of.slice(0, n).some((f) => f !== 'full');
     const extra = options.noteClauses
-      ? options.noteClauses(deepFreeze(forms.slice(0, n).map((_, i) => structuredClone(rowAt(i)))))
+      ? options.noteClauses(deepFreeze(of.slice(0, n).map((form, i) => structuredClone(rowAt(i, form)))))
       : {};
     const note = composeReadNote({ ...extra, partial_rows: partial ? READ_NOTE_SEARCH : undefined });
     const built: Record<string, unknown> = {
@@ -277,24 +287,44 @@ export function presentSearchPage(raw: SearchOutput & Record<string, unknown>, o
   }
   let value = build();
 
-  const delivered = (value.results as Record<string, unknown>[]);
+  let delivered = (value.results as Record<string, unknown>[]);
   // CP-stm-114 3.6: lane rows after the page, each only when its ID, label and whole span fit the remaining budget.
   let owlFacts: SearchPage['owl'];
-  const returnedLaneParents: OwlLaneParent[] = [];
+  let returnedLaneParents: OwlLaneParent[] = [];
+  let displaced = 0;
   if (options.owl) {
-    const shownLane: Record<string, unknown>[] = [];
+    const owl = options.owl, lanes = owl.lane ?? [];
+    let shownLane: Record<string, unknown>[] = [];
     let omitted = 0;
-    for (const l of options.owl.lane ?? []) {
-      const row = rowInForm(l.parent.row, 'passages', l.parent.facts, () => ({ parts: [], otherMatches: 0 }),
-        undefined, { label: options.owl.laneLabel, start: l.start, end: l.end });
+    const fitted = new Set<OwlLane>();
+    for (const l of lanes) {
+      const row = rowInForm(l.parent.row, 'passages', l.parent.facts, noPassages, undefined, { label: owl.laneLabel, start: l.start, end: l.end });
       const trial = { ...value, results: [...delivered, ...shownLane, row] };
       if (utf8Length(formatSearchOutputText(trial)) <= options.budget && n + shownLane.length + 1 + 4 <= READ_OUTPUT_MAX_LINES) {
-        shownLane.push(row); returnedLaneParents.push(l.parent);
+        shownLane.push(row); returnedLaneParents.push(l.parent); fitted.add(l);
       }
       else omitted++;
     }
+    // CP-stm-120 M1: when the ranked-first fit leaves lane rows out, try to deliver more of them, as many as possible:
+    // every lane row that fit plus the highest-ranked others, in lane order. Those rows show their span's opening, and
+    // only the k lowest ranked rows (k = lane rows tried) step down, passages before summary, each step only when it makes
+    // the row smaller. No ranked row is deferred, reordered or removed, no other ranked row changes, and the page keeps
+    // the ranked-first fit's output unless this delivers more lane rows; no lane row that fit is ever dropped.
+    for (let k = lanes.length; k > shownLane.length; k--) {
+      let extra = k - shownLane.length;
+      const chosen = lanes.filter(l => fitted.has(l) || (extra > 0 && extra-- > 0));
+      const funded = fundLanes(chosen, { owl, forms, n, rows, budget: options.budget, rowBytes, headOf });
+      if (!funded) continue;
+      for (let i = 0; i < n; i++) if (funded.forms[i] !== forms[i]) { forms[i] = funded.forms[i]; displaced++; }
+      value = build();
+      delivered = value.results as Record<string, unknown>[];
+      shownLane = funded.laneRows;
+      returnedLaneParents = chosen.map(l => l.parent);
+      omitted = lanes.length - k;
+      break;
+    }
     if (shownLane.length) value = { ...value, results: [...delivered, ...shownLane] };
-    owlFacts = { lane_shown: shownLane.length, lane_omitted: omitted };
+    owlFacts = { lane_shown: shownLane.length, lane_omitted: omitted, displaced_for_lane: displaced };
   }
   return {
     value,
@@ -314,6 +344,44 @@ export function presentSearchPage(raw: SearchOutput & Record<string, unknown>, o
       shortened_to_passages: shortened,
       reduced_to_summary: reduced,
       deferred_to_next_page: deferred,
+      ...(options.owl ? { displaced_for_lane: displaced } : {}),
     },
   };
 }
+
+type OwlLane = NonNullable<OwlPageRendering['lane']>[number];
+
+/**
+ * CP-stm-120 M1: the forms and lane rows of a page that delivers the `chosen` lane rows (k of them), or null when stepping
+ * down the k lowest ranked rows cannot make room. Measured as `fits()` measures (G-A5), the lane rows counted as further rows.
+ */
+function fundLanes(chosen: readonly OwlLane[], page: {
+  owl: OwlPageRendering; forms: readonly SearchRowForm[]; n: number; rows: readonly SearchResult[]; budget: number;
+  rowBytes: (i: number, form: SearchRowForm) => number; headOf: (of: readonly SearchRowForm[]) => Record<string, unknown>;
+}): { forms: SearchRowForm[]; laneRows: Record<string, unknown>[] } | null {
+  const { owl, n, rows, rowBytes, headOf } = page, k = chosen.length;
+  const f = page.forms.slice();
+  const laneRows = chosen.map(l => rowInForm(l.parent.row, 'passages', l.parent.facts, noPassages, undefined,
+    { label: owl.laneLabel, start: l.start, end: l.end, excerpt: true }));
+  const laneBytes = laneRows.reduce((sum, row) => sum + utf8Length(JSON.stringify(row)) + 2, 0);
+  if (n + k + 4 > READ_OUTPUT_MAX_LINES) return null;
+  const fitsWithLanes = (): boolean => {
+    let bytes = utf8Length(formatSearchOutputText({ ...headOf(f), results: [] })) + laneBytes - 1;
+    for (let i = 0; i < n; i++) bytes += rowBytes(i, f[i]) + 2;
+    return bytes <= page.budget;
+  };
+  const low = Math.max(0, n - k);
+  while (!fitsWithLanes()) {
+    let step = -1;
+    for (let i = n - 1; i >= low; i--) {
+      if (f[i] === 'full' && typeof rows[i].content === 'string' && rows[i].content !== '' && rowBytes(i, 'passages') < rowBytes(i, 'full')) { step = i; break; }
+    }
+    if (step >= 0) { f[step] = 'passages'; continue; }
+    for (let i = n - 1; i >= low; i--) if (f[i] !== 'summary' && rowBytes(i, 'summary') < rowBytes(i, f[i])) { step = i; break; }
+    if (step >= 0) { f[step] = 'summary'; continue; }
+    return null;
+  }
+  return { forms: f, laneRows };
+}
+
+const noPassages = () => ({ parts: [] as ShownPassage[], otherMatches: 0 });

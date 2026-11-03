@@ -16,6 +16,8 @@ export interface QueryVectorContext {
   availability?: () => SemanticUnavailableInfo | undefined;
   now?: () => number;
   logMiss?: typeof recordQueryEmbeddingMiss;
+  /** CP-stm-120 M2: told how long the provider took to settle (milliseconds), whatever it returned; not on a throw. */
+  onElapsed?: (ms: number) => void;
 }
 
 /** CP-stm-108: an additional space's question patience for searches (session 2, ISC 14406). */
@@ -52,8 +54,10 @@ export async function queryVector(
   // provider refusals/abandonments are settled null results and carry their exact miss classification below.
   // CP-stm-108: only a tagged additional-space provider gets a per-kind patience; a nomic call is unchanged (one argument).
   const patience = ownSpace ? spaceQueryPatienceMs(kind) : undefined;
+  const waitStarted = context.onElapsed ? performance.now() : 0;
   const result = patience === undefined ? await provider.embedQueryAttributed?.(text)
     : await provider.embedQueryAttributed?.(text, { foregroundPatienceMs: patience });
+  if (context.onElapsed) { try { context.onElapsed(performance.now() - waitStarted); } catch { /* observation only */ } }
   let detail: QueryEmbeddingMissDetail = 'refused';
   try {
     if (result) {

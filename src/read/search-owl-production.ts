@@ -101,7 +101,7 @@ function readHome(home: StateSearchHome): StateSearchHomeStatus {
 }
 
 export async function prepareStateSearch(homes: readonly StateSearchHome[], provider: EmbeddingProvider | null | undefined,
-  text: string): Promise<StateSearchPlan> {
+  text: string, onVectorWait?: (ms: number) => void): Promise<StateSearchPlan> {
   const states = homes.map(readHome);
   const initial = classifyStateSearch(states, { owl: false, nomic: false });
   const owlSpace = initial.owlSpaceId;
@@ -111,7 +111,8 @@ export async function prepareStateSearch(homes: readonly StateSearchHome[], prov
     if (nomic && !homes.some(home => home.meaning)) return empty;
     const selected = spaceId ? providerForSpace(provider, spaceId) : { provider };
     if (!selected.provider) return { vector: null, space: null, meaning_skipped: { reason: selected.reason } };
-    const result = await queryVector(selected.provider, text, 'sams_search');
+    // CP-stm-120 M2: the wait is reported to the call's observation (the search observation's timing), never to ranking.
+    const result = await queryVector(selected.provider, text, 'sams_search', onVectorWait ? { onElapsed: onVectorWait } : {});
     if (result.vector && ((spaceId && result.space?.spaceId !== spaceId) || (nomic && (!result.space || !isNomic(result.space))))) {
       return { vector: null, space: null, meaning_skipped: { reason: 'space_mismatch' } };
     }

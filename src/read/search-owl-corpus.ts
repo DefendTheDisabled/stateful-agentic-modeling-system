@@ -41,7 +41,9 @@ export const OWL_CORPUS = {
   /** Test seam: presence strategy ('auto' chooses per call; both strategies give identical arrays). */
   presence: 'auto' as 'auto' | 'postings' | 'rows',
   stats: { trusted: 0, validated: 0, headRows: 0, contentRows: 0, dfBuilds: 0, dfDeltas: 0, tokenless: 0, narrowMismatch: 0, presenceRows: 0, bodyHashes: 0, witnessed: 0,
-    folds: 0, probedRows: 0, remoteReleased: 0 },
+    folds: 0, probedRows: 0, remoteReleased: 0,
+    /** CP-stm-120 M2: calls that found no retained corpus, and whole corpora dropped over the project or total budget. */
+    coldCalls: 0, evictedOverProject: 0, evictedOverTotal: 0 },
 };
 export function owlCorpusReset(): void {
   FILES.clear();
@@ -159,6 +161,30 @@ export function owlCorpusMemory(): { projects: number; estimatedBytes: number } 
   for (const file of FILES.values()) estimatedBytes += fileBytes(file);
   return { projects: FILES.size, estimatedBytes };
 }
+
+const MIB = 1024 * 1024;
+const mib = (bytes: number): number => Math.round(bytes / MIB * 100) / 100;
+/** CP-stm-120 M2: what one call did with its project's retained corpus (search observation, per target). */
+export interface OwlCorpusCallTelemetry {
+  /** cold: no retained corpus (every row built); trusted: the connection's token proved it current; revalidated: rows compared. */
+  state: 'cold' | 'trusted' | 'revalidated';
+  rows_built: number;
+  /** The corpus's resident estimate after the call (MiB, two decimals). */
+  est_mib: number;
+  /** The corpus was not retained after the call (over a budget): the project's next call starts cold. */
+  evicted: boolean;
+}
+/** CP-stm-120 M2: this process's retained OWL corpora, for sams_status (estimates, not measured memory). */
+export function owlCorpusStatus(): Record<string, unknown> {
+  let total = 0, largest = 0;
+  for (const file of FILES.values()) { const b = fileBytes(file); total += b; largest = Math.max(largest, b); }
+  const s = OWL_CORPUS.stats;
+  return { projects: FILES.size, estimated_mib: mib(total), largest_mib: mib(largest),
+    budgets: { project_mib: mib(projectBudget), total_mib: mib(totalBudget) },
+    // A cold call is never trusted (its file's epoch is 0), so `validated` counts cold and revalidated calls.
+    calls: { cold: s.coldCalls, trusted: s.trusted, revalidated: s.validated - s.coldCalls }, rows_built: s.contentRows,
+    evictions: { over_project_budget: s.evictedOverProject, over_total_budget: s.evictedOverTotal, remote_idle: s.remoteReleased } };
+}
 /**
  * Resident-memory estimate (memory F3). Typed arrays (row term data, the term pool, the postings index, frequencies) count
  * their byteLength. Rows add per-item costs: EST.row per row (its state, text, model, views, SHA string and map entry),
@@ -181,12 +207,12 @@ function fileBytes(file: FileState): number {
 function trimFiles(): void {
   let total = 0;
   for (const [key, file] of FILES) {
-    if (fileBytes(file) > projectBudget) FILES.delete(key);
+    if (fileBytes(file) > projectBudget) { FILES.delete(key); OWL_CORPUS.stats.evictedOverProject++; }
     else total += fileBytes(file);
   }
   for (const [key, file] of FILES) {
     if (total <= totalBudget) break;
-    FILES.delete(key); total -= fileBytes(file);
+    FILES.delete(key); total -= fileBytes(file); OWL_CORPUS.stats.evictedOverTotal++;
   }
 }
 
@@ -219,13 +245,19 @@ export class OwlCorpusCall {
    */
   readonly token: string | null;
   private readonly stale = OWL_CORPUS.mode === 'stale-control';
+  /** CP-stm-120 M2: this call's retained-corpus key, whether it found none, and the rows it built. */
+  private readonly key: string;
+  private readonly cold: boolean;
+  private built = 0;
   /** retention 'remote': reached through a cross-project lease (released after OWL_CORPUS_REMOTE_IDLE_MS unused, unless ever 'home'). */
   constructor(private readonly db: Database, key: string, private readonly project: string, private readonly modelOf: (text: OwlEntryText, version: number) => OwlEntryModel,
     projectIdentity = project, retention: 'home' | 'remote' = 'home') {
     key = JSON.stringify([key, projectIdentity, project]);
+    this.key = key;
     trimFiles();
     let file = FILES.get(key);
-    if (!file) file = { rows: new Map(), pop: null, epoch: 0, idx: newIndex(), pool: new OwlTermPool(), bytes: 0, home: false, used: 0 };
+    this.cold = !file;
+    if (!file) { file = { rows: new Map(), pop: null, epoch: 0, idx: newIndex(), pool: new OwlTermPool(), bytes: 0, home: false, used: 0 }; OWL_CORPUS.stats.coldCalls++; }
     FILES.delete(key); FILES.set(key, file); // least-recently-used projects leave first
     if (retention === 'home') file.home = true;
     file.used = Date.now();
@@ -403,6 +435,7 @@ export class OwlCorpusCall {
   private build(heads: readonly FullHead[]): RowState[] {
     if (!heads.length) return [];
     OWL_CORPUS.stats.contentRows += heads.length;
+    this.built += heads.length;
     return heads.map(h => {
       const text: OwlEntryText = { entry_id: h.entry_id, title: h.title, summary: h.compact_summary, subject: h.subject_id, section: h.section, tags: h.tags,
         triggers: h.triggers, content: h.content ?? '' };
@@ -419,6 +452,11 @@ export class OwlCorpusCall {
   }
   /** Call after scoring. Eviction never invalidates objects held by this synchronous call. */
   finish(): void { trimFiles(); this.file.used = Date.now(); armSweep(); }
+  /** CP-stm-120 M2: read after finish(): the call's cache state, rows built, the corpus's estimate and whether it was kept. */
+  telemetry(): OwlCorpusCallTelemetry {
+    return { state: this.cold ? 'cold' : this.trusted ? 'trusted' : 'revalidated', rows_built: this.built, est_mib: mib(fileBytes(this.file)),
+      evicted: FILES.get(this.key) !== this.file };
+  }
 }
 
 const sha = (content: string): string => { OWL_CORPUS.stats.bodyHashes++; return createHash('sha256').update(content, 'utf8').digest('hex'); };

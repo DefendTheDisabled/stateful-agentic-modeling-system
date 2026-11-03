@@ -184,6 +184,11 @@ export interface SearchPresentationFacts {
   shortened_to_passages: number;
   reduced_to_summary: number;
   deferred_to_next_page: number;
+  /**
+   * CP-stm-120 M1 (payload v4): ranked rows stepped down to make room for OWL lane rows (outside the OWL regimes absent).
+   * `rows[].shown` gives each row's final form; the three counts above are the ranked fit's own steps.
+   */
+  displaced_for_lane?: number;
 }
 
 /**
@@ -200,10 +205,25 @@ export interface SearchOwlDelivery {
     size: number; selected: number; delivered: number; omitted: number;
     /** In the ranker's lane order; `lane_rank` is that position (1-based), `span` the matched piece's UTF-16 range. */
     rows: Array<{ lane: true; canonical_id: string; target: string; lane_rank: number; span: [number, number]; delivered: boolean;
+      /** CP-stm-120 M1 (payload v4), delivered rows only: 'span' shows the whole span, 'excerpt' its opening (passage_partial). */
+      form?: 'span' | 'excerpt';
       score: number; cos_eff: number; piece: number; pieces: number }>;
   };
   /** Per delivered ranked row, by position: the passage the page showed from an OWL window, else null. */
   pagePassages: ReadonlyArray<{ span: [number, number]; partial: boolean } | null>;
+}
+
+/**
+ * CP-stm-120 M2 (payload v4): where one search call's time went, in milliseconds (two decimals). `query_vector_ms` is the
+ * wait for query vectors (null: none requested); `rank_ms` the rest of the search (reads, scoring, every project's pass);
+ * `present_ms` laying out the page and its text (null when no page was presented). The observation's own start-to-record
+ * time also holds what none of these counts (session lookups, Mode 3 logging, the record itself).
+ */
+export interface SearchTiming { query_vector_ms: number | null; rank_ms: number; present_ms: number | null }
+const ms2 = (value: number): number => Math.round(Math.max(0, value) * 100) / 100;
+export function searchTiming(searchMs: number, queryVectorMs: number | undefined, presentMs: number | null): SearchTiming {
+  return { query_vector_ms: queryVectorMs === undefined ? null : ms2(queryVectorMs), rank_ms: ms2(searchMs - (queryVectorMs ?? 0)),
+    present_ms: presentMs === null ? null : ms2(presentMs) };
 }
 
 const isSpan = (value: unknown): value is [number, number] =>
@@ -216,21 +236,24 @@ const isSpan = (value: unknown): value is [number, number] =>
  */
 export function owlDeliveryOf(sink: OwlSinkOut | null | undefined, rendered: readonly unknown[]): SearchOwlDelivery | null {
   if (!sink) return null;
-  const shownLane = new Map<string, [number, number]>();
+  const shownLane = new Map<string, { span: [number, number]; partial: boolean }>();
   const pagePassages: Array<{ span: [number, number]; partial: boolean } | null> = [];
   for (const item of rendered) {
     if (item === null || typeof item !== 'object') continue;
     const row = item as Record<string, unknown>;
     if (typeof row.lane === 'string') {
-      if (typeof row.entry_id === 'string' && isSpan(row.span)) shownLane.set(`${typeof row.project_id === 'string' ? row.project_id : ''}|${row.entry_id}`, row.span);
+      if (typeof row.entry_id === 'string' && isSpan(row.span)) {
+        shownLane.set(`${typeof row.project_id === 'string' ? row.project_id : ''}|${row.entry_id}`, { span: row.span, partial: row.passage_partial === true });
+      }
       continue;
     }
     pagePassages.push(isSpan(row.passage_span) ? { span: [row.passage_span[0], row.passage_span[1]], partial: row.passage_partial === true } : null);
   }
   const rows = sink.lane.map((l, index) => {
     const seen = shownLane.get(`${l.project_id}|${l.entry_id}`);
+    const delivered = seen !== undefined && seen.span[0] === l.start && seen.span[1] === l.end;
     return { lane: true as const, canonical_id: l.entry_id, target: l.project_id, lane_rank: index + 1, span: [l.start, l.end] as [number, number],
-      delivered: seen !== undefined && seen[0] === l.start && seen[1] === l.end,
+      delivered, ...(delivered ? { form: seen!.partial ? 'excerpt' as const : 'span' as const } : {}),
       score: l.lambda, cos_eff: l.cos_eff, piece: l.best_piece, pieces: l.pieces };
   });
   const delivered = rows.filter(row => row.delivered).length;
@@ -259,6 +282,8 @@ export function recordSearchObservation(site: ObservationSite, input: {
   spaceMetadataUnavailable?: SearchOutput['space_metadata_unavailable'];
   /** CP-stm-114 (payload v3): the OWL delivery facts (`owlDeliveryOf`); absent on error responses and outside the OWL regimes. */
   owl?: SearchOwlDelivery | null;
+  /** CP-stm-120 M2 (payload v4): where the call's time went (`searchTiming`); absent when the caller did not measure it. */
+  timing?: SearchTiming | null;
 }): boolean {
   return observeNonfatally(() => {
   const text = typeof input.text === 'function' ? input.text() : input.text;
@@ -305,9 +330,11 @@ export function recordSearchObservation(site: ObservationSite, input: {
       next_offset: presented.next_offset,
       presentation: { read_output_max_bytes: presented.read_output_max_bytes, read_full_text_max_bytes: presented.read_full_text_max_bytes,
         shortened_to_passages: presented.shortened_to_passages, reduced_to_summary: presented.reduced_to_summary,
-        deferred_to_next_page: presented.deferred_to_next_page },
+        deferred_to_next_page: presented.deferred_to_next_page,
+        ...(presented.displaced_for_lane !== undefined ? { displaced_for_lane: presented.displaced_for_lane } : {}) },
     } : {}),
     ...(owl ? { owl: { exact: owl.exact, lane: owl.lane } } : {}),
+    ...(input.timing ? { timing: input.timing } : {}),
     produced: producedTextFacts(text, site.surface),
     error_code: input.errorCode,
   };

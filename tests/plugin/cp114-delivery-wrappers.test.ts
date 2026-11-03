@@ -210,11 +210,11 @@ describe('CP-114 delivery: A2 payload version 3', () => {
     install(owlPlan(seeded));
     const page = JSON.parse(await search(PASSAGES));
     const [event] = searchEvents();
-    expect(event!.payload_version).toBe(3);
+    expect(event!.payload_version).toBe(4); // CP-stm-120: v4 is additive over v3
     expect(event!.payload).toMatchObject({ regime: 'owl', family: 'owl', route: 'ranked', surface: 'native', total_matches: 3, error_code: null });
     expect(event!.payload.owl).toEqual({ exact: 'none', lane: { size: 2, selected: 2, delivered: 2, omitted: 0, rows: [
-       { lane: true, canonical_id: seeded.holders[0]!.id, target: LOCAL_ID, lane_rank: 1, span: [2300, 2360], delivered: true, score: 0.39, cos_eff: 0.44, piece: 1, pieces: 2 },
-       { lane: true, canonical_id: seeded.holders[1]!.id, target: LOCAL_ID, lane_rank: 2, span: [2300, 2360], delivered: true, score: 0.38, cos_eff: 0.44, piece: 1, pieces: 2 },
+       { lane: true, canonical_id: seeded.holders[0]!.id, target: LOCAL_ID, lane_rank: 1, span: [2300, 2360], delivered: true, form: 'span', score: 0.39, cos_eff: 0.44, piece: 1, pieces: 2 },
+       { lane: true, canonical_id: seeded.holders[1]!.id, target: LOCAL_ID, lane_rank: 2, span: [2300, 2360], delivered: true, form: 'span', score: 0.38, cos_eff: 0.44, piece: 1, pieces: 2 },
     ] } });
     // the main list is exactly the ranked rows, in rank order; no holder is a page row
     expect(event!.payload.page.map((p: any) => [p.canonical_id, p.rank])).toEqual(page.results.slice(0, 3).map((r: any, i: number) => [r.entry_id, i + 1]));
@@ -342,7 +342,7 @@ describe('CP-114 delivery: calls the OWL facts must not touch', () => {
     expect(meta!.payload).toMatchObject({ route: 'metadata', error_code: null });
     expect(byId!.payload).toMatchObject({ route: 'exact_id', error_code: null });
     expect(byId!.payload.page.map((p: any) => [p.canonical_id, p.rank])).toEqual([[seeded.ranked[1]!, 1]]);
-    for (const e of [meta!, byId!]) { expect(e.payload_version).toBe(3); expect('regime' in e.payload || 'owl' in e.payload).toBe(false); }
+    for (const e of [meta!, byId!]) { expect(e.payload_version).toBe(4); expect('regime' in e.payload || 'owl' in e.payload).toBe(false); }
   });
 
   test('the database objects are unchanged: version 3 adds no table, column or view', () => {

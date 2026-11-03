@@ -20,6 +20,7 @@ import {
   SEARCH_COVERAGE_FORMAT, SEARCH_COVERAGE_TOKENIZER, SEARCH_COVERAGE_TABLES, SEARCH_COVERAGE_TRIGGERS,
 } from '../core/search-coverage-schema.js';
 import { searchObservationProcessCounters } from '../plugin/search-observations.js';
+import { owlCorpusStatus } from './search-owl-corpus.js';
 import { fileSearchObservationProcessCounters } from '../plugin/search-observations.js';
 import { fileSearchObservationAge, fileSearchRetentionLimits } from '../plugin/file-search-retention.js';
 import { FILE_SEARCH_OBSERVATION_REVIEW_BYTES } from '../constants.js';
@@ -189,6 +190,8 @@ function searchStatus(db: Database, local: boolean, anomalies: string[]): Record
     word_match_index: index,
     observations,
     ...(local ? { this_process: { ...searchObservationProcessCounters,
+      // CP-stm-120 M2: OWL's retained corpora in this process (resident estimates, not measured memory).
+      owl_corpus: owlCorpusStatus(),
       observation: 'Known to this process since it started; other windows are not counted.' } } : {}),
   };
 }

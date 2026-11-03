@@ -149,6 +149,58 @@ describe('CP-stm-104 SAMS check funnel', () => {
   });
 });
 
+describe('CP-stm-120 M4 forwarding count', () => {
+  const LINE_3 = `stale: ${NAME}:3 — says a; now b, per c`;
+  test('report lines under any SAMS check heading count; mentions, markers, fences and quotes do not', () => {
+    // positive: the heading directors actually write, with the forwarded line's from-tag
+    expect(forwardedLines(`Request.\n\nSAMS check (forwarded verbatim from my subagent):\n- ${LINE_3} (from ses_sub1 / associate-gpt)\n\n1. Update it.`)).toEqual([LINE_3]);
+    expect(forwardedLines(`**SAMS check reports:**\n- ${LINE_3}\n`)).toEqual([LINE_3]);
+    expect(forwardedLines(`SAMS check:\n\n- ${LINE_3}\n- unfindable: ${NAME}:9 — searched "q"; reached it via a file\n`)).toHaveLength(2);
+    expect(forwardedLines(`SAMS check from session 2:\n- ${LINE_3}\n\nSAMS check from session 5:\n- stale: ${NAME}:4 — says d; now e, per f\n`)).toHaveLength(2);
+    // confusable negatives: same lines, no heading that introduces them
+    expect(forwardedLines(`Please treat the SAMS check lines below as advisory.\n- ${LINE_3}\n`)).toEqual([]);
+    expect(forwardedLines(`Done.\nSAMS check: sent to state-manager\n- ${LINE_3}\n`)).toEqual([]);
+    expect(forwardedLines(`SAMS check reports:\nNone this time; the entries read were current.\n- ${LINE_3}\n`)).toEqual([]);
+    expect(forwardedLines(`Format:\n\`\`\`\nSAMS check:\n- ${LINE_3}\n\`\`\`\n`)).toEqual([]);
+    expect(forwardedLines(`> SAMS check:\n> - ${LINE_3}\n`)).toEqual([]);
+  });
+
+  test('the request is the first user message with non-synthetic text; a missing request is partial, never a complete zero', () => {
+    const db = project();
+    const host = new Database(':memory:');
+    open.push(host);
+    host.exec(`CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT);`);
+    const now = Date.now();
+    const add = (session: string, parent: string | null, agent: string, role: 'user' | 'assistant', text: string, t: number, synthetic = false) => {
+      db.query("INSERT OR IGNORE INTO sessions (id, started_at, primary_agent) VALUES (?, datetime('now'), ?)").run(session, agent);
+      host.query('INSERT OR IGNORE INTO session (id, parent_id) VALUES (?, ?)').run(session, parent);
+      host.query('INSERT INTO message VALUES (?, ?, ?, ?)').run(`m-${session}-${t}`, session, t, JSON.stringify({ role }));
+      host.query('INSERT INTO part VALUES (?, ?, ?, ?)').run(`p-${session}-${t}`, `m-${session}-${t}`, session,
+        JSON.stringify({ type: 'text', text, ...(synthetic ? { synthetic: true } : {}) }));
+    };
+    const forms = ownProjectForms(db);
+    const read = () => readFunnel({ db, hostDb: host, sinceMs: now - 86400000, ownEntry: ref => ref.startsWith(`${forms.name}:`) });
+    // the subagent's return block, then a state-manager session opened by a synthetic start notice 1 ms before the request
+    add('ses_sub1', 'ses_dir', 'associate-gpt', 'assistant', `Done.\nSAMS check:\n- ${LINE_3}\n`, now - 5000);
+    add('ses_sm1', 'ses_dir', 'state-manager', 'user', `<sams:state project="x">\nSAMS check reports:\n- stale: ${NAME}:77 — notice text, not a request\n</sams:state>`, now - 1001, true);
+    add('ses_sm1', 'ses_dir', 'state-manager', 'user', `Request.\n\nSAMS check (forwarded verbatim from my subagent):\n- ${LINE_3} (from ses_sub1 / associate-gpt)\n`, now - 1000);
+    // the state-manager's own final message carries a SAMS check block too: never a forwarded line
+    add('ses_sm1', 'ses_dir', 'state-manager', 'assistant', `Recorded.\nSAMS check:\n- stale: ${NAME}:5 — says g; now h, per i\n`, now - 900);
+    expect(read()).toMatchObject({ state: 'complete', written: 1, forwarded: 1, forwarded_share_within_7_days: 1 });
+    // a subagent block never forwarded, and a request that only mentions SAMS check: written grows, forwarded does not
+    add('ses_sub2', 'ses_dir', 'partner-gpt', 'assistant', `Done.\nSAMS check:\n- unfindable: ${NAME}:9 — searched "q"; reached it via a file\n`, now - 800);
+    add('ses_sm2', 'ses_dir', 'state-manager', 'user', 'Request. No SAMS check lines this time.', now - 700);
+    expect(read()).toMatchObject({ state: 'complete', written: 2, forwarded: 1, forwarded_share_within_7_days: 0.5 });
+    // a state-manager session whose only user message is synthetic: its request cannot be found, so the count is partial
+    add('ses_sm3', 'ses_dir', 'state-manager', 'user', '<sams:state project="x">start</sams:state>', now - 600, true);
+    const partial = read();
+    expect(partial).toMatchObject({ state: 'partial', forwarded: 1 });
+    expect(partial.reason).toContain('1 state-manager session without a findable request');
+  });
+});
+
 describe('CP-stm-104 verification', () => {
   test('an offer repair is delivered by a confirmed start of its corrected revision; pending before; unverified after 14 days', async () => {
     const db = project();
