@@ -156,7 +156,9 @@ function rowInForm(row: SearchResult, form: SearchRowForm, facts: EntryPresentat
   out.content_bytes = utf8Length(content);
   out.full_text = READ_PARTIAL_ROW_CUE;
   const summary = facts?.compact_summary;
-  if (typeof summary === 'string' && summary !== '') {
+  if (lane?.excerpt) {
+    // CP-stm-120 M1: a lane row the page makes room for carries its title, span and passage, not the entry's summary.
+  } else if (typeof summary === 'string' && summary !== '') {
     out.summary = summary;
     if (facts?.summary_source === 'extractive') out.summary_source = READ_EXTRACT_SUMMARY_SOURCE;
   } else {
@@ -292,6 +294,7 @@ export function presentSearchPage(raw: SearchOutput & Record<string, unknown>, o
   let owlFacts: SearchPage['owl'];
   let returnedLaneParents: OwlLaneParent[] = [];
   let displaced = 0;
+  const displacedRows = new Set<number>();
   if (options.owl) {
     const owl = options.owl, lanes = owl.lane ?? [];
     let shownLane: Record<string, unknown>[] = [];
@@ -306,7 +309,8 @@ export function presentSearchPage(raw: SearchOutput & Record<string, unknown>, o
       else omitted++;
     }
     // CP-stm-120 M1: when the ranked-first fit leaves lane rows out, try to deliver more of them, as many as possible:
-    // every lane row that fit plus the highest-ranked others, in lane order. Those rows show their span's opening, and
+    // every lane row that fit plus the highest-ranked others, in lane order. Those rows show their span's opening (and no
+    // entry summary), and
     // only the k lowest ranked rows (k = lane rows tried) step down, passages before summary, each step only when it makes
     // the row smaller. No ranked row is deferred, reordered or removed, no other ranked row changes, and the page keeps
     // the ranked-first fit's output unless this delivers more lane rows; no lane row that fit is ever dropped.
@@ -315,7 +319,7 @@ export function presentSearchPage(raw: SearchOutput & Record<string, unknown>, o
       const chosen = lanes.filter(l => fitted.has(l) || (extra > 0 && extra-- > 0));
       const funded = fundLanes(chosen, { owl, forms, n, rows, budget: options.budget, rowBytes, headOf });
       if (!funded) continue;
-      for (let i = 0; i < n; i++) if (funded.forms[i] !== forms[i]) { forms[i] = funded.forms[i]; displaced++; }
+      for (let i = 0; i < n; i++) if (funded.forms[i] !== forms[i]) { forms[i] = funded.forms[i]; displaced++; displacedRows.add(i); }
       value = build();
       delivered = value.results as Record<string, unknown>[];
       shownLane = funded.laneRows;
@@ -337,6 +341,7 @@ export function presentSearchPage(raw: SearchOutput & Record<string, unknown>, o
         shown: forms[i],
         content_bytes: utf8Length(typeof rows[i].content === 'string' ? rows[i].content : ''),
         displayed_bytes: rowBytes(i),
+        ...(displacedRows.has(i) ? { displaced_for_lane: true as const } : {}),
       })),
       next_offset: value.next_offset as number | null,
       read_output_max_bytes: options.budget,

@@ -3,13 +3,14 @@
  * Author: Partner-Opus (ses_e5fe16f8affeDudFhH2t2B66Za) 2026-11-03T02:10-06:00
  *
  * When CP-stm-114's ranked-first fit leaves OWL lane rows out, the presenter tries to deliver more of them: those lane rows
- * show a 600-byte opening of their span, and only the k lowest ranked rows (k = lane rows tried) step down. Properties:
+ * show a 600-byte opening of their span and no entry summary (session 3's lean ruling, 2026-11-03), and only the k lowest
+ * ranked rows (k = lane rows tried) step down. Properties:
  *  - ranked identity: rows, order, count and every row above the lowest k are the lane-free page's; no row is deferred;
  *  - lane rows: a funded page keeps every lane row the try-each fit delivered and adds the highest-ranked others, in lane order;
  *    each keeps its whole span coordinates;
  *  - monotonic: the page never delivers fewer lane rows than the ranked-first try-each fit, and when funding cannot
  *    deliver more, the output IS that fit's output (reference re-implemented here from the lane-free page);
- *  - budget: the output fits read_output_max_bytes; each step makes its row smaller; facts count the stepped rows;
+ *  - budget: the output fits read_output_max_bytes; each step makes its row smaller; facts count and mark the stepped rows;
  *  - A2: a delivered excerpt lane row is recorded delivered with form 'excerpt'; a lane ID inside a ranked row is not a lane row.
  *
  *   bun run test -- tests/plugin/cp120-lane-funding.test.ts
@@ -20,6 +21,7 @@ import { presentSearchPage, type OwlPageRendering, type SearchPageOptions } from
 import { owlDeliveryOf } from '../../src/plugin/search-observations.js';
 import { formatSearchOutputText } from '../../src/plugin/search-output.js';
 import { utf8Length } from '../../src/plugin/read-output.js';
+import { READ_PARTIAL_ROW_CUE } from '../../src/plugin/read-output-text.js';
 import { READ_OUTPUT_MAX_LINES, SEARCH_LANE_EXCERPT_BYTES } from '../../src/constants.js';
 import type { SearchOutput, SearchResult } from '../../src/types.js';
 
@@ -102,13 +104,17 @@ function check(rows: SearchResult[], lanes: OwlPageRendering, budget: number): s
     expect(utf8Length(r.passage as string)).toBeLessThanOrEqual(SEARCH_LANE_EXCERPT_BYTES);
     if (utf8Length(l.text) > SEARCH_LANE_EXCERPT_BYTES) expect(r.passage_partial).toBe(true);
     else expect([r.passage, r.passage_partial]).toEqual([l.text, undefined]);
+    // lean form: a funded lane row carries its title, span and passage, never the entry summary or opening
+    expect(['summary', 'summary_source', 'opening'].filter(k => k in r)).toEqual([]);
+    expect([r.title, r.full_text]).toEqual([l.title, READ_PARTIAL_ROW_CUE]);
   });
-  // only the lowest `shown` ranked rows changed, each to a smaller form
+  // only the lowest `shown` ranked rows changed, each to a smaller form, and exactly those rows are marked for A2
   for (const i of changed) {
     expect(i).toBeGreaterThanOrEqual(n - shown);
     expect(utf8Length(JSON.stringify(out[i]))).toBeLessThan(utf8Length(JSON.stringify(base[i])));
     expect(page.facts.rows[i]!.shown).toBe(out[i]!.shown as never);
   }
+  expect(page.facts.rows.map((r, i) => r.displaced_for_lane === true ? i : -1).filter(i => i >= 0)).toEqual(changed);
   return `funded-${shown}${reference.shown ? '-over-' + reference.shown : ''}`;
 }
 
@@ -162,6 +168,18 @@ describe('CP-stm-120 M1 lane funding', () => {
     expect(plain.value.note).toBeUndefined(); // every ranked row whole
     expect(typeof page.value.note).toBe('string'); // a stepped-down row is partial, so the page says so
     expect(page.returnedLaneParents!.map(p => p.row.entry_id)).toEqual(['p:101', 'p:102', 'p:103']);
+  });
+
+  test('lean form is funding-only: a lane row that fits whole keeps the entry summary; the same row funded drops it', () => {
+    const big = Array.from({ length: 15 }, (_, i) => ranked(i + 1, 2900));
+    const three = rendering([{ id: 1, spanBytes: 1500 }, { id: 2, spanBytes: 1500 }, { id: 3, spanBytes: 1500 }]);
+    const roomy = (presentSearchPage(raw(big), opts(10_000_000, { owl: three })).value.results as Row[]).slice(15);
+    expect(roomy.map(r => r.summary)).toEqual(['Summary of holder 1', 'Summary of holder 2', 'Summary of holder 3']); // confusable control
+    const tight = presentSearchPage(raw(big), opts(bytesOf(presentSearchPage(raw(big), opts(10_000_000)).value) + 50, { owl: three }));
+    const funded = (tight.value.results as Row[]).slice(15);
+    expect(funded.map(r => ['summary' in r, r.passage_partial, r.title])).toEqual([[false, true, 'Holder 1'], [false, true, 'Holder 2'], [false, true, 'Holder 3']]);
+    // the saved summary is what funds the page: every funded lane row is smaller than its whole-span twin by more than the summary
+    funded.forEach((r, k) => expect(utf8Length(JSON.stringify(roomy[k])) - utf8Length(JSON.stringify(r))).toBeGreaterThan(utf8Length(`Summary of holder ${k + 1}`)));
   });
 
   test('A2: a funded excerpt is recorded delivered with form excerpt; a whole span with form span; a lane ID in a ranked row is not a lane row', () => {

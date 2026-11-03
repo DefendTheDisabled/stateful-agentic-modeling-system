@@ -177,7 +177,8 @@ interface TargetObservationLike {
  * page's delivered rows by position (deferred rows are absent).
  */
 export interface SearchPresentationFacts {
-  rows: ReadonlyArray<{ shown: 'full' | 'passages' | 'summary'; content_bytes: number; displayed_bytes: number }>;
+  /** CP-stm-120 M1 (payload v4): `displaced_for_lane` marks a row stepped down to make room for lane rows. */
+  rows: ReadonlyArray<{ shown: 'full' | 'passages' | 'summary'; content_bytes: number; displayed_bytes: number; displaced_for_lane?: true }>;
   next_offset: number | null;
   read_output_max_bytes: number;
   read_full_text_max_bytes: number;
@@ -301,7 +302,8 @@ export function recordSearchObservation(site: ObservationSite, input: {
       target_rank: own?.rank ?? null, final_score: own?.final_score ?? null, cosine: own?.cosine ?? null, coverage: own?.coverage ?? null,
       word_rank: own?.word_rank ?? null, meaning_rank: own?.meaning_rank ?? null, physical_word: own?.physical_word ?? null,
       physical_vector: own?.physical_vector ?? null, trigger: own?.trigger ?? null, class: row.class ?? null, overlays: row.overlays ?? null,
-      ...(shown ? { shown: shown.shown, content_bytes: shown.content_bytes, displayed_bytes: shown.displayed_bytes } : {}),
+      ...(shown ? { shown: shown.shown, content_bytes: shown.content_bytes, displayed_bytes: shown.displayed_bytes,
+        ...(shown.displaced_for_lane ? { displaced_for_lane: true } : {}) } : {}),
       ...(own?.owl_window ? { owl_window: own.owl_window } : {}),
       ...(passage ? { passage_span: passage.span, ...(passage.partial ? { passage_partial: true } : {}) } : {}) };
   });

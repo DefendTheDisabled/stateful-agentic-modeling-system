@@ -268,9 +268,10 @@ describe('CP114 OWL delivery rendering', () => {
     // ranks 1-8 are the lane-free page's rows; all ten ranked rows keep their order; only the lowest k = 2 step down
     expect(out.slice(0, 8)).toEqual(plain.slice(0, 8));
     expect(out.slice(0, 10).map(x => x.entry_id)).toEqual(rows.map(x => x.entry_id));
-    expect(out.slice(8, 10).map(x => x.shown)).toEqual(['passages', 'summary']);
+    expect(out.slice(8, 10).map(x => x.shown)).toEqual(['passages', 'passages']); // lean lane rows need less room
     expect(tight.owl).toEqual({ lane_shown: 2, lane_omitted: 0, displaced_for_lane: 2 });
     expect(out.slice(10).map(x => x.entry_id)).toEqual(['u-1:50', 'u-1:51']);
+    expect(out.slice(10).map(x => 'summary' in x || 'opening' in x)).toEqual([false, false]); // funded rows: no entry summary
     expect([out[10]!.span, out[10]!.passage, out[10]!.passage_partial]).toEqual([[0, 40], 'x'.repeat(40), undefined]); // short span: whole
     expect([out[11]!.span, out[11]!.passage_partial]).toEqual([[0, 8000], true]);
     expect(new TextEncoder().encode(out[11]!.passage as string).length).toBeLessThanOrEqual(600);
