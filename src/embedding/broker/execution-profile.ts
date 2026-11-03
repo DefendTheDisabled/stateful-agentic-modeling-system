@@ -44,6 +44,8 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, posix, sep } from 'node:path';
 import { isLlamaComparedCore, type LlamaComparedCore } from './llama-profile.js';
+import type { BindingId, Dtype, ExecutionProvider } from './binding-admissions.js';
+export type { Dtype, ExecutionProvider } from './binding-admissions.js';
 export { buildLlamaComparedCore, isLlamaComparedCore } from './llama-profile.js';
 export type { LlamaComparedCore, LlamaUnitItems } from './llama-profile.js';
 
@@ -60,8 +62,6 @@ export interface SessionOptionsPolicy {
   readonly intraOpNumThreads: DeclaredPolicy<number>;
 }
 
-export type ExecutionProvider = 'cpu' | 'webgpu' | 'llamacpp-cuda';
-export type Dtype = 'fp16' | 'q8' | 'q8_0';
 export type OsName = 'windows' | 'linux' | 'macos';
 export type ArchName = 'x64' | 'arm64';
 
@@ -198,23 +198,7 @@ export const ENGINE_PROFILE_BINDINGS: typeof PROFILE_BINDINGS = [
 ];
 export const ALL_PROFILE_BINDINGS = [...PROFILE_BINDINGS, ...ENGINE_PROFILE_BINDINGS] as const;
 
-/** CP106 accepted verification plan row 12: incumbent admission is grandfathered from
- * production provenance. The larger scalar/reference/batch measurement transfers to
- * Gate 1 before any NEW binding admission; it is not claimed complete for this binding. */
-export const BINDING_ADMISSIONS = [
-  { binding: 'webgpu/fp16', mode: 'gpu', label: 'nomic-embed-text-v1.5/fp16/tp1',
-    basis: 'report80: 24 entries/12 queries vs CPU fp32 .99996/.99993; 169 stored >=.99994; one adapter/driver',
-    qualification: 'grandfathered by production provenance; new-binding measurement at Gate 1; other-vendor/driver coverage pending' },
-  { binding: 'cpu/q8', mode: 'cpu_only', label: 'nomic-embed-text-v1.5/q8/tp1',
-    basis: 'separate q8 space; incumbent deterministic scalar/batch paths',
-    qualification: 'G-PARITY-BATCH self-consistency pending; fp16-tuned thresholds uncalibrated' },
-  { binding: 'llamacpp-cuda/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-8B/q8_0/tq1',
-    basis: 'CP-stm-108 G-PAR: Q8_0 native/stored parity and shape grid',
-    qualification: 'Windows x64 b11811 only; production worker fidelity and latency gates still owed' },
-] as const;
-export function admittedBindings(mode: 'gpu' | 'cpu_only' = 'gpu'): readonly BindingId[] {
-  return BINDING_ADMISSIONS.filter(row => row.mode === mode).map(row => row.binding);
-}
+export { BINDING_ADMISSIONS, admittedBindings } from './binding-admissions.js';
 
 /**
  * The model artifact closure each binding actually loads — **binding-dependent, and it has to
@@ -297,7 +281,7 @@ export interface ProfileBinding {
  */
 /** Producing labels include OS; wire/provider parsing still accepts only ALL_PROFILE_BINDINGS.
  * CP-stm-121's Linux label deliberately has NO BINDING_ADMISSIONS row until G1 passes. */
-export type BindingId = `${ExecutionProvider}/${Dtype}` | 'llamacpp-cuda-linux/q8_0';
+export type { BindingId } from './binding-admissions.js';
 
 /**
  * The unique tabled binding for a provider, or `null` when there is not exactly one.

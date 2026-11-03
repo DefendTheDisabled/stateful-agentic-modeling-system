@@ -15,7 +15,7 @@ export async function runLlamaShim(args: readonly string[]): Promise<number> {
     const packet = await consumeLinuxServerCommit(Bun.stdin.stream());
     if (!packet || packet.release.workerGeneration !== args[5] || !acceptLinuxServerRelease(packet.release, prepared)) return 82;
     // stdin stays open at EOF, not re-used as a model/protocol channel.
-    linuxExec.exec(packet.execBlock);
+    if (linuxExec.exec(packet.execBlock) === -4096) writeSync(2, 'sams.llama.shim: artifact\n');
     return 83; // negative errno is deliberately not forwarded outside the shim
   } finally { prepared.parent.close(); }
 }

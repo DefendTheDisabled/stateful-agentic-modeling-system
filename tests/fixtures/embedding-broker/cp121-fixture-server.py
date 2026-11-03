@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """Public-data HTTP stand-in. No model, native CUDA library, or GPU access."""
-import json, os, sys, hashlib
+import json, os, sys, hashlib, signal, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 if "--help" in sys.argv:
@@ -12,6 +12,12 @@ if "--list-devices" in sys.argv:
 def arg(key): return sys.argv[sys.argv.index(key) + 1]
 model, alias, port = arg("--model"), arg("--alias"), int(arg("--port"))
 with open(os.path.join(os.path.dirname(model), "cp121-sentinels.json")) as f: sentinels = json.load(f)
+trap = os.path.join(os.path.dirname(model), "cp121-trap-term")
+if os.path.exists(trap):
+    with open(trap) as f: root = f.read()
+    def term(*_):
+        with open(os.path.join(root, "cp121-term-observed"), "w") as f: f.write("SIGTERM")
+    signal.signal(signal.SIGTERM, term)
 key = os.environ["LLAMA_API_KEY"]
 print("common_params_print_info: CUDA0: public fixture (16000 MiB, 15000 MiB free)", flush=True)
 print("using device CUDA0; offloaded 1/1 layers to GPU", flush=True)
@@ -32,6 +38,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.headers.get("Authorization") != "Bearer " + key: return self.answer(401, {})
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if os.path.exists(trap) and "PUBLIC CP121 TIMEOUT" in str(request): time.sleep(300)
         if self.path == "/tokenize": return self.answer(200, {"tokens": [1, 151643]})
         if self.path != "/v1/embeddings": return self.answer(404, {})
         rows = []

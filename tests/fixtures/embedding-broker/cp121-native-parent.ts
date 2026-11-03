@@ -43,6 +43,8 @@ try {
   if (code !== 0) throw new Error(`fixture_target_failed_${code}: ${err}`);
   writeSync(1, JSON.stringify({ observed: JSON.parse(out), calls }) + '\n');
 } catch (error) {
-  if (!(error instanceof LlamaFailure)) throw error;
-  writeSync(1, JSON.stringify({ kind: error.kind, cause: error.cause, calls }) + '\n');
+  // These private launch probes omit startLlamaNative's outer classifier. Model
+  // that boundary here; the full native retry cases exercise the actual outer path.
+  const failure = error instanceof LlamaFailure ? error : new LlamaFailure('gpu_incident');
+  writeSync(1, JSON.stringify({ kind: failure.kind, cause: failure.cause, calls }) + '\n');
 } finally { prelude.parent.close(); }

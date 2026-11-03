@@ -15,8 +15,8 @@ const changes: Record<string, Change[]> = {
   host_ready: [['worker-host.ts', "generation.state === 'starting' && generation.incident.readyAtMs === null", 'true']],
   host_superseded: [['worker-host.ts', 'if (source !== generation) {', 'if (false) {'],
     ['worker-host.ts', 'this.generationState === generation && !this.stopped', '!this.stopped']],
-  host_postpublication: [['worker-host.ts', '!serverGoMatches(go, guarded) || !this.currentLinuxLlama(source)', '!serverGoMatches(go, guarded)']],
-  host_wronggo: [['worker-host.ts', '!go || !serverGoMatches(go, guarded) ||', '!go ||']],
+  host_postpublication: [['worker-host.ts', '      if (!this.currentLinuxLlama(source)) return;\n      // No await', '      // No await']],
+  host_wronggo: [['worker-host.ts', 'if (!go || !serverGoMatches(go, guarded)) {', 'if (!go) {']],
   host_unknown: [['worker-host.ts', 'if (!deathVerified) this.linuxLlamaDeathUnverified = true;', 'if (false) this.linuxLlamaDeathUnverified = true;']],
   host_cleanstop: [['worker-host.ts', "if (this.isLinuxLlama()) await this.terminateLinuxLlama(generation); // clean worker exit is not server death",
     "if (false) await this.terminateLinuxLlama(generation); // clean worker exit is not server death"]],
@@ -26,17 +26,23 @@ const changes: Record<string, Change[]> = {
   prior: [['adapter-linux.ts', '!held || !this.ownerDead(record.server) || !current()', '!held || !current()']],
   death: [['adapter-linux.ts', 'if (!last.server) return true;', 'if (true) return true;']],
   worker_replacement: [['adapter-linux.ts', "if (this.kind === 'llama' && !this.ownerDead(record.server)) return null;", 'if (false) return null;']],
-  retirement_fence: [['adapter-linux.ts', 'if (record.worker) this.#fenced.add(record.worker.generation);', '/* seeded absent retirement admission fence */']],
+  retirement_fence: [['adapter-linux.ts', "if (this.kind === 'llama' && record.worker) this.#fenced.add(record.worker.generation);", '/* seeded absent retirement admission fence */']],
   termination_fence: [['adapter-linux.ts', 'backend.#fenced.add(workerGeneration); // before the first await', '/* seeded late termination fence */']],
   retired_first: [['adapter-linux.ts', "if (linuxRetirementCertificate(read.record)) return 'dead';", '/* seeded live retired supervisor blocks */']],
   confusable: [['linux-ownership.ts', "return record.phase === 'retired' && record.worker === null", 'return record.worker === null']],
   repair_null: [['linux-ownership.ts', 'for (const identity of [last.worker,', 'if (!last.worker) return { safe: true, last };\n  for (const identity of [last.worker,']],
   repair_server: [['linux-ownership.ts', "...(kind === 'llama' ? [last.server] : [])", '...[]']],
+  gpu_generation_deadline: [['adapter-linux.ts', "async terminate(timeoutMs = backend.kind === 'llama' ? TREE_DEATH_VERIFICATION_MS : 5000)", 'async terminate(timeoutMs = 5000)']],
+  gpu_repair_deadline: [['adapter-linux.ts', "async repair(timeoutMs = this.kind === 'llama' ? TREE_DEATH_VERIFICATION_MS : 5000)", 'async repair(timeoutMs = 5000)']],
+  cpu_retire_fence: [['adapter-linux.ts', "if (this.kind === 'llama' && record.worker) this.#fenced.add(record.worker.generation);", 'if (record.worker) this.#fenced.add(record.worker.generation);'],
+    ['adapter-linux.ts', "(this.kind === 'llama' && this.#fenced.has(worker.generation))", 'this.#fenced.has(worker.generation)']],
+  server_relative_filter: [['linux-bootstrap.ts', 'minimumSeccompFilters: filters + 1', 'minimumSeccompFilters: 2']],
+  silent_admission: [['worker-host.ts', "this.onWorkerGone('Linux server admission refused', source);\n          void this.terminateLinuxLlama(source);", '/* seeded old silent refusal */']],
 };
 const selected = changes[mutation]; assert(mutation === 'control' || selected, 'known mutant');
 const installed = new Set<number>();
 if (selected) plugin({ name: `cp121-a3-${mutation}`, setup(build) {
-  build.onLoad({ filter: /[/\\](?:worker-host|adapter-linux|linux-ownership)\.ts$/ }, async args => {
+  build.onLoad({ filter: /[/\\](?:worker-host|adapter-linux|linux-ownership|linux-bootstrap)\.ts$/ }, async args => {
     let source = (await Bun.file(args.path).text()).replaceAll('\r\n', '\n');
     selected.forEach(([file, before, after], i) => { if (args.path.endsWith(file)) {
       assert.equal(source.split(before).length, 2, `unique mutant anchor ${mutation}/${i}`);

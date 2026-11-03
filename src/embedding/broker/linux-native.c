@@ -300,6 +300,6 @@ int sams_exec_block(const unsigned char *block, unsigned int length) {
     envp[envc] = 0;
     if (pos != length) return -22;
     int ordinary = ordinary_exec_target(argv[0]);
-    if (ordinary != 0) return ordinary;
+    if (ordinary != 0) return -4096; /* closed target-metadata refusal, not a launch/driver incident */
     return (int)kernel_call(59, (long)argv[0], (long)argv, (long)envp, 0, 0, 0);
 }

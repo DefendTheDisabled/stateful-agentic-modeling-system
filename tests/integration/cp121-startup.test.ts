@@ -1,7 +1,8 @@
 /** Source-fixture execution is authorised by session 2 ISC15385; never G1 evidence. */
 import { expect, test } from 'bun:test';
 import { join } from 'node:path';
-for (const mode of ['unadmitted', 'serve', 'system_config', 'config_output', 'runtime_library', 'device', 'libgomp', 'nomic']) {
+for (const mode of ['unadmitted', 'serve', 'system_config', 'config_output', 'runtime_library', 'device', 'libgomp', 'nomic',
+  'stop_start', 'native-timeout', 'native-null', 'native-early', 'native-packet', 'native-xattr-probe', 'native-xattr-server']) {
   test.skipIf(process.platform !== 'linux')(`CP121 model-free composed client->election->supervisor->worker->shim: ${mode}`, async () => {
     const c = Bun.spawn([process.execPath, '--no-env-file', '--conditions=browser', join(import.meta.dir, '../fixtures/cp121-composed-actor.ts'), mode],
       { env: { ...process.env, BUN_BE_BUN: '1' }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });

@@ -174,8 +174,9 @@ export function linuxGpuSetupAction(cause?: string): string {
 }
 /** model_setup_refused (2.2.5): binds this OpenCode process until a model file changes (broker/space-refusal.ts). */
 export function modelSetupRefusedText(model: string, cause?: string): string {
-  if (cause === 'binding_not_admitted') return 'This SAMS build has not yet admitted the Linux 8B binding. Meaning search with the 8B is unavailable on this computer until an update admits it; there is nothing to fix here.';
-  const why = cause ? MODEL_SETUP_CAUSES[cause] : undefined;
+  if (cause === 'binding_not_admitted') return 'This SAMS build has not yet admitted the Linux 8B binding. Meaning search with the 8B is unavailable on this computer until an update admits it; set embedding mode to processor to use meaning search meanwhile.';
+  const why = process.platform === 'linux' && cause === 'artifact' ? 'a model or runtime artifact cannot be verified'
+    : cause ? MODEL_SETUP_CAUSES[cause] : undefined;
   return `The ${model} embedding service refused to start${why ? `: ${why}` : ''}. Retrying will not fix it; SAMS tries `
     + `again only after OpenCode restarts or a model file is replaced. ${movedProjects(model)} `
     + (process.platform === 'linux' && ['system_config', 'runtime_library', 'device'].includes(cause ?? '') ? `${linuxGpuSetupAction(cause)} ` : '')
@@ -201,6 +202,7 @@ export function defaultSelectionStatusText(snapshot: DefaultSelectionSnapshot, c
     case 'platform': return 'Default selection follows the platform.';
     case 'no_measurement': line = 'Linux default: processor mode with nomic; no CUDA0 measurement yet.'; break;
     case 'record_unreadable': line = `Linux default: GPU mode with Qwen3-8B; at this process start, unreadable detection record ${basis.path}. SAMS is not choosing processor mode on its own. Ask the user to set the computer mode explicitly, or delete this record to reset automatic selection, then reopen.`; break;
+    case 'gpu_unadmitted': line = "This computer's NVIDIA GPU can run the 8B, but this SAMS build has not yet admitted the Linux 8B binding; meaning search uses the processor until an update admits it."; break;
     case 'gpu_below_need': line = `Linux default: processor mode with nomic; CUDA0 has ${count(basis.totalMiB)} MiB, below the 8B need of ${count(basis.needMiB)} MiB (provisional), measured ${localOffsetTime(basis.measuredAtMs)}.`; break;
     case 'detected_gpu': line = `Linux default: GPU mode with Qwen3-8B; CUDA0 has ${count(basis.totalMiB)} MiB against a need of ${count(basis.needMiB)} MiB (provisional), measured ${localOffsetTime(basis.measuredAtMs)}.`; break;
   }

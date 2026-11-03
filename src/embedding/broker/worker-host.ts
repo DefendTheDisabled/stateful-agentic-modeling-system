@@ -1449,7 +1449,14 @@ export class BrokerWorkerHost implements WorkerHost {
         guardPolicy: guarded.guardPolicy, guards: guarded.guards,
       }, () => this.currentLinuxLlama(source));
       const go = permission === null ? null : parseServerGo(JSON.stringify(permission));
-      if (!go || !serverGoMatches(go, guarded) || !this.currentLinuxLlama(source)) return;
+      if (!go || !serverGoMatches(go, guarded)) {
+        if (this.currentLinuxLlama(source)) {
+          this.onWorkerGone('Linux server admission refused', source);
+          void this.terminateLinuxLlama(source); // fence now; the start unwind shares this death proof
+        }
+        return;
+      }
+      if (!this.currentLinuxLlama(source)) return;
       // No await between this final check and write initiation. The channel
       // writes now (no outbound queue); settlement cannot grant later permission.
       void source.channel.send(encodeRequestFrameFor(encodeServerGo(go))).then(() => {

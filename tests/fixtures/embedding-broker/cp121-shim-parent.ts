@@ -2,24 +2,30 @@
 import { writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { prepareLinuxWorker } from '../../../src/embedding/broker/linux-bootstrap.js';
-import { LINUX_LLAMA_GUARD_POLICY, readLinuxIdentity, readLinuxScope } from '../../../src/embedding/broker/linux-ownership.js';
+import { LINUX_GUARD_POLICY, LINUX_LLAMA_GUARD_POLICY, readLinuxIdentity, readLinuxScope } from '../../../src/embedding/broker/linux-ownership.js';
 import { buildLlamaShimLaunchSpec, executingInterpreterProof } from '../../../src/embedding/broker/launch.js';
 import { buildCurrentIsolatedChildEnvironment } from '../../isolation/harness.js';
 
 const proof = executingInterpreterProof(import.meta.path, 'cp121-test');
+if (process.argv[3]?.startsWith('outer')) (await import('./cp121-outer-filter.js')).installOuterFilter();
 const helper = process.argv[3] === 'prefilter-copy' ? Bun.spawn([process.execPath, '--no-env-file',
   join(import.meta.dir, 'cp121-prefilter-copy.ts')], { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env: buildCurrentIsolatedChildEnvironment({ BUN_BE_BUN: '1' }) }) : null;
-const prepared = process.argv[3] === 'no-freeze' ? null : prepareLinuxWorker(LINUX_LLAMA_GUARD_POLICY);
+const prepared = process.argv[3] === 'no-freeze' ? null : prepareLinuxWorker(process.argv[3] === 'cpu' ? LINUX_GUARD_POLICY : LINUX_LLAMA_GUARD_POLICY);
 if (prepared && !prepared.ok) throw new Error('fixture_worker_guard_failed');
+if (process.argv[3] === 'cpu') {
+  writeSync(1, JSON.stringify({ workerGuard: prepared?.ok ? prepared.ack : null }) + '\n');
+  for await (const _ of Bun.stdin.stream()) { /* model-free hold */ }
+  prepared?.ok && prepared.parent.close(); process.exit(0);
+}
 const worker = readLinuxIdentity(process.pid, readLinuxScope())!;
 const spec = buildLlamaShimLaunchSpec({ workingDirectory: process.argv[2]!, cacheRoot: process.argv[2]!, interpreterProof: proof, worker,
   workerGeneration: process.argv[4] ?? 'a'.repeat(32) });
 if (!spec.ok) throw new Error(spec.reason);
-if (process.argv[3]?.startsWith('shim-mutant-')) {
+if (process.argv[3]?.startsWith('shim-mutant-') || process.argv[3] === 'outer-no-server') {
   const index = spec.spec.arguments.findIndex(value => value.endsWith('/llama-shim.ts'));
   if (index < 0) throw new Error('shim_path_not_found');
   (spec.spec.arguments as string[])[index] = join(import.meta.dir, 'cp121-mutant-shim.ts');
-  (spec.spec.arguments as string[]).push('--mutation', process.argv[3].slice('shim-mutant-'.length));
+  (spec.spec.arguments as string[]).push('--mutation', process.argv[3] === 'outer-no-server' ? 'outer-no-server' : process.argv[3].slice('shim-mutant-'.length));
 }
 const child = Bun.spawn([spec.spec.interpreter, ...spec.spec.arguments], { cwd: spec.spec.workingDirectory,
   env: spec.spec.environment, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' });

@@ -193,6 +193,7 @@ function prepareLinuxGuard(policy: LinuxGuardAck['guardPolicy'], expected?: Linu
 export function verifyLinuxWorkerGuard(ack: LinuxGuardAck, expected: {
   readonly scope: LinuxScope; readonly worker: LinuxProcessIdentity; readonly supervisor: LinuxProcessIdentity;
   readonly policy?: LinuxGuardAck['guardPolicy'];
+  readonly minimumSeccompFilters?: number;
 }): LinuxProcessReference | null {
   let reference: LinuxProcessReference | null = null;
   try {
@@ -208,7 +209,7 @@ export function verifyLinuxWorkerGuard(ack: LinuxGuardAck, expected: {
       || !coreOneAt(expected.worker.pid) || !linuxCorePolicyQualified()) return null;
     const threads = threadGuards(expected.worker.pid);
     if ([...threads.values()].some(guards => guards.noNewPrivileges !== 1 || guards.seccomp !== 2
-      || guards.filters < ack.guards.seccompFilters)) return null;
+      || guards.filters < Math.max(ack.guards.seccompFilters, expected.minimumSeccompFilters ?? 1))) return null;
     const result = reference; reference = null; return result;
   } catch { return null; }
   finally { reference?.close(); }
@@ -234,9 +235,19 @@ export function acceptLinuxWorkerRelease(release: LinuxWorkerRelease, prepared: 
 export function verifyLinuxServerGuard(ack: LinuxGuardAck, expected: {
   readonly scope: LinuxScope; readonly server: LinuxProcessIdentity; readonly worker: LinuxProcessIdentity;
 }): LinuxProcessReference | null {
-  if (ack.guards?.seccompFilters < 2) return null;
-  return verifyLinuxWorkerGuard(ack, { scope: expected.scope, worker: expected.server,
-    supervisor: expected.worker, policy: LINUX_SERVER_GUARD_POLICY });
+  try {
+    if (ack.guards?.seccompFilters < 2) return null;
+    // Read the admitted parent's actual count, not the shim's self-report. An
+    // inherited outer filter cannot stand in for the server's extra filter.
+    const worker = readLinuxIdentity(expected.worker.pid, expected.scope);
+    if (!worker || !sameLinuxIdentity(worker, expected.worker)) return null;
+    const filters = Number(/^Seccomp_filters:\s+(\d+)\s*$/m.exec(readFileSync(`/proc/${worker.pid}/status`, 'utf8'))?.[1]);
+    const last = readLinuxIdentity(worker.pid, expected.scope);
+    if (!Number.isSafeInteger(filters) || filters < 1
+      || !last || !sameLinuxIdentity(last, worker)) return null;
+    return verifyLinuxWorkerGuard(ack, { scope: expected.scope, worker: expected.server,
+      supervisor: expected.worker, policy: LINUX_SERVER_GUARD_POLICY, minimumSeccompFilters: filters + 1 });
+  } catch { return null; }
 }
 
 export type LinuxServerRelease = LinuxServerGoFrame;

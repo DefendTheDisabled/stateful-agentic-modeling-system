@@ -78,6 +78,7 @@ import {
   PROFILE_BATCH_COST,
   STUCK_DRAINING_AFTER_MS,
   SUPERVISOR_IDLE_SHUTDOWN_MS,
+  TREE_DEATH_VERIFICATION_MS,
   backgroundBudgetMs,
   foregroundBudgetMs,
 } from './constants.js';
@@ -1989,7 +1990,8 @@ export class BrokerClient {
           // Bounded for the request path — see `CLIENT_REPAIR_DEATH_VERIFICATION_MS`.
           tree: monitorModule.createCustodyTreeOps(
             custody,
-            config.repairDeathVerificationMs ?? CLIENT_REPAIR_DEATH_VERIFICATION_MS,
+            config.repairDeathVerificationMs ?? (custody.platform === 'linux' && custody.kind === 'llama'
+              ? TREE_DEATH_VERIFICATION_MS : CLIENT_REPAIR_DEATH_VERIFICATION_MS),
           ),
           election: {
             lock,

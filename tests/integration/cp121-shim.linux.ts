@@ -143,7 +143,8 @@ for (const mode of ['service', 'wrong-go', 'wrong-ack', 'probe']) test(`product 
   const lines = (await output).trim().split('\n').map(line => JSON.parse(line));
   if (mode === 'service') { expect(lines[0].frame.type).toBe('server_guarded'); expect(lines[1].calls).toBe(1);
     expect(lines[1].observed.pid).toBe(lines[0].frame.server.pid); expect(lines[1].observed.pdeath).toBe(9); }
-  else expect(lines.at(-1)).toMatchObject({ kind: 'model_setup_refused', cause: mode === 'probe' ? 'device' : 'settings', calls: mode === 'wrong-go' ? 1 : 0 });
+  else expect(lines.at(-1)).toMatchObject({ kind: mode === 'probe' ? 'model_setup_refused' : 'gpu_incident',
+    cause: mode === 'probe' ? 'device' : 'none', calls: mode === 'wrong-go' ? 1 : 0 });
 }, 15000);
 test('CPU /1 initial record bytes retain the exact 34fe8b3d property order', async () => {
   const directory = qualifyLinuxRuntime(join(root, 'cpu-byte-pin')).runtimeDirectory, custody = new LinuxCustody(directory);

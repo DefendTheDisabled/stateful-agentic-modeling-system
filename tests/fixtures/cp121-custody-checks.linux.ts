@@ -44,6 +44,28 @@ export async function custodyCheck(which: string): Promise<void> {
     else assert.equal(c.status, 'dead');
   }
   try {
+    if (which === 'cpu-deadline') {
+      const cpu = new LinuxCustody(dir, 'cpu'), { server: _, ...base } = record();
+      const cpuRecord = { ...base, schema: 'sams.broker.linux-ownership/1', guardPolicy: 'linux-x64-process-closure-core1/1' };
+      writePrivateLinuxRecord(join(dir, 'linux-ownership'), cpuRecord, 4096);
+      const c = Bun.spawn([process.execPath, '--no-env-file', '--conditions=browser',
+        join(import.meta.dir, 'embedding-broker/cp121-shim-parent.ts'), root, 'cpu'],
+        { cwd: root, env: buildCurrentIsolatedChildEnvironment({ BUN_BE_BUN: '1' }), stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' }); children.push(c);
+      const first = await line(c); cpu.beginWorkerAttempt(c.pid, gen);
+      const admitted = cpu.admitWorker(c.pid, gen, first.workerGuard); assert(admitted);
+      assert.equal(cpu.retire(), false, 'cpu_live_retire_refused');
+      assert.equal(cpu.markWorkerServing(gen), true, 'cpu_failed_retire_does_not_fence_serving');
+      const terminate = LinuxProcessReference.prototype.terminate; let budget = 0;
+      LinuxProcessReference.prototype.terminate = function (ms) { budget = ms!; return terminate.call(this, ms); };
+      try {
+        assert.equal(await admitted.terminate(), true); assert.equal(budget, 5000, 'cpu_generation_deadline_unchanged');
+        const s = unguarded(); await Bun.sleep(10); const supervisor = readLinuxIdentity(s.pid, scope)!;
+        writePrivateLinuxRecord(join(dir, 'linux-ownership'), { ...cpuRecord, supervisor }, 4096);
+        assert.equal(await cpu.repair(), true);
+        assert(budget > 4500 && budget <= 5000, 'cpu_repair_deadline_unchanged');
+      } finally { LinuxProcessReference.prototype.terminate = terminate; admitted.dispose(); }
+      return;
+    }
     if (which === 'retired') {
       const channel = new LinuxChannel(custody, {}, '/tmp'), endpoint = channel.freshEndpointName();
       const socket = await channel.createEndpoint(endpoint, s => s.destroy());
@@ -104,10 +126,16 @@ export async function custodyCheck(which: string): Promise<void> {
         return value; };
       LinuxProcessReference.capture = (sc, identity, native) => {
         if (identity.pid === b.pid) { serverCaptures++;
-          return capture(sc, identity, { ...(native ?? linuxNative), kill: fd => { signals++; return (native ?? linuxNative).kill(fd); } }); }
+          const observed = capture(sc, identity, { ...(native ?? linuxNative), kill: fd => { signals++; return (native ?? linuxNative).kill(fd); } });
+          if (which === 'repair-slow' && observed.status === 'live') {
+            const terminate = observed.reference.terminate.bind(observed.reference);
+            observed.reference.terminate = async (ms = 0) => { assert(ms > 5000 && ms <= 60000, 'llama_repair_gpu_deadline');
+              await Bun.sleep(5100); return terminate(ms - 5100); };
+          }
+          return observed; }
         return capture(sc, identity, native);
       };
-      try { assert.equal(await custody.repair(2000), true, 'repair_server_step'); }
+      try { assert.equal(await custody.repair(which === 'repair-slow' ? undefined : 2000), true, 'repair_server_step'); }
       finally { LinuxProcessReference.capture = capture; custody.readOwnership = originalRead; }
       assert(rereadAfterDeath); assert(serverCaptures > 0, 'repair_captured_server');
       assert.equal(state(si), 'dead'); if (!nullWorker) assert.equal(state(wi), 'dead');
@@ -117,7 +145,7 @@ export async function custodyCheck(which: string): Promise<void> {
     publish(record());
     const spawnParent = async (generation: string) => {
       const c = Bun.spawn([process.execPath, '--no-env-file', '--conditions=browser',
-        join(import.meta.dir, 'embedding-broker/cp121-shim-parent.ts'), root, 'normal', generation],
+        join(import.meta.dir, 'embedding-broker/cp121-shim-parent.ts'), root, which.startsWith('outer') ? which : 'normal', generation],
         { cwd: root, env: { ...process.env, BUN_BE_BUN: '1' }, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' }); children.push(c);
       const first = await line(c);
       custody.beginWorkerAttempt(c.pid, generation);
@@ -130,6 +158,15 @@ export async function custodyCheck(which: string): Promise<void> {
     const w = await spawnParent(gen);
     try {
       const admit = () => custody.admitServer(w.c.pid, gen, w.first.ack, () => true);
+      if (which.startsWith('outer')) {
+        assert(w.first.workerGuard.guards.seccompFilters >= 2, 'real_outer_filter_present');
+        if (which === 'outer-no-server') {
+          assert.equal(w.first.ack.guards.seccompFilters, w.first.workerGuard.guards.seccompFilters);
+          assert.equal(admit(), null, 'server_extra_filter_required');
+          assert.equal(await w.admitted.terminate(2000), true); return;
+        }
+        assert.equal(w.first.ack.guards.seccompFilters, w.first.workerGuard.guards.seccompFilters + 1);
+      }
       if (which === 'ack-race') {
         const terminate = LinuxProcessReference.prototype.terminate;
         let release!: () => void;
@@ -161,7 +198,7 @@ export async function custodyCheck(which: string): Promise<void> {
         assert.equal(custody.admitWorker(replacement.pid, 'b'.repeat(32), ack.workerGuard), null, 'unknown_blocks_worker_replacement');
         return;
       }
-      if (which === 'delayed') {
+      if (which === 'delayed' || which === 'slow-death') {
         const independent = unguarded(); await Bun.sleep(10); const bi = readLinuxIdentity(independent.pid, scope)!;
         publish({ ...read(), server: bi } as LinuxOwnership);
         let release!: () => void, called = false, settled = false, remaining = 0;
@@ -171,14 +208,17 @@ export async function custodyCheck(which: string): Promise<void> {
           if (identity.pid === bi.pid && c.status === 'live') {
             const terminate = c.reference.terminate.bind(c.reference);
             c.reference.terminate = async (ms = 5000) => { called = true; remaining = ms;
-              assert.equal(state(w.first.workerGuard), 'dead', 'worker_before_server'); await wait; return terminate(ms); };
+              assert.equal(state(w.first.workerGuard), 'dead', 'worker_before_server');
+              if (which === 'slow-death') { assert(ms > 5000 && ms <= 60000, 'llama_generation_gpu_deadline');
+                await Bun.sleep(5100); return terminate(ms - 5100); }
+              await wait; return terminate(ms); };
           } return c;
         };
         try {
-          const pending = w.admitted.terminate(1000).then(result => { settled = true; return result; });
+          const pending = w.admitted.terminate(which === 'slow-death' ? undefined : 1000).then(result => { settled = true; return result; });
           const end = performance.now() + 1000; while (!called && performance.now() < end) await Bun.sleep(2);
           assert(called, 'delayed_server_step'); assert.equal(settled, false, 'no_death_before_server');
-          assert(remaining > 0 && remaining <= 1000, 'same_remaining_deadline');
+          assert(remaining > 0 && remaining <= (which === 'slow-death' ? 60000 : 1000), 'same_remaining_deadline');
           assert.equal(state(bi), 'live'); release(); assert.equal(await pending, true);
         } finally { release(); LinuxProcessReference.capture = capture; } return;
       }

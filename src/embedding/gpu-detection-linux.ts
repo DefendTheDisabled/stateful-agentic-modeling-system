@@ -5,9 +5,10 @@ import { llamaBuildFor, llamaRuntimeArtifacts, llamaServerExecutable, verifyMode
 import { resolveModelsRoot } from './broker/constants.js';
 import { resolveRuntimeDirectoryWithBranch } from './broker/discovery.js';
 import { cuda0TotalMiB } from './broker/llama-native.js';
+import { requiredLlamaTotalMiB } from './broker/llama-capacity.js';
 import { runOwnedProbe, type OwnedProbeOptions, type OwnedProbeResult } from './broker/owned-probe.js';
 import { GPU_DETECTION_SCHEMA, GPU_DETECTION_RECORD_FILE, GPU_DETECTION_CHECK_FILE, cuda0Device,
-  defaultEmbeddingSelection, encodeGpuDetectionLastCheck, encodeGpuDetectionRecord, readDefaultSelectionFacts,
+  encodeGpuDetectionLastCheck, encodeGpuDetectionRecord, readDefaultSelectionFacts,
   type DefaultSelectionFacts, type GpuCheckCause, type GpuDetectionLastCheck } from './default-selection.js';
 export { readLinuxBootId, readLinuxMachineId } from './default-selection.js';
 
@@ -56,7 +57,8 @@ export async function measureLinuxGpu(options: LinuxGpuDetectionOptions = {}): P
     if (!facts.machineId || !facts.bootId) { check = result('failed', 'identity_unavailable'); return check; }
     const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
     const artifacts = options.artifacts ?? llamaRuntimeArtifacts('linux');
-    if (defaultEmbeddingSelection('linux', facts).basis.kind !== 'detected_gpu' && !await firstMeasurementEligible(modelsRoot, artifacts)) {
+    const rememberedCapable = (cuda0Device(previous)?.totalMiB ?? 0) >= requiredLlamaTotalMiB(1, 'linux');
+    if (!rememberedCapable && !await firstMeasurementEligible(modelsRoot, artifacts)) {
       check = result('ineligible', 'artifact'); return check;
     }
     // The contract version's empty closure must never grant permission, including with a prior capable record.

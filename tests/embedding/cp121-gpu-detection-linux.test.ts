@@ -43,7 +43,8 @@ linux('CP121 bootstrap: no receipt/GGUF, verified runtime, exact model-free env 
   const read = r.read(); expect(read.state).toBe('ok');
   if (read.state !== 'ok') throw new Error('missing measurement');
   expect(read.value.devices).toEqual([{ backend: 'CUDA', index: 0, name: null, vendor: null, deviceType: null, totalMiB: 16384 }]);
-  expect(defaultEmbeddingSelection('linux', { ...r.snapshot, record: read }).mode).toBe('gpu');
+  expect(defaultEmbeddingSelection('linux', { ...r.snapshot, record: read }))
+    .toMatchObject({ mode: 'cpu_only', basis: { kind: 'gpu_unadmitted', totalMiB: 16384 } });
   expect(readdirSync(r.modelsRoot).sort()).toEqual(['libfixture.so', 'llama-server']); // no receipt or GGUF work
 });
 linux('CP121 executed closure: missing, unreadable/wrong bytes and system config cannot spawn', async () => {
@@ -81,7 +82,8 @@ linux('CP121 stickiness per file: capable record survives missing executable, GG
     try {
       await measureLinuxGpu({ ...r.options, probe: async () => output('', { exitCode: 1 }) });
       expect(readFileSync(r.recordPath, 'utf8')).toBe(before);
-      expect(defaultEmbeddingSelection('linux', { ...r.snapshot, record: r.read() }).mode).toBe('gpu');
+      expect(defaultEmbeddingSelection('linux', { ...r.snapshot, record: r.read() }))
+        .toMatchObject({ mode: 'cpu_only', basis: { kind: 'gpu_unadmitted', totalMiB: 16384 } });
     } finally { if (kind === 'runtime') chmodSync(join(r.modelsRoot, 'libfixture.so'), 0o600); }
   }
 });
@@ -116,7 +118,8 @@ linux('CP121 concurrent first starts: success racing a later failure cannot be e
   const success = await measureLinuxGpu(r.options); release();
   expect(success?.outcome).toBe('measured'); expect((await failure)?.outcome).toBe('failed');
   expect(r.read().state).toBe('ok'); expect(r.check().outcome).toBe('failed');
-  expect(defaultEmbeddingSelection('linux', { ...r.snapshot, record: r.read() }).mode).toBe('gpu');
+  expect(defaultEmbeddingSelection('linux', { ...r.snapshot, record: r.read() }))
+    .toMatchObject({ mode: 'cpu_only', basis: { kind: 'gpu_unadmitted', totalMiB: 16384 } });
   const another = rig();
   expect((await Promise.all([measureLinuxGpu(another.options), measureLinuxGpu(another.options)])).map(v => v?.outcome)).toEqual(['measured', 'measured']);
   expect(another.read().state).toBe('ok'); expect(another.folders()).toEqual([]);

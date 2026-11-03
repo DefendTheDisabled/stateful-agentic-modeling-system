@@ -195,7 +195,7 @@ async function launchLlamaProcess(exe: string, args: readonly string[], cwd: str
   if (!modules || !linux) return child;
   const { bootstrap, ownership } = modules;
   const input = child.stdin;
-  if (!input) { child.kill(); await child.exited; throw new LlamaFailure('model_setup_refused', 'settings'); }
+  if (!input) { child.kill('SIGKILL'); await child.exited; throw new Error('linux_server_input_missing'); }
   const reader = child.stdout.getReader(); let prefix = Buffer.alloc(0);
   let held: import('./linux-ownership.js').LinuxProcessReference | null = null;
   try {
@@ -230,17 +230,20 @@ async function launchLlamaProcess(exe: string, args: readonly string[], cwd: str
       async cancel() { await reader.cancel(); reader.releaseLock(); },
     });
     return { stdout, stderr: child.stderr, get exitCode() { return child.exitCode; }, exited: child.exited,
-      kill() { child.kill(); } };
-  } catch {
+      kill() { child.kill('SIGKILL'); } };
+  } catch (error) {
     try { await input.end(); } catch { /* owned shim may already have exited */ }
-    child.kill(); await child.exited; await reader.cancel().catch(() => {}); reader.releaseLock();
-    throw new LlamaFailure('model_setup_refused', 'settings');
+    child.kill('SIGKILL'); await child.exited; await reader.cancel().catch(() => {}); reader.releaseLock();
+    // Handshake/transport failures are not configuration facts. The outer start
+    // path classifies them as transient GPU incidents, as on Windows.
+    throw error;
   } finally { held?.close(); }
 }
 /** Closed Linux diagnostics; raw loader/config text never leaves this boundary. */
 export function linuxLlamaSetupCause(text: string, platform: string = process.platform): LlamaSetupCause | null {
   if (platform !== 'linux') return null;
   if (/using config file:/i.test(text)) return 'system_config';
+  if (/(?:^|\n)sams\.llama\.shim: artifact(?:\r?\n|$)/.test(text)) return 'artifact';
   if (/error while loading shared libraries|version\s+['`][^'`]*(?:GLIBC_|GLIBCXX_)[^'`]*['`]\s+not found/i.test(text)) return 'runtime_library';
   return null;
 }
@@ -280,7 +283,8 @@ async function probeLlamaProcess(exe: string, flag: '--help' | '--list-devices',
     if (process.platform === 'linux' && stderr) text += `\n${stderr}`;
     const setup = linuxLlamaSetupCause(text);
     if (setup) throw new LlamaFailure('model_setup_refused', setup);
-    if (code !== 0 || overflow) throw new LlamaFailure('model_setup_refused', 'device');
+    if (code !== 0 || overflow) throw new LlamaFailure(process.platform === 'linux' ? 'gpu_incident' : 'model_setup_refused',
+      process.platform === 'linux' ? 'none' : 'device');
     return text;
   } finally { clearTimeout(timer); await stopOwned(p); }
 }

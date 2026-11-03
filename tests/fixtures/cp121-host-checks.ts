@@ -47,7 +47,7 @@ export async function hostCheck(which: string): Promise<void> {
   host = new BrokerWorkerHost({ workerEntry: fileURLToPath(new URL('../../src/embedding/broker/worker-llama.ts', import.meta.url)),
     workingDirectory: mkdtempSync(join(tmpdir(), 'cp121-host-run-')), cacheRoot: process.cwd(),
     executionProvider: 'llamacpp-cuda', interpreterProof: await testInterpreterProof('cp121-host'),
-    readyDeadlineMs: 30, nestingFailureKillGraceMs: 1, livenessVerificationMs: 1 },
+    readyDeadlineMs: which.endsWith('-start') ? 10000 : 30, nestingFailureKillGraceMs: 1, livenessVerificationMs: 1 },
     { custody, outerTree: null, supervisorIdentity: {} as never, nowMs: Date.now });
   const incident = { workerGeneration: id, readyAtMs: null, requestsServed: 0, inFlight: null, exitCode: null, retiring: false, stderr: null };
   const child: any = { pid: worker.pid, stdin: { end: () => { exited(0); } }, exited: exit, kill: () => { exited(0); } };
@@ -58,7 +58,7 @@ export async function hostCheck(which: string): Promise<void> {
     stderr: { settled: async () => ({ bytes: 0, overflow: false }) } };
   host.generationState = g; host.lastIncident = incident;
   const r = new FrameReader('response'); r.push(encodeResponseFrame(JSON.stringify(guarded))); let frame = r.drain()[0]!;
-  if (which === 'unwind') {
+  if (which === 'unwind' || which.endsWith('-start')) {
     host.generationState = null;
     let output!: ReadableStreamDefaultController<Uint8Array>;
     const stdout = new ReadableStream<Uint8Array>({ start(c) { output = c; } });
@@ -79,12 +79,16 @@ export async function hostCheck(which: string): Promise<void> {
     // The source-generated generation is authoritative; the stub checks the
     // projected ACK, while the real adapter/kernel coverage is in custody.linux.
     custody.admitServer = (_pid: number, generation: string) => { admit++; published = true;
+      if (which === 'refused-start') return null;
+      if (which === 'wrong-go-start') return { ...go, workerGeneration: generation, server: { ...server, startTicks: '9999' } };
       return { ...go, workerGeneration: generation }; };
     endDeath({ ok: true, value: { death: 'verified', elapsedMs: 0 } });
-    const failed = await host.ensureStarted().then(() => null, (error: Error) => error);
+    const failed = await Promise.race([host.ensureStarted().then(() => null, (error: Error) => error),
+      Bun.sleep(which.endsWith('-start') ? 500 : 1000).then(() => assert.fail('refused_admission_prompt'))]);
     assert(failed, 'fixture start must fail before READY');
     assert.equal(admit, 1, `unwind reached server admission: ${failed.message}`);
     assert.equal(kills, 1, 'unwind_server_custody'); assert.equal(disposed, 1);
+    assert.equal(host.setupRefusal(), null, 'admission_failure_not_sticky');
     return;
   }
   if (['dead', 'reaped', 'ready', 'stopped', 'superseded', 'late'].includes(which)) {

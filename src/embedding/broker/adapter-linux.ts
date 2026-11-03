@@ -13,6 +13,7 @@ import { linuxStartupDetail, type BrokerStartupDetail, type CustodyLaunchRequest
 import { linuxNative } from './ffi-linux.js';
 import { createLinuxLaunchPipe } from './ffi-linux-launch.js';
 import { readEndpoint, readGenerations } from './failure-record.js';
+import { TREE_DEATH_VERIFICATION_MS } from './constants.js';
 import {
   acquireLinuxLock, ensurePrivateLinuxDirectory, LINUX_GUARD_POLICY, LINUX_OWNERSHIP_SCHEMA,
   LINUX_LLAMA_GUARD_POLICY, LINUX_LLAMA_OWNERSHIP_SCHEMA, LINUX_SERVER_GUARD_POLICY,
@@ -190,7 +191,7 @@ export class LinuxCustody implements LinuxCustodyBackend {
   }
 
   /** Existing monitor authorization/lease are caller duties, not conferred by detection. */
-  async repair(timeoutMs = 5000): Promise<boolean> {
+  async repair(timeoutMs = this.kind === 'llama' ? TREE_DEATH_VERIFICATION_MS : 5000): Promise<boolean> {
     const read = this.readOwnership();
     if (read.status === 'absent') return true;
     if (read.status !== 'ok') return false;
@@ -374,7 +375,7 @@ export class LinuxCustody implements LinuxCustodyBackend {
           : { guardPolicy: LINUX_GUARD_POLICY }), parentDeathSignal: 9, allThreadFilter: 'verified' },
         release: { schema: LINUX_RELEASE_SCHEMA, type: 'go', workerGeneration, bootId: this.scope.bootId,
           pidNamespace: this.scope.pidNamespace, worker: { pid: identity.pid, startTicks: identity.startTicks }, supervisor: record.supervisor },
-        async terminate(timeoutMs = 5000) {
+        async terminate(timeoutMs = backend.kind === 'llama' ? TREE_DEATH_VERIFICATION_MS : 5000) {
           if (backend.kind === 'cpu') return (await reference.terminate(timeoutMs)) !== null;
           backend.#fenced.add(workerGeneration); // before the first await
           const end = performance.now() + timeoutMs;
@@ -420,7 +421,7 @@ export class LinuxCustody implements LinuxCustodyBackend {
   markServing(worker: LinuxWorkerIdentity): boolean {
     try {
       const record = this.ownRecord();
-      if (this.#fenced.has(worker.generation) || !record.worker || record.worker.generation !== worker.generation
+      if ((this.kind === 'llama' && this.#fenced.has(worker.generation)) || !record.worker || record.worker.generation !== worker.generation
         || !sameLinuxIdentity(record.worker, worker) || (this.kind === 'llama' && !record.server)) return false;
       this.publish({ ...record, phase: 'serving' }); return true;
     } catch { return false; }
@@ -431,7 +432,7 @@ export class LinuxCustody implements LinuxCustodyBackend {
   retire(): boolean {
     try {
       const record = this.ownRecord();
-      if (record.worker) this.#fenced.add(record.worker.generation);
+      if (this.kind === 'llama' && record.worker) this.#fenced.add(record.worker.generation);
       if (record.worker) {
         const old = LinuxProcessReference.capture(this.scope, { pid: record.worker.pid, startTicks: record.worker.startTicks });
         if (old.status === 'live') old.reference.close();

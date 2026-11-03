@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { EmbeddingMode } from '../types.js';
 import { requiredLlamaTotalMiB } from './broker/llama-capacity.js';
+import { admittedBindings } from './broker/binding-admissions.js';
 import { resolveRuntimeDirectoryWithBranch } from './broker/runtime-root.js';
 
 export const DEFAULT_NOMIC_GPU_SPACE = 'nomic-embed-text-v1.5/fp16/tp1';
@@ -51,6 +52,7 @@ export type DefaultSelectionBasis =
   | { readonly kind: 'platform' }
   | { readonly kind: 'no_measurement'; readonly needMiB: number }
   | { readonly kind: 'record_unreadable'; readonly needMiB: number; readonly path: string }
+  | { readonly kind: 'gpu_unadmitted'; readonly needMiB: number; readonly totalMiB?: number; readonly measuredAtMs?: number }
   | { readonly kind: 'detected_gpu' | 'gpu_below_need'; readonly needMiB: number; readonly totalMiB: number; readonly measuredAtMs: number };
 export interface DefaultEmbeddingSelection {
   readonly mode: EmbeddingMode;
@@ -145,6 +147,11 @@ export function defaultEmbeddingSelection(platform: string = process.platform, f
     const record = facts?.record.state === 'ok' ? facts.record.value : null, device = cuda0Device(record);
     basis = device && record ? { kind: device.totalMiB >= needMiB ? 'detected_gpu' : 'gpu_below_need',
       totalMiB: device.totalMiB, needMiB, measuredAtMs: record.measuredAtMs } : { kind: 'no_measurement', needMiB };
+  }
+  if ((basis.kind === 'detected_gpu' || basis.kind === 'record_unreadable')
+    && !admittedBindings('gpu').includes('llamacpp-cuda-linux/q8_0')) {
+    basis = { kind: 'gpu_unadmitted', needMiB, ...(basis.kind === 'detected_gpu'
+      ? { totalMiB: basis.totalMiB, measuredAtMs: basis.measuredAtMs } : {}) };
   }
   return Object.freeze({ mode: basis.kind === 'detected_gpu' || basis.kind === 'record_unreadable' ? 'gpu' : 'cpu_only', gpuSpace: DEFAULT_ENGINE_GPU_SPACE,
     basis: Object.freeze(basis) });

@@ -11,7 +11,17 @@ const table: Record<string, [string, string, string]> = {
     'storage.set(part, length); length += part.length; const early = decodeLinuxServerCommit(storage.subarray(0, length)); if (early) return early;'],
 };
 let installed = false;
-if (mode === 'metadata') {
+if (mode === 'outer-no-server') {
+  plugin({ name: 'cp121-outer-without-server-filter', setup(build) { build.onLoad({ filter: /[/\\]linux-bootstrap\.ts$/ }, async args => {
+    let source = await Bun.file(args.path).text();
+    for (const [before, after] of [
+      ['server ? install!() : policy', 'server ? 0 : policy'],
+      ['selfGuards.filters !== baseline.filters + 1', 'selfGuards.filters !== baseline.filters + (server ? 0 : 1)'],
+      ['guards.filters < (before.get(tid)?.filters ?? baseline.filters) + 1', 'guards.filters < (before.get(tid)?.filters ?? baseline.filters) + (server ? 0 : 1)'],
+    ]) { assert.equal(source.split(before!).length, 2, 'unique outer-filter source anchor'); source = source.replace(before!, after!); }
+    installed = true; return { contents: source, loader: 'ts' };
+  }); } });
+} else if (mode === 'metadata') {
   const original = new URL('../../../src/embedding/broker/linux-native.c', import.meta.url);
   const source = await Bun.file(original).text(), anchor = 'int ordinary = ordinary_exec_target(argv[0]);';
   assert.equal(source.split(anchor).length, 2, 'unique metadata source anchor');

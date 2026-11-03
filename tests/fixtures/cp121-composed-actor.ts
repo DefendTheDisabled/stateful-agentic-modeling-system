@@ -6,8 +6,10 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { installComposedSource, type ComposedFixture } from './cp121-composed-source.js';
 import { QI1_QUERY_INSTRUCTION } from '../../src/embedding/text-preparation.js';
+import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 const mode = process.argv[2] ?? 'serve';
-assert(['serve', 'unadmitted', 'system_config', 'config_output', 'runtime_library', 'libgomp', 'device', 'nomic'].includes(mode));
+assert(['serve', 'unadmitted', 'system_config', 'config_output', 'runtime_library', 'libgomp', 'device', 'nomic', 'stop_start',
+  'native-timeout', 'native-null', 'native-early', 'native-packet', 'native-xattr-probe', 'native-xattr-server'].includes(mode));
 const root = mkdtempSync(join(tmpdir(), `cp121-composed-${mode}-`)), modelsRoot = join(root, 'models');
 writeFileSync(join(root, 'OWNER'), 'CP121 A3 model-free fixture; NOT real model, CUDA execution or admission evidence\n');
 const build = 'llama.cpp/b11811-ubuntu-cuda-13.4-x64', ggufPath = 'Qwen/Qwen3-Embedding-8B-GGUF/Qwen3-Embedding-8B-Q8_0.gguf';
@@ -44,6 +46,8 @@ const fixture: ComposedFixture = { admission: mode !== 'unadmitted', mutant: pro
   readdirSync(dirname(exe)).filter(name => name === 'llama-server' || /\.so(?:\.|$)/.test(name) && !name.startsWith('libgomp'))
     .map(name => stamp(`${build}/${name}`)), systemConfigPath: join(root, 'system-config.ini') };
 if (mode === 'system_config') writeFileSync(fixture.systemConfigPath!, 'PUBLIC FIXTURE ONLY\n');
+if (mode.startsWith('native-')) fixture.nativeAudit = mode;
+if (mode === 'stop_start') fixture.mutant = 'stop-on-guarded';
 writeFileSync(join(modelsRoot, 'cp121-fixture.json'), JSON.stringify(fixture));
 const data = JSON.parse(readFileSync(join(import.meta.dir, '../../src/embedding/broker/llama-sentinels-data.json'), 'utf8'));
 const sentinels: Record<string, number[]> = {};
@@ -52,6 +56,14 @@ for (const row of data.records) {
   sentinels[(row.kind === 'query' ? QI1_QUERY_INSTRUCTION : '') + text] = Array.from({ length: 1024 }, (_, i) => bytes.readFloatLE(i * 4));
 }
 writeFileSync(join(dirname(model), 'cp121-sentinels.json'), JSON.stringify(sentinels));
+if (mode === 'native-timeout') writeFileSync(join(dirname(model), 'cp121-trap-term'), root);
+if (mode.startsWith('native-')) {
+  const c = Bun.spawn([process.execPath, '--no-env-file', '--conditions=browser',
+    join(import.meta.dir, 'embedding-broker/cp121-native-audit-parent.ts'), modelsRoot, root, mode, fixture.mutant ?? 'control'],
+    { cwd: root, env: buildCurrentIsolatedChildEnvironment({ BUN_BE_BUN: '1' }), stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
+  const [out, err, code] = await Promise.all([new Response(c.stdout).text(), new Response(c.stderr).text(), c.exited]);
+  assert.equal(code, 0, err + out); process.stdout.write(out); process.exit(0);
+}
 installComposedSource(modelsRoot);
 const { composeSpaceBroker } = await import('../../src/embedding/broker/space-broker.js');
 const { QWEN3_8B_SPACE } = await import('../../src/embedding/vector-space.js');
@@ -88,16 +100,25 @@ try {
     }
   } else {
   const scalar = await embedDocumentAttributed(providers.foreground, 'public state fixture');
+  if (mode === 'stop_start') {
+    assert.equal(scalar.vector, null); assert.equal(readSpaceRefusal(runtimeDirectory), null, 'stopped_start_not_sticky');
+    const error = await wait(() => { const path = join(modelsRoot, 'cp121-worker-error'); return existsSync(path) ? readFileSync(path, 'utf8') : null; });
+    assert(error.includes('gpu_incident') && !error.includes('model_setup_refused'), 'stopped_start_is_transient');
+    console.log(JSON.stringify({ fixture: true, mode, classification: 'gpu_incident', setupRefusal: false }));
+  } else {
   if (mode !== 'serve') {
     assert.equal(scalar.vector, null, 'FIXTURE refused before service');
     const refused = await wait(() => readSpaceRefusal(runtimeDirectory));
     assert.equal(refused.kind, 'model_setup_refused', 'FIXTURE setup refusal, not GPU incident');
     assert.equal(refused.cause, mode === 'unadmitted' ? 'binding_not_admitted' : mode === 'system_config' || mode === 'config_output' ? 'system_config'
       : mode === 'device' ? 'device' : 'runtime_library', 'FIXTURE composed refusal cause');
+    const firstRefusal = readFileSync(join(runtimeDirectory, 'space-refusal'), 'utf8');
+    assert.equal((await embedDocumentAttributed(providers.foreground, 'same deterministic refusal')).vector, null);
+    assert.equal(readFileSync(join(runtimeDirectory, 'space-refusal'), 'utf8'), firstRefusal, 'deterministic_refusal_stays_sticky');
     const { modelSetupRefusedText } = await import('../../src/embedding/visibility.js');
     const linuxText = modelSetupRefusedText('Qwen3-8B', refused.cause);
     assert(!linuxText.includes('Windows System log'), 'FIXTURE Linux composed wording');
-    if (mode === 'unadmitted') assert(linuxText.includes('nothing to fix here'), 'FIXTURE admission is a build condition');
+    if (mode === 'unadmitted') assert(linuxText.includes('set embedding mode to processor'), 'FIXTURE explicit mode has a processor exit');
     else {
       assert(linuxText.includes('no nomic GPU fallback'), 'FIXTURE no outage downgrade');
       assert(linuxText.includes(refused.cause === 'system_config' ? '/etc/llama.cpp/config.ini'
@@ -130,6 +151,7 @@ try {
     assert(successor.record.supervisorGeneration > owner.record.supervisorGeneration, 'FIXTURE later election');
     console.log(JSON.stringify({ fixture: true, mode, provenance: ['state', 'files', 'sessions'], nativeSentinels: 'fixture replay only',
       owner: owner.record, successor: successor.record, repairTrace: client.lastRepairTrace(), runtimeDirectory }));
+  }
   }
   }
 } catch (error) {

@@ -6,13 +6,13 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { withCp121LinuxBinding } from './cp121-linux-binding.js';
 export interface ComposedFixture { admission: boolean; gguf: { path: string; bytes: number; sha256: string };
-  runtime: { path: string; bytes: number; sha256: string }[]; systemConfigPath?: string; mutant?: string }
+  runtime: { path: string; bytes: number; sha256: string }[]; systemConfigPath?: string; mutant?: string; nativeAudit?: string }
 export function installComposedSource(modelsRoot: string): void {
   const fixture = JSON.parse(readFileSync(join(modelsRoot, 'cp121-fixture.json'), 'utf8')) as ComposedFixture;
   const replace = (source: string, anchor: string, value: string) => { assert.equal(source.split(anchor).length, 2, 'fixture source anchor');
     return source.replace(anchor, value); };
   plugin({ name: 'cp121-a3-model-free-source', setup(build) {
-    build.onLoad({ filter: /[/\\](?:(?:model-artifacts|execution-profile|llama-native|worker-llama|worker-host|election|supervisor-main|vector-space)\.ts|llama-sentinels-data\.json)$/ }, async args => {
+    build.onLoad({ filter: /[/\\](?:(?:model-artifacts|binding-admissions|llama-native|worker-llama|worker-host|election|supervisor-main|vector-space)\.ts|llama-sentinels-data\.json)$/ }, async args => {
       let source = (await Bun.file(args.path).text()).replaceAll('\r\n', '\n');
       if (args.path.endsWith('llama-sentinels-data.json')) {
         const data = JSON.parse(source); data.modelSha256 = fixture.gguf.sha256;
@@ -23,7 +23,7 @@ export function installComposedSource(modelsRoot: string): void {
         source = replace(source, match[0], `export const QWEN3_8B_GGUF: ModelArtifact = Object.freeze(${JSON.stringify(fixture.gguf)});`);
         source = replace(source, 'return platform === \'linux\' ? LLAMA_CPP_FILES_LINUX : LLAMA_CPP_FILES.filter',
           `return platform === 'linux' ? ${JSON.stringify(fixture.runtime)} : LLAMA_CPP_FILES.filter`);
-      } else if (args.path.endsWith('execution-profile.ts') && fixture.admission) {
+      } else if (args.path.endsWith('binding-admissions.ts') && fixture.admission) {
         // Session 2 ISC 15385: tests-only model-free route, NOT G1 admission.
         source = replace(source, 'export const BINDING_ADMISSIONS = [', `export const BINDING_ADMISSIONS = [
           { binding: 'llamacpp-cuda-linux/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-8B/q8_0/tq1',
@@ -53,6 +53,23 @@ export function installComposedSource(modelsRoot: string): void {
         source = replace(source, "|| executionProvider !== (custody.kind === 'llama' ? 'llamacpp-cuda' : 'cpu')",
           "|| (executionProvider !== 'webgpu' && executionProvider !== (custody.kind === 'llama' ? 'llamacpp-cuda' : 'cpu'))");
       }
+      if (fixture.nativeAudit && args.path.endsWith('llama-native.ts')) {
+        const mode = fixture.nativeAudit, marker = join(modelsRoot, '..', 'cp121-audit-shim-mode');
+        if (mode === 'native-early' || mode.startsWith('native-xattr')) {
+          source = replace(source, "if (spec && !spec.ok) throw new LlamaFailure('model_setup_refused', 'settings');",
+            "if (spec && !spec.ok) throw new LlamaFailure('model_setup_refused', 'settings');\n" +
+            `if (spec?.ok && ${mode === 'native-xattr-server' ? '!probe' : 'true'}) { const i = spec.spec.arguments.findIndex(a => a.endsWith('/llama-shim.ts')); if (i < 0) throw new Error('fixture shim entry'); (spec.spec.arguments as string[])[i] = ${JSON.stringify(join(import.meta.dir, 'embedding-broker/cp121-audit-shim.ts'))}; }`);
+        }
+        if (mode === 'native-packet') source = replace(source, 'input.write(packet); await input.end();',
+          `if (require('node:fs').readFileSync(${JSON.stringify(marker)}, 'utf8') === 'packet') throw new Error('fixture_packet_write_failure'); input.write(packet); await input.end();`);
+        if (fixture.mutant === 'soft-kill') source = replace(source, "kill() { child.kill('SIGKILL'); }", 'kill() { child.kill(); }');
+      }
+      if (fixture.mutant === 'old-handshake-settings' && args.path.endsWith('llama-native.ts')) source = replace(source,
+        '    throw error;\n  } finally { held?.close(); }', "    throw new LlamaFailure('model_setup_refused', 'settings');\n  } finally { held?.close(); }");
+      if (fixture.mutant === 'deterministic-transient' && args.path.endsWith('llama-native.ts')) source = replace(source,
+        "throw new LlamaFailure('model_setup_refused', 'system_config');", "throw new LlamaFailure('gpu_incident');");
+      if (fixture.mutant === 'stop-on-guarded' && args.path.endsWith('worker-host.ts')) source = replace(source,
+        'const permission = custody.admitServer(', 'void this.stop();\n      const permission = custody.admitServer(');
       return { contents: source, loader: 'ts' };
     });
   } });
