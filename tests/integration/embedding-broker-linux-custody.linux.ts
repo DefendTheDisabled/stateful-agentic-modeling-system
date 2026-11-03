@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from 'bun:test';
-import { constants, lstatSync, mkdtempSync, openSync, closeSync, readFileSync, readdirSync, readlinkSync, writeFileSync, chmodSync, symlinkSync, unlinkSync } from 'node:fs';
+import { constants, linkSync, lstatSync, mkdtempSync, openSync, closeSync, readFileSync, readdirSync, readlinkSync, writeFileSync, chmodSync, symlinkSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { connect } from 'node:net';
@@ -574,6 +574,13 @@ for(const handed of [false,true]) test(`dead socket cleanup is generation/inode-
     const proof=custody.modelOwnerProof()!;expect(proof).not.toBeNull();
     expect(custody.cleanupProvedDeadSocket({...proof,ownershipDigest:'not-the-owner'})).toBe(false);
     expect(lstatSync(endpoint).isSocket()).toBe(true);
+    // A second link holds the dead listener's inode, so the replacement below gets a different
+    // inode number. Once an inode's last link goes, the next file may be given the same number
+    // (seen on ext4 /tmp when the run's records live on another filesystem, so no record write
+    // took the freed number first). The binding exists to tell a different inode apart; a
+    // same-inode, same-path replacement does not arise in production, which never re-creates an
+    // endpoint path: each generation gets a fresh 128-bit name (adapter-linux freshEndpointName).
+    const deadLink=`${endpoint}.held`;linkSync(endpoint,deadLink);
     writeEndpoint(directory,endpoint);writeGenerations(directory,{...initialGenerations(),generationsOpened:1});
     const lock=createCustodyElectionLock(custody), held=handed?await lock.tryAcquire(directory,1000):undefined;
     let spawned=0,cleaned=0;
@@ -590,8 +597,9 @@ for(const handed of [false,true]) test(`dead socket cleanup is generation/inode-
       // Same pathname after cleanup is not the dead listener's inode. A stale
       // proof must preserve this new live socket, not just its random name.
       const replacement=await channel.createEndpoint(endpoint,s=>s.destroy());
+      expect(lstatSync(endpoint,{bigint:true}).ino).not.toBe(lstatSync(deadLink,{bigint:true}).ino);
       try{expect(custody.cleanupProvedDeadSocket(proof)).toBe(false);expect(lstatSync(endpoint).isSocket()).toBe(true);}
       finally{await replacement.close();}
-    }finally{await held?.release();}
+    }finally{await held?.release();try{unlinkSync(deadLink);}catch{}}
   }finally{owner.dispose();await stopIdentity(owner.identity);}
 },15000);

@@ -54,7 +54,8 @@ if (mode === 'custody') {
   }
   const compose = () => composeProductionBroker({ executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 15000, modelsRoot });
   const observations: Array<{ filesystem: string; retryable: boolean }> = [];
-  for (const [kind, retryable] of [[0x9123683en, false], [-13n, false], [-4n, true], [-12n, true]] as const) {
+  // NFS (0x6969) is the positive unsupported type: btrfs and xfs are now qualified (below).
+  for (const [kind, retryable] of [[0x6969n, false], [-13n, false], [-4n, true], [-12n, true]] as const) {
     filesystem = kind;
     const result = compose();
     check(!result.ok && 'startupDetail' in result, 'qualification did not reach current provider detail');
@@ -65,6 +66,13 @@ if (mode === 'custody') {
   }
   for (const code of ['EACCES', 'EPERM', 'EROFS']) check(!linuxRuntimeQualificationRetryable(Object.assign(new Error('permission'), { code })), 'permission classified transient');
   for (const code of ['EINTR', 'EMFILE', 'ENOMEM']) check(linuxRuntimeQualificationRetryable(Object.assign(new Error('transient'), { code })), 'resource observation classified definitive');
+  const admitted: string[] = [];
+  for (const kind of [0x58465342n, 0x9123683en]) { // xfs, btrfs
+    filesystem = kind;
+    const result = compose();
+    check(result.ok, `qualified filesystem ${kind.toString(16)} refused`);
+    if (result.ok) { admitted.push(kind.toString(16)); await result.composition.client.close(); }
+  }
   filesystem = null;
   const unsafe = mkdtempSync(join(process.env.TMPDIR!, 'audit-unsafe-directory-'));
   chmodSync(unsafe, 0o755);
@@ -75,6 +83,6 @@ if (mode === 'custody') {
   check(linuxRuntimeQualificationRetryable(new Error('linux_filesystem_unqualified')), 'raw exception text became classification authority');
   const recovered = compose(); check(recovered.ok, 'qualified filesystem did not recover in same process');
   if (recovered.ok) await recovered.composition.client.close();
-  console.log(JSON.stringify({ mode, observations, recovered: recovered.ok }));
+  console.log(JSON.stringify({ mode, observations, admitted, recovered: recovered.ok }));
 } else throw new Error('unknown owned audit mode');
 console.log(JSON.stringify({ schema: 'cp093.native-transient/1', mode, custodyCompiles, launchCompiles }));

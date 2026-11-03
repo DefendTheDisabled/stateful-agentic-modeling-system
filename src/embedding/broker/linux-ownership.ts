@@ -336,12 +336,22 @@ export function linuxRuntimeQualificationRetryable(error: unknown): boolean {
   if (object(error) && ['EACCES', 'EPERM', 'EROFS', 'ENOTDIR', 'ELOOP', 'ENOSYS'].includes(String(error.code))) return false;
   return true;
 }
+/** statfs f_type values of the qualified local filesystems: each is a local filesystem
+ * whose flock, same-directory rename, directory fsync and private-record checks the Linux broker
+ * suites exercised with the runtime records on it. Network, cluster, FUSE, overlay, 9p/drvfs and
+ * unknown types stay refused: flock success there is not evidence. */
+const QUALIFIED_LOCAL_FILESYSTEMS: ReadonlySet<bigint> = new Set([
+  0xef53n,      // ext2/ext3/ext4
+  0x01021994n,  // tmpfs
+  0x58465342n,  // xfs (CP-stm-093 B publication follow-up)
+  0x9123683en,  // btrfs (CP-stm-093 B publication follow-up)
+]);
 function requireLocalFilesystem(fd: number): void {
   const kind = linuxNative.filesystemType(fd);
   if (kind < 0n) throw Object.assign(new Error('linux_filesystem_observation_unavailable'), {
     code: kind === -1n ? 'EPERM' : kind === -13n ? 'EACCES' : kind === -38n ? 'ENOSYS' : undefined,
   });
-  if (kind !== 0xef53n && kind !== 0x01021994n) throw new LinuxQualificationRefusal('linux_filesystem_unqualified');
+  if (!QUALIFIED_LOCAL_FILESYSTEMS.has(kind)) throw new LinuxQualificationRefusal('linux_filesystem_unqualified');
 }
 /** Known-local filesystem classes only; success of flock itself is not evidence. */
 export function qualifyLinuxRuntime(base: string): { runtimeDirectory: string; scope: LinuxScope; realmId: string } {
