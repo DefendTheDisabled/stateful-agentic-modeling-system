@@ -807,6 +807,8 @@ export interface FamilyStatusData {
   /** null: unreadable here (for example the family's table is absent), or not counted ('progress' counts, below). */
   readonly counts: FamilyCounts | null;
   readonly rowsWithThreeOrMoreAttempts: number;
+  /** Work-table observations, not source coverage or proof that a due row's gates admit it. Absent with no work rows. */
+  readonly retryWork?: { readonly waiting: number; readonly overdue: number; readonly oldestDueAt: number | null };
 }
 export interface ConsumerSwitchStatus {
   readonly consumer: VectorConsumer;
@@ -842,6 +844,7 @@ export function familyCounted(role: FamilyStatusData['role'], catchingUpSince: s
 export function spaceSwitchStatus(db: Database, env?: Pick<SpaceSwitchEnvironment, 'selection' | 'mode'>,
   options: { readonly counts?: SwitchStatusCounts } = {}): ConsumerSwitchStatus[] | null {
   if (!vectorConsumersAvailable(db)) return null;
+  const now = Date.now();
   return readSnapshot(db, () => VECTOR_CONSUMERS.flatMap(consumer => {
     const row = readVectorConsumer(db, consumer);
     if (!row) return [];
@@ -853,10 +856,14 @@ export function spaceSwitchStatus(db: Database, env?: Pick<SpaceSwitchEnvironmen
       const counted = familyCounted(family.role, row.catching_up_since, options.counts);
       try { counts = family.present && counted ? familyCounts(db, consumer, family) : null; } catch { counts = null; }
       const tables = family.set?.pieces ? [family.table, family.set.pieces] : [family.table];
-      const attempts = family.legacy ? 0 : db.query<{ n: number }, [string, string]>(`SELECT count(*) AS n FROM vector_family_work
-        WHERE vec_table IN (?,?) AND attempts >= 3`).get(tables[0]!, tables[1] ?? tables[0]!)!.n;
+      const work = family.legacy ? null : db.query<{ total: number; attempts: number; waiting: number; overdue: number; oldestDueAt: number | null }, [number, number, string, string]>(`
+        SELECT count(*) AS total, coalesce(sum(attempts >= 3),0) AS attempts, coalesce(sum(state='waiting'),0) AS waiting,
+          coalesce(sum(state='waiting' AND retry_after < ?),0) AS overdue,
+          min(CASE WHEN state='waiting' AND retry_after < ? THEN retry_after END) AS oldestDueAt
+        FROM vector_family_work WHERE vec_table IN (?,?)`).get(now, now, tables[0]!, tables[1] ?? tables[0]!);
       return { role: family.role, table: family.table, spaceId, label: spaceId ? spaceLabel(db, spaceId) ?? family.set?.space.label ?? null : null,
-        legacy: family.legacy, present: family.present, parked: family.parked, counts, rowsWithThreeOrMoreAttempts: attempts };
+        legacy: family.legacy, present: family.present, parked: family.parked, counts, rowsWithThreeOrMoreAttempts: work?.attempts ?? 0,
+        ...(work?.total ? { retryWork: { waiting: work.waiting, overdue: work.overdue, oldestDueAt: work.oldestDueAt } } : {}) };
     };
     const active = families.find(f => f.role === 'active')!, target = families.find(f => f.role === 'target'), retained = families.find(f => f.role === 'retained');
     const wanted = env ? wantedSelection(row, env) : row.pinned_space;
