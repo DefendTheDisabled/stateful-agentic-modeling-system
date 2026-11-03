@@ -616,8 +616,12 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // 6cffced5 removes obsolete 8B state/file pending-status triggers at provenance install and vec startup
     // (the session trigger stays); c85ad25e merges an unseen rebuild record across a layout-only repair in
     // ensureIndexTables. No other schema-file or literal DDL change. Previous pin 60a865b4..
+    // Re-pinned at the CP-stm-108/111 N+2 member after reviewing 444b4a8b..1299fd74 (only 9b9de022): ensureIndexTables'
+    // startup probe also reads the three existing project_files query indexes (PROJECT_FILES_INDEX_NAMES) and re-creates
+    // any missing one with the unchanged PROJECT_FILES_INDEX_DDL under its existing lock. No new table, index, trigger or
+    // DDL text. Previous pin dd31e4c3..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('dd31e4c3e28f64b7d3e5a3ba4bcfcf66a8ac8bf7329762424b7d87976841a746');
+      .toBe('45fc803ead01996e7d960606cc19901392918f416c24345c707a964ba2352ffe');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {
