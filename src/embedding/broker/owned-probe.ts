@@ -18,7 +18,13 @@ export async function runOwnedProbe(executable: string, args: readonly string[],
   if (aborted) return { exitCode: null, text: '', overflow, timedOut, aborted };
   const child = Bun.spawn([executable, ...args], { cwd: options.cwd, env: { ...options.env },
     stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', windowsHide: true });
-  const kill = () => { if (child.exitCode === null) { try { child.kill('SIGKILL'); } catch { /* exited */ } } };
+  const readers = [child.stdout.getReader(), child.stderr.getReader()];
+  const kill = () => {
+    if (child.exitCode === null) { try { child.kill('SIGKILL'); } catch { /* exited */ } }
+    // A model-free helper can inherit a pipe after the owned child exits (e.g. driver setup).
+    // Bound the drains too; closing our read ends claims no custody over that helper.
+    for (const reader of readers) void reader.cancel().catch(() => {});
+  };
   const onAbort = () => { aborted = true; kill(); };
   options.signal?.addEventListener('abort', onAbort, { once: true });
   // Close the race between the initial check and listener installation.
@@ -26,13 +32,17 @@ export async function runOwnedProbe(executable: string, args: readonly string[],
   const timer = setTimeout(() => { timedOut = true; kill(); }, options.timeoutMs);
   const chunks: Buffer[] = [];
   let size = 0;
-  const drain = async (stream: ReadableStream<Uint8Array>) => {
-    for await (const bytes of stream) {
-      if (size + bytes.byteLength > options.maxOutputBytes) { overflow = true; kill(); continue; }
-      if (!overflow) { size += bytes.byteLength; chunks.push(Buffer.from(bytes)); }
-    }
+  const drain = async (reader: ReadableStreamDefaultReader<Uint8Array>) => {
+    try {
+      while (true) {
+        const next = await reader.read(); if (next.done) break;
+        const bytes = next.value;
+        if (size + bytes.byteLength > options.maxOutputBytes) { overflow = true; kill(); continue; }
+        if (!overflow) { size += bytes.byteLength; chunks.push(Buffer.from(bytes)); }
+      }
+    } finally { reader.releaseLock(); }
   };
-  const reads = [drain(child.stdout), drain(child.stderr)];
+  const reads = readers.map(drain);
   // Attach rejection handlers immediately, including when a child closes a stream early.
   const drained = Promise.allSettled(reads);
   try {

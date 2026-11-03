@@ -35,3 +35,13 @@ test('owned probe: shutdown and already-aborted signals never leave a running ch
   expect(await pending).toMatchObject({ aborted: true });
   expect(await run('process.exit(99)', { signal: abort.signal })).toMatchObject({ aborted: true, exitCode: null });
 });
+test.skipIf(process.platform !== 'linux')('owned probe: Linux timeout also bounds drains if a model-free helper inherited a pipe', async () => {
+  const start = Date.now();
+  const script = 'Bun.spawn([process.execPath,"--no-env-file","-e","setTimeout(()=>{},1500)"], {stdin:"ignore",stdout:"inherit",stderr:"inherit"}); console.log("parent ready"); process.exit(0)';
+  const result = await run(script, { timeoutMs: 500 });
+  const elapsed = Date.now() - start;
+  expect(result.text).toContain('parent ready'); expect(result.timedOut).toBe(true);
+  expect(elapsed).toBeLessThan(1100);
+  // The test-created helper is model-free, holds no text and exits after 1.5 s; let it exit before closeout.
+  await Bun.sleep(Math.max(0, 1800 - (Date.now() - start)));
+});
