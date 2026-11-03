@@ -163,6 +163,11 @@ describe('CP-stm-120 M4 forwarding count', () => {
     expect(forwardedLines(`SAMS check reports:\nNone this time; the entries read were current.\n- ${LINE_3}\n`)).toEqual([]);
     expect(forwardedLines(`Format:\n\`\`\`\nSAMS check:\n- ${LINE_3}\n\`\`\`\n`)).toEqual([]);
     expect(forwardedLines(`> SAMS check:\n> - ${LINE_3}\n`)).toEqual([]);
+    // Audit r1 F1: a tilde fence, and a three-backtick example nested in a four-backtick fence, are examples too.
+    expect(forwardedLines(`Format:\n~~~md\nSAMS check:\n- ${LINE_3}\n~~~\n`)).toEqual([]);
+    expect(forwardedLines(`Format:\n\`\`\`\`md\n\`\`\`\nSAMS check:\n- ${LINE_3}\n\`\`\`\n\`\`\`\`\n`)).toEqual([]);
+    // The confusable twin: once a fence closes, an actual block after it still counts.
+    expect(forwardedLines(`Format:\n~~~\nexample\n~~~\nSAMS check:\n- ${LINE_3}\n`)).toEqual([LINE_3]);
   });
 
   test('the request is the first user message with non-synthetic text; a missing request is partial, never a complete zero', () => {

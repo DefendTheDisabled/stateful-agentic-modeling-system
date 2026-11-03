@@ -540,7 +540,7 @@ export async function hybridSearch(
 ): Promise<SearchOutput> {
   const cc = resolveCcProfile(tuning); // The existing hook rejects invalid profiles before I/O.
   const family = resolveSearchFamily(tuning);
-  if (observation) { observation.family = family; observation.route = null; observation.targets = []; delete observation.regime; delete observation.regime_reason; }
+  if (observation) { observation.family = family; observation.route = null; observation.targets = []; delete observation.regime; delete observation.regime_reason; delete observation.query_vector_ms; }
   // These are per-call output containers, not cursors. A reused holder must not
   // carry an earlier OWL lane/regime into an address, metadata or legacy call.
   if (page) { delete page.owl; delete page.regime; delete page.laneParents; }

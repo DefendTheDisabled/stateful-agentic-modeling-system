@@ -68,9 +68,17 @@ const FORWARD_HEADING = /^\s*(?:#{1,6}\s+)?\**\s*SAMS check\b[^\n]*:\s*\**\s*$/i
  */
 export function forwardedLines(text: string): string[] {
   const out: string[] = [];
-  let fence = false, under = false, taken = 0;
+  // A code fence opens with three or more backticks or tildes and closes only on a bare run of the same character at
+  // least as long (CommonMark), so an example nested in a longer fence or written with tildes stays inside it.
+  let fence: { ch: string; len: number } | null = null, under = false, taken = 0;
   for (const row of text.split(/\r?\n/)) {
-    if (/^\s*```/.test(row)) { fence = !fence; under = false; continue; }
+    const delimiter = /^\s*(`{3,}|~{3,})(.*)$/.exec(row);
+    if (delimiter) {
+      const run = delimiter[1];
+      if (!fence) { fence = { ch: run[0], len: run.length }; under = false; }
+      else if (run[0] === fence.ch && run.length >= fence.len && delimiter[2].trim() === '') fence = null;
+      continue;
+    }
     if (fence || /^\s*>/.test(row)) { under = false; continue; }
     if (FORWARD_HEADING.test(row)) { under = true; taken = 0; continue; }
     if (!under) continue;

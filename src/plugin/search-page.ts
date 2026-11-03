@@ -311,8 +311,8 @@ export function presentSearchPage(raw: SearchOutput & Record<string, unknown>, o
     // CP-stm-120 M1: when the ranked-first fit leaves lane rows out, try to deliver more of them, as many as possible:
     // every lane row that fit plus the highest-ranked others, in lane order. Those rows show their span's opening (and no
     // entry summary), and
-    // only the k lowest ranked rows (k = lane rows tried) step down, passages before summary, each step only when it makes
-    // the row smaller. No ranked row is deferred, reordered or removed, no other ranked row changes, and the page keeps
+    // only the k lowest ranked rows (k = lane rows tried) step down, as the ranked fitter steps: every full-to-passages
+    // step among them (lowest first) before any step to summary (lowest first), each only when it makes the row smaller. No ranked row is deferred, reordered or removed, no other ranked row changes, and the page keeps
     // the ranked-first fit's output unless this delivers more lane rows; no lane row that fit is ever dropped.
     for (let k = lanes.length; k > shownLane.length; k--) {
       let extra = k - shownLane.length;

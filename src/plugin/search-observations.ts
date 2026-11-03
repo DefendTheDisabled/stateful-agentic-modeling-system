@@ -336,7 +336,8 @@ export function recordSearchObservation(site: ObservationSite, input: {
         ...(presented.displaced_for_lane !== undefined ? { displaced_for_lane: presented.displaced_for_lane } : {}) },
     } : {}),
     ...(owl ? { owl: { exact: owl.exact, lane: owl.lane } } : {}),
-    ...(input.timing ? { timing: input.timing } : {}),
+    // Null is recorded (ranking threw); absence means the caller did not measure.
+    ...(input.timing !== undefined ? { timing: input.timing } : {}),
     produced: producedTextFacts(text, site.surface),
     error_code: input.errorCode,
   };

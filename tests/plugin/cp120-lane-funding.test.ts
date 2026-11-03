@@ -182,6 +182,24 @@ describe('CP-stm-120 M1 lane funding', () => {
     funded.forEach((r, k) => expect(utf8Length(JSON.stringify(roomy[k])) - utf8Length(JSON.stringify(r))).toBeGreaterThan(utf8Length(`Summary of holder ${k + 1}`)));
   });
 
+  test('step priority follows the ranked fitter: every full-to-passages step among the k lowest precedes any step to summary', () => {
+    // Audit r1 F2: rows [full, passages] with two lanes. The higher full row shortens before the lowest row goes to summary.
+    const rows = [ranked(1, 4900), ranked(2, 20_000)];
+    const two = rendering([{ id: 1, spanBytes: 1500 }, { id: 2, spanBytes: 1500 }]);
+    const whole = presentSearchPage(raw(rows), opts(10_000_000));
+    expect(whole.facts.rows.map(r => r.shown)).toEqual(['full', 'passages']);
+    const base = bytesOf(whole.value);
+    let higherFirst = 0, summaryAfterPassages = 0;
+    for (let b = base - 3000; b < base + 4000; b += 10) {
+      const page = presentSearchPage(raw(rows), opts(b, { owl: two }));
+      const [top, low] = page.facts.rows;
+      if (low.shown === 'summary' && low.displaced_for_lane) { expect(top.shown).not.toBe('full'); summaryAfterPassages++; }
+      if (top.displaced_for_lane && !low.displaced_for_lane) higherFirst++;
+    }
+    expect(higherFirst).toBeGreaterThan(0); // the discriminating case: a row-first order would step the lowest row instead
+    expect(summaryAfterPassages).toBeGreaterThan(0); // and the summary step is reached once no full row remains
+  });
+
   test('A2: a funded excerpt is recorded delivered with form excerpt; a whole span with form span; a lane ID in a ranked row is not a lane row', () => {
     const big = Array.from({ length: 15 }, (_, i) => ranked(i + 1, 2900));
     const lanes = rendering([{ id: 1, spanBytes: 1500 }, { id: 2, spanBytes: 1500 }, { id: 3, spanBytes: 1500 }]);
