@@ -207,7 +207,7 @@ test.skipIf(process.platform !== 'win32')('8B-only outage with no work row wakes
   const f = fixture();
   try {
     const root = join(createIsolatedTestDir('cp108-retry-outage'), 'R');
-    const dir = spaceRuntimeDirectory(root, Q); mkdirSync(dir, { recursive: true });
+    const dir = spaceRuntimeDirectory(root, Q); mkdirSync(dir, { recursive: true, mode: 0o700 });
     registerSpaceContext([f.nomic], { embeddingMode: 'gpu', runtimeRoot: root });
     writeGenerations(dir, { ...initialGenerations(), generationsOpened: 1 });
     writeGpuRecovery(dir, advanceGpuRecovery(null, f.c.now(), machineBootEpochMs(), { generationsOpened: 1 }));
