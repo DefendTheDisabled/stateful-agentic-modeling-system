@@ -101,8 +101,10 @@ export interface EmbeddingOperationalRecord {
   readonly gen: number | null;
   /** Present only where the reason is `terminal_device_loss`. */
   readonly classification?: EmbeddingClassifierSignalId;
-  /** Present only for a broker-owned host condition on its entered transition. */
+  /** Broker-owned cause: nomic entry, or the additional space's entry and matching recovery. */
   readonly broker_reason?: EmbeddingBrokerReason;
+  /** Additional-space health only; absent on nomic's original line form. */
+  readonly space?: string;
 }
 
 export interface EmbeddingTransitionInput {
@@ -115,6 +117,8 @@ export interface EmbeddingTransitionInput {
   readonly generation?: number | null;
   readonly classification?: EmbeddingClassifierSignalId | null;
   readonly brokerReason?: EmbeddingBrokerReason | null;
+  /** Full opaque space identity, never document or caller content. */
+  readonly spaceId?: string;
 }
 
 /**
@@ -284,9 +288,10 @@ function buildRecord(
     ? { ...withFrom, broker_reason: input.brokerReason }
     : withFrom;
 
-  return input.reason === 'terminal_device_loss' && input.classification
+  const classified = input.reason === 'terminal_device_loss' && input.classification
     ? { ...withBrokerReason, classification: input.classification }
     : withBrokerReason;
+  return input.spaceId && SPACE_ID.test(input.spaceId) ? { ...classified, space: input.spaceId } : classified;
 }
 
 /**
