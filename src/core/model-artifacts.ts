@@ -182,3 +182,36 @@ async function checkModelArtifacts(root: string, options: ArtifactVerificationOp
   }
   return { ok: true, receipt, rehashed, receiptPersisted: true };
 }
+
+/** CP-stm-121: check only the bytes a model-free device probe executes. Never publish a
+ * subset receipt over the full model receipt, and never inspect or hash the GGUF.
+ */
+export async function verifyModelArtifactSubset(root: string, artifacts: readonly ModelArtifact[],
+  options: { readonly receiptPath?: string; readonly signal?: AbortSignal } = {}): Promise<ArtifactVerification> {
+  let prior: ModelArtifactReceipt | null = null;
+  try {
+    const parsed = JSON.parse(await readFile(options.receiptPath ?? modelArtifactReceiptPath(root), 'utf8'));
+    if (parsed?.version === 1 && Array.isArray(parsed.files)) prior = parsed;
+  } catch { /* The receipt is optional. Hash the executed bytes when absent. */ }
+  const files: ArtifactStamp[] = [];
+  let rehashed = 0;
+  for (const artifact of artifacts) {
+    options.signal?.throwIfAborted();
+    const path = artifactPath(root, artifact.path);
+    const before = await stat(path, { bigint: true }).catch(() => null);
+    if (!before) return { ok: false, reason: 'artifact_absent', path: artifact.path };
+    if (!before.isFile() || before.size !== BigInt(artifact.bytes)) return { ok: false, reason: 'artifact_size', path: artifact.path };
+    const cached = prior?.files.find(f => f?.path === artifact.path);
+    if (!cached || cached.bytes !== artifact.bytes || cached.sha256 !== artifact.sha256 || cached.mtimeNs !== before.mtimeNs.toString()) {
+      let digest: string;
+      try { digest = await hashFile(path); } catch { return { ok: false, reason: 'artifact_absent', path: artifact.path }; }
+      rehashed++;
+      if (digest !== artifact.sha256) return { ok: false, reason: 'artifact_hash', path: artifact.path };
+      const after = await stat(path, { bigint: true }).catch(() => null);
+      if (!after || before.size !== after.size || before.mtimeNs !== after.mtimeNs) return { ok: false, reason: 'artifact_changed', path: artifact.path };
+    }
+    files.push({ ...artifact, mtimeNs: before.mtimeNs.toString() });
+  }
+  options.signal?.throwIfAborted();
+  return { ok: true, receipt: { version: 1, files }, rehashed, receiptPersisted: prior !== null && rehashed === 0 };
+}

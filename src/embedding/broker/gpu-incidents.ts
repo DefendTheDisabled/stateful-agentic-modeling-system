@@ -13,12 +13,12 @@ export const GPU_INCIDENT_CAUSES = ['gpu_out_of_memory', 'device_removed', 'devi
   'driver_timeout', 'adapter_unavailable', 'other_gpu_runtime', 'none', 'port_unavailable'] as const;
 export type GpuIncidentCause = typeof GPU_INCIDENT_CAUSES[number];
 /** CP-stm-108 C19: incidents are binding-typed; the engine binding joins CP-106's. */
-export const GPU_INCIDENT_BINDINGS = ['webgpu/fp16', 'llamacpp-cuda/q8_0'] as const;
+export const GPU_INCIDENT_BINDINGS = ['webgpu/fp16', 'llamacpp-cuda/q8_0', 'llamacpp-cuda-linux/q8_0'] as const;
 export type GpuIncidentBinding = typeof GPU_INCIDENT_BINDINGS[number];
 /** CP-stm-108 2.2.5: the engine worker's closed failure line, `worker: llama_failure=<kind> cause=<cause>`. */
 export const LLAMA_FAILURE_KINDS = ['model_setup_refused', 'insufficient_gpu_memory', 'gpu_incident', 'port_unavailable'] as const;
 export type LlamaFailureKind = typeof LLAMA_FAILURE_KINDS[number];
-export const LLAMA_SETUP_CAUSES = ['platform', 'artifact', 'missing_flag', 'device', 'settings', 'offload', 'sentinel', 'tokenizer'] as const;
+export const LLAMA_SETUP_CAUSES = ['platform', 'artifact', 'missing_flag', 'device', 'settings', 'offload', 'sentinel', 'tokenizer', 'system_config', 'runtime_library'] as const;
 export type LlamaSetupCause = typeof LLAMA_SETUP_CAUSES[number];
 export interface LlamaFailureFact {
   readonly kind: LlamaFailureKind;

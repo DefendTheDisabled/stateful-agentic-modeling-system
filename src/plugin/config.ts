@@ -59,6 +59,7 @@ import {
 import { parseExecutionProvider, type ExecutionProvider } from '../embedding/broker/execution-profile.js';
 import { resolveEmbeddingMode, platformDefaultEmbeddingMode, type EmbeddingModeResolution } from '../embedding/mode.js';
 import { resolveEmbeddingSpaceSelection, DEFAULT_EMBEDDING_GPU_SPACE } from '../embedding/space-selection.js';
+import { defaultEmbeddingSelection, readDefaultSelectionFacts, type DefaultSelectionSnapshot } from '../embedding/default-selection.js';
 
 // ─── SamsConfig Interface ────────────────────────────────────
 
@@ -68,6 +69,8 @@ export interface SamsConfig {
   readonly embedding_mode?: EmbeddingModeResolution['mode'];
   readonly embedding_mode_source?: EmbeddingModeResolution['source'];
   readonly embedding_mode_anomaly?: string;
+  /** Running default, not a configurable key. Never adopted in place after a later measurement. */
+  readonly embedding_default_selection?: DefaultSelectionSnapshot;
   /** CP-stm-106 G1 M3: the computer key that controls the mode here, named by the CPU-only setup action. */
   readonly embedding_mode_key?: EmbeddingModeResolution['key'];
   /** CP-stm-106 G1 M3-L: the computer configuration file whose layer set the mode (custom when it won, else global). */
@@ -749,13 +752,19 @@ export function resolveConfigDetailed(
     noteFederationRoot(projectOverrides, 'project', projectJsonPath);
   }
 
-  const mode = resolveEmbeddingMode({ global: globalOverrides, custom: customLayer,
-    project: projectOverrides, brokerEnabled: config.embedding_broker_enabled, platform });
-  const spaces = resolveEmbeddingSpaceSelection({ global: globalOverrides, custom: customLayer });
+  const modeLayers = { global: globalOverrides, custom: customLayer,
+    project: projectOverrides, brokerEnabled: config.embedding_broker_enabled, platform };
+  const initialMode = resolveEmbeddingMode(modeLayers);
+  const facts = platform === 'linux' && initialMode.source === 'detected'
+    ? readDefaultSelectionFacts(platform, { environment }) : undefined;
+  const defaults = defaultEmbeddingSelection(platform, facts);
+  const mode = resolveEmbeddingMode({ ...modeLayers, defaultSelection: defaults });
+  const spaces = resolveEmbeddingSpaceSelection({ global: globalOverrides, custom: customLayer }, platform, defaults);
   // The merged project's CPU key must not leak back into provider selection.
   config = { ...config, embedding_gpu_space: spaces.gpuSpace, embedding_retired_spaces: spaces.retiredSpaces,
     embedding_mode: mode.mode, embedding_mode_source: mode.source,
     embedding_mode_anomaly: mode.anomaly, embedding_mode_key: mode.key,
+    ...(facts ? { embedding_default_selection: Object.freeze({ selection: defaults, facts }) } : {}),
     embedding_mode_config_file: mode.source === 'custom' && customPath ? customPath : globalPath,
     embedding_broker_execution_provider: config.embedding_broker_enabled
       ? mode.mode === 'cpu_only' ? 'cpu' : 'webgpu' : config.embedding_broker_execution_provider,

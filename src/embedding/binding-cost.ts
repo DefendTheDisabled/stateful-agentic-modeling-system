@@ -36,5 +36,10 @@ export const BINDING_COSTS: readonly BindingCost[] = Object.freeze([
       provenance: 'measured on this machine (RTX 5060 Ti 16 GB) only: CP-108 stream F state fill of a state-model copy, '
         + '8,607 texts, U=1, 32-text calls, p50 153 / p95 175 ms per text per call; '
         + 'Artifacts_Agents/evidence/cp108/impl/g-rehearse/CP-stm-108-F-state-fill.md at state-model 8742e07c' }) }),
+  Object.freeze({ binding: 'llamacpp-cuda-linux/q8_0', perItemMs: 325, unitItems: 1, establishmentPatienceMs: 8000,
+    idleRetirementMs: 1_800_000, serverShape: Object.freeze({ parallel: 1, context: 4096, batch: 2048, microbatch: 2048 }),
+    provisional: true, provenance: 'CP-stm-121: Windows CP-108 U=1 costs transferred provisionally; Linux G1/G2 still owed',
+    fillRate: Object.freeze({ msPerText: 149, textsPerSecond: 6.70,
+      provenance: 'Provisional transfer of CP-108 Windows RTX 5060 Ti fill rate; not a Linux measurement (CP-stm-121)' }) }),
 ]);
 export function bindingCostFor(binding: string): BindingCost | null { return BINDING_COSTS.find(cost => cost.binding === binding) ?? null; }

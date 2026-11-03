@@ -86,5 +86,6 @@ test('control: a captured-looking line without free memory is not a device-memor
 
 test('control: total-capacity admission remains independent of free memory and includes nomic plus margin', () => {
   expect(boundary.cuda0TotalMiB('  - CUDA0: NVIDIA test (16310 MiB, 1 MiB free)')).toBe(16310);
-  expect(boundary.requiredLlamaTotalMiB(1)).toBe(8812 + 1840 + 1024);
+  expect(boundary.requiredLlamaTotalMiB(1, 'win32')).toBe(8812 + 1840 + 1024);
+  expect(boundary.requiredLlamaTotalMiB(1, 'linux')).toBe(8812 + 1024);
 });

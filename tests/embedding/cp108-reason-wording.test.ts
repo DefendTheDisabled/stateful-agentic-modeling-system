@@ -59,8 +59,13 @@ test('computer-wide conditions are wrapped; window and project conditions are no
   }
   expect(wrapped[0]).toStartWith('The Qwen3-8B embedding service refused to start: its reference check failed. Retrying will not fix it;');
   expect(wrapped[0]).toContain('Otherwise tell the user this cause (do not edit model files or SAMS configuration)');
-  expect(wrapped[2]).toStartWith("This computer's GPU (12,282 MiB) cannot hold the Qwen3-8B model (it needs about 10,996 MiB with nomic loaded beside it), so no project starts moving to it here.");
-  expect(wrapped[2]).toContain('Choosing nomic for this computer (`embedding_gpu_space` in global configuration) is the user\'s decision.');
+  if (process.platform === 'linux') {
+    expect(wrapped[2]).toContain('10,996 MiB; a provisional Linux estimate');
+    expect(wrapped[2]).toContain('no nomic GPU fallback');
+  } else {
+    expect(wrapped[2]).toStartWith("This computer's GPU (12,282 MiB) cannot hold the Qwen3-8B model (it needs about 10,996 MiB with nomic loaded beside it), so no project starts moving to it here.");
+    expect(wrapped[2]).toContain('Choosing nomic for this computer (`embedding_gpu_space` in global configuration) is the user\'s decision.');
+  }
   const unwrapped = [spaceUnavailableText('broker_disabled', 'Qwen3-8B', ['entries', 'files'], true),
     spaceUnavailableText('cpu_only', 'Qwen3-8B', ['entries'], false), spaceUnavailableText('platform', 'Qwen3-8B', ['sessions'], false),
     catchingUpText('files', 2, 10, 'Qwen3-8B'), withheldText('files', 'rebuilt', '2026-11-01T10:00:00-05:00'), withheldText('sessions', 'triggers'),
@@ -86,6 +91,7 @@ test('model names: a full ID or label reduces to its model; a legacy family with
 test('GPU setup action: absolute path and 2.14 harm guard in every form; at rest CP-106 opening and instruction; named forms wrapped, discriminator only with another', () => {
   const gpu = { consecutive_failures: 4, since: '2026-11-01T09:00:00-05:00', last_failure_cause: 'device_lost' };
   const path = gpuIncidentDiagnosisPath();
+  const events = process.platform === 'linux' ? 'kernel journal and NVIDIA driver events' : 'Windows System log';
   expect(isAbsolute(path) && existsSync(path)).toBe(true);
   const guard = 'Do not stop broker processes, change SAMS configuration, switch to CPU-only, set `embedding_gpu_space` or disable the broker '
     + "to work around an outage: it recovers by itself, and each of these is the user's decision. CPU-only mode is not a remedy for a "
@@ -96,7 +102,7 @@ test('GPU setup action: absolute path and 2.14 harm guard in every form; at rest
   expect(atRest).toBe('GPU embedding has failed 4 times since 2026-11-01T09:00:00-05:00; last cause: device_lost. SAMS keeps retrying every '
     + '10 minutes while work waits, and at once after a reboot; nothing is lost meanwhile. Lead agent: first search SAMS for an observation '
     + 'of this incident (start time 2026-11-01T09:00:00-05:00); if one exists, it has been reported, so add only a changed cause. Otherwise '
-    + `find the cause read-only: compare the failure times listed here with the Windows System log, following ${path}, then tell the user `
+    + `find the cause read-only: compare the failure times listed here with the ${events}, following ${path}, then tell the user `
     + "the likely cause once and have state-manager record the observation. A reboot or driver change is the user's to do. Other agents: "
     + `continue, and note words-only search in your reports. ${guard}`);
   // The repo-relative form must not appear. Remove the absolute path first: on Linux, a checkout named `sams` makes the
@@ -108,7 +114,7 @@ test('GPU setup action: absolute path and 2.14 harm guard in every form; at rest
   expect(alone).toStartWith('The nomic embedding service has failed 4 times since 2026-11-01T09:00:00-05:00; last cause: device_lost.');
   expect(alone).toContain(`${WRAPPER} for an observation of this incident on this computer (start time 2026-11-01T09:00:00-05:00); `
     + 'if one exists, it has been reported, so add only a changed cause. Otherwise find the cause read-only: compare the failure times '
-    + `listed here with the Windows System log, following ${path}, then tell the user the likely cause once, and have state-manager `
+    + `listed here with the ${events}, following ${path}, then tell the user the likely cause once, and have state-manager `
     + 'record the observation in state-model (`target_project: state-model`).');
   expect(alone).toEndWith(guard);
   for (const absent of ['the other embedding service', 'roll a project back']) expect(alone).not.toContain(absent);

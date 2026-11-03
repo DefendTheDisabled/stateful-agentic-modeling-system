@@ -3,6 +3,7 @@ import type { EmbeddingAttribution, EmbeddingProvider, MeaningSkipped, SemanticU
 import { getEmbeddingAvailability, getSemanticUnavailableInfo } from '../core/embedding-health.js';
 import { loadGpuRecoverySnapshot } from './broker/failure-record.js';
 import { spaceFromAttribution, VECTOR_REASON_PHRASES } from './vector-space.js';
+import { defaultEmbeddingSelection, type DefaultSelectionFacts, type DefaultSelectionSnapshot } from './default-selection.js';
 
 type ObservedProvider = EmbeddingProvider & {
   readonly lastProducedAttribution?: EmbeddingAttribution | null;
@@ -23,11 +24,11 @@ export function providerRecoveryView(provider: EmbeddingProvider | null) {
   const value = provider as ObservedProvider | null;
   const mode = value?.embeddingMode ?? 'gpu';
   const modeConflict = value?.embeddingModeConflict === true;
-  const snapshot = mode === 'gpu' && value?.brokerRuntimeDirectory
+  const snapshot = mode === 'gpu' && !value?.platformUnavailable && value?.brokerRuntimeDirectory
     ? loadGpuRecoverySnapshot(value.brokerRuntimeDirectory) : null;
   const health = getEmbeddingAvailability();
   const observed = providerVectorSpace(provider);
-  const state = mode === 'cpu_only'
+  const state = mode === 'cpu_only' || value?.platformUnavailable
     ? 'not_applicable' as const
     : observed && health.available ? 'serving' as const
       : snapshot?.state ?? (!health.available && health.reason === 'terminal_device_loss' ? 'needs_attention' as const : 'not_started' as const);
@@ -38,6 +39,7 @@ export function providerRecoveryView(provider: EmbeddingProvider | null) {
 /** No time or fingerprint of any kind crosses into the search-output object. */
 export function semanticUnavailableFor(provider: EmbeddingProvider | null,
   view = providerRecoveryView(provider)): SemanticUnavailableInfo | undefined {
+  if (provider?.platformUnavailable) return undefined; // local nomic platform fact, never a computer-wide outage
   const base = getSemanticUnavailableInfo()
     ?? (provider?.startRefusal ? { reason: 'broker_cannot_start' as const, scope: 'local_project' as const }
       : provider?.localUnavailable ? { reason: provider.localUnavailable.reason, scope: 'local_project' as const }
@@ -146,6 +148,7 @@ export function computerWideAction(instruction: string, subject = 'this conditio
 /** §12.7: while a project keeps its nomic family (until the move off nomic is finalised), its searches use it whenever
  * the newer model cannot serve them; after finalisation they match words only. */
 function movedProjects(model: string): string {
+  if (process.platform === 'linux') return `Linux GPU mode has no nomic GPU fallback. Projects using an unavailable model search by words only here; no processor fallback runs.`;
   return `Projects still on nomic are unaffected. Projects already moved to the ${model} model search with their nomic vectors `
     + 'while those are kept (until the move off nomic is finalised on this computer), and by words only after that.';
 }
@@ -156,20 +159,58 @@ export const MODEL_SETUP_CAUSES: Readonly<Record<string, string>> = Object.freez
   tokenizer: 'its tokenizer check failed', settings: 'its settings differ', offload: 'the model did not load wholly onto the GPU',
   device: "this computer's GPU could not be read", missing_flag: 'this build lacks a required option',
   platform: "this computer's platform cannot run it",
+  system_config: 'a system-wide llama.cpp configuration file exists or cannot be checked',
+  runtime_library: 'a required system library is missing or too old',
 });
+/** Closed setup guidance, shared by start refusals and the model-free detection check. No loader output escapes. */
+export function linuxGpuSetupAction(cause?: string): string {
+  if (cause === 'system_config') return 'A system-wide llama.cpp configuration file exists at /etc/llama.cpp/config.ini, or its absence cannot be confirmed. Ask the user to rename it, or explicitly choose processor mode, then reopen. SAMS never edits system files.';
+  if (cause === 'runtime_library') return "Ask the user to supply glibc 2.38 or newer, GCC 13's C++ runtime (GLIBCXX_3.4.32) or newer, libgomp1 (or equivalent), OpenSSL 3 and an NVIDIA R580 or newer driver for CUDA 13, then reopen.";
+  if (cause === 'device') return 'Ask the user to check the NVIDIA driver and device files. If /dev/nvidia-uvm is missing, ask the user to run sudo nvidia-modprobe -u -c=0 or enable the NVIDIA persistence service, then reopen. WSL uses /dev/dxg instead.';
+  if (cause === 'artifact') return 'Ask the user to restore the pinned llama-server and runtime files, then reopen; device detection does not need the GGUF or a receipt.';
+  if (cause === 'identity_unavailable') return 'The machine ID or kernel boot ID could not be read; check /etc/machine-id and /proc/sys/kernel/random/boot_id, then reopen.';
+  if (cause === 'record_unwritable') return 'The computer-local detection record could not be saved; check access to its broker state directory, then reopen.';
+  return 'The hardware check did not complete. Reopen after fixing the runtime or driver; a failed check never switches GPU mode to processor mode.';
+}
 /** model_setup_refused (2.2.5): binds this OpenCode process until a model file changes (broker/space-refusal.ts). */
 export function modelSetupRefusedText(model: string, cause?: string): string {
   const why = cause ? MODEL_SETUP_CAUSES[cause] : undefined;
   return `The ${model} embedding service refused to start${why ? `: ${why}` : ''}. Retrying will not fix it; SAMS tries `
     + `again only after OpenCode restarts or a model file is replaced. ${movedProjects(model)} `
+    + (process.platform === 'linux' && ['system_config', 'runtime_library', 'device'].includes(cause ?? '') ? `${linuxGpuSetupAction(cause)} ` : '')
     + computerWideAction(`tell the user ${why ? 'this cause' : `that the ${model} service refused to start`} (do not edit model files or SAMS configuration)`);
 }
 /** insufficient_gpu_memory (§12.5 S6): total memory below the binding's need; no free-memory class. */
 export function insufficientGpuMemoryText(model: string, totalMiB?: number, needMiB?: number): string {
+  if (process.platform === 'linux') return `This computer's GPU${totalMiB ? ` (${count(totalMiB)} MiB)` : ''} cannot hold the ${model} model`
+    + `${needMiB ? ` (it needs about ${count(needMiB)} MiB; a provisional Linux estimate)` : ''}, so no project starts moving to it here. `
+    + `${movedProjects(model)} Choosing processor mode (cpu on the computer's controlling key, embedding_broker_execution_provider or embedding_device; webgpu means GPU mode on Linux) is the user's model decision, not an outage remedy. `
+    + computerWideAction('tell the user');
   return `This computer's GPU${totalMiB ? ` (${count(totalMiB)} MiB)` : ''} cannot hold the ${model} model`
     + `${needMiB ? ` (it needs about ${count(needMiB)} MiB with nomic loaded beside it)` : ''}, so no project starts moving to it here. `
     + `${movedProjects(model)} Choosing nomic for this computer (\`embedding_gpu_space\` in global configuration) is the user's decision. `
     + computerWideAction('tell the user');
+}
+
+/** One line for the running immutable selection, plus current-check/pending-change qualifications. */
+export function defaultSelectionStatusText(snapshot: DefaultSelectionSnapshot, current: DefaultSelectionFacts = snapshot.facts): string {
+  const basis = snapshot.selection.basis;
+  let line: string;
+  switch (basis.kind) {
+    case 'platform': return 'Default selection follows the platform.';
+    case 'no_measurement': line = 'Linux default: processor mode with nomic; no CUDA0 measurement yet.'; break;
+    case 'record_unreadable': line = `Linux default: GPU mode with Qwen3-8B; at this process start, unreadable detection record ${basis.path}. SAMS is not choosing processor mode on its own. Ask the user to set the computer mode explicitly, or delete this record to reset automatic selection, then reopen.`; break;
+    case 'gpu_below_need': line = `Linux default: processor mode with nomic; CUDA0 has ${count(basis.totalMiB)} MiB, below the 8B need of ${count(basis.needMiB)} MiB (provisional), measured ${localOffsetTime(basis.measuredAtMs)}.`; break;
+    case 'detected_gpu': line = `Linux default: GPU mode with Qwen3-8B; CUDA0 has ${count(basis.totalMiB)} MiB against a need of ${count(basis.needMiB)} MiB (provisional), measured ${localOffsetTime(basis.measuredAtMs)}.`; break;
+  }
+  const check = current.lastCheck;
+  const latestMeasurement = current.record.state === 'ok' ? current.record.value.measuredAtMs
+    : basis.kind === 'detected_gpu' ? basis.measuredAtMs : 0;
+  if (basis.kind === 'detected_gpu' && check && current.bootId && check.bootId === current.bootId
+    && check.atMs >= latestMeasurement && check.outcome !== 'measured') line += ` Last known capable; not currently observed (${check.outcome}). ${linuxGpuSetupAction(check.cause)}`;
+  const next = defaultEmbeddingSelection('linux', current);
+  if (next.mode !== snapshot.selection.mode) line += ` The current record selects a ${next.mode === 'gpu' ? 'GPU/8B' : 'processor/nomic'} default; that change takes effect at the next start (a SAMS process/plugin start, not a new chat). Unpinned projects then follow that model; moving to the 8B makes their vectors again.`;
+  return line;
 }
 
 /** space_unavailable_here's variants (2.14): window and project conditions, so not wrapped. `fallback`: this project keeps
