@@ -196,7 +196,9 @@ test('target: fill progress in texts (leads plus each long row\'s pieces), timed
   let lines = entries(report);
   expect(lines).toContainEqual('moving to ' + Q.spaceId + `: 0 of 4 entries made (and 0 of 1 long entry's pieces); ${4 + pieces} texts left to embed `
     + `(${pieces} of them pieces of long entries): under 6 minutes, counting only time a window on this project is open (at the Qwen3-8B `
-    + `model's fill rate measured on one computer, ${rate.msPerText.toLocaleString('en-US')} ms per text); filling; last check: not yet`);
+    + `model's fill rate measured on one computer, ${rate.msPerText.toLocaleString('en-US')} ms per text)`
+    + (process.platform === 'linux' ? '; provisional transfer from Windows, not a Linux measurement' : '')
+    + '; filling; last check: not yet');
   // A target is always counted (C-b): its per-table coverage is shown.
   expect(report.vector_provenance.tables[set8b('state').lead]).toMatchObject({ role: 'target', coverage: { current: 4, complete: 0, pending: 5 } });
 

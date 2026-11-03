@@ -42,7 +42,6 @@
  */
 
 import { createHash } from 'node:crypto';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import type { AclVerifier, EndpointRecord, TokenRecord } from './failure-record.js';
@@ -53,17 +52,8 @@ import type { HealthObject } from './protocol.js';
 /* §4.3 — the `R` derivation formula, pinned-provisional                      */
 /* ------------------------------------------------------------------------- */
 
-/** The application segments beneath the platform base. Stage A is Windows-only (§7.2a). */
-export const RUNTIME_DIRECTORY_SEGMENTS = ['sams', 'broker'] as const;
-
-export interface RuntimeDirectoryEnvironment {
-  readonly XDG_STATE_HOME?: string | undefined;
-  readonly LOCALAPPDATA?: string | undefined;
-  /** Present so `process.env` is assignable. The two keys above are the only ones read;
-   *  they are named rather than left to the index signature so the formula's inputs are
-   *  visible in the type. */
-  readonly [key: string]: string | undefined;
-}
+export { RUNTIME_DIRECTORY_SEGMENTS, resolveRuntimeDirectory, resolveRuntimeDirectoryWithBranch } from './runtime-root.js';
+export type { RuntimeDirectoryEnvironment, RuntimeDirectoryBranch, ResolvedRuntimeDirectory } from './runtime-root.js';
 
 /**
  * Which input produced `R`'s base — the fact that makes a forked singleton diagnosable.
@@ -85,12 +75,6 @@ export interface RuntimeDirectoryEnvironment {
  * never meet — but it converts "two models are resident and I cannot tell why" into a fact an
  * operator can read off two record sets.
  */
-export type RuntimeDirectoryBranch = 'xdg_state_home' | 'localappdata' | 'home_appdata_local' | 'home_local_state';
-
-export interface ResolvedRuntimeDirectory {
-  readonly path: string;
-  readonly branch: RuntimeDirectoryBranch;
-}
 
 /**
  * Derive `R`, and report which branch produced it. Deterministic for one user on one machine,
@@ -104,40 +88,8 @@ export interface ResolvedRuntimeDirectory {
  * repeating the `||` chain, so the reported branch cannot drift from the path it describes —
  * a second copy would be a label that is right until someone edits one of the two.
  */
-export function resolveRuntimeDirectoryWithBranch(
-  env: RuntimeDirectoryEnvironment = process.env,
-  platform: string = process.platform,
-  home: string = homedir(),
-): ResolvedRuntimeDirectory {
-  // `||` deliberately, not `??` — see the header. An empty value must fall through.
-  let base: string;
-  let branch: RuntimeDirectoryBranch;
-  if (env.XDG_STATE_HOME) {
-    base = env.XDG_STATE_HOME;
-    branch = 'xdg_state_home';
-  } else if (platform === 'win32') {
-    if (env.LOCALAPPDATA) {
-      base = env.LOCALAPPDATA;
-      branch = 'localappdata';
-    } else {
-      base = join(home, 'AppData', 'Local');
-      branch = 'home_appdata_local';
-    }
-  } else {
-    base = join(home, '.local', 'state');
-    branch = 'home_local_state';
-  }
-  return { path: join(base, ...RUNTIME_DIRECTORY_SEGMENTS), branch };
-}
-
-/** Derive `R`. See {@link resolveRuntimeDirectoryWithBranch}, which owns the formula. */
-export function resolveRuntimeDirectory(
-  env: RuntimeDirectoryEnvironment = process.env,
-  platform: string = process.platform,
-  home: string = homedir(),
-): string {
-  return resolveRuntimeDirectoryWithBranch(env, platform, home).path;
-}
+// CP-stm-121: the formula is in runtime-root.ts, re-exported above. Derivation is byte-for-byte equivalent;
+// moving it breaks the selector's former transitive discovery -> protocol -> artifact-verification edge.
 
 /**
  * A stable, namespace-safe identity token derived from `R`.

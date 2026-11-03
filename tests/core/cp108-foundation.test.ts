@@ -43,7 +43,9 @@ function fixture() {
 
 describe('CP-108 W1 binding identity and preparation', () => {
   test('one metadata table identifies Q8_0, with no 0.6B/Q5/CPU llama admission', () => {
-    expect(Object.keys(VECTOR_BINDINGS).sort()).toEqual([...EXECUTION_BINDINGS].sort());
+    // CP-121 registers a producing vocabulary before numerical admission; G1 owns the absent Linux row.
+    expect(Object.keys(VECTOR_BINDINGS).sort()).toEqual([...EXECUTION_BINDINGS].filter(b => b !== 'llamacpp-cuda-linux/q8_0').sort());
+    expect(bindingDescription('llamacpp-cuda-linux/q8_0')).toBeNull();
     expect(admittedBindings('cpu_only')).toEqual(['cpu/q8']);
     expect(admittedBindings('gpu')).toEqual(['webgpu/fp16', 'llamacpp-cuda/q8_0']);
     expect(bindingDescription('llamacpp-cuda/q8_0')).toMatchObject({ engine: 'llama.cpp', modelId: 'Qwen/Qwen3-Embedding-8B-GGUF',

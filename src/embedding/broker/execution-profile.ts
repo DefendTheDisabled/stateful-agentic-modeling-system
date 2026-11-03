@@ -295,7 +295,9 @@ export interface ProfileBinding {
  * labels for pairs this broker does not accept, and they have to be expressible so the
  * refusals that reject them are drivable.
  */
-export type BindingId = `${ExecutionProvider}/${Dtype}`;
+/** Producing labels include OS; wire/provider parsing still accepts only ALL_PROFILE_BINDINGS.
+ * CP-stm-121's Linux label deliberately has NO BINDING_ADMISSIONS row until G1 passes. */
+export type BindingId = `${ExecutionProvider}/${Dtype}` | 'llamacpp-cuda-linux/q8_0';
 
 /**
  * The unique tabled binding for a provider, or `null` when there is not exactly one.

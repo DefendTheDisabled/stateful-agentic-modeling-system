@@ -1,5 +1,6 @@
 import { samsDebug } from '../core/debug.js';
 import { admittedBindings, labelFor, NOMIC_GPU_SPACE_LABEL, type VectorSpace } from './vector-space.js';
+import { defaultEmbeddingSelection, type DefaultEmbeddingSelection } from './default-selection.js';
 
 // CP-stm-108 computer space selection (ISC 13800). Kept out of the type-only mode.ts leaf (ISC 13999).
 /** A label nominates a binding; a full ID constrains its exact verified manifests. */
@@ -9,13 +10,14 @@ const fullSpaceId = /^[^\s@]+\/[^/\s@]+\/[^/\s@]+@[0-9a-f]{16}$/;
 export function isFullSpaceId(value: unknown): value is string { return typeof value === 'string' && fullSpaceId.test(value); }
 
 /** Computer layers only. Invalid explicit selection warns and uses the shipped default (owner ACK, ISC 13800).
- * No project, GPU probe, health event or fallback supplies a selection or finalises a move.
+ * No project, health event or fallback supplies a selection or finalises a move. The default uses the same
+ * immutable detection snapshot as mode resolution; this function never probes.
  */
 export function resolveEmbeddingSpaceSelection(layers: {
   readonly global?: Readonly<Record<string, unknown>> | null;
   readonly custom?: Readonly<Record<string, unknown>> | null;
-}): EmbeddingSpaceSelection {
-  let gpuSpace = DEFAULT_EMBEDDING_GPU_SPACE;
+}, platform: string = process.platform, defaults: DefaultEmbeddingSelection = defaultEmbeddingSelection(platform)): EmbeddingSpaceSelection {
+  let gpuSpace = defaults.gpuSpace;
   let retiredSpaces: string[] = [];
   const labels = admittedBindings('gpu').map(binding => labelFor(binding)!);
   for (const layer of [layers.global, layers.custom]) {
@@ -23,11 +25,11 @@ export function resolveEmbeddingSpaceSelection(layers: {
     if (Object.hasOwn(layer, 'embedding_gpu_space')) {
       const selection = layer.embedding_gpu_space;
       const label = typeof selection === 'string' ? selection.split('@')[0] : null;
-      if (typeof selection === 'string' && labels.includes(label!)
+      if (typeof selection === 'string' && labels.includes(label!) && !(platform === 'linux' && label === NOMIC_GPU_SPACE_LABEL)
         && (selection === label || isFullSpaceId(selection))) gpuSpace = selection;
       else {
         samsDebug.warn('config', 'Invalid embedding_gpu_space — using the default');
-        gpuSpace = DEFAULT_EMBEDDING_GPU_SPACE;
+        gpuSpace = defaults.gpuSpace;
       }
     }
     if (Object.hasOwn(layer, 'embedding_retired_spaces')) {

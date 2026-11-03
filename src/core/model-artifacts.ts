@@ -85,6 +85,18 @@ export const LLAMA_CPP_FILES: readonly ModelArtifact[] = Object.freeze(LLAMA_FIL
   Object.freeze({ path: `${LLAMA_CPP_BUILD.directory}/${name}`, bytes, sha256 })));
 export const QWEN3_8B_ARTIFACTS: readonly ModelArtifact[] = Object.freeze([QWEN3_8B_GGUF, ...LLAMA_CPP_FILES]);
 
+/** CP-stm-121 contracts (b)/(e). Part A supplies the pinned Linux closure at integration. */
+export function llamaBuildFor(platform: string = process.platform): Readonly<{ tag: string; commit: string; directory: string }> {
+  return platform === 'linux' ? { ...LLAMA_CPP_BUILD, directory: 'llama.cpp/b11811-ubuntu-cuda-13.4-x64' } : LLAMA_CPP_BUILD;
+}
+export function llamaServerExecutable(modelsRoot: string, platform: string = process.platform): string {
+  return join(modelsRoot, llamaBuildFor(platform).directory, platform === 'linux' ? 'llama-server' : 'llama-server.exe');
+}
+export function llamaRuntimeArtifacts(platform: string = process.platform): readonly ModelArtifact[] {
+  // Empty is deliberately ineligible, never permission to execute unpinned Linux bytes.
+  return platform === 'linux' ? [] : LLAMA_CPP_FILES.filter(file => /\/(?:llama-server\.exe|.*\.dll)$/.test(file.path));
+}
+
 interface ArtifactStamp extends ModelArtifact { readonly mtimeNs: string }
 export interface ModelArtifactReceipt { readonly version: 1; readonly files: readonly ArtifactStamp[] }
 export type ArtifactVerification = {
@@ -169,4 +181,37 @@ async function checkModelArtifacts(root: string, options: ArtifactVerificationOp
     }
   }
   return { ok: true, receipt, rehashed, receiptPersisted: true };
+}
+
+/** CP-stm-121: check only the bytes a model-free device probe executes. Never publish a
+ * subset receipt over the full model receipt, and never inspect or hash the GGUF.
+ */
+export async function verifyModelArtifactSubset(root: string, artifacts: readonly ModelArtifact[],
+  options: { readonly receiptPath?: string; readonly signal?: AbortSignal } = {}): Promise<ArtifactVerification> {
+  let prior: ModelArtifactReceipt | null = null;
+  try {
+    const parsed = JSON.parse(await readFile(options.receiptPath ?? modelArtifactReceiptPath(root), 'utf8'));
+    if (parsed?.version === 1 && Array.isArray(parsed.files)) prior = parsed;
+  } catch { /* The receipt is optional. Hash the executed bytes when absent. */ }
+  const files: ArtifactStamp[] = [];
+  let rehashed = 0;
+  for (const artifact of artifacts) {
+    options.signal?.throwIfAborted();
+    const path = artifactPath(root, artifact.path);
+    const before = await stat(path, { bigint: true }).catch(() => null);
+    if (!before) return { ok: false, reason: 'artifact_absent', path: artifact.path };
+    if (!before.isFile() || before.size !== BigInt(artifact.bytes)) return { ok: false, reason: 'artifact_size', path: artifact.path };
+    const cached = prior?.files.find(f => f?.path === artifact.path);
+    if (!cached || cached.bytes !== artifact.bytes || cached.sha256 !== artifact.sha256 || cached.mtimeNs !== before.mtimeNs.toString()) {
+      let digest: string;
+      try { digest = await hashFile(path); } catch { return { ok: false, reason: 'artifact_absent', path: artifact.path }; }
+      rehashed++;
+      if (digest !== artifact.sha256) return { ok: false, reason: 'artifact_hash', path: artifact.path };
+      const after = await stat(path, { bigint: true }).catch(() => null);
+      if (!after || before.size !== after.size || before.mtimeNs !== after.mtimeNs) return { ok: false, reason: 'artifact_changed', path: artifact.path };
+    }
+    files.push({ ...artifact, mtimeNs: before.mtimeNs.toString() });
+  }
+  options.signal?.throwIfAborted();
+  return { ok: true, receipt: { version: 1, files }, rehashed, receiptPersisted: prior !== null && rehashed === 0 };
 }

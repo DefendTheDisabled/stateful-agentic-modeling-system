@@ -25,7 +25,10 @@ import { fileSearchObservationAge, fileSearchRetentionLimits } from '../plugin/f
 import { FILE_SEARCH_OBSERVATION_REVIEW_BYTES } from '../constants.js';
 import type { SamsConfig } from '../plugin/config.js';
 import { projectConsole, fitBody, clip, CONSOLE_MAX_DAYS, CONSOLE_FULL_PROJECTS, CONSOLE_PROJECT_MAX_BYTES } from '../console/console.js';
-import { gpuStatus, gpuStatusSetupAction, legacyFamilyRole, spaceModelLines, vectorStatus, type SpaceStatusContext } from './embedding-status.js';
+import { engineServiceAvailability, gpuStatus, gpuStatusSetupAction, legacyFamilyRole, spaceModelLines, vectorStatus, type SpaceStatusContext } from './embedding-status.js';
+import { defaultSelectionStatusText } from '../embedding/visibility.js';
+import { readDefaultSelectionFacts } from '../embedding/default-selection.js';
+import { dirname } from 'node:path';
 import { fileIndexStatus } from './file-index-status.js';
 import { unembeddableCounts } from '../embedding/unembeddable.js';
 import type { FileScopeConfig } from '../files/scope.js';
@@ -510,7 +513,7 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
       const refusal = deps.embeddingProvider.startRefusal;
       const startup = deps.embeddingProvider.startup_detail;
       const localUnavailable = deps.embeddingProvider.localUnavailable;
-      report.embedding_service = refusal
+      report.embedding_service = deps.embeddingProvider.platformUnavailable ? engineServiceAvailability(spaces) : refusal
         ? { available: false, reason: refusal.reason, detail: refusal.cause, source: 'this_provider' }
         : !health.available
           ? {
@@ -529,6 +532,11 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
       if (models) report.embedding_service.models = models;
       report.embedding_service.mode = deps.embeddingProvider.embeddingMode ?? 'gpu';
       report.embedding_service.mode_source = deps.embeddingProvider.embeddingModeSource ?? 'default';
+      const selected = deps.embeddingProvider.embeddingDefaultSelection;
+      if (process.platform === 'linux' && selected) {
+        const current = readDefaultSelectionFacts('linux', { runtimeRoot: dirname(selected.facts.recordPath) });
+        report.embedding_service.default_selection = defaultSelectionStatusText(selected, current);
+      }
       report.embedding_service.gpu = gpu;
       if (deps.embeddingProvider.embeddingModeAnomaly) {
         report.embedding_service.mode_anomaly = deps.embeddingProvider.embeddingModeAnomaly;

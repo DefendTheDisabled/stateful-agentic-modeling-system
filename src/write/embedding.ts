@@ -48,7 +48,8 @@ import { createRetryableBrokerProviders, type LocalBrokerNotice } from '../embed
 // parallel implementation would be a second thing to keep correct.
 import { AvailabilitySeam, BrokerRealmMirror, CORE_REALM_HOOKS } from '../embedding/broker/availability.js';
 import { getEmbeddingRealmGuard } from './embedding-process-guard.js';
-import { buildHasGpuEmbedding, cpuOnlySetupAction, type EmbeddingModeKey } from '../embedding/mode.js';
+import { buildHasNomicGpu, cpuOnlySetupAction, platformDefaultEmbeddingMode, type EmbeddingModeKey } from '../embedding/mode.js';
+import type { DefaultSelectionSnapshot } from '../embedding/default-selection.js';
 
 // Re-export the interface from types
 export type { EmbeddingProvider };
@@ -279,7 +280,9 @@ export function embeddingAttributionDiagnostics(): { readonly unknownBindingVect
   return { unknownBindingVectors };
 }
 
-/** One vector's attribution, with the tabled-vocabulary narrowing applied. */
+/** One vector's attribution, with closed producing-vocabulary narrowing applied.
+ * Numerical admission is a separate gate: CP-121's Linux label is known but unadmitted until G1.
+ */
 function narrowOne(vector: Float32Array | null, binding: unknown, attribution?: EmbeddingAttribution | null): AttributedEmbedding {
   if (vector === null) return { vector: null, binding: null, attribution: null };
   if (binding === null || binding === undefined) return { vector, binding: null, attribution: null };
@@ -506,6 +509,16 @@ export class LocalUnavailableEmbeddingProvider implements EmbeddingProvider {
   async embedDocumentBatch(texts: string[]): Promise<null[]> { return texts.map(() => null); }
 }
 
+/** Linux GPU mode owns no nomic realm. This local placeholder never emits a health event. */
+export class NomicGpuPlatformPlaceholder implements EmbeddingProvider {
+  readonly dimensions = 0;
+  readonly modelId = 'unavailable';
+  readonly platformUnavailable = 'nomic has no GPU build on this platform' as const;
+  async embedDocument(_text: string): Promise<null> { return null; }
+  async embedQuery(_text: string): Promise<null> { return null; }
+  async embedDocumentBatch(texts: string[]): Promise<null[]> { return texts.map(() => null); }
+}
+
 /**
  * The broker's slice of `SamsConfig`, restated structurally.
  *
@@ -524,6 +537,7 @@ export interface EmbeddingProviderSelection {
   readonly embedding_mode?: EmbeddingMode;
   readonly embedding_mode_source?: string;
   readonly embedding_mode_anomaly?: string;
+  readonly embedding_default_selection?: DefaultSelectionSnapshot;
   /** CP-stm-106 G1 M3: the computer key controlling the mode (from resolveEmbeddingMode), named by the CPU-only setup action. */
   readonly embedding_mode_key?: EmbeddingModeKey;
   /** CP-stm-106 G1 M3-L: the computer configuration file whose layer set the mode, named by the setup action. */
@@ -612,7 +626,7 @@ export function createEmbeddingProvider(
   overrides?: Pick<ProductionBrokerOptions, 'modelsRoot'>,
   onLocalNotice?: LocalBrokerNotice,
 ): EmbeddingProviderPair {
-  const mode = config.embedding_mode ?? 'gpu';
+  const mode = config.embedding_mode ?? config.embedding_default_selection?.selection.mode ?? platformDefaultEmbeddingMode();
   const source = config.embedding_mode_source ?? 'default';
   const anomaly = config.embedding_mode_anomaly;
   const describe = (pair: EmbeddingProviderPair): EmbeddingProviderPair => {
@@ -621,6 +635,9 @@ export function createEmbeddingProvider(
         embeddingMode: { value: mode, enumerable: true }, embeddingModeSource: { value: source, enumerable: true },
         embeddingModeAnomaly: { value: anomaly, enumerable: true },
       });
+      if (config.embedding_default_selection && provider.embeddingDefaultSelection === undefined) {
+        Object.defineProperty(provider, 'embeddingDefaultSelection', { value: config.embedding_default_selection, enumerable: true });
+      }
     }
     return pair;
   };
@@ -635,13 +652,20 @@ export function createEmbeddingProvider(
     // CP-stm-106 G1 M2: the in-process transport runs in the computer's mode (config derives its device from the
     // mode). Where this build has no GPU binding on this platform (embedding/mode.ts), it cannot honour GPU mode:
     // refuse it visibly with the broker's named reason rather than try an unqualified device.
-    if (mode === 'gpu' && !buildHasGpuEmbedding(process.platform)) {
+    if (mode === 'gpu' && !buildHasNomicGpu(process.platform)) {
       const local = new UnavailableEmbeddingProvider(new AvailabilitySeam(), 'gpu_unsupported_platform', config.embedding_mode_key,
         config.embedding_mode_config_file);
       return describe({ foreground: local, background: local });
     }
     const inProcess = new InProcessEmbeddingProvider(config.embedding_device ?? DEFAULT_EMBEDDING_DEVICE, mode, source, anomaly);
-    return { foreground: inProcess, background: inProcess };
+    return describe({ foreground: inProcess, background: inProcess });
+  }
+
+  if (process.platform === 'linux' && mode === 'gpu' && config.embedding_broker_execution_provider === 'webgpu') {
+    const pair = { foreground: new NomicGpuPlatformPlaceholder(), background: new NomicGpuPlatformPlaceholder() };
+    registerSpaceContext([pair.foreground, pair.background], { embeddingMode: mode, realmShared: overrides === undefined,
+      ...(overrides?.modelsRoot === undefined ? {} : { modelsRoot: overrides.modelsRoot }) });
+    return describe(pair);
   }
 
   const result = composeProductionBroker({
@@ -665,7 +689,7 @@ export function createEmbeddingProvider(
           if ('startupDetail' in retried) return { kind: 'retry', detail: retried.startupDetail };
           return { kind: 'conflict' };
         } });
-      return deferred;
+      return describe(deferred);
     }
     if ('conflict' in result) {
       samsDebug.info('embedding', 'local broker composition conflict — realm client retained', {
@@ -688,10 +712,10 @@ export function createEmbeddingProvider(
     embeddingMode: mode, realmShared: overrides === undefined,
     ...(overrides?.modelsRoot === undefined ? {} : { modelsRoot: overrides.modelsRoot }),
   });
-  return {
+  return describe({
     foreground: result.composition.providers.foreground,
     background: result.composition.providers.background,
-  };
+  });
 }
 
 /**

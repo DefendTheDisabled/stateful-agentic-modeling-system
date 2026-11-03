@@ -28,6 +28,9 @@ import { installSpaceBrokerSlot, lookupSpaceBrokerSlot } from './realm-slot.js';
 import { readSpaceRefusal, refusalBinds, spaceModelFiles, watchedFilesFingerprint, type SpaceRefusalRecord } from './space-refusal.js';
 
 export const LLAMA_BINDING = 'llamacpp-cuda/q8_0' as const;
+export function llamaProducingBinding(platform: string = process.platform): 'llamacpp-cuda/q8_0' | 'llamacpp-cuda-linux/q8_0' {
+  return platform === 'linux' ? 'llamacpp-cuda-linux/q8_0' : LLAMA_BINDING;
+}
 
 /**
  * How long an establishing client waits for this realm's supervisor while it answers health `starting`, i.e.
@@ -117,7 +120,8 @@ export function spaceBrokerPrecondition(space: VectorSpace, options: SpaceBroker
 export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptions): SpaceBrokerResult {
   const refused = spaceBrokerPrecondition(space, options);
   if (refused !== null) return { ok: false, reason: refused };
-  const cost = bindingCostFor(LLAMA_BINDING)!;
+  const producingBinding = llamaProducingBinding();
+  const cost = bindingCostFor(producingBinding)!;
   const unitItems = (options.unitItems ?? cost.unitItems) as LlamaUnitItems;
   const profile = buildLlamaComparedCore(unitItems);
   const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
@@ -178,7 +182,7 @@ export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptio
   });
   const composition: BrokerComposition = {
     providers: createBrokerProviders(client, availability, spaceAvailabilityHooks(space.spaceId)),
-    client, runtimeDirectory, binding: LLAMA_BINDING,
+    client, runtimeDirectory, binding: producingBinding,
   };
   if (options.realmShared) {
     installSpaceBrokerSlot(space.spaceId, {
