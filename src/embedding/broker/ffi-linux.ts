@@ -33,6 +33,7 @@ const createNative = () => cc({
     sams_set_no_new_privileges: { args: [], returns: 'int' },
     sams_seccomp_capability: { args: [], returns: 'int' },
     sams_install_worker_filter: { args: [], returns: 'int' },
+    sams_install_worker_freeze_filter: { args: [], returns: 'int' },
   },
 });
 // Keep module evaluation successful after a transient compiler/resource failure.
@@ -63,6 +64,7 @@ export const linuxNative = Object.freeze({
   setNoNewPrivileges: (): number => symbols().sams_set_no_new_privileges(),
   seccompCapability: (): number => symbols().sams_seccomp_capability(),
   installWorkerFilter: (): number => symbols().sams_install_worker_filter(),
+  installWorkerFreezeFilter: (): number => symbols().sams_install_worker_freeze_filter(),
 });
 
 export type LinuxNative = typeof linuxNative;

@@ -38,6 +38,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, rea
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 /* ------------------------------------------------------------------------- */
 /* Environment                                                                */
@@ -679,6 +680,18 @@ export function buildBrokerLaunchSpec(options: BuildLaunchOptions): LaunchSpecRe
       interpreterSource: interpreter.source,
     },
   };
+}
+
+/** CP-stm-121: reuse the executing worker's already-qualified interpreter. No
+ * new interpreter probe/PATH lookup; native exec gets a separate environment. */
+export function buildLlamaShimLaunchSpec(options: {
+  readonly workingDirectory: string; readonly cacheRoot: string; readonly interpreterProof: InterpreterProof;
+  readonly worker: { readonly pid: number; readonly startTicks: string };
+}): LaunchSpecResult {
+  if (process.platform !== 'linux' || process.arch !== 'x64') return { ok: false, reason: 'linux_native_abi_unqualified' };
+  return buildBrokerLaunchSpec({ ...options, interpreterPath: options.interpreterProof.path,
+    scriptPath: fileURLToPath(new URL('./llama-shim.ts', import.meta.url)),
+    scriptArgs: ['--worker-pid', String(options.worker.pid), '--worker-start', options.worker.startTicks] });
 }
 
 /** The runtime-directory subpath used as the fixed safe working directory. */

@@ -137,6 +137,7 @@ const LINUX_NATIVE_SYMBOLS = [
   'sams_parent_pid', 'sams_parent_death_signal', 'sams_arm_parent_death',
   'sams_core_hard_available', 'sams_core_is_one', 'sams_establish_core_one',
   'sams_no_new_privileges', 'sams_set_no_new_privileges', 'sams_seccomp_capability', 'sams_install_worker_filter',
+  'sams_install_worker_freeze_filter',
 ].sort();
 
 /** POSIX-style, package-relative. No absolute path ever reaches an assertion message. */

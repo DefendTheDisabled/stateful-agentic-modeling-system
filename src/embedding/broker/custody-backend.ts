@@ -687,13 +687,17 @@ export interface CustodyBackend {
  * The existing Windows interface above remains its stronger tree contract.
  * Linux covers the exact admitted model owner; a model-free helper is not a tree.
  */
-export interface LinuxCustodyOwnership {
+interface LinuxCustodyOwnershipBase {
   readonly platform: 'linux';
   readonly guarantee: 'exact_admitted_model_owner';
-  readonly guardPolicy: string;
   readonly parentDeathSignal: 9;
   readonly allThreadFilter: 'verified';
 }
+export type LinuxCustodyOwnership = LinuxCustodyOwnershipBase & (
+  | { readonly guardPolicy: 'linux-x64-process-closure-core1/1' }
+  | { readonly guardPolicy: 'linux-x64-llama-worker/1'; readonly workerFilter: 'guard_freeze';
+    readonly serverGuardPolicy: 'linux-x64-llama-server/1'; readonly serverFilter: 'required_before_exec' }
+);
 export interface LinuxWorkerGenerationCustody {
   readonly platform: 'linux';
   readonly worker: ProcessIdentity;
@@ -732,6 +736,7 @@ export function linuxStartupDetail(cause: BrokerStartupDetail['cause'], retryabl
 }
 export interface LinuxCustodyBackend {
   readonly platform: 'linux';
+  readonly kind: 'cpu' | 'llama';
   readonly runtimeDirectory: string;
   readonly realmId: string;
   probeSupport(): Promise<CustodyResult<void>>;
@@ -751,6 +756,9 @@ export interface LinuxCustodyBackend {
   beginWorkerAttempt(actualChild: number, workerGeneration: string): void;
   recordWorkerRefusal(actualChild: number, workerGeneration: string, frame: unknown): void;
   admitWorkerGeneration(actualChild: number, workerGeneration: string, ack: unknown): LinuxWorkerGenerationCustody | null;
+  /** Synchronous independent verification/publication; current is rechecked at
+   * publication. No permission can race a generation's termination fence. */
+  admitServer(actualWorker: number, workerGeneration: string, ack: unknown, current: () => boolean): unknown | null;
   markWorkerServing(workerGeneration: string): boolean;
   readStartupDetail(): BrokerStartupDetail | null;
   retire(): boolean;

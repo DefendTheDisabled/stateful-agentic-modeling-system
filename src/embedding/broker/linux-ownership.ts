@@ -12,7 +12,11 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { linuxNative, type LinuxNative } from './ffi-linux.js';
 
 export const LINUX_GUARD_POLICY = 'linux-x64-process-closure-core1/1' as const;
+export const LINUX_LLAMA_GUARD_POLICY = 'linux-x64-llama-worker/1' as const;
+export const LINUX_SERVER_GUARD_POLICY = 'linux-x64-llama-server/1' as const;
 export const LINUX_OWNERSHIP_SCHEMA = 'sams.broker.linux-ownership/1' as const;
+export const LINUX_LLAMA_OWNERSHIP_SCHEMA = 'sams.broker.linux-ownership/2' as const;
+export type LinuxRealmKind = 'cpu' | 'llama';
 export const LINUX_STARTUP_SCHEMA = 'sams.broker.linux-startup/1' as const;
 export interface LinuxPidNamespace { readonly device: string; readonly inode: string }
 export interface LinuxSocketIdentity { readonly device: string; readonly inode: string }
@@ -23,8 +27,7 @@ export interface LinuxScope {
 }
 export interface LinuxProcessIdentity { readonly pid: number; readonly startTicks: string }
 export interface LinuxWorkerIdentity extends LinuxProcessIdentity { readonly generation: string }
-export interface LinuxOwnership extends LinuxScope {
-  readonly schema: typeof LINUX_OWNERSHIP_SCHEMA;
+interface LinuxOwnershipCore extends LinuxScope {
   readonly platform: 'linux';
   readonly realmId: string;
   readonly supervisor: LinuxProcessIdentity;
@@ -35,9 +38,13 @@ export interface LinuxOwnership extends LinuxScope {
   readonly workerAttempt: LinuxWorkerIdentity | null;
   /** Bound listener's pathname identity, retained after model death/retirement. */
   readonly socketIdentity: LinuxSocketIdentity | null;
-  readonly guardPolicy: typeof LINUX_GUARD_POLICY;
   readonly phase: 'admitting' | 'serving' | 'retired';
 }
+export type LinuxOwnership = LinuxOwnershipCore & (
+  | { readonly schema: typeof LINUX_OWNERSHIP_SCHEMA; readonly guardPolicy: typeof LINUX_GUARD_POLICY; readonly server?: never }
+  | { readonly schema: typeof LINUX_LLAMA_OWNERSHIP_SCHEMA; readonly guardPolicy: typeof LINUX_LLAMA_GUARD_POLICY;
+    readonly server: LinuxProcessIdentity | null }
+);
 export type LinuxGuardStage = 'parent_guard' | 'filter_install' | 'filter_readback';
 export interface LinuxStartup extends LinuxScope {
   readonly schema: typeof LINUX_STARTUP_SCHEMA;
@@ -84,19 +91,21 @@ function parseObject(text: string, cap: number): JsonObject | null {
   if (Buffer.byteLength(text) > cap) return null;
   try { const x: unknown = JSON.parse(text); return object(x) ? x : null; } catch { return null; }
 }
-export function parseLinuxOwnership(text: string): LinuxOwnership | null {
+export function parseLinuxOwnership(text: string, kind: LinuxRealmKind = 'cpu'): LinuxOwnership | null {
   const x = parseObject(text, 4096);
+  const llama = kind === 'llama';
   if (!x || !exactLinuxKeys(x, ['schema', 'platform', 'bootId', 'uid', 'pidNamespace', 'realmId',
-    'supervisor', 'supervisorGeneration', 'endpoint', 'worker', 'workerAttempt', 'socketIdentity', 'guardPolicy', 'phase'])
-    || x.schema !== LINUX_OWNERSHIP_SCHEMA || x.platform !== 'linux' || !validScope(x)
+    'supervisor', 'supervisorGeneration', 'endpoint', 'worker', 'workerAttempt', 'socketIdentity', 'guardPolicy', 'phase', ...(llama ? ['server'] : [])])
+    || x.schema !== (llama ? LINUX_LLAMA_OWNERSHIP_SCHEMA : LINUX_OWNERSHIP_SCHEMA) || x.platform !== 'linux' || !validScope(x)
     || !realm(x.realmId) || !validLinuxIdentity(x.supervisor)
     || !Number.isSafeInteger(x.supervisorGeneration) || (x.supervisorGeneration as number) <= 0
-    || !validEndpoint(x.endpoint) || x.guardPolicy !== LINUX_GUARD_POLICY
+    || !validEndpoint(x.endpoint) || x.guardPolicy !== (llama ? LINUX_LLAMA_GUARD_POLICY : LINUX_GUARD_POLICY)
+    || (llama && !(x.server === null || validLinuxIdentity(x.server)))
     || !(x.worker === null || validLinuxWorkerIdentity(x.worker))
     || !(x.workerAttempt === null || validLinuxWorkerIdentity(x.workerAttempt))
     || !(x.socketIdentity === null || validLinuxNamespace(x.socketIdentity))
     || !['admitting', 'serving', 'retired'].includes(x.phase as string)
-    || (x.phase === 'retired' && (x.worker !== null || x.workerAttempt !== null))
+    || (x.phase === 'retired' && (x.worker !== null || x.workerAttempt !== null || (llama && x.server !== null)))
     || (x.phase === 'serving' && (x.worker === null || x.workerAttempt !== null))) return null;
   return x as unknown as LinuxOwnership;
 }
@@ -394,16 +403,16 @@ export function acquireLinuxLock(runtimeDirectory: string): LinuxLock {
   finally { if (fd >= 0) closeSync(fd); }
 }
 
-export function linuxOwnershipInScope(record: LinuxOwnership, scope: LinuxScope, realmId: string): boolean {
-  return parseLinuxOwnership(JSON.stringify(record)) !== null && sameLinuxScope(record, scope) && record.realmId === realmId;
+export function linuxOwnershipInScope(record: LinuxOwnership, scope: LinuxScope, realmId: string, kind: LinuxRealmKind = 'cpu'): boolean {
+  return parseLinuxOwnership(JSON.stringify(record), kind) !== null && sameLinuxScope(record, scope) && record.realmId === realmId;
 }
 export type LinuxOwnershipRead = { readonly status: 'ok'; readonly record: LinuxOwnership }
   | { readonly status: 'absent' | 'unusable' };
-export function readLinuxOwnership(runtimeDirectory: string, scope: LinuxScope, realmId: string): LinuxOwnershipRead {
+export function readLinuxOwnership(runtimeDirectory: string, scope: LinuxScope, realmId: string, kind: LinuxRealmKind = 'cpu'): LinuxOwnershipRead {
   const path = join(runtimeDirectory, 'linux-ownership');
   try { lstatSync(path); } catch (error) { return { status: absent(error) ? 'absent' : 'unusable' }; }
-  const text = readPrivateLinuxRecord(path, 4096), record = text === null ? null : parseLinuxOwnership(text);
-  return record && linuxOwnershipInScope(record, scope, realmId) ? { status: 'ok', record } : { status: 'unusable' };
+  const text = readPrivateLinuxRecord(path, 4096), record = text === null ? null : parseLinuxOwnership(text, kind);
+  return record && linuxOwnershipInScope(record, scope, realmId, kind) ? { status: 'ok', record } : { status: 'unusable' };
 }
 /** Supplied effective R is consumed, not qualified a second time under private HOME. */
 export function validateEffectiveLinuxRuntime(runtimeDirectory: string): { runtimeDirectory: string; scope: LinuxScope; realmId: string } {
@@ -425,7 +434,9 @@ export function verifyLocalLinuxDirectory(path: string): string {
   return canonical;
 }
 export function linuxRetirementCertificate(record: LinuxOwnership): boolean {
-  return record.phase === 'retired' && record.worker === null;
+  return record.phase === 'retired' && record.worker === null && record.workerAttempt === null
+    && (record.schema === LINUX_OWNERSHIP_SCHEMA || record.server === null)
+    && parseLinuxOwnership(JSON.stringify(record), record.schema === LINUX_LLAMA_OWNERSHIP_SCHEMA ? 'llama' : 'cpu') !== null;
 }
 /** Must run UNDER the election lease after the existing monitor has authorized repair.
  * Kill/verify supervisor first. Only then invoke reread: its sole writer is dead.
@@ -435,11 +446,12 @@ export async function repairLinuxModelOwner(options: {
   readonly expected: LinuxOwnership;
   readonly scope: LinuxScope;
   readonly realmId: string;
+  readonly kind?: LinuxRealmKind;
   readonly reread: () => LinuxOwnership | null;
   readonly timeoutMs?: number;
 }): Promise<{ readonly safe: true; readonly last: LinuxOwnership } | { readonly safe: false }> {
-  const { expected, scope, realmId, reread } = options;
-  if (!linuxOwnershipInScope(expected, scope, realmId)) return { safe: false };
+  const { expected, scope, realmId, reread, kind = 'cpu' } = options;
+  if (!linuxOwnershipInScope(expected, scope, realmId, kind)) return { safe: false };
   try { if (!sameLinuxScope(scope, readLinuxScope())) return { safe: false }; }
   catch { return { safe: false }; }
   if (linuxRetirementCertificate(expected)) return { safe: true, last: expected };
@@ -454,16 +466,19 @@ export async function repairLinuxModelOwner(options: {
   // No earlier snapshot can stand in for this read: inner replacement may have
   // published a different admitted worker while the supervisor was being killed.
   const last = reread();
-  if (!last || !linuxOwnershipInScope(last, scope, realmId)
+  if (!last || !linuxOwnershipInScope(last, scope, realmId, kind)
     || last.supervisorGeneration !== expected.supervisorGeneration || last.endpoint !== expected.endpoint
     || !sameLinuxIdentity(last.supervisor, expected.supervisor)) return { safe: false };
-  if (last.worker === null) return { safe: true, last }; // writer dead, no possible release to an unrecorded child
-  const identity = { pid: last.worker.pid, startTicks: last.worker.startTicks };
-  const worker = LinuxProcessReference.capture(scope, identity);
-  if (worker.status === 'unknown') return { safe: false };
-  if (worker.status === 'dead') return { safe: true, last };
-  try {
-    return await worker.reference.terminate(Math.max(0, end - performance.now()))
-      ? { safe: true, last } : { safe: false };
-  } finally { worker.reference.close(); }
+  // /1's null/dead-worker shortcuts cannot skip /2's independently recorded
+  // server. Parentage is intentionally NOT required after reparenting.
+  for (const identity of [last.worker, ...(kind === 'llama' ? [last.server] : [])]) {
+    if (!identity) continue;
+    const captured = LinuxProcessReference.capture(scope, { pid: identity.pid, startTicks: identity.startTicks });
+    if (captured.status === 'unknown') return { safe: false };
+    if (captured.status === 'live') {
+      try { if (!await captured.reference.terminate(Math.max(0, end - performance.now()))) return { safe: false }; }
+      finally { captured.reference.close(); }
+    }
+  }
+  return { safe: true, last };
 }
