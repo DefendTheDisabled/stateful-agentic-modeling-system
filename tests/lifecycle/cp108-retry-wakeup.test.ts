@@ -3,6 +3,7 @@ import { afterEach, expect, spyOn, test } from 'bun:test';
 import { join } from 'node:path';
 import { mkdirSync } from 'node:fs';
 import { createEmbeddingRecoveryRuntime } from '../../src/lifecycle/embedding-recovery-runtime.js';
+import { FAMILY_BACKOFF_BASE_MS } from '../../src/lifecycle/space-migration.js';
 import { resetEmbeddingHealthForTests } from '../../src/core/embedding-health.js';
 import { resetSpaceHealthForTests, setSpaceUnservable, spaceAvailabilityHooks } from '../../src/embedding/space-health.js';
 import { registerSpaceContext } from '../../src/embedding/space-query.js';
@@ -104,6 +105,48 @@ test('an unchanged overdue deadline wakes once even when a gate cannot admit the
     expect(f.c.timers.size).toBe(0);
     const counts = f.fullCounts(); await f.c.advance(60_000); await f.wait();
     expect(f.fullCounts()).toBe(counts);
+  } finally { f.close(); }
+});
+
+for (const failedAt of ['before-count', 'inside-count'] as const) test(`a due run failing ${failedAt} keeps its deadline armed until a successful count`, async () => {
+  const f = fixture(), query = f.db.query.bind(f.db);
+  let fail = false, throws = 0;
+  f.db.query = ((sql: string) => {
+    if (fail && (failedAt === 'before-count' ? sql === 'SELECT value FROM project_meta WHERE key=?'
+      : sql.includes('SELECT count(*) AS n FROM state_entries s WHERE s.type IN'))) {
+      fail = false; throws++; throw new Error('one unavailable count');
+    }
+    return query(sql);
+  }) as typeof f.db.query;
+  try {
+    f.eight.failAll = 'service'; await f.runtime.resume('startup');
+    f.eight.failAll = null; fail = true;
+    await f.c.advance(30_000); await f.wait();
+    expect(throws).toBe(1); expect(f.hasVector()).toBe(false);
+    expect(f.c.timers.size).toBe(1); // a019c5e4 consumes the deadline before the failed run
+    await f.c.advance(FAMILY_BACKOFF_BASE_MS); await f.wait();
+    expect(f.hasVector()).toBe(true); expect(f.c.timers.size).toBe(0);
+  } finally { f.close(); }
+});
+
+test('repeated pre-count failures keep one future retry, not a zero-delay count loop', async () => {
+  const f = fixture(), query = f.db.query.bind(f.db);
+  let fail = false, throws = 0;
+  f.db.query = ((sql: string) => {
+    if (fail && sql === 'SELECT value FROM project_meta WHERE key=?') { throws++; throw new Error('count still unavailable'); }
+    return query(sql);
+  }) as typeof f.db.query;
+  try {
+    f.eight.failAll = 'service'; await f.runtime.resume('startup');
+    f.eight.failAll = null; fail = true;
+    await f.c.advance(30_000); await f.wait();
+    expect(throws).toBe(1); expect(f.c.timers.size).toBe(1);
+    expect([...f.c.timers.values()][0]!.at).toBe(f.c.now() + FAMILY_BACKOFF_BASE_MS);
+    await f.c.advance(0); await f.wait(); expect(throws).toBe(1);
+    await f.c.advance(FAMILY_BACKOFF_BASE_MS); await f.wait();
+    expect(throws).toBe(2); expect(f.c.timers.size).toBe(1);
+    fail = false; await f.c.advance(FAMILY_BACKOFF_BASE_MS); await f.wait();
+    expect(f.hasVector()).toBe(true); expect(f.c.timers.size).toBe(0);
   } finally { f.close(); }
 });
 

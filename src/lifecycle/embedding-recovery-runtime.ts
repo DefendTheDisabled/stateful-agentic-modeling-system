@@ -20,7 +20,7 @@ import { loadGpuRecoverySnapshot } from '../embedding/broker/failure-record.js';
 import { auditVectorCurrency, runVectorCurrencyJob } from './vector-currency.js';
 import { backfillStateEntryEmbeddings, reconcileStateEntryEmbeddingStatus } from './state-entry-backfill.js';
 import { createEmbeddingDrainResumer, RESUME_NO_PROGRESS_LIMIT, type EmbeddingDrainResult } from './embedding-drains.js';
-import { createFamilyWorkTracker, defaultSpaceProviderResolver, drainSpaceFamilies, maintainedFamilies, nextFamilyRetryAt,
+import { createFamilyWorkTracker, defaultSpaceProviderResolver, drainSpaceFamilies, FAMILY_BACKOFF_BASE_MS, maintainedFamilies, nextFamilyRetryAt,
   type SpaceProviderResolver } from './space-migration.js';
 import { clearRebuiltSpaceFamilies, createSpaceSwitchSupervisor, sweepPieceSets, type SpaceSwitchEnvironment } from './space-switch.js';
 import { spaceFamilySetForTable, VECTOR_CONSUMERS } from '../embedding/space-families.js';
@@ -111,6 +111,8 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
   let timer: ReturnType<typeof setTimeout> | null = null;
   let retryTimer: unknown = null;
   let retryThrough = -1;
+  let retryFiredAt: number | null = null;
+  let retryNotBefore = 0;
   let outageDemand = false;
   let spaceBlocked = false;
   let pump: GpuRecoveryPump | null = null;
@@ -146,10 +148,11 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
   let runTrigger: EmbeddingResumeTrigger = 'startup';
   const familyWork = () => {
     if (!live() || !options.vecAvailable) return 0;
-    counted = true;
-    if (!fullRun && served === requests) { const n = tracker.incremental(); if (n !== null) return n; }
+    if (!fullRun && served === requests) { const n = tracker.incremental(); if (n !== null) { counted = true; return n; } }
     fullRun = true; served = requests;
-    return tracker.full();
+    const n = tracker.full();
+    if (tracker.hasFullCount()) counted = true;
+    return n;
   };
   /** The rows a nudge-triggered pass drains for `consumer` (undefined: a full run sweeps). */
   const familyRows = (consumer: (typeof VECTOR_CONSUMERS)[number], roles: readonly ('active' | 'target' | 'retained')[]) =>
@@ -297,7 +300,8 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
     retryTimer = null;
   }
   /** One deadline for 8B row backoff and an 8B-only outage. No polling or new drain path. A due request that cannot
-   * admit an unchanged old row/deadline is tried once; a later real event or a new backoff deadline can try it again. */
+   * admit an unchanged old row/deadline is counted once; a run that cannot count keeps its deadline, with the existing
+   * 30-second backoff between failed wakes rather than a zero-delay loop. No retry while nothing is due. */
   function refreshRetry(): void {
     cancelRetry();
     if (!live() || running || !provider || !options.vecAvailable) return;
@@ -315,9 +319,9 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
       retryTimer = set(() => {
         retryTimer = null;
         if (!live()) return;
-        retryThrough = retryNow();
+        retryFiredAt = retryNow();
         void runtime.resume('due').catch(logError);
-      }, Math.max(0, at - retryNow()));
+      }, Math.max(0, at - retryNow(), retryNotBefore - retryNow()));
       (retryTimer as { unref?: () => void }).unref?.();
     } catch (error) { logError(error); }
   }
@@ -378,6 +382,12 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
         return emptyResult(!live());
       }).finally(() => {
         if (running === active) running = null;
+        if (retryFiredAt !== null) {
+          if (counted) {
+            retryThrough = Math.max(retryThrough, retryFiredAt);
+            retryFiredAt = null; retryNotBefore = 0;
+          } else retryNotBefore = retryNow() + FAMILY_BACKOFF_BASE_MS;
+        }
         refreshPump();
         refreshRetry();
         // A full request that arrived after this run's last count: run again (only a run that reached its counts, so a

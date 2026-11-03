@@ -278,6 +278,8 @@ export interface FamilyWorkTracker {
   /** Exactly spaceFamilyWork's count, after taking the mark (log position and population signature) it starts from, so a
    * change committed during the count is examined again by the next incremental count. */
   full(): number;
+  /** The last full count completed without a caught error; not a claim that its snapshot is still current. */
+  hasFullCount(): boolean;
   /** The same count over the rows that may have changed since the mark: logged since it, still tracked from an earlier
    * incremental count, or due a retry. null: no mark, or it no longer holds (see the section note); count fully. */
   incremental(): number | null;
@@ -326,6 +328,7 @@ export function createFamilyWorkTracker(db: Database, resolver: SpaceProviderRes
       }
       return total;
     },
+    hasFullCount() { return mark !== null; },
     incremental() {
       if (!mark) return null;
       const now = clock();
