@@ -99,7 +99,9 @@ test('GPU setup action: absolute path and 2.14 harm guard in every form; at rest
     + `find the cause read-only: compare the failure times listed here with the Windows System log, following ${path}, then tell the user `
     + "the likely cause once and have state-manager record the observation. A reboot or driver change is the user's to do. Other agents: "
     + `continue, and note words-only search in your reports. ${guard}`);
-  expect(atRest).not.toContain('sams/docs/gpu-incident-diagnosis.md');
+  // The repo-relative form must not appear. Remove the absolute path first: on Linux, a checkout named `sams` makes the
+  // absolute path itself contain 'sams/docs/…' (Windows paths use backslashes, so this only surfaced on Linux).
+  expect(atRest.replace(path, '')).not.toContain('sams/docs/gpu-incident-diagnosis.md');
   expect(atRest).not.toContain('first search SAMS across all projects');
   // Named (a second model in play): a computer-wide incident, so the instruction is wrapped (P5) and recorded in state-model.
   const alone = gpuStatusSetupAction(gpu, { model: 'nomic' });

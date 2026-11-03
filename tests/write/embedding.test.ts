@@ -11,6 +11,7 @@ import {
   UnavailableEmbeddingProvider,
 } from '../../src/write/embedding.js';
 import { NomicEmbeddingProvider } from '../../src/write/embedding-core.js';
+import { platformDefaultEmbeddingMode } from '../../src/embedding/mode.js';
 import { EMBEDDING_DIMENSIONS } from '../../src/constants.js';
 import type { EmbeddingProvider, EmbeddingUnavailableReason } from '../../src/types.js';
 import { getEmbeddingRealmGuard } from '../../src/write/embedding-process-guard.js';
@@ -331,6 +332,8 @@ describe('createEmbeddingProvider (CP-063 Rev 48 — one pair, and only config s
   test('disabled returns the IN-PROCESS pair — §14.2 rollback', () => {
     const pair = createEmbeddingProvider({
       embedding_device: 'cpu',
+      // The computer's mode, as config resolution always supplies it (embedding/mode.ts).
+      embedding_mode: platformDefaultEmbeddingMode(),
       embedding_broker_enabled: false,
       embedding_broker_execution_provider: 'cpu',
       // Present because the selection type requires it, not because these arms read it: the
@@ -365,6 +368,8 @@ describe('createEmbeddingProvider (CP-063 Rev 48 — one pair, and only config s
     // `tests/integration/embedding-broker-production.test.ts`.
     const pair = createEmbeddingProvider({
       embedding_device: 'cpu',
+      // The computer's mode, as config resolution always supplies it (embedding/mode.ts).
+      embedding_mode: platformDefaultEmbeddingMode(),
       embedding_broker_enabled: true,
       embedding_broker_execution_provider: 'cpu',
       embedding_broker_idle_shutdown_ms: 300_000,
@@ -383,6 +388,8 @@ describe('createEmbeddingProvider (CP-063 Rev 48 — one pair, and only config s
     // thing regardless of its input.
     const disabled = createEmbeddingProvider({
       embedding_device: 'cpu',
+      // The computer's mode, as config resolution always supplies it (embedding/mode.ts).
+      embedding_mode: platformDefaultEmbeddingMode(),
       embedding_broker_enabled: false,
       embedding_broker_execution_provider: 'cpu',
       // Present because the selection type requires it, not because these arms read it: the
@@ -392,6 +399,8 @@ describe('createEmbeddingProvider (CP-063 Rev 48 — one pair, and only config s
     });
     const enabled = createEmbeddingProvider({
       embedding_device: 'cpu',
+      // The computer's mode, as config resolution always supplies it (embedding/mode.ts).
+      embedding_mode: platformDefaultEmbeddingMode(),
       embedding_broker_enabled: true,
       embedding_broker_execution_provider: 'cpu',
       embedding_broker_idle_shutdown_ms: 300_000,

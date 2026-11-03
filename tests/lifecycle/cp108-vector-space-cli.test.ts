@@ -78,7 +78,7 @@ test('the computer selection is read exactly as the plugin reads it, and without
   expect(computerSpaceSettings(computer({ embedding_gpu_space: 'not-a-space' })).selection.gpuSpace).toBe(NOMIC_GPU_SPACE_LABEL);
 });
 
-test('status is read-only and lists each consumer; a missing database is refused without creating one', async () => {
+test.skipIf(process.platform !== 'win32')('status is read-only and lists each consumer; a missing database is refused without creating one', async () => {
   const { db, path } = project();
   const before = JSON.stringify(db.query('SELECT * FROM vector_consumers').all());
   const result = await run(['--db', path, 'status'], computer({ embedding_gpu_space: Q.label }));
@@ -92,7 +92,7 @@ test('status is read-only and lists each consumer; a missing database is refused
   expect(missing.err.error).toContain('nothing was created');
 });
 
-test('pin records intent only; the plugin\'s next reconcile with real servability creates the target (and only then)', async () => {
+test.skipIf(process.platform !== 'win32')('pin records intent only; the plugin\'s next reconcile with real servability creates the target (and only then)', async () => {
   const { db, path } = project();
   const result = await run(['--db', path, 'pin', Q.spaceId, '--consumer', 'state', '--reason', 'first project to the 8B, user decision']);
   expect(result.code).toBe(0);

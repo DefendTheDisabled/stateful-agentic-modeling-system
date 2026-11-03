@@ -244,7 +244,7 @@ describe('CP-stm-094 G-C - restore-backup.ts --federation uses one explicit endp
   }
 
   function script(args: string[]): { code: number | null; out: string; err: string } {
-    const result = Bun.spawnSync([process.execPath, SCRIPT, ...args], { cwd, env: process.env, stdout: 'pipe', stderr: 'pipe' });
+    const result = Bun.spawnSync([process.execPath, SCRIPT, ...args], { cwd, env: buildCurrentIsolatedChildEnvironment(), stdout: 'pipe', stderr: 'pipe' });
     return { code: result.exitCode, out: result.stdout.toString(), err: result.stderr.toString() };
   }
 

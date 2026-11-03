@@ -22,7 +22,7 @@ import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
 const root = createIsolatedTestDir('cp108-setup-refusal');
 let ordinal = 0;
-const directory = (name: string) => { const d = join(root, `${++ordinal}-${name}`); mkdirSync(d, { recursive: true }); return d; };
+const directory = (name: string) => { const d = join(root, `${++ordinal}-${name}`); mkdirSync(d, { recursive: true, mode: 0o700 }); return d; };
 const sleep = (ms = 5) => new Promise<void>(resolve => setTimeout(resolve, ms));
 afterEach(() => { resetSpaceHealthForTests(); __resetEmbeddingBrokerSlotForTests(); });
 
@@ -154,7 +154,7 @@ describe('CP108 2.2.5: the refusal record and its retry rule', () => {
     const tool = () => ({ embeddingMode: 'gpu', modelId: 'n', dimensions: 768 } as unknown as EmbeddingProvider);
     const r = join(directory('realm'), 'R'), t = tool();
     registerSpaceContext([t], { embeddingMode: 'gpu', runtimeRoot: r, realmShared: true });
-    const dir = spaceRuntimeDirectory(r, QWEN3_8B_SPACE); mkdirSync(dir, { recursive: true });
+    const dir = spaceRuntimeDirectory(r, QWEN3_8B_SPACE); mkdirSync(dir, { recursive: true, mode: 0o700 });
     spaceAvailabilityHooks(QWEN3_8B_SPACE.spaceId).enterUnavailable('broker_unavailable', 1, 1);
     // Control first: no record, no CP-106 schedule -> due -> the call is admitted as the attempt.
     const due = providerForSpace(t, QWEN3_8B_SPACE.spaceId);
@@ -176,7 +176,7 @@ async function watchedRoot(name: string) {
   await sleep();
   const t = tool(), options = { embeddingMode: 'gpu' as const, runtimeRoot, modelsRoot, realmShared: true };
   registerSpaceContext([t], options);
-  const dir = spaceRuntimeDirectory(runtimeRoot, QWEN3_8B_SPACE); mkdirSync(dir, { recursive: true });
+  const dir = spaceRuntimeDirectory(runtimeRoot, QWEN3_8B_SPACE); mkdirSync(dir, { recursive: true, mode: 0o700 });
   /** Re-copy a file keeping its old modified time, as Explorer or robocopy /COPY:DAT does. */
   const recopy = (file: string) => { rmSync(file); writeFileSync(file, 'synthetic'); utimesSync(file, old, old); };
   return { t, options, dir, files, recopy };

@@ -30,7 +30,7 @@ import { searchFileProject } from '../../src/files/search.js';
 import { ProvenanceMockEmbeddingProvider as MockEmbeddingProvider } from '../fixtures/cp106-writer-fixture.js';
 import type { EmbeddingProvider } from '../../src/types.js';
 import { createTestDb, cleanupDb } from '../fixtures/test-helpers.js';
-import { createOpenCodeTestDb, seedOpenCodeData, PROJECT_IDS, SESSION_IDS, testOwnership } from '../session/session-test-helpers.js';
+import { createOpenCodeTestDb, seedOpenCodeData, PROJECT_DIRS, PROJECT_IDS, SESSION_IDS, testOwnership } from '../session/session-test-helpers.js';
 
 const VEC_AVAILABLE = (() => {
   const probe = createTestDb();
@@ -76,6 +76,11 @@ function pointOpenCodeProjectAt(sessionDbPath: string, projectPath: string): voi
   }
   const oc = new Database(sessionDbPath);
   oc.prepare('UPDATE project SET worktree = ? WHERE id = ?').run(projectPath.replace(/\\/g, '/'), PROJECT_IDS.MAIN);
+  // The database is shared by every file in this test process. cp106-g1-startup-session-run moves
+  // MAIN's sessions to its own directory; put them back in MAIN's, which testOwnership() certifies
+  // (CP-stm-094 E), so this file does not depend on running first. Linux readdir order runs that
+  // file first; with this line missing, the source run below indexed nothing.
+  oc.prepare('UPDATE session SET directory = ? WHERE project_id = ?').run(PROJECT_DIRS.MAIN, PROJECT_IDS.MAIN);
   oc.close();
 }
 

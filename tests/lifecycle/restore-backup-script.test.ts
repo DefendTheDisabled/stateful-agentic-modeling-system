@@ -27,6 +27,7 @@ import { loadExtensions } from '../../src/core/database.js';
 import {
   integrityOf, makeDamagedDb, makeProbeDb, probeValues, spawnHolder, type Holder,
 } from '../fixtures/restore-test-helpers.js';
+import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 
 const ROOT = resolve(import.meta.dir, '../..');
 const SCRIPT = join(ROOT, 'scripts', 'restore-backup.ts');
@@ -37,7 +38,7 @@ let projectDir: string;
 function run(argv: string[]): { code: number | null; out: string; err: string } {
   const result = Bun.spawnSync([process.execPath, ...argv], {
     cwd: projectDir,
-    env: process.env,
+    env: buildCurrentIsolatedChildEnvironment(),
     stdout: 'pipe',
     stderr: 'pipe',
   });
@@ -382,7 +383,7 @@ describe('CP-stm-092 P1: restore-backup.ts refuses while a window holds the data
     insert.finalize();
     seed.close();
     const killed = Bun.spawn([process.execPath, resolve(ROOT, 'tests', 'fixtures', 'restore-holder.ts'), 'hot-journal', liveDb()], {
-      cwd: projectDir, env: process.env, stdout: 'pipe',
+      cwd: projectDir, env: buildCurrentIsolatedChildEnvironment(), stdout: 'pipe',
     });
     const reader = killed.stdout.getReader();
     let seen = '';
