@@ -4,7 +4,7 @@ description: "Recognize and synthesize state-worthy understanding for persistenc
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Partner-Opus 2026-11-01T20:09-06:00 — CP-stm-119 T3: Maintenance upkeep for directors (read the change lines, answer what state-manager raises, set a hold); Methodology A step 4 is upkeep, not an end-of-session review; earlier history is in Git.
+Edited by: Principal-Opus 2026-11-03T00:20-06:00 — CP-stm-119 T3: Maintenance upkeep for directors (read the change lines, answer what state-manager raises, set a hold); Methodology A step 4 is upkeep, not an end-of-session review. The one-time pass is scoped to splitting standing decisions into per-limit entries; tagging or tidying is an ordinary request. Earlier history is in Git.
 
 ## Purpose
 
@@ -108,7 +108,7 @@ Metadata vocabulary: `epistemic_status` — `asserted` (default), `hypothesis`, 
 
 ### Session-start Model and Project Status
 
-The session-start snapshot activates purpose/fronts/limits/backbone/collaborators and a ranked index. Include affected grounds/IDs in the ordinary request; State-Manager's **Session-start model curation** defines upkeep, included unless narrowed. Each limit is a separate pinned constraint with a subject naming what it limits, never one shared subject. A limit can come from the user's own decision, the user's approval of an agent's proposal, or agents' derivation from work the user directed where the user's intent is clear: bring an agent-derived limit with its grounds and origin rather than leaving it out for want of a direct statement from the user. A one-time pass that brings a project's existing limits into this convention is separately scoped; `/state-migration` holds its method.
+The session-start snapshot activates purpose/fronts/limits/backbone/collaborators and a ranked index. Include affected grounds/IDs in the ordinary request; State-Manager's **Session-start model curation** defines upkeep, included unless narrowed. Each limit is a separate pinned constraint with a subject naming what it limits, never one shared subject. A limit can come from the user's own decision, the user's approval of an agent's proposal, or agents' derivation from work the user directed where the user's intent is clear: bring an agent-derived limit with its grounds and origin rather than leaving it out for want of a direct statement from the user. A one-time pass that splits a project's existing standing decisions into one entry per limit is separately scoped; `/state-migration` holds its method. Tagging, retitling or tidying limits that already have their own entries is an ordinary request.
 
 The status is a directory shown whole in every session start: each open front's position and next step in a sentence or two, citing the entry that holds its detail — why it matters, what controls its next step, dependencies, what is settled or open, and each claim's grounds (verified, inferred or reported, as of when, with material limits) — then the decisions waiting on the user, each with its entry. Send a front's detail for its entry rather than its status line; executor chronology belongs in the supersession reason.
 
