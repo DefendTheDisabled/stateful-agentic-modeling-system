@@ -77,6 +77,15 @@ export function maintainedFamilies(db: Database, consumers: readonly VectorConsu
   return out;
 }
 
+/** Next waiting-row deadline, not a source-population count. The primary key bounds this read to the named tables.
+ * `after` suppresses deadlines already served by this runtime's timed continuation, including gated/orphan rows. */
+export function nextFamilyRetryAt(db: Database, tables: readonly string[], after: number): number | null {
+  if (!tables.length) return null;
+  return db.query<{ at: number | null }, [string, number]>(`SELECT min(retry_after) AS at FROM vector_family_work
+    WHERE vec_table IN (SELECT value FROM json_each(?)) AND state='waiting' AND retry_after > ?`)
+    .get(JSON.stringify(tables), after)?.at ?? null;
+}
+
 const blockedSql = (table: string, row: string) => `EXISTS (SELECT 1 FROM vector_family_work w WHERE w.vec_table='${table}'
   AND w.vec_rowid=${row} AND (w.state='unembeddable' OR (w.state='waiting' AND w.retry_after > $now)
   OR (w.state='claimed' AND w.claimed_at > $expired)))`;
