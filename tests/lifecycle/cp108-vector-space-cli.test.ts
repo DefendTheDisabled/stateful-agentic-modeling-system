@@ -9,6 +9,7 @@ import { openFederation, registerProject } from '../../src/core/federation.js';
 import { resolveConfigDetailed } from '../../src/plugin/config.js';
 import { readVectorConsumer } from '../../src/embedding/space-families.js';
 import { NOMIC_GPU_SPACE_LABEL } from '../../src/embedding/vector-space.js';
+import { defaultEmbeddingSelection } from '../../src/embedding/default-selection.js';
 import { drainSpaceFamilies } from '../../src/lifecycle/space-migration.js';
 import { createSpaceSwitchSupervisor, pinSpace, reconcileVectorConsumers, type SpaceSwitchEnvironment } from '../../src/lifecycle/space-switch.js';
 import {
@@ -75,7 +76,7 @@ test('the computer selection is read exactly as the plugin reads it, and without
       mode: plugin.embedding_mode! });
   }
   expect(computerSpaceSettings(computer({ embedding_gpu_space: Q.label })).selection.gpuSpace).toBe(Q.label);
-  expect(computerSpaceSettings(computer({ embedding_gpu_space: 'not-a-space' })).selection.gpuSpace).toBe(NOMIC_GPU_SPACE_LABEL);
+  expect(computerSpaceSettings(computer({ embedding_gpu_space: 'not-a-space' })).selection.gpuSpace).toBe(defaultEmbeddingSelection(process.platform).gpuSpace);
 });
 
 test.skipIf(process.platform !== 'win32')('status is read-only and lists each consumer; a missing database is refused without creating one', async () => {

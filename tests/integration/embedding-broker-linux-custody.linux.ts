@@ -392,10 +392,20 @@ test('ordinary same-UID proc namespace/limits remain readable after guard; PDEAT
 }, 15000);
 
 test('outside repair verifies supervisor death BEFORE rereading last admitted identity, then proves worker dead', async () => {
-  const directory = ensurePrivateLinuxDirectory(join(root, 'repair'));
+  // Deliberately exceed the Unix endpoint limit with the former fixture path:
+  // the full parent-layout runner is three bytes longer than the src runner.
+  const directory = ensurePrivateLinuxDirectory(join(root, `repair-${'x'.repeat(16)}`));
   const realmId = linuxRealmId(directory), owner = spawn('record-parent', directory, realmId);
   const observed = await firstLine(owner);
-  const initial = parseLinuxOwnership(readPrivateLinuxRecord(join(directory, 'linux-ownership'), 4096)!)!;
+  const raw = readPrivateLinuxRecord(join(directory, 'linux-ownership'), 4096)!;
+  const original = JSON.parse(raw), legacyEndpoint = join(directory, 'socket');
+  expect(Buffer.byteLength(legacyEndpoint)).toBeGreaterThan(107);
+  expect(parseLinuxOwnership(JSON.stringify({ ...original, endpoint: legacyEndpoint }))).toBeNull();
+  expect(Buffer.byteLength(original.endpoint)).toBeLessThanOrEqual(107);
+  const initial = parseLinuxOwnership(raw)!; expect(initial).not.toBeNull();
+  console.log('CP093 repair fixture endpoint boundary', JSON.stringify({ fixture: true,
+    legacyEndpointBytes: Buffer.byteLength(legacyEndpoint), boundedEndpointBytes: Buffer.byteLength(original.endpoint),
+    schema: original.schema, publishedBeforeAck: original.worker.pid === observed.worker.pid }));
   expect(initial.worker?.pid).toBe(observed.worker.pid);
   let reads = 0;
   const outcome = await repairLinuxModelOwner({ expected: initial, scope, realmId, reread() {

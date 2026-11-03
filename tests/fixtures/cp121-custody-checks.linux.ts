@@ -11,6 +11,7 @@ import { encodeLinuxExecBlock, encodeLinuxServerCommit } from '../../src/embeddi
 import { elect, createCustodyElectionLock } from '../../src/embedding/broker/election.js';
 import { initialGenerations, writeGenerations } from '../../src/embedding/broker/failure-record.js';
 import { linuxNative } from '../../src/embedding/broker/ffi-linux.js';
+import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 
 export async function custodyCheck(which: string): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), `cp121-a3-${which}-`));
@@ -24,7 +25,9 @@ export async function custodyCheck(which: string): Promise<void> {
     guardPolicy: 'linux-x64-llama-worker/1', phase: 'admitting', server: null, ...changes } as LinuxOwnership);
   const publish = (r: LinuxOwnership) => writePrivateLinuxRecord(join(dir, 'linux-ownership'), r, 4096);
   const read = () => { const r = custody.readOwnership(); assert.equal(r.status, 'ok'); return r.status === 'ok' ? r.record : null!; };
-  const state = (identity: LinuxProcessIdentity) => { const c = LinuxProcessReference.capture(scope, { pid: identity.pid, startTicks: identity.startTicks });
+  // Assertions must not increment the production-capture observer installed below.
+  const observe = LinuxProcessReference.capture.bind(LinuxProcessReference);
+  const state = (identity: LinuxProcessIdentity) => { const c = observe(scope, { pid: identity.pid, startTicks: identity.startTicks });
     if (c.status === 'live') c.reference.close(); return c.status; };
   async function line(child: ReturnType<typeof Bun.spawn>) {
     const r = (child.stdout as ReadableStream<Uint8Array>).getReader(); let out = '';
@@ -33,7 +36,7 @@ export async function custodyCheck(which: string): Promise<void> {
   }
   function unguarded() {
     const c = Bun.spawn([process.execPath, '--no-env-file', '-e', 'setInterval(()=>{},1000)'],
-      { env: process.env, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' }); children.push(c); return c;
+      { env: buildCurrentIsolatedChildEnvironment(), stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' }); children.push(c); return c;
   }
   async function stop(identity: LinuxProcessIdentity) {
     const c = LinuxProcessReference.capture(scope, { pid: identity.pid, startTicks: identity.startTicks });

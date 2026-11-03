@@ -13,7 +13,7 @@ export async function hostCheck(which: string): Promise<void> {
   const id = 'a'.repeat(32), scope = { bootId: '12345678-1234-1234-1234-123456789abc', uid: 1000,
     pidNamespace: { device: '4', inode: '42' } };
   const worker = { pid: 100, startTicks: '1000' }, server = { pid: 200, startTicks: '1001' };
-  let admit = 0, writes: any[] = [], kills = 0, disposed = 0, published = false;
+  let admit = 0, writes: any[] = [], sendAttempts = 0, kills = 0, disposed = 0, published = false;
   let endDeath!: (v: any) => void, exited!: (v: number) => void;
   const death = new Promise<any>(resolve => { endDeath = resolve; });
   const exit = new Promise<number>(resolve => { exited = resolve; });
@@ -52,12 +52,12 @@ export async function hostCheck(which: string): Promise<void> {
   const incident = { workerGeneration: id, readyAtMs: null, requestsServed: 0, inFlight: null, exitCode: null, retiring: false, stderr: null };
   const child: any = { pid: worker.pid, stdin: { end: () => { exited(0); } }, exited: exit, kill: () => { exited(0); } };
   const g: any = { id, incident, child, custody: generationCustody, requestedBinding: { executionProvider: 'llamacpp-cuda', dtype: 'q8_0' },
-    channel: { send: async (bytes: Uint8Array) => { assert.equal(published, true, 'record_before_go');
+    channel: { send: async (bytes: Uint8Array) => { sendAttempts++; assert.equal(published, true, 'record_before_go');
       const r = new FrameReader('request'); r.push(bytes); writes.push(JSON.parse(r.drain()[0]!.json)); } },
     profile: null, canonicalProfile: null, state: 'starting', dead: false, reaped: false,
     stderr: { settled: async () => ({ bytes: 0, overflow: false }) } };
   host.generationState = g; host.lastIncident = incident;
-  const r = new FrameReader('response'); r.push(encodeResponseFrame(JSON.stringify(guarded))); const frame = r.drain()[0]!;
+  const r = new FrameReader('response'); r.push(encodeResponseFrame(JSON.stringify(guarded))); let frame = r.drain()[0]!;
   if (which === 'unwind') {
     host.generationState = null;
     let output!: ReadableStreamDefaultController<Uint8Array>;
@@ -90,7 +90,10 @@ export async function hostCheck(which: string): Promise<void> {
   if (['dead', 'reaped', 'ready', 'stopped', 'superseded', 'late'].includes(which)) {
     if (which === 'stopped') host.stopped = true;
     else if (which === 'ready') { g.state = 'ready'; g.incident.readyAtMs = Date.now(); }
-    else if (which === 'superseded' || which === 'late') host.generationState = { ...g, id: 'b'.repeat(32) };
+    else if (which === 'superseded') host.generationState = { ...g, id: 'b'.repeat(32) };
+    else if (which === 'late') {
+      r.push(encodeResponseFrame(JSON.stringify({ ...guarded, workerGeneration: 'b'.repeat(32) }))); frame = r.drain()[0]!;
+    }
     else g[which] = true;
   }
   if (which === 'terminate' || which === 'unknown' || which === 'clean-stop') {
@@ -112,6 +115,7 @@ export async function hostCheck(which: string): Promise<void> {
   host.onWorkerFrame(frame, g); await Bun.sleep(1);
   const shouldAdmit = ['control', 'null', 'wrong-go', 'publication-race', 'stop-race'].includes(which);
   assert.equal(admit, shouldAdmit ? 1 : 0, `current_generation_${which}`);
+  assert.equal(sendAttempts, which === 'control' ? 1 : 0, `verified_go_attempt_${which}`);
   assert.equal(writes.length, which === 'control' ? 1 : 0, `verified_go_${which}`);
   if (which === 'control') assert.deepEqual(writes[0], go);
 }

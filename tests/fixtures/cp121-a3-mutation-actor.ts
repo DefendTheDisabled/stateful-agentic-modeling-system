@@ -4,6 +4,11 @@ import assert from 'node:assert/strict';
 const [mutation = 'control', kind = 'host', which = 'control'] = process.argv.slice(2);
 type Change = [string, string, string];
 const changes: Record<string, Change[]> = {
+  host_no_release: [['worker-host.ts', 'void source.channel.send(encodeRequestFrameFor(encodeServerGo(go))).then', 'void Promise.resolve().then']],
+  host_null: [['worker-host.ts', 'permission === null ? null : parseServerGo(JSON.stringify(permission))',
+    "permission === null ? { schema: 'sams.broker.linux-server-release/1', type: 'server_go', workerGeneration: guarded.workerGeneration, bootId: guarded.bootId, uid: guarded.uid, pidNamespace: guarded.pidNamespace, server: guarded.server, worker: guarded.worker } : parseServerGo(JSON.stringify(permission))"]],
+  host_late: [['worker-host.ts', 'guarded.workerGeneration !== source.id', 'false']],
+  host_deathproof: [['worker-host.ts', 'deathVerified = (await generation.custody.terminate(TREE_TERMINATION_EXIT_CODE)).ok;', 'deathVerified = true;']],
   host_dead: [['worker-host.ts', '!generation.reaped && !generation.dead', '!generation.reaped']],
   host_reaped: [['worker-host.ts', '!this.stopped && !generation.reaped && !generation.dead', '!this.stopped && !generation.dead']],
   host_stopped: [['worker-host.ts', '!this.stopped && !generation.reaped && !generation.dead', '!generation.reaped && !generation.dead']],

@@ -9,6 +9,7 @@ import { ensurePrivateLinuxDirectory, LinuxProcessReference, readLinuxScope, rea
 import { LinuxCustody } from '../../src/embedding/broker/adapter-linux.js';
 import { FrameReader, encodeRequestFrame } from '../../src/embedding/broker/framing.js';
 import assert from 'node:assert/strict';
+import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 
 const root = mkdtempSync(join(tmpdir(), 'cp121-shim-'));
 writeFileSync(join(root, 'OWNER.txt'), 'CP121 A model-free generated shim tests; retained by run121 owner\n');
@@ -123,7 +124,7 @@ test('pre-filter helper receives the victim packet but cannot accept its exact p
 });
 test('unarmed opposite control: worker death leaves the same public target alive', async () => {
   const c = Bun.spawn([process.execPath, '--no-env-file', join(import.meta.dir, '../fixtures/embedding-broker/cp121-unarmed-parent.ts')],
-    { stdout: 'pipe', stderr: 'pipe', stdin: 'ignore', env: process.env }); children.add(c);
+    { stdout: 'pipe', stderr: 'pipe', stdin: 'ignore', env: buildCurrentIsolatedChildEnvironment() }); children.add(c);
   const reader = c.stdout.getReader(); let text = '';
   while (!text.includes('\n')) { const part = await reader.read(); if (part.done) throw new Error('unarmed_target_missing'); text += Buffer.from(part.value).toString(); }
   const observed = JSON.parse(text.split('\n')[0]!); expect(observed.pdeath).toBe(0);
