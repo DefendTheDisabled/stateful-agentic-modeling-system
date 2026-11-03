@@ -392,16 +392,23 @@ export async function backfillFileEmbeddings(
   if (serviceFailure && !refused.some(Boolean) && embeddings.every(vector => vector === null)) {
     // Service condition (timeout, unavailable, circuit breaker): CP-106 recovery —
     // reset to 'pending' so next cycle auto-retries.
-    db.transaction(() => {
-      for (const row of claimed) {
-        db.prepare(
-          "UPDATE project_files SET embedding_status = 'pending' WHERE id = ? AND embedding_status = 'in_progress' AND chunk_content = ?"
-        ).run(row.id, row.chunk_content);
-      }
-    })();
-    samsDebug.warn('files', 'Batch embedding failed — rows reset to pending for retry', {
-      count: claimed.length,
-    });
+    try {
+      db.transaction(() => {
+        for (const row of claimed) {
+          db.prepare(
+            "UPDATE project_files SET embedding_status = 'pending' WHERE id = ? AND embedding_status = 'in_progress' AND chunk_content = ?"
+          ).run(row.id, row.chunk_content);
+        }
+      })();
+      samsDebug.warn('files', 'Batch embedding failed — rows reset to pending for retry', {
+        count: claimed.length,
+      });
+    } catch (resetErr) {
+      // The transaction rolled back. Startup's existing in_progress reset recovers these claims.
+      samsDebug.warn('files', 'Batch embedding claim reset failed — deferred to next startup', {
+        error: resetErr instanceof Error ? resetErr.message : String(resetErr),
+      });
+    }
     return 0;
   }
 
