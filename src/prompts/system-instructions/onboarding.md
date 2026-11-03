@@ -12,7 +12,7 @@ Absence of one markdown file does not prove the project is fresh. Inventory ever
 
 ### Federation and opt-out choices
 
-If `federation_root` is not configured, explain cross-project sharing and ask the user to approve the proposed workspace root, choose another root, or set `null` for isolation before writing config. This is a one-time user decision, not an adoption signal.
+During initial `not_started` setup with unconfigured installation settings, use the federation paragraph in SAMS Setup Required. Other lifecycle diagnoses do not reopen installation setup. Federation configuration does not establish project adoption.
 
 Offer opt-out explicitly. With user approval, set project `hook_enabled:false`; explain that config changes require restart verification and do not themselves create markdown authority.
 

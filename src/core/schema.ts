@@ -6,6 +6,7 @@
  */
 
 import { Database } from 'bun:sqlite';
+import { applyFileSearchObservationSchema, fileObservationSlotConflict } from './file-search-observation-schema.js';
 import {
   ENTRY_TYPES,
   type SchemaStatus,
@@ -13,6 +14,20 @@ import {
   type ExecutionBinding,
 } from '../types.js';
 import { samsDebug } from './debug.js';
+import { SEARCH_RANKING_FAMILY } from '../constants.js';
+import { VECTOR_SOURCES, vectorFamilies, vectorFamilySourcesPresent } from '../embedding/vector-family.js';
+import { COVERAGE_LOG_DDL, installCoverageLogTriggers } from '../embedding/vector-coverage.js';
+import {
+  applyFileLayoutSchema, fileLayoutColumnsPresent, missingFileLayoutGuards, fileLayoutSlotConflict,
+  FILE_LAYOUT_MIGRATION_VERSION, FILE_LAYOUT_MIGRATION_NAME,
+} from './file-layout-schema.js';
+import { resetFileSourceReadiness } from '../files/source-state.js';
+import { applyVectorSwitchSchema, vectorSwitchSlotConflict } from './vector-switch-schema.js';
+// CP-stm-108: importing the module registers the compiled per-space families before any trigger definition is read.
+import { createSpaceFamilySet, isLegacyConsumerTable, namedConsumerTables, removeObsoleteSpaceFamilyStatusTriggers,
+  spaceFamilySetForTable } from '../embedding/space-families.js';
+import { FAMILY_REBUILD_SEEN_KEY } from '../embedding/vector-space.js';
+export { VECTOR_SOURCES } from '../embedding/vector-family.js';
 
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
@@ -179,6 +194,157 @@ export const VECTOR_ATTRIBUTION_DDL = `CREATE TABLE IF NOT EXISTS vector_attribu
     CHECK (embedding_path IN ('scalar','batch'))
 ) STRICT, WITHOUT ROWID;`;
 
+/** CP-stm-106 ships after CP-104's slot 17; old provisional-17 labs must not be restamped. */
+export const VECTOR_PROVENANCE_MIGRATION_VERSION = 18;
+export const VECTOR_PROVENANCE_MIGRATION_NAME = 'cp106_vector_provenance';
+export const UNKNOWN_LEGACY_SPACE_ID = 'legacy-unknown@legacy';
+
+/** Required predecessor identities, checked before any destructive index reconstruction. */
+export const VECTOR_PROVENANCE_PREDECESSORS: ReadonlyArray<readonly [number, string]> = Object.freeze([
+  [1, 'initial_schema'], [2, 'cp025_embedding_in_progress_status'],
+  [3, 'project_files_fts_update_content_only'], [4, 'state_entries_embedding_status'],
+  [5, 'state_entries_embedding_status_check'], [6, 'cp042_utility_decay_twu_twem'],
+  [7, 'cp042_audit_modified_at_trigger_columns'], [8, 'cp050_effective_config_snapshot'],
+  [9, 'cp052_fts_update_trigger_column_scope'], [10, 'cp053_rename_executor_director_session'],
+  [11, 'cp068_session_agents_partner_role'], [12, 'cp063_vector_attribution'],
+  [13, 'cp078_injection_log_carriers'], [14, 'cp087_search_observations'],
+  ...(SEARCH_RANKING_FAMILY === 'b2c' ? [[15, 'cp087_search_coverage'] as const] : []),
+  [16, 'cp094_session_index_directories'],
+  [17, 'cp104_history_write_id'],
+] as const);
+
+/** Ordinary tables only: migration and routed writes do not require sqlite-vec or model files. */
+export const VECTOR_PROVENANCE_DDL = `
+CREATE TABLE IF NOT EXISTS vector_spaces (
+  space_id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('produced','legacy-known','legacy-unknown')),
+  label TEXT, model_id TEXT, weights_file TEXT, model_manifest TEXT,
+  tokenizer_manifest TEXT, dimensions INTEGER, text_preparation TEXT,
+  recorded_at TEXT NOT NULL,
+  CHECK (
+    (kind = 'produced' AND label IS NOT NULL AND model_id IS NOT NULL
+      AND weights_file IS NOT NULL AND model_manifest IS NOT NULL
+      AND tokenizer_manifest IS NOT NULL AND dimensions IS NOT NULL
+      AND text_preparation IS NOT NULL)
+    OR
+    (kind = 'legacy-known' AND label IS NOT NULL AND model_id IS NOT NULL
+      AND weights_file IS NOT NULL AND model_manifest IS NULL
+      AND tokenizer_manifest IS NULL AND dimensions IS NOT NULL
+      AND text_preparation IS NOT NULL)
+    OR
+    (kind = 'legacy-unknown' AND space_id = 'legacy-unknown@legacy'
+      AND label IS NULL AND model_id IS NULL AND weights_file IS NULL
+      AND model_manifest IS NULL AND tokenizer_manifest IS NULL
+      AND dimensions IS NULL AND text_preparation IS NULL)
+  )
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS vector_spaces_one_unknown ON vector_spaces(kind)
+  WHERE kind = 'legacy-unknown';
+CREATE TABLE IF NOT EXISTS vector_table_spaces (
+  vec_table TEXT PRIMARY KEY, space_id TEXT REFERENCES vector_spaces(space_id),
+  legacy_label TEXT, declared_at TEXT
+) STRICT;
+CREATE TABLE IF NOT EXISTS vector_legacy_provisional (
+  vec_table TEXT NOT NULL, legacy_space_id TEXT NOT NULL REFERENCES vector_spaces(space_id),
+  label TEXT NOT NULL, basis TEXT NOT NULL, decided_at TEXT NOT NULL,
+  PRIMARY KEY(vec_table,legacy_space_id)
+) STRICT;
+CREATE TABLE IF NOT EXISTS vector_legacy_verdicts (
+  vec_table TEXT NOT NULL, legacy_space_id TEXT NOT NULL REFERENCES vector_spaces(space_id),
+  space_id TEXT NOT NULL REFERENCES vector_spaces(space_id),
+  verdict TEXT NOT NULL CHECK(verdict IN ('admitted','refused')),
+  failing_pid INTEGER, basis TEXT NOT NULL, decided_at TEXT NOT NULL,
+  PRIMARY KEY(vec_table,legacy_space_id,space_id)
+) STRICT;
+CREATE TABLE IF NOT EXISTS vector_provenance (
+  pid INTEGER PRIMARY KEY AUTOINCREMENT, vec_table TEXT NOT NULL,
+  vec_rowid INTEGER NOT NULL, space_id TEXT NOT NULL REFERENCES vector_spaces(space_id),
+  execution_binding TEXT, embedding_path TEXT CHECK(embedding_path IN ('scalar','batch')),
+  input_sha256 TEXT, basis TEXT NOT NULL CHECK(basis IN ('produced','legacy')),
+  CHECK(basis='legacy' OR (space_id IS NOT NULL AND execution_binding IS NOT NULL
+    AND embedding_path IS NOT NULL AND input_sha256 IS NOT NULL)),
+  UNIQUE(vec_table,vec_rowid)
+) STRICT;
+CREATE INDEX IF NOT EXISTS vector_provenance_by_space ON vector_provenance(vec_table,space_id,vec_rowid);
+-- G-PERF: rowids whose coverage inputs changed, written by the vcl_* triggers; the last 65536 entries are retained
+-- (vector-coverage.ts, which also restores the prune trigger).
+${COVERAGE_LOG_DDL}
+`;
+
+export function provenanceTriggerDefinitions(db?: Database): ReadonlyArray<{ name: string; table: string; sourceTable: string; sql: string }> {
+  return vectorFamilies().filter(family => !db || family.id in VECTOR_SOURCES || vectorFamilySourcesPresent(db, family))
+    .flatMap(family => family.invalidation.map(trigger => ({ ...trigger, table: family.id })));
+}
+
+function normalizedTriggerDefinition(sql: string): string {
+  return sql.replace(/\bIF\s+NOT\s+EXISTS\s+/i, '').replace(/;\s*$/, '').replace(/\s+/g, ' ').trim();
+}
+
+/** Missing or changed definitions, not just missing names. No virtual-table access. */
+export function missingProvenanceTriggers(db: Database): ReturnType<typeof provenanceTriggerDefinitions> {
+  const stored = new Map(db.query<{ name: string; sql: string }, []>(
+    "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'vp_%'",
+  ).all().map(row => [row.name, row.sql]));
+  return provenanceTriggerDefinitions(db).filter(trigger =>
+    normalizedTriggerDefinition(stored.get(trigger.name) ?? '') !== normalizedTriggerDefinition(trigger.sql));
+}
+
+/**
+ * Phase-aware after every source rebuild. SQLite permits a trigger naming a missing sidecar,
+ * but the next ordinary write then fails; never install until that sidecar exists.
+ * Returns the affected tables so startup can withhold their meaning arm until currency audit.
+ */
+export function installProvenanceTriggers(db: Database): string[] {
+  const tables = new Set(db.query<{ name: string }, []>(
+    "SELECT name FROM sqlite_master WHERE type = 'table'",
+  ).all().map(row => row.name));
+  if (!tables.has('vector_provenance')) return [];
+  removeObsoleteSpaceFamilyStatusTriggers(db);
+  const changed = new Set<string>();
+  for (const trigger of missingProvenanceTriggers(db)) {
+    if (!tables.has(trigger.sourceTable)) continue;
+    db.exec(`DROP TRIGGER IF EXISTS ${trigger.name}`);
+    db.exec(trigger.sql);
+    changed.add(trigger.table);
+  }
+  // Same rebuild points; not a currency event (vector-coverage.ts uses its reference form while any is missing).
+  installCoverageLogTriggers(db);
+  return [...changed];
+}
+
+export function assertProvenanceTriggers(db: Database): void {
+  const missing = missingProvenanceTriggers(db);
+  if (missing.length) throw new Error(`CP106_PROVENANCE_TRIGGERS: ${missing.map(x => x.name).join(', ')}`);
+}
+
+/** B1 must reject a foreign CP-106 stamp before it rebuilds any derived source table. */
+export function vectorProvenanceSlotConflict(db: Database): string | null {
+  if (!db.query("SELECT 1 FROM sqlite_master WHERE name='schema_migrations' AND type='table'").get()) return null;
+  const stamp = db.query<{ name: string }, [number]>(
+    'SELECT name FROM schema_migrations WHERE version=?',
+  ).get(VECTOR_PROVENANCE_MIGRATION_VERSION);
+  if (stamp && stamp.name !== VECTOR_PROVENANCE_MIGRATION_NAME) {
+    return `CP106_MIGRATION_SLOT_CONFLICT: migration ${VECTOR_PROVENANCE_MIGRATION_VERSION} is '${stamp.name}', not '${VECTOR_PROVENANCE_MIGRATION_NAME}'; use the owning build or a compatible backup; do not edit migration stamps`;
+  }
+  const maximum = db.query<{ version: number | null }, []>('SELECT MAX(version) AS version FROM schema_migrations').get()?.version ?? 0;
+  if (!stamp && maximum >= VECTOR_PROVENANCE_MIGRATION_VERSION) {
+    return `CP106_MIGRATION_STAMP_MISSING: expected ${VECTOR_PROVENANCE_MIGRATION_VERSION} '${VECTOR_PROVENANCE_MIGRATION_NAME}' behind MAX(version)=${maximum}; use the owning build or a compatible backup; do not edit migration stamps`;
+  }
+  // MAX-based runners cannot fill a missing lower stamp. Refuse before B1 rebuilds anything.
+  return vectorProvenancePredecessorConflict(db, maximum);
+}
+
+export function vectorProvenancePredecessorConflict(db: Database, throughVersion = Infinity): string | null {
+  const stamps = new Map(db.query<{ version: number; name: string }, []>(
+    'SELECT version, name FROM schema_migrations',
+  ).all().map(row => [row.version, row.name]));
+  for (const [version, name] of VECTOR_PROVENANCE_PREDECESSORS) {
+    if (version > throughVersion) continue;
+    if (stamps.get(version) !== name) return `CP106_PREDECESSOR_MISSING_OR_FOREIGN: expected ${version} '${name}'; use the owning build or a compatible backup; do not edit migration stamps`;
+  }
+  return null;
+}
+
 /**
  * CP-stm-078 §4.3 — what carried each delivery, and what it delivered.
  *
@@ -234,6 +400,193 @@ export function applyInjectionLogCarrierSchema(db: Database): void {
   }
   for (const ddl of INJECTION_LOG_CARRIER_INDEX_DDL) db.exec(ddl);
 }
+
+/**
+ * CP-stm-104 migration 17 (`cp104_history_write_id`): one nullable `state_history.write_id`, the id of the first row of
+ * the write a row belongs to. Writers stamp it (write/history.ts stampWriteId); rows journaled before it keep NULL; no
+ * backfill. Like applyInjectionLogCarrierSchema, applySchema calls this same function after CORE_DDL, so fresh and
+ * migrated stored DDL are identical. Additive: writes and rewrites no row. Idempotent.
+ */
+export function applyHistoryWriteIdSchema(db: Database): void {
+  const present = db.query<{ name: string }, []>('PRAGMA table_info(state_history)').all().some(c => c.name === 'write_id');
+  if (!present) db.exec('ALTER TABLE state_history ADD COLUMN write_id INTEGER');
+}
+
+// ─── Regenerable index DDL (CP-stm-086 B1) ────────────────────────────────────
+//
+// The session-index and file-index tables are regenerable: a backup copy drops them, and
+// `ensureIndexTables` re-creates them on a restored database from THESE constants. Each is
+// interpolated into CORE_DDL at its original place, so a fresh database is unchanged and the
+// two paths cannot diverge (the reason VECTOR_ATTRIBUTION_DDL is interpolated too).
+
+const PROJECT_FILE_MANIFEST_DDL = `CREATE TABLE IF NOT EXISTS project_file_manifest (
+    id              INTEGER PRIMARY KEY,
+    file_path       TEXT    NOT NULL UNIQUE,
+    file_hash       TEXT    NOT NULL,
+    file_mtime      REAL    NOT NULL,
+    file_size       INTEGER NOT NULL,
+    parser_type     TEXT    NOT NULL DEFAULT 'plaintext'
+                    CHECK(parser_type IN ('markdown', 'typescript', 'python', 'plaintext')),
+    file_category   TEXT    NOT NULL DEFAULT 'project_file'
+                    CHECK(file_category IN ('project_file', 'todo_registry', 'roadmap', 'spec', 'config')),
+    write_authority TEXT    NOT NULL DEFAULT 'project'
+                    CHECK(write_authority IN ('user_authored', 'project', 'sams_export')),
+    index_status    TEXT    NOT NULL DEFAULT 'pending'
+                    CHECK(index_status IN ('pending', 'indexed', 'dirty', 'error')),
+    chunk_count     INTEGER NOT NULL DEFAULT 0,
+    last_indexed_at TEXT,
+    error_message   TEXT
+) STRICT;`;
+
+const PROJECT_FILES_DDL = `CREATE TABLE IF NOT EXISTS project_files (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id         INTEGER NOT NULL REFERENCES project_file_manifest(id) ON DELETE CASCADE,
+    section_key     TEXT    NOT NULL,
+    section_hash    TEXT    NOT NULL,
+    chunk_index     INTEGER NOT NULL,
+    chunk_content   TEXT    NOT NULL,
+    line_start      INTEGER,
+    line_end        INTEGER,
+    section_heading TEXT,
+    embedding_status TEXT   NOT NULL DEFAULT 'pending'
+                    CHECK(embedding_status IN ('pending', 'in_progress', 'complete', 'failed')),
+    last_indexed_at TEXT    NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(file_id, section_key, chunk_index)
+) STRICT;`;
+
+const PROJECT_FILES_FTS_DDL = `CREATE VIRTUAL TABLE IF NOT EXISTS project_files_fts USING fts5(
+    chunk_content, section_heading,
+    content='project_files', content_rowid='id',
+    tokenize='porter ascii'
+);`;
+
+const PROJECT_FILES_FTS_TRIGGERS_DDL = `CREATE TRIGGER IF NOT EXISTS project_files_fts_insert AFTER INSERT ON project_files BEGIN
+    INSERT INTO project_files_fts(rowid, chunk_content, section_heading)
+    VALUES (new.id, new.chunk_content, new.section_heading);
+END;
+
+CREATE TRIGGER IF NOT EXISTS project_files_fts_delete AFTER DELETE ON project_files BEGIN
+    INSERT INTO project_files_fts(project_files_fts, rowid, chunk_content, section_heading)
+    VALUES ('delete', old.id, old.chunk_content, old.section_heading);
+END;
+
+DROP TRIGGER IF EXISTS project_files_fts_update;
+
+CREATE TRIGGER project_files_fts_update AFTER UPDATE OF chunk_content, section_heading ON project_files BEGIN
+    INSERT INTO project_files_fts(project_files_fts, rowid, chunk_content, section_heading)
+    VALUES ('delete', old.id, old.chunk_content, old.section_heading);
+    INSERT INTO project_files_fts(rowid, chunk_content, section_heading)
+    VALUES (new.id, new.chunk_content, new.section_heading);
+END;`;
+
+const PROJECT_FILES_INDEX_DDL = `CREATE INDEX IF NOT EXISTS idx_files_file_id ON project_files(file_id);
+CREATE INDEX IF NOT EXISTS idx_files_section ON project_files(file_id, section_key);
+CREATE INDEX IF NOT EXISTS idx_manifest_status ON project_file_manifest(index_status)
+    WHERE index_status IN ('pending', 'error');
+CREATE INDEX IF NOT EXISTS idx_manifest_category ON project_file_manifest(file_category);
+CREATE INDEX IF NOT EXISTS idx_files_embedding_status ON project_files(embedding_status)
+    WHERE embedding_status = 'pending';`;
+
+const SESSION_MESSAGE_EMBEDDINGS_DDL = `CREATE TABLE IF NOT EXISTS session_message_embeddings (
+    id              INTEGER PRIMARY KEY,
+    session_id      TEXT    NOT NULL,
+    message_index   INTEGER NOT NULL,
+    chunk_index     INTEGER NOT NULL DEFAULT 0,
+    role            TEXT    NOT NULL CHECK (role IN ('user', 'assistant')),
+    content_hash    TEXT    NOT NULL,
+    content_preview TEXT,
+    embedding_status TEXT   NOT NULL DEFAULT 'pending'
+                           CHECK (embedding_status IN ('pending', 'in_progress', 'complete', 'failed', 'skipped')),
+    created_at      TEXT    NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(session_id, message_index, chunk_index)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_session_msg_embed_status ON session_message_embeddings(embedding_status)
+    WHERE embedding_status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_session_msg_session ON session_message_embeddings(session_id);`;
+
+/**
+ * CP-stm-094 E2: one row per indexed session. A nonnull `directory_key` is this database's
+ * admitted-own certificate (and its provenance); a row with null key is classified but withheld;
+ * no row means awaiting classification. `source_key` names the session store whose text the
+ * index holds (null only for an unresolved legacy source). UNIQUE data: backups keep it, and
+ * B1's index re-creation leaves it in place. Shared by CORE_DDL (fresh) and migration 16.
+ */
+export const SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION = 16;
+export const SESSION_INDEX_DIRECTORIES_MIGRATION_NAME = 'cp094_session_index_directories';
+
+/**
+ * CP-stm-104: per-write identity in the change history. The number follows ship order (Principal's registry ruling,
+ * ISC 6169): 17 ships with CP-104 in the coming deployment; CP-093 C1 moves to 18 at its later build. Change only by a
+ * new registry ruling; the composer re-checks ascending order with no gaps at every composition.
+ */
+export const CP104_HISTORY_WRITE_ID_MIGRATION_VERSION = 17;
+export const CP104_HISTORY_WRITE_ID_MIGRATION_NAME = 'cp104_history_write_id';
+
+/**
+ * Whether this database ran CP-stm-094 E's catalog migration, by version AND name: `applied`
+ * (stamped 16 as `cp094_session_index_directories`), `absent` (no stamp 16), or `foreign` (16
+ * stamped by another migration - not E, whatever the max version says). Read-only; a database
+ * without `schema_migrations` is `absent`.
+ */
+export function sessionScopeMigrationStamp(db: Database): 'applied' | 'absent' | 'foreign' {
+  const stamp = sessionScopeSlotStamp(db);
+  if (!stamp) return 'absent';
+  return stamp.name === SESSION_INDEX_DIRECTORIES_MIGRATION_NAME ? 'applied' : 'foreign';
+}
+
+/** The `schema_migrations` row at version 16 (name and applied time), or null. Read-only. */
+export function sessionScopeSlotStamp(db: Database): { name: string; applied_at: string | null } | null {
+  return migrationSlotStamp(db, SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION);
+}
+
+/** The stamp row of one migration version, or null (no stamp, or no schema_migrations table yet). */
+export function migrationSlotStamp(db: Database, version: number): { name: string; applied_at: string | null } | null {
+  const statement = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'");
+  let hasTable: boolean;
+  try { hasTable = statement.get() !== null; } finally { statement.finalize(); }
+  if (!hasTable) return null;
+  const stamp = db.prepare('SELECT name, applied_at FROM schema_migrations WHERE version = ?');
+  try {
+    return (stamp.get(version) as { name: string; applied_at: string | null } | null) ?? null;
+  } finally { stamp.finalize(); }
+}
+
+/**
+ * The refusal for a version-16 stamp another migration made (CP-stm-094 audit M-E5/S-E3): what
+ * happened, how to identify the owner, and the safe ways out - never editing the stamp.
+ */
+export function sessionScopeSlotConflictMessage(stamp: { name: string; applied_at: string | null }): string {
+  return migrationSlotConflictMessage(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION, SESSION_INDEX_DIRECTORIES_MIGRATION_NAME, stamp);
+}
+
+/** The refusal for a numbered slot stamped by another migration (state-model:1460); version 16's text, any slot. */
+export function migrationSlotConflictMessage(version: number, definedName: string, stamp: { name: string; applied_at: string | null }): string {
+  return `MIGRATION_SLOT_CONFLICT: schema version ${version} of this project database is `
+    + `stamped '${stamp.name}' (applied ${stamp.applied_at ?? 'at an unrecorded time'} UTC), but this build defines that version `
+    + `as '${definedName}'. Nothing was changed. The stamp's name identifies the build that `
+    + `owns the slot: its prefix names the change proposal (for example 'cp093_...' is CP-stm-093), and that build's `
+    + `src/core/migrations.ts lists the name. Safe ways out: open this project with that build; or close every window `
+    + `of the project and restore its database from a backup taken before that build first opened it (the backup `
+    + `date must be before the applied time above; see /sams-backup-restore). Do not rename or delete schema_migrations `
+    + `rows: the stamp records changes the other build made, and editing it hides them. If neither way out is `
+    + `available, stop and ask the project's lead.`;
+}
+
+export const SESSION_INDEX_DIRECTORIES_DDL = `CREATE TABLE IF NOT EXISTS session_index_directories (
+    session_id TEXT PRIMARY KEY,
+    directory_key TEXT,
+    source_key TEXT,
+    CHECK (directory_key IS NULL OR source_key IS NOT NULL)
+) STRICT;`;
+
+const SESSION_CONTENT_FTS_DDL = `CREATE VIRTUAL TABLE IF NOT EXISTS session_content_fts USING fts5(
+    session_id UNINDEXED,
+    message_id UNINDEXED,
+    chunk_index UNINDEXED,
+    content,
+    tokenize='porter unicode61'
+);`;
 
 const CORE_DDL = `
 -- Project metadata (runtime STATE only — CP-050: holds NO authoritative config)
@@ -523,41 +876,10 @@ CREATE TABLE IF NOT EXISTS validation_findings (
 ) STRICT;
 
 -- Project file manifest (§3.22) — one row per tracked file
-CREATE TABLE IF NOT EXISTS project_file_manifest (
-    id              INTEGER PRIMARY KEY,
-    file_path       TEXT    NOT NULL UNIQUE,
-    file_hash       TEXT    NOT NULL,
-    file_mtime      REAL    NOT NULL,
-    file_size       INTEGER NOT NULL,
-    parser_type     TEXT    NOT NULL DEFAULT 'plaintext'
-                    CHECK(parser_type IN ('markdown', 'typescript', 'python', 'plaintext')),
-    file_category   TEXT    NOT NULL DEFAULT 'project_file'
-                    CHECK(file_category IN ('project_file', 'todo_registry', 'roadmap', 'spec', 'config')),
-    write_authority TEXT    NOT NULL DEFAULT 'project'
-                    CHECK(write_authority IN ('user_authored', 'project', 'sams_export')),
-    index_status    TEXT    NOT NULL DEFAULT 'pending'
-                    CHECK(index_status IN ('pending', 'indexed', 'dirty', 'error')),
-    chunk_count     INTEGER NOT NULL DEFAULT 0,
-    last_indexed_at TEXT,
-    error_message   TEXT
-) STRICT;
+${PROJECT_FILE_MANIFEST_DDL}
 
 -- Project file chunks (§3.22) — section-aware chunks with manifest FK
-CREATE TABLE IF NOT EXISTS project_files (
-    id              INTEGER PRIMARY KEY,
-    file_id         INTEGER NOT NULL REFERENCES project_file_manifest(id) ON DELETE CASCADE,
-    section_key     TEXT    NOT NULL,
-    section_hash    TEXT    NOT NULL,
-    chunk_index     INTEGER NOT NULL,
-    chunk_content   TEXT    NOT NULL,
-    line_start      INTEGER,
-    line_end        INTEGER,
-    section_heading TEXT,
-    embedding_status TEXT   NOT NULL DEFAULT 'pending'
-                    CHECK(embedding_status IN ('pending', 'in_progress', 'complete', 'failed')),
-    last_indexed_at TEXT    NOT NULL DEFAULT (datetime('now')),
-    UNIQUE(file_id, section_key, chunk_index)
-) STRICT;
+${PROJECT_FILES_DDL}
 
 -- Schema migrations
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -572,6 +894,9 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 -- migrated one cannot diverge. Interpolated, not duplicated, for exactly that reason.
 ${VECTOR_ATTRIBUTION_DDL}
 
+-- CP-stm-106: same-space, current-input eligibility sidecars (ordinary tables).
+${VECTOR_PROVENANCE_DDL}
+
 -- FTS5 virtual tables
 CREATE VIRTUAL TABLE IF NOT EXISTS state_entries_fts USING fts5(
     title, content, section, tags, triggers,
@@ -579,11 +904,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS state_entries_fts USING fts5(
     tokenize='porter ascii'
 );
 
-CREATE VIRTUAL TABLE IF NOT EXISTS project_files_fts USING fts5(
-    chunk_content, section_heading,
-    content='project_files', content_rowid='id',
-    tokenize='porter ascii'
-);
+${PROJECT_FILES_FTS_DDL}
 
 -- FTS5 vocabulary table for TF-IDF tag auto-generation (§4.1 step 5)
 CREATE VIRTUAL TABLE IF NOT EXISTS state_entries_fts_vocab USING fts5vocab(state_entries_fts, col);
@@ -608,24 +929,7 @@ AFTER UPDATE OF title, content, section, tags, triggers ON state_entries BEGIN
 END;
 
 -- FTS5 sync triggers (project_files — §3.22)
-CREATE TRIGGER IF NOT EXISTS project_files_fts_insert AFTER INSERT ON project_files BEGIN
-    INSERT INTO project_files_fts(rowid, chunk_content, section_heading)
-    VALUES (new.id, new.chunk_content, new.section_heading);
-END;
-
-CREATE TRIGGER IF NOT EXISTS project_files_fts_delete AFTER DELETE ON project_files BEGIN
-    INSERT INTO project_files_fts(project_files_fts, rowid, chunk_content, section_heading)
-    VALUES ('delete', old.id, old.chunk_content, old.section_heading);
-END;
-
-DROP TRIGGER IF EXISTS project_files_fts_update;
-
-CREATE TRIGGER project_files_fts_update AFTER UPDATE OF chunk_content, section_heading ON project_files BEGIN
-    INSERT INTO project_files_fts(project_files_fts, rowid, chunk_content, section_heading)
-    VALUES ('delete', old.id, old.chunk_content, old.section_heading);
-    INSERT INTO project_files_fts(rowid, chunk_content, section_heading)
-    VALUES (new.id, new.chunk_content, new.section_heading);
-END;
+${PROJECT_FILES_FTS_TRIGGERS_DDL}
 
 -- Auto-update modified_at (column-specific — CP-042 Change 5, audit fix)
 -- Substantive columns (bump modified_at): content, metadata, lifecycle, classification
@@ -677,13 +981,7 @@ CREATE INDEX IF NOT EXISTS idx_entries_content_hash ON state_entries(content_has
 CREATE INDEX IF NOT EXISTS idx_coactivation_a ON coactivation_pairs(a_entry_id);
 CREATE INDEX IF NOT EXISTS idx_coactivation_b ON coactivation_pairs(b_entry_id);
 CREATE INDEX IF NOT EXISTS idx_transitions_from ON transition_counts(from_entry_id);
-CREATE INDEX IF NOT EXISTS idx_files_file_id ON project_files(file_id);
-CREATE INDEX IF NOT EXISTS idx_files_section ON project_files(file_id, section_key);
-CREATE INDEX IF NOT EXISTS idx_manifest_status ON project_file_manifest(index_status)
-    WHERE index_status IN ('pending', 'error');
-CREATE INDEX IF NOT EXISTS idx_manifest_category ON project_file_manifest(file_category);
-CREATE INDEX IF NOT EXISTS idx_files_embedding_status ON project_files(embedding_status)
-    WHERE embedding_status = 'pending';
+${PROJECT_FILES_INDEX_DDL}
 CREATE INDEX IF NOT EXISTS idx_entries_subject ON state_entries(subject_type, subject_id) WHERE subject_type IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_entries_subject_current ON state_entries(subject_type, subject_id, type) WHERE subject_type IS NOT NULL AND invalid_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_entries_embedding_status ON state_entries(embedding_status)
@@ -780,23 +1078,7 @@ CREATE INDEX IF NOT EXISTS idx_tool_write_log_table ON tool_write_log(target_tab
 -- Session message data (for session hybrid search, §3.21)
 -- All messages chunked at SESSION_EMBED_CHUNK_SIZE for retrieval optimization; each chunk is a separate row.
 -- Serves as the metadata/join table for both vec_session_messages (vec0) and session_content_fts (FTS5).
-CREATE TABLE IF NOT EXISTS session_message_embeddings (
-    id              INTEGER PRIMARY KEY,
-    session_id      TEXT    NOT NULL,
-    message_index   INTEGER NOT NULL,
-    chunk_index     INTEGER NOT NULL DEFAULT 0,
-    role            TEXT    NOT NULL CHECK (role IN ('user', 'assistant')),
-    content_hash    TEXT    NOT NULL,
-    content_preview TEXT,
-    embedding_status TEXT   NOT NULL DEFAULT 'pending'
-                           CHECK (embedding_status IN ('pending', 'in_progress', 'complete', 'failed', 'skipped')),
-    created_at      TEXT    NOT NULL DEFAULT (datetime('now')),
-    UNIQUE(session_id, message_index, chunk_index)
-) STRICT;
-
-CREATE INDEX IF NOT EXISTS idx_session_msg_embed_status ON session_message_embeddings(embedding_status)
-    WHERE embedding_status = 'pending';
-CREATE INDEX IF NOT EXISTS idx_session_msg_session ON session_message_embeddings(session_id);
+${SESSION_MESSAGE_EMBEDDINGS_DDL}
 
 -- Session content FTS5 for keyword search (§5.8)
 -- ⚠ FTS5 is built into SQLite — does NOT require sqlite-vec extension.
@@ -804,13 +1086,10 @@ CREATE INDEX IF NOT EXISTS idx_session_msg_session ON session_message_embeddings
 -- Populated by session indexing pipeline alongside vec_session_messages.
 -- session_id, message_id, chunk_index are UNINDEXED (stored for joining, not searchable).
 -- Only content is FTS-indexed. Rowids correspond to session_message_embeddings.id.
-CREATE VIRTUAL TABLE IF NOT EXISTS session_content_fts USING fts5(
-    session_id UNINDEXED,
-    message_id UNINDEXED,
-    chunk_index UNINDEXED,
-    content,
-    tokenize='porter unicode61'
-);
+${SESSION_CONTENT_FTS_DDL}
+
+-- CP-stm-094 E2: admitted-own certificates and producing sources of indexed sessions (unique data).
+${SESSION_INDEX_DIRECTORIES_DDL}
 `;
 
 /**
@@ -821,6 +1100,36 @@ export function applySchema(db: Database): void {
   db.exec(CORE_DDL);
   // CP-stm-078: the same function migration 13 calls, so fresh and migrated DDL are identical.
   applyInjectionLogCarrierSchema(db);
+  // CP-stm-104: the same function migration 17 calls.
+  applyHistoryWriteIdSchema(db);
+  // CP111: same additive source columns/guards as migration 19; no source reads or model work.
+  applyFileLayoutSchema(db);
+  applyFileSearchObservationSchema(db);
+  // CP-stm-108: the same function migration 21 calls (seeded on the legacy tables, no pin).
+  applyVectorSwitchSchema(db);
+}
+
+/** CP111: one file-keyword trigger body on fresh, migrated and reconstructed sources. */
+export function installFileKeywordTriggers(db: Database): void {
+  db.exec(PROJECT_FILES_FTS_TRIGGERS_DDL);
+}
+
+/** The session index's vector table (vec0; rowids match `session_message_embeddings.id`). */
+const VEC_SESSION_MESSAGES_DDL = `CREATE VIRTUAL TABLE IF NOT EXISTS vec_session_messages USING vec0(
+          content_embedding float[768]
+      );`;
+/** The file index's vector table (vec0; rowids match `project_files.id`). */
+const VEC_PROJECT_FILES_DDL = `CREATE VIRTUAL TABLE IF NOT EXISTS vec_project_files USING vec0(
+          chunk_embedding float[768]
+      );`;
+
+/** CP-stm-108: re-create one of nomic's legacy vector tables, empty (a nomic target re-made after its purge). Needs
+ * sqlite-vec on the connection; the caller owns the transaction. */
+export function createLegacyVecTable(db: Database, table: 'vec_state_entries' | 'vec_project_files' | 'vec_session_messages'): void {
+  db.exec(table === 'vec_project_files' ? VEC_PROJECT_FILES_DDL : table === 'vec_session_messages' ? VEC_SESSION_MESSAGES_DDL
+    : `CREATE VIRTUAL TABLE IF NOT EXISTS vec_state_entries USING vec0(
+          content_embedding float[768]
+      );`);
 }
 
 /**
@@ -829,28 +1138,335 @@ export function applySchema(db: Database): void {
  */
 export function applyVecSchema(db: Database): void {
   try {
+    removeObsoleteSpaceFamilyStatusTriggers(db);
+    // CP-stm-108: consumer-aware. Before migration 21 (no vector_consumers) every legacy table is created as before.
+    // After it, a legacy table is created only while a consumer names it, so a purged nomic family is not re-created,
+    // and a named per-space family missing here is re-created at its own width (empty, with its triggers).
+    const named = namedConsumerTables(db);
+    const legacy = (table: string) => named === null || named.has(table);
     db.exec(`
-      CREATE VIRTUAL TABLE IF NOT EXISTS vec_state_entries USING vec0(
+      ${legacy('vec_state_entries') ? `CREATE VIRTUAL TABLE IF NOT EXISTS vec_state_entries USING vec0(
           content_embedding float[768]
-      );
+      );` : ''}
 
       CREATE VIRTUAL TABLE IF NOT EXISTS vec_state_nodes USING vec0(
           content_embedding float[768]
       );
 
-      CREATE VIRTUAL TABLE IF NOT EXISTS vec_project_files USING vec0(
-          chunk_embedding float[768]
-      );
+      ${legacy('vec_project_files') ? VEC_PROJECT_FILES_DDL : ''}
 
-      CREATE VIRTUAL TABLE IF NOT EXISTS vec_session_messages USING vec0(
-          content_embedding float[768]
-      );
+      ${legacy('vec_session_messages') ? VEC_SESSION_MESSAGES_DDL : ''}
     `);
+    const missing = [...(named ?? [])].filter(table => !isLegacyConsumerTable(table))
+      .map(table => spaceFamilySetForTable(table)).filter(set => set !== null)
+      .filter(set => !db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(set.lead));
+    // An active family re-created empty (a restore) is catching up: searches disclose the refill (§2.5.5).
+    if (missing.length) db.transaction(() => {
+      for (const set of missing) {
+        createSpaceFamilySet(db, set);
+        db.query(`UPDATE vector_consumers SET catching_up_since=COALESCE(catching_up_since, datetime('now'))
+          WHERE active_table=?`).run(set.lead);
+      }
+    })();
   } catch (err) {
     samsDebug.warn('schema', 'vec0 DDL failed — vector search unavailable', {
       error: err instanceof Error ? err.message : String(err),
     });
     throw err;
+  }
+}
+
+// ─── Regenerable index tables after a restore (CP-stm-086 B1) ─────────────
+
+/** The session index: metadata rows and their keyword rows, joined by rowid. */
+export const SESSION_INDEX_TABLES = Object.freeze(['session_message_embeddings', 'session_content_fts'] as const);
+/** The file index: manifest, chunks and the chunks' external-content keyword table. */
+export const FILE_INDEX_TABLES = Object.freeze(['project_file_manifest', 'project_files', 'project_files_fts'] as const);
+
+/**
+ * `project_meta` keys that describe the session index's rows: the batch cursor and its tie-break
+ * companion, the retired reconciliation cursor, and the background runs' summaries. They are
+ * deleted when the session index is re-created, so the batch catch-up starts again from 0.
+ * Literal here (core does not import session/); a test pins them to the session modules' keys.
+ */
+export const SESSION_INDEX_PROGRESS_KEYS = Object.freeze([
+  'session_embedding_cursor',
+  'session_embedding_cursor_id',
+  'session_reconciliation_cursor',
+  'session_index_last_run',
+  'session_index_last_full_run',
+] as const);
+
+/**
+ * JSON `{at, created, deferred, dropped, vector_tables_recreated, session_index_reset}` of the last
+ * re-creation (or deferral); read by sams_status. An event record, not proof the rebuild finished.
+ */
+export const INDEX_TABLES_RECREATED_KEY = 'index_tables_recreated';
+
+/**
+ * Migration 2's key form, which every live database has (`migrations.ts`): a deleted row's id is
+ * never reused. The re-created metadata tables take it rather than CORE_DDL's plain key.
+ */
+function withAutoincrementKey(ddl: string, table: string): string {
+  if (ddl.includes('id              INTEGER PRIMARY KEY AUTOINCREMENT,')) return ddl;
+  const plain = 'id              INTEGER PRIMARY KEY,';
+  if (!ddl.includes(plain)) throw new Error(`CP-stm-086 B1: the ${table} DDL lost its plain key line`);
+  return ddl.replace(plain, 'id              INTEGER PRIMARY KEY AUTOINCREMENT,');
+}
+
+interface IndexUnit {
+  name: 'session' | 'file';
+  tables: readonly string[];
+  /** Present members are dropped in this order before the unit is re-created. */
+  dropOrder: readonly string[];
+  vecTable: string;
+  vecDdl: string;
+  /** Tables, FTS triggers and indexes, from the same constants CORE_DDL interpolates. */
+  ddl: string;
+}
+
+const INDEX_UNITS: readonly IndexUnit[] = [
+  {
+    name: 'session',
+    tables: SESSION_INDEX_TABLES,
+    dropOrder: ['session_content_fts', 'session_message_embeddings'],
+    vecTable: 'vec_session_messages',
+    vecDdl: VEC_SESSION_MESSAGES_DDL,
+    ddl: [withAutoincrementKey(SESSION_MESSAGE_EMBEDDINGS_DDL, 'session_message_embeddings'), SESSION_CONTENT_FTS_DDL].join('\n'),
+  },
+  {
+    name: 'file',
+    tables: FILE_INDEX_TABLES,
+    dropOrder: ['project_files_fts', 'project_files', 'project_file_manifest'],
+    vecTable: 'vec_project_files',
+    vecDdl: VEC_PROJECT_FILES_DDL,
+    ddl: [
+      PROJECT_FILE_MANIFEST_DDL, withAutoincrementKey(PROJECT_FILES_DDL, 'project_files'), PROJECT_FILES_FTS_DDL,
+      PROJECT_FILES_FTS_TRIGGERS_DDL, PROJECT_FILES_INDEX_DDL,
+    ].join('\n'),
+  },
+];
+
+export interface EnsureIndexTablesOptions {
+  /** sqlite-vec is loaded on this connection: a retained vector table can be dropped and re-created. */
+  vecLoaded?: boolean;
+  now?: () => Date;
+  /** Test seam: runs after the read-only check found a gap and before the write lock is taken. */
+  beforeLock?: () => void;
+}
+
+export interface EnsureIndexTablesResult {
+  /**
+   * `present`: nothing missing, no write taken. `fresh`: no `schema_migrations` yet; migration 1
+   * creates everything. `recreated`: at least one index was rebuilt. `deferred`: an index is
+   * missing but its retained vector table needs sqlite-vec, absent here; nothing was created.
+   * `raced`: missing at the check, present under the lock (another window rebuilt it).
+   * `failed`: the transaction failed (e.g. the write lock stayed busy); nothing changed.
+   * `refused`: version 16 is stamped by another migration (CP-stm-094 audit M-E5); nothing was
+   * dropped, deleted or reset, and the migration runner refuses the same slot.
+   */
+  outcome: 'present' | 'fresh' | 'recreated' | 'deferred' | 'raced' | 'failed' | 'refused';
+  created: string[];
+  /** Tables of an index left uncreated: its vector table exists and sqlite-vec is not loaded. */
+  deferred: string[];
+  /** Present members of an incomplete index, dropped before it was re-created. */
+  dropped: string[];
+  /** Retained vector tables dropped and re-created empty with their index. */
+  vectorTablesRecreated: string[];
+  sessionIndexReset: boolean;
+  error?: string;
+}
+
+/**
+ * Re-create the regenerable index tables a restored database lacks (CP-stm-086 B1).
+ *
+ * A backup copy drops the session-index and file-index tables (backup.ts), and only migration 1
+ * creates them, so a restored database never got them back; an older backup (stamps 1-2) even
+ * fails migration 3, which names `project_files`. Startup therefore calls this BEFORE the
+ * migrations, on an existing database only (one with `schema_migrations`); every migration
+ * tolerates current-shape tables. The common case is one read of `sqlite_master` and no write.
+ *
+ * Each index is a unit, rebuilt whole: when any of its tables is missing, the ones still present
+ * are dropped (their rows are keyed to the missing partner: keyword rows by rowid, chunks by
+ * manifest id) and all are created from the constants CORE_DDL interpolates, with migration 2's
+ * AUTOINCREMENT key on the two metadata tables. Only these five tables; no other DDL is replayed.
+ *
+ * Vector ownership: a backup made while sqlite-vec was unavailable keeps the vector tables, and
+ * re-created metadata ids would point at the old vectors (the file indexer never clears a vector at
+ * a fresh id, and its INSERT OR REPLACE then fails on the collision). Every such vector is an
+ * orphan by construction, so when an index is rebuilt and its vector table exists, that table is
+ * dropped and re-created empty in the same transaction. Without sqlite-vec on this connection the
+ * index is DEFERRED: none of its tables is created, the record says so, and a later window with
+ * the extension does the work.
+ *
+ * When the session index is rebuilt its progress keys go too: the batch cursor is then seeded at 0
+ * and the background run re-indexes all history. The file index rescans: its manifest is empty.
+ *
+ * Concurrency: the check is repeated inside `BEGIN IMMEDIATE`, so of two windows starting together
+ * on a restored file one rebuilds and the other changes nothing. A window open before the file was
+ * replaced is outside this contract (close every window before a restore). The lock waits up to the
+ * connection's busy timeout; this write happens only when tables are missing, never on an ordinary
+ * start. Never throws: a failure is reported, nothing changes, and the next start tries again.
+ */
+export function ensureIndexTables(db: Database, options: EnsureIndexTablesOptions = {}): EnsureIndexTablesResult {
+  const empty = (): EnsureIndexTablesResult => ({
+    outcome: 'present', created: [], deferred: [], dropped: [], vectorTablesRecreated: [], sessionIndexReset: false,
+  });
+  const result = empty();
+  const present = (): Set<string> => new Set(db.query<{ name: string }, []>(
+    `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (
+       'schema_migrations', 'vector_attribution', 'session_index_directories',
+       'session_message_embeddings', 'session_content_fts', 'project_file_manifest', 'project_files',
+       'project_files_fts', 'vec_session_messages', 'vec_project_files')`,
+  ).all().map(row => row.name));
+  const incomplete = (names: Set<string>, unit: IndexUnit): boolean => unit.tables.some(table => !names.has(table));
+  // CP-stm-094 E3.5: a database stamped with the catalog migration whose catalog table is gone gets
+  // an empty one back (its sessions are then reclassified); chunks and vector ownership stay. The
+  // stamp counts only under its own NAME: version 16 stamped by another migration is not E's, and
+  // the migration runner refuses that slot (sessionScopeMigrationStamp).
+  const catalogMissing = (names: Set<string>): boolean => !names.has('session_index_directories')
+    && sessionScopeMigrationStamp(db) === 'applied';
+  const failed = (err: unknown): EnsureIndexTablesResult =>
+    ({ ...empty(), outcome: 'failed', error: err instanceof Error ? err.message : String(err) });
+  // CP-stm-094 audit M-E5: this runs BEFORE the migrations, which refuse a foreign stamp at 16.
+  // Refuse here first - before any drop, delete or cursor reset - so a database another build
+  // migrated is left exactly as it was; the check is repeated under the write lock below.
+  // CP-stm-104 Confirmation 6 I1: slot 17 is guarded the same way, so a database another build stamped at 17 keeps
+  // its index rows and progress cursor when the migration runner then refuses it.
+  const foreignStamp = (): EnsureIndexTablesResult | null => {
+    const writeIdStamp = migrationSlotStamp(db, CP104_HISTORY_WRITE_ID_MIGRATION_VERSION);
+    if (writeIdStamp && writeIdStamp.name !== CP104_HISTORY_WRITE_ID_MIGRATION_NAME) {
+      return { ...empty(), outcome: 'refused', error: migrationSlotConflictMessage(
+        CP104_HISTORY_WRITE_ID_MIGRATION_VERSION, CP104_HISTORY_WRITE_ID_MIGRATION_NAME, writeIdStamp) };
+    }
+    const stamp = sessionScopeSlotStamp(db);
+    if (stamp && stamp.name !== SESSION_INDEX_DIRECTORIES_MIGRATION_NAME) {
+      return { ...empty(), outcome: 'refused', error: sessionScopeSlotConflictMessage(stamp) };
+    }
+    const conflict = vectorProvenanceSlotConflict(db);
+    if (conflict) return { ...empty(), outcome: 'refused', error: conflict };
+    const layoutConflict = fileLayoutSlotConflict(db);
+    if (layoutConflict) return { ...empty(), outcome: 'refused', error: layoutConflict };
+    const fileObservationConflict = fileObservationSlotConflict(db);
+    if (fileObservationConflict) return { ...empty(), outcome: 'refused', error: fileObservationConflict };
+    const vectorSwitchConflict = vectorSwitchSlotConflict(db);
+    return vectorSwitchConflict ? { ...empty(), outcome: 'refused', error: vectorSwitchConflict } : null;
+  };
+
+  const layoutNeedsRepair = (names: Set<string>): boolean => names.has('project_file_manifest') && names.has('project_files')
+    && migrationSlotStamp(db, FILE_LAYOUT_MIGRATION_VERSION)?.name === FILE_LAYOUT_MIGRATION_NAME
+    && (!fileLayoutColumnsPresent(db) || missingFileLayoutGuards(db).length > 0);
+
+  try {
+    const seen = present();
+    if (!seen.has('schema_migrations')) return { ...result, outcome: 'fresh' };
+    const refused = foreignStamp();
+    if (refused) return refused;
+    if (!INDEX_UNITS.some(unit => incomplete(seen, unit)) && !catalogMissing(seen) && !layoutNeedsRepair(seen)) return result;
+    options.beforeLock?.();
+    db.exec('BEGIN IMMEDIATE');
+  } catch (err) {
+    return failed(err);
+  }
+
+  try {
+    const refusedUnderLock = foreignStamp();
+    if (refusedUnderLock) {
+      db.exec('ROLLBACK');
+      return refusedUnderLock;
+    }
+    const names = present();
+    const pending = INDEX_UNITS.filter(unit => incomplete(names, unit));
+    const restoreCatalog = catalogMissing(names);
+    const repairFileLayout = layoutNeedsRepair(names);
+    if (pending.length === 0 && !restoreCatalog && !repairFileLayout) {
+      db.exec('ROLLBACK');
+      return { ...result, outcome: 'raced' };
+    }
+    if (restoreCatalog) {
+      db.exec(SESSION_INDEX_DIRECTORIES_DDL);
+      result.created.push('session_index_directories');
+    }
+    for (const unit of pending) {
+      if (names.has(unit.vecTable) && !options.vecLoaded) {
+        result.deferred.push(...unit.tables);
+        continue;
+      }
+      for (const table of unit.dropOrder) {
+        if (!names.has(table)) continue;
+        db.exec(`DROP TABLE ${table}`);
+        result.dropped.push(table);
+      }
+      if (names.has(unit.vecTable)) {
+        db.exec(`DROP TABLE ${unit.vecTable}`);
+        db.exec(unit.vecDdl);
+        result.vectorTablesRecreated.push(unit.vecTable);
+      }
+      // Attribution is an ordinary table (migration 12; an older backup may predate it).
+      if (names.has('vector_attribution')) {
+        db.prepare('DELETE FROM vector_attribution WHERE vec_table = ?').run(unit.vecTable);
+      }
+      if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vector_provenance'").get()) {
+        db.prepare('DELETE FROM vector_provenance WHERE vec_table = ?').run(unit.vecTable);
+      }
+      db.exec(unit.ddl);
+      if (unit.name === 'file') {
+        applyFileLayoutSchema(db);
+        resetFileSourceReadiness(db, 'file_index_tables_recreated');
+      }
+      installProvenanceTriggers(db);
+      result.created.push(...unit.tables);
+      if (unit.name === 'session') {
+        const placeholders = SESSION_INDEX_PROGRESS_KEYS.map(() => '?').join(', ');
+        db.prepare(`DELETE FROM project_meta WHERE key IN (${placeholders})`).run(...SESSION_INDEX_PROGRESS_KEYS);
+        result.sessionIndexReset = true;
+      }
+    }
+    if (repairFileLayout && !pending.some(unit => unit.name === 'file')) {
+      // Old restore/writer left the tables but lost their derived layout contract.
+      // Keep source rows physically, withhold certificates until source repair.
+      applyFileLayoutSchema(db);
+      db.exec('UPDATE project_file_manifest SET layout_version=0 WHERE layout_version<>0');
+      installFileKeywordTriggers(db);
+      resetFileSourceReadiness(db, 'file_layout_schema_repaired');
+    }
+    const event = {
+      at: (options.now?.() ?? new Date()).toISOString(),
+      created: result.created,
+      deferred: result.deferred,
+      dropped: result.dropped,
+      vector_tables_recreated: result.vectorTablesRecreated,
+      session_index_reset: result.sessionIndexReset,
+    };
+    if (repairFileLayout && pending.length === 0) {
+      // A layout-only repair has not rebuilt either source. Do not replace an older build's unseen rebuild signal
+      // with its empty table lists or move that rebuild past a later family declaration. A real new source rebuild
+      // still writes its own event/time; this merge is only for the later layout/catalog repair.
+      const prior = db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key=?').get(INDEX_TABLES_RECREATED_KEY)?.value;
+      const seen = db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key=?').get(FAMILY_REBUILD_SEEN_KEY)?.value;
+      if (prior && prior !== seen) {
+        try {
+          const old = JSON.parse(prior);
+          if (old && typeof old.at === 'string' && Number.isFinite(Date.parse(old.at))) {
+            if (Date.parse(old.at) < Date.parse(event.at)) event.at = old.at;
+            for (const key of ['created', 'deferred', 'dropped', 'vector_tables_recreated'] as const) {
+              event[key] = [...new Set([...(Array.isArray(old[key]) ? old[key].filter((name: unknown) => typeof name === 'string') : []), ...event[key]])];
+            }
+            event.session_index_reset ||= old.session_index_reset === true;
+          }
+        } catch { /* malformed prior records cannot prevent the actual layout repair */ }
+      }
+    }
+    db.prepare(`INSERT INTO project_meta (key, value, modified_at) VALUES (?, ?, datetime('now'))
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, modified_at = excluded.modified_at`).run(
+      INDEX_TABLES_RECREATED_KEY,
+      JSON.stringify(event),
+    );
+    db.exec('COMMIT');
+    return { ...result, outcome: result.created.length > 0 ? 'recreated' : 'deferred' };
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch { /* no transaction left to roll back */ }
+    return failed(err);
   }
 }
 
@@ -875,10 +1491,15 @@ export function applyVecSchema(db: Database): void {
  */
 export function resetVec0Tables(db: Database): void {
   const vecTables = ['vec_project_files', 'vec_session_messages', 'vec_state_entries', 'vec_state_nodes'];
+  const reset = new Set<string>();
 
   for (const vt of vecTables) {
     try {
       db.exec(`DROP TABLE IF EXISTS "${vt}"`);
+      reset.add(vt);
+      if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vector_provenance'").get()) {
+        db.prepare('DELETE FROM vector_provenance WHERE vec_table=?').run(vt);
+      }
     } catch (err) {
       samsDebug.warn('schema', `Failed to drop ${vt}`, { error: err instanceof Error ? err.message : String(err) });
     }
@@ -894,7 +1515,7 @@ export function resetVec0Tables(db: Database): void {
   // try/catch below, whose `catch {}` exists for a first-run database where the STATUS tables
   // may not exist yet; a failure to clear attribution must not be swallowed with it.
   try {
-    db.exec('DELETE FROM vector_attribution');
+    for (const table of reset) db.prepare('DELETE FROM vector_attribution WHERE vec_table=?').run(table);
   } catch (err) {
     samsDebug.warn('schema', 'Failed to clear vector_attribution during vec0 reset', {
       error: err instanceof Error ? err.message : String(err),
@@ -903,14 +1524,16 @@ export function resetVec0Tables(db: Database): void {
 
   // Reset embedding statuses so backfill re-processes
   try {
-    const fileReset = db.prepare("UPDATE project_files SET embedding_status = 'pending' WHERE embedding_status != 'pending'").run();
-    const sessionReset = db.prepare("UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE embedding_status != 'pending'").run();
-    const stateReset = db.prepare(
+    const fileReset = reset.has('vec_project_files')
+      ? db.prepare("UPDATE project_files SET embedding_status = 'pending' WHERE embedding_status != 'pending'").run() : { changes: 0 };
+    const sessionReset = reset.has('vec_session_messages')
+      ? db.prepare("UPDATE session_message_embeddings SET embedding_status = 'pending' WHERE embedding_status != 'pending'").run() : { changes: 0 };
+    const stateReset = reset.has('vec_state_entries') ? db.prepare(
       `UPDATE state_entries SET embedding_status = 'pending'
        WHERE embedding_status != 'pending'
          AND invalid_at IS NULL
          AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`
-    ).run();
+    ).run() : { changes: 0 };
     samsDebug.info('schema', 'Vec0 tables reset', {
       filesReset: fileReset.changes,
       sessionsReset: sessionReset.changes,
@@ -1002,7 +1625,9 @@ const EXPECTED_TABLES = [
   'coactivation_pairs', 'transition_counts', 'session_agents', 'delegation_events',
   'retrieval_feedback', 'validation_findings', 'project_file_manifest', 'project_files',
   'schema_migrations', 'tool_write_log', 'session_message_embeddings',
-  'vector_attribution',
+  'vector_attribution', 'session_index_directories',
+  'vector_spaces', 'vector_table_spaces', 'vector_legacy_provisional', 'vector_legacy_verdicts', 'vector_provenance',
+  'vector_consumers', 'vector_family_work',
 ];
 
 const EXPECTED_FTS_TABLES = [
@@ -1068,7 +1693,14 @@ export function verifySchema(db: Database): SchemaStatus {
   const tables_present = EXPECTED_TABLES.filter(t => allNames.has(t));
   const tables_missing = EXPECTED_TABLES.filter(t => !allNames.has(t));
   const fts_tables_present = EXPECTED_FTS_TABLES.filter(t => allNames.has(t));
-  const vec_tables_present = EXPECTED_VEC_TABLES.filter(t => allNames.has(t));
+  // CP-stm-108: consumer-aware. After migration 21 the expected vector tables are vec_state_nodes plus every family a
+  // consumer names (a purged legacy table is not expected); the per-space families are listed with their pieces table.
+  const named = namedConsumerTables(db);
+  const expectedVec = named === null ? EXPECTED_VEC_TABLES : ['vec_state_nodes', ...[...named].flatMap(table => {
+    const set = spaceFamilySetForTable(table);
+    return set ? [set.lead, ...(set.pieces ? [set.pieces] : [])] : [table];
+  })];
+  const vec_tables_present = expectedVec.filter(t => allNames.has(t));
   const triggers_present = EXPECTED_TRIGGERS.filter(t => triggerNames.has(t));
   const views_present = EXPECTED_VIEWS.filter(t => viewNames.has(t));
 

@@ -77,7 +77,9 @@
  * classification.
  */
 
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
+import { cpus } from 'node:os';
+import { DOCUMENT_PREFIX, QUERY_PREFIX } from '../text-preparation.js';
 
 import {
   EXIT_TERMINAL_GUARD,
@@ -85,9 +87,9 @@ import {
   EXIT_WORKER_CLEAN,
   EXIT_WORKER_FATAL,
   EXIT_WORKER_PROTOCOL,
+  WORKER_MODELS_ROOT_FLAG,
   fatalLine,
   markFatal,
-  resolveModelsRoot,
 } from './constants.js';
 import {
   FrameReader,
@@ -118,14 +120,14 @@ import {
   modelClosureFor,
   parseProfileBinding,
   readDependencyVersion,
-  readHostLogicalProcessors,
+  readHostLogicalProcessorsFor,
   resolveLoadedNativeInferenceBuild,
   resolveNativeInferenceBuild,
   archNameFor,
   osNameFor,
-  type ComparedCore,
+  type OnnxComparedCore as ComparedCore,
   type ProfileBinding,
-  type WorkerRuntimeFacts,
+  type OnnxWorkerRuntimeFacts as WorkerRuntimeFacts,
 } from './execution-profile.js';
 import { reserveStdoutForProtocol, type ReservedStdout } from './worker-transport.js';
 // Neither of the two below reaches `write/embedding.ts`: the guard imports constants, debug,
@@ -146,21 +148,6 @@ const MODEL_ID = 'nomic-ai/nomic-embed-text-v1.5';
  * `onnx/model_fp16.onnx`.
  */
 const TOKENIZER_CLOSURE = ['tokenizer.json', 'tokenizer_config.json'];
-
-/**
- * Re-exported, not defined here — CP-063 Phase D pass 2 moved the derivation to
- * `constants.ts`, which carries the full reasoning.
- *
- * The one-line version: the production client composition (`production.ts`) needs this value
- * for `AutoStartConfig.cacheRoot`, and this module is a `FORBIDDEN_SOURCES` member for the
- * §9.1 item-21 client population in both closure modes. The alternative was a third copy of a
- * formula whose own comment says divergence produces a misattributed parity failure.
- *
- * The re-export keeps every existing importer resolving it here — notably
- * `tests/fixtures/embedding-broker/client-process.ts`, which mirrors the worker's own profile
- * reconstruction and must read the same models root this module does.
- */
-export { resolveModelsRoot };
 
 /* ------------------------------------------------------------------------- */
 /* READY — PROVISIONAL frame shape                                            */
@@ -189,7 +176,7 @@ export interface WorkerReadyFrame {
 /* ------------------------------------------------------------------------- */
 
 /**
- * The single flag this process accepts. Stage A accepted none.
+ * The binding flag and the explicit absolute model-root flag (CP-stm-097 A).
  *
  * **A separate contract from the supervisor's five flags, deliberately.** §7.2b's `launch.ts`
  * row requires *"five supervisor flags"* preserved while the selected provider/profile is
@@ -203,11 +190,11 @@ export interface WorkerReadyFrame {
  * spelling this parser reads and `worker.ts` is a forbidden import for the host's closure.
  */
 export type WorkerArgumentsResult =
-  | { readonly ok: true; readonly binding: ProfileBinding }
+  | { readonly ok: true; readonly binding: ProfileBinding; readonly modelsRoot: string }
   | { readonly ok: false; readonly reason: string };
 
 /**
- * Parse `--profile <provider>/<dtype>`, exactly.
+ * Parse `--profile <provider>/<dtype> --models-root <absolute-path>`, exactly.
  *
  * **Total, pure, and separated from the process for the same reason
  * `parseSupervisorArguments` is** — every refusal here is drivable without a spawn, so a
@@ -234,23 +221,35 @@ export type WorkerArgumentsResult =
  */
 export function parseWorkerArguments(argv: readonly string[]): WorkerArgumentsResult {
   let seen: string | null = null;
+  let modelsRoot: string | null = null;
 
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i]!;
-    if (flag !== WORKER_PROFILE_FLAG) return { ok: false, reason: `unknown argument ${flag}` };
-    const value = argv[i + 1];
-    if (value === undefined || value === WORKER_PROFILE_FLAG) {
-      return { ok: false, reason: `${WORKER_PROFILE_FLAG} requires a value` };
+    if (flag !== WORKER_PROFILE_FLAG && flag !== WORKER_MODELS_ROOT_FLAG) {
+      return { ok: false, reason: 'unknown argument' };
     }
-    if (seen !== null) return { ok: false, reason: `${WORKER_PROFILE_FLAG} given more than once` };
-    seen = value;
+    const value = argv[i + 1];
+    if (value === undefined || value.startsWith('--')) {
+      return { ok: false, reason: `${flag} requires a value` };
+    }
+    if (flag === WORKER_PROFILE_FLAG) {
+      if (seen !== null) return { ok: false, reason: `${flag} given more than once` };
+      seen = value;
+    } else {
+      if (modelsRoot !== null) return { ok: false, reason: `${flag} given more than once` };
+      if (!isAbsolute(value) || value.includes('\0')) {
+        return { ok: false, reason: 'models root must be an absolute path' };
+      }
+      modelsRoot = value;
+    }
     i += 1;
   }
 
   if (seen === null) return { ok: false, reason: `missing required argument ${WORKER_PROFILE_FLAG}` };
   const binding = parseProfileBinding(seen);
   if (binding === null) return { ok: false, reason: 'profile is not a tabled provider/dtype binding' };
-  return { ok: true, binding };
+  if (modelsRoot === null) return { ok: false, reason: `missing required argument ${WORKER_MODELS_ROOT_FLAG}` };
+  return { ok: true, binding, modelsRoot };
 }
 
 /* ------------------------------------------------------------------------- */
@@ -332,9 +331,8 @@ export interface WorkerOptions {
    * {@link parseWorkerArguments} for why the absent case is a refusal.
    */
   readonly binding: ProfileBinding;
-  /** Overridable so a fixture can point at its isolated closure; defaults to the same
-   *  resolution the provider performs. */
-  readonly modelsRoot?: string;
+  /** Required actual model root, shared by the offline loader and closure digests. */
+  readonly modelsRoot: string;
   /** Where to look for dependency manifests when reporting versions. */
   readonly packageRoot?: string;
   /** Environment the host fact is read from. Defaults to `process.env`. */
@@ -364,6 +362,16 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
     // which of `FATAL_CLASSES` the entrypoint's stderr line names (§13.5.1).
     throw markFatal(new Error('worker requires a tabled profile binding; none was supplied'), 'bad_argument');
   }
+  if (requested.executionProvider === 'llamacpp-cuda') {
+    throw markFatal(new Error('engine binding requires worker-llama'), 'bad_argument');
+  }
+  if (process.platform === 'linux' && requested.executionProvider !== 'cpu') {
+    throw markFatal(new Error('linux_provider_unqualified'), 'bad_argument');
+  }
+  const modelsRoot = options.modelsRoot;
+  if (typeof modelsRoot !== 'string' || !isAbsolute(modelsRoot) || modelsRoot.includes('\0')) {
+    throw markFatal(new Error('worker requires an absolute models root'), 'bad_argument');
+  }
 
   // ---- 1. stdout becomes the protocol channel, BEFORE any governed import --------------
   const reserved: ReservedStdout = reserveStdoutForProtocol();
@@ -372,6 +380,16 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
     write: (chunk: Uint8Array) => reserved.writeProtocol(chunk),
     once: (event: 'drain', listener: () => void) => process.stdout.once(event, listener),
   };
+
+  // Linux-only, model-free and statically visible. Never install these guards
+  // in the plugin host/supervisor and never replace the Windows release bytes.
+  const linuxBootstrap = process.platform === 'linux' ? await import('./linux-bootstrap.js') : null;
+  const linuxPrepared = linuxBootstrap?.prepareLinuxWorker() ?? null;
+  if (linuxPrepared && !linuxPrepared.ok) {
+    if (linuxPrepared.refusal) await writeFrame(sink, encodeResponseFrame(JSON.stringify(linuxPrepared.refusal)));
+    throw markFatal(new Error('linux_worker_sandbox_unavailable'), 'provider_construction_failed');
+  }
+  let linuxRelease: import('./linux-bootstrap.js').LinuxWorkerRelease | null = null;
 
   /* ----------------------------------------------------------------------- */
   /* 2. ONE reader, ONE stdin listener, phase-routed (§4.11.1a release gate)   */
@@ -493,8 +511,8 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
    * §4.11.5's write-ahead `generationsOpened` is what records that failure — so this exits
    * clean rather than manufacturing a fault the worker did not commit.
    */
-  let openGate: ((frame: WorkerReleaseFrame | null) => void) | null = null;
-  const released = new Promise<WorkerReleaseFrame | null>((resolve) => { openGate = resolve; });
+  let openGate: ((frame: Pick<WorkerReleaseFrame, 'workerGeneration'> | null) => void) | null = null;
+  const released = new Promise<Pick<WorkerReleaseFrame, 'workerGeneration'> | null>((resolve) => { openGate = resolve; });
 
   let finishRun: (() => void) | null = null;
   const finished = new Promise<void>((resolve) => { finishRun = resolve; });
@@ -539,6 +557,17 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
         if (!text.ok) {
           die(EXIT_WORKER_PROTOCOL, 'release frame is not valid UTF-8');
           return;
+        }
+        if (linuxBootstrap) {
+          linuxRelease = linuxBootstrap.parseLinuxWorkerRelease(text.value);
+          if (!linuxRelease || !linuxPrepared?.ok
+            || !linuxBootstrap.acceptLinuxWorkerRelease(linuxRelease, linuxPrepared)) {
+            die(EXIT_WORKER_PROTOCOL, 'first frame is not the identity-bound release gate');
+            return;
+          }
+          phase = 'running';
+          openGate?.({ workerGeneration: linuxRelease.workerGeneration });
+          continue;
         }
         const release = parseWorkerRelease(text.value);
         if (!release.ok) {
@@ -612,6 +641,7 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
     /* 3. THE GATE — nothing governed, and no process, exists before this line */
     /* --------------------------------------------------------------------- */
 
+    if (linuxPrepared?.ok) await writeFrame(sink, encodeResponseFrame(JSON.stringify(linuxPrepared.ack)));
     const release = await released;
     if (release === null) return;
     workerGeneration = release.workerGeneration;
@@ -632,13 +662,21 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
     // that reports it now names a class rather than serialising the exception (§13.5.1). The
     // exception object itself is untouched — `markFatal` marks, it does not wrap — so every
     // in-process caller still sees the original message and stack.
+    if (linuxBootstrap && (!linuxPrepared?.ok || !linuxRelease
+      || !linuxBootstrap.acceptLinuxWorkerRelease(linuxRelease, linuxPrepared))) {
+      throw markFatal(new Error('linux_model_permission_changed'), 'provider_construction_failed');
+    }
     const embeddingModule = await import('../../write/embedding-core.js')
       .catch((e: unknown) => { throw markFatal(e, 'import_failed'); });
 
     let activeProvider: ModelProvider;
     try {
       activeProvider = new embeddingModule.NomicEmbeddingProvider(
-        requested.executionProvider) as unknown as ModelProvider;
+        requested.executionProvider, { modelsRoot, onPhase: phase => {
+          if (requested.executionProvider !== 'cpu') {
+            try { process.stderr.write(`worker: gpu_phase=${phase}\n`); } catch { /* diagnostics cannot fail a load */ }
+          }
+        } }, requested.executionProvider === 'cpu' ? 'cpu_only' : 'gpu') as unknown as ModelProvider;
 
       // Warm the runtime so `activeDevice` is resolved rather than assumed. `auto` fallback
       // across WebGPU/fp16, DML/fp16 and CPU/q8 is real provider behaviour, so a profile that
@@ -648,7 +686,6 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
       throw markFatal(e, 'provider_construction_failed');
     }
 
-    const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
     const artifactBase = join(modelsRoot, ...MODEL_ID.split('/'));
     const packageRoot = options.packageRoot ?? join(import.meta.dir, '..', '..', '..');
 
@@ -672,8 +709,8 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
       // fp16 ONNX it actually loads rather than the quantized file it never opens.
       modelArtifactManifest: closureDigest(artifactBase, modelClosureFor(requested)),
       tokenizerArtifactManifest: closureDigest(artifactBase, TOKENIZER_CLOSURE),
-      queryPrefix: 'search_query: ',
-      documentPrefix: 'search_document: ',
+      queryPrefix: QUERY_PREFIX,
+      documentPrefix: DOCUMENT_PREFIX,
       pooling: 'mean',
       normalize: true,
       dimensions: activeProvider.dimensions,
@@ -713,9 +750,10 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
     // §3.5.1 Rev-42 / freeze row 4: the realized host fact, read AFTER load and warmup, from
     // the environment ORT's default derives from. Absent or malformed is a startup failure
     // rather than a substituted neighbouring measurement — see `readHostLogicalProcessors`.
-    const hostLogicalProcessors = readHostLogicalProcessors(options.environment ?? process.env);
+    const hostLogicalProcessors = readHostLogicalProcessorsFor(os, options.environment ?? process.env, () => cpus().length);
     if (hostLogicalProcessors === null) {
-      throw new Error('NUMBER_OF_PROCESSORS is absent or not a positive integer');
+      throw new Error(os === 'linux' ? 'OS logical-CPU enumeration is absent or not a positive integer'
+        : 'NUMBER_OF_PROCESSORS is absent or not a positive integer');
     }
 
     /* --------------------------------------------------------------------- */
@@ -768,6 +806,7 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
     // on every throw. See {@link detachStdin} for the leak this closes and why production
     // could never have surfaced it.
     detachStdin();
+    if (linuxPrepared?.ok) linuxPrepared.parent.close();
   }
 }
 
@@ -792,7 +831,7 @@ if (import.meta.main) {
     process.exit(EXIT_WORKER_BAD_PROFILE);
   }
 
-  runWorker({ binding: parsed.binding })
+  runWorker({ binding: parsed.binding, modelsRoot: parsed.modelsRoot })
     .then(() => { process.exit(EXIT_WORKER_CLEAN); })
     .catch((e: unknown) => {
       // Diagnostics go to stderr; stdout is protocol bytes and nothing else (§4.8a).

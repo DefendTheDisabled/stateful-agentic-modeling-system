@@ -26,7 +26,6 @@ import { SessionManager } from '../../src/plugin/session.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { rateRetrieval } from '../../src/read/feedback.js';
 import type { CTEParams, InjectionState, SnapshotRepresentation } from '../../src/types.js';
-import { SEARCH_RANKING_FAMILY } from '../../src/constants.js';
 
 const T = '2026-10-14T12:00:00.000Z';
 let db: Database;
@@ -263,9 +262,11 @@ describe('CP-stm-085 A2 / B7 — actual replacement routes in recorded recent ch
     // B7 renders every retirement from the shared replacement helper: kind, event count (creation + retirement), destination.
     // CP-stm-088 C1: a replacement row describes the current entry; the retired ID is only the arrow's origin, and a
     // current entry already shown above (here the pinned destinations) is not summarized again.
-    expect(body).toContain('superseded ×2 · test-project:2 → test-project:3 Title 3 (observation) — (shown above)');
-    expect(body).toContain('superseded ×2 · test-project:1 → test-project:3 Title 3 (observation) — (shown above)');
-    expect(body).toContain('merged ×2 · test-project:4 → test-project:5 Title 5 (observation) — (shown above)');
+    // CP-stm-117 C2: a chain converges on one line for its current endpoint, counting every member's events (1 and 2:
+    // creation + retirement each; 3: its creation) and the replaced entries; no arrow or predecessor ID is printed.
+    expect(body).toContain('· changed ×5 · test-project:3 Title 3 (observation) — (shown above) (replaces 2 entries)');
+    expect(body).toContain('· changed ×3 · test-project:5 Title 5 (observation) — (shown above) (replaces 1 entry)');
+    expect(body).not.toContain('test-project:2 → '); expect(body).not.toContain('test-project:1 → '); expect(body).not.toContain('test-project:4 → ');
     expect(body).not.toContain('test-project:1 Title 1'); expect(body).not.toContain('test-project:4 Title 4');
     expect(body).toContain('invalidated ×2 · test-project:6 Title 6 (observation)');
     expect(body).toContain('superseded ×2 · test-project:7 Title 7 (no current successor) (observation)');
@@ -273,8 +274,9 @@ describe('CP-stm-085 A2 / B7 — actual replacement routes in recorded recent ch
     expect(body).not.toContain('replaced by unknown');
     expect(body).not.toContain('fields changed:');
     const recent = state.snapshot!.recent;
-    expect(recent.find(e => e.entry_id === 'test-project:1')).toMatchObject({
-      event_kind: 'superseded', has_replacement_route: true, current_replacement: { entry_id: 'test-project:3' } });
+    expect(recent.find(e => e.entry_id === 'test-project:3')).toMatchObject({
+      event_kind: 'changed', event_count: 5, replaced_entries: 2, has_replacement_route: false, current_replacement: null });
+    expect(recent.some(e => e.entry_id === 'test-project:1' || e.entry_id === 'test-project:2' || e.entry_id === 'test-project:4')).toBe(false);
     expect(recent.find(e => e.entry_id === 'test-project:6')).toMatchObject({
       event_kind: 'invalidated', has_replacement_route: false, current_replacement: null });
     expect(recent.find(e => e.entry_id === 'test-project:7')).toMatchObject({
@@ -517,41 +519,44 @@ describe('CP-stm-085 A7 — delivery rows without reinforcement, real use unchan
     seed(1); seed(2); seed(3, { priority: 'SEARCH_AVAILABLE' });
     const provider = new MockEmbeddingProvider();
     // Entry 2, the LAST of the batch, turns inactive after selection read it: a per-entry check would already have logged entry 1.
-    provider.embedQuery = async () => { db.exec(`UPDATE state_entries SET type = 'context_consolidated' WHERE id = 2`); return new Float32Array(768); };
+    // CP-stm-106 G1: the opening message is embedded only through embedQueryAttributed (src/embedding/query.ts),
+    // so the mid-selection mutation hooks that call (it still returns an unusable all-zero vector, as before).
+    Object.assign(provider, { embedQueryAttributed: async () => {
+      db.exec(`UPDATE state_entries SET type = 'context_consolidated' WHERE id = 2`);
+      return { vector: new Float32Array(768), binding: null, attribution: null };
+    } });
     await expect(getContext(db, { session_id: 'current', user_prompt: 'a substantive query' }, provider)).rejects.toThrow();
     expect(db.query<{ n: number }, []>('SELECT COUNT(*) n FROM injection_log').get()!.n).toBe(0);
     expect(db.query<{ n: number }, []>('SELECT COUNT(*) n FROM state_entries WHERE access_count = 7').get()!.n).toBe(3);
   });
 
-  test('actual successful GET and positive/context/marginal/negative ratings preserve their distinct effects', async () => {
+  test('actual successful GET and positive/context/marginal/low ratings record use without changing legacy counters (CP-stm-090)', async () => {
     seed(1, { type: 'guide', content: 'A real guide for the work.' });
     const manager = new SessionManager();
     const tools = createOpenCodeTools({ db, readDb: db, federationDb: null, embeddingProvider: null,
       sessionManager: manager, projectPath: '/isolated/cp085', sessionDb: null, resolvedConfig: CONFIG_DEFAULTS });
     const ctx: any = { sessionID: 'current', messageID: 'carrier', agent: 'associate-gpt', abort: new AbortController().signal,
       metadata() {}, ask: async () => {} };
+    const counters = () => db.query<{ access_count: number; storage_strength: number; last_accessed_at: string; twu: number; twem: number;
+      negative_feedback_count: number }, []>(
+      'SELECT access_count, storage_strength, last_accessed_at, twu, twem, negative_feedback_count FROM state_entries WHERE id=1').get()!;
+    const seeded = { access_count: 7, storage_strength: 1.49, last_accessed_at: '2026-09-01 00:00:00', twu: 0, twem: 0, negative_feedback_count: 0 };
     await select();
-    expect(db.query<{ storage_strength: number }, []>('SELECT storage_strength FROM state_entries WHERE id=1').get()!.storage_strength).toBe(1.49);
+    expect(counters()).toEqual(seeded);
     const got = JSON.parse(await tools.sams_get_state.execute({ entry_ids: ['test-project:1', 'test-project:999'] }, ctx));
     expect(got.entries).toHaveLength(2);
     expect(got.entries.filter((entry: { error?: unknown }) => !entry.error)).toHaveLength(1);
     expect(got.entries[1].error).toBeDefined();
-    const used = db.query<{ access_count: number; storage_strength: number; last_accessed_at: string }, []>(
-      'SELECT access_count, storage_strength, last_accessed_at FROM state_entries WHERE id=1').get()!;
-    expect(used.access_count).toBe(8);
-    expect(used.storage_strength).toBeCloseTo(SEARCH_RANKING_FAMILY === 'r0f' ? 1.59 : 1.49, 8); // CP-stm-087 L2: +0.1 only under R0+F
-    expect(used.last_accessed_at).not.toBe('2026-09-01 00:00:00');
+    // The successful GET is still recorded as a Mode-3 delivery; the entry's counters are not bumped (A-W1).
+    expect(db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM injection_log WHERE state_entry_id = 1 AND injection_type = 'mode3_retrieval'").get()!.n).toBe(1);
+    expect(counters()).toEqual(seeded);
     const context = manager.getOrCreateSession(db, 'current', '/isolated/cp085').context;
-    rateRetrieval(db, { entry_id: 'test-project:1', useful_score: 0.8, retrieval_mode: 'context' }, context);
-    const high = db.query<{ storage_strength: number; twu: number; twem: number }, []>('SELECT storage_strength,twu,twem FROM state_entries WHERE id=1').get()!;
-    expect(high.storage_strength).toBeGreaterThan(used.storage_strength);
-    expect(high.twu).toBeGreaterThan(0); expect(high.twem).toBeGreaterThan(0);
-    rateRetrieval(db, { entry_id: 'test-project:1', useful_score: 0.2, retrieval_mode: 'context' }, context);
-    expect(db.query<{ storage_strength: number }, []>('SELECT storage_strength FROM state_entries WHERE id=1').get()!.storage_strength).toBe(high.storage_strength);
-    rateRetrieval(db, { entry_id: 'test-project:1', useful_score: 0.05, retrieval_mode: 'context' }, context);
-    const negative = db.query<{ storage_strength: number; negative_feedback_count: number }, []>('SELECT storage_strength,negative_feedback_count FROM state_entries WHERE id=1').get()!;
-    expect(negative.storage_strength).toBeLessThan(high.storage_strength);
-    expect(negative.negative_feedback_count).toBe(1);
+    for (const score of [0.8, 0.2, 0.05]) {
+      rateRetrieval(db, { entry_id: 'test-project:1', useful_score: score, retrieval_mode: 'context' }, context);
+      expect(counters()).toEqual(seeded);
+    }
+    expect(db.query<{ scores: string }, []>('SELECT group_concat(useful_score) AS scores FROM retrieval_feedback WHERE state_entry_id = 1 ORDER BY id').get()!.scores)
+      .toBe('0.8,0.2,0.05');
   });
 });
 

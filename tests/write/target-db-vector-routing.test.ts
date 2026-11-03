@@ -43,6 +43,8 @@ import {
 import type { EmbeddingProvider, SessionContext } from '../../src/types.js';
 import { cleanupDb, seedProjectMeta } from '../fixtures/test-helpers.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
+import { GPU_ATTR, ProvenanceMockEmbeddingProvider } from '../fixtures/cp106-writer-fixture.js';
+import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
 
 // ─── Instrumentation: pass-through Database.prototype wrapper ──────────
 
@@ -165,7 +167,7 @@ function physicalState(project: ProjectFixture, entryId: string): PhysicalState 
     const vector = conn.prepare('SELECT content_embedding FROM vec_state_entries WHERE rowid = ?')
       .get(row!.id) as { content_embedding: Uint8Array } | null;
     const attribution = conn.prepare(
-      "SELECT execution_binding, embedding_path FROM vector_attribution WHERE vec_table = 'vec_state_entries' AND vec_rowid = ?",
+      "SELECT execution_binding, embedding_path FROM vector_provenance WHERE vec_table = 'vec_state_entries' AND vec_rowid = ?",
     ).get(row!.id) as { execution_binding: string; embedding_path: string } | null;
     return {
       id: row!.id,
@@ -186,15 +188,15 @@ async function mockBytes(content: string): Promise<number[]> {
   return bytesOf((await new MockEmbeddingProvider().embedDocument(content))!);
 }
 
-/** Scalar foreground provider: mock vectors, attributed `cpu/q8`. */
+/** Scalar foreground provider: same deterministic vectors, explicit GPU provenance. */
 function attributedProvider(): EmbeddingProvider {
   const mock = new MockEmbeddingProvider();
   return {
     dimensions: 768,
-    modelId: 'cp080-s2-attributed',
+    modelId: EMBEDDING_MODEL_ID,
     embedDocument: text => mock.embedDocument(text),
     embedQuery: text => mock.embedQuery(text),
-    embedDocumentAttributed: async text => ({ vector: await mock.embedDocument(text), binding: 'cpu/q8' }),
+    embedDocumentAttributed: async text => ({ vector: await mock.embedDocument(text), binding: 'webgpu/fp16', attribution: GPU_ATTR }),
   };
 }
 
@@ -359,13 +361,13 @@ const OPERATIONS: Operation[] = ['write', 'update', 'supersede'];
 describe('S-2: a target_project write ends complete with a real, attributed vector', () => {
   for (const scenario of SCENARIOS) {
     for (const operation of OPERATIONS) {
-      test(`${scenario} ${operation}: complete, physical vector of the new content, cpu/q8 scalar attribution, written on the target connection`, async () => {
+      test(`${scenario} ${operation}: complete, physical vector of the new content, GPU scalar provenance, written on the target connection`, async () => {
         const routed = await routedWrite(scenario, operation);
         const after = physicalState(routed.writeProject, routed.entryId);
 
         expect(after.embedding_status).toBe('complete');
         expect(after.vector).toEqual(await mockBytes(routed.content));
-        expect(after.attribution).toEqual({ execution_binding: 'cpu/q8', embedding_path: 'scalar' });
+        expect(after.attribution).toEqual({ execution_binding: 'webgpu/fp16', embedding_path: 'scalar' });
 
         // The vector statement ran, and succeeded, on the routed target connection — never on
         // the writer's local connection.
@@ -530,7 +532,7 @@ describe('S-2: a target whose vec0 load fails stays usable; the write ends pendi
     // pending is a real retry: the target project's own module-loaded backfill obtains the vector.
     const own = openLocal(target);
     try {
-      expect(await backfillStateEntryEmbeddings(own, new MockEmbeddingProvider(), 16)).toBe(1);
+      expect(await backfillStateEntryEmbeddings(own, new ProvenanceMockEmbeddingProvider(), 16)).toBe(1);
     } finally {
       cleanupDb(own);
     }

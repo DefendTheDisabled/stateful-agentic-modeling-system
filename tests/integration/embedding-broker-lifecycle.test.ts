@@ -136,7 +136,7 @@ interface Harness {
 
 function harness(name: string, options: { spawnFails?: boolean } = {}): Harness {
   const dir = join(root, name);
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   const lock = new CountingLock();
   const spawns: string[] = [];
   const h: Harness = {

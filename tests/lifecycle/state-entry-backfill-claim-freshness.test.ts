@@ -26,7 +26,9 @@ import { backfillStateEntryEmbeddings } from '../../src/lifecycle/state-entry-ba
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { supersedeEntry, updateEntry } from '../../src/write/tools.js';
 import type { EmbeddingProvider, ExecutionBinding } from '../../src/types.js';
-import { cleanupDb, createTestDb, seedProjectMeta } from '../fixtures/test-helpers.js';
+import { cleanupDb, seedProjectMeta } from '../fixtures/test-helpers.js';
+import { GPU_ATTR, ProvenanceMockEmbeddingProvider, createWriterTestDb as createTestDb } from '../fixtures/cp106-writer-fixture.js';
+import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
 
 let db: Database;
 let vecAvailable: boolean;
@@ -70,7 +72,7 @@ function vectorBytes(id: number): number[] | null {
 
 function attribution(id: number): { execution_binding: string; embedding_path: string } | null {
   return db.prepare(
-    "SELECT execution_binding, embedding_path FROM vector_attribution WHERE vec_table = 'vec_state_entries' AND vec_rowid = ?",
+    "SELECT execution_binding, embedding_path FROM vector_provenance WHERE vec_table = 'vec_state_entries' AND vec_rowid = ?",
   ).get(id) as { execution_binding: string; embedding_path: string } | null;
 }
 
@@ -96,28 +98,28 @@ function gatedBatchProvider(binding: ExecutionBinding, nullFor: Set<string> = ne
     release: () => release(),
     provider: {
       dimensions: 768,
-      modelId: 'cp080-gated-batch',
+      modelId: EMBEDDING_MODEL_ID,
       embedDocument: text => mock.embedDocument(text),
       embedQuery: text => mock.embedQuery(text),
       embedDocumentBatchAttributed: async texts => {
         calls.push([...texts]);
         await gate;
         const vectors = await Promise.all(texts.map(t => (nullFor.has(t) ? null : mock.embedDocument(t))));
-        return { vectors, bindings: texts.map(() => binding) };
+        return { vectors, bindings: texts.map(() => binding), attributions: texts.map(() => ({ ...GPU_ATTR, binding })) };
       },
     },
   };
 }
 
-/** Foreground scalar provider: attributed `cpu/q8`, mock vectors unless overridden. */
+/** Foreground scalar provider: admitted GPU provenance, mock vectors unless overridden. */
 function foregroundProvider(overrides: Map<string, Float32Array> = new Map()): EmbeddingProvider {
   const mock = new MockEmbeddingProvider();
   return {
     dimensions: 768,
-    modelId: 'cp080-foreground-scalar',
+    modelId: EMBEDDING_MODEL_ID,
     embedDocument: text => mock.embedDocument(text),
     embedQuery: text => mock.embedQuery(text),
-    embedDocumentAttributed: async text => ({ vector: overrides.get(text) ?? await mock.embedDocument(text), binding: 'cpu/q8' }),
+    embedDocumentAttributed: async text => ({ vector: overrides.get(text) ?? await mock.embedDocument(text), binding: 'webgpu/fp16', attribution: GPU_ATTR }),
   };
 }
 
@@ -144,7 +146,7 @@ describe('backfill result writes only rows its claim still owns', () => {
     const committed = { row: fullRow(target), vector: vectorBytes(target), attribution: attribution(target) };
     expect(committed.row).toMatchObject({ content: B, version: 2, embedding_status: 'complete' });
     expect(committed.vector).toEqual(await mockBytes(B));
-    expect(committed.attribution).toEqual({ execution_binding: 'cpu/q8', embedding_path: 'scalar' });
+    expect(committed.attribution).toEqual({ execution_binding: 'webgpu/fp16', embedding_path: 'scalar' });
 
     gated.release();
     const embedded = await drain;
@@ -168,7 +170,7 @@ describe('backfill result writes only rows its claim still owns', () => {
 
     // A → B → A, both foreground writes embedded; the second yields distinct scalar numerics.
     await updateEntry(db, { entry_id: 'fresh-aba', version: 1, content: B }, foregroundProvider());
-    const foregroundA = filled(0.07);
+    const foregroundA = new Float32Array(768); foregroundA[7] = 1;
     await updateEntry(db, { entry_id: 'fresh-aba', version: 2, content: A }, foregroundProvider(new Map([[A, foregroundA]])));
     const committed = fullRow(target);
     expect(committed).toMatchObject({ content: A, version: 3, embedding_status: 'complete' });
@@ -178,7 +180,7 @@ describe('backfill result writes only rows its claim still owns', () => {
     const embedded = await drain;
 
     expect(vectorBytes(target)).toEqual(bytesOf(foregroundA));
-    expect(attribution(target)).toEqual({ execution_binding: 'cpu/q8', embedding_path: 'scalar' });
+    expect(attribution(target)).toEqual({ execution_binding: 'webgpu/fp16', embedding_path: 'scalar' });
     expect(fullRow(target)).toEqual(committed);
     expect(embedded).toBe(0);
   });
@@ -194,7 +196,7 @@ describe('backfill result writes only rows its claim still owns', () => {
     await updateEntry(db, { entry_id: 'fresh-reclaim', version: 1, content: B }, null);
     expect(fullRow(target)).toMatchObject({ content: B, embedding_status: 'pending', version: 2 });
     // ... and a second worker claims B and awaits its own provider.
-    const second = gatedBatchProvider('cpu/q8');
+    const second = gatedBatchProvider('webgpu/fp16');
     const secondDrain = backfillStateEntryEmbeddings(db, second.provider, 16);
     expect(second.calls).toEqual([[B]]);
     expect(fullRow(target)).toMatchObject({ content: B, embedding_status: 'in_progress' });
@@ -210,7 +212,7 @@ describe('backfill result writes only rows its claim still owns', () => {
     expect(await secondDrain).toBe(1);
     expect(fullRow(target)).toMatchObject({ content: B, embedding_status: 'complete', version: 2 });
     expect(vectorBytes(target)).toEqual(await mockBytes(B));
-    expect(attribution(target)).toEqual({ execution_binding: 'cpu/q8', embedding_path: 'batch' });
+    expect(attribution(target)).toEqual({ execution_binding: 'webgpu/fp16', embedding_path: 'batch' });
   });
 
   test('per-item failure branch: a provider null for a stale claim does not mark the foreground-completed row failed', async () => {
@@ -231,7 +233,7 @@ describe('backfill result writes only rows its claim still owns', () => {
 
     expect(fullRow(target)).toEqual(committed);
     expect(vectorBytes(target)).toEqual(await mockBytes(B));
-    expect(attribution(target)).toEqual({ execution_binding: 'cpu/q8', embedding_path: 'scalar' });
+    expect(attribution(target)).toEqual({ execution_binding: 'webgpu/fp16', embedding_path: 'scalar' });
     expect(embedded).toBe(1);
     expect(fullRow(innocent).embedding_status).toBe('complete');
   });
@@ -248,7 +250,7 @@ describe('backfill result writes only rows its claim still owns', () => {
       entry_id: 'fresh-superseded',
       new_content: 'replacement decision content',
       reason: 'CP-stm-080 Part C freshness test',
-    }, new MockEmbeddingProvider());
+    }, new ProvenanceMockEmbeddingProvider());
     const supersededRow = fullRow(target);
     expect(supersededRow).toMatchObject({ content: A, embedding_status: 'in_progress' });
     expect(supersededRow.invalid_at).not.toBeNull();

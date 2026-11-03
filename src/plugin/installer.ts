@@ -19,6 +19,8 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { samsDebug } from '../core/debug.js';
+import { hostXdgDir } from './config.js';
+import { resolveStateManagerDefinition, type StateManagerDefinitionMode } from './state-manager-definition.js';
 
 // ─── Types ──────────────────────────────────────────────────
 
@@ -99,18 +101,11 @@ export function getTemplatesDir(): string {
 // ─── OpenCode Config Directory ──────────────────────────────
 
 /**
- * Resolve the OpenCode configuration directory.
- * Uses XDG_CONFIG_HOME convention:
- *   - XDG_CONFIG_HOME env var → {XDG_CONFIG_HOME}/opencode/
- *   - Windows fallback: APPDATA or ~/AppData/Roaming
- *   - Unix fallback: ~/.config
+ * Resolve the OpenCode configuration directory the way the host does (CP-stm-092 P6):
+ * {XDG_CONFIG_HOME || <home>/.config}/opencode on every platform (hostXdgDir).
  */
 export function resolveOpenCodeConfigDir(environment: NodeJS.ProcessEnv = process.env): string {
-  const xdgConfigHome = environment.XDG_CONFIG_HOME
-    || (process.platform === 'win32'
-      ? (environment.APPDATA ?? join(environment.HOME ?? '', 'AppData', 'Roaming'))
-      : join(environment.HOME ?? '', '.config'));
-  return join(xdgConfigHome, 'opencode');
+  return join(hostXdgDir('config', environment), 'opencode');
 }
 
 // ─── YAML Frontmatter Preservation ──────────────────────────
@@ -140,8 +135,17 @@ export function replaceFrontmatterField(content: string, field: string, newValue
 
 // ─── Installation Logic ─────────────────────────────────────
 
-/** Fields to preserve from existing agent files across template overwrites */
-const PRESERVED_FRONTMATTER_FIELDS = ['model'];
+/**
+ * Remove a field's line from the YAML frontmatter only (CP-stm-092 P5).
+ * Returns the content unchanged if there is no frontmatter or no such line.
+ */
+export function removeFrontmatterField(content: string, field: string): string {
+  const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!fmMatch) return content;
+  const block = fmMatch[0];
+  const stripped = block.replace(new RegExp(`^${field}:.*\\r?\\n`, 'm'), '');
+  return stripped === block ? content : stripped + content.slice(block.length);
+}
 
 /**
  * Compare a package template against a deployed file and sync if needed.
@@ -171,15 +175,8 @@ export function syncFile(sourceContent: string, targetPath: string, isAgentFile:
   }
 
   // Different → overwrite, but preserve user settings in agent files
-  let contentToWrite = sourceContent;
-  if (isAgentFile) {
-    for (const field of PRESERVED_FRONTMATTER_FIELDS) {
-      const existingValue = extractFrontmatterField(existingContent, field);
-      if (existingValue) {
-        contentToWrite = replaceFrontmatterField(contentToWrite, field, existingValue);
-      }
-    }
-  }
+  const contentToWrite = isAgentFile
+    ? resolveStateManagerDefinition(sourceContent, existingContent).markdown : sourceContent;
 
   // A preserved user model can make the deployed bytes intentionally differ
   // from the package template. Compare after preservation so repeated startup
@@ -205,12 +202,15 @@ export function syncFile(sourceContent: string, targetPath: string, isAgentFile:
 export function installTemplates(
   configDir?: string,
   templatesDir?: string,
+  stateManagerDefinition: StateManagerDefinitionMode = 'bundled',
 ): InstallResult[] {
   const openCodeConfigDir = configDir ?? resolveOpenCodeConfigDir();
   const srcTemplatesDir = templatesDir ?? getTemplatesDir();
   const results: InstallResult[] = [];
 
   for (const mapping of TEMPLATE_MANIFEST) {
+    // External canonical definitions are intentionally not managed on disk or projected at runtime.
+    if (mapping.source === 'agent/state-manager.md' && stateManagerDefinition === 'external') continue;
     const sourcePath = join(srcTemplatesDir, mapping.source);
     const targetPath = join(openCodeConfigDir, mapping.target);
 

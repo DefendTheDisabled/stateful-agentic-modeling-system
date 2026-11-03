@@ -1,6 +1,6 @@
 # SAMS - Embedding Incident Containment (Developer Contract)
 Author: Partner-Opus 2026-08-27T05:47-05:00
-Edited by: Partner-GPT 2026-10-08T23:36-05:00 — CP-stm-079: remove system-prompt visibility claims; search metadata and toast stay live.
+Edited by: Associate-GPT 2026-10-24T23:13-05:00 — CP-stm-106 GPU-only recovery and narrowly scoped incident-time amendment.
 
 ---
 
@@ -157,6 +157,10 @@ Any other order permits a health failure or a first transition before the adapte
 
 Embedding diagnostics may contain only closed enumerations, opaque realm-local IDs, finite model/device facts, counts, and bounded duration buckets. **Forbidden:** raw message/name/stack/cause, raw error objects or `Record<string, unknown>` spreads, input/token/tensor/vector data, filesystem paths, environment or config contents, and message fingerprints or hashes - deterministic or otherwise.
 
+**CP-stm-106 amendment.** `R/gpu-incidents.jsonl` alone may carry absolute `at` and `bootEpochMs` for read-only OS event-log matching. It carries closed cause/phase/exit classes, bucketed durations/request counts/free memory and the in-flight request's kind, bounded item count and length class; never stderr payload. The classifier drains continuously, retains at most 256 transient carry bytes, and persists only its classes. The log rotates at 256 KiB to one `.1` file (512 KiB total). `sams_status` and the stored session-start line may carry absolute incident/retry times with the machine's UTC offset; search payloads still contain **no time value of any kind**. A vector-provenance input fingerprint is project data, not a diagnostic: it is never logged, emitted or reported (status exposes counts only).
+
+GPU mode is the default on every platform; CPU-only requires an explicit computer-layer CPU setting. A GPU failure never changes mode. The broker keeps one immediate GPU replacement episode (up to three fully unwound attempts); service failure exits with `gpu_context_lost`. The election-lock holder counts that generation once and enforces 30-second, 2-minute, then repeating 10-minute waits. Reboot retries immediately. The in-process rollback provider has no CPU tail and retains its restart-required terminal state. See [GPU incident diagnosis](gpu-incident-diagnosis.md) for operator roles and evidence limits.
+
 Two layers, deliberately separate. Conflating them is what produced a check that could not fail.
 
 **External release evidence.** Configured-build, plugin-set/loader, dependency-lock and runtime-bundle digests are *release* evidence. Any change to them invalidates the exclusivity census and requires a new census **before the changed build is released**. None of it is bound into the runtime guard, and there is **no per-invocation integrity comparison** - Rev 25 deleted that, because no independent expected operand ever reached a running process, so both sides derived from the same live module and the check could never fail. Do not reintroduce it; §12.5 item 10 forbids the field, the setter and the reason code by name.
@@ -185,6 +189,27 @@ A running process also **cannot self-detect** that its resident closure has dive
 ## 4. Testing this subsystem
 
 All tests run through CP-064's supervised entrypoint: `bun run test -- <selectors>` or `bun run test`. **Raw `bun test` fails closed.** Never patch the harness under CP-062 authority.
+
+### Broker repair outcome (CP-stm-093 A1)
+
+The broker monitor reports `repaired` and `repair_successor_elected` only when election
+actually hands off an elected successor. If the old tree was terminated (or already dead)
+but election refuses or the issued spawn fails, it reports `successor_not_started` and
+`repair_successor_not_started`. This still counts as entering repair, not as starting a
+supervisor. The client returns `not_repaired` without polling ten seconds for an unstarted
+successor; its availability reason remains the original discovery-derived reason. A later
+call may use a successor another client subsequently starts. Actual issued-spawn failure
+accounting, elected repair, and death-before-successor requirements are unchanged.
+
+### Interpreter preflight (CP-stm-093 A2)
+
+Both real client recovery roots qualify the Bun script interpreter before entering election
+or repair. A proof timeout is retryable and uncounted: no generation/pair/exit-marker edit,
+old-owner termination, or issued-spawn failure. The running supervisor passes its matching
+executing-script receipt to the worker host, so cold and replacement workers need no
+metadata-probe child. Source and real compiled Windows OpenCode are separate acceptance
+arms. See [the broker launch contract](embedding-broker.md) for proof, cache and environment
+boundaries. This does not supply a missing model or change device policy.
 
 ### The paired privacy oracle
 
@@ -221,3 +246,21 @@ The durable fix is to **calibrate the instrument before trusting its result**: p
 - **A behaviour-substituting carrier *inside* the realm defeats both singletons.** It is excluded by the §2.0 precondition rather than defended against, and it can falsify guard state, health state, both visibility surfaces, the claim decision, and the carrier disclosure itself. No test and no statement in this document claims otherwise; the accompanying Proxy fixtures characterize the boundary, they do not defend it.
 - **`hook_enabled: false`** does not disable search metadata, toast or operational logging. Availability is not a system-instruction contribution under any hook setting.
 - **`EMBEDDING_INIT_UNAVAILABLE_MS` is provisional** pending a cold-start measurement, and is labelled so wherever it appears.
+
+## 6. Explicit broker model root (CP-stm-097 Part A)
+
+The supervisor's existing `cacheRoot` is the actual model root **M**, containing `<model-id>/...`, not an XDG base. The worker receives required private `--models-root <absolute-path>` alongside `--profile`; it uses M for both its actual closure digests and its absolute SDK load. Broker mode is local-files-only, with remote access and SDK model-cache substitution disabled and read back before construction. Child `XDG_CACHE_HOME` is retained for compatibility, not used to reconstruct the model root. Public model ID, profile fields, prefixes, pooling, normalization, attribution, native lifecycle and failure accounting remain unchanged. The explicitly selected in-process rollback retains its existing default cache/download behavior.
+
+This part supplies no downloader, cache migration or cleanup. Missing canonical files fail rather than falling back to a nested cache or mutable remote `main`. A WebGPU-only canonical cache remains usable on WebGPU, but a later CPU replacement needs its CPU file; without it ordinary counted start failures remain possible. Part A adds no supervisor pre-start hash and does not remove the existing synchronous host expected-profile hash.
+
+### Canonical merge and code rollback precondition (§4.2.1)
+
+Field this code from an unmerged named worktree. **Before changing canonical source in either direction, establish freshly that no loaded or deferred-spawn supervisor can target that checkout with old/new incompatible worker argv.** Moving the selector, Git equality, a new window, or a census of model PIDs alone does not establish this. An older healthy supervisor may be reused by new clients and later spawn the now-changed worker file.
+
+The selector/field owner must bind actual supervisor identity/start and loaded-build evidence to its spawn-time worker-entry path, resolve canonical aliases, release older consumers, and protect the check-to-mutation interval against new canonical launches. Unknown holders/admission scope block the merge or rollback. No restart/kill authority follows from this document.
+
+### Nested-copy reclaim is separate (§4.2.2)
+
+Keep the nested copy untouched through implementation, tests and initial fielding. After actual A supervisor/worker/root and CPU/WebGPU/output acceptance, release old loaded **and deferred-spawn** consumers and explicitly retire/release **every designated runnable pre-A rollback/recovery build** that needs the nested layout. If one remains required, keep the duplicate. Field acceptance or closed windows alone do not release future recovery consumers; retained Git history alone does not invent one.
+
+Check other copy/evaluation/retention/supply holds, then compare current **full SHA-256 strings and exact sizes of all five files** immediately before separately authorized disposition. Earlier equality is not a currency check. Remove only the attested duplicate model subtree and separately proved empty owned parents; stop for extra files, links, unknown ownership/readers or holds. No broad `M/sams`, `M/bun`, another model or staging cleanup. Report logical bytes separately from measured free-space change. Do not delete the live duplicate to manufacture a nondependence test: use an isolated nested-absent, network-denied fixture instead.

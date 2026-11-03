@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { getStatus } from '../../src/read/status.js';
 import { createSessionIndexRunner, SESSION_INDEX_LAST_RUN_KEY } from '../../src/session/session-index-run.js';
 import { createOwnerToken } from '../../src/core/single-flight-registry.js';
-import { createOpenCodeTestDb, ensureSessionFTS, PROJECT_IDS } from '../session/session-test-helpers.js';
+import { createOpenCodeTestDb, ensureSessionFTS, PROJECT_IDS, testOwnership } from '../session/session-test-helpers.js';
 import { fixture, meta, snapshot } from '../fixtures/cp084.js';
 
 const opened: Database[] = [];
@@ -117,7 +117,7 @@ function realRunner() {
   ensureSessionFTS(db);
   const abort = new AbortController();
   const runner = createSessionIndexRunner({ samsDb: db, sessionDb,
-    dbPath: join(process.env.TEMP!, `r1-${crypto.randomUUID()}-sams.db`), projectId: PROJECT_IDS.MAIN, vecAvailable,
+    dbPath: join(process.env.TEMP!, `r1-${crypto.randomUUID()}-sams.db`), ownership: testOwnership(), vecAvailable,
     embeddingProvider: null, owner: createOwnerToken('status-r1'), signal: abort.signal });
   return { db, runner, abort };
 }

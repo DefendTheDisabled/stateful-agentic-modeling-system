@@ -43,7 +43,7 @@
  * to the cross-generation bound.
  */
 
-import type { CustodyBackend, SingletonScope } from './custody-backend.js';
+import type { BrokerCustodyBackend, LinuxModelOwnerProof, SingletonScope } from './custody-backend.js';
 import { generateNonce, generateToken } from './protocol.js';
 import {
   branchFor,
@@ -55,7 +55,7 @@ import {
 import type { ProbeFn } from './discovery.js';
 import { resolveRuntimeDirectoryWithBranch, runtimeDirectoryIdentity, withGenerationPair } from './discovery.js';
 import type { ExecutionProvider } from './execution-profile.js';
-import { buildBrokerLaunchSpec, ensureSafeWorkingDirectory } from './launch.js';
+import { buildBrokerLaunchSpec, ensureSafeWorkingDirectory, interpreterProofMatches, type InterpreterProof } from './launch.js';
 import { buildSupervisorArgv } from './supervisor.js';
 import {
   type ElectionBlock,
@@ -72,7 +72,10 @@ import {
   writeEndpoint,
   writeGenerations,
   writeToken,
+  advanceGpuRecovery, gpuRecoveryBlock, initialGpuRecovery, machineBootEpochMs,
+  readGpuRecovery, sameGpuRecoveryBoot, supervisorExitModifiedAtMs, writeGpuRecovery,
 } from './failure-record.js';
+import { failedGenerationIncident } from './gpu-incidents.js';
 import type { AclVerifier } from './failure-record.js';
 
 /* ------------------------------------------------------------------------- */
@@ -184,7 +187,7 @@ export const ELECTION_LEASE_POLL_MS = 25;
  * rather than an error.
  */
 export function createCustodyElectionLock(
-  custody: CustodyBackend,
+  custody: BrokerCustodyBackend,
   pollMs: number = ELECTION_LEASE_POLL_MS,
 ): ElectionLock {
   return {
@@ -306,10 +309,12 @@ export interface ElectionLiveness {
  *
  * ## The cold start costs no tree call, and that is deliberate
  *
- * `client.ts` reaches an election only on `no_supervisor` — records **absent** — so the
- * common path answers `dead` from the paired read alone, with no probe and no FFI.
+ * Windows `client.ts` reaches election only on `no_supervisor` — records
+ * **absent** — so that path answers `dead` from the paired read alone, with no
+ * probe/FFI. CP-stm-093 Linux also admits a structurally torn pair and consults
+ * model-owner liveness for both absent and torn records, before any mutation.
  *
- * **A live tree with no records is therefore not detected here, and the residual is stated
+ * **On Windows, a live tree with no records is therefore not detected here, and the residual is stated
  * rather than hidden.** Consulting the tree on an absent pair was considered and rejected:
  * §4.11.5's idle choreography removes the pair *before* the supervisor exits, so there is a
  * real window in which records are absent and the tree is still alive, and refusing there
@@ -320,6 +325,8 @@ export interface ElectionLiveness {
  * generation's records away.
  */
 export function createElectionLiveness(deps: {
+  /** Linux must ask about ownership even when the pair is absent. Windows keeps its shortcut. */
+  readonly inspectAbsentPair?: boolean;
   /** {@link createCustodyTreeOps}'s `treeLiveness`, structurally. See above. */
   readonly treeLiveness: (runtimeDirectory: string) => Promise<'alive' | 'dead' | 'unavailable'>;
   /** One connect-and-handshake attempt — the same {@link ProbeFn} discovery uses. */
@@ -348,6 +355,7 @@ export function createElectionLiveness(deps: {
 
       if (!probed.ok) {
         if (probed.read.status === 'absent') {
+          if (deps.inspectAbsentPair) return fromTree(runtimeDirectory, 'no pair; Linux owner check');
           return { liveness: 'dead', detail: 'no generation records — cold start' };
         }
         // A torn or corrupt pair cannot be probed at all, so the tree is the only instrument
@@ -470,6 +478,7 @@ export type SpawnSupervisorFn = (params: {
   endpoint: string;
   runtimeDirectory: string;
   executionProvider: ExecutionProvider;
+  supervisorGeneration?: number;
 }) => Promise<void>;
 
 /**
@@ -483,6 +492,8 @@ export type SpawnSupervisorFn = (params: {
  * configuration it has no opinion about.
  */
 export interface SupervisorSpawnConfig {
+  readonly llamaUnitItems?: 1 | 2 | 4 | 8;
+  readonly artifactReceiptPath?: string;
   /** Absolute path of `supervisor-main.ts`, the process entry (§7.2a composition (a)). */
   readonly supervisorEntry: string;
   /** Absolute path of `worker.ts`, which the supervisor's `WorkerHost` will spawn. */
@@ -509,6 +520,8 @@ export interface SupervisorSpawnConfig {
   /** §7.2a: `process.execPath` is not assumed correct, because OpenCode launches through
    *  `bun x bun@1.3.14`. Supplied explicitly where the caller knows better. */
   readonly interpreterPath?: string;
+  /** Completed client/library preflight, before entering elect/monitor and their accounting. */
+  readonly interpreterProof: InterpreterProof;
 }
 
 /**
@@ -538,9 +551,12 @@ export interface SupervisorSpawnConfig {
  */
 export function createSupervisorSpawn(
   config: SupervisorSpawnConfig,
-  custody: CustodyBackend,
+  custody: BrokerCustodyBackend,
 ): SpawnSupervisorFn {
-  return async ({ endpoint, runtimeDirectory, executionProvider }): Promise<void> => {
+  if (!interpreterProofMatches(config.interpreterProof, config.interpreterPath ?? process.execPath,
+    undefined, config.buildIdentity)) throw new Error('supervisor interpreter proof required before election');
+  return async ({ endpoint, runtimeDirectory, executionProvider, supervisorGeneration }): Promise<void> => {
+    if (custody.platform === 'linux' && executionProvider !== 'cpu') throw new Error('linux_provider_unqualified');
     // §4.8 step 4's fixed safe working directory. Created here rather than assumed: the
     // election lock holder is the last actor before a process exists, and nothing earlier in
     // the chain owns `R/run` (see `ensureSafeWorkingDirectory`).
@@ -559,12 +575,24 @@ export function createSupervisorSpawn(
         buildIdentity: config.buildIdentity,
         executionProvider,
         idleShutdownMs: config.idleShutdownMs,
+        ...(config.llamaUnitItems === undefined ? {} : { llamaUnitItems: config.llamaUnitItems }),
+        ...(config.artifactReceiptPath === undefined ? {} : { artifactReceiptPath: config.artifactReceiptPath }),
       }),
       workingDirectory: workingDirectory.path,
       cacheRoot: config.cacheRoot,
       interpreterPath: config.interpreterPath,
+      interpreterProof: config.interpreterProof,
     });
     if (!spec.ok) throw new Error(`supervisor launch spec: ${spec.reason}`);
+
+    if (custody.platform === 'linux') {
+      if (!Number.isSafeInteger(supervisorGeneration) || supervisorGeneration! <= 0) throw new Error('linux_generation_unqualified');
+      const launched = await custody.spawnSupervisor({ executablePath: spec.spec.interpreter,
+        arguments: spec.spec.arguments, workingDirectory: spec.spec.workingDirectory, environment: spec.spec.environment },
+        { endpoint, supervisorGeneration: supervisorGeneration! });
+      launched.dispose();
+      return;
+    }
 
     const tree = await custody.deriveTreeAddress(runtimeDirectory);
     if (!tree.ok) throw new Error(`tree address: ${tree.failure.reason}`);
@@ -599,6 +627,13 @@ export function createSupervisorSpawn(
 }
 
 export interface ElectionDependencies {
+  readonly bootEpochMs?: () => number;
+  /** Fault-injection seam, after each durable reconciliation boundary. */
+  readonly afterReconcileWrite?: (boundary: 'recovery' | 'generations' | 'marker_cleared') => void;
+  /** Linux exact dead-socket cleanup, under this lease and before pair rotation. */
+  readonly beforeIssue?: () => void;
+  readonly freshEndpoint?: (runtimeDirectory: string) => string;
+  readonly validateModelOwnerProof?: (proof: LinuxModelOwnerProof) => boolean;
   readonly lock: ElectionLock;
   /**
    * §4.11.5's under-lock liveness re-probe. **Required, not optional**, and that is the whole
@@ -617,6 +652,7 @@ export interface ElectionDependencies {
 }
 
 export interface ElectionRequest {
+  readonly modelOwnerProof?: LinuxModelOwnerProof;
   readonly runtimeDirectory: string;
   /** The profile the elected supervisor would run. Stage A is `cpu` (§9.1 item 1). */
   readonly executionProvider: ExecutionProvider;
@@ -692,6 +728,10 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
   if (handle === null) return { status: 'lost_race', reason: 'lock_unavailable' };
 
   try {
+    if (request.heldLock && deps.validateModelOwnerProof
+      && (!request.modelOwnerProof || !deps.validateModelOwnerProof(request.modelOwnerProof))) {
+      return { status: 'liveness_unanswerable', detail: 'Linux handed-lease model-owner proof does not match' };
+    }
     // ---- the under-lock liveness re-probe, BEFORE ANY issuance step ------------------
     //
     // §4.11.3 already owns this idiom for repair — *"one final under-lock record re-probe"*
@@ -741,12 +781,54 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
       ? generationsRead.record
       : initialGenerations();
 
+    const exitRead = readSupervisorExit(dir, deps.verifyAcl);
+    const now = deps.nowMs();
+    const bootEpoch = deps.bootEpochMs?.() ?? machineBootEpochMs(now);
+    const recoveryRead = readGpuRecovery(dir, deps.verifyAcl);
+    if (recoveryRead.status === 'unreadable') return { status: 'records_unusable', detail: 'gpu-recovery unreadable' };
+    let recovery = recoveryRead.status === 'ok' && sameGpuRecoveryBoot(recoveryRead.record, bootEpoch)
+      ? recoveryRead.record : null;
+    let recoveryChanged = recoveryRead.status === 'invalid'
+      || (recoveryRead.status === 'ok' && recovery === null);
     const reconciliation = reconcilePriorGeneration(
       current,
-      readSupervisorExit(dir, deps.verifyAcl),
-      deps.nowMs(),
+      exitRead,
+      now,
       deps.failureBound,
     );
+
+    if (reconciliation.priorClass === 'gpu_context_lost') {
+      let markerAt: number | null;
+      try { markerAt = supervisorExitModifiedAtMs(dir); }
+      catch { return { status: 'records_unusable', detail: 'supervisor-exit metadata unreadable' }; }
+      if (markerAt !== null && markerAt < bootEpoch) {
+        // Old boot's failure is already in history, not a failure of this boot.
+        recovery = initialGpuRecovery(bootEpoch);
+        recoveryChanged = true;
+      } else if (recovery?.countedGeneration !== current.generationsOpened) {
+        const incident = failedGenerationIncident(dir, current.generationsOpened);
+        recovery = advanceGpuRecovery(recovery, now, bootEpoch, {
+          generationsOpened: current.generationsOpened, servedStable: incident?.servedStable,
+        });
+        recoveryChanged = true;
+      }
+    }
+
+    // Before clearing a marker, ALWAYS durably write recovery then reconciled
+    // generations. A crash at any boundary cannot recount this generation.
+    // Pollers without a marker only read and compare: they move no deadline.
+    const needsReconciliation = exitRead.status !== 'absent' || reconciliation.priorClass !== 'none';
+    if (needsReconciliation || recoveryChanged) {
+      if (recovery !== null || recoveryChanged) {
+        recovery ??= initialGpuRecovery(bootEpoch);
+        writeGpuRecovery(dir, recovery);
+        deps.afterReconcileWrite?.('recovery');
+      }
+      writeGenerations(dir, reconciliation.record);
+      deps.afterReconcileWrite?.('generations');
+      clearSupervisorExit(dir);
+      deps.afterReconcileWrite?.('marker_cleared');
+    }
 
     // ---- the two gates, both BEFORE any issuance -------------------------------------
     const blocked = electionBlock(reconciliation.record, deps.nowMs(), deps.failureBound);
@@ -754,12 +836,17 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
       // Persist the classification even though we are refusing: the failure we just counted
       // must survive, or a client that refuses and exits leaves the count where it was and
       // the loop resets one refusal at a time.
-      writeGenerations(dir, reconciliation.record);
-      clearSupervisorExit(dir);
       return { status: 'blocked', reason: blocked };
     }
 
-    // §4.11.6 / §4.10 — **the GPU-posture REFUSAL is retired here; the fallback is CPU.**
+    // CP-stm-106: recovery is a timed refusal, never a CPU latch. The old
+    // generations schema remains readable; old blocked postures read allowed.
+    if (request.executionProvider !== 'cpu'
+      && gpuRecoveryBlock(recovery, now, bootEpoch, request.userAuthorizedGpu)) {
+      return { status: 'gpu_blocked' };
+    }
+
+    /* Historical CP-063 fallback rationale (superseded by CP-stm-106).
     //
     // `gpuPosture` is still carried across supervisor death by the record, so the knowledge of
     // a lost GPU context still reaches this client. What changed is what that knowledge does.
@@ -796,10 +883,12 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
     // also owes §4.11.6's text — that section still says a successor *"does not spawn a worker
     // without explicit user or operator action."*
 
+    */
     // ---- issuance, in §4.11.5's NORMATIVE order --------------------------------------
     // Consume the prior marker first, so a stale one cannot later be credited to this
     // generation, and clear any stale pair unconditionally (§4.11.5: "The next lock holder
     // removes any stale matched pair before rotating both unconditionally").
+    deps.beforeIssue?.();
     clearSupervisorExit(dir);
     removeGenerationPair(dir);
 
@@ -812,7 +901,7 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
       token.fill(0);
     }
 
-    const endpoint = freshEndpointName(dir);
+    const endpoint = deps.freshEndpoint ? deps.freshEndpoint(dir) : freshEndpointName(dir);
     writeEndpoint(dir, endpoint);                                // 2. endpoint
 
     const opened = reconciliation.record.generationsOpened + 1;
@@ -896,7 +985,7 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
       // `request.executionProvider` verbatim — the elector's belief, handed to the process
       // that must act on it. Before the sixth flag this value stopped here and the spawned
       // supervisor defaulted to CPU (see the §4.11.6 note above).
-      await deps.spawn({ endpoint, runtimeDirectory: dir, executionProvider: request.executionProvider });
+      await deps.spawn({ endpoint, runtimeDirectory: dir, executionProvider: request.executionProvider, supervisorGeneration: opened });
     } catch (error) {
       // `generationsOpened` is deliberately NOT rolled back. A supervisor that could not
       // start IS a failure, and the next election must count it. Rolling back would hide a

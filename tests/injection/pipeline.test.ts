@@ -13,6 +13,7 @@ import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
 import { getContext, resolveSessionBoundary } from '../../src/injection/pipeline.js';
 import { formatInjection, formatStateBlock, measureStateBlock, START_INDEX_LEGEND, formatStartIndexOmission } from '../../src/injection/formatting.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { AttributedMockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 import type { GetContextInput, SnapshotRepresentation } from '../../src/types.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 
@@ -341,7 +342,8 @@ describe('getContext — basic pipeline', () => {
 
   test('scoring_mode is query_aware only when a usable query vector evaluated the match gate', async () => {
     seedUnrepresentedCandidates(30); // a non-empty index pool, so the evaluation has candidates
-    const provider = new MockEmbeddingProvider();
+    // CP-stm-106 G1 (§2.3.4, §2.4.4): the start's question vector must carry its space to be usable.
+    const provider = new AttributedMockEmbeddingProvider();
     // A prompt with no provider, a blank prompt, or a disabled index never embeds: base.
     const unembedded = await getContext(db, { session_id: 'ses_test', max_tokens: 25000, user_prompt: 'prepare for depositions' });
     expect(unembedded.metadata.scoring_mode).toBe('base');
@@ -368,10 +370,12 @@ describe('getContext — with embeddings', () => {
     // 0.65 admission cosine against the registered query vector (13 / sqrt(400)).
     seedUnrepresentedCandidates(30);
     const padded = (head: number[]) => new Float32Array([...head, ...Array(768 - head.length).fill(0)]);
-    const provider = new MockEmbeddingProvider();
+    // CP-stm-106 G1 (§2.3.4, §2.4.4): an attributed question vector, and provenance for the planted vector below.
+    const provider = new AttributedMockEmbeddingProvider();
     provider.registerQueryEmbedding('prepare for upcoming depositions', padded([1]));
     const matched = db.query<{ id: number }, [string]>('SELECT id FROM state_entries WHERE entry_id = ?').get('test-entry-003')!.id;
     db.prepare('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(matched, padded([13, 15, 2, 1, 1]));
+    attestTestVectors(db, 'vec_state_entries', [matched]);
 
     const without = await getContext(db, { session_id: 'ses_test', max_tokens: 25000 });
     const result = await getContext(db, {
@@ -385,7 +389,8 @@ describe('getContext — with embeddings', () => {
     expect(result.metadata.match_list_enabled).toBe(true);
     expect(result.snapshot!.index.find(e => e.entry_id === 'test-entry-003')!.heads.match).toBe(1);
     expect(formatStateBlock(result)).toContain('- test-entry-003 · Opposing counsel tends to delay depositions · observation ·');
-    expect(formatStateBlock(result)).toMatch(/test-entry-003 [^\n]* \(match, revised \d+d ago\)/);
+    // CP-stm-117 C3: the reason is the match head's own ordinal.
+    expect(formatStateBlock(result)).toMatch(/test-entry-003 [^\n]* \(opening #1, revised \d+d ago\)/);
     // Similarity selects no full body and fills no Tier 2: the held model is unchanged.
     expect(result.tier_2_content).toEqual([]);
     expect(result.tier_1_content.map(e => e.entry_id)).toEqual(without.tier_1_content.map(e => e.entry_id));
@@ -493,7 +498,7 @@ describe('getContext — recent changes (B7 replaces the boundary delta)', () =>
     expect(events[0].entry_id).toBe('test-entry-008');   // created 2026-03-06T11:42
     expect(events.at(-1)!.entry_id).toBe('test-entry-004'); // created 2026-02-13T10:00
     expect(result.snapshot!.changed_last_seven_days).toBe(0);
-    expect(formatStateBlock(result)).toContain('(These are the 13 most recently changed entries, back to 2026-02-13; 0 entries changed in the last 7 days.)');
+    expect(formatStateBlock(result)).toContain('(These 13 lines show the most recently changed entries, each entry once with any replaced versions counted, back to 2026-02-13; 0 entries changed in the last 7 days.)');
   });
 
   test('no session_id: no boundary, no delivery rows, snapshot still composed', async () => {

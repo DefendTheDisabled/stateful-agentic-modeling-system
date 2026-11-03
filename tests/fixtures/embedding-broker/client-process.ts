@@ -63,6 +63,7 @@ import { join } from 'node:path';
 
 import { AvailabilitySeam, type AvailabilityUpdate } from '../../../src/embedding/broker/availability.js';
 import { BrokerClient, type AutoStartConfig } from '../../../src/embedding/broker/client.js';
+import { BrokerEmbeddingProvider } from '../../../src/embedding/broker/provider.js';
 import {
   RUNTIME_DEFAULT_SESSION_OPTIONS,
   archNameFor,
@@ -73,11 +74,11 @@ import {
   modelClosureFor,
   osNameFor,
   readDependencyVersion,
+  type BindingId,
   type ComparedCore,
   type ProfileBinding,
 } from '../../../src/embedding/broker/execution-profile.js';
 import type { RequestKind, ServiceClass } from '../../../src/embedding/broker/protocol.js';
-import { resolveModelsRoot } from '../../../src/embedding/broker/worker.js';
 
 /* ------------------------------------------------------------------------- */
 /* The job                                                                    */
@@ -129,6 +130,8 @@ export interface ClientResultItem {
   /** Base64 of the raw Float32 bytes — the oracle's convention, so comparison is bitwise. */
   readonly vectorB64: string | null;
   readonly dimensions: number | null;
+  /** Real same-call attribution for document jobs; null for other wire kinds or no vector. */
+  readonly producingBinding: BindingId | null;
 }
 
 export interface ClientResult {
@@ -165,9 +168,10 @@ const MODEL_DIMENSIONS = 768;
  */
 export function reconstructExpectedProfile(
   packageRoot: string,
+  modelsRoot: string,
   binding: ProfileBinding = { executionProvider: 'cpu', dtype: 'q8' },
 ): ComparedCore {
-  const artifactBase = join(resolveModelsRoot(), ...MODEL_ID.split('/'));
+  const artifactBase = join(modelsRoot, ...MODEL_ID.split('/'));
 
   const os = osNameFor();
   const arch = archNameFor();
@@ -223,9 +227,9 @@ async function main(): Promise<number> {
   ev({ ev: 'started', pid: process.pid, autoStart: job.autoStart });
 
   const packageRoot = join(import.meta.dir, '..', '..', '..');
-  const expectedProfile = reconstructExpectedProfile(packageRoot, binding);
+  const expectedProfile = reconstructExpectedProfile(packageRoot, job.cacheRoot, binding);
   const canonicalProfile = canonicalComparedCore(expectedProfile);
-  ev({ ev: 'profile_reconstructed', modelsRoot: resolveModelsRoot(), binding: formatProfileBinding(binding) });
+  ev({ ev: 'profile_reconstructed', modelsRoot: job.cacheRoot, binding: formatProfileBinding(binding) });
 
   const availability: AvailabilityUpdate[] = [];
   const seam = new AvailabilitySeam();
@@ -249,6 +253,7 @@ async function main(): Promise<number> {
     {
       runtimeDirectory: job.runtimeDirectory,
       expectedProfile,
+      embeddingMode: binding.executionProvider === 'cpu' ? 'cpu_only' : 'gpu',
       handshakeTimeoutMs: job.handshakeTimeoutMs,
     },
     {
@@ -284,21 +289,30 @@ async function main(): Promise<number> {
   }
 
   const items: ClientResultItem[] = [];
+  const provider = new BrokerEmbeddingProvider(client, job.serviceClass);
   let error: string | null = null;
   const embedStart = Date.now();
   try {
     for (const item of job.items) {
       ev({ ev: 'embed_begin', id: item.id, kind: item.kind });
-      const vectors = await client.embed({
-        kind: item.kind,
-        texts: [item.text],
-        serviceClass: job.serviceClass,
-      });
-      const v = vectors[0] ?? null;
+      let v: Float32Array | null;
+      let producingBinding: BindingId | null = null;
+      if (item.kind === 'document') {
+        const attributed = await provider.embedDocumentAttributed(item.text);
+        v = attributed.vector;
+        producingBinding = attributed.binding;
+      } else {
+        // Preserve this fixture's exact wire kind for query/explicit one-item batch jobs.
+        const vectors = await client.embed({
+          kind: item.kind, texts: [item.text], serviceClass: job.serviceClass,
+        });
+        v = vectors[0] ?? null;
+      }
       items.push({
         id: item.id,
         vectorB64: v === null ? null : b64(v),
         dimensions: v === null ? null : v.length,
+        producingBinding,
       });
       process.stdout.write(`${item.id} ${v === null ? 'NULL' : b64(v)}\n`);
       ev({ ev: 'embed_end', id: item.id, got: v !== null, dims: v?.length ?? null });

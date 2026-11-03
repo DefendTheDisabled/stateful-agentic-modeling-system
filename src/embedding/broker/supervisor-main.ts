@@ -45,6 +45,7 @@ import { EXIT_SUPERVISOR_FATAL, fatalClassLine, fatalLine } from './constants.js
 // static closure that would `dlopen` on import; the deferred binding below is unaffected.
 import { createCustodyElectionLock } from './election.js';
 import { parseSupervisorArguments, runSupervisor } from './supervisor.js';
+import { executingInterpreterProof } from './launch.js';
 
 if (import.meta.main) {
   void (async (): Promise<void> => {
@@ -66,6 +67,19 @@ if (import.meta.main) {
     }
 
     try {
+      if (process.platform === 'linux') {
+        const launch = await import('./ffi-linux-launch.js');
+        if (!launch.consumeLinuxSupervisorLaunchInput()) process.exit(EXIT_SUPERVISOR_FATAL);
+        const linux = await import('./adapter-linux.js');
+        const custody = new linux.LinuxCustody(parsed.value.runtimeDirectory);
+        const code = await runSupervisor(parsed.value, {
+          custody, channel: new linux.LinuxChannel(custody, {}, '/tmp', parsed.value.endpoint),
+          interpreterProof: executingInterpreterProof(import.meta.path, parsed.value.buildIdentity),
+          electionLock: createCustodyElectionLock(custody),
+        });
+        process.exit(code);
+      }
+      if (process.platform !== 'win32') process.exit(EXIT_SUPERVISOR_FATAL);
       // **A string-literal DYNAMIC import, and both halves matter.**
       //
       // *Dynamic*: `adapter-win32.js` reaches `ffi-win32.ts`, which `dlopen`s kernel32 at
@@ -90,6 +104,7 @@ if (import.meta.main) {
       const code = await runSupervisor(parsed.value, {
         custody,
         channel: win32.createWindowsChannelAdapter(),
+        interpreterProof: executingInterpreterProof(import.meta.path, parsed.value.buildIdentity),
         // §4.9 / §4.11.5's teardown compare-and-remove runs under this lease.
         electionLock: createCustodyElectionLock(custody),
       });

@@ -458,6 +458,10 @@ const FROZEN_TOOL_NAMES = [
   'sams_write', 'sams_update', 'sams_supersede', 'sams_merge', 'sams_sql',
   'sams_rate_retrieval', 'sams_search', 'sams_get_state', 'sams_status', 'file_search',
   'session_list', 'session_read', 'session_search', 'session_info',
+  // CP-stm-104 adds the state-manager-only Search Console record tool, under its own authority.
+  'sams_finding',
+  // CP-stm-109 C2 adds the state-manager-only read-only citer lookup, under its own authority.
+  'sams_citers',
 ] as const;
 
 /**
@@ -499,8 +503,39 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // Re-pinned by CP-stm-087 (production build), which added migration 14 `cp087_search_observations`
     // (always) and 15 `cp087_search_coverage` (only when the compiled ranking family is b2c): CREATE-only,
     // declared by named constants like 11-13. Previous pin 4b144d3d.
+    //
+    // Re-pinned by CP-stm-094 E (SAMS agent/cp-stm-094), which adds migration 16
+    // `cp094_session_index_directories`: CREATE-only (the per-session ownership/source catalog,
+    // declared by named constant like 11-15) plus the one cursor/run-health reset for the changed
+    // indexing domain. Previous pin 0bd05536….
+    // The 2026-10-21 implementation audit (S-E1) then adds one refusal inside migration 16: an
+    // existing catalog with another definition aborts it before the reset (import of the
+    // table-definition comparison). No version, table, index or trigger added. Previous pin 697087f7….
+    // After the CP-093 C1 slot-16 collision (ISC 4431), runMigrations binds slot 16 to its name
+    // even when the max version is already past it (a foreign stamp refuses the run). No version,
+    // table, index or trigger added. Previous pin f80e1ae4….
+    // That refusal then uses schema.ts's shared slot reader and recovery message (audit M-E5/S-E3).
+    // Previous pin 3ef8a1b8….
+    // Re-pinned by CP-stm-104 v0.9, which adds migration 17 `cp104_history_write_id` (Principal's registry ruling, ISC
+    // 6169): one nullable state_history column, additive only, declared by named constant like 11-16, and slot 17 bound
+    // to its name like slot 16 (shared slot reader and message). No table, index or trigger. Previous pin de291d39..
+    // Then (Confirmation 6 I1) migration 17's number and name move to schema.ts and are re-exported here; no version,
+    // table, index or trigger added. Previous pin 4f1e5811..
+    // Re-pinned by CP-stm-106 G1 (U7 Full, sub-class static): migration 18 `cp106_vector_provenance` (CP-106 §2.4.2),
+    // declared by named constant from schema.ts like 16-17, and runMigrations' slot/predecessor guard
+    // (vectorProvenanceSlotConflict) before any pending migration. Previous pin 0a2c29ed..
+    // Re-pinned by CP-stm-111 (branch Full, 2026-10-28): migration 19 `cp111_file_layout_scope` (ISC 12723 registry),
+    // declared by named constant from file-layout-schema.ts, its apply re-checking predecessor 18; runMigrations'
+    // slot/predecessor guard (fileLayoutSlotConflict) before any pending migration; migration 2's copy names its
+    // historical columns so a restored current table with 19's additive columns still copies. Previous pin 9cf8f1a0..
+    // Re-pinned by CP-stm-113: migration 20 cp113_file_search_observations (ISC 12818), CREATE-only
+    // via file-search-observation-schema.ts after genuine 19, with the pre-lock/under-lock slot/name
+    // guard. CP-062's own no-DDL claim below is unchanged. Previous pin 9ad3b33b..
+    // Re-pinned by CP-stm-108 stream B: migration 21 cp108_vector_space_switch (ISC 12818 registry), schema and seed
+    // only via vector-switch-schema.ts after genuine 20, with the pre-lock/under-lock slot/name guard
+    // (vectorSwitchSlotConflict). CP-062's own no-DDL claim below is unchanged. Previous pin 8c689386..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('0bd05536aed1435a5119baedddcfc734eb15b618c2b974c3837284fcf339f436');
+      .toBe('c1b53053a20bbe54c8a1d07e83b7facb347c74f293cf7b0eaf0233a171c167a5');
     // NOTE ON WHAT THIS REGEX CAN AND CANNOT SEE — recorded because the arm's title is now
     // narrower than it sounds. `/version:\s*(\d+)/` matches NUMERIC LITERALS only. Both
     // CP-068 and CP-063 declare their slots as named constants (`version:
@@ -527,8 +562,62 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // Re-pinned by CP-stm-078 (§4.3): `applyInjectionLogCarrierSchema` and its two constants add
     // four injection_log columns and two indexes, called by applySchema and by migration 13 so
     // fresh and migrated DDL match. No table or trigger. Previous pin 862b49a4….
+    //
+    // Re-pinned by CP-stm-086 B1: the session- and file-index DDL moved out of CORE_DDL into named
+    // constants interpolated back at the same places, and applyVecSchema's two index vector tables
+    // likewise (fresh sqlite_master verified identical, implementation log), plus
+    // `ensureIndexTables`, which re-creates those EXISTING tables on a restored database. No new
+    // table, index or trigger. Previous pin e00cbebe…. B3 adds the full-run summary key
+    // (`session_index_last_full_run`) to SESSION_INDEX_PROGRESS_KEYS; B1 pin 7ca5315f….
+    //
+    // Re-pinned by CP-stm-094 E (SAMS agent/cp-stm-094), which DOES add a table under its own
+    // authority: `session_index_directories` (session_id, directory_key, source_key; STRICT), its
+    // DDL constant and migration-16 identity, its EXPECTED_TABLES entry and B1's re-creation of an
+    // absent catalog. No index or trigger. Previous pin cad8a465….
+    // Then `sessionScopeMigrationStamp` (read-only): B1 re-creates the catalog only for E's own
+    // stamp (version 16 AND its name), never for slot 16 stamped by another migration. No table,
+    // index or trigger. Previous pin 6a7fae96….
+    // Then (audit M-E5/S-E3) B1 refuses a foreign slot-16 stamp before any drop, delete or reset,
+    // rechecking under its lock (`refused` outcome), with the shared read-only slot reader and
+    // recovery message. No table, index or trigger. Previous pin 4e58d18a….
+    // Re-pinned by CP-stm-104 v0.9: `applyHistoryWriteIdSchema` adds the nullable state_history.write_id column, called
+    // by applySchema and by migration 17 so fresh and migrated DDL match; the slot-16 reader and message generalized to
+    // any slot (version 16's output unchanged). No table, index or trigger. Previous pin 03c3cf4a..
+    // Then (Confirmation 6 I1) migration 17's number and name live here, and B1 refuses a foreign slot-17 stamp before
+    // any drop, delete or reset, as it does slot 16 (read-only). No table, index or trigger. Previous pin 2a5ba551..
+    // Re-pinned by CP-stm-106 G1 (U7 Full, sub-class static), which DOES add tables and triggers under its own
+    // authority (§2.4.2): five provenance tables (vector_spaces, vector_table_spaces, vector_legacy_provisional,
+    // vector_legacy_verdicts, vector_provenance) plus one index, the nine vp_* source triggers with
+    // installProvenanceTriggers/assertProvenanceTriggers (reinstalled after every rebuild), migration 18's number,
+    // name, predecessors and slot guard. Previous pin 41bfbe0a..
+    // Re-pinned at the CP-stm-106 final merge (G1 + G-PERF + idle): G-PERF adds the vector_coverage_log table to
+    // migration 18's DDL (COVERAGE_LOG_DDL, interpolated from vector-coverage.ts) and installProvenanceTriggers also
+    // installs its 21 vcl_* triggers. Their definitions live in vector-coverage.ts, outside this pin; the stored table
+    // and triggers are pinned at run time by tests/read/cp106-coverage-memo.test.ts 'V-21 companion'. Previous pin d64df8a6..
+    // Re-pinned by CP-stm-111 (branch Full, 2026-10-28): CORE_DDL's project_files takes the AUTOINCREMENT key itself;
+    // applySchema applies migration 19's additive file-layout columns and guards (applyFileLayoutSchema, defined in
+    // file-layout-schema.ts) and installFileKeywordTriggers; B1 refuses a foreign slot-19 stamp like 16-18, and
+    // re-applies the layout and withholds file-source readiness when it re-creates or finds a stripped file layout.
+    // schema.ts declares no new table; 19's additive columns, two indexes and four cp111_* guard triggers are
+    // declared in file-layout-schema.ts under CP-111's authority. Previous pin 52dc052b..
+    // Re-pinned by CP-stm-113: applySchema consumes the shared file-observation DDL (three STRICT
+    // tables and two indexes declared in file-search-observation-schema.ts), and ensureIndexTables
+    // refuses a foreign/skipped slot 20 or its missing predecessor before reconstruction and under
+    // its existing lock. No CP-062 mechanism changed. Previous pin 15280910..
+    // Re-pinned by CP-stm-108 stream B: applySchema consumes migration 21's shared DDL (vector_consumers and
+    // vector_family_work, declared in vector-switch-schema.ts, in EXPECTED_TABLES); ensureIndexTables refuses a
+    // foreign/skipped slot 21 or its missing predecessor; applyVecSchema and verifySchema become consumer-aware (a
+    // purged legacy table is not re-created; named per-space families, declared in space-families.ts, are). No
+    // CP-062 mechanism changed. Previous pin aaf38204..
+    // Re-pinned by CP-stm-108 stream B checkpoint 2: createLegacyVecTable (nomic's legacy table re-made as a target
+    // after its purge) and applyVecSchema marking a re-created active per-space family catching up (a restore). No
+    // CP-062 mechanism changed. Previous pin d53f06f1..
+    // Re-pinned to the whole schema.ts at CP-stm-108 b8b5955c after reviewing 663a7c02..b8b5955c:
+    // 6cffced5 removes obsolete 8B state/file pending-status triggers at provenance install and vec startup
+    // (the session trigger stays); c85ad25e merges an unseen rebuild record across a layout-only repair in
+    // ensureIndexTables. No other schema-file or literal DDL change. Previous pin 60a865b4..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('e00cbebe06afdd02638e4e4a8ac50ac942872c39708c8f7d9a31e699db725674');
+      .toBe('dd31e4c3e28f64b7d3e5a3ba4bcfcf66a8ac8bf7329762424b7d87976841a746');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {
@@ -591,9 +680,19 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // CP-086's file plus exactly CP-085's hunks (zero-context hunk bodies compared both ways),
     // so no hook, message part, push or payload is added beyond the two reviewed changes. The
     // file stays uniformly CRLF.
+    // Re-pinned by CP-stm-094 (SAMS agent/cp-stm-094). Unlike the earlier re-pins, Part A8 DOES add
+    // one CP-authorized message part: the federation fault event, at most once per initialized
+    // instance, adopted ordinary-primary sessions only (subagents skipped) - `host.store` kind
+    // 'event' on a notice host (a refused store stays pending), one pushed injection message on
+    // an older host (deliverFederationFault). It is not a Group-B embedding mechanism: no hook,
+    // provider, model or embedding payload is involved. Part C replaces the private federation
+    // root walk with the posted endpoint (federationEndpoint dep). tests/plugin/notice-host.test.ts
+    // 'CP-stm-094 A8' exercises the boundary. The file stays uniformly CRLF. Previous pin 8ab7d301…
+    // CP-stm-094 E then replaces the repository-ID readiness dependency (`opencodeProjectId`) with
+    // `sessionScopeReady` passed to maintenance; no part, hook or payload. Previous pin 515d3392….
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('8ab7d301eef659b554d027188af1aa8ae0967212b47b386d4f7519724bc7ad05');
+      .toBe('085a4dcf6c80b378e544ef6aac0241e54f90bde44778b2976d7042feacea3a40');
   });
 
   test('the registered hook set is frozen - none added', () => {

@@ -8,6 +8,7 @@ import type { SearchTrace } from '../../src/read/search.js';
 import type { SearchInput } from '../../src/types.js';
 import { samsDebug } from '../../src/core/debug.js';
 import { pinR0FamilyForThisFile } from '../fixtures/cp087-family.js';
+import { attributeTestProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 // CP-stm-087: R0-pipeline contract suite; B2c is covered by the cp087-* suites and gate (a).
 pinR0FamilyForThisFile();
 
@@ -27,6 +28,7 @@ function seed(db: Database, id: string, cosine: number, invalid = false, type = 
       '2026-09-01 00:00:00','2026-09-01 00:00:00') RETURNING id`)
     .get(id, type, invalid ? '2026-09-02 00:00:00' : null)!;
   db.query('INSERT INTO vec_state_entries(rowid,content_embedding) VALUES (?,?)').run(row.id, unit(cosine));
+  attestTestVectors(db, 'vec_state_entries', [row.id]);
   return row.id;
 }
 
@@ -35,7 +37,7 @@ function fixture() {
   expect(created.vecAvailable).toBe(true); // Required, no skip if the native extension is absent.
   expect(created.db.query('SELECT vec_version() AS version').get()).toMatchObject({ version: expect.any(String) });
   seedProjectMeta(created.db);
-  const provider = new MockEmbeddingProvider();
+  const provider = attributeTestProvider(new MockEmbeddingProvider());
   provider.registerQueryEmbedding(QUERY, unit(1));
   return { db: created.db, provider };
 }
@@ -81,10 +83,11 @@ describe('CP-stm-082 one pre-cut state-vector eligibility path', () => {
         expect(trace.excluded_invalid_vector_count).toBe(4100);
         expect(trace.candidates.find(row => row.entry_id === 'eligible-after-old-cap')?.vec_rank).toBe(1);
         expect(observed.nearest).toHaveLength(1);
-        expect(observed.nearest[0].args).toEqual([3, 3]);
+        expect(observed.nearest[0].args.slice(-2)).toEqual([3, 3]);
         expect(observed.nearest[0].rows.map(row => row.rowid)).toEqual([target]);
         expect(observed.nearest[0].sql).toContain('WITH nearest AS MATERIALIZED (');
-        expect(observed.nearest[0].sql).toContain('rowid IN (SELECT se.id FROM state_entries se WHERE');
+        expect(observed.nearest[0].sql).toContain('vector_provenance');
+        expect(observed.nearest[0].sql).toContain('SELECT se.id FROM state_entries se WHERE');
       } finally { observed.restore(); }
     } finally { cleanupDb(db); }
   });
@@ -102,7 +105,7 @@ describe('CP-stm-082 one pre-cut state-vector eligibility path', () => {
         for (const include_archived of [false, true]) {
           await hybridSearch(db, { query: QUERY, max_results: 3, include_archived }, provider, context, true);
           const call = observed.nearest.at(-1)!;
-          expect(call.args).toEqual([9, 9]);
+          expect(call.args.slice(-2)).toEqual([9, 9]);
           expect(call.rows.map(row => row.rowid)).toEqual(include_archived ? [archived, first, second] : [first, second]);
           expect(Math.abs(call.rows.at(-1)!.distance - Math.sqrt(2 * (1 - 0.7)))).toBeLessThan(1e-6);
         }
@@ -194,10 +197,10 @@ describe('CP-stm-082 one pre-cut state-vector eligibility path', () => {
       const warn = spyOn(samsDebug, 'warn');
       try {
         await hybridSearch(db, { query: QUERY, max_results: 1365 }, provider, context, true);
-        expect(observed.nearest.at(-1)!.args).toEqual([4095, 4095]);
+        expect(observed.nearest.at(-1)!.args.slice(-2)).toEqual([4095, 4095]);
         expect(warn.mock.calls.filter(([scope]) => scope === 'search')).toEqual([]);
         await hybridSearch(db, { query: QUERY, max_results: 1366 }, provider, context, true);
-        expect(observed.nearest.at(-1)!.args).toEqual([4096, 4098]);
+        expect(observed.nearest.at(-1)!.args.slice(-2)).toEqual([4096, 4098]);
         expect(warn.mock.calls.filter(([scope]) => scope === 'search')).toEqual([
           ['search', 'vec0 KNN budget clamped to sqlite-vec limit', { M: 4098, k: 4096, filtered: false }],
         ]);

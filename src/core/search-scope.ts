@@ -1,9 +1,11 @@
 /** CP-stm-083: one scope contract for state and file search; no writable target opener. */
-import { Database } from 'bun:sqlite';
+import { Database, type Statement } from 'bun:sqlite';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadExtensions } from './database.js';
-import type { SearchSources, SearchNotSearched, SearchIgnored } from '../types.js';
+import type { SearchSources, SearchNotSearched, SearchIgnored, MeaningSkipped } from '../types.js';
+import { meaningUsable, type VectorSpace, type VectorTable } from '../embedding/vector-space.js';
+import { consumerOfTable } from '../embedding/space-families.js';
 
 export interface SearchScopeInput {
   cross_project?: boolean;
@@ -140,11 +142,31 @@ export function searchSources<K extends string, L extends string>(scope: SearchS
   };
 }
 
+/** A lease's connection: close() finalizes every statement prepared on it, directly or through `query`, before closing.
+ * Bun's own close() finalizes only the first 20 distinct `query` texts it caches; any other statement is finalized by
+ * garbage collection alone, and until then the closed connection keeps the other project's file open (on Windows,
+ * renaming, moving or restoring it fails EBUSY). How many distinct statements a search prepares varies with its route
+ * (filters, word coverage, presentation, the meaning arm), so the lease owns their lifetime rather than each caller.
+ * A lease lives for one call, so keeping its statements until close costs little. */
+export class SearchLeaseDatabase extends Database {
+  readonly #statements: Statement[] = [];
+  // Bun's query() prepares through this method (with an extra flags argument), so its statements are recorded too.
+  override prepare(...args: unknown[]): any {
+    const statement = (super.prepare as (...a: unknown[]) => Statement).apply(this, args);
+    this.#statements.push(statement);
+    return statement;
+  }
+  override close(throwOnError?: boolean): void {
+    for (const statement of this.#statements.splice(0)) if (!(statement as { isFinalized?: boolean }).isFinalized) statement.finalize();
+    super.close(throwOnError);
+  }
+}
+
 /** Per-call read-only lease. Does not create, migrate, cache, or use openTargetDb. */
 export function openSearchProject(project: SearchProject): { db: Database; vecLoaded: boolean } | null {
   const path = join(project.path!, project.db_relative!);
   if (!existsSync(path)) return null;
-  const db = new Database(path, { readonly: true });
+  const db = new SearchLeaseDatabase(path, { readonly: true });
   try {
     db.exec('PRAGMA busy_timeout = 2000');
     return { db, vecLoaded: loadExtensions(db).vecLoaded };
@@ -156,17 +178,31 @@ export function openSearchProject(project: SearchProject): { db: Database; vecLo
 
 /** A missing or differently sized table means the arm did not run, not an arm failure. */
 export function searchVectorTableUsable(
-  db: Database, table: 'vec_state_entries' | 'vec_project_files', dimensions: number, vecLoaded = true,
+  db: Database, table: VectorTable, dimensions: number, vecLoaded = true,
 ): boolean {
   if (!vecLoaded) return false;
   try {
     db.query('SELECT vec_version()').get();
     const row = db.query<{ sql: string }, [string, string]>('SELECT sql FROM sqlite_master WHERE type = ? AND name = ?')
       .get('table', table);
-    const column = table === 'vec_state_entries' ? 'content_embedding' : 'chunk_embedding';
+    const column = consumerOfTable(table) === 'files' ? 'chunk_embedding' : 'content_embedding'; // CP-108 families included
     const size = row?.sql.match(new RegExp(`${column}\\s+float\\s*\\[\\s*(\\d+)\\s*\\]`, 'i'))?.[1];
     return Number(size) === dimensions;
   } catch { return false; }
+}
+
+/** Caller owns the same read snapshot for this verdict and all ensuing comparisons. Never cached. */
+export function searchMeaningVerdict(db: Database, table: VectorTable, space: VectorSpace | null,
+  dimensions: number, vecLoaded = true): { usable: boolean; meaning_skipped?: MeaningSkipped } {
+  const consumer = consumerOfTable(table); // CP-108: a space family reports its consumer's scope
+  const scope = consumer === 'state' ? 'entries' : consumer === 'files' ? 'files' : 'sessions';
+  const verdict = meaningUsable(db, table, space);
+  if (!verdict.usable && verdict.reason) return { usable: false, meaning_skipped: {
+    reason: verdict.reason, scope, ...(verdict.partial ? { partial: true } : {}) } };
+  if (!searchVectorTableUsable(db, table, dimensions, vecLoaded)) return {
+    usable: false, meaning_skipped: { reason: 'space_mismatch', scope } };
+  return { usable: verdict.usable, ...(verdict.reason ? { meaning_skipped: {
+    reason: verdict.reason, scope, ...(verdict.partial ? { partial: true as const } : {}) } } : {}) };
 }
 
 /** Ran lists only: a healthy zero-hit arm is true, a skipped arm has no entry. */

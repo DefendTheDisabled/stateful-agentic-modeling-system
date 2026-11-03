@@ -11,7 +11,9 @@
 import { Database } from 'bun:sqlite';
 import { ENTRY_TYPES, assertActiveEntryType, isActiveEntryType } from '../types.js';
 import { cosineSimilarity } from '../utils/math.js';
-import type { SimilarEntrySuggestion, EntryType } from '../types.js';
+import type { SimilarEntrySuggestion, EntryType, WriteDuplicateCheckNote } from '../types.js';
+import { admittedBindings, getEligibleVectors, QWEN3_8B_SPACE, spaceFromAttribution, type VectorMode, type VectorSpace } from '../embedding/vector-space.js';
+import { consumerReadTable, readerCalibration } from '../embedding/space-readers.js';
 import {
   AUDN_MERGE_THRESHOLD,
   AUDN_FTS5_MERGE_THRESHOLD,
@@ -27,6 +29,7 @@ export interface AUDNDecision {
   similarity: number | null;
   reason: string;
   similar_entries?: SimilarEntrySuggestion[];
+  duplicate_check?: WriteDuplicateCheckNote;
 }
 
 /** Options for AUDN check */
@@ -34,6 +37,9 @@ export interface AUDNOptions {
   skipAudn?: boolean;
   type?: string;
   section?: string | null;
+  /** Space of the new entry's DOCUMENT vector; never a search_query embedding. */
+  vectorSpace?: VectorSpace | null;
+  mode?: VectorMode;
 }
 
 /** Row type for hash match query */
@@ -120,11 +126,25 @@ export function checkAUDN(
   }
   // ─── Step 1+: Similarity check ────────────────────────────────
   // Scope: same type AND section (§4.3)
-  if (embedding) {
-    return audnEmbeddingSimilarity(db, embedding, options);
-  } else {
-    return audnFTS5Fallback(db, content, options);
+  const space = options?.vectorSpace;
+  // Missing attribution is not permission to compare. A direct caller also has to supply
+  // a finite, normalized vector in the explicitly admitted device class.
+  if (embedding && space && admittedBindings(options?.mode ?? 'gpu')
+    .some(binding => spaceFromAttribution({ binding, modelArtifactManifest: space.modelManifest,
+      tokenizerArtifactManifest: space.tokenizerManifest }, space.dimensions, space.modelId)?.spaceId === space.spaceId)
+    && embedding.length === space.dimensions
+    && embedding.every(Number.isFinite)
+    && Math.abs(Math.sqrt(embedding.reduce((sum, value) => sum + value * value, 0)) - 1) <= 1e-3) {
+    const decision = audnEmbeddingSimilarity(db, embedding, options);
+    if (decision) return decision;
   }
+  return {
+    ...audnFTS5Fallback(db, content, options),
+    duplicate_check: {
+      route: 'hash_and_words',
+      note: 'exact text and shared words only; a reworded duplicate would not be caught',
+    },
+  };
 }
 
 /**
@@ -135,7 +155,7 @@ function audnEmbeddingSimilarity(
   db: Database,
   newEmbedding: Float32Array,
   options?: AUDNOptions,
-): AUDNDecision {
+): AUDNDecision | null {
   // Get candidates scoped by type and section
   const candidates = getCandidateEntries(db, options);
 
@@ -143,29 +163,41 @@ function audnEmbeddingSimilarity(
     return createDecision('No existing entries in scope');
   }
 
-  // Try to get embeddings from vec_state_entries for each candidate
+  // CP-stm-108 B2: compare in the new entry's own space. An 8B document vector (the inline route of a home whose state
+  // consumer is active in the 8B) reads the home's 8B family at the 8B duplicate threshold; every other vector reads
+  // vec_state_entries at today's threshold, exactly as before.
+  const in8B = options?.vectorSpace?.spaceId === QWEN3_8B_SPACE.spaceId;
+  const family = in8B ? consumerReadTable(db, 'state', 'qwen3-8b') : { table: 'vec_state_entries' };
+  if (!family) return null; // this home keeps no 8B family (switched away meanwhile): words only, as for any unreadable set
+  const threshold = readerCalibration(in8B ? 'qwen3-8b' : 'nomic')?.duplicate.value ?? AUDN_MERGE_THRESHOLD;
+
   let bestSimilarity = -1;
+  let compared = false;
   const matches: Array<{ row: CandidateRow; similarity: number }> = [];
+  let vectors: Map<number, Float32Array>;
+  try { vectors = getEligibleVectors(db, family.table, candidates.map(candidate => candidate.id), options?.vectorSpace, options?.mode ?? 'gpu'); }
+  catch { return null; } // Preserve the existing words-only fallback on a vector read failure.
 
   for (const candidate of candidates) {
-    const embRow = getEntryEmbedding(db, candidate.id);
+    const embRow = vectors.get(candidate.id);
     if (!embRow) continue;
 
+    compared = true;
     const sim = cosineSimilarity(newEmbedding, embRow);
     if (sim > bestSimilarity) {
       bestSimilarity = sim;
     }
-    if (sim >= AUDN_MERGE_THRESHOLD) matches.push({ row: candidate, similarity: sim });
+    if (sim >= threshold) matches.push({ row: candidate, similarity: sim });
   }
 
-  if (bestSimilarity < 0) {
+  if (!compared) {
     // No candidates with embeddings — fall back to FTS5
-    return createDecision('No candidates with embeddings in scope');
+    return null;
   }
 
-  if (matches.length) return suggestion(matches, 'cosine', AUDN_MERGE_THRESHOLD);
+  if (matches.length) return suggestion(matches, 'cosine', threshold);
 
-  return createDecision(`Best cosine similarity ${bestSimilarity.toFixed(4)} < ${AUDN_MERGE_THRESHOLD}`);
+  return createDecision(`Best cosine similarity ${bestSimilarity.toFixed(4)} < ${threshold}`);
 }
 
 /**
@@ -266,32 +298,6 @@ function getCandidateEntries(db: Database, options?: AUDNOptions): CandidateRow[
      WHERE invalid_at IS NULL
        AND type IN (${activeTypePlaceholders})`
   ).all(...ENTRY_TYPES).filter(row => isActiveEntryType(row.type));
-}
-
-/**
- * Get embedding for an entry from vec_state_entries.
- * Returns null if vec0 table doesn't exist or entry has no embedding.
- */
-function getEntryEmbedding(db: Database, entryId: number): Float32Array | null {
-  try {
-    const row = db.query<{ content_embedding: any }, [number]>(
-      `SELECT content_embedding FROM vec_state_entries WHERE rowid = ?`
-    ).get(entryId);
-
-    if (!row || !row.content_embedding) return null;
-
-    // vec0 returns embeddings as Uint8Array (binary blob)
-    if (row.content_embedding instanceof Uint8Array) {
-      return new Float32Array(row.content_embedding.buffer);
-    }
-    if (row.content_embedding instanceof Float32Array) {
-      return row.content_embedding;
-    }
-    return null;
-  } catch {
-    // vec0 table may not exist
-    return null;
-  }
 }
 
 /**

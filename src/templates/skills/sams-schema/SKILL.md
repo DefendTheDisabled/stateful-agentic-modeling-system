@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-10-16T20:44-05:00 — CP-stm-088 r3: `project_meta` optional key `start_fit` (the session-start fit record).
+Edited by: Associate-GPT 2026-11-01T00:22-05:00 — CP-stm-108 ISC 14406: distinguish nomic re-queues from 8B state/file invalidation.
 
 ## Purpose
 
@@ -38,10 +38,10 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 | `tags` | TEXT | JSON array (participates in FTS5 search, 3.0× weight) |
 | `triggers` | TEXT | JSON array (activation phrases, 4.0× weight) |
 | `phase_context` | — | Phase matching uses `tags` and `section` against `project_meta.current_phase` |
-| `storage_strength` | REAL | How well-established (cap 5.0) |
-| `retrieval_strength` | REAL | Current accessibility (floor 0.05) |
-| `access_utility_sum` | REAL | Cumulative utility-weighted access score |
-| `negative_feedback_count` | INTEGER | Explicit low-score ratings |
+| `storage_strength` | REAL | Legacy (cap 5.0): this build stops updating it automatically; older builds and `sams_sql` maintenance edits may still change it. Read by the internal `r0f` comparator and diagnostics |
+| `retrieval_strength` | REAL | Legacy constant (inserted 1.0, not updated); a computed retrieval strength exists only in the `r0f` comparator |
+| `access_utility_sum` | REAL | Legacy: this build stops updating it automatically; older builds may still change it |
+| `negative_feedback_count` | INTEGER | Legacy count of ratings below 0.1: this build neither updates it nor uses it in scoring; older builds may still increment it. Ratings have no negative category |
 | `content_hash` | TEXT | SHA-256 for AUDN fast-path dedup |
 | `merge_generation` | INTEGER | Incremented each merge pass (warning at ≥3) |
 | `preserve_until` | TEXT | ISO 8601 — excluded from merge until then |
@@ -57,8 +57,8 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 | Column | Notes |
 |--------|-------|
 | `state_entry_id` | FK → state_entries(id) |
-| `field_changed` | Which field was modified |
-| `old_value` / `new_value` | Before/after values |
+| `field_changed` | Which field was modified. From CP-stm-091 every write records every state field it changes, including the summary and metadata a content edit rewrites and the priority, confidence, status and validity fields set when an entry is superseded or merged. Bookkeeping columns (vectors, embedding status, hashes, token estimates, version, modified_at, counters) are not recorded except by `sams_sql` maintenance edits. Older builds, including windows still running them, can write incomplete history; completeness is per writing build, not the time a config is repointed. |
+| `old_value` / `new_value` | Before/after values as text; NULL is the text `null`, except that maintenance edits record an old NULL as SQL NULL, and a literal `null` in a nullable text field cannot be told from NULL. An entry's first `content` row, with old value NULL, records its creation. All rows of one write share one `created_at`. |
 | `change_reason` | Why the change was made |
 | `actor_type` / `actor_id` / `session_id` | Attribution |
 | `sequence_number` | Per-entry ordering. UNIQUE(state_entry_id, sequence_number) |
@@ -127,7 +127,7 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 
 ### `project_meta` — Project Identity and Runtime State
 
-Key-value store for runtime **STATE only** — identity, counters, cursors, lifecycle, backup trackers. Required keys: `project_id`, `project_name`, `session_counter`, `entry_sequence`, `migration_status`, `embedding_model`, `embedding_dimensions`. Optional keys: `current_phase`, `wm_compact_summary_stale`, session/embedding cursors, backup trackers, the session-start fit record `start_fit` (JSON, one sample per observed start day; read it through `sams_status` `curation.start_fit`; state-manager item 11), and the insert-once `migration_manifest` row used by a manifest-backed initial Markdown migration. **Config is NOT stored here (CP-050).** User-authored sams.json config (`hook_enabled`, `activation_mode`, `state_update_agents`, `sams_excluded_agents`, file patterns, search limits, decay params, …) is the in-memory `resolvedConfig`, mirrored to `effective_config_snapshot` for portability. `schema_version` is vestigial (real authority: the `schema_migrations` table). State-manager may use the closed ordinary single-key grammar to UPDATE `value` on non-manifest STATE keys (e.g., `current_phase`); it does **not** edit config via `project_meta`. The sole ordinary INSERT exception and immutable-row rules are below.
+Key-value store for runtime **STATE only** — identity, counters, cursors, lifecycle, backup trackers. Required keys: `project_id`, `project_name`, `session_counter`, `entry_sequence`, `migration_status`, `embedding_model`, `embedding_dimensions`. Optional keys: `current_phase`, `wm_compact_summary_stale`, session/embedding cursors, backup trackers, the session-start fit record `start_fit` (JSON, one sample per observed start day; read it through `sams_status` `curation.start_fit`; state-manager item 11), the file-index source-readiness record `file_index_source_state` (JSON written by the file indexer; read it through `sams_status` `file_index`; not a manual switch, so do not hand-edit it with `sams_sql`; a value the indexer cannot read reports `source_state_invalid`), and the insert-once `migration_manifest` row used by a manifest-backed initial Markdown migration. **Config is NOT stored here (CP-050).** User-authored sams.json config (`hook_enabled`, `activation_mode`, `state_update_agents`, `sams_excluded_agents`, file patterns, search limits, decay params, …) is the in-memory `resolvedConfig`, mirrored to `effective_config_snapshot` for portability. `schema_version` is vestigial (real authority: the `schema_migrations` table). State-manager may use the closed ordinary single-key grammar to UPDATE `value` on non-manifest STATE keys (e.g., `current_phase`); it does **not** edit config via `project_meta`. The sole ordinary INSERT exception and immutable-row rules are below.
 
 **Generic project-status convention**: use `type='project_state'`, `section='project-status'`, `subject_type='concept'`, and a project-specific authoritative SAMS project ID/UUID or established stable slug as `subject_id`. Preserve an existing schema-valid subject pair unless correcting a diagnosed defect. Guidance changes do not authorize mutation of existing rows merely for normalization.
 
@@ -140,26 +140,55 @@ Key-value mirror of the complete resolved `SamsConfig`, regenerated (full-replac
 | Column | Notes |
 |--------|-------|
 | `file_path` | UNIQUE, relative to project root |
-| `file_hash` | SHA-256 content hash |
+| `file_hash` | SHA-256 of raw source bytes for the last committed partition; an uncommitted new/error manifest is not certified by this field |
 | `parser_type` | `markdown`, `typescript`, `python`, `plaintext` |
 | `file_category` | `project_file`, `todo_registry`, `roadmap`, `spec`, `config` |
 | `write_authority` | `user_authored` (agents CANNOT edit), `project` (normal), `sams_export` (SAMS-generated) |
-| `index_status` | `pending`, `indexed`, `dirty`, `error` |
+| `index_status` | `pending`, `indexed`, `dirty`, `error`; producer work state, not by itself validity of the last committed partition |
+| `layout_version` | 0 = uncertified/legacy; 2 = CP-stm-111 bounded exact-source layout |
+| `scope_generation` | Selection and category/authority certification under the current source receipt |
+| `source_revision` | Commit-time compare-and-set revision; no per-filesystem-event registration write |
+| `decode_lossy` | 0/1; whether invalid UTF-8 was replaced in the committed decoded text |
+| `error_message` | Existing nullable field; CP-stm-111 errors carry versioned kind/code/source-fingerprint JSON, never raw source text; old plain messages are unclassified |
+
+`project_meta.file_index_source_state` is derived structural reconciliation state, not config or a manual-rescan switch. Its layout generation changes for structural layout/policy/restore/downgrade reconciliation, not ordinary edits. Read `sams_status.file_index` for source exceptions and selection/layout separately from vector progress; its `vector_progress` field only points to `vector_provenance` for per-space file coverage. A valid last-committed partition can remain searchable during pending/error work; a qualified legacy view is allowed only before the first reconciliation. These facts add no raw-write or repair authority.
 
 ### `project_files` — File Chunks
 
 | Column | Notes |
 |--------|-------|
-| `file_id` | FK → project_file_manifest(id), CASCADE delete |
-| `section_key` | Stable section identifier (heading text, declaration name, `__paragraph_N`) |
-| `section_hash` | SHA-256 of full section (for incremental re-indexing) |
-| `chunk_content` | Chunk text for FTS5 and display |
-| `line_start` / `line_end` | Source file positions |
-| `embedding_status` | `pending`, `complete`, `failed` |
+| `file_id` | FK → project_file_manifest(id), CASCADE delete; stable file identity within this project database |
+| `section_key` | Tagged kind/full-label-hash/occurrence key; not vector identity |
+| `section_hash` | SHA-256 of the exact semantic section |
+| `chunk_content` | Exact decoded source slice for FTS5, embedding and display; at most 2,048 UTF-16 units in layout 2 |
+| `section_heading` | Bounded label, at most 512 UTF-16 units in layout 2; full heading text remains in source slices |
+| `source_start_utf16` / `source_end_utf16` | Half-open decoded-source offsets, excluding the encoding BOM; legacy rows have null offsets |
+| `line_start` / `line_end` | 1-based lines of that indexed source version, not proof the current file is unchanged |
+| `embedding_status` | `pending`, `in_progress`, `complete`, `failed`; per-space file vector coverage is in `vector_provenance`, not here |
 
 ### `session_message_embeddings` — Session Messages for Search
 
-Metadata for session message chunks. Joins to OpenCode session DB via `session_id` + `message_index`. Companion tables: `vec_session_messages` (vec0), `session_content_fts` (FTS5); both use this table's `id` as their rowid, so join them by `rowid = id`. `session_id` and `message_id` are UNINDEXED in `session_content_fts`: filtering it on them scans the whole FTS table on every query. Indexing progress is in `project_meta`: `session_embedding_cursor` (time) with `session_embedding_cursor_id` (`{"t","id"}`) is the batch cursor, and `session_index_last_run` is the last background run's JSON summary (CP-stm-086). To test whether a row has a vector, read `vec_session_messages_rowids` (sqlite-vec 0.1.9's shadow table, one row per stored vector) by `rowid`: a point lookup on `vec_session_messages` itself reads about 1.5 MB per id.
+Metadata for session message chunks. Joins to OpenCode session DB via `session_id` + `message_index`. Companion tables: `vec_session_messages` (vec0), `session_content_fts` (FTS5); both use this table's `id` as their rowid, so join them by `rowid = id`. `session_id` and `message_id` are UNINDEXED in `session_content_fts`: filtering it on them scans the whole FTS table on every query. Indexing progress is in `project_meta`: `session_embedding_cursor` (time) with `session_embedding_cursor_id` (`{"t","id"}`) is the batch cursor, `session_index_last_run` is the last background run's JSON summary, and `session_index_last_full_run` the last FULL run's (written only by full runs, in the same statement, so a later cleanup-only run cannot replace it; CP-stm-086 B3). `index_tables_recreated` records a startup re-creation of the index tables after a restore (B1); `sams_status` reports all three. Orphan index rows — `session_content_fts` rows, `vec_session_messages` vectors or their `vector_attribution` rows whose id has no `session_message_embeddings` row — are removed once per project by the SAMS script `scripts/cleanup-session-index-orphans.ts --database <absolute sams.db path> [--apply]` (CP-stm-086 B5), run out of process, not through `sams_sql`: report-only by default; `--apply` deletes in transactions of at most 64 rows with a 50 ms busy wait (open windows may stay open), re-tests each row inside its transaction and refuses without sqlite-vec. Run it after a backup, report-only, `--apply`, report-only, under `/sams-calibrated-sqlite-migration`. It removes the measured historical stock; it does not make orphans impossible: when sqlite-vec is unavailable, replacing changed text still leaves the old vector without metadata (on AUTOINCREMENT databases a stray row, not a wrong binding). If a later census shows orphans again, run it again. To test whether a row has a vector, read `vec_session_messages_rowids` (sqlite-vec 0.1.9's shadow table, one row per stored vector) by `rowid`: a point lookup on `vec_session_messages` itself reads about 1.5 MB per id.
+
+### `session_index_directories` — Session Ownership and Source (CP-stm-094 E)
+
+| Column | Notes |
+|--------|-------|
+| `session_id` | PK; one row per indexed session |
+| `directory_key` | Nonnull = this project ADMITTED the session as its own (the certificate): a versioned key of the session's directory (`w1:` Windows, case folded; `p1:` POSIX). NULL = classified but withheld (another directory, another claimant's tenure, unresolved evidence) |
+| `source_key` | The session store (OpenCode database file) whose text the index holds; required when `directory_key` is set. NULL with NULL `directory_key` = untagged legacy, absent from this window's store |
+
+No row = indexed but not yet classified. Session search uses only certified sessions; current/named `session_list` also admits sessions by directory and recorded tenure. Repository id (`session.project_id`) never decides scope. Absence cleanup deletes only rows whose `source_key` is the cleaning store's address. Progress: `project_meta.session_scope_classification` (JSON; `state` `pending|complete|source_unreadable|source_unknown`). Unique data: kept in backups. Untagged legacy rows absent from every contributing store are removed once by `scripts/session-scope-legacy.ts --database <abs sams.db> --store <abs opencode.db> [--store ...] [--apply]`, out of process, under `/sams-calibrated-sqlite-migration`. Never edit certificates through `sams_sql`.
+
+```sql
+-- Own / withheld / source-absent legacy / unclassified counts
+SELECT
+  (SELECT COUNT(*) FROM session_index_directories WHERE directory_key IS NOT NULL) AS own,
+  (SELECT COUNT(*) FROM session_index_directories WHERE directory_key IS NULL AND source_key IS NOT NULL) AS withheld,
+  (SELECT COUNT(*) FROM session_index_directories WHERE directory_key IS NULL AND source_key IS NULL) AS source_absent_legacy,
+  (SELECT COUNT(DISTINCT e.session_id) FROM session_message_embeddings e
+     WHERE NOT EXISTS (SELECT 1 FROM session_index_directories d WHERE d.session_id = e.session_id)) AS unclassified;
+```
 
 ### `coactivation_pairs` — Co-Access Tracking
 
@@ -176,6 +205,8 @@ Metadata for session message chunks. Joins to OpenCode session DB via `session_i
 | `from_entry_id` / `to_entry_id` | Sequential access pair. Composite PK |
 | `count` | Times this transition occurred |
 
+This build does not record transitions automatically; older builds may still add rows. Existing rows are kept for governed diagnostics and research.
+
 ### Other Tables
 
 - `state_nodes` — Graph nodes (Phase 2)
@@ -185,7 +216,58 @@ Metadata for session message chunks. Joins to OpenCode session DB via `session_i
 - `validation_findings` — Structured incident tracking
 - `schema_migrations` — Migration tracking
 
+Rows of `validation_findings` whose `finding_id` begins `cp104:` belong to the Search Console loop: read them freely, but record and resolve them only with `sams_finding`, which fixes their severity so no confidence trigger fires.
+
 Search observations: search_observations/search_observation_meta are unique historical search/fetch facts, retained indefinitely with review at 1 GB. search_fetch_routes joins possible recorded main listings in a known root; it proves neither use nor cause. search_cov_state includes retained disable intent; other search_cov_* tables are regenerable word coverage. Search/status never repair them. At project onboarding the owning Principal checks sams_status; needs-build follows /sams-backup-restore's authorized maintenance procedure. This reference grants no write/purge/repair authority; DDL/lifecycle is SPEC §§3.11/3.15 and Appendix A.
+
+### `file_search_observations` — File-Search Call Observations (CP-stm-113)
+
+`file_search_observations` records produced file-search calls separately from the state-search/fetch population in `search_observations`. It keeps the original request, source outcomes, ranked file locations, hashes/UTF-16 lengths (not returned chunk or heading text), presentation/output facts, error code and regime. The regime carries the package version, the ranking family and, for each searched project, its file-vector-space declarations/legacy decisions and file-layout receipt (layout version, layout and scope generations, policy fingerprint), sampled after output; it is not proof of use or an exact replay snapshot. Native session/message/agent/call IDs are recorded when available; bridge message/agent/call IDs remain NULL. Root identity requires the same evidenced parent chain as `search_observations`.
+
+`file_search_observation_meta` counts retained rows/logical payload bytes and cumulative `rows_removed`. Startup retention keeps, by default, the union of the latest 180 project-active UTC dates and newest 500 rows; `file_search_observation_days` permanently rolls up removed calls by UTC date, surface and regime. The limits are the `sams.json` keys `file_search_observation_active_days` and `file_search_observation_min_rows`; raising a limit cannot restore deleted rows. Read these tables through `sams_sql` read mode; this reference grants no manual purge, repair or installation authority. `search_observations` retention, counters, console and `search_fetch_routes` are unchanged.
+
+DDL reference (from the canonical source):
+
+```sql
+CREATE TABLE IF NOT EXISTS file_search_observations (
+  event_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  observation_id TEXT NOT NULL UNIQUE,
+  owner_project_uuid TEXT NOT NULL,
+  executor_session_id TEXT,
+  executor_message_id TEXT,
+  observed_agent_id TEXT,
+  host_call_id TEXT,
+  root_session_id TEXT,
+  root_evidence_json TEXT NOT NULL CHECK (json_valid(root_evidence_json)),
+  started_at_ms INTEGER NOT NULL,
+  produced_at_ms INTEGER,
+  payload_version INTEGER NOT NULL,
+  payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
+  stored_payload_bytes INTEGER NOT NULL CHECK (stored_payload_bytes >= 0)
+) STRICT;
+CREATE INDEX IF NOT EXISTS file_search_observations_root_seq ON file_search_observations(root_session_id, event_seq);
+CREATE INDEX IF NOT EXISTS file_search_observations_started ON file_search_observations(started_at_ms);
+CREATE TABLE IF NOT EXISTS file_search_observation_meta (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  events INTEGER NOT NULL DEFAULT 0 CHECK (events >= 0),
+  payload_bytes INTEGER NOT NULL DEFAULT 0 CHECK (payload_bytes >= 0),
+  payload_version INTEGER NOT NULL,
+  rows_removed INTEGER NOT NULL DEFAULT 0 CHECK (rows_removed >= 0)
+) STRICT;
+CREATE TABLE IF NOT EXISTS file_search_observation_days (
+  day TEXT NOT NULL,
+  surface TEXT NOT NULL,
+  regime_json TEXT NOT NULL CHECK (json_valid(regime_json)),
+  calls INTEGER NOT NULL CHECK (calls >= 0),
+  empty_pages INTEGER NOT NULL CHECK (empty_pages >= 0),
+  errors INTEGER NOT NULL CHECK (errors >= 0),
+  location_pages INTEGER NOT NULL CHECK (location_pages >= 0),
+  cross_project_calls INTEGER NOT NULL CHECK (cross_project_calls >= 0),
+  PRIMARY KEY (day, surface, regime_json)
+) STRICT;
+```
+
+The migration/fresh-schema installer inserts the meta singleton with zero counts and payload version 1. Each raw event's own `payload_version` is authoritative. Rollups count errors separately from successful empty pages; `location_pages` means at least one location-form row. `cross_project_calls` means a non-local scope mode (`named` or `all`), not proof that remote results appeared.
 
 ### FTS5 Virtual Tables
 
@@ -196,10 +278,12 @@ Search observations: search_observations/search_observation_meta are unique hist
 
 ### Vec0 Virtual Tables (require sqlite-vec extension)
 
-- `vec_state_entries` — 768d embeddings, rowid matches `state_entries.id`
-- `vec_project_files` — 768d embeddings for file chunks
-- `vec_session_messages` — 768d embeddings for session messages
+- `vec_state_entries` — 768d nomic embeddings, rowid matches `state_entries.id`
+- `vec_project_files` — 768d nomic embeddings for file chunks
+- `vec_session_messages` — 768d nomic embeddings for session messages
 - `vec_state_nodes` — 768d embeddings for graph nodes (Phase 2)
+
+Embedding spaces (CP-stm-108). Each consumer (`state`, `files`, `sessions`) has one row in `vector_consumers` naming the table it reads (`active_table`/`active_space`), a family being filled (`target_*`), the previous active family kept for rollback (`retained_*`), and any pin with its reason. NULL `active_space` means the legacy nomic table above. Another space's family is `<legacy table>__<first 8 hex of the space digest>`, with the same rowid and vector column as the legacy table: for Qwen3-Embedding-8B, 1024d `vec_state_entries__3fb765ed`, `vec_project_files__3fb765ed` and `vec_session_messages__3fb765ed`, plus `vec_state_pieces__3fb765ed` (one row per long entry; its columns include `entry_id`, `content_sha256`, `chunker_version`, `n` pieces, `spans`, `vectors` and `space_id`). Its state family also covers superseded and invalidated entries of active types. `embedding_status` describes only the nomic family; a per-space family's row is current while `vector_provenance` holds a row for it. Changed text removes that row. Setting `embedding_status='pending'` re-queues the row in nomic and, only for sessions, in the 8B family (session text lives in `session_content_fts`). To re-make an 8B state or file row, delete its `vector_provenance` row (`vec_table` = the family, `vec_rowid` = the source row id); for a long state entry also delete its `vec_state_pieces__<space8>` row (`entry_id` = that id). The family's drain refills the missing rows. This describes the repair route, not additional SQL write authority. `vector_family_work` holds their fill claims, attempts and `retry_after`; a row with `state='unembeddable'` exceeded the model's input limit.
 
 ---
 
@@ -220,7 +304,7 @@ Search observations: search_observations/search_observation_meta are unique hist
 
 ### Other Federation Tables
 
-- `projects` — Project registry (path, git remote, entry counts)
+- `projects` — Project registry (path, git remote, entry counts). `active = 1` rows are current path claims, unique per stored path (`idx_projects_active_path`); inactive rows keep their address and links without holding the path. `missing_since` is the first observed unavailability of the current absence episode (UTC; compare with `julianday`). Only unlinked inactive rows are pruned, after 30 days from that clock; routes select `active = 1`.
 - `project_groups` / `project_group_members` — Configurable grouping
 - `registry_project_associations` — Multi-project association for registry entries
 - `registry_cross_refs` — Cross-references between registry entries (`related`, `depends_on`, `blocks`, `spawned_from`, `supersedes`)
@@ -269,7 +353,7 @@ SELECT se.entry_id, se.version, se.embedding_status,
 FROM state_entries se WHERE se.entry_id = ?
 ```
 
-One row distinguishes 1 from 0; zero rows means the entry was not found by this predicate; an extension/table error leaves presence unknown. Presence alone does not establish freshness, dimension or attribution.
+One row distinguishes 1 from 0; zero rows means the entry was not found by this predicate; an extension/table error leaves presence unknown. Presence alone does not establish freshness, dimension or attribution. This checks the nomic table. If `SELECT active_table FROM vector_consumers WHERE consumer='state'` names another table, search reads that one: replace `vec_state_entries` with it, and read currency from `vector_provenance` (`vec_table` = that table, `vec_rowid = se.id`), not `embedding_status`. A long entry (over 2,048 UTF-16 units) is fully covered only while `vec_state_pieces__<space8>` also holds its row with `content_sha256` matching its text; a text change deletes that row.
 
 ### Write Mode — Project Target
 
@@ -292,7 +376,7 @@ INSERT INTO project_meta (key, value) VALUES (?, ?)
 
 Use `target:'project'`, `mode:'write'`, exact `write_tables:['project_meta']`, a nonblank `reason`, and exact two-element params `['migration_manifest', canonicalJson]`. `canonicalJson` must be the unchanged string emitted by `/state-migration` aggregate `preflight-manifest`; it is a string, at most 1 MiB, and passes the shared closed `MigrationManifestV1` parser/canonicalizer. Do not parse or reserialize it. Alternate SQL casing/spacing, literal keys/JSON, comments, conflict clauses, named/numbered placeholders, extra columns/params/tables, upserts, subqueries, multi-row values, `RETURNING`, federation routing, and noncanonical JSON are not authorized.
 
-The insert runs under `BEGIN IMMEDIATE` only while exact `migration_status` is `not_started` or `in_progress`. Absent → insert plus same-transaction `tool_write_log`; byte-identical canonical retry → typed no-op (`row_count:0`, no new audit); malformed/different existing row → `migration_manifest_conflict`; audit failure rolls back the row. Adopted/opted-out/missing/malformed/other lifecycle values cannot create it through ordinary mode. Read it with ordinary `mode:'read'`; correction of a genuinely wrong row remains human-approved maintenance, not a second ordinary write path.
+The insert runs under `BEGIN IMMEDIATE` only while exact `migration_status` is `not_started` or `in_progress`. Absent → insert plus same-transaction `tool_write_log`; byte-identical canonical retry → typed no-op (`row_count:0`, no new audit); malformed/different existing row → `migration_manifest_conflict`; audit failure rolls back the row. Adopted/opted-out/missing/malformed/other lifecycle values cannot create it through ordinary mode. Read it with ordinary `mode:'read'`; correction of a genuinely wrong row remains maintenance, not a second ordinary write path.
 
 #### Closed ordinary `project_meta` UPDATE grammar
 
@@ -306,7 +390,7 @@ Keywords are case-insensitive and whitespace may vary. Identifiers are unquoted;
 
 ### Maintenance Mode (`sams_sql` `mode:'maintenance'`)
 
-`sams_sql` `mode:'maintenance'` is the state-manager-only privileged path for human-attended recovery/correction — folded into `sams_sql` (no separate tool, no config flag). `sams_sql` itself stays `allow`, so ordinary read/write never prompt; the handler raises `ctx.ask` for the maintenance branch only, under the distinct permission key `sams_sql:maintenance`, which the config hook forces to `ask` (unless the user set an explicit `deny`/`allow`). Approval uses a **session-scoped** pattern (`sams_sql:maintenance:${sessionID}`), so a TUI "Always allow" covers only the calling session; another session re-prompts. It requires `reason`, `write_tables`, and a single `INSERT`/`UPDATE`/`DELETE`; default `max_rows` is 1 (logical rows) and the hard cap is 50. Headless permission prompts are auto-rejected, so this is not an autonomous repair path.
+`sams_sql` `mode:'maintenance'` is the state-manager-only privileged path for recovery/correction — folded into `sams_sql` (no separate tool, no config flag). `sams_sql` itself stays `allow`, so ordinary read/write never prompt; the handler raises `ctx.ask` for the maintenance branch only, under the distinct permission key `sams_sql:maintenance`. SAMS sets no rule for that key, so the user's permission rules and the host default decide: with OpenCode's default and no user rule, maintenance runs without a prompt, including in headless runs. A user `ask` (for the key, or a broader rule such as `*`) restores per-operation approval, scoped by the pattern `sams_sql:maintenance:${sessionID}` so a TUI "Always allow" covers only the calling session; a user `deny` disables maintenance. It requires `reason`, `write_tables`, and a single `INSERT`/`UPDATE`/`DELETE`; default `max_rows` is 1 (logical rows) and the hard cap is 50.
 
 Use governed tools first:
 
@@ -416,18 +500,17 @@ Use `sams_search` with `subject_type`/`subject_id` filters to check semantic sim
 
 ### 6. Registry operations (federation target)
 
-**Get next type_seq for a new TODO entry:**
-**Invocation:** `target: 'federation'`, `mode: 'read'`
-```sql
-SELECT COALESCE(MAX(type_seq), 0) + 1 AS next_seq
-FROM registry_entries WHERE entry_type = 'todo'
-```
-
-**Insert new registry entry:**
+**Insert a new registry entry** (a TODO here), allocating its `type_seq` inside the INSERT so that concurrent writers cannot take the same number:
 **Invocation:** `target: 'federation'`, `mode: 'write'`, `write_tables: ['registry_entries']`
 ```sql
 INSERT INTO registry_entries (entry_type, type_seq, title, content, status, priority, source_type, created_by_agent, created_in_session, created_in_project)
-VALUES ('todo', ?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, ?8)
+VALUES ('todo', (SELECT COALESCE(MAX(type_seq), 0) + 1 FROM registry_entries WHERE entry_type = 'todo'), ?1, ?2, 'open', ?3, ?4, ?5, ?6, ?7)
+```
+
+**Read back its ID and number:**
+**Invocation:** `target: 'federation'`, `mode: 'read'`
+```sql
+SELECT id, type_seq FROM registry_entries WHERE entry_type = 'todo' AND created_in_session = ?1 AND title = ?2 ORDER BY id DESC LIMIT 1
 ```
 
 **Associate entry with project:**
@@ -435,6 +518,12 @@ VALUES ('todo', ?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, ?8)
 ```sql
 INSERT INTO registry_project_associations (registry_id, project_id) VALUES (?1, ?2)
 ```
+
+**Status lifecycle:** `open` → `in_progress` → `done` / `deferred` / `transferred`. Update `status` with `completion_note`, `deferred_until` or `transferred_to` as the new status calls for (`write_tables: ['registry_entries']`).
+
+**IDs:** `type_seq` counts per `entry_type`; allocate it inside the INSERT, as above, never from a separate read, which a concurrent writer can race; display as `TODO-025`, `IDEA-004`, `OBS-012`, `PLAN-003`.
+
+**Approval and export:** every registry entry is user-approved; create one only when the director relays the user's approval. On request or during maintenance, write a Markdown export to `{WORKSPACE_ROOT}/.sams/export/registry-export.sams-export.md`, built from a read of `registry_entries`; SAMS has no export command, and file indexing skips `*.sams-export.*` files.
 
 ### 7. Agent task affinity (via view)
 
@@ -473,6 +562,8 @@ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
 ```
 
 Accompanies Session Performance narrative entries per SPEC §9.4.6. One row per agent per task type per session. `quality_rating` uses the ordinal scale: `exceptional`, `excellent`, `high`, `good-high`, `good`, `medium-high`, `medium`, `low`, or NULL if not assessed.
+
+**Filling the row.** Use the caller's `agent_assessments` data when provided. Where it is absent, source `agent_id` from the session and delegation record (`session_info`, `delegation_events.callee_agent_id`), set `agent_role` to a framework-established role when the vocabulary in the `session_agents` table above admits it and NULL otherwise, and synthesize the descriptive fields — `task_type`, `task_description`, `quality_rating`, `notes` — from the narrative content. Where an agent's identity cannot be established, write the narrative entry and the rows you can, and report the gap. Where a supplied identity plainly conflicts with delegation evidence already in front of you, surface the discrepancy for resolution and insert that row once the identity is resolved. Run the dedup check below before each INSERT.
 
 **Dedup check** (separate `mode: 'read'` call — SELECT is NOT allowed in write mode):
 **Invocation:** `target: 'project'`, `mode: 'read'`
@@ -523,6 +614,23 @@ Update by id.
 UPDATE session_agents SET quality_rating = ?1, notes = ?2 WHERE id = ?3
 ```
 
+### 12. Recent produced file searches (CP-stm-113)
+
+**Invocation:** `target: 'project'`, `mode: 'read'`
+```sql
+SELECT event_seq, started_at_ms, executor_session_id,
+       json_extract(payload_json, '$.surface') AS surface,
+       json_extract(payload_json, '$.request.values.query') AS query,
+       json_array_length(payload_json, '$.page') AS page_rows,
+       json_extract(payload_json, '$.error_code') AS error_code,
+       json_extract(payload_json, '$.regime') AS regime
+FROM file_search_observations
+ORDER BY event_seq DESC
+LIMIT 20
+```
+
+This reads produced/attempted calls, not consumption or usefulness. Compare like regimes; the rows are not a combined state-search/file-search population. Retention means an absent raw row can have been removed; historical usage counts remain in the daily rollups.
+
 ---
 
 ## Key Constants Reference
@@ -545,8 +653,10 @@ REINFORCE occurs only when content matches after the existing date/whitespace no
 
 | Constant | Value | Purpose |
 |----------|-------|---------|
-| `AUDN_MERGE_THRESHOLD` | 0.75 | Minimum cosine similarity for MERGE_SUGGESTED |
+| `AUDN_MERGE_THRESHOLD` | 0.75 | Minimum cosine similarity for MERGE_SUGGESTED in nomic's space |
 | `AUDN_FTS5_MERGE_THRESHOLD` | 0.60 | Minimum Jaccard overlap for MERGE_SUGGESTED when no embedding is available |
+
+Thresholds belong to the embedding space. A project whose state consumer is active in Qwen3-Embedding-8B compares the write's vector with that family at 0.591 instead of 0.75, and sams_merge's coherence warning fires below 0.552 instead of 0.70. If the 8B is unavailable at write time, the check uses words (0.60).
 
 Entries of type agent_state in section Session Performance skip similarity checks, but not normalized-content matching.
 
@@ -557,7 +667,7 @@ sams_merge refuses sources with a future preserve_until or that are always-loade
 | Constant | Value | Purpose |
 |----------|-------|---------|
 | `DEFAULT_MAX_INJECTION_TOKENS` | 25000 | Advisory held-model/recent-changes default |
-| `INDEX_TOKEN_BUDGET` | 8000 | Separate firm whole-index-section default; resolved 0 turns the index off |
+| `INDEX_TOKEN_BUDGET` | 8000 | Separate firm default for the session-start task block and the ranked index; resolved 0 turns both off |
 | `TIER_1_BUDGET_RATIO` | 0.25 | Legacy public helper value; not used by session-start selection |
 | `PHASE_RESERVED_RATIO` | 0.40 | Legacy fill-helper value; not used by session-start selection |
 | `SUBJECT_DAMPENING_FACTOR` | 0.7 | Legacy fill-helper value; not used by session-start selection |
@@ -586,15 +696,10 @@ sams_merge refuses sources with a future preserve_until or that are always-loade
 
 | Constant | Value | Purpose |
 |----------|-------|---------|
-| `ACTIVATION_THRESHOLD` | 0.65 | Minimum effective_activation |
+| `ACTIVATION_THRESHOLD` | 0.45 | Minimum effective_activation |
 | `ACTIVATION_KEYWORD_WINDOW` | 5 | Recent user messages for stimulus |
-| `NOVELTY_GATE_THRESHOLD` | 0.85 | Cosine threshold for redundancy suppression |
+| `NOVELTY_GATE_THRESHOLD` | 0.90 | Cosine threshold for redundancy suppression |
 
-### Utility Feedback Effects
+### Rating Effects
 
-| useful_score | storage_strength change |
-|-------------|------------------------|
-| ≥ 0.7 | +0.1 |
-| ≥ 0.4 | +0.05 |
-| ≥ 0.1 | utility credit only |
-| < 0.1 | dampening path, negative_feedback_count++ |
+The `sams_rate_retrieval` tool description states what a rating does, including how an entry that replaced others counts their ratings.

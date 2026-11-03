@@ -1,8 +1,9 @@
 /**
  * Module 4 — Retrieval Feedback Tests
  *
- * Tests: rateRetrieval with utility tiers, storage_strength update,
- *        negative feedback, co-activation, session spacing
+ * Tests: rateRetrieval records a feedback row, reports its rating zone and pairs co-activation;
+ *        CP-stm-090 B-N1/B-L1: no state_entries column changes for any score, and no negative
+ *        category (state-model:1337).
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
@@ -11,12 +12,6 @@ import { createTestDb, seedEntries, seedProjectMeta, cleanupDb } from '../fixtur
 import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
 import { rateRetrieval } from '../../src/read/feedback.js';
 import type { SessionContext } from '../../src/types.js';
-import {
-  STORAGE_STRENGTH_CAP,
-  UTILITY_BOOSTS,
-  NEGATIVE_FEEDBACK_THRESHOLD,
-  NEGATIVE_DAMPENING_FACTORS,
-} from '../../src/constants.js';
 
 let db: Database;
 
@@ -38,6 +33,18 @@ const mockSession: SessionContext = {
   message_count: 0,
 };
 
+/** Every legacy scoring column a rating used to write (CP-stm-090 B-L2). */
+const LEGACY_COLUMNS = `storage_strength, retrieval_strength, twu, twem, last_twu_session_index, access_count,
+  access_utility_sum, last_accessed_at, last_useful_accessed_at, last_useful_accessed_session_index,
+  avg_session_gap, avg_useful_spacing_days, avg_access_spacing_days, negative_feedback_count,
+  created_session_index, times_derived, confidence, modified_at, version`;
+
+function legacySnapshot(entryId: string): Record<string, unknown> {
+  return db.query<Record<string, unknown>, [string]>(
+    `SELECT ${LEGACY_COLUMNS} FROM state_entries WHERE entry_id = ?`,
+  ).get(entryId)!;
+}
+
 beforeAll(() => {
   const result = createTestDb();
   db = result.db;
@@ -58,161 +65,50 @@ afterAll(() => {
   cleanupDb(db);
 });
 
-// ─── Utility tier tests ──────────────────────────────────────
+// ─── Rating zones (CP-stm-090 B-N1) ──────────────────────────
 
-describe('Utility tiers', () => {
-  test('high utility (≥0.7) adds +0.1 to storage_strength', () => {
-    const result = rateRetrieval(db, {
-      entry_id: 'test-entry-001',
-      useful_score: 0.8,
-      retrieval_mode: 'search',
-    }, mockSession);
-
-    expect(result.rating_zone).toBe('high_utility');
-    expect(result.storage_strength_after).toBe(
-      Math.min(STORAGE_STRENGTH_CAP, result.storage_strength_before + 0.1)
-    );
-  });
-
-  test('moderate utility (≥0.4, <0.7) adds +0.05 to storage_strength', () => {
-    const result = rateRetrieval(db, {
-      entry_id: 'test-entry-003',
-      useful_score: 0.5,
-      retrieval_mode: 'context',
-    }, mockSession);
-
-    expect(result.rating_zone).toBe('moderate_utility');
-    expect(result.storage_strength_after).toBe(
-      Math.min(STORAGE_STRENGTH_CAP, result.storage_strength_before + 0.05)
-    );
-  });
-
-  test('marginal utility (≥0.1, <0.4) has no storage_strength change', () => {
-    const result = rateRetrieval(db, {
-      entry_id: 'test-entry-005',
-      useful_score: 0.2,
-      retrieval_mode: 'direct_get',
-    }, mockSession);
-
-    expect(result.rating_zone).toBe('marginal_utility');
-    expect(result.storage_strength_after).toBe(result.storage_strength_before);
-  });
-
-  test('critical utility (1.0) gets +0.1 storage_strength', () => {
-    const result = rateRetrieval(db, {
-      entry_id: 'test-entry-006',
-      useful_score: 1.0,
-      retrieval_mode: 'search',
-    }, mockSession);
-
-    expect(result.rating_zone).toBe('high_utility');
-    expect(result.storage_strength_after).toBe(
-      Math.min(STORAGE_STRENGTH_CAP, result.storage_strength_before + 0.1)
-    );
+describe('Rating zones', () => {
+  test('each band reports its zone; below 0.1 is low_utility, not negative', () => {
+    const cases = [
+      { entry: 'test-entry-001', score: 1.0, zone: 'high_utility' },
+      { entry: 'test-entry-003', score: 0.7, zone: 'high_utility' },
+      { entry: 'test-entry-005', score: 0.6999, zone: 'moderate_utility' },
+      { entry: 'test-entry-006', score: 0.4, zone: 'moderate_utility' },
+      { entry: 'test-entry-007', score: 0.3999, zone: 'marginal_utility' },
+      { entry: 'test-entry-008', score: 0.1, zone: 'marginal_utility' },
+      { entry: 'test-entry-001', score: 0.0999, zone: 'low_utility' },
+      { entry: 'test-entry-003', score: 0.0, zone: 'low_utility' },
+    ] as const;
+    for (const c of cases) {
+      const result = rateRetrieval(db, { entry_id: c.entry, useful_score: c.score, retrieval_mode: 'search' }, mockSession);
+      expect(result.rating_zone).toBe(c.zone);
+    }
   });
 });
 
-// ─── access_utility_sum tests ────────────────────────────────
+// ─── No state_entries change (CP-stm-090 B-N1/B-L1, T-B11) ───
 
-describe('access_utility_sum', () => {
-  test('incremented by useful_score (raw, not tiered) for useful retrieval', () => {
-    const result = rateRetrieval(db, {
-      entry_id: 'test-entry-001',
-      useful_score: 0.75,
-      retrieval_mode: 'search',
-    }, mockSession);
-
-    expect(result.access_utility_sum_after).toBeCloseTo(
-      result.access_utility_sum_before + 0.75, 4
-    );
+describe('A rating changes no state_entries column', () => {
+  test('every zone leaves every legacy scoring column, confidence, version and modified_at unchanged', () => {
+    for (const [entry, score] of [['test-entry-001', 0.9], ['test-entry-003', 0.5], ['test-entry-005', 0.2], ['test-entry-006', 0.05], ['test-entry-007', 0.0]] as const) {
+      const before = legacySnapshot(entry);
+      rateRetrieval(db, { entry_id: entry, useful_score: score, retrieval_mode: 'context' }, { ...mockSession, session_index: 99 });
+      expect(legacySnapshot(entry)).toEqual(before);
+    }
   });
 
-  test('NOT incremented for explicitly useless retrieval (<0.1)', () => {
-    const result = rateRetrieval(db, {
-      entry_id: 'test-entry-001',
-      useful_score: 0.0,
-      retrieval_mode: 'search',
-    }, mockSession);
-
-    expect(result.access_utility_sum_after).toBe(result.access_utility_sum_before);
-  });
-});
-
-// ─── storage_strength cap tests ──────────────────────────────
-
-describe('storage_strength cap', () => {
-  test('storage_strength capped at STORAGE_STRENGTH_CAP (5.0)', () => {
-    // test-entry-004 already has storage_strength = 5.0
-    const result = rateRetrieval(db, {
-      entry_id: 'test-entry-004',
-      useful_score: 0.9,
-      retrieval_mode: 'search',
-    }, mockSession);
-
-    expect(result.storage_strength_after).toBeLessThanOrEqual(STORAGE_STRENGTH_CAP);
-  });
-});
-
-// ─── Negative feedback tests ─────────────────────────────────
-
-describe('Negative feedback', () => {
-  test('score < 0.1 triggers negative path', () => {
-    const result = rateRetrieval(db, {
-      entry_id: 'test-entry-001',
-      useful_score: 0.0,
-      retrieval_mode: 'search',
-    }, mockSession);
-
-    expect(result.rating_zone).toBe('negative');
-    // Storage strength should be dampened
-    expect(result.storage_strength_after).toBeLessThan(result.storage_strength_before);
+  test('a capped entry (storage_strength 5.0) is unchanged too', () => {
+    const before = legacySnapshot('test-entry-004');
+    rateRetrieval(db, { entry_id: 'test-entry-004', useful_score: 0.9, retrieval_mode: 'search' }, mockSession);
+    expect(legacySnapshot('test-entry-004')).toEqual(before);
   });
 
-  test('negative feedback dampens storage_strength by factor 0.80 (count < 3)', () => {
-    // test-entry-001 starts with negative_feedback_count = 0
-    const result = rateRetrieval(db, {
-      entry_id: 'test-entry-001',
-      useful_score: 0.0,
-      retrieval_mode: 'search',
-    }, mockSession);
-
-    // After increment, negative_feedback_count = 1, factor = 0.80
-    expect(result.storage_strength_after).toBeCloseTo(
-      result.storage_strength_before * NEGATIVE_DAMPENING_FACTORS[0], 4
-    );
-  });
-
-  test('score < 0.1 increments negative_feedback_count', () => {
-    rateRetrieval(db, {
-      entry_id: 'test-entry-005',
-      useful_score: 0.05,
-      retrieval_mode: 'search',
-    }, mockSession);
-
-    const entry = db.query<{ negative_feedback_count: number }, [string]>(
-      'SELECT negative_feedback_count FROM state_entries WHERE entry_id = ?'
-    ).get('test-entry-005');
-
-    // Originally 0, should be 1 after rating below NEGATIVE_FEEDBACK_THRESHOLD (0.1)
-    expect(entry!.negative_feedback_count).toBe(1);
-  });
-
-  test('score >= 0.1 does NOT increment negative_feedback_count', () => {
-    const beforeCount = db.query<{ negative_feedback_count: number }, [string]>(
-      'SELECT negative_feedback_count FROM state_entries WHERE entry_id = ?'
-    ).get('test-entry-005')!.negative_feedback_count;
-
-    rateRetrieval(db, {
-      entry_id: 'test-entry-005',
-      useful_score: 0.5,
-      retrieval_mode: 'search',
-    }, mockSession);
-
-    const afterCount = db.query<{ negative_feedback_count: number }, [string]>(
-      'SELECT negative_feedback_count FROM state_entries WHERE entry_id = ?'
-    ).get('test-entry-005')!.negative_feedback_count;
-
-    expect(afterCount).toBe(beforeCount);
+  test('a rating below 0.1 neither increments negative_feedback_count nor damps storage_strength', () => {
+    db.query('UPDATE state_entries SET negative_feedback_count = 2, storage_strength = 1.5 WHERE entry_id = ?').run('test-entry-005');
+    rateRetrieval(db, { entry_id: 'test-entry-005', useful_score: 0.05, retrieval_mode: 'search', reason: 'misled me' }, mockSession);
+    expect(db.query<{ negative_feedback_count: number; storage_strength: number }, [string]>(
+      'SELECT negative_feedback_count, storage_strength FROM state_entries WHERE entry_id = ?',
+    ).get('test-entry-005')).toEqual({ negative_feedback_count: 2, storage_strength: 1.5 });
   });
 });
 
@@ -375,7 +271,7 @@ describe('rateRetrieval atomicity', () => {
     expect(backupCounter()).toBe(beforeCounter);
   });
 
-  test('commits scoring feedback row and backup counter together on success', () => {
+  test('commits the feedback row and backup counter together on success; the entry row is unchanged', () => {
     const entryId = 'test-entry-001';
     const beforeEntry = entrySnapshot(entryId);
     const beforeFeedback = feedbackCount(entryId);
@@ -388,13 +284,7 @@ describe('rateRetrieval atomicity', () => {
       reason: 'atomicity success path',
     }, mockSession);
 
-    const afterEntry = entrySnapshot(entryId);
-    expect(afterEntry.access_count).toBe(beforeEntry.access_count + 1);
-    expect(afterEntry.access_utility_sum).toBeCloseTo(beforeEntry.access_utility_sum + 0.8, 6);
-    expect(afterEntry.storage_strength).toBeCloseTo(
-      Math.min(STORAGE_STRENGTH_CAP, beforeEntry.storage_strength + UTILITY_BOOSTS.high.increment),
-      6,
-    );
+    expect(entrySnapshot(entryId)).toEqual(beforeEntry);
     expect(feedbackCount(entryId)).toBe(beforeFeedback + 1);
     expect(backupCounter()).toBe(beforeCounter + 1);
 
@@ -409,32 +299,26 @@ describe('rateRetrieval atomicity', () => {
     expect(feedback.feedback_reason).toBe('atomicity success path');
   });
 
-  test('preserves scoring behavior across utility zones', () => {
+  test('every utility zone records one feedback row and changes no entry column (CP-stm-090)', () => {
     const cases = [
-      { entryId: 'test-entry-001', score: 0.8, zone: 'high_utility', storageDelta: UTILITY_BOOSTS.high.increment, ausDelta: 0.8, feedbackDelta: 0 },
-      { entryId: 'test-entry-003', score: 0.5, zone: 'moderate_utility', storageDelta: UTILITY_BOOSTS.moderate.increment, ausDelta: 0.5, feedbackDelta: 0 },
-      { entryId: 'test-entry-005', score: 0.2, zone: 'marginal_utility', storageDelta: 0, ausDelta: 0.2, feedbackDelta: 0 },
-      { entryId: 'test-entry-006', score: 0.0, zone: 'negative', storageDelta: null, ausDelta: 0, feedbackDelta: 1 },
+      { entryId: 'test-entry-001', score: 0.8, zone: 'high_utility' },
+      { entryId: 'test-entry-003', score: 0.5, zone: 'moderate_utility' },
+      { entryId: 'test-entry-005', score: 0.2, zone: 'marginal_utility' },
+      { entryId: 'test-entry-006', score: 0.0, zone: 'low_utility' },
     ] as const;
 
     for (const c of cases) {
       const before = entrySnapshot(c.entryId);
+      const beforeFeedback = feedbackCount(c.entryId);
       const result = rateRetrieval(db, {
         entry_id: c.entryId,
         useful_score: c.score,
         retrieval_mode: 'search',
       }, mockSession);
-      const after = entrySnapshot(c.entryId);
 
       expect(result.rating_zone).toBe(c.zone);
-      expect(after.access_count).toBe(before.access_count + 1);
-      expect(after.access_utility_sum).toBeCloseTo(before.access_utility_sum + c.ausDelta, 6);
-      expect(after.negative_feedback_count).toBe(before.negative_feedback_count + c.feedbackDelta);
-      if (c.storageDelta !== null) {
-        expect(after.storage_strength).toBeCloseTo(Math.min(STORAGE_STRENGTH_CAP, before.storage_strength + c.storageDelta), 6);
-      } else {
-        expect(after.storage_strength).toBeCloseTo(before.storage_strength * NEGATIVE_DAMPENING_FACTORS[0], 6);
-      }
+      expect(entrySnapshot(c.entryId)).toEqual(before);
+      expect(feedbackCount(c.entryId)).toBe(beforeFeedback + 1);
     }
   });
 
@@ -464,85 +348,32 @@ describe('rateRetrieval atomicity', () => {
       retrieval_mode: 'search',
     }, session)).not.toThrow();
 
-    const afterEntry = entrySnapshot('test-entry-001');
-    expect(afterEntry.access_count).toBe(beforeEntry.access_count + 1);
+    expect(entrySnapshot('test-entry-001')).toEqual(beforeEntry);
     expect(feedbackCount('test-entry-001')).toBe(beforeFeedback + 1);
     expect(backupCounter()).toBe(beforeCounter + 1);
   });
 });
 
-// ─── Session spacing tests ───────────────────────────────────
+// ─── Session coordinates (CP-stm-090 B-L1, P8) ───────────────
 
-describe('Session-based spacing', () => {
-  test('first useful access sets last_useful_accessed_session_index', () => {
-    // test-entry-008 has last_useful_accessed_session_index = null
-    const session: SessionContext = { ...mockSession, session_index: 26 };
-
-    rateRetrieval(db, {
-      entry_id: 'test-entry-008',
-      useful_score: 0.8,
-      retrieval_mode: 'search',
-    }, session);
-
-    const entry = db.query<{ last_useful_accessed_session_index: number | null }, [string]>(
-      'SELECT last_useful_accessed_session_index FROM state_entries WHERE entry_id = ?'
-    ).get('test-entry-008');
-
-    expect(entry!.last_useful_accessed_session_index).toBe(26);
+describe('Session coordinates are no longer written by ratings', () => {
+  test('a first useful rating leaves last_useful_accessed_session_index unset', () => {
+    rateRetrieval(db, { entry_id: 'test-entry-008', useful_score: 0.8, retrieval_mode: 'search' },
+      { ...mockSession, session_index: 26 });
+    expect(db.query<{ i: number | null }, [string]>(
+      'SELECT last_useful_accessed_session_index AS i FROM state_entries WHERE entry_id = ?',
+    ).get('test-entry-008')!.i).toBeNull();
   });
 
-  test('intra-session guard: spacing NOT updated for same session', () => {
-    // test-entry-001 has last_useful_accessed_session_index = 24
-    // Session index = 24 (same session) — should NOT update spacing
-    const session: SessionContext = { ...mockSession, session_index: 24 };
-
-    const avgBefore = db.query<{ avg_session_gap: number | null }, [string]>(
-      'SELECT avg_session_gap FROM state_entries WHERE entry_id = ?'
-    ).get('test-entry-001')!.avg_session_gap;
-
-    rateRetrieval(db, {
-      entry_id: 'test-entry-001',
-      useful_score: 0.8,
-      retrieval_mode: 'search',
-    }, session);
-
-    const avgAfter = db.query<{ avg_session_gap: number | null }, [string]>(
-      'SELECT avg_session_gap FROM state_entries WHERE entry_id = ?'
-    ).get('test-entry-001')!.avg_session_gap;
-
-    // avg_session_gap should not change (intra-session guard, HM-03-008)
-    expect(avgAfter).toBe(avgBefore);
-  });
-
-  test('different session updates avg_session_gap', () => {
-    // test-entry-001: last_useful_accessed_session_index = 24, avg_session_gap = 2.5
-    // New session_index = 27 → gap = 3
-    const session: SessionContext = { ...mockSession, session_index: 27 };
-
-    const before = db.query<{
-      avg_session_gap: number | null;
-      last_useful_accessed_session_index: number | null;
-    }, [string]>(
-      'SELECT avg_session_gap, last_useful_accessed_session_index FROM state_entries WHERE entry_id = ?'
+  test('a later-session rating changes neither the session index nor avg_session_gap', () => {
+    const before = db.query<{ gap: number | null; i: number | null }, [string]>(
+      'SELECT avg_session_gap AS gap, last_useful_accessed_session_index AS i FROM state_entries WHERE entry_id = ?',
     ).get('test-entry-001')!;
-
-    rateRetrieval(db, {
-      entry_id: 'test-entry-001',
-      useful_score: 0.8,
-      retrieval_mode: 'search',
-    }, session);
-
-    const after = db.query<{
-      avg_session_gap: number | null;
-      last_useful_accessed_session_index: number | null;
-    }, [string]>(
-      'SELECT avg_session_gap, last_useful_accessed_session_index FROM state_entries WHERE entry_id = ?'
-    ).get('test-entry-001')!;
-
-    expect(after.last_useful_accessed_session_index).toBe(27);
-    expect(after.avg_session_gap).not.toBe(before.avg_session_gap);
-    // New avg should reflect the gap of 3 sessions
-    expect(after.avg_session_gap).toBeDefined();
+    rateRetrieval(db, { entry_id: 'test-entry-001', useful_score: 0.8, retrieval_mode: 'search' },
+      { ...mockSession, session_index: 27 });
+    expect(db.query<{ gap: number | null; i: number | null }, [string]>(
+      'SELECT avg_session_gap AS gap, last_useful_accessed_session_index AS i FROM state_entries WHERE entry_id = ?',
+    ).get('test-entry-001')).toEqual(before);
   });
 });
 
@@ -575,7 +406,7 @@ describe('Co-activation', () => {
     expect(pair!.coactivation_count).toBeGreaterThanOrEqual(1);
   });
 
-  test('co-activation NOT created for useless ratings', () => {
+  test('co-activation NOT created for a rating below 0.4', () => {
     const session: SessionContext = { ...mockSession, session_id: 'test-coact-neg-session' };
 
     // Rate one useful, one useless
@@ -604,25 +435,14 @@ describe('Co-activation', () => {
 // ─── Return value tests ─────────────────────────────────────
 
 describe('Return value', () => {
-  test('returns correct before/after values', () => {
-    const beforeEntry = db.query<{
-      storage_strength: number;
-      access_utility_sum: number;
-    }, [string]>(
-      'SELECT storage_strength, access_utility_sum FROM state_entries WHERE entry_id = ?'
-    ).get('test-entry-011')!;
-
+  test('returns exactly the kept fields; no legacy before/after values (CP-stm-090 P4)', () => {
     const result = rateRetrieval(db, {
       entry_id: 'test-entry-011',
       useful_score: 0.8,
       retrieval_mode: 'search',
     }, mockSession);
 
-    expect(result.storage_strength_before).toBe(beforeEntry.storage_strength);
-    expect(result.access_utility_sum_before).toBe(beforeEntry.access_utility_sum);
-    expect(result.access_utility_sum_after).toBeCloseTo(
-      beforeEntry.access_utility_sum + 0.8, 4
-    );
+    expect(Object.keys(result).sort()).toEqual(['entry_id', 'feedback_id', 'rating_zone', 'reason_logged', 'useful_score']);
   });
 
   test('returns entry_id and useful_score', () => {

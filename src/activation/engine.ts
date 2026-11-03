@@ -34,9 +34,19 @@ import {
 import { detectStimulus, detectStimulusFromTurns, checkCriticalEntries, resolveActivationMode } from './stimulus.js';
 import { scoreActivation, applyGates } from './scoring.js';
 import { samsDebug } from '../core/debug.js';
+import { consumerReadTable } from '../embedding/space-readers.js';
 import type { ScoredCandidate } from './scoring.js';
 
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
+
+/** CP-stm-108 (owner decision, option b): Mode 2 reads nomic only, from the active or retained family, until finalisation.
+ * Once nomic's state family is purged, Mode 2 runs as it does without embeddings (trigger, keyword and subject; no novelty
+ * gate) instead of embedding a nomic question each turn for vectors that are gone. Disabled Mode 2 reads nothing here. */
+function modeTwoProvider(db: Database, provider: EmbeddingProvider | null | undefined,
+  configured: ActivationMode): EmbeddingProvider | null | undefined {
+  if (!provider || configured === 'disabled') return provider;
+  try { return consumerReadTable(db, 'state', 'nomic') ? provider : null; } catch { return provider; }
+}
 
 // ─── Main Activation Check ──────────────────────────────────
 
@@ -85,6 +95,7 @@ export async function checkActivation(
   if (message.length < 10) return null;
 
   // Resolve activation mode (graceful degradation)
+  embeddingProvider = modeTwoProvider(db, embeddingProvider, configuredMode ?? DEFAULT_ACTIVATION_MODE);
   const mode = resolveActivationMode(
     configuredMode ?? DEFAULT_ACTIVATION_MODE,
     embeddingProvider != null,
@@ -331,6 +342,7 @@ export async function collectSemanticCandidates(
   vecAvailable: boolean | undefined,
 ): Promise<ActivationCandidate[]> {
   if (message.length < 10) return [];
+  embeddingProvider = modeTwoProvider(db, embeddingProvider, configuredMode ?? DEFAULT_ACTIVATION_MODE);
   const mode = resolveActivationMode(
     configuredMode ?? DEFAULT_ACTIVATION_MODE,
     embeddingProvider != null,

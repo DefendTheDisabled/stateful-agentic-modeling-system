@@ -1,7 +1,9 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import { parseCp060SkillForOpenCodeDiscovery } from '../../src/migration/agent-identity.js';
+import { installTemplates } from '../../src/plugin/installer.js';
 
 const STATE_MODEL_ROOT = resolve(import.meta.dir, '../../..');
 const DEPLOYED_ROOT = resolve(STATE_MODEL_ROOT, '..', 'test-home', 'config', 'opencode');
@@ -101,18 +103,37 @@ describe('CP-060 post-success active-skill cleanup', () => {
     }
   });
 
-  test('state-manager managed bodies match, all three carry the recommended default, and new work routes correctly', () => {
-    const copies = STATE_MANAGER_PATHS.map(path => readFileSync(path, 'utf8'));
-    // Bodies are compared independently of the model line: a deployed copy MAY diverge,
-    // because PRESERVED_FRONTMATTER_FIELDS keeps a user's local model choice across installs.
-    // That preservation mechanism is covered by tests/plugin/installer.test.ts (synthetic
-    // 'user/custom-state-manager'), not by these values -- so the three agreeing here is the
-    // ordinary case (canonical default == what is deployed), not a loss of coverage.
-    expect(withoutModelLine(copies[1]!)).toBe(withoutModelLine(copies[0]!));
-    expect(withoutModelLine(copies[2]!)).toBe(withoutModelLine(copies[0]!));
-    expect(copies[0]).toContain('model: openai/gpt-6.1-sol');
-    expect(copies[1]).toContain('model: openai/gpt-6.1-sol');
-    expect(copies[2]).toContain('model: openai/gpt-6.1-sol');
+  test('state-manager managed bodies match, source copies carry the recommended default, and new work routes correctly', () => {
+    // CP-stm-112: a deployed manager may legitimately differ from the bundle by the user controls and
+    // undeclared fields the shared resolver preserves (model, variant, profiles, disable, top_p, ...),
+    // so an ambient deployed copy cannot be held to frontmatter equality. The third copy is instead an
+    // owned installer fixture: a stale older body carrying user controls and the retired temperature.
+    const [canonical, staging] = STATE_MANAGER_PATHS.slice(0, 2).map(path => readFileSync(path, 'utf8'));
+    const owned = mkdtempSync(join(tmpdir(), 'cp112-agent-identity-'));
+    let installed: string;
+    try {
+      mkdirSync(join(owned, 'agent'), { recursive: true });
+      writeFileSync(join(owned, 'agent', 'state-manager.md'), canonical!
+        .replace('You are state-manager', 'You were state-manager')
+        .replace(/^model: .*$/mu, 'model: test/custom')
+        .replace(/^(mode: subagent\r?\n)/mu, '$1disable: true\ntop_p: 0.5\ntemperature: 0.3\n'));
+      installTemplates(owned, join(STATE_MODEL_ROOT, 'sams', 'src', 'templates'));
+      installed = readFileSync(join(owned, 'agent', 'state-manager.md'), 'utf8');
+    } finally {
+      rmSync(owned, { recursive: true, force: true });
+    }
+    const userControl = /^(model|disable|top_p):/u;
+    const withoutUserControls = (content: string) =>
+      content.split(/(?<=\n)/u).filter(line => !userControl.test(line)).join('');
+    expect(staging).toBe(canonical);
+    // Stale owned text and the retired temperature are replaced; the user's controls survive.
+    expect(withoutUserControls(installed)).toBe(withoutModelLine(canonical!));
+    for (const line of [/^model: test\/custom\r?$/mu, /^disable: true\r?$/mu, /^top_p: 0\.5\r?$/mu]) expect(installed).toMatch(line);
+    expect(installed).not.toMatch(/^temperature:/mu);
+    expect(installed).not.toContain('You were state-manager');
+    expect(canonical).toContain('model: openai/gpt-6.1-sol');
+    expect(staging).toContain('model: openai/gpt-6.1-sol');
+    const copies = [canonical!, staging!, installed];
     for (const content of copies) {
       // CP-068 C-13 / change 6: the CP-060 cutover subsection is gone; only the two
       // action-level routing clauses survive, and they are a SS5 single-home guard.
@@ -126,11 +147,8 @@ describe('CP-060 post-success active-skill cleanup', () => {
       // change 4: identity is sourced from the session/delegation record, never from prose;
       // agent_role is admitted against the bounded vocabulary or written NULL.
       expect(content).not.toContain('otherwise derive agent_id, agent_role, task_type, quality_rating, and notes from the narrative content');
-      expect(content).toContain('source `agent_id` from the session and delegation record (`session_info`, `delegation_events.callee_agent_id`)');
-      expect(content).toContain('set `agent_role` to a framework-established role when the vocabulary in `/sams-schema` admits it and NULL otherwise');
-      expect(content).toContain('`task_type`, `task_description`, `quality_rating`, `notes`');
-      expect(content).toContain("Where an agent's identity cannot be established, write the narrative entry and the rows you can, and report the gap.");
-      expect(content).toContain('surface the discrepancy for resolution and insert that row once the identity is resolved');
+      // CP-stm-109 C3: the row procedure moved to /sams-schema pattern 9, which this trigger calls; its rules are pinned there below.
+      expect(content).toContain('load `/sams-schema` and record a `session_agents` row for each agent assessed as its pattern 9 describes');
 
       // change 5: the compatibility sentence goes; the storage-normalisation sentence is the
       // single home of that fact and is what lets changes 23's ten schemas omit it.
@@ -157,6 +175,12 @@ describe('CP-060 post-success active-skill cleanup', () => {
       expect(content).toContain('migration_manifest_conflict');
       expect(content).toContain('signed 64-bit bigint');
       expect(content).toContain('invalid_sql_param');
+      // CP-060 change 4 (moved here by CP-stm-109 C3): identity comes from the session/delegation record; agent_role from the bounded vocabulary or NULL.
+      expect(content).toContain('source `agent_id` from the session and delegation record (`session_info`, `delegation_events.callee_agent_id`)');
+      expect(content).toContain('set `agent_role` to a framework-established role when the vocabulary in the `session_agents` table above admits it and NULL otherwise');
+      expect(content).toContain('`task_type`, `task_description`, `quality_rating`, `notes`');
+      expect(content).toContain("Where an agent's identity cannot be established, write the narrative entry and the rows you can, and report the gap.");
+      expect(content).toContain('surface the discrepancy for resolution and insert that row once the identity is resolved');
     }
   });
 

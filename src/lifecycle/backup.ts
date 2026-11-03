@@ -25,7 +25,7 @@
 
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, readdirSync, unlinkSync, statSync, renameSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import * as zlib from 'node:zlib';
 import { samsDebug } from '../core/debug.js';
 import {
@@ -40,6 +40,7 @@ import {
 } from '../constants.js';
 import { tryBeginImmediate } from '../core/short-busy.js';
 import { resetSearchCoverageForCopy } from '../core/search-coverage-schema.js';
+import { markLegacySourcesPending, normalizeBackupSpaceFamilies } from './space-switch.js';
 
 // ─── Types ──────────────────────────────────────────────────
 
@@ -72,6 +73,8 @@ export interface BackupJobOptions {
   onStep?: (step: BackupStep) => void;
   /** Clock for the aged-temp sweep and marker reads (tests). */
   now?: () => number;
+  /** CP-stm-106 fault seam: runs inside the copy's per-table drop savepoint. */
+  onVectorTableDropped?: (table: string) => void;
 }
 
 // ─── Configuration ──────────────────────────────────────────
@@ -120,6 +123,42 @@ function resolveBackupDir(config: BackupConfig, projectRoot: string): string {
 /** Federation backups live under `<federationRoot>/.sams/backups`. */
 export function resolveFederationBackupDir(federationRoot: string): string {
   return join(federationRoot, '.sams', 'backups');
+}
+
+/**
+ * CP-stm-094 C: the backup folder of ONE federation endpoint — the selected workspace root and
+ * the federation database actually opened there. Throws when the database is not that root's
+ * `.sams/federation.db`, so an inconsistent pair is refused before any destination write.
+ */
+export function federationEndpointBackupDir(federationRoot: string, federationDbPath: string): string {
+  const expected = join(federationRoot, '.sams', 'federation.db');
+  const key = (path: string) => {
+    const normalized = resolve(path).replace(/[\\/]+/g, '/');
+    return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+  };
+  if (key(expected) !== key(federationDbPath)) {
+    throw new Error(`Federation backup endpoint mismatch: database ${federationDbPath} is not ${expected}; nothing was written`);
+  }
+  return resolveFederationBackupDir(federationRoot);
+}
+
+/**
+ * Create `.sams/backups` non-recursively (CP-stm-094 C1). Another creator's `EEXIST` is accepted
+ * once confirmed to be a directory; a missing `.sams` (the workspace or marker disappeared) fails.
+ */
+export function ensureFederationBackupDir(backupDir: string): void {
+  try {
+    mkdirSync(backupDir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') {
+      throw new Error(`Federation backup destination parent is missing (${dirname(backupDir)}); nothing was created`);
+    }
+    if (code !== 'EEXIST') throw err;
+    let isDirectory = false;
+    try { isDirectory = statSync(backupDir).isDirectory(); } catch { /* reported below */ }
+    if (!isDirectory) throw new Error(`Federation backup destination is not a directory: ${backupDir}`);
+  }
 }
 
 /** A fresh backup job id: process id, time and a random suffix; no dots (temp-name parsing). */
@@ -499,57 +538,63 @@ export async function performBackup(
     // 2. Clean backup copy: drop generated tables, reset embedding_status
     const backupDb = new Database(tmpPath);
     try {
+      // CP-stm-106: a failed individual drop retains both the vector and its provenance.
+      // A retained state table must not undergo the pending flip below: its status trigger
+      // would destroy precisely the provenance this branch is required to retain.
+      const hasProvenance = !!backupDb.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vector_provenance'").get();
+      const droppedVectors = new Set<string>();
+      let vectorModuleLoaded = false;
       // Load sqlite-vec on backup connection if available — required for vec0 DROP TABLE (xDestroy)
       if (vecAvailable) {
         try {
           const sqliteVec = require('sqlite-vec');
           backupDb.loadExtension(sqliteVec.getLoadablePath());
-          backupDb.exec('DROP TABLE IF EXISTS vec_state_entries');
-          backupDb.exec('DROP TABLE IF EXISTS vec_project_files');
-          backupDb.exec('DROP TABLE IF EXISTS vec_session_messages');
+          vectorModuleLoaded = true;
         } catch (err) {
           samsDebug.warn('backup', 'Failed to load sqlite-vec on backup connection (non-fatal)', {
             error: err instanceof Error ? err.message : String(err),
           });
-          // A load/drop failure can retain vec0 tables. The copy-only status reset below
-          // still marks every row pending; retained vectors never justify false completion.
+        }
+      }
+      if (vectorModuleLoaded) for (const table of ['vec_state_entries', 'vec_project_files', 'vec_session_messages']) {
+        backupDb.exec('SAVEPOINT backup_vector_drop');
+        try {
+          backupDb.exec(`DROP TABLE IF EXISTS ${table}`);
+          options.onVectorTableDropped?.(table);
+          if (hasProvenance) backupDb.query('DELETE FROM vector_provenance WHERE vec_table=?').run(table);
+          backupDb.query('DELETE FROM vector_attribution WHERE vec_table=?').run(table);
+          backupDb.exec('RELEASE backup_vector_drop');
+          droppedVectors.add(table);
+        } catch (err) {
+          backupDb.exec('ROLLBACK TO backup_vector_drop');
+          backupDb.exec('RELEASE backup_vector_drop');
+          samsDebug.warn('backup', 'Vector table retained with its provenance in backup copy', {
+            table, error: err instanceof Error ? err.message : String(err),
+          });
         }
       }
 
-      // CP-063 §13.1a (I): clear per-vector attribution from the BACKUP copy.
-      //
-      // This backup deliberately discards regenerable vectors — the three vec0 tables above,
-      // and `project_files` / `session_message_embeddings` below — and resets every state
-      // entry to `pending`. Only current active-type entries and regenerated indexes
-      // can be RE-EMBEDDED after restore by the serving binding; archived entry vectors are
-      // not automatically restored. File and session rowids are reallocated
-      // from scratch. Attribution rows carried into the backup would survive that and be read
-      // as describing the NEW vectors: a false provenance claim, which is worse than the
-      // honest `unknown` that row-absence means.
-      //
-      // The rows are DELETEd rather than the table DROPped so a restored database still
-      // satisfies `verifySchema`'s expected-table set without waiting for migration 12.
-      //
-      // Unconditional, and outside the `vecAvailable` branch above, deliberately: the file and
-      // session tables are dropped on every path, so their attribution is invalid on every
-      // path. In the rare case where sqlite-vec fails to load here, state-entry vectors do
-      // survive in the backup — and their attribution is discarded with the rest. That loses a
-      // true fact rather than preserving a false one, which is the right direction to err.
-      backupDb.exec('DELETE FROM vector_attribution');
+      // CP-stm-108 C16: every per-space family from its descriptor, and the copy's vector_consumers per the restore
+      // rules (retention ends; a target's fill restarts; an active family is re-created empty at open).
+      normalizeBackupSpaceFamilies(backupDb, { vecLoaded: vectorModuleLoaded, removed: droppedVectors });
 
-      // Drop session and file index tables (regenerated from external sources on startup)
+      // Drop the session- and file-index tables: regenerable from OpenCode's database and the
+      // project files. A restored copy lacks them until startup's ensureIndexTables (schema.ts,
+      // CP-stm-086 B1) re-creates them and resets the session cursor; the background session run
+      // then re-indexes all history and the file index rescans.
       backupDb.exec('DROP TABLE IF EXISTS session_message_embeddings');
       backupDb.exec('DROP TABLE IF EXISTS session_content_fts');
       backupDb.exec('DROP TABLE IF EXISTS project_file_manifest');
       backupDb.exec('DROP TABLE IF EXISTS project_files');
       backupDb.exec('DROP TABLE IF EXISTS project_files_fts');
 
-      // Vector tables are dropped wholesale on the normal path: no retained entry may claim
-      // completion without its vector. Reset every non-pending row in the copy, regardless of
-      // type or validity. Drain, reconcile and Task 5 still select only current active types.
-      // If vec0 cleanup failed, pending rows with surviving vectors err in the benign direction.
-      backupDb.exec(`UPDATE state_entries SET embedding_status = 'pending'
-        WHERE embedding_status != 'pending'`);
+      const stateVectorRetained = !droppedVectors.has('vec_state_entries')
+        && !!backupDb.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vec_state_entries'").get();
+      // Dropped/absent state vectors cannot justify completion. Retained vectors keep the
+      // copy's statuses/provenance; restore's ordinary currency checks still fence bad rows.
+      // CP-stm-108: the same flip, with any per-space state family whose drop failed (retained above with its
+      // provenance) shielded from its pending trigger, which would otherwise delete that provenance.
+      if (!stateVectorRetained) backupDb.transaction(() => markLegacySourcesPending(backupDb, 'state'))();
 
       // CP-stm-087 BD6: the word-match index is regenerable. A complete compatible store keeps its tables, hooks and
       // intent, loses its postings and marks every row pending, atomically; a partial/incompatible store is left as it
@@ -839,12 +884,12 @@ export async function runFederationBackup(
   const { due, changeCounter } = evaluateFederationBackupDue(federationDb, config, now);
   if (!due) return null;
 
-  const backupDir = resolveFederationBackupDir(federationRoot);
-
-  // Perform federation backup
-  if (!existsSync(backupDir)) {
-    mkdirSync(backupDir, { recursive: true });
-  }
+  // CP-stm-094 C: one endpoint. The destination derives from the database this job actually
+  // opened and the selected root together, checked before any destination write, and the
+  // `backups` folder is created non-recursively inside the existing `.sams`: a vanished
+  // workspace is never recreated through the backup path.
+  const backupDir = federationEndpointBackupDir(federationRoot, federationDb.filename);
+  ensureFederationBackupDir(backupDir);
 
   const jobId = options.jobId ?? String(process.pid);
   removeAgedBackupTemps(backupDir, 'federation-backup-', protectedJobIdsFor(null, jobId, options, now), now);

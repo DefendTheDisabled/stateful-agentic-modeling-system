@@ -35,23 +35,29 @@ describe('CP-061 canonical state-management transition contract', () => {
     }
     expect(manager).toContain('natural-language task vocabulary');
     expect(manager).toMatch(/never infer an exceptional mode/iu);
-    expect(manager).toContain('SAMS first unless explicit recovery authority declares markdown authoritative');
-    expect(manager).toContain('Report both results independently');
-    expect(manager).toContain('Never destructively roll back a governed semantic write');
+    // CP-stm-109 C11: the explicit_dual_write order contract lives in /fallback-state-update, which the mandate below loads first.
+    expect(read(paths.fallback)).toContain('SAMS first unless explicit recovery authority declares markdown authoritative');
+    expect(read(paths.fallback)).toContain('Report both results independently');
+    expect(read(paths.fallback)).toContain('Never destructively roll back a governed semantic write');
     const fallbackMandate = 'After authority establishes `markdown_legacy`, `markdown_emergency`, or `explicit_dual_write`, and before any markdown preflight, access, or persistence, you MUST load `/fallback-state-update`.';
     expect(manager).toContain(fallbackMandate);
     expect(manager.indexOf(fallbackMandate)).toBeGreaterThan(manager.indexOf('Use exactly this natural-language task vocabulary'));
-    expect(manager.indexOf(fallbackMandate)).toBeLessThan(manager.indexOf('For `explicit_dual_write`, preflight SAMS health'));
+    expect(manager).not.toContain('For `explicit_dual_write`, preflight SAMS health');
+    expect(read(paths.fallback)).toContain('For `explicit_dual_write`, preflight SAMS health');
 
-    const renderedManagerLayers = `${read(paths.base)}\n${read(paths.stateUpdateLayer)}`;
-    expect(renderedManagerLayers).toContain('If you are not state-manager');
-    expect(renderedManagerLayers).toContain('State-manager executes governed writes');
-    expect(renderedManagerLayers).toContain('If you are state-manager, execute the governed operations directly; never task yourself');
+    // CP-stm-115 C12: state-manager now receives Base only; the callers receive Base + State-update.
+    // The role guard opens Base and covers every caller instruction after it; the layer says the
+    // caller does not write directly, and the guard says state-manager executes and never self-tasks.
+    const renderedCallerLayers = `${read(paths.base)}\n${read(paths.stateUpdateLayer)}`;
+    expect(read(paths.base)).toContain('state-manager executes the corresponding operations directly and never self-tasks.');
+    expect(read(paths.stateUpdateLayer)).toContain('they do not write to SAMS directly. State-manager is the normal manager/executor and executes governed writes itself.');
+    expect(renderedCallerLayers).not.toContain('If you are state-manager, execute the governed operations directly');
     // CP-stm-075 C02: the role guard is single-homed in Base, which the composer places
     // before the State-update layer, so every State-update instruction still follows it.
-    expect(renderedManagerLayers.match(/Every instruction below to task state-manager applies only to non-state-manager agents/gu)).toHaveLength(1);
-    expect(read(paths.base)).toContain('Every instruction below to task state-manager applies only to non-state-manager agents');
-    expect(renderedManagerLayers).not.toContain('Do not write state entries directly — task state-manager');
+    // CP-stm-115 review R1: the guard also states the writer rule, so Base-only agents keep it.
+    expect(renderedCallerLayers.match(/Only state-manager writes SAMS state\. Instructions below to task it apply to other agents/gu)).toHaveLength(1);
+    expect(read(paths.base)).toContain('Only state-manager writes SAMS state. Instructions below to task it apply to other agents');
+    expect(renderedCallerLayers).not.toContain('Do not write state entries directly — task state-manager');
   });
 
   test('system layers do not address the runtime; onboarding keeps lifecycle and fresh-state boundaries', () => {
@@ -356,9 +362,8 @@ describe('CP-070 marker/ICM boundary instruction contract', () => {
     expect(base).toContain('manage each by its value to the work ahead, not by its SAMS origin');
     expect(base).toContain('identified state can be retrieved again when needed');
     expect(base).not.toContain('manageable-outputs');
-    expect(base).toContain(
-      'If you are not state-manager, do not write state entries directly — task state-manager. State-manager executes governed writes.',
-    );
+    // CP-stm-115 B2: the restated write rule left Base; the role guard and the callers' layer carry it.
+    expect(base).not.toContain('If you are not state-manager, do not write state entries directly');
 
     expect(base).not.toContain('<sams:retrieved>');
     expect(base).not.toContain('do_not_extract');

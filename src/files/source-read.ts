@@ -1,0 +1,55 @@
+/** Read validity is independent of queued work. No remote migration or content filesystem read. */
+import type { Database } from 'bun:sqlite';
+import { statSync } from 'node:fs';
+import { join } from 'node:path';
+import { FileScope, type FileScopeConfig } from './scope.js';
+import { fileSourceState } from './source-state.js';
+import { fileLayoutColumnsPresent, FILE_VALID_SPAN_SQL } from '../core/file-layout-schema.js';
+import { FILE_INDEX_LAYOUT_VERSION } from '../constants.js';
+import { fileRows } from './db.js';
+import type { FileIndexQualification } from '../types.js';
+export interface FileReadManifest {
+  file_path: string; file_category: string; write_authority: string;
+  file_mtime: number; file_size: number; index_status: string;
+  layout_version?: number; scope_generation?: number; decode_lossy?: number;
+}
+
+export function fileSourceReadContext(db: Database, config?: Partial<FileScopeConfig>) {
+  const state = fileSourceState(db, { verifySpans: false }), columns = fileLayoutColumnsPresent(db), scope = new FileScope(config);
+  // Bun SQLite has no JavaScript UDF API. Inspect metadata first, then one JSON
+  // parameter rejects unsafe parents BEFORE projecting bodies. No cardinality-sized
+  // bind list, temporary table or write to the (possibly foreign read-only) DB.
+  const rejected = fileRows<{ id: string; file_path: string }>(db,
+    'SELECT CAST(id AS TEXT) AS id,file_path FROM project_file_manifest')
+    .filter(row => !scope.hardNameAllowed(row.file_path)).map(row => row.id);
+  const params = [JSON.stringify(rejected)];
+  const currentSql = columns && state.schema_available
+    ? `m.layout_version=${FILE_INDEX_LAYOUT_VERSION} AND m.scope_generation=${state.scope_generation}` : '0';
+  const legacySql = !state.first_reconciled ? (columns ? 'm.layout_version=0' : '1') : '0';
+  const manifestSql = `SELECT m.id FROM project_file_manifest m WHERE m.id NOT IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
+    AND ((${currentSql}) OR (${legacySql}))`;
+  // The producer's complete-partition certificate is invalidated by EVERY source
+  // mutation; missing/changed guards disable current reads. Re-reading trailing
+  // span columns for every eligible row adds no warrant and loses covering scans.
+  const spanSql = '1';
+  const qualification: FileIndexQualification = { phase: !columns ? 'legacy_layout' : state.state,
+    ...(!state.first_reconciled ? { legacy_layout: true as const } : {}),
+    ...(state.state !== 'ready' || state.exception_files !== 0 || state.unresolved_scopes > 0
+      ? { incomplete_source: true as const } : {}), exception_files: state.exception_files, unresolved_scopes: state.unresolved_scopes,
+    ...(!state.first_reconciled ? { note: 'Legacy rows have not been rebuilt: scope rules are not yet applied, line ranges are approximate, and meaning may cover only a long chunk\'s first 2,048 UTF-16 units.' } : {}) };
+  return { state, columns, manifestSql, spanSql, params, qualification,
+    current: (manifest: FileReadManifest) => columns && state.schema_available && manifest.layout_version === FILE_INDEX_LAYOUT_VERSION
+      && manifest.scope_generation === state.scope_generation };
+}
+
+/** At most the returned files are statted; a matching stat is not cryptographic freshness. */
+export function fileReadFlags(manifest: FileReadManifest, root?: string): { index_state?: 'source_changed' | 'source_error' | 'source_unverified'; decode_lossy?: true } {
+  const lossy = manifest.decode_lossy ? { decode_lossy: true as const } : {};
+  if (manifest.index_status === 'error') return { ...lossy, index_state: 'source_error' };
+  if (manifest.index_status === 'dirty' || manifest.index_status === 'pending') return { ...lossy, index_state: 'source_changed' };
+  if (!root) return { ...lossy, index_state: 'source_unverified' };
+  try {
+    const stat = statSync(join(root, manifest.file_path));
+    return stat.mtimeMs / 1000 !== manifest.file_mtime || stat.size !== manifest.file_size ? { ...lossy, index_state: 'source_changed' } : lossy;
+  } catch { return { ...lossy, index_state: 'source_unverified' }; }
+}

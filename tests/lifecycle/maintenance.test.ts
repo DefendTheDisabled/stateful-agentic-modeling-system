@@ -23,7 +23,7 @@ import {
   FRAGMENT_AVG_TOKEN_THRESHOLD,
   DEMOTION_TIMEOUT_DAYS,
 } from '../../src/constants.js';
-import { createOpenCodeTestDb, PROJECT_IDS, seedOpenCodeData } from '../session/session-test-helpers.js';
+import { createOpenCodeTestDb, PROJECT_IDS, seedOpenCodeData, testOwnership } from '../session/session-test-helpers.js';
 import { createSessionIndexRunner } from '../../src/session/session-index-run.js';
 import { createOwnerToken } from '../../src/core/single-flight-registry.js';
 
@@ -33,7 +33,7 @@ function makeSessionIndexRun(db: Database, sessionDb: Database) {
     samsDb: db,
     sessionDb,
     dbPath: `memory-maintenance-${crypto.randomUUID()}`,
-    projectId: PROJECT_IDS.MAIN,
+    ownership: testOwnership(),
     vecAvailable: false,
     embeddingProvider: null,
     owner: createOwnerToken('maintenance-test'),
@@ -235,14 +235,13 @@ describe('runProgrammaticMaintenance', () => {
     expect(result.tasks_run).toContain('wal_checkpoint');
   });
 
-  test('skips spacing recalculation when flag is not set', async () => {
+  test('runs no spacing recalculation task, flag or not (CP-stm-090 B-L1)', async () => {
     const result = await runProgrammaticMaintenance(db, 20);
 
-    const spacingTask = result.tasks_run.find(t => t.startsWith('spacing_recalculation'));
-    expect(spacingTask).toBe('spacing_recalculation:skipped_not_needed');
+    expect(result.tasks_run.some(t => t.startsWith('spacing_recalculation'))).toBe(false);
   });
 
-  test('runs spacing recalculation when flag is set', async () => {
+  test('a set spacing flag is neither acted on nor cleared (CP-stm-090 B-L1)', async () => {
     db.run(
       `INSERT INTO project_meta (key, value, modified_at)
        VALUES ('spacing_recalc_needed', 'true', datetime('now'))
@@ -251,14 +250,11 @@ describe('runProgrammaticMaintenance', () => {
 
     const result = await runProgrammaticMaintenance(db, 20);
 
-    const spacingTask = result.tasks_run.find(t => t === 'spacing_recalculation');
-    expect(spacingTask).toBe('spacing_recalculation');
-
-    // Flag should be cleared after recalculation
+    expect(result.tasks_run.some(t => t.startsWith('spacing_recalculation'))).toBe(false);
     const flag = db.query<{ value: string }, [string]>(
       `SELECT value FROM project_meta WHERE key = ?`
     ).get('spacing_recalc_needed');
-    expect(flag!.value).toBe('false');
+    expect(flag!.value).toBe('true');
   });
 
   test('logs maintenance result to project_meta', async () => {
@@ -362,7 +358,7 @@ describe('runProgrammaticMaintenance', () => {
     try {
       const result = await runProgrammaticMaintenance(db, 20, {
         sessionDb,
-        opencodeProjectId: PROJECT_IDS.MAIN,
+        sessionScopeReady: true,
         vecAvailable: false,
         budgetMs: 10_000,
       });
@@ -390,7 +386,7 @@ describe('runProgrammaticMaintenance', () => {
       try {
         expect(db.prepare('SELECT COUNT(*) AS n FROM session_message_embeddings').get()).toEqual({ n: 0 });
         const run = makeSessionIndexRun(db, sessionDb);
-        const result = await runProgrammaticMaintenance(db, 20, { sessionDb, opencodeProjectId: PROJECT_IDS.MAIN, vecAvailable: false, budgetMs: 10_000, startSessionIndexRun: run.start });
+        const result = await runProgrammaticMaintenance(db, 20, { sessionDb, sessionScopeReady: true, vecAvailable: false, budgetMs: 10_000, startSessionIndexRun: run.start });
         // CP-stm-086 D7: Task 5 starts the background run and returns; observe its work.
         await run.whenIdle();
         expect(result.tasks_run.includes('session_indexing_backfill:deferred_state_queue')).toBe(fixture.deferred);
@@ -416,7 +412,7 @@ describe('runProgrammaticMaintenance', () => {
     const sessionDb = createOpenCodeTestDb(); seedOpenCodeData(sessionDb);
     try {
       const run = makeSessionIndexRun(db, sessionDb);
-        const result = await runProgrammaticMaintenance(db, 20, { sessionDb, opencodeProjectId: PROJECT_IDS.MAIN, vecAvailable: false, budgetMs: 10_000, startSessionIndexRun: run.start });
+        const result = await runProgrammaticMaintenance(db, 20, { sessionDb, sessionScopeReady: true, vecAvailable: false, budgetMs: 10_000, startSessionIndexRun: run.start });
         // CP-stm-086 D7: Task 5 starts the background run and returns; observe its work.
         await run.whenIdle();
       expect(result.tasks_run).not.toContain('session_indexing_backfill:deferred_state_queue');
@@ -430,7 +426,7 @@ describe('runProgrammaticMaintenance', () => {
     const sessionDb = createOpenCodeTestDb(); seedOpenCodeData(sessionDb);
     try {
       const run = makeSessionIndexRun(db, sessionDb);
-        const result = await runProgrammaticMaintenance(db, 20, { sessionDb, opencodeProjectId: PROJECT_IDS.MAIN, vecAvailable: false, budgetMs: 10_000, startSessionIndexRun: run.start });
+        const result = await runProgrammaticMaintenance(db, 20, { sessionDb, sessionScopeReady: true, vecAvailable: false, budgetMs: 10_000, startSessionIndexRun: run.start });
         // CP-stm-086 D7: Task 5 starts the background run and returns; observe its work.
         await run.whenIdle();
       expect(result.tasks_run).not.toContain('session_indexing_backfill:deferred_state_queue');
@@ -438,7 +434,7 @@ describe('runProgrammaticMaintenance', () => {
     } finally { sessionDb.close(); }
   });
 
-  test('spacing and passive decay mutate active controls only', async () => {
+  test('spacing and passive decay no longer mutate any row, active or retired (CP-stm-090 B-L1)', async () => {
     db.exec(`
       INSERT INTO state_entries (
         entry_id, type, title, content, actor_type, access_count, last_accessed_at,
@@ -455,29 +451,13 @@ describe('runProgrammaticMaintenance', () => {
     `);
 
     await runProgrammaticMaintenance(db, 20, { budgetMs: 10_000 });
-    const active = db.query<{
-      avg_session_gap: number | null;
-      avg_useful_spacing_days: number | null;
-      twu: number;
-      twem: number;
-    }, []>(`
-      SELECT avg_session_gap, avg_useful_spacing_days, twu, twem
-      FROM state_entries WHERE entry_id = 'maintenance-active-decay'
-    `).get()!;
-    const retired = db.query<typeof active, []>(`
-      SELECT avg_session_gap, avg_useful_spacing_days, twu, twem
-      FROM state_entries WHERE entry_id = 'maintenance-retired-decay'
-    `).get()!;
-    expect(active.avg_session_gap).toBeNull();
-    expect(active.avg_useful_spacing_days).toBeNull();
-    expect(active.twu).toBeLessThan(1);
-    expect(active.twem).toBeLessThan(1);
-    expect(retired).toEqual({
-      avg_session_gap: 123,
-      avg_useful_spacing_days: 123,
-      twu: 1,
-      twem: 1,
-    });
+    const pick = (entryId: string) => db.query(`
+      SELECT avg_session_gap, avg_useful_spacing_days, twu, twem, last_twu_session_index
+      FROM state_entries WHERE entry_id = ?
+    `).get(entryId);
+    const planted = { avg_session_gap: 123, avg_useful_spacing_days: 123, twu: 1, twem: 1, last_twu_session_index: 1 };
+    expect(pick('maintenance-active-decay')).toEqual(planted);
+    expect(pick('maintenance-retired-decay')).toEqual(planted);
   });
 });
 
@@ -554,8 +534,13 @@ describe('getMaintenanceCandidates', () => {
   test('usage-derived stale, promotion and demotion classes are absent', async () => {
     seedEntryForMaintenance({ entry_id: 'old-low-utility', access_utility_sum: 0.2, created_session_index: 5 });
     const candidates = await getMaintenanceCandidates(db);
-    expect(Object.keys(candidates).sort()).toEqual(['awaiting_summary','oversized','long_by_design','identical_content','fragment_cluster','high_merge_generation'].sort());
+    // CP-stm-102 C-7: the seventh key is the carried_unrenewed class; no carried rating exists here, so it is empty.
+    // CP-stm-118 §2.3: the three standing-limit keys follow; no limit exists here.
+    expect(Object.keys(candidates).sort()).toEqual(['awaiting_summary','carried_unrenewed','oversized','long_by_design','identical_content','fragment_cluster','high_merge_generation',
+      'long_limits','untagged_limits','scoped_without_triggers'].sort());
+    expect([candidates.long_limits, candidates.untagged_limits, candidates.scoped_without_triggers]).toEqual([{ count: 0, items: [] }, 0, 0]);
     expect(candidates.long_by_design).toBe(0);
+    expect(candidates.carried_unrenewed).toEqual({ count: 0, items: [] });
   });
 
   describe('fragment clusters', () => {
@@ -652,6 +637,8 @@ describe('getMaintenanceCandidates', () => {
         candidates.identical_content, candidates.fragment_cluster, candidates.high_merge_generation];
       for (const result of recommendationClasses) expect(result).toEqual({ count: 0, items: [] });
       expect(candidates.long_by_design).toBe(0);
+      // CP-stm-102 C-7: the carried-rating class is empty on an empty project, with no error and no unobserved flag.
+      expect(candidates.carried_unrenewed).toEqual({ count: 0, items: [] });
     });
   });
 

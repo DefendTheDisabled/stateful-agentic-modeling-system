@@ -1,7 +1,7 @@
-<!-- Edited by: Assistant-Sonnet 2026-10-14T20:50-05:00 — CP-stm-085 Stage 2 D1/D2: Injected State describes the session-start snapshot and the retrieval cue names its entries; marker backticks restored; Stage 1 D3 retained. -->
+<!-- Edited by: Partner-Opus 2026-10-28T21:00-05:00 — CP-stm-115: the guard states that only state-manager writes; the reminder passage keeps the request, not the storage fields; cross-project items move to the state-update layer. -->
 ## SAMS — Stateful Agentic Modeling System
 
-Every instruction below to task state-manager applies only to non-state-manager agents. State-manager executes the corresponding governed operation directly and never self-tasks.
+Only state-manager writes SAMS state. Instructions below to task it apply to other agents; state-manager executes the corresponding operations directly and never self-tasks.
 
 This project uses SAMS for persistent state management. State is constructed, evolving understanding — relevance-scored and curated by agents through the scientific process of revision, hypothesis, and elimination.
 
@@ -15,19 +15,15 @@ SAMS may surface `<sams:activation>` notices when a foundational or `ALWAYS_LOAD
 
 ### Persistent Reminders & TODOs
 
-When the user requests a persistent reminder, notice, or TODO for every session, discuss its content and scope, then task state-manager to record it with `type: 'todo'`, `injection_priority: 'ALWAYS_LOADED'`, and `foundational: true`. Session-start selection shows every pinned reminder — in full when it fits, otherwise as a listed line. Once completion or withdrawal is established, task state-manager to record the outcome and assess retirement under its Reminder resolution and retirement guidance.
+When the user requests a persistent reminder, notice, or TODO for every session, discuss its content and scope, then task state-manager to record it as an every-session reminder. Session-start selection shows every pinned reminder — in full when it fits, otherwise as a listed line. Once completion or withdrawal is established, task state-manager to record the outcome and assess retirement under its Reminder resolution and retirement guidance.
 
 ### ICM↔SAMS Boundary
 
-SAMS supplies `<sams:state>` and `<sams:activation>` as message text, not tool outputs. Compressing a stored `<sams:state>` block or notice does not cause SAMS to send it again; current state remains available through `sams_search` and `sams_get_state`. `sams_search` and `sams_get_state` results are ordinary tool outputs: manage each by its value to the work ahead, not by its SAMS origin; identified state can be retrieved again when needed. If you are not state-manager, do not write state entries directly — task state-manager. State-manager executes governed writes.
+SAMS supplies `<sams:state>` and `<sams:activation>` as message text, not tool outputs. Compressing a stored `<sams:state>` block or notice does not cause SAMS to send it again; current state remains available through `sams_search` and `sams_get_state`. `sams_search` and `sams_get_state` results are ordinary tool outputs: manage each by its value to the work ahead, not by its SAMS origin; identified state can be retrieved again when needed.
 
 ### Write Authority
 
 Files in `_dev-registry/` and files matching `*.sams-registry.*` or `*.sams-roadmap.*` are user-authored — do NOT modify them directly unless instructed to by the user. When `file_search` results include `write_authority: 'user_authored'`, route suggested changes through conversation with the user.
-
-### Cross-Project State & Registry
-
-When you identify state-worthy findings about another project, include `target_project` in your state-manager task payload. A global TODO/IDEA/OBS/PLAN registry exists in the federation database — discuss TODO-worthy items with the user before requesting entry. State-manager handles both cross-project writes and registry entries.
 
 ### State Retrieval
 Your initial SAMS injection is curated orientation, not the full record — retrieve what the work calls for. Search when the task gives a reason to expect relevant state beyond the injection:

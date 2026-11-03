@@ -33,6 +33,10 @@ import {
 } from '../constants.js';
 import { sanitizeFTS5Query, buildFTS5MatchExpr } from '../utils/fts5.js';
 import { samsDebug } from '../core/debug.js';
+import { queryVector } from '../embedding/query.js';
+import { eligibleRowidsSql } from '../embedding/vector-space.js';
+import { searchMeaningVerdict } from '../core/search-scope.js';
+import { withSearchReadSnapshot } from '../read/search-experiment.js';
 import { meaningfulCriticalChangeSql } from './critical-change.js';
 
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
@@ -351,12 +355,13 @@ export async function detectStimulusFromTurns(
     const currentTurnText = buildCurrentTurnStimulusText(turns);
     if (currentTurnText.length >= 10) {
       try {
-        const embedding = await embeddingProvider.embedQuery(currentTurnText);
+        const query = await queryVector(embeddingProvider, currentTurnText, 'activation');
+        const embedding = query.vector;
         if (embedding) {
           const alreadyFoundIds = Array.from(candidateMap.keys());
           const excludeIds = alreadyFoundIds.length > 0 ? alreadyFoundIds.join(',') : '-1';
 
-          const semanticSQL = `
+          const semanticSQL = (eligibleSql: string) => `
             SELECT se.id, se.entry_id, se.title, se.type, se.content, se.compact_summary,
                    se.triggers, se.tags, se.section,
                    se.confidence, se.epistemic_status, se.injection_priority,
@@ -364,7 +369,8 @@ export async function detectStimulusFromTurns(
                    1.0 - vec_distance_cosine(vse.content_embedding, ?) AS cosine_similarity
             FROM vec_state_entries vse
             JOIN state_entries se ON se.id = vse.rowid
-            WHERE se.invalid_at IS NULL
+             WHERE se.invalid_at IS NULL
+               AND vse.rowid IN (${eligibleSql})
               AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
               AND se.injection_priority IN ('ALWAYS_LOADED', 'SEARCH_AVAILABLE')
               AND se.epistemic_status NOT IN ('eliminated', 'superseded')
@@ -381,9 +387,13 @@ export async function detectStimulusFromTurns(
           `;
 
           try {
-            const semanticRows = db.prepare(semanticSQL).all(
-              embedding, sessionState.session_id, embedding, SEMANTIC_CANDIDATE_LIMIT,
-            ) as SemanticRow[];
+            const semanticRows = withSearchReadSnapshot(db, () => {
+              if (!searchMeaningVerdict(db, 'vec_state_entries', query.space, embedding.length).usable) return [];
+              const eligible = eligibleRowidsSql(db, 'vec_state_entries', query.space);
+              return db.prepare(semanticSQL(eligible.sql)).all(
+                embedding, ...eligible.params as any[], sessionState.session_id, embedding, SEMANTIC_CANDIDATE_LIMIT,
+              ) as SemanticRow[];
+            });
 
             for (const row of semanticRows.filter(row => isActiveEntryType(row.type))) {
               if (row.cosine_similarity >= SEMANTIC_COSINE_THRESHOLD) {

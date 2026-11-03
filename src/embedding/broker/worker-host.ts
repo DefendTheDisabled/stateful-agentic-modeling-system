@@ -96,11 +96,13 @@ import {
   TREE_DEATH_VERIFICATION_MS,
   TREE_DEATH_VERIFICATION_POLL_MS,
   TREE_TERMINATION_EXIT_CODE,
+  WORKER_MODELS_ROOT_FLAG,
   WORKER_REPLACEMENT_BOUND,
   WORKER_STDERR_COUNT_CAP_BYTES,
 } from './constants.js';
 import type {
-  CustodyBackend,
+  BrokerCustodyBackend,
+  BrokerWorkerGenerationCustody,
   ProcessIdentity,
   ProcessLiveness,
   TreeAddress,
@@ -128,6 +130,7 @@ import {
   bindingForProvider,
   formatProfileBinding,
   isPositiveInteger,
+  isLlamaComparedCore,
   profileBindingsEqual,
   type ComparedCore,
   type ExecutionProvider,
@@ -135,7 +138,7 @@ import {
   type WorkerRuntimeFacts,
 } from './execution-profile.js';
 import { FramingError, encodeRequestFrame, type ByteSink, type DecodedFrame } from './framing.js';
-import { buildBrokerLaunchSpec } from './launch.js';
+import { buildBrokerLaunchSpec, interpreterProofMatches, type InterpreterProof } from './launch.js';
 import {
   MAX_TEXT_CHARS,
   PROTOCOL_VERSION,
@@ -150,6 +153,8 @@ import {
 } from './protocol.js';
 import type { WorkerDispatchOutcome, WorkerHost } from './supervisor.js';
 import { FramedChannel, type ReadableByteSource } from './worker-transport.js';
+import { GpuStderrClassifier, inFlightSummary, type GpuWorkerFailureFacts, type GpuInFlight } from './gpu-incidents.js';
+import type { SpaceRefusal } from './space-refusal.js';
 
 /* ------------------------------------------------------------------------- */
 /* The worker's READY frame, structurally rather than by import               */
@@ -223,6 +228,8 @@ function parseWorkerReadyFacts(header: Record<string, unknown>): WorkerReadyFact
   // frame are different facts about the worker, and a check that cannot tell them apart
   // reports the wrong one whenever the second occurs.
   const core = header.executionProfile as Record<string, unknown>;
+  if (core.profileVersion !== '2' && core.profileVersion !== '3') return null;
+  if (core.profileVersion === '3' && !isLlamaComparedCore(core)) return null;
   if (typeof core.executionProvider !== 'string' || typeof core.dtype !== 'string') return null;
 
   // §7.2b: *"strict validation and publication of post-load `hostLogicalProcessors`"*. Strict
@@ -334,6 +341,8 @@ export type WorkerHostDiagnosticSink = (event: WorkerHostDiagnostic, detail?: st
 /* ------------------------------------------------------------------------- */
 
 export interface WorkerHostConfig {
+  readonly llamaUnitItems?: 1 | 2 | 4 | 8;
+  readonly artifactReceiptPath?: string;
   /** Absolute path of `worker.ts`. Named rather than derived so a fixture can point at the
    *  same entry the production supervisor uses without this module resolving paths. */
   readonly workerEntry: string;
@@ -357,6 +366,8 @@ export interface WorkerHostConfig {
   /** The explicit model-cache/artifact root (§4.8 step 4). */
   readonly cacheRoot: string;
   readonly interpreterPath?: string;
+  /** Executing-supervisor receipt, or an explicit override qualified before counted startup. */
+  readonly interpreterProof: InterpreterProof;
   /**
    * The child's environment.
    *
@@ -443,7 +454,7 @@ export type SpawnWorkerFn = (params: {
 }) => SpawnedChild;
 
 export interface WorkerHostDependencies {
-  readonly custody: CustodyBackend;
+  readonly custody: BrokerCustodyBackend;
   /**
    * The OUTER tree this supervisor lives in, for the identity readback.
    *
@@ -582,6 +593,7 @@ export interface StderrCounters {
  * guarantee structural here rather than a matter of who calls what.
  */
 class StderrDrain {
+  readonly classifier = new GpuStderrClassifier();
   private counted = 0;
   private saturated = false;
   private started = false;
@@ -612,6 +624,7 @@ class StderrDrain {
           const { done, value } = await reader.read();
           if (done) break;
           if (value === undefined) continue;
+          this.classifier.feed(value);
           const next = this.counted + value.byteLength;
           if (next >= this.capBytes) {
             this.counted = this.capBytes;
@@ -619,7 +632,7 @@ class StderrDrain {
           } else {
             this.counted = next;
           }
-          // `value` leaves scope here, unread. This is the entirety of "discard".
+          // Only a closed class and <=256 transient carry bytes survive this read.
         }
       } catch {
         // A read error is a closed pipe as far as counting goes. Swallowed rather than
@@ -672,9 +685,10 @@ const STDERR_SETTLE_BOUND_MS = 1_000;
 /* ------------------------------------------------------------------------- */
 
 interface Generation {
+  readonly incident: IncidentTracking;
   readonly id: string;
   readonly child: SpawnedChild;
-  readonly custody: WorkerGenerationCustody;
+  readonly custody: BrokerWorkerGenerationCustody;
   readonly channel: FramedChannel;
   /**
    * The binding this generation's worker was **launched with**, carried on its argv.
@@ -721,6 +735,16 @@ interface Waiter {
   resolve(outcome: WorkerDispatchOutcome): void;
 }
 
+interface IncidentTracking {
+  workerGeneration: string;
+  readyAtMs: number | null;
+  requestsServed: number;
+  inFlight: GpuInFlight | null;
+  exitCode: number | null;
+  retiring: boolean;
+  stderr: StderrDrain | null;
+}
+
 export class BrokerWorkerHost implements WorkerHost {
   private readonly config: WorkerHostConfig;
   private readonly deps: WorkerHostDependencies;
@@ -729,6 +753,35 @@ export class BrokerWorkerHost implements WorkerHost {
   private starting: Promise<void> | null = null;
   private replacements = 0;
   private stopped = false;
+  private gpuStartBlocked = false;
+  private gpuLoadAttempts = 0;
+  private lastIncident: IncidentTracking | null = null;
+
+  /** Bounded metadata only. It outlives termination, never retains request text. */
+  gpuFailureFacts(): GpuWorkerFailureFacts | null {
+    const g = this.lastIncident;
+    if (this.effectiveProvider === 'cpu' || g === null) return null;
+    const classified = g.stderr?.classifier.snapshot();
+    return { workerGeneration: g.workerGeneration,
+      binding: this.effectiveProvider === 'llamacpp-cuda' ? 'llamacpp-cuda/q8_0' : 'webgpu/fp16',
+      phase: g.retiring ? 'retiring' : g.readyAtMs === null ? g.stderr?.classifier.startupPhase() ?? 'loading'
+        : g.inFlight ? 'serving' : 'idle',
+      readyAtMs: g.readyAtMs, requestsServed: g.requestsServed, inFlight: g.inFlight,
+      exitCode: g.exitCode, fatalClass: classified?.fatalClass ?? 'unknown', cause: classified?.cause ?? 'none' };
+  }
+
+  /**
+   * CP-stm-108 2.2.5: the engine worker's pre-READY setup or capacity refusal, from its closed
+   * stderr line, or null. Any other start failure (an incident, a port, a timeout) is null here
+   * and keeps CP-106's path.
+   */
+  setupRefusal(): SpaceRefusal | null {
+    const g = this.lastIncident;
+    if (this.effectiveProvider !== 'llamacpp-cuda' || g === null || g.readyAtMs !== null) return null;
+    const fact = g.stderr?.classifier.llamaFailure() ?? null;
+    if (fact === null || (fact.kind !== 'model_setup_refused' && fact.kind !== 'insufficient_gpu_memory')) return null;
+    return { kind: fact.kind, cause: fact.cause, totalMiB: fact.totalMiB, needMiB: fact.needMiB };
+  }
 
   private readonly waiters = new Map<string, Waiter>();
   private requestCounter = 0;
@@ -737,6 +790,10 @@ export class BrokerWorkerHost implements WorkerHost {
   private unexpectedDeath: (() => void) | null = null;
 
   constructor(config: WorkerHostConfig, deps: WorkerHostDependencies) {
+    if (!interpreterProofMatches(config.interpreterProof,
+      config.interpreterPath ?? process.execPath)) {
+      throw new Error('worker interpreter proof required before counted startup');
+    }
     this.config = config;
     this.deps = deps;
     this.effectiveProvider = config.executionProvider;
@@ -880,7 +937,9 @@ export class BrokerWorkerHost implements WorkerHost {
    * error, because the caller's question is "may GPU be used" and the answer is already no.
    */
   blockGpuProfile(): void {
-    this.effectiveProvider = 'cpu';
+    // Historical method name retained for source compatibility. It blocks a
+    // future GPU start; it NEVER changes device class (CP-stm-106).
+    if (this.effectiveProvider !== 'cpu') this.gpuStartBlocked = true;
   }
 
   /**
@@ -968,6 +1027,7 @@ export class BrokerWorkerHost implements WorkerHost {
    * race two `Bun.spawn` calls into two inner jobs.
    */
   async ensureStarted(): Promise<void> {
+    if (this.gpuStartBlocked) throw new Error('GPU service failed');
     if (this.stopped) throw new Error('worker host stopped');
     const g = this.generationState;
     if (g !== null && !g.dead && g.state === 'ready') return;
@@ -983,6 +1043,12 @@ export class BrokerWorkerHost implements WorkerHost {
       throw new Error('worker replacement bound reached');
     }
 
+    if (this.effectiveProvider !== 'cpu' && this.gpuLoadAttempts >= bound + 1) {
+      throw new Error('GPU load bound reached');
+    }
+    if (this.effectiveProvider !== 'cpu') this.gpuLoadAttempts++;
+    this.lastIncident = { workerGeneration: generateNonce(), readyAtMs: null, requestsServed: 0,
+      inFlight: null, exitCode: null, retiring: false, stderr: null };
     this.starting = this.startGeneration().finally(() => { this.starting = null; });
     return this.starting;
   }
@@ -1000,6 +1066,7 @@ export class BrokerWorkerHost implements WorkerHost {
     // latches the GPU posture shut, the two differ, and launching the config value would be the
     // silence §4.11.6 exists to prevent.
     const provider = this.effectiveProvider;
+    if (this.deps.custody.platform === 'linux' && provider !== 'cpu') throw new Error('linux_provider_unqualified');
     const requested = bindingForProvider(provider);
     if (requested === null) {
       throw new Error(`no unique profile binding for provider ${provider}`);
@@ -1010,16 +1077,20 @@ export class BrokerWorkerHost implements WorkerHost {
       workingDirectory: this.config.workingDirectory,
       cacheRoot: this.config.cacheRoot,
       interpreterPath: this.config.interpreterPath,
+      interpreterProof: this.config.interpreterProof,
       // **The channel `launch.ts` already had, used rather than a sixth supervisor flag.**
       // §7.2b requires the five supervisor flags preserved; `scriptArgs` is appended after
       // the script path (`launch.ts` `buildBrokerLaunchSpec`), so it lands on the *worker's*
       // argv and never touches the interpreter's flags or the supervisor's contract. The
-      // environment is untouched: the six-key allowlist is unchanged and carries no profile.
-      scriptArgs: [WORKER_PROFILE_FLAG, formatProfileBinding(requested)],
+      // environment remains the original six keys plus fixed Bun mode, with no profile.
+      scriptArgs: [WORKER_PROFILE_FLAG, formatProfileBinding(requested),
+        WORKER_MODELS_ROOT_FLAG, this.config.cacheRoot,
+        ...(provider === 'llamacpp-cuda' ? ['--unit-items', String(this.config.llamaUnitItems ?? 1),
+          ...(this.config.artifactReceiptPath === undefined ? [] : ['--artifacts-receipt', this.config.artifactReceiptPath])] : [])],
     });
     if (!spec.ok) throw new Error(`worker launch spec: ${spec.reason}`);
 
-    const env = this.config.environment ?? spec.spec.environment;
+    const env = this.config.environment ? { ...this.config.environment, BUN_BE_BUN: '1' } : spec.spec.environment;
     // The spec's OWN argv, not a hand-rebuilt copy. Until pass 9 this line was
     // `[interpreter, '--conditions=browser', workerEntry]`, which hard-coded a flag whose
     // real source is `BuildLaunchOptions.conditions`: a change to that default would have
@@ -1046,6 +1117,8 @@ export class BrokerWorkerHost implements WorkerHost {
     // to load prints hardest. Attaching here also means the counter covers the model load,
     // where `stderrCounters()` is most worth reading.
     const stderr = new StderrDrain(child.stderr);
+    const incident = this.lastIncident!;
+    incident.stderr = stderr;
     stderr.start();
 
     // The identity is captured **eagerly, on the happy path**, because the paths that need it
@@ -1126,64 +1199,92 @@ export class BrokerWorkerHost implements WorkerHost {
       else this.emit('worker_terminated', `nesting failure: ${child.pid} verified dead`);
     };
 
-    // ---- 9. adopt into a FRESH inner job, then read the membership back ----------------
-    const adopted = await this.deps.custody.adoptWorkerGeneration({
-      processId: child.pid,
-      spawnedAfterMs,
-    });
-    if (!adopted.ok) {
-      await killChild('nesting_failure', `adopt failed: ${adopted.failure.reason}`);
-      throw new Error(`worker adoption failed: ${adopted.failure.reason}`);
-    }
-    const custody = adopted.value;
-    this.emit('worker_adopted', `pid=${child.pid}`);
-
-    // Re-ask the OS rather than trusting the backend's internal assertion. `containsProcess`
-    // was widened for exactly this (custody-backend.ts): a boolean the implementation
-    // recorded during construction would let it grade its own homework.
-    const verified = await this.verifyMembership(custody);
-    if (verified !== null) {
-      await killChild('nesting_failure', verified);
-      await custody.dispose();
-      throw new Error(`worker nesting assertion failed: ${verified}`);
-    }
-
-    // ---- 10. only now, `go` ------------------------------------------------------------
-    const id = generateNonce(); // 32 lowercase hex — the pinned `workerGeneration` shape.
-    const sink = fileSinkAsByteSink(child.stdin);
-    const source = new PumpedSource(child.stdout);
-
-    const generation: Generation = {
-      id, child, custody,
-      requestedBinding: requested,
-      channel: new FramedChannel('response', source, sink, {
+    // ONE FramedChannel/reader for Linux's private startup and all later frames.
+    // ACK is read before adoption; durable admission precedes identity-bound GO.
+    const id = incident.workerGeneration;
+    const sink = fileSinkAsByteSink(child.stdin), source = new PumpedSource(child.stdout);
+    let installedGeneration: Generation | null = null;
+    let guardResolve: ((frame: DecodedFrame) => void) | null = null;
+    let guardReject: ((error: Error) => void) | null = null;
+    let guardSeen = false, prematureFrame = false;
+    const guard = this.deps.custody.platform === 'linux'
+      ? new Promise<DecodedFrame>((resolve, reject) => { guardResolve = resolve; guardReject = reject; }) : null;
+    const channel = new FramedChannel('response', source, sink, {
         // **Generation-scoped, like every other callback here.** `onClose`, `onFatal` and the
         // exit handler all pass their source generation; `onFrame` alone did not, so
         // `onWorkerFrame` read whatever `generationState` happened to be current and a late
         // frame from a superseded worker was accepted as the live one's — the exact inverse
         // of what §4.6's generation echo exists to do.
-        onFrame: (frame) => { this.onWorkerFrame(frame, generation); },
+        onFrame: (frame) => {
+          if (installedGeneration) this.onWorkerFrame(frame, installedGeneration);
+          else if (guardResolve && !guardSeen) { guardSeen = true; guardResolve(frame); }
+          else { prematureFrame = true; guardReject?.(new Error('worker frame before admission')); }
+        },
         // `generation` is referenced from inside its own initializer, which is safe because
         // these callbacks cannot fire during construction: `FramedChannel` subscribes
         // synchronously but emits nothing, and `source.start()` is called afterwards.
         onFatal: (error: FramingError) => {
-          this.onWorkerGone(`framing fatal: ${error.reason}`, generation);
+          if (installedGeneration) this.onWorkerGone(`framing fatal: ${error.reason}`, installedGeneration);
+          else guardReject?.(new Error('worker startup framing failed'));
         },
         // **Not `onWorkerGone` directly, and the indirection is the fix.** See
         // {@link onChannelClosed}: resolving here would settle every waiter with
         // `'worker closed the channel'` before the exit code exists, which is what made
         // §4.10's terminal class unreachable on the dispatch outcome.
-        onClose: () => { void this.onChannelClosed(generation); },
-      }),
+        onClose: () => {
+          if (installedGeneration) void this.onChannelClosed(installedGeneration);
+          else guardReject?.(new Error('worker closed before admission'));
+        },
+    });
+    let custody: BrokerWorkerGenerationCustody;
+    if (this.deps.custody.platform === 'linux') {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        this.deps.custody.beginWorkerAttempt(child.pid, id);
+        source.start();
+        const ackFrame = await Promise.race([guard!, new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('worker guard timeout')), this.config.readyDeadlineMs ?? 180_000);
+        })]);
+        if (prematureFrame || ackFrame.jsonBytes.length > 2048 || ackFrame.payload?.length) throw new Error('worker guard frame invalid');
+        const ack: unknown = JSON.parse(ackFrame.json);
+        this.deps.custody.recordWorkerRefusal(child.pid, id, ack);
+        const adopted = this.deps.custody.admitWorkerGeneration(child.pid, id, ack);
+        if (!adopted) throw new Error('worker Linux admission failed');
+        custody = adopted;
+        this.emit('worker_adopted', `pid=${child.pid}`);
+      } catch (error) {
+        await killChild('nesting_failure', 'Linux worker guard/admission failed');
+        throw error;
+      } finally { if (timer !== undefined) clearTimeout(timer); }
+    } else {
+      const adopted = await this.deps.custody.adoptWorkerGeneration({ processId: child.pid, spawnedAfterMs });
+      if (!adopted.ok) {
+        await killChild('nesting_failure', `adopt failed: ${adopted.failure.reason}`);
+        throw new Error(`worker adoption failed: ${adopted.failure.reason}`);
+      }
+      custody = adopted.value;
+      this.emit('worker_adopted', `pid=${child.pid}`);
+      const verified = await this.verifyMembership(custody);
+      if (verified !== null) {
+        await killChild('nesting_failure', verified);
+        await custody.dispose();
+        throw new Error(`worker nesting assertion failed: ${verified}`);
+      }
+    }
+    const generation: Generation = {
+      incident,
+      id, child, custody, requestedBinding: requested, channel,
       profile: null, canonicalProfile: null, runtimeFacts: null,
       state: 'starting', dead: false, reaped: false, exitCode: null,
       stderr,
     };
+    installedGeneration = generation;
     this.generationState = generation;
     source.start();
 
     void child.exited.then(async (code) => {
       generation.exitCode = code;
+      incident.exitCode = code;
       // Host-scoped, so the fact outlives the generation — see {@link lastExitCode}. Set
       // beside the generation-scoped field rather than in `onWorkerGone`, because that method
       // is also reached by a framing fatal and a channel close, where no exit code exists yet.
@@ -1202,11 +1303,11 @@ export class BrokerWorkerHost implements WorkerHost {
       this.emit('worker_stderr', `bytes=${counters.bytes} overflow=${counters.overflow}`);
     });
 
-    await generation.channel.send(encodeRequestFrameFor(encodeWorkerRelease(id)));
-    this.emit('worker_released', `generation=${id}`);
-
     // ---- READY (§4.8 step 7) ------------------------------------------------------------
     try {
+      await generation.channel.send(encodeRequestFrameFor('platform' in custody && custody.platform === 'linux'
+        ? JSON.stringify(custody.release) : encodeWorkerRelease(id)));
+      this.emit('worker_released', `generation=${id}`);
       await this.awaitReady(generation);
     } catch (error) {
       // **A failed start must leave no live worker — and pass 17 is what made that
@@ -1232,6 +1333,10 @@ export class BrokerWorkerHost implements WorkerHost {
       await killChild('worker_start_unwound', `start failed before READY: ${(error as Error).message}`);
       await custody.dispose();
       this.generationState = null;
+      // CP-stm-108: the exit can win the race with the worker's last stderr chunk, which carries
+      // its closed failure line. Bounded (STDERR_SETTLE_BOUND_MS), and the child is already dead.
+      // Engine workers only: ONNX start failures keep their existing timing.
+      if (this.effectiveProvider === 'llamacpp-cuda') await generation.stderr.settled();
       throw error;
     }
   }
@@ -1242,6 +1347,7 @@ export class BrokerWorkerHost implements WorkerHost {
    * Returns `null` when all hold, or a short mechanism string naming the first that did not.
    */
   private async verifyMembership(custody: WorkerGenerationCustody): Promise<string | null> {
+    if (this.deps.custody.platform === 'linux') return 'Windows membership requested from Linux backend';
     const workerIn = await this.deps.custody.containsProcess(custody, custody.worker);
     if (!workerIn.ok || workerIn.value !== true) return 'worker is not a member of the inner job';
 
@@ -1262,6 +1368,8 @@ export class BrokerWorkerHost implements WorkerHost {
   }
 
   private async awaitReady(generation: Generation): Promise<void> {
+    if (generation.state === 'ready' && !generation.dead) return;
+    if (generation.dead) throw new Error('worker unavailable before READY wait');
     const deadlineMs = this.config.readyDeadlineMs ?? 180_000;
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -1359,7 +1467,11 @@ export class BrokerWorkerHost implements WorkerHost {
       generation.profile = facts.executionProfile;
       generation.canonicalProfile = facts.canonicalProfile;
       generation.runtimeFacts = facts.runtimeFacts;
+      if (this.deps.custody.platform === 'linux' && !this.deps.custody.markWorkerServing(generation.id)) {
+        this.onWorkerGone('Linux serving publication failed', generation); return;
+      }
       generation.state = 'ready';
+      generation.incident.readyAtMs = this.deps.nowMs();
       // Host-scoped copies, so the two facts `diagnostics.ts` records outlive this generation
       // — see {@link lastReadyBinding}. Set AFTER the binding cross-check above, never before:
       // a READY that reported a binding it was not launched with is refused, and recording it
@@ -1372,7 +1484,8 @@ export class BrokerWorkerHost implements WorkerHost {
       return;
     }
 
-    const parsed = parseResponseHeader(frame.json);
+    const parsed = parseResponseHeader(frame.json, generation.profile?.dimensions ?? 768,
+      generation.profile?.profileVersion ?? '2');
     if (!parsed.ok) { this.onWorkerGone('worker emitted an invalid response header'); return; }
 
     // §4.6's echo, actually checked. The worker stamps every response — successes and
@@ -1395,7 +1508,9 @@ export class BrokerWorkerHost implements WorkerHost {
     if (parsed.value.status === 'error') {
       // §4.6 draws the distinction the queue does not: `model_unavailable` is a *live, ready*
       // worker whose provider produced no vector — not a death, and not `unavailable`.
-      waiter.resolve(parsed.value.reason === 'model_unavailable'
+      waiter.resolve(parsed.value.reason === 'input_refused'
+        ? { status: 'input_refused', generation: generation.id }
+        : parsed.value.reason === 'model_unavailable'
         ? { status: 'model_unavailable', generation: generation.id }
         : { status: 'worker_failed', detail: parsed.value.reason, generation: generation.id });
       return;
@@ -1552,6 +1667,7 @@ export class BrokerWorkerHost implements WorkerHost {
       texts: params.texts.map((t) => (t.length > MAX_TEXT_CHARS ? t.substring(0, MAX_TEXT_CHARS) : t)),
     };
 
+    generation.incident.inFlight = inFlightSummary(params.kind, params.texts);
     const outcome = new Promise<WorkerDispatchOutcome>((resolve) => {
       this.waiters.set(requestId, { resolve });
     });
@@ -1563,7 +1679,12 @@ export class BrokerWorkerHost implements WorkerHost {
       // Attributable to this generation: its channel is the one that refused the write.
       return { status: 'worker_failed', detail: `write failed: ${(error as Error).message}`, generation: generation.id };
     }
-    return outcome;
+    const result = await outcome;
+    if (result.status === 'ok') {
+      generation.incident.requestsServed++;
+      generation.incident.inFlight = null;
+    }
+    return result;
   }
 
   /* ----------------------------------------------------------------------- */
@@ -1623,6 +1744,7 @@ export class BrokerWorkerHost implements WorkerHost {
   /** §4.9 — release the model allocation and stop. Not a custody event. */
   async stop(): Promise<void> {
     this.stopped = true;
+    if (this.lastIncident) this.lastIncident.retiring = true;
     const generation = this.generationState;
     if (generation === null) return;
     try { generation.child.stdin.end(); } catch { /* already gone */ }

@@ -15,20 +15,25 @@ export const SAMS_WRITE_TOOLS = [
   'sams_merge',
   'sams_sql',
   'sams_rate_retrieval',
+  'sams_finding',
+  // CP-stm-109 C2: the read-only citer lookup, state-manager's alone like sams_finding (cascade review is its duty).
+  'sams_citers',
 ] as const;
 
-/** Permission key for the sams_sql maintenance sub-mode (§5.1, CP-052 redesign, DD-2b).
+/** Permission key for the sams_sql maintenance sub-mode (§5.1, CP-052 redesign, DD-2b; CP-stm-098).
  *  NOT a tool — maintenance is folded into sams_sql (mode='maintenance'). The handler raises
- *  ctx.ask under this key, and the config hook forces it to 'ask' for state-manager (unless the user
- *  has set an explicit rule) so the per-op human approval is never bypassed (sams_sql itself stays
- *  'allow' for ordinary writes). The colon form ('sams_sql:maintenance') reads as a sub-function of
+ *  ctx.ask under this key. SAMS sets no rule for it (CP-stm-098; CP-052 forced 'ask'), so the user's
+ *  permission rules and the host default decide: OpenCode v1's default lets maintenance run without a
+ *  prompt; a user 'ask' restores per-op approval; a user 'deny' disables maintenance. sams_sql
+ *  itself stays 'allow' for ordinary writes. The colon form ('sams_sql:maintenance') reads as a sub-function of
  *  sams_sql and is a plain literal in OpenCode's Wildcard matcher (':' is neither escaped nor a regex
  *  metacharacter), so it matches cleanly and stays distinct from the 'sams_sql' tool key.
  *
  *  This is the permission KEY only. The handler builds a SESSION-SCOPED ctx.ask PATTERN —
- *  `sams_sql:maintenance:${ctx.sessionID}` (DD-2b) — for both `patterns` and `always`, so a TUI
- *  "Always allow" grant is scoped to the calling state-manager session: subsequent maintenance ops in
- *  that session are auto-allowed, while any other session re-prompts (fixes field-test Finding F). A
+ *  `sams_sql:maintenance:${ctx.sessionID}` (DD-2b) — for both `patterns` and `always`, so when the
+ *  user's rules make it prompt, a TUI "Always allow" grant is scoped to the calling state-manager
+ *  session: subsequent maintenance ops in that session are auto-allowed, while any other session
+ *  re-prompts (fixes field-test Finding F). A
  *  fixed pattern equal to this key would be project/process-scoped, not session-scoped. */
 export const SAMS_SQL_MAINTENANCE_PERMISSION = 'sams_sql:maintenance';
 
@@ -154,11 +159,13 @@ export const DEFAULT_EMBEDDING_BROKER_ENABLED = true;
  * `mergeEmbeddingDevice` — which would silently accept values the broker cannot run.
  *
  * `webgpu` rather than `cpu` because B1/B2 established fp16 parity and automatic GPU worker
- * replacement on real hardware, and §4.10's latch falls back to CPU by mechanism when the GPU
- * path fails. Declared as a bare literal, exactly as the device default above is, so this file
+ * replacement on real hardware. CP-stm-106 keeps this device during recovery, never CPU.
+ * Declared as a bare literal, exactly as the device default above is, so this file
  * acquires no import from the broker area.
  */
 export const DEFAULT_EMBEDDING_BROKER_EXECUTION_PROVIDER = 'webgpu' as const;
+// CP-stm-106 G1 option 3: the per-platform default (GPU-only, or CPU-only where this build has no GPU
+// binding) is derived from the single capability table in embedding/mode.ts, not from a Linux constant here.
 
 /**
  * CP-063 Phase D — how long a broker supervisor stays resident with no accepted dispatch
@@ -341,8 +348,10 @@ export const RELEVANCE_GATEKEEPER_THRESHOLD = 0.57;
  * config or sams.json setting; set from the final-test/integration record (production design §5):
  *   'b2c' — exhaustive gathering, score = (0.5·S + 0.5·coverage) × preferences^0.5 (B2c-0.5);
  *   'l1'  — R0's bounded lists without the importance list or its credit, raw-trigger admission;
- *   'r0f' — the unchanged CP-081 R0+F ranking and its +0.1 storage_strength retrieval increment.
- * L2 (no +0.1 increment) ships with 'b2c' and 'l1'. The word-coverage store and its migration
+ *   'r0f' — the CP-081 R0+F ranking, kept unreachable as CP-087's comparator. CP-stm-090 retired its
+ *           +0.1 storage_strength retrieval increment and freezes the legacy inputs its importance list
+ *           reads, so on live data it no longer reproduces historical R0+F (CP-stm-090 P5).
+ * L2 (no +0.1 increment) ships with every family. The word-coverage store and its migration
  * are installed only with 'b2c'.
  */
 export type SearchRankingFamily = 'b2c' | 'l1' | 'r0f';
@@ -361,8 +370,51 @@ export const SEARCH_COVERAGE_DEFAULT_MAX_ROWS = 5000;
 /** CP-stm-087 A2: retained search/fetch observation payload review point (logical UTF-8 bytes). */
 export const SEARCH_OBSERVATION_REVIEW_BYTES = 1024 * 1024 * 1024;
 
+/**
+ * CP-stm-099 (read tools deliver within the host output budget). The host keeps a tool result's whole lines while
+ * they fit 2,000 lines (and `tool_output.max_bytes`, default 51,200; SAMS's byte budget is the
+ * `read_output_max_bytes` setting). Every returned read-tool text has at most this many lines, header included.
+ */
+export const READ_OUTPUT_MAX_LINES = 2000;
+/** CP-stm-099: default of the `read_output_max_bytes` setting (most UTF-8 bytes one native read-tool call returns). */
+export const READ_OUTPUT_MAX_BYTES_DEFAULT = 49152;
+/** CP-stm-099: default of the `read_full_text_max_bytes` setting (search entries up to this size are shown whole). */
+export const READ_FULL_TEXT_MAX_BYTES_DEFAULT = 16384;
+/** CP-stm-099: most UTF-8 bytes of a search passage's section label (H). */
+export const PASSAGE_LABEL_BYTES = 80;
+/** CP-stm-099: most UTF-8 bytes of one search passage's span (W). */
+export const SEARCH_PASSAGE_WINDOW_BYTES = 600;
+/** CP-stm-099: most passages on a search passage row (K). */
+export const SEARCH_PASSAGES_PER_ROW = 3;
+/** CP-stm-099: most UTF-8 bytes of a passage row's passages, labels included (P). */
+export const SEARCH_PASSAGE_ROW_BYTES = 2000;
+/** CP-stm-099: most UTF-8 bytes of a partial row's `opening` (shown when it has no summary). */
+export const SEARCH_EXCERPT_BYTES = 300;
+/** CP-stm-099 Part D: most UTF-8 bytes of a session-search excerpt's span (W). */
+export const SESSION_EXCERPT_WINDOW_BYTES = 300;
+/** CP-stm-099 Part D: most UTF-8 bytes of a session-search excerpt's section label (H). */
+export const SESSION_EXCERPT_LABEL_BYTES = 60;
+
 /** Token budget for available-state index (§5.5) */
 export const INDEX_TOKEN_BUDGET = 8000;
+
+/**
+ * CP-stm-090 B-S (U2-C): compiled rating-carry switch; rollback without checkout. When true, session start reads each
+ * current entry's ratings together with those of the versions it superseded or merged (readCarriedRatings), unless a
+ * different subject was declared. Read only through ratingCarryEnabled(); no module-level value is computed from it.
+ */
+export const RATING_CARRY: boolean = true;
+let testOnlyRatingCarry: boolean | null = null;
+/** Test-only; never called from src (pinned by tests/static/cp090-switch-seam.test.ts). null restores the compiled constant. */
+export function __testOnlySetRatingCarry(value: boolean | null): void { testOnlyRatingCarry = value; }
+export function ratingCarryEnabled(): boolean { return testOnlyRatingCarry ?? RATING_CARRY; }
+/**
+ * CP-stm-102 C-1: a carried rating (one taken from a version the entry replaced) counts in session start's rated-useful list
+ * only while fewer than this many active project days have passed since the later of its own time and the entry's latest
+ * renewal event (an own rating >= 0.4, a citation in a later-created entry, or an indexed session-text mention), and never
+ * past the rating's own 30 active days.
+ */
+export const CARRIED_RATING_LIFE_ACTIVE_DAYS = 15;
 
 /** sams_sql query timeout in ms (§5.1 Layer 5) */
 export const SQL_QUERY_TIMEOUT_MS = 5000;
@@ -557,17 +609,10 @@ export const LAPLACE_SMOOTHING_ALPHA = 0.025;
 /** Laplace smoothing scale (§7.4.1, §6.2) */
 export const LAPLACE_SMOOTHING_SCALE = 0.95;
 
-/** Negative feedback dampening thresholds (§7.4) */
-export const NEGATIVE_DAMPENING_THRESHOLDS = [3, 7] as const;
-
-/** Negative feedback dampening factors (§7.4) */
-export const NEGATIVE_DAMPENING_FACTORS = [0.80, 0.70, 0.60] as const;
-
-/** Minimum useful_score for utility metric updates (§7.4) */
+/** The marginal_utility rating zone's lower bound (§5.1); below it a rating reports 'low_utility'.
+ * CP-stm-090: no state_entries metric reads or writes it; the negative-feedback threshold and
+ * dampening constants were removed with the negative category (state-model:1337). */
 export const UTILITY_THRESHOLD = 0.1;
-
-/** Negative feedback count threshold (§3.19) */
-export const NEGATIVE_FEEDBACK_THRESHOLD = 0.1;
 
 // ─── Epistemic Status Multipliers (§6.2) ─────────────────────
 
@@ -629,6 +674,16 @@ export const OVERSIZED_ENTRY_TOKENS = 2000;
 export const LONG_BY_DESIGN_SECTIONS = [
   'project-identity', 'project-status', 'standing-decisions',
 ] as const;
+
+/**
+ * CP-stm-118: a standing limit's reach tags. A limit holding exactly one of them, and that one scoped, applies to
+ * particular work; every other limit, including one with neither or both, applies to all work and shows in full.
+ */
+export const LIMIT_REACH_ALL_TAG = 'limit-reach-all';
+export const LIMIT_REACH_SCOPED_TAG = 'limit-reach-scoped';
+
+/** CP-stm-118 §2.3: an all-reach or untagged limit above this many tokens is listed for a tidy (provisional review aid). */
+export const LONG_LIMIT_TOKENS = 600;
 
 /** Fragment entry count threshold (§7.6.2) */
 export const FRAGMENT_ENTRY_COUNT_THRESHOLD = 5;
@@ -756,6 +811,28 @@ export const DEFAULT_FILE_EXCLUDE_PATTERNS = [
 
 /** Default code file extensions — empty by default, code is opt-in (§3.22) */
 export const DEFAULT_FILE_INDEX_CODE_EXTENSIONS: string[] = [];
+
+/** CP-stm-111: model-free file recipe, separate from state-entry chunker versions. */
+export const FILE_INDEX_LAYOUT_VERSION = 2;
+
+/** CP-stm-113: independent file-observation retention; active days are UTC dates with a SAMS session. */
+export const FILE_SEARCH_OBSERVATION_ACTIVE_DAYS = 180;
+export const FILE_SEARCH_OBSERVATION_MIN_ROWS = 500;
+export const FILE_SEARCH_OBSERVATION_REVIEW_BYTES = 1_000_000_000;
+export const FILE_INDEX_RECIPE = 'utf8-utf16bom-lossy-v1/sections-greedy-tail2-v1/label512-v1';
+
+/** Reversible retrieval scope, not deletion/retention or Gitignore policy. */
+export const DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS = [
+  '**/raw/**', '**/logs/**', '**/run-output/**', '**/captures/**',
+  '**/screenshots/**', '**/tmp/**', '**/temp/**', '**/.cache/**',
+  '**/dist/**', '**/build/**', '**/coverage/**', '**/tui-captures/**',
+  '**/{stdout,stderr,test-output,suite-output,run-output}.txt',
+  '**/{stdout,stderr,test-output,suite-output,run-output}[-_.]*.txt',
+  '**/*[-_.]{stdout,stderr,test-output,suite-output,run-output}.txt',
+  '**/*[-_.]{stdout,stderr,test-output,suite-output,run-output}[-_.]*.txt',
+  '**/{evidence,oc-migrations}/**/runs/**/*.txt',
+];
+export const DEFAULT_FILE_SCOPE_ALLOW_PATTERNS: string[] = [];
 
 /** Default file category suffix mappings (§2.4, §3.22).
  *  ⚠ Maps suffixes to PREDEFINED categories only — does NOT create new ones.

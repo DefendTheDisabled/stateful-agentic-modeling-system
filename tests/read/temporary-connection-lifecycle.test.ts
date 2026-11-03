@@ -11,6 +11,9 @@ import { logMode3Retrievals } from '../../src/plugin/tools.js';
 import { executeFileSearch, executeFileSearchAsync } from '../../src/files/search.js';
 import type { EmbeddingProvider, FileSearchParams } from '../../src/types.js';
 import { fixture, federationFixture, seed, meta, vector, UUID, OTHER } from '../fixtures/cp084.js';
+import { certifyTestSessions } from '../session/session-test-helpers.js';
+import { attestTestVectors, TEST_VECTOR_ATTRIBUTION } from '../fixtures/cp106-vectors.js';
+import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
 
 // POSIX permits rename of an open file, so it cannot discriminate this Bun/SQLite lifetime bug.
 const windows = process.platform === 'win32' ? test : test.skip;
@@ -109,8 +112,9 @@ describe('Windows transient get_state and rating connections', () => {
       if (fail) expect((failure as Error)?.message).toContain('fixture rating failure');
       else { expect(failure).toBeUndefined(); expect(result?.rating_zone).toBe('high_utility'); }
       inspect(w, db => {
+        // CP-stm-090 B-N1: success writes the feedback row only; no counter or coordinate either way.
         expect(db.query('SELECT access_count, last_useful_accessed_session_index FROM state_entries').get())
-          .toEqual({ access_count: fail ? 0 : 1, last_useful_accessed_session_index: fail ? null : 100 });
+          .toEqual({ access_count: 0, last_useful_accessed_session_index: null });
         expect(db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM retrieval_feedback').get()!.n).toBe(fail ? 0 : 1);
       });
     }));
@@ -170,7 +174,8 @@ describe('Windows transient Mode-3 batches', () => {
       expect(failure).toBe(boundary === 'preflight-only' ? fault : undefined);
       inspect(w, db => {
         expect(db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM injection_log').get()!.n).toBe(boundary === 'success' ? 2 : 0);
-        expect(db.query<{ n: number }, []>('SELECT COALESCE(SUM(access_count),0) AS n FROM state_entries').get()!.n).toBe(boundary === 'success' ? 2 : 0);
+        // CP-stm-090 A-W1: a committed batch logs its rows and bumps no access_count.
+        expect(db.query<{ n: number }, []>('SELECT COALESCE(SUM(access_count),0) AS n FROM state_entries').get()!.n).toBe(0);
       });
     }));
   }
@@ -207,6 +212,8 @@ function seedFile(db: Database): void {
   db.run(`INSERT INTO project_files(id,file_id,section_key,section_hash,chunk_index,chunk_content,section_heading,line_start,line_end)
     VALUES (1,1,'lifecycle','lifecycle-hash',0,'lifecycle file body','Lifecycle',1,3)`);
   db.run('INSERT INTO vec_project_files(rowid,chunk_embedding) VALUES (?,?)', [1, vector()]);
+  // CP-stm-106 G1 (§2.4.3-§2.4.4): a planted vector is compared only with produced provenance.
+  attestTestVectors(db, 'vec_project_files', [1]);
 }
 
 describe('Windows transient file-search statements', () => {
@@ -219,9 +226,13 @@ describe('Windows transient file-search statements', () => {
         ...(kind.startsWith('filtered') || kind === 'inference-error' ? { file_path_pattern: kind === 'filtered-empty' ? 'missing/*' : 'docs/*' } : {}) };
       let result: ReturnType<typeof executeFileSearch> | undefined, failure: unknown, inferred = false;
       // Deterministic vector/fault only: no embedding backend, model, GPU, or external provider is loaded.
-      const stub: EmbeddingProvider = { dimensions: 768, modelId: 'lifecycle-fixture',
+      // CP-stm-106 G1: queries are embedded only through embedQueryAttributed, in the vectors' (synthetic) space.
+      const stub: EmbeddingProvider = { dimensions: 768, modelId: EMBEDDING_MODEL_ID,
         async embedDocument() { throw new Error('unused'); }, async embedQuery() {
           inferred = true; if (kind === 'inference-error') throw new Error('fixture inference failure'); return vector();
+        },
+        async embedQueryAttributed(text: string) {
+          return { vector: await this.embedQuery(text), binding: TEST_VECTOR_ATTRIBUTION.binding, attribution: TEST_VECTOR_ATTRIBUTION };
         } };
       try {
         result = kind.includes('semantic') || kind === 'inference-error'
@@ -250,7 +261,9 @@ describe('Windows already-cached transient routes stay released', () => {
   for (const fail of [false, true]) {
     windows(`remote status ${fail ? 'error' : 'success'} releases its report/curation statements`, () => withRemote(async w => {
       remoteEntry(w);
-      if (fail) w.remote.db.exec('DROP TABLE session_message_embeddings');
+      // CP-stm-086 B1: status now reports a missing session table as an anomaly (a deferred
+      // re-creation), so the error is forced through the state-entry count instead.
+      if (fail) w.remote.db.exec('DROP TABLE state_entries');
       releaseSetup(w);
       const result = await getStatus({ readDb: w.local, federationDb: w.fed.fed,
         projectPath: 'C:/lifecycle-fixture', embeddingProvider: null }, { projects: ['other'] });
@@ -266,6 +279,7 @@ describe('Windows already-cached transient routes stay released', () => {
           VALUES (1,'lifecycle-session',0,0,'user','lifecycle-hash','lifecycle transcript','complete')`);
         w.remote.db.run(`INSERT INTO session_content_fts(rowid,session_id,message_id,chunk_index,content)
           VALUES (1,'lifecycle-session',0,0,'lifecycle transcript')`);
+        certifyTestSessions(w.remote.db, ['lifecycle-session']); // CP-stm-094 E: an own session
         if (fail) w.remote.db.exec('DROP TABLE session_message_embeddings');
         releaseSetup(w);
         let result: Awaited<ReturnType<typeof sessionSearchWithProject>> | undefined, failure: unknown;
@@ -280,7 +294,7 @@ describe('Windows already-cached transient routes stay released', () => {
           else { expect(failure).toBeUndefined(); expect(result).toHaveLength(1); }
         } else {
           expect(failure).toBeUndefined(); expect(Array.isArray(result)).toBe(false);
-          if (!result || Array.isArray(result)) throw new Error('Expected fan-out result');
+          if (!result || Array.isArray(result) || !('partial_failures' in result)) throw new Error('Expected fan-out result');
           expect(result.results).toHaveLength(fail ? 0 : 1);
           expect(result.partial_failures).toHaveLength(fail ? 1 : 0);
           if (fail) expect(result.partial_failures[0]).toMatchObject({ project: 'other' });

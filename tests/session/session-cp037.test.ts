@@ -30,9 +30,14 @@ import {
   PROJECT_PATHS,
   JAN_18_11AM,
   MIN,
+  PROJECT_DIRS,
+  testOwnership,
 } from './session-test-helpers.js';
 
 // ─── Shared Test State ─────────────────────────────────────────
+
+/** CP-stm-094 E4: current scope = MAIN's directory plus its own-certified ids (none needed here). */
+const MAIN_SCOPE = { ownership: testOwnership(), ownIds: [] as string[] };
 
 let sessionDb: Database;
 let samsDb: Database;
@@ -71,6 +76,13 @@ function createFederationDb(): Database {
       group_id INTEGER NOT NULL REFERENCES project_groups(id) ON DELETE CASCADE,
       project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
       PRIMARY KEY (group_id, project_id)
+    );
+    CREATE TABLE path_history (
+      id INTEGER PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id),
+      old_path TEXT NOT NULL,
+      new_path TEXT NOT NULL,
+      detected_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
   `);
 
@@ -222,7 +234,7 @@ describe('buildProjectNameMap', () => {
 
 describe('session_list enhancements', () => {
   test('includes origin field for all sessions', () => {
-    const results = sessionList(sessionDb, {}, PROJECT_IDS.MAIN);
+    const results = sessionList(sessionDb, {}, MAIN_SCOPE);
     expect(results.length).toBe(4); // 3 direct + 1 delegated
     for (const r of results) {
       expect(['direct', 'delegated']).toContain(r.origin);
@@ -230,7 +242,7 @@ describe('session_list enhancements', () => {
   });
 
   test('delegated session has origin=delegated and parent_id', () => {
-    const results = sessionList(sessionDb, {}, PROJECT_IDS.MAIN);
+    const results = sessionList(sessionDb, {}, MAIN_SCOPE);
     const s4 = results.find(r => r.session_id === SESSION_IDS.S4)!;
     expect(s4).toBeDefined();
     expect(s4.origin).toBe('delegated');
@@ -238,14 +250,14 @@ describe('session_list enhancements', () => {
   });
 
   test('direct sessions have origin=direct and no parent_id', () => {
-    const results = sessionList(sessionDb, {}, PROJECT_IDS.MAIN);
+    const results = sessionList(sessionDb, {}, MAIN_SCOPE);
     const s1 = results.find(r => r.session_id === SESSION_IDS.S1)!;
     expect(s1.origin).toBe('direct');
     expect(s1.parent_id).toBeUndefined();
   });
 
   test('origin=direct filters to non-delegated sessions', () => {
-    const results = sessionList(sessionDb, { origin: 'direct' }, PROJECT_IDS.MAIN);
+    const results = sessionList(sessionDb, { origin: 'direct' }, MAIN_SCOPE);
     expect(results.length).toBe(3);
     for (const r of results) {
       expect(r.origin).toBe('direct');
@@ -254,7 +266,7 @@ describe('session_list enhancements', () => {
   });
 
   test('origin=delegated filters to delegated sessions only', () => {
-    const results = sessionList(sessionDb, { origin: 'delegated' }, PROJECT_IDS.MAIN);
+    const results = sessionList(sessionDb, { origin: 'delegated' }, MAIN_SCOPE);
     expect(results.length).toBe(1);
     expect(results[0].session_id).toBe(SESSION_IDS.S4);
     expect(results[0].origin).toBe('delegated');
@@ -262,7 +274,7 @@ describe('session_list enhancements', () => {
   });
 
   test('project_name set from options.projectName', () => {
-    const results = sessionList(sessionDb, {}, PROJECT_IDS.MAIN, { projectName: 'my-project' });
+    const results = sessionList(sessionDb, {}, MAIN_SCOPE, { projectName: 'my-project' });
     for (const r of results) {
       expect(r.project_name).toBe('my-project');
     }
@@ -277,7 +289,7 @@ describe('session_list enhancements', () => {
   });
 
   test('project_name defaults to empty string without options', () => {
-    const results = sessionList(sessionDb, {}, PROJECT_IDS.MAIN);
+    const results = sessionList(sessionDb, {}, MAIN_SCOPE);
     for (const r of results) {
       expect(r.project_name).toBe('');
     }
@@ -287,7 +299,7 @@ describe('session_list enhancements', () => {
     const results = sessionList(
       sessionDb,
       { origin: 'direct', from_date: '2026-01-17' },
-      PROJECT_IDS.MAIN,
+      MAIN_SCOPE,
     );
     expect(results.length).toBe(1);
     expect(results[0].session_id).toBe(SESSION_IDS.S3);
@@ -355,11 +367,11 @@ describe('session_info enhancements', () => {
     expect(info!.project_name).toBe(TEST_PROJECT_NAME);
   });
 
-  test('project metadata empty strings without federationDb', () => {
+  test('without federationDb the project is unknown; the path is the session\'s own directory (CP-stm-094 E4)', () => {
     const info = sessionInfo(sessionDb, { session_id: SESSION_IDS.S1 });
     expect(info).not.toBeNull();
     expect(info!.project_name).toBe('');
-    expect(info!.project_path).toBe('');
+    expect(info!.project_path).toBe(PROJECT_DIRS.MAIN);
     expect(info!.sams_project_uuid).toBe('');
     expect(info!.opencode_project_id).toBe(PROJECT_IDS.MAIN);
   });

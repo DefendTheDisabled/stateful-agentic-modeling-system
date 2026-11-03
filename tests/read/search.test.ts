@@ -8,7 +8,7 @@ import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach, spy
 import { Database } from 'bun:sqlite';
 import { createTestDb, seedEntries, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 import { hybridSearch, normalizeBM25 } from '../../src/read/search.js';
 import type { SearchTuning, SearchTrace, DeliveredEntryState } from '../../src/read/search.js';
 import { samsDebug } from '../../src/core/debug.js';
@@ -387,32 +387,21 @@ describe('BM25 normalization', () => {
 });
 
 describe('Post-RRF modifiers', () => {
-  test('negative feedback dampens score', async () => {
-    // Set high negative feedback on test-entry-013
+  test('a stored negative_feedback_count no longer changes the score or appears in the breakdown (CP-stm-090 B-N2)', async () => {
     const originalCount = db.query<{ negative_feedback_count: number }, [string]>(
       'SELECT negative_feedback_count FROM state_entries WHERE entry_id = ?'
     ).get('test-entry-013')!.negative_feedback_count;
+    const search = () => hybridSearch(db, { query: 'privilege log production', max_results: 13, include_scoring: true });
 
-    db.query<null, [string]>(
-      'UPDATE state_entries SET negative_feedback_count = 5 WHERE entry_id = ?'
-    ).run('test-entry-013');
+    const baseline = await search();
+    db.query<null, [string]>('UPDATE state_entries SET negative_feedback_count = 5 WHERE entry_id = ?').run('test-entry-013');
+    const counted = await search();
+    db.query<null, [number, string]>('UPDATE state_entries SET negative_feedback_count = ? WHERE entry_id = ?').run(originalCount, 'test-entry-013');
 
-    const result = await hybridSearch(db, {
-      query: 'privilege log production',
-      max_results: 13,
-      include_scoring: true,
-    });
-
-    // Restore
-    db.query<null, [number, string]>(
-      'UPDATE state_entries SET negative_feedback_count = ? WHERE entry_id = ?'
-    ).run(originalCount, 'test-entry-013');
-
-    // Entry should have negative_feedback_count reflected in breakdown
-    const entry013 = result.results.find(r => r.entry_id === 'test-entry-013');
-    if (entry013?.scoring_breakdown) {
-      expect(entry013.scoring_breakdown.negative_feedback_count).toBe(5);
-    }
+    const pick = (r: typeof baseline) => r.results.map(x => [x.entry_id, x.scoring_breakdown?.final_score]);
+    expect(baseline.results.some(r => r.entry_id === 'test-entry-013')).toBe(true);
+    expect(pick(counted)).toEqual(pick(baseline));
+    for (const r of counted.results) expect(r.scoring_breakdown).not.toHaveProperty('negative_feedback_count');
   });
 });
 
@@ -1071,6 +1060,7 @@ describe('CP-070: search excludes inactive rows from results, counts, and rankin
     const activeId = seedRaw(sDb, 'vec-active-after-saturation', 'observation', 'active vector-only body');
     sDb.prepare('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)')
       .run(activeId, activeVector);
+    attestTestVectors(sDb, 'vec_state_entries');
 
     expect(sDb.query('SELECT rowid FROM vec_state_entries WHERE rowid = ?').get(activeId)).toEqual({ rowid: activeId });
     expect(Array.from(activeVector).reduce((sum, x) => sum + x * x, 0)).toBeCloseTo(1, 6);
@@ -1174,6 +1164,7 @@ describe('CP-stm-080: cosine, eligibility, keyword membership and trace', () => 
       options.invalid ? '2026-03-01 00:00:00' : null)!.id);
     if (vector) {
       vdb.query('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(rowid, vector);
+      attestTestVectors(vdb, 'vec_state_entries', [rowid]);
       assertVector(id);
     }
     return rowid;
@@ -1325,7 +1316,7 @@ describe('CP-stm-080: cosine, eligibility, keyword membership and trace', () => 
     const sqlSpy = spyOn(vdb, 'query').mockImplementation((sql: string) => {
       const statement = original(sql);
       if (sql.includes('SELECT nearest.rowid')) return { all: (...args: any[]) => {
-        budgets.push([args[1], args[2]]);
+        budgets.push([args.at(-2), args.at(-1)]);
         return statement.all(...args);
       } } as any;
       return statement;
@@ -1362,7 +1353,7 @@ describe('CP-stm-080: cosine, eligibility, keyword membership and trace', () => 
       const statement = original(sql);
       if (sql.includes('SELECT nearest.rowid')) return { all: (...args: any[]) => {
         vectorSql.push(sql);
-        budgets.push([args[1], args[2]]);
+        budgets.push([args.at(-2), args.at(-1)]);
         return statement.all(...args);
       } } as any;
       return statement;
@@ -1697,7 +1688,7 @@ describe('CP-stm-080: cosine, eligibility, keyword membership and trace', () => 
       const statement = original(sql);
       if (sql.includes('FROM vec_state_entries vse')) inflationCounts++;
       if (sql.includes('SELECT nearest.rowid')) return { all: (...args: any[]) => {
-        calls.push({ sql, args: args.slice(1) });
+        calls.push({ sql, args: args.slice(4) }); // omit vector and the three CP106 provenance bindings (table, spaces, binding labels; CP-stm-106 G1, §2.4.4)
         return statement.all(...args);
       } } as any;
       return statement;
@@ -1772,7 +1763,8 @@ describe('CP-stm-080: cosine, eligibility, keyword membership and trace', () => 
       expect(ids(result)).toEqual(['singleton-target']);
       expect(candidate('singleton-target')).toMatchObject({ vec_rank: 1, keyword_match: false, admitted: true });
       expect(vectors.calls).toHaveLength(1);
-      expect(vectors.calls[0].sql).toContain('rowid IN (SELECT se.id FROM state_entries se WHERE');
+      expect(vectors.calls[0].sql).toContain('SELECT se.id FROM state_entries se WHERE');
+      expect(vectors.calls[0].sql).toContain('vector_provenance');
     } finally { vectors.restore(); }
   });
 
@@ -1799,7 +1791,8 @@ describe('CP-stm-080: cosine, eligibility, keyword membership and trace', () => 
       await search('unshared vocabulary', {}, { max_results: 1 });
       expect(vectors.inflationCounts()).toBe(1);
       expect(vectors.calls.map(call => call.args)).toEqual([[3, 3]]); // k=M; exclusion count is diagnostic only
-      expect(vectors.calls[0].sql).toContain('rowid IN (SELECT se.id FROM state_entries se WHERE');
+      expect(vectors.calls[0].sql).toContain('SELECT se.id FROM state_entries se WHERE');
+      expect(vectors.calls[0].sql).toContain('vector_provenance');
       expect([1, 2, 3].map(rank => trace.candidates.find(row => row.vec_rank === rank)?.entry_id))
         .toEqual(['outside-0', 'outside-1', 'outside-2']);
       expect(trace.candidates.find(row => row.entry_id === 'section-target')?.vec_rank ?? null).toBeNull();

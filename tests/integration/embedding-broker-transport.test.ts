@@ -46,6 +46,7 @@ import { pathToFileURL } from 'node:url';
 import { buildCurrentIsolatedChildEnvironment, getCurrentIsolationLayout } from '../isolation/harness.js';
 import { FrameReader, LENGTH_PREFIX_BYTES } from '../../src/embedding/broker/framing.js';
 import { HOSTILE_FLOAT32_BITS, decodeFloat32Bits, encodeFloat32Bits } from '../../src/embedding/broker/worker-transport.js';
+import { locatePublicTestModelCache } from '../fixtures/public-model-cache.js';
 
 const PACKAGE_ROOT = join(import.meta.dir, '..', '..');
 const SRC = join(PACKAGE_ROOT, 'src', 'embedding', 'broker');
@@ -61,19 +62,7 @@ const RUN_ID = `transport-${Date.now()}`;
 const ROOT = join(process.env.LOCALAPPDATA ?? process.env.TEMP ?? '.', 'Temp', 'opencode', `cp063-stage-a-${RUN_ID}`);
 const ORT_TOKEN = 'CP063_ORT_RESIDENT_AND_NOISY';
 
-function locateSourceModelCache(): string | null {
-  let dir = PACKAGE_ROOT;
-  for (let hop = 0; hop < 10; hop += 1) {
-    const candidate = join(dir, 'test-home', 'cache', 'sams', 'models');
-    if (existsSync(join(candidate, ...MODEL_ID.split('/'), 'onnx', 'model_quantized.onnx'))) return candidate;
-    const parent = dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return null;
-}
-
-const SOURCE_MODEL_CACHE = locateSourceModelCache();
+const SOURCE_MODEL_CACHE = locatePublicTestModelCache();
 const MODEL_CACHE_AVAILABLE = SOURCE_MODEL_CACHE !== null;
 
 function stageModelCache(): void {
@@ -117,7 +106,7 @@ ${loadOrt ? `
 let dims = -1;
 try {
   const mod = await import(${JSON.stringify(providerUrl)});
-  const provider = new mod.NomicEmbeddingProvider('cpu');
+  const provider = new mod.NomicEmbeddingProvider('cpu', undefined, 'cpu_only');
   const v = await provider.embedDocument('cp063 transport purity probe');
   dims = v ? v.length : -1;
 } catch (e) {

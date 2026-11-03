@@ -94,8 +94,8 @@ describe('CP-063 §4.6 — frame bounds are the exact numbers the CP states', ()
   test('caps reproduce §4.6 arithmetic', () => {
     expect(REQUEST_FRAME_MAX_BYTES).toBe(2_097_152);
     expect(RESPONSE_HEADER_MAX_BYTES).toBe(8_192);
-    // 4 + 8,192 + 128 × 768 × 4
-    expect(RESPONSE_FRAME_MAX_BYTES).toBe(401_412);
+    // CP108 shared ceiling: 4 + 8,192 + 128 × 1,024 × 4; v2 parsing remains 768-specific.
+    expect(RESPONSE_FRAME_MAX_BYTES).toBe(532_484);
     // 4 + 8,192
     expect(FAILURE_FRAME_MAX_BYTES).toBe(8_196);
     expect(MAX_ITEM_COUNT * VECTOR_DIMENSIONS * 4).toBe(393_216);
@@ -262,7 +262,7 @@ describe('CP-063 §4.6 — response frames and derivable payload length', () => 
       return () => r.next();
     };
     expect(bad({ status: 'ok', itemCount: MAX_ITEM_COUNT + 1, dimensions: VECTOR_DIMENSIONS })).toThrow(FramingError);
-    expect(bad({ status: 'ok', itemCount: 1, dimensions: VECTOR_DIMENSIONS + 1 })).toThrow(FramingError);
+    expect(bad({ status: 'ok', itemCount: 1, dimensions: 1025 })).toThrow(FramingError);
     expect(bad({ status: 'ok', itemCount: -1, dimensions: VECTOR_DIMENSIONS })).toThrow(FramingError);
     expect(bad({ status: 'ok', itemCount: 1.5, dimensions: VECTOR_DIMENSIONS })).toThrow(FramingError);
     // Control: a well-formed header at the maxima is accepted, so the guard is not

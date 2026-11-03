@@ -150,10 +150,14 @@ describe('CP-stm-075 retained calls and homes', () => {
     expect(stateUpdate).toContain(
       '**Make sure `/sams-state-update` is loaded** before tasking state-manager; it defines the request contract.',
     );
-    expect(stateUpdate).toContain('provide the complete structured request from `/sams-state-update`');
-    // C04: the boundary the layer now delegates is still stated where it points.
-    expect(stateUpdate).toContain('`/sams-state-update` supplies the boundary.');
-    expect(skill).toContain('### Maintenance Mode Is Not State Evolution');
+    // CP-stm-115 U2: one tasking section states the request and the correction route.
+    expect(stateUpdate).toContain('Task state-manager via the Task tool with one complete structured request');
+    expect(stateUpdate).toContain('When you find a state error, ask state-manager to correct it, with your evidence.');
+    // C04 as revised by CP-stm-115 S1: the caller skill keeps the correction route; the maintenance
+    // boundary itself is state-manager's.
+    expect(skill).toContain('### Corrections');
+    expect(skill).not.toContain('### Maintenance Mode Is Not State Evolution');
+    expect(manager).toContain('### Tool Selection: State Edits vs Maintenance');
     // C03: the relocated contract keeps its attribution keys, director rule and assessments.
     for (const field of ['on_behalf_of_session_id', 'on_behalf_of_actor_type', 'on_behalf_of_actor_id']) {
       expect(skill).toContain(field);
@@ -166,8 +170,10 @@ describe('CP-stm-075 retained calls and homes', () => {
     expect(fallback).toContain('## Assessing Your Situation');
     expect(fallback).toContain('Follow `/state-migration`');
     expect(manager).toContain('you MUST load `/fallback-state-update`');
-    // C10: the approval rule removed from the tool description keeps its manager home.
-    expect(manager).toContain('human-approved per session via `ctx.ask`');
+    // C10, as revised by CP-stm-098: the maintenance rule keeps its manager home, now stating that no
+    // per-operation approval prompt applies by default.
+    expect(manager).toContain('runs without a per-operation approval prompt');
+    expect(manager).not.toContain('human-approved per session');
   });
 });
 
@@ -294,10 +300,10 @@ describe('CP-stm-085 Stage 2: one session-start model curation method, called by
     expect(prose(skill)).not.toMatch(/\bB(?:7|16)\b/u);
     expect(prose(schema)).not.toMatch(/Stage[- ]?[12]\b|CP-084/u);
     expect(prose(text(join(STAGING_ROOT, 'installation.md')))).not.toMatch(/Stage[- ]?[12]\b/u);
-    expect(manager).toContain(
-      'Leave existing profile pins until the session-start selection that finds profiles by convention is deployed; afterwards convention selection needs no pin.',
-    );
-    expect(manager).toContain('Once that selection is deployed, unpin obsolete profiles or apply warranted ordinary retirement;');
+    // CP-stm-109 C1: convention selection ships in every build carrying this text, so item 5 states the deployed case only.
+    expect(manager).toContain('Session-start selection finds profiles by convention, so a profile needs no pin.');
+    expect(manager).toContain('Unpin obsolete profiles or apply warranted ordinary retirement;');
+    expect(manager).not.toContain('Leave existing profile pins until the session-start selection');
     expect(manager).toContain(
       'entry age, recent-change events and the meaningful-change test for critical notices on an entry a session was never told about do not treat it as change.',
     );
@@ -332,14 +338,14 @@ describe('CP-stm-085 Stage 2: one session-start model curation method, called by
       '| `injection_max_tokens` | number | `25000` | Advisory held-model/recent-changes allotment; overage disclosed |',
     );
     expect(installation).toContain(
-      '| `index_token_budget` | number | `8000` | Separate firm whole-index-section allotment; 0 turns it off; existing explicit values retained |',
+      '| `index_token_budget` | number | `8000` | Separate firm allotment for the session-start task block and the ranked index; 0 turns both off; existing explicit values retained |',
     );
     expect(installation).not.toContain('Available-state index size limit');
     expect(text(join(STAGING_ROOT, 'initial-migration.md'))).toContain(
       'Embedding status, Model conventions and pin audit, Section distribution',
     );
     expect(sourceText('prompts', 'system-instructions', 'setup.md')).toContain(
-      '| `index_token_budget` | `8000` | Separate firm rendered-token allotment for the whole ranked-index section; 0 turns it off |',
+      '| `index_token_budget` | `8000` | Separate firm rendered-token allotment for the session-start task block and the ranked index; 0 turns both off |',
     );
 
     const pairs = [

@@ -3,6 +3,7 @@
  * sams_get_state call, host-parent root evidence, fetch watermark and the derived route view, nonfatal loss,
  * backup counter, and sams_status's word-match-index and observation report. Also L2 (no +0.1 under b2c).
  * Author: Partner-Opus (ses_eb96d0365ffeB1Df8I8sDZ3aQx) 2026-10-16T18:40-05:00
+ * Edited by: Partner-Opus 2026-10-24T00:38-05:00 - CP-stm-099: search answers carry search_ref (stripped before comparison); a fetch over the output budget arrives in parts, so the 60 KB case records in_part begins/ends with visibility unknown; fault spies target the entry object and producedTextFacts.
  */
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
@@ -118,7 +119,9 @@ describe('CP-087 A2 search/fetch observations', () => {
     const lost = searchObservationProcessCounters.lost;
     const again = await tools.sams_search.execute({ query: 'ledger' } as never, ctx('ses_root', 'm2') as never);
     expect(searchObservationProcessCounters.lost).toBe(lost + 1);
-    const strip = (s: string) => { const o = JSON.parse(s); for (const r of o.results) delete r.staleness_days; return o; };
+    // CP-stm-099: each call returns its own search_ref (drawn before the page is built); a lost append leaves the
+    // text otherwise unchanged and the reference unresolved.
+    const strip = (s: string) => { const o = JSON.parse(s); expect(o.search_ref).toMatch(/^c0870000-0000-4000-8000-0000000000a2\/[0-9a-f-]{36}$/); delete o.search_ref; for (const r of o.results) delete r.staleness_days; return o; };
     expect(strip(again)).toEqual(strip(reference));
   });
 
@@ -210,12 +213,20 @@ describe('CP-087 A2 fetch visibility follows the approved unknown rule (gate g M
     expect(thrown.error_code).not.toBeNull();
   });
 
-  test('a truncated output (over the host limit) is unknown even when every ID was returned', async () => {
+  test('an entry delivered only in part (CP-stm-099 byte parts) is unknown even when every ID was returned', async () => {
     const { db, tools, ctx, ids } = await world();
     db.query('UPDATE state_entries SET content = ? WHERE entry_id = ?').run('x'.repeat(60 * 1024), ids[0]);
     const text = await tools.sams_get_state.execute({ entry_ids: [ids[0]] } as never, ctx('ses_root', 'f5') as never);
-    expect(Buffer.byteLength(text, 'utf8')).toBeGreaterThan(50 * 1024);
+    // The 60 KiB entry no longer reaches the host whole-or-nothing: part 1 is within the budget and the entry begins there.
+    expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(CONFIG_DEFAULTS.read_output_max_bytes);
+    const head = JSON.parse(text.split('\n')[0]).output_part;
+    expect(head.complete).toBe(false);
     expect(shape(lastFetch(db))).toEqual({ status: 'all_returned', outcomes: ['returned'], visible: ['unknown'] });
+    expect((lastFetch(db) as unknown as { requested: Array<{ in_part: string }> }).requested.map(r => r.in_part)).toEqual(['begins']);
+    const rest = await tools.sams_get_state.execute(head.continue_with as never, ctx('ses_root', 'f5b') as never);
+    expect(JSON.parse(rest.split('\n')[0]).output_part.complete).toBe(true);
+    expect((lastFetch(db) as unknown as { requested: Array<{ in_part: string; returned_visible: unknown }> }).requested)
+      .toMatchObject([{ in_part: 'ends', returned_visible: 'unknown' }]);
   });
 
   test('an entry list that does not align with the request is not attributed positionally (incomplete: unknown)', async () => {
@@ -258,7 +269,8 @@ describe('CP-087 A2 under serialization faults (gate g delta M1-a, M1-b)', () =>
     const good = await tools.sams_get_state.execute({ entry_ids: [ids[0]] } as never, ctx('ses_root', 'serial-good') as never);
     expect(JSON.parse(good).entries[0].entry_id).toBe(ids[0]);
     expect(lastPayload(db, 'fetch')).toMatchObject({ fetch_status: 'all_returned', requested: [{ outcome: 'returned', returned_visible: true }] });
-    const fault = faultOnce(v => Array.isArray(v.entries), 'gate-g serializer fault');
+    // CP-stm-099: the lined layout serializes each entry on its own line, so the fault targets the entry object.
+    const fault = faultOnce(v => v.entry_id === ids[0] && 'version' in v, 'gate-g serializer fault');
     let text: string;
     try { text = await tools.sams_get_state.execute({ entry_ids: [ids[0]] } as never, ctx('ses_root', 'serial-bad') as never); }
     finally { fault.restore(); }
@@ -332,15 +344,17 @@ describe('CP-087 A2 under serialization faults (gate g delta M1-a, M1-b)', () =>
     const count = events(db).length, lost = searchObservationProcessCounters.lost;
     const original = Buffer.byteLength;
     let injected = 0;
+    // CP-stm-099 (§11): the presenter now measures the page with Buffer.byteLength before A2 runs, so the fault is
+    // retargeted to the observation's own preparation (producedTextFacts), not the first global call.
     const spy = spyOn(Buffer, 'byteLength').mockImplementation(((...a: Parameters<typeof Buffer.byteLength>) => {
-      if (injected++ === 0) throw new RangeError('gate-g prepare fault');
+      if (injected === 0 && /producedTextFacts/.test(new Error().stack ?? '')) { injected++; throw new RangeError('gate-g prepare fault'); }
       return original(...a);
     }) as typeof Buffer.byteLength);
     let text: string;
     try { text = await tools.sams_search.execute({ query: 'ledger' } as never, ctx('ses_root', 'b-bad') as never); }
     finally { spy.mockRestore(); }
     expect(injected).toBeGreaterThan(0);
-    const strip = (s: string) => { const o = JSON.parse(s); for (const r of o.results) delete r.staleness_days; return o; };
+    const strip = (s: string) => { const o = JSON.parse(s); delete o.search_ref; for (const r of o.results) delete r.staleness_days; return o; };
     expect(strip(text!)).toEqual(strip(control));
     expect(events(db).length).toBe(count);
     expect(searchObservationProcessCounters.lost).toBe(lost + 1);
@@ -416,12 +430,12 @@ describe('CP-087 BD10 conditions (Principal-Opus approval): timeout, caller tran
 });
 
 describe('CP-087 L2 and status', () => {
-  test('a b2c release keeps access count/time but no longer adds +0.1 storage_strength per retrieval', async () => {
+  test('a retrieval changes neither access count/time nor storage_strength (CP-087 L2, then CP-stm-090 A-W1)', async () => {
     const { db, tools, ctx, ids } = await world();
     const before = db.query<{ s: number; c: number }, [string]>('SELECT storage_strength AS s, access_count AS c FROM state_entries WHERE entry_id = ?').get(ids[0]!)!;
     await tools.sams_get_state.execute({ entry_ids: [ids[0]] } as never, ctx('ses_root', 'm1') as never);
     const after = db.query<{ s: number; c: number }, [string]>('SELECT storage_strength AS s, access_count AS c FROM state_entries WHERE entry_id = ?').get(ids[0]!)!;
-    expect(after).toEqual({ s: before.s, c: before.c + 1 });
+    expect(after).toEqual({ s: before.s, c: before.c });
   });
 
   test('sams_status reports ready, then degraded with pending rows, and the observation counts against the 1 GB review point', async () => {

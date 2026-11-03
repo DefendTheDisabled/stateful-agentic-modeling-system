@@ -4,13 +4,20 @@
 
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { checkAUDN } from '../../src/write/audn.js';
-import { createTestDb, seedProjectMeta } from '../fixtures/test-helpers.js';
+import { checkAUDN as checkAUDNProduction } from '../../src/write/audn.js';
+import { storeVector, spaceFromAttribution } from '../../src/embedding/vector-space.js';
+import { GPU_ATTR, createWriterTestDb as createTestDb } from '../fixtures/cp106-writer-fixture.js';
+import { seedProjectMeta } from '../fixtures/test-helpers.js';
 import { cosineSimilarity } from '../../src/utils/math.js';
 import { generateDeterministicVector } from '../fixtures/mock-embeddings.js';
 
 let db: Database;
 let vecAvailable: boolean;
+// These existing positive cosine tests explicitly describe one synthetic GPU space.
+// The production no-attribution negative is covered by cp106-writer-sinks.test.ts.
+const checkAUDN: typeof checkAUDNProduction = (db, content, hash, embedding, options) => checkAUDNProduction(
+  db, content, hash, embedding, { vectorSpace: spaceFromAttribution(GPU_ATTR), ...options },
+);
 
 beforeEach(() => {
   const result = createTestDb();
@@ -51,12 +58,8 @@ function insertTestEntry(
   );
 
   if (result && options?.embedding && vecAvailable) {
-    try {
-      db.run(
-        `INSERT INTO vec_state_entries (rowid, content_embedding) VALUES (?, ?)`,
-        [result.id, options.embedding]
-      );
-    } catch {}
+    expect(storeVector(db, { table: 'vec_state_entries', rowid: result.id, sourceText: content,
+      vector: options.embedding, attribution: GPU_ATTR, path: 'scalar' }).stored).toBe(true);
   }
   return result?.id;
 }

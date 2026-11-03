@@ -10,7 +10,24 @@
  */
 import type { Database } from 'bun:sqlite';
 
-export const SEARCH_OBSERVATION_PAYLOAD_VERSION = 1;
+/**
+ * Payload version written in each event's own `payload_version` column, which is authoritative per event.
+ * 1: CP-stm-087 A2. 2 (CP-stm-099): search events add the effective offset, absolute ranks (offset + position),
+ * each row's displayed form and bytes, the returned `next_offset`, the presentation facts and the pre-drawn
+ * observation ID returned as `search_ref`; fetch events add `output_part` and positional `in_part`; both store
+ * `host_call_id` when the host supplies it. The meta singleton's `payload_version` is written once, at table creation
+ * (INSERT OR IGNORE below), and keeps meaning "version at creation"; no historical payload is migrated.
+ * 3 (CP-stm-114, JSON payload only; no DDL): search events add `regime` (the regime the search selected for the call:
+ * 'owl' | 'owl-words' | 'b2c-nomic' | 'b2c-words'; absent on the metadata, entry-ID and inactive-type routes, which never
+ * reach the ranker), `owl` { exact, lane { size,
+ * selected, delivered, omitted, rows[] } } for the OWL regimes, and `owl_window` / `passage_span` / `passage_partial` on
+ * ranked `page` rows. Holder-lane rows are recorded only in `owl.lane.rows`, with their own `lane_rank` and `span` and a
+ * `delivered` flag read from the rendered output; they are never in `page`, so `search_fetch_routes` (which joins `$.page`
+ * and exposes its `rank` as the main-list position) cannot attribute a lane row to a main-list rank. Fetch events are
+ * unchanged by version 3. A reader treats version >= 2 as the CP-stm-099 shape and reads the version-3 keys when present;
+ * every version-2 key keeps its meaning.
+ */
+export const SEARCH_OBSERVATION_PAYLOAD_VERSION = 3;
 export const SEARCH_OBSERVATION_SIZE_ESTIMATE = 'design §3: 4–8 KiB/search at N≈8, excluding fetch, SQLite page/index overhead and backup copies';
 
 const DDL = [

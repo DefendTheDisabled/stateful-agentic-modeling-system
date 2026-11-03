@@ -10,15 +10,20 @@ import {
   SESSION_AGENTS_TABLE_DDL, SESSION_AGENTS_VIEW_DDL, SESSION_AGENTS_INDEX_DDL,
   SESSION_AGENTS_ROLE_CONSTRAINT_NAME, SESSION_AGENTS_ROLE_VALUES, toStoredDdl,
 } from '../../src/core/schema.js';
-import { runMigrations } from '../../src/core/migrations.js';
+import { runMigrations, getMigrationManifest } from '../../src/core/migrations.js';
 import { loadExtensions } from '../../src/core/database.js';
 import { ENTRY_TYPES, isActiveEntryType } from '../../src/types.js';
 import { createTestDb, seedEntries, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
 
+/**
+ * A pre-vN fixture carries the real stamps 1..N. CP-stm-106 binds every lower stamp to its number
+ * AND name before any migration runs (state-model:1460; `vectorProvenanceSlotConflict`), so the old
+ * placeholder names ('test-stamp', 'pre-v9', ...) are now foreign stamps and correctly refused.
+ */
 function stampMigrations(db: Database, throughVersion: number): void {
-  for (let v = 1; v <= throughVersion; v++) {
-    db.exec(`INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (${v}, 'test-stamp')`);
+  for (const m of getMigrationManifest()) {
+    if (m.version <= throughVersion) db.query('INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (?, ?)').run(m.version, m.name);
   }
 }
 
@@ -84,9 +89,7 @@ describe('Schema Creation', () => {
     applySchema(m); // fresh DB: CORE_DDL already includes the table
     // Simulate a pre-CP-050 (v7) DB: drop the table and mark migrations through v7.
     m.exec('DROP TABLE IF EXISTS effective_config_snapshot');
-    for (let v = 1; v <= 7; v++) {
-      m.exec(`INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (${v}, 'pre-cp050')`);
-    }
+    stampMigrations(m, 7);
     const before = m.query(
       "SELECT name FROM sqlite_master WHERE type='table' AND name='effective_config_snapshot'",
     ).get();
@@ -605,9 +608,7 @@ describe('CP-052/CP-053: FTS trigger column-scoping (v9) + executor/director ren
               INSERT INTO state_entries_fts(rowid, title, content, section, tags, triggers)
               VALUES (new.id, new.title, new.content, new.section, new.tags, new.triggers);
             END`);
-    for (let v = 1; v <= 8; v++) {
-      m.exec(`INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (${v}, 'pre-v9')`);
-    }
+    stampMigrations(m, 8);
     const before = m.query<{ sql: string }, []>(
       "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='state_entries_fts_update'",
     ).get()?.sql ?? '';
@@ -652,9 +653,7 @@ describe('CP-052/CP-053: FTS trigger column-scoping (v9) + executor/director ren
     m.exec('ALTER TABLE state_entries RENAME COLUMN director_session_id TO authoring_session_id');
     m.exec('CREATE INDEX idx_entries_source_session ON state_entries(source_session_id) WHERE source_session_id IS NOT NULL');
     m.exec('CREATE INDEX idx_entries_authoring_session ON state_entries(authoring_session_id) WHERE authoring_session_id IS NOT NULL');
-    for (let v = 1; v <= 9; v++) {
-      m.exec(`INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (${v}, 'pre-v10')`);
-    }
+    stampMigrations(m, 9);
     m.exec(
       `INSERT INTO state_entries (entry_id, type, content, actor_type, source_session_id, authoring_session_id)
        VALUES ('e-ren', 'decision', 'x', 'agent', 'ses_exec', 'ses_dir')`,

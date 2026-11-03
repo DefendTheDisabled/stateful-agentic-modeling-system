@@ -35,9 +35,8 @@
  *
  * `model_artifacts_absent`. §3.5.1's compared core carries `modelArtifactManifest` — a digest
  * over the model closure — and {@link closureDigest} computes it with `readFileSync`. So a
- * client **cannot state its expected profile before the model exists on disk**, and on a fresh
- * installation it does not: the 137 MB closure is downloaded lazily by the model provider on
- * first use.
+ * current client derives its expected profile from actual files on disk. A cold cache therefore
+ * refuses before election; this Part-A-only build has no automatic model supplier.
  *
  * The composition therefore refuses on a cold machine. **It does NOT fall back to the
  * in-process provider**, and an earlier revision of this comment said it did — a claim Rev 48
@@ -48,15 +47,12 @@
  * is DD-09's no-automatic-fallback rule — putting ONNX Runtime into a host that asked not to
  * have it is precisely the outcome that rule exists to prevent.
  *
- * The consequence for a cold machine is therefore stated plainly rather than softened: nothing
- * here downloads the closure, so the refusal persists for this provider's lifetime and clears
- * only when some *other* in-process embedding path populates the cache, or at the next session
- * once it has. That ordering is still the only one the artifact-digest identity permits — a
- * client cannot state its expected profile before the model exists on disk — and stating it
- * here is what stops a future reader reading the first-run refusal as a defect. Rev 51 also
- * makes the refusal's *host-visible* ending truthful: it enters the realm condition as
- * `broker_composition_refused`, whose recovery class is `replace_realm`, because a refused
- * composition genuinely does not recover within this process.
+ * Neither this compositor nor the broker's explicit-root, offline worker downloads the closure
+ * (CP-stm-097 Part A). The pre-A worker accidentally used a nested cache and could fetch mutable
+ * main there; that behavior is not a supported supplier. Populate a compatible canonical root
+ * separately, then compose a new provider. This build's refusal persists for that provider's
+ * lifetime. CP-stm-092 P7 reports `broker_cannot_start`, recovery class `operator_change`,
+ * with the typed static cause on this provider. Reopening unchanged does not install models.
  *
  * ## Purity (§9.1 item 21)
  *
@@ -78,11 +74,14 @@
  * already echoes on every response header.
  */
 
-import { connect as netConnect } from 'node:net';
+import { connect as netConnect, Socket } from 'node:net';
 import { join } from 'node:path';
+import { QUERY_PREFIX, DOCUMENT_PREFIX } from '../text-preparation.js';
+import { buildHasGpuEmbedding } from '../mode.js';
 
 import { EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_ID } from '../../constants.js';
 import { samsDebug } from '../../core/debug.js';
+import type { EmbeddingStartRefusalCause } from '../../types.js';
 
 import { AvailabilitySeam, CORE_REALM_HOOKS } from './availability.js';
 import {
@@ -117,6 +116,7 @@ import {
   type ProfileBinding,
 } from './execution-profile.js';
 import { createBrokerProviders, type BrokerProviderPair } from './provider.js';
+import { linuxStartupDetail, type BrokerStartupDetail } from './custody-backend.js';
 import { PROTOCOL_VERSION } from './protocol.js';
 import { installEmbeddingBrokerSlot, lookupEmbeddingBrokerSlot } from './realm-slot.js';
 
@@ -142,8 +142,6 @@ import { installEmbeddingBrokerSlot, lookupEmbeddingBrokerSlot } from './realm-s
  * {@link modelClosureFor} rather than each holding a copy that would need to change together.
  */
 const TOKENIZER_CLOSURE = ['tokenizer.json', 'tokenizer_config.json'];
-const QUERY_PREFIX = 'search_query: ';
-const DOCUMENT_PREFIX = 'search_document: ';
 const POOLING = 'mean';
 const NORMALIZE = true;
 
@@ -157,21 +155,22 @@ const PACKAGE_ROOT = join(import.meta.dir, '..', '..', '..');
 /**
  * Why a production composition could not be built. Each member is a distinct operator story,
  * and they are kept apart because the correct response differs per member.
+ *
+ * - `unsupported_platform`: not Windows. §7.2a scopes the custody, endpoint and singleton
+ *   mechanics to win32.
+ * - `unsupported_architecture`: `process.arch` is neither `x64` nor `arm64`, so the profile
+ *   has no `arch` to declare.
+ * - `untabled_provider`: the configured provider has no unique tabled binding — see
+ *   {@link bindingForProvider}.
+ * - `model_artifacts_absent`: the model closure is not on disk yet, so `modelArtifactManifest`
+ *   cannot be computed. **The expected first-run state**, not a fault — see the module note.
+ * - `dependency_manifest_unreadable`: `@huggingface/transformers` or `onnxruntime-node`
+ *   package manifests were unreadable.
+ *
+ * CP-stm-092 P7 single-homes the vocabulary as {@link EmbeddingStartRefusalCause} in
+ * `types.ts`; this is an alias, so the two cannot drift.
  */
-export type BrokerCompositionRefusal =
-  /** Not Windows. §7.2a scopes the custody, endpoint and singleton mechanics to win32. */
-  | 'unsupported_platform'
-  /** `process.arch` is neither `x64` nor `arm64`, so the profile has no `arch` to declare. */
-  | 'unsupported_architecture'
-  /** The configured provider has no unique tabled binding — see {@link bindingForProvider}. */
-  | 'untabled_provider'
-  /**
-   * The model closure is not on disk yet, so `modelArtifactManifest` cannot be computed.
-   * **The expected first-run state**, not a fault — see the module note.
-   */
-  | 'model_artifacts_absent'
-  /** `@huggingface/transformers` or `onnxruntime-node` package manifests were unreadable. */
-  | 'dependency_manifest_unreadable';
+export type BrokerCompositionRefusal = EmbeddingStartRefusalCause;
 
 export interface BrokerComposition {
   readonly providers: BrokerProviderPair;
@@ -186,9 +185,13 @@ export interface BrokerComposition {
 export type BrokerCompositionResult =
   | { readonly ok: true; readonly composition: BrokerComposition }
   | { readonly ok: false; readonly reason: BrokerCompositionRefusal }
-  | { readonly ok: false; readonly conflict: 'realm_composition_conflict'; readonly diagnostic: string };
+  | { readonly ok: false; readonly conflict: 'realm_composition_conflict'; readonly diagnostic: string }
+  | { readonly ok: false; readonly startupDetail: BrokerStartupDetail; readonly retry: () => BrokerCompositionResult };
 
 export interface ProductionBrokerOptions {
+  readonly embeddingMode?: 'gpu' | 'cpu_only';
+  readonly embeddingModeSource?: string;
+  readonly embeddingModeAnomaly?: string;
   /** Share only on the default host path. Omitted/false preserves standalone test composition. */
   readonly realmShared?: boolean;
   /** The provider the client expects, and the one an elected supervisor is started for. */
@@ -222,10 +225,9 @@ export interface ProductionBrokerOptions {
    * process.env values"* exists to require exactly the injection point this field is. The
    * repair is to give the value a way in, not to exempt the writer.
    *
-   * **The shape is `worker.ts`'s, deliberately.** `worker.ts:651` already reads
-   * `options.modelsRoot ?? resolveModelsRoot()`; a second idiom for the same quantity on the
-   * other side of the wire would be one more thing to keep aligned, and the two roots must
-   * agree or the client digests a closure the worker never loads.
+   * The resolved value is passed through the supervisor's cacheRoot and the worker's required
+   * --models-root. The worker never re-derives it from its child XDG environment; the actual
+   * loader and both digest readers use this same root (CP-stm-097 Part A).
    */
   readonly modelsRoot?: string;
 }
@@ -324,7 +326,10 @@ function reconstructExpectedProfile(
 type BrokerSocket = Awaited<ReturnType<BrokerClientDependencies['connect']>>;
 
 /**
- * The first production `connect` in `src/` — a plain `net.connect` to the named pipe.
+ * The production transport is net.connect. Linux additionally witnesses an
+ * ambiguous ENOENT before making it repair-eligible: Bun 1.3.14 aliases a full
+ * Unix backlog and a dead listener to that same code. A host-only nonblocking
+ * kernel probe distinguishes them without sending content or loading a model.
  *
  * **Deliberately unbounded here.** The connect timeout is the client's own
  * (`BrokerClient.connectWithin`, bounded at `handshakeTimeoutMs ?? HANDSHAKE_DEADLINE_MS`,
@@ -339,11 +344,32 @@ type BrokerSocket = Awaited<ReturnType<BrokerClientDependencies['connect']>>;
  * `destroy` structurally, but its overload set is far wider than the three narrow interfaces
  * the broker declares, so TypeScript will not relate them directly.
  */
-function productionConnect(endpoint: string): Promise<BrokerSocket> {
+export function productionConnect(endpoint: string): Promise<BrokerSocket> {
   return new Promise<BrokerSocket>((resolve, reject) => {
-    const socket = netConnect(endpoint);
-    socket.once('connect', () => { resolve(socket as unknown as BrokerSocket); });
-    socket.once('error', reject);
+    // Bun can report a Unix failure during connect initiation. Attach the
+    // consumer before starting that operation; Windows keeps its original path.
+    const socket = process.platform === 'linux' ? new Socket() : netConnect(endpoint);
+    let connected = false;
+    socket.once('connect', () => { connected = true; resolve(socket as unknown as BrokerSocket); });
+    socket.once('error', error => {
+      if (connected || process.platform !== 'linux' || (error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        reject(error); return; // Windows and already-distinct runtime failures are unchanged.
+      }
+      socket.destroy();
+      void (async () => {
+        let unreachable = false;
+        try {
+          const { linuxConnectIsUnreachable } = await import('./ffi-linux-connect.js');
+          unreachable = linuxConnectIsUnreachable(endpoint);
+        } catch {
+          // Existing capability detail, no new health class; never trust the
+          // alias when the witness could not load/compile. Later calls retry CC.
+          reject(Object.assign(new Error('Linux connect witness unavailable'), { code: 'ENOSYS' })); return;
+        }
+        reject(unreachable ? error : Object.assign(new Error('Linux connect non-observation'), { code: 'EAGAIN' }));
+      })();
+    });
+    if (process.platform === 'linux') socket.connect(endpoint);
   });
 }
 
@@ -392,12 +418,24 @@ function onDiagnostic(diagnostic: ClientDiagnostic): void {
  * the caller wiring §7.2b deferred to Phase D.
  */
 export function composeProductionBroker(options: ProductionBrokerOptions): BrokerCompositionResult {
-  // §7.2a scopes the endpoint, custody and singleton mechanics to Windows. Checked FIRST so a
-  // non-Windows host takes the in-process path without touching the filesystem at all.
-  if (process.platform !== 'win32') return { ok: false, reason: 'unsupported_platform' };
-
+  const mode = options.embeddingMode ?? 'gpu';
+  // Refuse unsupported hosts without touching the filesystem; the caller degrades to
+  // keyword-only (DD-09) and reports `broker_cannot_start`. The in-process path is reached only
+  // by `embedding_broker_enabled: false`.
+  if (process.platform !== 'win32' && process.platform !== 'linux') return { ok: false, reason: 'unsupported_platform' };
+  // CP-093 §3.1 qualifies a KNOWN Linux provider. An untabled value remains
+  // the existing vocabulary/configuration refusal, not a historical WebGPU pin.
   const binding = bindingForProvider(options.executionProvider);
   if (binding === null) return { ok: false, reason: 'untabled_provider' };
+  if ((options.executionProvider === 'cpu') !== (mode === 'cpu_only')) return { ok: false, reason: 'untabled_provider' };
+  // An explicit computer-level GPU request on a platform where this build has no GPU binding (the single
+  // capability table in embedding/mode.ts; Linux until CP-093 C1). The default there is CPU-only (G1 option 3).
+  if (mode === 'gpu' && !buildHasGpuEmbedding(process.platform)) return { ok: false, reason: 'gpu_unsupported_platform' };
+  if (process.platform === 'linux') {
+    // Before ANY slot lookup: a historical generated WebGPU pin is not GPU
+    // qualification and must neither borrow nor poison a healthy CPU realm.
+    if (process.arch !== 'x64') return { ok: false, reason: 'unsupported_architecture' };
+  }
 
   // Resolved ONCE, here, and threaded to both readers below. Two calls to `resolveModelsRoot`
   // could not disagree today, but the digest base and the child's `cacheRoot` are required to
@@ -408,10 +446,34 @@ export function composeProductionBroker(options: ProductionBrokerOptions): Broke
   const built = reconstructExpectedProfile(binding, modelsRoot);
   if (!built.ok) return { ok: false, reason: built.reason };
 
+  return composeRuntimeBroker(options, binding, modelsRoot, built.profile);
+}
+
+/** Structural checks above are not repeated/lifetime-reclassified by this retry
+ * seam. Qualification is before lookup; lookup+install below are synchronous,
+ * so concurrent project/module-copy calls borrow one existing same-version client.
+ */
+function composeRuntimeBroker(options: ProductionBrokerOptions, binding: ProfileBinding, modelsRoot: string,
+  profile: ComparedCore): BrokerCompositionResult {
+  const built = { profile };
+
   // The broker owns this derivation (§4.3). Two instances deriving different values fork the
   // singleton with every mechanism reporting correctly, so the branch is recorded: it converts
   // "two models are resident and I cannot tell why" into a fact an operator can read.
-  const runtime = resolveRuntimeDirectoryWithBranch();
+  const runtime = { ...resolveRuntimeDirectoryWithBranch() };
+  if (process.platform === 'linux') {
+    let qualification: typeof import('./linux-ownership.js') | undefined;
+    try {
+      // The factory is synchronous. Literal lazy require is visible to the
+      // same closure walker as import(), and never loads the binding on Windows.
+      qualification = require('./linux-ownership.js') as typeof import('./linux-ownership.js');
+      runtime.path = qualification.qualifyLinuxRuntime(runtime.path).runtimeDirectory;
+    } catch (error) {
+      return { ok: false, startupDetail: linuxStartupDetail('linux_runtime_directory_unavailable',
+          qualification?.linuxRuntimeQualificationRetryable(error) ?? true),
+        retry: () => composeRuntimeBroker(options, binding, modelsRoot, profile) };
+    }
+  }
 
   // All semantic facts are reconstructed BEFORE the sharing gate, exactly as before.
   // Do not follow across bindings here: reusing a client's semantics requires full equality.
@@ -436,7 +498,7 @@ export function composeProductionBroker(options: ProductionBrokerOptions): Broke
     supervisorEntry: join(import.meta.dir, 'supervisor-main.ts'),
     workerEntry: join(import.meta.dir, 'worker.ts'),
     cacheRoot: modelsRoot,
-    buildIdentity: `sams-${EMBEDDING_MODEL_ID}`,
+    buildIdentity: `sams-${EMBEDDING_MODEL_ID}-root1`,
     // Carried verbatim to the process that must act on it — the sixth supervisor flag. Before
     // B1 no flag carried a provider, so a spawned supervisor silently resolved CPU and the
     // production auto-start path could not start a GPU worker at all.
@@ -466,6 +528,9 @@ export function composeProductionBroker(options: ProductionBrokerOptions): Broke
     {
       runtimeDirectory: runtime.path,
       expectedProfile: built.profile,
+      embeddingMode: options.embeddingMode ?? 'gpu',
+      embeddingModeSource: options.embeddingModeSource,
+      embeddingModeAnomaly: options.embeddingModeAnomaly,
       handshakeTimeoutMs: HANDSHAKE_DEADLINE_MS,
       onDiagnostic,
     },

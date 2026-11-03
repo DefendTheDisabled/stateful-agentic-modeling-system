@@ -12,6 +12,11 @@
  * A start misfits when any backbone model, collaborator profile (its primary representation; `also` lines are always
  * listed) or standing pin was shown as its summary line. Recent-change lines cut toward their floor, and standing
  * decisions over their share while every model entry is full, are by design and do not count (CP §11.2 A1, DD27).
+ *
+ * CP-stm-104 §3.6 adds two optional fields to a sample (record version unchanged): CP-100's `held_cited_not_current` and
+ * the held units' redirect triples as `stale_pointers`. Older windows' samples lack them and older readers ignore them;
+ * each is validated on its own, so a malformed one is ignored without invalidating the sample. Both count in the change
+ * test. The ordinary sams_status view leaves both out.
  */
 import type { Database } from 'bun:sqlite';
 import { ENTRY_TYPES, type InjectionState, type SnapshotRepresentation, type StartFitStatusReport } from '../types.js';
@@ -25,21 +30,36 @@ export const START_FIT_DAYS = 7;
 export const START_FIT_PATTERN_DAYS = 2;
 /** Shortened entry IDs kept per sample; `ids_total` keeps the full count. */
 export const START_FIT_MAX_IDS = 64;
+/** CP-stm-104: redirect triples kept per sample; `stale_pointers.total` keeps the full count. */
+export const START_FIT_MAX_POINTERS = 32;
 /** The assessment entry state-manager writes (Session-start model curation item 11). Its tags name what it assessed. */
 export const START_FIT_ASSESSMENT = { subject_type: 'concept', subject_id: 'start-fit-assessment', section: 'start-fit' } as const;
 /** Current assessment entries read per check, newest first. */
 const ASSESSMENTS_READ = 20;
-const TAG = /^startfit-a(\d+)-b(\d+)-c(\d+)-p(\d+)$/;
+/** CP-stm-117 C4: an assessment tag, with the held size it assessed (`-h…`) or, written before sizes were recorded, without. */
+const TAG = /^startfit-a(\d+)-b(\d+)-c(\d+)-p(\d+)(?:-h(\d+))?$/;
+/**
+ * CP-stm-117 C4 (v0.4, from CP-stm-119 §2.7): an assessment covers a held size up to this factor of the size it assessed;
+ * a tag without a size, up to this factor of the allowance. An engineering constant, adjustable from field evidence.
+ */
+export const START_FIT_GROWTH = 1.2;
 
 export const START_FIT_SECTIONS = ['backbone', 'collaborators', 'pins'] as const;
 export type StartFitSection = typeof START_FIT_SECTIONS[number];
 export type StartFitCounts = Record<StartFitSection, number>;
 
-/** What an assessment covers: the held allowance and how many entries each model section showed as summaries. */
-export interface StartFitCondition { allowance: number; shortened: StartFitCounts }
+/**
+ * What an assessment covers: the held allowance, how many entries each model section showed as summaries and the held
+ * size in whole rendered tokens (CP-stm-117 C4; null for a tag written before sizes were recorded).
+ */
+export interface StartFitCondition { allowance: number; shortened: StartFitCounts; held: number | null }
+/** A sampled start's condition: its size is always known. */
+export type SampledCondition = StartFitCondition & { held: number };
 
 /** One observed start day: the latest recording composition on that UTC date that changed what the day says. */
-export interface StartFitSample extends StartFitCondition {
+export interface StartFitSample {
+  allowance: number;
+  shortened: StartFitCounts;
   /** UTC date, YYYY-MM-DD. */
   day: string;
   /** Selection instant, ISO 8601 UTC. */
@@ -56,7 +76,15 @@ export interface StartFitSample extends StartFitCondition {
   /** Shortened entry IDs: backbone, then profiles, then pins; at most START_FIT_MAX_IDS. */
   ids: string[];
   ids_total: number;
+  /** CP-stm-104: CP-100's H-stale counts for this composition (optional; absent in older windows' samples). */
+  held_cited_not_current?: HeldCitedNotCurrent;
+  /** CP-stm-104: held units' redirect triples, sorted, at most START_FIT_MAX_POINTERS (optional). */
+  stale_pointers?: SampledStalePointers;
 }
+
+export type HeldCitedNotCurrent = NonNullable<InjectionState['metadata']['held_cited_not_current']>;
+export type StalePointerTriple = [string, 'content' | 'summary', string];
+export interface SampledStalePointers { total: number; pairs: StalePointerTriple[] }
 
 export interface StartFitRecord { version: typeof START_FIT_VERSION; days: StartFitSample[] }
 
@@ -78,21 +106,42 @@ const isMisfit = (day: Pick<StartFitSample, 'shortened'>) => START_FIT_SECTIONS.
 const counts = (pick: (key: StartFitSection) => number) =>
   Object.fromEntries(START_FIT_SECTIONS.map(key => [key, pick(key)])) as StartFitCounts;
 
-/** The tag naming a condition, e.g. `startfit-a25000-b4-c11-p12`: allowance, then backbone, collaborators, pins. */
+/**
+ * CP-stm-117 C4: a sample's condition. Its size H is the sample's stored `held_tokens` rounded to a whole token, derived
+ * on read (version-1 records already hold `held_tokens`; no second size field is stored, nothing is backfilled).
+ */
+export const sampleCondition = (sample: Pick<StartFitSample, 'allowance' | 'shortened' | 'held_tokens'>): SampledCondition => ({
+  allowance: sample.allowance, shortened: counts(key => sample.shortened[key]), held: Math.round(sample.held_tokens),
+});
+
+/**
+ * The tag naming a condition, e.g. `startfit-a25000-b4-c11-p12-h25990`: allowance, then backbone, collaborators, pins,
+ * then the held size (CP-stm-117 C4). A condition parsed from a tag without a size renders without `-h`.
+ */
 export const conditionTag = (condition: StartFitCondition) =>
-  `startfit-a${condition.allowance}-b${condition.shortened.backbone}-c${condition.shortened.collaborators}-p${condition.shortened.pins}`;
+  `startfit-a${condition.allowance}-b${condition.shortened.backbone}-c${condition.shortened.collaborators}-p${condition.shortened.pins}` +
+  (condition.held === null ? '' : `-h${condition.held}`);
 
 export function parseConditionTag(tag: unknown): StartFitCondition | null {
   const match = typeof tag === 'string' ? TAG.exec(tag) : null;
   if (!match) return null;
   const [allowance, backbone, collaborators, pins] = match.slice(1, 5).map(Number);
-  if (![allowance, backbone, collaborators, pins].every(Number.isSafeInteger)) return null;
-  return { allowance, shortened: { backbone, collaborators, pins } };
+  const held = match[5] === undefined ? null : Number(match[5]);
+  if (![allowance, backbone, collaborators, pins, held ?? 0].every(Number.isSafeInteger)) return null;
+  return { allowance, shortened: { backbone, collaborators, pins }, held };
 }
 
-/** An assessment of `assessed` covers `current`: same allowance, and no section has more entries shortened now. */
-export const covers = (assessed: StartFitCondition, current: StartFitCondition) =>
-  assessed.allowance === current.allowance && START_FIT_SECTIONS.every(key => assessed.shortened[key] >= current.shortened[key]);
+/** The largest whole held size an assessed size (or, for a tag without one, the allowance) covers; exact at the bound. */
+const growthLimit = (size: number) => Math.floor(START_FIT_GROWTH * size + 1e-6);
+
+/**
+ * An assessment of `assessed` covers `current`: same allowance, no section has more entries shortened now, and the held
+ * size has not grown past START_FIT_GROWTH times the assessed size (inclusive, so an assessment covers its own sample).
+ * A tag without a size covers while the held size is at most START_FIT_GROWTH times the allowance (CP-stm-117 C4 v0.4).
+ */
+export const covers = (assessed: StartFitCondition, current: SampledCondition) =>
+  assessed.allowance === current.allowance && START_FIT_SECTIONS.every(key => assessed.shortened[key] >= current.shortened[key])
+  && current.held <= growthLimit(assessed.held ?? assessed.allowance);
 
 /**
  * What one composed start says about fit, or null when it cannot say: an unknown roster (every profile renders, so
@@ -119,7 +168,38 @@ export function observeStartFit(state: InjectionState, at: string, session: stri
     full_fit_tokens: round(state.metadata.held_model_full_tokens),
     over_share: round(state.metadata.standing_decisions_over_share),
     ids: ids.slice(0, START_FIT_MAX_IDS), ids_total: ids.length,
+    ...(state.metadata.held_cited_not_current ? { held_cited_not_current: state.metadata.held_cited_not_current } : {}),
+    ...(state.metadata.held_stale_pointers ? { stale_pointers: {
+      total: state.metadata.held_stale_pointers.length,
+      pairs: state.metadata.held_stale_pointers.slice(0, START_FIT_MAX_POINTERS),
+    } } : {}),
   };
+}
+
+const isStoredId = (value: unknown) => typeof value === 'string' && /^[^:\s]+:\d+$/.test(value);
+/**
+ * CP-stm-104: a sample's own stale_pointers field — 'absent' (an older window's sample), 'unreadable' (malformed), or
+ * the value. Validated apart from the sample, whose Start fit data stand either way.
+ */
+export function samplePointers(sample: StartFitSample): 'absent' | 'unreadable' | SampledStalePointers {
+  const value = (sample as { stale_pointers?: unknown }).stale_pointers;
+  if (value === undefined) return 'absent';
+  const v = value as SampledStalePointers;
+  const ok = !!v && typeof v === 'object' && count(v.total) && Array.isArray(v.pairs)
+    && v.pairs.length === Math.min(v.total, START_FIT_MAX_POINTERS)
+    && v.pairs.every(pair => Array.isArray(pair) && pair.length === 3 && isStoredId(pair[0])
+      && (pair[1] === 'content' || pair[1] === 'summary') && isStoredId(pair[2]));
+  return ok ? v : 'unreadable';
+}
+
+/** CP-stm-104: a sample's own held_cited_not_current field, as samplePointers. */
+export function sampleHeldCited(sample: StartFitSample): 'absent' | 'unreadable' | HeldCitedNotCurrent {
+  const value = (sample as { held_cited_not_current?: unknown }).held_cited_not_current;
+  if (value === undefined) return 'absent';
+  const v = value as HeldCitedNotCurrent;
+  const ok = !!v && typeof v === 'object' && count(v.citations) && count(v.entries) && typeof v.checked === 'boolean'
+    && !!v.by_state && typeof v.by_state === 'object' && Object.values(v.by_state).every(count);
+  return ok ? v : 'unreadable';
 }
 
 const count = (value: unknown) => Number.isSafeInteger(value) && (value as number) >= 0;
@@ -154,10 +234,25 @@ export function parseStartFit(raw: string | null | undefined): ParsedStartFit {
   } catch { return { state: 'malformed' }; }
 }
 
+/**
+ * CP-stm-104: each optional field through its tolerant reader, in a fixed key order, so encounter order alone never
+ * reads as a change and a malformed stored field (audit F13) compares as 'unreadable' instead of throwing.
+ */
+const canonicalHeld = (sample: StartFitSample): string => {
+  const v = sampleHeldCited(sample);
+  return typeof v === 'string' ? v
+    : JSON.stringify([v.citations, v.entries, v.checked, Object.entries(v.by_state).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))]);
+};
+const canonicalPointers = (sample: StartFitSample): string => {
+  const v = samplePointers(sample);
+  return typeof v === 'string' ? v : JSON.stringify([v.total, v.pairs]);
+};
+
 /** Same day, same condition, same entry counts and the same shortened IDs: a later start that says nothing new. */
 const equivalent = (a: StartFitSample, b: StartFitSample) => a.day === b.day && a.allowance === b.allowance
   && START_FIT_SECTIONS.every(key => a.shortened[key] === b.shortened[key] && a.entries[key] === b.entries[key])
-  && a.ids_total === b.ids_total && a.ids.length === b.ids.length && a.ids.every((id, i) => id === b.ids[i]);
+  && a.ids_total === b.ids_total && a.ids.length === b.ids.length && a.ids.every((id, i) => id === b.ids[i])
+  && canonicalHeld(a) === canonicalHeld(b) && canonicalPointers(a) === canonicalPointers(b);
 
 /**
  * The record after one sampled start, or null when nothing should be written: a newer-format record (left alone); a
@@ -225,7 +320,7 @@ export function readStartFitAssessments(db: Database): StartFitAssessment[] {
 }
 
 /** The first current assessment whose recorded condition covers the latest sample's, or null. */
-export const coveringAssessment = (latest: StartFitCondition, assessments: StartFitAssessment[]) =>
+export const coveringAssessment = (latest: SampledCondition, assessments: StartFitAssessment[]) =>
   assessments.find(entry => entry.conditions.some(condition => covers(condition, latest))) ?? null;
 
 const SECTION_NAMES: Record<StartFitSection, string> = {
@@ -248,14 +343,14 @@ export function formatStartFitNotice(pattern: StartFitPattern): string | null {
     + `at an advisory held allowance of ${tokens(latest.allowance)} rendered tokens. `
     + `Latest sample (${latest.at.slice(0, 16)}Z): ${shortened} shown as summaries${over}; `
     + `everything except the index took ${tokens(latest.held_tokens)} rendered tokens and would take about ${tokens(latest.full_fit_tokens)} with nothing shortened. `
-    + `This condition is \`${conditionTag(latest)}\`. Assess it within this request as Session-start model curation, item 11, Start fit, describes.`;
+    + `This condition is \`${conditionTag(sampleCondition(latest))}\`. Assess it within this request as Session-start model curation, item 11, Start fit, describes.`;
 }
 
 /** B1's predicate, shared with D1: the pattern holds and no current assessment covers the latest sample. */
 export function startFitNoticeDue(record: StartFitRecord | null, read: () => StartFitAssessment[]): { pattern: StartFitPattern; due: boolean; covering: StartFitAssessment | null } {
   const pattern = startFitPattern(record);
   if (!pattern.holds || !pattern.latest) return { pattern, due: false, covering: null };
-  const covering = coveringAssessment(pattern.latest, read());
+  const covering = coveringAssessment(sampleCondition(pattern.latest), read());
   return { pattern, due: !covering, covering };
 }
 
@@ -274,12 +369,13 @@ export function startFitStatus(db: Database, raw: string | null | undefined, pro
     const pattern = startFitPattern(parsed.record);
     const latest = pattern.latest;
     // Coverage of the latest condition is reported whether or not the pattern holds; the notice needs both.
-    const covering = latest ? coveringAssessment(latest, assessments) : null;
+    const covering = latest ? coveringAssessment(sampleCondition(latest), assessments) : null;
     return {
       pattern_holds: pattern.holds, notice_due: pattern.holds && !covering,
       misfit_days: pattern.misfit_days, observed_days: pattern.observed_days,
-      condition: latest ? conditionTag(latest) : null,
-      latest: latest ? { ...latest, ids: latest.ids.map(display) } : null,
+      condition: latest ? conditionTag(sampleCondition(latest)) : null,
+      // CP-stm-104: the ordinary view leaves the sample's console fields out, so its output is unchanged.
+      latest: latest ? (({ held_cited_not_current: _h, stale_pointers: _s, ...rest }) => ({ ...rest, ids: latest.ids.map(display) }))(latest) : null,
       days: parsed.record.days.map(day => ({ day: day.day, allowance: day.allowance, shortened: day.shortened })),
       assessments: assessments.slice(0, ASSESSMENTS_READ).map(entry => ({ entry_id: display(entry.entry_id), created_at: entry.created_at, conditions: entry.conditions.map(conditionTag) })),
       assessments_clipped: assessments.length > ASSESSMENTS_READ,

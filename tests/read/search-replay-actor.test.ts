@@ -6,7 +6,8 @@ import { executeMaintenanceSQL } from '../../src/read/tools.js';
 import { buildSearchReplay } from '../../src/read/search-replay.js';
 import { hybridSearch } from '../../src/read/search.js';
 import type { SearchTrace } from '../../src/read/search.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+// CP-stm-106 G1 (§2.4.3-§2.4.4): vectors are compared only with produced provenance in the query's space.
+import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 import { pinR0FamilyForThisFile } from '../fixtures/cp087-family.js';
 // CP-stm-087: R0-pipeline contract suite; B2c is covered by the cp087-* suites and gate (a).
 pinR0FamilyForThisFile();
@@ -34,6 +35,7 @@ function seed(actor: string | null): string {
       '1999-01-01 00:00:00', '1999-01-01 00:00:00', 25, 'SEARCH_AVAILABLE', '[]', '["the"]') RETURNING id`
   ).get(entryId, actor)!;
   db.query('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(row.id, v);
+  attestTestVectors(db, 'vec_state_entries', [row.id]);
   return entryId;
 }
 function maintain(id: string, actor: string | null) {

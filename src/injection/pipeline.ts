@@ -25,6 +25,7 @@ import { samsDebug } from '../core/debug.js';
 import { composeSessionStart } from './snapshot.js';
 import { observeStartFit, recordStartFit } from './start-fit.js';
 import { withShortBusyWait } from '../core/short-busy.js';
+import { ownFederationBinding } from '../core/federation.js';
 
 // ─── Row Types from SQL Queries ────────────────────────────────
 
@@ -124,8 +125,10 @@ export async function getContext(
         });
       }
 
-      // Mark notifications as read
-      if (rows.length > 0) {
+      // Mark notifications as read. CP-stm-094 A6: the read-ACK is an own-ID effect; without a
+      // confirmed own registration it is refused and the received notifications stay unread
+      // (delivered again later) rather than lost.
+      if (rows.length > 0 && ownFederationBinding(federationDb).allowed) {
         federationDb.query(
           `UPDATE cross_project_notifications
            SET read = 1, read_at = datetime('now')

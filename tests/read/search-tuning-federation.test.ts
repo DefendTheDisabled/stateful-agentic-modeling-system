@@ -11,7 +11,8 @@ import { openFederation, registerProject } from '../../src/core/federation.js';
 import { hybridSearch } from '../../src/read/search.js';
 import type { SearchTrace } from '../../src/read/search.js';
 import { supersedeEntry, mergeEntries } from '../../src/write/tools.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+// CP-stm-106 G1 (§2.4.3-§2.4.4): vectors are compared only with produced provenance in the query's space.
+import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 import { CONFIG_DEFAULTS, writeEffectiveConfigSnapshot } from '../../src/plugin/config.js';
 import { pinR0FamilyForThisFile } from '../fixtures/cp087-family.js';
 // CP-stm-087: R0-pipeline contract suite; B2c is covered by the cp087-* suites and gate (a).
@@ -37,6 +38,7 @@ function seed(db: Database, uuid: string, seq: number, content: string, status =
     VALUES (?, 'observation', ?, 'agent', 0.9, ?, 'SEARCH_AVAILABLE', ?, ?) RETURNING id`).get(id, content, status, created, created)!;
   if (cos !== undefined) {
     db.query('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(row.id, vector(cos));
+    attestTestVectors(db, 'vec_state_entries', [row.id]);
     expect(db.query('SELECT rowid FROM vec_state_entries WHERE rowid = ?').get(row.id)).toEqual({ rowid: row.id });
   }
   return id;
@@ -49,7 +51,7 @@ beforeEach(() => {
   remote = new Database(join(root, 'remote', '.state', 'sams.db'), { create: true });
   applySchema(remote); expect(loadExtensions(remote).vecLoaded).toBe(true); applyVecSchema(remote);
   seedProjectMeta(remote, 'remote'); remote.query('INSERT INTO project_meta(key,value) VALUES (?,?)').run('project_uuid', REMOTE);
-  fed = openFederation(join(root, 'fed')); registerProject(fed, REMOTE, join(root, 'remote'), 'remote');
+  mkdirSync(join(root, 'fed'), { recursive: true }); fed = openFederation(join(root, 'fed')); registerProject(fed, REMOTE, join(root, 'remote'), 'remote');
 });
 afterEach(() => {
   local.close(); remote.close(); fed.close();
@@ -152,6 +154,8 @@ for (const [cos, limited] of [[0.8, true], [0.4, false]] as const) {
     const old = seed(remote, REMOTE, 1, 'aubergine', 'hypothesis', cos);
     const peer = seed(remote, REMOTE, 2, 'botanical');
     await mergeEntries(remote, { source_entry_ids: [old, peer], content: 'merged result' }, null);
+    // A legacy-shaped (pre-CP-stm-091) merge: without its journaled retirement rows, rules 2/4 and their uncertainty apply.
+    remote.query("DELETE FROM state_history WHERE change_reason LIKE 'merged into %'").run();
     const survivor = seed(local, LOCAL, 1, 'nebula survivor', 'hypothesis', 0.2);
     const provider = new MockEmbeddingProvider(); provider.registerQueryEmbedding('nebula', vector(1));
     const out = await hybridSearch(local, { query: 'nebula', cross_project: true, epistemic_status: ['hypothesis'] }, provider,
@@ -162,3 +166,15 @@ for (const [cos, limited] of [[0.8, true], [0.4, false]] as const) {
     expect(trace.reconstruction!.rule_counts.rule2).toBe(2);
   });
 }
+
+test('CP-stm-091 C8 remote journaled merge restores both sources exactly under rule 1, without uncertainty', async () => {
+  const old = seed(remote, REMOTE, 1, 'aubergine', 'hypothesis', 0.8);
+  const peer = seed(remote, REMOTE, 2, 'botanical');
+  await mergeEntries(remote, { source_entry_ids: [old, peer], content: 'merged result' }, null);
+  const provider = new MockEmbeddingProvider(); provider.registerQueryEmbedding('nebula', vector(1));
+  await hybridSearch(local, { query: 'nebula', cross_project: true, epistemic_status: ['hypothesis'] }, provider,
+    context, true, fed, undefined, undefined, { asOf: AS_OF, trace: t => { trace = t; } });
+  expect(trace.remote_reconstruction![REMOTE].reconstruction_limited).toBe(false);
+  expect(trace.reconstruction!.rule_counts.rule1).toBe(2);
+  expect(trace.reconstruction!.rule_counts.rule2).toBe(0);
+});

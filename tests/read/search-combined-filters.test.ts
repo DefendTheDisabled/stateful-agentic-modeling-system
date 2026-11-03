@@ -5,7 +5,8 @@
 // that every other filter test let survive.
 import { test, expect } from 'bun:test';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+// CP-stm-106 G1 (§2.4.3-§2.4.4): vectors are compared only with produced provenance in the query's space.
+import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 import { hybridSearch } from '../../src/read/search.js';
 import type { SearchTrace } from '../../src/read/search.js';
 
@@ -27,6 +28,7 @@ test('C13: type + section + tags + confidence_min combined restrict both arms wi
         created_at, modified_at) VALUES (?, ?, ?, ?, ?, ?, 'agent', ?, 'verified', 'SEARCH_AVAILABLE', 1, 1, 0,
         datetime('now'), datetime('now')) RETURNING id`).get(id, type, id, content, section, tags, conf)!.id);
       db.query('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(rowid, unit(cos));
+      attestTestVectors(db, 'vec_state_entries', [rowid]);
     };
     // Nearer decoys, each failing exactly one of the four filters.
     add('decoy-type', 'observation', 'target', '["alpha"]', 0.9, 0.99);

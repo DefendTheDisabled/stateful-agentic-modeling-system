@@ -1,5 +1,5 @@
 /** CP-stm-084 B1/C1/C2/D1/D2/D3/E2/F4; tests call baseline-present APIs. */
-import { test, expect, beforeEach, afterEach, spyOn } from 'bun:test';
+import { test, expect, beforeEach, afterEach, spyOn, setSystemTime } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { join } from 'node:path';
 import { renameSync } from 'node:fs';
@@ -12,7 +12,15 @@ import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { canonicalizeMigrationManifestV1 } from '../../src/write/migration-source.js';
 import { openFederationReadonly, openRegisteredReadDb, resolveRegisteredReadProject } from '../../src/core/federation.js';
 import { fixture, seed, body, snapshot, tools, ctx, meta, UUID, OTHER, federationFixture, provider, vectorFor } from '../fixtures/cp084.js';
+import { resetEmbeddingHealthForTests } from '../../src/core/embedding-health.js';
+import { __resetEmbeddingBrokerSlotForTests } from '../../src/embedding/broker/realm-slot.js';
+import { refusedEmbeddingProviderPair } from '../../src/write/embedding.js';
+import { createRetryableBrokerProviders } from '../../src/embedding/broker/provider.js';
+import { linuxStartupDetail } from '../../src/embedding/broker/custody-backend.js';
 let db: Database;
+// CP-stm-092 P8/C7: embedding health and the broker realm slot are process-global;
+// an earlier file in the same run can leave them unavailable, and these tests read them.
+beforeEach(() => { resetEmbeddingHealthForTests(); __resetEmbeddingBrokerSlotForTests(); });
 beforeEach(() => { db=fixture().db; });
 afterEach(() => db.close());
 
@@ -38,10 +46,12 @@ test('[CHANGE T-E2] default omits all sixteen scoring counters after bookkeeping
   const fields=['storage_strength','retrieval_strength','last_accessed_at','access_count','avg_access_spacing_days','access_utility_sum','last_useful_accessed_at','avg_useful_spacing_days','negative_feedback_count','created_session_index','last_useful_accessed_session_index','avg_session_gap','content_hash','twu','twem','last_twu_session_index'];
   const normal=JSON.parse(await registered.sams_get_state.execute({entry_ids:[id]},ctx)).entries[0];
   for (const field of fields) expect(normal).not.toHaveProperty(field);
-  expect(normal.merge_generation).toBe(0); expect(normal.times_derived).toBe(1); expect(body(db,id).access_count).toBe(1);
+  expect(normal.merge_generation).toBe(0); expect(normal.times_derived).toBe(1); expect(body(db,id).access_count).toBe(0); // CP-stm-090 A-W1
+  expect(JSON.parse(await registered.sams_get_state.execute({entry_ids:[id]},ctx))).not.toHaveProperty('legacy_counters');
   const complete=JSON.parse(await registered.sams_get_state.execute({entry_ids:[id],include_scoring:true},ctx)).entries[0];
   for (const field of fields) expect(complete).toHaveProperty(field);
-  expect(body(db,id).access_count).toBe(2);
+  expect(body(db,id).access_count).toBe(0);
+  expect(JSON.parse(await registered.sams_get_state.execute({entry_ids:[id],include_scoring:true},ctx)).legacy_counters).toContain('no longer updates them automatically');
 });
 async function status(extras: Record<string,any>={},projects?:string[]) {
   const tool=tools(db,extras).sams_status; expect(tool).toBeDefined();
@@ -56,7 +66,9 @@ test('[CHANGE T-C1] status counts physical vector holes, maintenance/cursors/fai
   const before=snapshot(db); const report=(await status({embeddingProvider:provider()})).projects[0];
   expect(report.state_entries.by_embedding_status).toEqual({complete:2,failed:1}); expect(report.state_entries.complete_without_vector).toBe(1);
   expect(report.maintenance.sessions_since).toBe(50); expect(report.maintenance.recorded_at).toMatch(/Z$/); expect(report.maintenance.duration_ms).toBe(201);
-  expect(report.session_index.session_embedding_cursor).toBe('cursor'); expect(report.session_index.session_reconciliation_cursor).toBe('reconcile');
+  expect(report.session_index.session_embedding_cursor).toBe('cursor');
+  // CP-stm-086 B4: the retired reconciliation cursor stays stored (inert) but is no longer reported.
+  expect('session_reconciliation_cursor' in report.session_index).toBe(false);
   expect(report.anomalies.join('\n')).toContain('lack a stored vector'); expect(report.anomalies.join('\n')).toContain('session_indexing_backfill'); expect(report.embedding_service.available).toBe(true);
   expect(report.anomalies).toContain('50 sessions since last recorded maintenance');
   expect(report.anomalies).toContain('1 current state-entry embeddings failed');
@@ -69,6 +81,7 @@ test('[CHANGE T-C1] status recognizes recorded session-backfill skips and deferr
   meta(db,'session_counter','10'); meta(db,'last_maintenance_session_index','10');
   const markers=[
     'session_indexing_backfill:skipped_v2_suspected',
+    'session_indexing_backfill:skipped_no_session_scope',
     'session_indexing_backfill:skipped_no_project_id',
     'session_indexing_backfill:deferred_state_queue',
     'session_indexing_backfill:skipped_no_session_db',
@@ -99,7 +112,41 @@ test('[CHANGE T-C1] unreadable vectors are unknown, null provider unknown, and l
   expect(missing.anomalies).toContain('No maintenance record (absence does not establish that maintenance never ran)');
   const refusal={...provider(),localUnavailable:{reason:'broker_composition_refused',detail:'realm_composition_conflict'}};
   const report=(await status({embeddingProvider:refusal})).projects[0];
-  expect(report.embedding_service).toEqual({available:false,reason:'broker_composition_refused'}); expect(report.anomalies.join('\n')).toContain('Local embedding service unavailable');
+  expect(report.embedding_service).toEqual({available:false,reason:'broker_composition_refused',mode:'gpu',mode_source:'default',gpu:{state:'not_started'}}); expect(report.anomalies.join('\n')).toContain('Local embedding service unavailable');
+});
+test('[CHANGE CP-stm-092 P7/G7] a refused provider reports broker_cannot_start with its own cause before any embed; another provider sees only the realm fact', async () => {
+  // Known at construction: the realm is still healthy, and status already reports the refusal.
+  const cold=refusedEmbeddingProviderPair('model_artifacts_absent').foreground;
+  const before=(await status({embeddingProvider:cold})).projects[0];
+  expect(before.embedding_service).toEqual({available:false,reason:'broker_cannot_start',detail:'model_artifacts_absent',source:'this_provider',mode:'gpu',mode_source:'default',gpu:{state:'not_started'}});
+  expect(before.anomalies).toContain('Local embedding service unavailable: broker_cannot_start');
+  // Two refused providers in one process, different causes: each reports its own, also after one
+  // of them has entered the realm condition.
+  const a=refusedEmbeddingProviderPair('unsupported_platform').foreground, b=refusedEmbeddingProviderPair('untabled_provider').foreground;
+  expect(await a.embedQuery('enter the realm condition')).toBeNull();
+  expect((await status({embeddingProvider:a})).projects[0].embedding_service).toEqual({available:false,reason:'broker_cannot_start',detail:'unsupported_platform',source:'this_provider',mode:'gpu',mode_source:'default',gpu:{state:'not_started'}});
+  expect((await status({embeddingProvider:b})).projects[0].embedding_service).toEqual({available:false,reason:'broker_cannot_start',detail:'untabled_provider',source:'this_provider',mode:'gpu',mode_source:'default',gpu:{state:'not_started'}});
+  // A healthy provider in a realm holding another provider's refusal: the realm fact, and no cause.
+  const healthy=(await status({embeddingProvider:provider()})).projects[0].embedding_service;
+  expect(healthy).toMatchObject({available:false,reason:'broker_cannot_start',source:'realm',detail_unknown:'entered by another provider in this process'});
+  expect(healthy).not.toHaveProperty('detail'); expect(typeof healthy.since).toBe('string');
+  // The outer guards are unchanged: no provider is still 'unknown'.
+  expect((await status()).projects[0].embedding_service).toBe('unknown');
+});
+test('[CP-stm-093 3872] status keeps failed pre-slot qualification and later slot conflict project-local', async () => {
+  const detail=linuxStartupDetail('linux_runtime_directory_unavailable',true), notices:string[]=[];
+  let attempts=0;
+  const pair=createRetryableBrokerProviders({modelId:'test',dimensions:768,initialDetail:detail,
+    onLocalNotice:kind=>{notices.push(kind);}, compose:()=>++attempts===1?{kind:'retry',detail}:{kind:'conflict'}});
+  const before=(await status({embeddingProvider:pair.foreground})).projects[0].embedding_service;
+  expect(before).toMatchObject({available:false,reason:'broker_unavailable',source:'this_provider',startup_detail:detail,setup_action:detail.setup_action});
+  expect(await pair.foreground.embedQuery('first failed qualification')).toBeNull();
+  expect((await status({embeddingProvider:provider()})).projects[0].embedding_service).toEqual({available:true,mode:'gpu',mode_source:'default',gpu:{state:'not_started'}});
+  expect(await pair.background.embedQuery('later qualified but incompatible slot')).toBeNull();
+  const after=(await status({embeddingProvider:pair.foreground})).projects[0].embedding_service;
+  expect(after).toEqual({available:false,reason:'broker_composition_refused',mode:'gpu',mode_source:'default',gpu:{state:'not_started'}});
+  expect((await status({embeddingProvider:provider()})).projects[0].embedding_service).toEqual({available:true,mode:'gpu',mode_source:'default',gpu:{state:'not_started'}});
+  expect(notices).toEqual(['unavailable']);
 });
 test('[CHANGE T-C1] named projects isolate missing/ambiguous/inactive/identity faults and count notifications without consuming them', async () => {
   const fed=federationFixture(); const a=fed.project('other',OTHER), b=fed.project('duplicate', '33333333-3333-4333-8333-333333333333');
@@ -186,6 +233,87 @@ test('[PRESERVE G5 S-5] named status closes the real transient handle without le
     expect(refused).toEqual([]);
     if (process.platform === 'win32') expect(rename).not.toThrow(); // No GC after status.
   } finally { probe.mockRestore(); remote.db.close(); fed.close(); Bun.gc(true); }
+});
+
+/**
+ * CP-stm-102 C-7 / §7.4: a registered remote project holding carried ratings for three heads at a fixed call time
+ * (2026-10-14T12:00Z, ratings 3 active days old): OTHER:2 has no renewal (listed), OTHER:4 is renewed by an indexed
+ * session mention, OTHER:6 by a later entry naming it. Inserts use db.run so no statement object outlives the fixture.
+ */
+function carryRemote(fed: ReturnType<typeof federationFixture>) {
+  const remote = fed.project('other', OTHER);
+  const day = (k: number) => new Date(Date.UTC(2026, 9, 14 - k)).toISOString().slice(0, 10);
+  const add = (n: number, options: { created: string; supersedes?: number; retired?: boolean; content?: string }): number => Number(remote.db.run(
+    `INSERT INTO state_entries(entry_id, type, title, content, compact_summary, metadata, actor_type, created_at, modified_at,
+       supersedes_id, invalid_at, epistemic_status, injection_priority)
+     VALUES (?, 'observation', ?, ?, 'A summary', '{"compact_summary_source":"agent_generated"}', 'agent', ?, ?, ?, ?, ?, 'SEARCH_AVAILABLE')`,
+    [`${OTHER}:${n}`, `Carry fixture ${n}`, options.content ?? `Body ${n}`, options.created, options.created, options.supersedes ?? null,
+      options.retired ? '2026-10-02 00:00:00' : null, options.retired ? 'superseded' : 'asserted']).lastInsertRowid);
+  const pair = (n: number): number => { // a retired predecessor rated 3 days ago, and its current successor n + 1
+    const predecessor = add(n, { created: `${day(6)} 00:00:00`, retired: true });
+    remote.db.run(`INSERT INTO retrieval_feedback(state_entry_id, session_id, retrieval_mode, useful_score, created_at, feedback_actor_type)
+      VALUES (?, 's', 'context', 0.8, ?, 'agent')`, [predecessor, `${day(3)} 09:00:00`]);
+    return add(n + 1, { created: `${day(3)} 12:00:00`, supersedes: predecessor });
+  };
+  for (let k = 5; k >= 0; k--) remote.db.run('INSERT INTO sessions(id, started_at) VALUES (?, ?)', [`s-${day(k)}`, `${day(k)} 10:00:00`]);
+  pair(1);
+  pair(3);
+  remote.db.run(`INSERT INTO session_message_embeddings(id, session_id, message_index, chunk_index, role, content_hash, embedding_status, created_at)
+    VALUES (1, 'ses', 1, 0, 'user', 'h', 'complete', ?)`, [`${day(1)} 13:00:00`]);
+  remote.db.run("INSERT INTO session_content_fts(rowid, session_id, message_id, chunk_index, content) VALUES (1, 'ses', 1, 0, 'we revisited other:4 today')");
+  pair(5);
+  add(7, { created: `${day(1)} 13:00:00`, content: 'Follow-up on other:6.' });
+  return remote;
+}
+/** The existing real-handle probe: close once, never with a live statement (close(true) refuses), and the file stays renamable without GC. */
+async function namedStatusWithCloseProbe(fed: ReturnType<typeof federationFixture>, remote: { db: Database; dbPath: string }) {
+  remote.db.close(); Bun.gc(true);
+  const rename = () => { renameSync(remote.dbPath, `${remote.dbPath}.moved`); renameSync(`${remote.dbPath}.moved`, remote.dbPath); };
+  if (process.platform === 'win32') expect(rename).not.toThrow();
+  const realClose = Database.prototype.close, closed: string[] = [], refused: string[] = [];
+  const probe = spyOn(Database.prototype, 'close').mockImplementation(function (this: Database) {
+    closed.push(this.filename);
+    try { return realClose.call(this, true); }
+    catch (error) { refused.push(`${this.filename}: ${String(error)}`); throw error; }
+  } as any);
+  try {
+    const result = await status({ federationDb: fed.fed }, ['other']);
+    return { result, closed, refused, renamable: () => { if (process.platform === 'win32') expect(rename).not.toThrow(); } };
+  } finally { probe.mockRestore(); }
+}
+test('[CP-102 C-7] named status over carried-rating, citation and mention data lists the unrenewed head and still closes the real transient handle', async () => {
+  setSystemTime(new Date('2026-10-14T12:00:00.000Z'));
+  const fed = federationFixture(), remote = carryRemote(fed);
+  try {
+    const { result, closed, refused, renamable } = await namedStatusWithCloseProbe(fed, remote);
+    expect(result.projects[0].error).toBeUndefined();
+    const carried = result.projects[0].curation.carried_unrenewed;
+    expect(carried.error).toBeUndefined();
+    expect(carried.count).toBe(1);
+    expect(carried.items.map((item: { entry_id: string }) => item.entry_id)).toEqual([`${OTHER}:2`]);
+    expect(closed.filter(path => path === remote.dbPath)).toHaveLength(1);
+    expect(refused).toEqual([]);
+    renamable(); // No GC after status.
+  } finally { remote.db.close(); fed.close(); Bun.gc(true); setSystemTime(); }
+});
+test('[CP-102 C-7] a failing carried_unrenewed class reports its own error, the other classes still report, and the handle still closes cleanly', async () => {
+  setSystemTime(new Date('2026-10-14T12:00:00.000Z'));
+  const fed = federationFixture(), remote = carryRemote(fed);
+  remote.db.run('DROP TABLE retrieval_feedback');
+  try {
+    const { result, closed, refused, renamable } = await namedStatusWithCloseProbe(fed, remote);
+    expect(result.projects[0].error).toBeUndefined();
+    const curation = result.projects[0].curation;
+    expect(typeof curation.carried_unrenewed.error).toBe('string');
+    expect(curation.carried_unrenewed).not.toHaveProperty('count');
+    for (const name of ['awaiting_summary', 'oversized', 'identical_content', 'fragment_cluster', 'high_merge_generation']) {
+      expect(curation[name].error).toBeUndefined();
+      expect(curation[name].count).toBe(0);
+    }
+    expect(closed.filter(path => path === remote.dbPath)).toHaveLength(1);
+    expect(refused).toEqual([]);
+    renamable(); // No GC after status.
+  } finally { remote.db.close(); fed.close(); Bun.gc(true); setSystemTime(); }
 });
 
 test('[PRESERVE G5 S-5] registered read selectors exclude inactive UUIDs and names even when their databases exist', () => {

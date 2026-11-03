@@ -80,4 +80,32 @@ export function installEmbeddingBrokerSlot(slot: EmbeddingBrokerSlot): void {
 export function __resetEmbeddingBrokerSlotForTests(): void {
   if (process.env.SAMS_TEST_PROCESS !== '1') return;
   delete realm[SLOT];
+  delete realm[SPACE_SLOTS];
+}
+
+/* CP-stm-108 C10: the additional spaces' compositions, one per space. Nomic keeps SLOT above unchanged. */
+const SPACE_SLOTS = Symbol.for('dtd.sams.embedding-broker.spaces');
+function spaceSlots(): Map<string, unknown> {
+  const existing = Object.getOwnPropertyDescriptor(realm, SPACE_SLOTS);
+  if (existing && 'value' in existing && existing.value instanceof Map) return existing.value as Map<string, unknown>;
+  const created = new Map<string, unknown>();
+  Object.defineProperty(realm, SPACE_SLOTS, { value: created, writable: true, configurable: true });
+  return created;
+}
+export function lookupSpaceBrokerSlot(spaceId: string, protocolVersion: string, runtimeDirectory: string,
+  expectedProfile: ComparedCore): BrokerSlotLookup {
+  try {
+    const value = spaceSlots().get(spaceId);
+    if (value === undefined) return { kind: 'empty' };
+    if (!validSlot(value)) return { kind: 'conflict', diagnostic: 'invalid_slot' };
+    if (value.protocolVersion !== protocolVersion) return { kind: 'conflict', diagnostic: 'protocol_mismatch' };
+    if (value.runtimeDirectory !== runtimeDirectory) return { kind: 'conflict', diagnostic: 'runtime_directory_mismatch' };
+    if (!comparedCoresEqual(value.expectedProfile, expectedProfile)) return { kind: 'conflict', diagnostic: 'expected_profile_mismatch' };
+    return { kind: 'compatible', slot: value };
+  } catch {
+    return { kind: 'conflict', diagnostic: 'invalid_slot' };
+  }
+}
+export function installSpaceBrokerSlot(spaceId: string, slot: EmbeddingBrokerSlot): void {
+  spaceSlots().set(spaceId, slot);
 }

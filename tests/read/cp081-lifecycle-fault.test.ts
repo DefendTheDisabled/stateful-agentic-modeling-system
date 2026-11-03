@@ -40,8 +40,10 @@ import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { applySchema } from '../../src/core/schema.js';
+import { REPLACEMENT_CHILDREN_SQL } from '../../src/core/replacement.js';
 import { openFederation, registerProject } from '../../src/core/federation.js';
 import { hybridSearch } from '../../src/read/search.js';
+import { pageMemoReset } from '../../src/read/search-page-memo.js';
 import { findLatestSearchSuccessor } from '../../src/read/search-successor.js';
 import { createOpenCodeTools } from '../../src/plugin/tools.js';
 import { SessionManager } from '../../src/plugin/session.js';
@@ -182,7 +184,7 @@ function disposeWorld(w: World): void {
 
 // ─── The interposition ───────────────────────────────────────
 
-/** The replacement walk's forward lookup (src/read/search-successor.ts) and the lifecycle reselect (src/read/search.ts). */
+/** Both the legacy forward lookup and the page memo's children read, plus the lifecycle id reselect. */
 const FORWARD_SQL = /^\s*SELECT DISTINCT id FROM state_entries WHERE supersedes_id = \?\s*$/;
 const RESELECT_SQL = /^\s*SELECT id FROM state_entries WHERE entry_id = \?\s*$/;
 
@@ -192,7 +194,7 @@ interface Interposition {
 }
 
 /**
- * Wraps, on the test's own Database object, the two statements above and nothing else. The wrapped statement
+ * Wraps, on the test's own Database object, the forward/reselect statements above and nothing else. The wrapped statement
  * counts its executions; the forward lookup throws when its argument is `faultRowId`. `restore()` disarms the
  * counters and the throw (a statement wrapped while armed may stay in Bun's query cache) and removes both spies.
  */
@@ -202,7 +204,7 @@ function interpose(db: Database, faultRowId: number | null): Interposition {
   const wrapped = new WeakSet<object>();
   const wrap = (statement: object, sql: string): object => {
     if (wrapped.has(statement)) return statement;
-    const forward = FORWARD_SQL.test(sql);
+    const forward = FORWARD_SQL.test(sql) || sql === REPLACEMENT_CHILDREN_SQL;
     const reselect = RESELECT_SQL.test(sql);
     if (!forward && !reselect) return statement;
     const proxy = new Proxy(statement, {
@@ -233,8 +235,9 @@ function interpose(db: Database, faultRowId: number | null): Interposition {
   return { stats, restore() { active = false; querySpy.mockRestore(); prepareSpy.mockRestore(); } };
 }
 
-/** Runs `fn` with the interposition and always restores it. */
+/** Cold-miss SQL probes: reset verified page facts so a prior control cannot hide the armed read; keep F1 enabled. */
 async function withInterposition<T>(db: Database, faultRowId: number | null, fn: (i: Interposition) => Promise<T> | T): Promise<T> {
+  pageMemoReset();
   const i = interpose(db, faultRowId);
   try { return await fn(i); } finally { i.restore(); }
 }
@@ -361,11 +364,11 @@ describe('CP081 K1 — a failing replacement-pointer lookup costs that row\'s su
     });
     expect(new Set(faulted.rows.map(r => r.entry_id))).toEqual(new Set(ids(w)));
     expectPointers(faulted.byId, w, { x: false, y: true });
-    // each returned row has exactly one new carrier record for the faulted call, and one more access
+    // each returned row has exactly one new carrier record for the faulted call; no access is counted (CP-stm-090 A-W1)
     expect(carrierRows('msg_lf_faulted')).toEqual([...ids(w)].sort());
     for (const id of ids(w)) {
       const now = w.localDb.query<{ access_count: number }, [string]>('SELECT access_count FROM state_entries WHERE entry_id = ?').get(id)!.access_count;
-      expect({ id, access_count: now }).toEqual({ id, access_count: before.get(id)! + 1 });
+      expect({ id, access_count: now }).toEqual({ id, access_count: before.get(id)! });
     }
   });
 
@@ -459,6 +462,7 @@ describe('CP081 K3 — the metadata-only search reads each row\'s id with the pa
   afterEach(() => disposeWorld(w));
 
   test('the instrument counts the reselect statement through both entry points, and counts nothing it was not asked about', async () => {
+    const oldId = rowId(w.localDb, w.x.old), tipId = rowId(w.localDb, w.x.tip);
     await withInterposition(w.localDb, null, i => {
       expect(i.stats.reselects).toBe(0);
       w.localDb.query('SELECT id FROM state_entries WHERE entry_id = ?').get(w.z);
@@ -469,6 +473,17 @@ describe('CP081 K3 — the metadata-only search reads each row\'s id with the pa
       w.localDb.query('SELECT id, entry_id FROM state_entries WHERE entry_id = ?').get(w.z);
       expect(i.stats.reselects).toBe(2);
       expect(i.stats.forwardCalls).toBe(0);
+      // Both production forward reads are observed through both entry points and return the actual successor.
+      for (const sql of ['SELECT DISTINCT id FROM state_entries WHERE supersedes_id = ?', REPLACEMENT_CHILDREN_SQL]) {
+        expect(w.localDb.query<{ id: number }, [number]>(sql).all(oldId).map(row => row.id)).toEqual([tipId]);
+        expect(w.localDb.prepare<{ id: number }, [number]>(sql).all(oldId).map(row => row.id)).toEqual([tipId]);
+      }
+      expect(i.stats.forwardCalls).toBe(4);
+      // Confusable: same relation and parameter, but neither statement the instrument targets.
+      expect(w.localDb.query<{ id: number }, [number]>('SELECT id, entry_id FROM state_entries WHERE supersedes_id = ?')
+        .all(oldId).map(row => row.id)).toEqual([tipId]);
+      expect(i.stats.forwardCalls).toBe(4);
+      expect(i.stats.reselects).toBe(2);
     });
   });
 

@@ -10,6 +10,8 @@
 import { Database } from 'bun:sqlite';
 import { cosineSimilarity } from '../utils/math.js';
 import { ENTRY_TYPES, assertActiveEntryType, isActiveEntryType } from '../types.js';
+import { getEligibleVectors, type VectorMode } from '../embedding/vector-space.js';
+import { activeReadSpace, consumerReadTable, readerCalibration } from '../embedding/space-readers.js';
 import {
   MERGE_COHERENCE_THRESHOLD,
   DEMOTION_TIMEOUT_DAYS,
@@ -75,10 +77,6 @@ interface EntryRow {
   invalid_at: string | null;
 }
 
-interface EmbeddingRow {
-  content_embedding: any;
-}
-
 // ─── checkFalseCoherence ────────────────────────────────────
 
 /**
@@ -94,6 +92,7 @@ interface EmbeddingRow {
 export async function checkFalseCoherence(
   db: Database,
   entryIds: string[],
+  mode: VectorMode = 'gpu',
 ): Promise<FalseCoherenceResult> {
   const uniqueIds = [...new Set(entryIds)];
   const placeholders = uniqueIds.map(() => '?').join(',');
@@ -128,27 +127,18 @@ export async function checkFalseCoherence(
     };
   }
 
-  // Get embeddings for all entries
+  // Get embeddings for all entries. CP-stm-108 B2: from the state consumer's active family, at its space's coherence
+  // threshold (nomic: today's table and constant).
+  const space = activeReadSpace(db, 'state');
+  const family = space === 'nomic' ? { table: 'vec_state_entries' } : consumerReadTable(db, 'state', space);
+  const threshold = readerCalibration(space)?.mergeCoherence.value ?? MERGE_COHERENCE_THRESHOLD;
   const embeddings: Map<string, Float32Array> = new Map();
+  let vectors = new Map<number, Float32Array>();
+  try { if (family) vectors = getEligibleVectors(db, family.table, entries.map(entry => entry.id), undefined, mode); }
+  catch { /* preserve the optional coherence reader's degenerate fallback */ }
   for (const entry of entries) {
-    try {
-      const embRow = db.query<EmbeddingRow, [number]>(
-        `SELECT content_embedding FROM vec_state_entries WHERE rowid = ?`
-      ).get(entry.id);
-
-      if (embRow?.content_embedding) {
-        const emb = embRow.content_embedding instanceof Uint8Array
-          ? new Float32Array(embRow.content_embedding.buffer)
-          : embRow.content_embedding instanceof Float32Array
-            ? embRow.content_embedding
-            : null;
-        if (emb) {
-          embeddings.set(entry.entry_id, emb);
-        }
-      }
-    } catch {
-      // vec0 not available — skip embedding check
-    }
+    const embedding = vectors.get(entry.id);
+    if (embedding) embeddings.set(entry.entry_id, embedding);
   }
 
   // If we don't have enough embeddings, return degenerate result
@@ -179,7 +169,7 @@ export async function checkFalseCoherence(
     }
   }
 
-  const lowPairs = pairs.filter(p => p.similarity < MERGE_COHERENCE_THRESHOLD);
+  const lowPairs = pairs.filter(p => p.similarity < threshold);
   const minSim = pairs.length > 0
     ? Math.min(...pairs.map(p => p.similarity))
     : 1.0;
@@ -207,6 +197,10 @@ export async function checkFalseCoherence(
  * 3. Entries not accessed in DEMOTION_TIMEOUT_DAYS (30 days) in higher tiers
  *
  * Returns candidates with reason and recommendation.
+ *
+ * @deprecated CP-stm-090 Q10: item 3 and its recommendation read access_count, last_accessed_at and
+ * the other legacy counters, which this build no longer updates (exposure, not use). Barrel-only
+ * helper; kept for compatibility, not for curation decisions.
  */
 export async function identifyArchivalCandidates(
   db: Database,

@@ -15,7 +15,9 @@ import {
   backfillStateEntryEmbeddings,
   reconcileStateEntryEmbeddingStatus,
 } from '../../src/lifecycle/state-entry-backfill.js';
-import { MockEmbeddingProvider } from '../../src/write/embedding.js';
+// CP-stm-106 G1 (§2.4.3): a stored vector needs full attribution (binding + manifests) admitted for the mode;
+// the unattributed MockEmbeddingProvider's vectors stay pending. Same deterministic vectors, attributed.
+import { ProvenanceMockEmbeddingProvider as MockEmbeddingProvider } from '../fixtures/cp106-writer-fixture.js';
 import { applySchema, applyVecSchema } from '../../src/core/schema.js';
 import { loadExtensions } from '../../src/core/database.js';
 import { cleanupDb, createTestDb, seedProjectMeta } from '../fixtures/test-helpers.js';

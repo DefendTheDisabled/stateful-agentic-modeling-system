@@ -43,6 +43,9 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, posix, sep } from 'node:path';
+import { isLlamaComparedCore, type LlamaComparedCore } from './llama-profile.js';
+export { buildLlamaComparedCore, isLlamaComparedCore } from './llama-profile.js';
+export type { LlamaComparedCore, LlamaUnitItems } from './llama-profile.js';
 
 /* ------------------------------------------------------------------------- */
 /* Types                                                                      */
@@ -57,14 +60,14 @@ export interface SessionOptionsPolicy {
   readonly intraOpNumThreads: DeclaredPolicy<number>;
 }
 
-export type ExecutionProvider = 'cpu' | 'webgpu';
-export type Dtype = 'fp16' | 'q8';
+export type ExecutionProvider = 'cpu' | 'webgpu' | 'llamacpp-cuda';
+export type Dtype = 'fp16' | 'q8' | 'q8_0';
 export type OsName = 'windows' | 'linux' | 'macos';
 export type ArchName = 'x64' | 'arm64';
 
 /** The compared core — exactly these keys, no others. Unknown or missing keys are a hard
  *  rejection (§3.5.1). */
-export interface ComparedCore {
+export interface OnnxComparedCore {
   readonly profileVersion: '2';
   readonly model: string;
   readonly modelArtifactManifest: string;
@@ -82,14 +85,16 @@ export interface ComparedCore {
   readonly pooling: string;
   readonly normalize: boolean;
   readonly dimensions: number;
-  readonly dtype: Dtype;
-  readonly executionProvider: ExecutionProvider;
+  readonly dtype: 'fp16' | 'q8';
+  readonly executionProvider: 'cpu' | 'webgpu';
   readonly sessionOptions: SessionOptionsPolicy;
   readonly transformersVersion: string;
   readonly onnxruntimeVersion: string;
   readonly os: OsName;
   readonly arch: ArchName;
 }
+
+export type ComparedCore = OnnxComparedCore | LlamaComparedCore;
 
 export const COMPARED_CORE_KEYS = [
   'arch', 'batchCompositionDependent', 'dimensions', 'documentPrefix', 'dtype',
@@ -186,6 +191,31 @@ export const PROFILE_BINDINGS: ReadonlyArray<{
   { executionProvider: 'webgpu', dtype: 'fp16', batchCompositionDependent: true },
 ];
 
+/** v3 bindings do not expand the frozen v2 table. Helpers below resolve the versioned union. */
+export const ENGINE_PROFILE_BINDINGS: typeof PROFILE_BINDINGS = [
+  // G-PAR admits composition changes within its cosine tolerance, not bitwise identity.
+  { executionProvider: 'llamacpp-cuda', dtype: 'q8_0', batchCompositionDependent: true },
+];
+export const ALL_PROFILE_BINDINGS = [...PROFILE_BINDINGS, ...ENGINE_PROFILE_BINDINGS] as const;
+
+/** CP106 accepted verification plan row 12: incumbent admission is grandfathered from
+ * production provenance. The larger scalar/reference/batch measurement transfers to
+ * Gate 1 before any NEW binding admission; it is not claimed complete for this binding. */
+export const BINDING_ADMISSIONS = [
+  { binding: 'webgpu/fp16', mode: 'gpu', label: 'nomic-embed-text-v1.5/fp16/tp1',
+    basis: 'report80: 24 entries/12 queries vs CPU fp32 .99996/.99993; 169 stored >=.99994; one adapter/driver',
+    qualification: 'grandfathered by production provenance; new-binding measurement at Gate 1; other-vendor/driver coverage pending' },
+  { binding: 'cpu/q8', mode: 'cpu_only', label: 'nomic-embed-text-v1.5/q8/tp1',
+    basis: 'separate q8 space; incumbent deterministic scalar/batch paths',
+    qualification: 'G-PARITY-BATCH self-consistency pending; fp16-tuned thresholds uncalibrated' },
+  { binding: 'llamacpp-cuda/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-8B/q8_0/tq1',
+    basis: 'CP-stm-108 G-PAR: Q8_0 native/stored parity and shape grid',
+    qualification: 'Windows x64 b11811 only; production worker fidelity and latency gates still owed' },
+] as const;
+export function admittedBindings(mode: 'gpu' | 'cpu_only' = 'gpu'): readonly BindingId[] {
+  return BINDING_ADMISSIONS.filter(row => row.mode === mode).map(row => row.binding);
+}
+
 /**
  * The model artifact closure each binding actually loads — **binding-dependent, and it has to
  * be** (B1).
@@ -233,7 +263,7 @@ export function modelClosureFor(binding: ProfileBinding): readonly string[] {
 }
 
 function findBinding(provider: ExecutionProvider, dtype: Dtype) {
-  return PROFILE_BINDINGS.find((b) => b.executionProvider === provider && b.dtype === dtype);
+  return ALL_PROFILE_BINDINGS.find((b) => b.executionProvider === provider && b.dtype === dtype);
 }
 
 export function isValidProviderDtype(provider: ExecutionProvider, dtype: Dtype): boolean {
@@ -279,7 +309,7 @@ export type BindingId = `${ExecutionProvider}/${Dtype}`;
  * which is the class of defect {@link PROFILE_BINDINGS}' single-table rule exists to prevent.
  */
 export function bindingForProvider(provider: ExecutionProvider): ProfileBinding | null {
-  const matches = PROFILE_BINDINGS.filter((b) => b.executionProvider === provider);
+  const matches = ALL_PROFILE_BINDINGS.filter((b) => b.executionProvider === provider);
   if (matches.length !== 1) return null;
   return { executionProvider: matches[0]!.executionProvider, dtype: matches[0]!.dtype };
 }
@@ -301,7 +331,7 @@ export function bindingForProvider(provider: ExecutionProvider): ProfileBinding 
  * here and then be compared byte-for-byte somewhere else.
  */
 export function parseExecutionProvider(value: string): ExecutionProvider | null {
-  if (value !== 'cpu' && value !== 'webgpu') return null;
+  if (value !== 'cpu' && value !== 'webgpu' && value !== 'llamacpp-cuda') return null;
   return bindingForProvider(value) === null ? null : value;
 }
 
@@ -352,8 +382,8 @@ export function parseProfileBinding(value: string): ProfileBinding | null {
   const parts = value.split('/');
   if (parts.length !== 2) return null;
   const [provider, dtype] = parts as [string, string];
-  if (provider !== 'cpu' && provider !== 'webgpu') return null;
-  if (dtype !== 'fp16' && dtype !== 'q8') return null;
+  if (provider !== 'cpu' && provider !== 'webgpu' && provider !== 'llamacpp-cuda') return null;
+  if (dtype !== 'fp16' && dtype !== 'q8' && dtype !== 'q8_0') return null;
   if (!isValidProviderDtype(provider, dtype)) return null;
   return { executionProvider: provider, dtype };
 }
@@ -471,7 +501,7 @@ export const BINDING_DETERMINED_CORE_KEYS = [
  * fixed list means an unexpected property on a wire object can neither enter the comparison
  * nor displace a real one.
  */
-function bindingIndependentCore(core: ComparedCore): string {
+function bindingIndependentCore(core: OnnxComparedCore): string {
   const skip = BINDING_DETERMINED_CORE_KEYS as readonly string[];
   const residue: Record<string, unknown> = {};
   for (const key of COMPARED_CORE_KEYS) {
@@ -483,6 +513,7 @@ function bindingIndependentCore(core: ComparedCore): string {
 
 /** Why a served profile is not one this client may follow onto. */
 export type ProfileFollowRefusal =
+  | 'mode_mismatch'
   /** The two sides do not agree on what the fields *mean*. Checked first, for that reason. */
   | 'profile_version'
   /**
@@ -575,12 +606,24 @@ export type ProfileFollowVerdict =
  * @param served the peer's published `executionProfile`, already key-exact by
  *   `parseHealthObject`
  */
-export function profileFollowVerdict(expected: ComparedCore, served: ComparedCore): ProfileFollowVerdict {
+export function profileFollowVerdict(expected: ComparedCore, served: ComparedCore,
+  mode: 'gpu' | 'cpu_only' = 'gpu'): ProfileFollowVerdict {
+  // Before equality: an identically CPU-configured client with NO resolved mode
+  // still defaults GPU, never infers CPU-only from a peer or an expected profile.
+  if ((served.executionProvider === 'cpu') !== (mode === 'cpu_only')
+    || (expected.executionProvider === 'cpu') !== (mode === 'cpu_only')) {
+    return { status: 'refused', reason: 'mode_mismatch' };
+  }
   if (comparedCoresEqual(expected, served)) return { status: 'identical' };
 
   // 1. Versions first: they are what makes the other seventeen fields comparable at all.
   if (served.profileVersion !== expected.profileVersion) {
     return { status: 'refused', reason: 'profile_version' };
+  }
+
+  // v3 has one admitted engine binding. No follow to another build, shape or space.
+  if (served.profileVersion === '3' || expected.profileVersion === '3') {
+    return { status: 'refused', reason: 'same_binding_core' };
   }
 
   // 2. **Did the binding even change?** If not, Stage A's rule is untouched — the cores are
@@ -615,6 +658,8 @@ export function profileFollowVerdict(expected: ComparedCore, served: ComparedCor
 
 /** Strict shape check: exactly the expected keys, no others (§3.5.1). */
 export function hasExactComparedCoreKeys(value: object): boolean {
+  if ((value as { profileVersion?: unknown }).profileVersion === '3') return isLlamaComparedCore(value);
+  if ((value as { profileVersion?: unknown }).profileVersion !== '2') return false;
   const keys = Object.keys(value).sort();
   return keys.length === COMPARED_CORE_KEYS.length && keys.every((k, i) => k === COMPARED_CORE_KEYS[i]);
 }
@@ -817,12 +862,14 @@ function loadedSharedObjects(): string[] | null {
 }
 
 /** The one mapped path whose basename matches, or `null` unless there is exactly one. */
-function uniqueMappedPath(objects: readonly string[], basename: string): string | null {
-  const lowered = basename.toLowerCase();
+function uniqueMappedPath(objects: readonly string[], basename: string, platform: string): string | null {
+  const fold = (value: string): string => platform === 'linux' ? value : value.toLowerCase();
+  const wanted = fold(basename);
+  const separators = platform === 'win32' ? ['\\', '/'] : ['/'];
   // The loader can list one module more than once; distinct PATHS are what constitute
   // ambiguity, so de-duplicate before counting. (Measured: the binding appears twice.)
   const hits = [...new Set(
-    objects.filter((o) => o.toLowerCase().endsWith(`${sep}${lowered}`) || o.toLowerCase().endsWith(`/${lowered}`)),
+    objects.filter(o => separators.some(separator => fold(o).endsWith(`${separator}${wanted}`))),
   )];
   return hits.length === 1 ? hits[0]! : null;
 }
@@ -846,10 +893,10 @@ function uniqueMappedPath(objects: readonly string[], basename: string): string 
  * root is what makes the two observations commensurable by construction: both now name the
  * artifact the same way, so equality means agreement rather than coincidence of formatting.
  */
-function ortPackageRelative(absolute: string): string | null {
-  const normalized = absolute.split(sep).join(posix.sep);
+function ortPackageRelative(absolute: string, platform: string): string | null {
+  const normalized = platform === 'win32' ? absolute.split('\\').join(posix.sep) : absolute;
   const marker = 'node_modules/onnxruntime-node/';
-  const at = normalized.toLowerCase().lastIndexOf(marker);
+  const at = (platform === 'linux' ? normalized : normalized.toLowerCase()).lastIndexOf(marker);
   if (at < 0) return null;
   const rel = normalized.slice(at + marker.length);
   return rel.length === 0 ? null : rel;
@@ -886,35 +933,46 @@ function fileBytes(path: string): number | null {
  *
  * @param manifest the manifest observation to cross-check against
  */
+export interface LoadedNativeView {
+  readonly platform?: string;
+  readonly arch?: string;
+  readonly sharedObjects?: readonly string[] | null;
+  readonly fileBytes?: (path: string) => number | null;
+}
+
 export function resolveLoadedNativeInferenceBuild(
   manifest: NativeInferenceBuild,
+  view: LoadedNativeView = {},
 ): NativeInferenceBuild {
   const unavailable: NativeInferenceBuild = {
     resolution: 'not_applicable', reason: 'loader_view_unavailable',
   };
 
-  const objects = loadedSharedObjects();
+  const platform = view.platform ?? process.platform;
+  const bytesOf = view.fileBytes ?? fileBytes;
+  const objects = view.sharedObjects === undefined ? loadedSharedObjects() : view.sharedObjects;
   if (objects === null) return unavailable;
 
-  const bindingAbs = uniqueMappedPath(objects, 'onnxruntime_binding.node');
+  const bindingAbs = uniqueMappedPath(objects, 'onnxruntime_binding.node', platform);
   if (bindingAbs === null) return unavailable;
 
   // The platform's native runtime library, alongside the binding.
-  const libraryName = process.platform === 'win32' ? 'onnxruntime.dll'
-    : process.platform === 'darwin' ? 'libonnxruntime.dylib' : 'libonnxruntime.so';
-  const libraryAbs = uniqueMappedPath(objects, libraryName);
+  const libraryName = platform === 'win32' ? 'onnxruntime.dll'
+    : platform === 'darwin' ? 'libonnxruntime.dylib'
+    : platform === 'linux' ? 'libonnxruntime.so.1' : 'libonnxruntime.so';
+  const libraryAbs = uniqueMappedPath(objects, libraryName, platform);
   if (libraryAbs === null) return unavailable;
 
-  const artifactRelativePath = ortPackageRelative(bindingAbs);
-  const runtimeLibraryRelativePath = ortPackageRelative(libraryAbs);
+  const artifactRelativePath = ortPackageRelative(bindingAbs, platform);
+  const runtimeLibraryRelativePath = ortPackageRelative(libraryAbs, platform);
   if (artifactRelativePath === null || runtimeLibraryRelativePath === null) return unavailable;
 
-  const artifactBytes = fileBytes(bindingAbs);
-  const runtimeLibraryBytes = fileBytes(libraryAbs);
+  const artifactBytes = bytesOf(bindingAbs);
+  const runtimeLibraryBytes = bytesOf(libraryAbs);
   if (artifactBytes === null || runtimeLibraryBytes === null) return unavailable;
 
-  const os = osNameFor();
-  const arch = archNameFor();
+  const os = osNameFor(platform);
+  const arch = archNameFor(view.arch ?? process.arch);
   if (os === null || arch === null) return unavailable;
 
   // The ABI and version come from the manifest observation, which is the only place they are
@@ -968,8 +1026,16 @@ export function resolveLoadedNativeInferenceBuild(
  * hidden runtime default.
  */
 export interface WorkerRuntimeFacts {
+  readonly nativeInferenceBuild: NativeInferenceBuild | {
+    readonly resolution: 'manifest_resolved'; readonly package: 'llama.cpp'; readonly build: string;
+    readonly binarySha256: string; readonly device: 'CUDA0'; readonly fullOffload: true;
+  };
+  /** OS-selected positive observation: Windows NUMBER_OF_PROCESSORS; Linux
+   * os.cpus().length. Neither asserts affinity or the actual ORT thread count. */
+  readonly hostLogicalProcessors: number;
+}
+export interface OnnxWorkerRuntimeFacts {
   readonly nativeInferenceBuild: NativeInferenceBuild;
-  /** The process-visible `NUMBER_OF_PROCESSORS`, as a positive integer. */
   readonly hostLogicalProcessors: number;
 }
 
@@ -1006,6 +1072,14 @@ export function readHostLogicalProcessors(
   if (typeof raw !== 'string' || !/^[0-9]+$/.test(raw)) return null;
   const parsed = Number(raw);
   return isPositiveInteger(parsed) ? parsed : null;
+}
+
+/** Read the fact this OS defines, never a cross-OS fallback. */
+export function readHostLogicalProcessorsFor(os: OsName,
+  environment: Readonly<Record<string, string | undefined>>, enumerateLogicalCpus: () => number): number | null {
+  if (os !== 'linux') return readHostLogicalProcessors(environment);
+  try { const count = enumerateLogicalCpus(); return isPositiveInteger(count) ? count : null; }
+  catch { return null; }
 }
 
 /** Read a dependency version from a package manifest without resolving the package. */
@@ -1046,10 +1120,11 @@ export interface BuildComparedCoreInput {
   readonly arch: ArchName;
 }
 
-export function buildComparedCore(input: BuildComparedCoreInput): ComparedCore {
+export function buildComparedCore(input: BuildComparedCoreInput): OnnxComparedCore {
   // `batchCompositionDependentFor` throws on an unbound pair, so this call is what rejects
   // an invalid binding. It is stated explicitly rather than left implicit because the
   // rejection is a contract of this function, not a side effect of a lookup.
+  if (input.executionProvider === 'llamacpp-cuda' || input.dtype === 'q8_0') throw new Error('engine binding needs profile v3');
   const batchCompositionDependent = batchCompositionDependentFor(input.executionProvider, input.dtype);
   return {
     profileVersion: '2',

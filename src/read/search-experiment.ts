@@ -11,8 +11,8 @@ import { randomUUID } from 'node:crypto';
 import { FTS5_WEIGHTS, K_FTS, K_VECTOR, VEC0_MAX_K, B2C_ALPHA } from '../constants.js';
 import type { CcScoringBreakdown } from '../types.js';
 import { samsDebug } from '../core/debug.js';
-import { applyNegativeDampening } from '../scoring/accessibility.js';
 import { textTokens } from './search-coverage.js';
+import { eligibleCutSql, type VectorSpace } from '../embedding/vector-space.js';
 
 /** The frozen profile of the selected B2c-0.5 ranking (e1060cb resolveSearchExperiment output for B2ca50). */
 export interface SearchExperimentProfile {
@@ -89,6 +89,7 @@ export function gatherCompleteEvidence(
   db: Database, rows: readonly EvidenceEntry[], filter: { predicates: string; params: (string | number)[] },
   sanitizedQuery: string, queryVector: Float32Array | null, profile: SearchExperimentProfile,
   progress: SearchGatheringTrace,
+  querySpace?: VectorSpace | null,
 ): CompleteEvidence {
   const physicalWord = new Set<number>(), bm25 = new Map<number, number>(), cosines = new Map<number, number>();
   const rowById = new Map(rows.map(row => [row.id, row]));
@@ -111,13 +112,15 @@ export function gatherCompleteEvidence(
     progress.word = 'complete';
   } catch (error) { throw new EvidenceGatheringError('fts', error); }
   let physicalVectors: Set<number> | null = null;
-  if (queryVector !== null) {
+  if (queryVector !== null && querySpace != null) {
     physicalVectors = new Set<number>();
     try {
-      const ids = rows.length ? db.query<{ rowid: number }, (string | number)[]>(`
-        SELECT vse.rowid FROM vec_state_entries vse
-        CROSS JOIN state_entries se ON se.id = vse.rowid WHERE ${filter.predicates}
-      `).all(...filter.params) : [];
+      const eligible = eligibleCutSql(db, 'vec_state_entries', querySpace,
+        `SELECT se.id FROM state_entries se WHERE ${filter.predicates}`, filter.params);
+      const ids = rows.length ? db.query<{ rowid: number }, any[]>(`
+         SELECT vse.rowid FROM vec_state_entries vse
+        WHERE vse.rowid IN (${eligible.sql})
+      `).all(...eligible.params) : [];
       for (const { rowid } of ids) {
         if (!Number.isSafeInteger(rowid) || !rowById.has(rowid) || physicalVectors.has(rowid)) throw new Error('unexpected/duplicate physical vector rowid');
         physicalVectors.add(rowid);
@@ -158,16 +161,17 @@ export interface ExperimentScore {
 export const CP087_KAPPA = 15.205157489798296;
 export function scoreExperiment(profile: SearchExperimentProfile,
   signal: { wordRank: number | null; vecRank: number | null; rawBm25: number | null; cosine: number | null; coverage: number | null },
-  preference: { typeBoost: number; negativeFeedbackCount: number; effectiveConfidence: number; statusMultiplier: number },
+  preference: { typeBoost: number; effectiveConfidence: number; statusMultiplier: number },
 ): ExperimentScore {
-  const { typeBoost, negativeFeedbackCount, effectiveConfidence, statusMultiplier } = preference;
-  const damped = (value: number) => negativeFeedbackCount > 0 ? applyNegativeDampening(value, negativeFeedbackCount) : value;
-  const product = damped(typeBoost) * effectiveConfidence * statusMultiplier;
+  // CP-stm-090 B-N2: no negative-feedback damping. Multiplication order is unchanged, so an
+  // entry that was never damped scores bit-identically.
+  const { typeBoost, effectiveConfidence, statusMultiplier } = preference;
+  const product = typeBoost * effectiveConfidence * statusMultiplier;
   if (profile.ordering === 'rrf') {
     const word = signal.wordRank === null ? 0 : 1 / (K_FTS + signal.wordRank), meaning = signal.vecRank === null ? 0 : 1 / (K_VECTOR + signal.vecRank);
     const match = word + meaning;
     return { word_credit: word, meaning_credit: meaning, match_score: match, preference_product: product,
-      final: damped(match * typeBoost) * effectiveConfidence * statusMultiplier };
+      final: match * typeBoost * effectiveConfidence * statusMultiplier };
   }
   const s = signal.cosine === null || !Number.isFinite(signal.cosine) ? 0 : Math.min(1, Math.max(0, (signal.cosine - 0.4) / 0.4));
   const b = signal.rawBm25 === null || !Number.isFinite(signal.rawBm25) || signal.rawBm25 >= 0 ? 0 : -signal.rawBm25;

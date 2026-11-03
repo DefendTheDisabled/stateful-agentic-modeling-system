@@ -1,0 +1,451 @@
+/**
+ * CP-stm-114: in-process OWL corpus, derived from frozen R2b. Scoring is unchanged.
+ * Author: Partner-Opus 2026-10-29T05:10-05:00
+ * Edited by: Partner-Opus 2026-11-01T23:45-06:00 — memory: typed-array rows/postings/frequencies, resident estimate calibrated on five workloads (factor 1.6), remote idle release.
+ *
+ * Each database/project holds header text, one typed array per row model (search-owl-model.ts), a
+ * compressed term index (CSR postings by term ID, folded from the rows) and population document
+ * frequencies by term ID. No raw body or piece string is retained. Structure only: every model,
+ * presence array and frequency equals what the earlier Set/Map structures gave.
+ * Project names are resolved by the caller per call. Revalidation compares actual raw
+ * content SHA, version and all header fields; it does not presume version fixes content.
+ *
+ * The frozen trust token remains data_version | own TEMP-trigger counter | main/TEMP
+ * schema versions, with the existing reserved-helper guards. An unowned/missing helper
+ * makes the connection tokenless. A new handle or changed token revalidates the rows.
+ * Replay, caller transactions and TEMP state_entries shadows bypass retained models.
+ * Production phase 1 may prepare models; the legacy adapter phase 1 remains unchanged.
+ *
+ * finish() applies 96 MiB/project and 256 MiB/aggregate budgets to an estimate of resident
+ * memory (typed-array bytes plus per-object and per-string costs calibrated against measured
+ * working set; see fileBytes), evicting least-recently-used projects. In-flight query memory still
+ * scales with its population; these are retention budgets, not a transient heap cap. A project
+ * reached only remotely (a cross-project lease) is released after OWL_CORPUS_REMOTE_IDLE_MS idle.
+ * TEMP objects are connection-local; this module creates no persistent table or migration.
+ */
+import type { Database } from 'bun:sqlite';
+import { createHash } from 'node:crypto';
+import type { Idf } from './search-coverage.js';
+import type { OwlEntryModel, OwlEntryText, OwlPresence } from './search-owl.js';
+import { compactOwlModel, OwlTermPool, type OwlCompactModel } from './search-owl-model.js';
+import type { StateVectorRead } from '../embedding/state-vectors.js';
+
+export type OwlCorpusMode = 'token' | 'validate' | 'off' | 'stale-control';
+/**
+ * Test seam. 'token' (default): trust an unchanged connection token; 'validate': always read and compare; 'off': the uncached 94b39ce3 path;
+ * 'stale-control': NEGATIVE CONTROL ONLY - once a file has state, trust every cached row and the cached population whatever changed
+ * (the freshness tests show it gives a different page after each write, so their equality checks can see staleness).
+ */
+export const OWL_CORPUS = {
+  mode: 'token' as OwlCorpusMode,
+  /** Test seam: presence strategy ('auto' chooses per call; both strategies give identical arrays). */
+  presence: 'auto' as 'auto' | 'postings' | 'rows',
+  stats: { trusted: 0, validated: 0, headRows: 0, contentRows: 0, dfBuilds: 0, dfDeltas: 0, tokenless: 0, narrowMismatch: 0, presenceRows: 0, bodyHashes: 0, witnessed: 0,
+    folds: 0, probedRows: 0, remoteReleased: 0 },
+};
+export function owlCorpusReset(): void {
+  FILES.clear();
+  if (sweepTimer) { clearTimeout(sweepTimer); sweepTimer = null; }
+  for (const k of Object.keys(OWL_CORPUS.stats) as (keyof typeof OWL_CORPUS.stats)[]) OWL_CORPUS.stats[k] = 0;
+}
+
+/** A cached row as a call sees it (content empty; slot: its place in the file's term index). */
+export interface OwlCorpusRow { readonly id: number; readonly text: OwlEntryText; readonly model: OwlCompactModel; readonly slot: number; readonly contentSha256: string; readonly version: number }
+/** The narrow columns a call already holds for its rows (B2_NARROW_COLUMNS). */
+export interface OwlNarrowRow { id: number; entry_id: string; subject_id: string | null; section: string | null; tags: string | null; triggers: string | null }
+/** A cached row: its header text (content left empty: every consumer of raw content reads it fresh, as 94b39ce3 did), its window model, the project name the model was built under, and the epoch that last confirmed it. */
+interface RowState { readonly id: number; readonly version: number; readonly contentSha256: string; readonly bytes: number; readonly project: string; readonly text: OwlEntryText; readonly model: OwlCompactModel; stamp: number; slot: number }
+/** Population frequencies by term ID (0: absent); the array may be longer than the pool. */
+interface PopState { ids: number[]; states: RowState[]; df: Int32Array; stamp: number }
+/**
+ * Term index over the file's row states (for owlScoreCall's presence), folded from the rows' arrays: for term ID t, postings
+ * off[t]..off[t+1]-1 give the slots of the row states whose whole holds t (slot[]) and owlOccurrence's mask (occ[]). Slots
+ * [0, csr) are the folded rows; a row state built after the fold takes the next slot and is probed directly until the next
+ * fold. A replaced row state's slot goes dead (never mapped again); a fold drops dead slots.
+ */
+interface TermIndex { off: Int32Array; slot: Int32Array; occ: Int32Array; csr: number; slots: number; dead: number; map: Int32Array; mark: Int32Array; gen: number }
+/** home: reached at least once through a home (non-lease) call; used: last use (Date.now()), for remote idle release. */
+interface FileState { rows: Map<number, RowState>; pop: PopState | null; epoch: number; idx: TermIndex; pool: OwlTermPool; bytes: number; home: boolean; used: number }
+const FILES = new Map<string, FileState>();
+/** Retained cache budgets, applied to the resident estimate; in-flight query working memory is reported separately. */
+export const OWL_CORPUS_BYTES_PER_PROJECT = 96 * 1024 * 1024;
+export const OWL_CORPUS_BYTES_TOTAL = 256 * 1024 * 1024;
+let projectBudget = OWL_CORPUS_BYTES_PER_PROJECT, totalBudget = OWL_CORPUS_BYTES_TOTAL;
+/** Private test seam: exercise eviction without allocating hundreds of megabytes. */
+export function __testOnlyOwlCorpusBudgets(project = OWL_CORPUS_BYTES_PER_PROJECT, total = OWL_CORPUS_BYTES_TOTAL): void {
+  if (!Number.isSafeInteger(project) || project < 1 || !Number.isSafeInteger(total) || total < 1) throw new Error('CP114_INVALID_CACHE_BUDGET');
+  projectBudget = project; totalBudget = total;
+}
+/**
+ * A project reached only through cross-project leases is released after this long unused. Remote searches come in bursts
+ * within one piece of work; ten minutes keeps a burst warm (a remote rebuild costs a cold first call) without holding other
+ * projects' corpora for the rest of a long-lived window. The home project is not released on idle.
+ */
+export const OWL_CORPUS_REMOTE_IDLE_MS = 10 * 60 * 1000;
+let remoteIdleMs = OWL_CORPUS_REMOTE_IDLE_MS;
+let sweepTimer: ReturnType<typeof setTimeout> | null = null;
+/** Private test seam: a short remote idle interval. */
+export function __testOnlyOwlCorpusRemoteIdle(ms = OWL_CORPUS_REMOTE_IDLE_MS): void {
+  if (!Number.isSafeInteger(ms) || ms < 1) throw new Error('CP114_INVALID_IDLE');
+  remoteIdleMs = ms;
+  if (sweepTimer) { clearTimeout(sweepTimer); sweepTimer = null; }
+  armSweep();
+}
+/** Release remote-only projects unused for the idle interval; returns how many were released. */
+export function owlCorpusSweep(now = Date.now()): number {
+  let released = 0;
+  for (const [key, file] of FILES) if (!file.home && now - file.used >= remoteIdleMs) { FILES.delete(key); released++; }
+  OWL_CORPUS.stats.remoteReleased += released;
+  return released;
+}
+function armSweep(): void {
+  if (sweepTimer) return;
+  let due = Infinity;
+  for (const file of FILES.values()) if (!file.home) due = Math.min(due, file.used + remoteIdleMs);
+  if (due === Infinity) return;
+  sweepTimer = setTimeout(() => { sweepTimer = null; owlCorpusSweep(); armSweep(); }, Math.max(0, due - Date.now()) + 25);
+  (sweepTimer as { unref?: () => void }).unref?.(); // never keeps a process alive
+}
+/** Epochs are process-wide and only increase, so no connection's remembered epoch can equal a later file state's by accident (a reset included). */
+let EPOCH = 0;
+const CONNS = new WeakMap<Database, { token: string; epoch: number; key: string }>();
+const ENSURED = new WeakMap<Database, boolean>();
+
+const GEN = 'sams_owl114_gen', TRIGGERS = ['sams_owl114_ins', 'sams_owl114_upd', 'sams_owl114_del'] as const;
+const GUARDS = ['sams_owl114_gen_ins', 'sams_owl114_gen_upd', 'sams_owl114_gen_del'] as const;
+/**
+ * Before the call's read snapshot: create this connection's TEMP counter, its watch triggers and its guards, once (token mode
+ * only). Reserved objects already present on a connection this module has not set up were not created by it (contract (b)):
+ * that connection is never trusted. A connection whose objects later go missing stays untrusted (validated every call).
+ */
+export function owlCorpusEnsure(db: Database): void {
+  if (OWL_CORPUS.mode !== 'token' || ENSURED.has(db)) return;
+  try {
+    const found = db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM temp.sqlite_master WHERE name LIKE 'sams\\_owl114\\_%' ESCAPE '\\'").get()!.n;
+    if (found > 0) { ENSURED.set(db, false); return; }
+    db.exec(`CREATE TEMP TABLE ${GEN} (g INTEGER NOT NULL);
+      INSERT INTO ${GEN} (g) VALUES (0);
+      CREATE TEMP TRIGGER ${GUARDS[0]} BEFORE INSERT ON ${GEN} BEGIN SELECT RAISE(ABORT, 'reserved: ${GEN}'); END;
+      CREATE TEMP TRIGGER ${GUARDS[1]} BEFORE UPDATE ON ${GEN} WHEN NEW.g IS NOT OLD.g + 1 BEGIN SELECT RAISE(ABORT, 'reserved: ${GEN}'); END;
+      CREATE TEMP TRIGGER ${GUARDS[2]} BEFORE DELETE ON ${GEN} BEGIN SELECT RAISE(ABORT, 'reserved: ${GEN}'); END;
+      CREATE TEMP TRIGGER ${TRIGGERS[0]} AFTER INSERT ON main.state_entries BEGIN UPDATE ${GEN} SET g = g + 1; END;
+      CREATE TEMP TRIGGER ${TRIGGERS[1]} AFTER UPDATE ON main.state_entries BEGIN UPDATE ${GEN} SET g = g + 1; END;
+      CREATE TEMP TRIGGER ${TRIGGERS[2]} AFTER DELETE ON main.state_entries BEGIN UPDATE ${GEN} SET g = g + 1; END;`);
+    ENSURED.set(db, true);
+  } catch { ENSURED.set(db, false); }
+}
+function readToken(db: Database): string | null {
+  if (OWL_CORPUS.mode !== 'token' || ENSURED.get(db) !== true) return null;
+  try {
+    const present = (db.query<{ n: number }, []>(
+      `SELECT COUNT(*) AS n FROM temp.sqlite_master WHERE type = 'trigger' AND ((tbl_name = 'state_entries' AND name IN ('${TRIGGERS.join("', '")}'))
+        OR (tbl_name = '${GEN}' AND name IN ('${GUARDS.join("', '")}')))`).get())?.n;
+    const gen = db.query<{ g: number }, []>(`SELECT g FROM temp.${GEN}`).get();
+    if (present !== TRIGGERS.length + GUARDS.length || !gen) { ENSURED.set(db, false); return null; }
+    const dv = db.query<{ data_version: number }, []>('PRAGMA data_version').get()!.data_version;
+    const sv = db.query<{ schema_version: number }, []>('PRAGMA schema_version').get()!.schema_version;
+    // Re-audit R2: the TEMP schema's own version moves on any TEMP DDL, so a helper trigger dropped and recreated between calls
+    // (with writes it never saw in between) cannot reproduce the remembered token; current presence alone does not prove coverage.
+    const tv = db.query<{ schema_version: number }, []>('PRAGMA temp.schema_version').get()!.schema_version;
+    return `${dv}|${gen.g}|${sv}|${tv}`;
+  } catch { ENSURED.set(db, false); return null; }
+}
+
+/** The same freshness evidence serves every ranker's page memo, independently of window scoring. */
+export function owlPageMemoToken(db: Database): string | null { return owlCorpusUsable(db) ? readToken(db) : null; }
+
+export function owlCorpusMemory(): { projects: number; estimatedBytes: number } {
+  let estimatedBytes = 0;
+  for (const file of FILES.values()) estimatedBytes += fileBytes(file);
+  return { projects: FILES.size, estimatedBytes };
+}
+/**
+ * Resident-memory estimate (memory F3). Typed arrays (row term data, the term pool, the postings index, frequencies) count
+ * their byteLength. Rows add per-item costs: EST.row per row (its state, text, model, views, SHA string and map entry),
+ * EST.piece per piece (view and span), EST.char per header character. The total takes a resident factor (allocator and page
+ * slack). Calibrated against the working set released when corpora are dropped, on five workloads at 60f8c2d1 (ordinary day x2,
+ * 3,000-call run, C9-like, all-rows build): 1.4 read 4-22% low on all five, so 1.6 centres them within about +/-10%
+ * (Artifacts_Agents/evidence/cp114/memory/, F3 calibration).
+ */
+const EST = { row: 1130, piece: 130, char: 1, resident: 1.6 };
+function rowBytes(model: OwlCompactModel, headerChars: number): number {
+  return model.data.byteLength + EST.row + EST.piece * model.pieces.length + EST.char * headerChars;
+}
+function fileBytes(file: FileState): number {
+  const ix = file.idx;
+  const raw = file.bytes + file.pool.bytes
+    + ix.off.byteLength + ix.slot.byteLength + ix.occ.byteLength + ix.map.byteLength + ix.mark.byteLength
+    + (file.pop ? file.pop.df.byteLength + file.pop.ids.length * 16 : 0);
+  return Math.round(raw * EST.resident);
+}
+function trimFiles(): void {
+  let total = 0;
+  for (const [key, file] of FILES) {
+    if (fileBytes(file) > projectBudget) FILES.delete(key);
+    else total += fileBytes(file);
+  }
+  for (const [key, file] of FILES) {
+    if (total <= totalBudget) break;
+    FILES.delete(key); total -= fileBytes(file);
+  }
+}
+
+/**
+ * Whether this call may use the cache at all, read inside its snapshot (audit M2): a TEMP table or view named state_entries would
+ * shadow the main table for the call's unqualified reads, while the token watches main.state_entries; such a call takes the
+ * uncached path. (Calls inside a caller's open transaction are excluded by the caller before the snapshot: audit M1.)
+ */
+export function owlCorpusUsable(db: Database): boolean {
+  if (OWL_CORPUS.mode === 'off') return false;
+  // Re-audit R1: SQLite resolves identifiers case-insensitively, so STATE_ENTRIES or State_Entries shadows as well
+  try { return db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM temp.sqlite_master WHERE name = 'state_entries' COLLATE NOCASE AND type IN ('table', 'view')").get()!.n === 0; }
+  catch { return false; }
+}
+
+const sameNarrow = (st: RowState, r: OwlNarrowRow) => st.text.entry_id === r.entry_id && st.text.subject === r.subject_id
+  && st.text.section === r.section && st.text.tags === r.tags && st.text.triggers === r.triggers;
+type Header = { id: number; version: number; title: string | null; compact_summary: string | null };
+type Head = Header & { content: string };
+type FullHead = Head & OwlNarrowRow;
+
+/** One OWL call's view of the cache, opened inside its read snapshot after the first table read. */
+export class OwlCorpusCall {
+  private readonly file: FileState;
+  private readonly epoch: number;
+  readonly trusted: boolean;
+  /**
+   * CP-stm-114 I1: this connection's token as read inside the call's snapshot (null: none). The search page phase's memo
+   * (search-page-memo.ts) borrows it as its only freshness evidence; no token, no memo.
+   */
+  readonly token: string | null;
+  private readonly stale = OWL_CORPUS.mode === 'stale-control';
+  /** retention 'remote': reached through a cross-project lease (released after OWL_CORPUS_REMOTE_IDLE_MS unused, unless ever 'home'). */
+  constructor(private readonly db: Database, key: string, private readonly project: string, private readonly modelOf: (text: OwlEntryText, version: number) => OwlEntryModel,
+    projectIdentity = project, retention: 'home' | 'remote' = 'home') {
+    key = JSON.stringify([key, projectIdentity, project]);
+    trimFiles();
+    let file = FILES.get(key);
+    if (!file) file = { rows: new Map(), pop: null, epoch: 0, idx: newIndex(), pool: new OwlTermPool(), bytes: 0, home: false, used: 0 };
+    FILES.delete(key); FILES.set(key, file); // least-recently-used projects leave first
+    if (retention === 'home') file.home = true;
+    file.used = Date.now();
+    armSweep();
+    this.file = file;
+    const token = readToken(db), conn = CONNS.get(db);
+    this.token = token;
+    this.trusted = this.stale ? file.epoch > 0 : token !== null && !!conn && conn.key === key && conn.token === token && conn.epoch === file.epoch;
+    if (!this.trusted) {
+      file.epoch = ++EPOCH;
+      if (token !== null) CONNS.set(db, { token, epoch: file.epoch, key }); else { CONNS.delete(db); OWL_CORPUS.stats.tokenless++; }
+      OWL_CORPUS.stats.validated++;
+    } else OWL_CORPUS.stats.trusted++;
+    this.epoch = file.epoch;
+  }
+
+  /** Texts (content empty) and models for the call's rows (aligned with `rows`); header fields are the rows' own (non-replay: applied = stored). */
+  rows(rows: readonly OwlNarrowRow[], witnesses?: StateVectorRead): OwlCorpusRow[] {
+    const out = new Array<RowState>(rows.length);
+    let need: number[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i]!, st = this.file.rows.get(r.id);
+      if (st && (this.stale || st.stamp === this.epoch)) { if (this.stale || (sameNarrow(st, r) && st.project === this.project)) { out[i] = st; continue; } OWL_CORPUS.stats.narrowMismatch++; }
+      need.push(i);
+    }
+    // A reopened connection cannot borrow another handle's token. Its snapshot-validated per-row accessor
+    // SHA can, however, certify unchanged content while these headers are still read live. Tokenless/helper-
+    // excluded calls keep the original raw path; a refusal is not a witness or a page-memo token.
+    if (need.length && this.token !== null && witnesses?.ok) {
+      const heads = new Map<number, Header>();
+      for (const h of this.db.query<Header, [string]>('SELECT id, version, title, compact_summary FROM state_entries WHERE id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))')
+        .all(JSON.stringify(need.map(i => rows[i]!.id)))) heads.set(h.id, h);
+      OWL_CORPUS.stats.headRows += need.length;
+      const raw: number[] = [];
+      for (const i of need) {
+        const r = rows[i]!, h = heads.get(r.id), st = this.file.rows.get(r.id);
+        if (!h) throw new Error(`CP114 OWL: row ${r.id} unreadable`);
+        const witness = witnesses.get(r.id)?.contentSha256;
+        if (st && witness && /^[a-f0-9]{64}$/.test(witness) && st.contentSha256 === witness && st.version === h.version
+          && st.text.title === h.title && st.text.summary === h.compact_summary && sameNarrow(st, r) && st.project === this.project) {
+          st.stamp = this.epoch; out[i] = st; OWL_CORPUS.stats.witnessed++;
+        } else raw.push(i);
+      }
+      need = raw;
+    }
+    if (need.length) {
+      const heads = new Map<number, Head>();
+      for (const h of this.db.query<Head, [string]>('SELECT id, version, title, compact_summary, content FROM state_entries WHERE id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))')
+        .all(JSON.stringify(need.map(i => rows[i]!.id)))) heads.set(h.id, h);
+      OWL_CORPUS.stats.headRows += need.length;
+      const rebuild: { i: number; h: FullHead }[] = [];
+      for (const i of need) {
+        const r = rows[i]!, h = heads.get(r.id);
+        if (!h) throw new Error(`CP114 OWL: row ${r.id} unreadable`);
+        const st = this.file.rows.get(r.id);
+        if (st && st.version === h.version && st.contentSha256 === sha(h.content) && st.text.title === h.title && st.text.summary === h.compact_summary && sameNarrow(st, r) && st.project === this.project) { st.stamp = this.epoch; out[i] = st; }
+        else rebuild.push({ i, h: { ...h, entry_id: r.entry_id, subject_id: r.subject_id, section: r.section, tags: r.tags, triggers: r.triggers } });
+      }
+      const built = this.build(rebuild.map(x => x.h));
+      rebuild.forEach((x, k) => { out[x.i] = built[k]!; });
+    }
+    return out;
+  }
+
+  /**
+   * owlScoreCall's presence for rows returned by rows() in this call: each row's present query terms (ascending term index) with
+   * owlOccurrence masks. Two strategies give the same arrays (the index stores owlOccurrence for every token of a row's whole):
+   * walking the query terms' postings, or probing each row's whole for each term. 'auto' takes the rows strategy when its probes
+   * (weighted 8x a posting step) are fewer than the postings, so the work is bounded by the call's rows, not the cached population
+   * (re-audit S2). Marking the rows is per row (a call stamp), not a sweep of every slot. `strategy` is a test seam.
+   */
+  presence(rows: readonly OwlCorpusRow[], terms: readonly string[], strategy: 'auto' | 'postings' | 'rows' = OWL_CORPUS.presence): OwlPresence {
+    const file = this.file;
+    let ix = file.idx;
+    // Fold when many rows wait outside the postings, or dead slots outnumber live ones (the earlier rebuild rule).
+    if (ix.slots - ix.csr > Math.max(256, ix.csr >> 3) || ix.dead > Math.max(2000, ix.slots - ix.dead)) { ix = foldIndex(file, ix); file.idx = ix; }
+    const n = rows.length, nT = terms.length, start = new Int32Array(n + 1), ids = new Int32Array(nT), off = ix.off, folded = off.length - 1;
+    let total = 0;
+    for (let j = 0; j < nT; j++) {
+      const id = file.pool.id(terms[j]!);
+      ids[j] = id === undefined ? -1 : id;
+      if (id !== undefined && id < folded) total += off[id + 1]! - off[id]!;
+    }
+    if (strategy === 'rows' || (strategy === 'auto' && 8 * n * nT < total)) {
+      OWL_CORPUS.stats.presenceRows++;
+      const tj: number[] = [], oc: number[] = [];
+      for (let i = 0; i < n; i++) {
+        const m = rows[i]!.model;
+        for (let j = 0; j < nT; j++) { const id = ids[j]!; if (id < 0) continue; const k = m.find(id); if (k >= 0) { tj.push(j); oc.push(m.data[m.width + k]!); } }
+        start[i + 1] = tj.length;
+      }
+      return { start, term: Int32Array.from(tj), occ: Int32Array.from(oc) };
+    }
+    if (ix.map.length < ix.slots) { const cap = Math.max(ix.slots, 2 * ix.map.length, 1024); ix.map = new Int32Array(cap); ix.mark = new Int32Array(cap); ix.gen = 0; }
+    if (++ix.gen > 0x3fffffff) { ix.mark.fill(0); ix.gen = 1; }
+    const g = ix.gen, map = ix.map, mark = ix.mark, slot = ix.slot, po = ix.occ, csr = ix.csr;
+    // Rows outside the postings (built since the fold, or - defensively - not the file's current state) are probed directly.
+    let probed: number[] | null = null;
+    for (let i = 0; i < n; i++) {
+      const r = rows[i]!, s = r.slot;
+      if (s < csr && file.rows.get(r.id) === r) { mark[s] = g; map[s] = i; } else (probed ??= []).push(i);
+    }
+    for (let j = 0; j < nT; j++) {
+      const id = ids[j]!; if (id < 0 || id >= folded) continue;
+      for (let e = off[id]!, end = off[id + 1]!; e < end; e++) { const s = slot[e]!; if (mark[s] === g) start[map[s]! + 1]!++; }
+    }
+    if (probed) OWL_CORPUS.stats.probedRows += probed.length;
+    if (probed) for (const i of probed) { const m = rows[i]!.model; let c = 0; for (let j = 0; j < nT; j++) if (ids[j]! >= 0 && m.find(ids[j]!) >= 0) c++; start[i + 1] = c; }
+    for (let i = 0; i < n; i++) start[i + 1]! += start[i]!;
+    const term = new Int32Array(start[n]!), occ = new Int32Array(start[n]!), pos = start.slice(0, n);
+    for (let j = 0; j < nT; j++) {
+      const id = ids[j]!; if (id < 0 || id >= folded) continue;
+      for (let e = off[id]!, end = off[id + 1]!; e < end; e++) { const s = slot[e]!; if (mark[s] === g) { const q = pos[map[s]!]!++; term[q] = j; occ[q] = po[e]!; } }
+    }
+    if (probed) for (const i of probed) {
+      const m = rows[i]!.model; let q = pos[i]!;
+      for (let j = 0; j < nT; j++) { const id = ids[j]!; if (id < 0) continue; const k = m.find(id); if (k >= 0) { term[q] = j; occ[q] = m.data[m.width + k]!; q++; } }
+    }
+    return { start, term, occ };
+  }
+
+  /** IDF over the population P (its ids from the call's population query), as owlIdf over P's models, from the cached frequencies. */
+  idf(terms: readonly string[], popIds: readonly number[]): Idf {
+    let pop = this.file.pop;
+    if (!(pop && (this.stale || (pop.stamp === this.epoch && sameIds(pop.ids, popIds))))) pop = this.refreshPop(popIds);
+    const df = new Map<string, number>(), counts = pop.df, pool = this.file.pool;
+    for (const t of terms) { const id = pool.id(t), n = id === undefined || id >= counts.length ? 0 : counts[id]!; if (n > 0 && !df.has(t)) df.set(t, n); }
+    return { n: popIds.length, df };
+  }
+
+  private refreshPop(popIds: readonly number[]): PopState {
+    const states = new Array<RowState>(popIds.length), need: number[] = [];
+    for (let k = 0; k < popIds.length; k++) {
+      const st = this.file.rows.get(popIds[k]!);
+      if (st && st.stamp === this.epoch && st.project === this.project) states[k] = st; else need.push(k);
+    }
+    if (need.length) {
+      const heads = new Map<number, FullHead>();
+      for (const h of this.db.query<FullHead, [string]>(`SELECT id, entry_id, version, title, compact_summary, subject_id, section, tags, triggers, content FROM state_entries
+          WHERE id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))`).all(JSON.stringify(need.map(k => popIds[k]!)))) heads.set(h.id, h);
+      OWL_CORPUS.stats.headRows += need.length;
+      const rebuild: { k: number; h: FullHead }[] = [];
+      for (const k of need) {
+        const id = popIds[k]!, h = heads.get(id);
+        if (!h) throw new Error(`CP114 OWL: population row ${id} unreadable`);
+        const st = this.file.rows.get(id);
+        if (st && st.version === h.version && st.contentSha256 === sha(h.content) && st.text.title === h.title && st.text.summary === h.compact_summary && sameNarrow(st, h) && st.project === this.project) { st.stamp = this.epoch; states[k] = st; }
+        else rebuild.push({ k, h });
+      }
+      const built = this.build(rebuild.map(x => x.h));
+      rebuild.forEach((x, j) => { states[x.k] = built[j]!; });
+    }
+    const old = this.file.pop, nT = this.file.pool.size;
+    const add = (df: Int32Array, st: RowState, by: number) => { const d = st.model.data; for (let i = 0, w = st.model.width; i < w; i++) df[d[i]!]! += by; };
+    let df: Int32Array;
+    if (!old) {
+      df = new Int32Array(nT);
+      for (const st of states) add(df, st, 1);
+      OWL_CORPUS.stats.dfBuilds++;
+    } else {
+      // updated in place (the old state is replaced below); grown, with slack, when the pool has outgrown it
+      df = old.df.length >= nT ? old.df : (() => { const g = new Int32Array(Math.max(nT, Math.ceil(old.df.length * 1.25) + 1024)); g.set(old.df); return g; })();
+      const was = new Map<number, RowState>(), now = new Map<number, RowState>();
+      old.ids.forEach((id, k) => was.set(id, old.states[k]!));
+      popIds.forEach((id, k) => now.set(id, states[k]!));
+      for (const [id, st] of was) { const n = now.get(id); if (n !== st) add(df, st, -1); }
+      for (const [id, st] of now) { const w = was.get(id); if (w !== st) add(df, st, 1); }
+      OWL_CORPUS.stats.dfDeltas++;
+    }
+    const pop: PopState = { ids: [...popIds], states, df, stamp: this.epoch };
+    this.file.pop = pop;
+    return pop;
+  }
+
+  private build(heads: readonly FullHead[]): RowState[] {
+    if (!heads.length) return [];
+    OWL_CORPUS.stats.contentRows += heads.length;
+    return heads.map(h => {
+      const text: OwlEntryText = { entry_id: h.entry_id, title: h.title, summary: h.compact_summary, subject: h.subject_id, section: h.section, tags: h.tags,
+        triggers: h.triggers, content: h.content ?? '' };
+      const model = compactOwlModel(this.modelOf(text, h.version), this.file.pool);
+      const bytes = rowBytes(model, [text.entry_id, text.title, text.summary, text.subject, text.section, text.tags, text.triggers].reduce((n, s) => n + (s?.length ?? 0), 0));
+      const st: RowState = { id: h.id, version: h.version, contentSha256: sha(text.content), bytes, project: this.project, text: { ...text, content: '' }, model, stamp: this.epoch, slot: -1 };
+      const old = this.file.rows.get(h.id);
+      if (old) { this.file.idx.dead++; this.file.bytes -= old.bytes; }
+      this.file.bytes += bytes;
+      indexRow(this.file.idx, st);
+      this.file.rows.set(h.id, st);
+      return st;
+    });
+  }
+  /** Call after scoring. Eviction never invalidates objects held by this synchronous call. */
+  finish(): void { trimFiles(); this.file.used = Date.now(); armSweep(); }
+}
+
+const sha = (content: string): string => { OWL_CORPUS.stats.bodyHashes++; return createHash('sha256').update(content, 'utf8').digest('hex'); };
+function newIndex(): TermIndex {
+  return { off: new Int32Array(1), slot: new Int32Array(0), occ: new Int32Array(0), csr: 0, slots: 0, dead: 0, map: new Int32Array(0), mark: new Int32Array(0), gen: 0 };
+}
+/** A row state built after the last fold: the next slot, probed directly until the next fold. */
+function indexRow(idx: TermIndex, st: RowState): void { st.slot = idx.slots++; }
+/** Postings for every current row state, from the rows' arrays (sorted whole IDs and their stored masks), exact-sized. */
+function foldIndex(file: FileState, old: TermIndex): TermIndex {
+  OWL_CORPUS.stats.folds++;
+  const nT = file.pool.size, off = new Int32Array(nT + 1);
+  for (const st of file.rows.values()) { const d = st.model.data; for (let i = 0, w = st.model.width; i < w; i++) off[d[i]! + 1]!++; }
+  for (let t = 0; t < nT; t++) off[t + 1]! += off[t]!;
+  const slot = new Int32Array(off[nT]!), occ = new Int32Array(off[nT]!), pos = off.slice(0, nT);
+  let s = 0;
+  for (const st of file.rows.values()) {
+    const d = st.model.data, w = st.model.width;
+    st.slot = s;
+    for (let i = 0; i < w; i++) { const q = pos[d[i]!]!++; slot[q] = s; occ[q] = d[w + i]!; }
+    s++;
+  }
+  return { off, slot, occ, csr: s, slots: s, dead: 0, map: old.map, mark: old.mark, gen: old.gen };
+}
+
+function sameIds(a: readonly number[], b: readonly number[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}

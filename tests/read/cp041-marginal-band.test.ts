@@ -7,9 +7,8 @@
  *   - Marginal ratings do NOT update avg_session_gap
  *   - Marginal ratings do NOT update avg_useful_spacing_days
  *   - Marginal ratings do NOT create co-activation pairs
- *   - Marginal ratings still increment access_utility_sum
- *   - Moderate ratings (≥0.4) DO update all timing/spacing fields
- *   - Moderate ratings DO create co-activation pairs
+ *   - CP-stm-090 B-L1: no rating writes access_utility_sum or any timing/spacing field
+ *   - Moderate ratings (≥0.4) DO create co-activation pairs
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
@@ -143,16 +142,16 @@ describe('Marginal ratings do NOT refresh RS timing', () => {
     expect(after.avg_useful_spacing_days).toBe(before.avg_useful_spacing_days);
   });
 
-  test('marginal (0.2) STILL increments access_utility_sum', () => {
+  test('marginal (0.2) leaves access_utility_sum unchanged (CP-stm-090 B-L1)', () => {
+    const before = db.query<{ s: number }, [string]>('SELECT access_utility_sum AS s FROM state_entries WHERE entry_id = ?').get('test-entry-001')!.s;
     const result = rateRetrieval(db, {
       entry_id: 'test-entry-001',
       useful_score: 0.2,
       retrieval_mode: 'search',
     }, mockSession);
 
-    expect(result.access_utility_sum_after).toBeCloseTo(
-      result.access_utility_sum_before + 0.2, 4
-    );
+    expect(result.rating_zone).toBe('marginal_utility');
+    expect(db.query<{ s: number }, [string]>('SELECT access_utility_sum AS s FROM state_entries WHERE entry_id = ?').get('test-entry-001')!.s).toBe(before);
   });
 
   test('marginal (0.39) — just below threshold — does NOT refresh timing', () => {
@@ -236,147 +235,40 @@ describe('Marginal ratings do NOT create co-activation pairs', () => {
   });
 });
 
-// ─── Moderate ratings (≥0.4) DO refresh timing ────────────────
+// ─── CP-stm-090 B-L1: ratings of 0.4 or more no longer write RS timing; co-activation remains ───
 
-describe('Moderate ratings (≥0.4) DO refresh RS timing', () => {
-  test('moderate (0.5) DOES update last_useful_accessed_at', () => {
-    const before = db.query<{ last_useful_accessed_at: string | null }, [string]>(
-      'SELECT last_useful_accessed_at FROM state_entries WHERE entry_id = ?'
-    ).get('test-entry-001')!;
+describe('Ratings of 0.4 or more write no RS timing or spacing (CP-stm-090), and still pair co-activation', () => {
+  const TIMING = 'last_useful_accessed_at, last_useful_accessed_session_index, avg_session_gap, avg_useful_spacing_days, access_utility_sum, access_count, last_accessed_at';
+  const timing = (entryId: string) => db.query<Record<string, unknown>, [string]>(`SELECT ${TIMING} FROM state_entries WHERE entry_id = ?`).get(entryId)!;
 
-    rateRetrieval(db, {
-      entry_id: 'test-entry-001',
-      useful_score: 0.5,
-      retrieval_mode: 'search',
-    }, mockSession);
+  for (const score of [0.4, 0.5, 0.8]) {
+    test(`a ${score} rating leaves every timing and spacing column unchanged`, () => {
+      const before = timing('test-entry-001');
+      const result = rateRetrieval(db, { entry_id: 'test-entry-001', useful_score: score, retrieval_mode: 'search' }, mockSession);
+      expect(result.rating_zone).toBe(score >= 0.7 ? 'high_utility' : 'moderate_utility');
+      expect(timing('test-entry-001')).toEqual(before);
+    });
+  }
 
-    const after = db.query<{ last_useful_accessed_at: string | null }, [string]>(
-      'SELECT last_useful_accessed_at FROM state_entries WHERE entry_id = ?'
-    ).get('test-entry-001')!;
-
-    // Should be updated (different from before)
-    expect(after.last_useful_accessed_at).not.toBe(before.last_useful_accessed_at);
-  });
-
-  test('moderate (0.5) DOES update last_useful_accessed_session_index', () => {
-    rateRetrieval(db, {
-      entry_id: 'test-entry-001',
-      useful_score: 0.5,
-      retrieval_mode: 'search',
-    }, mockSession);
-
-    const after = db.query<{ last_useful_accessed_session_index: number | null }, [string]>(
-      'SELECT last_useful_accessed_session_index FROM state_entries WHERE entry_id = ?'
-    ).get('test-entry-001')!;
-
-    // Should be updated to mockSession.session_index = 30
-    expect(after.last_useful_accessed_session_index).toBe(30);
-  });
-
-  test('moderate (0.5) DOES update avg_session_gap', () => {
-    const before = db.query<{ avg_session_gap: number | null }, [string]>(
-      'SELECT avg_session_gap FROM state_entries WHERE entry_id = ?'
-    ).get('test-entry-001')!;
-
-    rateRetrieval(db, {
-      entry_id: 'test-entry-001',
-      useful_score: 0.5,
-      retrieval_mode: 'search',
-    }, mockSession);
-
-    const after = db.query<{ avg_session_gap: number | null }, [string]>(
-      'SELECT avg_session_gap FROM state_entries WHERE entry_id = ?'
-    ).get('test-entry-001')!;
-
-    // test-entry-001 has last_useful_accessed_session_index = 24, session_index = 30
-    // gap = 6, rolling average should change
-    expect(after.avg_session_gap).not.toBe(before.avg_session_gap);
-  });
-
-  test('exactly at threshold (0.4) DOES refresh timing', () => {
-    const before = db.query<{
-      last_useful_accessed_at: string | null;
-      last_useful_accessed_session_index: number | null;
-    }, [string]>(
-      'SELECT last_useful_accessed_at, last_useful_accessed_session_index FROM state_entries WHERE entry_id = ?'
-    ).get('test-entry-001')!;
-
-    rateRetrieval(db, {
-      entry_id: 'test-entry-001',
-      useful_score: 0.4,
-      retrieval_mode: 'search',
-    }, mockSession);
-
-    const after = db.query<{
-      last_useful_accessed_at: string | null;
-      last_useful_accessed_session_index: number | null;
-    }, [string]>(
-      'SELECT last_useful_accessed_at, last_useful_accessed_session_index FROM state_entries WHERE entry_id = ?'
-    ).get('test-entry-001')!;
-
-    expect(after.last_useful_accessed_at).not.toBe(before.last_useful_accessed_at);
-    expect(after.last_useful_accessed_session_index).toBe(30);
-  });
-
-  test('high (0.8) DOES update all timing fields and co-activation', () => {
+  test('two 0.8 ratings in one session create a co-activation pair', () => {
     const session: SessionContext = { ...mockSession, session_id: 'test-high-coact' };
+    rateRetrieval(db, { entry_id: 'test-entry-001', useful_score: 0.8, retrieval_mode: 'search' }, session);
+    rateRetrieval(db, { entry_id: 'test-entry-003', useful_score: 0.8, retrieval_mode: 'search' }, session);
 
-    // Rate two entries with high scores
-    rateRetrieval(db, {
-      entry_id: 'test-entry-001',
-      useful_score: 0.8,
-      retrieval_mode: 'search',
-    }, session);
-
-    rateRetrieval(db, {
-      entry_id: 'test-entry-003',
-      useful_score: 0.8,
-      retrieval_mode: 'search',
-    }, session);
-
-    // Verify timing updated for entry-001
-    const after = db.query<{ last_useful_accessed_session_index: number | null }, [string]>(
-      'SELECT last_useful_accessed_session_index FROM state_entries WHERE entry_id = ?'
-    ).get('test-entry-001')!;
-    expect(after.last_useful_accessed_session_index).toBe(30);
-
-    // Verify co-activation pair created
     const pair = db.query<{ coactivation_count: number }, [string, string]>(
       `SELECT coactivation_count FROM coactivation_pairs
        WHERE a_entry_id = ? AND b_entry_id = ?`
     ).get('test-entry-001', 'test-entry-003');
-
     expect(pair).toBeDefined();
     expect(pair!.coactivation_count).toBeGreaterThanOrEqual(1);
   });
-});
 
-// ─── Edge case: access_utility_sum always incremented ─────────
-
-describe('access_utility_sum always incremented for useful ratings', () => {
-  test('marginal rating (0.1) still adds to access_utility_sum', () => {
-    const result = rateRetrieval(db, {
-      entry_id: 'test-entry-005',
-      useful_score: 0.1,
-      retrieval_mode: 'search',
-    }, mockSession);
-
-    expect(result.access_utility_sum_after).toBeCloseTo(
-      result.access_utility_sum_before + 0.1, 4
-    );
-    expect(result.rating_zone).toBe('marginal_utility');
-  });
-
-  test('moderate rating (0.5) adds to access_utility_sum', () => {
-    const result = rateRetrieval(db, {
-      entry_id: 'test-entry-005',
-      useful_score: 0.5,
-      retrieval_mode: 'search',
-    }, mockSession);
-
-    expect(result.access_utility_sum_after).toBeCloseTo(
-      result.access_utility_sum_before + 0.5, 4
-    );
-    expect(result.rating_zone).toBe('moderate_utility');
+  test('exactly 0.4 still pairs; 0.3999 does not', () => {
+    const session: SessionContext = { ...mockSession, session_id: 'test-threshold-coact' };
+    rateRetrieval(db, { entry_id: 'test-entry-001', useful_score: 0.8, retrieval_mode: 'search' }, session);
+    rateRetrieval(db, { entry_id: 'test-entry-003', useful_score: 0.4, retrieval_mode: 'search' }, session);
+    rateRetrieval(db, { entry_id: 'test-entry-005', useful_score: 0.3999, retrieval_mode: 'search' }, session);
+    const pairs = db.query<{ a: string; b: string }, []>('SELECT a_entry_id AS a, b_entry_id AS b FROM coactivation_pairs ORDER BY a, b').all();
+    expect(pairs).toEqual([{ a: 'test-entry-001', b: 'test-entry-003' }]);
   });
 });

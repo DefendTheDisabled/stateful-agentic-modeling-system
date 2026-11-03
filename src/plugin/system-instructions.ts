@@ -8,10 +8,11 @@
  *
  * Injection is layered (additive):
  *   Base layer: All non-excluded agents get context awareness + read tool descriptions
- *   State-update layer: Configured agents (+ state-manager) get data gathering directives
+ *   State-update layer: Configured caller agents get data gathering directives
  *
  * ⚠ Excluded agents (sams_excluded_agents config) get NO injection and NO tools
- * ⚠ State-manager receives BOTH layers through injection AND its agent config file
+ * ⚠ State-manager receives the Base layer through injection and its own instructions through
+ *   its agent config file; the callers' State-update layer is not sent to it (CP-stm-115 C12)
  * ⚠ Instruction text is placeholder — refined during deployment config phase
  */
 
@@ -20,12 +21,14 @@ import {
   loadBaseInstructions,
   loadStateUpdateInstructions,
   loadSetupInstructions,
+  loadSamsCheckInstructions,
 } from '../prompts/loader.js';
 import type { SessionManager } from './session.js';
 import type { SamsConfig } from './config.js';
 import { samsDebug } from '../core/debug.js';
 import { PENDING_SUMMARY_WHERE } from '../core/summary.js';
 import { START_FIT_KEY, parseStartFit, startFitNoticeDue, readStartFitAssessments, formatStartFitNotice } from '../injection/start-fit.js';
+import { offerFor } from '../repair/queue.js';
 import { ENTRY_TYPES } from '../types.js';
 import {
   hasAdoptedLifecycleAuthority,
@@ -213,7 +216,8 @@ function isSubagent(agentName: string, sessionIsSubagent?: boolean): boolean {
 
 /**
  * Determine if an agent is a state-update agent per the configuration.
- * State-manager is ALWAYS implicitly a state-update agent.
+ * State-manager never is: the State-update layer tells callers how to task it, and its
+ * own agent file carries everything it needs from that layer (CP-stm-115 C12).
  * sessionIsSubagent is passed through from session.parentID context when available.
  */
 function isStateUpdateAgent(
@@ -221,8 +225,8 @@ function isStateUpdateAgent(
   config: StateUpdateAgentsConfig,
   sessionIsSubagent?: boolean,
 ): boolean {
-  // State-manager is always a state-update agent
-  if (isStateManager(agentName)) return true;
+  // State-manager executes state requests; it does not take the callers' layer, even when named.
+  if (isStateManager(agentName)) return false;
 
   switch (config.kind) {
     case 'all':
@@ -242,7 +246,6 @@ function isStateUpdateAgent(
         return item.toLowerCase() === agentName.toLowerCase();
       });
     case 'unconfigured':
-      // State-manager still returns true (handled above), others return false
       return false;
   }
 }
@@ -252,7 +255,7 @@ function isStateUpdateAgent(
  * Per SPEC §2.6:
  * - Excluded agents (sams_excluded_agents): no injection, no tools
  * - Exact adopted agents: Base layer (context awareness, read tools)
- * - State-update agents (state_update_agents + state-manager): Base + State-update layer
+ * - State-update agents (state_update_agents; never state-manager): Base + State-update layer
  * - Unconfigured + not excluded: Base + setup prompt
  * - Every non-exact lifecycle value: lifecycle-safe setup/onboarding only
  */
@@ -275,7 +278,11 @@ export function determineAgentLayers(
       excluded: false,
       base: false,
       stateUpdate: false,
-      setupPrompt: false,
+      // CP-stm-094 B: the existing installation setup reaches the initial pre-adoption path
+      // (exact `not_started`, unconfigured installation settings) so its federation choice is
+      // reachable. Other non-adopted statuses keep lifecycle-only diagnosis; no payload
+      // authority changes, and completing `state_update_agents` ends the layer as before.
+      setupPrompt: migrationStatus === 'not_started' && config.kind === 'unconfigured' && !isStateManager(agentName),
       onboarding: true,
     };
   }
@@ -314,7 +321,18 @@ try {
   });
   BASE_INSTRUCTIONS = "[SAMS] Session-start state (<sams:state>) and activation notices (<sams:activation>) are message text, not tool outputs. Compressing a stored <sams:state> block or notice does not cause SAMS to send it again; current state remains available through sams_search and sams_get_state. Results from sams_search and sams_get_state are ordinary tool outputs; manage each by its value to the work ahead, not by its SAMS origin; identified state can be retrieved again when needed.";
   STATE_UPDATE_INSTRUCTIONS = '[SAMS State Updates] Load /sams-state-update before tasking state-manager. Task state-manager after major decisions, working-model changes, before delegation, approaching compaction.';
-  SETUP_INSTRUCTIONS = '[SAMS Setup] SAMS plugin is installed but state_update_agents is not configured. Discuss with user which agents should help with state updates.';
+  SETUP_INSTRUCTIONS = '[SAMS Setup] state_update_agents is not configured. The primary director discusses state-update agents and, if sams_status reports an unconfigured federation, offers one consent-based federation choice with this installation setup. Valid selections or isolation need no question; unavailable selections need repair, not silent fallback. Subagents return setup needs to their caller. Configuration and restart do not establish project adoption.';
+}
+
+/** CP-stm-104 §9.1: the SAMS check block; loaded on its own so a missing file leaves it out rather than substituting text. */
+let SAMS_CHECK_INSTRUCTIONS: string | null;
+try {
+  SAMS_CHECK_INSTRUCTIONS = loadSamsCheckInstructions();
+} catch (err) {
+  SAMS_CHECK_INSTRUCTIONS = null;
+  samsDebug.warn('system-instructions', 'SAMS check instructions unavailable (left out)', {
+    error: err instanceof Error ? err.message : String(err),
+  });
 }
 
 /**
@@ -391,6 +409,8 @@ export function buildInstructions(
   // Base layer — exact-adopted only (CP-061).
   if (layers.base) {
     parts.push(BASE_INSTRUCTIONS);
+    // CP-stm-104 §9.1: every non-excluded adopted agent except state-manager, which records the lines it receives.
+    if (SAMS_CHECK_INSTRUCTIONS && !isStateManager(agentName)) parts.push(SAMS_CHECK_INSTRUCTIONS);
   }
 
   // State-update layer — additive
@@ -428,11 +448,14 @@ export class SystemInstructionHandler {
   private excludedAgents: Set<string>;
   private migrationStatus: string | null;
   private readonly db: Database;
+  /** CP-stm-104: repair offers on (the default) or off (the emergency off), from the resolved config at load. */
+  private readonly repairOffers: boolean;
   /** Text only, never lifecycle authority. Inactivity bookkeeping cannot retire a resumption. */
   private readonly sessionSnapshots = new Map<string, { agentName: string; text: string }>();
 
   constructor(db: Database, config: SamsConfig) {
     this.db = db;
+    this.repairOffers = config.repair_offers !== false;
     // Bridge the resolved string arrays through the EXISTING raw-string parsers via
     // JSON.stringify. The default ['state-manager'] stringifies to '["state-manager"]',
     // which parseStateUpdateAgents maps to 'unconfigured', so the setup-prompt gate fires
@@ -507,6 +530,18 @@ export class SystemInstructionHandler {
         samsDebug.warn('system-instructions', 'Start fit notice skipped (non-fatal)', {
           error: err instanceof Error ? err.message : String(err),
         });
+      }
+      // CP-stm-104 §3.5: at most one Item to check, or the suspension notice, frozen with the same snapshot after the
+      // Start fit notice; only for a state-manager session with a session ID, while repair offers are on.
+      if (this.repairOffers && sessionId) {
+        try {
+          const offer = offerFor(this.db, sessionId);
+          if (offer) instructions += '\n\n' + offer.notice;
+        } catch (err) {
+          samsDebug.warn('system-instructions', 'Repair offer skipped (non-fatal)', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
     }
 

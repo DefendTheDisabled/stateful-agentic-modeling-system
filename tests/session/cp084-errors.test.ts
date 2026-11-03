@@ -5,15 +5,21 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { sessionList, sessionRead, sessionSearch, sessionSearchWithProject, sessionInfo } from '../../src/session/session-access.js';
 import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
-import { createOpenCodeTestDb, seedOpenCodeData, SESSION_IDS, PROJECT_PATHS } from './session-test-helpers.js';
+import { createOpenCodeTestDb, seedOpenCodeData, SESSION_IDS, PROJECT_PATHS, certifyTestSessions } from './session-test-helpers.js';
 import { fixture, tools, ctx, meta, UUID, OTHER, federationFixture, provider } from '../fixtures/cp084.js';
+import { resetEmbeddingHealthForTests } from '../../src/core/embedding-health.js';
+import { __resetEmbeddingBrokerSlotForTests } from '../../src/embedding/broker/realm-slot.js';
 let db:Database,sessionDb:Database;
+// CP-stm-092 P8/C7: embedding health and the broker realm slot are process-global;
+// an earlier file in the same run can leave them unavailable, and these tests read them.
+beforeEach(()=>{resetEmbeddingHealthForTests();__resetEmbeddingBrokerSlotForTests();});
 beforeEach(()=>{db=fixture().db;sessionDb=createOpenCodeTestDb();seedOpenCodeData(sessionDb);});
 afterEach(()=>{db.close();sessionDb.close();});
 function index(home:Database,id:string) {
   const row=home.query<{id:number},[string,string]>(`INSERT INTO session_message_embeddings(session_id,message_index,chunk_index,role,content_hash,content_preview,embedding_status)
     VALUES (?,0,0,'user',?,'unique_widget content','complete') RETURNING id`).get(SESSION_IDS.S1,id)!;
   home.run('INSERT INTO session_content_fts(rowid,session_id,message_id,chunk_index,content) VALUES (?,?,0,0,?)',[row.id,SESSION_IDS.S1,'unique_widget content']);
+  certifyTestSessions(home,[SESSION_IDS.S1]); // CP-stm-094 E: an own session of that database
 }
 test('[CHANGE T-E3] list/read/info operation failures throw, and OpenCode reports errors', async()=>{
   const bad=new Database(':memory:');

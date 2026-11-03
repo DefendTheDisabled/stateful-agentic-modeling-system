@@ -181,6 +181,8 @@ const TEST_FIXTURE_REFS = [
   'nested:tests/injection/formatting.test.ts',
   'nested:tests/injection/pipeline.test.ts',
   'nested:tests/injection/cp085-stage1.test.ts', // CP-stm-085: inactive-twin and mixed-inactive-batch negative controls
+  'nested:tests/core/cp100-find-replacements.test.ts', // CP-stm-100: an inactive successor is skipped by the walk
+  'nested:tests/core/cp100-own-address.test.ts', // CP-stm-100: an inactive canonical row is no entry, not its legacy twin
   'nested:tests/lifecycle/archival.test.ts',
   'nested:tests/lifecycle/coactivation.test.ts',
   'nested:tests/lifecycle/maintenance.test.ts',
@@ -197,7 +199,6 @@ const TEST_FIXTURE_REFS = [
   'nested:tests/read/search.test.ts',
   'nested:tests/read/tools.test.ts',
   'nested:tests/scoring/cte.test.ts',
-  'nested:tests/tracking/transitions.test.ts',
   'nested:tests/write/audn.test.ts',
   'nested:tests/write/pipeline.test.ts',
   'nested:tests/write/tools.test.ts',
@@ -283,6 +284,11 @@ const RETIRED_MODEL_ALLOWANCES = [
     'CP-stm-084 T-F4-long length negative control: retired physical rows in designed sections inflate neither ordinary candidates nor the count-only line',
     /exact three long-by-design sections are count-only while ordinary NULL and near names stay oversized/u,
     'nested:tests/read/cp084-status-sql.test.ts',
+  ),
+  ...allowance(
+    'CP-stm-109 C2a citer-lookup negative control: a retired-type row is never returned as a citer',
+    /a retired-type citer/u,
+    'nested:tests/read/cp109-citers.test.ts',
   ),
   ...allowance(
     'current retirement source probe and synthetic detector control',
@@ -534,6 +540,11 @@ const DIRECT_SOURCE_MAP: Readonly<Record<string, DirectClassification>> = {
     classification: 'guarded', purpose: 'active-type supersession and witnessed-merge replacement traversal',
     anchors: ['isActiveEntryType', 'merge_sources', 'source_state_entry_id'],
   },
+  'src/core/citations.ts': {
+    classification: 'guarded',
+    purpose: 'CP-stm-100 own-project cited numbers resolved at the canonical address; an inactive-type row is no entry',
+    anchors: ['isActiveEntryType', 'WHERE entry_id IN (SELECT value FROM json_each(?))'],
+  },
   'src/core/entry-events.ts': {
     classification: 'upstream-guarded',
     purpose: 'CP-stm-085 Stage-1 event-date projection for caller-supplied entry IDs (no production caller at Stage 2)',
@@ -607,7 +618,12 @@ const DIRECT_SOURCE_MAP: Readonly<Record<string, DirectClassification>> = {
   },
   'src/plugin/tools.ts': {
     classification: 'guarded', purpose: 'whole-call Mode-3 preflight and active target revalidation',
-    anchors: ['isActiveEntryType', 'recordTransitionsForGetState'],
+    anchors: ['isActiveEntryType'], // CP-stm-090 A-W2: recordTransitionsForGetState retired
+  },
+  'src/read/citers.ts': {
+    classification: 'guarded',
+    purpose: 'CP-stm-109 citer lookup: only current entries of active types are candidate citers; targets resolve through the CP-stm-100 matcher',
+    anchors: ['ENTRY_TYPES', 'WHERE invalid_at IS NULL AND type IN ('],
   },
   'src/read/feedback.ts': {
     classification: 'guarded', purpose: 'local/federated retrieval rating validation before side effects',
@@ -680,11 +696,13 @@ const CP084_ACTIVE_CURRENT_PREDICATES: Readonly<Record<string, readonly SourcePr
   'src/core/replacement.ts': [
     {
       name: 'absent or retired starting row has no replacement',
-      pattern: /if \(!original \|\| !isActiveEntryType\(original\.type\)\) return \{ immediate: null, current: null \};/u,
+      // CP-stm-100: findReplacement delegates to the multi-row findReplacements; the predicate is the same statement.
+      pattern: /if \(!original \|\| !isActiveEntryType\(original\.type\)\) \{ results\.set\(rowId, \{ immediate: null, current: null \}\); continue; \}/u,
     },
     {
       name: 'supersede child must be an active type',
-      pattern: /children\.all\(row\.id\)\.find\(candidate => isActiveEntryType\(candidate\.type\)\)/u,
+      // CP-stm-114 I1 reads the children through ReplacementReads (reads.children); the active-type filter is unchanged.
+      pattern: /reads\.children\(row\.id\)\.find\(candidate => isActiveEntryType\(candidate\.type\)\)/u,
     },
     {
       name: 'merge edge needs an active-type product that witnesses this row',
@@ -692,7 +710,7 @@ const CP084_ACTIVE_CURRENT_PREDICATES: Readonly<Record<string, readonly SourcePr
     },
     {
       name: 'chain ends only at a non-invalidated row',
-      pattern: /if \(row\.invalid_at === null\) return \{ immediate, current: row\.entry_id \};/u,
+      pattern: /if \(row\.invalid_at === null\) \{ current = row\.entry_id; break; \}/u,
     },
   ],
   'src/read/status.ts': [
@@ -800,8 +818,8 @@ const CP084_PREDICATE_MUTANTS: readonly PredicateMutant[] = [
   {
     path: 'src/core/replacement.ts',
     target: 'chain ends only at a non-invalidated row',
-    from: 'if (row.invalid_at === null) return',
-    to: 'if (true) return',
+    from: 'if (row.invalid_at === null) { current',
+    to: 'if (true) { current',
   },
   {
     path: 'src/read/status.ts',
@@ -1584,6 +1602,14 @@ describe('CP-070 B-11 executable retirement census', () => {
     // CP-stm-085 adds two local-only consumers: limit-entry source checks resolve only addresses whose
     // prefix is this project's (foreign citations are cued, never resolved), and the cited index list
     // matches only `<this project>:<n>` and keeps a resolution only inside the current active universe.
+    // CP-stm-100 adds a third local-only consumer, the named-entry task block (start-index.ts selectTaskBlock): it
+    // resolves only the opening's `<this project>:<n>` / `<uuid>:<n>` numbers at their canonical address, in this
+    // database, and renders only rows the snapshot holds (active types). The cited lane now takes its pattern from the
+    // shared ownCitationPattern (case-insensitive name, state-model:1517); its constructed address is unchanged.
+    // Build N+1 final composition adds two more local-only start-index consumers of the same kind: CP-stm-118's
+    // namedOpeningEntries (the opening's `<this project>:<n>` / `<uuid>:<n>` numbers, to show a scoped limit it names in
+    // full) and CP-stm-117's readHopEvidence (own-project citations in a named endpoint's raw content, kept only when the
+    // resolved row is a current start row or its current successor is).
     expect(productionFilesContaining(/\bresolveEntryIds\s*\(/u)).toEqual([
       'src/injection/snapshot-data.ts',
       'src/injection/start-index.ts',
@@ -1599,13 +1625,17 @@ describe('CP-070 B-11 executable retirement census', () => {
     ]));
     expect(counts).toEqual({
       'src/injection/snapshot-data.ts': 1,
-      'src/injection/start-index.ts': 1,
+      'src/injection/start-index.ts': 4,
       'src/read/tools.ts': 4,
     });
     expect(readText(join(SAMS_ROOT, 'src/injection/snapshot-data.ts')))
       .toContain('const resolvedAddresses = resolveEntryIds(db, localAddresses);');
-    expect(readText(join(SAMS_ROOT, 'src/injection/start-index.ts')))
-      .toContain("const pattern = new RegExp(`(?<![A-Za-z0-9_.-])${escaped}:([1-9][0-9]*)(?![A-Za-z0-9_])`, 'g');");
+    const startIndex = readText(join(SAMS_ROOT, 'src/injection/start-index.ts'));
+    expect(startIndex).toContain('const pattern = ownCitationPattern(project);');
+    expect(startIndex).toContain('resolved = resolveEntryIds(db, numbers.slice(0, TASK_NAMED_CAP).map(n => uuid ? `${uuid}:${n}` : `${project}:${n}`));');
+    // The shared pattern keeps the lane's boundaries and digits; only the name's case is free.
+    expect(readText(join(SAMS_ROOT, 'src/core/citations.ts')))
+      .toContain("return new RegExp(`(?<![A-Za-z0-9_.-])(?:${forms.join('|')}):([1-9][0-9]*)(?![A-Za-z0-9_])`, 'gi');");
     expect(productionFilesContaining(/\brequireEntryId\s*\(/u)).toEqual([
       'src/read/feedback.ts', 'src/read/tools.ts', 'src/write/pipeline.ts', 'src/write/tools.ts',
     ]);
@@ -1614,37 +1644,18 @@ describe('CP-070 B-11 executable retirement census', () => {
     expect(feedback).toContain('export function rateRetrieval');
     expect(feedback).toContain('resolveActiveStateEndpoint(db, input.entry_id, federationDb)');
     expect(readText(join(SAMS_ROOT, 'src/write/pipeline.ts'))).toContain('export async function processWritePipeline');
-    const transitions = readText(join(SAMS_ROOT, 'src/tracking/transitions.ts'));
-    expect(transitions).toContain('resolveEntryIds is strict but resolves only inside its supplied database');
-    expect(transitions).not.toMatch(/\bresolveEntryIds\s*\(/u);
+    // CP-stm-090 A-W2: the automatic transition writer (src/tracking/transitions.ts) was retired.
+    expect(existsSync(join(SAMS_ROOT, 'src/tracking/transitions.ts'))).toBe(false);
   });
 
-  test('pins deployed and scaffold getState transition callers and implemented endpoint validation', () => {
-    expect(productionFilesContaining(/\brecordTransitionsForGetState\s*\(/u)).toEqual([
-      'src/plugin/mcp-bridge.ts',
-      'src/plugin/tools.ts',
-      'src/tracking/transitions.ts',
-    ]);
-    const transitions = readText(join(SAMS_ROOT, 'src/tracking/transitions.ts'));
-    for (const anchor of [
-      'const sessionAccessMap = new Map<string, string>()',
-      'const current = resolveActiveStateEndpoint(db, entryId, federationDb)',
-      'const previous = resolveActiveStateEndpoint(db, previousEntryId, federationDb)',
-      'INSERT INTO transition_counts',
-      'sessionAccessMap.set(sessionId, current.entry_id)',
-      'canonicalCandidatesForRequest(db, requestedId, federationDb)',
-      'for (const requestedId of requestedIds)',
-      'recordTransition(db, sessionId, match, federationDb)',
-      'recordTransition(db, sessionId, entry.entry_id, federationDb)',
-    ]) expect(transitions).toContain(anchor);
-    expect(transitions.indexOf('if (!current) return')).toBeLessThan(transitions.indexOf('sessionAccessMap.set(sessionId, current.entry_id)'));
-    expect(transitions.indexOf('const previous = resolveActiveStateEndpoint')).toBeLessThan(transitions.indexOf('INSERT INTO transition_counts'));
+  test('pins deployed and scaffold getState callers (no transition writer, CP-stm-090 A-W2) and implemented endpoint validation', () => {
+    expect(productionFilesContaining(/\brecordTransitions?(?:ForGetState)?\s*\(/u)).toEqual([]);
+    expect(productionFilesContaining(/tracking\/transitions/u)).toEqual([]);
 
     const deployedCaller = readText(join(SAMS_ROOT, 'src/plugin/tools.ts'));
     const scaffoldCaller = readText(join(SAMS_ROOT, 'src/plugin/mcp-bridge.ts'));
     for (const [label, caller] of [['deployed', deployedCaller], ['scaffold', scaffoldCaller]] as const) {
       expect(caller, `${label} caller lost getState`).toContain('getState(');
-      expect(caller, `${label} caller lost transition tracking`).toContain('recordTransitionsForGetState(');
       expect(caller, `${label} caller no longer threads federation context`).toContain('federationDb');
     }
 
@@ -1667,8 +1678,10 @@ describe('CP-070 B-11 executable retirement census', () => {
     expect(root).toContain("export { startMCPBridge } from './plugin/mcp-bridge.js';");
     expect(root).not.toMatch(/export\s*\{[^}]*\bcreateMCPTools\b[^}]*\}/u);
 
+    // Build N+1 final composition: CP-stm-114's search-owl.ts names TYPE_BOOSTS in its preference comment (search-only).
     expect(productionFilesContaining(/\bTYPE_BOOSTS\b/u)).toEqual([
       'src/constants.ts',
+      'src/read/search-owl.ts',
       'src/read/search.ts',
     ]);
     const constants = readText(join(SAMS_ROOT, 'src/constants.ts'));

@@ -523,6 +523,7 @@ export function resetSingletonScopeCache(): void {
 
 export function createWindowsCustodyBackend(): CustodyBackend {
   const backend: CustodyBackend = {
+    platform: 'win32',
     async probeSupport(): Promise<CustodyResult<void>> {
       if (process.platform !== 'win32') {
         return fail('platform_unsupported', `not windows: ${process.platform}`);

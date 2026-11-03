@@ -36,7 +36,7 @@ describe('CP-stm-086 maintenance Task 6 - who is credited with the orphan cleanu
       const calls: Call[] = [];
       const starter: SessionIndexRunStarter = (...args) => { calls.push(args); return row.answers[calls.length - 1] ?? 'skipped_disposed'; };
       const result = await runProgrammaticMaintenance(db, 20, {
-        sessionDb, opencodeProjectId: 'cp086-opencode-project', vecAvailable: false, budgetMs: 10_000, startSessionIndexRun: starter,
+        sessionDb, sessionScopeReady: true, vecAvailable: false, budgetMs: 10_000, startSessionIndexRun: starter,
       });
       expect(result.tasks_skipped).toEqual([]);
       expect(calls).toEqual(row.calls);

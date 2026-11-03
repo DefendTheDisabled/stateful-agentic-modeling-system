@@ -217,7 +217,7 @@ describe('NomicEmbeddingProvider', () => {
 
   // Test that a working model produces valid embeddings (requires downloaded model)
   test('produces embeddings when model is available', async () => {
-    const provider = new NomicEmbeddingProvider('cpu');
+    const provider = new NomicEmbeddingProvider('cpu', undefined, 'cpu_only');
     const result = await provider.embedDocument('test embedding text');
     // On machines with AVX2+ and model cached, this should produce a vector.
     // On machines without (Sandy Bridge), this returns null — skip assertion.
@@ -1152,7 +1152,7 @@ describe('CP-062 audit finding 14 — synchronous throws resolve null, never rej
   interface Attempt { seamRan: boolean; rejected: unknown; value: unknown; }
 
   async function attempt(install: (p: any, mark: () => void) => void): Promise<Attempt> {
-    const provider = new NomicEmbeddingProvider('cpu');
+    const provider = new NomicEmbeddingProvider('cpu', undefined, 'cpu_only');
     let seamRan = false;
     install(provider as any, () => { seamRan = true; });
     let rejected: unknown;
@@ -1252,7 +1252,7 @@ describe('CP-062 audit finding 14 — synchronous throws resolve null, never rej
 describe('CP-062 audit finding MF-10 - no generation metadata survives a preflight failure', () => {
   test('an acquisition preflight failure leaves no generation behind', async () => {
     const guard = getEmbeddingRealmGuard();
-    const provider = new NomicEmbeddingProvider('cpu');
+    const provider = new NomicEmbeddingProvider('cpu', undefined, 'cpu_only');
     // No attachPipe: acquirePipeline MUST run, which is what the committed
     // test skipped.
     (provider as any).assertLoggingOwnership = async () => ({ ok: false, reason: 'module_identity_mismatch' });
@@ -1272,7 +1272,7 @@ describe('CP-062 audit finding MF-10 - no generation metadata survives a preflig
 
   test('repeated preflight failures do not accumulate - the unbounded path', async () => {
     const guard = getEmbeddingRealmGuard();
-    const provider = new NomicEmbeddingProvider('cpu');
+    const provider = new NomicEmbeddingProvider('cpu', undefined, 'cpu_only');
     (provider as any).assertLoggingOwnership = async () => ({ ok: false, reason: 'module_identity_mismatch' });
 
     for (let attempt = 0; attempt < 12; attempt += 1) {
@@ -1293,7 +1293,7 @@ describe('CP-062 audit finding MF-10 - no generation metadata survives a preflig
 
 // Edited by: Assistant-Sonnet 2026-10-09T23:36-05:00 - CP-stm-080 integration-preservation arms, authored for Partner-GPT.
 if (!MODEL_CACHE_AVAILABLE) {
-  console.warn('[CP-stm-080] REPORTED SKIP: real-provider unit-norm test - no populated model cache (test-home/cache/sams/models) was found above the package root');
+  console.warn('[CP-stm-080] REPORTED SKIP: real-provider unit-norm test - no explicit marked public model input (SAMS_TEST_PUBLIC_MODELS_ROOT)');
 }
 describe('CP-stm-080 C1 premise: real-provider vectors are unit length', () => {
   function expectUnit(path: string, vector: Float32Array | null): void {
@@ -1308,7 +1308,7 @@ describe('CP-stm-080 C1 premise: real-provider vectors are unit length', () => {
     'scalar query, scalar document and batch vectors have L2 norm 1 within 1e-5 [requires the CPU/q8 model closure; reported skip when absent]',
     async () => {
       stageModelCache();
-      const provider = new NomicEmbeddingProvider('cpu');
+      const provider = new NomicEmbeddingProvider('cpu', undefined, 'cpu_only');
       try {
         expectUnit('scalar document', await provider.embedDocument('Night light dimming schedule for the monitor panel.'));
         const queryText = 'screen gets darker in the evening';
