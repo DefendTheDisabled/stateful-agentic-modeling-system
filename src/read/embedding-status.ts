@@ -442,7 +442,10 @@ type Service =
   | { readonly kind: 'other_mode' }
   | { readonly kind: 'unknown' };
 function eightRealmDirectory(provider: EmbeddingProvider | null | undefined): string | undefined {
-  if (provider?.platformUnavailable) return spaceRuntimeDirectory(resolveRuntimeDirectoryWithBranch().path, QWEN3_8B_SPACE);
+  if (provider?.platformUnavailable) {
+    try { return spaceRuntimeDirectory(resolveRuntimeDirectoryWithBranch().path, QWEN3_8B_SPACE); }
+    catch { return undefined; } // unavailable private runtime is not a readable recovery snapshot
+  }
   return provider?.brokerRuntimeDirectory ? join(provider.brokerRuntimeDirectory, 'spaces', space8(QWEN3_8B_SPACE)) : undefined;
 }
 function serviceFor(space: string | null, ctx: SpaceStatusContext, scratch: string[]): Service {

@@ -556,7 +556,8 @@ export function createSupervisorSpawn(
   if (!interpreterProofMatches(config.interpreterProof, config.interpreterPath ?? process.execPath,
     undefined, config.buildIdentity)) throw new Error('supervisor interpreter proof required before election');
   return async ({ endpoint, runtimeDirectory, executionProvider, supervisorGeneration }): Promise<void> => {
-    if (custody.platform === 'linux' && executionProvider !== 'cpu') throw new Error('linux_provider_unqualified');
+    if (custody.platform === 'linux' && (process.arch !== 'x64'
+      || executionProvider !== (custody.kind === 'llama' ? 'llamacpp-cuda' : 'cpu'))) throw new Error('linux_provider_unqualified');
     // §4.8 step 4's fixed safe working directory. Created here rather than assumed: the
     // election lock holder is the last actor before a process exists, and nothing earlier in
     // the chain owns `R/run` (see `ensureSafeWorkingDirectory`).

@@ -145,7 +145,11 @@ import {
   decodeVectorPayload,
   encodeEmbeddingRequest,
   encodeWorkerRelease,
+  encodeServerGo,
   generateNonce,
+  parseServerGuarded,
+  parseServerGo,
+  serverGoMatches,
   parseResponseHeader,
   type EmbeddingRequest,
   type RequestKind,
@@ -719,6 +723,8 @@ interface Generation {
    * still inside it.
    */
   reaped: boolean;
+  /** CP-stm-121: converge stop/unwind/remedy on the same server-covering death proof. */
+  termination?: Promise<{ readonly terminated: boolean; readonly deathVerified: boolean }>;
   exitCode: number | null;
   /**
    * Freeze row 18's drain for THIS generation's child.
@@ -756,6 +762,7 @@ export class BrokerWorkerHost implements WorkerHost {
   private gpuStartBlocked = false;
   private gpuLoadAttempts = 0;
   private lastIncident: IncidentTracking | null = null;
+  private linuxLlamaDeathUnverified = false;
 
   /** Bounded metadata only. It outlives termination, never retains request text. */
   gpuFailureFacts(): GpuWorkerFailureFacts | null {
@@ -763,7 +770,8 @@ export class BrokerWorkerHost implements WorkerHost {
     if (this.effectiveProvider === 'cpu' || g === null) return null;
     const classified = g.stderr?.classifier.snapshot();
     return { workerGeneration: g.workerGeneration,
-      binding: this.effectiveProvider === 'llamacpp-cuda' ? 'llamacpp-cuda/q8_0' : 'webgpu/fp16',
+      binding: this.effectiveProvider === 'llamacpp-cuda'
+        ? this.deps.custody.platform === 'linux' ? 'llamacpp-cuda-linux/q8_0' : 'llamacpp-cuda/q8_0' : 'webgpu/fp16',
       phase: g.retiring ? 'retiring' : g.readyAtMs === null ? g.stderr?.classifier.startupPhase() ?? 'loading'
         : g.inFlight ? 'serving' : 'idle',
       readyAtMs: g.readyAtMs, requestsServed: g.requestsServed, inFlight: g.inFlight,
@@ -1027,9 +1035,11 @@ export class BrokerWorkerHost implements WorkerHost {
    * race two `Bun.spawn` calls into two inner jobs.
    */
   async ensureStarted(): Promise<void> {
+    if (this.linuxLlamaDeathUnverified) throw new Error('Linux server death unverified');
     if (this.gpuStartBlocked) throw new Error('GPU service failed');
     if (this.stopped) throw new Error('worker host stopped');
     const g = this.generationState;
+    if (this.isLinuxLlama() && g !== null && (g.dead || g.reaped)) throw new Error('Linux generation requires termination');
     if (g !== null && !g.dead && g.state === 'ready') return;
     if (this.starting !== null) return this.starting;
 
@@ -1066,7 +1076,8 @@ export class BrokerWorkerHost implements WorkerHost {
     // latches the GPU posture shut, the two differ, and launching the config value would be the
     // silence §4.11.6 exists to prevent.
     const provider = this.effectiveProvider;
-    if (this.deps.custody.platform === 'linux' && provider !== 'cpu') throw new Error('linux_provider_unqualified');
+    if (this.deps.custody.platform === 'linux' && (process.arch !== 'x64'
+      || provider !== (this.deps.custody.kind === 'llama' ? 'llamacpp-cuda' : 'cpu'))) throw new Error('linux_provider_unqualified');
     const requested = bindingForProvider(provider);
     if (requested === null) {
       throw new Error(`no unique profile binding for provider ${provider}`);
@@ -1245,6 +1256,7 @@ export class BrokerWorkerHost implements WorkerHost {
         const ackFrame = await Promise.race([guard!, new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error('worker guard timeout')), this.config.readyDeadlineMs ?? 180_000);
         })]);
+        if (this.isLinuxLlama() && this.stopped) throw new Error('worker host stopped during admission');
         if (prematureFrame || ackFrame.jsonBytes.length > 2048 || ackFrame.payload?.length) throw new Error('worker guard frame invalid');
         const ack: unknown = JSON.parse(ackFrame.json);
         this.deps.custody.recordWorkerRefusal(child.pid, id, ack);
@@ -1305,8 +1317,12 @@ export class BrokerWorkerHost implements WorkerHost {
 
     // ---- READY (§4.8 step 7) ------------------------------------------------------------
     try {
+      if (this.isLinuxLlama() && !this.currentLinuxLlama(generation)) throw new Error('Linux generation stopped before release');
       await generation.channel.send(encodeRequestFrameFor('platform' in custody && custody.platform === 'linux'
         ? JSON.stringify(custody.release) : encodeWorkerRelease(id)));
+      if (this.isLinuxLlama() && (this.stopped || generation.reaped || generation.dead || this.generationState !== generation)) {
+        throw new Error('Linux generation stopped during release');
+      }
       this.emit('worker_released', `generation=${id}`);
       await this.awaitReady(generation);
     } catch (error) {
@@ -1330,9 +1346,14 @@ export class BrokerWorkerHost implements WorkerHost {
       // handle-close for a death the explicit kill performed. `generationState` cleared LAST,
       // so nothing can dispatch into a corpse mid-unwind.
       generation.reaped = true;
-      await killChild('worker_start_unwound', `start failed before READY: ${(error as Error).message}`);
-      await custody.dispose();
-      this.generationState = null;
+      if (this.isLinuxLlama()) {
+        this.emit('worker_start_unwound', 'Linux start failed before READY');
+        await this.terminateLinuxLlama(generation);
+      } else {
+        await killChild('worker_start_unwound', `start failed before READY: ${(error as Error).message}`);
+        await custody.dispose();
+        this.generationState = null;
+      }
       // CP-stm-108: the exit can win the race with the worker's last stderr chunk, which carries
       // its closed failure line. Bounded (STDERR_SETTLE_BOUND_MS), and the child is already dead.
       // Engine workers only: ONNX start failures keep their existing timing.
@@ -1409,6 +1430,35 @@ export class BrokerWorkerHost implements WorkerHost {
       this.emit('stale_frame_rejected', `from=${source.id} current=${generation.id}`);
       return;
     }
+
+    // Private pre-READY report, never an embedding response or a public READY.
+    // The adapter independently verifies the admitted parent, scope and guards
+    // and publishes the server synchronously before returning permission.
+    const guarded = this.isLinuxLlama() ? parseServerGuarded(frame.json) : null;
+    if (guarded !== null) {
+      if (!this.currentLinuxLlama(source) || frame.payload?.length || guarded.workerGeneration !== source.id
+        || guarded.worker.pid !== source.child.pid) {
+        this.emit('stale_frame_rejected', 'Linux server report outside current admission'); return;
+      }
+      const custody = this.deps.custody;
+      if (custody.platform !== 'linux') return;
+      const permission = custody.admitServer(source.child.pid, source.id, {
+        schema: 'sams.broker.linux-guard/1', type: 'guarded',
+        pid: guarded.server.pid, startTicks: guarded.server.startTicks, parent: guarded.worker,
+        bootId: guarded.bootId, uid: guarded.uid, pidNamespace: guarded.pidNamespace,
+        guardPolicy: guarded.guardPolicy, guards: guarded.guards,
+      }, () => this.currentLinuxLlama(source));
+      const go = permission === null ? null : parseServerGo(JSON.stringify(permission));
+      if (!go || !serverGoMatches(go, guarded) || !this.currentLinuxLlama(source)) return;
+      // No await between this final check and write initiation. The channel
+      // writes now (no outbound queue); settlement cannot grant later permission.
+      void source.channel.send(encodeRequestFrameFor(encodeServerGo(go))).then(() => {
+        if (!this.currentLinuxLlama(source)) return;
+      }, () => { if (this.currentLinuxLlama(source)) this.onWorkerGone('Linux server permission write failed', source); });
+      return;
+    }
+
+    if (this.isLinuxLlama() && (source.dead || source.reaped || this.stopped)) return;
 
     // READY is parsed with `JSON.parse`, not `parseResponseHeader`. It is a provisional
     // worker→supervisor report whose `status` is `ready`, outside the pinned `ok | error`
@@ -1702,6 +1752,7 @@ export class BrokerWorkerHost implements WorkerHost {
   async terminate(): Promise<{ readonly terminated: boolean; readonly deathVerified: boolean }> {
     const generation = this.generationState;
     if (generation === null) return { terminated: false, deathVerified: false };
+    if (this.isLinuxLlama()) return this.terminateLinuxLlama(generation);
 
     // Before the first `await` — see {@link Generation.reaped}. A child that dies *during*
     // the terminate below must not be reported to the supervisor as an unexpected death.
@@ -1747,6 +1798,7 @@ export class BrokerWorkerHost implements WorkerHost {
     if (this.lastIncident) this.lastIncident.retiring = true;
     const generation = this.generationState;
     if (generation === null) return;
+    if (this.isLinuxLlama()) generation.reaped = true; // fence server admission before graceful wait
     try { generation.child.stdin.end(); } catch { /* already gone */ }
     // Give the worker a moment to exit cleanly, then take the tree regardless: graceful
     // shutdown is an optimization, not the safety boundary (§4.9).
@@ -1754,8 +1806,36 @@ export class BrokerWorkerHost implements WorkerHost {
       generation.child.exited,
       new Promise<null>((r) => { const t = setTimeout(() => { r(null); }, 2_000); (t as unknown as { unref?: () => void }).unref?.(); }),
     ]);
-    if (exited === null || exited !== EXIT_WORKER_CLEAN) await this.terminate();
+    if (this.isLinuxLlama()) await this.terminateLinuxLlama(generation); // clean worker exit is not server death
+    else if (exited === null || exited !== EXIT_WORKER_CLEAN) await this.terminate();
     else { await generation.custody.dispose(); this.generationState = null; }
+  }
+
+  private isLinuxLlama(): boolean {
+    return this.deps.custody.platform === 'linux' && this.deps.custody.kind === 'llama'
+      && this.effectiveProvider === 'llamacpp-cuda';
+  }
+  private currentLinuxLlama(generation: Generation): boolean {
+    return process.platform === 'linux' && process.arch === 'x64' && this.isLinuxLlama()
+      && this.generationState === generation && !this.stopped && !generation.reaped && !generation.dead
+      && generation.state === 'starting' && generation.incident.readyAtMs === null;
+  }
+  private terminateLinuxLlama(generation: Generation): Promise<{ readonly terminated: boolean; readonly deathVerified: boolean }> {
+    generation.reaped = true; // synchronous fence, even for a repeated call
+    return generation.termination ??= (async () => {
+      // The adapter spends this one deadline on worker death THEN the final
+      // server slot. Never substitute child.exited or a fresh server deadline.
+      let deathVerified = false;
+      try { deathVerified = (await generation.custody.terminate(TREE_TERMINATION_EXIT_CODE)).ok; }
+      catch { /* unknown custody result must block every subsequent local start */ }
+      if (!deathVerified) this.linuxLlamaDeathUnverified = true;
+      this.emit(deathVerified ? 'worker_terminated' : 'worker_death_unverified', `generation=${generation.id}`);
+      this.onWorkerGone('Linux generation terminated by the supervisor', generation);
+      await generation.custody.dispose();
+      if (this.generationState === generation) this.generationState = null;
+      this.replacements++;
+      return { terminated: deathVerified, deathVerified };
+    })();
   }
 
   private emit(event: WorkerHostDiagnostic, detail?: string): void {

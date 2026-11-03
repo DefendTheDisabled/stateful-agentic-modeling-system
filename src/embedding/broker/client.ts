@@ -1403,7 +1403,8 @@ export class BrokerClient {
             // A fresh borrower may only wait for an already-starting peer; it
             // still needs the failure-time read, not full channel construction.
             const linux = require('./adapter-linux.js') as typeof import('./adapter-linux.js');
-            const custody = new linux.LinuxCustody(this.config.runtimeDirectory);
+            const custody = new linux.LinuxCustody(this.config.runtimeDirectory,
+              this.config.expectedProfile.executionProvider === 'llamacpp-cuda' ? 'llama' : 'cpu');
             this.startupObserver = () => custody.readStartupDetail();
           }
           this.startupDetail = this.startupObserver() ?? null;
@@ -1641,7 +1642,8 @@ export class BrokerClient {
     try { linux = await import('./adapter-linux.js'); }
     catch (error) { this.startupDetail = linuxStartupDetail('linux_kernel_capability_unavailable', true); throw error; }
     try {
-      const custody = new linux.LinuxCustody(this.config.runtimeDirectory);
+      const custody = new linux.LinuxCustody(this.config.runtimeDirectory,
+        this.config.expectedProfile.executionProvider === 'llamacpp-cuda' ? 'llama' : 'cpu');
       const channel = new linux.LinuxChannel(custody);
       this.startupObserver = () => custody.readStartupDetail();
       return { platform: 'linux', custody, channel };

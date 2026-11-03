@@ -9,7 +9,7 @@
  */
 import { join } from 'node:path';
 import { samsDebug } from '../../core/debug.js';
-import { modelArtifactReceiptPath, verifyModelArtifacts } from '../../core/model-artifacts.js';
+import { modelArtifactReceiptPath, verifyModelArtifacts, QWEN3_8B_GGUF, llamaRuntimeArtifacts } from '../../core/model-artifacts.js';
 import { bindingCostFor } from '../binding-cost.js';
 import { setSpaceUnservable, spaceAvailabilityHooks } from '../space-health.js';
 import type { VectorSpace } from '../vector-space.js';
@@ -50,7 +50,11 @@ export function spaceRealmKey(space: Pick<VectorSpace, 'spaceId'>): string {
   return digest.slice(0, 8);
 }
 export function spaceRuntimeDirectory(root: string, space: Pick<VectorSpace, 'spaceId'>): string {
-  return join(root, 'spaces', spaceRealmKey(space));
+  const raw = join(root, 'spaces', spaceRealmKey(space));
+  // One directory authority for composition, refusal, recovery and status. As in
+  // nomic's production composition, qualification is Linux-only and model-free.
+  return process.platform === 'linux'
+    ? (require('./linux-ownership.js') as typeof import('./linux-ownership.js')).qualifyLinuxRuntime(raw).runtimeDirectory : raw;
 }
 
 export interface SpaceBrokerOptions {
@@ -89,8 +93,10 @@ export function setupRefusalLifted(options: SpaceBrokerOptions, filesFingerprint
 export function bindingSpaceRefusal(space: Pick<VectorSpace, 'spaceId'>, options: SpaceBrokerOptions): SpaceRefusalRecord | null {
   const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
   const receiptPath = options.artifactReceiptPath ?? modelArtifactReceiptPath(modelsRoot);
-  const runtimeDirectory = spaceRuntimeDirectory(options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch().path, space);
-  return refusalBinds(readSpaceRefusal(runtimeDirectory), spaceModelFiles(modelsRoot, receiptPath));
+  try {
+    const runtimeDirectory = spaceRuntimeDirectory(options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch().path, space);
+    return refusalBinds(readSpaceRefusal(runtimeDirectory), spaceModelFiles(modelsRoot, receiptPath));
+  } catch { return null; } // no qualified reading is not evidence of a setup refusal
 }
 /** Apply a binding refusal to the space's health cell. */
 export function markSpaceRefused(spaceId: string, refused: SpaceRefusalRecord): void {
@@ -111,9 +117,8 @@ export function spaceBrokerPrecondition(space: VectorSpace, options: SpaceBroker
   if (space.label !== 'Qwen3-Embedding-8B/q8_0/tq1') return 'binding_not_admitted';
   // No CPU path (2.2.5): CPU-only computers keep their own nomic space.
   if ((options.embeddingMode ?? 'gpu') !== 'gpu') return 'space_unavailable_here';
-  // The pinned engine build is Windows x64 CUDA only.
-  if (platform.os !== 'win32' || platform.arch !== 'x64') return 'space_unavailable_here';
-  if (!isLlamaUnitItems(options.unitItems ?? bindingCostFor(LLAMA_BINDING)!.unitItems)) return 'binding_not_admitted';
+  if (!['win32', 'linux'].includes(platform.os) || platform.arch !== 'x64') return 'space_unavailable_here';
+  if (!isLlamaUnitItems(options.unitItems ?? bindingCostFor(llamaProducingBinding(platform.os))!.unitItems)) return 'binding_not_admitted';
   return null;
 }
 
@@ -125,7 +130,9 @@ export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptio
   const unitItems = (options.unitItems ?? cost.unitItems) as LlamaUnitItems;
   const profile = buildLlamaComparedCore(unitItems);
   const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
-  const runtimeDirectory = spaceRuntimeDirectory(options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch().path, space);
+  let runtimeDirectory: string;
+  try { runtimeDirectory = spaceRuntimeDirectory(options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch().path, space); }
+  catch { return { ok: false, reason: 'space_unavailable_here' }; }
   const idleShutdownMs = options.idleShutdownMs ?? cost.idleRetirementMs;
 
   if (options.realmShared) {
@@ -170,7 +177,8 @@ export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptio
       // artifact check so a capacity refusal is not re-probed on every call.
       const refused = refusalBinds(readSpaceRefusal(runtimeDirectory), modelFiles);
       if (refused !== null) { markSpaceRefused(space.spaceId, refused); return false; }
-      const verified = await verifyModelArtifacts(modelsRoot, { receiptPath });
+      const verified = await verifyModelArtifacts(modelsRoot, { receiptPath,
+        ...(process.platform === 'linux' ? { artifacts: [QWEN3_8B_GGUF, ...llamaRuntimeArtifacts('linux')] } : {}) });
       if (verified.ok) return true;
       samsDebug.info('embedding-broker', 'space artifacts refused', { space: space.label, reason: verified.reason });
       // Capture after verification, including any receipt it rewrote, so only a subsequent metadata change retries.

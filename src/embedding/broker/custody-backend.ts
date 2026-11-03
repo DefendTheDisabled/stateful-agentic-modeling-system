@@ -758,7 +758,7 @@ export interface LinuxCustodyBackend {
   admitWorkerGeneration(actualChild: number, workerGeneration: string, ack: unknown): LinuxWorkerGenerationCustody | null;
   /** Synchronous independent verification/publication; current is rechecked at
    * publication. No permission can race a generation's termination fence. */
-  admitServer(actualWorker: number, workerGeneration: string, ack: unknown, current: () => boolean): unknown | null;
+  admitServer(actualWorker: number, workerGeneration: string, ack: unknown, current: () => boolean): import('./protocol.js').LinuxServerGoFrame | null;
   markWorkerServing(workerGeneration: string): boolean;
   readStartupDetail(): BrokerStartupDetail | null;
   retire(): boolean;

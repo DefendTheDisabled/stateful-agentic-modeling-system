@@ -348,7 +348,8 @@ export class LinuxCustody implements LinuxCustodyBackend {
     let held: LinuxProcessReference | null = null;
     try {
       const ack = parseLinuxGuard(JSON.stringify(rawAck)), record = this.ownRecord();
-      if (!ack || ack.type !== 'guarded' || ack.pid !== actualChild || !/^[0-9a-f]{32}$/.test(workerGeneration)) return null;
+      if (!ack || ack.type !== 'guarded' || ack.pid !== actualChild || !/^[0-9a-f]{32}$/.test(workerGeneration)
+        || (this.kind === 'llama' && this.#fenced.has(workerGeneration))) return null;
       const identity: LinuxWorkerIdentity = { pid: actualChild, startTicks: ack.startTicks, generation: workerGeneration };
       if (!this.#attempt || !record.workerAttempt || !sameWorkerAttempt(identity, this.#attempt)
         || !sameWorkerAttempt(identity, record.workerAttempt)) return null;
