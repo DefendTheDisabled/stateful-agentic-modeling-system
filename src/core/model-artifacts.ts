@@ -85,6 +85,18 @@ export const LLAMA_CPP_FILES: readonly ModelArtifact[] = Object.freeze(LLAMA_FIL
   Object.freeze({ path: `${LLAMA_CPP_BUILD.directory}/${name}`, bytes, sha256 })));
 export const QWEN3_8B_ARTIFACTS: readonly ModelArtifact[] = Object.freeze([QWEN3_8B_GGUF, ...LLAMA_CPP_FILES]);
 
+/** CP-stm-121 contracts (b)/(e). Part A supplies the pinned Linux closure at integration. */
+export function llamaBuildFor(platform: string = process.platform): Readonly<{ tag: string; commit: string; directory: string }> {
+  return platform === 'linux' ? { ...LLAMA_CPP_BUILD, directory: 'llama.cpp/b11811-ubuntu-cuda-13.4-x64' } : LLAMA_CPP_BUILD;
+}
+export function llamaServerExecutable(modelsRoot: string, platform: string = process.platform): string {
+  return join(modelsRoot, llamaBuildFor(platform).directory, platform === 'linux' ? 'llama-server' : 'llama-server.exe');
+}
+export function llamaRuntimeArtifacts(platform: string = process.platform): readonly ModelArtifact[] {
+  // Empty is deliberately ineligible, never permission to execute unpinned Linux bytes.
+  return platform === 'linux' ? [] : LLAMA_CPP_FILES.filter(file => /\/(?:llama-server\.exe|.*\.dll)$/.test(file.path));
+}
+
 interface ArtifactStamp extends ModelArtifact { readonly mtimeNs: string }
 export interface ModelArtifactReceipt { readonly version: 1; readonly files: readonly ArtifactStamp[] }
 export type ArtifactVerification = {
