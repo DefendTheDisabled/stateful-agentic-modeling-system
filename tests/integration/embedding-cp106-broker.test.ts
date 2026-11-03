@@ -56,7 +56,7 @@ const cpu = buildComparedCore({ ...gpu, dtype: 'q8', executionProvider: 'cpu', m
 const vector = () => { const v = new Float32Array(768); v[0] = 1; return v; };
 const sleep = (ms = 5) => new Promise<void>(resolve => setTimeout(resolve, ms));
 let ordinal = 0;
-function directory(name: string) { const dir = join(root, `${++ordinal}-${name}`); mkdirSync(dir, { recursive: true }); return dir; }
+function directory(name: string) { const dir = join(root, `${++ordinal}-${name}`); mkdirSync(dir, { recursive: true, mode: 0o700 }); return dir; }
 function electionRig(name: string) {
   const dir = directory(name), boot = Date.now() - 1_000_000;
   let now = Date.now();
@@ -150,12 +150,12 @@ describe('CP106 G-SCHED — real election and durable boundaries', () => {
     expect((await elect({ ...same.request, userAuthorizedGpu: true }, same.deps)).status).toBe('elected');
   });
   test('invalid recovery is rewritten, unreadable recovery refuses; malformed generations still refuses', async () => {
-    const r = electionRig('invalid'); writeFileSync(join(r.dir, 'gpu-recovery'), '{"bad":true}');
+    const r = electionRig('invalid'); writeFileSync(join(r.dir, 'gpu-recovery'), '{"bad":true}', { mode: 0o600 }); // private, so Linux reads its content
     expect((await elect(r.request, r.deps)).status).toBe('elected'); expect(readGpuRecovery(r.dir).status).toBe('ok');
     const u = electionRig('unreadable'); u.fail();
     writeGpuRecovery(u.dir, advanceGpuRecovery(null, u.now(), u.boot, { generationsOpened: 1 }));
     expect((await elect(u.request, { ...u.deps, verifyAcl: path => !path.endsWith('gpu-recovery') })).status).toBe('records_unusable');
-    const g = electionRig('bad-generations'); writeFileSync(join(g.dir, 'generations'), 'broken');
+    const g = electionRig('bad-generations'); writeFileSync(join(g.dir, 'generations'), 'broken', { mode: 0o600 });
     expect((await elect(g.request, g.deps)).status).toBe('records_unusable');
   });
   test('live winner/lost race writes nothing; killed supervisor is unclean, not scheduled GPU failure', async () => {

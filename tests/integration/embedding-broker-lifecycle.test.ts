@@ -276,7 +276,7 @@ describe('CP-063 §9.1 item 14 — the bound survives supervisor exit', () => {
     expect(generations(clean.dir).failureCount).toBe(0);
   });
 
-  test('`failure_bound_reached` bounds election; `gpu_context_lost` falls back to CPU', async () => {
+  test('`failure_bound_reached` bounds election; `gpu_context_lost` schedules a GPU recovery wait, CPU unaffected', async () => {
     // Two distinct exit classes with two distinct consequences (4.11.5, 4.11.6).
     const h = harness('bound-exitclass');
     expect((await electOnce(h)).status).toBe('elected');
@@ -291,31 +291,30 @@ describe('CP-063 §9.1 item 14 — the bound survives supervisor exit', () => {
     // 4.11.6 - the posture must survive the supervisor that observed the loss. A fresh client,
     // with no memory of that supervisor, still inherits it through the record.
     const g = harness('bound-gpu');
-    expect((await electOnce(g)).status).toBe('elected');
+    // CP-stm-106 keys the recovery schedule to this boot. The harness clock starts at
+    // 1_000_000 ms, so a boot epoch derived from the host's real uptime is negative on a
+    // long-running host (the schedule then reads invalid and nothing waits) and positive
+    // within ~16 minutes of boot. Pin the boot so the arm discriminates on every host.
+    const electG = (extra: Partial<Parameters<typeof elect>[0]> = {}) => elect(
+      { runtimeDirectory: g.dir, executionProvider: 'cpu', lockWaitMs: 50, ...extra },
+      { ...g.deps, bootEpochMs: () => 0 });
+    expect((await electG()).status).toBe('elected');
     writeSupervisorExit(g.dir, 'gpu_context_lost');
     g.now += 10_000;
 
-    // A CPU successor is unaffected and starts normally.
-    expect((await electOnce(g)).status).toBe('elected');
+    // A CPU successor is unaffected and starts normally; it records the GPU loss once.
+    expect((await electG()).status).toBe('elected');
 
-    // **CORRECTED at Rev 45: a GPU request now ELECTS rather than being refused.**
-    //
-    // This expected `gpu_blocked` through Rev 44, and that refusal was the defect: after a
-    // device loss it started no supervisor at all, so embedding stayed unavailable until an
-    // explicit reset. The user's ruling is one GPU retry THEN CPU, and 4.10 already said so -
-    // *"records blocked GPU posture and starts CPU/q8 instead."* The successor runs CPU by
-    // construction, since no argv flag carries a provider to a spawned supervisor.
+    // CP-stm-106 replaces Rev 45's one-retry-then-CPU rule: GPU loss schedules a timed GPU
+    // recovery (30 s first) and never latches CPU. An unauthorized GPU request inside the
+    // wait is refused; the user's GPU authorization bypasses it; after the deadline an
+    // ordinary GPU request elects again.
     g.now += 10_000;
-    const gpu = await electOnce(g, { executionProvider: 'webgpu' });
-    expect(gpu.status).toBe('elected');
-
-    // Authorization still elects - but note it no longer DISCRIMINATES here, because the
-    // unauthorized request directly above now elects too. What authorization changes is which
-    // binding the supervisor runs, which the elector never observes; that is asserted against
-    // `resolveStartBinding` in `embedding-broker-gpu-posture.test.ts`.
+    expect((await electG({ executionProvider: 'webgpu' })).status).toBe('gpu_blocked');
     g.now += 10_000;
-    const authorized = await electOnce(g, { executionProvider: 'webgpu', userAuthorizedGpu: true });
-    expect(authorized.status).toBe('elected');
+    expect((await electG({ executionProvider: 'webgpu', userAuthorizedGpu: true })).status).toBe('elected');
+    g.now += 10_000;
+    expect((await electG({ executionProvider: 'webgpu' })).status).toBe('elected');
   });
 
   test('a corrupt `generations` record fails closed — it is never replaced with a fresh one', async () => {

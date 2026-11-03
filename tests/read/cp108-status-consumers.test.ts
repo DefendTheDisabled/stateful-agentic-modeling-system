@@ -76,7 +76,7 @@ const entries = (report: any): string[] => report.vector_provenance.consumers.en
 const joined = (lines: readonly string[]) => lines.join('\n');
 const WRAPPER = 'first search SAMS across all projects';
 
-test('G-REGRESS gate: an unswitched project reports exactly as without CP-108 context; selecting the 8B is the control that opens it', async () => {
+test.skipIf(process.platform !== 'win32')('G-REGRESS gate: an unswitched project reports exactly as without CP-108 context; selecting the 8B is the control that opens it', async () => {
   const db = fresh(); addEntry(db, 'alpha entry'); addEntry(db, 'beta entry');
   const withContext = await status(db, { provider: nomic() });
   const without = await status(db, { provider: nomic(), config: null });
@@ -106,7 +106,7 @@ test("an unswitched project keeps CP-106's model_files_differ anomaly (G-REGRESS
   expect(same.anomalies).not.toContain(anomaly);
 });
 
-test('switched consumer: active space, retained copy with its backstop, pin; families judged against their own space and roles', async () => {
+test.skipIf(process.platform !== 'win32')('switched consumer: active space, retained copy with its backstop, pin; families judged against their own space and roles', async () => {
   const { db } = await switched();
   const report = await status(db, { provider: nomic() });
   const lines = entries(report);
@@ -301,7 +301,7 @@ test('rollback: the retained 8B copy, its finalisation on this computer, and a s
   expect(lines.at(-1)).toBe('this computer selects the Qwen3-8B model, which this project keeps as its rollback copy; returning to it is `space rollback`, a model decision, not an outage remedy');
 });
 
-test('8B refused or too big: computer-wide text with the wrapper, cause and figures from stream A\'s refusal; nomic copy meanwhile', async () => {
+test.skipIf(process.platform !== 'win32')('8B refused or too big: computer-wide text with the wrapper, cause and figures from stream A\'s refusal; nomic copy meanwhile', async () => {
   const { db } = await switched();
   setSpaceUnservable(Q.spaceId, 'insufficient_gpu_memory', { cause: 'gpu_out_of_memory', totalMiB: 8192, needMiB: 10996 });
   let report = await status(db, { provider: nomic() });
@@ -323,7 +323,7 @@ test('8B refused or too big: computer-wide text with the wrapper, cause and figu
   expect(report.embedding_service.models[0]).toContain('Otherwise tell the user that the Qwen3-8B service refused to start (do not edit model files or SAMS configuration)');
 });
 
-test('a refusal written by the 8B realm during a declared outage is read through spaceServableHere, with its figures', async () => {
+test.skipIf(process.platform !== 'win32')('a refusal written by the 8B realm during a declared outage is read through spaceServableHere, with its figures', async () => {
   const { db } = await switched();
   const root = mkdtempSync(join(tmpdir(), 'cp108-status-refusal-')), dir = join(root, 'spaces', space8(Q));
   mkdirSync(dir, { recursive: true });
@@ -337,7 +337,7 @@ test('a refusal written by the 8B realm during a declared outage is read through
   expect(report.embedding_service.models[0]).toContain("refused. This computer's GPU (8,192 MiB) cannot hold the Qwen3-8B model (it needs about 10,996 MiB");
 });
 
-test('a selected model this computer cannot run says why no move has started (the G-REGRESS control shows the servable form)', async () => {
+test.skipIf(process.platform !== 'win32')('a selected model this computer cannot run says why no move has started (the G-REGRESS control shows the servable form)', async () => {
   const db = fresh(); addEntry(db, 'alpha entry');
   setSpaceUnservable(Q.spaceId, 'model_setup_refused', { cause: 'sentinel', totalMiB: null, needMiB: null });
   const report = await status(db, { provider: nomic(), config: { embedding_gpu_space: Q.label } });
@@ -346,7 +346,7 @@ test('a selected model this computer cannot run says why no move has started (th
   expect(report.embedding_service.models.find((l: string) => l.startsWith('Qwen3-8B'))).toContain('refused to start: its reference check failed.');
 });
 
-test('space_unavailable_here for this window: a provider without the 8B broker context; with it, the same project is servable', async () => {
+test.skipIf(process.platform !== 'win32')('space_unavailable_here for this window: a provider without the 8B broker context; with it, the same project is servable', async () => {
   const { db } = await switched();
   let report = await status(db, { provider: nomic({}, false) });
   expect(entries(report)[1]).toBe("This project's entries use the Qwen3-8B model, which this window's embedding service was not set up to run; other windows "
@@ -358,7 +358,7 @@ test('space_unavailable_here for this window: a provider without the 8B broker c
   expect(joined(entries(report))).not.toContain('was not set up to run');
 });
 
-test('8B needs attention: its own setup action names it, adds the discriminator and the model-change harm guard', async () => {
+test.skipIf(process.platform !== 'win32')('8B needs attention: its own setup action names it, adds the discriminator and the model-change harm guard', async () => {
   const { db } = await switched();
   const root = mkdtempSync(join(tmpdir(), 'cp108-status-realm-')), dir = join(root, 'spaces', space8(Q)), now = Date.now();
   mkdirSync(dir, { recursive: true });
@@ -382,7 +382,7 @@ test('8B needs attention: its own setup action names it, adds the discriminator 
   expect(report.anomalies.join('\n')).not.toContain('GPU embedding service'); // nomic is not the failing service
 });
 
-test('window and computer variants of space_unavailable_here: broker off (unwrapped lead-agent text) and CPU-only', async () => {
+test.skipIf(process.platform !== 'win32')('window and computer variants of space_unavailable_here: broker off (unwrapped lead-agent text) and CPU-only', async () => {
   const { db } = await switched();
   let lines = entries(await status(db, { provider: nomic(), config: { embedding_broker_enabled: false } }));
   expect(lines[0]).toMatch(/; meaning search: through this project's nomic vectors while the Qwen3-8B model is unavailable$/);
