@@ -97,7 +97,7 @@ async function checkModelArtifacts(root: string, options: ArtifactVerificationOp
 export async function verifyModelArtifactSubset(root: string, artifacts: readonly ModelArtifact[],
   options: { readonly receiptPath?: string; readonly receiptPaths?: readonly string[]; readonly signal?: AbortSignal } = {}): Promise<ArtifactVerification> {
   let prior: ModelArtifactReceipt | null = null;
-  for (const receiptPath of options.receiptPath ? [options.receiptPath] : options.receiptPaths ?? [modelArtifactReceiptPath(root)]) {
+  for (const receiptPath of options.receiptPath != null ? [options.receiptPath] : options.receiptPaths ?? [modelArtifactReceiptPath(root)]) {
     options.signal?.throwIfAborted();
     try {
       const parsed = JSON.parse(await readFile(receiptPath, 'utf8'));

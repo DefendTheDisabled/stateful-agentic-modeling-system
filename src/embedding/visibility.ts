@@ -254,7 +254,8 @@ export function defaultSelectionStatusText(snapshot: DefaultSelectionSnapshot, c
     line += ` The current records select a ${next.mode === 'gpu' ? `GPU/${modelName(next.gpuSpace)}` : 'processor/nomic'} default; that change takes effect at the next start (a SAMS process/plugin start, not a new chat). A tier change re-embeds unpinned projects in the background.`;
   if ((effective?.mode ?? snapshot.selection.mode) === 'cpu_only') line += ' Existing GPU-space projects are not re-spaced automatically; they match words until explicitly re-spaced for the processor.';
   const modeOverride = effective?.mode && effective.mode !== snapshot.selection.mode && ['global', 'custom'].includes(effective.modeSource ?? '');
-  const spaceOverride = effective?.gpuSpace && effective.gpuSpace.split('@')[0] !== snapshot.selection.gpuSpace.split('@')[0];
+  const defaultId = llamaModelForSpace(snapshot.selection.gpuSpace)?.spaceId;
+  const spaceOverride = effective?.gpuSpace && effective.gpuSpace !== snapshot.selection.gpuSpace && effective.gpuSpace !== defaultId;
   if (modeOverride || spaceOverride) {
     const keys = [modeOverride ? effective?.modeKey ?? 'computer mode key' : null, spaceOverride ? 'embedding_gpu_space' : null].filter(Boolean).join(' and ');
     const space = effective?.mode === 'cpu_only' ? labelFor('cpu/q8')! : effective?.gpuSpace ?? snapshot.selection.gpuSpace;

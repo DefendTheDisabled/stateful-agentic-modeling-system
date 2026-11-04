@@ -3,7 +3,7 @@ import { expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { prepareModelArtifacts, modelArtifactReceiptPath, QWEN3_06B_GGUF, QWEN3_8B_GGUF } from '../../src/core/model-artifacts.js';
+import { prepareModelArtifacts, verifyModelArtifactSubset, modelArtifactReceiptPath, QWEN3_06B_GGUF, QWEN3_8B_GGUF } from '../../src/core/model-artifacts.js';
 import { measureCudaGpu, measureVulkanGpu, verifyGpuDetectionArtifacts } from '../../src/embedding/gpu-detection.js';
 import { claimGpuProbe, GPU_PROBE_CLAIM_STALE_MS } from '../../src/embedding/gpu-detection-claim.js';
 import { GPU_DETECTION_SCHEMA, GPU_DETECTION_RECORD_FILE, GPU_DETECTION_VULKAN_RECORD_FILE, defaultEmbeddingSelection,
@@ -11,7 +11,7 @@ import { GPU_DETECTION_SCHEMA, GPU_DETECTION_RECORD_FILE, GPU_DETECTION_VULKAN_R
 import { GpuStderrClassifier } from '../../src/embedding/broker/gpu-incidents.js';
 import { ServerOutput } from '../../src/embedding/broker/llama-native.js';
 import { defaultSelectionStatusText } from '../../src/embedding/visibility.js';
-import { NOMIC_GPU_SPACE_LABEL, labelFor } from '../../src/embedding/vector-space.js';
+import { NOMIC_GPU_SPACE_LABEL, QWEN3_8B_SPACE, labelFor } from '../../src/embedding/vector-space.js';
 import { getStatus } from '../../src/read/status.js';
 import { migratedDb } from '../fixtures/cp108-families.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
@@ -37,6 +37,11 @@ test('S1 only a 0.6B whole receipt: zero runtime rehash, tampering still caught;
   writeFileSync(join(r.modelsRoot, 'server'), 'WRONG!');
   expect(await verifyGpuDetectionArtifacts(r.modelsRoot, r.artifacts, 'llamacpp-cuda')).toMatchObject({ ok: false, reason: 'artifact_hash' });
   expect(readFileSync(path, 'utf8')).toBe(bytes);
+  // Preserve the old nullish (not truthy) explicit-path semantics, even when the default cache would match.
+  const c = rig(), defaultReceipt = modelArtifactReceiptPath(c.modelsRoot); mkdirSync(dirname(defaultReceipt), { recursive: true });
+  expect((await prepareModelArtifacts(c.modelsRoot, { artifacts: c.artifacts, receiptPath: defaultReceipt })).ok).toBe(true);
+  expect(await verifyModelArtifactSubset(c.modelsRoot, c.artifacts)).toMatchObject({ ok: true, rehashed: 0 });
+  expect(await verifyModelArtifactSubset(c.modelsRoot, c.artifacts, { receiptPath: '' })).toMatchObject({ ok: true, rehashed: 2 });
 });
 test('C9 nomic samples are byte-identical to the 5f7d6b1b classifier snapshots; Vulkan-only extensions stay scoped', () => {
   // Frozen outcomes from 5f7d6b1b PATTERNS (before CP122's Vulkan alternatives).
@@ -103,6 +108,8 @@ test('S3/C6 status discloses Vulkan budget semantics and the effective explicit 
   expect(text).toContain('overridden by the explicit embedding_gpu_space'); expect(text).toContain(`effective space: ${NOMIC_GPU_SPACE_LABEL}`);
   expect(defaultSelectionStatusText(snapshot, facts, { ...effective, mode: 'cpu_only' })).toContain(labelFor('cpu/q8')!);
   expect(defaultSelectionStatusText(snapshot, facts, { ...effective, gpuSpace: selection.gpuSpace })).not.toContain('overridden');
+  expect(defaultSelectionStatusText(snapshot, facts, { ...effective, gpuSpace: QWEN3_8B_SPACE.spaceId })).not.toContain('overridden');
+  expect(defaultSelectionStatusText(snapshot, facts, { ...effective, gpuSpace: QWEN3_8B_SPACE.label + '@0000000000000000' })).toContain('overridden');
   const noGpu = { ...facts, record: { state: 'no_measurement' as const }, vulkanRecord: { state: 'ok' as const,
     value: { schema: GPU_DETECTION_SCHEMA, machineId: MACHINE, measuredAtMs: 1, measuredBootId: BOOT, measuredBuild: 'b11811', devices: [] } } };
   const cpuDefault = defaultEmbeddingSelection('win32', noGpu), modeText = defaultSelectionStatusText({ facts: noGpu, selection: cpuDefault }, noGpu,
