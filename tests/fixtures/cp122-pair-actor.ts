@@ -12,7 +12,7 @@ const seen: unknown[] = [];
 plugin({ name: 'cp122-test-only-qualified-model', setup(build) {
   build.onLoad({ filter: /[/\\]embedding[/\\]llama-models\.ts$/ }, async args => {
     let source = await Bun.file(args.path).text();
-    const pending = "model(QWEN3_4B_GGUF, '4B', 2560, false, { 1: 5250 }, null, null, 'llama-sentinels-4b-data.json', false)";
+    const pending = "model(QWEN3_4B_GGUF, '4B', 2560, false, { 1: 5250 }, null, null, 'llama-sentinels-4b-data.json', true)";
     assert.equal(source.split(pending).length, 2, 'test substitution must match exactly once');
     source = source.replace(pending, `model(QWEN3_4B_GGUF, '4B', 2560, true, { 1: 5250 },
       Object.freeze({ ...QWEN3_8B_CALIBRATION,

@@ -30,20 +30,22 @@ test('T4 frozen older table/resolver rejects 4B; new pair resolver identifies it
   expect(bindingDescription('llamacpp-cuda/q8_0', 'constructor')).toBeNull();
   expect(spaceFromAttribution({ ...attribution, modelArtifactManifest: 'constructor' })).toBeNull();
 });
-test('pending setup cannot be bypassed by flipping enabled or by another model admission', () => {
+test('setup state: enabled 0.6B has its real packet; missing 4B calibration and synthetic unqualified memory fail closed', () => {
   const eight = LLAMA_MODELS[QWEN3_8B_GGUF.sha256]!;
-  const otherwiseReady = { ...four, enabled: true, calibration: { ...eight.calibration!, spaceId: four.spaceId }, owl: eight.owl };
-  expect(llamaModelEnabled(otherwiseReady)).toBe(false); // positive-valued P2 placeholder is still unmeasured
+  const otherwiseReady = { ...four, enabled: true, memoryQualified: false, calibration: { ...eight.calibration!, spaceId: four.spaceId }, owl: eight.owl };
+  expect(llamaModelEnabled(otherwiseReady)).toBe(false); // positive-valued but explicitly unqualified synthetic memory
   expect(llamaModelEnabled({ ...otherwiseReady, memoryQualified: true })).toBe(true); // synthetic complete control, not qualification evidence
   expect(llamaModelEnabled(LLAMA_MODELS[QWEN3_8B_GGUF.sha256]!)).toBe(true);
-  for (const model of [four, small]) {
-    expect(model.enabled).toBe(false);
-    expect(llamaModelEnabled({ ...model, enabled: true })).toBe(false);
-    expect(admittedBindings('gpu', model.artifact.sha256)).not.toContain('llamacpp-cuda/q8_0');
-    expect(() => requireLlamaBinding(buildLlamaComparedCore(1, 'win32', incumbentLlamaSelection(model.artifact.sha256)))).toThrow();
-  }
+  expect(four.enabled).toBe(false); expect(four.memoryQualified).toBe(true);
+  expect(llamaModelEnabled({ ...four, enabled: true })).toBe(false);
+  expect(admittedBindings('gpu', four.artifact.sha256)).not.toContain('llamacpp-cuda/q8_0');
+  expect(() => requireLlamaBinding(buildLlamaComparedCore(1, 'win32', incumbentLlamaSelection(four.artifact.sha256)))).toThrow();
+  expect(small.enabled).toBe(true); expect(llamaModelEnabled(small)).toBe(true);
+  expect(admittedBindings('gpu', small.artifact.sha256)).toContain('llamacpp-cuda/q8_0');
+  expect(() => requireLlamaBinding(buildLlamaComparedCore(1, 'win32', incumbentLlamaSelection(small.artifact.sha256)))).not.toThrow();
   expect(four.calibration).toBeNull(); expect(four.owl).toBeNull();
-  expect(small.calibration!.sentinels).toHaveLength(0);
+  expect(small.calibration!.sentinels).toHaveLength(8);
+  expect(small.calibration!.sentinelProvenance).toMatch(/^[0-9a-f]{64}$/);
 });
 test('P1/P5 pins, calibration, OWL, native widths and U=1-only capacities have explicit sources', () => {
   expect(llamaModelArtifacts(four.artifact.sha256)).toEqual([QWEN3_4B_GGUF]);

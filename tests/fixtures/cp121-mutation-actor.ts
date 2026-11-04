@@ -7,10 +7,10 @@ import { join } from 'node:path';
 const root = process.argv[2]!, mutation = process.argv[3] ?? 'control';
 // B's calibration runs on the production admitted policy (G1 admitted the Linux row).
 const mutations: Record<string, [string, string, string]> = {
-  unreadable_cpu: ['default-selection.ts', "basis.kind === 'detected_gpu' || basis.kind === 'record_unreadable' ? 'gpu' : 'cpu_only'", "basis.kind === 'detected_gpu' ? 'gpu' : 'cpu_only'"],
+  unreadable_cpu: ['default-selection.ts', "? selected('gpu', DEFAULT_ENGINE_GPU_SPACE, { kind: 'record_unreadable', path: facts.recordPath, needMiB })", "? selected('cpu_only', DEFAULT_ENGINE_GPU_SPACE, { kind: 'record_unreadable', path: facts.recordPath, needMiB })"],
   first_device: ['default-selection.ts', "record?.devices.find(d => d.backend === 'CUDA' && d.index === 0)", 'record?.devices[0]'],
-  failed_exit_success: ['gpu-detection-linux.ts', "if (probe.exitCode !== 0) { check = result('failed', 'probe_failed'); return check; }", '/* mutant ignores nonzero exit */'],
-  failed_writer_erases: ['gpu-detection-linux.ts', '// Failures write only this file.', "if (previous) await publish(join(root, GPU_DETECTION_RECORD_FILE), encodeGpuDetectionRecord({ ...previous, devices: [] }));\n    // Failures write only this file."],
+  failed_exit_success: ['gpu-detection.ts', "if (probe.exitCode !== 0) { check = result('failed', 'probe_failed'); return check; }", '/* mutant ignores nonzero exit */'],
+  failed_writer_erases: ['gpu-detection.ts', '// Failures write only this file.', "if (previous) await publishGpuDetection(root, backend, { ...previous, devices: [] });\n    // Failures write only this file."],
   subset_rewrites: ['model-artifacts.ts', 'return { ok: true, receipt: { version: 1, files }, rehashed, receiptPersisted: prior !== null && rehashed === 0 };',
     'await writeFile(options.receiptPath ?? modelArtifactReceiptPath(root), JSON.stringify({ version: 1, files }));\n  return { ok: true, receipt: { version: 1, files }, rehashed, receiptPersisted: true };'],
   served_os_ignored: ['client.ts', "const servedBinding = served.executionProvider === 'llamacpp-cuda' && (served.os as string) === 'linux'\n      ? 'llamacpp-cuda-linux/q8_0' : formatProfileBinding(served);", 'const servedBinding = formatProfileBinding(served);'],
@@ -43,7 +43,7 @@ const facts = { recordPath: join(root, selection.GPU_DETECTION_RECORD_FILE), mac
   record: { state: 'ok' as const, value: record }, lastCheck: null };
 assert.equal(selection.defaultEmbeddingSelection('linux', { ...facts, record: { state: 'record_unreadable' } }).mode, 'gpu', 'unreadable_cpu');
 assert.equal(selection.defaultEmbeddingSelection('linux', { ...facts, record: { state: 'ok', value: { ...record,
-  devices: [device(33474, 'Vulkan'), device(8192)] } } }).mode, 'cpu_only', 'first_device');
+  devices: [{ ...device(33474), index: 1 }, device(8192)] } } }).mode, 'cpu_only', 'first_device');
 assert(!defaultSelectionStatusText({ facts, selection: selection.defaultEmbeddingSelection('linux', facts) }, {
   ...facts, lastCheck: { bootId, atMs: 999, outcome: 'failed' },
 }).includes('not currently observed'), 'stale_check');

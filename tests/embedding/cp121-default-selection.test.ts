@@ -17,7 +17,7 @@ test('CP121 decision table: CUDA0 at need, one MiB below, missing, foreign and d
   const need = 9836;
   for (const [input, mode, basis] of [
     [facts({ record: { state: 'ok', value: record({ devices: [device(need)] }) } }), 'gpu', 'detected_gpu'],
-    // Below the 8B need the smaller tiers physically fit but remain disabled pending CP-122 setup; FC-3 reports them as unadmitted.
+    // Below the 8B need smaller tiers fit, but neither has Linux admission (4B also lacks P4); FC-3 reports unadmitted.
     [facts({ record: { state: 'ok', value: record({ devices: [device(need - 1)] }) } }), 'cpu_only', 'gpu_unadmitted'],
     [facts(), 'cpu_only', 'no_measurement'],
     [facts({ record: readGpuDetectionRecord('fixture', MACHINE, () => encodeGpuDetectionRecord(record({ machineId: '2'.repeat(32) }))) }), 'cpu_only', 'no_measurement'],

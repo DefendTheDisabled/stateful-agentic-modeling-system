@@ -1,5 +1,5 @@
 /** CP-stm-122: finite, immutable engine launch transport; no probing or runtime acquisition. */
-import { QWEN3_8B_GGUF } from '../../core/model-artifacts.js';
+import { QWEN3_8B_GGUF } from '../../core/model-artifact-data.js';
 import { llamaModel } from '../llama-models.js';
 export function isLlamaProvider(provider: unknown): provider is LlamaLaunchSelection['provider'] {
   return provider === 'llamacpp-cuda' || provider === 'llamacpp-vulkan';

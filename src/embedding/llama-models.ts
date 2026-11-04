@@ -2,7 +2,7 @@
  * Binding identifies a producer; the GGUF manifest identifies its model.
  */
 import { createHash } from 'node:crypto';
-import { QWEN3_8B_GGUF, QWEN3_4B_GGUF, QWEN3_06B_GGUF, type ModelArtifact } from '../core/model-artifacts.js';
+import { QWEN3_8B_GGUF, QWEN3_4B_GGUF, QWEN3_06B_GGUF, type ModelArtifact } from '../core/model-artifact-data.js';
 import { QI1_QUERY_INSTRUCTION } from './text-preparation.js';
 import { LLAMA_SENTINEL_SOURCE, sentinelsForModel, sentinelSourceForModel } from './broker/llama-sentinels.js';
 import type { SpaceCalibration, CalibrationValue } from './space-calibration.js';

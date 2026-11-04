@@ -1,5 +1,5 @@
 /** Model-free binding costs shared by calibration, the client and the queue. */
-import { QWEN3_8B_GGUF } from '../core/model-artifacts.js';
+import { QWEN3_8B_GGUF } from '../core/model-artifact-data.js';
 import { LLAMA_MODELS, llamaModel } from './llama-models.js';
 export interface BindingCost {
   readonly binding: string;

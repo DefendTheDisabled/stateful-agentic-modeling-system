@@ -7,10 +7,10 @@ const mutation = process.argv[2] ?? 'control';
 const mutations: Record<string, [string, string, string]> = {
   profile_os: ['llama-profile.ts', "os: platform === 'linux' ? 'linux' : 'windows'", "os: 'windows'"],
   windows_profile: ['llama-profile.ts', "batchSize: 2048, microBatchSize: 2048, os:", "batchSize: 1024, microBatchSize: 2048, os:"],
-  windows_pins: ['model-artifacts.ts', '804f5312996f54cc0740cf0758a57e2ab13d8baaf5e1d473adcab521f8cbb727', '004f5312996f54cc0740cf0758a57e2ab13d8baaf5e1d473adcab521f8cbb727'],
+  windows_pins: ['model-artifact-data.ts', '804f5312996f54cc0740cf0758a57e2ab13d8baaf5e1d473adcab521f8cbb727', '004f5312996f54cc0740cf0758a57e2ab13d8baaf5e1d473adcab521f8cbb727'],
   path_case: ['llama-native.ts', "profile.os === 'linux' ? resolve(value) : resolve(value).toLowerCase()", 'resolve(value).toLowerCase()'],
-  env_leak: ['llama-native.ts', "return { HOME: configRoot, XDG_CONFIG_HOME: configRoot, LLAMA_API_KEY: key };", "return { HOME: configRoot, XDG_CONFIG_HOME: configRoot, LLAMA_API_KEY: key, PATH: source.PATH! };"],
-  wire_admission: ['llama-native.ts', "!admittedBindings('gpu').includes('llamacpp-cuda-linux/q8_0')", "!admittedBindings('gpu').includes('llamacpp-cuda/q8_0')"],
+  env_leak: ['llama-environment.ts', "return { HOME: configRoot, XDG_CONFIG_HOME: configRoot, LLAMA_API_KEY: key };", "return { HOME: configRoot, XDG_CONFIG_HOME: configRoot, LLAMA_API_KEY: key, PATH: source.PATH! };"],
+  wire_admission: ['llama-native.ts', 'bindingAdmitted(binding, model.label)', "bindingAdmitted('llamacpp-cuda/q8_0', model.label)"],
   cause_missing: ['gpu-incidents.ts', "'runtime_library', 'binding_not_admitted'] as const", "'runtime_library'] as const"],
   config_ignored: ['llama-native.ts', "if (/using config file:/i.test(text)) return 'system_config';", "if (/using config file:/i.test(text)) return null;"],
   loader_ignored: ['llama-native.ts', ".test(text)) return 'runtime_library';", '.test(text)) return null;'],

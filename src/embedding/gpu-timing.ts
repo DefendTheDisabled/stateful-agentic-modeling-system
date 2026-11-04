@@ -1,7 +1,7 @@
 /** CP-stm-122: finite per-card/model timing records. No probing, model execution or ambient runtime-root lookup. */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { llamaBuildFor, llamaRuntimeArtifacts } from '../core/model-artifacts.js';
+import { llamaBuildFor, llamaRuntimeArtifacts } from '../core/model-artifact-data.js';
 import { bindingCostFor } from './binding-cost.js';
 import { llamaModel, LLAMA_MODELS } from './llama-models.js';
 import { validMachineId, type DetectionFileReader } from './gpu-identity.js';

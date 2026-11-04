@@ -106,10 +106,12 @@ test('T6 Vulkan profile/device/name/free/offload guards, nonzero index and real 
   }
   expect(spaceBrokerPrecondition(QWEN3_8B_SPACE, { llamaSelection: selection }, { os: 'linux', arch: 'x64' })).toBe('space_unavailable_here');
 });
-test('4B records provisional derived memory without qualification or enabling; status discloses its basis', () => {
+test('4B memory is qualified by provisional derivation, but absent calibration/OWL still prevent enabling; status discloses it', () => {
   const model = LLAMA_MODELS[QWEN3_4B_GGUF.sha256]!;
-  expect(model.memoryQualified).toBe(false); expect(model.memoryProvenance).toMatchObject({ kind: 'derived-provisional' });
+  expect(model.memoryQualified).toBe(true); expect(model.memoryProvenance).toMatchObject({ kind: 'derived-provisional' });
   expect(model.memoryProvenance.source).toContain('4976'); expect(model.enabled).toBe(false);
+  expect(model.memoryProvenance.source).toContain('p2-4B-memory-derivation.json');
+  expect(model.calibration).toBeNull(); expect(model.owl).toBeNull();
   expect(llamaModelEnabled({ ...model, enabled: true })).toBe(false);
   const facts: any = { platform: 'win32', recordPath: 'public', machineId: '1'.repeat(32), bootId: null,
     record: { state: 'no_measurement' }, lastCheck: null };

@@ -1,7 +1,7 @@
 /** CP-stm-106: one admission/store/read boundary for all produced vectors. No model imports. */
 import { createHash } from 'node:crypto';
 import type { Database, SQLQueryBindings } from 'bun:sqlite';
-import { QWEN3_8B_GGUF } from '../core/model-artifacts.js';
+import { QWEN3_8B_GGUF } from '../core/model-artifact-data.js';
 import { LLAMA_MODELS, llamaModel, llamaModelEnabled, type LlamaModel } from './llama-models.js';
 import { bindingAdmitted } from './broker/binding-admissions.js';
 import { physicalVectorRowidsSql, sourcedVectorRowidsSql, vectorFamily, vectorFamilySourcesPresent, type VectorSourceRow } from './vector-family.js';

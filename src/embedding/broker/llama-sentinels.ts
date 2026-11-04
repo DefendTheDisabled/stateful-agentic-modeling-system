@@ -5,7 +5,7 @@
 import data from './llama-sentinels-data.json';
 import data4b from './llama-sentinels-4b-data.json';
 import data06b from './llama-sentinels-06b-data.json';
-import { QWEN3_8B_GGUF, QWEN3_4B_GGUF, QWEN3_06B_GGUF } from '../../core/model-artifacts.js';
+import { QWEN3_8B_GGUF, QWEN3_4B_GGUF, QWEN3_06B_GGUF } from '../../core/model-artifact-data.js';
 
 export interface LlamaSentinel { readonly kind: 'query' | 'document'; readonly text: string; readonly vector: readonly number[] }
 export const LLAMA_SENTINEL_SOURCE = 'e349e979063883379d2d13e96441cec02a2f06f73693c6e16df6ab1fd0e05e23';
