@@ -48,6 +48,7 @@ import { join, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
+import { platformDefaultEmbeddingMode } from '../../src/embedding/mode.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
 const PACKAGE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
@@ -147,6 +148,7 @@ function hostBody(enabled: boolean, provider = 'cpu'): string {
     `  const mod = await import(${JSON.stringify(pathToFileURL(HOST_MODULE).href)});`,
     '  const pair = mod.createEmbeddingProvider({',
     '    embedding_device: "cpu",',
+    `    embedding_mode: ${JSON.stringify(platformDefaultEmbeddingMode())},`,
     `    embedding_broker_enabled: ${String(enabled)},`,
     `    embedding_broker_execution_provider: ${JSON.stringify(provider)},`,
     '  });',

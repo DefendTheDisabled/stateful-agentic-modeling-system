@@ -918,6 +918,16 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     // the realm can suppress or falsify this line.
     healthCarrier,
   });
+  // CP-stm-121: no startup probe, no Windows import, and explicit computer modes suppress measurement.
+  // The existing background abort is first at shutdown; a pending import also observes it before doing work.
+  if (process.platform === 'linux' && resolvedConfig.embedding_mode_source === 'detected') {
+    void Promise.resolve().then(async () => {
+      if (backgroundAbort.signal.aborted) return;
+      const { measureLinuxGpu } = await import('../embedding/gpu-detection-linux.js');
+      if (backgroundAbort.signal.aborted) return;
+      await measureLinuxGpu({ environment, signal: backgroundAbort.signal });
+    }).catch(() => { /* selection remains immutable; a later plugin start retries */ });
+  }
   return state;
 }
 

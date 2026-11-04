@@ -77,6 +77,7 @@ function spaceGate(provider: EmbeddingProvider, spaceId: string): SpaceGate {
   const label = spaceId.split('@')[0];
   const mode = provider.embeddingMode ?? 'gpu';
   if (label === NOMIC_GPU_SPACE_LABEL || label === NOMIC_CPU_LABEL) {
+    if (provider.platformUnavailable) return { kind: 'refused', reason: 'space_unavailable_here' };
     // The tool-layer provider is nomic's composition in this computer's mode; its results carry their own attribution.
     if ((label === NOMIC_GPU_SPACE_LABEL) !== (mode === 'gpu')) return { kind: 'refused', reason: 'space_unavailable_here' };
     return { kind: 'nomic' };

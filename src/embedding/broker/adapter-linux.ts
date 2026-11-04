@@ -9,21 +9,23 @@ import { createHash, randomBytes } from 'node:crypto';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { linuxStartupDetail, type BrokerStartupDetail, type CustodyLaunchRequest,
   type CustodyResult, type ElectionLease, type LinuxCustodyBackend, type LinuxModelOwnerProof,
-  type LinuxWorkerGenerationCustody, type ProcessIdentity, type ProcessLiveness } from './custody-backend.js';
+  type LinuxWorkerGenerationCustody, type LinuxCustodyOwnership, type ProcessIdentity, type ProcessLiveness } from './custody-backend.js';
 import { linuxNative } from './ffi-linux.js';
 import { createLinuxLaunchPipe } from './ffi-linux-launch.js';
 import { readEndpoint, readGenerations } from './failure-record.js';
+import { TREE_DEATH_VERIFICATION_MS } from './constants.js';
 import {
   acquireLinuxLock, ensurePrivateLinuxDirectory, LINUX_GUARD_POLICY, LINUX_OWNERSHIP_SCHEMA,
+  LINUX_LLAMA_GUARD_POLICY, LINUX_LLAMA_OWNERSHIP_SCHEMA, LINUX_SERVER_GUARD_POLICY,
   LinuxProcessReference, linuxRetirementCertificate, parseLinuxOwnership, readLinuxIdentity, readLinuxOwnership,
   repairLinuxModelOwner, sameLinuxIdentity, sameLinuxScope, validateEffectiveLinuxRuntime,
   readPrivateLinuxRecord, parseLinuxStartup, LINUX_STARTUP_SCHEMA,
   verifyLocalLinuxDirectory, verifyPrivateLinuxDirectory, writePrivateLinuxRecord,
-  type LinuxOwnership, type LinuxProcessIdentity, type LinuxScope, type LinuxWorkerIdentity,
+  type LinuxOwnership, type LinuxProcessIdentity, type LinuxScope, type LinuxWorkerIdentity, type LinuxRealmKind,
 } from './linux-ownership.js';
 import {
-  LINUX_RELEASE_SCHEMA, inspectLinuxCorePolicy, parseLinuxGuard, verifyLinuxWorkerGuard,
-  type LinuxWorkerRelease,
+  LINUX_RELEASE_SCHEMA, LINUX_SERVER_RELEASE_SCHEMA, inspectLinuxCorePolicy, parseLinuxGuard, verifyLinuxWorkerGuard,
+  verifyLinuxServerGuard, type LinuxWorkerRelease, type LinuxServerRelease,
 } from './linux-bootstrap.js';
 
 export interface LinuxPathFacts {
@@ -39,13 +41,7 @@ export interface LinuxRestrictedEndpoint {
   readonly identity: { readonly device: string; readonly inode: string };
   close(): Promise<void>;
 }
-export interface LinuxCustodyFacts {
-  readonly platform: 'linux';
-  readonly guarantee: 'exact_admitted_model_owner';
-  readonly guardPolicy: typeof LINUX_GUARD_POLICY;
-  readonly parentDeathSignal: 9;
-  readonly allThreadFilter: 'verified';
-}
+export type LinuxCustodyFacts = LinuxCustodyOwnership;
 export interface LinuxAdmittedWorker {
   readonly identity: LinuxWorkerIdentity;
   readonly ownership: LinuxCustodyFacts;
@@ -66,14 +62,22 @@ export class LinuxCustody implements LinuxCustodyBackend {
   readonly realmId: string;
   #retired = false;
   #attempt: LinuxWorkerIdentity | null = null;
-  constructor(runtimeDirectory: string) {
+  #fenced = new Set<string>();
+  constructor(runtimeDirectory: string, readonly kind: LinuxRealmKind = 'cpu') {
+    if (kind !== 'cpu' && kind !== 'llama') throw new Error('linux_realm_kind_unqualified');
     const qualified = validateEffectiveLinuxRuntime(runtimeDirectory);
     this.runtimeDirectory = qualified.runtimeDirectory;
     this.scope = qualified.scope;
     this.realmId = qualified.realmId;
   }
   acquireLease() { return acquireLinuxLock(this.runtimeDirectory); }
-  readOwnership() { return readLinuxOwnership(this.runtimeDirectory, this.scope, this.realmId); }
+  readOwnership() { return readLinuxOwnership(this.runtimeDirectory, this.scope, this.realmId, this.kind); }
+  private ownerDead(identity: LinuxProcessIdentity | null | undefined): boolean {
+    if (!identity) return true;
+    const capture = LinuxProcessReference.capture(this.scope, { pid: identity.pid, startTicks: identity.startTicks });
+    if (capture.status === 'live') capture.reference.close();
+    return capture.status === 'dead';
+  }
 
   /** Nonmutating checks in the host, before elect/monitor/accounting. */
   preflight(): BrokerStartupDetail | null {
@@ -177,19 +181,21 @@ export class LinuxCustody implements LinuxCustodyBackend {
     if (final.status !== 'ok' || !sameLinuxIdentity(final.record.supervisor, read.record.supervisor)
       || final.record.supervisorGeneration !== read.record.supervisorGeneration
       || final.record.endpoint !== read.record.endpoint) return 'unknown';
-    if (final.record.worker === null) return 'dead';
-    const worker = LinuxProcessReference.capture(this.scope,
-      { pid: final.record.worker.pid, startTicks: final.record.worker.startTicks });
-    if (worker.status === 'live') { worker.reference.close(); return 'alive'; }
-    return worker.status === 'dead' ? 'dead' : 'unknown';
+    for (const identity of [final.record.worker, ...(this.kind === 'llama' ? [final.record.server] : [])]) {
+      if (!identity) continue;
+      const captured = LinuxProcessReference.capture(this.scope, { pid: identity.pid, startTicks: identity.startTicks });
+      if (captured.status === 'live') { captured.reference.close(); return 'alive'; }
+      if (captured.status !== 'dead') return 'unknown';
+    }
+    return 'dead';
   }
 
   /** Existing monitor authorization/lease are caller duties, not conferred by detection. */
-  async repair(timeoutMs = 5000): Promise<boolean> {
+  async repair(timeoutMs = this.kind === 'llama' ? TREE_DEATH_VERIFICATION_MS : 5000): Promise<boolean> {
     const read = this.readOwnership();
     if (read.status === 'absent') return true;
     if (read.status !== 'ok') return false;
-    return (await repairLinuxModelOwner({ expected: read.record, scope: this.scope, realmId: this.realmId,
+    return (await repairLinuxModelOwner({ expected: read.record, scope: this.scope, realmId: this.realmId, kind: this.kind,
       timeoutMs, reread: () => {
         const last = this.readOwnership(); return last.status === 'ok' ? last.record : null;
       } })).safe;
@@ -221,11 +227,14 @@ export class LinuxCustody implements LinuxCustodyBackend {
       if (captured.status !== 'live') throw new Error('linux_supervisor_identity_unavailable');
       observation = captured.reference;
       await observe?.('spawned', identity);
-      const record: LinuxOwnership = { ...this.scope, ...generation,
-        schema: LINUX_OWNERSHIP_SCHEMA, platform: 'linux', realmId: this.realmId, supervisor: identity,
-        worker: null, workerAttempt: null, socketIdentity: null, guardPolicy: LINUX_GUARD_POLICY, phase: 'admitting' };
+      // Keep the CPU /1 property order byte-identical to 34fe8b3d.
+      const cpuRecord = { ...this.scope, ...generation,
+        schema: LINUX_OWNERSHIP_SCHEMA, platform: 'linux' as const, realmId: this.realmId, supervisor: identity,
+        worker: null, workerAttempt: null, socketIdentity: null, guardPolicy: LINUX_GUARD_POLICY, phase: 'admitting' as const };
+      const record: LinuxOwnership = this.kind === 'cpu' ? cpuRecord : { ...cpuRecord,
+        schema: LINUX_LLAMA_OWNERSHIP_SCHEMA, guardPolicy: LINUX_LLAMA_GUARD_POLICY, server: null };
       // Invalid caller metadata must not become a durable, permanently unusable record.
-      if (!parseLinuxOwnership(JSON.stringify(record))) throw new Error('linux_generation_unqualified');
+      if (!parseLinuxOwnership(JSON.stringify(record), this.kind)) throw new Error('linux_generation_unqualified');
       writePrivateLinuxRecord(join(this.runtimeDirectory, 'linux-ownership'), record, 4096);
       await observe?.('ownership_published', identity);
       if (observation.liveness() !== 'alive') throw new Error('linux_supervisor_died_before_commit');
@@ -261,6 +270,7 @@ export class LinuxCustody implements LinuxCustodyBackend {
   }
   private publish(record: LinuxOwnership): void {
     this.ownRecord();
+    if (!parseLinuxOwnership(JSON.stringify(record), this.kind)) throw new Error('linux_generation_unqualified');
     writePrivateLinuxRecord(join(this.runtimeDirectory, 'linux-ownership'), record, 4096);
   }
   private clearStartup(): void {
@@ -339,33 +349,80 @@ export class LinuxCustody implements LinuxCustodyBackend {
     let held: LinuxProcessReference | null = null;
     try {
       const ack = parseLinuxGuard(JSON.stringify(rawAck)), record = this.ownRecord();
-      if (!ack || ack.type !== 'guarded' || ack.pid !== actualChild || !/^[0-9a-f]{32}$/.test(workerGeneration)) return null;
+      if (!ack || ack.type !== 'guarded' || ack.pid !== actualChild || !/^[0-9a-f]{32}$/.test(workerGeneration)
+        || (this.kind === 'llama' && this.#fenced.has(workerGeneration))) return null;
       const identity: LinuxWorkerIdentity = { pid: actualChild, startTicks: ack.startTicks, generation: workerGeneration };
       if (!this.#attempt || !record.workerAttempt || !sameWorkerAttempt(identity, this.#attempt)
         || !sameWorkerAttempt(identity, record.workerAttempt)) return null;
-      held = verifyLinuxWorkerGuard(ack, { scope: this.scope, worker: { pid: identity.pid, startTicks: identity.startTicks }, supervisor: record.supervisor });
+      held = verifyLinuxWorkerGuard(ack, { scope: this.scope, worker: { pid: identity.pid, startTicks: identity.startTicks }, supervisor: record.supervisor,
+        policy: this.kind === 'llama' ? LINUX_LLAMA_GUARD_POLICY : LINUX_GUARD_POLICY });
       if (!held) return null;
       if (record.worker !== null) {
         const prior = LinuxProcessReference.capture(this.scope, { pid: record.worker.pid, startTicks: record.worker.startTicks });
         if (prior.status === 'live') prior.reference.close();
         if (prior.status !== 'dead') return null; // never overwrite an admitted live/unknown owner
       }
-      this.publish({ ...record, worker: identity, workerAttempt: null, phase: 'admitting' });
+      if (this.kind === 'llama' && !this.ownerDead(record.server)) return null;
+      if (record.schema === LINUX_LLAMA_OWNERSHIP_SCHEMA) {
+        this.publish({ ...record, server: null, worker: identity, workerAttempt: null, phase: 'admitting' });
+      } else this.publish({ ...record, worker: identity, workerAttempt: null, phase: 'admitting' });
       this.#attempt = null;
       const reference = held; held = null;
-      return { identity, ownership: { platform: 'linux', guarantee: 'exact_admitted_model_owner', guardPolicy: LINUX_GUARD_POLICY,
-        parentDeathSignal: 9, allThreadFilter: 'verified' },
+      const backend = this;
+      return { identity, ownership: { platform: 'linux', guarantee: 'exact_admitted_model_owner',
+        ...(this.kind === 'llama' ? { guardPolicy: LINUX_LLAMA_GUARD_POLICY, workerFilter: 'guard_freeze',
+          serverGuardPolicy: LINUX_SERVER_GUARD_POLICY, serverFilter: 'required_before_exec' }
+          : { guardPolicy: LINUX_GUARD_POLICY }), parentDeathSignal: 9, allThreadFilter: 'verified' },
         release: { schema: LINUX_RELEASE_SCHEMA, type: 'go', workerGeneration, bootId: this.scope.bootId,
           pidNamespace: this.scope.pidNamespace, worker: { pid: identity.pid, startTicks: identity.startTicks }, supervisor: record.supervisor },
-        async terminate(timeoutMs = 5000) { return (await reference.terminate(timeoutMs)) !== null; },
+        async terminate(timeoutMs = backend.kind === 'llama' ? TREE_DEATH_VERIFICATION_MS : 5000) {
+          if (backend.kind === 'cpu') return (await reference.terminate(timeoutMs)) !== null;
+          backend.#fenced.add(workerGeneration); // before the first await
+          const end = performance.now() + timeoutMs;
+          if (!await reference.terminate(Math.max(0, end - performance.now()))) return false;
+          // Worker is dead and admission fenced: this is the final server slot.
+          try {
+            const last = backend.ownRecord();
+            if (last.schema !== LINUX_LLAMA_OWNERSHIP_SCHEMA || !last.worker || !sameWorkerAttempt(last.worker, identity)) return false;
+            if (!last.server) return true;
+            const server = LinuxProcessReference.capture(backend.scope, last.server);
+            if (server.status !== 'live') return server.status === 'dead';
+            try { return await server.reference.terminate(Math.max(0, end - performance.now())) !== null; }
+            finally { server.reference.close(); }
+          } catch { return false; } // unreadable/replaced record is unverified; never remove the fence
+        },
         liveness: () => reference.liveness(), dispose: () => reference.close() };
+    } catch { return null; }
+    finally { held?.close(); }
+  }
+  /** Admission is deliberately synchronous: independent live-kernel checks and
+   * fsync publication contain no await at which termination can interleave. The
+   * host still rechecks its generation immediately before sending the GO. */
+  admitServer(actualWorker: number, workerGeneration: string, rawAck: unknown, current: () => boolean): LinuxServerRelease | null {
+    let held: LinuxProcessReference | null = null;
+    try {
+      if (this.kind !== 'llama' || this.#fenced.has(workerGeneration) || !current()) return null;
+      const record = this.ownRecord(), ack = parseLinuxGuard(JSON.stringify(rawAck));
+      if (record.schema !== LINUX_LLAMA_OWNERSHIP_SCHEMA || record.phase !== 'admitting' || !record.worker
+        || record.worker.pid !== actualWorker || record.worker.generation !== workerGeneration || !ack || ack.type !== 'guarded') return null;
+      held = verifyLinuxServerGuard(ack, { scope: this.scope, server: { pid: ack.pid, startTicks: ack.startTicks },
+        worker: { pid: record.worker.pid, startTicks: record.worker.startTicks } });
+      if (!held || !this.ownerDead(record.server) || !current() || this.#fenced.has(workerGeneration)) return null;
+      // The only writer is this supervisor; revalidate its exact generation too.
+      const last = this.ownRecord();
+      if (!last.worker || !sameWorkerAttempt(last.worker, record.worker) || JSON.stringify(last) !== JSON.stringify(record)) return null;
+      const server = { pid: ack.pid, startTicks: ack.startTicks };
+      this.publish({ ...record, server });
+      return { ...this.scope, schema: LINUX_SERVER_RELEASE_SCHEMA, type: 'server_go', workerGeneration,
+        server, worker: { pid: record.worker.pid, startTicks: record.worker.startTicks } };
     } catch { return null; }
     finally { held?.close(); }
   }
   markServing(worker: LinuxWorkerIdentity): boolean {
     try {
       const record = this.ownRecord();
-      if (!record.worker || record.worker.generation !== worker.generation || !sameLinuxIdentity(record.worker, worker)) return false;
+      if ((this.kind === 'llama' && this.#fenced.has(worker.generation)) || !record.worker || record.worker.generation !== worker.generation
+        || !sameLinuxIdentity(record.worker, worker) || (this.kind === 'llama' && !record.server)) return false;
       this.publish({ ...record, phase: 'serving' }); return true;
     } catch { return false; }
   }
@@ -375,12 +432,16 @@ export class LinuxCustody implements LinuxCustodyBackend {
   retire(): boolean {
     try {
       const record = this.ownRecord();
+      if (this.kind === 'llama' && record.worker) this.#fenced.add(record.worker.generation);
       if (record.worker) {
         const old = LinuxProcessReference.capture(this.scope, { pid: record.worker.pid, startTicks: record.worker.startTicks });
         if (old.status === 'live') old.reference.close();
         if (old.status !== 'dead') return false;
       }
-      this.publish({ ...record, worker: null, workerAttempt: null, phase: 'retired' });
+      if (this.kind === 'llama' && !this.ownerDead(record.server)) return false;
+      if (record.schema === LINUX_LLAMA_OWNERSHIP_SCHEMA) {
+        this.publish({ ...record, server: null, worker: null, workerAttempt: null, phase: 'retired' });
+      } else this.publish({ ...record, worker: null, workerAttempt: null, phase: 'retired' });
       this.#retired = true; // irreversible local fence, including late callbacks
       this.#attempt = null;
       return true;

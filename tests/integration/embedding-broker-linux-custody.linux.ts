@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from 'bun:test';
-import { constants, lstatSync, mkdtempSync, openSync, closeSync, readFileSync, readdirSync, readlinkSync, writeFileSync, chmodSync, symlinkSync, unlinkSync } from 'node:fs';
+import { constants, linkSync, lstatSync, mkdtempSync, openSync, closeSync, readFileSync, readdirSync, readlinkSync, writeFileSync, chmodSync, symlinkSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { connect } from 'node:net';
@@ -392,10 +392,20 @@ test('ordinary same-UID proc namespace/limits remain readable after guard; PDEAT
 }, 15000);
 
 test('outside repair verifies supervisor death BEFORE rereading last admitted identity, then proves worker dead', async () => {
-  const directory = ensurePrivateLinuxDirectory(join(root, 'repair'));
+  // Deliberately exceed the Unix endpoint limit with the former fixture path:
+  // the full parent-layout runner is three bytes longer than the src runner.
+  const directory = ensurePrivateLinuxDirectory(join(root, `repair-${'x'.repeat(16)}`));
   const realmId = linuxRealmId(directory), owner = spawn('record-parent', directory, realmId);
   const observed = await firstLine(owner);
-  const initial = parseLinuxOwnership(readPrivateLinuxRecord(join(directory, 'linux-ownership'), 4096)!)!;
+  const raw = readPrivateLinuxRecord(join(directory, 'linux-ownership'), 4096)!;
+  const original = JSON.parse(raw), legacyEndpoint = join(directory, 'socket');
+  expect(Buffer.byteLength(legacyEndpoint)).toBeGreaterThan(107);
+  expect(parseLinuxOwnership(JSON.stringify({ ...original, endpoint: legacyEndpoint }))).toBeNull();
+  expect(Buffer.byteLength(original.endpoint)).toBeLessThanOrEqual(107);
+  const initial = parseLinuxOwnership(raw)!; expect(initial).not.toBeNull();
+  console.log('CP093 repair fixture endpoint boundary', JSON.stringify({ fixture: true,
+    legacyEndpointBytes: Buffer.byteLength(legacyEndpoint), boundedEndpointBytes: Buffer.byteLength(original.endpoint),
+    schema: original.schema, publishedBeforeAck: original.worker.pid === observed.worker.pid }));
   expect(initial.worker?.pid).toBe(observed.worker.pid);
   let reads = 0;
   const outcome = await repairLinuxModelOwner({ expected: initial, scope, realmId, reread() {
@@ -574,6 +584,13 @@ for(const handed of [false,true]) test(`dead socket cleanup is generation/inode-
     const proof=custody.modelOwnerProof()!;expect(proof).not.toBeNull();
     expect(custody.cleanupProvedDeadSocket({...proof,ownershipDigest:'not-the-owner'})).toBe(false);
     expect(lstatSync(endpoint).isSocket()).toBe(true);
+    // A second link holds the dead listener's inode, so the replacement below gets a different
+    // inode number. Once an inode's last link goes, the next file may be given the same number
+    // (seen on ext4 /tmp when the run's records live on another filesystem, so no record write
+    // took the freed number first). The binding exists to tell a different inode apart; a
+    // same-inode, same-path replacement does not arise in production, which never re-creates an
+    // endpoint path: each generation gets a fresh 128-bit name (adapter-linux freshEndpointName).
+    const deadLink=`${endpoint}.held`;linkSync(endpoint,deadLink);
     writeEndpoint(directory,endpoint);writeGenerations(directory,{...initialGenerations(),generationsOpened:1});
     const lock=createCustodyElectionLock(custody), held=handed?await lock.tryAcquire(directory,1000):undefined;
     let spawned=0,cleaned=0;
@@ -590,8 +607,9 @@ for(const handed of [false,true]) test(`dead socket cleanup is generation/inode-
       // Same pathname after cleanup is not the dead listener's inode. A stale
       // proof must preserve this new live socket, not just its random name.
       const replacement=await channel.createEndpoint(endpoint,s=>s.destroy());
+      expect(lstatSync(endpoint,{bigint:true}).ino).not.toBe(lstatSync(deadLink,{bigint:true}).ino);
       try{expect(custody.cleanupProvedDeadSocket(proof)).toBe(false);expect(lstatSync(endpoint).isSocket()).toBe(true);}
       finally{await replacement.close();}
-    }finally{await held?.release();}
+    }finally{await held?.release();try{unlinkSync(deadLink);}catch{}}
   }finally{owner.dispose();await stopIdentity(owner.identity);}
 },15000);

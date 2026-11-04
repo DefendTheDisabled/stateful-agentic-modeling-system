@@ -17,7 +17,7 @@ describe('CP108 llama boundary (model-free; not a native qualification)', () => 
       expect(argv[argv.indexOf(flag!) + 1]).toBe(value!);
     }
     const env = llamaEnvironment('C:/owned/empty', 'generated-key', { SystemRoot: 'C:/Windows', PATH: 'untrusted',
-      APPDATA: 'untrusted', PROGRAMDATA: 'untrusted', LLAMA_ARG_N_GPU_LAYERS: '0', CUDA_VISIBLE_DEVICES: '1', OTHER_SECRET: 'hidden' });
+      APPDATA: 'untrusted', PROGRAMDATA: 'untrusted', LLAMA_ARG_N_GPU_LAYERS: '0', CUDA_VISIBLE_DEVICES: '1', OTHER_SECRET: 'hidden' }, 'win32');
     expect(env).toEqual({ SystemRoot: 'C:/Windows', PROGRAMDATA: 'C:/owned/empty', APPDATA: 'C:/owned/empty', LLAMA_API_KEY: 'generated-key' });
     const help = LLAMA_REQUIRED_FLAGS.map(flag => `${flag} VALUE`).join('\n');
     expect(hasLlamaFlags(help)).toBe(true);
@@ -28,9 +28,9 @@ describe('CP108 llama boundary (model-free; not a native qualification)', () => 
     expect(cuda0TotalMiB(line)).toBe(16310);
     expect(cuda0TotalMiB(line.replace('CUDA0', 'CUDA1'))).toBeNull();
     expect(cuda0TotalMiB('CUDA0: mock (not-a-number MiB, 1 MiB free)')).toBeNull();
-    expect(requiredLlamaTotalMiB(1)).toBe(8812 + 1840 + 1024);
-    expect(requiredLlamaTotalMiB(2)).toBe(9388 + 1840 + 1024);
-    expect(requiredLlamaTotalMiB(4)).toBe(10540 + 1840 + 1024);
+    expect(requiredLlamaTotalMiB(1, 'win32')).toBe(8812 + 1840 + 1024);
+    expect(requiredLlamaTotalMiB(2, 'win32')).toBe(9388 + 1840 + 1024);
+    expect(requiredLlamaTotalMiB(4, 'win32')).toBe(10540 + 1840 + 1024);
   });
   test('native vectors are indexed exactly and checked before MRL, then checked at stored width', () => {
     const v = Array(4096).fill(1 / 64);

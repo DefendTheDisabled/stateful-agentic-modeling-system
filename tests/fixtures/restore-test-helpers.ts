@@ -6,6 +6,7 @@
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 
 const HOLDER = resolve(import.meta.dir, 'restore-holder.ts');
 
@@ -18,7 +19,7 @@ export interface Holder {
 /** A holder process on the line protocol; `cwd` stands for the window's project. */
 export function spawnHolder(cwd: string, argv: string[] = []): Holder {
   const proc = Bun.spawn([process.execPath, HOLDER, ...argv], {
-    cwd, env: process.env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe',
+    cwd, env: buildCurrentIsolatedChildEnvironment(), stdin: 'pipe', stdout: 'pipe', stderr: 'pipe',
   });
   const reader = proc.stdout.getReader();
   const decoder = new TextDecoder();

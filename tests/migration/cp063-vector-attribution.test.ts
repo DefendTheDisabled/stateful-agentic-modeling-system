@@ -491,7 +491,7 @@ describe('CP-063 pass 3 — D: the legacy ONNX vocabulary stays pinned (CP-108 a
   test('v2 PROFILE_BINDINGS stays the legacy subset of EXECUTION_BINDINGS', () => {
     const fromProfiles = PROFILE_BINDINGS.map((p) => `${p.executionProvider}/${p.dtype}`).sort();
     expect(fromProfiles).toEqual(legacyBindings);
-    expect([...(EXECUTION_BINDINGS as readonly string[])].sort()).toEqual([...legacyBindings, 'llamacpp-cuda/q8_0'].sort());
+    expect([...(EXECUTION_BINDINGS as readonly string[])].sort()).toEqual([...legacyBindings, 'llamacpp-cuda/q8_0', 'llamacpp-cuda-linux/q8_0'].sort());
     // and it is genuinely the TABLED subset, not the whole product
     expect(isExecutionBinding('dml/fp16')).toBe(false);
     expect(isExecutionBinding('webgpu/q8')).toBe(false);
@@ -501,6 +501,7 @@ describe('CP-063 pass 3 — D: the legacy ONNX vocabulary stays pinned (CP-108 a
   test("the historical DDL's CHECK values stay frozen to ONNX; new vectors use vector_provenance", () => {
     for (const b of legacyBindings) expect(VECTOR_ATTRIBUTION_DDL).toContain(`'${b}'`);
     expect(VECTOR_ATTRIBUTION_DDL).not.toContain('llamacpp-cuda/q8_0');
+    expect(VECTOR_ATTRIBUTION_DDL).not.toContain('llamacpp-cuda-linux/q8_0');
     for (const p of EMBEDDING_PATHS) expect(VECTOR_ATTRIBUTION_DDL).toContain(`'${p}'`);
     for (const t of ATTRIBUTABLE_VEC_TABLES) expect(VECTOR_ATTRIBUTION_DDL).toContain(`'${t}'`);
     // vec_state_nodes has no producer and must be structurally excluded

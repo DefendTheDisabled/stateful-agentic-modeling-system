@@ -9,7 +9,7 @@ import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
 describe('CP-108 computer-only space selection (owner ACK ISC 13800)', () => {
   test('labels nominate, full IDs constrain; a mismatched full ID is NOT a fallback', () => {
-    expect(resolveEmbeddingSpaceSelection({})).toEqual({ gpuSpace: 'nomic-embed-text-v1.5/fp16/tp1', retiredSpaces: [] });
+    expect(resolveEmbeddingSpaceSelection({}, 'win32')).toEqual({ gpuSpace: 'nomic-embed-text-v1.5/fp16/tp1', retiredSpaces: [] });
     for (const selection of [QWEN3_8B_SPACE.label, QWEN3_8B_SPACE.spaceId]) {
       const resolved = resolveEmbeddingSpaceSelection({ global: { embedding_gpu_space: selection } });
       expect(resolved.gpuSpace).toBe(selection); expect(gpuSpaceSelectionMatches(selection, QWEN3_8B_SPACE)).toBe(true);
@@ -22,7 +22,7 @@ describe('CP-108 computer-only space selection (owner ACK ISC 13800)', () => {
     const warn = spyOn(samsDebug, 'warn').mockImplementation(() => {});
     try {
       for (const invalid of ['unknown/space/tq1', 'llamacpp-cuda/q5_k_m', 3, null, '']) {
-        expect(resolveEmbeddingSpaceSelection({ global: { embedding_gpu_space: QWEN3_8B_SPACE.label }, custom: { embedding_gpu_space: invalid } }).gpuSpace)
+        expect(resolveEmbeddingSpaceSelection({ global: { embedding_gpu_space: QWEN3_8B_SPACE.label }, custom: { embedding_gpu_space: invalid } }, 'win32').gpuSpace)
           .toBe(DEFAULT_EMBEDDING_GPU_SPACE);
       }
       expect(resolveEmbeddingSpaceSelection({ global: { embedding_retired_spaces: [QWEN3_8B_SPACE.label, QWEN3_8B_SPACE.spaceId, QWEN3_8B_SPACE.spaceId, 3] } }).retiredSpaces)

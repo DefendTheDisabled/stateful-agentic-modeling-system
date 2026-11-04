@@ -355,6 +355,9 @@ export interface QueryCallOptions {
 export interface EmbeddingProvider {
   readonly embeddingMode?: EmbeddingMode;
   readonly embeddingModeSource?: string;
+  readonly embeddingDefaultSelection?: import('./embedding/default-selection.js').DefaultSelectionSnapshot;
+  /** Local platform fact, not a failed service or a global outage. */
+  readonly platformUnavailable?: 'nomic has no GPU build on this platform';
   readonly embeddingModeAnomaly?: string;
   readonly embeddingModeConflict?: boolean;
   /** Metadata of a real successful result, or unknown; a read never starts work. */
@@ -420,21 +423,18 @@ export interface EmbeddingProvider {
 /**
  * The (execution provider, dtype) binding a durable vector was produced under.
  *
- * **Deliberately the TABLED subset**, not the four-way `${ExecutionProvider}/${Dtype}` product
- * that `embedding/broker/execution-profile.ts` can express. `PROFILE_BINDINGS` enumerates the
- * two bindings SAMS accepts and characterizes; a value outside it is a binding whose corpus
- * semantics were never measured, so recording it would assert provenance the project cannot
- * support. `tests/contracts/schema.test.ts` pins this union, `PROFILE_BINDINGS`, and the
- * `vector_attribution` CHECK to one another, so a third binding cannot be tabled in code
- * without failing the build.
+ * Closed producing vocabulary, not the provider/dtype Cartesian product. A known label records
+ * provenance; numerical admission remains separate. CP-121's Linux label gained its VECTOR_BINDINGS
+ * and BINDING_ADMISSIONS rows together, with G1 evidence. Historical vector_attribution CHECKs stay ONNX-only;
+ * current vectors use vector_provenance, with no database binding CHECK to migrate.
  *
  * This module is host-pure by contract (`tests/static/embedding-host-purity.test.ts`), which
  * is why the vocabulary is repeated here rather than imported from the broker package.
  */
-export type ExecutionBinding = 'cpu/q8' | 'webgpu/fp16' | 'llamacpp-cuda/q8_0';
+export type ExecutionBinding = 'cpu/q8' | 'webgpu/fp16' | 'llamacpp-cuda/q8_0' | 'llamacpp-cuda-linux/q8_0';
 
 /** Runtime form of {@link ExecutionBinding}, for validation and for the schema pin. */
-export const EXECUTION_BINDINGS: readonly ExecutionBinding[] = Object.freeze(['cpu/q8', 'webgpu/fp16', 'llamacpp-cuda/q8_0']);
+export const EXECUTION_BINDINGS: readonly ExecutionBinding[] = Object.freeze(['cpu/q8', 'webgpu/fp16', 'llamacpp-cuda/q8_0', 'llamacpp-cuda-linux/q8_0']);
 
 /**
  * Which inference path produced a durable vector.
@@ -1781,6 +1781,8 @@ export interface ProjectStatusReport {
     gpu?: Record<string, unknown>;
     /** CP-stm-108 C17: one line per embedding model in play, once a second model is (2.14). */
     models?: string[];
+    /** CP-stm-121: immutable running default, latest check and next-start qualification (Linux only). */
+    default_selection?: string;
   };
   /** CP-stm-106: project data, compared with this process's actually observed space, if any. */
   vector_provenance?: Record<string, unknown>;

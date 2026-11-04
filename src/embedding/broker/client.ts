@@ -1063,7 +1063,8 @@ export class BrokerClient {
     // 300 — an 8× error in the direction that expires live work), and the vector contract
     // would validate against a profile that did not produce the vectors.
     const served = connection.servedProfile;
-    const servedBinding = formatProfileBinding(served);
+    const servedBinding = served.executionProvider === 'llamacpp-cuda' && (served.os as string) === 'linux'
+      ? 'llamacpp-cuda-linux/q8_0' : formatProfileBinding(served);
 
     // §4.5: truncate to 2,048 UTF-16 code units with the incumbent's `substring` rule, THEN
     // sanitize to code-point boundaries. The order matters: truncating can split a surrogate
@@ -1402,7 +1403,8 @@ export class BrokerClient {
             // A fresh borrower may only wait for an already-starting peer; it
             // still needs the failure-time read, not full channel construction.
             const linux = require('./adapter-linux.js') as typeof import('./adapter-linux.js');
-            const custody = new linux.LinuxCustody(this.config.runtimeDirectory);
+            const custody = new linux.LinuxCustody(this.config.runtimeDirectory,
+              this.config.expectedProfile.executionProvider === 'llamacpp-cuda' ? 'llama' : 'cpu');
             this.startupObserver = () => custody.readStartupDetail();
           }
           this.startupDetail = this.startupObserver() ?? null;
@@ -1640,7 +1642,8 @@ export class BrokerClient {
     try { linux = await import('./adapter-linux.js'); }
     catch (error) { this.startupDetail = linuxStartupDetail('linux_kernel_capability_unavailable', true); throw error; }
     try {
-      const custody = new linux.LinuxCustody(this.config.runtimeDirectory);
+      const custody = new linux.LinuxCustody(this.config.runtimeDirectory,
+        this.config.expectedProfile.executionProvider === 'llamacpp-cuda' ? 'llama' : 'cpu');
       const channel = new linux.LinuxChannel(custody);
       this.startupObserver = () => custody.readStartupDetail();
       return { platform: 'linux', custody, channel };

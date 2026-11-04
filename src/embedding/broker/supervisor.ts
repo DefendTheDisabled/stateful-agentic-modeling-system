@@ -2586,7 +2586,8 @@ export async function runSupervisor(
   const support = await platform.custody.probeSupport();
   if (!support.ok) return EXIT_SUPERVISOR_START_REFUSED;
   if (platform.custody.platform === 'linux'
-    && (args.executionProvider !== 'cpu' || !platform.custody.ownsSupervisor(args.endpoint))) {
+    && (process.arch !== 'x64' || args.executionProvider !== (platform.custody.kind === 'llama' ? 'llamacpp-cuda' : 'cpu')
+      || !platform.custody.ownsSupervisor(args.endpoint))) {
     return EXIT_SUPERVISOR_START_REFUSED;
   }
 

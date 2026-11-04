@@ -79,6 +79,11 @@ export const VECTOR_BINDINGS = Object.freeze({
     modelId: 'Qwen/Qwen3-Embedding-8B-GGUF', modelName: 'Qwen3-Embedding-8B',
     textPreparation: 'tq1', dimensions: 1024, engine: 'llama.cpp',
     modelManifest: QWEN3_8B_GGUF.sha256, tokenizerManifest: QWEN3_8B_GGUF.sha256 }),
+  // CP-stm-121: the Linux producing label of the same 8B space; admitted with BINDING_ADMISSIONS' row.
+  'llamacpp-cuda-linux/q8_0': Object.freeze({ mode: 'gpu', precision: 'q8_0', weights: 'Qwen3-Embedding-8B-Q8_0.gguf',
+    modelId: 'Qwen/Qwen3-Embedding-8B-GGUF', modelName: 'Qwen3-Embedding-8B',
+    textPreparation: 'tq1', dimensions: 1024, engine: 'llama.cpp',
+    modelManifest: QWEN3_8B_GGUF.sha256, tokenizerManifest: QWEN3_8B_GGUF.sha256 }),
 } as const);
 
 export function admittedBindings(mode: VectorMode): string[] {

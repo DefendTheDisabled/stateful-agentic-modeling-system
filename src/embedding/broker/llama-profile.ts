@@ -1,5 +1,5 @@
 /** CP-stm-108: model-free profile v3. The ONNX v2 core is deliberately unchanged. */
-import { LLAMA_CPP_BUILD, LLAMA_CPP_FILES, QWEN3_8B_GGUF } from '../../core/model-artifacts.js';
+import { llamaBuildFor, llamaRuntimeArtifacts, QWEN3_8B_GGUF } from '../../core/model-artifacts.js';
 import { QI1_QUERY_INSTRUCTION } from '../text-preparation.js';
 
 export type LlamaUnitItems = 1 | 2 | 4 | 8;
@@ -27,39 +27,42 @@ export interface LlamaComparedCore {
   readonly unitItems: LlamaUnitItems;
   readonly batchSize: 2048;
   readonly microBatchSize: 2048;
-  readonly os: 'windows';
+  readonly os: 'windows' | 'linux';
   readonly arch: 'x64';
 }
 
-const binary = LLAMA_CPP_FILES.find(file => file.path.endsWith('/llama-server.exe'))!;
+const windowsBinary = llamaRuntimeArtifacts('win32').find(file => file.path.endsWith('/llama-server.exe'))!;
+const linuxBinary = llamaRuntimeArtifacts('linux').find(file => file.path.endsWith('/llama-server'))!;
 
 export function isLlamaUnitItems(value: unknown): value is LlamaUnitItems {
   return value === 1 || value === 2 || value === 4 || value === 8;
 }
 
-export function buildLlamaComparedCore(unitItems: LlamaUnitItems = 1): LlamaComparedCore {
+export function buildLlamaComparedCore(unitItems: LlamaUnitItems = 1, platform: string = process.platform): LlamaComparedCore {
   if (!isLlamaUnitItems(unitItems)) throw new RangeError('CP108_LLAMA_UNIT_ITEMS');
+  const build = llamaBuildFor(platform);
+  const binary = platform === 'linux' ? linuxBinary : windowsBinary;
   return {
-    profileVersion: '3', engine: 'llama.cpp', engineBuild: LLAMA_CPP_BUILD.tag,
+    profileVersion: '3', engine: 'llama.cpp', engineBuild: build.tag,
     engineBinarySha256: binary.sha256, backend: 'cuda', model: 'Qwen/Qwen3-Embedding-8B-GGUF',
     modelArtifactManifest: QWEN3_8B_GGUF.sha256, tokenizerArtifactManifest: QWEN3_8B_GGUF.sha256,
     executionProvider: 'llamacpp-cuda', dtype: 'q8_0', queryPrefix: QI1_QUERY_INSTRUCTION,
     documentPrefix: '', textPreparation: 'tq1', queryPreparation: 'qi1',
     truncation: 'js-substring-utf16-2048', pooling: 'last', normalize: true,
     nativeDimensions: 4096, dimensions: 1024, slotContext: 4096, unitItems,
-    batchSize: 2048, microBatchSize: 2048, os: 'windows', arch: 'x64',
+    batchSize: 2048, microBatchSize: 2048, os: platform === 'linux' ? 'linux' : 'windows', arch: 'x64',
   };
 }
 
 export const LLAMA_COMPARED_CORE_KEYS: readonly string[] = Object.freeze(Object.keys(buildLlamaComparedCore()).sort());
 
 /** Exact shape AND values. A v3 peer cannot smuggle ONNX fields or a different model/build. */
-export function isLlamaComparedCore(value: unknown): value is LlamaComparedCore {
+export function isLlamaComparedCore(value: unknown, platform: string = process.platform): value is LlamaComparedCore {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const o = value as Record<string, unknown>, keys = Object.keys(o).sort();
   if (o.profileVersion !== '3' || !isLlamaUnitItems(o.unitItems)
     || keys.length !== LLAMA_COMPARED_CORE_KEYS.length
     || keys.some((key, i) => key !== LLAMA_COMPARED_CORE_KEYS[i])) return false;
-  const expected = buildLlamaComparedCore(o.unitItems);
+  const expected = buildLlamaComparedCore(o.unitItems, platform);
   return keys.every(key => o[key] === expected[key as keyof LlamaComparedCore]);
 }

@@ -99,7 +99,7 @@ function llamaLaunchAfterRelease(workerCode: string, nativeCode: string): boolea
   const launches = collect(native, ts.isCallExpression).filter(call => ts.isPropertyAccessExpression(call.expression)
     && call.expression.expression.getText(native) === 'Bun' && ['spawn', 'spawnSync'].includes(call.expression.name.text));
   if (launches.length !== 1 || !namedFunction(functionsAbove(launches[0]!)[0]!, 'launchLlamaProcess')) return false;
-  const nativeUses = collect(native, ts.isIdentifier).filter(id => id.text === 'launchLlamaProcess');
+  const nativeUses = collect(native, ts.isIdentifier).filter(id => ['launchLlamaProcess', 'probeLlamaProcess'].includes(id.text));
   for (const use of nativeUses) {
     const p = use.parent;
     if (ts.isFunctionDeclaration(p) && p.name === use) {
@@ -107,7 +107,10 @@ function llamaLaunchAfterRelease(workerCode: string, nativeCode: string): boolea
       continue;
     }
     if (ts.isTypeQueryNode(p)) continue;
-    if (!ts.isCallExpression(p) || p.expression !== use || !functionsAbove(p).some(fn => namedFunction(fn, 'startLlamaNative'))) return false;
+    if (!ts.isCallExpression(p) || p.expression !== use) return false;
+    const callers = functionsAbove(p);
+    if (!callers.some(fn => namedFunction(fn, 'startLlamaNative'))
+      && !(use.text === 'launchLlamaProcess' && namedFunction(callers[0], 'probeLlamaProcess'))) return false;
   }
   const calls = collect(worker, ts.isCallExpression).filter(call => ts.isIdentifier(call.expression) && call.expression.text === 'startLlamaNative');
   if (calls.length !== 1 || !namedFunction(functionsAbove(calls[0]!)[0]!, 'runLlamaWorker')) return false;
@@ -119,7 +122,9 @@ function llamaLaunchAfterRelease(workerCode: string, nativeCode: string): boolea
   while (statement.parent && !ts.isBlock(statement.parent)) statement = statement.parent;
   if (!ts.isExpressionStatement(statement) || !ts.isBlock(statement.parent) || !ts.isTryStatement(statement.parent.parent)) return false;
   const statements = statement.parent.statements, index = statements.indexOf(statement);
-  const gate = statements[index - 1];
+  // CP121 adds a Linux identity/guard recheck between release and native start.
+  // The same returning release gate must still dominate in this linear block.
+  const gate = statements.slice(0, index).find(s => ts.isIfStatement(s) && s.expression.getText(worker) === '!await releaseFrame || closed');
   if (!gate || !ts.isIfStatement(gate) || !ts.isBlock(gate.thenStatement)
     || !ts.isReturnStatement(gate.thenStatement.statements.at(-1)!)) return false;
   const c = gate.expression;
@@ -137,6 +142,7 @@ const LINUX_NATIVE_SYMBOLS = [
   'sams_parent_pid', 'sams_parent_death_signal', 'sams_arm_parent_death',
   'sams_core_hard_available', 'sams_core_is_one', 'sams_establish_core_one',
   'sams_no_new_privileges', 'sams_set_no_new_privileges', 'sams_seccomp_capability', 'sams_install_worker_filter',
+  'sams_install_worker_freeze_filter',
 ].sort();
 
 /** POSIX-style, package-relative. No absolute path ever reaches an assertion message. */
@@ -524,7 +530,8 @@ describe('CP108 llama release gate — one launch function, reached only after g
   });
   test('confusable control moves the SAME native start before go and fails the SAME check', () => {
     const worker = readFromDisk(LLAMA_WORKER), native = readFromDisk(LLAMA_NATIVE);
-    const launch = '    native = await startLlamaNative({ modelsRoot: options.modelsRoot, profile, receiptPath: options.receiptPath, scratchRoot: process.cwd() });\n';
+    const begin = worker.indexOf('    native = await startLlamaNative(');
+    const launch = worker.slice(begin, worker.indexOf('\n    if (closed) return;', begin) + 1);
     const gate = '    if (!await releaseFrame || closed) { if (failure) throw failure; return; }\n';
     expect(worker.includes(launch)).toBe(true); expect(worker.includes(gate)).toBe(true);
     const early = worker.replace(launch, '').replace(gate, launch + gate);
@@ -537,7 +544,8 @@ describe('CP108 llama release gate — one launch function, reached only after g
     const scan = scanClosure([LLAMA_WORKER], path => path === LLAMA_NATIVE ? added : readFromDisk(path));
     expect(scan.findings).toHaveLength(2);
     expect(llamaLaunchAfterRelease(worker, added)).toBe(false);
-    expect(llamaLaunchAfterRelease(worker, native.replace('function launchLlamaProcess(', 'export function launchLlamaProcess('))).toBe(false);
+    expect(llamaLaunchAfterRelease(worker, native.replace('async function launchLlamaProcess(', 'export async function launchLlamaProcess('))).toBe(false);
+    expect(llamaLaunchAfterRelease(worker, native.replace('async function probeLlamaProcess(', 'export async function probeLlamaProcess('))).toBe(false);
   });
 });
 

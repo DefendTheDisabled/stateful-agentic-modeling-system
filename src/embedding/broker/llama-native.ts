@@ -4,12 +4,16 @@
  */
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:net';
-import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, lstat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { LLAMA_CPP_BUILD, QWEN3_8B_GGUF, verifyModelArtifacts } from '../../core/model-artifacts.js';
+import { llamaBuildFor, llamaServerExecutable, llamaRuntimeArtifacts, QWEN3_8B_GGUF, verifyModelArtifacts } from '../../core/model-artifacts.js';
 import { QWEN3_8B_CALIBRATION } from '../space-calibration.js';
-import { type LlamaComparedCore, type LlamaUnitItems } from './llama-profile.js';
+import { isLlamaComparedCore, type LlamaComparedCore, type LlamaUnitItems } from './llama-profile.js';
 import { GpuStderrClassifier, type GpuIncidentCause, type LlamaFailureKind, type LlamaSetupCause } from './gpu-incidents.js';
+import { admittedBindings } from './execution-profile.js';
+import { LINUX_SERVER_GUARDED_SCHEMA, LINUX_SERVER_RELEASE_SCHEMA, parseServerGo, serverGoMatches,
+  type LinuxServerGuardedFrame, type LinuxServerGoFrame } from './protocol.js';
+import type { InterpreterProof } from './launch.js';
 
 export type { LlamaFailureKind, LlamaSetupCause } from './gpu-incidents.js';
 export class LlamaFailure extends Error {
@@ -29,14 +33,12 @@ export class LlamaFailure extends Error {
  * steady, 8,882 peak, against 8,812). S6 counts the retained nomic resident even when it is currently idle.
  * Startup free-memory admission compares only the model's own added allocation, not the retained nomic or margin.
  */
-export const LLAMA_ADDED_MIB: Readonly<Record<LlamaUnitItems, number>> = Object.freeze({ 1: 8812, 2: 9388, 4: 10540, 8: 12365 });
+import { LLAMA_ADDED_MIB, requiredLlamaTotalMiB } from './llama-capacity.js';
 /** Nomic's memory while it fills (owner ruling, 2026-10-31): G-F3B cross-realm arm Y, U=1, RTX 5060 Ti. Nomic held
  * about 1,010 MiB answering questions, then stepped to about 1,500 and about 1,830 during its own catch-up fill, holding
  * the last for the run's final 40 s; peak 1,840. Was 620 (idle resident). Evidence:
  * Artifacts_Agents/evidence/cp108/impl/g-f3b/CP-stm-108-G-F3B-evidence.md (cross-realm memory), raw/mem-cross-U1.txt. */
-export const NOMIC_RESIDENT_MIB = 1840;
-export const LLAMA_TOTAL_MARGIN_MIB = 1024;
-export const requiredLlamaTotalMiB = (u: LlamaUnitItems): number => LLAMA_ADDED_MIB[u] + NOMIC_RESIDENT_MIB + LLAMA_TOTAL_MARGIN_MIB;
+export { LLAMA_ADDED_MIB, NOMIC_RESIDENT_MIB, LLAMA_TOTAL_MARGIN_MIB, requiredLlamaTotalMiB } from './llama-capacity.js';
 
 export const LLAMA_REQUIRED_FLAGS = Object.freeze(['--model', '--alias', '--host', '--port', '--embeddings', '--pooling',
   '--embd-normalize', '--device', '--gpu-layers', '--fit', '--parallel', '--ctx-size', '--batch-size', '--ubatch-size',
@@ -52,7 +54,9 @@ export function llamaServerArguments(model: string, alias: string, port: number,
     '--threads', '4', '--threads-http', '2', '--log-verbosity', '4', '--split-mode', 'none'];
 }
 /** Pinned common.cpp reads PROGRAMDATA and APPDATA for config.ini BEFORE CLI/env parsing, even --help. */
-export function llamaEnvironment(configRoot: string, key: string, source: NodeJS.ProcessEnv = process.env): Record<string, string> {
+export function llamaEnvironment(configRoot: string, key: string, source: NodeJS.ProcessEnv = process.env,
+  platform: string = process.platform): Record<string, string> {
+  if (platform === 'linux') return { HOME: configRoot, XDG_CONFIG_HOME: configRoot, LLAMA_API_KEY: key };
   const env: Record<string, string> = {};
   for (const name of ['SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'NUMBER_OF_PROCESSORS']) {
     if (source[name] !== undefined) env[name] = source[name]!;
@@ -68,6 +72,11 @@ function cuda0MemoryMiB(text: string): { total: number; free: number } | null {
 }
 export function cuda0TotalMiB(text: string): number | null {
   return cuda0MemoryMiB(text)?.total ?? null;
+}
+export function requireLlamaDevice(text: string): number {
+  const total = cuda0TotalMiB(text);
+  if (total === null) throw new LlamaFailure('model_setup_refused', 'device');
+  return total;
 }
 
 /** Native L2 output is checked BEFORE truncation. Re-normalisation is MRL, not repair of a bad native vector. */
@@ -95,7 +104,8 @@ export function tokenCount(value: unknown): number | null {
 }
 export function llamaPropsMatch(value: unknown, model: string, profile: LlamaComparedCore): boolean {
   const v = value as Record<string, any> | null;
-  if (!v || typeof v.model_path !== 'string' || resolve(v.model_path).toLowerCase() !== resolve(model).toLowerCase()
+  const path = (value: string) => profile.os === 'linux' ? resolve(value) : resolve(value).toLowerCase();
+  if (!v || typeof v.model_path !== 'string' || path(v.model_path) !== path(model)
     || v.total_slots !== profile.unitItems || v.default_generation_settings?.n_ctx !== profile.slotContext
     || typeof v.build_info !== 'string' || !/^b11811-dfeea520/.test(v.build_info)) return false;
   // These are the two endpoint switches exposed by this pinned build. Missing is not false.
@@ -116,7 +126,7 @@ export class ServerOutput {
   freeMemoryCheck: 'pending' | 'passed' | 'skipped' = 'pending';
   private startup = true;
   private carry = '';
-  constructor(private readonly unitItems: LlamaUnitItems = 1) {}
+  constructor(private readonly unitItems: LlamaUnitItems = 1, private readonly platform: string = process.platform) {}
   feed(bytes: Uint8Array): void {
     this.bytes += bytes.byteLength;
     for (const byte of bytes) if (byte === 10) this.lines++;
@@ -125,6 +135,8 @@ export class ServerOutput {
     // Bound even a stream without a newline. We keep no startup log or exception text.
     for (let offset = 0; offset < bytes.length; offset += 1024) {
       const text = this.carry + Buffer.from(bytes.subarray(offset, offset + 1024)).toString('latin1');
+      const setup = linuxLlamaSetupCause(text, this.platform);
+      if (setup) throw new LlamaFailure('model_setup_refused', setup);
       this.totalMiB ??= cuda0TotalMiB(text);
       if (this.freeMemoryCheck === 'pending') {
         const memory = cuda0MemoryMiB(text);
@@ -149,10 +161,102 @@ export class ServerOutput {
   }
 }
 
-type NativeChild = ReturnType<typeof launchLlamaProcess>;
+/** Worker-supplied, after exact Linux release. Only model-owning launches call
+ * serverGuarded; help/device probes commit locally and never publish ownership. */
+export interface LinuxLlamaLaunch {
+  readonly workerGeneration: string;
+  readonly worker: LinuxServerGoFrame['worker'];
+  readonly scope: Pick<LinuxServerGoFrame, 'bootId' | 'uid' | 'pidNamespace'>;
+  readonly interpreterProof: InterpreterProof;
+  readonly serverGuarded: (frame: LinuxServerGuardedFrame) => Promise<LinuxServerGoFrame | null>;
+}
+interface NativeChild {
+  readonly stdout: ReadableStream<Uint8Array>; readonly stderr: ReadableStream<Uint8Array>;
+  readonly exitCode: number | null; readonly exited: Promise<number>;
+  kill(): void;
+}
 /** The ONLY process-creation site in the llama worker closure. Its callers run after the release frame. */
-function launchLlamaProcess(exe: string, args: readonly string[], cwd: string, env: Record<string, string>) {
-  return Bun.spawn([exe, ...args], { cwd, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', windowsHide: true });
+async function launchLlamaProcess(exe: string, args: readonly string[], cwd: string, env: Record<string, string>,
+  linux?: LinuxLlamaLaunch, probe = false): Promise<NativeChild> {
+  const onLinux = process.platform === 'linux';
+  if (onLinux && !linux) throw new LlamaFailure('model_setup_refused', 'settings');
+  const modules = onLinux ? { bootstrap: await import('./linux-bootstrap.js'), ownership: await import('./linux-ownership.js'),
+    launch: await import('./launch.js') } : null;
+  const spec = modules && linux ? modules.launch.buildLlamaShimLaunchSpec({ workingDirectory: cwd, cacheRoot: cwd,
+    interpreterProof: linux.interpreterProof, worker: linux.worker, workerGeneration: linux.workerGeneration }) : null;
+  // On Linux cwd is the worker's private run root, not the model bundle.
+  // The native executable resolves libraries via $ORIGIN, independent of cwd.
+  if (spec && !spec.ok) throw new LlamaFailure('model_setup_refused', 'settings');
+  // One creation site for both platforms. The Windows argv/cwd/env/stdio and
+  // windowsHide value remain the incumbent ones; only Linux uses piped stdin.
+  const child = Bun.spawn(spec?.ok ? [spec.spec.interpreter, ...spec.spec.arguments] : [exe, ...args], {
+    cwd: spec?.ok ? spec.spec.workingDirectory : cwd, env: spec?.ok ? spec.spec.environment : env,
+    stdin: onLinux ? 'pipe' : 'ignore', stdout: 'pipe', stderr: 'pipe', windowsHide: true });
+  if (!modules || !linux) return child;
+  const { bootstrap, ownership } = modules;
+  const input = child.stdin;
+  if (!input) { child.kill('SIGKILL'); await child.exited; throw new Error('linux_server_input_missing'); }
+  const reader = child.stdout.getReader(); let prefix = Buffer.alloc(0);
+  let held: import('./linux-ownership.js').LinuxProcessReference | null = null;
+  try {
+    for (;;) {
+      const end = prefix.indexOf(10); if (end >= 0) break;
+      if (prefix.length > 2048) throw new Error('linux_server_ack_oversized');
+      const part = await reader.read(); if (part.done) throw new Error('linux_server_ack_missing');
+      prefix = Buffer.concat([prefix, part.value]);
+    }
+    const end = prefix.indexOf(10);
+    if (end > 2048) throw new Error('linux_server_ack_oversized');
+    const ack = bootstrap.parseLinuxGuard(prefix.subarray(0, end).toString('utf8'));
+    const actual = ownership.readLinuxIdentity(child.pid, linux.scope);
+    if (!ack || ack.type !== 'guarded' || !actual || !ownership.sameLinuxIdentity(ack, actual)) throw new Error('linux_server_wrong_child');
+    held = bootstrap.verifyLinuxServerGuard(ack, { scope: linux.scope, server: actual, worker: linux.worker });
+    if (!held) throw new Error('linux_server_guard_unverified');
+    const frame: LinuxServerGuardedFrame = { ...linux.scope, schema: LINUX_SERVER_GUARDED_SCHEMA, type: 'server_guarded',
+      workerGeneration: linux.workerGeneration, server: actual, worker: linux.worker,
+      guardPolicy: 'linux-x64-llama-server/1', guards: ack.guards };
+    const go = probe ? { ...linux.scope, schema: LINUX_SERVER_RELEASE_SCHEMA, type: 'server_go' as const,
+      workerGeneration: linux.workerGeneration, server: actual, worker: linux.worker } : await linux.serverGuarded(frame);
+    if (!go || !parseServerGo(JSON.stringify(go)) || !serverGoMatches(go, frame) || held.liveness() !== 'alive') {
+      throw new Error('linux_server_permission_mismatch');
+    }
+    const packet = bootstrap.encodeLinuxServerCommit(go, bootstrap.encodeLinuxExecBlock(exe, args, env));
+    input.write(packet); await input.end();
+    const tail = prefix.subarray(end + 1);
+    const stdout = new ReadableStream<Uint8Array>({
+      start(controller) { if (tail.length) controller.enqueue(tail); },
+      async pull(controller) { try { const part = await reader.read(); if (part.done) { reader.releaseLock(); controller.close(); }
+        else controller.enqueue(part.value); } catch (error) { controller.error(error); } },
+      async cancel() { await reader.cancel(); reader.releaseLock(); },
+    });
+    return { stdout, stderr: child.stderr, get exitCode() { return child.exitCode; }, exited: child.exited,
+      kill() { child.kill('SIGKILL'); } };
+  } catch (error) {
+    try { await input.end(); } catch { /* owned shim may already have exited */ }
+    child.kill('SIGKILL'); await child.exited; await reader.cancel().catch(() => {}); reader.releaseLock();
+    // Handshake/transport failures are not configuration facts. The outer start
+    // path classifies them as transient GPU incidents, as on Windows.
+    throw error;
+  } finally { held?.close(); }
+}
+/** Closed Linux diagnostics; raw loader/config text never leaves this boundary. */
+export function linuxLlamaSetupCause(text: string, platform: string = process.platform): LlamaSetupCause | null {
+  if (platform !== 'linux') return null;
+  if (/using config file:/i.test(text)) return 'system_config';
+  if (/(?:^|\n)sams\.llama\.shim: artifact(?:\r?\n|$)/.test(text)) return 'artifact';
+  if (/error while loading shared libraries|version\s+['`][^'`]*(?:GLIBC_|GLIBCXX_)[^'`]*['`]\s+not found/i.test(text)) return 'runtime_library';
+  return null;
+}
+export async function checkLlamaSystemConfig(path = '/etc/llama.cpp/config.ini'): Promise<void> {
+  try { await lstat(path); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; }
+  throw new LlamaFailure('model_setup_refused', 'system_config');
+}
+export function requireLlamaBinding(profile: LlamaComparedCore): void {
+  // The wire label intentionally stays Windows-compatible; it is NOT admission.
+  if (profile.os === 'linux' && !admittedBindings('gpu').includes('llamacpp-cuda-linux/q8_0')) {
+    throw new LlamaFailure('model_setup_refused', 'binding_not_admitted');
+  }
 }
 async function stopOwned(child: NativeChild): Promise<void> {
   if (child.exitCode === null) { try { child.kill(); } catch { /* owned handle already exited */ } }
@@ -160,6 +264,29 @@ async function stopOwned(child: NativeChild): Promise<void> {
 }
 async function drain(stream: ReadableStream<Uint8Array>, onBytes: (bytes: Uint8Array) => void): Promise<void> {
   for await (const bytes of stream) onBytes(bytes);
+}
+/** Same model-free probe used by start. Linux commits locally, never invoking
+ * serverGuarded. This stays private; qualification uses a test-source loader. */
+async function probeLlamaProcess(exe: string, flag: '--help' | '--list-devices', cwd: string,
+  env: Record<string, string>, linux?: LinuxLlamaLaunch): Promise<string> {
+  const p = await launchLlamaProcess(exe, [flag], cwd, env, linux, true);
+  let text = '', stderr = '', overflow = false;
+  const consume = (bytes: Uint8Array, errorStream = false) => {
+    if (text.length + stderr.length + bytes.byteLength > 1_048_576) { overflow = true; return; }
+    if (process.platform === 'linux' && errorStream) stderr += Buffer.from(bytes).toString('utf8');
+    else text += Buffer.from(bytes).toString('utf8');
+  };
+  const reads = [drain(p.stdout, bytes => consume(bytes)), drain(p.stderr, bytes => consume(bytes, true))];
+  const timer = setTimeout(() => { try { p.kill(); } catch { /* owned process gone */ } }, 30_000);
+  try {
+    const code = await p.exited; await Promise.all(reads);
+    if (process.platform === 'linux' && stderr) text += `\n${stderr}`;
+    const setup = linuxLlamaSetupCause(text);
+    if (setup) throw new LlamaFailure('model_setup_refused', setup);
+    if (code !== 0 || overflow) throw new LlamaFailure(process.platform === 'linux' ? 'gpu_incident' : 'model_setup_refused',
+      process.platform === 'linux' ? 'none' : 'device');
+    return text;
+  } finally { clearTimeout(timer); await stopOwned(p); }
 }
 async function freshPort(): Promise<number> {
   return new Promise((resolvePort, reject) => {
@@ -174,7 +301,8 @@ async function freshPort(): Promise<number> {
 }
 
 /** scratchRoot: the worker's own safe working directory (R/<safe subdir>); the broker gives no ambient temp root. */
-export interface LlamaNativeOptions { readonly modelsRoot: string; readonly profile: LlamaComparedCore; readonly receiptPath?: string; readonly scratchRoot: string }
+export interface LlamaNativeOptions { readonly modelsRoot: string; readonly profile: LlamaComparedCore; readonly receiptPath?: string;
+  readonly scratchRoot: string; readonly linux?: LinuxLlamaLaunch; readonly systemConfigPath?: string }
 export interface LlamaNative {
   embed(kind: 'query' | 'document' | 'document_batch', texts: readonly string[], budgetMs: number): Promise<readonly Float32Array[] | 'input_refused'>;
   close(): Promise<void>;
@@ -186,10 +314,16 @@ export interface LlamaNative {
  * a closed HTTP connection is never treated as cancellation of GPU work.
  */
 export async function startLlamaNative(options: LlamaNativeOptions): Promise<LlamaNative> {
-  if (process.platform !== 'win32' || process.arch !== 'x64') throw new LlamaFailure('model_setup_refused', 'platform');
-  const verified = await verifyModelArtifacts(options.modelsRoot, { receiptPath: options.receiptPath });
+  if (!['win32', 'linux'].includes(process.platform) || process.arch !== 'x64') throw new LlamaFailure('model_setup_refused', 'platform');
+  const linux = process.platform === 'linux';
+  if (linux && !isLlamaComparedCore(options.profile)) throw new LlamaFailure('model_setup_refused', 'settings');
+  requireLlamaBinding(options.profile);
+  if (linux) await checkLlamaSystemConfig(options.systemConfigPath);
+  const verified = await verifyModelArtifacts(options.modelsRoot, { receiptPath: options.receiptPath,
+    ...(linux ? { artifacts: [QWEN3_8B_GGUF, ...llamaRuntimeArtifacts('linux')] } : {}) });
   if (!verified.ok) throw new LlamaFailure('model_setup_refused', 'artifact');
-  const profile = options.profile, cwd = join(options.modelsRoot, LLAMA_CPP_BUILD.directory), exe = join(cwd, 'llama-server.exe');
+  const profile = options.profile, cwd = linux ? options.scratchRoot : join(options.modelsRoot, llamaBuildFor().directory),
+    exe = llamaServerExecutable(options.modelsRoot);
   const model = join(options.modelsRoot, QWEN3_8B_GGUF.path);
   const configRoot = await mkdtemp(join(options.scratchRoot, 'llama-config-'));
   await mkdir(join(configRoot, 'llama.cpp'));
@@ -202,26 +336,11 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
     await Promise.allSettled(drains);
     await rm(configRoot, { recursive: true, force: true });
   };
-  const probe = async (flag: string): Promise<string> => {
-    const p = launchLlamaProcess(exe, [flag], cwd, env);
-    let text = '', overflow = false;
-    const consume = (bytes: Uint8Array) => {
-      if (text.length + bytes.byteLength > 1_048_576) { overflow = true; return; }
-      text += Buffer.from(bytes).toString('utf8');
-    };
-    const reads = [drain(p.stdout, consume), drain(p.stderr, consume)];
-    const timer = setTimeout(() => { try { p.kill(); } catch { /* owned process gone */ } }, 30_000);
-    try {
-      const code = await p.exited; await Promise.all(reads);
-      if (code !== 0 || overflow) throw new LlamaFailure('model_setup_refused', 'device');
-      return text;
-    } finally { clearTimeout(timer); await stopOwned(p); }
-  };
+  const probe = (flag: '--help' | '--list-devices') => probeLlamaProcess(exe, flag, cwd, env, options.linux);
   try {
     if (!hasLlamaFlags(await probe('--help'))) throw new LlamaFailure('model_setup_refused', 'missing_flag');
-    const totalMiB = cuda0TotalMiB(await probe('--list-devices'));
-    if (totalMiB === null) throw new LlamaFailure('model_setup_refused', 'device');
-    const needMiB = requiredLlamaTotalMiB(profile.unitItems);
+    const totalMiB = requireLlamaDevice(await probe('--list-devices'));
+    const needMiB = requiredLlamaTotalMiB(profile.unitItems, process.platform);
     if (totalMiB < needMiB) throw new LlamaFailure('insufficient_gpu_memory', 'none', { totalMiB, needMiB });
     const sentinels = QWEN3_8B_CALIBRATION.sentinels;
     if (sentinels.length !== 8 || sentinels.filter(s => s.kind === 'query').length !== 4
@@ -230,7 +349,7 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
     for (let attempt = 0; attempt < 5; attempt++) {
       output = new ServerOutput(profile.unitItems);
       const port = await freshPort(), alias = `sams-${randomBytes(16).toString('hex')}`;
-      child = launchLlamaProcess(exe, llamaServerArguments(model, alias, port, profile), cwd, env);
+      child = await launchLlamaProcess(exe, llamaServerArguments(model, alias, port, profile), cwd, env, options.linux);
       let streamFailure: LlamaFailure | null = null;
       const consume = (bytes: Uint8Array) => {
         try { output.feed(bytes); }

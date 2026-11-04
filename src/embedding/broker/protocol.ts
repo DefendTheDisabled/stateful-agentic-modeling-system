@@ -998,6 +998,80 @@ export function parseWorkerRelease(json: string): ParseResult<WorkerReleaseFrame
 /* Vector payload — bitwise, and alignment-safe                               */
 /* ------------------------------------------------------------------------- */
 
+/** CP-stm-121 PRIVATE Linux llama startup frames. Pure codecs: never import the
+ * Linux native/bootstrap modules into this client-visible protocol closure.
+ * A3 must accept guarded only for the current unreaped, unstopped, starting
+ * Linux llama generation; independently re-read kernel guards/parent/scope,
+ * prove any prior server dead, publish before GO, and revalidate after awaits. */
+export const LINUX_SERVER_RELEASE_SCHEMA = 'sams.broker.linux-server-release/1' as const;
+export const LINUX_SERVER_GUARDED_SCHEMA = 'sams.broker.linux-server-guarded/1' as const;
+interface LinuxServerEnvelope {
+  readonly workerGeneration: string;
+  readonly bootId: string;
+  readonly uid: number;
+  readonly pidNamespace: { readonly device: string; readonly inode: string };
+  readonly server: { readonly pid: number; readonly startTicks: string };
+  /** Expected creating parent, not merely the PPID number. */
+  readonly worker: { readonly pid: number; readonly startTicks: string };
+}
+export interface LinuxServerGoFrame extends LinuxServerEnvelope {
+  readonly schema: typeof LINUX_SERVER_RELEASE_SCHEMA;
+  readonly type: 'server_go';
+}
+export interface LinuxServerGuardedFrame extends LinuxServerEnvelope {
+  readonly schema: typeof LINUX_SERVER_GUARDED_SCHEMA;
+  readonly type: 'server_guarded';
+  readonly guardPolicy: 'linux-x64-llama-server/1';
+  readonly guards: { readonly parentDeathSignal: 9; readonly noNewPrivileges: true;
+    readonly coreLimit: 1; readonly seccompFilters: number };
+}
+const SERVER_ENVELOPE_KEYS = ['schema', 'type', 'workerGeneration', 'bootId', 'uid', 'pidNamespace', 'server', 'worker'];
+const serverObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const serverU64 = (v: unknown, zero = false): v is string => typeof v === 'string' && /^(0|[1-9]\d{0,19})$/.test(v)
+  && (zero || v !== '0') && BigInt(v) <= 0xffffffffffffffffn;
+function serverIdentity(v: unknown): boolean {
+  return serverObject(v) && exactKeys(v, ['pid', 'startTicks']) === null && Number.isSafeInteger(v.pid)
+    && (v.pid as number) > 0 && (v.pid as number) <= 0x7fffffff && serverU64(v.startTicks);
+}
+function parseServerFrame(text: string, guarded: boolean): LinuxServerGoFrame | LinuxServerGuardedFrame | null {
+  if (Buffer.byteLength(text) > 2048) return null;
+  const obj = parseStrictObject(text); if (!obj.ok) return null;
+  const o = obj.value;
+  if (exactKeys(o, [...SERVER_ENVELOPE_KEYS, ...(guarded ? ['guardPolicy', 'guards'] : [])]) !== null
+    || o.schema !== (guarded ? LINUX_SERVER_GUARDED_SCHEMA : LINUX_SERVER_RELEASE_SCHEMA)
+    || o.type !== (guarded ? 'server_guarded' : 'server_go')
+    || typeof o.workerGeneration !== 'string' || !isWorkerGeneration(o.workerGeneration)
+    || typeof o.bootId !== 'string' || !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(o.bootId)
+    || !Number.isSafeInteger(o.uid) || (o.uid as number) < 0 || (o.uid as number) > 0xffffffff
+    || !serverObject(o.pidNamespace) || exactKeys(o.pidNamespace, ['device', 'inode']) !== null
+    || !serverU64(o.pidNamespace.device, true) || !serverU64(o.pidNamespace.inode)
+    || !serverIdentity(o.server) || !serverIdentity(o.worker)) return null;
+  if (guarded && (o.guardPolicy !== 'linux-x64-llama-server/1' || !serverObject(o.guards)
+    || exactKeys(o.guards, ['parentDeathSignal', 'noNewPrivileges', 'coreLimit', 'seccompFilters']) !== null
+    || o.guards.parentDeathSignal !== 9 || o.guards.noNewPrivileges !== true || o.guards.coreLimit !== 1
+    || !Number.isSafeInteger(o.guards.seccompFilters) || (o.guards.seccompFilters as number) < 2)) return null;
+  return o as unknown as LinuxServerGoFrame | LinuxServerGuardedFrame;
+}
+export function parseServerGuarded(text: string): LinuxServerGuardedFrame | null {
+  return parseServerFrame(text, true) as LinuxServerGuardedFrame | null;
+}
+export function parseServerGo(text: string): LinuxServerGoFrame | null {
+  return parseServerFrame(text, false) as LinuxServerGoFrame | null;
+}
+export function encodeServerGuarded(frame: LinuxServerGuardedFrame): string {
+  const text = JSON.stringify(frame); if (!parseServerGuarded(text)) throw new Error('linux_server_guarded_invalid'); return text;
+}
+export function encodeServerGo(frame: LinuxServerGoFrame): string {
+  const text = JSON.stringify(frame); if (!parseServerGo(text)) throw new Error('linux_server_go_invalid'); return text;
+}
+/** A go is permission for THIS attempt, not any valid identity/generation. */
+export function serverGoMatches(go: LinuxServerGoFrame, expected: LinuxServerEnvelope): boolean {
+  return go.workerGeneration === expected.workerGeneration && go.bootId === expected.bootId && go.uid === expected.uid
+    && go.pidNamespace.device === expected.pidNamespace.device && go.pidNamespace.inode === expected.pidNamespace.inode
+    && go.server.pid === expected.server.pid && go.server.startTicks === expected.server.startTicks
+    && go.worker.pid === expected.worker.pid && go.worker.startTicks === expected.worker.startTicks;
+}
+
 /** §4.6 fixes little-endian Float32 in both directions, so a big-endian host is a protocol
  *  violation rather than a different profile (§3.5.1, "Deliberate omissions"). */
 export const HOST_IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;

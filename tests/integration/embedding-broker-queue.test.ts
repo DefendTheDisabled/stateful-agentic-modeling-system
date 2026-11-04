@@ -176,6 +176,14 @@ describe('CP-063 §4.7 / §5.2 — the B5-measured batch timeout and the derived
     expect(PROFILE_BATCH_COST.size).toBeGreaterThanOrEqual(2);
     for (const [binding, cost] of PROFILE_BATCH_COST) {
       expect(cost.perItemMs).toBeGreaterThan(0);
+      if (binding === 'llamacpp-cuda-linux/q8_0') {
+        // CP121 3.3.6: this is an explicitly transferred estimate, not a Linux
+        // measurement. G2 must replace the qualification and this assertion.
+        expect(cost.provenance).toContain('transferred provisionally');
+        expect(cost.provenance).toContain('G1/G2 still owed');
+        expect(cost.perItemMs).toBe(PROFILE_BATCH_COST.get('llamacpp-cuda/q8_0')!.perItemMs);
+        continue;
+      }
       if (binding === 'llamacpp-cuda/q8_0') {
         // CP-stm-108 G-F3B Arm C measured longest-input broker costs. The retained 325 ms deadline
         // basis is measured-sufficient (9a5e6460), not the earlier provisional native-HTTP estimate.

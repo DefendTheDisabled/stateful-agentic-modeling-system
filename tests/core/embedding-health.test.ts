@@ -89,6 +89,10 @@ beforeEach(() => {
 
 afterEach(() => {
   __setEmbeddingOplogSeamsForTests(null);
+  // The condition is process-wide: a test that ends terminal (the last one here does) would
+  // otherwise leave terminal_device_loss for whichever file runs next. Linux's readdir order runs
+  // tests/session/cp099-session-tools straight after this file, and its notes then changed.
+  resetEmbeddingHealthForTests();
 });
 
 // ─── §6.12 transition table ─────────────────────────────────────────────────

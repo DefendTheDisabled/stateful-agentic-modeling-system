@@ -417,9 +417,10 @@ describe('CP-063 §14.2 — the flag selects the broker or the rollback provider
       const pair = withEmptyModelCache(modelsRoot => createEmbeddingProvider({
         ...SELECTION, embedding_mode: 'gpu', embedding_broker_enabled: true, embedding_broker_execution_provider: 'webgpu',
       }, { modelsRoot }));
-      expect(pair.foreground.startRefusal?.cause).toBe('gpu_unsupported_platform');
+      expect(pair.foreground.startRefusal).toBeUndefined();
+      expect(pair.foreground.platformUnavailable).toBe('nomic has no GPU build on this platform');
       expect(await pair.foreground.embedQuery('local refused project')).toBeNull();
-      // The provider carries its own P7 facts, but does not enter a realm outage
+      // CP-121's base placeholder carries the local platform fact, but does not enter a realm outage
       // or notify another project. No model/inference is started by this arm.
       expect(getEmbeddingAvailability()).toEqual({ available: true });
       expect(getSemanticUnavailableInfo()).toBeUndefined();

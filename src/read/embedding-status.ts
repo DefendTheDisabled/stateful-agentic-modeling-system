@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import type { EmbeddingProvider } from '../types.js';
 import { ENTRY_TYPES } from '../types.js';
 import {
-  canStoreInto, familyIntegrityGate, familyRebuildPending, labelFor, meaningUsable, QWEN3_8B_ATTRIBUTION, QWEN3_8B_SPACE, VECTOR_REASON_PHRASES,
+  canStoreInto, familyIntegrityGate, familyRebuildPending, labelFor, meaningUsable, QWEN3_8B_SPACE, VECTOR_REASON_PHRASES,
   vectorProvenanceAvailable, vectorFamilyPopulation, vectorTableChecking, type MeaningSkipReason, type VectorSpace,
 } from '../embedding/vector-space.js';
 import { familiesInDatabase, vectorFamilies, vectorFamilySourcesPresent, vectorFamilyStatusCounts } from '../embedding/vector-family.js';
@@ -37,6 +37,9 @@ import {
 } from '../lifecycle/space-switch.js';
 import { fileSourceState } from '../files/source-state.js';
 import { REQUIRED_FILE_LAYOUT_VERSION } from '../core/file-layout-schema.js';
+import { buildHasEngineGpu, buildHasNomicGpu } from '../embedding/mode.js';
+import { llamaProducingBinding, spaceRuntimeDirectory } from '../embedding/broker/space-broker.js';
+import { resolveRuntimeDirectoryWithBranch } from '../embedding/broker/discovery.js';
 
 const activeTypes = ENTRY_TYPES.map(type => `'${type}'`).join(',');
 const names: Record<string, string> = { vec_state_entries: 'entries', vec_project_files: 'files', vec_session_messages: 'sessions' };
@@ -337,7 +340,9 @@ export function gpuStatusSetupAction(gpu: Record<string, unknown>,
   models: { readonly model?: string; readonly other?: string; readonly othersNote?: string } = {}): string {
   const { model, other } = models;
   const start = `${gpu.since ?? 'see incident log'}`;
-  const find = 'find the cause read-only: compare the failure times listed here with the Windows System log, following '
+  const find = (process.platform === 'linux'
+    ? 'find the cause read-only: compare the failure times listed here with the kernel journal and NVIDIA driver events, following '
+    : 'find the cause read-only: compare the failure times listed here with the Windows System log, following ')
     + `${gpuIncidentDiagnosisPath()}, then tell the user the likely cause once`;
   const lead = model === undefined
     ? `Lead agent: first search SAMS for an observation of this incident (start time ${start}); if one exists, it has been `
@@ -437,6 +442,10 @@ type Service =
   | { readonly kind: 'other_mode' }
   | { readonly kind: 'unknown' };
 function eightRealmDirectory(provider: EmbeddingProvider | null | undefined): string | undefined {
+  if (provider?.platformUnavailable) {
+    try { return spaceRuntimeDirectory(resolveRuntimeDirectoryWithBranch().path, QWEN3_8B_SPACE); }
+    catch { return undefined; } // unavailable private runtime is not a readable recovery snapshot
+  }
   return provider?.brokerRuntimeDirectory ? join(provider.brokerRuntimeDirectory, 'spaces', space8(QWEN3_8B_SPACE)) : undefined;
 }
 function serviceFor(space: string | null, ctx: SpaceStatusContext, scratch: string[]): Service {
@@ -444,6 +453,7 @@ function serviceFor(space: string | null, ctx: SpaceStatusContext, scratch: stri
   if (!ctx.local || !provider) return { kind: 'unknown' };
   const mode = modeOf(ctx);
   if (isNomic(space)) {
+    if (provider.platformUnavailable || mode === 'gpu' && !buildHasNomicGpu()) return { kind: 'unavailable_here', variant: 'platform' };
     const label = (space ?? '').split('@')[0];
     if (label && (label === NOMIC_LABELS[0]) !== (mode === 'gpu')) return label === NOMIC_LABELS[0]
       ? { kind: 'unavailable_here', variant: 'cpu_only' } : { kind: 'other_mode' };
@@ -456,7 +466,7 @@ function serviceFor(space: string | null, ctx: SpaceStatusContext, scratch: stri
   }
   if (space !== QWEN3_8B_SPACE.spaceId) return { kind: 'unavailable_here', variant: 'platform' };
   if (mode !== 'gpu') return { kind: 'unavailable_here', variant: 'cpu_only' };
-  if (process.platform !== 'win32' || process.arch !== 'x64') return { kind: 'unavailable_here', variant: 'platform' };
+  if (!buildHasEngineGpu() || process.arch !== 'x64') return { kind: 'unavailable_here', variant: 'platform' };
   if (ctx.brokerEnabled === false) return { kind: 'unavailable_here', variant: 'broker_disabled' };
   // Stream A's servability verdict (the facts providerForSpace uses; composes and starts nothing). During a declared
   // outage it reads the realm's refusal record, so a setup or capacity refusal shows here with its cause and figures.
@@ -483,6 +493,7 @@ function serviceFor(space: string | null, ctx: SpaceStatusContext, scratch: stri
 /** The nomic family this project keeps for `consumer` and that this computer can read: its searches use it whenever the
  * newer model cannot serve them (§12.7). */
 function nomicFallback(status: ConsumerSwitchStatus, ctx: SpaceStatusContext): boolean {
+  if (ctx.provider?.platformUnavailable || modeOf(ctx) === 'gpu' && !buildHasNomicGpu()) return false;
   const legacy = [status.active, status.retained].find(f => f?.legacy && f.present);
   if (!legacy) return false;
   const label = (legacy.spaceId ?? '').split('@')[0];
@@ -561,12 +572,13 @@ function remainingWork(family: FamilyStatusData, counts: FamilyCounts, ctx: Spac
   const time = hours < 0.1 ? 'under 6 minutes' : `about ${hours < 10 ? hours.toFixed(1) : Math.round(hours)} hours`;
   // The rate was measured on one computer (fillRate's provenance); the text says so rather than imply it is this one's.
   return `${textsLeft}: ${time}, counting only time a window on this project is open (at the ${model} model's fill rate measured `
-    + `on one computer, ${figure(rate.msPerText)} ms per text)`;
+    + `on one computer, ${figure(rate.msPerText)} ms per text)`
+    + (bindingCostFor(bindingOf(family, ctx))?.provisional ? '; provisional transfer from Windows, not a Linux measurement' : '');
 }
 /** The binding whose cost record times a family's texts: its space's label (nomic by this computer's mode when unrecorded). */
 function bindingOf(family: FamilyStatusData, ctx: SpaceStatusContext): string {
   const label = (family.spaceId ?? '').split('@')[0];
-  if (label === QWEN3_8B_SPACE.label) return QWEN3_8B_ATTRIBUTION.binding;
+  if (label === QWEN3_8B_SPACE.label) return llamaProducingBinding();
   if (label === NOMIC_LABELS[1] || (!label && modeOf(ctx) === 'cpu_only')) return 'cpu/q8';
   return 'webgpu/fp16';
 }
@@ -631,7 +643,7 @@ function renderConsumers(db: Database, ctx: SpaceStatusContext, statuses: readon
       const left = r.counts && r.counts.pending > 0 ? `; ${r.counts.pending} ${rowNoun(name, r.counts.pending)} still to make in it` : '';
       lines.push(retired
         ? `retained ${spaceText(r)}: the move off the ${model} model is finalised on this computer, so this copy is removed at this project's next open`
-        : `retained ${spaceText(r)} for rollback, kept current${left}; removed when the user finalises the move off the ${model} model on `
+        : `retained ${spaceText(r)} for rollback, ${r.legacy && (ctx.provider?.platformUnavailable || modeOf(ctx) === 'gpu' && !buildHasNomicGpu()) ? 'not filled here (nomic has no GPU build on this platform)' : 'kept current'}${left}; removed when the user finalises the move off the ${model} model on `
           + `this computer, otherwise at this project's first open on or after ${s.retainedUntil ? localOffsetTime(s.retainedUntil) : 'its 90-day backstop'}`
           + (r.legacy ? ' (later while another registered project still searches with nomic)' : ''));
     } else if (!active.legacy && !s.target) { // with a target, the return is already under way (its line above)
@@ -772,10 +784,11 @@ export function spaceModelLines(db: Database, ctx: SpaceStatusContext, anomalies
   const lines: string[] = [];
   for (const [model, roles] of uses) {
     const space = model === 'nomic' ? null : model === 'Qwen3-8B' ? QWEN3_8B_SPACE.spaceId : model;
-    const other = [...uses.keys()].find(name => name !== model);
+    const other = [...uses.keys()].find(name => name !== model && !(name === 'nomic' && (ctx.provider?.platformUnavailable || modeOf(ctx) === 'gpu' && !buildHasNomicGpu())));
     const service = serviceFor(space, ctx, []);
     const who = `${model} (${roles.join('; ')})`;
-    const othersNote = model === 'nomic' ? undefined
+    const othersNote = process.platform === 'linux' ? 'continue, and note words-only search while this model is unavailable; no nomic GPU fallback exists here'
+      : model === 'nomic' ? undefined
       : "continue: this project's searches use its nomic vectors meanwhile, or words only where it keeps none; say which in your reports";
     switch (service.kind) {
       case 'serving': lines.push(`${who}: serving`); break;
@@ -811,4 +824,12 @@ export function spaceModelLines(db: Database, ctx: SpaceStatusContext, anomalies
       + 'computer selects and can serve another model and nothing pins it; returning a project to it makes its vectors again');
   }
   return lines;
+}
+
+/** The placeholder is not a global outage; the actual engine service still supplies its own verdict. */
+export function engineServiceAvailability(ctx: SpaceStatusContext): { available: boolean; reason?: string } {
+  const service = serviceFor(QWEN3_8B_SPACE.spaceId, ctx, []);
+  return service.kind === 'serving' || service.kind === 'not_started' ? { available: true }
+    : { available: false, reason: service.kind === 'refused' ? service.reason
+      : service.kind === 'unavailable_here' ? 'space_unavailable_here' : 'broker_unavailable' };
 }
