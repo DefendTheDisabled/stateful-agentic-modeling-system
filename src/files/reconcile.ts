@@ -5,8 +5,9 @@ import { join } from 'node:path';
 import { FileScope } from './scope.js';
 import { fileRows, fileRow, fileRun, fileWrite } from './db.js';
 import { assignFileCategory, assignWriteAuthority, inferParserType } from './manifest.js';
-import { processFile, removeIndexedFile, type FileManifestSnapshot, type FileSourceFamilyOps, type ProcessFileResult } from './indexer.js';
-import { attachFileProducer, assertFileProducer, fileSourceState, failFileSourceRun, publishFileSourceScan, type FileProducerToken } from './source-state.js';
+import { processFile, removeIndexedFileWithCounts, type FileManifestSnapshot, type FileSourceFamilyOps, type ProcessFileResult } from './indexer.js';
+import { attachFileProducer, assertFileProducer, fileSourceState, failFileSourceRun, publishFileSourceScan, type FileProducerToken,
+  type FileIndexRemovals, type FileRemovalReason } from './source-state.js';
 import { FILE_INDEX_LAYOUT_VERSION } from '../constants.js';
 
 const turn = () => new Promise<void>(resolve => setTimeout(resolve, 0));
@@ -27,7 +28,7 @@ export interface FileSourcePlan {
   root_failed: boolean;
   excluded_files_observed: Record<string, number>;
   pruned_dirs: Record<string, number>;
-  removed_from_index: { manifests: number; chunks: number };
+  removed_from_index: FileIndexRemovals;
 }
 
 /** Walk only metadata. All payload reads occur later through processFile's common guard. */
@@ -38,7 +39,7 @@ export async function planFileSourceReconciliation(db: Database, projectPath: st
   const producer = attachFileProducer(db, scope, { startup: true,
     repair: before.first_reconciled && before.state === 'pending' });
   const plan: FileSourcePlan = { scope, producer, paths: [], selected_files: 0, unresolved: [], root_failed: false,
-    excluded_files_observed: {}, pruned_dirs: {}, removed_from_index: { manifests: 0, chunks: 0 } };
+    excluded_files_observed: {}, pruned_dirs: {}, removed_from_index: { manifests: 0, chunks: 0, by_reason: {} } };
   const selected = new Set<string>(), dirs = [''];
   const yieldTurn = options.yieldTurn ?? turn;
   let units = 0;
@@ -77,16 +78,26 @@ export async function planFileSourceReconciliation(db: Database, projectPath: st
   let lastYield = now();
   for (const old of existing) {
     stopped(); const eligible = scope.classify(old.file_path);
+    let reason: FileRemovalReason = eligible.selected ? 'missing' : eligible.reason;
     let unknown = unresolvedFile(old.file_path);
     if (eligible.selected && !selected.has(old.file_path) && !unknown) {
       // A file may have appeared after its directory was observed. Metadata,
       // not absence from the earlier listing, decides deletion.
-      try { if (scope.inspect(projectPath, old.file_path).selected) selected.add(old.file_path); }
+      try {
+        const inspected = scope.inspect(projectPath, old.file_path);
+        if (inspected.selected) selected.add(old.file_path);
+        else reason = inspected.reason;
+      }
       catch (error) { if (!['ENOENT', 'ENOTDIR'].includes(errno(error))) { unknown = true; plan.unresolved.push({ path: old.file_path, code: errno(error) }); } }
     }
     if (!eligible.selected || (!unknown && !selected.has(old.file_path))) {
-      const removed = removeIndexedFile(db, old.file_path, producer, options.familyOps, old);
-      plan.removed_from_index.manifests++; plan.removed_from_index.chunks += removed;
+      const removed = removeIndexedFileWithCounts(db, old.file_path, producer, options.familyOps, old);
+      if (removed.manifests > 0) {
+        plan.removed_from_index.manifests += removed.manifests;
+        plan.removed_from_index.chunks += removed.chunks;
+        const counts = plan.removed_from_index.by_reason![reason] ??= { manifests: 0, chunks: 0 };
+        counts.manifests += removed.manifests; counts.chunks += removed.chunks;
+      }
     } else {
       if (unknown) selected.add(old.file_path); // known manifests, not a count of unknown descendants
       const parser = inferParserType(old.file_path, scope.config.file_index_code_extensions);

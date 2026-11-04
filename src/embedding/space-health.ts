@@ -4,6 +4,7 @@
  */
 import type { EmbeddingUnavailableReason, SemanticUnavailableInfo } from '../types.js';
 import type { UnavailableDetail } from '../core/embedding-health.js';
+import { recordAvailabilityTransition } from '../core/embedding-operational-log.js';
 import type { RealmAvailabilityHooks } from './broker/availability.js';
 import type { SpaceRefusal } from './broker/space-refusal.js';
 import type { MeaningSkipReason } from './vector-space.js';
@@ -79,11 +80,18 @@ export function spaceAvailabilityHooks(spaceId: string): RealmAvailabilityHooks 
       if (c.episode || c.snapshot.state === 'unservable') return { transition: 'unchanged', episodeEpoch: c.epoch, toastClaimed: false };
       c.episode = { token, generation }; c.epoch++;
       c.snapshot = { state: 'outage', reason: 'gpu_recovering', unavailable: reason, ...(detail ? { detail } : {}) }; notify(c);
+      recordAvailabilityTransition({ transition: 'entered', reason, phase: detail?.phase ?? null,
+        episodeEpoch: c.epoch, token, generation, classification: detail?.classification ?? null,
+        brokerReason: detail?.brokerReason ?? null, spaceId });
       return { transition: 'entered', episodeEpoch: c.epoch, toastClaimed: false };
     },
     clearUnavailable(token, generation) {
       if (!c.episode || c.episode.token !== token || c.episode.generation !== generation) return false;
-      c.episode = null; c.snapshot = { state: 'ready' }; notify(c); return true;
+      const prior = c.snapshot;
+      c.episode = null; c.snapshot = { state: 'ready' };
+      recordAvailabilityTransition({ transition: 'cleared', reason: prior.unavailable ?? 'broker_unavailable',
+        episodeEpoch: c.epoch, token, generation, brokerReason: prior.detail?.brokerReason ?? null, spaceId });
+      notify(c); return true;
     },
     produced() { markSpaceProduced(spaceId); },
   };

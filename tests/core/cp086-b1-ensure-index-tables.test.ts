@@ -119,6 +119,8 @@ beforeEach(() => {
   vecLoaded = loadExtensions(db).vecLoaded;
   const { migrationResult } = initializeProjectDatabase(db);
   expect(migrationResult.success).toBe(true);
+  // Migration 2 drops the file query indexes; the next plugin open repairs them (CP-111 N+2).
+  ensureIndexTables(db, { vecLoaded });
   if (vecLoaded) applyVecSchema(db);
   seedProgress(db);
 });
