@@ -369,6 +369,13 @@ export interface WorkerGenerationCustody {
    * assertion whose passing is not evidence of the property it names.
    */
   liveProcessIds(): Promise<CustodyResult<readonly number[]>>;
+  /**
+   * Windows only (CP-stm-108 follow-up). Once, after READY: trim the working set of every process in this tree except the
+   * worker itself, that is the llama-server. Windows cannot release the uploaded part of a mapped model (llama.cpp's
+   * unmap_fragment is a no-op there), so the whole GGUF otherwise stays in the server's working set. Best effort: it never
+   * refuses, kills or changes the generation, and its result is diagnostic only.
+   */
+  trimServerWorkingSets?(): Promise<{ readonly trimmed: number; readonly failed: number }>;
   /** Releases supervisor-side resources for this generation without terminating it. */
   dispose(): Promise<void>;
 }

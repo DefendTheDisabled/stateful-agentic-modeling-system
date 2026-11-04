@@ -70,6 +70,7 @@ const kernel32 = dlopen('kernel32.dll', {
   GetLastError: { args: [], returns: FFIType.u32 },
   CreateFileW: { args: [P, FFIType.u32, FFIType.u32, P, FFIType.u32, FFIType.u32, P], returns: P },
   LocalFree: { args: [P], returns: P },
+  K32EmptyWorkingSet: { args: [P], returns: FFIType.i32 },
 });
 
 /**
@@ -380,6 +381,19 @@ export function openProcessForJobAssignment(pid: number): { handle: Win32Handle;
   ) >>> 0;
   const h = S.OpenProcess(access, 0, pid >>> 0) as bigint;
   return { handle: h, error: h === NULL_HANDLE ? lastError() : 0 };
+}
+
+/**
+ * Trim one owned process's working set (CP-stm-108 follow-up). Clean mapped pages move to the standby list, where they count
+ * as available memory; private pages stay committed and fault back on use. Commit is unchanged. Needs only
+ * PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION; the handle is closed before return.
+ */
+export function emptyProcessWorkingSet(pid: number): { ok: boolean; error: number } {
+  const h = S.OpenProcess((PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION) >>> 0, 0, pid >>> 0) as bigint;
+  if (h === NULL_HANDLE) return { ok: false, error: lastError() };
+  const ok = S.K32EmptyWorkingSet(h) !== 0, error = ok ? 0 : lastError();
+  S.CloseHandle(h);
+  return { ok, error };
 }
 
 export function terminateProcess(process_: Win32Handle, exitCode: number): boolean {

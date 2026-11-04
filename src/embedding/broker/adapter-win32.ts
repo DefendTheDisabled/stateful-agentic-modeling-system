@@ -804,6 +804,18 @@ export function createWindowsCustodyBackend(): CustodyBackend {
           }
           return succeed<readonly number[]>(list.pids.slice(0, list.assigned));
         },
+        async trimServerWorkingSets(): Promise<{ readonly trimmed: number; readonly failed: number }> {
+          // Best effort, once after READY (custody-backend.ts). The worker itself is not trimmed.
+          if (st.spent || st.innerJob === w32.NULL_HANDLE) return { trimmed: 0, failed: 0 };
+          const list = w32.readJobProcessIds(st.innerJob);
+          if (!list.ok || list.assigned === null) return { trimmed: 0, failed: 1 };
+          let trimmed = 0, failed = 0;
+          for (const pid of list.pids.slice(0, list.assigned)) {
+            if (pid === workerPid) continue;
+            if (w32.emptyProcessWorkingSet(pid).ok) trimmed++; else failed++;
+          }
+          return { trimmed, failed };
+        },
         async dispose(): Promise<void> {
           // No thread handle to close: an adopted process was never suspended, so none was
           // ever opened. Closing the inner job is what disarms this generation's

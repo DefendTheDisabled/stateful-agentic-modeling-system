@@ -511,6 +511,7 @@ export const DIAGNOSTICS_EVENTS = [
   'outer_membership_unverified',
   'worker_released',
   'worker_ready',
+  'worker_trim_failed',
   'worker_ready_timeout',
   'worker_exited',
   'worker_terminated',

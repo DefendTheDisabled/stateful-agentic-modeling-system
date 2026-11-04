@@ -282,6 +282,8 @@ export type WorkerHostDiagnostic =
   | 'outer_membership_unverified'
   | 'worker_released'
   | 'worker_ready'
+  /** CP-stm-108 follow-up: the once-after-READY Windows working-set trim failed; harmless, the worker keeps serving. */
+  | 'worker_trim_failed'
   | 'worker_ready_timeout'
   | 'worker_exited'
   | 'worker_terminated'
@@ -1545,6 +1547,13 @@ export class BrokerWorkerHost implements WorkerHost {
       this.emit('worker_ready', `generation=${generation.id}`);
       this.readyResolve?.();
       this.readyResolve = null; this.readyReject = null;
+      // CP-stm-108 follow-up: Windows keeps the whole mapped model in the server's working set after upload; trim it once,
+      // after the start's self-checks. Best effort: a failure is logged and never refuses, kills or changes the worker.
+      if (this.deps.custody.platform !== 'linux' && 'trimServerWorkingSets' in generation.custody && generation.custody.trimServerWorkingSets) {
+        const id = generation.id;
+        void generation.custody.trimServerWorkingSets().then(r => { if (r.failed) this.emit('worker_trim_failed', `generation=${id} trimmed=${r.trimmed} failed=${r.failed}`); },
+          () => this.emit('worker_trim_failed', `generation=${id}`));
+      }
       return;
     }
 
