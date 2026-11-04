@@ -187,7 +187,8 @@ export function publishLegacyVerdict(db: Database, table: VectorTable, cohort: s
 
 /** Known binding/label information outranks any numeric sample, including on a sentinel row. */
 function incompatibleLegacyPid(db: Database, table: string, cohort: string, space: VectorSpace): number | null {
-  const compatible = admittedBindings('gpu').concat(admittedBindings('cpu_only')).filter(binding => bindingMatchesSpace(binding, space));
+  const compatible = admittedBindings('gpu', space.modelManifest).concat(admittedBindings('cpu_only', space.modelManifest))
+    .filter(binding => bindingMatchesSpace(binding, space));
   return db.query<{ pid: number }, [string, string, string, string]>(`SELECT p.pid FROM vector_provenance p
     JOIN vector_spaces s ON s.space_id=p.space_id WHERE p.vec_table=? AND p.space_id=? AND p.basis='legacy'
     AND ((s.kind='legacy-known' AND s.label IS NOT ?) OR
@@ -378,7 +379,7 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
   let currentSpace: VectorSpace | null = null;
   let batches = 0;
   const allowed = (attribution: VectorAttribution | null): VectorSpace | null =>
-    attribution && admittedBindings(mode).includes(attribution.binding)
+    attribution && admittedBindings(mode, attribution.modelArtifactManifest).includes(attribution.binding)
       ? spaceFromAttribution(attribution, provider.dimensions, provider.modelId) : null;
   if (canStoreInto(db, 'vec_state_entries', mode).allowed) {
     while (!options.signal?.aborted && batches < (options.maxBatches ?? Infinity)) {

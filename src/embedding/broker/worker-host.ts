@@ -89,6 +89,7 @@
  * lives here, once, at the one site that holds the `Bun.spawn` handle.
  */
 
+import { llamaSelectionArguments, isLlamaProvider, llamaBindingFor, type LlamaLaunchSelection } from './llama-selection.js';
 import {
   EXIT_TERMINAL_GUARD,
   EXIT_WORKER_CLEAN,
@@ -345,7 +346,9 @@ export type WorkerHostDiagnosticSink = (event: WorkerHostDiagnostic, detail?: st
 /* ------------------------------------------------------------------------- */
 
 export interface WorkerHostConfig {
+  readonly gpuTimingRoot?: string;
   readonly llamaUnitItems?: 1 | 2 | 4 | 8;
+  readonly llamaSelection?: LlamaLaunchSelection;
   readonly artifactReceiptPath?: string;
   /** Absolute path of `worker.ts`. Named rather than derived so a fixture can point at the
    *  same entry the production supervisor uses without this module resolving paths. */
@@ -770,8 +773,8 @@ export class BrokerWorkerHost implements WorkerHost {
     if (this.effectiveProvider === 'cpu' || g === null) return null;
     const classified = g.stderr?.classifier.snapshot();
     return { workerGeneration: g.workerGeneration,
-      binding: this.effectiveProvider === 'llamacpp-cuda'
-        ? this.deps.custody.platform === 'linux' ? 'llamacpp-cuda-linux/q8_0' : 'llamacpp-cuda/q8_0' : 'webgpu/fp16',
+      binding: isLlamaProvider(this.effectiveProvider)
+        ? llamaBindingFor(this.deps.custody.platform === 'linux' ? 'linux' : 'win32', this.effectiveProvider) : 'webgpu/fp16',
       phase: g.retiring ? 'retiring' : g.readyAtMs === null ? g.stderr?.classifier.startupPhase() ?? 'loading'
         : g.inFlight ? 'serving' : 'idle',
       readyAtMs: g.readyAtMs, requestsServed: g.requestsServed, inFlight: g.inFlight,
@@ -785,7 +788,7 @@ export class BrokerWorkerHost implements WorkerHost {
    */
   setupRefusal(): SpaceRefusal | null {
     const g = this.lastIncident;
-    if (this.effectiveProvider !== 'llamacpp-cuda' || g === null || g.readyAtMs !== null) return null;
+    if (!isLlamaProvider(this.effectiveProvider) || g === null || g.readyAtMs !== null) return null;
     const fact = g.stderr?.classifier.llamaFailure() ?? null;
     if (fact === null || (fact.kind !== 'model_setup_refused' && fact.kind !== 'insufficient_gpu_memory')) return null;
     return { kind: fact.kind, cause: fact.cause, totalMiB: fact.totalMiB, needMiB: fact.needMiB };
@@ -1096,7 +1099,9 @@ export class BrokerWorkerHost implements WorkerHost {
       // environment remains the original six keys plus fixed Bun mode, with no profile.
       scriptArgs: [WORKER_PROFILE_FLAG, formatProfileBinding(requested),
         WORKER_MODELS_ROOT_FLAG, this.config.cacheRoot,
-        ...(provider === 'llamacpp-cuda' ? ['--unit-items', String(this.config.llamaUnitItems ?? 1),
+        ...(isLlamaProvider(provider) ? ['--unit-items', String(this.config.llamaUnitItems ?? 1),
+          ...llamaSelectionArguments(this.config.llamaSelection),
+          ...(this.config.gpuTimingRoot === undefined ? [] : ['--gpu-timing-root', this.config.gpuTimingRoot]),
           ...(this.config.artifactReceiptPath === undefined ? [] : ['--artifacts-receipt', this.config.artifactReceiptPath])] : [])],
     });
     if (!spec.ok) throw new Error(`worker launch spec: ${spec.reason}`);
@@ -1357,7 +1362,7 @@ export class BrokerWorkerHost implements WorkerHost {
       // CP-stm-108: the exit can win the race with the worker's last stderr chunk, which carries
       // its closed failure line. Bounded (STDERR_SETTLE_BOUND_MS), and the child is already dead.
       // Engine workers only: ONNX start failures keep their existing timing.
-      if (this.effectiveProvider === 'llamacpp-cuda') await generation.stderr.settled();
+      if (isLlamaProvider(this.effectiveProvider)) await generation.stderr.settled();
       throw error;
     }
   }
@@ -1513,7 +1518,9 @@ export class BrokerWorkerHost implements WorkerHost {
       // the death, dispose the inner job and install no generation (§4.11.1a step 10). No
       // model work starts, and no partially-trusted worker survives.
       const reported = readyBinding(facts);
-      if (!profileBindingsEqual(reported, generation.requestedBinding)) {
+      if (!profileBindingsEqual(reported, generation.requestedBinding)
+        || (facts.executionProfile.profileVersion === '3' && this.config.llamaSelection
+          && facts.executionProfile.modelArtifactManifest !== this.config.llamaSelection.modelManifest)) {
         this.emit('worker_binding_mismatch',
           `requested=${formatProfileBinding(generation.requestedBinding)} `
           + `reported=${formatProfileBinding(reported)}`);

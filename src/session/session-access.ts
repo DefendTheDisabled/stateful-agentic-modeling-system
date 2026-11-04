@@ -48,7 +48,8 @@ import {
 } from './session-directory.js';
 import { readScopeProgress } from './session-classification.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
-import { eligibleCutSql, QWEN3_8B_SPACE } from '../embedding/vector-space.js';
+import { eligibleCutSql } from '../embedding/vector-space.js';
+import { requestSpaceId } from '../embedding/space-readers.js';
 import { searchMeaningVerdict } from '../core/search-scope.js';
 import { anyNomicFamily, consumerReadTable, defaultReaderSpaceResolver, requestSpaceFor,
   type ReaderSpaceResolver, type RequestSpace } from '../embedding/space-readers.js';
@@ -924,11 +925,13 @@ export interface SessionSearchScopeOptions {
 async function embedSessionRequest(
   samsDb: Database, embeddingProvider: EmbeddingProvider, query: string, resolver?: ReaderSpaceResolver,
 ): Promise<{ result: QueryVectorResult; space: RequestSpace }> {
-  if (requestSpaceFor([samsDb], 'sessions') === 'qwen3-8b') {
-    const served = (resolver ?? defaultReaderSpaceResolver(embeddingProvider))(QWEN3_8B_SPACE.spaceId);
+  const space = requestSpaceFor([samsDb], 'sessions'), spaceId = requestSpaceId(space);
+  if (spaceId) {
+    const served = (resolver ?? defaultReaderSpaceResolver(embeddingProvider))(spaceId);
     const result: QueryVectorResult = served.provider ? await queryVector(served.provider, query, 'session_search')
       : { vector: null, space: null, meaning_skipped: { reason: served.reason } };
-    if (result.vector || !anyNomicFamily([samsDb], 'sessions')) return { result, space: 'qwen3-8b' };
+    if (result.vector && result.space?.spaceId === spaceId) return { result, space };
+    if (!anyNomicFamily([samsDb], 'sessions')) return { result: { ...result, vector: null }, space };
   }
   return { result: await queryVector(embeddingProvider, query, 'session_search'), space: 'nomic' };
 }

@@ -22,7 +22,8 @@ import type { CitedCurrency, SnapshotCurrency } from '../types.js';
 import { queryVector, type QueryVectorResult } from '../embedding/query.js';
 import { startEmbeddingNotice, semanticUnavailableFor } from '../embedding/visibility.js';
 import { recordQueryEmbeddingMiss } from '../core/embedding-operational-log.js';
-import { QWEN3_8B_SPACE, type VectorSpace } from '../embedding/vector-space.js';
+import type { VectorSpace } from '../embedding/vector-space.js';
+import { requestSpaceId } from '../embedding/space-readers.js';
 import { activeReadSpace, defaultReaderSpaceResolver, type ReaderSpaceResolver } from '../embedding/space-readers.js';
 
 export interface SnapshotSelectionInput {
@@ -223,8 +224,9 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
   if (input.indexBudget > 0 && universe.length && input.prompt?.trim() && input.provider) {
     const known = semanticUnavailableFor(input.provider), started = Date.now();
     try {
-      if (startSpace === 'qwen3-8b') {
-        const served = (input.spaceResolver ?? defaultReaderSpaceResolver(input.provider))(QWEN3_8B_SPACE.spaceId);
+      const id = requestSpaceId(startSpace);
+      if (id) {
+        const served = (input.spaceResolver ?? defaultReaderSpaceResolver(input.provider))(id);
         queryAttempt = served.provider ? await queryVector(served.provider, input.prompt, 'start')
           : { vector: null, space: null, meaning_skipped: { reason: served.reason } };
       } else queryAttempt = await queryVector(input.provider, input.prompt, 'start');

@@ -17,7 +17,8 @@ test('CP121 decision table: CUDA0 at need, one MiB below, missing, foreign and d
   const need = 9836;
   for (const [input, mode, basis] of [
     [facts({ record: { state: 'ok', value: record({ devices: [device(need)] }) } }), 'gpu', 'detected_gpu'],
-    [facts({ record: { state: 'ok', value: record({ devices: [device(need - 1)] }) } }), 'cpu_only', 'gpu_below_need'],
+    // Below the 8B need smaller tiers fit, but neither has Linux admission (4B also lacks P4); FC-3 reports unadmitted.
+    [facts({ record: { state: 'ok', value: record({ devices: [device(need - 1)] }) } }), 'cpu_only', 'gpu_unadmitted'],
     [facts(), 'cpu_only', 'no_measurement'],
     [facts({ record: readGpuDetectionRecord('fixture', MACHINE, () => encodeGpuDetectionRecord(record({ machineId: '2'.repeat(32) }))) }), 'cpu_only', 'no_measurement'],
     [facts({ record: readGpuDetectionRecord('fixture', MACHINE, () => '{') }), 'gpu', 'record_unreadable'],
@@ -57,11 +58,12 @@ test('CP121 sticky selection: no last-check outcome or installation-file conditi
   // No installation paths occur in the policy's input: deleting runtime/GGUF/receipt cannot undo it.
   expect(defaultEmbeddingSelection('linux', facts({ record: { state: 'ok', value: record({ devices: [device(8192)] }) } })).mode).toBe('cpu_only');
 });
-test('CP121 Windows and other platforms: old tuple and zero detection reads; capability facts stay separate', () => {
+test('CP122 extends Windows facts; unsupported platforms still do zero detection reads', () => {
   let reads = 0;
-  expect(readDefaultSelectionFacts('win32', { read: () => { reads++; throw new Error('must not read'); } })).toBeUndefined();
-  expect(reads).toBe(0);
-  expect(defaultEmbeddingSelection('win32')).toEqual({ mode: 'gpu', gpuSpace: DEFAULT_NOMIC_GPU_SPACE, basis: { kind: 'platform' } });
+  expect(readDefaultSelectionFacts('win32', { read: () => { reads++; throw Object.assign(new Error(), { code: 'ENOENT' }); } })?.record.state).toBe('no_measurement');
+  expect(reads).toBe(10);
+  expect(readDefaultSelectionFacts('darwin', { read: () => { throw new Error('must not read'); } })).toBeUndefined();
+  expect(defaultEmbeddingSelection('win32')).toMatchObject({ mode: 'gpu', gpuSpace: DEFAULT_NOMIC_GPU_SPACE, basis: { kind: 'no_measurement' } });
   expect(defaultEmbeddingSelection('darwin').mode).toBe('cpu_only');
   expect([buildHasNomicGpu('win32'), buildHasNomicGpu('linux'), buildHasEngineGpu('win32'), buildHasEngineGpu('linux')]).toEqual([true, false, true, true]);
 });
@@ -102,8 +104,8 @@ test('CP121 status: every basis, last-known capability, stale check suppression 
     facts({ record: { state: 'ok', value: record({ devices: [device(8192)] }) } }), facts({ record: { state: 'ok', value: record() } })]) {
     const text = defaultSelectionStatusText({ facts: input, selection: defaultEmbeddingSelection('linux', input) });
     if (input.record.state === 'record_unreadable') {
-      expect(text).toContain(input.recordPath); expect(text).toContain('not choosing processor mode on its own'); expect(text).toContain('reset automatic selection');
-    } else expect(text).toMatch(/no CUDA0 measurement yet|below the 8B need|against a need/);
+      expect(text).toContain(input.recordPath); expect(text).toContain('has not inferred processor mode'); expect(text).toContain('resets detection');
+    } else expect(text).toMatch(/no CUDA0 measurement yet|below the smallest enabled tier|no fitting GPU tier is enabled and admitted|against a need/);
   }
   const gpu = facts({ record: { state: 'ok', value: record() } });
   // Render a previously selected GPU snapshot.

@@ -14,7 +14,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { QWEN3_8B_ARTIFACTS, QWEN3_8B_GGUF, llamaRuntimeArtifacts, modelArtifactReceiptPath } from '../../core/model-artifacts.js';
+import { QWEN3_8B_GGUF, llamaModelBundleArtifacts, modelArtifactReceiptPath, type LlamaProvider } from '../../core/model-artifacts.js';
 import { atomicReplace } from './failure-record.js';
 import { GPU_INCIDENT_CAUSES, LLAMA_SETUP_CAUSES, type GpuIncidentCause, type LlamaSetupCause } from './gpu-incidents.js';
 
@@ -68,10 +68,10 @@ export function readSpaceRefusal(dir: string): SpaceRefusalRecord | null {
 export const PROCESS_STARTED_AT_MS = Math.floor(performance.timeOrigin);
 
 /** The same platform closure and receipt are watched by host and supervisor; no directory scan. */
-export function spaceModelFiles(modelsRoot: string, receiptPath = modelArtifactReceiptPath(modelsRoot),
-  platform: string = process.platform): readonly string[] {
-  const artifacts = platform === 'linux' ? [QWEN3_8B_GGUF, ...llamaRuntimeArtifacts('linux')] : QWEN3_8B_ARTIFACTS;
-  return [...artifacts.map(artifact => join(modelsRoot, artifact.path)), receiptPath];
+export function spaceModelFiles(modelsRoot: string, receiptPath?: string,
+  platform: string = process.platform, manifest: string = QWEN3_8B_GGUF.sha256, provider: LlamaProvider = 'llamacpp-cuda'): readonly string[] {
+  const artifacts = llamaModelBundleArtifacts(manifest, platform, provider);
+  return [...artifacts.map(artifact => join(modelsRoot, artifact.path)), receiptPath ?? modelArtifactReceiptPath(modelsRoot, manifest, provider)];
 }
 
 /** Hash stat tuples, never model bytes. One stat per watched path (58 in the binding), only at/while a setup refusal.

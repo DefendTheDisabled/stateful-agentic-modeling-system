@@ -2,8 +2,11 @@
 import type { EmbeddingAttribution, EmbeddingProvider, MeaningSkipped, SemanticUnavailableInfo } from '../types.js';
 import { getEmbeddingAvailability, getSemanticUnavailableInfo } from '../core/embedding-health.js';
 import { loadGpuRecoverySnapshot } from './broker/failure-record.js';
-import { spaceFromAttribution, VECTOR_REASON_PHRASES } from './vector-space.js';
-import { defaultEmbeddingSelection, type DefaultSelectionFacts, type DefaultSelectionSnapshot } from './default-selection.js';
+import { spaceFromAttribution, VECTOR_REASON_PHRASES, labelFor } from './vector-space.js';
+import { defaultEmbeddingSelection, timingForGpuTier, type DefaultSelectionFacts, type DefaultSelectionSnapshot } from './default-selection.js';
+import { LLAMA_MODELS, llamaModelEnabled, llamaModelForSpace } from './llama-models.js';
+import { gpuTimingFile } from './gpu-timing.js';
+import { dirname, join } from 'node:path';
 
 type ObservedProvider = EmbeddingProvider & {
   readonly lastProducedAttribution?: EmbeddingAttribution | null;
@@ -130,7 +133,8 @@ export function rowNoun(consumer: ConsumerName, n: number): string { return ROW_
 export function modelName(space: string | null | undefined): string {
   const label = (space ?? '').split('@')[0] ?? '';
   if (!label || label.startsWith('nomic-embed-text')) return 'nomic';
-  if (label.startsWith('Qwen3-Embedding-8B')) return 'Qwen3-8B';
+  const qwen = /^Qwen3-Embedding-(8B|4B|0\.6B)(?:\/|$)/.exec(label);
+  if (qwen) return `Qwen3-${qwen[1]}`;
   return label;
 }
 export function listWords(items: readonly string[], conjunction = 'and'): string {
@@ -174,6 +178,7 @@ export function linuxGpuSetupAction(cause?: string): string {
 }
 /** model_setup_refused (2.2.5): binds this OpenCode process until a model file changes (broker/space-refusal.ts). */
 export function modelSetupRefusedText(model: string, cause?: string): string {
+  if (cause === 'binding_not_admitted' && model !== 'Qwen3-8B') return `This SAMS build has not yet enabled and admitted the ${model} binding. Meaning search in this model is unavailable until its setup and admission are complete; keyword search continues.`;
   if (cause === 'binding_not_admitted') return 'This SAMS build has not yet admitted the Linux 8B binding. Meaning search with the 8B is unavailable on this computer until an update admits it; set embedding mode to processor to use meaning search meanwhile.';
   const why = process.platform === 'linux' && cause === 'artifact' ? 'a model or runtime artifact cannot be verified'
     : cause ? MODEL_SETUP_CAUSES[cause] : undefined;
@@ -189,32 +194,73 @@ export function insufficientGpuMemoryText(model: string, totalMiB?: number, need
     + `${movedProjects(model)} Choosing processor mode (cpu on the computer's controlling key, embedding_broker_execution_provider or embedding_device; webgpu means GPU mode on Linux) is the user's model decision, not an outage remedy. `
     + computerWideAction('tell the user');
   return `This computer's GPU${totalMiB ? ` (${count(totalMiB)} MiB)` : ''} cannot hold the ${model} model`
-    + `${needMiB ? ` (it needs about ${count(needMiB)} MiB with nomic loaded beside it)` : ''}, so no project starts moving to it here. `
+    + `${needMiB ? ` (it needs about ${count(needMiB)} MiB with nomic loaded beside it${Object.values(LLAMA_MODELS).some(row => row.friendlyName === model && row.memoryProvenance.kind === 'derived-provisional') ? '; provisional derivation' : ''})` : ''}, so no project starts moving to it here. `
     + `${movedProjects(model)} Choosing nomic for this computer (\`embedding_gpu_space\` in global configuration) is the user's decision. `
     + computerWideAction('tell the user');
 }
 
 /** One line for the running immutable selection, plus current-check/pending-change qualifications. */
-export function defaultSelectionStatusText(snapshot: DefaultSelectionSnapshot, current: DefaultSelectionFacts = snapshot.facts): string {
-  const basis = snapshot.selection.basis;
+export function defaultSelectionStatusText(snapshot: DefaultSelectionSnapshot, current: DefaultSelectionFacts = snapshot.facts,
+  effective?: { readonly mode?: string; readonly modeSource?: string; readonly modeKey?: string; readonly gpuSpace?: string }): string {
+  const basis = snapshot.selection.basis, platform = snapshot.facts.platform ?? 'linux';
+  const os = platform === 'win32' ? 'Windows' : 'Linux', model = modelName(snapshot.selection.gpuSpace);
+  const needModel = basis.kind === 'gpu_below_need' ? Object.values(LLAMA_MODELS).filter(llamaModelEnabled).sort((a, b) => a.bytes - b.bytes)[0]
+    : llamaModelForSpace(snapshot.selection.gpuSpace);
+  const needQualification = platform === 'linux' ? ' (provisional Linux estimate)'
+    : needModel?.memoryProvenance.kind === 'derived-provisional' ? ' (provisional derivation)' : '';
   let line: string;
   switch (basis.kind) {
     case 'platform': return 'Default selection follows the platform.';
-    case 'no_measurement': line = 'Linux default: processor mode with nomic; no CUDA0 measurement yet.'; break;
-    case 'record_unreadable': line = `Linux default: GPU mode with Qwen3-8B; at this process start, unreadable detection record ${basis.path}. SAMS is not choosing processor mode on its own. Ask the user to set the computer mode explicitly, or delete this record to reset automatic selection, then reopen.`; break;
-    case 'gpu_unadmitted': line = basis.totalMiB !== undefined && basis.totalMiB >= basis.needMiB
-      ? "This computer's NVIDIA GPU can run the 8B, but this SAMS build has not yet admitted the Linux 8B binding; meaning search uses the processor until an update admits it."
-      : 'This SAMS build has not yet admitted the Linux 8B binding; meaning search uses the processor until an update admits it.'; break;
-    case 'gpu_below_need': line = `Linux default: processor mode with nomic; CUDA0 has ${count(basis.totalMiB)} MiB, below the 8B need of ${count(basis.needMiB)} MiB (provisional), measured ${localOffsetTime(basis.measuredAtMs)}.`; break;
-    case 'detected_gpu': line = `Linux default: GPU mode with Qwen3-8B; CUDA0 has ${count(basis.totalMiB)} MiB against a need of ${count(basis.needMiB)} MiB (provisional), measured ${localOffsetTime(basis.measuredAtMs)}.`; break;
+    case 'no_measurement': line = platform === 'linux' ? 'Linux default: processor mode with nomic; no CUDA0 measurement yet.'
+      : 'Windows default: GPU mode with nomic; GPU capability is not yet resolved.'; break;
+    case 'record_unreadable': line = `${os} default: GPU mode with ${model}; at this process start, unreadable detection record ${basis.path}. Capability is unresolved, so SAMS has not inferred processor mode. Deleting this record resets detection; reopen after fixing its access or choosing an explicit computer mode.`; break;
+    case 'gpu_unadmitted':
+      line = `${os} default: processor mode with nomic; no fitting GPU tier is enabled and admitted in this build`
+        + `${basis.totalMiB === undefined ? ' (GPU capacity is unresolved)' : ` (${count(basis.totalMiB)} MiB detected)`}.`
+        + (basis.models?.length ? ` Fitting tiers: ${basis.models.map(row => `${modelName(row.model)} ${row.reason}`).join(', ')}.` : '');
+      break;
+    case 'gpu_below_need': line = `${os} default: processor mode with nomic; detected GPU capacity ${count(basis.totalMiB)} MiB is below the smallest enabled tier's need of ${count(basis.needMiB)} MiB${needQualification}, measured ${localOffsetTime(basis.measuredAtMs)}.`; break;
+    case 'integrated_only': line = `${os} default: processor mode with nomic; only integrated graphics were detected, measured ${localOffsetTime(basis.measuredAtMs)}.`; break;
+    case 'detected_gpu':
+      line = `${os} default: GPU mode with ${model}; ${basis.backend ?? 'CUDA'}${basis.deviceIndex ?? 0}`
+        + `${basis.deviceName ? ` (${basis.deviceName})` : ''} has ${count(basis.totalMiB)} MiB against a need of ${count(basis.needMiB)} MiB${needQualification}, measured ${localOffsetTime(basis.measuredAtMs)}.`;
+      if (basis.lowered?.length) line += ` Timing lowered the tier past ${basis.lowered.join(', ')}.`;
+      if (basis.backend === 'Vulkan') line += ' Vulkan is supported, not optimized; correctness and timing are checked on this card, not established for every device or driver. Its free-memory figure is a per-process OS budget that can omit other programs\' GPU use. A load can still fail with a GPU memory incident; meaning search pauses, with no CPU fallback.';
+      break;
   }
-  const check = current.lastCheck;
-  const latestMeasurement = current.record.state === 'ok' ? current.record.value.measuredAtMs
+  const backend = basis.kind === 'detected_gpu' ? basis.backend ?? 'CUDA' : 'CUDA';
+  const currentRecord = backend === 'Vulkan' ? current.vulkanRecord : current.record;
+  const check = backend === 'Vulkan' ? current.vulkanLastCheck : current.lastCheck;
+  const latestMeasurement = currentRecord?.state === 'ok' ? currentRecord.value.measuredAtMs
     : basis.kind === 'detected_gpu' ? basis.measuredAtMs : 0;
   if (basis.kind === 'detected_gpu' && check && current.bootId && check.bootId === current.bootId
-    && check.atMs >= latestMeasurement && check.outcome !== 'measured') line += ` Last known capable; not currently observed (${check.outcome}). ${linuxGpuSetupAction(check.cause)}`;
-  const next = defaultEmbeddingSelection('linux', current);
-  if (next.mode !== snapshot.selection.mode) line += ` The current record selects a ${next.mode === 'gpu' ? 'GPU/8B' : 'processor/nomic'} default; that change takes effect at the next start (a SAMS process/plugin start, not a new chat). Unpinned projects then follow that model; moving to the 8B makes their vectors again.`;
+    && check.atMs >= latestMeasurement && check.outcome !== 'measured') line += ` Last known capable; not currently observed (${check.outcome}). `
+      + (platform === 'linux' ? linuxGpuSetupAction(check.cause) : 'A failed hardware check keeps the recorded capability; it does not switch a running process to the processor.');
+  const next = defaultEmbeddingSelection(platform, current);
+  if (basis.kind === 'detected_gpu') {
+    const row = llamaModelForSpace(snapshot.selection.gpuSpace);
+    const timing = row && timingForGpuTier(platform, current, { backend, index: basis.deviceIndex ?? 0,
+      name: basis.deviceName ?? null, vendor: null, deviceType: null, totalMiB: basis.totalMiB }, row.artifact.sha256);
+    line += timing ? ` This card's timing is ${timing.verdict === 'too_slow' ? 'too slow' : 'fast enough'}: query ${Math.round(timing.queryMs)} / ${timing.queryBarMs} ms, document ${Math.round(timing.documentMs)} / ${timing.documentBarMs} ms.`
+      : basis.deviceName === null ? ' This saved detection has no device name, so timing cannot be matched until hardware detection measures again.'
+        : ' No matching timing verdict is recorded yet; the existing self-checks take it at a model start.';
+    if (row) line += ` Timing is once per engine build; deleting ${join(dirname(snapshot.facts.recordPath), gpuTimingFile(backend, row.artifact.sha256))} resets it for the next model start.`;
+    if (basis.slow || next.basis.kind === 'detected_gpu' && next.basis.slow && next.gpuSpace === snapshot.selection.gpuSpace)
+      line += ' Even the smallest eligible GPU tier was too slow; it is kept, so fills may time out and retry. The user can explicitly select cpu on the computer mode key (embedding_broker_execution_provider, or embedding_device for in-process mode).';
+  }
+  if (next.mode !== snapshot.selection.mode || next.gpuSpace !== snapshot.selection.gpuSpace
+    || next.basis.kind === 'detected_gpu' && basis.kind === 'detected_gpu'
+      && (next.basis.backend !== basis.backend || next.basis.deviceIndex !== basis.deviceIndex || next.basis.deviceName !== basis.deviceName))
+    line += ` The current records select a ${next.mode === 'gpu' ? `GPU/${modelName(next.gpuSpace)}` : 'processor/nomic'} default; that change takes effect at the next start (a SAMS process/plugin start, not a new chat). A tier change re-embeds unpinned projects in the background.`;
+  if ((effective?.mode ?? snapshot.selection.mode) === 'cpu_only') line += ' Existing GPU-space projects are not re-spaced automatically; they match words until explicitly re-spaced for the processor.';
+  const modeOverride = effective?.mode && effective.mode !== snapshot.selection.mode && ['global', 'custom'].includes(effective.modeSource ?? '');
+  const defaultId = llamaModelForSpace(snapshot.selection.gpuSpace)?.spaceId;
+  const spaceOverride = effective?.gpuSpace && effective.gpuSpace !== snapshot.selection.gpuSpace && effective.gpuSpace !== defaultId;
+  if (modeOverride || spaceOverride) {
+    const keys = [modeOverride ? effective?.modeKey ?? 'computer mode key' : null, spaceOverride ? 'embedding_gpu_space' : null].filter(Boolean).join(' and ');
+    const space = effective?.mode === 'cpu_only' ? labelFor('cpu/q8')! : effective?.gpuSpace ?? snapshot.selection.gpuSpace;
+    line += ` The detected default is overridden by the explicit ${keys} setting; effective space: ${space}.`;
+  }
   return line;
 }
 

@@ -57,7 +57,7 @@ import {
 // a pure function over two string literals — `execution-profile.ts` imports only node
 // builtins, so config resolution acquires no model code, no FFI and no broker runtime.
 import { parseExecutionProvider, type ExecutionProvider } from '../embedding/broker/execution-profile.js';
-import { resolveEmbeddingMode, platformDefaultEmbeddingMode, type EmbeddingModeResolution } from '../embedding/mode.js';
+import { resolveEmbeddingMode, platformDefaultEmbeddingMode, shouldReadGpuFacts, type EmbeddingModeResolution } from '../embedding/mode.js';
 import { resolveEmbeddingSpaceSelection, DEFAULT_EMBEDDING_GPU_SPACE } from '../embedding/space-selection.js';
 import { defaultEmbeddingSelection, readDefaultSelectionFacts, type DefaultSelectionSnapshot } from '../embedding/default-selection.js';
 
@@ -759,7 +759,7 @@ export function resolveConfigDetailed(
   const modeLayers = { global: globalOverrides, custom: customLayer,
     project: projectOverrides, brokerEnabled: config.embedding_broker_enabled, platform };
   const initialMode = resolveEmbeddingMode(modeLayers);
-  const facts = platform === 'linux' && initialMode.source === 'detected'
+  const facts = shouldReadGpuFacts(platform, initialMode)
     ? readDefaultSelectionFacts(platform, { environment }) : undefined;
   const defaults = defaultEmbeddingSelection(platform, facts);
   const mode = resolveEmbeddingMode({ ...modeLayers, defaultSelection: defaults });

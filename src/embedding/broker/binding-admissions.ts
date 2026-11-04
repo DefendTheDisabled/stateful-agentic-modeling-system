@@ -1,6 +1,6 @@
 /** Pure admission policy, shared by configuration and execution-profile checks.
  * No artifact verification, probing, model imports or configuration override. */
-export type ExecutionProvider = 'cpu' | 'webgpu' | 'llamacpp-cuda';
+export type ExecutionProvider = 'cpu' | 'webgpu' | 'llamacpp-cuda' | 'llamacpp-vulkan';
 export type Dtype = 'fp16' | 'q8' | 'q8_0';
 /** Producing labels include OS; a type inhabitant is not an admission. */
 export type BindingId = `${ExecutionProvider}/${Dtype}` | 'llamacpp-cuda-linux/q8_0';
@@ -26,7 +26,27 @@ export const BINDING_ADMISSIONS = [
     qualification: 'Linux x86-64 NVIDIA only. Not measured: 8B full offload (CUDA kernels, memory, cold start, release) and native Linux '
       + 'hardware (WSL2 only). 9,836 MiB need and Linux cost row provisional; pins measured on the partial-offload start. '
       + 'Under WSL the startup free-memory check cannot see Windows-side GPU use' },
+  { binding: 'llamacpp-cuda/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-4B/q8_0/tq1',
+    basis: 'CP-stm-122: Gate 1 CUDA Q8_0 vs fp32 mean .999496/min .999271 (report 81)',
+    qualification: 'Windows x64 b11811 only; memory derived-provisional (P2); CPU-made sentinels (P3); P4 constants; '
+      + "D1/D2 on Vulkan only; no CUDA delivery check. CUDA fidelity rests on Gate 1 CUDA Q8_0 vectors and each computer's per-start sentinels" },
+  { binding: 'llamacpp-cuda/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-0.6B/q8_0/tq1',
+    basis: 'CP-stm-108 B2 G-PAR Q8_0 vs fp32 mean .99919/min .99822',
+    qualification: 'Windows x64 b11811 only; sentinels made on Windows CUDA (P3); D1/D2 delivery checks on the candidate' },
+  { binding: 'llamacpp-vulkan/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-8B/q8_0/tq1',
+    basis: 'CP-stm-122 §3.5: 12 texts Vulkan vs CUDA mean .999854/min .999824; shifted .47',
+    qualification: 'Windows x64 b11811; one AMD integrated device/driver; supported, not optimized; per-start sentinels and timing guard other devices' },
+  { binding: 'llamacpp-vulkan/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-4B/q8_0/tq1',
+    basis: 'CP-stm-122 §3.5: 12 texts Vulkan vs CUDA mean .999759/min .999655; shifted .43',
+    qualification: 'Windows x64 b11811; one AMD integrated device/driver; supported, not optimized; D3 delivery check on the candidate' },
+  { binding: 'llamacpp-vulkan/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-0.6B/q8_0/tq1',
+    basis: 'CP-stm-122 §3.5: 200 texts Vulkan vs CUDA mean .99967/min .99933; shifted .40',
+    qualification: 'Windows x64 b11811; one AMD integrated device/driver; supported, not optimized; D3 delivery check on the candidate' },
 ] as const;
 export function admittedBindings(mode: 'gpu' | 'cpu_only' = 'gpu'): readonly BindingId[] {
-  return BINDING_ADMISSIONS.filter(row => row.mode === mode).map(row => row.binding);
+  return [...new Set(BINDING_ADMISSIONS.filter(row => row.mode === mode).map(row => row.binding))];
+}
+/** A producer's admission for one geometry never grants another model permission. */
+export function bindingAdmitted(binding: string, label: string): boolean {
+  return BINDING_ADMISSIONS.some(row => row.binding === binding && row.label === label);
 }

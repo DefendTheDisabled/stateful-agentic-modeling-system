@@ -22,12 +22,12 @@ import { FILE_INDEX_LAYOUT_VERSION } from '../constants.js';
 import { FILE_SOURCE_STATE_KEY, FILE_VALID_SPAN_SQL } from '../core/file-layout-schema.js';
 import { LEGACY_CONSUMER_TABLES, VECTOR_CONSUMERS, type VectorConsumer } from '../core/vector-switch-schema.js';
 import { clearVectorFamilyProvenance, registerVectorFamily, vectorFamily, type VectorFamily } from './vector-family.js';
-import { labelFor, QWEN3_8B_SPACE, registerVectorSpace, tableActiveSpace, VECTOR_BINDINGS, type VectorSpace } from './vector-space.js';
+import { labelFor, LLAMA_SPACES, LLAMA_PRODUCING_BINDINGS, registerVectorSpace, tableActiveSpace, VECTOR_BINDINGS, type VectorSpace } from './vector-space.js';
 
 export { LEGACY_CONSUMER_TABLES, VECTOR_CONSUMERS, type VectorConsumer };
 
 /** Non-nomic spaces this build can hold families for. Nomic keeps its legacy tables. */
-export const SPACE_FAMILY_SPACES: readonly VectorSpace[] = Object.freeze([QWEN3_8B_SPACE]);
+export const SPACE_FAMILY_SPACES = LLAMA_SPACES;
 /** Chunker version of the stored piece sets (CP-101 balanced spans, text-spans.ts). */
 export const PIECES_CHUNKER_VERSION = 2;
 /** A piece set exists only for content longer than this many UTF-16 units (contract v1.1 §2.2). */
@@ -135,7 +135,8 @@ function familyFor(set: SpaceFamilySet, invalidation: VectorFamily['invalidation
     WHERE p.vec_table='${lead}' AND p.vec_rowid=c.rowid) THEN 'complete' ELSE 'pending' END AS status FROM (${current}) c`;
   return {
     id: lead,
-    allowedBindings: Object.keys(VECTOR_BINDINGS).filter(binding => labelFor(binding) === space.label),
+    allowedBindings: [...new Set([...Object.keys(VECTOR_BINDINGS), ...Object.keys(LLAMA_PRODUCING_BINDINGS)])]
+      .filter(binding => labelFor(binding, space.modelManifest) === space.label),
     storage: { table: lead, rowid: 'rowid', vector: vectorColumn },
     // The physical table is listed so that an absent (unswitched or purged) family is not present: no triggers,
     // audits or stores for it.

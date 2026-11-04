@@ -50,7 +50,7 @@ export interface StatusDeps {
   resolvedConfig?: { read_output_max_bytes?: number; repair_offers?: boolean; maintenance_notice?: boolean } & Partial<FileScopeConfig>
     & Partial<Pick<SamsConfig, 'file_search_observation_active_days' | 'file_search_observation_min_rows'>>
     // CP-stm-108 C17: this computer's space selection and mode, and this window's transport.
-    & Partial<Pick<SamsConfig, 'embedding_gpu_space' | 'embedding_retired_spaces' | 'embedding_mode' | 'embedding_broker_enabled'>>;
+    & Partial<Pick<SamsConfig, 'embedding_gpu_space' | 'embedding_retired_spaces' | 'embedding_mode' | 'embedding_mode_key' | 'embedding_broker_enabled'>>;
 }
 
 /** CP-stm-108: what the per-consumer report needs from the resolved configuration; service facts for the local project only. */
@@ -539,9 +539,11 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
       report.embedding_service.mode = deps.embeddingProvider.embeddingMode ?? 'gpu';
       report.embedding_service.mode_source = deps.embeddingProvider.embeddingModeSource ?? 'default';
       const selected = deps.embeddingProvider.embeddingDefaultSelection;
-      if (process.platform === 'linux' && selected) {
-        const current = readDefaultSelectionFacts('linux', { runtimeRoot: dirname(selected.facts.recordPath) });
-        report.embedding_service.default_selection = defaultSelectionStatusText(selected, current);
+      if (selected) {
+        const current = readDefaultSelectionFacts(selected.facts.platform ?? process.platform, { runtimeRoot: dirname(selected.facts.recordPath) });
+        report.embedding_service.default_selection = defaultSelectionStatusText(selected, current, {
+          mode: deps.embeddingProvider.embeddingMode, modeSource: deps.embeddingProvider.embeddingModeSource,
+          modeKey: deps.resolvedConfig?.embedding_mode_key, gpuSpace: spaces.selection?.gpuSpace });
       }
       report.embedding_service.gpu = gpu;
       if (deps.embeddingProvider.embeddingModeAnomaly) {

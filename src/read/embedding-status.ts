@@ -6,6 +6,9 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { EmbeddingProvider } from '../types.js';
 import { ENTRY_TYPES } from '../types.js';
+import { LLAMA_MODELS, llamaModelForSpace } from '../embedding/llama-models.js';
+import { LLAMA_SPACES } from '../embedding/vector-space.js';
+import { bindingCostKey } from '../embedding/binding-cost.js';
 import {
   canStoreInto, familyIntegrityGate, familyRebuildPending, labelFor, meaningUsable, QWEN3_8B_SPACE, VECTOR_REASON_PHRASES,
   vectorProvenanceAvailable, vectorFamilyPopulation, vectorTableChecking, type MeaningSkipReason, type VectorSpace,
@@ -30,7 +33,7 @@ import {
   vectorConsumersAvailable, type VectorConsumer,
 } from '../embedding/space-families.js';
 import { spaceHealth } from '../embedding/space-health.js';
-import { spaceServableHere } from '../embedding/space-query.js';
+import { spaceServableHere, spaceProducingBinding } from '../embedding/space-query.js';
 import {
   CHECK_SAMPLE_COSINE, CHECK_UNEMBEDDABLE_MAX, CHECK_UNEMBEDDABLE_SHARE, familyCounted, familyUnembeddable, spaceSwitchStatus,
   type ConsumerSwitchStatus, type FamilyCounts, type FamilyStatusData,
@@ -441,12 +444,12 @@ type Service =
   | { readonly kind: 'unavailable_here'; readonly variant: UnavailableHere }
   | { readonly kind: 'other_mode' }
   | { readonly kind: 'unknown' };
-function eightRealmDirectory(provider: EmbeddingProvider | null | undefined): string | undefined {
+function llamaRealmDirectory(provider: EmbeddingProvider | null | undefined, space: VectorSpace): string | undefined {
   if (provider?.platformUnavailable) {
-    try { return spaceRuntimeDirectory(resolveRuntimeDirectoryWithBranch().path, QWEN3_8B_SPACE); }
+    try { return spaceRuntimeDirectory(resolveRuntimeDirectoryWithBranch().path, space); }
     catch { return undefined; } // unavailable private runtime is not a readable recovery snapshot
   }
-  return provider?.brokerRuntimeDirectory ? join(provider.brokerRuntimeDirectory, 'spaces', space8(QWEN3_8B_SPACE)) : undefined;
+  return provider?.brokerRuntimeDirectory ? join(provider.brokerRuntimeDirectory, 'spaces', space8(space)) : undefined;
 }
 function serviceFor(space: string | null, ctx: SpaceStatusContext, scratch: string[]): Service {
   const provider = ctx.provider;
@@ -464,14 +467,15 @@ function serviceFor(space: string | null, ctx: SpaceStatusContext, scratch: stri
     if (!getEmbeddingAvailability().available || provider.startRefusal || provider.localUnavailable) return { kind: 'refused', reason: 'nomic_unavailable' };
     return { kind: view.state === 'serving' ? 'serving' : 'not_started' };
   }
-  if (space !== QWEN3_8B_SPACE.spaceId) return { kind: 'unavailable_here', variant: 'platform' };
+  const llamaSpace = LLAMA_SPACES.find(item => item.spaceId === space);
+  if (!llamaSpace) return { kind: 'unavailable_here', variant: 'platform' };
   if (mode !== 'gpu') return { kind: 'unavailable_here', variant: 'cpu_only' };
   if (!buildHasEngineGpu() || process.arch !== 'x64') return { kind: 'unavailable_here', variant: 'platform' };
   if (ctx.brokerEnabled === false) return { kind: 'unavailable_here', variant: 'broker_disabled' };
   // Stream A's servability verdict (the facts providerForSpace uses; composes and starts nothing). During a declared
   // outage it reads the realm's refusal record, so a setup or capacity refusal shows here with its cause and figures.
-  const servable = spaceServableHere(provider, QWEN3_8B_SPACE.spaceId);
-  const health = spaceHealth(QWEN3_8B_SPACE.spaceId);
+  const servable = spaceServableHere(provider, llamaSpace.spaceId);
+  const health = spaceHealth(llamaSpace.spaceId);
   if (!servable.servable) {
     if (servable.reason === 'model_setup_refused' || servable.reason === 'insufficient_gpu_memory') {
       return { kind: 'refused', reason: servable.reason, ...(health.refusal ? { refusal: health.refusal } : {}) };
@@ -479,7 +483,7 @@ function serviceFor(space: string | null, ctx: SpaceStatusContext, scratch: stri
     // Mode and platform were ruled out above, so the remaining space_unavailable_here is this window's provider.
     return { kind: 'unavailable_here', variant: servable.reason === 'space_unavailable_here' ? 'window' : 'platform' };
   }
-  const dir = eightRealmDirectory(provider);
+  const dir = llamaRealmDirectory(provider, llamaSpace);
   let snapshot: RecoverySnapshot | null = null;
   try { snapshot = dir ? loadGpuRecoverySnapshot(dir) : null; } catch { snapshot = null; }
   const recorded = snapshot?.state === 'recovering' || snapshot?.state === 'needs_attention' ? snapshot.state : null;
@@ -578,7 +582,8 @@ function remainingWork(family: FamilyStatusData, counts: FamilyCounts, ctx: Spac
 /** The binding whose cost record times a family's texts: its space's label (nomic by this computer's mode when unrecorded). */
 function bindingOf(family: FamilyStatusData, ctx: SpaceStatusContext): string {
   const label = (family.spaceId ?? '').split('@')[0];
-  if (label === QWEN3_8B_SPACE.label) return llamaProducingBinding();
+  const model = llamaModelForSpace(family.spaceId ?? '');
+  if (model) return bindingCostKey(spaceProducingBinding(ctx.provider) ?? llamaProducingBinding(), model.artifact.sha256);
   if (label === NOMIC_LABELS[1] || (!label && modeOf(ctx) === 'cpu_only')) return 'cpu/q8';
   return 'webgpu/fp16';
 }
@@ -754,8 +759,8 @@ function selectionLines(s: ConsumerSwitchStatus, ctx: SpaceStatusContext): strin
       + '`space rollback`, a model decision, not an outage remedy');
   } else if (s.wantedRole === 'other') {
     // Why it has not started, when this window knows (stream A's verdict; the script's data-only report has no window).
-    const eight = !isNomic(selected) && selected.split('@')[0] === QWEN3_8B_SPACE.label;
-    const verdict = eight && ctx.local && ctx.provider ? spaceServableHere(ctx.provider, QWEN3_8B_SPACE.spaceId) : null;
+    const llama = llamaModelForSpace(selected);
+    const verdict = llama && ctx.local && ctx.provider ? spaceServableHere(ctx.provider, llama.spaceId) : null;
     const why = verdict && !verdict.servable ? `; it cannot run here (${verdict.reason}; see embedding_service.models)` : '';
     lines.push(`this computer selects the ${modelName(selected)} model; no move to it has started for these ${CONSUMER_NAMES[s.consumer]}${why}`);
   }
@@ -783,7 +788,7 @@ export function spaceModelLines(db: Database, ctx: SpaceStatusContext, anomalies
   if (![...uses.keys()].some(model => model !== 'nomic')) return null;
   const lines: string[] = [];
   for (const [model, roles] of uses) {
-    const space = model === 'nomic' ? null : model === 'Qwen3-8B' ? QWEN3_8B_SPACE.spaceId : model;
+    const space = model === 'nomic' ? null : Object.values(LLAMA_MODELS).find(item => item.friendlyName === model)?.spaceId ?? model;
     const other = [...uses.keys()].find(name => name !== model && !(name === 'nomic' && (ctx.provider?.platformUnavailable || modeOf(ctx) === 'gpu' && !buildHasNomicGpu())));
     const service = serviceFor(space, ctx, []);
     const who = `${model} (${roles.join('; ')})`;
@@ -828,7 +833,7 @@ export function spaceModelLines(db: Database, ctx: SpaceStatusContext, anomalies
 
 /** The placeholder is not a global outage; the actual engine service still supplies its own verdict. */
 export function engineServiceAvailability(ctx: SpaceStatusContext): { available: boolean; reason?: string } {
-  const service = serviceFor(QWEN3_8B_SPACE.spaceId, ctx, []);
+  const service = serviceFor(llamaModelForSpace(ctx.selection?.gpuSpace ?? '')?.spaceId ?? QWEN3_8B_SPACE.spaceId, ctx, []);
   return service.kind === 'serving' || service.kind === 'not_started' ? { available: true }
     : { available: false, reason: service.kind === 'refused' ? service.reason
       : service.kind === 'unavailable_here' ? 'space_unavailable_here' : 'broker_unavailable' };

@@ -66,7 +66,7 @@ export async function queryVector(
       const attribution = result.attribution;
       const mode = provider.embeddingMode ?? 'gpu';
       // Only this build's admitted bindings; an absent mode is never evidence of CPU-only configuration.
-      const admitted = !!attribution && admittedBindings(mode).includes(attribution.binding);
+      const admitted = !!attribution && admittedBindings(mode, attribution.modelArtifactManifest).includes(attribution.binding);
       const vector = result.vector;
       const space = admitted && vector ? spaceFromAttribution(attribution, vector.length, provider.modelId) : null;
       if (space && vector && vector.length === provider.dimensions && vector.every(Number.isFinite)) {

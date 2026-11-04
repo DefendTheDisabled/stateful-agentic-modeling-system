@@ -18,8 +18,11 @@ const onnx = buildComparedCore({ model: 'nomic-ai/nomic-embed-text-v1.5', modelA
 describe('CP108 v3 engine profile and variable-width transport', () => {
   test('version is discriminated before engine fields, with confusable wrong-build and extra-field controls', () => {
     expect(PROFILE_BINDINGS).toHaveLength(2);
-    expect(ENGINE_PROFILE_BINDINGS).toHaveLength(1);
-    expect(ALL_PROFILE_BINDINGS).toHaveLength(3);
+    expect(ENGINE_PROFILE_BINDINGS).toEqual([
+      { executionProvider: 'llamacpp-cuda', dtype: 'q8_0', batchCompositionDependent: true },
+      { executionProvider: 'llamacpp-vulkan', dtype: 'q8_0', batchCompositionDependent: true },
+    ]);
+    expect(ALL_PROFILE_BINDINGS).toHaveLength(4);
     for (const unit of [1, 2, 4, 8] as const) {
       const core = buildLlamaComparedCore(unit);
       expect(isLlamaComparedCore(core)).toBe(true);
@@ -34,9 +37,13 @@ describe('CP108 v3 engine profile and variable-width transport', () => {
     expect(hasExactComparedCoreKeys({ ...onnx, profileVersion: '4' })).toBe(false);
     expect(parseExecutionProvider('llamacpp-cuda')).toBe('llamacpp-cuda');
     expect(parseProfileBinding('llamacpp-cuda/q8_0')).toEqual({ executionProvider: 'llamacpp-cuda', dtype: 'q8_0' });
+    expect(parseExecutionProvider('llamacpp-vulkan')).toBe('llamacpp-vulkan');
+    expect(parseProfileBinding('llamacpp-vulkan/q8_0')).toEqual({ executionProvider: 'llamacpp-vulkan', dtype: 'q8_0' });
+    expect(parseProfileBinding('llamacpp-vulkan/q8')).toBeNull();
     expect(parseProfileBinding('llamacpp-cuda/q8')).toBeNull();
     expect(parseProfileBinding('webgpu/q8_0')).toBeNull();
     expect(() => buildComparedCore({ ...onnx, executionProvider: 'llamacpp-cuda', dtype: 'q8_0' })).toThrow('profile v3');
+    expect(() => buildComparedCore({ ...onnx, executionProvider: 'llamacpp-vulkan', dtype: 'q8_0' })).toThrow('profile v3');
   });
 
   test('v3 follows no different shape, build, mode or space', () => {

@@ -72,6 +72,7 @@
  */
 
 import type { AvailabilityReason, AvailabilitySeam } from './availability.js';
+import { bindingCostKey } from '../binding-cost.js';
 import {
   BACKGROUND_CLIENT_WAIT_MS,
   HANDSHAKE_DEADLINE_MS,
@@ -378,6 +379,8 @@ type ElectionOutcomeLike =
  * command line an elector renders.
  */
 type SupervisorSpawnConfigLike = {
+  readonly gpuTimingRoot?: string;
+  readonly llamaSelection?: import('./llama-selection.js').LlamaLaunchSelection;
   readonly supervisorEntry: string;
   readonly workerEntry: string;
   readonly cacheRoot: string;
@@ -407,6 +410,8 @@ function supervisorSpawnConfig(config: AutoStartConfig, proof: import('./launch.
     interpreterPath: proof.path,
     interpreterProof: proof,
     ...(config.llamaUnitItems === undefined ? {} : { llamaUnitItems: config.llamaUnitItems }),
+    ...(config.llamaSelection === undefined ? {} : { llamaSelection: config.llamaSelection }),
+    ...(config.gpuTimingRoot === undefined ? {} : { gpuTimingRoot: config.gpuTimingRoot }),
     ...(config.artifactReceiptPath === undefined ? {} : { artifactReceiptPath: config.artifactReceiptPath }),
   };
 }
@@ -435,6 +440,8 @@ export function mapElectionOutcome(outcome: ElectionOutcomeLike): AutoStartOutco
  * (`monitor.ts`'s repair path elects under its own lock, and must not race this one).
  */
 export interface AutoStartConfig {
+  readonly gpuTimingRoot?: string;
+  readonly llamaSelection?: import('./llama-selection.js').LlamaLaunchSelection;
   /** CP108 engine shape and explicit receipt seam; absent on the unchanged ONNX launch. */
   readonly llamaUnitItems?: 1 | 2 | 4 | 8;
   readonly artifactReceiptPath?: string;
@@ -1078,7 +1085,7 @@ export class BrokerClient {
     if (requestId === null) { this.emitOnce(call, 'invalid_request'); return allNull(); }
 
     const { wireBudgetMs, localWaitMs } = this.timeoutFor(
-      request.kind, texts.length, request.serviceClass, servedBinding,
+      request.kind, texts.length, request.serviceClass, bindingCostKey(servedBinding, served.modelArtifactManifest),
     );
 
     let json: string;
@@ -2608,7 +2615,7 @@ export class BrokerClient {
     kind: RequestKind,
     itemCount: number,
     serviceClass: ServiceClass,
-    binding: BindingId,
+    binding: string,
   ): { readonly wireBudgetMs: number; readonly localWaitMs: number } {
     if (serviceClass === 'foreground') {
       // One number for both jobs: the caller's wait and the supervisor's `expiresAt` must
