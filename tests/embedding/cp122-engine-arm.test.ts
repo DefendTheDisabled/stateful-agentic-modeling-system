@@ -34,7 +34,7 @@ test('harness patience cannot arrive through worker CLI or its explicit producti
   const needle = 'gpuTimingRoot: options.gpuTimingRoot,'; expect(code.split(needle)).toHaveLength(2);
   expect(() => constructorKeys(code.replace(needle, needle + ' ...options,'))).toThrow('unbounded constructor spread');
 });
-for (const mode of ['good', 'sentinel', 'device', 'start-timeout', 'request-timeout', 'unobserved']) test.skipIf(process.platform !== 'win32')(`D3 engine path against fake server: ${mode}`, async () => {
+for (const mode of ['good', 'signal', 'sentinel', 'device', 'start-timeout', 'request-timeout', 'unobserved']) test.skipIf(process.platform !== 'win32')(`D3 engine path against fake server: ${mode}`, async () => {
   const root = createIsolatedTestDir('cp122-engine-'), env = createDeliveryEnvironment(root);
   const child = Bun.spawn([process.execPath, '--no-env-file', fileURLToPath(new URL('../fixtures/cp122-engine-actor.ts', import.meta.url)), mode], {
     cwd: join(root, 'project'), env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });

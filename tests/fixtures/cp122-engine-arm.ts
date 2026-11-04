@@ -87,8 +87,12 @@ export async function runEngineArm(options: EngineArmOptions, progress?: (event:
     finally {
       killOwned();
       // Numeric PIDs are correlation only. Exit is proved through each exact owned handle, never by signalling a reused PID.
-      await Promise.all(handles.map(async ({ child, role }) => { const code = await child.exited;
-        report.processes.push({ pid: child.pid ?? null, role, exitCode: code, exited: child.exitCode !== null }); }));
+      await Promise.all(handles.map(async ({ child, role }) => {
+        const code = await child.exited, signal = Reflect.get(child, 'signalCode') as unknown;
+        // Bun leaves exitCode null after signal termination. The awaited exact-handle resolution proves exit.
+        const signalCode = typeof signal === 'string' || typeof signal === 'number' && Number.isSafeInteger(signal) ? signal : null;
+        report.processes.push({ pid: child.pid ?? null, role, exitCode: code, signalCode, exited: true });
+      }));
       process.removeListener('SIGINT', interrupt); process.removeListener('SIGTERM', interrupt);
     }
   }

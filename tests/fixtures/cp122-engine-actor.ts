@@ -4,7 +4,7 @@ import ts from 'typescript';
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
-const mode = process.argv[2]!; assert(['good', 'sentinel', 'device', 'start-timeout', 'request-timeout', 'unobserved'].includes(mode));
+const mode = process.argv[2]!; assert(['good', 'signal', 'sentinel', 'device', 'start-timeout', 'request-timeout', 'unobserved'].includes(mode));
 plugin({ name: 'cp122-engine-fake-os', setup(build) {
   build.onLoad({ filter: /[/\\]src[/\\](?:core[/\\]model-artifacts|embedding[/\\]broker[/\\]llama-native)\.ts$/ }, async args => {
     let code = await Bun.file(args.path).text();
@@ -20,6 +20,7 @@ plugin({ name: 'cp122-engine-fake-os', setup(build) {
 } });
 const stream = (text: string) => new ReadableStream<Uint8Array>({ start(c) { c.enqueue(Buffer.from(text)); c.close(); } });
 let alias = '', modelPath = '', key = '', checks = 0, calls = 0, killed = 0;
+let server: { readonly exitCode: number | null; readonly signalCode: string | null; readonly exited: Promise<number> } | undefined;
 let flags: readonly string[] = [], references = new Map<string, number[]>(); const inputs: string[] = [], budgets: number[] = [];
 const timeout = AbortSignal.timeout; Object.defineProperty(AbortSignal, 'timeout', { value: (ms: number) => { budgets.push(ms); return timeout(ms); } });
 Object.defineProperty(Bun, 'spawnSync', { value: () => { throw new Error('ENGINE_FORBIDS_NATIVE_EXECUTION'); } });
@@ -29,11 +30,16 @@ Object.defineProperty(Bun, 'spawn', { value: (argv: string[], options: any) => {
   const listing = 'Vulkan0: AMD Radeon(TM) Graphics (33474 MiB, 31800 MiB free)\n';
   if (!probe) { alias = argv[argv.indexOf('--alias') + 1]!; modelPath = argv[argv.indexOf('--model') + 1]!; key = options.env.LLAMA_API_KEY;
     assert.equal(argv[argv.indexOf('--device') + 1], 'Vulkan0'); assert(!options.env.VK_DRIVER_FILES); assert(!options.env.VK_ICD_FILENAMES); }
-  let exitCode: number | null = probe ? 0 : null, done!: (code: number) => void;
+  let exitCode: number | null = probe ? 0 : null, signalCode: string | null = null, resolved = probe, done!: (code: number) => void;
   const exited = probe ? Promise.resolve(0) : new Promise<number>(r => { done = r; });
-  return { pid: 9000 + calls, stdout: stream(argv.includes('--help') ? flags.join(' ') + ' ' : listing + (probe ? ''
+  const child = { pid: 9000 + calls, stdout: stream(argv.includes('--help') ? flags.join(' ') + ' ' : listing + (probe ? ''
     : 'using device Vulkan0 (AMD Radeon(TM) Graphics) (unknown id) - 31800 MiB free\noffloaded 33/33 layers to GPU\n')),
-    stderr: stream(''), get exitCode() { return exitCode; }, exited, kill() { if (exitCode === null) { killed++; exitCode = 0; done(0); } } };
+    stderr: stream(''), get exitCode() { return exitCode; }, get signalCode() { return signalCode; }, exited,
+    kill() { if (!resolved) { resolved = true; killed++;
+      if (mode === 'signal') { signalCode = 'SIGTERM'; done(143); } else { exitCode = 0; done(0); }
+    } } };
+  if (!probe) server = child;
+  return child;
 } });
 globalThis.fetch = (async (url: string, init: RequestInit) => {
   const path = new URL(url).pathname, response = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
@@ -70,12 +76,17 @@ assert.equal(calls, mode === 'device' ? 2 : 3); assert.equal(killed, mode === 'd
 const json = readFileSync(join(output, 'arm.json'), 'utf8');
 assert(!json.includes(modelsRoot)); assert(!json.includes(key) || !key); for (const text of texts.queries) assert(!json.includes(text));
 assert(!JSON.stringify(report.argv).includes(modelsRoot)); assert(Number.isFinite(report.loadMs));
-if (mode === 'good') {
+if (mode === 'good' || mode === 'signal') {
   assert.equal(report.status, 'ok'); assert.equal(report.sentinels.outcome, 'passed'); assert.equal(checks, 8);
   assert(report.sentinels.checks.every((s: any) => s.cosine >= .999)); assert.equal(report.deviceChecks.selectedDevice, true); assert.equal(report.deviceChecks.fullOffload, true);
   assert.equal(readFileSync(join(output, 'documents.f32')).length, 8192); assert.equal(readFileSync(join(output, 'queries.f32')).readFloatLE(0), 1);
   assert.deepEqual(inputs, ['public document', 'x'.repeat(2047), QI1_QUERY_INSTRUCTION + 'public question']);
   assert(budgets.filter(ms => ms > 60_000).length >= 22, 'harness overrides both sentinel and request 60 s caps');
+  if (mode === 'signal') {
+    assert.equal(server!.exitCode, null); assert.equal(server!.signalCode, 'SIGTERM'); assert.equal(await server!.exited, 143);
+    assert.deepEqual(report.processes.find((p: any) => p.role === 'server'),
+      { pid: 9003, role: 'server', exitCode: 143, signalCode: 'SIGTERM', exited: true });
+  } else assert(report.processes.every((p: any) => p.signalCode === null));
 } else { assert.equal(report.status, 'failed');
   if (mode === 'unobserved') { assert.equal(report.sentinels.outcome, 'passed'); assert.equal(report.observationComplete, false); }
   if (mode === 'sentinel') { assert.equal(report.sentinels.outcome, 'failed'); assert.equal(report.sentinels.checks.length, 8); assert.equal(report.failure.cause, 'sentinel'); }
