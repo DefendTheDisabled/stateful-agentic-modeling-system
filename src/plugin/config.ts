@@ -58,7 +58,7 @@ import {
 // builtins, so config resolution acquires no model code, no FFI and no broker runtime.
 import { parseExecutionProvider, type ExecutionProvider } from '../embedding/broker/execution-profile.js';
 import { resolveEmbeddingMode, platformDefaultEmbeddingMode, shouldReadGpuFacts, type EmbeddingModeResolution } from '../embedding/mode.js';
-import { resolveEmbeddingSpaceSelection, DEFAULT_EMBEDDING_GPU_SPACE } from '../embedding/space-selection.js';
+import { resolveEmbeddingSpaceSelectionDetail, DEFAULT_EMBEDDING_GPU_SPACE } from '../embedding/space-selection.js';
 import { defaultEmbeddingSelection, readDefaultSelectionFacts, type DefaultSelectionSnapshot } from '../embedding/default-selection.js';
 
 // ─── SamsConfig Interface ────────────────────────────────────
@@ -68,6 +68,8 @@ export interface SamsConfig {
   /** Runtime-only, resolved once from computer layers; not user config keys. */
   readonly embedding_mode?: EmbeddingModeResolution['mode'];
   readonly embedding_mode_source?: EmbeddingModeResolution['source'];
+  /** A valid computer embedding_gpu_space set the space (global or custom layer), so detection cannot move it. */
+  readonly embedding_gpu_space_explicit?: boolean;
   readonly embedding_mode_anomaly?: string;
   /** Running default, not a configurable key. Never adopted in place after a later measurement. */
   readonly embedding_default_selection?: DefaultSelectionSnapshot;
@@ -763,9 +765,10 @@ export function resolveConfigDetailed(
     ? readDefaultSelectionFacts(platform, { environment }) : undefined;
   const defaults = defaultEmbeddingSelection(platform, facts);
   const mode = resolveEmbeddingMode({ ...modeLayers, defaultSelection: defaults });
-  const spaces = resolveEmbeddingSpaceSelection({ global: globalOverrides, custom: customLayer }, platform, defaults);
+  const { selection: spaces, gpuSpaceExplicit } = resolveEmbeddingSpaceSelectionDetail({ global: globalOverrides, custom: customLayer }, platform, defaults);
   // The merged project's CPU key must not leak back into provider selection.
   config = { ...config, embedding_gpu_space: spaces.gpuSpace, embedding_retired_spaces: spaces.retiredSpaces,
+    embedding_gpu_space_explicit: gpuSpaceExplicit,
     embedding_mode: mode.mode, embedding_mode_source: mode.source,
     embedding_mode_anomaly: mode.anomaly, embedding_mode_key: mode.key,
     ...(facts ? { embedding_default_selection: Object.freeze({ selection: defaults, facts }) } : {}),

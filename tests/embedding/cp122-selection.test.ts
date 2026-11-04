@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { readDefaultSelectionFacts, defaultEmbeddingSelection } from '../../src/embedding/default-selection.js';
 import { windowsMachineId, windowsBootId } from '../../src/embedding/gpu-identity.js';
 import { defaultSelectionStatusText } from '../../src/embedding/visibility.js';
+import { DEFAULT_EMBEDDING_GPU_SPACE, resolveEmbeddingSpaceSelectionDetail } from '../../src/embedding/space-selection.js';
 import { facts as linuxFacts, record as linuxRecord, device as legacyDevice } from '../fixtures/cp121-selection.js';
 import { gpuTimingBuild, makeGpuTimingRecord } from '../../src/embedding/gpu-timing.js';
 import { QWEN3_8B_GGUF, QWEN3_4B_GGUF, QWEN3_06B_GGUF } from '../../src/core/model-artifacts.js';
@@ -61,4 +62,37 @@ test('T12 every basis is described without turning an unresolved capability into
   expect(text).toContain('embedding_broker_execution_provider'); expect(text).toContain('query 287 / 286 ms, document 372 / 372 ms');
   const unnamed = { ...base, record: ok([{ ...gpu, name: null }]) };
   expect(defaultSelectionStatusText({ facts: unnamed, selection: defaultEmbeddingSelection('win32', unnamed) })).toContain('no device name');
+});
+test('an explicit computer embedding_gpu_space holds the space: a newer detection is not described as a move', () => {
+  const base = { ...linuxFacts(), platform: 'win32' as const }, gpu = { ...legacyDevice(16311), name: 'Public GPU', vendor: 'NVIDIA' };
+  const current = { ...base, record: { state: 'ok' as const, value: { ...linuxRecord(), devices: [gpu] } } };
+  // The window's start snapshot predates the first detection; the current records now select the 8B.
+  const snapshot = { facts: base, selection: defaultEmbeddingSelection('win32', base) };
+  expect(snapshot.selection.basis.kind).toBe('no_measurement');
+  const nomic = DEFAULT_EMBEDDING_GPU_SPACE, held = 'so no detection-driven move happens', moves = 'A tier change re-embeds unpinned projects';
+  const explicit = defaultSelectionStatusText(snapshot, current, { mode: 'gpu', modeSource: 'default', gpuSpace: nomic, gpuSpaceExplicit: true });
+  expect(explicit).toContain(`the explicit embedding_gpu_space setting keeps the effective space, ${nomic}, ${held}.`);
+  expect(explicit).not.toContain(moves);
+  // Control: the same records without an explicit setting still describe the pending default change.
+  const unset = defaultSelectionStatusText(snapshot, current, { mode: 'gpu', modeSource: 'default', gpuSpace: nomic, gpuSpaceExplicit: false });
+  expect(unset).toContain(moves); expect(unset).not.toContain(held);
+  // An explicit processor mode holds the mode, not a GPU space: no move, and no next-start claim.
+  const cpuHeld = defaultSelectionStatusText(snapshot, current, { mode: 'cpu_only', modeSource: 'global', modeKey: 'embedding_broker_execution_provider',
+    gpuSpace: nomic, gpuSpaceExplicit: true });
+  expect(cpuHeld).toContain(`the explicit embedding_broker_execution_provider setting keeps processor mode, ${held}.`);
+  expect(cpuHeld).not.toContain('keeps the effective space'); expect(cpuHeld).not.toContain('takes effect at the next start');
+  // The space key holds the space, not the mode. Processor -> GPU by detection: the next start still moves projects.
+  const integrated = { ...base, vulkanRecord: { state: 'ok' as const, value: { ...linuxRecord(), devices: [{ ...gpu, backend: 'Vulkan', vendor: 'AMD', deviceType: 'integrated' as const }] } } };
+  const cpuStart = { facts: integrated, selection: defaultEmbeddingSelection('win32', integrated) };
+  expect(cpuStart.selection.mode).toBe('cpu_only');
+  const eight = 'Qwen3-Embedding-8B/q8_0/tq1';
+  const cpuToGpu = defaultSelectionStatusText(cpuStart, current, { mode: 'cpu_only', modeSource: 'default', gpuSpace: eight, gpuSpaceExplicit: true });
+  expect(cpuToGpu).toContain('takes effect at the next start'); expect(cpuToGpu).toContain(moves); expect(cpuToGpu).not.toContain(held);
+  // GPU -> processor by detection: likewise not a hold.
+  const gpuToCpu = defaultSelectionStatusText({ facts: current, selection: defaultEmbeddingSelection('win32', current) }, integrated,
+    { mode: 'gpu', modeSource: 'default', gpuSpace: eight, gpuSpaceExplicit: true });
+  expect(gpuToCpu).toContain('processor/nomic default'); expect(gpuToCpu).not.toContain(held);
+  // The flag comes from the computer layers: valid and present only.
+  const detail = (global: Record<string, unknown> | null) => resolveEmbeddingSpaceSelectionDetail({ global }, 'win32', snapshot.selection).gpuSpaceExplicit;
+  expect([detail({ embedding_gpu_space: nomic }), detail({ embedding_gpu_space: 'not-a-space' }), detail({}), detail(null)]).toEqual([true, false, false, false]);
 });
