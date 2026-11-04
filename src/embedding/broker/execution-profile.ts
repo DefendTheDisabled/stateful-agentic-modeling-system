@@ -195,6 +195,7 @@ export const PROFILE_BINDINGS: ReadonlyArray<{
 export const ENGINE_PROFILE_BINDINGS: typeof PROFILE_BINDINGS = [
   // G-PAR admits composition changes within its cosine tolerance, not bitwise identity.
   { executionProvider: 'llamacpp-cuda', dtype: 'q8_0', batchCompositionDependent: true },
+  { executionProvider: 'llamacpp-vulkan', dtype: 'q8_0', batchCompositionDependent: true },
 ];
 export const ALL_PROFILE_BINDINGS = [...PROFILE_BINDINGS, ...ENGINE_PROFILE_BINDINGS] as const;
 
@@ -317,7 +318,7 @@ export function bindingForProvider(provider: ExecutionProvider): ProfileBinding 
  * here and then be compared byte-for-byte somewhere else.
  */
 export function parseExecutionProvider(value: string): ExecutionProvider | null {
-  if (value !== 'cpu' && value !== 'webgpu' && value !== 'llamacpp-cuda') return null;
+  if (value !== 'cpu' && value !== 'webgpu' && value !== 'llamacpp-cuda' && value !== 'llamacpp-vulkan') return null;
   return bindingForProvider(value) === null ? null : value;
 }
 
@@ -368,7 +369,7 @@ export function parseProfileBinding(value: string): ProfileBinding | null {
   const parts = value.split('/');
   if (parts.length !== 2) return null;
   const [provider, dtype] = parts as [string, string];
-  if (provider !== 'cpu' && provider !== 'webgpu' && provider !== 'llamacpp-cuda') return null;
+  if (provider !== 'cpu' && provider !== 'webgpu' && provider !== 'llamacpp-cuda' && provider !== 'llamacpp-vulkan') return null;
   if (dtype !== 'fp16' && dtype !== 'q8' && dtype !== 'q8_0') return null;
   if (!isValidProviderDtype(provider, dtype)) return null;
   return { executionProvider: provider, dtype };
@@ -1110,7 +1111,7 @@ export function buildComparedCore(input: BuildComparedCoreInput): OnnxComparedCo
   // `batchCompositionDependentFor` throws on an unbound pair, so this call is what rejects
   // an invalid binding. It is stated explicitly rather than left implicit because the
   // rejection is a contract of this function, not a side effect of a lookup.
-  if (input.executionProvider === 'llamacpp-cuda' || input.dtype === 'q8_0') throw new Error('engine binding needs profile v3');
+  if (input.executionProvider === 'llamacpp-cuda' || input.executionProvider === 'llamacpp-vulkan' || input.dtype === 'q8_0') throw new Error('engine binding needs profile v3');
   const batchCompositionDependent = batchCompositionDependentFor(input.executionProvider, input.dtype);
   return {
     profileVersion: '2',

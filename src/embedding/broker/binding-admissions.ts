@@ -1,6 +1,6 @@
 /** Pure admission policy, shared by configuration and execution-profile checks.
  * No artifact verification, probing, model imports or configuration override. */
-export type ExecutionProvider = 'cpu' | 'webgpu' | 'llamacpp-cuda';
+export type ExecutionProvider = 'cpu' | 'webgpu' | 'llamacpp-cuda' | 'llamacpp-vulkan';
 export type Dtype = 'fp16' | 'q8' | 'q8_0';
 /** Producing labels include OS; a type inhabitant is not an admission. */
 export type BindingId = `${ExecutionProvider}/${Dtype}` | 'llamacpp-cuda-linux/q8_0';
@@ -32,6 +32,15 @@ export const BINDING_ADMISSIONS = [
   { binding: 'llamacpp-cuda/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-0.6B/q8_0/tq1',
     basis: 'CP-stm-108 B2 G-PAR Q8_0 vs fp32 mean .99919/min .99822',
     qualification: 'Disabled until P3 sentinel packet and D1 delivery; Windows x64 b11811 only' },
+  { binding: 'llamacpp-vulkan/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-8B/q8_0/tq1',
+    basis: 'CP-stm-122 §3.5: 12 texts Vulkan vs CUDA mean .999854/min .999824; shifted .47',
+    qualification: 'Windows x64 b11811; one AMD integrated device/driver; supported, not optimized; per-start sentinels and timing guard other devices' },
+  { binding: 'llamacpp-vulkan/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-4B/q8_0/tq1',
+    basis: 'CP-stm-122 §3.5: 12 texts Vulkan vs CUDA mean .999759/min .999655; shifted .43',
+    qualification: 'Disabled pending setup; Windows x64 b11811; one AMD integrated device/driver; supported, not optimized' },
+  { binding: 'llamacpp-vulkan/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-0.6B/q8_0/tq1',
+    basis: 'CP-stm-122 §3.5: 200 texts Vulkan vs CUDA mean .99967/min .99933; shifted .40',
+    qualification: 'Disabled pending sentinel asset; Windows x64 b11811; one AMD integrated device/driver; supported, not optimized' },
 ] as const;
 export function admittedBindings(mode: 'gpu' | 'cpu_only' = 'gpu'): readonly BindingId[] {
   return [...new Set(BINDING_ADMISSIONS.filter(row => row.mode === mode).map(row => row.binding))];

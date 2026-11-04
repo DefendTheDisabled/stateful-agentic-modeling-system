@@ -8,13 +8,15 @@ import { LLAMA_SENTINEL_SOURCE, sentinelsForModel, sentinelSourceForModel } from
 import type { SpaceCalibration, CalibrationValue } from './space-calibration.js';
 
 export interface LlamaOwlProfile { readonly t: number; readonly mu: number; readonly sigma: number }
+export interface LlamaMemoryProvenance { readonly kind: 'measured' | 'derived-provisional'; readonly source: string }
 export interface LlamaModel {
   readonly modelId: string; readonly modelName: string; readonly friendlyName: string;
   readonly artifact: ModelArtifact; readonly weights: string; readonly bytes: number;
   readonly nativeDims: number; readonly dimensions: 1024; readonly label: string; readonly spaceId: string;
   readonly enabled: boolean; readonly addedMiB: Readonly<Partial<Record<1 | 2 | 4 | 8, number>>>;
-  /** An allocated placeholder is not a completed P2 measurement. */
+  /** Qualified setup facts may be measured or an explicitly accepted provisional derivation. */
   readonly memoryQualified: boolean;
+  readonly memoryProvenance: LlamaMemoryProvenance;
   readonly calibration: SpaceCalibration | null; readonly sentinelAsset: string;
   readonly owl: LlamaOwlProfile | null; readonly refusalLimit: 4095;
 }
@@ -63,12 +65,17 @@ export const QWEN3_06B_CALIBRATION: SpaceCalibration = Object.freeze({
   sentinels: sentinelsForModel(QWEN3_06B_GGUF.sha256),
   sentinelProvenance: sentinelSourceForModel(QWEN3_06B_GGUF.sha256) ?? undefined,
 });
+const memoryProvenance: Readonly<Record<string, LlamaMemoryProvenance>> = Object.freeze({
+  [QWEN3_8B_GGUF.sha256]: Object.freeze({ kind: 'measured', source: 'CP-stm-108 G-PAR added-memory grid; G-F3B U=1 confirmation; Windows CUDA' }),
+  [QWEN3_4B_GGUF.sha256]: Object.freeze({ kind: 'derived-provisional', source: 'CP-stm-122 P2 receipt pending: Vulkan buffers 4976 MiB + other tiers CUDA-over-Vulkan overhead 135–150 MiB, rounded to 5250; not measured on CUDA' }),
+  [QWEN3_06B_GGUF.sha256]: Object.freeze({ kind: 'measured', source: 'CP-stm-108 B2 G-PAR U=1 CUDA added-memory measurement, 1306 MiB' }),
+});
 function model(artifact: ModelArtifact, size: string, nativeDims: number, enabled: boolean,
   addedMiB: LlamaModel['addedMiB'], calibration: SpaceCalibration | null, owl: LlamaOwlProfile | null, sentinelAsset: string, memoryQualified: boolean): LlamaModel {
   const modelName = `Qwen3-Embedding-${size}`;
   return Object.freeze({ artifact, modelName, modelId: `Qwen/${modelName}-GGUF`, friendlyName: `Qwen3-${size}`,
     weights: `${modelName}-Q8_0.gguf`, bytes: artifact.bytes, nativeDims, dimensions: 1024,
-    ...llamaSpaceIdentity(modelName, artifact.sha256), memoryQualified, enabled, addedMiB: Object.freeze(addedMiB), calibration,
+    ...llamaSpaceIdentity(modelName, artifact.sha256), memoryQualified, memoryProvenance: memoryProvenance[artifact.sha256]!, enabled, addedMiB: Object.freeze(addedMiB), calibration,
     owl: owl && Object.freeze(owl), sentinelAsset, refusalLimit: 4095 });
 }
 export const LLAMA_MODELS: Readonly<Record<string, LlamaModel>> = Object.freeze({
@@ -91,7 +98,9 @@ function modelEnabled(model: LlamaModel): boolean {
   const c = model.calibration;
   const values = c && [c.searchAdmissionLowerBound, c.b2cAdmission, c.b2cMeaningLow, c.b2cMeaningHigh, c.b2cAlpha,
     c.startMatch, c.duplicate, c.mergeCoherence, c.mode2?.novelty, c.mode2?.semantic, c.mode2?.activation];
-  return model.enabled && model.memoryQualified && !!model.owl && !!c && c.spaceId === model.spaceId && c.queryPreparationId === 'qi1'
+  return model.enabled && model.memoryQualified && !!model.memoryProvenance?.source
+    && ['measured', 'derived-provisional'].includes(model.memoryProvenance.kind)
+    && !!model.owl && !!c && c.spaceId === model.spaceId && c.queryPreparationId === 'qi1'
     && !!values?.every(v => !!v && Number.isFinite(v.value) && !!v.method && !!v.provenance)
     && [model.owl.t, model.owl.mu, model.owl.sigma, model.addedMiB[1]].every(n => Number.isFinite(n))
     && model.owl.sigma > 0 && c.b2cMeaningHigh.value > c.b2cMeaningLow.value

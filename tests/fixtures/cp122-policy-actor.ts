@@ -12,8 +12,8 @@ plugin({ name: 'cp122-policy-test-readiness-only', setup(build) {
     code = code.replace(needle, `enabled: size === '8B' ? enabled : ${world !== 'disabled'}, addedMiB: Object.freeze(addedMiB),
       calibration: size === '8B' ? calibration : Object.freeze({ ...QWEN3_8B_CALIBRATION,
         spaceId: llamaSpaceIdentity(modelName, artifact.sha256).spaceId, sentinelProvenance: 'SYNTHETIC policy test only' }),`);
-    assert.equal(code.split('memoryQualified, enabled:').length, 2);
-    code = code.replace('memoryQualified, enabled:', "memoryQualified: size === '8B' ? memoryQualified : true, enabled:");
+    assert.equal(code.split('memoryQualified, memoryProvenance:').length, 2);
+    code = code.replace('memoryQualified, memoryProvenance:', "memoryQualified: size === '8B' ? memoryQualified : true, memoryProvenance:");
     const owl = 'owl: owl && Object.freeze(owl)'; assert.equal(code.split(owl).length, 2);
     code = code.replace(owl, 'owl: Object.freeze(owl ?? { t: 0.4, mu: 0.3, sigma: 0.06 })');
     return { contents: code, loader: 'ts' };

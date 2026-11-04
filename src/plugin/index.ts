@@ -924,9 +924,11 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   if (shouldReadGpuFacts(process.platform, { mode: resolvedConfig.embedding_mode ?? 'gpu', source: resolvedConfig.embedding_mode_source ?? 'default' })) {
     void Promise.resolve().then(async () => {
       if (backgroundAbort.signal.aborted) return;
-      const { measureCudaGpu } = await import('../embedding/gpu-detection.js');
+      const { measureCudaGpu, measureVulkanGpu } = await import('../embedding/gpu-detection.js');
       if (backgroundAbort.signal.aborted) return;
       await measureCudaGpu({ environment, signal: backgroundAbort.signal });
+      if (backgroundAbort.signal.aborted) return;
+      if (process.platform === 'win32') await measureVulkanGpu({ environment, signal: backgroundAbort.signal });
     }).catch(() => { /* selection remains immutable; a later plugin start retries */ });
   }
   return state;

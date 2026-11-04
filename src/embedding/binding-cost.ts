@@ -53,6 +53,13 @@ export const BINDING_COSTS: readonly BindingCost[] = Object.freeze([
         + (model.nativeDims === 2560 ? 'P2 U=1 timing pending; Gate 1 p=4 timing is not this cost'
           : 'CP-108 B2 G-PAR measured timings are provenance, not a worst-input U=1 budget'), fillRate: null,
     }))),
+  ...Object.values(LLAMA_MODELS).map(model => Object.freeze({
+    binding: model.artifact.sha256 === QWEN3_8B_GGUF.sha256 ? 'llamacpp-vulkan/q8_0' : `llamacpp-vulkan/q8_0#${model.modelName}`,
+    perItemMs: NEW_LLAMA_PER_ITEM_MS, unitItems: 1, establishmentPatienceMs: 8000, idleRetirementMs: 1_800_000,
+    serverShape: Object.freeze({ parallel: 1, context: 4096, batch: 2048, microbatch: 2048 }), provisional: true,
+    provenance: `CP-stm-122 §3.3: 372 ms worst-input budget and timing bar, shared bounds preserved; ${model.friendlyName}; `
+      + 'Vulkan parity on one AMD iGPU is not a discrete-card throughput measurement; supported, not optimized', fillRate: null,
+  })),
 ]);
 /** Incumbent keys stay byte-identical. Unknown models never inherit the 8B budget. */
 export function bindingCostKey(binding: string, manifest?: string): string {

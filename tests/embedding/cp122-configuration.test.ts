@@ -45,6 +45,20 @@ test('T9 full Windows configuration: independent axes, explicit CPU suppression,
     expect(shouldReadGpuFacts('linux', { mode: linux.embedding_mode!, source: linux.embedding_mode_source! })).toBe(false);
   }
 });
+test('delivery launch injection has no JSON setting: global/custom/project metadata and direct choices are discarded', () => {
+  const root = createIsolatedTestDir('cp122-no-json-injection-'), project = join(root, 'project'), conf = join(root, 'config', 'opencode', 'sams.json');
+  const custom = join(root, 'custom', 'sams.json'); mkdirSync(project); mkdirSync(dirname(conf), { recursive: true }); mkdirSync(dirname(custom));
+  const injected = { provider: 'llamacpp-vulkan', modelManifest: 'b60ae5ce2dd6a0b77f82cadf21def1f310a3e10cde380ad0081b07a9d416949d', deviceIndex: 0, deviceName: 'Public injected iGPU' };
+  const poison = { embedding_broker_execution_provider: 'webgpu', llamaSelection: injected, deliveryLaunchSelection: injected,
+    embedding_default_selection: { selection: { mode: 'gpu', gpuSpace: 'Qwen3-Embedding-4B/q8_0/tq1', launchSelection: injected }, facts: {} } };
+  for (const file of [conf, custom, join(project, 'sams.json')]) writeFileSync(file, JSON.stringify(poison));
+  const env = { XDG_CONFIG_HOME: join(root, 'config'), XDG_STATE_HOME: join(root, 'state'), OPENCODE_CONFIG_DIR: dirname(custom) };
+  const win = resolveConfig(project, env, 'win32') as any;
+  expect(win.llamaSelection).toBeUndefined(); expect(win.deliveryLaunchSelection).toBeUndefined();
+  expect(win.embedding_default_selection.selection.launchSelection).toBeUndefined(); expect(win.embedding_gpu_space).toBe(DEFAULT_NOMIC_GPU_SPACE);
+  const linux = resolveConfig(project, env, 'linux') as any; // explicit-mode path does not read/replace a facts snapshot
+  expect(linux.embedding_default_selection).toBeUndefined(); expect(linux.llamaSelection).toBeUndefined();
+});
 test('T9 the actual post-init code uses the same mode/source gate and retains shutdown guards (confusable always-false control)', () => {
   const path = fileURLToPath(new URL('../../src/plugin/index.ts', import.meta.url)), source = readFileSync(path, 'utf8');
   const count = (source: string) => {
@@ -55,9 +69,10 @@ test('T9 the actual post-init code uses the same mode/source gate and retains sh
         expect(node.expression.arguments[0]?.getText(tree)).toBe('process.platform');
         expect(node.expression.arguments[1]?.getText(tree)).toContain('resolvedConfig.embedding_mode_source');
         expect(node.expression.arguments[1]?.getText(tree)).toContain('resolvedConfig.embedding_mode');
-        expect(node.thenStatement.getText(tree).match(/backgroundAbort.signal.aborted/g)).toHaveLength(2);
+        expect(node.thenStatement.getText(tree).match(/backgroundAbort.signal.aborted/g)).toHaveLength(3);
         expect(node.thenStatement.getText(tree)).toContain("import('../embedding/gpu-detection.js')");
         expect(node.thenStatement.getText(tree)).toContain('await measureCudaGpu({ environment, signal: backgroundAbort.signal })'); gates++;
+        expect(node.thenStatement.getText(tree)).toContain("if (process.platform === 'win32') await measureVulkanGpu({ environment, signal: backgroundAbort.signal })");
       }
       ts.forEachChild(node, visit);
     }; visit(tree); return gates;

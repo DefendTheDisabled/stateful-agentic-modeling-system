@@ -33,7 +33,7 @@ import {
   vectorConsumersAvailable, type VectorConsumer,
 } from '../embedding/space-families.js';
 import { spaceHealth } from '../embedding/space-health.js';
-import { spaceServableHere } from '../embedding/space-query.js';
+import { spaceServableHere, spaceProducingBinding } from '../embedding/space-query.js';
 import {
   CHECK_SAMPLE_COSINE, CHECK_UNEMBEDDABLE_MAX, CHECK_UNEMBEDDABLE_SHARE, familyCounted, familyUnembeddable, spaceSwitchStatus,
   type ConsumerSwitchStatus, type FamilyCounts, type FamilyStatusData,
@@ -583,7 +583,7 @@ function remainingWork(family: FamilyStatusData, counts: FamilyCounts, ctx: Spac
 function bindingOf(family: FamilyStatusData, ctx: SpaceStatusContext): string {
   const label = (family.spaceId ?? '').split('@')[0];
   const model = llamaModelForSpace(family.spaceId ?? '');
-  if (model) return bindingCostKey(llamaProducingBinding(), model.artifact.sha256);
+  if (model) return bindingCostKey(spaceProducingBinding(ctx.provider) ?? llamaProducingBinding(), model.artifact.sha256);
   if (label === NOMIC_LABELS[1] || (!label && modeOf(ctx) === 'cpu_only')) return 'cpu/q8';
   return 'webgpu/fp16';
 }

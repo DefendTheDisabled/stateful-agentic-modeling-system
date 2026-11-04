@@ -30,7 +30,8 @@ export function parseLlamaWorkerArguments(args: readonly string[]): LlamaWorkerO
   const unit = values.has('--unit-items') ? Number(values.get('--unit-items')) : 1;
   const llamaSelection = parseLlamaSelection(values, values.get('--profile')?.split('/')[0] ?? '');
   if (llamaSelection === null) return null;
-  if (values.get('--profile') !== 'llamacpp-cuda/q8_0' || !root || !isAbsolute(root) || root.includes('\0')
+  if (!['llamacpp-cuda/q8_0', 'llamacpp-vulkan/q8_0'].includes(values.get('--profile') ?? '')
+    || values.get('--profile') === 'llamacpp-vulkan/q8_0' && !llamaSelection || !root || !isAbsolute(root) || root.includes('\0')
     || !isLlamaUnitItems(unit) || (receipt !== undefined && (!isAbsolute(receipt) || receipt.includes('\0')))
     || (gpuTimingRoot !== undefined && (!isAbsolute(gpuTimingRoot) || gpuTimingRoot.includes('\0')))) return null;
   try { buildLlamaComparedCore(unit, process.platform, llamaSelection); } catch { return null; }
@@ -152,7 +153,7 @@ export async function runLlamaWorker(options: LlamaWorkerOptions): Promise<void>
     await writeFrame(sink, encodeResponseFrame(JSON.stringify({ status: 'ready', executionProfile: profile,
       canonicalProfile: canonical, runtimeFacts: { hostLogicalProcessors: cpus().length,
         nativeInferenceBuild: { resolution: 'manifest_resolved', package: 'llama.cpp', build: profile.engineBuild,
-          binarySha256: profile.engineBinarySha256, device: `CUDA${options.llamaSelection?.deviceIndex ?? 0}`, fullOffload: true } } })));
+          binarySha256: profile.engineBinarySha256, device: `${profile.backend === 'vulkan' ? 'Vulkan' : 'CUDA'}${options.llamaSelection?.deviceIndex ?? 0}`, fullOffload: true } } })));
     backgroundPump();
     await finished;
     if (failure) throw failure;

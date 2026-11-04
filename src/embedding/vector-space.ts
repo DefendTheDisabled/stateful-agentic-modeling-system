@@ -91,6 +91,7 @@ export const VECTOR_BINDINGS = Object.freeze({
 export const LLAMA_PRODUCING_BINDINGS = Object.freeze({
   'llamacpp-cuda/q8_0': Object.freeze({ backend: 'cuda', os: 'win32', precision: 'q8_0', engine: 'llama.cpp' }),
   'llamacpp-cuda-linux/q8_0': Object.freeze({ backend: 'cuda', os: 'linux', precision: 'q8_0', engine: 'llama.cpp' }),
+  'llamacpp-vulkan/q8_0': Object.freeze({ backend: 'vulkan', os: 'win32', precision: 'q8_0', engine: 'llama.cpp' }),
 } as const);
 const bindingIds = () => [...new Set([...Object.keys(VECTOR_BINDINGS), ...Object.keys(LLAMA_PRODUCING_BINDINGS)])];
 export function admittedBindings(mode: VectorMode, manifest: string = QWEN3_8B_GGUF.sha256): string[] {

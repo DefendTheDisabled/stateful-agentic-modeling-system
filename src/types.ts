@@ -431,10 +431,10 @@ export interface EmbeddingProvider {
  * This module is host-pure by contract (`tests/static/embedding-host-purity.test.ts`), which
  * is why the vocabulary is repeated here rather than imported from the broker package.
  */
-export type ExecutionBinding = 'cpu/q8' | 'webgpu/fp16' | 'llamacpp-cuda/q8_0' | 'llamacpp-cuda-linux/q8_0';
+export type ExecutionBinding = 'cpu/q8' | 'webgpu/fp16' | 'llamacpp-cuda/q8_0' | 'llamacpp-cuda-linux/q8_0' | 'llamacpp-vulkan/q8_0';
 
 /** Runtime form of {@link ExecutionBinding}, for validation and for the schema pin. */
-export const EXECUTION_BINDINGS: readonly ExecutionBinding[] = Object.freeze(['cpu/q8', 'webgpu/fp16', 'llamacpp-cuda/q8_0', 'llamacpp-cuda-linux/q8_0']);
+export const EXECUTION_BINDINGS: readonly ExecutionBinding[] = Object.freeze(['cpu/q8', 'webgpu/fp16', 'llamacpp-cuda/q8_0', 'llamacpp-cuda-linux/q8_0', 'llamacpp-vulkan/q8_0']);
 
 /**
  * Which inference path produced a durable vector.

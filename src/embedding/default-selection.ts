@@ -179,8 +179,8 @@ export function defaultEmbeddingSelection(platform: string = process.platform, f
       ? { kind, needMiB, path: unreadable ?? facts?.recordPath ?? '' } : { kind, needMiB }, device, tiers[0]!.artifact.sha256);
   const selected = (mode: EmbeddingMode, gpuSpace: string, basis: DefaultSelectionBasis,
     device?: DetectedGpuDevice, manifest?: string): DefaultEmbeddingSelection => Object.freeze({ mode, gpuSpace,
-      basis: Object.freeze(basis), ...(device?.backend === 'CUDA' && manifest ? { launchSelection: Object.freeze({
-        provider: 'llamacpp-cuda' as const, modelManifest: manifest, deviceIndex: device.index, deviceName: device.name ?? '',
+      basis: Object.freeze(basis), ...(device && (device.backend === 'CUDA' || device.backend === 'Vulkan' && platform === 'win32') && manifest ? { launchSelection: Object.freeze({
+        provider: device.backend === 'Vulkan' ? 'llamacpp-vulkan' as const : 'llamacpp-cuda' as const, modelManifest: manifest, deviceIndex: device.index, deviceName: device.name ?? '',
       }) } : {}) });
   const cpu = (basis: DefaultSelectionBasis, device?: DetectedGpuDevice): DefaultEmbeddingSelection =>
     platform === 'win32' && (unreadable || !cuda0 && nvidia) ? unknownWindows(undefined, device)

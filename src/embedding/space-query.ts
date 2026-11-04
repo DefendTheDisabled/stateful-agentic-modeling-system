@@ -13,7 +13,7 @@ import type { MeaningSkipReason } from './vector-space.js';
 import { labelFor, NOMIC_GPU_SPACE_LABEL, LLAMA_SPACES, type VectorSpace } from './vector-space.js';
 import { liftSpaceRefusal, spaceHealth, tagSpaceProvider } from './space-health.js';
 import { bindingSpaceRefusal, composeSpaceBroker, markSpaceRefused, setupRefusalLifted, spaceBrokerPrecondition, spaceRuntimeDirectory,
-  type SpaceBrokerOptions } from './broker/space-broker.js';
+  llamaProducingBinding, type SpaceBrokerOptions } from './broker/space-broker.js';
 import { loadGpuRecoverySnapshot, machineBootEpochMs } from './broker/failure-record.js';
 import { resolveRuntimeDirectoryWithBranch } from './broker/discovery.js';
 
@@ -35,6 +35,12 @@ function contexts(): WeakMap<object, SpaceBrokerOptions> {
  * composition, external) cannot serve another space: that is `space_unavailable_here`, not an outage. */
 export function registerSpaceContext(providers: readonly object[], options: SpaceBrokerOptions): void {
   for (const provider of providers) contexts().set(provider, options);
+}
+/** Read-only producer identity for local status estimates; no composition or discovery. */
+export function spaceProducingBinding(provider: object | null | undefined): string | null {
+  const options = provider && contexts().get(provider);
+  if (!options || options.llamaSelection?.provider === 'llamacpp-vulkan' && process.platform !== 'win32') return null;
+  return llamaProducingBinding(process.platform, options.llamaSelection?.provider);
 }
 const UNSHARED = Symbol.for('dtd.sams.embedding-space-unshared-compositions');
 function unsharedCompositions(): WeakMap<SpaceBrokerOptions, Map<string, Extract<ReturnType<typeof composeSpaceBroker>, { ok: true }>>> {

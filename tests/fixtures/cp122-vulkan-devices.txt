@@ -1,0 +1,5 @@
+# Frozen metadata-only capture: evidence/tier-selection/vulkan-tiers/raw/llama-bench-list-devices.txt.
+ggml_vulkan: Found 1 Vulkan devices:
+ggml_vulkan: 0 = AMD Radeon(TM) Graphics (AMD proprietary driver) | uma: 1 | fp16: 1 | bf16: 0 | fp4: 0 | warp size: 32 | shared memory: 32768 | int dot: 1 | matrix cores: none
+Available devices:
+  Vulkan0: AMD Radeon(TM) Graphics (33474 MiB, 31800 MiB free)

@@ -13,7 +13,7 @@ export const GPU_INCIDENT_CAUSES = ['gpu_out_of_memory', 'device_removed', 'devi
   'driver_timeout', 'adapter_unavailable', 'other_gpu_runtime', 'none', 'port_unavailable'] as const;
 export type GpuIncidentCause = typeof GPU_INCIDENT_CAUSES[number];
 /** CP-stm-108 C19: incidents are binding-typed; the engine binding joins CP-106's. */
-export const GPU_INCIDENT_BINDINGS = ['webgpu/fp16', 'llamacpp-cuda/q8_0', 'llamacpp-cuda-linux/q8_0'] as const;
+export const GPU_INCIDENT_BINDINGS = ['webgpu/fp16', 'llamacpp-cuda/q8_0', 'llamacpp-cuda-linux/q8_0', 'llamacpp-vulkan/q8_0'] as const;
 export type GpuIncidentBinding = typeof GPU_INCIDENT_BINDINGS[number];
 /** CP-stm-108 2.2.5: the engine worker's closed failure line, `worker: llama_failure=<kind> cause=<cause>`. */
 export const LLAMA_FAILURE_KINDS = ['model_setup_refused', 'insufficient_gpu_memory', 'gpu_incident', 'port_unavailable'] as const;
@@ -73,12 +73,12 @@ export interface GpuIncident {
 }
 
 const PATTERNS: readonly [GpuIncidentCause, RegExp][] = [
-  ['gpu_out_of_memory', /out of (?:gpu |device |video )?memory|gpu.*(?:allocation failed|oom)|e_outofmemory/i],
-  ['device_removed', /device[_ ]removed|dxgi_error_device_removed|device (?:was |is )?lost/i],
+  ['gpu_out_of_memory', /out of (?:gpu |device |video )?memory|gpu.*(?:allocation failed|oom)|e_outofmemory|VK_ERROR_OUT_OF_(?:DEVICE|HOST)_MEMORY|ErrorOutOfDeviceMemory/i],
+  ['device_removed', /device[_ ]removed|dxgi_error_device_removed|device (?:was |is )?lost|VK_ERROR_DEVICE_LOST|ErrorDeviceLost/i],
   ['device_hung', /device[_ ]hung|dxgi_error_device_hung/i],
   ['driver_timeout', /driver (?:timeout|timed out)|timeout detection|\btdr\b|dxgi_error_device_reset/i],
   ['adapter_unavailable', /(?:no|unable to (?:find|create)|failed to (?:find|create)) .*adapter|adapter.*unavailable|requestadapter.*(?:fail|null)/i],
-  ['other_gpu_runtime', /webgpu|dxgi|dxil|d3d12|gpu(?:device|validation|error)|cuda|cudnn/i],
+  ['other_gpu_runtime', /webgpu|dxgi|dxil|d3d12|gpu(?:device|validation|error)|cuda|cudnn|vulkan|vk_error_/i],
 ];
 
 /** Fixed-size work windows even for a no-newline burst; only 256 bytes survive a feed. */

@@ -10,11 +10,11 @@ export interface LlamaComparedCore {
   readonly engine: 'llama.cpp';
   readonly engineBuild: string;
   readonly engineBinarySha256: string;
-  readonly backend: 'cuda';
+  readonly backend: 'cuda' | 'vulkan';
   readonly model: string;
   readonly modelArtifactManifest: string;
   readonly tokenizerArtifactManifest: string;
-  readonly executionProvider: 'llamacpp-cuda';
+  readonly executionProvider: 'llamacpp-cuda' | 'llamacpp-vulkan';
   readonly dtype: 'q8_0';
   readonly queryPrefix: string;
   readonly documentPrefix: '';
@@ -35,6 +35,7 @@ export interface LlamaComparedCore {
 
 const windowsBinary = llamaRuntimeArtifacts('win32').find(file => file.path.endsWith('/llama-server.exe'))!;
 const linuxBinary = llamaRuntimeArtifacts('linux').find(file => file.path.endsWith('/llama-server'))!;
+const vulkanBinary = llamaRuntimeArtifacts('win32', 'llamacpp-vulkan').find(file => file.path.endsWith('/llama-server.exe'))!;
 
 export function isLlamaUnitItems(value: unknown): value is LlamaUnitItems {
   return value === 1 || value === 2 || value === 4 || value === 8;
@@ -46,13 +47,14 @@ export function buildLlamaComparedCore(unitItems: LlamaUnitItems = 1, platform: 
   if (selection && !isLlamaLaunchSelection(selection)) throw new RangeError('CP122_INVALID_LLAMA_SELECTION');
   const model = llamaModel(selection?.modelManifest ?? QWEN3_8B_GGUF.sha256)!;
   if (model.addedMiB[unitItems] === undefined) throw new RangeError('CP122_UNMEASURED_LLAMA_UNIT');
-  const build = llamaBuildFor(platform);
-  const binary = platform === 'linux' ? linuxBinary : windowsBinary;
+  const provider = selection?.provider ?? 'llamacpp-cuda';
+  const build = llamaBuildFor(platform, provider);
+  const binary = provider === 'llamacpp-vulkan' ? vulkanBinary : platform === 'linux' ? linuxBinary : windowsBinary;
   return {
     profileVersion: '3', engine: 'llama.cpp', engineBuild: build.tag,
-    engineBinarySha256: binary.sha256, backend: 'cuda', model: model.modelId,
+    engineBinarySha256: binary.sha256, backend: provider === 'llamacpp-vulkan' ? 'vulkan' : 'cuda', model: model.modelId,
     modelArtifactManifest: model.artifact.sha256, tokenizerArtifactManifest: model.artifact.sha256,
-    executionProvider: 'llamacpp-cuda', dtype: 'q8_0', queryPrefix: QI1_QUERY_INSTRUCTION,
+    executionProvider: provider, dtype: 'q8_0', queryPrefix: QI1_QUERY_INSTRUCTION,
     documentPrefix: '', textPreparation: 'tq1', queryPreparation: 'qi1',
     truncation: 'js-substring-utf16-2048', pooling: 'last', normalize: true,
     nativeDimensions: model.nativeDims, dimensions: 1024, slotContext: 4096, unitItems,
@@ -70,8 +72,10 @@ export function isLlamaComparedCore(value: unknown, platform: string = process.p
     || keys.length !== LLAMA_COMPARED_CORE_KEYS.length
     || keys.some((key, i) => key !== LLAMA_COMPARED_CORE_KEYS[i])) return false;
   const model = typeof o.modelArtifactManifest === 'string' ? llamaModel(o.modelArtifactManifest) : null;
-  if (!model || model.addedMiB[o.unitItems] === undefined) return false;
+  if (!model || model.addedMiB[o.unitItems] === undefined
+    || (o.executionProvider !== 'llamacpp-cuda' && o.executionProvider !== 'llamacpp-vulkan')
+    || (o.executionProvider === 'llamacpp-vulkan' && platform !== 'win32')) return false;
   const expected = buildLlamaComparedCore(o.unitItems, platform,
-    { provider: 'llamacpp-cuda', modelManifest: model.artifact.sha256, deviceIndex: 0, deviceName: '' });
+    { provider: o.executionProvider, modelManifest: model.artifact.sha256, deviceIndex: 0, deviceName: '' });
   return keys.every(key => o[key] === expected[key as keyof LlamaComparedCore]);
 }

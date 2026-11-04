@@ -1,11 +1,11 @@
 /** CP-stm-121/122: model-free background measurement. Imported lazily after init on Windows/Linux. */
 import { mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { llamaBuildFor, llamaRuntimeArtifacts, llamaServerExecutable, verifyModelArtifactSubset, type ModelArtifact } from '../core/model-artifacts.js';
+import { llamaBuildFor, llamaRuntimeArtifacts, llamaServerExecutable, modelArtifactReceiptPath, verifyModelArtifactSubset, type ModelArtifact } from '../core/model-artifacts.js';
 import { resolveModelsRoot } from './broker/constants.js';
 import { resolveRuntimeDirectoryWithBranch } from './broker/runtime-root.js';
 import { llamaEnvironment } from './broker/llama-environment.js';
-import { cudaListedDevices } from './gpu-device-list.js';
+import { cudaListedDevices, vulkanListedDevices } from './gpu-device-list.js';
 import { requiredLlamaTotalMiB } from './broker/llama-capacity.js';
 import { LLAMA_MODELS, llamaModelEnabled } from './llama-models.js';
 import { publishGpuRecord } from './gpu-record-files.js';
@@ -52,13 +52,15 @@ export async function firstMeasurementEligible(root: string, artifacts: readonly
   }
   return true;
 }
-export async function measureCudaGpu(options: GpuDetectionOptions = {}): Promise<GpuDetectionLastCheck | null> {
+async function measureGpu(backend: GpuBackend, options: GpuDetectionOptions): Promise<GpuDetectionLastCheck | null> {
   const platform = options.platform ?? process.platform;
-  if (!['win32', 'linux'].includes(platform) || options.signal?.aborted) return null;
+  if (!['win32', 'linux'].includes(platform) || backend === 'Vulkan' && platform !== 'win32' || options.signal?.aborted) return null;
+  const provider = backend === 'Vulkan' ? 'llamacpp-vulkan' : 'llamacpp-cuda';
   const root = options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch(options.environment, platform).path;
   const facts = options.facts ?? readDefaultSelectionFacts(platform, { runtimeRoot: root, environment: options.environment })!;
-  const previous = facts.record.state === 'ok' ? facts.record.value : null;
-  if (!options.force && facts.bootId && previous?.measuredBootId === facts.bootId && cuda0Device(previous)) return null;
+  const input = backend === 'Vulkan' ? facts.vulkanRecord : facts.record;
+  const previous = input?.state === 'ok' ? input.value : null;
+  if (!options.force && facts.bootId && previous?.measuredBootId === facts.bootId && (backend === 'Vulkan' || cuda0Device(previous))) return null;
   const result = (outcome: GpuDetectionLastCheck['outcome'], cause?: GpuCheckCause): GpuDetectionLastCheck =>
     ({ bootId: facts.bootId, atMs: Date.now(), outcome, ...(cause ? { cause } : {}) });
   let check: GpuDetectionLastCheck = result('failed', 'probe_failed');
@@ -66,16 +68,18 @@ export async function measureCudaGpu(options: GpuDetectionOptions = {}): Promise
   try {
     if (!facts.machineId || !facts.bootId) { check = result('failed', 'identity_unavailable'); return check; }
     const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
-    const artifacts = options.artifacts ?? llamaRuntimeArtifacts(platform);
+    const artifacts = options.artifacts ?? llamaRuntimeArtifacts(platform, provider);
     const smallestNeed = Math.min(...Object.values(LLAMA_MODELS).filter(llamaModelEnabled)
       .map(model => requiredLlamaTotalMiB(1, platform, model.artifact.sha256)));
-    const rememberedCapable = (cuda0Device(previous)?.totalMiB ?? 0) >= smallestNeed;
+    const rememberedCapable = (backend === 'CUDA' ? cuda0Device(previous)?.totalMiB ?? 0
+      : Math.max(0, ...(previous?.devices.map(device => device.totalMiB) ?? []))) >= smallestNeed;
     if (!rememberedCapable && !await firstMeasurementEligible(modelsRoot, artifacts)) {
       check = result('ineligible', 'artifact'); return check;
     }
     // The contract version's empty closure must never grant permission, including with a prior capable record.
     if (!artifacts.length) { check = result('failed', 'artifact'); return check; }
-    const verified = await verifyModelArtifactSubset(modelsRoot, artifacts, { receiptPath: options.receiptPath, signal: options.signal });
+    const verified = await verifyModelArtifactSubset(modelsRoot, artifacts, {
+      receiptPath: options.receiptPath ?? modelArtifactReceiptPath(modelsRoot, undefined, provider), signal: options.signal });
     if (!verified.ok) { check = result('failed', 'artifact'); return check; }
     options.signal?.throwIfAborted();
     if (platform === 'linux') {
@@ -88,7 +92,8 @@ export async function measureCudaGpu(options: GpuDetectionOptions = {}): Promise
     configRoot = await mkdtemp(join(root, 'llama-config-detect-'));
     await mkdir(join(configRoot, 'llama.cpp'));
     options.signal?.throwIfAborted();
-    const executable = options.executable ?? llamaServerExecutable(modelsRoot, platform);
+    const executable = options.executable ?? (backend === 'Vulkan'
+      ? join(modelsRoot, llamaBuildFor(platform, provider).directory, 'llama-bench.exe') : llamaServerExecutable(modelsRoot, platform));
     const probe = await (options.probe ?? runOwnedProbe)(executable, ['--list-devices'], { cwd: dirname(executable),
       env: llamaEnvironment(configRoot, crypto.randomUUID(), options.environment, platform),
       signal: options.signal, timeoutMs: options.timeoutMs ?? 10_000, maxOutputBytes: options.maxOutputBytes ?? 1_048_576 });
@@ -100,15 +105,15 @@ export async function measureCudaGpu(options: GpuDetectionOptions = {}): Promise
       check = result('failed', 'runtime_library'); return check;
     }
     if (probe.exitCode !== 0) { check = result('failed', 'probe_failed'); return check; }
-    const devices = cudaListedDevices(probe.text), device = devices?.find(device => device.index === 0);
+    const devices = backend === 'Vulkan' ? vulkanListedDevices(probe.text) : cudaListedDevices(probe.text), device = devices?.find(device => device.index === 0);
     if (devices === null) { check = result('failed', 'probe_failed'); return check; }
-    if (!device) { check = result('no_cuda0', 'device'); return check; }
+    if (backend === 'CUDA' && !device) { check = result('no_cuda0', 'device'); return check; }
     options.signal?.throwIfAborted();
-    const build = llamaBuildFor(platform);
+    const build = llamaBuildFor(platform, provider);
     try {
-      await publishGpuDetection(root, 'CUDA', { schema: GPU_DETECTION_SCHEMA,
+      await publishGpuDetection(root, backend, { schema: GPU_DETECTION_SCHEMA,
         machineId: facts.machineId, measuredAtMs: Date.now(), measuredBootId: facts.bootId,
-        measuredBuild: `${build.tag}-${build.commit}`, devices: [device] });
+        measuredBuild: `${build.tag}-${build.commit}`, devices: backend === 'Vulkan' ? devices! : [device!] });
       check = result('measured');
     } catch { check = result('failed', 'record_unwritable'); }
     return check;
@@ -118,9 +123,11 @@ export async function measureCudaGpu(options: GpuDetectionOptions = {}): Promise
   } finally {
     if (configRoot) await rm(configRoot, { recursive: true, force: true }).catch(() => {});
     // Failures write only this file. A failed contender can never erase a successful measurement.
-    await publishGpuRecord(join(root, GPU_DETECTION_CHECK_FILE), encodeGpuDetectionLastCheck(check)).catch(() => {});
+    await publishGpuRecord(join(root, gpuDetectionFiles(backend).check), encodeGpuDetectionLastCheck(check)).catch(() => {});
   }
 }
+export function measureCudaGpu(options: GpuDetectionOptions = {}): Promise<GpuDetectionLastCheck | null> { return measureGpu('CUDA', options); }
+export function measureVulkanGpu(options: GpuDetectionOptions = {}): Promise<GpuDetectionLastCheck | null> { return measureGpu('Vulkan', options); }
 /** Linux compatibility entry: off-Linux calls still touch no injected input, filesystem or process seam. */
 export async function measureLinuxGpu(options: GpuDetectionOptions = {}): Promise<GpuDetectionLastCheck | null> {
   return process.platform === 'linux' ? measureCudaGpu({ ...options, platform: 'linux' }) : null;

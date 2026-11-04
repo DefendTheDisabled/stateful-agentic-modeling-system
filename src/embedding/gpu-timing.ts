@@ -20,8 +20,9 @@ export interface GpuTimingRecord extends GpuTimingKey, GpuTimingSamples {
 }
 /** Runtime build = pinned engine revision AND the OS/backend server binary digest, not a mutable installation path. */
 export function gpuTimingBuild(platform: string, backend: GpuBackend = 'CUDA'): string | null {
-  if (backend !== 'CUDA') return null; // Vulkan bundle joins this lookup in Unit 3.
-  const build = llamaBuildFor(platform), binary = llamaRuntimeArtifacts(platform).find(file => /(?:^|[/\\])llama-server(?:\.exe)?$/.test(file.path));
+  if (backend === 'Vulkan' && platform !== 'win32') return null;
+  const provider = backend === 'Vulkan' ? 'llamacpp-vulkan' : 'llamacpp-cuda';
+  const build = llamaBuildFor(platform, provider), binary = llamaRuntimeArtifacts(platform, provider).find(file => /(?:^|[/\\])llama-server(?:\.exe)?$/.test(file.path));
   return binary ? `${build.tag}-${build.commit}:${binary.sha256}` : null;
 }
 export function gpuTimingFile(backend: GpuBackend, modelManifest: string): string {

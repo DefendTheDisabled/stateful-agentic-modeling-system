@@ -27,7 +27,7 @@ class FakeChild implements SpawnedChild {
   kill() { if (this.exitCode !== null) return; this.exitCode = 0; this.output.close(); this.finish(0); }
 }
 const identity = (processId: number) => ({ processId, createdAtMs: 1 });
-async function readyCase(which: 'same' | 'manifest' | 'backend') {
+async function readyCase(which: 'same' | 'manifest' | 'backend' | 'provider', provider: 'llamacpp-cuda' | 'llamacpp-vulkan') {
   const root = createIsolatedTestDir('cp122-ready-'), entry = join(root, 'never-executed.ts'), run = join(root, 'run');
   mkdirSync(run); writeFileSync(entry, '// fake spawn handle only\n');
   // Qualifier exercises its real parser against an in-memory identity response, not a Bun child.
@@ -38,7 +38,7 @@ async function readyCase(which: 'same' | 'manifest' | 'backend') {
   }) });
   if (!proof.ok) throw new Error(`fake interpreter proof: ${proof.detail.cause}`);
   const child = new FakeChild(), commandLines: string[][] = [], events: string[] = [];
-  const selection = { ...incumbentLlamaSelection(QWEN3_4B_GGUF.sha256), deviceName: 'Public fixture GPU' };
+  const selection = { ...incumbentLlamaSelection(QWEN3_4B_GGUF.sha256), provider, deviceIndex: provider === 'llamacpp-vulkan' ? 3 : 0, deviceName: 'Public fixture GPU' };
   const custody: any = {
     platform: 'win32',
     readProcessIdentity: async (pid: number) => ({ ok: true, value: identity(pid) }),
@@ -49,7 +49,7 @@ async function readyCase(which: 'same' | 'manifest' | 'backend') {
     containsProcess: async (_tree: unknown, proc: { processId: number }) => ({ ok: true, value: proc.processId !== 424242 }),
   };
   const host = new BrokerWorkerHost({ workerEntry: entry, workingDirectory: run, cacheRoot: root,
-    interpreterProof: proof.proof, executionProvider: 'llamacpp-cuda', llamaSelection: selection, gpuTimingRoot: root,
+    interpreterProof: proof.proof, executionProvider: provider, llamaSelection: selection, gpuTimingRoot: root,
     readyDeadlineMs: 1000, nestingFailureKillGraceMs: 10 }, {
     custody, outerTree: null, supervisorIdentity: identity(424242) as any, nowMs: Date.now,
     diagnostic: event => events.push(event), spawn: params => { commandLines.push([...params.commandLine]); return child; },
@@ -62,8 +62,9 @@ async function readyCase(which: 'same' | 'manifest' | 'backend') {
     expect(parseLlamaWorkerArguments(flags)?.llamaSelection).toEqual(selection);
     expect(parseLlamaWorkerArguments(flags)?.gpuTimingRoot).toBe(root);
     const correct = buildLlamaComparedCore(1, process.platform, selection);
-    const reported = which === 'manifest' ? buildLlamaComparedCore()
-      : which === 'backend' ? { ...correct, backend: 'vulkan' } : correct;
+    const reported = which === 'manifest' ? buildLlamaComparedCore(1, process.platform, { ...selection, modelManifest: incumbentLlamaSelection().modelManifest })
+      : which === 'provider' ? buildLlamaComparedCore(1, process.platform, { ...selection, provider: provider === 'llamacpp-cuda' ? 'llamacpp-vulkan' : 'llamacpp-cuda' })
+        : which === 'backend' ? { ...correct, backend: correct.backend === 'cuda' ? 'vulkan' : 'cuda' } : correct;
     child.emit(encodeResponseFrame(JSON.stringify({ status: 'ready', executionProfile: reported,
       canonicalProfile: canonicalComparedCore(reported as any),
       runtimeFacts: { nativeInferenceBuild: { resolution: 'manifest_resolved' }, hostLogicalProcessors: 8 } })));
@@ -72,5 +73,5 @@ async function readyCase(which: 'same' | 'manifest' | 'backend') {
     if (which === 'manifest') expect(events).toContain('worker_binding_mismatch');
   } finally { child.kill(); await host.stop(); }
 }
-for (const which of ['same', 'manifest', 'backend'] as const)
-  test(`T6 actual fake-host READY: ${which}`, () => readyCase(which));
+for (const provider of ['llamacpp-cuda', 'llamacpp-vulkan'] as const) for (const which of ['same', 'manifest', 'backend', 'provider'] as const)
+  test.skipIf(process.platform !== 'win32' && (provider === 'llamacpp-vulkan' || which === 'provider'))(`T6 actual fake-host READY: ${provider} ${which}`, () => readyCase(which, provider));

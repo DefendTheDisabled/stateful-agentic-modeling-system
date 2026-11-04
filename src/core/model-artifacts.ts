@@ -105,6 +105,21 @@ export const QWEN3_8B_ARTIFACTS: readonly ModelArtifact[] = Object.freeze([QWEN3
 export const QWEN3_4B_ARTIFACTS: readonly ModelArtifact[] = Object.freeze([QWEN3_4B_GGUF, ...LLAMA_CPP_FILES]);
 export const QWEN3_06B_ARTIFACTS: readonly ModelArtifact[] = Object.freeze([QWEN3_06B_GGUF, ...LLAMA_CPP_FILES]);
 
+/** CP-stm-122 P1: ZIP and each extracted file checked by tests/fixtures/cp122-pin-vulkan.py.
+ * The b11811 common files are byte-identical to CUDA; only its backend and CUDA libraries differ.
+ * System vulkan-1.dll belongs to the GPU driver, not this bundle. */
+export type LlamaProvider = 'llamacpp-cuda' | 'llamacpp-vulkan';
+export const LLAMA_CPP_BUILD_VULKAN = Object.freeze({ ...LLAMA_CPP_BUILD,
+  directory: 'llama.cpp/b11811-win-vulkan-x64' });
+export const LLAMA_CPP_ARCHIVE_VULKAN: ModelArtifact = Object.freeze({ path: 'llama-b11811-bin-win-vulkan-x64.zip',
+  bytes: 36_868_130, sha256: '92fd55324c0e9f3660a5b0a7e9a98941e749b7172d50520b9b190c8e297c5c3a' });
+export const LLAMA_CPP_FILES_VULKAN: readonly ModelArtifact[] = Object.freeze([
+  ...LLAMA_CPP_FILES.filter(file => !/\/(?:cublas64_13|cublasLt64_13|cudart64_13|ggml-cuda)\.dll$/.test(file.path))
+    .map(file => Object.freeze({ ...file, path: `${LLAMA_CPP_BUILD_VULKAN.directory}/${file.path.split('/').at(-1)}` })),
+  Object.freeze({ path: `${LLAMA_CPP_BUILD_VULKAN.directory}/ggml-vulkan.dll`, bytes: 41_530_368,
+    sha256: '1052bc15aa1aa79bccd39b2a0b224c7e8df5bb86b1a8825eadd7066a7b3f4e80' }),
+]);
+
 export const LLAMA_CPP_BUILD_LINUX = Object.freeze({ ...LLAMA_CPP_BUILD,
   directory: 'llama.cpp/b11811-ubuntu-cuda-13.4-x64' });
 /** CP-stm-121: NEEDED closure plus dlopen backends, from CP-097's inspected b11811
@@ -154,18 +169,30 @@ export const LLAMA_CPP_FILES_LINUX: readonly ModelArtifact[] = Object.freeze(LIN
   Object.freeze({ path: `${LLAMA_CPP_BUILD_LINUX.directory}/${name}`, bytes, sha256 })));
 
 /** CP-stm-121 contracts (b)/(e). Windows artifacts/receipt bytes are unchanged. */
-export function llamaBuildFor(platform: string = process.platform): Readonly<{ tag: string; commit: string; directory: string }> {
+export function llamaBuildFor(platform: string = process.platform, provider: LlamaProvider = 'llamacpp-cuda'): Readonly<{ tag: string; commit: string; directory: string }> {
+  if (provider === 'llamacpp-vulkan') {
+    if (platform !== 'win32') throw new RangeError('CP122_VULKAN_WINDOWS_ONLY');
+    return LLAMA_CPP_BUILD_VULKAN;
+  }
   return platform === 'linux' ? LLAMA_CPP_BUILD_LINUX : LLAMA_CPP_BUILD;
 }
-export function llamaServerExecutable(modelsRoot: string, platform: string = process.platform): string {
-  return join(modelsRoot, llamaBuildFor(platform).directory, platform === 'linux' ? 'llama-server' : 'llama-server.exe');
+export function llamaServerExecutable(modelsRoot: string, platform: string = process.platform, provider: LlamaProvider = 'llamacpp-cuda'): string {
+  return join(modelsRoot, llamaBuildFor(platform, provider).directory, platform === 'linux' ? 'llama-server' : 'llama-server.exe');
 }
-export function llamaRuntimeArtifacts(platform: string = process.platform): readonly ModelArtifact[] {
+export function llamaRuntimeArtifacts(platform: string = process.platform, provider: LlamaProvider = 'llamacpp-cuda'): readonly ModelArtifact[] {
+  if (provider === 'llamacpp-vulkan') {
+    llamaBuildFor(platform, provider); // no Linux Vulkan supply or implicit CUDA substitution
+    return LLAMA_CPP_FILES_VULKAN.filter(file => /\/(?:llama-server\.exe|llama-bench\.exe|.*\.dll)$/.test(file.path));
+  }
   return platform === 'linux' ? LLAMA_CPP_FILES_LINUX : LLAMA_CPP_FILES.filter(file => /\/(?:llama-server\.exe|.*\.dll)$/.test(file.path));
 }
 /** Preserve the incumbent Windows whole-bundle receipt; Linux keeps its runtime closure. */
 export function llamaModelBundleArtifacts(manifest: string = QWEN3_8B_GGUF.sha256,
-  platform: string = process.platform): readonly ModelArtifact[] {
+  platform: string = process.platform, provider: LlamaProvider = 'llamacpp-cuda'): readonly ModelArtifact[] {
+  if (provider === 'llamacpp-vulkan') {
+    llamaBuildFor(platform, provider);
+    return [...llamaModelArtifacts(manifest), ...LLAMA_CPP_FILES_VULKAN];
+  }
   return [...llamaModelArtifacts(manifest), ...(platform === 'linux' ? llamaRuntimeArtifacts(platform) : LLAMA_CPP_FILES)];
 }
 
@@ -181,8 +208,10 @@ export interface ArtifactVerificationOptions {
   readonly artifacts?: readonly ModelArtifact[];
   readonly receiptPath?: string;
 }
-export function modelArtifactReceiptPath(root: string, manifest: string = QWEN3_8B_GGUF.sha256): string {
-  return join(root, dirname(llamaModelArtifacts(manifest)[0]!.path), 'sams-artifact-receipt.json');
+export function modelArtifactReceiptPath(root: string, manifest: string = QWEN3_8B_GGUF.sha256,
+  provider: LlamaProvider = 'llamacpp-cuda'): string {
+  return join(root, dirname(llamaModelArtifacts(manifest)[0]!.path),
+    provider === 'llamacpp-vulkan' ? 'sams-artifact-receipt-vulkan.json' : 'sams-artifact-receipt.json');
 }
 /** Diagnostic deduplication only; this never caches artifact validity or avoids a hash. */
 const warnedReceiptWrites = new Set<string>();

@@ -4,7 +4,7 @@ import { getEmbeddingAvailability, getSemanticUnavailableInfo } from '../core/em
 import { loadGpuRecoverySnapshot } from './broker/failure-record.js';
 import { spaceFromAttribution, VECTOR_REASON_PHRASES } from './vector-space.js';
 import { defaultEmbeddingSelection, timingForGpuTier, type DefaultSelectionFacts, type DefaultSelectionSnapshot } from './default-selection.js';
-import { llamaModelForSpace } from './llama-models.js';
+import { LLAMA_MODELS, llamaModelEnabled, llamaModelForSpace } from './llama-models.js';
 import { gpuTimingFile } from './gpu-timing.js';
 import { dirname, join } from 'node:path';
 
@@ -194,7 +194,7 @@ export function insufficientGpuMemoryText(model: string, totalMiB?: number, need
     + `${movedProjects(model)} Choosing processor mode (cpu on the computer's controlling key, embedding_broker_execution_provider or embedding_device; webgpu means GPU mode on Linux) is the user's model decision, not an outage remedy. `
     + computerWideAction('tell the user');
   return `This computer's GPU${totalMiB ? ` (${count(totalMiB)} MiB)` : ''} cannot hold the ${model} model`
-    + `${needMiB ? ` (it needs about ${count(needMiB)} MiB with nomic loaded beside it)` : ''}, so no project starts moving to it here. `
+    + `${needMiB ? ` (it needs about ${count(needMiB)} MiB with nomic loaded beside it${Object.values(LLAMA_MODELS).some(row => row.friendlyName === model && row.memoryProvenance.kind === 'derived-provisional') ? '; provisional derivation' : ''})` : ''}, so no project starts moving to it here. `
     + `${movedProjects(model)} Choosing nomic for this computer (\`embedding_gpu_space\` in global configuration) is the user's decision. `
     + computerWideAction('tell the user');
 }
@@ -203,6 +203,10 @@ export function insufficientGpuMemoryText(model: string, totalMiB?: number, need
 export function defaultSelectionStatusText(snapshot: DefaultSelectionSnapshot, current: DefaultSelectionFacts = snapshot.facts): string {
   const basis = snapshot.selection.basis, platform = snapshot.facts.platform ?? 'linux';
   const os = platform === 'win32' ? 'Windows' : 'Linux', model = modelName(snapshot.selection.gpuSpace);
+  const needModel = basis.kind === 'gpu_below_need' ? Object.values(LLAMA_MODELS).filter(llamaModelEnabled).sort((a, b) => a.bytes - b.bytes)[0]
+    : llamaModelForSpace(snapshot.selection.gpuSpace);
+  const needQualification = platform === 'linux' ? ' (provisional Linux estimate)'
+    : needModel?.memoryProvenance.kind === 'derived-provisional' ? ' (provisional derivation)' : '';
   let line: string;
   switch (basis.kind) {
     case 'platform': return 'Default selection follows the platform.';
@@ -214,11 +218,11 @@ export function defaultSelectionStatusText(snapshot: DefaultSelectionSnapshot, c
         + `${basis.totalMiB === undefined ? ' (GPU capacity is unresolved)' : ` (${count(basis.totalMiB)} MiB detected)`}.`
         + (basis.models?.length ? ` Fitting tiers: ${basis.models.map(row => `${modelName(row.model)} ${row.reason}`).join(', ')}.` : '');
       break;
-    case 'gpu_below_need': line = `${os} default: processor mode with nomic; detected GPU capacity ${count(basis.totalMiB)} MiB is below the smallest enabled tier's need of ${count(basis.needMiB)} MiB${platform === 'linux' ? ' (provisional Linux estimate)' : ''}, measured ${localOffsetTime(basis.measuredAtMs)}.`; break;
+    case 'gpu_below_need': line = `${os} default: processor mode with nomic; detected GPU capacity ${count(basis.totalMiB)} MiB is below the smallest enabled tier's need of ${count(basis.needMiB)} MiB${needQualification}, measured ${localOffsetTime(basis.measuredAtMs)}.`; break;
     case 'integrated_only': line = `${os} default: processor mode with nomic; only integrated graphics were detected, measured ${localOffsetTime(basis.measuredAtMs)}.`; break;
     case 'detected_gpu':
       line = `${os} default: GPU mode with ${model}; ${basis.backend ?? 'CUDA'}${basis.deviceIndex ?? 0}`
-        + `${basis.deviceName ? ` (${basis.deviceName})` : ''} has ${count(basis.totalMiB)} MiB against a need of ${count(basis.needMiB)} MiB${platform === 'linux' ? ' (provisional Linux estimate)' : ''}, measured ${localOffsetTime(basis.measuredAtMs)}.`;
+        + `${basis.deviceName ? ` (${basis.deviceName})` : ''} has ${count(basis.totalMiB)} MiB against a need of ${count(basis.needMiB)} MiB${needQualification}, measured ${localOffsetTime(basis.measuredAtMs)}.`;
       if (basis.lowered?.length) line += ` Timing lowered the tier past ${basis.lowered.join(', ')}.`;
       if (basis.backend === 'Vulkan') line += ' Vulkan is supported, not optimized; correctness and timing are checked on this card, not established for every device or driver.';
       break;

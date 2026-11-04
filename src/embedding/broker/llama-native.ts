@@ -6,17 +6,17 @@ import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:net';
 import { mkdtemp, mkdir, rm, lstat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { llamaBuildFor, llamaServerExecutable, llamaModelBundleArtifacts, QWEN3_8B_GGUF, verifyModelArtifacts } from '../../core/model-artifacts.js';
+import { llamaBuildFor, llamaServerExecutable, llamaModelBundleArtifacts, modelArtifactReceiptPath, QWEN3_8B_GGUF, verifyModelArtifacts } from '../../core/model-artifacts.js';
 import { llamaModel, llamaModelEnabled } from '../llama-models.js';
 import { isLlamaComparedCore, type LlamaComparedCore, type LlamaUnitItems } from './llama-profile.js';
 import { GpuStderrClassifier, type GpuIncidentCause, type LlamaFailureKind, type LlamaSetupCause } from './gpu-incidents.js';
 import { bindingAdmitted } from './binding-admissions.js';
-import { isLlamaLaunchSelection, type LlamaLaunchSelection } from './llama-selection.js';
+import { isLlamaLaunchSelection, llamaBindingFor, type LlamaLaunchSelection } from './llama-selection.js';
 import { LINUX_SERVER_GUARDED_SCHEMA, LINUX_SERVER_RELEASE_SCHEMA, parseServerGo, serverGoMatches,
   type LinuxServerGuardedFrame, type LinuxServerGoFrame } from './protocol.js';
 import type { InterpreterProof } from './launch.js';
 import { llamaEnvironment } from './llama-environment.js';
-import { cudaListedDevices } from '../gpu-device-list.js';
+import { cudaListedDevices, vulkanListedDevices } from '../gpu-device-list.js';
 import { gpuMachineId } from '../gpu-identity.js';
 import { gpuTimingBuild, gpuTimingFile, readGpuTimingRecord, timingMatches, makeGpuTimingRecord,
   runTimedSentinels, writeGpuTimingRecord, type GpuTimingKey } from '../gpu-timing.js';
@@ -58,7 +58,7 @@ export function llamaServerArguments(model: string, alias: string, port: number,
   if (selection && (!isLlamaLaunchSelection(selection) || selection.modelManifest !== p.modelArtifactManifest
     || selection.provider !== p.executionProvider)) throw new RangeError('CP122_LLAMA_SELECTION_PROFILE');
   return ['--model', model, '--alias', alias, '--host', '127.0.0.1', '--port', String(port), '--embeddings',
-    '--pooling', 'last', '--embd-normalize', '2', '--device', `CUDA${selection?.deviceIndex ?? 0}`, '--gpu-layers', '999', '--fit', 'off',
+    '--pooling', 'last', '--embd-normalize', '2', '--device', `${p.backend === 'vulkan' ? 'Vulkan' : 'CUDA'}${selection?.deviceIndex ?? 0}`, '--gpu-layers', '999', '--fit', 'off',
     '--parallel', String(p.unitItems), '--ctx-size', String(p.unitItems * p.slotContext),
     '--batch-size', String(p.batchSize), '--ubatch-size', String(p.microBatchSize), '--no-webui', '--no-slots',
     '--threads', '4', '--threads-http', '2', '--log-verbosity', '4', '--split-mode', 'none'];
@@ -75,7 +75,8 @@ export function cuda0TotalMiB(text: string): number | null {
 }
 function selectedMemoryMiB(text: string, selection?: LlamaLaunchSelection): { total: number; free: number } | null {
   if (!selection) return cuda0MemoryMiB(text);
-  const match = new RegExp(`(?:\\bcommon_params?(?:_print_info)?:|^)[ \\t]*(?:-[ \\t]*)?CUDA${selection.deviceIndex}[ \\t]*:[ \\t]*([^\\r\\n]*?)\\((\\d+) MiB,[ \\t]*(\\d+) MiB free\\)`, 'm').exec(text);
+  const backend = selection.provider === 'llamacpp-vulkan' ? 'Vulkan' : 'CUDA';
+  const match = new RegExp(`(?:\\bcommon_params?(?:_print_info)?:|^)[ \\t]*(?:-[ \\t]*)?${backend}${selection.deviceIndex}[ \\t]*:[ \\t]*([^\\r\\n]*?)\\((\\d+) MiB,[ \\t]*(\\d+) MiB free\\)`, 'm').exec(text);
   if (!match || (selection.deviceName && match[1]!.trim() !== selection.deviceName)) return null;
   const total = Number(match[2]), free = Number(match[3]);
   return Number.isSafeInteger(total) && total > 0 && Number.isSafeInteger(free) && free >= 0 && free <= total ? { total, free } : null;
@@ -158,8 +159,12 @@ export class ServerOutput {
           this.freeMemoryCheck = 'passed';
         }
       }
-      const selected = new RegExp(`using device CUDA${this.selection?.deviceIndex ?? 0}\\b(?: \\(([^\\r\\n]*)\\))?`).exec(text);
-      if (selected && (!this.logSelection?.deviceName || selected[1] === this.logSelection.deviceName)) this.selectedCuda0 = true;
+      const backend = this.selection?.provider === 'llamacpp-vulkan' ? 'Vulkan' : 'CUDA';
+      const devicePrefix = `using device ${backend}${this.selection?.deviceIndex ?? 0}`;
+      const selected = new RegExp(`${devicePrefix}\\b`).exec(text);
+      // The next parenthesis is a PCI/unknown id, not part of the GPU name. A recorded name can itself contain (TM).
+      const namedPrefix = `${devicePrefix} (${this.logSelection?.deviceName})`, at = text.indexOf(namedPrefix);
+      if (selected && (!this.logSelection?.deviceName || at >= 0 && /^(?:\s|$)/.test(text.slice(at + namedPrefix.length)))) this.selectedCuda0 = true;
       for (const m of text.matchAll(/offloaded\s+(\d+)\/(\d+)\s+layers to GPU/g)) {
         if (Number(m[1]) !== Number(m[2]) || Number(m[1]) === 0) throw new LlamaFailure('model_setup_refused', 'offload');
         this.fullOffload = true;
@@ -174,6 +179,8 @@ export class ServerOutput {
     if (this.freeMemoryCheck === 'pending') this.freeMemoryCheck = 'skipped';
     this.startup = false; this.carry = '';
   }
+  /** selectedCuda0 is retained as the incumbent parser-fixture alias. */
+  get selectedDevice(): boolean { return this.selectedCuda0; }
 }
 
 /** Worker-supplied, after exact Linux release. Only model-owning launches call
@@ -270,7 +277,7 @@ export async function checkLlamaSystemConfig(path = '/etc/llama.cpp/config.ini')
 export function requireLlamaBinding(profile: LlamaComparedCore): void {
   // The wire label intentionally stays Windows-compatible; it is NOT admission.
   const model = llamaModel(profile.modelArtifactManifest);
-  const binding = profile.os === 'linux' ? 'llamacpp-cuda-linux/q8_0' : 'llamacpp-cuda/q8_0';
+  const binding = llamaBindingFor(profile.os === 'linux' ? 'linux' : 'win32', profile.executionProvider);
   if (!model || !llamaModelEnabled(model) || !bindingAdmitted(binding, model.label)) {
     throw new LlamaFailure('model_setup_refused', 'binding_not_admitted');
   }
@@ -337,14 +344,17 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
   if (!isLlamaComparedCore(options.profile) || (options.selection && (!isLlamaLaunchSelection(options.selection)
     || options.selection.modelManifest !== options.profile.modelArtifactManifest
     || options.selection.provider !== options.profile.executionProvider))) throw new LlamaFailure('model_setup_refused', 'settings');
+  if (options.profile.executionProvider === 'llamacpp-vulkan' && !options.selection) throw new LlamaFailure('model_setup_refused', 'settings');
   requireLlamaBinding(options.profile);
   const modelInfo = llamaModel(options.profile.modelArtifactManifest)!;
+  const provider = options.profile.executionProvider;
   if (linux) await checkLlamaSystemConfig(options.systemConfigPath);
-  const verified = await verifyModelArtifacts(options.modelsRoot, { receiptPath: options.receiptPath,
-    artifacts: llamaModelBundleArtifacts(modelInfo.artifact.sha256) });
+  const verified = await verifyModelArtifacts(options.modelsRoot, {
+    receiptPath: options.receiptPath ?? modelArtifactReceiptPath(options.modelsRoot, modelInfo.artifact.sha256, provider),
+    artifacts: llamaModelBundleArtifacts(modelInfo.artifact.sha256, process.platform, provider) });
   if (!verified.ok) throw new LlamaFailure('model_setup_refused', 'artifact');
-  const profile = options.profile, cwd = linux ? options.scratchRoot : join(options.modelsRoot, llamaBuildFor().directory),
-    exe = llamaServerExecutable(options.modelsRoot);
+  const profile = options.profile, cwd = linux ? options.scratchRoot : join(options.modelsRoot, llamaBuildFor(process.platform, provider).directory),
+    exe = llamaServerExecutable(options.modelsRoot, process.platform, provider);
   const model = join(options.modelsRoot, modelInfo.artifact.path);
   const configRoot = await mkdtemp(join(options.scratchRoot, 'llama-config-'));
   await mkdir(join(configRoot, 'llama.cpp'));
@@ -429,7 +439,7 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
         if (output.portCollision) continue;
         throw new LlamaFailure('gpu_incident', output.classifier.snapshot().cause);
       }
-      if (!output.fullOffload || !output.selectedCuda0) throw new LlamaFailure('model_setup_refused', 'offload');
+      if (!output.fullOffload || !output.selectedDevice) throw new LlamaFailure('model_setup_refused', 'offload');
       const authDeadline = Date.now() + 5000;
       if ((await request('/v1/models', undefined, authDeadline, '')).status !== 401
         || (await request('/v1/models', undefined, authDeadline, 'wrong')).status !== 401) throw new LlamaFailure('model_setup_refused', 'settings');
@@ -439,12 +449,14 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
       const props = await request('/props', undefined, Date.now() + 5000);
       if (props.status !== 200 || !llamaPropsMatch(props.value, model, profile)) throw new LlamaFailure('model_setup_refused', 'settings');
       // Timing is optional setup evidence, never an ambient-root write or a new inference call.
-      const device = options.gpuTimingRoot ? cudaListedDevices(deviceListing)?.find(d => d.index === (options.selection?.deviceIndex ?? 0)) : null;
-      const machineId = options.gpuTimingRoot ? gpuMachineId() : null, build = gpuTimingBuild(process.platform);
+      const backend = provider === 'llamacpp-vulkan' ? 'Vulkan' : 'CUDA';
+      const device = options.gpuTimingRoot ? (backend === 'Vulkan' ? vulkanListedDevices(deviceListing, false) : cudaListedDevices(deviceListing))
+        ?.find(d => d.index === (options.selection?.deviceIndex ?? 0)) : null;
+      const machineId = options.gpuTimingRoot ? gpuMachineId() : null, build = gpuTimingBuild(process.platform, backend);
       const timingKey: GpuTimingKey | null = options.gpuTimingRoot && profile.unitItems === 1 && device?.name && machineId && build
-        ? { backend: 'CUDA', binding: linux ? 'llamacpp-cuda-linux/q8_0' : 'llamacpp-cuda/q8_0',
+        ? { backend, binding: llamaBindingFor(process.platform, provider),
           modelManifest: modelInfo.artifact.sha256, deviceName: device.name, totalMiB, machineId, build } : null;
-      const previousTiming = timingKey ? readGpuTimingRecord(join(options.gpuTimingRoot!, gpuTimingFile('CUDA', modelInfo.artifact.sha256))) : null;
+      const previousTiming = timingKey ? readGpuTimingRecord(join(options.gpuTimingRoot!, gpuTimingFile(backend, modelInfo.artifact.sha256))) : null;
       const captureTiming = !!timingKey && (!previousTiming || !timingMatches(previousTiming, timingKey));
       const checks = await runTimedSentinels(sentinels, sentinel => inference(sentinel.kind, [sentinel.text], 60_000), (result, sentinel) => {
         const similarity = result === 'input_refused' ? -1 : cosine(result[0]!, sentinel.vector);

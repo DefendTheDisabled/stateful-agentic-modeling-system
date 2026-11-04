@@ -71,7 +71,7 @@ import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { appendGpuIncident, makeGpuIncident, type GpuIncidentExit, type GpuIncidentStep } from './gpu-incidents.js';
 import { spaceModelFiles, writeSpaceRefusal, type SpaceRefusal } from './space-refusal.js';
-import { LLAMA_SELECTION_FLAGS, parseLlamaSelection, llamaSelectionArguments, type LlamaLaunchSelection } from './llama-selection.js';
+import { LLAMA_SELECTION_FLAGS, parseLlamaSelection, llamaSelectionArguments, isLlamaProvider, type LlamaLaunchSelection } from './llama-selection.js';
 
 import type { BrokerChannelAdapter, BrokerRestrictedEndpoint } from './adapter.js';
 import {
@@ -2169,10 +2169,10 @@ export function parseSupervisorArguments(argv: readonly string[]): SupervisorArg
   const provider = parseExecutionProvider(out.executionProvider!);
   if (provider === null) return { ok: false, reason: '--execution-provider is not a tabled provider' };
   const llamaSelection = parseLlamaSelection(seen, provider);
-  if (llamaSelection === null) return { ok: false, reason: 'invalid engine selection' };
+  if (llamaSelection === null || provider === 'llamacpp-vulkan' && !llamaSelection) return { ok: false, reason: 'invalid engine selection' };
   const unit = seen.get('--llama-unit-items'), artifactReceiptPath = seen.get('--artifacts-receipt');
   const gpuTimingRoot = seen.get('--gpu-timing-root');
-  if ((unit !== undefined || artifactReceiptPath !== undefined || gpuTimingRoot !== undefined) && provider !== 'llamacpp-cuda') return { ok: false, reason: 'engine-only arguments' };
+  if ((unit !== undefined || artifactReceiptPath !== undefined || gpuTimingRoot !== undefined) && !isLlamaProvider(provider)) return { ok: false, reason: 'engine-only arguments' };
   if (unit !== undefined && !['1', '2', '4', '8'].includes(unit)) return { ok: false, reason: '--llama-unit-items is not admitted' };
   if (artifactReceiptPath !== undefined && (!isAbsolute(artifactReceiptPath) || artifactReceiptPath.includes('\0'))) return { ok: false, reason: '--artifacts-receipt requires an absolute path' };
   if (gpuTimingRoot !== undefined && (!isAbsolute(gpuTimingRoot) || gpuTimingRoot.includes('\0'))) return { ok: false, reason: '--gpu-timing-root requires an absolute path' };
@@ -2918,7 +2918,7 @@ export async function runSupervisor(
       setupRefused: (refusal) => {
         setupRefusalRecorded = true;
         writeSpaceRefusal(args.runtimeDirectory, refusal, nowMs(), spaceModelFiles(args.cacheRoot, args.artifactReceiptPath,
-          process.platform, args.llamaSelection?.modelManifest));
+          process.platform, args.llamaSelection?.modelManifest, args.executionProvider === 'llamacpp-vulkan' ? 'llamacpp-vulkan' : 'llamacpp-cuda'));
       },
     },
   );
