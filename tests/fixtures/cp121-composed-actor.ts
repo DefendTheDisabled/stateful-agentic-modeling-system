@@ -65,12 +65,14 @@ if (mode.startsWith('native-')) {
   assert.equal(code, 0, err + out); process.stdout.write(out); process.exit(0);
 }
 installComposedSource(modelsRoot);
-const { composeSpaceBroker } = await import('../../src/embedding/broker/space-broker.js');
+const { composeSpaceBroker, spaceBrokerPrecondition } = await import('../../src/embedding/broker/space-broker.js');
 const { QWEN3_8B_SPACE } = await import('../../src/embedding/vector-space.js');
 const { LinuxCustody, LinuxChannel } = await import('../../src/embedding/broker/adapter-linux.js');
 const { LinuxProcessReference } = await import('../../src/embedding/broker/linux-ownership.js');
 const { readSpaceRefusal } = await import('../../src/embedding/broker/space-refusal.js');
 const { embedDocumentAttributed, embedDocumentBatchAttributed } = await import('../../src/write/embedding.js');
+if (mode === 'unadmitted') assert.equal(spaceBrokerPrecondition(QWEN3_8B_SPACE, { embeddingMode: 'gpu', modelsRoot }),
+  'binding_not_admitted', 'CP122 early admission refusal; transport fixture separately tests the native guard');
 const made = composeSpaceBroker(QWEN3_8B_SPACE, { embeddingMode: 'gpu', modelsRoot, runtimeRoot: join(root, 'R'),
   establishmentPatienceMs: 8000, idleShutdownMs: 15000,
   supervisorEntry: join(import.meta.dir, 'embedding-broker/cp121-composed-supervisor.ts'),

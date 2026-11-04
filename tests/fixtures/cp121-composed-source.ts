@@ -12,13 +12,13 @@ export function installComposedSource(modelsRoot: string): void {
   const replace = (source: string, anchor: string, value: string) => { assert.equal(source.split(anchor).length, 2, 'fixture source anchor');
     return source.replace(anchor, value); };
   plugin({ name: 'cp121-a3-model-free-source', setup(build) {
-    build.onLoad({ filter: /[/\\](?:(?:model-artifacts|binding-admissions|llama-native|worker-llama|worker-host|election|supervisor-main|vector-space)\.ts|llama-sentinels-data\.json)$/ }, async args => {
+    build.onLoad({ filter: /[/\\](?:(?:model-artifact-data|binding-admissions|llama-native|worker-llama|worker-host|election|supervisor-main|vector-space|space-broker)\.ts|llama-sentinels-data\.json)$/ }, async args => {
       let source = (await Bun.file(args.path).text()).replaceAll('\r\n', '\n');
       if (args.path.endsWith('llama-sentinels-data.json')) {
         const data = JSON.parse(source); data.modelSha256 = fixture.gguf.sha256;
         return { contents: `export default ${JSON.stringify(data)};`, loader: 'js' };
       }
-      if (args.path.endsWith('model-artifacts.ts')) {
+      if (args.path.endsWith('model-artifact-data.ts')) {
         const match = /export const QWEN3_8B_GGUF: ModelArtifact = Object\.freeze\(\{[\s\S]*?\n\}\);/.exec(source); assert(match);
         source = replace(source, match[0], `export const QWEN3_8B_GGUF: ModelArtifact = Object.freeze(${JSON.stringify(fixture.gguf)});`);
         source = replace(source, 'return platform === \'linux\' ? LLAMA_CPP_FILES_LINUX : LLAMA_CPP_FILES.filter',
@@ -28,6 +28,10 @@ export function installComposedSource(modelsRoot: string): void {
         source = withoutCp121LinuxAdmission(source);
       } else if (args.path.endsWith('vector-space.ts') && !fixture.admission) {
         source = withoutCp121LinuxVectorBinding(source);
+      } else if (args.path.endsWith('space-broker.ts') && !fixture.admission) {
+        // CP122 refuses at composition as well as native start. The actor asserts that real precondition first;
+        // this source-only transport arm must still reach the independent worker guard and host-gate mutant.
+        source = replace(source, 'const refused = spaceBrokerPrecondition(space, options);', 'const refused = null;');
       } else if (args.path.endsWith('llama-native.ts') && fixture.systemConfigPath) {
         source = replace(source, "path = '/etc/llama.cpp/config.ini'", `path = ${JSON.stringify(fixture.systemConfigPath)}`);
       } else if (args.path.endsWith('worker-llama.ts')) {

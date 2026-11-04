@@ -1,4 +1,5 @@
-/** T6: actual worker-host launch and READY path, with fake process/custody handles only. */
+/** T6 Windows route: actual worker-host launch and READY, fake Windows custody handles only.
+ * Linux guarded/shim launch is exercised by the CP121 composed tests, not this Windows custody fixture. */
 import { expect, test } from 'bun:test';
 import { join } from 'node:path';
 import { writeFileSync, mkdirSync } from 'node:fs';
@@ -74,4 +75,4 @@ async function readyCase(which: 'same' | 'manifest' | 'backend' | 'provider', pr
   } finally { child.kill(); await host.stop(); }
 }
 for (const provider of ['llamacpp-cuda', 'llamacpp-vulkan'] as const) for (const which of ['same', 'manifest', 'backend', 'provider'] as const)
-  test.skipIf(process.platform !== 'win32' && (provider === 'llamacpp-vulkan' || which === 'provider'))(`T6 actual fake-host READY: ${provider} ${which}`, () => readyCase(which, provider));
+  test.skipIf(process.platform !== 'win32')(`T6 actual Windows fake-host READY: ${provider} ${which}`, () => readyCase(which, provider));
