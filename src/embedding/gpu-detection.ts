@@ -9,12 +9,12 @@ import { cudaListedDevices, vulkanListedDevices } from './gpu-device-list.js';
 import { requiredLlamaTotalMiB } from './broker/llama-capacity.js';
 import { LLAMA_MODELS, llamaModelEnabled } from './llama-models.js';
 import { publishGpuRecord } from './gpu-record-files.js';
-import { claimGpuProbe } from './gpu-detection-claim.js';
+import { claimGpuProbe, type GpuProbeClaim } from './gpu-detection-claim.js';
 import { runOwnedProbe, type OwnedProbeOptions, type OwnedProbeResult } from './broker/owned-probe.js';
 import { GPU_DETECTION_SCHEMA, GPU_DETECTION_RECORD_FILE, GPU_DETECTION_CHECK_FILE, GPU_DETECTION_VULKAN_RECORD_FILE,
   GPU_DETECTION_VULKAN_CHECK_FILE, cuda0Device,
   encodeGpuDetectionLastCheck, encodeGpuDetectionRecord, readDefaultSelectionFacts,
-  readGpuDetectionRecord, readGpuDetectionLastCheck,
+  readGpuDetectionRecord,
   type DefaultSelectionFacts, type GpuCheckCause, type GpuDetectionLastCheck, type GpuDetectionRecord } from './default-selection.js';
 import type { GpuBackend } from './gpu-timing.js';
 export { readLinuxBootId, readLinuxMachineId } from './default-selection.js';
@@ -72,12 +72,14 @@ async function measureGpu(backend: GpuBackend, options: GpuDetectionOptions): Pr
   }
   const input = backend === 'Vulkan' ? facts.vulkanRecord : facts.record;
   const previous = input?.state === 'ok' ? input.value : null;
-  if (!options.force && facts.bootId && previous?.measuredBootId === facts.bootId && (backend === 'Vulkan' || cuda0Device(previous))) return null;
+  const hasDevice = (record: GpuDetectionRecord) => backend === 'Vulkan' ? record.devices.length > 0 : !!cuda0Device(record);
+  if (!options.force && facts.bootId && previous?.measuredBootId === facts.bootId && hasDevice(previous)) return null;
   const result = (outcome: GpuDetectionLastCheck['outcome'], cause?: GpuCheckCause): GpuDetectionLastCheck =>
     ({ bootId: facts.bootId, atMs: Date.now(), outcome, ...(cause ? { cause } : {}) });
   let check: GpuDetectionLastCheck = result('failed', 'probe_failed');
   let configRoot: string | undefined;
   let skipped = false;
+  let claim: GpuProbeClaim | null = null, measuredDevice = false;
   try {
     if (!facts.machineId || !facts.bootId) { check = result('failed', 'identity_unavailable'); return check; }
     const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
@@ -100,13 +102,15 @@ async function measureGpu(backend: GpuBackend, options: GpuDetectionOptions): Pr
       catch (error) { configAbsent = (error as NodeJS.ErrnoException).code === 'ENOENT'; }
       if (!configAbsent) { check = result('failed', 'system_config'); return check; }
     }
-    const files = gpuDetectionFiles(backend);
-    const completed = (atMs: number) => {
-      const record = readGpuDetectionRecord(join(root, files.record), facts.machineId), last = readGpuDetectionLastCheck(join(root, files.check));
-      return record.state === 'ok' && record.value.measuredBootId === facts.bootId && record.value.measuredAtMs >= atMs
-        || last?.bootId === facts.bootId && last.atMs >= atMs;
-    };
-    if (!await claimGpuProbe(root, backend, facts.bootId, facts.machineId, completed, options.force)) { skipped = true; return null; }
+    // CP121 Linux permits concurrent measurements and immediate retries, including after a killed process: no claim there.
+    if (platform === 'win32') {
+      const completed = (atMs: number) => {
+        const record = readGpuDetectionRecord(join(root, gpuDetectionFiles(backend).record), facts.machineId);
+        return record.state === 'ok' && record.value.measuredBootId === facts.bootId && record.value.measuredAtMs >= atMs && hasDevice(record.value);
+      };
+      claim = await claimGpuProbe(root, backend, facts.bootId, facts.machineId, completed, options.force);
+      if (!claim) { skipped = true; return null; }
+    }
     await mkdir(root, { recursive: true, mode: 0o700 });
     configRoot = await mkdtemp(join(root, 'llama-config-detect-'));
     await mkdir(join(configRoot, 'llama.cpp'));
@@ -134,6 +138,7 @@ async function measureGpu(backend: GpuBackend, options: GpuDetectionOptions): Pr
         machineId: facts.machineId, measuredAtMs: Date.now(), measuredBootId: facts.bootId,
         measuredBuild: `${build.tag}-${build.commit}`, devices: backend === 'Vulkan' ? devices! : [device!] });
       check = result('measured');
+      measuredDevice = backend === 'Vulkan' ? devices!.length > 0 : !!device;
     } catch { check = result('failed', 'record_unwritable'); }
     return check;
   } catch {
@@ -143,6 +148,8 @@ async function measureGpu(backend: GpuBackend, options: GpuDetectionOptions): Pr
     if (configRoot) await rm(configRoot, { recursive: true, force: true }).catch(() => {});
     // Failures write only this file. A failed contender can never erase a successful measurement.
     if (!skipped) await publishGpuRecord(join(root, gpuDetectionFiles(backend).check), encodeGpuDetectionLastCheck(check)).catch(() => {});
+    // Known failures/no device do not consume the Windows boot. A crash before this update recovers within the claim grace.
+    if (claim && (check.outcome !== 'measured' || !measuredDevice)) await claim.failed().catch(() => {});
   }
 }
 export function measureCudaGpu(options: GpuDetectionOptions = {}): Promise<GpuDetectionLastCheck | null> { return measureGpu('CUDA', options); }

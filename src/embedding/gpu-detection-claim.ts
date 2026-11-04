@@ -2,29 +2,36 @@
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { GpuBackend } from './gpu-timing.js';
+import { publishGpuRecord } from './gpu-record-files.js';
 // A probe is bounded at 10 s. Two minutes leaves 12x scheduling/publication margin, but recovers a crashed claimant.
 export const GPU_PROBE_CLAIM_STALE_MS = 120_000;
 export function gpuProbeClaimPath(root: string, backend: GpuBackend, bootId: string, machineId: string, generation = 0): string {
   if (!/^[0-9a-f-]{36}$/.test(bootId) || !/^[0-9a-f]{32}$/.test(machineId)) throw new Error('GPU_PROBE_CLAIM_IDENTITY');
   return join(root, `gpu-probe-${backend}-${machineId}-${bootId}-${generation}.claim.json`);
 }
+export interface GpuProbeClaim { failed(): Promise<void> }
 export async function claimGpuProbe(root: string, backend: GpuBackend, bootId: string, machineId: string,
-  completed: (claimedAtMs: number) => boolean, force = false, nowMs = Date.now()): Promise<boolean> {
+  completed: (claimedAtMs: number) => boolean, force = false, nowMs = Date.now()): Promise<GpuProbeClaim | null> {
   await mkdir(root, { recursive: true, mode: 0o700 });
   for (let generation = 0; ; generation++) {
     const path = gpuProbeClaimPath(root, backend, bootId, machineId, generation);
     const info = await stat(path).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
     if (!info) {
-      try { await writeFile(path, JSON.stringify({ bootId, machineId, atMs: nowMs, pid: process.pid }) + '\n', { flag: 'wx', mode: 0o600 }); return true; }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false; throw error; }
+      const owner = { bootId, machineId, atMs: nowMs, pid: process.pid };
+      try {
+        await writeFile(path, JSON.stringify(owner) + '\n', { flag: 'wx', mode: 0o600 });
+        // Only this wx winner updates this generation. Keep it in place so a late owner cannot reopen an older slot.
+        return { failed: () => publishGpuRecord(path, JSON.stringify({ ...owner, failed: true }) + '\n') };
+      } catch (error) { if ((error as NodeJS.ErrnoException).code === 'EEXIST') return null; throw error; }
     }
-    let atMs = info.mtimeMs;
+    let atMs = info.mtimeMs, failed = false;
     try { const claim = JSON.parse(await readFile(path, 'utf8'));
       if (claim.bootId !== bootId || claim.machineId !== machineId) continue;
       if (Number.isSafeInteger(claim.atMs) && claim.atMs >= 0) atMs = claim.atMs;
+      failed = claim.failed === true;
     } catch { /* A winning writer can still be filling its wx file; mtime gives that writer the same grace. */ }
     const finished = completed(atMs);
-    if (finished ? !force : nowMs >= atMs && nowMs - atMs < GPU_PROBE_CLAIM_STALE_MS) return false;
-    // Completed explicit setup, or a crashed/timed-out owner: contend for ONE immutable successor, never unlink its claim.
+    if (finished ? !force : !failed && nowMs >= atMs && nowMs - atMs < GPU_PROBE_CLAIM_STALE_MS) return null;
+    // Known failure retries immediately; an unobserved crash retains the grace. Both contend for ONE successor.
   }
 }

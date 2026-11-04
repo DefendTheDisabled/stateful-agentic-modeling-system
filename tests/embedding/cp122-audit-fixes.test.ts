@@ -1,7 +1,7 @@
 /** Unit 5: model-free audit controls. Fake tiny files/probes, never a model/native process. */
 import { expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { prepareModelArtifacts, verifyModelArtifactSubset, modelArtifactReceiptPath, QWEN3_06B_GGUF, QWEN3_8B_GGUF } from '../../src/core/model-artifacts.js';
 import { measureCudaGpu, measureVulkanGpu, verifyGpuDetectionArtifacts } from '../../src/embedding/gpu-detection.js';
@@ -71,8 +71,8 @@ test('S2 real captured CUDA lines, PCI suffix and prefix-name control traverse S
   const prefix = new ServerOutput(1, 'win32', selection.modelManifest, { ...selection, deviceName: 'NVIDIA GeForce RTX 5060' }); prefix.feed(raw);
   expect(prefix.selectedDevice).toBe(false); expect(prefix.totalMiB).toBeNull();
 });
-test('C1 concurrent starters probe exactly once, mechanically on Windows and Linux', async () => {
-  for (const platform of ['win32', 'linux'] as const) {
+test('C1 Windows concurrent starters probe exactly once', async () => {
+  for (const platform of ['win32'] as const) {
     const r = rig(); let probes = 0, release!: () => void;
     const options = { ...r.options, platform, systemConfigPath: join(r.root, 'absent-config'), probe: async () => { probes++; await new Promise<void>(r => { release = r; }); return listed(); } };
     const a = measureCudaGpu(options), b = measureCudaGpu(options);
@@ -82,11 +82,49 @@ test('C1 concurrent starters probe exactly once, mechanically on Windows and Lin
     expect(await measureCudaGpu({ ...options, probe: async () => { throw new Error('completed boot must skip'); } })).toBeNull();
   }
 });
+test('C1 Windows terminal failures and no-device results retry this boot without force', async () => {
+  for (const backend of ['CUDA', 'Vulkan'] as const) for (const failure of ['exit', 'no-device', 'timeout', 'abort', 'killed', 'signal'] as const) {
+    const r = rig(), measure = backend === 'CUDA' ? measureCudaGpu : measureVulkanGpu, abort = new AbortController();
+    const result = await measure({ ...r.options, signal: abort.signal, probe: async () => {
+      if (failure === 'killed') throw new Error('owned probe exited before a result');
+      if (failure === 'signal') abort.abort();
+      return failure === 'no-device' ? listed(backend === 'CUDA' ? 'Available devices:\n' : 'ggml_vulkan: No devices found.\nAvailable devices:\n')
+        : listed(failure === 'signal' ? backend === 'CUDA' ? undefined : vulkan : '',
+          { exitCode: failure === 'exit' ? 1 : 0, timedOut: failure === 'timeout', aborted: failure === 'abort' });
+    } });
+    expect(result?.outcome).toBe(failure === 'no-device' ? backend === 'CUDA' ? 'no_cuda0' : 'measured'
+      : failure === 'timeout' ? 'timeout' : failure === 'abort' || failure === 'signal' ? 'aborted' : 'failed');
+    const key = backend === 'CUDA' ? 'record' : 'vulkanRecord', file = backend === 'CUDA' ? GPU_DETECTION_RECORD_FILE : GPU_DETECTION_VULKAN_RECORD_FILE;
+    const facts = { ...r.facts, [key]: readGpuDetectionRecord(join(r.runtimeRoot, file), MACHINE) };
+    let probes = 0;
+    expect(await measure({ ...r.options, facts, probe: async () => { probes++; return listed(backend === 'CUDA' ? undefined : vulkan); } }))
+      .toMatchObject({ outcome: 'measured' });
+    expect(probes).toBe(1);
+  }
+});
+test('Linux measurements have no claim: concurrent success and failure retry preserve the CP121 contract', async () => {
+  const r = rig(); let probes = 0, release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const options = { ...r.options, platform: 'linux' as const, systemConfigPath: join(r.root, 'absent-config'),
+    probe: async () => { probes++; await gate; return listed(); } };
+  const pending = [measureCudaGpu(options), measureCudaGpu(options)];
+  try { for (let i = 0; probes < 2 && i < 1000; i++) await Bun.sleep(1); expect(probes).toBe(2); }
+  finally { release(); await Promise.all(pending); }
+  expect(readdirSync(r.runtimeRoot).some(name => name.includes('.claim.'))).toBe(false);
+  expect(await measureCudaGpu({ ...options, probe: async () => listed('', { exitCode: 1 }) })).toMatchObject({ outcome: 'failed' });
+  expect(await measureCudaGpu({ ...options, probe: async () => listed() })).toMatchObject({ outcome: 'measured' });
+});
 test('C1 crashed claimant: two-minute grace, one exclusive retry, and a new boot is never blocked', async () => {
   const r = rig(), claim = (boot: string, now: number) => claimGpuProbe(r.runtimeRoot, 'CUDA', boot, MACHINE, () => false, false, now);
-  expect(await claim(BOOT, 1000)).toBe(true); expect(await claim(BOOT, 1000 + GPU_PROBE_CLAIM_STALE_MS - 1)).toBe(false);
+  expect(await claim(BOOT, 1000)).not.toBeNull(); expect(await claim(BOOT, 1000 + GPU_PROBE_CLAIM_STALE_MS - 1)).toBeNull();
   expect((await Promise.all([claim(BOOT, 121000), claim(BOOT, 121000)])).filter(Boolean)).toHaveLength(1);
-  expect(await claim(NEXT, 121001)).toBe(true);
+  expect(await claim(NEXT, 121001)).not.toBeNull();
+  const retry = await claim(NEXT, 121001 + GPU_PROBE_CLAIM_STALE_MS); expect(retry).not.toBeNull();
+  await retry!.failed();
+  // A terminal failure belongs to its generation, not a millisecond shared with an already-running successor.
+  const sameTick = 121001 + GPU_PROBE_CLAIM_STALE_MS;
+  expect((await Promise.all([claim(NEXT, sameTick), claim(NEXT, sameTick)])).filter(Boolean)).toHaveLength(1);
+  expect(await claim(NEXT, sameTick)).toBeNull();
 });
 test('C2 Vulkan skips this boot CUDA0 from either the captured or fresh record; a failed new-boot CUDA check still allows it', async () => {
   for (const freshOnly of [false, true]) {
