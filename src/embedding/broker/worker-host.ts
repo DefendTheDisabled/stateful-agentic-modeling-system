@@ -420,6 +420,10 @@ export interface WorkerHostConfig {
    * it is asserted by nothing.
    */
   readonly nestingFailureKillGraceMs?: number;
+  /** CP-stm-108 follow-up: delay from READY to the one Windows server working-set trim. The trim is a synchronous kernel
+   * call that walks the working set (71 ms for the 0.6B; about 0.5 s inferred for the 8B), so it waits until the request
+   * that caused the start has been served. Tests set 0. */
+  readonly serverTrimDelayMs?: number;
 }
 
 /**
@@ -1547,13 +1551,7 @@ export class BrokerWorkerHost implements WorkerHost {
       this.emit('worker_ready', `generation=${generation.id}`);
       this.readyResolve?.();
       this.readyResolve = null; this.readyReject = null;
-      // CP-stm-108 follow-up: Windows keeps the whole mapped model in the server's working set after upload; trim it once,
-      // after the start's self-checks. Best effort: a failure is logged and never refuses, kills or changes the worker.
-      if (this.deps.custody.platform !== 'linux' && 'trimServerWorkingSets' in generation.custody && generation.custody.trimServerWorkingSets) {
-        const id = generation.id;
-        void generation.custody.trimServerWorkingSets().then(r => { if (r.failed) this.emit('worker_trim_failed', `generation=${id} trimmed=${r.trimmed} failed=${r.failed}`); },
-          () => this.emit('worker_trim_failed', `generation=${id}`));
-      }
+      this.scheduleServerTrim(generation);
       return;
     }
 
@@ -1863,6 +1861,28 @@ export class BrokerWorkerHost implements WorkerHost {
 
   private emit(event: WorkerHostDiagnostic, detail?: string): void {
     this.deps.diagnostic?.(event, detail);
+  }
+
+  /** Generations whose one trim is already scheduled; a repeated READY never trims again. */
+  private readonly trimScheduled = new WeakSet<Generation>();
+  /**
+   * CP-stm-108 follow-up. Windows cannot release the uploaded part of a mapped model (llama.cpp unmap_fragment is a no-op
+   * there), so the whole GGUF stays in the server's working set after the GPU upload. Trim it once per READY generation,
+   * a few seconds after READY and only while that generation is still the ready current one. Best effort: a failure is
+   * recorded and never refuses, kills or changes the worker. Linux custody has no trim (POSIX already unmaps).
+   */
+  private scheduleServerTrim(generation: Generation): void {
+    const custody = generation.custody;
+    if (this.deps.custody.platform === 'linux' || !('trimServerWorkingSets' in custody) || !custody.trimServerWorkingSets
+      || this.trimScheduled.has(generation)) return;
+    this.trimScheduled.add(generation);
+    const failed = (detail: string) => { try { this.emit('worker_trim_failed', detail); } catch { /* diagnostics never escape */ } };
+    const timer = setTimeout(() => {
+      if (this.stopped || generation.dead || generation.state !== 'ready' || this.generationState !== generation) return;
+      custody.trimServerWorkingSets!().then(r => { if (r.failed) failed(`generation=${generation.id} trimmed=${r.trimmed} failed=${r.failed}`); },
+        () => failed(`generation=${generation.id}`));
+    }, this.config.serverTrimDelayMs ?? 5_000);
+    timer.unref?.();
   }
 }
 

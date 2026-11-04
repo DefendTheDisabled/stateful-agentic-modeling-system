@@ -388,12 +388,18 @@ export function openProcessForJobAssignment(pid: number): { handle: Win32Handle;
  * as available memory; private pages stay committed and fault back on use. Commit is unchanged. Needs only
  * PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION; the handle is closed before return.
  */
-export function emptyProcessWorkingSet(pid: number): { ok: boolean; error: number } {
+export function emptyProcessWorkingSet(pid: number, job?: Win32Handle): { ok: boolean; error: number } {
   const h = S.OpenProcess((PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION) >>> 0, 0, pid >>> 0) as bigint;
   if (h === NULL_HANDLE) return { ok: false, error: lastError() };
-  const ok = S.K32EmptyWorkingSet(h) !== 0, error = ok ? 0 : lastError();
-  S.CloseHandle(h);
-  return { ok, error };
+  try {
+    // A pid read from the job's list could be reused before it is opened: trim only if THIS handle is in the job.
+    if (job !== undefined) {
+      const member = isProcessInJob(h, job);
+      if (!member.ok || member.inJob !== true) return { ok: false, error: member.ok ? 0 : member.error };
+    }
+    const ok = S.K32EmptyWorkingSet(h) !== 0;
+    return { ok, error: ok ? 0 : lastError() };
+  } finally { S.CloseHandle(h); }
 }
 
 export function terminateProcess(process_: Win32Handle, exitCode: number): boolean {

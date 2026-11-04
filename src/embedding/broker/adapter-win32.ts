@@ -812,7 +812,7 @@ export function createWindowsCustodyBackend(): CustodyBackend {
           let trimmed = 0, failed = 0;
           for (const pid of list.pids.slice(0, list.assigned)) {
             if (pid === workerPid) continue;
-            if (w32.emptyProcessWorkingSet(pid).ok) trimmed++; else failed++;
+            if (w32.emptyProcessWorkingSet(pid, st.innerJob).ok) trimmed++; else failed++;
           }
           return { trimmed, failed };
         },
