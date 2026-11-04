@@ -193,13 +193,15 @@ export interface LinuxLlamaLaunch {
   readonly serverGuarded: (frame: LinuxServerGuardedFrame) => Promise<LinuxServerGoFrame | null>;
 }
 interface NativeChild {
+  readonly pid?: number;
   readonly stdout: ReadableStream<Uint8Array>; readonly stderr: ReadableStream<Uint8Array>;
   readonly exitCode: number | null; readonly exited: Promise<number>;
   kill(): void;
 }
 /** The ONLY process-creation site in the llama worker closure. Its callers run after the release frame. */
 async function launchLlamaProcess(exe: string, args: readonly string[], cwd: string, env: Record<string, string>,
-  linux?: LinuxLlamaLaunch, probe = false): Promise<NativeChild> {
+  linux?: LinuxLlamaLaunch, probe = false, harness?: LlamaNativeHarness): Promise<NativeChild> {
+  harness?.signal.throwIfAborted();
   const onLinux = process.platform === 'linux';
   if (onLinux && !linux) throw new LlamaFailure('model_setup_refused', 'settings');
   const modules = onLinux ? { bootstrap: await import('./linux-bootstrap.js'), ownership: await import('./linux-ownership.js'),
@@ -214,6 +216,7 @@ async function launchLlamaProcess(exe: string, args: readonly string[], cwd: str
   const child = Bun.spawn(spec?.ok ? [spec.spec.interpreter, ...spec.spec.arguments] : [exe, ...args], {
     cwd: spec?.ok ? spec.spec.workingDirectory : cwd, env: spec?.ok ? spec.spec.environment : env,
     stdin: onLinux ? 'pipe' : 'ignore', stdout: 'pipe', stderr: 'pipe', windowsHide: true });
+  try { harness?.onProcess(child, [exe, ...args], probe ? 'probe' : 'server'); } catch { /* observation never changes native execution */ }
   if (!modules || !linux) return child;
   const { bootstrap, ownership } = modules;
   const input = child.stdin;
@@ -292,8 +295,8 @@ async function drain(stream: ReadableStream<Uint8Array>, onBytes: (bytes: Uint8A
 /** Same model-free probe used by start. Linux commits locally, never invoking
  * serverGuarded. This stays private; qualification uses a test-source loader. */
 async function probeLlamaProcess(exe: string, flag: '--help' | '--list-devices', cwd: string,
-  env: Record<string, string>, linux?: LinuxLlamaLaunch): Promise<string> {
-  const p = await launchLlamaProcess(exe, [flag], cwd, env, linux, true);
+  env: Record<string, string>, linux?: LinuxLlamaLaunch, harness?: LlamaNativeHarness): Promise<string> {
+  const p = await launchLlamaProcess(exe, [flag], cwd, env, linux, true, harness);
   let text = '', stderr = '', overflow = false;
   const consume = (bytes: Uint8Array, errorStream = false) => {
     if (text.length + stderr.length + bytes.byteLength > 1_048_576) { overflow = true; return; }
@@ -301,7 +304,7 @@ async function probeLlamaProcess(exe: string, flag: '--help' | '--list-devices',
     else text += Buffer.from(bytes).toString('utf8');
   };
   const reads = [drain(p.stdout, bytes => consume(bytes)), drain(p.stderr, bytes => consume(bytes, true))];
-  const timer = setTimeout(() => { try { p.kill(); } catch { /* owned process gone */ } }, 30_000);
+  const timer = setTimeout(() => { try { p.kill(); } catch { /* owned process gone */ } }, harness ? Math.min(30_000, harness.patienceMs) : 30_000);
   try {
     const code = await p.exited; await Promise.all(reads);
     if (process.platform === 'linux' && stderr) text += `\n${stderr}`;
@@ -324,10 +327,19 @@ async function freshPort(): Promise<number> {
   });
 }
 
+/** Direct-call QA seam only: production workers/CLI/config never construct or transport this object.
+ * The caller owns the deadline signal and every observed process handle. No validation or device gate is bypassed. */
+export interface LlamaNativeHarness {
+  readonly patienceMs: number; readonly signal: AbortSignal;
+  readonly onProcess: (child: NativeChild, argv: readonly string[], role: 'probe' | 'server') => void;
+  readonly observe: (event: { readonly stage: 'device' | 'sentinel' | 'ready'; readonly totalMiB?: number; readonly needMiB?: number;
+    readonly kind?: string; readonly chars?: number; readonly cosine?: number; readonly passed?: boolean;
+    readonly selectedDevice?: boolean; readonly fullOffload?: boolean; readonly freeMiB?: number | null; readonly freeMemoryCheck?: string }) => void;
+}
 /** scratchRoot: the worker's own safe working directory (R/<safe subdir>); the broker gives no ambient temp root. */
 export interface LlamaNativeOptions { readonly modelsRoot: string; readonly profile: LlamaComparedCore; readonly receiptPath?: string;
   readonly scratchRoot: string; readonly linux?: LinuxLlamaLaunch; readonly systemConfigPath?: string; readonly selection?: LlamaLaunchSelection;
-  readonly gpuTimingRoot?: string }
+  readonly gpuTimingRoot?: string; readonly harness?: LlamaNativeHarness }
 export interface LlamaNative {
   embed(kind: 'query' | 'document' | 'document_batch', texts: readonly string[], budgetMs: number): Promise<readonly Float32Array[] | 'input_refused'>;
   close(): Promise<void>;
@@ -339,6 +351,9 @@ export interface LlamaNative {
  * a closed HTTP connection is never treated as cancellation of GPU work.
  */
 export async function startLlamaNative(options: LlamaNativeOptions): Promise<LlamaNative> {
+  const harness = options.harness;
+  if (harness && (!Number.isSafeInteger(harness.patienceMs) || harness.patienceMs < 1 || harness.patienceMs > 2_147_483_647)) throw new RangeError('LLAMA_HARNESS_PATIENCE');
+  const observe = (event: Parameters<LlamaNativeHarness['observe']>[0]) => { try { harness?.observe(event); } catch { /* observation only */ } };
   if (!['win32', 'linux'].includes(process.platform) || process.arch !== 'x64') throw new LlamaFailure('model_setup_refused', 'platform');
   const linux = process.platform === 'linux';
   if (!isLlamaComparedCore(options.profile) || (options.selection && (!isLlamaLaunchSelection(options.selection)
@@ -367,13 +382,14 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
     await Promise.allSettled(drains);
     await rm(configRoot, { recursive: true, force: true });
   };
-  const probe = (flag: '--help' | '--list-devices') => probeLlamaProcess(exe, flag, cwd, env, options.linux);
+  const probe = (flag: '--help' | '--list-devices') => probeLlamaProcess(exe, flag, cwd, env, options.linux, harness);
   try {
     if (!hasLlamaFlags(await probe('--help'))) throw new LlamaFailure('model_setup_refused', 'missing_flag');
     const deviceListing = await probe('--list-devices');
     const totalMiB = requireLlamaDevice(deviceListing, options.selection);
     const needMiB = requiredLlamaTotalMiB(profile.unitItems, process.platform, modelInfo.artifact.sha256);
     if (totalMiB < needMiB) throw new LlamaFailure('insufficient_gpu_memory', 'none', { totalMiB, needMiB });
+    if (harness) observe({ stage: 'device', totalMiB, needMiB, passed: true });
     const sentinels = modelInfo.calibration!.sentinels;
     if (sentinels.length !== 8 || sentinels.filter(s => s.kind === 'query').length !== 4
       || sentinels.some(s => s.vector.length !== 1024)) throw new LlamaFailure('model_setup_refused', 'sentinel');
@@ -381,7 +397,7 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
     for (let attempt = 0; attempt < 5; attempt++) {
       output = new ServerOutput(profile.unitItems, process.platform, modelInfo.artifact.sha256, options.selection);
       const port = await freshPort(), alias = `sams-${randomBytes(16).toString('hex')}`;
-      child = await launchLlamaProcess(exe, llamaServerArguments(model, alias, port, profile, options.selection), cwd, env, options.linux);
+      child = await launchLlamaProcess(exe, llamaServerArguments(model, alias, port, profile, options.selection), cwd, env, options.linux, false, harness);
       let streamFailure: LlamaFailure | null = null;
       const consume = (bytes: Uint8Array) => {
         try { output.feed(bytes); }
@@ -393,10 +409,12 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
       drains = [drain(child.stdout, consume), drain(child.stderr, consume)];
       // Each request uses one wall-clock bound covering headers AND body. No error body is surfaced.
       const request = async (path: string, body: unknown, deadline: number, auth = key): Promise<{ status: number; value: unknown }> => {
+        harness?.signal.throwIfAborted();
         const remaining = Math.max(1, deadline - Date.now());
         const res = await fetch(`http://127.0.0.1:${port}${path}`, { method: body === undefined ? 'GET' : 'POST',
           headers: { 'Content-Type': 'application/json', ...(auth ? { Authorization: `Bearer ${auth}` } : {}) },
-          body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(remaining) });
+          body: body === undefined ? undefined : JSON.stringify(body), signal: harness
+            ? AbortSignal.any([AbortSignal.timeout(remaining), harness.signal]) : AbortSignal.timeout(remaining) });
         const reader = res.body?.getReader(), parts: Uint8Array[] = [];
         let size = 0;
         if (reader) {
@@ -414,7 +432,7 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
         return { status: res.status, value };
       };
       const inference = async (kind: 'query' | 'document' | 'document_batch', texts: readonly string[], budgetMs: number) => {
-        const deadline = Date.now() + Math.min(60_000, Math.max(1, budgetMs));
+        const deadline = Date.now() + Math.min(harness?.patienceMs ?? 60_000, Math.max(1, budgetMs));
         const wire = kind === 'query' ? texts.map(text => profile.queryPrefix + text) : texts;
         for (const text of wire) {
           const tokens = await request('/tokenize', { content: text, add_special: true }, deadline);
@@ -427,7 +445,7 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
         if (!vectors) throw new LlamaFailure('gpu_incident', output.classifier.snapshot().cause);
         return vectors;
       };
-      const startupEnd = Date.now() + 180_000;
+      const startupEnd = Date.now() + (harness?.patienceMs ?? 180_000);
       while (Date.now() < startupEnd && child.exitCode === null && !streamFailure) {
         try { if ((await request('/health', undefined, Math.min(startupEnd, Date.now() + 1000), '')).status === 200) break; }
         catch { /* health can start before the model; no inference was sent */ }
@@ -439,6 +457,9 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
         if (output.portCollision) continue;
         throw new LlamaFailure('gpu_incident', output.classifier.snapshot().cause);
       }
+      if (harness) observe({ stage: 'device', selectedDevice: output.selectedDevice, fullOffload: output.fullOffload,
+        totalMiB: output.totalMiB ?? undefined, freeMiB: output.freeMiB, freeMemoryCheck: output.freeMemoryCheck,
+        passed: output.fullOffload && output.selectedDevice });
       if (!output.fullOffload || !output.selectedDevice) throw new LlamaFailure('model_setup_refused', 'offload');
       const authDeadline = Date.now() + 5000;
       if ((await request('/v1/models', undefined, authDeadline, '')).status !== 401
@@ -458,8 +479,9 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
           modelManifest: modelInfo.artifact.sha256, deviceName: device.name, totalMiB, machineId, build } : null;
       const previousTiming = timingKey ? readGpuTimingRecord(join(options.gpuTimingRoot!, gpuTimingFile(backend, modelInfo.artifact.sha256))) : null;
       const captureTiming = !!timingKey && (!previousTiming || !timingMatches(previousTiming, timingKey));
-      const checks = await runTimedSentinels(sentinels, sentinel => inference(sentinel.kind, [sentinel.text], 60_000), (result, sentinel) => {
+      const checks = await runTimedSentinels(sentinels, sentinel => inference(sentinel.kind, [sentinel.text], harness?.patienceMs ?? 60_000), (result, sentinel) => {
         const similarity = result === 'input_refused' ? -1 : cosine(result[0]!, sentinel.vector);
+        if (harness) observe({ stage: 'sentinel', kind: sentinel.kind, chars: sentinel.text.length, cosine: similarity, passed: Number.isFinite(similarity) && similarity >= 0.999 });
         return Number.isFinite(similarity) && similarity >= 0.999;
       }, captureTiming);
       if (!checks.passed) throw new LlamaFailure('model_setup_refused', 'sentinel');
@@ -467,6 +489,8 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
         try { await writeGpuTimingRecord(options.gpuTimingRoot!, makeGpuTimingRecord(timingKey, checks.timing)); }
         catch { /* missing timing stays unknown; record I/O never refuses otherwise valid vectors */ }
       }
+      if (harness) observe({ stage: 'ready', selectedDevice: output.selectedDevice, fullOffload: output.fullOffload,
+        totalMiB: output.totalMiB ?? undefined, freeMiB: output.freeMiB, freeMemoryCheck: output.freeMemoryCheck });
       output.ready();
       return {
         async embed(kind, texts, budgetMs) {

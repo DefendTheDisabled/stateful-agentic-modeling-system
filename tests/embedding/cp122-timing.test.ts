@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { existsSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { QWEN3_8B_GGUF } from '../../src/core/model-artifacts.js';
+import { QWEN3_8B_GGUF, QWEN3_06B_GGUF } from '../../src/core/model-artifacts.js';
 import { QWEN3_8B_CALIBRATION, LLAMA_MODELS } from '../../src/embedding/llama-models.js';
 import { BINDING_COSTS } from '../../src/embedding/binding-cost.js';
 import { gpuTimingBars, gpuTimingBuild, gpuTimingFile, makeGpuTimingRecord, parseGpuTimingRecord, readGpuTimingRecord,
@@ -84,17 +84,21 @@ test('T7 every llama row: per-item delay at its own bar completes 64/128 parents
 });
 test('identical Windows server executables cannot share a CUDA/Vulkan verdict: backend, binding and file identity discriminate', async () => {
   expect(gpuTimingBuild('win32', 'CUDA')).toBe(gpuTimingBuild('win32', 'Vulkan')); // thin executable is identical
-  const vulkan: GpuTimingKey = { ...key, backend: 'Vulkan', binding: 'llamacpp-vulkan/q8_0', build: gpuTimingBuild('win32', 'Vulkan')! };
-  const cudaRecord = makeGpuTimingRecord(key, { queryMs: 1, documentMs: 1 }, 1), vulkanRecord = makeGpuTimingRecord(vulkan, { queryMs: 1, documentMs: 1 }, 1);
-  expect(timingMatches(cudaRecord, key)).toBe(true); expect(timingMatches(vulkanRecord, vulkan)).toBe(true);
-  expect(timingMatches(cudaRecord, vulkan)).toBe(false); expect(timingMatches(vulkanRecord, key)).toBe(false);
+  // Equal bars too: using 8B here would let a missing backend/binding check hide behind 325-vs-372 costs.
+  const cudaKey = { ...key, modelManifest: QWEN3_06B_GGUF.sha256 };
+  const vulkan: GpuTimingKey = { ...cudaKey, backend: 'Vulkan', binding: 'llamacpp-vulkan/q8_0', build: gpuTimingBuild('win32', 'Vulkan')! };
+  expect(gpuTimingBars(cudaKey.binding, cudaKey.modelManifest)).toEqual(gpuTimingBars(vulkan.binding, vulkan.modelManifest));
+  const cudaRecord = makeGpuTimingRecord(cudaKey, { queryMs: 1, documentMs: 1 }, 1), vulkanRecord = makeGpuTimingRecord(vulkan, { queryMs: 1, documentMs: 1 }, 1);
+  expect(timingMatches(cudaRecord, cudaKey)).toBe(true); expect(timingMatches(vulkanRecord, vulkan)).toBe(true);
+  expect(timingMatches(cudaRecord, vulkan)).toBe(false); expect(timingMatches(vulkanRecord, cudaKey)).toBe(false);
   expect(timingMatches({ ...cudaRecord, backend: 'Vulkan' }, vulkan)).toBe(false); // binding still differs
+  expect(timingMatches({ ...cudaRecord, binding: vulkan.binding }, vulkan)).toBe(false); // backend still differs
   expect(parseGpuTimingRecord({ ...cudaRecord, backend: 'Vulkan' })).toBeNull();
-  expect(gpuTimingFile('CUDA', key.modelManifest)).not.toBe(gpuTimingFile('Vulkan', key.modelManifest));
+  expect(gpuTimingFile('CUDA', cudaKey.modelManifest)).not.toBe(gpuTimingFile('Vulkan', cudaKey.modelManifest));
   const root = createIsolatedTestDir('cp122-backend-timing-');
   await writeGpuTimingRecord(root, cudaRecord); await writeGpuTimingRecord(root, vulkanRecord);
-  expect(readGpuTimingRecord(join(root, gpuTimingFile('CUDA', key.modelManifest)))).toEqual(cudaRecord);
-  expect(readGpuTimingRecord(join(root, gpuTimingFile('Vulkan', key.modelManifest)))).toEqual(vulkanRecord);
+  expect(readGpuTimingRecord(join(root, gpuTimingFile('CUDA', cudaKey.modelManifest)))).toEqual(cudaRecord);
+  expect(readGpuTimingRecord(join(root, gpuTimingFile('Vulkan', cudaKey.modelManifest)))).toEqual(vulkanRecord);
 });
 test.skipIf(process.platform !== 'win32')('T7 actual native fake-server path writes only after all sentinels; reuse and deletion reset', async () => {
   const root = createIsolatedTestDir('cp122-native-timing-'), actor = fileURLToPath(new URL('../fixtures/cp122-d5m-actor.ts', import.meta.url));

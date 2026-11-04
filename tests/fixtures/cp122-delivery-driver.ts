@@ -22,7 +22,7 @@ export function createDeliveryEnvironment(root: string, base: NodeJS.ProcessEnv 
   writeFileSync(join(layout.root, OWNER), JSON.stringify({ schema: 'cp122-delivery-owner/1', root: layout.root, ownerPid: process.pid }) + '\n', { flag: 'wx' });
   return environment;
 }
-function checkEnvironment(environment: NodeJS.ProcessEnv): string {
+export function checkDeliveryEnvironment(environment: NodeJS.ProcessEnv): string {
   if (!environment.SAMS_TEST_ISOLATION_ROOT || !isAbsolute(environment.SAMS_TEST_ISOLATION_ROOT)) throw new Error('CP122_DELIVERY_ISOLATION_REQUIRED');
   const root = assertSafeIsolationRoot(environment.SAMS_TEST_ISOLATION_ROOT);
   const owner = JSON.parse(readFileSync(join(root, OWNER), 'utf8'));
@@ -40,7 +40,7 @@ export interface DeliveryOptions {
 }
 /** afterComposition is a code-only fake-transport seam. CLI/config JSON cannot supply a function. */
 export async function runDelivery(options: DeliveryOptions, afterComposition?: (composition: BrokerComposition) => void | Promise<void>) {
-  const root = checkEnvironment(options.environment), tree = resolve(options.tree), output = assertPathInsideIsolationRoot(options.output, root);
+  const root = checkDeliveryEnvironment(options.environment), tree = resolve(options.tree), output = assertPathInsideIsolationRoot(options.output, root);
   if (!isAbsolute(options.modelsRoot)) throw new Error('CP122_DELIVERY_MODELS_ROOT');
   if (['documents.f32', 'queries.f32', 'arm.json'].some(file => existsSync(join(output, file)))) throw new Error('CP122_DELIVERY_OUTPUT_EXISTS');
   const raw = readFileSync(options.textsJson), texts = JSON.parse(raw.toString('utf8'));
