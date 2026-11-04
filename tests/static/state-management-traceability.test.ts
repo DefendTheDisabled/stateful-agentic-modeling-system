@@ -2556,7 +2556,7 @@ describe('CP-061 canonical-to-staging synchronization contract', () => {
 
     expect(installation).toMatch(/four dynamically delivered system layers/iu);
     for (const layer of ['Base', 'State-update', 'Setup', 'Onboarding']) expect(installation).toContain(layer);
-    expect(installation).toContain('nine managed installer assets');
+    expect(installation).toContain('ten managed installer assets');
     expect(installation).toContain('skills/sams-backup-restore/SKILL.md');
     expect(installation).toContain('skills/sams-state-update/references/working-model-curation.md');
     expect(installation).toContain('CP-039 write-tool restrictions apply whether `hook_enabled` is `true` or `false`');

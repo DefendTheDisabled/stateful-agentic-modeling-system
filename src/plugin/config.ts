@@ -138,6 +138,8 @@ export interface SamsConfig {
   read_full_text_max_bytes: number;
   /** CP-stm-104: offer state-manager one "Item to check" after its request (default true). An emergency off for the one CP-104 part that writes what no caller asked for; false removes only the notice. */
   repair_offers: boolean;
+  /** CP-stm-119: add the Maintenance notice to state-manager's instructions at session start (default true). Controls the notice only; it does not stop upkeep, which a hold line in project status stops. */
+  maintenance_notice: boolean;
   /** Max results for session_search (default: 20) */
   session_search_max_results: number;
   /** In-process device preference; CPU-only requires an explicit computer-layer CPU key. */
@@ -237,6 +239,7 @@ const CONFIG_DEFAULTS: SamsConfig = {
   read_output_max_bytes: READ_OUTPUT_MAX_BYTES_DEFAULT,
   read_full_text_max_bytes: READ_FULL_TEXT_MAX_BYTES_DEFAULT,
   repair_offers: true,
+  maintenance_notice: true,
   session_search_max_results: SESSION_SEARCH_MAX_RESULTS,
   embedding_device: DEFAULT_EMBEDDING_DEVICE,
   embedding_gpu_space: DEFAULT_EMBEDDING_GPU_SPACE,
@@ -601,6 +604,7 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     read_output_max_bytes: Math.floor(mergeNumber(config.read_output_max_bytes, overrides.read_output_max_bytes, 8192, 1048576)),
     read_full_text_max_bytes: Math.floor(mergeNumber(config.read_full_text_max_bytes, overrides.read_full_text_max_bytes, 0, 1048576)),
     repair_offers: mergeBoolean(config.repair_offers, overrides.repair_offers),
+    maintenance_notice: mergeBoolean(config.maintenance_notice, overrides.maintenance_notice),
     session_search_max_results: mergeNumber(config.session_search_max_results, overrides.session_search_max_results, 1, 100),
     embedding_device: mergeEmbeddingDevice(config.embedding_device, overrides.embedding_device),
     // Computer-only values are resolved from their original layers below, never merged from a project.

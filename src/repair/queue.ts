@@ -281,7 +281,8 @@ export function buildQueue(db: Database, options: { now?: number; clock?: () => 
 
 const cache = new WeakMap<Database, { at: number; generation: number; build: QueueBuild }>();
 
-function sessionHash(session: string): number {
+/** FNV-1a over the session ID's UTF-16 code units; also rotates CP-stm-119's Maintenance notice. */
+export function sessionHash(session: string): number {
   let h = 2166136261;
   for (let i = 0; i < session.length; i++) h = Math.imul(h ^ session.charCodeAt(i), 16777619) >>> 0;
   return h;

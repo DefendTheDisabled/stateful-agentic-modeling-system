@@ -41,8 +41,9 @@ export interface StatusDeps {
   sessionPipeline?: SessionPipelineState;
   /** CP-stm-104: the host's stored sessions, read by the console's SAMS check funnel; absent → funnel unknown. */
   sessionDb?: Database | null;
-  /** CP-stm-104: the console honours the resolved read-output budget and reports the repair_offers switch. */
-  resolvedConfig?: { read_output_max_bytes?: number; repair_offers?: boolean } & Partial<FileScopeConfig>
+  /** CP-stm-104: the console honours the resolved read-output budget and reports the repair_offers switch; CP-stm-119
+   *  curation reports the maintenance_notice switch. */
+  resolvedConfig?: { read_output_max_bytes?: number; repair_offers?: boolean; maintenance_notice?: boolean } & Partial<FileScopeConfig>
     & Partial<Pick<SamsConfig, 'file_search_observation_active_days' | 'file_search_observation_min_rows'>>
     // CP-stm-108 C17: this computer's space selection and mode, and this window's transport.
     & Partial<Pick<SamsConfig, 'embedding_gpu_space' | 'embedding_retired_spaces' | 'embedding_mode' | 'embedding_broker_enabled'>>;
@@ -489,7 +490,9 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
       by_embedding_status: sessionCounts, last_run: lastRun,
       last_full_run: lastFullRun, scope: sessionScopeStatus(db, anomalies) },
     index_tables_recreated: recreated,
-    notifications, curation: await getMaintenanceCandidates(db), anomalies,
+    // CP-stm-119 C3: the notice switch is this process's resolved config, known for the own project only.
+    notifications, curation: await getMaintenanceCandidates(db, {
+      maintenanceNotice: local ? deps.resolvedConfig?.maintenance_notice ?? 'unknown' : 'unknown' }), anomalies,
     search: searchStatus(db, local, anomalies),
   };
   Object.assign(report, { file_index: fileIndexStatus(db, local ? deps.resolvedConfig : undefined) });

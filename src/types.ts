@@ -1817,7 +1817,17 @@ export interface CurationReport {
   long_limits: CandidateClassReport<CurationEntry>;
   untagged_limits: number | { error: string };
   scoped_without_triggers: number | { error: string };
+  /** CP-stm-119 C3: the items the state-manager Maintenance notice lists, and its switch. */
+  maintenance: MaintenanceCurationReport;
 }
+
+/** CP-stm-119 C3: one notice kind — every eligible item counted, the first ten IDs in stable order (display form). */
+export type MaintenanceKindReport = { count: number; ids: string[] } | { error: string };
+/**
+ * CP-stm-119 C3: open to-dos unchanged for 30 days or more; standing limits without a reach tag or scoped without
+ * triggers; `notice` is the resolved `maintenance_notice` switch for the own project, 'unknown' for a foreign one.
+ */
+export interface MaintenanceCurationReport { todos: MaintenanceKindReport; limits: MaintenanceKindReport; notice: boolean | 'unknown' }
 
 /**
  * CP-stm-088 r3 D1: a project's sampled session-start fit and the assessments of it. Sizes are rendered tokens.

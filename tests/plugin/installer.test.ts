@@ -41,6 +41,7 @@ describe('SAMS template installer active migration-skill acceptance', () => {
         'skills/sams-calibrated-sqlite-migration/SKILL.md',
         'skills/sams-backup-restore/SKILL.md',
         'skills/sams-state-update/references/working-model-curation.md',
+        'skills/sams-state-update/references/maintenance.md', // CP-stm-119 C5
       ];
       expect(requiredMappings.every(source => TEMPLATE_MANIFEST.some(mapping => mapping.source === source && mapping.target === source))).toBe(true);
       expect(TEMPLATE_MANIFEST.some(mapping =>

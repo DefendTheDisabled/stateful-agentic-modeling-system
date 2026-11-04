@@ -29,6 +29,7 @@ import { samsDebug } from '../core/debug.js';
 import { PENDING_SUMMARY_WHERE } from '../core/summary.js';
 import { START_FIT_KEY, parseStartFit, startFitNoticeDue, readStartFitAssessments, formatStartFitNotice } from '../injection/start-fit.js';
 import { offerFor } from '../repair/queue.js';
+import { maintenanceNoticeFor } from '../lifecycle/maintenance-notice.js';
 import { ENTRY_TYPES } from '../types.js';
 import {
   hasAdoptedLifecycleAuthority,
@@ -450,12 +451,16 @@ export class SystemInstructionHandler {
   private readonly db: Database;
   /** CP-stm-104: repair offers on (the default) or off (the emergency off), from the resolved config at load. */
   private readonly repairOffers: boolean;
+  /** CP-stm-119: the Maintenance notice on (the default) or off, from the resolved config at load. */
+  private readonly maintenanceNotice: boolean;
+
   /** Text only, never lifecycle authority. Inactivity bookkeeping cannot retire a resumption. */
   private readonly sessionSnapshots = new Map<string, { agentName: string; text: string }>();
 
   constructor(db: Database, config: SamsConfig) {
     this.db = db;
     this.repairOffers = config.repair_offers !== false;
+    this.maintenanceNotice = config.maintenance_notice !== false;
     // Bridge the resolved string arrays through the EXISTING raw-string parsers via
     // JSON.stringify. The default ['state-manager'] stringifies to '["state-manager"]',
     // which parseStateUpdateAgents maps to 'unconfigured', so the setup-prompt gate fires
@@ -539,6 +544,18 @@ export class SystemInstructionHandler {
           if (offer) instructions += '\n\n' + offer.notice;
         } catch (err) {
           samsDebug.warn('system-instructions', 'Repair offer skipped (non-fatal)', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+      // CP-stm-119 C2: the Maintenance notice, frozen with the same snapshot after the Item to check, while the
+      // maintenance_notice switch is on (the switch controls the notice only).
+      if (this.maintenanceNotice) {
+        try {
+          const notice = maintenanceNoticeFor(this.db, sessionId);
+          if (notice) instructions += '\n\n' + notice;
+        } catch (err) {
+          samsDebug.warn('system-instructions', 'Maintenance notice skipped (non-fatal)', {
             error: err instanceof Error ? err.message : String(err),
           });
         }

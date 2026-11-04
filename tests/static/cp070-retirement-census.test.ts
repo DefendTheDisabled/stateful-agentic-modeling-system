@@ -584,6 +584,14 @@ const DIRECT_SOURCE_MAP: Readonly<Record<string, DirectClassification>> = {
     classification: 'guarded', purpose: 'active backlog, spacing, decay, and maintenance recommendations',
     anchors: ['ENTRY_TYPES', 'ACTIVE_ENTRY_TYPE_SQL_LIST', 'PENDING_SUMMARY_WHERE'],
   },
+  // CP-stm-119 C1 (audit round 1 S2): a new direct reader. The whole-map equality and its count were already red at the
+  // CP-119 base (other members unlisted); this classifies only the module CP-119 adds.
+  'src/lifecycle/maintenance-notice.ts': {
+    classification: 'guarded',
+    purpose: 'CP-stm-119 Maintenance notice: current SEARCH_AVAILABLE to-dos and current standing limits, by exact type, with the session start\'s currentness predicate',
+    anchors: ["WHERE type = 'todo' AND injection_priority = 'SEARCH_AVAILABLE' AND invalid_at IS NULL",
+      "WHERE type = 'constraint' AND section = 'standing-decisions'", '.filter(isCurrentStartRow)', 'isCurrentStartRow(row) &&'],
+  },
   'src/lifecycle/state-entry-backfill.ts': {
     classification: 'guarded', purpose: 'active-only embedding claim, reset, status, and vector writes',
     anchors: ['isActiveEntryType', 'ACTIVE_ENTRY_TYPE_SQL_LIST'],
@@ -728,7 +736,8 @@ const CP084_ACTIVE_CURRENT_PREDICATES: Readonly<Record<string, readonly SourcePr
     },
     {
       name: 'curation is the shared helper report',
-      pattern: /curation: await getMaintenanceCandidates\(db\)/u,
+      // CP-stm-119 C3: the call also passes the resolved maintenance_notice switch.
+      pattern: /curation: await getMaintenanceCandidates\(db[,)]/u,
     },
     {
       name: 'session-number count is current active-type and counts rows across all three coordinates',
@@ -843,7 +852,7 @@ const CP084_PREDICATE_MUTANTS: readonly PredicateMutant[] = [
   {
     path: 'src/read/status.ts',
     target: 'curation is the shared helper report',
-    from: 'curation: await getMaintenanceCandidates(db)',
+    from: 'curation: await getMaintenanceCandidates(db,',
     to: 'curation: {}',
   },
   {

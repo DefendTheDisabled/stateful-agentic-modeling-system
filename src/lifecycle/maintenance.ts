@@ -24,6 +24,7 @@ import { pruneInactiveProjects } from '../core/federation.js';
 import { readSnapshotData, readActiveDays, readCarriedRatings, readCarryUse, carriedRatingWithinLife, subsequentActiveDays, isCurrentStartRow, newestCreated,
   limitReach, limitReachTag, triggerPhrases, type SnapshotRow } from '../injection/snapshot-data.js';
 import { ratingCarryEnabled } from '../constants.js';
+import { maintenanceStatus } from './maintenance-notice.js';
 import {
   MAINTENANCE_INTERVAL,
   MAINTENANCE_BUDGET_MS,
@@ -540,8 +541,11 @@ export function cleanupSessionFamilyOrphans(db: Database): { removed: number; re
 
 // ─── getMaintenanceCandidates ───────────────────────────────
 
-/** Read-only structural candidates; counts are uncapped, items/member previews are bounded. */
-export async function getMaintenanceCandidates(db: Database): Promise<CurationReport> {
+/**
+ * Read-only structural candidates; counts are uncapped, items/member previews are bounded. CP-stm-119 C3: `maintenance`
+ * reports the Maintenance notice's items; pass the resolved `maintenance_notice` switch where it is known.
+ */
+export async function getMaintenanceCandidates(db: Database, options: { maintenanceNotice?: boolean | 'unknown' } = {}): Promise<CurationReport> {
   const current = `invalid_at IS NULL AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`;
   function report<T>(query: string, order: string, params: any[] = [], shape?: (row: any) => T): CandidateClassReport<T> {
     try {
@@ -633,6 +637,7 @@ export async function getMaintenanceCandidates(db: Database): Promise<CurationRe
     long_limits: longLimits,
     untagged_limits: untaggedLimits,
     scoped_without_triggers: scopedWithoutTriggers,
+    maintenance: maintenanceStatus(db, options.maintenanceNotice ?? 'unknown'),
   };
 }
 
