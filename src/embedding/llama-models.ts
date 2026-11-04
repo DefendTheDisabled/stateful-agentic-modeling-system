@@ -67,7 +67,7 @@ export const QWEN3_06B_CALIBRATION: SpaceCalibration = Object.freeze({
 });
 const memoryProvenance: Readonly<Record<string, LlamaMemoryProvenance>> = Object.freeze({
   [QWEN3_8B_GGUF.sha256]: Object.freeze({ kind: 'measured', source: 'CP-stm-108 G-PAR added-memory grid; G-F3B U=1 confirmation; Windows CUDA' }),
-  [QWEN3_4B_GGUF.sha256]: Object.freeze({ kind: 'derived-provisional', source: 'CP-stm-122 P2 receipt pending: Vulkan buffers 4976 MiB + other tiers CUDA-over-Vulkan overhead 135–150 MiB, rounded to 5250; not measured on CUDA' }),
+  [QWEN3_4B_GGUF.sha256]: Object.freeze({ kind: 'derived-provisional', source: 'CP-stm-122 P2 derivation receipt Artifacts_Agents/evidence/cp122/setup/raw/p2-4B-memory-derivation.json (parent 41aeac8e): Vulkan buffers 4976 MiB + the larger measured CUDA-over-Vulkan overhead (150 MiB), rounded up to 5250; not measured on CUDA' }),
   [QWEN3_06B_GGUF.sha256]: Object.freeze({ kind: 'measured', source: 'CP-stm-108 B2 G-PAR U=1 CUDA added-memory measurement, 1306 MiB' }),
 });
 function model(artifact: ModelArtifact, size: string, nativeDims: number, enabled: boolean,
@@ -81,10 +81,10 @@ function model(artifact: ModelArtifact, size: string, nativeDims: number, enable
 export const LLAMA_MODELS: Readonly<Record<string, LlamaModel>> = Object.freeze({
   [QWEN3_8B_GGUF.sha256]: model(QWEN3_8B_GGUF, '8B', 4096, true, { 1: 8812, 2: 9388, 4: 10540, 8: 12365 },
     QWEN3_8B_CALIBRATION, { t: 0.3824114946927753, mu: 0.36434217479078, sigma: 0.0575440949583295 }, 'llama-sentinels-data.json', true),
-  // P2/P4 pending: the director's 5250 MiB provisional value, U=1 ONLY. No invented calibration.
-  [QWEN3_4B_GGUF.sha256]: model(QWEN3_4B_GGUF, '4B', 2560, false, { 1: 5250 }, null, null, 'llama-sentinels-4b-data.json', false),
-  // P3 pending. P5 constants above are sourced; the empty sentinel asset keeps the tier disabled.
-  [QWEN3_06B_GGUF.sha256]: model(QWEN3_06B_GGUF, '0.6B', 1024, false, { 1: 1306 }, QWEN3_06B_CALIBRATION,
+  // P2 derived-provisional (receipt above), U=1 ONLY; P3 CPU-made sentinels. P4 calibration/OWL pending: disabled, no invented calibration.
+  [QWEN3_4B_GGUF.sha256]: model(QWEN3_4B_GGUF, '4B', 2560, false, { 1: 5250 }, null, null, 'llama-sentinels-4b-data.json', true),
+  // P5 constants above are sourced; P3 sentinels made on Windows CUDA b11811 (2026-11-03T21:31-06:00). Enabled; D1/D2 check this candidate.
+  [QWEN3_06B_GGUF.sha256]: model(QWEN3_06B_GGUF, '0.6B', 1024, true, { 1: 1306 }, QWEN3_06B_CALIBRATION,
     { t: 0.3596878429120827, mu: 0.33385717823287914, sigma: 0.057985677163439615 }, 'llama-sentinels-06b-data.json', true),
 });
 export function llamaModel(manifest: string): LlamaModel | null {

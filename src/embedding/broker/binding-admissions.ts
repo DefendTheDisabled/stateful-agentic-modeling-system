@@ -28,19 +28,19 @@ export const BINDING_ADMISSIONS = [
       + 'Under WSL the startup free-memory check cannot see Windows-side GPU use' },
   { binding: 'llamacpp-cuda/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-4B/q8_0/tq1',
     basis: 'CP-stm-122: Gate 1 CUDA Q8_0 vs fp32 mean .999496/min .999271 (report 81)',
-    qualification: 'Disabled until P2/P3/P4 setup facts and D1 delivery; Windows x64 b11811 only' },
+    qualification: 'Disabled until P4 calibration/OWL and D1 delivery; memory derived-provisional (P2); CPU-made sentinels (P3); Windows x64 b11811 only' },
   { binding: 'llamacpp-cuda/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-0.6B/q8_0/tq1',
     basis: 'CP-stm-108 B2 G-PAR Q8_0 vs fp32 mean .99919/min .99822',
-    qualification: 'Disabled until P3 sentinel packet and D1 delivery; Windows x64 b11811 only' },
+    qualification: 'Windows x64 b11811 only; sentinels made on Windows CUDA (P3); D1/D2 delivery checks on the candidate' },
   { binding: 'llamacpp-vulkan/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-8B/q8_0/tq1',
     basis: 'CP-stm-122 §3.5: 12 texts Vulkan vs CUDA mean .999854/min .999824; shifted .47',
     qualification: 'Windows x64 b11811; one AMD integrated device/driver; supported, not optimized; per-start sentinels and timing guard other devices' },
   { binding: 'llamacpp-vulkan/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-4B/q8_0/tq1',
     basis: 'CP-stm-122 §3.5: 12 texts Vulkan vs CUDA mean .999759/min .999655; shifted .43',
-    qualification: 'Disabled pending setup; Windows x64 b11811; one AMD integrated device/driver; supported, not optimized' },
+    qualification: 'Disabled until the 4B setup facts; Windows x64 b11811; one AMD integrated device/driver; supported, not optimized' },
   { binding: 'llamacpp-vulkan/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-0.6B/q8_0/tq1',
     basis: 'CP-stm-122 §3.5: 200 texts Vulkan vs CUDA mean .99967/min .99933; shifted .40',
-    qualification: 'Disabled pending sentinel asset; Windows x64 b11811; one AMD integrated device/driver; supported, not optimized' },
+    qualification: 'Windows x64 b11811; one AMD integrated device/driver; supported, not optimized; D3 delivery check on the candidate' },
 ] as const;
 export function admittedBindings(mode: 'gpu' | 'cpu_only' = 'gpu'): readonly BindingId[] {
   return [...new Set(BINDING_ADMISSIONS.filter(row => row.mode === mode).map(row => row.binding))];
