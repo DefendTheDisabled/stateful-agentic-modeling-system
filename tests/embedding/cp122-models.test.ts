@@ -6,7 +6,8 @@ import { admittedBindings, bindingDescription, bindingMatchesSpace, llamaSpace, 
 import { spaceFromAttribution as oldResolve } from '../fixtures/cp122-old-resolver.js';
 import { requiredLlamaTotalMiB } from '../../src/embedding/broker/llama-capacity.js';
 import { bindingCostFor, bindingCostKey, BINDING_COSTS } from '../../src/embedding/binding-cost.js';
-import { batchTimeoutMs, foregroundBudgetMs, PROFILE_BATCH_COST } from '../../src/embedding/broker/constants.js';
+import { batchTimeoutMs, foregroundBudgetMs, backgroundBudgetMs, PROFILE_BATCH_COST, LARGEST_CLIENT_WIRE_BUDGET_MS,
+  CONSERVATIVE_CLASSIFICATION_BOUND_MS, SUPERVISOR_CUSTODY_DEADLINE_MS, BACKGROUND_CLIENT_WAIT_MS } from '../../src/embedding/broker/constants.js';
 import { buildLlamaComparedCore, isLlamaComparedCore } from '../../src/embedding/broker/llama-profile.js';
 import { incumbentLlamaSelection, llamaSelectionArguments } from '../../src/embedding/broker/llama-selection.js';
 import { buildSupervisorArgv, parseSupervisorArguments } from '../../src/embedding/broker/supervisor.js';
@@ -65,13 +66,34 @@ test('P1/P5 pins, calibration, OWL, native widths and U=1-only capacities have e
 test('pair cost keys prevent first/last row aliasing; incumbent budget stays exact', () => {
   expect(new Set(BINDING_COSTS.map(row => row.binding)).size).toBe(BINDING_COSTS.length);
   for (const model of Object.values(LLAMA_MODELS)) for (const binding of ['llamacpp-cuda/q8_0', 'llamacpp-cuda-linux/q8_0']) {
-    const key = bindingCostKey(binding, model.artifact.sha256), expected = model === four || model === small ? 500 : 325;
+    const key = bindingCostKey(binding, model.artifact.sha256), expected = model === four || model === small ? 372 : 325;
     expect(bindingCostFor(binding, model.artifact.sha256)?.perItemMs).toBe(expected);
     expect(PROFILE_BATCH_COST.get(key)?.perItemMs).toBe(expected);
-    expect(batchTimeoutMs(128, key)).toBe(expected === 325 ? 64400 : 98000);
+    expect(batchTimeoutMs(128, key)).toBe(expected === 325 ? 64400 : 73424);
   }
   expect(foregroundBudgetMs('query', 1, 'llamacpp-cuda/q8_0')).toBe(688);
   expect(() => bindingCostKey('llamacpp-cuda/q8_0', 'unknown')).toThrow();
+});
+test('all installed rows preserve the incumbent shared bounds; 375 vs 372 discriminates head-of-line cost', () => {
+  expect(LARGEST_CLIENT_WIRE_BUDGET_MS).toBe(74_000);
+  expect(CONSERVATIVE_CLASSIFICATION_BOUND_MS).toBe(194_000);
+  expect(SUPERVISOR_CUSTODY_DEADLINE_MS).toBe(194_000);
+  expect(BACKGROUND_CLIENT_WAIT_MS).toBe(194_000);
+  const table = PROFILE_BATCH_COST as Map<string, { perItemMs: number; provenance: string }>;
+  const added = BINDING_COSTS.filter(row => row.binding.includes('#') || row.binding.startsWith('llamacpp-vulkan/'));
+  const original = new Map(added.map(row => [row.binding, table.get(row.binding)!]));
+  const maximum = () => Math.max(...[...table.keys()].flatMap(binding => [
+    foregroundBudgetMs('query', 1, binding), foregroundBudgetMs('document', 1, binding),
+    foregroundBudgetMs('document_batch', 128, binding), backgroundBudgetMs('document_batch', 128, binding)]));
+  try {
+    expect(added.length).toBeGreaterThan(0);
+    expect(added.every(row => row.perItemMs === 372)).toBe(true);
+    expect(maximum()).toBe(74_000);
+    for (const row of added) table.set(row.binding, { perItemMs: 375, provenance: 'confusable test control' });
+    expect(maximum()).toBe(74_563);
+    for (const row of added) table.set(row.binding, { perItemMs: 372, provenance: 'restoring test control' });
+    expect(maximum()).toBe(74_000);
+  } finally { for (const [binding, cost] of original) table.set(binding, cost); }
 });
 test('T6 CUDA selection survives supervisor and worker CLI; wrong manifest/backend/name refuses', () => {
   const selection = Object.freeze({ ...incumbentLlamaSelection(four.artifact.sha256), deviceName: 'Public fixture GPU' });

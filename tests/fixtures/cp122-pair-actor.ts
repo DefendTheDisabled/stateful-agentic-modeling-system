@@ -112,7 +112,7 @@ try {
   assert.equal(v.bindingMatchesSpace(attr.binding, q), true);
   assert.equal(v.bindingMatchesSpace('webgpu/fp16', q), false);
   const reported = await brokerProvider.embedQueryAttributed('public query');
-  assert.deepEqual(reported.attribution, attr); assert.equal(budget, 950, 'served 4B costs, not 8B 688');
+  assert.deepEqual(reported.attribution, attr); assert.equal(budget, 758, 'served 4B costs, not 8B 688');
   const params = owlParamsForSpace(q.spaceId)!;
   assert.equal(params.t, 0.71); assert.equal(params.reference.sigma, 0.08);
   const fake: any = { modelId: four.modelId, dimensions: 1024, embeddingMode: 'gpu',

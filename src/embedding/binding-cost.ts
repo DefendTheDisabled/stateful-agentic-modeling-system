@@ -18,6 +18,8 @@ export interface BindingCost {
    */
   readonly fillRate: { readonly msPerText: number; readonly textsPerSecond: number; readonly provenance: string } | null;
 }
+/** CP-stm-122 owner ruling: includes head-of-line allowance while preserving the incumbent shared bounds. */
+export const NEW_LLAMA_PER_ITEM_MS = 372;
 export const BINDING_COSTS: readonly BindingCost[] = Object.freeze([
   Object.freeze({ binding: 'cpu/q8', perItemMs: 300, unitItems: 32, establishmentPatienceMs: 3540,
     idleRetirementMs: 300_000, serverShape: null, provisional: false,
@@ -45,9 +47,9 @@ export const BINDING_COSTS: readonly BindingCost[] = Object.freeze([
       provenance: 'Provisional transfer of CP-108 Windows RTX 5060 Ti fill rate; not a Linux measurement (CP-stm-121)' }) }),
   ...Object.values(LLAMA_MODELS).filter(model => model.artifact.sha256 !== QWEN3_8B_GGUF.sha256).flatMap(model =>
     ['llamacpp-cuda/q8_0', 'llamacpp-cuda-linux/q8_0'].map(binding => Object.freeze({
-      binding: `${binding}#${model.modelName}`, perItemMs: 500, unitItems: 1, establishmentPatienceMs: 8000,
+      binding: `${binding}#${model.modelName}`, perItemMs: NEW_LLAMA_PER_ITEM_MS, unitItems: 1, establishmentPatienceMs: 8000,
       idleRetirementMs: 1_800_000, serverShape: Object.freeze({ parallel: 1, context: 4096, batch: 2048, microbatch: 2048 }),
-      provisional: true, provenance: `CP-stm-122 §3.3: 500 ms worst-input budget and timing bar; ${model.friendlyName}; `
+      provisional: true, provenance: `CP-stm-122 §3.3: 372 ms worst-input budget and timing bar, shared bounds preserved; ${model.friendlyName}; `
         + (model.nativeDims === 2560 ? 'P2 U=1 timing pending; Gate 1 p=4 timing is not this cost'
           : 'CP-108 B2 G-PAR measured timings are provenance, not a worst-input U=1 budget'), fillRate: null,
     }))),
