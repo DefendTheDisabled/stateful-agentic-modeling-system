@@ -165,13 +165,13 @@ function audnEmbeddingSimilarity(
     return createDecision('No existing entries in scope');
   }
 
-  // CP-stm-108 B2: compare in the new entry's own space. An 8B document vector (the inline route of a home whose state
-  // consumer is active in the 8B) reads the home's 8B family at the 8B duplicate threshold; every other vector reads
-  // vec_state_entries at today's threshold, exactly as before.
+  // CP-stm-108 B2, CP-stm-122: compare in the new entry's own space. A Qwen document vector (the inline route of a home
+  // whose state consumer is active in that Qwen space) reads the home's family for that space at the space's duplicate
+  // threshold; every other vector reads vec_state_entries at today's threshold, exactly as before.
   const model = options?.vectorSpace ? llamaModelForSpace(options.vectorSpace.spaceId) : null;
   const requestSpace = model ? model.spaceId as RequestSpace : 'nomic';
   const family = model ? consumerReadTable(db, 'state', requestSpace) : { table: 'vec_state_entries' };
-  if (!family) return null; // this home keeps no 8B family (switched away meanwhile): words only, as for any unreadable set
+  if (!family) return null; // this home keeps no family for that space (switched away meanwhile): words only, as for any unreadable set
   const calibration = readerCalibration(requestSpace);
   if (model && !calibration) return null; // Pending setup must not silently use nomic's threshold.
   const threshold = calibration?.duplicate.value ?? AUDN_MERGE_THRESHOLD;

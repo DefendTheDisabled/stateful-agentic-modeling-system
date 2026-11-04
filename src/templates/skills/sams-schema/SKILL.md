@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Associate-GPT 2026-11-01T00:22-05:00 — CP-stm-108 ISC 14406: distinguish nomic re-queues from 8B state/file invalidation.
+Edited by: Partner-Opus 2026-11-04T02:27-06:00 — CP-stm-122: embedding-space families and thresholds per Qwen3-Embedding model (8B, 4B, 0.6B).
 
 ## Purpose
 
@@ -283,7 +283,7 @@ The migration/fresh-schema installer inserts the meta singleton with zero counts
 - `vec_session_messages` — 768d nomic embeddings for session messages
 - `vec_state_nodes` — 768d embeddings for graph nodes (Phase 2)
 
-Embedding spaces (CP-stm-108). Each consumer (`state`, `files`, `sessions`) has one row in `vector_consumers` naming the table it reads (`active_table`/`active_space`), a family being filled (`target_*`), the previous active family kept for rollback (`retained_*`), and any pin with its reason. NULL `active_space` means the legacy nomic table above. Another space's family is `<legacy table>__<first 8 hex of the space digest>`, with the same rowid and vector column as the legacy table: for Qwen3-Embedding-8B, 1024d `vec_state_entries__3fb765ed`, `vec_project_files__3fb765ed` and `vec_session_messages__3fb765ed`, plus `vec_state_pieces__3fb765ed` (one row per long entry; its columns include `entry_id`, `content_sha256`, `chunker_version`, `n` pieces, `spans`, `vectors` and `space_id`). Its state family also covers superseded and invalidated entries of active types. `embedding_status` describes only the nomic family; a per-space family's row is current while `vector_provenance` holds a row for it. Changed text removes that row. Setting `embedding_status='pending'` re-queues the row in nomic and, only for sessions, in the 8B family (session text lives in `session_content_fts`). To re-make an 8B state or file row, delete its `vector_provenance` row (`vec_table` = the family, `vec_rowid` = the source row id); for a long state entry also delete its `vec_state_pieces__<space8>` row (`entry_id` = that id). The family's drain refills the missing rows. This describes the repair route, not additional SQL write authority. `vector_family_work` holds their fill claims, attempts and `retry_after`; a row with `state='unembeddable'` exceeded the model's input limit.
+Embedding spaces (CP-stm-108, CP-stm-122). Each consumer (`state`, `files`, `sessions`) has one row in `vector_consumers` naming the table it reads (`active_table`/`active_space`), a family being filled (`target_*`), the previous active family kept for rollback (`retained_*`), and any pin with its reason. NULL `active_space` means the legacy nomic table above. Another space's family is `<legacy table>__<first 8 hex of the space digest>`, with the same rowid and vector column as the legacy table. Each Qwen3-Embedding space stores 1024d vectors under its own suffix: 8B `__3fb765ed`, 4B `__111f07ec`, 0.6B `__6aeb9eea`. For the 8B these are `vec_state_entries__3fb765ed`, `vec_project_files__3fb765ed` and `vec_session_messages__3fb765ed`, plus `vec_state_pieces__3fb765ed` (one row per long entry; its columns include `entry_id`, `content_sha256`, `chunker_version`, `n` pieces, `spans`, `vectors` and `space_id`). Each Qwen state family also covers superseded and invalidated entries of active types. `embedding_status` describes only the nomic family; a per-space family's row is current while `vector_provenance` holds a row for it. Changed text removes that row. Setting `embedding_status='pending'` re-queues the row in nomic and, only for sessions, in each Qwen family (session text lives in `session_content_fts`). To re-make a Qwen state or file row, delete its `vector_provenance` row (`vec_table` = the family, `vec_rowid` = the source row id); for a long state entry also delete its `vec_state_pieces__<space8>` row (`entry_id` = that id). The family's drain refills the missing rows. This describes the repair route, not additional SQL write authority. `vector_family_work` holds their fill claims, attempts and `retry_after`; a row with `state='unembeddable'` exceeded the model's input limit.
 
 ---
 
@@ -656,7 +656,7 @@ REINFORCE occurs only when content matches after the existing date/whitespace no
 | `AUDN_MERGE_THRESHOLD` | 0.75 | Minimum cosine similarity for MERGE_SUGGESTED in nomic's space |
 | `AUDN_FTS5_MERGE_THRESHOLD` | 0.60 | Minimum Jaccard overlap for MERGE_SUGGESTED when no embedding is available |
 
-Thresholds belong to the embedding space. A project whose state consumer is active in Qwen3-Embedding-8B compares the write's vector with that family at 0.591 instead of 0.75, and sams_merge's coherence warning fires below 0.552 instead of 0.70. If the 8B is unavailable at write time, the check uses words (0.60).
+Thresholds belong to the embedding space. A project whose state consumer is active in a Qwen3-Embedding space compares the write's vector with that family at the space's duplicate threshold instead of 0.75, and sams_merge's coherence warning fires below the space's merge threshold instead of 0.70: 8B 0.591 and 0.552, 4B 0.542 and 0.502, 0.6B 0.5 and 0.444. If that space's model is unavailable at write time, the check uses words (0.60).
 
 Entries of type agent_state in section Session Performance skip similarity checks, but not normalized-content matching.
 
