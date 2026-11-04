@@ -408,11 +408,15 @@ export class SessionManager {
   closeOrphanSessions(db: Database): number {
     const thresholdHours = SESSION_INACTIVITY_THRESHOLD_HOURS;
 
-    // Find orphan sessions: no ended_at AND last_activity_at older than threshold
+    // Find orphan sessions: no ended_at AND last_activity_at older than threshold.
+    // last_activity_at is stored in two forms: ISO 'T' from updateLastActivity/flushActivity and
+    // space form from datetime('now'). datetime() normalizes both before comparing; a raw text
+    // comparison sorts a same-date 'T' value after the space-form threshold, so the session was
+    // never old enough until the threshold reached the next UTC date (state-model:1968).
     const orphans = db.query<OrphanSessionRow, [number]>(
       `SELECT id FROM sessions
        WHERE ended_at IS NULL
-       AND last_activity_at < datetime('now', '-' || ? || ' hours')`
+       AND datetime(last_activity_at) < datetime('now', '-' || ? || ' hours')`
     ).all(thresholdHours);
 
     if (orphans.length === 0) return 0;
