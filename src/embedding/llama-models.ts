@@ -65,7 +65,27 @@ export const QWEN3_06B_CALIBRATION: SpaceCalibration = Object.freeze({
   sentinels: sentinelsForModel(QWEN3_06B_GGUF.sha256),
   sentinelProvenance: sentinelSourceForModel(QWEN3_06B_GGUF.sha256) ?? undefined,
 });
-const memoryProvenance: Readonly<Record<string, LlamaMemoryProvenance>> = Object.freeze({
+const GCAL4 = 'evidence/cp122/setup/raw/p4/gcal-decisions-4B.json (parent master); frozen method cfc26cc7, unchanged populations; '
+  + 'all-CPU b11811 vectors per method Amendment 1; CP-stm-122 P4';
+const JC14 = 'evidence/cp122/setup/raw/p4/gcal-jc1-4B.json reference_map_R0_8B (space under test) and mode2_query_transfers; CP-stm-122 P4';
+const OWL4 = 'evidence/cp122/setup/raw/p4/p4-result.json owl_4B: JC-1 lead-pool rebuild, whose controls reproduce the F2 8B and 0.6B pins '
+  + '(sigma/mu/map exactly, t within 3.1e-5); CP-stm-122 P4';
+export const QWEN3_4B_CALIBRATION: SpaceCalibration = Object.freeze({
+  spaceId: llamaSpaceIdentity('Qwen3-Embedding-4B', QWEN3_4B_GGUF.sha256).spaceId, queryPreparationId: 'qi1', queryInstruction: QI1_QUERY_INSTRUCTION,
+  searchAdmissionLowerBound: value(0.29, 'D-ADM off-domain rate control', GCAL4),
+  b2cAdmission: value(0.37733885920950705, 'joint admission t: model pooled top-50 at the nomic share >= 0.57 (JC-1 rebuild)', OWL4),
+  b2cMeaningLow: value(0.149, 'JC-1 R0-4B map low', JC14), b2cMeaningHigh: value(0.746, 'JC-1 R0-4B map high', JC14),
+  b2cAlpha: value(0.5, 'incumbent B2c weight (transferred, not calibrated)', OWL4),
+  startMatch: value(0.509, 'D-START other-project opening enable-rate control', GCAL4),
+  duplicate: value(0.542, 'D-DUP same-section distribution transfer and controls', GCAL4),
+  mergeCoherence: value(0.502, 'D-MERGE supersession-pair lower-tail transfer', GCAL4),
+  mode2: Object.freeze({ novelty: value(0.801, 'D-MODE2 distribution transfer only, uncalibrated', GCAL4),
+    semantic: value(0.15, 'distribution transfer only, uncalibrated', JC14),
+    activation: value(0.208, 'combined-score cosine transfer recorded only, not applicable; uncalibrated', JC14),
+    calibrated: false, defaultEnabled: false }),
+  sentinels: sentinelsForModel(QWEN3_4B_GGUF.sha256),
+  sentinelProvenance: sentinelSourceForModel(QWEN3_4B_GGUF.sha256) ?? undefined,
+});const memoryProvenance: Readonly<Record<string, LlamaMemoryProvenance>> = Object.freeze({
   [QWEN3_8B_GGUF.sha256]: Object.freeze({ kind: 'measured', source: 'CP-stm-108 G-PAR added-memory grid; G-F3B U=1 confirmation; Windows CUDA' }),
   [QWEN3_4B_GGUF.sha256]: Object.freeze({ kind: 'derived-provisional', source: 'CP-stm-122 P2 derivation receipt Artifacts_Agents/evidence/cp122/setup/raw/p2-4B-memory-derivation.json (parent 41aeac8e): Vulkan buffers 4976 MiB + the larger measured CUDA-over-Vulkan overhead (150 MiB), rounded up to 5250; not measured on CUDA' }),
   [QWEN3_06B_GGUF.sha256]: Object.freeze({ kind: 'measured', source: 'CP-stm-108 B2 G-PAR U=1 CUDA added-memory measurement, 1306 MiB' }),
@@ -81,8 +101,9 @@ function model(artifact: ModelArtifact, size: string, nativeDims: number, enable
 export const LLAMA_MODELS: Readonly<Record<string, LlamaModel>> = Object.freeze({
   [QWEN3_8B_GGUF.sha256]: model(QWEN3_8B_GGUF, '8B', 4096, true, { 1: 8812, 2: 9388, 4: 10540, 8: 12365 },
     QWEN3_8B_CALIBRATION, { t: 0.3824114946927753, mu: 0.36434217479078, sigma: 0.0575440949583295 }, 'llama-sentinels-data.json', true),
-  // P2 derived-provisional (receipt above), U=1 ONLY; P3 CPU-made sentinels. P4 calibration/OWL pending: disabled, no invented calibration.
-  [QWEN3_4B_GGUF.sha256]: model(QWEN3_4B_GGUF, '4B', 2560, false, { 1: 5250 }, null, null, 'llama-sentinels-4b-data.json', true),
+  // P2 derived-provisional (receipt above), U=1 ONLY; P3 CPU-made sentinels; P4 calibration and OWL profile (2026-11-04). Enabled; D1/D3 check this candidate.
+  [QWEN3_4B_GGUF.sha256]: model(QWEN3_4B_GGUF, '4B', 2560, true, { 1: 5250 }, QWEN3_4B_CALIBRATION,
+    { t: 0.37733885920950705, mu: 0.3619745646298653, sigma: 0.06411941183760127 }, 'llama-sentinels-4b-data.json', true),
   // P5 constants above are sourced; P3 sentinels made on Windows CUDA b11811 (2026-11-03T21:31-06:00). Enabled; D1/D2 check this candidate.
   [QWEN3_06B_GGUF.sha256]: model(QWEN3_06B_GGUF, '0.6B', 1024, true, { 1: 1306 }, QWEN3_06B_CALIBRATION,
     { t: 0.3596878429120827, mu: 0.33385717823287914, sigma: 0.057985677163439615 }, 'llama-sentinels-06b-data.json', true),
