@@ -4,10 +4,15 @@ import ts from 'typescript';
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
-const mode = process.argv[2]!; assert(['good', 'sentinel', 'device', 'start-timeout', 'request-timeout'].includes(mode));
+const mode = process.argv[2]!; assert(['good', 'sentinel', 'device', 'start-timeout', 'request-timeout', 'unobserved'].includes(mode));
 plugin({ name: 'cp122-engine-fake-os', setup(build) {
   build.onLoad({ filter: /[/\\]src[/\\](?:core[/\\]model-artifacts|embedding[/\\]broker[/\\]llama-native)\.ts$/ }, async args => {
-    const code = await Bun.file(args.path).text(), name = args.path.endsWith('model-artifacts.ts') ? 'verifyModelArtifacts' : 'freshPort';
+    let code = await Bun.file(args.path).text();
+    if (mode === 'unobserved' && args.path.endsWith('llama-native.ts')) {
+      const hook = "harness?.onProcess(child, [exe, ...args], probe ? 'probe' : 'server');";
+      assert.equal(code.split(hook).length, 2); code = code.replace(hook, 'void 0;');
+    }
+    const name = args.path.endsWith('model-artifacts.ts') ? 'verifyModelArtifacts' : 'freshPort';
     const source = ts.createSourceFile(args.path, code, ts.ScriptTarget.Latest, true), matches = source.statements.filter(ts.isFunctionDeclaration).filter(f => f.name?.text === name);
     assert.equal(matches.length, 1); const body = matches[0]!.body!;
     return { contents: code.slice(0, body.getStart(source)) + (name === 'freshPort' ? '{ return 32123; }' : '{ return { ok: true }; }') + code.slice(body.end), loader: 'ts' };
@@ -59,8 +64,8 @@ const selection = { provider: 'llamacpp-vulkan' as const, modelManifest: 'd20ddc
 const options = { tree: resolve(import.meta.dir, '../..'), environment: { ...process.env }, modelsRoot, textsJson, output,
   spaceLabel: 'Qwen3-Embedding-8B/q8_0/tq1', selection, patienceMs: mode.includes('timeout') ? 1000 : 125_000 };
 const report = await runEngineArm(options);
-assert.equal(report.timingRecordWritten, false); assert.equal(report.ownedProcessesGone, true);
-assert(report.processes.every((p: any) => p.pid >= 9001 && p.exited)); assert.equal(report.processes.length, calls);
+assert.equal(report.timingRecordWritten, false); assert.equal(report.ownedProcessesGone, mode !== 'unobserved');
+assert(report.processes.every((p: any) => p.pid >= 9001 && p.exited)); assert.equal(report.processes.length, mode === 'unobserved' ? 0 : calls);
 assert.equal(calls, mode === 'device' ? 2 : 3); assert.equal(killed, mode === 'device' ? 0 : 1);
 const json = readFileSync(join(output, 'arm.json'), 'utf8');
 assert(!json.includes(modelsRoot)); assert(!json.includes(key) || !key); for (const text of texts.queries) assert(!json.includes(text));
@@ -72,9 +77,10 @@ if (mode === 'good') {
   assert.deepEqual(inputs, ['public document', 'x'.repeat(2047), QI1_QUERY_INSTRUCTION + 'public question']);
   assert(budgets.filter(ms => ms > 60_000).length >= 22, 'harness overrides both sentinel and request 60 s caps');
 } else { assert.equal(report.status, 'failed');
+  if (mode === 'unobserved') { assert.equal(report.sentinels.outcome, 'passed'); assert.equal(report.observationComplete, false); }
   if (mode === 'sentinel') { assert.equal(report.sentinels.outcome, 'failed'); assert.equal(report.sentinels.checks.length, 8); assert.equal(report.failure.cause, 'sentinel'); }
   if (mode === 'device') { assert.equal(report.sentinels.outcome, 'unobserved'); assert.equal(report.failure.cause, 'device'); }
   if (mode === 'request-timeout') { assert.equal(report.sentinels.outcome, 'passed'); assert.equal(report.calls[0].outcome, 'failed'); assert(report.calls[0].ms >= 900); }
 }
 await assert.rejects(runEngineArm(options), /OUTPUT_EXISTS/); assert.equal(calls, mode === 'device' ? 2 : 3);
-console.log(JSON.stringify({ engine: 'PASS', mode, ownedProcessesGone: true, nativeProcesses: 0 }));
+console.log(JSON.stringify({ engine: 'PASS', mode, ownedProcessesGone: report.ownedProcessesGone, nativeProcesses: 0 }));

@@ -92,9 +92,12 @@ export async function runEngineArm(options: EngineArmOptions, progress?: (event:
       process.removeListener('SIGINT', interrupt); process.removeListener('SIGTERM', interrupt);
     }
   }
-  report.ownedProcessesGone = report.processes.every((p: any) => Number.isSafeInteger(p.pid) && p.pid > 0 && p.exited);
+  // An older/wrong candidate could silently ignore the optional harness object. Empty observations prove nothing.
+  report.ownedProcessesGone = report.processes.length > 0 && report.processes.every((p: any) => Number.isSafeInteger(p.pid) && p.pid > 0 && p.exited);
+  report.observationComplete = report.processes.some((p: any) => p.role === 'server') && report.sentinels.outcome === 'passed'
+    && report.sentinels.checks.length === 8 && report.deviceChecks.selectedDevice === true && report.deviceChecks.fullOffload === true;
   report.timingRecordWritten = JSON.stringify(timingSnapshot()) !== beforeTiming;
-  if (!report.ownedProcessesGone || report.timingRecordWritten) report.status = 'failed';
+  if (!report.ownedProcessesGone || report.timingRecordWritten || report.status === 'ok' && !report.observationComplete) report.status = 'failed';
   while (docs.length < texts.documents.length) docs.push(null); while (queries.length < texts.queries.length) queries.push(null);
   const pack = (vectors: (Float32Array | null)[]) => { const bytes = Buffer.alloc(vectors.length * 4096);
     vectors.forEach((v, i) => { if (v && (v.length !== 1024 || !v.every(Number.isFinite))) throw new Error('CP122_ENGINE_VECTOR');
