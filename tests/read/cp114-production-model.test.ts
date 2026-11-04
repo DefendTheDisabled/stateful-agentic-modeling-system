@@ -3,6 +3,7 @@ import { compactOwlModel, OwlTermPool } from '../../src/read/search-owl-model.js
 import { owlEntryModel, owlIdf, owlOccurrence, owlQueryTerms, owlScoreCall, type OwlEntryText } from '../../src/read/search-owl.js';
 import { classifyStateSearch, OWL_PRODUCTION_8B, owlUnitQuery, type StateSearchHomeStatus } from '../../src/read/search-owl-production.js';
 import type { StateSpaceStatus } from '../../src/embedding/state-vectors.js';
+import { QWEN3_8B_SPACE } from '../../src/embedding/vector-space.js';
 import { evidenceTie } from '../../src/read/search-experiment.js';
 import { splitBalancedSpans } from '../../src/embedding/text-spans.js';
 import { splitBalancedSpans as frozenSpans } from '../../src/read/search-owl-spans.js';
@@ -139,7 +140,9 @@ describe('CP114 production compact models', () => {
 });
 
 describe('CP114 request regime: metadata and availability are independent', () => {
-  const eight: StateSpaceStatus = { spaceId: 'eight@qualified', label: 'Qwen3-Embedding-8B/q8_0/tq1', dims: 1024,
+  // CP-stm-122 selects OWL constants by the exact space ID (owlParamsForSpace), not the label: the fixture uses the real 8B space
+  // (N+2 composer repin of the earlier placeholder 'eight@qualified').
+  const eight: StateSpaceStatus = { spaceId: QWEN3_8B_SPACE.spaceId, label: 'Qwen3-Embedding-8B/q8_0/tq1', dims: 1024,
     role: 'active', qualified: true, hasPieces: true, leadPending: 0, longWithoutPieces: 0 };
   const nomic: StateSpaceStatus = { spaceId: 'nomic@retained', label: 'nomic-embed-text-v1.5/fp16/tp1', dims: 768,
     role: 'retained', qualified: true, hasPieces: false, leadPending: 0, longWithoutPieces: 0 };

@@ -491,7 +491,8 @@ describe('CP-063 pass 3 — D: the legacy ONNX vocabulary stays pinned (CP-108 a
   test('v2 PROFILE_BINDINGS stays the legacy subset of EXECUTION_BINDINGS', () => {
     const fromProfiles = PROFILE_BINDINGS.map((p) => `${p.executionProvider}/${p.dtype}`).sort();
     expect(fromProfiles).toEqual(legacyBindings);
-    expect([...(EXECUTION_BINDINGS as readonly string[])].sort()).toEqual([...legacyBindings, 'llamacpp-cuda/q8_0', 'llamacpp-cuda-linux/q8_0'].sort());
+    // CP-stm-122 adds the Windows Vulkan producer for non-NVIDIA cards (N+2 composer repin; the member's own runs omitted this file).
+    expect([...(EXECUTION_BINDINGS as readonly string[])].sort()).toEqual([...legacyBindings, 'llamacpp-cuda/q8_0', 'llamacpp-cuda-linux/q8_0', 'llamacpp-vulkan/q8_0'].sort());
     // and it is genuinely the TABLED subset, not the whole product
     expect(isExecutionBinding('dml/fp16')).toBe(false);
     expect(isExecutionBinding('webgpu/q8')).toBe(false);
