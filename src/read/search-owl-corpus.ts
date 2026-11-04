@@ -195,10 +195,14 @@ function readToken(db: Database): string | null {
 /** The same freshness evidence serves every ranker's page memo, independently of window scoring. */
 export function owlPageMemoToken(db: Database): string | null { return owlCorpusUsable(db) ? readToken(db) : null; }
 
-/** Private test seam (M3): each retained corpus's current and archived row ids (null: no archived partition) and pending flag. */
-export function __testOnlyOwlCorpusPartitions(): { current: number[]; archived: number[] | null; pending: boolean }[] {
+/**
+ * Private test seam (M3): each retained corpus's key, current and archived row ids (null: no archived partition), pending flag,
+ * and the two partitions' resident estimates in bytes.
+ */
+export function __testOnlyOwlCorpusPartitions(): { key: string; current: number[]; archived: number[] | null; pending: boolean; currentBytes: number; archivedBytes: number }[] {
   const ids = (m: Map<number, RowState>) => [...m.keys()].sort((a, b) => a - b);
-  return [...FILES.values()].map(f => ({ current: ids(f.rows), archived: f.arch ? ids(f.arch.rows) : null, pending: f.pending }));
+  return [...FILES].map(([key, f]) => ({ key, current: ids(f.rows), archived: f.arch ? ids(f.arch.rows) : null, pending: f.pending,
+    currentBytes: fileBytes(f), archivedBytes: archBytes(f) }));
 }
 /** Retained estimate of every project, archived partitions included. */
 export function owlCorpusMemory(): { projects: number; estimatedBytes: number } {

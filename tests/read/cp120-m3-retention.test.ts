@@ -92,7 +92,7 @@ async function topCurrent(db: Database, extra: Record<string, unknown> = {}): Pr
   const page: { entry_id: string }[] = JSON.parse(await run(db, 'off', Q4, extra)).results;
   return page.map(r => r.entry_id).find(e => db.query<{ v: string | null }, [string]>('SELECT invalid_at AS v FROM state_entries WHERE entry_id = ?').get(e)!.v === null)!;
 }
-const parts = () => __testOnlyOwlCorpusPartitions();
+const parts = () => __testOnlyOwlCorpusPartitions().map(({ current, archived, pending }) => ({ current, archived, pending }));
 
 beforeAll(async () => {
   dir = createIsolatedTestDir('cp120-m3-retention'); mkdirSync(join(dir, '.state'), { recursive: true }); base = join(dir, '.state', 'sams.db'); path = base;
@@ -262,8 +262,9 @@ describe('CP-stm-120 M3: archived partition retention', () => {
   test('an archived partition over its own budget is dropped alone at call end; the current corpus stays and pages equal the uncached path', async () => {
     fresh(); const db = open(); owlCorpusReset();
     expect(await run(db, 'token', Q4, ARCHIVED)).toBe(await run(db, 'off', Q4, ARCHIVED));
-    const st = owlCorpusStatus() as any, archBytes = Math.round(st.archived_mib * 1024 * 1024), currentBytes = Math.round((st.estimated_mib - st.archived_mib) * 1024 * 1024);
+    const { currentBytes, archivedBytes: archBytes } = __testOnlyOwlCorpusPartitions()[0]!, st = owlCorpusStatus() as any;
     expect(archBytes).toBeGreaterThan(currentBytes + 4096); // the fixture's long archived rows
+    expect(Math.abs(st.archived_mib * 1024 * 1024 - archBytes)).toBeLessThan(6000); // status reports the same estimate (two decimals)
     owlCorpusReset();
     __testOnlyOwlCorpusBudgets(Math.round((archBytes + currentBytes) / 2), 1 << 30);
     const s0 = { ...OWL_CORPUS.stats };
