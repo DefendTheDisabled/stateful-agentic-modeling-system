@@ -240,6 +240,16 @@ describe('CP-stm-120 M3: archived partition retention', () => {
     expect(OWL_CORPUS.stats.contentRows - s1.contentRows).toBe(want.archived.length);
     db.close();
   });
+  test('each archived call restarts the idle interval (a burst stays warm)', async () => {
+    fresh(); const db = open(); owlCorpusReset();
+    expect(await run(db, 'token', Q4, ARCHIVED)).toBe(await run(db, 'off', Q4, ARCHIVED));
+    const t1 = Date.now();
+    await Bun.sleep(80);
+    expect(await run(db, 'token', Q4, ARCHIVED)).toBe(await run(db, 'off', Q4, ARCHIVED));
+    owlCorpusSweep(t1 + OWL_CORPUS_REMOTE_IDLE_MS + 40); // idle since the first call, not since the second
+    expect(parts()[0]!.archived).toEqual(expected(db).archived);
+    db.close();
+  });
   test('the timer alone releases an idle archived partition; the home corpus stays', async () => {
     fresh(); const db = open(); owlCorpusReset();
     __testOnlyOwlCorpusRemoteIdle(40);
