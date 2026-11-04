@@ -95,12 +95,16 @@ async function checkModelArtifacts(root: string, options: ArtifactVerificationOp
  * subset receipt over the full model receipt, and never inspect or hash the GGUF.
  */
 export async function verifyModelArtifactSubset(root: string, artifacts: readonly ModelArtifact[],
-  options: { readonly receiptPath?: string; readonly signal?: AbortSignal } = {}): Promise<ArtifactVerification> {
+  options: { readonly receiptPath?: string; readonly receiptPaths?: readonly string[]; readonly signal?: AbortSignal } = {}): Promise<ArtifactVerification> {
   let prior: ModelArtifactReceipt | null = null;
-  try {
-    const parsed = JSON.parse(await readFile(options.receiptPath ?? modelArtifactReceiptPath(root), 'utf8'));
-    if (parsed?.version === 1 && Array.isArray(parsed.files)) prior = parsed;
-  } catch { /* The receipt is optional. Hash the executed bytes when absent. */ }
+  for (const receiptPath of options.receiptPath ? [options.receiptPath] : options.receiptPaths ?? [modelArtifactReceiptPath(root)]) {
+    options.signal?.throwIfAborted();
+    try {
+      const parsed = JSON.parse(await readFile(receiptPath, 'utf8'));
+      if (parsed?.version === 1 && Array.isArray(parsed.files) && artifacts.every(a => parsed.files.some((f: ArtifactStamp) =>
+        f?.path === a.path && f.bytes === a.bytes && f.sha256 === a.sha256 && typeof f.mtimeNs === 'string'))) { prior = parsed; break; }
+    } catch { /* Read-only: try the next whole-bundle receipt; never publish a subset receipt. */ }
+  }
   const files: ArtifactStamp[] = [];
   let rehashed = 0;
   for (const artifact of artifacts) {

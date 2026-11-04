@@ -73,16 +73,21 @@ export interface GpuIncident {
 }
 
 const PATTERNS: readonly [GpuIncidentCause, RegExp][] = [
-  ['gpu_out_of_memory', /out of (?:gpu |device |video )?memory|gpu.*(?:allocation failed|oom)|e_outofmemory|VK_ERROR_OUT_OF_(?:DEVICE|HOST)_MEMORY|ErrorOutOfDeviceMemory/i],
-  ['device_removed', /device[_ ]removed|dxgi_error_device_removed|device (?:was |is )?lost|VK_ERROR_DEVICE_LOST|ErrorDeviceLost/i],
+  ['gpu_out_of_memory', /out of (?:gpu |device |video )?memory|gpu.*(?:allocation failed|oom)|e_outofmemory/i],
+  ['device_removed', /device[_ ]removed|dxgi_error_device_removed|device (?:was |is )?lost/i],
   ['device_hung', /device[_ ]hung|dxgi_error_device_hung/i],
   ['driver_timeout', /driver (?:timeout|timed out)|timeout detection|\btdr\b|dxgi_error_device_reset/i],
   ['adapter_unavailable', /(?:no|unable to (?:find|create)|failed to (?:find|create)) .*adapter|adapter.*unavailable|requestadapter.*(?:fail|null)/i],
-  ['other_gpu_runtime', /webgpu|dxgi|dxil|d3d12|gpu(?:device|validation|error)|cuda|cudnn|vulkan|vk_error_/i],
+  ['other_gpu_runtime', /webgpu|dxgi|dxil|d3d12|gpu(?:device|validation|error)|cuda|cudnn/i],
 ];
+const VULKAN_PATTERNS: readonly [GpuIncidentCause, RegExp][] = PATTERNS.map(([cause, pattern]) => [cause,
+  cause === 'gpu_out_of_memory' ? new RegExp(`${pattern.source}|VK_ERROR_OUT_OF_(?:DEVICE|HOST)_MEMORY|ErrorOutOfDeviceMemory`, 'i')
+    : cause === 'device_removed' ? new RegExp(`${pattern.source}|VK_ERROR_DEVICE_LOST|ErrorDeviceLost`, 'i')
+      : cause === 'other_gpu_runtime' ? new RegExp(`${pattern.source}|vulkan|vk_error_`, 'i') : pattern]);
 
 /** Fixed-size work windows even for a no-newline burst; only 256 bytes survive a feed. */
 export class GpuStderrClassifier {
+  constructor(private readonly provider?: 'llamacpp-vulkan') {}
   private carry = new Uint8Array(0);
   private classified: GpuIncidentCause = 'none';
   private fatal: FatalClass = 'unknown';
@@ -95,7 +100,7 @@ export class GpuStderrClassifier {
       window.set(this.carry); window.set(part, this.carry.length);
       // ASCII patterns need no persistent decoder or Unicode payload.
       const text = Buffer.from(window).toString('latin1');
-      for (const [cause, pattern] of PATTERNS) {
+      for (const [cause, pattern] of this.provider === 'llamacpp-vulkan' ? VULKAN_PATTERNS : PATTERNS) {
         if (pattern.test(text) && (this.classified === 'none' || this.classified === 'other_gpu_runtime')) {
           this.classified = cause;
           break;

@@ -128,7 +128,7 @@ export function cosine(a: ArrayLike<number>, b: ArrayLike<number>): number {
 
 /** Only structured startup facts survive; native error text has a fixed-size classifier carry. */
 export class ServerOutput {
-  readonly classifier = new GpuStderrClassifier();
+  readonly classifier: GpuStderrClassifier;
   bytes = 0; lines = 0; totalMiB: number | null = null; fullOffload = false; selectedCuda0 = false; portCollision = false;
   freeMiB: number | null = null;
   freeMemoryCheck: 'pending' | 'passed' | 'skipped' = 'pending';
@@ -137,6 +137,7 @@ export class ServerOutput {
   private readonly logSelection?: LlamaLaunchSelection;
   constructor(private readonly unitItems: LlamaUnitItems = 1, private readonly platform: string = process.platform,
     private readonly manifest: string = QWEN3_8B_GGUF.sha256, private readonly selection?: LlamaLaunchSelection) {
+    this.classifier = new GpuStderrClassifier(selection?.provider === 'llamacpp-vulkan' ? 'llamacpp-vulkan' : undefined);
     // feed deliberately preserves byte boundaries as Latin-1. Compare the recorded UTF-8 name in that same domain.
     this.logSelection = selection && { ...selection, deviceName: Buffer.from(selection.deviceName, 'utf8').toString('latin1') };
   }

@@ -9,10 +9,12 @@ import { cudaListedDevices, vulkanListedDevices } from './gpu-device-list.js';
 import { requiredLlamaTotalMiB } from './broker/llama-capacity.js';
 import { LLAMA_MODELS, llamaModelEnabled } from './llama-models.js';
 import { publishGpuRecord } from './gpu-record-files.js';
+import { claimGpuProbe } from './gpu-detection-claim.js';
 import { runOwnedProbe, type OwnedProbeOptions, type OwnedProbeResult } from './broker/owned-probe.js';
 import { GPU_DETECTION_SCHEMA, GPU_DETECTION_RECORD_FILE, GPU_DETECTION_CHECK_FILE, GPU_DETECTION_VULKAN_RECORD_FILE,
   GPU_DETECTION_VULKAN_CHECK_FILE, cuda0Device,
   encodeGpuDetectionLastCheck, encodeGpuDetectionRecord, readDefaultSelectionFacts,
+  readGpuDetectionRecord, readGpuDetectionLastCheck,
   type DefaultSelectionFacts, type GpuCheckCause, type GpuDetectionLastCheck, type GpuDetectionRecord } from './default-selection.js';
 import type { GpuBackend } from './gpu-timing.js';
 export { readLinuxBootId, readLinuxMachineId } from './default-selection.js';
@@ -52,12 +54,22 @@ export async function firstMeasurementEligible(root: string, artifacts: readonly
   }
   return true;
 }
+/** Every tier's whole receipt covers the same provider runtime. Table order, no GGUF reads and no receipt writes. */
+export function verifyGpuDetectionArtifacts(modelsRoot: string, artifacts: readonly ModelArtifact[], provider: 'llamacpp-cuda' | 'llamacpp-vulkan',
+  options: Pick<GpuDetectionOptions, 'receiptPath' | 'signal'> = {}) {
+  return verifyModelArtifactSubset(modelsRoot, artifacts, { ...options,
+    receiptPaths: Object.keys(LLAMA_MODELS).map(manifest => modelArtifactReceiptPath(modelsRoot, manifest, provider)) });
+}
 async function measureGpu(backend: GpuBackend, options: GpuDetectionOptions): Promise<GpuDetectionLastCheck | null> {
   const platform = options.platform ?? process.platform;
   if (!['win32', 'linux'].includes(platform) || backend === 'Vulkan' && platform !== 'win32' || options.signal?.aborted) return null;
   const provider = backend === 'Vulkan' ? 'llamacpp-vulkan' : 'llamacpp-cuda';
   const root = options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch(options.environment, platform).path;
   const facts = options.facts ?? readDefaultSelectionFacts(platform, { runtimeRoot: root, environment: options.environment })!;
+  if (backend === 'Vulkan' && platform === 'win32' && facts.bootId) {
+    const fresh = readGpuDetectionRecord(join(root, GPU_DETECTION_RECORD_FILE), facts.machineId);
+    if ([fresh, facts.record].some(r => r.state === 'ok' && r.value.measuredBootId === facts.bootId && cuda0Device(r.value))) return null;
+  }
   const input = backend === 'Vulkan' ? facts.vulkanRecord : facts.record;
   const previous = input?.state === 'ok' ? input.value : null;
   if (!options.force && facts.bootId && previous?.measuredBootId === facts.bootId && (backend === 'Vulkan' || cuda0Device(previous))) return null;
@@ -65,6 +77,7 @@ async function measureGpu(backend: GpuBackend, options: GpuDetectionOptions): Pr
     ({ bootId: facts.bootId, atMs: Date.now(), outcome, ...(cause ? { cause } : {}) });
   let check: GpuDetectionLastCheck = result('failed', 'probe_failed');
   let configRoot: string | undefined;
+  let skipped = false;
   try {
     if (!facts.machineId || !facts.bootId) { check = result('failed', 'identity_unavailable'); return check; }
     const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
@@ -78,8 +91,7 @@ async function measureGpu(backend: GpuBackend, options: GpuDetectionOptions): Pr
     }
     // The contract version's empty closure must never grant permission, including with a prior capable record.
     if (!artifacts.length) { check = result('failed', 'artifact'); return check; }
-    const verified = await verifyModelArtifactSubset(modelsRoot, artifacts, {
-      receiptPath: options.receiptPath ?? modelArtifactReceiptPath(modelsRoot, undefined, provider), signal: options.signal });
+    const verified = await verifyGpuDetectionArtifacts(modelsRoot, artifacts, provider, { receiptPath: options.receiptPath, signal: options.signal });
     if (!verified.ok) { check = result('failed', 'artifact'); return check; }
     options.signal?.throwIfAborted();
     if (platform === 'linux') {
@@ -88,6 +100,13 @@ async function measureGpu(backend: GpuBackend, options: GpuDetectionOptions): Pr
       catch (error) { configAbsent = (error as NodeJS.ErrnoException).code === 'ENOENT'; }
       if (!configAbsent) { check = result('failed', 'system_config'); return check; }
     }
+    const files = gpuDetectionFiles(backend);
+    const completed = (atMs: number) => {
+      const record = readGpuDetectionRecord(join(root, files.record), facts.machineId), last = readGpuDetectionLastCheck(join(root, files.check));
+      return record.state === 'ok' && record.value.measuredBootId === facts.bootId && record.value.measuredAtMs >= atMs
+        || last?.bootId === facts.bootId && last.atMs >= atMs;
+    };
+    if (!await claimGpuProbe(root, backend, facts.bootId, facts.machineId, completed, options.force)) { skipped = true; return null; }
     await mkdir(root, { recursive: true, mode: 0o700 });
     configRoot = await mkdtemp(join(root, 'llama-config-detect-'));
     await mkdir(join(configRoot, 'llama.cpp'));
@@ -123,7 +142,7 @@ async function measureGpu(backend: GpuBackend, options: GpuDetectionOptions): Pr
   } finally {
     if (configRoot) await rm(configRoot, { recursive: true, force: true }).catch(() => {});
     // Failures write only this file. A failed contender can never erase a successful measurement.
-    await publishGpuRecord(join(root, gpuDetectionFiles(backend).check), encodeGpuDetectionLastCheck(check)).catch(() => {});
+    if (!skipped) await publishGpuRecord(join(root, gpuDetectionFiles(backend).check), encodeGpuDetectionLastCheck(check)).catch(() => {});
   }
 }
 export function measureCudaGpu(options: GpuDetectionOptions = {}): Promise<GpuDetectionLastCheck | null> { return measureGpu('CUDA', options); }

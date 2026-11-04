@@ -77,7 +77,7 @@ test('Vulkan runtime faults use the closed GPU causes, across byte boundaries; o
   for (const [text, cause] of [['VK_ERROR_OUT_OF_DEVICE_MEMORY', 'gpu_out_of_memory'], ['VK_ERROR_OUT_OF_HOST_MEMORY', 'gpu_out_of_memory'],
     ['ErrorOutOfDeviceMemory', 'gpu_out_of_memory'], ['VK_ERROR_DEVICE_LOST', 'device_removed'], ['ErrorDeviceLost', 'device_removed'],
     ['Vulkan initialization failed', 'other_gpu_runtime'], ['public memory accounting note', 'none']] as const) {
-    const classifier = new GpuStderrClassifier(), raw = Buffer.from(text!);
+    const classifier = new GpuStderrClassifier('llamacpp-vulkan'), raw = Buffer.from(text!);
     for (let i = 0; i < raw.length; i += 3) classifier.feed(raw.subarray(i, i + 3));
     expect(classifier.snapshot().cause).toBe(cause!); expect(classifier.retainedBytes).toBeLessThanOrEqual(256);
   }
@@ -140,16 +140,18 @@ test('T8 actual CUDA and Vulkan writers interleave in either order; either failu
     expect(order.every(backend => entered[backend])).toBe(true);
     for (const backend of order) { release[backend]!(); expect(await calls[backend]).toMatchObject({ outcome: 'measured' }); }
     const before = [GPU_DETECTION_RECORD_FILE, GPU_DETECTION_VULKAN_RECORD_FILE].map(file => readFileSync(join(runtime, file), 'utf8'));
-    for (const writer of [measureCudaGpu, measureVulkanGpu]) await writer({ ...base, force: true,
+    // A later boot without a new CUDA success must still exercise Vulkan's failure/sticky paths (C2 skips it in this boot).
+    const later = { ...base, facts: { ...facts, bootId: '22222222-2222-2222-2222-222222222222' } };
+    for (const writer of [measureCudaGpu, measureVulkanGpu]) await writer({ ...later, force: true,
       probe: async () => ({ exitCode: 0, overflow: false, timedOut: false, aborted: false, text: 'Vulkan0: malformed' }) });
     // The actual loader can skip Vulkan silently yet let the CLI exit 0. That is not successful no-GPU evidence.
     for (const text of ['Available devices:\n', 'ggml_vulkan: Error: Vulkan 1.2 required.\nAvailable devices:\n'])
-      expect(await measureVulkanGpu({ ...base, force: true, probe: async () => ({ exitCode: 0, overflow: false, timedOut: false, aborted: false, text }) }))
+      expect(await measureVulkanGpu({ ...later, force: true, probe: async () => ({ exitCode: 0, overflow: false, timedOut: false, aborted: false, text }) }))
         .toMatchObject({ outcome: 'failed' });
     expect([GPU_DETECTION_RECORD_FILE, GPU_DETECTION_VULKAN_RECORD_FILE].map(file => readFileSync(join(runtime, file), 'utf8'))).toEqual(before);
     const current = readDefaultSelectionFacts('win32', { runtimeRoot: runtime, hostname: 'two-writers' })!;
     expect(current.record.state).toBe('ok'); expect(current.vulkanRecord?.state).toBe('ok');
-    expect(await measureVulkanGpu({ ...base, force: true, probe: async () => ({ exitCode: 0, overflow: false, timedOut: false, aborted: false,
+    expect(await measureVulkanGpu({ ...later, force: true, probe: async () => ({ exitCode: 0, overflow: false, timedOut: false, aborted: false,
       text: 'ggml_vulkan: No devices found.\nAvailable devices:\n' }) })).toMatchObject({ outcome: 'measured' });
     expect(JSON.parse(readFileSync(join(runtime, GPU_DETECTION_VULKAN_RECORD_FILE), 'utf8')).devices).toEqual([]);
   }

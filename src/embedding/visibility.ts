@@ -2,7 +2,7 @@
 import type { EmbeddingAttribution, EmbeddingProvider, MeaningSkipped, SemanticUnavailableInfo } from '../types.js';
 import { getEmbeddingAvailability, getSemanticUnavailableInfo } from '../core/embedding-health.js';
 import { loadGpuRecoverySnapshot } from './broker/failure-record.js';
-import { spaceFromAttribution, VECTOR_REASON_PHRASES } from './vector-space.js';
+import { spaceFromAttribution, VECTOR_REASON_PHRASES, labelFor } from './vector-space.js';
 import { defaultEmbeddingSelection, timingForGpuTier, type DefaultSelectionFacts, type DefaultSelectionSnapshot } from './default-selection.js';
 import { LLAMA_MODELS, llamaModelEnabled, llamaModelForSpace } from './llama-models.js';
 import { gpuTimingFile } from './gpu-timing.js';
@@ -200,7 +200,8 @@ export function insufficientGpuMemoryText(model: string, totalMiB?: number, need
 }
 
 /** One line for the running immutable selection, plus current-check/pending-change qualifications. */
-export function defaultSelectionStatusText(snapshot: DefaultSelectionSnapshot, current: DefaultSelectionFacts = snapshot.facts): string {
+export function defaultSelectionStatusText(snapshot: DefaultSelectionSnapshot, current: DefaultSelectionFacts = snapshot.facts,
+  effective?: { readonly mode?: string; readonly modeSource?: string; readonly modeKey?: string; readonly gpuSpace?: string }): string {
   const basis = snapshot.selection.basis, platform = snapshot.facts.platform ?? 'linux';
   const os = platform === 'win32' ? 'Windows' : 'Linux', model = modelName(snapshot.selection.gpuSpace);
   const needModel = basis.kind === 'gpu_below_need' ? Object.values(LLAMA_MODELS).filter(llamaModelEnabled).sort((a, b) => a.bytes - b.bytes)[0]
@@ -224,7 +225,7 @@ export function defaultSelectionStatusText(snapshot: DefaultSelectionSnapshot, c
       line = `${os} default: GPU mode with ${model}; ${basis.backend ?? 'CUDA'}${basis.deviceIndex ?? 0}`
         + `${basis.deviceName ? ` (${basis.deviceName})` : ''} has ${count(basis.totalMiB)} MiB against a need of ${count(basis.needMiB)} MiB${needQualification}, measured ${localOffsetTime(basis.measuredAtMs)}.`;
       if (basis.lowered?.length) line += ` Timing lowered the tier past ${basis.lowered.join(', ')}.`;
-      if (basis.backend === 'Vulkan') line += ' Vulkan is supported, not optimized; correctness and timing are checked on this card, not established for every device or driver.';
+      if (basis.backend === 'Vulkan') line += ' Vulkan is supported, not optimized. Its free-memory figure is a per-process OS budget that can omit other programs\' GPU use. A load can still fail with a GPU memory incident; meaning search pauses, with no CPU fallback.';
       break;
   }
   const backend = basis.kind === 'detected_gpu' ? basis.backend ?? 'CUDA' : 'CUDA';
@@ -251,7 +252,14 @@ export function defaultSelectionStatusText(snapshot: DefaultSelectionSnapshot, c
     || next.basis.kind === 'detected_gpu' && basis.kind === 'detected_gpu'
       && (next.basis.backend !== basis.backend || next.basis.deviceIndex !== basis.deviceIndex || next.basis.deviceName !== basis.deviceName))
     line += ` The current records select a ${next.mode === 'gpu' ? `GPU/${modelName(next.gpuSpace)}` : 'processor/nomic'} default; that change takes effect at the next start (a SAMS process/plugin start, not a new chat). A tier change re-embeds unpinned projects in the background.`;
-  if (snapshot.selection.mode === 'cpu_only') line += ' Existing GPU-space projects are not re-spaced automatically; they match words until explicitly re-spaced for the processor.';
+  if ((effective?.mode ?? snapshot.selection.mode) === 'cpu_only') line += ' Existing GPU-space projects are not re-spaced automatically; they match words until explicitly re-spaced for the processor.';
+  const modeOverride = effective?.mode && effective.mode !== snapshot.selection.mode && ['global', 'custom'].includes(effective.modeSource ?? '');
+  const spaceOverride = effective?.gpuSpace && effective.gpuSpace.split('@')[0] !== snapshot.selection.gpuSpace.split('@')[0];
+  if (modeOverride || spaceOverride) {
+    const keys = [modeOverride ? effective?.modeKey ?? 'computer mode key' : null, spaceOverride ? 'embedding_gpu_space' : null].filter(Boolean).join(' and ');
+    const space = effective?.mode === 'cpu_only' ? labelFor('cpu/q8')! : effective?.gpuSpace ?? snapshot.selection.gpuSpace;
+    line += ` The detected default is overridden by the explicit ${keys} setting; effective space: ${space}.`;
+  }
   return line;
 }
 
