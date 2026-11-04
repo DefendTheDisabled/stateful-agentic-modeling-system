@@ -108,13 +108,19 @@ try {
     assert.equal(report.starts[0].sentinels, 'passed'); assert.equal(report.timingVerdict.backend, 'Vulkan');
     assert(calls.some(call => call.kind === 'document_batch' && call.serviceClass === 'background' && call.items === 2));
     assert(calls.some(call => call.kind === 'query' && call.serviceClass === 'foreground'));
-    // File staging cannot qualify/enable a tier, even with this test's fake artifact-verifier boundary.
+    // Staging does not change readiness: the caller's real P4-enabled 4B now composes lazily, without a second native start.
     const { QWEN3_4B_GGUF } = await import('../../src/core/model-artifacts.js');
+    const { LLAMA_MODELS, llamaModelEnabled } = await import('../../src/embedding/llama-models.js');
+    const four = LLAMA_MODELS[QWEN3_4B_GGUF.sha256]!; assert.equal(llamaModelEnabled(four), true);
     const staged = join(modelsRoot, QWEN3_4B_GGUF.path); mkdirSync(dirname(staged), { recursive: true }); writeFileSync(staged, 'FAKE STAGED MODEL BYTES');
-    const disabled = await runDelivery({ tree: resolve(import.meta.dir, '../..'), environment: { ...process.env }, modelsRoot,
-      spaceLabel: 'Qwen3-Embedding-4B/q8_0/tq1', selection: { ...selections, modelManifest: QWEN3_4B_GGUF.sha256 }, textsJson, output: join(root, 'disabled4b') },
-      () => { throw new Error('DISABLED_MODEL_MUST_NOT_REACH_NATIVE'); });
-    assert.equal(disabled.composition, 'binding_not_admitted'); assert.equal(disabled.starts.length, 0);
+    assert.equal(llamaModelEnabled(four), true);
+    const emptyTexts = join(root, 'empty-texts.json'); writeFileSync(emptyTexts, JSON.stringify({ documents: [], queries: [] }));
+    const fourSelection = { ...selections, modelManifest: QWEN3_4B_GGUF.sha256 }; let composedFour = false;
+    const readyFour = await runDelivery({ tree: resolve(import.meta.dir, '../..'), environment: { ...process.env }, modelsRoot,
+      spaceLabel: four.label, selection: fourSelection, textsJson: emptyTexts, output: join(root, 'ready4b'), warmupAttempts: 0 }, composition => {
+        composedFour = true; assert.deepEqual((composition.client as any).deps.autoStart.llamaSelection, fourSelection);
+      });
+    assert.equal(composedFour, true); assert.equal(readyFour.composition, 'ready_to_establish'); assert.equal(readyFour.starts.length, 0);
     await assert.rejects(runDelivery({ tree: resolve(import.meta.dir, '../..'), environment: { ...process.env }, modelsRoot,
       spaceLabel: 'Qwen3-Embedding-8B/q8_0/tq1', selection: { ...selections, modelManifest: QWEN3_4B_GGUF.sha256 }, textsJson, output: join(root, 'mismatch') }), /DELIVERY_SELECTION/);
     await assert.rejects(runDelivery({ tree: resolve(import.meta.dir, '../..'), environment: { ...process.env }, modelsRoot,

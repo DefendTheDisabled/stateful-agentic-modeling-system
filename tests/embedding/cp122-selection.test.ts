@@ -6,7 +6,7 @@ import { windowsMachineId, windowsBootId } from '../../src/embedding/gpu-identit
 import { defaultSelectionStatusText } from '../../src/embedding/visibility.js';
 import { facts as linuxFacts, record as linuxRecord, device as legacyDevice } from '../fixtures/cp121-selection.js';
 import { gpuTimingBuild, makeGpuTimingRecord } from '../../src/embedding/gpu-timing.js';
-import { QWEN3_8B_GGUF, QWEN3_06B_GGUF } from '../../src/core/model-artifacts.js';
+import { QWEN3_8B_GGUF, QWEN3_4B_GGUF, QWEN3_06B_GGUF } from '../../src/core/model-artifacts.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 for (const world of ['qualified', 'disabled', 'unadmitted', 'only-small']) test(`T1/T12 pure policy: ${world} synthetic world`, async () => {
@@ -36,7 +36,7 @@ test('T12 every basis is described without turning an unresolved capability into
     [base, 'no_measurement', 'GPU capability is not yet resolved'],
     [{ ...base, record: { state: 'record_unreadable' as const } }, 'record_unreadable', 'GPU mode with nomic'],
     [{ ...base, record: ok([{ ...gpu, totalMiB: 1 }]) }, 'gpu_below_need', 'smallest enabled tier'],
-    // 0.6B is now enabled on Windows, but its Linux producer is still unadmitted.
+    // Smaller tiers are enabled on Windows, but their Linux producer pairs remain unadmitted.
     [{ ...base, platform: 'linux' as const, record: ok([{ ...gpu, totalMiB: 6000 }]) }, 'gpu_unadmitted', 'no fitting GPU tier is enabled and admitted'],
     [{ ...base, vulkanRecord: ok([{ ...gpu, backend: 'Vulkan', vendor: 'AMD', deviceType: 'integrated' }]) }, 'integrated_only', 'only integrated graphics'],
     [{ ...base, record: ok([gpu]) }, 'detected_gpu', 'GPU mode with Qwen3-8B'],
@@ -50,9 +50,12 @@ test('T12 every basis is described without turning an unresolved capability into
   const slow = makeGpuTimingRecord({ backend: 'CUDA', binding: 'llamacpp-cuda/q8_0', modelManifest: QWEN3_8B_GGUF.sha256,
     machineId: base.machineId!, deviceName: gpu.name, totalMiB: gpu.totalMiB, build: gpuTimingBuild('win32')! }, { queryMs: 263, documentMs: 325 }, 1100);
   const lowered = { ...base, record: ok([gpu]), timings: [slow] };
-  expect(defaultEmbeddingSelection('win32', lowered)).toMatchObject({ mode: 'gpu', gpuSpace: 'Qwen3-Embedding-0.6B/q8_0/tq1' });
+  expect(defaultEmbeddingSelection('win32', lowered)).toMatchObject({ mode: 'gpu', gpuSpace: 'Qwen3-Embedding-4B/q8_0/tq1' });
+  const fourSlow = makeGpuTimingRecord({ ...slow, modelManifest: QWEN3_4B_GGUF.sha256 }, { queryMs: 287, documentMs: 372 }, 1100);
+  expect(defaultEmbeddingSelection('win32', { ...lowered, timings: [slow, fourSlow] })).toMatchObject({ mode: 'gpu', gpuSpace: 'Qwen3-Embedding-0.6B/q8_0/tq1' });
   const smallSlow = makeGpuTimingRecord({ ...slow, modelManifest: QWEN3_06B_GGUF.sha256 }, { queryMs: 287, documentMs: 372 }, 1100);
-  const timed = { ...lowered, timings: [slow, smallSlow] }, selection = defaultEmbeddingSelection('win32', timed);
+  const timed = { ...lowered, timings: [slow, fourSlow, smallSlow] }, selection = defaultEmbeddingSelection('win32', timed);
+  expect(selection).toMatchObject({ mode: 'gpu', gpuSpace: 'Qwen3-Embedding-0.6B/q8_0/tq1', basis: { lowered: ['8B', '4B'], slow: true } });
   const text = defaultSelectionStatusText({ facts: timed, selection });
   expect(text).toContain('smallest eligible GPU tier was too slow'); expect(text).toContain('gpu-timing-CUDA-Qwen3-Embedding-0.6B.json');
   expect(text).toContain('embedding_broker_execution_provider'); expect(text).toContain('query 287 / 286 ms, document 372 / 372 ms');

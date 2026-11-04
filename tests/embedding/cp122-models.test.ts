@@ -1,5 +1,8 @@
 /** CP-stm-122 Unit 1: no native execution; only compiled data and fake vectors. */
 import { expect, test } from 'bun:test';
+import { fileURLToPath } from 'node:url';
+import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
+import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 import { QWEN3_8B_GGUF, QWEN3_4B_GGUF, QWEN3_06B_GGUF, llamaModelArtifacts, modelArtifactReceiptPath } from '../../src/core/model-artifacts.js';
 import { LLAMA_MODELS, llamaModelEnabled } from '../../src/embedding/llama-models.js';
 import { admittedBindings, bindingDescription, bindingMatchesSpace, llamaSpace, QWEN3_8B_ATTRIBUTION, QWEN3_8B_SPACE, spaceFromAttribution } from '../../src/embedding/vector-space.js';
@@ -30,24 +33,23 @@ test('T4 frozen older table/resolver rejects 4B; new pair resolver identifies it
   expect(bindingDescription('llamacpp-cuda/q8_0', 'constructor')).toBeNull();
   expect(spaceFromAttribution({ ...attribution, modelArtifactManifest: 'constructor' })).toBeNull();
 });
-test('setup state: enabled 0.6B has its real packet; missing 4B calibration and synthetic unqualified memory fail closed', () => {
-  const eight = LLAMA_MODELS[QWEN3_8B_GGUF.sha256]!;
-  const otherwiseReady = { ...four, enabled: true, memoryQualified: false, calibration: { ...eight.calibration!, spaceId: four.spaceId }, owl: eight.owl };
-  expect(llamaModelEnabled(otherwiseReady)).toBe(false); // positive-valued but explicitly unqualified synthetic memory
-  expect(llamaModelEnabled({ ...otherwiseReady, memoryQualified: true })).toBe(true); // synthetic complete control, not qualification evidence
-  expect(llamaModelEnabled(LLAMA_MODELS[QWEN3_8B_GGUF.sha256]!)).toBe(true);
-  expect(four.enabled).toBe(false); expect(four.memoryQualified).toBe(true);
-  expect(llamaModelEnabled({ ...four, enabled: true })).toBe(false);
-  expect(admittedBindings('gpu', four.artifact.sha256)).not.toContain('llamacpp-cuda/q8_0');
-  expect(() => requireLlamaBinding(buildLlamaComparedCore(1, 'win32', incumbentLlamaSelection(four.artifact.sha256)))).toThrow();
-  expect(small.enabled).toBe(true); expect(llamaModelEnabled(small)).toBe(true);
-  expect(admittedBindings('gpu', small.artifact.sha256)).toContain('llamacpp-cuda/q8_0');
-  expect(() => requireLlamaBinding(buildLlamaComparedCore(1, 'win32', incumbentLlamaSelection(small.artifact.sha256)))).not.toThrow();
-  expect(four.calibration).toBeNull(); expect(four.owl).toBeNull();
-  expect(small.calibration!.sentinels).toHaveLength(8);
-  expect(small.calibration!.sentinelProvenance).toMatch(/^[0-9a-f]{64}$/);
-});
-test('P1/P5 pins, calibration, OWL, native widths and U=1-only capacities have explicit sources', () => {
+test('setup state: all three real tiers are enabled; independent incomplete models still fail readiness, admission and native binding', async () => {
+  for (const model of Object.values(LLAMA_MODELS)) {
+    expect(model.enabled).toBe(true); expect(model.memoryQualified).toBe(true); expect(llamaModelEnabled(model)).toBe(true);
+    expect(admittedBindings('gpu', model.artifact.sha256)).toContain('llamacpp-cuda/q8_0');
+    expect(() => requireLlamaBinding(buildLlamaComparedCore(1, 'win32', incumbentLlamaSelection(model.artifact.sha256)))).not.toThrow();
+    expect(model.calibration!.sentinels).toHaveLength(8); expect(model.owl).not.toBeNull();
+  }
+  for (const model of [four, small]) expect(model.calibration!.sentinelProvenance).toMatch(/^[0-9a-f]{64}$/);
+  // Each disposable interpreter changes exactly one setup fact, leaving the real enabled flag and all other facts intact.
+  for (const mode of ['complete', 'calibration', 'owl', 'memory', 'sentinels']) {
+    const child = Bun.spawn([process.execPath, '--no-env-file', fileURLToPath(new URL('../fixtures/cp122-incomplete-model-actor.ts', import.meta.url)), mode], {
+      cwd: createIsolatedTestDir('cp122-incomplete-'), env: buildCurrentIsolatedChildEnvironment(), stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
+    const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect({ err, code }).toEqual({ err: '', code: 0 }); expect(JSON.parse(out)).toMatchObject({ incompleteModel: mode, enabled: true, ready: mode === 'complete', nativeProcesses: 0 });
+  }
+}, 10_000);
+test('P1/P4/P5 pins, calibration, OWL, native widths and U=1-only capacities have explicit sources', () => {
   expect(llamaModelArtifacts(four.artifact.sha256)).toEqual([QWEN3_4B_GGUF]);
   expect(llamaModelArtifacts(small.artifact.sha256)).toEqual([QWEN3_06B_GGUF]);
   expect(modelArtifactReceiptPath('M', four.artifact.sha256)).not.toBe(modelArtifactReceiptPath('M'));
@@ -62,7 +64,15 @@ test('P1/P5 pins, calibration, OWL, native widths and U=1-only capacities have e
   expect([c.mode2.novelty.value, c.mode2.semantic.value, c.mode2.activation.value]).toEqual([0.775, 0.167, 0.212]);
   expect(c.mode2.defaultEnabled).toBe(false); expect(c.searchAdmissionLowerBound.provenance).toContain('gcal06-result.json');
   expect(owlParamsForSpace(small.spaceId)).toMatchObject({ t: 0.3596878429120827, reference: { mu: 0.33385717823287914, sigma: 0.057985677163439615 } });
-  expect(owlParamsForSpace(four.spaceId)).toBeNull();
+  const c4 = calibrationForSpace(four.spaceId, 'qi1')!;
+  expect(c4).toBe(four.calibration!);
+  expect([c4.searchAdmissionLowerBound.value, c4.startMatch.value, c4.duplicate.value, c4.mergeCoherence.value]).toEqual([0.29, 0.509, 0.542, 0.502]);
+  expect([c4.b2cAdmission.value, c4.b2cMeaningLow.value, c4.b2cMeaningHigh.value, c4.b2cAlpha.value]).toEqual([0.37733885920950705, 0.149, 0.746, 0.5]);
+  expect([c4.mode2.novelty.value, c4.mode2.semantic.value, c4.mode2.activation.value]).toEqual([0.801, 0.15, 0.208]);
+  expect(c4.mode2.calibrated).toBe(false); expect(c4.mode2.defaultEnabled).toBe(false); expect(c4.b2cAlpha.method).toContain('transferred, not calibrated');
+  expect(c4.searchAdmissionLowerBound.provenance).toContain('gcal-decisions-4B.json');
+  expect(c4.b2cMeaningLow.provenance).toContain('gcal-jc1-4B.json'); expect(c4.b2cAdmission.provenance).toContain('p4-result.json owl_4B');
+  expect(owlParamsForSpace(four.spaceId)).toMatchObject({ t: 0.37733885920950705, reference: { mu: 0.3619745646298653, sigma: 0.06411941183760127 } });
   for (const model of [four, small]) {
     const v = Array(model.nativeDims).fill(1 / Math.sqrt(model.nativeDims));
     expect(storedLlamaVectors({ data: [{ index: 0, embedding: v }] }, 1, model.nativeDims)?.[0]?.length).toBe(1024);

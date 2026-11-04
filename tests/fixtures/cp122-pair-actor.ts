@@ -1,7 +1,5 @@
-/** Test-only qualified 4B world: synthetic constants, fake embeddings and in-memory databases.
- * These values are deliberately DIFFERENT from 8B and are NOT calibration/admission evidence.
- * The source substitution affects this disposable test interpreter only, never the shipping table.
- */
+/** Real enabled 4B calibration/OWL record, fake embeddings and in-memory databases.
+ * Only provider execution is substituted and scorer arguments observed; no model-table substitution or native execution. */
 import { plugin } from 'bun';
 import assert from 'node:assert/strict';
 import { Database } from 'bun:sqlite';
@@ -9,18 +7,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const seen: unknown[] = [];
 (globalThis as any).__cp122ScorerParams = seen;
-plugin({ name: 'cp122-test-only-qualified-model', setup(build) {
-  build.onLoad({ filter: /[/\\]embedding[/\\]llama-models\.ts$/ }, async args => {
-    let source = await Bun.file(args.path).text();
-    const pending = "model(QWEN3_4B_GGUF, '4B', 2560, false, { 1: 5250 }, null, null, 'llama-sentinels-4b-data.json', true)";
-    assert.equal(source.split(pending).length, 2, 'test substitution must match exactly once');
-    source = source.replace(pending, `model(QWEN3_4B_GGUF, '4B', 2560, true, { 1: 5250 },
-      Object.freeze({ ...QWEN3_8B_CALIBRATION,
-        spaceId: llamaSpaceIdentity('Qwen3-Embedding-4B', QWEN3_4B_GGUF.sha256).spaceId,
-        duplicate: { value: 0.41, method: 'SYNTHETIC TEST ONLY', provenance: 'cp122-pair-actor' } }),
-       { t: 0.71, mu: 0.22, sigma: 0.08 }, 'llama-sentinels-4b-data.json', true)`);
-    return { contents: source, loader: 'ts' };
-  });
+plugin({ name: 'cp122-real-model-fake-providers', setup(build) {
   build.onLoad({ filter: /[/\\]read[/\\]search-owl\.ts$/ }, async args => {
     const source = await Bun.file(args.path).text();
     const declaration = 'export function owlScoreCall(x: OwlCallInput): OwlCallResult {';
@@ -114,7 +101,8 @@ try {
   const reported = await brokerProvider.embedQueryAttributed('public query');
   assert.deepEqual(reported.attribution, attr); assert.equal(budget, 758, 'served 4B costs, not 8B 688');
   const params = owlParamsForSpace(q.spaceId)!;
-  assert.equal(params.t, 0.71); assert.equal(params.reference.sigma, 0.08);
+  const expectedOwl = { t: 0.37733885920950705, mu: 0.3619745646298653, sigma: 0.06411941183760127 };
+  assert.equal(params.t, expectedOwl.t); assert.equal(params.reference.mu, expectedOwl.mu); assert.equal(params.reference.sigma, expectedOwl.sigma);
   const fake: any = { modelId: four.modelId, dimensions: 1024, embeddingMode: 'gpu',
     embedQuery: async () => vector, embedDocument: async () => vector,
     embedQueryAttributed: async () => ({ vector, binding: attr.binding, attribution: attr }) };
@@ -123,20 +111,25 @@ try {
   // File dispatch reaches the actual per-space family through a fake query provider.
   const fileOut = await executeFileSearchAsync(db, { query: 'quokka' }, fake, 'cp122-fixture', undefined, undefined, resolver);
   assert(fileOut.results.length > 0); assert.equal(fileOut.meaning_skipped, undefined);
-  // AUDN 0.45 is ABOVE the fixture's 4B threshold 0.41 and BELOW 8B's 0.591.
-  const near = new Float32Array(1024); near[0] = 0.45; near[1] = Math.sqrt(1 - 0.45 ** 2);
+  // 0.56 is above the real 4B duplicate threshold 0.542, below 8B's 0.591 and nomic's 0.75.
+  const near = new Float32Array(1024); near[0] = 0.56; near[1] = Math.sqrt(1 - 0.56 ** 2);
+  assert.equal(four.calibration!.duplicate.value, 0.542);
   assert.equal(checkAUDN(db, 'new unrelated words', 'new-hash', near, { type: 'observation', section: 'cp122', mode: 'gpu', vectorSpace: q }).action, 'MERGE_SUGGESTED');
+  // 0.53 is below 4B's threshold but above 0.6B's 0.5: a smaller-model threshold must not leak in either.
+  const below = new Float32Array(1024); below[0] = 0.53; below[1] = Math.sqrt(1 - 0.53 ** 2);
+  assert.equal(checkAUDN(db, 'new unrelated words', 'other-hash', below, { type: 'observation', section: 'cp122', mode: 'gpu', vectorSpace: q }).action, 'CREATE');
   const ctx = { project_id: 'cp122-fixture', session_index: 0, current_phase: null };
   // Use the normal request planner, not a test-supplied scorer or tuning profile.
   seen.length = 0;
   await searchStateProject(db, { query: 'quokka', max_results: 5 }, fake, ctx, true);
-  assert(seen.length > 0, 'actual local scorer called'); assert(seen.every(p => (p as any).t === 0.71));
+  const isFour = (p: any) => p.t === expectedOwl.t && p.reference.mu === expectedOwl.mu && p.reference.sigma === expectedOwl.sigma;
+  assert(seen.length > 0, 'actual local scorer called'); assert(seen.every(isFour));
   seen.length = 0;
   await hybridSearch(db, { query: 'quokka', max_results: 5, cross_project: true, project_ids: ['cp122-fixture'] }, fake, ctx, true);
-  assert(seen.length > 0, 'actual federated dispatcher scorer called'); assert(seen.every(p => (p as any).t === 0.71));
+  assert(seen.length > 0, 'actual federated dispatcher scorer called'); assert(seen.every(isFour));
   // A mixed-space request does not score two models on the same scale.
   const homes: any[] = [{ projectId: 'one', metadata: { ok: true, spaces: [{ role: 'active', qualified: true, spaceId: q.spaceId, label: q.label }] }, availability: { available: true } }];
   assert.equal(classifyStateSearch(homes, { owl: true, nomic: false }).regime, 'owl');
   assert.equal(classifyStateSearch([...homes, { ...homes[0], projectId: 'two', metadata: { ok: true, spaces: [{ role: 'active', qualified: true, spaceId: v.QWEN3_8B_SPACE.spaceId, label: v.QWEN3_8B_SPACE.label }] } }], { owl: true, nomic: false }).regime, 'b2c-words');
-  console.log(JSON.stringify({ cp122_pairs: 'PASS', consumers: 3, localScorer: 'fixture-4B', clientQueryBudget: budget }));
+  console.log(JSON.stringify({ cp122_pairs: 'PASS', consumers: 3, localScorer: 'real-4B', clientQueryBudget: budget }));
 } finally { db.close(); await client.close(); }
