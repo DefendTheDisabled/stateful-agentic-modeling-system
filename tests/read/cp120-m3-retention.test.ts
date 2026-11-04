@@ -4,8 +4,10 @@
  * something the cache holds, so the equality checks can see staleness. Retention: an include_archived call leaves the current
  * corpus holding exactly the current rows and the archived partition the archived rows; the partition is warm within the idle
  * interval, released after it, dropped alone over its budget; a population refresh drops rows no longer current; a cross-project
- * phase 1 defers budget eviction to its phase 2 (no rebuild between the phases of one call).
+ * phase 1 defers budget eviction to its phase 2 (no rebuild between the phases of one call), and the dispatcher settles at call
+ * end whatever phase 2 did not reach.
  * Author: Partner-Opus (CP-stm-120 M3 owner, ses_e57e701b6ffeN5qkjxFHI0a6rJ) 2026-11-04T14:10-06:00
+ * Edited by: Partner-Opus 2026-11-04T17:43-06:00 — the dispatcher-settle test (mutation H survived the unit-level settle test)
  */
 import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
@@ -19,6 +21,7 @@ import { resetSpaceHealthForTests, tagSpaceProvider } from '../../src/embedding/
 import { QWEN3_8B_ATTRIBUTION } from '../../src/embedding/vector-space.js';
 import { drainSpaceFamilies } from '../../src/lifecycle/space-migration.js';
 import { collectOwlPhase1, hybridSearch, searchStateProject } from '../../src/read/search.js';
+import * as pageMemo from '../../src/read/search-page-memo.js';
 import { owlUnitQuery, requireOwlParamsForSpace, type StateSearchPlan } from '../../src/read/search-owl-production.js';
 import { OWL_CORPUS, OWL_CORPUS_REMOTE_IDLE_MS, owlCorpusMemory, owlCorpusReset, owlCorpusSettle, owlCorpusStatus, owlCorpusSweep,
   __testOnlyOwlCorpusBudgets, __testOnlyOwlCorpusPartitions, __testOnlyOwlCorpusRemoteIdle, type OwlCorpusMode } from '../../src/read/search-owl-corpus.js';
@@ -336,6 +339,30 @@ describe('CP-stm-120 M3: no budget eviction between the phases of a cross-projec
       }
       __testOnlyOwlCorpusBudgets();
     }
+  });
+  test('when phase 2 never opens a corpus that phase 1 built, the dispatcher settles it at call end', async () => {
+    const root = createIsolatedTestDir('cp120-m3-settle-'), project = join(root, 'remote'); mkdirSync(join(project, '.state'), { recursive: true });
+    const file = join(project, '.state', 'sams.db'), remote = await vectorHome(file, OTHER), home = await vectorHome(':memory:', UUID);
+    const fed = openFederation(root); owned.add(fed);
+    registerProject(fed, OTHER, project, 'owlm3x'); remote.close(); owned.delete(remote); Bun.gc(true);
+    renameSync(file, `${file}.moved`); renameSync(`${file}.moved`, file);
+    const p = fake8b(); p.embedQueryAttributed = async () => ({ vector: fakeVector('quillon'), binding: QWEN3_8B_ATTRIBUTION.binding, attribution: QWEN3_8B_ATTRIBUTION });
+    tagSpaceProvider(p, Q.spaceId);
+    spies.push(spyOn(querySpace, 'providerForSpace').mockReturnValue({ provider: p }));
+    owlCorpusReset();
+    __testOnlyOwlCorpusBudgets(1024, 1 << 30);
+    // Phase 2's page-memo lookup comes before its corpus opens; failing it leaves both phase-1 corpora unopened by phase 2.
+    let refused = 0;
+    spies.push(spyOn(pageMemo, 'pageMemoFor').mockImplementation(() => { refused++; throw new Error('cp120-m3 test: phase 2 refused'); }));
+    const s0 = { ...OWL_CORPUS.stats };
+    try { await hybridSearch(home, { query: 'quillon gantry', cross_project: true, project_ids: [UUID, OTHER], ...ARCHIVED }, p, HCTX, true, fed); }
+    catch { /* how the failed phase 2 surfaces is not this test's subject */ }
+    expect(refused).toBeGreaterThan(0);
+    expect(OWL_CORPUS.stats.coldCalls - s0.coldCalls).toBe(2); // phase 1 built both corpora
+    expect(parts().filter(x => x.pending)).toEqual([]);
+    expect(OWL_CORPUS.stats.evictedOverProject - s0.evictedOverProject).toBe(2); // the settle applied the budget
+    expect(owlCorpusMemory().projects).toBe(0);
+    __testOnlyOwlCorpusBudgets();
   });
 });
 
