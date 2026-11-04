@@ -13,7 +13,9 @@ import { pathToFileURL } from 'node:url';
 
 const fixturePath = join(import.meta.dir, 'cp122-d5m.json');
 const capture = process.argv[2] === 'base';
-const timingMode = process.argv[2]?.startsWith('timing-') === true, failSentinel = process.argv[2] === 'timing-fail';
+const selectionMode = process.argv[2]?.startsWith('selection') === true, wrongName = process.argv[2] === 'selection-name';
+const timingMode = process.argv[2]?.startsWith('timing-') === true || selectionMode, failSentinel = process.argv[2] === 'timing-fail';
+const failWarm = process.argv[2] === 'timing-warm-fail';
 const root = capture ? 'C:/ai-work/DTD/_agent-worktrees/state-model/state-model/cp122-n2/base/sams' : resolve(import.meta.dir, '../..');
 const sha = (bytes: string | Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const inputPath = 'C:/Users/Sean/AppData/Local/Temp/opencode/embedding-bakeoff-g1-20261024-2121/inputs.json';
@@ -44,6 +46,10 @@ plugin({ name: 'cp122-d5m-only-boundaries', setup(build) {
     if (process.argv[2] === 'timing-clock-fail') {
       const needle = 'clock: () => number = () => performance.now()'; assert.equal(code.split(needle).length, 2);
       code = code.replace(needle, "clock: () => number = () => { throw new Error('synthetic clock fault'); }");
+    } else if (timingMode) {
+      const needle = 'clock: () => number = () => performance.now()'; assert.equal(code.split(needle).length, 2);
+      // Fake server timing is not device qualification. Deterministic edge samples avoid host-contention noise.
+      code = code.replace(needle, 'clock: () => number = (() => { const times = [0, 325, 1000, 1262]; return () => times.shift()!; })()');
     }
     return { contents: code, loader: 'ts' };
   });
@@ -60,15 +66,18 @@ plugin({ name: 'cp122-d5m-only-boundaries', setup(build) {
 } });
 
 const launches: string[][] = [], requests: any[] = [];
-let alias = '', modelPath = '', key = '', canned = 0, sentinelCalls = 0;
+let alias = '', modelPath = '', key = '', canned = 0, sentinelCalls = 0, warmedAt: number | null = null;
+const deviceName = selectionMode ? 'NVIDIA GeForce RTX 5060 Ti' : 'Public D5m GPU';
 const closedStream = (text: string) => new ReadableStream<Uint8Array>({ start(c) { if (text) c.enqueue(Buffer.from(text)); c.close(); } });
 Object.defineProperty(Bun, 'spawnSync', { value: () => { throw new Error('D5M_FORBIDS_PROCESS_EXECUTION'); } });
 Object.defineProperty(Bun, 'spawn', { value: (argv: string[], options: any) => {
   assert.equal(basename(argv[0]!).toLowerCase(), 'llama-server.exe');
   launches.push([...argv]);
   const help = argv.includes('--help'), listing = argv.includes('--list-devices');
-  const output = help ? flags.join(' ') + ' ' : listing ? 'CUDA0: Public D5m GPU (16311 MiB, 16000 MiB free)\n'
-    : 'CUDA0: Public D5m GPU (16311 MiB, 16000 MiB free)\nusing device CUDA0 (Public D5m GPU)\noffloaded 33/33 layers to GPU\n';
+  const memory = selectionMode ? '16310 MiB, 15172 MiB free' : '16311 MiB, 16000 MiB free';
+  const output = help ? flags.join(' ') + ' ' : listing ? `CUDA0: ${deviceName} (${memory})\n`
+    : selectionMode ? `common_param:   - CUDA0   : ${deviceName} (${memory})\nllama_prepare_model_devices: using device CUDA0 (${deviceName}) (0000:01:00.0) - 15172 MiB free\noffloaded 33/33 layers to GPU\n`
+      : 'CUDA0: Public D5m GPU (16311 MiB, 16000 MiB free)\nusing device CUDA0 (Public D5m GPU)\noffloaded 33/33 layers to GPU\n';
   if (!help && !listing) { alias = argv[argv.indexOf('--alias') + 1]!; modelPath = argv[argv.indexOf('--model') + 1]!; key = options.env.LLAMA_API_KEY; }
   let exitCode: number | null = help || listing ? 0 : null, ended!: (code: number) => void;
   const exited = exitCode === 0 ? Promise.resolve(0) : new Promise<number>(r => { ended = r; });
@@ -90,7 +99,10 @@ globalThis.fetch = (async (url: string, init: RequestInit) => {
   assert.equal(path, '/v1/embeddings');
   const parsed = JSON.parse(body!); assert.equal(parsed.input.length, 1);
   let vector = sentinels.get(parsed.input[0]);
-  if (vector) { sentinelCalls++; if (failSentinel && sentinelCalls === 8) vector = vector.map(value => -value); }
+  if (vector) { sentinelCalls++;
+    if (sentinelCalls === 9) { warmedAt = requests.length - 2; assert(parsed.input[0] === profile.queryPrefix + QWEN3_8B_CALIBRATION.sentinels.find((s: any) => s.kind === 'query' && s.text.length === 256).text); }
+    if (failSentinel && sentinelCalls === 8 || failWarm && sentinelCalls === 9) vector = vector.map(value => -value);
+  }
   else vector = nativeRows[canned++];
   assert(vector);
   return response({ data: [{ index: 0, embedding: vector }] });
@@ -114,17 +126,19 @@ Object.defineProperty(process.stdout, 'write', { configurable: true, writable: t
 } });
 const input = Object.assign(new EventEmitter(), { pause() {} }); Object.defineProperty(process, 'stdin', { value: input });
 const gpuTimingRoot = join(process.cwd(), 'gpu-facts');
+const llamaSelection = { provider: 'llamacpp-cuda' as const, modelManifest: profile.modelArtifactManifest,
+  deviceIndex: 0, deviceName: wrongName ? 'NVIDIA GeForce RTX 5060' : deviceName };
 const running = runLlamaWorker({ modelsRoot: 'C:/ai-work/DTD/_agent-worktrees/state-model/state-model/cp122-n2/worktree/sams/tests/fixtures/cp122-d5m-models', unitItems: 1,
-  ...(timingMode ? { gpuTimingRoot } : {}) });
+  ...(timingMode ? { gpuTimingRoot } : {}), ...(selectionMode ? { llamaSelection } : {}) });
 running.catch(() => {});
 input.emit('data', encodeRequestFrame(encodeWorkerRelease('a'.repeat(32))));
 const wait = async () => { for (let i = 0; !frames.length && i < 1000; i++) await Bun.sleep(2); assert(frames.length, 'worker frame must arrive'); return frames.shift()!; };
 try {
-  if (failSentinel) {
-    await assert.rejects(running, (error: any) => error.kind === 'model_setup_refused' && error.cause === 'sentinel');
-    assert.equal(sentinelCalls, 8);
+  if (failSentinel || failWarm || wrongName) {
+    await assert.rejects(running, (error: any) => error.kind === 'model_setup_refused' && error.cause === (wrongName ? 'device' : 'sentinel'));
+    assert.equal(sentinelCalls, wrongName ? 0 : failWarm ? 9 : 8); assert.equal(frames.length, 0, 'refused before READY');
     assert.equal(existsSync(join(gpuTimingRoot, 'gpu-timing-CUDA-Qwen3-Embedding-8B.json')), false);
-    realWrite(JSON.stringify({ timing: 'FAILURE_GUARDED', sentinelCalls }) + '\n');
+    realWrite(JSON.stringify({ timing: 'FAILURE_GUARDED', sentinelCalls, cause: wrongName ? 'device' : 'sentinel' }) + '\n');
   } else {
   const ready = JSON.parse((await wait()).json); assert.equal(ready.status, 'ready'); assert.deepEqual(ready.executionProfile, profile);
   const vectors: string[] = [];
@@ -137,9 +151,21 @@ try {
   }
   assert.equal(canned, 20); assert.equal(launches.length, 3); assert.equal(vectors.length, 20);
   input.emit('end'); await running;
-  const observed = { profile: ready.executionProfile, serverArgv: launches[2], requests, storedVectorsBase64: vectors };
+   const originalRequests = [...requests];
+   if (warmedAt !== null) {
+     const extra = originalRequests.splice(warmedAt, 2);
+     // The only intentional new traffic is the warmed q256 tokenize/inference pair, byte-identical to its first call.
+     assert.deepEqual(extra, source.capture.requests.slice(7, 9));
+     assert.equal(sentinelCalls, 9);
+   } else assert.equal(sentinelCalls, 8);
+   const observed = { profile: ready.executionProfile, serverArgv: launches[2], requests: originalRequests, storedVectorsBase64: vectors };
   if (capture) writeFileSync(fixturePath, JSON.stringify({ ...source, baseSourceHashes: sourceHashes, captureSha256: sha(JSON.stringify(observed)), capture: observed }, null, 2) + '\n');
   else { assert.equal(sha(JSON.stringify(source.capture)), source.captureSha256); assert.deepEqual(observed, source.capture); }
-  realWrite(JSON.stringify({ d5m: 'PASS', capture, texts: canned, httpRequests: requests.length, sourceHashes }) + '\n');
+   if (selectionMode) {
+     const timing = JSON.parse(readFileSync(join(gpuTimingRoot, 'gpu-timing-CUDA-Qwen3-Embedding-8B.json'), 'utf8'));
+     assert.equal(timing.documentBarMs, 325); assert.equal(timing.queryBarMs, 262); assert.equal(timing.backend, 'CUDA');
+     assert.equal(timing.deviceName, deviceName); assert.equal(timing.verdict, 'fast_enough');
+   }
+   realWrite(JSON.stringify({ d5m: 'PASS', capture, texts: canned, httpRequests: requests.length, addedWarmRequests: requests.length - originalRequests.length, sourceHashes }) + '\n');
   }
-} finally { input.emit('end'); await running.catch((error: unknown) => { if (!failSentinel) throw error; }); }
+} finally { input.emit('end'); await running.catch((error: unknown) => { if (!failSentinel && !failWarm && !wrongName) throw error; }); }

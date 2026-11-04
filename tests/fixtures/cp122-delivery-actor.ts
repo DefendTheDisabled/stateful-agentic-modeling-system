@@ -103,7 +103,7 @@ try {
   for (const text of [...texts.documents, ...texts.queries]) assert(!json.includes(text));
   assert.equal(report.starts.length, 1);
   if (mode === 'good') {
-    assert.equal(report.documents.misses.length + report.queries.misses.length, 0); assert.equal(sentinelCalls, 8);
+    assert.equal(report.documents.misses.length + report.queries.misses.length, 0); assert.equal(sentinelCalls, 9); // eight checks plus warmed q256 for the new verdict
     assert.equal(readFileSync(join(output, 'documents.f32')).length, 2 * 1024 * 4); assert.equal(readFileSync(join(output, 'queries.f32')).readFloatLE(0), 1);
     assert.equal(report.starts[0].sentinels, 'passed'); assert.equal(report.timingVerdict.backend, 'Vulkan');
     assert(calls.some(call => call.kind === 'document_batch' && call.serviceClass === 'background' && call.items === 2));

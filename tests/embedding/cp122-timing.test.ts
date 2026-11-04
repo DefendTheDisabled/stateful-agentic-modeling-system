@@ -13,14 +13,20 @@ import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 const key: GpuTimingKey = { backend: 'CUDA', binding: 'llamacpp-cuda/q8_0', modelManifest: QWEN3_8B_GGUF.sha256,
   deviceName: 'Public fixture GPU', totalMiB: 16311, machineId: '1'.repeat(32), build: gpuTimingBuild('win32')! };
-test('T7 times exactly the 256-character query and 2048-character document, no extra inference; failed checks give no evidence', async () => {
+test('T7 warms q256 after all eight checks; d2048 remains eighth; no extra inference without a verdict', async () => {
   let clock = 0, clocks = 0; const calls: string[] = [];
   const result = await runTimedSentinels(QWEN3_8B_CALIBRATION.sentinels, async s => {
     calls.push(`${s.kind}:${s.text.length}`); clock += s.kind === 'query' && s.text.length === 256 ? 262 : s.kind === 'document' && s.text.length === 2048 ? 325 : 2000; return true;
   }, ok => ok, true, () => { clocks++; return clock; });
-  expect(result).toEqual({ passed: true, timing: { queryMs: 262, documentMs: 325 } }); expect(calls).toHaveLength(8); expect(clocks).toBe(4);
-  expect(await runTimedSentinels(QWEN3_8B_CALIBRATION.sentinels, async () => true, ok => ok, false,
+  expect(result).toEqual({ passed: true, timing: { queryMs: 262, documentMs: 325 } }); expect(calls).toHaveLength(9); expect(clocks).toBe(4);
+  expect(calls.at(-2)).toBe('document:2048'); expect(calls.at(-1)).toBe('query:256');
+  let ordinary = 0;
+  expect(await runTimedSentinels(QWEN3_8B_CALIBRATION.sentinels, async () => { ordinary++; return true; }, ok => ok, false,
     () => { throw new Error('existing verdict must not time again'); })).toEqual({ passed: true, timing: null });
+  expect(ordinary).toBe(8);
+  let rerun = 0;
+  expect(await runTimedSentinels(QWEN3_8B_CALIBRATION.sentinels, async () => ++rerun !== 9, ok => ok, true)).toEqual({ passed: false });
+  expect(rerun).toBe(9); // a wrong warmed vector refuses, not a successful timing record
   expect(await runTimedSentinels(QWEN3_8B_CALIBRATION.sentinels, async s => !(s.kind === 'document' && s.text.length === 2048), ok => ok, true)).toEqual({ passed: false });
   for (const clock of [() => Number.NaN, () => { throw new Error('synthetic clock fault'); }])
     expect(await runTimedSentinels(QWEN3_8B_CALIBRATION.sentinels, async () => true, ok => ok, true, clock)).toEqual({ passed: true, timing: null });
@@ -117,6 +123,9 @@ test.skipIf(process.platform !== 'win32')('T7 actual native fake-server path wri
   const failureRoot = createIsolatedTestDir('cp122-native-bad-sentinel-');
   expect(await run('timing-fail', failureRoot)).toMatchObject({ timing: 'FAILURE_GUARDED', sentinelCalls: 8 });
   expect(existsSync(join(failureRoot, 'gpu-facts', gpuTimingFile('CUDA', key.modelManifest)))).toBe(false);
+  const warmFailureRoot = createIsolatedTestDir('cp122-native-bad-warmed-sentinel-');
+  expect(await run('timing-warm-fail', warmFailureRoot)).toMatchObject({ timing: 'FAILURE_GUARDED', sentinelCalls: 9 });
+  expect(existsSync(join(warmFailureRoot, 'gpu-facts', gpuTimingFile('CUDA', key.modelManifest)))).toBe(false);
   const clockRoot = createIsolatedTestDir('cp122-native-clock-fault-');
   expect((await run('timing-clock-fail', clockRoot)).d5m).toBe('PASS');
   expect(existsSync(join(clockRoot, 'gpu-facts', gpuTimingFile('CUDA', key.modelManifest)))).toBe(false);

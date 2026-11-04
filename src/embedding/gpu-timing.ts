@@ -84,10 +84,17 @@ export async function runTimedSentinels<T>(sentinels: SpaceCalibration['sentinel
   const readClock = () => { try { return clock(); } catch { return Number.NaN; } };
   let queryMs: number | undefined, documentMs: number | undefined;
   for (const sentinel of sentinels) {
-    const target = capture && (sentinel.kind === 'query' && sentinel.text.length === 256 || sentinel.kind === 'document' && sentinel.text.length === 2048);
+    const target = capture && sentinel.kind === 'document' && sentinel.text.length === 2048;
     const before = target ? readClock() : 0, result = await run(sentinel), elapsed = target ? readClock() - before : 0;
     if (!check(result, sentinel)) return { passed: false };
-    if (target) { if (sentinel.kind === 'query') queryMs = elapsed; else documentMs = elapsed; }
+    if (target) documentMs = elapsed;
+  }
+  if (capture) {
+    // The first q256 can pay lazy shape/pipeline setup. Retake it only after the complete known-answer grid is warm.
+    const query = sentinels.find(s => s.kind === 'query' && s.text.length === 256);
+    if (!query) return { passed: false };
+    const before = readClock(), result = await run(query); queryMs = readClock() - before;
+    if (!check(result, query)) return { passed: false };
   }
   return { passed: true, timing: capture && finiteTime(queryMs) && finiteTime(documentMs) ? { queryMs, documentMs } : null };
 }
