@@ -390,6 +390,11 @@ export const SEARCH_PASSAGES_PER_ROW = 3;
 export const SEARCH_PASSAGE_ROW_BYTES = 2000;
 /** CP-stm-099: most UTF-8 bytes of a partial row's `opening` (shown when it has no summary). */
 export const SEARCH_EXCERPT_BYTES = 300;
+/**
+ * CP-stm-120 M1: most UTF-8 bytes of an OWL lane row's `passage` when the page makes room for lane rows (an excerpt from
+ * the span's start, its closing ellipsis included). The row keeps the whole span's coordinates and marks the passage partial.
+ */
+export const SEARCH_LANE_EXCERPT_BYTES = 600;
 /** CP-stm-099 Part D: most UTF-8 bytes of a session-search excerpt's span (W). */
 export const SESSION_EXCERPT_WINDOW_BYTES = 300;
 /** CP-stm-099 Part D: most UTF-8 bytes of a session-search excerpt's section label (H). */

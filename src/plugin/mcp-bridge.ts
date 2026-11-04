@@ -36,7 +36,7 @@ import { presentSessionSearch } from './session-search-page.js';
 import { SEARCH_RANKING_FAMILY, SESSION_SEARCH_MAX_RESULTS } from '../constants.js';
 import {
   recordSearchObservation, recordFetchObservation, recordFileSearchObservation, fileSearchObservationProcessCounters,
-  readObservationWatermark, observationErrorCode, observeNonfatally, owlDeliveryOf, type ObservationSite,
+  readObservationWatermark, observationErrorCode, observeNonfatally, owlDeliveryOf, searchTiming, type ObservationSite,
 } from './search-observations.js';
 import { fileSearchRegime } from './file-search-regime.js';
 import { FILE_SEARCH_MAX_RESULTS } from '../constants.js';
@@ -368,14 +368,19 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         // CP-stm-114: the same delivery container the native tool supplies, so both surfaces present and record one page.
         const stateSearchPage: StateSearchPage = {};
         let owlSink: OwlSinkOut | undefined;
+        // CP-stm-120 M2: the search's and the page's own time (performance clock); null until measured.
+        let searchMs: number | null = null, presentMs: number | null = null;
         try {
           const facts = new Map<string, EntryPresentationFacts>();
+          const searchStarted = performance.now();
           result = await hybridSearch(db, params as unknown as SearchInput, embeddingProvider, searchContext, vecAvailable, federationDb,
             resolvedConfig, undefined, undefined, observation, facts, stateSearchPage);
+          searchMs = performance.now() - searchStarted;
           owlSink = stateSearchPage.owl;
           // CP-stm-099 §4.4: presentation is inside the search-error path; the same threshold as native calls.
           // OWL captures the selected 8B provider's call loss; the base provider describes nomic.
           const annotated = stateSearchPage.regime?.startsWith('owl') ? result : withSemanticUnavailable(result, embeddingProvider);
+          const presentStarted = performance.now();
           page = presentSearchPage(annotated as typeof result & Record<string, unknown>, {
             query: typeof params.query === 'string' ? params.query : '', route: observation.route,
             offset: searchOffset(params as unknown as SearchInput), facts,
@@ -384,6 +389,8 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
             noteClauses: rows => ({ ...citedCurrencyNoteClauses(rows), meaning_cue: meaningCue(annotated) }),
             owl: owlRenderingOf(owlSink, stateSearchPage.laneParents),
           });
+          // The bridge returns the page object (the host serializes it); its layout time is the presenter's.
+          presentMs = performance.now() - presentStarted;
         } catch (error) {
           recordBridgeSearch(error);
           throw error;
@@ -408,6 +415,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
             regimeReason: observation.regime_reason,
             spaceMetadataUnavailable: result?.space_metadata_unavailable,
             owl: error === null && page ? owlDeliveryOf(owlSink, Array.isArray(page.value.results) ? page.value.results : []) : null,
+            timing: searchMs === null ? null : searchTiming(searchMs, observation.query_vector_ms, error === null ? presentMs : null),
           }));
         }
       },

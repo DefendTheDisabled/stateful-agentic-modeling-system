@@ -63,7 +63,9 @@ import {
   owlEntryModel, owlExactGroup, owlExactNeedle, owlEntryIdOrder, owlIdf, owlLaneSize, owlLaneSpan, owlNulls, owlQueryTerms, owlScoreCall,
   owlWindowSpan, OwlWindowCache, validateOwlParams, type OwlCallResult, type OwlEntryModel, type OwlEntryText, type OwlParams, type OwlRowInput,
 } from './search-owl.js';
-import { OWL_CORPUS, OwlCorpusCall, owlCorpusEnsure, owlCorpusUsable, owlPageMemoToken, type OwlCorpusRow } from './search-owl-corpus.js';
+import {
+  OWL_CORPUS, OwlCorpusCall, owlCorpusEnsure, owlCorpusUsable, owlPageMemoToken, type OwlCorpusCallTelemetry, type OwlCorpusRow, type OwlCorpusUncached,
+} from './search-owl-corpus.js';
 import { callNulls, type CallNulls, type NullRow } from './search-meaning.js';
 import { coverage as coverageOf, queryTerms } from './search-coverage.js';
 import type { Idf } from './search-coverage.js';
@@ -305,6 +307,8 @@ export interface SearchTargetObservation {
   tokenize_ms: number | null;
   total_matches: number;
   owl?: { exact: 'exact' | 'fallthrough' | 'none'; space: string; meaning: boolean; span_refused: number };
+  /** CP-stm-120 M2 (payload v4): an OWL pass's retained-corpus use ({ state: 'uncached' } when it ranked without the corpus); absent for other families and fallbacks. */
+  owl_corpus?: OwlCorpusCallTelemetry | OwlCorpusUncached;
   page: Array<{
     entry_id: string; rank: number; final_score: number; cosine: number | null; coverage: number | null;
     word_rank: number | null; meaning_rank: number | null; physical_word: boolean | null; physical_vector: boolean | null; trigger: boolean;
@@ -441,8 +445,13 @@ type StateList = 'keyword' | 'meaning' | 'importance' | 'trigger';
 type StateContext = { session_index: number; current_phase: string | null; project_id: string; project_uuid?: string };
 
 /** Both scope paths share one query producer; only their existing readiness/order gates differ. */
-function embedStateQuery(embeddingProvider: EmbeddingProvider, query: string): Promise<QueryVectorResult> {
-  return queryVector(embeddingProvider, query, 'sams_search');
+function embedStateQuery(embeddingProvider: EmbeddingProvider, query: string, onElapsed?: (ms: number) => void): Promise<QueryVectorResult> {
+  return queryVector(embeddingProvider, query, 'sams_search', onElapsed ? { onElapsed } : {});
+}
+
+/** CP-stm-120 M2: adds a query-vector wait to the call's observation. */
+function vectorWaitInto(observation: SearchCallObservation | undefined): ((ms: number) => void) | undefined {
+  return observation ? (ms) => { observation.query_vector_ms = (observation.query_vector_ms ?? 0) + ms; } : undefined;
 }
 
 /**
@@ -455,6 +464,8 @@ export interface SearchCallObservation {
   regime_reason?: StateSearchRegimeReason;
   route: 'inactive_type' | 'exact_id' | 'metadata' | 'no_word_query' | 'ranked' | null;
   targets: Array<{ project_id: string; observation: SearchTargetObservation | null }>;
+  /** CP-stm-120 M2: milliseconds this call waited for query vectors (summed when planning tried more than one space); absent: none requested. */
+  query_vector_ms?: number;
 }
 
 /**
@@ -529,7 +540,7 @@ export async function hybridSearch(
 ): Promise<SearchOutput> {
   const cc = resolveCcProfile(tuning); // The existing hook rejects invalid profiles before I/O.
   const family = resolveSearchFamily(tuning);
-  if (observation) { observation.family = family; observation.route = null; observation.targets = []; delete observation.regime; delete observation.regime_reason; }
+  if (observation) { observation.family = family; observation.route = null; observation.targets = []; delete observation.regime; delete observation.regime_reason; delete observation.query_vector_ms; }
   // These are per-call output containers, not cursors. A reused holder must not
   // carry an earlier OWL lane/regime into an address, metadata or legacy call.
   if (page) { delete page.owl; delete page.regime; delete page.laneParents; }
@@ -572,9 +583,11 @@ export async function hybridSearch(
   if (observation) observation.route = queryMode ? 'ranked' : 'metadata';
   // The plain local request preserves the home pipeline's embedding order and failure behavior.
   if (!decision.report) {
+    const vectorWait = vectorWaitInto(observation);
     const out = await searchStateProject(db, input, embeddingProvider, sessionContext,
       vecAvailable, federationDb, config, delivery, tuning, observe || presentation || page
-        ? { ...(observe ? { observe: observe(projectId) } : {}), ...(presentation ? { presentation } : {}), ...(page ? { page } : {}) } : undefined);
+        ? { ...(observe ? { observe: observe(projectId) } : {}), ...(presentation ? { presentation } : {}), ...(page ? { page } : {}),
+          ...(vectorWait ? { vectorWait } : {}) } : undefined);
     if (observation && page?.regime) { observation.regime = page.regime; if (page.regime.startsWith('owl')) observation.family = 'owl'; }
     if (observation && queryMode && observation.targets.length === 0) observation.route = 'no_word_query';
     return out;
@@ -614,14 +627,14 @@ export async function hybridSearch(
       held.set(project.id, { db: lease.db, usable: lease.vecLoaded });
       return { db: lease.db, projectId: project.result_id, meaning: lease.vecLoaded };
     });
-    plan = await prepareStateSearch(homes, embeddingProvider, input.query!);
+    plan = await prepareStateSearch(homes, embeddingProvider, input.query!, vectorWaitInto(observation));
     if (page) page.regime = plan.regime;
     if (observation) { observation.regime = plan.regime; if (plan.regimeReason) observation.regime_reason = plan.regimeReason; if (plan.owl) observation.family = 'owl'; }
   }
   // Query inference is call-level, outside every project's failure catch.
   const queryResult = plan?.query ?? (queryMode && embeddingProvider
     && scope.projects.some(project => !project.home || vecAvailable !== false)
-    ? await embedStateQuery(embeddingProvider, input.query!) : { vector: null, space: null });
+    ? await embedStateQuery(embeddingProvider, input.query!, vectorWaitInto(observation)) : { vector: null, space: null });
   const candidates: Array<{ row: SearchResult; position: number; order: number; modified: string }> = [];
   const projectTraces: Record<string, SearchTrace> = {};
   const homeDelivery = delivery ? new Map<string, DeliveredEntryState>() : undefined;
@@ -823,6 +836,8 @@ export interface StateProjectSearchOptions {
   observe?: (observation: SearchTargetObservation | null) => void;
   /** CP-stm-099: filled with the returned rows' presentation facts when supplied. */
   presentation?: Map<string, EntryPresentationFacts>;
+  /** CP-stm-120 M2: told each query-vector wait this project's pass makes itself (the call's timing); never read by ranking. */
+  vectorWait?: (ms: number) => void;
 }
 
 /** Production delivery alongside ranked results, not a tool/config tuning surface. */
@@ -935,7 +950,7 @@ export async function searchStateProject(
   async function embedCurrentQuery(): Promise<Float32Array | null> {
     if (options && ('queryEmbedding' in options || 'queryResult' in options)) return queryResult.vector;
     if (!embeddingProvider || vecAvailable === false) return null;
-    queryResult = await embedStateQuery(embeddingProvider, query);
+    queryResult = await embedStateQuery(embeddingProvider, query, options?.vectorWait);
     return queryResult.vector;
   }
 
@@ -1527,7 +1542,7 @@ async function b2Search(
       // Planning may call either provider. Keep raw local throws in the existing L1 boundary,
       // with an attempted null query so fallback never retries the failed provider.
       attempted = true;
-      plan = await prepareStateSearch([{ db, projectId, meaning: vecAvailable !== false }], embeddingProvider, query);
+      plan = await prepareStateSearch([{ db, projectId, meaning: vecAvailable !== false }], embeddingProvider, query, options?.vectorWait);
     }
     if (plan) {
       options = { ...options, queryResult: plan.query };
@@ -1541,7 +1556,7 @@ async function b2Search(
     else if (!embeddingProvider && !supplied) progress.meaning = 'no_provider';
     else {
       attempted = true;
-      if (!supplied) queryResult = await embedStateQuery(embeddingProvider!, query); // before the read snapshot
+      if (!supplied) queryResult = await embedStateQuery(embeddingProvider!, query, options?.vectorWait); // before the read snapshot
       queryEmbedding = queryResult.vector;
       progress.meaning = queryEmbedding === null ? 'embedding_unavailable' : 'not_run';
     }
@@ -1929,6 +1944,9 @@ async function b2Search(
   } finally {
     activeCorpus.value?.finish();
   }
+  // CP-stm-120 M2: the pass's corpus use, read after finish() (an L1 fallback reports none: it ranked without the corpus).
+  if (activeCorpus.value && evaluated.observation.path === 'owl-corpus') evaluated.observation.owl_corpus = activeCorpus.value.telemetry();
+  else if (evaluated.observation.coverage_store === 'owl-uncached') evaluated.observation.owl_corpus = { state: 'uncached' };
   if (evaluated.trace) tuning?.trace?.(evaluated.trace);
   if (delivery) for (const [id, state] of evaluated.delivery) delivery.set(id, state);
   // CP-083 reported mode: what this project's evaluated pass actually executed (healthy-empty is success, not failure).

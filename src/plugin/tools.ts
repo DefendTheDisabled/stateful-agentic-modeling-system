@@ -89,7 +89,7 @@ import { presentSessionSearch } from './session-search-page.js';
 import { presentFileSearchPage } from './file-search-page.js';
 import {
   recordSearchObservation, recordFetchObservation, recordFileSearchObservation, fileSearchObservationProcessCounters,
-  readObservationWatermark, observationErrorCode, observeNonfatally, owlDeliveryOf, type ObservationSite,
+  readObservationWatermark, observationErrorCode, observeNonfatally, owlDeliveryOf, searchTiming, type ObservationSite,
 } from './search-observations.js';
 import { fileSearchRegime } from './file-search-regime.js';
 import { FILE_SEARCH_MAX_RESULTS } from '../constants.js';
@@ -1223,6 +1223,9 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       let owlSink: OwlSinkOut | undefined;
       let text: string;
       let errorCode: string | null = null;
+      // CP-stm-120 M2: the search's and the page's own time (performance clock); null until measured.
+      let searchMs: number | null = null;
+      let presentMs = 0;
       try {
         const sessionContext = resolveSessionContext(deps, ctx);
         const { projectId, projectUuid, currentPhase } = readProjectMeta(deps.db);
@@ -1236,6 +1239,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         // its content, so the carrier row's revision describes what this call returned.
         const delivery = new Map<string, DeliveredEntryState>();
         const presentationFacts = new Map<string, EntryPresentationFacts>();  // CP-stm-099: summaries of the returned rows
+        const searchStarted = performance.now();
         const result = await hybridSearch(
           deps.db,
           args as unknown as SearchInput,
@@ -1250,6 +1254,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           presentationFacts,
           stateSearchPage,
         );
+        searchMs = performance.now() - searchStarted;
         observed = result;
         owlSink = stateSearchPage.owl;
         // CP-stm-099 §4.4: the presented page (every row, within the output budget). Mode 3 logs the raw rows it shows.
@@ -1257,6 +1262,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         // An OWL call's query result already describes the selected 8B provider. The tool-layer
         // provider is nomic and must not overwrite a healthy 8B result with nomic's realm outage.
         const annotated = stateSearchPage.regime?.startsWith('owl') ? result : withSemanticUnavailable(result, deps.embeddingProvider);
+        const presentStarted = performance.now();
         page = presentSearchPage(annotated as typeof result & Record<string, unknown>, {
           query: typeof (args as { query?: unknown }).query === 'string' ? (args as { query: string }).query : '',
           route: observation.route, offset: searchOffset(args as unknown as SearchInput), facts: presentationFacts,
@@ -1265,6 +1271,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           noteClauses: rows => ({ ...citedCurrencyNoteClauses(rows), meaning_cue: meaningCue(annotated) }),
           owl: owlRenderingOf(owlSink, stateSearchPage.laneParents),
         });
+        presentMs = performance.now() - presentStarted;
         // The map holds local reads only, keyed by entry ID: apply it only to results read from
         // this project (local results carry the search context's project_id; remote ones their
         // federation ID), so a remote result sharing an ID string never takes local status.
@@ -1283,7 +1290,9 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
             ...(local ? parent.state : {}) });
         }
         logMode3Retrievals(deps.db, returned, ctx.sessionID, deps.federationDb, undefined, ctx.messageID);  // CP-029.07; CP-stm-078 carrier
+        const formatStarted = performance.now();
         text = formatSearchOutputText(page.value);
+        presentMs += performance.now() - formatStarted;
       } catch (e: unknown) {
         samsDebug.warn('tools', 'sams_search failed', { error: e instanceof Error ? e.message : String(e) });
         errorCode = observationErrorCode(e);
@@ -1300,6 +1309,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         regimeReason: observation.regime_reason,
         spaceMetadataUnavailable: observed?.space_metadata_unavailable,
         owl: page && errorCode === null ? owlDeliveryOf(owlSink, Array.isArray(page.value.results) ? page.value.results : []) : null,
+        timing: searchMs === null ? null : searchTiming(searchMs, observation.query_vector_ms, page && errorCode === null ? presentMs : null),
       }));
       return text;
     },

@@ -257,20 +257,26 @@ describe('CP114 OWL delivery rendering', () => {
     const withLane = presentSearchPage({ results: rows, total_matches: 10 }, { ...opts(49152), owl: { lane, laneLabel: 'L' } });
     expect(plain.owl).toBeUndefined();
     expect((withLane.value.results as unknown[]).slice(0, 10)).toEqual(plain.value.results as unknown[]);
-    expect(withLane.owl).toEqual({ lane_shown: 2, lane_omitted: 0 });
+    expect(withLane.owl).toEqual({ lane_shown: 2, lane_omitted: 0, displaced_for_lane: 0 });
   });
-  test('page rows are never shortened for the lane; a lane row that does not fit is omitted and counted', () => {
-    const plain = presentSearchPage({ results: rows, total_matches: 10 }, opts(30000));
+  test('CP-stm-120 M1: a lane row that does not fit whole is delivered as an excerpt when the two lowest ranked rows step down', () => {
     const one = presentSearchPage({ results: rows, total_matches: 10 }, { ...opts(49152), owl: { lane: lane.slice(0, 1), laneLabel: 'L' } });
     const budget = new TextEncoder().encode(formatSearchOutputText(one.value)).length;
     const tight = presentSearchPage({ results: rows, total_matches: 10 }, { ...opts(budget), owl: { lane, laneLabel: 'L' } });
-    expect((tight.value.results as unknown[]).slice(0, 10)).toEqual(presentSearchPage({ results: rows, total_matches: 10 }, opts(budget)).value.results as unknown[]);
-    expect(tight.owl).toEqual({ lane_shown: 1, lane_omitted: 1 });
-    const ids = (tight.value.results as { entry_id: string }[]).map(x => x.entry_id);
-    expect(ids).toContain('u-1:50');
-    expect(ids).not.toContain('u-1:51');
-  });
-  test("a passages row whose window is not the head shows the window's span, marked partial when cut", () => {
+    const plain = presentSearchPage({ results: rows, total_matches: 10 }, opts(budget)).value.results as Record<string, unknown>[];
+    const out = tight.value.results as Record<string, unknown>[];
+    // ranks 1-8 are the lane-free page's rows; all ten ranked rows keep their order; only the lowest k = 2 step down
+    expect(out.slice(0, 8)).toEqual(plain.slice(0, 8));
+    expect(out.slice(0, 10).map(x => x.entry_id)).toEqual(rows.map(x => x.entry_id));
+    expect(out.slice(8, 10).map(x => x.shown)).toEqual(['passages', 'passages']); // lean lane rows need less room
+    expect(tight.owl).toEqual({ lane_shown: 2, lane_omitted: 0, displaced_for_lane: 2 });
+    expect(out.slice(10).map(x => x.entry_id)).toEqual(['u-1:50', 'u-1:51']);
+    expect(out.slice(10).map(x => 'summary' in x || 'opening' in x)).toEqual([false, false]); // funded rows: no entry summary
+    expect([out[10]!.span, out[10]!.passage, out[10]!.passage_partial]).toEqual([[0, 40], 'x'.repeat(40), undefined]); // short span: whole
+    expect([out[11]!.span, out[11]!.passage_partial]).toEqual([[0, 8000], true]);
+    expect(new TextEncoder().encode(out[11]!.passage as string).length).toBeLessThanOrEqual(600);
+    expect(new TextEncoder().encode(formatSearchOutputText(tight.value)).length).toBeLessThanOrEqual(budget);
+  });  test("a passages row whose window is not the head shows the window's span, marked partial when cut", () => {
     const long = result(99, filler(r, 4000));
     const span = { start: 100, end: 4100 };
     const page = presentSearchPage({ results: [long], total_matches: 1 }, { ...opts(49152), owl: { passages: new Map([['u-1:99', span]]), laneLabel: 'L' } });

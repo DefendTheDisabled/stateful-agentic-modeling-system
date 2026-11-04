@@ -132,7 +132,7 @@ describe('CP-099 Part A — row forms, page members, records', () => {
     const events = observations(w.localDb).filter(e => e.kind === 'search');
     expect(events[0].observation_id).toBe(ok.search_ref.split('/')[1]);
     expect(events[0].host_call_id).toBe('call_123');
-    expect(events[0].payload_version).toBe(3); // CP-stm-114: payload v3 adds regime / owl keys; every v2 key keeps its meaning
+    expect(events[0].payload_version).toBe(4); // CP-stm-114 v3 adds regime / owl keys, CP-stm-120 v4 timing and lane form; every v2 key keeps its meaning
     expect(events.at(-1)!.observation_id).toBe(bridgePage.search_ref.split('/')[1]);
     expect(events.at(-1)!.host_call_id).toBeNull();
   });

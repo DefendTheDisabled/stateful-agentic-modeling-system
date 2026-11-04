@@ -1,8 +1,8 @@
 /**
  * CP-stm-104 §3.2 queue health (b): the SAMS check funnel — lines written (the block ending a subagent session's
- * stored final message), forwarded (lines under `SAMS check reports:` in a state-manager session's opening message)
- * and recorded (this loop's L1 rows) — read from the host's stored messages within fixed bounds. Missing or bounded
- * sources make the figures partial or unknown, never zero.
+ * stored final message), forwarded (report lines under a SAMS check heading in a state-manager session's opening
+ * request, its first user message with non-synthetic text: CP-stm-120 M4) and recorded (this loop's L1 rows) — read
+ * from the host's stored messages within fixed bounds. Missing or bounded sources make the figures partial or unknown, never zero.
  */
 import type { Database } from 'bun:sqlite';
 import { normalizeLine } from '../repair/keys.js';
@@ -54,16 +54,37 @@ export function writtenLines(text: string): { lines: Array<{ kind: FunnelLine['k
   return { lines, sent };
 }
 
-/** Lines under `SAMS check reports:` in an opening message. */
+/**
+ * CP-stm-120 M4: a heading that introduces SAMS check lines in a request: a line beginning `SAMS check` and ending with a
+ * colon, as directors write it (`SAMS check reports:`, `SAMS check (forwarded verbatim from my subagent):`, `SAMS check:`),
+ * optionally bold or a Markdown heading. A sentence that only mentions SAMS check, or `SAMS check: sent to state-manager`, is not one.
+ */
+const FORWARD_HEADING = /^\s*(?:#{1,6}\s+)?\**\s*SAMS check\b[^\n]*:\s*\**\s*$/i;
+
+/**
+ * The SAMS check lines an opening message forwards (CP-stm-120 M4): the report lines (`misled:`, `stale:`, `unfindable:`,
+ * the line contract) that directly follow any SAMS check heading, outside code fences and quotes. Blank lines may precede
+ * the first line; a blank line after lines, or any other line, ends the block.
+ */
 export function forwardedLines(text: string): string[] {
-  const rows = text.split(/\r?\n/);
-  const at = rows.findIndex(row => /^\s*\**SAMS check reports:?\**\s*$/i.test(row));
-  if (at < 0) return [];
   const out: string[] = [];
-  for (const row of rows.slice(at + 1)) {
-    if (LINE.test(row)) { out.push(normalizeLine(row)); continue; }
-    if (row.trim() === '') { if (out.length) break; continue; }
-    break;
+  // A code fence opens with three or more backticks or tildes and closes only on a bare run of the same character at
+  // least as long (CommonMark), so an example nested in a longer fence or written with tildes stays inside it.
+  let fence: { ch: string; len: number } | null = null, under = false, taken = 0;
+  for (const row of text.split(/\r?\n/)) {
+    const delimiter = /^\s*(`{3,}|~{3,})(.*)$/.exec(row);
+    if (delimiter) {
+      const run = delimiter[1];
+      if (!fence) { fence = { ch: run[0], len: run.length }; under = false; }
+      else if (run[0] === fence.ch && run.length >= fence.len && delimiter[2].trim() === '') fence = null;
+      continue;
+    }
+    if (fence || /^\s*>/.test(row)) { under = false; continue; }
+    if (FORWARD_HEADING.test(row)) { under = true; taken = 0; continue; }
+    if (!under) continue;
+    if (LINE.test(row)) { out.push(normalizeLine(row)); taken++; continue; }
+    if (row.trim() === '') { if (taken) under = false; continue; }
+    under = false;
   }
   return out;
 }
@@ -113,8 +134,13 @@ export function readFunnel(input: FunnelInput): Funnel {
   if (sessions.some(s => !parent.has(s.id))) partial = true;
 
   const messageText = (session: string, order: 'first-user' | 'last-assistant'): { text: string; at: number } | null => {
+    // CP-stm-120 M4: the opening request is the first user message with text that is not synthetic; a synthetic-only
+    // message before it (a SAMS start notice) is not the request.
     const message = once(hostDb).query<{ id: string; time_created: number }, [string]>(order === 'first-user'
-      ? `SELECT id, time_created FROM message WHERE session_id = ? AND json_extract(data, '$.role') = 'user' ORDER BY time_created, id LIMIT 1`
+      ? `SELECT m.id, m.time_created FROM message m WHERE m.session_id = ? AND json_extract(m.data, '$.role') = 'user'
+           AND EXISTS (SELECT 1 FROM part p WHERE p.message_id = m.id AND json_extract(p.data, '$.type') = 'text'
+             AND COALESCE(json_extract(p.data, '$.synthetic'), 0) = 0)
+         ORDER BY m.time_created, m.id LIMIT 1`
       : `SELECT id, time_created FROM message WHERE session_id = ? AND json_extract(data, '$.role') = 'assistant' ORDER BY time_created DESC, id DESC LIMIT 1`).get(session);
     if (!message) return null;
     // Audit F11/C7: at most FUNNEL_MAX_MESSAGE_BYTES of UTF-8 text per message reach JavaScript. The parts' byte lengths
@@ -162,10 +188,13 @@ export function readFunnel(input: FunnelInput): Funnel {
     }
   } catch (error) { return { ...empty, reason: `host messages unreadable: ${error instanceof Error ? error.message : String(error)}` }; }
   const forwarded: Array<{ line: string; at: number }> = [];
+  let requestsNotFound = 0;
   try {
     for (const session of managers) {
       const message = messageText(session.id, 'first-user');
-      if (message) for (const line of forwardedLines(message.text)) forwarded.push({ line, at: message.at });
+      // CP-stm-120 M4: a state-manager session whose request cannot be found leaves the forwarded count incomplete.
+      if (!message) { requestsNotFound++; partial = true; continue; }
+      for (const line of forwardedLines(message.text)) forwarded.push({ line, at: message.at });
     }
   } catch (error) { return { ...empty, reason: `host messages unreadable: ${error instanceof Error ? error.message : String(error)}` }; }
 
@@ -173,8 +202,11 @@ export function readFunnel(input: FunnelInput): Funnel {
   const matched = relayable.filter(line => forwarded.some(f => f.line === line.line && f.at >= line.at && f.at - line.at <= FORWARD_WINDOW_MS));
   const byKind: Record<string, number> = {};
   for (const line of written) byKind[line.kind] = (byKind[line.kind] ?? 0) + 1;
+  const reason = requestsNotFound
+    ? `bounded or incomplete host reads; ${requestsNotFound} state-manager session${requestsNotFound === 1 ? '' : 's'} without a findable request`
+    : 'bounded or incomplete host reads';
   return {
-    state: partial ? 'partial' : 'complete', ...(partial ? { reason: 'bounded or incomplete host reads' } : {}),
+    state: partial ? 'partial' : 'complete', ...(partial ? { reason } : {}),
     written: written.length, written_by_kind: byKind, sent_markers: sentMarkers, forwarded: forwarded.length, recorded, misled_ratings: misled,
     forwarded_share_within_7_days: relayable.length ? matched.length / relayable.length : null,
     examples: { written: written.slice(-5).map(l => l.line), not_forwarded: relayable.filter(l => !matched.includes(l)).slice(-5).map(l => l.line) },
