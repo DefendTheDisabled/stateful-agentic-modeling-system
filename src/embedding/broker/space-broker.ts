@@ -61,6 +61,8 @@ export function spaceRuntimeDirectory(root: string, space: Pick<VectorSpace, 'sp
 }
 
 export interface SpaceBrokerOptions {
+  /** Explicit computer record root. Worker environments intentionally do not inherit XDG_STATE_HOME. */
+  readonly gpuTimingRoot?: string;
   /** One immutable device/backend snapshot. A pin changes only its model identity. */
   readonly llamaSelection?: LlamaLaunchSelection;
   readonly embeddingMode?: 'gpu' | 'cpu_only';
@@ -116,7 +118,6 @@ export type SpaceBrokerResult =
   | { readonly ok: true; readonly composition: BrokerComposition; readonly unitItems: LlamaUnitItems }
   | { readonly ok: false; readonly reason: 'space_unavailable_here' | 'binding_not_admitted' | 'realm_composition_conflict' };
 
-/** Only the 8B space has an engine binding in this build. */
 /** The composition's static refusals, process-free (shared with spaceServableHere): binding, mode, platform, U. */
 export function spaceBrokerPrecondition(space: VectorSpace, options: SpaceBrokerOptions,
   platform: { readonly os: string; readonly arch: string } = { os: process.platform, arch: process.arch }):
@@ -167,6 +168,7 @@ export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptio
     llamaUnitItems: unitItems,
     // Preserve the old incumbent argv when no detection snapshot was supplied.
     ...(options.llamaSelection || space.modelManifest !== QWEN3_8B_GGUF.sha256 ? { llamaSelection: selection } : {}),
+    ...(options.gpuTimingRoot === undefined ? {} : { gpuTimingRoot: options.gpuTimingRoot }),
     ...(options.artifactReceiptPath === undefined ? {} : { artifactReceiptPath: options.artifactReceiptPath }),
     lockWaitMs: SUPERVISOR_TEARDOWN_LOCK_WAIT_MS,
     startWaitMs: LLAMA_START_WAIT_MS,

@@ -533,8 +533,8 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
       report.embedding_service.mode = deps.embeddingProvider.embeddingMode ?? 'gpu';
       report.embedding_service.mode_source = deps.embeddingProvider.embeddingModeSource ?? 'default';
       const selected = deps.embeddingProvider.embeddingDefaultSelection;
-      if (process.platform === 'linux' && selected) {
-        const current = readDefaultSelectionFacts('linux', { runtimeRoot: dirname(selected.facts.recordPath) });
+      if (selected) {
+        const current = readDefaultSelectionFacts(selected.facts.platform ?? process.platform, { runtimeRoot: dirname(selected.facts.recordPath) });
         report.embedding_service.default_selection = defaultSelectionStatusText(selected, current);
       }
       report.embedding_service.gpu = gpu;

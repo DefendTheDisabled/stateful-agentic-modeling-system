@@ -346,6 +346,7 @@ export type WorkerHostDiagnosticSink = (event: WorkerHostDiagnostic, detail?: st
 /* ------------------------------------------------------------------------- */
 
 export interface WorkerHostConfig {
+  readonly gpuTimingRoot?: string;
   readonly llamaUnitItems?: 1 | 2 | 4 | 8;
   readonly llamaSelection?: LlamaLaunchSelection;
   readonly artifactReceiptPath?: string;
@@ -1100,6 +1101,7 @@ export class BrokerWorkerHost implements WorkerHost {
         WORKER_MODELS_ROOT_FLAG, this.config.cacheRoot,
         ...(provider === 'llamacpp-cuda' ? ['--unit-items', String(this.config.llamaUnitItems ?? 1),
           ...llamaSelectionArguments(this.config.llamaSelection),
+          ...(this.config.gpuTimingRoot === undefined ? [] : ['--gpu-timing-root', this.config.gpuTimingRoot]),
           ...(this.config.artifactReceiptPath === undefined ? [] : ['--artifacts-receipt', this.config.artifactReceiptPath])] : [])],
     });
     if (!spec.ok) throw new Error(`worker launch spec: ${spec.reason}`);

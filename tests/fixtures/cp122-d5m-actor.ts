@@ -7,12 +7,13 @@ import ts from 'typescript';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { resolve, join, basename } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const fixturePath = join(import.meta.dir, 'cp122-d5m.json');
 const capture = process.argv[2] === 'base';
+const timingMode = process.argv[2]?.startsWith('timing-') === true, failSentinel = process.argv[2] === 'timing-fail';
 const root = capture ? 'C:/ai-work/DTD/_agent-worktrees/state-model/state-model/cp122-n2/base/sams' : resolve(import.meta.dir, '../..');
 const sha = (bytes: string | Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const inputPath = 'C:/Users/Sean/AppData/Local/Temp/opencode/embedding-bakeoff-g1-20261024-2121/inputs.json';
@@ -38,6 +39,14 @@ function replaceBody(code: string, name: string, body: string): string {
   return code.slice(0, original.getStart(parsed)) + body + code.slice(original.end);
 }
 plugin({ name: 'cp122-d5m-only-boundaries', setup(build) {
+  build.onLoad({ filter: /[/\\]embedding[/\\]gpu-timing\.ts$/ }, async args => {
+    let code = await Bun.file(args.path).text();
+    if (process.argv[2] === 'timing-clock-fail') {
+      const needle = 'clock: () => number = () => performance.now()'; assert.equal(code.split(needle).length, 2);
+      code = code.replace(needle, "clock: () => number = () => { throw new Error('synthetic clock fault'); }");
+    }
+    return { contents: code, loader: 'ts' };
+  });
   build.onLoad({ filter: /[/\\]src[/\\](?:core[/\\]model-artifacts|embedding[/\\]broker[/\\](?:llama-native|worker-llama))\.ts$/ }, async args => {
     let code = await Bun.file(args.path).text(); sourceHashes[basename(args.path)] = sha(code);
     if (args.path.endsWith('model-artifacts.ts')) code = replaceBody(code, 'verifyModelArtifacts', '{ return { ok: true }; }');
@@ -51,7 +60,7 @@ plugin({ name: 'cp122-d5m-only-boundaries', setup(build) {
 } });
 
 const launches: string[][] = [], requests: any[] = [];
-let alias = '', modelPath = '', key = '', canned = 0;
+let alias = '', modelPath = '', key = '', canned = 0, sentinelCalls = 0;
 const closedStream = (text: string) => new ReadableStream<Uint8Array>({ start(c) { if (text) c.enqueue(Buffer.from(text)); c.close(); } });
 Object.defineProperty(Bun, 'spawnSync', { value: () => { throw new Error('D5M_FORBIDS_PROCESS_EXECUTION'); } });
 Object.defineProperty(Bun, 'spawn', { value: (argv: string[], options: any) => {
@@ -80,7 +89,10 @@ globalThis.fetch = (async (url: string, init: RequestInit) => {
   if (path === '/tokenize') { assert.equal(JSON.parse(body!).add_special, true); return response({ tokens: [42, 151643] }); }
   assert.equal(path, '/v1/embeddings');
   const parsed = JSON.parse(body!); assert.equal(parsed.input.length, 1);
-  const vector = sentinels.get(parsed.input[0]) ?? nativeRows[canned++]; assert(vector);
+  let vector = sentinels.get(parsed.input[0]);
+  if (vector) { sentinelCalls++; if (failSentinel && sentinelCalls === 8) vector = vector.map(value => -value); }
+  else vector = nativeRows[canned++];
+  assert(vector);
   return response({ data: [{ index: 0, embedding: vector }] });
 }) as typeof fetch;
 
@@ -101,11 +113,19 @@ Object.defineProperty(process.stdout, 'write', { configurable: true, writable: t
   frameReader.push(bytes); frames.push(...frameReader.drain()); return true;
 } });
 const input = Object.assign(new EventEmitter(), { pause() {} }); Object.defineProperty(process, 'stdin', { value: input });
-const running = runLlamaWorker({ modelsRoot: 'C:/ai-work/DTD/_agent-worktrees/state-model/state-model/cp122-n2/worktree/sams/tests/fixtures/cp122-d5m-models', unitItems: 1 });
+const gpuTimingRoot = join(process.cwd(), 'gpu-facts');
+const running = runLlamaWorker({ modelsRoot: 'C:/ai-work/DTD/_agent-worktrees/state-model/state-model/cp122-n2/worktree/sams/tests/fixtures/cp122-d5m-models', unitItems: 1,
+  ...(timingMode ? { gpuTimingRoot } : {}) });
 running.catch(() => {});
 input.emit('data', encodeRequestFrame(encodeWorkerRelease('a'.repeat(32))));
 const wait = async () => { for (let i = 0; !frames.length && i < 1000; i++) await Bun.sleep(2); assert(frames.length, 'worker frame must arrive'); return frames.shift()!; };
 try {
+  if (failSentinel) {
+    await assert.rejects(running, (error: any) => error.kind === 'model_setup_refused' && error.cause === 'sentinel');
+    assert.equal(sentinelCalls, 8);
+    assert.equal(existsSync(join(gpuTimingRoot, 'gpu-timing-CUDA-Qwen3-Embedding-8B.json')), false);
+    realWrite(JSON.stringify({ timing: 'FAILURE_GUARDED', sentinelCalls }) + '\n');
+  } else {
   const ready = JSON.parse((await wait()).json); assert.equal(ready.status, 'ready'); assert.deepEqual(ready.executionProfile, profile);
   const vectors: string[] = [];
   for (let i = 0; i < source.texts.length; i++) {
@@ -121,4 +141,5 @@ try {
   if (capture) writeFileSync(fixturePath, JSON.stringify({ ...source, baseSourceHashes: sourceHashes, captureSha256: sha(JSON.stringify(observed)), capture: observed }, null, 2) + '\n');
   else { assert.equal(sha(JSON.stringify(source.capture)), source.captureSha256); assert.deepEqual(observed, source.capture); }
   realWrite(JSON.stringify({ d5m: 'PASS', capture, texts: canned, httpRequests: requests.length, sourceHashes }) + '\n');
-} finally { input.emit('end'); await running; }
+  }
+} finally { input.emit('end'); await running.catch((error: unknown) => { if (!failSentinel) throw error; }); }

@@ -13,6 +13,8 @@ export interface LlamaModel {
   readonly artifact: ModelArtifact; readonly weights: string; readonly bytes: number;
   readonly nativeDims: number; readonly dimensions: 1024; readonly label: string; readonly spaceId: string;
   readonly enabled: boolean; readonly addedMiB: Readonly<Partial<Record<1 | 2 | 4 | 8, number>>>;
+  /** An allocated placeholder is not a completed P2 measurement. */
+  readonly memoryQualified: boolean;
   readonly calibration: SpaceCalibration | null; readonly sentinelAsset: string;
   readonly owl: LlamaOwlProfile | null; readonly refusalLimit: 4095;
 }
@@ -62,21 +64,21 @@ export const QWEN3_06B_CALIBRATION: SpaceCalibration = Object.freeze({
   sentinelProvenance: sentinelSourceForModel(QWEN3_06B_GGUF.sha256) ?? undefined,
 });
 function model(artifact: ModelArtifact, size: string, nativeDims: number, enabled: boolean,
-  addedMiB: LlamaModel['addedMiB'], calibration: SpaceCalibration | null, owl: LlamaOwlProfile | null, sentinelAsset: string): LlamaModel {
+  addedMiB: LlamaModel['addedMiB'], calibration: SpaceCalibration | null, owl: LlamaOwlProfile | null, sentinelAsset: string, memoryQualified: boolean): LlamaModel {
   const modelName = `Qwen3-Embedding-${size}`;
   return Object.freeze({ artifact, modelName, modelId: `Qwen/${modelName}-GGUF`, friendlyName: `Qwen3-${size}`,
     weights: `${modelName}-Q8_0.gguf`, bytes: artifact.bytes, nativeDims, dimensions: 1024,
-    ...llamaSpaceIdentity(modelName, artifact.sha256), enabled, addedMiB: Object.freeze(addedMiB), calibration,
+    ...llamaSpaceIdentity(modelName, artifact.sha256), memoryQualified, enabled, addedMiB: Object.freeze(addedMiB), calibration,
     owl: owl && Object.freeze(owl), sentinelAsset, refusalLimit: 4095 });
 }
 export const LLAMA_MODELS: Readonly<Record<string, LlamaModel>> = Object.freeze({
   [QWEN3_8B_GGUF.sha256]: model(QWEN3_8B_GGUF, '8B', 4096, true, { 1: 8812, 2: 9388, 4: 10540, 8: 12365 },
-    QWEN3_8B_CALIBRATION, { t: 0.3824114946927753, mu: 0.36434217479078, sigma: 0.0575440949583295 }, 'llama-sentinels-data.json'),
+    QWEN3_8B_CALIBRATION, { t: 0.3824114946927753, mu: 0.36434217479078, sigma: 0.0575440949583295 }, 'llama-sentinels-data.json', true),
   // P2/P4 pending: the director's 5250 MiB provisional value, U=1 ONLY. No invented calibration.
-  [QWEN3_4B_GGUF.sha256]: model(QWEN3_4B_GGUF, '4B', 2560, false, { 1: 5250 }, null, null, 'llama-sentinels-4b-data.json'),
+  [QWEN3_4B_GGUF.sha256]: model(QWEN3_4B_GGUF, '4B', 2560, false, { 1: 5250 }, null, null, 'llama-sentinels-4b-data.json', false),
   // P3 pending. P5 constants above are sourced; the empty sentinel asset keeps the tier disabled.
   [QWEN3_06B_GGUF.sha256]: model(QWEN3_06B_GGUF, '0.6B', 1024, false, { 1: 1306 }, QWEN3_06B_CALIBRATION,
-    { t: 0.3596878429120827, mu: 0.33385717823287914, sigma: 0.057985677163439615 }, 'llama-sentinels-06b-data.json'),
+    { t: 0.3596878429120827, mu: 0.33385717823287914, sigma: 0.057985677163439615 }, 'llama-sentinels-06b-data.json', true),
 });
 export function llamaModel(manifest: string): LlamaModel | null {
   return Object.hasOwn(LLAMA_MODELS, manifest) ? LLAMA_MODELS[manifest]! : null;
@@ -89,7 +91,7 @@ function modelEnabled(model: LlamaModel): boolean {
   const c = model.calibration;
   const values = c && [c.searchAdmissionLowerBound, c.b2cAdmission, c.b2cMeaningLow, c.b2cMeaningHigh, c.b2cAlpha,
     c.startMatch, c.duplicate, c.mergeCoherence, c.mode2?.novelty, c.mode2?.semantic, c.mode2?.activation];
-  return model.enabled && !!model.owl && !!c && c.spaceId === model.spaceId && c.queryPreparationId === 'qi1'
+  return model.enabled && model.memoryQualified && !!model.owl && !!c && c.spaceId === model.spaceId && c.queryPreparationId === 'qi1'
     && !!values?.every(v => !!v && Number.isFinite(v.value) && !!v.method && !!v.provenance)
     && [model.owl.t, model.owl.mu, model.owl.sigma, model.addedMiB[1]].every(n => Number.isFinite(n))
     && model.owl.sigma > 0 && c.b2cMeaningHigh.value > c.b2cMeaningLow.value

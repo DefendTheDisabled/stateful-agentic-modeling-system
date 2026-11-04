@@ -49,7 +49,7 @@ async function readyCase(which: 'same' | 'manifest' | 'backend') {
     containsProcess: async (_tree: unknown, proc: { processId: number }) => ({ ok: true, value: proc.processId !== 424242 }),
   };
   const host = new BrokerWorkerHost({ workerEntry: entry, workingDirectory: run, cacheRoot: root,
-    interpreterProof: proof.proof, executionProvider: 'llamacpp-cuda', llamaSelection: selection,
+    interpreterProof: proof.proof, executionProvider: 'llamacpp-cuda', llamaSelection: selection, gpuTimingRoot: root,
     readyDeadlineMs: 1000, nestingFailureKillGraceMs: 10 }, {
     custody, outerTree: null, supervisorIdentity: identity(424242) as any, nowMs: Date.now,
     diagnostic: event => events.push(event), spawn: params => { commandLines.push([...params.commandLine]); return child; },
@@ -60,6 +60,7 @@ async function readyCase(which: 'same' | 'manifest' | 'backend') {
     expect(child.written.length).toBeGreaterThan(0); expect(commandLines.length).toBe(1);
     const flags = commandLines[0]!.slice(commandLines[0]!.indexOf('--profile'));
     expect(parseLlamaWorkerArguments(flags)?.llamaSelection).toEqual(selection);
+    expect(parseLlamaWorkerArguments(flags)?.gpuTimingRoot).toBe(root);
     const correct = buildLlamaComparedCore(1, process.platform, selection);
     const reported = which === 'manifest' ? buildLlamaComparedCore()
       : which === 'backend' ? { ...correct, backend: 'vulkan' } : correct;

@@ -379,6 +379,7 @@ type ElectionOutcomeLike =
  * command line an elector renders.
  */
 type SupervisorSpawnConfigLike = {
+  readonly gpuTimingRoot?: string;
   readonly llamaSelection?: import('./llama-selection.js').LlamaLaunchSelection;
   readonly supervisorEntry: string;
   readonly workerEntry: string;
@@ -410,6 +411,7 @@ function supervisorSpawnConfig(config: AutoStartConfig, proof: import('./launch.
     interpreterProof: proof,
     ...(config.llamaUnitItems === undefined ? {} : { llamaUnitItems: config.llamaUnitItems }),
     ...(config.llamaSelection === undefined ? {} : { llamaSelection: config.llamaSelection }),
+    ...(config.gpuTimingRoot === undefined ? {} : { gpuTimingRoot: config.gpuTimingRoot }),
     ...(config.artifactReceiptPath === undefined ? {} : { artifactReceiptPath: config.artifactReceiptPath }),
   };
 }
@@ -438,6 +440,7 @@ export function mapElectionOutcome(outcome: ElectionOutcomeLike): AutoStartOutco
  * (`monitor.ts`'s repair path elects under its own lock, and must not race this one).
  */
 export interface AutoStartConfig {
+  readonly gpuTimingRoot?: string;
   readonly llamaSelection?: import('./llama-selection.js').LlamaLaunchSelection;
   /** CP108 engine shape and explicit receipt seam; absent on the unchanged ONNX launch. */
   readonly llamaUnitItems?: 1 | 2 | 4 | 8;

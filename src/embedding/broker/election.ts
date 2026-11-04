@@ -492,6 +492,7 @@ export type SpawnSupervisorFn = (params: {
  * configuration it has no opinion about.
  */
 export interface SupervisorSpawnConfig {
+  readonly gpuTimingRoot?: string;
   readonly llamaSelection?: import('./llama-selection.js').LlamaLaunchSelection;
   readonly llamaUnitItems?: 1 | 2 | 4 | 8;
   readonly artifactReceiptPath?: string;
@@ -579,6 +580,7 @@ export function createSupervisorSpawn(
         idleShutdownMs: config.idleShutdownMs,
         ...(config.llamaUnitItems === undefined ? {} : { llamaUnitItems: config.llamaUnitItems }),
         ...(config.llamaSelection === undefined ? {} : { llamaSelection: config.llamaSelection }),
+        ...(config.gpuTimingRoot === undefined ? {} : { gpuTimingRoot: config.gpuTimingRoot }),
         ...(config.artifactReceiptPath === undefined ? {} : { artifactReceiptPath: config.artifactReceiptPath }),
       }),
       workingDirectory: workingDirectory.path,

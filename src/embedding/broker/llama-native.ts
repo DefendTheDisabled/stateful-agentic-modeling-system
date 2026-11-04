@@ -15,6 +15,12 @@ import { isLlamaLaunchSelection, type LlamaLaunchSelection } from './llama-selec
 import { LINUX_SERVER_GUARDED_SCHEMA, LINUX_SERVER_RELEASE_SCHEMA, parseServerGo, serverGoMatches,
   type LinuxServerGuardedFrame, type LinuxServerGoFrame } from './protocol.js';
 import type { InterpreterProof } from './launch.js';
+import { llamaEnvironment } from './llama-environment.js';
+import { cudaListedDevices } from '../gpu-device-list.js';
+import { gpuMachineId } from '../gpu-identity.js';
+import { gpuTimingBuild, gpuTimingFile, readGpuTimingRecord, timingMatches, makeGpuTimingRecord,
+  runTimedSentinels, writeGpuTimingRecord, type GpuTimingKey } from '../gpu-timing.js';
+export { llamaEnvironment } from './llama-environment.js';
 
 export type { LlamaFailureKind, LlamaSetupCause } from './gpu-incidents.js';
 export class LlamaFailure extends Error {
@@ -56,16 +62,6 @@ export function llamaServerArguments(model: string, alias: string, port: number,
     '--parallel', String(p.unitItems), '--ctx-size', String(p.unitItems * p.slotContext),
     '--batch-size', String(p.batchSize), '--ubatch-size', String(p.microBatchSize), '--no-webui', '--no-slots',
     '--threads', '4', '--threads-http', '2', '--log-verbosity', '4', '--split-mode', 'none'];
-}
-/** Pinned common.cpp reads PROGRAMDATA and APPDATA for config.ini BEFORE CLI/env parsing, even --help. */
-export function llamaEnvironment(configRoot: string, key: string, source: NodeJS.ProcessEnv = process.env,
-  platform: string = process.platform): Record<string, string> {
-  if (platform === 'linux') return { HOME: configRoot, XDG_CONFIG_HOME: configRoot, LLAMA_API_KEY: key };
-  const env: Record<string, string> = {};
-  for (const name of ['SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'NUMBER_OF_PROCESSORS']) {
-    if (source[name] !== undefined) env[name] = source[name]!;
-  }
-  return { ...env, PROGRAMDATA: configRoot, APPDATA: configRoot, LLAMA_API_KEY: key };
 }
 function cuda0MemoryMiB(text: string): { total: number; free: number } | null {
   // --list-devices is bare; startup common_param messages follow the logger's timestamp/level/component.
@@ -323,7 +319,8 @@ async function freshPort(): Promise<number> {
 
 /** scratchRoot: the worker's own safe working directory (R/<safe subdir>); the broker gives no ambient temp root. */
 export interface LlamaNativeOptions { readonly modelsRoot: string; readonly profile: LlamaComparedCore; readonly receiptPath?: string;
-  readonly scratchRoot: string; readonly linux?: LinuxLlamaLaunch; readonly systemConfigPath?: string; readonly selection?: LlamaLaunchSelection }
+  readonly scratchRoot: string; readonly linux?: LinuxLlamaLaunch; readonly systemConfigPath?: string; readonly selection?: LlamaLaunchSelection;
+  readonly gpuTimingRoot?: string }
 export interface LlamaNative {
   embed(kind: 'query' | 'document' | 'document_batch', texts: readonly string[], budgetMs: number): Promise<readonly Float32Array[] | 'input_refused'>;
   close(): Promise<void>;
@@ -363,7 +360,8 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
   const probe = (flag: '--help' | '--list-devices') => probeLlamaProcess(exe, flag, cwd, env, options.linux);
   try {
     if (!hasLlamaFlags(await probe('--help'))) throw new LlamaFailure('model_setup_refused', 'missing_flag');
-    const totalMiB = requireLlamaDevice(await probe('--list-devices'), options.selection);
+    const deviceListing = await probe('--list-devices');
+    const totalMiB = requireLlamaDevice(deviceListing, options.selection);
     const needMiB = requiredLlamaTotalMiB(profile.unitItems, process.platform, modelInfo.artifact.sha256);
     if (totalMiB < needMiB) throw new LlamaFailure('insufficient_gpu_memory', 'none', { totalMiB, needMiB });
     const sentinels = modelInfo.calibration!.sentinels;
@@ -440,10 +438,22 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
       if (models.status !== 200 || rows?.length !== 1 || rows[0]?.id !== alias) throw new LlamaFailure('model_setup_refused', 'settings');
       const props = await request('/props', undefined, Date.now() + 5000);
       if (props.status !== 200 || !llamaPropsMatch(props.value, model, profile)) throw new LlamaFailure('model_setup_refused', 'settings');
-      for (const sentinel of sentinels) {
-        const result = await inference(sentinel.kind, [sentinel.text], 60_000);
+      // Timing is optional setup evidence, never an ambient-root write or a new inference call.
+      const device = options.gpuTimingRoot ? cudaListedDevices(deviceListing)?.find(d => d.index === (options.selection?.deviceIndex ?? 0)) : null;
+      const machineId = options.gpuTimingRoot ? gpuMachineId() : null, build = gpuTimingBuild(process.platform);
+      const timingKey: GpuTimingKey | null = options.gpuTimingRoot && profile.unitItems === 1 && device?.name && machineId && build
+        ? { backend: 'CUDA', binding: linux ? 'llamacpp-cuda-linux/q8_0' : 'llamacpp-cuda/q8_0',
+          modelManifest: modelInfo.artifact.sha256, deviceName: device.name, totalMiB, machineId, build } : null;
+      const previousTiming = timingKey ? readGpuTimingRecord(join(options.gpuTimingRoot!, gpuTimingFile('CUDA', modelInfo.artifact.sha256))) : null;
+      const captureTiming = !!timingKey && (!previousTiming || !timingMatches(previousTiming, timingKey));
+      const checks = await runTimedSentinels(sentinels, sentinel => inference(sentinel.kind, [sentinel.text], 60_000), (result, sentinel) => {
         const similarity = result === 'input_refused' ? -1 : cosine(result[0]!, sentinel.vector);
-        if (!Number.isFinite(similarity) || similarity < 0.999) throw new LlamaFailure('model_setup_refused', 'sentinel');
+        return Number.isFinite(similarity) && similarity >= 0.999;
+      }, captureTiming);
+      if (!checks.passed) throw new LlamaFailure('model_setup_refused', 'sentinel');
+      if (captureTiming && timingKey && checks.timing) {
+        try { await writeGpuTimingRecord(options.gpuTimingRoot!, makeGpuTimingRecord(timingKey, checks.timing)); }
+        catch { /* missing timing stays unknown; record I/O never refuses otherwise valid vectors */ }
       }
       output.ready();
       return {

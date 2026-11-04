@@ -50,6 +50,7 @@ import { AvailabilitySeam, BrokerRealmMirror, CORE_REALM_HOOKS } from '../embedd
 import { getEmbeddingRealmGuard } from './embedding-process-guard.js';
 import { buildHasNomicGpu, cpuOnlySetupAction, platformDefaultEmbeddingMode, type EmbeddingModeKey } from '../embedding/mode.js';
 import type { DefaultSelectionSnapshot } from '../embedding/default-selection.js';
+import { dirname } from 'node:path';
 
 // Re-export the interface from types
 export type { EmbeddingProvider };
@@ -629,6 +630,11 @@ export function createEmbeddingProvider(
   const mode = config.embedding_mode ?? config.embedding_default_selection?.selection.mode ?? platformDefaultEmbeddingMode();
   const source = config.embedding_mode_source ?? 'default';
   const anomaly = config.embedding_mode_anomaly;
+  const snapshot = config.embedding_default_selection;
+  const spaceSelectionOptions = {
+    ...(snapshot?.selection.launchSelection ? { llamaSelection: snapshot.selection.launchSelection } : {}),
+    ...(snapshot ? { gpuTimingRoot: dirname(snapshot.facts.recordPath) } : {}),
+  };
   const describe = (pair: EmbeddingProviderPair): EmbeddingProviderPair => {
     for (const provider of new Set([pair.foreground, pair.background])) {
       if (provider.embeddingMode === undefined) Object.defineProperties(provider, {
@@ -664,6 +670,7 @@ export function createEmbeddingProvider(
   if (process.platform === 'linux' && mode === 'gpu' && config.embedding_broker_execution_provider === 'webgpu') {
     const pair = { foreground: new NomicGpuPlatformPlaceholder(), background: new NomicGpuPlatformPlaceholder() };
     registerSpaceContext([pair.foreground, pair.background], { embeddingMode: mode, realmShared: overrides === undefined,
+      ...spaceSelectionOptions,
       ...(overrides?.modelsRoot === undefined ? {} : { modelsRoot: overrides.modelsRoot }) });
     return describe(pair);
   }
@@ -710,6 +717,7 @@ export function createEmbeddingProvider(
   // computer mode, model root and sharing rule. Composition stays lazy; nothing starts here.
   registerSpaceContext([result.composition.providers.foreground, result.composition.providers.background], {
     embeddingMode: mode, realmShared: overrides === undefined,
+    ...spaceSelectionOptions,
     ...(overrides?.modelsRoot === undefined ? {} : { modelsRoot: overrides.modelsRoot }),
   });
   return describe({

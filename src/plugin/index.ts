@@ -14,6 +14,7 @@ import type { PluginInput, Hooks } from '@opencode-ai/plugin';
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, readFileSync, appendFileSync, writeFileSync, unlinkSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
+import { shouldReadGpuFacts } from '../embedding/mode.js';
 import { samsDebug } from '../core/debug.js';
 import {
   openDatabase,
@@ -918,14 +919,14 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     // the realm can suppress or falsify this line.
     healthCarrier,
   });
-  // CP-stm-121: no startup probe, no Windows import, and explicit computer modes suppress measurement.
+  // CP-stm-122: no startup probe. Windows GPU/default modes measure; Linux explicit modes still suppress it.
   // The existing background abort is first at shutdown; a pending import also observes it before doing work.
-  if (process.platform === 'linux' && resolvedConfig.embedding_mode_source === 'detected') {
+  if (shouldReadGpuFacts(process.platform, { mode: resolvedConfig.embedding_mode ?? 'gpu', source: resolvedConfig.embedding_mode_source ?? 'default' })) {
     void Promise.resolve().then(async () => {
       if (backgroundAbort.signal.aborted) return;
-      const { measureLinuxGpu } = await import('../embedding/gpu-detection-linux.js');
+      const { measureCudaGpu } = await import('../embedding/gpu-detection.js');
       if (backgroundAbort.signal.aborted) return;
-      await measureLinuxGpu({ environment, signal: backgroundAbort.signal });
+      await measureCudaGpu({ environment, signal: backgroundAbort.signal });
     }).catch(() => { /* selection remains immutable; a later plugin start retries */ });
   }
   return state;

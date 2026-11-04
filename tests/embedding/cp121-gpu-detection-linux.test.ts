@@ -42,7 +42,7 @@ linux('CP121 bootstrap: no receipt/GGUF, verified runtime, exact model-free env 
   expect(result?.outcome).toBe('measured'); expect(spawned).toBe(1); expect(r.check().outcome).toBe('measured'); expect(r.folders()).toEqual([]);
   const read = r.read(); expect(read.state).toBe('ok');
   if (read.state !== 'ok') throw new Error('missing measurement');
-  expect(read.value.devices).toEqual([{ backend: 'CUDA', index: 0, name: null, vendor: null, deviceType: null, totalMiB: 16384 }]);
+  expect(read.value.devices).toEqual([{ backend: 'CUDA', index: 0, name: 'public fixture GPU', vendor: 'NVIDIA', deviceType: null, totalMiB: 16384 }]);
   expect(defaultEmbeddingSelection('linux', { ...r.snapshot, record: read }))
     .toMatchObject({ mode: 'gpu', basis: { kind: 'detected_gpu', totalMiB: 16384 } });
   expect(readdirSync(r.modelsRoot).sort()).toEqual(['libfixture.so', 'llama-server']); // no receipt or GGUF work

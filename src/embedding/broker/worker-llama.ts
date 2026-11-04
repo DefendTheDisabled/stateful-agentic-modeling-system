@@ -16,24 +16,26 @@ import { prepareDocumentForSpace, QWEN_TEXT_PREPARATION_ID } from '../text-prepa
 import { LLAMA_SELECTION_FLAGS, parseLlamaSelection, type LlamaLaunchSelection } from './llama-selection.js';
 
 export interface LlamaWorkerOptions { readonly modelsRoot: string; readonly unitItems: LlamaUnitItems; readonly receiptPath?: string;
-  readonly llamaSelection?: LlamaLaunchSelection }
+  readonly llamaSelection?: LlamaLaunchSelection; readonly gpuTimingRoot?: string }
 export function parseLlamaWorkerArguments(args: readonly string[]): LlamaWorkerOptions | null {
   const values = new Map<string, string>();
   for (let i = 0; i < args.length; i += 2) {
     const flag = args[i]!, value = args[i + 1];
-    if (!['--profile', '--models-root', '--unit-items', '--artifacts-receipt', ...LLAMA_SELECTION_FLAGS].includes(flag)
+    if (!['--profile', '--models-root', '--unit-items', '--artifacts-receipt', '--gpu-timing-root', ...LLAMA_SELECTION_FLAGS].includes(flag)
       || value === undefined || value.startsWith('--') || values.has(flag)) return null;
     values.set(flag, value);
   }
   const root = values.get('--models-root'), receipt = values.get('--artifacts-receipt');
+  const gpuTimingRoot = values.get('--gpu-timing-root');
   const unit = values.has('--unit-items') ? Number(values.get('--unit-items')) : 1;
   const llamaSelection = parseLlamaSelection(values, values.get('--profile')?.split('/')[0] ?? '');
   if (llamaSelection === null) return null;
   if (values.get('--profile') !== 'llamacpp-cuda/q8_0' || !root || !isAbsolute(root) || root.includes('\0')
-    || !isLlamaUnitItems(unit) || (receipt !== undefined && (!isAbsolute(receipt) || receipt.includes('\0')))) return null;
+    || !isLlamaUnitItems(unit) || (receipt !== undefined && (!isAbsolute(receipt) || receipt.includes('\0')))
+    || (gpuTimingRoot !== undefined && (!isAbsolute(gpuTimingRoot) || gpuTimingRoot.includes('\0')))) return null;
   try { buildLlamaComparedCore(unit, process.platform, llamaSelection); } catch { return null; }
   return { modelsRoot: root, unitItems: unit, ...(receipt ? { receiptPath: receipt } : {}),
-    ...(llamaSelection === undefined ? {} : { llamaSelection }) };
+    ...(llamaSelection === undefined ? {} : { llamaSelection }), ...(gpuTimingRoot === undefined ? {} : { gpuTimingRoot }) };
 }
 
 export async function runLlamaWorker(options: LlamaWorkerOptions): Promise<void> {
@@ -139,6 +141,7 @@ export async function runLlamaWorker(options: LlamaWorkerOptions): Promise<void>
     }
     native = await startLlamaNative({ modelsRoot: options.modelsRoot, profile, receiptPath: options.receiptPath, scratchRoot: process.cwd(),
       selection: options.llamaSelection,
+      gpuTimingRoot: options.gpuTimingRoot,
       ...(linuxRelease && linuxPrepared?.ok && interpreterProof ? { linux: { workerGeneration: linuxRelease.workerGeneration,
         worker: linuxRelease.worker, scope: { bootId: linuxPrepared.ack.bootId, uid: linuxPrepared.ack.uid,
           pidNamespace: linuxPrepared.ack.pidNamespace }, interpreterProof, serverGuarded } } : {}) });
@@ -149,7 +152,7 @@ export async function runLlamaWorker(options: LlamaWorkerOptions): Promise<void>
     await writeFrame(sink, encodeResponseFrame(JSON.stringify({ status: 'ready', executionProfile: profile,
       canonicalProfile: canonical, runtimeFacts: { hostLogicalProcessors: cpus().length,
         nativeInferenceBuild: { resolution: 'manifest_resolved', package: 'llama.cpp', build: profile.engineBuild,
-          binarySha256: profile.engineBinarySha256, device: 'CUDA0', fullOffload: true } } })));
+          binarySha256: profile.engineBinarySha256, device: `CUDA${options.llamaSelection?.deviceIndex ?? 0}`, fullOffload: true } } })));
     backgroundPump();
     await finished;
     if (failure) throw failure;

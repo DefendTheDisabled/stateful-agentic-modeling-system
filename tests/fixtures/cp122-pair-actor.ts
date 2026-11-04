@@ -12,13 +12,13 @@ const seen: unknown[] = [];
 plugin({ name: 'cp122-test-only-qualified-model', setup(build) {
   build.onLoad({ filter: /[/\\]embedding[/\\]llama-models\.ts$/ }, async args => {
     let source = await Bun.file(args.path).text();
-    const pending = "model(QWEN3_4B_GGUF, '4B', 2560, false, { 1: 5250 }, null, null, 'llama-sentinels-4b-data.json')";
+    const pending = "model(QWEN3_4B_GGUF, '4B', 2560, false, { 1: 5250 }, null, null, 'llama-sentinels-4b-data.json', false)";
     assert.equal(source.split(pending).length, 2, 'test substitution must match exactly once');
     source = source.replace(pending, `model(QWEN3_4B_GGUF, '4B', 2560, true, { 1: 5250 },
       Object.freeze({ ...QWEN3_8B_CALIBRATION,
         spaceId: llamaSpaceIdentity('Qwen3-Embedding-4B', QWEN3_4B_GGUF.sha256).spaceId,
         duplicate: { value: 0.41, method: 'SYNTHETIC TEST ONLY', provenance: 'cp122-pair-actor' } }),
-      { t: 0.71, mu: 0.22, sigma: 0.08 }, 'llama-sentinels-4b-data.json')`);
+       { t: 0.71, mu: 0.22, sigma: 0.08 }, 'llama-sentinels-4b-data.json', true)`);
     return { contents: source, loader: 'ts' };
   });
   build.onLoad({ filter: /[/\\]read[/\\]search-owl\.ts$/ }, async args => {

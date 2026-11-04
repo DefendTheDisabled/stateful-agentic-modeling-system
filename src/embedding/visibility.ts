@@ -3,7 +3,10 @@ import type { EmbeddingAttribution, EmbeddingProvider, MeaningSkipped, SemanticU
 import { getEmbeddingAvailability, getSemanticUnavailableInfo } from '../core/embedding-health.js';
 import { loadGpuRecoverySnapshot } from './broker/failure-record.js';
 import { spaceFromAttribution, VECTOR_REASON_PHRASES } from './vector-space.js';
-import { defaultEmbeddingSelection, type DefaultSelectionFacts, type DefaultSelectionSnapshot } from './default-selection.js';
+import { defaultEmbeddingSelection, timingForGpuTier, type DefaultSelectionFacts, type DefaultSelectionSnapshot } from './default-selection.js';
+import { llamaModelForSpace } from './llama-models.js';
+import { gpuTimingFile } from './gpu-timing.js';
+import { dirname, join } from 'node:path';
 
 type ObservedProvider = EmbeddingProvider & {
   readonly lastProducedAttribution?: EmbeddingAttribution | null;
@@ -198,25 +201,53 @@ export function insufficientGpuMemoryText(model: string, totalMiB?: number, need
 
 /** One line for the running immutable selection, plus current-check/pending-change qualifications. */
 export function defaultSelectionStatusText(snapshot: DefaultSelectionSnapshot, current: DefaultSelectionFacts = snapshot.facts): string {
-  const basis = snapshot.selection.basis;
+  const basis = snapshot.selection.basis, platform = snapshot.facts.platform ?? 'linux';
+  const os = platform === 'win32' ? 'Windows' : 'Linux', model = modelName(snapshot.selection.gpuSpace);
   let line: string;
   switch (basis.kind) {
     case 'platform': return 'Default selection follows the platform.';
-    case 'no_measurement': line = 'Linux default: processor mode with nomic; no CUDA0 measurement yet.'; break;
-    case 'record_unreadable': line = `Linux default: GPU mode with Qwen3-8B; at this process start, unreadable detection record ${basis.path}. SAMS is not choosing processor mode on its own. Ask the user to set the computer mode explicitly, or delete this record to reset automatic selection, then reopen.`; break;
-    case 'gpu_unadmitted': line = basis.totalMiB !== undefined && basis.totalMiB >= basis.needMiB
-      ? "This computer's NVIDIA GPU can run the 8B, but this SAMS build has not yet admitted the Linux 8B binding; meaning search uses the processor until an update admits it."
-      : 'This SAMS build has not yet admitted the Linux 8B binding; meaning search uses the processor until an update admits it.'; break;
-    case 'gpu_below_need': line = `Linux default: processor mode with nomic; CUDA0 has ${count(basis.totalMiB)} MiB, below the 8B need of ${count(basis.needMiB)} MiB (provisional), measured ${localOffsetTime(basis.measuredAtMs)}.`; break;
-    case 'detected_gpu': line = `Linux default: GPU mode with Qwen3-8B; CUDA0 has ${count(basis.totalMiB)} MiB against a need of ${count(basis.needMiB)} MiB (provisional), measured ${localOffsetTime(basis.measuredAtMs)}.`; break;
+    case 'no_measurement': line = platform === 'linux' ? 'Linux default: processor mode with nomic; no CUDA0 measurement yet.'
+      : 'Windows default: GPU mode with nomic; GPU capability is not yet resolved.'; break;
+    case 'record_unreadable': line = `${os} default: GPU mode with ${model}; at this process start, unreadable detection record ${basis.path}. Capability is unresolved, so SAMS has not inferred processor mode. Deleting this record resets detection; reopen after fixing its access or choosing an explicit computer mode.`; break;
+    case 'gpu_unadmitted':
+      line = `${os} default: processor mode with nomic; no fitting GPU tier is enabled and admitted in this build`
+        + `${basis.totalMiB === undefined ? ' (GPU capacity is unresolved)' : ` (${count(basis.totalMiB)} MiB detected)`}.`
+        + (basis.models?.length ? ` Fitting tiers: ${basis.models.map(row => `${modelName(row.model)} ${row.reason}`).join(', ')}.` : '');
+      break;
+    case 'gpu_below_need': line = `${os} default: processor mode with nomic; detected GPU capacity ${count(basis.totalMiB)} MiB is below the smallest enabled tier's need of ${count(basis.needMiB)} MiB${platform === 'linux' ? ' (provisional Linux estimate)' : ''}, measured ${localOffsetTime(basis.measuredAtMs)}.`; break;
+    case 'integrated_only': line = `${os} default: processor mode with nomic; only integrated graphics were detected, measured ${localOffsetTime(basis.measuredAtMs)}.`; break;
+    case 'detected_gpu':
+      line = `${os} default: GPU mode with ${model}; ${basis.backend ?? 'CUDA'}${basis.deviceIndex ?? 0}`
+        + `${basis.deviceName ? ` (${basis.deviceName})` : ''} has ${count(basis.totalMiB)} MiB against a need of ${count(basis.needMiB)} MiB${platform === 'linux' ? ' (provisional Linux estimate)' : ''}, measured ${localOffsetTime(basis.measuredAtMs)}.`;
+      if (basis.lowered?.length) line += ` Timing lowered the tier past ${basis.lowered.join(', ')}.`;
+      if (basis.backend === 'Vulkan') line += ' Vulkan is supported, not optimized; correctness and timing are checked on this card, not established for every device or driver.';
+      break;
   }
-  const check = current.lastCheck;
-  const latestMeasurement = current.record.state === 'ok' ? current.record.value.measuredAtMs
+  const backend = basis.kind === 'detected_gpu' ? basis.backend ?? 'CUDA' : 'CUDA';
+  const currentRecord = backend === 'Vulkan' ? current.vulkanRecord : current.record;
+  const check = backend === 'Vulkan' ? current.vulkanLastCheck : current.lastCheck;
+  const latestMeasurement = currentRecord?.state === 'ok' ? currentRecord.value.measuredAtMs
     : basis.kind === 'detected_gpu' ? basis.measuredAtMs : 0;
   if (basis.kind === 'detected_gpu' && check && current.bootId && check.bootId === current.bootId
-    && check.atMs >= latestMeasurement && check.outcome !== 'measured') line += ` Last known capable; not currently observed (${check.outcome}). ${linuxGpuSetupAction(check.cause)}`;
-  const next = defaultEmbeddingSelection('linux', current);
-  if (next.mode !== snapshot.selection.mode) line += ` The current record selects a ${next.mode === 'gpu' ? 'GPU/8B' : 'processor/nomic'} default; that change takes effect at the next start (a SAMS process/plugin start, not a new chat). Unpinned projects then follow that model; moving to the 8B makes their vectors again.`;
+    && check.atMs >= latestMeasurement && check.outcome !== 'measured') line += ` Last known capable; not currently observed (${check.outcome}). `
+      + (platform === 'linux' ? linuxGpuSetupAction(check.cause) : 'A failed hardware check keeps the recorded capability; it does not switch a running process to the processor.');
+  const next = defaultEmbeddingSelection(platform, current);
+  if (basis.kind === 'detected_gpu') {
+    const row = llamaModelForSpace(snapshot.selection.gpuSpace);
+    const timing = row && timingForGpuTier(platform, current, { backend, index: basis.deviceIndex ?? 0,
+      name: basis.deviceName ?? null, vendor: null, deviceType: null, totalMiB: basis.totalMiB }, row.artifact.sha256);
+    line += timing ? ` This card's timing is ${timing.verdict === 'too_slow' ? 'too slow' : 'fast enough'}: query ${Math.round(timing.queryMs)} / ${timing.queryBarMs} ms, document ${Math.round(timing.documentMs)} / ${timing.documentBarMs} ms.`
+      : basis.deviceName === null ? ' This saved detection has no device name, so timing cannot be matched until hardware detection measures again.'
+        : ' No matching timing verdict is recorded yet; the existing self-checks take it at a model start.';
+    if (row) line += ` Timing is once per engine build; deleting ${join(dirname(snapshot.facts.recordPath), gpuTimingFile(backend, row.artifact.sha256))} resets it for the next model start.`;
+    if (basis.slow || next.basis.kind === 'detected_gpu' && next.basis.slow && next.gpuSpace === snapshot.selection.gpuSpace)
+      line += ' Even the smallest eligible GPU tier was too slow; it is kept, so fills may time out and retry. The user can explicitly select cpu on the computer mode key (embedding_broker_execution_provider, or embedding_device for in-process mode).';
+  }
+  if (next.mode !== snapshot.selection.mode || next.gpuSpace !== snapshot.selection.gpuSpace
+    || next.basis.kind === 'detected_gpu' && basis.kind === 'detected_gpu'
+      && (next.basis.backend !== basis.backend || next.basis.deviceIndex !== basis.deviceIndex || next.basis.deviceName !== basis.deviceName))
+    line += ` The current records select a ${next.mode === 'gpu' ? `GPU/${modelName(next.gpuSpace)}` : 'processor/nomic'} default; that change takes effect at the next start (a SAMS process/plugin start, not a new chat). A tier change re-embeds unpinned projects in the background.`;
+  if (snapshot.selection.mode === 'cpu_only') line += ' Existing GPU-space projects are not re-spaced automatically; they match words until explicitly re-spaced for the processor.';
   return line;
 }
 

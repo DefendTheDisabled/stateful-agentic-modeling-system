@@ -12,6 +12,11 @@ export interface EmbeddingModeResolution {
   readonly key: EmbeddingModeKey;
   readonly anomaly?: string;
 }
+/** Shared read/schedule gate. A detected processor result still remeasures on the next boot. */
+export function shouldReadGpuFacts(platform: string, mode: Pick<EmbeddingModeResolution, 'mode' | 'source'>): boolean {
+  return platform === 'linux' ? mode.source === 'detected'
+    : platform === 'win32' && !(['global', 'custom'].includes(mode.source) && mode.mode === 'cpu_only');
+}
 
 export const PROJECT_CPU_MODE_ANOMALY = "This project's configuration sets CPU-only, but embedding mode is a computer setting and is read only from global configuration.";
 

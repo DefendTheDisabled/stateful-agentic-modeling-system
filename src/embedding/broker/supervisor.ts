@@ -2068,6 +2068,7 @@ export class Supervisor {
  * environment"* is likewise untouched — both are configuration, not request content.
  */
 export interface SupervisorArguments {
+  readonly gpuTimingRoot?: string;
   readonly llamaSelection?: LlamaLaunchSelection;
   readonly llamaUnitItems?: 1 | 2 | 4 | 8;
   readonly artifactReceiptPath?: string;
@@ -2131,7 +2132,7 @@ const SUPERVISOR_FLAGS = [
 export function parseSupervisorArguments(argv: readonly string[]): SupervisorArgumentsResult {
   const seen = new Map<string, string>();
   const known = new Set<string>(SUPERVISOR_FLAGS.map(([flag]) => flag));
-  known.add('--llama-unit-items'); known.add('--artifacts-receipt');
+  known.add('--llama-unit-items'); known.add('--artifacts-receipt'); known.add('--gpu-timing-root');
   for (const flag of LLAMA_SELECTION_FLAGS) known.add(flag);
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -2170,9 +2171,11 @@ export function parseSupervisorArguments(argv: readonly string[]): SupervisorArg
   const llamaSelection = parseLlamaSelection(seen, provider);
   if (llamaSelection === null) return { ok: false, reason: 'invalid engine selection' };
   const unit = seen.get('--llama-unit-items'), artifactReceiptPath = seen.get('--artifacts-receipt');
-  if ((unit !== undefined || artifactReceiptPath !== undefined) && provider !== 'llamacpp-cuda') return { ok: false, reason: 'engine-only arguments' };
+  const gpuTimingRoot = seen.get('--gpu-timing-root');
+  if ((unit !== undefined || artifactReceiptPath !== undefined || gpuTimingRoot !== undefined) && provider !== 'llamacpp-cuda') return { ok: false, reason: 'engine-only arguments' };
   if (unit !== undefined && !['1', '2', '4', '8'].includes(unit)) return { ok: false, reason: '--llama-unit-items is not admitted' };
   if (artifactReceiptPath !== undefined && (!isAbsolute(artifactReceiptPath) || artifactReceiptPath.includes('\0'))) return { ok: false, reason: '--artifacts-receipt requires an absolute path' };
+  if (gpuTimingRoot !== undefined && (!isAbsolute(gpuTimingRoot) || gpuTimingRoot.includes('\0'))) return { ok: false, reason: '--gpu-timing-root requires an absolute path' };
 
   // `--idle-shutdown-ms` is the second, and it is checked HERE rather than trusted from the
   // elector, for the reason the provider is: this parser is the boundary that owns the command
@@ -2207,6 +2210,7 @@ export function parseSupervisorArguments(argv: readonly string[]): SupervisorArg
     value: { ...out, executionProvider: provider, idleShutdownMs: idle,
       ...(unit === undefined ? {} : { llamaUnitItems: Number(unit) }),
       ...(llamaSelection === undefined ? {} : { llamaSelection }),
+      ...(gpuTimingRoot === undefined ? {} : { gpuTimingRoot }),
       ...(artifactReceiptPath === undefined ? {} : { artifactReceiptPath }),
     } as unknown as SupervisorArguments,
   };
@@ -2251,6 +2255,7 @@ export function buildSupervisorArgv(args: SupervisorArguments): string[] {
   return [...SUPERVISOR_FLAGS.flatMap(([flag, key]) => [flag, String(args[key])]),
     ...(args.llamaUnitItems === undefined ? [] : ['--llama-unit-items', String(args.llamaUnitItems)]),
     ...llamaSelectionArguments(args.llamaSelection),
+    ...(args.gpuTimingRoot === undefined ? [] : ['--gpu-timing-root', args.gpuTimingRoot]),
     ...(args.artifactReceiptPath === undefined ? [] : ['--artifacts-receipt', args.artifactReceiptPath])];
 }
 
@@ -2832,6 +2837,7 @@ export async function runSupervisor(
       cacheRoot: args.cacheRoot,
       llamaUnitItems: args.llamaUnitItems,
       llamaSelection: args.llamaSelection,
+      gpuTimingRoot: args.gpuTimingRoot,
       artifactReceiptPath: args.artifactReceiptPath,
       // **`provider`, not `options.executionProvider` — the SAME value the posture gate just
       // read.** Re-deriving `options.executionProvider ?? 'cpu'` here would be two readings of

@@ -31,6 +31,10 @@ test('T4 frozen older table/resolver rejects 4B; new pair resolver identifies it
   expect(spaceFromAttribution({ ...attribution, modelArtifactManifest: 'constructor' })).toBeNull();
 });
 test('pending setup cannot be bypassed by flipping enabled or by another model admission', () => {
+  const eight = LLAMA_MODELS[QWEN3_8B_GGUF.sha256]!;
+  const otherwiseReady = { ...four, enabled: true, calibration: { ...eight.calibration!, spaceId: four.spaceId }, owl: eight.owl };
+  expect(llamaModelEnabled(otherwiseReady)).toBe(false); // positive-valued P2 placeholder is still unmeasured
+  expect(llamaModelEnabled({ ...otherwiseReady, memoryQualified: true })).toBe(true); // synthetic complete control, not qualification evidence
   expect(llamaModelEnabled(LLAMA_MODELS[QWEN3_8B_GGUF.sha256]!)).toBe(true);
   for (const model of [four, small]) {
     expect(model.enabled).toBe(false);
@@ -103,11 +107,14 @@ test('T6 CUDA selection survives supervisor and worker CLI; wrong manifest/backe
   expect(isLlamaComparedCore({ ...profile, backend: 'vulkan' }, 'win32')).toBe(false);
   const path = process.platform === 'win32' ? 'C:/fixture' : '/fixture';
   const args = { runtimeDirectory: path, endpoint: 'public', workerEntry: path, cacheRoot: path,
-    buildIdentity: 'cp122-fixture', executionProvider: 'llamacpp-cuda' as const, idleShutdownMs: 1_800_000, llamaSelection: selection };
+    buildIdentity: 'cp122-fixture', executionProvider: 'llamacpp-cuda' as const, idleShutdownMs: 1_800_000, llamaSelection: selection, gpuTimingRoot: path };
   const parsed = parseSupervisorArguments(buildSupervisorArgv(args));
-  expect(parsed.ok).toBe(true); if (parsed.ok) expect(parsed.value.llamaSelection).toEqual(selection);
-  const worker = parseLlamaWorkerArguments(['--profile', 'llamacpp-cuda/q8_0', '--models-root', path, ...llamaSelectionArguments(selection)])!;
+  expect(parsed.ok).toBe(true); if (parsed.ok) { expect(parsed.value.llamaSelection).toEqual(selection); expect(parsed.value.gpuTimingRoot).toBe(path); }
+  const worker = parseLlamaWorkerArguments(['--profile', 'llamacpp-cuda/q8_0', '--models-root', path, ...llamaSelectionArguments(selection), '--gpu-timing-root', path])!;
   expect(worker.llamaSelection).toEqual(selection);
+  expect(worker.gpuTimingRoot).toBe(path);
+  expect(parseSupervisorArguments(buildSupervisorArgv({ ...args, gpuTimingRoot: 'relative' })).ok).toBe(false);
+  expect(parseLlamaWorkerArguments(['--profile', 'llamacpp-cuda/q8_0', '--models-root', path, '--gpu-timing-root', 'relative'])).toBeNull();
   expect(parseSupervisorArguments([...buildSupervisorArgv(args), '--device-index', '2']).ok).toBe(false);
   expect(parseLlamaWorkerArguments(['--profile', 'llamacpp-cuda/q8_0', '--models-root', path,
     ...llamaSelectionArguments(selection).map(x => x === four.artifact.sha256 ? 'f'.repeat(64) : x)])).toBeNull();
