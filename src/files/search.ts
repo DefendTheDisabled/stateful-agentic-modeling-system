@@ -12,7 +12,8 @@ import { sanitizeFTS5Query } from '../utils/fts5.js';
 import { samsDebug } from '../core/debug.js';
 import { resolveSearchScope, searchScopeMode, searchSources, searchProjectFailure, openSearchProject, searchMeaningVerdict } from '../core/search-scope.js';
 import { withSearchReadSnapshot } from '../read/search-experiment.js';
-import { eligibleCutSql, QWEN3_8B_SPACE, type VectorSpace } from '../embedding/vector-space.js';
+import { eligibleCutSql, type VectorSpace } from '../embedding/vector-space.js';
+import { requestSpaceId } from '../embedding/space-readers.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
 import { anyNomicFamily, consumerReadTable, defaultReaderSpaceResolver, requestSpaceFor,
   type ReaderSpaceResolver, type RequestSpace } from '../embedding/space-readers.js';
@@ -82,14 +83,15 @@ export interface FileRequestSpace {
 async function embedFileRequest(
   dbs: readonly Database[], embeddingProvider: EmbeddingProvider, query: string, resolver?: ReaderSpaceResolver,
 ): Promise<{ result: QueryVectorResult } & FileRequestSpace> {
-  if (requestSpaceFor(dbs, 'files') === 'qwen3-8b') {
-    const served = (resolver ?? defaultReaderSpaceResolver(embeddingProvider))(QWEN3_8B_SPACE.spaceId);
+  const space = requestSpaceFor(dbs, 'files'), spaceId = requestSpaceId(space);
+  if (spaceId) {
+    const served = (resolver ?? defaultReaderSpaceResolver(embeddingProvider))(spaceId);
     const result: QueryVectorResult = served.provider ? await embedFileQuery(served.provider, query)
       : { vector: null, space: null, meaning_skipped: { reason: served.reason } };
-    if (result.vector) return { result, space: 'qwen3-8b' };
+    if (result.vector && result.space?.spaceId === spaceId) return { result, space };
     const missed = { reason: result.meaning_skipped?.reason ?? result.semantic_unavailable?.reason ?? 'unknown',
       ...(result.meaning_skipped?.detail ? { detail: result.meaning_skipped.detail } : {}) };
-    if (!anyNomicFamily(dbs, 'files')) return { result, space: 'qwen3-8b', fallback: { to: 'words', ...missed } };
+    if (!anyNomicFamily(dbs, 'files')) return { result: { ...result, vector: null }, space, fallback: { to: 'words', ...missed } };
     return { result: await embedFileQuery(embeddingProvider, query), space: 'nomic', fallback: { to: 'nomic', ...missed } };
   }
   return { result: await embedFileQuery(embeddingProvider, query), space: 'nomic' };

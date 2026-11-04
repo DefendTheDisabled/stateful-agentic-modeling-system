@@ -19,6 +19,7 @@ import { embedDocumentBatchAttributed } from '../write/embedding.js';
 import { documentTokenBudget } from './token-budget.js';
 import { samsDebug } from '../core/debug.js';
 import type { InputRefusal } from './unembeddable.js';
+import { LLAMA_MODELS } from './llama-models.js';
 export { markUnembeddable, type InputRefusal } from './unembeddable.js';
 
 export interface DrainEmbeddings {
@@ -39,7 +40,8 @@ export interface DrainEmbeddings {
  * token count; a multi-item call carrying it is retried item by item like any non-service failure. */
 export const WORKER_REFUSAL_CLASS = 'input_too_long';
 /** The worker-side limit by model (tokens, specials included): the 8B's tokenize preflight (CP §2.2.5). */
-export const WORKER_REFUSAL_LIMITS: Readonly<Record<string, number>> = Object.freeze({ 'Qwen/Qwen3-Embedding-8B-GGUF': 4095 });
+export const WORKER_REFUSAL_LIMITS: Readonly<Record<string, number>> = Object.freeze(Object.fromEntries(
+  Object.values(LLAMA_MODELS).map(model => [model.modelId, model.refusalLimit])));
 function workerRefusal(provider: EmbeddingProvider, failureClass: string | undefined): InputRefusal | null {
   if (failureClass !== WORKER_REFUSAL_CLASS) return null;
   const limit = WORKER_REFUSAL_LIMITS[provider.modelId];

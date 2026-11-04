@@ -1,0 +1,108 @@
+/** CP-stm-122 Unit 1: no native execution; only compiled data and fake vectors. */
+import { expect, test } from 'bun:test';
+import { QWEN3_8B_GGUF, QWEN3_4B_GGUF, QWEN3_06B_GGUF, llamaModelArtifacts, modelArtifactReceiptPath } from '../../src/core/model-artifacts.js';
+import { LLAMA_MODELS, llamaModelEnabled } from '../../src/embedding/llama-models.js';
+import { admittedBindings, bindingDescription, bindingMatchesSpace, llamaSpace, QWEN3_8B_ATTRIBUTION, QWEN3_8B_SPACE, spaceFromAttribution } from '../../src/embedding/vector-space.js';
+import { spaceFromAttribution as oldResolve } from '../fixtures/cp122-old-resolver.js';
+import { requiredLlamaTotalMiB } from '../../src/embedding/broker/llama-capacity.js';
+import { bindingCostFor, bindingCostKey, BINDING_COSTS } from '../../src/embedding/binding-cost.js';
+import { batchTimeoutMs, foregroundBudgetMs, PROFILE_BATCH_COST } from '../../src/embedding/broker/constants.js';
+import { buildLlamaComparedCore, isLlamaComparedCore } from '../../src/embedding/broker/llama-profile.js';
+import { incumbentLlamaSelection, llamaSelectionArguments } from '../../src/embedding/broker/llama-selection.js';
+import { buildSupervisorArgv, parseSupervisorArguments } from '../../src/embedding/broker/supervisor.js';
+import { parseLlamaWorkerArguments } from '../../src/embedding/broker/worker-llama.js';
+import { llamaServerArguments, requireLlamaBinding, requireLlamaDevice, storedLlamaVectors, ServerOutput } from '../../src/embedding/broker/llama-native.js';
+import { calibrationForSpace } from '../../src/embedding/space-calibration.js';
+import { owlParamsForSpace } from '../../src/read/search-owl-production.js';
+
+const four = LLAMA_MODELS[QWEN3_4B_GGUF.sha256]!, small = LLAMA_MODELS[QWEN3_06B_GGUF.sha256]!;
+test('T4 frozen older table/resolver rejects 4B; new pair resolver identifies it (8B positive control)', () => {
+  const attribution = { ...QWEN3_8B_ATTRIBUTION, modelArtifactManifest: four.artifact.sha256, tokenizerArtifactManifest: four.artifact.sha256 };
+  expect(oldResolve(QWEN3_8B_ATTRIBUTION)).toEqual(QWEN3_8B_SPACE);
+  expect(oldResolve(attribution)).toBeNull();
+  expect(spaceFromAttribution(attribution)).toEqual(llamaSpace(four));
+  expect(spaceFromAttribution({ ...attribution, tokenizerArtifactManifest: QWEN3_8B_GGUF.sha256 })).toBeNull();
+  expect(spaceFromAttribution({ ...attribution, modelArtifactManifest: 'f'.repeat(64) })).toBeNull();
+  expect(bindingMatchesSpace('llamacpp-cuda/q8_0', llamaSpace(four))).toBe(true);
+  expect(bindingDescription('llamacpp-cuda/q8_0', four.artifact.sha256)?.modelId).toBe(four.modelId);
+  expect(bindingDescription('llamacpp-cuda/q8_0', 'f'.repeat(64))).toBeNull();
+  expect(bindingDescription('llamacpp-cuda/q8_0', 'constructor')).toBeNull();
+  expect(spaceFromAttribution({ ...attribution, modelArtifactManifest: 'constructor' })).toBeNull();
+});
+test('pending setup cannot be bypassed by flipping enabled or by another model admission', () => {
+  expect(llamaModelEnabled(LLAMA_MODELS[QWEN3_8B_GGUF.sha256]!)).toBe(true);
+  for (const model of [four, small]) {
+    expect(model.enabled).toBe(false);
+    expect(llamaModelEnabled({ ...model, enabled: true })).toBe(false);
+    expect(admittedBindings('gpu', model.artifact.sha256)).not.toContain('llamacpp-cuda/q8_0');
+    expect(() => requireLlamaBinding(buildLlamaComparedCore(1, 'win32', incumbentLlamaSelection(model.artifact.sha256)))).toThrow();
+  }
+  expect(four.calibration).toBeNull(); expect(four.owl).toBeNull();
+  expect(small.calibration!.sentinels).toHaveLength(0);
+});
+test('P1/P5 pins, calibration, OWL, native widths and U=1-only capacities have explicit sources', () => {
+  expect(llamaModelArtifacts(four.artifact.sha256)).toEqual([QWEN3_4B_GGUF]);
+  expect(llamaModelArtifacts(small.artifact.sha256)).toEqual([QWEN3_06B_GGUF]);
+  expect(modelArtifactReceiptPath('M', four.artifact.sha256)).not.toBe(modelArtifactReceiptPath('M'));
+  expect(() => llamaModelArtifacts('unknown')).toThrow();
+  expect([four.nativeDims, small.nativeDims]).toEqual([2560, 1024]);
+  expect([requiredLlamaTotalMiB(1, 'win32', four.artifact.sha256), requiredLlamaTotalMiB(1, 'linux', four.artifact.sha256)]).toEqual([8114, 6274]);
+  expect([requiredLlamaTotalMiB(1, 'win32', small.artifact.sha256), requiredLlamaTotalMiB(1, 'linux', small.artifact.sha256)]).toEqual([4170, 2330]);
+  expect(() => requiredLlamaTotalMiB(2, 'win32', four.artifact.sha256)).toThrow();
+  const c = calibrationForSpace(small.spaceId, 'qi1')!;
+  expect([c.searchAdmissionLowerBound.value, c.startMatch.value, c.duplicate.value, c.mergeCoherence.value]).toEqual([0.28, 0.491, 0.5, 0.444]);
+  expect([c.b2cAdmission.value, c.b2cMeaningLow.value, c.b2cMeaningHigh.value, c.b2cAlpha.value]).toEqual([0.3596878429120827, 0.167, 0.738, 0.5]);
+  expect([c.mode2.novelty.value, c.mode2.semantic.value, c.mode2.activation.value]).toEqual([0.775, 0.167, 0.212]);
+  expect(c.mode2.defaultEnabled).toBe(false); expect(c.searchAdmissionLowerBound.provenance).toContain('gcal06-result.json');
+  expect(owlParamsForSpace(small.spaceId)).toMatchObject({ t: 0.3596878429120827, reference: { mu: 0.33385717823287914, sigma: 0.057985677163439615 } });
+  expect(owlParamsForSpace(four.spaceId)).toBeNull();
+  for (const model of [four, small]) {
+    const v = Array(model.nativeDims).fill(1 / Math.sqrt(model.nativeDims));
+    expect(storedLlamaVectors({ data: [{ index: 0, embedding: v }] }, 1, model.nativeDims)?.[0]?.length).toBe(1024);
+    expect(storedLlamaVectors({ data: [{ index: 0, embedding: v.slice(1) }] }, 1, model.nativeDims)).toBeNull();
+  }
+});
+test('pair cost keys prevent first/last row aliasing; incumbent budget stays exact', () => {
+  expect(new Set(BINDING_COSTS.map(row => row.binding)).size).toBe(BINDING_COSTS.length);
+  for (const model of Object.values(LLAMA_MODELS)) for (const binding of ['llamacpp-cuda/q8_0', 'llamacpp-cuda-linux/q8_0']) {
+    const key = bindingCostKey(binding, model.artifact.sha256), expected = model === four || model === small ? 500 : 325;
+    expect(bindingCostFor(binding, model.artifact.sha256)?.perItemMs).toBe(expected);
+    expect(PROFILE_BATCH_COST.get(key)?.perItemMs).toBe(expected);
+    expect(batchTimeoutMs(128, key)).toBe(expected === 325 ? 64400 : 98000);
+  }
+  expect(foregroundBudgetMs('query', 1, 'llamacpp-cuda/q8_0')).toBe(688);
+  expect(() => bindingCostKey('llamacpp-cuda/q8_0', 'unknown')).toThrow();
+});
+test('T6 CUDA selection survives supervisor and worker CLI; wrong manifest/backend/name refuses', () => {
+  const selection = Object.freeze({ ...incumbentLlamaSelection(four.artifact.sha256), deviceName: 'Public fixture GPU' });
+  const profile = buildLlamaComparedCore(1, 'win32', selection);
+  expect(profile.model).toBe(four.modelId); expect(profile.nativeDimensions).toBe(2560); expect(isLlamaComparedCore(profile, 'win32')).toBe(true);
+  expect(isLlamaComparedCore({ ...profile, modelArtifactManifest: QWEN3_8B_GGUF.sha256 }, 'win32')).toBe(false);
+  expect(isLlamaComparedCore({ ...profile, backend: 'vulkan' }, 'win32')).toBe(false);
+  const path = process.platform === 'win32' ? 'C:/fixture' : '/fixture';
+  const args = { runtimeDirectory: path, endpoint: 'public', workerEntry: path, cacheRoot: path,
+    buildIdentity: 'cp122-fixture', executionProvider: 'llamacpp-cuda' as const, idleShutdownMs: 1_800_000, llamaSelection: selection };
+  const parsed = parseSupervisorArguments(buildSupervisorArgv(args));
+  expect(parsed.ok).toBe(true); if (parsed.ok) expect(parsed.value.llamaSelection).toEqual(selection);
+  const worker = parseLlamaWorkerArguments(['--profile', 'llamacpp-cuda/q8_0', '--models-root', path, ...llamaSelectionArguments(selection)])!;
+  expect(worker.llamaSelection).toEqual(selection);
+  expect(parseSupervisorArguments([...buildSupervisorArgv(args), '--device-index', '2']).ok).toBe(false);
+  expect(parseLlamaWorkerArguments(['--profile', 'llamacpp-cuda/q8_0', '--models-root', path,
+    ...llamaSelectionArguments(selection).map(x => x === four.artifact.sha256 ? 'f'.repeat(64) : x)])).toBeNull();
+  expect(() => llamaSelectionArguments({ ...selection, deviceName: 'x\nsecret' })).toThrow();
+  expect(() => llamaSelectionArguments({ ...selection, deviceName: 'x'.repeat(257) })).toThrow();
+  expect(llamaServerArguments('model.gguf', 'alias', 123, profile, selection)).toContain('CUDA0');
+  expect(() => llamaServerArguments('model.gguf', 'alias', 123, profile, incumbentLlamaSelection())).toThrow();
+  expect(requireLlamaDevice('CUDA0: Public fixture GPU (16311 MiB, 12000 MiB free)', selection)).toBe(16311);
+  expect(() => requireLlamaDevice('CUDA0: Other fixture GPU (16311 MiB, 12000 MiB free)', selection)).toThrow();
+  // A name may itself contain parentheses and multibyte characters. Both stream chunkings must preserve it.
+  const named = { ...selection, deviceName: '測'.repeat(240) + 'GPU (TM)' };
+  const startup = Buffer.from(`CUDA0: ${named.deviceName} (16311 MiB, 12000 MiB free)\nusing device CUDA0 (${named.deviceName})\n`);
+  for (const chunk of [7, startup.length]) {
+    const output = new ServerOutput(1, 'win32', four.artifact.sha256, named);
+    for (let i = 0; i < startup.length; i += chunk) output.feed(startup.subarray(i, i + chunk));
+    expect(output.totalMiB).toBe(16311); expect(output.freeMemoryCheck).toBe('passed'); expect(output.selectedCuda0).toBe(true);
+    const mismatch = new ServerOutput(1, 'win32', four.artifact.sha256, { ...named, deviceName: 'Other GPU' });
+    mismatch.feed(startup); expect(mismatch.totalMiB).toBeNull(); expect(mismatch.selectedCuda0).toBe(false);
+  }
+});

@@ -19,6 +19,7 @@ import { __resetEmbeddingBrokerSlotForTests, lookupSpaceBrokerSlot } from '../..
 import { advanceGpuRecovery, initialGenerations, machineBootEpochMs, writeGenerations, writeGpuRecovery }
   from '../../src/embedding/broker/failure-record.js';
 import { QWEN3_8B_ATTRIBUTION, QWEN3_8B_SPACE, NOMIC_GPU_SPACE_LABEL } from '../../src/embedding/vector-space.js';
+import { bindingAdmitted } from '../../src/embedding/broker/binding-admissions.js';
 import type { EmbeddingProvider } from '../../src/types.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
@@ -200,9 +201,10 @@ describe('CP108 spaceServableHere: sticky conditions park, transient ones do not
     expect(entries({ embeddingMode: 'gpu', runtimeRoot: r, supervisorEntry: join(r, 'arms-supervisor.ts'), workerEntry: join(r, 'fault-worker.ts') }))
       .toEqual(['arms-supervisor.ts', 'fault-worker.ts']);
   });
-  test('the static precondition admits Windows/Linux x64 only (CP121 adds the Linux engine)', () => {
+  test('the static precondition admits x64 platform AND model pair (CP121 owns the Linux release row)', () => {
     expect(spaceBrokerPrecondition(QWEN3_8B_SPACE, { embeddingMode: 'gpu' }, { os: 'win32', arch: 'x64' })).toBeNull();
-    expect(spaceBrokerPrecondition(QWEN3_8B_SPACE, { embeddingMode: 'gpu' }, { os: 'linux', arch: 'x64' })).toBeNull();
+    expect(spaceBrokerPrecondition(QWEN3_8B_SPACE, { embeddingMode: 'gpu' }, { os: 'linux', arch: 'x64' }))
+      .toBe(bindingAdmitted('llamacpp-cuda-linux/q8_0', QWEN3_8B_SPACE.label) ? null : 'binding_not_admitted');
     expect(spaceBrokerPrecondition(QWEN3_8B_SPACE, { embeddingMode: 'gpu' }, { os: 'win32', arch: 'arm64' })).toBe('space_unavailable_here');
     expect(spaceBrokerPrecondition(QWEN3_8B_SPACE, { embeddingMode: 'gpu' }, { os: 'linux', arch: 'arm64' })).toBe('space_unavailable_here');
     expect(spaceBrokerPrecondition(QWEN3_8B_SPACE, { embeddingMode: 'gpu' }, { os: 'darwin', arch: 'x64' })).toBe('space_unavailable_here');

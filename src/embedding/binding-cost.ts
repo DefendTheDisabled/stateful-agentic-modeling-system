@@ -1,4 +1,6 @@
 /** Model-free binding costs shared by calibration, the client and the queue. */
+import { QWEN3_8B_GGUF } from '../core/model-artifacts.js';
+import { LLAMA_MODELS, llamaModel } from './llama-models.js';
 export interface BindingCost {
   readonly binding: string;
   readonly perItemMs: number;
@@ -41,5 +43,23 @@ export const BINDING_COSTS: readonly BindingCost[] = Object.freeze([
     provisional: true, provenance: 'CP-stm-121: Windows CP-108 U=1 costs transferred provisionally; Linux G1/G2 still owed',
     fillRate: Object.freeze({ msPerText: 149, textsPerSecond: 6.70,
       provenance: 'Provisional transfer of CP-108 Windows RTX 5060 Ti fill rate; not a Linux measurement (CP-stm-121)' }) }),
+  ...Object.values(LLAMA_MODELS).filter(model => model.artifact.sha256 !== QWEN3_8B_GGUF.sha256).flatMap(model =>
+    ['llamacpp-cuda/q8_0', 'llamacpp-cuda-linux/q8_0'].map(binding => Object.freeze({
+      binding: `${binding}#${model.modelName}`, perItemMs: 500, unitItems: 1, establishmentPatienceMs: 8000,
+      idleRetirementMs: 1_800_000, serverShape: Object.freeze({ parallel: 1, context: 4096, batch: 2048, microbatch: 2048 }),
+      provisional: true, provenance: `CP-stm-122 §3.3: 500 ms worst-input budget and timing bar; ${model.friendlyName}; `
+        + (model.nativeDims === 2560 ? 'P2 U=1 timing pending; Gate 1 p=4 timing is not this cost'
+          : 'CP-108 B2 G-PAR measured timings are provenance, not a worst-input U=1 budget'), fillRate: null,
+    }))),
 ]);
-export function bindingCostFor(binding: string): BindingCost | null { return BINDING_COSTS.find(cost => cost.binding === binding) ?? null; }
+/** Incumbent keys stay byte-identical. Unknown models never inherit the 8B budget. */
+export function bindingCostKey(binding: string, manifest?: string): string {
+  if (!binding.startsWith('llamacpp-') || manifest === undefined || manifest === QWEN3_8B_GGUF.sha256) return binding;
+  const model = llamaModel(manifest);
+  if (!model) throw new RangeError('CP122_UNKNOWN_LLAMA_COST');
+  return `${binding}#${model.modelName}`;
+}
+export function bindingCostFor(binding: string, manifest?: string): BindingCost | null {
+  const key = bindingCostKey(binding, manifest);
+  return BINDING_COSTS.find(cost => cost.binding === key) ?? null;
+}

@@ -9,7 +9,10 @@
  */
 import { join } from 'node:path';
 import { samsDebug } from '../../core/debug.js';
-import { modelArtifactReceiptPath, verifyModelArtifacts, QWEN3_8B_GGUF, llamaRuntimeArtifacts } from '../../core/model-artifacts.js';
+import { modelArtifactReceiptPath, verifyModelArtifacts, QWEN3_8B_GGUF, llamaModelBundleArtifacts } from '../../core/model-artifacts.js';
+import { llamaModel, llamaModelForSpace, llamaModelEnabled } from '../llama-models.js';
+import { bindingAdmitted } from './binding-admissions.js';
+import { incumbentLlamaSelection, type LlamaLaunchSelection } from './llama-selection.js';
 import { bindingCostFor } from '../binding-cost.js';
 import { setSpaceUnservable, spaceAvailabilityHooks } from '../space-health.js';
 import type { VectorSpace } from '../vector-space.js';
@@ -58,6 +61,8 @@ export function spaceRuntimeDirectory(root: string, space: Pick<VectorSpace, 'sp
 }
 
 export interface SpaceBrokerOptions {
+  /** One immutable device/backend snapshot. A pin changes only its model identity. */
+  readonly llamaSelection?: LlamaLaunchSelection;
   readonly embeddingMode?: 'gpu' | 'cpu_only';
   /** Share across projects in this JavaScript realm. Absent/false keeps standalone (test) compositions. */
   readonly realmShared?: boolean;
@@ -81,9 +86,10 @@ export interface SpaceBrokerOptions {
 }
 
 /** Compare with the refusal's captured metadata: up to 58 stats, no model reads or wall-clock comparison. */
-export function setupRefusalLifted(options: SpaceBrokerOptions, filesFingerprint: string): boolean {
+export function setupRefusalLifted(options: SpaceBrokerOptions, filesFingerprint: string,
+  manifest: string = QWEN3_8B_GGUF.sha256): boolean {
   const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
-  return watchedFilesFingerprint(spaceModelFiles(modelsRoot, options.artifactReceiptPath)) !== filesFingerprint;
+  return watchedFilesFingerprint(spaceModelFiles(modelsRoot, options.artifactReceiptPath, process.platform, manifest)) !== filesFingerprint;
 }
 /**
  * The realm's setup or capacity refusal that binds this process (2.2.5), or null. Read-only; the
@@ -92,10 +98,11 @@ export function setupRefusalLifted(options: SpaceBrokerOptions, filesFingerprint
  */
 export function bindingSpaceRefusal(space: Pick<VectorSpace, 'spaceId'>, options: SpaceBrokerOptions): SpaceRefusalRecord | null {
   const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
-  const receiptPath = options.artifactReceiptPath ?? modelArtifactReceiptPath(modelsRoot);
+  const manifest = llamaModelForSpace(space.spaceId)?.artifact.sha256 ?? QWEN3_8B_GGUF.sha256;
+  const receiptPath = options.artifactReceiptPath ?? modelArtifactReceiptPath(modelsRoot, manifest);
   try {
     const runtimeDirectory = spaceRuntimeDirectory(options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch().path, space);
-    return refusalBinds(readSpaceRefusal(runtimeDirectory), spaceModelFiles(modelsRoot, receiptPath));
+    return refusalBinds(readSpaceRefusal(runtimeDirectory), spaceModelFiles(modelsRoot, receiptPath, process.platform, manifest));
   } catch { return null; } // no qualified reading is not evidence of a setup refusal
 }
 /** Apply a binding refusal to the space's health cell. */
@@ -114,11 +121,15 @@ export type SpaceBrokerResult =
 export function spaceBrokerPrecondition(space: VectorSpace, options: SpaceBrokerOptions,
   platform: { readonly os: string; readonly arch: string } = { os: process.platform, arch: process.arch }):
   'binding_not_admitted' | 'space_unavailable_here' | null {
-  if (space.label !== 'Qwen3-Embedding-8B/q8_0/tq1') return 'binding_not_admitted';
+  const model = llamaModel(space.modelManifest);
+  if (!model || space.spaceId !== model.spaceId || space.label !== model.label || !llamaModelEnabled(model)) return 'binding_not_admitted';
   // No CPU path (2.2.5): CPU-only computers keep their own nomic space.
   if ((options.embeddingMode ?? 'gpu') !== 'gpu') return 'space_unavailable_here';
   if (!['win32', 'linux'].includes(platform.os) || platform.arch !== 'x64') return 'space_unavailable_here';
-  if (!isLlamaUnitItems(options.unitItems ?? bindingCostFor(llamaProducingBinding(platform.os))!.unitItems)) return 'binding_not_admitted';
+  const binding = llamaProducingBinding(platform.os);
+  if (!bindingAdmitted(binding, model.label)) return 'binding_not_admitted';
+  const unit = options.unitItems ?? bindingCostFor(binding, space.modelManifest)?.unitItems;
+  if (!isLlamaUnitItems(unit) || model.addedMiB[unit] === undefined) return 'binding_not_admitted';
   return null;
 }
 
@@ -126,9 +137,10 @@ export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptio
   const refused = spaceBrokerPrecondition(space, options);
   if (refused !== null) return { ok: false, reason: refused };
   const producingBinding = llamaProducingBinding();
-  const cost = bindingCostFor(producingBinding)!;
+  const cost = bindingCostFor(producingBinding, space.modelManifest)!;
   const unitItems = (options.unitItems ?? cost.unitItems) as LlamaUnitItems;
-  const profile = buildLlamaComparedCore(unitItems);
+  const selection = Object.freeze({ ...(options.llamaSelection ?? incumbentLlamaSelection()), modelManifest: space.modelManifest });
+  const profile = buildLlamaComparedCore(unitItems, process.platform, selection);
   const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
   let runtimeDirectory: string;
   try { runtimeDirectory = spaceRuntimeDirectory(options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch().path, space); }
@@ -141,8 +153,8 @@ export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptio
     if (slot.kind === 'compatible') return { ok: true, composition: slot.slot.composition, unitItems };
   }
 
-  const receiptPath = options.artifactReceiptPath ?? modelArtifactReceiptPath(modelsRoot);
-  const modelFiles = spaceModelFiles(modelsRoot, receiptPath);
+  const receiptPath = options.artifactReceiptPath ?? modelArtifactReceiptPath(modelsRoot, space.modelManifest);
+  const modelFiles = spaceModelFiles(modelsRoot, receiptPath, process.platform, space.modelManifest);
   const autoStart: AutoStartConfig = {
     supervisorEntry: options.supervisorEntry ?? join(import.meta.dir, 'supervisor-main.ts'),
     // Worker entry by binding (C7): the engine worker, not the ONNX worker.
@@ -153,6 +165,8 @@ export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptio
     idleShutdownMs,
     ...(options.userAuthorizedGpu === undefined ? {} : { userAuthorizedGpu: options.userAuthorizedGpu }),
     llamaUnitItems: unitItems,
+    // Preserve the old incumbent argv when no detection snapshot was supplied.
+    ...(options.llamaSelection || space.modelManifest !== QWEN3_8B_GGUF.sha256 ? { llamaSelection: selection } : {}),
     ...(options.artifactReceiptPath === undefined ? {} : { artifactReceiptPath: options.artifactReceiptPath }),
     lockWaitMs: SUPERVISOR_TEARDOWN_LOCK_WAIT_MS,
     startWaitMs: LLAMA_START_WAIT_MS,
@@ -178,7 +192,7 @@ export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptio
       const refused = refusalBinds(readSpaceRefusal(runtimeDirectory), modelFiles);
       if (refused !== null) { markSpaceRefused(space.spaceId, refused); return false; }
       const verified = await verifyModelArtifacts(modelsRoot, { receiptPath,
-        ...(process.platform === 'linux' ? { artifacts: [QWEN3_8B_GGUF, ...llamaRuntimeArtifacts('linux')] } : {}) });
+        artifacts: llamaModelBundleArtifacts(space.modelManifest) });
       if (verified.ok) return true;
       samsDebug.info('embedding-broker', 'space artifacts refused', { space: space.label, reason: verified.reason });
       // Capture after verification, including any receipt it rewrote, so only a subsequent metadata change retries.

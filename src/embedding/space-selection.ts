@@ -1,6 +1,7 @@
 import { samsDebug } from '../core/debug.js';
 import { admittedBindings, labelFor, NOMIC_GPU_SPACE_LABEL, type VectorSpace } from './vector-space.js';
 import { defaultEmbeddingSelection, type DefaultEmbeddingSelection } from './default-selection.js';
+import { LLAMA_MODELS } from './llama-models.js';
 
 // CP-stm-108 computer space selection (ISC 13800). Kept out of the type-only mode.ts leaf (ISC 13999).
 /** A label nominates a binding; a full ID constrains its exact verified manifests. */
@@ -19,7 +20,8 @@ export function resolveEmbeddingSpaceSelection(layers: {
 }, platform: string = process.platform, defaults: DefaultEmbeddingSelection = defaultEmbeddingSelection(platform)): EmbeddingSpaceSelection {
   let gpuSpace = defaults.gpuSpace;
   let retiredSpaces: string[] = [];
-  const labels = admittedBindings('gpu').map(binding => labelFor(binding)!);
+  const labels = [...new Set([undefined, ...Object.keys(LLAMA_MODELS)].flatMap(manifest =>
+    admittedBindings('gpu', manifest).map(binding => labelFor(binding, binding.startsWith('llamacpp-') ? manifest : undefined)!)))];
   for (const layer of [layers.global, layers.custom]) {
     if (!layer) continue;
     if (Object.hasOwn(layer, 'embedding_gpu_space')) {

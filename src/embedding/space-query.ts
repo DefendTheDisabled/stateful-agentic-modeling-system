@@ -10,7 +10,7 @@
  */
 import type { EmbeddingProvider } from '../types.js';
 import type { MeaningSkipReason } from './vector-space.js';
-import { labelFor, NOMIC_GPU_SPACE_LABEL, QWEN3_8B_SPACE } from './vector-space.js';
+import { labelFor, NOMIC_GPU_SPACE_LABEL, LLAMA_SPACES, type VectorSpace } from './vector-space.js';
 import { liftSpaceRefusal, spaceHealth, tagSpaceProvider } from './space-health.js';
 import { bindingSpaceRefusal, composeSpaceBroker, markSpaceRefused, setupRefusalLifted, spaceBrokerPrecondition, spaceRuntimeDirectory,
   type SpaceBrokerOptions } from './broker/space-broker.js';
@@ -37,18 +37,18 @@ export function registerSpaceContext(providers: readonly object[], options: Spac
   for (const provider of providers) contexts().set(provider, options);
 }
 const UNSHARED = Symbol.for('dtd.sams.embedding-space-unshared-compositions');
-function unsharedCompositions(): WeakMap<SpaceBrokerOptions, Extract<ReturnType<typeof composeSpaceBroker>, { ok: true }>> {
+function unsharedCompositions(): WeakMap<SpaceBrokerOptions, Map<string, Extract<ReturnType<typeof composeSpaceBroker>, { ok: true }>>> {
   if (!realm[UNSHARED]) realm[UNSHARED] = new WeakMap();
-  return realm[UNSHARED] as WeakMap<SpaceBrokerOptions, Extract<ReturnType<typeof composeSpaceBroker>, { ok: true }>>;
+  return realm[UNSHARED] as WeakMap<SpaceBrokerOptions, Map<string, Extract<ReturnType<typeof composeSpaceBroker>, { ok: true }>>>;
 }
 
 const NOMIC_CPU_LABEL = labelFor('cpu/q8')!;
 
 /** The realm's own CP-106 schedule. Read-only: it neither elects nor writes a record. */
-function recoveryGate(options: SpaceBrokerOptions, now: number):
+function recoveryGate(options: SpaceBrokerOptions, space: VectorSpace, now: number):
   { readonly due: true } | { readonly due: false; readonly reason: 'gpu_recovering' | 'gpu_needs_attention' } {
   try {
-    const dir = spaceRuntimeDirectory(options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch().path, QWEN3_8B_SPACE);
+    const dir = spaceRuntimeDirectory(options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch().path, space);
     // The boot epoch is the machine's, read from the real clock; `now` is only the evaluation time.
     const snapshot = loadGpuRecoverySnapshot(dir, { nowMs: now, bootEpochMs: machineBootEpochMs() });
     if (snapshot.recordsUnusable) return { due: false, reason: 'gpu_recovering' };
@@ -69,7 +69,7 @@ function recoveryGate(options: SpaceBrokerOptions, now: number):
 type SpaceGate =
   | { readonly kind: 'nomic' }
   | { readonly kind: 'refused'; readonly reason: MeaningSkipReason }
-  | { readonly kind: 'served'; readonly options: SpaceBrokerOptions; readonly outage: boolean };
+  | { readonly kind: 'served'; readonly options: SpaceBrokerOptions; readonly space: VectorSpace; readonly outage: boolean };
 function spaceGate(provider: EmbeddingProvider, spaceId: string): SpaceGate {
   const label = spaceId.split('@')[0];
   const mode = provider.embeddingMode ?? 'gpu';
@@ -79,10 +79,11 @@ function spaceGate(provider: EmbeddingProvider, spaceId: string): SpaceGate {
     if ((label === NOMIC_GPU_SPACE_LABEL) !== (mode === 'gpu')) return { kind: 'refused', reason: 'space_unavailable_here' };
     return { kind: 'nomic' };
   }
-  if (spaceId !== QWEN3_8B_SPACE.spaceId) return { kind: 'refused', reason: 'binding_not_admitted' };
+  const space = LLAMA_SPACES.find(space => space.spaceId === spaceId);
+  if (!space) return { kind: 'refused', reason: 'binding_not_admitted' };
   const options = contexts().get(provider);
   if (!options || mode !== 'gpu') return { kind: 'refused', reason: 'space_unavailable_here' };
-  const precondition = spaceBrokerPrecondition(QWEN3_8B_SPACE, options);
+  const precondition = spaceBrokerPrecondition(space, options);
   if (precondition !== null) return { kind: 'refused', reason: precondition };
   const health = spaceHealth(spaceId);
   if (health.state === 'unservable') {
@@ -90,17 +91,17 @@ function spaceGate(provider: EmbeddingProvider, spaceId: string): SpaceGate {
     // the call that sees the change starts that retry. A capacity refusal holds for the process: the card's total
     // memory cannot change while it runs, so only a restart retries it.
     const lifted = health.reason === 'model_setup_refused' && health.refusedFilesFingerprint !== undefined
-      && setupRefusalLifted(options, health.refusedFilesFingerprint);
+      && setupRefusalLifted(options, health.refusedFilesFingerprint, space.modelManifest);
     if (!lifted) return { kind: 'refused', reason: health.reason ?? 'space_unavailable_here' };
     liftSpaceRefusal(spaceId);
   }
   if (health.state === 'outage') {
     // A realm that refused setup or capacity exits like an outage; its record says which (2.2.5).
-    const refused = bindingSpaceRefusal(QWEN3_8B_SPACE, options);
+    const refused = bindingSpaceRefusal(space, options);
     if (refused !== null) { markSpaceRefused(spaceId, refused); return { kind: 'refused', reason: refused.kind }; }
-    return { kind: 'served', options, outage: true };
+    return { kind: 'served', options, space, outage: true };
   }
-  return { kind: 'served', options, outage: false };
+  return { kind: 'served', options, space, outage: false };
 }
 
 /**
@@ -124,19 +125,23 @@ export function spaceProviders(provider: EmbeddingProvider, spaceId: string, now
   const gated = spaceGate(provider, spaceId);
   if (gated.kind === 'refused') return { foreground: null, background: null, reason: gated.reason };
   if (gated.kind === 'nomic') return { foreground: provider, background: provider };
-  const { options } = gated;
+  const { options, space } = gated;
   let attempt = false;
   if (gated.outage) {
-    const gate = recoveryGate(options, now);
+    const gate = recoveryGate(options, space, now);
     if (!gate.due) return { foreground: null, background: null, reason: gate.reason };
     attempt = true;
   }
   // An unshared context (tests, explicit overrides) composes ONCE: a second client in this process would meet the
   // supervisor's one-connection-per-plugin-process rule (§5, honest-duplicate refusal) and get all-null results.
   // Shared contexts (production) already reuse the realm slot.
-  const composed = options.realmShared ? composeSpaceBroker(QWEN3_8B_SPACE, options)
-    : unsharedCompositions().get(options) ?? composeSpaceBroker(QWEN3_8B_SPACE, options);
-  if (composed.ok && !options.realmShared) unsharedCompositions().set(options, composed);
+  const composed = options.realmShared ? composeSpaceBroker(space, options)
+    : unsharedCompositions().get(options)?.get(spaceId) ?? composeSpaceBroker(space, options);
+  if (composed.ok && !options.realmShared) {
+    let perSpace = unsharedCompositions().get(options);
+    if (!perSpace) { perSpace = new Map(); unsharedCompositions().set(options, perSpace); }
+    perSpace.set(spaceId, composed);
+  }
   if (!composed.ok) {
     return { foreground: null, background: null,
       reason: composed.reason === 'realm_composition_conflict' ? 'space_unavailable_here' : composed.reason };

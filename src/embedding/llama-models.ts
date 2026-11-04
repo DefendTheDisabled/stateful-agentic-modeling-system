@@ -1,0 +1,103 @@
+/** CP-stm-122: compiled model geometry and setup facts, not provider/model execution.
+ * Binding identifies a producer; the GGUF manifest identifies its model.
+ */
+import { createHash } from 'node:crypto';
+import { QWEN3_8B_GGUF, QWEN3_4B_GGUF, QWEN3_06B_GGUF, type ModelArtifact } from '../core/model-artifacts.js';
+import { QI1_QUERY_INSTRUCTION } from './text-preparation.js';
+import { LLAMA_SENTINEL_SOURCE, sentinelsForModel, sentinelSourceForModel } from './broker/llama-sentinels.js';
+import type { SpaceCalibration, CalibrationValue } from './space-calibration.js';
+
+export interface LlamaOwlProfile { readonly t: number; readonly mu: number; readonly sigma: number }
+export interface LlamaModel {
+  readonly modelId: string; readonly modelName: string; readonly friendlyName: string;
+  readonly artifact: ModelArtifact; readonly weights: string; readonly bytes: number;
+  readonly nativeDims: number; readonly dimensions: 1024; readonly label: string; readonly spaceId: string;
+  readonly enabled: boolean; readonly addedMiB: Readonly<Partial<Record<1 | 2 | 4 | 8, number>>>;
+  readonly calibration: SpaceCalibration | null; readonly sentinelAsset: string;
+  readonly owl: LlamaOwlProfile | null; readonly refusalLimit: 4095;
+}
+export function llamaSpaceIdentity(modelName: string, manifest: string): { label: string; spaceId: string } {
+  const label = `${modelName}/q8_0/tq1`;
+  const digest = createHash('sha256').update(JSON.stringify([manifest, manifest, 1024, 'tq1'])).digest('hex').slice(0, 16);
+  return { label, spaceId: `${label}@${digest}` };
+}
+const value = (n: number, method: string, provenance: string): CalibrationValue => Object.freeze({ value: n, method, provenance });
+const GCAL = 'CP-stm-108 v0.11 §12.1, master 95d0bbb8; evidence/cp108/gcal/raw/gcal-result.json; '
+  + 'frozen extract receipt SHA-256 05dc597f3712b3b58d882522cac0acdcee3f751c4b3b5a9eadef4810ccd29872; '
+  + 'method preregistration cfc26cc7';
+const F2 = 'CP-stm-108 v0.11 §12.1, master 95d0bbb8; CP-114 F2 freeze, R0-8B configuration (not OWL constants)';
+const GCAL06 = 'evidence/cp108/b2/raw/gcal06-result.json; frozen method cfc26cc7; CP-stm-122 P5 exact transcription';
+const JC106 = 'evidence/cp108/b2/raw/jc1-06-distributions.json (reference_map_R0_8B and mode2_query_transfers)';
+const F206 = 'evidence/cp114/build-stage/f2-pins.json candidate.spaces["0.6B"]; CP-stm-122 P5';
+export const QWEN3_8B_CALIBRATION: SpaceCalibration = Object.freeze({
+  spaceId: llamaSpaceIdentity('Qwen3-Embedding-8B', QWEN3_8B_GGUF.sha256).spaceId, queryPreparationId: 'qi1', queryInstruction: QI1_QUERY_INSTRUCTION,
+  searchAdmissionLowerBound: value(0.293, 'smallest 0.001-grid upper-tail threshold preserving nomic off-domain rate', GCAL),
+  b2cAdmission: value(0.3824114946927753, 'frozen joint admission used by the Gate R R0-8B comparator', F2),
+  b2cMeaningLow: value(0.192, 'frozen R0-8B map low', F2), b2cMeaningHigh: value(0.750, 'frozen R0-8B map high', F2),
+  b2cAlpha: value(0.5, 'incumbent B2c weight retained by R0-8B', F2),
+  startMatch: value(0.503, 'other-project opening enable-rate criterion; session 4 reviews', GCAL),
+  duplicate: value(0.591, 'same-section distribution transfer and supersession/cross-section controls; session 5 reviews', GCAL),
+  mergeCoherence: value(0.552, 'lower-tail supersession-pair distribution transfer; session 5 reviews', GCAL),
+  mode2: Object.freeze({ novelty: value(0.823, 'distribution transfer only, uncalibrated', GCAL),
+    semantic: value(0.192, 'distribution transfer only, uncalibrated', GCAL),
+    // Activation is a combined score, not a cosine. Transfer is recorded but not applied; Mode 2 stays default-off.
+    activation: value(0.246, 'distribution transfer only, uncalibrated', GCAL), calibrated: false, defaultEnabled: false }),
+  sentinels: sentinelsForModel(QWEN3_8B_GGUF.sha256),
+  sentinelProvenance: `PUBLIC synthetic reference packet SHA-256 ${LLAMA_SENTINEL_SOURCE}; frozen G-PAR helper e1c2f401e10f7ab58e9749568e157d3fd34f2176710ffe704104fb275b9ec80d; U1/4096, b11811 Q8_0; captured 2026-10-31`,
+});
+export const QWEN3_06B_CALIBRATION: SpaceCalibration = Object.freeze({
+  spaceId: llamaSpaceIdentity('Qwen3-Embedding-0.6B', QWEN3_06B_GGUF.sha256).spaceId, queryPreparationId: 'qi1', queryInstruction: QI1_QUERY_INSTRUCTION,
+  searchAdmissionLowerBound: value(0.28, 'D-ADM off-domain rate control', GCAL06),
+  b2cAdmission: value(0.3596878429120827, 'frozen F2 joint admission', F206),
+  b2cMeaningLow: value(0.167, 'frozen R0-0.6B map low', F206), b2cMeaningHigh: value(0.738, 'frozen R0-0.6B map high', F206),
+  b2cAlpha: value(0.5, 'incumbent B2c weight retained by F2 R0 comparator (transferred, not calibrated)', F206),
+  startMatch: value(0.491, 'D-START other-project opening enable-rate control', GCAL06),
+  duplicate: value(0.5, 'D-DUP same-section distribution transfer and controls', GCAL06),
+  mergeCoherence: value(0.444, 'D-MERGE supersession-pair lower-tail transfer', GCAL06),
+  mode2: Object.freeze({ novelty: value(0.775, 'D-MODE2 distribution transfer only, uncalibrated', GCAL06),
+    semantic: value(0.167, 'distribution transfer only, uncalibrated', JC106),
+    activation: value(0.212, 'combined-score cosine transfer recorded only, not applicable; uncalibrated', JC106),
+    calibrated: false, defaultEnabled: false }),
+  sentinels: sentinelsForModel(QWEN3_06B_GGUF.sha256),
+  sentinelProvenance: sentinelSourceForModel(QWEN3_06B_GGUF.sha256) ?? undefined,
+});
+function model(artifact: ModelArtifact, size: string, nativeDims: number, enabled: boolean,
+  addedMiB: LlamaModel['addedMiB'], calibration: SpaceCalibration | null, owl: LlamaOwlProfile | null, sentinelAsset: string): LlamaModel {
+  const modelName = `Qwen3-Embedding-${size}`;
+  return Object.freeze({ artifact, modelName, modelId: `Qwen/${modelName}-GGUF`, friendlyName: `Qwen3-${size}`,
+    weights: `${modelName}-Q8_0.gguf`, bytes: artifact.bytes, nativeDims, dimensions: 1024,
+    ...llamaSpaceIdentity(modelName, artifact.sha256), enabled, addedMiB: Object.freeze(addedMiB), calibration,
+    owl: owl && Object.freeze(owl), sentinelAsset, refusalLimit: 4095 });
+}
+export const LLAMA_MODELS: Readonly<Record<string, LlamaModel>> = Object.freeze({
+  [QWEN3_8B_GGUF.sha256]: model(QWEN3_8B_GGUF, '8B', 4096, true, { 1: 8812, 2: 9388, 4: 10540, 8: 12365 },
+    QWEN3_8B_CALIBRATION, { t: 0.3824114946927753, mu: 0.36434217479078, sigma: 0.0575440949583295 }, 'llama-sentinels-data.json'),
+  // P2/P4 pending: the director's 5250 MiB provisional value, U=1 ONLY. No invented calibration.
+  [QWEN3_4B_GGUF.sha256]: model(QWEN3_4B_GGUF, '4B', 2560, false, { 1: 5250 }, null, null, 'llama-sentinels-4b-data.json'),
+  // P3 pending. P5 constants above are sourced; the empty sentinel asset keeps the tier disabled.
+  [QWEN3_06B_GGUF.sha256]: model(QWEN3_06B_GGUF, '0.6B', 1024, false, { 1: 1306 }, QWEN3_06B_CALIBRATION,
+    { t: 0.3596878429120827, mu: 0.33385717823287914, sigma: 0.057985677163439615 }, 'llama-sentinels-06b-data.json'),
+});
+export function llamaModel(manifest: string): LlamaModel | null {
+  return Object.hasOwn(LLAMA_MODELS, manifest) ? LLAMA_MODELS[manifest]! : null;
+}
+export function llamaModelForSpace(space: string): LlamaModel | null {
+  return Object.values(LLAMA_MODELS).find(model => model.spaceId === space || model.label === space) ?? null;
+}
+/** Fail closed even if somebody flips enabled before supplying the setup facts. */
+function modelEnabled(model: LlamaModel): boolean {
+  const c = model.calibration;
+  const values = c && [c.searchAdmissionLowerBound, c.b2cAdmission, c.b2cMeaningLow, c.b2cMeaningHigh, c.b2cAlpha,
+    c.startMatch, c.duplicate, c.mergeCoherence, c.mode2?.novelty, c.mode2?.semantic, c.mode2?.activation];
+  return model.enabled && !!model.owl && !!c && c.spaceId === model.spaceId && c.queryPreparationId === 'qi1'
+    && !!values?.every(v => !!v && Number.isFinite(v.value) && !!v.method && !!v.provenance)
+    && [model.owl.t, model.owl.mu, model.owl.sigma, model.addedMiB[1]].every(n => Number.isFinite(n))
+    && model.owl.sigma > 0 && c.b2cMeaningHigh.value > c.b2cMeaningLow.value
+    && c.sentinels.length === 8 && ['query', 'document'].every(kind => [64, 256, 1024, 2048].every(n =>
+      c.sentinels.filter(s => s.kind === kind && s.text.length === n && s.vector.length === 1024
+        && s.vector.every(Number.isFinite)).length === 1));
+}
+// Compiled frozen rows never change during a process. Validate their 8 × 1024 reference components once,
+// not at every produced-vector permission or read check. Non-table rows (test controls) are checked afresh.
+const enabled = new Map(Object.values(LLAMA_MODELS).map(model => [model, modelEnabled(model)]));
+export function llamaModelEnabled(model: LlamaModel): boolean { return enabled.get(model) ?? modelEnabled(model); }

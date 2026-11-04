@@ -74,7 +74,7 @@ import { withResultLabels } from './search-labels.js';
 import { citedCurrencyFields, type CitedMemo, type CitedNotCurrentItem } from './cited-currency.js';
 import { pageMemoFor, type PageMemo } from './search-page-memo.js';
 import type { SuccessorReads } from './search-successor.js';
-import { OWL_PRODUCTION_8B, OwlCosineReuse, owlMeaningVerdict, prepareStateSearch, productionOwlCosines, stateSearchRegimeReason,
+import { OwlCosineReuse, owlMeaningVerdict, prepareStateSearch, productionOwlCosines, requireOwlParamsForSpace, stateSearchRegimeReason,
   type OwlProductionInput, type StateSearchPlan, type StateSearchRegime, type StateSearchRegimeReason } from './search-owl-production.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
 import { eligibleCutSql, type VectorSpace } from '../embedding/vector-space.js';
@@ -659,7 +659,7 @@ export async function hybridSearch(
   // CP-stm-114 OWL test seam (3.8): phase 1 pools the nulls, N and the exact-route decision over every project; phase 2
   // scores each project against them; the lane is chosen from the merged candidates not on the merged page. A project
   // without test vectors makes the whole request score without meaning (the uniform fallback).
-  const owlX: OwlTuning | undefined = plan?.owl ? { params: OWL_PRODUCTION_8B, production: plan.owl,
+  const owlX: OwlTuning | undefined = plan?.owl ? { params: requireOwlParamsForSpace(plan.owl.spaceId), production: plan.owl,
     meaning: plan.regime === 'owl', ...(plan.owl.query ? { cosineReuse: new OwlCosineReuse() } : {}) }
     : queryMode && tuning?.owl?.vectorsFor ? tuning.owl : undefined;
   const owlParts = new Map<string, OwlSinkOut>();
@@ -1532,7 +1532,7 @@ async function b2Search(
     if (plan) {
       options = { ...options, queryResult: plan.query };
       if (options.page) options.page.regime = plan.regime;
-      if (plan.owl && !tuning?.owl) tuning = { ...tuning, owl: { params: OWL_PRODUCTION_8B, production: plan.owl,
+      if (plan.owl && !tuning?.owl) tuning = { ...tuning, owl: { params: requireOwlParamsForSpace(plan.owl.spaceId), production: plan.owl,
         meaning: plan.regime === 'owl' } };
     }
     supplied = suppliedInitially || !!plan;

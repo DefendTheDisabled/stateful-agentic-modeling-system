@@ -89,6 +89,7 @@
  * lives here, once, at the one site that holds the `Bun.spawn` handle.
  */
 
+import { llamaSelectionArguments, type LlamaLaunchSelection } from './llama-selection.js';
 import {
   EXIT_TERMINAL_GUARD,
   EXIT_WORKER_CLEAN,
@@ -346,6 +347,7 @@ export type WorkerHostDiagnosticSink = (event: WorkerHostDiagnostic, detail?: st
 
 export interface WorkerHostConfig {
   readonly llamaUnitItems?: 1 | 2 | 4 | 8;
+  readonly llamaSelection?: LlamaLaunchSelection;
   readonly artifactReceiptPath?: string;
   /** Absolute path of `worker.ts`. Named rather than derived so a fixture can point at the
    *  same entry the production supervisor uses without this module resolving paths. */
@@ -1097,6 +1099,7 @@ export class BrokerWorkerHost implements WorkerHost {
       scriptArgs: [WORKER_PROFILE_FLAG, formatProfileBinding(requested),
         WORKER_MODELS_ROOT_FLAG, this.config.cacheRoot,
         ...(provider === 'llamacpp-cuda' ? ['--unit-items', String(this.config.llamaUnitItems ?? 1),
+          ...llamaSelectionArguments(this.config.llamaSelection),
           ...(this.config.artifactReceiptPath === undefined ? [] : ['--artifacts-receipt', this.config.artifactReceiptPath])] : [])],
     });
     if (!spec.ok) throw new Error(`worker launch spec: ${spec.reason}`);
@@ -1513,7 +1516,9 @@ export class BrokerWorkerHost implements WorkerHost {
       // the death, dispose the inner job and install no generation (§4.11.1a step 10). No
       // model work starts, and no partially-trusted worker survives.
       const reported = readyBinding(facts);
-      if (!profileBindingsEqual(reported, generation.requestedBinding)) {
+      if (!profileBindingsEqual(reported, generation.requestedBinding)
+        || (facts.executionProfile.profileVersion === '3' && this.config.llamaSelection
+          && facts.executionProfile.modelArtifactManifest !== this.config.llamaSelection.modelManifest)) {
         this.emit('worker_binding_mismatch',
           `requested=${formatProfileBinding(generation.requestedBinding)} `
           + `reported=${formatProfileBinding(reported)}`);

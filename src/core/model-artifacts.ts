@@ -15,6 +15,24 @@ export const QWEN3_8B_GGUF: ModelArtifact = Object.freeze({
   path: 'Qwen/Qwen3-Embedding-8B-GGUF/Qwen3-Embedding-8B-Q8_0.gguf', bytes: 8_047_105_824,
   sha256: 'd20ddc71e8a5c4344f2343481e242233a997dc5eaff442427a945836c97b4deb',
 });
+/** CP-stm-122 P1: immutable upstream revisions recorded alongside the artifact pins. */
+export const QWEN3_4B_REVISION = 'f4602530db1d980e16da9d7d3a70294cf5c190be';
+export const QWEN3_06B_REVISION = '370f27d7550e0def9b39c1f16d3fbaa13aa67728';
+export const QWEN3_4B_GGUF: ModelArtifact = Object.freeze({
+  path: 'Qwen/Qwen3-Embedding-4B-GGUF/Qwen3-Embedding-4B-Q8_0.gguf', bytes: 4_279_660_224,
+  sha256: 'b60ae5ce2dd6a0b77f82cadf21def1f310a3e10cde380ad0081b07a9d416949d',
+});
+export const QWEN3_06B_GGUF: ModelArtifact = Object.freeze({
+  path: 'Qwen/Qwen3-Embedding-0.6B-GGUF/Qwen3-Embedding-0.6B-Q8_0.gguf', bytes: 639_150_592,
+  sha256: '06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439',
+});
+export const LLAMA_MODEL_ARTIFACTS: readonly ModelArtifact[] = Object.freeze([QWEN3_8B_GGUF, QWEN3_4B_GGUF, QWEN3_06B_GGUF]);
+/** A manifest is an exact identity, never a path supplied by a caller. */
+export function llamaModelArtifacts(manifest: string = QWEN3_8B_GGUF.sha256): readonly ModelArtifact[] {
+  const model = LLAMA_MODEL_ARTIFACTS.find(model => model.sha256 === manifest);
+  if (!model) throw new RangeError('CP122_UNKNOWN_LLAMA_MODEL');
+  return [model];
+}
 export const LLAMA_CPP_ARCHIVES: readonly ModelArtifact[] = Object.freeze([
   Object.freeze({ path: 'llama-b11811-bin-win-cuda-13.4-x64.zip', bytes: 159_842_135,
     sha256: 'c6c48d08df55950b0e2455a9bd2e51ce9703b7f12a6078e70a6cde910f49c5fe' }),
@@ -84,6 +102,8 @@ const LLAMA_FILES: readonly (readonly [string, number, string])[] = [
 export const LLAMA_CPP_FILES: readonly ModelArtifact[] = Object.freeze(LLAMA_FILES.map(([name, bytes, sha256]) =>
   Object.freeze({ path: `${LLAMA_CPP_BUILD.directory}/${name}`, bytes, sha256 })));
 export const QWEN3_8B_ARTIFACTS: readonly ModelArtifact[] = Object.freeze([QWEN3_8B_GGUF, ...LLAMA_CPP_FILES]);
+export const QWEN3_4B_ARTIFACTS: readonly ModelArtifact[] = Object.freeze([QWEN3_4B_GGUF, ...LLAMA_CPP_FILES]);
+export const QWEN3_06B_ARTIFACTS: readonly ModelArtifact[] = Object.freeze([QWEN3_06B_GGUF, ...LLAMA_CPP_FILES]);
 
 export const LLAMA_CPP_BUILD_LINUX = Object.freeze({ ...LLAMA_CPP_BUILD,
   directory: 'llama.cpp/b11811-ubuntu-cuda-13.4-x64' });
@@ -143,6 +163,11 @@ export function llamaServerExecutable(modelsRoot: string, platform: string = pro
 export function llamaRuntimeArtifacts(platform: string = process.platform): readonly ModelArtifact[] {
   return platform === 'linux' ? LLAMA_CPP_FILES_LINUX : LLAMA_CPP_FILES.filter(file => /\/(?:llama-server\.exe|.*\.dll)$/.test(file.path));
 }
+/** Preserve the incumbent Windows whole-bundle receipt; Linux keeps its runtime closure. */
+export function llamaModelBundleArtifacts(manifest: string = QWEN3_8B_GGUF.sha256,
+  platform: string = process.platform): readonly ModelArtifact[] {
+  return [...llamaModelArtifacts(manifest), ...(platform === 'linux' ? llamaRuntimeArtifacts(platform) : LLAMA_CPP_FILES)];
+}
 
 interface ArtifactStamp extends ModelArtifact { readonly mtimeNs: string }
 export interface ModelArtifactReceipt { readonly version: 1; readonly files: readonly ArtifactStamp[] }
@@ -156,8 +181,8 @@ export interface ArtifactVerificationOptions {
   readonly artifacts?: readonly ModelArtifact[];
   readonly receiptPath?: string;
 }
-export function modelArtifactReceiptPath(root: string): string {
-  return join(root, dirname(QWEN3_8B_GGUF.path), 'sams-artifact-receipt.json');
+export function modelArtifactReceiptPath(root: string, manifest: string = QWEN3_8B_GGUF.sha256): string {
+  return join(root, dirname(llamaModelArtifacts(manifest)[0]!.path), 'sams-artifact-receipt.json');
 }
 /** Diagnostic deduplication only; this never caches artifact validity or avoids a hash. */
 const warnedReceiptWrites = new Set<string>();

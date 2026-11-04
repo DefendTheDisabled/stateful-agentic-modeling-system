@@ -12,8 +12,10 @@ import { Database } from 'bun:sqlite';
 import { ENTRY_TYPES, assertActiveEntryType, isActiveEntryType } from '../types.js';
 import { cosineSimilarity } from '../utils/math.js';
 import type { SimilarEntrySuggestion, EntryType, WriteDuplicateCheckNote } from '../types.js';
-import { admittedBindings, getEligibleVectors, QWEN3_8B_SPACE, spaceFromAttribution, type VectorMode, type VectorSpace } from '../embedding/vector-space.js';
+import { admittedBindings, getEligibleVectors, spaceFromAttribution, type VectorMode, type VectorSpace } from '../embedding/vector-space.js';
 import { consumerReadTable, readerCalibration } from '../embedding/space-readers.js';
+import { llamaModelForSpace } from '../embedding/llama-models.js';
+import type { RequestSpace } from '../embedding/space-readers.js';
 import {
   AUDN_MERGE_THRESHOLD,
   AUDN_FTS5_MERGE_THRESHOLD,
@@ -129,7 +131,7 @@ export function checkAUDN(
   const space = options?.vectorSpace;
   // Missing attribution is not permission to compare. A direct caller also has to supply
   // a finite, normalized vector in the explicitly admitted device class.
-  if (embedding && space && admittedBindings(options?.mode ?? 'gpu')
+  if (embedding && space && admittedBindings(options?.mode ?? 'gpu', space.modelManifest)
     .some(binding => spaceFromAttribution({ binding, modelArtifactManifest: space.modelManifest,
       tokenizerArtifactManifest: space.tokenizerManifest }, space.dimensions, space.modelId)?.spaceId === space.spaceId)
     && embedding.length === space.dimensions
@@ -166,10 +168,13 @@ function audnEmbeddingSimilarity(
   // CP-stm-108 B2: compare in the new entry's own space. An 8B document vector (the inline route of a home whose state
   // consumer is active in the 8B) reads the home's 8B family at the 8B duplicate threshold; every other vector reads
   // vec_state_entries at today's threshold, exactly as before.
-  const in8B = options?.vectorSpace?.spaceId === QWEN3_8B_SPACE.spaceId;
-  const family = in8B ? consumerReadTable(db, 'state', 'qwen3-8b') : { table: 'vec_state_entries' };
+  const model = options?.vectorSpace ? llamaModelForSpace(options.vectorSpace.spaceId) : null;
+  const requestSpace = model ? model.spaceId as RequestSpace : 'nomic';
+  const family = model ? consumerReadTable(db, 'state', requestSpace) : { table: 'vec_state_entries' };
   if (!family) return null; // this home keeps no 8B family (switched away meanwhile): words only, as for any unreadable set
-  const threshold = readerCalibration(in8B ? 'qwen3-8b' : 'nomic')?.duplicate.value ?? AUDN_MERGE_THRESHOLD;
+  const calibration = readerCalibration(requestSpace);
+  if (model && !calibration) return null; // Pending setup must not silently use nomic's threshold.
+  const threshold = calibration?.duplicate.value ?? AUDN_MERGE_THRESHOLD;
 
   let bestSimilarity = -1;
   let compared = false;

@@ -6,11 +6,12 @@ import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:net';
 import { mkdtemp, mkdir, rm, lstat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { llamaBuildFor, llamaServerExecutable, llamaRuntimeArtifacts, QWEN3_8B_GGUF, verifyModelArtifacts } from '../../core/model-artifacts.js';
-import { QWEN3_8B_CALIBRATION } from '../space-calibration.js';
+import { llamaBuildFor, llamaServerExecutable, llamaModelBundleArtifacts, QWEN3_8B_GGUF, verifyModelArtifacts } from '../../core/model-artifacts.js';
+import { llamaModel, llamaModelEnabled } from '../llama-models.js';
 import { isLlamaComparedCore, type LlamaComparedCore, type LlamaUnitItems } from './llama-profile.js';
 import { GpuStderrClassifier, type GpuIncidentCause, type LlamaFailureKind, type LlamaSetupCause } from './gpu-incidents.js';
-import { admittedBindings } from './execution-profile.js';
+import { bindingAdmitted } from './binding-admissions.js';
+import { isLlamaLaunchSelection, type LlamaLaunchSelection } from './llama-selection.js';
 import { LINUX_SERVER_GUARDED_SCHEMA, LINUX_SERVER_RELEASE_SCHEMA, parseServerGo, serverGoMatches,
   type LinuxServerGuardedFrame, type LinuxServerGoFrame } from './protocol.js';
 import type { InterpreterProof } from './launch.js';
@@ -33,7 +34,7 @@ export class LlamaFailure extends Error {
  * steady, 8,882 peak, against 8,812). S6 counts the retained nomic resident even when it is currently idle.
  * Startup free-memory admission compares only the model's own added allocation, not the retained nomic or margin.
  */
-import { LLAMA_ADDED_MIB, requiredLlamaTotalMiB } from './llama-capacity.js';
+import { llamaAddedMiB, requiredLlamaTotalMiB } from './llama-capacity.js';
 /** Nomic's memory while it fills (owner ruling, 2026-10-31): G-F3B cross-realm arm Y, U=1, RTX 5060 Ti. Nomic held
  * about 1,010 MiB answering questions, then stepped to about 1,500 and about 1,830 during its own catch-up fill, holding
  * the last for the run's final 40 s; peak 1,840. Was 620 (idle resident). Evidence:
@@ -46,9 +47,12 @@ export const LLAMA_REQUIRED_FLAGS = Object.freeze(['--model', '--alias', '--host
 export function hasLlamaFlags(help: string): boolean {
   return LLAMA_REQUIRED_FLAGS.every(flag => new RegExp(`(?<![\\w-])${flag}(?=[\\s,=])`).test(help));
 }
-export function llamaServerArguments(model: string, alias: string, port: number, p: LlamaComparedCore): string[] {
+export function llamaServerArguments(model: string, alias: string, port: number, p: LlamaComparedCore,
+  selection?: LlamaLaunchSelection): string[] {
+  if (selection && (!isLlamaLaunchSelection(selection) || selection.modelManifest !== p.modelArtifactManifest
+    || selection.provider !== p.executionProvider)) throw new RangeError('CP122_LLAMA_SELECTION_PROFILE');
   return ['--model', model, '--alias', alias, '--host', '127.0.0.1', '--port', String(port), '--embeddings',
-    '--pooling', 'last', '--embd-normalize', '2', '--device', 'CUDA0', '--gpu-layers', '999', '--fit', 'off',
+    '--pooling', 'last', '--embd-normalize', '2', '--device', `CUDA${selection?.deviceIndex ?? 0}`, '--gpu-layers', '999', '--fit', 'off',
     '--parallel', String(p.unitItems), '--ctx-size', String(p.unitItems * p.slotContext),
     '--batch-size', String(p.batchSize), '--ubatch-size', String(p.microBatchSize), '--no-webui', '--no-slots',
     '--threads', '4', '--threads-http', '2', '--log-verbosity', '4', '--split-mode', 'none'];
@@ -73,21 +77,28 @@ function cuda0MemoryMiB(text: string): { total: number; free: number } | null {
 export function cuda0TotalMiB(text: string): number | null {
   return cuda0MemoryMiB(text)?.total ?? null;
 }
-export function requireLlamaDevice(text: string): number {
-  const total = cuda0TotalMiB(text);
+function selectedMemoryMiB(text: string, selection?: LlamaLaunchSelection): { total: number; free: number } | null {
+  if (!selection) return cuda0MemoryMiB(text);
+  const match = new RegExp(`(?:\\bcommon_params?(?:_print_info)?:|^)[ \\t]*(?:-[ \\t]*)?CUDA${selection.deviceIndex}[ \\t]*:[ \\t]*([^\\r\\n]*?)\\((\\d+) MiB,[ \\t]*(\\d+) MiB free\\)`, 'm').exec(text);
+  if (!match || (selection.deviceName && match[1]!.trim() !== selection.deviceName)) return null;
+  const total = Number(match[2]), free = Number(match[3]);
+  return Number.isSafeInteger(total) && total > 0 && Number.isSafeInteger(free) && free >= 0 && free <= total ? { total, free } : null;
+}
+export function requireLlamaDevice(text: string, selection?: LlamaLaunchSelection): number {
+  const total = selectedMemoryMiB(text, selection)?.total ?? null;
   if (total === null) throw new LlamaFailure('model_setup_refused', 'device');
   return total;
 }
 
 /** Native L2 output is checked BEFORE truncation. Re-normalisation is MRL, not repair of a bad native vector. */
-export function storedLlamaVectors(value: unknown, count: number): Float32Array[] | null {
+export function storedLlamaVectors(value: unknown, count: number, nativeDimensions = 4096): Float32Array[] | null {
   const data = (value as { data?: unknown } | null)?.data;
   if (!Array.isArray(data) || data.length !== count) return null;
   const ordered: Float32Array[] = new Array(count);
   for (const row of data) {
     if (!row || !Number.isInteger(row.index) || row.index < 0 || row.index >= count || ordered[row.index]) return null;
     const v = row.embedding;
-    if (!Array.isArray(v) || v.length !== 4096 || !v.every((x: unknown) => typeof x === 'number' && Number.isFinite(x))) return null;
+    if (!Array.isArray(v) || v.length !== nativeDimensions || !v.every((x: unknown) => typeof x === 'number' && Number.isFinite(x))) return null;
     let native2 = 0, stored2 = 0;
     for (let i = 0; i < v.length; i++) { native2 += v[i] * v[i]; if (i < 1024) stored2 += v[i] * v[i]; }
     if (Math.abs(Math.sqrt(native2) - 1) > 1e-4 || !Number.isFinite(stored2) || stored2 <= 0) return null;
@@ -126,7 +137,12 @@ export class ServerOutput {
   freeMemoryCheck: 'pending' | 'passed' | 'skipped' = 'pending';
   private startup = true;
   private carry = '';
-  constructor(private readonly unitItems: LlamaUnitItems = 1, private readonly platform: string = process.platform) {}
+  private readonly logSelection?: LlamaLaunchSelection;
+  constructor(private readonly unitItems: LlamaUnitItems = 1, private readonly platform: string = process.platform,
+    private readonly manifest: string = QWEN3_8B_GGUF.sha256, private readonly selection?: LlamaLaunchSelection) {
+    // feed deliberately preserves byte boundaries as Latin-1. Compare the recorded UTF-8 name in that same domain.
+    this.logSelection = selection && { ...selection, deviceName: Buffer.from(selection.deviceName, 'utf8').toString('latin1') };
+  }
   feed(bytes: Uint8Array): void {
     this.bytes += bytes.byteLength;
     for (const byte of bytes) if (byte === 10) this.lines++;
@@ -137,22 +153,25 @@ export class ServerOutput {
       const text = this.carry + Buffer.from(bytes.subarray(offset, offset + 1024)).toString('latin1');
       const setup = linuxLlamaSetupCause(text, this.platform);
       if (setup) throw new LlamaFailure('model_setup_refused', setup);
-      this.totalMiB ??= cuda0TotalMiB(text);
+      this.totalMiB ??= selectedMemoryMiB(text, this.logSelection)?.total ?? null;
       if (this.freeMemoryCheck === 'pending') {
-        const memory = cuda0MemoryMiB(text);
+        const memory = selectedMemoryMiB(text, this.logSelection);
         if (memory) {
           this.freeMiB = memory.free;
-          if (memory.free < LLAMA_ADDED_MIB[this.unitItems]) throw new LlamaFailure('gpu_incident', 'gpu_out_of_memory');
+          if (memory.free < llamaAddedMiB(this.unitItems, this.manifest)) throw new LlamaFailure('gpu_incident', 'gpu_out_of_memory');
           this.freeMemoryCheck = 'passed';
         }
       }
-      if (/using device CUDA0\b/.test(text)) this.selectedCuda0 = true;
+      const selected = new RegExp(`using device CUDA${this.selection?.deviceIndex ?? 0}\\b(?: \\(([^\\r\\n]*)\\))?`).exec(text);
+      if (selected && (!this.logSelection?.deviceName || selected[1] === this.logSelection.deviceName)) this.selectedCuda0 = true;
       for (const m of text.matchAll(/offloaded\s+(\d+)\/(\d+)\s+layers to GPU/g)) {
         if (Number(m[1]) !== Number(m[2]) || Number(m[1]) === 0) throw new LlamaFailure('model_setup_refused', 'offload');
         this.fullOffload = true;
       }
       this.portCollision ||= /failed to bind|address already in use/i.test(text);
-      this.carry = text.slice(-512);
+      // A measured device name permits 256 UTF-16 characters (up to 768 UTF-8 bytes), plus the structured line.
+      // Keep the legacy 512-byte carry when no selection was transported.
+      this.carry = text.slice(-(this.selection ? 2048 : 512));
     }
   }
   ready(): void {
@@ -254,7 +273,9 @@ export async function checkLlamaSystemConfig(path = '/etc/llama.cpp/config.ini')
 }
 export function requireLlamaBinding(profile: LlamaComparedCore): void {
   // The wire label intentionally stays Windows-compatible; it is NOT admission.
-  if (profile.os === 'linux' && !admittedBindings('gpu').includes('llamacpp-cuda-linux/q8_0')) {
+  const model = llamaModel(profile.modelArtifactManifest);
+  const binding = profile.os === 'linux' ? 'llamacpp-cuda-linux/q8_0' : 'llamacpp-cuda/q8_0';
+  if (!model || !llamaModelEnabled(model) || !bindingAdmitted(binding, model.label)) {
     throw new LlamaFailure('model_setup_refused', 'binding_not_admitted');
   }
 }
@@ -302,7 +323,7 @@ async function freshPort(): Promise<number> {
 
 /** scratchRoot: the worker's own safe working directory (R/<safe subdir>); the broker gives no ambient temp root. */
 export interface LlamaNativeOptions { readonly modelsRoot: string; readonly profile: LlamaComparedCore; readonly receiptPath?: string;
-  readonly scratchRoot: string; readonly linux?: LinuxLlamaLaunch; readonly systemConfigPath?: string }
+  readonly scratchRoot: string; readonly linux?: LinuxLlamaLaunch; readonly systemConfigPath?: string; readonly selection?: LlamaLaunchSelection }
 export interface LlamaNative {
   embed(kind: 'query' | 'document' | 'document_batch', texts: readonly string[], budgetMs: number): Promise<readonly Float32Array[] | 'input_refused'>;
   close(): Promise<void>;
@@ -316,21 +337,24 @@ export interface LlamaNative {
 export async function startLlamaNative(options: LlamaNativeOptions): Promise<LlamaNative> {
   if (!['win32', 'linux'].includes(process.platform) || process.arch !== 'x64') throw new LlamaFailure('model_setup_refused', 'platform');
   const linux = process.platform === 'linux';
-  if (linux && !isLlamaComparedCore(options.profile)) throw new LlamaFailure('model_setup_refused', 'settings');
+  if (!isLlamaComparedCore(options.profile) || (options.selection && (!isLlamaLaunchSelection(options.selection)
+    || options.selection.modelManifest !== options.profile.modelArtifactManifest
+    || options.selection.provider !== options.profile.executionProvider))) throw new LlamaFailure('model_setup_refused', 'settings');
   requireLlamaBinding(options.profile);
+  const modelInfo = llamaModel(options.profile.modelArtifactManifest)!;
   if (linux) await checkLlamaSystemConfig(options.systemConfigPath);
   const verified = await verifyModelArtifacts(options.modelsRoot, { receiptPath: options.receiptPath,
-    ...(linux ? { artifacts: [QWEN3_8B_GGUF, ...llamaRuntimeArtifacts('linux')] } : {}) });
+    artifacts: llamaModelBundleArtifacts(modelInfo.artifact.sha256) });
   if (!verified.ok) throw new LlamaFailure('model_setup_refused', 'artifact');
   const profile = options.profile, cwd = linux ? options.scratchRoot : join(options.modelsRoot, llamaBuildFor().directory),
     exe = llamaServerExecutable(options.modelsRoot);
-  const model = join(options.modelsRoot, QWEN3_8B_GGUF.path);
+  const model = join(options.modelsRoot, modelInfo.artifact.path);
   const configRoot = await mkdtemp(join(options.scratchRoot, 'llama-config-'));
   await mkdir(join(configRoot, 'llama.cpp'));
   const key = randomBytes(32).toString('hex'), env = llamaEnvironment(configRoot, key);
   let child: NativeChild | null = null;
   let drains: Promise<unknown>[] = [];
-  let output = new ServerOutput(profile.unitItems);
+  let output = new ServerOutput(profile.unitItems, process.platform, modelInfo.artifact.sha256, options.selection);
   const close = async (): Promise<void> => {
     if (child) await stopOwned(child);
     await Promise.allSettled(drains);
@@ -339,17 +363,17 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
   const probe = (flag: '--help' | '--list-devices') => probeLlamaProcess(exe, flag, cwd, env, options.linux);
   try {
     if (!hasLlamaFlags(await probe('--help'))) throw new LlamaFailure('model_setup_refused', 'missing_flag');
-    const totalMiB = requireLlamaDevice(await probe('--list-devices'));
-    const needMiB = requiredLlamaTotalMiB(profile.unitItems, process.platform);
+    const totalMiB = requireLlamaDevice(await probe('--list-devices'), options.selection);
+    const needMiB = requiredLlamaTotalMiB(profile.unitItems, process.platform, modelInfo.artifact.sha256);
     if (totalMiB < needMiB) throw new LlamaFailure('insufficient_gpu_memory', 'none', { totalMiB, needMiB });
-    const sentinels = QWEN3_8B_CALIBRATION.sentinels;
+    const sentinels = modelInfo.calibration!.sentinels;
     if (sentinels.length !== 8 || sentinels.filter(s => s.kind === 'query').length !== 4
       || sentinels.some(s => s.vector.length !== 1024)) throw new LlamaFailure('model_setup_refused', 'sentinel');
 
     for (let attempt = 0; attempt < 5; attempt++) {
-      output = new ServerOutput(profile.unitItems);
+      output = new ServerOutput(profile.unitItems, process.platform, modelInfo.artifact.sha256, options.selection);
       const port = await freshPort(), alias = `sams-${randomBytes(16).toString('hex')}`;
-      child = await launchLlamaProcess(exe, llamaServerArguments(model, alias, port, profile), cwd, env, options.linux);
+      child = await launchLlamaProcess(exe, llamaServerArguments(model, alias, port, profile, options.selection), cwd, env, options.linux);
       let streamFailure: LlamaFailure | null = null;
       const consume = (bytes: Uint8Array) => {
         try { output.feed(bytes); }
@@ -388,10 +412,10 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
           const tokens = await request('/tokenize', { content: text, add_special: true }, deadline);
           const n = tokenCount(tokens.value);
           if (tokens.status !== 200 || n === null) throw new LlamaFailure('model_setup_refused', 'tokenizer');
-          if (n > 4095) return 'input_refused' as const;
+          if (n > modelInfo.refusalLimit) return 'input_refused' as const;
         }
         const response = await request('/v1/embeddings', { input: wire, encoding_format: 'float' }, deadline);
-        const vectors = response.status === 200 ? storedLlamaVectors(response.value, texts.length) : null;
+        const vectors = response.status === 200 ? storedLlamaVectors(response.value, texts.length, modelInfo.nativeDims) : null;
         if (!vectors) throw new LlamaFailure('gpu_incident', output.classifier.snapshot().cause);
         return vectors;
       };

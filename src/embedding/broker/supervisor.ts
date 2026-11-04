@@ -71,6 +71,7 @@ import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { appendGpuIncident, makeGpuIncident, type GpuIncidentExit, type GpuIncidentStep } from './gpu-incidents.js';
 import { spaceModelFiles, writeSpaceRefusal, type SpaceRefusal } from './space-refusal.js';
+import { LLAMA_SELECTION_FLAGS, parseLlamaSelection, llamaSelectionArguments, type LlamaLaunchSelection } from './llama-selection.js';
 
 import type { BrokerChannelAdapter, BrokerRestrictedEndpoint } from './adapter.js';
 import {
@@ -2067,6 +2068,7 @@ export class Supervisor {
  * environment"* is likewise untouched — both are configuration, not request content.
  */
 export interface SupervisorArguments {
+  readonly llamaSelection?: LlamaLaunchSelection;
   readonly llamaUnitItems?: 1 | 2 | 4 | 8;
   readonly artifactReceiptPath?: string;
   readonly runtimeDirectory: string;
@@ -2130,6 +2132,7 @@ export function parseSupervisorArguments(argv: readonly string[]): SupervisorArg
   const seen = new Map<string, string>();
   const known = new Set<string>(SUPERVISOR_FLAGS.map(([flag]) => flag));
   known.add('--llama-unit-items'); known.add('--artifacts-receipt');
+  for (const flag of LLAMA_SELECTION_FLAGS) known.add(flag);
 
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i]!;
@@ -2164,6 +2167,8 @@ export function parseSupervisorArguments(argv: readonly string[]): SupervisorArg
   // put caller-chosen bytes on stderr, which is the leak class C4 closed at the fatal sites.
   const provider = parseExecutionProvider(out.executionProvider!);
   if (provider === null) return { ok: false, reason: '--execution-provider is not a tabled provider' };
+  const llamaSelection = parseLlamaSelection(seen, provider);
+  if (llamaSelection === null) return { ok: false, reason: 'invalid engine selection' };
   const unit = seen.get('--llama-unit-items'), artifactReceiptPath = seen.get('--artifacts-receipt');
   if ((unit !== undefined || artifactReceiptPath !== undefined) && provider !== 'llamacpp-cuda') return { ok: false, reason: 'engine-only arguments' };
   if (unit !== undefined && !['1', '2', '4', '8'].includes(unit)) return { ok: false, reason: '--llama-unit-items is not admitted' };
@@ -2201,6 +2206,7 @@ export function parseSupervisorArguments(argv: readonly string[]): SupervisorArg
     ok: true,
     value: { ...out, executionProvider: provider, idleShutdownMs: idle,
       ...(unit === undefined ? {} : { llamaUnitItems: Number(unit) }),
+      ...(llamaSelection === undefined ? {} : { llamaSelection }),
       ...(artifactReceiptPath === undefined ? {} : { artifactReceiptPath }),
     } as unknown as SupervisorArguments,
   };
@@ -2244,6 +2250,7 @@ export function buildSupervisorArgv(args: SupervisorArguments): string[] {
   // `parseSupervisorArguments` is the single place that knows how it crosses back.
   return [...SUPERVISOR_FLAGS.flatMap(([flag, key]) => [flag, String(args[key])]),
     ...(args.llamaUnitItems === undefined ? [] : ['--llama-unit-items', String(args.llamaUnitItems)]),
+    ...llamaSelectionArguments(args.llamaSelection),
     ...(args.artifactReceiptPath === undefined ? [] : ['--artifacts-receipt', args.artifactReceiptPath])];
 }
 
@@ -2824,6 +2831,7 @@ export async function runSupervisor(
       workingDirectory: safeWorkingDirectoryFor(args.runtimeDirectory),
       cacheRoot: args.cacheRoot,
       llamaUnitItems: args.llamaUnitItems,
+      llamaSelection: args.llamaSelection,
       artifactReceiptPath: args.artifactReceiptPath,
       // **`provider`, not `options.executionProvider` — the SAME value the posture gate just
       // read.** Re-deriving `options.executionProvider ?? 'cpu'` here would be two readings of
@@ -2903,7 +2911,8 @@ export async function runSupervisor(
       // realm unavailable can already read why.
       setupRefused: (refusal) => {
         setupRefusalRecorded = true;
-        writeSpaceRefusal(args.runtimeDirectory, refusal, nowMs(), spaceModelFiles(args.cacheRoot, args.artifactReceiptPath));
+        writeSpaceRefusal(args.runtimeDirectory, refusal, nowMs(), spaceModelFiles(args.cacheRoot, args.artifactReceiptPath,
+          process.platform, args.llamaSelection?.modelManifest));
       },
     },
   );
