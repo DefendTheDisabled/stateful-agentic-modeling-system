@@ -18,6 +18,14 @@ export const BINDING_ADMISSIONS = [
   { binding: 'llamacpp-cuda/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-8B/q8_0/tq1',
     basis: 'CP-stm-108 G-PAR: Q8_0 native/stored parity and shape grid',
     qualification: 'Windows x64 b11811 only; production worker fidelity and latency gates still owed' },
+  // CP-stm-121 G1 fallback (method §5d): admitted only with F1, F2-cpu and F2-gpu PASS evidence.
+  { binding: 'llamacpp-cuda-linux/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-8B/q8_0/tq1',
+    basis: 'CP-stm-121 G1 fallback (method 5d), b11811 Linux CUDA bundle on WSL2. GPU: F1 0.6B full offload vs Windows CUDA min .9999999; '
+      + 'F2-gpu 8B partial offload (4 of 36 layers) sentinels min .99968, 24 shortest parity texts vs Windows min .99975. '
+      + 'CPU, full registered corpus (F2-cpu): 8B vs Windows CUDA (200 texts) min .99964@4096, vs fp32 min .99921, stored (200) min .99966',
+    qualification: 'Linux x86-64 NVIDIA only. Not measured: 8B full offload (CUDA kernels, memory, cold start, release) and native Linux '
+      + 'hardware (WSL2 only). 9,836 MiB need and Linux cost row provisional; pins measured on the partial-offload start. '
+      + 'Under WSL the startup free-memory check cannot see Windows-side GPU use' },
 ] as const;
 export function admittedBindings(mode: 'gpu' | 'cpu_only' = 'gpu'): readonly BindingId[] {
   return BINDING_ADMISSIONS.filter(row => row.mode === mode).map(row => row.binding);

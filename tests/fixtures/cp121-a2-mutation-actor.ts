@@ -2,6 +2,7 @@
 import { plugin } from 'bun';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { withoutCp121LinuxAdmission } from './cp121-linux-binding.js';
 const mutation = process.argv[2] ?? 'control';
 const mutations: Record<string, [string, string, string]> = {
   profile_os: ['llama-profile.ts', "os: platform === 'linux' ? 'linux' : 'windows'", "os: 'windows'"],
@@ -18,6 +19,10 @@ const mutations: Record<string, [string, string, string]> = {
 };
 const change = mutations[mutation]; let installed = false;
 assert(mutation === 'control' || change, 'known source mutant');
+// wire_admission discriminates only against an unadmitted table: production admits the Linux row since G1,
+// and the mutant's Windows label is admitted too. None of this actor's other invariants reads admission.
+plugin({ name: 'cp121-a2-unadmitted-table', setup(build) { build.onLoad({ filter: /[/\\]binding-admissions\.ts$/ }, async args =>
+  ({ contents: withoutCp121LinuxAdmission(await Bun.file(args.path).text()), loader: 'ts' })); } });
 if (change) plugin({ name: `cp121-a2-${mutation}`, setup(build) {
   build.onLoad({ filter: new RegExp(change[0].replaceAll('.', '[.]') + '$') }, async args => {
     const source = await Bun.file(args.path).text(); assert.equal(source.split(change[1]).length, 2, 'unique mutation anchor');

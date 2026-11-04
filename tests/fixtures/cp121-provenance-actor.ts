@@ -1,14 +1,9 @@
 /** Model-free provenance qualification fixture, isolated in its own process. The real broker client and
  * provider run; only established transport responses are injected. Not a native/GPU admission result.
  */
-import { plugin } from 'bun';
 import assert from 'node:assert/strict';
 import { Database } from 'bun:sqlite';
-import { withCp121LinuxBinding } from './cp121-linux-binding.js';
-plugin({ name: 'cp121-test-only-candidate-source', setup(build) {
-  build.onLoad({ filter: /[/\\]embedding[/\\]vector-space\.ts$/ }, async args =>
-    ({ contents: withCp121LinuxBinding(await Bun.file(args.path).text()), loader: 'ts' }));
-} });
+// The production VECTOR_BINDINGS row is present since G1 admission; no source plugin is needed.
 const { BrokerClient } = await import('../../src/embedding/broker/client.js');
 const { BrokerEmbeddingProvider } = await import('../../src/embedding/broker/provider.js');
 const { AvailabilitySeam } = await import('../../src/embedding/broker/availability.js');

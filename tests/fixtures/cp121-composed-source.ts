@@ -4,7 +4,7 @@ import { plugin } from 'bun';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { withCp121LinuxBinding } from './cp121-linux-binding.js';
+import { withoutCp121LinuxAdmission, withoutCp121LinuxVectorBinding } from './cp121-linux-binding.js';
 export interface ComposedFixture { admission: boolean; gguf: { path: string; bytes: number; sha256: string };
   runtime: { path: string; bytes: number; sha256: string }[]; systemConfigPath?: string; mutant?: string; nativeAudit?: string }
 export function installComposedSource(modelsRoot: string): void {
@@ -23,13 +23,11 @@ export function installComposedSource(modelsRoot: string): void {
         source = replace(source, match[0], `export const QWEN3_8B_GGUF: ModelArtifact = Object.freeze(${JSON.stringify(fixture.gguf)});`);
         source = replace(source, 'return platform === \'linux\' ? LLAMA_CPP_FILES_LINUX : LLAMA_CPP_FILES.filter',
           `return platform === 'linux' ? ${JSON.stringify(fixture.runtime)} : LLAMA_CPP_FILES.filter`);
-      } else if (args.path.endsWith('binding-admissions.ts') && fixture.admission) {
-        // Session 2 ISC 15385: tests-only model-free route, NOT G1 admission.
-        source = replace(source, 'export const BINDING_ADMISSIONS = [', `export const BINDING_ADMISSIONS = [
-          { binding: 'llamacpp-cuda-linux/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-8B/q8_0/tq1',
-            basis: 'CP121 model-free A3 FIXTURE ONLY', qualification: 'NOT real-model/G1 evidence' },`);
-      } else if (args.path.endsWith('vector-space.ts') && fixture.admission) {
-        source = withCp121LinuxBinding(source);
+      } else if (args.path.endsWith('binding-admissions.ts') && !fixture.admission) {
+        // The production table admits the Linux row (G1); 'unadmitted' removes it in this loader only.
+        source = withoutCp121LinuxAdmission(source);
+      } else if (args.path.endsWith('vector-space.ts') && !fixture.admission) {
+        source = withoutCp121LinuxVectorBinding(source);
       } else if (args.path.endsWith('llama-native.ts') && fixture.systemConfigPath) {
         source = replace(source, "path = '/etc/llama.cpp/config.ini'", `path = ${JSON.stringify(fixture.systemConfigPath)}`);
       } else if (args.path.endsWith('worker-llama.ts')) {

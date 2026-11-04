@@ -5,12 +5,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const root = process.argv[2]!, mutation = process.argv[3] ?? 'control';
-// Preserve B's admitted-policy calibration while production remains unadmitted.
-plugin({ name: 'cp121-B-calibration-admission', setup(build) { build.onLoad({ filter: /[/\\]binding-admissions\.ts$/ }, async args => {
-  const source = await Bun.file(args.path).text(), anchor = 'export const BINDING_ADMISSIONS = [';
-  assert.equal(source.split(anchor).length, 2, 'unique test-only admission anchor');
-  return { contents: source.replace(anchor, `${anchor}\n{ binding: 'llamacpp-cuda-linux/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-8B/q8_0/tq1', basis: 'B calibration FIXTURE ONLY', qualification: 'NOT G1' },`), loader: 'ts' };
-}); } });
+// B's calibration runs on the production admitted policy (G1 admitted the Linux row).
 const mutations: Record<string, [string, string, string]> = {
   unreadable_cpu: ['default-selection.ts', "basis.kind === 'detected_gpu' || basis.kind === 'record_unreadable' ? 'gpu' : 'cpu_only'", "basis.kind === 'detected_gpu' ? 'gpu' : 'cpu_only'"],
   first_device: ['default-selection.ts', "record?.devices.find(d => d.backend === 'CUDA' && d.index === 0)", 'record?.devices[0]'],

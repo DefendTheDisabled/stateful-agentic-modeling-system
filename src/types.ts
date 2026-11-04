@@ -424,8 +424,8 @@ export interface EmbeddingProvider {
  * The (execution provider, dtype) binding a durable vector was produced under.
  *
  * Closed producing vocabulary, not the provider/dtype Cartesian product. A known label records
- * provenance; numerical admission remains separate. CP-121's Linux label has no VECTOR_BINDINGS
- * or BINDING_ADMISSIONS row until G1 passes. Historical vector_attribution CHECKs stay ONNX-only;
+ * provenance; numerical admission remains separate. CP-121's Linux label gained its VECTOR_BINDINGS
+ * and BINDING_ADMISSIONS rows together, with G1 evidence. Historical vector_attribution CHECKs stay ONNX-only;
  * current vectors use vector_provenance, with no database binding CHECK to migrate.
  *
  * This module is host-pure by contract (`tests/static/embedding-host-purity.test.ts`), which

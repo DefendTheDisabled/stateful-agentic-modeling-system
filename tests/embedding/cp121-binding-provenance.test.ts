@@ -9,10 +9,10 @@ import { embedDocumentAttributed, embedDocumentBatchAttributed } from '../../src
 import { makeGpuIncident, parseGpuIncident, parseLlamaFailureLine } from '../../src/embedding/broker/gpu-incidents.js';
 import { readSpaceRefusal, writeSpaceRefusal } from '../../src/embedding/broker/space-refusal.js';
 
-test('CP121 known producing vocabulary is NOT Linux release admission or a second wire binding', () => {
+test('CP121 Linux producing label: admitted with G1 evidence, still not a second wire binding', () => {
   expect(isExecutionBinding('llamacpp-cuda-linux/q8_0')).toBe(true);
-  expect(profileAdmissions('gpu')).not.toContain('llamacpp-cuda-linux/q8_0');
-  expect(bindingDescription('llamacpp-cuda-linux/q8_0')).toBeNull();
+  expect(profileAdmissions('gpu')).toContain('llamacpp-cuda-linux/q8_0');
+  expect(bindingDescription('llamacpp-cuda-linux/q8_0')).toMatchObject({ engine: 'llama.cpp', dimensions: 1024, textPreparation: 'tq1' });
   expect(parseProfileBinding('llamacpp-cuda-linux/q8_0')).toBeNull();
   expect(bindingForProvider('llamacpp-cuda')).toEqual({ executionProvider: 'llamacpp-cuda', dtype: 'q8_0' });
   expect(bindingCostFor('llamacpp-cuda-linux/q8_0')).toMatchObject({ provisional: true, perItemMs: 325, unitItems: 1 });

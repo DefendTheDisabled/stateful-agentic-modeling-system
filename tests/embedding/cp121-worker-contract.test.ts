@@ -40,8 +40,8 @@ test('Linux pins/selectors and exact local profiles; Windows profile bytes stay 
   expect(llamaBuildFor('linux')).toBe(LLAMA_CPP_BUILD_LINUX);
   expect(LLAMA_CPP_BUILD_LINUX.directory).toBe('llama.cpp/b11811-ubuntu-cuda-13.4-x64');
   expect(llamaRuntimeArtifacts('linux')).toBe(LLAMA_CPP_FILES_LINUX);
-  expect(LLAMA_CPP_FILES_LINUX).toHaveLength(35);
-  expect(new Set(LLAMA_CPP_FILES_LINUX.map(f => f.path)).size).toBe(35);
+  expect(LLAMA_CPP_FILES_LINUX).toHaveLength(36); // 35 provisional + libggml-rpc.so measured by G1 R3
+  expect(new Set(LLAMA_CPP_FILES_LINUX.map(f => f.path)).size).toBe(36);
   expect(llamaServerExecutable(root, 'linux')).toEndWith('llama-server');
   for (const unit of [1, 2, 4, 8] as const) {
     const windows = buildLlamaComparedCore(unit, 'win32'), linux = buildLlamaComparedCore(unit, 'linux');
@@ -70,7 +70,9 @@ test('Closed setup refusal vocabulary round-trips, never GPU incidents or free-t
     expect(readSpaceRefusal(root)?.cause).toBe(cause);
   }
   expect(parseLlamaFailureLine('worker: llama_failure=model_setup_refused cause=raw_secret\n')).toBeNull();
-  expect(() => requireLlamaBinding(buildLlamaComparedCore(1, 'linux'))).toThrow('model_setup_refused');
+  // Admitted since G1; the unadmitted refusal is exercised on an unadmitted loader (a2 actor wire_admission,
+  // composed actor 'unadmitted').
+  expect(() => requireLlamaBinding(buildLlamaComparedCore(1, 'linux'))).not.toThrow();
   expect(() => requireLlamaBinding(buildLlamaComparedCore(1, 'win32'))).not.toThrow();
   expect(modelSetupRefusedText('Qwen3-8B', 'binding_not_admitted')).toBe('This SAMS build has not yet admitted the Linux 8B binding. Meaning search with the 8B is unavailable on this computer until an update admits it; set embedding mode to processor to use meaning search meanwhile.');
   await checkLlamaSystemConfig(join(root, 'absent'));

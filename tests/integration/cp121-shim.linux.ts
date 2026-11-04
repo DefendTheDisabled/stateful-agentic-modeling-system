@@ -173,7 +173,7 @@ async function llamaWorker(directory: string) {
     frames.push(part.value); const first = frames.drain()[0]; if (first) ack = JSON.parse(Buffer.from(first.jsonBytes).toString()); }
   return { c, ack, reader };
 }
-test('real Linux llama worker: no model permission before release, and unadmitted Linux is a setup refusal', async () => {
+test('real Linux llama worker: no model permission before release; released without model files is an artifact refusal', async () => {
   const directory = ensurePrivateLinuxDirectory(join(root, 'worker-release'));
   const { c, ack, reader } = await llamaWorker(directory);
   expect(ack.guardPolicy).toBe('linux-x64-llama-worker/1'); await Bun.sleep(50); expect(c.exitCode).toBeNull();
@@ -182,7 +182,9 @@ test('real Linux llama worker: no model permission before release, and unadmitte
     worker: { pid: ack.pid, startTicks: ack.startTicks }, supervisor: ack.parent }))); await c.stdin.flush();
   expect(await c.exited).not.toBe(0);
   const errors = await new Response(c.stderr).text();
-  expect(errors).toContain('llama_failure=model_setup_refused cause=binding_not_admitted');
+  // Admitted since G1, so release reaches artifact verification. The unadmitted refusal is covered on an
+  // unadmitted loader (composed actor 'unadmitted', a2 actor wire_admission).
+  expect(errors).toContain('llama_failure=model_setup_refused cause=artifact');
   expect(errors).not.toContain('llama_failure=gpu_incident'); await reader.cancel();
 });
 test('unreadable post-death /2 record returns unverified and retains the generation fence', async () => {

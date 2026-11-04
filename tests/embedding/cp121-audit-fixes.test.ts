@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test';
 import { join } from 'node:path';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
-test('CP121 F6: stock/candidate admission and capable/unknown texts discriminate missing-gate and false-capability mutants', async () => {
-  for (const [admission, mutation] of [['stock', 'control'], ['admitted', 'control'], ['stock', 'missing-gate'], ['stock', 'unknown-capable']]) {
+test('CP121 F6: stock (admitted)/unadmitted tables and capable/unknown texts discriminate missing-gate and false-capability mutants', async () => {
+  for (const [admission, mutation] of [['stock', 'control'], ['unadmitted', 'control'], ['unadmitted', 'missing-gate'], ['unadmitted', 'unknown-capable']]) {
     const c = Bun.spawn([process.execPath, '--no-env-file', join(import.meta.dir, '../fixtures/cp121-selection-admission-actor.ts'), admission!, mutation!],
       { env: buildCurrentIsolatedChildEnvironment({ BUN_BE_BUN: '1' }), stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
     const [out, err, code] = await Promise.all([new Response(c.stdout).text(), new Response(c.stderr).text(), c.exited]);

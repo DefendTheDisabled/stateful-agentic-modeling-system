@@ -87,9 +87,11 @@ export const QWEN3_8B_ARTIFACTS: readonly ModelArtifact[] = Object.freeze([QWEN3
 
 export const LLAMA_CPP_BUILD_LINUX = Object.freeze({ ...LLAMA_CPP_BUILD,
   directory: 'llama.cpp/b11811-ubuntu-cuda-13.4-x64' });
-/** CP-stm-121: provisional NEEDED closure plus dlopen backends, from CP-097's
- * inspected b11811 archives. G1 must confirm with LD_DEBUG=libs. Symlink names
- * pin their target bytes (stat/hash follow links); system libraries are not bundled. */
+/** CP-stm-121: NEEDED closure plus dlopen backends, from CP-097's inspected b11811
+ * archives, measured by G1's LD_DEBUG=libs run (F2-gpu R3): ggml's backend scan also
+ * loads libggml-rpc.so from the bundle directory, so it is pinned, as ggml-rpc.dll is on
+ * Windows. Symlink names pin their target bytes (stat/hash follow links); system
+ * libraries, including libgomp.so.1, are not bundled. */
 const LINUX_FILES: readonly (readonly [string, number, string])[] = [
   ['llama-server', 17888, 'ecb66325aaae6ab20eb798afe1a6d9fe594aa8b27cce14c6d81829e831baf364'],
   ['libllama-server-impl.so', 7619880, '1bb2dddc044051929df0c5f35057cf5361f3cf38898075d56aaa3fe596adbce9'],
@@ -123,6 +125,7 @@ const LINUX_FILES: readonly (readonly [string, number, string])[] = [
   ['libggml-cpu-x64.so', 994032, '5848ee07e89380ddf4e06624f8101cce66d80e0092a4b314e9fb792659c148a5'],
   ['libggml-cpu-zen4.so', 1592760, 'c81733d694cd0b67b3a3ac635763f9ea7331e141c6013881d627da271f4f7a8a'],
   ['libggml-cuda.so', 164768616, '51fd5b11a717c9df2f45f4d6c643a97cefabe3d5e7f29ec47e2c56e9eb700a6a'],
+  ['libggml-rpc.so', 323424, '66a77108308a9340e57f89bbd22611a740ea30c0a3ce2068cdbb1213423e50b6'],
   ['libcublas.so.13', 57619096, 'c1f021ca3a67ee793b518bfe2e77b87ad4b4ed1a0e8362e5a11b4186ebe82ea3'],
   ['libcublasLt.so.13', 544944760, '39c97a2e9497a71076356efec398eb9f946e81bce843e6979c82dfac61e64157'],
   ['libcudart.so.13', 798496, 'a77eeb711d350a7791a45a07f37cd3b2ae61c71da4db1bf50cc8bd45d33b5b72'],

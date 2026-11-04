@@ -1,13 +1,12 @@
-/** Same recorded facts, stock table versus a source-only admitted candidate. No runtime flag. */
+/** Same recorded facts, stock (admitted since G1) table versus a source-only unadmitted table. No runtime flag. */
 import { plugin } from 'bun';
 import assert from 'node:assert/strict';
-const admitted = process.argv[2] === 'admitted', mutant = process.argv[3] === 'missing-gate';
+import { withoutCp121LinuxAdmission } from './cp121-linux-binding.js';
+assert(['stock', 'unadmitted'].includes(process.argv[2]!), 'known F6 table');
+const admitted = process.argv[2] === 'stock', mutant = process.argv[3] === 'missing-gate';
 const falseCapability = process.argv[3] === 'unknown-capable';
-if (admitted) plugin({ name: 'cp121-F6-candidate-only', setup(build) { build.onLoad({ filter: /[/\\]binding-admissions\.ts$/ }, async args => {
-  const source = await Bun.file(args.path).text(), anchor = 'export const BINDING_ADMISSIONS = [';
-  assert.equal(source.split(anchor).length, 2, 'unique F6 fixture table anchor');
-  return { contents: source.replace(anchor, `${anchor}\n{ binding: 'llamacpp-cuda-linux/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-8B/q8_0/tq1', basis: 'F6 FIXTURE ONLY', qualification: 'NOT G1' },`), loader: 'ts' };
-}); } });
+if (!admitted) plugin({ name: 'cp121-F6-unadmitted-only', setup(build) { build.onLoad({ filter: /[/\\]binding-admissions\.ts$/ }, async args =>
+  ({ contents: withoutCp121LinuxAdmission(await Bun.file(args.path).text()), loader: 'ts' })); } });
 let changed = false;
 if (mutant) plugin({ name: 'cp121-F6-missing-gate', setup(build) { build.onLoad({ filter: /[/\\]default-selection\.ts$/ }, async args => {
   const source = await Bun.file(args.path).text(), anchor = "!admittedBindings('gpu').includes('llamacpp-cuda-linux/q8_0')";
