@@ -225,7 +225,7 @@ export function defaultSelectionStatusText(snapshot: DefaultSelectionSnapshot, c
       line = `${os} default: GPU mode with ${model}; ${basis.backend ?? 'CUDA'}${basis.deviceIndex ?? 0}`
         + `${basis.deviceName ? ` (${basis.deviceName})` : ''} has ${count(basis.totalMiB)} MiB against a need of ${count(basis.needMiB)} MiB${needQualification}, measured ${localOffsetTime(basis.measuredAtMs)}.`;
       if (basis.lowered?.length) line += ` Timing lowered the tier past ${basis.lowered.join(', ')}.`;
-      if (basis.backend === 'Vulkan') line += ' Vulkan is supported, not optimized. Its free-memory figure is a per-process OS budget that can omit other programs\' GPU use. A load can still fail with a GPU memory incident; meaning search pauses, with no CPU fallback.';
+      if (basis.backend === 'Vulkan') line += ' Vulkan is supported, not optimized; correctness and timing are checked on this card, not established for every device or driver. Its free-memory figure is a per-process OS budget that can omit other programs\' GPU use. A load can still fail with a GPU memory incident; meaning search pauses, with no CPU fallback.';
       break;
   }
   const backend = basis.kind === 'detected_gpu' ? basis.backend ?? 'CUDA' : 'CUDA';

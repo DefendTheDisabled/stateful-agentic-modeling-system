@@ -59,6 +59,16 @@ test('delivery launch injection has no JSON setting: global/custom/project metad
   const linux = resolveConfig(project, env, 'linux') as any; // explicit-mode path does not read/replace a facts snapshot
   expect(linux.embedding_default_selection).toBeUndefined(); expect(linux.llamaSelection).toBeUndefined();
 });
+test('R2-S3 T9 explicit GPU plus integrated-only or 4GB NVIDIA keeps nomic; old processor-space code fails', async () => {
+  for (const mutation of ['control', 'old-cpu-space']) {
+    const child = Bun.spawn([process.execPath, '--no-env-file', fileURLToPath(new URL('../fixtures/cp122-explicit-gpu-actor.ts', import.meta.url)), mutation], {
+      cwd: createIsolatedTestDir('cp122-explicit-gpu-'), env: buildCurrentIsolatedChildEnvironment(), stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+    });
+    const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    if (mutation === 'control') { expect({ err, code }).toEqual({ err: '', code: 0 }); expect(JSON.parse(out)).toMatchObject({ explicitGpu: 'PASS', worlds: 2 }); }
+    else { expect(code).toBe(1); expect(err).toContain('explicit GPU retains nomic'); expect(err).toContain('integrated_only, gpu_below_need'); }
+  }
+}, 10_000);
 test('T9 the actual post-init code uses the same mode/source gate and retains shutdown guards (confusable always-false control)', () => {
   const path = fileURLToPath(new URL('../../src/plugin/index.ts', import.meta.url)), source = readFileSync(path, 'utf8');
   const count = (source: string) => {

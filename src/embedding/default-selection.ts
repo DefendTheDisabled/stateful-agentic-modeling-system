@@ -184,7 +184,7 @@ export function defaultEmbeddingSelection(platform: string = process.platform, f
       }) } : {}) });
   const cpu = (basis: DefaultSelectionBasis, device?: DetectedGpuDevice): DefaultEmbeddingSelection =>
     platform === 'win32' && (unreadable || !cuda0 && nvidia) ? unknownWindows(undefined, device)
-      : selected('cpu_only', DEFAULT_ENGINE_GPU_SPACE, basis, device, tiers[0]!.artifact.sha256);
+      : selected('cpu_only', platform === 'win32' ? DEFAULT_NOMIC_GPU_SPACE : DEFAULT_ENGINE_GPU_SPACE, basis, device, tiers[0]!.artifact.sha256);
   if (platform === 'linux' && facts?.record.state === 'record_unreadable') {
     return bindingAdmitted('llamacpp-cuda-linux/q8_0', DEFAULT_ENGINE_GPU_SPACE)
       ? selected('gpu', DEFAULT_ENGINE_GPU_SPACE, { kind: 'record_unreadable', path: facts.recordPath, needMiB })

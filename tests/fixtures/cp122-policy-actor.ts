@@ -65,7 +65,7 @@ if (world === 'qualified') {
       const model = models[i]!, next = models[i + 1];
       const at = check(platform, facts(platform, [device(need(model, platform))]), 'gpu', model.label, 'detected_gpu');
       assert.equal(at.basis.kind === 'detected_gpu' && at.basis.needMiB, need(model, platform));
-      check(platform, facts(platform, [device(need(model, platform) - 1)]), next ? 'gpu' : 'cpu_only', next?.label ?? large!.label,
+      check(platform, facts(platform, [device(need(model, platform) - 1)]), next ? 'gpu' : 'cpu_only', next?.label ?? (platform === 'win32' ? d.DEFAULT_NOMIC_GPU_SPACE : large!.label),
         next ? 'detected_gpu' : 'gpu_below_need');
     }
     check(platform, facts(platform), platform === 'win32' ? 'gpu' : 'cpu_only', platform === 'win32' ? d.DEFAULT_NOMIC_GPU_SPACE : large!.label, 'no_measurement');
@@ -84,8 +84,8 @@ if (world === 'qualified') {
     for (const outcome of ['failed', 'timeout', 'no_cuda0', 'aborted'] as const)
       check(platform, facts(platform, [big], undefined, { lastCheck: { bootId: boot, atMs: 1200, outcome } }), 'gpu', large!.label, 'detected_gpu');
   }
-  for (const cuda of [undefined, []]) check('win32', facts('win32', cuda, [igpu]), 'cpu_only', large!.label, 'integrated_only');
-  check('win32', facts('win32', undefined, []), 'cpu_only', large!.label, 'gpu_below_need');
+  for (const cuda of [undefined, []]) check('win32', facts('win32', cuda, [igpu]), 'cpu_only', d.DEFAULT_NOMIC_GPU_SPACE, 'integrated_only');
+  check('win32', facts('win32', undefined, []), 'cpu_only', d.DEFAULT_NOMIC_GPU_SPACE, 'gpu_below_need');
   check('win32', facts('win32', [], [igpu], { record: { state: 'record_unreadable' } }), 'gpu', d.DEFAULT_NOMIC_GPU_SPACE, 'record_unreadable');
   const tinyAmd = device(need(small) - 1, 'Vulkan', 2, 'AMD small');
   check('win32', facts('win32', undefined, [tinyAmd], { record: { state: 'record_unreadable' } }), 'gpu', d.DEFAULT_NOMIC_GPU_SPACE, 'record_unreadable');
@@ -108,11 +108,11 @@ if (world === 'qualified') {
 } else if (world === 'disabled' || world === 'unadmitted') {
   for (const platform of ['win32', 'linux'] as const) {
     const f = facts(platform, [device(need(medium, platform))]);
-    const omitted = check(platform, f, 'cpu_only', large!.label, 'gpu_unadmitted');
+    const omitted = check(platform, f, 'cpu_only', platform === 'win32' ? d.DEFAULT_NOMIC_GPU_SPACE : large!.label, 'gpu_unadmitted');
     assert.deepEqual(omitted.basis.kind === 'gpu_unadmitted' && omitted.basis.models?.map(row => row.reason),
       [world === 'disabled' ? 'disabled' : 'unadmitted', world === 'disabled' ? 'disabled' : 'unadmitted']);
     assert.equal(omitted.basis.kind === 'gpu_unadmitted' && omitted.basis.needMiB, need(medium, platform));
-    check(platform, facts(platform, [device(need(small, platform) - 1)]), 'cpu_only', large!.label, 'gpu_below_need');
+    check(platform, facts(platform, [device(need(small, platform) - 1)]), 'cpu_only', platform === 'win32' ? d.DEFAULT_NOMIC_GPU_SPACE : large!.label, 'gpu_below_need');
     const only = check(platform, facts(platform, [big], undefined, { timings: [slow(platform, large)] }), 'gpu', large!.label, 'detected_gpu');
     assert.equal(only.basis.kind === 'detected_gpu' && only.basis.slow, true); // no disabled/unadmitted 0.6B escape
   }

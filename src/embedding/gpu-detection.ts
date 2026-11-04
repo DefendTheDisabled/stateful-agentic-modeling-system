@@ -7,6 +7,8 @@ import { resolveRuntimeDirectoryWithBranch } from './broker/runtime-root.js';
 import { llamaEnvironment } from './broker/llama-environment.js';
 import { cudaListedDevices, vulkanListedDevices } from './gpu-device-list.js';
 import { requiredLlamaTotalMiB } from './broker/llama-capacity.js';
+import { llamaBindingFor } from './broker/llama-selection.js';
+import { bindingAdmitted } from './broker/binding-admissions.js';
 import { LLAMA_MODELS, llamaModelEnabled } from './llama-models.js';
 import { publishGpuRecord } from './gpu-record-files.js';
 import { claimGpuProbe, type GpuProbeClaim } from './gpu-detection-claim.js';
@@ -84,7 +86,8 @@ async function measureGpu(backend: GpuBackend, options: GpuDetectionOptions): Pr
     if (!facts.machineId || !facts.bootId) { check = result('failed', 'identity_unavailable'); return check; }
     const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
     const artifacts = options.artifacts ?? llamaRuntimeArtifacts(platform, provider);
-    const smallestNeed = Math.min(...Object.values(LLAMA_MODELS).filter(llamaModelEnabled)
+    const binding = llamaBindingFor(platform, provider);
+    const smallestNeed = Math.min(...Object.values(LLAMA_MODELS).filter(model => llamaModelEnabled(model) && bindingAdmitted(binding, model.label))
       .map(model => requiredLlamaTotalMiB(1, platform, model.artifact.sha256)));
     const rememberedCapable = (backend === 'CUDA' ? cuda0Device(previous)?.totalMiB ?? 0
       : Math.max(0, ...(previous?.devices.map(device => device.totalMiB) ?? []))) >= smallestNeed;

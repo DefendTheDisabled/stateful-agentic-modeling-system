@@ -1,11 +1,12 @@
 /** Unit 5: model-free audit controls. Fake tiny files/probes, never a model/native process. */
 import { expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { prepareModelArtifacts, verifyModelArtifactSubset, modelArtifactReceiptPath, QWEN3_06B_GGUF, QWEN3_8B_GGUF } from '../../src/core/model-artifacts.js';
 import { measureCudaGpu, measureVulkanGpu, verifyGpuDetectionArtifacts } from '../../src/embedding/gpu-detection.js';
 import { claimGpuProbe, GPU_PROBE_CLAIM_STALE_MS } from '../../src/embedding/gpu-detection-claim.js';
+import { BINDING_ADMISSIONS } from '../../src/embedding/broker/binding-admissions.js';
 import { GPU_DETECTION_SCHEMA, GPU_DETECTION_RECORD_FILE, GPU_DETECTION_VULKAN_RECORD_FILE, defaultEmbeddingSelection,
   readGpuDetectionRecord } from '../../src/embedding/default-selection.js';
 import { GpuStderrClassifier } from '../../src/embedding/broker/gpu-incidents.js';
@@ -71,7 +72,7 @@ test('S2 real captured CUDA lines, PCI suffix and prefix-name control traverse S
   const prefix = new ServerOutput(1, 'win32', selection.modelManifest, { ...selection, deviceName: 'NVIDIA GeForce RTX 5060' }); prefix.feed(raw);
   expect(prefix.selectedDevice).toBe(false); expect(prefix.totalMiB).toBeNull();
 });
-test('C1 Windows concurrent starters probe exactly once', async () => {
+test('C1 Windows simultaneous starters share one live probe claim', async () => {
   for (const platform of ['win32'] as const) {
     const r = rig(); let probes = 0, release!: () => void;
     const options = { ...r.options, platform, systemConfigPath: join(r.root, 'absent-config'), probe: async () => { probes++; await new Promise<void>(r => { release = r; }); return listed(); } };
@@ -81,6 +82,32 @@ test('C1 Windows concurrent starters probe exactly once', async () => {
     const outcomes = await Promise.all([a, b]); expect(outcomes.filter(r => r?.outcome === 'measured')).toHaveLength(1); expect(outcomes.filter(r => r === null)).toHaveLength(1);
     expect(await measureCudaGpu({ ...options, probe: async () => { throw new Error('completed boot must skip'); } })).toBeNull();
   }
+});
+test('R2-S1 a slightly future live claim is not stolen; beyond 5000 ms forward skew allows one successor', async () => {
+  for (const ahead of [5, 4999, 5000, 5001]) {
+    const r = rig(), winnerAt = 10_000;
+    expect(await claimGpuProbe(r.runtimeRoot, 'CUDA', BOOT, MACHINE, () => false, false, winnerAt)).not.toBeNull();
+    const contenders = await Promise.all([0, 1].map(() => claimGpuProbe(r.runtimeRoot, 'CUDA', BOOT, MACHINE,
+      () => false, false, winnerAt - ahead)));
+    expect(contenders.filter(Boolean)).toHaveLength(ahead <= 5000 ? 0 : 1);
+  }
+});
+test('R2-C3 Linux remembered capability uses enabled AND admitted tiers: below 9836 with absent files is ineligible', async () => {
+  for (const totalMiB of [2330, 6274, 8192, 9835, 9836]) {
+    const r = rig(); unlinkSync(join(r.modelsRoot, 'backend'));
+    const facts = { ...r.facts, platform: 'linux', record: { state: 'ok', value: {
+      schema: GPU_DETECTION_SCHEMA, machineId: MACHINE, measuredAtMs: 1, measuredBootId: NEXT, measuredBuild: 'b11811',
+      devices: [{ backend: 'CUDA', index: 0, name: 'NVIDIA fixture', vendor: 'NVIDIA', deviceType: null, totalMiB }],
+    } } };
+    expect(await measureCudaGpu({ ...r.options, platform: 'linux', facts,
+      probe: async () => { throw new Error('absent artifacts must never reach a probe'); } }))
+      .toMatchObject({ outcome: totalMiB < 9836 ? 'ineligible' : 'failed', cause: 'artifact' });
+  }
+});
+test('R2-C4 CUDA 4B qualification distinguishes Vulkan delivery from Gate 1 CUDA fidelity and per-card sentinels', () => {
+  const row = BINDING_ADMISSIONS.find(row => row.binding === 'llamacpp-cuda/q8_0' && row.label === 'Qwen3-Embedding-4B/q8_0/tq1')!;
+  expect(row.qualification).toContain('D1/D2 on Vulkan only; no CUDA delivery check');
+  expect(row.qualification).toContain('Gate 1 CUDA Q8_0 vectors'); expect(row.qualification).toContain('per-start sentinels');
 });
 test('C1 Windows terminal failures and no-device results retry this boot without force', async () => {
   for (const backend of ['CUDA', 'Vulkan'] as const) for (const failure of ['exit', 'no-device', 'timeout', 'abort', 'killed', 'signal'] as const) {
@@ -155,7 +182,8 @@ test('S3/C6 status discloses Vulkan budget semantics and the effective explicit 
   expect(cpuDefault.mode).toBe('cpu_only'); expect(modeText).toContain('explicit embedding_broker_execution_provider');
   expect(modeText).toContain(`effective space: ${cpuDefault.gpuSpace}`);
   const vk: any = { facts, selection: { ...selection, basis: { ...selection.basis, kind: 'detected_gpu', backend: 'Vulkan' } } };
-  const description = defaultSelectionStatusText(vk); expect(description).toContain('per-process OS budget'); expect(description).toContain('other programs'); expect(description).toContain('no CPU fallback');
+  const description = defaultSelectionStatusText(vk);
+  expect(description).toContain("Vulkan is supported, not optimized; correctness and timing are checked on this card, not established for every device or driver. Its free-memory figure is a per-process OS budget that can omit other programs' GPU use. A load can still fail with a GPU memory incident; meaning search pauses, with no CPU fallback.");
   const db = migratedDb();
   try {
     const provider: any = { modelId: 'nomic-ai/nomic-embed-text-v1.5', dimensions: 768, embeddingMode: 'gpu', embeddingModeSource: 'global', embeddingDefaultSelection: snapshot,

@@ -28,7 +28,8 @@ export const BINDING_ADMISSIONS = [
       + 'Under WSL the startup free-memory check cannot see Windows-side GPU use' },
   { binding: 'llamacpp-cuda/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-4B/q8_0/tq1',
     basis: 'CP-stm-122: Gate 1 CUDA Q8_0 vs fp32 mean .999496/min .999271 (report 81)',
-    qualification: 'Windows x64 b11811 only; memory derived-provisional (P2); CPU-made sentinels (P3); P4 constants; D1 delivery check on the candidate' },
+    qualification: 'Windows x64 b11811 only; memory derived-provisional (P2); CPU-made sentinels (P3); P4 constants; '
+      + "D1/D2 on Vulkan only; no CUDA delivery check. CUDA fidelity rests on Gate 1 CUDA Q8_0 vectors and each computer's per-start sentinels" },
   { binding: 'llamacpp-cuda/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-0.6B/q8_0/tq1',
     basis: 'CP-stm-108 B2 G-PAR Q8_0 vs fp32 mean .99919/min .99822',
     qualification: 'Windows x64 b11811 only; sentinels made on Windows CUDA (P3); D1/D2 delivery checks on the candidate' },
