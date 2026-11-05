@@ -293,6 +293,55 @@ describe('CP-stm-120 M3: archived partition retention', () => {
   });
 });
 
+describe('CP-stm-120 M3: population pruning through a folded index, then a refold', () => {
+  test('rows archived out of a folded corpus, a refold over the survivors, then an un-archive: every presence strategy equals the uncached path', async () => {
+    let seed = 1201301;
+    const rnd = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
+    const pick = () => `w${Math.floor(rnd() * 90)}`, para = (n: number) => Array.from({ length: n }, () => Array.from({ length: 12 }, pick).join(' ')).join('. ');
+    const db = migratedDb();
+    try {
+      for (const [k, v] of [['project_id', 'owlm3'], ['project_uuid', CTX.project_uuid], ['project_name', 'owlm3']]) db.query('INSERT OR REPLACE INTO project_meta (key, value) VALUES (?, ?)').run(k!, v!);
+      const rows = Array.from({ length: 330 }, (_, i) => {
+        const id = addEntry(db, i % 9 === 0 ? para(220) : i % 4 === 0 ? para(30) : para(3), i % 7 === 0 ? 'decision' : 'observation');
+        db.query('UPDATE state_entries SET title = ? WHERE id = ?').run(`note ${pick()} ${pick()}`, id);
+        return id;
+      });
+      // Two queries and the two strategies 'auto' chooses between: each uncached call models all 330 rows, so this is kept small.
+      const QS = ['w3 w17 w44', 'w61 w2 w33 w70 w5'];
+      const same = async (extra: Record<string, unknown> = {}) => {
+        for (const q of QS) for (const strategy of ['postings', 'rows'] as const) {
+          const off = await run(db, 'off', q, extra);
+          OWL_CORPUS.presence = strategy;
+          try { expect(await run(db, 'token', q, extra)).toBe(off); } finally { OWL_CORPUS.presence = 'auto'; }
+        }
+      };
+      const partitionsMatch = () => { const p = __testOnlyOwlCorpusPartitions(); expect(p).toHaveLength(1);
+        const want = expected(db); expect(p[0]!.current).toEqual(want.current); expect(p[0]!.archived ?? []).toEqual(want.archived); };
+      const s0 = { ...OWL_CORPUS.stats };
+      await same(); await same(ARCHIVED);
+      expect(OWL_CORPUS.stats.folds - s0.folds).toBe(1); // every current row is in the postings
+      // Archive 20 folded rows (same connection, no version bump): the population refresh prunes them out of the folded corpus.
+      const gone = rows.slice(10, 30), before = new Map(gone.map(id => [id, db.query<{ e: string | null; p: string }, [number]>(
+        'SELECT epistemic_status AS e, injection_priority AS p FROM state_entries WHERE id = ?').get(id)!]));
+      for (const id of gone) db.query("UPDATE state_entries SET invalid_at = datetime('now'), epistemic_status = 'superseded', injection_priority = 'ARCHIVE' WHERE id = ?").run(id);
+      await same(); await same(ARCHIVED);
+      partitionsMatch();
+      // Rebuild most surviving rows: the next call refolds the postings from the pruned current corpus.
+      const s1 = { ...OWL_CORPUS.stats };
+      for (const id of rows.slice(40)) db.query('UPDATE state_entries SET content = content || ? WHERE id = ?').run(` ${pick()} w44`, id);
+      await same(); await same(ARCHIVED);
+      expect(OWL_CORPUS.stats.folds - s1.folds).toBe(1);
+      partitionsMatch();
+      // Un-archive half: those rows return to the current corpus (probed until the next fold) and leave the archived partition.
+      for (const id of gone.slice(0, 10)) db.query('UPDATE state_entries SET invalid_at = NULL, epistemic_status = ?, injection_priority = ? WHERE id = ?').run(before.get(id)!.e, before.get(id)!.p, id);
+      const s2 = { ...OWL_CORPUS.stats };
+      await same(); await same(ARCHIVED);
+      expect(OWL_CORPUS.stats.probedRows - s2.probedRows).toBeGreaterThan(0);
+      partitionsMatch();
+    } finally { db.close(); }
+  });
+});
+
 // ---------- production cross-project dispatch: phase 1 defers budget eviction to phase 2 ----------
 const UUID = 'c1200000-0000-4000-8000-0000000000a4', OTHER = 'c1200000-0000-4000-8000-0000000000a5';
 const HCTX = { project_id: 'owlm3x', project_uuid: UUID, session_index: 25, current_phase: null };
