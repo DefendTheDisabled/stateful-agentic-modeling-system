@@ -6,9 +6,15 @@ import { createIsolatedTestDir } from '../../fixtures/isolation-paths.js';
 import { assertMemberPath, assertSameNativeGeneration, nativePackageEntries, PACKET_BUN_SHA256,
   readPacketManifest, verifyInstalledPacket, type VerifiableManifest } from '../../../scripts/v2/verify-packet.js';
 import { copyTree, inventory } from '../../../scripts/v2/materialize-packet.js';
+import { SAMS_PACKAGE_VERSION } from '../../../src/constants.js';
+import { version } from '../../../package.json';
 
 const hash = (content: Uint8Array | string) => createHash('sha256').update(content).digest('hex');
 const blob = (content: Uint8Array) => createHash('sha1').update(`blob ${content.byteLength}\0`).update(content).digest('hex');
+test('packet source version mirrors authoritative package metadata', () => {
+  expect(SAMS_PACKAGE_VERSION).toBe(version);
+});
+
 function fixture() {
   const home = createIsolatedTestDir('cp107-packet-verifier'), root = join(home, 'packet with spaces');
   const values = { 'server.ts': 'export default {};\n', 'src/owned.ts': 'export const fixture = 1;\n',
