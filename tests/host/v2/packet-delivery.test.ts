@@ -98,6 +98,19 @@ test('D12 generation comparison permits JavaScript/source change but rejects loc
   expect(() => assertSameNativeGeneration([])).toThrow();
 });
 
+test('packet-f tokenizers package joins the complete dependency generation, including any native files but not a namesake', () => {
+  const member = (path: string) => ({ path, size: 1, sha256: 'a'.repeat(64) });
+  const files = ['node_modules/@huggingface/tokenizers/package.json', 'node_modules/@huggingface/tokenizers/dist/tokenizers.mjs',
+    'node_modules/@huggingface/tokenizers/dist/fixture.wasm', 'node_modules/@huggingface/tokenizers-extra/dist/not-member.mjs'].map(member);
+  const groups = nativePackageEntries(files);
+  expect(groups.map(group => group.path)).toEqual(['node_modules/@huggingface/tokenizers']);
+  expect(groups[0].files.map(file => file.path)).toEqual(files.slice(0, 3).map(file => file.path).sort());
+  const manifest = { sourceCommit: 'b'.repeat(40), lockSha256: 'c'.repeat(64), files,
+    runtime: { version: '1.4.2', sha256: PACKET_BUN_SHA256 } };
+  const changed = structuredClone(manifest); changed.files[1].sha256 = 'd'.repeat(64);
+  expect(() => assertSameNativeGeneration([manifest, changed])).toThrow('native dependency generation');
+});
+
 test('D12 member validation refuses escape/credential paths before reads and accepts ordinary relative paths', () => {
   expect(() => assertMemberPath('src/a folder/file.ts')).not.toThrow();
   for (const path of ['../outside', 'C:/outside', '/outside', 'src\\outside', 'src//file', 'src/./file', 'src/auth.json', 'src/.env']) {

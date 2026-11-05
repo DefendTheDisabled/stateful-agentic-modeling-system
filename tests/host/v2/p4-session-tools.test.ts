@@ -85,6 +85,33 @@ test('P4-T2 latest COMPLETED todowrite; all-completed nonempty, clear, failure, 
   expect(() => todoStatus([first], { ...info, revert: { messageID: 'msg_missing' } })).toThrow('boundary unavailable');
 });
 
+test('packet-f public tools exclude text copyOf before paging, info facts and bulk counts; non-text markers remain originals', async () => {
+  const f = await world(), db = v2Database();
+  const originals = [...conversation(), ...[null, false, 0, {}, []].map((copyOf, index) =>
+    row('user', `nontext_${index}`, { text: `Non-text ${index}`, metadata: { acf: { copyOf } } }))];
+  const copies = originals.map((message, index) => ({ ...message, id: `msg_copy_${index}`,
+    time: { created: 99000 }, metadata: { ...message.metadata, acf: { copyOf: index ? message.id : '' } } }));
+  const copyOnly = { ...write('copy_only', [{ content: 'Copied todo' }]), agent: 'copy-only-agent',
+    metadata: { acf: { copyOf: 'msg_source_todo' } } } as EncodedSessionMessage;
+  const rows = [...originals, ...copies, copyOnly], projected = publicProjection(originals);
+  try {
+    expect(publicProjection(rows)).toEqual(projected);
+    expect(readProjection(rows, { session_id: 'ses_a', offset: 7, limit: 3 })).toEqual(projected.slice(7, 10));
+    f.host.sessions.set('ses_a', { id: 'ses_a', agent: 'second', projectID: 'p', title: 'Copy fixture' });
+    f.host.messageRows.set('ses_a', rows.map((message, i) => ({ seq: i + 1, message })));
+    const ops = sessionOperations(f.host, f.deps as unknown as SAMSPluginState, () => { throw new Error('No per-session SQL'); });
+    expect(await ops.read({ session_id: 'ses_a', limit: 99 })).toEqual(projected);
+    expect(await ops.info({ session_id: 'ses_a' })).toMatchObject({ message_count: projected.length, has_todos: null,
+      agents_used: ['specialist', 'compaction', 'second'], date_range: { last: new Date(1000).toISOString() } });
+    seedSession(db, 'ses_a');
+    for (const [index, message] of rows.entries()) seedMessage(db, 'ses_a', index + 1, message.type, message, message.id);
+    const listed = listSessions(db, {}, listScope(), new Map([['p', 'test']]))[0];
+    expect(listed.message_count).toBe(projected.length);
+    expect(listed.agents).not.toContain('copy-only-agent');
+    expect(listSessions(db, { from_date: '1970-01-01T00:01:00Z' }, listScope(), new Map())).toEqual([]);
+  } finally { await f.activation.cleanup(); f.db.close(); db.close(); }
+});
+
 test('BN S2/P4-T1 aggregate uses exact directory plus own certificates, parent origin, UTC bounds and latest-message order', async () => {
   const db = v2Database();
   try {

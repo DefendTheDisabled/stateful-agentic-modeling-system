@@ -21,7 +21,7 @@ async function loadCore() {
   process.env.OPENCODE_TEST_HOME = process.env.HOME;
   expect(['1.3.14', '1.4.2']).toContain(Bun.version); // The commissioned focused matrix uses both stable runtimes.
   if (!/^[0-9a-f]{40}$/.test(CORE_PIN)) throw new Error('An explicit full Core qualification pin is required');
-  const host = process.env.CP107_P3A_HOST_ROOT ?? 'C:/ai-work/DTD/_agent-worktrees/opencode-pr/opencode_main/cp107-n2/worktree';
+  const host = process.env.CP107_P3A_HOST_ROOT ?? 'C:/ai-work/DTD/_agent-worktrees/opencode-pr/opencode_main/cp107-f/worktree';
   const pin = Bun.spawnSync(['git', '-C', host, 'rev-parse', 'HEAD'], { env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' }, stdout: 'pipe', stderr: 'pipe' });
   expect(pin.exitCode).toBe(0); expect(pin.stdout.toString().trim()).toBe(CORE_PIN);
   const status = Bun.spawnSync(['git', '-C', host, 'diff', '--name-only', 'HEAD', '--', 'packages/core', 'packages/plugin',
@@ -40,6 +40,7 @@ async function loadCore() {
     SessionExecution: '@opencode/core/session/execution', AppNodeBuilder: '@opencode/core/effect/app-node-builder',
     LayerNode: '@opencode/util/effect/layer-node', PluginHooks: '@opencode/core/plugin/hooks', Instance: '@opencode/core/instance/service',
     SqlTables: '@opencode/core/session/sql', SessionBlob: '@opencode/core/session/blob', SessionStored: '@opencode/core/session/stored',
+    AcfContextEvent: '@opencode/schema/acf-context-event', ContextHandover: '@opencode/core/acf/context/handover',
   };
   const m: Record<string, any> = {};
   await Promise.all(Object.entries(names).map(async ([key, name]) => {
