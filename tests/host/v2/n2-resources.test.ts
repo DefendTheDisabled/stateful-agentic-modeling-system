@@ -8,7 +8,8 @@ import { Activation } from '../../../src/host/v2/activation.js';
 import { capabilities } from '../../../src/host/v2/capabilities.js';
 import { setup } from '../../../src/host/v2/server.js';
 import { registerTemplates } from '../../../src/host/v2/templates.js';
-import { getEmbeddingRecovery } from '../../../src/lifecycle/embedding-recovery.js';
+import { bindEmbeddingRecovery, getEmbeddingRecovery } from '../../../src/lifecycle/embedding-recovery.js';
+import { nudgeDrains } from '../../../src/write/embedding-route.js';
 import { createEmbeddingRecoveryRuntime } from '../../../src/lifecycle/embedding-recovery-runtime.js';
 import * as drains from '../../../src/lifecycle/embedding-drains.js';
 import { OwlCorpusCall, owlCorpusStatus, type OwlNarrowRow } from '../../../src/read/search-owl-corpus.js';
@@ -147,4 +148,47 @@ test('N2 an enabled GPU measurement is owned/drained, not an untracked backgroun
     finish.resolve(); await cleanup;
     expect(p.activation.disposed).toBe(true);
   } finally { finish.resolve(); await p.activation.cleanup(); cuda.mockRestore(); }
+});
+
+test('N2 write nudges use the existing owned scheduler, cancel at Cleanup and stay inert after abort', async () => {
+  const db = createTestDb().db; seedProjectMeta(db);
+  const activation = new Activation('n2-write-nudge');
+  const runtime = createEmbeddingRecoveryRuntime({ db, dbPath: db.filename, owner: activation.owner,
+    provider: null, vecAvailable: false, signal: activation.abort.signal, watcher: () => null,
+    sessionRunner: { start: () => 'skipped_no_session_db', whenIdle: async () => {}, resumePending: async () => 0 },
+    runOwned: activation.run, schedule: activation.schedule.bind(activation) });
+  activation.own('fixture-runtime', async () => { runtime.dispose(); await runtime.whenIdle(); });
+  const resume = spyOn(runtime, 'resume');
+  try {
+    nudgeDrains(db);
+    expect(activation.timers.size).toBe(1);
+    const fired = activation.timerFirings;
+    await activation.cleanup(); await Bun.sleep(0);
+    expect(activation.timers.size).toBe(0); expect(activation.timerFirings).toBe(fired);
+    expect(resume).not.toHaveBeenCalled();
+    expect(() => runtime.nudge!()).not.toThrow(); // A late already-committed producer cannot fail at schedule().
+    const timer = spyOn(globalThis, 'setTimeout');
+    try { nudgeDrains(db); expect(timer).not.toHaveBeenCalled(); }
+    finally { timer.mockRestore(); }
+  } finally { await activation.cleanup(); resume.mockRestore(); db.close(); }
+});
+
+test('N2 default write nudge retains the v1 deferred runtime path', async () => {
+  const db = createTestDb().db;
+  const resume = () => Promise.resolve({ progress: 0, passes: 0, parked: 0, interrupted: false });
+  const runtime = { resume, status: () => ({} as any), dispose() {}, whenIdle: async () => {} };
+  const unbind = bindEmbeddingRecovery(db, runtime), called = spyOn(runtime, 'resume');
+  let queued: (() => void) | undefined, unrefs = 0;
+  const timer = spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void) => {
+    queued = callback; return { unref() { unrefs++; } };
+  }) as unknown as typeof setTimeout);
+  try {
+    nudgeDrains(db);
+    expect(timer.mock.calls.some(args => args[1] === 0)).toBe(true);
+    expect(unrefs).toBe(1); expect(queued).toBeFunction();
+    expect(called).not.toHaveBeenCalled();
+    queued!(); // Controlled macrotask boundary, not a wait on an unref'd Bun1.3 timer.
+    expect(called).toHaveBeenCalledWith('nudge');
+    unbind(); queued!(); expect(called).toHaveBeenCalledTimes(1); // Original v1 dynamic lookup is retained.
+  } finally { unbind(); timer.mockRestore(); called.mockRestore(); db.close(); }
 });

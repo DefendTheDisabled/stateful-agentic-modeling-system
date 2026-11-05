@@ -174,7 +174,13 @@ test('packet b config virtual fill matches successful v1 create/backfill across 
 
 test('packet b reference plus virtual defaults carries v1 production agent lists, not its live federation', () => {
   const reference = JSON.parse(readFileSync(new URL('../../../packet/v2/sams.json', import.meta.url), 'utf8'));
-  expect(Object.keys(reference).every(key => Object.hasOwn(CONFIG_DEFAULTS, key))).toBe(true);
+  // This is an intentional reference, not a complete serialization of the current resolver.
+  // Pin omissions explicitly: a newly missing reference key must not silently pass as another subset.
+  const omitted = new Set(['state_manager_definition', 'maintenance_notice',
+    'file_scope_exclude_patterns', 'file_scope_allow_patterns',
+    'file_search_observation_active_days', 'file_search_observation_min_rows',
+    'embedding_gpu_space', 'embedding_retired_spaces']);
+  expect(Object.keys(reference).sort()).toEqual(Object.keys(CONFIG_DEFAULTS).filter(key => !omitted.has(key)).sort());
   expect(reference.state_update_agents).toEqual(['primary', 'partner-opus', 'partner-gpt']);
   expect(reference.sams_excluded_agents).toEqual([]);
   expect(parseStateUpdateAgents(JSON.stringify(reference.state_update_agents)).kind).not.toBe('unconfigured');
