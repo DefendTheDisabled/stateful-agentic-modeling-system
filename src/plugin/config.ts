@@ -668,7 +668,7 @@ export interface ConfigSource {
   state: 'absent' | 'unreadable' | 'read'; missing_keys?: string[];
 }
 
-/** Paths and glob-valued settings are home-owned in native contained mode. */
+/** Retained contained-home keys. New file_scope_* globs only select within the admitted physical project; they keep ordinary layer precedence. */
 export const HOME_PATH_CONFIG_KEYS = ['federation_root', 'backup_path', 'file_include_patterns',
   'file_exclude_patterns', 'file_authority_patterns'] as const satisfies readonly (keyof SamsConfig)[];
 

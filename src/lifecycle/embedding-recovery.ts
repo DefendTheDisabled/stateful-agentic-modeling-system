@@ -36,6 +36,8 @@ export function embeddingDrainWork(db: Database, provider: EmbeddingProvider | n
 
 export interface EmbeddingRecoveryRuntime {
   resume(trigger?: EmbeddingResumeTrigger): Promise<EmbeddingDrainResult>;
+  /** Optional host-owned, post-commit write nudge; absent on the unchanged v1 timer path. */
+  nudge?(): void;
   status(): { running: boolean; parked: EmbeddingWorkCounts; eligible: EmbeddingWorkCounts };
   dispose(): void;
   whenIdle(): Promise<void>;

@@ -428,6 +428,13 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
     },
     async whenIdle() { while (running) await running; await pump?.whenIdle(); },
   };
+  if (options.schedule) runtime.nudge = () => {
+    if (!live()) return;
+    const timer = options.schedule!('embedding-write-nudge', 0, () => {
+      if (live()) void runtime.resume('nudge').catch(logError);
+    });
+    (timer as { unref?: () => void }).unref?.();
+  };
   const unsubscribe = onEmbeddingAvailabilityChange(() => {
     if (!live()) return;
     refreshPump();

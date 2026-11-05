@@ -74,6 +74,7 @@ export class Activation {
   /** A synchronous function returning the same Promise on every invocation. */
   cleanup: Cleanup = () => {
     if (this.completion) return this.completion;
+    // Close admission and abort in the same synchronous turn: live-guarded scheduler callers rely on that ordering.
     this.admitting = false;
     const began = performance.now();
     for (const release of this.registrations.splice(0).reverse()) {

@@ -12,7 +12,7 @@ import { LEGACY_CONSUMER_TABLES, readVectorConsumer, spaceFamilySetForTable, typ
 import { providerForSpace } from '../embedding/space-query.js';
 import { storeVector, type MeaningSkipReason, type StoreResult } from '../embedding/vector-space.js';
 import { embedDocumentAttributed } from './embedding.js';
-import { resumeEmbeddingDrains } from '../lifecycle/embedding-recovery.js';
+import { getEmbeddingRecovery, resumeEmbeddingDrains } from '../lifecycle/embedding-recovery.js';
 
 export interface InlineRoute {
   readonly consumer: VectorConsumer;
@@ -73,6 +73,9 @@ export function storeStateInline(db: Database, route: InlineRoute, input: StateI
  * and the entry's piece set. Coalesces with a running pass; no runtime bound (tests, read-only): nothing. A nudge counts
  * and drains only rows changed since the runtime's last full count, never whole families (CP-086 owner C8, F1). */
 export function nudgeDrains(db: Database): void {
+  const runtime = getEmbeddingRecovery(db);
+  if (!runtime) return;
+  if (runtime.nudge) { runtime.nudge(); return; }
   const timer = setTimeout(() => { void resumeEmbeddingDrains(db, 'nudge')?.catch(() => { /* the runtime logs */ }); }, 0);
   (timer as { unref?: () => void }).unref?.();
 }
