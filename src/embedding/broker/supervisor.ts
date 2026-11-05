@@ -2714,7 +2714,7 @@ export async function runSupervisor(
     'worker_unavailable', 'worker_crashed', 'worker_custody_deadline',
   ]);
   const FLUSH_ON_WORKER: ReadonlySet<WorkerHostDiagnostic> = new Set([
-    'worker_ready', 'worker_exited', 'worker_stderr', 'worker_binding_mismatch',
+    'worker_ready', 'worker_exited', 'worker_stderr', 'worker_binding_mismatch', 'worker_trim_failed',
     'worker_death_unverified', 'replacement_bound_reached',
   ]);
 

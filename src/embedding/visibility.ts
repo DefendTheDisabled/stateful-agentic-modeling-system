@@ -201,7 +201,8 @@ export function insufficientGpuMemoryText(model: string, totalMiB?: number, need
 
 /** One line for the running immutable selection, plus current-check/pending-change qualifications. */
 export function defaultSelectionStatusText(snapshot: DefaultSelectionSnapshot, current: DefaultSelectionFacts = snapshot.facts,
-  effective?: { readonly mode?: string; readonly modeSource?: string; readonly modeKey?: string; readonly gpuSpace?: string }): string {
+  effective?: { readonly mode?: string; readonly modeSource?: string; readonly modeKey?: string; readonly gpuSpace?: string;
+    readonly gpuSpaceExplicit?: boolean }): string {
   const basis = snapshot.selection.basis, platform = snapshot.facts.platform ?? 'linux';
   const os = platform === 'win32' ? 'Windows' : 'Linux', model = modelName(snapshot.selection.gpuSpace);
   const needModel = basis.kind === 'gpu_below_need' ? Object.values(LLAMA_MODELS).filter(llamaModelEnabled).sort((a, b) => a.bytes - b.bytes)[0]
@@ -250,8 +251,19 @@ export function defaultSelectionStatusText(snapshot: DefaultSelectionSnapshot, c
   }
   if (next.mode !== snapshot.selection.mode || next.gpuSpace !== snapshot.selection.gpuSpace
     || next.basis.kind === 'detected_gpu' && basis.kind === 'detected_gpu'
-      && (next.basis.backend !== basis.backend || next.basis.deviceIndex !== basis.deviceIndex || next.basis.deviceName !== basis.deviceName))
-    line += ` The current records select a ${next.mode === 'gpu' ? `GPU/${modelName(next.gpuSpace)}` : 'processor/nomic'} default; that change takes effect at the next start (a SAMS process/plugin start, not a new chat). A tier change re-embeds unpinned projects in the background.`;
+      && (next.basis.backend !== basis.backend || next.basis.deviceIndex !== basis.deviceIndex || next.basis.deviceName !== basis.deviceName)) {
+    const recordsSelect = ` The current records select a ${next.mode === 'gpu' ? `GPU/${modelName(next.gpuSpace)}` : 'processor/nomic'} default`;
+    // Explicit computer settings hold what they name, whatever detection now selects: embedding_gpu_space the space at a
+    // GPU-mode start, the mode key the mode. A change neither holds still takes effect at the next start.
+    const modeHeld = ['global', 'custom'].includes(effective?.modeSource ?? '');
+    const runningMode = effective?.mode ?? snapshot.selection.mode;
+    const nextMode = modeHeld ? effective?.mode ?? next.mode : next.mode;
+    const held = nextMode === runningMode && (runningMode === 'gpu' ? !!effective?.gpuSpaceExplicit : modeHeld);
+    line += held
+      ? `${recordsSelect}, but the explicit ${runningMode === 'gpu' ? `embedding_gpu_space setting keeps the effective space, ${effective?.gpuSpace ?? snapshot.selection.gpuSpace}`
+        : `${effective?.modeKey ?? 'computer mode key'} setting keeps processor mode`}, so no detection-driven move happens.`
+      : `${recordsSelect}; that change takes effect at the next start (a SAMS process/plugin start, not a new chat). A tier change re-embeds unpinned projects in the background.`;
+  }
   if ((effective?.mode ?? snapshot.selection.mode) === 'cpu_only') line += ' Existing GPU-space projects are not re-spaced automatically; they match words until explicitly re-spaced for the processor.';
   const modeOverride = effective?.mode && effective.mode !== snapshot.selection.mode && ['global', 'custom'].includes(effective.modeSource ?? '');
   const defaultId = llamaModelForSpace(snapshot.selection.gpuSpace)?.spaceId;
