@@ -1,19 +1,19 @@
-/** CP-stm-107 BN: v1 byte preservation against the independently owned final3 control. */
+/** CP-stm-107 N2: v1 byte preservation against the independently owned N+2.1 control. */
 import { afterEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
+import { SystemInstructionHandler } from '../../../src/plugin/system-instructions.js';
 import {
   instructionCases, instructionFixture, PENDING_ID, SESSION_ID, setPending, setStartFit,
   type InstructionCase,
 } from './p2-instructions-fixtures.js';
 
-// final3 revised the prompt bodies. Never re-pin to a hash obtained from the candidate:
-// run the original unsplit getter from an exact, clean, independently installed final3.
-const buildN = 'C:/ai-work/DTD/_agent-worktrees/state-model/sams/cp107-bn/control';
+// Never derive the oracle from the candidate: execute the clean field build's unsplit getter.
+const buildN = 'C:/ai-work/DTD/_agent-worktrees/state-model/sams/cp107-n2/control';
 const pin = Bun.spawnSync(['git', '-C', buildN, 'rev-parse', 'HEAD'], { stdout: 'pipe', stderr: 'pipe' });
-if (pin.exitCode !== 0 || pin.stdout.toString().trim() !== '2e87a360ba771a810855dbfacb15a0a427452b2a'
+if (pin.exitCode !== 0 || pin.stdout.toString().trim() !== '47085defa304d9b8f5637343e95e0b2be3f41728'
   || Bun.spawnSync(['git', '-C', buildN, 'diff', '--quiet', 'HEAD', '--'], { stdout: 'pipe', stderr: 'pipe' }).exitCode !== 0)
-  throw new Error('BN instruction oracle requires the exact clean final3 control');
+  throw new Error('N2 instruction oracle requires the exact clean N+2.1 control');
 const { SystemInstructionHandler: BuildNInstructions } = await import(`file:///${buildN}/src/plugin/system-instructions.ts`);
 const { CONFIG_DEFAULTS: BUILD_N_DEFAULTS } = await import(`file:///${buildN}/src/plugin/config.ts`);
 
@@ -28,7 +28,7 @@ const START_FIT = '\n\n## Start fit\n\n'
   + 'Session starts sampled in this project showed model entries as summary lines for lack of room on 2 of the last 2 observed start days, '
   + 'at an advisory held allowance of 25,000 rendered tokens. Latest sample (2026-10-14T12:00Z): how the project works 1 of 2 shown as summaries; '
   + 'everything except the index took 25,000 rendered tokens and would take about 27,000 with nothing shortened. '
-  + 'This condition is `startfit-a25000-b1-c0-p0`. Assess it within this request as Session-start model curation, item 11, Start fit, describes.';
+  + 'This condition is `startfit-a25000-b1-c0-p0-h25000`. Assess it within this request as Session-start model curation, item 11, Start fit, describes.';
 
 const open: Database[] = [];
 function setup(fixture: InstructionCase = instructionCases[0], pending = false, fit = false) {
@@ -38,7 +38,27 @@ function setup(fixture: InstructionCase = instructionCases[0], pending = false, 
 }
 afterEach(() => { for (const db of open.splice(0)) db.close(); });
 
-describe('P2-T9 v1 final3 frozen-control byte oracle', () => {
+test('N2 CP119 Maintenance is the field-exact fact suffix, not stable rules; its switch and block order survive', () => {
+  for (const enabled of [false, true]) {
+    const { db } = setup(instructionCases[0], true, true);
+    db.query(`INSERT INTO state_entries(entry_id,type,section,title,content,actor_type,injection_priority)
+      VALUES ('p2-instructions:maintenance','constraint','standing-decisions','Untagged limit','Standing limit.','agent','ALWAYS_LOADED')`).run();
+    const config = { ...BUILD_N_DEFAULTS, state_update_agents: ['primary'], maintenance_notice: enabled };
+    const candidate = new SystemInstructionHandler(db, config), control = new BuildNInstructions(db, config);
+    expect(candidate.getInstructions('state-manager', true, SESSION_ID)).toBe(control.getInstructions('state-manager', true, SESSION_ID));
+    const stable = candidate.getStableInstructions('state-manager', true, SESSION_ID)!;
+    const facts = candidate.getSessionStartFacts('state-manager', SESSION_ID)!;
+    expect(stable).not.toContain('Upkeep in this project that no request is likely to reach:');
+    expect(facts.includes('## Maintenance')).toBe(enabled);
+    if (enabled) {
+      expect(facts).toContain('standing limits without a reach tag, or scoped without triggers: 1');
+      expect(facts.indexOf('## Maintenance')).toBeGreaterThan(facts.indexOf('## Start fit'));
+      expect(facts.indexOf('## Start fit')).toBeGreaterThan(facts.indexOf('## Pending compact_summary Generation'));
+    }
+  }
+});
+
+describe('P2-T9 v1 N+2.1 frozen-control byte oracle', () => {
   for (const fixture of instructionCases) for (const pending of [false, true]) for (const fit of [false, true]) {
     test(`${fixture.name}/pending=${pending}/fit=${fit}`, () => {
       const { db, handler } = setup(fixture, pending, fit);

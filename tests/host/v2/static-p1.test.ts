@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import ts from 'typescript';
 
 const root = resolve(import.meta.dir, '../../..');
-const BUILD_N = '2e87a360ba771a810855dbfacb15a0a427452b2a';
+const BUILD_N = '47085defa304d9b8f5637343e95e0b2be3f41728';
 export const protectedFiles = ['src/plugin-entry.ts', 'src/opencode-plugin.d.ts', 'src/plugin/config-hook.ts',
   'src/plugin/configured-roster.ts', 'src/plugin/liveness.ts', 'src/plugin/installer.ts', 'src/plugin/signal-registry.ts',
   'src/session/stored-history.ts', 'src/session/notice-marker.ts', 'src/session/session-access.ts',
@@ -81,7 +81,7 @@ function withoutAdmission(source: string): string {
   finally { transformed.dispose(); }
 }
 
-test('P1-2 BN: thirteen protected paths raw-equal final3; session access adds only no-op gates; exact samsPlugin bytes', () => {
+test('P1-2 N2: thirteen protected paths raw-equal N+2.1; session access adds only no-op gates; exact samsPlugin bytes', () => {
   const files = git(['diff', '--exit-code', BUILD_N, '--', ...protectedFiles.filter(file => file !== 'src/session/session-access.ts')]);
   expect(files.exitCode).toBe(0); expect(files.stdout).toBe('');
   const access = git(['show', `${BUILD_N}:src/session/session-access.ts`]);

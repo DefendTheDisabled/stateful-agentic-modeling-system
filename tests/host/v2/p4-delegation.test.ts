@@ -50,7 +50,7 @@ describe('CP107 P4-T7 native delegation observation', () => {
     expect(w.callbacks).toHaveLength(1);
     await w.emit(call());
     expect(w.observations[0]).toMatchObject({ child: known('ses_child'), target: known('associate-gpt'),
-      model: known(model()), profile: known('fast'), state: 'completed', caller: 'principal-gpt', callID: 'call_1' });
+      model: known(model()), profile: { status: 'unknown', reason: 'profile_unavailable' }, state: 'completed', caller: 'principal-gpt', callID: 'call_1' });
     expect(w.deps.sessionManager.getSessionTree().get('ses_child')).toMatchObject({ parentSessionId: 'ses_parent', agentName: 'associate-gpt' });
     expect(w.db.query('SELECT parent_session_id FROM sessions WHERE id = ?').get('ses_child')).toEqual({ parent_session_id: 'ses_parent' });
     expect(w.rows()).toMatchObject([{ outcome_status: 'completed', session_id: 'ses_parent', callee_agent_id: 'associate-gpt' }]);
@@ -81,7 +81,7 @@ describe('CP107 P4-T7 native delegation observation', () => {
     await w.emit(call('profile-switch', { sessionID: 'ses_child', model_profile: 'deep' }));
     expect(w.observations.at(-1)).toMatchObject({ profile: known('deep'), model: known(model('large', 'max')), continuation: true });
     await w.emit(call('warm-continue', { sessionID: 'ses_child' }));
-    expect(w.observations.at(-1)!.profile).toEqual(known('deep'));
+    expect(w.observations.at(-1)!.profile).toEqual({ status: 'unknown', reason: 'profile_unavailable' });
     w.host.sessions.set('ses_child', { id: 'ses_child', parentID: 'ses_parent', agent: 'assistant', model: model('other') });
     await w.emit(call('target-switch', { sessionID: 'ses_child', agent: 'assistant', model: 'provider/other' }));
     expect(w.deps.sessionManager.getSessionTree().get('ses_child')).toMatchObject({ agentName: 'assistant', model: 'provider/other', children: ['ses_grandchild'] });
@@ -89,7 +89,7 @@ describe('CP107 P4-T7 native delegation observation', () => {
     expect(w.deps.sessionManager.getSessionTree().get('ses_parent')?.agentName).toBe('principal-gpt');
     w.delegation.created(created('ses_parent')); // delayed creation is older evidence than the native switch
     expect(w.deps.sessionManager.getSessionTree().get('ses_child')).toMatchObject({ agentName: 'assistant', model: 'provider/other', children: ['ses_grandchild'] });
-    expect(w.observations.at(-1)!.profile).toEqual({ status: 'unknown', reason: 'profile_unavailable_on_cold_resume' });
+    expect(w.observations.at(-1)!.profile).toEqual({ status: 'unknown', reason: 'profile_unavailable' });
     expect(w.rows().at(-1)!.used_persistent_session).toBe(1);
   });
 
@@ -98,7 +98,7 @@ describe('CP107 P4-T7 native delegation observation', () => {
     w.host.sessions.set('ses_child', { id: 'ses_child', parentID: 'ses_parent', agent: 'associate-gpt', model: model('large', 'max') });
     await w.emit(call('cold', { sessionID: 'ses_child' }));
     expect(w.observations[0]).toMatchObject({ child: known('ses_child'), model: known(model('large', 'max')),
-      profile: { status: 'unknown', reason: 'profile_unavailable_on_cold_resume' } });
+      profile: { status: 'unknown', reason: 'profile_unavailable' } });
     expect(w.deps.sessionManager.getSessionTree().get('ses_child')!.parentSessionId).toBe('ses_parent');
   });
 
@@ -142,7 +142,7 @@ describe('CP107 P4-T7 native delegation observation', () => {
     expect(w.rows()).toEqual([]);
   });
 
-  test('unavailable child and roster readers remain unknown with reasons, not requested model guesses', async () => {
+  test('unavailable child stays unknown and delegation never reads the unused profile roster', async () => {
     const w = await fixture();
     w.host.sessions.delete('ses_child');
     await w.emit(call('child-missing', { model: 'provider/not-actual' }));
@@ -150,19 +150,21 @@ describe('CP107 P4-T7 native delegation observation', () => {
     expect(w.observations[0]!.model.status).toBe('unknown');
     expect(JSON.stringify(w.observations[0]!.model)).toContain('child_read_failed:');
     w.host.sessions.set('ses_child', { id: 'ses_child', parentID: 'ses_parent', agent: 'associate-gpt', model: model() });
-    w.context.agent.list = async () => { throw new Error('roster unavailable'); };
+    let rosterCalls = 0;
+    w.context.agent.list = async () => { rosterCalls++; throw new Error('roster unavailable'); };
     await w.emit(call('roster-missing'));
-    expect(w.observations.at(-1)!.profile).toEqual({ status: 'unknown', reason: 'roster:request_failed' });
+    expect(w.observations.at(-1)!.profile).toEqual({ status: 'unknown', reason: 'profile_unavailable' });
+    expect(rosterCalls).toBe(0);
   });
 
-  test('session default variant matches an absent profile variant; scalar targets have no profile', async () => {
+  test('a native model does not imply an unobserved alias or a scalar profile', async () => {
     const w = await fixture();
     w.host.sessions.set('ses_child', { id: 'ses_child', parentID: 'ses_parent', agent: 'associate-gpt', model: model('small', 'default') });
     await w.emit(call('default-variant'));
-    expect(w.observations[0]!.profile).toEqual(known('fast'));
+    expect(w.observations[0]!.profile).toEqual({ status: 'unknown', reason: 'profile_unavailable' });
     w.host.sessions.set('ses_child', { id: 'ses_child', parentID: 'ses_parent', agent: 'assistant', model: model('other') });
     await w.emit(call('scalar', { agent: 'assistant' }));
-    expect(w.observations.at(-1)!.profile).toEqual(known(null));
+    expect(w.observations.at(-1)!.profile).toEqual({ status: 'unknown', reason: 'profile_unavailable' });
   });
 
   test('foreign parent/child and contradictory ownership cannot write a terminal row', async () => {

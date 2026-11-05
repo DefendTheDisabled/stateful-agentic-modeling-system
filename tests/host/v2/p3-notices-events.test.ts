@@ -57,7 +57,8 @@ for (const policy of ['allow', 'refuse'] as const) test(`P3-T4/T12 ${policy}: ch
       expect(waiting).toHaveLength(1);
       expect(waiting[0].payload.metadata).toMatchObject({ stored_notice: { producer: 'sams', kind: 'event' } });
       expect(waiting[0].payload).not.toHaveProperty('description');
-      expect(f.logs().filter(row => row.notice_key === (waiting[0].payload.metadata!.stored_notice as { key: string }).key)).toHaveLength(0);
+      expect(f.logs().filter(row => row.notice_key === (waiting[0].payload.metadata!.stored_notice as { key: string }).key))
+        .toEqual([expect.objectContaining({ still_in_context: 0, carrier_saved: 0 })]);
       const promoted = await f.prepare();
       expect(text(promoted.messages)).toContain('sams:activation');
       expect(promoted.tail).toEqual([]);
@@ -110,7 +111,7 @@ test('P3-T4 a native control ahead of a waiting notice defers promotion without 
     expect(blocked.tail).toEqual([]);
     expect(f.host.waiting.get('ses_root')).toHaveLength(1);
     expect(f.host.waiting.get('ses_root')![0].id).toBe(waiting.id);
-    expect(f.logs().filter(row => row.notice_key === key)).toHaveLength(0);
+    expect(f.logs().filter(row => row.notice_key === key).every(row => row.still_in_context === 0 && row.carrier_saved === 0)).toBe(true);
     f.host.controlAhead.delete('ses_root');
     expect(text((await f.prepare()).messages)).toContain('sams:activation');
     expect(f.host.waiting.get('ses_root')).toEqual([]);

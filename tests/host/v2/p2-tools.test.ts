@@ -9,9 +9,10 @@ import { fixture, deferred } from './p1-fixtures.js';
 import { fakeHost } from './fake-host.js';
 import { world, call, text } from './p2-fixtures.js';
 
-test('P2-T1: all fifteen Build N direct definitions share schemas/descriptions and round-trip text', async () => {
+test('P2-T1: all sixteen N+2.1 direct definitions share schemas/descriptions and round-trip text', async () => {
   const { host, definitions, activation } = await world();
-  expect(host.directTools()).toHaveLength(15);
+  expect(host.directTools()).toHaveLength(16);
+  expect(host.tools.has('sams_citers')).toBe(true);
   expect(host.tools.has('sams_finding')).toBe(true);
   // Exercise the generic transport independently of handler business preconditions.
   const echo = Object.fromEntries(Object.entries(definitions).map(([name, definition]) => [name, {
@@ -136,12 +137,12 @@ test('P2: session tools explicitly report unavailable, never empty-success; obse
   expect(legacyQueries).toBe(0);
 });
 
-test('P2-T8: setup exposes only native fifteen tools and never constructs MCP bridge', async () => {
+test('P2-T8: setup exposes only native sixteen tools and never constructs MCP bridge', async () => {
   const f = fixture('cp107-p2-tools');
   const host = fakeHost(f.directory);
   const cleanup = await setup(host, { environment: f.environment, embeddingProvider: null });
   try {
-    expect(host.directTools()).toHaveLength(15);
+    expect(host.directTools()).toHaveLength(16);
     expect(host.tools.has('sams_get_context')).toBe(false);
     const root = new URL('../../../src/host/v2/', import.meta.url);
     for (const file of readdirSync(root).filter(name => name.endsWith('.ts'))) {

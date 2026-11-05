@@ -7,6 +7,10 @@ import { tryAcquireSingleFlight, onSingleFlightRelease } from '../../../src/core
 import { initializePlugin, shutdownPlugin } from '../../../src/plugin/index.js';
 import { openReadonly, loadExtensions } from '../../../src/core/database.js';
 import { fixture, start, gatedProvider } from './p1-fixtures.js';
+import { CONFIG_DEFAULTS } from '../../../src/plugin/config.js';
+import { FILE_INDEX_LAYOUT_VERSION } from '../../../src/constants.js';
+import { FileScope } from '../../../src/files/scope.js';
+import { attachFileProducer, publishFileSourceReady, publishFileSourceScan } from '../../../src/files/source-state.js';
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -19,9 +23,18 @@ function stateRows(db: Database) {
     (9102,'cp107-stranded','observation','stranded','stranded content','agent','in_progress')`);
 }
 function fileRows(db: Database) {
-  db.exec(`INSERT INTO project_file_manifest (id,file_path,file_hash,file_mtime,file_size) VALUES (9101,'held.md','h',1,1);
-    INSERT INTO project_files (id,file_id,section_key,section_hash,chunk_index,chunk_content,embedding_status) VALUES
-    (9101,9101,'live','a',0,'live chunk','pending'),(9102,9101,'stranded','b',0,'stranded chunk','in_progress')`);
+  // N+2.1 claims only structurally ready current-layout files with bounded UTF-16 spans.
+  const scope = new FileScope({ ...CONFIG_DEFAULTS, file_include_patterns: [] });
+  const producer = attachFileProducer(db, scope, { startup: true });
+  db.exec(`INSERT INTO project_file_manifest (id,file_path,file_hash,file_mtime,file_size,chunk_count,index_status,layout_version,scope_generation)
+    VALUES (9101,'held.md','h',1,24,2,'indexed',${FILE_INDEX_LAYOUT_VERSION},${producer.scope_generation});
+    INSERT INTO project_files (id,file_id,section_key,section_hash,chunk_index,chunk_content,embedding_status,source_start_utf16,source_end_utf16) VALUES
+    (9101,9101,'live','a',0,'live chunk','pending',0,10),(9102,9101,'stranded','b',0,'stranded chunk','in_progress',10,24);
+    -- Source guards invalidate the certificate while chunks change; the producer publishes it LAST.
+    UPDATE project_file_manifest SET layout_version=${FILE_INDEX_LAYOUT_VERSION},scope_generation=${producer.scope_generation},
+      source_revision=source_revision+1 WHERE id=9101`);
+  publishFileSourceScan(db, producer, { unresolved: [], excluded_files_observed: {}, pruned_dirs: {}, selected_files: 1 });
+  expect(publishFileSourceReady(db, producer)).toBe(true);
 }
 
 for (const table of ['state_entries', 'project_files'] as const) {

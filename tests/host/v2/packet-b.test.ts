@@ -13,6 +13,7 @@ import { getMigrationManifest } from '../../../src/core/migrations.js';
 import { enterUnavailable, getEmbeddingAvailability, resetEmbeddingHealthForTests } from '../../../src/core/embedding-health.js';
 import { backfillStateEntryEmbeddings } from '../../../src/lifecycle/state-entry-backfill.js';
 import { backfillFileEmbeddings, processFile } from '../../../src/files/indexer.js';
+import { FileScope } from '../../../src/files/scope.js';
 import { closeCachedTargetDbs, openFederation, openTargetDb } from '../../../src/core/federation.js';
 import { logMode3Retrievals } from '../../../src/plugin/tools.js';
 import { rateRetrieval } from '../../../src/read/feedback.js';
@@ -46,6 +47,7 @@ async function status(host: ReturnType<typeof fakeHost>) {
 test('packet b absent models: setup status, startup backfill and file drains stay quiet and pending', async () => {
   resetEmbeddingHealthForTests();
   const f = fixture('packet-b-absence'), h = fakeHost(f.directory), before = tree(f.config);
+  writeFileSync(join(f.directory, 'sams.json'), JSON.stringify({ federation_root: false, file_include_patterns: CONFIG_DEFAULTS.file_include_patterns }));
   let state!: ReturnType<typeof initializePlugin>;
   const cleanup = await setup(h, { environment: f.environment, observe(_activation, value) { state = value; } });
   cleanups.push(cleanup);
@@ -66,7 +68,9 @@ test('packet b absent models: setup status, startup backfill and file drains sta
   expect(await backfillStateEntryEmbeddings(state.db!, state.embeddingProvider!)).toBe(0);
   expect(body(state.db!, id).embedding_status).toBe('pending');
   writeFileSync(join(f.directory, 'note.md'), '# Packet b\n\nPACKET_B_KEYWORD');
-  processFile(state.db!, f.directory, 'note.md', {}, {}, [], state.embeddingProvider);
+  expect(processFile(state.db!, f.directory, 'note.md', state.resolvedConfig.file_category_suffixes,
+    state.resolvedConfig.file_authority_patterns, state.resolvedConfig.file_index_code_extensions, state.embeddingProvider,
+    { scope: new FileScope(state.resolvedConfig) }).outcome).toBe('indexed');
   expect(await backfillFileEmbeddings(state.db!, state.embeddingProvider!)).toBe(0);
   expect(state.db!.query<any, []>('SELECT embedding_status FROM project_files').all().every(r => r.embedding_status === 'pending')).toBe(true);
   const search: any = await h.tools.get('file_search')!.execute({ query: 'PACKET_B_KEYWORD' }, call);
@@ -168,14 +172,14 @@ test('packet b config virtual fill matches successful v1 create/backfill across 
   expect(JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ backup_enabled: false, hook_enabled: true });
 });
 
-test('packet b reference config is complete and carries v1 production agent lists, not its live federation', () => {
+test('packet b reference plus virtual defaults carries v1 production agent lists, not its live federation', () => {
   const reference = JSON.parse(readFileSync(new URL('../../../packet/v2/sams.json', import.meta.url), 'utf8'));
-  expect(Object.keys(reference).sort()).toEqual(Object.keys(CONFIG_DEFAULTS).sort());
+  expect(Object.keys(reference).every(key => Object.hasOwn(CONFIG_DEFAULTS, key))).toBe(true);
   expect(reference.state_update_agents).toEqual(['primary', 'partner-opus', 'partner-gpt']);
   expect(reference.sams_excluded_agents).toEqual([]);
   expect(parseStateUpdateAgents(JSON.stringify(reference.state_update_agents)).kind).not.toBe('unconfigured');
   expect(reference.federation_root).toBe(false);
-  expect({ ...reference, federation_root: undefined, state_update_agents: CONFIG_DEFAULTS.state_update_agents }).toEqual(CONFIG_DEFAULTS);
+  expect({ ...CONFIG_DEFAULTS, ...reference, federation_root: undefined, state_update_agents: CONFIG_DEFAULTS.state_update_agents }).toEqual(CONFIG_DEFAULTS);
 });
 
 test('packet b adopted native project with production agent list has no setup prompt', async () => {
@@ -205,12 +209,12 @@ function stamped(path: string, rows: readonly { version: number; name: string }[
 }
 test('packet b schema admission accepts known/subset/unstamped and refuses newer, foreign-slot and federation stamps', () => {
   const f = fixture('packet-b-stamps'), known = getMigrationManifest();
-  expect(known.map(row => row.version)).toEqual(Array.from({ length: 18 }, (_, i) => i + 1));
+  expect(known.map(row => row.version)).toEqual(Array.from({ length: 21 }, (_, i) => i + 1));
   for (const rows of [known, known.slice(0, 2), []]) {
     const path = join(f.root, crypto.randomUUID() + '.db'), db = stamped(path, rows); db.close();
     expect(() => admitDatabase(path)).not.toThrow();
   }
-  for (const [rows, federation] of [[[{ version: 19, name: 'future' }], false], [[{ version: 999, name: 'future' }], false],
+  for (const [rows, federation] of [[[{ version: 22, name: 'future' }], false], [[{ version: 999, name: 'future' }], false],
     [[{ version: known[0].version, name: 'foreign' }], false], [known.slice(0, 1), true]] as const) {
     const path = join(f.root, crypto.randomUUID() + '.db'), db = stamped(path, rows); db.close();
     const before = tree(dirname(path));
@@ -261,10 +265,10 @@ test('packet b federation shape admits 3.x and refuses unknown columns, indexes,
   }
 });
 
-test('BN federation guard admits genuine final3 federation from the owned control, byte-identical at admission', async () => {
-  const buildN = 'C:/ai-work/DTD/_agent-worktrees/state-model/sams/cp107-bn/control';
+test('N2 federation guard admits genuine N+2.1 federation from the owned control, byte-identical at admission', async () => {
+  const buildN = 'C:/ai-work/DTD/_agent-worktrees/state-model/sams/cp107-n2/control';
   const head = Bun.spawnSync(['git', '-C', buildN, 'rev-parse', 'HEAD'], { stdout: 'pipe', stderr: 'pipe' });
-  expect(head.exitCode).toBe(0); expect(head.stdout.toString().trim()).toBe('2e87a360ba771a810855dbfacb15a0a427452b2a');
+  expect(head.exitCode).toBe(0); expect(head.stdout.toString().trim()).toBe('47085defa304d9b8f5637343e95e0b2be3f41728');
   expect(Bun.spawnSync(['git', '-C', buildN, 'diff', '--quiet', 'HEAD', '--'], { stdout: 'pipe', stderr: 'pipe' }).exitCode).toBe(0);
   const source = new URL(`file:///${buildN}/src/core/federation.ts`).href;
   const newer = await import(source);

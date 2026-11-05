@@ -87,8 +87,16 @@ test('P1-T15 unit: generation imports preserve all realm slots, residuals, live 
   await residual.cleanup();
   cleanups.push(live.cleanup); cleanups.push(() => gate.resolve());
   const realm = globalThis as unknown as Record<symbol | string, unknown>;
+  // Model-free fixtures for the five additional field realm carriers: import must never replace them.
+  for (const [name, weak] of [['dtd.sams.embedding-broker.spaces', false], ['dtd.sams.embedding-space-health', false],
+    ['dtd.sams.embedding-space-providers', true], ['dtd.sams.embedding-space-contexts', true],
+    ['dtd.sams.embedding-space-unshared-compositions', true]] as const) {
+    realm[Symbol.for(name)] ??= weak ? new WeakMap() : new Map();
+  }
   const keys = ['dtd.sams.embedding-health.v1', 'dtd.sams.embedding-realm-guard.v1', 'dtd.sams.single-flight-registry',
-    'dtd.sams.v2.settlement.v1', 'dtd.sams.v2.outage-router.v1', 'dtd.sams.runtime-readiness.v1'].map(Symbol.for);
+    'dtd.sams.v2.settlement.v1', 'dtd.sams.v2.outage-router.v1', 'dtd.sams.runtime-readiness.v1',
+    'dtd.sams.embedding-broker.spaces', 'dtd.sams.embedding-space-health', 'dtd.sams.embedding-space-providers',
+    'dtd.sams.embedding-space-contexts', 'dtd.sams.embedding-space-unshared-compositions'].map(Symbol.for);
   const slots = keys.map(key => realm[key]);
   const residualIds = [...residual.registry.residuals.keys()];
   const debug = { ...(realm.__samsDebugState as object) };
@@ -103,7 +111,8 @@ test('P1-T15 unit: generation imports preserve all realm slots, residuals, live 
     // edges to the original tree. This actually re-evaluates the selected modules;
     // the host's whole-graph live-import check is still owed at W2.
     for (const file of ['host/v2/settlement.ts', 'core/debug.ts', 'core/embedding-health.ts',
-      'write/embedding-process-guard.ts', 'core/single-flight-registry.ts', 'host/v2/server.ts']) {
+      'write/embedding-process-guard.ts', 'core/single-flight-registry.ts', 'host/v2/server.ts',
+      'embedding/broker/realm-slot.ts', 'embedding/space-health.ts', 'embedding/space-query.ts']) {
       const original = fileURLToPath(new URL(`../../../src/${file}`, import.meta.url));
       const source = readFileSync(original, 'utf8').replace(/((?:from\s*|import\s*(?:\(\s*)?))(['"])(\.\.?\/[^'"]+)\2/g,
         (_match, prefix: string, quote: string, specifier: string) => {

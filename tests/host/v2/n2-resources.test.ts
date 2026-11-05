@@ -1,0 +1,150 @@
+/** CP-stm-107 N2: same-module activation resource custody; no model or native service launch. */
+import { expect, spyOn, test } from 'bun:test';
+import { writeFileSync } from 'node:fs';
+import * as fs from 'node:fs';
+import { join } from 'node:path';
+import type { Database } from 'bun:sqlite';
+import { Activation } from '../../../src/host/v2/activation.js';
+import { capabilities } from '../../../src/host/v2/capabilities.js';
+import { setup } from '../../../src/host/v2/server.js';
+import { registerTemplates } from '../../../src/host/v2/templates.js';
+import { getEmbeddingRecovery } from '../../../src/lifecycle/embedding-recovery.js';
+import { createEmbeddingRecoveryRuntime } from '../../../src/lifecycle/embedding-recovery-runtime.js';
+import * as drains from '../../../src/lifecycle/embedding-drains.js';
+import { OwlCorpusCall, owlCorpusStatus, type OwlNarrowRow } from '../../../src/read/search-owl-corpus.js';
+import { owlEntryModel } from '../../../src/read/search-owl.js';
+import { PAGE_MEMO, pageMemoFor, pageMemoSizeOf as pageMemoSize } from '../../../src/read/search-page-memo.js';
+import * as production from '../../../src/embedding/broker/production.js';
+import * as detection from '../../../src/embedding/gpu-detection.js';
+import { createTestDb, seedProjectMeta } from '../../fixtures/test-helpers.js';
+import { fixture, start, gatedProvider, deferred } from './p1-fixtures.js';
+import { fakeHost } from './fake-host.js';
+
+function populate(db: Database, project: string) {
+  for (const [suffix, invalid] of [['current', null], ['archived', '2026-01-01']] as const) {
+    db.query(`INSERT INTO state_entries(entry_id,type,title,content,actor_type,invalid_at)
+      VALUES (?,'working_model',?,?,'agent',?)`)
+      .run(`${project}:${suffix}`, `${project} ${suffix}`,
+        Array.from({ length: 1600 }, (_, i) => `distinctive-token-${i}`).join(' '), invalid);
+  }
+  const rows = db.query<OwlNarrowRow, []>('SELECT id,entry_id,subject_id,section,tags,triggers,invalid_at FROM state_entries').all();
+  const call = new OwlCorpusCall(db, db.filename, project, text => owlEntryModel(text, project));
+  call.rows(rows); call.idf(['corpus'], rows.filter(row => !row.invalid_at).map(row => row.id)); call.finish();
+  return rows;
+}
+
+test('N2 activation Cleanup releases its OWL archived timer/corpus and memo, never its same-module peer', async () => {
+  const a = new Activation('n2-a'), b = new Activation('n2-b');
+  const ca = capabilities(a, () => {}), cb = capabilities(b, () => {});
+  const da = createTestDb().db, db = createTestDb().db; seedProjectMeta(da); seedProjectMeta(db);
+  ca.bindSearchCaches!(da); cb.bindSearchCaches!(db);
+  const timer = spyOn(globalThis, 'setTimeout'), clear = spyOn(globalThis, 'clearTimeout');
+  const oldTotal = PAGE_MEMO.limitTotal;
+  try {
+    const rowsA = populate(da, 'n2-a'), rowsB = populate(db, 'n2-b');
+    const sweepTimers = timer.mock.calls.flatMap((args, i) => Number(args[1]) > 500_000 ? [timer.mock.results[i]!.value] : []);
+    expect(sweepTimers).toHaveLength(2);
+    expect(owlCorpusStatus(da)).toMatchObject({ projects: 1, retention_scope: 'activation', counters_scope: 'loaded_module' });
+    expect(Number(owlCorpusStatus(da).archived_mib)).toBeGreaterThan(0);
+    PAGE_MEMO.limitTotal = 1;
+    pageMemoFor(da, 'n2-token')!.replacement.lookup(rowsA[0]!.id);
+    pageMemoFor(db, 'n2-token')!.replacement.lookup(rowsB[0]!.id);
+    pageMemoFor(da, 'n2-token'); // A's aggregate eviction must not clear B's one memo entry.
+    expect(pageMemoSize(db)).toBe(1);
+    await a.cleanup();
+    expect(clear).toHaveBeenCalledWith(sweepTimers[0]);
+    expect(clear.mock.calls.some(args => args[0] === sweepTimers[1])).toBe(false);
+    expect(owlCorpusStatus(da)).toMatchObject({ projects: 0, archived_mib: 0 });
+    expect(pageMemoSize(da)).toBe(0);
+    expect(owlCorpusStatus(db)).toMatchObject({ projects: 1 }); expect(pageMemoSize(db)).toBe(1);
+    await b.cleanup();
+    expect(clear).toHaveBeenCalledWith(sweepTimers[1]);
+    expect(owlCorpusStatus(db)).toMatchObject({ projects: 0 }); expect(pageMemoSize(db)).toBe(0);
+  } finally {
+    PAGE_MEMO.limitTotal = oldTotal;
+    await a.cleanup(); await b.cleanup(); timer.mockRestore(); clear.mockRestore(); da.close(); db.close();
+  }
+});
+
+test('N2 no-model v2 setup creates no recovery runtime, GPU probe, broker or child process', async () => {
+  const f = fixture('n2-no-models'), host = fakeHost(f.directory);
+  const spawn = spyOn(Bun, 'spawn').mockImplementation(() => { throw new Error('N2 forbids child launch'); });
+  const sync = spyOn(Bun, 'spawnSync').mockImplementation(() => { throw new Error('N2 forbids sync child launch'); });
+  const broker = spyOn(production, 'composeProductionBroker').mockImplementation(() => { throw new Error('N2 forbids broker launch'); });
+  const cuda = spyOn(detection, 'measureCudaGpu').mockImplementation(async () => { throw new Error('N2 forbids CUDA probe'); });
+  const vulkan = spyOn(detection, 'measureVulkanGpu').mockImplementation(async () => { throw new Error('N2 forbids Vulkan probe'); });
+  let cleanup: (() => Promise<void>) | undefined, state: any;
+  try {
+    cleanup = await setup(host, { environment: f.environment, observe(_a, value) { state = value; } });
+    expect(state.initialized).not.toBe(false); expect(state.db).toBeTruthy();
+    expect(getEmbeddingRecovery(state.db)).toBeNull();
+    populate(state.db, 'n2-wired');
+    expect(owlCorpusStatus(state.db)).toMatchObject({ projects: 1 });
+    await Bun.sleep(250); // Cross the old recovery-start timer; this is not a latency measurement.
+    expect(broker).not.toHaveBeenCalled(); expect(cuda).not.toHaveBeenCalled(); expect(vulkan).not.toHaveBeenCalled();
+    expect(spawn).not.toHaveBeenCalled(); expect(sync).not.toHaveBeenCalled();
+    await cleanup();
+    expect(owlCorpusStatus(state.db)).toMatchObject({ projects: 0 });
+  } finally {
+    await cleanup?.(); spawn.mockRestore(); sync.mockRestore(); broker.mockRestore(); cuda.mockRestore(); vulkan.mockRestore();
+  }
+});
+
+test('N2 CP112 external definition skips only the bundled agent; canonical skills stay natively registered', async () => {
+  const f = fixture('n2-external-definition'), host = fakeHost(f.directory);
+  writeFileSync(join(f.directory, 'sams.json'), JSON.stringify({ federation_root: false, state_manager_definition: 'external' }));
+  const read = fs.readFileSync;
+  const noBundle = spyOn(fs, 'readFileSync').mockImplementation(((path: fs.PathOrFileDescriptor, ...args: any[]) => {
+    if (String(path).replaceAll('\\', '/').endsWith('/src/templates/agent/state-manager.md')) throw new Error('Unneeded bundle read');
+    return (read as any)(path, ...args);
+  }) as typeof read);
+  let cleanup: (() => Promise<void>) | undefined;
+  try {
+    cleanup = await setup(host, { environment: f.environment, embeddingProvider: null });
+    expect(host.registeredAgents.has('state-manager')).toBe(false); expect(host.registeredSkills.size).toBe(6);
+  } finally { await cleanup?.(); noBundle.mockRestore(); }
+  const bundled = fakeHost(f.directory), activation = new Activation('n2-bundled-control');
+  try {
+    await registerTemplates(bundled, activation);
+    expect(bundled.registeredAgents.has('state-manager')).toBe(true); expect(bundled.registeredSkills.size).toBe(6);
+    expect(bundled.registeredAgents.get('state-manager')!.system).toContain('state-manager');
+  } finally { await activation.cleanup(); }
+});
+
+test('N2 coalesced recovery follow-up reuses the activation scheduler and is cancelled by Cleanup', async () => {
+  const db = createTestDb().db; seedProjectMeta(db);
+  const activation = new Activation('n2-follow'), counted = deferred(), finish = deferred();
+  const resumer = spyOn(drains, 'createEmbeddingDrainResumer').mockImplementation(options => ({
+    async resume() { options.eligibleWork(); counted.resolve(); await finish.promise;
+      return { progress: 0, passes: 1, parked: 0, interrupted: false }; },
+    async whenIdle() {},
+  }));
+  const runtime = createEmbeddingRecoveryRuntime({ db, dbPath: db.filename, owner: activation.owner,
+    provider: null, vecAvailable: true, signal: activation.abort.signal, watcher: () => null,
+    sessionRunner: { start: () => 'skipped_no_session_db', whenIdle: async () => {}, resumePending: async () => 0 },
+    runOwned: activation.run, schedule: activation.schedule.bind(activation) });
+  activation.own('fixture-runtime', async () => { runtime.dispose(); await runtime.whenIdle(); });
+  try {
+    const first = runtime.resume(); await counted.promise;
+    expect(runtime.resume()).toBe(first); // Arrives after the run's last count.
+    finish.resolve(); await first;
+    expect(activation.timers.size).toBe(1);
+    const fired = activation.timerFirings;
+    await activation.cleanup(); await Bun.sleep(0);
+    expect(activation.timers.size).toBe(0); expect(activation.timerFirings).toBe(fired);
+  } finally { finish.resolve(); await activation.cleanup(); resumer.mockRestore(); db.close(); }
+});
+
+test('N2 an enabled GPU measurement is owned/drained, not an untracked background promise', async () => {
+  const entered = deferred(), finish = deferred();
+  const cuda = spyOn(detection, 'measureCudaGpu').mockImplementation(async () => { entered.resolve(); await finish.promise; return null; });
+  const p = start(fixture('n2-gpu-ownership'), gatedProvider().provider);
+  try {
+    await entered.promise;
+    expect([...p.activation.operations.values()].some(operation => operation.kind === 'gpu-detection')).toBe(true);
+    const cleanup = p.activation.cleanup();
+    expect(p.activation.abort.signal.aborted).toBe(true); expect(p.activation.disposed).toBe(false);
+    finish.resolve(); await cleanup;
+    expect(p.activation.disposed).toBe(true);
+  } finally { finish.resolve(); await p.activation.cleanup(); cuda.mockRestore(); }
+});
