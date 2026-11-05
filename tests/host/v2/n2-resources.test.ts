@@ -53,13 +53,13 @@ test('N2 activation Cleanup releases its OWL archived timer/corpus and memo, nev
     pageMemoFor(da, 'n2-token'); // A's aggregate eviction must not clear B's one memo entry.
     expect(pageMemoSize(db)).toBe(1);
     await a.cleanup();
-    expect(clear).toHaveBeenCalledWith(sweepTimers[0]);
+    expect(clear.mock.calls.some(args => args[0] === sweepTimers[0])).toBe(true);
     expect(clear.mock.calls.some(args => args[0] === sweepTimers[1])).toBe(false);
     expect(owlCorpusStatus(da)).toMatchObject({ projects: 0, archived_mib: 0 });
     expect(pageMemoSize(da)).toBe(0);
     expect(owlCorpusStatus(db)).toMatchObject({ projects: 1 }); expect(pageMemoSize(db)).toBe(1);
     await b.cleanup();
-    expect(clear).toHaveBeenCalledWith(sweepTimers[1]);
+    expect(clear.mock.calls.some(args => args[0] === sweepTimers[1])).toBe(true);
     expect(owlCorpusStatus(db)).toMatchObject({ projects: 0 }); expect(pageMemoSize(db)).toBe(0);
   } finally {
     PAGE_MEMO.limitTotal = oldTotal;
