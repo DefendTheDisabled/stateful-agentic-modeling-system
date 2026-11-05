@@ -1,7 +1,6 @@
 /** CP-stm-113: readonly, after-output regime metadata. It is not a new search trace or an eligibility decision. */
 import type { Database } from 'bun:sqlite';
-import { version } from '../../package.json';
-import { SEARCH_RANKING_FAMILY } from '../constants.js';
+import { SAMS_PACKAGE_VERSION, SEARCH_RANKING_FAMILY } from '../constants.js';
 import { openRegisteredReadDb, resolveRegisteredReadProject } from '../core/federation.js';
 import { readFileSourceReceipt } from '../files/source-state.js';
 import type { FileRequestSpace } from '../files/search.js';
@@ -65,6 +64,6 @@ export function fileSearchRegime(db: Database, federationDb: Database | null | u
   });
   // CP-stm-108: the call's query space and any 8B fallback, recorded when some searched home is switched to the 8B.
   const switched = request && projects.some(project => 'read' in project);
-  return { plugin_version: version, ranking_family: SEARCH_RANKING_FAMILY, sampled: 'after_output',
+  return { plugin_version: SAMS_PACKAGE_VERSION, ranking_family: SEARCH_RANKING_FAMILY, sampled: 'after_output',
     ...(switched ? { request } : {}), projects };
 }

@@ -357,6 +357,9 @@ export const RELEVANCE_GATEKEEPER_THRESHOLD = 0.57;
 export type SearchRankingFamily = 'b2c' | 'l1' | 'r0f';
 export const SEARCH_RANKING_FAMILY: SearchRankingFamily = 'b2c';
 
+/** package.json's version mirrored for copy-only delivery; packet-delivery.test.ts enforces parity. */
+export const SAMS_PACKAGE_VERSION = '0.1.0';
+
 /** CP-stm-087 B2c weights (frozen; not tuning). */
 export const B2C_ALPHA = 0.5;
 
