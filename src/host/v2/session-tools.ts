@@ -14,9 +14,13 @@ import { sourceFailure } from './source-status.js';
 export const UNINDEXED = 'OpenCode v2 sessions are not indexed by SAMS until P7. Retained v1 index results are historical, not a complete current v2 transcript search; their message_index coordinates need not equal v2 session_read offsets after migration.';
 export const unavailable = (error: unknown) => ({ unavailable: true, error: 'session store unavailable', reason: sourceFailure(error) });
 
+// Core stats/revert exclude exactly text-valued copyOf, not merely a truthy marker.
+const originalRow = (row: EncodedSessionMessage) => typeof record(row.metadata?.acf)?.copyOf !== 'string';
+
 /** Public coordinates for P7: role filter before paging, part/text filters after. */
 export function publicProjection(rows: readonly EncodedSessionMessage[]): SessionMessage[] {
   return rows.flatMap(row => {
+    if (!originalRow(row)) return [];
     let role: 'user' | 'assistant', content: string, agent: string | undefined;
     switch (row.type) {
       case 'user': role = 'user'; content = row.text; break;
@@ -72,7 +76,8 @@ export function todoStatus(rows: readonly EncodedSessionMessage[], session: Sess
 }
 
 /** SQL list's public-message eligibility mirrors publicProjection without loading payloads. */
-const publicRows = `m.type IN ('user', 'assistant', 'synthetic', 'compaction')
+const originalRowSql = `json_type(m.data, '$.metadata.acf.copyOf') IS NOT 'text'`;
+const publicRows = `${originalRowSql} AND m.type IN ('user', 'assistant', 'synthetic', 'compaction')
   AND (m.type != 'compaction' OR (json_extract(m.data, '$.status') = 'completed'
     AND (CASE WHEN json_type(m.data, '$.providerContext') = 'object'
       THEN json_type(m.data, '$.providerContext.messages') ELSE json_type(m.data, '$.native.messages') END) IS NULL))`;
@@ -99,7 +104,8 @@ export function listSessions(db: Database, params: SessionListParams, scope: Ses
     a AS (SELECT m.session_id, COUNT(*) FILTER (WHERE ${publicRows}) AS message_count,
       MIN(CASE WHEN ${publicRows} THEN m.time_created END) first_ts, MAX(CASE WHEN ${publicRows} THEN m.time_created END) last_ts,
       json_group_array(DISTINCT CASE WHEN m.type = 'compaction' THEN 'compaction' ELSE json_extract(m.data, '$.agent') END)
-        FILTER (WHERE m.type = 'compaction' AND ${publicRows} OR m.type IN ('assistant','agent-switched') AND json_extract(m.data, '$.agent') IS NOT NULL) agents_json
+        FILTER (WHERE ${originalRowSql} AND (m.type = 'compaction' AND ${publicRows}
+          OR m.type IN ('assistant','agent-switched') AND json_extract(m.data, '$.agent') IS NOT NULL)) agents_json
       FROM session_message m JOIN selected ON selected.id = m.session_id GROUP BY m.session_id)
     SELECT s.id session_id, COALESCE(s.title, '') title, s.parent_id, s.project_id, s.agent, s.directory, s.time_created session_created,
       COALESCE(a.message_count, 0) message_count, COALESCE(datetime(a.first_ts / 1000, 'unixepoch'), '') first_date,
@@ -152,7 +158,7 @@ export function sessionOperations(context: Context, state: SAMSPluginState, getD
     info: params => guarded(async () => {
       const session = await context.session.get({ sessionID: params.session_id });
       if (session.id !== params.session_id) throw new Error('session.get identity mismatch');
-      const rows = await source.read(params.session_id), projected = publicProjection(rows);
+      const rows = (await source.read(params.session_id)).filter(originalRow), projected = publicProjection(rows);
       const agents = new Set([...projected.flatMap(row => row.agent ? [row.agent] : []), ...rows.flatMap(row => row.type === 'agent-switched' ? [row.agent] : [])]);
       if (session.agent) agents.add(session.agent);
       const project = session.location.directory === context.location.directory ? meta() : undefined;
